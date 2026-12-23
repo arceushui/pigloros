@@ -942,8 +942,9 @@ pub fn provision_local_principal_from_credentials(
 #[cfg(target_os = "linux")]
 pub(crate) fn document_from_credential(bytes: &[u8]) -> io::Result<LocalPrincipalProvisionV1> {
     std::str::from_utf8(bytes)
+        .map_err(|_| LocalPrincipalErrorV1::Invalid)
+        .and_then(LocalPrincipalProvisionV1::from_toml)
         .map_err(io::Error::other)
-        .and_then(|text| LocalPrincipalProvisionV1::from_toml(text).map_err(io::Error::other))
 }
 
 /// The authorizer of the Principal of `provision` as its first phase records

@@ -491,12 +491,16 @@ mod provisioning {
     use std::{
         io::{BufRead, BufReader, Read},
         path::Path,
-        process::{Command, Stdio},
+        process::{Child, Command, ExitStatus, Stdio},
+        sync::mpsc::{self, Receiver},
+        time::{Duration, Instant},
     };
 
     const HOLDER_STORE: &str = "PIGLOROS_OWNER_STORE_HOLDER_PATH";
     const HOLDER_CREDENTIALS: &str = "PIGLOROS_OWNER_STORE_HOLDER_CREDENTIALS";
     const SERVING: &str = "OWNER-STORE-SERVING";
+    /// The bound on each wait for the holder; only a broken child reaches it.
+    const BOUND: Duration = Duration::from_mins(2);
 
     const DOCUMENT: &str = r#"
 principal_id = "01JC0GATEWAYQ0CA1PR1NC1PA1"
@@ -539,10 +543,71 @@ fork_permitted = false
         provision_owner_store_local_principal(&fixture.path, credentials).await
     }
 
+    /// The second process, killed and reaped when dropped.
+    struct Holder {
+        child: Child,
+        lines: Receiver<String>,
+    }
+
+    impl Holder {
+        /// Serve the store of `fixture` in a second process.
+        fn spawn(fixture: &Fixture) -> TestResult<Self> {
+            let test = "profile_serve::tests::provisioning::holder_process";
+            let mut child = Command::new(std::env::current_exe()?)
+                .args(["--exact", test, "--nocapture"])
+                .env(HOLDER_STORE, &fixture.path)
+                .env(HOLDER_CREDENTIALS, fixture.credentials.path())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?;
+            let stdout = child.stdout.take();
+            let (sender, lines) = mpsc::channel();
+            let holder = Self { child, lines };
+            let stdout = BufReader::new(stdout.ok_or("no holder output")?);
+            std::thread::spawn(move || {
+                stdout
+                    .lines()
+                    .map_while(Result::ok)
+                    .try_for_each(|line| sender.send(line))
+            });
+            Ok(holder)
+        }
+
+        fn wait_until_serving(&self) -> TestResult {
+            let deadline = Instant::now() + BOUND;
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if self.lines.recv_timeout(left)?.contains(SERVING) {
+                    return Ok(());
+                }
+            }
+        }
+
+        /// End the holder's standard input and wait for it to exit.
+        fn finish(&mut self) -> TestResult<ExitStatus> {
+            drop(self.child.stdin.take());
+            let deadline = Instant::now() + BOUND;
+            while Instant::now() < deadline {
+                if let Some(status) = self.child.try_wait()? {
+                    return Ok(status);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err("the holder did not exit".into())
+        }
+    }
+
+    impl Drop for Holder {
+        fn drop(&mut self) {
+            self.child.kill().ok();
+            self.child.wait().ok();
+        }
+    }
+
     /// Whether the store records a Local Principal, and how many
     /// consent-bound chains.
     fn recorded(fixture: &Fixture) -> TestResult<(bool, usize)> {
-        fixture.release.run();
+        release_retired_roots_in(fixture.directory.path());
         let (view, _) = open_view(fixture.directory.path(), MAIN)?;
         let mut host = open_host(view)?;
         let recorded = host.command_sender()?.with_scheduled_admission(|ports| {
@@ -551,7 +616,7 @@ fork_permitted = false
             })
         })??;
         host.close().map_err(|_| "close refused")?;
-        fixture.release.run();
+        release_retired_roots_in(fixture.directory.path());
         Ok(recorded)
     }
 
@@ -582,17 +647,8 @@ fork_permitted = false
     async fn provisioning_is_refused_while_a_serve_holds_the_store() -> TestResult {
         let fixture = fixture(&Options::complete())?;
         let unit = provisioning_credentials(DOCUMENT.as_bytes())?;
-        let test = "profile_serve::tests::provisioning::holder_process";
-        let mut holder = Command::new(std::env::current_exe()?)
-            .args(["--exact", test, "--nocapture"])
-            .env(HOLDER_STORE, &fixture.path)
-            .env(HOLDER_CREDENTIALS, fixture.credentials.path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let mut lines = BufReader::new(holder.stdout.take().ok_or("no holder output")?).lines();
-        let serving = lines.any(|line| line.is_ok_and(|line| line.contains(SERVING)));
-        assert!(serving, "the holder never served");
+        let mut holder = Holder::spawn(&fixture)?;
+        holder.wait_until_serving()?;
         let refused = provision(&fixture, unit.path()).await;
         assert!(
             matches!(
@@ -603,9 +659,7 @@ fork_permitted = false
             ),
             "{refused:?}"
         );
-        drop(holder.stdin.take());
-        lines.for_each(drop);
-        assert!(holder.wait()?.success());
+        assert!(holder.finish()?.success());
         // The fixture's store records another Principal, so the stopped store
         // answers with the document's own refusal.
         assert!(matches!(
@@ -614,7 +668,6 @@ fork_permitted = false
                 ProfileProvisionErrorV1::Provision(_)
             ))
         ));
-        fixture.release.run();
         reopens(&fixture)
     }
 
@@ -633,7 +686,7 @@ fork_permitted = false
         provision(&fixture, unit.path()).await?;
         assert_eq!(recorded(&fixture)?, (true, 0));
         provision(&fixture, unit.path()).await?;
-        fixture.release.run();
+        release_retired_roots_in(fixture.directory.path());
         serve_and_shutdown(&fixture).await?;
         Ok(())
     }
@@ -698,9 +751,12 @@ fork_permitted = false
         for document in [&b"not = a principal"[..], &[0xff]] {
             let unit = provisioning_credentials(document)?;
             let refused = provision(&fixture, unit.path()).await;
-            assert!(
-                matches!(refused, Err(ProfileServeErrorV1::Document(_))),
-                "{refused:?}"
+            assert_eq!(
+                refused.err().map(|error| error.to_string()).as_deref(),
+                Some(
+                    "the local principal document is invalid: \
+                     Local Principal provisioning document is invalid"
+                )
             );
         }
         drop(holder);
