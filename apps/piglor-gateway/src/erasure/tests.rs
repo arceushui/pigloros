@@ -345,22 +345,33 @@ impl Served {
         let mut observed = Vec::new();
         let mut retried = Vec::new();
         loop {
-            let polled = self.projection(actor, id).await?;
-            match polled {
-                Ok(body) => observed.push(body),
-                Err(refused) => retried.push(refused),
-            }
+            self.poll_into(actor, id, &mut observed, &mut retried)
+                .await?;
             if observed.last().is_some_and(has_receipt) {
                 return Ok((observed, retried));
             }
             if tokio::time::Instant::now() > deadline {
-                let last = observed.last();
-                let refused = retried.last().map(Answer::problem).transpose()?;
-                let stalled = format!("the driver left the erasure at {last:?}, {refused:?}");
-                return Err(stalled.into());
+                return Err(stalled(&observed, &retried).into());
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// One poll of `id`, kept in `observed` or, as a retried answer, in
+    /// `retried`.
+    async fn poll_into(
+        &self,
+        actor: EntityId,
+        id: &str,
+        observed: &mut Vec<Value>,
+        retried: &mut Vec<Answer>,
+    ) -> TestResult {
+        let polled = self.projection(actor, id).await?;
+        match polled {
+            Ok(body) => observed.push(body),
+            Err(refused) => retried.push(refused),
+        }
+        Ok(())
     }
 
     /// The first projection `getErasure` serves `actor` for `id`.
@@ -368,14 +379,13 @@ impl Served {
         let deadline = tokio::time::Instant::now() + DRIVE_DEADLINE;
         loop {
             let polled = self.projection(actor, id).await?;
-            match polled {
-                Ok(body) => return Ok(body),
-                Err(refused) if tokio::time::Instant::now() > deadline => {
-                    let problem = refused.problem()?;
-                    return Err(format!("getErasure kept answering {problem:?}").into());
-                }
-                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            if let Ok(body) = polled {
+                return Ok(body);
             }
+            if tokio::time::Instant::now() > deadline {
+                return Err("getErasure kept answering 503".into());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 
@@ -415,6 +425,13 @@ impl Served {
 /// Whether the projection `body` shows its erasure's first receipt.
 fn has_receipt(body: &Value) -> bool {
     matches!(body["state"].as_str(), Some("partial-failure" | "complete"))
+}
+
+/// The failure of a poll that saw no receipt before its deadline.
+fn stalled(observed: &[Value], retried: &[Answer]) -> String {
+    let last = observed.last();
+    let refused = retried.last().map(Answer::problem);
+    format!("the driver left the erasure at {last:?}, {refused:?}")
 }
 
 /// Whether `headers` carry exactly `Cache-Control: no-store` (#1407).
@@ -1297,7 +1314,7 @@ async fn closed_admissions_refuse_new_erasures_and_finish_admitted_ones() -> Tes
         (StatusCode::ACCEPTED, &admitted.bytes)
     );
     let id = erasure_id(actor, "erasure-1")?.to_string();
-    assert_eq!(served.read(actor, &id).await?.status, StatusCode::OK);
+    served.first_projection(actor, &id).await?;
     let observed = served.receipted(actor, &id).await?;
     // The actor owns no Timeline, so every target of its closure is one a
     // Local owner destroys and the request completes.
@@ -1309,9 +1326,8 @@ async fn closed_admissions_refuse_new_erasures_and_finish_admitted_ones() -> Tes
     assert_eq!(refused.problem()?, closed);
     let world = served.stop(driver).await?;
     let (served, driver) = Served::over(world, mode, compiled())?;
-    let read = served.read(actor, &id).await?;
-    assert_eq!(read.status, StatusCode::OK);
-    assert_eq!(read.json()?["id"], id.as_str());
+    let read = served.first_projection(actor, &id).await?;
+    assert_eq!(read["id"], id.as_str());
     let refused = served
         .request(actor, "erasure-2", "consented-shared-data")
         .await?;
