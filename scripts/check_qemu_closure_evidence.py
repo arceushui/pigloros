@@ -585,7 +585,7 @@ class Evidence:
             found = {path.name for path in (daemon / name).iterdir()}
             extra = {
                 "provider-death": DAEMON_RECOVERY_FILES,
-                "straggler": {"straggler-processes"},
+                "straggler": {"straggler-processes", "straggler-scan-status"},
                 "cpu-throttling": {"cpu-max"},
                 DESCRIBE_CASE: DESCRIBE_FILES,
             }.get(name, set())
@@ -1616,9 +1616,12 @@ def check_execute(evidence: Evidence, base: str, name: str) -> dict:
             raise EvidenceError(f"the {name} failure started an attempt unit")
     elif not re.search(prefix + re.escape(journal_result) + "$", journal, re.M):
         raise EvidenceError(f"the {name} attempt unit {unit} has no {journal_result.removesuffix('.')} line from systemd[1]")
-    if name == "straggler" and evidence.text(f"{base}/straggler-processes") != "":
-        raise EvidenceError("the straggler adapter's orphan outlived the completed attempt: "
-                            f"{evidence.text(f'{base}/straggler-processes').strip()[:400]!r}")
+    if name == "straggler":
+        if evidence.line(f"{base}/straggler-scan-status") != "0":
+            raise EvidenceError("the guest could not scan its processes for the straggler's orphan")
+        if evidence.text(f"{base}/straggler-processes") != "":
+            raise EvidenceError("the straggler adapter's orphan outlived the completed attempt: "
+                                f"{evidence.text(f'{base}/straggler-processes').strip()[:400]!r}")
     return {"outcome": expected_outcome, "events": events[0]}
 
 
