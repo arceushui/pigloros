@@ -676,3 +676,101 @@ pub(super) fn decode_policy(bytes: &[u8]) -> Result<ConformanceTrustPolicyV1, Er
     ConformanceTrustPolicyV1::from_canonical_cbor(bytes)
         .map_err(|error| Error::TrustBundle(ConformanceTrustAdmissionErrorV1::Policy(error)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{checkpoint_error, manifest_error, CheckpointError, Error, StoreEntryV1};
+    use crate::{
+        ConformanceGovernanceErrorV1, ConformanceKeyRefusalV1, ConformanceManifestErrorV1,
+        ConformanceTrustAdmissionErrorV1,
+    };
+    use pos_core::KeyRegistryErrorV1;
+    use pos_crypto::dsse::{DsseParseErrorV1, DsseSignatureErrorV1};
+
+    #[test]
+    fn each_checkpoint_refusal_has_its_publication_error() {
+        let refusal = ConformanceKeyRefusalV1::Revoked;
+        let signing = KeyRegistryErrorV1::SigningPurposeMismatch;
+        for (error, expected) in [
+            (
+                CheckpointError::Envelope(DsseParseErrorV1::Malformed),
+                Error::HistoryCheckpointInvalid,
+            ),
+            (
+                CheckpointError::PayloadType,
+                Error::HistoryCheckpointInvalid,
+            ),
+            (
+                CheckpointError::Record(ConformanceGovernanceErrorV1::FieldOutOfBounds),
+                Error::HistoryCheckpointInvalid,
+            ),
+            (
+                CheckpointError::SnapshotBinding,
+                Error::HistoryCheckpointInvalid,
+            ),
+            (
+                CheckpointError::BeyondTrustPolicy,
+                Error::HistoryCheckpointInvalid,
+            ),
+            (
+                CheckpointError::IssuedInFuture,
+                Error::HistoryCheckpointInvalid,
+            ),
+            (CheckpointError::NotPinned, Error::HistoryRolledBack),
+            (
+                CheckpointError::TrustPolicyNotOnChain,
+                Error::HistoryRolledBack,
+            ),
+            (
+                CheckpointError::SignerNotAdmitted(refusal),
+                Error::HistoryCheckpointSignerNotAdmitted(refusal),
+            ),
+            (
+                CheckpointError::Signature(DsseSignatureErrorV1::InvalidSignature),
+                Error::HistoryCheckpointSignature,
+            ),
+            (
+                CheckpointError::RevocationLookup(refusal),
+                Error::TrustBundle(ConformanceTrustAdmissionErrorV1::RevocationSet),
+            ),
+            (CheckpointError::Revoked, Error::HistoryCheckpointRevoked),
+            (CheckpointError::Stale, Error::HistoryCheckpointStale),
+            (CheckpointError::Validity, Error::HistoryCheckpointValidity),
+            (
+                CheckpointError::Signing(signing),
+                Error::HistoryCheckpointSigning(signing),
+            ),
+        ] {
+            assert_eq!(checkpoint_error(error), expected, "{error:?}");
+        }
+    }
+
+    #[test]
+    fn each_manifest_refusal_has_its_publication_error() {
+        let node = StoreEntryV1::ManifestNode([1; 32]);
+        for (error, expected) in [
+            (
+                ConformanceManifestErrorV1::Source(Error::InputTooLarge),
+                Error::ManifestNodeInvalid,
+            ),
+            (
+                ConformanceManifestErrorV1::Source(Error::StoreRead),
+                Error::StoreRead,
+            ),
+            (
+                ConformanceManifestErrorV1::NodeInvalid,
+                Error::ManifestNodeInvalid,
+            ),
+            (
+                ConformanceManifestErrorV1::EntryInvalid,
+                Error::ManifestNodeInvalid,
+            ),
+            (
+                ConformanceManifestErrorV1::NodeMismatch([1; 32]),
+                Error::CheckpointEntryMismatch(node),
+            ),
+        ] {
+            assert_eq!(manifest_error(error, StoreEntryV1::ManifestNode), expected);
+        }
+    }
+}
