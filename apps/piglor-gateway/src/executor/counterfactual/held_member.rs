@@ -5,8 +5,8 @@
 //! of its provenance from the claim's room revision and parent cut.
 
 use pos_core::{
-    CounterfactualStoreErrorV1, ErasureReferenceV1, ForkGenerationV1, RecomputationFrontierBytesV1,
-    TimelineId,
+    CounterfactualStoreErrorV1, ErasureHostErrorV1, ErasureReferenceV1, ForkGenerationV1,
+    RecomputationFrontierBytesV1, TimelineId,
 };
 use pos_runtime::{CounterfactualHostPortsV1, ErasureExecutionHostV1};
 use ulid::Ulid;
@@ -30,10 +30,9 @@ struct CommittedV1 {
     parent_cut_digest: [u8; 32],
 }
 
-/// What the counterfactual store holds of a member's Fork.
+/// What the counterfactual store holds of a committed generation.
 #[derive(Clone, Copy)]
 enum ForkHeldV1 {
-    Uncommitted,
     /// A record of the committed generation is lost for good.
     Lost,
     Committed(CommittedV1),
@@ -89,14 +88,16 @@ const fn lost_for_good(
     }
 }
 
-fn fork_held(
+/// The committed generation of the member's Fork, or the failure to read it;
+/// `None` when nothing committed.
+fn committed_generation(
     ports: &dyn CounterfactualHostPortsV1,
     child: TimelineId,
-) -> Result<ForkHeldV1, CounterfactualStoreErrorV1> {
+) -> Option<Result<ForkGenerationV1, CounterfactualStoreErrorV1>> {
     match ports.current_fork_generation(child) {
         Ok(ForkGenerationV1 { generation: 0, .. })
-        | Err(CounterfactualStoreErrorV1::ForkNotFound) => Ok(ForkHeldV1::Uncommitted),
-        read => read.and_then(|at| committed_at(ports, at).or_else(lost_for_good)),
+        | Err(CounterfactualStoreErrorV1::ForkNotFound) => None,
+        read => Some(read),
     }
 }
 
@@ -108,20 +109,20 @@ const fn store_refusal(error: CounterfactualStoreErrorV1) -> WriteRefusalV1 {
     }
 }
 
-fn read_fork(
+/// Run `read` on the store of the member's Fork; an erased Fork is refused as
+/// erased here.
+fn on_fork<T>(
     host: &mut ErasureExecutionHostV1,
     child: TimelineId,
-) -> Result<ForkHeldV1, WriteRefusalV1> {
+    read: impl FnOnce(&dyn CounterfactualHostPortsV1) -> T,
+) -> Result<T, WriteRefusalV1> {
     host.command_sender()
-        .and_then(|mut commands| {
-            commands.with_counterfactual_store(child, |ports| fork_held(ports, child))
-        })
+        .and_then(|mut commands| commands.with_counterfactual_store(child, |ports| read(ports)))
         .map_err(refusal_of)
-        .and_then(|read| read.map_err(store_refusal))
 }
 
-/// Refuse an erased Timeline. The store reads that follow do not tell an
-/// erasure from a failure, so it is asked first; every other answer is ignored.
+/// Refuse an erased parent. The store reads that follow do not tell an erasure
+/// from a failure, so it is asked first; every other answer is ignored.
 fn check_erasure(
     host: &mut ErasureExecutionHostV1,
     timeline: TimelineId,
@@ -137,6 +138,8 @@ fn check_erasure(
 const fn room_answer(error: RoomSourcesErrorV1) -> Result<HeldMemberV1, WriteRefusalV1> {
     match error {
         RoomSourcesErrorV1::NotFound | RoomSourcesErrorV1::Unreadable => Ok(HeldMemberV1::Lost),
+        // Only the Fork and parent checks say that an input is erased.
+        RoomSourcesErrorV1::Host(ErasureHostErrorV1::AccessFrozen) => Err(WriteRefusalV1::Refused),
         RoomSourcesErrorV1::Host(error) => Err(refusal_of(error)),
     }
 }
@@ -195,24 +198,37 @@ fn committed_member(
     })
 }
 
+/// A committed member, checked for an erased parent before its records are
+/// read. A member with nothing committed goes on to its run, which meets an
+/// erased parent itself.
 fn held_child(
     host: &mut ErasureExecutionHostV1,
     claim: ClaimRefV1<'_>,
     member: u8,
     child: TimelineId,
 ) -> Result<HeldMemberV1, WriteRefusalV1> {
-    let parent = TimelineId::from_ulid(claim.record.parent_cut.timeline_id);
     let timeline_id = child.inner();
-    check_erasure(host, child)
-        .and_then(|()| check_erasure(host, parent))
-        .and_then(|()| read_fork(host, child))
-        .and_then(|held| match held {
-            ForkHeldV1::Uncommitted => Ok(HeldMemberV1::Uncommitted { timeline_id }),
-            ForkHeldV1::Lost => Ok(HeldMemberV1::Lost),
-            ForkHeldV1::Committed(committed) => {
-                committed_member(host, claim, member, timeline_id, committed)
-            }
-        })
+    on_fork(host, child, |ports| committed_generation(ports, child)).and_then(|generation| {
+        let Some(generation) = generation else {
+            return Ok(HeldMemberV1::Uncommitted { timeline_id });
+        };
+        let parent = TimelineId::from_ulid(claim.record.parent_cut.timeline_id);
+        check_erasure(host, parent)
+            .and_then(|()| {
+                on_fork(host, child, |ports| {
+                    generation
+                        .and_then(|at| committed_at(ports, at))
+                        .or_else(lost_for_good)
+                })
+            })
+            .and_then(|held| held.map_err(store_refusal))
+            .and_then(|held| match held {
+                ForkHeldV1::Lost => Ok(HeldMemberV1::Lost),
+                ForkHeldV1::Committed(committed) => {
+                    committed_member(host, claim, member, timeline_id, committed)
+                }
+            })
+    })
 }
 
 /// Read what the store holds of member `member` of the claim.

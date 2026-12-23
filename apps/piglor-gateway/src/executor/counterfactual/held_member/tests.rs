@@ -284,6 +284,34 @@ fn an_erased_parent_is_refused_as_erased() {
 }
 
 #[test]
+fn an_uncommitted_member_of_an_erased_parent_goes_on() {
+    let mut fixture = Fixture::new();
+    let child = fixture.fork(0);
+    fixture.sources.host.freeze_timeline_for_test(parent());
+    let uncommitted = HeldMemberV1::Uncommitted {
+        timeline_id: child.inner(),
+    };
+    assert_eq!(fixture.held(0), Ok(uncommitted));
+}
+
+#[test]
+fn an_uncommitted_erased_fork_is_refused_as_erased() {
+    let mut fixture = Fixture::new();
+    let child = fixture.fork(0);
+    fixture.sources.host.freeze_timeline_for_test(child);
+    assert_eq!(fixture.held(0), Err(WriteRefusalV1::Erased));
+}
+
+#[test]
+fn a_committed_member_with_an_unbound_room_has_lost_it() {
+    let mut fixture = Fixture::new();
+    let child = fixture.fork(0);
+    fixture.commit(child);
+    fixture.record.scenario_room.provenance_digest = [9; 32];
+    assert_eq!(fixture.held(0), Ok(HeldMemberV1::Lost));
+}
+
+#[test]
 fn a_missing_or_short_parent_does_not_block_a_committed_member() {
     let mut fixture = Fixture::new();
     let child = fixture.fork(0);
@@ -338,6 +366,9 @@ fn a_lost_record_of_a_committed_generation_is_lost() {
     let statements = [
         // No receipt for the current generation.
         "UPDATE counterfactual_forks SET generation = 2",
+        // The Fork's own state row does not decode.
+        "DROP TRIGGER counterfactual_forks_generation_monotonic;
+         UPDATE counterfactual_forks SET generation = -1",
         "DROP TRIGGER counterfactual_generations_immutable;
          UPDATE counterfactual_generations SET first_tick = -1",
         "DROP TRIGGER counterfactual_artifacts_retained;
@@ -354,15 +385,9 @@ fn a_lost_record_of_a_committed_generation_is_lost() {
 
 #[test]
 fn a_read_that_may_pass_is_refused() {
-    let statements = [
-        "DROP TRIGGER counterfactual_forks_generation_monotonic;
-         UPDATE counterfactual_forks SET generation = -1",
-        "DROP TRIGGER counterfactual_artifacts_immutable;
-         UPDATE counterfactual_artifacts SET artifact_bytes = 7",
-    ];
-    for sql in statements {
-        assert_eq!(held_after(sql).1, Err(WriteRefusalV1::Refused), "{sql}");
-    }
+    let sql = "DROP TRIGGER counterfactual_artifacts_immutable;
+               UPDATE counterfactual_artifacts SET artifact_bytes = 7";
+    assert_eq!(held_after(sql).1, Err(WriteRefusalV1::Refused));
 }
 
 #[test]
@@ -430,7 +455,7 @@ fn every_room_failure_has_its_answer() {
     let cases = [
         (
             RoomSourcesErrorV1::Host(ErasureHostErrorV1::AccessFrozen),
-            Err(WriteRefusalV1::Erased),
+            Err(WriteRefusalV1::Refused),
         ),
         (
             RoomSourcesErrorV1::Host(ErasureHostErrorV1::ModeBindingStale),
