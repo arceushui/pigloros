@@ -15,12 +15,12 @@ use pos_conformance::{
     BundleContractErrorV1, BundleExpectedResultV1, BundleMemberDescriptorV1, BundleMemberRoleV1,
     BundleMemberV1, BundleModeV1, CapabilityPolicyV1, ClaimLayerV1, ConformanceBundlePairV1,
     ConformanceBundleV1, ConformanceProfileV1, DeterministicBudgetV1, EvaluatorHardCapsV1,
-    EvaluatorProtocolV1, ExecutionModeV1, FixtureDescriptorV1, FixtureFamilyV1,
+    EvaluatorProtocolV1, ExecutionModeV1, ExecutionProfileV1, FixtureDescriptorV1, FixtureFamilyV1,
     FixtureProvenanceV1, FixtureProviderEntryV1, FixtureProviderKeyV1, FixtureProviderPackageV1,
     FixtureProviderRegistryBindingV1, FixtureProviderRegistryV1, IndependenceRequirementsV1,
     NamespacedFailureV1, OperationalSafetyV1, ProfileLifecycleV1, ProviderFamilySchemaV1,
-    RedactionStateV1, ReplayClaimV1, StrictOracleKindV1, StrictOracleV1, SubjectAdapterKindV1,
-    VerificationOutcomeV1, DETERMINISTIC_BUDGET_HARD_CAPS_V1,
+    RedactionStateV1, ReplayClaimV1, ReproducibilityClassV1, StrictOracleKindV1, StrictOracleV1,
+    SubjectAdapterKindV1, VerificationOutcomeV1, DETERMINISTIC_BUDGET_HARD_CAPS_V1,
     FIXTURE_PROVIDER_REGISTRY_MEMBER_PATH_V1,
 };
 use std::fs;
@@ -31,6 +31,9 @@ use support::{
     shared_setup, ArchiveField, ArtifactDescriptorField, DescriptorField, FixtureField,
     ManifestField, MemberField, ProfileField, ProviderBindingField, TemporaryOutput,
 };
+
+#[cfg(target_os = "linux")]
+const STOP_ATTEMPTS: usize = 5;
 
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug)]
@@ -154,7 +157,7 @@ fn await_staged_regular_files(
             .into());
         }
         let files = staged_regular_files(staging)?;
-        let prerequisite_is_present = !files.is_empty()
+        let prerequisite_is_present = files.len() >= required_staged_files(mutation)
             && (!mutation_requires_nested_directory(mutation)
                 || files
                     .iter()
@@ -222,10 +225,91 @@ const fn mutation_requires_nested_directory(mutation: StagingMutation) -> bool {
 
 #[cfg(target_os = "linux")]
 #[cfg_attr(coverage_nightly, coverage(off))]
+const fn required_staged_files(mutation: StagingMutation) -> usize {
+    // The materializer writes one file at a time, so of two staged files at least one
+    // is not the one it is still writing.
+    match mutation {
+        StagingMutation::CorruptFileAtSameLength => 2,
+        _ => 1,
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn open_files(process: u32) -> std::io::Result<Vec<(u64, u64, bool)>> {
+    use std::os::unix::fs::MetadataExt;
+
+    fs::read_dir(format!("/proc/{process}/fd"))?
+        .map(|entry| {
+            let descriptor = entry?.path();
+            let file = fs::metadata(&descriptor)?;
+            // The descriptor link carries the write bit only if it is open for writing.
+            let writable = fs::symlink_metadata(&descriptor)?.mode() & 0o200 != 0;
+            Ok((file.dev(), file.ino(), writable))
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn completely_written_file(writer: u32, files: &[PathBuf]) -> TestResult<&PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+
+    // The writer is stopped, so its descriptors cannot change. A staged file exists from
+    // the moment it is created, but holds all its bytes only once it has been closed.
+    let open = open_files(writer)?;
+    for path in files {
+        let metadata = fs::metadata(path)?;
+        let file = (metadata.dev(), metadata.ino());
+        if !open.iter().any(|&(dev, ino, _)| (dev, ino) == file) {
+            return Ok(path);
+        }
+    }
+    Err("every staged regular file is still open in the materializer".into())
+}
+
+#[cfg(target_os = "linux")]
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn verification_not_started(writer: u32, staging: &Path) -> TestResult<bool> {
+    use std::os::unix::fs::MetadataExt;
+
+    fs::symlink_metadata(staging)?;
+    // The checksum inventory is the last file written, and verification follows it.
+    match fs::symlink_metadata(staging.join("SHA256SUMS")) {
+        Ok(metadata) => {
+            let inventory = (metadata.dev(), metadata.ino(), true);
+            Ok(open_files(writer)?.contains(&inventory))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn stop_materializer(
+    parent: &Path,
+    child: &mut std::process::Child,
+    mutation: StagingMutation,
+) -> TestResult<(PathBuf, Vec<PathBuf>)> {
+    let staging = await_staging_directory(parent, child)?;
+    let staged_files = if mutation_requires_staged_files(mutation) {
+        await_staged_regular_files(&staging, child, mutation)?
+    } else {
+        Vec::new()
+    };
+    signal_process(child, "STOP")?;
+    await_stopped_process(child)?;
+    Ok((staging, staged_files))
+}
+
+#[cfg(target_os = "linux")]
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn apply_staging_mutation(
     root: &Path,
     staging: &Path,
     staged_files: &[PathBuf],
+    writer: u32,
     mutation: StagingMutation,
 ) -> TestResult {
     use std::os::unix::fs::{symlink, PermissionsExt};
@@ -253,9 +337,7 @@ fn apply_staging_mutation(
                 .try_for_each(|path| replace_staged_file(root, path, b"corrupted staged bytes"))?;
         }
         StagingMutation::CorruptFileAtSameLength => {
-            let path = staged_files
-                .first()
-                .ok_or("no staged regular file is available for corruption")?;
+            let path = completely_written_file(writer, staged_files)?;
             let mut bytes = fs::read(path)?;
             let first = bytes
                 .first_mut()
@@ -336,6 +418,23 @@ fn mutate_live_staging(
     key: &str,
     mutation: StagingMutation,
 ) -> TestResult<String> {
+    for _ in 0..STOP_ATTEMPTS {
+        if let Some(stderr) = try_mutate_live_staging(materializer, key, mutation)? {
+            return Ok(stderr);
+        }
+    }
+    Err(format!("{mutation:?}: all {STOP_ATTEMPTS} stops came after verification began").into())
+}
+
+/// Returns `None`, without mutating anything, if the materializer was stopped too late
+/// for the mutation to be certain to precede verification.
+#[cfg(target_os = "linux")]
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn try_mutate_live_staging(
+    materializer: &std::ffi::OsStr,
+    key: &str,
+    mutation: StagingMutation,
+) -> TestResult<Option<String>> {
     let root = temporary_root("materializer-staging-mutation")?;
     let _cleanup = TemporaryOutput(root.clone());
     fs::create_dir_all(&root)?;
@@ -346,16 +445,26 @@ fn mutate_live_staging(
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()?;
-    let staging = await_staging_directory(&root, &mut child)?;
-    let staged_files = if mutation_requires_staged_files(mutation) {
-        await_staged_regular_files(&staging, &mut child, mutation)?
-    } else {
-        Vec::new()
+    let stopped = stop_materializer(&root, &mut child, mutation).and_then(|stopped| {
+        let in_time = !destination.exists() && verification_not_started(child.id(), &stopped.0)?;
+        Ok(in_time.then_some(stopped))
+    });
+    let (staging, staged_files) = match stopped {
+        Ok(Some(stopped)) => stopped,
+        not_stopped_in_time => {
+            // An exited child refuses the kill; either way the wait reaps it.
+            drop(child.kill());
+            child.wait()?;
+            return match not_stopped_in_time {
+                // Nothing was mutated yet, so a published tree only shows a late stop.
+                Err(error) if !destination.exists() => Err(error),
+                _ => Ok(None),
+            };
+        }
     };
-    signal_process(&child, "STOP")?;
-    await_stopped_process(&mut child)?;
 
-    let mutation_result = apply_staging_mutation(&root, &staging, &staged_files, mutation);
+    let mutation_result =
+        apply_staging_mutation(&root, &staging, &staged_files, child.id(), mutation);
     let resume_result = signal_process(&child, "CONT");
     if let Err(error) = mutation_result {
         child.kill()?;
@@ -392,7 +501,7 @@ fn mutate_live_staging(
             "contaminated staging tree must not be published"
         );
     }
-    Ok(String::from_utf8(output.stderr)?)
+    Ok(Some(String::from_utf8(output.stderr)?))
 }
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -1487,6 +1596,109 @@ fn draft_execution_profile_builder_rejects_undeclared_profile() {
         execution_profile_bytes("undeclared-profile"),
         Err(BundleContractErrorV1::ProfileInvalid)
     );
+}
+
+const REPLAY_PROFILE_PATH: &str = "authority/execution-profiles/replay-v1.epf1";
+
+#[test]
+fn draft_replay_profile_is_a_recorded_replay_epf1() -> TestResult {
+    let profile = ExecutionProfileV1::from_canonical_cbor(&execution_profile_bytes("replay-v1")?)?;
+    assert_eq!(profile.profile_id, "replay-v1");
+    assert_eq!(
+        profile.reproducibility_classes,
+        [ReproducibilityClassV1::RecordedReplay]
+    );
+    Ok(())
+}
+
+#[test]
+fn signed_bundles_carry_only_the_deterministic_execution_profiles() -> TestResult {
+    for mode in [BundleModeV1::Local, BundleModeV1::AirGapped] {
+        let paths = signed_current_bundle(mode)?
+            .members
+            .into_iter()
+            .filter(|member| member.role == BundleMemberRoleV1::ExecutionProfile)
+            .map(|member| member.path)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            paths,
+            [
+                "authority/execution-profiles/deterministic-air-gapped-v1.epf1",
+                "authority/execution-profiles/deterministic-local-v1.epf1",
+            ]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn bundle_materialization_rejects_a_replay_profile_member() -> TestResult {
+    let mut inputs = current_bundle_inputs(BundleModeV1::Local)?;
+    inputs.members.push(BundleMemberV1::supporting(
+        REPLAY_PROFILE_PATH,
+        execution_profile_bytes("replay-v1")?,
+        BundleMemberRoleV1::ExecutionProfile,
+    ));
+    assert_eq!(
+        ConformanceBundleV1::materialize(
+            &inputs.profile,
+            BundleModeV1::Local,
+            inputs.members,
+            inputs.expected,
+        ),
+        Err(BundleContractErrorV1::ProfileInvalid)
+    );
+    Ok(())
+}
+
+const LOCAL_PROFILE_PATH: &str = "authority/execution-profiles/deterministic-local-v1.epf1";
+
+/// Insert a `replay-v1` EPF1 member after the Local one, with its descriptor.
+fn insert_replay_profile_member(archive: &mut [Value]) -> TestResult {
+    let bytes = execution_profile_bytes("replay-v1")?;
+    insert_replay_record(archive, &bytes)?;
+    insert_replay_descriptor(archive, &bytes)
+}
+
+fn insert_replay_record(archive: &mut [Value], bytes: &[u8]) -> TestResult {
+    let mut member = archive_member_fields(archive, LOCAL_PROFILE_PATH)?.clone();
+    member[0] = Value::Text(REPLAY_PROFILE_PATH.to_owned());
+    member[1] = Value::Bytes(bytes.to_vec());
+    let members = array_field(archive, 1, "archive members")?;
+    insert_after_path(members, LOCAL_PROFILE_PATH, member)
+}
+
+fn insert_replay_descriptor(archive: &mut [Value], bytes: &[u8]) -> TestResult {
+    let mut descriptor = archive_descriptor_fields(archive, LOCAL_PROFILE_PATH)?.clone();
+    descriptor[0] = Value::Text(REPLAY_PROFILE_PATH.to_owned());
+    descriptor[1] = Value::Integer(u64::try_from(bytes.len())?.into());
+    descriptor[2] = Value::Bytes(blake3::hash(bytes).as_bytes().to_vec());
+    let manifest = array_field(archive, 0, "manifest")?;
+    let descriptors = array_field(manifest, 4, "member descriptors")?;
+    insert_after_path(descriptors, LOCAL_PROFILE_PATH, descriptor)
+}
+
+fn insert_after_path(records: &mut Vec<Value>, path: &str, record: Vec<Value>) -> TestResult {
+    let position = records
+        .iter()
+        .position(|candidate| first_array_text(candidate) == Some(path))
+        .ok_or("the preceding record is absent")?;
+    records.insert(position + 1, Value::Array(record));
+    Ok(())
+}
+
+#[test]
+fn bundle_archives_with_a_replay_profile_member_are_rejected() -> TestResult {
+    let archive = mutate_archive(insert_replay_profile_member)?;
+    assert_eq!(
+        ConformanceBundleV1::from_canonical_cbor(&archive).err(),
+        Some(BundleContractErrorV1::ProfileInvalid)
+    );
+    assert_eq!(
+        verify_archive_independently(&archive),
+        Err(BundleContractErrorV1::ProfileInvalid)
+    );
+    Ok(())
 }
 
 fn encode_value(value: &Value) -> TestResult<Vec<u8>> {
