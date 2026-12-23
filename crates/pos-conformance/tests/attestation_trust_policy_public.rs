@@ -1458,6 +1458,7 @@ fn a_handover_moves_the_signer_to_the_named_key() -> TestResult {
 fn epochs_before_the_anchor_are_accepted_by_links() -> TestResult {
     let mut unknown = base()?;
     unknown.history_signing_roots.clear();
+    unknown.next_operator_public_key = Some(public(NEW_OPERATOR));
     let first = signed_by(unknown, OLD_OPERATOR)?;
     let second = successor(&first, 2, |_| {})?;
     assert_eq!(
