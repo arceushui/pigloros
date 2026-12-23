@@ -2501,13 +2501,37 @@ impl Gateway {
         self.restore_catch_up(timeline).await.map(|_| ())
     }
 
-    async fn restore_consent_history_for_revocation(
+    /// Reserve again, after a catch-up, a revocation the published state refused.
+    ///
+    /// A leased authority takes no reservation on a frozen Timeline, where the
+    /// journal's checks decide instead of the published state.
+    async fn reserve_after_catch_up(
         &self,
         timeline: TimelineId,
-    ) -> Result<(), GatewayError> {
-        self.restore_catch_up(timeline)
-            .await?
-            .ok_or(GatewayError::Store(CoreError::ErasureAccessFrozen))
+        revocation: &ConsentRevokedV1,
+        refusal: pos_core::ConsentError,
+    ) -> Result<Option<pos_core::ConsentRevocationReservation>, GatewayError> {
+        let leased = self.consent_authority.origin().generation().is_some();
+        let revoked = matches!(refusal, pos_core::ConsentError::Revoked);
+        if !(matches!(refusal, pos_core::ConsentError::NoConsent) || leased && revoked) {
+            return Err(Self::revocation_reservation_refusal(&refusal));
+        }
+        if self.restore_catch_up(timeline).await?.is_none() {
+            return leased
+                .then_some(None)
+                .ok_or(GatewayError::Store(CoreError::ErasureAccessFrozen));
+        }
+        if revoked {
+            return Err(Self::revocation_reservation_refusal(&refusal));
+        }
+        self.consent_authority
+            .begin_revocation_on_timeline(timeline, revocation)
+            .map(Some)
+            .map_err(|_| {
+                GatewayError::Store(CoreError::Storage(
+                    "consent revocation did not name an active grant".to_owned(),
+                ))
+            })
     }
 
     /// Restore the history of `timeline`, or `None` when it is frozen and
@@ -3331,19 +3355,11 @@ impl Gateway {
             .consent_authority
             .begin_revocation_on_timeline(timeline, &revocation)
         {
-            Ok(reservation) => reservation,
-            Err(pos_core::ConsentError::NoConsent) => {
-                self.restore_consent_history_for_revocation(timeline)
-                    .await?;
-                self.consent_authority
-                    .begin_revocation_on_timeline(timeline, &revocation)
-                    .map_err(|_| {
-                        GatewayError::Store(CoreError::Storage(
-                            "consent revocation did not name an active grant".to_owned(),
-                        ))
-                    })?
+            Ok(reservation) => Some(reservation),
+            Err(refusal) => {
+                self.reserve_after_catch_up(timeline, &revocation, refusal)
+                    .await?
             }
-            Err(error) => return Err(Self::revocation_reservation_refusal(&error)),
         };
         let scope = ingress_dedup_scope(revocation.subject_id);
         let event = match self

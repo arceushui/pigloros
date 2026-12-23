@@ -394,6 +394,7 @@ impl World {
         };
         self.store
             .append_consent_revocation(request, &signing, generation, sleep)
+            .map(|(appended, _)| appended)
     }
 
     fn append_body_once(

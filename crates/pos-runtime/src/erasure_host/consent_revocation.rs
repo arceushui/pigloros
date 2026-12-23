@@ -13,11 +13,12 @@ use pos_core::{ConsentLeaseGenerationV1, TimelineId};
 use pos_store::sqlite::{
     consent_revocation_signing::ConsentRevocationSigningV1,
     consent_revocation_types::{
-        ConsentRevocationAppendV1, ConsentRevocationIntentV1,
-        ConsentRevocationJournalErrorV1 as Refusal, ConsentRevocationPublishedStateV1,
-        ConsentRevocationRequestV1,
+        ConsentRevocationIntentV1, ConsentRevocationJournalErrorV1 as Refusal,
+        ConsentRevocationPublishedStateV1, ConsentRevocationRequestV1,
     },
-    consent_revocation_writers::{ConsentRevocationAppendRequestV1, RestampedPendingV1},
+    consent_revocation_writers::{
+        ConsentRevocationAppendRequestV1, ConsentRevocationAppendedV1, RestampedPendingV1,
+    },
 };
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 use std::time::Duration;
@@ -41,7 +42,7 @@ pub(super) trait ConsentRevocationJournalStoreV1 {
         signing: &ConsentRevocationSigningV1<'_>,
         generation: ConsentLeaseGenerationV1,
         sleep: &mut dyn FnMut(Duration),
-    ) -> Result<ConsentRevocationAppendV1, Refusal>;
+    ) -> Result<ConsentRevocationAppendedV1, Refusal>;
 
     /// Re-stamp the `Pending` row to `generation` and return it.
     fn restamp_pending_consent_revocation(
@@ -90,7 +91,7 @@ impl ConsentRevocationJournalStoreV1 for pos_store::sqlite::SqliteStore {
         signing: &ConsentRevocationSigningV1<'_>,
         generation: ConsentLeaseGenerationV1,
         sleep: &mut dyn FnMut(Duration),
-    ) -> Result<ConsentRevocationAppendV1, Refusal> {
+    ) -> Result<ConsentRevocationAppendedV1, Refusal> {
         Self::append_consent_revocation(self, request, signing, generation, sleep)
     }
 

@@ -178,7 +178,7 @@ impl Rig {
             revocation: (revoked(&self.grant, fence_seq), None),
             cleanup_scope: AppendDedupScope::from_keyed_hash([1; 32]),
             permit: crate::serving_permit(&self.authority),
-            reservation,
+            reservation: Some(reservation),
             authority: self.authority.clone(),
             reply,
         };
@@ -431,7 +431,7 @@ mod seam {
             permit: crate::serving_permit(authority),
             cleanup_scope: AppendDedupScope::from_keyed_hash([1; 32]),
             authority,
-            reservation: held,
+            reservation: Some(held),
         }
     }
 

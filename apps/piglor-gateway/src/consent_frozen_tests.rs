@@ -2,16 +2,18 @@
 //! fails closed on a frozen refusal without one.
 
 use pos_core::{
-    ConsentAuthorityStateV1, ConsentGate, ConsentQuarantineCauseV1, ConsentRevokedV1, CoreError,
-    EntityId, Kind, TimelineId, EVENT_TYPE_CONSENT_GRANTED_V1,
+    ConsentAuthorityStateV1, ConsentGate, ConsentLeaseGenerationV1, ConsentQuarantineCauseV1,
+    ConsentRevokedV1, CoreError, EntityId, Event, Kind, TimelineId, EVENT_TYPE_CONSENT_GRANTED_V1,
+    EVENT_TYPE_CONSENT_REVOKED_V1,
 };
 use pos_runtime::ErasureExecutionHostV1;
 use pos_store::sqlite::SqliteStore;
 
 use crate::consent_read::fixtures::{
-    grant_payload, new_ledger, open_frozen_host, policy, signer, FenceRow, Ledger, Signer,
-    TestResult, FROZEN_ROW, OWNER, UNREADABLE_ROW,
+    grant_payload, new_ledger, open_frozen_host, plant_fence_row, policy, signer, FenceRow, Ledger,
+    Signer, TestResult, FROZEN_ROW, OWNER, UNREADABLE_ROW,
 };
+use crate::profile_authority::{bind_leased_consent_authority, leased_consent_authority};
 use crate::{Gateway, GatewayError};
 
 struct Frozen {
@@ -175,5 +177,196 @@ async fn a_grant_held_in_memory_is_fenced_when_its_timeline_is_found_frozen() ->
         .await?;
     assert!(!grant_is_active(&frozen));
     drop(frozen);
+    Ok(())
+}
+
+const LEASE: u32 = 3;
+
+struct Leased {
+    gateway: Gateway,
+    path: String,
+    timeline: TimelineId,
+    subject: EntityId,
+    grantee: EntityId,
+    _directory: tempfile::TempDir,
+}
+
+impl Leased {
+    async fn revoke(&self, grantee: EntityId) -> Result<Event, GatewayError> {
+        let revocation = ConsentRevokedV1 {
+            subject_id: self.subject,
+            grantee_id: grantee,
+            grant_seq: 1,
+            fence_seq: 2,
+        };
+        self.gateway
+            .issue_consent_revocation(&self.timeline.to_string(), revocation)
+            .await
+    }
+
+    fn hold_grant(&self) {
+        let held = policy(self.subject, self.grantee, 1);
+        let _token = self.gateway.record_grant_for_test(self.timeline, &held);
+    }
+
+    fn count(&self, sql: &str) -> TestResult<i64> {
+        let connection = rusqlite::Connection::open(&self.path)?;
+        Ok(connection.query_row(sql, [], |row| row.get(0))?)
+    }
+
+    fn revoked_events(&self) -> TestResult<i64> {
+        self.count("SELECT count(*) FROM events WHERE event_type = 'consent.revoked.v1'")
+    }
+
+    fn committed_rows(&self) -> TestResult<i64> {
+        self.count("SELECT count(*) FROM consent_revocation_journal WHERE state = 2")
+    }
+
+    fn state(&self) -> ConsentAuthorityStateV1 {
+        self.gateway.consent_authority.state()
+    }
+}
+
+/// A Gateway as started again over a granted Timeline: a leased authority that
+/// has restored no grant, over a host that freezes the Timeline and plants
+/// `row` when `frozen`.
+fn leased_gateway(frozen: bool, row: Option<FenceRow>) -> TestResult<Leased> {
+    let (directory, path) = temp_store_path()?;
+    let store = SqliteStore::open(&path)?;
+    store.plant_consent_lease_generation_for_test(LEASE)?;
+    let (owner, gateway_signer) = (signer(OWNER, 1), signer("gateway-signer", 1));
+    let mut ledger = new_ledger(store, &[&owner, &gateway_signer])?;
+    let (subject, grantee) = (EntityId::new(), EntityId::new());
+    let payload = grant_payload(policy(subject, grantee, 1))?;
+    ledger.append(&owner, subject, EVENT_TYPE_CONSENT_GRANTED_V1, payload)?;
+    let timeline = ledger.timeline;
+    drop(ledger);
+
+    let mut host = ErasureExecutionHostV1::open_verified_empty(
+        pos_store::StoreConfig::Sqlite { path: path.clone() },
+        pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
+    )?;
+    host.install_consent_revocation_signer(gateway_signer.revocation_signer());
+    if frozen {
+        host.freeze_timeline_for_test(timeline);
+        plant_fence_row(&mut host, timeline, row)?;
+    }
+    let generation =
+        ConsentLeaseGenerationV1::new(u64::from(LEASE)).ok_or("lease generation is zero")?;
+    let authority = leased_consent_authority(generation);
+    bind_leased_consent_authority(&mut host, &authority)?;
+    let gate = host.containment_gate();
+    let permit = authority.serving_append_permit()?;
+    let gateway = Gateway::from_host_components(
+        crate::executor::StoreExecutor::new_with_erasure_host(host, permit)?,
+        tokio::sync::broadcast::channel(crate::EVENT_BUS_CAPACITY).0,
+        crate::GatewayLimits::LOCAL_DEFAULT,
+        false,
+        Ok(crate::gateway_empty_action_registry(
+            authority.clone(),
+            gate,
+        )),
+        authority,
+        crate::GatewayProtection::Unprotected,
+    )?;
+    Ok(Leased {
+        gateway,
+        path,
+        timeline,
+        subject,
+        grantee,
+        _directory: directory,
+    })
+}
+
+fn assert_one_revocation(leased: &Leased, committed: &Event) -> TestResult {
+    assert_eq!(
+        committed.event_type,
+        Kind::new(EVENT_TYPE_CONSENT_REVOKED_V1)
+    );
+    assert_eq!(committed.seq.as_u64(), 2);
+    assert_eq!(leased.revoked_events()?, 1);
+    assert_eq!(leased.committed_rows()?, 1);
+    assert_eq!(leased.state(), ConsentAuthorityStateV1::Serving);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_restarted_leased_gateway_revokes_once_on_a_frozen_timeline() -> TestResult {
+    let leased = leased_gateway(true, FROZEN_ROW)?;
+    let committed = leased.revoke(leased.grantee).await?;
+    assert_one_revocation(&leased, &committed)?;
+    assert!(matches!(
+        leased.revoke(leased.grantee).await,
+        Err(GatewayError::ConsentRevocationAlreadyRecorded)
+    ));
+    assert_eq!(leased.revoked_events()?, 1);
+    drop(leased);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_grant_held_over_an_unobserved_freeze_is_revoked_once() -> TestResult {
+    let leased = leased_gateway(true, FROZEN_ROW)?;
+    leased.hold_grant();
+    let committed = leased.revoke(leased.grantee).await?;
+    assert_one_revocation(&leased, &committed)?;
+    drop(leased);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_grant_fenced_by_an_observed_freeze_is_still_revoked_as_an_event() -> TestResult {
+    let leased = leased_gateway(true, FROZEN_ROW)?;
+    leased.hold_grant();
+    leased
+        .gateway
+        .restore_consent_history_locked(leased.timeline)
+        .await?;
+    let committed = leased.revoke(leased.grantee).await?;
+    assert_one_revocation(&leased, &committed)?;
+    drop(leased);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_leased_revocation_of_an_absent_grant_on_a_frozen_timeline_is_refused() -> TestResult {
+    let leased = leased_gateway(true, FROZEN_ROW)?;
+    let refused = leased.revoke(EntityId::new()).await;
+    assert!(matches!(
+        refused,
+        Err(GatewayError::Store(CoreError::Storage(message)))
+            if message == "consent revocation did not name an active grant"
+    ));
+    assert_eq!(leased.revoked_events()?, 0);
+    assert_eq!(leased.committed_rows()?, 0);
+    assert_eq!(leased.state(), ConsentAuthorityStateV1::Serving);
+    drop(leased);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_leased_revocation_on_a_freeze_without_a_fence_row_quarantines() -> TestResult {
+    let leased = leased_gateway(true, None)?;
+    assert!(leased.revoke(leased.grantee).await.is_err());
+    assert_eq!(leased.revoked_events()?, 0);
+    assert_eq!(
+        leased.state(),
+        ConsentAuthorityStateV1::Quarantined(ConsentQuarantineCauseV1::Unknown)
+    );
+    drop(leased);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_second_leased_revocation_on_an_unfrozen_timeline_is_already_recorded() -> TestResult {
+    let leased = leased_gateway(false, None)?;
+    let committed = leased.revoke(leased.grantee).await?;
+    assert_one_revocation(&leased, &committed)?;
+    assert!(matches!(
+        leased.revoke(leased.grantee).await,
+        Err(GatewayError::ConsentRevocationAlreadyRecorded)
+    ));
+    drop(leased);
     Ok(())
 }

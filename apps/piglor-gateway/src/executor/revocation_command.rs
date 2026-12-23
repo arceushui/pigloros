@@ -35,7 +35,7 @@ pub(super) struct RevocationAppend<'a> {
     pub(super) cleanup_scope: AppendDedupScope,
     pub(super) authority: &'a ConsentAuthority,
     #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
-    pub(super) reservation: &'a RefCell<ConsentRevocationReservation>,
+    pub(super) reservation: Option<&'a RefCell<ConsentRevocationReservation>>,
 }
 
 /// The session that `append` revokes.
@@ -287,15 +287,18 @@ pub(super) fn revoke_on_store(
 }
 
 fn revoke(store: &mut ExecutorStore, append: &RevocationAppend<'_>) -> Result<Event, CoreError> {
-    store
-        .protected_logical_head(append.timeline)
-        .and_then(|head| {
+    let leased = append.authority.origin().generation().is_some();
+    match store.protected_logical_head(append.timeline) {
+        // A frozen Timeline refuses the head read; the journal reads the head itself.
+        Err(CoreError::ErasureAccessFrozen) if leased => revoke_on_store(store, append),
+        head => head.and_then(|head| {
             if append.revocation.fence_seq == head.as_u64().saturating_add(1) {
                 revoke_on_store(store, append)
             } else {
                 Err(CoreError::Storage(FENCE_MISMATCH.to_owned()))
             }
-        })
+        }),
+    }
 }
 
 pub(super) fn publish_revocation(
@@ -316,37 +319,43 @@ pub(super) fn publish_revocation(
 
 fn settle_revocation(
     result: Result<Event, CoreError>,
-    reservation: ConsentRevocationReservation,
+    reservation: Option<ConsentRevocationReservation>,
     (authority, timeline, revocation): (&ConsentAuthority, TimelineId, &ConsentRevokedV1),
     reply: oneshot::Sender<Result<Event, StoreExecutorError>>,
 ) {
-    match result {
-        Ok(event) => match publish_revocation(
-            reservation,
-            authority,
-            timeline,
-            revocation,
-            event.seq.as_u64(),
-        ) {
-            Ok(()) => drop(reply.send(Ok(event))),
-            Err(_) => drop(reply.send(Err(StoreExecutorError::Store(CoreError::Storage(
-                "consent revocation session disappeared after append".to_owned(),
-            ))))),
-        },
+    let settled = match result {
+        Ok(event) => reservation
+            .map_or(Ok(()), |reservation| {
+                publish_revocation(
+                    reservation,
+                    authority,
+                    timeline,
+                    revocation,
+                    event.seq.as_u64(),
+                )
+            })
+            .map(|()| event)
+            .map_err(|_| {
+                CoreError::Storage("consent revocation session disappeared after append".to_owned())
+            }),
         Err(error) => {
-            let _was_pending = reservation.abort_durable();
-            drop(reply.send(Err(StoreExecutorError::Store(error))));
+            let _was_pending = reservation.map(ConsentRevocationReservation::abort_durable);
+            Err(error)
         }
-    }
+    };
+    drop(reply.send(settled.map_err(StoreExecutorError::Store)));
 }
 
 /// Revoke one grant under the reservation the caller took for it.
+///
+/// A leased authority takes none on a frozen Timeline, where no grant is
+/// published and the journal's own checks decide.
 pub(super) struct RevokeConsentCommand {
     pub(super) timeline: TimelineId,
     pub(super) revocation: (ConsentRevokedV1, Option<CorrelationId>),
     pub(super) cleanup_scope: AppendDedupScope,
     pub(super) permit: ConsentAppendPermit,
-    pub(super) reservation: ConsentRevocationReservation,
+    pub(super) reservation: Option<ConsentRevocationReservation>,
     pub(super) authority: ConsentAuthority,
     pub(super) reply: oneshot::Sender<Result<Event, StoreExecutorError>>,
 }
@@ -362,7 +371,7 @@ impl WorkerCommandV1 for RevokeConsentCommand {
             authority,
             reply,
         } = *self;
-        let reservation = RefCell::new(reservation);
+        let reservation = reservation.map(RefCell::new);
         let result = revoke(
             &mut state.store,
             &RevocationAppend {
@@ -373,12 +382,12 @@ impl WorkerCommandV1 for RevokeConsentCommand {
                 cleanup_scope,
                 authority: &authority,
                 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
-                reservation: &reservation,
+                reservation: reservation.as_ref(),
             },
         );
         settle_revocation(
             result,
-            reservation.into_inner(),
+            reservation.map(RefCell::into_inner),
             (&authority, timeline, &revocation),
             reply,
         );
@@ -388,7 +397,7 @@ impl WorkerCommandV1 for RevokeConsentCommand {
         let Self {
             reservation, reply, ..
         } = *self;
-        let _was_pending = reservation.abort_durable();
+        let _was_pending = reservation.map(ConsentRevocationReservation::abort_durable);
         drop(reply.send(Err(StoreExecutorError::DeadlineExceeded)));
     }
 }

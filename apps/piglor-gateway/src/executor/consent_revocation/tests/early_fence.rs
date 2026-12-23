@@ -111,7 +111,7 @@ fn a_panic_while_the_command_runs_rolls_the_early_fence_back() {
             revocation: (world.revocation(2), None),
             cleanup_scope: scope(),
             permit,
-            reservation,
+            reservation: Some(reservation),
             authority: authority.clone(),
             reply,
         })
@@ -153,7 +153,7 @@ fn a_queued_command_dropped_before_it_runs_rolls_the_early_fence_back() {
         revocation: (world.revocation(2), None),
         cleanup_scope: scope(),
         permit,
-        reservation,
+        reservation: Some(reservation),
         authority: authority.clone(),
         reply,
     }));

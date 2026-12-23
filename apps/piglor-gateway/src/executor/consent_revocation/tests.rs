@@ -406,7 +406,7 @@ fn dispatch(store: &mut ExecutorStore, authority: &ConsentAuthority) -> Result<E
             permit: ok(authority.serving_append_permit()),
             cleanup_scope: scope(),
             authority,
-            reservation: &reservation,
+            reservation: Some(&reservation),
         },
     )
 }
@@ -453,7 +453,7 @@ fn frozen_run(
             permit,
             cleanup_scope: scope(),
             authority: &authority,
-            reservation: &reservation,
+            reservation: Some(&reservation),
         },
     );
     assert!(reservation.into_inner().abort_durable());
@@ -465,10 +465,9 @@ fn frozen_run(
 fn a_commit_on_a_timeline_frozen_afterwards_fences_without_quarantine() {
     let world = world();
     let (result, authority) = frozen_run(&world, FROZEN_ROW);
-    assert!(matches!(
-        result,
-        Err(CoreError::Storage(message)) if message == COMMITTED_ON_FROZEN
-    ));
+    let event = ok(result);
+    assert_eq!(event.event_type, Kind::new(EVENT_TYPE_CONSENT_REVOKED_V1));
+    assert_eq!(event.seq.as_u64(), 2);
     assert_eq!(authority.state(), ConsentAuthorityStateV1::Serving);
     assert!(is_fenced(&world, &authority));
     assert_eq!(world.journal_rows(2), 1);
@@ -500,23 +499,118 @@ fn a_frozen_read_back_with_an_unreadable_fence_row_quarantines() {
     unverified_freeze_quarantines(UNREADABLE_ROW);
 }
 
+fn frozen_executor(
+    world: &World,
+    authority: &ConsentAuthority,
+    row: Option<FenceRow>,
+) -> StoreExecutor {
+    let permit = ok(authority.serving_append_permit());
+    let mut host = world.reading_host(authority, true);
+    host.freeze_timeline_for_test(world.timeline);
+    ok(plant_fence_row(&mut host, world.timeline, row));
+    ok(StoreExecutor::new_with_erasure_host(host, permit))
+}
+
+/// Revoke the grant at `grant_seq` with no reservation, as for an authority
+/// that restored no grant on the frozen Timeline.
+async fn send_unreserved(
+    executor: &StoreExecutor,
+    world: &World,
+    authority: &ConsentAuthority,
+    grant_seq: u64,
+) -> Revoked {
+    let revocation = ConsentRevokedV1 {
+        grant_seq,
+        ..world.revocation(2)
+    };
+    executor
+        .revoke_consent(
+            world.timeline,
+            (revocation, None),
+            scope(),
+            ok(authority.serving_append_permit()),
+            None,
+            authority.clone(),
+        )
+        .await
+}
+
 #[tokio::test]
-async fn a_timeline_frozen_before_the_command_releases_the_reservation() {
+async fn a_timeline_frozen_before_the_command_commits_under_its_reservation() {
     let world = world();
     let authority = leased();
     let permit = ok(authority.serving_append_permit());
-    let host = world.bound_host(permit);
-    host.freeze_timeline_for_test(world.timeline);
-    let executor = ok(StoreExecutor::new_with_erasure_host(host, permit));
+    let executor = frozen_executor(&world, &authority, FROZEN_ROW);
     let (result, token) = reserve_and_append_with(&executor, &world, &authority, (permit, 2)).await;
-    assert!(result.is_err());
+    let event = ok(result);
+    assert_eq!(event.seq.as_u64(), 2);
     assert_eq!(authority.state(), ConsentAuthorityStateV1::Serving);
-    assert!(grant_valid(&world, &authority, &token, 1));
-    assert!(authority
-        .begin_revocation_on_timeline(world.timeline, &world.revocation(2))
-        .is_ok());
-    assert_eq!(world.journal_rows(1) + world.revoked_events(), 0);
+    assert!(!grant_valid(&world, &authority, &token, 1));
+    assert!(is_fenced(&world, &authority));
+    assert_eq!(world.journal_rows(2), 1);
+    assert_eq!(world.revoked_events(), 1);
     drop(executor);
+}
+
+#[tokio::test]
+async fn a_frozen_revocation_without_a_reservation_commits_one_event() {
+    let world = world();
+    let authority = leased();
+    let executor = frozen_executor(&world, &authority, FROZEN_ROW);
+    let event = ok(send_unreserved(&executor, &world, &authority, 1).await);
+    assert_eq!(event.event_type, Kind::new(EVENT_TYPE_CONSENT_REVOKED_V1));
+    assert_eq!(event.seq.as_u64(), 2);
+    let again = send_unreserved(&executor, &world, &authority, 1).await;
+    assert_eq!(storage_message(&again), ALREADY_RECORDED);
+    assert_eq!(authority.state(), ConsentAuthorityStateV1::Serving);
+    assert_eq!(world.journal_rows(2), 1);
+    assert_eq!(world.revoked_events(), 1);
+    drop(executor);
+}
+
+#[tokio::test]
+async fn a_frozen_revocation_of_an_absent_grant_is_no_consent() {
+    let world = world();
+    let authority = leased();
+    let executor = frozen_executor(&world, &authority, FROZEN_ROW);
+    let result = send_unreserved(&executor, &world, &authority, 7).await;
+    assert_eq!(storage_message(&result), NO_ACTIVE_GRANT);
+    assert_eq!(authority.state(), ConsentAuthorityStateV1::Serving);
+    assert_eq!(world.journal_rows(1) + world.journal_rows(2), 0);
+    assert_eq!(world.journal_rows(3), 1);
+    assert_eq!(world.revoked_events(), 0);
+    drop(executor);
+}
+
+#[tokio::test]
+async fn a_frozen_revocation_without_a_fence_row_quarantines() {
+    let world = world();
+    let authority = leased();
+    let executor = frozen_executor(&world, &authority, None);
+    let result = send_unreserved(&executor, &world, &authority, 1).await;
+    assert!(is_quarantined(&result));
+    assert_eq!(
+        authority.state(),
+        ConsentAuthorityStateV1::Quarantined(ConsentQuarantineCauseV1::Unknown)
+    );
+    drop(executor);
+}
+
+#[test]
+fn a_frozen_read_back_of_an_event_this_port_did_not_append_is_an_error() {
+    let world = world();
+    let authority = leased();
+    let permit = ok(authority.serving_append_permit());
+    let mut host = world.bound_host(permit);
+    host.freeze_timeline_for_test(world.timeline);
+    ok(plant_fence_row(&mut host, world.timeline, FROZEN_ROW));
+    let mut port = host_port(&mut host, &authority, generation(), (permit, None));
+    let unread = port.read_back(world.timeline, EventId::new());
+    assert!(matches!(
+        unread,
+        Err(CoreError::Storage(message)) if message == COMMITTED_ON_FROZEN
+    ));
+    assert_eq!(authority.state(), ConsentAuthorityStateV1::Serving);
 }
 
 #[tokio::test]
@@ -830,7 +924,7 @@ fn a_resync_that_cannot_read_the_timeline_quarantines_and_keeps_the_reservation(
     let held = RefCell::new(reserved_session(&world, &authority));
     let mut host = world.bound_host(permit);
     let mut port = host_port(&mut host, &authority, generation(), (permit, None));
-    let error = port.resynced(TimelineId::new(), "unread", &held);
+    let error = port.resynced(TimelineId::new(), "unread", Some(&held));
     assert!(matches!(
         error,
         CoreError::ConsentAuthority(ConsentAuthorityErrorV1::Quarantined)

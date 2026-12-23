@@ -61,6 +61,7 @@ impl World {
         };
         self.store
             .append_consent_revocation(append, &signing, self.g1, &mut no_sleep)
+            .map(|(appended, _)| appended)
     }
 
     /// The committed revocation Event on `timeline` verifies against the registry and the

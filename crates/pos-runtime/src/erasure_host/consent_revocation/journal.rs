@@ -11,11 +11,12 @@ use pos_crypto::key_roles::{sign_timeline_event_for_registered_role, SigningKeyM
 use pos_store::sqlite::consent_revocation_coordinator::PendingConsentRevocationV1;
 use pos_store::sqlite::consent_revocation_signing::ConsentRevocationSigningV1;
 use pos_store::sqlite::consent_revocation_types::{
-    ConsentRevocationAppendV1, ConsentRevocationIntentV1,
-    ConsentRevocationJournalErrorV1 as Refusal, ConsentRevocationPublishedStateV1,
-    ConsentRevocationRequestV1,
+    ConsentRevocationIntentV1, ConsentRevocationJournalErrorV1 as Refusal,
+    ConsentRevocationPublishedStateV1, ConsentRevocationRequestV1,
 };
-use pos_store::sqlite::consent_revocation_writers::ConsentRevocationAppendRequestV1;
+use pos_store::sqlite::consent_revocation_writers::{
+    ConsentRevocationAppendRequestV1, ConsentRevocationAppendedV1,
+};
 use std::time::Duration;
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -149,7 +150,7 @@ impl ConsentRevocationJournalV1<'_> {
         request: &ConsentRevocationAppendRequestV1,
         generation: ConsentLeaseGenerationV1,
         sleep: &mut dyn FnMut(Duration),
-    ) -> Result<ConsentRevocationAppendV1, Refusal> {
+    ) -> Result<ConsentRevocationAppendedV1, Refusal> {
         self.signer
             .ok_or(Refusal::SigningIdentityUnavailable)
             .and_then(|signer| {

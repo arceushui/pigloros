@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use pos_core::{
     AppendDedupScope, ConsentAppendPermit, ConsentLeaseGenerationV1, ErasureProtectedOperationV1,
-    EventDraft, EventId, TimelineId,
+    Event, EventDraft, EventId, TimelineId,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -117,10 +117,17 @@ impl From<Attempt> for Refusal {
     }
 }
 
+/// The I3 outcome and, when this call appended it, the revocation Event.
+///
+/// A frozen Timeline refuses reading the Event back, so the writer hands it on.
+pub type ConsentRevocationAppendedV1 = (ConsentRevocationAppendV1, Option<Event>);
+
 /// What an I3 transaction committed.
 enum Decision {
     /// The outcome the caller receives.
     Done(ConsentRevocationAppendV1),
+    /// This transaction appended the revocation Event.
+    Committed(Box<Event>),
     /// The abort to `SessionResolved` committed; the caller still receives `NoConsent`.
     NoConsent,
 }
@@ -716,7 +723,7 @@ impl SqliteStore {
         signing: &ConsentRevocationSigningV1<'_>,
         generation: ConsentLeaseGenerationV1,
         sleep: &mut dyn FnMut(Duration),
-    ) -> Result<ConsentRevocationAppendV1, Refusal> {
+    ) -> Result<ConsentRevocationAppendedV1, Refusal> {
         require(
             self.consent_permits.gateway() == Some(request.permit),
             Refusal::Authority(ConsentAuthorityErrorV1::LeaseFenced),
@@ -739,7 +746,7 @@ impl SqliteStore {
         request: &ConsentRevocationAppendRequestV1,
         signing: &ConsentRevocationSigningV1<'_>,
         generation: ConsentLeaseGenerationV1,
-    ) -> Result<ConsentRevocationAppendV1, Attempt> {
+    ) -> Result<ConsentRevocationAppendedV1, Attempt> {
         self.validated_erasure_gate()
             .map_err(gate_refusal)
             .and_then(|gate| {
@@ -751,7 +758,13 @@ impl SqliteStore {
             })
             .and_then(std::convert::identity)
             .and_then(|decision| match decision {
-                Decision::Done(appended) => Ok(appended),
+                Decision::Done(appended) => Ok((appended, None)),
+                Decision::Committed(event) => Ok((
+                    ConsentRevocationAppendV1::Receipt(ConsentRevocationReceiptV1::Committed {
+                        event_id: event.id,
+                    }),
+                    Some(*event),
+                )),
                 Decision::NoConsent => Err(Attempt::Failed(Refusal::NoConsent)),
             })
     }
@@ -923,22 +936,18 @@ impl SqliteStore {
                     params![request.cleanup_scope.as_bytes().as_slice()],
                 )
                 .map_err(Refusal::from)
-                .map(|_| event.id)
+                .map(|_| event)
             })
         })
-        .and_then(|event_id| {
+        .and_then(|event| {
             conn.execute(
                 "UPDATE consent_revocation_journal SET state = 2, event_id = ?1
                  WHERE operation_id = ?2 AND state = 1",
-                params![event_id.to_string(), row.operation_id.as_bytes().as_slice()],
+                params![event.id.to_string(), row.operation_id.as_bytes().as_slice()],
             )
             .map_err(Refusal::from)
             .and_then(|changed| require(changed == 1, Refusal::Corrupt))
-            .map(|()| {
-                Decision::Done(ConsentRevocationAppendV1::Receipt(
-                    ConsentRevocationReceiptV1::Committed { event_id },
-                ))
-            })
+            .map(|()| Decision::Committed(Box::new(event)))
         })
     }
 }

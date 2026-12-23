@@ -1945,9 +1945,10 @@ impl StoreExecutor {
         revocation: (ConsentRevokedV1, Option<CorrelationId>),
         cleanup_scope: AppendDedupScope,
         permit: ConsentAppendPermit,
-        reservation: ConsentRevocationReservation,
+        reservation: impl Into<Option<ConsentRevocationReservation>>,
         authority: ConsentAuthority,
     ) -> Result<Event, StoreExecutorError> {
+        let reservation = reservation.into();
         submit!(self, |reply| Command::Action(Box::new(
             RevokeConsentCommand {
                 timeline,
@@ -4520,7 +4521,7 @@ mod tests {
             revocation: (revocation, None),
             cleanup_scope: AppendDedupScope::from_keyed_hash([0; 32]),
             permit: crate::serving_permit(&authority),
-            reservation,
+            reservation: Some(reservation),
             authority: authority.clone(),
             reply,
         })
@@ -5355,7 +5356,7 @@ mod tests {
                 revocation: (revocation, None),
                 cleanup_scope: AppendDedupScope::from_keyed_hash([0; 32]),
                 permit: crate::serving_permit(&authority),
-                reservation,
+                reservation: Some(reservation),
                 authority: authority.clone(),
                 reply,
             })),

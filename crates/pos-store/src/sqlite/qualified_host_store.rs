@@ -28,12 +28,12 @@ use super::consent_authority_fence::{
 };
 use super::consent_revocation_signing::ConsentRevocationSigningV1;
 use super::consent_revocation_types::{
-    ConsentRevocationAppendV1, ConsentRevocationIntentV1,
-    ConsentRevocationJournalErrorV1 as Refusal, ConsentRevocationPublishedStateV1,
-    ConsentRevocationRequestV1,
+    ConsentRevocationIntentV1, ConsentRevocationJournalErrorV1 as Refusal,
+    ConsentRevocationPublishedStateV1, ConsentRevocationRequestV1,
 };
 use super::consent_revocation_writers::{
-    ConsentRevocationAppendRequestV1, RestampedPendingV1, BACKOFF_MILLIS,
+    ConsentRevocationAppendRequestV1, ConsentRevocationAppendedV1, RestampedPendingV1,
+    BACKOFF_MILLIS,
 };
 use super::erasure_fence_ready::{ErasureFenceNotReadyV1, ErasureFenceReadyV1};
 use super::owner_store_binding::{OwnerStoreSpanV1, QualifiedSqliteStoreV1};
@@ -554,7 +554,7 @@ impl QualifiedHostStoreV1 {
         signing: &ConsentRevocationSigningV1<'_>,
         generation: ConsentLeaseGenerationV1,
         sleep: &mut dyn FnMut(Duration),
-    ) -> Result<ConsentRevocationAppendV1, Refusal> {
+    ) -> Result<ConsentRevocationAppendedV1, Refusal> {
         self.call_with(sleep, |store, sleep| {
             store.append_consent_revocation(request, signing, generation, sleep)
         })

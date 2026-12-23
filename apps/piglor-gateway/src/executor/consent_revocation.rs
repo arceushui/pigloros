@@ -46,6 +46,7 @@ struct HostPort<'a> {
     correlation: Option<CorrelationId>,
     reserved: Option<u64>,
     settled: Option<ConsentReservationV1>,
+    committed: Option<Event>,
 }
 
 const COMMITTED_ON_FROZEN: &str =
@@ -134,7 +135,7 @@ impl HostPort<'_> {
 
     fn read_back(&mut self, timeline: TimelineId, event_id: EventId) -> Result<Event, CoreError> {
         match self.committed_event(timeline, event_id) {
-            Err(CoreError::ErasureAccessFrozen) => Err(self.frozen_commit(timeline)),
+            Err(CoreError::ErasureAccessFrozen) => self.frozen_commit(timeline),
             Err(error) => {
                 self.authority.quarantine(ConsentQuarantineCauseV1::Unknown);
                 Err(error)
@@ -165,23 +166,28 @@ impl HostPort<'_> {
             .unwrap_or(false)
     }
 
-    fn frozen_commit(&mut self, timeline: TimelineId) -> CoreError {
+    /// The Event this port appended, once a verified fence row explains why
+    /// it cannot be read back.
+    fn frozen_commit(&mut self, timeline: TimelineId) -> Result<Event, CoreError> {
         if self.fence_row_verified(timeline)
             && restore_catch_up(self.authority, timeline, None, None).is_ok()
         {
-            return CoreError::Storage(COMMITTED_ON_FROZEN.to_owned());
+            let missing = || CoreError::Storage(COMMITTED_ON_FROZEN.to_owned());
+            return self.committed.take().ok_or_else(missing);
         }
-        self.quarantined()
+        Err(self.quarantined())
     }
 
     fn resynced(
         &mut self,
         timeline: TimelineId,
         message: &str,
-        held: &RefCell<ConsentRevocationReservation>,
+        held: Option<&RefCell<ConsentRevocationReservation>>,
     ) -> CoreError {
         if self.catch_up_timeline(timeline, None).is_ok() {
-            held.borrow_mut().release_resynced();
+            if let Some(held) = held {
+                held.borrow_mut().release_resynced();
+            }
             return CoreError::Storage(message.to_owned());
         }
         self.quarantined()
@@ -191,7 +197,7 @@ impl HostPort<'_> {
         &mut self,
         timeline: TimelineId,
         outcome: Result<ConsentRevocationResolutionV1, Refusal>,
-        held: &RefCell<ConsentRevocationReservation>,
+        held: Option<&RefCell<ConsentRevocationReservation>>,
     ) -> Result<Event, CoreError> {
         match outcome {
             Ok(ConsentRevocationResolutionV1::Committed { event_id }) => {
@@ -224,6 +230,10 @@ impl ConsentRevocationPortV1 for HostPort<'_> {
         let request = self.append_request(pending)?;
         self.with_journal(|journal, generation| {
             journal.append(&request, generation, &mut std::thread::sleep)
+        })
+        .map(|(appended, committed)| {
+            self.committed = committed;
+            appended
         })
     }
 
@@ -303,6 +313,7 @@ const fn host_port<'a>(
         correlation,
         reserved: None,
         settled: None,
+        committed: None,
     }
 }
 
@@ -317,11 +328,13 @@ fn run_on_host(
         generation,
         (append.permit, append.correlation),
     );
-    let outcome = run_consent_revocation(
-        &mut port,
-        &request_of(append),
-        ConsentRevocationPublishedStateV1::Active,
-    );
+    // Without a reservation the Timeline is frozen and no grant is published there.
+    let published = append
+        .reservation
+        .map_or(ConsentRevocationPublishedStateV1::Frozen, |_| {
+            ConsentRevocationPublishedStateV1::Active
+        });
+    let outcome = run_consent_revocation(&mut port, &request_of(append), published);
     port.reply(append.timeline, outcome, append.reservation)
 }
 
