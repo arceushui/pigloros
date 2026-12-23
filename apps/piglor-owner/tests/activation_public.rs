@@ -334,6 +334,9 @@ fn the_last_startup_steps_refuse_in_order_and_then_admit() -> TestResult {
     let key = fixture.state_leaf().join(APPEND_MAC_KEY_FILE_NAME);
     let ledger = fixture.state_leaf().join(LEDGER);
     fs::remove_file(&ledger)?;
+    let lock = fixture.state_leaf().join(ENCRYPTOR_LOCK);
+    fs::write(&lock, b"")?;
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o600))?;
     alter_store(
         &fixture,
         "ALTER TABLE erasure_fence_rows RENAME TO hidden_rows",
@@ -374,5 +377,19 @@ fn the_last_startup_steps_refuse_in_order_and_then_admit() -> TestResult {
     let (code, env) = plain(&fixture, "enroll");
     assert_eq!((code, env.stderr.is_empty()), (0, true));
     assert_eq!(startup_work(&fixture)?, (0, 0));
+    Ok(())
+}
+
+#[test]
+fn a_destruction_that_cannot_resume_is_refused_before_any_ceremony() -> TestResult {
+    let fixture = Installed::uninstalled()?;
+    fixture.pend_under_own_authorization(fixture.subject)?;
+    fixture.install()?;
+    refuses(
+        &fixture,
+        attended(&fixture),
+        CliError::DestructionRetryLater,
+    );
+    assert_eq!(startup_work(&fixture)?, (0, 1));
     Ok(())
 }

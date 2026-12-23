@@ -77,6 +77,24 @@ fn only_a_real_terminal_satisfies_the_requirement() {
 }
 
 #[test]
+fn a_rejected_descriptor_is_not_kept() -> TestResult {
+    let root = tempfile::tempdir()?;
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)?;
+    grantpt(&master)?;
+    unlockpt(&master)?;
+    let name = ptsname(&master, Vec::new())?;
+    let link = root.path().join("tty");
+    std::os::unix::fs::symlink("/dev/null", &link)?;
+    let mut env = env_with(root.path(), link.to_str().ok_or("path")?, None, None);
+    assert_eq!(env.require_terminal(), Err(CliError::InterfaceUnavailable));
+    std::fs::remove_file(&link)?;
+    std::os::unix::fs::symlink(name.to_str()?, &link)?;
+    assert_eq!(env.require_terminal(), Ok(()));
+    drop(master);
+    Ok(())
+}
+
+#[test]
 fn the_required_terminal_is_the_one_used_afterwards() -> TestResult {
     let root = tempfile::tempdir()?;
     with_device(root.path())?;

@@ -74,14 +74,14 @@ impl LinuxEnv {
             .open(&self.tty)
     }
 
-    /// A blocking handle on the one terminal this environment opens.
+    /// A blocking handle on the terminal; a real terminal is opened only once.
     fn tty_handle(&mut self) -> io::Result<File> {
         let held = match self.held_tty.take() {
             Some(held) => held,
             None => Arc::new(self.open_tty()?),
         };
         let handle = held.try_clone();
-        self.held_tty = Some(held);
+        self.held_tty = Some(held).filter(|file| isatty(file));
         // The PIN prompt leaves the shared file description nonblocking.
         handle.inspect(|file| {
             fcntl_setfl(file, OFlags::empty()).ok();
