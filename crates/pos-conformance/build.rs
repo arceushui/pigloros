@@ -374,6 +374,7 @@ struct DraftAuthorityDeclaration {
     minimum_versions: Vec<DraftMinimumVersion>,
     previous_trust_policy_snapshot_digest: Option<String>,
     execution_profiles: Vec<DraftExecutionProfile>,
+    replay_execution_profiles: Vec<DraftExecutionProfile>,
 }
 
 #[derive(serde::Deserialize)]
@@ -415,16 +416,14 @@ struct DraftExecutionProfile {
 
 #[derive(Clone, Copy, Eq, PartialEq, serde::Deserialize)]
 enum DraftReproducibilityClass {
-    ProfileRecomputation,
-    CrossProfileConformance,
+    RecordedReplay = 0,
+    ProfileRecomputation = 1,
+    CrossProfileConformance = 2,
 }
 
 impl DraftReproducibilityClass {
     const fn wire_code(self) -> u64 {
-        match self {
-            Self::ProfileRecomputation => 1,
-            Self::CrossProfileConformance => 2,
-        }
+        self as u64
     }
 }
 
@@ -735,42 +734,61 @@ fn expected_source_paths(
 }
 
 #[cfg(target_os = "linux")]
-fn inventoried_sources(
+fn check_source_file_count(file_count: usize) -> Result<(), io::Error> {
+    if file_count > MAX_SOURCE_FILE_COUNT {
+        return Err(invalid_data(format!(
+            "SHA-256 source inventory exceeds the {MAX_SOURCE_FILE_COUNT}-file limit: {file_count} files"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn open_inventoried_source(
+    root: &CatalogRoot,
+    relative: &str,
+) -> Result<(OwnedFd, u64), io::Error> {
+    let opened = open_fixture_relative(root, relative, "SHA-256 inventoried source", false)?;
+    let declared_size = fixture_file_size(&opened, relative, "SHA-256 inventoried source")?;
+    Ok((opened, declared_size))
+}
+
+#[cfg(target_os = "linux")]
+fn bounded_source_total(total_size: u64, declared_size: u64) -> Result<u64, io::Error> {
+    let next_total_size = total_size
+        .checked_add(declared_size)
+        .ok_or_else(|| invalid_data("SHA-256 inventoried source size total overflowed"))?;
+    if next_total_size > MAX_SOURCE_TOTAL_SIZE {
+        return Err(invalid_data(format!(
+            "SHA-256 inventoried sources exceed the {MAX_SOURCE_TOTAL_SIZE}-byte cumulative limit"
+        )));
+    }
+    Ok(next_total_size)
+}
+
+#[cfg(target_os = "linux")]
+fn check_declared_source_sizes(
+    root: &CatalogRoot,
+    entries: &BTreeMap<String, [u8; 32]>,
+) -> Result<(), io::Error> {
+    let mut declared_total_size = 0_u64;
+    for relative in entries.keys() {
+        let (_opened, declared_size) = open_inventoried_source(root, relative)?;
+        declared_total_size = bounded_source_total(declared_total_size, declared_size)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn read_inventoried_sources(
     root: &CatalogRoot,
     entries: &BTreeMap<String, [u8; 32]>,
 ) -> Result<BTreeMap<String, Vec<u8>>, io::Error> {
-    if entries.len() > MAX_SOURCE_FILE_COUNT {
-        return Err(invalid_data(format!(
-            "SHA-256 source inventory exceeds the {MAX_SOURCE_FILE_COUNT}-file limit: {} files",
-            entries.len()
-        )));
-    }
-    let mut declared_total_size = 0_u64;
-    for relative in entries.keys() {
-        let opened = open_fixture_relative(root, relative, "SHA-256 inventoried source", false)?;
-        let declared_size = fixture_file_size(&opened, relative, "SHA-256 inventoried source")?;
-        declared_total_size = declared_total_size
-            .checked_add(declared_size)
-            .ok_or_else(|| invalid_data("SHA-256 inventoried source size total overflowed"))?;
-        if declared_total_size > MAX_SOURCE_TOTAL_SIZE {
-            return Err(invalid_data(format!(
-                "SHA-256 inventoried sources exceed the {MAX_SOURCE_TOTAL_SIZE}-byte cumulative limit"
-            )));
-        }
-    }
     let mut retained_total_size = 0_u64;
     let mut sources = BTreeMap::new();
     for relative in entries.keys() {
-        let opened = open_fixture_relative(root, relative, "SHA-256 inventoried source", false)?;
-        let declared_size = fixture_file_size(&opened, relative, "SHA-256 inventoried source")?;
-        let next_total_size = retained_total_size
-            .checked_add(declared_size)
-            .ok_or_else(|| invalid_data("SHA-256 inventoried source size total overflowed"))?;
-        if next_total_size > MAX_SOURCE_TOTAL_SIZE {
-            return Err(invalid_data(format!(
-                "SHA-256 inventoried sources exceed the {MAX_SOURCE_TOTAL_SIZE}-byte cumulative limit"
-            )));
-        }
+        let (opened, declared_size) = open_inventoried_source(root, relative)?;
+        let next_total_size = bounded_source_total(retained_total_size, declared_size)?;
         let bytes = read_opened_fixture(
             opened,
             declared_size,
@@ -781,6 +799,16 @@ fn inventoried_sources(
         sources.insert(relative.clone(), bytes);
     }
     Ok(sources)
+}
+
+#[cfg(target_os = "linux")]
+fn inventoried_sources(
+    root: &CatalogRoot,
+    entries: &BTreeMap<String, [u8; 32]>,
+) -> Result<BTreeMap<String, Vec<u8>>, io::Error> {
+    check_source_file_count(entries.len())?;
+    check_declared_source_sizes(root, entries)?;
+    read_inventoried_sources(root, entries)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1469,22 +1497,46 @@ fn profile_paths(
 }
 
 #[cfg(target_os = "linux")]
-fn profile_manifests(root: &CatalogRoot) -> Result<Vec<String>, Box<dyn Error>> {
+fn profile_root_unreadable(error: rustix::io::Errno) -> io::Error {
+    invalid_data(format!("profile root cannot be read: {error}"))
+}
+
+#[cfg(target_os = "linux")]
+fn profile_root_entries(root: &CatalogRoot) -> Result<Dir, io::Error> {
     let profiles_directory = open_fixture_relative(root, "profiles", "profile root", true)?;
+    Dir::read_from(&profiles_directory).map_err(profile_root_unreadable)
+}
+
+#[cfg(target_os = "linux")]
+fn profile_entry_name(entry: &rustix_fs::DirEntry) -> Result<Option<&str>, io::Error> {
+    let entry_name = std::str::from_utf8(entry.file_name().to_bytes())
+        .map_err(|_| invalid_data("profile directory name must be UTF-8"))?;
+    Ok((entry_name != "." && entry_name != "..").then_some(entry_name))
+}
+
+#[cfg(target_os = "linux")]
+fn profile_directory_manifest(root: &CatalogRoot, entry_name: &str) -> Result<String, io::Error> {
+    let directory = format!("profiles/{entry_name}");
+    let _opened_directory = open_fixture_relative(root, &directory, "profile directory", true)?;
+    Ok(format!("{directory}/profile.json"))
+}
+
+#[cfg(target_os = "linux")]
+fn profile_manifest_entry(
+    root: &CatalogRoot,
+    entry: Result<rustix_fs::DirEntry, rustix::io::Errno>,
+) -> Result<Option<String>, io::Error> {
+    let entry = entry.map_err(profile_root_unreadable)?;
+    profile_entry_name(&entry)?
+        .map(|entry_name| profile_directory_manifest(root, entry_name))
+        .transpose()
+}
+
+#[cfg(target_os = "linux")]
+fn profile_manifests(root: &CatalogRoot) -> Result<Vec<String>, Box<dyn Error>> {
     let mut profile_manifests = Vec::new();
-    for entry in Dir::read_from(&profiles_directory)
-        .map_err(|error| invalid_data(format!("profile root cannot be read: {error}")))?
-    {
-        let entry =
-            entry.map_err(|error| invalid_data(format!("profile root cannot be read: {error}")))?;
-        let entry_name = std::str::from_utf8(entry.file_name().to_bytes())
-            .map_err(|_| invalid_data("profile directory name must be UTF-8"))?;
-        if entry_name == "." || entry_name == ".." {
-            continue;
-        }
-        let directory = format!("profiles/{entry_name}");
-        let _opened_directory = open_fixture_relative(root, &directory, "profile directory", true)?;
-        profile_manifests.push(format!("{directory}/profile.json"));
+    for entry in profile_root_entries(root)? {
+        profile_manifests.extend(profile_manifest_entry(root, entry)?);
     }
     Ok(profile_manifests)
 }
@@ -1911,6 +1963,71 @@ fn emit_catalog(profiles: &[ProfilePaths]) -> Result<String, std::fmt::Error> {
     Ok(generated)
 }
 
+const fn draft_profile_identity_is_closed(profile: &DraftExecutionProfile) -> bool {
+    !profile.profile_id.is_empty()
+        && !profile.semantic_version.is_empty()
+        && !profile.network_allowed
+        && profile.capability_ids.is_empty()
+        && profile.previous_profile_digest.is_none()
+}
+
+const fn draft_profile_rules_are_declared(profile: &DraftExecutionProfile) -> bool {
+    !profile.architecture_rules.is_empty()
+        && !profile.numeric_rules.is_empty()
+        && !profile.scheduler_driver_order.is_empty()
+        && !profile.tick_policy.is_empty()
+        && !profile.schemas_and_upcasters.is_empty()
+}
+
+fn draft_profile_limits_are_valid(profile: &DraftExecutionProfile) -> bool {
+    !profile.artifact_rules.is_empty()
+        && profile.deterministic_budgets.iter().all(|limit| *limit > 0)
+        && profile.allowed_operational_differences.len() <= 64
+        && !profile.minimum_evaluator_version.is_empty()
+        && !profile.maximum_evaluator_version.is_empty()
+}
+
+fn draft_profile_is_valid(
+    profile: &DraftExecutionProfile,
+    classes: &[DraftReproducibilityClass],
+) -> bool {
+    draft_profile_identity_is_closed(profile)
+        && draft_profile_rules_are_declared(profile)
+        && draft_profile_limits_are_valid(profile)
+        && profile.reproducibility_classes == classes
+}
+
+fn draft_profile_array_is_valid(
+    profiles: &[DraftExecutionProfile],
+    ids: &[&str],
+    classes: &[DraftReproducibilityClass],
+) -> bool {
+    let declared = profiles
+        .iter()
+        .map(|profile| profile.profile_id.as_str())
+        .collect::<BTreeSet<_>>();
+    profiles.len() == ids.len()
+        && declared == ids.iter().copied().collect()
+        && profiles
+            .iter()
+            .all(|profile| draft_profile_is_valid(profile, classes))
+}
+
+fn draft_profile_arrays_are_valid(declaration: &DraftAuthorityDeclaration) -> bool {
+    draft_profile_array_is_valid(
+        &declaration.execution_profiles,
+        &["deterministic-air-gapped-v1", "deterministic-local-v1"],
+        &[
+            DraftReproducibilityClass::ProfileRecomputation,
+            DraftReproducibilityClass::CrossProfileConformance,
+        ],
+    ) && draft_profile_array_is_valid(
+        &declaration.replay_execution_profiles,
+        &["replay-v1"],
+        &[DraftReproducibilityClass::RecordedReplay],
+    )
+}
+
 fn draft_authority(
     snapshots: &SourceSnapshots,
 ) -> Result<(DraftAuthorityDeclaration, [u8; 32]), io::Error> {
@@ -1922,35 +2039,6 @@ fn draft_authority(
                 "Draft authority declaration is invalid at {relative}: {error}"
             ))
         })?;
-    let declared_profile_ids = declaration
-        .execution_profiles
-        .iter()
-        .map(|profile| profile.profile_id.as_str())
-        .collect::<BTreeSet<_>>();
-    let profiles_are_valid = declared_profile_ids
-        == BTreeSet::from(["deterministic-air-gapped-v1", "deterministic-local-v1"])
-        && declaration.execution_profiles.iter().all(|profile| {
-            !profile.profile_id.is_empty()
-                && !profile.semantic_version.is_empty()
-                && !profile.network_allowed
-                && profile.capability_ids.is_empty()
-                && !profile.architecture_rules.is_empty()
-                && !profile.numeric_rules.is_empty()
-                && !profile.scheduler_driver_order.is_empty()
-                && !profile.tick_policy.is_empty()
-                && !profile.schemas_and_upcasters.is_empty()
-                && !profile.artifact_rules.is_empty()
-                && profile.deterministic_budgets.iter().all(|limit| *limit > 0)
-                && profile.allowed_operational_differences.len() <= 64
-                && !profile.minimum_evaluator_version.is_empty()
-                && !profile.maximum_evaluator_version.is_empty()
-                && profile.previous_profile_digest.is_none()
-                && profile.reproducibility_classes
-                    == [
-                        DraftReproducibilityClass::ProfileRecomputation,
-                        DraftReproducibilityClass::CrossProfileConformance,
-                    ]
-        });
     if declaration.magic != "DFA1"
         || declaration.version != 1
         || declaration.lifecycle != "Draft"
@@ -1973,7 +2061,7 @@ fn draft_authority(
             .iter()
             .any(|minimum| minimum.artifact_kind.is_empty() || minimum.semantic_version.is_empty())
         || declaration.previous_trust_policy_snapshot_digest.is_some()
-        || !profiles_are_valid
+        || !draft_profile_arrays_are_valid(&declaration)
     {
         return Err(invalid_data("Draft authority declaration is inconsistent"));
     }
@@ -2153,6 +2241,29 @@ fn emit_draft_execution_profiles(
         &declaration.execution_profiles,
         include_policy_constants,
     )?;
+    emit_draft_replay_execution_profiles(
+        generated,
+        source_type,
+        declaration,
+        include_policy_constants,
+    )
+}
+
+fn emit_draft_replay_execution_profiles(
+    generated: &mut String,
+    source_type: &str,
+    declaration: &DraftAuthorityDeclaration,
+    include_policy_constants: bool,
+) -> Result<(), std::fmt::Error> {
+    if include_policy_constants {
+        emit_execution_profile_table(
+            generated,
+            "DRAFT_REPLAY_EXECUTION_PROFILES",
+            source_type,
+            &declaration.replay_execution_profiles,
+            include_policy_constants,
+        )?;
+    }
     Ok(())
 }
 
