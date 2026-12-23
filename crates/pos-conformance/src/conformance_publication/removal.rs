@@ -154,6 +154,9 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
     /// Remove a retired report, profile, fixture bundle or evaluator binary after both CRT1
     /// bounds are met, and return the tombstone and the anchor of the checkpoint that binds it.
     ///
+    /// A report's subject artifact, limitations text and evaluator release have no retention of
+    /// their own: they go with the last report that names them.
+    ///
     /// A removal that stopped after its checkpoint is completed by calling this again with that
     /// checkpoint's anchor: the existing tombstone is returned and every entry already gone
     /// counts as removed. Once a report's tombstone is checkpointed the report no longer
@@ -202,7 +205,9 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             (removal, anchor)
         };
         let entries = match target {
-            Target::Report(report_digest) => self.report_entries(&report_digest)?,
+            Target::Report(report_digest) => {
+                self.report_entries(writing.manifest_root(), &report_digest)?
+            }
             Target::Object(object) => vec![StoreEntryV1::Object(object)],
         };
         for entry in &entries {
@@ -281,15 +286,29 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         root: Option<[u8; 32]>,
         object: PublishedObjectV1,
     ) -> Result<(), ConformancePublicationErrorV1> {
+        self.reports_binding(root, object)?
+            .first()
+            .map_or(Ok(()), |report| {
+                Err(ConformancePublicationErrorV1::StillReferenced(*report))
+            })
+    }
+
+    /// The digests of the published reports that bind `object` in the field of its kind.
+    fn reports_binding(
+        &self,
+        root: Option<[u8; 32]>,
+        object: PublishedObjectV1,
+    ) -> Result<Vec<[u8; 32]>, ConformancePublicationErrorV1> {
+        let mut reports = Vec::new();
         for code in object.kind.reference_codes() {
             let prefix = reference_prefix(*code, &object.name);
-            if let Some(key) = self.manifest_keys(root, &prefix)?.into_keys().next() {
+            for key in self.manifest_keys(root, &prefix)?.into_keys() {
                 let mut report = [0; 32];
                 report.copy_from_slice(&key[prefix.len()..]);
-                return Err(ConformancePublicationErrorV1::StillReferenced(report));
+                reports.push(report);
             }
         }
-        Ok(())
+        Ok(reports)
     }
 
     fn commit_tombstone<R: KeyRegistrySigningPortV1>(
@@ -319,32 +338,45 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         self.commit(writing, content, update, signer)
     }
 
-    /// The entries of a report to delete, the index last. An index that does not decode, or
-    /// that names another report, is deleted without an attestation, whose name it cannot give
-    /// for this report, and an index that is already gone is still listed so that a leftover
-    /// staging directory is cleaned.
+    /// The entries of a report to delete: its attestation, the objects no other report names,
+    /// and last the index, which names them when a stopped removal is repeated. An index that
+    /// does not decode, or that names another report, is deleted alone, because it cannot give
+    /// the names for this report, and an index that is already gone is still listed so that a
+    /// leftover staging directory is cleaned.
     fn report_entries(
         &self,
+        root: Option<[u8; 32]>,
         report_digest: &[u8; 32],
     ) -> Result<Vec<StoreEntryV1>, ConformancePublicationErrorV1> {
-        let attestation = self
+        let index_entry = StoreEntryV1::ReportIndex(*report_digest);
+        let index = self
             .store
-            .read(
-                &StoreEntryV1::ReportIndex(*report_digest),
-                MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1,
-            )?
+            .read(&index_entry, MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1)?
             .and_then(|bytes| ConformancePublicationIndexV1::from_canonical_cbor(&bytes).ok())
-            .filter(|index| index.report_digest == *report_digest)
-            .map(|index| {
-                StoreEntryV1::Object(PublishedObjectV1 {
-                    kind: PublishedObjectKindV1::ReportAttestation,
-                    name: index.attestation_object,
-                })
-            });
-        Ok(attestation
-            .into_iter()
-            .chain([StoreEntryV1::ReportIndex(*report_digest)])
-            .collect())
+            .filter(|index| index.report_digest == *report_digest);
+        let mut entries = Vec::new();
+        if let Some(index) = index {
+            entries.push(StoreEntryV1::Object(PublishedObjectV1 {
+                kind: PublishedObjectKindV1::ReportAttestation,
+                name: index.attestation_object,
+            }));
+            for (kind, name) in [
+                (PublishedObjectKindV1::SubjectArtifact, index.subject_object),
+                (PublishedObjectKindV1::Limitations, index.limitations_object),
+                (
+                    PublishedObjectKindV1::EvaluatorRelease,
+                    index.evaluator_release_object,
+                ),
+            ] {
+                let object = PublishedObjectV1 { kind, name };
+                let binding = self.reports_binding(root, object)?;
+                if binding.iter().all(|report| report == report_digest) {
+                    entries.push(StoreEntryV1::Object(object));
+                }
+            }
+        }
+        entries.push(index_entry);
+        Ok(entries)
     }
 }
 

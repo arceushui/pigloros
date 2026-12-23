@@ -467,7 +467,7 @@ fn a_report_with_an_undecodable_index_can_still_be_removed() -> TestResult {
 
 #[test]
 fn a_leftover_report_staging_directory_is_cleaned_after_the_index_is_gone() -> TestResult {
-    let (sandbox, inputs, record) = stopped_report_removal(1)?;
+    let (sandbox, inputs, record) = stopped_report_removal(4)?;
     let report = inputs.report.report_digest;
     let reports = sandbox.path("store").join("reports");
     let staging = reports.join(format!(".removing-reports-{}", hex(&report)));
@@ -1268,5 +1268,122 @@ fn a_tombstone_field_of_the_wrong_type_is_refused() -> TestResult {
             "{position}"
         );
     }
+    Ok(())
+}
+
+/// Whether the store holds the subject artifact, the limitations text and the evaluator release
+/// of `inputs`.
+fn report_objects(sandbox: &Sandbox, inputs: &Inputs) -> [bool; 3] {
+    [
+        ("subject", inputs.report.subject_artifact_digest),
+        ("limitations", inputs.report.limitations_digest),
+        ("evaluator-release", blake3_of(&inputs.evaluator_release)),
+    ]
+    .map(|(directory, name)| object_dir(sandbox, directory, &name).exists())
+}
+
+/// Retire the report of `inputs` as the next record of `history` and remove it.
+fn retire_and_remove(
+    sandbox: &Sandbox,
+    publisher: &mut Publisher,
+    inputs: &Inputs,
+    history: &mut ConformanceHistoryV1,
+) -> TestResult {
+    let record = retention(ArtifactKind::Report, inputs.report.report_digest)?;
+    *history = history
+        .clone()
+        .append(Kind::Retention, record.record_digest);
+    let bytes = record.to_canonical_cbor()?;
+    publish_records(sandbox, publisher, inputs, history, &[&bytes])?;
+    let profile = inputs.report.profile_digest;
+    remove(sandbox, publisher, &record, profile, "2027-01-01", 2)??;
+    Ok(())
+}
+
+/// A second report over the same subject artifact, limitations text and evaluator release.
+fn sharing_report() -> TestResult<Inputs> {
+    Inputs::build(LIMITATIONS, 7, |report| report.report_id = [2; 16])
+}
+
+#[test]
+fn objects_of_a_report_go_with_the_last_report_that_names_them() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let mut publisher = sandbox.publisher()?;
+    let inputs = Inputs::new()?;
+    let other = sharing_report()?;
+    inputs.publish(&mut publisher, sandbox.anchor()?)?;
+    other.publish(&mut publisher, sandbox.anchor()?)?;
+    let mut history = ConformanceHistoryV1::new(inputs.report.profile_digest);
+
+    retire_and_remove(&sandbox, &mut publisher, &inputs, &mut history)?;
+    assert_eq!(report_objects(&sandbox, &other), [true; 3]);
+    let report = other.report.report_digest;
+    assert!(publisher
+        .verify_published_report_v1(&report, other.pins, sandbox.anchor()?)
+        .is_ok());
+
+    retire_and_remove(&sandbox, &mut publisher, &other, &mut history)?;
+    assert_eq!(report_objects(&sandbox, &other), [false; 3]);
+    // The other objects of a report have their own retention, or are permanent.
+    for (directory, name) in [
+        ("profile", inputs.report.profile_digest),
+        ("fixture-bundle", inputs.report.fixture_bundle_digest),
+        ("evaluator", inputs.report.evaluator_binary_digest),
+        ("build-provenance", blake3_of(&inputs.build_provenance)),
+    ] {
+        assert!(
+            object_dir(&sandbox, directory, &name).exists(),
+            "{directory}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn an_object_no_other_report_names_goes_while_the_shared_ones_stay() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let mut publisher = sandbox.publisher()?;
+    let inputs = Inputs::new()?;
+    let own_text = [LIMITATIONS, b"More limits.\n"].concat();
+    let other = Inputs::build(&own_text, 7, |report| report.report_id = [2; 16])?;
+    inputs.publish(&mut publisher, sandbox.anchor()?)?;
+    other.publish(&mut publisher, sandbox.anchor()?)?;
+    let mut history = ConformanceHistoryV1::new(inputs.report.profile_digest);
+    retire_and_remove(&sandbox, &mut publisher, &inputs, &mut history)?;
+    assert_eq!(report_objects(&sandbox, &inputs), [true, false, true]);
+    assert_eq!(report_objects(&sandbox, &other), [true; 3]);
+    Ok(())
+}
+
+#[test]
+fn a_report_removal_stopped_at_any_deletion_is_completed_by_repeating_it() -> TestResult {
+    // The attestation, the three objects and the index.
+    for allowed in 0..5 {
+        let (sandbox, inputs, record) = stopped_report_removal(allowed)?;
+        let profile = inputs.report.profile_digest;
+        let mut resumed = resume_publisher(&sandbox)?;
+        remove(&sandbox, &mut resumed, &record, profile, "2027-01-01", 2)??;
+        assert_eq!(report_objects(&sandbox, &inputs), [false; 3], "{allowed}");
+        let report = hex(&inputs.report.report_digest);
+        assert!(!sandbox.path("store/reports").join(report).exists());
+        let attestation = blake3_of(&inputs.envelope);
+        assert!(!object_dir(&sandbox, "attestation", &attestation).exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn objects_another_report_took_up_after_a_stopped_removal_are_kept() -> TestResult {
+    let (sandbox, inputs, record) = stopped_report_removal(0)?;
+    let other = sharing_report()?;
+    let mut resumed = resume_publisher(&sandbox)?;
+    other.publish(&mut resumed, sandbox.anchor()?)?;
+    let profile = inputs.report.profile_digest;
+    remove(&sandbox, &mut resumed, &record, profile, "2027-01-01", 2)??;
+    assert_eq!(report_objects(&sandbox, &other), [true; 3]);
+    let report = other.report.report_digest;
+    assert!(resumed
+        .verify_published_report_v1(&report, other.pins, sandbox.anchor()?)
+        .is_ok());
     Ok(())
 }

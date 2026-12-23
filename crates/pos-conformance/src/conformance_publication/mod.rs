@@ -145,6 +145,9 @@ impl PublishedObjectKindV1 {
     /// The space 3 field codes under which a report binds a removable object of this kind.
     pub(crate) const fn reference_codes(self) -> &'static [u8] {
         match self {
+            Self::SubjectArtifact => &[1],
+            Self::Limitations => &[9],
+            Self::EvaluatorRelease => &[11],
             Self::Profile => &[2],
             Self::FixtureBundle => &[5],
             Self::EvaluatorBinary => &[7],
