@@ -333,6 +333,72 @@ class ProducerShellTests(unittest.TestCase):
         result = self.record(process.pid)
         self.assertEqual(result.returncode, 1)
 
+    def orphan_scan(self, proc: pathlib.Path) -> subprocess.CompletedProcess:
+        return self.shell.run(f'orphan_processes "{proc}"', COLLECTOR)
+
+    def proc_entry(self, proc: pathlib.Path, pid: int, *argv: str) -> None:
+        (proc / str(pid)).mkdir(parents=True)
+        (proc / str(pid) / "cmdline").write_bytes(b"".join(arg.encode() + b"\0" for arg in argv))
+
+    def test_the_orphan_scan_lists_only_the_fixtures_orphan(self):
+        fixture = (ROOT / "apps/pos-sandbox-evidence-adapter/src/fixture.rs").read_text()
+        milliseconds = re.search(r'ORPHAN_MILLISECONDS: &str = "(\d+)"', fixture).group(1)
+        self.assertIn('.args(["idle", ORPHAN_MILLISECONDS])', fixture)
+        proc = self.base / "proc"
+        self.proc_entry(proc, 7, "/adapter", "idle", milliseconds)
+        self.proc_entry(proc, 8, "/root/adapter", "idle", milliseconds)
+        self.proc_entry(proc, 9, "/adapter", "terminal-straggler")
+        self.proc_entry(proc, 10, "/other-adapter", "idle", milliseconds)
+        self.proc_entry(proc, 11)
+        result = self.orphan_scan(proc)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sorted(result.stdout.splitlines()), [
+            f"7\t/adapter idle {milliseconds}", f"8\t/root/adapter idle {milliseconds}"])
+
+    def test_the_orphan_scan_finds_a_real_process(self):
+        (self.base / "idle").write_text("read -r _\n")
+        process = subprocess.Popen(["/adapter", "idle", "600000"], executable=shutil.which("bash"),
+                                   cwd=self.base, stdin=subprocess.PIPE)
+        self.addCleanup(lambda: (process.kill(), process.wait(), process.stdin.close()))
+        result = self.orphan_scan(pathlib.Path("/proc"))
+        self.assertIn(f"{process.pid}\t/adapter idle 600000", result.stdout.splitlines())
+
+    def test_the_orphan_scan_fails_on_a_process_it_cannot_read(self):
+        proc = self.base / "proc"
+        self.proc_entry(proc, 7, "init")
+        (proc / "8" / "cmdline").mkdir(parents=True)
+        self.assertEqual(self.orphan_scan(proc).returncode, 1)
+
+    def test_the_orphan_scan_fails_when_it_cannot_write_a_match(self):
+        proc = self.base / "proc"
+        self.proc_entry(proc, 7, "/adapter", "idle", "600000")
+        result = self.shell.run(f'status=0\norphan_processes "{proc}" >/dev/full || status=$?\necho "$status" >&2',
+                                COLLECTOR)
+        self.assertEqual(result.stderr.splitlines()[-1], "1", result.stderr)
+
+    def test_the_orphan_scan_fails_when_it_reads_no_process(self):
+        self.assertEqual(self.orphan_scan(self.base / "empty").returncode, 1)
+
+    def test_the_orphan_scan_skips_a_process_that_exited(self):
+        proc = self.base / "proc"
+        self.proc_entry(proc, 7, "init")
+        self.proc_entry(proc, 8, "gone")
+        self.shell.stub("tr", f'input="$(cat)"; [[ ${{input}} != gone* ]] || {{ rm -r "{proc}/8"; exit 1; }}')
+        result = self.orphan_scan(proc)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_the_straggler_case_records_how_the_scan_ended(self):
+        case = self.base / "daemon" / "straggler"
+        case.mkdir(parents=True)
+        self.shell.stub("systemctl", "echo 42")
+        self.shell.stub("journalctl", "true")
+        self.shell.stub("pos-sandboxd-conformance", "true")
+        for body, status in (("printf 'found\\n'", "0\n"), ("return 1", "1\n")):
+            with self.subTest(status=status):
+                self.shell.out(f'orphan_processes() {{ {body}; }}\ncd "{self.base}"\n'
+                               'execute_case daemon/straggler . 0', COLLECTOR)
+                self.assertEqual((case / "straggler-scan-status").read_text(), status)
+
     def test_readback_records_digests_or_the_whole_read_error(self):
         import check_qemu_closure_evidence as checker
         root = self.base / "root"
