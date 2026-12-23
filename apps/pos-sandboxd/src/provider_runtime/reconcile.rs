@@ -58,6 +58,7 @@ use tokio::time::Instant;
 use super::endpoint::{open_parent, DIRECTORY_OPEN, RESOLVE, SANDBOX_STATE};
 use super::port::{AttemptNetwork, ExecutePort};
 use super::{ProviderRuntimeError, RuntimeAuthority};
+use crate::timing::timed;
 use crate::{
     fb_tunnels_isolated, reconcile_restart, AttemptCleanupDeadlines, AttemptLifecycle,
     CleanupBudget, ControlFloor, EgressProbe, EgressPropertyProbe, HostEgress, LocalEgressProbe,
@@ -316,10 +317,17 @@ where
                 deadline,
             ))
             .map_err(ReconcileError::from)
-            .and_then(|reconciled| sweep_staging(&swept).map(|()| reconciled))
-            .and_then(|reconciled| sweep_captures(&captures, &store, ROOT).map(|()| reconciled))
             .and_then(|reconciled| {
-                SystemdAttemptRegistry::open()
+                timed("sweep staging directory", || sweep_staging(&swept)).map(|()| reconciled)
+            })
+            .and_then(|reconciled| {
+                timed("sweep capture store", || {
+                    sweep_captures(&captures, &store, ROOT)
+                })
+                .map(|()| reconciled)
+            })
+            .and_then(|reconciled| {
+                timed("open attempt registry", SystemdAttemptRegistry::open)
                     .map_err(ReconcileError::from)
                     .map(|registry| {
                         let ledger = ledger(limits, floor);
