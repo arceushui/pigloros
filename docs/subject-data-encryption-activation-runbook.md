@@ -181,7 +181,8 @@ Gateway loads its signer.
 The installer checks the preconditions, registers the Gateway signer (identity
 `piglor-gateway`, role `TimelineIntegritySigning`, epoch 1 on a new registry), then creates
 the coordination directory. From then on an ordinary open of the store is refused, so
-`migrate-mode` and the other commands that open a store that way no longer work on it. If it
+`migrate-mode` without `--owner-store` and the other commands that open a store that way no
+longer work on it ([section 6](#6-serve-the-installed-store) gives the owner-store form). If it
 fails after the registration, rerun it with the same seed.
 
 ## 6. Serve the installed store
@@ -216,6 +217,19 @@ Stop it with Ctrl-C (`SIGINT`), which drains the Gateway and closes the store.
 
 After testing, remove the hand-made directories under `/run/credentials`; they hold a copy
 of the signer seed.
+
+To change the execution mode of the installed store, stop `serve` and the owner commands, then
+run the owner-store form of `migrate-mode`. Only `--owner-store` selects it:
+
+```bash
+"$GATEWAY" migrate-mode --owner-store "$DB" \
+  --from gateway-mode-local-v1 --to gateway-mode-air-gapped-v1
+```
+
+It takes the lock inside the coordination directory exclusively, so it refuses with
+`protected store mode lock unavailable` while the store is in use. It needs no signer
+credential. A target without network refuses a store whose Local Principal holds the network
+capability.
 
 ## 7. Owner commands
 
@@ -345,14 +359,14 @@ Result:       PASS / FAIL
 | `credential unavailable` / `credential invalid` | The credential directory: it must pass section 4 and hold only the signer |
 | `the revocation signer credential is unavailable or invalid` | The signer file itself: it must be a regular file, mode `0400`, owned by the effective user, at most 32 bytes |
 | `a composed listener is outside the execution mode's ingress`, `a network-bearing feature requires its --network-grant`, `the execution mode accepts no --network-grant`, `LEDGER_SOURCE must be a local filesystem path`, `air-gapped-no-route refused the Air-Gapped mode: ...` | Execution-mode predicates, checked before the store. See the Gateway README |
-| `protected store mode lock unavailable` | The lock inside the coordination directory is missing or unsafe (the store is not installed) or cannot be taken. The sibling lock of `migrate-mode` and the installer is a different lock |
+| `protected store mode lock unavailable` | The lock inside the coordination directory is missing or unsafe (the store is not installed) or cannot be taken. The sibling lock of `migrate-mode` without `--owner-store` and of the installer is a different lock |
 | `gateway consent lease held` | Another Gateway serves this store. Run one |
 | `gateway consent lease unavailable` / `protected owner store unavailable` | The store is not installed, or a section 3 precondition fails |
 | `protected owner store mode binding refused` | The store was never bound. Recreate the test store and run 5.1 first |
 | `the owner store has no active Gateway revocation signer` | The registry holds none. Register it with the installer before installation; an installed store has no command for this |
 | `the revocation signing seed is not 32 bytes`, `signing key does not match the registered identity` and other key registry texts | Use the registered seed |
 | `the erasure host is not ready with reconciled fence rows` | Host recovery did not reconcile the erasure fence rows. Keep the store and report it |
-| `store is bound to another execution mode; run migrate-mode` | Pass the bound `--profile`. `migrate-mode` cannot open an installed store (section 10), despite the text |
+| `store is bound to another execution mode; run migrate-mode, or migrate-mode --owner-store for a store served with --owner-store` | Pass the bound `--profile`, or change the mode as in section 6 |
 | `the owner store records no local principal` | Provisioning (5.2) was not done before installation |
 | `consent revocation recovery failed: ...` | An interrupted revocation could not be completed. Keep the store and report it |
 
@@ -397,7 +411,3 @@ These are not specified or not implemented. Do not work around them on a real st
 7. **Consent quarantine** after startup is reported only as HTTP `503`; restart the Gateway.
    No operator surface reports the cause.
 8. **Uninstall and backup/restore** of an installed store have no documented procedure.
-9. **Mode migration of an installed store.** `migrate-mode` opens the store the ordinary
-   way, which an installed store refuses
-   (`store execution-mode binding failed: gateway mode binding is unavailable`), although
-   the serve refusal for a wrong `--profile` says to run it.
