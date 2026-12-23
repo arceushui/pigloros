@@ -15,8 +15,8 @@ class OwnerBridgeLockTests(unittest.TestCase):
         self.lock = {
             "package": [
                 {"name": "rustix", "version": "0.38.44"},
-                {"name": "rustix", "version": "1.1.6", "source": SOURCE, "checksum": CHECKSUM},
-                {"name": "pos-owner-bridge", "dependencies": ["rustix 1.1.6"]},
+                {"name": "rustix", "version": "1.1.7", "source": SOURCE, "checksum": CHECKSUM},
+                {"name": "pos-owner-bridge", "dependencies": ["rustix 1.1.7"]},
             ]
         }
         self.owner = {"target": {TARGET: {"dependencies": {
@@ -33,7 +33,11 @@ class OwnerBridgeLockTests(unittest.TestCase):
         for field in ["version", "source", "checksum"]:
             lock = copy.deepcopy(self.lock)
             lock["package"][1][field] = "unapproved"
-            self.assertTrue(check(lock, self.owner, self.workspace), field)
+            self.assertIn(
+                "expected exactly rustix 1.1.7 with the source/checksum accepted by ADR-110 E23",
+                check(lock, self.owner, self.workspace),
+                field,
+            )
         for index in [1, 2]:
             for duplicate in [False, True]:
                 lock = copy.deepcopy(self.lock)
@@ -42,7 +46,7 @@ class OwnerBridgeLockTests(unittest.TestCase):
                 else:
                     lock["package"].pop(index)
                 self.assertTrue(check(lock, self.owner, self.workspace))
-        for dependencies in [["rustix 0.38.44"], ["rustix 1.1.6", "rustix 0.38.44"]]:
+        for dependencies in [["rustix 0.38.44"], ["rustix 1.1.7", "rustix 0.38.44"]]:
             self.lock["package"][2]["dependencies"] = dependencies
             self.assertTrue(check(self.lock, self.owner, self.workspace))
 
@@ -66,11 +70,11 @@ class OwnerBridgeLockTests(unittest.TestCase):
                         continue
                     owner = copy.deepcopy(self.owner)
                     table = owner if target is None else owner["target"].setdefault(target, {})
-                    table.setdefault(kind, {})[name] = {"package": "rustix", "version": "1.1.6"}
+                    table.setdefault(kind, {})[name] = {"package": "rustix", "version": "1.1.7"}
                     self.assertTrue(check(self.lock, owner, self.workspace), (target, kind, name))
 
     def test_workspace_features_stay_unchanged(self):
-        for field, value in [("version", "1.1.6"), ("default-features", True), ("features", ["fs", "std", "process"])]:
+        for field, value in [("version", "1.1.7"), ("default-features", True), ("features", ["fs", "std", "process"])]:
             workspace = copy.deepcopy(self.workspace)
             workspace["workspace"]["dependencies"]["rustix"][field] = value
             self.assertTrue(check(self.lock, self.owner, workspace))
@@ -209,7 +213,7 @@ class CtapLockTests(unittest.TestCase):
         self.assertEqual(check_ctap(self.lock, self.ctap, self.workspace), [])
         lock = copy.deepcopy(self.lock)
         for package in lock["package"][-2:]:
-            package["dependencies"].append("rustix 1.1.6")
+            package["dependencies"].append("rustix 1.1.7")
         self.assertEqual(check_ctap(lock, self.with_rustix(), self.workspace), [])
 
     def test_workspace_pins_are_exact(self):
@@ -284,7 +288,7 @@ class CtapLockTests(unittest.TestCase):
 
     def test_rustix_consumers_resolve_only_the_pinned_release(self):
         for consumer in [-2, -1]:
-            for dependencies in [["rustix 0.38.44"], ["rustix 1.1.6", "rustix 0.38.44"], ["rustix 1.1.6", "rustix 1.1.6"]]:
+            for dependencies in [["rustix 0.38.44"], ["rustix 1.1.7", "rustix 0.38.44"], ["rustix 1.1.7", "rustix 1.1.7"]]:
                 lock = copy.deepcopy(self.lock)
                 lock["package"][consumer]["dependencies"].extend(dependencies)
                 self.assertTrue(check_ctap(lock, self.ctap, self.workspace), (consumer, dependencies))
