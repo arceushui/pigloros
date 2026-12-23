@@ -38,7 +38,11 @@ mod tests {
     };
 
     const DIRECTORY: &str = "PIGLOROS_GATEWAY_PEER_DIRECTORY";
+    const DUMP: &str = "PIGLOROS_GATEWAY_PEER_DUMP";
     const HELD: &str = "PEER-HELD";
+    /// The start of every line the peer reports.
+    const REPORT: &str = "PEER-";
+    const END: &str = "PEER-END";
     const DONE: &str = "PEER-DONE";
     /// The total wait for one line of the peer, and for its exit.
     const BOUND: Duration = Duration::from_mins(2);
@@ -52,7 +56,7 @@ mod tests {
     }
 
     impl Peer {
-        fn spawn(directory: &Path) -> TestResult<Self> {
+        fn spawn(directory: &Path, role: Option<(&str, &str)>) -> TestResult<Self> {
             let mut child = Command::new(std::env::current_exe()?)
                 .args([
                     "--exact",
@@ -61,6 +65,7 @@ mod tests {
                     "--test-threads=1",
                 ])
                 .env(DIRECTORY, directory)
+                .envs(role)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()?;
@@ -96,6 +101,18 @@ mod tests {
             let stdin = self.child.stdin.as_mut().ok_or("peer stdin is not piped")?;
             writeln!(stdin)?;
             Ok(())
+        }
+
+        /// Every reported line before `end`.
+        fn lines_until(&self, end: &str) -> TestResult<Vec<String>> {
+            let mut reported = Vec::new();
+            loop {
+                let line = self.line_with(REPORT)?;
+                if line == end {
+                    return Ok(reported);
+                }
+                reported.push(line);
+            }
         }
 
         /// Wait for the peer's last line and its successful exit.
@@ -136,8 +153,30 @@ mod tests {
         let Ok(directory) = std::env::var(DIRECTORY) else {
             return Ok(());
         };
-        hold_a_write_transaction(Path::new(&directory))?;
+        let directory = Path::new(&directory);
+        if std::env::var(DUMP).is_ok() {
+            print_rows(directory)?;
+        } else {
+            hold_a_write_transaction(directory)?;
+        }
         say(DONE)
+    }
+
+    fn print_rows(directory: &Path) -> TestResult {
+        for row in all_rows(directory)? {
+            say(&format!("{REPORT}ROW {row}"))?;
+        }
+        say(END)
+    }
+
+    /// The store's rows, as a second process reads them: the owner's native
+    /// proof refuses the descriptor a second connection leaves behind in its
+    /// own process.
+    fn observed_rows(directory: &Path) -> TestResult<Vec<String>> {
+        let peer = Peer::spawn(directory, Some((DUMP, "")))?;
+        let rows = peer.lines_until(END)?;
+        peer.finish()?;
+        Ok(rows)
     }
 
     fn say(line: &str) -> TestResult {
@@ -177,9 +216,9 @@ mod tests {
     impl HoldAtCeremony {
         /// The held peer and every row of the store while it holds.
         fn hold(&self) -> TestResult<(Peer, Vec<String>)> {
-            let peer = Peer::spawn(&self.directory)?;
+            let peer = Peer::spawn(&self.directory, None)?;
             peer.line_with(HELD)?;
-            Ok((peer, all_rows(&self.directory)?))
+            Ok((peer, observed_rows(&self.directory)?))
         }
     }
 
@@ -367,7 +406,8 @@ mod tests {
         assert_eq!(env.env.stderr, CliError::WriteRefused.line().into_bytes());
         gateway.resume()?;
         gateway.finish()?;
-        assert_eq!(all_rows(&store_directory(&fixture)?)?, before);
+        assert!(!before.is_empty());
+        assert_eq!(observed_rows(&store_directory(&fixture)?)?, before);
         assert!(consent_events(&fixture)?.is_empty());
 
         release.run();

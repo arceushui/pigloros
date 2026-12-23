@@ -4,10 +4,13 @@
 //! write transaction.
 //!
 //! The second process is this test binary, re-executed with the store
-//! directory in its environment and an exact filter for `child_entry`. With a
-//! grantee it appends one grant through the owner's consent write API and
-//! exits; without one it is a Gateway that keeps a guarded transaction open
-//! until a line arrives on stdin.
+//! directory in its environment and an exact filter for `child_entry`. It
+//! prints the store's rows, appends one grant through the owner's consent write
+//! API, or else is a Gateway that keeps a guarded transaction open until a line
+//! arrives on stdin.
+//!
+//! The rows are read in a second process because the owner's native proof
+//! refuses the descriptor a second connection leaves behind in its own process.
 
 use std::io::{self, BufRead, BufReader, Write as _};
 use std::path::Path;
@@ -54,7 +57,11 @@ use crate::{ConsentRevocationJournalV1, GatewayRevocationSignerV1};
 
 const GRANTEE: &str = "PIGLOROS_TWO_PROCESS_GRANTEE";
 const DIRECTORY: &str = "PIGLOROS_TWO_PROCESS_DIRECTORY";
+const DUMP: &str = "PIGLOROS_TWO_PROCESS_DUMP";
 const HELD: &str = "PEER-HELD";
+/// The start of every line the second process reports.
+const REPORT: &str = "PEER-";
+const END: &str = "PEER-END";
 /// The total wait for one line of the second process, and for its exit.
 const BOUND: Duration = Duration::from_mins(2);
 /// The pause between two checks of a process that is about to exit.
@@ -290,6 +297,29 @@ fn child_entry() -> TestResult {
 }
 
 fn child_role(directory: &Path) -> TestResult {
+    match std::env::var(DUMP) {
+        Ok(_) => print_rows(directory),
+        Err(_) => writer_role(directory),
+    }
+}
+
+fn print_rows(directory: &Path) -> TestResult {
+    for row in all_rows(directory)? {
+        writeln!(io::stdout(), "\n{REPORT}ROW {row}")?;
+    }
+    writeln!(io::stdout(), "\n{END}")?;
+    Ok(())
+}
+
+/// The store's rows, as a second process reads them.
+fn observed_rows(directory: &Path) -> TestResult<Vec<String>> {
+    let peer = Peer::spawn(directory, Some((DUMP, String::new())))?;
+    let rows = peer.lines_until(END)?;
+    peer.finish()?;
+    Ok(rows)
+}
+
+fn writer_role(directory: &Path) -> TestResult {
     match std::env::var(GRANTEE) {
         Ok(grantee) => append_grant(directory, EntityId::from_ulid(Ulid::from_string(&grantee)?)),
         Err(_) => hold_a_write_transaction(directory),
@@ -339,7 +369,7 @@ struct Peer {
 }
 
 impl Peer {
-    fn spawn(directory: &Path, grantee: Option<EntityId>) -> TestResult<Self> {
+    fn spawn(directory: &Path, role: Option<(&str, String)>) -> TestResult<Self> {
         let mut child = Command::new(std::env::current_exe()?)
             .args([
                 "--exact",
@@ -348,7 +378,7 @@ impl Peer {
                 "--test-threads=1",
             ])
             .env(DIRECTORY, directory)
-            .envs(grantee.map(|grantee| (GRANTEE, grantee.inner().to_string())))
+            .envs(role)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
@@ -368,6 +398,18 @@ impl Peer {
             if line.starts_with(prefix) {
                 return Ok(line);
             }
+        }
+    }
+
+    /// Every reported line before `end`.
+    fn lines_until(&self, end: &str) -> TestResult<Vec<String>> {
+        let mut reported = Vec::new();
+        loop {
+            let line = self.line_with(REPORT)?;
+            if line == end {
+                return Ok(reported);
+            }
+            reported.push(line);
         }
     }
 
@@ -449,7 +491,7 @@ impl ContendingNonces<'_> {
     fn hold(&self) -> TestResult<(Peer, Vec<String>)> {
         let peer = Peer::spawn(self.directory, None)?;
         peer.line_with(HELD)?;
-        Ok((peer, all_rows(self.directory)?))
+        Ok((peer, observed_rows(self.directory)?))
     }
 }
 
@@ -494,7 +536,7 @@ fn refused_while_held(
     assert_eq!(refusal, Err(SubjectDataConsumerErrorV1::AppendRefused));
     let (peer, before) = nonces.held.take().ok_or("the Gateway never held")?;
     peer.finish()?;
-    assert_eq!(all_rows(directory)?, before);
+    assert_eq!(observed_rows(directory)?, before);
     Ok(before)
 }
 
@@ -519,7 +561,7 @@ fn append_around_a_held_transaction(
         mac_key,
         grantee,
     )?;
-    assert_ne!(all_rows(directory)?, before);
+    assert_ne!(observed_rows(directory)?, before);
     Ok(())
 }
 
@@ -645,7 +687,8 @@ impl Gateway {
     }
 
     fn grant(&self, grantee: EntityId) -> TestResult {
-        Peer::spawn(self.fixture.directory.path(), Some(grantee))?.finish()
+        let role = (GRANTEE, grantee.inner().to_string());
+        Peer::spawn(self.fixture.directory.path(), Some(role))?.finish()
     }
 
     /// Commit the first grant in the second process and record the intent to
