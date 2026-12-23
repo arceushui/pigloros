@@ -117,8 +117,8 @@ staged and unstaged tracked production-Rust edits use the same scope as CI.
 ## Integration-test programs
 
 Cargo builds every file in `tests/` as its own program and links each one with
-the crate and its dependencies. A crate with many test files instead sets
-`autotests = false` and builds them as modules of one program, `tests/suite.rs`.
+the crate and its dependencies. A crate may instead set `autotests = false` and
+build them as modules of one program, `tests/suite.rs`, as `pos-core` does.
 Add a new test file of such a crate to `suite.rs`, and put `#[cfg(feature = "…")]`
 on the module when it needs a feature. A file keeps its own `[[test]]` entry only
 when it needs its own process setup or when CI runs it by name.

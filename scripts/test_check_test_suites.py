@@ -53,10 +53,19 @@ class TestSuites(unittest.TestCase):
         self.assertIn("crates/a/tests/two/main.rs", result.stderr)
 
     def test_a_commented_or_nested_module_does_not_count(self) -> None:
-        for body in ("// mod one;\n", "mod inner {\n    mod one;\n}\n"):
+        for body in ("// mod one;\n", "/*\nmod one;\n*/\n", "mod inner {\n    mod one;\n}\n"):
             with self.subTest(body=body):
                 result = self.check(SUITE, {"tests/suite.rs": body, "tests/one.rs": ""})
                 self.assertEqual(result.returncode, 1)
+
+    def test_a_module_with_a_path_runs_only_that_file(self) -> None:
+        for attributes in ('#[path = "two.rs"]\n', '#[cfg(feature = "x")]\n#[path = "two.rs"]\n'):
+            with self.subTest(attributes=attributes):
+                files = {"tests/suite.rs": f"{attributes}mod one;\n", "tests/one.rs": "", "tests/two.rs": ""}
+                result = self.check(SUITE, files)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("crates/a/tests/one.rs", result.stderr)
+                self.assertNotIn("two.rs", result.stderr)
 
     def test_ignores_a_crate_that_cargo_discovers(self) -> None:
         result = self.check('[package]\nname = "a"\n', {"tests/one.rs": ""})

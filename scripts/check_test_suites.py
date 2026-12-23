@@ -16,8 +16,20 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-MODULE = re.compile(r"^(?:pub(?:\(\w+\))? )?mod (\w+);$", re.MULTILINE)
+MODULE = re.compile(r"^((?:#\[[^\]]*\]\s*)*)(?:pub(?:\(\w+\))? )?mod (\w+);$", re.MULTILINE)
+MODULE_PATH = re.compile(r'#\[path = "([^"]+)"\]')
+BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
 SKIPPED = {"target", "node_modules"}
+
+
+def modules(program: Path) -> set[Path]:
+    """Return the files that a program declares as top-level modules."""
+    source = BLOCK_COMMENT.sub("", program.read_text(encoding="utf-8"))
+    found: set[Path] = set()
+    for attributes, name in MODULE.findall(source):
+        path = MODULE_PATH.search(attributes)
+        found.add(program.parent / (path.group(1) if path else f"{name}.rs"))
+    return found
 
 
 def forgotten(manifest: Path) -> list[Path]:
@@ -38,8 +50,7 @@ def forgotten(manifest: Path) -> list[Path]:
         for program in paths:
             if program in files:
                 run.add(program)
-                names = MODULE.findall(program.read_text(encoding="utf-8"))
-                run.update(program.parent / f"{name}.rs" for name in names)
+                run |= modules(program)
     return sorted(files - run)
 
 
