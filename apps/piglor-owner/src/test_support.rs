@@ -32,6 +32,7 @@ use pos_owner_ctap::{
 use pos_store::owner_store_installation::install_owner_store_namespace_v1;
 use pos_store::sqlite::owner_store_adapters::destroy_authorization_digest;
 use pos_store::sqlite::subject_key_deletion::SubjectKeyDeletionArtifactV1;
+use pos_store::sqlite::subject_key_staging::SubjectKeyStagingIdentityV1;
 use pos_store::sqlite::SqliteStore;
 use zeroize::Zeroizing;
 
@@ -265,6 +266,13 @@ impl Env for SoftEnv {
         FakeRandom::seeded(self.seed)
     }
 
+    fn require_terminal(&mut self) -> Result<(), CliError> {
+        self.terminal
+            .is_some()
+            .then_some(())
+            .ok_or(CliError::InterfaceUnavailable)
+    }
+
     fn terminal(&mut self) -> Result<Self::Terminal, CliError> {
         self.terminal
             .clone()
@@ -477,6 +485,18 @@ impl Installed {
         self.write_state_leaf()
     }
 
+    /// A store bound to no execution mode, without the namespace installation.
+    ///
+    /// # Errors
+    /// Returns the failure of creating the directories or the store.
+    pub fn unbound_uninstalled() -> TestResult<Self> {
+        let fixture = Self::empty()?;
+        drop(open_new(&fixture.store_path(), false)?);
+        fs::set_permissions(fixture.store_path(), Permissions::from_mode(0o600))?;
+        fixture.write_state_leaf()?;
+        Ok(fixture)
+    }
+
     /// The same store without the namespace installation the Gateway performs.
     ///
     /// # Errors
@@ -618,6 +638,18 @@ impl Installed {
         Ok(())
     }
 
+    /// Leave work for the next start: a pending destruction of an unrelated
+    /// key, and a staging record of another store. The store must not be
+    /// installed yet.
+    ///
+    /// # Errors
+    /// Returns the failure of the store or the registry.
+    pub fn leave_startup_work(&self) -> TestResult {
+        let mut store = open_attached(&self.store_path())?;
+        leave_pending_destruction(&mut store)?;
+        leave_foreign_staging(&store)
+    }
+
     /// The request of `command` for `subject`, which owns a root Timeline of
     /// this fixture's store.
     #[must_use]
@@ -661,6 +693,28 @@ impl Installed {
             tag: tag.map(str::to_owned),
         }
     }
+}
+
+fn leave_pending_destruction(store: &mut SqliteStore) -> TestResult {
+    let identity = KeyIdentityV1::new(
+        OwnerIdV1::new(subject_owner_id(EntityId::new())?)?,
+        KeyRoleV1::SubjectDataEncryption,
+        1,
+    );
+    let digest = Hash::from_bytes([11; 32]);
+    let request = KeyDestructionRequestV1::new(identity, digest, authorization(&identity, false));
+    register_key(store, identity, digest)?;
+    store.begin_key_registry_destruction(request)?;
+    Ok(())
+}
+
+fn leave_foreign_staging(store: &SqliteStore) -> TestResult {
+    let staged = subject_owner_id(EntityId::new())?;
+    store.commit_subject_key_staging_record(
+        &SubjectKeyStagingIdentityV1::new(&staged, 1, &[9, 9, 9]),
+        local_principal_consent_timeline(),
+    )?;
+    Ok(())
 }
 
 fn authorization(identity: &KeyIdentityV1, own: bool) -> Hash {

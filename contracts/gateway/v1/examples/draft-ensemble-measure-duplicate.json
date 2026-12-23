@@ -1,0 +1,73 @@
+{
+  "name": "draft-ensemble-measure-duplicate",
+  "operation_id": "createEnsemble",
+  "request": {
+    "path": {
+      "preview_id": "01JC0GATEWAYW90PREV1EW0001"
+    },
+    "headers": {
+      "Idempotency-Key": "client-1-35",
+      "content-type": "application/json"
+    },
+    "body": {
+      "parent_cut": {
+        "timeline_id": "01JC0GATEWAYW90T1ME11NE001",
+        "seq": 3
+      },
+      "horizon_ticks": 120,
+      "profile_id": "deterministic-local-v1",
+      "conditions": [
+        {
+          "label": "Control",
+          "condition": "ordinary",
+          "interventions": [],
+          "replicates": 3,
+          "reissue_content_mode": "recorded",
+          "min_complete": 3
+        },
+        {
+          "label": "Adversarial trust shock",
+          "condition": "adversarial",
+          "interventions": [
+            {
+              "ordinal": 0,
+              "effective_tick": 4,
+              "target_entity_id": "01JC0GATEWAYW90S0C1ETY0001",
+              "field": "trust",
+              "operation": "set",
+              "value_micro": 100000
+            }
+          ],
+          "replicates": 3,
+          "min_complete": 1
+        }
+      ],
+      "measures": [
+        {
+          "state_schema_id": "world.body.v1",
+          "entity_id": "01JC0GATEWAYW90B0DY0000001",
+          "field": "pos_x"
+        },
+        {
+          "state_schema_id": "world.body.v1",
+          "entity_id": "01JC0GATEWAYW90B0DY0000001",
+          "field": "pos_x"
+        }
+      ]
+    }
+  },
+  "request_valid": false,
+  "response": {
+    "status": 400,
+    "body": {
+      "type": "urn:pigloros:gateway:v1:problem:invalid-request",
+      "title": "Invalid request",
+      "status": 400,
+      "detail": "measures must be distinct",
+      "instance": "/v1/decision-previews/{preview_id}/ensembles",
+      "code": "invalid-request",
+      "schema_id": "urn:pigloros:gateway:v1:schema:problem",
+      "retryable": false
+    }
+  }
+}
