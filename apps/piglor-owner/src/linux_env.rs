@@ -7,12 +7,13 @@ use std::io::{self, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use pos_owner_bridge::encryptor_lock::state_dir::owner_state_dir;
 use pos_owner_bridge::{OsRandom, SystemClock};
 use pos_owner_ctap::hidraw::{DEV_DIR, SYSFS_HIDRAW};
 use pos_owner_ctap::{harden_process, CtapAuthenticator, HidrawTransport, TtyPrompt};
-use rustix::fs::OFlags;
+use rustix::fs::{fcntl_setfl, OFlags};
 use rustix::termios::{isatty, tcflush, QueueSelector};
 use zeroize::Zeroizing;
 
@@ -27,6 +28,7 @@ pub struct LinuxEnv {
     sysfs: PathBuf,
     dev: PathBuf,
     tty: PathBuf,
+    held_tty: Option<Arc<File>>,
     xdg_state_home: Option<OsString>,
     home: Option<OsString>,
 }
@@ -58,6 +60,7 @@ impl LinuxEnv {
             sysfs,
             dev,
             tty,
+            held_tty: None,
             xdg_state_home,
             home,
         }
@@ -69,6 +72,20 @@ impl LinuxEnv {
             .write(true)
             .custom_flags(OFlags::NOCTTY.bits().cast_signed())
             .open(&self.tty)
+    }
+
+    /// A blocking handle on the one terminal this environment opens.
+    fn tty_handle(&mut self) -> io::Result<File> {
+        let held = match self.held_tty.take() {
+            Some(held) => held,
+            None => Arc::new(self.open_tty()?),
+        };
+        let handle = held.try_clone();
+        self.held_tty = Some(held);
+        // The PIN prompt leaves the shared file description nonblocking.
+        handle.inspect(|file| {
+            fcntl_setfl(file, OFlags::empty()).ok();
+        })
     }
 }
 
@@ -123,7 +140,7 @@ impl Env for LinuxEnv {
         let transport = HidrawTransport::open_in(&self.sysfs, &self.dev)
             .or(Err(CliError::AuthenticatorUnavailable))?;
         let prompt = self
-            .open_tty()
+            .tty_handle()
             .or(Err(CliError::AuthenticatorUnavailable))
             .and_then(|file| {
                 TtyPrompt::new(OwnedFd::from(file)).or(Err(CliError::AuthenticatorUnavailable))
@@ -139,8 +156,16 @@ impl Env for LinuxEnv {
         OsRandom
     }
 
+    fn require_terminal(&mut self) -> Result<(), CliError> {
+        self.tty_handle()
+            .ok()
+            .filter(|file| isatty(file))
+            .map(drop)
+            .ok_or(CliError::InterfaceUnavailable)
+    }
+
     fn terminal(&mut self) -> Result<Self::Terminal, CliError> {
-        self.open_tty().or(Err(CliError::InterfaceUnavailable))
+        self.tty_handle().or(Err(CliError::InterfaceUnavailable))
     }
 }
 

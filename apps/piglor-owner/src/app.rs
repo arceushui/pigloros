@@ -23,8 +23,7 @@ pub fn execute<E: Env>(env: &mut E, args: impl IntoIterator<Item = OsString>) ->
     let outcome = parse(args).and_then(|invocation| match invocation {
         Invocation::Help => env.write_stdout(HELP.as_bytes()),
         Invocation::Run(request) => env
-            .terminal()
-            .map(drop)
+            .require_terminal()
             .and_then(|()| env.harden())
             .and_then(|()| cmd::run(env, &request)),
     });

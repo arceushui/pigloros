@@ -32,6 +32,7 @@ use pos_owner_ctap::{
 use pos_store::owner_store_installation::install_owner_store_namespace_v1;
 use pos_store::sqlite::owner_store_adapters::destroy_authorization_digest;
 use pos_store::sqlite::subject_key_deletion::SubjectKeyDeletionArtifactV1;
+use pos_store::sqlite::subject_key_staging::SubjectKeyStagingIdentityV1;
 use pos_store::sqlite::SqliteStore;
 use zeroize::Zeroizing;
 
@@ -255,6 +256,13 @@ impl Env for SoftEnv {
 
     fn random(&mut self) -> Self::Random {
         FakeRandom::seeded(self.seed)
+    }
+
+    fn require_terminal(&mut self) -> Result<(), CliError> {
+        self.terminal
+            .is_some()
+            .then_some(())
+            .ok_or(CliError::InterfaceUnavailable)
     }
 
     fn terminal(&mut self) -> Result<Self::Terminal, CliError> {
@@ -619,6 +627,32 @@ impl Installed {
         let path = keys.join(name);
         fs::write(&path, wrap.to_bytes())?;
         fs::set_permissions(path, Permissions::from_mode(0o600))?;
+        Ok(())
+    }
+
+    /// Leave work for the next start: a pending destruction of an unrelated
+    /// key, and a staging record of another store. The store must not be
+    /// installed yet.
+    ///
+    /// # Errors
+    /// Returns the failure of the store or the registry.
+    pub fn leave_startup_work(&self) -> TestResult {
+        let identity = KeyIdentityV1::new(
+            OwnerIdV1::new(subject_owner_id(EntityId::new())?)?,
+            KeyRoleV1::SubjectDataEncryption,
+            1,
+        );
+        let digest = Hash::from_bytes([7; 32]);
+        let request =
+            KeyDestructionRequestV1::new(identity, digest, authorization(&identity, false));
+        let staged = subject_owner_id(EntityId::new())?;
+        let mut store = open_attached(&self.store_path())?;
+        register_key(&mut store, identity, digest)?;
+        store.begin_key_registry_destruction(request)?;
+        store.commit_subject_key_staging_record(
+            &SubjectKeyStagingIdentityV1::new(&staged, 1, &[9, 9, 9]),
+            local_principal_consent_timeline(),
+        )?;
         Ok(())
     }
 

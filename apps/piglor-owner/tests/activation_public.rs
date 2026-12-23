@@ -1,11 +1,12 @@
 //! The owner activation, end to end through the public command seam: one
 //! installed store, one subject, and the six commands in their lifecycle order.
+#![cfg(any(test, feature = "test-support"))]
 #![cfg(target_os = "linux")]
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use piglor_owner::app::execute;
@@ -16,9 +17,9 @@ use piglor_owner::test_support::{open_attached, Failure, Installed, SoftEnv, Tes
 use pos_core::{EntityId, EventStore, KeyRoleV1, OwnerIdV1, Seq, SeqRange};
 use pos_crypto::subject_key::subject_owner_id;
 use pos_local_erasure_loader::local_principal::local_principal_consent_timeline;
-use pos_owner_bridge::encryptor_lock::linux::SubjectEncryptorLock;
 use pos_store::sqlite::owner_subject_append::read_owner_key_registry;
 use pos_store::sqlite::subject_append_receipts::APPEND_MAC_KEY_FILE_NAME;
+use pos_store::sqlite::SqliteStore;
 use pos_store::subject_data_consumer::PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG as TAG;
 
 const WEIGHTS: [u8; 10] = [0xa1, 0x61, b'a', 0x82, 0xf9, 0x38, 0x00, 0xf9, 0x3c, 0x00];
@@ -102,9 +103,9 @@ fn grant_consent(fixture: &Installed) -> u8 {
     run(fixture, &mut env, "grant-consent", None)
 }
 
-/// How many Events the consent Timeline holds, read from a copy of the store
-/// files so the installed store is never opened a second time.
-fn consent_events(fixture: &Installed) -> TestResult<usize> {
+/// A copy of the store files, so the installed store is never opened a second
+/// time.
+fn copied_store(fixture: &Installed) -> TestResult<(tempfile::TempDir, SqliteStore)> {
     let copy = tempfile::tempdir()?;
     let directory = fixture
         .store_path()
@@ -122,6 +123,12 @@ fn consent_events(fixture: &Installed) -> TestResult<usize> {
         }
     }
     let store = open_attached(&copy.path().join(MAIN))?;
+    Ok((copy, store))
+}
+
+/// How many Events the consent Timeline holds.
+fn consent_events(fixture: &Installed) -> TestResult<usize> {
+    let (_copy, store) = copied_store(fixture)?;
     let range = SeqRange {
         from: Seq::ZERO,
         to: None,
@@ -210,9 +217,12 @@ fn the_six_commands_run_the_activation_lifecycle() -> TestResult {
 }
 
 const LEDGER: &str = "subject-nonce-ledger.v1";
+const ENCRYPTOR_LOCK: &str = "pigloros.subject-encryptor.v1.lock";
+
+type Snapshot = BTreeMap<PathBuf, Vec<u8>>;
 
 /// Every entry below `directory`, with the bytes of each file.
-fn snapshot(directory: &Path) -> TestResult<BTreeMap<PathBuf, Vec<u8>>> {
+fn snapshot(directory: &Path) -> TestResult<Snapshot> {
     let mut entries = BTreeMap::new();
     for entry in fs::read_dir(directory)? {
         let path = entry?.path();
@@ -227,6 +237,16 @@ fn snapshot(directory: &Path) -> TestResult<BTreeMap<PathBuf, Vec<u8>>> {
     Ok(entries)
 }
 
+/// The owner state and the store directory of the fixture.
+fn on_disk(fixture: &Installed) -> TestResult<(Snapshot, Snapshot)> {
+    let leaf = fixture.state_leaf();
+    let database = fixture.store_path();
+    Ok((
+        snapshot(leaf.parent().ok_or("state directory")?)?,
+        snapshot(database.parent().ok_or("store directory")?)?,
+    ))
+}
+
 /// Run `enroll` in `env`, which must refuse with `error` before any ceremony.
 fn refuses(fixture: &Installed, mut env: SoftEnv, error: CliError) {
     env.authenticators_left = Some(9);
@@ -235,76 +255,124 @@ fn refuses(fixture: &Installed, mut env: SoftEnv, error: CliError) {
     assert_eq!(env.authenticators_left, Some(9));
 }
 
+/// Refuse on a machine with a terminal, changing nothing on disk.
+fn refuses_untouched(fixture: &Installed, error: CliError) -> TestResult {
+    let before = on_disk(fixture)?;
+    refuses(fixture, attended(fixture), error);
+    assert_eq!(on_disk(fixture)?, before);
+    Ok(())
+}
+
 #[test]
 fn the_first_five_startup_steps_refuse_in_order_with_nothing_later() -> TestResult {
     let fixture = Installed::unbound_uninstalled()?;
-    let leaf = fixture.state_leaf();
-    let state = leaf.parent().ok_or("state directory")?;
-    let database = fixture.store_path();
-    let database = database.parent().ok_or("store directory")?;
-    let untouched = (snapshot(state)?, snapshot(database)?);
+    let blocked = fixture.state_leaf().join(ENCRYPTOR_LOCK);
+    let untouched = on_disk(&fixture)?;
 
     // No terminal wins over a hardening that would fail.
     let mut env = fixture.env();
     env.failure = Some(Failure::Harden);
     refuses(&fixture, env, CliError::InterfaceUnavailable);
-    assert_eq!((snapshot(state)?, snapshot(database)?), untouched);
+    assert_eq!(on_disk(&fixture)?, untouched);
 
     // A failed hardening creates no lock file.
     let mut env = attended(&fixture);
     env.failure = Some(Failure::Harden);
     refuses(&fixture, env, CliError::HardeningFailed);
-    assert_eq!((snapshot(state)?, snapshot(database)?), untouched);
+    assert_eq!(on_disk(&fixture)?, untouched);
 
-    // A held encryptor lock wins over the uninstalled store.
-    let holder = SubjectEncryptorLock::acquire(state)?;
-    let locked = snapshot(state)?;
-    refuses(&fixture, attended(&fixture), CliError::InterfaceUnavailable);
-    assert_eq!(snapshot(state)?, locked);
-    assert_eq!(snapshot(database)?, untouched.1);
-    drop(holder);
+    // An unusable encryptor lock wins over the uninstalled store.
+    fs::create_dir(&blocked)?;
+    refuses_untouched(&fixture, CliError::InterfaceUnavailable)?;
+    fs::remove_dir(&blocked)?;
 
     // An uninstalled store is not opened, and no append key is created.
     refuses(&fixture, attended(&fixture), CliError::StoreUnavailable);
-    assert_eq!(snapshot(state)?, locked);
-    assert_eq!(snapshot(database)?, untouched.1);
+    assert!(!fixture.state_leaf().join(APPEND_MAC_KEY_FILE_NAME).exists());
+    assert_eq!(on_disk(&fixture)?.1, untouched.1);
 
     // An unbound store is refused before the append key and the ledger.
     fixture.install()?;
-    fs::remove_file(leaf.join(LEDGER))?;
-    let main = fs::read(fixture.store_path())?;
-    refuses(&fixture, attended(&fixture), CliError::InterfaceUnavailable);
-    assert!(!leaf.join(APPEND_MAC_KEY_FILE_NAME).exists());
-    assert!(!leaf.join(LEDGER).exists());
-    assert_eq!(fs::read(fixture.store_path())?, main);
+    fs::remove_file(fixture.state_leaf().join(LEDGER))?;
+    refuses_untouched(&fixture, CliError::InterfaceUnavailable)
+}
+
+/// The staging records and the pending destructions of the store.
+fn startup_work(fixture: &Installed) -> TestResult<(usize, usize)> {
+    let (_copy, store) = copied_store(fixture)?;
+    let registry = store.load_key_registry()?.ok_or("registry")?;
+    Ok((
+        store.read_subject_key_staging_records()?.len(),
+        registry.pending_destruction_requests().count(),
+    ))
+}
+
+/// Run one statement on the installed store, leaving its file private.
+fn alter_store(fixture: &Installed, statement: &str) -> TestResult {
+    rusqlite::Connection::open(fixture.store_path())?.execute_batch(statement)?;
+    fs::set_permissions(fixture.store_path(), fs::Permissions::from_mode(0o600))?;
     Ok(())
+}
+
+/// An installed store that owes the next start a staging recovery and a
+/// destruction, with a stray file that orphan recovery refuses.
+fn owing_startup_work() -> TestResult<(Installed, PathBuf)> {
+    let fixture = Installed::uninstalled()?;
+    fixture.leave_startup_work()?;
+    fixture.install()?;
+    let keys = fixture.state_leaf().join("subject-keys.v1");
+    fs::DirBuilder::new().mode(0o700).create(&keys)?;
+    let stray = keys.join("stray");
+    fs::write(&stray, b"stray")?;
+    fs::set_permissions(&stray, fs::Permissions::from_mode(0o600))?;
+    Ok((fixture, stray))
 }
 
 #[test]
 fn the_last_startup_steps_refuse_in_order_and_then_admit() -> TestResult {
-    let fixture = Installed::new()?;
-    let leaf = fixture.state_leaf();
-    let key = leaf.join(APPEND_MAC_KEY_FILE_NAME);
-    let ledger = leaf.join(LEDGER);
-    let main = fs::read(fixture.store_path())?;
-
-    // An unusable append key stops the start before the ledger is provisioned.
+    let (fixture, stray) = owing_startup_work()?;
+    let key = fixture.state_leaf().join(APPEND_MAC_KEY_FILE_NAME);
+    let ledger = fixture.state_leaf().join(LEDGER);
     fs::remove_file(&ledger)?;
+    alter_store(
+        &fixture,
+        "ALTER TABLE erasure_fence_rows RENAME TO hidden_rows",
+    )?;
+
+    // An unusable append key wins over the unreadable fence.
     fs::create_dir(&key)?;
-    refuses(&fixture, attended(&fixture), CliError::InterfaceUnavailable);
-    assert!(!ledger.exists());
-    assert_eq!(fs::read(fixture.store_path())?, main);
+    refuses_untouched(&fixture, CliError::InterfaceUnavailable)?;
     fs::remove_dir(&key)?;
 
-    // An unreadable ledger is refused before any ceremony or store write.
+    // An unreadable fence stops the start before the ledger is provisioned.
+    let database = on_disk(&fixture)?.1;
+    refuses(
+        &fixture,
+        attended(&fixture),
+        CliError::ErasureFenceUnreadable,
+    );
+    assert!(!ledger.exists());
+    assert_eq!(on_disk(&fixture)?.1, database);
+    alter_store(
+        &fixture,
+        "ALTER TABLE hidden_rows RENAME TO erasure_fence_rows",
+    )?;
+
+    // An unreadable ledger stops the start before any recovery.
     fs::write(&ledger, b"not a ledger")?;
     fs::set_permissions(&ledger, fs::Permissions::from_mode(0o600))?;
-    refuses(&fixture, attended(&fixture), CliError::InterfaceUnavailable);
-    assert_eq!(fs::read(&ledger)?, b"not a ledger");
-    assert_eq!(fs::read(fixture.store_path())?, main);
+    refuses_untouched(&fixture, CliError::InterfaceUnavailable)?;
+    assert_eq!(startup_work(&fixture)?, (1, 1));
     fs::remove_file(&ledger)?;
+
+    // Orphan recovery drops the staging record, then refuses the stray file
+    // before any destruction is resumed.
+    refuses(&fixture, attended(&fixture), CliError::InterfaceUnavailable);
+    assert_eq!(startup_work(&fixture)?, (0, 1));
+    fs::remove_file(stray)?;
 
     let (code, env) = plain(&fixture, "enroll");
     assert_eq!((code, env.stderr.is_empty()), (0, true));
+    assert_eq!(startup_work(&fixture)?, (0, 0));
     Ok(())
 }

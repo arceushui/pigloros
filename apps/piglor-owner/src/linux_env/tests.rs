@@ -69,6 +69,34 @@ fn the_terminal_opens_at_its_path_and_is_unavailable_without_one() {
 }
 
 #[test]
+fn only_a_real_terminal_satisfies_the_requirement() {
+    for tty in ["/dev/null", "/nonexistent/tty"] {
+        let mut env = env_with(Path::new("/"), tty, None, None);
+        assert_eq!(env.require_terminal(), Err(CliError::InterfaceUnavailable));
+    }
+}
+
+#[test]
+fn the_required_terminal_is_the_one_used_afterwards() -> TestResult {
+    let root = tempfile::tempdir()?;
+    with_device(root.path())?;
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)?;
+    grantpt(&master)?;
+    unlockpt(&master)?;
+    let name = ptsname(&master, Vec::new())?;
+    let link = root.path().join("tty");
+    std::os::unix::fs::symlink(name.to_str()?, &link)?;
+    let mut env = env_with(root.path(), link.to_str().ok_or("path")?, None, None);
+    assert_eq!(env.require_terminal(), Ok(()));
+    std::fs::remove_file(&link)?;
+    assert!(env.authenticator().is_ok());
+    let terminal = env.terminal()?;
+    assert!(!rustix::fs::fcntl_getfl(&terminal)?.contains(OFlags::NONBLOCK));
+    drop(master);
+    Ok(())
+}
+
+#[test]
 fn no_device_and_no_terminal_leave_no_authenticator() -> TestResult {
     let root = tempfile::tempdir()?;
     std::fs::create_dir_all(root.path().join("sys"))?;
