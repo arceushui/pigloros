@@ -49,10 +49,12 @@ pub enum KeyRoleV1 {
     ConformanceReportSigning = 6,
     /// Encrypts community artifacts under the dedicated ADR-128 owner.
     CommunityArtifactEncryption = 7,
+    /// Signs publication-history checkpoints (DSSE envelopes only).
+    ConformanceHistorySigning = 8,
 }
 
 impl KeyRoleV1 {
-    const ROLES_BY_CODE: [Self; 8] = [
+    const ROLES_BY_CODE: [Self; 9] = [
         Self::SubjectDataEncryption,
         Self::SubjectAttributionSigning,
         Self::TimelineIntegritySigning,
@@ -61,6 +63,7 @@ impl KeyRoleV1 {
         Self::ConformanceEvaluatorSigning,
         Self::ConformanceReportSigning,
         Self::CommunityArtifactEncryption,
+        Self::ConformanceHistorySigning,
     ];
 
     /// Return the stable wire code for this role.
@@ -75,7 +78,7 @@ impl KeyRoleV1 {
     ///
     /// Returns [`KeyRegistryErrorV1::InvalidRoleCode`] for an unknown code.
     pub const fn from_code(code: u8) -> Result<Self, KeyRegistryErrorV1> {
-        if code <= Self::CommunityArtifactEncryption as u8 {
+        if code <= Self::ConformanceHistorySigning as u8 {
             Ok(Self::ROLES_BY_CODE[code as usize])
         } else {
             Err(KeyRegistryErrorV1::InvalidRoleCode)
@@ -94,9 +97,9 @@ impl KeyRoleV1 {
             Self::SubjectAttributionSigning
             | Self::TimelineIntegritySigning
             | Self::PluginReleaseSigning => Ok(()),
-            Self::ConformanceEvaluatorSigning | Self::ConformanceReportSigning => {
-                Err(KeyRegistryErrorV1::SigningPurposeMismatch)
-            }
+            Self::ConformanceEvaluatorSigning
+            | Self::ConformanceReportSigning
+            | Self::ConformanceHistorySigning => Err(KeyRegistryErrorV1::SigningPurposeMismatch),
             Self::SubjectDataEncryption
             | Self::ExportRecipientEncryption
             | Self::CommunityArtifactEncryption => Err(KeyRegistryErrorV1::SigningRoleRequired),
@@ -114,6 +117,7 @@ impl KeyRoleV1 {
                 | Self::PluginReleaseSigning
                 | Self::ConformanceEvaluatorSigning
                 | Self::ConformanceReportSigning
+                | Self::ConformanceHistorySigning
         )
     }
 
@@ -124,7 +128,9 @@ impl KeyRoleV1 {
     pub const fn is_conformance_signing(self) -> bool {
         matches!(
             self,
-            Self::ConformanceEvaluatorSigning | Self::ConformanceReportSigning
+            Self::ConformanceEvaluatorSigning
+                | Self::ConformanceReportSigning
+                | Self::ConformanceHistorySigning
         )
     }
 
@@ -274,7 +280,8 @@ impl KeyIdentityV1 {
             | KeyRoleV1::TimelineIntegritySigning
             | KeyRoleV1::PluginReleaseSigning
             | KeyRoleV1::ConformanceEvaluatorSigning
-            | KeyRoleV1::ConformanceReportSigning => {
+            | KeyRoleV1::ConformanceReportSigning
+            | KeyRoleV1::ConformanceHistorySigning => {
                 Err(KeyRegistryErrorV1::HistoricalDecryptionRoleRequired)
             }
         }
@@ -1724,11 +1731,12 @@ mod tests {
             KeyRoleV1::ConformanceEvaluatorSigning,
             KeyRoleV1::ConformanceReportSigning,
             KeyRoleV1::CommunityArtifactEncryption,
+            KeyRoleV1::ConformanceHistorySigning,
         ] {
             assert_eq!(KeyRoleV1::from_code(role.code()), Ok(role));
         }
         assert_eq!(
-            KeyRoleV1::from_code(99),
+            KeyRoleV1::from_code(9),
             Err(KeyRegistryErrorV1::InvalidRoleCode)
         );
     }
