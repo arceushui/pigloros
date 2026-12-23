@@ -12,7 +12,9 @@ fn main() -> std::process::ExitCode {
         &args,
         std::io::stdin().lock(),
         &mut std::io::stdout().lock(),
-        &mut std::io::stderr().lock(),
+        // Not locked: the matrix workers report on stderr from their own threads,
+        // and would block for good behind a lock held across the whole run.
+        &mut std::io::stderr(),
     )
 }
 
