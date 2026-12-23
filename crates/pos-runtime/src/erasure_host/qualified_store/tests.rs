@@ -42,6 +42,7 @@ use super::super::{
 use super::QualifiedStorePortV1;
 
 mod second_writer;
+mod two_process;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 

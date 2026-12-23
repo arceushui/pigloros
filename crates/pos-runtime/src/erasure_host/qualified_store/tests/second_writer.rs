@@ -32,7 +32,7 @@ const DIRECTORY: &str = "PIGLOROS_SECOND_WRITER_DIRECTORY";
 const ROOT: &str = "root";
 const REGISTER: &str = "register-";
 
-fn derived<const N: usize>(label: &str) -> [u8; N] {
+pub(super) fn derived<const N: usize>(label: &str) -> [u8; N] {
     let mut out = [0_u8; N];
     blake3::Hasher::new()
         .update(label.as_bytes())
@@ -41,7 +41,7 @@ fn derived<const N: usize>(label: &str) -> [u8; N] {
     out
 }
 
-fn refused<E: std::fmt::Debug>(error: E) -> String {
+pub(super) fn refused<E: std::fmt::Debug>(error: E) -> String {
     format!("{error:?}")
 }
 
@@ -77,7 +77,7 @@ fn commit(directory: &Path, role: &str) -> TestResult {
     finish(store, directory)
 }
 
-fn open_store(directory: &Path) -> Result<QualifiedSqliteStoreV1, String> {
+pub(super) fn open_store(directory: &Path) -> Result<QualifiedSqliteStoreV1, String> {
     OwnerStoreRootGuardV1::lock_lease_free(directory, MAIN, OwnerStoreModeLockKindV1::Shared)
         .map_err(refused)?
         .open(Arc::new(OwnerStoreContextV1::default()))
