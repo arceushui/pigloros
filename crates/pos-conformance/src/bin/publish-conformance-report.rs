@@ -31,7 +31,8 @@ use pos_conformance::conformance_publication::{
     ConformanceStoreInitV1, ConformanceStoreInstanceV1, ConformanceTrustBundleV1,
     ConformanceTrustPinsV1, FilesystemPublicationStoreV1, GovernancePublicationV1,
     PublicationOutcomeV1, RemovalRequestV1, ReportPublicationV1, MAX_BUILD_PROVENANCE_BYTES_V1,
-    MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1, MAX_PUBLISHED_OBJECT_BYTES_V1,
+    MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1, MAX_PUBLISHED_LIMITATIONS_BYTES_V1,
+    MAX_PUBLISHED_OBJECT_BYTES_V1, MAX_PUBLISHED_PROFILE_BYTES_V1,
 };
 use pos_conformance::{
     decode_hex_digest, hex_digest, parse_offline_valid_through_v1, ConformanceTrustAnchorV1,
@@ -221,14 +222,14 @@ impl ReportFiles {
         Ok(Self {
             envelope: flags.file("envelope", MAX_REPORT_ATTESTATION_BYTES_V1)?,
             subject: flags.file("subject", MAX_PUBLISHED_OBJECT_BYTES_V1)?,
-            profile: flags.file("profile", MAX_PUBLISHED_OBJECT_BYTES_V1)?,
+            profile: flags.file("profile", MAX_PUBLISHED_PROFILE_BYTES_V1)?,
             fixture_bundle: flags.file("fixture-bundle", MAX_PUBLISHED_OBJECT_BYTES_V1)?,
             evaluator: flags.file("evaluator", MAX_PUBLISHED_OBJECT_BYTES_V1)?,
             evaluator_release: flags.file(
                 "evaluator-release",
                 MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
             )?,
-            limitations: flags.file("limitations", MAX_PUBLISHED_OBJECT_BYTES_V1)?,
+            limitations: flags.file("limitations", MAX_PUBLISHED_LIMITATIONS_BYTES_V1)?,
             build_provenance: flags.file("build-provenance", MAX_BUILD_PROVENANCE_BYTES_V1)?,
         })
     }

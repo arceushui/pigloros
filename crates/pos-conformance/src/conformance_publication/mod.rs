@@ -75,6 +75,19 @@ pub const CONFORMANCE_PUBLICATION_STORE_MARKER_V1: &[u8] =
     b"PiglorOS.ConformancePublicationStore.v2\n";
 /// The largest published object (1 GiB, inclusive), except for the bounded kinds below it.
 pub const MAX_PUBLISHED_OBJECT_BYTES_V1: usize = 1 << 30;
+/// The largest published CPF1 profile (16 MiB, inclusive), the bound of the profile contract.
+pub const MAX_PUBLISHED_PROFILE_BYTES_V1: usize = 16 << 20;
+/// The largest published limitations text (1 MiB, inclusive).
+pub const MAX_PUBLISHED_LIMITATIONS_BYTES_V1: usize = 1 << 20;
+/// The bounds of the subject artifact, profile, fixture bundle, evaluator binary and
+/// limitations text, in that order.
+const OBJECT_BOUNDS: [usize; 5] = [
+    MAX_PUBLISHED_OBJECT_BYTES_V1,
+    MAX_PUBLISHED_PROFILE_BYTES_V1,
+    MAX_PUBLISHED_OBJECT_BYTES_V1,
+    MAX_PUBLISHED_OBJECT_BYTES_V1,
+    MAX_PUBLISHED_LIMITATIONS_BYTES_V1,
+];
 
 /// The kind of a content-addressed object.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -147,8 +160,9 @@ impl PublishedObjectKindV1 {
     pub(crate) const fn reference_codes(self) -> &'static [u8] {
         match self {
             Self::SubjectArtifact => &[1],
-            Self::Limitations => &[9],
-            Self::EvaluatorRelease => &[11],
+            // The codes from 25 on are those of trap reproduction indexes.
+            Self::Limitations => &[9, 30],
+            Self::EvaluatorRelease => &[11, 28],
             Self::Profile => &[2],
             Self::FixtureBundle => &[5],
             Self::EvaluatorBinary => &[7],
@@ -325,7 +339,7 @@ pub enum ConformancePublicationErrorV1 {
     CheckpointEntryMismatch(StoreEntryV1),
     #[error("a store manifest node is invalid")]
     ManifestNodeInvalid,
-    #[error("the newest checkpoint drops a report without its tombstone, or a tombstone")]
+    #[error("the newest checkpoint drops or changes a published report or a tombstone")]
     CheckpointSetShrunk,
     #[error("the trust policy of the publication is not on the current chain")]
     PublicationTrustNotOnChain,
@@ -1185,10 +1199,10 @@ fn trust_within_bounds(trust: &ConformanceTrustBundleV1<'_>) -> bool {
 }
 
 fn within_bounds(input: &ReportPublicationV1<'_>) -> bool {
-    within_bounds_with(input, MAX_PUBLISHED_OBJECT_BYTES_V1)
+    within_bounds_with(input, OBJECT_BOUNDS)
 }
 
-fn within_bounds_with(input: &ReportPublicationV1<'_>, max_object_bytes: usize) -> bool {
+fn within_bounds_with(input: &ReportPublicationV1<'_>, bounds: [usize; 5]) -> bool {
     let artifacts = &input.artifacts;
     trust_within_bounds(&input.trust)
         && [
@@ -1209,7 +1223,8 @@ fn within_bounds_with(input: &ReportPublicationV1<'_>, max_object_bytes: usize) 
             input.limitations,
         ]
         .iter()
-        .all(|bytes| bytes.len() <= max_object_bytes)
+        .zip(bounds)
+        .all(|(bytes, maximum)| bytes.len() <= maximum)
 }
 
 /// The evaluator release, provenance and label rules every published report must meet.
@@ -1314,7 +1329,8 @@ mod tests {
     use super::{
         labelled, normalized, within_bounds, within_bounds_with, ConformanceTrustBundleV1,
         ConformanceTrustPinsV1, ReportPublicationV1, MAX_BUILD_PROVENANCE_BYTES_V1,
-        MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1, MAX_PUBLISHED_OBJECT_BYTES_V1,
+        MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1, MAX_PUBLISHED_LIMITATIONS_BYTES_V1,
+        MAX_PUBLISHED_OBJECT_BYTES_V1, MAX_PUBLISHED_PROFILE_BYTES_V1, OBJECT_BOUNDS,
     };
     use crate::{ClaimLayerV1, ConformanceTrustAnchorV1, ReportAttestationArtifactsV1};
 
@@ -1395,11 +1411,11 @@ mod tests {
         const MAX: usize = 16;
         for position in 0..5 {
             assert!(
-                within_bounds_with(&input(only(position, &[0; MAX])), MAX),
+                within_bounds_with(&input(only(position, &[0; MAX])), [MAX; 5]),
                 "{position} at"
             );
             assert!(
-                !within_bounds_with(&input(only(position, &[0; MAX + 1])), MAX),
+                !within_bounds_with(&input(only(position, &[0; MAX + 1])), [MAX; 5]),
                 "{position} beyond"
             );
         }
@@ -1408,6 +1424,12 @@ mod tests {
     #[test]
     fn the_published_bounds_are_the_documented_ones() {
         assert_eq!(MAX_PUBLISHED_OBJECT_BYTES_V1, 1 << 30);
+        assert_eq!(MAX_PUBLISHED_PROFILE_BYTES_V1, 16_777_216);
+        assert_eq!(MAX_PUBLISHED_LIMITATIONS_BYTES_V1, 1_048_576);
+        assert_eq!(
+            OBJECT_BOUNDS,
+            [1 << 30, 16_777_216, 1 << 30, 1 << 30, 1_048_576]
+        );
         assert_eq!(MAX_BUILD_PROVENANCE_BYTES_V1, 1_048_576);
         assert_eq!(MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1, 65_536);
         assert!(within_bounds(&input([&[]; 5])));

@@ -20,8 +20,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use support::publication_fixture::{
-    chs1, forge_checkpoint, hex, manifest_key, newest_anchor, sweep, tree_snapshot, with_signer,
-    Inputs, Sandbox, HISTORY_SEED, LIMITATIONS,
+    chs1, forge_checkpoint, hex, manifest_key, manifest_value, newest_anchor, sweep, tree_snapshot,
+    with_signer, Inputs, Sandbox, HISTORY_SEED, LIMITATIONS,
 };
 use support::TestResult;
 
@@ -448,20 +448,21 @@ fn a_report_whose_removal_started_no_longer_verifies() -> TestResult {
 }
 
 #[test]
-fn a_report_with_an_undecodable_index_can_still_be_removed() -> TestResult {
+fn a_repeated_removal_with_an_undecodable_index_deletes_nothing() -> TestResult {
     let (sandbox, inputs, record) = stopped_report_removal(0)?;
     let report = inputs.report.report_digest;
     let reports = sandbox.path("store").join("reports").join(hex(&report));
     fs::write(reports.join("index.cpi1"), b"garbage")?;
-    remove(
-        &sandbox,
-        &mut resume_publisher(&sandbox)?,
-        &record,
-        inputs.report.profile_digest,
-        "2027-01-01",
-        2,
-    )??;
-    assert!(!reports.exists());
+    let profile = inputs.report.profile_digest;
+    let mut publisher = resume_publisher(&sandbox)?;
+    assert_eq!(
+        remove(&sandbox, &mut publisher, &record, profile, "2027-01-01", 2)?.err(),
+        Some(Error::CheckpointEntryMismatch(StoreEntryV1::ReportIndex(
+            report
+        )))
+    );
+    assert!(reports.exists());
+    assert_eq!(report_objects(&sandbox, &inputs), [true; 3]);
     Ok(())
 }
 
@@ -481,45 +482,6 @@ fn a_leftover_report_staging_directory_is_cleaned_after_the_index_is_gone() -> T
         2,
     )??;
     assert!(!staging.exists());
-    Ok(())
-}
-
-#[test]
-fn an_index_naming_another_report_never_removes_that_reports_attestation() -> TestResult {
-    let sandbox = Sandbox::new()?;
-    let mut publisher = failing(&sandbox, 0)?;
-    let first = Inputs::new()?;
-    let second = Inputs::build(LIMITATIONS, 7, |report| report.report_id = [2; 16])?;
-    first.publish(&mut publisher, sandbox.anchor()?)?;
-    second.publish(&mut publisher, sandbox.anchor()?)?;
-    let report = first.report.report_digest;
-    let profile = first.report.profile_digest;
-    let (record, _) = retire(
-        &sandbox,
-        &mut publisher,
-        &first,
-        profile,
-        ArtifactKind::Report,
-        report,
-    )?;
-    assert_eq!(
-        remove(&sandbox, &mut publisher, &record, profile, "2027-01-01", 2)?.err(),
-        Some(Error::StoreRead)
-    );
-    let reports = sandbox.path("store").join("reports");
-    fs::copy(
-        reports
-            .join(hex(&second.report.report_digest))
-            .join("index.cpi1"),
-        reports.join(hex(&report)).join("index.cpi1"),
-    )?;
-    let mut resumed = resume_publisher(&sandbox)?;
-    remove(&sandbox, &mut resumed, &record, profile, "2027-01-01", 2)??;
-    assert!(!reports.join(hex(&report)).exists());
-    assert!(object_dir(&sandbox, "attestation", &blake3_of(&second.envelope)).exists());
-    assert!(resumed
-        .verify_published_report_v1(&second.report.report_digest, second.pins, sandbox.anchor()?)
-        .is_ok());
     Ok(())
 }
 
@@ -1405,35 +1367,86 @@ fn a_removal_resumed_after_another_publication_keeps_what_that_report_names() ->
 }
 
 #[test]
-fn a_repeated_removal_names_nothing_from_an_index_the_manifest_did_not_hold() -> TestResult {
+fn a_repeated_removal_deletes_nothing_for_an_index_the_manifest_did_not_hold() -> TestResult {
     let second = sharing_report()?;
-    let edits: [fn(&mut ConformancePublicationIndexV1, [u8; 32]); 2] = [
-        |index, other| index.attestation_object = other,
+    let edits: [fn(&mut ConformancePublicationIndexV1, &ConformancePublicationIndexV1); 3] = [
+        |index, other| index.clone_from(other),
+        |index, other| index.attestation_object = other.attestation_object,
         |index, _| index.subject_object = [9; 32],
     ];
     for edit in edits {
         let (sandbox, inputs, record) = stopped_report_removal(0)?;
         let mut publisher = resume_publisher(&sandbox)?;
         second.publish(&mut publisher, sandbox.anchor()?)?;
-        let report = hex(&inputs.report.report_digest);
-        let directory = sandbox.path("store/reports").join(report);
-        let path = directory.join("index.cpi1");
+        let index_at = |report: &[u8; 32]| {
+            sandbox
+                .path("store/reports")
+                .join(hex(report))
+                .join("index.cpi1")
+        };
+        let report = inputs.report.report_digest;
+        let path = index_at(&report);
+        let other_path = index_at(&second.report.report_digest);
+        let other = ConformancePublicationIndexV1::from_canonical_cbor(&fs::read(other_path)?)?;
         let mut index = ConformancePublicationIndexV1::from_canonical_cbor(&fs::read(&path)?)?;
-        edit(&mut index, blake3_of(&second.envelope));
+        edit(&mut index, &other);
         index.record_digest = index.computed_record_digest();
         fs::write(&path, index.to_canonical_cbor()?)?;
+        let before = tree_snapshot(&sandbox.path("store"))?;
         let profile = inputs.report.profile_digest;
-        remove(&sandbox, &mut publisher, &record, profile, "2027-01-01", 2)??;
-        assert!(!directory.exists());
-        assert_eq!(report_objects(&sandbox, &inputs), [true; 3]);
-        for attestation in [&inputs.envelope, &second.envelope] {
-            assert!(object_dir(&sandbox, "attestation", &blake3_of(attestation)).exists());
-        }
-        let other = second.report.report_digest;
-        assert!(publisher
-            .verify_published_report_v1(&other, second.pins, sandbox.anchor()?)
-            .is_ok());
+        assert_eq!(
+            remove(&sandbox, &mut publisher, &record, profile, "2027-01-01", 2)?.err(),
+            Some(Error::CheckpointEntryMismatch(StoreEntryV1::ReportIndex(
+                report
+            )))
+        );
+        assert_eq!(tree_snapshot(&sandbox.path("store"))?, before);
     }
+    Ok(())
+}
+
+#[test]
+fn an_object_a_trap_reproduction_index_names_is_kept() -> TestResult {
+    let inputs = Inputs::new()?;
+    let release = blake3_of(&inputs.evaluator_release);
+    for (code, digest, left) in [
+        (30, inputs.report.limitations_digest, [false, true, false]),
+        (28, release, [false, false, true]),
+    ] {
+        let sandbox = Sandbox::new()?;
+        let mut publisher = sandbox.publisher()?;
+        inputs.publish(&mut publisher, sandbox.anchor()?)?;
+        let mut key = manifest_key(3, code, &digest);
+        key.extend_from_slice(&[1; 32]);
+        force_binding(&sandbox, key, [2; 32])?;
+        let mut history = ConformanceHistoryV1::new(inputs.report.profile_digest);
+        retire_and_remove(&sandbox, &mut publisher, &inputs, &mut history)?;
+        assert_eq!(report_objects(&sandbox, &inputs), left, "code {code}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_later_report_writes_a_removed_object_again() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let mut publisher = sandbox.publisher()?;
+    let inputs = Inputs::new()?;
+    inputs.publish(&mut publisher, sandbox.anchor()?)?;
+    let mut key = manifest_key(3, 24, &blake3_of(&inputs.snapshots[0]));
+    key.extend_from_slice(&inputs.report.report_digest);
+    let root = sandbox.path("store");
+    assert!(manifest_value(&root, sandbox.anchor()?.sequence, &key)?.is_some());
+
+    let mut history = ConformanceHistoryV1::new(inputs.report.profile_digest);
+    retire_and_remove(&sandbox, &mut publisher, &inputs, &mut history)?;
+    assert_eq!(report_objects(&sandbox, &inputs), [false; 3]);
+    assert_eq!(
+        manifest_value(&root, sandbox.anchor()?.sequence, &key)?,
+        None
+    );
+
+    sharing_report()?.publish(&mut publisher, sandbox.anchor()?)?;
+    assert_eq!(report_objects(&sandbox, &inputs), [true; 3]);
     Ok(())
 }
 

@@ -436,7 +436,9 @@ fn a_window_beyond_the_trust_or_an_unregistered_key_writes_nothing() -> TestResu
     assert_eq!(init(&beyond, STORE_ID, &mut registry)?, validity);
     assert_eq!(
         init(&inputs, "", &mut registry)?,
-        Some(Error::HistoryCheckpointInvalid)
+        Some(Error::Governance(
+            ConformanceGovernanceErrorV1::FieldOutOfBounds
+        ))
     );
     assert!(matches!(
         init(&inputs, STORE_ID, &mut KeyRegistryStateV1::new())?,
@@ -470,18 +472,23 @@ fn an_owner_local_store_cannot_take_a_project_store_id() -> TestResult {
     let owner = ConformanceStoreInstanceV1::OwnerLocal;
     let project = ConformanceStoreInstanceV1::Project;
     let reserved = Some(Error::StoreIdReserved);
-    for store_id in ["pigloros-conformance", "pigloros-conformance-2"] {
+    for store_id in ["pigloros-conformance", "pigloros-conformance-r2"] {
         assert_eq!(init("reserved", owner, store_id)?, reserved, "{store_id}");
     }
     assert_eq!(init("similar", owner, "pigloros-conformances")?, None);
     assert_eq!(init("owner", owner, "owner-traps")?, None);
     assert_eq!(init("project", project, "pigloros-conformance")?, None);
-    for store_id in ["a-p-b", "a-b-c"] {
-        assert_eq!(
-            init("separated", project, store_id)?,
-            Some(Error::HistoryCheckpointInvalid),
-            "{store_id}"
-        );
+    assert_eq!(init("rerooted", project, "pigloros-conformance-r2")?, None);
+    for store_id in ["a-p-b", "a-b-c", "a/b", "a..b", "a.lock"] {
+        for instance in [project, owner] {
+            assert_eq!(
+                init("separated", instance, store_id)?,
+                Some(Error::Governance(
+                    ConformanceGovernanceErrorV1::FieldOutOfBounds
+                )),
+                "{store_id}"
+            );
+        }
     }
     Ok(())
 }
@@ -973,7 +980,16 @@ fn a_checkpoint_record_cannot_name_a_store_id_with_a_tag_separator() -> TestResu
     let sandbox = Sandbox::new()?;
     sandbox.store()?;
     let mut checkpoint = checkpoint_at(&sandbox.path("store"), 1)?;
-    for (store_id, accepted) in [("a-p-b", false), ("a-b-c", false), ("a-p", true)] {
+    for (store_id, accepted) in [
+        ("a-p-b", false),
+        ("a-b-c", false),
+        ("a/b", false),
+        ("a..b", false),
+        ("a.lock", false),
+        ("a-p", true),
+        ("a.b.lock", false),
+        ("a.loc", true),
+    ] {
         store_id.clone_into(&mut checkpoint.store_id);
         checkpoint.record_digest = checkpoint.computed_record_digest();
         let expected = if accepted {
@@ -1060,5 +1076,34 @@ fn a_read_bound_at_the_largest_size_reads_the_whole_entry() -> TestResult {
     let store = sandbox.store()?;
     let read = store.read(&StoreEntryV1::Checkpoint(1), usize::MAX)?;
     assert!(read.is_some());
+    Ok(())
+}
+
+#[test]
+fn a_newer_manifest_that_changes_a_published_index_is_refused() -> TestResult {
+    let (sandbox, publisher, inputs) = published()?;
+    let pin = sandbox.anchor()?;
+    let key = manifest_key(1, 0, &inputs.report.report_digest);
+    forge_checkpoint(
+        &sandbox.path("store"),
+        &inputs,
+        &BTreeMap::from([(key, [6; 32])]),
+        &BTreeSet::new(),
+    )?;
+    assert_eq!(
+        verify(&publisher, &inputs, pin),
+        Some(Error::CheckpointSetShrunk)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_reader_pinned_at_a_later_epoch_reads_the_chain_back_to_the_first() -> TestResult {
+    let (sandbox, mut publisher, inputs) = published()?;
+    let mut later = with_epoch(&inputs, |_| {})?;
+    let pin = renew(&mut publisher, &later, sandbox.anchor()?, HISTORY_SEED)??;
+    later.pins.anchor.epoch = 2;
+    later.pins.anchor.policy_digest = *blake3::hash(&later.chain[1]).as_bytes();
+    assert_eq!(verify(&publisher, &later, pin), None);
     Ok(())
 }

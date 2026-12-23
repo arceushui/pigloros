@@ -13,7 +13,8 @@ use super::{
     ConformancePublicationErrorV1, ConformancePublicationStorePortV1, ConformancePublisherV1,
     ConformanceTrustBundleV1, ConformanceTrustPinsV1, PublishedObjectKindV1, PublishedObjectV1,
     VerifiedPublishedReportV1, MAX_BUILD_PROVENANCE_BYTES_V1,
-    MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1, MAX_PUBLISHED_OBJECT_BYTES_V1,
+    MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1, MAX_PUBLISHED_LIMITATIONS_BYTES_V1,
+    MAX_PUBLISHED_OBJECT_BYTES_V1, MAX_PUBLISHED_PROFILE_BYTES_V1,
 };
 use crate::{
     verify_report_attestation_v1, ConformanceArtifactKindV1, ConformanceArtifactRefusalV1,
@@ -132,7 +133,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         let profile = object(
             PublishedObjectKindV1::Profile,
             index.profile_digest,
-            MAX_PUBLISHED_OBJECT_BYTES_V1,
+            MAX_PUBLISHED_PROFILE_BYTES_V1,
         )?;
         let fixture_bundle = object(
             PublishedObjectKindV1::FixtureBundle,
@@ -147,7 +148,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         let limitations = object(
             PublishedObjectKindV1::Limitations,
             index.limitations_object,
-            MAX_PUBLISHED_OBJECT_BYTES_V1,
+            MAX_PUBLISHED_LIMITATIONS_BYTES_V1,
         )?;
         let attestation = verify_report_attestation_v1(
             &envelope,

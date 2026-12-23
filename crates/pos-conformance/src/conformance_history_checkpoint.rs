@@ -91,6 +91,15 @@ impl ConformanceHistoryCheckpointV1 {
 }
 
 impl ConformanceHistoryCheckpointV1 {
+    /// Whether `store_id` may name a store: a governance identifier with no release tag
+    /// separator and no part that a release tag cannot hold.
+    pub(crate) fn store_id_allowed(store_id: &str) -> bool {
+        crate::governance_identifier(store_id)
+            && !["-p-", "-b-", "/", "..", ".lock"]
+                .iter()
+                .any(|part| store_id.contains(part))
+    }
+
     /// The envelope and record that `envelope` carries, before any signature is checked.
     pub(crate) fn from_envelope(
         envelope: &[u8],
@@ -149,11 +158,7 @@ impl GovernanceRecordV1 for ConformanceHistoryCheckpointV1 {
     }
 
     fn check(&self) -> Result<(), ConformanceGovernanceErrorV1> {
-        if crate::governance_identifier(&self.store_id)
-            // Release tags separate their parts with these.
-            && !["-p-", "-b-"]
-                .iter()
-                .any(|separator| self.store_id.contains(separator))
+        if Self::store_id_allowed(&self.store_id)
             && self.sequence != 0
             && (self.sequence == 1) == self.previous_checkpoint_digest.is_none()
             && is_window(&self.issued_at, &self.offline_valid_through)

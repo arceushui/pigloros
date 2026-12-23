@@ -172,7 +172,7 @@ fn manifest_error(
 }
 
 /// The publication error of a refused checkpoint.
-const fn checkpoint_error(error: CheckpointError) -> Error {
+pub(super) const fn checkpoint_error(error: CheckpointError) -> Error {
     match error {
         CheckpointError::Envelope(_)
         | CheckpointError::PayloadType
@@ -389,8 +389,8 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         Ok(None)
     }
 
-    /// Refuse a newer manifest that rewrites a history, or drops a report without its tombstone
-    /// or a tombstone.
+    /// Refuse a newer manifest that rewrites a history or a report's index, or drops a report
+    /// without its tombstone or a tombstone.
     fn check_extension(
         &self,
         pinned: Option<[u8; 32]>,
@@ -400,7 +400,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         for (key, (old, new)) in &diff.changed {
             match key[0] {
                 PROFILE_SPACE => self.check_history_extends(key, *old, *new)?,
-                TOMBSTONE_SPACE => return Err(Error::CheckpointSetShrunk),
+                REPORT_SPACE | TOMBSTONE_SPACE => return Err(Error::CheckpointSetShrunk),
                 _ => {}
             }
         }

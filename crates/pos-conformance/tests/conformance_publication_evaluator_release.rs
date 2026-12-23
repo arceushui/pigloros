@@ -1018,6 +1018,14 @@ fn a_report_is_published_only_with_the_provenance_of_its_evaluator() -> TestResu
             "a missing member",
             standard.replace("\"commit\":\"abc\",", ""),
         ),
+        (
+            "an empty member",
+            standard.replace("\"commit\":\"abc\"", "\"commit\":\"\""),
+        ),
+        (
+            "a member that is no string",
+            standard.replace("\"run_id\":\"2\"", "\"run_id\":2"),
+        ),
         ("not canonical", format!("{standard}\n")),
     ];
     for (name, provenance) in cases {

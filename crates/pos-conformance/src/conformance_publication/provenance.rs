@@ -3,8 +3,8 @@
 //! It is canonical JSON with exactly the members `cargo_lock_blake3`, `commit`,
 //! `evaluator_blake3`, `evaluator_sha256`, `repository`, `run_attempt`, `run_id`,
 //! `runner_image`, `rustc_version`, `workflow_path` and `workflow_ref`. Its BLAKE3 digest is the
-//! one the evaluator release signs, and its evaluator digests name the evaluator binary. The
-//! stored object is permanent.
+//! one the evaluator release signs, every member is a non-empty string, and its evaluator
+//! digests name the evaluator binary. The stored object is permanent.
 
 use super::ConformancePublicationErrorV1;
 use crate::{hex_digest, ConformanceReportV1};
@@ -41,7 +41,12 @@ pub(super) fn check_build_provenance(
     ];
     let named = JsonV1::parse_canonical(provenance)
         .and_then(|value| value.into_members(MEMBERS))
-        .is_some_and(|members| members.starts_with(&digests));
+        .is_some_and(|members| {
+            members.starts_with(&digests)
+                && members
+                    .iter()
+                    .all(|member| matches!(member, JsonV1::Text(text) if !text.is_empty()))
+        });
     if named && *blake3::hash(provenance).as_bytes() == report.evaluator_build_provenance_digest {
         Ok(())
     } else {

@@ -11,7 +11,8 @@ use pos_conformance::conformance_publication::{
     ConformancePublicationStorePortV1, ConformancePublisherV1, EvidenceClassV1,
     FilesystemPublicationStoreV1, LifecycleCeilingV1, PublicationOutcomeV1, PublishedObjectKindV1,
     PublishedObjectV1, PublishedReportV1, StoreEntryV1, StoreRecordKindV1,
-    VerifiedPublishedReportV1, MAX_BUILD_PROVENANCE_BYTES_V1, MAX_PUBLISHED_OBJECT_BYTES_V1,
+    VerifiedPublishedReportV1, MAX_BUILD_PROVENANCE_BYTES_V1, MAX_PUBLISHED_LIMITATIONS_BYTES_V1,
+    MAX_PUBLISHED_OBJECT_BYTES_V1, MAX_PUBLISHED_PROFILE_BYTES_V1,
 };
 use pos_conformance::{
     ClaimLayerV1, ConformanceArtifactRefusalV1, ConformanceGovernanceErrorV1,
@@ -1003,6 +1004,27 @@ fn every_publication_input_has_its_own_size_gate() -> TestResult {
             inputs.build_provenance = vec![0; MAX_BUILD_PROVENANCE_BYTES_V1 + 1];
         })?,
         too_large
+    );
+    assert_eq!(
+        refused(&|inputs| inputs.profile = vec![0; MAX_PUBLISHED_PROFILE_BYTES_V1 + 1])?,
+        too_large
+    );
+    assert_eq!(
+        refused(&|inputs| {
+            inputs.limitations = vec![0; MAX_PUBLISHED_LIMITATIONS_BYTES_V1 + 1];
+        })?,
+        too_large
+    );
+    // At their bounds both are read, and then are not what the report commits to.
+    assert!(matches!(
+        refused(&|inputs| inputs.profile = vec![0; MAX_PUBLISHED_PROFILE_BYTES_V1])?,
+        Some(Error::Attestation(_))
+    ));
+    assert_eq!(
+        refused(&|inputs| {
+            inputs.limitations = vec![0; MAX_PUBLISHED_LIMITATIONS_BYTES_V1];
+        })?,
+        Some(Error::LimitationsMismatch)
     );
     assert_eq!(
         refused(&|inputs| {

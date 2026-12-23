@@ -8,7 +8,7 @@
 //! Creation needs a Linux target, where the atomic writer is available; elsewhere the writer
 //! refuses with `Unsupported`.
 
-use super::checkpoint::{admit_history_signer, trust_content, Content};
+use super::checkpoint::{admit_history_signer, checkpoint_error, trust_content, Content};
 use super::{
     admission, ConformanceHistoryAnchorV1, ConformancePublicationErrorV1,
     ConformancePublicationStorePortV1, ConformanceTrustBundleV1, CreateOutcomeV1,
@@ -19,9 +19,9 @@ use crate::atomic_tree_publication::{
     publish_tree_v1, AtomicPublicationErrorV1, AtomicTreeParentV1, TreeFileV1,
 };
 use crate::{
-    hex_digest, sign_history_checkpoint_v1, ConformanceHistoryCheckpointErrorV1,
-    ConformanceHistoryCheckpointRequestV1, ConformanceHistoryPredecessorV1,
-    ConformanceHistoryRecordKindV1 as Kind, HistorySignerV1,
+    hex_digest, sign_history_checkpoint_v1, ConformanceGovernanceErrorV1,
+    ConformanceHistoryCheckpointRequestV1, ConformanceHistoryCheckpointV1,
+    ConformanceHistoryPredecessorV1, ConformanceHistoryRecordKindV1 as Kind, HistorySignerV1,
 };
 use pos_core::KeyRegistrySigningPortV1;
 use std::borrow::Cow;
@@ -124,7 +124,7 @@ impl FilesystemPublicationStoreV1 {
             offline_valid_through: input.valid_through,
         };
         let genesis = sign_history_checkpoint_v1(request, &admission, trusted_second, signer)
-            .map_err(genesis_error)?;
+            .map_err(checkpoint_error)?;
         let anchor = ConformanceHistoryAnchorV1::of(&genesis);
         let mut entries = trust_content(&input.trust, &admission)?;
         entries.push((
@@ -403,6 +403,11 @@ fn check_store_id(
     instance: ConformanceStoreInstanceV1,
     store_id: &str,
 ) -> Result<(), ConformancePublicationErrorV1> {
+    if !ConformanceHistoryCheckpointV1::store_id_allowed(store_id) {
+        return Err(ConformancePublicationErrorV1::Governance(
+            ConformanceGovernanceErrorV1::FieldOutOfBounds,
+        ));
+    }
     let project = store_id.strip_prefix(PROJECT_STORE_ID);
     if instance == ConformanceStoreInstanceV1::OwnerLocal
         && project.is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
@@ -410,21 +415,6 @@ fn check_store_id(
         return Err(ConformancePublicationErrorV1::StoreIdReserved);
     }
     Ok(())
-}
-
-/// The refusal of a first checkpoint that was not signed.
-const fn genesis_error(
-    error: ConformanceHistoryCheckpointErrorV1,
-) -> ConformancePublicationErrorV1 {
-    match error {
-        ConformanceHistoryCheckpointErrorV1::Validity => {
-            ConformancePublicationErrorV1::HistoryCheckpointValidity
-        }
-        ConformanceHistoryCheckpointErrorV1::Signing(error) => {
-            ConformancePublicationErrorV1::HistoryCheckpointSigning(error)
-        }
-        _ => ConformancePublicationErrorV1::HistoryCheckpointInvalid,
-    }
 }
 
 /// Publish the whole tree of a new store: the marker, every category and `entries`.

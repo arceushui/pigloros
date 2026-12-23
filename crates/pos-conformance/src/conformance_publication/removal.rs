@@ -378,9 +378,9 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
 
     /// The entries of a report to delete: the objects no report of the manifest with root
     /// `root` names, then the attestation, and the index last, which names them when a stopped
-    /// removal is repeated. Only an index whose record digest is `listed`, the one the manifest
-    /// held, names anything: another one is deleted alone, and an index that is already gone is
-    /// still listed so that a leftover staging directory is cleaned.
+    /// removal is repeated. The index must be the one the manifest held, whose record digest is
+    /// `listed`; once it is gone every earlier deletion has completed, and it is still listed so
+    /// that a leftover staging directory is cleaned.
     fn report_entries(
         &self,
         root: Option<[u8; 32]>,
@@ -388,31 +388,36 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         listed: Option<[u8; 32]>,
     ) -> Result<Vec<StoreEntryV1>, ConformancePublicationErrorV1> {
         let index_entry = StoreEntryV1::ReportIndex(*report_digest);
-        let index = self
+        let Some(bytes) = self
             .store
             .read(&index_entry, MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1)?
-            .and_then(|bytes| ConformancePublicationIndexV1::from_canonical_cbor(&bytes).ok())
-            .filter(|index| Some(index.record_digest) == listed);
+        else {
+            return Ok(vec![index_entry]);
+        };
+        let index = ConformancePublicationIndexV1::from_canonical_cbor(&bytes)
+            .ok()
+            .filter(|index| Some(index.record_digest) == listed)
+            .ok_or(ConformancePublicationErrorV1::CheckpointEntryMismatch(
+                index_entry,
+            ))?;
         let mut entries = Vec::new();
-        if let Some(index) = index {
-            for (kind, name) in [
-                (PublishedObjectKindV1::SubjectArtifact, index.subject_object),
-                (PublishedObjectKindV1::Limitations, index.limitations_object),
-                (
-                    PublishedObjectKindV1::EvaluatorRelease,
-                    index.evaluator_release_object,
-                ),
-            ] {
-                let object = PublishedObjectV1 { kind, name };
-                if self.reports_binding(root, object)?.is_empty() {
-                    entries.push(StoreEntryV1::Object(object));
-                }
+        for (kind, name) in [
+            (PublishedObjectKindV1::SubjectArtifact, index.subject_object),
+            (PublishedObjectKindV1::Limitations, index.limitations_object),
+            (
+                PublishedObjectKindV1::EvaluatorRelease,
+                index.evaluator_release_object,
+            ),
+        ] {
+            let object = PublishedObjectV1 { kind, name };
+            if self.reports_binding(root, object)?.is_empty() {
+                entries.push(StoreEntryV1::Object(object));
             }
-            entries.push(StoreEntryV1::Object(PublishedObjectV1 {
-                kind: PublishedObjectKindV1::ReportAttestation,
-                name: index.attestation_object,
-            }));
         }
+        entries.push(StoreEntryV1::Object(PublishedObjectV1 {
+            kind: PublishedObjectKindV1::ReportAttestation,
+            name: index.attestation_object,
+        }));
         entries.push(index_entry);
         Ok(entries)
     }

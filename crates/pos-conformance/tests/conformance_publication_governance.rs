@@ -1239,3 +1239,53 @@ fn a_stored_history_whose_record_does_not_replay_fails_verification() -> TestRes
     ));
     Ok(())
 }
+
+#[test]
+fn a_correction_counts_a_report_that_names_the_digest_only_outside_its_record() -> TestResult {
+    let (sandbox, mut publisher, inputs) = published()?;
+    let report = inputs.report.report_digest;
+    let release = *blake3::hash(&inputs.evaluator_release).as_bytes();
+    let (record, impact, _) = correction(release, &[])?;
+    let history = history_of(
+        inputs.report.profile_digest,
+        &[
+            (Kind::Correction, record.record_digest),
+            (Kind::ImpactAnalysis, impact.record_digest),
+        ],
+    );
+    let records = [record.to_canonical_cbor()?, impact.to_canonical_cbor()?];
+    let refs = [records[0].as_slice(), records[1].as_slice()];
+    assert_eq!(
+        governance(&sandbox, &mut publisher, &inputs, &history, &refs)?.err(),
+        Some(Error::Governance(
+            ConformanceGovernanceErrorV1::AffectedReportMissing
+        ))
+    );
+
+    // A digest two fields of the report bind names it once.
+    let (record, impact, segments) = correction(
+        [7; 32],
+        &[ConformanceAffectedReportV1 {
+            report_digest: report,
+            effect: ConformanceImpactEffectV1::RerunRequired,
+        }],
+    )?;
+    let history = history_of(
+        inputs.report.profile_digest,
+        &[
+            (Kind::Correction, record.record_digest),
+            (Kind::ImpactAnalysis, impact.record_digest),
+        ],
+    );
+    let records = [record.to_canonical_cbor()?, impact.to_canonical_cbor()?];
+    let refs = [records[0].as_slice(), records[1].as_slice()];
+    governance_with(
+        &sandbox,
+        &mut publisher,
+        &inputs,
+        &history,
+        &refs,
+        &segments,
+    )??;
+    Ok(())
+}
