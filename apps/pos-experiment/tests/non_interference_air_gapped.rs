@@ -456,10 +456,16 @@ mod linux_subject_dispatch {
     use std::collections::BTreeMap;
     use std::io::Cursor;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
 
     use pos_experiment::non_interference_harness::fixture_evidence::non_interference_fixture_executor_key_v1;
+    use pos_experiment::non_interference_harness::sandbox_driver::{
+        run_air_gapped_matrix_v1, run_driver_cli_with_v1, AIR_GAPPED_WORKERS_V1,
+    };
     use pos_experiment::non_interference_harness::{
-        non_interference_air_gapped_fixture_v1, serve_air_gapped_subject_v1,
+        nlq1_for_slot_v1, non_interference_air_gapped_fixture_v1, serve_air_gapped_subject_v1,
         NonInterferenceLocalRequestV1, AIR_GAPPED_WORK_DIRECTORY_ENV_V1,
         NON_INTERFERENCE_LOCAL_REQUEST_MAGIC_V1, NON_INTERFERENCE_PUBLICATION_DIRECTORY_V1,
         NON_INTERFERENCE_REPORT_PUBLICATION_DIRECTORY_V1,
@@ -482,10 +488,7 @@ mod linux_subject_dispatch {
         ) -> Result<NonInterferenceSandboxAttemptOutputV1, NonInterferenceNonExecutedCauseV1>
         {
             self.attempt_counter += 1;
-            let attempt_dir = self
-                .work_root
-                .join(format!("attempt-{}", self.attempt_counter));
-            fs::create_dir_all(&attempt_dir)?;
+            let attempt_dir = tempfile::tempdir_in(&self.work_root)?.keep();
             let mut stdout = Vec::new();
             serve_air_gapped_subject_v1(
                 Cursor::new(request_bytes),
@@ -741,7 +744,7 @@ mod linux_subject_dispatch {
     #[test]
     fn air_gapped_matrix_driver_produces_48_nia1_and_verified_192_nir1() -> TestResult {
         use pos_experiment::non_interference_harness::sandbox_driver::{
-            extract_attempt_output_v1, run_air_gapped_matrix_v1, run_driver_cli_v1,
+            extract_attempt_output_v1, run_driver_cli_v1,
         };
         use pos_reference::provider_transport::guest::GuestExecution;
 
@@ -756,7 +759,7 @@ mod linux_subject_dispatch {
             worker,
             attempt_counter: 0,
         };
-        let summary = run_air_gapped_matrix_v1(Box::new(executor), &fixtures_root, out.path())?;
+        let summary = run_air_gapped_matrix_v1(vec![executor], &fixtures_root, out.path())?;
         assert_eq!(summary.air_gapped_nia1.len(), 48);
         assert_eq!(summary.total_nia1_count, 192);
         assert!(summary.nir1_all_equal);
@@ -798,7 +801,7 @@ mod linux_subject_dispatch {
         use std::os::unix::ffi::OsStringExt as _;
 
         use pos_experiment::non_interference_harness::sandbox_driver::{
-            exit_status_v1, run_air_gapped_matrix_v1, run_driver_cli_v1, AirGappedMatrixSummaryV1,
+            exit_status_v1, run_driver_cli_v1, AirGappedMatrixSummaryV1,
         };
 
         #[derive(Debug)]
@@ -864,30 +867,29 @@ mod linux_subject_dispatch {
         assert!(completed.kernel_audited && completed.network_denied);
 
         let cli_out = tempfile::tempdir()?;
-        let cli_summary =
-            pos_experiment::non_interference_harness::sandbox_driver::run_driver_cli_with_v1(
-                &[
-                    work.path().as_os_str().to_os_string(),
-                    "1".into(),
-                    fixtures_root.as_os_str().to_os_string(),
-                    cli_out.path().as_os_str().to_os_string(),
-                ],
-                |_, _| {
-                    Ok(InProcessDispatchExecutor {
-                        work_root: work.path().to_path_buf(),
-                        worker: worker.clone(),
-                        attempt_counter: 0,
-                    })
-                },
-            )?;
+        let cli_summary = run_driver_cli_with_v1(
+            &[
+                work.path().as_os_str().to_os_string(),
+                "1".into(),
+                fixtures_root.as_os_str().to_os_string(),
+                cli_out.path().as_os_str().to_os_string(),
+            ],
+            |_, _| {
+                Ok(InProcessDispatchExecutor {
+                    work_root: work.path().to_path_buf(),
+                    worker: worker.clone(),
+                    attempt_counter: 0,
+                })
+            },
+        )?;
         assert_eq!(cli_summary.total_nia1_count, 192);
 
         assert!(run_air_gapped_matrix_v1(
-            Box::new(DivergingExecutor(InProcessDispatchExecutor {
+            vec![DivergingExecutor(InProcessDispatchExecutor {
                 work_root: work.path().to_path_buf(),
                 worker,
                 attempt_counter: 0,
-            })),
+            })],
             &fixtures_root,
             out.path(),
         )
@@ -1344,7 +1346,6 @@ mod linux_subject_dispatch {
     fn sandbox_driver_execute_attempt_maps_every_failure_to_a_typed_cause() -> TestResult {
         use std::num::NonZeroU64;
 
-        use pos_experiment::non_interference_harness::nlq1_for_slot_v1;
         use pos_experiment::non_interference_harness::sandbox_driver::GuestSandboxExecutorV1;
         use pos_reference::provider_admission::test_support::admitted_execution;
 
@@ -1409,8 +1410,6 @@ mod linux_subject_dispatch {
 
     #[test]
     fn sandbox_driver_matrix_reports_publication_and_summary_failures() -> TestResult {
-        use pos_experiment::non_interference_harness::sandbox_driver::run_air_gapped_matrix_v1;
-
         let worker = PathBuf::from(env!("CARGO_BIN_EXE_pos-ni-g-ops-worker"));
         let fixtures_root =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/conformance");
@@ -1430,11 +1429,11 @@ mod linux_subject_dispatch {
             b"file",
         )?;
         assert!(run_air_gapped_matrix_v1(
-            Box::new(InProcessDispatchExecutor {
+            vec![InProcessDispatchExecutor {
                 work_root: report_work.path().to_path_buf(),
                 worker: worker.clone(),
                 attempt_counter: 0,
-            }),
+            }],
             &fixtures_root,
             blocked_report.path(),
         )
@@ -1454,11 +1453,11 @@ mod linux_subject_dispatch {
         let blocked_summary = tempfile::tempdir()?;
         fs::create_dir_all(blocked_summary.path().join("summary.json"))?;
         assert!(run_air_gapped_matrix_v1(
-            Box::new(InProcessDispatchExecutor {
+            vec![InProcessDispatchExecutor {
                 work_root: summary_work.path().to_path_buf(),
                 worker,
                 attempt_counter: 0,
-            }),
+            }],
             &fixtures_root,
             blocked_summary.path(),
         )
@@ -1475,29 +1474,27 @@ mod linux_subject_dispatch {
 
     #[test]
     fn sandbox_driver_matrix_skips_existing_air_gapped_and_rejects_failures() -> TestResult {
-        use pos_experiment::non_interference_harness::sandbox_driver::run_air_gapped_matrix_v1;
-
         let work = tempfile::tempdir()?;
         let out = tempfile::tempdir()?;
         let worker = PathBuf::from(env!("CARGO_BIN_EXE_pos-ni-g-ops-worker"));
         let fixtures_root =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/conformance");
         let _ = run_air_gapped_matrix_v1(
-            Box::new(InProcessDispatchExecutor {
+            vec![InProcessDispatchExecutor {
                 work_root: work.path().to_path_buf(),
                 worker: worker.clone(),
                 attempt_counter: 0,
-            }),
+            }],
             &fixtures_root,
             out.path(),
         )?;
         let out_skip = tempfile::tempdir()?;
         assert!(run_air_gapped_matrix_v1(
-            Box::new(InProcessDispatchExecutor {
+            vec![InProcessDispatchExecutor {
                 work_root: work.path().to_path_buf(),
                 worker: worker.clone(),
                 attempt_counter: 0,
-            }),
+            }],
             out.path(),
             out_skip.path(),
         )
@@ -1507,11 +1504,11 @@ mod linux_subject_dispatch {
         let blocked_out = work.path().join("blocked-out");
         fs::write(&blocked_out, b"file")?;
         assert!(run_air_gapped_matrix_v1(
-            Box::new(InProcessDispatchExecutor {
+            vec![InProcessDispatchExecutor {
                 work_root: work.path().to_path_buf(),
                 worker,
                 attempt_counter: 0,
-            }),
+            }],
             &fixtures_root,
             &blocked_out,
         )
@@ -1525,9 +1522,9 @@ mod linux_subject_dispatch {
         fs::create_dir_all(&corrupt_dir)?;
         fs::write(corrupt_dir.join("bad.nia1"), b"not-cbor")?;
         assert!(run_air_gapped_matrix_v1(
-            Box::new(StaticSandboxExecutor {
+            vec![StaticSandboxExecutor {
                 outcome: Err(NonInterferenceNonExecutedCauseV1::Unavailable),
-            }),
+            }],
             corrupt_root.path(),
             out.path(),
         )
@@ -1535,30 +1532,288 @@ mod linux_subject_dispatch {
         fs::remove_file(corrupt_dir.join("bad.nia1"))?;
         fs::create_dir_all(corrupt_dir.join("nested-dir"))?;
         assert!(run_air_gapped_matrix_v1(
-            Box::new(StaticSandboxExecutor {
+            vec![StaticSandboxExecutor {
                 outcome: Err(NonInterferenceNonExecutedCauseV1::Unavailable),
-            }),
+            }],
             corrupt_root.path(),
             out.path(),
         )
         .is_err());
 
         assert!(run_air_gapped_matrix_v1(
-            Box::new(StaticSandboxExecutor {
+            vec![StaticSandboxExecutor {
                 outcome: Err(NonInterferenceNonExecutedCauseV1::Unavailable),
-            }),
+            }],
             &fixtures_root,
             out.path(),
         )
         .is_err());
         assert!(run_air_gapped_matrix_v1(
-            Box::new(StaticSandboxExecutor {
+            vec![StaticSandboxExecutor {
                 outcome: Err(NonInterferenceNonExecutedCauseV1::Unavailable),
-            }),
+            }],
             &out.path().join("missing-fixtures"),
             out.path(),
         )
         .is_err());
+        Ok(())
+    }
+
+    type Recorded = Arc<Mutex<BTreeMap<Vec<u8>, NonInterferenceSandboxAttemptOutputV1>>>;
+    type Hook = dyn Fn(&[u8]) -> Result<(), NonInterferenceNonExecutedCauseV1> + Send + Sync;
+
+    /// Records each output of the in-process subject by its request.
+    #[derive(Debug)]
+    struct RecordingExecutor {
+        inner: InProcessDispatchExecutor,
+        recorded: Recorded,
+    }
+
+    impl NonInterferenceSandboxExecutorV1 for RecordingExecutor {
+        fn execute_attempt(
+            &mut self,
+            request_bytes: &[u8],
+        ) -> Result<NonInterferenceSandboxAttemptOutputV1, NonInterferenceNonExecutedCauseV1>
+        {
+            let output = self.inner.execute_attempt(request_bytes)?;
+            self.recorded
+                .lock()
+                .map_err(|_| NonInterferenceNonExecutedCauseV1::Unavailable)?
+                .insert(request_bytes.to_vec(), output.clone());
+            Ok(output)
+        }
+    }
+
+    /// Replays recorded outputs, so two runs differ only in their scheduling.
+    struct ReplayExecutor {
+        recorded: Recorded,
+        hook: Arc<Hook>,
+    }
+
+    impl std::fmt::Debug for ReplayExecutor {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("ReplayExecutor")
+        }
+    }
+
+    impl NonInterferenceSandboxExecutorV1 for ReplayExecutor {
+        fn execute_attempt(
+            &mut self,
+            request_bytes: &[u8],
+        ) -> Result<NonInterferenceSandboxAttemptOutputV1, NonInterferenceNonExecutedCauseV1>
+        {
+            (self.hook)(request_bytes)?;
+            self.recorded
+                .lock()
+                .ok()
+                .and_then(|recorded| recorded.get(request_bytes).cloned())
+                .ok_or(NonInterferenceNonExecutedCauseV1::Missing)
+        }
+    }
+
+    #[derive(Default)]
+    struct Schedule {
+        in_flight: usize,
+        most_in_flight: usize,
+        finished: usize,
+        held_case_released: bool,
+    }
+
+    /// Hold each attempt until every worker has one in flight, and the first
+    /// case's control run until 20 later attempts finished.
+    fn overlap_and_reorder(
+        schedule: &(Mutex<Schedule>, Condvar),
+        held: bool,
+    ) -> Result<(), NonInterferenceNonExecutedCauseV1> {
+        let unavailable = || NonInterferenceNonExecutedCauseV1::Unavailable;
+        let (state, changed) = schedule;
+        let limit = Duration::from_mins(2);
+        let (mut state, waited) =
+            state
+                .lock()
+                .map_err(|_| unavailable())
+                .and_then(|mut entered| {
+                    entered.in_flight += 1;
+                    entered.most_in_flight = entered.most_in_flight.max(entered.in_flight);
+                    changed.notify_all();
+                    changed
+                        .wait_timeout_while(entered, limit, |state| {
+                            state.most_in_flight < AIR_GAPPED_WORKERS_V1
+                                || (held && state.finished < 20)
+                        })
+                        .map_err(|_| unavailable())
+                })?;
+        state.held_case_released |= held;
+        state.in_flight -= 1;
+        state.finished += 1;
+        drop(state);
+        changed.notify_all();
+        if waited.timed_out() {
+            return Err(unavailable());
+        }
+        Ok(())
+    }
+
+    fn slot_request(slot: u8) -> TestResult<Vec<u8>> {
+        encode_cbor(&nlq1_for_slot_v1(slot)?)
+    }
+
+    fn case_not_executed(row: usize) -> String {
+        format!(
+            "case {} Success did not execute",
+            NON_INTERFERENCE_FIXTURE_IDS_V1[row]
+        )
+    }
+
+    fn matrix_fixtures_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/conformance")
+    }
+
+    /// Run the whole matrix with one worker and record what it read and wrote.
+    fn record_sequential_run(
+        work: &Path,
+    ) -> TestResult<(
+        Recorded,
+        pos_experiment::non_interference_harness::sandbox_driver::AirGappedMatrixSummaryV1,
+    )> {
+        let recorded = Recorded::default();
+        let out = tempfile::tempdir()?;
+        let summary = run_air_gapped_matrix_v1(
+            vec![RecordingExecutor {
+                inner: InProcessDispatchExecutor {
+                    work_root: work.to_path_buf(),
+                    worker: PathBuf::from(env!("CARGO_BIN_EXE_pos-ni-g-ops-worker")),
+                    attempt_counter: 0,
+                },
+                recorded: Arc::clone(&recorded),
+            }],
+            &matrix_fixtures_root(),
+            out.path(),
+        )?;
+        Ok((recorded, summary))
+    }
+
+    #[test]
+    fn air_gapped_matrix_workers_overlap_within_bounds_and_keep_matrix_order() -> TestResult {
+        let work = tempfile::tempdir()?;
+        let (recorded, sequential) = record_sequential_run(work.path())?;
+        let out = tempfile::tempdir()?;
+        let arguments = [
+            work.path().as_os_str().to_os_string(),
+            "1".into(),
+            matrix_fixtures_root().into_os_string(),
+            out.path().as_os_str().to_os_string(),
+        ];
+
+        // The CLI's workers all overlap, never exceed their number, and the
+        // first case finishing late changes nothing.
+        let schedule = Arc::new((Mutex::new(Schedule::default()), Condvar::new()));
+        let first_control = slot_request(1)?;
+        let scheduled = Arc::clone(&schedule);
+        let hook: Arc<Hook> = Arc::new(move |request: &[u8]| {
+            overlap_and_reorder(&scheduled, request == first_control.as_slice())
+        });
+        let replay = || ReplayExecutor {
+            recorded: Arc::clone(&recorded),
+            hook: Arc::clone(&hook),
+        };
+        let mut connected = 0;
+        let concurrent = run_driver_cli_with_v1(&arguments, |_, _| {
+            connected += 1;
+            Ok(replay())
+        })?;
+        assert_eq!(concurrent, sequential);
+        assert_eq!(connected, AIR_GAPPED_WORKERS_V1);
+        let observed = schedule
+            .0
+            .lock()
+            .map(|state| (state.most_in_flight, state.held_case_released))
+            .map_err(|_| "poisoned schedule")?;
+        assert_eq!(observed, (AIR_GAPPED_WORKERS_V1, true));
+
+        // A worker that cannot connect fails the run.
+        let mut attempts = 0;
+        assert_eq!(
+            run_driver_cli_with_v1(&arguments, |_, _| {
+                attempts += 1;
+                if attempts == 2 {
+                    Err("refused".to_owned())
+                } else {
+                    Ok(replay())
+                }
+            }),
+            Err("refused".to_owned())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn air_gapped_matrix_names_the_failing_or_panicking_case_and_stops() -> TestResult {
+        let work = tempfile::tempdir()?;
+        let (recorded, _) = record_sequential_run(work.path())?;
+        let fixtures_root = matrix_fixtures_root();
+        let replay = |hook: Arc<Hook>| ReplayExecutor {
+            recorded: Arc::clone(&recorded),
+            hook,
+        };
+
+        // A failing case is named, earlier cases are published, and its worker
+        // starts nothing more.
+        let second_row_control = slot_request(13)?;
+        let failed = Arc::new(AtomicBool::new(false));
+        let ran_after_failure = Arc::new(AtomicBool::new(false));
+        let (seen, after) = (Arc::clone(&failed), Arc::clone(&ran_after_failure));
+        let failing: Arc<Hook> = Arc::new(move |request: &[u8]| {
+            after.fetch_or(seen.load(Ordering::SeqCst), Ordering::SeqCst);
+            if request == second_row_control.as_slice() {
+                seen.store(true, Ordering::SeqCst);
+                Err(NonInterferenceNonExecutedCauseV1::Unavailable)
+            } else {
+                Ok(())
+            }
+        });
+        let failed_out = tempfile::tempdir()?;
+        assert_eq!(
+            run_air_gapped_matrix_v1(vec![replay(failing)], &fixtures_root, failed_out.path()),
+            Err(case_not_executed(1))
+        );
+        assert!(failed.load(Ordering::SeqCst));
+        assert!(!ran_after_failure.load(Ordering::SeqCst));
+        assert_eq!(
+            fs::read_dir(
+                failed_out
+                    .path()
+                    .join(NON_INTERFERENCE_PUBLICATION_DIRECTORY_V1)
+            )?
+            .count(),
+            4
+        );
+
+        // A panic in one of several workers is a failure of its case.
+        let second_row_control = slot_request(13)?;
+        let panicking: Arc<Hook> = Arc::new(move |request: &[u8]| {
+            assert!(request != second_row_control.as_slice(), "injected panic");
+            Ok(())
+        });
+        let panicked_out = tempfile::tempdir()?;
+        assert_eq!(
+            run_air_gapped_matrix_v1(
+                vec![replay(Arc::clone(&panicking)), replay(panicking)],
+                &fixtures_root,
+                panicked_out.path(),
+            ),
+            Err(case_not_executed(1))
+        );
+
+        // Without a worker no case executes.
+        assert_eq!(
+            run_air_gapped_matrix_v1(
+                Vec::<ReplayExecutor>::new(),
+                &fixtures_root,
+                panicked_out.path(),
+            ),
+            Err(case_not_executed(0))
+        );
         Ok(())
     }
 }

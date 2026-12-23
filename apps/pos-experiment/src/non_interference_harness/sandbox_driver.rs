@@ -15,8 +15,11 @@ use std::fmt;
 use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::num::NonZeroU64;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pos_conformance::{
@@ -49,11 +52,16 @@ use super::{
     publish_non_interference_execution_v1, publish_non_interference_report_v1,
     NonInterferenceAirGappedRunnerV1, NonInterferenceHarnessV1, NonInterferenceNonExecutedCauseV1,
     NonInterferenceRunOutcomeV1, NonInterferenceSandboxAttemptOutputV1,
-    NonInterferenceSandboxExecutorV1, NON_INTERFERENCE_PUBLICATION_DIRECTORY_V1,
+    NonInterferenceSandboxExecutorV1, NonInterferenceSignedExecutionV1,
+    NON_INTERFERENCE_PUBLICATION_DIRECTORY_V1,
 };
 
 const EXECUTE_WINDOW: Duration = Duration::from_mins(2);
 const NI_SLOT_COUNT: u8 = 144;
+
+/// The number of Air-Gapped cases the driver runs at once, each worker with its
+/// own executor: one for each virtual CPU of the hosted guest.
+pub const AIR_GAPPED_WORKERS_V1: usize = 4;
 const VARIANTS: [NonInterferenceVariantV1; 4] = [
     NonInterferenceVariantV1::Success,
     NonInterferenceVariantV1::Denial,
@@ -239,49 +247,45 @@ impl<E: GuestExchange + fmt::Debug> NonInterferenceSandboxExecutorV1 for GuestSa
 
 /// Execute all 48 Air-Gapped non-interference cases and publish `NIA1` and `NIR1`.
 ///
-/// Publishes all 48 verified mode-A `NIA1` artifacts under `out_dir`, combines
+/// Runs one case per executor at a time. Once every case ended, publishes the
+/// 48 verified mode-A `NIA1` artifacts under `out_dir` in matrix order, combines
 /// them with the 144 existing L/R/F `NIA1` artifacts from `fixtures_root` to
 /// build and verify `NIR1`, and writes `summary.json`.
 ///
 /// # Errors
 /// Returns a diagnostic message on any execution, verification, or I/O failure.
-pub fn run_air_gapped_matrix_v1(
-    executor: Box<dyn NonInterferenceSandboxExecutorV1>,
+pub fn run_air_gapped_matrix_v1<E: NonInterferenceSandboxExecutorV1 + Send + 'static>(
+    executors: Vec<E>,
     fixtures_root: &Path,
     out_dir: &Path,
 ) -> Result<AirGappedMatrixSummaryV1, String> {
     let key = non_interference_fixture_executor_key_v1();
     let public = key.public_key();
-    let mut harness = NonInterferenceHarnessV1::new(key, vec![public]).with_air_gapped_runner(
-        NonInterferenceAirGappedRunnerV1::with_sandbox_executor(executor),
-    );
-
     let mut all_artifacts = load_existing_non_air_gapped_nia1(fixtures_root, &public)?;
     let mut air_gapped_nia1 = BTreeMap::new();
 
-    for row in NON_INTERFERENCE_FIXTURE_IDS_V1 {
-        for variant in VARIANTS {
-            let outcome = non_interference_air_gapped_fixture_v1(row, variant)
-                .ok()
-                .map(|fixture| harness.execute_case(&fixture));
-            let execution = outcome
-                .as_ref()
-                .and_then(NonInterferenceRunOutcomeV1::execution)
-                .ok_or_else(|| format!("case {row} {variant:?} did not execute"))?;
-            let bytes = execution.canonical_bytes().to_vec();
-            let address = verify_non_interference_execution_artifact_v1(&bytes, &[public])
-                .map_err(err_display)
-                .and_then(|address| {
-                    publish_non_interference_execution_v1(out_dir, execution)
-                        .map(|_| address)
-                        .map_err(err_display)
-                })?;
-            air_gapped_nia1.insert(
-                format!("{row}-{}-A", variant_letter(variant)),
-                hex(&address),
-            );
-            all_artifacts.push(bytes);
-        }
+    let cases: Vec<(&str, NonInterferenceVariantV1)> = NON_INTERFERENCE_FIXTURE_IDS_V1
+        .iter()
+        .flat_map(|row| VARIANTS.map(|variant| (*row, variant)))
+        .collect();
+    let executions = execute_cases(executors, &cases);
+    for (&(row, variant), slot) in cases.iter().zip(&executions) {
+        let execution = slot
+            .get()
+            .ok_or_else(|| format!("case {row} {variant:?} did not execute"))?;
+        let bytes = execution.canonical_bytes().to_vec();
+        let address = verify_non_interference_execution_artifact_v1(&bytes, &[public])
+            .map_err(err_display)
+            .and_then(|address| {
+                publish_non_interference_execution_v1(out_dir, execution)
+                    .map(|_| address)
+                    .map_err(err_display)
+            })?;
+        air_gapped_nia1.insert(
+            format!("{row}-{}-A", variant_letter(variant)),
+            hex(&address),
+        );
+        all_artifacts.push(bytes);
     }
 
     let signer = non_interference_fixture_executor_key_v1();
@@ -313,6 +317,59 @@ pub fn run_air_gapped_matrix_v1(
         .map_err(err_display)
         .and_then(|json| fs::write(out_dir.join("summary.json"), json).map_err(err_display))?;
     Ok(summary)
+}
+
+/// Run `cases` on one thread per executor and return each signed execution at
+/// its case's index.
+///
+/// Workers claim cases in order and claim no more once a case did not execute,
+/// so every case before the first empty slot has executed.
+fn execute_cases<E: NonInterferenceSandboxExecutorV1 + Send + 'static>(
+    executors: Vec<E>,
+    cases: &[(&str, NonInterferenceVariantV1)],
+) -> Vec<OnceLock<NonInterferenceSignedExecutionV1>> {
+    let executions: Vec<_> = cases.iter().map(|_| OnceLock::new()).collect();
+    let next = AtomicUsize::new(0);
+    let stopped = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for executor in executors {
+            scope.spawn(|| execute_claimed_cases(executor, cases, &executions, &next, &stopped));
+        }
+    });
+    executions
+}
+
+fn execute_claimed_cases<E: NonInterferenceSandboxExecutorV1 + 'static>(
+    executor: E,
+    cases: &[(&str, NonInterferenceVariantV1)],
+    executions: &[OnceLock<NonInterferenceSignedExecutionV1>],
+    next: &AtomicUsize,
+    stopped: &AtomicBool,
+) {
+    let key = non_interference_fixture_executor_key_v1();
+    let public = key.public_key();
+    let mut harness = NonInterferenceHarnessV1::new(key, vec![public]).with_air_gapped_runner(
+        NonInterferenceAirGappedRunnerV1::with_sandbox_executor(Box::new(executor)),
+    );
+    while !stopped.load(Ordering::SeqCst) {
+        let index = next.fetch_add(1, Ordering::SeqCst);
+        let Some((&(row, variant), slot)) = cases.get(index).zip(executions.get(index)) else {
+            break;
+        };
+        // A panic leaves the case without an execution; the harness it may have
+        // left half-updated runs nothing more, because this stops the matrix.
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            non_interference_air_gapped_fixture_v1(row, variant)
+                .ok()
+                .map(|fixture| harness.execute_case(&fixture))
+        }));
+        match outcome.ok().flatten() {
+            Some(NonInterferenceRunOutcomeV1::Executed(execution)) => {
+                drop(slot.set(*execution));
+            }
+            _ => stopped.store(true, Ordering::SeqCst),
+        }
+    }
 }
 
 fn load_existing_non_air_gapped_nia1(
@@ -362,9 +419,9 @@ pub fn run_driver_cli_v1(arguments: &[OsString]) -> Result<AirGappedMatrixSummar
 /// # Errors
 /// Returns a diagnostic message on invalid arguments, connection failure, or
 /// matrix execution failure.
-pub fn run_driver_cli_with_v1<E: NonInterferenceSandboxExecutorV1 + 'static>(
+pub fn run_driver_cli_with_v1<E: NonInterferenceSandboxExecutorV1 + Send + 'static>(
     arguments: &[OsString],
-    connect: impl FnOnce(&Path, NonZeroU64) -> Result<E, String>,
+    mut connect: impl FnMut(&Path, NonZeroU64) -> Result<E, String>,
 ) -> Result<AirGappedMatrixSummaryV1, String> {
     let [exports_dir, main_pid_arg, fixtures_root, out_dir] = arguments else {
         return Err(
@@ -372,9 +429,12 @@ pub fn run_driver_cli_with_v1<E: NonInterferenceSandboxExecutorV1 + 'static>(
         );
     };
     let main_pid: NonZeroU64 = utf8_arg(main_pid_arg)?.parse().map_err(err_display)?;
-    let executor = connect(&PathBuf::from(exports_dir), main_pid)?;
+    let exports_dir = PathBuf::from(exports_dir);
+    let executors = (0..AIR_GAPPED_WORKERS_V1)
+        .map(|_| connect(&exports_dir, main_pid))
+        .collect::<Result<Vec<_>, _>>()?;
     run_air_gapped_matrix_v1(
-        Box::new(executor),
+        executors,
         &PathBuf::from(fixtures_root),
         &PathBuf::from(out_dir),
     )
