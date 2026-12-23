@@ -511,16 +511,16 @@ fn frozen_executor(
     ok(StoreExecutor::new_with_erasure_host(host, permit))
 }
 
-/// Revoke the grant at `grant_seq` with no reservation, as for an authority
+/// Revoke the grant of `grantee` with no reservation, as for an authority
 /// that restored no grant on the frozen Timeline.
 async fn send_unreserved(
     executor: &StoreExecutor,
     world: &World,
     authority: &ConsentAuthority,
-    grant_seq: u64,
+    grantee: EntityId,
 ) -> Revoked {
     let revocation = ConsentRevokedV1 {
-        grant_seq,
+        grantee_id: grantee,
         ..world.revocation(2)
     };
     executor
@@ -557,10 +557,10 @@ async fn a_frozen_revocation_without_a_reservation_commits_one_event() {
     let world = world();
     let authority = leased();
     let executor = frozen_executor(&world, &authority, FROZEN_ROW);
-    let event = ok(send_unreserved(&executor, &world, &authority, 1).await);
+    let event = ok(send_unreserved(&executor, &world, &authority, world.grantee).await);
     assert_eq!(event.event_type, Kind::new(EVENT_TYPE_CONSENT_REVOKED_V1));
     assert_eq!(event.seq.as_u64(), 2);
-    let again = send_unreserved(&executor, &world, &authority, 1).await;
+    let again = send_unreserved(&executor, &world, &authority, world.grantee).await;
     assert_eq!(storage_message(&again), ALREADY_RECORDED);
     assert_eq!(authority.state(), ConsentAuthorityStateV1::Serving);
     assert_eq!(world.journal_rows(2), 1);
@@ -573,7 +573,7 @@ async fn a_frozen_revocation_of_an_absent_grant_is_no_consent() {
     let world = world();
     let authority = leased();
     let executor = frozen_executor(&world, &authority, FROZEN_ROW);
-    let result = send_unreserved(&executor, &world, &authority, 7).await;
+    let result = send_unreserved(&executor, &world, &authority, EntityId::new()).await;
     assert_eq!(storage_message(&result), NO_ACTIVE_GRANT);
     assert_eq!(authority.state(), ConsentAuthorityStateV1::Serving);
     assert_eq!(world.journal_rows(1) + world.journal_rows(2), 0);
@@ -587,7 +587,7 @@ async fn a_frozen_revocation_without_a_fence_row_quarantines() {
     let world = world();
     let authority = leased();
     let executor = frozen_executor(&world, &authority, None);
-    let result = send_unreserved(&executor, &world, &authority, 1).await;
+    let result = send_unreserved(&executor, &world, &authority, world.grantee).await;
     assert!(is_quarantined(&result));
     assert_eq!(
         authority.state(),
