@@ -1,8 +1,3 @@
-//! Independent strict decoder for the ADR-069 Sandbox Provider protocol.
-//!
-//! This module deliberately does not depend on `pos-conformance`. It gives the
-//! reference evaluator a second implementation of the public wire contract.
-
 mod admission;
 mod audit;
 mod authority;
@@ -20,7 +15,6 @@ mod signing;
 mod termination;
 mod trust;
 
-/// ADR-069's closed SIC1/HCP1 feature set in bytewise identifier order.
 pub(crate) const REQUIRED_HOST_FEATURES: [&str; 16] = [
     "broker-lifecycle",
     "cgroup-kill",
@@ -141,28 +135,20 @@ pub use termination::{
     WATCHDOG_GRACE_NS,
 };
 
-/// Closed failures produced before a provider operation is trusted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum SandboxProviderProtocolError {
-    /// CBOR is malformed, forbidden, noncanonical, or has the wrong shape.
     #[error("invalid canonical sandbox-provider encoding")]
     InvalidEncoding,
-    /// Record magic or version is not the accepted contract.
     #[error("unsupported sandbox-provider record version")]
     UnsupportedVersion,
-    /// A scalar, byte string, text string, or collection violates its bound.
     #[error("sandbox-provider field is out of bounds")]
     FieldOutOfBounds,
-    /// A set-like collection is not strictly sorted and unique.
     #[error("sandbox-provider collection is not canonically ordered")]
     NonCanonicalOrder,
-    /// Fields that must agree or form a closed union do not agree.
     #[error("sandbox-provider fields are inconsistent")]
     InconsistentFields,
-    /// A self-digest does not bind the canonical unsigned prefix.
     #[error("sandbox-provider self-digest does not match")]
     DigestMismatch,
-    /// Signature bytes are absent or fail Ed25519 verification.
     #[error("sandbox-provider signature is invalid")]
     SignatureInvalid,
 }
