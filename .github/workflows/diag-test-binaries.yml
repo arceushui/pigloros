@@ -1,0 +1,43 @@
+# Diagnostics only: compares build time with one test program per file and one per crate.
+name: diag-test-binaries
+
+on:
+  push:
+    branches: [diag/test-binaries]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: diag-test-binaries
+  cancel-in-progress: true
+
+jobs:
+  measure:
+    name: measure (${{ matrix.flavour }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        flavour: [plain, asan]
+    env:
+      FLAVOUR: ${{ matrix.flavour }}
+      RUSTUP_TOOLCHAIN: ${{ matrix.flavour == 'asan' && 'nightly-2026-07-01' || '1.97.1' }}
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+          components: rust-src
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-nextest@0.9.146
+          fallback: none
+      - name: Measure separate and merged test programs
+        run: bash diag/measure.sh
