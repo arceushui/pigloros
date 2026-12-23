@@ -1,0 +1,39 @@
+[Unit]
+Description=Install the Piglor Gateway owner store
+Conflicts=piglor-gateway-owner-store-bootstrap.service piglor-gateway.service
+Before=piglor-gateway.service
+After=piglor-gateway-owner-store-bootstrap.service piglor-gateway-local-principal-provision.service
+
+[Service]
+Type=oneshot
+User=<operator>
+Group=<operator group>
+UMask=0077
+StateDirectory=pigloros-owner-store
+StateDirectoryMode=0700
+LoadCredentialEncrypted=pigloros.gateway-revocation-signer:/etc/credstore.encrypted/pigloros.gateway-revocation-signer.cred
+ExecStart=/usr/bin/piglor-gateway install-owner-store /var/lib/pigloros-owner-store/gateway.db
+NoNewPrivileges=yes
+PrivateMounts=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/pigloros-owner-store
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
