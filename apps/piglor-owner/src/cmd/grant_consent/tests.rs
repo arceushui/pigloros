@@ -484,3 +484,19 @@ fn a_rotation_under_a_ceremony_refuses_that_grant_and_a_rerun_writes_it() -> Tes
     assert_eq!(commit_epochs(&fixture)?, vec![2, 2]);
     Ok(())
 }
+
+#[test]
+fn a_rotation_under_the_ceremony_of_a_stored_grant_is_not_success() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    let text = distinct_document(&fixture, 1);
+    assert_eq!(run_document(&mut fixture.env(), &fixture, &text), Ok(()));
+    let mut env = fixture.env();
+    env.before_authenticator = Some(change_mode_elsewhere(&fixture, "rotate"));
+    assert_eq!(
+        run_document(&mut env, &fixture, &text),
+        Err(CliError::StoreUnavailable)
+    );
+    assert_eq!(commit_epochs(&fixture)?, vec![1]);
+    assert_eq!(run_document(&mut fixture.env(), &fixture, &text), Ok(()));
+    Ok(())
+}

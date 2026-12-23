@@ -223,12 +223,20 @@ fn run_gates(
                             .map(SubjectDataAppendOutcomeV1::Committed)
                     },
                     |event_id| {
-                        receipt_event(&store.conn, request.timeline, event_id)
+                        require_current_mode(store)
+                            .and_then(|()| receipt_event(&store.conn, request.timeline, event_id))
                             .map(SubjectDataAppendOutcomeV1::Duplicate)
                     },
                 )
             })
         })
+}
+
+/// A duplicate commits nothing, so it makes the empty commit's mode check.
+pub(super) fn require_current_mode(store: &SqliteStore) -> Result<(), SubjectDataConsumerErrorV1> {
+    store
+        .empty_commit_mode_check()
+        .map_err(|_| SubjectDataConsumerErrorV1::AppendRefused)
 }
 
 /// Gate 3: only the owner-process identity signs `subject.data.v1`.

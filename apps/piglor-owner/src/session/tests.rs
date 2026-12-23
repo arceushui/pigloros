@@ -115,3 +115,21 @@ fn a_refused_mode_binding_is_every_later_failure() -> TestResult {
     assert_eq!(refused, Err(CliError::StoreUnavailable));
     Ok(())
 }
+
+#[test]
+fn an_operation_that_ignores_a_refused_mode_still_fails() -> TestResult {
+    let fixture = Installed::new()?;
+    let mut env = fixture.env();
+    let request = fixture.request(Command::Enroll, None);
+    let change = change_mode_elsewhere(&fixture, "migrate");
+    let ignored = Session::with(&mut env, &request, |_, session| {
+        change();
+        assert_eq!(
+            session.follow_mode_binding(),
+            Err(CliError::StoreUnavailable)
+        );
+        Ok(())
+    });
+    assert_eq!(ignored, Err(CliError::StoreUnavailable));
+    Ok(())
+}

@@ -621,6 +621,26 @@ impl SubjectNonceReservationPortV1 for FixedCounter {
 }
 
 #[test]
+fn a_retry_under_a_moved_mode_epoch_is_not_answered_from_its_receipt() -> TestResult {
+    let mut world = seed()?.install()?;
+    let mut store = world.open()?;
+    let timeline = world.timeline;
+    let first = weight_set("first");
+    committed(world.append(&mut store, &write(timeline, &first, 1, None)))?;
+    store.guarded(|binding| {
+        binding
+            .store()
+            .conn
+            .execute_batch("UPDATE gateway_mode_binding SET binding_epoch = binding_epoch + 1")
+    })??;
+    assert_eq!(
+        world.append(&mut store, &write(timeline, &first, 1, None)),
+        Err(Refusal::AppendRefused)
+    );
+    closed(store)
+}
+
+#[test]
 fn a_commit_then_a_retry_is_a_duplicate_and_a_changed_request_conflicts() -> TestResult {
     let mut world = seed()?.install()?;
     let mut store = world.open()?;

@@ -36,9 +36,9 @@ use pos_crypto::subject_key::subject_owner_id;
 
 use super::erasure_fence_rows::require_no_erasure_fence_rows;
 use super::owner_subject_append::{
-    insert_event, insert_receipt, receipt_event, receipt_gate, require_owner_signing_identity,
-    reread_registry, timeline_head, transaction_result, OwnerAppendAuthorityV1,
-    OwnerAppendCallbacksV1, OwnerSubjectAppendRequestV1,
+    insert_event, insert_receipt, receipt_event, receipt_gate, require_current_mode,
+    require_owner_signing_identity, reread_registry, timeline_head, transaction_result,
+    OwnerAppendAuthorityV1, OwnerAppendCallbacksV1, OwnerSubjectAppendRequestV1,
 };
 use super::SqliteStore;
 use crate::owner_store_binding::{OwnerStoreBindingErrorV1, QualifiedSqliteStoreV1};
@@ -120,7 +120,8 @@ fn run_gates(
                         .map(SubjectDataAppendOutcomeV1::Committed)
                     },
                     |event_id| {
-                        receipt_event(&store.conn, request.timeline, event_id)
+                        require_current_mode(store)
+                            .and_then(|()| receipt_event(&store.conn, request.timeline, event_id))
                             .and_then(|event| require_stored_grantee(event, gate.grantee))
                             .map(SubjectDataAppendOutcomeV1::Duplicate)
                     },

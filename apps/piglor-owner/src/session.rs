@@ -16,9 +16,9 @@ impl Session {
     /// Compose the owner root over the installed store of `request`, run `operation`
     /// on it, and close the root whatever the operation returns.
     ///
-    /// The operation's failure wins over a failed close. Every failure of an
-    /// operation on a store whose mode binding was refused is
-    /// `StoreUnavailable`.
+    /// The operation's failure wins over a failed close. An operation on a
+    /// store whose mode binding was refused is `StoreUnavailable`, also when
+    /// it returned a value.
     ///
     /// # Errors
     /// Returns `StateDirectoryUnavailable` or `InvalidStorePath` before anything
@@ -38,7 +38,8 @@ impl Session {
             main_basename: name,
         })?;
         let mut session = Self { root };
-        let result = operation(env, &mut session).map_err(|error| session.reported(error));
+        let result = operation(env, &mut session);
+        let result = session.reported(result);
         let closed = session.root.close().map_err(CliError::from);
         result.and_then(|value| closed.map(|()| value))
     }
@@ -71,11 +72,11 @@ impl Session {
         self.root.seams().store.follow_mode_binding()
     }
 
-    const fn reported(&mut self, error: CliError) -> CliError {
+    fn reported<T>(&mut self, result: Result<T, CliError>) -> Result<T, CliError> {
         if self.root.seams().store.mode_refused() {
-            CliError::StoreUnavailable
+            Err(CliError::StoreUnavailable)
         } else {
-            error
+            result
         }
     }
 

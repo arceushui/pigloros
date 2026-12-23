@@ -113,7 +113,7 @@ fn append(
         .and_then(|_| latest(seams.store, target).ok())
         .and_then(|predecessor| {
             if already_current(seams.store, keys, target) {
-                Some(())
+                seams.store.commit_mode_is_current().then_some(())
             } else {
                 append_owner_subject_field(
                     seams.store,

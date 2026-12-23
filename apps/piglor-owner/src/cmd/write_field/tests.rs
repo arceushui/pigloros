@@ -502,3 +502,15 @@ fn a_profile_change_under_the_ceremony_refuses_the_append() -> TestResult {
     assert_eq!(latest(&fixture)?, None);
     Ok(())
 }
+
+#[test]
+fn a_rotation_under_the_ceremony_of_an_unchanged_value_is_not_success() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    write(&fixture, &weights("a"))?;
+    assert_eq!(
+        write_across(&fixture, "rotate"),
+        Err(CliError::StoreUnavailable)
+    );
+    assert_eq!(write(&fixture, &weights("a")), Ok(()));
+    Ok(())
+}

@@ -68,8 +68,7 @@ use pos_core::{GatewayModeBindingErrorV1, GatewayModeBindingPortV1, GatewayModeB
 use pos_crypto::subject_field_read::SubjectFieldOwnerReadErrorV1;
 use pos_crypto::subject_nonce_ledger::SubjectStoreFileIdV1;
 use rusqlite::limits::Limit;
-use rusqlite::OptionalExtension;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use rustix::fd::OwnedFd;
 
 use super::gateway_mode_binding::{sql_integer, SqlEpochV1};
@@ -88,13 +87,13 @@ use self::retained::Retained;
 /// The native string-length bound while the fixed diagnostic runs (ADR-123 §5).
 const DIAGNOSTIC_LENGTH_LIMIT: i32 = 65_536;
 const FILESTAT_SQL: &str = "SELECT sqlite_filestat('main')";
-/// The persisted epoch, and whether every binding from the attached epoch up to
-/// it names its `profile_id`.
+/// The persisted epoch, and whether it and every binding since the attached
+/// epoch name the `profile_id` attached at open.
 const FOLLOW_MODE_SQL: &str = "SELECT current.binding_epoch,
-         current.binding_epoch >= ?1
+         current.binding_epoch >= ?1 AND current.profile_id = ?2
          AND (SELECT count(*) FROM gateway_mode_binding_history AS since
               WHERE since.binding_epoch BETWEEN ?1 AND current.binding_epoch
-                AND since.profile_id = current.profile_id)
+                AND since.profile_id = ?2)
              = current.binding_epoch - ?1 + 1
      FROM gateway_mode_binding AS current
      WHERE current.singleton = 1";
@@ -166,6 +165,8 @@ struct NativeOwnerV1 {
     store: Retained<SqliteStore>,
     witnesses: OwnerStoreWitnessesV1,
     native_witnesses: [OwnedFd; 3],
+    /// The `profile_id` the writer attached to at open.
+    attached_profile_id: String,
 }
 
 /// Why [`QualifiedSqliteStoreV1::close`] did not close the connection.
@@ -355,7 +356,8 @@ impl QualifiedSqliteStoreV1 {
     /// A guarded operation that could not run is also `Refused`, without that
     /// lasting effect.
     pub fn follow_mode_binding(&mut self) -> OwnerModeCheckV1 {
-        match self.guarded(|binding| follow_mode(binding.store())) {
+        let profile_id = self.native.attached_profile_id.clone();
+        match self.guarded(|binding| follow_mode(binding.store(), &profile_id)) {
             Ok(Ok(Some(false))) => OwnerModeCheckV1::Current,
             Ok(Ok(Some(true))) => OwnerModeCheckV1::Reattached,
             Ok(_) => {
@@ -364,6 +366,15 @@ impl QualifiedSqliteStoreV1 {
             }
             Err(_) => OwnerModeCheckV1::Refused,
         }
+    }
+
+    /// Whether an append by this writer would pass the commit's mode check
+    /// now, for an operation that answers without committing.
+    pub fn commit_mode_is_current(&mut self) -> bool {
+        matches!(
+            self.guarded(|binding| binding.store().empty_commit_mode_check()),
+            Ok(Ok(()))
+        )
     }
 
     /// Whether [`Self::follow_mode_binding`] refused the handle.
@@ -523,13 +534,13 @@ impl QualifiedSqliteStoreV1 {
 
 /// Move the attached epoch to the persisted one of the same `profile_id` and
 /// say whether it moved; `None` when the binding cannot be followed.
-fn follow_mode(store: &mut SqliteStore) -> rusqlite::Result<Option<bool>> {
+fn follow_mode(store: &mut SqliteStore, profile_id: &str) -> rusqlite::Result<Option<bool>> {
     let attached = store
         .mode_binding_epoch
         .map(|epoch| sql_integer(epoch.get()));
     store
         .conn
-        .query_row(FOLLOW_MODE_SQL, [attached], |row| {
+        .query_row(FOLLOW_MODE_SQL, params![attached, profile_id], |row| {
             row.get::<_, SqlEpochV1>(0).and_then(|epoch| {
                 row.get::<_, bool>(1)
                     .map(|same_profile| same_profile.then_some(epoch.0))
@@ -714,14 +725,15 @@ fn bind_native(
                 });
             finish(&store.conn, attached.is_ok())
                 .and_then(|()| attached.map_err(StepV1::Refuse))
-                .map(|()| native_witnesses)
+                .map(|profile_id| (native_witnesses, profile_id))
         });
     match bound {
-        Ok(native_witnesses) => Ok(NativeOwnerV1 {
+        Ok((native_witnesses, attached_profile_id)) => Ok(NativeOwnerV1 {
             canonical_directory,
             store,
             witnesses,
             native_witnesses,
+            attached_profile_id,
         }),
         Err(StepV1::Refuse(error)) => Err(if dispose(store, witnesses, ()) {
             release_identity(key);
@@ -793,7 +805,7 @@ fn restore_limit(conn: &Connection, saved: i32) -> rusqlite::Result<()> {
 /// the persisted mode binding to its own profile (ADR-110 E20 LC3).
 fn validate_and_attach(
     binding: &mut ProtectedStoreFileBindingV1<'_>,
-) -> Result<(), OwnerStoreBindingErrorV1> {
+) -> Result<String, OwnerStoreBindingErrorV1> {
     #[cfg(test)]
     assert!(!PANIC_SETUP.with(std::cell::Cell::get), "setup panic seam");
     binding
@@ -806,7 +818,7 @@ fn validate_and_attach(
         .map_err(|_| OwnerStoreBindingErrorV1::Unavailable)
         .and_then(|()| {
             attach_owner_mode(binding.store())
-                .map(|_| ())
+                .map(|record| record.profile().profile_id().to_owned())
                 .map_err(OwnerStoreBindingErrorV1::ModeBinding)
         })
 }
@@ -1227,6 +1239,12 @@ mod tests {
         assert!(store.mode_refused());
         store.close()?;
         Ok(())
+    }
+
+    #[test]
+    fn a_history_rewritten_to_another_profile_refuses_the_handle() -> TestResult {
+        assert_mode_refused(&["UPDATE gateway_mode_binding SET profile_id = 'rewritten';
+             UPDATE gateway_mode_binding_history SET profile_id = 'rewritten'"])
     }
 
     #[test]
