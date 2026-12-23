@@ -365,11 +365,27 @@ fn owner_signing(fixture: &Installed) -> Result<SigningKeyMaterial, CliError> {
     })
 }
 
+/// An ordinary handle on a copy of the store, which the installed namespace
+/// does not protect, with the directory that holds it.
+fn copied_store(fixture: &Installed) -> TestResult<(SqliteStore, tempfile::TempDir)> {
+    let directory = tempfile::tempdir()?;
+    let source = fixture.store_path();
+    let name = source.file_name().ok_or("name")?.to_string_lossy();
+    for file in [name.to_string(), format!("{name}-wal")] {
+        let from = source.with_file_name(&file);
+        if from.exists() {
+            fs::copy(from, directory.path().join(file))?;
+        }
+    }
+    let store = open_attached(&directory.path().join(name.as_ref()))?;
+    Ok((store, directory))
+}
+
 /// Set the header epoch of the one stored value and sign its Event again, so
 /// that the Event still verifies.
 fn resign_with_header_epoch(fixture: &Installed, from: u8, to: u8) -> TestResult {
     let signing = owner_signing(fixture)?;
-    let store = open_attached(&fixture.store_path())?;
+    let (store, copy) = copied_store(fixture)?;
     let timeline = owned_timeline(&store, fixture.subject)?;
     let mut event = store
         .read(timeline, SeqRange::all())?
@@ -377,7 +393,7 @@ fn resign_with_header_epoch(fixture: &Installed, from: u8, to: u8) -> TestResult
         .find(|event| event.event_type == Kind::new(SUBJECT_DATA_EVENT_TYPE))
         .ok_or("no value")?;
     let mut registry = store.load_key_registry()?.ok_or("registry")?;
-    drop(store);
+    drop((store, copy));
     let renamed = with_header_epoch(event.payload.as_slice(), from, to)?;
     event.payload_hash = Hash::from_bytes(*blake3::hash(&renamed).as_bytes());
     event.payload = CanonicalBytes::from_vec(renamed);

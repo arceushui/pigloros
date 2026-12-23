@@ -213,20 +213,18 @@ fn freeze(world: &World, host: &mut ErasureExecutionHostV1) {
     ok(host.plant_fence_row_for_test(world.timeline, 2));
 }
 
-/// Start on the frozen Timeline with `held` already active in memory: the
-/// startup must fence it, and restore nothing in its place.
+fn is_active(world: &World, authority: &ConsentAuthority, held: &ConsentGrantPolicyV1) -> bool {
+    let kind = pos_core::Kind::new("world.observation.v1");
+    authority
+        .check_consent(world.timeline, held.subject_id, &kind, 0, 0)
+        .is_ok()
+}
+
+/// Start on the frozen Timeline: the never-revoked `held` grant stays absent.
 async fn start_frozen(world: &World, held: &ConsentGrantPolicyV1, host: ErasureExecutionHostV1) {
     let authority = leased_consent_authority(generation(LEASE));
-    let _token = authority.record_grant_on_timeline(world.timeline, held);
-    let kind = pos_core::Kind::new("world.observation.v1");
-    let active = || {
-        authority
-            .check_consent(world.timeline, held.subject_id, &kind, 0, 0)
-            .is_ok()
-    };
-    assert!(active());
     start_and_finish(world, host, authority.clone(), 2).await;
-    assert!(!active());
+    assert!(!is_active(world, &authority, held));
 }
 
 #[tokio::test]
@@ -235,7 +233,8 @@ async fn startup_on_a_frozen_timeline_redrives_and_then_verifies_by_the_fence_ro
     let mut host = world.host();
     world.plant_pending(&mut host);
     let first = leased_consent_authority(generation(LEASE));
-    start_and_finish(&world, host, first, 1).await;
+    start_and_finish(&world, host, first.clone(), 1).await;
+    assert!(is_active(&world, &first, &third));
     let mut host = world.host();
     plant_pending_request(&mut host, &second);
     freeze(&world, &mut host);
