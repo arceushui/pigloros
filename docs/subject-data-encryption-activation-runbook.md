@@ -5,21 +5,18 @@ records that activation needs. It describes the checked-in source. It does not a
 anything.
 
 **Status: not activated.** Until the activation change (Redmine #1619) removes the gate,
-`install-owner-store`, `serve --owner-store` and `piglor-owner` on Linux exist only in a
-build with the `test-support` Cargo feature. The other Gateway commands used here (`serve`
-without `--owner-store` and `provision-local-principal`) do not need it. `test-support`
-builds are not deployable
+`install-owner-store`, `serve --owner-store`, `migrate-mode --owner-store` and `piglor-owner`
+on Linux exist only in a build with the `test-support` Cargo feature. The other Gateway
+commands used here (`serve` without `--owner-store` and `provision-local-principal`) do not
+need it. `test-support` builds are not deployable
 (`scripts/check_test_support_features.py`). Use them only with a throwaway test store.
-
-`piglor-gateway serve --owner-store` is added by pull request #2203. Sections that use it
-apply once that change is merged.
 
 ## 1. Activation conditions
 
 | Condition | Where it stands |
 | --- | --- |
 | Real security key test (Linux PRF proof, ADR-097 section 5; ADR-110 amendment E20) | Not recorded. Run [section 8](#8-real-security-key-test) |
-| Store cache audit (every in-memory cache of the SQLite adapter is safe with a second writer, or is invalidated per transaction) | Being written as a separate file under `docs/` for Redmine #1619. It is not in the repository yet |
+| Store cache audit (every in-memory cache of the SQLite adapter is safe with a second writer, or is invalidated per transaction) | Recorded in [the E15 cache audit](evidence/e15-sqlite-cache-audit.md). It leaves one item to deployment rather than code: `provision-local-erasure` must not run beside `serve` |
 | Recorded decider activation | A note on Redmine #1438 |
 
 The other conditions in ADR-097 and ADR-110 are tracked on #1619 and #1438.
@@ -37,8 +34,8 @@ Without the feature:
   nonzero.
 - `piglor-gateway install-owner-store` is not a command. It prints the usage text **and
   exits 0**. Check for the success line in section 5, not only the exit status.
-- `piglor-gateway serve --owner-store` refuses with
-  `--owner-store is not available in this build`.
+- `piglor-gateway serve --owner-store` and `piglor-gateway migrate-mode --owner-store` refuse
+  with `--owner-store is not available in this build`.
 
 ## 3. Who runs what, and where
 
@@ -48,7 +45,9 @@ Without the feature:
   Gateway, the installer and `piglor-owner` must all run as the same user.
 - **The owner needs a local seat and a terminal.** The PIN prompt uses `/dev/tty`, and the
   key is opened over hidraw. ADR-110 E20 relies on the systemd `uaccess` ACL for the user
-  with the active local seat. See the service-user gap in [section 10](#10-known-gaps).
+  with the active local seat. The units in `deploy/systemd/owner-store` therefore run the
+  Gateway as that user; the other units under `deploy/systemd` run it as `pigloros` and are not
+  for an owner store.
 - **Owner state directory.** `$XDG_STATE_HOME/pigloros`, or `~/.local/state/pigloros` when
   `XDG_STATE_HOME` is unset. It holds the encryptor lock, the owner signing key and the
   owner's other state. Use the same one for every command on a store. Deleting or replacing
@@ -61,7 +60,7 @@ absolute path, mode `0700`, and the file mode `0400`, both owned by the effectiv
 
 | Command | Credential name | Content | `$CREDENTIALS_DIRECTORY` must be |
 | --- | --- | --- | --- |
-| `install-owner-store` | `pigloros.gateway-revocation-signer` | 32 raw bytes (Ed25519 seed) | any directory that passes the checks above |
+| `install-owner-store` | `pigloros.gateway-revocation-signer` | 32 raw bytes (Ed25519 seed) | `/run/credentials/piglor-gateway-owner-store-install.service` |
 | `serve --owner-store` | `pigloros.gateway-revocation-signer` | the same 32 bytes | `/run/credentials/piglor-gateway.service` |
 | `provision-local-principal` | `pigloros.local-principal` | TOML document, at most 16 KiB | `/run/credentials/piglor-gateway-local-principal-provision.service` |
 
@@ -71,14 +70,19 @@ No NixOS module under `deploy/nixos` declares Gateway or installer services or t
 credentials (it holds the mountfsd module and the evidence guests), so there is no NixOS
 credential list to change. This table is the list to use when such a module is written.
 
-Under `deploy/systemd`:
+The units in [`deploy/systemd/owner-store`](../deploy/systemd/owner-store) run these steps as
+services, in the order the Gateway README gives under
+[Owner store deployment](../apps/piglor-gateway/README.md#owner-store-deployment). **They do
+not work yet**, so the test in this runbook runs every command by hand:
 
-- `piglor-gateway-local-principal-provision.service` already loads
-  `pigloros.local-principal`.
-- No unit runs `install-owner-store` or `serve --owner-store`.
-- `piglor-gateway.service` cannot be used for `serve --owner-store` as it is. It passes
-  `--require-local-fork-authority`, which is refused with `--owner-store`, and it loads three
-  Fork credentials, while the owner-store serve accepts only the signer credential.
+- A deployable build has neither `install-owner-store` nor `serve --owner-store`.
+- A unit that loads a credential is refused: the checks above require a directory of mode
+  `0700` owned by the service user, which systemd does not create. Pull request #2262 changes
+  which directories are accepted. It is not merged; when it is, the hand-made directories in
+  sections 5 and 6 must be checked against it again.
+
+The hand-made directories use the unit paths, so do this on a host where none of these units
+is installed or running.
 
 For a unit, encrypt the signer seed as the Gateway README does for other credentials:
 
@@ -165,13 +169,17 @@ Run it once. A second root for the same subject makes every owner command refuse
 ### 5.4 Install the owner store
 
 Stop every process that uses the store first. The installer takes the sibling mode lock
-(`<sqlite-path>.gateway-mode.lock`) exclusively. `serve --owner-store` and `piglor-owner`
-do not take that lock, so the installer does not detect them.
+(`<sqlite-path>.gateway-mode.lock`) exclusively. `serve --owner-store`,
+`migrate-mode --owner-store` and `piglor-owner` do not take that lock, so the installer does
+not detect them.
 
 ```bash
 head -c 32 /dev/urandom > "$TEST/signer/pigloros.gateway-revocation-signer"
 chmod 0400 "$TEST/signer/pigloros.gateway-revocation-signer"
-CREDENTIALS_DIRECTORY=$TEST/signer "$GATEWAY" install-owner-store "$DB"
+UNIT=/run/credentials/piglor-gateway-owner-store-install.service
+sudo install -d -m 0700 -o "$USER" "$UNIT"
+install -m 0400 "$TEST/signer/pigloros.gateway-revocation-signer" "$UNIT/"
+CREDENTIALS_DIRECTORY=$UNIT "$GATEWAY" install-owner-store "$DB"
 ```
 
 Expected output: `Owner store installed`. A rerun prints `Owner store already installed`
@@ -181,7 +189,8 @@ Gateway loads its signer.
 The installer checks the preconditions, registers the Gateway signer (identity
 `piglor-gateway`, role `TimelineIntegritySigning`, epoch 1 on a new registry), then creates
 the coordination directory. From then on an ordinary open of the store is refused, so
-`migrate-mode` and the other commands that open a store that way no longer work on it. If it
+`migrate-mode` without `--owner-store` and the other commands that open a store that way no
+longer work on it ([section 6](#6-serve-the-installed-store) gives the owner-store form). If it
 fails after the registration, rerun it with the same seed.
 
 ## 6. Serve the installed store
@@ -215,7 +224,26 @@ The first refusal ends the startup with a nonzero exit.
 Stop it with Ctrl-C (`SIGINT`), which drains the Gateway and closes the store.
 
 After testing, remove the hand-made directories under `/run/credentials`; they hold a copy
-of the signer seed.
+of the signer seed. Remove only these three, never `/run/credentials` itself:
+
+```bash
+sudo rm -rf /run/credentials/piglor-gateway-local-principal-provision.service \
+  /run/credentials/piglor-gateway-owner-store-install.service \
+  /run/credentials/piglor-gateway.service
+```
+
+To change the execution mode of the installed store, stop `serve` and the owner commands, then
+run the owner-store form of `migrate-mode`. Only `--owner-store` selects it:
+
+```bash
+"$GATEWAY" migrate-mode --owner-store "$DB" \
+  --from gateway-mode-local-v1 --to gateway-mode-air-gapped-v1
+```
+
+It takes the lock inside the coordination directory exclusively, so it refuses with
+`protected store mode lock unavailable` while the store is in use. It needs no signer
+credential. A target without network refuses a store whose Local Principal holds the network
+capability.
 
 ## 7. Owner commands
 
@@ -270,7 +298,8 @@ is not part of it.
   and ES256.
 - Exactly one FIDO device connected.
 - A real terminal in a local seat session on the target.
-- Sections 2, 3 and 5 done on a test store.
+- Sections 2 to 5 done on a test store. When the proof is finished, remove the hand-made
+  credential directories as section 6 shows, even if you did not run `serve`.
 
 **Procedure**
 
@@ -329,9 +358,10 @@ Result:       PASS / FAIL
 | Text | Meaning and recovery |
 | --- | --- |
 | `Usage: piglor-gateway install-owner-store <sqlite-path>` | Pass exactly one path |
-| `credential unavailable` / `credential invalid` | `CREDENTIALS_DIRECTORY` is unset, missing or fails the checks in section 4 |
+| `systemd credentials require CREDENTIALS_DIRECTORY` / `credential directory does not match its systemd unit` | Use the installer's path in section 4 |
+| `credential unavailable` / `credential invalid` | The directory is missing or fails the checks in section 4, or holds anything but the signer |
 | `the Gateway signer credential is not a 32-byte seed` | Supply exactly 32 bytes |
-| `store execution-mode lock is unavailable` | A `serve` without `--owner-store`, an offline writer or `migrate-mode` holds the sibling lock, or the lock file cannot be opened. Stop it and rerun |
+| `store execution-mode lock is unavailable` | A `serve` without `--owner-store`, an offline writer or `migrate-mode` without `--owner-store` holds the sibling lock, or the lock file cannot be opened. Stop it and rerun |
 | `storage error: protected store installation unavailable` | A file or directory precondition in section 3 failed, the file is not a WAL SQLite database, or a `-journal` file exists. Nothing is replaced; correct it and rerun. An entry left without owner permission bits must be removed by hand |
 | `key identity is already registered with different material` (or another key registry text) | The registry, before installation, holds a different signer. Use the original seed |
 
@@ -345,14 +375,14 @@ Result:       PASS / FAIL
 | `credential unavailable` / `credential invalid` | The credential directory: it must pass section 4 and hold only the signer |
 | `the revocation signer credential is unavailable or invalid` | The signer file itself: it must be a regular file, mode `0400`, owned by the effective user, at most 32 bytes |
 | `a composed listener is outside the execution mode's ingress`, `a network-bearing feature requires its --network-grant`, `the execution mode accepts no --network-grant`, `LEDGER_SOURCE must be a local filesystem path`, `air-gapped-no-route refused the Air-Gapped mode: ...` | Execution-mode predicates, checked before the store. See the Gateway README |
-| `protected store mode lock unavailable` | The lock inside the coordination directory is missing or unsafe (the store is not installed) or cannot be taken. The sibling lock of `migrate-mode` and the installer is a different lock |
+| `protected store mode lock unavailable` | The lock inside the coordination directory is missing or unsafe (the store is not installed) or cannot be taken. The sibling lock of `migrate-mode` without `--owner-store` and of the installer is a different lock |
 | `gateway consent lease held` | Another Gateway serves this store. Run one |
 | `gateway consent lease unavailable` / `protected owner store unavailable` | The store is not installed, or a section 3 precondition fails |
 | `protected owner store mode binding refused` | The store was never bound. Recreate the test store and run 5.1 first |
 | `the owner store has no active Gateway revocation signer` | The registry holds none. Register it with the installer before installation; an installed store has no command for this |
 | `the revocation signing seed is not 32 bytes`, `signing key does not match the registered identity` and other key registry texts | Use the registered seed |
 | `the erasure host is not ready with reconciled fence rows` | Host recovery did not reconcile the erasure fence rows. Keep the store and report it |
-| `store is bound to another execution mode; run migrate-mode` | Pass the bound `--profile`. `migrate-mode` cannot open an installed store (section 10), despite the text |
+| `store is bound to another execution mode; run migrate-mode, or migrate-mode --owner-store for a store served with --owner-store` | Pass the bound `--profile`, or change the mode as in section 6 |
 | `the owner store records no local principal` | Provisioning (5.2) was not done before installation |
 | `consent revocation recovery failed: ...` | An interrupted revocation could not be completed. Keep the store and report it |
 
@@ -383,21 +413,13 @@ Result:       PASS / FAIL
 
 These are not specified or not implemented. Do not work around them on a real store.
 
-1. **Service user against local seat.** The units run the Gateway as `pigloros`, with a
-   `0700` state directory, while the owner needs the same effective user and a local seat
-   for the key. No accepted text says how a deployment satisfies both.
-2. **No deployment units or NixOS module** for the installer or the owner-store serve.
-3. **Consent provisioning phase 2** under the profile exists as a library function
+1. **Units.** The owner-store units do not work yet ([section 4](#4-credentials)), and no
+   NixOS module declares them.
+2. **Consent provisioning phase 2** under the profile exists as a library function
    (`provision_local_principal_under_profile`) but no command calls it.
-4. **Signer rotation or late registration** on an installed store has no command.
-5. **`SIGTERM`.** `serve` handles only `SIGINT`, and no unit sets `KillSignal`, so
+3. **Signer rotation or late registration** on an installed store has no command.
+4. **`SIGTERM`.** `serve` handles only `SIGINT`, and no unit sets `KillSignal`, so
    `systemctl stop` ends the process without the managed store close.
-6. **Credential directories created by systemd** have not been shown by any test to pass the
-   mode and owner checks in section 4.
-7. **Consent quarantine** after startup is reported only as HTTP `503`; restart the Gateway.
+5. **Consent quarantine** after startup is reported only as HTTP `503`; restart the Gateway.
    No operator surface reports the cause.
-8. **Uninstall and backup/restore** of an installed store have no documented procedure.
-9. **Mode migration of an installed store.** `migrate-mode` opens the store the ordinary
-   way, which an installed store refuses
-   (`store execution-mode binding failed: gateway mode binding is unavailable`), although
-   the serve refusal for a wrong `--profile` says to run it.
+6. **Uninstall and backup/restore** of an installed store have no documented procedure.

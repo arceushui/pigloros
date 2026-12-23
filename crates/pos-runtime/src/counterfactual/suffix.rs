@@ -782,7 +782,7 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
     {
         let declared = StagerDeclarationV1 {
             digest: stager_observation_digest(stager),
-            window: ProvisionalWindowV1::new(&stager.declared_driver_observations()),
+            window: ProvisionalWindowV1::new(&stager.declared_observation().driver_observations),
         };
         match request.fork_append_authority {
             CounterfactualForkAppendAuthorityV1::Generic => self.recompute_suffix_through(

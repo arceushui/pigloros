@@ -17,8 +17,10 @@ use crate::counterfactual::coordinator::{
     CounterfactualDeclaredStepV1, CounterfactualStagedTickV1, CounterfactualTickFailureV1,
     CounterfactualTickInputsV1,
 };
-use crate::counterfactual::declared_observation::DeclaredDriverObservationV1;
-use crate::driver::{DeclaredOutputV1, DirectInputRefV1, InterventionTargetV1, StepOutput};
+use crate::counterfactual::declared_observation::{
+    DeclaredDriverObservationV1, DeclaredObservationV1,
+};
+use crate::driver::{DeclaredOutputV1, DirectInputRefV1, StepOutput};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -201,12 +203,11 @@ impl CounterfactualDeclaringTickStagerV1 for Chain {
         })
     }
 
-    fn declared_intervention_targets(&self) -> Vec<InterventionTargetV1> {
-        Vec::new()
-    }
-
-    fn declared_driver_observations(&self) -> Vec<DeclaredDriverObservationV1> {
-        Vec::new()
+    fn declared_observation(&self) -> DeclaredObservationV1 {
+        DeclaredObservationV1 {
+            intervention_targets: Vec::new(),
+            driver_observations: Vec::new(),
+        }
     }
 }
 
@@ -355,15 +356,14 @@ impl CounterfactualDeclaringTickStagerV1 for Watching {
         Ok(staged)
     }
 
-    fn declared_intervention_targets(&self) -> Vec<InterventionTargetV1> {
-        Vec::new()
-    }
-
-    fn declared_driver_observations(&self) -> Vec<DeclaredDriverObservationV1> {
-        vec![DeclaredDriverObservationV1 {
-            verified_prefix_required: false,
-            event_subscriptions: vec![Kind::new("tick.event")],
-        }]
+    fn declared_observation(&self) -> DeclaredObservationV1 {
+        DeclaredObservationV1 {
+            intervention_targets: Vec::new(),
+            driver_observations: vec![DeclaredDriverObservationV1 {
+                verified_prefix_required: false,
+                event_subscriptions: vec![Kind::new("tick.event")],
+            }],
+        }
     }
 }
 

@@ -73,7 +73,7 @@ pub fn declare_generation<S: ?Sized + FactualPrefixReadPortV1>(
         next_seq: fork_logical_head.saturating_add(1),
         checkpoint: 0,
         observed_through: Seq::from_u64(plan.parent_cut_seq),
-        window: ProvisionalWindowV1::new(&stager.declared_driver_observations()),
+        window: ProvisionalWindowV1::new(&stager.declared_observation().driver_observations),
         declared: CounterfactualDeclaredGenerationV1::default(),
     };
     (first_tick..=plan.horizon_tick).try_for_each(|tick| walk.stage(stager, tick))?;

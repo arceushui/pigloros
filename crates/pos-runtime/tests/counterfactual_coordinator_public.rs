@@ -60,7 +60,9 @@ use pos_runtime::counterfactual::coordinator::{
     CounterfactualTickInputsV1, FrozenArtifactAvailabilityV1 as Avail, GenericForksOnlyV1,
     InterventionDecisionV1, COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1, ENDOGENOUS_ARTIFACT_CLASS_V1,
 };
-use pos_runtime::counterfactual::declared_observation::DeclaredDriverObservationV1;
+use pos_runtime::counterfactual::declared_observation::{
+    DeclaredDriverObservationV1, DeclaredObservationV1,
+};
 use pos_runtime::driver::{DeclaredOutputV1, DirectInputRefV1, InterventionTargetV1, StepOutput};
 use pos_store::memory::MemoryStore;
 use pos_store::sqlite::SqliteStore;
@@ -1123,18 +1125,17 @@ impl CounterfactualDeclaringTickStagerV1 for DeclaringStager {
         })
     }
 
-    fn declared_intervention_targets(&self) -> Vec<InterventionTargetV1> {
-        vec![InterventionTargetV1 {
-            target_schema_id: 0x4749_5631,
-            target_field: "value_micro".to_owned(),
-        }]
-    }
-
-    fn declared_driver_observations(&self) -> Vec<DeclaredDriverObservationV1> {
-        vec![DeclaredDriverObservationV1 {
-            verified_prefix_required: false,
-            event_subscriptions: vec![Kind::new("society.signal")],
-        }]
+    fn declared_observation(&self) -> DeclaredObservationV1 {
+        DeclaredObservationV1 {
+            intervention_targets: vec![InterventionTargetV1 {
+                target_schema_id: 0x4749_5631,
+                target_field: "value_micro".to_owned(),
+            }],
+            driver_observations: vec![DeclaredDriverObservationV1 {
+                verified_prefix_required: false,
+                event_subscriptions: vec![Kind::new("society.signal")],
+            }],
+        }
     }
 }
 
@@ -3510,12 +3511,11 @@ impl CounterfactualDeclaringTickStagerV1 for StepStager {
         Ok(self.staged.clone())
     }
 
-    fn declared_intervention_targets(&self) -> Vec<InterventionTargetV1> {
-        Vec::new()
-    }
-
-    fn declared_driver_observations(&self) -> Vec<DeclaredDriverObservationV1> {
-        Vec::new()
+    fn declared_observation(&self) -> DeclaredObservationV1 {
+        DeclaredObservationV1 {
+            intervention_targets: Vec::new(),
+            driver_observations: Vec::new(),
+        }
     }
 }
 
@@ -3530,12 +3530,11 @@ impl CounterfactualDeclaringTickStagerV1 for FailingStager {
         Err(CounterfactualTickFailureV1)
     }
 
-    fn declared_intervention_targets(&self) -> Vec<InterventionTargetV1> {
-        Vec::new()
-    }
-
-    fn declared_driver_observations(&self) -> Vec<DeclaredDriverObservationV1> {
-        Vec::new()
+    fn declared_observation(&self) -> DeclaredObservationV1 {
+        DeclaredObservationV1 {
+            intervention_targets: Vec::new(),
+            driver_observations: Vec::new(),
+        }
     }
 }
 

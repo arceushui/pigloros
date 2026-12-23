@@ -17,7 +17,7 @@ use pos_runtime::counterfactual::coordinator::{
     CounterfactualTickFailureV1, CounterfactualTickInputsV1,
 };
 use pos_runtime::counterfactual::declared_observation::{
-    declared_observation_digest_v1, DeclaredDriverObservationV1,
+    declared_observation_digest_v1, DeclaredDriverObservationV1, DeclaredObservationV1,
 };
 use pos_runtime::counterfactual::registry_stager::RegistryBackedStagerV1;
 use pos_runtime::driver::{
@@ -869,8 +869,11 @@ fn the_stager_declares_each_drivers_observation_in_registration_order() -> TestR
     ];
     assert_eq!(registry.declared_driver_observations(), expected);
     assert_eq!(
-        stager_over(&mut registry).declared_driver_observations(),
-        expected
+        stager_over(&mut registry).declared_observation(),
+        DeclaredObservationV1 {
+            intervention_targets: Vec::new(),
+            driver_observations: expected,
+        }
     );
     Ok(())
 }
@@ -885,10 +888,11 @@ fn a_registry_backed_stager_declares_the_pinned_observation_digest() -> TestResu
         targets: vec![value.clone()],
     }))?;
     let stager = stager_over(&mut registry);
-    assert_eq!(stager.declared_intervention_targets(), vec![value]);
+    let observed = stager.declared_observation();
+    assert_eq!(observed.intervention_targets, vec![value]);
     let digest = declared_observation_digest_v1(
-        &stager.declared_intervention_targets(),
-        &stager.declared_driver_observations(),
+        &observed.intervention_targets,
+        &observed.driver_observations,
     );
     let preimage = [
         &b"PiglorOS.DeclaredObservation.v1\0"[..],

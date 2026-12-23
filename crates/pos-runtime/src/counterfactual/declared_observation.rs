@@ -21,6 +21,15 @@ pub struct DeclaredDriverObservationV1 {
     pub event_subscriptions: Vec<Kind>,
 }
 
+/// Everything a stager's Drivers are declared to observe.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeclaredObservationV1 {
+    /// The Intervention targets the stager delivers, in its declaration order.
+    pub intervention_targets: Vec<InterventionTargetV1>,
+    /// Each Driver's observation, one entry per Driver in registration order.
+    pub driver_observations: Vec<DeclaredDriverObservationV1>,
+}
+
 /// `BLAKE3(domain || CBOR([targets, drivers]))`, order significant.
 ///
 /// Each target is `[target_schema_id, target_field]` and each Driver is
