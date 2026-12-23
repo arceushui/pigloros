@@ -764,13 +764,14 @@ mod composed {
     }
 
     /// Plant a pending revocation of `request`, provision `provision`, and
-    /// require a refusal that changed no row since the lease generation and
+    /// require a refusal for `cause` that changed no row since the lease generation and
     /// host recovery. The startup of a Gateway then completes the revocation,
     /// so the refusal came before a write that was due.
     async fn refused_before_recovery_writes(
         directory: &Path,
         request: &ConsentRevocationRequestV1,
         provision: LocalPrincipalProvisionV1,
+        cause: &str,
     ) {
         let (mut host, generation) = composed_host(directory);
         plant_pending_on(&mut host, request, generation);
@@ -778,10 +779,13 @@ mod composed {
         let refused =
             provision_local_principal_under_profile(host, leased_inputs(generation), provision)
                 .await;
-        assert!(matches!(
-            refused,
-            Err(ProfileProvisionErrorV1::Provision(_))
-        ));
+        assert!(
+            matches!(
+                &refused,
+                Err(ProfileProvisionErrorV1::Provision(error)) if error.to_string() == cause
+            ),
+            "{refused:?}"
+        );
         assert_eq!(rows_of(directory), before);
         assert_eq!(revoked_in(directory), 0);
         release_retired_roots_in(directory);
@@ -807,7 +811,8 @@ mod composed {
             "01JC0GATEWAYQ0CA1PR1NC1PA2",
             &DOCUMENT,
         ));
-        refused_before_recovery_writes(directory.path(), &request, other).await;
+        let cause = crate::local_principal::LocalPrincipalErrorV1::Conflict.to_string();
+        refused_before_recovery_writes(directory.path(), &request, other, &cause).await;
     }
 
     #[tokio::test]
@@ -815,7 +820,8 @@ mod composed {
         let (directory, request) = installed_with_grant();
         let _release = Release(directory.path().to_owned());
         let provision = ok(provision_document(&DOCUMENT));
-        refused_before_recovery_writes(directory.path(), &request, provision).await;
+        let cause = crate::mode_profile::GatewayModeErrorV1::ModeMismatch.to_string();
+        refused_before_recovery_writes(directory.path(), &request, provision, &cause).await;
     }
 
     #[tokio::test]
