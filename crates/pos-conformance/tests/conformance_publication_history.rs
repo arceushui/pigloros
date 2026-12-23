@@ -527,6 +527,30 @@ fn a_store_is_not_created_from_a_chain_that_lacks_its_first_policy() -> TestResu
 }
 
 #[test]
+fn a_store_is_not_created_from_a_chain_whose_first_policy_is_not_epoch_1() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let mut inputs = Inputs::new()?;
+    inputs.chain = vec![policy_bytes(|policy| policy.epoch = 2)?];
+    inputs.pins = pins(&inputs.chain[0], TRUSTED_UTC_SECOND)?;
+    let root = sandbox.path("refused");
+    let refused = inputs.with_bundle(|trust| {
+        let input = ConformanceStoreInitV1 {
+            instance: ConformanceStoreInstanceV1::Project,
+            store_id: STORE_ID,
+            store_nonce: STORE_NONCE,
+            trust: *trust,
+            valid_through: VALID_THROUGH,
+        };
+        with_signer(HISTORY_SEED, |signer| {
+            FilesystemPublicationStoreV1::init_v1(&root, &input, signer).err()
+        })
+    })?;
+    assert_eq!(refused, Some(Error::TrustChainNotFromFirstEpoch));
+    assert!(!root.exists());
+    Ok(())
+}
+
+#[test]
 fn a_store_behind_its_pin_is_rolled_back_and_an_older_pin_does_not_see_a_withdrawal() -> TestResult
 {
     let (sandbox, mut publisher, inputs) = published()?;

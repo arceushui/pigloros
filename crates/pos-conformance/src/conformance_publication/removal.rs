@@ -160,7 +160,8 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
     ///
     /// A removal that stopped before its checkpoint is completed by calling this again: a stored
     /// tombstone of the same artifact, CRT1 and profile is committed as it is, with the date and
-    /// stable major it records.
+    /// stable major it records, when both meet the CRT1 bounds and neither is later than the
+    /// request's.
     ///
     /// A removal that stopped after its checkpoint is completed by calling this again with that
     /// checkpoint's anchor: the existing tombstone is returned and every entry already gone
@@ -175,7 +176,9 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
     /// the manifest does not hold, `StillReferenced` for an object a published report names, and
     /// `DigestConflict` when the stored CRT1 has another digest than the requested one or when
     /// the stored tombstone, checkpointed or not, disagrees with the CRT1 or the request in its
-    /// artifact kind, artifact digest, retention record digest or profile digest.
+    /// artifact kind, artifact digest, retention record digest or profile digest, or when an
+    /// uncheckpointed one records a date or stable major below a CRT1 bound or later than the
+    /// request's.
     ///
     /// A CRT1 belongs to the profile whose history names it and whose tombstone records that
     /// profile, so a removal resumed through another profile is refused.
@@ -252,7 +255,18 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         let Some(removal) = stored else {
             return Ok(tombstone_record(request, retention));
         };
-        check_tombstone(&removal, request, retention).map(|()| removal)
+        check_tombstone(&removal, request, retention)?;
+        // Nothing has signed these two values yet, and the next checkpoint will.
+        let plausible = retention
+            .check_removal(&removal.removal_date, removal.current_stable_major)
+            .is_ok()
+            && removal.removal_date.as_str() <= request.today
+            && removal.current_stable_major <= request.current_stable_major;
+        if plausible {
+            Ok(removal)
+        } else {
+            Err(tombstone_conflict(&removal))
+        }
     }
 
     /// Commit a first removal under a new checkpoint.
@@ -476,13 +490,16 @@ fn check_tombstone(
     if fields(removal) == fields(&expected) {
         Ok(())
     } else {
-        Err(ConformancePublicationErrorV1::DigestConflict(
-            StoreEntryV1::Removal {
-                artifact_kind: expected.artifact_kind,
-                artifact_digest: expected.artifact_digest,
-            },
-        ))
+        Err(tombstone_conflict(&expected))
     }
+}
+
+/// The refusal of a stored tombstone at the entry of `removal`'s artifact.
+const fn tombstone_conflict(removal: &ConformanceRemovalV1) -> ConformancePublicationErrorV1 {
+    ConformancePublicationErrorV1::DigestConflict(StoreEntryV1::Removal {
+        artifact_kind: removal.artifact_kind,
+        artifact_digest: removal.artifact_digest,
+    })
 }
 
 /// The tombstone of the artifact `retention` retires, as `request` asks for it.

@@ -106,7 +106,8 @@ impl FilesystemPublicationStoreV1 {
     /// # Errors
     /// Returns `StoreIdReserved` for an owner-local store with a project store id, a refused
     /// store id, trust bundle, history signer or validity window, `ObjectMissing` for a CTP1
-    /// chain that starts after its first policy, or the refusal of the atomic writer, including
+    /// chain whose oldest policy names a predecessor, `TrustChainNotFromFirstEpoch` when it names
+    /// none but is not epoch 1, or the refusal of the atomic writer, including
     /// `DestinationExists`. Nothing is written unless everything is.
     pub fn init_v1<R: KeyRegistrySigningPortV1>(
         root: &Path,
@@ -420,18 +421,22 @@ fn check_store_id(
     Ok(())
 }
 
-/// Refuse a CTP1 chain whose oldest policy has a predecessor: a new store would lack it, and
-/// readers follow the stored policies back to the first one.
+/// Refuse a CTP1 chain that does not start at its first policy, which names no predecessor and
+/// is epoch 1: a new store would lack the earlier ones, and readers follow the stored policies
+/// back to the first one. CTP1 validation requires only a nonzero epoch.
 fn check_chain_start(chain: &[&[u8]]) -> Result<(), ConformancePublicationErrorV1> {
     chain
         .first()
         .and_then(|bytes| ConformanceTrustPolicyV1::from_canonical_cbor(bytes).ok())
-        .and_then(|policy| policy.previous_policy_digest)
-        .map_or(Ok(()), |name| {
-            let kind = PublishedObjectKindV1::TrustPolicy;
-            Err(ConformancePublicationErrorV1::ObjectMissing(
-                StoreEntryV1::Object(PublishedObjectV1 { kind, name }),
-            ))
+        .map_or(Ok(()), |policy| match policy.previous_policy_digest {
+            Some(name) => {
+                let kind = PublishedObjectKindV1::TrustPolicy;
+                Err(ConformancePublicationErrorV1::ObjectMissing(
+                    StoreEntryV1::Object(PublishedObjectV1 { kind, name }),
+                ))
+            }
+            None if policy.epoch == 1 => Ok(()),
+            None => Err(ConformancePublicationErrorV1::TrustChainNotFromFirstEpoch),
         })
 }
 

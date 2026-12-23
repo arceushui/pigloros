@@ -753,7 +753,6 @@ fn the_issue_instant_is_the_trusted_second_in_utc() -> TestResult {
         snapshot: snapshot.to_canonical_cbor()?,
         bound: Vec::new(),
         nodes: Vec::new(),
-        bound: Vec::new(),
     };
     trust.push(|policy| policy.offline_valid_through = until_2200.to_owned())?;
     for (second, issued, until) in [

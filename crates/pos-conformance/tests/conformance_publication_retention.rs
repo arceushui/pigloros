@@ -769,6 +769,52 @@ fn an_unbound_tombstone_that_fails_its_check_is_a_conflict() -> TestResult {
 }
 
 #[test]
+fn an_unbound_tombstone_is_committed_only_with_a_date_and_major_the_request_allows() -> TestResult {
+    // The request is made on the first day and major the record allows.
+    for (date, major, accepted) in [
+        ("2027-01-01", 2, true),
+        ("2026-12-31", 2, false),
+        ("2027-01-02", 2, false),
+        ("2027-01-01", 3, false),
+    ] {
+        let (sandbox, mut publisher, inputs, mut store) = empty()?;
+        let name = orphan_fixture_bundle(&mut store, b"fixture bundle")?;
+        let (record, _) = retire(
+            &sandbox,
+            &mut publisher,
+            &inputs,
+            PROFILE,
+            ArtifactKind::FixtureBundle,
+            name,
+        )?;
+        let mut planted = ConformanceRemovalV1 {
+            artifact_kind: ArtifactKind::FixtureBundle,
+            artifact_digest: name,
+            retention_record_digest: record.record_digest,
+            profile_digest: PROFILE,
+            removal_date: date.to_owned(),
+            current_stable_major: major,
+            record_digest: [0; 32],
+        };
+        planted.record_digest = planted.computed_record_digest();
+        let tombstone = StoreEntryV1::Removal {
+            artifact_kind: ArtifactKind::FixtureBundle,
+            artifact_digest: name,
+        };
+        store.create(&tombstone, &planted.to_canonical_cbor()?)?;
+        let before = tree_snapshot(&sandbox.path("store"))?;
+        let removed = remove(&sandbox, &mut publisher, &record, PROFILE, "2027-01-01", 2)?;
+        if accepted {
+            assert_eq!(removed?, planted);
+        } else {
+            assert_eq!(removed.err(), Some(Error::DigestConflict(tombstone)));
+            assert_eq!(tree_snapshot(&sandbox.path("store"))?, before);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_leftover_staging_directory_is_cleaned_by_the_next_removal() -> TestResult {
     let (sandbox, _publisher, _inputs, mut store) = empty()?;
     let name = orphan_fixture_bundle(&mut store, b"fixture bundle")?;

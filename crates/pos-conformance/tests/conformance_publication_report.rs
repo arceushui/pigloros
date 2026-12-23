@@ -8,7 +8,7 @@ use ciborium::value::Value;
 use pos_conformance::atomic_tree_publication::AtomicPublicationErrorV1;
 use pos_conformance::conformance_publication::{
     ConformancePublicationErrorV1 as Error, ConformancePublicationIndexV1,
-    ConformancePublicationStorePortV1, ConformancePublisherV1, EvidenceClassV1,
+    ConformancePublicationStorePortV1, ConformancePublisherV1, CreateOutcomeV1, EvidenceClassV1,
     FilesystemPublicationStoreV1, LifecycleCeilingV1, PublicationOutcomeV1, PublishedObjectKindV1,
     PublishedObjectV1, PublishedReportV1, StoreEntryV1, StoreRecordKindV1,
     VerifiedPublishedReportV1, MAX_BUILD_PROVENANCE_BYTES_V1, MAX_PUBLISHED_LIMITATIONS_BYTES_V1,
@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{symlink, DirBuilderExt};
 use std::path::{Path, PathBuf};
 use support::publication_fixture::{
     copy_tree, forge_checkpoint, forge_publish, hex, init_store, manifest_key, other_signer, pins,
@@ -461,17 +461,36 @@ fn an_unlisted_index_of_an_older_policy_is_replaced_and_a_listed_one_conflicts()
     Ok(())
 }
 
+/// A store that refuses every removal.
+struct RefusingRemovals(FilesystemPublicationStoreV1);
+
+impl ConformancePublicationStorePortV1 for RefusingRemovals {
+    fn read(&self, entry: &StoreEntryV1, max_bytes: usize) -> Result<Option<Vec<u8>>, Error> {
+        self.0.read(entry, max_bytes)
+    }
+
+    fn create(&mut self, entry: &StoreEntryV1, bytes: &[u8]) -> Result<CreateOutcomeV1, Error> {
+        self.0.create(entry, bytes)
+    }
+
+    fn remove(&mut self, _entry: &StoreEntryV1) -> Result<(), Error> {
+        Err(Error::StoreRead)
+    }
+
+    fn checkpoint_sequences(&self) -> Result<Vec<u64>, Error> {
+        self.0.checkpoint_sequences()
+    }
+}
+
 #[test]
 fn an_unlisted_index_equal_to_the_published_one_is_kept() -> TestResult {
     let sandbox = Sandbox::new()?;
     let mut publisher = sandbox.publisher()?;
     let inputs = Inputs::new()?;
     stop_before_the_checkpoint(&sandbox, &mut publisher, &inputs)?;
-    let digest = inputs.report.report_digest;
-    let inode = fs::metadata(index_path(&sandbox, &digest))?.ino();
-    let receipt = publish(&sandbox, &mut publisher, &inputs)??;
+    let mut keeping = ConformancePublisherV1::new(RefusingRemovals(sandbox.store()?));
+    let receipt = inputs.publish(&mut keeping, sandbox.anchor()?)?;
     assert_eq!(receipt.outcome, PublicationOutcomeV1::Published);
-    assert_eq!(fs::metadata(index_path(&sandbox, &digest))?.ino(), inode);
     Ok(())
 }
 

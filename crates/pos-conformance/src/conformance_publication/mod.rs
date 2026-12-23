@@ -8,13 +8,14 @@
 //! Nothing is rewritten: a correction or withdrawal is a new record, and the only way to delete
 //! anything published is [`ConformancePublisherV1::remove_retired_v1`], which first checks the
 //! CRT1 retention bounds. An index a stopped publication left, which no checkpoint lists, is
-//! replaced by the next publication of its report. Every report is Local-relaxation engineering evidence, at most Candidate,
-//! and never organizationally independent. A report is published only with the signed release
-//! statement of its evaluator binary, stored as an object beside the binary; the statement must
-//! be admitted by the trust policy, repeat the evaluator digests of the report and carry a
-//! protocol version not below the policy minimum. Publication and verification work from bytes only;
-//! nothing here uses the network. A store has one writer at a time: publication and removal
-//! check and then act, so concurrent writers must be serialised by the caller.
+//! replaced by the next publication of its report. Every report is Local-relaxation engineering
+//! evidence, at most Candidate, and never organizationally independent. A report is published only
+//! with the signed release statement of its evaluator binary, stored as an object beside the
+//! binary; the statement must be admitted by the trust policy, repeat the evaluator digests of the
+//! report and carry a protocol version not below the policy minimum. Publication and verification
+//! work from bytes only; nothing here uses the network. A store has one writer at a time:
+//! publication and removal check and then act, so concurrent writers must be serialised by the
+//! caller.
 
 mod checkpoint;
 mod evaluator_release;
@@ -360,6 +361,8 @@ pub enum ConformancePublicationErrorV1 {
     StillReferenced([u8; 32]),
     #[error("this store entry can never be removed")]
     RemovalForbidden,
+    #[error("the oldest trust policy names no predecessor but is not epoch 1")]
+    TrustChainNotFromFirstEpoch,
 }
 
 /// The caller-pinned inputs of CTP1 trust: the operator key, the anti-rollback anchor and the
