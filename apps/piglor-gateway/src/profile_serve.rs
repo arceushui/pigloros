@@ -1,13 +1,17 @@
 #![cfg(all(target_os = "linux", any(test, feature = "test-support")))]
-//! The Gateway's serve composition over an installed owner store.
+//! The Gateway's compositions over an installed owner store: the serve, and
+//! the Local Principal provisioning.
 //!
-//! The steps run in this order, and the first refusal ends the startup: the
+//! The serve's steps run in this order, and the first refusal ends the startup: the
 //! signer credential is opened, the store's in-child mode lock and consent
 //! lease are taken and the lease generation committed, the Gateway's
 //! revocation signer is loaded from the store's key registry, the host
 //! recovers over the qualified store, the store's execution-mode binding is
 //! checked, the Local Principal is loaded, and the profile startup recovers
 //! the interrupted revocation. A refusal after the store was opened closes it.
+//! Provisioning reads its document before the store is locked, then takes the
+//! same lock, lease, signer and host steps and runs the profile provisioning,
+//! which opens no route.
 //! This module is available only in tests and `test-support` builds.
 
 use std::{io, path::Path, sync::Arc};
@@ -35,14 +39,19 @@ use pos_store::{
 use crate::{
     authorization::GatewayAuthorization,
     gateway_signer::{active_gateway_signer_epoch_v1, gateway_revocation_signer_identity_v1},
-    local_principal::load_host_local_principal,
+    local_principal::{
+        document_authorization, document_from_credential, load_host_local_principal,
+        LocalPrincipalProvisionV1, LOCAL_PRINCIPAL_CREDENTIAL_NAME,
+        MAX_LOCAL_PRINCIPAL_CREDENTIAL_BYTES,
+    },
     mode_profile::{
         bind_gateway_mode_v1, GatewayModeBindingV1, GatewayModeErrorV1, GatewayModeProfileIdV1,
         GatewayServeCompositionV1,
     },
     profile_authority::leased_consent_authority,
     profile_startup::{
-        ensure_reconciled, start_profile_gateway, ProfileStartupErrorV1, ProfileStartupInputsV1,
+        ensure_reconciled, provision_local_principal_under_profile, start_profile_gateway,
+        ProfileProvisionErrorV1, ProfileStartupErrorV1, ProfileStartupInputsV1,
     },
     Gateway,
 };
@@ -58,7 +67,7 @@ pub enum ProfileServeErrorV1 {
     /// The store path has no absolute directory or no file name.
     #[error("the owner store path must be an absolute file path")]
     StorePath,
-    /// The signer credential directory is not usable.
+    /// The credential directory is not usable.
     #[error(transparent)]
     Credential(#[from] CredentialErrorV1),
     /// The store's lock, lease or open refused.
@@ -91,6 +100,12 @@ pub enum ProfileServeErrorV1 {
     /// The profile startup refused.
     #[error(transparent)]
     Startup(#[from] ProfileStartupErrorV1),
+    /// The provisioning unit's Local Principal document is invalid.
+    #[error("the local principal document is invalid: {0}")]
+    Document(io::Error),
+    /// The profile provisioning refused.
+    #[error(transparent)]
+    Provision(#[from] ProfileProvisionErrorV1),
 }
 
 /// What the serve composition needs from the command line and the unit.
@@ -223,19 +238,33 @@ fn bound_principal(
     Ok((mode, authorization))
 }
 
-/// Recover the host over the view and check its mode and Local Principal,
-/// closing the host when either refuses.
-fn recovered_host(
-    view: QualifiedHostStoreV1,
-    inputs: ProfileServeInputsV1<'_>,
-) -> Result<RecoveredHostV1, ProfileServeErrorV1> {
+/// Recover the erasure host over the view.
+fn open_host(view: QualifiedHostStoreV1) -> Result<ErasureExecutionHostV1, ProfileServeErrorV1> {
     ErasureExecutionHostV1::open_qualified_with_authority(
         view,
         &ErasureCoordinatorCompositionV1::closed(),
         ErasureRecoveryLimitsV1::compiled_maximum(),
     )
     .map_err(ProfileServeErrorV1::Host)
-    .and_then(|host| checked_host(host, inputs))
+}
+
+/// Take the lock and the lease of the store at `sqlite_path` and load its
+/// Gateway signer.
+fn open_signed_store(
+    sqlite_path: &str,
+    credentials: &ExactCredentialsV1,
+) -> Result<
+    (
+        QualifiedHostStoreV1,
+        ConsentLeaseGenerationV1,
+        GatewayRevocationSignerV1,
+    ),
+    ProfileServeErrorV1,
+> {
+    let (directory, main) = split_store_path(sqlite_path)?;
+    let (view, generation) = open_view(directory, main)?;
+    let (view, signer) = signer_or_close(view, credentials)?;
+    Ok((view, generation, signer))
 }
 
 /// Check the mode and Local Principal of `host`, closing it when either refuses.
@@ -259,10 +288,9 @@ fn prepare_host(inputs: ProfileServeInputsV1<'_>) -> Result<PreparedHostV1, Prof
         &[GATEWAY_REVOCATION_SIGNER_CREDENTIAL_NAME],
         rustix::process::geteuid().as_raw(),
     )?;
-    let (directory, main) = split_store_path(inputs.sqlite_path)?;
-    let (view, generation) = open_view(directory, main)?;
-    let (view, signer) = signer_or_close(view, &credentials)?;
-    let (host, mode, authorization) = recovered_host(view, inputs)?;
+    let (view, generation, signer) = open_signed_store(inputs.sqlite_path, &credentials)?;
+    let (host, mode, authorization) =
+        open_host(view).and_then(|host| checked_host(host, inputs))?;
     Ok(PreparedHostV1 {
         host,
         mode,
@@ -294,4 +322,55 @@ pub async fn start_owner_store_gateway(
     .await
     .map_err(ProfileServeErrorV1::Startup)
     .map(|gateway| ProfileServedV1 { gateway, mode })
+}
+
+/// The provisioning document of the unit's credentials and the authorizer of
+/// its Principal.
+fn read_document(
+    credentials: &ExactCredentialsV1,
+) -> Result<(LocalPrincipalProvisionV1, GatewayAuthorization), ProfileServeErrorV1> {
+    let bytes = credentials.read(
+        LOCAL_PRINCIPAL_CREDENTIAL_NAME,
+        MAX_LOCAL_PRINCIPAL_CREDENTIAL_BYTES,
+    )?;
+    document_from_credential(&bytes)
+        .and_then(|provision| {
+            document_authorization(&provision).map(|authorization| (provision, authorization))
+        })
+        .map_err(ProfileServeErrorV1::Document)
+}
+
+/// Provision the Local Principal of the provisioning unit's credentials into
+/// the installed owner store at `sqlite_path`.
+///
+/// `credential_directory` holds exactly the Local Principal document and the
+/// Gateway revocation signer. The next phase of the document's provisioning
+/// runs under the store's shared mode lock and consent lease, so it is refused
+/// while a serve holds the store.
+///
+/// # Errors
+/// Returns the first refused step. A refusal after the store was opened
+/// closes the store; a refused close leaves its connection retained until the
+/// process exits.
+pub async fn provision_owner_store_local_principal(
+    sqlite_path: &str,
+    credential_directory: &Path,
+) -> Result<(), ProfileServeErrorV1> {
+    let credentials = open_exact_credentials(
+        credential_directory,
+        &[
+            GATEWAY_REVOCATION_SIGNER_CREDENTIAL_NAME,
+            LOCAL_PRINCIPAL_CREDENTIAL_NAME,
+        ],
+        rustix::process::geteuid().as_raw(),
+    )?;
+    let (provision, authorization) = read_document(&credentials)?;
+    let (view, generation, signer) = open_signed_store(sqlite_path, &credentials)?;
+    let startup = ProfileStartupInputsV1 {
+        signer,
+        authority: leased_consent_authority(generation),
+        authorization: Arc::new(authorization),
+    };
+    provision_local_principal_under_profile(open_host(view)?, startup, provision).await?;
+    Ok(())
 }

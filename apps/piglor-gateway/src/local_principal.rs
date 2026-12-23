@@ -917,11 +917,7 @@ pub fn provision_local_principal_from_credentials(
         MAX_LOCAL_PRINCIPAL_CREDENTIAL_BYTES,
     )
     .map_err(io::Error::other)
-    .and_then(|bytes| {
-        std::str::from_utf8(&bytes)
-            .map_err(io::Error::other)
-            .and_then(|text| LocalPrincipalProvisionV1::from_toml(text).map_err(io::Error::other))
-    })
+    .and_then(|bytes| document_from_credential(&bytes))
     .and_then(|provision| {
         // An offline writer (ADR-134 §8): under the shared mode lock, attach
         // the store's binding before writing; it never binds.
@@ -940,6 +936,38 @@ pub fn provision_local_principal_from_credentials(
                 provisioned
             })
     })
+}
+
+/// The Local Principal document of the credential's `bytes`.
+#[cfg(target_os = "linux")]
+pub(crate) fn document_from_credential(bytes: &[u8]) -> io::Result<LocalPrincipalProvisionV1> {
+    std::str::from_utf8(bytes)
+        .map_err(io::Error::other)
+        .and_then(|text| LocalPrincipalProvisionV1::from_toml(text).map_err(io::Error::other))
+}
+
+/// The authorizer of the Principal of `provision` as its first phase records
+/// it. Profile provisioning opens no route: its startup recovery only takes
+/// this authorizer's commit fence, also on a store that records no Principal
+/// yet.
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub(crate) fn document_authorization(
+    provision: &LocalPrincipalProvisionV1,
+) -> io::Result<GatewayAuthorization> {
+    let host = AuthorityPersistenceHostV1::new(&provision.registry);
+    let mut state = AuthorityPersistenceStateV1::new();
+    host.authorize_grant(&provision.grant)
+        .and_then(|permit| state.issue_grant(permit, provision.grant.clone()))
+        .and_then(|_| state.view(provision.grant.grant_id()))
+        .ok()
+        .and_then(|view| {
+            compose(&GatewayAuthorityRecordV1 {
+                chain: view.authority().clone(),
+                consented: None,
+            })
+        })
+        .ok_or(LocalPrincipalErrorV1::Corrupt)
+        .map_err(io::Error::other)
 }
 
 /// Provision `provision` into the store `host` owns, as an offline writer.

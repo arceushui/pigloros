@@ -183,6 +183,13 @@ consent Timeline. Provisioning checks before it writes anything: a store that ho
 Principal, or grants that are not the document's, refuses the document. An exact retry of either
 phase records nothing.
 
+In `test-support` builds only, `provision-local-principal --owner-store <sqlite-path>` runs the
+next phase on an installed owner store, which the plain form cannot open. It runs only with the
+credential directory of the provisioning unit, which then holds exactly
+`pigloros.local-principal` and `pigloros.gateway-revocation-signer`. It holds the store's shared
+mode lock and consent lease, so it is refused while `serve --owner-store` runs, and it opens no
+route.
+
 `POST /v1/me/consent-revocations` revokes one consent the Session lists, named by its
 `consent_ref`, under the `consent.revoke` grant. The host appends its `consent.revoked.v1` Event
 while it holds the authority commit fence exclusively, after every operation admitted before has

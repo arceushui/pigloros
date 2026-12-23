@@ -479,3 +479,245 @@ fn every_refusal_has_a_fixed_text() {
         assert_eq!(error.to_string(), text);
     }
 }
+
+mod provisioning {
+    use super::*;
+    use crate::local_principal::{
+        load_local_principal,
+        owner_seed::{recorded_consented_chains, seed_owner_grants},
+        provision_on_host,
+    };
+    use pos_store::sqlite::gateway_consent_lease::GatewayConsentLeaseErrorV1;
+    use std::{
+        io::{BufRead, BufReader, Read},
+        path::Path,
+        process::{Command, Stdio},
+    };
+
+    const HOLDER_STORE: &str = "PIGLOROS_OWNER_STORE_HOLDER_PATH";
+    const HOLDER_CREDENTIALS: &str = "PIGLOROS_OWNER_STORE_HOLDER_CREDENTIALS";
+    const SERVING: &str = "OWNER-STORE-SERVING";
+
+    const DOCUMENT: &str = r#"
+principal_id = "01JC0GATEWAYQ0CA1PR1NC1PA1"
+trust_domain = "local"
+actor_entity_ids = ["01JC0GATEWAYQ0CA1ACT0R0000"]
+operations = ["consent.revoke", "session.read", "timeline.create"]
+"#;
+
+    const CONSENT: &str = r#"
+[consent]
+subject_entity_id = "01JC0GATEWAYQ0CA1ACT0R0000"
+grantee_entity_id = "01JC0GATEWAYQ0CA1ACT0R0000"
+
+[[consent.grants]]
+purpose = "operation"
+data_categories = ["timeline"]
+export_permitted = false
+fork_permitted = false
+"#;
+
+    /// The provisioning unit's credential directory with `document`.
+    fn provisioning_credentials(document: &[u8]) -> TestResult<tempfile::TempDir> {
+        let directory = private_directory()?;
+        write_credential(&directory, SEED)?;
+        let file = directory.path().join(LOCAL_PRINCIPAL_CREDENTIAL_NAME);
+        fs::write(&file, document)?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o400))?;
+        Ok(directory)
+    }
+
+    /// An installed store that records no Local Principal.
+    fn unprovisioned() -> TestResult<Fixture> {
+        fixture(&Options {
+            principal: false,
+            ..Options::complete()
+        })
+    }
+
+    async fn provision(fixture: &Fixture, credentials: &Path) -> Result<(), ProfileServeErrorV1> {
+        provision_owner_store_local_principal(&fixture.path, credentials).await
+    }
+
+    /// Whether the store records a Local Principal, and how many
+    /// consent-bound chains.
+    fn recorded(fixture: &Fixture) -> TestResult<(bool, usize)> {
+        fixture.release.run();
+        let (view, _) = open_view(fixture.directory.path(), MAIN)?;
+        let mut host = open_host(view)?;
+        let recorded = host.command_sender()?.with_scheduled_admission(|ports| {
+            load_local_principal(&*ports).and_then(|principal| {
+                recorded_consented_chains(&*ports).map(|chains| (principal.is_some(), chains))
+            })
+        })??;
+        host.close().map_err(|_| "close refused")?;
+        fixture.release.run();
+        Ok(recorded)
+    }
+
+    /// The second process: serve the store named in the environment until
+    /// standard input ends.
+    #[tokio::test]
+    async fn holder_process() -> TestResult {
+        let (Some(path), Some(credentials)) = (
+            std::env::var_os(HOLDER_STORE),
+            std::env::var_os(HOLDER_CREDENTIALS),
+        ) else {
+            return Ok(());
+        };
+        let served = start_owner_store_gateway(ProfileServeInputsV1 {
+            sqlite_path: &path.to_string_lossy(),
+            credential_directory: Path::new(&credentials),
+            profile: GatewayModeProfileIdV1::Local,
+            composition: composition(),
+        })
+        .await?;
+        std::io::Write::write_all(&mut std::io::stdout(), format!("\n{SERVING}\n").as_bytes())?;
+        std::io::stdin().read_to_end(&mut Vec::new())?;
+        served.gateway.shutdown().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn provisioning_is_refused_while_a_serve_holds_the_store() -> TestResult {
+        let fixture = fixture(&Options::complete())?;
+        let unit = provisioning_credentials(DOCUMENT.as_bytes())?;
+        let test = "profile_serve::tests::provisioning::holder_process";
+        let mut holder = Command::new(std::env::current_exe()?)
+            .args(["--exact", test, "--nocapture"])
+            .env(HOLDER_STORE, &fixture.path)
+            .env(HOLDER_CREDENTIALS, fixture.credentials.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut lines = BufReader::new(holder.stdout.take().ok_or("no holder output")?).lines();
+        let serving = lines.any(|line| line.is_ok_and(|line| line.contains(SERVING)));
+        assert!(serving, "the holder never served");
+        let refused = provision(&fixture, unit.path()).await;
+        assert!(
+            matches!(
+                refused,
+                Err(ProfileServeErrorV1::Store(
+                    OwnerStoreCompositionErrorV1::Lease(GatewayConsentLeaseErrorV1::LeaseHeld)
+                ))
+            ),
+            "{refused:?}"
+        );
+        drop(holder.stdin.take());
+        lines.for_each(drop);
+        assert!(holder.wait()?.success());
+        // The fixture's store records another Principal, so the stopped store
+        // answers with the document's own refusal.
+        assert!(matches!(
+            provision(&fixture, unit.path()).await,
+            Err(ProfileServeErrorV1::Provision(
+                ProfileProvisionErrorV1::Provision(_)
+            ))
+        ));
+        fixture.release.run();
+        reopens(&fixture)
+    }
+
+    #[tokio::test]
+    async fn provisioning_succeeds_once_the_serve_has_stopped() -> TestResult {
+        let fixture = unprovisioned()?;
+        let unit = provisioning_credentials(DOCUMENT.as_bytes())?;
+        let holder = OwnerStoreRootGuardV1::lock_leased(fixture.directory.path(), MAIN)?;
+        assert!(matches!(
+            provision(&fixture, unit.path()).await,
+            Err(ProfileServeErrorV1::Store(
+                OwnerStoreCompositionErrorV1::Lease(_)
+            ))
+        ));
+        drop(holder);
+        provision(&fixture, unit.path()).await?;
+        assert_eq!(recorded(&fixture)?, (true, 0));
+        provision(&fixture, unit.path()).await?;
+        fixture.release.run();
+        serve_and_shutdown(&fixture).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_second_phase_commits_the_consent_bound_grants() -> TestResult {
+        let document = format!("{DOCUMENT}{CONSENT}");
+        let parsed = LocalPrincipalProvisionV1::from_toml(&document)?;
+        let directory = private_directory()?;
+        let path = directory.path().join(MAIN).to_string_lossy().into_owned();
+        bind_test_store(
+            &mut SqliteStore::open(&path)?,
+            GatewayModeProfileIdV1::Local,
+        )?;
+        let mut host = crate::startup::open_recovered_erasure_host(
+            pos_store::StoreConfig::Sqlite { path: path.clone() },
+            crate::startup::GatewayHostStoreV1::Standard,
+            &ErasureCoordinatorCompositionV1::closed(),
+        )?;
+        provision_on_host(&mut host, &parsed)?;
+        drop(host);
+        seed_owner_grants(&path, &parsed).map_err(|error| error.to_string())?;
+        let mut store = SqliteStore::open(&path)?;
+        let mut registry = store.load_key_registry()?.ok_or("no registry")?;
+        registry.register_key_for_fixture(registration((1, SEED)))?;
+        store.save_key_registry(&registry)?;
+        drop(store);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        install_owner_store_namespace_v1(directory.path(), MAIN)?;
+        let fixture = Fixture {
+            release: Release(directory.path().to_owned()),
+            directory,
+            credentials: private_directory()?,
+            path,
+        };
+        let unit = provisioning_credentials(document.as_bytes())?;
+        provision(&fixture, unit.path()).await?;
+        assert_eq!(recorded(&fixture)?, (true, 1));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_unit_credentials_must_be_exactly_the_document_and_the_signer() -> TestResult {
+        let fixture = unprovisioned()?;
+        assert!(matches!(
+            provision(&fixture, fixture.credentials.path()).await,
+            Err(ProfileServeErrorV1::Credential(_))
+        ));
+        let oversized = vec![b'#'; MAX_LOCAL_PRINCIPAL_CREDENTIAL_BYTES + 1];
+        let unit = provisioning_credentials(&oversized)?;
+        assert!(matches!(
+            provision(&fixture, unit.path()).await,
+            Err(ProfileServeErrorV1::Credential(_))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_invalid_document_is_refused_before_the_store_is_locked() -> TestResult {
+        let fixture = unprovisioned()?;
+        let holder = OwnerStoreRootGuardV1::lock_leased(fixture.directory.path(), MAIN)?;
+        for document in [&b"not = a principal"[..], &[0xff]] {
+            let unit = provisioning_credentials(document)?;
+            let refused = provision(&fixture, unit.path()).await;
+            assert!(
+                matches!(refused, Err(ProfileServeErrorV1::Document(_))),
+                "{refused:?}"
+            );
+        }
+        drop(holder);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn provisioning_refuses_a_store_without_an_active_signer_and_closes_it() -> TestResult {
+        let fixture = fixture(&Options {
+            registered: Vec::new(),
+            ..Options::complete()
+        })?;
+        let unit = provisioning_credentials(DOCUMENT.as_bytes())?;
+        assert!(matches!(
+            provision(&fixture, unit.path()).await,
+            Err(ProfileServeErrorV1::NoActiveSigner)
+        ));
+        reopens(&fixture)
+    }
+}

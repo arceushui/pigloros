@@ -42,7 +42,8 @@ use piglor_gateway::mode_profile::{
 };
 #[cfg(all(target_os = "linux", feature = "test-support"))]
 use piglor_gateway::profile_serve::{
-    start_owner_store_gateway, ProfileServeInputsV1, ProfileServedV1,
+    provision_owner_store_local_principal, start_owner_store_gateway, ProfileServeInputsV1,
+    ProfileServedV1,
 };
 use piglor_gateway::receipt_maintenance::{hold_action_admission, spawn_receipt_maintenance};
 use piglor_gateway::startup::{
@@ -182,6 +183,12 @@ fn run_with_args_and_shutdown_with_environment_and_credentials(
                 environment,
             ))
         }
+        #[cfg(all(target_os = "linux", feature = "test-support"))]
+        Some("provision-local-principal")
+            if args.get(2).is_some_and(|flag| flag == "--owner-store") =>
+        {
+            provision_owner_store_principal(&args[3..], credential_directory)
+        }
         Some(
             command @ ("provision-local-fork-authority"
             | "provision-local-principal"
@@ -305,6 +312,30 @@ fn migrate_mode(args: &[String]) -> Result<(), RunError> {
         }
         _ => Err(MIGRATE_MODE_USAGE.into()),
     }
+}
+
+/// `provision-local-principal --owner-store <sqlite-path>`, under the same
+/// systemd unit as the form over an ordinary store.
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+fn provision_owner_store_principal(
+    arguments: &[String],
+    credential_directory: Option<OsString>,
+) -> Result<(), RunError> {
+    let [sqlite_path] = arguments else {
+        return Err(
+            "provision-local-principal --owner-store accepts exactly an SQLite path".into(),
+        );
+    };
+    let directory =
+        credential_directory_from(credential_directory, LOCAL_PRINCIPAL_CREDENTIAL_DIRECTORY)?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(provision_owner_store_local_principal(
+        sqlite_path,
+        &directory,
+    ))
+    .map_err(Into::into)
 }
 
 /// `provision-local-fork-authority <sqlite-path>`, `provision-local-principal
@@ -1471,6 +1502,42 @@ mod tests {
         )
         .is_err());
         assert!(!database.exists());
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    #[test]
+    fn the_owner_store_principal_form_needs_one_path_and_its_unit_directory(
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let directory = tempfile::tempdir().test_ok()?;
+        let database = directory.path().join("gateway.db").display().to_string();
+        let run = |arguments: &[&str], credentials: Option<&str>| {
+            let mut args = vec![
+                "piglor-gateway".to_owned(),
+                "provision-local-principal".to_owned(),
+                "--owner-store".to_owned(),
+            ];
+            args.extend(arguments.iter().map(ToString::to_string));
+            run_with_args_and_shutdown_with_environment_and_credentials(
+                &args,
+                Box::pin(async {}),
+                LedgerEnvironment::default(),
+                credentials.map(OsString::from),
+            )
+        };
+        let unit = Some(LOCAL_PRINCIPAL_CREDENTIAL_DIRECTORY);
+        for arguments in [&[][..], &[database.as_str(), "extra"][..]] {
+            let usage = run(arguments, unit).test_err()?;
+            assert!(usage.to_string().contains("exactly an SQLite path"));
+        }
+        let direct = run(&[database.as_str()], None).test_err()?;
+        assert!(direct.to_string().contains("CREDENTIALS_DIRECTORY"));
+        let wrong_unit =
+            run(&[database.as_str()], Some(GATEWAY_CREDENTIAL_DIRECTORY)).test_err()?;
+        assert!(wrong_unit.to_string().contains("does not match"));
+        let unavailable = run(&[database.as_str()], unit).test_err()?;
+        assert!(unavailable.to_string().starts_with("credential "));
+        assert!(!directory.path().join("gateway.db").exists());
         Ok(())
     }
 

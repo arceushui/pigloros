@@ -5,9 +5,10 @@ records that activation needs. It describes the checked-in source. It does not a
 anything.
 
 **Status: not activated.** Until the activation change (Redmine #1619) removes the gate,
-`install-owner-store`, `serve --owner-store` and `piglor-owner` on Linux exist only in a
-build with the `test-support` Cargo feature. The other Gateway commands used here (`serve`
-without `--owner-store` and `provision-local-principal`) do not need it. `test-support`
+`install-owner-store`, `serve --owner-store`, `provision-local-principal --owner-store` and
+`piglor-owner` on Linux exist only in a build with the `test-support` Cargo feature. The other
+Gateway commands used here (`serve` and `provision-local-principal`, both without
+`--owner-store`) do not need it. `test-support`
 builds are not deployable
 (`scripts/check_test_support_features.py`). Use them only with a throwaway test store.
 
@@ -64,6 +65,7 @@ absolute path, mode `0700`, and the file mode `0400`, both owned by the effectiv
 | `install-owner-store` | `pigloros.gateway-revocation-signer` | 32 raw bytes (Ed25519 seed) | any directory that passes the checks above |
 | `serve --owner-store` | `pigloros.gateway-revocation-signer` | the same 32 bytes | `/run/credentials/piglor-gateway.service` |
 | `provision-local-principal` | `pigloros.local-principal` | TOML document, at most 16 KiB | `/run/credentials/piglor-gateway-local-principal-provision.service` |
+| `provision-local-principal --owner-store` | `pigloros.local-principal` **and** `pigloros.gateway-revocation-signer` | the document and the same 32 bytes | `/run/credentials/piglor-gateway-local-principal-provision.service` |
 
 `piglor-owner` reads no systemd credential.
 
@@ -143,8 +145,8 @@ CREDENTIALS_DIRECTORY=$UNIT "$GATEWAY" provision-local-principal "$DB"
 
 An exact retry is accepted. A store holds one Local Principal and cannot rotate it.
 
-A document with a `[consent]` table provisions in two phases. The second phase has no
-command for an installed store yet (section 10), so leave the table out for this procedure.
+A document with a `[consent]` table provisions in two phases: this run is the first, and the
+second runs on the installed store after the owner recorded the consents (section 7.1).
 
 ### 5.3 Create the subject's one Timeline
 
@@ -256,6 +258,23 @@ expiry_secs = 0
 ```
 
 It takes 1 to 16 grants, and `subject` must equal the subject ID argument.
+
+### 7.1 Second provisioning phase
+
+After `grant-consent` recorded the document's consents, stop `serve` and run the same document
+again, with the signer beside it in the provisioning unit's directory:
+
+```bash
+UNIT=/run/credentials/piglor-gateway-local-principal-provision.service
+install -m 0400 "$TEST/signer/pigloros.gateway-revocation-signer" "$UNIT/"
+CREDENTIALS_DIRECTORY=$UNIT "$GATEWAY" provision-local-principal --owner-store "$DB"
+```
+
+The command takes the store's lock and consent lease, recovers any interrupted consent
+revocation, commits the consent-bound grants and closes the store. It opens no route. While a
+`serve --owner-store` holds the store it refuses with `gateway consent lease held`. An exact
+retry is accepted. The shipped provisioning unit does not run this form. Remove the signer
+from the directory afterwards: the form without `--owner-store` accepts only the document.
 
 ## 8. Real security key test
 
@@ -387,8 +406,8 @@ These are not specified or not implemented. Do not work around them on a real st
    `0700` state directory, while the owner needs the same effective user and a local seat
    for the key. No accepted text says how a deployment satisfies both.
 2. **No deployment units or NixOS module** for the installer or the owner-store serve.
-3. **Consent provisioning phase 2** under the profile exists as a library function
-   (`provision_local_principal_under_profile`) but no command calls it.
+3. **No deployment unit for consent provisioning phase 2.** The shipped provisioning unit
+   loads only the document and runs the command without `--owner-store`.
 4. **Signer rotation or late registration** on an installed store has no command.
 5. **`SIGTERM`.** `serve` handles only `SIGINT`, and no unit sets `KillSignal`, so
    `systemctl stop` ends the process without the managed store close.
