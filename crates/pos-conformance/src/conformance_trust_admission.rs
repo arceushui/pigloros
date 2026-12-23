@@ -614,8 +614,7 @@ pub fn check_conformance_trust_pins_v1(
     if !policies[start].0.has_operator_signature(&operator_key) {
         return Err(ConformanceTrustPinErrorV1::AnchorSignature);
     }
-    check_signers(&policies, start, start + 1, &operator_key)
-        .map_err(ConformanceTrustPinErrorV1::Signer)
+    check_signers(&policies, start, &operator_key).map_err(ConformanceTrustPinErrorV1::Signer)
 }
 
 /// Decode a chain and check the signer rules of one that is linked and holds the anchor, which
@@ -638,7 +637,7 @@ fn authenticate(
                 .all(|pair| extends(&pair[0], &pair[1].0))
         });
     if let Some(start) = anchored {
-        check_signers(&policies, start, start, operator_key)?;
+        check_signers(&policies, start, operator_key)?;
     }
     Ok((policies, anchored.is_some()))
 }
@@ -725,24 +724,20 @@ fn is_anchor((policy, digest): &ChainLink, anchor: ConformanceTrustAnchorV1) -> 
 }
 
 /// Check the signer rules from `start`, which the pinned key signs, and that no record of the
-/// chain lists an operator key as a root. Signatures before `verify_from` are already verified.
+/// chain lists an operator key as a root.
 fn check_signers(
     policies: &[ChainLink],
     start: usize,
-    verify_from: usize,
     operator_key: &VerifyingKey,
 ) -> Result<(), ConformanceTrustAdmissionErrorV1> {
     let mut signer = *operator_key.as_bytes();
     let mut next = None;
     for (index, (policy, _)) in policies.iter().enumerate() {
-        if index > start {
-            signer = next.unwrap_or(signer);
-        }
-        next = policy.next_operator_public_key;
         if index >= start {
-            if index >= verify_from
-                && !VerifyingKey::from_bytes(&signer)
-                    .is_ok_and(|key| policy.has_operator_signature(&key))
+            signer = next.unwrap_or(signer);
+            next = policy.next_operator_public_key;
+            if !VerifyingKey::from_bytes(&signer)
+                .is_ok_and(|key| policy.has_operator_signature(&key))
             {
                 return Err(ConformanceTrustAdmissionErrorV1::OperatorSignature);
             }
