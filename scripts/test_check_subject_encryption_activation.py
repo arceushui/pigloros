@@ -98,7 +98,7 @@ class ActivationPolicyTests(unittest.TestCase):
         gate = '#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]\n'
         call = "fn open() { open_leased_owner_store_v1(dir, main, context); }"
         allowed = "apps/piglor-gateway/src/profile_serve.rs"
-        allowance = (allowed,)
+        allowance = {allowed: "open_leased_owner_store_v1"}
         self.assertEqual(check_source(allowed, gate + call, (), allowance), [])
         self.assertTrue(check_source(allowed, call, (), allowance))
         self.assertTrue(check_source(allowed, call))
@@ -110,15 +110,43 @@ class ActivationPolicyTests(unittest.TestCase):
         for alias in ["use pos_store::open_leased_owner_store_v1 as open;", "type Open = fn() -> open_leased_owner_store_v1;"]:
             self.assertTrue(check_source(allowed, gate + alias, (), allowance), alias)
 
-    def test_the_leased_open_allowance_entries_must_be_live_and_gated(self):
+    def test_each_app_allowance_entry_names_exactly_its_own_constructor(self):
+        import check_subject_encryption_activation as checker
+
+        gate = '#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]\n'
+        leased = "fn f() { open_leased_owner_store_v1(); }"
+        guard = "fn f() { OwnerStoreRootGuardV1::lock_lease_free(); }"
+        serve = "apps/piglor-gateway/src/profile_serve.rs"
+        migration = "apps/piglor-gateway/src/owner_mode_migration.rs"
+        self.assertEqual(sorted(checker.APP_ALLOWANCE), sorted([serve, migration]))
+        for path, own, foreign in [(serve, leased, guard), (migration, guard, leased)]:
+            self.assertEqual(check_source(path, gate + own, (), checker.APP_ALLOWANCE), [])
+            self.assertTrue(check_source(path, own, (), checker.APP_ALLOWANCE), path)
+            self.assertTrue(check_source(path, gate + foreign, (), checker.APP_ALLOWANCE), path)
+
+    def test_the_app_allowance_entries_must_be_live_and_gated(self):
         gate = '#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]\n'
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "gated.rs").write_text(gate + "fn f() {}")
-            (root / "ungated.rs").write_text("fn f() {}")
-            self.assertEqual(violations(root, (), ("gated.rs",)), [])
-            self.assertTrue(any("does not exist" in e for e in violations(root, (), ("gone.rs",))))
-            self.assertTrue(any("lacks its file gate" in e for e in violations(root, (), ("ungated.rs",))))
+            (root / "apps/x").mkdir(parents=True)
+            (root / "apps/x/gated.rs").write_text(gate + "fn f() {}")
+            (root / "apps/x/ungated.rs").write_text("fn f() {}")
+            self.assertEqual(violations(root, (), {"apps/x/gated.rs": "OwnerStoreRootGuardV1"}), [])
+            self.assertTrue(any("does not exist" in e for e in violations(root, (), {"apps/x/gone.rs": "OwnerStoreRootGuardV1"})))
+            self.assertTrue(any("lacks its file gate" in e for e in violations(root, (), {"apps/x/ungated.rs": "OwnerStoreRootGuardV1"})))
+
+    def test_the_app_allowance_takes_only_activation_constructors_under_apps(self):
+        gate = '#![cfg(all(target_os = "linux", any(test, feature = "test-support")))]\n'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "apps/x").mkdir(parents=True)
+            (root / "apps/x/gated.rs").write_text(gate + "fn f() {}")
+            (root / "lib.rs").write_text(gate + "fn f() {}")
+            for name in ["EnrollmentPort", "OwnerStoreRootGuard", ".*"]:
+                found = violations(root, (), {"apps/x/gated.rs": name})
+                self.assertTrue(any("no activation constructor" in e for e in found), name)
+            found = violations(root, (), {"lib.rs": "OwnerStoreRootGuardV1"})
+            self.assertTrue(any("outside apps/" in e for e in found))
 
     def test_comments_literals_and_real_protocol_fakes(self):
         for text in ["// " + LOCK, "/* outer /* nested */ " + OWNER + " */", 'const TEXT: &str = r#"' + LOCK + '"#;', "fn validation(_: TargetOs) {}"]:

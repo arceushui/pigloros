@@ -59,6 +59,7 @@ async fn wait_until_exited(
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+    use crate::terminal_capture::custody_tests::spawn_sleep;
     use crate::test_fixtures::TestResult;
     use std::os::unix::fs::MetadataExt;
 
@@ -86,11 +87,9 @@ mod tests {
     async fn helper_retirement_observes_the_held_pidfd() -> TestResult {
         use std::os::unix::process::ExitStatusExt as _;
 
-        let mut child = std::process::Command::new("sleep").arg("90").spawn()?;
+        let (mut child, metadata) = spawn_sleep()?;
         let observed = async {
             let pid = NonZeroU32::new(child.id()).ok_or("the helper has no PID")?;
-            let file = std::fs::File::open(format!("/proc/{pid}/exe"))?;
-            let metadata = file.metadata()?;
             let launcher = LauncherFacts {
                 path: String::new(),
                 digest: [0; 32],

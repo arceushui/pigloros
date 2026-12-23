@@ -923,9 +923,8 @@ fn helper_process(
         let gate = child.stdin.take().ok_or("helper stdin was not piped")?;
         Ok((Sleeper(child), Some(gate), std::fs::metadata(executable)?))
     } else {
-        let helper = Sleeper(Command::new("sleep").arg("90").spawn()?);
-        let metadata = std::fs::metadata(format!("/proc/{}/exe", helper.0.id()))?;
-        Ok((helper, None, metadata))
+        let (helper, metadata) = spawn_sleep()?;
+        Ok((Sleeper(helper), None, metadata))
     }
 }
 
@@ -934,6 +933,40 @@ fn executable_path(name: &str) -> Option<std::path::PathBuf> {
     std::env::split_paths(&path)
         .map(|directory| directory.join(name))
         .find(|path| path.is_file())
+}
+
+/// Spawn `sleep 90` and return it, with the metadata of its executable, once
+/// `/proc/<pid>/exe` names that executable.
+///
+/// `spawn` can return while `/proc/<pid>/exe` still names this test binary,
+/// because `exec` releases the parent before the child has its new address
+/// space. Facts read from that link too early describe the wrong file.
+pub(crate) fn spawn_sleep() -> std::io::Result<(Child, std::fs::Metadata)> {
+    let executable = executable_path("sleep").ok_or(std::io::ErrorKind::NotFound)?;
+    let metadata = std::fs::metadata(&executable)?;
+    let mut child = Command::new(&executable).arg("90").spawn()?;
+    if !wait_for_executable(&mut child, &metadata) {
+        child.kill().ok();
+        child.wait().ok();
+        return Err(std::io::Error::other("sleep was not seen to exec"));
+    }
+    Ok((child, metadata))
+}
+
+/// Wait up to 10 s, or until `child` exits, for `/proc/<pid>/exe` to name the
+/// file of `executable`.
+fn wait_for_executable(child: &mut Child, executable: &std::fs::Metadata) -> bool {
+    let link = format!("/proc/{}/exe", child.id());
+    let expected = (executable.dev(), executable.ino());
+    let named = || std::fs::metadata(&link).is_ok_and(|seen| (seen.dev(), seen.ino()) == expected);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
+        if named() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    false
 }
 
 #[tokio::test]

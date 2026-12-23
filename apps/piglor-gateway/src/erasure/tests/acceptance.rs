@@ -304,7 +304,7 @@ async fn the_served_partition_freezes_only_the_actors_lineage(mode: ServeMode) -
         .await?;
     assert_eq!(admitted.status, StatusCode::ACCEPTED);
     let id = erasure_id(actor, "erasure-1")?.to_string();
-    let observed = served.receipted(actor, &id).await?;
+    let (observed, refused) = served.receipted_with_retries(actor, &id).await?;
     assert_monotonic(&observed)?;
     let last = observed.last().ok_or("no projection")?;
     assert_eq!(last["state"], "partial-failure");
@@ -347,7 +347,10 @@ async fn the_served_partition_freezes_only_the_actors_lineage(mode: ServeMode) -
     let own = served.read(actor, &id).await?;
     let foreign = served.read(other, &id).await?;
     let unknown = served.read(actor, &Ulid::nil().to_string()).await?;
-    for answer in [retried, conflict, own, foreign, unknown] {
+    for answer in refused
+        .into_iter()
+        .chain([retried, conflict, own, foreign, unknown])
+    {
         disclosure.check(&answer)?;
     }
     served.stop(driver).await?;

@@ -1,0 +1,71 @@
+{
+  "name": "draft-ensemble-measures-admitted",
+  "operation_id": "createEnsemble",
+  "request": {
+    "path": {
+      "preview_id": "01JC0GATEWAYW90PREV1EW0001"
+    },
+    "headers": {
+      "Idempotency-Key": "client-1-34",
+      "content-type": "application/json"
+    },
+    "body": {
+      "parent_cut": {
+        "timeline_id": "01JC0GATEWAYW90T1ME11NE001",
+        "seq": 3
+      },
+      "horizon_ticks": 120,
+      "profile_id": "deterministic-local-v1",
+      "conditions": [
+        {
+          "label": "Control",
+          "condition": "ordinary",
+          "interventions": [],
+          "replicates": 3,
+          "reissue_content_mode": "recorded",
+          "min_complete": 3
+        },
+        {
+          "label": "Adversarial trust shock",
+          "condition": "adversarial",
+          "interventions": [
+            {
+              "ordinal": 0,
+              "effective_tick": 4,
+              "target_entity_id": "01JC0GATEWAYW90S0C1ETY0001",
+              "field": "trust",
+              "operation": "set",
+              "value_micro": 100000
+            }
+          ],
+          "replicates": 3,
+          "min_complete": 1
+        }
+      ],
+      "measures": [
+        {
+          "state_schema_id": "world.body.v1",
+          "entity_id": "01JC0GATEWAYW90B0DY0000001",
+          "field": "pos_x"
+        }
+      ]
+    }
+  },
+  "request_valid": true,
+  "response": {
+    "status": 202,
+    "body": {
+      "schema_id": "urn:pigloros:gateway:v1:schema:admission-receipt",
+      "request_id": "01JC0GATEWAYW90REQVEST0001",
+      "operation_id": "01JC0GATEWAYW90QPERAT10N01",
+      "state": "admitted",
+      "operation_url": "/v1/ensembles/01JC0GATEWAYW90ENSEMB1E002",
+      "idempotency_key_digest": "0909090909090909090909090909090909090909090909090909090909090909",
+      "bound_inputs": {
+        "preview": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+        "ensemble_plan": "1212121212121212121212121212121212121212121212121212121212121212",
+        "execution_profile": "0101010101010101010101010101010101010101010101010101010101010101"
+      }
+    }
+  }
+}
