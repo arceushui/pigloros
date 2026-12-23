@@ -1,11 +1,3 @@
-//! ADR-069 launcher barrier records: LPV1, `ReadyV1` (`RDY1`) and `ReleaseV1` (`RLS1`).
-//!
-//! LPV1 and `RDY1` are self-digested; `RLS1` is signed by the provider
-//! runtime-attestation key. Every constructor validates the same rules as the
-//! decoder. Fields are public, like the sibling records, so the encoder does
-//! not revalidate a mutated value; every decoder does, so bytes that violate a
-//! rule are never accepted.
-
 use std::io::{self, Read};
 
 use ciborium::value::Value;
@@ -17,17 +9,13 @@ use super::codec::{
 };
 use super::{Rls1, SandboxExecutionMode, SandboxProviderProtocolError, SelfDigested, Verified};
 
-/// LPV1 is limited to 64 KiB before the provider-private hexadecimal encoding.
 const MAX_LAUNCH_PARAMETER_BYTES: usize = 64 * 1024;
 const MAX_ARGUMENTS: usize = 256;
 const MAX_ARGUMENT_BYTES: usize = 256;
 
-/// Mount ID and inode of one held descriptor (`fd-identity`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FdIdentity {
-    /// Kernel mount ID of the descriptor's mount.
     pub mount_id: u64,
-    /// Inode number; never zero.
     pub inode: u64,
 }
 
@@ -49,12 +37,9 @@ impl FdIdentity {
     }
 }
 
-/// Role of one inherited descriptor in an FDL1 layout.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FdRole {
-    /// The provider-neutral `AF_UNIX` stream host-service channel (role 0).
     HostService,
-    /// The `AF_UNIX` `SOCK_SEQPACKET` release channel (role 1).
     Release,
 }
 
@@ -67,20 +52,12 @@ impl FdRole {
     }
 }
 
-/// One inherited non-stdio descriptor of an FDL1 layout.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FdLayoutEntry {
-    /// Descriptor number.
     pub fd_number: u64,
-    /// Descriptor role.
     pub role: FdRole,
 }
 
-/// FDL1 self-digest of one execution mode's descriptor layout.
-///
-/// Both the selector (expected layout) and the launcher (observed layout) use
-/// this one builder so the two digests cannot drift.
-///
 /// # Errors
 /// Rejects a layout whose entries are not unique and in ascending descriptor
 /// order.
@@ -115,11 +92,6 @@ pub fn fdl1_digest(
     )
 }
 
-/// BLAKE3-256 of everything `reader` yields.
-///
-/// The launcher hashes its own executable and the held adapter descriptor
-/// with this one function.
-///
 /// # Errors
 /// Returns the reader's I/O error.
 pub fn blake3_digest_of(reader: impl Read) -> io::Result<[u8; 32]> {
@@ -142,32 +114,19 @@ fn finish_self_digested(
     })
 }
 
-/// Exact launch parameters the provider hands the launcher (LPV1).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LaunchParameters {
-    /// Attempt the launch belongs to.
     pub attempt_id: [u8; 16],
-    /// Provider-issued single-use nonce.
     pub nonce: [u8; 32],
-    /// Admitted SIM1 digest.
     pub sim1_digest: [u8; 32],
-    /// Normalized adapter path inside the activated root.
     pub adapter_path: String,
-    /// Fixed adapter argument vector from SIM1.
     pub arguments: Vec<String>,
-    /// Expected FDL1 digest for the execution mode.
     pub expected_fdl1_digest: [u8; 32],
-    /// The pidfs mount ID and inode of the provider process itself (`provider-pidfd-identity`), as
-    /// `statx` reports them for a pidfd that the provider opened on its own process. The launcher
-    /// accepts the release channel only from the peer whose `SO_PEERPIDFD` has this identity.
     pub provider_identity: FdIdentity,
-    /// LPV1 self-digest, which `ReadyV1` binds as the launch-parameter digest.
     pub digest: [u8; 32],
 }
 
 impl LaunchParameters {
-    /// Build one LPV1 record and compute its self-digest.
-    ///
     /// # Errors
     /// Rejects zero identities, a non-normalized path, an unrepresentable
     /// argument, or a record larger than 64 KiB.
@@ -201,16 +160,12 @@ impl LaunchParameters {
         })
     }
 
-    /// Exact canonical LPV1 bytes.
-    ///
     /// # Errors
     /// Returns an encoding error if the record cannot be serialized.
     pub fn to_canonical_cbor(&self) -> Result<Vec<u8>, SandboxProviderProtocolError> {
         finish_self_digested("LPV1", &self.unsigned_value()).map(|(_, bytes)| bytes)
     }
 
-    /// Decode and validate exact canonical LPV1 bytes.
-    ///
     /// # Errors
     /// Returns a closed protocol error for malformed or inconsistent input.
     pub fn from_canonical_cbor(bytes: &[u8]) -> Result<Self, SandboxProviderProtocolError> {
@@ -262,7 +217,6 @@ impl LaunchParameters {
             })
     }
 
-    /// The pidfd identity the launcher compares with its peer's: a nonzero mount ID and inode.
     const fn provider_identity_valid(&self) -> bool {
         self.provider_identity.valid() && self.provider_identity.mount_id != 0
     }
@@ -282,45 +236,28 @@ impl LaunchParameters {
     }
 }
 
-/// The body of a `ReadyV1` before its self-digest exists.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LauncherReadyFields {
-    /// Attempt the launcher serves.
     pub attempt_id: [u8; 16],
-    /// Provider-issued single-use nonce echoed from LPV1.
     pub nonce: [u8; 32],
-    /// Provider-launch-instance ID decoded from systemd's `INVOCATION_ID`.
     pub launch_instance_id: [u8; 16],
-    /// BLAKE3 digest of the launcher executable.
     pub launcher_digest: [u8; 32],
-    /// `/proc/<MainPID>/exe` mount and inode identity.
     pub launcher_identity: FdIdentity,
-    /// Admitted SIM1 digest.
     pub sim1_digest: [u8; 32],
-    /// BLAKE3 digest of the held adapter executable descriptor.
     pub adapter_digest: [u8; 32],
-    /// Held adapter descriptor mount and inode identity.
     pub adapter_identity: FdIdentity,
-    /// LPV1 self-digest.
     pub launch_parameter_digest: [u8; 32],
-    /// Expected FDL1 digest.
     pub expected_fdl1_digest: [u8; 32],
-    /// FDL1 digest of the descriptors the launcher actually observed.
     pub observed_fdl1_digest: [u8; 32],
 }
 
-/// Launcher readiness evidence (`ReadyV1`, `RDY1`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LauncherReady {
-    /// Digested body.
     pub fields: LauncherReadyFields,
-    /// `RDY1` self-digest.
     pub digest: [u8; 32],
 }
 
 impl LauncherReady {
-    /// Build one `RDY1` record and compute its self-digest.
-    ///
     /// # Errors
     /// Rejects zero identities, digests or inodes.
     pub fn new(fields: LauncherReadyFields) -> Result<Self, SandboxProviderProtocolError> {
@@ -329,16 +266,12 @@ impl LauncherReady {
             .map(|(digest, _)| Self { fields, digest })
     }
 
-    /// Exact canonical `RDY1` bytes.
-    ///
     /// # Errors
     /// Returns an encoding error if the record cannot be serialized.
     pub fn to_canonical_cbor(&self) -> Result<Vec<u8>, SandboxProviderProtocolError> {
         finish_self_digested("RDY1", &ready_unsigned_value(&self.fields)).map(|(_, bytes)| bytes)
     }
 
-    /// Decode and validate exact canonical `RDY1` bytes.
-    ///
     /// # Errors
     /// Returns a closed protocol error for malformed or inconsistent input.
     pub fn from_canonical_cbor(bytes: &[u8]) -> Result<Self, SandboxProviderProtocolError> {
@@ -401,38 +334,23 @@ fn ready_unsigned_value(fields: &LauncherReadyFields) -> [Value; 13] {
     ]
 }
 
-/// The signed body of a `ReleaseV1` before its digest and signature exist.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExecutionReleaseFields {
-    /// Attempt being released.
     pub attempt_id: [u8; 16],
-    /// Nonce of the matching LPV1 and `ReadyV1`.
     pub nonce: [u8; 32],
-    /// `RDY1` self-digest this release answers.
     pub ready1_digest: [u8; 32],
-    /// Current TRS1 digest.
     pub trs1_digest: [u8; 32],
-    /// Current RVS1 digest.
     pub rvs1_digest: [u8; 32],
-    /// Current APT1 digest.
     pub apt1_digest: [u8; 32],
-    /// Trust epoch.
     pub trust_epoch: u64,
-    /// Revocation epoch.
     pub revocation_epoch: u64,
-    /// Policy epoch.
     pub policy_epoch: u64,
-    /// Expected readback-set digest.
     pub expected_readback_digest: [u8; 32],
-    /// Observed readback digest.
     pub observed_readback_digest: [u8; 32],
-    /// Absolute `CLOCK_MONOTONIC` deadline in nanoseconds; never zero.
     pub deadline_monotonic_ns: u64,
-    /// Provider runtime-attestation key ID.
     pub runtime_attestation_key_id: String,
 }
 
-/// Signed `ReleaseV1` (`RLS1`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExecutionRelease {
     fields: ExecutionReleaseFields,
@@ -441,21 +359,16 @@ pub struct ExecutionRelease {
 }
 
 impl ExecutionRelease {
-    /// The signed body.
     #[must_use]
     pub const fn fields(&self) -> &ExecutionReleaseFields {
         &self.fields
     }
 
-    /// The `RLS1` self-digest.
     #[must_use]
     pub const fn digest(&self) -> [u8; 32] {
         self.digest
     }
 
-    /// Validate the fields and self-digest them: the only input the
-    /// runtime-attestation signer accepts for an RLS1 (ADR-069 R9 §5).
-    ///
     /// # Errors
     /// Rejects zero identities, digests, deadline or an invalid key ID.
     pub fn self_digested(
@@ -466,9 +379,6 @@ impl ExecutionRelease {
             .map(|(digest, _)| SelfDigested::sealed(fields, digest))
     }
 
-    /// The signed record of a signature that verified under `key`, the
-    /// admitted runtime-attestation key.
-    ///
     /// # Errors
     /// `SignatureInvalid` when the signature verified under another key.
     pub fn new(
@@ -487,8 +397,6 @@ impl ExecutionRelease {
         }
     }
 
-    /// Exact canonical `RLS1` bytes.
-    ///
     /// # Errors
     /// Returns an encoding error if the record cannot be serialized.
     pub fn to_canonical_cbor(&self) -> Result<Vec<u8>, SandboxProviderProtocolError> {
@@ -499,8 +407,6 @@ impl ExecutionRelease {
         ]))
     }
 
-    /// Decode and validate exact canonical `RLS1` bytes.
-    ///
     /// Decoding does not verify the signature; call [`Self::verify_signature`]
     /// with the authorized runtime-attestation key.
     ///
@@ -534,8 +440,6 @@ impl ExecutionRelease {
         })
     }
 
-    /// Verify the Ed25519 signature with the authorized runtime-attestation key.
-    ///
     /// # Errors
     /// Returns `SignatureInvalid` when verification fails.
     pub fn verify_signature(
