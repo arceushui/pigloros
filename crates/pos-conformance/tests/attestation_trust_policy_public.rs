@@ -1696,10 +1696,7 @@ fn trust_pins_must_name_an_ancestor_their_key_signs() -> TestResult {
         Err(PinError::Signer(AdmissionError::OperatorSignature))
     );
     // Pinned at that record, the pinned key is its signer whatever was announced before it.
-    assert_eq!(
-        check_conformance_trust_pins_v1(&[&first, &wrong], &old, pinned(&wrong)?),
-        Ok(())
-    );
+    assert_eq!(check_pins(&[&first, &wrong], &old, pinned(&wrong)?), Ok(()));
     let rooted = successor_by(&first, 2, NEW_OPERATOR, |p| {
         p.next_operator_public_key = None;
         p.history_signing_roots = vec![operator_key()];
