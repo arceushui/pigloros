@@ -734,6 +734,8 @@ fn the_issue_instant_is_the_trusted_second_in_utc() -> TestResult {
     trust.push(|policy| policy.offline_valid_through = until_2200.to_owned())?;
     for (second, issued, until) in [
         (NOW, ISSUED, UNTIL),
+        // The first day of a 400-year cycle.
+        (951_868_800, "2000-03-01T00:00:00Z", "2000-03-02T00:00:00Z"),
         // The first of May, with minutes and seconds that differ.
         (
             1_809_176_707,
