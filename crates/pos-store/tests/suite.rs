@@ -3,6 +3,7 @@
 
 #[path = "support/classified_fork_fixture.rs"]
 pub mod classified;
+#[cfg(target_os = "linux")]
 #[path = "support/community_initialization_fixture.rs"]
 pub mod community_initialization_fixture;
 #[path = "support/composition_fallback_fixtures.rs"]
@@ -11,6 +12,7 @@ pub mod composition_fallback_fixtures;
 pub mod erasure_support;
 #[path = "support/fae1_fixture.rs"]
 pub mod fae1;
+#[cfg(target_os = "linux")]
 #[path = "support/plugin_trust_registry_fixtures.rs"]
 pub mod plugin_trust_registry_fixtures;
 
