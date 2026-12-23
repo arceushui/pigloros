@@ -20,7 +20,7 @@ use crate::{
     DRAFT_AUTHORITY_KEY_ID, DRAFT_AUTHORITY_MINIMUM_VERSIONS,
     DRAFT_AUTHORITY_OFFLINE_VALID_THROUGH, DRAFT_AUTHORITY_ROOT_ALGORITHM,
     DRAFT_AUTHORITY_ROOT_VERSION, DRAFT_AUTHORITY_TRUST_POLICY_EPOCH,
-    DRAFT_AUTHORITY_TRUST_POLICY_ID, DRAFT_EXECUTION_PROFILES,
+    DRAFT_AUTHORITY_TRUST_POLICY_ID, DRAFT_EXECUTION_PROFILES, DRAFT_REPLAY_EXECUTION_PROFILES,
     FIXTURE_PROVIDER_REGISTRY_MEMBER_PATH_V1,
 };
 
@@ -122,6 +122,7 @@ pub fn draft_execution_profile_bytes_v1(
 ) -> Result<Vec<u8>, BundleContractErrorV1> {
     let declaration = DRAFT_EXECUTION_PROFILES
         .iter()
+        .chain(&DRAFT_REPLAY_EXECUTION_PROFILES)
         .find(|candidate| candidate.profile_id == profile_id)
         .ok_or(BundleContractErrorV1::ProfileInvalid)?;
     canonical_execution_profile_bytes_v1(declaration)
@@ -237,7 +238,11 @@ mod tests {
 
     #[test]
     fn draft_profiles_do_not_become_host_verified_profiles() {
-        for profile_id in ["deterministic-air-gapped-v1", "deterministic-local-v1"] {
+        for profile_id in [
+            "deterministic-air-gapped-v1",
+            "deterministic-local-v1",
+            "replay-v1",
+        ] {
             assert!(draft_execution_profile_bytes_v1(profile_id).is_ok());
             assert_eq!(
                 host_verified_execution_profile_bytes_v1(profile_id),
