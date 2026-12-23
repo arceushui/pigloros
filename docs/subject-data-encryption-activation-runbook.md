@@ -224,7 +224,13 @@ The first refusal ends the startup with a nonzero exit.
 Stop it with Ctrl-C (`SIGINT`), which drains the Gateway and closes the store.
 
 After testing, remove the hand-made directories under `/run/credentials`; they hold a copy
-of the signer seed.
+of the signer seed. Remove only these three, never `/run/credentials` itself:
+
+```bash
+sudo rm -rf /run/credentials/piglor-gateway-local-principal-provision.service \
+  /run/credentials/piglor-gateway-owner-store-install.service \
+  /run/credentials/piglor-gateway.service
+```
 
 To change the execution mode of the installed store, stop `serve` and the owner commands, then
 run the owner-store form of `migrate-mode`. Only `--owner-store` selects it:
@@ -292,7 +298,8 @@ is not part of it.
   and ES256.
 - Exactly one FIDO device connected.
 - A real terminal in a local seat session on the target.
-- Sections 2 to 5 done on a test store.
+- Sections 2 to 5 done on a test store. When the proof is finished, remove the hand-made
+  credential directories as section 6 shows, even if you did not run `serve`.
 
 **Procedure**
 
