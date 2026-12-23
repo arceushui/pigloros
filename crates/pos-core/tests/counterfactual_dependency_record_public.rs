@@ -1105,6 +1105,7 @@ fn command() -> CounterfactualInvalidationCommandV1 {
             evictions: vec![hash(12)],
             first_tick: 17,
             first_tick_drafts: drafts(),
+            declared_observation_digest: Hash::from_bytes([9; 32]),
         },
     ))
 }

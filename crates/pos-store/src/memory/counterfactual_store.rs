@@ -773,6 +773,7 @@ mod tests {
                 evictions: Vec::new(),
                 first_tick: 1,
                 first_tick_drafts: ok(PipelineDraftBatchV1::try_new(vec![draft(1)])),
+                declared_observation_digest: Hash::from_bytes([9; 32]),
             },
         ))
     }

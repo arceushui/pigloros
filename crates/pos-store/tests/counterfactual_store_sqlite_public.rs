@@ -37,6 +37,7 @@ type StoredGenerationRow = (
     i64,
     i64,
     i64,
+    Vec<u8>,
 );
 
 /// One stale-basis case: how the expectation is altered and the conflict.
@@ -180,6 +181,7 @@ impl Spec {
                 evictions,
                 first_tick: self.first_tick,
                 first_tick_drafts: tick_drafts(&[7, 8], self.guarded),
+                declared_observation_digest: hash(9),
             },
         ))
     }
@@ -296,7 +298,7 @@ fn commit_persists_the_whole_generation_atomically() {
             connection.query_row(
                 "SELECT frontier_digest, frontier_bytes, invalidation_digest, invalidation_bytes,
                     first_tick, first_tick_head, plan_digest, dependency_graph_digest,
-                    trust_epoch, revocation_epoch, erasure_epoch
+                    trust_epoch, revocation_epoch, erasure_epoch, declared_observation_digest
              FROM counterfactual_generations WHERE fork_id = ?1 AND generation = 1",
                 rusqlite::params![fork.to_string()],
                 |row| <StoredGenerationRow>::try_from(row),
@@ -317,6 +319,7 @@ fn commit_persists_the_whole_generation_atomically() {
             6,
             7,
             8,
+            hash(9).as_bytes().to_vec(),
         )
     );
     for (kind, digest) in [(0, hash(10)), (0, hash(11)), (1, hash(12))] {
@@ -1448,7 +1451,8 @@ fn replacing_inserts_cannot_rewrite_recorded_state() {
         "REPLACE INTO counterfactual_generations
          SELECT fork_id, generation, frontier_digest, X'00', invalidation_digest,
                 invalidation_bytes, first_tick, first_tick_head, plan_digest,
-                dependency_graph_digest, trust_epoch, revocation_epoch, erasure_epoch
+                dependency_graph_digest, trust_epoch, revocation_epoch, erasure_epoch,
+                declared_observation_digest
          FROM counterfactual_generations",
         "INSERT OR REPLACE INTO counterfactual_artifacts
          SELECT fork_id, artifact_digest, generation, X'00' FROM counterfactual_artifacts",
@@ -1616,6 +1620,7 @@ fn committed_generation_receipts_are_recoverable_after_reopen() {
     drop(store);
 
     let reopened = open(&fixture.path);
+    assert_eq!(first.declared_observation_digest(), hash(9));
     assert_eq!(
         reopened.committed_generation_receipt(at(fork, 1)),
         Ok(Some(first))
@@ -1649,6 +1654,11 @@ fn corrupt_receipts_and_artifact_rows_are_rejected_closed() {
             "counterfactual_generations",
             "counterfactual_generations_immutable",
             "plan_digest = X'00'",
+        ),
+        (
+            "counterfactual_generations",
+            "counterfactual_generations_immutable",
+            "declared_observation_digest = X'00'",
         ),
         (
             "counterfactual_artifacts",
@@ -1687,6 +1697,80 @@ fn corrupt_receipts_and_artifact_rows_are_rejected_closed() {
             "{assignment}"
         );
     }
+}
+
+#[test]
+fn a_generations_table_without_the_observation_digest_is_refused() {
+    let fixture = fixture();
+    let path_text = fixture.path.to_str().unwrap_or_default();
+    ok(execute(
+        &fixture.path,
+        "DROP TABLE counterfactual_generations;
+         CREATE TABLE counterfactual_generations (
+             fork_id TEXT NOT NULL,
+             generation INTEGER NOT NULL,
+             frontier_digest BLOB NOT NULL,
+             frontier_bytes BLOB NOT NULL,
+             invalidation_digest BLOB NOT NULL,
+             invalidation_bytes BLOB NOT NULL,
+             first_tick INTEGER NOT NULL,
+             first_tick_head INTEGER NOT NULL,
+             plan_digest BLOB NOT NULL,
+             dependency_graph_digest BLOB NOT NULL,
+             trust_epoch INTEGER NOT NULL,
+             revocation_epoch INTEGER NOT NULL,
+             erasure_epoch INTEGER NOT NULL,
+             PRIMARY KEY (fork_id, generation),
+             CHECK (generation >= 1),
+             CHECK (length(frontier_digest) = 32),
+             CHECK (length(invalidation_digest) = 32),
+             CHECK (first_tick >= 0),
+             CHECK (first_tick_head >= 1),
+             CHECK (length(plan_digest) = 32),
+             CHECK (length(dependency_graph_digest) = 32),
+             CHECK (trust_epoch >= 0),
+             CHECK (revocation_epoch >= 0),
+             CHECK (erasure_epoch >= 0)
+         );",
+    ));
+    let expected = pos_core::CoreError::Storage(
+        "SQLite counterfactual_generations table has an incompatible schema".to_owned(),
+    )
+    .to_string();
+    assert_eq!(open_error(SqliteStore::open(path_text)), expected);
+    assert_eq!(open_error(SqliteStore::open_read_only(path_text)), expected);
+}
+
+#[test]
+fn the_database_refuses_an_observation_digest_of_another_length() {
+    let fixture = fixture();
+    let fork = fixture.fork;
+    let mut store = open(&fixture.path);
+    commit_default(&mut store, fork);
+    drop(store);
+    let insert = |length: u8| {
+        execute(
+            &fixture.path,
+            &format!(
+                "INSERT INTO counterfactual_generations
+                 SELECT fork_id, 2, frontier_digest, frontier_bytes, invalidation_digest,
+                        invalidation_bytes, first_tick, first_tick_head, plan_digest,
+                        dependency_graph_digest, trust_epoch, revocation_epoch,
+                        erasure_epoch, zeroblob({length})
+                 FROM counterfactual_generations WHERE generation = 1"
+            ),
+        )
+        .err()
+        .map(|error| error.to_string())
+    };
+    for length in [31, 33] {
+        assert!(
+            insert(length).is_some_and(|error| error
+                .contains("CHECK constraint failed: length(declared_observation_digest) = 32")),
+            "{length}"
+        );
+    }
+    assert_eq!(insert(32), None);
 }
 
 #[test]
