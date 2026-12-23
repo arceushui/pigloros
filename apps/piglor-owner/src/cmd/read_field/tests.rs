@@ -2,7 +2,11 @@ use std::fs;
 use std::path::PathBuf;
 
 use pos_core::{
-    CanonicalBytes, EventDraft, EventStore, KeyIdentityV1, KeyRoleV1, Kind, OwnerIdV1, Timeline,
+    CanonicalBytes, EventDraft, EventStore, Hash, KeyIdentityV1, KeyRoleV1, Kind, OwnerIdV1,
+    SeqRange, Timeline, TimelineEventEnvelopeV1, TimelineEventVerificationV1,
+};
+use pos_crypto::key_roles::{
+    sign_timeline_event_for_registered_role, verify_committed_timeline_event_v1, SigningKeyMaterial,
 };
 use pos_crypto::subject_data::{SubjectDataV1, SUBJECT_DATA_EVENT_TYPE};
 use pos_crypto::subject_key::subject_owner_id;
@@ -339,18 +343,12 @@ fn a_destruction_of_an_unregistered_epoch_is_refused() -> TestResult {
     Ok(())
 }
 
-/// Rewrite only the epoch in the clear header of the one stored value.
-fn rename_header_epoch(fixture: &Installed, from: u8, to: u8) -> TestResult {
-    let connection = rusqlite::Connection::open(fixture.store_path())?;
-    let payload: Vec<u8> = connection.query_row(
-        "SELECT payload FROM events WHERE event_type = ?1",
-        [SUBJECT_DATA_EVENT_TYPE],
-        |row| row.get(0),
-    )?;
-    let renamed = (0..payload.len())
+/// `payload` with only the epoch of its clear header changed.
+fn with_header_epoch(payload: &[u8], from: u8, to: u8) -> TestResult<Vec<u8>> {
+    (0..payload.len())
         .filter(|index| payload[*index] == from)
         .map(|index| {
-            let mut candidate = payload.clone();
+            let mut candidate = payload.to_vec();
             candidate[index] = to;
             candidate
         })
@@ -358,10 +356,52 @@ fn rename_header_epoch(fixture: &Installed, from: u8, to: u8) -> TestResult {
             SubjectDataV1::from_bytes(candidate)
                 .is_ok_and(|data| data.ciphertext().epoch() == u64::from(to))
         })
-        .ok_or("no header epoch")?;
-    connection.execute(
-        "UPDATE events SET payload = ?1 WHERE event_type = ?2",
-        rusqlite::params![renamed, SUBJECT_DATA_EVENT_TYPE],
+        .ok_or_else(|| "no header epoch".into())
+}
+
+fn owner_signing(fixture: &Installed) -> Result<SigningKeyMaterial, CliError> {
+    Session::with(&mut fixture.env(), &request(fixture), |_, session| {
+        subject::signer(session, fixture.subject).map(|signer| signer.signing)
+    })
+}
+
+/// Set the header epoch of the one stored value and sign its Event again, so
+/// that the Event still verifies.
+fn resign_with_header_epoch(fixture: &Installed, from: u8, to: u8) -> TestResult {
+    let signing = owner_signing(fixture)?;
+    let store = open_attached(&fixture.store_path())?;
+    let timeline = owned_timeline(&store, fixture.subject)?;
+    let mut event = store
+        .read(timeline, SeqRange::all())?
+        .into_iter()
+        .find(|event| event.event_type == Kind::new(SUBJECT_DATA_EVENT_TYPE))
+        .ok_or("no value")?;
+    let mut registry = store.load_key_registry()?.ok_or("registry")?;
+    drop(store);
+    let renamed = with_header_epoch(event.payload.as_slice(), from, to)?;
+    event.payload_hash = Hash::from_bytes(*blake3::hash(&renamed).as_bytes());
+    event.payload = CanonicalBytes::from_vec(renamed);
+    let envelope = TimelineEventEnvelopeV1::from_committed_event(&event)?;
+    let signature = sign_timeline_event_for_registered_role(
+        &mut registry,
+        &signing,
+        &envelope,
+        &event.payload,
+    )?;
+    event.signature = Some(signature);
+    let anchor = (envelope.identity(), signing.public_verification_key());
+    assert_eq!(
+        verify_committed_timeline_event_v1(&event, Some(&registry), Some(anchor)),
+        TimelineEventVerificationV1::Verified
+    );
+    rusqlite::Connection::open(fixture.store_path())?.execute(
+        "UPDATE events SET payload = ?1, payload_hash = ?2, signature = ?3 WHERE event_type = ?4",
+        rusqlite::params![
+            event.payload.as_slice(),
+            event.payload_hash.as_bytes().as_slice(),
+            signature.as_bytes().as_slice(),
+            SUBJECT_DATA_EVENT_TYPE
+        ],
     )?;
     Ok(())
 }
@@ -369,7 +409,9 @@ fn rename_header_epoch(fixture: &Installed, from: u8, to: u8) -> TestResult {
 #[test]
 fn a_header_epoch_that_is_not_the_values_key_is_refused_by_the_read() -> TestResult {
     let (fixture, _) = rotated()?;
-    rename_header_epoch(&fixture, 1, 2)?;
+    resign_with_header_epoch(&fixture, 1, 1)?;
+    touches(&fixture)?;
+    resign_with_header_epoch(&fixture, 1, 2)?;
     let before = requests(&fixture);
     let mut env = fixture.env();
     let asked = request(&fixture);

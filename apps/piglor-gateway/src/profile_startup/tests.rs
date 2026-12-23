@@ -5,9 +5,9 @@ use crate::consent_read::fixtures::{grant_payload, new_ledger, policy, signer, S
 use crate::local_principal::{LocalConsentDraftV1, LocalConsentGrantDraftV1};
 use crate::profile_authority::leased_consent_authority;
 use pos_core::{
-    ConsentAuthorityOriginV1, ConsentError, ConsentGate, ConsentLeaseGenerationV1,
-    ConsentQuarantineCauseV1, ConsentRevokedV1, EntityId, ErasureRecoveryLimitsV1, PrincipalRefV1,
-    TimelineId, EVENT_TYPE_CONSENT_GRANTED_V1,
+    ConsentAuthorityOriginV1, ConsentError, ConsentGate, ConsentGrantPolicyV1,
+    ConsentLeaseGenerationV1, ConsentQuarantineCauseV1, ConsentRevokedV1, EntityId,
+    ErasureRecoveryLimitsV1, PrincipalRefV1, TimelineId, EVENT_TYPE_CONSENT_GRANTED_V1,
 };
 use pos_store::{
     sqlite::{
@@ -171,33 +171,41 @@ async fn startup_catches_up_the_timeline_a_committed_row_names() {
     assert_eq!(after.err(), Some(ConsentError::Revoked));
 }
 
-fn two_grants() -> (World, ConsentRevocationRequestV1) {
+/// A world with three grants on its Timeline: the first is its own, the
+/// second is returned for revocation and the third is never revoked.
+fn three_grants() -> (World, ConsentRevocationRequestV1, ConsentGrantPolicyV1) {
     let directory = ok(tempfile::tempdir());
     let path = store_path(&directory);
     let store = ok(SqliteStore::open(&path));
     ok(store.plant_consent_lease_generation_for_test(LEASE));
     let (owner, gateway) = (signer(OWNER, 1), signer(GATEWAY, 1));
     let mut ledger = ok(new_ledger(store, &[&owner, &gateway]));
-    let [first, second] = [1, 2].map(|grant_seq| {
-        let (subject, grantee) = (EntityId::new(), EntityId::new());
-        let payload = ok(grant_payload(policy(subject, grantee, grant_seq)));
-        ok(ledger.append(&owner, subject, EVENT_TYPE_CONSENT_GRANTED_V1, payload));
-        ConsentRevocationRequestV1 {
-            timeline: ledger.timeline,
-            subject_id: subject,
-            grantee_id: grantee,
-            grant_seq,
-        }
+    let [first, second, third] = [1, 2, 3].map(|grant_seq| {
+        let granted = policy(EntityId::new(), EntityId::new(), grant_seq);
+        let payload = ok(grant_payload(granted));
+        ok(ledger.append(
+            &owner,
+            granted.subject_id,
+            EVENT_TYPE_CONSENT_GRANTED_V1,
+            payload,
+        ));
+        granted
     });
     let world = World {
         path,
         _directory: directory,
-        timeline: first.timeline,
+        timeline: ledger.timeline,
         subject: first.subject_id,
         grantee: first.grantee_id,
         gateway,
     };
-    (world, second)
+    let second = ConsentRevocationRequestV1 {
+        timeline: world.timeline,
+        subject_id: second.subject_id,
+        grantee_id: second.grantee_id,
+        grant_seq: second.grant_seq,
+    };
+    (world, second, third)
 }
 
 fn freeze(world: &World, host: &mut ErasureExecutionHostV1) {
@@ -205,23 +213,25 @@ fn freeze(world: &World, host: &mut ErasureExecutionHostV1) {
     ok(host.plant_fence_row_for_test(world.timeline, 2));
 }
 
-async fn start_frozen(
-    world: &World,
-    second: &ConsentRevocationRequestV1,
-    host: ErasureExecutionHostV1,
-) {
+/// Start on the frozen Timeline with `held` already active in memory: the
+/// startup must fence it, and restore nothing in its place.
+async fn start_frozen(world: &World, held: &ConsentGrantPolicyV1, host: ErasureExecutionHostV1) {
     let authority = leased_consent_authority(generation(LEASE));
+    let _token = authority.record_grant_on_timeline(world.timeline, held);
+    let kind = pos_core::Kind::new("world.observation.v1");
+    let active = || {
+        authority
+            .check_consent(world.timeline, held.subject_id, &kind, 0, 0)
+            .is_ok()
+    };
+    assert!(active());
     start_and_finish(world, host, authority.clone(), 2).await;
-    for subject in [world.subject, second.subject_id] {
-        let kind = pos_core::Kind::new("world.observation.v1");
-        let checked = authority.check_consent(world.timeline, subject, &kind, 0, 0);
-        assert!(checked.is_err());
-    }
+    assert!(!active());
 }
 
 #[tokio::test]
 async fn startup_on_a_frozen_timeline_redrives_and_then_verifies_by_the_fence_row() {
-    let (world, second) = two_grants();
+    let (world, second, third) = three_grants();
     let mut host = world.host();
     world.plant_pending(&mut host);
     let first = leased_consent_authority(generation(LEASE));
@@ -229,13 +239,13 @@ async fn startup_on_a_frozen_timeline_redrives_and_then_verifies_by_the_fence_ro
     let mut host = world.host();
     plant_pending_request(&mut host, &second);
     freeze(&world, &mut host);
-    start_frozen(&world, &second, host).await;
+    start_frozen(&world, &third, host).await;
     let connection = ok(rusqlite::Connection::open(&world.path));
     ok(connection.execute("DELETE FROM erasure_fence_rows", []));
     drop(connection);
     let mut host = world.host();
     freeze(&world, &mut host);
-    start_frozen(&world, &second, host).await;
+    start_frozen(&world, &third, host).await;
 }
 
 fn plant_pending_request(host: &mut ErasureExecutionHostV1, request: &ConsentRevocationRequestV1) {
