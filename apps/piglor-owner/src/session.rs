@@ -40,6 +40,22 @@ impl Session {
         result.and_then(|value| closed.map(|()| value))
     }
 
+    /// The advisory check before a ceremony for an operation that appends, so
+    /// that a changed store mode costs no PIN entry or touch. The append itself
+    /// stays the authority.
+    ///
+    /// # Errors
+    /// Returns `StoreUnavailable` when the store's mode profile changed, then
+    /// for the rest of the session, or when the binding cannot be read.
+    pub fn follow_mode_binding(&mut self) -> Result<(), CliError> {
+        self.root
+            .seams()
+            .store
+            .follow_mode_binding()
+            .then_some(())
+            .ok_or(CliError::StoreUnavailable)
+    }
+
     /// The owner root: its seams, its lock and its signing identity.
     pub const fn root(&mut self) -> &mut OwnerRootV1 {
         &mut self.root

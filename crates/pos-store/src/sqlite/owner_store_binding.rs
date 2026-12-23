@@ -68,9 +68,11 @@ use pos_core::{GatewayModeBindingErrorV1, GatewayModeBindingPortV1, GatewayModeB
 use pos_crypto::subject_field_read::SubjectFieldOwnerReadErrorV1;
 use pos_crypto::subject_nonce_ledger::SubjectStoreFileIdV1;
 use rusqlite::limits::Limit;
+use rusqlite::OptionalExtension;
 use rusqlite::{Connection, OpenFlags};
 use rustix::fd::OwnedFd;
 
+use super::gateway_mode_binding::{sql_integer, SqlEpochV1};
 use super::SqliteStore;
 use crate::owner_store_admission::{OwnerStoreAdmissionV1, OwnerStoreOperationV1};
 use crate::owner_store_binding::{
@@ -86,6 +88,12 @@ use self::retained::Retained;
 /// The native string-length bound while the fixed diagnostic runs (ADR-123 §5).
 const DIAGNOSTIC_LENGTH_LIMIT: i32 = 65_536;
 const FILESTAT_SQL: &str = "SELECT sqlite_filestat('main')";
+/// The persisted epoch, and whether it names the `profile_id` of the attached one.
+const FOLLOW_MODE_SQL: &str =
+    "SELECT current.binding_epoch, current.profile_id IS attached.profile_id
+     FROM gateway_mode_binding AS current
+     LEFT JOIN gateway_mode_binding_history AS attached ON attached.binding_epoch = ?1
+     WHERE current.singleton = 1";
 
 #[cfg(test)]
 thread_local! {
@@ -319,6 +327,20 @@ impl QualifiedSqliteStoreV1 {
         self.admitted(|native| run_guarded(native, file_id, operation))
     }
 
+    /// Follow the persisted Gateway mode binding, in one guarded operation
+    /// whose hold is released on return.
+    ///
+    /// A rotation keeps the `profile_id` and re-attaches the writer. Any other
+    /// change detaches it, so every later call returns `false` and every
+    /// append is stale until the store is opened again. A binding that cannot
+    /// be read also returns `false` and leaves the writer as it was.
+    pub fn follow_mode_binding(&mut self) -> bool {
+        matches!(
+            self.guarded(|binding| follow_mode(binding.store())),
+            Ok(Ok(true))
+        )
+    }
+
     /// Take admission and the interlock and keep them until
     /// [`Self::end_span`], after the recheck and the fresh native proof, both
     /// outside any transaction. The operations run under the hold through
@@ -454,6 +476,27 @@ impl QualifiedSqliteStoreV1 {
             });
         conclude(admitted, outcome).map_err(|_| OwnerStoreCloseErrorV1::Quarantined)
     }
+}
+
+/// Move the attached epoch to the persisted one of the same `profile_id`, or
+/// detach; whether the writer is attached afterwards.
+fn follow_mode(store: &mut SqliteStore) -> rusqlite::Result<bool> {
+    let attached = store
+        .mode_binding_epoch
+        .map(|epoch| sql_integer(epoch.get()));
+    store
+        .conn
+        .query_row(FOLLOW_MODE_SQL, [attached], |row| {
+            row.get::<_, SqlEpochV1>(0).and_then(|epoch| {
+                row.get::<_, bool>(1)
+                    .map(|same_profile| same_profile.then_some(epoch.0))
+            })
+        })
+        .optional()
+        .map(|followed| {
+            store.mode_binding_epoch = followed.flatten();
+            store.mode_binding_epoch.is_some()
+        })
 }
 
 /// Keep a held interlock only while the canonical directory `SQLite`
@@ -1013,6 +1056,82 @@ mod tests {
                 .open(self.path("-wal"))?;
             Ok(())
         }
+    }
+
+    /// A second, real writer on the installed file, past the pre-open
+    /// refusal of the ordinary constructors.
+    fn second_writer(fixture: &Fixture) -> TestResult<SqliteStore> {
+        Ok(SqliteStore::with_connection(
+            Connection::open(fixture.path(""))?,
+            None,
+            Box::new(pos_crypto::chain::Blake3Hasher),
+            0,
+        ))
+    }
+
+    fn commit_check(
+        store: &mut QualifiedSqliteStoreV1,
+    ) -> Result<Result<(), pos_core::error::CoreError>, OwnerStoreBindingErrorV1> {
+        store.guarded(|binding| binding.store().empty_commit_mode_check())
+    }
+
+    #[test]
+    fn a_rotation_is_followed_after_a_stale_refusal() -> TestResult {
+        let fixture = installed(true)?;
+        let mut store = fixture.open()?;
+        assert!(store.follow_mode_binding());
+        let to = GatewayModeProfileRefV1::try_new("owner-store-binding-test", [8; 32])?;
+        second_writer(&fixture)?
+            .rotate_mode(GatewayModeBindingHostV1::new().authorize_rotation(profile()?, to)?)?;
+        assert!(matches!(
+            commit_check(&mut store),
+            Ok(Err(pos_core::error::CoreError::ModeBindingStale))
+        ));
+        assert!(store.follow_mode_binding());
+        assert!(matches!(commit_check(&mut store), Ok(Ok(()))));
+        store.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_profile_change_detaches_the_writer_for_good() -> TestResult {
+        let fixture = installed(true)?;
+        let mut store = fixture.open()?;
+        let other = GatewayModeProfileRefV1::try_new("owner-store-binding-other", [9; 32])?;
+        let host = GatewayModeBindingHostV1::new();
+        let mut writer = second_writer(&fixture)?;
+        writer.migrate_mode(host.authorize_migration(profile()?, other.clone())?)?;
+        assert!(!store.follow_mode_binding());
+        writer.migrate_mode(host.authorize_migration(other, profile()?)?)?;
+        assert!(!store.follow_mode_binding());
+        assert!(matches!(
+            commit_check(&mut store),
+            Ok(Err(pos_core::error::CoreError::ModeBindingStale))
+        ));
+        store.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_removed_binding_is_not_followed() -> TestResult {
+        let fixture = installed(true)?;
+        let mut store = fixture.open()?;
+        Connection::open(fixture.path(""))?.execute_batch("DELETE FROM gateway_mode_binding")?;
+        assert!(!store.follow_mode_binding());
+        store.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_binding_leaves_the_writer_attached() -> TestResult {
+        let fixture = installed(true)?;
+        let mut store = fixture.open()?;
+        Connection::open(fixture.path(""))?
+            .execute_batch("DROP TABLE gateway_mode_binding_history")?;
+        assert!(!store.follow_mode_binding());
+        assert!(matches!(commit_check(&mut store), Ok(Ok(()))));
+        store.close()?;
+        Ok(())
     }
 
     fn profile() -> TestResult<GatewayModeProfileRefV1> {

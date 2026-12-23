@@ -50,7 +50,7 @@ struct Target<'a> {
 ///
 /// # Errors
 /// Returns the refusal of the input, the owner root, the subject lookup, the
-/// signing identity, the ceremony or the append.
+/// signing identity, the mode check, the ceremony or the append.
 pub fn run<E: Env>(env: &mut E, request: &Request) -> Result<(), CliError> {
     let field = registered_field(request.tag.as_deref())?;
     let plaintext = read_input(env, MAX_SUBJECT_DATA_BYTES)?;
@@ -78,6 +78,7 @@ fn write<E: Env>(
         signing,
         mut keys,
     } = subject::signer(session, subject)?;
+    session.follow_mode_binding()?;
     let mut seams = session.root().seams();
     let entry = unlock_subject(
         &mut seams,

@@ -95,7 +95,8 @@ struct Context {
 /// input, `InvalidDocument` for a document that is not valid, the session's
 /// refusals, `SubjectUnavailable` when the subject does not own exactly one
 /// root Timeline or the consent Timeline does not exist, `RegistryRefused` for
-/// a subject without a key, `CeremonyFailed` and `WriteRefused` for a grant
+/// a subject without a key, `StoreUnavailable` once the store's mode profile
+/// changed, `CeremonyFailed` and `WriteRefused` for a grant
 /// that is not written. Grants before a failed one stay written, and running
 /// the same document again skips them.
 ///
@@ -253,6 +254,7 @@ fn unlock<E: Env>(
     request: &Request,
     context: &mut Context,
 ) -> Result<(), CliError> {
+    session.follow_mode_binding()?;
     let mut seams = session.root().seams();
     let entry = unlock_subject(&mut seams, request.subject_id(), context.epoch, || {
         bridge(env)

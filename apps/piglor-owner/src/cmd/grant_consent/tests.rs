@@ -404,3 +404,64 @@ fn a_corrupt_ledger_refuses_startup_and_writes_nothing() -> TestResult {
     assert_eq!(stored(&fixture)?, 0);
     Ok(())
 }
+
+/// Change the persisted mode binding, as another process would, in the
+/// transaction that commits the first grant.
+fn change_mode_after_the_first_grant(fixture: &Installed, profile_id: &str) -> TestResult {
+    rusqlite::Connection::open(fixture.store_path())?.execute_batch(&format!(
+        "CREATE TRIGGER change_mode AFTER INSERT ON gateway_mode_commit_epochs
+         WHEN NEW.binding_epoch = 1
+         BEGIN
+             INSERT INTO gateway_mode_binding_history
+                 (binding_epoch, profile_id, profile_digest, kind)
+                 VALUES (2, '{profile_id}', zeroblob(32), 2);
+             UPDATE gateway_mode_binding
+                 SET binding_epoch = 2, profile_id = '{profile_id}',
+                     profile_digest = zeroblob(32);
+         END"
+    ))?;
+    Ok(())
+}
+
+/// The mode epoch each committed grant was written under.
+fn commit_epochs(fixture: &Installed) -> TestResult<Vec<u64>> {
+    let conn = rusqlite::Connection::open(fixture.store_path())?;
+    let mut statement =
+        conn.prepare("SELECT binding_epoch FROM gateway_mode_commit_epochs ORDER BY rowid")?;
+    let epochs = statement
+        .query_map([], |row| row.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(epochs
+        .into_iter()
+        .map(u64::try_from)
+        .collect::<Result<_, _>>()?)
+}
+
+#[test]
+fn a_rotation_between_grants_is_followed() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    change_mode_after_the_first_grant(&fixture, "owner-commands-test")?;
+    let mut env = fixture.env();
+    assert_eq!(
+        run_document(&mut env, &fixture, &distinct_document(&fixture, 2)),
+        Ok(())
+    );
+    assert_eq!(commit_epochs(&fixture)?, vec![1, 2]);
+    Ok(())
+}
+
+#[test]
+fn a_profile_change_between_grants_refuses_before_the_next_ceremony() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    change_mode_after_the_first_grant(&fixture, "owner-commands-other")?;
+    let mut env = fixture.env();
+    env.authenticators_left = Some(1);
+    assert_refused(
+        &mut env,
+        &fixture,
+        &distinct_document(&fixture, 2),
+        CliError::StoreUnavailable,
+    );
+    assert_eq!(commit_epochs(&fixture)?, vec![1]);
+    Ok(())
+}

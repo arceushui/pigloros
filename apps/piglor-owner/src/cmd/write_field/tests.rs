@@ -452,3 +452,32 @@ fn the_registry_runs_the_command() -> TestResult {
     assert!(latest(&fixture)?.is_some());
     Ok(())
 }
+
+#[test]
+fn a_profile_change_refuses_the_write_before_its_ceremony() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    let path = fixture.store_path();
+    let asked = request(&fixture);
+    let mut env = fixture.env();
+    env.authenticators_left = Some(0);
+    let plaintext = weights("a");
+    let field = registered_field(Some(TAG))?;
+    let refused = Session::with(&mut env, &asked, |env, session| {
+        rusqlite::Connection::open(&path)
+            .and_then(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO gateway_mode_binding_history
+                         (binding_epoch, profile_id, profile_digest, kind)
+                         VALUES (2, 'owner-commands-other', zeroblob(32), 3);
+                     UPDATE gateway_mode_binding
+                         SET binding_epoch = 2, profile_id = 'owner-commands-other';",
+                )
+            })
+            .ok()
+            .ok_or(CliError::InputUnreadable)?;
+        super::write(env, session, asked.subject, (field, &plaintext))
+    });
+    assert_eq!(refused, Err(CliError::StoreUnavailable));
+    assert_eq!(latest(&fixture)?, None);
+    Ok(())
+}
