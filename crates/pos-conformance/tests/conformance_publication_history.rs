@@ -25,9 +25,9 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use support::publication_fixture::{
-    anchor_at, checkpoint_at, checkpoint_path, chs1, copy_tree, forge_checkpoint, hex,
-    history_signer, manifest_key, manifest_value, policy_bytes, registered, sweep, tree_snapshot,
-    with_signer, Inputs, Sandbox, HISTORY_SEED, LATER_VALID_THROUGH, STORE_ID, STORE_NONCE,
+    anchor_at, checkpoint_at, checkpoint_path, chs1, forge_checkpoint, hex, history_signer,
+    manifest_key, manifest_value, policy_bytes, registered, sweep, tree_snapshot, with_signer,
+    Inputs, Sandbox, HISTORY_SEED, LATER_VALID_THROUGH, LIMITATIONS, STORE_ID, STORE_NONCE,
     TRUSTED_UTC_SECOND, VALID_THROUGH,
 };
 use support::revocations::revoke;
@@ -402,7 +402,10 @@ fn a_window_beyond_the_trust_or_an_unregistered_key_writes_nothing() -> TestResu
     let mut beyond = inputs.clone();
     "2027-03-01T00:00:01Z".clone_into(&mut beyond.valid_through);
     let validity = Some(Error::HistoryCheckpointValidity);
-    assert_eq!(beyond.publish(&mut publisher, anchor).err(), validity);
+    let mut other =
+        Inputs::build(LIMITATIONS, 7, |report| report.report_id = [2; 16])?.with_longer_trust()?;
+    other.valid_through.clone_from(&beyond.valid_through);
+    assert_eq!(other.publish(&mut publisher, anchor).err(), validity);
     assert_eq!(
         renew(&mut publisher, &beyond, anchor, HISTORY_SEED)?.err(),
         validity
@@ -582,15 +585,14 @@ fn a_planted_or_foreign_checkpoint_is_refused() -> TestResult {
         verify(&publisher, &inputs, pin),
         Some(not_admitted(ConformanceKeyRefusalV1::UnknownRoot))
     );
-    let mut envelope = DsseEnvelopeV1::from_canonical_json(&fs::read(&top)?, 1 << 16)?;
+    let planted = DsseEnvelopeV1::from_canonical_json(&fs::read(&top)?, 1 << 16)?;
     let signed_by_history = DsseEnvelopeV1::sign(
         HISTORY_CHECKPOINT_PAYLOAD_TYPE_V1,
-        envelope.payload().to_vec(),
+        planted.payload().to_vec(),
         &history_signer(),
     )
     .to_canonical_json();
-    envelope = DsseEnvelopeV1::from_canonical_json(&signed_by_history, 1 << 16)?;
-    let mut text = String::from_utf8(envelope.to_canonical_json())?;
+    let mut text = String::from_utf8(signed_by_history)?;
     let at = text.find("\"sig\":\"").ok_or("no signature")? + 7;
     let replacement = if text[at..].starts_with('A') {
         "B"
@@ -666,8 +668,6 @@ fn a_newer_manifest_that_drops_or_rewrites_anything_is_refused() -> TestResult {
     let report = inputs.report.report_digest;
     let profile = inputs.report.profile_digest;
     let pin = remove_report(&sandbox, &mut publisher, &inputs)?;
-    let kept = sandbox.path("kept");
-    copy_tree(&root, &kept)?;
 
     let other = ConformanceHistoryV1::new(profile).append(Kind::Retention, [2; 32]);
     let segment = other.segments()?.pop().ok_or("no segment")?;
@@ -909,12 +909,20 @@ fn a_compromised_history_key_is_revoked_and_replaced_from_its_own_pin() -> TestR
     let renewed = renew(&mut publisher, &replaced, pin, NEW_SEED)??;
     assert_eq!(verify(&publisher, &inputs, renewed), None);
 
+    // The old key signs above the new pin, naming the policy that still listed it.
     let mut above = successor(&root, renewed.sequence)?;
-    above.issued_at = checkpoint_at(&root, renewed.sequence)?.issued_at;
+    above.current_trust_policy_object = *blake3::hash(&inputs.chain[0]).as_bytes();
     plant(&root, above, HISTORY_SEED)?;
-    let revoked = Some(not_admitted(ConformanceKeyRefusalV1::Revoked));
-    assert_eq!(verify(&publisher, &inputs, renewed), revoked);
-    assert_eq!(verify_with_trust(&publisher, &replaced, renewed), revoked);
+    let revoked = not_admitted(ConformanceKeyRefusalV1::Revoked);
+    assert_eq!(
+        verify_with_trust(&publisher, &replaced, renewed),
+        Some(revoked.clone())
+    );
+    // Without that trust the store offers only the old policy, which misses the pinned one.
+    assert_eq!(
+        verify(&publisher, &inputs, renewed),
+        Some(Error::HistoryRolledBack)
+    );
 
     // The forged checkpoint from a cache, over the old pin.
     fs::remove_dir_all(
@@ -922,7 +930,7 @@ fn a_compromised_history_key_is_revoked_and_replaced_from_its_own_pin() -> TestR
             .join((renewed.sequence + 1).to_string()),
     )?;
     fs::write(checkpoint_path(&root, forged.sequence), forged_bytes)?;
-    assert_eq!(verify_with_trust(&publisher, &replaced, pin), revoked);
+    assert_eq!(verify_with_trust(&publisher, &replaced, pin), Some(revoked));
     Ok(())
 }
 
