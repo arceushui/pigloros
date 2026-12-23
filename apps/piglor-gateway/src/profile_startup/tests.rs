@@ -811,12 +811,17 @@ mod composed {
         ));
     }
 
-    /// Every row of every table of the store in `directory`.
+    /// Every row of every table of the store in `directory`, but the lease
+    /// generation, which each open advances.
+    ///
+    /// It opens a plain connection, which makes a live owner store refuse every
+    /// later call, so call it only while no host holds the store.
     fn rows_of(directory: &Path) -> Vec<String> {
         let connection = ok(rusqlite::Connection::open(directory.join(MAIN)));
-        let mut tables =
-            ok(connection
-                .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"));
+        let mut tables = ok(connection.prepare(
+            "SELECT name FROM sqlite_master
+                     WHERE type = 'table' AND name <> 'gateway_consent_lease' ORDER BY name",
+        ));
         let names =
             ok(ok(tables.query_map([], |row| row.get::<_, String>(0)))
                 .collect::<Result<Vec<_>, _>>());
@@ -843,10 +848,16 @@ mod composed {
         ok(connection.query_row(REVOKED, [], |row| row.get(0)))
     }
 
+    /// Close `host` and free its root for the next open.
+    fn closed(host: ErasureExecutionHostV1, directory: &Path) {
+        ok(host.close());
+        release_retired_roots_in(directory);
+    }
+
     /// Plant a pending revocation of `request`, provision `provision`, and
-    /// require a refusal for `cause` that changed no row since the lease generation and
-    /// host recovery. The startup of a Gateway then completes the revocation,
-    /// so the refusal came before a write that was due.
+    /// require a refusal for `cause` that changed no row an open alone leaves
+    /// unchanged. The startup of a Gateway then completes the revocation, so
+    /// the refusal came before a write that was due.
     async fn refused_before_recovery_writes(
         directory: &Path,
         request: &ConsentRevocationRequestV1,
@@ -855,7 +866,10 @@ mod composed {
     ) {
         let (mut host, generation) = composed_host(directory);
         plant_pending_on(&mut host, request, generation);
+        closed(host, directory);
+        closed(composed_host(directory).0, directory);
         let before = rows_of(directory);
+        let (host, generation) = composed_host(directory);
         let refused =
             provision_local_principal_under_profile(host, leased_inputs(generation), provision)
                 .await;
@@ -866,9 +880,9 @@ mod composed {
             ),
             "{refused:?}"
         );
+        release_retired_roots_in(directory);
         assert_eq!(rows_of(directory), before);
         assert_eq!(revoked_in(directory), 0);
-        release_retired_roots_in(directory);
         let gateway = composed_gateway(directory).await;
         ok(gateway.shutdown().await);
         drop(gateway);
