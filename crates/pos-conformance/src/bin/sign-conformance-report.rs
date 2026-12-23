@@ -1071,3 +1071,14 @@ fn seed_from_file(bytes: &[u8]) -> Option<[u8; 32]> {
     let text = std::str::from_utf8(bytes).ok()?;
     decode_hex_digest(text.strip_suffix('\n').unwrap_or(text))
 }
+
+#[cfg(test)]
+mod tests {
+    /// No command output shows whether a secret copy was overwritten.
+    #[test]
+    fn wipe_overwrites_every_byte() {
+        let mut secret = [0xa5_u8; 32];
+        super::wipe(&mut secret);
+        assert_eq!(secret, [0; 32]);
+    }
+}
