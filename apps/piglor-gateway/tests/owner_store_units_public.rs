@@ -91,7 +91,7 @@ mod tests {
         );
         require(
             CONSENTS,
-            &["After=piglor-gateway-owner-store-install.service"],
+            &["After=piglor-gateway-owner-store-bootstrap.service piglor-gateway-owner-store-install.service"],
         );
         require(
             SERVE,

@@ -2,7 +2,7 @@
 Description=Provision the Local Principal's consents on the installed Piglor Gateway owner store
 Conflicts=piglor-gateway-owner-store-bootstrap.service piglor-gateway.service
 Before=piglor-gateway.service
-After=piglor-gateway-owner-store-install.service
+After=piglor-gateway-owner-store-bootstrap.service piglor-gateway-owner-store-install.service
 
 [Service]
 Type=oneshot
