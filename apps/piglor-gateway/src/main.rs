@@ -183,17 +183,11 @@ fn run_with_args_and_shutdown_with_environment_and_credentials(
                 environment,
             ))
         }
-        #[cfg(all(target_os = "linux", feature = "test-support"))]
-        Some("provision-local-principal")
-            if args.get(2).is_some_and(|flag| flag == "--owner-store") =>
-        {
-            provision_owner_store_principal(&args[3..], credential_directory)
-        }
         Some(
             command @ ("provision-local-fork-authority"
             | "provision-local-principal"
             | "provision-world-bodies"),
-        ) => provision_command(command, args, credential_directory),
+        ) => provisioning_command(command, args, credential_directory),
         Some("provision-local-erasure") => {
             provision_local_erasure_command(&args[2..], credential_directory)
         }
@@ -311,6 +305,33 @@ fn migrate_mode(args: &[String]) -> Result<(), RunError> {
             Ok(())
         }
         _ => Err(MIGRATE_MODE_USAGE.into()),
+    }
+}
+
+/// A provisioning command: the owner-store form of `provision-local-principal`
+/// in a build that has it, else the form over an ordinary store.
+fn provisioning_command(
+    command: &str,
+    args: &[String],
+    credential_directory: Option<OsString>,
+) -> Result<(), RunError> {
+    #[cfg(all(target_os = "linux", feature = "test-support"))]
+    if let Some(arguments) = owner_store_principal_arguments(args) {
+        return provision_owner_store_principal(arguments, credential_directory);
+    }
+    provision_command(command, args, credential_directory)
+}
+
+/// The arguments after `provision-local-principal --owner-store`.
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+fn owner_store_principal_arguments(args: &[String]) -> Option<&[String]> {
+    match args {
+        [_, command, flag, arguments @ ..]
+            if command == "provision-local-principal" && flag == "--owner-store" =>
+        {
+            Some(arguments)
+        }
+        _ => None,
     }
 }
 
