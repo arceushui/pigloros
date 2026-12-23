@@ -2,8 +2,8 @@
 //! authenticator, the clock and the randomness, all injectable.
 
 use std::io::{ErrorKind, Read, Write};
-use std::path::PathBuf;
 
+use pos_owner_bridge::encryptor_lock::state_dir::OwnerStateBase;
 use pos_owner_bridge::{MonotonicClock, OwnerAuthenticatorPort, SecureRandom};
 use zeroize::Zeroizing;
 
@@ -55,11 +55,11 @@ pub trait Env {
     /// Write `bytes` to standard error, ignoring a failure.
     fn write_stderr(&mut self, bytes: &[u8]);
 
-    /// The directory that holds the owner state leaf `pigloros`.
+    /// Where the owner state leaf `pigloros` is resolved from.
     ///
     /// # Errors
     /// Returns `StateDirectoryUnavailable` when no absolute directory resolves.
-    fn state_directory(&self) -> Result<PathBuf, CliError>;
+    fn state_base(&self) -> Result<OwnerStateBase, CliError>;
 
     /// Open the authenticator client.
     ///

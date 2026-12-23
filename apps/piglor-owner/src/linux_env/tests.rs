@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
 
 use pos_owner_bridge::{MonotonicClock, SecureRandom};
@@ -31,18 +33,18 @@ fn with_device(root: &Path) -> TestResult {
 }
 
 #[test]
-fn the_state_directory_is_the_parent_of_the_e16_leaf() {
+fn the_state_base_names_how_the_e16_leaf_is_opened() {
     assert_eq!(
-        env_with(Path::new("/"), TTY, Some("/state"), Some("/home/u")).state_directory(),
-        Ok(PathBuf::from("/state"))
+        env_with(Path::new("/"), TTY, Some("/state"), Some("/home/u")).state_base(),
+        Ok(OwnerStateBase::Directory(PathBuf::from("/state")))
     );
     assert_eq!(
-        env_with(Path::new("/"), TTY, None, Some("/home/u")).state_directory(),
-        Ok(PathBuf::from("/home/u/.local/state"))
+        env_with(Path::new("/"), TTY, None, Some("/home/u")).state_base(),
+        Ok(OwnerStateBase::Home(PathBuf::from("/home/u")))
     );
     for (xdg, home) in [(None, None), (Some("relative"), None), (None, Some("rel"))] {
         assert_eq!(
-            env_with(Path::new("/"), TTY, xdg, home).state_directory(),
+            env_with(Path::new("/"), TTY, xdg, home).state_base(),
             Err(CliError::StateDirectoryUnavailable)
         );
     }

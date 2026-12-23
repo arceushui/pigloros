@@ -14,6 +14,7 @@ use pos_core::{
     KeyRoleV1, PublicKey, TimelineMeta,
 };
 use pos_crypto::subject_nonce_ledger::SubjectNonceLedgerV1;
+use pos_owner_bridge::encryptor_lock::state_dir::OwnerStateBase;
 use pos_owner_bridge::fake::buffers::Buffers;
 use pos_owner_bridge::fake::clock::{FakeClock, FakeRandom};
 use pos_owner_bridge::fake::honest::{CreatePrf, HonestConfig, HonestPage};
@@ -75,7 +76,7 @@ impl Fixture {
 
     fn paths(&self) -> OwnerRootPathsV1<'_> {
         OwnerRootPathsV1 {
-            state_directory: self.state.path(),
+            state_base: OwnerStateBase::Directory(self.state.path().to_path_buf()),
             database_directory: self.database.path(),
             main_basename: MAIN,
         }

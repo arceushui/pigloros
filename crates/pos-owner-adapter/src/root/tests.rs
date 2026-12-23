@@ -1,6 +1,6 @@
 #![cfg(any(test, feature = "test-support"))]
-use std::fs::{self, Permissions};
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, DirBuilder, Permissions};
+use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
 
 use pos_core::{
     EntityId, GatewayModeBindingErrorV1, GatewayModeBindingHostV1, GatewayModeBindingPortV1,
@@ -23,6 +23,7 @@ use super::*;
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const MAIN: &str = "store.db";
+const STATE_LEAF: &str = "pigloros";
 const LEDGER: &str = "subject-nonce-ledger.v1";
 
 fn derived<const N: usize>(label: &str) -> [u8; N] {
@@ -42,7 +43,7 @@ struct Fixture {
 impl Fixture {
     fn paths(&self) -> OwnerRootPathsV1<'_> {
         OwnerRootPathsV1 {
-            state_directory: self.state.path(),
+            state_base: OwnerStateBase::Directory(self.state.path().to_path_buf()),
             database_directory: self.database.path(),
             main_basename: MAIN,
         }
@@ -50,6 +51,14 @@ impl Fixture {
 
     fn leaf(&self) -> std::path::PathBuf {
         self.state.path().join(STATE_LEAF)
+    }
+
+    /// The same store, with the state resolved below the directory as a home.
+    fn paths_under_home(&self) -> OwnerRootPathsV1<'_> {
+        OwnerRootPathsV1 {
+            state_base: OwnerStateBase::Home(self.state.path().to_path_buf()),
+            ..self.paths()
+        }
     }
 }
 
@@ -121,6 +130,47 @@ fn composing_an_installed_store_binds_the_permit_and_creates_the_key() -> TestRe
         bind_owner_consent_permit(seams.store, mint_owner_consent_permit()?),
         Err(OwnerStoreBindingErrorV1::Unavailable)
     );
+    root.close()?;
+    Ok(())
+}
+
+#[test]
+fn a_home_base_keeps_the_owner_state_below_the_default_state_path() -> TestResult {
+    let fixture = installed(true)?;
+    let root = OwnerRootV1::compose(&fixture.paths_under_home())?;
+    let leaf = fixture.state.path().join(".local/state/pigloros");
+    assert!(leaf.join(APPEND_MAC_KEY_FILE_NAME).is_file());
+    assert!(leaf.join(LEDGER).is_file());
+    assert!(!fixture.leaf().exists());
+    root.close()?;
+    Ok(())
+}
+
+#[test]
+fn a_symlinked_component_below_a_home_base_is_refused_and_not_followed() -> TestResult {
+    let fixture = installed(true)?;
+    let elsewhere = private_directory()?;
+    symlink(elsewhere.path(), fixture.state.path().join(".local"))?;
+    assert_eq!(
+        OwnerRootV1::compose(&fixture.paths_under_home()).err(),
+        Some(OwnerRootErrorV1::InterfaceUnavailable)
+    );
+    assert_eq!(fs::read_dir(elsewhere.path())?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn owner_files_stay_in_the_held_leaf_when_its_path_is_replaced() -> TestResult {
+    let fixture = installed(true)?;
+    let mut root = OwnerRootV1::compose(&fixture.paths())?;
+    let moved = fixture.state.path().join("moved");
+    fs::rename(fixture.leaf(), &moved)?;
+    DirBuilder::new().mode(0o700).create(fixture.leaf())?;
+    root.load_or_create_signing_identity(1)?;
+    assert!(moved
+        .join(crate::root::signing_key::SIGNING_KEY_FILE_NAME)
+        .is_file());
+    assert_eq!(fs::read_dir(fixture.leaf())?.count(), 0);
     root.close()?;
     Ok(())
 }

@@ -1,8 +1,8 @@
 #![cfg(any(test, feature = "test-support"))]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use rustix::fd::{AsFd, OwnedFd};
+use rustix::fd::{AsFd, AsRawFd, OwnedFd};
 use rustix::fs::{self, AtFlags, FileType, FlockOperation, Mode, OFlags, Stat, StatFs, CWD};
 use rustix::io::{self, Errno};
 use rustix::path::Arg;
@@ -51,6 +51,14 @@ impl SubjectEncryptorLock {
     /// component. No supplied path or OS error escapes.
     pub fn acquire_under_home(home: &Path) -> Result<Self, BridgeError> {
         Self::acquire_beneath(home, &HOME_STATE_COMPONENTS)
+    }
+
+    /// A path of the held leaf directory. Names below it are resolved through
+    /// the open descriptor, so they stay in that directory whatever its own
+    /// path names later. It is valid only while the lock is held.
+    #[must_use]
+    pub fn held_leaf(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", self.directory.as_raw_fd()))
     }
 
     fn acquire_beneath(base: &Path, components: &[&str]) -> Result<Self, BridgeError> {

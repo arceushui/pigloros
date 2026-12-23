@@ -6,10 +6,10 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use pos_owner_bridge::encryptor_lock::state_dir::owner_state_dir;
+use pos_owner_bridge::encryptor_lock::state_dir::{owner_state_base, OwnerStateBase};
 use pos_owner_bridge::{OsRandom, SystemClock};
 use pos_owner_ctap::hidraw::{DEV_DIR, SYSFS_HIDRAW};
 use pos_owner_ctap::{harden_process, CtapAuthenticator, HidrawTransport, TtyPrompt};
@@ -129,11 +129,9 @@ impl Env for LinuxEnv {
         io::stderr().lock().write_all(bytes).ok();
     }
 
-    fn state_directory(&self) -> Result<PathBuf, CliError> {
-        owner_state_dir(self.xdg_state_home.as_deref(), self.home.as_deref())
-            .ok()
-            .and_then(|leaf| leaf.parent().map(Path::to_path_buf))
-            .ok_or(CliError::StateDirectoryUnavailable)
+    fn state_base(&self) -> Result<OwnerStateBase, CliError> {
+        owner_state_base(self.xdg_state_home.as_deref(), self.home.as_deref())
+            .or(Err(CliError::StateDirectoryUnavailable))
     }
 
     fn authenticator(&mut self) -> Result<Self::Port, CliError> {

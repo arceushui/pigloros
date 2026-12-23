@@ -15,6 +15,7 @@ use pos_crypto::subject_key::{
     SubjectRootKeyV1,
 };
 use pos_crypto::subject_nonce_ledger::{absent_at_start_evidence, AbsentArtifactKindV1};
+use pos_owner_bridge::encryptor_lock::state_dir::OwnerStateBase;
 use pos_owner_bridge_codec::{
     encode_subject_credential_binding, CoseEs256PublicKey, OwnerUserHandle,
     SubjectCredentialBindingInputV1, SubjectCredentialBindingV1, SubjectId, TransportCodes,
@@ -378,7 +379,7 @@ impl World {
 
     fn compose_and_close(&self) -> Option<OwnerRootErrorV1> {
         let composed = OwnerRootV1::compose(&OwnerRootPathsV1 {
-            state_directory: self.state.path(),
+            state_base: OwnerStateBase::Directory(self.state.path().to_path_buf()),
             database_directory: self.database.path(),
             main_basename: MAIN,
         });
