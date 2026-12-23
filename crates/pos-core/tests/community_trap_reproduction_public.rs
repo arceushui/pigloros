@@ -31,6 +31,9 @@ fn uint(value: u64) -> Value {
 fn bytes(value: &[u8]) -> Value {
     Value::Bytes(value.to_vec())
 }
+fn store_nonce() -> [u8; 32] {
+    blake3::hash(b"store nonce").into()
+}
 fn digest_value(byte: u8) -> Value {
     bytes(&[byte; 32])
 }
@@ -237,12 +240,14 @@ fn the_commitment_is_keyed_by_the_salt() -> TestResult {
     let coordinate = Coordinate::new(coordinate_input())?;
     let mut preimage = b"PiglorOS.TrapCoordinateCommitment.v1\0".to_vec();
     preimage.extend(coordinate_bytes()?);
-    let expected = blake3::keyed_hash(&[9; 32], &preimage);
-    let commitment = trap_coordinate_commitment_v1(&coordinate, &[9; 32]);
+    let salt: [u8; 32] = blake3::hash(b"commitment salt").into();
+    let other: [u8; 32] = blake3::hash(b"another salt").into();
+    let expected = blake3::keyed_hash(&salt, &preimage);
+    let commitment = trap_coordinate_commitment_v1(&coordinate, &salt);
     assert_eq!(commitment, Hash::from_bytes(*expected.as_bytes()));
     assert_ne!(
         commitment,
-        trap_coordinate_commitment_v1(&coordinate, &[8; 32])
+        trap_coordinate_commitment_v1(&coordinate, &other)
     );
     Ok(())
 }
@@ -311,7 +316,7 @@ fn miss_and_sub_reason_codes_are_stable() {
 fn pin_input() -> PinInput {
     PinInput {
         publication_store_id: "owner/store-1._a".to_owned(),
-        store_nonce: [4; 32],
+        store_nonce: store_nonce(),
         sequence: 7,
         checkpoint_digest: hash(5),
         checkpoint_issued_at: "2026-12-22T23:59:59Z".to_owned(),
@@ -321,7 +326,7 @@ fn pin_input() -> PinInput {
 fn high_water_input() -> HighWaterInput {
     HighWaterInput {
         publication_store_id: "owner".to_owned(),
-        store_nonce: [4; 32],
+        store_nonce: store_nonce(),
         sequence: 8,
         checkpoint_digest: hash(6),
     }
@@ -680,7 +685,7 @@ fn tpn1_and_chw1_have_exact_strict_encodings() -> TestResult {
         b"TPN1",
         vec![
             text("owner/store-1._a"),
-            digest_value(4),
+            bytes(&store_nonce()),
             uint(7),
             digest_value(5),
             text("2026-12-22T23:59:59Z"),
@@ -696,7 +701,12 @@ fn tpn1_and_chw1_have_exact_strict_encodings() -> TestResult {
 
     let golden = record(
         b"CHW1",
-        vec![text("owner"), digest_value(4), uint(8), digest_value(6)],
+        vec![
+            text("owner"),
+            bytes(&store_nonce()),
+            uint(8),
+            digest_value(6),
+        ],
     )?;
     let high_water = HighWater::new(high_water_input())?;
     assert_eq!(*high_water.to_canonical_cbor(), golden);
