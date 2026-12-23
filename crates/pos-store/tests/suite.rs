@@ -20,7 +20,9 @@ mod admitted_fork_deletion_memory_public;
 mod admitted_fork_deletion_sqlite_public;
 mod append_subject_preferences_public;
 mod artifact_registration_persistence_public;
+#[cfg(feature = "sqlite")]
 mod authority_persistence;
+#[cfg(feature = "sqlite")]
 mod authority_revocation_records;
 mod classified_counterfactual_memory_public;
 mod classified_counterfactual_sqlite_public;
@@ -47,12 +49,15 @@ mod counterfactual_store_memory_public;
 mod counterfactual_store_sqlite_public;
 mod erasure_adapter_gap_coverage;
 mod erasure_admissions;
+#[cfg(feature = "sqlite")]
 mod erasure_containment;
 mod erasure_inventory;
 mod erasure_persistence;
 mod erasure_redaction_generation;
 mod erasure_rejoin_public;
+#[cfg(feature = "sqlite")]
 mod factory_contract;
+#[cfg(feature = "sqlite")]
 mod fork_admission_authority;
 mod fork_attribution_authority_import_public;
 mod fork_attribution_issuer_policy_public;
@@ -64,16 +69,22 @@ mod fork_replay_lineage_public;
 mod fork_replay_native_lengths_public;
 mod gateway_mode_binding;
 mod gateway_revision;
+#[cfg(feature = "sqlite")]
 mod geographic_admission;
+#[cfg(feature = "sqlite")]
 mod geographic_boundary;
 mod geographic_cell_admission;
+#[cfg(feature = "sqlite")]
 mod geographic_replay_verifier;
 mod historical_decryption;
+#[cfg(feature = "sqlite")]
 mod inherited_scope_gating;
 mod key_registry;
 mod local_cut_closure_evidence_public;
+#[cfg(feature = "sqlite")]
 mod local_erasure_adapter_public;
 mod local_replica_residual_public;
+#[cfg(feature = "sqlite")]
 mod manifest_owner_admission_public;
 #[cfg(feature = "test-support")]
 mod owner_consent_permit_public;
@@ -81,8 +92,11 @@ mod owner_consent_permit_public;
 mod owner_store_admission_public;
 #[cfg(feature = "test-support")]
 mod owner_store_installation_public;
+#[cfg(feature = "sqlite")]
 mod owntracks_enrollment;
+#[cfg(feature = "sqlite")]
 mod owntracks_ingress;
+#[cfg(feature = "sqlite")]
 mod pipeline_admission;
 mod plugin_trust_registry_sqlite_evaluation_public;
 mod plugin_trust_registry_sqlite_policy_public;
