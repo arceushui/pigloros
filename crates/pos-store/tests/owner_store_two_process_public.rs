@@ -13,6 +13,9 @@
 //! probe child makes one attempt and reports the closed result on stdout. The
 //! kernel releases a `flock` when its holder dies, so no test waits for a
 //! timeout or sleeps: every wait is a bounded read or a bounded process wait.
+//!
+//! The mode-following cases also change the persisted mode binding from a
+//! second process under a handle this process holds.
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -24,12 +27,14 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
     use std::sync::mpsc::{self, Receiver};
-    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
     use std::time::{Duration, Instant};
 
     use pos_core::{GatewayModeBindingHostV1, GatewayModeBindingPortV1, GatewayModeProfileRefV1};
     use pos_store::owner_store_binding::OwnerStoreContextV1;
-    use pos_store::owner_store_composition::{OwnerStoreCompositionErrorV1, OwnerStoreRootGuardV1};
+    use pos_store::owner_store_composition::{
+        release_retired_roots_in, OwnerStoreCompositionErrorV1, OwnerStoreRootGuardV1,
+    };
     use pos_store::owner_store_installation::install_owner_store_namespace_v1;
     use pos_store::owner_store_mode_lock::OwnerStoreModeLockKindV1;
     use pos_store::sqlite::gateway_consent_lease::GatewayConsentLeaseErrorV1;
@@ -53,6 +58,9 @@ mod tests {
     const EXCLUSIVE: &str = "exclusive";
     const HOLD: &str = "hold";
     const PARK: &str = "park";
+    const MODE_WRITER: &str = "mode-writer";
+    const PROFILE: &str = "owner-store-two-process-test";
+    const OTHER_PROFILE: &str = "owner-store-two-process-other";
     const SIGKILL: i32 = 9;
     /// A generous bound on the total wait for one line of a child; a healthy child answers
     /// at once, so the bound is only reached when the child is broken.
@@ -73,6 +81,10 @@ mod tests {
     /// the exec, and every release that the test then needs to be acquirable goes
     /// through [`release_quiesced`].
     static FORK_GATE: Mutex<()> = Mutex::new(());
+
+    /// Held shared by every world, and exclusively by a world whose handle
+    /// takes and releases locks while no other test may fork.
+    static BESIDE: RwLock<()> = RwLock::new(());
 
     fn fork_gate() -> MutexGuard<'static, ()> {
         FORK_GATE.lock().unwrap_or_else(PoisonError::into_inner)
@@ -117,9 +129,12 @@ mod tests {
         path.to_str().ok_or_else(|| "path is not UTF-8".into())
     }
 
+    fn profile() -> TestResult<GatewayModeProfileRefV1> {
+        Ok(GatewayModeProfileRefV1::try_new(PROFILE, [9; 32])?)
+    }
+
     fn bind(store: &mut SqliteStore) -> TestResult {
-        let profile = GatewayModeProfileRefV1::try_new("owner-store-two-process-test", [9; 32])?;
-        store.bind_empty_store_mode(GatewayModeBindingHostV1::new().authorize_bind(profile))?;
+        store.bind_empty_store_mode(GatewayModeBindingHostV1::new().authorize_bind(profile()?))?;
         Ok(())
     }
 
@@ -286,13 +301,37 @@ mod tests {
     /// An installed, bound store in a private directory.
     struct World {
         directory: tempfile::TempDir,
+        /// Dropped last, after the directory.
+        _beside: Box<dyn std::any::Any>,
+    }
+
+    impl Drop for World {
+        fn drop(&mut self) {
+            release_retired_roots_in(self.path());
+        }
     }
 
     impl World {
         fn new() -> TestResult<Self> {
+            Self::behind(Box::new(
+                BESIDE.read().unwrap_or_else(PoisonError::into_inner),
+            ))
+        }
+
+        /// A world no other world of this binary exists beside.
+        fn alone() -> TestResult<Self> {
+            Self::behind(Box::new(
+                BESIDE.write().unwrap_or_else(PoisonError::into_inner),
+            ))
+        }
+
+        fn behind(beside: Box<dyn std::any::Any>) -> TestResult<Self> {
             let directory = private_directory()?;
             install_store(directory.path())?;
-            Ok(Self { directory })
+            Ok(Self {
+                directory,
+                _beside: beside,
+            })
         }
 
         fn path(&self) -> &Path {
@@ -385,8 +424,33 @@ mod tests {
         match role {
             HOLD => hold(&kind, &directory, &name),
             PARK => park(&kind, &directory, &name),
+            MODE_WRITER => change_mode(&kind, &directory.join(name)),
             _ => probe(&kind, &directory, &name),
         }
+    }
+
+    /// Persist `change`, a mode change or raw SQL, on the installed file.
+    fn change_mode(change: &str, path: &Path) -> TestResult {
+        let rotated = GatewayModeProfileRefV1::try_new(PROFILE, [8; 32])?;
+        let other = GatewayModeProfileRefV1::try_new(OTHER_PROFILE, [10; 32])?;
+        let host = GatewayModeBindingHostV1::new();
+        let changed = match change {
+            "rotate" => {
+                let permit = host.authorize_rotation(profile()?, rotated)?;
+                SqliteStore::with_second_writer_for_test(path, |port| port.rotate_mode(permit))?
+            }
+            "migrate" => {
+                let permit = host.authorize_migration(profile()?, other)?;
+                SqliteStore::with_second_writer_for_test(path, |port| port.migrate_mode(permit))?
+            }
+            "migrate-back" => {
+                let permit = host.authorize_migration(other, profile()?)?;
+                SqliteStore::with_second_writer_for_test(path, |port| port.migrate_mode(permit))?
+            }
+            sql => return Ok(rusqlite::Connection::open(path)?.execute_batch(sql)?),
+        };
+        changed?;
+        Ok(())
     }
 
     /// Take the locks, say so, and keep them until stdin ends.
@@ -506,5 +570,113 @@ mod tests {
         let world = World::new()?;
         assert_eq!(world.open_after_rename_race()?, Some(MISMATCH));
         world.children_see(&[(LEASED, KEPT, Ok(())), (EXCLUSIVE, KEPT, Ok(()))])
+    }
+
+    /// A qualified owner-store handle follows, or refuses, a mode binding that
+    /// a second process changed. Each case holds its world alone.
+    mod mode_following {
+        use pos_core::error::CoreError;
+        use pos_core::GatewayModeBindingErrorV1;
+        use pos_store::owner_store_binding::{
+            OwnerModeCheckV1, OwnerStoreBindingErrorV1, QualifiedSqliteStoreV1,
+        };
+
+        use super::*;
+
+        const REFUSED: OwnerStoreBindingErrorV1 =
+            OwnerStoreBindingErrorV1::ModeBinding(GatewayModeBindingErrorV1::Mismatch);
+
+        fn open(world: &World) -> TestResult<QualifiedSqliteStoreV1> {
+            let guard = acquire(SHARED, world.path(), MAIN)?;
+            let composed = guard
+                .open(Arc::new(OwnerStoreContextV1::default()))
+                .map_err(|refusal| refusal.error)?;
+            Ok(composed.store)
+        }
+
+        /// Run `change` on the installed file in another process: the native
+        /// proof refuses a second connection in this one.
+        fn second_writer(world: &World, change: &str) -> TestResult {
+            let mut peer = Peer::spawn(MODE_WRITER, change, world.path(), MAIN, Stdio::null())?;
+            assert!(peer.reap()?.success());
+            Ok(())
+        }
+
+        #[test]
+        fn a_rotation_is_followed_after_a_stale_refusal() -> TestResult {
+            let world = World::alone()?;
+            let mut store = open(&world)?;
+            assert_eq!(store.follow_mode_binding(), OwnerModeCheckV1::Current);
+            assert!(store.commit_mode_is_current());
+            second_writer(&world, "rotate")?;
+            assert!(!store.commit_mode_is_current());
+            assert!(matches!(
+                store.commit_mode_check(),
+                Ok(Err(CoreError::ModeBindingStale))
+            ));
+            assert_eq!(store.follow_mode_binding(), OwnerModeCheckV1::Reattached);
+            assert!(!store.mode_refused());
+            assert!(store.commit_mode_is_current());
+            assert!(matches!(store.commit_mode_check(), Ok(Ok(()))));
+            assert!(matches!(store.span_check(), Ok(())));
+            store.close()?;
+            Ok(())
+        }
+
+        /// Run `changes` in another process and require the handle to stay
+        /// refused.
+        fn assert_mode_refused(changes: &[&str]) -> TestResult {
+            let world = World::alone()?;
+            let mut store = open(&world)?;
+            changes
+                .iter()
+                .try_for_each(|change| second_writer(&world, change))?;
+            assert_eq!(store.follow_mode_binding(), OwnerModeCheckV1::Refused);
+            assert!(store.mode_refused());
+            assert_eq!(store.follow_mode_binding(), OwnerModeCheckV1::Refused);
+            assert!(matches!(store.commit_mode_check(), Err(REFUSED)));
+            assert!(matches!(store.span_check(), Err(REFUSED)));
+            store.close()?;
+            Ok(())
+        }
+
+        #[test]
+        fn a_profile_change_refuses_the_handle() -> TestResult {
+            assert_mode_refused(&["migrate"])
+        }
+
+        #[test]
+        fn a_return_to_the_attached_profile_still_refuses() -> TestResult {
+            assert_mode_refused(&["migrate", "migrate-back"])
+        }
+
+        #[test]
+        fn a_removed_binding_refuses_the_handle() -> TestResult {
+            assert_mode_refused(&["DELETE FROM gateway_mode_binding"])
+        }
+
+        #[test]
+        fn an_epoch_behind_the_attached_one_refuses_the_handle() -> TestResult {
+            let world = World::alone()?;
+            let mut store = open(&world)?;
+            second_writer(&world, "rotate")?;
+            assert_eq!(store.follow_mode_binding(), OwnerModeCheckV1::Reattached);
+            second_writer(&world, "UPDATE gateway_mode_binding SET binding_epoch = 1")?;
+            assert_eq!(store.follow_mode_binding(), OwnerModeCheckV1::Refused);
+            assert!(store.mode_refused());
+            store.close()?;
+            Ok(())
+        }
+
+        #[test]
+        fn a_history_rewritten_to_another_profile_refuses_the_handle() -> TestResult {
+            assert_mode_refused(&["UPDATE gateway_mode_binding SET profile_id = 'rewritten';
+                 UPDATE gateway_mode_binding_history SET profile_id = 'rewritten'"])
+        }
+
+        #[test]
+        fn an_unreadable_history_refuses_the_handle() -> TestResult {
+            assert_mode_refused(&["DROP TABLE gateway_mode_binding_history"])
+        }
     }
 }

@@ -253,14 +253,19 @@ impl ProtectedStoreFileBindingV1<'_> {
 
 #[cfg(feature = "test-support")]
 impl SqliteStore {
-    /// A second writer on the file at `path`, past the reserved-namespace
-    /// refusal of the public constructors, for two-process tests.
+    /// Run `change` on the mode-binding port of a second writer on the file
+    /// at `path`, past the reserved-namespace refusal of the public
+    /// constructors, for two-process tests.
     ///
     /// # Errors
     /// Returns the failure of opening the connection.
-    pub fn open_second_writer_for_test(path: &Path) -> rusqlite::Result<Self> {
+    pub fn with_second_writer_for_test<T>(
+        path: &Path,
+        change: impl FnOnce(&mut dyn GatewayModeBindingPortV1) -> T,
+    ) -> rusqlite::Result<T> {
         Connection::open(path).map(|conn| {
-            Self::with_connection(conn, None, Box::new(pos_crypto::chain::Blake3Hasher), 0)
+            let hasher = Box::new(pos_crypto::chain::Blake3Hasher);
+            change(&mut Self::with_connection(conn, None, hasher, 0))
         })
     }
 }

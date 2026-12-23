@@ -4,12 +4,13 @@
 //! environment's software authenticator keeps its credentials from one
 //! ceremony to the next.
 
+use std::cell::Cell;
 use std::fs::{self, DirBuilder, Permissions};
 use std::io::{self, Cursor, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockWriteGuard, TryLockError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use pos_core::{
@@ -303,13 +304,34 @@ pub struct Installed {
 /// a fixture whose test spawns one excludes every other fixture.
 static SPAWN_GATE: RwLock<()> = RwLock::new(());
 
+thread_local! {
+    /// The shared fixtures this thread holds.
+    static SHARED_HERE: Cell<usize> = const { Cell::new(0) };
+}
+
+struct Beside {
+    _gate: RwLockReadGuard<'static, ()>,
+}
+
+impl Drop for Beside {
+    fn drop(&mut self) {
+        SHARED_HERE.set(SHARED_HERE.get() - 1);
+    }
+}
+
 fn beside_others() -> Box<dyn std::any::Any> {
-    Box::new(SPAWN_GATE.read().unwrap_or_else(PoisonError::into_inner))
+    let gate = SPAWN_GATE.read().unwrap_or_else(PoisonError::into_inner);
+    SHARED_HERE.set(SHARED_HERE.get() + 1);
+    Box::new(Beside { _gate: gate })
 }
 
 /// Polls, so that a waiting writer never blocks a test that takes a second
 /// shared fixture.
 fn alone() -> Box<dyn std::any::Any> {
+    assert!(
+        SHARED_HERE.get() == 0,
+        "an exclusive fixture would wait for the shared one this test holds"
+    );
     loop {
         match SPAWN_GATE.try_write() {
             Ok(guard) => return Box::new(guard),
@@ -532,6 +554,9 @@ impl Installed {
     ///
     /// # Errors
     /// Returns the failure of creating the directories or the store.
+    ///
+    /// # Panics
+    /// When this thread already holds a fixture that others run beside.
     pub fn new_alone() -> TestResult<Self> {
         let fixture = Self::empty_behind(alone())?;
         fixture.provision(true, 1, true)?;
@@ -543,6 +568,9 @@ impl Installed {
     ///
     /// # Errors
     /// Returns the failure of the fixture or of the enrollment.
+    ///
+    /// # Panics
+    /// When this thread already holds a fixture that others run beside.
     pub fn enrolled_alone() -> TestResult<Self> {
         let fixture = Self::new_alone()?;
         fixture.enroll()?;
@@ -814,6 +842,16 @@ pub mod mode_writer {
             });
             assert!(status.is_ok_and(|status| status.success()));
         })
+    }
+
+    #[test]
+    fn a_shared_fixture_does_not_run_alone_and_refuses_an_exclusive_one() -> TestResult {
+        let shared = Installed::new()?;
+        assert!(!shared.runs_alone());
+        assert!(std::panic::catch_unwind(Installed::new_alone).is_err());
+        drop(shared);
+        assert!(Installed::new_alone()?.runs_alone());
+        Ok(())
     }
 
     /// The child of [`change_mode_elsewhere`]; does nothing in an ordinary run.
