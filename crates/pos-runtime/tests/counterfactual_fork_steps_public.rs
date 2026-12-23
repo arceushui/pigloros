@@ -866,8 +866,8 @@ fn the_stager_declares_each_drivers_observation_in_registration_order() -> TestR
     ];
     assert_eq!(registry.declared_driver_observations(), expected);
     assert_eq!(
-        stager_over(&mut registry).declared_driver_observations(),
-        expected
+        stager_over(&mut registry).declared_observation_digest(),
+        declared_observation_digest_v1(&[], &expected)
     );
     Ok(())
 }
@@ -875,18 +875,12 @@ fn the_stager_declares_each_drivers_observation_in_registration_order() -> TestR
 #[test]
 fn a_registry_backed_stager_declares_the_pinned_observation_digest() -> TestResult {
     let mut registry = PluginRegistry::new();
-    let value = target(0x4749_5631, "value_micro");
     registry.register_driver(Box::new(ObservingDriver {
         verified_prefix: false,
         subscriptions: vec![Kind::new("society.signal")],
-        targets: vec![value.clone()],
+        targets: vec![target(0x4749_5631, "value_micro")],
     }))?;
-    let stager = stager_over(&mut registry);
-    assert_eq!(stager.declared_intervention_targets(), vec![value]);
-    let digest = declared_observation_digest_v1(
-        &stager.declared_intervention_targets(),
-        &stager.declared_driver_observations(),
-    );
+    let digest = stager_over(&mut registry).declared_observation_digest();
     let preimage = [
         &b"PiglorOS.DeclaredObservation.v1\0"[..],
         b"\x82\x81\x82\x1a\x47\x49\x56\x31\x6bvalue_micro",

@@ -1353,12 +1353,8 @@ impl CounterfactualDeclaringTickStagerV1 for DeclaringStager {
         })
     }
 
-    fn declared_intervention_targets(&self) -> Vec<InterventionTargetV1> {
-        self.inner.observed.0.clone()
-    }
-
-    fn declared_driver_observations(&self) -> Vec<DeclaredDriverObservationV1> {
-        self.inner.observed.1.clone()
+    fn declared_observation_digest(&self) -> Hash {
+        declared_observation_digest_v1(&self.inner.observed.0, &self.inner.observed.1)
     }
 }
 
@@ -4470,12 +4466,8 @@ impl CounterfactualDeclaringTickStagerV1 for StepsStager {
         })
     }
 
-    fn declared_intervention_targets(&self) -> Vec<InterventionTargetV1> {
-        self.inner.observed.0.clone()
-    }
-
-    fn declared_driver_observations(&self) -> Vec<DeclaredDriverObservationV1> {
-        self.inner.observed.1.clone()
+    fn declared_observation_digest(&self) -> Hash {
+        declared_observation_digest_v1(&self.inner.observed.0, &self.inner.observed.1)
     }
 }
 
