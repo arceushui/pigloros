@@ -156,30 +156,88 @@ fn plan_of(
         .and_then(|interventions| derive_plan_v1(bindings, HORIZON_TEN, interventions))
 }
 
+const CBOR_CASES: [(i64, &str); 18] = [
+    (0, "00"),
+    (23, "17"),
+    (24, "1818"),
+    (255, "18ff"),
+    (256, "190100"),
+    (65_535, "19ffff"),
+    (65_536, "1a00010000"),
+    (4_294_967_295, "1affffffff"),
+    (4_294_967_296, "1b0000000100000000"),
+    (SAFE_MAX, "1b001fffffffffffff"),
+    (i64::MAX, "1b7fffffffffffffff"),
+    (-1, "20"),
+    (-24, "37"),
+    (-25, "3818"),
+    (-256, "38ff"),
+    (-257, "390100"),
+    (-SAFE_MAX, "3b001ffffffffffffe"),
+    (i64::MIN, "3b7fffffffffffffff"),
+];
+
 #[test]
 fn value_bytes_are_the_shortest_canonical_cbor() {
-    let cases = [
-        (0, "00"),
-        (23, "17"),
-        (24, "1818"),
-        (255, "18ff"),
-        (256, "190100"),
-        (65_535, "19ffff"),
-        (65_536, "1a00010000"),
-        (4_294_967_295, "1affffffff"),
-        (4_294_967_296, "1b0000000100000000"),
-        (SAFE_MAX, "1b001fffffffffffff"),
-        (i64::MAX, "1b7fffffffffffffff"),
-        (-1, "20"),
-        (-24, "37"),
-        (-25, "3818"),
-        (-256, "38ff"),
-        (-257, "390100"),
-        (-SAFE_MAX, "3b001ffffffffffffe"),
-        (i64::MIN, "3b7fffffffffffffff"),
-    ];
-    for (value, expected) in cases {
+    for (value, expected) in CBOR_CASES {
         assert_eq!(hex(&intervention_value_cbor_v1(value)), expected);
+    }
+}
+
+#[test]
+fn canonical_value_bytes_decode_to_their_value() {
+    for (value, _) in CBOR_CASES {
+        let bytes = intervention_value_cbor_v1(value);
+        assert_eq!(intervention_value_micro_from_cbor_v1(&bytes), Some(value));
+    }
+}
+
+#[test]
+fn other_bytes_do_not_decode_to_a_value() {
+    let cases: [&[u8]; 9] = [
+        &[],
+        &[0x18],
+        &[0x18, 0x05],
+        &[0x00, 0x00],
+        &[0x40],
+        &[0x19, 0x01],
+        &[0x1b, 0x80, 0, 0, 0, 0, 0, 0, 0],
+        &[0x3b, 0x80, 0, 0, 0, 0, 0, 0, 0],
+        &[0x1b, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    ];
+    for bytes in cases {
+        assert_eq!(intervention_value_micro_from_cbor_v1(bytes), None);
+    }
+}
+
+#[test]
+fn digests_of_value_bytes_match_the_value_digests() {
+    for (value, _) in CBOR_CASES {
+        let bytes = intervention_value_cbor_v1(value);
+        assert_eq!(
+            intervention_value_digest_of_bytes_v1(&bytes),
+            intervention_value_digest_v1(value)
+        );
+    }
+}
+
+#[test]
+fn digests_of_value_bytes_match_the_reference() {
+    let cases = [
+        (
+            0x00,
+            "1527c2e3d5f4d07887c4f201e3e3672d3a1d622a316ff6172747ca9100b78a59",
+        ),
+        (
+            0x20,
+            "8f713857c6a8281ded0f9adaa4a2f5f23fe9f9d8581f70e8ca7f1569087f87de",
+        ),
+    ];
+    for (byte, expected) in cases {
+        assert_eq!(
+            hex(&intervention_value_digest_of_bytes_v1(&[byte])),
+            expected
+        );
     }
 }
 
