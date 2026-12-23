@@ -178,9 +178,7 @@ pub(super) fn preflight(bytes: &[u8]) -> Result<(), SandboxProviderProtocolError
         let additional = initial & 0x1f;
         let count = length(bytes, index, additional)?;
         match major {
-            // Negative integers are well-formed; a field that is unsigned
-            // refuses them when it is decoded (ADR-069 R14 §3.1 has a
-            // signed nftables priority).
+            // Negative integers are well-formed; unsigned fields reject them during decoding.
             0 | 1 => Ok(()),
             2 | 3 => {
                 let count = usize::try_from(count)
@@ -282,10 +280,9 @@ pub(super) fn key_id(value: &Value) -> Result<String, SandboxProviderProtocolErr
     }
 }
 
-/// Longest kernel key description: one page less its terminating NUL.
+// One page minus its terminating NUL.
 const MAX_KERNEL_KEY_DESCRIPTION_BYTES: usize = 4095;
 
-/// Exact certificate-derived kernel key description, as the kernel names it.
 pub(super) fn kernel_key_description(
     value: &Value,
 ) -> Result<String, SandboxProviderProtocolError> {
