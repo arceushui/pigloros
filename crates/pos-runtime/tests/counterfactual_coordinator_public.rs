@@ -61,7 +61,7 @@ use pos_runtime::counterfactual::coordinator::{
     InterventionDecisionV1, COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1, ENDOGENOUS_ARTIFACT_CLASS_V1,
 };
 use pos_runtime::counterfactual::declared_observation::{
-    declared_observation_digest_v1, DeclaredDriverObservationV1,
+    DeclaredDriverObservationV1, DeclaredObservationV1,
 };
 use pos_runtime::driver::{DeclaredOutputV1, DirectInputRefV1, InterventionTargetV1, StepOutput};
 use pos_store::memory::MemoryStore;
@@ -1125,16 +1125,17 @@ impl CounterfactualDeclaringTickStagerV1 for DeclaringStager {
         })
     }
 
-    fn declared_observation_digest(&self) -> Hash {
-        let targets = [InterventionTargetV1 {
-            target_schema_id: 0x4749_5631,
-            target_field: "value_micro".to_owned(),
-        }];
-        let drivers = [DeclaredDriverObservationV1 {
-            verified_prefix_required: false,
-            event_subscriptions: vec![Kind::new("society.signal")],
-        }];
-        declared_observation_digest_v1(&targets, &drivers)
+    fn declared_observation(&self) -> DeclaredObservationV1 {
+        DeclaredObservationV1 {
+            intervention_targets: vec![InterventionTargetV1 {
+                target_schema_id: 0x4749_5631,
+                target_field: "value_micro".to_owned(),
+            }],
+            driver_observations: vec![DeclaredDriverObservationV1 {
+                verified_prefix_required: false,
+                event_subscriptions: vec![Kind::new("society.signal")],
+            }],
+        }
     }
 }
 
@@ -3510,8 +3511,11 @@ impl CounterfactualDeclaringTickStagerV1 for StepStager {
         Ok(self.staged.clone())
     }
 
-    fn declared_observation_digest(&self) -> Hash {
-        declared_observation_digest_v1(&[], &[])
+    fn declared_observation(&self) -> DeclaredObservationV1 {
+        DeclaredObservationV1 {
+            intervention_targets: Vec::new(),
+            driver_observations: Vec::new(),
+        }
     }
 }
 
@@ -3526,8 +3530,11 @@ impl CounterfactualDeclaringTickStagerV1 for FailingStager {
         Err(CounterfactualTickFailureV1)
     }
 
-    fn declared_observation_digest(&self) -> Hash {
-        declared_observation_digest_v1(&[], &[])
+    fn declared_observation(&self) -> DeclaredObservationV1 {
+        DeclaredObservationV1 {
+            intervention_targets: Vec::new(),
+            driver_observations: Vec::new(),
+        }
     }
 }
 

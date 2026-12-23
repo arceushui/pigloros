@@ -122,6 +122,7 @@ use ulid::Ulid;
 use crate::driver::{DeclaredOutputV1, DirectInputRefV1, StepOutput};
 
 use super::carry::{PlanRootV1, ProvisionalCarryV1};
+use super::declared_observation::{declared_observation_digest_v1, DeclaredObservationV1};
 use super::host_ports::CounterfactualEventReadPortV1;
 
 /// `SIV1` artifact class of every invalidated endogenous output.
@@ -494,7 +495,8 @@ impl CounterfactualStagedTickV1 {
 /// Driver or Plugin declares through the steps form of
 /// [`CounterfactualStagedTickV1`]; the stager never receives a store.
 ///
-/// A stager returns the same declared-observation digest for its whole life.
+/// A stager returns the same declared targets and Driver observations for its
+/// whole life.
 pub trait CounterfactualDeclaringTickStagerV1 {
     /// Stage the ordered Event drafts and the declared dependencies of one
     /// Tick from staged inputs only.
@@ -506,14 +508,21 @@ pub trait CounterfactualDeclaringTickStagerV1 {
         inputs: &CounterfactualTickInputsV1<'_>,
     ) -> Result<CounterfactualStagedTickV1, CounterfactualTickFailureV1>;
 
-    /// The digest of what this stager's Drivers are declared to observe.
+    /// What this stager's Drivers are declared to observe.
     ///
-    /// It is the
-    /// [`declared_observation_digest_v1`](super::declared_observation::declared_observation_digest_v1)
-    /// of the Intervention targets this stager delivers, in its declaration
-    /// order, and each Driver's verified-prefix flag and Event subscriptions,
-    /// one entry per Driver in registration order.
-    fn declared_observation_digest(&self) -> Hash;
+    /// It lists the Intervention targets this stager delivers, in its
+    /// declaration order, and each Driver's verified-prefix flag and Event
+    /// subscriptions, one entry per Driver in registration order.
+    fn declared_observation(&self) -> DeclaredObservationV1;
+}
+
+/// The declared-observation digest of `stager`.
+pub(super) fn stager_observation_digest(stager: &impl CounterfactualDeclaringTickStagerV1) -> Hash {
+    let observation = stager.declared_observation();
+    declared_observation_digest_v1(
+        &observation.intervention_targets,
+        &observation.driver_observations,
+    )
 }
 
 /// Availability of one frozen artifact with the plan's exact digest.
@@ -683,7 +692,7 @@ impl<'s, S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
     where
         S: ClassifiedCounterfactualStorePortV1 + FactualPrefixReadPortV1,
     {
-        let observation = stager.declared_observation_digest();
+        let observation = stager_observation_digest(stager);
         match request.fork_append_authority {
             CounterfactualForkAppendAuthorityV1::Generic => self.admit_through(
                 request,

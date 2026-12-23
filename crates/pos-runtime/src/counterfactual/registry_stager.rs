@@ -8,13 +8,13 @@
 //! Fork's ancestry and its committed Event prefix once. Each Tick delivers the
 //! Interventions effective at or before it to the Drivers that declared their target.
 
-use pos_core::{ids::TimelineId, Event, Hash, Seq, TimelineMeta};
+use pos_core::{ids::TimelineId, Event, Seq, TimelineMeta};
 
 use super::coordinator::{
     CounterfactualDeclaringTickStagerV1, CounterfactualStagedTickV1, CounterfactualTickFailureV1,
     CounterfactualTickInputsV1,
 };
-use super::declared_observation::declared_observation_digest_v1;
+use super::declared_observation::DeclaredObservationV1;
 use crate::registry::PluginRegistry;
 
 /// Stages every Tick of a Fork as the steps its registered Drivers declare.
@@ -72,10 +72,10 @@ impl CounterfactualDeclaringTickStagerV1 for RegistryBackedStagerV1<'_> {
         })
     }
 
-    fn declared_observation_digest(&self) -> Hash {
-        declared_observation_digest_v1(
-            &self.registry.declared_intervention_targets(),
-            &self.registry.declared_driver_observations(),
-        )
+    fn declared_observation(&self) -> DeclaredObservationV1 {
+        DeclaredObservationV1 {
+            intervention_targets: self.registry.declared_intervention_targets(),
+            driver_observations: self.registry.declared_driver_observations(),
+        }
     }
 }

@@ -75,7 +75,7 @@ use pos_runtime::counterfactual::coordinator::{
     COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1,
 };
 use pos_runtime::counterfactual::declared_observation::{
-    declared_observation_digest_v1, DeclaredDriverObservationV1,
+    declared_observation_digest_v1, DeclaredDriverObservationV1, DeclaredObservationV1,
 };
 use pos_runtime::counterfactual::host_ports::CounterfactualHostPortsV1;
 use pos_runtime::counterfactual::registry_stager::RegistryBackedStagerV1;
@@ -1353,8 +1353,11 @@ impl CounterfactualDeclaringTickStagerV1 for DeclaringStager {
         })
     }
 
-    fn declared_observation_digest(&self) -> Hash {
-        declared_observation_digest_v1(&self.inner.observed.0, &self.inner.observed.1)
+    fn declared_observation(&self) -> DeclaredObservationV1 {
+        DeclaredObservationV1 {
+            intervention_targets: self.inner.observed.0.clone(),
+            driver_observations: self.inner.observed.1.clone(),
+        }
     }
 }
 
@@ -4284,7 +4287,8 @@ impl Driver for ObservedDriver {
     }
 }
 
-/// A registry of one generated Plugin that declares the `O4` observation.
+/// A registry of one generated Plugin whose Driver declares one `value_micro`
+/// target and subscribes to `society.signal`.
 fn observed_registry() -> TestResult<PluginRegistry> {
     let driver = ObservedDriver {
         target: target(0x4749_5631, "value_micro"),
@@ -4466,8 +4470,11 @@ impl CounterfactualDeclaringTickStagerV1 for StepsStager {
         })
     }
 
-    fn declared_observation_digest(&self) -> Hash {
-        declared_observation_digest_v1(&self.inner.observed.0, &self.inner.observed.1)
+    fn declared_observation(&self) -> DeclaredObservationV1 {
+        DeclaredObservationV1 {
+            intervention_targets: self.inner.observed.0.clone(),
+            driver_observations: self.inner.observed.1.clone(),
+        }
     }
 }
 

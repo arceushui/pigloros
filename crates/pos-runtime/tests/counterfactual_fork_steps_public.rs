@@ -17,7 +17,7 @@ use pos_runtime::counterfactual::coordinator::{
     CounterfactualTickFailureV1, CounterfactualTickInputsV1,
 };
 use pos_runtime::counterfactual::declared_observation::{
-    declared_observation_digest_v1, DeclaredDriverObservationV1,
+    declared_observation_digest_v1, DeclaredDriverObservationV1, DeclaredObservationV1,
 };
 use pos_runtime::counterfactual::registry_stager::RegistryBackedStagerV1;
 use pos_runtime::driver::{
@@ -866,8 +866,11 @@ fn the_stager_declares_each_drivers_observation_in_registration_order() -> TestR
     ];
     assert_eq!(registry.declared_driver_observations(), expected);
     assert_eq!(
-        stager_over(&mut registry).declared_observation_digest(),
-        declared_observation_digest_v1(&[], &expected)
+        stager_over(&mut registry).declared_observation(),
+        DeclaredObservationV1 {
+            intervention_targets: Vec::new(),
+            driver_observations: expected,
+        }
     );
     Ok(())
 }
@@ -875,12 +878,19 @@ fn the_stager_declares_each_drivers_observation_in_registration_order() -> TestR
 #[test]
 fn a_registry_backed_stager_declares_the_pinned_observation_digest() -> TestResult {
     let mut registry = PluginRegistry::new();
+    let value = target(0x4749_5631, "value_micro");
     registry.register_driver(Box::new(ObservingDriver {
         verified_prefix: false,
         subscriptions: vec![Kind::new("society.signal")],
-        targets: vec![target(0x4749_5631, "value_micro")],
+        targets: vec![value.clone()],
     }))?;
-    let digest = stager_over(&mut registry).declared_observation_digest();
+    let stager = stager_over(&mut registry);
+    let observed = stager.declared_observation();
+    assert_eq!(observed.intervention_targets, vec![value]);
+    let digest = declared_observation_digest_v1(
+        &observed.intervention_targets,
+        &observed.driver_observations,
+    );
     let preimage = [
         &b"PiglorOS.DeclaredObservation.v1\0"[..],
         b"\x82\x81\x82\x1a\x47\x49\x56\x31\x6bvalue_micro",
