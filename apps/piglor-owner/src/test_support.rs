@@ -572,7 +572,7 @@ impl Installed {
     }
 
     /// [`Self::new`] for a test that calls
-    /// [`mode_writer::change_mode_elsewhere`].
+    /// `mode_writer::change_mode_elsewhere`.
     ///
     /// # Errors
     /// Returns the failure of creating the directories or the store.
@@ -586,7 +586,7 @@ impl Installed {
     }
 
     /// [`Self::enrolled`] for a test that calls
-    /// [`mode_writer::change_mode_elsewhere`].
+    /// `mode_writer::change_mode_elsewhere`.
     ///
     /// # Errors
     /// Returns the failure of the fixture or of the enrollment.
