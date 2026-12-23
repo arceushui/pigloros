@@ -48,6 +48,9 @@ TYPES = (
     # The leased open of the owner store: the root guard behind one call.
     "open_leased_owner_store_v1",
 )
+# Names that are never production (ADR-137 G2 and the volatile test stores): no
+# production entry exempts them from the gate.
+TEST_ONLY = ("destroy_subject_key", "VolatileSubjectNonceLedgerV1", "VolatileEnrollmentStore")
 PORTS = ("EnrollmentPort", "UnlockPort")
 # The production files that may name the activation surface without the gate.
 PRODUCTION_ALLOWLIST: tuple[str, ...] = (
@@ -70,9 +73,7 @@ PRODUCTION_ALLOWLIST: tuple[str, ...] = (
     "crates/pos-owner-bridge/src/encryptor_lock/linux/subject_keys/delete.rs",
     "crates/pos-store/src/owner_store_composition.rs",
     "crates/pos-store/src/sqlite/gateway_consent_lease.rs",
-    "crates/pos-store/src/sqlite/owner_store_adapters.rs",
     "crates/pos-store/src/sqlite/owner_store_binding.rs",
-    "crates/pos-store/src/sqlite/subject_key_staging.rs",
     "crates/pos-store/src/sqlite/subject_key_staging/destroy.rs",
     "crates/pos-store/src/sqlite/subject_key_staging/owner_signing.rs",
 )
@@ -164,6 +165,13 @@ def check_source(
     )
     if not gated and (ACTIVATION_REFERENCE.search(code) or nonfake or hidden_port):
         errors.append("activation constructor or non-fake owner port lacks the E15 file gate")
+    if allowed or (app_names or {}).get(relative):
+        production = without_test_items(scanned.code)
+        errors.extend(
+            f"production file names the test-only {name}"
+            for name in TEST_ONLY
+            if re.search(rf"\b{name}\b", production)
+        )
     app_exempt = allowed and relative.startswith(PRODUCTION_APP_PREFIX)
     if relative.startswith("apps/") and not app_exempt and REFERENCE.search(without_test_items(code)):
         errors.append("deployable app names the activation surface outside cfg(test)")
@@ -200,6 +208,11 @@ def allowlist_errors(root: Path, allowlist: tuple[str, ...]) -> list[str]:
 def app_name_errors(root: Path, app_names: dict[str, tuple[str, ...]]) -> list[str]:
     errors = []
     for relative, names in app_names.items():
+        errors.extend(
+            f"{relative}: production app entry names the test-only {name}"
+            for name in names
+            if name in TEST_ONLY
+        )
         path = root / relative
         if unvisited(relative) or not path.is_file():
             errors.append(f"{relative}: production app entry does not exist")

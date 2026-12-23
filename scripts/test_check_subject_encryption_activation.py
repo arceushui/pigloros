@@ -153,6 +153,20 @@ class ActivationPolicyTests(unittest.TestCase):
         other_app = "apps/x/src/main.rs"
         self.assertTrue(check_source(other_app, call, (other_app,)))
 
+    def test_no_production_entry_exempts_a_test_only_name(self):
+        path = "crates/x/src/real.rs"
+        app = "apps/piglor-gateway/src/profile_serve.rs"
+        for name in ["destroy_subject_key", "VolatileSubjectNonceLedgerV1", "VolatileEnrollmentStore"]:
+            call = f"fn build() {{ owner::{name}(); }}"
+            self.assertTrue(check_source(path, call, (path,)), name)
+            self.assertEqual(check_source(path, "#[cfg(test)] mod tests { " + call + " }", (path,)), [], name)
+            self.assertTrue(check_source(app, call, (), {app: (name,)}), name)
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "real.rs").write_text(call)
+                found = violations(root, (), {"real.rs": (name,)})
+                self.assertTrue(any("entry names the test-only" in e for e in found), name)
+
     def test_allowlist_entries_must_be_live_and_ungated(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
