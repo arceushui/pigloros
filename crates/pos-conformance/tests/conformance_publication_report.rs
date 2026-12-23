@@ -10,8 +10,8 @@ use pos_conformance::conformance_publication::{
     ConformancePublicationErrorV1 as Error, ConformancePublicationIndexV1,
     ConformancePublicationStorePortV1, ConformancePublisherV1, EvidenceClassV1,
     FilesystemPublicationStoreV1, LifecycleCeilingV1, PublicationOutcomeV1, PublishedObjectKindV1,
-    PublishedObjectV1, StoreEntryV1, StoreRecordKindV1, VerifiedPublishedReportV1,
-    MAX_PUBLISHED_OBJECT_BYTES_V1, MAX_PUBLISHED_TRUST_POLICIES_V1,
+    PublishedObjectV1, PublishedReportV1, StoreEntryV1, StoreRecordKindV1,
+    VerifiedPublishedReportV1, MAX_BUILD_PROVENANCE_BYTES_V1, MAX_PUBLISHED_OBJECT_BYTES_V1,
 };
 use pos_conformance::{
     ClaimLayerV1, ConformanceArtifactRefusalV1, ConformanceGovernanceErrorV1,
@@ -23,14 +23,16 @@ use pos_conformance::{
     MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
 };
 use pos_crypto::dsse::DsseParseErrorV1;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{symlink, DirBuilderExt};
 use std::path::{Path, PathBuf};
 use support::publication_fixture::{
-    copy_tree, forge_publish, hex, other_signer, pins, policy_bytes, signer_key_id, sweep,
-    tree_snapshot, Inputs, Sandbox, LIMITATIONS, TRUSTED_UTC_SECOND,
+    copy_tree, forge_checkpoint, forge_publish, hex, init_store, manifest_key, other_signer, pins,
+    policy_bytes, signer_key_id, sweep, tree_snapshot, Inputs, Sandbox, LIMITATIONS,
+    TRUSTED_UTC_SECOND,
 };
 use support::revocations::revoke;
 use support::TestResult;
@@ -64,17 +66,32 @@ fn flip_first_byte(path: &Path) -> TestResult {
     Ok(())
 }
 
-fn verify(publisher: &Publisher, inputs: &Inputs) -> Result<VerifiedPublishedReportV1, Error> {
-    publisher.verify_published_report_v1(&inputs.report.report_digest, inputs.pins)
+fn publish(
+    sandbox: &Sandbox,
+    publisher: &mut Publisher,
+    inputs: &Inputs,
+) -> TestResult<Result<PublishedReportV1, Error>> {
+    Ok(inputs.publish(publisher, sandbox.anchor()?))
+}
+
+fn verify(
+    sandbox: &Sandbox,
+    publisher: &Publisher,
+    inputs: &Inputs,
+) -> TestResult<Result<VerifiedPublishedReportV1, Error>> {
+    let anchor = sandbox.anchor()?;
+    Ok(publisher.verify_published_report_v1(&inputs.report.report_digest, inputs.pins, anchor))
 }
 
 fn verify_with_trust(
+    sandbox: &Sandbox,
     publisher: &Publisher,
     inputs: &Inputs,
-) -> Result<VerifiedPublishedReportV1, Error> {
-    inputs.with_bundle(|trust| {
-        publisher.verify_published_report_with_trust_v1(&inputs.report.report_digest, trust)
-    })
+) -> TestResult<Result<VerifiedPublishedReportV1, Error>> {
+    let anchor = sandbox.anchor()?;
+    Ok(inputs.with_bundle(|trust| {
+        publisher.verify_published_report_with_trust_v1(&inputs.report.report_digest, trust, anchor)
+    }))
 }
 
 /// The inputs with a newer CTP1 policy after the pinned one, edited by `edit`.
@@ -93,17 +110,31 @@ fn with_newer_policy(
     Ok(inputs)
 }
 
-/// Rewrite the stored CPI1 of a report after `edit`, with a fresh record digest.
+/// Rewrite the stored CPI1 of a report after `edit`, with a fresh record digest, and commit it
+/// under a new checkpoint.
 fn rewrite_index(
     sandbox: &Sandbox,
-    report_digest: &[u8; 32],
+    inputs: &Inputs,
     edit: impl FnOnce(&mut ConformancePublicationIndexV1),
 ) -> TestResult {
+    let report_digest = &inputs.report.report_digest;
     let path = index_path(sandbox, report_digest);
     let mut index = ConformancePublicationIndexV1::from_canonical_cbor(&fs::read(&path)?)?;
     edit(&mut index);
     index.record_digest = index.computed_record_digest();
     fs::write(path, index.to_canonical_cbor()?)?;
+    commit_index(sandbox, inputs, report_digest, index.record_digest)
+}
+
+/// Make the manifest map a report to `record_digest`.
+fn commit_index(
+    sandbox: &Sandbox,
+    inputs: &Inputs,
+    report_digest: &[u8; 32],
+    record_digest: [u8; 32],
+) -> TestResult {
+    let inserts = BTreeMap::from([(manifest_key(1, 0, report_digest), record_digest)]);
+    forge_checkpoint(&sandbox.path("store"), inputs, &inserts, &BTreeSet::new())?;
     Ok(())
 }
 
@@ -112,10 +143,10 @@ fn a_published_report_verifies_from_the_store_with_its_labels() -> TestResult {
     let sandbox = Sandbox::new()?;
     let mut publisher = sandbox.publisher()?;
     let inputs = Inputs::new()?;
-    let receipt = inputs.publish(&mut publisher)?;
+    let receipt = publish(&sandbox, &mut publisher, &inputs)??;
     assert_eq!(receipt.report_digest, inputs.report.report_digest);
     assert_eq!(receipt.outcome, PublicationOutcomeV1::Published);
-    let verified = verify(&publisher, &inputs)?;
+    let verified = verify(&sandbox, &publisher, &inputs)??;
     assert_eq!(verified.attestation.report(), &inputs.report);
     assert_eq!(verified.attestation.key_id(), &signer_key_id());
     assert_eq!(
@@ -141,12 +172,12 @@ fn a_copied_store_verifies_with_the_bundled_trust() -> TestResult {
     let sandbox = Sandbox::new()?;
     let mut publisher = sandbox.publisher()?;
     let inputs = Inputs::new()?;
-    inputs.publish(&mut publisher)?;
+    publish(&sandbox, &mut publisher, &inputs)??;
     let copy = sandbox.path("copy");
     copy_tree(&sandbox.path("store"), &copy)?;
     let copied = ConformancePublisherV1::new(FilesystemPublicationStoreV1::open_v1(&copy)?);
-    assert!(verify_with_trust(&copied, &inputs).is_ok());
-    assert!(verify(&copied, &inputs).is_ok());
+    assert!(verify_with_trust(&sandbox, &copied, &inputs)?.is_ok());
+    assert!(verify(&sandbox, &copied, &inputs)?.is_ok());
     Ok(())
 }
 
@@ -155,9 +186,9 @@ fn republishing_the_same_report_changes_nothing() -> TestResult {
     let sandbox = Sandbox::new()?;
     let mut publisher = sandbox.publisher()?;
     let inputs = Inputs::new()?;
-    let first = inputs.publish(&mut publisher)?;
+    let first = publish(&sandbox, &mut publisher, &inputs)??;
     let before = tree_snapshot(&sandbox.path("store"))?;
-    let second = inputs.publish(&mut publisher)?;
+    let second = publish(&sandbox, &mut publisher, &inputs)??;
     assert_eq!(second.outcome, PublicationOutcomeV1::AlreadyPublished);
     assert_eq!(second.index_digest, first.index_digest);
     assert_eq!(tree_snapshot(&sandbox.path("store"))?, before);
@@ -169,11 +200,11 @@ fn a_flipped_envelope_byte_is_an_object_digest_mismatch() -> TestResult {
     let sandbox = Sandbox::new()?;
     let mut publisher = sandbox.publisher()?;
     let inputs = Inputs::new()?;
-    inputs.publish(&mut publisher)?;
+    publish(&sandbox, &mut publisher, &inputs)??;
     let name = *blake3::hash(&inputs.envelope).as_bytes();
     flip_first_byte(&object_dir(&sandbox, "attestation", &name).join("envelope.json"))?;
     assert_eq!(
-        verify(&publisher, &inputs).err(),
+        verify(&sandbox, &publisher, &inputs)?.err(),
         Some(Error::ObjectDigestMismatch(StoreEntryV1::Object(object(
             PublishedObjectKindV1::ReportAttestation,
             name
@@ -187,11 +218,11 @@ fn a_deleted_evaluator_object_is_missing() -> TestResult {
     let sandbox = Sandbox::new()?;
     let mut publisher = sandbox.publisher()?;
     let inputs = Inputs::new()?;
-    inputs.publish(&mut publisher)?;
+    publish(&sandbox, &mut publisher, &inputs)??;
     let name = inputs.report.evaluator_binary_digest;
     fs::remove_dir_all(object_dir(&sandbox, "evaluator", &name))?;
     assert_eq!(
-        verify(&publisher, &inputs).err(),
+        verify(&sandbox, &publisher, &inputs)?.err(),
         Some(Error::ObjectMissing(StoreEntryV1::Object(object(
             PublishedObjectKindV1::EvaluatorBinary,
             name
@@ -205,12 +236,15 @@ fn a_symlinked_object_directory_is_unsafe() -> TestResult {
     let sandbox = Sandbox::new()?;
     let mut publisher = sandbox.publisher()?;
     let inputs = Inputs::new()?;
-    inputs.publish(&mut publisher)?;
+    publish(&sandbox, &mut publisher, &inputs)??;
     let directory = object_dir(&sandbox, "subject", &inputs.report.subject_artifact_digest);
     let real = sandbox.path("real");
     fs::rename(&directory, &real)?;
     symlink(&real, &directory)?;
-    assert_eq!(verify(&publisher, &inputs).err(), Some(Error::UnsafeEntry));
+    assert_eq!(
+        verify(&sandbox, &publisher, &inputs)?.err(),
+        Some(Error::UnsafeEntry)
+    );
     Ok(())
 }
 
@@ -219,41 +253,37 @@ fn an_oversized_stored_trust_policy_is_refused() -> TestResult {
     let sandbox = Sandbox::new()?;
     let mut publisher = sandbox.publisher()?;
     let inputs = Inputs::new()?;
-    inputs.publish(&mut publisher)?;
+    publish(&sandbox, &mut publisher, &inputs)??;
     let name = *blake3::hash(&inputs.chain[0]).as_bytes();
     fs::write(
         object_dir(&sandbox, "trust-policy", &name).join("policy.ctp1"),
         vec![0; 1024 * 1024 + 1],
     )?;
     assert_eq!(
-        verify(&publisher, &inputs).err(),
+        verify(&sandbox, &publisher, &inputs)?.err(),
         Some(Error::InputTooLarge)
     );
     Ok(())
 }
 
 #[test]
-fn a_signer_the_trust_does_not_admit_is_refused() -> TestResult {
+fn a_signer_the_trust_does_not_admit_is_refused_and_a_dropped_one_still_verifies() -> TestResult {
     let sandbox = Sandbox::new()?;
     let mut publisher = sandbox.publisher()?;
     let unknown = Inputs::build(LIMITATIONS, 6, |_| {})?;
     assert_eq!(
-        unknown.publish(&mut publisher).err(),
+        publish(&sandbox, &mut publisher, &unknown)?.err(),
         Some(Error::Attestation(ReportAttestationErrorV1::KeyAdmission(
             ConformanceKeyRefusalV1::UnknownRoot
         )))
     );
     let inputs = Inputs::new()?;
-    inputs.publish(&mut publisher)?;
+    publish(&sandbox, &mut publisher, &inputs)??;
+    // The publication policy admitted the signer; the newer one only dropped it.
     let newer = with_newer_policy(&inputs, |policy| {
         policy.report_signing_roots = vec![other_signer().verifying_key().to_bytes()];
     })?;
-    assert_eq!(
-        verify_with_trust(&publisher, &newer).err(),
-        Some(Error::Attestation(ReportAttestationErrorV1::KeyAdmission(
-            ConformanceKeyRefusalV1::UnknownRoot
-        )))
-    );
+    assert!(verify_with_trust(&sandbox, &publisher, &newer)?.is_ok());
     Ok(())
 }
 
@@ -262,25 +292,25 @@ fn a_stale_snapshot_and_an_unpinned_anchor_are_refused() -> TestResult {
     let sandbox = Sandbox::new()?;
     let mut publisher = sandbox.publisher()?;
     let inputs = Inputs::new()?;
-    inputs.publish(&mut publisher)?;
+    publish(&sandbox, &mut publisher, &inputs)??;
     let stale = pins(&inputs.chain[0], TRUSTED_UTC_SECOND + 1)?;
     assert_eq!(
         publisher
-            .verify_published_report_v1(&inputs.report.report_digest, stale)
+            .verify_published_report_v1(&inputs.report.report_digest, stale, sandbox.anchor()?)
             .err(),
-        Some(Error::Attestation(ReportAttestationErrorV1::KeyAdmission(
+        Some(Error::HistoryCheckpointSignerNotAdmitted(
             ConformanceKeyRefusalV1::SnapshotStale
-        )))
+        ))
     );
     let mut unpinned = inputs.pins;
     unpinned.anchor.policy_digest = [1; 32];
     assert_eq!(
         publisher
-            .verify_published_report_v1(&inputs.report.report_digest, unpinned)
+            .verify_published_report_v1(&inputs.report.report_digest, unpinned, sandbox.anchor()?)
             .err(),
-        Some(Error::Attestation(ReportAttestationErrorV1::KeyAdmission(
+        Some(Error::HistoryCheckpointSignerNotAdmitted(
             ConformanceKeyRefusalV1::RolledBack
-        )))
+        ))
     );
     Ok(())
 }
@@ -290,7 +320,7 @@ fn a_newer_policy_that_revokes_the_report_is_seen() -> TestResult {
     let sandbox = Sandbox::new()?;
     let mut publisher = sandbox.publisher()?;
     let inputs = Inputs::new()?;
-    inputs.publish(&mut publisher)?;
+    publish(&sandbox, &mut publisher, &inputs)??;
     let revoked = with_newer_policy(&inputs, |policy| {
         policy.revocation_set_root = revoke(&[(
             ConformanceRevocationKindV1::Report,
@@ -298,52 +328,58 @@ fn a_newer_policy_that_revokes_the_report_is_seen() -> TestResult {
         )]);
     })?;
     assert_eq!(
-        verify_with_trust(&publisher, &revoked).err(),
+        verify_with_trust(&sandbox, &publisher, &revoked)?.err(),
         Some(Error::Attestation(
             ReportAttestationErrorV1::ArtifactRevocation(
                 ConformanceArtifactRefusalV1::RevokedReport
             )
         ))
     );
-    assert!(verify(&publisher, &inputs).is_ok());
+    assert!(verify(&sandbox, &publisher, &inputs)?.is_ok());
     Ok(())
 }
 
 #[test]
-fn an_index_naming_another_report_or_signer_or_layers_is_a_mismatch() -> TestResult {
+fn an_index_that_is_not_the_bound_one_or_names_another_signer_is_refused() -> TestResult {
     let sandbox = Sandbox::new()?;
     let mut publisher = sandbox.publisher()?;
     let inputs = Inputs::new()?;
     let other = Inputs::build(LIMITATIONS, 7, |report| report.report_id = [2; 16])?;
-    inputs.publish(&mut publisher)?;
-    other.publish(&mut publisher)?;
+    publish(&sandbox, &mut publisher, &inputs)??;
+    publish(&sandbox, &mut publisher, &other)??;
     let digest = inputs.report.report_digest;
     let other_index = fs::read(index_path(&sandbox, &other.report.report_digest))?;
-    fs::write(index_path(&sandbox, &digest), other_index)?;
+    fs::write(index_path(&sandbox, &digest), &other_index)?;
+    let mismatch = Some(Error::CheckpointEntryMismatch(StoreEntryV1::ReportIndex(
+        digest,
+    )));
+    assert_eq!(verify(&sandbox, &publisher, &inputs)?.err(), mismatch);
+    fs::remove_file(index_path(&sandbox, &digest))?;
+    assert_eq!(verify(&sandbox, &publisher, &inputs)?.err(), mismatch);
+
+    // A checkpoint that binds another report's index under this digest is refused too.
+    fs::write(index_path(&sandbox, &digest), &other_index)?;
+    let other_record = ConformancePublicationIndexV1::from_canonical_cbor(&other_index)?;
+    commit_index(&sandbox, &inputs, &digest, other_record.record_digest)?;
     assert_eq!(
-        verify(&publisher, &inputs).err(),
+        verify(&sandbox, &publisher, &inputs)?.err(),
         Some(Error::IndexMismatch)
     );
 
-    let sandbox = Sandbox::new()?;
-    let mut publisher = sandbox.publisher()?;
-    inputs.publish(&mut publisher)?;
-    rewrite_index(&sandbox, &digest, |index| index.signer_key_id = [1; 32])?;
-    assert_eq!(
-        verify(&publisher, &inputs).err(),
-        Some(Error::IndexMismatch)
-    );
-
-    let sandbox = Sandbox::new()?;
-    let mut publisher = sandbox.publisher()?;
-    inputs.publish(&mut publisher)?;
-    rewrite_index(&sandbox, &digest, |index| {
-        index.claim_layers = vec![ClaimLayerV1::ReplayConformance];
-    })?;
-    assert_eq!(
-        verify(&publisher, &inputs).err(),
-        Some(Error::IndexMismatch)
-    );
+    let edits: [fn(&mut ConformancePublicationIndexV1); 2] = [
+        |index| index.signer_key_id = [1; 32],
+        |index| index.claim_layers = vec![ClaimLayerV1::ReplayConformance],
+    ];
+    for edit in edits {
+        let sandbox = Sandbox::new()?;
+        let mut publisher = sandbox.publisher()?;
+        publish(&sandbox, &mut publisher, &inputs)??;
+        rewrite_index(&sandbox, &inputs, edit)?;
+        assert_eq!(
+            verify(&sandbox, &publisher, &inputs)?.err(),
+            Some(Error::IndexMismatch)
+        );
+    }
     Ok(())
 }
 
@@ -353,7 +389,7 @@ fn an_unpublished_report_has_no_verification() -> TestResult {
     let publisher = sandbox.publisher()?;
     let inputs = Inputs::new()?;
     assert_eq!(
-        verify(&publisher, &inputs).err(),
+        verify(&sandbox, &publisher, &inputs)?.err(),
         Some(Error::ReportNotPublished(inputs.report.report_digest))
     );
     Ok(())
@@ -364,12 +400,12 @@ fn a_second_key_over_the_same_report_conflicts_at_the_index() -> TestResult {
     let sandbox = Sandbox::new()?;
     let mut publisher = sandbox.publisher()?;
     let inputs = Inputs::new()?;
-    inputs.publish(&mut publisher)?;
+    publish(&sandbox, &mut publisher, &inputs)??;
     let second_signer = Inputs::build(LIMITATIONS, 8, |_| {})?;
     assert_eq!(second_signer.report, inputs.report);
     let before = tree_snapshot(&sandbox.path("store"))?;
     assert_eq!(
-        second_signer.publish(&mut publisher).err(),
+        publish(&sandbox, &mut publisher, &second_signer)?.err(),
         Some(Error::DigestConflict(StoreEntryV1::ReportIndex(
             inputs.report.report_digest
         )))
@@ -379,15 +415,16 @@ fn a_second_key_over_the_same_report_conflicts_at_the_index() -> TestResult {
 }
 
 #[test]
-fn a_tampered_object_conflicts_on_republication() -> TestResult {
+fn a_tampered_shared_object_conflicts_on_the_next_publication() -> TestResult {
     let sandbox = Sandbox::new()?;
     let mut publisher = sandbox.publisher()?;
     let inputs = Inputs::new()?;
-    inputs.publish(&mut publisher)?;
+    publish(&sandbox, &mut publisher, &inputs)??;
     let name = inputs.report.evaluator_binary_digest;
     flip_first_byte(&object_dir(&sandbox, "evaluator", &name).join("evaluator.bin"))?;
+    let other = Inputs::build(LIMITATIONS, 7, |report| report.report_id = [2; 16])?;
     assert_eq!(
-        inputs.publish(&mut publisher).err(),
+        publish(&sandbox, &mut publisher, &other)?.err(),
         Some(Error::DigestConflict(StoreEntryV1::Object(object(
             PublishedObjectKindV1::EvaluatorBinary,
             name
@@ -405,7 +442,7 @@ fn an_organizational_independence_claim_is_refused_and_writes_nothing() -> TestR
     })?;
     let before = tree_snapshot(&sandbox.path("store"))?;
     assert_eq!(
-        claimed.publish(&mut publisher).err(),
+        publish(&sandbox, &mut publisher, &claimed)?.err(),
         Some(Error::OrganizationalIndependenceClaimed)
     );
     assert_eq!(tree_snapshot(&sandbox.path("store"))?, before);
@@ -419,19 +456,19 @@ fn the_limitations_text_must_match_and_carry_the_label() -> TestResult {
     let mut other_text = Inputs::new()?;
     other_text.limitations.push(b'x');
     assert_eq!(
-        other_text.publish(&mut publisher).err(),
+        publish(&sandbox, &mut publisher, &other_text)?.err(),
         Some(Error::LimitationsMismatch)
     );
     let unlabelled = Inputs::build(b"These fixtures prove nothing.\n", 7, |_| {})?;
     assert_eq!(
-        unlabelled.publish(&mut publisher).err(),
+        publish(&sandbox, &mut publisher, &unlabelled)?.err(),
         Some(Error::LocalRelaxationLabelMissing(
             ClaimLayerV1::ArtifactIntegrity
         ))
     );
     let not_text = Inputs::build(&[0xff, 0xfe], 7, |_| {})?;
     assert_eq!(
-        not_text.publish(&mut publisher).err(),
+        publish(&sandbox, &mut publisher, &not_text)?.err(),
         Some(Error::LocalRelaxationLabelMissing(
             ClaimLayerV1::ArtifactIntegrity
         ))
@@ -444,7 +481,7 @@ fn an_index_cannot_hold_a_stronger_class_or_ceiling() -> TestResult {
     let sandbox = Sandbox::new()?;
     let mut publisher = sandbox.publisher()?;
     let inputs = Inputs::new()?;
-    inputs.publish(&mut publisher)?;
+    publish(&sandbox, &mut publisher, &inputs)??;
     let digest = inputs.report.report_digest;
     let path = index_path(&sandbox, &digest);
     let canonical = fs::read(&path)?;
@@ -458,7 +495,7 @@ fn an_index_cannot_hold_a_stronger_class_or_ceiling() -> TestResult {
         );
         fs::write(&path, &patched)?;
         assert_eq!(
-            verify(&publisher, &inputs).err(),
+            verify(&sandbox, &publisher, &inputs)?.err(),
             Some(Error::IndexInvalid(
                 ConformanceGovernanceErrorV1::FieldOutOfBounds
             ))
@@ -472,8 +509,8 @@ fn the_index_codec_is_canonical_and_bounded() -> TestResult {
     let sandbox = Sandbox::new()?;
     let mut publisher = sandbox.publisher()?;
     let inputs = Inputs::new()?;
-    inputs.publish(&mut publisher)?;
-    let index = verify(&publisher, &inputs)?.index;
+    publish(&sandbox, &mut publisher, &inputs)??;
+    let index = verify(&sandbox, &publisher, &inputs)??.index;
     let canonical = index.to_canonical_cbor()?;
     assert_eq!(
         ConformancePublicationIndexV1::from_canonical_cbor(&canonical)?,
@@ -496,38 +533,6 @@ fn the_index_codec_is_canonical_and_bounded() -> TestResult {
         index.to_canonical_cbor().err()
     };
     let out_of_bounds = Some(ConformanceGovernanceErrorV1::FieldOutOfBounds);
-    assert_eq!(
-        edited(|index| index.trust_policy_objects.clear()),
-        out_of_bounds
-    );
-    assert_eq!(
-        edited(|index| {
-            index.trust_policy_objects = vec![[1; 32]; MAX_PUBLISHED_TRUST_POLICIES_V1 + 1];
-        }),
-        out_of_bounds
-    );
-    assert_eq!(
-        edited(|index| {
-            index.trust_policy_objects = vec![[1; 32]; MAX_PUBLISHED_TRUST_POLICIES_V1];
-        }),
-        None
-    );
-    assert_eq!(
-        edited(|index| index.trust_snapshot_objects.clear()),
-        out_of_bounds
-    );
-    // No more snapshots than policies.
-    assert_eq!(
-        edited(|index| index.trust_snapshot_objects = vec![[1; 32]; 2]),
-        out_of_bounds
-    );
-    assert_eq!(
-        edited(|index| {
-            index.trust_policy_objects = vec![[1; 32]; 2];
-            index.trust_snapshot_objects = vec![[1; 32]; 2];
-        }),
-        None
-    );
     assert_eq!(edited(|index| index.claim_layers.clear()), out_of_bounds);
     assert_eq!(index.validate(), Ok(()));
     let mut invalid = index.clone();
@@ -563,7 +568,7 @@ fn inputs_beyond_their_bound_are_refused() -> TestResult {
     let mut inputs = Inputs::new()?;
     inputs.envelope = vec![0; MAX_REPORT_ATTESTATION_BYTES_V1 + 1];
     assert_eq!(
-        inputs.publish(&mut publisher).err(),
+        publish(&sandbox, &mut publisher, &inputs)?.err(),
         Some(Error::InputTooLarge)
     );
     Ok(())
@@ -576,7 +581,7 @@ fn a_trust_bundle_the_operator_did_not_sign_is_refused() -> TestResult {
     let mut inputs = Inputs::new()?;
     inputs.pins.operator_public_key = other_signer().verifying_key().to_bytes();
     assert!(matches!(
-        inputs.publish(&mut publisher).err(),
+        publish(&sandbox, &mut publisher, &inputs)?.err(),
         Some(Error::TrustBundle(_))
     ));
     Ok(())
@@ -589,7 +594,7 @@ fn a_store_directory_that_is_gone_refuses_the_publication() -> TestResult {
     fs::remove_dir_all(sandbox.path("store").join("objects").join("limitations"))?;
     let inputs = Inputs::new()?;
     assert_eq!(
-        inputs.publish(&mut publisher).err(),
+        publish(&sandbox, &mut publisher, &inputs)?.err(),
         Some(Error::Writer(AtomicPublicationErrorV1::UntrustedDirectory))
     );
     Ok(())
@@ -600,11 +605,13 @@ fn a_store_is_initialized_once_and_opened_only_if_marked() -> TestResult {
     let sandbox = Sandbox::new()?;
     let store = sandbox.store()?;
     assert_eq!(
-        FilesystemPublicationStoreV1::init_v1(&sandbox.path("store")).err(),
-        Some(Error::Writer(AtomicPublicationErrorV1::DestinationExists))
+        init_store(&sandbox.path("store"), &Inputs::new()?)
+            .err()
+            .map(|error| error.to_string()),
+        Some(Error::Writer(AtomicPublicationErrorV1::DestinationExists).to_string())
     );
     assert!(FilesystemPublicationStoreV1::open_v1(&sandbox.path("store")).is_ok());
-    assert_eq!(store.report_digests()?, Vec::<[u8; 32]>::new());
+    assert_eq!(store.checkpoint_sequences()?, [1]);
 
     let empty = sandbox.path("empty");
     fs::DirBuilder::new().mode(0o700).create(&empty)?;
@@ -630,7 +637,7 @@ fn a_read_beyond_its_bound_is_refused() -> TestResult {
     let sandbox = Sandbox::new()?;
     let mut publisher = sandbox.publisher()?;
     let inputs = Inputs::new()?;
-    inputs.publish(&mut publisher)?;
+    publish(&sandbox, &mut publisher, &inputs)??;
     let store = FilesystemPublicationStoreV1::open_v1(&sandbox.path("store"))?;
     let subject = StoreEntryV1::Object(object(
         PublishedObjectKindV1::SubjectArtifact,
@@ -638,7 +645,7 @@ fn a_read_beyond_its_bound_is_refused() -> TestResult {
     ));
     assert_eq!(store.read(&subject, 1).err(), Some(Error::InputTooLarge));
     assert_eq!(store.read(&subject, 16)?, Some(inputs.subject.clone()));
-    assert_eq!(store.report_digests()?, [inputs.report.report_digest]);
+    assert_eq!(store.checkpoint_sequences()?, [1, 2]);
     Ok(())
 }
 
@@ -647,9 +654,12 @@ fn a_chain_of_two_policies_is_stored_and_verified() -> TestResult {
     let sandbox = Sandbox::new()?;
     let mut publisher = sandbox.publisher()?;
     let inputs = with_newer_policy(&Inputs::new()?, |_| {})?;
-    inputs.publish(&mut publisher)?;
-    let verified = verify(&publisher, &inputs)?;
-    assert_eq!(verified.index.trust_policy_objects.len(), 2);
+    publish(&sandbox, &mut publisher, &inputs)??;
+    let verified = verify(&sandbox, &publisher, &inputs)??;
+    assert_eq!(
+        verified.index.trust_policy_object,
+        *blake3::hash(&inputs.chain[1]).as_bytes()
+    );
     Ok(())
 }
 
@@ -682,14 +692,11 @@ fn every_bound_snapshot_is_stored_and_read_back() -> TestResult {
     for name in &names {
         let sandbox = Sandbox::new()?;
         let mut publisher = sandbox.publisher()?;
-        inputs.publish(&mut publisher)?;
-        assert_eq!(
-            verify(&publisher, &inputs)?.index.trust_snapshot_objects,
-            names
-        );
+        publish(&sandbox, &mut publisher, &inputs)??;
+        assert!(verify(&sandbox, &publisher, &inputs)?.is_ok());
         fs::remove_dir_all(object_dir(&sandbox, "trust-snapshot", name))?;
         assert_eq!(
-            verify(&publisher, &inputs).err(),
+            verify(&sandbox, &publisher, &inputs)?.err(),
             Some(Error::ObjectMissing(StoreEntryV1::Object(object(
                 PublishedObjectKindV1::TrustSnapshot,
                 *name
@@ -710,9 +717,12 @@ fn a_report_the_current_snapshot_revokes_is_refused() -> TestResult {
     let refusal = Some(Error::Attestation(
         ReportAttestationErrorV1::ArtifactRevocation(ConformanceArtifactRefusalV1::RevokedReport),
     ));
-    assert_eq!(revoked.publish(&mut publisher).err(), refusal);
-    inputs.publish(&mut publisher)?;
-    assert_eq!(verify_with_trust(&publisher, &revoked).err(), refusal);
+    assert_eq!(publish(&sandbox, &mut publisher, &revoked)?.err(), refusal);
+    publish(&sandbox, &mut publisher, &inputs)??;
+    assert_eq!(
+        verify_with_trust(&sandbox, &publisher, &revoked)?.err(),
+        refusal
+    );
     Ok(())
 }
 
@@ -722,17 +732,17 @@ fn an_index_naming_another_attestation_is_a_mismatch() -> TestResult {
     let mut publisher = sandbox.publisher()?;
     let inputs = Inputs::new()?;
     let other = Inputs::build(LIMITATIONS, 7, |report| report.report_id = [2; 16])?;
-    inputs.publish(&mut publisher)?;
-    other.publish(&mut publisher)?;
+    publish(&sandbox, &mut publisher, &inputs)??;
+    publish(&sandbox, &mut publisher, &other)??;
     let other_index = ConformancePublicationIndexV1::from_canonical_cbor(&fs::read(index_path(
         &sandbox,
         &other.report.report_digest,
     ))?)?;
-    rewrite_index(&sandbox, &inputs.report.report_digest, |index| {
+    rewrite_index(&sandbox, &inputs, |index| {
         index.attestation_object = other_index.attestation_object;
     })?;
     assert_eq!(
-        verify(&publisher, &inputs).err(),
+        verify(&sandbox, &publisher, &inputs)?.err(),
         Some(Error::IndexMismatch)
     );
     Ok(())
@@ -748,8 +758,8 @@ fn a_wrapped_label_counts_and_a_negated_one_does_not() -> TestResult {
         7,
         |_| {},
     )?;
-    wrapped.publish(&mut publisher)?;
-    assert!(verify(&publisher, &wrapped).is_ok());
+    publish(&sandbox, &mut publisher, &wrapped)??;
+    assert!(verify(&sandbox, &publisher, &wrapped)?.is_ok());
 
     let negation = Inputs::build(
         b"Not For the artifact-integrity layer: results are Local-relaxation engineering \
@@ -758,7 +768,7 @@ fn a_wrapped_label_counts_and_a_negated_one_does_not() -> TestResult {
         |_| {},
     )?;
     assert_eq!(
-        negation.publish(&mut publisher).err(),
+        publish(&sandbox, &mut publisher, &negation)?.err(),
         Some(Error::LocalRelaxationLabelMissing(
             ClaimLayerV1::ArtifactIntegrity
         ))
@@ -771,14 +781,14 @@ fn a_profile_object_that_does_not_decode_is_a_digest_mismatch() -> TestResult {
     let sandbox = Sandbox::new()?;
     let mut publisher = sandbox.publisher()?;
     let inputs = Inputs::new()?;
-    inputs.publish(&mut publisher)?;
+    publish(&sandbox, &mut publisher, &inputs)??;
     let name = inputs.report.profile_digest;
     fs::write(
         object_dir(&sandbox, "profile", &name).join("profile.cpf1"),
         b"not a profile",
     )?;
     assert_eq!(
-        verify(&publisher, &inputs).err(),
+        verify(&sandbox, &publisher, &inputs)?.err(),
         Some(Error::ObjectDigestMismatch(StoreEntryV1::Object(object(
             PublishedObjectKindV1::Profile,
             name
@@ -792,7 +802,7 @@ fn a_stored_file_must_be_a_regular_file_that_is_not_a_link() -> TestResult {
     let sandbox = Sandbox::new()?;
     let mut publisher = sandbox.publisher()?;
     let inputs = Inputs::new()?;
-    inputs.publish(&mut publisher)?;
+    publish(&sandbox, &mut publisher, &inputs)??;
     let file = object_dir(
         &sandbox,
         "evaluator",
@@ -802,13 +812,19 @@ fn a_stored_file_must_be_a_regular_file_that_is_not_a_link() -> TestResult {
     let kept = sandbox.path("kept");
     fs::rename(&file, &kept)?;
     symlink(&kept, &file)?;
-    assert_eq!(verify(&publisher, &inputs).err(), Some(Error::StoreRead));
+    assert_eq!(
+        verify(&sandbox, &publisher, &inputs)?.err(),
+        Some(Error::StoreRead)
+    );
     fs::remove_file(&file)?;
     assert!(std::process::Command::new("mkfifo")
         .arg(&file)
         .status()?
         .success());
-    assert_eq!(verify(&publisher, &inputs).err(), Some(Error::UnsafeEntry));
+    assert_eq!(
+        verify(&sandbox, &publisher, &inputs)?.err(),
+        Some(Error::UnsafeEntry)
+    );
     Ok(())
 }
 
@@ -818,12 +834,14 @@ fn every_port_failure_while_publishing_and_verifying_is_refused() -> TestResult 
     let digest = inputs.report.report_digest;
     sweep(
         |_, _| Ok(()),
-        |publisher| {
-            inputs.publish(publisher)?;
-            inputs.publish(publisher)?;
-            publisher.verify_published_report_v1(&digest, inputs.pins)?;
+        |sandbox, publisher| {
+            let pin = || sandbox.anchor().map_err(|_| Error::NotAStore);
+            inputs.publish(publisher, pin()?)?;
+            inputs.publish(publisher, pin()?)?;
+            publisher.verify_published_report_v1(&digest, inputs.pins, pin()?)?;
+            let anchor = pin()?;
             inputs.with_bundle(|trust| {
-                publisher.verify_published_report_with_trust_v1(&digest, trust)
+                publisher.verify_published_report_with_trust_v1(&digest, trust, anchor)
             })?;
             Ok(())
         },
@@ -835,10 +853,10 @@ fn a_verification_with_pins_the_operator_did_not_sign_is_refused() -> TestResult
     let sandbox = Sandbox::new()?;
     let mut publisher = sandbox.publisher()?;
     let mut inputs = Inputs::new()?;
-    inputs.publish(&mut publisher)?;
+    publish(&sandbox, &mut publisher, &inputs)??;
     inputs.pins.operator_public_key = other_signer().verifying_key().to_bytes();
     assert!(matches!(
-        verify(&publisher, &inputs).err(),
+        verify(&sandbox, &publisher, &inputs)?.err(),
         Some(Error::TrustBundle(_))
     ));
     Ok(())
@@ -848,11 +866,10 @@ fn a_verification_with_pins_the_operator_did_not_sign_is_refused() -> TestResult
 fn a_stored_report_without_its_label_does_not_verify() -> TestResult {
     let sandbox = Sandbox::new()?;
     let publisher = sandbox.publisher()?;
-    let mut store = FilesystemPublicationStoreV1::open_v1(&sandbox.path("store"))?;
     let unlabelled = Inputs::build(b"These fixtures prove nothing.\n", 7, |_| {})?;
-    forge_publish(&mut store, &unlabelled)?;
+    forge_publish(&sandbox, &unlabelled)?;
     assert_eq!(
-        verify(&publisher, &unlabelled).err(),
+        verify(&sandbox, &publisher, &unlabelled)?.err(),
         Some(Error::LocalRelaxationLabelMissing(
             ClaimLayerV1::ArtifactIntegrity
         ))
@@ -869,13 +886,12 @@ fn a_store_whose_directory_is_gone_refuses_every_operation() -> TestResult {
     let entry = StoreEntryV1::Object(object(PublishedObjectKindV1::Limitations, [1; 32]));
     let history = StoreEntryV1::History {
         profile_digest: [2; 32],
-        position: 1,
+        record_digest: [3; 32],
     };
     assert_eq!(store.read(&entry, 8).err(), not_a_store);
     assert_eq!(store.create(&history, b"x").err(), not_a_store);
     assert_eq!(store.remove(&entry).err(), not_a_store);
-    assert_eq!(store.report_digests().err(), not_a_store);
-    assert_eq!(store.latest_history_position(&[2; 32]).err(), not_a_store);
+    assert_eq!(store.checkpoint_sequences().err(), not_a_store);
     Ok(())
 }
 
@@ -926,30 +942,6 @@ fn every_record_kind_has_its_own_directory() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn only_canonical_history_positions_in_range_count_as_the_latest() -> TestResult {
-    let sandbox = Sandbox::new()?;
-    let mut store = sandbox.store()?;
-    let profile = [4; 32];
-    assert_eq!(store.latest_history_position(&profile)?, None);
-    store.create(
-        &StoreEntryV1::History {
-            profile_digest: profile,
-            position: 1,
-        },
-        b"history",
-    )?;
-    assert_eq!(store.latest_history_position(&profile)?, Some(1));
-    let directory = sandbox.path("store/history").join(hex(&profile));
-    for name in ["0", "02", "4097", "x", "65536"] {
-        fs::create_dir(directory.join(name))?;
-        assert_eq!(store.latest_history_position(&profile)?, Some(1), "{name}");
-    }
-    fs::create_dir(directory.join("4096"))?;
-    assert_eq!(store.latest_history_position(&profile)?, Some(4096));
-    Ok(())
-}
-
 /// The canonical bytes of a record with item `position` replaced by `value`.
 fn with_item(bytes: &[u8], position: usize, value: Value) -> TestResult<Vec<u8>> {
     let Value::Array(mut items) = ciborium::from_reader::<Value, _>(bytes)? else {
@@ -966,8 +958,8 @@ fn an_index_field_of_the_wrong_type_is_refused() -> TestResult {
     let sandbox = Sandbox::new()?;
     let mut publisher = sandbox.publisher()?;
     let inputs = Inputs::new()?;
-    inputs.publish(&mut publisher)?;
-    let index = verify(&publisher, &inputs)?.index;
+    publish(&sandbox, &mut publisher, &inputs)??;
+    let index = verify(&sandbox, &publisher, &inputs)??.index;
     assert_eq!(index.validate(), Ok(()));
     let canonical = index.to_canonical_cbor()?;
     for position in 2..=15 {
@@ -978,17 +970,15 @@ fn an_index_field_of_the_wrong_type_is_refused() -> TestResult {
             "field {position}"
         );
     }
-    for position in [10, 13] {
-        let altered = with_item(
-            &canonical,
-            position,
-            Value::Array(vec![Value::Text("x".to_owned())]),
-        )?;
-        assert_eq!(
-            ConformancePublicationIndexV1::from_canonical_cbor(&altered).err(),
-            Some(ConformanceGovernanceErrorV1::InvalidEncoding)
-        );
-    }
+    let altered = with_item(
+        &canonical,
+        13,
+        Value::Array(vec![Value::Text("x".to_owned())]),
+    )?;
+    assert_eq!(
+        ConformancePublicationIndexV1::from_canonical_cbor(&altered).err(),
+        Some(ConformanceGovernanceErrorV1::InvalidEncoding)
+    );
     Ok(())
 }
 
@@ -999,29 +989,26 @@ fn every_publication_input_has_its_own_size_gate() -> TestResult {
         let mut publisher = sandbox.publisher()?;
         let mut inputs = Inputs::new()?;
         edit(&mut inputs);
-        Ok(inputs.publish(&mut publisher).err())
+        Ok(publish(&sandbox, &mut publisher, &inputs)?.err())
     };
     let too_large = Some(Error::InputTooLarge);
-    assert_eq!(
-        refused(&|inputs| {
-            inputs.chain = vec![inputs.chain[0].clone(); MAX_PUBLISHED_TRUST_POLICIES_V1 + 1];
-        })?,
-        too_large
-    );
     assert_eq!(
         refused(&|inputs| {
             inputs.chain[0] = vec![0; MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1 + 1];
         })?,
         too_large
     );
-    let full_chain = refused(&|inputs| {
-        inputs.chain = vec![inputs.chain[0].clone(); MAX_PUBLISHED_TRUST_POLICIES_V1];
-    })?;
     assert_eq!(
-        full_chain,
-        Some(Error::Attestation(ReportAttestationErrorV1::KeyAdmission(
-            ConformanceKeyRefusalV1::RolledBack
-        )))
+        refused(&|inputs| {
+            inputs.build_provenance = vec![0; MAX_BUILD_PROVENANCE_BYTES_V1 + 1];
+        })?,
+        too_large
+    );
+    assert_eq!(
+        refused(&|inputs| {
+            inputs.build_provenance = vec![0; MAX_BUILD_PROVENANCE_BYTES_V1];
+        })?,
+        Some(Error::BuildProvenanceMismatch)
     );
     let policy_at_bound = vec![0_u8; MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1];
     assert_eq!(
@@ -1074,9 +1061,11 @@ fn an_index_digest_field_of_the_wrong_length_is_refused() -> TestResult {
     let sandbox = Sandbox::new()?;
     let mut publisher = sandbox.publisher()?;
     let inputs = Inputs::new()?;
-    inputs.publish(&mut publisher)?;
-    let canonical = verify(&publisher, &inputs)?.index.to_canonical_cbor()?;
-    for position in [2, 3, 4, 5, 6, 7, 8, 9, 12, 16] {
+    publish(&sandbox, &mut publisher, &inputs)??;
+    let canonical = verify(&sandbox, &publisher, &inputs)??
+        .index
+        .to_canonical_cbor()?;
+    for position in [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16] {
         for length in [31, 33] {
             let altered = with_item(&canonical, position, Value::Bytes(vec![1; length]))?;
             assert_eq!(
@@ -1085,18 +1074,6 @@ fn an_index_digest_field_of_the_wrong_length_is_refused() -> TestResult {
                 "field {position}, {length} bytes"
             );
         }
-    }
-    for (position, length) in [(10, 31), (10, 33), (11, 31), (11, 33)] {
-        let altered = with_item(
-            &canonical,
-            position,
-            Value::Array(vec![Value::Bytes(vec![1; length])]),
-        )?;
-        assert_eq!(
-            ConformancePublicationIndexV1::from_canonical_cbor(&altered).err(),
-            Some(ConformanceGovernanceErrorV1::InvalidEncoding),
-            "list element {position}, {length} bytes"
-        );
     }
     Ok(())
 }
@@ -1113,6 +1090,7 @@ const fn expected_names(kind: PublishedObjectKindV1) -> (&'static str, &'static 
         PublishedObjectKindV1::Limitations => ("limitations", "limitations.md"),
         PublishedObjectKindV1::TrustPolicy => ("trust-policy", "policy.ctp1"),
         PublishedObjectKindV1::TrustSnapshot => ("trust-snapshot", "snapshot.tps1"),
+        PublishedObjectKindV1::BuildProvenance => ("build-provenance", "provenance.json"),
     }
 }
 
@@ -1128,6 +1106,7 @@ const fn position(kind: PublishedObjectKindV1) -> usize {
         PublishedObjectKindV1::Limitations => 6,
         PublishedObjectKindV1::TrustPolicy => 7,
         PublishedObjectKindV1::TrustSnapshot => 8,
+        PublishedObjectKindV1::BuildProvenance => 9,
     }
 }
 
@@ -1160,7 +1139,7 @@ fn an_object_beyond_the_published_bound_is_refused_before_anything_is_hashed() -
     let mut inputs = Inputs::new()?;
     inputs.subject = vec![0; MAX_PUBLISHED_OBJECT_BYTES_V1 + 1];
     assert_eq!(
-        inputs.publish(&mut publisher).err(),
+        publish(&sandbox, &mut publisher, &inputs)?.err(),
         Some(Error::InputTooLarge)
     );
     Ok(())

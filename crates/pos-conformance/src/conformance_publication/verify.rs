@@ -1,103 +1,122 @@
 //! Verification of a report from the bytes of a store alone.
+//!
+//! A report is judged by the trust at its publication and the revocations of now: its signers
+//! must be roots of the CTP1 policy its index names, and neither their keys nor its digests may
+//! be revoked by the current policy or TPS1 snapshot.
 
+use super::checkpoint::ReadTrust;
 use super::evaluator_release::verify_release_for_report;
+use super::provenance::check_build_provenance;
+use super::references::report_key;
 use super::{
-    admission, check_labels, claim_layers, decode_added, ConformancePublicationErrorV1,
-    ConformancePublicationIndexV1, ConformancePublicationStorePortV1, ConformancePublisherV1,
+    check_labels, claim_layers, decode_added, ConformanceHistoryAnchorV1,
+    ConformancePublicationErrorV1, ConformancePublicationStorePortV1, ConformancePublisherV1,
     ConformanceTrustBundleV1, ConformanceTrustPinsV1, PublishedObjectKindV1, PublishedObjectV1,
-    VerifiedPublishedReportV1, MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
-    MAX_PUBLISHED_OBJECT_BYTES_V1,
+    VerifiedPublishedReportV1, MAX_BUILD_PROVENANCE_BYTES_V1,
+    MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1, MAX_PUBLISHED_OBJECT_BYTES_V1,
 };
 use crate::{
-    verify_report_attestation_v1, ConformanceHistoryRecordKindV1 as Kind, ConformanceReportV1,
-    ConformanceTrustAdmissionV1, ConformanceWithdrawalV1, ConformanceWithdrawnReportV1,
-    ProfileLifecycleV1, ReportAttestationArtifactsV1, MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1,
-    MAX_REPORT_ATTESTATION_BYTES_V1, MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
+    verify_report_attestation_v1, ConformanceArtifactKindV1, ConformanceArtifactRefusalV1,
+    ConformanceHistoryRecordKindV1 as Kind, ConformanceKeyRefusalV1, ConformanceReportV1,
+    ConformanceTrustAdmissionPortV1, ConformanceTrustAdmissionV1, ConformanceTrustRoleV1,
+    ConformanceWithdrawalV1, ConformanceWithdrawnReportV1, ProfileLifecycleV1,
+    ReportAttestationArtifactsV1, MAX_REPORT_ATTESTATION_BYTES_V1,
 };
+use ed25519_dalek::VerifyingKey;
+
+/// The trust of a publication: the roots of the policy its index names, under the standing and
+/// revocations of the current chain.
+struct PublicationTrust<'a, 'n> {
+    admission: &'a ConformanceTrustAdmissionV1<'n>,
+    policy_digest: [u8; 32],
+}
+
+impl ConformanceTrustAdmissionPortV1 for PublicationTrust<'_, '_> {
+    fn admit_key(
+        &self,
+        role: ConformanceTrustRoleV1,
+        key_id: &[u8; 32],
+    ) -> Result<VerifyingKey, ConformanceKeyRefusalV1> {
+        self.admission
+            .admit_key_at(&self.policy_digest, role, key_id)
+    }
+
+    fn check_artifact_revocation(
+        &self,
+        report_digest: &[u8; 32],
+        evaluator_binary_digest: &[u8; 32],
+    ) -> Result<(), ConformanceArtifactRefusalV1> {
+        self.admission
+            .check_artifact_revocation(report_digest, evaluator_binary_digest)
+    }
+}
 
 impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
-    /// Verify a published report with the trust the store holds for it and the caller's pins.
+    /// Verify a published report with the trust the store holds for its newest checkpoint and
+    /// the caller's pins.
     ///
-    /// Every named object is read back and checked against its name, the G1 attestation order
-    /// runs, the index entry and the label rules are checked again, and the latest history of
-    /// the profile is replayed.
+    /// The checkpoint is resolved in reader mode, every named object is read back and checked
+    /// against its name, the G1 attestation order runs, the index entry, the build provenance
+    /// and the label rules are checked again, and the history the manifest holds for the
+    /// profile is replayed.
     ///
     /// # Errors
-    /// Returns the first refusal: an unpublished report, a report whose removal has started
-    /// (`ReportRemoved`), a missing, removed, unsafe or altered
-    /// object, a trust or attestation failure, an index mismatch, a label violation, or a
-    /// history that does not replay or replays to Stable.
+    /// Returns the first refusal: the current checkpoint, a removed report (`ReportRemoved`),
+    /// an unpublished one, a missing, unsafe or altered entry, a trust or attestation failure,
+    /// an index mismatch, a label violation, or a history that does not replay or replays to
+    /// Stable.
     pub fn verify_published_report_v1(
         &self,
         report_digest: &[u8; 32],
         pins: ConformanceTrustPinsV1,
+        anchor: ConformanceHistoryAnchorV1,
     ) -> Result<VerifiedPublishedReportV1, ConformancePublicationErrorV1> {
-        let index = self.live_index(report_digest)?;
-        let policies = self.read_objects(
-            PublishedObjectKindV1::TrustPolicy,
-            &index.trust_policy_objects,
-            MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1,
-        )?;
-        let snapshots = self.read_objects(
-            PublishedObjectKindV1::TrustSnapshot,
-            &index.trust_snapshot_objects,
-            MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
-        )?;
-        let chain: Vec<&[u8]> = policies.iter().map(Vec::as_slice).collect();
-        let snapshots: Vec<&[u8]> = snapshots.iter().map(Vec::as_slice).collect();
-        self.verify_indexed(
-            &index,
-            &ConformanceTrustBundleV1 {
-                policy_chain: &chain,
-                trust_policy_snapshots: &snapshots,
-                revocation_nodes: &[],
-                pins,
-            },
-        )
+        self.read_current(anchor, ReadTrust::Stored(pins), |top, admission| {
+            self.verify_listed(report_digest, top.checkpoint().manifest_root, admission)
+        })
     }
 
     /// Verify a published report with a caller-supplied trust bundle, such as a newer CTP1
     /// chain that revokes a key or the report after it was published.
     ///
     /// # Errors
-    /// Returns the same refusals as [`Self::verify_published_report_v1`].
+    /// Returns the same refusals as [`Self::verify_published_report_v1`], and
+    /// `HistoryRolledBack` when the chain does not reach the policy of the checkpoint.
     pub fn verify_published_report_with_trust_v1(
         &self,
         report_digest: &[u8; 32],
         trust: &ConformanceTrustBundleV1<'_>,
+        anchor: ConformanceHistoryAnchorV1,
     ) -> Result<VerifiedPublishedReportV1, ConformancePublicationErrorV1> {
-        let index = self.live_index(report_digest)?;
-        self.verify_indexed(&index, trust)
+        self.read_current(anchor, ReadTrust::Supplied(trust), |top, admission| {
+            self.verify_listed(report_digest, top.checkpoint().manifest_root, admission)
+        })
     }
 
-    /// The bytes of each named object of one kind, in the order of `names`.
-    fn read_objects(
-        &self,
-        kind: PublishedObjectKindV1,
-        names: &[[u8; 32]],
-        max_bytes: usize,
-    ) -> Result<Vec<Vec<u8>>, ConformancePublicationErrorV1> {
-        names
-            .iter()
-            .map(|name| self.read_object(PublishedObjectV1 { kind, name: *name }, max_bytes))
-            .collect()
-    }
-
-    /// The index of a report whose removal has not started.
-    fn live_index(
+    /// Verify the report the manifest with root `root` lists.
+    fn verify_listed(
         &self,
         report_digest: &[u8; 32],
-    ) -> Result<ConformancePublicationIndexV1, ConformancePublicationErrorV1> {
-        let index = self.require_index(report_digest)?;
-        self.ensure_report_not_removed(report_digest)?;
-        Ok(index)
-    }
-
-    fn verify_indexed(
-        &self,
-        index: &ConformancePublicationIndexV1,
-        trust: &ConformanceTrustBundleV1<'_>,
+        root: Option<[u8; 32]>,
+        admission: &ConformanceTrustAdmissionV1<'_>,
     ) -> Result<VerifiedPublishedReportV1, ConformancePublicationErrorV1> {
+        let kind = ConformanceArtifactKindV1::Report;
+        if self.tombstone(root, kind, *report_digest)?.is_some() {
+            return Err(ConformancePublicationErrorV1::ReportRemoved(*report_digest));
+        }
+        let record_digest = self
+            .manifest_value(root, &report_key(report_digest))?
+            .ok_or(ConformancePublicationErrorV1::ReportNotPublished(
+                *report_digest,
+            ))?;
+        let index = self.listed_index(*report_digest, record_digest)?;
+        let publication = admission
+            .policy_at(&index.trust_policy_object)
+            .ok_or(ConformancePublicationErrorV1::PublicationTrustNotOnChain)?;
+        let trust = PublicationTrust {
+            admission,
+            policy_digest: index.trust_policy_object,
+        };
         let object =
             |kind, name, max_bytes| self.read_object(PublishedObjectV1 { kind, name }, max_bytes);
         let envelope = object(
@@ -130,10 +149,9 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             index.limitations_object,
             MAX_PUBLISHED_OBJECT_BYTES_V1,
         )?;
-        let admission = admission(trust)?;
         let attestation = verify_report_attestation_v1(
             &envelope,
-            &admission,
+            &trust,
             ReportAttestationArtifactsV1 {
                 subject_artifact: &subject,
                 profile_cpf1: &profile,
@@ -143,52 +161,51 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         )
         .map_err(ConformancePublicationErrorV1::Attestation)?;
         let report = attestation.report();
-        if index.report_digest != report.report_digest
+        if [index.report_digest, report.report_digest] != [*report_digest; 2]
             || index.signer_key_id != *attestation.key_id()
             || index.claim_layers != claim_layers(report)
         {
             return Err(ConformancePublicationErrorV1::IndexMismatch);
         }
-        self.check_release_and_labels(index, &admission, &evaluator_binary, &limitations, report)?;
-        let (lifecycle, withdrawals) = self.history_state(report)?;
+        let release = object(
+            PublishedObjectKindV1::EvaluatorRelease,
+            index.evaluator_release_object,
+            MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
+        )?;
+        verify_release_for_report(
+            &release,
+            &trust,
+            &publication.minimum_evaluator_protocol_version,
+            &evaluator_binary,
+            report,
+        )?;
+        let provenance = object(
+            PublishedObjectKindV1::BuildProvenance,
+            index.build_provenance_object,
+            MAX_BUILD_PROVENANCE_BYTES_V1,
+        )?;
+        check_build_provenance(&provenance, report, &evaluator_binary)?;
+        check_labels(report, &limitations)?;
+        let (lifecycle, withdrawals) = self.history_state(root, report)?;
         Ok(VerifiedPublishedReportV1 {
             attestation,
-            index: index.clone(),
+            index,
             lifecycle,
             withdrawals,
         })
     }
 
-    /// Read the stored evaluator release and check it with the label rules.
-    fn check_release_and_labels(
-        &self,
-        index: &ConformancePublicationIndexV1,
-        admission: &ConformanceTrustAdmissionV1,
-        evaluator_binary: &[u8],
-        limitations: &[u8],
-        report: &ConformanceReportV1,
-    ) -> Result<(), ConformancePublicationErrorV1> {
-        let release = self.read_object(
-            PublishedObjectV1 {
-                kind: PublishedObjectKindV1::EvaluatorRelease,
-                name: index.evaluator_release_object,
-            },
-            MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
-        )?;
-        verify_release_for_report(&release, admission, evaluator_binary, report)?;
-        check_labels(report, limitations)
-    }
-
-    /// Replay the latest history of the report's profile: its lifecycle and the withdrawals
-    /// naming the report.
+    /// Replay the history the manifest holds for the report's profile: its lifecycle and the
+    /// withdrawals naming the report.
     fn history_state(
         &self,
+        root: Option<[u8; 32]>,
         report: &ConformanceReportV1,
     ) -> Result<
         (ProfileLifecycleV1, Vec<ConformanceWithdrawnReportV1>),
         ConformancePublicationErrorV1,
     > {
-        let Some(history) = self.latest_history(&report.profile_digest)? else {
+        let Some((_, history)) = self.listed_history(root, report.profile_digest)? else {
             return Ok((ProfileLifecycleV1::Draft, Vec::new()));
         };
         let records = self.stored_records(&history.entries)?;

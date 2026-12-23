@@ -1,4 +1,4 @@
-//! The filesystem adapter of the publication store.
+//! The filesystem adapter of the publication store, and the creation of a new store in it.
 //!
 //! Every entry is an immutable directory created atomically with its single file by the atomic
 //! tree writer. Reads refuse a symbolic link or non-directory at every directory component
@@ -8,26 +8,39 @@
 //! Creation needs a Linux target, where the atomic writer is available; elsewhere the writer
 //! refuses with `Unsupported`.
 
+use super::checkpoint::{admit_history_signer, trust_content};
 use super::{
-    ConformancePublicationErrorV1, ConformancePublicationStorePortV1, CreateOutcomeV1,
+    admission, ConformanceHistoryAnchorV1, ConformancePublicationErrorV1,
+    ConformancePublicationStorePortV1, ConformanceTrustBundleV1, CreateOutcomeV1,
     PublishedObjectKindV1, StoreEntryV1, StoreRecordKindV1,
     CONFORMANCE_PUBLICATION_STORE_MARKER_V1,
 };
 use crate::atomic_tree_publication::{
     publish_tree_v1, AtomicPublicationErrorV1, AtomicTreeParentV1, TreeFileV1,
 };
-use crate::{hex_digest, ConformanceHistoryRecordKindV1 as Kind};
+use crate::{
+    hex_digest, sign_history_checkpoint_v1, ConformanceGovernanceErrorV1,
+    ConformanceHistoryCheckpointErrorV1, ConformanceHistoryCheckpointRequestV1,
+    ConformanceHistoryPredecessorV1, ConformanceHistoryRecordKindV1 as Kind, HistorySignerV1,
+};
+use pos_core::KeyRegistrySigningPortV1;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 const MARKER_FILE: &str = "STORE";
 const CATEGORY_FILE: &str = "CATEGORY";
-const MAX_HISTORY_POSITION: u16 = 4096;
+const CHECKPOINTS: &str = "checkpoints";
+/// The atomic writer's staging name, which a crashed publication may leave behind.
+const STAGING_PREFIX: &str = ".pigloros-conformance-staging-";
+const PROJECT_STORE_ID: &str = "pigloros-conformance";
+/// Release tags separate their parts with these.
+const TAG_SEPARATORS: [&str; 2] = ["-p-", "-b-"];
 
 /// Every category directory of a store with the name its `CATEGORY` file holds, present from
 /// the start.
-const CATEGORIES: [(&str, &str); 24] = [
+const CATEGORIES: [(&str, &str); 28] = [
     ("objects/attestation", "attestation"),
     ("objects/subject", "subject"),
     ("objects/profile", "profile"),
@@ -37,6 +50,10 @@ const CATEGORIES: [(&str, &str); 24] = [
     ("objects/limitations", "limitations"),
     ("objects/trust-policy", "trust-policy"),
     ("objects/trust-snapshot", "trust-snapshot"),
+    ("objects/build-provenance", "build-provenance"),
+    (CHECKPOINTS, CHECKPOINTS),
+    ("manifest", "manifest"),
+    ("trust-revocation", "trust-revocation"),
     ("records/cwv1", "cwv1"),
     ("records/ccf1", "ccf1"),
     ("records/ccr1", "ccr1"),
@@ -54,6 +71,26 @@ const CATEGORIES: [(&str, &str); 24] = [
     ("removals/7", "7"),
 ];
 
+/// Whose store a new one is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConformanceStoreInstanceV1 {
+    /// The project's publication store.
+    Project,
+    /// An owner's store on the owner's host, which cannot take a project store id.
+    OwnerLocal,
+}
+
+/// What a new store is created from.
+#[derive(Clone, Copy, Debug)]
+pub struct ConformanceStoreInitV1<'a> {
+    pub instance: ConformanceStoreInstanceV1,
+    pub store_id: &'a str,
+    pub store_nonce: [u8; 32],
+    /// The trust the first checkpoint names, whose records are written with it.
+    pub trust: ConformanceTrustBundleV1<'a>,
+    pub valid_through: &'a str,
+}
+
 /// A publication store in a directory of the local filesystem.
 #[derive(Clone, Debug)]
 pub struct FilesystemPublicationStoreV1 {
@@ -61,32 +98,40 @@ pub struct FilesystemPublicationStoreV1 {
 }
 
 impl FilesystemPublicationStoreV1 {
-    /// Publish a new empty store at `root`, whose parent must be a directory owned by the
-    /// publishing user that others cannot write to.
+    /// Publish a new store at `root` with its first checkpoint, and return that checkpoint's
+    /// anchor. The parent of `root` must be a directory owned by the publishing user that others
+    /// cannot write to.
     ///
     /// # Errors
-    /// Returns the refusal of the atomic writer, including `DestinationExists`.
-    pub fn init_v1(root: &Path) -> Result<Self, ConformancePublicationErrorV1> {
-        let categories = CATEGORIES.map(|(category, name)| {
-            (
-                Path::new(category).join(CATEGORY_FILE),
-                format!("{name}\n").into_bytes(),
-            )
-        });
-        let mut files = vec![TreeFileV1 {
-            relative_path: Path::new(MARKER_FILE),
-            bytes: CONFORMANCE_PUBLICATION_STORE_MARKER_V1,
-        }];
-        files.extend(categories.iter().map(|(path, bytes)| TreeFileV1 {
-            relative_path: path,
-            bytes,
-        }));
-        AtomicTreeParentV1::open(root)
-            .and_then(|parent| publish_tree_v1(parent, &files))
-            .map_err(ConformancePublicationErrorV1::Writer)
-            .map(|()| Self {
-                root: root.to_path_buf(),
-            })
+    /// Returns `StoreIdReserved` for an owner-local store with a project store id, a refused
+    /// store id, trust bundle, history signer or validity window, or the refusal of the atomic
+    /// writer, including `DestinationExists`. Nothing is written unless everything is.
+    pub fn init_v1<R: KeyRegistrySigningPortV1>(
+        root: &Path,
+        input: &ConformanceStoreInitV1<'_>,
+        signer: &mut HistorySignerV1<'_, R>,
+    ) -> Result<ConformanceHistoryAnchorV1, ConformancePublicationErrorV1> {
+        check_store_id(input.instance, input.store_id)?;
+        let admission = admission(&input.trust)?;
+        let trusted_second = input.trust.pins.trusted_utc_second;
+        admit_history_signer(&admission, trusted_second, signer)?;
+        let request = ConformanceHistoryCheckpointRequestV1 {
+            predecessor: ConformanceHistoryPredecessorV1::Genesis {
+                store_id: input.store_id,
+                store_nonce: input.store_nonce,
+            },
+            manifest_root: None,
+            offline_valid_through: input.valid_through,
+        };
+        let genesis = sign_history_checkpoint_v1(request, &admission, trusted_second, signer)
+            .map_err(genesis_error)?;
+        let anchor = ConformanceHistoryAnchorV1::of(&genesis);
+        let mut entries = trust_content(&input.trust, &admission)?;
+        entries.push((
+            StoreEntryV1::Checkpoint(anchor.sequence),
+            genesis.envelope().to_vec(),
+        ));
+        publish_store(root, &entries).map(|()| anchor)
     }
 
     /// Open the store at `root`.
@@ -120,11 +165,16 @@ impl FilesystemPublicationStoreV1 {
             StoreEntryV1::ReportIndex(digest) => ("reports".to_owned(), hex_digest(digest)),
             StoreEntryV1::History {
                 profile_digest,
-                position,
+                record_digest,
             } => (
                 format!("history/{}", hex_digest(profile_digest)),
-                position.to_string(),
+                hex_digest(record_digest),
             ),
+            StoreEntryV1::Checkpoint(sequence) => (CHECKPOINTS.to_owned(), sequence.to_string()),
+            StoreEntryV1::ManifestNode(digest) => ("manifest".to_owned(), hex_digest(digest)),
+            StoreEntryV1::RevocationNode(digest) => {
+                ("trust-revocation".to_owned(), hex_digest(digest))
+            }
             StoreEntryV1::Removal {
                 artifact_kind,
                 artifact_digest,
@@ -146,6 +196,8 @@ impl FilesystemPublicationStoreV1 {
             StoreEntryV1::Record(..) => "record.cbor",
             StoreEntryV1::ReportIndex(_) => "index.cpi1",
             StoreEntryV1::History { .. } => "history.chs1",
+            StoreEntryV1::Checkpoint(_) => "checkpoint.json",
+            StoreEntryV1::ManifestNode(_) | StoreEntryV1::RevocationNode(_) => "node.csn1",
             StoreEntryV1::Removal { .. } => "removal.crm1",
         }
     }
@@ -198,26 +250,6 @@ impl FilesystemPublicationStoreV1 {
             Ok(Some(bytes))
         }
     }
-
-    /// The names inside a directory, or none when it does not exist.
-    fn list(&self, components: &[String]) -> Result<Vec<String>, ConformancePublicationErrorV1> {
-        let Some(path) = self.resolve(components, false)? else {
-            return Ok(Vec::new());
-        };
-        fs::read_dir(path)
-            .map_err(io_error)?
-            .map(entry_name)
-            .collect()
-    }
-}
-
-/// The file name of a directory entry.
-fn entry_name(
-    entry: std::io::Result<fs::DirEntry>,
-) -> Result<String, ConformancePublicationErrorV1> {
-    entry
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .map_err(io_error)
 }
 
 impl ConformancePublicationStorePortV1 for FilesystemPublicationStoreV1 {
@@ -238,10 +270,10 @@ impl ConformancePublicationStorePortV1 for FilesystemPublicationStoreV1 {
     ) -> Result<CreateOutcomeV1, ConformancePublicationErrorV1> {
         let mut components = Self::directory(entry);
         let mut file = PathBuf::from(Self::file_name(entry));
-        if let StoreEntryV1::History { position, .. } = entry {
+        if let StoreEntryV1::History { record_digest, .. } = entry {
             let profile = &components[..2];
             if self.resolve(profile, false)?.is_none() {
-                file = Path::new(&position.to_string()).join(file);
+                file = Path::new(&hex_digest(record_digest)).join(file);
                 components.truncate(2);
             }
         }
@@ -262,10 +294,22 @@ impl ConformancePublicationStorePortV1 for FilesystemPublicationStoreV1 {
     }
 
     fn remove(&mut self, entry: &StoreEntryV1) -> Result<(), ConformancePublicationErrorV1> {
-        if !matches!(
-            entry,
-            StoreEntryV1::Object(_) | StoreEntryV1::ReportIndex(_)
-        ) {
+        let removable = match entry {
+            StoreEntryV1::Object(object) => !matches!(
+                object.kind,
+                PublishedObjectKindV1::BuildProvenance
+                    | PublishedObjectKindV1::TrustPolicy
+                    | PublishedObjectKindV1::TrustSnapshot
+            ),
+            StoreEntryV1::ReportIndex(_) => true,
+            StoreEntryV1::Record(..)
+            | StoreEntryV1::History { .. }
+            | StoreEntryV1::Checkpoint(_)
+            | StoreEntryV1::ManifestNode(_)
+            | StoreEntryV1::RevocationNode(_)
+            | StoreEntryV1::Removal { .. } => false,
+        };
+        if !removable {
             return Err(ConformancePublicationErrorV1::RemovalForbidden);
         }
         let components = Self::directory(entry);
@@ -283,30 +327,127 @@ impl ConformancePublicationStorePortV1 for FilesystemPublicationStoreV1 {
         fs::remove_dir_all(&staging).map_err(io_error)
     }
 
-    fn report_digests(&self) -> Result<Vec<[u8; 32]>, ConformancePublicationErrorV1> {
-        let mut digests: Vec<[u8; 32]> = self
-            .list(&["reports".to_owned()])?
-            .iter()
-            .filter_map(|name| crate::decode_hex_digest(name))
-            .collect();
-        digests.sort_unstable();
-        Ok(digests)
+    fn checkpoint_sequences(&self) -> Result<Vec<u64>, ConformancePublicationErrorV1> {
+        let Some(directory) = self.resolve(&[CHECKPOINTS.to_owned()], false)? else {
+            return Ok(Vec::new());
+        };
+        let mut sequences = Vec::new();
+        for entry in fs::read_dir(directory).map_err(io_error)? {
+            let entry = entry.map_err(io_error)?;
+            let file_type = entry.file_type().map_err(io_error)?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            sequences.extend(checkpoint_name(&name, file_type)?);
+        }
+        sequences.sort_unstable();
+        Ok(sequences)
     }
+}
 
-    fn latest_history_position(
-        &self,
-        profile_digest: &[u8; 32],
-    ) -> Result<Option<u16>, ConformancePublicationErrorV1> {
-        Ok(self
-            .list(&["history".to_owned(), hex_digest(profile_digest)])?
-            .iter()
-            .filter_map(|name| {
-                name.parse::<u16>().ok().filter(|position| {
-                    (1..=MAX_HISTORY_POSITION).contains(position) && position.to_string() == *name
-                })
-            })
-            .max())
+/// The sequence an entry of `checkpoints/` holds, or `None` for the category file and a staging
+/// directory. Any other entry is refused rather than skipped.
+fn checkpoint_name(
+    name: &str,
+    file_type: fs::FileType,
+) -> Result<Option<u64>, ConformancePublicationErrorV1> {
+    if name == CATEGORY_FILE && file_type.is_file() {
+        return Ok(None);
     }
+    if file_type.is_dir() {
+        if is_staging_name(name) {
+            return Ok(None);
+        }
+        let sequence = name
+            .parse::<u64>()
+            .ok()
+            .filter(|sequence| *sequence > 0 && sequence.to_string() == name);
+        if sequence.is_some() {
+            return Ok(sequence);
+        }
+    }
+    Err(ConformancePublicationErrorV1::HistoryCheckpointInvalid)
+}
+
+fn is_staging_name(name: &str) -> bool {
+    name.strip_prefix(STAGING_PREFIX)
+        .is_some_and(|suffix| crate::decode_hex_digest(suffix).is_some())
+}
+
+fn check_store_id(
+    instance: ConformanceStoreInstanceV1,
+    store_id: &str,
+) -> Result<(), ConformancePublicationErrorV1> {
+    let project = store_id.strip_prefix(PROJECT_STORE_ID);
+    if instance == ConformanceStoreInstanceV1::OwnerLocal
+        && project.is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+    {
+        return Err(ConformancePublicationErrorV1::StoreIdReserved);
+    }
+    if TAG_SEPARATORS
+        .iter()
+        .any(|separator| store_id.contains(separator))
+    {
+        return Err(ConformancePublicationErrorV1::Governance(
+            ConformanceGovernanceErrorV1::FieldOutOfBounds,
+        ));
+    }
+    Ok(())
+}
+
+/// The refusal of a first checkpoint that was not signed.
+const fn genesis_error(
+    error: ConformanceHistoryCheckpointErrorV1,
+) -> ConformancePublicationErrorV1 {
+    match error {
+        ConformanceHistoryCheckpointErrorV1::Validity => {
+            ConformancePublicationErrorV1::HistoryCheckpointValidity
+        }
+        ConformanceHistoryCheckpointErrorV1::Signing(error) => {
+            ConformancePublicationErrorV1::HistoryCheckpointSigning(error)
+        }
+        _ => ConformancePublicationErrorV1::HistoryCheckpointInvalid,
+    }
+}
+
+/// Publish the whole tree of a new store: the marker, every category and `entries`.
+fn publish_store(
+    root: &Path,
+    entries: &[(StoreEntryV1, Vec<u8>)],
+) -> Result<(), ConformancePublicationErrorV1> {
+    let categories = CATEGORIES.map(|(category, name)| {
+        (
+            Path::new(category).join(CATEGORY_FILE),
+            format!("{name}\n").into_bytes(),
+        )
+    });
+    let placed: BTreeMap<PathBuf, &[u8]> = entries
+        .iter()
+        .map(|(entry, bytes)| {
+            let mut path: PathBuf = FilesystemPublicationStoreV1::directory(entry)
+                .into_iter()
+                .collect();
+            path.push(FilesystemPublicationStoreV1::file_name(entry));
+            (path, bytes.as_slice())
+        })
+        .chain(
+            categories
+                .iter()
+                .map(|(path, bytes)| (path.clone(), bytes.as_slice())),
+        )
+        .chain([(
+            PathBuf::from(MARKER_FILE),
+            CONFORMANCE_PUBLICATION_STORE_MARKER_V1,
+        )])
+        .collect();
+    let files: Vec<TreeFileV1<'_>> = placed
+        .iter()
+        .map(|(path, bytes)| TreeFileV1 {
+            relative_path: path,
+            bytes,
+        })
+        .collect();
+    AtomicTreeParentV1::open(root)
+        .and_then(|parent| publish_tree_v1(parent, &files))
+        .map_err(ConformancePublicationErrorV1::Writer)
 }
 
 /// The object directory and file name of a kind.

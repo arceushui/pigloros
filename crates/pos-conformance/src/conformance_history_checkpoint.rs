@@ -90,6 +90,21 @@ impl ConformanceHistoryCheckpointV1 {
     }
 }
 
+impl ConformanceHistoryCheckpointV1 {
+    /// The envelope and record that `envelope` carries, before any signature is checked.
+    pub(crate) fn from_envelope(
+        envelope: &[u8],
+    ) -> Result<(DsseEnvelopeV1, Self), ConformanceHistoryCheckpointErrorV1> {
+        let parsed = DsseEnvelopeV1::from_canonical_json(envelope, MAX_HISTORY_CHECKPOINT_BYTES_V1)
+            .map_err(Error::Envelope)?;
+        if !parsed.has_payload_type(HISTORY_CHECKPOINT_PAYLOAD_TYPE_V1) {
+            return Err(Error::PayloadType);
+        }
+        let checkpoint = Self::from_canonical_cbor(parsed.payload()).map_err(Error::Record)?;
+        Ok((parsed, checkpoint))
+    }
+}
+
 impl GovernanceRecordV1 for ConformanceHistoryCheckpointV1 {
     const MAGIC: &'static str = CONFORMANCE_HISTORY_CHECKPOINT_MAGIC_V1;
     const DOMAIN: &'static [u8] = b"PiglorOS.ConformanceHistoryCheckpoint.v1";
@@ -281,6 +296,26 @@ pub struct HistorySignerV1<'a, R: KeyRegistrySigningPortV1> {
     pub identity: KeyIdentityV1,
 }
 
+impl<R: KeyRegistrySigningPortV1> HistorySignerV1<'_, R> {
+    /// Refuse an identity of another role, and a key the current policy of `admission` does
+    /// not admit for history signing at `trusted_second`.
+    pub(crate) fn admit(
+        &self,
+        admission: &ConformanceTrustAdmissionV1<'_>,
+        trusted_second: i64,
+    ) -> Result<(), ConformanceHistoryCheckpointErrorV1> {
+        if self.identity.role != KeyRoleV1::ConformanceHistorySigning {
+            return Err(Error::Signing(KeyRegistryErrorV1::SigningPurposeMismatch));
+        }
+        let key_id = *blake3::hash(self.key.public_verification_key().as_bytes()).as_bytes();
+        admission
+            .check_standing_at(trusted_second)
+            .and_then(|()| admission.admit_key(ConformanceTrustRoleV1::HistorySigning, &key_id))
+            .map(drop)
+            .map_err(Error::SignerNotAdmitted)
+    }
+}
+
 /// Sign the checkpoint of `request`, issued at `trusted_second` under the current policy of
 /// `admission`.
 ///
@@ -300,7 +335,7 @@ pub fn sign_history_checkpoint_v1<R: KeyRegistrySigningPortV1>(
     trusted_second: i64,
     signer: &mut HistorySignerV1<'_, R>,
 ) -> Result<ConformanceSignedHistoryCheckpointV1, Error> {
-    admit_signer(admission, trusted_second, signer.identity, signer.key)?;
+    signer.admit(admission, trusted_second)?;
     let link = link(request.predecessor, admission, trusted_second)?;
     let issued_at = utc_instant(trusted_second);
     check_validity(&request, admission, &issued_at)?;
@@ -318,23 +353,6 @@ pub fn sign_history_checkpoint_v1<R: KeyRegistrySigningPortV1>(
         envelope: envelope.to_canonical_json(),
     })
     .map_err(Error::Signing)
-}
-
-fn admit_signer(
-    admission: &ConformanceTrustAdmissionV1<'_>,
-    trusted_second: i64,
-    identity: KeyIdentityV1,
-    key: &SigningKeyMaterial,
-) -> Result<(), Error> {
-    if identity.role != KeyRoleV1::ConformanceHistorySigning {
-        return Err(Error::Signing(KeyRegistryErrorV1::SigningPurposeMismatch));
-    }
-    let key_id = *blake3::hash(key.public_verification_key().as_bytes()).as_bytes();
-    admission
-        .check_standing_at(trusted_second)
-        .and_then(|()| admission.admit_key(ConformanceTrustRoleV1::HistorySigning, &key_id))
-        .map(drop)
-        .map_err(Error::SignerNotAdmitted)
 }
 
 /// The window rules of a new checkpoint against its predecessor and the current policy.
@@ -443,7 +461,7 @@ pub fn verify_history_checkpoint_v1(
     mode: ConformanceHistoryReadModeV1,
     position: ConformanceCheckpointPositionV1,
 ) -> Result<ConformanceSignedHistoryCheckpointV1, Error> {
-    let (parsed, checkpoint) = decode_envelope(envelope)?;
+    let (parsed, checkpoint) = ConformanceHistoryCheckpointV1::from_envelope(envelope)?;
     let signed = ConformanceSignedHistoryCheckpointV1 {
         checkpoint,
         envelope: envelope.to_vec(),
@@ -463,19 +481,6 @@ pub fn verify_history_checkpoint_v1(
         check_current(&signed.checkpoint, trusted_second)?;
     }
     Ok(signed)
-}
-
-fn decode_envelope(
-    envelope: &[u8],
-) -> Result<(DsseEnvelopeV1, ConformanceHistoryCheckpointV1), Error> {
-    let parsed = DsseEnvelopeV1::from_canonical_json(envelope, MAX_HISTORY_CHECKPOINT_BYTES_V1)
-        .map_err(Error::Envelope)?;
-    if !parsed.has_payload_type(HISTORY_CHECKPOINT_PAYLOAD_TYPE_V1) {
-        return Err(Error::PayloadType);
-    }
-    let checkpoint = ConformanceHistoryCheckpointV1::from_canonical_cbor(parsed.payload())
-        .map_err(Error::Record)?;
-    Ok((parsed, checkpoint))
 }
 
 fn check_position(

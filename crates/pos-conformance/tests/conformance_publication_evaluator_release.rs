@@ -7,13 +7,14 @@ pub mod support;
 use ed25519_dalek::SigningKey;
 use pos_conformance::conformance_publication::{
     sign_evaluator_release_v1, verify_evaluator_release_v1, ConformancePublicationErrorV1 as Error,
-    ConformancePublicationIndexV1, ConformancePublicationStorePortV1, EvaluatorReleaseErrorV1,
-    EvaluatorReleaseV1, FilesystemPublicationStoreV1, PublicationOutcomeV1, PublishedObjectKindV1,
-    PublishedObjectV1, StoreEntryV1, MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
+    ConformancePublicationIndexV1, ConformancePublicationStorePortV1, ConformancePublisherV1,
+    EvaluatorReleaseErrorV1, EvaluatorReleaseV1, FilesystemPublicationStoreV1,
+    PublicationOutcomeV1, PublishedObjectKindV1, PublishedObjectV1, StoreEntryV1,
+    MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
 };
 use pos_conformance::{
     ConformanceKeyRefusalV1, ConformanceRevocationKindV1, ConformanceTrustAdmissionV1,
-    ReportAttestationErrorV1, IN_TOTO_STATEMENT_TYPE_V1,
+    ConformanceTrustPolicyV1, IN_TOTO_STATEMENT_TYPE_V1,
 };
 use pos_core::{KeyRegistryErrorV1, KeyRoleV1};
 use pos_crypto::dsse::{
@@ -22,11 +23,12 @@ use pos_crypto::dsse::{
 use pos_crypto::jcs::JsonV1;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use support::publication_fixture::{
-    hex, pins, policy_bytes, registered, release_envelope, signer, standard_release,
-    standard_release_envelope, tree_snapshot, Inputs, Sandbox, EVALUATOR_BINARY,
-    TRUSTED_UTC_SECOND,
+    build_provenance, forge_checkpoint, hex, manifest_key, pins, policy_bytes, registered,
+    release_envelope, signer, standard_release, standard_release_envelope, tree_snapshot, Inputs,
+    Sandbox, EVALUATOR_BINARY, LIMITATIONS, TRUSTED_UTC_SECOND,
 };
 use support::revocations::{recorded_nodes, revoke};
 use support::TestResult;
@@ -471,8 +473,10 @@ fn a_statement_that_is_not_canonical_json_is_refused() -> TestResult {
 
 fn publish_with(inputs: &Inputs) -> TestResult<Result<(), Error>> {
     let sandbox = Sandbox::new()?;
-    let mut publisher = sandbox.publisher()?;
-    Ok(inputs.publish(&mut publisher).map(|_published| ()))
+    let mut publisher = ConformancePublisherV1::new(sandbox.store_of(inputs)?);
+    Ok(inputs
+        .publish(&mut publisher, sandbox.anchor()?)
+        .map(|_published| ()))
 }
 
 fn with_release(inputs: &Inputs, release: &EvaluatorReleaseV1) -> TestResult<Inputs> {
@@ -600,7 +604,7 @@ fn a_report_is_published_only_with_an_admitted_release_of_its_evaluator() -> Tes
     let inputs = Inputs::new()?;
     let sandbox = Sandbox::new()?;
     let mut publisher = sandbox.publisher()?;
-    inputs.publish(&mut publisher)?;
+    inputs.publish(&mut publisher, sandbox.anchor()?)?;
     let name = *blake3::hash(&inputs.evaluator_release).as_bytes();
     let stored = sandbox
         .path("store")
@@ -608,15 +612,23 @@ fn a_report_is_published_only_with_an_admitted_release_of_its_evaluator() -> Tes
         .join(hex(&name))
         .join("release.json");
     assert_eq!(fs::read(stored)?, inputs.evaluator_release);
-    let verified =
-        publisher.verify_published_report_v1(&inputs.report.report_digest, inputs.pins)?;
+    let verified = publisher.verify_published_report_v1(
+        &inputs.report.report_digest,
+        inputs.pins,
+        sandbox.anchor()?,
+    )?;
     assert_eq!(verified.index.evaluator_release_object, name);
 
     for (name, refused, error) in release_refusals(&inputs)? {
         let empty = Sandbox::new()?;
         let mut publisher = empty.publisher()?;
         let before = tree_snapshot(&empty.path("store"))?;
-        assert_eq!(refused.publish(&mut publisher).err(), Some(error), "{name}");
+        let anchor = empty.anchor()?;
+        assert_eq!(
+            refused.publish(&mut publisher, anchor).err(),
+            Some(error),
+            "{name}"
+        );
         assert_eq!(tree_snapshot(&empty.path("store"))?, before, "{name}");
     }
     Ok(())
@@ -679,6 +691,11 @@ fn rewrite_index(
     edit(&mut index);
     index.record_digest = index.computed_record_digest();
     fs::write(path, index.to_canonical_cbor()?)?;
+    let inserts = BTreeMap::from([(
+        manifest_key(1, 0, &inputs.report.report_digest),
+        index.record_digest,
+    )]);
+    forge_checkpoint(&sandbox.path("store"), inputs, &inserts, &BTreeSet::new())?;
     Ok(())
 }
 
@@ -702,14 +719,18 @@ fn verification_rechecks_the_stored_release() -> TestResult {
 
     let sandbox = Sandbox::new()?;
     let mut publisher = sandbox.publisher()?;
-    inputs.publish(&mut publisher)?;
+    inputs.publish(&mut publisher, sandbox.anchor()?)?;
     let file = object_dir(&sandbox).join("release.json");
     let mut flipped = fs::read(&file)?;
     flipped[0] ^= 1;
     fs::write(&file, flipped)?;
     assert_eq!(
         publisher
-            .verify_published_report_v1(&inputs.report.report_digest, inputs.pins)
+            .verify_published_report_v1(
+                &inputs.report.report_digest,
+                inputs.pins,
+                sandbox.anchor()?
+            )
             .err(),
         Some(Error::ObjectDigestMismatch(StoreEntryV1::Object(
             release_object(name)
@@ -718,7 +739,11 @@ fn verification_rechecks_the_stored_release() -> TestResult {
     fs::remove_dir_all(object_dir(&sandbox))?;
     assert_eq!(
         publisher
-            .verify_published_report_v1(&inputs.report.report_digest, inputs.pins)
+            .verify_published_report_v1(
+                &inputs.report.report_digest,
+                inputs.pins,
+                sandbox.anchor()?
+            )
             .err(),
         Some(Error::ObjectMissing(StoreEntryV1::Object(release_object(
             name
@@ -727,38 +752,25 @@ fn verification_rechecks_the_stored_release() -> TestResult {
 
     let sandbox = Sandbox::new()?;
     let mut publisher = sandbox.publisher()?;
-    inputs.publish(&mut publisher)?;
-    let raised = with_newer_trust(&inputs, |policy| {
-        "1.0.1".clone_into(&mut policy.minimum_evaluator_protocol_version);
-    })?;
-    assert_eq!(
-        raised.with_bundle(|trust| {
-            publisher
-                .verify_published_report_with_trust_v1(&inputs.report.report_digest, trust)
-                .err()
-        }),
-        Some(Error::EvaluatorProtocolBelowMinimum)
-    );
-    let equal = with_newer_trust(&inputs, |policy| {
-        "1.0.0".clone_into(&mut policy.minimum_evaluator_protocol_version);
-    })?;
-    assert!(equal
-        .with_bundle(|trust| {
-            publisher.verify_published_report_with_trust_v1(&inputs.report.report_digest, trust)
-        })
-        .is_ok());
-    let unrooted = with_newer_trust(&inputs, |policy| policy.evaluator_release_roots.clear())?;
-    assert_eq!(
-        unrooted.with_bundle(|trust| {
-            publisher
-                .verify_published_report_with_trust_v1(&inputs.report.report_digest, trust)
-                .err()
-        }),
-        Some(Error::EvaluatorRelease(
-            EvaluatorReleaseErrorV1::KeyAdmission(ConformanceKeyRefusalV1::UnknownRoot)
-        ))
-    );
-
+    inputs.publish(&mut publisher, sandbox.anchor()?)?;
+    // The publication policy's minimum and evaluator roots apply, not newer ones.
+    let newer: [fn(&mut ConformanceTrustPolicyV1); 2] = [
+        |policy| "1.0.1".clone_into(&mut policy.minimum_evaluator_protocol_version),
+        |policy| policy.evaluator_release_roots.clear(),
+    ];
+    for edit in newer {
+        let newer = with_newer_trust(&inputs, edit)?;
+        let anchor = sandbox.anchor()?;
+        assert!(newer
+            .with_bundle(|trust| {
+                publisher.verify_published_report_with_trust_v1(
+                    &inputs.report.report_digest,
+                    trust,
+                    anchor,
+                )
+            })
+            .is_ok());
+    }
     Ok(())
 }
 
@@ -811,11 +823,15 @@ fn a_forged_index_naming_another_release_is_refused_on_verification() -> TestRes
     for (release, error) in cases {
         let sandbox = Sandbox::new()?;
         let mut publisher = sandbox.publisher()?;
-        inputs.publish(&mut publisher)?;
+        inputs.publish(&mut publisher, sandbox.anchor()?)?;
         forge_release(&sandbox, &inputs, &release)?;
         assert_eq!(
             publisher
-                .verify_published_report_v1(&inputs.report.report_digest, inputs.pins)
+                .verify_published_report_v1(
+                    &inputs.report.report_digest,
+                    inputs.pins,
+                    sandbox.anchor()?
+                )
                 .err(),
             Some(error)
         );
@@ -851,14 +867,12 @@ fn a_stale_or_rolled_back_trust_refuses_the_release_and_the_report() -> TestResu
         );
         let sandbox = Sandbox::new()?;
         let mut publisher = sandbox.publisher()?;
-        inputs.publish(&mut publisher)?;
+        inputs.publish(&mut publisher, sandbox.anchor()?)?;
         assert_eq!(
             publisher
-                .verify_published_report_v1(&inputs.report.report_digest, pins)
+                .verify_published_report_v1(&inputs.report.report_digest, pins, sandbox.anchor()?)
                 .err(),
-            Some(Error::Attestation(ReportAttestationErrorV1::KeyAdmission(
-                refusal
-            ))),
+            Some(Error::HistoryCheckpointSignerNotAdmitted(refusal)),
             "{name}"
         );
     }
@@ -870,10 +884,10 @@ fn republishing_is_a_no_op_and_another_release_conflicts_at_the_index() -> TestR
     let inputs = Inputs::new()?;
     let sandbox = Sandbox::new()?;
     let mut publisher = sandbox.publisher()?;
-    inputs.publish(&mut publisher)?;
+    inputs.publish(&mut publisher, sandbox.anchor()?)?;
     let before = tree_snapshot(&sandbox.path("store"))?;
     assert_eq!(
-        inputs.publish(&mut publisher)?.outcome,
+        inputs.publish(&mut publisher, sandbox.anchor()?)?.outcome,
         PublicationOutcomeV1::AlreadyPublished
     );
     assert_eq!(tree_snapshot(&sandbox.path("store"))?, before);
@@ -883,7 +897,7 @@ fn republishing_is_a_no_op_and_another_release_conflicts_at_the_index() -> TestR
         &release_with(|release| "1.0.1".clone_into(&mut release.protocol_version)),
     )?;
     assert_eq!(
-        newer.publish(&mut publisher).err(),
+        newer.publish(&mut publisher, sandbox.anchor()?).err(),
         Some(Error::DigestConflict(StoreEntryV1::ReportIndex(
             inputs.report.report_digest
         )))
@@ -907,7 +921,7 @@ fn a_stored_release_of_another_length_conflicts_on_republication() -> TestResult
     ] {
         let sandbox = Sandbox::new()?;
         let mut publisher = sandbox.publisher()?;
-        inputs.publish(&mut publisher)?;
+        inputs.publish(&mut publisher, sandbox.anchor()?)?;
         fs::write(
             sandbox
                 .path("store/objects/evaluator-release")
@@ -915,13 +929,9 @@ fn a_stored_release_of_another_length_conflicts_on_republication() -> TestResult
                 .join("release.json"),
             altered,
         )?;
-        fs::remove_dir_all(
-            sandbox
-                .path("store/reports")
-                .join(hex(&inputs.report.report_digest)),
-        )?;
+        let other = Inputs::build(LIMITATIONS, 7, |report| report.report_id = [2; 16])?;
         assert_eq!(
-            inputs.publish(&mut publisher).err(),
+            other.publish(&mut publisher, sandbox.anchor()?).err(),
             Some(Error::DigestConflict(StoreEntryV1::Object(release_object(
                 name
             )))),
@@ -956,16 +966,98 @@ fn a_revoked_evaluator_release_key_is_not_admitted() -> TestResult {
     })?;
     let sandbox = Sandbox::new()?;
     let mut publisher = sandbox.publisher()?;
-    inputs.publish(&mut publisher)?;
+    inputs.publish(&mut publisher, sandbox.anchor()?)?;
+    let anchor = sandbox.anchor()?;
     assert_eq!(
         newer.with_bundle(|trust| {
             publisher
-                .verify_published_report_with_trust_v1(&inputs.report.report_digest, trust)
+                .verify_published_report_with_trust_v1(&inputs.report.report_digest, trust, anchor)
                 .err()
         }),
         Some(Error::EvaluatorRelease(
             EvaluatorReleaseErrorV1::KeyAdmission(ConformanceKeyRefusalV1::Revoked)
         ))
+    );
+    Ok(())
+}
+
+/// Inputs whose report and release commit to `provenance`.
+fn committing_to(provenance: Vec<u8>) -> TestResult<Inputs> {
+    let digest = *blake3::hash(&provenance).as_bytes();
+    let mut inputs = with_release(
+        &Inputs::build(LIMITATIONS, 7, |report| {
+            report.evaluator_build_provenance_digest = digest;
+        })?,
+        &release_with(|release| release.build_provenance_digest = digest),
+    )?;
+    inputs.build_provenance = provenance;
+    Ok(inputs)
+}
+
+#[test]
+fn a_report_is_published_only_with_the_provenance_of_its_evaluator() -> TestResult {
+    let standard = String::from_utf8(build_provenance())?;
+    let refused = Some(Error::BuildProvenanceMismatch);
+
+    let mut other = Inputs::new()?;
+    other.build_provenance = standard.replace("\"abc\"", "\"abd\"").into_bytes();
+    assert_eq!(publish_with(&other)?.err(), refused, "another digest");
+
+    let blake3_digest = hex(blake3::hash(EVALUATOR_BINARY).as_bytes());
+    let sha256_digest = hex(&Sha256::digest(EVALUATOR_BINARY).into());
+    let cases = [
+        (
+            "another blake3",
+            standard.replace(&blake3_digest, &hex(&[1; 32])),
+        ),
+        (
+            "another sha256",
+            standard.replace(&sha256_digest, &hex(&[1; 32])),
+        ),
+        (
+            "a missing member",
+            standard.replace("\"commit\":\"abc\",", ""),
+        ),
+        ("not canonical", format!("{standard}\n")),
+    ];
+    for (name, provenance) in cases {
+        let inputs = committing_to(provenance.into_bytes())?;
+        assert_eq!(publish_with(&inputs)?.err(), refused, "{name}");
+    }
+    let renamed = committing_to(standard.replace("\"abc\"", "\"abd\"").into_bytes())?;
+    assert_eq!(publish_with(&renamed)?, Ok(()));
+    Ok(())
+}
+
+#[test]
+fn the_stored_provenance_is_checked_on_verification() -> TestResult {
+    let inputs = Inputs::new()?;
+    let sandbox = Sandbox::new()?;
+    let mut publisher = sandbox.publisher()?;
+    inputs.publish(&mut publisher, sandbox.anchor()?)?;
+    let report = inputs.report.report_digest;
+    let name = *blake3::hash(&inputs.build_provenance).as_bytes();
+    let other = *blake3::hash(b"other").as_bytes();
+    let mut store = FilesystemPublicationStoreV1::open_v1(&sandbox.path("store"))?;
+    let object = |name| {
+        StoreEntryV1::Object(PublishedObjectV1 {
+            kind: PublishedObjectKindV1::BuildProvenance,
+            name,
+        })
+    };
+    assert_eq!(
+        store.read(&object(name), 1 << 16)?,
+        Some(build_provenance())
+    );
+    store.create(&object(other), b"other")?;
+    rewrite_index(&sandbox, &inputs, |index| {
+        index.build_provenance_object = other;
+    })?;
+    assert_eq!(
+        publisher
+            .verify_published_report_v1(&report, inputs.pins, sandbox.anchor()?)
+            .err(),
+        Some(Error::BuildProvenanceMismatch)
     );
     Ok(())
 }

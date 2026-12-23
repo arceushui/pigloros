@@ -7,21 +7,25 @@
 //!   removal_date, current_stable_major, record_digest ]
 //! ```
 //!
-//! The tombstone is published before the artifact is deleted, and it is never removed, so a
-//! removed artifact cannot be published again. The record is a store-internal format, not a
+//! The tombstone and the checkpoint that binds it are published before the artifact is deleted.
+//! The tombstone is never removed, so a removed artifact cannot be published again. The record is a store-internal format, not a
 //! wire value of the conformance records.
 
+use super::checkpoint::{admit_history_signer, trust_content, WriteRequest, Writing};
+use super::references::{reference_keys, reference_prefix, report_key, tombstone_key};
 use super::{
-    ConformancePublicationErrorV1, ConformancePublicationIndexV1,
-    ConformancePublicationStorePortV1, ConformancePublisherV1, PublishedObjectKindV1,
-    PublishedObjectV1, RemovalRequestV1, StoreEntryV1, StoreRecordKindV1,
+    admission, history_record, ConformanceHistoryAnchorV1, ConformancePublicationErrorV1,
+    ConformancePublicationIndexV1, ConformancePublicationStorePortV1, ConformancePublisherV1,
+    PublishedObjectKindV1, PublishedObjectV1, RemovalRequestV1, StoreEntryV1,
 };
 use crate::{
     ConformanceArtifactKindV1, ConformanceGovernanceErrorV1 as Error,
     ConformanceHistoryRecordKindV1 as Kind, ConformanceRetentionV1, GovernanceEncoder,
-    GovernanceRecordV1, MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1,
+    GovernanceRecordV1, HistorySignerV1, MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1,
 };
 use ciborium::value::Value;
+use pos_core::KeyRegistrySigningPortV1;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Magic of the CRM1 removal tombstone.
 pub const CONFORMANCE_REMOVAL_MAGIC_V1: &str = "CRM1";
@@ -148,91 +152,54 @@ impl Target {
 
 impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
     /// Remove a retired report, profile, fixture bundle or evaluator binary after both CRT1
-    /// bounds are met, and return the tombstone that was published first.
+    /// bounds are met, and return the tombstone and the anchor of the checkpoint that binds it.
     ///
-    /// A removal that stopped after its tombstone is completed by calling this again: the
-    /// existing tombstone is returned and every entry already gone counts as removed. Once a
-    /// report's tombstone exists the report no longer verifies.
+    /// A removal that stopped after its checkpoint is completed by calling this again with that
+    /// checkpoint's anchor: the existing tombstone is returned and every entry already gone
+    /// counts as removed. Once a report's tombstone is checkpointed the report no longer
+    /// verifies.
     ///
     /// # Errors
-    /// Returns `RetentionRecordNotPublished` unless the latest history of the profile names the
-    /// stored CRT1, `NotStoredKind` for an artifact kind the store does not hold, the
-    /// `RemovalTooEarly` governance error before both bounds, `ReportNotPublished` for an
-    /// unindexed report, `StillReferenced` for an object a published report names, and
+    /// Returns the refusal of the history signer or of the current checkpoint,
+    /// `RetentionRecordNotPublished` unless the checkpointed history of the profile names the
+    /// CRT1, `NotStoredKind` for an artifact kind the store does not hold, the
+    /// `RemovalTooEarly` governance error before both bounds, `ReportNotPublished` for a report
+    /// the manifest does not hold, `StillReferenced` for an object a published report names, and
     /// `DigestConflict` when the stored CRT1 has another digest than the requested one or when
     /// the stored tombstone disagrees with the CRT1 or the request in its artifact kind,
     /// artifact digest, retention record digest or profile digest.
     ///
-    /// A CRT1 belongs to the profile whose latest history names it and whose tombstone records
-    /// that profile, so a removal resumed through another profile is refused.
-    pub fn remove_retired_v1(
+    /// A CRT1 belongs to the profile whose history names it and whose tombstone records that
+    /// profile, so a removal resumed through another profile is refused.
+    pub fn remove_retired_v1<R: KeyRegistrySigningPortV1>(
         &mut self,
         request: &RemovalRequestV1<'_>,
-    ) -> Result<ConformanceRemovalV1, ConformancePublicationErrorV1> {
-        let named = self
-            .latest_history(&request.profile_digest)?
-            .is_some_and(|history| {
-                history.entries.iter().any(|entry| {
-                    entry.record_kind == Kind::Retention
-                        && entry.record_digest == request.retention_record_digest
-                })
-            });
-        if !named {
-            return Err(ConformancePublicationErrorV1::RetentionRecordNotPublished);
-        }
-        let retention_bytes = self
-            .store
-            .read(
-                &StoreEntryV1::Record(
-                    StoreRecordKindV1::History(Kind::Retention),
-                    request.retention_record_digest,
-                ),
-                MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1,
-            )?
-            .ok_or(ConformancePublicationErrorV1::RetentionRecordNotPublished)?;
-        let retention = ConformanceRetentionV1::from_canonical_cbor(&retention_bytes)
-            .map_err(ConformancePublicationErrorV1::Governance)?;
-        if retention.record_digest != request.retention_record_digest {
-            return Err(ConformancePublicationErrorV1::DigestConflict(
-                StoreEntryV1::Record(
-                    StoreRecordKindV1::History(Kind::Retention),
-                    request.retention_record_digest,
-                ),
-            ));
-        }
-        let target = Target::of(&retention)?;
-        retention
-            .check_removal(request.today, request.current_stable_major)
-            .map_err(ConformancePublicationErrorV1::Governance)?;
-        let tombstone = StoreEntryV1::Removal {
-            artifact_kind: retention.retired_artifact_kind,
-            artifact_digest: retention.retired_artifact_digest,
-        };
-        let removal = match self
-            .store
-            .read(&tombstone, MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1)?
-        {
-            Some(stored) => {
-                let removal = ConformanceRemovalV1::from_canonical_cbor(&stored)
-                    .map_err(ConformancePublicationErrorV1::Governance)?;
-                let expected = (
-                    retention.retired_artifact_kind,
-                    retention.retired_artifact_digest,
-                    request.retention_record_digest,
-                    request.profile_digest,
-                );
-                let stored = (
-                    removal.artifact_kind,
-                    removal.artifact_digest,
-                    removal.retention_record_digest,
-                    removal.profile_digest,
-                );
-                if stored != expected {
-                    return Err(ConformancePublicationErrorV1::DigestConflict(tombstone));
-                }
-                removal
-            }
-            None => self.publish_tombstone(request, &retention, &target)?,
+        signer: &mut HistorySignerV1<'_, R>,
+    ) -> Result<(ConformanceRemovalV1, ConformanceHistoryAnchorV1), ConformancePublicationErrorV1>
+    {
+        let admission = admission(&request.trust)?;
+        let trusted_second = request.trust.pins.trusted_utc_second;
+        admit_history_signer(&admission, trusted_second, signer)?;
+        let writing = self.writing(WriteRequest {
+            admission: &admission,
+            anchor: request.anchor,
+            trusted_second,
+            valid_through: request.valid_through,
+        })?;
+        let (retention, target) = self.retirement(&writing, request)?;
+        let stored = self.tombstone(
+            writing.manifest_root(),
+            retention.retired_artifact_kind,
+            retention.retired_artifact_digest,
+        )?;
+        let (removal, anchor) = if let Some(removal) = stored {
+            check_tombstone(&removal, request, &retention)?;
+            (removal, request.anchor)
+        } else {
+            let deletes = self.removed_keys(&writing, &target)?;
+            let removal = tombstone_record(request, &retention);
+            let anchor = self.commit_tombstone(&writing, request, &removal, &deletes, signer)?;
+            (removal, anchor)
         };
         let entries = match target {
             Target::Report(report_digest) => self.report_entries(&report_digest)?,
@@ -244,14 +211,118 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
                 Err(error) => return Err(error),
             }
         }
-        Ok(removal)
+        Ok((removal, anchor))
     }
 
-    /// The entries of a report to delete, the index last as the commit point. An index that
-    /// does not decode, or that names another report, is deleted without an attestation, whose
-    /// name it cannot give for this report, and an
-    /// index that is already gone is still listed so that a leftover staging directory is
-    /// cleaned.
+    /// The CRT1 record the request names in the checkpointed history of its profile, once both
+    /// of its bounds are met, and what it retires.
+    fn retirement(
+        &self,
+        writing: &Writing<'_>,
+        request: &RemovalRequestV1<'_>,
+    ) -> Result<(ConformanceRetentionV1, Target), ConformancePublicationErrorV1> {
+        let named = self
+            .listed_history(writing.manifest_root(), request.profile_digest)?
+            .is_some_and(|(_, history)| {
+                history.entries.iter().any(|entry| {
+                    entry.record_kind == Kind::Retention
+                        && entry.record_digest == request.retention_record_digest
+                })
+            });
+        if !named {
+            return Err(ConformancePublicationErrorV1::RetentionRecordNotPublished);
+        }
+        let entry = history_record(Kind::Retention, request.retention_record_digest);
+        let bytes = self.read_required(&entry, MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1)?;
+        let retention = ConformanceRetentionV1::from_canonical_cbor(&bytes)
+            .map_err(ConformancePublicationErrorV1::Governance)?;
+        if retention.record_digest != request.retention_record_digest {
+            return Err(ConformancePublicationErrorV1::DigestConflict(entry));
+        }
+        let target = Target::of(&retention)?;
+        retention
+            .check_removal(request.today, request.current_stable_major)
+            .map_err(ConformancePublicationErrorV1::Governance)?;
+        Ok((retention, target))
+    }
+
+    /// The manifest keys a first removal deletes: those of a published report, and none for an
+    /// object, which no published report may name.
+    fn removed_keys(
+        &self,
+        writing: &Writing<'_>,
+        target: &Target,
+    ) -> Result<BTreeSet<Vec<u8>>, ConformancePublicationErrorV1> {
+        let root = writing.manifest_root();
+        match target {
+            Target::Report(report_digest) => {
+                let key = report_key(report_digest);
+                let record_digest = self.manifest_value(root, &key)?.ok_or(
+                    ConformancePublicationErrorV1::ReportNotPublished(*report_digest),
+                )?;
+                let index = self.listed_index(*report_digest, record_digest)?;
+                let report = self.stored_report(&index)?;
+                let snapshot = self.bound_snapshot(&index)?;
+                Ok(reference_keys(&report, &index, snapshot)
+                    .into_iter()
+                    .chain([key])
+                    .collect())
+            }
+            Target::Object(object) => {
+                self.check_unreferenced(root, *object)?;
+                Ok(BTreeSet::new())
+            }
+        }
+    }
+
+    /// Refuse an object that a published report binds in the field of its kind.
+    fn check_unreferenced(
+        &self,
+        root: Option<[u8; 32]>,
+        object: PublishedObjectV1,
+    ) -> Result<(), ConformancePublicationErrorV1> {
+        for code in object.kind.reference_codes() {
+            let prefix = reference_prefix(*code, &object.name);
+            if let Some(key) = self.manifest_keys(root, &prefix)?.into_keys().next() {
+                let mut report = [0; 32];
+                report.copy_from_slice(&key[prefix.len()..]);
+                return Err(ConformancePublicationErrorV1::StillReferenced(report));
+            }
+        }
+        Ok(())
+    }
+
+    fn commit_tombstone<R: KeyRegistrySigningPortV1>(
+        &mut self,
+        writing: &Writing<'_>,
+        request: &RemovalRequestV1<'_>,
+        removal: &ConformanceRemovalV1,
+        deletes: &BTreeSet<Vec<u8>>,
+        signer: &mut HistorySignerV1<'_, R>,
+    ) -> Result<ConformanceHistoryAnchorV1, ConformancePublicationErrorV1> {
+        let bytes = removal
+            .to_canonical_cbor()
+            .map_err(ConformancePublicationErrorV1::Governance)?;
+        let inserts = BTreeMap::from([(
+            tombstone_key(removal.artifact_kind, &removal.artifact_digest),
+            removal.record_digest,
+        )]);
+        let update = self.manifest_update(writing.manifest_root(), &inserts, deletes)?;
+        let mut content = trust_content(&request.trust, writing.request.admission)?;
+        content.push((
+            StoreEntryV1::Removal {
+                artifact_kind: removal.artifact_kind,
+                artifact_digest: removal.artifact_digest,
+            },
+            bytes,
+        ));
+        self.commit(writing, content, update, signer)
+    }
+
+    /// The entries of a report to delete, the index last. An index that does not decode, or
+    /// that names another report, is deleted without an attestation, whose name it cannot give
+    /// for this report, and an index that is already gone is still listed so that a leftover
+    /// staging directory is cleaned.
     fn report_entries(
         &self,
         report_digest: &[u8; 32],
@@ -275,64 +346,49 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             .chain([StoreEntryV1::ReportIndex(*report_digest)])
             .collect())
     }
+}
 
-    /// Check that nothing still needs the artifact and publish its tombstone.
-    fn publish_tombstone(
-        &mut self,
-        request: &RemovalRequestV1<'_>,
-        retention: &ConformanceRetentionV1,
-        target: &Target,
-    ) -> Result<ConformanceRemovalV1, ConformancePublicationErrorV1> {
-        match target {
-            Target::Report(report_digest) => {
-                self.require_index(report_digest)?;
-            }
-            Target::Object(object) => {
-                if let Some(report_digest) = self.referencing_report(*object)? {
-                    return Err(ConformancePublicationErrorV1::StillReferenced(
-                        report_digest,
-                    ));
-                }
-            }
-        }
-        let mut removal = ConformanceRemovalV1 {
-            artifact_kind: retention.retired_artifact_kind,
-            artifact_digest: retention.retired_artifact_digest,
-            retention_record_digest: request.retention_record_digest,
-            profile_digest: request.profile_digest,
-            removal_date: request.today.to_owned(),
-            current_stable_major: request.current_stable_major,
-            record_digest: [0; 32],
-        };
-        removal.record_digest = removal.computed_record_digest();
-        let bytes = removal
-            .to_canonical_cbor()
-            .map_err(ConformancePublicationErrorV1::Governance)?;
-        self.put(
+/// Refuse a stored tombstone that another retention record or profile wrote.
+fn check_tombstone(
+    removal: &ConformanceRemovalV1,
+    request: &RemovalRequestV1<'_>,
+    retention: &ConformanceRetentionV1,
+) -> Result<(), ConformancePublicationErrorV1> {
+    let expected = tombstone_record(request, retention);
+    let fields = |removal: &ConformanceRemovalV1| {
+        (
+            removal.artifact_kind,
+            removal.artifact_digest,
+            removal.retention_record_digest,
+            removal.profile_digest,
+        )
+    };
+    if fields(removal) == fields(&expected) {
+        Ok(())
+    } else {
+        Err(ConformancePublicationErrorV1::DigestConflict(
             StoreEntryV1::Removal {
-                artifact_kind: removal.artifact_kind,
-                artifact_digest: removal.artifact_digest,
+                artifact_kind: expected.artifact_kind,
+                artifact_digest: expected.artifact_digest,
             },
-            &bytes,
-        )?;
-        Ok(removal)
+        ))
     }
+}
 
-    /// The first indexed report that names `object`. Every index is read, so an undecodable
-    /// index of any report refuses the call.
-    fn referencing_report(
-        &self,
-        object: PublishedObjectV1,
-    ) -> Result<Option<[u8; 32]>, ConformancePublicationErrorV1> {
-        let mut found = None;
-        for report_digest in self.store.report_digests()? {
-            let names = self
-                .require_index(&report_digest)?
-                .objects()
-                .contains(&object);
-            let hit = names.then_some(report_digest);
-            found = found.or(hit);
-        }
-        Ok(found)
-    }
+/// The tombstone of the artifact `retention` retires, as `request` asks for it.
+fn tombstone_record(
+    request: &RemovalRequestV1<'_>,
+    retention: &ConformanceRetentionV1,
+) -> ConformanceRemovalV1 {
+    let mut removal = ConformanceRemovalV1 {
+        artifact_kind: retention.retired_artifact_kind,
+        artifact_digest: retention.retired_artifact_digest,
+        retention_record_digest: request.retention_record_digest,
+        profile_digest: request.profile_digest,
+        removal_date: request.today.to_owned(),
+        current_stable_major: request.current_stable_major,
+        record_digest: [0; 32],
+    };
+    removal.record_digest = removal.computed_record_digest();
+    removal
 }

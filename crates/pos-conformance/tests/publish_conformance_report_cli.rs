@@ -11,19 +11,22 @@ use pos_conformance::{
     ClaimLayerV1, ConformanceArtifactKindV1, ConformanceConflictKindV1,
     ConformanceConflictResolutionV1, ConformanceConflictSegmentV1, ConformanceConflictV1,
     ConformanceHistoryRecordKindV1 as Kind, ConformanceHistoryV1, ConformanceRetentionV1,
-    ConformanceTrustAdmissionErrorV1, ConformanceWithdrawalReasonV1, ConformanceWithdrawalV1,
-    TrustPolicySnapshotV1, MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
+    ConformanceRevocationKindV1, ConformanceTrustAdmissionErrorV1, ConformanceWithdrawalReasonV1,
+    ConformanceWithdrawalV1, TrustPolicySnapshotV1, MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
 };
 use pos_core::KeyRoleV1;
 use pos_crypto::dsse::DsseParseErrorV1;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::process::Command;
 use support::publication_fixture::{
-    chs1, copy_tree, hex, operator, policy_bytes, release_envelope, signer_key_id,
-    standard_release, Inputs, Sandbox,
+    build_provenance, chs1, copy_tree, hex, newest_anchor, operator, policy_bytes,
+    release_envelope, signer_key_id, standard_release, Inputs, Sandbox, HISTORY_SEED, STORE_ID,
+    VALID_THROUGH,
 };
+use support::revocations::{recorded_nodes, revoke};
 use support::TestResult;
 
 struct Run {
@@ -57,7 +60,11 @@ impl Cli {
     fn new() -> TestResult<Self> {
         let sandbox = Sandbox::new()?;
         let inputs = Inputs::new()?;
-        let files: [(&str, &[u8]); 9] = [
+        let seed = format!("{HISTORY_SEED:02x}").repeat(32) + "\n";
+        let provenance = build_provenance();
+        let files: [(&str, &[u8]); 11] = [
+            ("history.seed", seed.as_bytes()),
+            ("provenance.json", &provenance),
             ("envelope.json", &inputs.envelope),
             ("subject.bin", &inputs.subject),
             ("profile.cpf1", &inputs.profile),
@@ -100,7 +107,55 @@ impl Cli {
         ]
     }
 
-    fn publish_report(&self, store: &str) -> TestResult<Run> {
+    /// The pin of the newest checkpoint of `store`, or of no checkpoint for no store.
+    fn history_pins(store: &str) -> Vec<String> {
+        let (sequence, digest) = newest_anchor(Path::new(store)).map_or((1, [0; 32]), |anchor| {
+            (anchor.sequence, anchor.checkpoint_digest)
+        });
+        strings(&[
+            "--history-sequence",
+            &sequence.to_string(),
+            "--history-digest",
+            &hex(&digest),
+        ])
+    }
+
+    fn signer(&self) -> Vec<String> {
+        strings(&[
+            "--history-key",
+            &self.file("history.seed"),
+            "--valid-through",
+            VALID_THROUGH,
+        ])
+    }
+
+    /// The trust, history pin and signer flags of a writing command.
+    fn writing(&self, store: &str) -> Vec<String> {
+        [
+            self.trust_files(),
+            self.pins(),
+            Self::history_pins(store),
+            self.signer(),
+        ]
+        .concat()
+    }
+
+    fn init_arguments(&self, store: &str) -> Vec<String> {
+        [
+            strings(&["init", store, "--store-id", STORE_ID]),
+            self.trust_files(),
+            self.pins(),
+            self.signer(),
+        ]
+        .concat()
+    }
+
+    fn init(&self, store: &str) -> TestResult<Run> {
+        run(&self.init_arguments(store))
+    }
+
+    /// The `publish-report` input flags, with the file of `replaced` absent.
+    fn report_files(&self, store: &str, replaced: Option<&str>) -> Vec<String> {
         let mut arguments = strings(&["publish-report", store]);
         for (flag, name) in [
             ("--envelope", "envelope.json"),
@@ -110,15 +165,23 @@ impl Cli {
             ("--evaluator", "evaluator.bin"),
             ("--evaluator-release", "release.json"),
             ("--limitations", "limitations.md"),
+            ("--build-provenance", "provenance.json"),
         ] {
+            let name = if replaced == Some(flag) {
+                "absent"
+            } else {
+                name
+            };
             arguments.extend([flag.to_owned(), self.file(name)]);
         }
-        arguments.extend(self.trust_files());
-        arguments.extend(self.pins());
-        run(&arguments)
+        arguments
     }
 
-    fn verify(&self, store: &str, with_trust: bool) -> TestResult<Run> {
+    fn publish_report(&self, store: &str) -> TestResult<Run> {
+        run(&[self.report_files(store, None), self.writing(store)].concat())
+    }
+
+    fn verify_arguments(&self, store: &str, with_trust: bool) -> Vec<String> {
         let mut arguments = strings(&[
             "verify",
             store,
@@ -126,10 +189,15 @@ impl Cli {
             &hex(&self.inputs.report.report_digest),
         ]);
         arguments.extend(self.pins());
+        arguments.extend(Self::history_pins(store));
         if with_trust {
             arguments.extend(self.trust_files());
         }
-        run(&arguments)
+        arguments
+    }
+
+    fn verify(&self, store: &str, with_trust: bool) -> TestResult<Run> {
+        run(&self.verify_arguments(store, with_trust))
     }
 
     /// Publish `history` and `record`, written as files, and return the command's result.
@@ -148,9 +216,35 @@ impl Cli {
             "--record".to_owned(),
             self.file("record.cbor"),
         ]);
-        arguments.extend(self.trust_files());
-        arguments.extend(self.pins());
+        arguments.extend(self.writing(store));
         run(&arguments)
+    }
+
+    fn remove_arguments(&self, store: &str, retention: &str, profile: &str) -> Vec<String> {
+        let mut arguments = strings(&[
+            "remove",
+            store,
+            "--retention-record",
+            retention,
+            "--profile-digest",
+            profile,
+            "--today",
+            "2027-01-01",
+            "--current-stable-major",
+            "2",
+        ]);
+        arguments.extend(self.writing(store));
+        arguments
+    }
+
+    /// `<sequence> <digest>` of the newest checkpoint of `store`.
+    fn newest(store: &str) -> TestResult<String> {
+        let anchor = newest_anchor(Path::new(store))?;
+        Ok(format!(
+            "{} {}",
+            anchor.sequence,
+            hex(&anchor.checkpoint_digest)
+        ))
     }
 }
 
@@ -161,17 +255,22 @@ fn every_command_succeeds_with_one_line_of_output() -> TestResult {
     let report = hex(&cli.inputs.report.report_digest);
     let profile = hex(&cli.inputs.report.profile_digest);
 
-    let init = run(&["init", &store])?;
-    assert_eq!(
-        (init.code, init.stdout.as_str()),
-        (Some(0), "initialized\n")
-    );
+    let init = cli.init(&store)?;
+    assert_eq!(init.code, Some(0), "{}", init.stderr);
+    let genesis = Cli::newest(&store)?;
+    assert_eq!(init.stdout, format!("{STORE_ID} {genesis}\n"));
+    assert!(genesis.starts_with("1 "));
 
     let published = cli.publish_report(&store)?;
     assert_eq!(published.code, Some(0), "{}", published.stderr);
-    assert_eq!(published.stdout, format!("{report} published\n"));
+    let second = Cli::newest(&store)?;
+    assert!(second.starts_with("2 "));
+    assert_eq!(published.stdout, format!("{report} published {second}\n"));
     let again = cli.publish_report(&store)?;
-    assert_eq!(again.stdout, format!("{report} already-published\n"));
+    assert_eq!(
+        again.stdout,
+        format!("{report} already-published {second}\n")
+    );
 
     let verified = cli.verify(&store, false)?;
     assert_eq!(verified.code, Some(0), "{}", verified.stderr);
@@ -200,7 +299,8 @@ fn every_command_succeeds_with_one_line_of_output() -> TestResult {
         .append(Kind::Withdrawal, withdrawal.record_digest);
     let governed = cli.publish_governance(&store, &first, &withdrawal.to_canonical_cbor()?)?;
     assert_eq!(governed.code, Some(0), "{}", governed.stderr);
-    assert_eq!(governed.stdout, format!("{profile} 1 published\n"));
+    let third = Cli::newest(&store)?;
+    assert_eq!(governed.stdout, format!("{profile} {third} published\n"));
     let flagged = cli.verify(&store, false)?;
     assert_eq!(flagged.stdout, format!("{report} verified withdrawn\n"));
 
@@ -212,21 +312,13 @@ fn every_command_succeeds_with_one_line_of_output() -> TestResult {
     )?;
     let second = first.append(Kind::Retention, retention.record_digest);
     let governed = cli.publish_governance(&store, &second, &retention.to_canonical_cbor()?)?;
-    assert_eq!(governed.stdout, format!("{profile} 2 published\n"));
-    let removed = run(&strings(&[
-        "remove",
-        &store,
-        "--retention-record",
-        &hex(&retention.record_digest),
-        "--profile-digest",
-        &profile,
-        "--today",
-        "2027-01-01",
-        "--current-stable-major",
-        "2",
-    ]))?;
+    let fourth = Cli::newest(&store)?;
+    assert_eq!(governed.stdout, format!("{profile} {fourth} published\n"));
+    let removed = run(&cli.remove_arguments(&store, &hex(&retention.record_digest), &profile))?;
     assert_eq!(removed.code, Some(0), "{}", removed.stderr);
-    assert_eq!(removed.stdout, format!("{report} removed\n"));
+    let fifth = Cli::newest(&store)?;
+    assert!(fifth.starts_with("5 "));
+    assert_eq!(removed.stdout, format!("{report} removed {fifth}\n"));
 
     let gone = cli.verify(&store, false)?;
     assert_eq!(gone.code, Some(1));
@@ -239,7 +331,7 @@ fn every_command_succeeds_with_one_line_of_output() -> TestResult {
 fn a_conflict_is_published_with_its_segment_file() -> TestResult {
     let cli = Cli::new()?;
     let store = cli.file("store");
-    run(&["init", &store])?;
+    cli.init(&store)?;
     let profile = cli.inputs.report.profile_digest;
     let segments = ConformanceConflictSegmentV1::list(&[cli.inputs.report.report_digest])?;
     let segment = segments.first().ok_or("no segment")?;
@@ -276,11 +368,13 @@ fn a_conflict_is_published_with_its_segment_file() -> TestResult {
         "--segment".to_owned(),
         cli.file("segment.cbor"),
     ]);
-    arguments.extend(cli.trust_files());
-    arguments.extend(cli.pins());
+    arguments.extend(cli.writing(&store));
     let governed = run(&arguments)?;
     assert_eq!(governed.code, Some(0), "{}", governed.stderr);
-    assert_eq!(governed.stdout, format!("{} 1 published\n", hex(&profile)));
+    assert_eq!(
+        governed.stdout,
+        format!("{} {} published\n", hex(&profile), Cli::newest(&store)?)
+    );
     Ok(())
 }
 
@@ -288,8 +382,8 @@ fn a_conflict_is_published_with_its_segment_file() -> TestResult {
 fn a_refusal_is_one_line_on_stderr_with_exit_one() -> TestResult {
     let cli = Cli::new()?;
     let store = cli.file("store");
-    run(&["init", &store])?;
-    let existing = run(&["init", &store])?;
+    cli.init(&store)?;
+    let existing = cli.init(&store)?;
     assert_eq!(existing.code, Some(1));
     assert!(
         existing.stderr.starts_with("refused: "),
@@ -322,89 +416,81 @@ fn a_refusal_is_one_line_on_stderr_with_exit_one() -> TestResult {
     Ok(())
 }
 
+/// `arguments` with the value of `flag` replaced by `value`.
+fn with_value(mut arguments: Vec<String>, flag: &str, value: &str) -> TestResult<Vec<String>> {
+    let position = arguments
+        .iter()
+        .position(|argument| argument == flag)
+        .ok_or("no such flag")?;
+    value.clone_into(&mut arguments[position + 1]);
+    Ok(arguments)
+}
+
+/// `arguments` without `flag` and its value.
+fn without(mut arguments: Vec<String>, flag: &str) -> TestResult<Vec<String>> {
+    let position = arguments
+        .iter()
+        .position(|argument| argument == flag)
+        .ok_or("no such flag")?;
+    arguments.drain(position..=position + 1);
+    Ok(arguments)
+}
+
 #[test]
 fn bad_usage_exits_two_with_a_usage_line() -> TestResult {
     let cli = Cli::new()?;
     let store = cli.file("store");
-    let digest = hex(&cli.inputs.report.report_digest);
-    let operator_key = hex(&operator().verifying_key().to_bytes());
-    let anchor = hex(&cli.inputs.pins.anchor.policy_digest);
-    let verify = |digest: &str, key: &str, epoch: &str, at: &str| {
-        strings(&[
-            "verify",
-            &store,
-            "--report-digest",
-            digest,
-            "--operator-key",
-            key,
-            "--anchor-epoch",
-            epoch,
-            "--anchor-digest",
-            &anchor,
-            "--at",
-            at,
-        ])
-    };
-    let at = "2027-01-15T08:00:00Z";
-    let with_pins = |mut arguments: Vec<String>| {
-        arguments.extend(cli.pins());
-        arguments
-    };
-    let policy_only = with_pins(strings(&[
-        "verify",
-        &store,
-        "--report-digest",
-        &digest,
-        "--trust-policy",
-        &cli.file("policy.ctp1"),
-    ]));
-    let snapshot_only = with_pins(strings(&[
-        "verify",
-        &store,
-        "--report-digest",
-        &digest,
-        "--trust-snapshot",
-        &cli.file("snapshot.tps1"),
-    ]));
-    let mut no_snapshot = strings(&["publish-report", &store]);
-    for (flag, name) in [
-        ("--envelope", "envelope.json"),
-        ("--subject", "subject.bin"),
-        ("--profile", "profile.cpf1"),
-        ("--fixture-bundle", "bundle.cfb1"),
-        ("--evaluator", "evaluator.bin"),
-        ("--evaluator-release", "release.json"),
-        ("--limitations", "limitations.md"),
-        ("--trust-policy", "policy.ctp1"),
-    ] {
-        no_snapshot.extend([flag.to_owned(), cli.file(name)]);
-    }
-    no_snapshot.extend(cli.pins());
-    let cases: Vec<Vec<String>> = vec![
-        policy_only,
-        snapshot_only,
-        no_snapshot,
+    cli.init(&store)?;
+    fs::write(cli.sandbox.path("bad.seed"), b"00")?;
+    let verify = cli.verify_arguments(&store, true);
+    let publish = [cli.report_files(&store, None), cli.writing(&store)].concat();
+    let init = cli.init_arguments(&cli.file("other"));
+    let remove = cli.remove_arguments(&store, &hex(&[1; 32]), &hex(&[2; 32]));
+    let mut cases: Vec<Vec<String>> = vec![
         Vec::new(),
         strings(&["init"]),
         strings(&["bogus", &store]),
         strings(&["init", &store, "--unexpected", "1"]),
         strings(&["verify", &store, "--report-digest"]),
-        with_pins(strings(&["verify", &store])),
-        with_pins(strings(&[
-            "verify",
-            &store,
-            "--report-digest",
-            &digest,
-            "--report-digest",
-            &digest,
-        ])),
-        verify("not-hex", &operator_key, "1", at),
-        verify(&digest, "00", "1", at),
-        verify(&digest, &operator_key, "x", at),
-        verify(&digest, &operator_key, "1", "yesterday"),
-        strings(&["verify", &store, "--report-digest", &digest]),
-        strings(&["remove", &store, "--retention-record", "zz"]),
+        [
+            verify.clone(),
+            strings(&["--report-digest", &hex(&[1; 32])]),
+        ]
+        .concat(),
+        with_value(verify.clone(), "--report-digest", "not-hex")?,
+        with_value(verify.clone(), "--operator-key", "00")?,
+        with_value(verify.clone(), "--anchor-epoch", "x")?,
+        with_value(verify.clone(), "--anchor-digest", "zz")?,
+        with_value(verify.clone(), "--at", "yesterday")?,
+        with_value(verify.clone(), "--history-sequence", "x")?,
+        with_value(verify.clone(), "--history-digest", "zz")?,
+        with_value(remove.clone(), "--retention-record", "zz")?,
+        with_value(remove.clone(), "--profile-digest", "zz")?,
+        with_value(remove.clone(), "--current-stable-major", "many")?,
+        with_value(publish.clone(), "--history-key", &cli.file("bad.seed"))?,
+        [
+            strings(&["publish-governance", &store]),
+            cli.writing(&store),
+        ]
+        .concat(),
     ];
+    for (arguments, flags) in [
+        (&verify, ["--report-digest", "--history-sequence"]),
+        (&verify, ["--history-digest", "--trust-policy"]),
+        (&verify, ["--trust-snapshot", "--operator-key"]),
+        (&publish, ["--history-key", "--valid-through"]),
+        (&publish, ["--history-sequence", "--trust-snapshot"]),
+        (&init, ["--store-id", "--history-key"]),
+        (&init, ["--valid-through", "--trust-policy"]),
+        (&remove, ["--history-digest", "--today"]),
+    ] {
+        for flag in flags {
+            cases.push(without(arguments.clone(), flag)?);
+        }
+    }
+    for command in ["publish-report", "publish-governance", "remove"] {
+        cases.push(strings(&[command, &store, "--bogus", "1"]));
+    }
     for arguments in cases {
         let result = run(&arguments)?;
         assert_eq!(result.code, Some(2), "{arguments:?}: {}", result.stderr);
@@ -437,35 +523,14 @@ fn a_non_utf8_argument_exits_two() -> TestResult {
     Ok(())
 }
 
-fn files_for(cli: &Cli, store: &str, replaced: Option<&str>) -> Vec<String> {
-    let mut arguments = strings(&["publish-report", store]);
-    for (flag, name) in [
-        ("--envelope", "envelope.json"),
-        ("--subject", "subject.bin"),
-        ("--profile", "profile.cpf1"),
-        ("--fixture-bundle", "bundle.cfb1"),
-        ("--evaluator", "evaluator.bin"),
-        ("--evaluator-release", "release.json"),
-        ("--limitations", "limitations.md"),
-        ("--trust-policy", "policy.ctp1"),
-        ("--trust-snapshot", "snapshot.tps1"),
-    ] {
-        let path = if replaced == Some(flag) {
-            cli.file("absent")
-        } else {
-            cli.file(name)
-        };
-        arguments.extend([flag.to_owned(), path]);
-    }
-    arguments.extend(cli.pins());
-    arguments
-}
-
 #[test]
 fn an_unreadable_input_or_missing_store_is_refused_at_its_own_step() -> TestResult {
     let cli = Cli::new()?;
     let store = cli.file("store");
-    run(&["init", &store])?;
+    cli.init(&store)?;
+    let absent = cli.file("absent");
+    let publish = [cli.report_files(&store, None), cli.writing(&store)].concat();
+    let mut unreadable = Vec::new();
     for flag in [
         "--envelope",
         "--subject",
@@ -474,19 +539,24 @@ fn an_unreadable_input_or_missing_store_is_refused_at_its_own_step() -> TestResu
         "--evaluator",
         "--evaluator-release",
         "--limitations",
+        "--build-provenance",
         "--trust-policy",
         "--trust-snapshot",
+        "--history-key",
     ] {
-        let result = run(&files_for(&cli, &store, Some(flag)))?;
-        assert_eq!(result.code, Some(1), "{flag}: {}", result.stderr);
+        unreadable.push(with_value(publish.clone(), flag, &absent)?);
+    }
+    unreadable.push([publish.clone(), strings(&["--revocation-node", &absent])].concat());
+    for arguments in unreadable {
+        let result = run(&arguments)?;
+        assert_eq!(result.code, Some(1), "{arguments:?}: {}", result.stderr);
         assert!(result.stderr.starts_with("refused: cannot read "));
     }
-    let missing_store = run(&files_for(&cli, &cli.file("missing"), None))?;
-    assert_eq!(missing_store.code, Some(1));
 
     fs::write(cli.sandbox.path("junk"), b"x")?;
     let junk = cli.file("junk");
-    let governance = |history: &str, record: &str, policy: &str, snapshot: &str, store: &str| {
+    let missing = cli.file("missing");
+    let governance = |store: &str, history: &str, record: &str| {
         let mut arguments = strings(&[
             "publish-governance",
             store,
@@ -494,61 +564,68 @@ fn an_unreadable_input_or_missing_store_is_refused_at_its_own_step() -> TestResu
             history,
             "--record",
             record,
-            "--trust-policy",
-            policy,
-            "--trust-snapshot",
-            snapshot,
         ]);
-        arguments.extend(cli.pins());
+        arguments.extend(cli.writing(store));
         arguments
     };
-    let absent = cli.file("absent");
-    let policy = cli.file("policy.ctp1");
-    let snapshot = cli.file("snapshot.tps1");
-    for arguments in [
-        governance(&absent, &junk, &policy, &snapshot, &store),
-        governance(&junk, &absent, &policy, &snapshot, &store),
-        governance(&junk, &junk, &absent, &snapshot, &store),
-        governance(&junk, &junk, &policy, &snapshot, &cli.file("missing")),
+    let cases = [
+        governance(&store, &absent, &junk),
+        governance(&store, &junk, &absent),
+        governance(&missing, &junk, &junk),
         [
-            governance(&junk, &junk, &policy, &snapshot, &store),
+            governance(&store, &junk, &junk),
             strings(&["--segment", &absent]),
         ]
         .concat(),
-    ] {
-        let result = run(&arguments)?;
-        assert_eq!(result.code, Some(1), "{arguments:?}: {}", result.stderr);
-    }
-    let mut verify = cli.verify(&store, false)?;
-    assert_eq!(verify.code, Some(1));
-    verify = run(&{
-        let mut arguments = strings(&[
-            "verify",
-            &store,
-            "--report-digest",
-            &hex(&cli.inputs.report.report_digest),
+        with_value(governance(&store, &junk, &junk), "--trust-policy", &absent)?,
+        with_value(publish, "--history-sequence", "7")?,
+        cli.verify_arguments(&store, false),
+        with_value(
+            cli.verify_arguments(&store, true),
             "--trust-policy",
             &absent,
-            "--trust-snapshot",
-            &snapshot,
-        ]);
-        arguments.extend(cli.pins());
-        arguments
+        )?,
+        cli.verify_arguments(&missing, false),
+        cli.remove_arguments(&missing, &hex(&[1; 32]), &hex(&[2; 32])),
+        [
+            strings(&["publish-report", &missing]),
+            cli.report_files(&missing, None).split_off(2),
+            cli.writing(&missing),
+        ]
+        .concat(),
+    ];
+    for arguments in cases {
+        let result = run(&arguments)?;
+        assert_eq!(result.code, Some(1), "{arguments:?}: {}", result.stderr);
+        assert!(result.stderr.starts_with("refused: "), "{}", result.stderr);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_chain_with_a_revocation_set_is_stored_with_its_nodes() -> TestResult {
+    let mut cli = Cli::new()?;
+    let store = cli.file("store");
+    let policy = policy_bytes(|policy| {
+        policy.revocation_set_root = revoke(&[(ConformanceRevocationKindV1::KeyId, [9; 32])]);
     })?;
-    assert_eq!(verify.code, Some(1));
-    let remove = run(&strings(&[
-        "remove",
-        &cli.file("missing"),
-        "--retention-record",
-        &hex(&[1; 32]),
-        "--profile-digest",
-        &hex(&[2; 32]),
-        "--today",
-        "2027-01-01",
-        "--current-stable-major",
-        "2",
-    ]))?;
-    assert_eq!(remove.code, Some(1));
+    fs::write(cli.sandbox.path("policy.ctp1"), &policy)?;
+    cli.inputs.pins.anchor.policy_digest = *blake3::hash(&policy).as_bytes();
+    let mut nodes = Vec::new();
+    for (number, node) in recorded_nodes().into_iter().enumerate() {
+        let name = format!("node-{number}.csn1");
+        fs::write(cli.sandbox.path(&name), node)?;
+        nodes.extend(strings(&["--revocation-node", &cli.file(&name)]));
+    }
+
+    let without_nodes = cli.init(&store)?;
+    assert_eq!(without_nodes.code, Some(1), "{}", without_nodes.stdout);
+    let init = run(&[cli.init_arguments(&store), nodes].concat())?;
+    assert_eq!(init.code, Some(0), "{}", init.stderr);
+    assert_eq!(
+        fs::read_dir(cli.sandbox.path("store/trust-revocation"))?.count(),
+        2
+    );
     Ok(())
 }
 
@@ -556,7 +633,7 @@ fn an_unreadable_input_or_missing_store_is_refused_at_its_own_step() -> TestResu
 fn an_input_file_is_refused_only_beyond_its_size_bound() -> TestResult {
     let cli = Cli::new()?;
     let store = cli.file("store");
-    run(&["init", &store])?;
+    cli.init(&store)?;
     let too_large = format!(
         "refused: {}\n",
         ConformancePublicationErrorV1::InputTooLarge
@@ -586,7 +663,7 @@ fn an_input_file_is_refused_only_beyond_its_size_bound() -> TestResult {
 fn a_release_the_evaluator_does_not_have_refuses_the_publication() -> TestResult {
     let cli = Cli::new()?;
     let store = cli.file("store");
-    run(&["init", &store])?;
+    cli.init(&store)?;
     let release = cli.sandbox.path("release.json");
     let malformed = ConformancePublicationErrorV1::EvaluatorRelease(
         EvaluatorReleaseErrorV1::BoundedParse(DsseParseErrorV1::Malformed),
@@ -632,52 +709,9 @@ fn a_release_the_evaluator_does_not_have_refuses_the_publication() -> TestResult
 }
 
 #[test]
-fn a_flag_that_cannot_be_read_is_a_usage_error_at_its_own_step() -> TestResult {
+fn a_flag_that_is_not_text_is_a_usage_error_at_its_own_step() -> TestResult {
     let cli = Cli::new()?;
     let store = cli.file("store");
-    let mut bad_at = files_for(&cli, &store, None);
-    let at = bad_at.len() - 1;
-    bad_at[at] = "tomorrow".to_owned();
-    let mut cases = vec![bad_at];
-    for command in ["publish-report", "publish-governance", "remove"] {
-        cases.push(strings(&[command, &store, "--bogus", "1"]));
-    }
-    cases.push(strings(&[
-        "remove",
-        &store,
-        "--retention-record",
-        &hex(&[1; 32]),
-        "--profile-digest",
-        "zz",
-    ]));
-    cases.push(strings(&[
-        "remove",
-        &store,
-        "--retention-record",
-        &hex(&[1; 32]),
-        "--profile-digest",
-        &hex(&[2; 32]),
-        "--today",
-        "2027-01-01",
-        "--current-stable-major",
-        "many",
-    ]));
-    let mut anchor = strings(&["verify", &store, "--report-digest", &hex(&[1; 32])]);
-    anchor.extend(strings(&[
-        "--operator-key",
-        &hex(&[1; 32]),
-        "--anchor-epoch",
-        "1",
-        "--anchor-digest",
-        "zz",
-        "--at",
-        "2027-01-15T08:00:00Z",
-    ]));
-    cases.push(anchor);
-    for arguments in cases {
-        let result = run(&arguments)?;
-        assert_eq!(result.code, Some(2), "{arguments:?}: {}", result.stderr);
-    }
     let digest = hex(&[1; 32]);
     let mut raw: Vec<OsString> = ["verify", &store, "--report-digest", &digest]
         .iter()
@@ -715,7 +749,7 @@ fn a_flag_that_cannot_be_read_is_a_usage_error_at_its_own_step() -> TestResult {
 fn each_epoch_may_bring_its_own_snapshot() -> TestResult {
     let cli = Cli::new()?;
     let store = cli.file("store");
-    run(&["init", &store])?;
+    cli.init(&store)?;
     let first = &cli.inputs.snapshots[0];
     let mut snapshot = TrustPolicySnapshotV1::from_canonical_cbor(first)?;
     snapshot.epoch += 1;
@@ -731,7 +765,7 @@ fn each_epoch_may_bring_its_own_snapshot() -> TestResult {
     let chain = strings(&["--trust-policy", &cli.file("newer.ctp1")]);
     let added = strings(&["--trust-snapshot", &cli.file("second.tps1")]);
 
-    let without = [files_for(&cli, &store, None), chain].concat();
+    let without = [cli.report_files(&store, None), cli.writing(&store), chain].concat();
     let missing = ConformancePublicationErrorV1::TrustBundle(
         ConformanceTrustAdmissionErrorV1::SnapshotMissing,
     );
