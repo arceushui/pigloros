@@ -332,7 +332,7 @@ impl QualifiedSqliteStoreV1 {
     ///
     /// A rotation keeps the `profile_id` and re-attaches the writer. Any other
     /// change detaches it, so every later call returns `false` and every
-    /// append is stale until the store is opened again. A binding that cannot
+    /// append to the still bound store is stale until it is opened again. A binding that cannot
     /// be read also returns `false` and leaves the writer as it was.
     pub fn follow_mode_binding(&mut self) -> bool {
         matches!(
@@ -1058,15 +1058,57 @@ mod tests {
         }
     }
 
-    /// A second, real writer on the installed file, past the pre-open
-    /// refusal of the ordinary constructors.
-    fn second_writer(fixture: &Fixture) -> TestResult<SqliteStore> {
-        Ok(SqliteStore::with_connection(
-            Connection::open(fixture.path(""))?,
+    const WRITER_PATH: &str = "PIGLOROS_TEST_MODE_WRITER_PATH";
+    const WRITER_CHANGE: &str = "PIGLOROS_TEST_MODE_WRITER_CHANGE";
+
+    /// Run `change` on the installed file in another process: the native
+    /// proof refuses a second connection in this one.
+    fn second_writer(fixture: &Fixture, change: &str) -> TestResult {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "sqlite::owner_store_binding::tests::second_writer_process",
+            ])
+            .env(WRITER_PATH, fixture.path(""))
+            .env(WRITER_CHANGE, change)
+            .status()?;
+        assert!(status.success());
+        Ok(())
+    }
+
+    /// The child of [`second_writer`]; does nothing in an ordinary run.
+    #[test]
+    fn second_writer_process() -> TestResult {
+        std::env::var_os(WRITER_PATH)
+            .zip(std::env::var(WRITER_CHANGE).ok())
+            .map_or(Ok(()), |(path, change)| {
+                write_as_second_process(Path::new(&path), &change)
+            })
+    }
+
+    fn write_as_second_process(path: &Path, change: &str) -> TestResult {
+        let mut writer = SqliteStore::with_connection(
+            Connection::open(path)?,
             None,
             Box::new(pos_crypto::chain::Blake3Hasher),
             0,
-        ))
+        );
+        let rotated = GatewayModeProfileRefV1::try_new("owner-store-binding-test", [8; 32])?;
+        let other = GatewayModeProfileRefV1::try_new("owner-store-binding-other", [9; 32])?;
+        let host = GatewayModeBindingHostV1::new();
+        match change {
+            "rotate" => {
+                writer.rotate_mode(host.authorize_rotation(profile()?, rotated)?)?;
+            }
+            "migrate" => {
+                writer.migrate_mode(host.authorize_migration(profile()?, other)?)?;
+            }
+            "migrate-back" => {
+                writer.migrate_mode(host.authorize_migration(other, profile()?)?)?;
+            }
+            sql => writer.conn.execute_batch(sql)?,
+        }
+        Ok(())
     }
 
     fn commit_check(
@@ -1080,9 +1122,7 @@ mod tests {
         let fixture = installed(true)?;
         let mut store = fixture.open()?;
         assert!(store.follow_mode_binding());
-        let to = GatewayModeProfileRefV1::try_new("owner-store-binding-test", [8; 32])?;
-        second_writer(&fixture)?
-            .rotate_mode(GatewayModeBindingHostV1::new().authorize_rotation(profile()?, to)?)?;
+        second_writer(&fixture, "rotate")?;
         assert!(matches!(
             commit_check(&mut store),
             Ok(Err(pos_core::error::CoreError::ModeBindingStale))
@@ -1097,12 +1137,9 @@ mod tests {
     fn a_profile_change_detaches_the_writer_for_good() -> TestResult {
         let fixture = installed(true)?;
         let mut store = fixture.open()?;
-        let other = GatewayModeProfileRefV1::try_new("owner-store-binding-other", [9; 32])?;
-        let host = GatewayModeBindingHostV1::new();
-        let mut writer = second_writer(&fixture)?;
-        writer.migrate_mode(host.authorize_migration(profile()?, other.clone())?)?;
+        second_writer(&fixture, "migrate")?;
         assert!(!store.follow_mode_binding());
-        writer.migrate_mode(host.authorize_migration(other, profile()?)?)?;
+        second_writer(&fixture, "migrate-back")?;
         assert!(!store.follow_mode_binding());
         assert!(matches!(
             commit_check(&mut store),
@@ -1116,8 +1153,9 @@ mod tests {
     fn a_removed_binding_is_not_followed() -> TestResult {
         let fixture = installed(true)?;
         let mut store = fixture.open()?;
-        Connection::open(fixture.path(""))?.execute_batch("DELETE FROM gateway_mode_binding")?;
+        second_writer(&fixture, "DELETE FROM gateway_mode_binding")?;
         assert!(!store.follow_mode_binding());
+        assert!(matches!(commit_check(&mut store), Ok(Ok(()))));
         store.close()?;
         Ok(())
     }
@@ -1126,8 +1164,7 @@ mod tests {
     fn an_unreadable_binding_leaves_the_writer_attached() -> TestResult {
         let fixture = installed(true)?;
         let mut store = fixture.open()?;
-        Connection::open(fixture.path(""))?
-            .execute_batch("DROP TABLE gateway_mode_binding_history")?;
+        second_writer(&fixture, "DROP TABLE gateway_mode_binding_history")?;
         assert!(!store.follow_mode_binding());
         assert!(matches!(commit_check(&mut store), Ok(Ok(()))));
         store.close()?;

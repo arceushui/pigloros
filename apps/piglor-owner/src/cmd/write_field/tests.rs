@@ -453,6 +453,41 @@ fn the_registry_runs_the_command() -> TestResult {
     Ok(())
 }
 
+const WRITER_PATH: &str = "PIGLOROS_TEST_OWNER_WRITER_PATH";
+
+/// Migrate the persisted binding from another process: the native proof
+/// refuses a second connection in this one.
+fn migrate_in_another_process(path: &std::path::Path) -> Result<(), CliError> {
+    std::env::current_exe()
+        .and_then(|executable| {
+            std::process::Command::new(executable)
+                .args(["--exact", "cmd::write_field::tests::second_writer_process"])
+                .env(WRITER_PATH, path)
+                .status()
+        })
+        .ok()
+        .filter(std::process::ExitStatus::success)
+        .map(drop)
+        .ok_or(CliError::InputUnreadable)
+}
+
+/// The child of [`migrate_in_another_process`]; does nothing in an ordinary run.
+#[test]
+fn second_writer_process() -> TestResult {
+    std::env::var_os(WRITER_PATH).map_or(Ok(()), |path| {
+        rusqlite::Connection::open(path)?.execute_batch(
+            "BEGIN IMMEDIATE;
+             INSERT INTO gateway_mode_binding_history
+                 (binding_epoch, profile_id, profile_digest, kind)
+                 VALUES (2, 'owner-commands-other', zeroblob(32), 3);
+             UPDATE gateway_mode_binding
+                 SET binding_epoch = 2, profile_id = 'owner-commands-other';
+             COMMIT;",
+        )?;
+        Ok(())
+    })
+}
+
 #[test]
 fn a_profile_change_refuses_the_write_before_its_ceremony() -> TestResult {
     let fixture = Installed::enrolled()?;
@@ -463,18 +498,7 @@ fn a_profile_change_refuses_the_write_before_its_ceremony() -> TestResult {
     let plaintext = weights("a");
     let field = registered_field(Some(TAG))?;
     let refused = Session::with(&mut env, &asked, |env, session| {
-        rusqlite::Connection::open(&path)
-            .and_then(|conn| {
-                conn.execute_batch(
-                    "INSERT INTO gateway_mode_binding_history
-                         (binding_epoch, profile_id, profile_digest, kind)
-                         VALUES (2, 'owner-commands-other', zeroblob(32), 3);
-                     UPDATE gateway_mode_binding
-                         SET binding_epoch = 2, profile_id = 'owner-commands-other';",
-                )
-            })
-            .ok()
-            .ok_or(CliError::InputUnreadable)?;
+        migrate_in_another_process(&path)?;
         super::write(env, session, asked.subject, (field, &plaintext))
     });
     assert_eq!(refused, Err(CliError::StoreUnavailable));
