@@ -412,20 +412,108 @@ demand, and answers one page of the entities of that cut.
 
 `POST /v1/decision-previews/{preview_id}/forks` (`createFork`), `GET /v1/forks/{fork_id}`
 (`getFork`), `POST /v1/decision-previews/{preview_id}/ensembles` (`createEnsemble`),
-`GET /v1/ensembles/{ensemble_id}` (`getEnsemble`), `POST /v1/replays` (`createReplay`) and
-`GET /v1/replays/{replay_id}` (`getReplay`) are Draft: no router registers them, their schemas are
+`GET /v1/ensembles/{ensemble_id}` (`getEnsemble`), `GET /v1/ensembles/{ensemble_id}/result`
+(`getEnsembleResult`), `POST /v1/replays` (`createReplay`) and `GET /v1/replays/{replay_id}`
+(`getReplay`) are Draft: no router registers them, their schemas are
 `x-pigloros-maturity: draft` and may still change by direct replacement, and no grant of theirs
 authorizes anything yet. Each has its own grant, `fork.create` and `fork.read`,
-`ensemble.create` and `ensemble.read`, `replay.create` and `replay.read`, with its own resource
-(`fork`, `fork.status`, ...), so a grant of one operation never authorizes another. Every
-operation is loopback-only. The acting entity is named in `x-piglor-actor-entity`, as for a
-Decision Preview.
+`ensemble.create`, `ensemble.read` and `ensemble.result.read`, `replay.create` and
+`replay.read`, with its own resource (`fork`, `fork.status`, ...), so a grant of one operation
+never authorizes another. Every operation is loopback-only. The acting entity is named in
+`x-piglor-actor-entity`, as for a Decision Preview.
 
 - **Resources.** A Fork, an ensemble and a Replay are named by their claim Event ID, which the
   `202` receipt returns in `operation_url`. A Fork is a generation-isolated Fork Timeline of the
   preview's factual Timeline at a Tick boundary; the parent is always that Timeline. An ensemble
-  is 2 to 16 Forks (`ensemble_forks`) that share one parent cut, profile and horizon, and at
-  least one is the declared adversarial condition: a label with no engine semantics.
+  is 2 to 16 member Forks (`ensemble_forks`) that share one parent cut, profile and horizon.
+- **Conditions.** An ensemble request lists 1 to 16 `conditions`, each with a `label`, a
+  `condition` and 0 to 1,024 `interventions`, and optionally `replicates` (1 to 16),
+  `reissue_content_mode` (`recorded`, the default, or `fresh`) and `min_complete` (1 to
+  `replicates`, which is its default). An absent `replicates` is the room's declared replicate
+  count, or 1 while the room revision has none. It also lists `measures` (see
+  **Measures**). Members are ordered by condition, then replicate index, with `ordinal`
+  contiguous from 0. Admission refuses each of these as
+  `422 admission-rejected`: fewer than 2 or more than 16 members; no `adversarial` condition
+  (a declared label with no engine semantics); two conditions without Interventions; a control
+  (the condition without Interventions) labelled `adversarial` or with `fresh`; `replicates`
+  above 1 without a control; a condition with more `replicates` than the control; `replicates`
+  above the deployment cap; and `min_complete` above `replicates`.
+- **Measures.** `measures` is required: 0 to 16 (`ensemble_measures`) distinct
+  `{state_schema_id, entity_id, field}` items. A measure's index is its position in the array.
+  `state_schema_id` and `entity_id` are those of a `getProjection` entry and `field` is a field
+  of its State. All three are open identifiers; the server accepts the following.
+
+  | `state_schema_id` | `field` | Source unit | Result `unit` |
+  |---|---|---|---|
+  | `world.body.v1` | `pos_x`, `pos_y`, `pos_z` | metre | `micrometre` |
+  | `world.body.v1` | `vel_lin_x`, `vel_lin_y`, `vel_lin_z` | metre per second | `micrometre-per-second` |
+
+  WOB1 `vel_lin_*` are metres per second.
+- **Conversion (`measure-micro-v1`).** The input is the `f32` of the entity's last projected WOB1
+  payload (canonical CBOR), never the JSON State. The exact rational `value * 1000000` is rounded
+  to the nearest integer, ties to even, with no intermediate rounding. A zero result is `0`
+  whatever the sign of the input. A result beyond B = 562,949,953,421,311
+  (`ensemble_measure_micro_abs`, a sixteenth of the JSON-safe range) is `OutOfRange`, and NaN and
+  the infinities are refused.
+- **Read point and provenance.** A `complete` member is read on its own Timeline, through the last
+  Event committed in its horizon Tick. Per member and measure the result gives `value_micro`,
+  `observed_seq` (the sequence of the projected Event the value came from) and
+  `observed_in_horizon_tick`, or `unavailable`: `out-of-range` or `entity-absent`. A member that
+  is not `complete` has none. A transient read failure writes no result, and the read is retried
+  later. `measures_outcome` is `complete`, or `failed` with `input-deleted` or
+  `internal-safe-failure`, never retryable, and then no value or statistic is given.
+- **Statistics.** Per condition and measure the result gives one distribution per label
+  (`strict` or `recorded`) and, when a condition mixed served models, one per model key:
+  `count`, `excluded`, `min`, `max`, `sum` and nearest-rank `quantiles` at 100,000, 250,000,
+  500,000, 750,000 and 900,000 parts per million, all null when `count` is 0. Paired differences
+  from the control give the same statistics per pair label and model keys; a pair is `strict`
+  only when both members are. A paired block's `excluded` counts the pairs whose two members are
+  both `complete` and either has no value, once each, with the treatment member's reason,
+  otherwise the control's; a pair with a member that is not `complete` is not counted. A measure
+  with fewer available values than the condition's `min_complete` is `insufficient-members`. A
+  sum or difference lies within ±(2^53 - 1).
+- **Measure admission.** In this order:
+
+  | Case | Step | Answer |
+  |---|---|---|
+  | `measures` absent or malformed, more than 16, duplicated, or an item with a missing or extra member | decode, before the next row | `400 invalid-request` |
+  | a non-empty `measures` while counterfactuals are not recorded | decode | `422 admission-rejected` |
+  | once they are: a `state_schema_id` or `field` outside the table above | decode, after the row above, before the claim | `422 admission-rejected` |
+  | a non-empty `measures` without a World-action grant on `parent_cut.timeline_id` | authority | `403 unauthorized` |
+  | an `entity_id` with no `world.body.v1` entry in the parent at the cut | the last check, after the Intervention, shape and recording-profile checks | `422 admission-rejected`, naming the measure index |
+  | that read exceeds five seconds | the same | `504` (retryable) |
+
+  Within the five seconds, a failing read answers as `getProjection` does, except that an erased
+  parent is `404` and a moved Timeline is `409 append-conflict`. An exact retry never reads.
+- **Not yet available.** Until the Gateway records counterfactuals, it also answers
+  `422 admission-rejected` to a condition without Interventions, a non-empty `measures`, and a
+  condition that carries `replicates`, `reissue_content_mode` or `min_complete` at all, even
+  with its default value. These refusals run right after decode, before the authority decision
+  and the claim, so such a body is never answered as an exact retry. Every admitted ensemble
+  then has one member per condition, and reports `tier` `strict`, `counterfactual_claim`
+  `profile-recomputation`, `people_after_cut` `absent`, `condition_index` equal to `ordinal`,
+  `replicate_index` 0 and `control_check` false.
+- **Labels.** A label or `rationale` of a Fork or ensemble holds no control character: U+0000
+  to U+001F and U+007F to U+009F are refused with `400 invalid-request` at decode. The labels
+  of the served operations keep their frozen v1 pattern.
+- **Tier and claim.** No request carries a tier: `profile_id` fixes it. A `Fork` and an
+  `Ensemble` require `tier` (`strict` or `recorded`), `counterfactual_claim`
+  (`profile-recomputation` or `recorded-counterfactual`) and `people_after_cut` (`absent` or
+  `held-fixed`). An ensemble item also requires `condition_index`, `replicate_index`,
+  `counterfactual_claim` and `control_check`, which is true only for the control's replicate 0.
+  An ensemble's `counterfactual_claim` is the weakest member claim, `profile-recomputation`
+  being stronger than `recorded-counterfactual`, excluding the `control_check` member. A
+  recorded Fork or ensemble is replayable exactly from its records; it is not recomputable by
+  another party, and deterministic claims do not apply to it.
+- **Result.** `getEnsembleResult` answers the ensemble's result: per member its claim, final
+  state and reached Tick, per condition and measure the integer statistics and the paired
+  differences from the control, and the control's replicate 0 check. Members that are not
+  `complete` are listed and excluded from the statistics. Statistics labelled strict use only
+  strict-claim members; the recorded control's replicate 0 of a strict ensemble contributes its
+  paired difference under the recorded label only. It reads in the order of the other
+  reads; an ensemble with no result yet is `404`. A reader whose grant no longer covers a World
+  action on the parent Timeline gets no per-member values or per-measure statistics; each
+  withheld `measures` member is named in `availability` as `unauthorized`.
 - **Admission.** The request records its claim and answers `202`; a worker creates each Fork
   Timeline and recomputes the suffix afterwards. The order is the Decision Preview's: decode
   (`400`, `413`, `415`), the authority decision and the Principal's in-flight slot (`429`), the
@@ -438,8 +526,9 @@ Decision Preview.
   retry re-checks both stored consents and answers `202` with the same bytes. `createReplay` has
   no erasure-composition check and no Intervention check.
 - **Profiles.** A Fork or ensemble accepts only the bound mode's `deterministic-*` profile with
-  an installed EPF1; `replay-v1` folds committed history only and every `live-*` profile is
-  refused, both with `409 incompatible-profile`. A Replay pairs `recorded-replay` with
+  an installed EPF1 (strict tier) and, once installed, the mode's recording profile (recorded
+  tier); `replay-v1` folds committed history only and every `live-*` profile is refused, both
+  with `409 incompatible-profile`. A Replay pairs `recorded-replay` with
   `replay-v1` and `profile-recomputation` with the mode's `deterministic-*` profile;
   `cross-profile-conformance` and every other pairing are `409 incompatible-profile`.
 - **Interventions.** A Fork has 1 to 1,024 Interventions (`interventions_per_fork`). Only `set`
@@ -859,6 +948,9 @@ URL, and the description's revision label is not part of the wire contract. The 
   (to the frozen registry and the frozen `Problem` `code` enumeration) and the golden examples
   of served operations. It never rewrites a frozen keyword, and the append-only check accepts
   exactly those additions. Do not edit `compatibility/` by hand.
+- `--freeze` refuses to serve a Fork or ensemble operation while their Draft schemas lack
+  `tier`, `counterfactual_claim`, `people_after_cut`, the ensemble item members, `conditions` or
+  `measures`, and refuses a served `getEnsemble` without a served `getEnsembleResult`.
 - Parameters are declared on each operation (not on the path item), each with a `schema`.
 - A golden example is `{name, operation_id, request, request_valid, response}`. An example of a
   request no route serves has a null `operation_id` and names its `method` and query-free

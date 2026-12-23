@@ -60,6 +60,7 @@ impl ErasureExecutionHostV1 {
         if self.store.host_store().take_store_busy() {
             self.state = HostStateV1::Closed;
             self.inventory = None;
+            self.fence_readiness = None;
             return ErasureHostErrorV1::RecoveryUnavailable;
         }
         self.poison();

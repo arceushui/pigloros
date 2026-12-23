@@ -2471,10 +2471,17 @@ impl Fixture {
                         trace: Rc::clone(&self.trace),
                         deadline,
                     };
+                    let started = Instant::now();
+                    let injected = self.surface.inject_posted_empty_fault(target, seal);
+                    pass(writeln!(
+                        std::io::stderr(),
+                        "NATIVE_POSTED_EMPTY_INJECT budget={:?} elapsed={:?} injected={}",
+                        deadline.saturating_duration_since(started),
+                        started.elapsed(),
+                        injected.is_ok()
+                    ));
                     self.handle = Some(pass(
-                        self.surface
-                            .inject_posted_empty_fault(target, seal)
-                            .map_err(|()| "empty-reply owned fault refused"),
+                        injected.map_err(|()| "empty-reply owned fault refused"),
                     ));
                     pass(self.observe_fault_until(
                         target,

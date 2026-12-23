@@ -55,6 +55,32 @@ ENSEMBLES = "/v1/decision-previews/{preview_id}/ensembles"
 PREVIEW_EVIDENCE = "/v1/decision-previews/{preview_id}/evidence"
 
 
+FORK_FAMILY = (
+    "createFork", "getFork", "createEnsemble", "getEnsemble", "getEnsembleResult"
+)
+
+
+def activated(*operation_ids: str) -> dict:
+    """The document with these Draft operations promoted to served."""
+    document = copy.deepcopy(DOCUMENT)
+    for item in document["paths"].values():
+        promote(item, operation_ids)
+    return document
+
+
+def promote(item: dict, operation_ids: tuple[str, ...]) -> None:
+    for operation in item.values():
+        if operation.get("operationId") in operation_ids:
+            operation["x-pigloros-status"] = "served"
+
+
+def document_node(document: dict, name: str, path: tuple[str, ...]) -> dict:
+    node = document["components"]["schemas"][name]
+    for part in path:
+        node = node[part]
+    return node
+
+
 def example(name: str) -> dict:
     loaded = checker.load(checker.EXAMPLES / f"{name}.json")
     if not isinstance(loaded, dict):
@@ -263,7 +289,7 @@ class CheckGatewayContractTest(unittest.TestCase):
         examples = [
             (name, item)
             for name, item in checker.load_examples()
-            if item["operation_id"] not in ("createEnsemble", "getEnsemble")
+            if item["operation_id"] not in FORK_FAMILY[2:]
             or item["response"]["status"] < 400
         ]
         with self.assertRaisesRegex(checker.ContractError, "family ensemble"):
@@ -781,6 +807,214 @@ class CheckGatewayContractTest(unittest.TestCase):
                 item["response"]["body"]["forks"][1]["ordinal"] = 0
         with self.assertRaisesRegex(checker.ContractError, "ordinals"):
             checker.check_examples(contract(), examples)
+
+    def assert_freeze_refused(self, document: dict, message: str) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            baseline = Path(directory) / "baseline.json"
+            with self.assertRaisesRegex(checker.ContractError, message):
+                checker.write_baseline(contract(document=document), baseline)
+            self.assertFalse(baseline.exists())
+
+    def test_fork_and_ensemble_freeze_with_their_members(self) -> None:
+        checker.check_freeze_members(contract(document=activated(*FORK_FAMILY)))
+
+    def test_the_freeze_requires_the_measure_and_result_members(self) -> None:
+        for row in (
+            ("EnsembleMeasure", (), ("state_schema_id", "entity_id", "field"), ()),
+            ("EnsembleResult", (), ("measures", "measures_outcome"), ()),
+        ):
+            with self.subTest(schema=row[0]):
+                self.assertIn(row, checker.FREEZE_MEMBERS)
+
+    def test_a_freeze_without_a_counterfactual_member_is_refused(self) -> None:
+        for name, path, required, optional in checker.FREEZE_MEMBERS:
+            for member in required + optional:
+                with self.subTest(schema=name, member=member):
+                    document = activated(*FORK_FAMILY)
+                    node = document_node(document, name, path)
+                    del node["properties"][member]
+                    self.assert_freeze_refused(document, f"lacks the member {member}")
+
+    def test_an_optional_disclosure_is_refused_at_freeze(self) -> None:
+        document = activated("getFork")
+        document["components"]["schemas"]["Fork"]["required"].remove("tier")
+        self.assert_freeze_refused(document, "Fork lacks the member tier")
+
+    def test_an_ensemble_is_frozen_with_its_result_route(self) -> None:
+        document = activated("createEnsemble", "getEnsemble")
+        self.assert_freeze_refused(document, "without getEnsembleResult")
+
+    def test_a_draft_fork_family_does_not_hold_back_a_freeze(self) -> None:
+        document = copy.deepcopy(DOCUMENT)
+        del document["components"]["schemas"]["Fork"]["properties"]["tier"]
+        checker.check_freeze_members(contract(document=document))
+
+    def test_no_request_carries_a_tier(self) -> None:
+        subject = contract()
+        for name, schema_name in (
+            ("draft-fork-admitted", "CreateForkRequest"),
+            ("draft-ensemble-admitted", "CreateEnsembleRequest"),
+        ):
+            schema = {"$ref": f"#/components/schemas/{schema_name}"}
+            body = example(name)["request"]["body"]
+            self.assertEqual(subject.schema_errors(body, schema), [])
+            self.assertTrue(subject.schema_errors({**body, "tier": "strict"}, schema))
+
+    def assert_control_characters_refused(
+        self, name: str, body: dict, holder: dict, member: str
+    ) -> None:
+        subject = contract()
+        schema = {"$ref": f"#/components/schemas/{name}"}
+        kept = holder.get(member, "label")
+        for character in ("\x1f", "\x7f", "\x80", "\x9f"):
+            with self.subTest(schema=name, member=member, character=character):
+                holder[member] = f"a{character}b"
+                self.assertTrue(subject.schema_errors(body, schema))
+        holder[member] = kept
+        self.assertEqual(subject.schema_errors(body, schema), [])
+
+    def test_no_fork_or_ensemble_label_holds_a_control_character(self) -> None:
+        fork = example("draft-fork-admitted")["request"]["body"]
+        ensemble = example("draft-ensemble-admitted")["request"]["body"]
+        read = example("draft-fork-complete")["response"]["body"]
+        for name, body, holder, member in (
+            ("CreateForkRequest", fork, fork, "label"),
+            ("CreateForkRequest", fork, fork["interventions"][0], "rationale"),
+            ("CreateEnsembleRequest", ensemble, ensemble["conditions"][0], "label"),
+            ("Fork", read, read, "label"),
+        ):
+            self.assert_control_characters_refused(name, body, holder, member)
+
+    def test_only_a_first_replicate_is_the_control_check(self) -> None:
+        subject = contract()
+        schema = {"$ref": "#/components/schemas/Ensemble"}
+        body = example("draft-ensemble-complete")["response"]["body"]
+        body["forks"][0]["control_check"] = True
+        self.assertEqual(subject.schema_errors(body, schema), [])
+        body["forks"][0]["replicate_index"] = 1
+        self.assertTrue(subject.schema_errors(body, schema))
+
+    def result_errors(self, body: dict) -> list[str]:
+        return contract().schema_errors(body, {"$ref": "#/components/schemas/EnsembleResult"})
+
+    def test_a_condition_short_of_members_reports_no_statistics(self) -> None:
+        body = example("draft-ensemble-result-measures")["response"]["body"]
+        measured = body["conditions"][1]["measures"][0]
+        measured["status"] = "insufficient-members"
+        self.assertTrue(self.result_errors(body))
+        measured.update(distributions=[], paired_differences=[])
+        self.assertEqual(self.result_errors(body), [])
+
+    def test_an_empty_partition_has_no_statistics(self) -> None:
+        body = example("draft-ensemble-result-measures")["response"]["body"]
+        block = body["conditions"][0]["measures"][0]["distributions"][0]
+        block["count"] = 0
+        self.assertTrue(self.result_errors(body))
+        block.update(min=None, max=None, sum=None, quantiles=None)
+        self.assertEqual(self.result_errors(body), [])
+
+    def test_only_a_complete_member_has_measures(self) -> None:
+        body = example("draft-ensemble-result-measures")["response"]["body"]
+        body["members"][1].update(state="failed", result_digest=None,
+                                  failure={"code": "counterfactual-incomplete", "retryable": False})
+        self.assertTrue(self.result_errors(body))
+        body["members"][1]["measures"] = []
+        self.assertEqual(self.result_errors(body), [])
+
+    def test_failed_measures_report_no_values(self) -> None:
+        body = example("draft-ensemble-result-measures")["response"]["body"]
+        body["measures_outcome"] = {"state": "failed", "code": "input-deleted", "retryable": False}
+        self.assertTrue(self.result_errors(body))
+        for item in body["conditions"] + body["members"]:
+            item["measures"] = []
+        self.assertEqual(self.result_errors(body), [])
+
+    def test_measures_are_absent_only_when_withheld(self) -> None:
+        body = example("draft-ensemble-result-withheld")["response"]["body"]
+        self.assertEqual(self.result_errors(body), [])
+        body["availability"] = {"state": "available", "withheld": []}
+        self.assertTrue(self.result_errors(body))
+
+    def test_a_measured_quantity_names_its_entity(self) -> None:
+        body = example("draft-ensemble-result-measures")["response"]["body"]
+        del body["measures"][0]["entity_id"]
+        self.assertTrue(self.result_errors(body))
+
+    def test_a_sum_of_sixteen_maximal_values_is_a_safe_integer(self) -> None:
+        schema = DOCUMENT["components"]["schemas"]["EnsembleDistribution"]["properties"]
+        self.assertEqual(schema["min"]["minimum"], -schema["max"]["maximum"])
+        self.assertLessEqual(16 * schema["max"]["maximum"], schema["sum"]["maximum"])
+        self.assertLessEqual(schema["sum"]["maximum"], checker.MAX_SAFE_INTEGER)
+
+    def assert_example_refused(self, name: str, changed: dict, message: str) -> None:
+        examples = [
+            (file_name, changed if item["name"] == name else item)
+            for file_name, item in checker.load_examples()
+        ]
+        with self.assertRaisesRegex(checker.ContractError, message):
+            checker.check_examples(contract(), examples)
+
+    def test_an_example_measure_is_inside_the_server_invariant(self) -> None:
+        name = "draft-ensemble-measures-admitted"
+        changed = example(name)
+        changed["request"]["body"]["measures"][0]["field"] = "orient_w"
+        self.assert_example_refused(name, changed, "outside the server invariant")
+        name = "draft-ensemble-result-measures"
+        changed = example(name)
+        changed["response"]["body"]["measures"][0]["conversion"] = "measure-micro-v2"
+        self.assert_example_refused(name, changed, "outside the server invariant")
+
+    def test_an_example_result_integer_is_json_safe(self) -> None:
+        self.assertEqual(checker.unsafe_integers({"a": [checker.MAX_SAFE_INTEGER, True]}), [])
+        self.assertEqual(len(checker.unsafe_integers({"a": [-checker.MAX_SAFE_INTEGER - 1]})), 1)
+
+    def test_an_unsafe_result_integer_refuses_its_example(self) -> None:
+        name = "draft-ensemble-result-measures"
+        changed = example(name)
+        measured = changed["response"]["body"]["conditions"][0]["measures"][0]
+        measured["distributions"][0]["sum"] = checker.MAX_SAFE_INTEGER + 1
+        self.assert_example_refused(name, changed, "is not a JSON-safe integer")
+
+    def test_a_paired_block_counts_its_excluded_pairs(self) -> None:
+        body = example("draft-ensemble-result-measures")["response"]["body"]
+        del body["conditions"][1]["measures"][0]["paired_differences"][0]["excluded"]
+        self.assertTrue(self.result_errors(body))
+
+    def test_people_withheld_follows_people_after_cut(self) -> None:
+        body = example("draft-ensemble-result")["response"]["body"]
+        body["people_after_cut"] = "held-fixed"
+        self.assertTrue(self.result_errors(body))
+        body["people_withheld"] = {"count": 1, "from_tick": 4}
+        self.assertEqual(self.result_errors(body), [])
+        body["people_after_cut"] = "absent"
+        self.assertTrue(self.result_errors(body))
+
+    def test_a_result_member_state_matches_its_digest_and_failure(self) -> None:
+        failure = {"code": "counterfactual-incomplete", "retryable": False}
+        stopped = {"state": "incomplete", "result_digest": None, "failure": failure}
+        for change in (
+            {"result_digest": None},
+            {"failure": failure},
+            {**stopped, "failure": None},
+            {**stopped, "result_digest": "0" * 64},
+        ):
+            with self.subTest(change=change):
+                body = example("draft-ensemble-result")["response"]["body"]
+                body["members"][0].update(change)
+                self.assertTrue(self.result_errors(body))
+        body = example("draft-ensemble-result")["response"]["body"]
+        body["members"][0].update(stopped)
+        self.assertEqual(self.result_errors(body), [])
+
+    def test_a_first_non_hit_may_have_no_section(self) -> None:
+        body = example("draft-ensemble-result")["response"]["body"]
+        body["control_check"] = {
+            "through_tick": 4,
+            "outcomes": [],
+            "first_non_hit": {"slot": "slot", "section": None},
+            "tainted_residents": 0,
+        }
+        self.assertEqual(self.result_errors(body), [])
 
     def test_an_exported_export_names_its_repro_manifest(self) -> None:
         subject = contract()
