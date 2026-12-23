@@ -1,0 +1,309 @@
+#![cfg(any(test, feature = "test-support"))]
+#![cfg(all(target_os = "linux", feature = "test-support"))]
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
+//! An owner command whose append meets a Gateway, in a second process, that
+//! holds its `BEGIN IMMEDIATE` on the same installed store.
+//!
+//! The Gateway is the test binary itself, re-executed with the store directory
+//! in its environment and an exact filter for `child_entry`. It takes the
+//! leased composition, reports on stdout once its transaction is open and
+//! keeps it open until a line arrives on stdin, so no test sleeps.
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use std::ffi::OsString;
+    use std::fs;
+    use std::io::{self, BufRead, BufReader, Write as _};
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::mpsc::{self, Receiver};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use piglor_owner::app::execute;
+    use piglor_owner::env::Env;
+    use piglor_owner::error::CliError;
+    use piglor_owner::test_support::{open_attached, Installed, SoftEnv, TestResult, MAIN};
+    use pos_core::{EntityId, Event, EventStore, Seq, SeqRange};
+    use pos_local_erasure_loader::local_principal::local_principal_consent_timeline;
+    use pos_store::owner_store_binding::{release_claimed_identity_for_test, OwnerStoreContextV1};
+    use pos_store::owner_store_composition::{
+        reclaim_retained_connections_for_test, release_retired_roots_in, OwnerStoreRootGuardV1,
+    };
+
+    const DIRECTORY: &str = "PIGLOROS_GATEWAY_PEER_DIRECTORY";
+    const HELD: &str = "PEER-HELD";
+    const DONE: &str = "PEER-DONE";
+    /// The bound on the wait for one line of a healthy peer, which answers at once.
+    const BOUND: Duration = Duration::from_mins(2);
+
+    /// A Gateway peer process, killed and reaped when dropped.
+    struct Peer {
+        child: Child,
+        lines: Receiver<String>,
+    }
+
+    impl Peer {
+        fn spawn(directory: &Path) -> TestResult<Self> {
+            let mut child = Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "tests::child_entry",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(DIRECTORY, directory)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?;
+            let stdout = child.stdout.take().ok_or("peer stdout is not piped")?;
+            let (sender, lines) = mpsc::channel();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if sender.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+            Ok(Self { child, lines })
+        }
+
+        /// The next line that starts with `prefix`; a peer that ends first fails.
+        fn line_with(&self, prefix: &str) -> TestResult<String> {
+            loop {
+                let line = self.lines.recv_timeout(BOUND)?;
+                if line.starts_with(prefix) {
+                    return Ok(line);
+                }
+            }
+        }
+
+        fn resume(&mut self) -> TestResult {
+            let stdin = self.child.stdin.as_mut().ok_or("peer stdin is not piped")?;
+            writeln!(stdin)?;
+            Ok(())
+        }
+
+        /// Wait for the peer's last line and its successful exit.
+        fn finish(mut self) -> TestResult {
+            self.line_with(DONE)?;
+            assert!(self.child.wait()?.success());
+            Ok(())
+        }
+    }
+
+    impl Drop for Peer {
+        fn drop(&mut self) {
+            self.child.kill().ok();
+            self.child.wait().ok();
+        }
+    }
+
+    /// The peer half of the test; a normal run of the binary has no directory.
+    #[test]
+    fn child_entry() -> TestResult {
+        let Ok(directory) = std::env::var(DIRECTORY) else {
+            return Ok(());
+        };
+        hold_a_write_transaction(Path::new(&directory))?;
+        say(DONE)
+    }
+
+    fn say(line: &str) -> TestResult {
+        writeln!(io::stdout(), "\n{line}")?;
+        Ok(())
+    }
+
+    fn await_parent() -> TestResult {
+        io::stdin().lock().read_line(&mut String::new())?;
+        Ok(())
+    }
+
+    /// Keep one guarded `BEGIN IMMEDIATE` open until the parent resumes.
+    fn hold_a_write_transaction(directory: &Path) -> TestResult {
+        let mut store = OwnerStoreRootGuardV1::lock_leased(directory, MAIN)?
+            .open(Arc::new(OwnerStoreContextV1::default()))?
+            .store;
+        store
+            .guarded(|_| {
+                say(HELD)
+                    .and_then(|()| await_parent())
+                    .map_err(|error| error.to_string())
+            })
+            .map_err(|error| format!("{error:?}"))??;
+        store.close().map_err(|_| "close")?;
+        Ok(())
+    }
+
+    /// The command environment that starts `gateway` when the grant's ceremony
+    /// opens: after the command composed its store and before it appends.
+    struct HoldAtCeremony {
+        env: SoftEnv,
+        directory: PathBuf,
+        gateway: Option<Peer>,
+    }
+
+    impl HoldAtCeremony {
+        fn hold(&self) -> TestResult<Peer> {
+            let peer = Peer::spawn(&self.directory)?;
+            peer.line_with(HELD)?;
+            Ok(peer)
+        }
+    }
+
+    impl Env for HoldAtCeremony {
+        type Port = <SoftEnv as Env>::Port;
+        type Clock = <SoftEnv as Env>::Clock;
+        type Random = <SoftEnv as Env>::Random;
+        type Terminal = <SoftEnv as Env>::Terminal;
+
+        fn harden(&mut self) -> Result<(), CliError> {
+            self.env.harden()
+        }
+
+        fn stdin_is_terminal(&self) -> bool {
+            self.env.stdin_is_terminal()
+        }
+
+        fn stdout_is_terminal(&self) -> bool {
+            self.env.stdout_is_terminal()
+        }
+
+        fn read_stdin(&mut self, limit: usize) -> Result<zeroize::Zeroizing<Vec<u8>>, CliError> {
+            self.env.read_stdin(limit)
+        }
+
+        fn write_stdout(&mut self, bytes: &[u8]) -> Result<(), CliError> {
+            self.env.write_stdout(bytes)
+        }
+
+        fn write_stderr(&mut self, bytes: &[u8]) {
+            self.env.write_stderr(bytes);
+        }
+
+        fn state_directory(&self) -> Result<PathBuf, CliError> {
+            self.env.state_directory()
+        }
+
+        fn authenticator(&mut self) -> Result<Self::Port, CliError> {
+            let peer = self
+                .hold()
+                .map_err(|_| CliError::AuthenticatorUnavailable)?;
+            self.gateway = Some(peer);
+            self.env.authenticator()
+        }
+
+        fn clock(&self) -> Self::Clock {
+            self.env.clock()
+        }
+
+        fn random(&mut self) -> Self::Random {
+            self.env.random()
+        }
+
+        fn terminal(&mut self) -> Result<Self::Terminal, CliError> {
+            self.env.terminal()
+        }
+    }
+
+    fn grant_arguments(fixture: &Installed) -> Vec<OsString> {
+        [
+            OsString::from("grant-consent"),
+            OsString::from(fixture.subject.inner().to_string()),
+            fixture.store_path().into_os_string(),
+        ]
+        .into()
+    }
+
+    fn grant_environment(fixture: &Installed, grantee: EntityId) -> SoftEnv {
+        let document = format!(
+            "[consent]\nsubject = \"{}\"\ngrantee = \"{grantee}\"\n\n\
+             [[consent.grants]]\npurpose = \"operation\"\nmodalities = 0\n\
+             min_geo_resolution = 0\nfork_permitted = false\nexport_permitted = true\n\
+             retention_days = 0\nexpiry_secs = 0\n",
+            fixture.subject
+        );
+        SoftEnv {
+            stdin: document.into_bytes(),
+            ..fixture.env()
+        }
+    }
+
+    fn grant(fixture: &Installed, grantee: EntityId) -> u8 {
+        execute(
+            &mut grant_environment(fixture, grantee),
+            grant_arguments(fixture),
+        )
+    }
+
+    fn store_directory(fixture: &Installed) -> TestResult<PathBuf> {
+        Ok(fixture
+            .store_path()
+            .parent()
+            .ok_or("store directory")?
+            .to_path_buf())
+    }
+
+    /// The consent Timeline, read from a copy of the store files so the installed
+    /// store is never opened a second time.
+    fn consent_events(fixture: &Installed) -> TestResult<Vec<Event>> {
+        let copy = tempfile::tempdir()?;
+        for entry in fs::read_dir(store_directory(fixture)?)? {
+            let path = entry?.path();
+            let named = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            if path.is_file() && named.starts_with(MAIN) {
+                fs::copy(&path, copy.path().join(named))?;
+            }
+        }
+        let store = open_attached(&copy.path().join(MAIN))?;
+        let range = SeqRange {
+            from: Seq::ZERO,
+            to: None,
+        };
+        Ok(store.read(local_principal_consent_timeline(), range)?)
+    }
+
+    /// Release what a refused command keeps until its process exits.
+    fn end_owner_process(fixture: &Installed) -> TestResult {
+        let directory = store_directory(fixture)?;
+        reclaim_retained_connections_for_test();
+        release_retired_roots_in(&directory);
+        let metadata = fs::metadata(fixture.store_path())?;
+        release_claimed_identity_for_test([metadata.dev(), metadata.ino()]);
+        Ok(())
+    }
+
+    #[test]
+    fn an_owner_append_against_a_held_gateway_transaction_refuses_without_effect() -> TestResult {
+        let fixture = Installed::enrolled()?;
+        let grantee = EntityId::new();
+        let mut env = HoldAtCeremony {
+            env: grant_environment(&fixture, grantee),
+            directory: store_directory(&fixture)?,
+            gateway: None,
+        };
+
+        let code = execute(&mut env, grant_arguments(&fixture));
+
+        let mut gateway = env.gateway.take().ok_or("the Gateway never held")?;
+        let writer = rusqlite::Connection::open(fixture.store_path())?;
+        writer.busy_timeout(Duration::ZERO)?;
+        assert!(writer.execute_batch("BEGIN IMMEDIATE").is_err());
+        drop(writer);
+        assert_eq!(code, 1);
+        assert_eq!(env.env.stderr, CliError::WriteRefused.line().into_bytes());
+        gateway.resume()?;
+        gateway.finish()?;
+        assert!(consent_events(&fixture)?.is_empty());
+
+        end_owner_process(&fixture)?;
+        assert_eq!(grant(&fixture, grantee), 0);
+        assert_eq!(consent_events(&fixture)?.len(), 1);
+        Ok(())
+    }
+}
