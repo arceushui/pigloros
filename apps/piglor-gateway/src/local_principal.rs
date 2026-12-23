@@ -990,6 +990,15 @@ pub fn provision_on_host(
     host: &mut ErasureExecutionHostV1,
     provision: &LocalPrincipalProvisionV1,
 ) -> io::Result<()> {
+    check_provisionable(host, provision).and_then(|()| provision_next_phase(host, provision))
+}
+
+/// The checks of [`provision_on_host`], which write nothing but attach the
+/// store's mode binding to it.
+pub(crate) fn check_provisionable(
+    host: &mut ErasureExecutionHostV1,
+    provision: &LocalPrincipalProvisionV1,
+) -> io::Result<()> {
     crate::mode_profile::attach_offline_writer_v1(host.gateway_mode_binding())
         .and_then(|mode| admit_in_mode(provision, mode))
         .map_err(io::Error::other)
@@ -1001,7 +1010,6 @@ pub fn provision_on_host(
                 .map_err(erasure_host_failure)
                 .and_then(|checked| checked.map_err(io::Error::other))
         })
-        .and_then(|()| provision_next_phase(host, provision))
 }
 
 /// ADR-134 §4 and D6: a store bound to a mode without network refuses a

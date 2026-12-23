@@ -261,6 +261,25 @@ async fn a_store_without_an_erasure_host_cannot_be_provisioned() {
 }
 
 #[tokio::test]
+async fn a_host_without_reconciled_fence_rows_is_not_provisioned() {
+    let world = world();
+    let host = ok(ErasureExecutionHostV1::open_verified_empty(
+        StoreConfig::Memory,
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    ));
+    let inputs = world.inputs(leased_consent_authority(generation(LEASE)));
+    let refused =
+        provision_local_principal_under_profile(host, inputs, ok(provision_document(&DOCUMENT)))
+            .await;
+    assert!(matches!(
+        refused,
+        Err(ProfileProvisionErrorV1::Startup(
+            ProfileStartupErrorV1::HostNotReconciled
+        ))
+    ));
+}
+
+#[tokio::test]
 async fn a_closed_gateway_cannot_be_provisioned() {
     let gateway = Gateway::new(Box::new(pos_store::memory::MemoryStore::new()));
     ok(gateway.shutdown().await);
@@ -300,14 +319,20 @@ const DOCUMENT: [crate::GatewayOperationV1; 3] = [
     crate::GatewayOperationV1::REVOKE_CONSENT,
 ];
 
+const ACTOR: &str = "01JC0GATEWAYQ0CA1ACT0R0000";
+
 fn provision_document(
     operations: &[crate::GatewayOperationV1],
 ) -> Result<LocalPrincipalProvisionV1, Box<dyn std::error::Error>> {
-    let actor = EntityId::from_ulid(Ulid::from_string("01JC0GATEWAYQ0CA1ACT0R0000")?);
-    let principal = PrincipalRefV1::try_new(
-        Ulid::from_string("01JC0GATEWAYQ0CA1PR1NC1PA1")?.to_bytes(),
-        "local",
-    )?;
+    provision_document_of("01JC0GATEWAYQ0CA1PR1NC1PA1", operations)
+}
+
+fn provision_document_of(
+    principal_id: &str,
+    operations: &[crate::GatewayOperationV1],
+) -> Result<LocalPrincipalProvisionV1, Box<dyn std::error::Error>> {
+    let actor = EntityId::from_ulid(Ulid::from_string(ACTOR)?);
+    let principal = PrincipalRefV1::try_new(Ulid::from_string(principal_id)?.to_bytes(), "local")?;
     let consent = LocalConsentDraftV1 {
         subject: actor,
         grantee: actor,
@@ -677,15 +702,120 @@ mod composed {
         let _release = Release(directory.path().to_owned());
         let (host, generation) = composed_host(directory.path());
         tamper_with_the_wal(directory.path());
+        let refused = start_profile_gateway(host, leased_inputs(generation), |authority| {
+            Ok(PluginRegistry::new().with_consent_authority(authority))
+        })
+        .await
+        .err();
+        assert!(matches!(
+            refused,
+            Some(ProfileStartupErrorV1::Binding(
+                LeasedAuthorityBindingErrorV1::Host(_)
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_refused_close_on_a_check_refusal_does_not_hide_the_error() {
+        let provision = ok(provision_document(&DOCUMENT));
+        let directory = phase_one_store(&provision);
+        let _release = Release(directory.path().to_owned());
+        let (host, generation) = composed_host(directory.path());
+        tamper_with_the_wal(directory.path());
         let refused =
             provision_local_principal_under_profile(host, leased_inputs(generation), provision)
                 .await;
         assert!(matches!(
             refused,
-            Err(ProfileProvisionErrorV1::Startup(
-                ProfileStartupErrorV1::Binding(LeasedAuthorityBindingErrorV1::Host(_))
-            ))
+            Err(ProfileProvisionErrorV1::Provision(_))
         ));
+    }
+
+    /// Every row of every table of the store in `directory`.
+    fn rows_of(directory: &Path) -> Vec<String> {
+        let connection = ok(rusqlite::Connection::open(directory.join(MAIN)));
+        let mut tables =
+            ok(connection
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"));
+        let names =
+            ok(ok(tables.query_map([], |row| row.get::<_, String>(0)))
+                .collect::<Result<Vec<_>, _>>());
+        names
+            .iter()
+            .flat_map(|name| {
+                let mut statement = ok(connection.prepare(&format!("SELECT * FROM \"{name}\"")));
+                let columns = statement.column_count();
+                let rows = ok(ok(statement.query_map([], |row| {
+                    (0..columns)
+                        .map(|column| row.get::<_, rusqlite::types::Value>(column))
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                }))
+                .collect::<Result<Vec<_>, _>>());
+                rows.into_iter()
+                    .map(|row| format!("{name} {row:?}"))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn revoked_in(directory: &Path) -> i64 {
+        let connection = ok(rusqlite::Connection::open(directory.join(MAIN)));
+        ok(connection.query_row(REVOKED, [], |row| row.get(0)))
+    }
+
+    /// Plant a pending revocation of `request`, provision `provision`, and
+    /// require a refusal that changed no row since the lease generation and
+    /// host recovery. The startup of a Gateway then completes the revocation,
+    /// so the refusal came before a write that was due.
+    async fn refused_before_recovery_writes(
+        directory: &Path,
+        request: &ConsentRevocationRequestV1,
+        provision: LocalPrincipalProvisionV1,
+    ) {
+        let (mut host, generation) = composed_host(directory);
+        plant_pending_on(&mut host, request, generation);
+        let before = rows_of(directory);
+        let refused =
+            provision_local_principal_under_profile(host, leased_inputs(generation), provision)
+                .await;
+        assert!(matches!(
+            refused,
+            Err(ProfileProvisionErrorV1::Provision(_))
+        ));
+        assert_eq!(rows_of(directory), before);
+        assert_eq!(revoked_in(directory), 0);
+        release_retired_roots_in(directory);
+        let gateway = composed_gateway(directory).await;
+        ok(gateway.shutdown().await);
+        drop(gateway);
+        assert_eq!(revoked_in(directory), 1);
+    }
+
+    #[tokio::test]
+    async fn a_store_of_another_principal_is_refused_before_recovery_writes() {
+        let recorded = ok(provision_document(&DOCUMENT));
+        let directory = phase_one_store(&recorded);
+        let _release = Release(directory.path().to_owned());
+        let actor = ok(Ulid::from_string(ACTOR));
+        let request = ConsentRevocationRequestV1 {
+            timeline: pos_local_erasure_loader::local_principal::local_principal_consent_timeline(),
+            subject_id: EntityId::from_ulid(actor),
+            grantee_id: EntityId::from_ulid(actor),
+            grant_seq: 1,
+        };
+        let other = ok(provision_document_of(
+            "01JC0GATEWAYQ0CA1PR1NC1PA2",
+            &DOCUMENT,
+        ));
+        refused_before_recovery_writes(directory.path(), &request, other).await;
+    }
+
+    #[tokio::test]
+    async fn a_store_of_an_unknown_mode_is_refused_before_recovery_writes() {
+        let (directory, request) = installed_with_grant();
+        let _release = Release(directory.path().to_owned());
+        let provision = ok(provision_document(&DOCUMENT));
+        refused_before_recovery_writes(directory.path(), &request, provision).await;
     }
 
     #[tokio::test]
