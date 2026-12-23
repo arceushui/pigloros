@@ -424,17 +424,14 @@ fn change_mode_after_the_first_grant(fixture: &Installed, profile_id: &str) -> T
 }
 
 /// The mode epoch each committed grant was written under.
-fn commit_epochs(fixture: &Installed) -> TestResult<Vec<u64>> {
+fn commit_epochs(fixture: &Installed) -> TestResult<Vec<i64>> {
     let conn = rusqlite::Connection::open(fixture.store_path())?;
     let mut statement =
         conn.prepare("SELECT binding_epoch FROM gateway_mode_commit_epochs ORDER BY rowid")?;
     let epochs = statement
-        .query_map([], |row| row.get::<_, i64>(0))?
+        .query_map([], |row| row.get(0))?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(epochs
-        .into_iter()
-        .map(u64::try_from)
-        .collect::<Result<_, _>>()?)
+    Ok(epochs)
 }
 
 #[test]

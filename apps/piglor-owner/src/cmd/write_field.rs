@@ -77,8 +77,8 @@ fn write<E: Env>(
         epoch,
         signing,
         mut keys,
-    } = subject::signer(session, subject)?;
-    session.follow_mode_binding()?;
+    } = subject::signer(session, subject)
+        .and_then(|signer| session.follow_mode_binding().map(|()| signer))?;
     let mut seams = session.root().seams();
     let entry = unlock_subject(
         &mut seams,

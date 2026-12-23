@@ -221,7 +221,9 @@ fn grant_one<E: Env>(
     document: &[u8],
     (grant, ordinal): (&Grant, u32),
 ) -> Result<(), CliError> {
-    unlock(env, session, request, context)?;
+    session
+        .follow_mode_binding()
+        .and_then(|()| unlock(env, session, request, context))?;
     let seams = session.root().seams();
     let mut nonces = seams.nonces;
     let outcome = append_owner_consent_grant(
@@ -254,7 +256,6 @@ fn unlock<E: Env>(
     request: &Request,
     context: &mut Context,
 ) -> Result<(), CliError> {
-    session.follow_mode_binding()?;
     let mut seams = session.root().seams();
     let entry = unlock_subject(&mut seams, request.subject_id(), context.epoch, || {
         bridge(env)
