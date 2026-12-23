@@ -79,6 +79,9 @@ const LOCAL_ERASURE_CREDENTIAL_DIRECTORY: &str =
     "/run/credentials/piglor-gateway-local-erasure-provision.service";
 const WORLD_BODIES_CREDENTIAL_DIRECTORY: &str =
     "/run/credentials/piglor-gateway-world-bodies-provision.service";
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+const STORE_INSTALL_CREDENTIAL_DIRECTORY: &str =
+    "/run/credentials/piglor-gateway-owner-store-install.service";
 const FORK_ADMISSION_SOCKET: &str = "/run/pigloros/fork-admission.sock";
 const OWNER_STORE_COMPILED: bool = cfg!(all(target_os = "linux", feature = "test-support"));
 const USAGE_SYNOPSIS: &str =
@@ -109,10 +112,45 @@ fn run_main(args: &[String]) -> Result<(), RunError> {
 }
 
 fn run_with_args(args: &[String]) -> Result<(), RunError> {
-    run_with_args_and_shutdown(
-        args,
-        Box::pin(shutdown_signal_from(tokio::signal::ctrl_c())),
-    )
+    run_with_args_and_shutdown(args, Box::pin(std::future::pending()))
+}
+
+/// Registers the signals that stop `serve`: `SIGINT` and, on Unix, the
+/// `SIGTERM` that `systemctl stop` sends. They are caught from this call on,
+/// inside a runtime; the returned future completes on the first.
+fn process_stop_signals() -> std::io::Result<impl Future<Output = ()> + Send> {
+    #[cfg(unix)]
+    {
+        interrupt_or(tokio::signal::unix::SignalKind::terminate())
+    }
+    #[cfg(not(unix))]
+    tokio::signal::windows::ctrl_c().map(|mut interrupt| async move {
+        interrupt.recv().await;
+    })
+}
+
+/// Registers `SIGINT` and `other`.
+#[cfg(unix)]
+fn interrupt_or(
+    other: tokio::signal::unix::SignalKind,
+) -> std::io::Result<impl Future<Output = ()> + Send> {
+    use tokio::signal::unix::{signal, SignalKind};
+    signal(SignalKind::interrupt())
+        .and_then(|interrupt| signal(other).map(|other| (interrupt, other)))
+        .map(|(mut interrupt, mut other)| async move {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = other.recv() => {}
+            }
+        })
+}
+
+/// Completes when `shutdown` does or a stop signal arrives.
+async fn first_stop(shutdown: ShutdownFuture, signals: impl Future<Output = ()>) {
+    tokio::select! {
+        () = shutdown => {}
+        () = signals => {}
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -175,12 +213,19 @@ fn run_with_args_and_shutdown_with_environment_and_credentials(
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            rt.block_on(serve_request(
-                &request,
-                credentials.as_deref(),
-                shutdown,
-                environment,
-            ))
+            // The signals are caught before the store is opened, so none
+            // ends the process without the managed close.
+            let _context = rt.enter();
+            process_stop_signals()
+                .map_err(RunError::from)
+                .and_then(|signals| {
+                    rt.block_on(serve_request(
+                        &request,
+                        credentials.as_deref(),
+                        first_stop(shutdown, signals),
+                        environment,
+                    ))
+                })
         }
         Some(
             command @ ("provision-local-fork-authority"
@@ -279,7 +324,11 @@ fn store_command(
     match args.get(1).map(String::as_str) {
         Some("migrate-mode") => Some(migrate_mode(&args[2..])),
         #[cfg(all(target_os = "linux", feature = "test-support"))]
-        Some("install-owner-store") => Some(install_owner_store(&args[2..], credential_directory)),
+        Some("install-owner-store") => Some(install_owner_store(
+            &args[2..],
+            credential_directory,
+            STORE_INSTALL_CREDENTIAL_DIRECTORY,
+        )),
         _ => None,
     }
 }
@@ -288,10 +337,32 @@ fn store_command(
 fn install_owner_store(
     arguments: &[String],
     credential_directory: Option<&Path>,
+    unit_directory: &str,
 ) -> Result<(), RunError> {
-    piglor_gateway::store_installation::execute(arguments, credential_directory)
+    install_credential_directory(arguments, credential_directory, unit_directory)
+        .and_then(|pinned| {
+            piglor_gateway::store_installation::execute(arguments, pinned.as_deref())
+                .map_err(Into::into)
+        })
         .map(|output| output_stdout!("{output}"))
-        .map_err(Into::into)
+}
+
+/// The installer unit's credential directory, or `None` for a wrong argument
+/// count, which reports the usage without needing the unit's credentials.
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+fn install_credential_directory(
+    arguments: &[String],
+    credential_directory: Option<&Path>,
+    unit_directory: &str,
+) -> Result<Option<PathBuf>, RunError> {
+    match arguments {
+        [_] => credential_directory_from(
+            credential_directory.map(|directory| directory.as_os_str().to_owned()),
+            unit_directory,
+        )
+        .map(Some),
+        _ => Ok(None),
+    }
 }
 
 fn migrate_mode(args: &[String]) -> Result<(), RunError> {
@@ -646,13 +717,6 @@ fn load_ledger_with_environment(
         environment.write_enabled,
     )
     .load(&piglor_ledger::today_utc())
-}
-
-async fn shutdown_signal_from<F>(signal: F)
-where
-    F: std::future::Future<Output = Result<(), std::io::Error>>,
-{
-    drop(signal.await);
 }
 
 /// ADR-134 §4 composition order: predicates 1 to 4 (pure configuration),
@@ -1028,6 +1092,10 @@ mod coverage_tests {
             .join("pigloros.gateway-revocation-signer");
         std::fs::write(&seed, [7_u8; 32])?;
         std::fs::set_permissions(&seed, std::fs::Permissions::from_mode(0o400))?;
+        let unit = credentials.path().to_string_lossy().into_owned();
+        let install = |path: &str| {
+            super::install_owner_store(&[path.to_owned()], Some(credentials.path()), &unit)
+        };
         let run = |arguments: &[&str]| {
             let mut args = vec![
                 "piglor-gateway".to_owned(),
@@ -1056,7 +1124,7 @@ mod coverage_tests {
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
         let main = directory.path().join("main.db");
         let path = main.to_string_lossy().into_owned();
-        let refused = run(&[path.as_str()])
+        let refused = install(path.as_str())
             .err()
             .ok_or("a missing main file was installed")?;
         assert_eq!(
@@ -1071,22 +1139,40 @@ mod coverage_tests {
                 std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))?;
             }
         }
-        run(&[path.as_str()])?;
+        let foreign = run(&[path.as_str()])
+            .err()
+            .ok_or("another credential directory was accepted")?;
+        assert_eq!(
+            foreign.to_string(),
+            "credential directory does not match its systemd unit"
+        );
+        assert!(!directory
+            .path()
+            .join(".pigloros-store-namespace-v1")
+            .exists());
+        install(path.as_str())?;
         assert!(directory
             .path()
             .join(".pigloros-store-namespace-v1")
             .is_dir());
-        let unavailable = super::store_command(
+        let unset = super::store_command(
             &[
                 "piglor-gateway".to_owned(),
                 "install-owner-store".to_owned(),
-                path,
+                path.clone(),
             ],
             None,
         )
         .ok_or("install-owner-store was not dispatched")?
         .err()
         .ok_or("a missing credential directory was accepted")?;
+        assert_eq!(
+            unset.to_string(),
+            "systemd credentials require CREDENTIALS_DIRECTORY"
+        );
+        let unavailable = piglor_gateway::store_installation::execute(&[path], None)
+            .err()
+            .ok_or("an installation without credentials was accepted")?;
         assert_eq!(unavailable.to_string(), "credential unavailable");
         Ok(())
     }
@@ -2431,9 +2517,31 @@ mod tests {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod shutdown_signal_tests {
+    #[cfg(unix)]
     #[tokio::test]
-    async fn completed_signal_is_observed_without_process_signals() {
-        super::shutdown_signal_from(async { Ok(()) }).await;
+    async fn a_signal_that_cannot_be_caught_is_reported() {
+        let kill = tokio::signal::unix::SignalKind::from_raw(9);
+        assert!(super::interrupt_or(kill).is_err());
+    }
+
+    /// Polls `stop` once, so the outcome depends on no clock and never hangs.
+    fn polled_once(stop: impl std::future::Future<Output = ()>) -> std::task::Poll<()> {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        std::future::Future::poll(std::pin::pin!(stop), &mut context)
+    }
+
+    #[test]
+    fn serve_stops_only_when_a_source_completes() {
+        let waiting = super::first_stop(Box::pin(std::future::pending()), std::future::pending());
+        assert_eq!(
+            polled_once(waiting),
+            std::task::Poll::Pending,
+            "serve stopped without a shutdown or a signal"
+        );
+        let shut_down = super::first_stop(Box::pin(async {}), std::future::pending());
+        assert_eq!(polled_once(shut_down), std::task::Poll::Ready(()));
+        let signalled = super::first_stop(Box::pin(std::future::pending()), async {});
+        assert_eq!(polled_once(signalled), std::task::Poll::Ready(()));
     }
 }
 
