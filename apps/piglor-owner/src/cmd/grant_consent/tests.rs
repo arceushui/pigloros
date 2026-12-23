@@ -470,7 +470,7 @@ fn a_profile_change_between_grants_refuses_before_the_next_ceremony() -> TestRes
 
 #[test]
 fn a_rotation_under_a_ceremony_refuses_that_grant_and_a_rerun_writes_it() -> TestResult {
-    let fixture = Installed::enrolled()?;
+    let fixture = Installed::enrolled_alone()?;
     let text = distinct_document(&fixture, 2);
     let mut env = fixture.env();
     env.before_authenticator = Some(change_mode_elsewhere(&fixture, "rotate"));
@@ -487,7 +487,7 @@ fn a_rotation_under_a_ceremony_refuses_that_grant_and_a_rerun_writes_it() -> Tes
 
 #[test]
 fn a_rotation_under_the_ceremony_of_a_stored_grant_is_not_success() -> TestResult {
-    let fixture = Installed::enrolled()?;
+    let fixture = Installed::enrolled_alone()?;
     let text = distinct_document(&fixture, 1);
     assert_eq!(run_document(&mut fixture.env(), &fixture, &text), Ok(()));
     let mut env = fixture.env();

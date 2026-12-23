@@ -1114,41 +1114,13 @@ mod tests {
         }
     }
 
-    const WRITER_PATH: &str = "PIGLOROS_TEST_MODE_WRITER_PATH";
-    const WRITER_CHANGE: &str = "PIGLOROS_TEST_MODE_WRITER_CHANGE";
-
-    /// Run `change` on the installed file in another process: the native
-    /// proof refuses a second connection in this one.
-    fn second_writer(fixture: &Fixture, change: &str) -> TestResult {
-        let status = std::process::Command::new(std::env::current_exe()?)
-            .args([
-                "--exact",
-                "sqlite::owner_store_binding::tests::second_writer_process",
-            ])
-            .env(WRITER_PATH, fixture.path(""))
-            .env(WRITER_CHANGE, change)
-            .status()?;
-        assert!(status.success());
-        Ok(())
-    }
-
-    /// The child of [`second_writer`]; does nothing in an ordinary run.
-    #[test]
-    fn second_writer_process() -> TestResult {
-        std::env::var_os(WRITER_PATH)
-            .zip(std::env::var(WRITER_CHANGE).ok())
-            .map_or(Ok(()), |(path, change)| {
-                write_as_second_process(Path::new(&path), &change)
-            })
-    }
-
-    fn write_as_second_process(path: &Path, change: &str) -> TestResult {
-        let mut writer = SqliteStore::with_connection(
-            Connection::open(path)?,
-            None,
-            Box::new(pos_crypto::chain::Blake3Hasher),
-            0,
-        );
+    /// Persist `change` as another writer would, leaving the handle's
+    /// attached epoch. It uses the handle's own connection: the native proof
+    /// refuses a second one in this process, and a child process would
+    /// inherit the `flock`s of tests running beside this one.
+    fn change_mode(store: &mut QualifiedSqliteStoreV1, change: &str) -> TestResult {
+        let writer: &mut SqliteStore = &mut store.native.store;
+        let attached = writer.mode_binding_epoch;
         let rotated = GatewayModeProfileRefV1::try_new("owner-store-binding-test", [8; 32])?;
         let other = GatewayModeProfileRefV1::try_new("owner-store-binding-other", [9; 32])?;
         let host = GatewayModeBindingHostV1::new();
@@ -1164,6 +1136,7 @@ mod tests {
             }
             sql => writer.conn.execute_batch(sql)?,
         }
+        writer.mode_binding_epoch = attached;
         Ok(())
     }
 
@@ -1181,7 +1154,7 @@ mod tests {
         let fixture = installed(true)?;
         let mut store = fixture.open()?;
         assert_eq!(store.follow_mode_binding(), OwnerModeCheckV1::Current);
-        second_writer(&fixture, "rotate")?;
+        change_mode(&mut store, "rotate")?;
         assert!(matches!(
             commit_check(&mut store),
             Ok(Err(pos_core::error::CoreError::ModeBindingStale))
@@ -1193,14 +1166,14 @@ mod tests {
         Ok(())
     }
 
-    /// Run `changes` in another process and require the handle to stay
+    /// Make `changes` to the persisted binding and require the handle to stay
     /// refused.
     fn assert_mode_refused(changes: &[&str]) -> TestResult {
         let fixture = installed(true)?;
         let mut store = fixture.open()?;
         changes
             .iter()
-            .try_for_each(|change| second_writer(&fixture, change))?;
+            .try_for_each(|change| change_mode(&mut store, change))?;
         assert_eq!(store.follow_mode_binding(), OwnerModeCheckV1::Refused);
         assert!(store.mode_refused());
         assert_eq!(store.follow_mode_binding(), OwnerModeCheckV1::Refused);
@@ -1229,10 +1202,10 @@ mod tests {
     fn an_epoch_behind_the_attached_one_refuses_the_handle() -> TestResult {
         let fixture = installed(true)?;
         let mut store = fixture.open()?;
-        second_writer(&fixture, "rotate")?;
+        change_mode(&mut store, "rotate")?;
         assert_eq!(store.follow_mode_binding(), OwnerModeCheckV1::Reattached);
-        second_writer(
-            &fixture,
+        change_mode(
+            &mut store,
             "UPDATE gateway_mode_binding SET binding_epoch = 1",
         )?;
         assert_eq!(store.follow_mode_binding(), OwnerModeCheckV1::Refused);

@@ -9,8 +9,8 @@ use std::io::{self, Cursor, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockWriteGuard, TryLockError};
+use std::time::{Duration, Instant};
 
 use pos_core::{
     EntityId, ErasureContainmentGateV1, EventStore, GatewayModeBindingHostV1,
@@ -295,6 +295,28 @@ pub struct Installed {
     pub device: MemoryHid,
     state: tempfile::TempDir,
     database: tempfile::TempDir,
+    /// Dropped last, after the directories.
+    gate: Box<dyn std::any::Any>,
+}
+
+/// A child process inherits every open `flock` until it starts its program, so
+/// a fixture whose test spawns one excludes every other fixture.
+static SPAWN_GATE: RwLock<()> = RwLock::new(());
+
+fn beside_others() -> Box<dyn std::any::Any> {
+    Box::new(SPAWN_GATE.read().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Polls, so that a waiting writer never blocks a test that takes a second
+/// shared fixture.
+fn alone() -> Box<dyn std::any::Any> {
+    loop {
+        match SPAWN_GATE.try_write() {
+            Ok(guard) => return Box::new(guard),
+            Err(TryLockError::Poisoned(poisoned)) => return Box::new(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
 }
 
 impl Drop for Installed {
@@ -505,6 +527,34 @@ impl Installed {
         Self::build(false, 1, true)
     }
 
+    /// [`Self::new`] for a test that calls
+    /// [`mode_writer::change_mode_elsewhere`].
+    ///
+    /// # Errors
+    /// Returns the failure of creating the directories or the store.
+    pub fn new_alone() -> TestResult<Self> {
+        let fixture = Self::empty_behind(alone())?;
+        fixture.provision(true, 1, true)?;
+        Ok(fixture)
+    }
+
+    /// [`Self::enrolled`] for a test that calls
+    /// [`mode_writer::change_mode_elsewhere`].
+    ///
+    /// # Errors
+    /// Returns the failure of the fixture or of the enrollment.
+    pub fn enrolled_alone() -> TestResult<Self> {
+        let fixture = Self::new_alone()?;
+        fixture.enroll()?;
+        Ok(fixture)
+    }
+
+    /// Whether no other fixture exists beside this one.
+    #[must_use]
+    pub fn runs_alone(&self) -> bool {
+        self.gate.is::<RwLockWriteGuard<'static, ()>>()
+    }
+
     fn build(installed: bool, roots: usize, consent_timeline: bool) -> TestResult<Self> {
         let fixture = Self::empty()?;
         fixture.provision(installed, roots, consent_timeline)?;
@@ -512,6 +562,10 @@ impl Installed {
     }
 
     fn empty() -> TestResult<Self> {
+        Self::empty_behind(beside_others())
+    }
+
+    fn empty_behind(gate: Box<dyn std::any::Any>) -> TestResult<Self> {
         let clock = FakeClock::start();
         Ok(Self {
             subject: EntityId::new(),
@@ -519,6 +573,7 @@ impl Installed {
             clock,
             state: private_directory()?,
             database: private_directory()?,
+            gate,
         })
     }
 
@@ -739,9 +794,11 @@ pub mod mode_writer {
     /// in another process.
     ///
     /// # Panics
-    /// The step panics when the other process fails.
+    /// Panics for a fixture that other tests run beside; the step panics when
+    /// the other process fails.
     #[must_use]
     pub fn change_mode_elsewhere(fixture: &Installed, change: &str) -> Box<dyn FnOnce()> {
+        assert!(fixture.runs_alone());
         let path = fixture.store_path();
         let change = change.to_owned();
         Box::new(move || {

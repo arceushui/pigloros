@@ -456,7 +456,7 @@ fn the_registry_runs_the_command() -> TestResult {
 
 #[test]
 fn a_profile_change_refuses_the_write_before_its_ceremony() -> TestResult {
-    let fixture = Installed::enrolled()?;
+    let fixture = Installed::enrolled_alone()?;
     let asked = request(&fixture);
     let mut env = fixture.env();
     env.authenticators_left = Some(0);
@@ -481,7 +481,7 @@ fn write_across(fixture: &Installed, change: &str) -> Result<(), CliError> {
 
 #[test]
 fn a_rotation_under_the_ceremony_refuses_the_append_and_a_rerun_writes() -> TestResult {
-    let fixture = Installed::enrolled()?;
+    let fixture = Installed::enrolled_alone()?;
     assert_eq!(
         write_across(&fixture, "rotate"),
         Err(CliError::StoreUnavailable)
@@ -494,7 +494,7 @@ fn a_rotation_under_the_ceremony_refuses_the_append_and_a_rerun_writes() -> Test
 
 #[test]
 fn a_profile_change_under_the_ceremony_refuses_the_append() -> TestResult {
-    let fixture = Installed::enrolled()?;
+    let fixture = Installed::enrolled_alone()?;
     assert_eq!(
         write_across(&fixture, "migrate"),
         Err(CliError::StoreUnavailable)
@@ -505,7 +505,7 @@ fn a_profile_change_under_the_ceremony_refuses_the_append() -> TestResult {
 
 #[test]
 fn a_rotation_under_the_ceremony_of_an_unchanged_value_is_not_success() -> TestResult {
-    let fixture = Installed::enrolled()?;
+    let fixture = Installed::enrolled_alone()?;
     write(&fixture, &weights("a"))?;
     assert_eq!(
         write_across(&fixture, "rotate"),

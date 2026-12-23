@@ -93,7 +93,7 @@ fn a_second_session_cannot_open_while_one_is_held() -> TestResult {
 
 #[test]
 fn a_refused_mode_binding_is_every_later_failure() -> TestResult {
-    let fixture = Installed::new()?;
+    let fixture = Installed::new_alone()?;
     let mut env = fixture.env();
     let request = fixture.request(Command::Enroll, None);
     let change = change_mode_elsewhere(&fixture, "migrate");
@@ -118,7 +118,7 @@ fn a_refused_mode_binding_is_every_later_failure() -> TestResult {
 
 #[test]
 fn an_operation_that_ignores_a_refused_mode_still_fails() -> TestResult {
-    let fixture = Installed::new()?;
+    let fixture = Installed::new_alone()?;
     let mut env = fixture.env();
     let request = fixture.request(Command::Enroll, None);
     let change = change_mode_elsewhere(&fixture, "migrate");
