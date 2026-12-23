@@ -341,10 +341,10 @@ jq -e '
     "authority_kind", "effective_timeline_position", "execution_profiles",
     "fixture_authority_key_id", "fixture_authority_public_key_hex", "lifecycle",
     "magic", "minimum_versions", "offline_valid_through",
-    "previous_trust_policy_snapshot_digest", "revoked_artifact_digests",
+    "previous_trust_policy_snapshot_digest", "replay_execution_profiles", "revoked_artifact_digests",
     "revoked_key_ids", "trust_policy_epoch", "trust_policy_id", "trust_roots", "version"
   ] | sort) and
-  all(.execution_profiles[];
+  all(.execution_profiles[], .replay_execution_profiles[];
     (keys | sort) == ([
       "allowed_operational_differences", "architecture_rules", "artifact_rules",
       "capability_ids", "deterministic_budgets", "maximum_evaluator_version",
@@ -923,7 +923,9 @@ jq -e '
   .previous_trust_policy_snapshot_digest == null and
   (.execution_profiles | length == 2) and
   ([.execution_profiles[].profile_id] | sort == ["deterministic-air-gapped-v1", "deterministic-local-v1"]) and
-  all(.execution_profiles[];
+  (.replay_execution_profiles | length == 1) and
+  .replay_execution_profiles[0].profile_id == "replay-v1" and
+  all(.execution_profiles[], .replay_execution_profiles[];
     .semantic_version == "1.0.0" and .network_allowed == false and
     .capability_ids == [] and
     (.architecture_rules | length > 0) and (.numeric_rules | length > 0) and
@@ -932,9 +934,12 @@ jq -e '
     (.deterministic_budgets | length == 8) and all(.deterministic_budgets[]; . > 0) and
     (.allowed_operational_differences | length <= 64) and
     .minimum_evaluator_version == "1.0.0" and .maximum_evaluator_version == "1.0.0" and
-    .previous_profile_digest == null and
+    .previous_profile_digest == null
+  ) and
+  all(.execution_profiles[];
     .reproducibility_classes == ["ProfileRecomputation", "CrossProfileConformance"]
-  )
+  ) and
+  .replay_execution_profiles[0].reproducibility_classes == ["RecordedReplay"]
 ' "${fixture_root}/support/draft-execution-authority.json" >/dev/null || {
   echo "invalid Draft execution-authority source" >&2
   exit 1
