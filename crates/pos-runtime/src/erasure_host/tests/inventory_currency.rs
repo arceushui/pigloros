@@ -183,6 +183,7 @@ fn a_reinstall_refused_as_busy_leaves_the_host_closed_until_the_next_sender() {
             Some(ErasureHostErrorV1::RecoveryUnavailable)
         );
         assert_eq!(host.status(), ErasureHostStatusV1::Closed);
+        assert_eq!(host.fence_readiness(), None);
 
         control.busy.store(false, Ordering::SeqCst);
         control
@@ -191,6 +192,7 @@ fn a_reinstall_refused_as_busy_leaves_the_host_closed_until_the_next_sender() {
         control.moved.store(false, Ordering::SeqCst);
         test_ok(host.command_sender());
         assert_eq!(host.status(), ErasureHostStatusV1::Ready);
+        assert!(host.fence_readiness().is_some());
 
         control.stale_begins.store(1, Ordering::SeqCst);
         control.busy.store(true, Ordering::SeqCst);
@@ -201,6 +203,7 @@ fn a_reinstall_refused_as_busy_leaves_the_host_closed_until_the_next_sender() {
         assert_eq!(result, Err(ErasureHostErrorV1::RecoveryUnavailable));
         assert!(!ran);
         assert_eq!(host.status(), ErasureHostStatusV1::Closed);
+        assert_eq!(host.fence_readiness(), None);
 
         control.busy.store(false, Ordering::SeqCst);
         control

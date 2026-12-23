@@ -12,6 +12,7 @@
 use std::{
     io,
     os::unix::net::{UnixListener, UnixStream},
+    sync::{Arc, RwLock},
 };
 
 use ciborium::value::Value;
@@ -30,8 +31,9 @@ use pos_store::{
 
 use crate::{
     executor::{
-        ForkAdmissionSubmissionErrorV1, ForkAdmissionSubmissionV1, ForkAdmissionSubmitterV1,
-        ForkClassifierRegistrationV1, ForkDeliveryMarkV1,
+        counterfactual::timelines::CounterfactualTimelinesV1, ForkAdmissionSubmissionErrorV1,
+        ForkAdmissionSubmissionV1, ForkAdmissionSubmitterV1, ForkClassifierRegistrationV1,
+        ForkDeliveryMarkV1,
     },
     host_timelines::HostTimelinesV1,
     local_fork_authentication::{
@@ -44,6 +46,9 @@ use crate::{
         LocalForkFrameErrorV1,
     },
 };
+
+/// The counterfactual Timelines the listener thread reads while they are filled.
+pub(super) type SharedCounterfactualTimelinesV1 = Arc<RwLock<CounterfactualTimelinesV1>>;
 
 /// The private commands the listener thread submits to the executor that
 /// owns the host: the five journal commands of ADR-109 revision 9, Decision 1
@@ -179,12 +184,14 @@ pub(super) struct LocalForkAdmissionCoordinatorV1 {
     /// The host Timelines of the store, which no Fork may name as its
     /// parent (ADR-136 §4a).
     host_timelines: HostTimelinesV1,
+    /// The counterfactual Timelines, which no Fork may name as its parent.
+    counterfactual_timelines: SharedCounterfactualTimelinesV1,
 }
 
 impl LocalForkAdmissionCoordinatorV1 {
     /// Bind the listener-thread authority to its journal submissions, to
-    /// the serve loop's stale-binding signal and to the store's host
-    /// Timelines.
+    /// the serve loop's stale-binding signal, to the store's host Timelines
+    /// and to the counterfactual Timelines.
     pub(super) const fn new(
         credentials: LocalForkAuthenticationCredentialsV1,
         host: ForkAdmissionHostRecordV1,
@@ -192,6 +199,7 @@ impl LocalForkAdmissionCoordinatorV1 {
         journal: Box<dyn LocalForkDeliveryJournalV1>,
         stale: std::sync::Arc<crate::mode_profile::GatewayModeStaleSignalV1>,
         host_timelines: HostTimelinesV1,
+        counterfactual_timelines: SharedCounterfactualTimelinesV1,
     ) -> Self {
         Self {
             credentials,
@@ -200,6 +208,7 @@ impl LocalForkAdmissionCoordinatorV1 {
             journal,
             stale,
             host_timelines,
+            counterfactual_timelines,
         }
     }
 
@@ -295,9 +304,8 @@ impl LocalForkAdmissionCoordinatorV1 {
     /// The authenticated FAC1 command of `request` from `peer`, or the code
     /// that refuses it before any FAC1 runs.
     ///
-    /// A host Timeline is no Fork parent (ADR-136 §4a, owner decision D10
-    /// on #1413): such a request is refused with the code of a parent the
-    /// store does not hold.
+    /// A host or counterfactual Timeline is no Fork parent: such a request is
+    /// refused with the code of a parent the store does not hold.
     fn admitted_command(
         &self,
         request: &LocalForkAdmissionRequestV1,
@@ -311,13 +319,23 @@ impl LocalForkAdmissionCoordinatorV1 {
             .and_then(|command| {
                 if request
                     .fork_parent()
-                    .is_some_and(|parent| self.host_timelines.contains(parent))
+                    .is_some_and(|parent| self.refuses_parent(parent))
                 {
                     Err(LocalForkAdmissionCodeV1::ParentChanged)
                 } else {
                     Ok(command)
                 }
             })
+    }
+
+    /// A poisoned set may be incomplete, so it refuses every parent.
+    fn refuses_parent(&self, parent: TimelineId) -> bool {
+        self.host_timelines.contains(parent)
+            || self
+                .counterfactual_timelines
+                .read()
+                .ok()
+                .is_none_or(|set| set.contains(parent))
     }
 
     /// Definite failures before FAC1 cannot retain a live Pending claim.
@@ -684,6 +702,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::executor::counterfactual::timelines::actor_results_root;
     use crate::local_fork_classifier_profile::test_profile_source;
     use pos_core::{
         EventStore as _, ForkAuthenticationPolicyV1, ForkClassifierSourceV1, Hash, TimelineId,
@@ -925,6 +944,7 @@ mod tests {
         session: Arc<ForkAdmissionAuthoritySessionV1>,
         classifier: Arc<Mutex<ClassifierAuthority>>,
         fault: Arc<Mutex<JournalFault>>,
+        counterfactual: SharedCounterfactualTimelinesV1,
     }
 
     fn fixture_over(store: MemoryStore, fault: JournalFault) -> TestResult<Fixture> {
@@ -966,6 +986,7 @@ mod tests {
             classifier: Arc::clone(&classifier),
             fault: Arc::clone(&fault),
         };
+        let counterfactual = SharedCounterfactualTimelinesV1::default();
         Ok(Fixture {
             coordinator: LocalForkAdmissionCoordinatorV1::new(
                 credentials,
@@ -974,11 +995,13 @@ mod tests {
                 Box::new(journal),
                 Arc::default(),
                 HostTimelinesV1::new(Some(test_erasure_host())),
+                Arc::clone(&counterfactual),
             ),
             store,
             session,
             classifier,
             fault,
+            counterfactual,
         })
     }
 
@@ -1994,6 +2017,99 @@ mod tests {
             .meta
             .fork_point
             .is_none_or(|(fork_parent, _)| !host_timelines.contains(&fork_parent))));
+        Ok(())
+    }
+
+    /// Create each Timeline and expect a Fork of it to be held.
+    #[cfg(target_os = "linux")]
+    fn create_fork_parents(fixture: &mut Fixture, parents: [TimelineId; 2]) -> TestResult {
+        for (operation, parent) in (111..).zip(parents) {
+            lock(&fixture.store).create_timeline_with_meta(pos_core::TimelineMeta {
+                id: parent,
+                mode: pos_core::TimelineMode::Live,
+                name: Some("counterfactual Timeline".to_owned()),
+                owner: None,
+                fork_point: None,
+            })?;
+            let request = shaped_fork_request(operation, parent, (40, 0, false));
+            assert_eq!(response_code(&fixture.submit(request, operation)?), 6);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn record_counterfactual_parents(
+        fixture: &Fixture,
+        actor: ulid::Ulid,
+        member: TimelineId,
+    ) -> TestResult {
+        let mut set = fixture
+            .counterfactual
+            .write()
+            .map_err(|_| io::Error::other("counterfactual set poisoned"))?;
+        set.insert_actor(actor);
+        set.insert_member(ulid::Ulid::from_bytes([8; 16]), 0, member);
+        drop(set);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_fork_parents_absent(fixture: &mut Fixture, parents: [TimelineId; 2]) -> TestResult {
+        for (operation, parent) in (113..).zip(parents) {
+            let request = shaped_fork_request(operation, parent, (40, 0, false));
+            let refused = fixture.submit(request, operation)?;
+            assert_eq!(response_code(&refused), 4);
+            assert!(refused.claim.is_none());
+        }
+        Ok(())
+    }
+
+    /// A results root or member Timeline is a Fork parent only until the
+    /// shared set records it, and is then answered like an absent parent.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn coordinator_refuses_a_counterfactual_timeline_as_fork_parent() -> TestResult {
+        let mut fixture = fixture(JournalFault::Passthrough)?;
+        assert_eq!(response_code(&fixture.submit(bind_request(110), 110)?), 0);
+        let actor = ulid::Ulid::from_bytes([7; 16]);
+        let member = TimelineId::new();
+        let parents = [actor_results_root(actor), member];
+        create_fork_parents(&mut fixture, parents)?;
+        record_counterfactual_parents(&fixture, actor, member)?;
+        assert_fork_parents_absent(&mut fixture, parents)
+    }
+
+    /// Create an ordinary Timeline and expect a Fork of it to be held.
+    #[cfg(target_os = "linux")]
+    fn held_ordinary_parent(fixture: &mut Fixture) -> TestResult<TimelineId> {
+        let parent = lock(&fixture.store).create_timeline("ordinary Fork parent")?;
+        let request = shaped_fork_request(121, parent.id(), (40, 0, false));
+        assert_eq!(response_code(&fixture.submit(request, 121)?), 6);
+        Ok(parent.id())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn poison_counterfactual_set(fixture: &Fixture) {
+        let poisoner = Arc::clone(&fixture.counterfactual);
+        let writer = std::thread::spawn(move || {
+            let _guard = poisoner.write();
+            std::panic::resume_unwind(Box::new("poison the counterfactual set"));
+        });
+        assert!(writer.join().is_err());
+    }
+
+    /// A set whose writer panicked refuses every parent.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn coordinator_refuses_every_fork_parent_once_the_set_is_poisoned() -> TestResult {
+        let mut fixture = fixture(JournalFault::Passthrough)?;
+        assert_eq!(response_code(&fixture.submit(bind_request(120), 120)?), 0);
+        let parent = held_ordinary_parent(&mut fixture)?;
+        poison_counterfactual_set(&fixture);
+        let request = shaped_fork_request(122, parent, (40, 0, false));
+        let refused = fixture.submit(request, 122)?;
+        assert_eq!(response_code(&refused), 4);
+        assert!(refused.claim.is_none());
         Ok(())
     }
 
