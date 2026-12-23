@@ -637,23 +637,9 @@ impl Installed {
     /// # Errors
     /// Returns the failure of the store or the registry.
     pub fn leave_startup_work(&self) -> TestResult {
-        let identity = KeyIdentityV1::new(
-            OwnerIdV1::new(subject_owner_id(EntityId::new())?)?,
-            KeyRoleV1::SubjectDataEncryption,
-            1,
-        );
-        let digest = Hash::from_bytes([11; 32]);
-        let request =
-            KeyDestructionRequestV1::new(identity, digest, authorization(&identity, false));
-        let staged = subject_owner_id(EntityId::new())?;
         let mut store = open_attached(&self.store_path())?;
-        register_key(&mut store, identity, digest)?;
-        store.begin_key_registry_destruction(request)?;
-        store.commit_subject_key_staging_record(
-            &SubjectKeyStagingIdentityV1::new(&staged, 1, &[9, 9, 9]),
-            local_principal_consent_timeline(),
-        )?;
-        Ok(())
+        leave_pending_destruction(&mut store)?;
+        leave_foreign_staging(&store)
     }
 
     /// The request of `command` for `subject`, which owns a root Timeline of
@@ -699,6 +685,28 @@ impl Installed {
             tag: tag.map(str::to_owned),
         }
     }
+}
+
+fn leave_pending_destruction(store: &mut SqliteStore) -> TestResult {
+    let identity = KeyIdentityV1::new(
+        OwnerIdV1::new(subject_owner_id(EntityId::new())?)?,
+        KeyRoleV1::SubjectDataEncryption,
+        1,
+    );
+    let digest = Hash::from_bytes([11; 32]);
+    let request = KeyDestructionRequestV1::new(identity, digest, authorization(&identity, false));
+    register_key(store, identity, digest)?;
+    store.begin_key_registry_destruction(request)?;
+    Ok(())
+}
+
+fn leave_foreign_staging(store: &SqliteStore) -> TestResult {
+    let staged = subject_owner_id(EntityId::new())?;
+    store.commit_subject_key_staging_record(
+        &SubjectKeyStagingIdentityV1::new(&staged, 1, &[9, 9, 9]),
+        local_principal_consent_timeline(),
+    )?;
+    Ok(())
 }
 
 fn authorization(identity: &KeyIdentityV1, own: bool) -> Hash {
