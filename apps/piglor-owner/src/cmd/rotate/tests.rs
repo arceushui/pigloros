@@ -1,3 +1,6 @@
+#![cfg(any(test, feature = "test-support"))]
+#![cfg(test)]
+
 use std::fs;
 
 use pos_core::{
@@ -5,6 +8,12 @@ use pos_core::{
     KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, OwnerIdV1,
 };
 use pos_crypto::subject_key::subject_owner_id;
+use pos_crypto::subject_nonce_ledger::SubjectStoreFileIdV1;
+use pos_owner_adapter::enrollment::{
+    EnrollmentStore, OwnerEnrollmentAdapter, RegistrationError, SubjectKeyRegistration,
+};
+use pos_owner_adapter::stores::QualifiedOwnerStores;
+use pos_owner_bridge::{BridgeError, OwnerError, OwnerErrorKind};
 use pos_store::sqlite::owner_subject_append::read_owner_key_registry;
 use pos_store::sqlite::SqliteStore;
 
@@ -380,5 +389,95 @@ fn a_failed_ceremony_registers_nothing() -> TestResult {
     );
     assert_eq!(artifacts(&fixture)?.len(), 2);
     assert_eq!(active_epoch(&fixture), Ok(1));
+    Ok(())
+}
+
+const LOST: OwnerError = OwnerError::new(OwnerErrorKind::DurableWrite);
+
+/// Registers for real, then reports the outcome as unknown.
+struct LostAcknowledgement<'store>(QualifiedOwnerStores<'store>);
+
+impl EnrollmentStore for LostAcknowledgement<'_> {
+    fn registry_epoch_ceiling(
+        &mut self,
+        owner_id: &str,
+        subject_id: EntityId,
+    ) -> Result<u64, OwnerError> {
+        self.0.registry_epoch_ceiling(owner_id, subject_id)
+    }
+
+    fn staged_epoch_ceiling(&mut self, owner_id: &str, epoch: u64) -> Result<u64, OwnerError> {
+        self.0.staged_epoch_ceiling(owner_id, epoch)
+    }
+
+    fn commit_staging_record(
+        &mut self,
+        owner_id: &str,
+        subject_id: EntityId,
+        epoch: u64,
+    ) -> Result<SubjectStoreFileIdV1, OwnerError> {
+        self.0.commit_staging_record(owner_id, subject_id, epoch)
+    }
+
+    fn register(&mut self, registration: &SubjectKeyRegistration) -> Result<(), RegistrationError> {
+        self.0.register(registration)?;
+        Err(RegistrationError::Unconfirmed(LOST))
+    }
+
+    fn delete_staging_record(&mut self, owner_id: &str, epoch: u64) -> Result<(), OwnerError> {
+        self.0.delete_staging_record(owner_id, epoch)
+    }
+}
+
+/// One rotation from epoch 1 whose registration commits and is reported lost.
+fn rotate_with_a_lost_acknowledgement(fixture: &Installed) -> Result<(), CliError> {
+    let request = fixture.request(Command::Rotate, None);
+    Session::with(&mut fixture.env(), &request, |env, session| {
+        let seams = session.root().seams();
+        let store = LostAcknowledgement(QualifiedOwnerStores::for_enrollment(
+            seams.store,
+            Enrollment::Rotation { active_epoch: 1 },
+        ));
+        let mut adapter = OwnerEnrollmentAdapter::open(
+            seams.lock,
+            request.subject_id(),
+            None,
+            store,
+            env.random(),
+        )?;
+        let context = adapter.context().clone();
+        let outcome = host::bridge(env)?.enroll(&context, &mut adapter);
+        assert_eq!(outcome, Err(BridgeError::Owner(LOST)));
+        Ok(())
+    })
+}
+
+/// The registered data key epochs of the subject and the active one.
+fn data_epochs(fixture: &Installed) -> TestResult<(Vec<u64>, u64)> {
+    let registry = stored_registry(fixture)?;
+    let owner = owner(fixture)?;
+    let mut epochs: Vec<u64> = registry
+        .key_records()
+        .filter(|record| {
+            record.identity.owner_id == owner
+                && record.identity.role == KeyRoleV1::SubjectDataEncryption
+                && record.private_material_digest.is_some()
+        })
+        .map(|record| record.identity.epoch)
+        .collect();
+    epochs.sort_unstable();
+    let active = registry
+        .active_key(&owner, KeyRoleV1::SubjectDataEncryption)
+        .ok_or("active")?;
+    Ok((epochs, active.identity.epoch))
+}
+
+#[test]
+fn a_rerun_after_an_unknown_outcome_adds_one_more_retained_epoch() -> TestResult {
+    let fixture = Installed::enrolled()?;
+    rotate_with_a_lost_acknowledgement(&fixture)?;
+    assert_eq!(data_epochs(&fixture)?, (vec![1, 2], 2));
+    assert_eq!(rotate(&fixture), Ok(()));
+    assert_eq!(data_epochs(&fixture)?, (vec![1, 2, 3], 3));
     Ok(())
 }

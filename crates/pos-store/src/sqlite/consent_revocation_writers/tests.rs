@@ -1608,6 +1608,7 @@ fn a_default_store_returns_busy_at_once_and_keeps_its_timeout() -> TestResult {
     Ok(())
 }
 
+mod frozen;
 mod inventory;
 mod pending;
 mod signing;

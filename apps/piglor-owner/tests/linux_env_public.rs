@@ -136,3 +136,22 @@ fn help_reaches_a_pipe_byte_for_byte() -> TestResult {
     assert_eq!(output.stdout, piglor_owner::command::HELP.as_bytes());
     Ok(())
 }
+
+#[test]
+fn a_process_without_a_controlling_terminal_is_refused_first() -> TestResult {
+    let output = Command::new("setsid")
+        .arg("--wait")
+        .arg(env!("CARGO_BIN_EXE_piglor-owner"))
+        .args(["enroll", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "store.db"])
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("HOME")
+        .stdin(Stdio::null())
+        .output()?;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        output.stderr,
+        CliError::InterfaceUnavailable.line().into_bytes()
+    );
+    Ok(())
+}

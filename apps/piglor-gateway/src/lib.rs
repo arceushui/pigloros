@@ -38,6 +38,10 @@ pub mod gateway_signer;
 // latter and `pub` the former.
 pub mod host_timelines;
 mod http;
+#[cfg(target_os = "linux")]
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod installed_store_refusal_tests;
 pub mod ledger_config;
 #[cfg(target_os = "linux")]
 pub mod local_erasure_composition;
@@ -64,6 +68,8 @@ pub mod local_fork_service;
 pub mod local_principal;
 pub mod mode_profile;
 pub mod operation;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+pub mod owner_mode_migration;
 pub mod owntracks;
 pub mod owntracks_http;
 pub mod problem;

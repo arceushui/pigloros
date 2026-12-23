@@ -15,12 +15,9 @@ const MAX_SYSCALL_NAMES: usize = 512;
 const MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_PKCS7_BYTES: usize = 1024 * 1024;
 
-/// Provider-neutral architecture discriminant.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum SandboxArchitecture {
-    /// AMD64/x86-64.
     X86_64,
-    /// AArch64/ARM64.
     Aarch64,
 }
 
@@ -41,7 +38,6 @@ impl SandboxArchitecture {
     }
 }
 
-/// Independently decoded architecture-qualified SCS1 syscall policy.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SandboxSyscallSet {
     pub architecture: SandboxArchitecture,
@@ -51,8 +47,6 @@ pub struct SandboxSyscallSet {
 }
 
 impl SandboxSyscallSet {
-    /// Decode and fully validate exact canonical SCS1 bytes.
-    ///
     /// # Errors
     /// Returns a closed protocol error for malformed, legacy, or inconsistent input.
     pub fn from_canonical_cbor(bytes: &[u8]) -> Result<Self, SandboxProviderProtocolError> {
@@ -81,16 +75,11 @@ impl SandboxSyscallSet {
     }
 }
 
-/// Closed evaluator execution mode used by LPS1.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SandboxExecutionMode {
-    /// Bounded Local network exchanges.
     Local,
-    /// No network authority.
     AirGapped,
-    /// Deterministic replay.
     Replay,
-    /// Deterministic fork.
     Fork,
 }
 
@@ -115,7 +104,6 @@ impl SandboxExecutionMode {
     }
 }
 
-/// One provider-neutral capability descriptor.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProviderCapability {
     pub capability_id: String,
@@ -123,14 +111,12 @@ pub struct ProviderCapability {
     pub minimum_strength: u64,
 }
 
-/// One exact LPS1 resource limit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SandboxLimit {
     pub limit_id: u8,
     pub value: u64,
 }
 
-/// One exact TCP endpoint capability.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NetworkCapability {
     pub capability_id: String,
@@ -140,7 +126,6 @@ pub struct NetworkCapability {
     pub response_maximum: u64,
 }
 
-/// Independently decoded signed provider manifest.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SandboxProviderManifest {
     pub provider_id: String,
@@ -164,8 +149,6 @@ pub struct SandboxProviderManifest {
 }
 
 impl SandboxProviderManifest {
-    /// Decode, bound-check, reorder-check, and verify the SPM1 self-digest.
-    ///
     /// # Errors
     /// Returns a closed protocol error for malformed or inconsistent input.
     pub fn from_canonical_cbor(bytes: &[u8]) -> Result<Self, SandboxProviderProtocolError> {
@@ -194,8 +177,6 @@ impl SandboxProviderManifest {
         manifest.validate(fields).map(|()| manifest)
     }
 
-    /// Verify SPM1 using a caller-authorized provider-release key.
-    ///
     /// # Errors
     /// Returns a closed protocol error when validation or verification fails.
     pub fn verify_signature(
@@ -280,7 +261,6 @@ impl SandboxProviderManifest {
     }
 }
 
-/// Independently decoded self-digested launch policy.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LaunchPolicy {
     pub policy_id: String,
@@ -292,8 +272,6 @@ pub struct LaunchPolicy {
 }
 
 impl LaunchPolicy {
-    /// Decode and fully validate exact canonical LPS1 bytes.
-    ///
     /// # Errors
     /// Returns a closed protocol error for malformed or inconsistent input.
     pub fn from_canonical_cbor(bytes: &[u8]) -> Result<Self, SandboxProviderProtocolError> {
@@ -349,7 +327,6 @@ impl LaunchPolicy {
     }
 }
 
-/// Closed role of one SIM1 GPT partition.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PartitionRole {
     RootData,
@@ -376,7 +353,6 @@ impl PartitionRole {
     }
 }
 
-/// Named SIM1 partition descriptor.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PartitionDescriptor {
     pub role: PartitionRole,
@@ -387,7 +363,6 @@ pub struct PartitionDescriptor {
     pub content_blake3_digest: [u8; 32],
 }
 
-/// Named bounded PKCS#7 proof.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Pkcs7Proof {
     pub der_length: u64,
@@ -395,7 +370,6 @@ pub struct Pkcs7Proof {
     pub der_bytes: Vec<u8>,
 }
 
-/// Independently decoded signed image manifest.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SignedImageManifest {
     pub image_id: String,
@@ -404,11 +378,9 @@ pub struct SignedImageManifest {
     pub root_image_blake3_digest: [u8; 32],
     pub partitions: [PartitionDescriptor; 3],
     pub root_hash_sha256: [u8; 32],
-    /// Exact 32-byte dm-verity salt written by systemd-repart.
     pub verity_salt: [u8; 32],
     pub root_hash_signature: Pkcs7Proof,
     pub signing_certificate_sha256: [u8; 32],
-    /// Exact kernel key description of the built-in release certificate.
     pub kernel_key_description: String,
     pub executable_path: String,
     pub executable_blake3_digest: [u8; 32],
@@ -420,8 +392,6 @@ pub struct SignedImageManifest {
 }
 
 impl SignedImageManifest {
-    /// Decode and fully validate exact canonical SIM1 bytes.
-    ///
     /// # Errors
     /// Returns a closed protocol error for malformed or inconsistent input.
     pub fn from_canonical_cbor(bytes: &[u8]) -> Result<Self, SandboxProviderProtocolError> {
@@ -452,8 +422,6 @@ impl SignedImageManifest {
         manifest.validate(fields).map(|()| manifest)
     }
 
-    /// Verify SIM1 using a caller-authorized image-project key.
-    ///
     /// # Errors
     /// Returns a closed protocol error when validation or verification fails.
     pub fn verify_signature(
