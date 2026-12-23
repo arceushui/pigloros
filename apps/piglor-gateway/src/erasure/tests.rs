@@ -331,33 +331,64 @@ impl Served {
     /// Wait until `actor`'s erasure `id` has its first receipt, and return
     /// every projection observed on the way.
     async fn receipted(&self, actor: EntityId, id: &str) -> TestResult<Vec<Value>> {
+        let (observed, _) = self.receipted_with_retries(actor, id).await?;
+        Ok(observed)
+    }
+
+    /// [`Self::receipted`], with the retried answers as well.
+    async fn receipted_with_retries(
+        &self,
+        actor: EntityId,
+        id: &str,
+    ) -> TestResult<(Vec<Value>, Vec<Answer>)> {
         let deadline = tokio::time::Instant::now() + DRIVE_DEADLINE;
         let mut observed = Vec::new();
+        let mut retried = Vec::new();
         loop {
-            if let Some(body) = self.projection(actor, id).await? {
-                observed.push(body);
+            let polled = self.projection(actor, id).await?;
+            match polled {
+                Ok(body) => observed.push(body),
+                Err(refused) => retried.push(refused),
             }
             if observed.last().is_some_and(has_receipt) {
-                return Ok(observed);
+                return Ok((observed, retried));
             }
             if tokio::time::Instant::now() > deadline {
                 let last = observed.last();
-                return Err(format!("the driver left the erasure at {last:?}").into());
+                let refused = retried.last().map(Answer::problem).transpose()?;
+                let stalled = format!("the driver left the erasure at {last:?}, {refused:?}");
+                return Err(stalled.into());
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }
 
-    /// One `getErasure` poll: the projection of a `200`, or `None` for a
+    /// The first projection `getErasure` serves `actor` for `id`.
+    async fn first_projection(&self, actor: EntityId, id: &str) -> TestResult<Value> {
+        let deadline = tokio::time::Instant::now() + DRIVE_DEADLINE;
+        loop {
+            let polled = self.projection(actor, id).await?;
+            match polled {
+                Ok(body) => return Ok(body),
+                Err(refused) if tokio::time::Instant::now() > deadline => {
+                    let problem = refused.problem()?;
+                    return Err(format!("getErasure kept answering {problem:?}").into());
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    }
+
+    /// One `getErasure` poll: the projection of a `200`, or the answer of a
     /// retryable `503`, which carries no projection.
-    async fn projection(&self, actor: EntityId, id: &str) -> TestResult<Option<Value>> {
+    async fn projection(&self, actor: EntityId, id: &str) -> TestResult<Result<Value, Answer>> {
         let answer = self.read(actor, id).await?;
         if answer.status == StatusCode::OK {
-            return answer.json().map(Some);
+            return answer.json().map(Ok);
         }
         let problem = answer.problem()?;
         if (problem.0, problem.2) == (StatusCode::SERVICE_UNAVAILABLE, true) {
-            return Ok(None);
+            return Ok(Err(answer));
         }
         Err(format!("getErasure answered {problem:?}").into())
     }
@@ -470,7 +501,7 @@ async fn an_exact_retry_answers_the_same_receipt_bytes(mode: ServeMode) -> TestR
         .await?;
     assert_eq!(admitted.status, StatusCode::ACCEPTED);
     let id = erasure_id(actor, "erasure-1")?.to_string();
-    let read = served.read(actor, &id).await?.json()?;
+    let read = served.first_projection(actor, &id).await?;
     let bundle = LocalErasureBundleV1::from_canonical_cbor(&served.world.bundle)?;
     assert_eq!(
         admitted.json()?,
@@ -877,7 +908,7 @@ async fn each_admission_wakes_the_driver_and_a_partial_failure_admits_the_next(
     let (served, driver) = Served::over(world, mode, compiled())?;
     for key in ["erasure-1", "erasure-2"] {
         let id = erasure_id(actor, key)?.to_string();
-        let body = served.read(actor, &id).await?.json()?;
+        let body = served.first_projection(actor, &id).await?;
         assert!(redaction_of(&body) >= Some(redacted), "{key}: {body}");
         assert_eq!(
             body["replay_claim"],
