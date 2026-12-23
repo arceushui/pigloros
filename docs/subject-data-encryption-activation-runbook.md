@@ -65,7 +65,7 @@ absolute path, mode `0700`, and the file mode `0400`, both owned by the effectiv
 | `install-owner-store` | `pigloros.gateway-revocation-signer` | 32 raw bytes (Ed25519 seed) | any directory that passes the checks above |
 | `serve --owner-store` | `pigloros.gateway-revocation-signer` | the same 32 bytes | `/run/credentials/piglor-gateway.service` |
 | `provision-local-principal` | `pigloros.local-principal` | TOML document, at most 16 KiB | `/run/credentials/piglor-gateway-local-principal-provision.service` |
-| `provision-local-principal --owner-store` | `pigloros.local-principal` **and** `pigloros.gateway-revocation-signer` | the document and the same 32 bytes | `/run/credentials/piglor-gateway-local-principal-provision.service` |
+| `provision-local-principal --owner-store` | `pigloros.local-principal` **and** `pigloros.gateway-revocation-signer` | the document and the same 32 bytes | `/run/credentials/piglor-gateway-owner-store-principal-provision.service` |
 
 `piglor-owner` reads no systemd credential.
 
@@ -77,8 +77,10 @@ Under `deploy/systemd`:
 
 - `piglor-gateway-local-principal-provision.service` already loads
   `pigloros.local-principal`.
-- No unit runs `install-owner-store` or `serve --owner-store`.
-- `piglor-gateway.service` cannot be used for `serve --owner-store` as it is. It passes
+- `deploy/systemd/owner-store` holds the units of the owner-store deployment, the installer,
+  the owner-store serve and `provision-local-principal --owner-store` included (see the Gateway
+  README; they do not work yet).
+- `deploy/systemd/piglor-gateway.service` cannot be used for `serve --owner-store` as it is. It passes
   `--require-local-fork-authority`, which is refused with `--owner-store`, and it loads three
   Fork credentials, while the owner-store serve accepts only the signer credential.
 
@@ -262,10 +264,12 @@ It takes 1 to 16 grants, and `subject` must equal the subject ID argument.
 ### 7.1 Second provisioning phase
 
 After `grant-consent` recorded the document's consents, stop `serve` and run the same document
-again, with the signer beside it in the provisioning unit's directory:
+again, with the signer beside it in the directory of this form's unit:
 
 ```bash
-UNIT=/run/credentials/piglor-gateway-local-principal-provision.service
+UNIT=/run/credentials/piglor-gateway-owner-store-principal-provision.service
+sudo install -d -m 0700 -o "$USER" "$UNIT"
+install -m 0400 /run/credentials/piglor-gateway-local-principal-provision.service/pigloros.local-principal "$UNIT/"
 install -m 0400 "$TEST/signer/pigloros.gateway-revocation-signer" "$UNIT/"
 CREDENTIALS_DIRECTORY=$UNIT "$GATEWAY" provision-local-principal --owner-store "$DB"
 ```
@@ -273,8 +277,8 @@ CREDENTIALS_DIRECTORY=$UNIT "$GATEWAY" provision-local-principal --owner-store "
 The command takes the store's lock and consent lease, recovers any interrupted consent
 revocation, commits the consent-bound grants and closes the store. It opens no route. While a
 `serve --owner-store` holds the store it refuses with `gateway consent lease held`. An exact
-retry is accepted. The shipped provisioning unit does not run this form. Remove the signer
-from the directory afterwards: the form without `--owner-store` accepts only the document.
+retry is accepted. The shipped unit for this form is
+`deploy/systemd/owner-store/piglor-gateway-owner-store-principal-provision.service`.
 
 ## 8. Real security key test
 
@@ -405,18 +409,16 @@ These are not specified or not implemented. Do not work around them on a real st
 1. **Service user against local seat.** The units run the Gateway as `pigloros`, with a
    `0700` state directory, while the owner needs the same effective user and a local seat
    for the key. No accepted text says how a deployment satisfies both.
-2. **No deployment units or NixOS module** for the installer or the owner-store serve.
-3. **No deployment unit for consent provisioning phase 2.** The shipped provisioning unit
-   loads only the document and runs the command without `--owner-store`.
-4. **Signer rotation or late registration** on an installed store has no command.
-5. **`SIGTERM`.** `serve` handles only `SIGINT`, and no unit sets `KillSignal`, so
+2. **No NixOS module** for the owner-store deployment.
+3. **Signer rotation or late registration** on an installed store has no command.
+4. **`SIGTERM`.** `serve` handles only `SIGINT`, and no unit sets `KillSignal`, so
    `systemctl stop` ends the process without the managed store close.
-6. **Credential directories created by systemd** have not been shown by any test to pass the
+5. **Credential directories created by systemd** have not been shown by any test to pass the
    mode and owner checks in section 4.
-7. **Consent quarantine** after startup is reported only as HTTP `503`; restart the Gateway.
+6. **Consent quarantine** after startup is reported only as HTTP `503`; restart the Gateway.
    No operator surface reports the cause.
-8. **Uninstall and backup/restore** of an installed store have no documented procedure.
-9. **Mode migration of an installed store.** `migrate-mode` opens the store the ordinary
+7. **Uninstall and backup/restore** of an installed store have no documented procedure.
+8. **Mode migration of an installed store.** `migrate-mode` opens the store the ordinary
    way, which an installed store refuses
    (`store execution-mode binding failed: gateway mode binding is unavailable`), although
    the serve refusal for a wrong `--profile` says to run it.

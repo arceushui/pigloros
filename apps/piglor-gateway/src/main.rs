@@ -83,6 +83,9 @@ const WORLD_BODIES_CREDENTIAL_DIRECTORY: &str =
 #[cfg(all(target_os = "linux", feature = "test-support"))]
 const STORE_INSTALL_CREDENTIAL_DIRECTORY: &str =
     "/run/credentials/piglor-gateway-owner-store-install.service";
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+const OWNER_STORE_PRINCIPAL_CREDENTIAL_DIRECTORY: &str =
+    "/run/credentials/piglor-gateway-owner-store-principal-provision.service";
 const FORK_ADMISSION_SOCKET: &str = "/run/pigloros/fork-admission.sock";
 const OWNER_STORE_COMPILED: bool = cfg!(all(target_os = "linux", feature = "test-support"));
 const USAGE_SYNOPSIS: &str =
@@ -364,8 +367,8 @@ fn owner_store_principal_arguments(args: &[String]) -> Option<&[String]> {
     }
 }
 
-/// `provision-local-principal --owner-store <sqlite-path>`, under the same
-/// systemd unit as the form over an ordinary store.
+/// `provision-local-principal --owner-store <sqlite-path>`, under its own
+/// systemd unit, which also loads the revocation signer.
 #[cfg(all(target_os = "linux", feature = "test-support"))]
 fn provision_owner_store_principal(
     arguments: &[String],
@@ -376,21 +379,23 @@ fn provision_owner_store_principal(
             "provision-local-principal --owner-store accepts exactly an SQLite path".into(),
         );
     };
-    credential_directory_from(credential_directory, LOCAL_PRINCIPAL_CREDENTIAL_DIRECTORY).and_then(
-        |directory| {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(RunError::from)
-                .and_then(|rt| {
-                    rt.block_on(provision_owner_store_local_principal(
-                        sqlite_path,
-                        &directory,
-                    ))
-                    .map_err(Into::into)
-                })
-        },
+    credential_directory_from(
+        credential_directory,
+        OWNER_STORE_PRINCIPAL_CREDENTIAL_DIRECTORY,
     )
+    .and_then(|directory| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(RunError::from)
+            .and_then(|rt| {
+                rt.block_on(provision_owner_store_local_principal(
+                    sqlite_path,
+                    &directory,
+                ))
+                .map_err(Into::into)
+            })
+    })
 }
 
 /// `provision-local-fork-authority <sqlite-path>`, `provision-local-principal
@@ -1602,16 +1607,28 @@ mod tests {
                 credentials.map(OsString::from),
             )
         };
-        let unit = Some(LOCAL_PRINCIPAL_CREDENTIAL_DIRECTORY);
+        let unit = Some(OWNER_STORE_PRINCIPAL_CREDENTIAL_DIRECTORY);
+        let shipped = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../deploy/systemd/owner-store")
+            .join(
+                Path::new(OWNER_STORE_PRINCIPAL_CREDENTIAL_DIRECTORY)
+                    .file_name()
+                    .ok_or("no unit name")?,
+            );
+        assert!(shipped.is_file());
         for arguments in [&[][..], &[database.as_str(), "extra"][..]] {
             let usage = run(arguments, unit).test_err()?;
             assert!(usage.to_string().contains("exactly an SQLite path"));
         }
         let direct = run(&[database.as_str()], None).test_err()?;
         assert!(direct.to_string().contains("CREDENTIALS_DIRECTORY"));
-        let wrong_unit =
-            run(&[database.as_str()], Some(GATEWAY_CREDENTIAL_DIRECTORY)).test_err()?;
-        assert!(wrong_unit.to_string().contains("does not match"));
+        for other in [
+            GATEWAY_CREDENTIAL_DIRECTORY,
+            LOCAL_PRINCIPAL_CREDENTIAL_DIRECTORY,
+        ] {
+            let wrong_unit = run(&[database.as_str()], Some(other)).test_err()?;
+            assert!(wrong_unit.to_string().contains("does not match"));
+        }
         let unavailable = run(&[database.as_str()], unit).test_err()?;
         assert!(unavailable.to_string().starts_with("credential "));
         assert!(!directory.path().join("gateway.db").exists());

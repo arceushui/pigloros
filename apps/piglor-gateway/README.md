@@ -187,7 +187,9 @@ phase records nothing.
 
 In `test-support` builds only, `provision-local-principal --owner-store <sqlite-path>` runs the
 next phase on an installed owner store, which the plain form cannot open. It runs only with the
-credential directory of the provisioning unit, which then holds exactly
+credential directory of
+[its unit](../../deploy/systemd/owner-store/piglor-gateway-owner-store-principal-provision.service),
+`/run/credentials/piglor-gateway-owner-store-principal-provision.service`, which holds exactly
 `pigloros.local-principal` and `pigloros.gateway-revocation-signer`. It holds the store's shared
 mode lock and consent lease, so it is refused while `serve --owner-store` runs, and it opens no
 route.
@@ -450,9 +452,9 @@ one who holds the active local seat: the owner store admits only its owner's use
 key is reachable only from that seat. A headless host with no such user is not supported, and no
 udev rule is shipped.
 
-These units do not work yet. `install-owner-store` and `serve --owner-store` exist only in
-`test-support` builds on Linux; a deployable build prints the usage for `install-owner-store` and
-exits 0. And the credential checks require a directory with mode `0700` owned by the service user,
+These units do not work yet. `install-owner-store`, `serve --owner-store` and
+`provision-local-principal --owner-store` exist only in `test-support` builds on Linux; a
+deployable build prints the usage for `install-owner-store`, exits 0, and refuses the other two. And the credential checks require a directory with mode `0700` owned by the service user,
 which systemd does not create, so a unit that loads a credential is refused.
 
 The units are in [`deploy/systemd/owner-store`](../../deploy/systemd/owner-store):
@@ -462,12 +464,13 @@ The units are in [`deploy/systemd/owner-store`](../../deploy/systemd/owner-store
 | 1 | [`piglor-gateway-owner-store-bootstrap.service`](../../deploy/systemd/owner-store/piglor-gateway-owner-store-bootstrap.service) | An ordinary `serve`, which creates the store and binds its [execution mode](#execution-mode) |
 | 2 | [`piglor-gateway-local-principal-provision.service`](../../deploy/systemd/owner-store/piglor-gateway-local-principal-provision.service) | Provisions the Local Principal |
 | 3 | [`piglor-gateway-owner-store-install.service`](../../deploy/systemd/owner-store/piglor-gateway-owner-store-install.service) | Installs the owner store |
-| 4 | [`piglor-gateway.service`](../../deploy/systemd/owner-store/piglor-gateway.service) | Serves the owner store |
+| 4 | [`piglor-gateway-owner-store-principal-provision.service`](../../deploy/systemd/owner-store/piglor-gateway-owner-store-principal-provision.service) | Commits the consent-bound grants; only for a document with [consents](#consents) |
+| 5 | [`piglor-gateway.service`](../../deploy/systemd/owner-store/piglor-gateway.service) | Serves the owner store |
 
-The second and fourth keep the names of the units in `deploy/systemd`, because each command accepts
+The second and fifth keep the names of the units in `deploy/systemd`, because each command accepts
 only the credential directory of its unit's name. A host installs one set, never both.
 
-Replace `<operator>` and `<operator group>` with the user and group, install the four units in
+Replace `<operator>` and `<operator group>` with the user and group, install the five units in
 `/etc/systemd/system`, and encrypt the two credentials, `pigloros.local-principal` (see
 [Local Principal](#local-principal)) and `pigloros.gateway-revocation-signer` (32 random bytes, an
 Ed25519 seed), into `/etc/credstore.encrypted` as shown there. Then, in this order, because an
@@ -482,7 +485,9 @@ installed store refuses an ordinary open:
    subject's one root Timeline with `POST /v1/timelines`; the owner commands need exactly one, and only a provisioned store accepts
    the request.
 4. `systemctl start piglor-gateway-owner-store-install.service`, which stops the bootstrap unit.
-5. `systemctl enable --now piglor-gateway.service`
+5. For a document with consents, `piglor-owner` records them (`enroll`, then `grant-consent`), then
+   `systemctl start piglor-gateway-owner-store-principal-provision.service`.
+6. `systemctl enable --now piglor-gateway.service`
 
 `piglor-owner` then runs in the operator's own login session, from a terminal, with the store path
 as its argument. The store and the credentials are not isolated from the operator's other

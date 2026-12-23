@@ -14,6 +14,9 @@ mod tests {
     const PRINCIPAL: &str = include_str!(
         "../../../deploy/systemd/owner-store/piglor-gateway-local-principal-provision.service"
     );
+    const CONSENTS: &str = include_str!(
+        "../../../deploy/systemd/owner-store/piglor-gateway-owner-store-principal-provision.service"
+    );
     const SIGNER_CREDENTIAL: &str = "LoadCredentialEncrypted=pigloros.gateway-revocation-signer:/etc/credstore.encrypted/pigloros.gateway-revocation-signer.cred";
     const PRINCIPAL_CREDENTIAL: &str = "LoadCredentialEncrypted=pigloros.local-principal:/etc/credstore.encrypted/pigloros.local-principal.cred";
 
@@ -32,7 +35,7 @@ mod tests {
 
     #[test]
     fn every_unit_runs_as_the_operator_over_the_private_owner_store_directory() {
-        for unit in [BOOTSTRAP, PRINCIPAL, INSTALL, SERVE] {
+        for unit in [BOOTSTRAP, PRINCIPAL, INSTALL, CONSENTS, SERVE] {
             require(
                 unit,
                 &[
@@ -87,9 +90,32 @@ mod tests {
             &["After=piglor-gateway-owner-store-bootstrap.service piglor-gateway-local-principal-provision.service"],
         );
         require(
+            CONSENTS,
+            &["After=piglor-gateway-owner-store-install.service"],
+        );
+        require(
             SERVE,
             &["After=network.target piglor-gateway-owner-store-install.service"],
         );
+    }
+
+    #[test]
+    fn the_consent_unit_provisions_the_installed_store_with_the_document_and_the_signer() {
+        require(
+            CONSENTS,
+            &[
+                "Type=oneshot",
+                "Conflicts=piglor-gateway-owner-store-bootstrap.service piglor-gateway.service",
+                "Before=piglor-gateway.service",
+                "PrivateNetwork=yes",
+                "ExecStart=/usr/bin/piglor-gateway provision-local-principal --owner-store /var/lib/pigloros-owner-store/gateway.db",
+            ],
+        );
+        assert_eq!(
+            starting_with(CONSENTS, "LoadCredential"),
+            [PRINCIPAL_CREDENTIAL, SIGNER_CREDENTIAL]
+        );
+        assert!(starting_with(CONSENTS, "[Install]").is_empty());
     }
 
     #[test]
