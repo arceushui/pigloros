@@ -79,6 +79,9 @@ const LOCAL_ERASURE_CREDENTIAL_DIRECTORY: &str =
     "/run/credentials/piglor-gateway-local-erasure-provision.service";
 const WORLD_BODIES_CREDENTIAL_DIRECTORY: &str =
     "/run/credentials/piglor-gateway-world-bodies-provision.service";
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+const STORE_INSTALL_CREDENTIAL_DIRECTORY: &str =
+    "/run/credentials/piglor-gateway-owner-store-install.service";
 const FORK_ADMISSION_SOCKET: &str = "/run/pigloros/fork-admission.sock";
 const OWNER_STORE_COMPILED: bool = cfg!(all(target_os = "linux", feature = "test-support"));
 const USAGE_SYNOPSIS: &str =
@@ -279,7 +282,11 @@ fn store_command(
     match args.get(1).map(String::as_str) {
         Some("migrate-mode") => Some(migrate_mode(&args[2..])),
         #[cfg(all(target_os = "linux", feature = "test-support"))]
-        Some("install-owner-store") => Some(install_owner_store(&args[2..], credential_directory)),
+        Some("install-owner-store") => Some(install_owner_store(
+            &args[2..],
+            credential_directory,
+            STORE_INSTALL_CREDENTIAL_DIRECTORY,
+        )),
         _ => None,
     }
 }
@@ -288,10 +295,32 @@ fn store_command(
 fn install_owner_store(
     arguments: &[String],
     credential_directory: Option<&Path>,
+    unit_directory: &str,
 ) -> Result<(), RunError> {
-    piglor_gateway::store_installation::execute(arguments, credential_directory)
+    install_credential_directory(arguments, credential_directory, unit_directory)
+        .and_then(|pinned| {
+            piglor_gateway::store_installation::execute(arguments, pinned.as_deref())
+                .map_err(Into::into)
+        })
         .map(|output| output_stdout!("{output}"))
-        .map_err(Into::into)
+}
+
+/// The installer unit's credential directory, or `None` for a wrong argument
+/// count, which reports the usage without needing the unit's credentials.
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+fn install_credential_directory(
+    arguments: &[String],
+    credential_directory: Option<&Path>,
+    unit_directory: &str,
+) -> Result<Option<PathBuf>, RunError> {
+    match arguments {
+        [_] => credential_directory_from(
+            credential_directory.map(|directory| directory.as_os_str().to_owned()),
+            unit_directory,
+        )
+        .map(Some),
+        _ => Ok(None),
+    }
 }
 
 fn migrate_mode(args: &[String]) -> Result<(), RunError> {
@@ -1028,6 +1057,10 @@ mod coverage_tests {
             .join("pigloros.gateway-revocation-signer");
         std::fs::write(&seed, [7_u8; 32])?;
         std::fs::set_permissions(&seed, std::fs::Permissions::from_mode(0o400))?;
+        let unit = credentials.path().to_string_lossy().into_owned();
+        let install = |path: &str| {
+            super::install_owner_store(&[path.to_owned()], Some(credentials.path()), &unit)
+        };
         let run = |arguments: &[&str]| {
             let mut args = vec![
                 "piglor-gateway".to_owned(),
@@ -1056,7 +1089,7 @@ mod coverage_tests {
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
         let main = directory.path().join("main.db");
         let path = main.to_string_lossy().into_owned();
-        let refused = run(&[path.as_str()])
+        let refused = install(path.as_str())
             .err()
             .ok_or("a missing main file was installed")?;
         assert_eq!(
@@ -1071,22 +1104,40 @@ mod coverage_tests {
                 std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))?;
             }
         }
-        run(&[path.as_str()])?;
+        let foreign = run(&[path.as_str()])
+            .err()
+            .ok_or("another credential directory was accepted")?;
+        assert_eq!(
+            foreign.to_string(),
+            "credential directory does not match its systemd unit"
+        );
+        assert!(!directory
+            .path()
+            .join(".pigloros-store-namespace-v1")
+            .exists());
+        install(path.as_str())?;
         assert!(directory
             .path()
             .join(".pigloros-store-namespace-v1")
             .is_dir());
-        let unavailable = super::store_command(
+        let unset = super::store_command(
             &[
                 "piglor-gateway".to_owned(),
                 "install-owner-store".to_owned(),
-                path,
+                path.clone(),
             ],
             None,
         )
         .ok_or("install-owner-store was not dispatched")?
         .err()
         .ok_or("a missing credential directory was accepted")?;
+        assert_eq!(
+            unset.to_string(),
+            "systemd credentials require CREDENTIALS_DIRECTORY"
+        );
+        let unavailable = piglor_gateway::store_installation::execute(&[path], None)
+            .err()
+            .ok_or("an installation without credentials was accepted")?;
         assert_eq!(unavailable.to_string(), "credential unavailable");
         Ok(())
     }
