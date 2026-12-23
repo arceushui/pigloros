@@ -25,10 +25,6 @@ REPOSITORY_FILE = re.compile(r'repository \+ "/([^"]+\.\w+)"')
 PROVENANCE = re.compile(r"^provenance_files=\(\n(.*?)^\)", re.MULTILINE | re.DOTALL)
 
 
-def without_comments(text: str) -> str:
-    return re.sub(r"(?m)(^|\s)#.*$", "", text)
-
-
 def guest_sources(root: pathlib.Path, guest: str) -> tuple[set[str], set[str]]:
     """Return the files reached by relative paths and those named from the root."""
     found: set[str] = set()
@@ -41,7 +37,7 @@ def guest_sources(root: pathlib.Path, guest: str) -> tuple[set[str], set[str]]:
         found.add(name)
         if not name.endswith(".nix"):
             continue
-        code = without_comments((root / name).read_text(encoding="utf-8"))
+        code = re.sub(r"(?m)^\s*#.*$", "", (root / name).read_text(encoding="utf-8"))
         named.update(REPOSITORY_FILE.findall(code))
         for path in RELATIVE_FILE.findall(code):
             pending.append(os.path.normpath(os.path.join(os.path.dirname(name), path)))
@@ -52,7 +48,7 @@ def recorded_files(script: str) -> set[str]:
     match = PROVENANCE.search(script)
     if match is None:
         raise AssertionError("the producer has no provenance_files list")
-    return set(without_comments(match.group(1)).split())
+    return set(re.sub(r"(?m)(^|\s)#.*$", "", match.group(1)).split())
 
 
 def pull_request_paths(workflow: str) -> list[str]:
@@ -97,7 +93,8 @@ class QemuGuestSources(unittest.TestCase):
             (root / "guest").mkdir()
             (root / "guest/guest.nix").write_text(
                 "# import ./unused.nix\n"
-                '[ (import ../shared.nix) ./run.sh (repository + "/data/a.json") ] # ./no.sh\n',
+                '[ (import ../shared.nix) ./run.sh (repository + "/data/a.json") ]\n'
+                'echo "case #1" ${./late.sh}\n',
                 encoding="utf-8",
             )
             (root / "shared.nix").write_text("import ./deep.nix\n", encoding="utf-8")
@@ -105,7 +102,7 @@ class QemuGuestSources(unittest.TestCase):
             self.assertEqual(
                 guest_sources(root, "guest/guest.nix"),
                 (
-                    {"guest/guest.nix", "shared.nix", "deep.nix", "guest/run.sh"},
+                    {"guest/guest.nix", "shared.nix", "deep.nix", "guest/run.sh", "guest/late.sh"},
                     {"data/a.json"},
                 ),
             )
