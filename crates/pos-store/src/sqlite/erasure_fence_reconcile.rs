@@ -22,7 +22,12 @@
 //!   verified one only when ADR-060's forward edges lead from the stored
 //!   lifecycle to it; the numeric order of the codes is never consulted.
 //!
-//! Everything else refuses and leaves the table untouched: a row the chains do
+//! No row may name a host Timeline: the Local Principal's consent and
+//! authority Timelines, and the Erasure Host Timeline of the store's erasure
+//! identity. All three follow from fixed derivations, so no bundle is read.
+//!
+//! Everything else refuses and leaves the table untouched: a stored row or a
+//! verified scope naming a host Timeline, a row the chains do
 //! not require (a row of a pre-freeze or unknown request, or an extra
 //! Timeline), a row ahead of or beside its verified lifecycle, and a row that
 //! does not parse. A fence is never deleted without `Rejected` proof. The
@@ -46,15 +51,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use pos_core::{
-    ErasureLifecycleV1, ErasureVerifiedInventoryV1, ErasureVerifiedStateV1, TimelineId,
+    local_erasure_host_timeline_v1, local_principal_authority_timeline,
+    local_principal_consent_timeline, ErasureLifecycleV1, ErasureReferenceV1,
+    ErasureVerifiedInventoryV1, ErasureVerifiedStateV1, TimelineId,
 };
 use rusqlite::{params, Connection, TransactionBehavior};
 
-use super::SqliteStore;
+use super::{local_erasure::read_store_identity, SqliteStore};
 
 const HEADS_SQL: &str = "SELECT request_digest, manifest_digest FROM erasure_records";
 const ROWS_SQL: &str =
     "SELECT timeline_id, erasure_request_id, lifecycle_code FROM erasure_fence_rows";
+const NAMES_SQL: &str = "SELECT EXISTS(SELECT 1 FROM erasure_fence_rows WHERE timeline_id = ?1)";
 const DELETE_SQL: &str = "DELETE FROM erasure_fence_rows WHERE erasure_request_id = ?1";
 const UPSERT_SQL: &str = "INSERT INTO erasure_fence_rows
          (timeline_id, erasure_request_id, lifecycle_code) VALUES (?1, ?2, ?3)
@@ -81,7 +89,8 @@ pub enum ErasureFenceReconcileErrorV1 {
     Unreadable,
     /// The inventory does not describe the store's current request heads.
     StaleInventory,
-    /// The rows and the verified chains contradict each other.
+    /// The rows and the verified chains contradict each other, or one of them
+    /// names a host Timeline.
     Contradictory,
 }
 
@@ -226,6 +235,49 @@ fn read_rows(conn: &Connection, limit: usize) -> rusqlite::Result<BTreeMap<RowKe
     })
 }
 
+/// The host Timelines of the store, which no fence row may name.
+fn host_timelines(conn: &Connection) -> Result<Vec<TimelineId>, ErasureFenceReconcileErrorV1> {
+    read_store_identity(conn)
+        .and_then(|identity| {
+            identity
+                .map(|identity| {
+                    local_erasure_host_timeline_v1(ErasureReferenceV1::from_digest(
+                        *identity.as_bytes(),
+                    ))
+                })
+                .transpose()
+        })
+        .or(Err(ErasureFenceReconcileErrorV1::Unreadable))
+        .map(|erasure_host| {
+            [
+                local_principal_consent_timeline(),
+                local_principal_authority_timeline(),
+            ]
+            .into_iter()
+            .chain(erasure_host)
+            .collect()
+        })
+}
+
+/// Refuse a stored or required row that names a host Timeline, before any
+/// write.
+fn require_no_host_timeline(
+    conn: &Connection,
+    plan: &Expectation,
+) -> Result<(), ErasureFenceReconcileErrorV1> {
+    host_timelines(conn).and_then(|hosts| {
+        hosts.iter().map(ToString::to_string).try_for_each(|host| {
+            conn.query_row(NAMES_SQL, params![host], |row| row.get::<_, bool>(0))
+                .map_err(unreadable)
+                .and_then(|stored| {
+                    (!stored && plan.expected.keys().all(|(timeline, _)| *timeline != host))
+                        .then_some(())
+                        .ok_or(ErasureFenceReconcileErrorV1::Contradictory)
+                })
+        })
+    })
+}
+
 /// Refuse any stored row the verified chains do not explain. The Rejected
 /// requests' rows are already deleted, so every remaining row must be required.
 fn require_explained(
@@ -270,6 +322,7 @@ fn reconcile(
 ) -> Result<(), ErasureFenceReconcileErrorV1> {
     require_current_heads(conn, inventory)
         .and_then(|()| expectation(inventory))
+        .and_then(|plan| require_no_host_timeline(conn, &plan).map(|()| plan))
         .and_then(|plan| {
             delete_cleared(conn, &plan)
                 .and_then(|()| read_rows(conn, plan.expected.len() + 1))
@@ -291,9 +344,9 @@ impl SqliteStore {
     /// a stored value cannot be read or written,
     /// [`ErasureFenceReconcileErrorV1::StaleInventory`] when a request head
     /// differs from the inventory's, and
-    /// [`ErasureFenceReconcileErrorV1::Contradictory`] when a row is not
-    /// explained by the verified chains or cannot advance to the verified
-    /// lifecycle.
+    /// [`ErasureFenceReconcileErrorV1::Contradictory`] when a row or a
+    /// verified scope names a host Timeline, or a row is not explained by the
+    /// verified chains or cannot advance to the verified lifecycle.
     pub fn reconcile_erasure_fence_rows(
         &mut self,
         inventory: &ErasureVerifiedInventoryV1,

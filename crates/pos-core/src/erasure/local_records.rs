@@ -316,6 +316,26 @@ pub fn local_erasure_host_timeline_v1(
     })
 }
 
+/// A host-owned root Timeline at the 128-bit prefix of a BLAKE3 derivation.
+fn fixed_host_timeline(context: &str) -> TimelineId {
+    let digest = blake3::derive_key(context, &[]);
+    let mut prefix = [0; 16];
+    prefix.copy_from_slice(&digest[..16]);
+    TimelineId::from_ulid(ulid::Ulid::from_bytes(prefix))
+}
+
+/// The Local Principal's authority Timeline, the same in every store.
+#[must_use]
+pub fn local_principal_authority_timeline() -> TimelineId {
+    fixed_host_timeline("pigloros gateway local principal authority timeline v1")
+}
+
+/// The Local Principal's consent Timeline, the same in every store.
+#[must_use]
+pub fn local_principal_consent_timeline() -> TimelineId {
+    fixed_host_timeline("pigloros gateway local principal consent timeline v1")
+}
+
 /// `CA("ELEXV1", [executor_id, version])`, the ELB1 `executor_version_digest`
 /// of one executor version.
 ///

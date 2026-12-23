@@ -130,7 +130,7 @@ fn bundle() -> LocalErasureBundleV1 {
         tps1: ErasureReferenceV1::from_digest([0x54; 32]),
         store_identity: ErasureReferenceV1::from_digest(STORE_IDENTITY),
         authority_registry_digest: ErasureReferenceV1::from_digest(REGISTRY),
-        host_timelines: erasure_host_timelines(),
+        host_timelines: required_host_timelines(),
         policy: LOCAL_ERASURE_POLICY_REFERENCE_V1,
         owners: Vec::new(),
         execution_binding: execution_binding(),
@@ -145,9 +145,13 @@ fn bundle() -> LocalErasureBundleV1 {
     }
 }
 
-/// The Erasure Host Timeline of the fixture store identity.
-fn erasure_host_timelines() -> Vec<TimelineId> {
+/// The host Timelines of the fixture store identity that composition
+/// requires: its Erasure Host Timeline and the consent Timeline.
+fn required_host_timelines() -> Vec<TimelineId> {
     pos_core::local_erasure_host_timeline_v1(ErasureReferenceV1::from_digest(STORE_IDENTITY))
+        .into_iter()
+        .chain([pos_core::local_principal_consent_timeline()])
+        .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect()
 }
@@ -396,7 +400,7 @@ fn a_bundle_for_another_policy_or_executor_is_a_mismatch() -> TestResult {
 #[test]
 fn a_bundle_without_its_erasure_host_timeline_is_a_mismatch() -> TestResult {
     let mut store = provisioned_store()?;
-    assert_eq!(erasure_host_timelines().len(), 1);
+    assert_eq!(required_host_timelines().len(), 2);
     let mut listed = bundle();
     listed
         .host_timelines
@@ -407,7 +411,10 @@ fn a_bundle_without_its_erasure_host_timeline_is_a_mismatch() -> TestResult {
     let case = Case::signed(&listed, &bundle_root(), &[])?;
     assert!(case.compose(&mut store).is_ok());
     let mut omitted = bundle();
-    omitted.host_timelines = vec![TimelineId::from_ulid(Ulid::nil())];
+    omitted.host_timelines = vec![
+        TimelineId::from_ulid(Ulid::nil()),
+        pos_core::local_principal_consent_timeline(),
+    ];
     let mut case = Case::signed(&omitted, &bundle_root(), &[])?;
     assert_eq!(
         case.refusal(&mut store),
@@ -419,7 +426,27 @@ fn a_bundle_without_its_erasure_host_timeline_is_a_mismatch() -> TestResult {
         Some(LocalErasureCompositionErrorV1::BundleMismatch)
     );
     // Another store's Erasure Host Timeline is not this store's.
-    omitted.host_timelines = vec![pos_core::local_erasure_host_timeline_v1(reference(0x5f))?];
+    omitted.host_timelines = vec![
+        pos_core::local_erasure_host_timeline_v1(reference(0x5f))?,
+        pos_core::local_principal_consent_timeline(),
+    ];
+    omitted.host_timelines.sort_unstable();
+    let case = Case::signed(&omitted, &bundle_root(), &[])?;
+    assert_eq!(
+        case.refusal(&mut store),
+        Some(LocalErasureCompositionErrorV1::BundleMismatch)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_bundle_without_the_consent_timeline_is_a_mismatch() -> TestResult {
+    let mut store = provisioned_store()?;
+    let mut omitted = bundle();
+    omitted
+        .host_timelines
+        .retain(|host| *host != pos_core::local_principal_consent_timeline());
+    assert_eq!(omitted.host_timelines.len(), 1);
     let case = Case::signed(&omitted, &bundle_root(), &[])?;
     assert_eq!(
         case.refusal(&mut store),
@@ -6281,7 +6308,7 @@ fn host_timeline_meta() -> TestResult<TimelineMeta> {
 /// The bundle naming every owner and listing the Erasure Host Timeline.
 fn executor_bundle() -> TestResult<LocalErasureBundleV1> {
     let mut bundle = owned_bundle(&ALL_CLASSES)?;
-    bundle.host_timelines = vec![erasure_host_timeline()?];
+    bundle.host_timelines = required_host_timelines();
     Ok(bundle)
 }
 

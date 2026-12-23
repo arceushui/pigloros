@@ -2330,3 +2330,24 @@ fn a_withdrawal_effect_keeps_its_parsed_binding() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn the_local_principal_timelines_are_their_fixed_derivations() {
+    for (timeline, context) in [
+        (
+            pos_core::local_principal_authority_timeline(),
+            "pigloros gateway local principal authority timeline v1",
+        ),
+        (
+            pos_core::local_principal_consent_timeline(),
+            "pigloros gateway local principal consent timeline v1",
+        ),
+    ] {
+        let digest = blake3::derive_key(context, &[]);
+        assert_eq!(timeline.to_string(), {
+            let mut prefix = [0; 16];
+            prefix.copy_from_slice(&digest[..16]);
+            ulid::Ulid::from_bytes(prefix).to_string()
+        });
+    }
+}
