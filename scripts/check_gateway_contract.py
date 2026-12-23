@@ -65,7 +65,13 @@ fixtures disagree:
 merge base of HEAD with `<git-ref>` (CI passes `origin/main`), so a change cannot loosen the
 baseline together with the contract.
 
-Every problem body must use a status its registry entry permits.
+Every problem body must use a status its registry entry permits. Every measure of an accepted
+example request and of an example response is inside the server invariant, and every integer of
+an example ensemble result is JSON-safe.
+
+`--freeze` refuses to serve a Fork or ensemble operation while their Draft contract lacks the
+tier, claim, people-after-cut, condition and measure members: a required member cannot be added
+after the freeze. A served ensemble also serves its result route.
 
 `--freeze` first checks the contract against an existing baseline, then appends every served
 operation, optional addition to a frozen one, component, security scheme, served limit, problem
@@ -738,6 +744,7 @@ def check_example(
         errors += fork_ordinal_errors(response["body"])
         errors += mode_profile_errors(response["body"], frozen=frozen)
     errors += contract.header_errors(declared, response.get("headers"))
+    errors += result_errors(example)
     if errors:
         raise ContractError(f"{name}: response invalid: {errors[:3]}")
 
@@ -783,6 +790,61 @@ def check_unrouted_example(contract: Contract, name: str, example: dict) -> None
     )
     if errors:
         raise ContractError(f"{name}: response invalid: {errors[:3]}")
+
+
+# The measures the server accepts, and the identifiers it answers them with.
+MEASURE_INVARIANT = {
+    "state_schema_id": {"world.body.v1"},
+    "field": {"pos_x", "pos_y", "pos_z", "vel_lin_x", "vel_lin_y", "vel_lin_z"},
+    "unit": {"micrometre", "micrometre-per-second"},
+    "conversion": {"measure-micro-v1"},
+}
+MAX_SAFE_INTEGER = 2**53 - 1
+
+
+def members_of(body: object, name: str) -> list:
+    found = body.get(name) if isinstance(body, dict) else None
+    return found if isinstance(found, list) else []
+
+
+def measure_errors(example: dict) -> list[str]:
+    """Every measure of an accepted request and of a response is inside the server invariant."""
+    measures = list(members_of(example["response"].get("body"), "measures"))
+    if example["response"]["status"] < 400:
+        measures += members_of(example["request"].get("body"), "measures")
+    return [
+        f"measures: {name} {value!r} is outside the server invariant"
+        for measure in measures
+        for name, value in measure.items()
+        if value not in MEASURE_INVARIANT.get(name, {value})
+    ]
+
+
+def children(value: object) -> list | None:
+    if isinstance(value, dict):
+        return list(value.values())
+    return value if isinstance(value, list) else None
+
+
+def unsafe_integer(value: object) -> list[str]:
+    if type(value) is int and abs(value) > MAX_SAFE_INTEGER:
+        return [f"{value} is not a JSON-safe integer"]
+    return []
+
+
+def unsafe_integers(value: object) -> list[str]:
+    """Integers of a body that JSON does not hold exactly."""
+    nested = children(value)
+    if nested is None:
+        return unsafe_integer(value)
+    return [error for item in nested for error in unsafe_integers(item)]
+
+
+def result_errors(example: dict) -> list[str]:
+    errors = measure_errors(example)
+    if example["operation_id"] == "getEnsembleResult":
+        errors += unsafe_integers(example["response"].get("body"))
+    return errors
 
 
 def fork_ordinal_errors(body: object) -> list[str]:
@@ -1064,6 +1126,69 @@ def schema_of(where: str, declaration: dict) -> object:
 def check_window(baseline: dict) -> None:
     if baseline.get("window") != WINDOW:
         raise ContractError(f"the compatibility baseline does not declare the window {WINDOW}")
+
+
+COUNTERFACTUAL_OPERATIONS = {
+    "createFork", "getFork", "createEnsemble", "getEnsemble", "getEnsembleResult"
+}
+ENSEMBLE_DISCLOSED = ("tier", "counterfactual_claim", "people_after_cut")
+ITEM_MEMBERS = ("condition_index", "replicate_index", "control_check")
+# (schema, path inside it, members it requires, optional members it declares)
+FREEZE_MEMBERS = (
+    ("CreateEnsembleRequest", (), ("conditions", "measures"), ()),
+    (
+        "CreateEnsembleRequest",
+        ("properties", "conditions", "items"),
+        ("label", "condition", "interventions"),
+        ("replicates", "reissue_content_mode", "min_complete"),
+    ),
+    ("EnsembleMeasure", (), ("state_schema_id", "entity_id", "field"), ()),
+    ("EnsembleResult", (), ("measures", "measures_outcome"), ()),
+    ("ForkMember", (), ("counterfactual_claim",), ()),
+    ("Fork", (), ("tier", "people_after_cut"), ()),
+    ("Ensemble", (), ENSEMBLE_DISCLOSED, ()),
+    ("Ensemble", ("properties", "forks", "items"), ITEM_MEMBERS, ()),
+)
+
+
+def lacking_members(node: dict, required: tuple, optional: tuple) -> list[str]:
+    declared = set(node.get("properties", {}))
+    kept = declared & set(node.get("required", []))
+    lacking = [name for name in required if name not in kept]
+    return lacking + [name for name in optional if name not in declared]
+
+
+def schema_part(contract: Contract, name: str, path: tuple[str, ...]) -> dict:
+    node = contract.schemas.get(name, {})
+    for part in path:
+        node = node.get(part, {})
+    return node
+
+
+def served_ids(contract: Contract) -> set[str]:
+    return {
+        operation["operationId"]
+        for operation in contract.operations().values()
+        if operation["x-pigloros-status"] == "served"
+    }
+
+
+def check_member_sets(contract: Contract) -> None:
+    for name, path, required, optional in FREEZE_MEMBERS:
+        lacking = lacking_members(schema_part(contract, name, path), required, optional)
+        if lacking:
+            where = "/".join((name, *path))
+            raise ContractError(f"freeze: {where} lacks the member {lacking[0]}")
+
+
+def check_freeze_members(contract: Contract) -> None:
+    """Fork and ensemble operations are frozen only with their counterfactual members."""
+    served = served_ids(contract)
+    if not served & COUNTERFACTUAL_OPERATIONS:
+        return
+    if served & {"getEnsemble", "getEnsembleResult"} == {"getEnsemble"}:
+        raise ContractError("freeze: getEnsemble is served without getEnsembleResult")
+    check_member_sets(contract)
 
 
 def check_compatibility(
@@ -1490,6 +1615,7 @@ def write_baseline(contract: Contract, path: Path = BASELINE) -> None:
 
     An existing baseline must already be kept: freezing never records a breaking change.
     """
+    check_freeze_members(contract)
     baseline = load(path) if path.exists() else None
     if baseline is not None:
         check_compatibility(contract, baseline, require_frozen=False)  # type: ignore[arg-type]
