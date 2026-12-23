@@ -11,7 +11,7 @@ use pos_store::sqlite::owner_store_adapters::timeline_exists;
 use pos_store::subject_data_consumer::owner_consent_write::{
     append_owner_consent_grant, ConsentGrantTermsV1, OwnerConsentGrantAppendV1,
 };
-use pos_store::subject_data_consumer::{SubjectDataConsumerErrorV1, SubjectKeyringV1};
+use pos_store::subject_data_consumer::SubjectKeyringV1;
 use serde::{Deserialize, Deserializer};
 use ulid::Ulid;
 use zeroize::Zeroizing;
@@ -264,13 +264,9 @@ fn unlock<E: Env>(
     })?;
     entry
         .install_into(&mut context.keys)
-        .map_err(refused)
+        .ok()
         .map(drop)
-}
-
-/// Every refusal of the keyring is one refused write.
-const fn refused(_: SubjectDataConsumerErrorV1) -> CliError {
-    CliError::WriteRefused
+        .ok_or(CliError::WriteRefused)
 }
 
 #[cfg(test)]
