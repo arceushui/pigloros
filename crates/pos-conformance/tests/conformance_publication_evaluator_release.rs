@@ -10,7 +10,7 @@ use pos_conformance::conformance_publication::{
     ConformancePublicationIndexV1, ConformancePublicationStorePortV1, ConformancePublisherV1,
     EvaluatorReleaseErrorV1, EvaluatorReleaseV1, FilesystemPublicationStoreV1,
     PublicationOutcomeV1, PublishedObjectKindV1, PublishedObjectV1, StoreEntryV1,
-    MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
+    MAX_BUILD_PROVENANCE_BYTES_V1, MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
 };
 use pos_conformance::{
     ConformanceKeyRefusalV1, ConformanceRevocationKindV1, ConformanceTrustAdmissionV1,
@@ -1059,5 +1059,21 @@ fn the_stored_provenance_is_checked_on_verification() -> TestResult {
             .err(),
         Some(Error::BuildProvenanceMismatch)
     );
+    Ok(())
+}
+
+#[test]
+fn a_provenance_at_its_size_bound_is_published_and_verified() -> TestResult {
+    let standard = String::from_utf8(build_provenance())?;
+    let padding = MAX_BUILD_PROVENANCE_BYTES_V1 - standard.len();
+    let commit = format!("abc{}", "a".repeat(padding));
+    let provenance = standard.replace("\"abc\"", &format!("\"{commit}\""));
+    assert_eq!(provenance.len(), MAX_BUILD_PROVENANCE_BYTES_V1);
+    let inputs = committing_to(provenance.into_bytes())?;
+    let sandbox = Sandbox::new()?;
+    let mut publisher = sandbox.publisher()?;
+    inputs.publish(&mut publisher, sandbox.anchor()?)?;
+    let report = inputs.report.report_digest;
+    publisher.verify_published_report_v1(&report, inputs.pins, sandbox.anchor()?)?;
     Ok(())
 }

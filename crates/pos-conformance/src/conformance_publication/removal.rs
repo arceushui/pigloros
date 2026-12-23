@@ -25,6 +25,7 @@ use crate::{
 };
 use ciborium::value::Value;
 use pos_core::KeyRegistrySigningPortV1;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Magic of the CRM1 removal tombstone.
@@ -195,18 +196,28 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             retention.retired_artifact_kind,
             retention.retired_artifact_digest,
         )?;
-        let (removal, anchor) = if let Some(removal) = stored {
+        let bound = if let Some(removal) = stored {
             check_tombstone(&removal, request, &retention)?;
-            (removal, request.anchor)
+            // The report left the manifest earlier; the checkpoint before that still lists it.
+            let listed = match target {
+                Target::Report(report_digest) => {
+                    self.value_before(&writing, &report_key(&report_digest))?
+                }
+                Target::Object(_) => None,
+            };
+            Bound {
+                removal,
+                anchor: request.anchor,
+                root: writing.manifest_root(),
+                listed,
+            }
         } else {
-            let deletes = self.removed_keys(&writing, &target)?;
             let removal = tombstone_record(request, &retention);
-            let anchor = self.commit_tombstone(&writing, request, &removal, &deletes, signer)?;
-            (removal, anchor)
+            self.bind_removal(&writing, request, &target, removal, signer)?
         };
         let entries = match target {
             Target::Report(report_digest) => {
-                self.report_entries(writing.manifest_root(), &report_digest)?
+                self.report_entries(bound.root, &report_digest, bound.listed)?
             }
             Target::Object(object) => vec![StoreEntryV1::Object(object)],
         };
@@ -216,7 +227,32 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
                 Err(error) => return Err(error),
             }
         }
-        Ok((removal, anchor))
+        Ok((bound.removal, bound.anchor))
+    }
+
+    /// Commit a first removal under a new checkpoint.
+    fn bind_removal<R: KeyRegistrySigningPortV1>(
+        &mut self,
+        writing: &Writing<'_>,
+        request: &RemovalRequestV1<'_>,
+        target: &Target,
+        removal: ConformanceRemovalV1,
+        signer: &mut HistorySignerV1<'_, R>,
+    ) -> Result<Bound, ConformancePublicationErrorV1> {
+        let listed = match target {
+            Target::Report(report_digest) => {
+                self.manifest_value(writing.manifest_root(), &report_key(report_digest))?
+            }
+            Target::Object(_) => None,
+        };
+        let deletes = self.removed_keys(writing, target)?;
+        let (anchor, root) = self.commit_tombstone(writing, request, &removal, &deletes, signer)?;
+        Ok(Bound {
+            removal,
+            anchor,
+            root,
+            listed,
+        })
     }
 
     /// The CRT1 record the request names in the checkpointed history of its profile, once both
@@ -318,7 +354,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         removal: &ConformanceRemovalV1,
         deletes: &BTreeSet<Vec<u8>>,
         signer: &mut HistorySignerV1<'_, R>,
-    ) -> Result<ConformanceHistoryAnchorV1, ConformancePublicationErrorV1> {
+    ) -> Result<(ConformanceHistoryAnchorV1, Option<[u8; 32]>), ConformancePublicationErrorV1> {
         let bytes = removal
             .to_canonical_cbor()
             .map_err(ConformancePublicationErrorV1::Governance)?;
@@ -333,33 +369,32 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
                 artifact_kind: removal.artifact_kind,
                 artifact_digest: removal.artifact_digest,
             },
-            bytes,
+            Cow::Owned(bytes),
         ));
-        self.commit(writing, content, update, signer)
+        let root = update.root;
+        let anchor = self.commit(writing, content, update, signer)?;
+        Ok((anchor, root))
     }
 
-    /// The entries of a report to delete: its attestation, the objects no other report names,
-    /// and last the index, which names them when a stopped removal is repeated. An index that
-    /// does not decode, or that names another report, is deleted alone, because it cannot give
-    /// the names for this report, and an index that is already gone is still listed so that a
-    /// leftover staging directory is cleaned.
+    /// The entries of a report to delete: the objects no report of the manifest with root
+    /// `root` names, then the attestation, and the index last, which names them when a stopped
+    /// removal is repeated. Only an index whose record digest is `listed`, the one the manifest
+    /// held, names anything: another one is deleted alone, and an index that is already gone is
+    /// still listed so that a leftover staging directory is cleaned.
     fn report_entries(
         &self,
         root: Option<[u8; 32]>,
         report_digest: &[u8; 32],
+        listed: Option<[u8; 32]>,
     ) -> Result<Vec<StoreEntryV1>, ConformancePublicationErrorV1> {
         let index_entry = StoreEntryV1::ReportIndex(*report_digest);
         let index = self
             .store
             .read(&index_entry, MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1)?
             .and_then(|bytes| ConformancePublicationIndexV1::from_canonical_cbor(&bytes).ok())
-            .filter(|index| index.report_digest == *report_digest);
+            .filter(|index| Some(index.record_digest) == listed);
         let mut entries = Vec::new();
         if let Some(index) = index {
-            entries.push(StoreEntryV1::Object(PublishedObjectV1 {
-                kind: PublishedObjectKindV1::ReportAttestation,
-                name: index.attestation_object,
-            }));
             for (kind, name) in [
                 (PublishedObjectKindV1::SubjectArtifact, index.subject_object),
                 (PublishedObjectKindV1::Limitations, index.limitations_object),
@@ -369,15 +404,28 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
                 ),
             ] {
                 let object = PublishedObjectV1 { kind, name };
-                let binding = self.reports_binding(root, object)?;
-                if binding.iter().all(|report| report == report_digest) {
+                if self.reports_binding(root, object)?.is_empty() {
                     entries.push(StoreEntryV1::Object(object));
                 }
             }
+            entries.push(StoreEntryV1::Object(PublishedObjectV1 {
+                kind: PublishedObjectKindV1::ReportAttestation,
+                name: index.attestation_object,
+            }));
         }
         entries.push(index_entry);
         Ok(entries)
     }
+}
+
+/// What a removal's checkpoint binds, and what deleting its files needs.
+struct Bound {
+    removal: ConformanceRemovalV1,
+    anchor: ConformanceHistoryAnchorV1,
+    /// The manifest root that names what stays.
+    root: Option<[u8; 32]>,
+    /// The CPI1 record digest the manifest held for a removed report.
+    listed: Option<[u8; 32]>,
 }
 
 /// Refuse a stored tombstone that another retention record or profile wrote.

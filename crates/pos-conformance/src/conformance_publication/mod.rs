@@ -50,6 +50,7 @@ use pos_core::{KeyRegistryErrorV1, KeyRegistrySigningPortV1};
 use pos_crypto::dsse::DsseEnvelopeV1;
 use provenance::check_build_provenance;
 use references::{profile_key, reference_keys, reference_prefix, report_key, REFERENCE_CODES};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use checkpoint::ConformanceHistoryAnchorV1;
@@ -507,7 +508,10 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             return Ok(published(PublicationOutcomeV1::AlreadyPublished, anchor));
         }
         let mut content = object_content(input, &index);
-        content.push((StoreEntryV1::ReportIndex(index.report_digest), index_bytes));
+        content.push((
+            StoreEntryV1::ReportIndex(index.report_digest),
+            Cow::Owned(index_bytes),
+        ));
         content.extend(trust_content(&input.trust, &admission)?);
         let snapshot = admission.policy().trust_policy_snapshot_digest;
         let inserts = reference_keys(report, &index, snapshot)
@@ -634,14 +638,12 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         content.extend(
             segments
                 .iter()
-                .map(|(entry, bytes)| (*entry, bytes.to_vec())),
+                .map(|(entry, bytes)| (*entry, Cow::Borrowed(*bytes))),
         );
-        content.extend(
-            supplied
-                .bytes
-                .iter()
-                .map(|(digest, bytes)| (history_entry(profile_digest, *digest), bytes.to_vec())),
-        );
+        content.extend(supplied.bytes.iter().map(|(digest, bytes)| {
+            let entry = history_entry(profile_digest, *digest);
+            (entry, Cow::Borrowed(*bytes))
+        }));
         content.extend(trust_content(&input.trust, &admission)?);
         let inserts = BTreeMap::from([(profile_key(&profile_digest), newest_digest)]);
         let update = self.manifest_update(root, &inserts, &BTreeSet::new())?;
@@ -981,13 +983,16 @@ const fn history_entry(profile_digest: [u8; 32], record_digest: [u8; 32]) -> Sto
 }
 
 /// The record entries of history entries and their bytes.
-fn record_content(entries: &[crate::ConformanceHistoryEntryV1], records: &[&[u8]]) -> Vec<Content> {
+fn record_content<'a>(
+    entries: &[crate::ConformanceHistoryEntryV1],
+    records: &[&'a [u8]],
+) -> Vec<Content<'a>> {
     entries
         .iter()
         .zip(records)
         .map(|(entry, bytes)| {
             let record = history_record(entry.record_kind, entry.record_digest);
-            (record, bytes.to_vec())
+            (record, Cow::Borrowed(*bytes))
         })
         .collect()
 }
@@ -1022,10 +1027,10 @@ fn publication_index(
 
 /// The objects of a publication other than its trust, in the order [`ConformancePublicationIndexV1`]
 /// names them.
-fn object_content(
-    input: &ReportPublicationV1<'_>,
+fn object_content<'a>(
+    input: &ReportPublicationV1<'a>,
     index: &ConformancePublicationIndexV1,
-) -> Vec<Content> {
+) -> Vec<Content<'a>> {
     let artifacts = input.artifacts;
     let bytes = [
         input.envelope,
@@ -1041,7 +1046,7 @@ fn object_content(
         .objects()
         .into_iter()
         .zip(bytes)
-        .map(|(object, bytes)| (StoreEntryV1::Object(object), bytes.to_vec()))
+        .map(|(object, bytes)| (StoreEntryV1::Object(object), Cow::Borrowed(bytes)))
         .collect()
 }
 
@@ -1054,19 +1059,16 @@ struct SuppliedHistory<'a> {
 fn supplied_history<'a>(
     supplied: &[&'a [u8]],
 ) -> Result<SuppliedHistory<'a>, ConformancePublicationErrorV1> {
-    let mut newest: Option<ConformanceHistorySegmentV1> = None;
+    let mut segments = Vec::new();
     let mut bytes = SuppliedSegments::new();
     for segment_bytes in supplied {
         let segment = ConformanceHistorySegmentV1::from_canonical_cbor(segment_bytes)?;
         bytes.insert(segment.record_digest, *segment_bytes);
-        if newest
-            .as_ref()
-            .is_none_or(|newest| newest.first_index <= segment.first_index)
-        {
-            newest = Some(segment);
-        }
+        segments.push(segment);
     }
-    newest
+    segments
+        .into_iter()
+        .max_by_key(|segment| segment.first_index)
         .map(|newest| SuppliedHistory { newest, bytes })
         .ok_or(ConformancePublicationErrorV1::HistoryRecordsMismatch)
 }
@@ -1406,7 +1408,7 @@ mod tests {
     #[test]
     fn the_published_bounds_are_the_documented_ones() {
         assert_eq!(MAX_PUBLISHED_OBJECT_BYTES_V1, 1 << 30);
-        assert_eq!(MAX_BUILD_PROVENANCE_BYTES_V1, 65_536);
+        assert_eq!(MAX_BUILD_PROVENANCE_BYTES_V1, 1_048_576);
         assert_eq!(MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1, 65_536);
         assert!(within_bounds(&input([&[]; 5])));
     }

@@ -9,8 +9,8 @@ use ed25519_dalek::SigningKey;
 use pos_conformance::conformance_publication::{
     ConformanceHistoryAnchorV1, ConformancePublicationErrorV1 as Error,
     ConformancePublicationStorePortV1, ConformancePublisherV1, ConformanceStoreInitV1,
-    ConformanceStoreInstanceV1, FilesystemPublicationStoreV1, GovernancePublicationV1,
-    RemovalRequestV1, StoreEntryV1,
+    ConformanceStoreInstanceV1, CreateOutcomeV1, FilesystemPublicationStoreV1,
+    GovernancePublicationV1, RemovalRequestV1, StoreEntryV1,
 };
 use pos_conformance::{
     ConformanceArtifactKindV1, ConformanceGovernanceErrorV1, ConformanceHistoryCheckpointV1,
@@ -479,9 +479,7 @@ fn an_owner_local_store_cannot_take_a_project_store_id() -> TestResult {
     for store_id in ["a-p-b", "a-b-c"] {
         assert_eq!(
             init("separated", project, store_id)?,
-            Some(Error::Governance(
-                ConformanceGovernanceErrorV1::FieldOutOfBounds
-            )),
+            Some(Error::HistoryCheckpointInvalid),
             "{store_id}"
         );
     }
@@ -494,10 +492,10 @@ fn a_store_behind_its_pin_is_rolled_back_and_an_older_pin_does_not_see_a_withdra
     let (sandbox, mut publisher, inputs) = published()?;
     let older = sandbox.anchor()?;
     let newer = remove_report(&sandbox, &mut publisher, &inputs)?;
-    assert_eq!(
-        verify(&publisher, &inputs, newer),
-        Some(Error::ReportRemoved(inputs.report.report_digest))
-    );
+    let removed = Some(Error::ReportRemoved(inputs.report.report_digest));
+    assert_eq!(verify(&publisher, &inputs, newer), removed);
+    // The older pin walks up to the removal and its tombstone.
+    assert_eq!(verify(&publisher, &inputs, older), removed);
     for sequence in older.sequence + 1..=newer.sequence {
         fs::remove_dir_all(sandbox.path("store/checkpoints").join(sequence.to_string()))?;
     }
@@ -968,4 +966,99 @@ fn every_port_failure_while_renewing_is_refused() -> TestResult {
             Ok(())
         },
     )
+}
+
+#[test]
+fn a_checkpoint_record_cannot_name_a_store_id_with_a_tag_separator() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    sandbox.store()?;
+    let mut checkpoint = checkpoint_at(&sandbox.path("store"), 1)?;
+    for (store_id, accepted) in [("a-p-b", false), ("a-b-c", false), ("a-p", true)] {
+        store_id.clone_into(&mut checkpoint.store_id);
+        checkpoint.record_digest = checkpoint.computed_record_digest();
+        let expected = if accepted {
+            Ok(())
+        } else {
+            Err(ConformanceGovernanceErrorV1::FieldOutOfBounds)
+        };
+        assert_eq!(checkpoint.validate(), expected, "{store_id}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_wrong_record_below_the_newest_checkpoint_is_refused() -> TestResult {
+    let (sandbox, mut publisher, inputs) = published()?;
+    let pin = sandbox.anchor()?;
+    let root = sandbox.path("store");
+    let second = renew(&mut publisher, &inputs, pin, HISTORY_SEED)??;
+    renew(&mut publisher, &inputs, second, HISTORY_SEED)??;
+    let middle = checkpoint_at(&root, second.sequence)?;
+    let top = checkpoint_at(&root, second.sequence + 1)?;
+    let edits: [fn(&mut ConformanceHistoryCheckpointV1); 3] = [
+        |checkpoint| checkpoint.sequence += 7,
+        |checkpoint| "other-store".clone_into(&mut checkpoint.store_id),
+        |checkpoint| checkpoint.store_nonce = [4; 32],
+    ];
+    for edit in edits {
+        let mut wrong = middle.clone();
+        edit(&mut wrong);
+        let written = wrong.sequence;
+        plant(&root, wrong, HISTORY_SEED)?;
+        if written != second.sequence {
+            let planted = checkpoint_path(&root, written);
+            fs::rename(&planted, checkpoint_path(&root, second.sequence))?;
+            fs::remove_dir(planted.parent().ok_or("no parent")?)?;
+        }
+        let mut linked = top.clone();
+        linked.previous_checkpoint_digest =
+            Some(anchor_at(&root, second.sequence)?.checkpoint_digest);
+        plant(&root, linked, HISTORY_SEED)?;
+        assert_eq!(
+            verify(&publisher, &inputs, pin),
+            Some(Error::HistoryCheckpointInvalid)
+        );
+    }
+    Ok(())
+}
+
+/// A store that lists only its first checkpoint.
+struct FirstOnly(FilesystemPublicationStoreV1);
+
+impl ConformancePublicationStorePortV1 for FirstOnly {
+    fn read(&self, entry: &StoreEntryV1, max_bytes: usize) -> Result<Option<Vec<u8>>, Error> {
+        self.0.read(entry, max_bytes)
+    }
+
+    fn create(&mut self, entry: &StoreEntryV1, bytes: &[u8]) -> Result<CreateOutcomeV1, Error> {
+        self.0.create(entry, bytes)
+    }
+
+    fn remove(&mut self, entry: &StoreEntryV1) -> Result<(), Error> {
+        self.0.remove(entry)
+    }
+
+    fn checkpoint_sequences(&self) -> Result<Vec<u64>, Error> {
+        Ok(vec![1])
+    }
+}
+
+#[test]
+fn a_listing_below_the_pin_never_replaces_the_pinned_checkpoint() -> TestResult {
+    let (sandbox, _publisher, inputs) = published()?;
+    let store = FilesystemPublicationStoreV1::open_v1(&sandbox.path("store"))?;
+    let listed = ConformancePublisherV1::new(FirstOnly(store));
+    let report = inputs.report.report_digest;
+    let verified = listed.verify_published_report_v1(&report, inputs.pins, sandbox.anchor()?);
+    assert!(verified.is_ok());
+    Ok(())
+}
+
+#[test]
+fn a_read_bound_at_the_largest_size_reads_the_whole_entry() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let store = sandbox.store()?;
+    let read = store.read(&StoreEntryV1::Checkpoint(1), usize::MAX)?;
+    assert!(read.is_some());
+    Ok(())
 }

@@ -11,8 +11,8 @@ use crate::{hex_digest, ConformanceReportV1};
 use pos_crypto::jcs::JsonV1;
 use sha2::{Digest as _, Sha256};
 
-/// The largest build provenance (64 KiB, inclusive).
-pub const MAX_BUILD_PROVENANCE_BYTES_V1: usize = 65_536;
+/// The largest build provenance (1 MiB, inclusive), the bound of a permanent record.
+pub const MAX_BUILD_PROVENANCE_BYTES_V1: usize = 1 << 20;
 
 /// The two evaluator digests first.
 const MEMBERS: [&str; 11] = [

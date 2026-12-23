@@ -8,7 +8,7 @@
 //! Creation needs a Linux target, where the atomic writer is available; elsewhere the writer
 //! refuses with `Unsupported`.
 
-use super::checkpoint::{admit_history_signer, trust_content};
+use super::checkpoint::{admit_history_signer, trust_content, Content};
 use super::{
     admission, ConformanceHistoryAnchorV1, ConformancePublicationErrorV1,
     ConformancePublicationStorePortV1, ConformanceTrustBundleV1, CreateOutcomeV1,
@@ -19,11 +19,12 @@ use crate::atomic_tree_publication::{
     publish_tree_v1, AtomicPublicationErrorV1, AtomicTreeParentV1, TreeFileV1,
 };
 use crate::{
-    hex_digest, sign_history_checkpoint_v1, ConformanceGovernanceErrorV1,
-    ConformanceHistoryCheckpointErrorV1, ConformanceHistoryCheckpointRequestV1,
-    ConformanceHistoryPredecessorV1, ConformanceHistoryRecordKindV1 as Kind, HistorySignerV1,
+    hex_digest, sign_history_checkpoint_v1, ConformanceHistoryCheckpointErrorV1,
+    ConformanceHistoryCheckpointRequestV1, ConformanceHistoryPredecessorV1,
+    ConformanceHistoryRecordKindV1 as Kind, HistorySignerV1,
 };
 use pos_core::KeyRegistrySigningPortV1;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read as _;
@@ -32,11 +33,10 @@ use std::path::{Path, PathBuf};
 const MARKER_FILE: &str = "STORE";
 const CATEGORY_FILE: &str = "CATEGORY";
 const CHECKPOINTS: &str = "checkpoints";
+const SEGMENT_FILE: &str = "history.chs1";
 /// The atomic writer's staging name, which a crashed publication may leave behind.
 const STAGING_PREFIX: &str = ".pigloros-conformance-staging-";
 const PROJECT_STORE_ID: &str = "pigloros-conformance";
-/// Release tags separate their parts with these.
-const TAG_SEPARATORS: [&str; 2] = ["-p-", "-b-"];
 
 /// Every category directory of a store with the name its `CATEGORY` file holds, present from
 /// the start.
@@ -129,7 +129,7 @@ impl FilesystemPublicationStoreV1 {
         let mut entries = trust_content(&input.trust, &admission)?;
         entries.push((
             StoreEntryV1::Checkpoint(anchor.sequence),
-            genesis.envelope().to_vec(),
+            Cow::Borrowed(genesis.envelope()),
         ));
         publish_store(root, &entries).map(|()| anchor)
     }
@@ -195,7 +195,7 @@ impl FilesystemPublicationStoreV1 {
             StoreEntryV1::Object(object) => object_names(object.kind).1,
             StoreEntryV1::Record(..) => "record.cbor",
             StoreEntryV1::ReportIndex(_) => "index.cpi1",
-            StoreEntryV1::History { .. } => "history.chs1",
+            StoreEntryV1::History { .. } => SEGMENT_FILE,
             StoreEntryV1::Checkpoint(_) => "checkpoint.json",
             StoreEntryV1::ManifestNode(_) | StoreEntryV1::RevocationNode(_) => "node.csn1",
             StoreEntryV1::Removal { .. } => "removal.crm1",
@@ -241,7 +241,7 @@ impl FilesystemPublicationStoreV1 {
             return Err(ConformancePublicationErrorV1::UnsafeEntry);
         }
         let mut bytes = Vec::new();
-        file.take(max_bytes as u64 + 1)
+        file.take((max_bytes as u64).saturating_add(1))
             .read_to_end(&mut bytes)
             .map_err(io_error)?;
         if bytes.len() > max_bytes {
@@ -268,29 +268,16 @@ impl ConformancePublicationStorePortV1 for FilesystemPublicationStoreV1 {
         entry: &StoreEntryV1,
         bytes: &[u8],
     ) -> Result<CreateOutcomeV1, ConformancePublicationErrorV1> {
-        let mut components = Self::directory(entry);
-        let mut file = PathBuf::from(Self::file_name(entry));
+        let components = Self::directory(entry);
         if let StoreEntryV1::History { record_digest, .. } = entry {
-            let profile = &components[..2];
-            if self.resolve(profile, false)?.is_none() {
-                file = Path::new(&hex_digest(record_digest)).join(file);
-                components.truncate(2);
-            }
+            let profile_absent = self.resolve(&components[..2], false)?.is_none();
+            let profile = self.root.join(&components[0]).join(&components[1]);
+            return publish_segment(&profile, record_digest, bytes, profile_absent);
         }
         let destination = components
             .iter()
             .fold(self.root.clone(), |path, component| path.join(component));
-        let tree = [TreeFileV1 {
-            relative_path: &file,
-            bytes,
-        }];
-        match AtomicTreeParentV1::open(&destination)
-            .and_then(|parent| publish_tree_v1(parent, &tree))
-        {
-            Ok(()) => Ok(CreateOutcomeV1::Created),
-            Err(AtomicPublicationErrorV1::DestinationExists) => Ok(CreateOutcomeV1::AlreadyExists),
-            Err(error) => Err(ConformancePublicationErrorV1::Writer(error)),
-        }
+        publish_entry(&destination, Path::new(Self::file_name(entry)), bytes)
     }
 
     fn remove(&mut self, entry: &StoreEntryV1) -> Result<(), ConformancePublicationErrorV1> {
@@ -313,11 +300,15 @@ impl ConformancePublicationStorePortV1 for FilesystemPublicationStoreV1 {
             return Err(ConformancePublicationErrorV1::RemovalForbidden);
         }
         let components = Self::directory(entry);
-        let staging = self
-            .root
-            .join(components[..components.len() - 1].join("/"))
-            .join(format!(".removing-{}", components.join("-")));
-        if lstat(&staging)?.is_some() {
+        // The parent is resolved first: nothing below a linked directory is touched.
+        let parent = self
+            .resolve(&components[..components.len() - 1], false)?
+            .ok_or(ConformancePublicationErrorV1::ObjectMissing(*entry))?;
+        let staging = parent.join(format!(".removing-{}", components.join("-")));
+        if let Some(metadata) = lstat(&staging)? {
+            if !metadata.is_dir() {
+                return Err(ConformancePublicationErrorV1::UnsafeEntry);
+            }
             fs::remove_dir_all(&staging).map_err(io_error)?;
         }
         let path = self
@@ -341,6 +332,42 @@ impl ConformancePublicationStorePortV1 for FilesystemPublicationStoreV1 {
         sequences.sort_unstable();
         Ok(sequences)
     }
+}
+
+/// Atomically create the directory `destination` holding `file`.
+fn publish_entry(
+    destination: &Path,
+    file: &Path,
+    bytes: &[u8],
+) -> Result<CreateOutcomeV1, ConformancePublicationErrorV1> {
+    let tree = [TreeFileV1 {
+        relative_path: file,
+        bytes,
+    }];
+    match AtomicTreeParentV1::open(destination).and_then(|parent| publish_tree_v1(parent, &tree)) {
+        Ok(()) => Ok(CreateOutcomeV1::Created),
+        Err(AtomicPublicationErrorV1::DestinationExists) => Ok(CreateOutcomeV1::AlreadyExists),
+        Err(error) => Err(ConformancePublicationErrorV1::Writer(error)),
+    }
+}
+
+/// Create a history segment below the directory `profile`, which is created together with its
+/// first segment. A profile directory another writer created meanwhile is used as it is.
+fn publish_segment(
+    profile: &Path,
+    record_digest: &[u8; 32],
+    bytes: &[u8],
+    profile_absent: bool,
+) -> Result<CreateOutcomeV1, ConformancePublicationErrorV1> {
+    let segment = PathBuf::from(hex_digest(record_digest));
+    let file = Path::new(SEGMENT_FILE);
+    if profile_absent {
+        let created = publish_entry(profile, &segment.join(file), bytes)?;
+        if created == CreateOutcomeV1::Created {
+            return Ok(created);
+        }
+    }
+    publish_entry(&profile.join(segment), file, bytes)
 }
 
 /// The sequence an entry of `checkpoints/` holds, or `None` for the category file and a staging
@@ -382,14 +409,6 @@ fn check_store_id(
     {
         return Err(ConformancePublicationErrorV1::StoreIdReserved);
     }
-    if TAG_SEPARATORS
-        .iter()
-        .any(|separator| store_id.contains(separator))
-    {
-        return Err(ConformancePublicationErrorV1::Governance(
-            ConformanceGovernanceErrorV1::FieldOutOfBounds,
-        ));
-    }
     Ok(())
 }
 
@@ -411,7 +430,7 @@ const fn genesis_error(
 /// Publish the whole tree of a new store: the marker, every category and `entries`.
 fn publish_store(
     root: &Path,
-    entries: &[(StoreEntryV1, Vec<u8>)],
+    entries: &[Content<'_>],
 ) -> Result<(), ConformancePublicationErrorV1> {
     let categories = CATEGORIES.map(|(category, name)| {
         (
@@ -426,7 +445,7 @@ fn publish_store(
                 .into_iter()
                 .collect();
             path.push(FilesystemPublicationStoreV1::file_name(entry));
-            (path, bytes.as_slice())
+            (path, bytes.as_ref())
         })
         .chain(
             categories
@@ -507,4 +526,30 @@ fn lstat(path: &Path) -> Result<Option<fs::Metadata>, ConformancePublicationErro
 
 fn io_error<E>(_: E) -> ConformancePublicationErrorV1 {
     ConformancePublicationErrorV1::StoreRead
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::{publish_segment, CreateOutcomeV1};
+    use std::fs;
+    use std::os::unix::fs::DirBuilderExt;
+
+    #[test]
+    fn a_profile_directory_created_meanwhile_takes_the_segment() {
+        let root =
+            std::env::temp_dir().join(format!("pigloros-segment-race-{}", std::process::id()));
+        let mut directory = fs::DirBuilder::new();
+        directory.mode(0o700);
+        assert!(directory.create(&root).is_ok());
+        let profile = root.join("profile");
+        assert!(directory.create(&profile).is_ok());
+        // The caller saw no profile directory, and one is there now.
+        for expected in [CreateOutcomeV1::Created, CreateOutcomeV1::AlreadyExists] {
+            assert_eq!(
+                publish_segment(&profile, &[1; 32], b"segment", true),
+                Ok(expected)
+            );
+        }
+        assert!(fs::remove_dir_all(&root).is_ok());
+    }
 }

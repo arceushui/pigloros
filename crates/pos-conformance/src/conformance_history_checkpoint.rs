@@ -150,6 +150,10 @@ impl GovernanceRecordV1 for ConformanceHistoryCheckpointV1 {
 
     fn check(&self) -> Result<(), ConformanceGovernanceErrorV1> {
         if crate::governance_identifier(&self.store_id)
+            // Release tags separate their parts with these.
+            && !["-p-", "-b-"]
+                .iter()
+                .any(|separator| self.store_id.contains(separator))
             && self.sequence != 0
             && (self.sequence == 1) == self.previous_checkpoint_digest.is_none()
             && is_window(&self.issued_at, &self.offline_valid_through)

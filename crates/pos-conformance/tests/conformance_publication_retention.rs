@@ -6,10 +6,10 @@ pub mod support;
 
 use ciborium::value::Value;
 use pos_conformance::conformance_publication::{
-    ConformancePublicationErrorV1 as Error, ConformancePublicationStorePortV1,
-    ConformancePublisherV1, ConformanceRemovalV1, CreateOutcomeV1, FilesystemPublicationStoreV1,
-    GovernancePublicationV1, PublishedHistoryV1, PublishedObjectKindV1, PublishedObjectV1,
-    RemovalRequestV1, StoreEntryV1, StoreRecordKindV1,
+    ConformancePublicationErrorV1 as Error, ConformancePublicationIndexV1,
+    ConformancePublicationStorePortV1, ConformancePublisherV1, ConformanceRemovalV1,
+    CreateOutcomeV1, FilesystemPublicationStoreV1, GovernancePublicationV1, PublishedHistoryV1,
+    PublishedObjectKindV1, PublishedObjectV1, RemovalRequestV1, StoreEntryV1, StoreRecordKindV1,
 };
 use pos_conformance::{
     ConformanceArtifactKindV1 as ArtifactKind, ConformanceGovernanceErrorV1,
@@ -354,7 +354,7 @@ fn a_stopped_object_removal_is_completed_by_repeating_it() -> TestResult {
 #[test]
 fn a_stopped_report_removal_resumes_over_entries_already_gone() -> TestResult {
     let sandbox = Sandbox::new()?;
-    let mut publisher = failing(&sandbox, 1)?;
+    let mut publisher = failing(&sandbox, 4)?;
     let inputs = Inputs::new()?;
     inputs.publish(&mut publisher, sandbox.anchor()?)?;
     let report = inputs.report.report_digest;
@@ -1357,7 +1357,7 @@ fn an_object_no_other_report_names_goes_while_the_shared_ones_stay() -> TestResu
 
 #[test]
 fn a_report_removal_stopped_at_any_deletion_is_completed_by_repeating_it() -> TestResult {
-    // The attestation, the three objects and the index.
+    // The three objects, the attestation and the index.
     for allowed in 0..5 {
         let (sandbox, inputs, record) = stopped_report_removal(allowed)?;
         let profile = inputs.report.profile_digest;
@@ -1373,17 +1373,118 @@ fn a_report_removal_stopped_at_any_deletion_is_completed_by_repeating_it() -> Te
 }
 
 #[test]
-fn objects_another_report_took_up_after_a_stopped_removal_are_kept() -> TestResult {
+fn a_removal_resumed_after_another_publication_keeps_what_that_report_names() -> TestResult {
+    // The second report shares all three objects, or all but the limitations text.
+    let own_text = [LIMITATIONS, b"More limits.\n"].concat();
+    let cases = [
+        (sharing_report()?, [true; 3]),
+        (
+            Inputs::build(&own_text, 7, |report| report.report_id = [2; 16])?,
+            [true, false, true],
+        ),
+    ];
+    for (other, first_left) in cases {
+        let (sandbox, inputs, record) = stopped_report_removal(0)?;
+        let mut resumed = resume_publisher(&sandbox)?;
+        other.publish(&mut resumed, sandbox.anchor()?)?;
+        // A second publication, so that the report is listed several checkpoints back.
+        let third = Inputs::build(LIMITATIONS, 7, |report| report.report_id = [3; 16])?;
+        third.publish(&mut resumed, sandbox.anchor()?)?;
+        let profile = inputs.report.profile_digest;
+        remove(&sandbox, &mut resumed, &record, profile, "2027-01-01", 2)??;
+        assert_eq!(report_objects(&sandbox, &inputs), first_left);
+        assert_eq!(report_objects(&sandbox, &other), [true; 3]);
+        let attestation = blake3_of(&inputs.envelope);
+        assert!(!object_dir(&sandbox, "attestation", &attestation).exists());
+        let report = other.report.report_digest;
+        assert!(resumed
+            .verify_published_report_v1(&report, other.pins, sandbox.anchor()?)
+            .is_ok());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_repeated_removal_names_nothing_from_an_index_the_manifest_did_not_hold() -> TestResult {
+    let second = sharing_report()?;
+    let edits: [fn(&mut ConformancePublicationIndexV1, [u8; 32]); 2] = [
+        |index, other| index.attestation_object = other,
+        |index, _| index.subject_object = [9; 32],
+    ];
+    for edit in edits {
+        let (sandbox, inputs, record) = stopped_report_removal(0)?;
+        let mut publisher = resume_publisher(&sandbox)?;
+        second.publish(&mut publisher, sandbox.anchor()?)?;
+        let report = hex(&inputs.report.report_digest);
+        let directory = sandbox.path("store/reports").join(report);
+        let path = directory.join("index.cpi1");
+        let mut index = ConformancePublicationIndexV1::from_canonical_cbor(&fs::read(&path)?)?;
+        edit(&mut index, blake3_of(&second.envelope));
+        index.record_digest = index.computed_record_digest();
+        fs::write(&path, index.to_canonical_cbor()?)?;
+        let profile = inputs.report.profile_digest;
+        remove(&sandbox, &mut publisher, &record, profile, "2027-01-01", 2)??;
+        assert!(!directory.exists());
+        assert_eq!(report_objects(&sandbox, &inputs), [true; 3]);
+        for attestation in [&inputs.envelope, &second.envelope] {
+            assert!(object_dir(&sandbox, "attestation", &blake3_of(attestation)).exists());
+        }
+        let other = second.report.report_digest;
+        assert!(publisher
+            .verify_published_report_v1(&other, second.pins, sandbox.anchor()?)
+            .is_ok());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_repeated_removal_needs_the_checkpoints_that_listed_the_report() -> TestResult {
     let (sandbox, inputs, record) = stopped_report_removal(0)?;
-    let other = sharing_report()?;
-    let mut resumed = resume_publisher(&sandbox)?;
-    other.publish(&mut resumed, sandbox.anchor()?)?;
+    let newest = sandbox.anchor()?.sequence;
+    let below = sandbox
+        .path("store/checkpoints")
+        .join((newest - 1).to_string())
+        .join("checkpoint.json");
     let profile = inputs.report.profile_digest;
-    remove(&sandbox, &mut resumed, &record, profile, "2027-01-01", 2)??;
-    assert_eq!(report_objects(&sandbox, &other), [true; 3]);
-    let report = other.report.report_digest;
-    assert!(resumed
-        .verify_published_report_v1(&report, other.pins, sandbox.anchor()?)
-        .is_ok());
+    let mut publisher = resume_publisher(&sandbox)?;
+    let refused = Some(Error::HistoryRolledBack);
+    fs::write(&below, b"another checkpoint")?;
+    assert_eq!(
+        remove(&sandbox, &mut publisher, &record, profile, "2027-01-01", 2)?.err(),
+        refused
+    );
+    fs::remove_file(&below)?;
+    assert_eq!(
+        remove(&sandbox, &mut publisher, &record, profile, "2027-01-01", 2)?.err(),
+        refused
+    );
+    assert_eq!(report_objects(&sandbox, &inputs), [true; 3]);
+    Ok(())
+}
+
+#[test]
+fn a_removal_never_follows_a_linked_directory_or_a_staging_file() -> TestResult {
+    let (sandbox, _publisher, _inputs, mut store) = empty()?;
+    let name = orphan_fixture_bundle(&mut store, b"fixture bundle")?;
+    let entry = StoreEntryV1::Object(object(PublishedObjectKindV1::FixtureBundle, name));
+    let staging = format!(".removing-objects-fixture-bundle-{}", hex(&name));
+    let directory = sandbox.path("store/objects/fixture-bundle");
+    fs::write(directory.join(&staging), b"x")?;
+    assert_eq!(store.remove(&entry).err(), Some(Error::UnsafeEntry));
+    fs::remove_file(directory.join(&staging))?;
+
+    let outside = sandbox.path("outside");
+    fs::rename(&directory, &outside)?;
+    fs::create_dir(outside.join(&staging))?;
+    fs::write(outside.join(&staging).join("kept"), b"x")?;
+    std::os::unix::fs::symlink(&outside, &directory)?;
+    assert_eq!(store.remove(&entry).err(), Some(Error::UnsafeEntry));
+    assert!(outside.join(&staging).join("kept").exists());
+
+    fs::remove_file(&directory)?;
+    assert_eq!(
+        store.remove(&entry).err(),
+        Some(Error::ObjectMissing(entry))
+    );
     Ok(())
 }

@@ -44,7 +44,7 @@ impl ConformanceHistoryAnchorV1 {
 }
 
 /// An entry to create and its bytes.
-pub(super) type Content = (StoreEntryV1, Vec<u8>);
+pub(super) type Content<'a> = (StoreEntryV1, Cow<'a, [u8]>);
 
 /// The newest and the pinned checkpoint of a store, before any trust is judged.
 pub(super) struct Head {
@@ -221,14 +221,14 @@ pub(super) fn admit_history_signer<R: KeyRegistrySigningPortV1>(
 
 /// The entries that hold the trust of a bundle the admission accepted: its CTP1 chain, the TPS1
 /// each policy binds and the nodes of their revocation sets.
-pub(super) fn trust_content(
-    trust: &ConformanceTrustBundleV1<'_>,
+pub(super) fn trust_content<'a>(
+    trust: &ConformanceTrustBundleV1<'a>,
     admission: &ConformanceTrustAdmissionV1<'_>,
-) -> Result<Vec<Content>, Error> {
-    let object = |kind, bytes: &[u8]| {
+) -> Result<Vec<Content<'a>>, Error> {
+    let object = |kind, bytes: &'a [u8]| {
         let name = *blake3::hash(bytes).as_bytes();
         let entry = StoreEntryV1::Object(PublishedObjectV1 { kind, name });
-        (entry, bytes.to_vec())
+        (entry, Cow::Borrowed(bytes))
     };
     let bound: BTreeSet<[u8; 32]> = admission.bound_snapshot_digests().into_iter().collect();
     let supplied: BTreeMap<[u8; 32], &[u8]> = trust
@@ -256,7 +256,7 @@ pub(super) fn trust_content(
         .map(|bytes| object(PublishedObjectKindV1::TrustSnapshot, bytes));
     let nodes = nodes
         .into_iter()
-        .map(|(digest, bytes)| (StoreEntryV1::RevocationNode(digest), bytes));
+        .map(|(digest, bytes)| (StoreEntryV1::RevocationNode(digest), Cow::Owned(bytes)));
     Ok(policies.chain(snapshots).chain(nodes).collect())
 }
 
@@ -295,10 +295,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             let newest = decode_checkpoint(&envelope)?;
             (envelope, newest, Position::AbovePin)
         };
-        if pinned.sequence != anchor.sequence
-            || newest.sequence != last
-            || !same_store(&newest, &pinned)
-        {
+        if newest.sequence != last || !same_store(&newest, &pinned) {
             return Err(Error::HistoryCheckpointInvalid);
         }
         Ok(Head {
@@ -343,12 +340,17 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         let mut later = head.newest.clone();
         while later.sequence > head.anchor.sequence {
             let sequence = later.sequence - 1;
-            let envelope = self.read_checkpoint(sequence)?;
-            let digest = *blake3::hash(&envelope).as_bytes();
+            // The pinned record is the one already compared with the anchor, not a second read.
+            let (digest, earlier) = if sequence == head.anchor.sequence {
+                (head.anchor.checkpoint_digest, head.pinned.clone())
+            } else {
+                let envelope = self.read_checkpoint(sequence)?;
+                let digest = *blake3::hash(&envelope).as_bytes();
+                (digest, decode_checkpoint(&envelope)?)
+            };
             if later.previous_checkpoint_digest != Some(digest) {
                 return Err(Error::HistoryRolledBack);
             }
-            let earlier = decode_checkpoint(&envelope)?;
             if earlier.sequence != sequence
                 || !same_store(&earlier, &later)
                 || earlier.issued_at > later.issued_at
@@ -364,6 +366,27 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             later = earlier;
         }
         Ok(())
+    }
+
+    /// The value `key` had in the newest checkpoint before `writing`'s that holds it, following
+    /// the links down from that verified checkpoint.
+    pub(super) fn value_before(
+        &self,
+        writing: &Writing<'_>,
+        key: &[u8],
+    ) -> Result<Option<[u8; 32]>, Error> {
+        let mut later = writing.top.checkpoint().clone();
+        while let Some(previous) = later.previous_checkpoint_digest {
+            let envelope = self.read_checkpoint(later.sequence - 1)?;
+            if *blake3::hash(&envelope).as_bytes() != previous {
+                return Err(Error::HistoryRolledBack);
+            }
+            later = decode_checkpoint(&envelope)?;
+            if let Some(value) = self.manifest_value(later.manifest_root, key)? {
+                return Ok(Some(value));
+            }
+        }
+        Ok(None)
     }
 
     /// Refuse a newer manifest that rewrites a history, or drops a report without its tombstone
@@ -490,7 +513,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
     pub(super) fn commit<R: KeyRegistrySigningPortV1>(
         &mut self,
         writing: &Writing<'_>,
-        content: Vec<Content>,
+        content: Vec<Content<'_>>,
         update: ConformanceManifestUpdateV1,
         signer: &mut HistorySignerV1<'_, R>,
     ) -> Result<ConformanceHistoryAnchorV1, Error> {
@@ -512,7 +535,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         let nodes = update
             .nodes
             .into_iter()
-            .map(|(digest, bytes)| (StoreEntryV1::ManifestNode(digest), bytes));
+            .map(|(digest, bytes)| (StoreEntryV1::ManifestNode(digest), Cow::Owned(bytes)));
         for (entry, bytes) in content.into_iter().chain(nodes) {
             self.put(entry, &bytes)?;
         }
