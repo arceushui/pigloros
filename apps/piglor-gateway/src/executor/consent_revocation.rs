@@ -95,6 +95,12 @@ fn restore_catch_up(
     )
 }
 
+fn release_resynced(held: Option<&RefCell<ConsentRevocationReservation>>) {
+    if let Some(held) = held {
+        held.borrow_mut().release_resynced();
+    }
+}
+
 impl HostPort<'_> {
     fn with_journal<T>(
         &mut self,
@@ -185,9 +191,7 @@ impl HostPort<'_> {
         held: Option<&RefCell<ConsentRevocationReservation>>,
     ) -> CoreError {
         if self.catch_up_timeline(timeline, None).is_ok() {
-            if let Some(held) = held {
-                held.borrow_mut().release_resynced();
-            }
+            release_resynced(held);
             return CoreError::Storage(message.to_owned());
         }
         self.quarantined()

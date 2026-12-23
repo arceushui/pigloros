@@ -286,19 +286,26 @@ pub(super) fn revoke_on_store(
     unshared_revocation(store, append)
 }
 
-fn revoke(store: &mut ExecutorStore, append: &RevocationAppend<'_>) -> Result<Event, CoreError> {
+/// Check the revocation's fence against the head.
+///
+/// A frozen Timeline refuses a leased authority the head read, and its journal
+/// reads the head itself.
+fn check_fence(store: &mut ExecutorStore, append: &RevocationAppend<'_>) -> Result<(), CoreError> {
     let leased = append.authority.origin().generation().is_some();
     match store.protected_logical_head(append.timeline) {
-        // A frozen Timeline refuses the head read; the journal reads the head itself.
-        Err(CoreError::ErasureAccessFrozen) if leased => revoke_on_store(store, append),
+        Err(CoreError::ErasureAccessFrozen) if leased => Ok(()),
         head => head.and_then(|head| {
             if append.revocation.fence_seq == head.as_u64().saturating_add(1) {
-                revoke_on_store(store, append)
+                Ok(())
             } else {
                 Err(CoreError::Storage(FENCE_MISMATCH.to_owned()))
             }
         }),
     }
+}
+
+fn revoke(store: &mut ExecutorStore, append: &RevocationAppend<'_>) -> Result<Event, CoreError> {
+    check_fence(store, append).and_then(|()| revoke_on_store(store, append))
 }
 
 pub(super) fn publish_revocation(

@@ -95,10 +95,10 @@ impl EventStore for FaultStore {
     }
 
     fn logical_head(&self, timeline: TimelineId) -> Result<Seq, CoreError> {
-        if self.frozen_head {
-            return Err(CoreError::ErasureAccessFrozen);
-        }
-        self.inner.logical_head(timeline)
+        (!self.frozen_head)
+            .then_some(())
+            .ok_or(CoreError::ErasureAccessFrozen)
+            .and_then(|()| self.inner.logical_head(timeline))
     }
 }
 

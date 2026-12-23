@@ -2,9 +2,9 @@
 //! fails closed on a frozen refusal without one.
 
 use pos_core::{
-    ConsentAuthorityStateV1, ConsentGate, ConsentLeaseGenerationV1, ConsentQuarantineCauseV1,
-    ConsentRevokedV1, CoreError, EntityId, Event, Kind, TimelineId, EVENT_TYPE_CONSENT_GRANTED_V1,
-    EVENT_TYPE_CONSENT_REVOKED_V1,
+    ConsentAuthority, ConsentAuthorityStateV1, ConsentGate, ConsentLeaseGenerationV1,
+    ConsentQuarantineCauseV1, ConsentRevokedV1, CoreError, EntityId, Event, Kind, TimelineId,
+    EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
 };
 use pos_runtime::ErasureExecutionHostV1;
 use pos_store::sqlite::SqliteStore;
@@ -255,38 +255,66 @@ impl Leased {
     }
 }
 
-/// A Gateway as started again over a granted Timeline: a leased authority that
-/// has restored no grant, over a host that freezes the Timeline and plants
-/// `row` when `frozen`.
-fn leased_gateway(frozen: bool, row: Option<FenceRow>) -> TestResult<Leased> {
-    let (directory, path) = temp_store_path()?;
-    let store = SqliteStore::open(&path)?;
+struct Seeded {
+    timeline: TimelineId,
+    subject: EntityId,
+    grantee: EntityId,
+    signer: Signer,
+}
+
+fn leased_ledger(path: &str, signers: &[&Signer]) -> TestResult<Ledger<SqliteStore>> {
+    let store = SqliteStore::open(path)?;
     store.plant_consent_lease_generation_for_test(LEASE)?;
+    new_ledger(store, signers)
+}
+
+fn seed_leased_grant(path: &str) -> TestResult<Seeded> {
     let (owner, gateway_signer) = (signer(OWNER, 1), signer("gateway-signer", 1));
-    let mut ledger = new_ledger(store, &[&owner, &gateway_signer])?;
+    let mut ledger = leased_ledger(path, &[&owner, &gateway_signer])?;
     let (subject, grantee) = (EntityId::new(), EntityId::new());
     let payload = grant_payload(policy(subject, grantee, 1))?;
     ledger.append(&owner, subject, EVENT_TYPE_CONSENT_GRANTED_V1, payload)?;
-    let timeline = ledger.timeline;
-    drop(ledger);
+    Ok(Seeded {
+        timeline: ledger.timeline,
+        subject,
+        grantee,
+        signer: gateway_signer,
+    })
+}
 
+fn leased_host(
+    path: String,
+    seeded: &Seeded,
+    frozen: bool,
+    row: Option<FenceRow>,
+) -> TestResult<ErasureExecutionHostV1> {
     let mut host = ErasureExecutionHostV1::open_verified_empty(
-        pos_store::StoreConfig::Sqlite { path: path.clone() },
+        pos_store::StoreConfig::Sqlite { path },
         pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
     )?;
-    host.install_consent_revocation_signer(gateway_signer.revocation_signer());
+    host.install_consent_revocation_signer(seeded.signer.revocation_signer());
     if frozen {
-        host.freeze_timeline_for_test(timeline);
-        plant_fence_row(&mut host, timeline, row)?;
+        host.freeze_timeline_for_test(seeded.timeline);
+        plant_fence_row(&mut host, seeded.timeline, row)?;
     }
+    Ok(host)
+}
+
+fn bound_authority(host: &mut ErasureExecutionHostV1) -> TestResult<ConsentAuthority> {
     let generation =
         ConsentLeaseGenerationV1::new(u64::from(LEASE)).ok_or("lease generation is zero")?;
     let authority = leased_consent_authority(generation);
-    bind_leased_consent_authority(&mut host, &authority)?;
+    bind_leased_consent_authority(host, &authority)?;
+    Ok(authority)
+}
+
+fn compose_leased(mut host: ErasureExecutionHostV1) -> TestResult<Gateway> {
+    let authority = bound_authority(&mut host)?;
     let gate = host.containment_gate();
     let permit = authority.serving_append_permit()?;
-    let gateway = Gateway::from_host_components(
-        crate::executor::StoreExecutor::new_with_erasure_host(host, permit)?,
+    let store = crate::executor::StoreExecutor::new_with_erasure_host(host, permit)?;
+    Gateway::from_host_components(
+        store,
         tokio::sync::broadcast::channel(crate::EVENT_BUS_CAPACITY).0,
         crate::GatewayLimits::LOCAL_DEFAULT,
         false,
@@ -296,13 +324,23 @@ fn leased_gateway(frozen: bool, row: Option<FenceRow>) -> TestResult<Leased> {
         )),
         authority,
         crate::GatewayProtection::Unprotected,
-    )?;
-    Ok(Leased {
+    )
+    .map_err(Into::into)
+}
+
+/// A Gateway as started again over a granted Timeline: a leased authority that
+/// has restored no grant, over a host that freezes the Timeline and plants
+/// `row` when `frozen`.
+fn leased_gateway(frozen: bool, row: Option<FenceRow>) -> TestResult<Leased> {
+    let (directory, path) = temp_store_path()?;
+    let seeded = seed_leased_grant(&path)?;
+    let host = leased_host(path.clone(), &seeded, frozen, row)?;
+    compose_leased(host).map(|gateway| Leased {
         gateway,
         path,
-        timeline,
-        subject,
-        grantee,
+        timeline: seeded.timeline,
+        subject: seeded.subject,
+        grantee: seeded.grantee,
         _directory: directory,
     })
 }
