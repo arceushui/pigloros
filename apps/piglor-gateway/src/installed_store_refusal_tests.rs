@@ -1,6 +1,6 @@
-//! The `OwnTracks`, local Fork provisioning, world-bodies provisioning and
-//! erasure-admissions writing commands have no owner-store form: on an
-//! installed store each refuses before writing a row.
+//! The `OwnTracks`, local Fork provisioning, world-bodies provisioning,
+//! erasure-admissions writing and Local erasure provisioning commands have no
+//! owner-store form: on an installed store each refuses before writing a row.
 
 use std::{
     fs,
@@ -10,14 +10,25 @@ use std::{
 
 use pos_core::{EntityId, EventStore};
 use pos_crypto::key_roles::SigningKeyMaterial;
+use pos_local_erasure_loader::deployment_trust::RELEASE_TRUST_CREDENTIAL_NAME;
 use pos_local_erasure_loader::WORLD_BODIES_CREDENTIAL_NAME;
-use pos_store::sqlite::SqliteStore;
+use pos_runtime::ErasureCoordinatorCompositionV1;
+use pos_store::{sqlite::SqliteStore, StoreConfig};
 
 use crate::{
     erasure_admissions,
+    local_erasure_provision::{
+        provision_local_erasure_from_credentials, tests::PRINCIPAL, LocalErasureProvisionRequestV1,
+        LOCAL_ERASURE_SIGNER_CREDENTIAL_NAME,
+    },
+    local_erasure_signing_fixture::{
+        credential_directory, Deployment, BUNDLE_ROOT, SIGNER_OWNER, SIGNER_SEED,
+    },
     local_fork_service::{provision_local_fork_admission_authority, tests as fork_fixtures},
+    local_principal::{provision_on_host, LocalPrincipalProvisionV1},
     mode_profile::{bind_test_store, GatewayModeProfileIdV1},
     owntracks,
+    startup::{open_recovered_erasure_host, GatewayHostStoreV1},
     store_installation::{install_gateway_store_v1, OwnerStoreInstallationV1},
     world_bodies::provision_world_bodies_from_credentials,
 };
@@ -136,6 +147,47 @@ impl Fixture {
         )?;
         provision_world_bodies_from_credentials(&self.database(), &credentials)?;
         Ok(())
+    }
+
+    fn record_principal(&self) -> TestResult {
+        let provision = LocalPrincipalProvisionV1::from_toml(PRINCIPAL)?;
+        let mut host = open_recovered_erasure_host(
+            StoreConfig::Sqlite {
+                path: self.database(),
+            },
+            GatewayHostStoreV1::Standard,
+            &ErasureCoordinatorCompositionV1::closed(),
+        )?;
+        provision_on_host(&mut host, &provision)?;
+        Ok(())
+    }
+
+    fn provision_local_erasure(&self) -> TestResult {
+        let deployment = Deployment::new(&[])?;
+        let credentials = credential_directory(
+            &self.file("credentials"),
+            &[
+                (LOCAL_ERASURE_SIGNER_CREDENTIAL_NAME, SIGNER_SEED.as_slice()),
+                (RELEASE_TRUST_CREDENTIAL_NAME, deployment.release.as_bytes()),
+            ],
+        )?;
+        let request = self.erasure_request()?;
+        provision_local_erasure_from_credentials(&request, &credentials, &deployment.state)?;
+        Ok(())
+    }
+
+    fn erasure_request(&self) -> TestResult<LocalErasureProvisionRequestV1> {
+        let arguments = [
+            &self.database(),
+            "--issued-by",
+            BUNDLE_ROOT,
+            "--signer-owner",
+            SIGNER_OWNER,
+            "--out",
+            &text(&self.file("bundle.elb1")),
+        ]
+        .map(ToString::to_string);
+        Ok(LocalErasureProvisionRequestV1::parse(&arguments)?)
     }
 
     fn close_admissions(&self) -> TestResult {
@@ -306,5 +358,16 @@ fn erasure_admissions_open_refuses_an_installed_store_before_writing() -> TestRe
         Fixture::open_admissions,
         ADMISSIONS_REFUSAL,
     )?;
+    Ok(())
+}
+
+#[test]
+fn local_erasure_provisioning_refuses_an_installed_store_before_writing() -> TestResult {
+    let installed = refused_once_installed(
+        Some(Fixture::record_principal),
+        Fixture::provision_local_erasure,
+        "protected namespace",
+    )?;
+    assert!(!installed.file("bundle.elb1").exists());
     Ok(())
 }
