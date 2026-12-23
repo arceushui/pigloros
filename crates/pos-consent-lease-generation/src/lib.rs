@@ -39,7 +39,7 @@ use std::num::NonZeroU64;
 /// Beside the number it carries the random instance value the lease wrote with
 /// it, so the same number from another store is a different generation. The
 /// instance has no accessor and is neither printed nor hashed.
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct ConsentLeaseGenerationV1 {
     number: NonZeroU64,
     instance: [u8; 16],
