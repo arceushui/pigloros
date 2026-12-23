@@ -1887,7 +1887,7 @@ esac
 
     def environment(self, secret: str | None) -> dict[str, str]:
         environment = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", GITHUB_SHA=self.TIP,
-                           GH_REPO="owner/repo")
+                           GH_REPO="owner/repo", GITHUB_RUN_ID="77", GITHUB_RUN_ATTEMPT="2")
         environment.pop("QEMU_KERNEL_CACHE_SIGNING_KEY", None)
         if secret is not None:
             environment["QEMU_KERNEL_CACHE_SIGNING_KEY"] = secret
@@ -2058,40 +2058,57 @@ esac
     OLD = "2026-01-01T00:00:00Z"
     TIP = "0123456789abcdef0123456789abcdef01234567"
     TIP_CALL = "gh api repos/owner/repo/commits/main --jq .sha"
-    LISTING = "gh release view qemu-kernel-cache --json assets --jq .assets[] | select(.state == \"uploaded\") | [.name, .createdAt] | @tsv"
+    LISTING = "gh api --paginate repos/owner/repo/releases?per_page=100 --jq "
 
-    def stub_gh(self, assets: tuple[tuple[str, str], ...] = (), release: str = "present",
-                create_status: int = 0, download_status: int = 0, upload_status: int = 0,
-                archive: pathlib.Path | None = None, tip: str = TIP) -> None:
-        # Logs each call as "gh ARGS". `release view --json` lists the
-        # uploaded assets as gh's --jq would, reports a missing release as gh
-        # does, or fails with another error; `upload` logs the archive's
-        # member names.
-        listing = " ".join(f"'{name}\t{created}'" for name, created in assets)
-        listing = f"printf '%s\\n' {listing}" if assets else ":"
+    @staticmethod
+    def tag(asset: str, run: int = 1, attempt: int = 1) -> str:
+        return f"{asset.removesuffix('.tar')}.{run}.{attempt}"
+
+    def release(self, asset: str, created: str = OLD, tag: str | None = None, draft: bool = False,
+                state: str = "uploaded", release_id: int = 1) -> dict:
+        """A release as the REST API lists it, holding one asset."""
+        return {"id": release_id, "tag_name": self.tag(asset) if tag is None else tag, "draft": draft,
+                "created_at": created, "updated_at": created, "published_at": created,
+                "assets": [{"name": asset, "state": state, "created_at": created}]}
+
+    def stub_gh(self, assets: tuple[tuple[str, str], ...] = (), releases: tuple[dict, ...] = (),
+                pages: tuple[tuple[dict, ...], ...] = (), listing_status: int = 0, create_status: int = 0,
+                download_status: int = 0, archive: pathlib.Path | None = None, tip: str = TIP) -> None:
+        # Logs each call as "gh ARGS", the listing's --jq program cut to its
+        # first line. The listing runs that program over each page of releases,
+        # as gh does: one published release per asset, then `releases`, unless
+        # `pages` gives them. `release create` logs the archive's member names.
+        if not pages:
+            pages = (tuple(self.release(name, created) for name, created in assets) + releases,)
+        directory = self.base / "pages"
+        shutil.rmtree(directory, ignore_errors=True)
+        directory.mkdir()
+        for number, page in enumerate(pages):
+            (directory / f"{number}.json").write_text(json.dumps(page))
         (self.bin / "gh").write_text(f"""#!/bin/bash
-printf 'gh %s\\n' "$*" >>"{self.log}"
+line="$*"
+printf 'gh %s\\n' "${{line%%$'\\n'*}}" >>"{self.log}"
 case "$1 $2" in
-"release view")
-  case "{release}" in
-  missing) printf 'release not found\\n' >&2; exit 1 ;;
-  broken) printf 'HTTP 502: Bad Gateway\\n' >&2; exit 4 ;;
-  esac
+"api --paginate")
+  if (({listing_status} != 0)); then printf 'HTTP 502: Bad Gateway\\n' >&2; exit {listing_status}; fi
   printf 'A new release of gh is available\\n' >&2
-  if [[ $* == *--json* ]]; then {listing}; fi ;;
+  for page in "{directory}"/*.json; do jq -r "$5" "$page" || exit 1; done ;;
 "api repos/owner/repo/commits/main")
   if [[ "{tip}" == fail ]]; then printf 'HTTP 502: Bad Gateway\\n' >&2; exit 5; fi
   printf '%s\\n' '{tip}' ;;
-"release create") exit {create_status} ;;
 "release download")
   if (({download_status} != 0)); then exit {download_status}; fi
   cp -- "{archive}" "$7/$5" ;;
-"release upload")
+"release create")
   printf 'upload-listing %s\\n' "$(tar -tf "$4" | sort | tr '\\n' ' ')" >>"{self.log}"
-  exit {upload_status} ;;
+  exit {create_status} ;;
 esac
 """)
         (self.bin / "gh").chmod(0o755)
+
+    @staticmethod
+    def ago(minutes: int = 0) -> str:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 60 * minutes))
 
     def archive(self, *members: tuple[str, str]) -> pathlib.Path:
         source = self.base / "source"
@@ -2129,11 +2146,52 @@ esac
         self.assertFalse((self.cache / "stale").exists())
         calls = self.gh_calls()
         self.assertEqual(calls[0], self.LISTING)
-        self.assertRegex(calls[1], rf"^gh release download qemu-kernel-cache --pattern {re.escape(self.ASSET)} --dir /")
+        self.assertRegex(calls[1], rf"^gh release download {re.escape(self.tag(self.ASSET))} "
+                                   rf"--pattern {re.escape(self.ASSET)} --dir /")
 
-    def test_fetch_misses_without_the_asset_or_the_release(self):
+    def fetched_from(self, **stub) -> str:
+        self.log.unlink(missing_ok=True)
+        self.stub_gh(archive=self.archive(("nix-cache-info", "file")), **stub)
+        result = self.run_cache("fetch", "x86_64", str(self.cache))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "hit=true\n")
+        return self.gh_calls()[1].split()[3]
+
+    def test_fetch_downloads_from_the_newest_release_of_the_kernel(self):
+        newest = self.release(self.ASSET, "2026-03-01T00:00:00Z", self.tag(self.ASSET, 2))
+        older = (self.release(self.ASSET, self.OLD, self.tag(self.ASSET, 9)),
+                 self.release(self.ASSET, "2026-02-01T00:00:00Z", self.tag(self.ASSET, 5)))
+        self.assertEqual(self.fetched_from(releases=(older[0], newest, older[1])), newest["tag_name"])
+
+    def test_fetch_reads_every_page_of_releases(self):
+        newest = self.release(self.ASSET, "2026-03-01T00:00:00Z", self.tag(self.ASSET, 2))
+        self.assertEqual(self.fetched_from(pages=((self.release(self.ASSET),), (newest,))), newest["tag_name"])
+
+    def test_fetch_breaks_a_tie_by_run_then_attempt_as_numbers(self):
+        for first, second in (((9, 1), (10, 1)), ((10, 2), (10, 10))):
+            with self.subTest(first=first, second=second):
+                releases = tuple(self.release(self.ASSET, tag=self.tag(self.ASSET, *run))
+                                 for run in (second, first))
+                for ordered in (releases, releases[::-1]):
+                    self.assertEqual(self.fetched_from(releases=ordered), self.tag(self.ASSET, *second))
+
+    def test_fetch_takes_only_the_exact_key_and_its_own_asset(self):
+        # Newer than the real one: a longer tag beginning with the key, a
+        # release with no tag name, and an unrelated release.
+        stem = self.ASSET.removesuffix(".tar")
+        others = tuple(self.release(self.ASSET, "2026-03-01T00:00:00Z", tag)
+                       for tag in (f"{stem}.extra.1.1", None, "v1.0.0"))
+        others[1]["tag_name"] = None
+        real = self.release(self.ASSET)
+        real["assets"].insert(0, {"name": "notes.txt", "state": "uploaded", "created_at": self.OLD})
+        self.assertEqual(self.fetched_from(releases=(*others, real)), real["tag_name"])
+
+    def test_fetch_misses_without_a_published_release_for_the_kernel(self):
         for stub in ({"assets": ((self.OLD_ASSET, self.OLD), (self.OTHER_ARCH, self.OLD))},
-                     {"release": "missing"}):
+                     {"releases": (self.release(self.ASSET, draft=True),)},
+                     {"releases": (self.release(self.ASSET, state="starter"),)},
+                     {"releases": (self.release(self.OLD_ASSET, tag=self.tag(self.ASSET)),)},
+                     {}):
             with self.subTest(stub=stub):
                 self.log.unlink(missing_ok=True)
                 self.stub_gh(**stub)
@@ -2151,8 +2209,8 @@ esac
         self.assertIn("could not be downloaded", result.stderr)
         self.assertFalse(self.cache.exists())
 
-    def test_fetch_fails_when_the_release_cannot_be_listed(self):
-        self.stub_gh(release="broken")
+    def test_fetch_fails_when_the_releases_cannot_be_listed(self):
+        self.stub_gh(listing_status=4)
         result = self.run_cache("fetch", "x86_64", str(self.cache))
         self.assertEqual(result.returncode, 4)
         self.assertEqual(result.stdout, "")
@@ -2182,20 +2240,23 @@ esac
                 self.assertIn(f"unexpected kernel cache archive entry: {shown}", result.stderr)
                 self.assertFalse(self.cache.exists())
 
-    def test_publish_uploads_the_cache_replacing_an_unfinished_asset(self):
+    def test_publish_creates_one_release_for_this_run_with_the_cache(self):
         self.published()
-        self.stub_gh(assets=((self.OTHER_ARCH, self.OLD),))
+        self.stub_gh(assets=((self.ASSET, self.OLD),))
         result = self.run_cache("publish", "x86_64", str(self.cache))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertRegex(result.stdout, rf"^kernel cache archive {re.escape(self.ASSET)}: [0-9]+ bytes\n$")
         calls = self.gh_calls()
-        self.assertEqual(calls[0], "gh release view qemu-kernel-cache")
-        self.assertRegex(calls[1], rf"^gh release upload qemu-kernel-cache /.*/{re.escape(self.ASSET)} --clobber$")
-        self.assertEqual(calls[2:], ["upload-listing ./ ./nix-cache-info "])
+        # One call that carries the asset, so no published release is changed.
+        self.assertEqual(len(calls), 2, calls)
+        stem = self.ASSET.removesuffix(".tar")
+        self.assertRegex(calls[0], rf"^gh release create {re.escape(stem)}\.77\.2 /.*/{re.escape(self.ASSET)} "
+                                   r"--prerelease --latest=false --title ")
+        self.assertEqual(calls[1], "upload-listing ./ ./nix-cache-info ")
 
-    def test_publish_fails_when_the_upload_fails(self):
+    def test_publish_fails_when_the_release_cannot_be_created(self):
         self.published()
-        self.stub_gh(upload_status=3)
+        self.stub_gh(create_status=3)
         result = self.run_cache("publish", "x86_64", str(self.cache))
         self.assertEqual(result.returncode, 3)
 
@@ -2215,22 +2276,8 @@ esac
         self.assertIn("is 2 GiB or larger", result.stderr)
         self.assertEqual(self.gh_calls(), [])
 
-    def test_publish_creates_the_release_or_finds_the_one_another_job_created(self):
-        self.published()
-        for create_status, status in ((0, 0), (1, 1)):
-            with self.subTest(create_status=create_status):
-                self.log.unlink(missing_ok=True)
-                self.stub_gh(release="missing", create_status=create_status)
-                result = self.run_cache("publish", "x86_64", str(self.cache))
-                self.assertEqual(result.returncode, status, result.stderr)
-                calls = self.gh_calls()
-                self.assertEqual(calls[0], "gh release view qemu-kernel-cache")
-                self.assertTrue(calls[1].startswith("gh release create qemu-kernel-cache --prerelease --latest=false"))
-                if create_status:
-                    # The release still does not exist, so nothing is uploaded.
-                    self.assertEqual(calls[2:], ["gh release view qemu-kernel-cache"])
-                else:
-                    self.assertTrue(calls[2].startswith("gh release upload qemu-kernel-cache "))
+    def delete(self, asset: str) -> str:
+        return f"gh release delete {self.tag(asset)} --cleanup-tag --yes"
 
     def test_prune_deletes_only_this_architectures_week_old_other_kernels_but_the_newest(self):
         recent = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -2241,15 +2288,148 @@ esac
                              (recent_other, recent), (self.OTHER_ARCH, self.OLD)))
         result = self.run_cache("prune", "x86_64")
         self.assertEqual(result.returncode, 0, result.stderr)
-        # The current asset is never a candidate. recent_other is the newest of
+        # The current kernel is never a candidate. recent_other is the newest of
         # the others, so it stays; every older one goes, newest first.
         self.assertEqual(self.gh_calls(), [
             self.TIP_CALL,
             self.LISTING,
-            f"gh release delete-asset qemu-kernel-cache {self.OLD_ASSET} --yes",
-            f"gh release delete-asset qemu-kernel-cache {self.ROTATED} --yes",
-            f"gh release delete-asset qemu-kernel-cache {older} --yes",
+            self.delete(self.OLD_ASSET),
+            self.delete(self.ROTATED),
+            self.delete(older),
         ])
+
+    def test_prune_deletes_this_architectures_day_old_drafts_by_id(self):
+        recent = self.ago()
+        self.stub_gh(releases=(
+            self.release(self.ASSET, draft=True, state="starter", release_id=11),
+            self.release(self.OLD_ASSET, draft=True, release_id=12),
+            self.release(self.OLD_ASSET, recent, draft=True, release_id=13),
+            self.release(self.OTHER_ARCH, draft=True, release_id=14),
+        ))
+        result = self.run_cache("prune", "x86_64")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sorted(self.gh_calls()[2:]), [
+            "gh api -X DELETE repos/owner/repo/releases/11",
+            "gh api -X DELETE repos/owner/repo/releases/12",
+        ])
+
+    def test_prune_deletes_superseded_releases_of_the_current_kernel_after_an_hour(self):
+        superseded = self.tag(self.ASSET, 1)
+        for minutes, deleted in ((5, False), (55, False), (65, True)):
+            with self.subTest(minutes=minutes):
+                self.log.unlink(missing_ok=True)
+                self.stub_gh(releases=(
+                    self.release(self.ASSET, tag=superseded),
+                    self.release(self.ASSET, self.ago(minutes=minutes), self.tag(self.ASSET, 2)),
+                ))
+                result = self.run_cache("prune", "x86_64")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.gh_calls()[2:],
+                                 [f"gh release delete {superseded} --cleanup-tag --yes"] if deleted else [])
+
+    def test_prune_gates_each_superseded_release_on_the_one_that_replaced_it(self):
+        oldest, middle, newest = (self.tag(self.ASSET, run) for run in (1, 2, 3))
+        self.stub_gh(releases=(
+            self.release(self.ASSET, tag=oldest),
+            self.release(self.ASSET, self.ago(minutes=120), middle),
+            self.release(self.ASSET, self.ago(minutes=5), newest),
+        ))
+        result = self.run_cache("prune", "x86_64")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.gh_calls()[2:], [f"gh release delete {oldest} --cleanup-tag --yes"])
+
+    def test_prune_decides_once_for_a_release_listed_twice(self):
+        older, newest = self.tag(self.ASSET, 1), self.tag(self.ASSET, 2)
+        twice = self.release(self.ASSET, self.ago(minutes=120), newest)
+        twice["assets"] *= 2
+        other = self.release(self.OLD_ASSET)
+        other["assets"] *= 2
+        self.stub_gh(releases=(self.release(self.ASSET, tag=older), twice, other))
+        result = self.run_cache("prune", "x86_64")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Neither the newest of the current kernel nor the newest other goes.
+        self.assertEqual(self.gh_calls()[2:], [f"gh release delete {older} --cleanup-tag --yes"])
+
+    def test_prune_times_the_grace_from_publication_not_from_the_upload(self):
+        newer = self.release(self.ASSET, tag=self.tag(self.ASSET, 2))
+        newer["published_at"] = self.ago(minutes=5)
+        self.stub_gh(releases=(self.release(self.ASSET), newer))
+        result = self.run_cache("prune", "x86_64")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.gh_calls()[2:], [])
+
+    BAD_TIMES = (None, "", "7", "yesterday", "2026-13-01T00:00:00Z", "2026-02-30T00:00:00Z",
+                 "2026-01-01T00:00:00Z\n", "x2026-01-01T00:00:00Z", "2026-01-01T00:00:00+00:00", 7, True)
+
+    def test_prune_times_a_draft_by_its_last_change_or_else_its_creation(self):
+        old, recent = self.OLD, self.ago(minutes=60)
+        cases = [(recent, old, False), (old, recent, True)]
+        cases += [(bad, old, True) for bad in self.BAD_TIMES]
+        cases += [("", recent, False)]
+        drafts, expected = [], []
+        for release_id, (updated, created, deleted) in enumerate(cases, start=11):
+            draft = self.release(self.ASSET, draft=True, release_id=release_id)
+            draft.update(updated_at=updated, created_at=created)
+            drafts.append(draft)
+            if deleted:
+                expected.append(f"gh api -X DELETE repos/owner/repo/releases/{release_id}")
+        absent = self.release(self.ASSET, draft=True, release_id=99)
+        del absent["updated_at"]
+        self.stub_gh(releases=(*drafts, absent))
+        result = self.run_cache("prune", "x86_64")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sorted(self.gh_calls()[2:]),
+                         sorted([*expected, "gh api -X DELETE repos/owner/repo/releases/99"]))
+
+    def test_prune_passes_a_whole_number_id_as_plain_digits(self):
+        self.stub_gh(releases=tuple(self.release(self.ASSET, draft=True, release_id=release_id)
+                                    for release_id in (7.0, 1e5, 312345678)))
+        result = self.run_cache("prune", "x86_64")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sorted(self.gh_calls()[2:]), [
+            f"gh api -X DELETE repos/owner/repo/releases/{release_id}"
+            for release_id in (100000, 312345678, 7)
+        ])
+
+    def test_prune_deletes_nothing_for_rows_with_invalid_or_missing_fields(self):
+        # Every release here is old, so each would be deleted if it got a row.
+        def broken(asset: str = self.OLD_ASSET, **fields) -> dict:
+            release = self.release(asset, draft=fields.pop("draft", False), release_id=7)
+            release.update(fields)
+            return release
+
+        ids = (None, "", "7", 0, 7.5, -7, True, False, [7])
+        releases = [broken(draft=draft, id=value) for draft in (True, False) for value in ids]
+        releases += [broken(draft=True, updated_at=value, created_at=value) for value in self.BAD_TIMES]
+        releases += [broken(self.ROTATED, published_at=value) for value in self.BAD_TIMES]
+        releases += [broken(tag_name=value) for value in (None, "")]
+        releases += [broken(assets=value) for value in (None, [], "asset", 7, True, {"a": {}}, ["asset"])]
+        for field in ("id", "published_at", "assets"):
+            release = broken()
+            del release[field]
+            releases.append(release)
+        draft = broken(draft=True)
+        del draft["id"]
+        # A newest other kernel, so any old release that got a row would go.
+        newest = self.release(self.OLD_ASSET.replace("xyz", "xy0"), self.ago(minutes=1))
+        self.stub_gh(releases=(*releases, draft, newest))
+        result = self.run_cache("prune", "x86_64")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.gh_calls(), [self.TIP_CALL, self.LISTING])
+
+    def test_prune_leaves_every_release_that_is_not_this_architectures_kernel(self):
+        # Each is old and would be a candidate if it were taken for x86_64.
+        key = "qemu-kernel-piglor-x86_64-key-aarch64-0123456789abcdfghijklmnpqrsvwxy{}.tar"
+        untagged = self.release(self.OLD_ASSET)
+        untagged["tag_name"] = None
+        self.stub_gh(releases=(
+            self.release(key.format(0)), self.release(key.format(1)), untagged,
+            self.release(self.ROTATED, tag="v1.0.0"), self.release(self.ROTATED, tag="qemu-kernel-cache"),
+            self.release(self.ROTATED, tag=self.ROTATED.removesuffix(".tar") + ".extra.1.1"),
+        ))
+        result = self.run_cache("prune", "x86_64")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.gh_calls(), [self.TIP_CALL, self.LISTING])
 
     def test_prune_keeps_the_live_kernel_when_an_older_commit_is_rerun(self):
         # A rerun published ASSET (the newest) while the live kernel is the
@@ -2261,21 +2441,8 @@ esac
         self.assertEqual(self.gh_calls(), [
             self.TIP_CALL,
             self.LISTING,
-            f"gh release delete-asset qemu-kernel-cache {self.ROTATED} --yes",
+            self.delete(self.ROTATED),
         ])
-
-    def test_the_asset_listing_filter_keeps_only_finished_uploads(self):
-        script = KERNEL_CACHE.read_text()
-        match = re.search(r"--jq '([^']*select\(\.state == \"uploaded\"\)[^']*)'", script)
-        self.assertIsNotNone(match)
-        listing = json.dumps({"assets": [
-            {"name": "done.tar", "createdAt": "2026-01-01T00:00:00Z", "state": "uploaded"},
-            {"name": "partial.tar", "createdAt": "2026-01-02T00:00:00Z", "state": "starter"},
-        ]})
-        result = subprocess.run(["jq", "-r", match.group(1)], input=listing, capture_output=True, text=True,
-                                check=False)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, "done.tar\t2026-01-01T00:00:00Z\n")
 
     def test_fetch_refuses_a_shallow_target_directory(self):
         self.stub_gh(assets=((self.ASSET, self.OLD),), archive=self.archive(("nix-cache-info", "file")))
@@ -2287,7 +2454,7 @@ esac
                 self.assertEqual(self.gh_calls(), [])
 
     def test_prune_without_a_release_does_nothing(self):
-        self.stub_gh(release="missing")
+        self.stub_gh()
         result = self.run_cache("prune", "x86_64")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.gh_calls(), [self.TIP_CALL, self.LISTING])
