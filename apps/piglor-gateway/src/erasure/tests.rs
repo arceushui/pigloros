@@ -334,17 +334,32 @@ impl Served {
         let deadline = tokio::time::Instant::now() + DRIVE_DEADLINE;
         let mut observed = Vec::new();
         loop {
-            let body = self.read(actor, id).await?.json()?;
-            let state = body["state"].as_str().unwrap_or_default().to_owned();
-            observed.push(body);
-            if matches!(state.as_str(), "partial-failure" | "complete") {
+            if let Some(body) = self.projection(actor, id).await? {
+                observed.push(body);
+            }
+            if observed.last().is_some_and(has_receipt) {
                 return Ok(observed);
             }
             if tokio::time::Instant::now() > deadline {
-                return Err(format!("the driver left the erasure {state}").into());
+                let last = observed.last();
+                return Err(format!("the driver left the erasure at {last:?}").into());
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// One `getErasure` poll: the projection of a `200`, or `None` for a
+    /// retryable `503`, which carries no projection.
+    async fn projection(&self, actor: EntityId, id: &str) -> TestResult<Option<Value>> {
+        let answer = self.read(actor, id).await?;
+        if answer.status == StatusCode::OK {
+            return answer.json().map(Some);
+        }
+        let problem = answer.problem()?;
+        if (problem.0, problem.2) == (StatusCode::SERVICE_UNAVAILABLE, true) {
+            return Ok(None);
+        }
+        Err(format!("getErasure answered {problem:?}").into())
     }
 
     /// Stop `driver`, the Fork admission listener and the Gateway, in the
@@ -364,6 +379,11 @@ impl Served {
         drop(self.gateway);
         Ok(self.world)
     }
+}
+
+/// Whether the projection `body` shows its erasure's first receipt.
+fn has_receipt(body: &Value) -> bool {
+    matches!(body["state"].as_str(), Some("partial-failure" | "complete"))
 }
 
 /// Whether `headers` carry exactly `Cache-Control: no-store` (#1407).
