@@ -338,6 +338,33 @@ case_erasure_records() {
   expect_adapter_rejection "${erasure_gap_root}" "SHA256SUMS is not independently reproducible"
 }
 
+expect_authority_rejection() {
+  local name="$1"
+  local filter="$2"
+  local expected_message="$3"
+  local fixture_root
+  fixture_root="$(new_fixture_copy "${name}")"
+  replace_json "${fixture_root}/support/draft-execution-authority.json" "${filter}"
+  refresh_checksums "${fixture_root}" "${fixture_root}/support/draft-execution-authority.json"
+  expect_rejection "${fixture_root}" "${expected_message}"
+}
+
+case_replay_authority_bounds() {
+  local source_message="invalid Draft execution-authority source"
+  expect_authority_rejection no-replay-entry \
+    '.replay_execution_profiles = []' "${source_message}"
+  expect_authority_rejection two-replay-entries \
+    '.replay_execution_profiles += .replay_execution_profiles' "${source_message}"
+  expect_authority_rejection other-replay-id \
+    '.replay_execution_profiles[0].profile_id = "replay-v2"' "${source_message}"
+  expect_authority_rejection wrong-replay-classes \
+    '.replay_execution_profiles[0].reproducibility_classes = ["ProfileRecomputation"]' \
+    "${source_message}"
+  expect_authority_rejection unknown-replay-key \
+    '.replay_execution_profiles[0].undeclared_key = true' \
+    "invalid Draft authority declaration fields"
+}
+
 case_manifest_and_authority_bounds() {
   local watchdog_root unknown_authority_root versioned_profile_id_root foreign_normative_root divergent_positive_root
   watchdog_root="$(new_fixture_copy plugin-watchdog-drift)"
@@ -591,6 +618,7 @@ run_case non-interference-matrix-flips case_non_interference_matrix_flips
 run_case non-interference-inventories case_non_interference_inventories
 run_case erasure-records case_erasure_records
 run_case manifest-and-authority-bounds case_manifest_and_authority_bounds
+run_case replay-authority-bounds case_replay_authority_bounds
 run_case plugin-signed-v1 case_plugin_signed_v1
 run_case metric-cbor-v1 case_metric_cbor_v1
 run_case replay-cbor-v1 case_replay_cbor_v1
