@@ -38,6 +38,10 @@ pub mod gateway_signer;
 // latter and `pub` the former.
 pub mod host_timelines;
 mod http;
+#[cfg(target_os = "linux")]
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod installed_store_refusal_tests;
 pub mod ledger_config;
 #[cfg(target_os = "linux")]
 pub mod local_erasure_composition;
