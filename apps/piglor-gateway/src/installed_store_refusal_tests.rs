@@ -1,0 +1,250 @@
+//! The `OwnTracks` and local Fork provisioning offline commands have no
+//! owner-store form: on an installed store each refuses before writing a row.
+
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+};
+
+use pos_core::{EntityId, EventStore};
+use pos_crypto::key_roles::SigningKeyMaterial;
+use pos_store::sqlite::SqliteStore;
+
+use crate::{
+    local_fork_service::{provision_local_fork_admission_authority, tests as fork_fixtures},
+    mode_profile::{bind_test_store, GatewayModeProfileIdV1},
+    owntracks,
+    store_installation::{install_gateway_store_v1, OwnerStoreInstallationV1},
+};
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+const POLICY: &str = "schema_version = 1\nconsent_identity = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\nconsent_revision = 1\npolicy_version = 1\nbinding_revision = 1\nwithdrawn = false\npurpose = \"local_pairing\"\nprecision = \"exact\"\nsource_time_bucket = \"minute\"\nvisibility = \"paired_devices_only\"\n";
+
+/// A private directory with a mode-bound store that holds one Timeline.
+struct Fixture {
+    directory: tempfile::TempDir,
+    timeline: String,
+}
+
+impl Fixture {
+    fn new() -> TestResult<Self> {
+        let directory = private_directory()?;
+        let timeline = bound_store(&text(&directory.path().join("gateway.db")))?;
+        fs::write(directory.path().join("consent.toml"), POLICY)?;
+        Ok(Self {
+            directory,
+            timeline,
+        })
+    }
+
+    /// A new fixture after `prepare`, when there is one.
+    fn prepared(prepare: Option<Step>) -> TestResult<Self> {
+        let fixture = Self::new()?;
+        prepare.map_or(Ok(()), |step| step(&fixture))?;
+        Ok(fixture)
+    }
+
+    /// A prepared fixture whose store is then installed.
+    fn installed(prepare: Option<Step>) -> TestResult<Self> {
+        let fixture = Self::prepared(prepare)?;
+        fixture.install()?;
+        Ok(fixture)
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.directory.path().join(name)
+    }
+
+    fn database(&self) -> String {
+        text(&self.file("gateway.db"))
+    }
+
+    fn install(&self) -> TestResult {
+        for name in ["gateway.db", "gateway.db-wal", "gateway.db-shm"] {
+            let path = self.file(name);
+            if path.exists() {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+            }
+        }
+        let signer = SigningKeyMaterial::from_seed(&[3; 32]);
+        assert_eq!(
+            install_gateway_store_v1(&self.database(), &signer)?,
+            OwnerStoreInstallationV1::Installed
+        );
+        Ok(())
+    }
+
+    /// Every table definition and row of the store's main database.
+    fn rows(&self) -> TestResult<Vec<String>> {
+        let connection = rusqlite::Connection::open(self.database())?;
+        let mut snapshot = Vec::new();
+        for (table, sql) in tables(&connection)? {
+            snapshot.push(sql);
+            snapshot.append(&mut table_rows(&connection, &table)?);
+        }
+        Ok(snapshot)
+    }
+
+    fn pair(&self) -> TestResult {
+        owntracks(&[
+            "pair",
+            &self.database(),
+            &text(&self.file("owner.key")),
+            "--consent-policy",
+            &text(&self.file("consent.toml")),
+            &self.timeline,
+            &EntityId::new().to_string(),
+        ])
+    }
+
+    fn status(&self) -> TestResult {
+        owntracks(&["status", &self.database()])
+    }
+
+    fn rotate(&self) -> TestResult {
+        let key = text(&self.file("owner.key"));
+        owntracks(&["rotate", &self.database(), &key])
+    }
+
+    fn revoke(&self) -> TestResult {
+        owntracks(&["revoke", &self.database()])
+    }
+
+    fn provision_fork_authority(&self) -> TestResult {
+        let credentials = self.file("credentials");
+        fs::create_dir(&credentials)?;
+        write_key_credentials(&credentials)?;
+        provision_local_fork_admission_authority(&self.database(), &credentials)?;
+        Ok(())
+    }
+}
+
+fn private_directory() -> TestResult<tempfile::TempDir> {
+    let directory = tempfile::tempdir()?;
+    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
+    Ok(directory)
+}
+
+/// Create a mode-bound store at `path` and return its one Timeline.
+fn bound_store(path: &str) -> TestResult<String> {
+    let mut store = SqliteStore::open(path)?;
+    bind_test_store(&mut store, GatewayModeProfileIdV1::Local)?;
+    Ok(store.create_timeline("fixture")?.id().to_string())
+}
+
+fn tables(connection: &rusqlite::Connection) -> TestResult<Vec<(String, String)>> {
+    let mut statement = connection
+        .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table' ORDER BY name")?;
+    let tables = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(tables)
+}
+
+fn table_rows(connection: &rusqlite::Connection, table: &str) -> TestResult<Vec<String>> {
+    let mut statement = connection.prepare(&format!("SELECT * FROM \"{table}\""))?;
+    let columns = statement.column_count();
+    let mut rows = statement
+        .query_map([], |row| {
+            (0..columns)
+                .map(|column| row.get::<_, rusqlite::types::Value>(column))
+                .collect::<Result<Vec<_>, _>>()
+        })?
+        .map(|row| row.map(|values| format!("{table}: {values:?}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.sort_unstable();
+    Ok(rows)
+}
+
+/// Write the two key credentials; provisioning takes no classifier profile.
+fn write_key_credentials(directory: &Path) -> TestResult {
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
+    for (name, bytes) in fork_fixtures::managed_credentials_for_test()?
+        .into_iter()
+        .take(2)
+    {
+        write_credential(&directory.join(name), &bytes)?;
+    }
+    Ok(())
+}
+
+fn write_credential(path: &Path, bytes: &[u8]) -> TestResult {
+    fs::write(path, bytes)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o400))?;
+    Ok(())
+}
+
+fn owntracks(arguments: &[&str]) -> TestResult {
+    let arguments: Vec<String> = arguments.iter().map(ToString::to_string).collect();
+    owntracks::execute(&arguments)?;
+    Ok(())
+}
+
+fn text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+type Step = fn(&Fixture) -> TestResult;
+
+/// Show that `command` succeeds on an ordinary store after `prepare`, and on
+/// an installed one refuses with `refusal` and changes no row. Returns the
+/// installed fixture.
+fn refused_once_installed(
+    prepare: Option<Step>,
+    command: Step,
+    refusal: &str,
+) -> TestResult<Fixture> {
+    command(&Fixture::prepared(prepare)?)?;
+    let installed = Fixture::installed(prepare)?;
+    assert_refused_without_writing(&installed, command, refusal)?;
+    Ok(installed)
+}
+
+fn assert_refused_without_writing(installed: &Fixture, command: Step, refusal: &str) -> TestResult {
+    let before = installed.rows()?;
+    let error = command(installed)
+        .err()
+        .ok_or("the installed store accepted the command")?;
+    assert!(error.to_string().contains(refusal), "{error}");
+    assert_eq!(installed.rows()?, before);
+    Ok(())
+}
+
+const ENROLLMENT_REFUSAL: &str = "OwnTracks enrollment state is unavailable";
+
+#[test]
+fn owntracks_pair_refuses_an_installed_store_before_writing() -> TestResult {
+    let installed = refused_once_installed(None, Fixture::pair, ENROLLMENT_REFUSAL)?;
+    assert!(!installed.file("owner.key").exists());
+    Ok(())
+}
+
+#[test]
+fn owntracks_status_refuses_an_installed_store_without_writing() -> TestResult {
+    refused_once_installed(Some(Fixture::pair), Fixture::status, ENROLLMENT_REFUSAL)?;
+    Ok(())
+}
+
+#[test]
+fn owntracks_rotate_refuses_an_installed_store_before_writing() -> TestResult {
+    refused_once_installed(Some(Fixture::pair), Fixture::rotate, ENROLLMENT_REFUSAL)?;
+    Ok(())
+}
+
+#[test]
+fn owntracks_revoke_refuses_an_installed_store_before_writing() -> TestResult {
+    refused_once_installed(Some(Fixture::pair), Fixture::revoke, ENROLLMENT_REFUSAL)?;
+    Ok(())
+}
+
+#[test]
+fn local_fork_provisioning_refuses_an_installed_store_before_writing() -> TestResult {
+    refused_once_installed(
+        None,
+        Fixture::provision_fork_authority,
+        "protected namespace",
+    )?;
+    Ok(())
+}

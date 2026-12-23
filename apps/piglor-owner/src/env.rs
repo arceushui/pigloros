@@ -73,6 +73,14 @@ pub trait Env {
     /// The randomness of one ceremony.
     fn random(&mut self) -> Self::Random;
 
+    /// Require a controlling terminal, and keep it for every later
+    /// [`Self::terminal`] and [`Self::authenticator`].
+    ///
+    /// # Errors
+    /// Returns `InterfaceUnavailable` when no terminal opens or what opens is
+    /// not a terminal.
+    fn require_terminal(&mut self) -> Result<(), CliError>;
+
     /// Open the controlling terminal without making it this process's
     /// controlling terminal.
     ///

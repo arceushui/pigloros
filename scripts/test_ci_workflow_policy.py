@@ -1588,7 +1588,7 @@ def assert_codeql_preparation_contract(workflow: dict) -> None:
     """Prepare real missing inputs without narrowing the native analysis."""
     job = workflow["jobs"]["analyze"]
     steps = job["steps"]
-    if job["timeout-minutes"] != 30 or len(steps) != 5:
+    if job["timeout-minutes"] != 45 or len(steps) != 5:
         raise AssertionError("retain the analysis deadline and complete step inventory")
     if steps[3:] != [
         {"uses": "github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934",
