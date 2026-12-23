@@ -312,7 +312,7 @@ impl SqliteStore {
     ) -> Result<(), CoreError> {
         match permit.origin() {
             ConsentAuthorityOriginV1::Unshared => Err(CoreError::Storage(
-                "profile composition binds only a leased consent permit".to_owned(),
+                crate::UNLEASED_PERMIT_REFUSAL.to_owned(),
             )),
             ConsentAuthorityOriginV1::Leased(_) => self.consent_permits.bind_gateway(permit),
         }

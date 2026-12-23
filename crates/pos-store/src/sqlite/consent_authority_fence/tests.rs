@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use pos_core::{
     ConsentAppendPermit, ConsentAuthority, ConsentAuthorityErrorV1, ConsentAuthorityOriginV1,
-    ConsentAuthorityStateV1, ConsentLeaseGenerationV1, ConsentQuarantineCauseV1,
+    ConsentAuthorityStateV1, ConsentLeaseGenerationV1, ConsentQuarantineCauseV1, CoreError,
 };
 
 use super::{
@@ -446,7 +446,11 @@ fn the_leased_binding_refuses_an_unshared_permit_without_effect() -> TestResult 
     let mut store = SqliteStore::open_in_memory()?;
     let unshared =
         ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared).serving_append_permit()?;
-    assert!(store.bind_leased_consent_authority(unshared).is_err());
+    let refused = store.bind_leased_consent_authority(unshared);
+    assert!(matches!(
+        refused,
+        Err(CoreError::Storage(message)) if message == crate::UNLEASED_PERMIT_REFUSAL
+    ));
     let permit = leased(5)?.serving_append_permit()?;
     assert!(store.bind_leased_consent_authority(permit).is_ok());
     Ok(())
