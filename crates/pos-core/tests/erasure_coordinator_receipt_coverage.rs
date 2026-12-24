@@ -4,11 +4,6 @@
 //! exercise optional fields, normalized collections, receipt closure rules, and
 //! malformed nested values without depending on private implementation seams.
 
-#[path = "support/coordinator.rs"]
-pub mod coordinator_support;
-#[path = "support/erasure.rs"]
-pub mod erasure_support;
-
 use ciborium::value::Value;
 use pos_core::erasure::{
     target_closure_digest, ERASURE_ACKNOWLEDGEMENT_INVENTORY_TAG_V1, ERASURE_CAS_EFFECT_TAG_V1,
@@ -46,11 +41,11 @@ use pos_core::{
     ERASURE_RECEIPT_PROVENANCE_TAG_V1, ERASURE_RECEIPT_TAG_V1,
 };
 
-use coordinator_support::{
+use crate::coordinator_support::{
     PublicCoordinatorFault, PublicCoordinatorOperation, PublicCoordinatorPort,
     PublicCoordinatorPortConfig,
 };
-use erasure_support::{
+use crate::erasure_support::{
     obligation_for_category, reference, request as fixture_request,
     retry_admission as fixture_retry_admission, target, RetryAdmissionFixture,
 };
@@ -93,7 +88,7 @@ fn request_with_reference(
     scope: ErasureScopeV1,
     selectors: Vec<ErasureReferenceV1>,
 ) -> Result<ErasureRequestV1, ErasureErrorV1> {
-    fixture_request(erasure_support::RequestFixtureInput {
+    fixture_request(crate::erasure_support::RequestFixtureInput {
         request: request_reference,
         subject: reference(2),
         scope,
@@ -820,7 +815,7 @@ fn reject_invalid_acknowledgements(
     request: ErasureReferenceV1,
     target: ErasureRequiredTargetV1,
 ) -> Result<(), ErasureErrorV1> {
-    let foreign_target = crate::target(11);
+    let foreign_target = self::target(11);
     assert_eq!(
         api.acknowledge(
             request,

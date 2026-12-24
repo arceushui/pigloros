@@ -1,12 +1,9 @@
 //! Public lifecycle coverage over the raw ERCRP1 persistence seam.
 
-#[path = "support/coordinator.rs"]
-pub mod coordinator_support;
-#[path = "support/erasure.rs"]
-pub mod erasure_support;
-
-use coordinator_support::{PublicCoordinatorPort as PublicPort, PublicCoordinatorPortConfig};
-use erasure_support::{
+use crate::coordinator_support::{
+    PublicCoordinatorPort as PublicPort, PublicCoordinatorPortConfig,
+};
+use crate::erasure_support::{
     obligation as fixture_obligation, reference, replay_target, request as fixture_request,
     retry_admission as fixture_retry_admission, RequestFixtureInput, RetryAdmissionFixture,
 };

@@ -431,6 +431,13 @@ PREFLIGHT_POLICY_STEPS = {
                 "python scripts/test_check_hand_built_credentials_feature.py\n"
             ),
         },
+        {
+            "name": "Check that a test program runs every test file",
+            "run": (
+                "python scripts/check_test_suites.py\n"
+                "python scripts/test_check_test_suites.py\n"
+            ),
+        },
     ),
     "owner-bridge-policies": (
         {
