@@ -13,8 +13,8 @@
 //! transparency service.
 
 use crate::conformance_store_manifest::{
-    ConformanceManifestKindV1, ConformanceManifestTrieV1, ManifestNodeSourceV1,
-    MAX_STORE_MANIFEST_NODE_BYTES_V1,
+    ConformanceManifestErrorV1, ConformanceManifestKindV1, ConformanceManifestTrieV1,
+    ManifestNodeSourceV1, MAX_STORE_MANIFEST_NODE_BYTES_V1,
 };
 use crate::conformance_trust_policy::{
     ConformanceTrustPolicyContractErrorV1, ConformanceTrustPolicyV1,
@@ -340,6 +340,25 @@ impl<'a> RevocationNodes<'a> {
             source: self,
         }
     }
+
+    /// Whether the set with root `new` holds every entry of the one with root `old`.
+    ///
+    /// Lent nodes are compared in full, so that one missing where the sets differ is refused.
+    /// A source is read only as far as the answer needs.
+    fn keeps(
+        &self,
+        old: Option<[u8; 32]>,
+        new: Option<[u8; 32]>,
+    ) -> Result<bool, ConformanceManifestErrorV1<Infallible>> {
+        self.source.map_or_else(
+            || {
+                self.sets()
+                    .diff(old, new)
+                    .map(|change| change.removed.is_empty())
+            },
+            |_| self.sets().keeps(old, new),
+        )
+    }
 }
 
 impl ManifestNodeSourceV1 for RevocationNodes<'_> {
@@ -431,9 +450,9 @@ impl<'a> ConformanceTrustAdmissionV1<'a> {
 
     /// [`Self::from_chain_v1`] reading each revocation node from `source` when it is needed.
     ///
-    /// A lookup reads only the nodes on its path. The keep rule reads the older of two sets
-    /// where they differ and the newer one only on the way to its entries, so it reads nothing
-    /// after a policy with no set.
+    /// A lookup reads only the nodes on its path. Unlike with lent nodes, the keep rule reads the
+    /// older of two sets where they differ and the newer one only on the way to its entries, so
+    /// it reads nothing after a policy with no set.
     ///
     /// # Errors
     /// Returns the closed [`ConformanceTrustAdmissionErrorV1`] of the first failing check.
@@ -988,7 +1007,6 @@ fn rolls_back(
     if anchored {
         for pair in policies.windows(2) {
             let kept = nodes
-                .sets()
                 .keeps(pair[0].0.revocation_set_root, pair[1].0.revocation_set_root)
                 .map_err(|_| ConformanceTrustAdmissionErrorV1::RevocationSet)?;
             rolled_back |= !kept;

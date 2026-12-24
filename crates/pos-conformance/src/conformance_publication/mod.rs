@@ -21,7 +21,7 @@
 //! a node only when the keep rule or a lookup needs it, so a successful one does not notice
 //! damage elsewhere, while a refused one reports it. A write does not read the stored sets: it
 //! checks the nodes of the caller's bundle, writes a missing one again, refuses a changed one
-//! (`DigestConflict`), and checks none when it commits nothing.
+//! (`DigestConflict`), and checks no stored node when it commits nothing.
 
 mod checkpoint;
 mod evaluator_release;
