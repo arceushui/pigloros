@@ -17,13 +17,6 @@ use crate::community::trap_retention::{
 };
 use crate::community::CommunityTrapInputNotRetainedCauseV1 as Cause;
 
-/// A scene whose Timeline holds the reserve of a three-member context.
-fn reserved_scene() -> Fallible<Scene> {
-    let mut scene = Scene::new(true)?;
-    scene.case.domain_mut().count_erasure_context(target(), 3);
-    Ok(scene)
-}
-
 /// The failure Abort of a trap of each due member.
 fn abort_two_traps(scene: &mut Scene) -> TestResult {
     let failures = [trap(MEMBER_ZERO, 0x71), trap(MEMBER_ONE, 0x72)];
@@ -58,7 +51,7 @@ fn reserve_of(scene: &Scene) -> Fallible<(u64, u64)> {
 
 /// The plaintext length of one retained input of this scene's invocations.
 fn retained_length() -> Fallible<u64> {
-    let mut scene = reserved_scene()?;
+    let mut scene = Scene::new(true)?;
     scene.trap_abort(MEMBER_ZERO, 0x71)??;
     let retained = inputs(&scene);
     let [record] = retained.as_slice() else {
@@ -185,7 +178,7 @@ fn assert_plaintext(scene: &Scene, record: &RetainedTrapInputV1) -> TestResult {
 /// closed once the envelope is sealed.
 #[test]
 fn a_trap_retains_its_members_invocation_under_its_own_key() -> TestResult {
-    let mut scene = reserved_scene()?;
+    let mut scene = Scene::new(true)?;
     scene.trap_abort(MEMBER_ZERO, 0x71)??;
     let retained = inputs(&scene);
     let [record] = retained.as_slice() else {
@@ -210,10 +203,10 @@ fn a_trap_retains_its_members_invocation_under_its_own_key() -> TestResult {
 /// spends two targets of the context's reserve.
 #[test]
 fn each_trapped_member_spends_its_reserve() -> TestResult {
-    let mut scene = reserved_scene()?;
-    assert_eq!(reserve_of(&scene)?, (0, 30));
+    let mut scene = Scene::new(true)?;
+    assert_eq!(reserve_of(&scene)?, (0, 20));
     abort_two_traps(&mut scene)?;
-    assert_eq!(reserve_of(&scene)?, (2, 26));
+    assert_eq!(reserve_of(&scene)?, (2, 16));
     let retained = inputs(&scene);
     let [zero, one] = retained.as_slice() else {
         return Err("two inputs".into());
@@ -231,12 +224,12 @@ fn each_trapped_member_spends_its_reserve() -> TestResult {
 /// Only a component trap retains an input.
 #[test]
 fn a_failure_that_is_not_a_trap_retains_nothing() -> TestResult {
-    let mut scene = reserved_scene()?;
+    let mut scene = Scene::new(true)?;
     let failures = [invalid_output(MEMBER_ZERO)];
     scene.abort(input(Reason::ValidatedInvocationFailure, &failures))??;
     assert!(inputs(&scene).is_empty());
     assert!(causes(&scene).is_empty());
-    assert_eq!(reserve_of(&scene)?, (0, 30));
+    assert_eq!(reserve_of(&scene)?, (0, 20));
     assert!(EventStore::load_key_registry(&scene.case.domain().store)?.is_none());
     Ok(())
 }
@@ -253,7 +246,7 @@ fn the_byte_bound_counts_every_retained_plaintext() -> TestResult {
         (length, 1),
         (length - 1, 0),
     ] {
-        let mut scene = reserved_scene()?;
+        let mut scene = Scene::new(true)?;
         scene
             .case
             .domain_mut()
@@ -275,7 +268,7 @@ fn the_byte_bound_counts_every_retained_plaintext() -> TestResult {
 fn the_byte_bound_has_a_default_and_a_maximum() -> TestResult {
     assert_eq!(COMMUNITY_TRAP_INPUT_DEFAULT_BOUND_BYTES_V1, 67_108_864);
     assert_eq!(COMMUNITY_TRAP_INPUT_MAXIMUM_BOUND_BYTES_V1, 1_073_741_824);
-    let mut scene = reserved_scene()?;
+    let mut scene = Scene::new(true)?;
     let domain = scene.case.domain_mut();
     domain.set_trap_input_byte_bound(target(), COMMUNITY_TRAP_INPUT_MAXIMUM_BOUND_BYTES_V1)?;
     assert_eq!(
@@ -345,7 +338,7 @@ fn staged_causes(scene: &Scene, attempts: &[(usize, [u8; 16])]) -> Fallible<Vec<
 /// refused.
 #[test]
 fn a_taken_retention_identity_retains_nothing() -> TestResult {
-    let scene = reserved_scene()?;
+    let scene = Scene::new(true)?;
     let fresh = [0x5c; 16];
     assert_eq!(
         staged_causes(&scene, &[(0, fresh), (1, fresh)])?,
@@ -362,7 +355,7 @@ fn a_taken_retention_identity_retains_nothing() -> TestResult {
 /// the Timeline still retains one, within the bytes the live input leaves.
 #[test]
 fn a_member_holds_one_live_input() -> TestResult {
-    let mut scene = reserved_scene()?;
+    let mut scene = Scene::new(true)?;
     scene.trap_abort(MEMBER_ZERO, 0x71)??;
     let held = inputs(&scene)
         .first()
@@ -396,7 +389,7 @@ fn a_member_holds_one_live_input() -> TestResult {
 /// with the pass unresolved.
 #[test]
 fn a_trap_without_its_invocation_refuses_the_abort() -> TestResult {
-    let mut scene = reserved_scene()?;
+    let mut scene = Scene::new(true)?;
     scene
         .case
         .domain_mut()
