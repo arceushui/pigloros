@@ -81,6 +81,7 @@ pos-core = { path = "../../crates/pos-core", features = [
 ] }
 pos-experiment = { path = "../pos-experiment", features = ["test-support"] }
 pos-local-erasure-loader = { path = "../../crates/pos-local-erasure-loader", features = [
+  "hand-built-credentials",
   "test-support",
 ] }
 pos-runtime = { path = "../../crates/pos-runtime", features = ["test-support"] }
