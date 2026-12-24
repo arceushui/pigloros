@@ -2214,6 +2214,10 @@ class EvidenceTests(unittest.TestCase):
         line = (f"[ 105.0] {HOST} ab[412]: pos-sandboxd: timing: egress probe connect"
                 " took 5000 ms: connection timed out\n")
         self.verdict(change=lambda files: files.update({path: files[path] + line}))
+        # Any other line of the runtime's own still counts.
+        other = line.replace("timing: ", "")
+        with self.assertRaisesRegex(checker.EvidenceError, "Result=success"):
+            self.verdict(change=lambda files: files.update({path: files[path] + other}))
 
     def test_execute_fabrication_fails_closed(self):
         base = "guest/daemon/start"

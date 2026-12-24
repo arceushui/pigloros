@@ -305,7 +305,7 @@ fn report_outcome<T, E: std::error::Error>(sink: &mut impl Write, outcome: &Resu
     match outcome {
         Ok(_) => writeln!(sink, "pos-sandboxd: restart reconciliation finished"),
         Err(error) => {
-            let reason = with_causes(error).replace(['\n', '\r'], " ");
+            let reason = with_causes(error);
             writeln!(
                 sink,
                 "pos-sandboxd: restart reconciliation failed: {reason}"

@@ -1,5 +1,7 @@
-//! One line on standard error per timed step of restart reconciliation, so
-//! that a slow or failed one can be diagnosed from the runtime's log.
+//! Timing lines on standard error for restart reconciliation.
+//!
+//! Each timed step writes one line, so that a slow or failed one can be
+//! diagnosed from the runtime's log.
 
 #[cfg(test)]
 use std::cell::RefCell;
@@ -22,10 +24,11 @@ pub(crate) fn take_steps() -> Vec<(&'static str, bool)> {
     STEPS.take()
 }
 
-/// `error` and each of its causes, joined with `": "`.
+/// `error` and each of its causes, joined with `": "` on a single line.
 pub(crate) fn with_causes(error: &impl Error) -> String {
     std::iter::successors(error.source(), |&cause| cause.source())
         .fold(error.to_string(), |all, cause| format!("{all}: {cause}"))
+        .replace(['\n', '\r'], " ")
 }
 
 /// Run `work`, and report how long it took and how it ended.
@@ -69,8 +72,7 @@ fn report<T, E: Error>(
 ) {
     let ended = outcome
         .as_ref()
-        .map_or_else(with_causes, |_| "ok".to_owned())
-        .replace(['\n', '\r'], " ");
+        .map_or_else(with_causes, |_| "ok".to_owned());
     let millis = elapsed.as_millis();
     writeln!(
         sink,
