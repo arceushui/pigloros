@@ -181,7 +181,7 @@ flowchart TD
     P --> C["Core: at most eight runners"]
     C --> R["cargo-crap"]
     R --> N["Normal checks: at most eight runners"]
-    N --> M["Mutation: sixteen shards, at most eight runners"]
+    N --> M["Mutation: up to sixteen shards, at most eight runners"]
     M --> A["ASan: seven shards"]
     A --> G["ci-gate"]
     P -. "failure" .-> X["Stop downstream work"]
@@ -334,24 +334,28 @@ successful normal stage and `cargo-crap` on `main`, not on pull requests.
 Mutation and the ASan shards begin once the complete standard set passes (the
 rule `standard-gate` reports) and run beside each other; `ci-gate` requires
 both.
-Mutation is changed-line scoped and uses sixteen shards on at most eight
-concurrent runners. Each runner uses one mutation worker with one compiler job
+Mutation is changed-line scoped. A `mutation-plan` job lists the diff's mutants
+without building and plans one shard per ten mutants, at most sixteen, on at
+most eight concurrent runners; a diff with no mutants takes no shard runner.
+Each shard lists them again and rejects a total or shard count that differs
+from the plan. Each runner uses one mutation worker with one compiler job
 and four libtest harness threads. These four configured harness
-slots are not a hard CPU or process limit. The smaller shards retain the full
-selection and the existing 60-minute watchdog, 120-second Test limit and
+slots are not a hard CPU or process limit. The shards retain the full
+selection and the existing 60-minute watchdog, 240-second Test limit and
 600-second Build limit; they do not omit slow tests or extend their deadlines.
 A separate `mutation-baseline` first runs the full unmutated workspace with all features,
 the locked dependency graph, and the same pinned nightly and libtest arguments
-as the shards. Stable core tests cannot prove the nightly-only harness. After
-that same-run baseline succeeds, every shard uses `--baseline run` to prove its
+as the shards. Stable core tests cannot prove the nightly-only harness. It runs
+beside the shards, and the fan-in rejects their results unless it passes. Every
+shard uses `--baseline run` to prove its
 own unmutated scratch copy before testing mutations. This prevents missing
 scratch-copy fixtures from counting as caught mutants. The aggregate requires
-the shared baseline, the passing weakened-test canary, and every shard. The
-canary runs beside the baseline and is limited to mutation-relevant changes; it
+the plan, the shared baseline, the passing weakened-test canary, and every
+planned shard; skipped shards pass only when the plan has none. The canary runs
+on every mutation-relevant change, whatever the plan says; it
 requires the named deliberately missed mutant in the uploaded report. This is
 an ongoing regression guard and used 22 runner seconds in a measured hosted
-run, with no added shard wait because it completed before the 17-minute shared
-baseline.
+run.
 
 ```mermaid
 flowchart TD
@@ -359,8 +363,10 @@ flowchart TD
     R -->|"no"| S["Successful skip"]
     R -->|"yes"| B["Full same-nightly mutation baseline"]
     R -->|"yes"| C["Deliberately weakened-test canary"]
-    B --> M["Sixteen changed-line shards, at most eight runners"]
+    R -->|"yes"| P["Shard plan from the diff"]
+    P --> M["Planned changed-line shards, at most eight runners"]
     C --> M
+    P --> MG["diff mutation testing"]
     B --> MG["diff mutation testing"]
     C --> MG["diff mutation testing"]
     M --> MG["diff mutation testing"]

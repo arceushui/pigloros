@@ -50,7 +50,7 @@ jobs:
               > "$changed_paths"
             while IFS= read -r -d '' path; do
               case "$path" in
-                *.rs|Cargo.toml|*/Cargo.toml|Cargo.lock|rust-toolchain.toml|.cargo/config.toml|fixtures/conformance/*|.github/workflows/mutation.yml|scripts/run_mutation_canary.sh|scripts/test_mutation_workflow_policy.py)
+                *.rs|Cargo.toml|*/Cargo.toml|Cargo.lock|rust-toolchain.toml|.cargo/config.toml|fixtures/conformance/*|.github/workflows/mutation.yml|scripts/run_mutation_canary.sh|scripts/plan_mutation_shards.py|scripts/test_mutation_workflow_policy.py)
                   relevant=true
                   break
                   ;;
@@ -58,6 +58,39 @@ jobs:
             done < "$changed_paths"
           fi
           echo "relevant=$relevant" >> "$GITHUB_OUTPUT"
+
+  # Sizes the shard matrix without building, so a diff with no mutants takes no
+  # shard runner.
+  mutation-plan:
+    name: mutation shard plan
+    needs: mutation-changes
+    if: needs.mutation-changes.outputs.relevant == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      total: ${{ steps.plan.outputs.total }}
+      shards: ${{ steps.plan.outputs.shards }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-mutants@27.1.0
+      - name: Capture pull-request diff
+        run: |
+          set -euo pipefail
+          base_ref="${{ github.event.pull_request.base.ref || github.event.repository.default_branch }}"
+          git diff --relative --unified=0 \
+            "origin/${base_ref}...HEAD" \
+            > "${RUNNER_TEMP}/changes.diff"
+      - id: plan
+        name: Plan the mutation shards
+        run: python3 scripts/plan_mutation_shards.py plan --diff "${{ runner.temp }}/changes.diff"
 
   mutation-baseline:
     name: mutation test baseline
@@ -71,7 +104,8 @@ jobs:
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       # The stable core suite does not prove nightly-only libtest arguments.
-      # Prove them once on the full unmutated workspace before any shard starts.
+      # Prove them once on the full unmutated workspace, beside the shards; the
+      # fan-in rejects every shard result unless this passes.
       - name: Prove the mutation test harness
         # Only this step raises the build job count; incremental matches the
         # baseline and mutant builds.
@@ -118,8 +152,8 @@ jobs:
 
   mutation:
     name: diff mutation testing (shard ${{ matrix.shard }})
-    needs: [mutation-changes, mutation-baseline, mutation-canary]
-    if: needs.mutation-changes.outputs.relevant == 'true' && needs.mutation-baseline.result == 'success' && needs.mutation-canary.result == 'success'
+    needs: [mutation-changes, mutation-plan, mutation-canary]
+    if: needs.mutation-changes.outputs.relevant == 'true' && needs.mutation-plan.result == 'success' && needs.mutation-canary.result == 'success' && needs.mutation-plan.outputs.shards != '0'
     runs-on: ubuntu-24.04
     # The shell watchdog below exits with diagnostics before this outer limit.
     timeout-minutes: 70
@@ -127,7 +161,7 @@ jobs:
       fail-fast: false
       max-parallel: 8
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        shard: ${{ fromJSON(needs.mutation-plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -145,12 +179,20 @@ jobs:
           git diff --relative --unified=0 \
             "origin/${base_ref}...HEAD" \
             > "${RUNNER_TEMP}/changes.diff"
+      - name: Confirm the shard plan
+        run: |
+          python3 scripts/plan_mutation_shards.py verify \
+            --diff "${{ runner.temp }}/changes.diff" \
+            --total "${{ needs.mutation-plan.outputs.total }}" \
+            --shards "${{ needs.mutation-plan.outputs.shards }}" \
+            --shard "${{ matrix.shard }}"
       # The shared baseline proves the workspace harness. Each worker also
       # proves its own unmutated scratch copy before reporting caught mutants.
       # Each mutant retains the owning-package test selection used on main;
       # One worker retains four harness threads without competing with another
-      # owning-package suite or compiler on this runner. Sixteen shards retain
-      # the full selection and unchanged watchdogs; at most eight run together.
+      # owning-package suite or compiler on this runner. One shard per ten
+      # mutants, at most sixteen, retains the full selection and unchanged
+      # watchdogs; at most eight run together.
       # Run mutants in changed lines: --timeout also bounds each shard's
       # unmutated baseline, not only the mutants. pos-store's full suite takes
       # about 120 s or more on these runners (run 44010869119 hit the former
@@ -170,7 +212,7 @@ jobs:
             --all-features \
             --in-diff "${{ runner.temp }}/changes.diff" \
             --no-shuffle \
-            --shard "${{ matrix.shard }}/16" \
+            --shard "${{ matrix.shard }}/${{ needs.mutation-plan.outputs.shards }}" \
             --baseline run \
             --jobs 1 \
             --timeout 240 \
@@ -213,7 +255,7 @@ jobs:
     # must never be configured as independent merge approvals.
     name: diff mutation testing
     if: always()
-    needs: [mutation-changes, mutation-baseline, mutation-canary, mutation]
+    needs: [mutation-changes, mutation-plan, mutation-baseline, mutation-canary, mutation]
     runs-on: ubuntu-24.04
     steps:
       - name: Require every relevant mutation shard to pass
@@ -221,10 +263,25 @@ jobs:
           set -euo pipefail
           test "${{ needs.mutation-changes.result }}" = success
           if [[ "${{ needs.mutation-changes.outputs.relevant }}" = true ]]; then
+            test "${{ needs.mutation-plan.result }}" = success
             test "${{ needs.mutation-baseline.result }}" = success
             test "${{ needs.mutation-canary.result }}" = success
-            test "${{ needs.mutation.result }}" = success
+            total="${{ needs.mutation-plan.outputs.total }}"
+            case "${{ needs.mutation-plan.outputs.shards }}" in
+              0)
+                test "$total" = 0
+                test "${{ needs.mutation.result }}" = skipped
+                ;;
+              [1-9] | 1[0-6])
+                [[ "$total" =~ ^[1-9][0-9]*$ ]]
+                test "${{ needs.mutation.result }}" = success
+                ;;
+              *)
+                exit 1
+                ;;
+            esac
           else
+            test "${{ needs.mutation-plan.result }}" = skipped
             test "${{ needs.mutation-baseline.result }}" = skipped
             test "${{ needs.mutation-canary.result }}" = skipped
             test "${{ needs.mutation.result }}" = skipped

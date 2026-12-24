@@ -30,21 +30,24 @@ baseline. It creates a temporary crate with the repository's stable toolchain
 pin, weakens a test assertion, and requires cargo-mutants to report the
 expected survivor as `MISSED`. This is a recurring regression guard for the
 mutation evidence path. The initial hosted run (46118791975) used 22 runner
-seconds and completed 17m 02s before the shared baseline, adding no shard wait
-on that run. Runner time is incurred once per mutation-relevant run.
+seconds. Runner time is incurred once per mutation-relevant run.
 
-Before any diff-mutation shard starts, `mutation-baseline` must pass the full
+`mutation-baseline` runs beside the diff-mutation shards and must pass the full
 unmutated workspace with all features, the locked dependency graph, and the
 same pinned nightly and libtest arguments as the shards. The workflow sets
 `RUSTUP_TOOLCHAIN` explicitly: installing nightly alone does not override
 `rust-toolchain.toml`. A successful stable core test run cannot prove that
 nightly-only harness arguments work.
 
-After that successful same-run baseline, every shard must use `--baseline run`
+`mutation-plan` lists the diff's mutants without building, with the shards' own
+selection arguments, and plans one shard per ten mutants, at most sixteen. It
+plans none only when cargo-mutants reports that the diff selects no mutant; any
+other unexpected output fails the job. Each shard lists the mutants again and
+rejects a plan it cannot reproduce. Every shard must use `--baseline run`
 to prove its own unmutated scratch copy before testing mutations. A fixture
 missing only from the copied tree must fail the baseline rather than count as
-a caught mutant. The aggregate gate requires the shared baseline, the canary,
-and every shard. Manual workflow dispatch has the same requirement. The
+a caught mutant. The aggregate gate requires the plan, the shared baseline, the
+canary, and every planned shard. Manual workflow dispatch has the same requirement. The
 separate baseline has the normal test job's 30-minute limit. Mutant test limits
 are 240 seconds, build limits are 600 seconds, and the shard watchdog is 60
 minutes. The test limit also bounds each shard's unmutated baseline, and
