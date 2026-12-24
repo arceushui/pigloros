@@ -11,8 +11,7 @@ use crate::resident::{ascending, require, ResidentErrorV1, ResidentHolderV1, Res
 pub(super) fn check_shared(shared: &ResidentSharedPartV1) -> Result<(), ResidentErrorV1> {
     check_keys(shared.holder, &shared.keys)?;
     require(
-        shared.number >= 1
-            && shared.keys.len() <= MAX_RESIDENT_KEYS
+        shared.keys.len() <= MAX_RESIDENT_KEYS
             && shared.dropped_through < shared.number
             && ascending(shared.log.iter().map(codec::log_order)),
     )?;

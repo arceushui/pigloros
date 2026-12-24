@@ -429,6 +429,13 @@ fn a_file_holds_at_most_65536_keys() -> TestResult {
         decode_shared(&encode_shared(&file.shared)),
         Err(ResidentErrorV1::InvalidField)
     ));
+
+    // Keys kept out of copies count against the same limit.
+    file.shared.keys.clear();
+    file.host.kept_out_keys = (0..=MAX_RESIDENT_KEYS)
+        .map(|index| numbered_key(index, ResidentRoleV1::Memory))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(file.seal(&FILE_KEY), Err(ResidentErrorV1::InvalidField));
     Ok(())
 }
 
