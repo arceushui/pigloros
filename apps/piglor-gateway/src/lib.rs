@@ -2684,8 +2684,7 @@ impl Gateway {
     /// it for their open composition. The Gateway's production binaries
     /// compose [`local_principal::local_gateway`] instead.
     ///
-    /// Its store commands and shutdown have longer deadlines than a
-    /// production Gateway's, so a slow disk does not fail a harness run.
+    /// Its command and shutdown deadlines are longer than a production Gateway's.
     ///
     /// # Errors
     /// Returns a store error if the recovered host cannot be bound.

@@ -730,6 +730,12 @@ fn public_surfaces(
         .ok_or(NonInterferenceNonExecutedCauseV1::Unavailable)
 }
 
+/// Name the step a public capture failed at in a file beside its seam store,
+/// for a failure message; no capture reads it.
+fn record_failed_step(store: &Path, step: &str) {
+    fs::write(store.with_file_name("g-pub-failed-step"), step).ok();
+}
+
 /// Open a fresh Gateway over the seam store, run the public exchange and
 /// shut the Gateway down.
 fn public_transcript(
@@ -746,6 +752,10 @@ fn public_transcript(
     )
     .ok()
     .and_then(|host| piglor_gateway::Gateway::unprotected_for_harness(host).ok())
+    .or_else(|| {
+        record_failed_step(store, "open");
+        None
+    })
     .and_then(|gateway| {
         let mut client = PublicClientV1 {
             runtime,
@@ -757,11 +767,18 @@ fn public_transcript(
             transcript: PublicTranscriptV1::default(),
         };
         let exchanged = client.exchange(run, events);
-        runtime
-            .block_on(gateway.shutdown())
-            .ok()
-            .and(exchanged)
-            .map(|()| client.transcript)
+        let closed = runtime.block_on(gateway.shutdown()).ok();
+        if exchanged.is_none() || closed.is_none() {
+            record_failed_step(
+                store,
+                &format!(
+                    "exchange={} shutdown={}",
+                    exchanged.is_some(),
+                    closed.is_some()
+                ),
+            );
+        }
+        closed.and(exchanged).map(|()| client.transcript)
     })
 }
 
