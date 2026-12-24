@@ -228,7 +228,7 @@ fn decoded_kinds_and_slots_are_bounded_and_strictly_ascending() -> TestResult {
     let cases: [(&[u64], &[u64], Error); 8] = [
         (&[7, 6], &[], Error::InvalidBinding),
         (&[6, 6], &[], Error::InvalidBinding),
-        (&[0, 1, 2, 3, 4, 5, 6, 7, 8], &[], Error::InvalidBinding),
+        (&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], &[], Error::InvalidBinding),
         (
             &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9],
             &[],
