@@ -8,10 +8,11 @@ use pos_conformance::conformance_publication::{
     MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
 };
 use pos_conformance::{
-    ClaimLayerV1, ConformanceArtifactKindV1, ConformanceHistoryRecordKindV1 as Kind,
-    ConformanceHistoryV1, ConformanceRetentionV1, ConformanceTrustAdmissionErrorV1,
-    ConformanceWithdrawalReasonV1, ConformanceWithdrawalV1, TrustPolicySnapshotV1,
-    MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
+    ClaimLayerV1, ConformanceArtifactKindV1, ConformanceConflictKindV1,
+    ConformanceConflictResolutionV1, ConformanceConflictSegmentV1, ConformanceConflictV1,
+    ConformanceHistoryRecordKindV1 as Kind, ConformanceHistoryV1, ConformanceRetentionV1,
+    ConformanceTrustAdmissionErrorV1, ConformanceWithdrawalReasonV1, ConformanceWithdrawalV1,
+    TrustPolicySnapshotV1, MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
 };
 use pos_core::KeyRoleV1;
 use pos_crypto::dsse::DsseParseErrorV1;
@@ -231,6 +232,55 @@ fn every_command_succeeds_with_one_line_of_output() -> TestResult {
     assert_eq!(gone.code, Some(1));
     assert!(gone.stdout.is_empty());
     assert!(gone.stderr.starts_with("refused: "), "{}", gone.stderr);
+    Ok(())
+}
+
+#[test]
+fn a_conflict_is_published_with_its_segment_file() -> TestResult {
+    let cli = Cli::new()?;
+    let store = cli.file("store");
+    run(&["init", &store])?;
+    let profile = cli.inputs.report.profile_digest;
+    let segments = ConformanceConflictSegmentV1::list(&[cli.inputs.report.report_digest])?;
+    let segment = segments.first().ok_or("no segment")?;
+    let mut conflict = ConformanceConflictV1 {
+        kind: ConformanceConflictKindV1::ConflictOfInterest,
+        profile_digest: profile,
+        report_count: 1,
+        first_segment: Some(segment.record_digest),
+        first_coordinate: None,
+        disclosure_digest: [5; 32],
+        raised_by: "carol".to_owned(),
+        epoch: 1,
+        resolution: ConformanceConflictResolutionV1::Open,
+        resolving_profile_digest: None,
+        record_digest: [0; 32],
+    };
+    conflict.record_digest = conflict.computed_record_digest();
+    let history = ConformanceHistoryV1::new(profile).append(Kind::Conflict, conflict.record_digest);
+    fs::write(cli.sandbox.path("history.chs1"), chs1(&history)?)?;
+    fs::write(
+        cli.sandbox.path("record.cbor"),
+        conflict.to_canonical_cbor()?,
+    )?;
+    fs::write(
+        cli.sandbox.path("segment.cbor"),
+        segment.to_canonical_cbor()?,
+    )?;
+    let mut arguments = strings(&["publish-governance", &store]);
+    arguments.extend([
+        "--history".to_owned(),
+        cli.file("history.chs1"),
+        "--record".to_owned(),
+        cli.file("record.cbor"),
+        "--segment".to_owned(),
+        cli.file("segment.cbor"),
+    ]);
+    arguments.extend(cli.trust_files());
+    arguments.extend(cli.pins());
+    let governed = run(&arguments)?;
+    assert_eq!(governed.code, Some(0), "{}", governed.stderr);
+    assert_eq!(governed.stdout, format!("{} 1 published\n", hex(&profile)));
     Ok(())
 }
 
@@ -460,6 +510,11 @@ fn an_unreadable_input_or_missing_store_is_refused_at_its_own_step() -> TestResu
         governance(&junk, &absent, &policy, &snapshot, &store),
         governance(&junk, &junk, &absent, &snapshot, &store),
         governance(&junk, &junk, &policy, &snapshot, &cli.file("missing")),
+        [
+            governance(&junk, &junk, &policy, &snapshot, &store),
+            strings(&["--segment", &absent]),
+        ]
+        .concat(),
     ] {
         let result = run(&arguments)?;
         assert_eq!(result.code, Some(1), "{arguments:?}: {}", result.stderr);

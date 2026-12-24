@@ -96,8 +96,8 @@ pub use bundle_contract::{
     CONFORMANCE_BUNDLE_MAGIC_V1, MAX_CONFORMANCE_BUNDLE_BYTES_V1,
 };
 pub use conformance_conflict::{
-    ConformanceConflictV1, CONFORMANCE_CONFLICT_MAGIC_V1,
-    MAX_CONFORMANCE_CONFLICT_COORDINATE_BYTES_V1, MAX_CONFORMANCE_CONFLICT_REPORTS_V1,
+    ConformanceConflictSegmentV1, ConformanceConflictV1, CONFORMANCE_CONFLICT_MAGIC_V1,
+    CONFORMANCE_CONFLICT_SEGMENT_MAGIC_V1, MAX_CONFORMANCE_CONFLICT_COORDINATE_BYTES_V1,
 };
 pub use conformance_correction::{ConformanceCorrectionV1, CONFORMANCE_CORRECTION_MAGIC_V1};
 pub use conformance_history::{
@@ -105,7 +105,8 @@ pub use conformance_history::{
     ConformanceHistoryV1, CONFORMANCE_HISTORY_MAGIC_V1,
 };
 pub use conformance_impact_analysis::{
-    ConformanceAffectedReportV1, ConformanceImpactAnalysisV1, CONFORMANCE_IMPACT_ANALYSIS_MAGIC_V1,
+    ConformanceAffectedReportV1, ConformanceImpactAnalysisV1, ConformanceImpactSegmentV1,
+    CONFORMANCE_IMPACT_ANALYSIS_MAGIC_V1, CONFORMANCE_IMPACT_SEGMENT_MAGIC_V1,
 };
 pub use conformance_promotion::{
     ConformancePromotionReportsV1, ConformancePromotionV1, CONFORMANCE_PROMOTION_MAGIC_V1,

@@ -13,7 +13,7 @@ pub const MAX_CONFORMANCE_GOVERNANCE_LIST_ITEMS_V1: usize = 4096;
 
 /// The deepest item admitted by `preflight_array_cbor`, which counts the record array as depth
 /// 0 and every item inside an array as one deeper: list items and tuple fields such as a CPR1
-/// identity at 2, and the scalars of a CIA1 `[report_digest, effect]` entry at 3. Any item may
+/// identity at 2, and the scalars of a CIS1 `[report_digest, effect]` entry at 3. Any item may
 /// sit at depth 3, including an empty array, so the wiki's "two arrays deep" (a list and its
 /// entry arrays below the record) is only an upper bound here; the per-record decoders refuse
 /// any array whose shape is not the exact record layout.
@@ -323,6 +323,128 @@ where
     Ok(chain)
 }
 
+/// A segment of a list in strictly ascending digest order: each names the segment after it,
+/// and every segment but the last is full.
+pub(crate) trait GovernanceListSegmentV1: GovernanceRecordV1 {
+    type Item: Clone;
+    /// The segment of `items` before `next_segment`, sealed with its record digest.
+    fn sealed(items: Vec<Self::Item>, next_segment: Option<[u8; 32]>) -> Self;
+    fn next_segment(&self) -> Option<[u8; 32]>;
+    fn items(&self) -> &[Self::Item];
+    fn into_items(self) -> Vec<Self::Item>;
+    /// The digest that orders an item.
+    fn item_digest(item: &Self::Item) -> [u8; 32];
+}
+
+impl<R: GovernanceListSegmentV1> GovernanceSegmentV1 for R {
+    fn linked_digest(&self) -> Option<[u8; 32]> {
+        self.next_segment()
+    }
+
+    fn check_link(&self, next: &Self) -> Result<(), ConformanceGovernanceErrorV1> {
+        if self.items().last().map(R::item_digest) < next.items().first().map(R::item_digest) {
+            Ok(())
+        } else {
+            Err(ConformanceGovernanceErrorV1::NonCanonicalOrder)
+        }
+    }
+}
+
+/// Refuse items that are not strictly ascending by digest.
+fn governance_list_order<R: GovernanceListSegmentV1>(
+    items: &[R::Item],
+) -> Result<(), ConformanceGovernanceErrorV1> {
+    if items
+        .windows(2)
+        .all(|pair| R::item_digest(&pair[0]) < R::item_digest(&pair[1]))
+    {
+        Ok(())
+    } else {
+        Err(ConformanceGovernanceErrorV1::NonCanonicalOrder)
+    }
+}
+
+/// The rules of one list segment on its own.
+pub(crate) fn governance_list_segment<R: GovernanceListSegmentV1>(
+    segment: &R,
+) -> Result<(), ConformanceGovernanceErrorV1> {
+    governance_segment_len(segment.items().len())?;
+    governance_list_order::<R>(segment.items())
+}
+
+/// The segments that hold `items`, first segment first; no items need no segment. They are
+/// built from the last one back, because each names the next by digest.
+pub(crate) fn governance_list_segments<R: GovernanceListSegmentV1>(
+    items: &[R::Item],
+) -> Result<Vec<R>, ConformanceGovernanceErrorV1> {
+    governance_list_order::<R>(items)?;
+    let mut segments: Vec<R> = Vec::new();
+    for chunk in items.chunks(GOVERNANCE_SEGMENT_ENTRIES).rev() {
+        let next_segment = segments.last().map(R::stored_record_digest);
+        segments.push(R::sealed(chunk.to_vec(), next_segment));
+    }
+    segments.reverse();
+    Ok(segments)
+}
+
+/// A record names a first segment exactly when its list is not empty.
+pub(crate) const fn governance_list_head(
+    count: u64,
+    first_segment: Option<[u8; 32]>,
+) -> Result<(), ConformanceGovernanceErrorV1> {
+    if (count == 0) == first_segment.is_none() {
+        Ok(())
+    } else {
+        Err(ConformanceGovernanceErrorV1::FieldOutOfBounds)
+    }
+}
+
+/// The `report_count` and `first_segment` fields of a record that heads a list.
+pub(crate) fn governance_list_head_fields(
+    count: &Value,
+    first_segment: Value,
+) -> Result<(u64, Option<[u8; 32]>), ConformanceGovernanceErrorV1> {
+    Ok((
+        governance_uint(count)?,
+        governance_optional(first_segment, governance_fixed)?,
+    ))
+}
+
+/// The `count` items of the list whose first segment is `first_segment`. The walk stops at
+/// the first segment that cannot belong to such a list, before reading the one it names.
+pub(crate) fn governance_list_items<R, E>(
+    count: u64,
+    first_segment: Option<[u8; 32]>,
+    load: &mut impl FnMut(&[u8; 32]) -> Result<Vec<u8>, E>,
+) -> Result<Vec<R::Item>, E>
+where
+    R: GovernanceListSegmentV1,
+    E: From<ConformanceGovernanceErrorV1>,
+{
+    let mut items = Vec::new();
+    let mut following = first_segment
+        .map(|digest| governance_load_segment::<R, E>(&digest, load))
+        .transpose()?;
+    while let Some(current) = following {
+        following = match current.linked_digest() {
+            Some(digest) => {
+                governance_full_segment(current.items().len())?;
+                if (items.len() + current.items().len()) as u64 >= count {
+                    return Err(ConformanceGovernanceErrorV1::FieldOutOfBounds.into());
+                }
+                Some(governance_linked_segment(&current, &digest, load)?)
+            }
+            None => None,
+        };
+        items.extend(current.into_items());
+    }
+    if items.len() as u64 == count {
+        Ok(items)
+    } else {
+        Err(ConformanceGovernanceErrorV1::FieldOutOfBounds.into())
+    }
+}
+
 /// An infallible shortest-form encoder of definite-length CBOR.
 pub(crate) struct GovernanceEncoder {
     pub(crate) out: Vec<u8>,
@@ -376,6 +498,10 @@ impl GovernanceEncoder {
                 item.out
             },
         ));
+    }
+
+    pub(crate) fn optional_digest(&mut self, value: Option<[u8; 32]>) {
+        self.optional(value, |item, digest| item.bytes(&digest));
     }
 
     pub(crate) fn digests(&mut self, values: &[[u8; 32]]) {
