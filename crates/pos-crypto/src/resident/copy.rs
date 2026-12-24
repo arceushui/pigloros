@@ -6,14 +6,14 @@ use hpke::{
     aead::ChaCha20Poly1305, kdf::HkdfSha256, kem::X25519HkdfSha256, setup_receiver,
     setup_sender_with_rng, Deserializable, Kem, OpModeR, OpModeS, Serializable,
 };
-use rand::{rand_core::UnwrapErr, rngs::SysRng, CryptoRng};
+use rand::{rngs::StdRng, CryptoRng, SeedableRng};
 use zeroize::Zeroizing;
 
 use super::key_file::{decode_shared, encode_shared, ResidentKeyFileV1, ResidentSharedPartV1};
 use super::keys::{ResidentCheckingKeyV1, ResidentRecoveryKeyV1, ResidentRecoveryPublicKeyV1};
 use super::{
-    domain_hash, encoded, expected, length_prefixed, read_id, read_magic, require, Cbor, Out,
-    ResidentErrorV1, ResidentHolderV1,
+    domain_hash, encoded, entropy, expected, length_prefixed, read_id, read_magic, require, Cbor,
+    Out, ResidentErrorV1, ResidentHolderV1,
 };
 
 /// The longest copy that a reader accepts.
@@ -41,10 +41,18 @@ pub struct ResidentCopyHeaderV1 {
 ///
 /// # Errors
 /// Returns the error of the first rule that the file breaks,
-/// [`ResidentErrorV1::InvalidField`] for a file without a backup, and
+/// [`ResidentErrorV1::InvalidField`] for a file without a backup,
+/// [`ResidentErrorV1::EntropyUnavailable`] without operating-system entropy and
 /// [`ResidentErrorV1::EncryptionFailed`] if HPKE refuses.
 pub fn seal_resident_copy_v1(file: &ResidentKeyFileV1) -> Result<Vec<u8>, ResidentErrorV1> {
-    seal_with_rng(file, &mut UnwrapErr(SysRng))
+    seal_with_entropy(file, getrandom::fill)
+}
+
+pub(crate) fn seal_with_entropy(
+    file: &ResidentKeyFileV1,
+    random: fn(&mut [u8]) -> Result<(), getrandom::Error>,
+) -> Result<Vec<u8>, ResidentErrorV1> {
+    entropy(random).and_then(|seed| seal_with_rng(file, &mut StdRng::from_seed(seed)))
 }
 
 pub(crate) fn seal_with_rng(

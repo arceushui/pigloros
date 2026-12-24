@@ -98,6 +98,10 @@ fn the_texts_match_the_published_vectors() -> TestResult {
         check_code: [1, 2, 3, 4, 5],
     };
     assert_eq!(check.to_text(), CHECK);
+    assert_eq!(
+        format!("{check:?}"),
+        "ResidentCheckCodeTextV1 { holder: Gateway, check_code: \"<redacted>\" }"
+    );
     assert_eq!(ResidentCheckCodeTextV1::from_text(CHECK)?, check);
 
     for (value, text) in [
@@ -118,7 +122,11 @@ fn every_replaced_character_is_refused() {
             for other in ALPHABET.chars().filter(|other| *other != original) {
                 let mut changed = text.to_string();
                 changed.replace_range(index..=index, other.encode_utf8(&mut [0; 4]));
-                assert!(read(&changed).is_err(), "{changed}");
+                assert_eq!(
+                    read(&changed),
+                    Err(ResidentErrorV1::InvalidText),
+                    "{changed}"
+                );
             }
         }
     }

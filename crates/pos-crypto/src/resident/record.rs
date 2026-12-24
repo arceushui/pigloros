@@ -88,7 +88,7 @@ pub(crate) fn seal_with_salt(
     }
     let associated_data = encoded(|out| header(out, 7));
     let (key, nonce) = content_key(&keys, context.role, &ids, salt)?;
-    let mut sealed = [plaintext, &[0; TAG_BYTES]].concat();
+    let mut sealed = Zeroizing::new([plaintext, &[0; TAG_BYTES]].concat());
     let (body, tag_room) = sealed.split_at_mut(plaintext.len());
     let tag = aes_gcm_seal(&key, &nonce, &associated_data, body)
         .ok_or(ResidentErrorV1::EncryptionFailed)?;

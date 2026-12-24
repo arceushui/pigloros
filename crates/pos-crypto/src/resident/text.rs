@@ -1,5 +1,7 @@
 //! The Bech32m texts that an operator prints, writes down and types.
 
+use std::fmt;
+
 use bech32::primitives::decode::CheckedHrpstring;
 use bech32::primitives::iter::{ByteIterExt, Fe32IterExt};
 use bech32::{Bech32m, Hrp};
@@ -147,10 +149,20 @@ impl ResidentSignerTextV1 {
 }
 
 /// `pgcheck`: the check code that a holder's copy shows.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct ResidentCheckCodeTextV1 {
     pub holder: ResidentHolderV1,
     pub check_code: [u8; 5],
+}
+
+impl fmt::Debug for ResidentCheckCodeTextV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResidentCheckCodeTextV1")
+            .field("holder", &self.holder)
+            .field("check_code", &"<redacted>")
+            .finish()
+    }
 }
 
 impl ResidentCheckCodeTextV1 {

@@ -4,12 +4,12 @@ use ciborium::Value;
 use rand::rand_core::{TryCryptoRng, TryRng};
 
 use super::{
-    array, at, broken_shared_rules, checking_key, hex, recovery_key, to_bytes, to_value,
-    vector_file, TestResult, COPY_DIGEST, SIGNING_SEED,
+    array, at, broken_shared_rules, checking_key, expected_error, hex, recovery_key, to_bytes,
+    to_value, vector_file, TestResult, COPY_DIGEST, SIGNING_SEED,
 };
 use crate::resident::copy::{
     hpke_seal, open_resident_copy_v1, pad, resident_copy_digest_v1, seal_resident_copy_v1,
-    seal_with_rng, sign, unpad, verify_resident_copy_v1, ResidentCopyHeaderV1,
+    seal_with_entropy, seal_with_rng, sign, unpad, verify_resident_copy_v1, ResidentCopyHeaderV1,
     MAX_RESIDENT_COPY_BYTES,
 };
 use crate::resident::key_file::{encode_shared, ResidentSharedPartV1};
@@ -57,6 +57,13 @@ impl TryCryptoRng for Repeated {}
 
 fn vector_copy() -> Result<Vec<u8>, ResidentErrorV1> {
     seal_with_rng(&vector_file()?, &mut Repeated(0xe1))
+}
+
+#[test]
+fn a_copy_without_entropy_is_not_sealed() -> TestResult {
+    let sealed = seal_with_entropy(&vector_file()?, |_| Err(getrandom::Error::UNSUPPORTED));
+    assert_eq!(sealed, Err(ResidentErrorV1::EntropyUnavailable));
+    Ok(())
 }
 
 fn open(bytes: &[u8]) -> Result<ResidentSharedPartV1, ResidentErrorV1> {
@@ -212,12 +219,30 @@ fn every_changed_bit_of_a_copy_is_refused() -> TestResult {
         for bit in [0, 7] {
             let mut changed = copy.clone();
             changed[index] ^= 1 << bit;
-            assert!(open(&changed).is_err(), "byte {index} bit {bit}");
-            if index < SIGNATURE_AT {
-                assert!(
-                    open(&resigned(&changed)).is_err(),
-                    "signed again, byte {index} bit {bit}"
+            // `enc`, the ciphertext and its tag.
+            let sealed = (ENC_AT..ENC_AT + 32).contains(&index)
+                || (ENC_AT + 32 + 5..SIGNATURE_AT - 2).contains(&index);
+            let read = open(&changed).map(|_| ());
+            if sealed || index >= SIGNATURE_AT {
+                assert_eq!(
+                    read,
+                    Err(ResidentErrorV1::InvalidSignature),
+                    "byte {index} bit {bit}"
                 );
+            } else {
+                assert!(read.is_err(), "byte {index} bit {bit}");
+            }
+            if index < SIGNATURE_AT {
+                let read = open(&resigned(&changed)).map(|_| ());
+                if sealed {
+                    assert_eq!(
+                        read,
+                        Err(ResidentErrorV1::AuthenticationFailed),
+                        "signed again, byte {index} bit {bit}"
+                    );
+                } else {
+                    assert!(read.is_err(), "signed again, byte {index} bit {bit}");
+                }
             }
         }
     }
@@ -298,7 +323,8 @@ fn a_copy_whose_content_breaks_a_rule_is_refused() -> TestResult {
         let mut value = to_value(&shared)?;
         change(&mut value)?;
         let copy = forge(vector_header(), &pad(&to_bytes(&value)?))?;
-        assert!(open(&copy).is_err(), "{rule}");
+        let read = open(&copy).map(|_| ());
+        assert_eq!(read, Err(expected_error(rule)), "{rule}");
     }
     let mut value = to_value(&shared)?;
     *at(&mut value, &[8])? = Value::Null;
@@ -313,10 +339,27 @@ fn a_copy_of_another_form_is_refused() -> TestResult {
         |bytes: &[u8]| verify_resident_copy_v1(bytes, ResidentHolderV1::Gateway, checking_key());
     let copy = vector_copy()?;
     // Magic, version and each of the three suite ids.
-    for index in [2, 6, 9, 10, 11] {
+    for (index, error) in [
+        (2, ResidentErrorV1::InvalidEncoding),
+        (6, ResidentErrorV1::InvalidEncoding),
+        (9, ResidentErrorV1::InvalidField),
+        (10, ResidentErrorV1::InvalidField),
+        (11, ResidentErrorV1::InvalidField),
+    ] {
         let mut changed = copy.clone();
         changed[index] ^= 1;
-        assert!(verify(&resigned(&changed)).is_err(), "byte {index}");
+        assert_eq!(verify(&resigned(&changed)), Err(error), "byte {index}");
+    }
+    // An unknown holder, then a file id of zeros.
+    let mut unknown_holder = copy.clone();
+    unknown_holder[12] = 2;
+    let mut zero_id = copy.clone();
+    zero_id[14..30].fill(0);
+    for changed in [unknown_holder, zero_id] {
+        assert_eq!(
+            verify(&resigned(&changed)),
+            Err(ResidentErrorV1::InvalidField)
+        );
     }
     let mut trailing = copy;
     trailing.push(0);

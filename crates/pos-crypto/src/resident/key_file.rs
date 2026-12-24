@@ -4,6 +4,8 @@
 mod codec;
 mod rules;
 
+use std::fmt;
+
 use aes_gcm_siv::{AeadInOut, Aes256GcmSiv, KeyInit};
 use pos_core::{EntityId, ErasureReferenceV1, EventId, Hash, TimelineId, WallTime};
 use ulid::Ulid;
@@ -83,7 +85,7 @@ pub struct ResidentLogEntryV1 {
 }
 
 /// `RKS1`, the part of a key file that its copy also holds.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ResidentSharedPartV1 {
     pub holder: ResidentHolderV1,
     pub file_id: [u8; 16],
@@ -92,6 +94,21 @@ pub struct ResidentSharedPartV1 {
     pub log: Vec<ResidentLogEntryV1>,
     pub dropped_through: u64,
     pub check_code: Option<[u8; 5]>,
+}
+
+impl fmt::Debug for ResidentSharedPartV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResidentSharedPartV1")
+            .field("holder", &self.holder)
+            .field("file_id", &self.file_id)
+            .field("number", &self.number)
+            .field("keys", &self.keys)
+            .field("log", &self.log)
+            .field("dropped_through", &self.dropped_through)
+            .field("check_code", &self.check_code.map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 /// The number and digest of a copy.

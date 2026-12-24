@@ -112,10 +112,18 @@ fn every_changed_byte_of_a_record_is_refused() -> TestResult {
             for change in 1..=u8::MAX {
                 let mut changed = original.clone();
                 changed[index] ^= change;
-                assert!(
-                    open_resident_record_v1(&changed, context(role), &keys).is_err(),
-                    "byte {index} xor {change}"
-                );
+                let read = open_resident_record_v1(&changed, context(role), &keys).map(|_| ());
+                // The salt, the ciphertext and the tag.
+                let length = original.len();
+                if (length - 54..length - 22).contains(&index) || index >= length - 21 {
+                    assert_eq!(
+                        read,
+                        Err(ResidentErrorV1::AuthenticationFailed),
+                        "byte {index} xor {change}"
+                    );
+                } else {
+                    assert!(read.is_err(), "byte {index} xor {change}");
+                }
             }
         }
     }
@@ -187,13 +195,17 @@ fn a_record_that_breaks_a_rule_is_not_read() -> TestResult {
     ] {
         assert_eq!(refused(change)?, Err(ResidentErrorV1::InvalidEncoding));
     }
-    assert_eq!(
-        refused(super::put(&[3], super::bytes_of(1, 65)))?,
-        Err(ResidentErrorV1::BoundsExceeded)
-    );
+    let ids = (1..=65).map(|id| super::bytes_of(id, 16)).collect();
+    for change in [
+        super::put(&[3], super::bytes_of(1, 65)),
+        super::put(&[5], Value::Array(ids)),
+    ] {
+        assert_eq!(refused(change)?, Err(ResidentErrorV1::BoundsExceeded));
+    }
     let mut trailing = hex(THREE_KEY_RECORD);
     trailing.push(0);
-    assert!(open_resident_record_v1(&trailing, context(role), &keys).is_err());
+    let read = open_resident_record_v1(&trailing, context(role), &keys).map(|_| ());
+    assert_eq!(read, Err(ResidentErrorV1::InvalidEncoding));
     Ok(())
 }
 
@@ -217,6 +229,11 @@ fn sealing_applies_the_rules_of_reading() -> TestResult {
     }
     long_id.record_id = &long[..64];
     assert!(seal(long_id, &keys).is_ok());
+
+    let mut last_type = context(role);
+    last_type.record_type = u16::MAX;
+    let sealed = seal_resident_record_v1(last_type, &keys, b"x")?;
+    assert!(open_resident_record_v1(&sealed.bytes, last_type, &keys).is_ok());
 
     assert_eq!(seal(context(role), &[]), refused);
     for single in [ResidentRoleV1::Provenance, ResidentRoleV1::RoomSpeech] {

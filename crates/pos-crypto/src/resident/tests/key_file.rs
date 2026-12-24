@@ -3,8 +3,8 @@ use ciborium::Value;
 use pos_core::WallTime;
 
 use super::{
-    all, broken_shared_rules, bytes_of, entry, hex, push, put, repeat, swap, to_bytes, to_value,
-    uint, vector_file, Change, TestResult, FILE_KEY, FILE_NONCE, T,
+    all, broken_shared_rules, bytes_of, entry, expected_error, hex, push, put, repeat, swap,
+    to_bytes, to_value, uint, vector_file, Change, TestResult, FILE_KEY, FILE_NONCE, T,
 };
 use crate::resident::key_file::{
     decode_shared, encode_shared, ResidentCopyNoteV1, ResidentDeletionV1, ResidentKeyEntryV1,
@@ -112,7 +112,17 @@ fn every_changed_byte_of_the_key_file_is_refused() -> TestResult {
         for change in 1..=u8::MAX {
             let mut changed = sealed.clone();
             changed[index] ^= change;
-            assert!(open(&changed).is_err(), "byte {index} xor {change}");
+            let read = open(&changed).map(|_| ());
+            // The nonce, the ciphertext and the tag.
+            if (9..21).contains(&index) || index >= 24 {
+                assert_eq!(
+                    read,
+                    Err(ResidentErrorV1::AuthenticationFailed),
+                    "byte {index} xor {change}"
+                );
+            } else {
+                assert!(read.is_err(), "byte {index} xor {change}");
+            }
         }
     }
     Ok(())
@@ -278,15 +288,18 @@ fn broken_backup_rules() -> Vec<(&'static str, Change)> {
 fn a_file_that_breaks_a_rule_is_refused() -> TestResult {
     assert!(read_changed(&all(Vec::new()))?.is_ok());
     for (rule, change) in broken_file_rules().into_iter().chain(broken_backup_rules()) {
-        assert!(read_changed(&change)?.is_err(), "{rule}");
+        let read = read_changed(&change)?.map(|_| ());
+        assert_eq!(read, Err(expected_error(rule)), "{rule}");
     }
     for (rule, change) in broken_shared_rules() {
         let in_file: Change = Box::new(move |value: &mut Value| change(super::at(value, &[2])?));
-        assert!(read_changed(&in_file)?.is_err(), "{rule}");
+        let read = read_changed(&in_file)?.map(|_| ());
+        assert_eq!(read, Err(expected_error(rule)), "{rule}");
     }
     let mut trailing = vector_file()?.plaintext()?.to_vec();
     trailing.push(0);
-    assert!(open(&encrypt(0, &trailing)?).is_err());
+    let read = open(&encrypt(0, &trailing)?).map(|_| ());
+    assert_eq!(read, Err(ResidentErrorV1::InvalidEncoding));
     Ok(())
 }
 
@@ -297,7 +310,8 @@ fn a_shared_part_alone_follows_the_same_rules() -> TestResult {
     for (rule, change) in broken_shared_rules() {
         let mut value = to_value(&shared)?;
         change(&mut value)?;
-        assert!(decode_shared(&to_bytes(&value)?).is_err(), "{rule}");
+        let read = decode_shared(&to_bytes(&value)?).map(|_| ());
+        assert_eq!(read, Err(expected_error(rule)), "{rule}");
     }
     Ok(())
 }
@@ -364,6 +378,51 @@ fn the_inference_service_holds_provenance_keys_and_retention_entries() -> TestRe
             "entry {index}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn the_inference_service_holds_no_other_keys() -> TestResult {
+    let mut file = vector_file()?;
+    file.shared.holder = ResidentHolderV1::Inference;
+    file.shared.log.clear();
+    file.host.first_held.clear();
+    for entry in &mut file.shared.keys {
+        entry.role = ResidentRoleV1::Provenance;
+    }
+    file.host.kept_out_keys[0].role = ResidentRoleV1::Provenance;
+    assert!(file.seal(&FILE_KEY).is_ok());
+
+    let mut shared_speech = file.clone();
+    shared_speech.shared.keys[0].role = ResidentRoleV1::RoomSpeech;
+    let mut kept_out_speech = file;
+    kept_out_speech.host.kept_out_keys[0].role = ResidentRoleV1::RoomSpeech;
+    for other in [shared_speech, kept_out_speech] {
+        assert_eq!(other.seal(&FILE_KEY), Err(ResidentErrorV1::InvalidField));
+    }
+    Ok(())
+}
+
+#[test]
+fn the_dropped_number_stays_below_the_file_number() -> TestResult {
+    let mut file = vector_file()?;
+    file.shared.log.clear();
+    file.host.first_held.clear();
+    file.shared.dropped_through = 4;
+    assert!(file.seal(&FILE_KEY).is_ok());
+    file.shared.dropped_through = 5;
+    assert_eq!(file.seal(&FILE_KEY), Err(ResidentErrorV1::InvalidField));
+    Ok(())
+}
+
+#[test]
+fn the_check_code_is_not_shown() -> TestResult {
+    let shown = format!("{:?}", vector_file()?.shared);
+    assert!(
+        shown.contains("check_code: Some(\"<redacted>\")"),
+        "{shown}"
+    );
+    assert!(!shown.contains("[1, 2, 3, 4, 5]"), "{shown}");
     Ok(())
 }
 

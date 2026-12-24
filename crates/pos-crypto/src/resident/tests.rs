@@ -230,9 +230,36 @@ fn all(changes: Vec<Change>) -> Change {
     Box::new(move |value| changes.iter().try_for_each(|change| change(value)))
 }
 
+/// The error with which a reader refuses the file that breaks the named rule.
+fn expected_error(rule: &str) -> ResidentErrorV1 {
+    match rule {
+        "magic"
+        | "version"
+        | "short check code"
+        | "key members"
+        | "short key"
+        | "unknown kind"
+        | "kind of another length"
+        | "Event reference members"
+        | "file magic"
+        | "file version"
+        | "file members"
+        | "host members"
+        | "confirmed members"
+        | "first held members"
+        | "entered is no boolean"
+        | "backup members" => ResidentErrorV1::InvalidEncoding,
+        "entry members" => ResidentErrorV1::BoundsExceeded,
+        _ => ResidentErrorV1::InvalidField,
+    }
+}
+
 /// One broken rule of the shared part, as a change to `RKS1`.
 fn broken_shared_rules() -> Vec<(&'static str, Change)> {
     const PERMISSION: &[usize] = &[6, 0];
+    let nil_digest = pos_core::local_erasure_request_v1(Ulid::nil())
+        .map(ErasureReferenceV1::digest)
+        .unwrap_or_default();
     let key =
         |id: u8, role: u64| Value::Array(vec![bytes_of(id, 16), uint(role), bytes_of(0xee, 32)]);
     vec![
@@ -286,7 +313,14 @@ fn broken_shared_rules() -> Vec<(&'static str, Change)> {
                 Value::Array(vec![bytes_of(2, 16), bytes_of(1, 16)]),
             ),
         ),
-        ("erasure id of zeros", put(&[6, 2, 5], bytes_of(0, 16))),
+        (
+            "erasure id of zeros",
+            all(vec![
+                put(&[6, 2, 5], bytes_of(0, 16)),
+                // The digest of that id, so that no other rule refuses it.
+                put(&[6, 2, 6], Value::Bytes(nil_digest.to_vec())),
+            ]),
+        ),
         ("digest of another id", put(&[6, 2, 5], bytes_of(0xbc, 16))),
         ("unknown class", put(&[6, 2, 7], uint(2))),
         (
