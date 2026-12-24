@@ -141,22 +141,30 @@ impl RetainedTrapInputV1 {
 
 /// TRP1, the private plaintext of one retained trap input.
 ///
-/// It exists in clear only inside its encrypted envelope.
+/// It is stored only inside its encrypted envelope.
 // No Debug/Serde implementation: the invocation and salt are private.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct RetainedTrapPlaintextV1<'a> {
     cin1: &'a [u8],
-    salt: [u8; 32],
+    salt: &'a [u8; 32],
     coordinate: TrapCoordinateV1,
 }
 
 impl<'a> RetainedTrapPlaintextV1<'a> {
     /// Bound the invocation bytes without decoding or authenticating them.
     ///
+    /// Neither this nor decoding compares the invocation with the coordinate:
+    /// admission must check that the CIN1 digest equals the coordinate's
+    /// `prepared_invocation_digest`.
+    ///
     /// # Errors
     /// Returns `InvalidBinding` for empty invocation bytes and
     /// `BoundsExceeded` above the CIN1 bound.
-    pub const fn new(cin1: &'a [u8], salt: [u8; 32], coordinate: TrapCoordinateV1) -> Result<Self> {
+    pub const fn new(
+        cin1: &'a [u8],
+        salt: &'a [u8; 32],
+        coordinate: TrapCoordinateV1,
+    ) -> Result<Self> {
         if cin1.is_empty() {
             Err(Error::InvalidBinding)
         } else if cin1.len() > MAX_COMMUNITY_PREPARED_INVOCATION_BYTES_V1 {
@@ -178,8 +186,8 @@ impl<'a> RetainedTrapPlaintextV1<'a> {
 
     /// Borrow the salt of the coordinate commitment.
     #[must_use]
-    pub const fn salt(&self) -> &[u8; 32] {
-        &self.salt
+    pub const fn salt(&self) -> &'a [u8; 32] {
+        self.salt
     }
 
     /// Borrow the trap coordinate.
@@ -194,12 +202,12 @@ impl<'a> RetainedTrapPlaintextV1<'a> {
         let mut out = Zeroizing::new(Vec::with_capacity(MAX_RETAINED_PLAINTEXT_BYTES));
         record_prefix(&mut out, 5, *b"TRP1");
         encode_bytes(&mut out, self.cin1, 2);
-        encode_bytes(&mut out, &self.salt, 2);
+        encode_bytes(&mut out, self.salt, 2);
         out.extend_from_slice(&self.coordinate.to_canonical_cbor());
         out
     }
 
-    /// Decode one whole preferred TRP1, borrowing its invocation bytes.
+    /// Decode one whole preferred TRP1, borrowing its invocation and salt.
     ///
     /// # Errors
     /// Rejects malformed, nonpreferred, trailing, versioned or oversized
@@ -207,7 +215,8 @@ impl<'a> RetainedTrapPlaintextV1<'a> {
     pub fn from_canonical_cbor(bytes: &'a [u8]) -> Result<Self> {
         let mut cursor = record_cursor(bytes, MAX_RETAINED_PLAINTEXT_BYTES, 5, *b"TRP1")?;
         let cin1 = bounded_bytes(&mut cursor, MAX_COMMUNITY_PREPARED_INVOCATION_BYTES_V1)?;
-        let salt = fixed_bytes(&mut cursor)?;
+        let salt = bounded_bytes(&mut cursor, 32)
+            .and_then(|salt| <&[u8; 32]>::try_from(salt).map_err(|_| Error::InvalidEncoding))?;
         let coordinate =
             TrapCoordinateV1::from_canonical_cbor(cursor.take(TRAP_COORDINATE_BYTES_V1)?)?;
         canonical_end(&cursor)?;

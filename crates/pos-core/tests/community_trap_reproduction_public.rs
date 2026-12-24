@@ -1045,7 +1045,7 @@ fn plaintext_record(cin1: &[u8]) -> Fallible<Vec<u8>> {
 fn trp1_has_one_exact_strict_encoding() -> TestResult {
     let coordinate = Coordinate::new(coordinate_input())?;
     let golden = plaintext_record(b"cin1")?;
-    let plaintext = Plaintext::new(b"cin1", [11; 32], coordinate)?;
+    let plaintext = Plaintext::new(b"cin1", &[11; 32], coordinate)?;
     assert_eq!(plaintext.to_canonical_cbor().as_slice(), golden);
     let decoded = Plaintext::from_canonical_cbor(&golden)?;
     assert!(decoded == plaintext);
@@ -1073,11 +1073,30 @@ fn trp1_bounds_the_invocation_bytes() -> TestResult {
         (MAX_CIN1_BYTES + 1, Some(Error::BoundsExceeded)),
     ] {
         let cin1 = &longest[..length];
-        let built = Plaintext::new(cin1, [11; 32], coordinate);
+        let built = Plaintext::new(cin1, &[11; 32], coordinate);
         assert_eq!(built.err(), expected, "built {length}");
         let encoded = plaintext_record(cin1)?;
         let decoded = Plaintext::from_canonical_cbor(&encoded);
         assert_eq!(decoded.err(), expected, "decoded {length}");
+    }
+    Ok(())
+}
+
+#[test]
+fn trp1_refuses_a_salt_of_another_length() -> TestResult {
+    for (length, expected) in [(31, Error::InvalidEncoding), (33, Error::BoundsExceeded)] {
+        let coordinate = Value::Array(vec![
+            digest_value(1),
+            digest_value(2),
+            uint(1),
+            digest_value(3),
+            uint(0),
+            uint(5),
+        ]);
+        let salt = bytes(&vec![11; length]);
+        let encoded = record(b"TRP1", vec![bytes(b"cin1"), salt, coordinate])?;
+        let refused = Plaintext::from_canonical_cbor(&encoded).err();
+        assert_eq!(refused, Some(expected), "salt of {length}");
     }
     Ok(())
 }
