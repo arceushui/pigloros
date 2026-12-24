@@ -91,65 +91,55 @@ const OBJECT_BOUNDS: [usize; 5] = [
     MAX_PUBLISHED_LIMITATIONS_BYTES_V1,
 ];
 
-/// The kind of a content-addressed object.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub enum PublishedObjectKindV1 {
+/// Declares the object kinds with the store directory and file name of each, so that no kind can
+/// be added without them.
+macro_rules! published_object_kinds {
+    ($($(#[$doc:meta])* $kind:ident => ($directory:literal, $file:literal),)+) => {
+        /// The kind of a content-addressed object.
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+        pub enum PublishedObjectKindV1 {
+            $($(#[$doc])* $kind,)+
+        }
+
+        impl PublishedObjectKindV1 {
+            /// Every kind.
+            pub const ALL: [Self; [$(Self::$kind),+].len()] = [$(Self::$kind),+];
+
+            /// The store directory and file name of the kind.
+            pub(crate) const fn names(self) -> (&'static str, &'static str) {
+                match self {
+                    $(Self::$kind => ($directory, $file),)+
+                }
+            }
+        }
+    };
+}
+
+published_object_kinds! {
     /// A report attestation envelope, named by the BLAKE3 digest of its bytes.
-    ReportAttestation,
+    ReportAttestation => ("attestation", "envelope.json"),
     /// The subject artifact, named by its BLAKE3 digest.
-    SubjectArtifact,
+    SubjectArtifact => ("subject", "subject.bin"),
     /// A CPF1 profile, named by its profile digest.
-    Profile,
+    Profile => ("profile", "profile.cpf1"),
     /// A CFB1 fixture bundle, named by its BLAKE3 digest.
-    FixtureBundle,
+    FixtureBundle => ("fixture-bundle", "bundle.cfb1"),
     /// An evaluator binary, named by its BLAKE3 digest.
-    EvaluatorBinary,
+    EvaluatorBinary => ("evaluator", "evaluator.bin"),
     /// The evaluator-release envelope of an evaluator binary, named by the BLAKE3 digest of its
     /// bytes.
-    EvaluatorRelease,
+    EvaluatorRelease => ("evaluator-release", "release.json"),
     /// A limitations text, named by its BLAKE3 digest.
-    Limitations,
+    Limitations => ("limitations", "limitations.md"),
     /// A CTP1 trust policy, named by the BLAKE3 digest of its bytes.
-    TrustPolicy,
+    TrustPolicy => ("trust-policy", "policy.ctp1"),
     /// A TPS1 trust policy snapshot, named by the BLAKE3 digest of its bytes.
-    TrustSnapshot,
+    TrustSnapshot => ("trust-snapshot", "snapshot.tps1"),
     /// An evaluator build provenance, named by its BLAKE3 digest.
-    BuildProvenance,
+    BuildProvenance => ("build-provenance", "provenance.json"),
 }
 
 impl PublishedObjectKindV1 {
-    /// Every kind.
-    pub const ALL: [Self; 10] = [
-        Self::ReportAttestation,
-        Self::SubjectArtifact,
-        Self::Profile,
-        Self::FixtureBundle,
-        Self::EvaluatorBinary,
-        Self::EvaluatorRelease,
-        Self::Limitations,
-        Self::TrustPolicy,
-        Self::TrustSnapshot,
-        Self::BuildProvenance,
-    ];
-
-    /// The store directory and file name of the kind.
-    pub(crate) const fn names(self) -> (&'static str, &'static str) {
-        // In declaration order, which is the order of the discriminants.
-        const NAMES: [(&str, &str); 10] = [
-            ("attestation", "envelope.json"),
-            ("subject", "subject.bin"),
-            ("profile", "profile.cpf1"),
-            ("fixture-bundle", "bundle.cfb1"),
-            ("evaluator", "evaluator.bin"),
-            ("evaluator-release", "release.json"),
-            ("limitations", "limitations.md"),
-            ("trust-policy", "policy.ctp1"),
-            ("trust-snapshot", "snapshot.tps1"),
-            ("build-provenance", "provenance.json"),
-        ];
-        NAMES[self as usize]
-    }
-
     /// The artifact kind of a removable object kind.
     pub(crate) const fn removal_kind(self) -> Option<ConformanceArtifactKindV1> {
         match self {
