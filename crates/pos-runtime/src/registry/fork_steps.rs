@@ -54,11 +54,11 @@ impl PluginRegistry {
     /// Returns [`RuntimeError::InvalidRecoveryEvidence`] before any Driver runs
     /// when a `window` Event is at or before `parent_cut_seq`, or after
     /// `observed_through`. Returns [`RuntimeError::ForkPassRefused`] before any
-    /// Driver runs when a subscribing Driver's Event cursor is not `parent_cut_seq` or its carried
-    /// set is not empty, and after the pass when a Driver's forwarded Events
-    /// were trimmed. Otherwise returns the fence, profile, Driver or draft
-    /// validation error of the anchored pass, or the abort error of a Driver
-    /// that panics while its staged state is discarded.
+    /// Driver runs when a subscribing Driver's Event cursor is not
+    /// `parent_cut_seq` or its carried set is not empty, and after the pass when
+    /// a Driver's forwarded Events were trimmed. Otherwise returns the fence,
+    /// profile, Driver or draft validation error of the anchored pass, or the
+    /// abort error of a Driver that panics while its staged state is discarded.
     pub fn step_fork_drivers(
         &mut self,
         fork: TimelineId,

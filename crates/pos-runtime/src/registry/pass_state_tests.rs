@@ -627,57 +627,6 @@ fn step_over_window(
         .map(|steps| steps.len())
 }
 
-/// Step the Fork cut at `1` and observed through `3` over one window Event at
-/// `seq`, and return the result with what the subscribing Driver was forwarded.
-#[cfg(target_os = "linux")]
-fn step_with_window_event_at(seq: u64) -> (Result<usize, RuntimeError>, Vec<u64>) {
-    let mut registry = gated_registry();
-    let (driver, seen) = probe("consumer", 1, &[PLAIN]);
-    registry.register_test_driver(Box::new(driver));
-    registry.compose_non_participant_drivers().test_ok();
-    for entry in registry.plugins.values_mut() {
-        entry.event_cursor = Seq::from_u64(1);
-    }
-    let timeline = TimelineId::new();
-    let steps = registry
-        .step_fork_drivers(
-            timeline,
-            &root_ancestry(timeline),
-            Seq::from_u64(1),
-            Seq::from_u64(3),
-            &plain_events(1, 1),
-            &[event(seq, PLAIN)],
-            &[],
-        )
-        .map(|steps| steps.len());
-    (steps, taken(&seen))
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn a_fork_pass_refuses_a_window_event_outside_its_range_before_any_driver_runs() {
-    for seq in [1, 4] {
-        let (refused, forwarded) = step_with_window_event_at(seq);
-        assert!(matches!(
-            refused,
-            Err(RuntimeError::InvalidRecoveryEvidence {
-                reason: "window event is outside the Fork pass range",
-            })
-        ));
-        assert_eq!(forwarded, Vec::<u64>::new());
-    }
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn a_fork_pass_accepts_a_window_event_at_either_end_of_its_range() {
-    for seq in [2, 3] {
-        let (steps, forwarded) = step_with_window_event_at(seq);
-        assert_eq!(steps.test_ok(), 1);
-        assert_eq!(forwarded, vec![seq]);
-    }
-}
-
 #[cfg(target_os = "linux")]
 #[test]
 fn a_fork_pass_that_would_trim_a_forward_plan_is_refused() {
@@ -801,4 +750,62 @@ fn an_ephemeral_window_event_reaches_only_the_verified_prefix_of_a_fork_pass() {
         .test_ok();
     assert_eq!(taken(&forwarded), vec![3]);
     assert_eq!(taken(&verified), vec![1, 2, 3]);
+}
+
+/// Step the Fork cut at `1` and observed through `3` over one window Event at
+/// `seq`. Return the result with what the subscribing verified-prefix Driver
+/// logged: the forwarded Events, then the verified prefix.
+#[cfg(target_os = "linux")]
+fn step_with_window_event_at(seq: u64) -> (Result<usize, RuntimeError>, Vec<u64>, Vec<u64>) {
+    let mut registry = gated_registry();
+    let (forwarded, verified) = (Seen::default(), Seen::default());
+    registry.register_test_driver(Box::new(PrefixReader {
+        subscriptions: vec![Kind::new(PLAIN)],
+        forwarded: Arc::clone(&forwarded),
+        verified: Arc::clone(&verified),
+    }));
+    registry.compose_non_participant_drivers().test_ok();
+    for entry in registry.plugins.values_mut() {
+        entry.event_cursor = Seq::from_u64(1);
+    }
+    let timeline = TimelineId::new();
+    let steps = registry
+        .step_fork_drivers(
+            timeline,
+            &root_ancestry(timeline),
+            Seq::from_u64(1),
+            Seq::from_u64(3),
+            &plain_events(1, 1),
+            &[event(seq, PLAIN)],
+            &[],
+        )
+        .map(|steps| steps.len());
+    (steps, taken(&forwarded), taken(&verified))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fork_pass_refuses_a_window_event_outside_its_range_before_any_driver_runs() {
+    for seq in [1, 4] {
+        let (refused, _, verified) = step_with_window_event_at(seq);
+        assert!(matches!(
+            refused,
+            Err(RuntimeError::InvalidRecoveryEvidence {
+                reason: "window event is outside the Fork pass range",
+            })
+        ));
+        // Any step would log the prefix.
+        assert_eq!(verified, Vec::<u64>::new());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fork_pass_accepts_a_window_event_at_either_end_of_its_range() {
+    for seq in [2, 3] {
+        let (steps, forwarded, verified) = step_with_window_event_at(seq);
+        assert_eq!(steps.test_ok(), 1);
+        assert_eq!(forwarded, vec![seq]);
+        assert_eq!(verified, vec![1, seq]);
+    }
 }
