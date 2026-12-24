@@ -4,7 +4,6 @@
 //! guards are one serialized step.
 
 use pos_core::{
-    store::{EventReadBounds, SeqRange},
     CanonicalBytes, EntityId, ErasureHostErrorV1, Event, EventDraft, EventId, Kind, TimelineId,
 };
 use pos_runtime::{ConsentSnapshotReadErrorV1, ErasureExecutionHostV1};
@@ -12,9 +11,9 @@ use ulid::Ulid;
 
 use super::{
     claim_run::{ClaimInputV1, WriteRefusalV1},
-    commit::{GatewayInterventionValuesV1, InterventionValuesErrorV1, CONTENT_EVENT_TYPE},
+    commit::{read_actor_root, GatewayInterventionValuesV1, InterventionValuesErrorV1},
     host::{append_terminal_marker, RequestsErrorV1},
-    records::{ClaimRecordV1, MemberResultV1, TerminalMarkerV1, MAX_CONTENT_BYTES},
+    records::{ClaimRecordV1, MemberResultV1, TerminalMarkerV1},
     timelines::actor_results_root,
 };
 
@@ -93,10 +92,7 @@ fn root_events(
     host: &mut ErasureExecutionHostV1,
     root: TimelineId,
 ) -> Result<Vec<Event>, WriteRefusalV1> {
-    // The content type is the longest the actor root holds.
-    let bounds = EventReadBounds::new(MAX_CONTENT_BYTES, CONTENT_EVENT_TYPE.len(), 0, usize::MAX);
-    host.read_fenced(|reads| reads.read_bounded(root, SeqRange::all(), bounds))
-        .map_err(read_refusal)
+    read_actor_root(host, root).map_err(read_refusal)
 }
 
 /// Whether an Event of the actor root is meant as a result of `claim`.

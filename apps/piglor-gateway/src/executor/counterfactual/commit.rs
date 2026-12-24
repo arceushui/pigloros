@@ -208,10 +208,11 @@ fn internal<E>(_: E) -> CommitErrorV1 {
     CommitErrorV1::Internal
 }
 
-fn read_root(
+/// Every Event of an actor's results root, read within the root's bounds in one fenced read.
+pub(super) fn read_actor_root(
     host: &mut ErasureExecutionHostV1,
     root: TimelineId,
-) -> Result<Vec<Event>, CommitErrorV1> {
+) -> Result<Vec<Event>, ConsentSnapshotReadErrorV1<ErasureHostErrorV1>> {
     let bounds = EventReadBounds::new(
         MAX_CONTENT_BYTES,
         REISSUE_DISPATCH_EVENT_TYPE.len(),
@@ -219,7 +220,6 @@ fn read_root(
         usize::MAX,
     );
     host.read_fenced(|reads| reads.read_bounded(root, SeqRange::all(), bounds))
-        .map_err(CommitErrorV1::from)
 }
 
 /// Count a stored claim the ledger missed after an append that persisted but errored.
@@ -328,7 +328,7 @@ fn actor_root(host: &mut ErasureExecutionHostV1, actor: Ulid) -> Result<ActorRoo
         .map_err(CommitErrorV1::from)
         .and_then(|recorded| {
             let events = if recorded {
-                read_root(host, id)
+                read_actor_root(host, id).map_err(CommitErrorV1::from)
             } else {
                 Ok(Vec::new())
             };

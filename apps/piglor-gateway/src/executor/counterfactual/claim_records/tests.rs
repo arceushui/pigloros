@@ -1,16 +1,15 @@
 use std::fmt::Debug;
 use std::io::Write as _;
 
-use pos_core::{ConsentAuthorityErrorV1, ErasureRecoveryLimitsV1};
+use pos_core::{
+    counterfactual_requests_timeline, ConsentAuthorityErrorV1, ErasureRecoveryLimitsV1,
+};
 use pos_store::StoreConfig;
 
 use super::*;
 use crate::executor::counterfactual::{
-    commit::ACTOR_ROOT_NAME,
-    host::{
-        counterfactual_requests_timeline, open_requests_timeline, scan_requests,
-        REQUEST_EVENT_TYPE, TERMINAL_EVENT_TYPE,
-    },
+    commit::{ACTOR_ROOT_NAME, CONTENT_EVENT_TYPE},
+    host::{open_requests_timeline, scan_requests, REQUEST_EVENT_TYPE, TERMINAL_EVENT_TYPE},
     records::{
         ConsentRefsV1, CounterfactualKindV1, EventRefV1, FailureV1, ForkContentV1, ForkRequestV1,
         InterventionRequestV1, MemberStateV1, ParentCutV1, RequestedClaimV1, RoomRevisionRefV1,
@@ -282,6 +281,38 @@ fn a_member_with_a_result_gets_no_second_one() {
     };
     assert_eq!(fixture.append(&other, 2), Ok(()));
     assert_eq!(fixture.results(), Ok(vec![first]));
+}
+
+#[test]
+fn each_member_gets_its_own_result_in_timeline_order() {
+    let mut fixture = Fixture::new();
+    fixture.record.member_count = 2;
+    let second = fixture.result(1);
+    let first = fixture.result(0);
+    must(fixture.append(&second, ROOMY));
+    must(fixture.append(&first, ROOMY));
+    assert_eq!(fixture.results(), Ok(vec![second, first]));
+}
+
+#[test]
+fn an_actor_root_holding_every_reserved_type_still_reads_and_writes() {
+    let mut fixture = Fixture::new();
+    let other = EntityId::from_ulid(Ulid::from(1_u128));
+    for event_type in [
+        "gateway.counterfactual.request-content.v1",
+        "gateway.counterfactual.ensemble-result.v1",
+        "gateway.counterfactual.reissue-dispatch.v1",
+    ] {
+        let event = (other, event_type, vec![0]);
+        append_event(&mut fixture.host, root(), event, None);
+    }
+    let result = fixture.result(0);
+    assert_eq!(fixture.append(&result, ROOMY), Ok(()));
+    assert_eq!(fixture.results(), Ok(vec![result]));
+    assert_eq!(
+        fixture.inputs(ParentCheckV1::Skip),
+        Ok(ClaimInputV1::Readable)
+    );
 }
 
 #[test]
