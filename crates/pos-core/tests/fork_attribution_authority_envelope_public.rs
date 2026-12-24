@@ -26,9 +26,7 @@ use pos_core::{
     MAX_IMPORTED_PRINCIPAL_OWNER_BINDING_BYTES_V1, MAX_TIMELINE_EVENT_PAYLOAD_BYTES_V1,
 };
 
-pub mod common;
-
-use common::{
+use crate::common::{
     attribution_identity, encode, evidence, hash, issuer, items, timeline_id, unhex, widened,
     Fallible, TestResult,
 };
@@ -980,7 +978,7 @@ fn event_evidence_must_be_exactly_the_fti1_child_segment() -> TestResult {
     let mut reordered = base.clone();
     reordered.event_evidence.swap(0, 1);
     let mut foreign = base.clone();
-    foreign.event_evidence[1] = common::evidence_from(timeline_id(3), 6, b"")?;
+    foreign.event_evidence[1] = crate::common::evidence_from(timeline_id(3), 6, b"")?;
     let mut longer_head = base.clone();
     longer_head.timeline_import = fork(4)?;
     let mut shorter_head = base.clone();

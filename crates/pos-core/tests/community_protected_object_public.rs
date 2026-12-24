@@ -1,8 +1,5 @@
 //! Independent COW1/CAR1/COA1 oracles; parsed records never authorize use.
 
-#[path = "support/community_nonce_properties.rs"]
-pub mod nonce_properties;
-
 use ciborium::value::Value;
 use pos_core::community_lifecycle::{
     CommunityArtifactAdmissionInputV1 as AdmissionInput, CommunityArtifactAdmissionV1 as Admission,
@@ -152,7 +149,7 @@ fn fields(value: &mut Value) -> Fallible<&mut Vec<Value>> {
 
 #[test]
 fn object_exact_wire_domains_and_borrowed_ranges() -> TestResult {
-    nonce_properties::check(any::<[u8; 12]>(), |nonce| {
+    crate::nonce_properties::check(any::<[u8; 12]>(), |nonce| {
         let content = envelope(header_input(), 16, nonce)?;
         let companion = envelope(proof_header(), 16, nonce)?;
         let expected = encode(&object_value(&content, &companion))?;
@@ -181,7 +178,7 @@ fn object_exact_wire_domains_and_borrowed_ranges() -> TestResult {
 
 #[test]
 fn object_rejects_every_companion_context_substitution() -> TestResult {
-    nonce_properties::check(any::<[u8; 12]>(), |nonce| {
+    crate::nonce_properties::check(any::<[u8; 12]>(), |nonce| {
         let content = envelope(header_input(), 16, nonce)?;
         let mut substitutions = [proof_header(); 7];
         substitutions[0].timeline = TimelineId::from_ulid(ulid::Ulid::from_bytes([9; 16]));
@@ -204,7 +201,7 @@ fn object_rejects_every_companion_context_substitution() -> TestResult {
 
 #[test]
 fn object_accepts_payload_limits_and_refuses_larger_proof() -> TestResult {
-    nonce_properties::check(any::<[u8; 12]>(), |nonce| {
+    crate::nonce_properties::check(any::<[u8; 12]>(), |nonce| {
         let content = envelope(header_input(), MAX_PLAINTEXT + 16, nonce)?;
         let companion = envelope(proof_header(), 512 * 1024 + 16, nonce)?;
         let encoded = Object::new(&content, &companion)?.to_canonical_cbor();
@@ -228,7 +225,7 @@ fn object_accepts_payload_limits_and_refuses_larger_proof() -> TestResult {
 
 #[test]
 fn object_rejects_framing_and_invalid_nested_records() -> TestResult {
-    nonce_properties::check(any::<[u8; 12]>(), |nonce| {
+    crate::nonce_properties::check(any::<[u8; 12]>(), |nonce| {
         let content = envelope(header_input(), 16, nonce)?;
         let companion = envelope(proof_header(), 16, nonce)?;
         let encoded = encode(&object_value(&content, &companion))?;

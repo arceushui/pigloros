@@ -1,5 +1,3 @@
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
-
 use pos_core::{
     deletion_receipt, CanonicalBytes, CoreError, EntityId, Event, EventDraft, EventId, EventStore,
     Hash, KeyDestructionOutcomeV1, KeyDestructionRequestV1, KeyIdentityV1, KeyRegistrationV1,
