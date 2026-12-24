@@ -141,9 +141,15 @@ macro's arguments may pull in stays scored. The step fails, with the file and
 the change to make, only for what could hide a production use: `mod $name;` in
 a macro outside test code, an `include!` there whose argument is neither a
 string literal nor under `OUT_DIR`, a non-literal `#[path]`, a conditional
-`#[path]` on an inline module, and source the script cannot read. A module that
-a dependency's macro generates is not seen. Each derived source is passed as a repository-relative `--allow` path, so a namesake in another
-package stays scored, and the same list is removed from the trusted baseline.
+`#[path]` on an inline module, a `#[$...]` attribute on a `mod` in a macro, a
+path written with escapes, and source the script cannot read. A bare name counts
+only when a macro's arguments are nothing but names, commas and semicolons, and
+each file kept that way alone is reported. A module declared by a dependency's
+macro or a procedural macro is not seen, nor is one whose `mod` item a macro
+assembles from tokens passed to it (`$keyword $name`, or `paste`).
+
+Each derived source is passed as a repository-relative `--allow` path, so a
+namesake in another package stays scored, and the same list is removed from the trusted baseline.
 An exception the rule cannot prove goes in that script's `REVIEWED_SOURCES`
 with its reason; its tests and `scripts/check_cargo_crap_ci_policy.py` refuse
 any other exclusion. All test cases still execute in the workspace test run.

@@ -47,6 +47,8 @@ TOKEN = re.compile(
 )
 BLOCK_COMMENT_EDGE = re.compile(r"/\*|\*/")
 OUT_DIR = [("word", "env"), ("punct", "!"), ("punct", "("), ("string", "OUT_DIR")]
+# Words that may stand before a `!` that negates a parenthesised expression.
+KEYWORDS = {"break", "else", "if", "in", "match", "return", "while", "yield"}
 OPENING = {"(": ")", "[": "]", "{": "}"}
 
 
@@ -75,7 +77,8 @@ def tokens(source: str) -> list[tuple[str, str]]:
         elif kind == "raw":
             found.append(("string", match.group("raw_body")))
         elif kind == "string":
-            found.append(("string", match.group("body")))
+            body = match.group("body")
+            found.append(("escaped" if "\\" in body else "string", body))
         elif kind != "skip":
             found.append((kind, match.group()))
     return found
@@ -135,6 +138,8 @@ def module_attributes(attributes: list[list[tuple[str, str]]], test: bool) -> tu
     conditional: list[str] = []
     for attribute in attributes:
         head = attribute[0] if attribute else None
+        if head == ("punct", "$") and not test:
+            raise SourceError("cannot follow a `#[$...]` attribute on a mod item; write the attribute out")
         if head == ("word", "cfg") and len(attribute) > 3:
             own_test = own_test or implies_test(attribute[2:-1])
         elif head in (("word", "path"), ("word", "cfg_attr")):
@@ -145,7 +150,7 @@ def module_attributes(attributes: list[list[tuple[str, str]]], test: bool) -> tu
                 if kind == "string":
                     (paths if head == token else conditional).append(value)
                 elif not test:
-                    raise SourceError("cannot follow a #[path] that is not a string literal; write the path out")
+                    raise SourceError("cannot follow this #[path]; write it as a string literal without escapes")
     return own_test, paths, conditional
 
 
@@ -155,6 +160,10 @@ def included(argument: list[tuple[str, str]], file: Path, package: Path, test: b
         argument = argument[:-1]
     if any(argument[index : index + 4] == OUT_DIR for index in range(len(argument))):
         return None
+    if any(kind == "escaped" for kind, _ in argument):
+        if test:
+            return None
+        raise SourceError("cannot follow this include!; write the path without escapes")
     if len(argument) == 1 and argument[0][0] == "string":
         return file.parent / argument[0][1]
     words = [text for kind, text in argument if kind == "word"]
@@ -173,21 +182,24 @@ def module_files(base: Path, name: str) -> list[tuple[Path, bool]]:
 
 def macro_opening(stream: list[tuple[str, str]], index: int) -> int | None:
     """Return the index of the delimiter that opens a macro invocation at ``index``."""
-    if stream[index][0] != "word" or stream[index + 1 : index + 2] != [("punct", "!")]:
+    if stream[index][0] != "word" or stream[index][1] in KEYWORDS or stream[index + 1 : index + 2] != [("punct", "!")]:
         return None
     opening = index + 3 if stream[index][1] == "macro_rules" else index + 2
     kind, text = stream[opening] if opening < len(stream) else ("", "")
     return opening if kind == "punct" and text in OPENING else None
 
 
-def children(file: Path, mod_rs: bool, test: bool, package: Path) -> list[tuple[Path, bool, bool]]:
-    """Return ``(file, mod_rs, test)`` for every source that ``file`` may pull in."""
+def children(file: Path, mod_rs: bool, test: bool, package: Path) -> list[tuple[Path, bool, bool | None]]:
+    """Return ``(file, mod_rs, test)`` for every source that ``file`` may pull in.
+
+    ``test`` is ``None`` for a production reach that rests on a bare name a macro is given.
+    """
     stream = tokens(file.read_text(encoding="utf-8"))
     own_directory = file.parent if mod_rs else file.parent / file.stem
     # One frame per open brace: (inside cfg(test), directory of an inline mod).
     frames: list[tuple[bool, Path | None]] = []
     attributes: list[list[tuple[str, str]]] = []
-    found: list[tuple[Path, bool, bool]] = []
+    found: list[tuple[Path, bool, bool | None]] = []
     macro_end = 0
     index = 0
     while index < len(stream):
@@ -231,7 +243,9 @@ def children(file: Path, mod_rs: bool, test: bool, package: Path) -> list[tuple[
                     found.extend((*choice, module_test) for choice in module_files(directory or own_directory, name))
                 index += 3
                 continue
-        attributes = []
+        # A macro repetition such as `$(#[$meta])*` keeps its attribute on the item after it.
+        if not (index < macro_end and kind == "punct" and text in "$()*+?"):
+            attributes = []
         opening = macro_opening(stream, index)
         if opening is not None:
             end = group_end(stream, opening)
@@ -248,7 +262,7 @@ def children(file: Path, mod_rs: bool, test: bool, package: Path) -> list[tuple[
                 for word_kind, word in argument:
                     if word_kind == "word":
                         choices = module_files(directory or own_directory, word.removeprefix("r#"))
-                        found.extend((*choice, False) for choice in choices)
+                        found.extend((*choice, None) for choice in choices)
             index = opening
             continue
         if (kind, text) == ("punct", "{"):
@@ -278,7 +292,9 @@ def target_roots(package: dict) -> list[tuple[Path, bool]]:
 def test_only_sources(metadata: dict) -> tuple[list[str], list[str]]:
     """Return the test-only sources and the findings to report."""
     workspace = Path(metadata["workspace_root"]).resolve()
-    reached: dict[bool, set[Path]] = {False: set(), True: set()}
+    reached: dict[bool | None, set[Path]] = {False: set(), True: set(), None: set()}
+    # For each file reached through a bare macro argument, the file holding that macro.
+    named_in: dict[Path, Path] = {}
     sources: set[Path] = set()
     failures: list[str] = []
     for package in metadata["packages"]:
@@ -287,7 +303,7 @@ def test_only_sources(metadata: dict) -> tuple[list[str], list[str]]:
             folders[:] = [name for name in folders if name != "target" and not name.startswith(".")]
             sources.update(Path(folder, name) for name in names if name.endswith(".rs"))
         pending = [(root.resolve(), True, test) for root, test in target_roots(package)]
-        seen: set[tuple[Path, bool, bool]] = set()
+        seen: set[tuple[Path, bool, bool | None]] = set()
         while pending:
             item = pending.pop()
             if item in seen:
@@ -296,18 +312,24 @@ def test_only_sources(metadata: dict) -> tuple[list[str], list[str]]:
             file, mod_rs, test = item
             reached[test].add(file)
             try:
-                pending.extend(
-                    (child.resolve(), child_mod_rs, child_test)
-                    for child, child_mod_rs, child_test in children(file, mod_rs, test, directory)
-                )
+                for child, child_mod_rs, child_test in children(file, mod_rs, bool(test), directory):
+                    child = child.resolve()
+                    # Whatever only a bare name reaches passes that on to what it declares.
+                    if child_test is None or (test is None and not child_test):
+                        named_in.setdefault(child, named_in.get(file, file))
+                        child_test = None
+                    pending.append((child, child_mod_rs, child_test))
             except (OSError, UnicodeError, SourceError) as error:
                 failures.append(f"::error file={os.path.relpath(file, workspace)}::{error}")
-    unreached = sources - reached[False] - reached[True]
+    unreached = sources - reached[False] - reached[True] - reached[None]
     findings = sorted(f"{os.path.relpath(file, workspace)}: no target reaches it; it stays scored" for file in unreached)
     if failures:
         return [], findings + sorted(set(failures))
     listed: list[str] = []
-    for file in sorted(reached[True] - reached[False]):
+    for file in sorted((reached[True] & reached[None]) - reached[False]):
+        macro, kept = (os.path.relpath(path, workspace) for path in (named_in[file], file))
+        findings.append(f"{kept}: stays scored: a macro in {macro} is given its name")
+    for file in sorted(reached[True] - reached[False] - reached[None]):
         if not file.is_relative_to(workspace):
             continue
         path = file.relative_to(workspace).as_posix()

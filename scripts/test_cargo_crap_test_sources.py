@@ -268,18 +268,52 @@ class MacroTests(Workspace):
             with self.subTest(source=source):
                 self.assertEqual(self.listed_after(source), ["a/src/x.rs"])
 
+    def test_a_file_kept_only_by_a_bare_name_is_reported_with_the_macro(self) -> None:
+        for source in ("vec![x];", "decl!(x);"):
+            with self.subTest(source=source):
+                self.packages.clear()
+                self.crate(f"{source}\n#[cfg(test)]\nmod x;\n", "src/x.rs")
+                self.write("a/src/x.rs", "mod y;\n")
+                self.write("a/src/x/y.rs")
+                self.assertEqual(
+                    self.derive(),
+                    (
+                        [],
+                        [f"a/src/{path}: stays scored: a macro in a/src/lib.rs is given its name" for path in ("x/y.rs", "x.rs")],
+                    ),
+                )
+
+    def test_a_negated_expression_is_not_a_macro(self) -> None:
+        for source in ("fn f(x: bool) { if !(x) {} }", "fn f(x: bool) -> bool { return !(x); }"):
+            with self.subTest(source=source):
+                self.assertEqual(self.listed_after(source), ["a/src/x.rs"])
+
     def test_a_macro_in_a_test_module_stays_test_only(self) -> None:
         self.crate("#[cfg(test)]\nmod t { quote!{ mod y; } decl!{ z } }\n", "src/t/y.rs", "src/t/z.rs")
         self.assertEqual(self.derive()[0], ["a/src/t/y.rs"])
 
 
 class RefusalTests(Workspace):
+    def test_escapes_and_attribute_variables_in_test_code_are_accepted(self) -> None:
+        self.crate(
+            '#[cfg(test)]\nmod t {\n    include!("\\x78.rs");\n    macro_rules! m { ($p:meta) => { #[$p] mod y; } }\n}\n'
+            '#[path = r"x.rs"]\n#[cfg(test)]\nmod x;\n',
+            "src/x.rs",
+        )
+        self.assertEqual(self.derive(), (["a/src/x.rs"], []))
+
     def test_a_form_that_could_hide_a_production_use_fails_and_says_what_to_change(self) -> None:
         for source, advice in (
             ("macro_rules! m { ($n:ident) => { mod $n; } }\nm!(x);", "literal mod item"),
             ("macro_rules! m { ($n:ident) => { #[cfg(test)] mod $n; } }", "literal mod item"),
             ('#[cfg_attr(unix, path = "u")]\nmod a { mod b; }', "two mods"),
-            ("macro_rules! m { ($p:literal) => { #[path = $p] mod y; } }", "write the path out"),
+            ("macro_rules! m { ($p:literal) => { #[path = $p] mod y; } }", "as a string literal without escapes"),
+            ('#[path = "\\x78.rs"]\nmod y;', "without escapes"),
+            ('#[path = "x\\\n    .rs"]\nmod y;', "without escapes"),
+            ('#[cfg_attr(unix, path = "\\x78.rs")]\nmod y;', "without escapes"),
+            ('include!("\\x78.rs");', "without escapes"),
+            ("macro_rules! m { ($p:meta) => { #[$p] mod y; } }", "write the attribute out"),
+            ("macro_rules! m { ($($p:meta)*) => { $(#[$p])* mod y; } }", "write the attribute out"),
             ("include!(env!(\"SOMEWHERE\"));", "string literal or under OUT_DIR"),
             ('include!(concat!(env!("HOME"), "/x.rs"));', "string literal or under OUT_DIR"),
             ("macro_rules! m { ($p:literal) => { include!($p); } }", "string literal or under OUT_DIR"),
