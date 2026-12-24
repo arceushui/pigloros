@@ -41,7 +41,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: non-interference-qemu-${{ github.ref }}
+  group: non-interference-qemu-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -60,7 +60,6 @@ jobs:
   evidence:
     name: evidence (${{ matrix.architecture }})
     needs: policy
-    if: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/main' }}
     strategy:
       fail-fast: false
       matrix:

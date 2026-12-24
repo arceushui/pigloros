@@ -4,14 +4,18 @@
 The producers select once, before boot, and record the choice. The evidence
 checkers require the record, QEMU's argv and QEMU's `query-kvm` answer to agree.
 
+KVM is usable when a process with the user and groups QEMU gets can open
+/dev/kvm read-write and create a virtual machine through it.
+
 Usage: qemu_accelerator.py ARCHITECTURE EVENT UID GID
+       qemu_accelerator.py probe DEVICE
 """
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
-import stat
 import subprocess
 import sys
 
@@ -19,13 +23,16 @@ import sys
 DEVICE = "/dev/kvm"
 RECORD = "qemu-accelerator.json"
 EVENTS = ("pull_request", "schedule", "workflow_dispatch")
-KVM_USABLE = "dev-kvm-usable"
-NOT_PULL_REQUEST = "not-a-pull-request"
-NOT_X86_64 = "architecture-not-x86_64"
+KVM_USABLE = "kvm-usable"
 ABSENT = "dev-kvm-absent"
-NOT_A_DEVICE = "dev-kvm-not-a-character-device"
 CANNOT_OPEN = "dev-kvm-cannot-be-opened"
-UNUSABLE = (ABSENT, NOT_A_DEVICE, CANNOT_OPEN)
+NO_VM = "no-vm-can-be-created"
+UNUSABLE = (ABSENT, CANNOT_OPEN, NO_VM)
+DAILY_RUN = "daily-tcg-run"
+EXTRA_RUN = "extra-tcg-run"
+AARCH64 = "aarch64"
+KVM_CREATE_VM = 0xAE01
+PROBE_EXIT = {0: KVM_USABLE, 3: CANNOT_OPEN, 4: NO_VM}
 
 
 class AcceleratorError(ValueError):
@@ -34,46 +41,70 @@ class AcceleratorError(ValueError):
 
 def fixed_reason(architecture: str, event: str) -> str | None:
     """Return why this run must use TCG whatever the runner offers, if it must."""
-    if architecture != "x86_64":
-        return NOT_X86_64
-    if event != "pull_request":
-        return NOT_PULL_REQUEST
-    return None
+    if architecture == "aarch64":
+        return AARCH64
+    return {"schedule": DAILY_RUN, "workflow_dispatch": EXTRA_RUN}.get(event)
 
 
-def opens(uid: int, gid: int, group: int | None, device: str) -> bool:
-    """Open the device read-write with exactly the identity QEMU is started with."""
+def probe_device(device: str) -> int:
+    """Open the device and create one empty virtual machine, as QEMU would."""
+    try:
+        kvm = os.open(device, os.O_RDWR)
+    except OSError as error:
+        print(f"qemu-accelerator: cannot open {device}: {error}", file=sys.stderr)
+        return 3
+    try:
+        os.close(fcntl.ioctl(kvm, KVM_CREATE_VM, 0))
+    except OSError as error:
+        print(f"qemu-accelerator: cannot create a VM through {device}: {error}", file=sys.stderr)
+        return 4
+    finally:
+        os.close(kvm)
+    return 0
+
+
+def probe(uid: int, gid: int, group: int | None, device: str) -> str:
+    """Probe the device with exactly the user and groups QEMU is started with."""
     groups = "--clear-groups" if group is None else f"--groups={group}"
     command = ["sudo", "-n", "setpriv", f"--reuid={uid}", f"--regid={gid}", groups, "--",
-               "sh", "-c", 'exec 3<>"$1"', "probe", device]
-    return subprocess.run(command, check=False).returncode == 0
+               sys.executable, "-I", os.path.abspath(__file__), "probe", device]
+    status = subprocess.run(command, check=False).returncode
+    if status not in PROBE_EXIT:
+        raise AcceleratorError(f"the KVM probe could not run (exit status {status})")
+    return PROBE_EXIT[status]
 
 
 def select(architecture: str, event: str, uid: int, gid: int, device: str = DEVICE,
-           probe=opens, status=os.stat) -> dict:
+           probe=probe, status=os.stat) -> dict:
     """Return the record of the one accelerator choice for this run."""
     if event not in EVENTS:
         raise AcceleratorError(f"unsupported event: {event!r}")
 
-    def record(accelerator: str, reason: str, group: int | None = None) -> dict:
+    def record(reason: str, group: int | None = None) -> dict:
+        accelerator = "kvm" if reason == KVM_USABLE else "tcg"
         return {"accelerator": accelerator, "architecture": architecture, "event": event,
                 "group": group, "reason": reason}
 
-    reason = fixed_reason(architecture, event)
-    if reason is not None:
-        return record("tcg", reason)
+    fixed = fixed_reason(architecture, event)
+    if fixed is not None:
+        return record(fixed)
     try:
         info = status(device)
     except FileNotFoundError:
-        return record("tcg", ABSENT)
-    if not stat.S_ISCHR(info.st_mode):
-        return record("tcg", NOT_A_DEVICE)
-    if probe(uid, gid, None, device):
-        return record("kvm", KVM_USABLE)
+        return record(ABSENT)
+    reason = probe(uid, gid, None, device)
     # Only the device's own group is added to QEMU, and never root's.
-    if info.st_gid != 0 and probe(uid, gid, info.st_gid, device):
-        return record("kvm", KVM_USABLE, info.st_gid)
-    return record("tcg", CANNOT_OPEN)
+    if reason == CANNOT_OPEN and info.st_gid != 0:
+        reason = probe(uid, gid, info.st_gid, device)
+        return record(reason, info.st_gid if reason == KVM_USABLE else None)
+    return record(reason)
+
+
+def warning(record: dict) -> str | None:
+    """Return the job warning for a pull request that fell back to TCG."""
+    if record["reason"] not in UNUSABLE:
+        return None
+    return f"::warning::KVM is not usable ({record['reason']}): this guest runs under TCG."
 
 
 def json_object(name: str, text: str) -> dict:
@@ -149,6 +180,8 @@ def check(record_text: str, args: list[str], query_text: str, architecture: str,
 
 
 def main(argv: list[str]) -> int:
+    if len(argv) == 2 and argv[0] == "probe":
+        return probe_device(argv[1])
     if len(argv) != 4 or not argv[2].isdigit() or not argv[3].isdigit():
         print(__doc__.rsplit("Usage: ", 1)[1].strip(), file=sys.stderr)
         return 2
@@ -157,6 +190,9 @@ def main(argv: list[str]) -> int:
     except (AcceleratorError, OSError) as error:
         print(f"qemu-accelerator: {error}", file=sys.stderr)
         return 1
+    message = warning(record)
+    if message is not None:
+        print(message, file=sys.stderr)
     print(json.dumps(record, sort_keys=True))
     return 0
 

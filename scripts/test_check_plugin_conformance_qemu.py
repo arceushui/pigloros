@@ -86,7 +86,7 @@ def write_valid_tree(root: pathlib.Path, arch: str = "x86_64") -> None:
     (host / "qemu-query-kvm.json").write_text(
         '{"return": {"enabled": false, "present": true}}\n', encoding="utf-8"
     )
-    reason = "dev-kvm-absent" if arch == "x86_64" else "architecture-not-x86_64"
+    reason = "dev-kvm-absent" if arch == "x86_64" else "aarch64"
     write_record(root, "tcg", reason, arch, "pull_request")
     (host / "qemu-argv").write_bytes(
         b"\x00".join(
@@ -210,7 +210,7 @@ class PluginConformanceQemuCheckerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             write_valid_tree(root)
-            write_record(root, "kvm", "dev-kvm-usable", "x86_64", "pull_request")
+            write_record(root, "kvm", "kvm-usable", "x86_64", "pull_request")
             with self.assertRaisesRegex(checker.EvidenceError, "-accel kvm"):
                 checker.check_evidence(root, "x86_64", "pull_request")
             (root / "host" / "qemu-argv").write_bytes(exe + b"\x00-accel\x00kvm\x00-nic\x00none\x00")
@@ -228,7 +228,7 @@ class PluginConformanceQemuCheckerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             write_valid_tree(root)
-            write_record(root, "tcg", "not-a-pull-request", "x86_64", "schedule")
+            write_record(root, "tcg", "daily-tcg-run", "x86_64", "schedule")
             with self.assertRaisesRegex(checker.EvidenceError, "host/provenance"):
                 checker.check_evidence(root, "x86_64", "schedule")
             provenance = root / "host" / "provenance"
@@ -238,7 +238,7 @@ class PluginConformanceQemuCheckerTests(unittest.TestCase):
                 encoding="utf-8",
             )
             checker.check_evidence(root, "x86_64", "schedule")
-            write_record(root, "kvm", "dev-kvm-usable", "x86_64", "schedule")
+            write_record(root, "kvm", "kvm-usable", "x86_64", "schedule")
             with self.assertRaisesRegex(checker.EvidenceError, "may not record 'kvm'"):
                 checker.check_evidence(root, "x86_64", "schedule")
 

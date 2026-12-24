@@ -31,7 +31,7 @@ def write_valid_evidence(root: pathlib.Path, arch: str = "x86_64") -> None:
         json.dumps({"return": {"enabled": False, "present": False}}), encoding="utf-8"
     )
     (host / "qemu-argv").write_bytes(b"qemu\x00-accel\x00tcg\x00")
-    reason = "dev-kvm-absent" if arch == "x86_64" else "architecture-not-x86_64"
+    reason = "dev-kvm-absent" if arch == "x86_64" else "aarch64"
     write_record(root, "tcg", reason, arch, "pull_request")
     (host / "vm-exit-status").write_text("0\n", encoding="utf-8")
     (host / "root-hash.txt").write_text(f"{root_hash}\n", encoding="utf-8")
@@ -87,14 +87,14 @@ class CheckNonInterferenceQemuTests(unittest.TestCase):
             write_valid_evidence(root)
             host = root / "host"
             pull_request = ["--architecture", "x86_64", "--event", "pull_request", str(root)]
-            write_record(root, "kvm", "dev-kvm-usable", "x86_64", "pull_request")
+            write_record(root, "kvm", "kvm-usable", "x86_64", "pull_request")
             self.assertEqual(checker.main(pull_request), 1)
             (host / "qemu-argv").write_bytes(b"qemu\x00-accel\x00kvm\x00")
             (host / "qemu-query-kvm.json").write_text(
                 json.dumps({"return": {"enabled": True, "present": True}}), encoding="utf-8"
             )
             self.assertEqual(checker.main(pull_request), 0)
-            write_record(root, "kvm", "dev-kvm-usable", "x86_64", "schedule")
+            write_record(root, "kvm", "kvm-usable", "x86_64", "schedule")
             scheduled = ["--architecture", "x86_64", "--event", "schedule", str(root)]
             self.assertEqual(checker.main(scheduled), 1)
             (host / "qemu-accelerator.json").unlink()

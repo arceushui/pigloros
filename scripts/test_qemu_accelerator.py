@@ -6,7 +6,6 @@ from __future__ import annotations
 import json
 import os
 import pathlib
-import stat
 import subprocess
 import tempfile
 import types
@@ -21,16 +20,17 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 LANES = ("non-interference", "plugin-conformance")
 
 
-def device(mode: int = stat.S_IFCHR | 0o660, group: int = 993):
-    return lambda _: types.SimpleNamespace(st_mode=mode, st_gid=group)
+def device(group: int = 993):
+    return lambda _: types.SimpleNamespace(st_gid=group)
 
 
 def missing(_: str):
     raise FileNotFoundError
 
 
-def probe_opening(*groups):
-    return lambda uid, gid, group, path: group in groups
+def probe_giving(plain, grouped=None):
+    """Return `plain` without a supplementary group and `grouped` with one."""
+    return lambda uid, gid, group, path: plain if group is None else grouped
 
 
 def forbidden(*_):
@@ -38,8 +38,8 @@ def forbidden(*_):
 
 
 def select(architecture="x86_64", event="pull_request", probe=None, status=None) -> dict:
-    return accel.select(architecture, event, 1001, 1001, probe=probe or probe_opening(None),
-                        status=status or device())
+    return accel.select(architecture, event, 1001, 1001,
+                        probe=probe or probe_giving(accel.KVM_USABLE), status=status or device())
 
 
 def record(accelerator="tcg", reason=accel.ABSENT, event="pull_request",
@@ -53,47 +53,70 @@ def answer(enabled) -> str:
 
 
 class Selection(unittest.TestCase):
-    def test_an_x86_64_pull_request_uses_kvm_when_the_device_opens(self) -> None:
+    def test_an_x86_64_pull_request_uses_kvm_when_it_is_usable(self) -> None:
         chosen = select()
         self.assertEqual((chosen["accelerator"], chosen["group"]), ("kvm", None))
-        chosen = select(probe=probe_opening(993))
+        chosen = select(probe=probe_giving(accel.CANNOT_OPEN, accel.KVM_USABLE))
         self.assertEqual((chosen["accelerator"], chosen["group"]), ("kvm", 993))
+        self.assertIsNone(accel.warning(chosen))
 
-    def test_an_unusable_device_selects_tcg_and_says_why(self) -> None:
+    def test_an_unusable_device_selects_tcg_and_warns_with_the_reason(self) -> None:
+        root_group_only = probe_giving(accel.CANNOT_OPEN, accel.KVM_USABLE)
         cases = (
             (select(status=missing), accel.ABSENT),
-            (select(status=device(stat.S_IFREG | 0o666)), accel.NOT_A_DEVICE),
-            (select(probe=probe_opening()), accel.CANNOT_OPEN),
+            (select(probe=probe_giving(accel.CANNOT_OPEN, accel.CANNOT_OPEN)), accel.CANNOT_OPEN),
+            (select(probe=probe_giving(accel.NO_VM)), accel.NO_VM),
+            (select(probe=probe_giving(accel.CANNOT_OPEN, accel.NO_VM)), accel.NO_VM),
             # Root's group is never given to QEMU, even if it would open the device.
-            (select(probe=probe_opening(0), status=device(group=0)), accel.CANNOT_OPEN),
+            (select(probe=root_group_only, status=device(group=0)), accel.CANNOT_OPEN),
         )
         for chosen, reason in cases:
             with self.subTest(reason=reason):
-                self.assertEqual((chosen["accelerator"], chosen["reason"]), ("tcg", reason))
+                self.assertEqual(
+                    (chosen["accelerator"], chosen["reason"], chosen["group"]),
+                    ("tcg", reason, None),
+                )
+                self.assertIn(f"::warning::KVM is not usable ({reason})", accel.warning(chosen))
 
     def test_other_runs_use_tcg_without_looking_at_the_device(self) -> None:
         for architecture, event, reason in (
-            ("aarch64", "pull_request", accel.NOT_X86_64),
-            ("x86_64", "schedule", accel.NOT_PULL_REQUEST),
-            ("x86_64", "workflow_dispatch", accel.NOT_PULL_REQUEST),
+            ("aarch64", "pull_request", accel.AARCH64),
+            ("x86_64", "schedule", accel.DAILY_RUN),
+            ("x86_64", "workflow_dispatch", accel.EXTRA_RUN),
         ):
             with self.subTest(architecture=architecture, event=event):
                 chosen = select(architecture, event, probe=forbidden, status=forbidden)
                 self.assertEqual((chosen["accelerator"], chosen["reason"]), ("tcg", reason))
+                self.assertIsNone(accel.warning(chosen))
         with self.assertRaises(accel.AcceleratorError):
             select(event="push")
 
-    def test_the_probe_opens_the_device_as_the_launched_user(self) -> None:
+    def test_the_probe_runs_as_the_launched_user_and_groups(self) -> None:
         with mock.patch.object(subprocess, "run") as run:
             run.return_value = types.SimpleNamespace(returncode=0)
-            self.assertTrue(accel.opens(1001, 118, None, "/dev/kvm"))
+            self.assertEqual(accel.probe(1001, 118, None, "/dev/kvm"), accel.KVM_USABLE)
+            run.return_value = types.SimpleNamespace(returncode=4)
+            self.assertEqual(accel.probe(1001, 118, 993, "/dev/kvm"), accel.NO_VM)
             run.return_value = types.SimpleNamespace(returncode=1)
-            self.assertFalse(accel.opens(1001, 118, 993, "/dev/kvm"))
+            with self.assertRaises(accel.AcceleratorError):
+                accel.probe(1001, 118, None, "/dev/kvm")
         commands = [call.args[0] for call in run.call_args_list]
         self.assertEqual(commands[0][:6], ["sudo", "-n", "setpriv", "--reuid=1001",
                                            "--regid=118", "--clear-groups"])
         self.assertEqual(commands[1][5], "--groups=993")
-        self.assertEqual(commands[1][-1], "/dev/kvm")
+        self.assertEqual(commands[1][-2:], ["probe", "/dev/kvm"])
+
+    def test_usable_needs_both_an_open_device_and_a_new_vm(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            node = pathlib.Path(directory) / "kvm"
+            self.assertEqual(accel.probe_device(str(node)), 3)
+            node.write_bytes(b"")
+            # A regular file opens but cannot create a VM.
+            self.assertEqual(accel.probe_device(str(node)), 4)
+            with mock.patch.object(accel.fcntl, "ioctl") as ioctl:
+                ioctl.return_value = os.open(node, os.O_RDONLY)
+                self.assertEqual(accel.main(["probe", str(node)]), 0)
+            self.assertEqual(ioctl.call_args.args[1:], (accel.KVM_CREATE_VM, 0))
 
 
 class Verification(unittest.TestCase):
@@ -108,7 +131,7 @@ class Verification(unittest.TestCase):
         kvm = record("kvm", accel.KVM_USABLE, group=993)
         self.assertEqual(self.check(kvm, ["-accel", "kvm"], answer(True)), "kvm")
         self.assertEqual(self.check(record(), ["-accel", "tcg"], answer(False)), "tcg")
-        scheduled = record(reason=accel.NOT_PULL_REQUEST, event="schedule")
+        scheduled = record(reason=accel.DAILY_RUN, event="schedule")
         self.assertEqual(
             self.check(scheduled, ["-accel", "tcg"], answer(False), event="schedule"), "tcg"
         )
@@ -149,6 +172,8 @@ class Verification(unittest.TestCase):
             (record("kvm", accel.KVM_USABLE, architecture="aarch64"), "aarch64", "pull_request"),
             (record("kvm", accel.KVM_USABLE, event="schedule"), "x86_64", "schedule"),
             (record(event="schedule"), "x86_64", "schedule"),
+            (record(reason=accel.DAILY_RUN, event="workflow_dispatch"), "x86_64",
+             "workflow_dispatch"),
             (record(), "x86_64", "push"),
             ("[]", "x86_64", "pull_request"),
             ("", "x86_64", "pull_request"),
@@ -159,19 +184,20 @@ class Verification(unittest.TestCase):
 
 
 class Lanes(unittest.TestCase):
-    def test_pull_requests_and_a_daily_main_run_drive_each_lane(self) -> None:
+    def test_each_lane_runs_on_pull_requests_daily_and_on_request(self) -> None:
         for lane in LANES:
             with self.subTest(lane=lane):
                 text = (ROOT / f".github/workflows/{lane}-qemu.yml").read_text(encoding="utf-8")
                 workflow = yaml.load(text, Loader=yaml.BaseLoader)
                 self.assertEqual(set(workflow["on"]), {"pull_request", "schedule", "workflow_dispatch"})
                 (schedule,) = workflow["on"]["schedule"]
+                self.assertEqual(set(schedule), {"cron"})
                 self.assertRegex(schedule["cron"], r"^\d+ \d+ \* \* \*$")
+                self.assertEqual(workflow["permissions"], {"contents": "read"})
+                self.assertIn("github.event_name", workflow["concurrency"]["group"])
                 job = workflow["jobs"]["evidence"]
-                self.assertEqual(
-                    job["if"],
-                    "${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/main' }}",
-                )
+                self.assertNotIn("if", job)
+                self.assertNotIn("permissions", job)
                 self.assertEqual(job["env"]["EVIDENCE_EVENT"], "${{ github.event_name }}")
                 self.assertEqual(
                     job["env"]["EVIDENCE_PR_HEAD_SHA"], "${{ github.event.pull_request.head.sha }}"
