@@ -7,7 +7,7 @@
 //!     --protocol-version V --source-digest HEX --provenance-digest HEX --key F --out F
 //! sign-conformance-report trust-policy --snapshot F --operator-key F [--report-key HEX...]
 //!     [--evaluator-key HEX...] [--history-key HEX...] [--trap-key HEX...] [--ni-evidence-key HEX...]
-//!     [--previous F] [--revoked-key-id HEX...] [--revoked-evaluator HEX...]
+//!     [--previous F --previous-snapshot F] [--revoked-key-id HEX...] [--revoked-evaluator HEX...]
 //!     [--revoked-report HEX...] [--revoked-checkpoint HEX...] [--revocations-dir DIR]
 //!     [--next-operator-key HEX] --policy-id ID --minimum-protocol-version V --valid-through TS
 //!     --out F
@@ -30,10 +30,10 @@
 //! operator key. Its `--revoked-key-id` is `ckr1-` and the 64 lowercase hex digits of the key id.
 //! Without `--previous` its epoch is 1 and its minimum versions are those of the Draft snapshot.
 //!
-//! `trust-snapshot --previous` names the TPS1 record before. That record must be signed by the
-//! operator key, or by `--previous-operator-key` after a key change, and that key must be its only
-//! trust root. The new record has the same policy id, a later epoch and every revocation of the
-//! previous one. Minimum versions are matched by artifact kind and compared by semantic version
+//! `trust-snapshot --previous` names the TPS1 record before. That record must have one trust root,
+//! whose key signs it, be epoch 1 exactly when it names no predecessor, and its root must be the
+//! operator key, or `--previous-operator-key` after a key change. The new record has the same
+//! policy id, a later epoch and every revocation of the previous one. Minimum versions are matched by artifact kind and compared by semantic version
 //! precedence: the new record keeps every one of the previous record, takes the Draft snapshot's
 //! where that has higher precedence (at equal precedence the previous string stays) and adds the
 //! kinds only the Draft snapshot has.
@@ -51,7 +51,10 @@
 //! record's own fields are refusals made when the record is built, and that
 //! `--revocations-dir` is required only once `--previous` is known to need it. `--previous` of
 //! `trust-policy` names the CTP1 record of the epoch before: the new record follows it and keeps
-//! its revocations.
+//! its revocations. It needs `--previous-snapshot`, the TPS1 record that CTP1 record binds:
+//! `--snapshot` is that record or a successor of it, and `--minimum-protocol-version` is not
+//! lower than that of the previous record. `--snapshot` must have one trust root, whose key signs
+//! it, and be epoch 1 exactly when it names no predecessor.
 //! `--revocations-dir` holds one `<node digest>.csn1` file per revocation-set node, and the new
 //! nodes are written into it. The operator key must be the one the previous record hands over to,
 //! or else the one that signed it. The keys in the
@@ -62,9 +65,10 @@ use pos_conformance::conformance_publication::{
     sign_evaluator_release_v1, EvaluatorReleaseV1, MAX_PUBLISHED_OBJECT_BYTES_V1,
 };
 use pos_conformance::{
-    conformance_revocation_key_v1, conformance_revoked_key_id_v1, decode_hex_digest,
-    draft_trust_policy_snapshot_bytes_v1, hex_digest, parse_offline_valid_through_v1,
-    sign_report_attestation_v1, ConformanceManifestKindV1, ConformanceManifestTrieV1,
+    check_minimum_protocol_v1, check_trust_snapshot_successor_v1, conformance_revocation_key_v1,
+    conformance_revoked_key_id_v1, decode_hex_digest, draft_trust_policy_snapshot_bytes_v1,
+    hex_digest, parse_offline_valid_through_v1, sign_report_attestation_v1,
+    trust_snapshot_single_root_v1, ConformanceManifestKindV1, ConformanceManifestTrieV1,
     ConformanceProfileV1, ConformanceReportV1, ConformanceRevocationKindV1,
     ConformanceTrustPolicyV1, ManifestNodeSourceV1, MinimumArtifactVersionV1,
     ReportAttestationArtifactsV1, ReportAttestationErrorV1, TrustPolicyRootV1,
@@ -163,6 +167,7 @@ fn run(arguments: &[OsString]) -> Outcome {
                 "trap-key",
                 "ni-evidence-key",
                 "previous",
+                "previous-snapshot",
                 "revoked-key-id",
                 "revoked-evaluator",
                 "revoked-report",
@@ -303,6 +308,10 @@ fn sign_release(flags: &Flags) -> Outcome {
 
 fn trust_policy(flags: &Flags) -> Outcome {
     flags.require(&["snapshot", "operator-key", "out"])?;
+    if flags.has("previous") != flags.has("previous-snapshot") {
+        return Err(usage("--previous and --previous-snapshot go together"));
+    }
+    flags.at_most_once("previous-snapshot")?;
     let policy_id = flags.text("policy-id")?;
     let minimum_version = flags.text("minimum-protocol-version")?;
     let valid_through = flags.text("valid-through")?;
@@ -335,7 +344,7 @@ fn trust_policy(flags: &Flags) -> Outcome {
     let operator = flags.signing_key("operator-key")?;
     let operator_public = operator.verifying_key().to_bytes();
     let snapshot = flags.file("snapshot", MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1)?;
-    check_within_snapshot(&snapshot, &valid_through)?;
+    let record = bound_snapshot(&snapshot, &valid_through)?;
     for (name, roots) in [
         ("--report-key", &report_roots),
         ("--evaluator-key", &evaluator_roots),
@@ -354,10 +363,8 @@ fn trust_policy(flags: &Flags) -> Outcome {
             "the operator key is also the next operator key".to_owned(),
         ));
     }
-    let previous = previous_policy(flags)?;
-    if let Some((previous, _)) = &previous {
-        check_continuity(previous, &operator)?;
-    }
+    let previous = continued_policy(flags, &operator, &snapshot, &record)?;
+    let predecessor = previous.as_ref().map(|(policy, _)| policy.clone());
     let (epoch, previous_digest, previous_root) = previous.map_or(Ok((1, None, None)), |link| {
         link.0
             .epoch
@@ -383,6 +390,10 @@ fn trust_policy(flags: &Flags) -> Outcome {
         operator_signature: [0; 64],
     };
     let message = policy.operator_signature_message_v1().map_err(refuse)?;
+    predecessor
+        .iter()
+        .try_for_each(|predecessor| check_minimum_protocol_v1(predecessor, &policy))
+        .map_err(refuse)?;
     policy.operator_signature = operator.sign(&message).to_bytes();
     let bytes = policy.to_canonical_cbor().map_err(refuse)?;
     publish(Path::new(flags.value("out")), &bytes, &set.new_files)?;
@@ -462,34 +473,23 @@ impl SnapshotRequest {
         })
     }
 
-    /// Refuse a record that does not follow `previous`, or that needs one and has none.
-    fn check_follows(&self, previous: Option<&TrustPolicySnapshotV1>) -> Result<(), Failure> {
-        let problem = match previous {
-            None if self.epoch != 1 => "a snapshot without --previous is epoch 1",
-            Some(previous) if previous.policy_id != self.policy_id => {
-                "the previous record has another policy id"
-            }
-            Some(previous) if previous.epoch >= self.epoch => {
-                "the epoch is not after that of the previous record"
-            }
-            _ => return Ok(()),
-        };
-        Err(Failure::Refused(problem.to_owned()))
-    }
-
-    /// Check that this request follows `previous` and take over what that record holds.
+    /// Check that a first record is epoch 1 and take over what `previous` holds.
     fn carry(
         &mut self,
-        previous: Option<(TrustPolicySnapshotV1, [u8; 32])>,
+        previous: Option<&(TrustPolicySnapshotV1, [u8; 32])>,
     ) -> Result<Carried, Failure> {
-        self.check_follows(previous.as_ref().map(|(record, _)| record))?;
+        if previous.is_none() && self.epoch != 1 {
+            return Err(refuse("a snapshot without --previous is epoch 1"));
+        }
         draft_minimum_versions().map(|draft| match previous {
             Some((record, digest)) => {
-                self.revoked_key_ids.extend(record.revoked_key_ids);
+                self.revoked_key_ids
+                    .extend(record.revoked_key_ids.iter().cloned());
                 self.revoked_artifacts
-                    .extend(record.revoked_artifact_digests);
-                let raised = MinimumArtifactVersionV1::raised_v1(record.minimum_versions, draft);
-                (Some(digest), raised)
+                    .extend(record.revoked_artifact_digests.iter().copied());
+                let raised =
+                    MinimumArtifactVersionV1::raised_v1(record.minimum_versions.clone(), draft);
+                (Some(*digest), raised)
             }
             None => (None, draft),
         })
@@ -498,7 +498,7 @@ impl SnapshotRequest {
     /// The canonical signed TPS1 bytes of this request after `previous`.
     fn sign(
         mut self,
-        previous: Option<(TrustPolicySnapshotV1, [u8; 32])>,
+        previous: Option<&(TrustPolicySnapshotV1, [u8; 32])>,
         operator: &SigningKey,
     ) -> Result<Vec<u8>, Failure> {
         let (previous_snapshot_digest, minimum_versions) = self.carry(previous)?;
@@ -515,6 +515,12 @@ impl SnapshotRequest {
             previous_snapshot_digest,
             operator_signature: [0; 64],
         };
+        previous
+            .iter()
+            .try_for_each(|(record, digest)| {
+                check_trust_snapshot_successor_v1(record, digest, &snapshot)
+            })
+            .map_err(refuse)?;
         snapshot
             .operator_signature_message_v1()
             .map_err(refuse)
@@ -588,11 +594,11 @@ fn trust_snapshot(flags: &Flags) -> Outcome {
         .unwrap_or_else(|| operator.verifying_key().to_bytes());
     let previous = previous_snapshot(flags, &signer)?;
     request
-        .sign(previous, &operator)
+        .sign(previous.as_ref(), &operator)
         .and_then(|bytes| written(flags, &bytes))
 }
 
-/// The record and digest of the `--previous` snapshot, which `signer` must have signed.
+/// The record and digest of the `--previous` snapshot, whose root `signer` must be.
 fn previous_snapshot(
     flags: &Flags,
     signer: &[u8; 32],
@@ -606,20 +612,14 @@ fn previous_snapshot(
     Ok(Some((record, *blake3::hash(&bytes).as_bytes())))
 }
 
-/// Refuse a previous record that `signer` did not sign, that has another trust root, or whose
-/// epoch and predecessor disagree.
+/// Refuse a previous record that breaks the single-root rule, or whose root is not `signer`.
 fn check_previous(record: &TrustPolicySnapshotV1, signer: &[u8; 32]) -> Result<(), Failure> {
-    let problem = if record
-        .verify_operator_signature_v1(signer, OPERATOR_ROLE)
-        .is_err()
-    {
-        "the previous record is not signed by the expected operator key"
-    } else if record.trust_roots != operator_roots(*signer) {
-        "the previous record does not have the operator root alone"
-    } else if (record.epoch == 1) != record.previous_snapshot_digest.is_none() {
-        "the epoch of the previous record and its predecessor disagree"
-    } else {
-        return Ok(());
+    let problem = match trust_snapshot_single_root_v1(record) {
+        None => "the previous record breaks the single-root rule",
+        Some(root) if root != *signer => {
+            "the previous record's trust root is not the expected operator key"
+        }
+        Some(_) => return Ok(()),
     };
     Err(Failure::Refused(problem.to_owned()))
 }
@@ -703,17 +703,58 @@ fn previous_policy(flags: &Flags) -> Result<Option<(ConformanceTrustPolicyV1, [u
         .map(|policy| Some((policy, *blake3::hash(&bytes).as_bytes())))
 }
 
-/// Refuse a snapshot without a readable bound, or a `valid_through` later than it.
-fn check_within_snapshot(snapshot: &[u8], valid_through: &str) -> Result<(), Failure> {
-    let bound = TrustPolicySnapshotV1::from_canonical_cbor(snapshot)
-        .map_err(refuse)?
-        .offline_valid_through;
+/// The `--snapshot` record. It has a readable bound that `valid_through` is not later than, and
+/// it can be continued by the single-root rule.
+fn bound_snapshot(snapshot: &[u8], valid_through: &str) -> Result<TrustPolicySnapshotV1, Failure> {
+    let record = TrustPolicySnapshotV1::from_canonical_cbor(snapshot).map_err(refuse)?;
     let instant = |text| pos_conformance::parse_offline_valid_through_v1(text).ok();
-    let bound = instant(&bound).ok_or_else(|| refuse("the snapshot's end is not a UTC instant"))?;
+    let bound = instant(&record.offline_valid_through)
+        .ok_or_else(|| refuse("the snapshot's end is not a UTC instant"))?;
     if instant(valid_through).is_some_and(|end| end > bound) {
         return Err(refuse("the trust policy outlives its snapshot"));
     }
-    Ok(())
+    if trust_snapshot_single_root_v1(&record).is_none() {
+        return Err(refuse("--snapshot breaks the single-root rule"));
+    }
+    Ok(record)
+}
+
+/// The `--previous` record and its digest, when the operator key continues it and `--snapshot`
+/// follows the `--previous-snapshot` it binds.
+fn continued_policy(
+    flags: &Flags,
+    operator: &SigningKey,
+    snapshot: &[u8],
+    record: &TrustPolicySnapshotV1,
+) -> Result<Option<(ConformanceTrustPolicyV1, [u8; 32])>, Failure> {
+    let previous = previous_policy(flags)?;
+    if let Some((previous, _)) = &previous {
+        check_continuity(previous, operator)?;
+        check_previous_snapshot(flags, previous, snapshot, record)?;
+    }
+    Ok(previous)
+}
+
+/// Refuse a `--previous-snapshot` that `previous` does not bind, or a `--snapshot` that is neither
+/// that record nor a successor of it.
+fn check_previous_snapshot(
+    flags: &Flags,
+    previous: &ConformanceTrustPolicyV1,
+    snapshot: &[u8],
+    record: &TrustPolicySnapshotV1,
+) -> Result<(), Failure> {
+    let bytes = flags.file("previous-snapshot", MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1)?;
+    let digest = *blake3::hash(&bytes).as_bytes();
+    if digest != previous.trust_policy_snapshot_digest {
+        return Err(refuse(
+            "the previous record does not bind --previous-snapshot",
+        ));
+    }
+    if bytes == snapshot {
+        return Ok(());
+    }
+    let bound = TrustPolicySnapshotV1::from_canonical_cbor(&bytes).map_err(refuse)?;
+    check_trust_snapshot_successor_v1(&bound, &digest, record).map_err(refuse)
 }
 
 /// A revocation set and the node files it still needs.

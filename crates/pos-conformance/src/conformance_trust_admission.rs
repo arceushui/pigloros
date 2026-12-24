@@ -5,9 +5,9 @@
 //! and artifact revocation after the embedded CNR1 report is parsed, which sees the report digest
 //! and the evaluator binary digest from that report. Slice G1 (#1236) defined the two port steps;
 //! slice G2 (#1237) implements them in [`ConformanceTrustAdmissionV1`] over a
-//! [`ConformanceTrustPolicyV1`] (CTP1) chain bound to the TPS1 snapshot it extends.
+//! [`ConformanceTrustPolicyV1`] (CTP1) chain bound to the TPS1 snapshots its policies extend.
 //!
-//! The admission is built from bytes only: the CTP1 chain, the TPS1 snapshot, the nodes of the
+//! The admission is built from bytes only: the CTP1 chain, the TPS1 snapshots, the nodes of the
 //! chain's revocation sets, the pinned operator key and a trusted UTC second. Air-Gapped
 //! verification passes the bundled files; nothing here contacts a network or an online
 //! transparency service.
@@ -19,10 +19,14 @@ use crate::conformance_store_manifest::{
 use crate::conformance_trust_policy::{
     ConformanceTrustPolicyContractErrorV1, ConformanceTrustPolicyV1,
 };
-use crate::trust_policy_snapshot::{TrustPolicySnapshotContractErrorV1, TrustPolicySnapshotV1};
+use crate::trust_policy_snapshot::{
+    MinimumArtifactVersionV1, TrustPolicySnapshotContractErrorV1, TrustPolicySnapshotV1,
+    MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
+};
 use ed25519_dalek::VerifyingKey;
 use pos_crypto::dsse::key_id_v1;
 use std::borrow::Cow;
+use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 
@@ -180,7 +184,33 @@ pub trait ConformanceTrustAdmissionPortV1 {
     ) -> Result<(), ConformanceArtifactRefusalV1>;
 }
 
-/// Why a CTP1 chain and its TPS1 snapshot could not be loaded as a trust admission.
+/// Why a TPS1 snapshot does not succeed the one before it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum ConformanceTrustSnapshotContinuityErrorV1 {
+    /// The snapshot does not name the BLAKE3 digest of the previous snapshot's exact bytes.
+    #[error("the TPS1 snapshot does not name the previous one as its predecessor")]
+    NotSuccessor,
+    /// The epoch is not greater than the previous one.
+    #[error("the TPS1 snapshot's epoch is not after that of the previous one")]
+    Epoch,
+    /// The policy id differs.
+    #[error("the TPS1 snapshot has another policy id than the previous one")]
+    PolicyId,
+    /// A revoked key id of the previous snapshot is missing.
+    #[error("the TPS1 snapshot drops a revoked key id")]
+    RevokedKeyDropped,
+    /// A revoked artifact digest of the previous snapshot is missing.
+    #[error("the TPS1 snapshot drops a revoked artifact digest")]
+    RevokedArtifactDropped,
+    /// A minimum version's artifact kind of the previous snapshot is missing.
+    #[error("the TPS1 snapshot drops a minimum version")]
+    MinimumVersionDropped,
+    /// A minimum version has lower precedence than in the previous snapshot.
+    #[error("the TPS1 snapshot lowers a minimum version")]
+    MinimumVersionLowered,
+}
+
+/// Why a CTP1 chain and its TPS1 snapshots could not be loaded as a trust admission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ConformanceTrustAdmissionErrorV1 {
     /// The pinned operator key is not an Ed25519 verifying key.
@@ -198,7 +228,7 @@ pub enum ConformanceTrustAdmissionErrorV1 {
     /// A CTP1 record lists the pinned operator key, or the key that signs it, as a root.
     #[error("a CTP1 record lists the operator key as a root")]
     OperatorKeyRoot,
-    /// The TPS1 snapshot is not a valid canonical record.
+    /// A TPS1 snapshot a CTP1 record binds is not a valid canonical record.
     #[error("the TPS1 snapshot is invalid: {0}")]
     Snapshot(TrustPolicySnapshotContractErrorV1),
     /// The CTP1 chain is empty.
@@ -207,9 +237,15 @@ pub enum ConformanceTrustAdmissionErrorV1 {
     /// The current CTP1 record stays valid for longer than its TPS1 snapshot.
     #[error("the current CTP1 record outlives its TPS1 snapshot")]
     PolicyOutlivesSnapshot,
-    /// The current CTP1 record does not extend the supplied TPS1 snapshot.
-    #[error("the current CTP1 record does not extend the TPS1 snapshot")]
-    SnapshotBinding,
+    /// The TPS1 snapshot a CTP1 record binds is not supplied.
+    #[error("a TPS1 snapshot that a CTP1 record binds is not supplied")]
+    SnapshotMissing,
+    /// A CTP1 record binds a TPS1 snapshot that is neither its predecessor's nor a successor of it.
+    #[error("the CTP1 chain's TPS1 snapshots break continuity: {0}")]
+    SnapshotContinuity(ConformanceTrustSnapshotContinuityErrorV1),
+    /// A CTP1 record lowers the minimum evaluator protocol version of its predecessor.
+    #[error("a CTP1 record lowers the minimum evaluator protocol version")]
+    MinimumProtocolLowered,
     /// Revocation nodes conflict, or one the keep rule reads is missing or invalid.
     #[error("a CTP1 revocation set is missing a node or holds an invalid one")]
     RevocationSet,
@@ -240,6 +276,9 @@ pub fn conformance_revoked_key_id_v1(key_id: &[u8; 32]) -> String {
 
 /// A CTP1 policy and the BLAKE3 digest of its exact bytes.
 type ChainLink = (ConformanceTrustPolicyV1, [u8; 32]);
+
+/// The TPS1 snapshots a chain binds, by the BLAKE3 digest of their exact bytes.
+type BoundSnapshots = BTreeMap<[u8; 32], TrustPolicySnapshotV1>;
 
 /// The revocation-set nodes a caller lends, by the record digest each one ends with.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -294,6 +333,10 @@ impl ManifestNodeSourceV1 for RevocationNodes<'_> {
 /// `previous_policy_digest`, have a strictly greater epoch and keep every revocation of its
 /// predecessor; otherwise every key is refused as `RolledBack`.
 ///
+/// Every policy's TPS1 is supplied. On an anchored and linked chain, each policy binds the TPS1
+/// of its predecessor or a successor of it by [`check_trust_snapshot_successor_v1`], and none
+/// lowers the minimum evaluator protocol version; otherwise the chain is not loaded.
+///
 /// The pinned operator key signs the pinned policy. Each later policy is signed by the next key
 /// its predecessor names, or else by its predecessor's key. Policies before the pinned one are
 /// authenticated by those links alone. A chain without the pinned policy, or with a broken link,
@@ -302,38 +345,40 @@ impl ManifestNodeSourceV1 for RevocationNodes<'_> {
 /// A CTP1 policy only adds restrictions to the TPS1 snapshot it extends: when the trusted UTC
 /// second is not before the `offline_valid_through` of the current CTP1 policy or of that TPS1,
 /// every key is refused as [`ConformanceKeyRefusalV1::SnapshotStale`], and a key whose DSSE key
-/// id is in the TPS1 `revoked_key_ids` as [`conformance_revoked_key_id_v1`] writes it
+/// id is in the current TPS1 `revoked_key_ids` as [`conformance_revoked_key_id_v1`] writes it
 /// (`ckr1-` plus 64 lowercase hexadecimal characters) is refused as
 /// [`ConformanceKeyRefusalV1::Revoked`] like a key id the current CTP1 revocation set holds, even
 /// when a CTP1 lists it as a root. Among the other keys of a standing policy, a root of another
 /// role is [`ConformanceKeyRefusalV1::RoleMismatch`] and any other key is
-/// [`ConformanceKeyRefusalV1::UnknownRoot`].
+/// [`ConformanceKeyRefusalV1::UnknownRoot`]. A report or evaluator binary digest in the current
+/// TPS1 `revoked_artifact_digests` is refused like one the current revocation set holds.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConformanceTrustAdmissionV1<'a> {
     current: ChainLink,
     earlier: Vec<ChainLink>,
     nodes: RevocationNodes<'a>,
     snapshot_revoked_key_ids: Vec<[u8; 32]>,
+    snapshot_revoked_artifacts: Vec<[u8; 32]>,
     snapshot_valid_through: String,
     standing: Result<(), TrustFault>,
 }
 
 impl<'a> ConformanceTrustAdmissionV1<'a> {
-    /// Load a CTP1 chain (oldest first, current last), the TPS1 snapshot the current policy
-    /// extends and the nodes of the chain's revocation sets, in any order.
+    /// Load a CTP1 chain (oldest first, current last), the TPS1 snapshots its policies extend and
+    /// the nodes of the chain's revocation sets, the last two in any order.
     ///
-    /// Hosts pin the same deployment-operator key as for TPS1. The TPS1 snapshot is decoded
-    /// structurally and bound by the BLAKE3 digest of its exact bytes, which the current CTP1
-    /// names under its operator signature; its own signature stays with the ADR-058 preflight.
-    /// From it the admission inherits the revoked key ids and the `offline_valid_through` bound
-    /// (an unreadable bound is stale). Nothing is fetched: Air-Gapped hosts pass the bundled
+    /// Hosts pin the same deployment-operator key as for TPS1. A TPS1 snapshot is matched by the
+    /// BLAKE3 digest of its exact bytes, which a CTP1 names, and then decoded structurally; its
+    /// own signature is checked by the preflight. A snapshot no policy binds is ignored.
+    /// From the current one the admission inherits the revoked key ids and artifact digests and
+    /// the `offline_valid_through` bound (an unreadable bound is stale). Nothing is fetched: Air-Gapped hosts pass the bundled
     /// files.
     ///
     /// # Errors
     /// Returns the closed [`ConformanceTrustAdmissionErrorV1`] of the first failing check.
     pub fn from_chain_v1(
         chain: &[&[u8]],
-        trust_policy_snapshot: &[u8],
+        trust_policy_snapshots: &[&[u8]],
         revocation_nodes: &[&'a [u8]],
         operator_public_key: &[u8; 32],
         anchor: ConformanceTrustAnchorV1,
@@ -342,15 +387,18 @@ impl<'a> ConformanceTrustAdmissionV1<'a> {
         let operator_key = VerifyingKey::from_bytes(operator_public_key)
             .map_err(|_| ConformanceTrustAdmissionErrorV1::OperatorKey)?;
         let (mut policies, anchored) = authenticate(chain, anchor, &operator_key)?;
-        let snapshot = TrustPolicySnapshotV1::from_canonical_cbor(trust_policy_snapshot)
-            .map_err(ConformanceTrustAdmissionErrorV1::Snapshot)?;
+        let snapshots = bound_snapshots(&policies, trust_policy_snapshots)?;
         let nodes = RevocationNodes::new(revocation_nodes)
             .ok_or(ConformanceTrustAdmissionErrorV1::RevocationSet)?;
         let rolled_back = rolls_back(&policies, &nodes, anchored)?;
+        if anchored {
+            check_continuity(&policies, &snapshots)?;
+        }
         let current = policies
             .pop()
             .ok_or(ConformanceTrustAdmissionErrorV1::EmptyChain)?;
-        check_snapshot(&current.0, trust_policy_snapshot, &snapshot)?;
+        let snapshot = &snapshots[&current.0.trust_policy_snapshot_digest];
+        check_outlives(&current.0, snapshot)?;
         let standing = standing_at(
             rolled_back,
             [
@@ -373,9 +421,19 @@ impl<'a> ConformanceTrustAdmissionV1<'a> {
             earlier: policies,
             nodes,
             snapshot_revoked_key_ids,
-            snapshot_valid_through: snapshot.offline_valid_through,
+            snapshot_revoked_artifacts: snapshot.revoked_artifact_digests.clone(),
+            snapshot_valid_through: snapshot.offline_valid_through.clone(),
             standing,
         })
+    }
+
+    /// The TPS1 digest each policy of the chain binds, oldest first.
+    pub(crate) fn bound_snapshot_digests(&self) -> Vec<[u8; 32]> {
+        self.earlier
+            .iter()
+            .chain([&self.current])
+            .map(|(policy, _)| policy.trust_policy_snapshot_digest)
+            .collect()
     }
 
     /// The current CTP1 policy.
@@ -505,14 +563,14 @@ impl<'a> ConformanceTrustAdmissionV1<'a> {
             .map_err(|_| TrustFault::RevocationSet)
     }
 
-    /// Refuse `digest` with `refusal` when the current revocation set holds it.
+    /// Refuse `digest` with `refusal` when the current revocation set or TPS1 snapshot holds it.
     fn refuse_revoked(
         &self,
         kind: ConformanceRevocationKindV1,
         digest: &[u8; 32],
         refusal: ConformanceArtifactRefusalV1,
     ) -> Result<(), ConformanceArtifactRefusalV1> {
-        if self.revokes(kind, digest)? {
+        if self.snapshot_revoked_artifacts.contains(digest) || self.revokes(kind, digest)? {
             Err(refusal)
         } else {
             Ok(())
@@ -559,7 +617,7 @@ fn root_of(
     })
 }
 
-/// Why CTP1 pins do not fit the pinned checkpoint's policy chain.
+/// Why CTP1 pins do not fit the committed policy chain.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ConformanceTrustPinErrorV1 {
     /// The pinned operator key is not an Ed25519 verifying key.
@@ -571,9 +629,12 @@ pub enum ConformanceTrustPinErrorV1 {
     /// A record does not link to its predecessor with a greater epoch.
     #[error("the CTP1 chain is broken")]
     BrokenChain,
-    /// The anchor policy is neither the checkpoint's policy nor an ancestor of it.
-    #[error("the CTP1 anchor is not at or before the pinned checkpoint's policy")]
+    /// The anchor policy is not on the chain, or it comes after the checkpoint's policy.
+    #[error("the CTP1 anchor is not on the chain at or before the pinned checkpoint's policy")]
     AnchorNotOnChain,
+    /// The pinned checkpoint's policy is not on the chain.
+    #[error("the pinned checkpoint's CTP1 policy is not on the chain")]
+    CheckpointPolicyNotOnChain,
     /// The pinned operator key does not sign the anchor policy.
     #[error("the pinned operator key does not sign the CTP1 anchor policy")]
     AnchorSignature,
@@ -581,22 +642,35 @@ pub enum ConformanceTrustPinErrorV1 {
     /// a root.
     #[error("the CTP1 chain breaks the operator signer rules: {0}")]
     Signer(ConformanceTrustAdmissionErrorV1),
+    /// A policy's TPS1 is missing or invalid, the chain breaks the continuity rules, or the newest
+    /// policy outlives its TPS1.
+    #[error("the committed CTP1 chain cannot be continued by readers: {0}")]
+    Continuity(ConformanceTrustAdmissionErrorV1),
+    /// A bound TPS1 breaks the rule of [`trust_snapshot_single_root_v1`].
+    #[error("a committed TPS1 snapshot breaks the single-root rule")]
+    SnapshotRoot,
 }
 
-/// Check that CTP1 pins may be used with a pinned publication checkpoint.
+/// Check that CTP1 pins may be used with the committed policy chain.
 ///
-/// `chain` runs oldest first and ends with the policy that checkpoint names. The anchor must be
-/// that policy or an ancestor of it by links, and the pinned operator key must sign the anchor.
-/// Every record from the anchor on must follow the signer and handover rules of
+/// `chain` runs oldest first and holds every committed policy, linked, and
+/// `trust_policy_snapshots` every TPS1 they bind. `checkpoint_policy` is the digest of the policy
+/// the pinned publication checkpoint names, or `None` before there is one. That policy must be on
+/// the chain, the anchor must be it or an earlier one, and the pinned operator key must sign the
+/// anchor. Every record from the anchor on must follow the signer and handover rules of
 /// [`ConformanceTrustAdmissionV1::from_chain_v1`], and no record may list an operator key as a
-/// root.
+/// root. The whole chain must meet that function's TPS1 continuity and minimum protocol rules,
+/// its newest policy must not outlive its TPS1, and every bound TPS1 must meet the rule of
+/// [`trust_snapshot_single_root_v1`].
 ///
 /// # Errors
 /// Returns the closed [`ConformanceTrustPinErrorV1`] of the first failing check.
 pub fn check_conformance_trust_pins_v1(
     chain: &[&[u8]],
+    trust_policy_snapshots: &[&[u8]],
     operator_public_key: &[u8; 32],
     anchor: ConformanceTrustAnchorV1,
+    checkpoint_policy: Option<[u8; 32]>,
 ) -> Result<(), ConformanceTrustPinErrorV1> {
     let operator_key = VerifyingKey::from_bytes(operator_public_key)
         .map_err(|_| ConformanceTrustPinErrorV1::OperatorKey)?;
@@ -607,14 +681,192 @@ pub fn check_conformance_trust_pins_v1(
     {
         return Err(ConformanceTrustPinErrorV1::BrokenChain);
     }
-    let start = policies
-        .iter()
-        .position(|link| is_anchor(link, anchor))
-        .ok_or(ConformanceTrustPinErrorV1::AnchorNotOnChain)?;
+    let start = anchor_position(&policies, anchor, checkpoint_policy)?;
     if !policies[start].0.has_operator_signature(&operator_key) {
         return Err(ConformanceTrustPinErrorV1::AnchorSignature);
     }
-    check_signers(&policies, start, &operator_key).map_err(ConformanceTrustPinErrorV1::Signer)
+    check_signers(&policies, start, &operator_key).map_err(ConformanceTrustPinErrorV1::Signer)?;
+    let snapshots = bound_snapshots(&policies, trust_policy_snapshots)
+        .and_then(|snapshots| check_continuity(&policies, &snapshots).map(|()| snapshots))
+        .and_then(|snapshots| {
+            policies
+                .last()
+                .iter()
+                .try_for_each(|(current, _)| {
+                    check_outlives(current, &snapshots[&current.trust_policy_snapshot_digest])
+                })
+                .map(|()| snapshots)
+        })
+        .map_err(ConformanceTrustPinErrorV1::Continuity)?;
+    if snapshots
+        .values()
+        .all(|snapshot| trust_snapshot_single_root_v1(snapshot).is_some())
+    {
+        Ok(())
+    } else {
+        Err(ConformanceTrustPinErrorV1::SnapshotRoot)
+    }
+}
+
+/// The position of the anchor, which is at or before the checkpoint's policy when there is one.
+fn anchor_position(
+    policies: &[ChainLink],
+    anchor: ConformanceTrustAnchorV1,
+    checkpoint_policy: Option<[u8; 32]>,
+) -> Result<usize, ConformanceTrustPinErrorV1> {
+    let end = checkpoint_policy.map_or(Ok(policies.len()), |checkpoint| {
+        policies
+            .iter()
+            .position(|(_, digest)| *digest == checkpoint)
+            .map(|position| position + 1)
+            .ok_or(ConformanceTrustPinErrorV1::CheckpointPolicyNotOnChain)
+    })?;
+    policies[..end]
+        .iter()
+        .position(|link| is_anchor(link, anchor))
+        .ok_or(ConformanceTrustPinErrorV1::AnchorNotOnChain)
+}
+
+/// The key of the single trust root of `snapshot`, when the record can be continued.
+///
+/// `None` when it is not epoch 1 exactly when it names no predecessor, it has another number of
+/// roots, or its operator signature does not verify under that root.
+#[must_use]
+pub fn trust_snapshot_single_root_v1(snapshot: &TrustPolicySnapshotV1) -> Option<[u8; 32]> {
+    let [root] = snapshot.trust_roots.as_slice() else {
+        return None;
+    };
+    ((snapshot.epoch == 1) == snapshot.previous_snapshot_digest.is_none()
+        && snapshot
+            .verify_operator_signature_v1(&root.public_key, "deployment-operator")
+            .is_ok())
+    .then_some(root.public_key)
+}
+
+/// Check that `next` succeeds `previous`, whose exact bytes have the BLAKE3 digest
+/// `previous_digest`.
+///
+/// `next` names that digest, has a greater epoch and the same policy id, and keeps every revoked
+/// key id, revoked artifact digest and minimum version of `previous`, none at a lower precedence.
+/// Trust roots, signatures and bounds are not compared. Both records must be valid.
+///
+/// # Errors
+/// Returns the closed [`ConformanceTrustSnapshotContinuityErrorV1`] of the first failing rule.
+pub fn check_trust_snapshot_successor_v1(
+    previous: &TrustPolicySnapshotV1,
+    previous_digest: &[u8; 32],
+    next: &TrustPolicySnapshotV1,
+) -> Result<(), ConformanceTrustSnapshotContinuityErrorV1> {
+    use ConformanceTrustSnapshotContinuityErrorV1 as Error;
+    if next.previous_snapshot_digest != Some(*previous_digest) {
+        Err(Error::NotSuccessor)
+    } else if next.epoch <= previous.epoch {
+        Err(Error::Epoch)
+    } else if next.policy_id != previous.policy_id {
+        Err(Error::PolicyId)
+    } else if !holds_all(&next.revoked_key_ids, &previous.revoked_key_ids) {
+        Err(Error::RevokedKeyDropped)
+    } else if holds_all(
+        &next.revoked_artifact_digests,
+        &previous.revoked_artifact_digests,
+    ) {
+        check_minimum_versions(&previous.minimum_versions, &next.minimum_versions)
+    } else {
+        Err(Error::RevokedArtifactDropped)
+    }
+}
+
+/// Whether the strictly ordered `list` holds every entry of the strictly ordered `kept`.
+fn holds_all<T: PartialEq>(list: &[T], kept: &[T]) -> bool {
+    let mut rest = list.iter();
+    kept.iter().all(|entry| rest.any(|other| other == entry))
+}
+
+/// Refuse `next` when it drops or lowers a minimum version of `previous`. Both lists are strictly
+/// ordered by artifact kind.
+fn check_minimum_versions(
+    previous: &[MinimumArtifactVersionV1],
+    next: &[MinimumArtifactVersionV1],
+) -> Result<(), ConformanceTrustSnapshotContinuityErrorV1> {
+    let mut rest = next.iter();
+    previous.iter().try_for_each(|minimum| {
+        let kept = rest
+            .find(|other| other.artifact_kind == minimum.artifact_kind)
+            .ok_or(ConformanceTrustSnapshotContinuityErrorV1::MinimumVersionDropped)?;
+        if lower(&kept.semantic_version, &minimum.semantic_version) {
+            Err(ConformanceTrustSnapshotContinuityErrorV1::MinimumVersionLowered)
+        } else {
+            Ok(())
+        }
+    })
+}
+
+/// Whether the semantic version `version` has lower precedence than `than`.
+fn lower(version: &str, than: &str) -> bool {
+    crate::semantic_version_precedence(version, than).is_lt()
+}
+
+/// The TPS1 snapshot each policy binds. A supplied snapshot is matched by digest before it is
+/// decoded, so one that no policy binds is never decoded, and an oversized one is left out.
+fn bound_snapshots(
+    policies: &[ChainLink],
+    trust_policy_snapshots: &[&[u8]],
+) -> Result<BoundSnapshots, ConformanceTrustAdmissionErrorV1> {
+    let supplied: BTreeMap<[u8; 32], &[u8]> = trust_policy_snapshots
+        .iter()
+        .filter(|bytes| bytes.len() <= MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1)
+        .map(|bytes| (*blake3::hash(bytes).as_bytes(), *bytes))
+        .collect();
+    let mut bound = BoundSnapshots::new();
+    for (policy, _) in policies {
+        if let Entry::Vacant(entry) = bound.entry(policy.trust_policy_snapshot_digest) {
+            let bytes = supplied
+                .get(entry.key())
+                .ok_or(ConformanceTrustAdmissionErrorV1::SnapshotMissing)?;
+            entry.insert(
+                TrustPolicySnapshotV1::from_canonical_cbor(bytes)
+                    .map_err(ConformanceTrustAdmissionErrorV1::Snapshot)?,
+            );
+        }
+    }
+    Ok(bound)
+}
+
+/// Check, for each pair of consecutive policies, that the later one binds the TPS1 of the earlier
+/// one or a successor of it, and does not lower the minimum evaluator protocol version.
+fn check_continuity(
+    policies: &[ChainLink],
+    snapshots: &BoundSnapshots,
+) -> Result<(), ConformanceTrustAdmissionErrorV1> {
+    policies.windows(2).try_for_each(|pair| {
+        let (earlier, later) = (&pair[0].0, &pair[1].0);
+        let previous = earlier.trust_policy_snapshot_digest;
+        let next = later.trust_policy_snapshot_digest;
+        if previous != next {
+            check_trust_snapshot_successor_v1(&snapshots[&previous], &previous, &snapshots[&next])
+                .map_err(ConformanceTrustAdmissionErrorV1::SnapshotContinuity)?;
+        }
+        check_minimum_protocol_v1(earlier, later)
+    })
+}
+
+/// Refuse `next` when its minimum evaluator protocol version has lower precedence than that of
+/// `previous`. Both records must be valid.
+///
+/// # Errors
+/// Returns [`ConformanceTrustAdmissionErrorV1::MinimumProtocolLowered`].
+pub fn check_minimum_protocol_v1(
+    previous: &ConformanceTrustPolicyV1,
+    next: &ConformanceTrustPolicyV1,
+) -> Result<(), ConformanceTrustAdmissionErrorV1> {
+    if lower(
+        &next.minimum_evaluator_protocol_version,
+        &previous.minimum_evaluator_protocol_version,
+    ) {
+        Err(ConformanceTrustAdmissionErrorV1::MinimumProtocolLowered)
+    } else {
+        Ok(())
+    }
 }
 
 /// Decode a chain and check the signer rules of one that is linked and holds the anchor, which
@@ -662,15 +914,12 @@ fn rolls_back(
     Ok(rolled_back)
 }
 
-/// Refuse a current policy that does not bind these snapshot bytes, or that outlives them.
-fn check_snapshot(
+/// Refuse a current policy that outlives the TPS1 snapshot it binds.
+fn check_outlives(
     policy: &ConformanceTrustPolicyV1,
-    bytes: &[u8],
     snapshot: &TrustPolicySnapshotV1,
 ) -> Result<(), ConformanceTrustAdmissionErrorV1> {
-    if policy.trust_policy_snapshot_digest != *blake3::hash(bytes).as_bytes() {
-        Err(ConformanceTrustAdmissionErrorV1::SnapshotBinding)
-    } else if outlives(
+    if outlives(
         &policy.offline_valid_through,
         &snapshot.offline_valid_through,
     ) {

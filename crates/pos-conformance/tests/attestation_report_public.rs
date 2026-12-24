@@ -174,7 +174,7 @@ fn admission(
     let oldest = chain.first().ok_or("an empty chain")?;
     Ok(ConformanceTrustAdmissionV1::from_chain_v1(
         chain,
-        &fixture()?.snapshot,
+        &[&fixture()?.snapshot],
         &recorded_nodes(),
         &operator().verifying_key().to_bytes(),
         pinned(oldest)?,
@@ -1127,7 +1127,7 @@ fn air_gapped_verification_uses_the_bundled_ctp1_tps1_pair() -> TestResult {
     let ctp1 = policy_bytes(|_| {})?;
     let trust = ConformanceTrustAdmissionV1::from_chain_v1(
         &[&ctp1],
-        &fixture.snapshot,
+        &[&fixture.snapshot],
         &[],
         &operator().verifying_key().to_bytes(),
         pinned(&ctp1)?,
@@ -1146,13 +1146,13 @@ fn air_gapped_verification_uses_the_bundled_ctp1_tps1_pair() -> TestResult {
     assert_eq!(
         ConformanceTrustAdmissionV1::from_chain_v1(
             &[&ctp1],
-            &other.to_canonical_cbor()?,
+            &[&other.to_canonical_cbor()?],
             &[],
             &operator().verifying_key().to_bytes(),
             pinned(&ctp1)?,
             TRUSTED_UTC_SECOND,
         ),
-        Err(ConformanceTrustAdmissionErrorV1::SnapshotBinding)
+        Err(ConformanceTrustAdmissionErrorV1::SnapshotMissing)
     );
     Ok(())
 }

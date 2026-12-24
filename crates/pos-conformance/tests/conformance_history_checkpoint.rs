@@ -59,11 +59,14 @@ fn key_id(seed: u8) -> [u8; 32] {
     key_id_v1(&signing_key(seed).verifying_key())
 }
 
-/// A CTP1 chain, its TPS1 snapshot and revocation nodes.
+/// A CTP1 chain, its TPS1 snapshots and revocation nodes.
 #[derive(Clone)]
 struct Trust {
     chain: Vec<Vec<u8>>,
+    /// The snapshot the next epoch binds.
     snapshot: Vec<u8>,
+    /// The snapshot each epoch binds.
+    bound: Vec<Vec<u8>>,
     nodes: Vec<Vec<u8>>,
 }
 
@@ -72,6 +75,7 @@ impl Trust {
         let mut trust = Self {
             chain: Vec::new(),
             snapshot: SNAPSHOT.to_vec(),
+            bound: Vec::new(),
             nodes: Vec::new(),
         };
         trust.push(edit)?;
@@ -108,6 +112,20 @@ impl Trust {
             .sign(&policy.operator_signature_message_v1()?)
             .to_bytes();
         self.chain.push(policy.to_canonical_cbor()?);
+        self.bound.push(self.snapshot.clone());
+        Ok(())
+    }
+
+    /// Make the next epoch bind a successor of the current snapshot that revokes `key_id`.
+    fn revoke_by_snapshot(&mut self, key_id: &[u8; 32]) -> TestResult {
+        let mut snapshot = TrustPolicySnapshotV1::from_canonical_cbor(&self.snapshot)?;
+        snapshot.epoch += 1;
+        snapshot.previous_snapshot_digest = Some(*blake3::hash(&self.snapshot).as_bytes());
+        snapshot
+            .revoked_key_ids
+            .push(conformance_revoked_key_id_v1(key_id));
+        snapshot.revoked_key_ids.sort_unstable();
+        self.snapshot = snapshot.to_canonical_cbor()?;
         Ok(())
     }
 
@@ -142,9 +160,10 @@ impl Trust {
     fn load(&self) -> Result<ConformanceTrustAdmissionV1<'_>, AdmissionError> {
         let chain: Vec<&[u8]> = self.chain.iter().map(Vec::as_slice).collect();
         let nodes: Vec<&[u8]> = self.nodes.iter().map(Vec::as_slice).collect();
+        let snapshots: Vec<&[u8]> = self.bound.iter().map(Vec::as_slice).collect();
         ConformanceTrustAdmissionV1::from_chain_v1(
             &chain,
-            &self.snapshot,
+            &snapshots,
             &nodes,
             &public(OPERATOR),
             ConformanceTrustAnchorV1 {
@@ -613,9 +632,7 @@ fn a_later_revocation_refuses_the_signer_above_the_pin_only() -> TestResult {
     by_policy.push(|policy| policy.revocation_set_root = root)?;
 
     let mut by_snapshot = standard;
-    let mut snapshot = TrustPolicySnapshotV1::from_canonical_cbor(SNAPSHOT)?;
-    snapshot.revoked_key_ids = vec![conformance_revoked_key_id_v1(&key_id(HISTORY))];
-    by_snapshot.snapshot = snapshot.to_canonical_cbor()?;
+    by_snapshot.revoke_by_snapshot(&key_id(HISTORY))?;
     by_snapshot.push(|_| {})?;
 
     let expected = Error::SignerNotAdmitted(Refusal::Revoked);
@@ -730,6 +747,7 @@ fn the_issue_instant_is_the_trusted_second_in_utc() -> TestResult {
         chain: Vec::new(),
         snapshot: snapshot.to_canonical_cbor()?,
         nodes: Vec::new(),
+        bound: Vec::new(),
     };
     trust.push(|policy| policy.offline_valid_through = until_2200.to_owned())?;
     for (second, issued, until) in [
@@ -979,9 +997,7 @@ fn retired() -> TestResult<[(Trust, Refusal); 3]> {
     })?;
 
     let mut listed = Trust::standard()?;
-    let mut snapshot = TrustPolicySnapshotV1::from_canonical_cbor(SNAPSHOT)?;
-    snapshot.revoked_key_ids = vec![conformance_revoked_key_id_v1(&key_id(HISTORY))];
-    listed.snapshot = snapshot.to_canonical_cbor()?;
+    listed.revoke_by_snapshot(&key_id(HISTORY))?;
     listed.push(|policy| policy.history_signing_roots = history_roots())?;
 
     Ok([

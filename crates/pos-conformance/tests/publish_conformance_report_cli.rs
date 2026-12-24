@@ -21,8 +21,8 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::process::Command;
 use support::publication_fixture::{
-    chs1, copy_tree, hex, operator, release_envelope, signer_key_id, standard_release, Inputs,
-    Sandbox,
+    chs1, copy_tree, hex, operator, policy_bytes, release_envelope, signer_key_id,
+    standard_release, Inputs, Sandbox,
 };
 use support::TestResult;
 
@@ -66,7 +66,7 @@ impl Cli {
             ("release.json", &inputs.evaluator_release),
             ("limitations.md", &inputs.limitations),
             ("policy.ctp1", &inputs.chain[0]),
-            ("snapshot.tps1", &inputs.snapshot),
+            ("snapshot.tps1", &inputs.snapshots[0]),
         ];
         for (name, bytes) in files {
             fs::write(sandbox.path(name), bytes)?;
@@ -561,17 +561,17 @@ fn an_input_file_is_refused_only_beyond_its_size_bound() -> TestResult {
         "refused: {}\n",
         ConformancePublicationErrorV1::InputTooLarge
     );
-    let at_bound_bytes = vec![0_u8; MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1];
-    fs::write(cli.sandbox.path("snapshot.tps1"), &at_bound_bytes)?;
-    let invalid_snapshot =
-        ConformancePublicationErrorV1::TrustBundle(ConformanceTrustAdmissionErrorV1::Snapshot(
-            TrustPolicySnapshotV1::from_canonical_cbor(&at_bound_bytes)
-                .err()
-                .ok_or("a zero-filled snapshot decoded")?,
-        ));
+    // A file at the bound is read, and then matches no digest the chain binds.
+    fs::write(
+        cli.sandbox.path("snapshot.tps1"),
+        vec![0_u8; MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1],
+    )?;
+    let missing = ConformancePublicationErrorV1::TrustBundle(
+        ConformanceTrustAdmissionErrorV1::SnapshotMissing,
+    );
     let at_bound = cli.publish_report(&store)?;
     assert_eq!(at_bound.code, Some(1));
-    assert_eq!(at_bound.stderr, format!("refused: {invalid_snapshot}\n"));
+    assert_eq!(at_bound.stderr, format!("refused: {missing}\n"));
     fs::write(
         cli.sandbox.path("snapshot.tps1"),
         vec![0_u8; MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1 + 1],
@@ -708,5 +708,48 @@ fn a_flag_that_cannot_be_read_is_a_usage_error_at_its_own_step() -> TestResult {
         OsStr::from_bytes(&[0xff]).to_owned(),
     ]);
     assert_eq!(run(&epoch)?.code, Some(2));
+    Ok(())
+}
+
+#[test]
+fn each_epoch_may_bring_its_own_snapshot() -> TestResult {
+    let cli = Cli::new()?;
+    let store = cli.file("store");
+    run(&["init", &store])?;
+    let first = &cli.inputs.snapshots[0];
+    let mut snapshot = TrustPolicySnapshotV1::from_canonical_cbor(first)?;
+    snapshot.epoch += 1;
+    snapshot.previous_snapshot_digest = Some(*blake3::hash(first).as_bytes());
+    let second = snapshot.to_canonical_cbor()?;
+    let newer = policy_bytes(|policy| {
+        policy.epoch = 2;
+        policy.previous_policy_digest = Some(*blake3::hash(&cli.inputs.chain[0]).as_bytes());
+        policy.trust_policy_snapshot_digest = *blake3::hash(&second).as_bytes();
+    })?;
+    fs::write(cli.sandbox.path("newer.ctp1"), newer)?;
+    fs::write(cli.sandbox.path("second.tps1"), second)?;
+    let chain = strings(&["--trust-policy", &cli.file("newer.ctp1")]);
+    let added = strings(&["--trust-snapshot", &cli.file("second.tps1")]);
+
+    let without = [files_for(&cli, &store, None), chain].concat();
+    let missing = ConformancePublicationErrorV1::TrustBundle(
+        ConformanceTrustAdmissionErrorV1::SnapshotMissing,
+    );
+    let refused = run(&without)?;
+    assert_eq!(refused.code, Some(1));
+    assert_eq!(refused.stderr, format!("refused: {missing}\n"));
+
+    let too_many = [without.clone(), added.clone(), added.clone()].concat();
+    let usage = run(&too_many)?;
+    assert_eq!(usage.code, Some(2));
+    assert_eq!(
+        usage.stderr,
+        "usage: give --trust-snapshot at least once and at most as often as --trust-policy\n"
+    );
+
+    let published = run(&[without, added].concat())?;
+    assert_eq!(published.code, Some(0), "{}", published.stderr);
+    let verified = cli.verify(&store, false)?;
+    assert_eq!(verified.code, Some(0), "{}", verified.stderr);
     Ok(())
 }

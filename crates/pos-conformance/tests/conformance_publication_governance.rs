@@ -772,7 +772,7 @@ fn an_indexed_attestation_that_is_not_a_statement_cannot_be_withdrawn() -> TestR
         evaluator_release_object: [8; 32],
         limitations_object: [5; 32],
         trust_policy_objects: vec![[6; 32]],
-        trust_snapshot_object: [7; 32],
+        trust_snapshot_objects: vec![[7; 32]],
         signer_key_id: signer_key_id(),
         claim_layers: vec![ClaimLayerV1::ArtifactIntegrity],
         evidence_class: EvidenceClassV1::LocalRelaxationEngineeringEvidence,

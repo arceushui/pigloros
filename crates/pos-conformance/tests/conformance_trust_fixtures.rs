@@ -60,7 +60,7 @@ fn admission() -> TestResult<ConformanceTrustAdmissionV1<'static>> {
     let pins = pins()?;
     Ok(ConformanceTrustAdmissionV1::from_chain_v1(
         &[POLICY],
-        SNAPSHOT,
+        &[SNAPSHOT],
         &[],
         &pins.operator_public_key,
         pins.anchor,
@@ -245,7 +245,7 @@ fn a_report_signed_with_the_fixture_keys_publishes_with_the_shipped_limitations(
         limitations: SHIPPED_LIMITATIONS,
         trust: ConformanceTrustBundleV1 {
             policy_chain: &[POLICY],
-            trust_policy_snapshot: SNAPSHOT,
+            trust_policy_snapshots: &[SNAPSHOT],
             revocation_nodes: &[],
             pins,
         },
