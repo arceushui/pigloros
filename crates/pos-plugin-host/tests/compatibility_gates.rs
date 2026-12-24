@@ -10,7 +10,7 @@ use pos_plugin_host::{ComponentHost, GuestExport, LoadError, LoadedComponent};
 use pos_runtime::community_plugin_host::{
     plugin_output_digest_v1, CommunityPluginHostErrorV1, ComponentTrapClassV1, EventDraftV1,
     HostInputs, InvocationOptionsV1, InvocationReportV1, OperationalLogRecord, PluginDescriptorV1,
-    PluginOutputV1, TrapReproductionV1,
+    PluginOutputV1,
 };
 
 macro_rules! fixture {
@@ -326,7 +326,6 @@ fn memory_limit_stops_growth_exactly_at_the_limit() {
 fn guest_traps_after_a_host_call_return_only_the_trap_class() {
     let trap = Error::ComponentTrap {
         class: ComponentTrapClassV1::Unreachable,
-        reproduction: TrapReproductionV1::Unverified,
     };
     for (name, guest) in guests() {
         let failure = run(guest, GuestExport::Reduce, b"trap", BUDGET).err();

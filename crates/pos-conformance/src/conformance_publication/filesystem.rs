@@ -10,7 +10,8 @@
 
 use super::{
     ConformancePublicationErrorV1, ConformancePublicationStorePortV1, CreateOutcomeV1,
-    PublishedObjectKindV1, StoreEntryV1, CONFORMANCE_PUBLICATION_STORE_MARKER_V1,
+    PublishedObjectKindV1, StoreEntryV1, StoreRecordKindV1,
+    CONFORMANCE_PUBLICATION_STORE_MARKER_V1,
 };
 use crate::atomic_tree_publication::{
     publish_tree_v1, AtomicPublicationErrorV1, AtomicTreeParentV1, TreeFileV1,
@@ -26,7 +27,7 @@ const MAX_HISTORY_POSITION: u16 = 4096;
 
 /// Every category directory of a store with the name its `CATEGORY` file holds, present from
 /// the start.
-const CATEGORIES: [(&str, &str); 22] = [
+const CATEGORIES: [(&str, &str); 24] = [
     ("objects/attestation", "attestation"),
     ("objects/subject", "subject"),
     ("objects/profile", "profile"),
@@ -43,6 +44,8 @@ const CATEGORIES: [(&str, &str); 22] = [
     ("records/cwd1", "cwd1"),
     ("records/crt1", "crt1"),
     ("records/cpr1", "cpr1"),
+    ("records/impact-segment", "impact-segment"),
+    ("records/conflict-segment", "conflict-segment"),
     ("reports", "reports"),
     ("history", "history"),
     ("removals/1", "1"),
@@ -111,7 +114,7 @@ impl FilesystemPublicationStoreV1 {
                 (format!("objects/{directory}"), hex_digest(&object.name))
             }
             StoreEntryV1::Record(kind, digest) => (
-                format!("records/{}", record_directory(*kind)),
+                format!("records/{}", store_record_directory(*kind)),
                 hex_digest(digest),
             ),
             StoreEntryV1::ReportIndex(digest) => ("reports".to_owned(), hex_digest(digest)),
@@ -309,6 +312,14 @@ impl ConformancePublicationStorePortV1 for FilesystemPublicationStoreV1 {
 /// The object directory and file name of a kind.
 const fn object_names(kind: PublishedObjectKindV1) -> (&'static str, &'static str) {
     kind.names()
+}
+
+const fn store_record_directory(kind: StoreRecordKindV1) -> &'static str {
+    match kind {
+        StoreRecordKindV1::History(kind) => record_directory(kind),
+        StoreRecordKindV1::ImpactSegment => "impact-segment",
+        StoreRecordKindV1::ConflictSegment => "conflict-segment",
+    }
 }
 
 const fn record_directory(kind: Kind) -> &'static str {

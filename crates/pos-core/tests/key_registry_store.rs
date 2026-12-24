@@ -774,6 +774,13 @@ fn every_role_code_and_purpose_is_closed() {
             false,
         ),
         (8, KeyRoleV1::ConformanceHistorySigning, true, false, true),
+        (
+            9,
+            KeyRoleV1::ConformanceTrapReproductionSigning,
+            true,
+            false,
+            true,
+        ),
     ];
     for (code, role, signing, encryption, conformance) in role_cases {
         assert_eq!(role.code(), code);
@@ -791,7 +798,7 @@ fn every_role_code_and_purpose_is_closed() {
         assert_eq!(role.require_role_bound_signing(), role_bound, "{role:?}");
     }
     assert_eq!(
-        KeyRoleV1::from_code(9),
+        KeyRoleV1::from_code(10),
         Err(pos_core::KeyRegistryErrorV1::InvalidRoleCode)
     );
 }
