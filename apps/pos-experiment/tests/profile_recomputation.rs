@@ -1510,7 +1510,7 @@ fn runtime_errors_17_to_32() -> Vec<(RuntimeError, RuntimeErrorKindV1)> {
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
-fn runtime_errors_33_to_47() -> Vec<(RuntimeError, RuntimeErrorKindV1)> {
+fn runtime_errors_33_to_48() -> Vec<(RuntimeError, RuntimeErrorKindV1)> {
     vec![
         (
             RuntimeError::ScheduledPassNotAdmitted(Box::new(pos_core::PipelineOutcomeV1::Rejected)),
@@ -1586,6 +1586,13 @@ fn runtime_errors_33_to_47() -> Vec<(RuntimeError, RuntimeErrorKindV1)> {
             },
             RuntimeErrorKindV1::ModeMismatch,
         ),
+        (
+            RuntimeError::ForkPassRefused {
+                driver: text(),
+                reason: "forward plan trimmed",
+            },
+            RuntimeErrorKindV1::ForkPassRefused,
+        ),
     ]
 }
 
@@ -1594,13 +1601,13 @@ fn runtime_error_kinds_are_closed_and_stable() {
     let cases: Vec<_> = [
         runtime_errors_1_to_16(),
         runtime_errors_17_to_32(),
-        runtime_errors_33_to_47(),
+        runtime_errors_33_to_48(),
     ]
     .into_iter()
     .flatten()
     .collect();
     // One case per `RuntimeError` variant, so a missing entry fails here.
-    assert_eq!(cases.len(), 47);
+    assert_eq!(cases.len(), 48);
     // Values are stable and follow `RuntimeError` declaration order from 1.
     for ((error, kind), value) in cases.into_iter().zip(1_u16..) {
         assert_eq!(RuntimeErrorKindV1::from(&error), kind);
@@ -1614,6 +1621,13 @@ fn runtime_error_kinds_are_closed_and_stable() {
             got: text(),
         }) as u16,
         47
+    );
+    assert_eq!(
+        RuntimeErrorKindV1::from(&RuntimeError::ForkPassRefused {
+            driver: text(),
+            reason: "forward plan trimmed",
+        }) as u16,
+        48
     );
 }
 

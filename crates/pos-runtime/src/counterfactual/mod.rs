@@ -20,3 +20,5 @@ pub mod registry_stager;
 pub mod request_plan;
 #[cfg(target_os = "linux")]
 pub mod suffix;
+#[cfg(target_os = "linux")]
+mod window;
