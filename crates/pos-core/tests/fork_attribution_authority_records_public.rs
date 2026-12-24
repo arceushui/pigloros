@@ -17,9 +17,7 @@ use pos_core::{
 };
 use ulid::Ulid;
 
-pub mod common;
-
-use common::{
+use crate::common::{
     attribution_identity, encode, envelope_at, evidence, evidence_from, hash, issuer, items,
     timeline_id, unhex, widened, Fallible, TestResult,
 };

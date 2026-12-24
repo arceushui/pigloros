@@ -1,8 +1,5 @@
 //! Independent COH1/COE1 wire fixtures; parsing is not authenticated admission.
 
-#[path = "support/community_nonce_properties.rs"]
-pub mod nonce_properties;
-
 use ciborium::value::Value;
 use pos_core::community_lifecycle::{
     CommunityArtifactHeaderInputV1 as Input, CommunityArtifactHeaderV1 as Header,
@@ -360,7 +357,7 @@ fn envelope_wire(header: &[u8], nonce: &[u8], ciphertext: &[u8]) -> Fallible<Vec
 
 #[test]
 fn envelope_has_exact_five_fields_and_borrows_its_cipher_range() -> TestResult {
-    nonce_properties::check(any::<[u8; 12]>(), |nonce| {
+    crate::nonce_properties::check(any::<[u8; 12]>(), |nonce| {
         assert_eq!(MAX_PLAINTEXT, 3_145_728);
         let header_bytes = encode(&Value::Array(header_fields(execution_input()?, 0, 0)?))?;
         for length in [16, 17, 3_145_744] {
@@ -391,7 +388,7 @@ fn envelope_has_exact_five_fields_and_borrows_its_cipher_range() -> TestResult {
 
 #[test]
 fn envelope_refuses_missing_tags_bad_nonces_and_oversized_nested_records() -> TestResult {
-    nonce_properties::check(
+    crate::nonce_properties::check(
         (any::<[u8; 12]>(), any::<[u8; 13]>()),
         |(nonce, invalid_nonce)| {
             let header_bytes = encode(&Value::Array(header_fields(execution_input()?, 0, 0)?))?;
@@ -428,7 +425,7 @@ fn the_nonce_free_length_is_the_encoded_length_at_every_head_width() -> TestResu
     // The COE1 size the pass planner quotes is the real encoding's, at the
     // 16-byte minimum, at each ciphertext length-head boundary and at the
     // cap; the lengths the constructor refuses are refused.
-    nonce_properties::check(any::<[u8; 12]>(), |nonce| {
+    crate::nonce_properties::check(any::<[u8; 12]>(), |nonce| {
         let header = Header::new(execution_input()?)?;
         for length in [16, 23, 24, 255, 256, 65_535, 65_536, MAX_PLAINTEXT + 16] {
             let ciphertext = vec![0x42; length];

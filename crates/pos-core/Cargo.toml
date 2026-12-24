@@ -5,6 +5,7 @@ version.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+autotests = false
 
 [features]
 # Enables explicitly named containment fixtures for downstream test targets,
@@ -50,32 +51,10 @@ proptest = { workspace = true }
 sha2 = { workspace = true }
 
 [[test]]
-name = "authority_public"
-required-features = ["authority-trust-root"]
+name = "suite"
 
 [[test]]
-name = "community_authority_catalogue_public"
-required-features = ["authority-trust-root"]
-
-[[test]]
-name = "fork_ancestry_public"
-required-features = ["test-support"]
-
-[[test]]
-name = "knowledge_public"
-required-features = ["authority-trust-root"]
-
-[[test]]
-name = "local_cut_world_closure_public"
-required-features = ["test-support"]
-
-[[test]]
-name = "trusted_clock_public"
-required-features = ["authority-trust-root"]
-
-[[test]]
-name = "world_key_evidence_public"
-required-features = ["test-support"]
+name = "key_registry_guarded_read_public"
 
 [lints]
 workspace = true
