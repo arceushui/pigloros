@@ -82,7 +82,7 @@ pub struct CommunityPassInstallationV1 {
 /// minimum passes, with every reserve held.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CommunityPassLifetimeV1 {
-    /// Erasure targets: `2 + 10n + 8n + 6 + 64 (18n + 6) + 2(n + 1)`.
+    /// Erasure targets: `2 + 10n + 10n + 6 + 64 (18n + 6) + 2(n + 1)`.
     pub targets: u64,
     /// CGR1 registrations: `5n + 2 + 64 x 7n`.
     pub registrations: u64,

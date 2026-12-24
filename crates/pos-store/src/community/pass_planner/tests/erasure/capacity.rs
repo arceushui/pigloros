@@ -357,11 +357,11 @@ fn a_lockstep_fork_shares_the_budget_with_its_parent() -> TestResult {
 
 #[test]
 fn a_first_pass_observes_at_most_the_r13_3_event_history() -> TestResult {
-    // I144: with no Fork and no earlier pass, 1,941 Events fit at n = 1 and
-    // 1,903 at n = 3. One Event more is refused at 5g: its State and F_p
+    // With no Fork and no earlier pass, 1,940 Events fit at n = 1 and
+    // 1,900 at n = 3. One Event more is refused at 5g: its State and F_p
     // still fit, so R13.1(3) gives 19 until the State itself overflows,
-    // which gives 14 (at 1,945 and 1,911 Events).
-    for (members, fitting, state) in [(1, 1941, 1944), (3, 1903, 1910)] {
+    // which gives 14 (at 1,944 and 1,908 Events).
+    for (members, fitting, state) in [(1, 1940, 1943), (3, 1900, 1907)] {
         let world = World::new(members, false)?;
         let observe = |events| -> Fallible<Option<Error>> {
             Ok(world
@@ -380,11 +380,11 @@ fn a_first_pass_observes_at_most_the_r13_3_event_history() -> TestResult {
 fn rows_of_any_class_refuse_a_community_row_while_targets_fit() -> TestResult {
     // I130's second bound: consented rows cost no target but fill T's view
     // list; at 4,096 rows with the pass's rows, F_p rows and the context's
-    // F_q rows (4n, revision 14 RN.3) it still fits, one more gives 14.
+    // F_q rows (5n) it still fits, one more gives 14.
     let mut world = World::new(1, false)?;
     let quoted = world.plan(timeline(), None)??;
     let [state, _] = quoted.demand().erasure_rows();
-    let held = state + quoted.demand().failure_reserve() / 2 + 4;
+    let held = state + quoted.demand().failure_reserve() / 2 + 5;
     let consented = (0..ROWS - 5 - held)
         .map(|seed| {
             erasure_row(
@@ -424,21 +424,21 @@ fn rows_of_any_class_refuse_a_community_row_while_targets_fit() -> TestResult {
 
 #[test]
 fn the_quarantine_reserve_follows_every_context_in_the_scope() -> TestResult {
-    // R13.1(5): F_q(A) is 8n per initialized context on a Timeline of
+    // F_q(A) is 10n per initialized context on a Timeline of
     // affected(A), less two targets per active (member, reason) pair; a
     // reset re-arms its pairs, and a context outside the scope is not A's.
     let mut world = World::new(3, true)?;
     let reserve = |world: &World| -> Fallible<u64> {
         Ok(world.domain.erasure_budget(timeline())?.actors[0].quarantine_reserve)
     };
-    assert_eq!(reserve(&world)?, 48);
+    assert_eq!(reserve(&world)?, 60);
     world.domain.count_erasure_context(other_timeline(), 3);
-    assert_eq!(reserve(&world)?, 48);
+    assert_eq!(reserve(&world)?, 60);
     world.domain.count_quarantine_pairs(child(), 0, 2);
-    assert_eq!(reserve(&world)?, 44);
+    assert_eq!(reserve(&world)?, 56);
     world.domain.count_quarantine_pairs(child(), 2, 1);
-    assert_eq!(reserve(&world)?, 46);
-    world.domain.count_quarantine_pairs(timeline(), 0, 13);
-    assert_eq!(reserve(&world)?, 22);
+    assert_eq!(reserve(&world)?, 58);
+    world.domain.count_quarantine_pairs(timeline(), 0, 16);
+    assert_eq!(reserve(&world)?, 28);
     Ok(())
 }

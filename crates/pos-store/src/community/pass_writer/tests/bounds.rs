@@ -5,7 +5,7 @@
 //! The writer-level operations bind no rows (the pipeline does), so the
 //! domain is seeded with committed rows and a quarantine context, and a
 //! shadow model written from the spec literals (the `4,096 - 128` targets
-//! line, 4,096 rows, two targets per row, `F_p` of 4 targets, `F_q` of `8n`)
+//! line, 4,096 rows, two targets per row, `F_p` of 4 targets, `F_q` of `10n`)
 //! predicts every refusal and the pending ledger. The bounds are the spec's
 //! literals, not the domain's constants; the committed values are checked
 //! against literals too, and the domain's own budget is asserted within the
@@ -36,9 +36,9 @@ const LINE: u64 = 3_968;
 const ROW_BOUND: u64 = 4_096;
 /// The roster members of the context seeded on T.
 const MEMBERS: u64 = 3;
-/// `F_q` in targets (`8n`) and in rows (`4n`).
-const RESERVE_TARGETS: u64 = 8 * MEMBERS;
-const RESERVE_ROWS: u64 = 4 * MEMBERS;
+/// `F_q` in targets (`10n`) and in rows (`5n`).
+const RESERVE_TARGETS: u64 = 10 * MEMBERS;
+const RESERVE_ROWS: u64 = 5 * MEMBERS;
 /// The rows committed to T: community rows (two targets each) and consented
 /// rows (no targets).
 const COMMUNITY_ROWS: u64 = 1_000;

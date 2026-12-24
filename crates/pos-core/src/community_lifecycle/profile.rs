@@ -57,20 +57,21 @@ pub const COMMUNITY_ERASURE_TARGET_LINE_V1: u64 =
 /// Timeline's ARD1 list read in `freeze.rs` refuses above.
 pub const COMMUNITY_ERASURE_ROW_LIMIT_V1: u64 = crate::ERASURE_MAX_OBLIGATIONS_PER_CATEGORY as u64;
 
-/// `F_q` per roster member: four quarantine reasons, one CFO1 row each, at
-/// two targets per row (R13.1(5)).
-pub const COMMUNITY_QUARANTINE_RESERVE_PER_MEMBER_V1: u64 = 8;
+/// `F_q` per roster member, at two targets per row: four quarantine reasons
+/// with one CFO1 row each, and one live retained trap input, whose envelope
+/// and key are one row.
+pub const COMMUNITY_QUARANTINE_RESERVE_PER_MEMBER_V1: u64 = 10;
 
 // R13.3 minimum-lifetime floor: the minimum required pass, repeated 64
 // times from the initialization base with every member due and no new
 // Event, fits at the roster maximum the 4,096-registration and 8,192-edge
 // closure bounds (5n + 2 + 7n x 64 and 6n + 1 + 11n x 64) and the erasure
-// budget with its reserves: 2 + 10n + 6 + 8n + 64 x (18n + 6) + 2(n + 1),
-// that is 394 + 1,172n, at most 4,096 - 128. The sums depend on n alone, so
+// budget with its reserves: 2 + 10n + 6 + 10n + 64 x (18n + 6) + 2(n + 1),
+// that is 394 + 1,174n, at most 4,096 - 128. The sums depend on n alone, so
 // no installable CDP1 can fail them.
 const _: () = assert!(5 * LIMITS[0] + 2 + 7 * LIMITS[0] * 64 <= GRAPH[1]);
 const _: () = assert!(6 * LIMITS[0] + 1 + 11 * LIMITS[0] * 64 <= GRAPH[2]);
-const _: () = assert!(394 + 1172 * LIMITS[0] <= COMMUNITY_ERASURE_TARGET_LINE_V1);
+const _: () = assert!(394 + 1174 * LIMITS[0] <= COMMUNITY_ERASURE_TARGET_LINE_V1);
 // R11.1(5): no V1 key reaches the per-key encryption maximum. The pass
 // ExecutionState cohort holds at most n x (7 + 2 x 16) + 2 records plus the
 // Measurement CPN1s, and a CES1 cohort at most 4,096 records, two credits
