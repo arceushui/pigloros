@@ -7,7 +7,10 @@ use pos_core::community_lifecycle::{
     CommunityArtifactPurposeV1, CommunityEncryptedEnvelopeV1, CommunityLifecycleErrorV1 as Error,
     CommunityPreparedInvocationV1, RetainedTrapInputV1, RetainedTrapPlaintextV1,
 };
-use pos_core::{ArtifactDataClassV1, EventStore, Hash, TimelineId};
+use pos_core::{
+    deletion_receipt, ArtifactDataClassV1, EventStore, Hash, KeyDestructionRequestV1,
+    KeyRegistrationV1, KeyRegistryStateV1, TimelineId,
+};
 use ulid::Ulid;
 
 use super::*;
@@ -310,15 +313,23 @@ fn trapped(scene: &Scene, index: usize) -> Fallible<TrappedMemberV1> {
     })
 }
 
-/// Stage `member` under each of `identities` in turn and return the causes.
-fn staged_causes(scene: &Scene, attempts: &[(usize, [u8; 16])]) -> Fallible<Vec<Cause>> {
+/// The key registry of the scene's store, empty before its first key.
+fn registry(scene: &Scene) -> Fallible<KeyRegistryStateV1> {
+    Ok(EventStore::load_key_registry(&scene.case.domain().store)?.unwrap_or_default())
+}
+
+/// Stage each member of `attempts` under its identity, over `registry`.
+fn stage(
+    scene: &Scene,
+    registry: KeyRegistryStateV1,
+    attempts: &[(usize, [u8; 16])],
+) -> Fallible<StagedTrapInputsV1> {
     let rows = profile_rows(&scene.case.roster, scene.case.extra_plugin.as_ref())?;
     let invocations = [prepared(MEMBER_ZERO)?, prepared(MEMBER_ONE)?];
     let [zero, one] = &invocations;
     let held = [zero, one];
     let pass = trap_pass(scene, &rows, &held)?;
-    let registry = EventStore::load_key_registry(&scene.case.domain().store)?;
-    let mut staged = StagedTrapInputsV1::over(registry.unwrap_or_default());
+    let mut staged = StagedTrapInputsV1::over(registry);
     for (index, identity) in attempts {
         scene.case.domain().stage_trap_input(
             pass,
@@ -327,11 +338,20 @@ fn staged_causes(scene: &Scene, attempts: &[(usize, [u8; 16])]) -> Fallible<Vec<
             &mut staged,
         )?;
     }
-    Ok(staged
+    Ok(staged)
+}
+
+fn causes_of(staged: &StagedTrapInputsV1) -> Vec<Cause> {
+    staged
         .not_retained
         .iter()
         .map(|refused| refused.cause)
-        .collect())
+        .collect()
+}
+
+/// The causes of staging `attempts` over the scene's key registry.
+fn staged_causes(scene: &Scene, attempts: &[(usize, [u8; 16])]) -> Fallible<Vec<Cause>> {
+    stage(scene, registry(scene)?, attempts).map(|staged| causes_of(&staged))
 }
 
 /// A retention identity that already names a key, registered or held, is
@@ -405,5 +425,132 @@ fn a_trap_without_its_invocation_refuses_the_abort() -> TestResult {
     );
     assert!(scene.unresolved());
     assert!(inputs(&scene).is_empty());
+    Ok(())
+}
+
+/// The inputs alone refuse their retention identity, with the key neither
+/// held nor registered.
+#[test]
+fn a_live_input_alone_refuses_its_retention_identity() -> TestResult {
+    let mut scene = Scene::new(true)?;
+    scene.trap_abort(MEMBER_ZERO, 0x71)??;
+    let held = inputs(&scene)
+        .first()
+        .ok_or("one input")?
+        .as_input()
+        .retention_id;
+    scene.case.domain_mut().keys.remove(&held).ok_or("no key")?;
+    let staged = stage(&scene, KeyRegistryStateV1::default(), &[(1, held)])?;
+    assert_eq!(causes_of(&staged), [Cause::RetentionIdCollision]);
+    Ok(())
+}
+
+/// The identity of a destroyed key is never used again.
+#[test]
+fn a_destroyed_key_identity_is_never_reused() -> TestResult {
+    let scene = Scene::new(true)?;
+    let retention_id = [0x5e; 16];
+    let identity = CommunityArtifactHeaderV1::new(CommunityArtifactHeaderInputV1 {
+        timeline: target(),
+        generation: GENERATION,
+        purpose: CommunityArtifactPurposeV1::ExecutionState,
+        operation: CommunityArtifactOperationV1::Control(retention_id),
+        record_kind: CommunityArtifactKindV1::RetainedTrapInput,
+        scope_cover_digest: Hash::from_bytes([0x11; 32]),
+        evidence_not_after_micros: scene.horizon,
+    })?
+    .key_identity();
+    let material = Hash::from_bytes([0x44; 32]);
+    let mut registry = KeyRegistryStateV1::default();
+    registry.register_key(KeyRegistrationV1::new(identity, material, None))?;
+    let request = KeyDestructionRequestV1::new(identity, material, Hash::from_bytes([0x45; 32]));
+    registry.begin_key_destruction(request)?;
+    registry.complete_key_destruction(request, deletion_receipt(&request))?;
+    let staged = stage(&scene, registry, &[(0, retention_id)])?;
+    assert_eq!(causes_of(&staged), [Cause::RetentionIdCollision]);
+    Ok(())
+}
+
+/// A taken retention identity commits the Abort, which records it.
+#[test]
+fn an_abort_records_a_taken_retention_identity() -> TestResult {
+    let mut scene = Scene::new(true)?;
+    let mut staged = prepare_abort(&mut scene, &[trap(MEMBER_ZERO, 0x71)])?;
+    staged.trap_inputs = stage(&scene, registry(&scene)?, &[(0, COHORT_ID)])?;
+    scene
+        .case
+        .domain_mut()
+        .commit_failure_abort(&SEAL, *staged)?;
+    assert_eq!(scene.pass_status(), Some(CommunityPassStatusV1::Aborted));
+    assert_eq!(causes(&scene), [Cause::RetentionIdCollision]);
+    assert!(inputs(&scene).is_empty());
+    Ok(())
+}
+
+/// A member that already holds a live input commits the Abort, which records
+/// that it retained nothing more.
+#[test]
+fn an_abort_records_a_member_that_already_holds_an_input() -> TestResult {
+    let mut scene = Scene::new(true)?;
+    let earlier = stage(&scene, registry(&scene)?, &[(0, [0x5d; 16])])?;
+    let domain = scene.case.domain_mut();
+    domain.register_trap_keys(&earlier)?;
+    domain.publish_trap_inputs((target(), [0x99; 16]), earlier);
+    scene.trap_abort(MEMBER_ZERO, 0x71)??;
+    assert_eq!(causes(&scene), [Cause::MemberRetentionHeld]);
+    assert_eq!(inputs(&scene).len(), 1);
+    assert_eq!(reserve_of(&scene)?, (1, 18));
+    Ok(())
+}
+
+/// An input the byte bound refuses registers no key, holds none and spends
+/// no reserve.
+#[test]
+fn a_refused_input_leaves_the_registry_vault_and_reserve_untouched() -> TestResult {
+    let mut scene = Scene::new(true)?;
+    scene
+        .case
+        .domain_mut()
+        .set_trap_input_byte_bound(target(), 0)?;
+    let keys = scene.case.domain().keys.len();
+    scene.trap_abort(MEMBER_ZERO, 0x71)??;
+    assert_eq!(causes(&scene), [Cause::ByteBound]);
+    assert!(EventStore::load_key_registry(&scene.case.domain().store)?.is_none());
+    assert_eq!(scene.case.domain().keys.len(), keys);
+    assert_eq!(reserve_of(&scene)?, (0, 20));
+    Ok(())
+}
+
+/// A retry returns the original receipt and retains nothing more.
+#[test]
+fn a_retried_trap_abort_retains_once() -> TestResult {
+    let mut scene = Scene::new(true)?;
+    scene.trap_abort(MEMBER_ZERO, 0x71)??;
+    let retained = inputs(&scene);
+    scene.trap_abort(MEMBER_ZERO, 0x71)??;
+    assert!(inputs(&scene) == retained);
+    assert!(causes(&scene).is_empty());
+    assert_eq!(reserve_of(&scene)?, (1, 18));
+    Ok(())
+}
+
+/// The key registry is read only for a trapped member: one that fails
+/// validation refuses a trap and lets any other failure Abort commit.
+#[test]
+fn an_abort_without_a_trap_reads_no_key_registry() -> TestResult {
+    let mut scene = Scene::new(true)?;
+    scene
+        .case
+        .domain_mut()
+        .store
+        .corrupt_key_registry_for_test();
+    assert_eq!(
+        scene.trap_abort(MEMBER_ZERO, 0x71)?.err(),
+        Some(Error::StorageUnavailable)
+    );
+    assert!(scene.unresolved());
+    let failures = [invalid_output(MEMBER_ZERO)];
+    scene.abort(input(Reason::ValidatedInvocationFailure, &failures))??;
+    assert_eq!(scene.pass_status(), Some(CommunityPassStatusV1::Aborted));
     Ok(())
 }

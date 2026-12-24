@@ -19,7 +19,9 @@
 //!    maps to a quarantine reason, the CAB1, CAV1 and CAU1, and one COA1
 //!    and CMI1 per COW1, all sealed under the pass metadata key, which the
 //!    Abort then closes with the cohort key;
-//! 7. the writer's bound check, then one commit.
+//! 7. the retained input of each trapped member, encrypted under a key of its
+//!    own ([`super::super::trap_retention`]);
+//! 8. the writer's bound check, then one commit.
 
 mod records;
 
@@ -170,7 +172,10 @@ impl MemoryCommunityDomainV1 {
     /// with other bound content and a control identity already used;
     /// `EvidenceExpired` for a retry at or after `H_r` and a decision bound
     /// after the metadata horizon; `StaleGeneration` and `StaleFrontier` for
-    /// a moved generation or head; and the codec refusals.
+    /// a moved generation or head; `InvalidBinding` for a trapped member
+    /// whose invocation the call does not hold; `StorageUnavailable` when,
+    /// with a trapped member, the key registry cannot be read or saved or no
+    /// random bytes can be drawn; and the codec refusals.
     pub fn abort_pass_failure(
         &mut self,
         seal: &'static AuthorityTrustRootSealV1,
@@ -818,16 +823,18 @@ impl MemoryCommunityDomainV1 {
 
     /// The atomic failure Abort commit (R15.1(8)): the inventory generation
     /// and the CSI1 are compared, the pending entry is found for the rows
-    /// the Abort registers, the records are sealed and the ARD1s published,
-    /// and only then does the entry go, the pass become Aborted, both keys
-    /// close, and the quarantine and retry indexes and the inventory
-    /// generation advance, once.
+    /// the Abort registers, the records are sealed, the ARD1s are checked,
+    /// the trap keys' registrations saved and the ARD1s published, and only
+    /// then does the entry go, the pass become Aborted, both keys close, and
+    /// the quarantine and retry indexes and the inventory generation advance,
+    /// once.
     ///
     /// # Errors
     /// Returns `EvidenceUnavailable` when either compared value moved or
     /// the pass metadata key is missing, `InvalidBinding` when the pass holds
     /// no pending entry for the rows, `Conflict` for an ARD1 already
-    /// catalogued and `CapacityExhausted` when the key cannot seal.
+    /// catalogued, `CapacityExhausted` when the key cannot seal and
+    /// `StorageUnavailable` when the key registry cannot be saved.
     fn commit_failure_abort(
         &mut self,
         seal: &'static AuthorityTrustRootSealV1,
@@ -840,8 +847,7 @@ impl MemoryCommunityDomainV1 {
             &staged.scope,
             &staged.plaintexts,
         )?;
-        self.register_trap_keys(&staged.trap_inputs)
-            .and_then(|()| self.store.commit_community_artifact_batch(&staged.batch))?;
+        self.publish_abort_batch(&staged.batch, &staged.trap_inputs)?;
         self.apply_abort(seal, &token).map(|()| {
             self.publish_trap_inputs(staged.key, std::mem::take(&mut staged.trap_inputs));
             self.close_pass_metadata_key(staged.committed.metadata_key);
@@ -858,6 +864,22 @@ impl MemoryCommunityDomainV1 {
             );
             self.pass_aborts.insert(staged.key, staged.committed);
             receipt
+        })
+    }
+
+    /// Publish the ARD1s of `batch`, saving the trap keys' registrations
+    /// between its checks and its insertion, so that a refused batch
+    /// registers no key.
+    fn publish_abort_batch(
+        &mut self,
+        batch: &CommunityArtifactBatchV1,
+        trap_inputs: &StagedTrapInputsV1,
+    ) -> Result<(), Error> {
+        self.store.community_batch_rows(batch).and_then(|rows| {
+            self.register_trap_keys(trap_inputs).map(|()| {
+                self.store
+                    .publish_community_rows(batch.coordinates().0, rows);
+            })
         })
     }
 

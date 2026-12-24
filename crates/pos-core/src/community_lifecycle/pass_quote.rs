@@ -325,7 +325,8 @@ pub const fn community_trace_keys_v1(trace_horizon_is_generation: bool) -> u64 {
 
 /// Whether `trace_keys` fit the store key maximum beside the live keys.
 ///
-/// `own_keys` are the pass's State, observation and recording keys.
+/// `own_keys` are the pass's State, observation, trap input and recording
+/// keys.
 #[must_use]
 pub const fn community_trace_keys_fit_v1(live_keys: u64, own_keys: u64, trace_keys: u64) -> bool {
     live_keys
@@ -365,7 +366,11 @@ impl CommunityPassDemandV1 {
             fixed.recording_graph(sizes, quote.members.len()),
             state.maximum_depth.saturating_add(1),
         );
-        let own_keys = PASS_STATE_KEYS.saturating_add(domain.observation_keys);
+        // A failed pass retains the input of each trapped member under a key
+        // of its own, so every due member counts one.
+        let own_keys = PASS_STATE_KEYS
+            .saturating_add(domain.observation_keys)
+            .saturating_add(count);
         let state_keys = domain.live_keys.saturating_add(own_keys);
         let state_objects = quote
             .members

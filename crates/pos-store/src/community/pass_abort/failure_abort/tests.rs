@@ -18,7 +18,7 @@ use pos_core::community_lifecycle::{
     CommunitySharedCountsV1, CommunityTypedInputRefsV1, ComponentTrapClassV1, TimelinePositionV1,
     TrustDenialBasisV1,
 };
-use pos_core::{ArtifactRegistrationPersistencePortV1, AuthorityTrustRootSealV1, Hash};
+use pos_core::{ArtifactRegistrationPersistencePortV1, AuthorityTrustRootSealV1, EventStore, Hash};
 
 use super::super::operator::tests::{
     pass_key, profile_rows, Case, ENTRY, OPERATION, PASS_HORIZON, PASS_KEY_ID,
@@ -1164,28 +1164,34 @@ fn a_pass_the_installed_profile_cannot_describe_refuses_the_abort() -> TestResul
     Ok(())
 }
 
+/// The staged first Abort of `failures`, before the writer.
+fn prepare_abort(
+    scene: &mut Scene,
+    failures: &[Observed<'static>],
+) -> Fallible<Box<StagedFailureAbortV1>> {
+    let prepared = with_call(
+        &mut scene.case,
+        input(Reason::ValidatedInvocationFailure, failures),
+        &scene.bytes,
+        |domain, context, authority, metadata, call| {
+            domain.prepare_failure_abort(&SEAL, context, authority, metadata, call)
+        },
+    )??;
+    match prepared {
+        PreparedFailureV1::Staged(staged, ..) => Ok(staged),
+        PreparedFailureV1::Original(_) => Err("expected a first Abort".into()),
+    }
+}
+
 /// The staged commit compares its premises again: a moved inventory
 /// generation (12), a metadata key that can no longer seal and an ARD1
-/// already catalogued each refuse it with the pass unresolved.
+/// already catalogued each refuse it with the pass unresolved. A refused
+/// batch registers no trap key.
 #[test]
 fn a_staged_commit_that_cannot_proceed_changes_nothing() -> TestResult {
     let failures = [trap(MEMBER_ZERO, 0x71)];
-    let staged = |scene: &mut Scene| -> Fallible<Box<StagedFailureAbortV1>> {
-        let prepared = with_call(
-            &mut scene.case,
-            input(Reason::ValidatedInvocationFailure, &failures),
-            &scene.bytes,
-            |domain, context, authority, metadata, call| {
-                domain.prepare_failure_abort(&SEAL, context, authority, metadata, call)
-            },
-        )??;
-        match prepared {
-            PreparedFailureV1::Staged(staged, ..) => Ok(staged),
-            PreparedFailureV1::Original(_) => Err("expected a first Abort".into()),
-        }
-    };
     let mut moved = Scene::new(true)?;
-    let first = staged(&mut moved)?;
+    let first = prepare_abort(&mut moved, &failures)?;
     moved.case.domain_mut().inventory_generation += 1;
     assert_eq!(
         moved
@@ -1197,7 +1203,7 @@ fn a_staged_commit_that_cannot_proceed_changes_nothing() -> TestResult {
     );
     assert!(moved.unresolved());
     let mut closed = Scene::new(true)?;
-    let second = staged(&mut closed)?;
+    let second = prepare_abort(&mut closed, &failures)?;
     closed
         .case
         .domain_mut()
@@ -1212,7 +1218,7 @@ fn a_staged_commit_that_cannot_proceed_changes_nothing() -> TestResult {
         .is_err());
     assert!(closed.unresolved());
     let mut taken = Scene::new(true)?;
-    let third = staged(&mut taken)?;
+    let third = prepare_abort(&mut taken, &failures)?;
     taken
         .case
         .domain_mut()
@@ -1227,6 +1233,7 @@ fn a_staged_commit_that_cannot_proceed_changes_nothing() -> TestResult {
         Some(Error::Conflict)
     );
     assert!(taken.unresolved());
+    assert!(EventStore::load_key_registry(&taken.case.domain().store)?.is_none());
     Ok(())
 }
 

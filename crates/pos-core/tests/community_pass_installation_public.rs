@@ -95,9 +95,9 @@ fn the_minimum_required_pass_of_every_admissible_roster_fits() -> TestResult {
         assert_eq!(replay.registrations, graph.registrations + 1 + 2 * members);
         assert_eq!(replay.edges, graph.edges + 4 * members);
         assert_eq!((replay.keys, replay.maximum_depth), (6, 7));
-        // The 2 initialization keys, the 2 observation keys and the pass's
-        // 5, then the recording key.
-        assert_eq!(installed.demand.keys(), [9, 10]);
+        // The 2 initialization keys, the 2 observation keys, the pass's 5 and
+        // one trap input key per member, then the recording key.
+        assert_eq!(installed.demand.keys(), [9 + members, 10 + members]);
         assert_eq!(
             installed.demand.objects(),
             [7 * members + 2, 9 * members + 3]

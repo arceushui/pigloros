@@ -29,6 +29,21 @@ impl MemoryStore {
         &mut self,
         batch: &CommunityArtifactBatchV1,
     ) -> Result<(), Error> {
+        self.community_batch_rows(batch)
+            .map(|rows| self.publish_community_rows(batch.coordinates().0, rows))
+    }
+
+    /// The catalogue rows of `batch`, none of them catalogued yet. Nothing is
+    /// published.
+    ///
+    /// # Errors
+    /// Returns `Conflict` when any registration address or artifact identity
+    /// is already catalogued, and `InvalidBinding` for a row the catalogue
+    /// codec refuses.
+    pub(crate) fn community_batch_rows(
+        &self,
+        batch: &CommunityArtifactBatchV1,
+    ) -> Result<Vec<ArtifactRegistrationCatalogRowV1>, Error> {
         let (timeline, generation) = batch.coordinates();
         community_catalogue_owner_v1(timeline, generation)
             .and_then(|owner| {
@@ -61,10 +76,10 @@ impl MemoryStore {
                         ))
                 });
                 if taken {
-                    return Err(Error::Conflict);
+                    Err(Error::Conflict)
+                } else {
+                    Ok(rows)
                 }
-                self.publish_community_rows(timeline, rows);
-                Ok(())
             })
     }
 
@@ -96,6 +111,11 @@ impl MemoryStore {
 
 #[cfg(test)]
 impl MemoryStore {
+    /// Hold a key registry that fails validation, so that a load refuses.
+    pub(crate) fn corrupt_key_registry_for_test(&mut self) {
+        self.key_registry = Some(super::coverage_entrypoints::invalid_registry());
+    }
+
     /// The exact bytes catalogued under `timeline` for the artifact `digest`,
     /// so a test can open a published envelope.
     pub(crate) fn community_artifact_for_test(

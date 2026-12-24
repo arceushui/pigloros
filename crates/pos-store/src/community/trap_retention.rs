@@ -183,12 +183,16 @@ impl MemoryCommunityDomainV1 {
     }
 
     /// Stage the input of every member of `trapped`, each under a fresh
-    /// retention identity.
+    /// retention identity. With no trapped member, the key registry is not
+    /// read.
     pub(super) fn stage_trap_inputs(
         &self,
         pass: TrapPassV1<'_>,
         trapped: &[TrappedMemberV1],
     ) -> Result<StagedTrapInputsV1, Error> {
+        if trapped.is_empty() {
+            return Ok(StagedTrapInputsV1::default());
+        }
         EventStore::load_key_registry(&self.store)
             .ok()
             .ok_or(Error::StorageUnavailable)
@@ -210,7 +214,9 @@ impl MemoryCommunityDomainV1 {
     ///
     /// # Errors
     /// Returns `InvalidBinding` when the call holds no invocation for the
-    /// member, and the codec refusals.
+    /// member, `EvidenceUnavailable` when the failure cohort key is not held,
+    /// `StorageUnavailable` when no random bytes can be drawn or the key
+    /// registry refuses the registration, and the codec refusals.
     pub(super) fn stage_trap_input(
         &self,
         pass: TrapPassV1<'_>,
