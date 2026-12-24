@@ -27,7 +27,12 @@ required-features = ["test-support"]
 [features]
 # The adapter is a test fixture: its fixture owner seeds consent grants through the store's
 # test-support seeding, so the whole adapter exists only in builds that enable this feature.
-test-support = ["pos-core/test-support", "pos-store/test-support"]
+test-support = [
+  "pos-core/test-support",
+  "pos-store/test-support",
+  # The fixture owner builds its own credential directory in process.
+  "pos-local-erasure-loader/hand-built-credentials",
+]
 
 [dependencies]
 axum = { workspace = true }
