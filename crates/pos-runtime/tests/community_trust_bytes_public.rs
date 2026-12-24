@@ -22,10 +22,7 @@ use pos_runtime::community_plugin_host::{
 };
 use pos_store::plugin_trust_registry::TrustedUtcSecondV1;
 
-#[path = "common/host_errors.rs"]
-pub mod host_errors;
-
-use host_errors::{Error, UNTRUSTED};
+use crate::host_errors::{Error, UNTRUSTED};
 
 type Gate = Result<(GatedCommunityReleaseV1, CommunityPassAuthorizationV1), Error>;
 type TestResult = BoxResult<()>;
