@@ -32,8 +32,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use support::publication_fixture::{
     anchor_at, checkpoint_at, checkpoint_path, chs1, forge_checkpoint, hex, history_signer,
-    manifest_key, pins, policy_bytes, signer_key_id, sweep, tree_snapshot, with_signer, Inputs,
-    Sandbox, HISTORY_SEED, STORE_ID, STORE_NONCE, TRUSTED_UTC_SECOND,
+    manifest_key, pins, policy_bytes, signer_key_id, sweep, sweep_kinds, tree_snapshot,
+    with_signer, Inputs, Sandbox, HISTORY_SEED, STORE_ID, STORE_NONCE, TRUSTED_UTC_SECOND,
 };
 use support::revocations::{recorded_nodes, revoke};
 use support::TestResult;
@@ -840,7 +840,7 @@ fn every_port_failure_while_reading_from_an_old_pin_is_refused() -> TestResult {
 fn every_port_failure_while_publishing_a_second_report_is_refused() -> TestResult {
     let inputs = Inputs::new()?;
     let second = Inputs::build(&inputs.limitations, 7, |report| report.report_id = [2; 16])?;
-    sweep(
+    sweep_kinds(
         |sandbox, publisher| {
             inputs.publish(publisher, sandbox.anchor()?)?;
             Ok(())

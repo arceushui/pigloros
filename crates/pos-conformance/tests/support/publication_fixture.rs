@@ -31,9 +31,10 @@ use pos_crypto::key_roles::SigningKeyMaterial;
 use pos_crypto::signing::public_key_from_verifying_key;
 use sha2::{Digest as _, Sha256};
 use std::borrow::Cow;
-use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
+use std::mem::{discriminant, Discriminant};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -807,17 +808,25 @@ pub fn hex(bytes: &[u8; 32]) -> String {
     blake3::Hash::from_bytes(*bytes).to_hex().to_string()
 }
 
+/// One port call: the method and, where it names one, the kind of its entry.
+pub type PortCall = (&'static str, Option<Discriminant<StoreEntryV1>>);
+
 /// A store whose `fail_at`-th port call, counting from zero, fails with `StoreRead`.
 pub struct FailNth {
     inner: FilesystemPublicationStoreV1,
     fail_at: usize,
-    calls: Rc<Cell<usize>>,
+    calls: Rc<RefCell<Vec<PortCall>>>,
 }
 
 impl FailNth {
-    fn tick(&self) -> Result<(), ConformancePublicationErrorV1> {
-        let call = self.calls.get();
-        self.calls.set(call + 1);
+    fn tick(
+        &self,
+        method: &'static str,
+        entry: Option<&StoreEntryV1>,
+    ) -> Result<(), ConformancePublicationErrorV1> {
+        let mut calls = self.calls.borrow_mut();
+        let call = calls.len();
+        calls.push((method, entry.map(discriminant)));
         if call == self.fail_at {
             Err(ConformancePublicationErrorV1::StoreRead)
         } else {
@@ -839,7 +848,8 @@ impl ConformancePublicationStorePortV1 for FailNth {
         entry: &StoreEntryV1,
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, ConformancePublicationErrorV1> {
-        self.tick().and_then(|()| self.inner.read(entry, max_bytes))
+        self.tick("read", Some(entry))
+            .and_then(|()| self.inner.read(entry, max_bytes))
     }
 
     fn create(
@@ -847,18 +857,42 @@ impl ConformancePublicationStorePortV1 for FailNth {
         entry: &StoreEntryV1,
         bytes: &[u8],
     ) -> Result<CreateOutcomeV1, ConformancePublicationErrorV1> {
-        self.tick()?;
+        self.tick("create", Some(entry))?;
         self.inner.create(entry, bytes)
     }
 
     fn remove(&mut self, entry: &StoreEntryV1) -> Result<(), ConformancePublicationErrorV1> {
-        self.tick()?;
+        self.tick("remove", Some(entry))?;
         self.inner.remove(entry)
     }
 
     fn checkpoint_sequences(&self) -> Result<Vec<u64>, ConformancePublicationErrorV1> {
-        self.tick().and_then(|()| self.inner.checkpoint_sequences())
+        self.tick("checkpoint_sequences", None)
+            .and_then(|()| self.inner.checkpoint_sequences())
     }
+}
+
+/// Run `run` once on a new store prepared by `setup`, failing its port call `fail_at`, and
+/// return how it ended with the port calls it made.
+fn attempt(
+    setup: &impl Fn(&Sandbox, &mut ConformancePublisherV1<FilesystemPublicationStoreV1>) -> TestResult,
+    run: &impl Fn(
+        &Sandbox,
+        &mut ConformancePublisherV1<FailNth>,
+    ) -> Result<(), ConformancePublicationErrorV1>,
+    fail_at: usize,
+) -> TestResult<(Result<(), ConformancePublicationErrorV1>, Vec<PortCall>)> {
+    let sandbox = Sandbox::new()?;
+    setup(&sandbox, &mut sandbox.publisher()?)?;
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let mut publisher = ConformancePublisherV1::new(FailNth {
+        inner: FilesystemPublicationStoreV1::open_v1(&sandbox.path("store"))?,
+        fail_at,
+        calls: Rc::clone(&calls),
+    });
+    let outcome = run(&sandbox, &mut publisher);
+    let made = calls.borrow().clone();
+    Ok((outcome, made))
 }
 
 /// Run `run` on a new store prepared by `setup`, failing each port call of `run` in turn: every
@@ -878,29 +912,54 @@ pub fn sweep(
     ) -> Result<(), ConformancePublicationErrorV1>,
 ) -> TestResult {
     for fail_at in 0.. {
-        let sandbox = Sandbox::new()?;
-        setup(&sandbox, &mut sandbox.publisher()?)?;
-        let calls = Rc::new(Cell::new(0));
-        let mut publisher = ConformancePublisherV1::new(FailNth {
-            inner: FilesystemPublicationStoreV1::open_v1(&sandbox.path("store"))?,
-            fail_at,
-            calls: Rc::clone(&calls),
-        });
-        match run(&sandbox, &mut publisher) {
-            Ok(()) => {
+        match attempt(&setup, &run, fail_at)? {
+            (Ok(()), calls) => {
                 assert!(fail_at > 0, "the run made no port call");
                 assert!(
-                    calls.get() <= fail_at,
+                    calls.len() <= fail_at,
                     "the failure at port call {fail_at} was swallowed"
                 );
                 break;
             }
-            Err(error) => assert_eq!(
+            (Err(error), _) => assert_eq!(
                 error,
                 ConformancePublicationErrorV1::StoreRead,
                 "port call {fail_at}"
             ),
         }
+    }
+    Ok(())
+}
+
+/// As [`sweep`], failing only the first and the last call of each kind, for a run with too many
+/// port calls to repeat once for each.
+///
+/// # Errors
+/// Returns the error of a failing setup or fixture step, or of the run without a failure.
+///
+/// # Panics
+/// Panics when the run makes no port call or a failed run ends in another error.
+pub fn sweep_kinds(
+    setup: impl Fn(&Sandbox, &mut ConformancePublisherV1<FilesystemPublicationStoreV1>) -> TestResult,
+    run: impl Fn(
+        &Sandbox,
+        &mut ConformancePublisherV1<FailNth>,
+    ) -> Result<(), ConformancePublicationErrorV1>,
+) -> TestResult {
+    let (outcome, calls) = attempt(&setup, &run, usize::MAX)?;
+    outcome?;
+    assert!(!calls.is_empty(), "the run made no port call");
+    let mut ends = HashMap::new();
+    for (index, call) in calls.into_iter().enumerate() {
+        ends.entry(call).or_insert((index, index)).1 = index;
+    }
+    let chosen: BTreeSet<usize> = ends.into_values().flat_map(<[usize; 2]>::from).collect();
+    for fail_at in chosen {
+        assert_eq!(
+            attempt(&setup, &run, fail_at)?.0,
+            Err(ConformancePublicationErrorV1::StoreRead),
+            "port call {fail_at}"
+        );
     }
     Ok(())
 }
