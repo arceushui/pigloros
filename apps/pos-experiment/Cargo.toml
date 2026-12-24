@@ -171,5 +171,10 @@ wat = { workspace = true, optional = true }
 [[test]]
 name = "suite"
 
+# It verifies a copy of its own executable, whose size the evaluator bounds.
+[[test]]
+name = "replay_provider_dispatch_public"
+required-features = ["test-support"]
+
 [lints]
 workspace = true

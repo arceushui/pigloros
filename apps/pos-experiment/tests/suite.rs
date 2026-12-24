@@ -35,8 +35,6 @@ mod profile_recomputation;
 #[cfg(feature = "test-support")]
 mod replay_conformance_adapter;
 #[cfg(feature = "test-support")]
-mod replay_provider_dispatch_public;
-#[cfg(feature = "test-support")]
 mod scheduled_draft_ownership;
 #[cfg(feature = "test-support")]
 mod scheduled_profile_composition;
