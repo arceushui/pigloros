@@ -30,88 +30,56 @@ let
 
   staticRustFlags = "-C target-feature=+crt-static -C link-arg=-L${pkgs.glibc.static}/lib";
 
-  pluginAdapter = rustPlatform.buildRustPackage {
-    pname = "pos-plugin-conformance-adapter";
-    version = "0";
-    src = source;
-    cargoLock.lockFile = repository + "/Cargo.lock";
-    cargoBuildFlags = [
-      "--package"
-      "pos-plugin-conformance-adapter"
-      "--bin"
-      "pos-plugin-conformance-adapter"
-    ];
-    env.RUSTFLAGS = staticRustFlags;
-    auditable = false;
-    doCheck = false;
-    meta.mainProgram = "pos-plugin-conformance-adapter";
+  sharedPrograms = import ../rust-programs.nix {
+    inherit
+      lib
+      pkgs
+      rustPlatform
+      source
+      ;
+    cargoLockFile = repository + "/Cargo.lock";
   };
 
-  pluginWorker = rustPlatform.buildRustPackage {
-    pname = "pos-plugin-worker";
-    version = "0";
-    src = source;
-    cargoLock.lockFile = repository + "/Cargo.lock";
-    cargoBuildFlags = [
-      "--package"
-      "pos-plugin-worker"
-      "--bin"
-      "pos-plugin-worker"
-    ];
-    env.RUSTFLAGS = staticRustFlags;
-    auditable = false;
-    doCheck = false;
-    meta.mainProgram = "pos-plugin-worker";
+  staticPrograms = sharedPrograms {
+    name = "piglor-plugin-conformance-static-programs";
+    rustflags = staticRustFlags;
+    programs = {
+      pluginAdapter = {
+        pname = "pos-plugin-conformance-adapter";
+        package = "pos-plugin-conformance-adapter";
+      };
+      pluginWorker = {
+        pname = "pos-plugin-worker";
+        package = "pos-plugin-worker";
+      };
+      sandboxdRelease = {
+        pname = "pos-sandboxd";
+        package = "pos-sandboxd";
+      };
+    };
   };
 
-  sandboxdRelease = rustPlatform.buildRustPackage {
-    pname = "pos-sandboxd";
-    version = "0";
-    src = source;
-    cargoLock.lockFile = repository + "/Cargo.lock";
-    cargoBuildFlags = [
-      "--package"
-      "pos-sandboxd"
-      "--bin"
-      "pos-sandboxd"
-    ];
-    env.RUSTFLAGS = staticRustFlags;
-    auditable = false;
-    doCheck = false;
-    meta.mainProgram = "pos-sandboxd";
+  defaultPrograms = sharedPrograms {
+    name = "piglor-plugin-conformance-programs";
+    programs = {
+      rootSelector = {
+        pname = "pos-root-selector";
+        package = "pos-root-selector";
+      };
+      evaluator = {
+        pname = "pos-reference-evaluator";
+        package = "pos-reference";
+      };
+      sandboxdConformance = {
+        pname = "pos-sandboxd-conformance";
+        package = "pos-sandboxd";
+        features = [ "test-support" ];
+      };
+    };
   };
 
-  rootSelector = rustPlatform.buildRustPackage {
-    pname = "pos-root-selector";
-    version = "0";
-    src = source;
-    cargoLock.lockFile = repository + "/Cargo.lock";
-    cargoBuildFlags = [
-      "--package"
-      "pos-root-selector"
-      "--bin"
-      "pos-root-selector"
-    ];
-    auditable = false;
-    doCheck = false;
-    meta.mainProgram = "pos-root-selector";
-  };
-
-  evaluator = rustPlatform.buildRustPackage {
-    pname = "pos-reference-evaluator";
-    version = "0";
-    src = source;
-    cargoLock.lockFile = repository + "/Cargo.lock";
-    cargoBuildFlags = [
-      "--package"
-      "pos-reference"
-      "--bin"
-      "pos-reference-evaluator"
-    ];
-    auditable = false;
-    doCheck = false;
-    meta.mainProgram = "pos-reference-evaluator";
-  };
+  inherit (staticPrograms) pluginAdapter pluginWorker sandboxdRelease;
+  inherit (defaultPrograms) rootSelector evaluator sandboxdConformance;
 
   pluginDdi =
     pkgs.runCommand "piglor-plugin-conformance-ddi"
@@ -153,23 +121,6 @@ let
     substituteInPlace "$out/bin/${runner}" \
       --replace-fail ${lib.escapeShellArg accelerator.from} ${lib.escapeShellArg accelerator.to}
   '';
-
-  sandboxdConformance = rustPlatform.buildRustPackage {
-    pname = "pos-sandboxd-conformance";
-    version = "0";
-    src = source;
-    cargoLock.lockFile = repository + "/Cargo.lock";
-    cargoBuildFlags = [
-      "--package"
-      "pos-sandboxd"
-      "--bin"
-      "pos-sandboxd-conformance"
-    ];
-    buildFeatures = [ "test-support" ];
-    auditable = false;
-    doCheck = false;
-    meta.mainProgram = "pos-sandboxd-conformance";
-  };
 
   spi1 = pkgs.runCommand "piglor-plugin-conformance-spi1" { nativeBuildInputs = [ pkgs.xxd ]; } ''
     printf '%s' 828764535049310184440a5800001650fd7069676c6f72000000000000000000187782440a59fffc199c401a4000000085190fa019109a19119419128e191388781b72756e74696d652d6174746573746174696f6e2e6564323535313958207f86cb86496e0965d97e3ead459b5d67e6d01755b5936ba844d5e66240a15e54 \
