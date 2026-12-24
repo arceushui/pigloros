@@ -23,7 +23,7 @@ use pos_core::{
     ErasureInventoryPersistencePortV1, ErasureRecoveryLimitsV1, ErasureReferenceV1,
     ErasureReplayClaimV1, EventDraft, EventStore, FactualDependencyErrorV1, FactualHeadV1,
     FactualPrefixReadPortV1, PipelineContractErrorV1, PipelineSecurityRevisionsV1, Plugin,
-    PluginId, RegisteredArtifactV1, ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1,
+    PluginId, RegisteredArtifactV1, ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, WallTime,
 };
 use pos_runtime::counterfactual::coordinator::{
     CounterfactualFrozenArtifactsV1, CounterfactualHostPreflightV1, FrozenArtifactAvailabilityV1,
@@ -532,12 +532,17 @@ fn fork_lab(
     if with_delta {
         register(&mut runtime, &DELTA, names)?;
     }
+    lab_over(parent.store, runtime, fork)
+}
+
+/// The lab over a store whose Fork `runtime` is restored for.
+fn lab_over(store: MemoryStore, runtime: PluginRegistry, fork: TimelineId) -> TestResult<Lab> {
     let consent = Arc::new(ForkConsentGateV1::new([EntityId::from_ulid(Ulid::from(
         ENTITY,
     ))]));
     let registry = runtime.with_consent_gate(Arc::<ForkConsentGateV1>::clone(&consent));
     Ok(Lab {
-        host: host(parent.store)?,
+        host: host(store)?,
         registry,
         fork,
         gate: consent,
@@ -1628,4 +1633,166 @@ fn any_other_error_of_the_recorded_read_ends_incomplete() {
             terminal(FailureCodeV1::CounterfactualIncomplete)
         );
     }
+}
+
+const BETA_EVENT: &str = "agent.run.beta";
+const GAMMA_EVENT: &str = "agent.run.gamma";
+
+/// A Driver that reacts to the Events it subscribes to, naming the last one it
+/// is forwarded. A `clock_reader` emits a second draft when that Event's wall
+/// time is not the dry run's placeholder.
+struct ReactingDriver {
+    name: &'static str,
+    event_type: &'static str,
+    subscriptions: Vec<Kind>,
+    clock_reader: bool,
+}
+
+impl ReactingDriver {
+    fn output(&self, direct_inputs: Vec<DirectInputRefV1>) -> DeclaredOutputV1 {
+        let draft = EventDraft::new(
+            EntityId::from_ulid(Ulid::from(ENTITY)),
+            Kind::new(self.event_type),
+            CanonicalBytes::from_static(b"run"),
+        );
+        DeclaredOutputV1 {
+            draft,
+            direct_inputs,
+        }
+    }
+}
+
+impl Driver for ReactingDriver {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn event_subscriptions(&self) -> &[Kind] {
+        &self.subscriptions
+    }
+
+    fn step(
+        &mut self,
+        _: TimelineId,
+        observations: ObservationView<'_>,
+    ) -> Result<StepOutput, RuntimeError> {
+        let last = observations.events().last();
+        let named = last
+            .map(|event| DirectInputRefV1::CommittedEvent { seq: event.seq })
+            .into_iter()
+            .collect();
+        let stored = last.is_some_and(|event| event.wall_time != WallTime::from_micros(0));
+        let mut outputs = vec![self.output(named)];
+        if self.clock_reader && stored {
+            outputs.push(self.output(Vec::new()));
+        }
+        Ok(StepOutput::declared(Vec::new(), outputs))
+    }
+}
+
+fn register_reacting(
+    registry: &mut PluginRegistry,
+    plugin: u128,
+    driver: ReactingDriver,
+) -> TestResult {
+    let owner = TestPlugin {
+        id: PluginId::from_ulid(Ulid::from(plugin)),
+        name: driver.name,
+        event_type: driver.event_type,
+    };
+    registry.register_generated(&owner, None, Some(Box::new(driver)))?;
+    registry.compose_non_participant_drivers()?;
+    Ok(())
+}
+
+/// Alpha reacts to the Intervention, beta to alpha and gamma to beta.
+fn cascade_registry(
+    gate: &Arc<ErasureContainmentGateV1>,
+    names: &Arc<AtomicBool>,
+    clock_reader: bool,
+) -> TestResult<PluginRegistry> {
+    let mut registry = registry(gate, names)?;
+    let beta = ReactingDriver {
+        name: "beta",
+        event_type: BETA_EVENT,
+        subscriptions: vec![Kind::new(ALPHA_EVENT)],
+        clock_reader: false,
+    };
+    register_reacting(&mut registry, 0x6102, beta)?;
+    let gamma = ReactingDriver {
+        name: "gamma",
+        event_type: GAMMA_EVENT,
+        subscriptions: vec![Kind::new(BETA_EVENT)],
+        clock_reader,
+    };
+    register_reacting(&mut registry, 0x6103, gamma)?;
+    Ok(registry)
+}
+
+/// A store bound to `gate`, holding the seeded root.
+fn gated_root(gate: &Arc<ErasureContainmentGateV1>) -> TestResult<(MemoryStore, TimelineId)> {
+    let mut store = MemoryStore::new();
+    store.bind_erasure_gate(Arc::clone(gate))?;
+    let root = seeded_root(&mut store)?;
+    Ok((store, root))
+}
+
+fn cascade_history(names: &Arc<AtomicBool>, clock_reader: bool) -> TestResult<ParentHistory> {
+    let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+    let (mut store, root) = gated_root(&gate)?;
+    let mut factual = cascade_registry(&gate, names, clock_reader)?;
+    run_pass(&mut store, &mut factual, root)?;
+    let cut = run_pass(&mut store, &mut factual, root)?;
+    Ok(ParentHistory {
+        store,
+        gate,
+        root,
+        cut,
+    })
+}
+
+/// The cascade registry restored at the cut, with the Fork it created there.
+fn cascade_runtime(
+    parent: &mut ParentHistory,
+    names: &Arc<AtomicBool>,
+    clock_reader: bool,
+) -> TestResult<(PluginRegistry, TimelineId)> {
+    let mut runtime = cascade_registry(&parent.gate, names, clock_reader)?;
+    let (root, through) = (parent.root, parent.cut.last_seq);
+    restore(&parent.store, &mut runtime, root, through)?;
+    let fork = runtime.fork_restored_timeline(&mut parent.store, root, through, "fork")?;
+    Ok((runtime, fork.id()))
+}
+
+fn cascade_lab(clock_reader: bool) -> TestResult<(Inputs, Lab)> {
+    let names = Arc::new(AtomicBool::new(true));
+    let mut parent = cascade_history(&names, clock_reader)?;
+    let inputs = plan_for(parent.root, parent.cut, 0, UnknownEdgePolicyV1::Reject)?;
+    let (runtime, fork) = cascade_runtime(&mut parent, &names, clock_reader)?;
+    let lab = lab_over(parent.store, runtime, fork)?;
+    Ok((inputs, lab))
+}
+
+/// Declare, admit and recompute the cascade, then check the recorded graph.
+fn verify_cascade(clock_reader: bool) -> TestResult<Result<(), StepFailureV1>> {
+    let (inputs, mut lab) = cascade_lab(clock_reader)?;
+    let run = inputs.execution(lab.fork, &ALLOW);
+    let admitted = admit_all(&mut lab, &run)?;
+    finish(&mut lab, &run, admitted.receipt)?;
+    verify(&mut lab, &run)
+}
+
+#[test]
+fn a_cascade_records_the_graph_the_dry_run_published() -> TestResult {
+    assert_eq!(verify_cascade(false)?, Ok(()));
+    Ok(())
+}
+
+#[test]
+fn a_driver_that_reads_a_stored_wall_time_ends_the_member_incomplete() -> TestResult {
+    assert_eq!(
+        verify_cascade(true)?,
+        Err(StepFailureV1::Terminal(INCOMPLETE))
+    );
+    Ok(())
 }
