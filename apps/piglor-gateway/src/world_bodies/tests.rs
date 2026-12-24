@@ -24,6 +24,7 @@ use crate::{
     startup::{open_recovered_erasure_host, GatewayHostStoreV1},
     AppState, Gateway, GatewayOperationV1, LedgerWriteMode,
 };
+use pos_local_erasure_loader::local_principal::derived_timeline;
 
 fn must<T, E: Debug>(result: Result<T, E>) -> T {
     result.unwrap_or_else(|error| {

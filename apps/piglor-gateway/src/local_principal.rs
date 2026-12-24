@@ -4135,7 +4135,7 @@ mod tests {
         let path = sqlite_path(&directory)?;
         bind_local(&path)?;
         let erasure_host = provision_erasure_host_timeline(&path)?;
-        let previews = crate::decision_preview::decision_previews_timeline();
+        let previews = pos_core::decision_previews_timeline();
         crate::startup::open_recovered_erasure_host(
             pos_store::StoreConfig::Sqlite { path: path.clone() },
             crate::startup::GatewayHostStoreV1::Standard,

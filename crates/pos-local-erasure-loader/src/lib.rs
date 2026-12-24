@@ -1,6 +1,11 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
 
+// What ships is a release build, so no release build may carry the test-only
+// credential custody.
+#[cfg(all(feature = "hand-built-credentials", not(debug_assertions)))]
+compile_error!("hand-built-credentials is for tests and needs debug assertions");
+
 use std::path::PathBuf;
 
 use pos_core::{

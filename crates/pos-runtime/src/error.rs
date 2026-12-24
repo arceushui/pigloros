@@ -248,6 +248,12 @@ pub enum RuntimeError {
 
     #[error("recorder mode mismatch: expected {expected}, got {got}")]
     ModeMismatch { expected: String, got: String },
+
+    #[error("driver '{driver}' refused in a Fork pass: {reason}")]
+    ForkPassRefused {
+        driver: String,
+        reason: &'static str,
+    },
 }
 
 /// A composition failure found while building an output binding is the same

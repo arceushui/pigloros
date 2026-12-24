@@ -487,7 +487,8 @@ mod registry {
             .fork_restored_timeline(store, root, cut, "fork")?
             .id();
         let ancestry = fork_ancestry(&*store, fork)?;
-        let steps = registry.step_fork_drivers(fork, &ancestry, cut, &events, interventions)?;
+        let steps =
+            registry.step_fork_drivers(fork, &ancestry, cut, cut, &events, &[], interventions)?;
         Ok(steps.into_iter().map(|step| step.output).collect())
     }
 

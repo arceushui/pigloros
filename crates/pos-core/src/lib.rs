@@ -441,9 +441,10 @@ pub use erasure::LocalReplicaResidualPortV1;
 #[cfg(any(test, feature = "test-support"))]
 pub use erasure::NonInvokingErasureGateForTest;
 pub use erasure::{
-    acknowledgement_inventory_reference, destruction_command_reference,
-    erasure_evidence_set_reference, extract_adapter_admission_registration_v1,
-    extract_adapter_transcript_registration_v1, extract_repro_manifest_root_registration_v1,
+    acknowledgement_inventory_reference, counterfactual_requests_timeline,
+    decision_previews_timeline, destruction_command_reference, erasure_evidence_set_reference,
+    extract_adapter_admission_registration_v1, extract_adapter_transcript_registration_v1,
+    extract_repro_manifest_root_registration_v1, fixed_host_timelines,
     inspect_artifact_registration_graph_v1, local_erasure_body_digest_v1,
     local_erasure_bundle_signing_message_v1, local_erasure_coordinator_v1,
     local_erasure_executor_version_v1, local_erasure_export_recipient_v1,
@@ -454,8 +455,10 @@ pub use erasure::{
     local_erasure_receipt_body_v1, local_erasure_replica_id_v1, local_erasure_replica_set_v1,
     local_erasure_request_v1, local_erasure_requester_v1, local_erasure_signature_message_v1,
     local_erasure_signer_key_id_v1, local_erasure_store_target_v1, local_erasure_subject_v1,
-    local_erasure_timeline_payload_v1, prepare_artifact_registration_batch_v1,
-    selected_obligations_reference, validate_artifact_registration_catalog_graph_v1,
+    local_erasure_timeline_payload_v1, local_principal_authority_timeline,
+    local_principal_consent_timeline, prepare_artifact_registration_batch_v1,
+    selected_obligations_reference, subject_exports_timeline,
+    validate_artifact_registration_catalog_graph_v1, world_bodies_timeline,
     AdapterArtifactRegistrationErrorV1, ArtifactChildEdgeV1, ArtifactClaimInputV1,
     ArtifactDataClassV1, ArtifactDestructionDispositionV1, ArtifactKeyDependencyV1,
     ArtifactOptionalityV1, ArtifactRedactionStateV1, ArtifactRegistrationCatalogRowV1,
