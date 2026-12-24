@@ -329,6 +329,7 @@ PREFLIGHT_POLICY_STEPS = {
             "run": (
                 "python scripts/test_check_cargo_crap_ci_policy.py\n"
                 "python scripts/test_check_cargo_crap_report.py\n"
+                "python scripts/test_cargo_crap_test_sources.py\n"
             ),
         },
         {
