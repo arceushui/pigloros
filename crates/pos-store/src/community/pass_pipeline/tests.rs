@@ -5,8 +5,7 @@ use pos_core::community_lifecycle::{
     ArtifactRefV1, AtomicCommitFailureV1, BundleContentReasonV1, CommunityGuestErrorV1,
     CommunityPluginHostErrorV1 as HostError, CommunityPreparedInvocationInputV1,
     CommunityPreparedInvocationV1, ComponentTrapClassV1, GuestPluginErrorV1, MeteringV1,
-    PluginErrorCodeV1, RevocationBasisV1, TimelinePositionV1, TrapReproductionV1,
-    TrustDenialBasisV1,
+    PluginErrorCodeV1, RevocationBasisV1, TimelinePositionV1, TrustDenialBasisV1,
 };
 use pos_core::{Hash, TimelineId};
 use pos_crypto::plugin_execution::DeterministicBudgetV1;
@@ -750,7 +749,6 @@ fn every_host_failure_has_the_class_its_code_gives() -> TestResult {
         (
             HostError::ComponentTrap {
                 class: ComponentTrapClassV1::Unreachable,
-                reproduction: TrapReproductionV1::Unverified,
             },
             Class::Invocation,
         ),

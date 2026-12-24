@@ -14,6 +14,7 @@
 //! The empty set has no root. Nodes are never changed: an update returns the new nodes to write.
 
 use ciborium::value::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Largest encoded manifest node (64 KiB, inclusive).
@@ -56,7 +57,7 @@ pub trait ManifestNodeSourceV1 {
     ///
     /// # Errors
     /// Returns the source's own error when the read fails.
-    fn node(&self, digest: &[u8; 32]) -> Result<Option<Vec<u8>>, Self::Error>;
+    fn node(&self, digest: &[u8; 32]) -> Result<Option<Cow<'_, [u8]>>, Self::Error>;
 }
 
 /// Why a trie operation was refused.

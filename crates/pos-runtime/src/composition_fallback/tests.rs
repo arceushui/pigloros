@@ -9,7 +9,7 @@ use pos_crypto::plugin_execution::{PluginAbiRequirementV1, PluginExecutionProjec
 use super::*;
 use crate::community_plugin_host::{
     AtomicCommitFailureV1, BundleContentReasonV1, CommunityPluginHostErrorV1 as HostError,
-    ComponentTrapClassV1, RevocationBasisV1, TrapReproductionV1, TrustDenialBasisV1,
+    ComponentTrapClassV1, RevocationBasisV1, TrustDenialBasisV1,
 };
 use crate::{PluginExecutionModeV1, RequiredPluginCompositionV1};
 
@@ -738,7 +738,6 @@ fn every_host_error_variant_has_exactly_one_host_cause_row() {
         HostError::GuestDeclaredFailure,
         HostError::ComponentTrap {
             class: ComponentTrapClassV1::Other,
-            reproduction: TrapReproductionV1::Unverified,
         },
         HostError::WorkerCrashed,
         HostError::FuelExhausted,

@@ -4,6 +4,8 @@ use pos_core::{
 use thiserror::Error;
 use ulid::Ulid;
 
+pub use pos_core::{local_principal_authority_timeline, local_principal_consent_timeline};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
 pub enum LocalPrincipalReadErrorV1 {
     #[error("Local Principal authority is unavailable")]
@@ -31,16 +33,6 @@ pub fn derived_timeline(context: &str) -> TimelineId {
 #[must_use]
 pub fn local_principal_grant_id() -> Hash {
     derived_hash("pigloros gateway local principal grant v1")
-}
-
-#[must_use]
-pub fn local_principal_authority_timeline() -> TimelineId {
-    derived_timeline("pigloros gateway local principal authority timeline v1")
-}
-
-#[must_use]
-pub fn local_principal_consent_timeline() -> TimelineId {
-    derived_timeline("pigloros gateway local principal consent timeline v1")
 }
 
 /// # Errors

@@ -17,7 +17,7 @@ use pos_runtime::community_plugin_host::{
     pinned_runtime_v1, CeilingValuesV1, CommunityPluginCeilingsV1,
     CommunityPluginExecutionProfileV1, CommunityPluginHostErrorV1, CommunityPluginModeV1,
     ComponentTrapClassV1, HostInputs, InvocationReportV1, NegotiatedCommunityPluginV1,
-    PluginDescriptorV1, PluginInvocationV1, PluginOutputV1, TrapReproductionV1,
+    PluginDescriptorV1, PluginInvocationV1, PluginOutputV1,
 };
 
 /// Bytes of one committed compatibility fixture.
@@ -136,7 +136,6 @@ fn deterministic_failures_are_authoritative_in_the_worker() {
         trap,
         Err(Error::ComponentTrap {
             class: ComponentTrapClassV1::Unreachable,
-            reproduction: TrapReproductionV1::Unverified,
         })
     );
 }

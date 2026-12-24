@@ -880,7 +880,7 @@ fn entries_of(bytes: &[u8]) -> TestResult<Vec<Value>> {
 
 /// ADR-061 R13: `ind.5`, the probe guest's `drive` on the observation `trap`, traps with
 /// `unreachable` on the real worker in Local and Air-Gapped. The host reports the trap
-/// `Unverified` (`Operational`); the sub-case launched one worker, committed nothing, and its
+/// as `Operational`; the sub-case launched one worker, committed nothing, and its
 /// entry of the output is the oracle's, which the evaluator compares.
 #[test]
 fn r13_ind_5_traps_unreachable_at_drive_in_local_and_air_gapped() -> TestResult {

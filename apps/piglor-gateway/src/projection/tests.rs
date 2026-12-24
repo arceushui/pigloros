@@ -4,16 +4,13 @@
 
 use std::time::Duration;
 
-use pos_core::{CoreError, EventDraft, Kind};
+use pos_core::{decision_previews_timeline, CoreError, EventDraft, Kind};
 use pos_plugin_world::{WorldObservationV1, EVENT_TYPE_OBSERVATION_V1};
 use pos_store::StoreConfig;
 
 use super::*;
 use crate::{
-    decision_preview::{
-        decision_previews_timeline,
-        tests::{on_host, served_with, Served},
-    },
+    decision_preview::tests::{on_host, served_with, Served},
     executor::{decision_preview::tests::actor, StoreExecutorError},
     simulated_action::NoInstalledActionCatalogueV1,
     GatewayOperationV1,

@@ -33,32 +33,24 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         pins: ConformanceTrustPinsV1,
     ) -> Result<VerifiedPublishedReportV1, ConformancePublicationErrorV1> {
         let index = self.live_index(report_digest)?;
-        let policies = index
-            .trust_policy_objects
-            .iter()
-            .map(|name| {
-                self.read_object(
-                    PublishedObjectV1 {
-                        kind: PublishedObjectKindV1::TrustPolicy,
-                        name: *name,
-                    },
-                    MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1,
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let snapshot = self.read_object(
-            PublishedObjectV1 {
-                kind: PublishedObjectKindV1::TrustSnapshot,
-                name: index.trust_snapshot_object,
-            },
+        let policies = self.read_objects(
+            PublishedObjectKindV1::TrustPolicy,
+            &index.trust_policy_objects,
+            MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1,
+        )?;
+        let snapshots = self.read_objects(
+            PublishedObjectKindV1::TrustSnapshot,
+            &index.trust_snapshot_objects,
             MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
         )?;
         let chain: Vec<&[u8]> = policies.iter().map(Vec::as_slice).collect();
+        let snapshots: Vec<&[u8]> = snapshots.iter().map(Vec::as_slice).collect();
         self.verify_indexed(
             &index,
             &ConformanceTrustBundleV1 {
                 policy_chain: &chain,
-                trust_policy_snapshot: &snapshot,
+                trust_policy_snapshots: &snapshots,
+                revocation_nodes: &[],
                 pins,
             },
         )
@@ -76,6 +68,19 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
     ) -> Result<VerifiedPublishedReportV1, ConformancePublicationErrorV1> {
         let index = self.live_index(report_digest)?;
         self.verify_indexed(&index, trust)
+    }
+
+    /// The bytes of each named object of one kind, in the order of `names`.
+    fn read_objects(
+        &self,
+        kind: PublishedObjectKindV1,
+        names: &[[u8; 32]],
+        max_bytes: usize,
+    ) -> Result<Vec<Vec<u8>>, ConformancePublicationErrorV1> {
+        names
+            .iter()
+            .map(|name| self.read_object(PublishedObjectV1 { kind, name: *name }, max_bytes))
+            .collect()
     }
 
     /// The index of a report whose removal has not started.

@@ -584,7 +584,7 @@ fn publication_row(
         .ok_or(ErasureErrorV1::ProvenanceMissing)
 }
 
-fn read_store_identity(connection: &Connection) -> Result<Option<Hash>, ErasureErrorV1> {
+pub(super) fn read_store_identity(connection: &Connection) -> Result<Option<Hash>, ErasureErrorV1> {
     connection
         .query_row(
             "SELECT identity FROM erasure_store_identity WHERE singleton = 1",
