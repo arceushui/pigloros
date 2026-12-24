@@ -252,10 +252,10 @@ impl Served {
                 ![
                     consents,
                     local_principal_authority_timeline(),
-                    crate::decision_preview::decision_previews_timeline(),
-                    crate::subject_export::subject_exports_timeline(),
-                    crate::world_bodies::world_bodies_timeline(),
-                    crate::executor::counterfactual::host::counterfactual_requests_timeline(),
+                    pos_core::decision_previews_timeline(),
+                    pos_core::subject_exports_timeline(),
+                    pos_core::world_bodies_timeline(),
+                    pos_core::counterfactual_requests_timeline(),
                 ]
                 .contains(root)
             })
