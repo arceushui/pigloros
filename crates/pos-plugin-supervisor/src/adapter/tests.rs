@@ -7,7 +7,7 @@ use pos_core::{EntityId, Kind};
 use pos_runtime::community_plugin_host::{
     plugin_output_digest_v1, AtomicCommitFailureV1, ComponentTrapClassV1, EventDraftV1, FieldRefV1,
     GuestPluginErrorV1, MeteringV1, PluginErrorCodeV1, RevocationBasisV1, TraceAnnotationV1,
-    TrapReproductionV1, TrustDenialBasisV1,
+    TrustDenialBasisV1,
 };
 use ulid::Ulid;
 use zeroize::{Zeroize, Zeroizing};
@@ -522,7 +522,6 @@ fn every_error() -> Vec<(Error, Option<PluginAvailabilityV1>)> {
     use PluginAvailabilityV1 as Availability;
     let trap = Error::ComponentTrap {
         class: ComponentTrapClassV1::Other,
-        reproduction: TrapReproductionV1::Unverified,
     };
     let denied = Error::ArtifactTrustDenied {
         basis: TrustDenialBasisV1::Untrusted,
