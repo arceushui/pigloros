@@ -1,5 +1,3 @@
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
-
 use pos_core::{
     CanonicalBytes, EntityId, EventStore, GeoLocationAdmissionFenceV1,
     OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore, OwnTracksIngressInputV1,

@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use pos_plugin_release::ContentValidationV1;
 use pos_runtime::community_plugin_host::{
     AtomicCommitFailureV1, BundleContentReasonV1, CommunityPluginModeV1, ComponentTrapClassV1,
-    RevocationBasisV1, TrapReproductionV1, TrustDenialBasisV1,
+    RevocationBasisV1, TrustDenialBasisV1,
 };
 
 use super::*;
@@ -15,7 +15,7 @@ use crate::world::{ScanResultV1, ScanSource};
 type E = CommunityPluginHostErrorV1;
 type R = CommunityPluginSubjectResultV1;
 
-/// Every closed error with every basis, class and reproduction.
+/// Every closed error with every basis and class.
 fn every_error() -> Vec<E> {
     let mut all = vec![E::InvalidManifest];
     all.extend(content_refusals());
@@ -45,15 +45,9 @@ fn every_error() -> Vec<E> {
         E::StateMigrationFailed,
         E::GuestDeclaredFailure,
     ]);
-    for reproduction in [
-        TrapReproductionV1::ReproducedByConformance,
-        TrapReproductionV1::Unverified,
-    ] {
-        all.push(E::ComponentTrap {
-            class: ComponentTrapClassV1::Unreachable,
-            reproduction,
-        });
-    }
+    all.push(E::ComponentTrap {
+        class: ComponentTrapClassV1::Unreachable,
+    });
     all.extend([
         E::WorkerCrashed,
         E::FuelExhausted,

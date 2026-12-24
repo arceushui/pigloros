@@ -316,6 +316,64 @@ pub fn local_erasure_host_timeline_v1(
     })
 }
 
+/// A host-owned root Timeline at the 128-bit prefix of a BLAKE3 derivation.
+fn fixed_host_timeline(context: &str) -> TimelineId {
+    let digest = blake3::derive_key(context, &[]);
+    let mut prefix = [0; 16];
+    prefix.copy_from_slice(&digest[..16]);
+    TimelineId::from_ulid(ulid::Ulid::from_bytes(prefix))
+}
+
+/// The Local Principal's authority Timeline, the same in every store.
+#[must_use]
+pub fn local_principal_authority_timeline() -> TimelineId {
+    fixed_host_timeline("pigloros gateway local principal authority timeline v1")
+}
+
+/// The Local Principal's consent Timeline, the same in every store.
+#[must_use]
+pub fn local_principal_consent_timeline() -> TimelineId {
+    fixed_host_timeline("pigloros gateway local principal consent timeline v1")
+}
+
+/// The Gateway's `decision-previews` Timeline, the same in every store.
+#[must_use]
+pub fn decision_previews_timeline() -> TimelineId {
+    fixed_host_timeline("pigloros gateway decision previews timeline v1")
+}
+
+/// The Gateway's `exports` Timeline, the same in every store.
+#[must_use]
+pub fn subject_exports_timeline() -> TimelineId {
+    fixed_host_timeline("pigloros gateway subject exports timeline v1")
+}
+
+/// The Gateway's `world-bodies` Timeline, the same in every store.
+#[must_use]
+pub fn world_bodies_timeline() -> TimelineId {
+    fixed_host_timeline("pigloros gateway world bodies timeline v1")
+}
+
+/// The Gateway's `counterfactual-requests` Timeline, the same in every store.
+#[must_use]
+pub fn counterfactual_requests_timeline() -> TimelineId {
+    fixed_host_timeline("pigloros gateway counterfactual requests timeline v1")
+}
+
+/// Every host Timeline with a fixed derivation: all of a store's host
+/// Timelines except its Erasure Host Timeline.
+#[must_use]
+pub fn fixed_host_timelines() -> [TimelineId; 6] {
+    [
+        local_principal_consent_timeline(),
+        local_principal_authority_timeline(),
+        decision_previews_timeline(),
+        subject_exports_timeline(),
+        world_bodies_timeline(),
+        counterfactual_requests_timeline(),
+    ]
+}
+
 /// `CA("ELEXV1", [executor_id, version])`, the ELB1 `executor_version_digest`
 /// of one executor version.
 ///

@@ -12,24 +12,15 @@
 //! them counts against the client root-Timeline ceiling. The
 //! `decision-previews`, `exports`, `world-bodies` and `counterfactual-requests`
 //! identities are listed whether or not the store holds them yet; none is an
-//! ELB1 host Timeline.
+//! ELB1 host Timeline. No erasure fence may name a host Timeline.
 //!
 //! The set is read once, when the Gateway's executor takes ownership of the
 //! host. The erasure store identity is write-once and only
 //! `provision-local-erasure` writes it, whose unit conflicts with `serve`,
 //! so the set cannot change while the Gateway serves.
 
-use pos_core::{ErasureHostErrorV1, TimelineId};
-use pos_local_erasure_loader::local_principal::{
-    local_principal_authority_timeline, local_principal_consent_timeline,
-};
+use pos_core::{fixed_host_timelines, ErasureHostErrorV1, TimelineId};
 use pos_runtime::ErasureExecutionHostV1;
-
-use crate::{
-    decision_preview::decision_previews_timeline,
-    executor::counterfactual::host::counterfactual_requests_timeline,
-    subject_export::subject_exports_timeline, world_bodies::world_bodies_timeline,
-};
 
 /// The host Timelines of one store.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -58,17 +49,10 @@ impl HostTimelinesV1 {
 
     /// Every host Timeline identity, each once.
     pub(crate) fn roots(self) -> Vec<TimelineId> {
-        [
-            local_principal_consent_timeline(),
-            local_principal_authority_timeline(),
-            decision_previews_timeline(),
-            subject_exports_timeline(),
-            world_bodies_timeline(),
-            counterfactual_requests_timeline(),
-        ]
-        .into_iter()
-        .chain(self.erasure_host)
-        .collect()
+        fixed_host_timelines()
+            .into_iter()
+            .chain(self.erasure_host)
+            .collect()
     }
 
     /// Whether `timeline` is a host Timeline.

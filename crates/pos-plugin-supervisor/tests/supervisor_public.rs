@@ -16,7 +16,7 @@ use pos_runtime::community_plugin_host::{
     CommunityPassAuthorizationV1, CommunityPassV1, CommunityPluginCeilingsV1,
     CommunityPluginExecutionProfileV1, CommunityPluginHostErrorV1, CommunityPluginModeV1,
     ComponentTrapClassV1, HostInputs, InvocationReportV1, NegotiatedCommunityPluginV1,
-    PluginDescriptorV1, PluginInvocationV1, PluginOutputV1, TrapReproductionV1,
+    PluginDescriptorV1, PluginInvocationV1, PluginOutputV1,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -248,7 +248,6 @@ fn engine_failures_and_traps_keep_their_closed_names() {
         reduce(b"trap"),
         Err(Error::ComponentTrap {
             class: ComponentTrapClassV1::StackExhausted,
-            reproduction: TrapReproductionV1::Unverified,
         })
     );
 }

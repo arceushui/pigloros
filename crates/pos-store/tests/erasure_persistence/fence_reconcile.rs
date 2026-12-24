@@ -10,10 +10,13 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use pos_core::{
-    ErasureAcknowledgementOutcomeV1, ErasureAcknowledgementV1, ErasureCoordinatorStateMachineV1,
-    ErasureErrorV1, ErasureLifecycleV1, ErasureReceiptInputV1, ErasureReceiptInventoriesV1,
-    ErasureReceiptV1, ErasureReferenceV1, ErasureReplayClaimV1, ErasureRequestV1,
-    ErasureRetryAdmissionV1, ErasureVerifiedInventoryQueryV1, EventStore, TimelineId,
+    counterfactual_requests_timeline, decision_previews_timeline, local_erasure_host_timeline_v1,
+    local_principal_authority_timeline, local_principal_consent_timeline, subject_exports_timeline,
+    world_bodies_timeline, ErasureAcknowledgementOutcomeV1, ErasureAcknowledgementV1,
+    ErasureCoordinatorStateMachineV1, ErasureErrorV1, ErasureInventoryPersistencePortV1,
+    ErasureLifecycleV1, ErasureReceiptInputV1, ErasureReceiptInventoriesV1, ErasureReceiptV1,
+    ErasureReferenceV1, ErasureReplayClaimV1, ErasureRequestV1, ErasureRetryAdmissionV1,
+    ErasureVerifiedInventoryQueryV1, EventStore, Hash, TimelineId, TimelineMeta,
     ERASURE_MAX_INVENTORY_REQUESTS,
 };
 use pos_store::sqlite::{erasure_fence_reconcile::ErasureFenceReconcileErrorV1, SqliteStore};
@@ -410,6 +413,116 @@ fn a_row_the_chains_do_not_require_is_refused_and_never_deleted() -> TestResult 
     assert_eq!(reconcile(&pre_freeze.shared)?, Ok(()));
     seed_row(&pre_freeze.path, pre_freeze.parent, pre_freeze.id(), 2)?;
     pre_freeze.assert_refused(CONTRADICTORY)
+}
+
+/// A store whose only Timeline is `host`, so that the frozen scope names it.
+/// The store records `identity` as its erasure identity.
+fn frozen_over(
+    host: TimelineId,
+    identity: Hash,
+) -> Result<(tempfile::NamedTempFile, String, Shared), Box<dyn std::error::Error>> {
+    let (database, path) = temp_database()?;
+    let mut store = SqliteStore::open(&path)?;
+    bind_test_gate(&mut store)?;
+    store.init_erasure_store_identity(identity)?;
+    store.create_timeline_with_meta(TimelineMeta {
+        id: host,
+        ..TimelineMeta::root("host")
+    })?;
+    let shared = Rc::new(RefCell::new(store));
+    frozen_coordinator(
+        Rc::clone(&shared),
+        &persistence_request()?,
+        required_target(),
+    )?;
+    Ok((database, path, shared))
+}
+
+/// A verified freeze scope naming `host` is refused, with its stored row kept
+/// and, without that row, none written.
+fn assert_frozen_scope_refused(host: TimelineId, identity: Hash) -> TestResult {
+    let (_database, path, shared) = frozen_over(host, identity)?;
+    let stored = fence_rows(&path)?;
+    assert_eq!(
+        stored,
+        vec![row(host, persistence_request()?.reference(), 2)]
+    );
+    assert_eq!(reconcile(&shared)?, CONTRADICTORY);
+    assert_eq!(fence_rows(&path)?, stored);
+
+    delete_rows(&path)?;
+    assert_eq!(reconcile(&shared)?, CONTRADICTORY);
+    assert!(fence_rows(&path)?.is_empty());
+    Ok(())
+}
+
+const HOST_IDENTITY: Hash = Hash::from_bytes([0x5e; 32]);
+
+#[test]
+fn a_frozen_consent_timeline_is_refused() -> TestResult {
+    assert_frozen_scope_refused(local_principal_consent_timeline(), HOST_IDENTITY)
+}
+
+#[test]
+fn a_frozen_authority_timeline_is_refused() -> TestResult {
+    assert_frozen_scope_refused(local_principal_authority_timeline(), HOST_IDENTITY)
+}
+
+#[test]
+fn a_frozen_decision_previews_timeline_is_refused() -> TestResult {
+    assert_frozen_scope_refused(decision_previews_timeline(), HOST_IDENTITY)
+}
+
+#[test]
+fn a_frozen_exports_timeline_is_refused() -> TestResult {
+    assert_frozen_scope_refused(subject_exports_timeline(), HOST_IDENTITY)
+}
+
+#[test]
+fn a_frozen_world_bodies_timeline_is_refused() -> TestResult {
+    assert_frozen_scope_refused(world_bodies_timeline(), HOST_IDENTITY)
+}
+
+#[test]
+fn a_frozen_counterfactual_requests_timeline_is_refused() -> TestResult {
+    assert_frozen_scope_refused(counterfactual_requests_timeline(), HOST_IDENTITY)
+}
+
+#[test]
+fn a_frozen_erasure_host_timeline_is_refused() -> TestResult {
+    let erasure_host =
+        local_erasure_host_timeline_v1(ErasureReferenceV1::from_digest(*HOST_IDENTITY.as_bytes()))?;
+    assert_frozen_scope_refused(erasure_host, HOST_IDENTITY)
+}
+
+#[test]
+fn a_rejected_requests_row_on_a_host_timeline_is_refused_and_kept() -> TestResult {
+    let fixture = Fixture::new()?;
+    machine(&fixture.shared).submit(fixture.request.clone(), fixture.request.provenance())?;
+    machine(&fixture.shared).reject(fixture.id(), reference(31))?;
+    seed_row(
+        &fixture.path,
+        local_principal_consent_timeline(),
+        fixture.id(),
+        2,
+    )?;
+    fixture.assert_refused(CONTRADICTORY)
+}
+
+#[test]
+fn an_unreadable_store_identity_fails_closed() -> TestResult {
+    let fixture = Fixture::frozen()?;
+    let verified = machine(&fixture.shared).verified_inventory(ERASURE_MAX_INVENTORY_REQUESTS)?;
+    exec(&fixture.path, "DROP TABLE erasure_store_identity;")?;
+    assert_eq!(
+        fixture
+            .shared
+            .borrow_mut()
+            .reconcile_erasure_fence_rows(&verified),
+        UNREADABLE
+    );
+    assert_eq!(fixture.rows()?, fixture.frozen_row(2));
+    Ok(())
 }
 
 #[test]

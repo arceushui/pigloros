@@ -7,7 +7,7 @@
 #![cfg(target_os = "linux")]
 
 #[path = "support/plugin_trust_registry_fixtures.rs"]
-pub mod fixtures;
+pub mod plugin_trust_registry_fixtures;
 
 mod policy_vectors {
     type Store = pos_store::memory::MemoryStore;
