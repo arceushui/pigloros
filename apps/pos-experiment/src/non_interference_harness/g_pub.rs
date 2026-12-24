@@ -736,6 +736,10 @@ fn record_failed_step(store: &Path, step: &str) {
     fs::write(store.with_file_name("g-pub-failed-step"), step).ok();
 }
 
+fn failed_step(exchanged: bool, closed: bool) -> Option<String> {
+    (!(exchanged && closed)).then(|| format!("exchange={exchanged} shutdown={closed}"))
+}
+
 /// Open a fresh Gateway over the seam store, run the public exchange and
 /// shut the Gateway down.
 fn public_transcript(
@@ -768,15 +772,8 @@ fn public_transcript(
         };
         let exchanged = client.exchange(run, events);
         let closed = runtime.block_on(gateway.shutdown()).ok();
-        if exchanged.is_none() || closed.is_none() {
-            record_failed_step(
-                store,
-                &format!(
-                    "exchange={} shutdown={}",
-                    exchanged.is_some(),
-                    closed.is_some()
-                ),
-            );
+        if let Some(step) = failed_step(exchanged.is_some(), closed.is_some()) {
+            record_failed_step(store, &step);
         }
         closed.and(exchanged).map(|()| client.transcript)
     })
@@ -1196,6 +1193,18 @@ mod tests {
             .map(timeline_mode_code),
             [0, 1, 2]
         );
+    }
+
+    #[test]
+    fn only_a_complete_exchange_and_close_names_no_step() {
+        assert_eq!(failed_step(true, true), None);
+        for (exchanged, closed, step) in [
+            (true, false, "exchange=true shutdown=false"),
+            (false, true, "exchange=false shutdown=true"),
+            (false, false, "exchange=false shutdown=false"),
+        ] {
+            assert_eq!(failed_step(exchanged, closed).as_deref(), Some(step));
+        }
     }
 
     #[test]
