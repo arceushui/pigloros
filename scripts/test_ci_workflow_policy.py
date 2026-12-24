@@ -1365,7 +1365,7 @@ def assert_stage_graph(workflow: dict) -> None:
 GATE_SCENARIOS = tuple(
     (event, rust, owner)
     for event in ("pull_request", "push", "workflow_dispatch")
-    for rust in ("true", "false")
+    for rust in ("true", "false", "")
     for owner in ("true", "false", "", "unknown")
     if not (event != "pull_request" and rust == "false")
 )
@@ -1399,6 +1399,9 @@ def assert_ci_gate_contract(workflow: dict) -> None:
     needs = job_needs(jobs["ci-gate"])
     if sorted(needs) != sorted(set(jobs) - NON_BLOCKING_JOBS):
         raise AssertionError("ci-gate must need exactly every blocking job")
+    for job in needs:
+        if "continue-on-error" in jobs[job]:
+            raise AssertionError(f"{job} must stay blocking")
     for event, rust, owner in (("pull_request", "true", ""), ("pull_request", "true", "false"),
                                ("push", "true", "false"), ("pull_request", "false", "false")):
         baseline = gate_baseline(needs, event, rust, owner)
@@ -2804,13 +2807,15 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         self.assertEqual(always, ["ci-gate", "codeql-required", "mutation-required"])
         for name in always:
             self.assertFalse(set(job_needs(jobs[name])) & set(always))
-        for job in jobs.values():
-            if "uses" not in job:
-                continue
-            called = load_workflow(ROOT / job["uses"])["jobs"]
-            for name, inner in called.items():
-                with self.subTest(workflow=job["uses"], job=name):
-                    self.assertNotEqual(inner.get("if"), "always()")
+        # The mutation fan-in is the one called job allowed to: skipping it in a
+        # cancelled run would rest on what GitHub then concludes for the caller.
+        called = sorted(
+            (job["uses"], name)
+            for job in jobs.values() if "uses" in job
+            for name, inner in load_workflow(ROOT / job["uses"])["jobs"].items()
+            if "always()" in str(inner.get("if"))
+        )
+        self.assertEqual(called, [("./.github/workflows/mutation.yml", "mutation-gate")])
 
     def test_credential_custody_runs_the_built_gateway_under_systemd(self) -> None:
         jobs = load_workflow(CI_WORKFLOW_PATH)["jobs"]
@@ -3531,7 +3536,7 @@ class CiWorkflowPolicyTests(unittest.TestCase):
                 ("longer timeout", lambda job: job.update({"timeout-minutes": 30}),
                  "blocking 10-minute limit"),
                 ("nonblocking", lambda job: job.update({"continue-on-error": True}),
-                 "blocking 10-minute limit"),
+                 "must stay blocking"),
                 ("unpinned setup", lambda job: job["steps"][1]["with"].update(
                     {"python-version": "3.12"}), "shared pinned Python setup"),
                 ("missing install", lambda job: job["steps"].pop(2),

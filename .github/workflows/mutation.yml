@@ -209,12 +209,9 @@ jobs:
           if-no-files-found: ignore
 
   mutation-gate:
-    # The caller waits on this fan-in before starting ASan. Individual shards
-    # must never be configured as independent merge approvals.
+    # Individual shards must never be configured as independent merge approvals.
     name: diff mutation testing
-    # A cancelled run does not queue for this reporter once a job it reads was
-    # cancelled: that job already keeps the calling job from succeeding.
-    if: ${{ !(cancelled() && contains(needs.*.result, 'cancelled')) }}
+    if: always()
     needs: [mutation-changes, mutation-baseline, mutation-canary, mutation]
     runs-on: ubuntu-24.04
     steps:

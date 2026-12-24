@@ -129,7 +129,7 @@ these.
   - `Require Rust quality gates` — required checks `ci-gate`,
     `diff mutation testing`, `Trunk Code Quality` and `CodeQL (Rust)`;
     "require branches to be up to date" stays **off**. `ci-gate` needs every
-    blocking CI job directly and checks each result, so no other job of that
+    blocking CI job directly and checks each result, so no further job of that
     workflow needs to be a required check.
   - `main` — pull request required (0 approvals), resolved conversations,
     linear history, CodeQL alerts block (code scanning rule). That rule needs
