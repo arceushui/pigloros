@@ -12,11 +12,11 @@ import yaml
 from ci_stage_policy import (
     CODEQL_IF,
     CORE_STAGE_IF,
+    COVERAGE_IF,
     CORE_STAGE_NEEDS,
     DOCKER_BUILD_IF,
     MAIN_REPORT_IF,
     MAIN_REPORT_NEEDS,
-    PREFLIGHT_STAGE_IF,
     PREFLIGHT_STAGE_NEEDS,
     ci_gate_requires,
 )
@@ -30,7 +30,7 @@ BASELINE_RESOLVER = "scripts/resolve_cargo_crap_baseline.sh"
 COVERAGE_MERGER = "scripts/merge_owner_bridge_lcov.py"
 COVERAGE_MERGER_SHA256 = '5aded2c2efd208194ac002c902ea86773e95b75dddbd2323c8f5e4303768a99d'
 MERGE_COVERAGE_COMMAND = 'python scripts/merge_owner_bridge_lcov.py --linux "${{ runner.temp }}/coverage.lcov" --native "${{ runner.temp }}/owner-windows-lcov/owner-windows.lcov" --receipt "${{ runner.temp }}/owner-windows-lcov/owner-windows-lcov-receipt.json" --workspace "${{ github.workspace }}" --checkout "${{ github.sha }}" --output "${{ runner.temp }}/cargo-crap-coverage.lcov"\n'
-SCOPED_JOB_IF = PREFLIGHT_STAGE_IF
+SCOPED_JOB_IF = COVERAGE_IF
 SCOPED_CARGO_CRAP_JOB_IF = (
     "${{ !cancelled() && needs.coverage.result == 'success' && "
     "(needs.owner-bridge-windows.result == 'success' || "

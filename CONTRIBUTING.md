@@ -107,8 +107,8 @@ exempted merely to satisfy coverage.
 
 ## How CI chooses its scope
 
-The main CI workflow runs for pull requests, pushes to `main`, and manual
-dispatches. Pull requests first run `ci_change_scope`. The trusted base
+The main CI workflow runs for pull requests, pushes to `main`, a daily
+schedule, and manual dispatches. Pull requests first run `ci_change_scope`. The trusted base
 revision provides `.github/rust-scope.yml`, which keeps the decision about
 whether a change affects Rust code out of the pull request's untrusted edits.
 
@@ -168,6 +168,21 @@ workflows, a new crate), or a resolver failure. Because every Cargo command
 runs with `--locked`, a change to the internal dependency graph also changes
 `Cargo.lock` and so runs everything. The merge queue therefore always tests
 the whole workspace before anything reaches `main`.
+
+### Pushes to `main` that the merge queue already tested
+
+On a push to `main`, `scripts/main_run_scope.py` asks the GitHub API whether a
+merge-queue test run that the Trunk app started in this repository, and that
+concluded with success, has the git tree of the pushed commit, or of a later
+first-parent `main` commit from the same batch. If so, the run keeps only the
+jobs that publish for later runs: coverage and the two owner lanes (inputs of
+the cargo-crap baseline), cargo-crap itself, and CodeQL; `ci-gate` judges
+exactly that set. The run is a full one when the commit changes a Cargo
+manifest or lockfile, the toolchain, Cargo configuration, a Dockerfile or
+anything under `.github/` (a cache key or the checks themselves may change),
+and whenever the API answer is missing, failed or unexpected. The daily run is
+always full, so a main-only cache that GitHub evicted is written again within a
+day.
 
 ## Required CI sequence
 

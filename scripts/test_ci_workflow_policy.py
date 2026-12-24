@@ -206,10 +206,32 @@ NON_BLOCKING_JOBS = frozenset({
     "mutation-required",
 })
 PINNED_DEPENDENCIES_NEEDS = "ci_change_scope"
-PINNED_DEPENDENCIES_IF = (
-    "${{ needs.ci_change_scope.outputs.rust == 'true' || "
-    "github.event_name != 'pull_request' }}"
-)
+PINNED_DEPENDENCIES_IF = stages.PREFLIGHT_SCOPED_IF
+SCHEDULE_TRIGGER = [{"cron": "41 3 * * *"}]
+# A push to main alone may look for the queue test of its tree.
+MAIN_PUSH_ONLY = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
+MAIN_RUN_DECISION_STEPS = [
+    {
+        "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+        "if": MAIN_PUSH_ONLY,
+        "continue-on-error": True,
+        "with": {"fetch-depth": 1, "persist-credentials": False},
+    },
+    {
+        "name": "Look for a merge-queue test of this tree",
+        "id": "tested",
+        "if": MAIN_PUSH_ONLY,
+        "continue-on-error": True,
+        "timeout-minutes": 3,
+        "env": {"GH_TOKEN": "${{ github.token }}"},
+        "run": "python3 scripts/main_run_scope.py",
+    },
+]
+# What a push whose tree the queue tested still runs: the publishers.
+TESTED_PUSH_JOBS = frozenset({
+    "ci_change_scope", "coverage", "owner-bridge-windows", "owner-ctap-uhid",
+    "cargo-crap", "codeql", "codeql-required", "mutation-required", "ci-gate",
+})
 CI_WORKFLOW_POLICY_TEST_STEP = {
     "name": "Test CI workflow policy",
     "run": "python scripts/test_ci_workflow_policy.py",
@@ -251,6 +273,10 @@ PREFLIGHT_POLICY_STEPS = {
         {
             "name": "Test CI workflow policy",
             "run": "python scripts/test_ci_workflow_policy.py",
+        },
+        {
+            "name": "Test the main run decision",
+            "run": "python3 scripts/test_main_run_scope.py",
         },
         {
             "name": "Test the affected-package resolver",
@@ -505,7 +531,11 @@ REQUIRED_OWNER_WINDOWS_PATTERNS = (
     "scripts/*cargo_crap*",
 )
 OWNER_WINDOWS_LANE_IF = (
-    "${{ needs.ci_change_scope.outputs.rust == 'true' && "
+    "${{ !cancelled() && needs.ci_change_scope.result == 'success' && "
+    "(needs.ledger-windows.result == 'success' || "
+    "(needs.ci_change_scope.outputs.tested == 'true' && "
+    "needs.ledger-windows.result == 'skipped')) && "
+    "needs.ci_change_scope.outputs.rust == 'true' && "
     "needs.ci_change_scope.outputs.owner_windows == 'true' }}"
 )
 OWNER_WINDOWS_SCOPE_STEP = {
@@ -736,7 +766,7 @@ def assert_core_jobs_run_on_main_push(workflow: dict) -> None:
             raise AssertionError(f"missing core Rust job: {job_name}")
         if job.get("needs") != CORE_JOB_NEEDS:
             raise AssertionError(f"{job_name} must wait for successful preflight")
-        if job.get("if") != CORE_JOB_IF:
+        if job.get("if") != (stages.COVERAGE_IF if job_name == "coverage" else CORE_JOB_IF):
             raise AssertionError(f"{job_name} must remain reachable on a main push")
 
 
@@ -1064,18 +1094,19 @@ IN_SCOPE = (
     "(needs.ci_change_scope.outputs.rust == 'true' || "
     "github.event_name != 'pull_request')"
 )
+NOT_TESTED = "needs.ci_change_scope.outputs.tested != 'true'"
 _PREFLIGHT_HOP = (
     ["ci_change_scope", "preflight-stage"],
-    "${{ !cancelled() && needs.preflight-stage.result == 'success' && " + IN_SCOPE + " }}",
+    "${{ !cancelled() && " + NOT_TESTED + " && needs.preflight-stage.result == 'success' && " + IN_SCOPE + " }}",
 )
 _CORE_HOP = (
     ["ci_change_scope", "core-stage"],
-    "${{ !cancelled() && needs.ci_change_scope.result == 'success' && "
+    "${{ !cancelled() && " + NOT_TESTED + " && needs.ci_change_scope.result == 'success' && "
     "needs.core-stage.result == 'success' && " + IN_SCOPE + " }}",
 )
 STAGE_REFERENCE = {
     **dict.fromkeys(
-        ("fmt", "feature-matrix", "test", "test-shard", "clippy", "static-launcher", "coverage",
+        ("fmt", "feature-matrix", "test", "test-shard", "clippy", "static-launcher",
          "credential-custody"),
         _PREFLIGHT_HOP,
     ),
@@ -1085,38 +1116,45 @@ STAGE_REFERENCE = {
     ),
     "materialize-conformance-bundles": (
         ["ci_change_scope", "conformance-fixtures", "core-stage"],
-        "${{ !cancelled() && needs.ci_change_scope.result == 'success' && "
+        "${{ !cancelled() && " + NOT_TESTED + " && needs.ci_change_scope.result == 'success' && "
         "needs.conformance-fixtures.result == 'success' && "
         "needs.core-stage.result == 'success' && " + IN_SCOPE + " }}",
     ),
     "docker-build": (
         ["ci_change_scope", "core-stage", "third-party-notices"],
-        "${{ !cancelled() && needs.ci_change_scope.result == 'success' && "
+        "${{ !cancelled() && " + NOT_TESTED + " && needs.ci_change_scope.result == 'success' && "
         "needs.core-stage.result == 'success' && "
         "needs.third-party-notices.result == 'success' && " + IN_SCOPE + " }}",
+    ),
+    "coverage": (
+        ["ci_change_scope", "preflight-stage"],
+        "${{ !cancelled() && needs.ci_change_scope.result == 'success' && "
+        "(needs.ci_change_scope.outputs.tested == 'true' || "
+        "(needs.preflight-stage.result == 'success' && " + IN_SCOPE + ")) }}",
     ),
     "codeql": (
         ["ci_change_scope", "core-stage"],
         "${{ !cancelled() && needs.ci_change_scope.result == 'success' && "
-        "(needs.core-stage.result == 'success' || "
+        "(needs.ci_change_scope.outputs.tested == 'true' || "
+        "needs.core-stage.result == 'success' || "
         "needs.ci_change_scope.outputs.rust == 'false') }}",
     ),
     # No status function: GitHub adds an implicit success() of every need.
     "mutation-checks": (
         ["ci_change_scope", "standard-stage"],
-        "${{ github.event_name == 'pull_request' && "
+        "${{ " + NOT_TESTED + " && github.event_name == 'pull_request' && "
         "needs.ci_change_scope.outputs.rust == 'true' }}",
     ),
     "asan": (
         ["ci_change_scope", "standard-stage", "asan-build"],
-        "${{ !cancelled() && needs.standard-stage.result == 'success' && "
+        "${{ !cancelled() && " + NOT_TESTED + " && needs.standard-stage.result == 'success' && "
         "needs.asan-build.result == 'success' && " + IN_SCOPE + " }}",
     ),
     **dict.fromkeys(
         ("modules-structure", "depgraph"),
         (
-            ["standard-stage", "cargo-crap"],
-            "${{ github.event_name != 'pull_request' && "
+            ["ci_change_scope", "standard-stage", "cargo-crap"],
+            "${{ " + NOT_TESTED + " && github.event_name != 'pull_request' && "
             "needs.standard-stage.result == 'success' && "
             "needs.cargo-crap.result == 'success' }}",
         ),
@@ -1216,7 +1254,9 @@ class Scenario:
     """One combination of dependency results, Rust scope and event."""
 
     def __init__(self, results: dict[str, str], *, rust: str, event: str,
-                 cancelled: bool = False, change: str = "every job passes") -> None:
+                 cancelled: bool = False, change: str = "every job passes",
+                 tested: str = "") -> None:
+        self.tested = tested
         self.results = results
         self.rust = rust
         self.event = event
@@ -1225,7 +1265,7 @@ class Scenario:
 
     def __str__(self) -> str:
         state = ", workflow cancelled" if self.cancelled else ""
-        return f"{self.change} ({self.event}, rust={self.rust!r}{state})"
+        return f"{self.change} ({self.event}, rust={self.rust!r}, tested={self.tested!r}{state})"
 
 
 def evaluate_condition(text: str, needs: list[str], scenario: Scenario,
@@ -1259,6 +1299,8 @@ def evaluate_condition(text: str, needs: list[str], scenario: Scenario,
         reference = node[1]
         if reference == "github.event_name":
             return scenario.event
+        if reference == "github.ref":
+            return "refs/heads/main"
         parts = reference.split(".")
         if len(parts) < 3 or parts[0] != "needs":
             raise AssertionError(f"unsupported job condition reference: {reference}")
@@ -1266,8 +1308,13 @@ def evaluate_condition(text: str, needs: list[str], scenario: Scenario,
             raise AssertionError(f"job condition reads undeclared {reference}")
         if parts[2:] == ["result"]:
             return results[parts[1]]
-        if parts[1:] == ["ci_change_scope", "outputs", "rust"]:
-            return scenario.rust
+        if parts[1:3] == ["ci_change_scope", "outputs"] and len(parts) == 4:
+            if parts[3] == "rust":
+                return scenario.rust
+            if parts[3] == "tested":
+                return scenario.tested
+            if parts[3] in ("owner_windows", "owner_uhid"):
+                return "true"
         raise AssertionError(f"unsupported job condition reference: {reference}")
 
     def truthy(item: object) -> bool:
@@ -1284,14 +1331,16 @@ def stage_results(jobs: dict, scenario: Scenario) -> dict[str, str]:
         if set(needs).issubset(scenario.results):
             passed = stages.ci_gate_passes(
                 script, {need: scenario.results[need] for need in needs},
-                event=scenario.event, rust=scenario.rust,
+                event=scenario.event, rust=scenario.rust, tested=scenario.tested,
             )
             results[f"{stage}-stage"] = "success" if passed else "failure"
     return results
 
 
-def baseline_result(job: str, *, rust: str, event: str) -> str:
+def baseline_result(job: str, *, rust: str, event: str, tested: str = "") -> str:
     """The result each job reports in an all-green run of this scope."""
+    if event == "push" and tested == "true" and job not in TESTED_PUSH_JOBS:
+        return "skipped"
     if job == "mutation-checks":
         return "success" if event == "pull_request" and rust == "true" else "skipped"
     if job == "cargo-crap" or job in ("asan", "credential-custody", "test-shard"):
@@ -1309,18 +1358,23 @@ def baseline_result(job: str, *, rust: str, event: str) -> str:
 
 def stage_scenarios(needs: list[str]):
     """Every all-green run plus each single dependency changed to another result."""
-    for event in ("pull_request", "push"):
-        for rust in ("true", "false"):
-            baseline = {job: baseline_result(job, rust=rust, event=event) for job in needs}
-            yield Scenario(dict(baseline), rust=rust, event=event)
-            yield Scenario(dict(baseline), rust=rust, event=event, cancelled=True)
+    for event, rust, tested in (
+        ("pull_request", "true", ""), ("pull_request", "false", ""),
+        ("push", "true", ""), ("push", "false", ""), ("push", "true", "true"),
+    ):
+            baseline = {
+                job: baseline_result(job, rust=rust, event=event, tested=tested) for job in needs
+            }
+            scenario = functools.partial(Scenario, rust=rust, event=event, tested=tested)
+            yield scenario(dict(baseline))
+            yield scenario(dict(baseline), cancelled=True)
             for job in needs:
                 for result in JOB_RESULTS:
                     if result == baseline[job]:
                         continue
                     changed = dict(baseline, **{job: result})
                     change = f"{job} is {result}"
-                    yield Scenario(changed, rust=rust, event=event, change=change)
+                    yield scenario(changed, change=change)
                     if job == "ci_change_scope":
                         # A scope job that did not succeed publishes no outputs.
                         yield Scenario(changed, rust="", event=event, change=change)
@@ -1372,9 +1426,9 @@ GATE_SCENARIOS = tuple(
 
 
 def gate_baseline(needs: list[str], event: str, rust: str | None,
-                  owner: str) -> dict[str, str]:
+                  owner: str, tested: str = "") -> dict[str, str]:
     """The result each needed job reports in an all-green run."""
-    results = {job: baseline_result(job, rust=rust, event=event) for job in needs}
+    results = {job: baseline_result(job, rust=rust, event=event, tested=tested) for job in needs}
     if event == "pull_request" and owner == "false":
         for job in ("owner-bridge-windows", "owner-ctap-uhid"):
             if job in results:
@@ -1383,8 +1437,10 @@ def gate_baseline(needs: list[str], event: str, rust: str | None,
 
 
 def run_ci_gate(jobs: dict, results: dict[str, str], *, event: str, rust: str | None,
-                owner: str = "true") -> bool:
+                owner: str = "true", tested: str | None = None) -> bool:
     published = {} if rust is None else {"rust": rust}
+    if tested is not None:
+        published["tested"] = tested
     return stages.ci_gate_passes(
         stages.ci_gate_script(jobs), results, event=event,
         owner_windows=owner, owner_uhid=owner, **published,
@@ -1404,14 +1460,18 @@ def assert_ci_gate_contract(workflow: dict) -> None:
     for job in needs:
         if "continue-on-error" in jobs[job]:
             raise AssertionError(f"{job} must stay blocking")
-    for event, rust, owner in (("pull_request", "true", ""), ("pull_request", "true", "false"),
-                               ("push", "true", "false"), ("pull_request", "false", "false")):
-        baseline = gate_baseline(needs, event, rust, owner)
-        if not run_ci_gate(jobs, baseline, event=event, rust=rust, owner=owner):
+    for event, rust, owner, tested in (
+        ("pull_request", "true", "", ""), ("pull_request", "true", "false", ""),
+        ("push", "true", "false", ""), ("pull_request", "false", "false", ""),
+        ("push", "true", "true", "true"), ("schedule", "true", "true", ""),
+    ):
+        baseline = gate_baseline(needs, event, rust, owner, tested)
+        run = functools.partial(
+            run_ci_gate, jobs, event=event, rust=rust, owner=owner, tested=tested)
+        if not run(baseline):
             raise AssertionError(f"ci-gate must pass an all-green {event} run")
         for job in needs:
-            if run_ci_gate(jobs, {**baseline, job: "failure"}, event=event, rust=rust,
-                           owner=owner):
+            if run({**baseline, job: "failure"}):
                 raise AssertionError(f"ci-gate must fail when {job} fails")
 
 
@@ -1442,6 +1502,7 @@ def assert_owner_windows_lane(workflow: dict, native: dict) -> None:
         "needs": ["ci_change_scope", "ledger-windows"],
         "if": OWNER_WINDOWS_LANE_IF,
         "uses": "./.github/workflows/owner-bridge-windows.yml",
+        "with": {"publish_only": "${{ needs.ci_change_scope.outputs.tested == 'true' }}"},
         "permissions": {"contents": "read"},
     }
     if jobs.get("owner-bridge-windows") != expected:
@@ -2563,7 +2624,7 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         self.assertEqual(jobs["codeql"]["needs"], stages.CORE_STAGE_NEEDS)
         self.assertEqual(condition, stages.CODEQL_IF)
         self.assertTrue(condition.endswith(
-            "|| needs.ci_change_scope.outputs.rust == 'false') }}"))
+            "|| needs.ci_change_scope.outputs.rust == 'false')) }}"))
         self.assertNotIn("cargo-crap", condition)
         required = jobs["codeql-required"]
         self.assertEqual(required["name"], "CodeQL (Rust)")
@@ -3654,7 +3715,7 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         representatives: dict[str, str] = {}
         for name, (_, _, condition) in stages.STAGE_CONSUMERS.items():
             representatives.setdefault(condition, name)
-        self.assertEqual(len(representatives), 7)
+        self.assertEqual(len(representatives), 8)
         for condition, name in representatives.items():
             checked = re.findall(r"needs\.[\w-]+\.result == '(?:success|skipped)'", condition)
             self.assertTrue(checked)
@@ -3971,10 +4032,12 @@ def assert_static_launcher_contract(workflow: dict) -> None:
         "cancel-in-progress": True,
     }:
         raise AssertionError("static-launcher requires the reviewed workflow controls")
-    if set(workflow_triggers(workflow)) != {"push", "pull_request", "workflow_dispatch"}:
+    if set(workflow_triggers(workflow)) != {"push", "pull_request", "schedule", "workflow_dispatch"}:
         raise AssertionError("static-launcher requires the reviewed workflow triggers")
     if workflow_triggers(workflow).get("push") != MAIN_PUSH_TRIGGER:
         raise AssertionError("static-launcher must execute on main pushes")
+    if workflow_triggers(workflow).get("schedule") != SCHEDULE_TRIGGER:
+        raise AssertionError("static-launcher requires the daily full run")
     if any(workflow_triggers(workflow)[trigger] is not None for trigger in ("pull_request", "workflow_dispatch")):
         raise AssertionError("static-launcher requires unfiltered pull-request and manual triggers")
     if workflow.get("permissions") != {"actions": "read", "contents": "read"}:
@@ -3987,6 +4050,94 @@ def assert_static_launcher_contract(workflow: dict) -> None:
     if jobs.get("static-launcher") != STATIC_LAUNCHER_JOB:
         raise AssertionError("static-launcher evidence producer differs from its reviewed contract")
     assert_ci_gate_contract(workflow)
+
+
+def simulate_jobs(jobs: dict, *, event: str, tested: str) -> dict[str, str]:
+    """Each job's result when every job that starts passes."""
+    results: dict[str, str] = {}
+    pending = [name for name in jobs if name != "dynamic-ci"]
+    while pending:
+        for name in list(pending):
+            needs = job_needs(jobs[name])
+            if not set(needs) <= set(results):
+                continue
+            condition = jobs[name].get("if")
+            if condition is None:
+                starts = all(results[need] == "success" for need in needs)
+            else:
+                text = str(condition)
+                if not text.startswith("${{"):
+                    text = "${{ " + text + " }}"
+                scenario = Scenario(results, rust="true", event=event, tested=tested)
+                starts = evaluate_condition(text, needs, scenario, results)
+            results[name] = "success" if starts else "skipped"
+            pending.remove(name)
+    return results
+
+
+class TestedPushTests(unittest.TestCase):
+    """A push whose tree the queue tested runs the publishers and nothing else."""
+
+    def setUp(self) -> None:
+        self.jobs = load_workflow(CI_WORKFLOW_PATH)["jobs"]
+
+    def ran(self, **run) -> set[str]:
+        results = simulate_jobs(self.jobs, **run)
+        needs = job_needs(self.jobs["ci-gate"])
+        self.assertTrue(run_ci_gate(
+            self.jobs, {job: results[job] for job in needs},
+            event=run["event"], rust="true", tested=run["tested"]))
+        return {name for name, result in results.items() if result == "success"}
+
+    def test_a_tested_push_runs_only_the_publishers(self) -> None:
+        self.assertEqual(self.ran(event="push", tested="true"), TESTED_PUSH_JOBS)
+
+    def test_every_other_run_is_unchanged(self) -> None:
+        full = set(self.jobs) - {"dynamic-ci", "trunk-pr", "mutation-checks"}
+        for event in ("push", "schedule", "workflow_dispatch"):
+            for tested in ("", "false", "unknown"):
+                with self.subTest(event=event, tested=tested):
+                    self.assertEqual(self.ran(event=event, tested=tested), full)
+        pull_request = set(self.jobs) - {"dynamic-ci", "modules-structure", "depgraph"}
+        self.assertEqual(self.ran(event="pull_request", tested=""), pull_request)
+
+    def test_ci_gate_judges_a_tested_push_exactly(self) -> None:
+        needs = job_needs(self.jobs["ci-gate"])
+        baseline = gate_baseline(needs, "push", "true", "true", "true")
+        run = functools.partial(
+            run_ci_gate, self.jobs, event="push", rust="true", tested="true")
+        self.assertTrue(run(baseline))
+        for job in needs:
+            for result in (*JOB_RESULTS, ""):
+                if result != baseline[job]:
+                    with self.subTest(job=job, result=result):
+                        self.assertFalse(run({**baseline, job: result}))
+
+    def test_only_a_push_may_skip_jobs_as_tested(self) -> None:
+        needs = job_needs(self.jobs["ci-gate"])
+        for event in ("pull_request", "schedule", "workflow_dispatch"):
+            skipped = gate_baseline(needs, "push", "true", "true", "true")
+            skipped["trunk-pr"] = "success" if event == "pull_request" else "skipped"
+            with self.subTest(event=event):
+                self.assertFalse(run_ci_gate(
+                    self.jobs, skipped, event=event, rust="true", tested="true"))
+
+    def test_the_decision_runs_only_on_a_main_push(self) -> None:
+        scope = self.jobs["ci_change_scope"]
+        self.assertEqual(scope["steps"][1:3], MAIN_RUN_DECISION_STEPS)
+        self.assertEqual(scope["outputs"]["tested"], "${{ steps.tested.outputs.tested }}")
+        self.assertEqual(scope["permissions"], {
+            "actions": "read", "contents": "read", "pull-requests": "read"})
+
+    def test_the_windows_soak_publishes_nothing_and_skips_a_tested_push(self) -> None:
+        native = load_workflow(ROOT / ".github/workflows/owner-bridge-windows.yml")
+        self.assertEqual(workflow_triggers(native)["workflow_call"]["inputs"]["publish_only"], {
+            "description": "Run only the job whose coverage later runs consume.",
+            "type": "boolean",
+            "default": False,
+        })
+        self.assertEqual(native["jobs"]["readiness-soak"]["if"], "${{ !inputs.publish_only }}")
+        self.assertNotIn("if", native["jobs"]["owner-bridge-windows"])
 
 
 class StaticLauncherPolicyTests(unittest.TestCase):

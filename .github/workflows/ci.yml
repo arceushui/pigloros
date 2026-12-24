@@ -37,8 +37,12 @@
 # feature-matrix, clippy, rustdoc, asan-build and asan) only for the members
 # it can affect (scripts/affected_packages.py). Coverage, cargo-crap,
 # mutation, CodeQL, Docker, conformance and the Windows lanes keep the whole
-# workspace. Pushes to main, manual runs and Trunk merge-queue test pull
-# requests always run the whole workspace in every job.
+# workspace. Pushes to main, scheduled and manual runs and Trunk merge-queue
+# test pull requests always run the whole workspace in every job they run.
+#
+# A push to main runs every job unless scripts/main_run_scope.py shows that a
+# merge-queue test already passed on the same tree. Such a run keeps coverage,
+# the two owner lanes, cargo-crap (the trusted baseline), CodeQL and ci-gate.
 
 name: ci
 
@@ -46,6 +50,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  # A main push whose tree a merge-queue test already passed runs only the jobs
+  # that publish for later runs, so the whole set also runs on main every day.
+  schedule:
+    - cron: 41 3 * * *
   workflow_dispatch:
 
 # A new push cancels the superseded pull request run. Every main push gets its
@@ -111,6 +119,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
+      actions: read
       contents: read
       pull-requests: read
     outputs:
@@ -120,12 +129,29 @@ jobs:
       rust_packages: ${{ steps.rust_packages.outputs.rust_packages }}
       rust_doc_packages: ${{ steps.rust_packages.outputs.rust_doc_packages }}
       conformance: ${{ steps.rust_packages.outputs.conformance }}
+      tested: ${{ steps.tested.outputs.tested }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'pull_request'
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           fetch-depth: 1
+      # Only a push to main may skip jobs a merge-queue test ran. A step that
+      # fails leaves the output empty, which runs every job.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Look for a merge-queue test of this tree
+        id: tested
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/main_run_scope.py
       - name: Detect Rust-affecting changes
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: scope
@@ -299,6 +325,7 @@ jobs:
     # the explicit result checks still stop the stage after a failed preflight.
     if: &preflight-stage-if >-
       ${{ !cancelled() && needs.ci_change_scope.result == 'success' &&
+      needs.ci_change_scope.outputs.tested != 'true' &&
       needs.conformance-fixtures.result == 'success' &&
       needs.conformance-non-linux.result == 'success' &&
       ((github.event_name == 'pull_request' && needs.trunk-pr.result == 'success') ||
@@ -652,6 +679,7 @@ jobs:
   conformance-fixtures:
     name: conformance-fixtures
     needs: ci_change_scope
+    if: ${{ needs.ci_change_scope.outputs.tested != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -795,6 +823,7 @@ jobs:
   conformance-non-linux:
     name: conformance-non-linux
     needs: ci_change_scope
+    if: ${{ needs.ci_change_scope.outputs.tested != 'true' }}
     runs-on: macos-latest
     timeout-minutes: 20
     steps:
@@ -827,7 +856,7 @@ jobs:
   plugin-component-fixtures:
     name: plugin-component-fixtures
     needs: ci_change_scope
-    if: ${{ needs.ci_change_scope.outputs.rust == 'true' || github.event_name != 'pull_request' }}
+    if: ${{ (needs.ci_change_scope.outputs.rust == 'true' || github.event_name != 'pull_request') && needs.ci_change_scope.outputs.tested != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -860,13 +889,13 @@ jobs:
   third-party-notices:
     name: third-party-notices
     needs: ci_change_scope
-    if: ${{ needs.ci_change_scope.outputs.rust == 'true' || github.event_name != 'pull_request' }}
+    if: ${{ (needs.ci_change_scope.outputs.rust == 'true' || github.event_name != 'pull_request') && needs.ci_change_scope.outputs.tested != 'true' }}
     uses: ./.github/workflows/third-party-notices.yml
 
   ledger-windows:
     name: ledger-windows
     needs: ci_change_scope
-    if: ${{ needs.ci_change_scope.outputs.rust == 'true' || github.event_name != 'pull_request' }}
+    if: ${{ (needs.ci_change_scope.outputs.rust == 'true' || github.event_name != 'pull_request') && needs.ci_change_scope.outputs.tested != 'true' }}
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -897,8 +926,15 @@ jobs:
   owner-bridge-windows:
     name: owner-bridge-windows
     needs: [ci_change_scope, ledger-windows]
-    if: ${{ needs.ci_change_scope.outputs.rust == 'true' && needs.ci_change_scope.outputs.owner_windows == 'true' }}
+    if: >-
+      ${{ !cancelled() && needs.ci_change_scope.result == 'success' &&
+      (needs.ledger-windows.result == 'success' ||
+      (needs.ci_change_scope.outputs.tested == 'true' && needs.ledger-windows.result == 'skipped')) &&
+      needs.ci_change_scope.outputs.rust == 'true' &&
+      needs.ci_change_scope.outputs.owner_windows == 'true' }}
     uses: ./.github/workflows/owner-bridge-windows.yml
+    with:
+      publish_only: ${{ needs.ci_change_scope.outputs.tested == 'true' }}
     permissions:
       contents: read
 
@@ -1059,7 +1095,27 @@ jobs:
   coverage:
     name: coverage
     needs: *preflight-stage-needs
-    if: *preflight-stage-if
+    if: >-
+      ${{ !cancelled() && needs.ci_change_scope.result == 'success' &&
+      (needs.ci_change_scope.outputs.tested == 'true' ||
+      (needs.conformance-fixtures.result == 'success' &&
+      needs.conformance-non-linux.result == 'success' &&
+      ((github.event_name == 'pull_request' && needs.trunk-pr.result == 'success') ||
+      (github.event_name != 'pull_request' && needs.trunk-pr.result == 'skipped')) &&
+      ((needs.ci_change_scope.outputs.rust == 'true' &&
+      needs.pinned-dependencies.result == 'success' &&
+      needs.source-policies.result == 'success' &&
+      needs.owner-bridge-policies.result == 'success' &&
+      needs.plugin-component-fixtures.result == 'success' &&
+      needs.third-party-notices.result == 'success') ||
+      (needs.ci_change_scope.outputs.rust != 'true' &&
+      needs.pinned-dependencies.result == 'skipped' &&
+      needs.source-policies.result == 'skipped' &&
+      needs.owner-bridge-policies.result == 'skipped' &&
+      needs.plugin-component-fixtures.result == 'skipped' &&
+      needs.third-party-notices.result == 'skipped')) &&
+      (needs.ci_change_scope.outputs.rust == 'true' ||
+      github.event_name != 'pull_request'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -1421,6 +1477,7 @@ jobs:
     needs: *core-stage-needs
     if: >-
       ${{ !cancelled() && needs.ci_change_scope.result == 'success' &&
+      (needs.ci_change_scope.outputs.tested == 'true' ||
       ((needs.ci_change_scope.result == 'success' &&
       needs.conformance-fixtures.result == 'success' &&
       needs.conformance-non-linux.result == 'success' &&
@@ -1446,7 +1503,7 @@ jobs:
       needs.feature-matrix.result == 'skipped' && needs.test.result == 'skipped' &&
       needs.test-shards.result == 'skipped' && needs.clippy.result == 'skipped' &&
       needs.coverage.result == 'skipped'))) ||
-      needs.ci_change_scope.outputs.rust == 'false') }}
+      needs.ci_change_scope.outputs.rust == 'false')) }}
     permissions:
       actions: read
       contents: read
@@ -2016,7 +2073,7 @@ jobs:
   pinned-dependencies:
     name: pinned-dependencies
     needs: ci_change_scope
-    if: ${{ needs.ci_change_scope.outputs.rust == 'true' || github.event_name != 'pull_request' }}
+    if: ${{ (needs.ci_change_scope.outputs.rust == 'true' || github.event_name != 'pull_request') && needs.ci_change_scope.outputs.tested != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -2034,6 +2091,8 @@ jobs:
         run: bash scripts/test-check-pinned-dependencies.sh
       - name: Test CI workflow policy
         run: python scripts/test_ci_workflow_policy.py
+      - name: Test the main run decision
+        run: python3 scripts/test_main_run_scope.py
       - name: Test the affected-package resolver
         run: python scripts/test_affected_packages.py
       - name: Test mutation workflow policy
@@ -2110,7 +2169,7 @@ jobs:
   source-policies:
     name: source-policies
     needs: ci_change_scope
-    if: ${{ needs.ci_change_scope.outputs.rust == 'true' || github.event_name != 'pull_request' }}
+    if: ${{ (needs.ci_change_scope.outputs.rust == 'true' || github.event_name != 'pull_request') && needs.ci_change_scope.outputs.tested != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -2160,7 +2219,7 @@ jobs:
   owner-bridge-policies:
     name: owner-bridge-policies
     needs: ci_change_scope
-    if: ${{ needs.ci_change_scope.outputs.rust == 'true' || github.event_name != 'pull_request' }}
+    if: ${{ (needs.ci_change_scope.outputs.rust == 'true' || github.event_name != 'pull_request') && needs.ci_change_scope.outputs.tested != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -2386,6 +2445,7 @@ jobs:
             ($ENV.NEEDS | fromjson) as $needs
             | $needs.ci_change_scope.outputs as $scope
             | ($ENV.EVENT_NAME == "pull_request") as $pr
+            | ($ENV.EVENT_NAME == "push" and $scope.tested == "true") as $tested
             | ( (if $pr then [] else ["trunk-pr"] end)
               + (if $scope.rust == "true" then [] else [
                   "pinned-dependencies", "source-policies", "owner-bridge-policies",
@@ -2398,6 +2458,16 @@ jobs:
                   "docker-build", "world-client-wasm", "world-client-browser-parity",
                   "asan-build", "asan", "static-launcher", "cargo-crap",
                   "credential-custody"
+                ] else [] end)
+              + (if $tested then [
+                  "pinned-dependencies", "source-policies", "owner-bridge-policies",
+                  "conformance-fixtures", "conformance-non-linux",
+                  "plugin-component-fixtures", "third-party-notices", "fmt",
+                  "feature-matrix", "test", "test-shard", "test-shards", "clippy",
+                  "rustdoc", "reference-evaluator-release",
+                  "materialize-conformance-bundles", "audit", "ledger-windows",
+                  "docker-build", "world-client-wasm", "world-client-browser-parity",
+                  "asan-build", "asan", "static-launcher", "credential-custody"
                 ] else [] end)
               + (if $pr and $scope.rust == "true" then [] else ["mutation-checks"] end)
               + (if $pr and ($scope.rust != "true" or $scope.owner_windows == "false")
