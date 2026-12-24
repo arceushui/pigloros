@@ -1330,3 +1330,63 @@ fn a_revocation_node_that_cannot_be_had_refuses_the_verification() -> TestResult
     assert_eq!(refused.err(), Some(Error::ManifestNodeInvalid));
     Ok(())
 }
+
+#[test]
+fn a_set_that_follows_a_policy_without_one_is_read_only_by_lookups() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let inputs = Inputs::new()?.with_longer_trust()?;
+    let mut publisher = ConformancePublisherV1::new(sandbox.store_of(&inputs)?);
+    inputs.publish(&mut publisher, sandbox.anchor()?)?;
+    let revoking = with_epoch(&inputs, |policy| {
+        policy.revocation_set_root = large_set(&[]);
+    })?;
+    let pin = sandbox.anchor()?;
+    renew(&mut publisher, &revoking, pin, HISTORY_SEED)??;
+    let (reader, read) = watched(&sandbox, false)?;
+    reader.verify_published_report_v1(&inputs.report.report_digest, inputs.pins, pin)?;
+    let stored = fs::read_dir(sandbox.path("store/trust-revocation"))?.count();
+    let distinct: BTreeSet<[u8; 32]> = read.borrow().iter().copied().collect();
+    assert!(stored > 100, "{stored}");
+    assert!(
+        !distinct.is_empty() && distinct.len() < 20,
+        "{} of {stored}",
+        distinct.len()
+    );
+    Ok(())
+}
+
+#[test]
+fn damage_no_lookup_reaches_is_reported_only_by_a_refused_read() -> TestResult {
+    let (sandbox, inputs) = published_with_a_large_set()?;
+    let pin = sandbox.anchor()?;
+    let digest = inputs.report.report_digest;
+    let (reader, read) = watched(&sandbox, false)?;
+    reader.verify_published_report_v1(&digest, inputs.pins, pin)?;
+    let needed: BTreeSet<String> = read.borrow().iter().map(hex).collect();
+    let mut unread = None;
+    for entry in fs::read_dir(sandbox.path("store/trust-revocation"))? {
+        let path = entry?.path();
+        let name = path.file_name().and_then(|name| name.to_str());
+        let name = name.ok_or("a name")?.to_owned();
+        if path.is_dir() && !needed.contains(&name) {
+            unread = Some((path, name));
+        }
+    }
+    let (path, name) = unread.ok_or("every node was read")?;
+    let node = path.join("node.csn1");
+
+    fs::write(&node, b"not a node")?;
+    reader.verify_published_report_v1(&digest, inputs.pins, pin)?;
+    let refused = reader.verify_published_report_v1(&[9; 32], inputs.pins, pin);
+    assert_eq!(refused.err(), Some(Error::ManifestNodeInvalid));
+
+    fs::remove_file(&node)?;
+    reader.verify_published_report_v1(&digest, inputs.pins, pin)?;
+    let refused = reader.verify_published_report_v1(&[9; 32], inputs.pins, pin);
+    assert!(matches!(
+        refused.err(),
+        Some(Error::CheckpointEntryMismatch(StoreEntryV1::RevocationNode(missing)))
+            if hex(&missing) == name
+    ));
+    Ok(())
+}

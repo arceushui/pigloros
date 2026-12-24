@@ -431,8 +431,9 @@ impl<'a> ConformanceTrustAdmissionV1<'a> {
 
     /// [`Self::from_chain_v1`] reading each revocation node from `source` when it is needed.
     ///
-    /// A lookup reads only the nodes on its path. The keep rule reads the nodes in which two
-    /// sets differ, which after no set is the whole of the newer one.
+    /// A lookup reads only the nodes on its path. The keep rule reads the older of two sets
+    /// where they differ and the newer one only on the way to its entries, so it reads nothing
+    /// after a policy with no set.
     ///
     /// # Errors
     /// Returns the closed [`ConformanceTrustAdmissionErrorV1`] of the first failing check.
@@ -986,11 +987,11 @@ fn rolls_back(
     let mut rolled_back = !anchored;
     if anchored {
         for pair in policies.windows(2) {
-            let change = nodes
+            let kept = nodes
                 .sets()
-                .diff(pair[0].0.revocation_set_root, pair[1].0.revocation_set_root)
+                .keeps(pair[0].0.revocation_set_root, pair[1].0.revocation_set_root)
                 .map_err(|_| ConformanceTrustAdmissionErrorV1::RevocationSet)?;
-            rolled_back |= !change.removed.is_empty();
+            rolled_back |= !kept;
         }
     }
     Ok(rolled_back)

@@ -1523,9 +1523,15 @@ fn a_revocation_node_is_read_only_when_a_lookup_or_the_keep_rule_needs_it() -> T
             Err(ConformanceArtifactRefusalV1::RevocationSet)
         );
     }
+    // After a policy with no set the keep rule has nothing to read, so only lookups refuse.
     let grown = successor(&first, 2, |p| p.revocation_set_root = Some([0x66; 32]))?;
+    let trust = load(&[&first, &grown], NOW)??;
+    assert_eq!(trust.is_checkpoint_revoked(&[0; 32]), Err(unreadable));
+    // A newer set it cannot read may have dropped an entry of the older one.
+    let kept = with(|p| p.revocation_set_root = revoke(&[KEY_30]))?;
+    let lost = successor(&kept, 2, |p| p.revocation_set_root = Some([0x66; 32]))?;
     assert_eq!(
-        load(&[&first, &grown], NOW)?,
+        load(&[&kept, &lost], NOW)?,
         Err(AdmissionError::RevocationSet)
     );
     // Equal bytes may repeat, other bytes under one digest may not, and bytes too short or too
