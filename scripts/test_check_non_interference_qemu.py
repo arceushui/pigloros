@@ -101,6 +101,18 @@ class CheckNonInterferenceQemuTests(unittest.TestCase):
             (host / "qemu-accelerator.json").unlink()
             self.assertEqual(checker.main(pull_request), 1)
 
+    def test_reads_the_recorded_groups_of_qemu(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            write_valid_evidence(root)
+            held = root / "host" / "qemu-groups"
+            held.write_text("Groups:\t0 \n", encoding="utf-8")
+            with self.assertRaisesRegex(checker.EvidenceError, "supplementary groups"):
+                checker.check_evidence(root, "x86_64", "pull_request")
+            held.unlink()
+            with self.assertRaisesRegex(checker.EvidenceError, "missing evidence file"):
+                checker.check_evidence(root, "x86_64", "pull_request")
+
     def test_missing_nia1_file_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)

@@ -242,6 +242,18 @@ class PluginConformanceQemuCheckerTests(unittest.TestCase):
                 ):
                     checker.check_evidence(root, "x86_64", "pull_request")
 
+    def test_reads_the_recorded_groups_of_qemu(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            write_valid_tree(root)
+            held = root / "host" / "qemu-groups"
+            held.write_text("Groups:\t0 \n", encoding="utf-8")
+            with self.assertRaisesRegex(checker.EvidenceError, "supplementary groups"):
+                checker.check_evidence(root, "x86_64", "pull_request")
+            held.unlink()
+            with self.assertRaisesRegex(checker.EvidenceError, "missing or unreadable"):
+                checker.check_evidence(root, "x86_64", "pull_request")
+
     def test_a_scheduled_run_is_tcg_and_has_no_pr_head(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
