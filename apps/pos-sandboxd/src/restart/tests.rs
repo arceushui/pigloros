@@ -628,6 +628,23 @@ mod cases {
         Ok(())
     }
 
+    /// Each step of a successful reconciliation reported its own timing line.
+    fn assert_every_step_was_timed() {
+        assert_eq!(
+            crate::timing::take_steps(),
+            [
+                "stop attempt units",
+                "observe attempt units absent",
+                "detach attempt roots",
+                "remove orphaned network",
+                "release root devices",
+                "remove reconciled attempts",
+                "prove egress",
+            ]
+            .map(|step| (step, true))
+        );
+    }
+
     #[tokio::test]
     async fn every_previous_runtime_attempt_is_reconciled_with_its_intent_last() -> TestResult {
         if !in_lock_test_process(
@@ -643,6 +660,7 @@ mod cases {
         let probed = Mutex::new(Vec::new());
         let sweeps = AtomicUsize::new(0);
         let survivors = FakeSurvivors::succeeding(&host);
+        crate::timing::take_steps();
         let reconciled = reconcile_with(
             &host.transport,
             recovered,
@@ -666,6 +684,7 @@ mod cases {
             ),
         )
         .await?;
+        assert_every_step_was_timed();
         let expected = (1..=4).map(intent).collect::<Result<Vec<_>, _>>()?;
         assert_eq!(reconciled.attempts(), expected.as_slice());
         // Only the activation marker remains in the registry.
