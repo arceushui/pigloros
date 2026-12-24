@@ -1361,17 +1361,18 @@ def assert_stage_graph(workflow: dict) -> None:
 
 
 # Event, Rust scope and owner-lane scope. Only a pull request can leave a
-# scope out.
+# scope out. A rust scope of None is an output the scope job did not publish.
 GATE_SCENARIOS = tuple(
     (event, rust, owner)
     for event in ("pull_request", "push", "workflow_dispatch")
-    for rust in ("true", "false", "")
+    for rust in ("true", "false", "", None)
     for owner in ("true", "false", "", "unknown")
     if not (event != "pull_request" and rust == "false")
 )
 
 
-def gate_baseline(needs: list[str], event: str, rust: str, owner: str) -> dict[str, str]:
+def gate_baseline(needs: list[str], event: str, rust: str | None,
+                  owner: str) -> dict[str, str]:
     """The result each needed job reports in an all-green run."""
     results = {job: baseline_result(job, rust=rust, event=event) for job in needs}
     if event == "pull_request" and owner == "false":
@@ -1381,11 +1382,12 @@ def gate_baseline(needs: list[str], event: str, rust: str, owner: str) -> dict[s
     return results
 
 
-def run_ci_gate(jobs: dict, results: dict[str, str], *, event: str, rust: str,
+def run_ci_gate(jobs: dict, results: dict[str, str], *, event: str, rust: str | None,
                 owner: str = "true") -> bool:
+    published = {} if rust is None else {"rust": rust}
     return stages.ci_gate_passes(
-        stages.ci_gate_script(jobs), results, event=event, rust=rust,
-        owner_windows=owner, owner_uhid=owner,
+        stages.ci_gate_script(jobs), results, event=event,
+        owner_windows=owner, owner_uhid=owner, **published,
     )
 
 
