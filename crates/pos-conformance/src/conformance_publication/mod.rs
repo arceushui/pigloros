@@ -134,18 +134,20 @@ impl PublishedObjectKindV1 {
 
     /// The store directory and file name of the kind.
     pub(crate) const fn names(self) -> (&'static str, &'static str) {
-        match self {
-            Self::ReportAttestation => ("attestation", "envelope.json"),
-            Self::SubjectArtifact => ("subject", "subject.bin"),
-            Self::Profile => ("profile", "profile.cpf1"),
-            Self::FixtureBundle => ("fixture-bundle", "bundle.cfb1"),
-            Self::EvaluatorBinary => ("evaluator", "evaluator.bin"),
-            Self::EvaluatorRelease => ("evaluator-release", "release.json"),
-            Self::Limitations => ("limitations", "limitations.md"),
-            Self::TrustPolicy => ("trust-policy", "policy.ctp1"),
-            Self::TrustSnapshot => ("trust-snapshot", "snapshot.tps1"),
-            Self::BuildProvenance => ("build-provenance", "provenance.json"),
-        }
+        // In declaration order, which is the order of the discriminants.
+        const NAMES: [(&str, &str); 10] = [
+            ("attestation", "envelope.json"),
+            ("subject", "subject.bin"),
+            ("profile", "profile.cpf1"),
+            ("fixture-bundle", "bundle.cfb1"),
+            ("evaluator", "evaluator.bin"),
+            ("evaluator-release", "release.json"),
+            ("limitations", "limitations.md"),
+            ("trust-policy", "policy.ctp1"),
+            ("trust-snapshot", "snapshot.tps1"),
+            ("build-provenance", "provenance.json"),
+        ];
+        NAMES[self as usize]
     }
 
     /// The artifact kind of a removable object kind.
@@ -621,8 +623,35 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             valid_through: input.valid_through,
         })?;
         let root = writing.manifest_root();
-        let supplied = supplied_history(input.history)?;
+        let (supplied, history) = self.supplied_chain(input)?;
         let profile_digest = supplied.newest.profile_digest;
+        let base_len = history.entries.len() - input.records.len();
+        let listed = self.listed_extension(root, &supplied, &history, base_len)?;
+        let segments = self.check_new_records(root, &history, base_len, input, &admission)?;
+        let published = |outcome, checkpoint| PublishedHistoryV1 {
+            profile_digest,
+            outcome,
+            checkpoint,
+        };
+        let newest_digest = supplied.newest.record_digest;
+        if listed == Some(newest_digest) {
+            return Ok(published(PublicationOutcomeV1::AlreadyPublished, anchor));
+        }
+        let added = &history.entries[base_len..];
+        let content = governance_content(input, added, segments, &supplied, &admission)?;
+        let inserts = BTreeMap::from([(profile_key(&profile_digest), newest_digest)]);
+        let update = self.manifest_update(root, &inserts, &BTreeSet::new())?;
+        self.commit(&writing, content, update, signer)
+            .map(|checkpoint| published(PublicationOutcomeV1::Published, checkpoint))
+    }
+
+    /// The supplied segments and the history they chain to, which must hold at least the added
+    /// records and every supplied segment.
+    fn supplied_chain<'a>(
+        &self,
+        input: &GovernancePublicationV1<'a>,
+    ) -> Result<(SuppliedHistory<'a>, ConformanceHistoryV1), ConformancePublicationErrorV1> {
+        let supplied = supplied_history(input.history)?;
         let load = |digest: &[u8; 32]| self.new_segment(&supplied, digest);
         let history = ConformanceHistoryV1::from_newest_segment(supplied.newest.clone(), load)?;
         // A loaded history always segments again; an empty chain would refuse the publication.
@@ -639,18 +668,42 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         {
             return Err(ConformancePublicationErrorV1::HistoryRecordsMismatch);
         }
-        let base_len = history.entries.len() - count;
-        let base = self.listed_history(root, profile_digest)?;
-        if let Some((newest, published)) = &base {
-            supplied.newest.extends(newest, load)?;
-            if published.entries.len() != base_len
-                && published.entries.len() != history.entries.len()
-            {
-                return Err(ConformancePublicationErrorV1::HistoryRecordsMismatch);
-            }
-        } else if base_len != 0 {
-            return Err(ConformancePublicationErrorV1::HistoryRecordsMismatch);
-        }
+        Ok((supplied, history))
+    }
+
+    /// The newest segment digest the manifest lists for the profile, after checking that the
+    /// supplied history extends it from the first `base_len` entries or already equals it.
+    fn listed_extension(
+        &self,
+        root: Option<[u8; 32]>,
+        supplied: &SuppliedHistory<'_>,
+        history: &ConformanceHistoryV1,
+        base_len: usize,
+    ) -> Result<Option<[u8; 32]>, ConformancePublicationErrorV1> {
+        let mismatch = ConformancePublicationErrorV1::HistoryRecordsMismatch;
+        let Some((newest, published)) =
+            self.listed_history(root, supplied.newest.profile_digest)?
+        else {
+            return (base_len == 0).then_some(None).ok_or(mismatch);
+        };
+        let load = |digest: &[u8; 32]| self.new_segment(supplied, digest);
+        supplied.newest.extends(&newest, load)?;
+        [base_len, history.entries.len()]
+            .contains(&published.entries.len())
+            .then_some(Some(newest.record_digest))
+            .ok_or(mismatch)
+    }
+
+    /// Replay the whole history with the added records and check them, returning the segments
+    /// their lists name.
+    fn check_new_records<'a>(
+        &self,
+        root: Option<[u8; 32]>,
+        history: &ConformanceHistoryV1,
+        base_len: usize,
+        input: &GovernancePublicationV1<'a>,
+        admission: &ConformanceTrustAdmissionV1,
+    ) -> Result<Vec<(StoreEntryV1, &'a [u8])>, ConformancePublicationErrorV1> {
         let mut records = self.stored_records(&history.entries[..base_len])?;
         records.extend(input.records.iter().copied().map(<[u8]>::to_vec));
         let record_refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
@@ -665,31 +718,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             .map(|entry| entry.record_kind)
             .zip(input.records.iter().copied())
             .collect();
-        let segments = self.check_added(root, &added, input.segments, &admission)?;
-        let published = |outcome, checkpoint| PublishedHistoryV1 {
-            profile_digest,
-            outcome,
-            checkpoint,
-        };
-        let newest_digest = supplied.newest.record_digest;
-        if base.is_some_and(|(newest, _)| newest.record_digest == newest_digest) {
-            return Ok(published(PublicationOutcomeV1::AlreadyPublished, anchor));
-        }
-        let mut content = record_content(&history.entries[base_len..], input.records);
-        content.extend(
-            segments
-                .iter()
-                .map(|(entry, bytes)| (*entry, Cow::Borrowed(*bytes))),
-        );
-        content.extend(supplied.bytes.iter().map(|(digest, bytes)| {
-            let entry = history_entry(profile_digest, *digest);
-            (entry, Cow::Borrowed(*bytes))
-        }));
-        content.extend(trust_content(&input.trust, &admission)?);
-        let inserts = BTreeMap::from([(profile_key(&profile_digest), newest_digest)]);
-        let update = self.manifest_update(root, &inserts, &BTreeSet::new())?;
-        self.commit(&writing, content, update, signer)
-            .map(|checkpoint| published(PublicationOutcomeV1::Published, checkpoint))
+        self.check_added(root, &added, input.segments, admission)
     }
 
     /// Sign the next checkpoint over the same manifest with a new validity window, which also
@@ -847,21 +876,32 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             ConformanceWithdrawalV1::from_canonical_cbor,
         );
         for withdrawal in &withdrawals {
-            let digest = withdrawal.withdrawn_report_digest;
-            let record_digest = self
-                .manifest_value(root, &report_key(&digest))?
-                .ok_or(ConformancePublicationErrorV1::ReportNotPublished(digest))?;
-            let index = self.listed_index(digest, record_digest)?;
-            withdrawal
-                .flag(&self.report_cnr1(&index)?)
-                .map_err(ConformancePublicationErrorV1::Governance)?;
-            admission
-                .admit_key(
-                    ConformanceTrustRoleV1::ReportSigning,
-                    &withdrawal.signer_key_id,
-                )
-                .map_err(ConformancePublicationErrorV1::WithdrawalSignerNotAdmitted)?;
+            self.check_withdrawal(root, withdrawal, admission)?;
         }
+        Ok(())
+    }
+
+    /// Check that a withdrawal flags a published report and that its signer is admitted.
+    fn check_withdrawal(
+        &self,
+        root: Option<[u8; 32]>,
+        withdrawal: &ConformanceWithdrawalV1,
+        admission: &ConformanceTrustAdmissionV1,
+    ) -> Result<(), ConformancePublicationErrorV1> {
+        let digest = withdrawal.withdrawn_report_digest;
+        let record_digest = self
+            .manifest_value(root, &report_key(&digest))?
+            .ok_or(ConformancePublicationErrorV1::ReportNotPublished(digest))?;
+        let index = self.listed_index(digest, record_digest)?;
+        withdrawal
+            .flag(&self.report_cnr1(&index)?)
+            .map_err(ConformancePublicationErrorV1::Governance)?;
+        admission
+            .admit_key(
+                ConformanceTrustRoleV1::ReportSigning,
+                &withdrawal.signer_key_id,
+            )
+            .map_err(ConformancePublicationErrorV1::WithdrawalSignerNotAdmitted)?;
         Ok(())
     }
 
@@ -871,6 +911,20 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         root: Option<[u8; 32]>,
         digest: &[u8; 32],
     ) -> Result<Vec<[u8; 32]>, ConformancePublicationErrorV1> {
+        let naming = self.reference_entries(root, digest)?;
+        for (report, record_digest) in &naming {
+            self.listed_index(*report, *record_digest)?;
+        }
+        Ok(naming.into_keys().collect())
+    }
+
+    /// The CPI1 record digest the manifest holds, by report digest, of every report with a
+    /// reference key for `digest`.
+    fn reference_entries(
+        &self,
+        root: Option<[u8; 32]>,
+        digest: &[u8; 32],
+    ) -> Result<BTreeMap<[u8; 32], [u8; 32]>, ConformancePublicationErrorV1> {
         let mut naming = BTreeMap::new();
         for code in REFERENCE_CODES {
             let prefix = reference_prefix(code, digest);
@@ -880,10 +934,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
                 naming.insert(report, record_digest);
             }
         }
-        for (report, record_digest) in &naming {
-            self.listed_index(*report, *record_digest)?;
-        }
-        Ok(naming.into_keys().collect())
+        Ok(naming)
     }
 
     /// The report the stored attestation of an index embeds.
@@ -1038,6 +1089,30 @@ fn record_content<'a>(
             (record, Cow::Borrowed(*bytes))
         })
         .collect()
+}
+
+/// The entries of a governance publication: the added records, the segments their lists name,
+/// the supplied history segments and the trust.
+fn governance_content<'a>(
+    input: &GovernancePublicationV1<'a>,
+    added: &[crate::ConformanceHistoryEntryV1],
+    segments: Vec<(StoreEntryV1, &'a [u8])>,
+    supplied: &SuppliedHistory<'a>,
+    admission: &ConformanceTrustAdmissionV1,
+) -> Result<Vec<Content<'a>>, ConformancePublicationErrorV1> {
+    let mut content = record_content(added, input.records);
+    content.extend(
+        segments
+            .into_iter()
+            .map(|(entry, bytes)| (entry, Cow::Borrowed(bytes))),
+    );
+    let profile_digest = supplied.newest.profile_digest;
+    content.extend(supplied.bytes.iter().map(|(digest, bytes)| {
+        let entry = history_entry(profile_digest, *digest);
+        (entry, Cow::Borrowed(*bytes))
+    }));
+    content.extend(trust_content(&input.trust, admission)?);
+    Ok(content)
 }
 
 /// The CPI1 entry of a verified report under the current policy of `admission`.
@@ -1262,6 +1337,16 @@ fn check_release_and_labels(
     admission: &ConformanceTrustAdmissionV1,
     report: &ConformanceReportV1,
 ) -> Result<(), ConformancePublicationErrorV1> {
+    check_evaluator_evidence(input, admission, report)?;
+    check_labels(report, input.limitations)
+}
+
+/// The signed release and the build provenance of the evaluator must match the report.
+fn check_evaluator_evidence(
+    input: &ReportPublicationV1<'_>,
+    admission: &ConformanceTrustAdmissionV1,
+    report: &ConformanceReportV1,
+) -> Result<(), ConformancePublicationErrorV1> {
     verify_release_for_report(
         input.evaluator_release,
         admission,
@@ -1273,8 +1358,7 @@ fn check_release_and_labels(
         input.build_provenance,
         report,
         input.artifacts.evaluator_binary,
-    )?;
-    check_labels(report, input.limitations)
+    )
 }
 
 /// The sorted, distinct claim layers of a report's cases.

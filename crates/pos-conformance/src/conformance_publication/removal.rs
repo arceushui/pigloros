@@ -450,7 +450,19 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         else {
             return Ok(vec![index_entry]);
         };
-        let index = ConformancePublicationIndexV1::from_canonical_cbor(&bytes)
+        self.indexed_entries(root, &bytes, index_entry, listed)
+    }
+
+    /// The entries to delete for a report whose index, `bytes`, is still stored at
+    /// `index_entry`.
+    fn indexed_entries(
+        &self,
+        root: Option<[u8; 32]>,
+        bytes: &[u8],
+        index_entry: StoreEntryV1,
+        listed: Option<[u8; 32]>,
+    ) -> Result<Vec<StoreEntryV1>, ConformancePublicationErrorV1> {
+        let index = ConformancePublicationIndexV1::from_canonical_cbor(bytes)
             .ok()
             .filter(|index| Some(index.record_digest) == listed)
             .ok_or(ConformancePublicationErrorV1::CheckpointEntryMismatch(

@@ -31,7 +31,7 @@ use crate::{
     hex_digest, sign_history_checkpoint_v1, ConformanceGovernanceErrorV1,
     ConformanceHistoryCheckpointRequestV1, ConformanceHistoryCheckpointV1,
     ConformanceHistoryPredecessorV1, ConformanceHistoryRecordKindV1 as Kind,
-    ConformanceTrustPolicyV1, HistorySignerV1,
+    ConformanceTrustAdmissionV1, ConformanceTrustPolicyV1, HistorySignerV1,
 };
 use pos_core::KeyRegistrySigningPortV1;
 use std::borrow::Cow;
@@ -136,28 +136,10 @@ impl FilesystemPublicationStoreV1 {
         input: &ConformanceStoreInitV1<'_>,
         signer: &mut HistorySignerV1<'_, R>,
     ) -> Result<ConformanceHistoryAnchorV1, ConformancePublicationErrorV1> {
-        check_store_id(input.instance, input.store_id)?;
-        let admission = admission(&input.trust)?;
-        check_chain_start(input.trust.policy_chain)?;
-        let trusted_second = input.trust.pins.trusted_utc_second;
-        admit_history_signer(&admission, trusted_second, signer)?;
-        let request = ConformanceHistoryCheckpointRequestV1 {
-            predecessor: ConformanceHistoryPredecessorV1::Genesis {
-                store_id: input.store_id,
-                store_nonce: input.store_nonce,
-            },
-            manifest_root: None,
-            offline_valid_through: input.valid_through,
-        };
-        let genesis = sign_history_checkpoint_v1(request, &admission, trusted_second, signer)
-            .map_err(checkpoint_error)?;
-        let anchor = ConformanceHistoryAnchorV1::of(&genesis);
-        let mut entries = trust_content(&input.trust, &admission)?;
-        entries.push((
-            StoreEntryV1::Checkpoint(anchor.sequence),
-            Cow::Borrowed(genesis.envelope()),
-        ));
-        publish_store(root, &entries).map(|()| anchor)
+        admit_new_store(input, signer).and_then(|admission| {
+            first_checkpoint(input, &admission, signer)
+                .and_then(|(anchor, entries)| publish_store(root, &entries).map(|()| anchor))
+        })
     }
 
     /// Open the store at `root`.
@@ -180,36 +162,7 @@ impl FilesystemPublicationStoreV1 {
 
     /// The path components of the directory that holds `entry`'s file.
     fn directory(entry: &StoreEntryV1) -> Vec<String> {
-        let (category, name) = match entry {
-            StoreEntryV1::Object(object) => {
-                let (directory, _) = object_names(object.kind);
-                (format!("objects/{directory}"), hex_digest(&object.name))
-            }
-            StoreEntryV1::Record(kind, digest) => (
-                format!("records/{}", store_record_directory(*kind)),
-                hex_digest(digest),
-            ),
-            StoreEntryV1::ReportIndex(digest) => ("reports".to_owned(), hex_digest(digest)),
-            StoreEntryV1::History {
-                profile_digest,
-                record_digest,
-            } => (
-                format!("history/{}", hex_digest(profile_digest)),
-                hex_digest(record_digest),
-            ),
-            StoreEntryV1::Checkpoint(sequence) => (CHECKPOINTS.to_owned(), sequence.to_string()),
-            StoreEntryV1::ManifestNode(digest) => ("manifest".to_owned(), hex_digest(digest)),
-            StoreEntryV1::RevocationNode(digest) => {
-                ("trust-revocation".to_owned(), hex_digest(digest))
-            }
-            StoreEntryV1::Removal {
-                artifact_kind,
-                artifact_digest,
-            } => (
-                format!("removals/{}", artifact_kind.wire_code()),
-                hex_digest(artifact_digest),
-            ),
-        };
+        let (category, name, _) = entry_layout(entry);
         category
             .split('/')
             .map(str::to_owned)
@@ -217,16 +170,8 @@ impl FilesystemPublicationStoreV1 {
             .collect()
     }
 
-    const fn file_name(entry: &StoreEntryV1) -> &'static str {
-        match entry {
-            StoreEntryV1::Object(object) => object_names(object.kind).1,
-            StoreEntryV1::Record(..) => "record.cbor",
-            StoreEntryV1::ReportIndex(_) => "index.cpi1",
-            StoreEntryV1::History { .. } => SEGMENT_FILE,
-            StoreEntryV1::Checkpoint(_) => "checkpoint.json",
-            StoreEntryV1::ManifestNode(_) | StoreEntryV1::RevocationNode(_) => "node.csn1",
-            StoreEntryV1::Removal { .. } => "removal.crm1",
-        }
+    fn file_name(entry: &StoreEntryV1) -> &'static str {
+        entry_layout(entry).2
     }
 
     /// The entry directory below `root`, or `None` when a component does not exist. Every
@@ -268,6 +213,28 @@ impl FilesystemPublicationStoreV1 {
             return Err(ConformancePublicationErrorV1::UnsafeEntry);
         }
         Ok(Some(file))
+    }
+
+    /// The directory at `components`, which `entry` needs to exist.
+    fn existing(
+        &self,
+        components: &[String],
+        entry: &StoreEntryV1,
+    ) -> Result<PathBuf, ConformancePublicationErrorV1> {
+        self.resolve(components, false)?
+            .ok_or(ConformancePublicationErrorV1::ObjectMissing(*entry))
+    }
+
+    /// Delete the directory of `entry` by way of a staging name beside it.
+    fn delete_entry(&self, entry: &StoreEntryV1) -> Result<(), ConformancePublicationErrorV1> {
+        let components = Self::directory(entry);
+        // The parent is resolved first: nothing below a linked directory is touched.
+        let parent = self.existing(&components[..components.len() - 1], entry)?;
+        let staging = parent.join(format!(".removing-{}", components.join("-")));
+        clear_staging(&staging)?;
+        let path = self.existing(&components, entry)?;
+        fs::rename(&path, &staging).map_err(io_error)?;
+        fs::remove_dir_all(&staging).map_err(io_error)
     }
 
     fn read_path(
@@ -335,42 +302,11 @@ impl ConformancePublicationStorePortV1 for FilesystemPublicationStoreV1 {
     }
 
     fn remove(&mut self, entry: &StoreEntryV1) -> Result<(), ConformancePublicationErrorV1> {
-        let removable = match entry {
-            StoreEntryV1::Object(object) => !matches!(
-                object.kind,
-                PublishedObjectKindV1::BuildProvenance
-                    | PublishedObjectKindV1::TrustPolicy
-                    | PublishedObjectKindV1::TrustSnapshot
-            ),
-            StoreEntryV1::ReportIndex(_) => true,
-            StoreEntryV1::Record(..)
-            | StoreEntryV1::History { .. }
-            | StoreEntryV1::Checkpoint(_)
-            | StoreEntryV1::ManifestNode(_)
-            | StoreEntryV1::RevocationNode(_)
-            | StoreEntryV1::Removal { .. } => false,
-        };
-        if !removable {
+        if !is_removable(entry) {
             return Err(ConformancePublicationErrorV1::RemovalForbidden);
         }
         let _writer = self.lock_writer()?;
-        let components = Self::directory(entry);
-        // The parent is resolved first: nothing below a linked directory is touched.
-        let parent = self
-            .resolve(&components[..components.len() - 1], false)?
-            .ok_or(ConformancePublicationErrorV1::ObjectMissing(*entry))?;
-        let staging = parent.join(format!(".removing-{}", components.join("-")));
-        if let Some(metadata) = lstat(&staging)? {
-            if !metadata.is_dir() {
-                return Err(ConformancePublicationErrorV1::UnsafeEntry);
-            }
-            fs::remove_dir_all(&staging).map_err(io_error)?;
-        }
-        let path = self
-            .resolve(&components, false)?
-            .ok_or(ConformancePublicationErrorV1::ObjectMissing(*entry))?;
-        fs::rename(&path, &staging).map_err(io_error)?;
-        fs::remove_dir_all(&staging).map_err(io_error)
+        self.delete_entry(entry)
     }
 
     fn checkpoint_sequences(&self) -> Result<Vec<u64>, ConformancePublicationErrorV1> {
@@ -395,6 +331,122 @@ impl ConformancePublicationStorePortV1 for FilesystemPublicationStoreV1 {
         sequences.sort_unstable();
         Ok(sequences)
     }
+}
+
+/// Check the store id, the trust bundle, the chain start and the history signer of a new store.
+fn admit_new_store<'a, R: KeyRegistrySigningPortV1>(
+    input: &ConformanceStoreInitV1<'a>,
+    signer: &HistorySignerV1<'_, R>,
+) -> Result<ConformanceTrustAdmissionV1<'a>, ConformancePublicationErrorV1> {
+    check_store_id(input.instance, input.store_id)?;
+    let admission = admission(&input.trust)?;
+    check_chain_start(input.trust.policy_chain)?;
+    admit_history_signer(&admission, input.trust.pins.trusted_utc_second, signer)?;
+    Ok(admission)
+}
+
+/// The anchor of a new store's first checkpoint, and the entries the store starts with.
+fn first_checkpoint<'a, R: KeyRegistrySigningPortV1>(
+    input: &ConformanceStoreInitV1<'a>,
+    admission: &ConformanceTrustAdmissionV1<'_>,
+    signer: &mut HistorySignerV1<'_, R>,
+) -> Result<(ConformanceHistoryAnchorV1, Vec<Content<'a>>), ConformancePublicationErrorV1> {
+    let request = ConformanceHistoryCheckpointRequestV1 {
+        predecessor: ConformanceHistoryPredecessorV1::Genesis {
+            store_id: input.store_id,
+            store_nonce: input.store_nonce,
+        },
+        manifest_root: None,
+        offline_valid_through: input.valid_through,
+    };
+    let trusted_second = input.trust.pins.trusted_utc_second;
+    let genesis = sign_history_checkpoint_v1(request, admission, trusted_second, signer)
+        .map_err(checkpoint_error)?;
+    let anchor = ConformanceHistoryAnchorV1::of(&genesis);
+    let mut entries = trust_content(&input.trust, admission)?;
+    entries.push((
+        StoreEntryV1::Checkpoint(anchor.sequence),
+        Cow::Owned(genesis.envelope().to_vec()),
+    ));
+    Ok((anchor, entries))
+}
+
+/// The category directory, entry directory name and file name that store `entry`.
+fn entry_layout(entry: &StoreEntryV1) -> (String, String, &'static str) {
+    match entry {
+        StoreEntryV1::Object(object) => {
+            let (directory, file) = object_names(object.kind);
+            let category = format!("objects/{directory}");
+            (category, hex_digest(&object.name), file)
+        }
+        StoreEntryV1::Record(kind, digest) => (
+            format!("records/{}", store_record_directory(*kind)),
+            hex_digest(digest),
+            "record.cbor",
+        ),
+        StoreEntryV1::ReportIndex(digest) => {
+            ("reports".to_owned(), hex_digest(digest), "index.cpi1")
+        }
+        StoreEntryV1::History {
+            profile_digest,
+            record_digest,
+        } => (
+            format!("history/{}", hex_digest(profile_digest)),
+            hex_digest(record_digest),
+            SEGMENT_FILE,
+        ),
+        StoreEntryV1::Checkpoint(sequence) => (
+            CHECKPOINTS.to_owned(),
+            sequence.to_string(),
+            "checkpoint.json",
+        ),
+        StoreEntryV1::ManifestNode(digest) => {
+            ("manifest".to_owned(), hex_digest(digest), "node.csn1")
+        }
+        StoreEntryV1::RevocationNode(digest) => (
+            "trust-revocation".to_owned(),
+            hex_digest(digest),
+            "node.csn1",
+        ),
+        StoreEntryV1::Removal {
+            artifact_kind,
+            artifact_digest,
+        } => (
+            format!("removals/{}", artifact_kind.wire_code()),
+            hex_digest(artifact_digest),
+            "removal.crm1",
+        ),
+    }
+}
+
+/// Only report indexes and removable objects may be deleted.
+const fn is_removable(entry: &StoreEntryV1) -> bool {
+    match entry {
+        StoreEntryV1::Object(object) => !matches!(
+            object.kind,
+            PublishedObjectKindV1::BuildProvenance
+                | PublishedObjectKindV1::TrustPolicy
+                | PublishedObjectKindV1::TrustSnapshot
+        ),
+        StoreEntryV1::ReportIndex(_) => true,
+        StoreEntryV1::Record(..)
+        | StoreEntryV1::History { .. }
+        | StoreEntryV1::Checkpoint(_)
+        | StoreEntryV1::ManifestNode(_)
+        | StoreEntryV1::RevocationNode(_)
+        | StoreEntryV1::Removal { .. } => false,
+    }
+}
+
+/// Delete the staging directory a stopped removal left at `staging`.
+fn clear_staging(staging: &Path) -> Result<(), ConformancePublicationErrorV1> {
+    let Some(metadata) = lstat(staging)? else {
+        return Ok(());
+    };
+    if !metadata.is_dir() {
+        return Err(ConformancePublicationErrorV1::UnsafeEntry);
+    }
+    fs::remove_dir_all(staging).map_err(io_error)
 }
 
 /// Atomically create the directory `destination` holding `file`.

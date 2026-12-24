@@ -206,13 +206,38 @@ fn init(store: &Path, flags: &Flags) -> Outcome {
         .map(|anchor| format!("{store_id} {}", anchor_words(anchor)))
 }
 
-/// The input files of one report publication.
-struct ReportFiles {
-    envelope: Vec<u8>,
+/// The files a report attestation binds.
+struct ArtifactFiles {
     subject: Vec<u8>,
     profile: Vec<u8>,
     fixture_bundle: Vec<u8>,
     evaluator: Vec<u8>,
+}
+
+impl ArtifactFiles {
+    fn load(flags: &Flags) -> Result<Self, Failure> {
+        Ok(Self {
+            subject: flags.file("subject", MAX_PUBLISHED_OBJECT_BYTES_V1)?,
+            profile: flags.file("profile", MAX_PUBLISHED_PROFILE_BYTES_V1)?,
+            fixture_bundle: flags.file("fixture-bundle", MAX_PUBLISHED_OBJECT_BYTES_V1)?,
+            evaluator: flags.file("evaluator", MAX_PUBLISHED_OBJECT_BYTES_V1)?,
+        })
+    }
+
+    fn bound(&self) -> ReportAttestationArtifactsV1<'_> {
+        ReportAttestationArtifactsV1 {
+            subject_artifact: &self.subject,
+            profile_cpf1: &self.profile,
+            fixture_bundle: &self.fixture_bundle,
+            evaluator_binary: &self.evaluator,
+        }
+    }
+}
+
+/// The input files of one report publication.
+struct ReportFiles {
+    envelope: Vec<u8>,
+    artifacts: ArtifactFiles,
     evaluator_release: Vec<u8>,
     limitations: Vec<u8>,
     build_provenance: Vec<u8>,
@@ -222,10 +247,7 @@ impl ReportFiles {
     fn load(flags: &Flags) -> Result<Self, Failure> {
         Ok(Self {
             envelope: flags.file("envelope", MAX_REPORT_ATTESTATION_BYTES_V1)?,
-            subject: flags.file("subject", MAX_PUBLISHED_OBJECT_BYTES_V1)?,
-            profile: flags.file("profile", MAX_PUBLISHED_PROFILE_BYTES_V1)?,
-            fixture_bundle: flags.file("fixture-bundle", MAX_PUBLISHED_OBJECT_BYTES_V1)?,
-            evaluator: flags.file("evaluator", MAX_PUBLISHED_OBJECT_BYTES_V1)?,
+            artifacts: ArtifactFiles::load(flags)?,
             evaluator_release: flags.file(
                 "evaluator-release",
                 MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
@@ -236,24 +258,41 @@ impl ReportFiles {
     }
 }
 
+/// What every command that writes to an existing store needs beside its own inputs.
+struct WriteContext {
+    trust: TrustFiles,
+    anchor: ConformanceHistoryAnchorV1,
+    signer: SignerFlags,
+    publisher: ConformancePublisherV1<FilesystemPublicationStoreV1>,
+}
+
+impl WriteContext {
+    /// Read the trust, the history pins and the signer, then open the store.
+    fn load(store: &Path, flags: &Flags) -> Result<Self, Failure> {
+        Ok(Self {
+            trust: TrustFiles::load(flags)?,
+            anchor: flags.history_anchor()?,
+            signer: SignerFlags::load(flags)?,
+            publisher: ConformancePublisherV1::new(open(store)?),
+        })
+    }
+}
+
 fn publish_report(store: &Path, flags: &Flags) -> Outcome {
     let files = ReportFiles::load(flags)?;
-    let trust = TrustFiles::load(flags)?;
-    let anchor = flags.history_anchor()?;
-    let mut signer = SignerFlags::load(flags)?;
+    let WriteContext {
+        trust,
+        anchor,
+        mut signer,
+        mut publisher,
+    } = WriteContext::load(store, flags)?;
     let valid_through = signer.valid_through.clone();
-    let mut publisher = ConformancePublisherV1::new(open(store)?);
     trust
         .with(|trust| {
             let input = ReportPublicationV1 {
                 envelope: &files.envelope,
                 evaluator_release: &files.evaluator_release,
-                artifacts: ReportAttestationArtifactsV1 {
-                    subject_artifact: &files.subject,
-                    profile_cpf1: &files.profile,
-                    fixture_bundle: &files.fixture_bundle,
-                    evaluator_binary: &files.evaluator,
-                },
+                artifacts: files.artifacts.bound(),
                 limitations: &files.limitations,
                 build_provenance: &files.build_provenance,
                 trust: *trust,
@@ -325,11 +364,13 @@ fn publish_governance(store: &Path, flags: &Flags) -> Outcome {
     let history_refs = slices(&history);
     let record_refs = slices(&records);
     let segment_refs = slices(&segments);
-    let trust = TrustFiles::load(flags)?;
-    let anchor = flags.history_anchor()?;
-    let mut signer = SignerFlags::load(flags)?;
+    let WriteContext {
+        trust,
+        anchor,
+        mut signer,
+        mut publisher,
+    } = WriteContext::load(store, flags)?;
     let valid_through = signer.valid_through.clone();
-    let mut publisher = ConformancePublisherV1::new(open(store)?);
     trust
         .with(|trust| {
             let input = GovernancePublicationV1 {
@@ -352,23 +393,41 @@ fn publish_governance(store: &Path, flags: &Flags) -> Outcome {
         })
 }
 
+/// The flags that say what `remove` retires.
+struct Retirement {
+    retention_record_digest: [u8; 32],
+    profile_digest: [u8; 32],
+    today: String,
+    current_stable_major: u64,
+}
+
+impl Retirement {
+    fn load(flags: &Flags) -> Result<Self, Failure> {
+        Ok(Self {
+            retention_record_digest: flags.hex("retention-record")?,
+            profile_digest: flags.hex("profile-digest")?,
+            today: flags.text("today")?,
+            current_stable_major: flags.number("current-stable-major")?,
+        })
+    }
+}
+
 fn remove(store: &Path, flags: &Flags) -> Outcome {
-    let retention_record_digest = flags.hex("retention-record")?;
-    let profile_digest = flags.hex("profile-digest")?;
-    let today = flags.text("today")?;
-    let current_stable_major = flags.number("current-stable-major")?;
-    let trust = TrustFiles::load(flags)?;
-    let anchor = flags.history_anchor()?;
-    let mut signer = SignerFlags::load(flags)?;
+    let retirement = Retirement::load(flags)?;
+    let WriteContext {
+        trust,
+        anchor,
+        mut signer,
+        mut publisher,
+    } = WriteContext::load(store, flags)?;
     let valid_through = signer.valid_through.clone();
-    let mut publisher = ConformancePublisherV1::new(open(store)?);
     trust
         .with(|trust| {
             let request = RemovalRequestV1 {
-                retention_record_digest,
-                profile_digest,
-                today: &today,
-                current_stable_major,
+                retention_record_digest: retirement.retention_record_digest,
+                profile_digest: retirement.profile_digest,
+                today: &retirement.today,
+                current_stable_major: retirement.current_stable_major,
                 trust: *trust,
                 anchor,
                 valid_through: &valid_through,
