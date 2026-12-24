@@ -244,7 +244,8 @@ def children(file: Path, mod_rs: bool, test: bool, package: Path) -> list[tuple[
                 index += 3
                 continue
         # A macro repetition such as `$(#[$meta])*` keeps its attribute on the item after it.
-        if not (index < macro_end and kind == "punct" and text in "$()*+?"):
+        metavariable = kind == "word" and stream[index - 1] == ("punct", "$")
+        if not (index < macro_end and (metavariable or (kind == "punct" and text in "$()*+?"))):
             attributes = []
         opening = macro_opening(stream, index)
         if opening is not None:

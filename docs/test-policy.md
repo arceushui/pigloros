@@ -149,12 +149,12 @@ macro or a procedural macro is not seen, nor is one whose `mod` item a macro
 assembles from tokens passed to it (`$keyword $name`, or `paste`).
 
 Each derived source is passed as a repository-relative `--allow` path, so a
-namesake in another package stays scored, and the same list is removed from the trusted baseline.
-An exception the rule cannot prove goes in that script's `REVIEWED_SOURCES`
-with its reason; its tests and `scripts/check_cargo_crap_ci_policy.py` refuse
-any other exclusion. All test cases still execute in the workspace test run.
-Repository `.cargo-crap.toml` files are prohibited so a change cannot suppress
-or truncate the report.
+namesake in another package stays scored, and the same list is removed from the
+trusted baseline. An exception the rule cannot prove goes in that script's
+`REVIEWED_SOURCES` with its reason; its tests and
+`scripts/check_cargo_crap_ci_policy.py` refuse any other exclusion. All test
+cases still execute in the workspace test run. Repository `.cargo-crap.toml`
+files are prohibited so a change cannot suppress or truncate the report.
 
 Each successful `main` cargo-crap job publishes a 90-day baseline artifact named
 for its exact commit. The job starts as soon as hosted coverage (and the native

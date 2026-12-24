@@ -314,6 +314,7 @@ class RefusalTests(Workspace):
             ('include!("\\x78.rs");', "without escapes"),
             ("macro_rules! m { ($p:meta) => { #[$p] mod y; } }", "write the attribute out"),
             ("macro_rules! m { ($($p:meta)*) => { $(#[$p])* mod y; } }", "write the attribute out"),
+            ("macro_rules! m { ($v:vis, $($p:meta)*) => { $(#[$p])* $v mod y; } }", "write the attribute out"),
             ("include!(env!(\"SOMEWHERE\"));", "string literal or under OUT_DIR"),
             ('include!(concat!(env!("HOME"), "/x.rs"));', "string literal or under OUT_DIR"),
             ("macro_rules! m { ($p:literal) => { include!($p); } }", "string literal or under OUT_DIR"),
