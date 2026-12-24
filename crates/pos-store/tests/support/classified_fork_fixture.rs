@@ -577,6 +577,7 @@ impl Spec {
                 evictions: vec![hash(12)],
                 first_tick: self.first_tick,
                 first_tick_drafts: batch(self.drafts.clone())?,
+                declared_observation_digest: Hash::from_bytes([9; 32]),
             },
         )?)
     }

@@ -1108,7 +1108,7 @@ fn a_kept_row_with_an_invalid_identity_is_corrupt() {
     let decode = |bytes: &[u8]| decode_export_events_member_v1(bytes, actor()).map(|_| ());
     assert_eq!(decode(&empty_owner), CORRUPT);
     identity[0] = Cbor::Text("owner-a".to_owned());
-    identity[1] = Cbor::Integer(9.into());
+    identity[1] = Cbor::Integer(10.into());
     signed[11] = Cbor::Array(identity);
     rows[1] = Cbor::Array(signed);
     assert_eq!(

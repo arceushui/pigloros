@@ -6,10 +6,10 @@
 //! and the append it guards are one serialized step.
 
 use pos_core::{
+    counterfactual_requests_timeline,
     store::{EventReadBounds, SeqRange},
-    CanonicalBytes, ErasureHostErrorV1, Event, EventDraft, Kind, TimelineId,
+    CanonicalBytes, ErasureHostErrorV1, Event, EventDraft, Kind,
 };
-use pos_local_erasure_loader::local_principal::derived_timeline;
 use pos_runtime::{ConsentSnapshotReadErrorV1, ErasureExecutionHostV1};
 use ulid::Ulid;
 
@@ -18,19 +18,12 @@ use super::{
     records::{TerminalMarkerV1, MAX_RECORD_BYTES},
 };
 
-const TIMELINE_CONTEXT: &str = "pigloros gateway counterfactual requests timeline v1";
 /// The name the host Timeline is opened with; it is never looked up by it.
 pub const REQUESTS_TIMELINE_NAME: &str = "counterfactual-requests";
 /// The Event type of a claim.
 pub const REQUEST_EVENT_TYPE: &str = "counterfactual.request.v1";
 /// The Event type of a terminal marker.
 pub const TERMINAL_EVENT_TYPE: &str = "counterfactual.terminal.v1";
-
-/// The identity of the host-owned `counterfactual-requests` Timeline.
-#[must_use]
-pub fn counterfactual_requests_timeline() -> TimelineId {
-    derived_timeline(TIMELINE_CONTEXT)
-}
 
 /// Why a command on the host requests Timeline did not run to its answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

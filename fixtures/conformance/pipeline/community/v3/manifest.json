@@ -1,6 +1,6 @@
 {
   "magic": "PCH1",
-  "version": 2,
+  "version": 3,
   "suite": "pigloros.pipeline-community-host",
   "sources": [
     "#489",
@@ -239,7 +239,7 @@
         "community-fails.availability": "Available,Trapped",
         "community-fails.owner": "",
         "community-fails.follows-host-schedule": "true",
-        "community-fails.refusal": "CommunityPlugin(ComponentTrap) host=ComponentTrap { class: Unreachable, reproduction: Unverified }",
+        "community-fails.refusal": "CommunityPlugin(ComponentTrap) host=ComponentTrap class=unreachable",
         "community-recovered.result": "Committed",
         "community-recovered.timeline": "1:parity.first-party,2:prototype.driven",
         "community-recovered.entity": "01040G2081040G2081040G2081,01040G2081040G2081040G2081",
@@ -299,7 +299,7 @@
         "failed.availability": "Trapped,Available",
         "failed.owner": "",
         "failed.follows-host-schedule": "true",
-        "failed.refusal": "CommunityPlugin(ComponentTrap) host=ComponentTrap { class: Unreachable, reproduction: Unverified }",
+        "failed.refusal": "CommunityPlugin(ComponentTrap) host=ComponentTrap class=unreachable",
         "quarantined.result": "Failed",
         "quarantined.timeline": "",
         "quarantined.entity": "",
@@ -1070,7 +1070,7 @@
     },
     {
       "id": "PCF-CPH-019",
-      "title": "The ADR-119 composition boundary transaction on the real worker: a trap the host reports Unverified activates nothing; a revoked primary refuses the pass at its gate, the boundary commits one activation Event and one ledger row and swaps the entry and the host member, and the next pass commits the candidate's Event (relief from the revision 7 deadlock); an owner return to the revoked primary is refused at the trust gate. Air-Gapped results equal Local ones (activation records are trigger code/cause/origin/closing tenure)",
+      "title": "The ADR-119 composition boundary transaction on the real worker: a trap the host reports activates nothing; a revoked primary refuses the pass at its gate, the boundary commits one activation Event and one ledger row and swaps the entry and the host member, and the next pass commits the candidate's Event (relief from the revision 7 deadlock); an owner return to the revoked primary is refused at the trust gate. Air-Gapped results equal Local ones (activation records are trigger code/cause/origin/closing tenure)",
       "sources": [
         "#661",
         "#667",

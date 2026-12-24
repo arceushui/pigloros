@@ -3,8 +3,7 @@
 use pos_core::community_lifecycle::{
     AtomicCommitFailureV1 as Atomic, BundleContentReasonV1 as Content,
     CommunityPluginHostErrorV1 as Host, ComponentTrapClassV1 as Trap, HostFailureClassV1 as Class,
-    RevocationBasisV1 as Revocation, TrapReproductionV1 as Reproduction,
-    TrustDenialBasisV1 as Denial,
+    RevocationBasisV1 as Revocation, TrustDenialBasisV1 as Denial,
 };
 
 #[test]
@@ -88,10 +87,7 @@ fn host_names_preserve_reserved_errors_without_claiming_v1_can_produce_them() {
         (Host::StateMigrationFailed, "StateMigrationFailed", false),
         (Host::GuestDeclaredFailure, "GuestDeclaredFailure", true),
         (
-            Host::ComponentTrap {
-                class: Trap::Other,
-                reproduction: Reproduction::Unverified,
-            },
+            Host::ComponentTrap { class: Trap::Other },
             "ComponentTrap",
             true,
         ),

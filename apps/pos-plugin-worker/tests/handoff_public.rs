@@ -26,7 +26,7 @@ use pos_plugin_supervisor::{
 use pos_runtime::community_plugin_host::{
     AtomicCommitFailureV1, CommunityPassOutcomeV1, CommunityPluginExpectationV1,
     CommunityPluginHostErrorV1, CommunityPluginModeV1, ComponentTrapClassV1, MemberPassV1,
-    PassResultV1, RevocationBasisV1 as Revoke, TrapReproductionV1, TrustDenialBasisV1 as Denial,
+    PassResultV1, RevocationBasisV1 as Revoke, TrustDenialBasisV1 as Denial,
 };
 use support::lane::{
     assert_committed, committed, is_committed, publish, publish_shape, trust_material, Lane,
@@ -180,13 +180,10 @@ const fn revoke(basis: Revoke, name: &'static str) -> Row {
 /// R7-H2 (golden list): every closed name, basis and class of decisions 3 and 5, with the
 /// outcome result the assembler must give for a failure of the pass.
 fn golden() -> Vec<Row> {
-    let trap = |reproduction| Error::ComponentTrap {
+    let trap = Error::ComponentTrap {
         class: ComponentTrapClassV1::Other,
-        reproduction,
     };
     let commit = |failure| Error::AtomicCommitFailed { failure };
-    let unverified = trap(TrapReproductionV1::Unverified);
-    let reproduced = trap(TrapReproductionV1::ReproducedByConformance);
     let operational = commit(AtomicCommitFailureV1::Operational);
     let typed = commit(AtomicCommitFailureV1::DeterministicTypedResult);
     vec![
@@ -207,8 +204,7 @@ fn golden() -> Vec<Row> {
         fail(Error::UnsupportedSchema, "UnsupportedSchema", AUTH),
         fail(Error::StateMigrationFailed, "StateMigrationFailed", AUTH),
         fail(Error::GuestDeclaredFailure, "GuestDeclaredFailure", AUTH),
-        trapped(unverified, OP),
-        trapped(reproduced, AUTH),
+        trapped(trap, OP),
         fail(Error::WorkerCrashed, "WorkerCrashed", OP),
         fail(Error::FuelExhausted, "FuelExhausted", AUTH),
         fail(Error::MemoryLimitExceeded, "MemoryLimitExceeded", AUTH),
