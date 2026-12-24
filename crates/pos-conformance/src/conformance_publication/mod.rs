@@ -22,15 +22,16 @@ use crate::atomic_tree_publication::AtomicPublicationErrorV1;
 use crate::ConformanceWithdrawnReportV1;
 use crate::{
     verify_report_attestation_v1, ClaimLayerV1, ConformanceArtifactKindV1, ConformanceCorrectionV1,
-    ConformanceGovernanceErrorV1, ConformanceHistoryRecordKindV1 as Kind, ConformanceHistoryV1,
-    ConformanceImpactAnalysisV1, ConformanceImpactEffectV1, ConformanceKeyRefusalV1,
-    ConformanceProfileV1, ConformanceReportV1, ConformanceTrustAdmissionErrorV1,
-    ConformanceTrustAdmissionPortV1, ConformanceTrustAdmissionV1, ConformanceTrustAnchorV1,
-    ConformanceTrustRoleV1, ConformanceWithdrawalReasonV1, ConformanceWithdrawalSourceKindV1,
-    ConformanceWithdrawalSourceV1, ConformanceWithdrawalV1, ProfileLifecycleV1,
-    ReportAttestationArtifactsV1, ReportAttestationErrorV1, VerifiedReportAttestationV1,
-    MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1, MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1,
-    MAX_REPORT_ATTESTATION_BYTES_V1, MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
+    ConformanceGovernanceErrorV1, ConformanceHistoryRecordKindV1 as Kind,
+    ConformanceHistorySegmentV1, ConformanceHistoryV1, ConformanceImpactAnalysisV1,
+    ConformanceImpactEffectV1, ConformanceKeyRefusalV1, ConformanceProfileV1, ConformanceReportV1,
+    ConformanceTrustAdmissionErrorV1, ConformanceTrustAdmissionPortV1, ConformanceTrustAdmissionV1,
+    ConformanceTrustAnchorV1, ConformanceTrustRoleV1, ConformanceWithdrawalReasonV1,
+    ConformanceWithdrawalSourceKindV1, ConformanceWithdrawalSourceV1, ConformanceWithdrawalV1,
+    ProfileLifecycleV1, ReportAttestationArtifactsV1, ReportAttestationErrorV1,
+    VerifiedReportAttestationV1, MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1,
+    MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1, MAX_REPORT_ATTESTATION_BYTES_V1,
+    MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
 };
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -467,8 +468,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         input: &GovernancePublicationV1<'_>,
     ) -> Result<PublishedHistoryV1, ConformancePublicationErrorV1> {
         let admission = admission(&input.trust)?;
-        let history = ConformanceHistoryV1::from_canonical_cbor(input.history)
-            .map_err(ConformancePublicationErrorV1::Governance)?;
+        let history = segment_history(input.history)?;
         let published_len = history.entries.len();
         let count = input.records.len();
         if count == 0 || count > published_len {
@@ -799,10 +799,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
                     },
                     MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1,
                 )
-                .and_then(|bytes| {
-                    ConformanceHistoryV1::from_canonical_cbor(&bytes)
-                        .map_err(ConformancePublicationErrorV1::Governance)
-                })
+                .and_then(|bytes| segment_history(&bytes))
                 .and_then(|history| {
                     if history.profile_digest == *profile_digest {
                         Ok(history)
@@ -831,6 +828,18 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             })
             .collect()
     }
+}
+
+/// The history a CHS1 segment holds on its own. The store keeps no earlier segments, so a
+/// segment that names one is refused.
+fn segment_history(bytes: &[u8]) -> Result<ConformanceHistoryV1, ConformancePublicationErrorV1> {
+    ConformanceHistorySegmentV1::from_canonical_cbor(bytes)
+        .and_then(|segment| {
+            ConformanceHistoryV1::from_newest_segment(segment, |_| {
+                Err(ConformanceGovernanceErrorV1::BrokenHistoryLink)
+            })
+        })
+        .map_err(ConformancePublicationErrorV1::Governance)
 }
 
 /// Decode every added record of `kind`. The history replay has already validated every record,

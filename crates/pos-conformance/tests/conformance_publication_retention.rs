@@ -18,7 +18,7 @@ use pos_conformance::{
 };
 use std::fs;
 use std::path::PathBuf;
-use support::publication_fixture::{hex, sweep, tree_snapshot, Inputs, Sandbox, LIMITATIONS};
+use support::publication_fixture::{chs1, hex, sweep, tree_snapshot, Inputs, Sandbox, LIMITATIONS};
 use support::TestResult;
 
 type Publisher = ConformancePublisherV1<FilesystemPublicationStoreV1>;
@@ -47,7 +47,7 @@ fn publish_records<S: ConformancePublicationStorePortV1>(
     history: &ConformanceHistoryV1,
     records: &[&[u8]],
 ) -> TestResult<PublishedHistoryV1> {
-    let history = history.to_canonical_cbor()?;
+    let history = chs1(history)?;
     Ok(inputs.with_bundle(|trust| {
         publisher.publish_governance_v1(&GovernancePublicationV1 {
             history: &history,
@@ -66,8 +66,7 @@ fn retire<S: ConformancePublicationStorePortV1>(
     digest: [u8; 32],
 ) -> TestResult<(ConformanceRetentionV1, ConformanceHistoryV1)> {
     let record = retention(kind, digest)?;
-    let history =
-        ConformanceHistoryV1::new(profile).append(Kind::Retention, record.record_digest)?;
+    let history = ConformanceHistoryV1::new(profile).append(Kind::Retention, record.record_digest);
     publish_records(publisher, inputs, &history, &[&record.to_canonical_cbor()?])?;
     Ok((record, history))
 }
@@ -154,7 +153,7 @@ fn a_retired_report_and_then_its_evaluator_are_removed_after_both_bounds() -> Te
     );
 
     let retired_evaluator = retention(ArtifactKind::EvaluatorBinary, evaluator)?;
-    let history = history.append(Kind::Retention, retired_evaluator.record_digest)?;
+    let history = history.append(Kind::Retention, retired_evaluator.record_digest);
     publish_records(
         &mut publisher,
         &inputs,
@@ -524,8 +523,8 @@ fn a_tombstone_under_another_retention_record_is_a_conflict() -> TestResult {
     let first = retention(ArtifactKind::FixtureBundle, name)?;
     let second = ConformanceRetentionV1::new(name, ArtifactKind::FixtureBundle, "2025-06-01", 0)?;
     let history = ConformanceHistoryV1::new(PROFILE)
-        .append(Kind::Retention, first.record_digest)?
-        .append(Kind::Retention, second.record_digest)?;
+        .append(Kind::Retention, first.record_digest)
+        .append(Kind::Retention, second.record_digest);
     publish_records(
         &mut publisher,
         &inputs,
@@ -580,13 +579,13 @@ fn a_swapped_retention_record_is_refused_before_its_kind_is_judged() -> TestResu
 #[test]
 fn a_history_stored_under_another_profile_is_refused() -> TestResult {
     let (_sandbox, mut publisher, _inputs, mut store) = empty()?;
-    let other = ConformanceHistoryV1::new([6; 32]).append(Kind::Retention, [1; 32])?;
+    let other = ConformanceHistoryV1::new([6; 32]).append(Kind::Retention, [1; 32]);
     store.create(
         &StoreEntryV1::History {
             profile_digest: PROFILE,
             position: 1,
         },
-        &other.to_canonical_cbor()?,
+        &chs1(&other)?,
     )?;
     let record = retention(ArtifactKind::FixtureBundle, [1; 32])?;
     assert_eq!(
@@ -809,8 +808,8 @@ fn a_removed_fixture_bundle_or_profile_cannot_be_published_again() -> TestResult
     let promotion = candidate_promotion(profile);
     let retired_report = retention(ArtifactKind::Report, inputs.report.report_digest)?;
     let mut history = ConformanceHistoryV1::new(profile)
-        .append(Kind::Promotion, promotion.record_digest)?
-        .append(Kind::Retention, retired_report.record_digest)?;
+        .append(Kind::Promotion, promotion.record_digest)
+        .append(Kind::Retention, retired_report.record_digest);
     publish_records(
         &mut publisher,
         &inputs,
@@ -835,7 +834,7 @@ fn a_removed_fixture_bundle_or_profile_cannot_be_published_again() -> TestResult
         ),
     ] {
         let retired = retention(artifact, digest)?;
-        history = history.append(Kind::Retention, retired.record_digest)?;
+        history = history.append(Kind::Retention, retired.record_digest);
         publish_records(
             &mut publisher,
             &inputs,
@@ -920,8 +919,8 @@ fn objects_a_published_report_names_are_still_referenced() -> TestResult {
     let promotion = candidate_promotion(profile);
     let retired_profile = retention(ArtifactKind::ConformanceProfile, profile)?;
     let history = ConformanceHistoryV1::new(profile)
-        .append(Kind::Promotion, promotion.record_digest)?
-        .append(Kind::Retention, retired_profile.record_digest)?;
+        .append(Kind::Promotion, promotion.record_digest)
+        .append(Kind::Retention, retired_profile.record_digest);
     publish_records(
         &mut publisher,
         &inputs,
@@ -1044,8 +1043,8 @@ fn every_port_failure_while_removing_is_refused() -> TestResult {
             let mut store = FilesystemPublicationStoreV1::open_v1(&sandbox.path("store"))?;
             orphan_fixture_bundle(&mut store, b"fixture bundle")?;
             let history = ConformanceHistoryV1::new(profile)
-                .append(Kind::Retention, of_report.record_digest)?
-                .append(Kind::Retention, of_bundle.record_digest)?;
+                .append(Kind::Retention, of_report.record_digest)
+                .append(Kind::Retention, of_bundle.record_digest);
             publish_records(
                 publisher,
                 &inputs,
@@ -1071,14 +1070,13 @@ fn every_port_failure_while_removing_is_refused() -> TestResult {
 fn a_history_naming_a_retention_record_that_is_not_stored_is_refused() -> TestResult {
     let (_sandbox, mut publisher, _inputs, mut store) = empty()?;
     let record = retention(ArtifactKind::FixtureBundle, [1; 32])?;
-    let history =
-        ConformanceHistoryV1::new(PROFILE).append(Kind::Retention, record.record_digest)?;
+    let history = ConformanceHistoryV1::new(PROFILE).append(Kind::Retention, record.record_digest);
     store.create(
         &StoreEntryV1::History {
             profile_digest: PROFILE,
             position: 1,
         },
-        &history.to_canonical_cbor()?,
+        &chs1(&history)?,
     )?;
     let ask = request(&record, PROFILE, "2027-01-01", 2);
     assert_eq!(

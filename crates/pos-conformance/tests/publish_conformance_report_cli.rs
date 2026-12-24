@@ -20,7 +20,8 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::process::Command;
 use support::publication_fixture::{
-    copy_tree, hex, operator, release_envelope, signer_key_id, standard_release, Inputs, Sandbox,
+    chs1, copy_tree, hex, operator, release_envelope, signer_key_id, standard_release, Inputs,
+    Sandbox,
 };
 use support::TestResult;
 
@@ -137,10 +138,7 @@ impl Cli {
         history: &ConformanceHistoryV1,
         record: &[u8],
     ) -> TestResult<Run> {
-        fs::write(
-            self.sandbox.path("history.chs1"),
-            history.to_canonical_cbor()?,
-        )?;
+        fs::write(self.sandbox.path("history.chs1"), chs1(history)?)?;
         fs::write(self.sandbox.path("record.cbor"), record)?;
         let mut arguments = strings(&["publish-governance", store]);
         arguments.extend([
@@ -198,7 +196,7 @@ fn every_command_succeeds_with_one_line_of_output() -> TestResult {
         record
     };
     let first = ConformanceHistoryV1::new(cli.inputs.report.profile_digest)
-        .append(Kind::Withdrawal, withdrawal.record_digest)?;
+        .append(Kind::Withdrawal, withdrawal.record_digest);
     let governed = cli.publish_governance(&store, &first, &withdrawal.to_canonical_cbor()?)?;
     assert_eq!(governed.code, Some(0), "{}", governed.stderr);
     assert_eq!(governed.stdout, format!("{profile} 1 published\n"));
@@ -211,7 +209,7 @@ fn every_command_succeeds_with_one_line_of_output() -> TestResult {
         "2025-01-01",
         0,
     )?;
-    let second = first.append(Kind::Retention, retention.record_digest)?;
+    let second = first.append(Kind::Retention, retention.record_digest);
     let governed = cli.publish_governance(&store, &second, &retention.to_canonical_cbor()?)?;
     assert_eq!(governed.stdout, format!("{profile} 2 published\n"));
     let removed = run(&strings(&[

@@ -101,8 +101,8 @@ pub use conformance_conflict::{
 };
 pub use conformance_correction::{ConformanceCorrectionV1, CONFORMANCE_CORRECTION_MAGIC_V1};
 pub use conformance_history::{
-    ConformanceHistoryEntryV1, ConformanceHistoryStateV1, ConformanceHistoryV1,
-    CONFORMANCE_HISTORY_MAGIC_V1,
+    ConformanceHistoryEntryV1, ConformanceHistorySegmentV1, ConformanceHistoryStateV1,
+    ConformanceHistoryV1, CONFORMANCE_HISTORY_MAGIC_V1,
 };
 pub use conformance_impact_analysis::{
     ConformanceAffectedReportV1, ConformanceImpactAnalysisV1, CONFORMANCE_IMPACT_ANALYSIS_MAGIC_V1,
