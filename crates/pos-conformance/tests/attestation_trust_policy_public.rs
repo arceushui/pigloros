@@ -1,9 +1,5 @@
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 //! ADR-062 Revision 8 slice G2 (#1237): the CTP1 `ConformanceTrustPolicyV1` codec and the CTP1
 //! implementation of `ConformanceTrustAdmissionPortV1`, through their public seams.
-//!
-//! The file name places this suite next to the report attestation suite, before the slow
-//! `bundle_contract_*` suites in `cargo test`'s alphabetical order.
 
 use ciborium::value::Value;
 use ed25519_dalek::{Signer as _, SigningKey};

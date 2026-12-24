@@ -1,0 +1,48 @@
+//! Integration tests of this crate, built as one test program.
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
+
+pub mod support;
+
+mod append_only_governance_records_public;
+mod append_only_promotion_gate_public;
+mod artifact_redaction_public;
+mod atomic_tree_publication_public;
+mod attestation_report_public;
+mod attestation_trust_policy_public;
+mod authoritative_comparison_public;
+mod conformance_publication_evaluator_release;
+mod conformance_publication_governance;
+mod conformance_publication_report;
+mod conformance_publication_retention;
+mod conformance_store_manifest;
+mod counterfactual_checkpoint_public;
+mod counterfactual_dependency_public;
+mod counterfactual_dependency_record_parity_public;
+mod counterfactual_frontier_artifacts_public;
+mod counterfactual_intervention_public;
+mod counterfactual_plan_public;
+mod counterfactual_result_public;
+mod counterfactual_store_port_parity_public;
+mod execution_profile_public;
+mod execution_profile_rules_public;
+mod factual_classification_parity_public;
+mod non_interference_public;
+mod non_interference_report_public;
+mod plugin_fixture_trust_public;
+mod plugin_trust_bridge_public;
+mod provider_adapter_plan_public;
+mod provider_case_manifest_public;
+mod provider_conformance_public;
+mod provider_conformance_report_vector_public;
+mod provider_contract_public;
+mod publish_conformance_report_cli;
+mod recorded_replay_public;
+mod run_evidence_archive_public;
+mod sandbox_provider_contract_malformed_public;
+mod sandbox_provider_provenance_public;
+mod sandbox_provider_validation_public;
+mod sandbox_reconciliation_evidence_public;
+mod systemd_scs1_production_public;
+mod trust_policy_snapshot_public;
+mod verification_preflight_public;
+mod verification_request_public;

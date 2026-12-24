@@ -1,8 +1,10 @@
 #![cfg(target_os = "linux")]
 //! Process tests of the `publish-conformance-report` command line over a real store.
 
-pub mod support;
-
+use crate::support::publication_fixture::{
+    copy_tree, hex, operator, release_envelope, signer_key_id, standard_release, Inputs, Sandbox,
+};
+use crate::support::TestResult;
 use pos_conformance::conformance_publication::{
     ConformancePublicationErrorV1, EvaluatorReleaseErrorV1,
     MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
@@ -19,10 +21,6 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::process::Command;
-use support::publication_fixture::{
-    copy_tree, hex, operator, release_envelope, signer_key_id, standard_release, Inputs, Sandbox,
-};
-use support::TestResult;
 
 struct Run {
     code: Option<i32>,

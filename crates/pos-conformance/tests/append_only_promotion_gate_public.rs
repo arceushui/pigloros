@@ -1,10 +1,7 @@
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 //!
 //! Every fixture is a small synthetic in-memory record built here; nothing materializes an
-//! archive, and the two "implementations" of the positive test are test data, not a claim. The
-//! file name sorts this suite before the slow `bundle_contract_*` suites so mutants of the gate
-//! are killed early in the bounded diff-mutation test phase. Entry and snapshot digests are
-//! recomputed independently with `blake3` and `ciborium`.
+//! archive, and the two "implementations" of the positive test are test data, not a claim.
+//! Entry and snapshot digests are recomputed independently with `blake3` and `ciborium`.
 
 use ciborium::value::Value;
 use ed25519_dalek::{SigningKey, VerifyingKey};

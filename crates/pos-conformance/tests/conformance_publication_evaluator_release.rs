@@ -2,8 +2,12 @@
 //! Public-interface tests for the signed evaluator-release statement and its enforcement when a
 //! report is published and verified from the store.
 
-pub mod support;
-
+use crate::support::publication_fixture::{
+    hex, pins, policy_bytes, registered, release_envelope, signer, standard_release,
+    standard_release_envelope, tree_snapshot, Inputs, Sandbox, EVALUATOR_BINARY,
+    TRUSTED_UTC_SECOND,
+};
+use crate::support::TestResult;
 use ed25519_dalek::SigningKey;
 use pos_conformance::conformance_publication::{
     sign_evaluator_release_v1, verify_evaluator_release_v1, ConformancePublicationErrorV1 as Error,
@@ -23,12 +27,6 @@ use pos_crypto::jcs::JsonV1;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use std::fs;
-use support::publication_fixture::{
-    hex, pins, policy_bytes, registered, release_envelope, signer, standard_release,
-    standard_release_envelope, tree_snapshot, Inputs, Sandbox, EVALUATOR_BINARY,
-    TRUSTED_UTC_SECOND,
-};
-use support::TestResult;
 
 const PREDICATE_TYPE: &str =
     "https://piglor.com/pigloros/attestation/conformance-evaluator-release/v1";

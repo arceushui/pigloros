@@ -2,8 +2,11 @@
 //! Public-interface tests for publishing a signed conformance report to the publication store
 //! and verifying it from the stored bytes alone.
 
-pub mod support;
-
+use crate::support::publication_fixture::{
+    copy_tree, forge_publish, hex, other_signer, pins, policy_bytes, signer_key_id, sweep,
+    tree_snapshot, Inputs, Sandbox, LIMITATIONS, TRUSTED_UTC_SECOND,
+};
+use crate::support::TestResult;
 use ciborium::value::Value;
 use pos_conformance::atomic_tree_publication::AtomicPublicationErrorV1;
 use pos_conformance::conformance_publication::{
@@ -27,11 +30,6 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{symlink, DirBuilderExt};
 use std::path::{Path, PathBuf};
-use support::publication_fixture::{
-    copy_tree, forge_publish, hex, other_signer, pins, policy_bytes, signer_key_id, sweep,
-    tree_snapshot, Inputs, Sandbox, LIMITATIONS, TRUSTED_UTC_SECOND,
-};
-use support::TestResult;
 
 type Publisher = ConformancePublisherV1<FilesystemPublicationStoreV1>;
 

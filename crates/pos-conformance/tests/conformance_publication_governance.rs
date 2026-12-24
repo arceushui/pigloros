@@ -2,8 +2,10 @@
 //! Public-interface tests for corrections, withdrawals and history publication: a report is
 //! never rewritten, and every governance record enters through the append-only history.
 
-pub mod support;
-
+use crate::support::publication_fixture::{
+    signer_key_id, sweep, tree_snapshot, Inputs, Sandbox, LIMITATIONS,
+};
+use crate::support::TestResult;
 use pos_conformance::conformance_publication::{
     ConformancePublicationErrorV1 as Error, ConformancePublicationIndexV1,
     ConformancePublicationStorePortV1, ConformancePublisherV1, CreateOutcomeV1, EvidenceClassV1,
@@ -21,10 +23,6 @@ use pos_conformance::{
     ConformanceWithdrawalSourceV1, ConformanceWithdrawalV1, ImplementationIdentityV1,
     ProfileLifecycleV1,
 };
-use support::publication_fixture::{
-    signer_key_id, sweep, tree_snapshot, Inputs, Sandbox, LIMITATIONS,
-};
-use support::TestResult;
 
 type Publisher = ConformancePublisherV1<FilesystemPublicationStoreV1>;
 

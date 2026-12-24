@@ -1,7 +1,4 @@
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
-//! Every fixture is a small in-memory record; nothing here materializes an archive. The file
-//! name sorts this suite before the slow `bundle_contract_*` suites, so mutants of the
-//! governance modules are killed early in the bounded diff-mutation test phase. The record
+//! Every fixture is a small in-memory record; nothing here materializes an archive. The record
 //! digest and correction subject digest are recomputed here independently with `blake3` and
 //! `ciborium`.
 
