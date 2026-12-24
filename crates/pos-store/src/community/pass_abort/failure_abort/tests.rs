@@ -3,18 +3,20 @@
 //! records it commits and the state it leaves.
 
 use pos_core::community_lifecycle::{
-    community_catalogue_owner_v1, CommunityAbortReasonV1 as Reason, CommunityAbortV1,
-    CommunityArtifactKindV1, CommunityArtifactOperationV1, CommunityArtifactPurposeV1,
-    CommunityAuthorityEvidenceV1, CommunityBudgetQuoteInputV1, CommunityBudgetQuoteV1,
-    CommunityCurrentViewV1, CommunityDueMemberBudgetV1, CommunityDurableProfileV1,
-    CommunityKeyIntentInputV1, CommunityLifecycleErrorV1 as Error, CommunityMaterializationV1,
-    CommunityMemberSlotsV1, CommunityMetadataPolicyV1, CommunityOriginalProvenanceInputV1,
-    CommunityOriginalProvenanceV1, CommunityPassFrontierV1, CommunityPluginHostErrorV1 as Host,
-    CommunityProducerBindingV1, CommunityQuarantineDispositionV1, CommunityQuarantineKeyV1,
-    CommunityQuarantineOutcomeV1, CommunityQuarantineReasonEvidenceV1, CommunityQuarantineReasonV1,
-    CommunityRecordKindsV1, CommunityScopeBindingInputV1, CommunityScopeBindingV1,
-    CommunityScopeCoverageRowsV1, CommunityScopeMembersV1, CommunitySharedCountsV1,
-    CommunityTypedInputRefsV1, ComponentTrapClassV1, TrustDenialBasisV1,
+    community_catalogue_owner_v1, ArtifactRefV1, CommunityAbortReasonV1 as Reason,
+    CommunityAbortV1, CommunityArtifactKindV1, CommunityArtifactOperationV1,
+    CommunityArtifactPurposeV1, CommunityAuthorityEvidenceV1, CommunityBudgetQuoteInputV1,
+    CommunityBudgetQuoteV1, CommunityCurrentViewV1, CommunityDueMemberBudgetV1,
+    CommunityDurableProfileV1, CommunityKeyIntentInputV1, CommunityLifecycleErrorV1 as Error,
+    CommunityMaterializationV1, CommunityMemberSlotsV1, CommunityMetadataPolicyV1,
+    CommunityOriginalProvenanceInputV1, CommunityOriginalProvenanceV1, CommunityPassFrontierV1,
+    CommunityPluginHostErrorV1 as Host, CommunityPreparedInvocationInputV1,
+    CommunityPreparedInvocationV1, CommunityProducerBindingV1, CommunityQuarantineDispositionV1,
+    CommunityQuarantineKeyV1, CommunityQuarantineOutcomeV1, CommunityQuarantineReasonEvidenceV1,
+    CommunityQuarantineReasonV1, CommunityRecordKindsV1, CommunityScopeBindingInputV1,
+    CommunityScopeBindingV1, CommunityScopeCoverageRowsV1, CommunityScopeMembersV1,
+    CommunitySharedCountsV1, CommunityTypedInputRefsV1, ComponentTrapClassV1, TimelinePositionV1,
+    TrustDenialBasisV1,
 };
 use pos_core::{ArtifactRegistrationPersistencePortV1, AuthorityTrustRootSealV1, Hash};
 
@@ -46,6 +48,8 @@ use crate::community_initialization_fixture::{
     hash, metadata_authority, metadata_registry, profile_until, target, Fallible, GENERATION,
     HORIZON, INCARNATION, INSTALLED_CATALOGUE, NATIVE_PROFILE, NOW,
 };
+
+mod trap_retention;
 
 /// The trust-root seal of the test composition.
 const SEAL: AuthorityTrustRootSealV1 = AuthorityTrustRootSealV1::for_composition_root();
@@ -186,8 +190,47 @@ fn scope_and_horizon(case: &Case) -> Fallible<(ScopeBytes, u64)> {
     scope_bytes(&profile, (None, 90)).map(|bytes| (bytes, horizon))
 }
 
-/// Give the reserved pass its second due member, the quote of `bytes` and
-/// the failure cohort key `Reserve` provisions.
+/// The observation and prior-State bytes of each prepared invocation.
+const PAYLOAD: [u8; 16] = [7; 16];
+
+/// The invocation prepared for `member`, as the live call holds it.
+fn prepared(member: Hash) -> Fallible<CommunityPreparedInvocationV1<'static>> {
+    let reference = ArtifactRefV1 {
+        schema_id: 3,
+        byte_length: 4,
+        digest: [5; 32],
+    };
+    Ok(CommunityPreparedInvocationV1::new(
+        CommunityPreparedInvocationInputV1 {
+            member_binding_digest: member,
+            invocation_id: [6; 16],
+            timeline_position: TimelinePositionV1 {
+                timeline_id: target().inner().to_bytes(),
+                seq: 7,
+                tick: 5,
+                scheduler_position: 0,
+            },
+            output_base_ordinal: 2,
+            principal_ref: reference,
+            authorization_ref: reference,
+            observation_snapshot_ref: reference,
+            observation_bytes: &PAYLOAD,
+            prior_state_schema_digest: [6; 32],
+            prior_state_bytes: &PAYLOAD,
+            execution_profile_digest: [9; 32],
+            trust_policy_snapshot_digest: [12; 32],
+            deterministic_budget_id: "budget-a",
+            deterministic_random_domain: [13; 32],
+            provenance_root: [14; 32],
+            simulation_time: 1000,
+            watchdog_epochs: 0,
+        },
+    )?)
+}
+
+/// Give the reserved pass its second due member, the quote of `bytes`, both
+/// members' prepared invocations and the failure cohort key `Reserve`
+/// provisions.
 fn adopt(case: &mut Case, bytes: &ScopeBytes, horizon: u64) -> TestResult {
     let key = cohort_key(horizon, cohort_kinds())?;
     let domain = case.domain_mut();
@@ -196,10 +239,11 @@ fn adopt(case: &mut Case, bytes: &ScopeBytes, horizon: u64) -> TestResult {
         .get_mut(&(target(), OPERATION))
         .ok_or("no pass")?;
     record.reserved.cbq1_digest = bytes.quote_digest;
+    record.reserved.members[0].cin1_digest = prepared(MEMBER_ZERO)?.digest();
     record.reserved.members.push(CommunityPassMemberDigestsV1 {
         roster_index: 1,
         cmb1_digest: MEMBER_ONE,
-        cin1_digest: hash(96),
+        cin1_digest: prepared(MEMBER_ONE)?.digest(),
         trust_policy_snapshot_digest: hash(97),
     });
     domain.keys.insert(COHORT_ID, key);
@@ -306,6 +350,8 @@ fn with_call<T>(
         },
     };
     let failure = CommunityPassAbortFailureV1::new(&SEAL, input);
+    let invocations = [prepared(MEMBER_ZERO)?, prepared(MEMBER_ONE)?];
+    let [zero, one] = &invocations;
     let world = &mut case.domain.world;
     Ok(run(
         &mut world.domain,
@@ -315,6 +361,7 @@ fn with_call<T>(
         CommunityPassAbortFailureCallV1 {
             failure: &failure,
             scope: bytes.scope(),
+            prepared_invocations: &[zero, one],
         },
     ))
 }

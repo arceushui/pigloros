@@ -12,7 +12,7 @@
 use pos_core::community_lifecycle::{
     community_catalogue_owner_v1, CommunityLifecycleErrorV1 as Error,
 };
-use pos_core::ArtifactRegistrationCatalogRowV1;
+use pos_core::{ArtifactRegistrationCatalogRowV1, TimelineId};
 
 use super::MemoryStore;
 use crate::community::CommunityArtifactBatchV1;
@@ -63,28 +63,54 @@ impl MemoryStore {
                 if taken {
                     return Err(Error::Conflict);
                 }
-                let bindings = rows
-                    .iter()
-                    .map(|row| (timeline, row.registration_address()))
-                    .collect();
-                self.count_erasure_bindings(&bindings, rows.iter());
-                for row in rows {
-                    let address = row.registration_address();
-                    self.artifact_registration_identities.insert(
-                        (*row.owner_id(), row.artifact_class(), row.artifact_digest()),
-                        address,
-                    );
-                    self.artifact_registration_timelines
-                        .insert((timeline, address));
-                    self.artifact_registrations.insert(address, row);
-                }
+                self.publish_community_rows(timeline, rows);
                 Ok(())
             })
+    }
+
+    /// Catalogue `rows` under `timeline`. The caller has established that no
+    /// address or artifact identity among them is already taken, as a row
+    /// sealed under a key of its own cannot be.
+    pub(crate) fn publish_community_rows(
+        &mut self,
+        timeline: TimelineId,
+        rows: Vec<ArtifactRegistrationCatalogRowV1>,
+    ) {
+        let bindings = rows
+            .iter()
+            .map(|row| (timeline, row.registration_address()))
+            .collect();
+        self.count_erasure_bindings(&bindings, rows.iter());
+        for row in rows {
+            let address = row.registration_address();
+            self.artifact_registration_identities.insert(
+                (*row.owner_id(), row.artifact_class(), row.artifact_digest()),
+                address,
+            );
+            self.artifact_registration_timelines
+                .insert((timeline, address));
+            self.artifact_registrations.insert(address, row);
+        }
     }
 }
 
 #[cfg(test)]
 impl MemoryStore {
+    /// The exact bytes catalogued under `timeline` for the artifact `digest`,
+    /// so a test can open a published envelope.
+    pub(crate) fn community_artifact_for_test(
+        &self,
+        timeline: TimelineId,
+        digest: pos_core::Hash,
+    ) -> Option<&ArtifactRegistrationCatalogRowV1> {
+        self.artifact_registrations.values().find(|row| {
+            row.artifact_digest() == digest
+                && self
+                    .artifact_registration_timelines
+                    .contains(&(timeline, row.registration_address()))
+        })
+    }
+
     /// Drop the address index only, keeping the identity index, so a test
     /// can show that an already catalogued artifact identity alone refuses a
     /// batch.

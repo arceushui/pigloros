@@ -29,7 +29,8 @@ use pos_core::community_lifecycle::{
     CommunityArtifactOperationV1, CommunityBudgetQuoteV1, CommunityGenerationAdmissionV1,
     CommunityLifecycleErrorV1 as Error, CommunityMetadataSchemaV1, CommunityMetadataScopeInputV1,
     CommunityMetadataScopeV1, CommunityOriginalProvenanceV1, CommunityOwnerBindingV1,
-    CommunityQuarantineDeltaRowV1, CommunityScopeBindingV1, CommunityScopeMembersV1,
+    CommunityPluginHostErrorV1, CommunityPreparedInvocationV1, CommunityQuarantineDeltaRowV1,
+    CommunityScopeBindingV1, CommunityScopeMembersV1,
 };
 use pos_core::trusted_clock::TrustedClockReservationV1;
 use pos_core::{
@@ -53,10 +54,11 @@ use super::super::quarantine::{
 };
 use super::super::sealer::SealedMetadataV1;
 use super::super::store_domain::CommunityStoreDomainV1;
+use super::super::trap_retention::{StagedTrapInputsV1, TrapPassV1, TrappedMemberV1};
 use super::super::vault::VaultKeyV1;
 use super::failure::{
     check_roster_order, check_shape, derive_failure, CommunityPassAbortFailureInputV1,
-    CommunityPassAbortFailureV1, DerivedFailureV1,
+    CommunityPassAbortFailureV1, DerivedFailureV1, InvocationRecordV1,
 };
 use super::operator::{CommunityPassAbortReceiptV1, MetadataWriteV1};
 use super::{
@@ -86,6 +88,9 @@ pub struct CommunityPassAbortFailureCallV1<'a> {
     pub failure: &'a CommunityPassAbortFailureV1<'a>,
     /// The pass scope bytes of the live call.
     pub scope: CommunityPassAbortScopeV1<'a>,
+    /// The prepared invocations of the live call. The Abort retains those of
+    /// trapped members.
+    pub prepared_invocations: &'a [&'a CommunityPreparedInvocationV1<'a>],
 }
 
 /// The schema and canonical bytes of each record an Abort seals, in order.
@@ -108,6 +113,8 @@ struct StagedFailureAbortV1 {
     cohort_key: [u8; 16],
     /// The pending entry's rows the Abort registers: the CFO1 and its CFI1s.
     rows: u64,
+    /// The retained inputs of the trapped members.
+    trap_inputs: StagedTrapInputsV1,
     read_selection: Hash,
     inventory_generation: u64,
 }
@@ -138,6 +145,7 @@ struct FailureFactsV1<'a> {
     /// `H(CSB1)`, `H(CPV1)` and the COB1 digest.
     commitments: (Hash, Hash, Hash),
     scope: CommunityPassAbortScopeV1<'a>,
+    prepared: &'a [&'a CommunityPreparedInvocationV1<'a>],
 }
 
 impl MemoryCommunityDomainV1 {
@@ -262,6 +270,7 @@ impl MemoryCommunityDomainV1 {
             bound: abort_bound,
             commitments,
             scope: call.scope,
+            prepared: call.prepared_invocations,
         };
         self.stage_failure_abort(seal, lifecycle, &facts)
             .map(|staged| PreparedFailureV1::Staged(Box::new(staged), reservation, bound))
@@ -550,8 +559,12 @@ impl MemoryCommunityDomainV1 {
         let metadata_key = facts.record.reserved.metadata_key;
         let cohort_key = facts.record.reserved.failure_cohort_key;
         let inventory_generation = CommunityStoreDomainV1::inventory_generation(self);
-        let (admissions, mut sealed_plaintexts) =
-            self.failure_metadata(seal, lifecycle, facts, (&records, (&abort, abort_digest)))?;
+        let ((admissions, mut sealed_plaintexts), trap_inputs) = self
+            .failure_metadata(seal, lifecycle, facts, (&records, (&abort, abort_digest)))
+            .and_then(|metadata| {
+                self.failure_trap_inputs(facts)
+                    .map(|trap_inputs| (metadata, trap_inputs))
+            })?;
         let quarantine_base = sealed_plaintexts.len();
         for apply in &quarantine {
             sealed_plaintexts.push((CommunityMetadataSchemaV1::Cqc1, apply.request.clone()));
@@ -587,10 +600,32 @@ impl MemoryCommunityDomainV1 {
             quarantine_base,
             cohort_key,
             rows: 1 + facts.derived.invocations.len() as u64,
+            trap_inputs,
             read_selection: facts.fenced.selection_address,
             inventory_generation,
         })
     }
+}
+
+/// The trapped member `invocation` records, when its failure is a component
+/// trap.
+fn trapped_member(
+    record: &CommunityPassRecordV1,
+    invocation: &InvocationRecordV1,
+) -> Option<TrappedMemberV1> {
+    let CommunityPluginHostErrorV1::ComponentTrap { class } = invocation.host_failure else {
+        return None;
+    };
+    record
+        .reserved
+        .members
+        .iter()
+        .find(|member| member.cmb1_digest == invocation.member)
+        .map(|member| TrappedMemberV1 {
+            invocation_failure_digest: invocation.digest,
+            member: *member,
+            trap_class: class,
+        })
 }
 
 /// Reason 3 and reason 2 code 1 give 12 in V1 (R15.3(3), owner decision
@@ -681,6 +716,25 @@ fn quarantine_delta(applies: &[QuarantineApplyV1]) -> Result<Option<Hash>, Error
 }
 
 impl MemoryCommunityDomainV1 {
+    /// The retained input of each failure that is a component trap.
+    fn failure_trap_inputs(&self, facts: &FailureFactsV1<'_>) -> Result<StagedTrapInputsV1, Error> {
+        let pass = TrapPassV1 {
+            pass_key: facts.record.reserved.reservation.pass_key,
+            scope_cover_digest: facts.commitments.0,
+            evidence_not_after_micros: facts.horizon,
+            cohort_key: facts.record.reserved.failure_cohort_key,
+            roster: facts.context.profile.as_input().roster,
+            prepared: facts.prepared,
+        };
+        let trapped: Vec<TrappedMemberV1> = facts
+            .derived
+            .invocations
+            .iter()
+            .filter_map(|invocation| trapped_member(&facts.record, invocation))
+            .collect();
+        self.stage_trap_inputs(pass, &trapped)
+    }
+
     /// The in-Abort `SetReason` of each failure that carries a control
     /// identity.
     fn quarantine_applies(
@@ -786,8 +840,10 @@ impl MemoryCommunityDomainV1 {
             &staged.scope,
             &staged.plaintexts,
         )?;
-        self.store.commit_community_artifact_batch(&staged.batch)?;
+        self.register_trap_keys(&staged.trap_inputs)
+            .and_then(|()| self.store.commit_community_artifact_batch(&staged.batch))?;
         self.apply_abort(seal, &token).map(|()| {
+            self.publish_trap_inputs(staged.key, std::mem::take(&mut staged.trap_inputs));
             self.close_pass_metadata_key(staged.committed.metadata_key);
             self.close_pass_metadata_key(staged.cohort_key);
             self.close_reserve_cohort_keys(staged.key);
