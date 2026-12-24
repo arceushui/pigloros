@@ -2,6 +2,7 @@ use std::convert::Infallible;
 
 use ciborium::Value;
 use rand::rand_core::{TryCryptoRng, TryRng};
+use zeroize::Zeroizing;
 
 use super::{
     array, at, broken_shared_rules, checking_key, expected_error, hex, recovery_key, to_bytes,
@@ -9,8 +10,8 @@ use super::{
 };
 use crate::resident::copy::{
     hpke_seal, open_resident_copy_v1, pad, resident_copy_digest_v1, seal_resident_copy_v1,
-    seal_with_entropy, seal_with_rng, sign, unpad, verify_resident_copy_v1, ResidentCopyHeaderV1,
-    MAX_RESIDENT_COPY_BYTES,
+    seal_with_entropy, seal_with_rng, sign, unpad, verify_resident_copy_v1, DrawnBytes,
+    ResidentCopyHeaderV1, MAX_RESIDENT_COPY_BYTES,
 };
 use crate::resident::key_file::{encode_shared, ResidentSharedPartV1};
 use crate::resident::keys::{ResidentRecoveryKeyV1, ResidentSigningSeedV1};
@@ -57,6 +58,23 @@ impl TryCryptoRng for Repeated {}
 
 fn vector_copy() -> Result<Vec<u8>, ResidentErrorV1> {
     seal_with_rng(&vector_file()?, &mut Repeated(0xe1))
+}
+
+#[test]
+fn the_operating_system_bytes_are_the_key_material() -> TestResult {
+    let sealed = seal_with_entropy(&vector_file()?, |bytes| {
+        bytes.fill(0xe1);
+        Ok(())
+    })?;
+    assert_eq!(sealed, vector_copy()?);
+    Ok(())
+}
+
+#[test]
+fn the_drawn_bytes_are_handed_out_as_they_are() {
+    let mut drawn = DrawnBytes(Zeroizing::new(super::counting_bytes()));
+    assert_eq!(drawn.try_next_u32(), Ok(0x0302_0100));
+    assert_eq!(drawn.try_next_u64(), Ok(0x0706_0504_0302_0100));
 }
 
 #[test]

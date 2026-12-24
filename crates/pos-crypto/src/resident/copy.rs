@@ -6,14 +6,17 @@ use hpke::{
     aead::ChaCha20Poly1305, kdf::HkdfSha256, kem::X25519HkdfSha256, setup_receiver,
     setup_sender_with_rng, Deserializable, Kem, OpModeR, OpModeS, Serializable,
 };
-use rand::{rngs::StdRng, CryptoRng, SeedableRng};
+use std::convert::Infallible;
+
+use rand::rand_core::{TryCryptoRng, TryRng};
+use rand::CryptoRng;
 use zeroize::Zeroizing;
 
 use super::key_file::{decode_shared, encode_shared, ResidentKeyFileV1, ResidentSharedPartV1};
 use super::keys::{ResidentCheckingKeyV1, ResidentRecoveryKeyV1, ResidentRecoveryPublicKeyV1};
 use super::{
-    domain_hash, encoded, entropy, expected, length_prefixed, read_id, read_magic, require, Cbor,
-    Out, ResidentErrorV1, ResidentHolderV1,
+    domain_hash, encoded, expected, length_prefixed, read_id, read_magic, require, Cbor, Out,
+    ResidentErrorV1, ResidentHolderV1,
 };
 
 /// The longest copy that a reader accepts.
@@ -52,8 +55,39 @@ pub(crate) fn seal_with_entropy(
     file: &ResidentKeyFileV1,
     random: fn(&mut [u8]) -> Result<(), getrandom::Error>,
 ) -> Result<Vec<u8>, ResidentErrorV1> {
-    entropy(random).and_then(|seed| seal_with_rng(file, &mut StdRng::from_seed(seed)))
+    let mut drawn = DrawnBytes(Zeroizing::new([0; 32]));
+    random(drawn.0.as_mut_slice()).map_err(|_| ResidentErrorV1::EntropyUnavailable)?;
+    seal_with_rng(file, &mut drawn)
 }
+
+/// The operating-system bytes of one seal, wiped when dropped. HPKE asks for
+/// its 32 bytes of key material once, so it gets exactly these.
+pub(crate) struct DrawnBytes(pub(crate) Zeroizing<[u8; 32]>);
+
+impl TryRng for DrawnBytes {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Infallible> {
+        let mut word = [0; 4];
+        self.try_fill_bytes(&mut word)
+            .map(|()| u32::from_le_bytes(word))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Infallible> {
+        let mut word = [0; 8];
+        self.try_fill_bytes(&mut word)
+            .map(|()| u64::from_le_bytes(word))
+    }
+
+    fn try_fill_bytes(&mut self, destination: &mut [u8]) -> Result<(), Infallible> {
+        for (to, from) in destination.iter_mut().zip(self.0.iter().cycle()) {
+            *to = *from;
+        }
+        Ok(())
+    }
+}
+
+impl TryCryptoRng for DrawnBytes {}
 
 pub(crate) fn seal_with_rng(
     file: &ResidentKeyFileV1,
