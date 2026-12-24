@@ -39,6 +39,7 @@ def check_evidence(root: pathlib.Path, architecture: str, event: str) -> None:
         qemu_accelerator.check(
             read_text(host / qemu_accelerator.RECORD),
             [arg for arg in argv if arg],
+            read_text(host / "qemu-groups"),
             read_text(host / "qemu-query-kvm.json"),
             architecture,
             event,

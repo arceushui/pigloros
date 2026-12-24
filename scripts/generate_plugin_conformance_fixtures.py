@@ -1648,7 +1648,7 @@ def execution_result(context: Context, oracle: bytes) -> dict[str, object]:
     """The verifier-accepted execution result of one family (hosted Sandbox Provider dev/test).
 
     Flips a record only when the evaluator passes the case in both the Local and the Air-Gapped
-    ExecutionProfile run under the dual-architecture hosted QEMU TCG Sandbox Provider lane. A pass
+    ExecutionProfile run under the dual-architecture hosted QEMU Sandbox Provider lane. A pass
     means the subject output is the exact oracle member, so the actual digest is the BLAKE3 of the
     oracle bytes, or the subject failure is the oracle's, so the actual error is its code. Both
     follow from the oracle alone; the record has no time.

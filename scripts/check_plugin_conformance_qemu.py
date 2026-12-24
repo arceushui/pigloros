@@ -170,6 +170,7 @@ def check_closure_metadata(
 
 def check_provenance(text: str, event: str) -> None:
     commits: dict[str, str] = {}
+    parents: list[str] = []
     file_count = 0
     for line in text.splitlines():
         parts = line.split("\t")
@@ -177,6 +178,8 @@ def check_provenance(text: str, event: str) -> None:
             if not SHA1_RE.match(parts[1]):
                 raise EvidenceError(f"malformed {parts[0]} in host/provenance: {parts[1]!r}")
             commits[parts[0]] = parts[1]
+        elif len(parts) == 2 and parts[0] == "merge-parent" and SHA1_RE.match(parts[1]):
+            parents.append(parts[1])
         elif len(parts) == 3 and parts[0] == "file":
             if not SHA256_RE.match(parts[2]) or parts[2] == ZERO_SHA256:
                 raise EvidenceError(f"malformed file digest in host/provenance: {line!r}")
@@ -186,6 +189,12 @@ def check_provenance(text: str, event: str) -> None:
         required.add("pr-head-sha")
     if set(commits.keys()) != required or file_count == 0:
         raise EvidenceError("host/provenance missing required commit SHAs or file digests")
+    if event != "pull_request":
+        if parents:
+            raise EvidenceError("host/provenance names merge parents outside a pull request")
+    # pull_request tests refs/pull/N/merge: base first, pull request head second.
+    elif len(parents) != 2 or parents[1] != commits["pr-head-sha"]:
+        raise EvidenceError("the tested commit is not the merge of the recorded pull request head")
 
 
 def check_runner(text: str, architecture: str) -> None:
@@ -294,6 +303,7 @@ def check_evidence(evidence_dir: pathlib.Path, architecture: str, event: str) ->
         qemu_accelerator.check(
             read_text(host / qemu_accelerator.RECORD),
             args,
+            read_text(host / "qemu-groups"),
             read_text(host / "qemu-query-kvm.json"),
             architecture,
             event,

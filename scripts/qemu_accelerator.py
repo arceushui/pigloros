@@ -2,7 +2,8 @@
 """Select and verify the accelerator of the non-interference and plugin guests.
 
 The producers select once, before boot, and record the choice. The evidence
-checkers require the record, QEMU's argv and QEMU's `query-kvm` answer to agree.
+checkers require the record, QEMU's argv, its supplementary groups and its
+`query-kvm` answer to agree.
 
 KVM is usable when a process with the user and groups QEMU gets can open
 /dev/kvm read-write and create a virtual machine through it.
@@ -107,9 +108,16 @@ def warning(record: dict) -> str | None:
     return f"::warning::KVM is not usable ({record['reason']}): this guest runs under TCG."
 
 
+def unique_keys(pairs: list[tuple[str, object]]) -> dict:
+    payload = dict(pairs)
+    if len(payload) != len(pairs):
+        raise AcceleratorError(f"duplicate JSON key in {[key for key, _ in pairs]}")
+    return payload
+
+
 def json_object(name: str, text: str) -> dict:
     try:
-        payload = json.loads(text)
+        payload = json.loads(text, object_pairs_hook=unique_keys)
     except json.JSONDecodeError as error:
         raise AcceleratorError(f"invalid JSON in {name}: {error}") from error
     if not isinstance(payload, dict):
@@ -171,9 +179,18 @@ def check_query_kvm(text: str, accelerator: str) -> None:
         raise AcceleratorError(f"QEMU did not report {accelerator} (query-kvm returned {payload!r})")
 
 
-def check(record_text: str, args: list[str], query_text: str, architecture: str,
-          event: str) -> str:
+def check_groups(status: str, group: int | None) -> None:
+    """Require QEMU's `Groups:` line to hold exactly the recorded group, or nothing."""
+    expected = [] if group is None else [str(group)]
+    fields = status.split()
+    if fields[:1] != ["Groups:"] or fields[1:] != expected:
+        raise AcceleratorError(f"QEMU's supplementary groups are not {expected}: {status!r}")
+
+
+def check(record_text: str, args: list[str], status_text: str, query_text: str,
+          architecture: str, event: str) -> str:
     accelerator = check_record(record_text, architecture, event)
+    check_groups(status_text, json_object(RECORD, record_text)["group"])
     check_argv(args, accelerator)
     check_query_kvm(query_text, accelerator)
     return accelerator

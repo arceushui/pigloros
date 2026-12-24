@@ -112,6 +112,7 @@ jobs:
       - name: Build the pinned guest and record its store identities
         run: bash scripts/qemu-non-interference.sh build "${EVIDENCE_ARCHITECTURE}" "${RUNNER_TEMP}/non-interference-qemu"
       - name: Boot the guest under QEMU without network
+        id: boot
         run: bash scripts/qemu-non-interference.sh boot "${EVIDENCE_ARCHITECTURE}" "${RUNNER_TEMP}/non-interference-qemu"
       - name: Check the recorded evidence
         run: >
@@ -124,7 +125,7 @@ jobs:
       - name: Publish the hashed evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: non-interference-qemu-${{ matrix.architecture }}-${{ github.sha }}-${{ github.run_attempt }}
+          name: non-interference-qemu-${{ matrix.architecture }}-${{ github.sha }}-${{ github.run_attempt }}-${{ steps.boot.outputs.accelerator || 'unselected' }}
           path: ${{ runner.temp }}/non-interference-qemu/
           if-no-files-found: error
           retention-days: 90
@@ -132,7 +133,7 @@ jobs:
         if: ${{ !success() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: non-interference-qemu-diagnostics-${{ matrix.architecture }}-${{ github.sha }}-${{ github.run_attempt }}
+          name: non-interference-qemu-diagnostics-${{ matrix.architecture }}-${{ github.sha }}-${{ github.run_attempt }}-${{ steps.boot.outputs.accelerator || 'unselected' }}
           path: ${{ runner.temp }}/non-interference-qemu/
           if-no-files-found: ignore
           retention-days: 7

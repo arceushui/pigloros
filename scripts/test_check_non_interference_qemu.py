@@ -33,6 +33,7 @@ def write_valid_evidence(root: pathlib.Path, arch: str = "x86_64") -> None:
     (host / "qemu-argv").write_bytes(b"qemu\x00-accel\x00tcg\x00")
     reason = "dev-kvm-absent" if arch == "x86_64" else "aarch64"
     write_record(root, "tcg", reason, arch, "pull_request")
+    (host / "qemu-groups").write_text("Groups:\t \n", encoding="utf-8")
     (host / "vm-exit-status").write_text("0\n", encoding="utf-8")
     (host / "root-hash.txt").write_text(f"{root_hash}\n", encoding="utf-8")
     (guest / "arch").write_text(f"{arch}\n", encoding="utf-8")

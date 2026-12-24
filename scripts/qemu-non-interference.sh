@@ -89,7 +89,9 @@ record_provenance() {
     if [[ ${EVIDENCE_EVENT:?} == pull_request ]]; then
       printf 'pr-head-sha\t%s\n' "${EVIDENCE_PR_HEAD_SHA:?}"
     fi
-    git -C "${root}" cat-file commit HEAD | awk '/^$/ { body = 1 } !body && $1 == "parent" { print "merge-parent\t" $2 }'
+    if [[ ${EVIDENCE_EVENT} == pull_request ]]; then
+      git -C "${root}" cat-file commit HEAD | awk '/^$/ { body = 1 } !body && $1 == "parent" { print "merge-parent\t" $2 }'
+    fi
     for file in "${provenance_files[@]}"; do
       printf 'file\t%s\t%s\n' "${file}" "$(sha256sum <"${root}/${file}" | cut -d' ' -f1)"
     done
@@ -130,6 +132,7 @@ record_qemu() { # PID OUT
   sudo cat "/proc/$1/cmdline" >"$2/host/qemu-argv" || failed=1
   sudo readlink "/proc/$1/exe" >"$2/host/qemu-exe" || failed=1
   sudo cat "/proc/$1/net/dev" >"$2/host/qemu-net-dev" || failed=1
+  sudo grep '^Groups:' "/proc/$1/status" >"$2/host/qemu-groups" || failed=1
   return "${failed}"
 }
 
@@ -220,6 +223,13 @@ boot() {
   accelerator="$(jq --exit-status --raw-output .accelerator "${out}/host/qemu-accelerator.json")"
   group="$(jq --raw-output '.group // empty' "${out}/host/qemu-accelerator.json")"
   [[ -z ${group} ]] || groups=(--groups="${group}")
+  if [[ -n ${GITHUB_OUTPUT-} ]]; then
+    printf 'accelerator=%s\n' "${accelerator}" >>"${GITHUB_OUTPUT}"
+  fi
+  if [[ -n ${GITHUB_STEP_SUMMARY-} ]]; then
+    printf 'Non-interference guest accelerator: `%s` (`%s`)\n' "${accelerator}" \
+      "$(jq --raw-output .reason "${out}/host/qemu-accelerator.json")" >>"${GITHUB_STEP_SUMMARY}"
+  fi
 
   sudo unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" "${groups[@]}" -- \
     env -i PATH="${PATH}" HOME="${HOME}" TMPDIR="${_boot_work}" USE_TMPDIR=1 \

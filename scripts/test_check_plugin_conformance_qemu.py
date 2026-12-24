@@ -13,6 +13,7 @@ import check_plugin_conformance_qemu as checker
 
 VALID_HASH = "a" * 64
 VALID_COMMIT = "b" * 40
+VALID_BASE = "c" * 40
 VALID_UUID = "12345678-1234-4321-abcd-0123456789ab"
 QEMU_STORE = "/nix/store/00000000000000000000000000000kvm-qemu-host-cpu-only-11.1.2"
 STORE_PATHS = {
@@ -66,6 +67,7 @@ def write_valid_tree(root: pathlib.Path, arch: str = "x86_64") -> None:
     guest = root / "guest"
     host.mkdir(parents=True)
     guest.mkdir(parents=True)
+    (host / "qemu-groups").write_text("Groups:\t \n", encoding="utf-8")
     (host / "vm-exit-status").write_text("0\n", encoding="utf-8")
     (host / "vm-cleanup").write_text(
         "qemu-process\texited\nwork-directory\tremoved\n", encoding="utf-8"
@@ -79,7 +81,8 @@ def write_valid_tree(root: pathlib.Path, arch: str = "x86_64") -> None:
         encoding="utf-8",
     )
     (host / "provenance").write_text(
-        f"git-head\t{VALID_COMMIT}\ngithub-sha\t{VALID_COMMIT}\npr-head-sha\t{VALID_COMMIT}\nfile\tdeploy/nixos/flake.nix\t{VALID_HASH}\n",
+        f"git-head\t{VALID_COMMIT}\ngithub-sha\t{VALID_COMMIT}\npr-head-sha\t{VALID_COMMIT}\n"
+        f"merge-parent\t{VALID_BASE}\nmerge-parent\t{VALID_COMMIT}\nfile\tdeploy/nixos/flake.nix\t{VALID_HASH}\n",
         encoding="utf-8",
     )
     (host / "runner").write_text(f"uname\tLinux runner 6.8 {arch}\ndev-kvm\tabsent\n", encoding="utf-8")
@@ -224,6 +227,21 @@ class PluginConformanceQemuCheckerTests(unittest.TestCase):
             with self.assertRaisesRegex(checker.EvidenceError, "missing or unreadable"):
                 checker.check_evidence(root, "x86_64", "pull_request")
 
+    def test_a_pull_request_tests_the_merge_of_its_recorded_head(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            write_valid_tree(root)
+            provenance = root / "host" / "provenance"
+            text = provenance.read_text(encoding="utf-8")
+            base = f"merge-parent\t{VALID_BASE}\n"
+            head = f"merge-parent\t{VALID_COMMIT}\n"
+            for broken in (base + head, head), (base + head, head + base), (base, base + base):
+                provenance.write_text(text.replace(*broken), encoding="utf-8")
+                with self.subTest(broken=broken), self.assertRaisesRegex(
+                    checker.EvidenceError, "not the merge"
+                ):
+                    checker.check_evidence(root, "x86_64", "pull_request")
+
     def test_a_scheduled_run_is_tcg_and_has_no_pr_head(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -235,6 +253,12 @@ class PluginConformanceQemuCheckerTests(unittest.TestCase):
             lines = provenance.read_text(encoding="utf-8").splitlines(keepends=True)
             provenance.write_text(
                 "".join(line for line in lines if not line.startswith("pr-head-sha")),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(checker.EvidenceError, "outside a pull request"):
+                checker.check_evidence(root, "x86_64", "schedule")
+            provenance.write_text(
+                "".join(line for line in lines if not line.startswith(("pr-head-sha", "merge-parent"))),
                 encoding="utf-8",
             )
             checker.check_evidence(root, "x86_64", "schedule")
