@@ -1305,6 +1305,13 @@ jobs:
           mv "${{ runner.temp }}/cargo-crap-coverage-uhid.lcov" "${{ runner.temp }}/cargo-crap-coverage.lcov"
       - name: Reject repository cargo-crap configuration
         run: test ! -e .cargo-crap.toml
+      # Sources compiled only under cfg(test) are not scored. Coverage leaves
+      # them out, so --missing pessimistic would read them as untested code.
+      - name: Derive test-only sources
+        run: |
+          set -euo pipefail
+          cargo metadata --locked --no-deps --format-version 1 |
+            python scripts/cargo_crap_test_sources.py list > "${RUNNER_TEMP}/cargo-crap-test-only.txt"
       # Polls up to 30 minutes while main's ci.yml run for the trusted base is
       # still producing its cargo-crap baseline, then falls back to the nearest
       # first-parent main ancestor's baseline (fetch-depth 0 above provides that
@@ -1349,165 +1356,55 @@ jobs:
           jq -e '.entries |= map(select(.file | gsub("\\\\"; "/") | test("(^|/)crates/pos-owner-ctap/src/") | not))' \
             "${baseline}" > "${baseline}.scoped"
           mv "${baseline}.scoped" "${baseline}"
+      # The same rule on both sides: a source this checkout does not score must
+      # not pair its baseline functions with functions of another file.
+      - name: Drop test-only sources from the trusted baseline
+        if: ${{ steps.baseline.outputs.run-id != '' }}
+        run: >
+          python scripts/cargo_crap_test_sources.py drop
+          "${{ runner.temp }}/cargo-crap-baseline.json"
+          "${{ runner.temp }}/cargo-crap-test-only.txt"
       - name: Generate trusted current baseline
         if: ${{ steps.baseline.outputs.bootstrap == 'true' }}
         env:
           NATIVE_SHIM_ALLOW: ${{ needs.ci_change_scope.outputs.owner_windows == 'false' && 'crates/pos-owner-bridge-windows/**' || '' }}
           UHID_ALLOW: ${{ needs.ci_change_scope.outputs.owner_uhid == 'false' && 'crates/pos-owner-ctap/**' || '' }}
-        run: >
-          cargo crap --workspace
-          --lcov "${{ runner.temp }}/cargo-crap-coverage.lcov"
-          --missing pessimistic
-          --jobs 2
-          --exclude 'tests/**'
-          --exclude 'benches/**'
-          --exclude 'examples/**'
-          --exclude 'src/selector/installation/tests/**'
-          --exclude 'src/erasure_tests.rs'
-          --exclude 'src/system_bus/tests.rs'
-          --exclude 'src/image_activator/tests.rs'
-          --exclude 'src/root_attachment/tests.rs'
-          --exclude 'src/root_selector/tests/admission_bounds.rs'
-          --exclude 'src/selector/installation/fixture.rs'
-          --exclude 'src/provider_admission/test_support.rs'
-          --exclude 'src/e2e_determinism.rs'
-          --exclude 'src/action_admission_tests.rs'
-          --exclude 'src/fork_event_authority/tests/local_replay.rs'
-          --exclude 'src/sqlite/tests/protected_interval_cleanup.rs'
-          --exclude 'src/sqlite/fork_replay/interval_tests.rs'
-          --exclude 'src/imported_fork_replay_tests.rs'
-          --exclude 'src/imported_fork_replay_tests/lifecycle.rs'
-          --exclude 'src/imported_fork_replay_tests/lifecycle/begin.rs'
-          --exclude 'src/imported_fork_replay_tests/cumulative_budget.rs'
-          --exclude 'src/imported_fork_replay_tests/cumulative_budget/compare.rs'
-          --exclude 'src/imported_fork_replay_tests/cumulative_budget/read_bounds.rs'
-          --exclude 'src/imported_fork_replay_tests/cumulative_budget/sqlite.rs'
-          --exclude 'src/imported_fork_replay_tests/cumulative_budget/sqlite/compare.rs'
-          --exclude 'src/imported_fork_replay_tests/runtime_budget.rs'
-          --exclude 'src/imported_fork_replay_tests/runtime_budget/deadline.rs'
-          --exclude 'src/imported_fork_replay_tests/runtime_budget/repeat.rs'
-          --exclude 'src/nested_imported_fork_replay_tests.rs'
-          --exclude 'src/nested_imported_fork_replay_tests/intermediate_privacy.rs'
-          --exclude 'src/ordinary_fork_lineage_tests.rs'
-          --exclude 'src/execute/tests/ownership.rs'
-          --exclude 'src/provider_barrier/tests.rs'
-          --exclude 'src/execute/tests.rs'
-          --exclude 'src/execute/terminal_hold/tests.rs'
-          --exclude 'src/system_bus/terminal_capture/tests.rs'
-          --exclude 'src/attempt_records/tests.rs'
-          --exclude 'src/execute/tests/ownership/abandonment.rs'
-          --exclude 'src/execute/tests/adapter.rs'
-          --exclude 'src/revision/tests.rs'
-          --exclude 'src/provider_lifecycle/tests.rs'
-          --exclude 'src/provider_runtime/tests.rs'
-          --exclude 'src/provider_runtime/endpoint/tests.rs'
-          --exclude 'src/provider_runtime/serving/tests.rs'
-          --exclude 'src/provider_runtime/recovery_peer/tests.rs'
-          --exclude 'src/selector/recovery/tests.rs'
-          --exclude 'src/provider_runtime/revocation/tests.rs'
-          --exclude 'src/scenario_room/tests.rs'
-          --exclude 'src/executor/scenario_room/tests.rs'
-          --exclude 'src/decision_preview/tests.rs'
-          --exclude 'src/executor/decision_preview/tests.rs'
-          --exclude 'src/decision_preview/route/tests.rs'
-          --exclude 'src/local_erasure_provision/tests.rs'
-          --exclude 'src/local_erasure_composition/tests.rs'
-          --exclude 'src/erasure/tests.rs'
-          --exclude 'src/erasure/tests/acceptance.rs'
-          --exclude 'src/mode_profile/tests.rs'
-          --exclude 'src/community/memory_domain/tests.rs'
-          --exclude 'src/community/initialize/tests.rs'
-          --exclude 'src/community/extractor/tests.rs'
-          --exclude 'src/community/quarantine/tests.rs'
-          --exclude 'src/owner_store_tests.rs'
-          --exclude 'src/profile_serve/tests.rs'
-          --exclude 'src/attempt_records/tests/**'
-          --exclude 'src/adapter/native_tests.rs'
-          --exclude 'src/adapter/native_tests/**'
-          ${NATIVE_SHIM_ALLOW:+--allow "${NATIVE_SHIM_ALLOW}"}
-          ${UHID_ALLOW:+--allow "${UHID_ALLOW}"}
-          --format json
-          --output "${{ runner.temp }}/cargo-crap-baseline.json"
+        run: |
+          set -euo pipefail
+          mapfile -t test_only < "${RUNNER_TEMP}/cargo-crap-test-only.txt"
+          cargo crap --workspace \
+            --lcov "${{ runner.temp }}/cargo-crap-coverage.lcov" \
+            --missing pessimistic \
+            --jobs 2 \
+            --exclude 'tests/**' \
+            --exclude 'benches/**' \
+            --exclude 'examples/**' \
+            "${test_only[@]}" \
+            ${NATIVE_SHIM_ALLOW:+--allow "${NATIVE_SHIM_ALLOW}"} \
+            ${UHID_ALLOW:+--allow "${UHID_ALLOW}"} \
+            --format json \
+            --output "${{ runner.temp }}/cargo-crap-baseline.json"
       - name: Analyze CRAP score changes
         env:
           NATIVE_SHIM_ALLOW: ${{ needs.ci_change_scope.outputs.owner_windows == 'false' && 'crates/pos-owner-bridge-windows/**' || '' }}
           UHID_ALLOW: ${{ needs.ci_change_scope.outputs.owner_uhid == 'false' && 'crates/pos-owner-ctap/**' || '' }}
-        run: >
-          cargo crap --workspace
-          --lcov "${{ runner.temp }}/cargo-crap-coverage.lcov"
-          --missing pessimistic
-          --jobs 2
-          --exclude 'tests/**'
-          --exclude 'benches/**'
-          --exclude 'examples/**'
-          --exclude 'src/selector/installation/tests/**'
-          --exclude 'src/erasure_tests.rs'
-          --exclude 'src/system_bus/tests.rs'
-          --exclude 'src/image_activator/tests.rs'
-          --exclude 'src/root_attachment/tests.rs'
-          --exclude 'src/root_selector/tests/admission_bounds.rs'
-          --exclude 'src/selector/installation/fixture.rs'
-          --exclude 'src/provider_admission/test_support.rs'
-          --exclude 'src/e2e_determinism.rs'
-          --exclude 'src/action_admission_tests.rs'
-          --exclude 'src/fork_event_authority/tests/local_replay.rs'
-          --exclude 'src/sqlite/tests/protected_interval_cleanup.rs'
-          --exclude 'src/sqlite/fork_replay/interval_tests.rs'
-          --exclude 'src/imported_fork_replay_tests.rs'
-          --exclude 'src/imported_fork_replay_tests/lifecycle.rs'
-          --exclude 'src/imported_fork_replay_tests/lifecycle/begin.rs'
-          --exclude 'src/imported_fork_replay_tests/cumulative_budget.rs'
-          --exclude 'src/imported_fork_replay_tests/cumulative_budget/compare.rs'
-          --exclude 'src/imported_fork_replay_tests/cumulative_budget/read_bounds.rs'
-          --exclude 'src/imported_fork_replay_tests/cumulative_budget/sqlite.rs'
-          --exclude 'src/imported_fork_replay_tests/cumulative_budget/sqlite/compare.rs'
-          --exclude 'src/imported_fork_replay_tests/runtime_budget.rs'
-          --exclude 'src/imported_fork_replay_tests/runtime_budget/deadline.rs'
-          --exclude 'src/imported_fork_replay_tests/runtime_budget/repeat.rs'
-          --exclude 'src/nested_imported_fork_replay_tests.rs'
-          --exclude 'src/nested_imported_fork_replay_tests/intermediate_privacy.rs'
-          --exclude 'src/ordinary_fork_lineage_tests.rs'
-          --exclude 'src/execute/tests/ownership.rs'
-          --exclude 'src/provider_barrier/tests.rs'
-          --exclude 'src/execute/tests.rs'
-          --exclude 'src/execute/terminal_hold/tests.rs'
-          --exclude 'src/system_bus/terminal_capture/tests.rs'
-          --exclude 'src/attempt_records/tests.rs'
-          --exclude 'src/execute/tests/ownership/abandonment.rs'
-          --exclude 'src/execute/tests/adapter.rs'
-          --exclude 'src/revision/tests.rs'
-          --exclude 'src/provider_lifecycle/tests.rs'
-          --exclude 'src/provider_runtime/tests.rs'
-          --exclude 'src/provider_runtime/endpoint/tests.rs'
-          --exclude 'src/provider_runtime/serving/tests.rs'
-          --exclude 'src/provider_runtime/recovery_peer/tests.rs'
-          --exclude 'src/selector/recovery/tests.rs'
-          --exclude 'src/provider_runtime/revocation/tests.rs'
-          --exclude 'src/scenario_room/tests.rs'
-          --exclude 'src/executor/scenario_room/tests.rs'
-          --exclude 'src/decision_preview/tests.rs'
-          --exclude 'src/executor/decision_preview/tests.rs'
-          --exclude 'src/decision_preview/route/tests.rs'
-          --exclude 'src/local_erasure_provision/tests.rs'
-          --exclude 'src/local_erasure_composition/tests.rs'
-          --exclude 'src/erasure/tests.rs'
-          --exclude 'src/erasure/tests/acceptance.rs'
-          --exclude 'src/mode_profile/tests.rs'
-          --exclude 'src/community/memory_domain/tests.rs'
-          --exclude 'src/community/initialize/tests.rs'
-          --exclude 'src/community/extractor/tests.rs'
-          --exclude 'src/community/quarantine/tests.rs'
-          --exclude 'src/owner_store_tests.rs'
-          --exclude 'src/profile_serve/tests.rs'
-          --exclude 'src/attempt_records/tests/**'
-          --exclude 'src/adapter/native_tests.rs'
-          --exclude 'src/adapter/native_tests/**'
-          ${NATIVE_SHIM_ALLOW:+--allow "${NATIVE_SHIM_ALLOW}"}
-          ${UHID_ALLOW:+--allow "${UHID_ALLOW}"}
-          --baseline "${{ runner.temp }}/cargo-crap-baseline.json"
-          --epsilon 0
-          --format json
-          --output "${{ runner.temp }}/cargo-crap-report.json"
+        run: |
+          set -euo pipefail
+          mapfile -t test_only < "${RUNNER_TEMP}/cargo-crap-test-only.txt"
+          cargo crap --workspace \
+            --lcov "${{ runner.temp }}/cargo-crap-coverage.lcov" \
+            --missing pessimistic \
+            --jobs 2 \
+            --exclude 'tests/**' \
+            --exclude 'benches/**' \
+            --exclude 'examples/**' \
+            "${test_only[@]}" \
+            ${NATIVE_SHIM_ALLOW:+--allow "${NATIVE_SHIM_ALLOW}"} \
+            ${UHID_ALLOW:+--allow "${UHID_ALLOW}"} \
+            --baseline "${{ runner.temp }}/cargo-crap-baseline.json" \
+            --epsilon 0 \
+            --format json \
+            --output "${{ runner.temp }}/cargo-crap-report.json"
       - name: Enforce cargo-crap policy
         run: python scripts/check_cargo_crap_report.py
           "${{ runner.temp }}/cargo-crap-report.json"
@@ -2309,6 +2206,7 @@ jobs:
         run: |
           python scripts/test_check_cargo_crap_ci_policy.py
           python scripts/test_check_cargo_crap_report.py
+          python scripts/test_cargo_crap_test_sources.py
       - name: Check test-support feature policy
         run: |
           python scripts/check_test_support_features.py
