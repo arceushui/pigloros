@@ -55,6 +55,8 @@ const SIGNER_NAME: &str = "conformance-signer";
 const SIGNER_EPOCH: u64 = 1;
 /// 64 hex digits and a line feed.
 const SEED_FILE_BYTES: usize = 65;
+/// One byte past a whole seed file, so that a longer file is seen to be too long.
+const SEED_READ_BYTES: usize = SEED_FILE_BYTES + 1;
 
 const PINS: [&str; 4] = ["operator-key", "anchor-epoch", "anchor-digest", "at"];
 const TRUST_FILES: [&str; 3] = ["trust-policy", "trust-snapshot", "revocation-node"];
@@ -585,13 +587,10 @@ impl Flags {
     /// The signing key of the seed file named by the `name` flag.
     fn signing_key(&self, name: &str) -> Result<SigningKey, Failure> {
         let path = self.one(name)?;
-        // Sized for a whole seed file, so that reading does not reallocate and copy the seed.
-        let mut bytes = Vec::with_capacity(SEED_FILE_BYTES + 1);
+        // Sized for the whole read, so that it does not reallocate and copy the seed.
+        let mut bytes = Vec::with_capacity(SEED_READ_BYTES);
         std::fs::File::open(path)
-            .and_then(|file| {
-                file.take(SEED_FILE_BYTES as u64 + 1)
-                    .read_to_end(&mut bytes)
-            })
+            .and_then(|file| file.take(SEED_READ_BYTES as u64).read_to_end(&mut bytes))
             .map_err(|error| cannot_read(path, &error))?;
         let key = seed_from_file(&bytes).map(|mut seed| {
             let key = SigningKey::from_bytes(&seed);
