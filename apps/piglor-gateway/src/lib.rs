@@ -2684,11 +2684,18 @@ impl Gateway {
     /// it for their open composition. The Gateway's production binaries
     /// compose [`local_principal::local_gateway`] instead.
     ///
+    /// Its store commands and shutdown have longer deadlines than a
+    /// production Gateway's, so a slow disk does not fail a harness run.
+    ///
     /// # Errors
     /// Returns a store error if the recovered host cannot be bound.
     #[doc(hidden)]
     pub fn unprotected_for_harness(host: ErasureExecutionHostV1) -> Result<Self, GatewayError> {
-        Self::with_empty_registry(host, GatewayProtection::Unprotected)
+        Self::with_empty_registry(
+            host,
+            GatewayProtection::Unprotected,
+            executor::StoreExecutor::new_with_harness_host,
+        )
     }
 
     pub(crate) fn new_with_erasure_host(
@@ -2698,16 +2705,21 @@ impl Gateway {
         Self::with_empty_registry(
             host,
             GatewayProtection::Required(authorization.map(Arc::new)),
+            executor::StoreExecutor::new_with_erasure_host,
         )
     }
 
     fn with_empty_registry(
         mut host: ErasureExecutionHostV1,
         protection: GatewayProtection,
+        executor: fn(
+            ErasureExecutionHostV1,
+            pos_core::ConsentAppendPermit,
+        ) -> Result<executor::StoreExecutor, CoreError>,
     ) -> Result<Self, GatewayError> {
         let gate = host.containment_gate();
         let (consent_authority, permit) = fenced_consent_authority(&mut host);
-        let store = executor::StoreExecutor::new_with_erasure_host(host, permit)?;
+        let store = executor(host, permit)?;
         Self::from_host_components(
             store,
             broadcast::channel(EVENT_BUS_CAPACITY).0,
@@ -3187,20 +3199,6 @@ impl Gateway {
         self.wait_for_admitted_operations().await;
         self.flush_denial_markers_before_shutdown().await;
         self.store.shutdown().await.map_err(Into::into)
-    }
-
-    /// [`Self::shutdown`] for an in-process test harness: it waits for the
-    /// store worker to exit however slow the disk is. The caller bounds the
-    /// whole run.
-    ///
-    /// # Errors
-    /// Returns a typed executor lifecycle error when the worker cannot drain
-    /// or join.
-    #[doc(hidden)]
-    pub async fn shutdown_for_harness(&self) -> Result<(), GatewayError> {
-        self.wait_for_admitted_operations().await;
-        self.flush_denial_markers_before_shutdown().await;
-        self.store.shutdown_by(None).await.map_err(Into::into)
     }
 
     /// Run one bounded deduplication-maintenance pass.
@@ -4970,6 +4968,24 @@ mod tests {
             pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
         )
         .test_ok()
+    }
+
+    #[tokio::test]
+    async fn the_harness_gateway_allows_a_slow_disk() {
+        let gateway = Gateway::unprotected_for_harness(memory_host()).test_ok();
+        let long = std::time::Duration::from_secs(30);
+        assert_eq!(gateway.store.deadlines_for_test(), (long, long));
+        gateway.shutdown().await.test_ok();
+        drop(gateway);
+    }
+
+    #[tokio::test]
+    async fn a_production_gateway_keeps_five_second_deadlines() {
+        let gateway = Gateway::new_with_erasure_host(memory_host(), None).test_ok();
+        let five = std::time::Duration::from_secs(5);
+        assert_eq!(gateway.store.deadlines_for_test(), (five, five));
+        gateway.shutdown().await.test_ok();
+        drop(gateway);
     }
 
     #[tokio::test]
