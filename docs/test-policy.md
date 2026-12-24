@@ -124,25 +124,24 @@ numerical equality; every larger score increase fails, including increases on
 moved functions. Every new function must score at most 30. Standard Cargo
 integration-test, benchmark, and example targets are excluded with crate-relative
 `tests/**`, `benches/**`, and `examples/**` patterns; their execution still
-contributes coverage to production code. Internal test modules require an
-explicit crate-relative path in the CI allowlist. No broad `src/**` pattern is
-allowed, so production Rust remains in scope regardless of module placement.
-Repository
-`.cargo-crap.toml` files are prohibited so a change cannot suppress or truncate
-the report.
+contributes coverage to production code.
 
-The internal-test allowlist includes the `#[cfg(test)]` imported Fork Replay,
-cumulative-budget, public-consumer lifecycle (including native begin refusal),
-native Local replay, and protected-interval acquisition/cleanup companions.
-It also includes the sandbox execution-ownership (including owner-abandonment)
-and provider-barrier internal tests, whose fixture control flow is separate from
-the production score.
-Keep these fixtures in their private module trees; moving a private
-unit module beneath `tests/**` does not turn it into a Cargo integration target.
-Each companion has an exact literal path in both baseline and analysis commands,
-mirrored by `scripts/check_cargo_crap_ci_policy.py` and its independent adversarial
-tests. Family wildcards, production neighbours, and score-tolerance changes
-remain rejected; all fixture cases still execute in the workspace test run.
+Sources compiled only under `cfg(test)` are not scored either: coverage leaves
+them out, so the pessimistic policy would read them as untested code.
+`scripts/cargo_crap_test_sources.py` derives them in the job by following the
+`mod` items of every target that `cargo metadata` reports. A source is left out
+only when every way to it passes through `#[cfg(test)]` (or a condition that
+requires `test`, such as `all(test, ...)`); `any(test, feature = "...")` does
+not, a file that production also reaches stays scored, and a file name alone
+means nothing. A source no target reaches stays scored and is reported, and if
+any reached source cannot be followed, nothing is derived. Each derived source
+is passed as a repository-relative `--allow` path, so a namesake in another
+package stays scored, and the same list is removed from the trusted baseline.
+An exception the rule cannot prove goes in that script's `REVIEWED_SOURCES`
+with its reason; its tests and `scripts/check_cargo_crap_ci_policy.py` refuse
+any other exclusion. All test cases still execute in the workspace test run.
+Repository `.cargo-crap.toml` files are prohibited so a change cannot suppress
+or truncate the report.
 
 Each successful `main` cargo-crap job publishes a 90-day baseline artifact named
 for its exact commit. The job starts as soon as hosted coverage (and the native
