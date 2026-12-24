@@ -9,7 +9,7 @@ use pos_plugin_supervisor::test_support::{self, err, ok};
 use pos_plugin_supervisor::{CommunityPluginHandleV1, ReceiptDispositionV1};
 use pos_runtime::community_plugin_host::{
     classify_pass_failure, AtomicCommitFailureV1, CommunityPluginHostErrorV1, ComponentTrapClassV1,
-    PassFailureV1, TrapReproductionV1,
+    PassFailureV1,
 };
 use pos_runtime::{
     PluginAvailabilityV1, PluginCompositionErrorV1, RuntimeError, ScheduledDriverBindingV1,
@@ -303,7 +303,6 @@ fn a_resource_limit_discards_the_pass_and_exhausts_only_that_plugin() {
 fn a_trap_or_a_crash_discards_the_pass_and_quarantines_only_that_plugin() {
     let trap = Error::ComponentTrap {
         class: ComponentTrapClassV1::StackExhausted,
-        reproduction: TrapReproductionV1::Unverified,
     };
     check_failure(&failure(b"trap", trap, Some(PluginAvailabilityV1::Trapped)));
     for component in [&b"exit"[..], b"abort"] {

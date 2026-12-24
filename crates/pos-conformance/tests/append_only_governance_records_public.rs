@@ -1,7 +1,4 @@
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
-//! Every fixture is a small in-memory record; nothing here materializes an archive. The file
-//! name sorts this suite before the slow `bundle_contract_*` suites, so mutants of the
-//! governance modules are killed early in the bounded diff-mutation test phase. The record
+//! Every fixture is a small in-memory record; nothing here materializes an archive. The record
 //! digest and correction subject digest are recomputed here independently with `blake3` and
 //! `ciborium`.
 
@@ -9,10 +6,11 @@ use ciborium::value::Value;
 use pos_conformance::{
     ArtifactDescriptorV1, CapabilityPolicyV1, CaseOutcomeStatusV1, CaseOutcomeV1, ClaimLayerV1,
     ConformanceAffectedReportV1, ConformanceArtifactKindV1, ConformanceConflictKindV1,
-    ConformanceConflictResolutionV1, ConformanceConflictV1, ConformanceCorrectionReasonV1,
-    ConformanceCorrectionV1, ConformanceGovernanceErrorV1 as Error, ConformanceImpactAnalysisV1,
-    ConformanceImpactEffectV1, ConformanceProfileV1, ConformancePromotionReportsV1,
-    ConformancePromotionV1, ConformanceReportV1, ConformanceRetentionV1, ConformanceWaiverEffectV1,
+    ConformanceConflictResolutionV1, ConformanceConflictSegmentV1, ConformanceConflictV1,
+    ConformanceCorrectionReasonV1, ConformanceCorrectionV1, ConformanceGovernanceErrorV1 as Error,
+    ConformanceImpactAnalysisV1, ConformanceImpactEffectV1, ConformanceImpactSegmentV1,
+    ConformanceProfileV1, ConformancePromotionReportsV1, ConformancePromotionV1,
+    ConformanceReportV1, ConformanceRetentionV1, ConformanceWaiverEffectV1,
     ConformanceWaiverReasonV1, ConformanceWaiverV1, ConformanceWithdrawalReasonV1,
     ConformanceWithdrawalSourceKindV1, ConformanceWithdrawalSourceV1, ConformanceWithdrawalV1,
     EvaluatorHardCapsV1, EvaluatorProtocolV1, ExecutionModeV1, FixtureDescriptorV1,
@@ -83,6 +81,14 @@ record!(
     b"PiglorOS.ConformanceImpactAnalysis.v1"
 );
 record!(
+    ConformanceImpactSegmentV1,
+    b"PiglorOS.ConformanceImpactSegment.v1"
+);
+record!(
+    ConformanceConflictSegmentV1,
+    b"PiglorOS.ConformanceConflictSegment.v1"
+);
+record!(
     ConformanceWithdrawalV1,
     b"PiglorOS.ConformanceWithdrawal.v1"
 );
@@ -127,7 +133,8 @@ fn conflicts() -> Vec<ConformanceConflictV1> {
     let open = ConformanceConflictV1 {
         kind: ConformanceConflictKindV1::ImplementationDisagreement,
         profile_digest: [0x21; 32],
-        report_digests: vec![[1; 32], [2; 32]],
+        report_count: 2,
+        first_segment: Some([6; 32]),
         first_coordinate: Some(vec![1, 2, 3]),
         disclosure_digest: [5; 32],
         raised_by: "carol".to_owned(),
@@ -139,6 +146,8 @@ fn conflicts() -> Vec<ConformanceConflictV1> {
     .sealed();
     let mut resolved = open.clone();
     resolved.kind = ConformanceConflictKindV1::SharedCode;
+    resolved.report_count = 0;
+    resolved.first_segment = None;
     resolved.first_coordinate = None;
     resolved.resolution = ConformanceConflictResolutionV1::ResolvedByNewProfileDigest;
     resolved.resolving_profile_digest = Some([0x22; 32]);
@@ -158,33 +167,88 @@ fn unbound_correction() -> ConformanceCorrectionV1 {
     }
 }
 
-fn impact(subject: [u8; 32], digests: &[u8]) -> ConformanceImpactAnalysisV1 {
+fn affected(digests: &[u8]) -> Vec<ConformanceAffectedReportV1> {
     let effects = [
         ConformanceImpactEffectV1::Withdrawn,
         ConformanceImpactEffectV1::RerunRequired,
         ConformanceImpactEffectV1::Unaffected,
     ];
+    digests
+        .iter()
+        .zip(effects.iter().cycle())
+        .map(|(seed, effect)| ConformanceAffectedReportV1 {
+            report_digest: [*seed; 32],
+            effect: *effect,
+        })
+        .collect()
+}
+
+/// The stored bytes of list segments, by record digest.
+type Segments = Vec<([u8; 32], Vec<u8>)>;
+
+fn stored<R: Record>(segments: &[R]) -> TestResult<Segments> {
+    segments
+        .iter()
+        .map(|segment| {
+            let mut segment = segment.clone();
+            let digest = *segment.digest_mut();
+            Ok((digest, segment.encode()?))
+        })
+        .collect()
+}
+
+fn load(segments: &Segments) -> impl FnMut(&[u8; 32]) -> Result<Vec<u8>, Error> + '_ {
+    move |digest| {
+        segments
+            .iter()
+            .find(|(stored, _)| stored == digest)
+            .map(|(_, bytes)| bytes.clone())
+            .ok_or(Error::HistoryRecordMismatch)
+    }
+}
+
+/// A CIA1 naming `count` reports from the segment `first_segment`.
+fn impact_header(
+    subject: [u8; 32],
+    count: u64,
+    first_segment: Option<[u8; 32]>,
+) -> ConformanceImpactAnalysisV1 {
     ConformanceImpactAnalysisV1 {
         correction_subject_digest: subject,
-        affected_reports: digests
-            .iter()
-            .zip(effects.iter().cycle())
-            .map(|(seed, effect)| ConformanceAffectedReportV1 {
-                report_digest: [*seed; 32],
-                effect: *effect,
-            })
-            .collect(),
+        report_count: count,
+        first_segment,
         record_digest: [0; 32],
     }
     .sealed()
 }
 
+/// The CIA1 of `reports` and the segments that hold them.
+fn analysis_of(
+    subject: [u8; 32],
+    reports: &[ConformanceAffectedReportV1],
+) -> TestResult<(ConformanceImpactAnalysisV1, Segments)> {
+    let segments = ConformanceImpactSegmentV1::list(reports)?;
+    let header = impact_header(
+        subject,
+        u64::try_from(reports.len())?,
+        segments.first().map(|first| first.record_digest),
+    );
+    Ok((header, stored(&segments)?))
+}
+
 /// A CCR1 correction and the CIA1 impact analysis that bind each other.
-fn correction_pair() -> (ConformanceCorrectionV1, ConformanceImpactAnalysisV1) {
+fn correction_pair() -> TestResult<(
+    ConformanceCorrectionV1,
+    ConformanceImpactAnalysisV1,
+    Segments,
+)> {
     let mut correction = unbound_correction();
-    let analysis = impact(correction.correction_subject_digest(), &[0x41, 0x42, 0x43]);
+    let (analysis, segments) = analysis_of(
+        correction.correction_subject_digest(),
+        &affected(&[0x41, 0x42, 0x43]),
+    )?;
     correction.impact_analysis_digest = analysis.record_digest;
-    (correction.sealed(), analysis)
+    Ok((correction.sealed(), analysis, segments))
 }
 
 fn withdrawals() -> Vec<ConformanceWithdrawalV1> {
@@ -939,7 +1003,7 @@ fn cwv1_waiver_on_a_mandatory_case_is_only_a_candidate_exception() {
 
 #[test]
 fn ccf1_round_trips_exactly_and_refuses_every_malformed_encoding() -> TestResult {
-    structural(&conflicts(), &[4], &[(&[2], 3), (&[9], 2)])
+    structural(&conflicts(), &[], &[(&[2], 3), (&[10], 2)])
 }
 
 #[test]
@@ -949,9 +1013,7 @@ fn ccf1_field_rules_and_resolution_only_by_a_new_profile_digest() -> TestResult 
     accepts(
         &open,
         &[
-            ("64 reports", |c| {
-                c.report_digests = (0..64).map(|seed| [seed; 32]).collect();
-            }),
+            ("more reports than one segment", |c| c.report_count = 9000),
             ("128-byte coordinate", |c| {
                 c.first_coordinate = Some(vec![0; 128]);
             }),
@@ -964,13 +1026,13 @@ fn ccf1_field_rules_and_resolution_only_by_a_new_profile_digest() -> TestResult 
         &open,
         &[
             (
-                "no report",
-                |c| c.report_digests.clear(),
+                "a count without a segment",
+                |c| c.first_segment = None,
                 Error::FieldOutOfBounds,
             ),
             (
-                "65 reports",
-                |c| c.report_digests = (0..65).map(|seed| [seed; 32]).collect(),
+                "a segment without a count",
+                |c| c.report_count = 0,
                 Error::FieldOutOfBounds,
             ),
             (
@@ -984,11 +1046,6 @@ fn ccf1_field_rules_and_resolution_only_by_a_new_profile_digest() -> TestResult 
                 Error::FieldOutOfBounds,
             ),
             ("zero epoch", |c| c.epoch = 0, Error::FieldOutOfBounds),
-            (
-                "unsorted reports",
-                |c| c.report_digests.reverse(),
-                Error::NonCanonicalOrder,
-            ),
             (
                 "open with a resolving digest",
                 |c| c.resolving_profile_digest = Some([0x22; 32]),
@@ -1040,7 +1097,7 @@ fn ccf1_open_conflict_keeps_candidate() -> TestResult {
 
 #[test]
 fn ccr1_round_trips_exactly_and_keeps_the_old_digest_published() -> TestResult {
-    let (correction, _) = correction_pair();
+    let (correction, ..) = correction_pair()?;
     structural(
         std::slice::from_ref(&correction),
         &[7],
@@ -1073,7 +1130,7 @@ fn ccr1_round_trips_exactly_and_keeps_the_old_digest_published() -> TestResult {
 
 #[test]
 fn ccr1_correction_subject_digest_recomputes_independently() -> TestResult {
-    let (correction, _) = correction_pair();
+    let (correction, ..) = correction_pair()?;
     let subject = Value::Array(vec![
         Value::Integer(ConformanceArtifactKindV1::Fixture.wire_code().into()),
         Value::Bytes(vec![0x31; 32]),
@@ -1091,46 +1148,21 @@ fn ccr1_correction_subject_digest_recomputes_independently() -> TestResult {
 
 #[test]
 fn cia1_round_trips_exactly_and_refuses_every_malformed_encoding() -> TestResult {
-    let (_, analysis) = correction_pair();
-    let empty = impact(analysis.correction_subject_digest, &[]);
-    structural(&[analysis.clone(), empty], &[3], &[(&[3, 0, 1], 3)])?;
-    let entries = |count: u16| -> Vec<ConformanceAffectedReportV1> {
-        (0..count)
-            .map(|index| {
-                let mut report_digest = [0; 32];
-                report_digest[..2].copy_from_slice(&index.to_be_bytes());
-                ConformanceAffectedReportV1 {
-                    report_digest,
-                    effect: ConformanceImpactEffectV1::RerunRequired,
-                }
-            })
-            .collect()
-    };
-    let mut full = analysis.clone();
-    full.affected_reports = entries(4096);
-    let full = full.sealed();
-    assert_eq!(
-        ConformanceImpactAnalysisV1::from_canonical_cbor(&full.to_canonical_cbor()?)?,
-        full,
-        "4,096 entries"
-    );
-    let mut over = full;
-    over.affected_reports = entries(4097);
-    assert_eq!(over.sealed().validate(), Err(Error::FieldOutOfBounds));
+    let (_, analysis, _) = correction_pair()?;
+    let empty = impact_header(analysis.correction_subject_digest, 0, None);
+    structural(&[analysis.clone(), empty], &[], &[])?;
     refuses(
         &analysis,
         &[
             (
-                "unsorted entries",
-                |a| a.affected_reports.reverse(),
-                Error::NonCanonicalOrder,
+                "a count without a segment",
+                |a| a.first_segment = None,
+                Error::FieldOutOfBounds,
             ),
             (
-                "duplicate entries",
-                |a| {
-                    a.affected_reports[1].report_digest = a.affected_reports[0].report_digest;
-                },
-                Error::NonCanonicalOrder,
+                "a segment without a count",
+                |a| a.report_count = 0,
+                Error::FieldOutOfBounds,
             ),
         ],
     );
@@ -1138,57 +1170,311 @@ fn cia1_round_trips_exactly_and_refuses_every_malformed_encoding() -> TestResult
 }
 
 #[test]
-fn cia1_every_report_naming_the_old_digest_must_appear() {
-    let (correction, analysis) = correction_pair();
+fn cia1_every_report_naming_the_old_digest_must_appear() -> TestResult {
+    let (correction, analysis, segments) = correction_pair()?;
     let edited = |edit: Edit<ConformanceCorrectionV1>| {
         let mut correction = correction.clone();
         edit(&mut correction);
         correction.sealed()
     };
+    let validate = |correction: &ConformanceCorrectionV1, naming: &[[u8; 32]]| {
+        analysis.validate_for(correction, naming, load(&segments))
+    };
     assert_eq!(
-        analysis.validate_for(&correction, &[[0x41; 32], [0x43; 32]]),
-        Ok(())
+        validate(&correction, &[[0x41; 32], [0x43; 32]])?,
+        affected(&[0x41, 0x42, 0x43])
     );
-    assert_eq!(analysis.validate_for(&correction, &[]), Ok(()));
+    assert!(validate(&correction, &[]).is_ok());
     assert_eq!(
-        analysis.validate_for(&correction, &[[0x41; 32], [0x44; 32]]),
+        validate(&correction, &[[0x41; 32], [0x44; 32]]),
         Err(Error::AffectedReportMissing),
         "a report naming the old digest is missing"
     );
     assert_eq!(
-        analysis.validate_for(&edited(|c| c.replacement_digest = [0x33; 32]), &[]),
+        validate(&edited(|c| c.replacement_digest = [0x33; 32]), &[]),
         Err(Error::CorrectionMismatch),
         "another correction subject"
     );
     assert_eq!(
-        analysis.validate_for(&edited(|c| c.impact_analysis_digest = [0x34; 32]), &[]),
+        validate(&edited(|c| c.impact_analysis_digest = [0x34; 32]), &[]),
         Err(Error::CorrectionMismatch),
         "another impact analysis"
     );
     let mut unsealed_correction = correction.clone();
     unsealed_correction.record_digest = [0; 32];
     assert_eq!(
-        analysis.validate_for(&unsealed_correction, &[]),
+        validate(&unsealed_correction, &[]),
         Err(Error::RecordDigestMismatch)
     );
     let mut unsealed_analysis = analysis.clone();
     unsealed_analysis.record_digest = [0; 32];
     assert_eq!(
-        unsealed_analysis.validate_for(&correction, &[]),
+        unsealed_analysis.validate_for(&correction, &[], load(&segments)),
         Err(Error::RecordDigestMismatch)
     );
     assert_eq!(
-        analysis
-            .affected_reports
+        analysis.validate_for(&correction, &[], load(&Segments::new())),
+        Err(Error::HistoryRecordMismatch),
+        "a segment the loader does not hold"
+    );
+    Ok(())
+}
+
+// CIS1 and CCS1
+
+/// The `index`th digest of a long ascending list.
+fn numbered(index: u32) -> [u8; 32] {
+    let mut digest = [0; 32];
+    digest[..4].copy_from_slice(&index.to_be_bytes());
+    digest
+}
+
+fn numbered_reports(range: std::ops::Range<u32>) -> Vec<ConformanceAffectedReportV1> {
+    range
+        .map(|index| ConformanceAffectedReportV1 {
+            report_digest: numbered(index),
+            effect: ConformanceImpactEffectV1::RerunRequired,
+        })
+        .collect()
+}
+
+fn impact_segment(
+    reports: Vec<ConformanceAffectedReportV1>,
+    next_segment: Option<[u8; 32]>,
+) -> ConformanceImpactSegmentV1 {
+    ConformanceImpactSegmentV1 {
+        affected_reports: reports,
+        next_segment,
+        record_digest: [0; 32],
+    }
+    .sealed()
+}
+
+fn conflict_segment(
+    report_digests: Vec<[u8; 32]>,
+    next_segment: Option<[u8; 32]>,
+) -> ConformanceConflictSegmentV1 {
+    ConformanceConflictSegmentV1 {
+        report_digests,
+        next_segment,
+        record_digest: [0; 32],
+    }
+    .sealed()
+}
+
+/// A CCF1 naming `count` reports from the segment `first_segment`.
+fn conflict_header(
+    count: u64,
+    first_segment: Option<[u8; 32]>,
+) -> TestResult<ConformanceConflictV1> {
+    let mut conflict = conflicts().into_iter().next().ok_or("no conflict")?;
+    conflict.report_count = count;
+    conflict.first_segment = first_segment;
+    Ok(conflict.sealed())
+}
+
+#[test]
+fn cis1_and_ccs1_round_trip_and_refuse_every_malformed_encoding() -> TestResult {
+    let reports = affected(&[0x41, 0x42, 0x43]);
+    let last = impact_segment(reports.clone(), None);
+    let linked = impact_segment(reports, Some([7; 32]));
+    structural(&[linked, last], &[2], &[(&[2, 0, 1], 3)])?;
+    let digests = vec![[1; 32], [2; 32]];
+    let last = conflict_segment(digests.clone(), None);
+    let linked = conflict_segment(digests, Some([7; 32]));
+    structural(&[linked, last], &[2], &[])
+}
+
+#[test]
+fn a_segment_holds_1_to_4096_strictly_ascending_reports() -> TestResult {
+    let full = impact_segment(numbered_reports(0..4096), None);
+    assert_eq!(
+        ConformanceImpactSegmentV1::from_canonical_cbor(&full.to_canonical_cbor()?)?,
+        full
+    );
+    refuses(
+        &full,
+        &[
+            (
+                "no report",
+                |s| s.affected_reports.clear(),
+                Error::FieldOutOfBounds,
+            ),
+            (
+                "4,097 reports",
+                |s| s.affected_reports = numbered_reports(0..4097),
+                Error::FieldOutOfBounds,
+            ),
+        ],
+    );
+    let full = conflict_segment((0..4096).map(numbered).collect(), None);
+    assert_eq!(
+        ConformanceConflictSegmentV1::from_canonical_cbor(&full.to_canonical_cbor()?)?,
+        full
+    );
+    refuses(
+        &full,
+        &[
+            (
+                "no report",
+                |s| s.report_digests.clear(),
+                Error::FieldOutOfBounds,
+            ),
+            (
+                "4,097 reports",
+                |s| s.report_digests = (0..4097).map(numbered).collect(),
+                Error::FieldOutOfBounds,
+            ),
+        ],
+    );
+    Ok(())
+}
+
+#[test]
+fn long_lists_are_full_segments_linked_first_to_last() -> TestResult {
+    let reports = numbered_reports(0..9000);
+    let segments = ConformanceImpactSegmentV1::list(&reports)?;
+    assert_eq!(
+        segments
             .iter()
-            .map(|entry| entry.effect)
+            .map(|segment| segment.affected_reports.len())
+            .collect::<Vec<_>>(),
+        [4096, 4096, 808]
+    );
+    assert_eq!(
+        segments
+            .iter()
+            .map(|segment| segment.next_segment)
             .collect::<Vec<_>>(),
         [
-            ConformanceImpactEffectV1::Withdrawn,
-            ConformanceImpactEffectV1::RerunRequired,
-            ConformanceImpactEffectV1::Unaffected,
+            Some(segments[1].record_digest),
+            Some(segments[2].record_digest),
+            None
         ]
     );
+    let mut correction = unbound_correction();
+    let (analysis, held) = analysis_of(correction.correction_subject_digest(), &reports)?;
+    correction.impact_analysis_digest = analysis.record_digest;
+    let correction = correction.sealed();
+    assert_eq!(analysis.affected_reports(load(&held))?, reports);
+    let naming = [numbered(0), numbered(4096), numbered(8999)];
+    assert_eq!(
+        analysis.validate_for(&correction, &naming, load(&held))?,
+        reports
+    );
+    assert_eq!(
+        analysis.validate_for(&correction, &[numbered(9000)], load(&held)),
+        Err(Error::AffectedReportMissing)
+    );
+
+    let digests: Vec<_> = (0..9000).map(numbered).collect();
+    let segments = ConformanceConflictSegmentV1::list(&digests)?;
+    let conflict = conflict_header(9000, segments.first().map(|first| first.record_digest))?;
+    assert_eq!(conflict.report_digests(load(&stored(&segments)?))?, digests);
+    Ok(())
+}
+
+#[test]
+fn an_empty_list_has_no_segment() -> TestResult {
+    assert!(ConformanceImpactSegmentV1::list(&[])?.is_empty());
+    assert!(ConformanceConflictSegmentV1::list(&[])?.is_empty());
+    let analysis = impact_header([1; 32], 0, None);
+    assert!(analysis
+        .affected_reports(load(&Segments::new()))?
+        .is_empty());
+    let conflict = conflict_header(0, None)?;
+    assert!(conflict.report_digests(load(&Segments::new()))?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_list_is_built_only_from_strictly_ascending_reports() {
+    let mut across = numbered_reports(0..4097);
+    across.swap(4095, 4096);
+    let duplicate = vec![[1; 32], [1; 32]];
+    assert_eq!(
+        ConformanceImpactSegmentV1::list(&across),
+        Err(Error::NonCanonicalOrder)
+    );
+    assert_eq!(
+        ConformanceConflictSegmentV1::list(&duplicate),
+        Err(Error::NonCanonicalOrder)
+    );
+}
+
+#[test]
+fn a_reader_checks_the_count_the_order_and_the_full_segment_rule() -> TestResult {
+    let tail = conflict_segment(vec![numbered(5000)], None);
+    let full = conflict_segment((0..4096).map(numbered).collect(), Some(tail.record_digest));
+    let held = stored(&[full.clone(), tail.clone()])?;
+    let walk = |count: u64, first: [u8; 32], held: &Segments| {
+        conflict_header(count, Some(first)).map(|conflict| {
+            conflict
+                .report_digests(load(held))
+                .map(|digests| digests.len())
+        })
+    };
+    assert_eq!(walk(4097, full.record_digest, &held)?, Ok(4097));
+    for count in [4096, 4098] {
+        assert_eq!(
+            walk(count, full.record_digest, &held)?,
+            Err(Error::FieldOutOfBounds),
+            "count {count}"
+        );
+    }
+
+    let short = conflict_segment(vec![numbered(0)], Some(tail.record_digest));
+    assert_eq!(
+        walk(
+            2,
+            short.record_digest,
+            &stored(&[short.clone(), tail.clone()])?
+        )?,
+        Err(Error::FieldOutOfBounds),
+        "a short segment that is not the last"
+    );
+    assert_eq!(
+        walk(
+            2,
+            short.record_digest,
+            &stored(std::slice::from_ref(&short))?
+        )?,
+        Err(Error::FieldOutOfBounds),
+        "refused before the next segment is read"
+    );
+    assert_eq!(
+        walk(
+            4096,
+            full.record_digest,
+            &stored(std::slice::from_ref(&full))?
+        )?,
+        Err(Error::FieldOutOfBounds),
+        "a chain longer than its count"
+    );
+
+    for overlap in [4095, 7] {
+        let low = conflict_segment(vec![numbered(overlap)], None);
+        let first = conflict_segment(full.report_digests.clone(), Some(low.record_digest));
+        assert_eq!(
+            walk(4097, first.record_digest, &stored(&[first.clone(), low])?)?,
+            Err(Error::NonCanonicalOrder),
+            "next segment starting at {overlap}"
+        );
+    }
+
+    let other = stored(std::slice::from_ref(&tail))?.remove(0).1;
+    assert_eq!(
+        walk(1, [9; 32], &vec![([9; 32], other)])?,
+        Err(Error::RecordDigestMismatch),
+        "another segment's bytes"
+    );
+    let mut unsealed = conflict_header(1, Some(tail.record_digest))?;
+    unsealed.record_digest = [0; 32];
+    assert_eq!(
+        unsealed.report_digests(load(&held)),
+        Err(Error::RecordDigestMismatch)
+    );
+    Ok(())
 }
 
 // CWD1

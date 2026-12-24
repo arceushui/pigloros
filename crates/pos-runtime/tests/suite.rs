@@ -31,6 +31,7 @@ mod community_rollback_public;
 mod community_trust_bytes_public;
 mod composition_fallback_trigger_public;
 mod counterfactual_coordinator_public;
+mod counterfactual_declared_observation_public;
 #[cfg(feature = "test-support")]
 mod counterfactual_fork_steps_public;
 #[cfg(feature = "test-support")]

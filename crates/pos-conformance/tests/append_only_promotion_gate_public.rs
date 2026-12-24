@@ -1,21 +1,18 @@
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 //!
 //! Every fixture is a small synthetic in-memory record built here; nothing materializes an
-//! archive, and the two "implementations" of the positive test are test data, not a claim. The
-//! file name sorts this suite before the slow `bundle_contract_*` suites so mutants of the gate
-//! are killed early in the bounded diff-mutation test phase. Entry and snapshot digests are
-//! recomputed independently with `blake3` and `ciborium`.
+//! archive, and the two "implementations" of the positive test are test data, not a claim.
+//! Entry and snapshot digests are recomputed independently with `blake3` and `ciborium`.
 
 use ciborium::value::Value;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use pos_conformance::{
     check_stable_promotion_v1, AllowedDivergenceV1, ArtifactDescriptorV1, CapabilityPolicyV1,
-    CaseOutcomeStatusV1, CaseOutcomeV1, ClaimLayerV1, ConformanceAffectedReportV1,
-    ConformanceArtifactKindV1, ConformanceArtifactRefusalV1, ConformanceConflictKindV1,
-    ConformanceConflictResolutionV1, ConformanceConflictV1, ConformanceCorrectionReasonV1,
-    ConformanceCorrectionV1, ConformanceGovernanceErrorV1 as Error, ConformanceHistoryEntryV1,
-    ConformanceHistoryRecordKindV1 as Kind, ConformanceHistoryV1, ConformanceImpactAnalysisV1,
-    ConformanceImpactEffectV1, ConformanceKeyRefusalV1, ConformanceProfileV1,
+    CaseOutcomeStatusV1, CaseOutcomeV1, ClaimLayerV1, ConformanceArtifactKindV1,
+    ConformanceArtifactRefusalV1, ConformanceConflictKindV1, ConformanceConflictResolutionV1,
+    ConformanceConflictV1, ConformanceCorrectionReasonV1, ConformanceCorrectionV1,
+    ConformanceGovernanceErrorV1 as Error, ConformanceHistoryEntryV1,
+    ConformanceHistoryRecordKindV1 as Kind, ConformanceHistorySegmentV1, ConformanceHistoryV1,
+    ConformanceImpactAnalysisV1, ConformanceKeyRefusalV1, ConformanceProfileV1,
     ConformancePromotionGateInputV1, ConformancePromotionImplementationEvidenceV1,
     ConformancePromotionRefusalV1 as Refusal, ConformancePromotionReportEvidenceV1,
     ConformancePromotionReportsV1, ConformancePromotionV1, ConformanceReportV1,
@@ -29,6 +26,7 @@ use pos_conformance::{
     SubjectAdapterKindV1, VerificationOutcomeV1, CONFORMANCE_HISTORY_MAGIC_V1,
     DETERMINISTIC_BUDGET_HARD_CAPS_V1,
 };
+use std::collections::BTreeMap;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -113,7 +111,8 @@ fn conflict(
     let mut record = ConformanceConflictV1 {
         kind,
         profile_digest: profile,
-        report_digests: vec![[1; 32]],
+        report_count: 1,
+        first_segment: Some([1; 32]),
         first_coordinate: None,
         disclosure_digest: [5; 32],
         raised_by: "carol".to_owned(),
@@ -154,10 +153,8 @@ fn correction() -> TestResult<HistoryRecord> {
 fn impact_analysis() -> TestResult<HistoryRecord> {
     let mut record = ConformanceImpactAnalysisV1 {
         correction_subject_digest: [0x34; 32],
-        affected_reports: vec![ConformanceAffectedReportV1 {
-            report_digest: [0x35; 32],
-            effect: ConformanceImpactEffectV1::RerunRequired,
-        }],
+        report_count: 1,
+        first_segment: Some([0x35; 32]),
         record_digest: [0; 32],
     };
     record.record_digest = record.computed_record_digest();
@@ -245,24 +242,21 @@ fn promotion_record(from: ProfileLifecycleV1, to: ProfileLifecycleV1) -> TestRes
 fn history_of(
     profile: [u8; 32],
     records: &[HistoryRecord],
-) -> TestResult<(ConformanceHistoryV1, Vec<Vec<u8>>)> {
-    let mut history = ConformanceHistoryV1::new(profile);
-    for (kind, _, digest) in records {
-        history = history.append(*kind, *digest)?;
-    }
-    Ok((
+) -> (ConformanceHistoryV1, Vec<Vec<u8>>) {
+    let history = records.iter().fold(
+        ConformanceHistoryV1::new(profile),
+        |history, (kind, _, digest)| history.append(*kind, *digest),
+    );
+    (
         history,
         records.iter().map(|(_, bytes, _)| bytes.clone()).collect(),
-    ))
+    )
 }
 
-fn replay(
-    profile: [u8; 32],
-    records: &[HistoryRecord],
-) -> TestResult<Result<ProfileLifecycleV1, Error>> {
-    let (history, bytes) = history_of(profile, records)?;
+fn replay(profile: [u8; 32], records: &[HistoryRecord]) -> Result<ProfileLifecycleV1, Error> {
+    let (history, bytes) = history_of(profile, records);
     let slices: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
-    Ok(history.replay(&slices).map(|state| state.lifecycle()))
+    history.replay(&slices).map(|state| state.lifecycle())
 }
 
 // CHS1 history chain
@@ -273,10 +267,14 @@ fn chs1_round_trips_exactly_and_recomputes_every_digest_independently() -> TestR
         promotion_record(ProfileLifecycleV1::Draft, ProfileLifecycleV1::Candidate)?,
         waiver("case-a", PROFILE, 50)?,
     ];
-    let (history, _) = history_of(PROFILE, &records)?;
+    let (history, _) = history_of(PROFILE, &records);
     assert_eq!(ConformanceHistoryV1::new(PROFILE).head_digest(), PROFILE);
-    let bytes = history.to_canonical_cbor()?;
-    assert_eq!(ConformanceHistoryV1::from_canonical_cbor(&bytes)?, history);
+    let segment = only_segment(&history)?;
+    let bytes = segment.to_canonical_cbor()?;
+    assert_eq!(
+        ConformanceHistorySegmentV1::from_canonical_cbor(&bytes)?,
+        segment
+    );
     let mut previous = PROFILE;
     let mut entries = Vec::new();
     for (entry, (kind, _, digest)) in history.entries.iter().zip(&records) {
@@ -301,23 +299,33 @@ fn chs1_round_trips_exactly_and_recomputes_every_digest_independently() -> TestR
         Value::Text(CONFORMANCE_HISTORY_MAGIC_V1.to_owned()),
         Value::Integer(1.into()),
         cbor_bytes(&PROFILE),
+        Value::Null,
+        Value::Integer(0.into()),
         Value::Array(entries),
     ];
     let digest = oracle_digest(
         b"PiglorOS.ConformanceHistory.v1",
         &Value::Array(body.clone()),
     )?;
-    assert_eq!(history.record_digest, digest);
+    assert_eq!(segment.record_digest, digest);
     let mut sealed = body;
     sealed.push(cbor_bytes(&digest));
     assert_eq!(encode(&Value::Array(sealed))?, bytes);
     Ok(())
 }
 
-/// The decoded fields of `history` with one node edited, resealed with the record digest.
+/// The one segment of a history that fits one.
+fn only_segment(history: &ConformanceHistoryV1) -> TestResult<ConformanceHistorySegmentV1> {
+    let mut segments = history.segments()?;
+    assert_eq!(segments.len(), 1);
+    Ok(segments.pop().ok_or("no segment")?)
+}
+
+/// The decoded fields of `history`'s segment with one node edited, resealed with the record
+/// digest.
 fn edited(history: &ConformanceHistoryV1, path: &[usize], value: Value) -> TestResult<Vec<u8>> {
     let Value::Array(mut fields) =
-        ciborium::from_reader::<Value, _>(history.to_canonical_cbor()?.as_slice())?
+        ciborium::from_reader::<Value, _>(only_segment(history)?.to_canonical_cbor()?.as_slice())?
     else {
         return Err("history is not an array".into());
     };
@@ -341,7 +349,7 @@ fn edited(history: &ConformanceHistoryV1, path: &[usize], value: Value) -> TestR
 
 #[test]
 fn chs1_refuses_every_malformed_entry() -> TestResult {
-    let (history, _) = history_of(PROFILE, &[correction()?, withdrawal()?])?;
+    let (history, _) = history_of(PROFILE, &[correction()?, withdrawal()?]);
     let entry = |index: usize| -> TestResult<Value> {
         let entry = history.entries.get(index).ok_or("no entry")?;
         Ok(Value::Array(vec![
@@ -364,63 +372,109 @@ fn chs1_refuses_every_malformed_entry() -> TestResult {
         ),
         (
             "entries not a list",
-            edited(&history, &[3], Value::Null)?,
+            edited(&history, &[5], Value::Null)?,
             invalid,
         ),
         (
             "entry not a tuple",
-            edited(&history, &[3, 0], Value::Null)?,
+            edited(&history, &[5, 0], Value::Null)?,
             invalid,
         ),
         (
             "entry arity",
-            edited(&history, &[3, 0], Value::Array(vec![Value::Null]))?,
+            edited(&history, &[5, 0], Value::Array(vec![Value::Null]))?,
             invalid,
         ),
         (
             "previous not bytes",
-            edited(&history, &[3, 0, 0], Value::Null)?,
+            edited(&history, &[5, 0, 0], Value::Null)?,
             invalid,
         ),
         (
             "kind not a code",
-            edited(&history, &[3, 0, 1], Value::Null)?,
+            edited(&history, &[5, 0, 1], Value::Null)?,
             invalid,
         ),
         (
             "unknown kind",
-            edited(&history, &[3, 0, 1], Value::Integer(7.into()))?,
+            edited(&history, &[5, 0, 1], Value::Integer(7.into()))?,
             Error::FieldOutOfBounds,
         ),
         (
             "largest kind",
-            edited(&history, &[3, 0, 1], Value::Integer(u64::MAX.into()))?,
+            edited(&history, &[5, 0, 1], Value::Integer(u64::MAX.into()))?,
             Error::FieldOutOfBounds,
         ),
         (
             "record not bytes",
-            edited(&history, &[3, 0, 2], Value::Null)?,
+            edited(&history, &[5, 0, 2], Value::Null)?,
             invalid,
         ),
         (
             "reordered entries",
-            edited(&history, &[3], Value::Array(vec![entry(1)?, entry(0)?]))?,
+            edited(&history, &[5], Value::Array(vec![entry(1)?, entry(0)?]))?,
             Error::BrokenHistoryLink,
         ),
         (
             "first entry not linked to the profile",
-            edited(&history, &[3, 0, 0], cbor_bytes(&[0x22; 32]))?,
+            edited(&history, &[5, 0, 0], cbor_bytes(&[0x22; 32]))?,
             Error::BrokenHistoryLink,
         ),
         (
             "rewritten record digest",
-            edited(&history, &[3, 0, 2], cbor_bytes(&[0x44; 32]))?,
+            edited(&history, &[5, 0, 2], cbor_bytes(&[0x44; 32]))?,
             Error::BrokenHistoryLink,
         ),
     ];
     for (name, encoded, error) in cases {
         assert_eq!(
-            ConformanceHistoryV1::from_canonical_cbor(&encoded),
+            ConformanceHistorySegmentV1::from_canonical_cbor(&encoded),
+            Err(error),
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn chs1_refuses_a_malformed_segment_header() -> TestResult {
+    let (history, _) = history_of(PROFILE, &[correction()?, withdrawal()?]);
+    let invalid = Error::InvalidEncoding;
+    let cases: Vec<(&str, Vec<u8>, Error)> = vec![
+        (
+            "previous segment not bytes",
+            edited(&history, &[3], Value::Integer(0.into()))?,
+            invalid,
+        ),
+        (
+            "first index not an integer",
+            edited(&history, &[4], Value::Null)?,
+            invalid,
+        ),
+        (
+            "previous segment before the first",
+            edited(&history, &[3], cbor_bytes(&[1; 32]))?,
+            Error::BrokenHistoryLink,
+        ),
+        (
+            "later segment without a previous one",
+            edited(&history, &[4], Value::Integer(4096.into()))?,
+            Error::BrokenHistoryLink,
+        ),
+        (
+            "first index off the segment boundary",
+            edited(&history, &[4], Value::Integer(1.into()))?,
+            Error::FieldOutOfBounds,
+        ),
+        (
+            "no entries",
+            edited(&history, &[5], Value::Array(Vec::new()))?,
+            Error::FieldOutOfBounds,
+        ),
+    ];
+    for (name, encoded, error) in cases {
+        assert_eq!(
+            ConformanceHistorySegmentV1::from_canonical_cbor(&encoded),
             Err(error),
             "{name}"
         );
@@ -430,7 +484,7 @@ fn chs1_refuses_every_malformed_entry() -> TestResult {
 
 #[test]
 fn chs1_is_append_only_and_refuses_a_broken_reordered_or_rewritten_link() -> TestResult {
-    let (history, _) = history_of(PROFILE, &[correction()?, withdrawal()?, impact_analysis()?])?;
+    let (history, _) = history_of(PROFILE, &[correction()?, withdrawal()?, impact_analysis()?]);
     let heads: Vec<[u8; 32]> = history
         .entries
         .iter()
@@ -439,7 +493,7 @@ fn chs1_is_append_only_and_refuses_a_broken_reordered_or_rewritten_link() -> Tes
     for pinned in std::iter::once(PROFILE).chain(heads.iter().copied()) {
         assert_eq!(history.extends(&pinned), Ok(()));
     }
-    let (rewritten, _) = history_of(PROFILE, &[withdrawal()?, correction()?, impact_analysis()?])?;
+    let (rewritten, _) = history_of(PROFILE, &[withdrawal()?, correction()?, impact_analysis()?]);
     assert_eq!(rewritten.validate(), Ok(()));
     for pinned in &heads {
         assert_eq!(
@@ -450,52 +504,284 @@ fn chs1_is_append_only_and_refuses_a_broken_reordered_or_rewritten_link() -> Tes
     }
     let mut broken = history.clone();
     broken.entries[1].previous_digest = [0x45; 32];
-    broken.record_digest = broken.computed_record_digest();
     let mut reordered = history.clone();
     reordered.entries.swap(0, 1);
-    reordered.record_digest = reordered.computed_record_digest();
     let mut rewritten_link = history.clone();
     rewritten_link.entries[0].record_digest = [0x46; 32];
-    rewritten_link.record_digest = rewritten_link.computed_record_digest();
     for invalid in [&broken, &reordered, &rewritten_link] {
         assert_eq!(invalid.validate(), Err(Error::BrokenHistoryLink));
-        assert_eq!(invalid.to_canonical_cbor(), Err(Error::BrokenHistoryLink));
+        assert_eq!(invalid.segments(), Err(Error::BrokenHistoryLink));
         assert_eq!(invalid.extends(&PROFILE), Err(Error::BrokenHistoryLink));
+        assert_eq!(invalid.replay(&[]), Err(Error::BrokenHistoryLink));
+        let appended = invalid.clone().append(Kind::Correction, [1; 32]);
+        assert_eq!(appended.validate(), Err(Error::BrokenHistoryLink));
     }
-    let mut tampered = history;
+    let mut tampered = only_segment(&history)?;
     tampered.record_digest = [0; 32];
     assert_eq!(tampered.validate(), Err(Error::RecordDigestMismatch));
-    assert_eq!(tampered.replay(&[]), Err(Error::RecordDigestMismatch));
+    assert_eq!(
+        tampered.to_canonical_cbor(),
+        Err(Error::RecordDigestMismatch)
+    );
+    Ok(())
+}
+
+// CHS1 segments
+
+const SEGMENT: usize = 4096;
+
+/// A flat history of `length` entries that all name `record_digest`.
+fn long_history(profile: [u8; 32], length: usize, record_digest: [u8; 32]) -> ConformanceHistoryV1 {
+    let mut previous_digest = profile;
+    let entries = (0..length)
+        .map(|_| {
+            let entry = ConformanceHistoryEntryV1 {
+                previous_digest,
+                record_kind: Kind::Correction,
+                record_digest,
+            };
+            previous_digest = entry.entry_digest();
+            entry
+        })
+        .collect();
+    ConformanceHistoryV1 {
+        profile_digest: profile,
+        entries,
+    }
+}
+
+fn resealed(mut segment: ConformanceHistorySegmentV1) -> ConformanceHistorySegmentV1 {
+    segment.record_digest = segment.computed_record_digest();
+    segment
+}
+
+/// Stored segment bytes by record digest.
+type Stored = BTreeMap<[u8; 32], Vec<u8>>;
+
+fn stored(segments: &[ConformanceHistorySegmentV1]) -> TestResult<Stored> {
+    let mut stored = Stored::new();
+    for segment in segments {
+        stored.insert(segment.record_digest, segment.to_canonical_cbor()?);
+    }
+    Ok(stored)
+}
+
+/// A loader over `stored` that counts its reads into `reads`.
+fn loader<'a>(
+    stored: &'a Stored,
+    reads: &'a mut usize,
+) -> impl FnMut(&[u8; 32]) -> Result<Vec<u8>, Error> + 'a {
+    move |digest| {
+        *reads += 1;
+        stored
+            .get(digest)
+            .cloned()
+            .ok_or(Error::HistoryRecordMismatch)
+    }
+}
+
+fn newest(history: &ConformanceHistoryV1) -> TestResult<ConformanceHistorySegmentV1> {
+    Ok(history.segments()?.pop().ok_or("no segment")?)
+}
+
+#[test]
+fn chs1_segments_a_long_history_and_reads_it_back() -> TestResult {
+    assert_eq!(ConformanceHistoryV1::new(PROFILE).segments()?, []);
+    let (_, record, record_digest) = correction()?;
+    let flat = long_history(PROFILE, 10_000, record_digest);
+    let segments = flat.segments()?;
+    let shapes: Vec<(u64, usize)> = segments
+        .iter()
+        .map(|segment| (segment.first_index, segment.entries.len()))
+        .collect();
+    assert_eq!(shapes, [(0, SEGMENT), (4096, SEGMENT), (8192, 1808)]);
+    let mut previous = None;
+    for segment in &segments {
+        assert_eq!(segment.previous_segment_digest, previous);
+        let bytes = segment.to_canonical_cbor()?;
+        assert_eq!(
+            &ConformanceHistorySegmentV1::from_canonical_cbor(&bytes)?,
+            segment
+        );
+        previous = Some(segment.record_digest);
+    }
+    let mut reads = 0;
+    let chain = stored(&segments)?;
+    let read_back =
+        ConformanceHistoryV1::from_newest_segment(newest(&flat)?, loader(&chain, &mut reads))?;
+    assert_eq!(read_back, flat);
+    assert_eq!(reads, 2);
+    let records = vec![record.as_slice(); flat.entries.len()];
+    assert_eq!(read_back.replay(&records), flat.replay(&records));
+    assert!(read_back.replay(&records).is_ok());
     Ok(())
 }
 
 #[test]
-fn chs1_holds_at_most_4096_entries() -> TestResult {
-    let mut entries = Vec::new();
-    let mut previous = PROFILE;
-    for _ in 0..4096 {
-        let entry = ConformanceHistoryEntryV1 {
-            previous_digest: previous,
-            record_kind: Kind::Correction,
-            record_digest: [0x47; 32],
-        };
-        previous = entry.entry_digest();
-        entries.push(entry);
+fn chs1_an_append_replaces_a_partial_segment_and_follows_a_full_one() -> TestResult {
+    let partial = long_history(PROFILE, SEGMENT + 1, [1; 32]);
+    let before = partial.segments()?;
+    let after = partial.append(Kind::Correction, [2; 32]).segments()?;
+    assert_eq!(after.len(), 2);
+    assert_eq!(after.first(), before.first());
+    assert_eq!(
+        after[1].previous_segment_digest,
+        before[1].previous_segment_digest
+    );
+    assert_eq!(after[1].entries.len(), 2);
+    assert_ne!(after[1].record_digest, before[1].record_digest);
+
+    let full = long_history(PROFILE, SEGMENT, [1; 32]);
+    let before = full.segments()?;
+    let after = full.clone().append(Kind::Correction, [2; 32]).segments()?;
+    assert_eq!(after.len(), 2);
+    assert_eq!(after.first(), before.first());
+    assert_eq!(
+        after[1].previous_segment_digest,
+        Some(before[0].record_digest)
+    );
+    assert_eq!(after[1].entries[0].previous_digest, full.head_digest());
+    Ok(())
+}
+
+#[test]
+fn chs1_a_newest_segment_extends_only_a_prefix_of_its_history() -> TestResult {
+    let history = long_history(PROFILE, 10_000, [1; 32]);
+    let chain = stored(&history.segments()?)?;
+    let head = newest(&history)?;
+    for (length, expected_reads) in [(100, 2), (SEGMENT, 2), (5_000, 1), (10_000, 0)] {
+        let old = newest(&long_history(PROFILE, length, [1; 32]))?;
+        let mut reads = 0;
+        assert_eq!(head.extends(&old, loader(&chain, &mut reads)), Ok(()));
+        assert_eq!(reads, expected_reads, "{length}");
     }
-    let mut full = ConformanceHistoryV1 {
-        profile_digest: PROFILE,
-        entries,
-        record_digest: [0; 32],
+    let refused = [
+        ("longer", long_history(PROFILE, 10_001, [1; 32])),
+        ("ahead", long_history(PROFILE, 3 * SEGMENT + 1, [1; 32])),
+        ("rewritten", long_history(PROFILE, 5_000, [2; 32])),
+    ];
+    for (name, old) in refused {
+        let old = newest(&old)?;
+        let mut reads = 0;
+        assert_eq!(
+            head.extends(&old, loader(&chain, &mut reads)),
+            Err(Error::HistoryNotAppendOnly),
+            "{name}"
+        );
+    }
+    let mut detached = newest(&history)?;
+    detached.previous_segment_digest = Some([0x23; 32]);
+    let detached = resealed(detached);
+    let mut moved = newest(&history)?;
+    moved.profile_digest = [0x22; 32];
+    let moved = resealed(moved);
+    let other = newest(&long_history([0x22; 32], 100, [1; 32]))?;
+    for (name, old) in [
+        ("another previous segment", &detached),
+        ("a later segment of another profile", &moved),
+        ("another profile", &other),
+    ] {
+        let mut reads = 0;
+        assert_eq!(
+            head.extends(old, loader(&chain, &mut reads)),
+            Err(Error::HistoryNotAppendOnly),
+            "{name}"
+        );
+        assert_eq!(reads, 0, "{name}");
+    }
+    let mut walked_to = newest(&long_history(PROFILE, 5_000, [1; 32]))?;
+    walked_to.previous_segment_digest = Some([0x23; 32]);
+    let mut reads = 0;
+    assert_eq!(
+        head.extends(&resealed(walked_to), loader(&chain, &mut reads)),
+        Err(Error::HistoryNotAppendOnly),
+        "another previous segment behind the walk"
+    );
+    assert_eq!(reads, 1);
+    let mut reads = 0;
+    let old = newest(&long_history(PROFILE, 100, [1; 32]))?;
+    assert_eq!(
+        head.extends(&old, loader(&Stored::new(), &mut reads)),
+        Err(Error::HistoryRecordMismatch),
+        "the loader's error"
+    );
+    let mut tampered = old.clone();
+    tampered.record_digest = [0; 32];
+    for (new, old) in [(&tampered, &old), (&head, &tampered)] {
+        assert_eq!(
+            new.extends(old, loader(&chain, &mut reads)),
+            Err(Error::RecordDigestMismatch)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn chs1_refuses_a_segment_that_does_not_join_the_next() -> TestResult {
+    let history = long_history(PROFILE, SEGMENT + 1, [1; 32]);
+    let segments = history.segments()?;
+    let (first, last) = (segments[0].clone(), segments[1].clone());
+    let mut partial = first.clone();
+    partial.entries.truncate(SEGMENT - 1);
+    let other_profile = newest(&long_history([0x22; 32], SEGMENT, [1; 32]))?;
+    let other_records = newest(&long_history(PROFILE, SEGMENT, [2; 32]))?;
+    let after = |previous: &ConformanceHistorySegmentV1, first_index: u64| {
+        let mut segment = last.clone();
+        segment.previous_segment_digest = Some(previous.record_digest);
+        segment.first_index = first_index;
+        resealed(segment)
     };
-    full.record_digest = full.computed_record_digest();
+    let partial = resealed(partial);
+    let cases = [
+        ("partial previous", &partial, 4096, Error::FieldOutOfBounds),
+        (
+            "another profile",
+            &other_profile,
+            4096,
+            Error::ProfileMismatch,
+        ),
+        ("skipped index", &first, 8192, Error::BrokenHistoryLink),
+        (
+            "broken link",
+            &other_records,
+            4096,
+            Error::BrokenHistoryLink,
+        ),
+    ];
+    for (name, previous, first_index, error) in cases {
+        let chain = stored(std::slice::from_ref(previous))?;
+        let mut reads = 0;
+        assert_eq!(
+            ConformanceHistoryV1::from_newest_segment(
+                after(previous, first_index),
+                loader(&chain, &mut reads)
+            ),
+            Err(error),
+            "{name}"
+        );
+    }
+    for (bytes, error) in [
+        (last.to_canonical_cbor()?, Error::RecordDigestMismatch),
+        (b"not a segment".to_vec(), Error::InvalidEncoding),
+    ] {
+        let chain = Stored::from([(first.record_digest, bytes)]);
+        let mut reads = 0;
+        assert_eq!(
+            ConformanceHistoryV1::from_newest_segment(last.clone(), loader(&chain, &mut reads)),
+            Err(error)
+        );
+    }
+    let mut reads = 0;
+    let mut tampered = last;
+    tampered.record_digest = [0; 32];
     assert_eq!(
-        ConformanceHistoryV1::from_canonical_cbor(&full.to_canonical_cbor()?)?,
-        full
+        ConformanceHistoryV1::from_newest_segment(tampered, loader(&Stored::new(), &mut reads)),
+        Err(Error::RecordDigestMismatch)
     );
-    assert_eq!(
-        full.append(Kind::Correction, [0x47; 32]),
-        Err(Error::FieldOutOfBounds)
-    );
+    assert_eq!(reads, 0);
+    let mut oversized = first;
+    oversized.entries.push(history.entries[SEGMENT]);
+    assert_eq!(resealed(oversized).validate(), Err(Error::FieldOutOfBounds));
     Ok(())
 }
 
@@ -537,7 +823,7 @@ fn chs1_lifecycle_moves_only_draft_candidate_stable_retired() -> TestResult {
         ),
     ];
     for (name, records, lifecycle) in accepted {
-        assert_eq!(replay(PROFILE, &records)?, Ok(lifecycle), "{name}");
+        assert_eq!(replay(PROFILE, &records), Ok(lifecycle), "{name}");
     }
     let invalid = Error::InvalidLifecycleTransition;
     let refused: [(&str, Vec<HistoryRecord>); 6] = [
@@ -561,7 +847,7 @@ fn chs1_lifecycle_moves_only_draft_candidate_stable_retired() -> TestResult {
         ),
     ];
     for (name, records) in refused {
-        assert_eq!(replay(PROFILE, &records)?, Err(invalid), "{name}");
+        assert_eq!(replay(PROFILE, &records), Err(invalid), "{name}");
     }
     Ok(())
 }
@@ -587,26 +873,26 @@ fn chs1_replay_binds_each_record_to_its_entry_and_profile() -> TestResult {
     let to_candidate = promotion_record(ProfileLifecycleV1::Draft, ProfileLifecycleV1::Candidate)?;
     for (name, record) in mismatch {
         assert_eq!(
-            replay(PROFILE, &[to_candidate.clone(), record])?,
+            replay(PROFILE, &[to_candidate.clone(), record]),
             Err(Error::ProfileMismatch),
             "{name}"
         );
     }
     assert_eq!(
-        replay(other, std::slice::from_ref(&to_candidate))?,
+        replay(other, std::slice::from_ref(&to_candidate)),
         Err(Error::ProfileMismatch),
         "a promotion of another profile"
     );
     let correction = correction()?;
-    let (history, records) = history_of(PROFILE, &[to_candidate.clone(), correction.clone()])?;
+    let (history, records) = history_of(PROFILE, &[to_candidate.clone(), correction.clone()]);
     assert_eq!(
         history.replay(&[records[0].as_slice()]),
         Err(Error::HistoryRecordMismatch),
         "a missing record"
     );
     let misnamed = ConformanceHistoryV1::new(PROFILE)
-        .append(Kind::Promotion, to_candidate.2)?
-        .append(Kind::Withdrawal, correction.2)?;
+        .append(Kind::Promotion, to_candidate.2)
+        .append(Kind::Withdrawal, correction.2);
     assert_eq!(
         misnamed.replay(&[records[0].as_slice(), withdrawal()?.1.as_slice()]),
         Err(Error::HistoryRecordMismatch),
@@ -621,7 +907,7 @@ fn chs1_replay_binds_each_record_to_its_entry_and_profile() -> TestResult {
         Kind::Retention,
         Kind::Promotion,
     ] {
-        let history = ConformanceHistoryV1::new(PROFILE).append(kind, [0x4a; 32])?;
+        let history = ConformanceHistoryV1::new(PROFILE).append(kind, [0x4a; 32]);
         assert_eq!(
             history
                 .replay(&[records[1].as_slice()])
@@ -654,7 +940,7 @@ fn chs1_snapshot_digest_covers_exactly_the_history_waivers_and_conflicts() -> Te
             PROFILE,
         )?,
     ];
-    let (history, bytes) = history_of(PROFILE, &records)?;
+    let (history, bytes) = history_of(PROFILE, &records);
     let slices: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
     let state = history.replay(&slices)?;
     assert_eq!(state.waivers().len(), 2);
@@ -677,7 +963,7 @@ fn chs1_snapshot_digest_covers_exactly_the_history_waivers_and_conflicts() -> Te
             &Value::Array(vec![sorted([0, 2]), sorted([1, 4])]),
         )?
     );
-    let (resolved, bytes) = history_of(PROFILE, &records[..2])?;
+    let (resolved, bytes) = history_of(PROFILE, &records[..2]);
     let slices: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
     assert!(!resolved.replay(&slices)?.has_open_conflict());
     Ok(())
@@ -941,6 +1227,11 @@ impl ConformanceTrustAdmissionPortV1 for Trust {
         let (own, other) = match role {
             ConformanceTrustRoleV1::ReportSigning => (REPORT_KEY, EVALUATOR_KEY),
             ConformanceTrustRoleV1::EvaluatorRelease => (EVALUATOR_KEY, REPORT_KEY),
+            ConformanceTrustRoleV1::HistorySigning
+            | ConformanceTrustRoleV1::TrapReproduction
+            | ConformanceTrustRoleV1::NonInterferenceEvidence => {
+                return Err(ConformanceKeyRefusalV1::UnknownRoot)
+            }
         };
         if *key_id == REVOKED_KEY {
             Err(ConformanceKeyRefusalV1::Revoked)
@@ -1047,7 +1338,7 @@ impl Scenario {
             )?);
         }
         records.extend(self.records.iter().cloned());
-        let (history, bytes) = history_of(self.history_profile, &records)?;
+        let (history, bytes) = history_of(self.history_profile, &records);
         let slices: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
         if let Ok(state) = history.replay(&slices) {
             stable.waiver_conflict_snapshot_digest = state.waiver_conflict_snapshot_digest();

@@ -1,17 +1,21 @@
 #![cfg(target_os = "linux")]
 //! Process tests of the `publish-conformance-report` command line over a real store.
 
-pub mod support;
-
+use crate::support::publication_fixture::{
+    chs1, copy_tree, hex, operator, policy_bytes, release_envelope, signer_key_id,
+    standard_release, Inputs, Sandbox,
+};
+use crate::support::TestResult;
 use pos_conformance::conformance_publication::{
     ConformancePublicationErrorV1, EvaluatorReleaseErrorV1,
     MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
 };
 use pos_conformance::{
-    ClaimLayerV1, ConformanceArtifactKindV1, ConformanceHistoryRecordKindV1 as Kind,
-    ConformanceHistoryV1, ConformanceRetentionV1, ConformanceTrustAdmissionErrorV1,
-    ConformanceWithdrawalReasonV1, ConformanceWithdrawalV1, TrustPolicySnapshotV1,
-    MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
+    ClaimLayerV1, ConformanceArtifactKindV1, ConformanceConflictKindV1,
+    ConformanceConflictResolutionV1, ConformanceConflictSegmentV1, ConformanceConflictV1,
+    ConformanceHistoryRecordKindV1 as Kind, ConformanceHistoryV1, ConformanceRetentionV1,
+    ConformanceTrustAdmissionErrorV1, ConformanceWithdrawalReasonV1, ConformanceWithdrawalV1,
+    TrustPolicySnapshotV1, MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
 };
 use pos_core::KeyRoleV1;
 use pos_crypto::dsse::DsseParseErrorV1;
@@ -19,10 +23,6 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::process::Command;
-use support::publication_fixture::{
-    copy_tree, hex, operator, release_envelope, signer_key_id, standard_release, Inputs, Sandbox,
-};
-use support::TestResult;
 
 struct Run {
     code: Option<i32>,
@@ -64,7 +64,7 @@ impl Cli {
             ("release.json", &inputs.evaluator_release),
             ("limitations.md", &inputs.limitations),
             ("policy.ctp1", &inputs.chain[0]),
-            ("snapshot.tps1", &inputs.snapshot),
+            ("snapshot.tps1", &inputs.snapshots[0]),
         ];
         for (name, bytes) in files {
             fs::write(sandbox.path(name), bytes)?;
@@ -137,10 +137,7 @@ impl Cli {
         history: &ConformanceHistoryV1,
         record: &[u8],
     ) -> TestResult<Run> {
-        fs::write(
-            self.sandbox.path("history.chs1"),
-            history.to_canonical_cbor()?,
-        )?;
+        fs::write(self.sandbox.path("history.chs1"), chs1(history)?)?;
         fs::write(self.sandbox.path("record.cbor"), record)?;
         let mut arguments = strings(&["publish-governance", store]);
         arguments.extend([
@@ -198,7 +195,7 @@ fn every_command_succeeds_with_one_line_of_output() -> TestResult {
         record
     };
     let first = ConformanceHistoryV1::new(cli.inputs.report.profile_digest)
-        .append(Kind::Withdrawal, withdrawal.record_digest)?;
+        .append(Kind::Withdrawal, withdrawal.record_digest);
     let governed = cli.publish_governance(&store, &first, &withdrawal.to_canonical_cbor()?)?;
     assert_eq!(governed.code, Some(0), "{}", governed.stderr);
     assert_eq!(governed.stdout, format!("{profile} 1 published\n"));
@@ -211,7 +208,7 @@ fn every_command_succeeds_with_one_line_of_output() -> TestResult {
         "2025-01-01",
         0,
     )?;
-    let second = first.append(Kind::Retention, retention.record_digest)?;
+    let second = first.append(Kind::Retention, retention.record_digest);
     let governed = cli.publish_governance(&store, &second, &retention.to_canonical_cbor()?)?;
     assert_eq!(governed.stdout, format!("{profile} 2 published\n"));
     let removed = run(&strings(&[
@@ -233,6 +230,55 @@ fn every_command_succeeds_with_one_line_of_output() -> TestResult {
     assert_eq!(gone.code, Some(1));
     assert!(gone.stdout.is_empty());
     assert!(gone.stderr.starts_with("refused: "), "{}", gone.stderr);
+    Ok(())
+}
+
+#[test]
+fn a_conflict_is_published_with_its_segment_file() -> TestResult {
+    let cli = Cli::new()?;
+    let store = cli.file("store");
+    run(&["init", &store])?;
+    let profile = cli.inputs.report.profile_digest;
+    let segments = ConformanceConflictSegmentV1::list(&[cli.inputs.report.report_digest])?;
+    let segment = segments.first().ok_or("no segment")?;
+    let mut conflict = ConformanceConflictV1 {
+        kind: ConformanceConflictKindV1::ConflictOfInterest,
+        profile_digest: profile,
+        report_count: 1,
+        first_segment: Some(segment.record_digest),
+        first_coordinate: None,
+        disclosure_digest: [5; 32],
+        raised_by: "carol".to_owned(),
+        epoch: 1,
+        resolution: ConformanceConflictResolutionV1::Open,
+        resolving_profile_digest: None,
+        record_digest: [0; 32],
+    };
+    conflict.record_digest = conflict.computed_record_digest();
+    let history = ConformanceHistoryV1::new(profile).append(Kind::Conflict, conflict.record_digest);
+    fs::write(cli.sandbox.path("history.chs1"), chs1(&history)?)?;
+    fs::write(
+        cli.sandbox.path("record.cbor"),
+        conflict.to_canonical_cbor()?,
+    )?;
+    fs::write(
+        cli.sandbox.path("segment.cbor"),
+        segment.to_canonical_cbor()?,
+    )?;
+    let mut arguments = strings(&["publish-governance", &store]);
+    arguments.extend([
+        "--history".to_owned(),
+        cli.file("history.chs1"),
+        "--record".to_owned(),
+        cli.file("record.cbor"),
+        "--segment".to_owned(),
+        cli.file("segment.cbor"),
+    ]);
+    arguments.extend(cli.trust_files());
+    arguments.extend(cli.pins());
+    let governed = run(&arguments)?;
+    assert_eq!(governed.code, Some(0), "{}", governed.stderr);
+    assert_eq!(governed.stdout, format!("{} 1 published\n", hex(&profile)));
     Ok(())
 }
 
@@ -462,6 +508,11 @@ fn an_unreadable_input_or_missing_store_is_refused_at_its_own_step() -> TestResu
         governance(&junk, &absent, &policy, &snapshot, &store),
         governance(&junk, &junk, &absent, &snapshot, &store),
         governance(&junk, &junk, &policy, &snapshot, &cli.file("missing")),
+        [
+            governance(&junk, &junk, &policy, &snapshot, &store),
+            strings(&["--segment", &absent]),
+        ]
+        .concat(),
     ] {
         let result = run(&arguments)?;
         assert_eq!(result.code, Some(1), "{arguments:?}: {}", result.stderr);
@@ -508,17 +559,17 @@ fn an_input_file_is_refused_only_beyond_its_size_bound() -> TestResult {
         "refused: {}\n",
         ConformancePublicationErrorV1::InputTooLarge
     );
-    let at_bound_bytes = vec![0_u8; MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1];
-    fs::write(cli.sandbox.path("snapshot.tps1"), &at_bound_bytes)?;
-    let invalid_snapshot =
-        ConformancePublicationErrorV1::TrustBundle(ConformanceTrustAdmissionErrorV1::Snapshot(
-            TrustPolicySnapshotV1::from_canonical_cbor(&at_bound_bytes)
-                .err()
-                .ok_or("a zero-filled snapshot decoded")?,
-        ));
+    // A file at the bound is read, and then matches no digest the chain binds.
+    fs::write(
+        cli.sandbox.path("snapshot.tps1"),
+        vec![0_u8; MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1],
+    )?;
+    let missing = ConformancePublicationErrorV1::TrustBundle(
+        ConformanceTrustAdmissionErrorV1::SnapshotMissing,
+    );
     let at_bound = cli.publish_report(&store)?;
     assert_eq!(at_bound.code, Some(1));
-    assert_eq!(at_bound.stderr, format!("refused: {invalid_snapshot}\n"));
+    assert_eq!(at_bound.stderr, format!("refused: {missing}\n"));
     fs::write(
         cli.sandbox.path("snapshot.tps1"),
         vec![0_u8; MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1 + 1],
@@ -655,5 +706,48 @@ fn a_flag_that_cannot_be_read_is_a_usage_error_at_its_own_step() -> TestResult {
         OsStr::from_bytes(&[0xff]).to_owned(),
     ]);
     assert_eq!(run(&epoch)?.code, Some(2));
+    Ok(())
+}
+
+#[test]
+fn each_epoch_may_bring_its_own_snapshot() -> TestResult {
+    let cli = Cli::new()?;
+    let store = cli.file("store");
+    run(&["init", &store])?;
+    let first = &cli.inputs.snapshots[0];
+    let mut snapshot = TrustPolicySnapshotV1::from_canonical_cbor(first)?;
+    snapshot.epoch += 1;
+    snapshot.previous_snapshot_digest = Some(*blake3::hash(first).as_bytes());
+    let second = snapshot.to_canonical_cbor()?;
+    let newer = policy_bytes(|policy| {
+        policy.epoch = 2;
+        policy.previous_policy_digest = Some(*blake3::hash(&cli.inputs.chain[0]).as_bytes());
+        policy.trust_policy_snapshot_digest = *blake3::hash(&second).as_bytes();
+    })?;
+    fs::write(cli.sandbox.path("newer.ctp1"), newer)?;
+    fs::write(cli.sandbox.path("second.tps1"), second)?;
+    let chain = strings(&["--trust-policy", &cli.file("newer.ctp1")]);
+    let added = strings(&["--trust-snapshot", &cli.file("second.tps1")]);
+
+    let without = [files_for(&cli, &store, None), chain].concat();
+    let missing = ConformancePublicationErrorV1::TrustBundle(
+        ConformanceTrustAdmissionErrorV1::SnapshotMissing,
+    );
+    let refused = run(&without)?;
+    assert_eq!(refused.code, Some(1));
+    assert_eq!(refused.stderr, format!("refused: {missing}\n"));
+
+    let too_many = [without.clone(), added.clone(), added.clone()].concat();
+    let usage = run(&too_many)?;
+    assert_eq!(usage.code, Some(2));
+    assert_eq!(
+        usage.stderr,
+        "usage: give --trust-snapshot at least once and at most as often as --trust-policy\n"
+    );
+
+    let published = run(&[without, added].concat())?;
+    assert_eq!(published.code, Some(0), "{}", published.stderr);
+    let verified = cli.verify(&store, false)?;
+    assert_eq!(verified.code, Some(0), "{}", verified.stderr);
     Ok(())
 }

@@ -20,8 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use pos_core::{CoreError, EntityId, EventId, GatewayRevisionErrorV1, Seq, TimelineId};
-use pos_local_erasure_loader::local_principal::derived_timeline;
+use pos_core::{CoreError, EntityId, EventId, GatewayRevisionErrorV1, Seq};
 use pos_runtime::{
     ErasureExecutionHostV1, PreviewClaimKeyV1, PreviewClaimV1, PreviewFailureCodeV1,
     PreviewRequestV1, RecommendationV1,
@@ -41,18 +40,11 @@ use crate::{
 // `clippy::redundant_pub_crate`, as the crate's other route modules.
 pub mod route;
 
-/// The derivation context of the `decision-previews` Timeline identity.
-const TIMELINE_CONTEXT: &str = "pigloros gateway decision previews timeline v1";
 /// The name the `decision-previews` Timeline is opened with; it is never
 /// looked up by this name (ADR-140 P9).
 pub(crate) const DECISION_PREVIEWS_TIMELINE_NAME: &str = "decision-previews";
 /// The most `createDecisionPreview` requests one Principal has in flight.
 pub(crate) const MAX_IN_FLIGHT_PER_PRINCIPAL: usize = 4;
-
-/// The identity of the host-owned `decision-previews` Timeline (ADR-140 P9).
-pub(crate) fn decision_previews_timeline() -> TimelineId {
-    derived_timeline(TIMELINE_CONTEXT)
-}
 
 /// Why a Decision Preview operation was not answered with its resource.
 #[derive(Debug)]
