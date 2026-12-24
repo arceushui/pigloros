@@ -12,6 +12,10 @@
 //! is refused with `StoreWriterBusy` without waiting. The lock ends with the handle that holds it
 //! or with its process. Readers take no lock. A new store needs none: nothing can open it before
 //! the one atomic rename that publishes it, which never replaces an existing directory.
+//!
+//! Writers need a local file system: NFS refuses an exclusive lock on the read-only marker, so
+//! every write there fails with `StoreRead`. Where file locks are mandatory, as on Windows, a
+//! reader is refused while a writer holds the lock.
 
 use super::checkpoint::{admit_history_signer, checkpoint_error, trust_content, Content};
 use super::{
