@@ -202,8 +202,8 @@ in
       ExecStart = "${lib.getExe collector} /tmp/xchg/guest";
       StandardOutput = "journal+console";
       StandardError = "journal+console";
-      # The 48 cases (108 attempt units) took 41.5 min under TCG; G-OPS attempts take about
-      # 30 s each. Twice that with margin, and inside the VM timeout so the guest reports.
+      # The 48 cases (108 attempt units, about 30 s each) run three at a time and take about
+      # 20 min under TCG. Margin for a slow runner, inside the VM timeout so the guest reports.
       TimeoutStartSec = "90min";
     };
   };

@@ -59,9 +59,11 @@ use super::{
 const EXECUTE_WINDOW: Duration = Duration::from_mins(2);
 const NI_SLOT_COUNT: u8 = 144;
 
-/// The number of Air-Gapped cases the driver runs at once, each worker with its
-/// own executor: one for each virtual CPU of the hosted guest.
-pub const AIR_GAPPED_WORKERS_V1: usize = 4;
+/// The number of Air-Gapped cases the driver runs at once.
+///
+/// Each worker has its own executor. The hosted guest has four virtual CPUs;
+/// with four workers the longest exchange came within 30% of its watchdog.
+pub const AIR_GAPPED_WORKERS_V1: usize = 3;
 const VARIANTS: [NonInterferenceVariantV1; 4] = [
     NonInterferenceVariantV1::Success,
     NonInterferenceVariantV1::Denial,
