@@ -56,8 +56,8 @@ SHIM_ALLOW_ENV = {
         "'crates/pos-owner-ctap/**' || '' }}"
     ),
 }
-SHIM_ALLOW_ARG = '${NATIVE_SHIM_ALLOW:+--allow "${NATIVE_SHIM_ALLOW}"} '
-UHID_ALLOW_ARG = '${UHID_ALLOW:+--allow "${UHID_ALLOW}"} '
+SHIM_ALLOW_ARG = '${NATIVE_SHIM_ALLOW:+--allow "${NATIVE_SHIM_ALLOW}"} \\\n  '
+UHID_ALLOW_ARG = '${UHID_ALLOW:+--allow "${UHID_ALLOW}"} \\\n  '
 # The owner U-tier (ADR-110 E20, Redmine #1476) ran unless the trusted scope
 # explicitly said 'false'; an empty or unknown scope fails closed to the merge.
 UHID_MEASURED = "${{ needs.ci_change_scope.outputs.owner_uhid != 'false' }}"
@@ -89,97 +89,53 @@ DROP_SHIM_BASELINE_COMMAND = (
 DROP_UHID_BASELINE_COMMAND = DROP_SHIM_BASELINE_COMMAND.replace(
     "(^|/)crates/pos-owner-bridge-windows/", "(^|/)crates/pos-owner-ctap/src/"
 )
-TEST_ONLY_EXCLUSIONS = (
-    "tests/**",
-    "benches/**",
-    "examples/**",
-    "src/selector/installation/tests/**",
-    "src/erasure_tests.rs",
-    "src/system_bus/tests.rs",
-    "src/image_activator/tests.rs",
-    "src/root_attachment/tests.rs",
-    "src/root_selector/tests/admission_bounds.rs",
-    "src/selector/installation/fixture.rs",
-    "src/provider_admission/test_support.rs",
-    "src/e2e_determinism.rs",
-    "src/action_admission_tests.rs",
-    "src/fork_event_authority/tests/local_replay.rs",
-    "src/sqlite/tests/protected_interval_cleanup.rs",
-    "src/sqlite/fork_replay/interval_tests.rs",
-    "src/imported_fork_replay_tests.rs",
-    "src/imported_fork_replay_tests/lifecycle.rs",
-    "src/imported_fork_replay_tests/lifecycle/begin.rs",
-    "src/imported_fork_replay_tests/cumulative_budget.rs",
-    "src/imported_fork_replay_tests/cumulative_budget/compare.rs",
-    "src/imported_fork_replay_tests/cumulative_budget/read_bounds.rs",
-    "src/imported_fork_replay_tests/cumulative_budget/sqlite.rs",
-    "src/imported_fork_replay_tests/cumulative_budget/sqlite/compare.rs",
-    "src/imported_fork_replay_tests/runtime_budget.rs",
-    "src/imported_fork_replay_tests/runtime_budget/deadline.rs",
-    "src/imported_fork_replay_tests/runtime_budget/repeat.rs",
-    "src/nested_imported_fork_replay_tests.rs",
-    "src/nested_imported_fork_replay_tests/intermediate_privacy.rs",
-    "src/ordinary_fork_lineage_tests.rs",
-    "src/execute/tests/ownership.rs",
-    "src/provider_barrier/tests.rs",
-    "src/execute/tests.rs",
-    "src/execute/terminal_hold/tests.rs",
-    "src/system_bus/terminal_capture/tests.rs",
-    "src/attempt_records/tests.rs",
-    "src/execute/tests/ownership/abandonment.rs",
-    "src/execute/tests/adapter.rs",
-    "src/revision/tests.rs",
-    "src/provider_lifecycle/tests.rs",
-    "src/provider_runtime/tests.rs",
-    "src/provider_runtime/endpoint/tests.rs",
-    "src/provider_runtime/serving/tests.rs",
-    "src/provider_runtime/recovery_peer/tests.rs",
-    "src/selector/recovery/tests.rs",
-    "src/provider_runtime/revocation/tests.rs",
-    "src/scenario_room/tests.rs",
-    "src/executor/scenario_room/tests.rs",
-    "src/decision_preview/tests.rs",
-    "src/executor/decision_preview/tests.rs",
-    "src/decision_preview/route/tests.rs",
-    "src/local_erasure_provision/tests.rs",
-    "src/local_erasure_composition/tests.rs",
-    "src/erasure/tests.rs",
-    "src/erasure/tests/acceptance.rs",
-    "src/mode_profile/tests.rs",
-    "src/community/memory_domain/tests.rs",
-    "src/community/initialize/tests.rs",
-    "src/community/extractor/tests.rs",
-    "src/community/quarantine/tests.rs",
-    "src/owner_store_tests.rs",
-    "src/profile_serve/tests.rs",
-    # The attempt records' test-only submodules.
-    "src/attempt_records/tests/**",
-    # The Windows owner bridge's #[cfg(test)] native harness; its fixtures
-    # (for example Fixture::consuming_step) see run-dependent native coverage.
-    "src/adapter/native_tests.rs",
-    "src/adapter/native_tests/**",
+# Every --exclude in the workflow, with why. cargo-crap reads each one relative
+# to every package, so a single source file is never named here: cfg(test)
+# sources are derived, and other exceptions are reviewed in the deriving script.
+EXCLUSIONS = {
+    "tests/**": "Cargo integration tests",
+    "benches/**": "Cargo benchmarks",
+    "examples/**": "Cargo examples",
+}
+EXCLUSION_ARGS = "".join(f"--exclude '{path}' \\\n  " for path in EXCLUSIONS)
+TEST_ONLY_ARG = '"${test_only[@]}" \\\n  '
+SCORE_PREAMBLE = (
+    "set -euo pipefail\n"
+    'mapfile -t test_only < "${RUNNER_TEMP}/cargo-crap-test-only.txt"\n'
+    "cargo crap --workspace \\\n"
+    '  --lcov "${{ runner.temp }}/cargo-crap-coverage.lcov" \\\n'
+    "  --missing pessimistic \\\n"
+    "  --jobs 2 \\\n  "
 )
-EXCLUSION_ARGS = "".join(f"--exclude '{path}' " for path in TEST_ONLY_EXCLUSIONS)
+DERIVE_COMMAND = (
+    "set -euo pipefail\n"
+    "cargo metadata --locked --no-deps --format-version 1 |\n"
+    '  python scripts/cargo_crap_test_sources.py list > "${RUNNER_TEMP}/cargo-crap-test-only.txt"\n'
+)
+DROP_TEST_ONLY_BASELINE_COMMAND = (
+    "python scripts/cargo_crap_test_sources.py drop "
+    '"${{ runner.temp }}/cargo-crap-baseline.json" '
+    '"${{ runner.temp }}/cargo-crap-test-only.txt"\n'
+)
 GENERATE_BASELINE_COMMAND = (
-    "cargo crap --workspace "
-    '--lcov "${{ runner.temp }}/cargo-crap-coverage.lcov" '
-    "--missing pessimistic --jobs 2 "
+    SCORE_PREAMBLE
     + EXCLUSION_ARGS
+    + TEST_ONLY_ARG
     + SHIM_ALLOW_ARG
     + UHID_ALLOW_ARG
-    + "--format json "
-    '--output "${{ runner.temp }}/cargo-crap-baseline.json"\n'
+    + "--format json \\\n"
+    '  --output "${{ runner.temp }}/cargo-crap-baseline.json"\n'
 )
 ANALYZE_COMMAND = (
-    "cargo crap --workspace "
-    '--lcov "${{ runner.temp }}/cargo-crap-coverage.lcov" '
-    "--missing pessimistic --jobs 2 "
+    SCORE_PREAMBLE
     + EXCLUSION_ARGS
+    + TEST_ONLY_ARG
     + SHIM_ALLOW_ARG
     + UHID_ALLOW_ARG
-    + '--baseline "${{ runner.temp }}/cargo-crap-baseline.json" '
-    "--epsilon 0 --format json "
-    '--output "${{ runner.temp }}/cargo-crap-report.json"\n'
+    + '--baseline "${{ runner.temp }}/cargo-crap-baseline.json" \\\n'
+    "  --epsilon 0 \\\n"
+    "  --format json \\\n"
+    '  --output "${{ runner.temp }}/cargo-crap-report.json"\n'
 )
 # Standard-stage jobs start from the complete core set (the core-gate pass
 # rule); cargo-crap starts from coverage. None consumes cargo-crap output, so
@@ -564,16 +520,17 @@ def check_workflow(
     require(job.get("timeout-minutes") == 70, "cargo-crap timeout changed")
     steps = job.get("steps")
     require(isinstance(steps, list), "cargo-crap steps must be an array")
-    require(len(steps) == 19, "cargo-crap must contain the exact trusted step sequence")
+    require(len(steps) == 21, "cargo-crap must contain the exact trusted step sequence")
     require([step.get("name") for step in steps] == [
         None, None, "Install cargo-crap", "Download hosted LCOV", "Download hosted native LCOV",
         "Bind native and Linux coverage to this checkout",
         "Use Linux coverage without the unmeasured native shim",
         "Download owner U-tier LCOV", "Add owner U-tier coverage to this checkout's LCOV",
-        "Reject repository cargo-crap configuration",
+        "Reject repository cargo-crap configuration", "Derive test-only sources",
         "Resolve trusted cargo-crap baseline", "Download trusted base baseline",
         "Drop the unmeasured native shim from the trusted baseline",
         "Drop the unmeasured owner U-tier sources from the trusted baseline",
+        "Drop test-only sources from the trusted baseline",
         "Generate trusted current baseline", "Analyze CRAP score changes", "Enforce cargo-crap policy",
         "Upload cargo-crap report", "Publish trusted main baseline",
     ], "cargo-crap evidence steps must retain their reviewed order")
@@ -637,6 +594,14 @@ def check_workflow(
         "if": UHID_SKIPPED_BASELINE,
         "run": DROP_UHID_BASELINE_COMMAND,
     }, "only a skipped owner U-tier may drop pos-owner-ctap entries from the trusted baseline")
+    require(named_step(steps, "Derive test-only sources") == {
+        "name": "Derive test-only sources", "run": DERIVE_COMMAND,
+    }, "cargo-crap must derive the test-only sources of this checkout")
+    require(named_step(steps, "Drop test-only sources from the trusted baseline") == {
+        "name": "Drop test-only sources from the trusted baseline",
+        "if": "${{ steps.baseline.outputs.run-id != '' }}",
+        "run": DROP_TEST_ONLY_BASELINE_COMMAND,
+    }, "the trusted baseline must follow the same test-only rule")
     require(
         named_step(steps, "Reject repository cargo-crap configuration")
         == {
