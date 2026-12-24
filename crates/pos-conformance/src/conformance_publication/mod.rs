@@ -341,7 +341,7 @@ pub enum ConformancePublicationErrorV1 {
     CheckpointEntryMismatch(StoreEntryV1),
     #[error("a store manifest node is invalid")]
     ManifestNodeInvalid,
-    #[error("the newest checkpoint drops or changes a published report or a tombstone")]
+    #[error("the newest checkpoint drops or changes a published report, its reference keys or a tombstone")]
     CheckpointSetShrunk,
     #[error("the trust policy of the publication is not on the current chain")]
     PublicationTrustNotOnChain,
