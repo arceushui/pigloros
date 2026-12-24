@@ -630,8 +630,14 @@ The managed service has exactly three separate encrypted systemd credentials:
 `pigloros.fork-admission-auth` (FACR1),
 `pigloros.fork-admission-host-signer` (FAHK1), and
 `pigloros.fork-classifier-profile` (FCP1). The
-one-shot provisioner reads only FACR1 and FAHK1. Create separate envelopes
-with systemd 250 or newer; `host+tpm2` is the production default:
+one-shot provisioner reads only FACR1 and FAHK1.
+
+Every unit that loads a credential is supported on systemd 255 or newer on
+Linux 6.4 or newer. The Gateway checks the credential directory, not versions:
+where systemd mounts ramfs for credentials, which has no ACLs, it refuses that
+directory at startup.
+
+Create separate envelopes; `host+tpm2` is the production default:
 
 ```bash
 systemd-creds encrypt --name=pigloros.fork-admission-auth \

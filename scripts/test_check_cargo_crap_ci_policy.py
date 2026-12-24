@@ -1742,7 +1742,8 @@ class CargoCrapCiPolicyTests(unittest.TestCase):
                     env.update(EVENT_NAME=event, RUST_SCOPE_RESULT=rust, OWNER_WINDOWS_SCOPE="true",
                                OWNER_UHID_SCOPE="true", MUTATION_RESULT=mutation,
                                OWNER_WINDOWS_RESULT=owner, OWNER_UHID_RESULT=owner,
-                               CARGO_CRAP_RESULT=result)
+                               CARGO_CRAP_RESULT=result,
+                               CREDENTIAL_CUSTODY_RESULT="skipped" if rust == "false" else "success")
                     completed = subprocess.run(["bash", "-c", step["run"]], env=env,
                                                capture_output=True, check=False)
                     self.assertEqual(completed.returncode == 0, result == expected, completed.stderr)

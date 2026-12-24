@@ -128,6 +128,7 @@ STAGE_CONSUMERS = {
             "clippy",
             "static-launcher",
             "coverage",
+            "credential-custody",
         )
     },
     **{
