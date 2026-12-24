@@ -661,6 +661,23 @@ mod tests {
         // A dropped set is not read either.
         assert_eq!(trie.keeps(update.root, None), Ok(false));
         assert!(trie.keeps(update.root, Some([9; 32])).is_err());
+        assert!(trie.keeps(Some([9; 32]), update.root).is_err());
+        // An older node below the root that cannot be read is an error too.
+        let inserts = BTreeMap::from([(key((1, 1)), [0; 32]), (key((2, 1)), [0; 32])]);
+        let other = trie.apply(None, &inserts, &BTreeSet::new())?;
+        let mut nodes = other.nodes;
+        nodes.extend(
+            update
+                .nodes
+                .into_iter()
+                .filter(|(digest, _)| Some(*digest) == update.root),
+        );
+        let stored = Stored(nodes);
+        let partial = ConformanceManifestTrieV1 {
+            kind,
+            source: &stored,
+        };
+        assert!(partial.keeps(update.root, other.root).is_err());
         Ok(())
     }
 }
