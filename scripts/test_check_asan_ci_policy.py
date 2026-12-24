@@ -638,7 +638,7 @@ class AsanCiPolicyTests(unittest.TestCase):
             (
                 "binary_id(pos-conformance::moat_proof_public))",
                 "binary_id(pos-conformance::moat_proof_public) | "
-                "binary_id(pos-conformance::provider_contract_public))",
+                "binary_id(pos-conformance::sandbox_provider_contract_public))",
             ),
             (
                 "binary_id(pos-conformance::bundle_contract_coverage_public)",
@@ -667,7 +667,7 @@ class AsanCiPolicyTests(unittest.TestCase):
             partial = (
                 "package(pos-conformance) & (kind(lib) | kind(bin) | "
                 "binary_id(pos-conformance::profile_contract_public) | "
-                "binary_id(pos-conformance::provider_contract_public))"
+                "binary_id(pos-conformance::sandbox_provider_contract_public))"
             )
             step["run"] = step["run"].replace(complete, partial)
             self.assertIn(partial, step["run"])
