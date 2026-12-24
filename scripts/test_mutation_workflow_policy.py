@@ -399,7 +399,7 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
     gate = jobs["mutation-gate"]
     if gate != {
         "name": "diff mutation testing",
-        "if": "always()",
+        "if": "${{ !(cancelled() && contains(needs.*.result, 'cancelled')) }}",
         "needs": [
             "mutation-changes", "mutation-baseline", "mutation-canary", "mutation"
         ],

@@ -18,6 +18,7 @@ from ci_stage_policy import (
     MAIN_REPORT_NEEDS,
     PREFLIGHT_STAGE_IF,
     PREFLIGHT_STAGE_NEEDS,
+    ci_gate_requires,
 )
 
 
@@ -137,7 +138,7 @@ ANALYZE_COMMAND = (
     "  --format json \\\n"
     '  --output "${{ runner.temp }}/cargo-crap-report.json"\n'
 )
-# Standard-stage jobs start from the complete core set (the core-gate pass
+# Standard-stage jobs start from the complete core set (the core stage pass
 # rule); cargo-crap starts from coverage. None consumes cargo-crap output, so
 # the native Windows lane that cargo-crap waits for never delays or hides their
 # findings. ci-gate requires cargo-crap directly.
@@ -167,16 +168,6 @@ STAGED_MAIN_JOBS = {
 STANDARD_STAGE_JOBS = ("mutation-checks", "asan")
 
 
-CI_GATE_CARGO_CRAP_CHECK = (
-    "expected_cargo_crap=success\n"
-    'if [[ "${RUST_SCOPE_RESULT}" = false ]]; then\n'
-    "  expected_cargo_crap=skipped\n"
-    "fi\n"
-    'if [[ "${CARGO_CRAP_RESULT}" != "${expected_cargo_crap}" ]]; then\n'
-    '  echo "CARGO_CRAP_RESULT=${CARGO_CRAP_RESULT}" >&2\n'
-    "  failed=1\n"
-    "fi\n"
-)
 MAIN_REPORT_JOBS = ("modules-structure", "depgraph")
 
 
@@ -696,38 +687,15 @@ def check_workflow(
     )
 
     # cargo-crap waits for the native Windows lane. ci-gate requires it, so
-    # neither standard-gate nor mutation and ASan (which follow the standard
-    # pass rule) may wait for it.
-    standard = jobs.get("standard-gate")
-    require(isinstance(standard, dict), "missing aggregate standard-gate")
-    require("cargo-crap" not in standard.get("needs", []),
-            "standard-gate must not delay mutation and ASan behind cargo-crap")
+    # neither mutation nor ASan (which follow the standard pass rule) may wait
+    # for it.
     for name in STANDARD_STAGE_JOBS:
         stage_job = jobs.get(name)
         require(isinstance(stage_job, dict), f"missing standard-stage job {name!r}")
         require("cargo-crap" not in stage_job.get("needs", []),
                 f"{name} must not wait for cargo-crap")
-    aggregate = jobs.get("ci-gate")
-    require(isinstance(aggregate, dict), "missing aggregate ci-gate")
-    require(aggregate.get("if") == "${{ always() }}", "ci-gate must always evaluate cargo-crap")
-    require("cargo-crap" in aggregate.get("needs", []), "ci-gate must need cargo-crap")
-    aggregate_steps = aggregate.get("steps")
-    require(isinstance(aggregate_steps, list), "ci-gate steps must be an array")
-    verdict = named_step(aggregate_steps, "Require every blocking CI job to pass")
-    require(
-        verdict.get("env", {}).get("CARGO_CRAP_RESULT")
-        == "${{ needs.cargo-crap.result }}",
-        "ci-gate must read the cargo-crap result",
-    )
-    require(
-        verdict.get("env", {}).get("RUST_SCOPE_RESULT")
-        == "${{ needs.ci_change_scope.outputs.rust }}",
-        "ci-gate must read the trusted Rust scope",
-    )
-    require(
-        CI_GATE_CARGO_CRAP_CHECK in verdict.get("run", ""),
-        "ci-gate must reject a non-success cargo-crap result in Rust scope",
-    )
+    require(ci_gate_requires(jobs, "cargo-crap"),
+            "ci-gate must reject a non-success cargo-crap result in Rust scope")
     for name in MAIN_REPORT_JOBS:
         report = jobs.get(name)
         require(isinstance(report, dict), f"missing main report job {name!r}")
