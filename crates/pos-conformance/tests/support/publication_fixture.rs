@@ -827,6 +827,13 @@ impl FailNth {
 }
 
 impl ConformancePublicationStorePortV1 for FailNth {
+    type WriterLock =
+        <FilesystemPublicationStoreV1 as ConformancePublicationStorePortV1>::WriterLock;
+
+    fn lock_writer(&mut self) -> Result<Self::WriterLock, ConformancePublicationErrorV1> {
+        self.inner.lock_writer()
+    }
+
     fn read(
         &self,
         entry: &StoreEntryV1,

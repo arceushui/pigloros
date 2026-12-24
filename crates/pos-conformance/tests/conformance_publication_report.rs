@@ -465,6 +465,13 @@ fn an_unlisted_index_of_an_older_policy_is_replaced_and_a_listed_one_conflicts()
 struct RefusingRemovals(FilesystemPublicationStoreV1);
 
 impl ConformancePublicationStorePortV1 for RefusingRemovals {
+    type WriterLock =
+        <FilesystemPublicationStoreV1 as ConformancePublicationStorePortV1>::WriterLock;
+
+    fn lock_writer(&mut self) -> Result<Self::WriterLock, Error> {
+        self.0.lock_writer()
+    }
+
     fn read(&self, entry: &StoreEntryV1, max_bytes: usize) -> Result<Option<Vec<u8>>, Error> {
         self.0.read(entry, max_bytes)
     }
@@ -488,7 +495,8 @@ fn an_unlisted_index_equal_to_the_published_one_is_kept() -> TestResult {
     let mut publisher = sandbox.publisher()?;
     let inputs = Inputs::new()?;
     stop_before_the_checkpoint(&sandbox, &mut publisher, &inputs)?;
-    let mut keeping = ConformancePublisherV1::new(RefusingRemovals(sandbox.store()?));
+    let store = FilesystemPublicationStoreV1::open_v1(&sandbox.path("store"))?;
+    let mut keeping = ConformancePublisherV1::new(RefusingRemovals(store));
     let receipt = inputs.publish(&mut keeping, sandbox.anchor()?)?;
     assert_eq!(receipt.outcome, PublicationOutcomeV1::Published);
     Ok(())

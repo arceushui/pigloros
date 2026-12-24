@@ -7,6 +7,11 @@
 //! special file is `UnsafeEntry`; other targets open the file plainly.
 //! Creation needs a Linux target, where the atomic writer is available; elsewhere the writer
 //! refuses with `Unsupported`.
+//!
+//! A writer holds an exclusive operating-system lock on the `STORE` marker file and a second one
+//! is refused with `StoreWriterBusy` without waiting. The lock ends with the handle that holds it
+//! or with its process. Readers take no lock. A new store needs none: nothing can open it before
+//! the one atomic rename that publishes it, which never replaces an existing directory.
 
 use super::checkpoint::{admit_history_signer, checkpoint_error, trust_content, Content};
 use super::{
@@ -27,9 +32,10 @@ use crate::{
 use pos_core::KeyRegistrySigningPortV1;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, TryLockError};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
 
 const MARKER_FILE: &str = "STORE";
 const CATEGORY_FILE: &str = "CATEGORY";
@@ -93,9 +99,21 @@ pub struct ConformanceStoreInitV1<'a> {
 }
 
 /// A publication store in a directory of the local filesystem.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct FilesystemPublicationStoreV1 {
     root: PathBuf,
+    /// The writer lock while this handle holds it, so that its own writes reuse it.
+    writer: Weak<fs::File>,
+}
+
+/// A clone is a separate writer: it does not share a held writer lock.
+impl Clone for FilesystemPublicationStoreV1 {
+    fn clone(&self) -> Self {
+        Self {
+            root: self.root.clone(),
+            writer: Weak::new(),
+        }
+    }
 }
 
 impl FilesystemPublicationStoreV1 {
@@ -146,6 +164,7 @@ impl FilesystemPublicationStoreV1 {
     pub fn open_v1(root: &Path) -> Result<Self, ConformancePublicationErrorV1> {
         let store = Self {
             root: root.to_path_buf(),
+            writer: Weak::new(),
         };
         let marker = store.read_path(&[MARKER_FILE.to_owned()], 64)?;
         if marker.as_deref() == Some(CONFORMANCE_PUBLICATION_STORE_MARKER_V1) {
@@ -232,11 +251,11 @@ impl FilesystemPublicationStoreV1 {
         Ok(Some(path))
     }
 
-    fn read_path(
+    /// The regular file at `components`, or `None` when it does not exist.
+    fn open_path(
         &self,
         components: &[String],
-        max_bytes: usize,
-    ) -> Result<Option<Vec<u8>>, ConformancePublicationErrorV1> {
+    ) -> Result<Option<fs::File>, ConformancePublicationErrorV1> {
         let Some(path) = self.resolve(components, true)? else {
             return Ok(None);
         };
@@ -244,6 +263,17 @@ impl FilesystemPublicationStoreV1 {
         if !file.metadata().map_err(io_error)?.is_file() {
             return Err(ConformancePublicationErrorV1::UnsafeEntry);
         }
+        Ok(Some(file))
+    }
+
+    fn read_path(
+        &self,
+        components: &[String],
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, ConformancePublicationErrorV1> {
+        let Some(file) = self.open_path(components)? else {
+            return Ok(None);
+        };
         let mut bytes = Vec::new();
         file.take((max_bytes as u64).saturating_add(1))
             .read_to_end(&mut bytes)
@@ -257,6 +287,21 @@ impl FilesystemPublicationStoreV1 {
 }
 
 impl ConformancePublicationStorePortV1 for FilesystemPublicationStoreV1 {
+    type WriterLock = Arc<fs::File>;
+
+    fn lock_writer(&mut self) -> Result<Self::WriterLock, ConformancePublicationErrorV1> {
+        if let Some(held) = self.writer.upgrade() {
+            return Ok(held);
+        }
+        let marker = self
+            .open_path(&[MARKER_FILE.to_owned()])?
+            .ok_or(ConformancePublicationErrorV1::NotAStore)?;
+        marker.try_lock().map_err(lock_error)?;
+        let lock = Arc::new(marker);
+        self.writer = Arc::downgrade(&lock);
+        Ok(lock)
+    }
+
     fn read(
         &self,
         entry: &StoreEntryV1,
@@ -272,6 +317,7 @@ impl ConformancePublicationStorePortV1 for FilesystemPublicationStoreV1 {
         entry: &StoreEntryV1,
         bytes: &[u8],
     ) -> Result<CreateOutcomeV1, ConformancePublicationErrorV1> {
+        let _writer = self.lock_writer()?;
         let components = Self::directory(entry);
         if let StoreEntryV1::History { record_digest, .. } = entry {
             let profile_absent = self.resolve(&components[..2], false)?.is_none();
@@ -303,6 +349,7 @@ impl ConformancePublicationStorePortV1 for FilesystemPublicationStoreV1 {
         if !removable {
             return Err(ConformancePublicationErrorV1::RemovalForbidden);
         }
+        let _writer = self.lock_writer()?;
         let components = Self::directory(entry);
         // The parent is resolved first: nothing below a linked directory is touched.
         let parent = self
@@ -537,15 +584,34 @@ fn lstat(path: &Path) -> Result<Option<fs::Metadata>, ConformancePublicationErro
     }
 }
 
+fn lock_error(error: TryLockError) -> ConformancePublicationErrorV1 {
+    match error {
+        TryLockError::WouldBlock => ConformancePublicationErrorV1::StoreWriterBusy,
+        TryLockError::Error(error) => io_error(error),
+    }
+}
+
 fn io_error<E>(_: E) -> ConformancePublicationErrorV1 {
     ConformancePublicationErrorV1::StoreRead
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::{publish_segment, CreateOutcomeV1};
+    use super::{
+        lock_error, publish_segment, ConformancePublicationErrorV1, CreateOutcomeV1, TryLockError,
+    };
     use std::fs;
     use std::os::unix::fs::DirBuilderExt;
+
+    #[test]
+    fn only_a_held_lock_is_a_busy_writer() {
+        assert_eq!(
+            lock_error(TryLockError::WouldBlock),
+            ConformancePublicationErrorV1::StoreWriterBusy
+        );
+        let failed = TryLockError::Error(std::io::Error::other("no locks"));
+        assert_eq!(lock_error(failed), ConformancePublicationErrorV1::StoreRead);
+    }
 
     #[test]
     fn a_profile_directory_created_meanwhile_takes_the_segment() {

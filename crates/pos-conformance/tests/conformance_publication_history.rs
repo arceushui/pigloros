@@ -741,7 +741,7 @@ fn a_newer_manifest_that_drops_or_rewrites_anything_is_refused() -> TestResult {
         },
         &segment.to_canonical_cbor()?,
     )?;
-    let tombstone = manifest_key(2, 1, &report);
+    let tombstone = manifest_key(2, 7, &report);
     assert!(manifest_value(&root, pin.sequence, &tombstone)?.is_some());
     let profile_key = manifest_key(0, 0, &profile);
     let append_only = Error::Governance(ConformanceGovernanceErrorV1::HistoryNotAppendOnly);
@@ -798,7 +798,7 @@ fn a_missing_tombstone_file_is_a_mismatch_for_verification_and_republication() -
     let report = inputs.report.report_digest;
     let removed = Some(Error::ReportRemoved(report));
     assert_eq!(inputs.publish(&mut publisher, pin).err(), removed);
-    fs::remove_dir_all(sandbox.path("store/removals/1").join(hex(&report)))?;
+    fs::remove_dir_all(sandbox.path("store/removals/7").join(hex(&report)))?;
     let mismatch = Some(Error::CheckpointEntryMismatch(StoreEntryV1::Removal {
         artifact_kind: ConformanceArtifactKindV1::Report,
         artifact_digest: report,
@@ -1099,6 +1099,13 @@ fn a_wrong_record_below_the_newest_checkpoint_is_refused() -> TestResult {
 struct FirstOnly(FilesystemPublicationStoreV1);
 
 impl ConformancePublicationStorePortV1 for FirstOnly {
+    type WriterLock =
+        <FilesystemPublicationStoreV1 as ConformancePublicationStorePortV1>::WriterLock;
+
+    fn lock_writer(&mut self) -> Result<Self::WriterLock, Error> {
+        self.0.lock_writer()
+    }
+
     fn read(&self, entry: &StoreEntryV1, max_bytes: usize) -> Result<Option<Vec<u8>>, Error> {
         self.0.read(entry, max_bytes)
     }

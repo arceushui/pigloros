@@ -110,7 +110,7 @@ fn the_statement_is_the_exact_canonical_in_toto_statement() -> TestResult {
             "\"subject\":[{{\"digest\":{{\"blake3\":\"{}\",\"sha256\":\"{}\"}},",
             "\"name\":\"evaluator-binary\"}}]}}"
         ),
-        hex(&[17; 32]),
+        hex(blake3::hash(&build_provenance()).as_bytes()),
         hex(&[9; 32]),
         hex(&[7; 32]),
         PREDICATE_TYPE,

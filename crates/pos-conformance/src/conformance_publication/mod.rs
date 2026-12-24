@@ -13,9 +13,9 @@
 //! with the signed release statement of its evaluator binary, stored as an object beside the
 //! binary; the statement must be admitted by the trust policy, repeat the evaluator digests of the
 //! report and carry a protocol version not below the policy minimum. Publication and verification
-//! work from bytes only; nothing here uses the network. A store has one writer at a time:
-//! publication and removal check and then act, so concurrent writers must be serialised by the
-//! caller.
+//! work from bytes only; nothing here uses the network. Publication, renewal and removal check
+//! and then act, so each holds the store's writer lock for its whole duration and a second writer
+//! is refused with `StoreWriterBusy`; verification and other reads take no lock.
 
 mod checkpoint;
 mod evaluator_release;
@@ -227,6 +227,18 @@ pub enum CreateOutcomeV1 {
 
 /// The storage a publisher runs over.
 pub trait ConformancePublicationStorePortV1 {
+    /// The held writer lock; dropping it releases the lock.
+    type WriterLock;
+
+    /// Take the store's exclusive writer lock without waiting. A writer holds it from its first
+    /// read to its last write. `create` and `remove` take it themselves when the caller does not
+    /// hold it.
+    ///
+    /// # Errors
+    /// Returns `StoreWriterBusy` while another writer holds the lock, and the refusal of reaching
+    /// the store.
+    fn lock_writer(&mut self) -> Result<Self::WriterLock, ConformancePublicationErrorV1>;
+
     /// The bytes of `entry`, or `None` when it does not exist.
     ///
     /// # Errors
@@ -267,6 +279,8 @@ pub trait ConformancePublicationStorePortV1 {
 /// Why a publication, verification or removal was refused.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ConformancePublicationErrorV1 {
+    #[error("another writer holds the publication store")]
+    StoreWriterBusy,
     #[error("the store writer refused: {0}")]
     Writer(AtomicPublicationErrorV1),
     #[error("a store entry could not be read")]
@@ -487,15 +501,17 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
     /// checkpoint that binds them.
     ///
     /// # Errors
-    /// Returns the first refusal: a size bound, the trust bundle, the attestation, the
-    /// evaluator release, the build provenance, a label rule, the history signer, the current
-    /// checkpoint, a removed object or report, or a conflicting entry already in the store.
+    /// Returns `StoreWriterBusy` while another writer holds the store, or else the first
+    /// refusal: a size bound, the trust bundle, the attestation, the evaluator release, the build
+    /// provenance, a label rule, the history signer, the current checkpoint, a removed object or
+    /// report, or a conflicting entry already in the store.
     pub fn publish_report_v1<R: KeyRegistrySigningPortV1>(
         &mut self,
         input: &ReportPublicationV1<'_>,
         anchor: ConformanceHistoryAnchorV1,
         signer: &mut HistorySignerV1<'_, R>,
     ) -> Result<PublishedReportV1, ConformancePublicationErrorV1> {
+        let _writer = self.store.lock_writer()?;
         if !within_bounds(input) {
             return Err(ConformancePublicationErrorV1::InputTooLarge);
         }
@@ -598,7 +614,8 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
     /// order, under a new checkpoint.
     ///
     /// # Errors
-    /// Returns the first refusal: the trust bundle, the history signer, the current checkpoint,
+    /// Returns `StoreWriterBusy` while another writer holds the store, or else the first
+    /// refusal: the trust bundle, the history signer, the current checkpoint,
     /// a record, segment or history rule, a missing segment (`ObjectMissing`), a segment no
     /// added record or history names, a missing impact analysis or withdrawal, an unpublished
     /// or unadmitted withdrawal, or a Stable lifecycle.
@@ -608,6 +625,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         anchor: ConformanceHistoryAnchorV1,
         signer: &mut HistorySignerV1<'_, R>,
     ) -> Result<PublishedHistoryV1, ConformancePublicationErrorV1> {
+        let _writer = self.store.lock_writer()?;
         let admission = admission(&input.trust)?;
         let trusted_second = input.trust.pins.trusted_utc_second;
         admit_history_signer(&admission, trusted_second, signer)?;
@@ -692,8 +710,9 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
     /// renewed.
     ///
     /// # Errors
-    /// Returns the refusal of the trust bundle, the history signer, the current checkpoint, the
-    /// validity window or the store.
+    /// Returns `StoreWriterBusy` while another writer holds the store, or the refusal of the
+    /// trust bundle, the history signer, the current checkpoint, the validity window or the
+    /// store.
     pub fn renew_history_checkpoint_v1<R: KeyRegistrySigningPortV1>(
         &mut self,
         anchor: ConformanceHistoryAnchorV1,
@@ -701,6 +720,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         valid_through: &str,
         signer: &mut HistorySignerV1<'_, R>,
     ) -> Result<ConformanceHistoryAnchorV1, ConformancePublicationErrorV1> {
+        let _writer = self.store.lock_writer()?;
         let admission = admission(trust)?;
         let trusted_second = trust.pins.trusted_utc_second;
         admit_history_signer(&admission, trusted_second, signer)?;

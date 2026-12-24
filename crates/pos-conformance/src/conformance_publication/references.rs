@@ -289,10 +289,10 @@ mod tests {
         assert_eq!(profile_key(&digest), shaped(0, 0));
         assert_eq!(report_key(&digest), shaped(1, 0));
         for (kind, code) in [
-            (ConformanceArtifactKindV1::Report, 1),
-            (ConformanceArtifactKindV1::ConformanceProfile, 2),
-            (ConformanceArtifactKindV1::FixtureBundle, 6),
-            (ConformanceArtifactKindV1::EvaluatorBinary, 7),
+            (ConformanceArtifactKindV1::ConformanceProfile, 1),
+            (ConformanceArtifactKindV1::FixtureBundle, 2),
+            (ConformanceArtifactKindV1::EvaluatorBinary, 6),
+            (ConformanceArtifactKindV1::Report, 7),
         ] {
             assert_eq!(tombstone_key(kind, &digest), shaped(2, code));
         }

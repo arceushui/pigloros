@@ -22,8 +22,8 @@
 //!
 //! One line goes to stdout on success (exit 0). A refusal prints `refused: <reason>` to stderr
 //! (exit 1) and bad usage prints `usage: <reason>` to stderr (exit 2). Every input file is read
-//! up to its size bound and refused beyond it. A store has one writer at a time: run publication
-//! and removal commands one after another, never concurrently.
+//! up to its size bound and refused beyond it. A store has one writer at a time: a command that
+//! writes while another one does is refused, and `verify` runs at any time.
 
 use ed25519_dalek::SigningKey;
 use pos_conformance::conformance_publication::{

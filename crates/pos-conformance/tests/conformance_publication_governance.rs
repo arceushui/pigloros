@@ -764,6 +764,13 @@ fn a_history_must_extend_the_published_one_and_bring_exactly_its_records() -> Te
 struct Racing(FilesystemPublicationStoreV1);
 
 impl ConformancePublicationStorePortV1 for Racing {
+    type WriterLock =
+        <FilesystemPublicationStoreV1 as ConformancePublicationStorePortV1>::WriterLock;
+
+    fn lock_writer(&mut self) -> Result<Self::WriterLock, Error> {
+        self.0.lock_writer()
+    }
+
     fn read(&self, entry: &StoreEntryV1, max_bytes: usize) -> Result<Option<Vec<u8>>, Error> {
         self.0.read(entry, max_bytes)
     }

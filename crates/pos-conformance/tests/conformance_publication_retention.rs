@@ -284,6 +284,13 @@ struct FailingRemovals {
 }
 
 impl ConformancePublicationStorePortV1 for FailingRemovals {
+    type WriterLock =
+        <FilesystemPublicationStoreV1 as ConformancePublicationStorePortV1>::WriterLock;
+
+    fn lock_writer(&mut self) -> Result<Self::WriterLock, Error> {
+        self.inner.lock_writer()
+    }
+
     fn read(&self, entry: &StoreEntryV1, max_bytes: usize) -> Result<Option<Vec<u8>>, Error> {
         self.inner.read(entry, max_bytes)
     }
@@ -671,7 +678,7 @@ fn a_tombstone_that_disagrees_with_its_retention_record_is_refused_before_deleti
             artifact_digest: name,
         };
         store.create(&tombstone, &forged.to_canonical_cbor()?)?;
-        force_binding(&sandbox, manifest_key(2, 6, &name), forged.record_digest)?;
+        force_binding(&sandbox, manifest_key(2, 2, &name), forged.record_digest)?;
         let before = tree_snapshot(&sandbox.path("store"))?;
         assert_eq!(
             remove(&sandbox, &mut publisher, &record, PROFILE, "2027-01-01", 2)?.err(),
@@ -717,7 +724,7 @@ fn a_removal_stopped_before_its_checkpoint_commits_the_stored_tombstone_later() 
     assert_eq!(removal.current_stable_major, 2);
     assert_eq!(sandbox.anchor()?.sequence, newest);
     assert_eq!(
-        manifest_value(&sandbox.path("store"), newest, &manifest_key(2, 6, &name))?,
+        manifest_value(&sandbox.path("store"), newest, &manifest_key(2, 2, &name))?,
         Some(removal.record_digest)
     );
     assert!(!object_dir(&sandbox, "fixture-bundle", &name).exists());
@@ -1313,7 +1320,7 @@ fn a_bound_tombstone_that_is_missing_or_does_not_decode_is_refused() -> TestResu
         ArtifactKind::FixtureBundle,
         name,
     )?;
-    force_binding(&sandbox, manifest_key(2, 6, &name), [7; 32])?;
+    force_binding(&sandbox, manifest_key(2, 2, &name), [7; 32])?;
     let tombstone = StoreEntryV1::Removal {
         artifact_kind: ArtifactKind::FixtureBundle,
         artifact_digest: name,
@@ -1480,8 +1487,10 @@ fn a_removal_resumed_after_another_publication_keeps_what_that_report_names() ->
         let (sandbox, inputs, record) = stopped_report_removal(0)?;
         let mut resumed = resume_publisher(&sandbox)?;
         other.publish(&mut resumed, sandbox.anchor()?)?;
-        // A second publication, so that the report is listed several checkpoints back.
-        let third = Inputs::build(LIMITATIONS, 7, |report| report.report_id = [3; 16])?;
+        // A second publication, so that the report is listed several checkpoints back. Its own
+        // limitations text keeps it from naming the removed report's.
+        let third_text = [LIMITATIONS, b"Third limits.\n"].concat();
+        let third = Inputs::build(&third_text, 7, |report| report.report_id = [3; 16])?;
         third.publish(&mut resumed, sandbox.anchor()?)?;
         let profile = inputs.report.profile_digest;
         remove(&sandbox, &mut resumed, &record, profile, "2027-01-01", 2)??;

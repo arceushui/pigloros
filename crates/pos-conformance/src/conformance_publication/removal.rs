@@ -169,7 +169,8 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
     /// verifies.
     ///
     /// # Errors
-    /// Returns the refusal of the history signer or of the current checkpoint,
+    /// Returns `StoreWriterBusy` while another writer holds the store, the refusal of the history
+    /// signer or of the current checkpoint,
     /// `RetentionRecordNotPublished` unless the checkpointed history of the profile names the
     /// CRT1, `NotStoredKind` for an artifact kind the store does not hold, the
     /// `RemovalTooEarly` governance error before both bounds, `ReportNotPublished` for a report
@@ -188,6 +189,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         signer: &mut HistorySignerV1<'_, R>,
     ) -> Result<(ConformanceRemovalV1, ConformanceHistoryAnchorV1), ConformancePublicationErrorV1>
     {
+        let _writer = self.store.lock_writer()?;
         let admission = admission(&request.trust)?;
         let trusted_second = request.trust.pins.trusted_utc_second;
         admit_history_signer(&admission, trusted_second, signer)?;
