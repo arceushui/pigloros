@@ -21,10 +21,12 @@ use pos_conformance::{
 };
 use pos_core::{KeyRegistryErrorV1, KeyRegistryStateV1, KeyRoleV1};
 use pos_crypto::dsse::DsseEnvelopeV1;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use support::publication_fixture::{
     anchor_at, checkpoint_at, checkpoint_path, chs1, forge_checkpoint, hex, history_signer,
     manifest_key, manifest_value, pins, policy_bytes, registered, sweep, tree_snapshot,
@@ -1182,5 +1184,121 @@ fn a_reader_pinned_at_a_later_epoch_reads_the_chain_back_to_the_first() -> TestR
     later.pins.anchor.epoch = 2;
     later.pins.anchor.policy_digest = *blake3::hash(&later.chain[1]).as_bytes();
     assert_eq!(verify(&publisher, &later, pin), None);
+    Ok(())
+}
+
+type Recorded = Rc<RefCell<Vec<[u8; 32]>>>;
+
+/// A store that records the revocation nodes read and may fail every such read.
+struct Watched {
+    inner: FilesystemPublicationStoreV1,
+    nodes: Recorded,
+    fail_nodes: bool,
+}
+
+impl ConformancePublicationStorePortV1 for Watched {
+    type WriterLock =
+        <FilesystemPublicationStoreV1 as ConformancePublicationStorePortV1>::WriterLock;
+
+    fn lock_writer(&mut self) -> Result<Self::WriterLock, Error> {
+        self.inner.lock_writer()
+    }
+
+    fn read(&self, entry: &StoreEntryV1, max_bytes: usize) -> Result<Option<Vec<u8>>, Error> {
+        if let StoreEntryV1::RevocationNode(digest) = entry {
+            self.nodes.borrow_mut().push(*digest);
+            if self.fail_nodes {
+                return Err(Error::StoreRead);
+            }
+        }
+        self.inner.read(entry, max_bytes)
+    }
+
+    fn create(&mut self, entry: &StoreEntryV1, bytes: &[u8]) -> Result<CreateOutcomeV1, Error> {
+        self.inner.create(entry, bytes)
+    }
+
+    fn remove(&mut self, entry: &StoreEntryV1) -> Result<(), Error> {
+        self.inner.remove(entry)
+    }
+
+    fn checkpoint_sequences(&self) -> Result<Vec<u64>, Error> {
+        self.inner.checkpoint_sequences()
+    }
+}
+
+/// A store whose only policy revokes enough reports that the set spans many nodes, holding the
+/// standard report.
+fn published_with_a_large_set() -> TestResult<(Sandbox, Inputs)> {
+    let entries: Vec<(ConformanceRevocationKindV1, [u8; 32])> = (0..600_u32)
+        .map(|number| *blake3::hash(&number.to_be_bytes()).as_bytes())
+        .map(|digest| (ConformanceRevocationKindV1::Report, digest))
+        .collect();
+    let set = revoke(&entries);
+    let sandbox = Sandbox::new()?;
+    let mut inputs = Inputs::new()?.with_longer_trust()?;
+    let previous = ConformanceTrustPolicyV1::from_canonical_cbor(&inputs.chain[0])?;
+    let policy = policy_bytes(|policy| {
+        *policy = previous.clone();
+        policy.revocation_set_root = set;
+    })?;
+    inputs.pins.anchor.policy_digest = *blake3::hash(&policy).as_bytes();
+    inputs.chain = vec![policy];
+    let mut publisher = ConformancePublisherV1::new(sandbox.store_of(&inputs)?);
+    inputs.publish(&mut publisher, sandbox.anchor()?)?;
+    Ok((sandbox, inputs))
+}
+
+fn watched(
+    sandbox: &Sandbox,
+    fail_nodes: bool,
+) -> TestResult<(ConformancePublisherV1<Watched>, Recorded)> {
+    let nodes = Recorded::default();
+    let publisher = ConformancePublisherV1::new(Watched {
+        inner: FilesystemPublicationStoreV1::open_v1(&sandbox.path("store"))?,
+        nodes: Rc::clone(&nodes),
+        fail_nodes,
+    });
+    Ok((publisher, nodes))
+}
+
+#[test]
+fn a_verification_reads_only_the_revocation_nodes_its_lookups_need() -> TestResult {
+    let (sandbox, inputs) = published_with_a_large_set()?;
+    let (publisher, read) = watched(&sandbox, false)?;
+    publisher.verify_published_report_v1(
+        &inputs.report.report_digest,
+        inputs.pins,
+        sandbox.anchor()?,
+    )?;
+    let stored = fs::read_dir(sandbox.path("store/trust-revocation"))?.count();
+    let distinct: BTreeSet<[u8; 32]> = read.borrow().iter().copied().collect();
+    assert!(stored > 100, "{stored}");
+    assert!(
+        !distinct.is_empty() && distinct.len() < 20,
+        "{} of {stored}",
+        distinct.len()
+    );
+    Ok(())
+}
+
+#[test]
+fn a_revocation_node_that_cannot_be_had_refuses_the_verification() -> TestResult {
+    let (sandbox, inputs) = published_with_a_large_set()?;
+    let pin = sandbox.anchor()?;
+    let report = inputs.report.report_digest;
+    let (failing, _) = watched(&sandbox, true)?;
+    let refused = failing.verify_published_report_v1(&report, inputs.pins, pin);
+    assert_eq!(refused.err(), Some(Error::StoreRead));
+
+    for entry in fs::read_dir(sandbox.path("store/trust-revocation"))? {
+        let node = entry?.path().join("node.csn1");
+        if node.exists() {
+            fs::write(node, vec![0; (1 << 16) + 1])?;
+        }
+    }
+    let (publisher, _) = watched(&sandbox, false)?;
+    let refused = publisher.verify_published_report_v1(&report, inputs.pins, pin);
+    assert_eq!(refused.err(), Some(Error::ManifestNodeInvalid));
     Ok(())
 }

@@ -29,6 +29,7 @@ use std::borrow::Cow;
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
+use std::fmt;
 
 /// Declares each trust role together with the CTP1 root list it selects, so the role enum,
 /// [`ConformanceTrustRoleV1::ALL`] and [`ConformanceTrustPolicyV1::roots`] cannot drift apart.
@@ -280,9 +281,33 @@ type ChainLink = (ConformanceTrustPolicyV1, [u8; 32]);
 /// The TPS1 snapshots a chain binds, by the BLAKE3 digest of their exact bytes.
 type BoundSnapshots = BTreeMap<[u8; 32], TrustPolicySnapshotV1>;
 
-/// The revocation-set nodes a caller lends, by the record digest each one ends with.
+/// Reads one revocation-set node by its digest, or `None` when it cannot be had. A lookup that
+/// needs such a node refuses.
+#[derive(Clone, Copy)]
+struct NodeSource<'a>(&'a dyn Fn(&[u8; 32]) -> Option<Vec<u8>>);
+
+/// A source is equal only to itself.
+impl PartialEq for NodeSource<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::addr_eq(self.0, other.0)
+    }
+}
+
+impl Eq for NodeSource<'_> {}
+
+impl fmt::Debug for NodeSource<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("NodeSource")
+    }
+}
+
+/// The revocation-set nodes of an admission: those a caller lends, by the record digest each one
+/// ends with, and a source of any other.
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct RevocationNodes<'a>(BTreeMap<[u8; 32], &'a [u8]>);
+struct RevocationNodes<'a> {
+    lent: BTreeMap<[u8; 32], &'a [u8]>,
+    source: Option<NodeSource<'a>>,
+}
 
 impl<'a> RevocationNodes<'a> {
     /// Index `nodes`, or `None` when two different byte strings carry one digest. A string
@@ -302,7 +327,10 @@ impl<'a> RevocationNodes<'a> {
                 }
             }
         }
-        Some(Self(index))
+        Some(Self {
+            lent: index,
+            source: None,
+        })
     }
 
     const fn sets(&self) -> ConformanceManifestTrieV1<'_, Self> {
@@ -317,14 +345,19 @@ impl ManifestNodeSourceV1 for RevocationNodes<'_> {
     type Error = Infallible;
 
     fn node(&self, digest: &[u8; 32]) -> Result<Option<Cow<'_, [u8]>>, Self::Error> {
-        Ok(self.0.get(digest).map(|bytes| Cow::Borrowed(*bytes)))
+        let lent = self.lent.get(digest).map(|bytes| Cow::Borrowed(*bytes));
+        Ok(lent.or_else(|| {
+            self.source
+                .and_then(|source| (source.0)(digest))
+                .map(Cow::Owned)
+        }))
     }
 }
 
 /// The CTP1 implementation of [`ConformanceTrustAdmissionPortV1`].
 ///
-/// It borrows the revocation nodes. A node is validated when a lookup or the keep rule reads it,
-/// not when the chain is loaded.
+/// It borrows the revocation nodes, or a source of them. A node is read and validated when a
+/// lookup or the keep rule needs it, not when the chain is loaded.
 ///
 /// The chain runs from older to newer policies and must contain the caller-pinned
 /// [`ConformanceTrustAnchorV1`] policy at its epoch, so a chain whose newest policy is below the
@@ -384,12 +417,58 @@ impl<'a> ConformanceTrustAdmissionV1<'a> {
         anchor: ConformanceTrustAnchorV1,
         trusted_utc_second: i64,
     ) -> Result<Self, ConformanceTrustAdmissionErrorV1> {
+        let nodes = RevocationNodes::new(revocation_nodes);
+        Self::load(
+            chain,
+            trust_policy_snapshots,
+            nodes,
+            operator_public_key,
+            anchor,
+            trusted_utc_second,
+        )
+    }
+
+    /// [`Self::from_chain_v1`] reading each revocation node from `source` when it is needed, so
+    /// that a lookup reads only the nodes on its path.
+    ///
+    /// # Errors
+    /// Returns the closed [`ConformanceTrustAdmissionErrorV1`] of the first failing check.
+    pub(crate) fn from_node_source_v1(
+        chain: &[&[u8]],
+        trust_policy_snapshots: &[&[u8]],
+        source: &'a dyn Fn(&[u8; 32]) -> Option<Vec<u8>>,
+        operator_public_key: &[u8; 32],
+        anchor: ConformanceTrustAnchorV1,
+        trusted_utc_second: i64,
+    ) -> Result<Self, ConformanceTrustAdmissionErrorV1> {
+        let nodes = RevocationNodes {
+            lent: BTreeMap::new(),
+            source: Some(NodeSource(source)),
+        };
+        Self::load(
+            chain,
+            trust_policy_snapshots,
+            Some(nodes),
+            operator_public_key,
+            anchor,
+            trusted_utc_second,
+        )
+    }
+
+    /// Load the chain over `nodes`, which is `None` when the lent ones conflict.
+    fn load(
+        chain: &[&[u8]],
+        trust_policy_snapshots: &[&[u8]],
+        nodes: Option<RevocationNodes<'a>>,
+        operator_public_key: &[u8; 32],
+        anchor: ConformanceTrustAnchorV1,
+        trusted_utc_second: i64,
+    ) -> Result<Self, ConformanceTrustAdmissionErrorV1> {
         let operator_key = VerifyingKey::from_bytes(operator_public_key)
             .map_err(|_| ConformanceTrustAdmissionErrorV1::OperatorKey)?;
         let (mut policies, anchored) = authenticate(chain, anchor, &operator_key)?;
         let snapshots = bound_snapshots(&policies, trust_policy_snapshots)?;
-        let nodes = RevocationNodes::new(revocation_nodes)
-            .ok_or(ConformanceTrustAdmissionErrorV1::RevocationSet)?;
+        let nodes = nodes.ok_or(ConformanceTrustAdmissionErrorV1::RevocationSet)?;
         let rolled_back = rolls_back(&policies, &nodes, anchored)?;
         if anchored {
             check_continuity(&policies, &snapshots)?;
@@ -1032,5 +1111,31 @@ impl ConformanceTrustAdmissionPortV1 for ConformanceTrustAdmissionV1<'_> {
             evaluator_binary_digest,
             ConformanceArtifactRefusalV1::RevokedEvaluatorBinary,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BTreeMap, ManifestNodeSourceV1 as _, NodeSource, RevocationNodes};
+
+    fn read_from(source: &dyn Fn(&[u8; 32]) -> Option<Vec<u8>>) -> RevocationNodes<'_> {
+        RevocationNodes {
+            lent: BTreeMap::new(),
+            source: Some(NodeSource(source)),
+        }
+    }
+
+    #[test]
+    fn a_node_source_is_read_on_demand_and_is_equal_only_to_itself() {
+        let (first, second) = (1_u8, 2_u8);
+        let one = move |_: &[u8; 32]| Some(vec![first]);
+        let other = move |_: &[u8; 32]| Some(vec![second]);
+        assert_eq!(read_from(&one), read_from(&one));
+        assert_ne!(read_from(&one), read_from(&other));
+        for (nodes, byte) in [(read_from(&one), first), (read_from(&other), second)] {
+            let node = nodes.node(&[0; 32]).ok().flatten();
+            assert_eq!(node.as_deref(), Some([byte].as_slice()));
+        }
+        assert!(format!("{:?}", read_from(&one)).contains("NodeSource"));
     }
 }
