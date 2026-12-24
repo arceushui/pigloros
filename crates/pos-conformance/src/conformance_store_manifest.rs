@@ -678,6 +678,8 @@ mod tests {
             source: &stored,
         };
         assert!(partial.keeps(update.root, other.root).is_err());
+        // So is a newer node below the root.
+        assert!(partial.keeps(other.root, update.root).is_err());
         Ok(())
     }
 }
