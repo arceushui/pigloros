@@ -167,6 +167,7 @@ fn input() -> CounterfactualInvalidationInputV1 {
         evictions: vec![hash(12), hash(13)],
         first_tick: 17,
         first_tick_drafts: drafts(),
+        declared_observation_digest: hash(9),
     }
 }
 
@@ -499,6 +500,8 @@ fn command_binds_every_transaction_part() {
     assert_eq!(receipt.first_tick(), 17);
     assert_eq!(receipt.first_tick_head(), Seq::from_u64(42));
     assert_eq!(receipt.facts(), facts());
+    assert_eq!(command.declared_observation_digest(), hash(9));
+    assert_eq!(receipt.declared_observation_digest(), hash(9));
 }
 
 const fn facts() -> CounterfactualFactsV1 {
@@ -864,6 +867,7 @@ fn receipts_round_trip_through_their_persisted_record() {
     assert_eq!(record.first_tick, 17);
     assert_eq!(record.first_tick_head, Seq::from_u64(42));
     assert_eq!(record.facts, facts());
+    assert_eq!(record.declared_observation_digest, hash(9));
     assert_eq!(
         CounterfactualGenerationReceiptV1::from_record(&SEAL, record),
         Ok(receipt)
