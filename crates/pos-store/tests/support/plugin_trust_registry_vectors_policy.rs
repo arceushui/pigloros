@@ -1,6 +1,6 @@
 // This file is `include!`d by the adapter test crates, so rustfmt does not format it; keep it in
 // rustfmt style by hand.
-use crate::fixtures::{
+use crate::plugin_trust_registry_fixtures::{
     activation, digest, release_one, release_three, release_two, spec, tps_after, Env, Harness,
     ManifestSpec, Material, RegistryError, Spec, TestResult, TpsSpec,
 };

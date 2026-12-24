@@ -1,5 +1,4 @@
 #![cfg(target_os = "linux")]
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 //! Public ADR-123 §3a quiescent installation vectors; no native binding is created.
 
 #[cfg(test)]

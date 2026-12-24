@@ -1,4 +1,3 @@
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 #![cfg(feature = "sqlite")]
 
 //! Public adapter-parity evidence for the ADR-105 `FIP1` issuer-policy port.
