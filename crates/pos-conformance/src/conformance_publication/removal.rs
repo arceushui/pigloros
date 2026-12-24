@@ -127,25 +127,38 @@ impl GovernanceRecordV1 for ConformanceRemovalV1 {
     }
 }
 
+// The space 3 field codes under which a report binds a removable object of each kind. The codes
+// from 25 on are those of trap reproduction indexes.
+const SUBJECT_CODES: &[u8] = &[1];
+const PROFILE_CODES: &[u8] = &[2];
+const FIXTURE_BUNDLE_CODES: &[u8] = &[5];
+const EVALUATOR_BINARY_CODES: &[u8] = &[7];
+const LIMITATIONS_CODES: &[u8] = &[9, 30];
+const EVALUATOR_RELEASE_CODES: &[u8] = &[11, 28];
+
 /// What a retired artifact is in the store.
 enum Target {
     Report([u8; 32]),
-    Object(PublishedObjectV1),
+    /// An object and the field codes under which a report binds it.
+    Object(PublishedObjectV1, &'static [u8]),
 }
 
 impl Target {
     fn of(retention: &ConformanceRetentionV1) -> Result<Self, ConformancePublicationErrorV1> {
         let name = retention.retired_artifact_digest;
-        let object = |kind| Ok(Self::Object(PublishedObjectV1 { kind, name }));
+        let object = |kind, codes| Ok(Self::Object(PublishedObjectV1 { kind, name }, codes));
         match retention.retired_artifact_kind {
             ConformanceArtifactKindV1::Report => Ok(Self::Report(name)),
-            ConformanceArtifactKindV1::ConformanceProfile => object(PublishedObjectKindV1::Profile),
+            ConformanceArtifactKindV1::ConformanceProfile => {
+                object(PublishedObjectKindV1::Profile, PROFILE_CODES)
+            }
             ConformanceArtifactKindV1::FixtureBundle => {
-                object(PublishedObjectKindV1::FixtureBundle)
+                object(PublishedObjectKindV1::FixtureBundle, FIXTURE_BUNDLE_CODES)
             }
-            ConformanceArtifactKindV1::EvaluatorBinary => {
-                object(PublishedObjectKindV1::EvaluatorBinary)
-            }
+            ConformanceArtifactKindV1::EvaluatorBinary => object(
+                PublishedObjectKindV1::EvaluatorBinary,
+                EVALUATOR_BINARY_CODES,
+            ),
             kind => Err(ConformancePublicationErrorV1::NotStoredKind(kind)),
         }
     }
@@ -212,7 +225,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
                 Target::Report(report_digest) => {
                     self.value_before(&writing, &report_key(&report_digest))?
                 }
-                Target::Object(_) => None,
+                Target::Object(..) => None,
             };
             Bound {
                 removal,
@@ -228,7 +241,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             Target::Report(report_digest) => {
                 self.report_entries(bound.root, &report_digest, bound.listed)?
             }
-            Target::Object(object) => vec![StoreEntryV1::Object(object)],
+            Target::Object(object, _) => vec![StoreEntryV1::Object(object)],
         };
         for entry in &entries {
             match self.store.remove(entry) {
@@ -284,7 +297,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             Target::Report(report_digest) => {
                 self.manifest_value(writing.manifest_root(), &report_key(report_digest))?
             }
-            Target::Object(_) => None,
+            Target::Object(..) => None,
         };
         let deletes = self.removed_keys(writing, target)?;
         let (anchor, root) = self.commit_tombstone(writing, request, &removal, &deletes, signer)?;
@@ -350,8 +363,8 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
                     .chain([key])
                     .collect())
             }
-            Target::Object(object) => {
-                self.check_unreferenced(root, *object)?;
+            Target::Object(object, codes) => {
+                self.check_unreferenced(root, *object, codes)?;
                 Ok(BTreeSet::new())
             }
         }
@@ -362,23 +375,25 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         &self,
         root: Option<[u8; 32]>,
         object: PublishedObjectV1,
+        codes: &[u8],
     ) -> Result<(), ConformancePublicationErrorV1> {
-        self.reports_binding(root, object)?
+        self.reports_binding(root, &object.name, codes)?
             .first()
             .map_or(Ok(()), |report| {
                 Err(ConformancePublicationErrorV1::StillReferenced(*report))
             })
     }
 
-    /// The digests of the published reports that bind `object` in the field of its kind.
+    /// The digests of the published reports that bind `name` under one of `codes`.
     fn reports_binding(
         &self,
         root: Option<[u8; 32]>,
-        object: PublishedObjectV1,
+        name: &[u8; 32],
+        codes: &[u8],
     ) -> Result<Vec<[u8; 32]>, ConformancePublicationErrorV1> {
         let mut reports = Vec::new();
-        for code in object.kind.reference_codes() {
-            let prefix = reference_prefix(*code, &object.name);
+        for code in codes {
+            let prefix = reference_prefix(*code, name);
             for key in self.manifest_keys(root, &prefix)?.into_keys() {
                 let mut report = [0; 32];
                 report.copy_from_slice(&key[prefix.len()..]);
@@ -442,16 +457,25 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
                 index_entry,
             ))?;
         let mut entries = Vec::new();
-        for (kind, name) in [
-            (PublishedObjectKindV1::SubjectArtifact, index.subject_object),
-            (PublishedObjectKindV1::Limitations, index.limitations_object),
+        for (kind, name, codes) in [
+            (
+                PublishedObjectKindV1::SubjectArtifact,
+                index.subject_object,
+                SUBJECT_CODES,
+            ),
+            (
+                PublishedObjectKindV1::Limitations,
+                index.limitations_object,
+                LIMITATIONS_CODES,
+            ),
             (
                 PublishedObjectKindV1::EvaluatorRelease,
                 index.evaluator_release_object,
+                EVALUATOR_RELEASE_CODES,
             ),
         ] {
-            let object = PublishedObjectV1 { kind, name };
-            if self.reports_binding(root, object)?.is_empty() {
+            if self.reports_binding(root, &name, codes)?.is_empty() {
+                let object = PublishedObjectV1 { kind, name };
                 entries.push(StoreEntryV1::Object(object));
             }
         }

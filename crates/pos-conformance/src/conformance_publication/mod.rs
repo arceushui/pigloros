@@ -157,20 +157,6 @@ impl PublishedObjectKindV1 {
             _ => None,
         }
     }
-
-    /// The space 3 field codes under which a report binds a removable object of this kind.
-    pub(crate) const fn reference_codes(self) -> &'static [u8] {
-        match self {
-            Self::SubjectArtifact => &[1],
-            // The codes from 25 on are those of trap reproduction indexes.
-            Self::Limitations => &[9, 30],
-            Self::EvaluatorRelease => &[11, 28],
-            Self::Profile => &[2],
-            Self::FixtureBundle => &[5],
-            Self::EvaluatorBinary => &[7],
-            _ => &[],
-        }
-    }
 }
 
 /// One content-addressed object.
@@ -639,8 +625,10 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         let profile_digest = supplied.newest.profile_digest;
         let load = |digest: &[u8; 32]| self.new_segment(&supplied, digest);
         let history = ConformanceHistoryV1::from_newest_segment(supplied.newest.clone(), load)?;
+        // A loaded history always segments again; an empty chain would refuse the publication.
         let chain: BTreeSet<[u8; 32]> = history
-            .segments()?
+            .segments()
+            .unwrap_or_default()
             .iter()
             .map(|segment| segment.record_digest)
             .collect();

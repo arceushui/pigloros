@@ -377,12 +377,20 @@ impl ConformancePublicationStorePortV1 for FilesystemPublicationStoreV1 {
         let Some(directory) = self.resolve(&[CHECKPOINTS.to_owned()], false)? else {
             return Ok(Vec::new());
         };
+        let listed = fs::read_dir(directory)
+            .and_then(|entries| {
+                entries
+                    .map(|entry| {
+                        entry.and_then(|entry| {
+                            entry.file_type().map(|kind| (entry.file_name(), kind))
+                        })
+                    })
+                    .collect::<std::io::Result<Vec<_>>>()
+            })
+            .map_err(io_error)?;
         let mut sequences = Vec::new();
-        for entry in fs::read_dir(directory).map_err(io_error)? {
-            let entry = entry.map_err(io_error)?;
-            let file_type = entry.file_type().map_err(io_error)?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            sequences.extend(checkpoint_name(&name, file_type)?);
+        for (name, file_type) in listed {
+            sequences.extend(checkpoint_name(&name.to_string_lossy(), file_type)?);
         }
         sequences.sort_unstable();
         Ok(sequences)

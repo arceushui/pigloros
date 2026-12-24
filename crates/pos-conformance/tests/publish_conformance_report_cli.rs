@@ -497,7 +497,19 @@ fn bad_usage_exits_two_with_a_usage_line() -> TestResult {
         ]
         .concat(),
     ];
+    let governance = [
+        strings(&[
+            "publish-governance",
+            &store,
+            "--history",
+            &cli.file("bad.seed"),
+        ]),
+        cli.writing(&store),
+    ]
+    .concat();
     for (arguments, flags) in [
+        (&governance, ["--history-sequence", "--history-key"]),
+        (&remove, ["--trust-snapshot", "--history-key"]),
         (&verify, ["--report-digest", "--history-sequence"]),
         (&verify, ["--history-digest", "--trust-policy"]),
         (&verify, ["--trust-snapshot", "--operator-key"]),

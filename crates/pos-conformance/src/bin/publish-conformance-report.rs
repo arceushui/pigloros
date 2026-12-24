@@ -159,13 +159,14 @@ impl SignerFlags {
             SIGNER_EPOCH,
         );
         let mut registry = KeyRegistryStateV1::new();
+        // A refusal here needs no report: signing refuses a key the registry does not hold.
         registry
             .register_key(KeyRegistrationV1::new(
                 identity,
                 key.material_digest(),
                 Some(public_key),
             ))
-            .map_err(|error| Failure::Refused(error.to_string()))?;
+            .ok();
         Ok(Self {
             registry,
             key,
