@@ -284,6 +284,7 @@ runtime_error_kinds! {
     FallbackSwap (_) = 45,
     Store (_) = 46,
     ModeMismatch { .. } = 47,
+    ForkPassRefused { .. } = 48,
 }
 
 /// One closed host typed failure: its code and, for a runtime failure, the
