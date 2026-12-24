@@ -6,6 +6,7 @@ on:
       - .github/workflows/plugin-conformance-qemu.yml
       - deploy/nixos/flake.nix
       - deploy/nixos/flake.lock
+      - deploy/nixos/qemu-accelerator.nix
       - deploy/nixos/modules/mountfsd-activation.nix
       - deploy/nixos/rust-programs.nix
       - deploy/nixos/dev-trust/**
@@ -38,6 +39,11 @@ on:
       - scripts/install-pinned-nix.sh
       - scripts/qemu-kernel-cache.sh
       - scripts/qemu_qmp_query_kvm.py
+      - scripts/qemu_accelerator.py
+      - scripts/test_qemu_accelerator.py
+  schedule:
+    - cron: 53 1 * * *
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -58,23 +64,25 @@ jobs:
         run: python scripts/test_build_plugin_ddi.py
       - name: Test the plugin conformance QEMU checker
         run: python scripts/test_check_plugin_conformance_qemu.py
+      - name: Test the accelerator selection and schedule
+        run: python scripts/test_qemu_accelerator.py
 
   evidence:
     name: evidence (${{ matrix.architecture }})
     needs: policy
-    if: ${{ github.event_name == 'pull_request' }}
+    if: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/main' }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - architecture: x86_64
-            runner: ubuntu-24.04
-          - architecture: aarch64
-            runner: ubuntu-24.04-arm
+        include: >-
+          ${{ fromJSON(github.event_name == 'pull_request'
+          && '[{"architecture":"x86_64","runner":"ubuntu-24.04"},{"architecture":"aarch64","runner":"ubuntu-24.04-arm"}]'
+          || '[{"architecture":"x86_64","runner":"ubuntu-24.04"}]') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 345
     env:
       EVIDENCE_ARCHITECTURE: ${{ matrix.architecture }}
+      EVIDENCE_EVENT: ${{ github.event_name }}
       EVIDENCE_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -115,12 +123,13 @@ jobs:
           fi
       - name: Build the pinned guest and record its store identities
         run: bash scripts/qemu-plugin-conformance.sh build "${EVIDENCE_ARCHITECTURE}" "${RUNNER_TEMP}/plugin-conformance-qemu"
-      - name: Boot the guest under QEMU TCG without network
+      - name: Boot the guest under QEMU without network
         run: bash scripts/qemu-plugin-conformance.sh boot "${EVIDENCE_ARCHITECTURE}" "${RUNNER_TEMP}/plugin-conformance-qemu"
       - name: Check the recorded evidence
         run: >
           python scripts/check_plugin_conformance_qemu.py
           --architecture "${EVIDENCE_ARCHITECTURE}"
+          --event "${EVIDENCE_EVENT}"
           "${RUNNER_TEMP}/plugin-conformance-qemu"
       - name: Hash every evidence file
         run: bash scripts/qemu-plugin-conformance.sh seal "${RUNNER_TEMP}/plugin-conformance-qemu"

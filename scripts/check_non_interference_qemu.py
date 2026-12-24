@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify hosted Air-Gapped non-interference QEMU TCG evidence."""
+"""Verify hosted Air-Gapped non-interference QEMU evidence."""
 
 from __future__ import annotations
 
@@ -8,6 +8,8 @@ import json
 import pathlib
 import re
 import sys
+
+import qemu_accelerator
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 EXPECTED_AIR_GAPPED_CASES = 48
@@ -28,12 +30,21 @@ def read_text(path: pathlib.Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def check_evidence(root: pathlib.Path, architecture: str) -> None:
+def check_evidence(root: pathlib.Path, architecture: str, event: str) -> None:
     host = root / "host"
     guest = root / "guest"
 
-    qmp = json.loads(read_text(host / "qemu-query-kvm.json"))
-    require(qmp.get("return", {}).get("enabled") is False, "QEMU KVM must be disabled (TCG only)")
+    argv = read_text(host / "qemu-argv").split("\0")
+    try:
+        qemu_accelerator.check(
+            read_text(host / qemu_accelerator.RECORD),
+            [arg for arg in argv if arg],
+            read_text(host / "qemu-query-kvm.json"),
+            architecture,
+            event,
+        )
+    except qemu_accelerator.AcceleratorError as error:
+        raise EvidenceError(str(error)) from error
 
     require(read_text(host / "vm-exit-status").strip() == "0", "VM did not exit cleanly (0)")
     require(read_text(guest / "arch").strip() == architecture, "guest architecture mismatch")
@@ -96,10 +107,11 @@ def check_evidence(root: pathlib.Path, architecture: str) -> None:
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--architecture", required=True, choices=("x86_64", "aarch64"))
+    parser.add_argument("--event", required=True, choices=qemu_accelerator.EVENTS)
     parser.add_argument("evidence_dir", type=pathlib.Path)
     args = parser.parse_args(argv)
     try:
-        check_evidence(args.evidence_dir, args.architecture)
+        check_evidence(args.evidence_dir, args.architecture, args.event)
     except (EvidenceError, json.JSONDecodeError) as error:
         print(f"non-interference QEMU evidence check failed: {error}", file=sys.stderr)
         return 1
