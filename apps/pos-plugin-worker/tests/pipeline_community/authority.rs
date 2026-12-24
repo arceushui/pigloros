@@ -25,7 +25,7 @@ use pos_plugin_supervisor::{
     CommunityDriverV1, CommunityPluginSupervisorV1, WorkerProgramV1,
 };
 use pos_runtime::community_plugin_host::{
-    classify_pass_failure, CommunityPassOutcomeV1, CommunityPluginHostAbiV1,
+    classify_pass_failure, AtomicCommitFailureV1, CommunityPassOutcomeV1, CommunityPluginHostAbiV1,
     CommunityPluginHostErrorV1, CommunityPluginModeV1 as Mode, PassResultV1,
     PLUGIN_RELEASE_ACTIVATED_EVENT_TYPE_V1,
 };
@@ -150,7 +150,47 @@ pub fn pass_refusal(result: &PassResultV1) -> String {
     let Some(host) = host else {
         return refusal;
     };
-    format!("{refusal} host={host:?}")
+    format!("{refusal} host={}", host_rendering(*host))
+}
+
+/// The host error in the closed names the profile defines, with every payload,
+/// so a change of the Rust type does not change conformance data.
+#[must_use]
+pub fn host_rendering(host: CommunityPluginHostErrorV1) -> String {
+    use CommunityPluginHostErrorV1 as Host;
+
+    let detail = match host {
+        Host::InvalidBundleContent { .. }
+        | Host::ArtifactTrustDenied { .. }
+        | Host::ArtifactRevoked { .. } => host
+            .basis_name()
+            .map_or_else(String::new, |basis| format!(" basis={basis}")),
+        Host::ComponentTrap { class } => format!(" class={}", class.name()),
+        Host::MissingFeature { index } | Host::CapabilityDenied { index } => {
+            format!(" index={index}")
+        }
+        Host::AtomicCommitFailed { failure } => match failure {
+            AtomicCommitFailureV1::DeterministicTypedResult => {
+                " failure=DeterministicTypedResult".to_owned()
+            }
+            AtomicCommitFailureV1::Operational => " failure=Operational".to_owned(),
+        },
+        Host::InvalidManifest
+        | Host::IncompatibleAbi
+        | Host::InvalidInvocation
+        | Host::InvalidGuestOutput
+        | Host::UnsupportedSchema
+        | Host::StateMigrationFailed
+        | Host::GuestDeclaredFailure
+        | Host::WorkerCrashed
+        | Host::FuelExhausted
+        | Host::MemoryLimitExceeded
+        | Host::HostCallLimitExceeded
+        | Host::OutputLimitExceeded
+        | Host::DeterministicDeadlineExceeded
+        | Host::OperationalWatchdogStop => String::new(),
+    };
+    format!("{}{detail}", host.name())
 }
 
 /// The typed refusal of a registration `claim`, or `accepted`.

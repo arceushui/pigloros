@@ -1351,6 +1351,10 @@ fn suffix_errors_map_to_their_dispositions() {
     let internal = StepFailureV1::Terminal(INTERNAL);
     assert_all(vec![
         (
+            Suffix::DeclaredObservationMismatch,
+            terminal(FailureCodeV1::IncompatibleProfile),
+        ),
+        (
             Suffix::ParentCutNotFound,
             StepFailureV1::Terminal(FailureAnswerV1::InputDeletedIfErased),
         ),

@@ -8,11 +8,12 @@ revocation persistence. Its runner is
 `apps/piglor-gateway/tests/pipeline_conformance/main.rs`, which the workspace test
 job executes.
 
-Each version directory is immutable. The runner pins the SHA-256 of every file
-it reads, so a changed byte fails the suite. A changed expected result needs a
-new version directory, not an edit; rollback selects an older directory. A
-change that does not alter expected values, such as removing an exclusion or
-running a case on another store, updates the manifest pin in place.
+Exactly one version directory exists for each profile. The runner pins the
+SHA-256 of every file it reads, so a changed byte fails the suite. A change to
+any expected value creates the next version directory and deletes the previous
+one in the same commit. A pinned file is never edited in place: a change that
+alters no expected value, such as running a case on another store, still
+produces a new version. Rollback is a git revert, not a directory selection.
 
 ## `v1/manifest.json` (`PPC1`, version 1)
 
@@ -33,7 +34,7 @@ case without a runner, a runner without a case, a missing or unexpected
 capture, a diverging value, and evidence whose observation profile differs
 from the declared one.
 
-## `community/v1/manifest.json` (`PCH1`, version 1)
+## `community/v3/manifest.json` (`PCH1`, version 3)
 
 The sibling profile covers the community Plugin host alongside a first-party
 operator-trusted native Driver and a governed community Driver that runs a
@@ -67,8 +68,7 @@ ownership with `ReservedHostDraft`, the same refusal as the first-party
 proposal of that type, and `classify_pass_failure` classifies both as
 `Unrelated`, so the community host does not take the refusal as its own: the
 whole pass commits nothing, no Plugin is quarantined, the community receipt is
-discarded, and the next pass with the guest unsteered commits both Events. The
-`COMMUNITY-RESERVED-PROPOSAL` exclusion was removed in place.
+discarded, and the next pass with the guest unsteered commits both Events.
 
 `PCF-CPH-005` to `PCF-CPH-009` cover failure containment and fail-closed
 composition. A Driver of either class that fails while it stages (a real guest
@@ -154,17 +154,16 @@ recovers from; the trust registry of the signed-release test world stays on
 `PCF-CPH-004`, `PCF-CPH-007` and `PCF-CPH-009`), still runs on both stores and
 records the same values on each.
 
-Every `PCH1` case (`PCF-CPH-001` to `PCF-CPH-015`) is mandatory and applicable
+Every `PCH1` case (`PCF-CPH-001` to `PCF-CPH-019`) is mandatory and applicable
 and has exactly one runner, in manifest order; the runner asserts that none is
-skipped.
+skipped. A refusal that the community host takes as its own is captured with the
+host error's closed name and each value it carries (basis, class, index or
+failure), not its Rust `Debug` output.
 
-## `community/v2/manifest.json` (`PCH1`, version 2)
+### Composition fallback cases
 
-Version 2 of the community Plugin-host profile
-holds every version 1 case unchanged and in order, so `PCF-CPH-006` stays the
-"no declaration, no fallback" case, and adds four composition-fallback cases. Version 1 is
-not edited: the same runner runs both directories, each with its own pin and
-runner table, and the version 2 table extends the version 1 table.
+`PCF-CPH-006` is the "no declaration, no fallback" case. Four further cases
+cover composition fallback.
 
 `PCF-CPH-016` (case 4) covers the declaration refusals of the runtime
 `declare`. Before the composition fallback registry port is called, it refuses
@@ -214,14 +213,14 @@ Air-Gapped results are compared only for pass-running cases, including `PCF-CPH-
 transaction of `pos-plugin-supervisor` on the real worker. The entry's primary
 and its candidate are signed releases of the Rust guest, composed through the
 restart composer and declared through the runtime `declare` with the trap and
-revocation codes. A trap the host reports `Unverified` activates nothing until
-FU-7. A revoked primary refuses the pass at its gate (code 4); the boundary
-commits one activation and one ledger row, swaps the registry entry and the
-host member, and the next pass commits the candidate's Event. An owner return
-to the revoked primary is refused at the trust gate (`ReleaseNotCurrent`). The
-case runs in Local and Air-Gapped mode on both stores and records whether the
-Air-Gapped observations equal the Local ones. Other cases cover codes 1 and 3,
-the chain, owner actions, manual mode, port refusals and pre-commit refusals in
+revocation codes. A trap the host reports activates nothing. A revoked primary
+refuses the pass at its gate (code 4); the boundary commits one activation and
+one ledger row, swaps the registry entry and the host member, and the next pass
+commits the candidate's Event. An owner return to the revoked primary is
+refused at the trust gate (`ReleaseNotCurrent`). The case runs in Local and
+Air-Gapped mode on both stores and records whether the Air-Gapped observations
+equal the Local ones. Other cases cover codes 1 and 3, the chain, owner
+actions, manual mode, port refusals and pre-commit refusals in
 `crates/pos-plugin-supervisor/tests/composition_fallback_public.rs`.
 
 ## `v1/legacy-eval-history.json` (`PLH1`, version 1)

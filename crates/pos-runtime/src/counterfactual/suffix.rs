@@ -13,7 +13,9 @@
 //!    [`MAX_COUNTERFACTUAL_RESULT_CHECKPOINTS_V1`] Ticks, so the `CFR1`
 //!    checkpoint list can hold one checkpoint per Tick, and requires a
 //!    nonzero `CFR1` result ID and evaluator identity digest, so the result
-//!    can be sealed;
+//!    can be sealed; it then requires the stager's declared-observation
+//!    digest to be the one the receipt bound at admission, before any store
+//!    read, on every call, a complete generation included;
 //! 2. reads the Fork's persisted basis, proves the receipt's generation is
 //!    still the committed generation, and reads the generation's committed
 //!    `SIV1`, which must be the receipt's own `SIV1` (its digest, verified
@@ -265,10 +267,10 @@ use pos_store::{
 
 use super::carry::ProvisionalCarryV1;
 use super::coordinator::{
-    ClassifiedSeamV1, CounterfactualAdmissionErrorV1, CounterfactualClassifiedSourceResolverV1,
-    CounterfactualCoordinatorV1, CounterfactualDeclaringTickStagerV1,
-    CounterfactualForkAppendAuthorityV1, RecordingSeamV1, TickSeamV1, COMMIT_OUTCOME_UNKNOWN,
-    COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1,
+    stager_observation_digest, ClassifiedSeamV1, CounterfactualAdmissionErrorV1,
+    CounterfactualClassifiedSourceResolverV1, CounterfactualCoordinatorV1,
+    CounterfactualDeclaringTickStagerV1, CounterfactualForkAppendAuthorityV1, RecordingSeamV1,
+    TickSeamV1, COMMIT_OUTCOME_UNKNOWN, COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1,
 };
 use super::host_ports::CounterfactualEventReadPortV1;
 
@@ -301,6 +303,38 @@ const PAGE_BOUNDS: EventReadBounds = EventReadBounds::new_with_total_bytes(
 /// A failed Event Store read; the store reports nothing more specific.
 const STORAGE_FAILURE: CounterfactualSuffixErrorV1 =
     CounterfactualSuffixErrorV1::Store(CounterfactualStoreErrorV1::StorageFailure);
+
+/// The request-local checks: the plan, the suffix length, and the result
+/// identity.
+fn check_request(
+    request: &CounterfactualSuffixRequestV1<'_>,
+) -> Result<(), CounterfactualSuffixErrorV1> {
+    let plan = request.plan;
+    plan.validate().map_err(CounterfactualSuffixErrorV1::Plan)?;
+    if plan
+        .horizon_tick
+        .saturating_sub(request.receipt.first_tick())
+        > MAX_SUFFIX_TICK_SPAN
+    {
+        return Err(CounterfactualSuffixErrorV1::SuffixTooLong);
+    }
+    if request.result_id == [0; 16] || request.evaluator_identity_digest == [0; 32] {
+        return Err(CounterfactualSuffixErrorV1::InvalidResultIdentity);
+    }
+    Ok(())
+}
+
+/// Require the stager's declared-observation digest to be the receipt's.
+fn check_observation(
+    request: &CounterfactualSuffixRequestV1<'_>,
+    observation: Hash,
+) -> Result<(), CounterfactualSuffixErrorV1> {
+    if observation == request.receipt.declared_observation_digest() {
+        Ok(())
+    } else {
+        Err(CounterfactualSuffixErrorV1::DeclaredObservationMismatch)
+    }
+}
 
 /// Why one recomputation Tick failed; nothing of it was committed.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -403,6 +437,13 @@ pub enum CounterfactualSuffixErrorV1 {
     /// The `CFR1` result ID or evaluator identity digest is zero.
     #[error("counterfactual result identity is invalid")]
     InvalidResultIdentity,
+    /// The stager declares other Intervention targets, verified-prefix flags
+    /// or Event subscriptions than the generation was admitted with; nothing
+    /// was staged or committed.
+    #[error(
+        "counterfactual stager declares other Driver observation than the admitted generation"
+    )]
+    DeclaredObservationMismatch,
     /// The committed generation's `SIV1` does not bind the plan.
     #[error("counterfactual suffix does not belong to the plan")]
     PlanMismatch,
@@ -623,7 +664,9 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
     /// dependency record.
     ///
     /// See the module documentation for the recovery, commit, and artifact
-    /// rules. A failed Tick, a rejected declaration included, is reported in
+    /// rules. A stager whose declared observation differs from the receipt's
+    /// is [`CounterfactualSuffixErrorV1::DeclaredObservationMismatch`]. A
+    /// failed Tick, a rejected declaration included, is reported in
     /// the returned run, not as an error.
     ///
     /// # Errors
@@ -707,13 +750,17 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
             + FactualPrefixReadPortV1
             + CounterfactualDependencyReadPortV1,
     {
+        let observation = stager_observation_digest(stager);
         match request.fork_append_authority {
-            CounterfactualForkAppendAuthorityV1::Generic => {
-                self.recompute_suffix_through(request, tick_budget, &mut RecordingSeamV1(stager))
-            }
+            CounterfactualForkAppendAuthorityV1::Generic => self.recompute_suffix_through(
+                request,
+                tick_budget,
+                &mut RecordingSeamV1(stager),
+                observation,
+            ),
             CounterfactualForkAppendAuthorityV1::ClassifiedAdmission => {
                 let mut seam = ClassifiedSeamV1::new(stager, resolver, request.plan);
-                self.recompute_suffix_through(request, tick_budget, &mut seam)
+                self.recompute_suffix_through(request, tick_budget, &mut seam, observation)
             }
         }
     }
@@ -725,22 +772,13 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
         request: &CounterfactualSuffixRequestV1<'a>,
         tick_budget: u64,
         seam: &mut M,
+        observation: Hash,
     ) -> Result<ConcludedV1<'a>, CounterfactualSuffixErrorV1>
     where
         S: CounterfactualDependencyReadPortV1,
     {
         let plan = request.plan;
-        plan.validate().map_err(CounterfactualSuffixErrorV1::Plan)?;
-        if plan
-            .horizon_tick
-            .saturating_sub(request.receipt.first_tick())
-            > MAX_SUFFIX_TICK_SPAN
-        {
-            return Err(CounterfactualSuffixErrorV1::SuffixTooLong);
-        }
-        if request.result_id == [0; 16] || request.evaluator_identity_digest == [0; 32] {
-            return Err(CounterfactualSuffixErrorV1::InvalidResultIdentity);
-        }
+        check_request(request).and_then(|()| check_observation(request, observation))?;
         let (basis, invalidation) = self.checked_invalidation::<M>(request)?;
         let context = SuffixContextV1 {
             plan,

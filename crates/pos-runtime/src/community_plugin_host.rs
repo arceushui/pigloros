@@ -45,7 +45,7 @@ pub use durable_pass::{CommunityDurablePassWorkerV1, CommunityMemberInvokerV1};
 pub use durable_tuple::{community_state_limits_v1, CommunityNegotiatedTupleV1};
 pub use error::{
     AtomicCommitFailureV1, BundleContentReasonV1, CommunityPluginHostErrorV1, ComponentTrapClassV1,
-    HostFailureClassV1, RevocationBasisV1, TrapReproductionV1, TrustDenialBasisV1,
+    HostFailureClassV1, RevocationBasisV1, TrustDenialBasisV1,
 };
 pub use failure::{classify_pass_failure, quarantine_for, PassFailureV1};
 #[cfg(target_os = "linux")]

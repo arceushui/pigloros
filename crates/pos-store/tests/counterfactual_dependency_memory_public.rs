@@ -115,6 +115,7 @@ fn command_expecting(
             evictions: Vec::new(),
             first_tick: FIRST_TICK,
             first_tick_drafts: tick_drafts(2),
+            declared_observation_digest: hash(9),
         },
     ))
 }
