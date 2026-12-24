@@ -6,7 +6,6 @@ use pos_core::community_lifecycle::{
     CommunityDecisionProvenanceInputV1, CommunityGuestErrorCodeV1, CommunityGuestErrorV1,
     CommunityInvocationFailureV1, CommunityLifecycleErrorV1 as Error, CommunityPassFailureV1,
     CommunityPassKeyV1, CommunityPluginHostErrorV1 as Host, ComponentTrapClassV1,
-    TrapReproductionV1,
 };
 use pos_core::{Hash, TimelineId};
 use ulid::Ulid;
@@ -43,7 +42,6 @@ fn due() -> [CommunityPassMemberDigestsV1; 3] {
 
 const TRAP: Host = Host::ComponentTrap {
     class: ComponentTrapClassV1::Other,
-    reproduction: TrapReproductionV1::Unverified,
 };
 
 /// A reason-1 failure of `member`: a trap, which quarantines.

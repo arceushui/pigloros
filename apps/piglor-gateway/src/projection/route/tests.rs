@@ -7,13 +7,13 @@ use axum::{
     http::{header, HeaderMap, Request},
     Router,
 };
-use pos_core::{CanonicalBytes, EventId, Hash, Seq, State};
+use pos_core::{decision_previews_timeline, CanonicalBytes, EventId, Hash, Seq, State};
 use pos_state::ProjectedEventV1;
 use tower::ServiceExt;
 
 use super::*;
 use crate::{
-    decision_preview::{decision_previews_timeline, tests::Served},
+    decision_preview::tests::Served,
     executor::decision_preview::tests::ACTOR,
     operation::ACTOR_ENTITY_HEADER,
     projection::{

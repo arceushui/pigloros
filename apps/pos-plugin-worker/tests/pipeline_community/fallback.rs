@@ -1,4 +1,4 @@
-//! PCF-CPH-016 to PCF-CPH-018 of `PCH1` version 2: the ADR-119 runtime declaration and the
+//! PCF-CPH-016 to PCF-CPH-018 of `PCH1`: the fallback runtime declaration and the
 //! reserved fallback Event types (#665, ADR-119 section 6 cases 4, 5 and the declaration part
 //! of 14).
 //!

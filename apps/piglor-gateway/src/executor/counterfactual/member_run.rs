@@ -3,7 +3,8 @@
 //! The ports hide the guarded steps: each port call authenticates, takes the
 //! shared fence, checks both claimed consents, runs one step and releases the
 //! fence. The run decides only what follows a failure, using the pure answers
-//! of the worker module, and returns the member's result record unwritten.
+//! of the worker module, and returns the member's result record unwritten. A
+//! member that already committed a generation is resumed at its suffix.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -142,6 +143,12 @@ pub trait MemberPortsV1: Send {
         &mut self,
         pending: CounterfactualPendingCommitV1,
     ) -> impl Future<Output = Result<AdmittedV1, GuardFailureV1>> + Send;
+
+    /// Rebuild the receipt of the committed generation in one guarded step.
+    fn load_receipt(
+        &mut self,
+        generation: u64,
+    ) -> impl Future<Output = Result<(), GuardFailureV1>> + Send;
 
     /// Commit the next bounded batch of Ticks.
     fn suffix_step(
@@ -451,24 +458,60 @@ pub async fn run_member<P: MemberPortsV1, B: BackoffV1>(
     claim: Ulid,
     member: u8,
 ) -> MemberOutcomeV1 {
-    Run {
-        ports,
-        ctl: Ctl {
-            backoff,
-            ledger: AttemptLedgerV1::default(),
-            repeats: 0,
-            attempts: 0,
-            claim,
-            member,
-            timeline: None,
-            committed: None,
-        },
-    }
-    .execute()
-    .await
+    Run::new(ports, backoff, claim, member).execute().await
 }
 
-impl<P: MemberPortsV1, B: BackoffV1> Run<'_, P, B> {
+/// Finish the committed generation of a member without admitting it again.
+///
+/// The suffix continues from the Events already committed, and a finished
+/// generation commits nothing and seals its result again. Every failure leaves
+/// the member incomplete.
+pub async fn resume_member<P: MemberPortsV1, B: BackoffV1>(
+    ports: &mut P,
+    backoff: &mut B,
+    claim: Ulid,
+    member: u8,
+    generation: &CommittedGenerationV1,
+    committed_through_tick: u64,
+) -> MemberOutcomeV1 {
+    Run::new(ports, backoff, claim, member)
+        .resume(generation, committed_through_tick)
+        .await
+}
+
+impl<'a, P: MemberPortsV1, B: BackoffV1> Run<'a, P, B> {
+    fn new(ports: &'a mut P, backoff: &'a mut B, claim: Ulid, member: u8) -> Self {
+        Run {
+            ports,
+            ctl: Ctl {
+                backoff,
+                ledger: AttemptLedgerV1::default(),
+                repeats: 0,
+                attempts: 0,
+                claim,
+                member,
+                timeline: None,
+                committed: None,
+            },
+        }
+    }
+
+    async fn resume(&mut self, generation: &CommittedGenerationV1, tick: u64) -> MemberOutcomeV1 {
+        self.ctl.progress(generation, tick, None);
+        let finished = self.finish(generation, tick).await;
+        self.conclude(finished).await
+    }
+
+    async fn finish(&mut self, generation: &CommittedGenerationV1, tick: u64) -> Finished {
+        self.create_fork().await?;
+        let number = generation.fork_generation;
+        repeat(&mut *self.ports, &number, &mut self.ctl, |ports, number| {
+            boxed(async move { ports.load_receipt(*number).await.map_err(plain) })
+        })
+        .await?;
+        self.suffix(generation, tick).await
+    }
+
     async fn execute(&mut self) -> MemberOutcomeV1 {
         let forked = self.create_fork().await;
         let finished = match forked {

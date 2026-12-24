@@ -352,7 +352,7 @@ fn decoding_refuses_malformed_versioned_oversized_and_trailing_records() -> Test
         Value::Array(vec![owner, role, uint(1), bytes(&[0x40; 32]), flag])
     };
     for bad in [
-        row(text("owner-a"), uint(9), Value::Bool(true)),
+        row(text("owner-a"), uint(10), Value::Bool(true)),
         row(text("owner-a"), uint(256), Value::Bool(true)),
         row(text(""), uint(7), Value::Bool(true)),
         row(text("owner-a"), uint(7), uint(1)),

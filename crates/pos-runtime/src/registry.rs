@@ -240,7 +240,7 @@ fn host_projection_events(events: &[Event]) -> Vec<Event> {
         .collect()
 }
 
-fn driver_visible_event(event: &Event) -> bool {
+pub(crate) fn driver_visible_event(event: &Event) -> bool {
     !pos_core::is_consent_event_type(&event.event_type)
         && !pos_core::is_geographic_event_type(&event.event_type)
         && event.event_type.as_str() != pos_core::HOST_CONSENT_CLOSED_EVENT_TYPE
@@ -306,7 +306,7 @@ fn reset_restored_entry(entry: &mut PluginEntry, restored_head: Seq, history: Hi
 /// that reads the full verified prefix (ADR-021 Revision 4 Decision 1). That
 /// prefix is filtered again every pass, so a hidden Event is delivered after
 /// a later grant and is never lost behind an Event cursor.
-fn consent_visible_event(operation: &OperationContext, event: &Event) -> bool {
+pub(crate) fn consent_visible_event(operation: &OperationContext, event: &Event) -> bool {
     // `consent.*` Events are already excluded upstream by `driver_visible_event`.
     !pos_core::is_subject_controlled_event_type(&event.event_type)
         || matches!(operation, OperationContext::Protected { token, .. }
@@ -1312,6 +1312,29 @@ enum StepChainV1 {
     Recorded { node: FactualPriorNodeV1 },
 }
 
+/// The prefix a Fork pass gives a verified-prefix Driver as its recovery
+/// evidence: the Fork's inherited Events, ending at the parent cut. The pass's
+/// committed Events continue past it with the provisional window.
+#[derive(Clone, Copy)]
+struct ForkEvidence<'a> {
+    prefix: &'a [Event],
+    parent_cut_seq: Seq,
+}
+
+impl<'a> ForkEvidence<'a> {
+    /// The Events to validate and the `Seq` they must end at: a Fork pass's
+    /// prefix, or else the whole committed list through `observed_through`.
+    fn or_committed(
+        fork: Option<Self>,
+        committed: &'a [Event],
+        observed_through: Seq,
+    ) -> (&'a [Event], Seq) {
+        fork.map_or((committed, observed_through), |evidence| {
+            (evidence.prefix, evidence.parent_cut_seq)
+        })
+    }
+}
+
 /// The Events one Driver step sees: the committed prefix the host filters and
 /// the pairs the pass forwards to the Driver.
 #[derive(Clone, Copy)]
@@ -1319,6 +1342,7 @@ struct DriverEvents<'a> {
     committed: &'a [Event],
     forwarded: &'a [ForwardedPair],
     interventions: &'a [InterventionInputV1],
+    fork_evidence: Option<ForkEvidence<'a>>,
 }
 
 /// The committed prefix of an anchored pass and the Interventions delivered
@@ -1327,6 +1351,7 @@ struct DriverEvents<'a> {
 struct PassInputs<'a> {
     events: &'a [Event],
     interventions: &'a [InterventionInputV1],
+    fork_evidence: Option<ForkEvidence<'a>>,
 }
 
 impl<'a> PassInputs<'a> {
@@ -1335,6 +1360,7 @@ impl<'a> PassInputs<'a> {
         Self {
             events,
             interventions: &[],
+            fork_evidence: None,
         }
     }
 }
@@ -2868,6 +2894,7 @@ impl PluginRegistry {
                 committed: inputs.events,
                 forwarded,
                 interventions: inputs.interventions,
+                fork_evidence: inputs.fork_evidence,
             },
             operation,
         )
@@ -2887,6 +2914,7 @@ impl PluginRegistry {
             committed: committed_events,
             forwarded,
             interventions,
+            fork_evidence,
         } = events;
         let Some(driver) = entry.driver.as_mut() else {
             return Err(RuntimeError::NoDriver {
@@ -2901,12 +2929,14 @@ impl PluginRegistry {
                 .ok_or_else(|| RuntimeError::MissingSnapshotAnchor {
                     driver: driver.name().to_owned(),
                 })?;
-            validate_recovery_evidence(
-                &[TimelineHistorySegment::new(
-                    timeline,
-                    anchor.observed_through(),
-                )],
+            let (evidence, through) = ForkEvidence::or_committed(
+                fork_evidence,
                 committed_events,
+                anchor.observed_through(),
+            );
+            validate_recovery_evidence(
+                &[TimelineHistorySegment::new(timeline, through)],
+                evidence,
             )?;
         }
         let subscribed_events = subscribed_driver_events(
