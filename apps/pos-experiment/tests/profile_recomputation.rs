@@ -1,5 +1,3 @@
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
-
 //! Public-interface tests for the ADR-062 Revision 8 slice R3
 //! `ProfileRecomputation` and `CrossProfileConformance` execution step
 //! (#1221): PRF-001, PRF-002, DIV-001, LIVE-001 and SEC-001, a missing
