@@ -2,7 +2,7 @@
 
 use ciborium::value::Value;
 use ed25519_dalek::{Signature, VerifyingKey};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 
 /// Magic for the immutable trust-policy snapshot record.
@@ -90,6 +90,32 @@ pub struct TrustPolicyRootV1 {
 pub struct MinimumArtifactVersionV1 {
     pub artifact_kind: String,
     pub semantic_version: String,
+}
+
+impl MinimumArtifactVersionV1 {
+    /// Every artifact kind of `kept` and `floor`, each at the higher of its versions.
+    ///
+    /// Both lists hold valid semantic versions, as a validated snapshot does. The result is in
+    /// canonical order; between versions of equal precedence the one of `kept` stays.
+    #[must_use]
+    pub fn raised_v1(kept: Vec<Self>, floor: Vec<Self>) -> Vec<Self> {
+        let mut versions = BTreeMap::<String, String>::new();
+        for minimum in kept.into_iter().chain(floor) {
+            let version = versions
+                .entry(minimum.artifact_kind)
+                .or_insert_with(|| minimum.semantic_version.clone());
+            if crate::semantic_version_precedence(&minimum.semantic_version, version).is_gt() {
+                *version = minimum.semantic_version;
+            }
+        }
+        versions
+            .into_iter()
+            .map(|(artifact_kind, semantic_version)| Self {
+                artifact_kind,
+                semantic_version,
+            })
+            .collect()
+    }
 }
 
 /// Complete immutable trust-policy snapshot represented by a TPS1 record.

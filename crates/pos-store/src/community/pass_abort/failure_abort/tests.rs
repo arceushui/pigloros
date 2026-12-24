@@ -14,7 +14,7 @@ use pos_core::community_lifecycle::{
     CommunityQuarantineOutcomeV1, CommunityQuarantineReasonEvidenceV1, CommunityQuarantineReasonV1,
     CommunityRecordKindsV1, CommunityScopeBindingInputV1, CommunityScopeBindingV1,
     CommunityScopeCoverageRowsV1, CommunityScopeMembersV1, CommunitySharedCountsV1,
-    CommunityTypedInputRefsV1, ComponentTrapClassV1, TrapReproductionV1, TrustDenialBasisV1,
+    CommunityTypedInputRefsV1, ComponentTrapClassV1, TrustDenialBasisV1,
 };
 use pos_core::{ArtifactRegistrationPersistencePortV1, AuthorityTrustRootSealV1, Hash};
 
@@ -330,7 +330,6 @@ fn input<'a>(reason: Reason, failures: &'a [Observed<'a>]) -> Input<'a> {
 
 const TRAP: Host = Host::ComponentTrap {
     class: ComponentTrapClassV1::Other,
-    reproduction: TrapReproductionV1::Unverified,
 };
 
 /// A reason-1 trap of `member`, which quarantines under `control`.

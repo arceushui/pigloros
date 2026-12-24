@@ -7,7 +7,7 @@ use pos_crypto::plugin_execution::{DeterministicBudgetV1, PluginCapabilityDescri
 use pos_runtime::community_plugin_host::{
     CommunityPluginHostErrorV1, CommunityPluginModeV1, ComponentTrapClassV1, GuestReturnV1,
     HostInputs, InvocationReportV1, NegotiatedTransportV1, PluginDescriptorV1, PluginInvocationV1,
-    PluginOutputV1, TrapReproductionV1,
+    PluginOutputV1,
 };
 
 use self::contract::{
@@ -290,7 +290,7 @@ fn read_limits(reader: &mut EnvelopeReader<'_>) -> Decoded<DeterministicBudgetV1
 
 /// # Errors
 /// Returns [`WorkerEnvelopeErrorV1`] for errors outside [`WORKER_FAILURES_V1`],
-/// reproduced traps, or encodings above the maximum response-frame bound.
+/// or encodings above the maximum response-frame bound.
 pub fn encode_worker_response_v1(
     outcome: &WorkerOutcomeV1,
 ) -> Result<zeroize::Zeroizing<Vec<u8>>, WorkerEnvelopeErrorV1> {
@@ -341,10 +341,7 @@ fn write_error(
     error: CommunityPluginHostErrorV1,
 ) -> Result<(), WorkerEnvelopeErrorV1> {
     let code = match error {
-        CommunityPluginHostErrorV1::ComponentTrap {
-            class,
-            reproduction: TrapReproductionV1::Unverified,
-        } => WORKER_TRAP_CLASSES_V1
+        CommunityPluginHostErrorV1::ComponentTrap { class } => WORKER_TRAP_CLASSES_V1
             .iter()
             .position(|candidate| *candidate == class)
             .map(|code| (3, code)),
@@ -378,7 +375,6 @@ pub fn decode_worker_response_v1(bytes: &[u8]) -> Result<WorkerOutcomeV1, Worker
         _ => read_code(&mut reader, WORKER_TRAP_CLASSES_V1.len()).map(|code| {
             Err(CommunityPluginHostErrorV1::ComponentTrap {
                 class: WORKER_TRAP_CLASSES_V1[code],
-                reproduction: TrapReproductionV1::Unverified,
             })
         }),
     }?;
