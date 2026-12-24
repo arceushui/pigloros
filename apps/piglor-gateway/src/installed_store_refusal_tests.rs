@@ -53,8 +53,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> TestResult<Self> {
         let directory = private_directory()?;
-        let timeline = bound_store(&text(&directory.path().join("gateway.db")))?;
-        fs::write(directory.path().join("consent.toml"), POLICY)?;
+        let timeline = populate(directory.path())?;
         Ok(Self {
             directory,
             timeline,
@@ -227,6 +226,14 @@ fn private_directory() -> TestResult<tempfile::TempDir> {
     let directory = tempfile::tempdir()?;
     fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))?;
     Ok(directory)
+}
+
+/// Create the mode-bound store and the consent policy in `directory`, and
+/// return the store's one Timeline.
+fn populate(directory: &Path) -> TestResult<String> {
+    let timeline = bound_store(&text(&directory.join("gateway.db")))?;
+    fs::write(directory.join("consent.toml"), POLICY)?;
+    Ok(timeline)
 }
 
 /// Create a mode-bound store at `path` and return its one Timeline.
