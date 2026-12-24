@@ -15,7 +15,7 @@
 //!
 //! Writers need a local file system: NFS refuses an exclusive lock on the read-only marker, so
 //! every write there fails with `StoreRead`. Where file locks are mandatory, as on Windows, a
-//! reader is refused while a writer holds the lock.
+//! store cannot be opened while a writer holds the lock.
 
 use super::checkpoint::{admit_history_signer, checkpoint_error, trust_content, Content};
 use super::{
