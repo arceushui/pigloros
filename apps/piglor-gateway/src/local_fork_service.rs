@@ -1698,7 +1698,7 @@ pub mod tests {
     async fn listener_refuses_the_erasure_host_timeline_as_a_fork_parent() -> TestResult {
         let (world, _) = provisioned_world(&[])?;
         let erasure_host = crate::local_principal::provision_erasure_host_timeline(world.path()?)?;
-        let previews = crate::decision_preview::decision_previews_timeline();
+        let previews = pos_core::decision_previews_timeline();
         crate::startup::open_recovered_erasure_host(
             pos_store::StoreConfig::Sqlite {
                 path: world.path()?.to_owned(),
