@@ -233,8 +233,8 @@ impl<S: ManifestNodeSourceV1> ConformanceManifestTrieV1<'_, S> {
         if new == Some(&old) {
             return Ok(true);
         }
-        // Without a node here the entry is gone: below the root a node holds at least two, so a
-        // lone leaf cannot hold all of one.
+        // Nothing or another lone leaf is here. A node below the root holds at least two keys,
+        // so neither holds all of `old`.
         let Some(Child::Node(new)) = new else {
             return Ok(false);
         };
