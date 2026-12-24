@@ -465,13 +465,14 @@ fn record_intent(
     request: &ConsentRevocationRequestV1,
     generation: ConsentLeaseGenerationV1,
     published: ConsentRevocationPublishedStateV1,
+    expected_fence: Option<u64>,
 ) -> Result<ConsentRevocationIntentV1, Refusal> {
     fence(conn, generation).and_then(|()| match published {
         ConsentRevocationPublishedStateV1::Absent => Err(Refusal::NoConsent),
         ConsentRevocationPublishedStateV1::Revoked => Ok(ConsentRevocationIntentV1::AlreadyRevoked),
         ConsentRevocationPublishedStateV1::Active | ConsentRevocationPublishedStateV1::Frozen => {
             require_not_admitted_fork(conn, request.timeline)
-                .and_then(|()| insert_intent(conn, request, generation))
+                .and_then(|()| insert_intent(conn, request, generation, expected_fence))
         }
     })
 }
@@ -492,6 +493,7 @@ fn insert_intent(
     conn: &Connection,
     request: &ConsentRevocationRequestV1,
     generation: ConsentLeaseGenerationV1,
+    expected_fence: Option<u64>,
 ) -> Result<ConsentRevocationIntentV1, Refusal> {
     conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM consent_revocation_journal WHERE state = 1)",
@@ -512,9 +514,23 @@ fn insert_intent(
     .and_then(|_| chain_coordinates(conn, request.timeline))
     .and_then(|coordinates| {
         let head = coordinates.logical_head();
-        // A grant at sequence zero or beyond the head cannot exist.
-        require((1..=head).contains(&request.grant_seq), Refusal::NoConsent)
+        require_expected_fence(&coordinates, expected_fence)
+            // A grant at sequence zero or beyond the head cannot exist.
+            .and_then(|()| require((1..=head).contains(&request.grant_seq), Refusal::NoConsent))
             .and_then(|()| record_pending(conn, request, generation, &coordinates))
+    })
+}
+
+/// Refuse a caller's fence that is not the next one.
+fn require_expected_fence(
+    coordinates: &Coordinates,
+    expected_fence: Option<u64>,
+) -> Result<(), Refusal> {
+    coordinates.next_fence().and_then(|next| {
+        require(
+            expected_fence.is_none_or(|fence| fence == next),
+            Refusal::FenceMismatch,
+        )
     })
 }
 
@@ -675,6 +691,7 @@ impl SqliteStore {
     /// # Errors
     /// Returns `Authority(LeaseFenced)` when the lease generation differs,
     /// `NoConsent`, `AdmittedFork` for an admitted Fork, `JournalBusy` when a `Pending` row exists,
+    /// `FenceMismatch`, writing nothing, when `expected_fence` is not the next sequence,
     /// `RetryBoundExhausted` when no attempt began, `Corrupt` and
     /// `Indeterminate`.
     pub fn begin_consent_revocation_intent(
@@ -682,11 +699,12 @@ impl SqliteStore {
         request: &ConsentRevocationRequestV1,
         generation: ConsentLeaseGenerationV1,
         published: ConsentRevocationPublishedStateV1,
+        expected_fence: Option<u64>,
         sleep: &mut dyn FnMut(Duration),
     ) -> Result<ConsentRevocationIntentV1, Refusal> {
         with_begin_retry(sleep, || {
             run_transaction(&self.conn, |conn| {
-                record_intent(conn, request, generation, published)
+                record_intent(conn, request, generation, published, expected_fence)
             })
         })
     }

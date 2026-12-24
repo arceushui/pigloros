@@ -339,7 +339,7 @@ impl World {
         published: ConsentRevocationPublishedStateV1,
     ) -> Result<ConsentRevocationIntentV1, Refusal> {
         self.store
-            .begin_consent_revocation_intent(request, self.g1, published, &mut no_sleep)
+            .begin_consent_revocation_intent(request, self.g1, published, None, &mut no_sleep)
     }
 
     fn intent(&self, request: &Request) -> Result<(Operation, u64), Refusal> {
@@ -562,6 +562,33 @@ fn a_begin_that_fails_for_another_reason_never_retries() -> TestResult {
 }
 
 #[test]
+fn an_expected_fence_other_than_the_next_one_writes_nothing() -> TestResult {
+    let mut world = World::new()?;
+    world.grant()?;
+    let request = world.request(1);
+    let begin = |fence| {
+        world.store.begin_consent_revocation_intent(
+            &request,
+            world.g1,
+            ConsentRevocationPublishedStateV1::Active,
+            Some(fence),
+            &mut no_sleep,
+        )
+    };
+
+    assert_eq!(begin(999), Err(Refusal::FenceMismatch));
+    assert_eq!(world.rows()?, Vec::new());
+    assert!(matches!(
+        begin(2),
+        Ok(ConsentRevocationIntentV1::Recorded {
+            requested_fence: 2,
+            ..
+        })
+    ));
+    Ok(())
+}
+
+#[test]
 fn contention_exhausts_the_schedule_and_a_release_ends_it() -> TestResult {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("journal.sqlite3");
@@ -580,6 +607,7 @@ fn contention_exhausts_the_schedule_and_a_release_ends_it() -> TestResult {
         &request,
         world.g1,
         ConsentRevocationPublishedStateV1::Active,
+        None,
         &mut |delay| slept.push(delay),
     );
     assert_eq!(exhausted, Err(Refusal::RetryBoundExhausted));
@@ -591,6 +619,7 @@ fn contention_exhausts_the_schedule_and_a_release_ends_it() -> TestResult {
         &request,
         world.g1,
         ConsentRevocationPublishedStateV1::Active,
+        None,
         &mut |delay| {
             slept.push(delay);
             if slept.len() == 2 {
@@ -693,6 +722,7 @@ fn an_intent_with_a_foreign_generation_is_fenced() -> TestResult {
         &request,
         world.g2,
         ConsentRevocationPublishedStateV1::Active,
+        None,
         &mut no_sleep,
     );
     assert_eq!(fenced, Err(LEASED));
@@ -1591,6 +1621,7 @@ fn a_default_store_returns_busy_at_once_and_keeps_its_timeout() -> TestResult {
         &request,
         world.g1,
         ConsentRevocationPublishedStateV1::Active,
+        None,
         &mut |delay| slept.push(delay),
     );
     // Eight waits of the 4 s store timeout would take 32 s; the schedule alone takes no time here.

@@ -254,6 +254,7 @@ fn plant_pending_request(host: &mut ErasureExecutionHostV1, request: &ConsentRev
         request,
         generation(LEASE),
         ConsentRevocationPublishedStateV1::Active,
+        None,
         &mut |_| {},
     ));
 }
@@ -550,6 +551,7 @@ mod composed {
             request,
             generation,
             ConsentRevocationPublishedStateV1::Active,
+            None,
             &mut |_| {},
         ));
     }

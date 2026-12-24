@@ -288,8 +288,8 @@ pub(super) fn revoke_on_store(
 
 /// Check the revocation's fence against the head.
 ///
-/// A frozen Timeline refuses a leased authority the head read, and its journal
-/// reads the head itself.
+/// A frozen Timeline refuses a leased authority the head read; its journal
+/// checks the fence against the head it reads.
 fn check_fence(store: &mut ExecutorStore, append: &RevocationAppend<'_>) -> Result<(), CoreError> {
     let leased = append.authority.origin().generation().is_some();
     match store.protected_logical_head(append.timeline) {

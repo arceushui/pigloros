@@ -537,10 +537,17 @@ impl QualifiedHostStoreV1 {
         request: &ConsentRevocationRequestV1,
         generation: ConsentLeaseGenerationV1,
         published: ConsentRevocationPublishedStateV1,
+        expected_fence: Option<u64>,
         sleep: &mut dyn FnMut(Duration),
     ) -> Result<ConsentRevocationIntentV1, Refusal> {
         self.call_with(sleep, |store, sleep| {
-            store.begin_consent_revocation_intent(request, generation, published, sleep)
+            store.begin_consent_revocation_intent(
+                request,
+                generation,
+                published,
+                expected_fence,
+                sleep,
+            )
         })
     }
 

@@ -152,11 +152,11 @@ fn the_sqlite_journal_fences_the_intent_and_the_readback_by_generation() {
     assert_eq!(journal.verify(generation(3), &mut no_sleep), Ok(()));
     assert_eq!(journal.verify(generation(4), &mut no_sleep), Err(FENCED));
     assert_eq!(
-        journal.begin_intent(&request(), generation(3), absent, &mut no_sleep),
+        journal.begin_intent(&request(), generation(3), absent, None, &mut no_sleep),
         Err(Refusal::NoConsent)
     );
     assert_eq!(
-        journal.begin_intent(&request(), generation(4), absent, &mut no_sleep),
+        journal.begin_intent(&request(), generation(4), absent, None, &mut no_sleep),
         Err(FENCED)
     );
 }

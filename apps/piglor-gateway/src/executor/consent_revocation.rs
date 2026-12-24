@@ -44,6 +44,8 @@ struct HostPort<'a> {
     generation: ConsentLeaseGenerationV1,
     permit: ConsentAppendPermit,
     correlation: Option<CorrelationId>,
+    /// The caller's fence; a recovery has none to check.
+    expected_fence: Option<u64>,
     reserved: Option<u64>,
     settled: Option<ConsentReservationV1>,
     committed: Option<Event>,
@@ -222,8 +224,15 @@ impl ConsentRevocationPortV1 for HostPort<'_> {
         request: &ConsentRevocationRequestV1,
         published: ConsentRevocationPublishedStateV1,
     ) -> Result<ConsentRevocationIntentV1, Refusal> {
+        let expected_fence = self.expected_fence;
         self.with_journal(|journal, generation| {
-            journal.begin_intent(request, generation, published, &mut std::thread::sleep)
+            journal.begin_intent(
+                request,
+                generation,
+                published,
+                expected_fence,
+                &mut std::thread::sleep,
+            )
         })
     }
 
@@ -315,6 +324,7 @@ const fn host_port<'a>(
         generation,
         permit,
         correlation,
+        expected_fence: None,
         reserved: None,
         settled: None,
         committed: None,
@@ -332,13 +342,12 @@ fn run_on_host(
         generation,
         (append.permit, append.correlation),
     );
-    // Without a reservation the Timeline is frozen and no grant is published there.
-    let published = append
-        .reservation
-        .map_or(ConsentRevocationPublishedStateV1::Frozen, |_| {
-            ConsentRevocationPublishedStateV1::Active
-        });
-    let outcome = run_consent_revocation(&mut port, &request_of(append), published);
+    port.expected_fence = Some(append.revocation.fence_seq);
+    let outcome = run_consent_revocation(
+        &mut port,
+        &request_of(append),
+        ConsentRevocationPublishedStateV1::Active,
+    );
     port.reply(append.timeline, outcome, append.reservation)
 }
 

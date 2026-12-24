@@ -134,10 +134,16 @@ impl ConsentRevocationJournalV1<'_> {
         request: &ConsentRevocationRequestV1,
         generation: ConsentLeaseGenerationV1,
         published: ConsentRevocationPublishedStateV1,
+        expected_fence: Option<u64>,
         sleep: &mut dyn FnMut(Duration),
     ) -> Result<ConsentRevocationIntentV1, Refusal> {
-        self.store
-            .begin_consent_revocation_intent(request, generation, published, sleep)
+        self.store.begin_consent_revocation_intent(
+            request,
+            generation,
+            published,
+            expected_fence,
+            sleep,
+        )
     }
 
     /// Append the revocation Event for a journal row, signed by the installed signer.

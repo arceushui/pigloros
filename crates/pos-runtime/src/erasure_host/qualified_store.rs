@@ -185,9 +185,17 @@ impl ConsentRevocationJournalStoreV1 for QualifiedHostStoreV1 {
         request: &ConsentRevocationRequestV1,
         generation: ConsentLeaseGenerationV1,
         published: ConsentRevocationPublishedStateV1,
+        expected_fence: Option<u64>,
         sleep: &mut dyn FnMut(Duration),
     ) -> Result<ConsentRevocationIntentV1, Refusal> {
-        Self::begin_consent_revocation_intent(self, request, generation, published, sleep)
+        Self::begin_consent_revocation_intent(
+            self,
+            request,
+            generation,
+            published,
+            expected_fence,
+            sleep,
+        )
     }
 
     fn append_consent_revocation(

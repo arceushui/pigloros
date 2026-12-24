@@ -481,7 +481,7 @@ fn the_fence_ports_and_the_journal_writers_reach_the_store() -> TestResult {
     };
     let absent = ConsentRevocationPublishedStateV1::Absent;
     assert!(view
-        .begin_consent_revocation_intent(&request, generation, absent, &mut |_| {})
+        .begin_consent_revocation_intent(&request, generation, absent, None, &mut |_| {})
         .is_err());
     let sign = |_: &mut pos_core::KeyRegistryStateV1,
                 _: &pos_core::TimelineEventEnvelopeV1,

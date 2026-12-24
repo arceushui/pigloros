@@ -39,6 +39,7 @@ fn every_journal_refusal_has_one_fixed_text() {
             "consent authority busy",
         ),
         (Journal::NoConsent, "consent revocation names no grant"),
+        (Journal::FenceMismatch, "consent revocation fence mismatch"),
         (Journal::JournalBusy, "consent revocation journal busy"),
         (
             Journal::UnknownOperation,

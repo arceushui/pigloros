@@ -221,11 +221,15 @@ struct Leased {
 
 impl Leased {
     async fn revoke(&self, grantee: EntityId) -> Result<Event, GatewayError> {
+        self.revoke_at(grantee, 2).await
+    }
+
+    async fn revoke_at(&self, grantee: EntityId, fence_seq: u64) -> Result<Event, GatewayError> {
         let revocation = ConsentRevokedV1 {
             subject_id: self.subject,
             grantee_id: grantee,
             grant_seq: 1,
-            fence_seq: 2,
+            fence_seq,
         };
         self.gateway
             .issue_consent_revocation(&self.timeline.to_string(), revocation)
@@ -367,6 +371,25 @@ async fn a_restarted_leased_gateway_revokes_once_on_a_frozen_timeline() -> TestR
         Err(GatewayError::ConsentRevocationAlreadyRecorded)
     ));
     assert_eq!(leased.revoked_events()?, 1);
+    drop(leased);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_wrong_fence_on_a_frozen_timeline_is_refused_and_writes_nothing() -> TestResult {
+    let leased = leased_gateway(true, FROZEN_ROW)?;
+    assert!(matches!(
+        leased.revoke_at(leased.grantee, 999).await,
+        Err(GatewayError::ConsentRevocationFenceMismatch)
+    ));
+    assert_eq!(leased.revoked_events()?, 0);
+    assert_eq!(
+        leased.count("SELECT count(*) FROM consent_revocation_journal")?,
+        0
+    );
+    assert_eq!(leased.state(), ConsentAuthorityStateV1::Serving);
+    let committed = leased.revoke(leased.grantee).await?;
+    assert_one_revocation(&leased, &committed)?;
     drop(leased);
     Ok(())
 }

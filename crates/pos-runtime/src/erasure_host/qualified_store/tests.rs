@@ -350,6 +350,7 @@ fn the_view_serves_the_journal_writers_directly() -> TestResult {
             &request,
             generation,
             absent,
+            None,
             &mut no_sleep,
         )
         .is_err()

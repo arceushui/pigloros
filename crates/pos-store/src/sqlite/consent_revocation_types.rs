@@ -145,6 +145,8 @@ pub enum ConsentRevocationJournalErrorV1 {
     Authority(ConsentAuthorityErrorV1),
     /// No grant exists for the named session.
     NoConsent,
+    /// The caller's fence is not the Timeline's next sequence.
+    FenceMismatch,
     /// A `Pending` row already exists.
     JournalBusy,
     /// The Timeline is an admitted Fork, whose Events need classified append authority.
@@ -172,12 +174,20 @@ impl ConsentRevocationJournalErrorV1 {
     const fn text(self) -> &'static str {
         match self {
             Self::Authority(authority) => authority.text(),
-            Self::NoConsent => "consent revocation names no grant",
+            Self::NoConsent | Self::FenceMismatch => self.request_text(),
             Self::JournalBusy => "consent revocation journal busy",
             Self::AdmittedFork => "consent revocation names an admitted fork",
             Self::SigningIdentityUnavailable => "consent revocation signing identity unavailable",
             Self::UnknownOperation => "consent revocation operation unknown",
             _ => self.unproved_text(),
+        }
+    }
+
+    const fn request_text(self) -> &'static str {
+        if matches!(self, Self::FenceMismatch) {
+            "consent revocation fence mismatch"
+        } else {
+            "consent revocation names no grant"
         }
     }
 
