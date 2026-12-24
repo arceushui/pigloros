@@ -2191,6 +2191,34 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(checker.EvidenceError, "no Deactivated successfully line"):
             self.verdict(change=lambda f: f.update({"guest/daemon/start/attempt-journal": journal}))
 
+    def test_a_failed_execute_quotes_the_failed_reconciliation_line(self):
+        base = "guest/daemon/start"
+        line = "pos-sandboxd: restart reconciliation failed: restart reconciliation deadline elapsed"
+
+        def refuse(files, log):
+            files[f"{base}/execute-status"] = "1\n"
+            files[f"{base}/runtime-log"] += log
+
+        with self.assertRaisesRegex(checker.EvidenceError, f"runtime log: '{line}'"):
+            self.verdict(change=lambda files: refuse(files, f"{line}\n"))
+        with self.assertRaisesRegex(checker.EvidenceError, "did not execute") as caught:
+            self.verdict(change=lambda files: refuse(files, ""))
+        self.assertNotIn("runtime log", str(caught.exception))
+        # A long cause chain is cut at its end, keeping the error itself.
+        with self.assertRaisesRegex(checker.EvidenceError, f"runtime log: '{line}: a") as caught:
+            self.verdict(change=lambda files: refuse(files, f"{line}: {'a' * 500}: last\n"))
+        self.assertNotIn("last", str(caught.exception))
+
+    def test_a_timing_line_is_not_a_stop_failure(self):
+        path = "guest/daemon/start/runtime-log"
+        line = (f"[ 105.0] {HOST} ab[412]: pos-sandboxd: timing: egress probe connect"
+                " took 5000 ms: connection timed out\n")
+        self.verdict(change=lambda files: files.update({path: files[path] + line}))
+        # Any other line of the runtime's own still counts.
+        other = line.replace("timing: ", "")
+        with self.assertRaisesRegex(checker.EvidenceError, "Result=success"):
+            self.verdict(change=lambda files: files.update({path: files[path] + other}))
+
     def test_execute_fabrication_fails_closed(self):
         base = "guest/daemon/start"
         report, journal = f"{base}/execute-report", f"{base}/attempt-journal"

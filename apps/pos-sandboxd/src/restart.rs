@@ -81,6 +81,7 @@ use std::time::Duration;
 use futures_util::future::join_all;
 use tokio::time::{sleep, timeout_at, Instant};
 
+use crate::timing::{timed, timed_async};
 use crate::{
     AttemptCleanupDeadlines, AttemptShutdownDeadlines, BootInstant, ImageActivationError,
     PlannedAttemptIntent, RecordedRootEntry, SystemdAttemptRecovery, SystemdAttemptRegistryError,
@@ -315,7 +316,9 @@ async fn then_prove_egress<E: EgressPropertyProbe + Sync>(
     egress: &E,
 ) -> Reconciled<ReconciledRestart> {
     match cleaned {
-        Ok((reconciled, deadline)) => prove_egress(egress, deadline).await.map(|()| reconciled),
+        Ok((reconciled, deadline)) => timed_async("prove egress", prove_egress(egress, deadline))
+            .await
+            .map(|()| reconciled),
         Err(error) => Err(error),
     }
 }
@@ -393,9 +396,19 @@ where
     G: Future<Output = Result<bool, ImageActivationError>>,
     C: FnOnce() -> io::Result<BootInstant>,
 {
-    let stopped = stop_units(transport, &recovery, survivors, cleanup, deadline).await;
+    let stopped = timed_async(
+        "stop attempt units",
+        stop_units(transport, &recovery, survivors, cleanup, deadline),
+    )
+    .await;
     let absent = match stopped {
-        Ok(()) => units_absent(transport, &recovery, deadline).await,
+        Ok(()) => {
+            timed_async(
+                "observe attempt units absent",
+                units_absent(transport, &recovery, deadline),
+            )
+            .await
+        }
         Err(error) => Err(error),
     };
     let cleaned = match absent {
@@ -405,16 +418,20 @@ where
         Err(error) => Err(error),
     };
     let released = match cleaned {
-        Ok(absent) => roots_released(&recovery, probes, deadline)
-            .await
-            .map(|roots| (absent, roots)),
+        Ok(absent) => timed_async(
+            "release root devices",
+            roots_released(&recovery, probes, deadline),
+        )
+        .await
+        .map(|roots| (absent, roots)),
         Err(error) => Err(error),
     };
     released.and_then(|(absent, (roots, extended))| {
-        recovery
-            .remove_reconciled(&absent, &roots)
-            .map(|attempts| (ReconciledRestart { attempts }, extended))
-            .map_err(RestartReconciliationError::from)
+        timed("remove reconciled attempts", || {
+            recovery.remove_reconciled(&absent, &roots)
+        })
+        .map(|attempts| (ReconciledRestart { attempts }, extended))
+        .map_err(RestartReconciliationError::from)
     })
 }
 
@@ -498,8 +515,13 @@ async fn release_resources<N: OrphanNetworkCleanup + Sync, S: Survivors>(
     cleanup: AttemptCleanupDeadlines,
     deadline: Instant,
 ) -> Reconciled<()> {
-    match detach_roots(recovery, survivors, cleanup.released().min(deadline)).await {
-        Ok(()) => remove_network(network, deadline).await,
+    let detached = timed_async(
+        "detach attempt roots",
+        detach_roots(recovery, survivors, cleanup.released().min(deadline)),
+    )
+    .await;
+    match detached {
+        Ok(()) => timed_async("remove orphaned network", remove_network(network, deadline)).await,
         Err(error) => Err(error),
     }
 }
