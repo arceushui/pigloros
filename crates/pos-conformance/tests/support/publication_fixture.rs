@@ -2,6 +2,7 @@
 //!
 //! Keys are repository test keys: seeds 7 and 8 are admitted for report signing, seed 6 is not.
 
+use super::revocations::recorded_nodes;
 use super::{current_archives, TestResult};
 use ed25519_dalek::{Signer as _, SigningKey};
 use pos_conformance::conformance_publication::{
@@ -102,6 +103,12 @@ pub fn other_signer() -> SigningKey {
     SigningKey::from_bytes(&[8; 32])
 }
 
+/// The admitted history signing key.
+#[must_use]
+pub fn history_signer() -> SigningKey {
+    SigningKey::from_bytes(&[10; 32])
+}
+
 /// The operator key that signs trust policies.
 #[must_use]
 pub fn operator() -> SigningKey {
@@ -114,8 +121,10 @@ pub fn signer_key_id() -> [u8; 32] {
     key_id_v1(&signer().verifying_key())
 }
 
-/// A CTP1 policy (epoch 1, no predecessor) over the fixture TPS1 snapshot that admits seeds 7
-/// and 8 for report signing, after `edit` and an operator signature.
+/// The operator-signed CTP1 policy (epoch 1) over the fixture TPS1 snapshot, after `edit`.
+///
+/// It admits seeds 7 and 8 for report signing, seed 9 for evaluator releases, seed 10 for
+/// history signing, seed 11 for trap reproduction and seed 12 for non-interference evidence.
 ///
 /// # Errors
 /// Returns the error of the first step that fails.
@@ -132,11 +141,15 @@ pub fn policy_bytes(edit: impl FnOnce(&mut ConformanceTrustPolicyV1)) -> TestRes
         trust_policy_snapshot_digest: *blake3::hash(&fixture()?.snapshot).as_bytes(),
         evaluator_release_roots: vec![SigningKey::from_bytes(&[9; 32]).verifying_key().to_bytes()],
         report_signing_roots: roots,
-        revoked_key_ids: Vec::new(),
-        revoked_evaluator_binary_digests: Vec::new(),
-        revoked_report_digests: Vec::new(),
+        history_signing_roots: vec![history_signer().verifying_key().to_bytes()],
+        trap_reproduction_roots: vec![SigningKey::from_bytes(&[11; 32]).verifying_key().to_bytes()],
+        non_interference_evidence_roots: vec![SigningKey::from_bytes(&[12; 32])
+            .verifying_key()
+            .to_bytes()],
+        revocation_set_root: None,
         minimum_evaluator_protocol_version: "1.0.0".to_owned(),
         offline_valid_through: VALID_THROUGH.to_owned(),
+        next_operator_public_key: None,
         operator_signature: [0; 64],
     };
     edit(&mut policy);
@@ -374,9 +387,11 @@ impl Inputs {
     /// Run `use_bundle` over the trust bundle of these inputs.
     pub fn with_bundle<R>(&self, use_bundle: impl FnOnce(&ConformanceTrustBundleV1<'_>) -> R) -> R {
         let chain: Vec<&[u8]> = self.chain.iter().map(Vec::as_slice).collect();
+        let nodes = recorded_nodes();
         use_bundle(&ConformanceTrustBundleV1 {
             policy_chain: &chain,
             trust_policy_snapshot: &self.snapshot,
+            revocation_nodes: &nodes,
             pins: self.pins,
         })
     }

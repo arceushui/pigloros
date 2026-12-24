@@ -4,7 +4,10 @@
 pub mod support;
 
 use ed25519_dalek::SigningKey;
-use pos_conformance::draft_trust_policy_snapshot_bytes_v1;
+use pos_conformance::{
+    draft_trust_policy_snapshot_bytes_v1, ConformanceRevocationKindV1, ConformanceTrustAdmissionV1,
+    ConformanceTrustAnchorV1,
+};
 use pos_conformance::{MAX_REPORT_ATTESTATION_BYTES_V1, MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1};
 use pos_core::KeyRoleV1;
 use pos_crypto::dsse::{key_id_v1, DsseEnvelopeV1};
@@ -15,6 +18,7 @@ use support::publication_fixture::{
     fixture, hex, policy_bytes, release_envelope, report_with, signer_key_id, standard_release,
     Inputs, Sandbox, EVALUATOR_BINARY, LIMITATIONS, VALID_THROUGH,
 };
+use support::revocations::{recorded_nodes, revoke};
 use support::TestResult;
 
 struct Run {
@@ -142,6 +146,13 @@ impl Files {
         }
         for key in evaluator_keys {
             arguments.extend(["--evaluator-key".to_owned(), key.clone()]);
+        }
+        for (flag, seed) in [
+            ("--history-key", 10),
+            ("--trap-key", 11),
+            ("--ni-evidence-key", 12),
+        ] {
+            arguments.extend([flag.to_owned(), public_hex(seed)]);
         }
         for (flag, name) in [
             ("--operator-key", "seed15"),
@@ -275,7 +286,7 @@ fn a_trust_policy_that_cannot_be_built_is_refused_with_its_reason() -> TestResul
         ),
         (
             files.policy_arguments(&[seven.clone(), eight], &one(&seven), "out"),
-            "refused: CTP1 conformance trust policy key is a root of both roles\n",
+            "refused: CTP1 conformance trust policy key is a root of more than one role\n",
         ),
         (
             files.policy_arguments(&[seven.clone(), seven.clone()], &one(&nine), "out"),
@@ -307,16 +318,6 @@ fn a_trust_policy_root_is_a_valid_public_key_given_as_lowercase_hex() -> TestRes
             invalid_hex,
         );
     }
-    refused(
-        &run(&files.policy_arguments(&[], std::slice::from_ref(&nine), &out))?,
-        2,
-        "usage: --report-key is required at least once\n",
-    );
-    refused(
-        &run(&files.policy_arguments(std::slice::from_ref(&seven), &[], &out))?,
-        2,
-        "usage: --evaluator-key is required at least once\n",
-    );
     for (flag, message) in [
         ("--report-key", invalid_hex),
         (
@@ -416,6 +417,19 @@ fn no_command_replaces_an_existing_output_file_or_leaves_a_temporary() -> TestRe
             .count();
         assert_eq!(leftovers, 0);
     }
+    Ok(())
+}
+
+#[test]
+fn an_output_name_of_the_longest_length_is_written() -> TestResult {
+    let files = Files::new()?;
+    let name = "n".repeat(255);
+    let result = run(&["draft-snapshot", "--out", &files.file(&name)])?;
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert_eq!(
+        files.written(&name)?,
+        draft_trust_policy_snapshot_bytes_v1()?
+    );
     Ok(())
 }
 
@@ -814,5 +828,495 @@ fn bad_usage_exits_two_and_names_the_problem() -> TestResult {
         2,
         "usage: --protocol-digest is not 64 lowercase hex digits\n",
     );
+    Ok(())
+}
+
+#[test]
+fn a_trust_policy_needs_a_history_key_that_is_a_root_of_no_other_role() -> TestResult {
+    use std::os::unix::ffi::OsStrExt as _;
+    let files = Files::new()?;
+    let arguments = files.standard_policy_arguments(&files.file("out"));
+    for value in [OsStr::new("nothex"), OsStr::from_bytes(&[0xff; 64])] {
+        refused(
+            &run(&with_value(&arguments, "--history-key", value))?,
+            2,
+            "usage: --history-key is not 64 lowercase hex digits\n",
+        );
+    }
+    for (key, stderr) in [
+        (
+            public_hex(15),
+            "refused: the operator key is also a --history-key root\n",
+        ),
+        (
+            public_hex(7),
+            "refused: CTP1 conformance trust policy key is a root of more than one role\n",
+        ),
+        (
+            public_hex(9),
+            "refused: CTP1 conformance trust policy key is a root of more than one role\n",
+        ),
+    ] {
+        refused(
+            &run(&with_value(&arguments, "--history-key", OsStr::new(&key)))?,
+            1,
+            stderr,
+        );
+    }
+    assert!(!files.sandbox.path("out").exists());
+    Ok(())
+}
+
+/// The standard policy arguments writing `out`, followed by `extra`.
+fn policy_with(files: &Files, out: &str, extra: &[(&str, &str)]) -> Vec<String> {
+    let mut arguments = files.standard_policy_arguments(&files.file(out));
+    for (flag, value) in extra {
+        arguments.extend([(*flag).to_owned(), (*value).to_owned()]);
+    }
+    arguments
+}
+
+#[test]
+fn a_trust_policy_may_hand_over_the_operator_key_and_leave_trap_and_evidence_empty() -> TestResult {
+    let files = Files::new()?;
+    let next = public_hex(20);
+    let arguments = policy_with(&files, "next.ctp1", &[("--next-operator-key", &next)]);
+    assert_eq!(run(&arguments)?.code, Some(0));
+    let key = SigningKey::from_bytes(&[20; 32]).verifying_key().to_bytes();
+    assert_eq!(
+        files.written("next.ctp1")?,
+        policy_bytes(|policy| policy.next_operator_public_key = Some(key))?
+    );
+
+    let arguments = without(
+        &without(
+            &files.standard_policy_arguments(&files.file("short.ctp1")),
+            "--trap-key",
+        ),
+        "--ni-evidence-key",
+    );
+    assert_eq!(run(&arguments)?.code, Some(0));
+    assert_eq!(
+        files.written("short.ctp1")?,
+        policy_bytes(|policy| {
+            policy.trap_reproduction_roots.clear();
+            policy.non_interference_evidence_roots.clear();
+        })?
+    );
+    Ok(())
+}
+
+#[test]
+fn a_trust_policy_refuses_bad_next_trap_and_evidence_keys() -> TestResult {
+    let files = Files::new()?;
+    for (flag, value, code, stderr) in [
+        (
+            "--next-operator-key",
+            public_hex(15),
+            1,
+            "refused: the operator key is also the next operator key\n",
+        ),
+        (
+            "--next-operator-key",
+            public_hex(7),
+            1,
+            "refused: CTP1 conformance trust policy key is a root of more than one role\n",
+        ),
+        (
+            "--next-operator-key",
+            "nothex".to_owned(),
+            2,
+            "usage: --next-operator-key is not 64 lowercase hex digits\n",
+        ),
+        (
+            "--trap-key",
+            public_hex(15),
+            1,
+            "refused: the operator key is also a --trap-key root\n",
+        ),
+        (
+            "--ni-evidence-key",
+            public_hex(15),
+            1,
+            "refused: the operator key is also a --ni-evidence-key root\n",
+        ),
+        (
+            "--trap-key",
+            "nothex".to_owned(),
+            2,
+            "usage: --trap-key is not 64 lowercase hex digits\n",
+        ),
+        (
+            "--ni-evidence-key",
+            "nothex".to_owned(),
+            2,
+            "usage: --ni-evidence-key is not 64 lowercase hex digits\n",
+        ),
+        (
+            "--revoked-checkpoint",
+            "nothex".to_owned(),
+            2,
+            "usage: --revoked-checkpoint is not 64 lowercase hex digits\n",
+        ),
+        (
+            "--revoked-report",
+            hex(&[1; 32]),
+            2,
+            "usage: --revocations-dir is required exactly once\n",
+        ),
+    ] {
+        refused(
+            &run(&policy_with(&files, "out", &[(flag, &value)]))?,
+            code,
+            stderr,
+        );
+    }
+    let twice = [("--next-operator-key", public_hex(20))];
+    let arguments = policy_with(
+        &files,
+        "out",
+        &[(twice[0].0, &twice[0].1), (twice[0].0, &twice[0].1)],
+    );
+    refused(
+        &run(&arguments)?,
+        2,
+        "usage: --next-operator-key is required exactly once\n",
+    );
+    assert!(!files.sandbox.path("out").exists());
+    Ok(())
+}
+
+#[test]
+fn a_trust_policy_builds_and_extends_its_revocation_set() -> TestResult {
+    let files = Files::new()?;
+    let nodes = files.file("nodes");
+    fs::create_dir(&nodes)?;
+    let digests = [[1; 32], [2; 32], [3; 32], [4; 32]];
+    let [key_id, evaluator, report, checkpoint] = digests.map(|digest| hex(&digest));
+    let first_flags = [
+        ("--revocations-dir", nodes.as_str()),
+        ("--revoked-key-id", key_id.as_str()),
+        ("--revoked-evaluator", evaluator.as_str()),
+    ];
+    assert_eq!(
+        run(&policy_with(&files, "first.ctp1", &first_flags))?.code,
+        Some(0)
+    );
+    let first_entries = [
+        (ConformanceRevocationKindV1::KeyId, digests[0]),
+        (ConformanceRevocationKindV1::EvaluatorBinary, digests[1]),
+    ];
+    let first = policy_bytes(|policy| policy.revocation_set_root = revoke(&first_entries))?;
+    assert_eq!(files.written("first.ctp1")?, first);
+    // A rerun finds its nodes already written.
+    assert_eq!(
+        run(&policy_with(&files, "again.ctp1", &first_flags))?.code,
+        Some(0)
+    );
+
+    let previous = files.file("first.ctp1");
+    let arguments = policy_with(
+        &files,
+        "second.ctp1",
+        &[
+            ("--previous", &previous),
+            ("--revocations-dir", &nodes),
+            ("--revoked-report", &report),
+            ("--revoked-checkpoint", &checkpoint),
+        ],
+    );
+    assert_eq!(run(&arguments)?.code, Some(0));
+    let second = policy_bytes(|policy| {
+        policy.epoch = 2;
+        policy.previous_policy_digest = Some(*blake3::hash(&first).as_bytes());
+        policy.revocation_set_root = revoke(&[
+            first_entries[0],
+            first_entries[1],
+            (ConformanceRevocationKindV1::Report, digests[2]),
+            (ConformanceRevocationKindV1::Checkpoint, digests[3]),
+        ]);
+    })?;
+    assert_eq!(files.written("second.ctp1")?, second);
+    let mut written = Vec::new();
+    for entry in fs::read_dir(&nodes)? {
+        written.push(fs::read(entry?.path())?);
+    }
+    let written: Vec<&[u8]> = written.iter().map(Vec::as_slice).collect();
+    let trust = ConformanceTrustAdmissionV1::from_chain_v1(
+        &[&first, &second],
+        &fixture()?.snapshot,
+        &written,
+        &SigningKey::from_bytes(&[15; 32]).verifying_key().to_bytes(),
+        ConformanceTrustAnchorV1 {
+            epoch: 1,
+            policy_digest: *blake3::hash(&first).as_bytes(),
+        },
+        0,
+    )?;
+    assert_eq!(trust.is_checkpoint_revoked(&digests[3]), Ok(true));
+    Ok(())
+}
+
+#[test]
+fn a_previous_record_without_revocations_needs_no_node_directory() -> TestResult {
+    let files = Files::new()?;
+    let first = policy_bytes(|_| {})?;
+    fs::write(files.sandbox.path("first.ctp1"), &first)?;
+    let previous = files.file("first.ctp1");
+    let arguments = policy_with(&files, "second.ctp1", &[("--previous", &previous)]);
+    assert_eq!(run(&arguments)?.code, Some(0));
+    assert_eq!(
+        files.written("second.ctp1")?,
+        policy_bytes(|policy| {
+            policy.epoch = 2;
+            policy.previous_policy_digest = Some(*blake3::hash(&first).as_bytes());
+        })?
+    );
+    Ok(())
+}
+
+#[test]
+fn a_previous_record_or_node_directory_that_cannot_be_used_is_refused() -> TestResult {
+    let files = Files::new()?;
+    let root = revoke(&[(ConformanceRevocationKindV1::KeyId, [1; 32])]);
+    let revoking = policy_bytes(|policy| policy.revocation_set_root = root)?;
+    let last = policy_bytes(|policy| policy.epoch = u64::MAX)?;
+    for (name, bytes) in [
+        ("revoking.ctp1", &revoking[..]),
+        ("last.ctp1", &last),
+        ("junk.ctp1", b"not CTP1"),
+    ] {
+        fs::write(files.sandbox.path(name), bytes)?;
+    }
+    let empty = files.file("empty");
+    fs::create_dir(&empty)?;
+    let not_a_directory = files.file("junk.ctp1");
+    let looped = files.file("looped");
+    let blocked = files.file("blocked");
+    let name = format!("{}.csn1", hex(&root.ok_or("a root")?));
+    fs::create_dir_all(files.sandbox.path("blocked").join(&name))?;
+    fs::create_dir(&looped)?;
+    let link = files.sandbox.path("looped").join(&name);
+    std::os::unix::fs::symlink(&link, &link)?;
+    let digest = hex(&[2; 32]);
+    let previous = |name: &str| files.file(name);
+    let not_a_directory_refusal = format!("refused: {not_a_directory} is not a directory\n");
+    let absent = files.file("absent");
+    let absent_refusal = format!("refused: {absent} is not a directory\n");
+    let cases = [
+        (
+            vec![("--previous", previous("junk.ctp1"))],
+            "refused: invalid CTP1 conformance trust policy encoding\n",
+        ),
+        (
+            vec![("--previous", previous("last.ctp1"))],
+            "refused: the previous epoch is the last one\n",
+        ),
+        (
+            vec![
+                ("--previous", previous("revoking.ctp1")),
+                ("--revocations-dir", empty),
+            ],
+            "refused: a named manifest node is absent or differs\n",
+        ),
+        (
+            vec![
+                ("--previous", previous("revoking.ctp1")),
+                ("--revocations-dir", looped),
+            ],
+            "refused: the manifest node source failed: ",
+        ),
+        (
+            vec![
+                ("--previous", previous("revoking.ctp1")),
+                ("--revocations-dir", not_a_directory),
+            ],
+            not_a_directory_refusal.as_str(),
+        ),
+        (
+            vec![
+                ("--previous", previous("revoking.ctp1")),
+                ("--revocations-dir", blocked),
+            ],
+            "refused: the manifest node source failed: ",
+        ),
+        (
+            vec![("--revocations-dir", absent), ("--revoked-key-id", digest)],
+            absent_refusal.as_str(),
+        ),
+    ];
+    for (flags, stderr) in cases {
+        let flags: Vec<(&str, &str)> = flags
+            .iter()
+            .map(|(flag, value)| (*flag, value.as_str()))
+            .collect();
+        let result = run(&policy_with(&files, "out", &flags))?;
+        assert_eq!(result.code, Some(1));
+        assert!(result.stderr.starts_with(stderr), "{}", result.stderr);
+    }
+    let junk = files.file("junk.ctp1");
+    refused(
+        &run(&policy_with(
+            &files,
+            "out",
+            &[("--previous", &junk), ("--previous", &junk)],
+        ))?,
+        2,
+        "usage: --previous is required exactly once\n",
+    );
+    assert!(!files.sandbox.path("out").exists());
+    Ok(())
+}
+
+#[test]
+fn a_trust_policy_leaves_empty_the_roles_its_chain_does_not_use() -> TestResult {
+    let files = Files::new()?;
+    let mut arguments = files.policy_arguments(&[], &[], &files.file("bare.ctp1"));
+    for flag in ["--history-key", "--trap-key", "--ni-evidence-key"] {
+        arguments = without(&arguments, flag);
+    }
+    assert_eq!(run(&arguments)?.code, Some(0));
+    assert_eq!(
+        files.written("bare.ctp1")?,
+        policy_bytes(|policy| {
+            policy.evaluator_release_roots.clear();
+            policy.report_signing_roots.clear();
+            policy.history_signing_roots.clear();
+            policy.trap_reproduction_roots.clear();
+            policy.non_interference_evidence_roots.clear();
+        })?
+    );
+    Ok(())
+}
+
+#[test]
+fn a_later_record_is_signed_by_the_key_the_previous_one_continues_with() -> TestResult {
+    let files = Files::new()?;
+    let next = SigningKey::from_bytes(&[20; 32]).verifying_key().to_bytes();
+    let handing = policy_bytes(|policy| policy.next_operator_public_key = Some(next))?;
+    fs::write(files.sandbox.path("handing.ctp1"), &handing)?;
+    fs::write(files.sandbox.path("plain.ctp1"), policy_bytes(|_| {})?)?;
+    fs::write(files.sandbox.path("seed20"), seed_text(20))?;
+    let signed_by = |previous: &str, seed: &str, out: &str| {
+        let previous = files.file(previous);
+        let arguments = policy_with(&files, out, &[("--previous", &previous)]);
+        with_value(&arguments, "--operator-key", OsStr::new(&files.file(seed)))
+    };
+    assert_eq!(
+        run(&signed_by("handing.ctp1", "seed20", "next.ctp1"))?.code,
+        Some(0)
+    );
+    for (previous, seed) in [("handing.ctp1", "seed15"), ("plain.ctp1", "seed20")] {
+        refused(
+            &run(&signed_by(previous, seed, "out"))?,
+            1,
+            "refused: the operator key does not continue the previous record\n",
+        );
+    }
+    assert!(!files.sandbox.path("out").exists());
+    Ok(())
+}
+
+#[test]
+fn no_node_is_written_for_a_record_that_is_refused() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+    let files = Files::new()?;
+    let nodes = files.file("nodes");
+    fs::create_dir(&nodes)?;
+    let revoked = hex(&[1; 32]);
+    let flags = [
+        ("--revocations-dir", nodes.as_str()),
+        ("--revoked-key-id", revoked.as_str()),
+    ];
+    fs::write(files.sandbox.path("exists"), b"kept")?;
+    std::os::unix::fs::symlink("nowhere", files.sandbox.path("dangling"))?;
+    let readonly = files.sandbox.path("readonly");
+    fs::create_dir(&readonly)?;
+    fs::set_permissions(&readonly, fs::Permissions::from_mode(0o555))?;
+    let shared = public_hex(7);
+    let mut invalid = flags.to_vec();
+    invalid.push(("--trap-key", &shared));
+    for arguments in [
+        policy_with(&files, "exists", &flags),
+        policy_with(&files, "absent/out", &flags),
+        policy_with(&files, "slash/", &flags),
+        policy_with(&files, "dangling", &flags),
+        policy_with(&files, "readonly/out", &flags),
+        policy_with(&files, "out", &invalid),
+    ] {
+        assert_eq!(run(&arguments)?.code, Some(1));
+        assert_eq!(fs::read_dir(&nodes)?.count(), 0);
+    }
+
+    // A node file with other bytes is refused, not replaced.
+    let root = revoke(&[(ConformanceRevocationKindV1::KeyId, [1; 32])]).ok_or("a root")?;
+    let node = files
+        .sandbox
+        .path("nodes")
+        .join(format!("{}.csn1", hex(&root)));
+    fs::write(&node, b"other")?;
+    refused(
+        &run(&policy_with(&files, "out", &flags))?,
+        1,
+        &format!("refused: {} holds other bytes\n", node.display()),
+    );
+    assert_eq!(fs::read(&node)?, b"other");
+    Ok(())
+}
+
+#[test]
+fn a_node_that_cannot_be_written_removes_the_ones_already_written() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+    let files = Files::new()?;
+    let revoked = [hex(&[1; 32]), hex(&[2; 32])];
+    let root = revoke(&[
+        (ConformanceRevocationKindV1::KeyId, [1; 32]),
+        (ConformanceRevocationKindV1::Report, [2; 32]),
+    ]);
+    assert!(root.is_some());
+    // The set has two nodes, written in digest order; the second meets a dangling link.
+    let mut names = recorded_nodes()
+        .iter()
+        .map(|node| {
+            node.last_chunk::<32>()
+                .map(|digest| format!("{}.csn1", hex(digest)))
+                .ok_or("a node digest")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    names.sort_unstable();
+    assert_eq!(names.len(), 2);
+    let nodes = files.file("nodes");
+    fs::create_dir(&nodes)?;
+    std::os::unix::fs::symlink("nowhere", files.sandbox.path("nodes").join(&names[1]))?;
+    let flags = [
+        ("--revocations-dir", nodes.as_str()),
+        ("--revoked-key-id", revoked[0].as_str()),
+        ("--revoked-report", revoked[1].as_str()),
+    ];
+    let result = run(&policy_with(&files, "out", &flags))?;
+    assert_eq!(result.code, Some(1));
+    assert!(
+        result.stderr.starts_with("refused: cannot write "),
+        "{}",
+        result.stderr
+    );
+    let left = fs::read_dir(&nodes)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(left, [std::ffi::OsString::from(&names[1])]);
+    assert!(!files.sandbox.path("out").exists());
+
+    // A directory that cannot be written keeps nothing either.
+    fs::remove_file(files.sandbox.path("nodes").join(&names[1]))?;
+    fs::set_permissions(&nodes, fs::Permissions::from_mode(0o555))?;
+    let result = run(&policy_with(&files, "out", &flags))?;
+    assert_eq!(result.code, Some(1));
+    assert_eq!(fs::read_dir(&nodes)?.count(), 0);
+    assert!(!files.sandbox.path("out").exists());
+    let leftovers = fs::read_dir(&files.sandbox.root)?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+        .count();
+    assert_eq!(leftovers, 0);
     Ok(())
 }
