@@ -156,6 +156,7 @@ impl Spec {
                 evictions: self.evictions.clone(),
                 first_tick: FIRST_TICK,
                 first_tick_drafts: tick_drafts(self.drafts, self.guarded),
+                declared_observation_digest: hash(9),
             },
         ))
     }
@@ -418,6 +419,7 @@ fn committed_generation_receipts_are_recoverable() {
 
     // Earlier generations stay recoverable; nothing committed generation 0
     // or any generation after the committed one.
+    assert_eq!(first.declared_observation_digest(), hash(9));
     assert_eq!(
         store.committed_generation_receipt(at(fork, 1)),
         Ok(Some(first))

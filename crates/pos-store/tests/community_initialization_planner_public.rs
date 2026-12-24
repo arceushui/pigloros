@@ -889,7 +889,7 @@ fn records_refuse_another_decision_and_bad_addresses() -> TestResult {
             )?)
         })
         .collect::<Fallible<Vec<_>>>()?;
-    let wide = crate::profile(&three)?;
+    let wide = self::profile(&three)?;
     let planner = CommunityInitializationPlannerV1::new(
         &SEAL,
         CommunityInitializationInstallationV1 {
@@ -1043,7 +1043,7 @@ fn a_three_member_quote_has_the_hand_computed_bytes() -> TestResult {
             )?)
         })
         .collect::<Fallible<Vec<_>>>()?;
-    let three = crate::profile(&rows)?;
+    let three = self::profile(&rows)?;
     let limits = [1_000; 3];
     let planner = CommunityInitializationPlannerV1::new(
         &SEAL,

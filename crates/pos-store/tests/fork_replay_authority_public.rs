@@ -2,10 +2,7 @@
 
 //! Diagnostic read-port parity; these structural reads cannot release Replay.
 
-#[path = "support/fae1_fixture.rs"]
-pub mod fixture;
-
-use fixture::{pin_policy, request_for, Fallible, Port, Shape, Spec, World, PARENT_CUT};
+use crate::fae1::{pin_policy, request_for, Fallible, Port, Shape, Spec, World, PARENT_CUT};
 use pos_core::trusted_clock::{GuardMonotonicSourceV1, ScriptedGuardMonotonicSourceV1};
 use pos_core::{ErasureInventoryPersistencePortV1, ErasureProtectedEffectDispositionV1, Hash, Seq};
 use pos_store::{

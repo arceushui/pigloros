@@ -403,12 +403,7 @@ fn responses_round_trip_every_outcome() {
         outcomes.push(Ok(produced(Err(error))));
     }
     outcomes.extend(WORKER_FAILURES_V1.map(Err));
-    outcomes.extend(WORKER_TRAP_CLASSES_V1.map(|class| {
-        Err(Error::ComponentTrap {
-            class,
-            reproduction: TrapReproductionV1::Unverified,
-        })
-    }));
+    outcomes.extend(WORKER_TRAP_CLASSES_V1.map(|class| Err(Error::ComponentTrap { class })));
     for outcome in outcomes {
         assert_eq!(
             round_trip_response(&outcome),
@@ -431,10 +426,7 @@ fn response_wire_codes_follow_their_lists() {
         );
     }
     for (code, class) in (0_u8..).zip(WORKER_TRAP_CLASSES_V1) {
-        let trap = Err(Error::ComponentTrap {
-            class,
-            reproduction: TrapReproductionV1::Unverified,
-        });
+        let trap = Err(Error::ComponentTrap { class });
         let bytes = encode_worker_response_v1(&trap);
         assert_eq!(
             bytes,
@@ -473,14 +465,7 @@ fn response_wire_codes_follow_their_lists() {
 
 #[test]
 fn errors_the_wire_cannot_carry_are_not_encoded() {
-    for error in [
-        Error::WorkerCrashed,
-        Error::CapabilityDenied { index: 0 },
-        Error::ComponentTrap {
-            class: ComponentTrapClassV1::Other,
-            reproduction: TrapReproductionV1::ReproducedByConformance,
-        },
-    ] {
+    for error in [Error::WorkerCrashed, Error::CapabilityDenied { index: 0 }] {
         assert_eq!(
             encode_worker_response_v1(&Err(error)),
             Err(WorkerEnvelopeErrorV1)
@@ -607,7 +592,6 @@ fn response_samples() -> Vec<WorkerOutcomeV1> {
     samples.push(Err(Error::FuelExhausted));
     samples.push(Err(Error::ComponentTrap {
         class: ComponentTrapClassV1::Other,
-        reproduction: TrapReproductionV1::Unverified,
     }));
     samples
 }

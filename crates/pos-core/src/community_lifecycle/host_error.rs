@@ -127,18 +127,11 @@ impl ComponentTrapClassV1 {
     }
 }
 
-/// Whether conformance fixtures reproduce a trap's class and coordinate.
+/// The fallback trigger cause code of a trap with an admitted reproduction.
 ///
-/// ADR-061 makes `ComponentTrap` authoritative only when conformance
-/// fixtures reproduce the same class and coordinate. The host always emits
-/// `Unverified`; only conformance establishes reproduction.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TrapReproductionV1 {
-    /// Conformance fixtures reproduce the same class and coordinate.
-    ReproducedByConformance,
-    /// No conformance reproduction is established.
-    Unverified,
-}
+/// Named here because record codecs cannot depend on the runtime that owns
+/// the cause vocabulary.
+pub const COMPONENT_TRAP_REPRODUCED_CAUSE_V1: u16 = 14;
 
 /// Whether a failed approval or atomic store has a deterministic typed result.
 ///
@@ -238,14 +231,11 @@ pub enum CommunityPluginHostErrorV1 {
     GuestDeclaredFailure,
     /// The Component trapped with a canonical trap class.
     ///
-    /// The ADR's "same class/coordinate" coordinate is a conformance-side
-    /// concept (#194) and is not carried here.
+    /// It never claims that the trap was reproduced.
     #[error("community Plugin Component trapped: {}", .class.name())]
     ComponentTrap {
         /// The profile-defined canonical trap class.
         class: ComponentTrapClassV1,
-        /// Whether conformance reproduces this class and coordinate.
-        reproduction: TrapReproductionV1,
     },
     /// The worker crashed, was signalled, lost its IPC, or framed it badly.
     #[error("community Plugin worker crashed")]
@@ -340,10 +330,10 @@ impl CommunityPluginHostErrorV1 {
     ///   (a returned draft or output the host cannot commit under the V1
     ///   profile: a non-empty draft `dependency-digests` or a non-empty
     ///   `consumed-dependencies`).
-    /// - `ComponentTrap` is authoritative only when conformance reproduces
-    ///   it, and `AtomicCommitFailed` only with a deterministic typed result.
-    ///   Otherwise both are operational, like worker crashes and watchdog
-    ///   stops.
+    /// - `ComponentTrap` is operational, like worker crashes and watchdog
+    ///   stops: a trap alone never proves that it reproduces.
+    /// - `AtomicCommitFailed` is authoritative only with a deterministic
+    ///   typed result and operational otherwise.
     #[must_use]
     pub const fn class(self) -> HostFailureClassV1 {
         match self {
@@ -364,19 +354,12 @@ impl CommunityPluginHostErrorV1 {
             | Self::HostCallLimitExceeded
             | Self::OutputLimitExceeded
             | Self::DeterministicDeadlineExceeded
-            | Self::ComponentTrap {
-                reproduction: TrapReproductionV1::ReproducedByConformance,
-                ..
-            }
             | Self::AtomicCommitFailed {
                 failure: AtomicCommitFailureV1::DeterministicTypedResult,
             } => HostFailureClassV1::Authoritative,
             Self::WorkerCrashed
             | Self::OperationalWatchdogStop
-            | Self::ComponentTrap {
-                reproduction: TrapReproductionV1::Unverified,
-                ..
-            }
+            | Self::ComponentTrap { .. }
             | Self::AtomicCommitFailed {
                 failure: AtomicCommitFailureV1::Operational,
             } => HostFailureClassV1::Operational,

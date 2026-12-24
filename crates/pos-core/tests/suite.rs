@@ -63,6 +63,7 @@ mod community_sealed_result_public;
 mod community_selection_public;
 mod community_state_revision_public;
 mod community_terminal_public;
+mod community_trap_reproduction_public;
 mod composition_fallback_public;
 mod consent_boundaries;
 mod counterfactual_dependency_record_public;

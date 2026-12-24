@@ -26,8 +26,8 @@
 //! `counterfactual_purge_fence`), three lookup indexes, and thirty-five guard
 //! triggers (fifteen on the storage and purge tables, twenty on the
 //! dependency tables) are created with `IF NOT EXISTS` by every writable
-//! open, so creation is additive and idempotent. This is the one normative
-//! first version of the schema: a file
+//! open, so creation is additive and idempotent. This is the current
+//! normative version of the schema: a file
 //! written by an earlier build, whose delete guards lack the purge-marker
 //! condition, fails the exact validation below with a storage error and must
 //! be recreated. A writable open of such a file still creates the tables,
@@ -95,7 +95,8 @@
 //!   [`CounterfactualGenerationRecordV1`] in the same transaction, in its
 //!   `counterfactual_generations` row: the first Tick's head and the facts
 //!   are copied from the persisted Fork row the basis was rechecked against,
-//!   which equal the receipt's. The
+//!   which equal the receipt's. The declared-observation digest is bound from
+//!   the command, not copied from the Fork row. The
 //!   [`CounterfactualStorePortV1::committed_generation_receipt`] read
 //!   rebuilds the receipt from that row; a generation above `i64::MAX`
 //!   cannot have committed and reads as `None`. On a deleted or unpublished
@@ -376,6 +377,12 @@ const COUNTERFACTUAL_SCHEMA_TABLES: &[SqliteSchemaTable] = &[
                 not_null: true,
                 primary_key: false,
             },
+            SqliteSchemaColumn {
+                name: "declared_observation_digest",
+                kind: "BLOB",
+                not_null: true,
+                primary_key: false,
+            },
         ],
         constraints: &[
             "CHECK (generation >= 1)",
@@ -388,6 +395,7 @@ const COUNTERFACTUAL_SCHEMA_TABLES: &[SqliteSchemaTable] = &[
             "CHECK (trust_epoch >= 0)",
             "CHECK (revocation_epoch >= 0)",
             "CHECK (erasure_epoch >= 0)",
+            "CHECK (length(declared_observation_digest) = 32)",
         ],
     },
     SqliteSchemaTable {
@@ -738,8 +746,20 @@ type StoredArtifactRowV1 = (i64, Option<i64>, Option<i64>, Option<Vec<u8>>);
 
 /// Raw receipt columns of one `counterfactual_generations` row: frontier
 /// digest, invalidation digest, first Tick, first Tick head, plan digest,
-/// dependency-graph digest, and the trust, revocation, and erasure epochs.
-type GenerationRecordRowV1 = (Vec<u8>, Vec<u8>, i64, i64, Vec<u8>, Vec<u8>, i64, i64, i64);
+/// dependency-graph digest, the trust, revocation, and erasure epochs, and the
+/// declared-observation digest.
+type GenerationRecordRowV1 = (
+    Vec<u8>,
+    Vec<u8>,
+    i64,
+    i64,
+    Vec<u8>,
+    Vec<u8>,
+    i64,
+    i64,
+    i64,
+    Vec<u8>,
+);
 
 fn decode_fork_state(row: ForkStateRowV1) -> Result<ForkStateV1, StoreError> {
     let (generation, plan_digest, dependency_graph_digest, trust, revocation, erasure) = row;
@@ -801,11 +821,11 @@ fn decode_generation_record(
     row: GenerationRecordRowV1,
 ) -> Result<CounterfactualGenerationRecordV1, StoreError> {
     match (
-        [row.0, row.1, row.4, row.5].map(stored_hash),
+        [row.0, row.1, row.4, row.5, row.9].map(stored_hash),
         [row.2, row.3, row.6, row.7, row.8].map(stored_u64),
     ) {
         (
-            [Ok(frontier), Ok(invalidation), Ok(plan), Ok(graph)],
+            [Ok(frontier), Ok(invalidation), Ok(plan), Ok(graph), Ok(observation)],
             [Ok(tick), Ok(head), Ok(trust), Ok(revocation), Ok(erasure)],
         ) => Ok(CounterfactualGenerationRecordV1 {
             generation: at,
@@ -820,6 +840,7 @@ fn decode_generation_record(
                 revocation_epoch: revocation,
                 erasure_epoch: erasure,
             },
+            declared_observation_digest: observation,
         }),
         _ => Err(StoreError::CorruptState),
     }
@@ -931,7 +952,8 @@ fn read_generation_record(
     conn.query_row(
         "SELECT frontier_digest, invalidation_digest, first_tick, first_tick_head,
                 plan_digest, dependency_graph_digest,
-                trust_epoch, revocation_epoch, erasure_epoch
+                trust_epoch, revocation_epoch, erasure_epoch,
+                declared_observation_digest
          FROM counterfactual_generations WHERE fork_id = ?1 AND generation = ?2",
         params![at.fork.to_string(), generation],
         |row| <GenerationRecordRowV1>::try_from(row),
@@ -1029,10 +1051,11 @@ fn insert_generation(
          (fork_id, generation, frontier_digest, frontier_bytes,
           invalidation_digest, invalidation_bytes, first_tick, first_tick_head,
           plan_digest, dependency_graph_digest,
-          trust_epoch, revocation_epoch, erasure_epoch)
+          trust_epoch, revocation_epoch, erasure_epoch,
+          declared_observation_digest)
          SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                 plan_digest, dependency_graph_digest,
-                trust_epoch, revocation_epoch, erasure_epoch
+                trust_epoch, revocation_epoch, erasure_epoch, ?9
          FROM counterfactual_forks WHERE fork_id = ?1",
         params![
             fork,
@@ -1043,6 +1066,7 @@ fn insert_generation(
             command.invalidation().as_bytes(),
             first_tick,
             seq_as_i64(first_tick_head),
+            command.declared_observation_digest().as_bytes().as_slice(),
         ],
     )
     .and_then(|_| {
@@ -1628,6 +1652,7 @@ mod tests {
                 evictions: Vec::new(),
                 first_tick: 1,
                 first_tick_drafts: drafts(),
+                declared_observation_digest: Hash::from_bytes([9; 32]),
             },
         ))
     }

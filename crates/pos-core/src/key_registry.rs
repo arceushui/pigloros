@@ -51,10 +51,12 @@ pub enum KeyRoleV1 {
     CommunityArtifactEncryption = 7,
     /// Signs publication-history checkpoints (DSSE envelopes only).
     ConformanceHistorySigning = 8,
+    /// Signs trap-reproduction attestations (DSSE envelopes only).
+    ConformanceTrapReproductionSigning = 9,
 }
 
 impl KeyRoleV1 {
-    const ROLES_BY_CODE: [Self; 9] = [
+    const ROLES_BY_CODE: [Self; 10] = [
         Self::SubjectDataEncryption,
         Self::SubjectAttributionSigning,
         Self::TimelineIntegritySigning,
@@ -64,6 +66,7 @@ impl KeyRoleV1 {
         Self::ConformanceReportSigning,
         Self::CommunityArtifactEncryption,
         Self::ConformanceHistorySigning,
+        Self::ConformanceTrapReproductionSigning,
     ];
 
     /// Return the stable wire code for this role.
@@ -78,7 +81,7 @@ impl KeyRoleV1 {
     ///
     /// Returns [`KeyRegistryErrorV1::InvalidRoleCode`] for an unknown code.
     pub const fn from_code(code: u8) -> Result<Self, KeyRegistryErrorV1> {
-        if code <= Self::ConformanceHistorySigning as u8 {
+        if code <= Self::ConformanceTrapReproductionSigning as u8 {
             Ok(Self::ROLES_BY_CODE[code as usize])
         } else {
             Err(KeyRegistryErrorV1::InvalidRoleCode)
@@ -99,7 +102,10 @@ impl KeyRoleV1 {
             | Self::PluginReleaseSigning => Ok(()),
             Self::ConformanceEvaluatorSigning
             | Self::ConformanceReportSigning
-            | Self::ConformanceHistorySigning => Err(KeyRegistryErrorV1::SigningPurposeMismatch),
+            | Self::ConformanceHistorySigning
+            | Self::ConformanceTrapReproductionSigning => {
+                Err(KeyRegistryErrorV1::SigningPurposeMismatch)
+            }
             Self::SubjectDataEncryption
             | Self::ExportRecipientEncryption
             | Self::CommunityArtifactEncryption => Err(KeyRegistryErrorV1::SigningRoleRequired),
@@ -118,6 +124,7 @@ impl KeyRoleV1 {
                 | Self::ConformanceEvaluatorSigning
                 | Self::ConformanceReportSigning
                 | Self::ConformanceHistorySigning
+                | Self::ConformanceTrapReproductionSigning
         )
     }
 
@@ -131,6 +138,7 @@ impl KeyRoleV1 {
             Self::ConformanceEvaluatorSigning
                 | Self::ConformanceReportSigning
                 | Self::ConformanceHistorySigning
+                | Self::ConformanceTrapReproductionSigning
         )
     }
 
@@ -281,7 +289,8 @@ impl KeyIdentityV1 {
             | KeyRoleV1::PluginReleaseSigning
             | KeyRoleV1::ConformanceEvaluatorSigning
             | KeyRoleV1::ConformanceReportSigning
-            | KeyRoleV1::ConformanceHistorySigning => {
+            | KeyRoleV1::ConformanceHistorySigning
+            | KeyRoleV1::ConformanceTrapReproductionSigning => {
                 Err(KeyRegistryErrorV1::HistoricalDecryptionRoleRequired)
             }
         }
@@ -1732,11 +1741,12 @@ mod tests {
             KeyRoleV1::ConformanceReportSigning,
             KeyRoleV1::CommunityArtifactEncryption,
             KeyRoleV1::ConformanceHistorySigning,
+            KeyRoleV1::ConformanceTrapReproductionSigning,
         ] {
             assert_eq!(KeyRoleV1::from_code(role.code()), Ok(role));
         }
         assert_eq!(
-            KeyRoleV1::from_code(9),
+            KeyRoleV1::from_code(10),
             Err(KeyRegistryErrorV1::InvalidRoleCode)
         );
     }
