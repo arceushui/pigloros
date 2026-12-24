@@ -758,7 +758,7 @@ fn public_transcript(
         };
         let exchanged = client.exchange(run, events);
         runtime
-            .block_on(gateway.shutdown())
+            .block_on(gateway.shutdown_for_harness())
             .ok()
             .and(exchanged)
             .map(|()| client.transcript)

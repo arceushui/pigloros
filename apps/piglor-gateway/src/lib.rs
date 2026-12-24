@@ -3189,6 +3189,20 @@ impl Gateway {
         self.store.shutdown().await.map_err(Into::into)
     }
 
+    /// [`Self::shutdown`] for an in-process test harness: it waits for the
+    /// store worker to exit however slow the disk is. The caller bounds the
+    /// whole run.
+    ///
+    /// # Errors
+    /// Returns a typed executor lifecycle error when the worker cannot drain
+    /// or join.
+    #[doc(hidden)]
+    pub async fn shutdown_for_harness(&self) -> Result<(), GatewayError> {
+        self.wait_for_admitted_operations().await;
+        self.flush_denial_markers_before_shutdown().await;
+        self.store.shutdown_by(None).await.map_err(Into::into)
+    }
+
     /// Run one bounded deduplication-maintenance pass.
     ///
     /// The server lifecycle supervisor owns scheduling and readiness; this

@@ -418,6 +418,21 @@ async fn host_owned_gateway_covers_store_boundary(
 }
 
 #[tokio::test]
+async fn harness_shutdown_closes_the_store() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+{
+    let host = ErasureExecutionHostV1::open_verified_empty(
+        StoreConfig::Memory,
+        pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
+    )?;
+    let gateway = Gateway::unprotected_for_harness(host)?;
+
+    gateway.shutdown_for_harness().await?;
+    assert!(gateway.shutdown_for_harness().await.is_err());
+    drop(gateway);
+    Ok(())
+}
+
+#[tokio::test]
 async fn recovered_access_frozen_gateway_health_is_payload_free(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let directory = tempfile::tempdir()?;

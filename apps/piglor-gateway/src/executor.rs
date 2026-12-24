@@ -1555,6 +1555,14 @@ impl StoreExecutor {
 
     pub(crate) async fn shutdown(&self) -> Result<(), StoreExecutorError> {
         let deadline = Instant::now() + self.control.shutdown_deadline;
+        self.shutdown_by(Some(deadline)).await
+    }
+
+    /// Drain and join the worker, waiting until `deadline` when there is one.
+    pub(crate) async fn shutdown_by(
+        &self,
+        deadline: Option<Instant>,
+    ) -> Result<(), StoreExecutorError> {
         let notify_worker = {
             let mut state = match self.control.state.lock() {
                 Ok(state) => state,
@@ -1661,13 +1669,17 @@ impl StoreExecutor {
         *self.control.join_completion.borrow()
     }
 
-    async fn wait_for_join(&self, deadline: Instant) -> Result<JoinOutcome, ()> {
+    async fn wait_for_join(&self, deadline: Option<Instant>) -> Result<JoinOutcome, ()> {
         let mut completion = self.control.join_completion.subscribe();
         loop {
             let outcome = *completion.borrow();
             if let Some(outcome) = outcome {
                 return Ok(outcome);
             }
+            let Some(deadline) = deadline else {
+                let _changed = completion.changed().await;
+                continue;
+            };
             if tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline),
                 completion.changed(),
@@ -5508,6 +5520,47 @@ mod tests {
         release_sender.send(()).test_ok()?;
         assert!(count.await.test_ok()?.is_ok());
         executor.shutdown().await.test_ok()?;
+        assert!(!executor.is_ready());
+
+        drop(executor);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_without_a_deadline_waits_for_the_worker(
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let (entered_sender, entered_receiver) = std::sync::mpsc::channel();
+        let (release_sender, release_receiver) = std::sync::mpsc::channel();
+        let store = BlockingRootCountStore {
+            inner: MemoryStore::new(),
+            entered: entered_sender,
+            release: release_receiver,
+        };
+        let executor = super::StoreExecutor::spawn_with_deadlines_for_test(
+            super::ExecutorStore::Generic(Box::new(store)),
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_millis(20),
+        );
+        let count = {
+            let executor = executor.clone();
+            tokio::spawn(async move { executor.root_count(1).await })
+        };
+        tokio::task::spawn_blocking(move || {
+            assert!(entered(&entered_receiver));
+        })
+        .await
+        .test_ok()?;
+
+        let shutdown = {
+            let executor = executor.clone();
+            tokio::spawn(async move { executor.shutdown_by(None).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert!(!shutdown.is_finished());
+        release_sender.send(()).test_ok()?;
+        assert!(count.await.test_ok()?.is_ok());
+        shutdown.await.test_ok()?.test_ok()?;
         assert!(!executor.is_ready());
 
         drop(executor);
