@@ -37,6 +37,8 @@ use super::{
 
 /// The reserved Event type of a request content record.
 pub const CONTENT_EVENT_TYPE: &str = "gateway.counterfactual.request-content.v1";
+/// The reserved Event type of a re-issue dispatch record, the longest on an actor root.
+pub const REISSUE_DISPATCH_EVENT_TYPE: &str = "gateway.counterfactual.reissue-dispatch.v1";
 /// The name an actor's results root is created with.
 pub const ACTOR_ROOT_NAME: &str = "counterfactual-results";
 
@@ -49,7 +51,7 @@ pub enum CommitErrorV1 {
     Deleted,
     /// The preview, room or parent cut is not one the requester may use.
     NotFound,
-    /// The Interventions, the room or the horizon give no admissible plan.
+    /// A request field is out of bounds, or the request and room give no admissible plan.
     Rejected,
     /// A quota or ceiling refused the request.
     Quota(QuotaRefusalV1),
@@ -208,7 +210,12 @@ fn read_root(
     host: &mut ErasureExecutionHostV1,
     root: TimelineId,
 ) -> Result<Vec<Event>, CommitErrorV1> {
-    let bounds = EventReadBounds::new(MAX_CONTENT_BYTES, CONTENT_EVENT_TYPE.len(), 0, usize::MAX);
+    let bounds = EventReadBounds::new(
+        MAX_CONTENT_BYTES,
+        REISSUE_DISPATCH_EVENT_TYPE.len(),
+        0,
+        usize::MAX,
+    );
     host.read_fenced(|reads| reads.read_bounded(root, SeqRange::all(), bounds))
         .map_err(CommitErrorV1::from)
 }
@@ -296,7 +303,7 @@ fn stored_content(
         .and_then(|event| bound_content(claim.kind, entity, &event))
 }
 
-/// The actor root as the commit finds it.
+/// The actor root as the commit finds it, loaded whole by every fresh commit.
 struct ActorRoot {
     id: TimelineId,
     recorded: bool,
@@ -403,10 +410,9 @@ fn content_event(
     host: &mut ErasureExecutionHostV1,
     root: &ActorRoot,
     entity: EntityId,
-    content: &StoredContentV1,
+    payload: Vec<u8>,
     max_events: u64,
 ) -> Result<Ulid, CommitErrorV1> {
-    let payload = content.to_payload().map_err(CommitErrorV1::Record)?;
     let reusable = root.events.iter().rev().find(|event| {
         event.event_type.as_str() == CONTENT_EVENT_TYPE
             && event.entity == entity
@@ -456,22 +462,29 @@ fn append_claim(
     claim: &ClaimRecordV1,
     max_events: u64,
 ) -> Result<Ulid, CommitErrorV1> {
-    let payload = claim.to_payload().map_err(CommitErrorV1::Record)?;
-    append(
-        host,
-        counterfactual_requests_timeline(),
-        (entity, REQUEST_EVENT_TYPE, payload),
-        max_events,
-    )
+    claim
+        .to_payload()
+        .map_err(CommitErrorV1::Record)
+        .and_then(|payload| {
+            append(
+                host,
+                counterfactual_requests_timeline(),
+                (entity, REQUEST_EVENT_TYPE, payload),
+                max_events,
+            )
+        })
 }
 
-/// A request that passed admission and derivation, with nothing written yet.
+/// A request that passed admission, derivation and encoding, with nothing written yet.
 struct DerivedRequest {
-    admitted: AdmittedInputsV1,
     content: StoredContentV1,
+    content_payload: Vec<u8>,
+    /// Complete but for the content Event identifier.
+    claim: ClaimRecordV1,
     entity: EntityId,
 }
 
+/// Derive the content and claim records and prove both encode.
 fn derive_request(
     host: &mut ErasureExecutionHostV1,
     inputs: &mut impl CommitInputsV1,
@@ -480,11 +493,21 @@ fn derive_request(
 ) -> Result<DerivedRequest, CommitErrorV1> {
     let admitted = inputs.admit(host, &command.request)?;
     let content = build_content(&command.request, &command.requester, &admitted, entity)?;
-    Ok(DerivedRequest {
-        admitted,
-        content,
-        entity,
-    })
+    let unwritten = EventRefV1 {
+        timeline_id: actor_results_root(command.requester.actor).inner(),
+        event_id: Ulid::nil(),
+    };
+    let claim = claim_record(command, admitted, unwritten);
+    content
+        .to_payload()
+        .and_then(|content_payload| claim.to_payload().map(|_| content_payload))
+        .map_err(CommitErrorV1::Record)
+        .map(|content_payload| DerivedRequest {
+            content,
+            content_payload,
+            claim,
+            entity,
+        })
 }
 
 /// Check the quotas, then open the Timelines the appends go to.
@@ -507,20 +530,21 @@ fn record(
     host: &mut ErasureExecutionHostV1,
     root: &ActorRoot,
     limits: &CommitLimitsV1,
-    command: &CommitCommandV1,
     derived: DerivedRequest,
 ) -> Result<CommittedClaimV1, CommitErrorV1> {
     let DerivedRequest {
-        admitted,
         content,
+        content_payload,
+        mut claim,
         entity,
     } = derived;
-    let event_id = content_event(host, root, entity, &content, limits.actor_root_events)?;
-    let content_ref = EventRefV1 {
-        timeline_id: root.id.inner(),
-        event_id,
-    };
-    let claim = claim_record(command, admitted, content_ref);
+    claim.request_content_ref.event_id = content_event(
+        host,
+        root,
+        entity,
+        content_payload,
+        limits.actor_root_events,
+    )?;
     append_claim(host, entity, &claim, limits.requests_events).map(|claim_event_id| {
         CommittedClaimV1 {
             claim_event_id,
@@ -541,7 +565,7 @@ fn commit_fresh(
 ) -> Result<CommittedClaimV1, CommitErrorV1> {
     let derived = derive_request(host, inputs, command, entity)?;
     let root = reserve(host, state, limits, command)?;
-    let committed = record(host, &root, limits, command, derived)?;
+    let committed = record(host, &root, limits, derived)?;
     state.quota.admit_claim(
         committed.claim_event_id,
         committed.claim.principal_id,

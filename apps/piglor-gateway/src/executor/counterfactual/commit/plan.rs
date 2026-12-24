@@ -253,7 +253,6 @@ impl MemberPlanner<'_> {
         if requested.len() != schemas.len() {
             return Err(CommitErrorV1::Internal);
         }
-        check_rationales(requested)?;
         let resolved: Vec<_> = requested
             .iter()
             .zip(schemas)
@@ -374,19 +373,6 @@ fn refusal(error: DerivationErrorV1, past_horizon: bool) -> CommitErrorV1 {
     }
 }
 
-/// The request codec lets C1 control characters through, which INT1 refuses.
-fn check_rationales(requested: &[InterventionRequestV1]) -> Result<(), CommitErrorV1> {
-    let control = requested
-        .iter()
-        .filter_map(|item| item.rationale.as_deref())
-        .any(|rationale| rationale.chars().any(char::is_control));
-    if control {
-        Err(CommitErrorV1::Rejected)
-    } else {
-        Ok(())
-    }
-}
-
 fn resolved_intervention(
     item: &InterventionRequestV1,
     target_schema_id: u32,
@@ -402,6 +388,15 @@ fn resolved_intervention(
     }
 }
 
+/// A field outside its bound is the request's fault; an oversized request stays a record error.
+fn digest_refusal(error: RecordErrorV1) -> CommitErrorV1 {
+    if error == RecordErrorV1::OutOfBounds {
+        CommitErrorV1::Rejected
+    } else {
+        CommitErrorV1::Record(error)
+    }
+}
+
 /// Build the content record of a fresh request from its member plans.
 ///
 /// # Errors
@@ -413,7 +408,7 @@ pub fn build_content(
     inputs: &AdmittedInputsV1,
     entity: EntityId,
 ) -> Result<StoredContentV1, CommitErrorV1> {
-    let request_digest = request.request_digest().map_err(CommitErrorV1::Record)?;
+    let request_digest = request.request_digest().map_err(digest_refusal)?;
     let planner = MemberPlanner {
         requester,
         pinned: pinned_authority(

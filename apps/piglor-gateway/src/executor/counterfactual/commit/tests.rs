@@ -604,6 +604,19 @@ fn a_c1_control_character_in_a_rationale_is_rejected() {
 }
 
 #[test]
+fn a_fresh_request_outside_its_bounds_is_rejected_and_opens_nothing() {
+    let mut request = fork_request("first");
+    request.horizon_ticks = 0;
+    let command = command_of("key", CommitRequestV1::Fork(request));
+    let mut fixture = Fixture::new();
+    assert_eq!(
+        fixture.refused(&limits(), &command),
+        CommitErrorV1::Rejected
+    );
+    assert!(!fixture.opened());
+}
+
+#[test]
 fn the_horizon_tick_itself_does_not_excuse_a_bad_binding() {
     let answer = Fixture::new().run(
         &mut admitted_with(|b| b.room_id = String::new()),
@@ -1095,10 +1108,11 @@ fn a_bad_member_of_an_ensemble_is_rejected() {
 fn a_claim_the_record_cannot_hold_is_refused() {
     let mut answer = admitted();
     answer.room.revision = 0;
-    let result = Fixture::new().run(&mut inputs_with(Ok(answer)), &limits(), &command("key"));
-    assert_eq!(
-        result,
-        Err(CommitErrorV1::Record(RecordErrorV1::OutOfBounds))
+    assert_nothing_opened(
+        Fixture::new(),
+        &mut inputs_with(Ok(answer)),
+        &limits(),
+        CommitErrorV1::Record(RecordErrorV1::OutOfBounds),
     );
 }
 
@@ -1133,6 +1147,32 @@ fn a_content_record_too_large_for_its_event_is_refused() {
     answer.schema_ids = vec![vec![7; 1_024]; 2];
     let request = CommitRequestV1::Ensemble(request_that_fills_the_content_event());
     let command = command_of("key", request);
-    let result = Fixture::new().run(&mut inputs_with(Ok(answer)), &limits(), &command);
+    let mut fixture = Fixture::new();
+    let result = fixture.run(&mut inputs_with(Ok(answer)), &limits(), &command);
     assert_eq!(result, Err(CommitErrorV1::Record(RecordErrorV1::TooLarge)));
+    assert!(!fixture.opened());
+    assert_eq!(fixture.contents(), Vec::new());
+}
+
+#[test]
+fn an_actor_root_holding_every_reserved_type_still_commits() {
+    let mut fixture = Fixture::new();
+    fixture.commit(&command("first"));
+    let root = actor_results_root(Ulid::from(ACTOR));
+    let entity = expected_entity(0x01, "elsewhere");
+    for event_type in [
+        "gateway.counterfactual.request-content.v1",
+        "gateway.counterfactual.result.v1",
+        "gateway.counterfactual.ensemble-result.v1",
+        "gateway.counterfactual.reissue-dispatch.v1",
+    ] {
+        must(append(
+            &mut fixture.host,
+            root,
+            (entity, event_type, vec![0]),
+            10_000,
+        ));
+    }
+    fixture.commit(&command("second"));
+    assert_eq!(fixture.counts(), (2, 6));
 }
