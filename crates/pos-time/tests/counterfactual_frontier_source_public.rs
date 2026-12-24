@@ -48,6 +48,7 @@ use pos_runtime::counterfactual::coordinator::{
 use pos_runtime::counterfactual::declared_generation::{
     declare_generation, CounterfactualDeclaredGenerationV1,
 };
+use pos_runtime::counterfactual::declared_observation::DeclaredObservationV1;
 use pos_runtime::counterfactual::suffix::CounterfactualSuffixRequestV1;
 use pos_store::memory::MemoryStore;
 use pos_store::sqlite::SqliteStore;
@@ -1328,6 +1329,13 @@ impl CounterfactualDeclaringTickStagerV1 for DeclaringStager {
             edges,
             steps: Vec::new(),
         })
+    }
+
+    fn declared_observation(&self) -> DeclaredObservationV1 {
+        DeclaredObservationV1 {
+            intervention_targets: Vec::new(),
+            driver_observations: Vec::new(),
+        }
     }
 }
 

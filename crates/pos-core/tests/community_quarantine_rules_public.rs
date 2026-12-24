@@ -10,8 +10,7 @@ use pos_core::community_lifecycle::{
     CommunityLifecycleErrorV1 as Error, CommunityPassKeyV1 as Pass,
     CommunityPluginHostErrorV1 as Host, CommunityQuarantineDeltaRowV1 as Row,
     CommunityQuarantineReasonV1 as Reason, ComponentTrapClassV1 as Trap,
-    RevocationBasisV1 as Revocation, TrapReproductionV1 as Reproduction,
-    TrustDenialBasisV1 as Denial,
+    RevocationBasisV1 as Revocation, TrustDenialBasisV1 as Denial,
 };
 use pos_core::{Hash, TimelineId};
 
@@ -94,7 +93,6 @@ fn host_cases() -> Vec<(Host, Option<Reason>)> {
         (
             Host::ComponentTrap {
                 class: Trap::Unreachable,
-                reproduction: Reproduction::Unverified,
             },
             Some(Reason::Trapped),
         ),
@@ -147,7 +145,6 @@ fn decision_provenance_reproduces_each_form_independently() -> TestResult {
     };
     let trap = Host::ComponentTrap {
         class: Trap::StackExhausted,
-        reproduction: Reproduction::ReproducedByConformance,
     };
     let forms = [
         (
@@ -162,7 +159,7 @@ fn decision_provenance_reproduces_each_form_independently() -> TestResult {
                 bytes(&pass_bytes()?),
                 bytes(&[4; 32]),
                 bytes(&[6; 32]),
-                Value::Array(vec![uint(11), uint(5), uint(0)]),
+                Value::Array(vec![uint(11), uint(5)]),
                 bytes(&[9; 32]),
             ]),
         ),

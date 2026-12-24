@@ -12,7 +12,6 @@ use pos_plugin_supervisor::{
 use pos_runtime::community_plugin_host::{
     plugin_output_digest_v1, CommunityPluginHostErrorV1, ComponentTrapClassV1, EventDraftV1,
     GuestPluginErrorV1, InvocationReportV1, PluginDescriptorV1, PluginErrorCodeV1, PluginOutputV1,
-    TrapReproductionV1,
 };
 use rustix::process::{getpid, getppid, getrlimit, Pid, Resource};
 use rustix::stdio::dup2_stdout;
@@ -45,7 +44,6 @@ fn serve(request: &WorkerRequestV1) -> ExitCode {
         b"guest-error" => reply(&Ok(guest_error())),
         b"trap" => reply(&Err(CommunityPluginHostErrorV1::ComponentTrap {
             class: ComponentTrapClassV1::StackExhausted,
-            reproduction: TrapReproductionV1::Unverified,
         })),
         b"exit" => ExitCode::from(3),
         b"abort" => std::process::abort(),
