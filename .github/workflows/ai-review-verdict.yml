@@ -31,6 +31,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           LABEL_NAME: ${{ github.event.label.name }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          EVENT_TIME: ${{ github.event.pull_request.updated_at }}
         run: |
           set -euo pipefail
 
@@ -45,72 +46,91 @@ jobs:
             fi
           }
 
+          # Dismiss this bot's APPROVED or CHANGES_REQUESTED reviews, keeping review id $1 if given.
+          dismiss_bot_reviews() {
+            gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/reviews" --paginate \
+              --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.state == \"APPROVED\" or .state == \"CHANGES_REQUESTED\") and .id != ${1:-0}) | .id" |
+              while read -r review_id; do
+                gh api -X PUT "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/reviews/${review_id}/dismissals" \
+                  -f message="Superseded by a newer AI review round."
+              done
+          }
+
           # Fail on a time GitHub did not report rather than guess an order.
           require_time() {
             [[ $1 =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] ||
               { echo "Unreadable GitHub time: '$1'" >&2; return 1; }
           }
 
-          # Dismiss this bot's APPROVED or CHANGES_REQUESTED reviews, keeping review id $1
-          # (0 for none) and, when $2 is given, any review not submitted before it.
-          dismiss_bot_reviews() {
-            gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/reviews" --paginate \
-              --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.state == \"APPROVED\" or .state == \"CHANGES_REQUESTED\") and .id != $1) | \"\(.id) \(.submitted_at)\"" |
-              while read -r review_id submitted_at; do
-                if [ -n "${2:-}" ]; then
-                  require_time "${submitted_at}"
-                  [[ ${submitted_at} < $2 ]] || continue
-                fi
-                gh api -X PUT "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/reviews/${review_id}/dismissals" \
-                  -f message="Superseded by a newer AI review round."
-              done
-          }
-
-          # This job may start late, run again, or replace a cancelled pending run, so it
-          # acts on the newest of these three labels, not on the one that triggered it.
-          # Event ids follow creation order, which also orders same-second events.
+          # Jobs start late, run again or are cancelled while pending, so decide from the
+          # history of the three labels, by time and then id as a tie-breaker.
           events=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/events" --paginate \
             --jq '.[] | select(.event == "labeled" or .event == "unlabeled")
               | select(.label.name == ("ready for review", "ai-approved", "ai-changes-requested"))
               | [.id, .event, .created_at // "null", .actor.login // "ghost", .label.name] | @tsv' |
-            sort -n)
-          if ! grep -q $'\tlabeled\t.*\t'"${LABEL_NAME}"'$' <<<"${events}"; then
-            echo "GitHub lists no '${LABEL_NAME}' labeled event yet; re-run this job." >&2
+            sort -t $'\t' -k3,3 -k1,1n)
+
+          # The event that started this job is at most a minute from the PR's update time
+          # in its payload. A list without it is stale, and nothing is decided from it.
+          require_time "${EVENT_TIME}"
+          event_epoch=$(date -u -d "${EVENT_TIME}" +%s)
+          listed=false
+          latest_name=
+          latest_age=0
+          retracted=false
+          while IFS=$'\t' read -r _ action at actor name; do
+            require_time "${at}"
+            age=$((event_epoch - $(date -u -d "${at}" +%s)))
+            if [ "${action}" = labeled ]; then
+              latest_name=${name}
+              latest_age=${age}
+              retracted=false
+              if [ "${name}" = "${LABEL_NAME}" ] && ((age >= -60 && age <= 60)); then
+                listed=true
+              fi
+            elif [ "${name}" = "${latest_name}" ] && [ "${actor}" != "github-actions[bot]" ]; then
+              retracted=true
+            fi
+          done <<<"${events}"
+          if [ "${listed}" != true ]; then
+            echo "GitHub does not list this job's '${LABEL_NAME}' event; re-run this job." >&2
             exit 1
           fi
-          latest=$(awk -F'\t' '$2 == "labeled" { last = $1 " " $5 } END { print last }' <<<"${events}")
-          latest_id=${latest%% *}
-          latest_label=${latest#* }
-          round_at=$(awk -F'\t' '$2 == "labeled" && $5 == "ready for review" { at = $3 }
-            END { print at }' <<<"${events}")
-          if [ -n "${round_at}" ]; then
-            require_time "${round_at}"
-          fi
 
-          # A new review round is open: every verdict label is older than it, so clear them
-          # and the reviews submitted before it.
-          if [ "${latest_label}" = "ready for review" ]; then
-            remove_label ai-approved
-            remove_label ai-changes-requested
-            dismiss_bot_reviews 0 "${round_at}"
-            exit 0
-          fi
-
-          # Post nothing for a verdict someone else took back, or once the head has moved.
-          retracted=$(awk -F'\t' -v id="${latest_id}" -v label="${latest_label}" \
-            '$1 > id && $2 == "unlabeled" && $5 == label && $4 != "github-actions[bot]"' <<<"${events}")
-          current_head=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.head.sha')
-          if [ -n "${retracted}" ] || [ "${current_head}" != "${HEAD_SHA}" ]; then
-            echo "::notice::No review posted: ${latest_label} was removed, or the head moved from ${HEAD_SHA:0:12}."
-            # The round is over either way; free the label so the next one can start.
-            remove_label "ready%20for%20review"
-            if [ -n "${round_at}" ]; then
-              dismiss_bot_reviews 0 "${round_at}"
+          # A new review round starts: clear the previous verdict labels so the next
+          # verdict label always fires a fresh labeled event. A verdict newer than the
+          # round is left to its own job.
+          if [ "${LABEL_NAME}" = "ready for review" ]; then
+            if [ "${latest_name}" = "ready for review" ]; then
+              remove_label ai-approved
+              remove_label ai-changes-requested
+              dismiss_bot_reviews
             fi
             exit 0
           fi
 
-          if [ "${latest_label}" = "ai-approved" ]; then
+          if [ "${latest_name}" != "${LABEL_NAME}" ] || ((latest_age < -60)); then
+            echo "::notice::No review posted: a newer label event replaced this verdict."
+            exit 0
+          fi
+
+          # No approval may stand, or stay labelled, on a head that was not reviewed.
+          current_head=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.head.sha')
+          if [ "${current_head}" != "${HEAD_SHA}" ]; then
+            echo "::notice::No review posted: the head moved from ${HEAD_SHA:0:12}."
+            remove_label "${LABEL_NAME}"
+            remove_label "ready%20for%20review"
+            dismiss_bot_reviews
+            exit 0
+          fi
+
+          if [ "${retracted}" = true ]; then
+            echo "::notice::No review posted: the ${LABEL_NAME} label was removed."
+            remove_label "ready%20for%20review"
+            exit 0
+          fi
+
+          if [ "${LABEL_NAME}" = "ai-approved" ]; then
             review_event=APPROVE
             review_body="Approved via ai-approved label (commit ${HEAD_SHA:0:12})."
             opposite_label=ai-changes-requested

@@ -4222,6 +4222,7 @@ while args:
         url = arg
 parts = url.split("/")[3:]
 response = None
+paginate = "--paginate" in sys.argv
 if method == "GET" and parts == ["issues", "7", "events"]:
     response = state["events"]
 elif method == "GET" and parts == ["pulls", "7", "reviews"]:
@@ -4251,7 +4252,13 @@ else:
     sys.exit(f"unexpected gh api {method} {url}")
 path.write_text(json.dumps(state))
 if jq_filter:
-    subprocess.run(["jq", "-r", jq_filter], input=json.dumps(response), text=True, check=True)
+    # Like gh, filter each page separately and stop after one without --paginate.
+    pages = [response]
+    if isinstance(response, list):
+        half = (len(response) + 1) // 2
+        pages = [response[:half], response[half:]] if paginate else [response[:half]]
+    for page in pages:
+        subprocess.run(["jq", "-r", jq_filter], input=json.dumps(page), text=True, check=True)
 """
 
 
@@ -4287,7 +4294,16 @@ class VerdictPullRequest:
             "submitted_at": None if at is None else f"2026-01-01T{at}Z",
         })
 
-    def run(self, trigger: str, *, head: str | None = None) -> subprocess.CompletedProcess[str]:
+    def run(
+        self, trigger: str, *, head: str | None = None, at: str | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        """Run the job for `trigger`'s newest event, or for the one at `at`."""
+        listed = [
+            event["created_at"] for event in self.state["events"]
+            if event["event"] == "labeled" and event["label"]["name"] == trigger
+            and event["created_at"]
+        ]
+        event_time = f"2026-01-01T{at}Z" if at else max(listed, default="2026-01-01T00:00:00Z")
         self.state_path.write_text(json.dumps(self.state), encoding="utf-8")
         result = subprocess.run(
             ["bash", "-c", self.script],
@@ -4295,6 +4311,7 @@ class VerdictPullRequest:
                 "PATH": f"{self.root}{os.pathsep}{os.environ['PATH']}",
                 "GITHUB_REPOSITORY": "owner/repo", "PR_NUMBER": "7",
                 "LABEL_NAME": trigger, "HEAD_SHA": head or self.state["head"],
+                "EVENT_TIME": event_time,
             },
             text=True, capture_output=True, check=False,
         )
@@ -4318,13 +4335,15 @@ class AiReviewVerdictTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.pr = VerdictPullRequest(directory.name)
 
-    def run_job(self, trigger: str, *, head: str | None = None) -> None:
-        result = self.pr.run(trigger, head=head)
+    def run_job(self, trigger: str, **event: str) -> None:
+        result = self.pr.run(trigger, **event)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def earlier_round(self, verdict: str, review_state: str) -> None:
+        self.pr.label(self.READY, "00:50:00")
         self.pr.label(verdict, "01:00:00")
         self.pr.review(review_state, "01:00:05")
+        self.pr.label(self.READY, "01:00:10", removed_by="github-actions[bot]")
 
     def test_new_round_clears_an_older_verdict(self) -> None:
         for verdict, state in ((self.APPROVED, "APPROVED"), (self.CHANGES, "CHANGES_REQUESTED")):
@@ -4341,12 +4360,28 @@ class AiReviewVerdictTests(unittest.TestCase):
         self.run_job(self.READY)
         self.assertEqual(self.pr.labels(), {self.READY})
 
+    def test_new_round_dismisses_a_review_posted_just_after_it_started(self) -> None:
+        self.earlier_round(self.APPROVED, "APPROVED")
+        self.pr.label(self.READY, "02:00:00")
+        self.pr.review("APPROVED", "02:00:01")
+        self.run_job(self.READY)
+        self.assertEqual(self.pr.standing(), [])
+
+    def test_events_and_reviews_on_a_second_page_are_read(self) -> None:
+        self.pr.review("APPROVED", "00:10:00")
+        self.pr.review("CHANGES_REQUESTED", "00:20:00")
+        self.pr.label(self.APPROVED, "00:30:00")
+        self.pr.label(self.READY, "02:00:00")
+        self.run_job(self.READY)
+        self.assertEqual(self.pr.labels(), {self.READY})
+        self.assertEqual(self.pr.standing(), [])
+
     def test_round_and_verdict_jobs_agree_in_either_order(self) -> None:
         verdicts = (
             (self.APPROVED, "APPROVED"), (self.CHANGES, "CHANGES_REQUESTED"),
         )
         for verdict, state in verdicts:
-            for order in ((self.READY, verdict), (verdict, self.READY), (verdict,)):
+            for order in ((self.READY, verdict), (verdict, self.READY)):
                 with self.subTest(order=order):
                     self.setUp()
                     self.pr.label(self.READY, "01:11:00")
@@ -4356,20 +4391,30 @@ class AiReviewVerdictTests(unittest.TestCase):
                     self.assertEqual(self.pr.labels(), {verdict})
                     self.assertEqual(self.pr.standing(), [state])
 
-    def test_verdict_job_after_the_round_job_ran_in_time(self) -> None:
-        self.earlier_round(self.CHANGES, "CHANGES_REQUESTED")
+    def test_round_job_never_posts_a_review(self) -> None:
+        self.earlier_round(self.APPROVED, "APPROVED")
+        self.pr.state["head"] = "b" * 40
         self.pr.label(self.READY, "02:00:00")
-        self.run_job(self.READY)
         self.pr.label(self.APPROVED, "02:05:00")
-        self.run_job(self.APPROVED)
-        self.assertEqual(self.pr.labels(), {self.APPROVED})
-        self.assertEqual(self.pr.standing(), ["APPROVED"])
+        self.run_job(self.READY)
+        self.assertEqual(len(self.pr.state["reviews"]), 1)
 
-    def test_same_second_events_follow_event_order(self) -> None:
+    def test_stale_event_list_with_an_older_event_of_the_same_name_fails(self) -> None:
+        for trigger in (self.READY, self.APPROVED):
+            with self.subTest(trigger=trigger):
+                self.setUp()
+                self.earlier_round(self.APPROVED, "APPROVED")
+                before = copy.deepcopy(self.pr.state)
+                result = self.pr.run(trigger, head="b" * 40, at="02:05:00")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.pr.state["reviews"], before["reviews"])
+                self.assertEqual(self.pr.state["labels"], before["labels"])
+
+    def test_same_second_events_are_ordered_by_id(self) -> None:
         self.pr.label(self.READY, "01:00:00")
         self.pr.label(self.APPROVED, "01:00:00")
         self.run_job(self.READY)
-        self.assertEqual(self.pr.labels(), {self.APPROVED})
+        self.run_job(self.APPROVED)
         self.assertEqual(self.pr.standing(), ["APPROVED"])
 
         self.setUp()
@@ -4377,30 +4422,38 @@ class AiReviewVerdictTests(unittest.TestCase):
         self.pr.review("APPROVED", "01:00:00")
         self.pr.label(self.READY, "01:00:00")
         self.run_job(self.APPROVED)
+        self.run_job(self.READY)
         self.assertEqual(self.pr.labels(), {self.READY})
-        # A review from the same second is not provably older, so it stays.
-        self.assertEqual(self.pr.standing(), ["APPROVED"])
+        self.assertEqual(self.pr.standing(), [])
 
     def test_late_verdict_job_leaves_a_newer_round_alone(self) -> None:
         self.earlier_round(self.APPROVED, "APPROVED")
         self.pr.label(self.READY, "02:00:00")
-        self.run_job(self.APPROVED)
-        self.assertEqual(self.pr.labels(), {self.READY})
-        self.assertEqual(self.pr.standing(), [])
+        self.run_job(self.APPROVED, head="b" * 40)
+        self.assertEqual(self.pr.labels(), {self.APPROVED, self.READY})
+        self.assertEqual(len(self.pr.state["reviews"]), 1)
 
-    def test_old_verdict_job_cannot_replace_a_newer_verdict(self) -> None:
-        self.pr.label(self.APPROVED, "01:00:00")
-        self.pr.label(self.CHANGES, "02:00:00")
-        self.run_job(self.APPROVED)
-        self.assertEqual(self.pr.standing(), ["CHANGES_REQUESTED"])
-        self.assertIn(self.CHANGES, self.pr.labels())
+    def test_old_verdict_job_cannot_touch_a_newer_verdict(self) -> None:
+        for newer in (self.APPROVED, self.CHANGES):
+            with self.subTest(newer=newer):
+                self.setUp()
+                self.earlier_round(self.APPROVED, "APPROVED")
+                if newer == self.APPROVED:
+                    self.pr.label(self.APPROVED, "01:30:00", removed_by="github-actions[bot]")
+                self.pr.label(self.READY, "01:50:00")
+                self.pr.label(newer, "02:00:00")
+                before = copy.deepcopy(self.pr.state)
+                self.run_job(self.APPROVED, head="b" * 40, at="01:00:00")
+                self.assertEqual(self.pr.state["reviews"], before["reviews"])
+                self.assertEqual(self.pr.state["labels"], before["labels"])
 
-    def test_verdict_for_a_moved_head_posts_no_review(self) -> None:
-        self.earlier_round(self.CHANGES, "CHANGES_REQUESTED")
+    def test_verdict_for_a_moved_head_leaves_no_approval(self) -> None:
+        self.earlier_round(self.APPROVED, "APPROVED")
+        self.pr.label(self.APPROVED, "01:30:00", removed_by="github-actions[bot]")
         self.pr.label(self.READY, "02:00:00")
         self.pr.label(self.APPROVED, "02:05:00")
         self.run_job(self.APPROVED, head="b" * 40)
-        self.assertEqual(self.pr.labels(), {self.APPROVED, self.CHANGES})
+        self.assertEqual(self.pr.labels(), set())
         self.assertEqual(self.pr.standing(), [])
 
     def test_removed_verdict_posts_no_review_unless_the_workflow_removed_it(self) -> None:
@@ -4413,25 +4466,13 @@ class AiReviewVerdictTests(unittest.TestCase):
                 self.assertEqual(self.pr.standing(), standing)
 
     def test_unreadable_times_fail_without_changing_the_pull_request(self) -> None:
-        def round_without_time() -> None:
-            self.pr.label(self.APPROVED, "01:00:00")
-            self.pr.label(self.READY, None)
-
-        def review_without_time() -> None:
-            self.pr.label(self.APPROVED, "01:00:00")
-            self.pr.review("APPROVED", None)
-            self.pr.label(self.READY, "02:00:00")
-
-        def event_not_listed() -> None:
-            self.pr.label(self.APPROVED, "01:00:00")
-
-        for arrange in (round_without_time, review_without_time, event_not_listed):
-            with self.subTest(case=arrange.__name__):
+        for at, event_time in ((None, "01:00:00"), ("01:00:00", "soon")):
+            with self.subTest(at=at, event_time=event_time):
                 self.setUp()
-                arrange()
-                standing = self.pr.standing()
-                self.assertNotEqual(self.pr.run(self.READY).returncode, 0)
-                self.assertEqual(self.pr.standing(), standing)
+                self.pr.label(self.APPROVED, at)
+                self.assertNotEqual(self.pr.run(self.APPROVED, at=event_time).returncode, 0)
+                self.assertEqual(self.pr.standing(), [])
+                self.assertEqual(self.pr.labels(), {self.APPROVED})
 
     def test_verdict_job_stays_minimal_and_runs_no_pull_request_code(self) -> None:
         workflow = load_workflow(VERDICT_WORKFLOW_PATH)

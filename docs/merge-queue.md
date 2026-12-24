@@ -59,9 +59,9 @@ review is advisory input to the independent review: it never adds
 `ready-to-merge`, and the ruleset requires no approvals. The approve path
 needs the repository setting "Allow GitHub Actions to create and approve pull
 requests" turned on. The review is attached to the commit that was current
-when the label was added. The job acts on the newest of those three labels,
-so a late or re-run job never clears a newer verdict, and it posts no review
-once the head has moved. If a verdict is lost or the job fails, remove and re-add
+when the label was added. A late or re-run job never clears a newer
+verdict. If the head has moved, no review is posted and the verdict label and
+bot reviews are cleared. If a verdict is lost or the job fails, remove and re-add
 `ready for review` (or re-run the failed job) to start a new round. The queue entry point is restricted as follows:
 
 - **Trunk GitHub commands are disabled**, so a `/trunk merge` comment from
