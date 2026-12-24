@@ -335,7 +335,7 @@ fn trust_policy(flags: &Flags) -> Outcome {
     let operator = flags.signing_key("operator-key")?;
     let operator_public = operator.verifying_key().to_bytes();
     let snapshot = flags.file("snapshot", MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1)?;
-    TrustPolicySnapshotV1::from_canonical_cbor(&snapshot).map_err(refuse)?;
+    check_within_snapshot(&snapshot, &valid_through)?;
     for (name, roots) in [
         ("--report-key", &report_roots),
         ("--evaluator-key", &evaluator_roots),
@@ -701,6 +701,19 @@ fn previous_policy(flags: &Flags) -> Result<Option<(ConformanceTrustPolicyV1, [u
     ConformanceTrustPolicyV1::from_canonical_cbor(&bytes)
         .map_err(refuse)
         .map(|policy| Some((policy, *blake3::hash(&bytes).as_bytes())))
+}
+
+/// Refuse a snapshot without a readable bound, or a `valid_through` later than it.
+fn check_within_snapshot(snapshot: &[u8], valid_through: &str) -> Result<(), Failure> {
+    let bound = TrustPolicySnapshotV1::from_canonical_cbor(snapshot)
+        .map_err(refuse)?
+        .offline_valid_through;
+    let instant = |text| pos_conformance::parse_offline_valid_through_v1(text).ok();
+    let bound = instant(&bound).ok_or_else(|| refuse("the snapshot's end is not a UTC instant"))?;
+    if instant(valid_through).is_some_and(|end| end > bound) {
+        return Err(refuse("the trust policy outlives its snapshot"));
+    }
+    Ok(())
 }
 
 /// A revocation set and the node files it still needs.

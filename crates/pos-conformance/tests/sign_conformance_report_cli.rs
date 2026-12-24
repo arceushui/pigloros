@@ -288,6 +288,38 @@ fn a_trust_policy_is_the_operator_signed_policy_over_the_snapshot() -> TestResul
 }
 
 #[test]
+fn a_trust_policy_may_end_with_its_snapshot_but_not_after_it() -> TestResult {
+    let files = Files::new()?;
+    // The Draft snapshot ends at 2030-01-01T00:00:00Z.
+    let arguments = files.standard_policy_arguments("longer.ctp1");
+    let longer = OsStr::new("2030-01-01T00:00:01Z");
+    refused(
+        &run(&with_value(&arguments, "--valid-through", longer))?,
+        1,
+        "refused: the trust policy outlives its snapshot\n",
+    );
+    let mut snapshot =
+        pos_conformance::TrustPolicySnapshotV1::from_canonical_cbor(&fixture()?.snapshot)?;
+    snapshot.offline_valid_through = "never".to_owned();
+    fs::write(
+        files.sandbox.path("unending.tps1"),
+        snapshot.to_canonical_cbor()?,
+    )?;
+    let unending = files.file("unending.tps1");
+    let arguments = files.standard_policy_arguments("unending.ctp1");
+    refused(
+        &run(&with_value(&arguments, "--snapshot", OsStr::new(&unending)))?,
+        1,
+        "refused: the snapshot's end is not a UTC instant\n",
+    );
+    let arguments = files.standard_policy_arguments("equal.ctp1");
+    let equal = OsStr::new("2030-01-01T00:00:00Z");
+    let result = run(&with_value(&arguments, "--valid-through", equal))?;
+    assert_eq!(result.code, Some(0));
+    Ok(())
+}
+
+#[test]
 fn a_trust_policy_that_cannot_be_built_is_refused_with_its_reason() -> TestResult {
     let files = Files::new()?;
     let (seven, eight, nine, operator) =
