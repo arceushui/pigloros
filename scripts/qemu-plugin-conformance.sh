@@ -26,6 +26,7 @@ provenance_files=(
   deploy/nixos/flake.nix
   deploy/nixos/flake.lock
   deploy/nixos/modules/mountfsd-activation.nix
+  deploy/nixos/rust-programs.nix
   deploy/nixos/plugin-conformance/guest.nix
   deploy/nixos/plugin-conformance/build-plugin-ddi.sh
   deploy/nixos/plugin-conformance/collect-plugin-evidence.sh
