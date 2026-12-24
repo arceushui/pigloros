@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use pos_core::{
-    ConsentAuthorityErrorV1, CoreError, EntityId, ErasureHostErrorV1, Event, EventId, TimelineId,
+    ConsentAuthorityErrorV1, CoreError, EntityId, ErasureHostErrorV1, Event, TimelineId,
 };
 use pos_runtime::counterfactual::request_plan::{
     intervention_value_cbor_v1, intervention_value_digest_v1,
@@ -12,7 +12,7 @@ use pos_runtime::{
     ConsentSnapshotReadErrorV1, CounterfactualInterventionValueReadPortV1, ErasureExecutionHostV1,
 };
 
-use super::{bound_content, content_root, StoredContentV1};
+use super::{bound_content, content_root, read_content_event, StoredContentV1};
 use crate::executor::counterfactual::records::{ClaimRecordV1, InterventionRequestV1};
 
 /// Why the Intervention values of a claim could not be read.
@@ -75,7 +75,7 @@ impl GatewayInterventionValuesV1 {
         entity: EntityId,
         claim: &ClaimRecordV1,
     ) -> Result<Self, InterventionValuesErrorV1> {
-        content_event(host, claim)
+        recorded_content_event(host, claim)
             .and_then(|event| {
                 bound_content(claim.kind, entity, &event)
                     .map_err(|_| InterventionValuesErrorV1::Corrupt)
@@ -118,17 +118,15 @@ fn recorded_root(
         })
 }
 
-fn content_event(
+fn recorded_content_event(
     host: &mut ErasureExecutionHostV1,
     claim: &ClaimRecordV1,
 ) -> Result<Event, InterventionValuesErrorV1> {
-    let id = EventId::from_ulid(claim.request_content_ref.event_id);
     content_root(claim)
         .map_err(|_| InterventionValuesErrorV1::Corrupt)
         .and_then(|root| recorded_root(host, root))
         .and_then(|root| {
-            host.read_fenced(|reads| reads.event_by_id(root, id))
-                .map_err(InterventionValuesErrorV1::from)
+            read_content_event(host, root, claim).map_err(InterventionValuesErrorV1::from)
         })
         .and_then(|event| event.ok_or(InterventionValuesErrorV1::Missing))
 }

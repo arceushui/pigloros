@@ -293,14 +293,23 @@ fn bound_content(
         .ok_or(CommitErrorV1::Internal)
 }
 
+/// The Event the claim's content reference names on `root`, if it is there.
+fn read_content_event(
+    host: &mut ErasureExecutionHostV1,
+    root: TimelineId,
+    claim: &ClaimRecordV1,
+) -> Result<Option<Event>, ConsentSnapshotReadErrorV1<ErasureHostErrorV1>> {
+    let id = EventId::from_ulid(claim.request_content_ref.event_id);
+    host.read_fenced(|reads| reads.event_by_id(root, id))
+}
+
 fn stored_content(
     host: &mut ErasureExecutionHostV1,
     entity: EntityId,
     claim: &ClaimRecordV1,
 ) -> Result<StoredContentV1, CommitErrorV1> {
     let root = content_root(claim)?;
-    let id = EventId::from_ulid(claim.request_content_ref.event_id);
-    host.read_fenced(|reads| reads.event_by_id(root, id))?
+    read_content_event(host, root, claim)?
         .ok_or(CommitErrorV1::Internal)
         .and_then(|event| bound_content(claim.kind, entity, &event))
 }
