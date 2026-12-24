@@ -142,9 +142,9 @@ fn exact_header_owner_key_and_context_digest_match_the_independent_wire() -> Tes
 }
 
 #[test]
-fn all_thirty_six_purpose_kind_pairs_follow_the_closed_admission_table() -> TestResult {
+fn all_forty_purpose_kind_pairs_follow_the_closed_admission_table() -> TestResult {
     let purposes = [
-        (0, Purpose::ExecutionState, vec![0, 1, 2, 3, 7, 8]),
+        (0, Purpose::ExecutionState, vec![0, 1, 2, 3, 7, 8, 9]),
         (1, Purpose::PresentationTrace, vec![4, 7, 8]),
         (2, Purpose::ReplayEvidence, vec![5, 7, 8]),
         (3, Purpose::LifecycleControl, vec![6, 7, 8]),
@@ -159,6 +159,7 @@ fn all_thirty_six_purpose_kind_pairs_follow_the_closed_admission_table() -> Test
         (6, Kind::LifecycleControl),
         (7, Kind::BoundedRecordBundle),
         (8, Kind::ClassificationProof),
+        (9, Kind::RetainedTrapInput),
     ];
     for (purpose_code, purpose, admitted) in purposes {
         assert_eq!(purpose.code(), purpose_code);
@@ -281,7 +282,7 @@ fn header_rejects_owner_aliases_and_any_other_role_or_epoch() -> TestResult {
 #[test]
 fn unknown_enum_tags_and_wrong_operation_payloads_are_closed() -> TestResult {
     let original = header_fields(execution_input()?, 0, 0)?;
-    for (field, value) in [(4, 4), (5, 3), (7, 9)] {
+    for (field, value) in [(4, 4), (5, 3), (7, 10)] {
         let mut fields = original.clone();
         fields[field] = uint(value);
         assert_eq!(

@@ -106,7 +106,7 @@ pub(super) struct CommunityErasureContextV1 {
 
 #[cfg(target_os = "linux")]
 impl CommunityErasureContextV1 {
-    /// `8n` less the two targets each active pair already spent.
+    /// `10n` less the two targets each active pair already spent.
     pub(super) const fn reserve(self) -> u64 {
         (COMMUNITY_QUARANTINE_RESERVE_PER_MEMBER_V1 * self.members)
             .saturating_sub(2 * self.active_pairs)
@@ -171,11 +171,10 @@ impl MemoryCommunityDomainV1 {
 impl MemoryCommunityDomainV1 {
     /// R13.1(3) for `initialize`: for every actor of `timeline`'s scope,
     /// `targets(A)` with the pending reservations, the context's `5n` rows at
-    /// two targets each and its `F_q` of `8n` targets stay within the
+    /// two targets each and its `F_q` of `10n` targets stay within the
     /// community line, and every `rows(U)` with its pending rows and
     /// `F_q^rows(U)`, `timeline`'s also with the `5n` rows and its own
-    /// `4n` `F_q` rows, stays within 4,096 (ADR-129 revisions 13 and 14,
-    /// RN.3).
+    /// `5n` `F_q` rows, stays within 4,096.
     ///
     /// # Errors
     /// Returns `CapacityExhausted` when either line does not fit, and the

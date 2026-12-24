@@ -1049,7 +1049,7 @@ fn untouched(case: &QuarantineCase) -> Fallible<(Hash, u64, u64, usize, u64, usi
 }
 
 /// The seeded domain with the first member's context of three members, so
-/// `F_q` is 24 targets less the three active pairs' 6.
+/// `F_q` is 30 targets less the three active pairs' 6.
 fn contextual() -> Fallible<QuarantineCase> {
     let mut case = seeded(Revocation::None)?;
     assert_eq!(active_pairs(&case), 3);
@@ -1116,7 +1116,7 @@ fn a_reset_that_cannot_re_arm_its_reserve_gives_14() -> TestResult {
             .map(|actor| actor.targets)
             .max()
             .ok_or("an actor")?;
-        let free = COMMUNITY_ERASURE_TARGET_LINE_V1 - base - (24 - 6) - 2;
+        let free = COMMUNITY_ERASURE_TARGET_LINE_V1 - base - (30 - 6) - 2;
         domain
             .store
             .bind_erasure_rows_for_test(target(), community_rows(1_000, free / 2)?);
@@ -1135,11 +1135,11 @@ fn a_reset_that_cannot_re_arm_its_reserve_gives_14() -> TestResult {
 
 /// The same on the rows side: consented rows cost no targets, so only T's
 /// 4,096-row bound can refuse. The re-arm adds one row to T's `F_q` rows
-/// (nine held, ten after), so T's committed rows of 4,086 reset and 4,087
-/// give 14.
+/// (twelve held, thirteen after), so T's committed rows of 4,083 reset and
+/// 4,084 give 14.
 #[test]
 fn a_reset_that_cannot_re_arm_its_rows_gives_14() -> TestResult {
-    for (committed, applied) in [(4_086_u64, true), (4_087, false)] {
+    for (committed, applied) in [(4_083_u64, true), (4_084, false)] {
         let mut case = contextual()?;
         let domain = &mut case.domain.world.domain;
         let held = domain
@@ -1182,7 +1182,7 @@ fn a_reset_re_arms_two_targets_per_spent_share() -> TestResult {
             .map(|actor| actor.targets)
             .max()
             .ok_or("an actor")?;
-        let free = COMMUNITY_ERASURE_TARGET_LINE_V1 - base - (24 - 6) - 4;
+        let free = COMMUNITY_ERASURE_TARGET_LINE_V1 - base - (30 - 6) - 4;
         domain
             .store
             .bind_erasure_rows_for_test(target(), community_rows(1_000, free / 2)?);
