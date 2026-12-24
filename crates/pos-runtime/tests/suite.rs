@@ -37,6 +37,7 @@ mod counterfactual_fork_steps_public;
 mod counterfactual_suffix_public;
 #[cfg(feature = "test-support")]
 mod erasure_authority_view_public;
+#[cfg(any(feature = "test-support", not(target_os = "linux")))]
 mod erasure_coordinator_host_public;
 mod erasure_host_public;
 #[cfg(feature = "test-support")]
