@@ -301,6 +301,7 @@ mod tests {
         );
         SoftEnv {
             stdin: document.into_bytes(),
+            terminal: Some(Vec::new()),
             ..fixture.env()
         }
     }
