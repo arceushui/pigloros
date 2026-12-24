@@ -6305,7 +6305,8 @@ fn host_timeline_meta() -> TestResult<TimelineMeta> {
     })
 }
 
-/// The bundle naming every owner and listing the Erasure Host Timeline.
+/// The bundle naming every owner and listing the Erasure Host Timeline and the
+/// consent Timeline.
 fn executor_bundle() -> TestResult<LocalErasureBundleV1> {
     let mut bundle = owned_bundle(&ALL_CLASSES)?;
     bundle.host_timelines = required_host_timelines();

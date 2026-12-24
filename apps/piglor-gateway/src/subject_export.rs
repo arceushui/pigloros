@@ -25,9 +25,8 @@ use std::{
 use pos_core::{
     ArtifactRedactionStateV1, AuthorityErrorV1, AuthorizationOutcomeV1, ConsentEvidenceV1,
     ConsentGrantRefV1, CoreError, EntityId, ErasureReplayClaimV1, EventId,
-    GatewayModeBindingRecordV1, TimelineId,
+    GatewayModeBindingRecordV1,
 };
-use pos_local_erasure_loader::local_principal::derived_timeline;
 use pos_runtime::{
     export_cut_digest_v1, export_idempotency_key_digest_v1, subject_export_claim_key_v1,
     ErasureExecutionHostV1, ExportClaimV1, ExportIncludeV1, ExportMemberContentV1,
@@ -48,16 +47,9 @@ use crate::{
 
 pub mod route;
 
-/// The derivation context of the `exports` Timeline identity (P21).
-const TIMELINE_CONTEXT: &str = "pigloros gateway subject exports timeline v1";
 /// The name the `exports` Timeline is opened with; it is never looked up by
 /// this name (P21).
 pub(crate) const SUBJECT_EXPORTS_TIMELINE_NAME: &str = "exports";
-
-/// The identity of the host-owned `exports` Timeline (ADR-142 P21).
-pub(crate) fn subject_exports_timeline() -> TimelineId {
-    derived_timeline(TIMELINE_CONTEXT)
-}
 
 /// Why a Subject Export operation was not answered with its resource.
 #[derive(Debug)]

@@ -4163,6 +4163,7 @@ pub use authority_snapshot::{
     LOCAL_OWNER_RESULT_MAX_BYTES_V1,
 };
 pub use local_records::{
+    counterfactual_requests_timeline, decision_previews_timeline, fixed_host_timelines,
     local_erasure_body_digest_v1, local_erasure_bundle_signing_message_v1,
     local_erasure_coordinator_v1, local_erasure_executor_version_v1,
     local_erasure_export_recipient_v1, local_erasure_fork_admission_v1,
@@ -4173,18 +4174,18 @@ pub use local_records::{
     local_erasure_replica_id_v1, local_erasure_replica_set_v1, local_erasure_request_v1,
     local_erasure_requester_v1, local_erasure_signature_message_v1, local_erasure_signer_key_id_v1,
     local_erasure_store_target_v1, local_erasure_subject_v1, local_erasure_timeline_payload_v1,
-    local_principal_authority_timeline, local_principal_consent_timeline, ErasureOwnerResultV1,
-    LocalErasureAdmissionV1, LocalErasureArtifactDispositionV1, LocalErasureAuthorizationV1,
-    LocalErasureBundleSignatureV1, LocalErasureBundleV1, LocalErasureCacheGenerationV1,
-    LocalErasureClassificationV1, LocalErasureDisclosureV1, LocalErasureExecutionBindingV1,
-    LocalErasureGatewayRevisionsV1, LocalErasureIdempotencyV1, LocalErasureLineageRuleV1,
-    LocalErasureNegativeResultV1, LocalErasureOwnerResultV1, LocalErasureOwnerRowV1,
-    LocalErasurePolicyV1, LocalErasureRecipientExportWithdrawalV1, LocalErasureRedactionV1,
-    LocalErasureRejectionV1, LocalErasureReplicaPurgeV1, LocalErasureSelectorV1,
-    LocalErasureSignaturePurposeV1, LocalErasureSignatureV1, LocalErasureSignerIdentityV1,
-    LocalErasureTrustAnchorV1, ERASURE_BUNDLE_ROOT_PREFIX_V1, ERASURE_SIGNER_KEY_PREFIX_V1,
-    LOCAL_ERASURE_ATTEMPT_WINDOW_V1, LOCAL_ERASURE_MAX_QUOTA_ATTEMPTS_V1,
-    LOCAL_ERASURE_MAX_REQUEST_RESERVE_V1,
+    local_principal_authority_timeline, local_principal_consent_timeline, subject_exports_timeline,
+    world_bodies_timeline, ErasureOwnerResultV1, LocalErasureAdmissionV1,
+    LocalErasureArtifactDispositionV1, LocalErasureAuthorizationV1, LocalErasureBundleSignatureV1,
+    LocalErasureBundleV1, LocalErasureCacheGenerationV1, LocalErasureClassificationV1,
+    LocalErasureDisclosureV1, LocalErasureExecutionBindingV1, LocalErasureGatewayRevisionsV1,
+    LocalErasureIdempotencyV1, LocalErasureLineageRuleV1, LocalErasureNegativeResultV1,
+    LocalErasureOwnerResultV1, LocalErasureOwnerRowV1, LocalErasurePolicyV1,
+    LocalErasureRecipientExportWithdrawalV1, LocalErasureRedactionV1, LocalErasureRejectionV1,
+    LocalErasureReplicaPurgeV1, LocalErasureSelectorV1, LocalErasureSignaturePurposeV1,
+    LocalErasureSignatureV1, LocalErasureSignerIdentityV1, LocalErasureTrustAnchorV1,
+    ERASURE_BUNDLE_ROOT_PREFIX_V1, ERASURE_SIGNER_KEY_PREFIX_V1, LOCAL_ERASURE_ATTEMPT_WINDOW_V1,
+    LOCAL_ERASURE_MAX_QUOTA_ATTEMPTS_V1, LOCAL_ERASURE_MAX_REQUEST_RESERVE_V1,
 };
 /// The committed ERSC1 and ERSE1 chain of one request, read through its
 /// current manifest and scope index without validating the record.

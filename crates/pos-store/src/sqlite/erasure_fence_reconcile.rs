@@ -22,9 +22,9 @@
 //!   verified one only when ADR-060's forward edges lead from the stored
 //!   lifecycle to it; the numeric order of the codes is never consulted.
 //!
-//! No row may name a host Timeline: the Local Principal's consent and
-//! authority Timelines, and the Erasure Host Timeline of the store's erasure
-//! identity. All three follow from fixed derivations, so no bundle is read.
+//! No row may name a host Timeline: the fixed ones
+//! ([`pos_core::fixed_host_timelines`]) and the Erasure Host Timeline of the
+//! store's erasure identity. All follow from derivations, so no bundle is read.
 //!
 //! Everything else refuses and leaves the table untouched: a stored row or a
 //! verified scope naming a host Timeline, a row the chains do
@@ -51,8 +51,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use pos_core::{
-    local_erasure_host_timeline_v1, local_principal_authority_timeline,
-    local_principal_consent_timeline, ErasureLifecycleV1, ErasureReferenceV1,
+    fixed_host_timelines, local_erasure_host_timeline_v1, ErasureLifecycleV1, ErasureReferenceV1,
     ErasureVerifiedInventoryV1, ErasureVerifiedStateV1, TimelineId,
 };
 use rusqlite::{params, Connection, TransactionBehavior};
@@ -249,13 +248,10 @@ fn host_timelines(conn: &Connection) -> Result<Vec<TimelineId>, ErasureFenceReco
         })
         .or(Err(ErasureFenceReconcileErrorV1::Unreadable))
         .map(|erasure_host| {
-            [
-                local_principal_consent_timeline(),
-                local_principal_authority_timeline(),
-            ]
-            .into_iter()
-            .chain(erasure_host)
-            .collect()
+            fixed_host_timelines()
+                .into_iter()
+                .chain(erasure_host)
+                .collect()
         })
 }
 

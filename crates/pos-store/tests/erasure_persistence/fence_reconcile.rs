@@ -10,8 +10,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use pos_core::{
-    local_erasure_host_timeline_v1, local_principal_authority_timeline,
-    local_principal_consent_timeline, ErasureAcknowledgementOutcomeV1, ErasureAcknowledgementV1,
+    counterfactual_requests_timeline, decision_previews_timeline, local_erasure_host_timeline_v1,
+    local_principal_authority_timeline, local_principal_consent_timeline, subject_exports_timeline,
+    world_bodies_timeline, ErasureAcknowledgementOutcomeV1, ErasureAcknowledgementV1,
     ErasureCoordinatorStateMachineV1, ErasureErrorV1, ErasureInventoryPersistencePortV1,
     ErasureLifecycleV1, ErasureReceiptInputV1, ErasureReceiptInventoriesV1, ErasureReceiptV1,
     ErasureReferenceV1, ErasureReplayClaimV1, ErasureRequestV1, ErasureRetryAdmissionV1,
@@ -437,30 +438,61 @@ fn frozen_over(
     Ok((database, path, shared))
 }
 
-#[test]
-fn a_frozen_scope_naming_a_host_timeline_is_refused_and_nothing_is_written() -> TestResult {
-    let identity = Hash::from_bytes([0x5e; 32]);
-    let erasure_host =
-        local_erasure_host_timeline_v1(ErasureReferenceV1::from_digest(*identity.as_bytes()))?;
-    for host in [
-        local_principal_consent_timeline(),
-        local_principal_authority_timeline(),
-        erasure_host,
-    ] {
-        let (_database, path, shared) = frozen_over(host, identity)?;
-        let stored = fence_rows(&path)?;
-        assert_eq!(
-            stored,
-            vec![row(host, persistence_request()?.reference(), 2)]
-        );
-        assert_eq!(reconcile(&shared)?, CONTRADICTORY);
-        assert_eq!(fence_rows(&path)?, stored);
+/// A verified freeze scope naming `host` is refused, with its stored row kept
+/// and, without that row, none written.
+fn assert_frozen_scope_refused(host: TimelineId, identity: Hash) -> TestResult {
+    let (_database, path, shared) = frozen_over(host, identity)?;
+    let stored = fence_rows(&path)?;
+    assert_eq!(
+        stored,
+        vec![row(host, persistence_request()?.reference(), 2)]
+    );
+    assert_eq!(reconcile(&shared)?, CONTRADICTORY);
+    assert_eq!(fence_rows(&path)?, stored);
 
-        delete_rows(&path)?;
-        assert_eq!(reconcile(&shared)?, CONTRADICTORY);
-        assert!(fence_rows(&path)?.is_empty());
-    }
+    delete_rows(&path)?;
+    assert_eq!(reconcile(&shared)?, CONTRADICTORY);
+    assert!(fence_rows(&path)?.is_empty());
     Ok(())
+}
+
+const HOST_IDENTITY: Hash = Hash::from_bytes([0x5e; 32]);
+
+#[test]
+fn a_frozen_consent_timeline_is_refused() -> TestResult {
+    assert_frozen_scope_refused(local_principal_consent_timeline(), HOST_IDENTITY)
+}
+
+#[test]
+fn a_frozen_authority_timeline_is_refused() -> TestResult {
+    assert_frozen_scope_refused(local_principal_authority_timeline(), HOST_IDENTITY)
+}
+
+#[test]
+fn a_frozen_decision_previews_timeline_is_refused() -> TestResult {
+    assert_frozen_scope_refused(decision_previews_timeline(), HOST_IDENTITY)
+}
+
+#[test]
+fn a_frozen_exports_timeline_is_refused() -> TestResult {
+    assert_frozen_scope_refused(subject_exports_timeline(), HOST_IDENTITY)
+}
+
+#[test]
+fn a_frozen_world_bodies_timeline_is_refused() -> TestResult {
+    assert_frozen_scope_refused(world_bodies_timeline(), HOST_IDENTITY)
+}
+
+#[test]
+fn a_frozen_counterfactual_requests_timeline_is_refused() -> TestResult {
+    assert_frozen_scope_refused(counterfactual_requests_timeline(), HOST_IDENTITY)
+}
+
+#[test]
+fn a_frozen_erasure_host_timeline_is_refused() -> TestResult {
+    let erasure_host =
+        local_erasure_host_timeline_v1(ErasureReferenceV1::from_digest(*HOST_IDENTITY.as_bytes()))?;
+    assert_frozen_scope_refused(erasure_host, HOST_IDENTITY)
 }
 
 #[test]

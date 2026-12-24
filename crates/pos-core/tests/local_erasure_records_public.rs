@@ -2332,17 +2332,38 @@ fn a_withdrawal_effect_keeps_its_parsed_binding() -> TestResult {
 }
 
 #[test]
-fn the_local_principal_timelines_are_their_fixed_derivations() {
-    for (timeline, context) in [
+fn the_fixed_host_timelines_are_their_fixed_derivations() {
+    let derivations = [
+        (
+            pos_core::local_principal_consent_timeline(),
+            "pigloros gateway local principal consent timeline v1",
+        ),
         (
             pos_core::local_principal_authority_timeline(),
             "pigloros gateway local principal authority timeline v1",
         ),
         (
-            pos_core::local_principal_consent_timeline(),
-            "pigloros gateway local principal consent timeline v1",
+            pos_core::decision_previews_timeline(),
+            "pigloros gateway decision previews timeline v1",
         ),
-    ] {
+        (
+            pos_core::subject_exports_timeline(),
+            "pigloros gateway subject exports timeline v1",
+        ),
+        (
+            pos_core::world_bodies_timeline(),
+            "pigloros gateway world bodies timeline v1",
+        ),
+        (
+            pos_core::counterfactual_requests_timeline(),
+            "pigloros gateway counterfactual requests timeline v1",
+        ),
+    ];
+    assert_eq!(
+        pos_core::fixed_host_timelines(),
+        derivations.map(|(timeline, _)| timeline)
+    );
+    for (timeline, context) in derivations {
         let digest = blake3::derive_key(context, &[]);
         assert_eq!(timeline.to_string(), {
             let mut prefix = [0; 16];
