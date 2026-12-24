@@ -338,17 +338,28 @@ fn verify(store: &Path, flags: &Flags) -> Outcome {
     Ok(format!("{} verified{withdrawn}", hex_digest(&digest)))
 }
 
-/// The bytes of every governance record file named by each flag.
-fn record_files(flags: &Flags, names: [&str; 3]) -> Result<[RecordFiles; 3], Failure> {
-    let files = |name| {
-        flags
-            .all(name)
-            .into_iter()
-            .map(|path| read(path, MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1))
-            .collect::<Result<Vec<_>, _>>()
-    };
-    let [first, second, third] = names;
-    Ok([files(first)?, files(second)?, files(third)?])
+/// The bytes of the `--history`, `--record` and `--segment` files.
+struct GovernanceFiles {
+    history: RecordFiles,
+    records: RecordFiles,
+    segments: RecordFiles,
+}
+
+impl GovernanceFiles {
+    fn load(flags: &Flags) -> Result<Self, Failure> {
+        let files = |name| {
+            flags
+                .all(name)
+                .into_iter()
+                .map(|path| read(path, MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        Ok(Self {
+            history: files("history")?,
+            records: files("record")?,
+            segments: files("segment")?,
+        })
+    }
 }
 
 /// The bytes of each file as slices.
@@ -357,7 +368,11 @@ fn slices(files: &[Vec<u8>]) -> Vec<&[u8]> {
 }
 
 fn publish_governance(store: &Path, flags: &Flags) -> Outcome {
-    let [history, records, segments] = record_files(flags, ["history", "record", "segment"])?;
+    let GovernanceFiles {
+        history,
+        records,
+        segments,
+    } = GovernanceFiles::load(flags)?;
     if history.is_empty() {
         return Err(usage("--history is required"));
     }
@@ -607,14 +622,20 @@ impl Flags {
 /// The bytes of each file of a repeated flag.
 type RecordFiles = Vec<Vec<u8>>;
 
-/// The bytes of the `--trust-policy`, `--trust-snapshot` and `--revocation-node` files.
-fn read_trust_records(flags: &Flags) -> Result<[RecordFiles; 3], Failure> {
-    let [chain, snapshots, nodes] = TRUST_FILES.map(|name| flags.all(name));
-    if snapshots.is_empty() || snapshots.len() > chain.len() {
+/// Each policy of the chain binds at most one snapshot, and the newest needs one.
+fn check_snapshot_count(snapshots: usize, policies: usize) -> Result<(), Failure> {
+    if snapshots == 0 || snapshots > policies {
         return Err(usage(
             "give --trust-snapshot at least once and at most as often as --trust-policy",
         ));
     }
+    Ok(())
+}
+
+/// The bytes of the `--trust-policy`, `--trust-snapshot` and `--revocation-node` files.
+fn read_trust_records(flags: &Flags) -> Result<[RecordFiles; 3], Failure> {
+    let [chain, snapshots, nodes] = TRUST_FILES.map(|name| flags.all(name));
+    check_snapshot_count(snapshots.len(), chain.len())?;
     let files = |paths: Vec<&OsStr>, max_bytes| {
         paths
             .into_iter()
