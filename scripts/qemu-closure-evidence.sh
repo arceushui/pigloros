@@ -24,6 +24,7 @@ provenance_files=(
   deploy/nixos/flake.nix
   deploy/nixos/flake.lock
   deploy/nixos/modules/mountfsd-activation.nix
+  deploy/nixos/rust-programs.nix
   deploy/nixos/qemu-evidence/guest.nix
   deploy/nixos/qemu-evidence/collect-evidence.sh
   deploy/nixos/qemu-evidence/build-images.sh

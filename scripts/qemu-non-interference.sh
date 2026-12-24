@@ -22,6 +22,7 @@ provenance_files=(
   deploy/nixos/flake.nix
   deploy/nixos/flake.lock
   deploy/nixos/modules/mountfsd-activation.nix
+  deploy/nixos/rust-programs.nix
   deploy/nixos/non-interference/guest.nix
   deploy/nixos/non-interference/build-ni-ddi.sh
   deploy/nixos/non-interference/collect-ni-evidence.sh

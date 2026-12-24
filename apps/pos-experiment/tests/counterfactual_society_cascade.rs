@@ -1,0 +1,745 @@
+//! A second-order cascade across the three society areas in a counterfactual
+//! Fork.
+//!
+//! The factual history runs the area Drivers with no Intervention. A Fork cut
+//! from it is recomputed with an Intervention on area A: area B reacts to
+//! area A one Tick later, and area C to area B one Tick after that, each from
+//! the provisional Events of the earlier Ticks of the same generation.
+
+#![cfg(target_os = "linux")]
+
+use std::error::Error;
+use std::sync::Arc;
+
+use pos_conformance::counterfactual::plan::{
+    CounterfactualPlanV1, FrozenArtifactDescriptorV1, PlanExecutionProfileRefV1,
+    PlanTrustPolicyRefV1,
+};
+use pos_conformance::counterfactual::{InterventionOperationV1, InterventionV1};
+use pos_conformance::{
+    draft_execution_profile_bytes_v1, draft_trust_policy_snapshot_bytes_v1, ExecutionProfileV1,
+    ReplayClaimV1, TrustPolicySnapshotV1, UnknownEdgePolicyV1,
+};
+use pos_core::{
+    factual_classification_bundle_digest, fork_ancestry, AppendDedupKey, AppendDedupScope,
+    AppendIdentity, ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1,
+    ArtifactStateV1, ArtifactTransitionRuleV1, AuthorityTrustRootSealV1, CanonicalBytes,
+    CounterfactualDependencyReadPortV1, CounterfactualDependencyRecordingPortV1,
+    CounterfactualFactsV1, CounterfactualStoreErrorV1, CounterfactualStorePortV1,
+    DependencyEdgeRecordV1, DependencyNodeRecordV1, DependencyPageRequestV1, DependencyPageV1,
+    EntityId, ErasureArtifactClassV1, ErasureContainmentGateV1, ErasureReferenceV1,
+    ErasureReplayClaimV1, Event, EventDraft, EventStore, FactualHeadV1, FactualPrefixReadPortV1,
+    ForkGenerationV1, Hash, Kind, PipelineAttemptIdV1, PipelineEvidenceRefV1,
+    PipelineSecurityRevisionsV1, RegisteredArtifactV1, ReplayClaimEvaluationV1,
+    ReplayClaimEvaluatorV1, Seq, SeqRange, TimelineId, TimelineMeta,
+};
+use pos_plugin_society::{
+    decode_signal, SocietyArea, SocietyAreaDriver, SocietyAreaPlugin,
+    AREA_A_ADVERSARIAL_INTERVENTION_DIGEST, AREA_A_ADVERSARIAL_VALUE, AREA_A_INTERVENTION_FIELD,
+    AREA_A_INTERVENTION_SCHEMA_ID, AREA_A_MODERATE_INTERVENTION_DIGEST, AREA_A_MODERATE_VALUE,
+    AREA_B_REACTION_VALUE, AREA_C_REACTION_VALUE,
+};
+use pos_runtime::counterfactual::coordinator::{
+    CounterfactualAdmissionErrorV1, CounterfactualAdmissionRequestV1, CounterfactualCoordinatorV1,
+    CounterfactualForkAppendAuthorityV1, CounterfactualFrontierDerivationV1,
+    CounterfactualFrontierSourceV1, CounterfactualFrozenArtifactsV1, CounterfactualHostPreflightV1,
+    CounterfactualInterventionAuthorityV1, FrozenArtifactAvailabilityV1, GenericForksOnlyV1,
+    InterventionDecisionV1,
+};
+use pos_runtime::counterfactual::declared_generation::declare_generation;
+use pos_runtime::counterfactual::registry_stager::RegistryBackedStagerV1;
+use pos_runtime::counterfactual::suffix::{
+    CounterfactualSuffixRequestV1, CounterfactualSuffixRunV1,
+};
+use pos_runtime::{
+    LocalScheduledAdmissionHostV1, PluginRegistry, ScheduledAdmissionStoreV1,
+    ScheduledPassAdmissionV1, TimelineHistorySegment,
+};
+use pos_store::memory::MemoryStore;
+use pos_store::sqlite::SqliteStore;
+use pos_store::ClassifiedCounterfactualStorePortV1;
+use pos_time::counterfactual::dependency_graph::{
+    DependencyGraphBoundsV1, DependencyGraphNodeV1, ValidatedDependencyGraphV1,
+};
+use pos_time::counterfactual::frontier::dependency_graph_digest_v1;
+use pos_time::counterfactual::frontier_source::RecordedFrontierSourceV1;
+use pos_time::counterfactual::prefix_seeded_source::PrefixSeededFrontierSourceV1;
+use ulid::Ulid;
+
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+const BOUNDS: DependencyGraphBoundsV1 = DependencyGraphBoundsV1 {
+    max_nodes: 5_000,
+    max_edges: 5_000,
+};
+const ROOM_ID: &str = "room.society";
+const ROOM_DIGEST: [u8; 32] = [2; 32];
+const COMPOSITION_DIGEST: [u8; 32] = [6; 32];
+const REVOCATION_EPOCH: u64 = 7;
+const ERASURE_EPOCH: u64 = 8;
+const FRONTIER_ID: [u8; 16] = [0x81; 16];
+const INVALIDATION_ID: [u8; 16] = [0x91; 16];
+const PROVENANCE: [u8; 32] = [0x82; 32];
+const RESULT_ID: [u8; 16] = [0xa1; 16];
+const EVALUATOR: [u8; 32] = [0xa2; 32];
+/// Factual Ticks before the cut.
+const CUT_PASSES: usize = 2;
+/// Recomputation Ticks, and factual Ticks after the cut.
+const TICKS: usize = 4;
+
+/// The signal values of areas A, B and C in one Tick.
+type TickValues = [f64; 3];
+
+trait Backend:
+    ScheduledAdmissionStoreV1
+    + CounterfactualStorePortV1
+    + CounterfactualDependencyRecordingPortV1
+    + ClassifiedCounterfactualStorePortV1
+    + CounterfactualDependencyReadPortV1
+    + FactualPrefixReadPortV1
+    + Sized
+{
+    fn open(gate: &Arc<ErasureContainmentGateV1>) -> TestResult<Self>;
+}
+
+impl Backend for MemoryStore {
+    fn open(gate: &Arc<ErasureContainmentGateV1>) -> TestResult<Self> {
+        let mut store = Self::new();
+        store.bind_erasure_gate(Arc::clone(gate))?;
+        Ok(store)
+    }
+}
+
+impl Backend for SqliteStore {
+    fn open(gate: &Arc<ErasureContainmentGateV1>) -> TestResult<Self> {
+        let mut store = Self::open_in_memory()?;
+        store.bind_erasure_gate(Arc::clone(gate))?;
+        Ok(store)
+    }
+}
+
+/// Shows only the dependency read trait of the store it wraps.
+struct ReadView<'a, B>(&'a B);
+
+impl<B: CounterfactualDependencyReadPortV1> CounterfactualDependencyReadPortV1 for ReadView<'_, B> {
+    fn read_dependency_nodes(
+        &self,
+        request: &DependencyPageRequestV1,
+    ) -> Result<DependencyPageV1<DependencyNodeRecordV1>, CounterfactualStoreErrorV1> {
+        self.0.read_dependency_nodes(request)
+    }
+
+    fn read_dependency_edges(
+        &self,
+        request: &DependencyPageRequestV1,
+    ) -> Result<DependencyPageV1<DependencyEdgeRecordV1>, CounterfactualStoreErrorV1> {
+        self.0.read_dependency_edges(request)
+    }
+}
+
+struct Precomputed(CounterfactualFrontierDerivationV1);
+
+impl CounterfactualFrontierSourceV1 for Precomputed {
+    fn derive_frontier(
+        &mut self,
+        _: &CounterfactualPlanV1,
+        _: [u8; 16],
+        _: [u8; 32],
+    ) -> Result<CounterfactualFrontierDerivationV1, CounterfactualAdmissionErrorV1> {
+        Ok(self.0.clone())
+    }
+}
+
+struct AllPresent;
+
+impl CounterfactualFrozenArtifactsV1 for AllPresent {
+    fn availability(&self, _: &FrozenArtifactDescriptorV1) -> FrozenArtifactAvailabilityV1 {
+        FrozenArtifactAvailabilityV1::Present
+    }
+}
+
+struct Authority;
+
+impl CounterfactualInterventionAuthorityV1 for Authority {
+    fn decide(&self, _: &InterventionV1) -> InterventionDecisionV1 {
+        InterventionDecisionV1::Authorized
+    }
+}
+
+const fn root_id() -> TimelineId {
+    TimelineId::from_ulid(Ulid(0x6100))
+}
+
+const fn fork_id() -> TimelineId {
+    TimelineId::from_ulid(Ulid(0x6200))
+}
+
+fn entity() -> EntityId {
+    EntityId::from_ulid(Ulid::from(9_u128))
+}
+
+/// The three area Plugins. Owner IDs derive from policy identity, name and
+/// rank, not `PluginId`, so every registry of the area Drivers derives the same
+/// ones.
+fn area_plugins() -> [SocietyAreaPlugin; 3] {
+    SocietyArea::all().map(SocietyAreaPlugin::new)
+}
+
+fn registry(
+    gate: &Arc<ErasureContainmentGateV1>,
+    plugins: &[SocietyAreaPlugin; 3],
+) -> TestResult<PluginRegistry> {
+    let mut registry =
+        PluginRegistry::new().with_erasure_gate(Arc::<ErasureContainmentGateV1>::clone(gate));
+    for (plugin, area) in plugins.iter().zip(SocietyArea::all()) {
+        let driver = SocietyAreaDriver::new(area, entity());
+        registry.register_generated(plugin, None, Some(Box::new(driver)))?;
+    }
+    registry.compose_non_participant_drivers()?;
+    Ok(registry)
+}
+
+/// Step the area Drivers over the history and return the head they observed.
+fn step_head<B: Backend>(store: &B, registry: &mut PluginRegistry) -> TestResult<Seq> {
+    let events = store.read(root_id(), SeqRange::all())?;
+    let ancestry = fork_ancestry(store, root_id())?;
+    let head = store.logical_head(root_id())?;
+    registry.step_all_anchored_with_events(root_id(), &ancestry, head, &events)?;
+    Ok(head)
+}
+
+/// The admission of the pass over `head`, with identities fixed by the head.
+///
+/// Node provenance binds the attempt identity, so hosts that hold the same
+/// factual history must admit it under the same identities.
+fn admission(
+    head: Seq,
+    security_revisions: PipelineSecurityRevisionsV1,
+    authority_grant: Hash,
+) -> TestResult<ScheduledPassAdmissionV1> {
+    let pass = u8::try_from(head.as_u64())?;
+    Ok(ScheduledPassAdmissionV1 {
+        attempt_id: PipelineAttemptIdV1::try_new([pass; 16])?,
+        idempotency: AppendIdentity::new(
+            AppendDedupKey::from_keyed_hash([pass; 32]),
+            AppendDedupScope::from_keyed_hash([1; 32]),
+        ),
+        provider_validation: PipelineEvidenceRefV1::try_new(Hash::from_bytes([pass; 32]))?,
+        security_revisions,
+        authority_grant,
+        commit_head: head,
+        commit_now_secs: 0,
+    })
+}
+
+/// Run one factual Tick of the area Drivers and admit it.
+fn run_pass<B: Backend>(store: &mut B, registry: &mut PluginRegistry) -> TestResult<FactualHeadV1> {
+    let host =
+        LocalScheduledAdmissionHostV1::shared(&AuthorityTrustRootSealV1::for_composition_root())?;
+    let revisions = host.observe(registry, store, root_id())?;
+    let head = step_head(store, registry)?;
+    let admission = admission(head, revisions, host.authority_grant())?;
+    registry.admit_scheduled_pass(store, &admission)?;
+    store
+        .last_committed_factual_tick(root_id())
+        .map_err(Into::into)
+}
+
+/// The factual history: [`CUT_PASSES`] Ticks to the cut and [`TICKS`] after.
+struct History<B> {
+    store: B,
+    gate: Arc<ErasureContainmentGateV1>,
+    cut: FactualHeadV1,
+}
+
+/// A root Timeline holding one input Event.
+fn seeded_store<B: Backend>(gate: &Arc<ErasureContainmentGateV1>) -> TestResult<B> {
+    let mut store = B::open(gate)?;
+    store.create_timeline_with_meta(TimelineMeta {
+        id: root_id(),
+        ..TimelineMeta::root("factual")
+    })?;
+    let input = EventDraft::new(
+        entity(),
+        Kind::new("agent.society.input"),
+        CanonicalBytes::from_static(b"input"),
+    );
+    store.append(root_id(), &[input])?;
+    Ok(store)
+}
+
+fn factual_history<B: Backend>(plugins: &[SocietyAreaPlugin; 3]) -> TestResult<History<B>> {
+    let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+    let mut store = seeded_store::<B>(&gate)?;
+    let mut factual = registry(&gate, plugins)?;
+    let cut = run_passes(&mut store, &mut factual, CUT_PASSES)?;
+    run_passes(&mut store, &mut factual, TICKS)?;
+    Ok(History { store, gate, cut })
+}
+
+fn run_passes<B: Backend>(
+    store: &mut B,
+    registry: &mut PluginRegistry,
+    passes: usize,
+) -> TestResult<FactualHeadV1> {
+    let mut head = store.last_committed_factual_tick(root_id())?;
+    for _ in 0..passes {
+        head = run_pass(store, registry)?;
+    }
+    Ok(head)
+}
+
+fn exact_evaluation() -> TestResult<ReplayClaimEvaluationV1> {
+    let claim = ErasureReplayClaimV1::Exact;
+    Ok(ReplayClaimEvaluatorV1::evaluate(
+        claim,
+        &[ArtifactClaimInputV1 {
+            registration: RegisteredArtifactV1::new(
+                ErasureArtifactClassV1::Export,
+                ErasureReferenceV1::from_digest([201; 32]),
+                ArtifactDataClassV1::StructuralAuditMetadata,
+                None,
+                ErasureReferenceV1::from_digest([202; 32]),
+                ArtifactOptionalityV1::Required,
+                ArtifactTransitionRuleV1::PreserveExact,
+            ),
+            current_claim: claim,
+            state: ArtifactStateV1::Retained,
+        }],
+    )?)
+}
+
+/// The two counterfactual variants: the plan differs only in the value.
+#[derive(Clone, Copy)]
+enum Variant {
+    Ordinary,
+    Adversarial,
+}
+
+impl Variant {
+    const fn value_digest(self) -> Hash {
+        match self {
+            Self::Ordinary => AREA_A_MODERATE_INTERVENTION_DIGEST,
+            Self::Adversarial => AREA_A_ADVERSARIAL_INTERVENTION_DIGEST,
+        }
+    }
+
+    const fn area_a_value(self) -> f64 {
+        match self {
+            Self::Ordinary => AREA_A_MODERATE_VALUE,
+            Self::Adversarial => AREA_A_ADVERSARIAL_VALUE,
+        }
+    }
+}
+
+fn intervention(effective_tick: u64, variant: Variant) -> InterventionV1 {
+    InterventionV1 {
+        intervention_id: [1; 16],
+        target_schema_id: AREA_A_INTERVENTION_SCHEMA_ID,
+        target_entity_id: "body".to_owned(),
+        target_field: AREA_A_INTERVENTION_FIELD.to_owned(),
+        operation: InterventionOperationV1::AssignValue,
+        value_digest: *variant.value_digest().as_bytes(),
+        effective_tick,
+        ordinal: 0,
+        principal_id: "principal:operator".to_owned(),
+        capability: "intervene".to_owned(),
+        consent_epoch: 3,
+        consent_decision_digest: [4; 32],
+        rationale: "what if".to_owned(),
+        provenance_digest: [6; 32],
+    }
+}
+
+/// The plan and the host records it binds.
+struct Host {
+    plan: CounterfactualPlanV1,
+    profile: ExecutionProfileV1,
+    snapshot: TrustPolicySnapshotV1,
+    claim: ReplayClaimEvaluationV1,
+}
+
+fn execution_profile() -> TestResult<ExecutionProfileV1> {
+    let bytes = draft_execution_profile_bytes_v1("deterministic-local-v1")?;
+    Ok(ExecutionProfileV1::from_canonical_cbor(&bytes)?)
+}
+
+fn trust_snapshot() -> TestResult<TrustPolicySnapshotV1> {
+    let bytes = draft_trust_policy_snapshot_bytes_v1()?;
+    Ok(TrustPolicySnapshotV1::from_canonical_cbor(&bytes)?)
+}
+
+fn host(cut: FactualHeadV1, variant: Variant) -> TestResult<Host> {
+    let profile = execution_profile()?;
+    let snapshot = trust_snapshot()?;
+    let plan = sealed_plan(cut, variant, &profile, &snapshot)?;
+    Ok(Host {
+        plan,
+        profile,
+        snapshot,
+        claim: exact_evaluation()?,
+    })
+}
+
+fn sealed_plan(
+    cut: FactualHeadV1,
+    variant: Variant,
+    profile: &ExecutionProfileV1,
+    snapshot: &TrustPolicySnapshotV1,
+) -> TestResult<CounterfactualPlanV1> {
+    let first_tick = cut.tick + 1;
+    let mut plan = CounterfactualPlanV1 {
+        plan_id: [1; 16],
+        room_id: ROOM_ID.to_owned(),
+        room_digest: ROOM_DIGEST,
+        parent_timeline_id: root_id().inner().to_bytes(),
+        parent_cut_seq: cut.last_seq.as_u64(),
+        parent_cut_tick: cut.tick,
+        parent_cut_digest: [4; 32],
+        first_tick,
+        horizon_tick: first_tick + u64::try_from(TICKS - 1)?,
+        interventions: vec![intervention(first_tick, variant)],
+        exogenous_descriptors: Vec::new(),
+        fixed_policy_descriptors: Vec::new(),
+        classification_bundle_digest: *factual_classification_bundle_digest().as_bytes(),
+        unknown_edge_policy: UnknownEdgePolicyV1::Reject,
+        execution_profile: PlanExecutionProfileRefV1::from_execution_profile_v1(profile)?,
+        trust_policy: PlanTrustPolicyRefV1::from_trust_policy_snapshot_v1(snapshot)?,
+        plugin_composition_digest: COMPOSITION_DIGEST,
+        scheduler_digest: [7; 32],
+        numeric_profile_digest: [8; 32],
+        budget_digest: [9; 32],
+        failure_policy_digest: [10; 32],
+        replay_claim: ReplayClaimV1::Exact,
+        previous_plan_digest: None,
+        plan_digest: [0; 32],
+    };
+    plan.plan_digest = plan.digest()?;
+    Ok(plan)
+}
+
+const fn generation() -> ForkGenerationV1 {
+    ForkGenerationV1 {
+        fork: fork_id(),
+        generation: 1,
+    }
+}
+
+/// A Fork cut from the history, with its registry restored at the cut.
+struct Fork<B> {
+    history: History<B>,
+    registry: PluginRegistry,
+    prefix: Vec<Event>,
+}
+
+/// A registry restored over the history through the cut, with that prefix.
+fn restored<B: Backend>(
+    history: &History<B>,
+    plugins: &[SocietyAreaPlugin; 3],
+) -> TestResult<(PluginRegistry, Vec<Event>)> {
+    let through = history.cut.last_seq;
+    let range = SeqRange::bounded(Seq::from_u64(1), through);
+    let prefix = history.store.read(root_id(), range)?;
+    let mut registry = registry(&history.gate, plugins)?;
+    let segment = TimelineHistorySegment::new(root_id(), through);
+    registry.restore_driver_state(&[segment], &prefix)?;
+    Ok((registry, prefix))
+}
+
+fn fork<B: Backend>(plugins: &[SocietyAreaPlugin; 3]) -> TestResult<Fork<B>> {
+    let mut history = factual_history::<B>(plugins)?;
+    let (registry, prefix) = restored(&history, plugins)?;
+    let through = history.cut.last_seq;
+    history.store.create_timeline_with_meta(TimelineMeta {
+        id: fork_id(),
+        ..TimelineMeta::forked_from(root_id(), through, "counterfactual")
+    })?;
+    Ok(Fork {
+        history,
+        registry,
+        prefix,
+    })
+}
+
+/// What one recomputed Fork left.
+#[derive(Debug, PartialEq)]
+struct Recomputed {
+    values: Vec<TickValues>,
+    run: CounterfactualSuffixRunV1,
+    published_graph: [u8; 32],
+    recorded_graph: [u8; 32],
+    observation: Hash,
+}
+
+/// Derive the frontier from a dry run, publish the facts, admit, recompute
+/// the suffix and read back the recorded graph.
+fn recompute<B: Backend>(
+    fork: &mut Fork<B>,
+    host: &Host,
+) -> TestResult<(Recomputed, ValidatedDependencyGraphV1)> {
+    let History { store, cut, .. } = &mut fork.history;
+    let mut stager = RegistryBackedStagerV1::new(
+        &mut fork.registry,
+        fork_id(),
+        fork_ancestry(&*store, fork_id())?,
+        cut.last_seq,
+        fork.prefix.clone(),
+    );
+    let derivation = published(&mut stager, store, &host.plan)?;
+    let admitted = admit_and_recompute(store, host, &mut stager, derivation)?;
+    read_back(&*store, &host.plan, cut.last_seq, admitted)
+}
+
+/// The sealed result of one admitted and recomputed generation.
+struct Admitted {
+    run: CounterfactualSuffixRunV1,
+    published_graph: [u8; 32],
+    observation: Hash,
+}
+
+fn admit_and_recompute<B: Backend>(
+    store: &mut B,
+    host: &Host,
+    stager: &mut RegistryBackedStagerV1<'_>,
+    derivation: CounterfactualFrontierDerivationV1,
+) -> TestResult<Admitted> {
+    let published_graph = derivation.frontier.dependency_graph_digest;
+    let mut coordinator = CounterfactualCoordinatorV1::new(store);
+    let receipt = coordinator.admit(
+        &admission_request(host),
+        &Authority,
+        &mut Precomputed(derivation),
+        stager,
+        &mut GenericForksOnlyV1,
+    )?;
+    let request = CounterfactualSuffixRequestV1 {
+        plan: &host.plan,
+        receipt,
+        fork_append_authority: CounterfactualForkAppendAuthorityV1::Generic,
+        result_id: RESULT_ID,
+        evaluator_identity_digest: EVALUATOR,
+    };
+    Ok(Admitted {
+        run: coordinator.recompute_suffix(&request, stager, &mut GenericForksOnlyV1)?,
+        published_graph,
+        observation: receipt.declared_observation_digest(),
+    })
+}
+
+fn read_back<B: Backend>(
+    store: &B,
+    plan: &CounterfactualPlanV1,
+    cut: Seq,
+    admitted: Admitted,
+) -> TestResult<(Recomputed, ValidatedDependencyGraphV1)> {
+    let graph = recorded_graph(store, plan)?;
+    let recomputed = Recomputed {
+        values: tick_values(store, fork_id(), cut)?,
+        run: admitted.run,
+        published_graph: admitted.published_graph,
+        recorded_graph: dependency_graph_digest_v1(&graph),
+        observation: admitted.observation,
+    };
+    Ok((recomputed, graph))
+}
+
+/// The frontier the dry run derives, with its facts published on the Fork.
+fn published<B: Backend>(
+    stager: &mut RegistryBackedStagerV1<'_>,
+    store: &mut B,
+    plan: &CounterfactualPlanV1,
+) -> TestResult<CounterfactualFrontierDerivationV1> {
+    let derivation = dry_run(stager, &*store, plan)?;
+    publish(store, plan, &derivation)?;
+    Ok(derivation)
+}
+
+fn dry_run<B: Backend>(
+    stager: &mut RegistryBackedStagerV1<'_>,
+    store: &B,
+    plan: &CounterfactualPlanV1,
+) -> TestResult<CounterfactualFrontierDerivationV1> {
+    let declared = declare_generation(
+        stager,
+        store,
+        plan,
+        generation(),
+        (plan.first_tick, plan.parent_cut_seq),
+    )?;
+    let mut source =
+        PrefixSeededFrontierSourceV1::from_declared(ReadView(store), &declared, BOUNDS)?;
+    Ok(source.derive_frontier(plan, FRONTIER_ID, PROVENANCE)?)
+}
+
+fn publish<B: Backend>(
+    store: &mut B,
+    plan: &CounterfactualPlanV1,
+    derivation: &CounterfactualFrontierDerivationV1,
+) -> TestResult {
+    let facts = CounterfactualFactsV1 {
+        plan_digest: Hash::from_bytes(plan.plan_digest),
+        dependency_graph_digest: Hash::from_bytes(derivation.frontier.dependency_graph_digest),
+        trust_epoch: plan.trust_policy.epoch,
+        revocation_epoch: REVOCATION_EPOCH,
+        erasure_epoch: ERASURE_EPOCH,
+    };
+    store.publish_counterfactual_facts(fork_id(), facts)?;
+    Ok(())
+}
+
+fn admission_request(host: &Host) -> CounterfactualAdmissionRequestV1<'_> {
+    CounterfactualAdmissionRequestV1 {
+        plan: &host.plan,
+        fork: fork_id(),
+        fork_append_authority: CounterfactualForkAppendAuthorityV1::Generic,
+        execution_profile: &host.profile,
+        trust_policy: &host.snapshot,
+        preflight: CounterfactualHostPreflightV1 {
+            room_id: ROOM_ID,
+            room_digest: ROOM_DIGEST,
+            plugin_composition_digest: COMPOSITION_DIGEST,
+            frozen_artifacts: &AllPresent,
+            replay_claim: &host.claim,
+        },
+        revocation_epoch: REVOCATION_EPOCH,
+        erasure_epoch: ERASURE_EPOCH,
+        frontier_id: FRONTIER_ID,
+        invalidation_id: INVALIDATION_ID,
+        provenance_digest: PROVENANCE,
+        invalid_checkpoint_digests: &[],
+        invalid_projection_digests: &[],
+    }
+}
+
+fn recorded_graph<B: Backend>(
+    store: &B,
+    plan: &CounterfactualPlanV1,
+) -> TestResult<ValidatedDependencyGraphV1> {
+    let source = RecordedFrontierSourceV1::new(ReadView(store), generation(), BOUNDS);
+    Ok(source.recorded_graph(plan)?)
+}
+
+/// The area signal values after `cut`, one row per Tick.
+fn tick_values<B: EventStore>(
+    store: &B,
+    timeline: TimelineId,
+    cut: Seq,
+) -> TestResult<Vec<TickValues>> {
+    let range = SeqRange::from_seq(Seq::from_u64(cut.as_u64() + 1));
+    let values = store
+        .read(timeline, range)?
+        .iter()
+        .filter(|event| event.event_type.as_str().starts_with("society.signal."))
+        .map(|event| decode_signal(event.payload.as_slice()).map(|signal| signal.value))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(values
+        .chunks_exact(3)
+        .map(|tick| [tick[0], tick[1], tick[2]])
+        .collect())
+}
+
+/// The values a Fork with area A at `a` must reach: B follows A one Tick
+/// later and C follows B one Tick after that.
+fn cascade(a: f64) -> Vec<TickValues> {
+    let b = AREA_B_REACTION_VALUE * a;
+    let c = AREA_C_REACTION_VALUE * b;
+    vec![[a, 0.0, 0.0], [a, b, 0.0], [a, b, c], [a, b, c]]
+}
+
+/// The output node of the area at `position` in `tick`.
+fn output_node<'a>(
+    graph: &'a ValidatedDependencyGraphV1,
+    registry: &PluginRegistry,
+    (tick, position): (u64, usize),
+) -> TestResult<&'a DependencyGraphNodeV1> {
+    let owners = registry.factual_owner_ids();
+    let owner = owners.get(position).ok_or("no owner")?.1.as_str();
+    graph
+        .nodes()
+        .iter()
+        .find(|node| {
+            let at = &node.node;
+            (at.tick, at.owner_id.as_str(), at.output_ordinal) == (tick, owner, 1)
+        })
+        .ok_or_else(|| "the output is not recorded".into())
+}
+
+/// C's output names B's of the Tick before, which names A's of the Tick
+/// before that.
+fn assert_cascade_edges(
+    graph: &ValidatedDependencyGraphV1,
+    registry: &PluginRegistry,
+    first_tick: u64,
+) -> TestResult {
+    let a = output_node(graph, registry, (first_tick, 0))?;
+    let b = output_node(graph, registry, (first_tick + 1, 1))?;
+    let c = output_node(graph, registry, (first_tick + 2, 2))?;
+    assert!(b.input_digests.contains(&a.node.artifact_digest));
+    assert!(c.input_digests.contains(&b.node.artifact_digest));
+    Ok(())
+}
+
+fn run_variant<B: Backend>(
+    plugins: &[SocietyAreaPlugin; 3],
+    variant: Variant,
+) -> TestResult<Recomputed> {
+    let mut fork = fork::<B>(plugins)?;
+    let host = host(fork.history.cut, variant)?;
+    let (recomputed, graph) = recompute(&mut fork, &host)?;
+    assert_eq!(recomputed.run.failure, None);
+    assert_eq!(recomputed.values, cascade(variant.area_a_value()));
+    assert_eq!(recomputed.recorded_graph, recomputed.published_graph);
+    assert_cascade_edges(&graph, &fork.registry, host.plan.first_tick)?;
+    Ok(recomputed)
+}
+
+fn the_cascade_differs_between_the_factual_and_both_forks<B: Backend>() -> TestResult {
+    let plugins = area_plugins();
+    let history = factual_history::<B>(&plugins)?;
+    let factual = tick_values(&history.store, root_id(), history.cut.last_seq)?;
+    assert_eq!(factual, vec![[0.0; 3]; TICKS]);
+    let ordinary = run_variant::<B>(&plugins, Variant::Ordinary)?;
+    let adversarial = run_variant::<B>(&plugins, Variant::Adversarial)?;
+    assert_ne!(ordinary.values, factual);
+    assert_ne!(adversarial.values, factual);
+    assert_ne!(ordinary.values, adversarial.values);
+    assert_eq!(ordinary.observation, adversarial.observation);
+    Ok(())
+}
+
+#[test]
+fn memory_cascades_across_the_three_areas() -> TestResult {
+    the_cascade_differs_between_the_factual_and_both_forks::<MemoryStore>()
+}
+
+#[test]
+fn sqlite_cascades_across_the_three_areas() -> TestResult {
+    the_cascade_differs_between_the_factual_and_both_forks::<SqliteStore>()
+}
+
+#[test]
+fn the_variants_plans_differ_only_in_the_intervention_value() -> TestResult {
+    let cut = FactualHeadV1 {
+        tick: 2,
+        last_seq: Seq::from_u64(7),
+    };
+    let ordinary = host(cut, Variant::Ordinary)?.plan;
+    let mut adversarial = host(cut, Variant::Adversarial)?.plan;
+    assert_ne!(adversarial, ordinary);
+    adversarial.interventions[0].value_digest = ordinary.interventions[0].value_digest;
+    adversarial.plan_digest = ordinary.plan_digest;
+    assert_eq!(adversarial, ordinary);
+    Ok(())
+}
+
+/// Two independent hosts, with their own stores, Event IDs and wall times,
+/// that hold the same factual history reach the same checkpoints, result and
+/// graph digests.
+#[test]
+fn independent_hosts_reach_identical_authoritative_digests() -> TestResult {
+    let plugins = area_plugins();
+    let memory = run_variant::<MemoryStore>(&plugins, Variant::Adversarial)?;
+    let sqlite = run_variant::<SqliteStore>(&plugins, Variant::Adversarial)?;
+    assert_eq!(memory, sqlite);
+    Ok(())
+}
