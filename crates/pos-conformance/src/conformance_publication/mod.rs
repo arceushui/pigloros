@@ -394,7 +394,8 @@ pub struct ConformanceTrustBundleV1<'a> {
     pub policy_chain: &'a [&'a [u8]],
     /// In any order.
     pub trust_policy_snapshots: &'a [&'a [u8]],
-    /// The nodes of the chain's revocation sets, in any order. The store does not keep them.
+    /// The nodes of the chain's revocation sets, in any order. The store keeps those the
+    /// chain's revocation roots reach.
     pub revocation_nodes: &'a [&'a [u8]],
     pub pins: ConformanceTrustPinsV1,
 }
@@ -541,7 +542,6 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         if self.is_published(&writing, &index)? {
             return Ok(published(PublicationOutcomeV1::AlreadyPublished, anchor));
         }
-        self.drop_unlisted_index(index.report_digest, &index_bytes)?;
         let mut content = object_content(input, &index);
         content.push((
             StoreEntryV1::ReportIndex(index.report_digest),
@@ -593,19 +593,18 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         Ok(false)
     }
 
-    /// Delete the index a stopped publication left for a report the manifest does not list, when
-    /// it is not the one being published.
+    /// Delete the index a stopped publication left at `entry` when it is not the one being
+    /// published. The manifest must not list the report.
     fn drop_unlisted_index(
         &mut self,
-        report_digest: [u8; 32],
+        entry: &StoreEntryV1,
         index_bytes: &[u8],
     ) -> Result<(), ConformancePublicationErrorV1> {
-        let entry = StoreEntryV1::ReportIndex(report_digest);
         match self
             .store
-            .read(&entry, MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1)?
+            .read(entry, MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1)?
         {
-            Some(stored) if stored != index_bytes => self.store.remove(&entry),
+            Some(stored) if stored != index_bytes => self.store.remove(entry),
             _ => Ok(()),
         }
     }

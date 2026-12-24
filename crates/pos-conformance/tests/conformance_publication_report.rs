@@ -461,6 +461,32 @@ fn an_unlisted_index_of_an_older_policy_is_replaced_and_a_listed_one_conflicts()
     Ok(())
 }
 
+#[test]
+fn a_refusal_at_signing_leaves_a_stale_index_and_the_whole_store_as_they_were() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let mut publisher = sandbox.publisher()?;
+    let inputs = Inputs::new()?;
+    stop_before_the_checkpoint(&sandbox, &mut publisher, &inputs)?;
+    let digest = inputs.report.report_digest;
+    let stale = fs::read(index_path(&sandbox, &digest))?;
+
+    // Another signer over the same report gives another index, and its window outlives its trust.
+    let mut second_signer = Inputs::build(LIMITATIONS, 8, |_| {})?;
+    "2027-03-01T00:00:01Z".clone_into(&mut second_signer.valid_through);
+    let before = tree_snapshot(&sandbox.path("store"))?;
+    assert_eq!(
+        publish(&sandbox, &mut publisher, &second_signer)?.err(),
+        Some(Error::HistoryCheckpointValidity)
+    );
+    assert_eq!(tree_snapshot(&sandbox.path("store"))?, before);
+
+    VALID_THROUGH.clone_into(&mut second_signer.valid_through);
+    let receipt = publish(&sandbox, &mut publisher, &second_signer)??;
+    assert_eq!(receipt.outcome, PublicationOutcomeV1::Published);
+    assert_ne!(fs::read(index_path(&sandbox, &digest))?, stale);
+    Ok(())
+}
+
 /// A store that refuses every removal.
 struct RefusingRemovals(FilesystemPublicationStoreV1);
 

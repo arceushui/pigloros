@@ -4,8 +4,8 @@
 pub mod support;
 
 use pos_conformance::conformance_publication::{
-    ConformancePublicationErrorV1, EvaluatorReleaseErrorV1,
-    MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
+    ConformancePublicationErrorV1, ConformancePublicationStorePortV1, EvaluatorReleaseErrorV1,
+    FilesystemPublicationStoreV1, MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
 };
 use pos_conformance::{
     ClaimLayerV1, ConformanceArtifactKindV1, ConformanceConflictKindV1,
@@ -413,6 +413,29 @@ fn a_refusal_is_one_line_on_stderr_with_exit_one() -> TestResult {
     ]))?;
     assert_eq!(endless.code, Some(1));
     assert!(endless.stderr.contains("size bound"), "{}", endless.stderr);
+    Ok(())
+}
+
+#[test]
+fn a_writer_is_refused_with_exit_one_while_another_handle_holds_the_lock() -> TestResult {
+    let cli = Cli::new()?;
+    let store = cli.file("store");
+    cli.init(&store)?;
+    let mut holder = FilesystemPublicationStoreV1::open_v1(Path::new(&store))?;
+    let held = holder.lock_writer()?;
+    let refused = cli.publish_report(&store)?;
+    assert_eq!(refused.code, Some(1));
+    assert_eq!(
+        refused.stderr,
+        format!(
+            "refused: {}\n",
+            ConformancePublicationErrorV1::StoreWriterBusy
+        )
+    );
+    assert!(refused.stdout.is_empty());
+    drop(held);
+    let published = cli.publish_report(&store)?;
+    assert_eq!(published.code, Some(0), "{}", published.stderr);
     Ok(())
 }
 

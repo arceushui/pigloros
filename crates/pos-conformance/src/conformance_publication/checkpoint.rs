@@ -510,6 +510,9 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
 
     /// Sign the checkpoint after `writing` over `update`, then write `content`, the new manifest
     /// nodes and last the checkpoint, which commits them.
+    ///
+    /// A report index in `content` belongs to a report the manifest does not list, so a different
+    /// stored one is replaced. Nothing is removed before the checkpoint is signed.
     pub(super) fn commit<R: KeyRegistrySigningPortV1>(
         &mut self,
         writing: &Writing<'_>,
@@ -537,6 +540,9 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             .into_iter()
             .map(|(digest, bytes)| (StoreEntryV1::ManifestNode(digest), Cow::Owned(bytes)));
         for (entry, bytes) in content.into_iter().chain(nodes) {
+            if matches!(entry, StoreEntryV1::ReportIndex(_)) {
+                self.drop_unlisted_index(&entry, &bytes)?;
+            }
             self.put(entry, &bytes)?;
         }
         let anchor = ConformanceHistoryAnchorV1::of(&next);

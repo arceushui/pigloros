@@ -555,6 +555,51 @@ fn a_tombstone_under_another_retention_record_is_a_conflict() -> TestResult {
 }
 
 #[test]
+fn a_tombstone_left_by_a_stopped_removal_is_refused_for_another_retention_record() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let mut publisher = failing(&sandbox, 0)?;
+    let inputs = Inputs::new()?;
+    let mut store = FilesystemPublicationStoreV1::open_v1(&sandbox.path("store"))?;
+    let name = orphan_fixture_bundle(&mut store, b"fixture bundle")?;
+    let first = retention(ArtifactKind::FixtureBundle, name)?;
+    let second = ConformanceRetentionV1::new(name, ArtifactKind::FixtureBundle, "2025-06-01", 0)?;
+    let history = ConformanceHistoryV1::new(PROFILE)
+        .append(Kind::Retention, first.record_digest)
+        .append(Kind::Retention, second.record_digest);
+    publish_records(
+        &sandbox,
+        &mut publisher,
+        &inputs,
+        &history,
+        &[&first.to_canonical_cbor()?, &second.to_canonical_cbor()?],
+    )?;
+    assert_eq!(
+        remove(&sandbox, &mut publisher, &first, PROFILE, "2027-06-01", 2)?.err(),
+        Some(Error::StoreRead)
+    );
+    // Dropping the newest checkpoint leaves the tombstone file unbound.
+    fs::remove_dir_all(
+        sandbox
+            .path("store")
+            .join("checkpoints")
+            .join(sandbox.anchor()?.sequence.to_string()),
+    )?;
+
+    let before = tree_snapshot(&sandbox.path("store"))?;
+    let mut resumed = resume_publisher(&sandbox)?;
+    assert_eq!(
+        remove(&sandbox, &mut resumed, &second, PROFILE, "2027-06-01", 2)?.err(),
+        Some(Error::DigestConflict(StoreEntryV1::Removal {
+            artifact_kind: ArtifactKind::FixtureBundle,
+            artifact_digest: name,
+        }))
+    );
+    assert_eq!(tree_snapshot(&sandbox.path("store"))?, before);
+    assert!(object_dir(&sandbox, "fixture-bundle", &name).exists());
+    Ok(())
+}
+
+#[test]
 fn a_swapped_retention_record_is_refused_before_its_kind_is_judged() -> TestResult {
     let (sandbox, mut publisher, inputs, mut store) = empty()?;
     let name = orphan_fixture_bundle(&mut store, b"fixture bundle")?;
