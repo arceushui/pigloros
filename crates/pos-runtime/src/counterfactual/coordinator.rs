@@ -45,7 +45,10 @@
 //!     declares the Tick either as records or as Driver steps (see
 //!     [`CounterfactualStagedTickV1`]); this seam resolves the steps against
 //!     the Fork's inherited prefix and the Ticks its generation already
-//!     recorded, and assembles their record, all before any store call.
+//!     recorded, and assembles their record, all before any store call. The
+//!     digest of the stager's declared Intervention targets and per-Driver
+//!     observation (verified-prefix flag and Event subscriptions) is read
+//!     before the Tick is staged, and the receipt binds it.
 //!
 //! Only then does it make exactly one
 //! [`CounterfactualDependencyRecordingPortV1::commit_counterfactual_invalidation_with_dependencies`]
@@ -119,6 +122,7 @@ use ulid::Ulid;
 use crate::driver::{DeclaredOutputV1, DirectInputRefV1, StepOutput};
 
 use super::carry::{PlanRootV1, ProvisionalCarryV1};
+use super::declared_observation::{declared_observation_digest_v1, DeclaredObservationV1};
 use super::host_ports::CounterfactualEventReadPortV1;
 
 /// `SIV1` artifact class of every invalidated endogenous output.
@@ -490,6 +494,9 @@ impl CounterfactualStagedTickV1 {
 /// `recompute_suffix`, and it is the only producer of a Tick's declaration. A
 /// Driver or Plugin declares through the steps form of
 /// [`CounterfactualStagedTickV1`]; the stager never receives a store.
+///
+/// A stager returns the same declared targets and Driver observations for its
+/// whole life.
 pub trait CounterfactualDeclaringTickStagerV1 {
     /// Stage the ordered Event drafts and the declared dependencies of one
     /// Tick from staged inputs only.
@@ -500,6 +507,22 @@ pub trait CounterfactualDeclaringTickStagerV1 {
         &mut self,
         inputs: &CounterfactualTickInputsV1<'_>,
     ) -> Result<CounterfactualStagedTickV1, CounterfactualTickFailureV1>;
+
+    /// What this stager's Drivers are declared to observe.
+    ///
+    /// It lists the Intervention targets this stager delivers, in its
+    /// declaration order, and each Driver's verified-prefix flag and Event
+    /// subscriptions, one entry per Driver in registration order.
+    fn declared_observation(&self) -> DeclaredObservationV1;
+}
+
+/// The declared-observation digest of `stager`.
+pub(super) fn stager_observation_digest(stager: &impl CounterfactualDeclaringTickStagerV1) -> Hash {
+    let observation = stager.declared_observation();
+    declared_observation_digest_v1(
+        &observation.intervention_targets,
+        &observation.driver_observations,
+    )
 }
 
 /// Availability of one frozen artifact with the plan's exact digest.
@@ -669,18 +692,21 @@ impl<'s, S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
     where
         S: ClassifiedCounterfactualStorePortV1 + FactualPrefixReadPortV1,
     {
+        let observation = stager_observation_digest(stager);
         match request.fork_append_authority {
             CounterfactualForkAppendAuthorityV1::Generic => self.admit_through(
                 request,
                 authority,
                 frontier_source,
                 &mut RecordingSeamV1(stager),
+                observation,
             ),
             CounterfactualForkAppendAuthorityV1::ClassifiedAdmission => self.admit_through(
                 request,
                 authority,
                 frontier_source,
                 &mut ClassifiedSeamV1::new(stager, resolver, request.plan),
+                observation,
             ),
         }
     }
@@ -693,6 +719,7 @@ impl<'s, S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
         authority: &impl CounterfactualInterventionAuthorityV1,
         frontier_source: &mut impl CounterfactualFrontierSourceV1,
         seam: &mut M,
+        observation: Hash,
     ) -> Result<CounterfactualGenerationReceiptV1, CounterfactualAdmissionErrorV1> {
         let plan = request.plan;
         plan.validate()
@@ -741,6 +768,7 @@ impl<'s, S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
                                 evictions: invalidation.evictions,
                                 first_tick: tick,
                                 first_tick_drafts: drafts,
+                                declared_observation_digest: observation,
                             },
                         )
                     },

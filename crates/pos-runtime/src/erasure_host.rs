@@ -15427,6 +15427,7 @@ mod tests {
                 evictions: vec![lending_hash(12)],
                 first_tick: 17,
                 first_tick_drafts: lending_batch()?,
+                declared_observation_digest: pos_core::Hash::from_bytes([9; 32]),
             },
         )
         .map_err(|error| format!("{error:?}"))
