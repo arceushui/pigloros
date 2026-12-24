@@ -24,5 +24,9 @@ ciborium = { workspace = true }
 blake3 = { workspace = true }
 pos-runtime = { path = "../../crates/pos-runtime", features = ["test-support"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+pos-conformance = { path = "../../crates/pos-conformance" }
+pos-store = { path = "../../crates/pos-store", features = ["test-support"] }
+
 [lints]
 workspace = true
