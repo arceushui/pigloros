@@ -258,14 +258,13 @@ fn the_commit_publishes_and_retains_the_whole_initialization() -> TestResult {
     let domain = &case.domain.world.domain;
     assert_eq!(domain.inventory_generation, 1);
     assert_eq!(domain.native_producer_ordinal, 1);
-    // ADR-129 revision 13, R13.1(5): the context holds F_q = 8n for its
-    // two members.
+    // The context holds F_q = 10n for its two members.
     let context = domain.erasure_contexts.get(&target()).copied();
     assert_eq!(
         context.map(|context| (context.members, context.active_pairs)),
         Some((2, 0))
     );
-    assert_eq!(context.map(CommunityErasureContextV1::reserve), Some(16));
+    assert_eq!(context.map(CommunityErasureContextV1::reserve), Some(20));
     // R13.1(2): the batch's ten community rows, two targets each, are
     // counted in the publishing commit.
     assert_eq!(domain.store.erasure_counts_for_test(target()), (10, 20));
@@ -752,12 +751,12 @@ impl Case {
 }
 
 /// ADR-129 revision 13, R13.1(3) and revision 14, RN.3, for `initialize`:
-/// the context adds `5n` rows and `F_q`'s `4n` rows to T's `rows(T)`. The
-/// two members of the fixture add 18: T at 4,096 - 18 consented rows
+/// the context adds `5n` rows and `F_q`'s `5n` rows to T's `rows(T)`. The
+/// two members of the fixture add 20: T at 4,096 - 20 consented rows
 /// initializes, one more row refuses with 14 and nothing is staged.
 #[test]
 fn initialize_checks_the_rows_bound_with_its_quarantine_rows() -> TestResult {
-    for (rows, allowed) in [(4096 - 18, true), (4096 - 17, false)] {
+    for (rows, allowed) in [(4096 - 20, true), (4096 - 19, false)] {
         let roster = Roster::release_one()?;
         let mut case = Case::owned(&roster)?;
         let consented = (0..rows)
@@ -781,8 +780,8 @@ fn initialize_checks_the_rows_bound_with_its_quarantine_rows() -> TestResult {
 
 /// R13.1(3): the targets line holds the actor's targets, its pending
 /// reservations, the existing contexts' `F_q`, the `5n` rows at two targets
-/// each and the new context's `8n` targets: 20 + 16 more for two members.
-/// One existing one-member context holds 8 more targets.
+/// each and the new context's `10n` targets: 20 + 20 more for two members.
+/// One existing one-member context holds 10 more targets.
 #[test]
 fn initialize_checks_the_targets_line_with_its_quarantine_targets() -> TestResult {
     let line = COMMUNITY_ERASURE_TARGET_LINE_V1;
@@ -793,11 +792,11 @@ fn initialize_checks_the_targets_line_with_its_quarantine_targets() -> TestResul
         domain.count_erasure_context(target(), 1);
         let base = domain.erasure_budget(target())?.actors[0].targets;
         // Community rows cost two targets each.
-        let filled = (line - 36 - 8 - base) / 2;
+        let filled = (line - 40 - 10 - base) / 2;
         domain
             .store
             .bind_erasure_rows_for_test(target(), community_rows(1_000, filled)?);
-        let slack = line - 36 - 8 - base - 2 * filled;
+        let slack = line - 40 - 10 - base - 2 * filled;
         // A pending reservation holds the rest, and one target more.
         domain.pending_reservations.insert(
             (target(), [9; 16]),
@@ -856,7 +855,7 @@ fn the_budget_check_holds_for_every_actor_of_the_scope() -> TestResult {
             .map(|actor| actor.targets)
             .ok_or("the child's owner is in its scope")?;
         assert_eq!(scope.actors.len(), 2);
-        let room = line - 36 - base;
+        let room = line - 40 - base;
         let (filled, held) = if via_rows { (room / 2, 0) } else { (0, room) };
         domain
             .store
@@ -894,9 +893,9 @@ fn initialize_checks_every_affected_timeline() -> TestResult {
             fork_point: Some((target(), Seq::ZERO)),
             ..TimelineMeta::root("child")
         })?;
-        // One member's context on the child holds four rows.
+        // One member's context on the child holds five rows.
         domain.count_erasure_context(child, 1);
-        let free = 4096 - 4 + held;
+        let free = 4096 - 5 + held;
         let rows = (0..free)
             .map(|seed| erasure_row("budget", ArtifactDataClassV1::ConsentedSharedData, 0, seed))
             .collect::<Fallible<Vec<_>>>()?;
