@@ -1,5 +1,3 @@
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
-
 use ciborium::value::Value;
 use pos_core::{
     ForkAdmissionAuthorityCodecErrorV1, ForkAdmissionErrorV1, ForkAdmissionHostRecordV1,

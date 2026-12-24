@@ -90,6 +90,10 @@ const READ_CAPACITY: usize = QUEUE_CAPACITY - RESERVED_WRITE_CAPACITY;
 const READ_BURST: u8 = 8;
 const COMMAND_DEADLINE: Duration = Duration::from_secs(5);
 pub(crate) const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
+/// The command and shutdown deadline of a harness Gateway, whose disk may be
+/// slow: closing a store took 12 s with every `fsync` delayed by 6 s. It stays
+/// below the 57 s watchdog of the Air-Gapped non-interference guest.
+const HARNESS_DEADLINE: Duration = Duration::from_secs(30);
 const OWNTRACKS_RATE_BURST: u8 = 5;
 const OWNTRACKS_RATE_KEYS_MAXIMUM: usize = 64;
 const OWNTRACKS_RATE_STATE_TTL: Duration = Duration::from_mins(15);
@@ -1217,8 +1221,33 @@ impl StoreExecutor {
         host: ErasureExecutionHostV1,
         permit: ConsentAppendPermit,
     ) -> Result<Self, CoreError> {
+        Self::new_with_host_deadlines(host, permit, COMMAND_DEADLINE, SHUTDOWN_DEADLINE)
+    }
+
+    /// [`Self::new_with_erasure_host`] for a harness, with [`HARNESS_DEADLINE`].
+    pub(crate) fn new_with_harness_host(
+        host: ErasureExecutionHostV1,
+        permit: ConsentAppendPermit,
+    ) -> Result<Self, CoreError> {
+        Self::new_with_host_deadlines(host, permit, HARNESS_DEADLINE, HARNESS_DEADLINE)
+    }
+
+    fn new_with_host_deadlines(
+        host: ErasureExecutionHostV1,
+        permit: ConsentAppendPermit,
+        command_deadline: Duration,
+        shutdown_deadline: Duration,
+    ) -> Result<Self, CoreError> {
         Self::bind_host(host, permit).map(|(host, host_timelines)| {
-            Self::spawn(ExecutorStore::Host(host, None), None, host_timelines)
+            Self::spawn_with_deadlines(
+                ExecutorStore::Host(host, None),
+                None,
+                host_timelines,
+                command_deadline,
+                shutdown_deadline,
+                #[cfg(test)]
+                None,
+            )
         })
     }
 
@@ -1434,6 +1463,13 @@ impl StoreExecutor {
 
     fn command_deadline(&self) -> Duration {
         self.control.command_deadline
+    }
+
+    /// The command and shutdown deadlines.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn deadlines_for_test(&self) -> (Duration, Duration) {
+        (self.command_deadline(), self.control.shutdown_deadline)
     }
 
     fn current_state(&self) -> LifecycleState {
