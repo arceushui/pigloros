@@ -2,6 +2,7 @@
 //!
 //! Keys are repository test keys: seeds 7 and 8 are admitted for report signing, seed 6 is not.
 
+use super::revocations::recorded_nodes;
 use super::{current_archives, TestResult};
 use ed25519_dalek::{Signer as _, SigningKey};
 use pos_conformance::conformance_publication::{
@@ -13,9 +14,10 @@ use pos_conformance::conformance_publication::{
 };
 use pos_conformance::{
     sign_report_attestation_v1, BundleMemberRoleV1, BundleModeV1, CaseOutcomeStatusV1,
-    CaseOutcomeV1, ClaimLayerV1, ConformanceBundleV1, ConformanceProfileV1, ConformanceReportV1,
-    ConformanceTrustAnchorV1, ConformanceTrustPolicyV1, ExecutionModeV1, ImplementationIdentityV1,
-    IndependenceEvidenceV1, RedactionStateV1, ReplayClaimV1, ReportAttestationArtifactsV1,
+    CaseOutcomeV1, ClaimLayerV1, ConformanceBundleV1, ConformanceHistoryV1, ConformanceProfileV1,
+    ConformanceReportV1, ConformanceTrustAnchorV1, ConformanceTrustPolicyV1, ExecutionModeV1,
+    ImplementationIdentityV1, IndependenceEvidenceV1, RedactionStateV1, ReplayClaimV1,
+    ReportAttestationArtifactsV1,
 };
 use pos_core::{KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1};
 use pos_crypto::dsse::key_id_v1;
@@ -29,6 +31,16 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
+
+/// The CHS1 bytes of the newest segment of a history, which are the whole history when it fits
+/// one segment.
+///
+/// # Errors
+/// Returns the history's validation error, or a refusal of an empty history.
+pub fn chs1(history: &ConformanceHistoryV1) -> TestResult<Vec<u8>> {
+    let newest = history.segments()?.pop().ok_or("an empty history")?;
+    Ok(newest.to_canonical_cbor()?)
+}
 
 pub const SUBJECT_ARTIFACT: &[u8] = b"subject artifact";
 pub const EVALUATOR_BINARY: &[u8] = b"evaluator binary";
@@ -102,6 +114,12 @@ pub fn other_signer() -> SigningKey {
     SigningKey::from_bytes(&[8; 32])
 }
 
+/// The admitted history signing key.
+#[must_use]
+pub fn history_signer() -> SigningKey {
+    SigningKey::from_bytes(&[10; 32])
+}
+
 /// The operator key that signs trust policies.
 #[must_use]
 pub fn operator() -> SigningKey {
@@ -114,8 +132,10 @@ pub fn signer_key_id() -> [u8; 32] {
     key_id_v1(&signer().verifying_key())
 }
 
-/// A CTP1 policy (epoch 1, no predecessor) over the fixture TPS1 snapshot that admits seeds 7
-/// and 8 for report signing, after `edit` and an operator signature.
+/// The operator-signed CTP1 policy (epoch 1) over the fixture TPS1 snapshot, after `edit`.
+///
+/// It admits seeds 7 and 8 for report signing, seed 9 for evaluator releases, seed 10 for
+/// history signing, seed 11 for trap reproduction and seed 12 for non-interference evidence.
 ///
 /// # Errors
 /// Returns the error of the first step that fails.
@@ -132,11 +152,15 @@ pub fn policy_bytes(edit: impl FnOnce(&mut ConformanceTrustPolicyV1)) -> TestRes
         trust_policy_snapshot_digest: *blake3::hash(&fixture()?.snapshot).as_bytes(),
         evaluator_release_roots: vec![SigningKey::from_bytes(&[9; 32]).verifying_key().to_bytes()],
         report_signing_roots: roots,
-        revoked_key_ids: Vec::new(),
-        revoked_evaluator_binary_digests: Vec::new(),
-        revoked_report_digests: Vec::new(),
+        history_signing_roots: vec![history_signer().verifying_key().to_bytes()],
+        trap_reproduction_roots: vec![SigningKey::from_bytes(&[11; 32]).verifying_key().to_bytes()],
+        non_interference_evidence_roots: vec![SigningKey::from_bytes(&[12; 32])
+            .verifying_key()
+            .to_bytes()],
+        revocation_set_root: None,
         minimum_evaluator_protocol_version: "1.0.0".to_owned(),
         offline_valid_through: VALID_THROUGH.to_owned(),
+        next_operator_public_key: None,
         operator_signature: [0; 64],
     };
     edit(&mut policy);
@@ -319,7 +343,7 @@ pub struct Inputs {
     pub evaluator_release: Vec<u8>,
     pub limitations: Vec<u8>,
     pub chain: Vec<Vec<u8>>,
-    pub snapshot: Vec<u8>,
+    pub snapshots: Vec<Vec<u8>>,
     pub pins: ConformanceTrustPinsV1,
 }
 
@@ -365,7 +389,7 @@ impl Inputs {
             evaluator: EVALUATOR_BINARY.to_vec(),
             evaluator_release: standard_release_envelope()?,
             limitations: limitations.to_vec(),
-            snapshot: fixture.snapshot.clone(),
+            snapshots: vec![fixture.snapshot.clone()],
             pins: pins(&policy, TRUSTED_UTC_SECOND)?,
             chain: vec![policy],
         })
@@ -374,9 +398,12 @@ impl Inputs {
     /// Run `use_bundle` over the trust bundle of these inputs.
     pub fn with_bundle<R>(&self, use_bundle: impl FnOnce(&ConformanceTrustBundleV1<'_>) -> R) -> R {
         let chain: Vec<&[u8]> = self.chain.iter().map(Vec::as_slice).collect();
+        let snapshots: Vec<&[u8]> = self.snapshots.iter().map(Vec::as_slice).collect();
+        let nodes = recorded_nodes();
         use_bundle(&ConformanceTrustBundleV1 {
             policy_chain: &chain,
-            trust_policy_snapshot: &self.snapshot,
+            trust_policy_snapshots: &snapshots,
+            revocation_nodes: &nodes,
             pins: self.pins,
         })
     }
@@ -655,11 +682,6 @@ pub fn forge_publish(store: &mut FilesystemPublicationStoreV1, inputs: &Inputs) 
             report.limitations_digest,
             &inputs.limitations,
         ),
-        (
-            PublishedObjectKindV1::TrustSnapshot,
-            name(&inputs.snapshot),
-            &inputs.snapshot,
-        ),
     ];
     let policies: Vec<[u8; 32]> = inputs.chain.iter().map(|policy| name(policy)).collect();
     objects.extend(
@@ -667,6 +689,17 @@ pub fn forge_publish(store: &mut FilesystemPublicationStoreV1, inputs: &Inputs) 
             .iter()
             .zip(&inputs.chain)
             .map(|(digest, policy)| (PublishedObjectKindV1::TrustPolicy, *digest, policy)),
+    );
+    let snapshots: Vec<[u8; 32]> = inputs
+        .snapshots
+        .iter()
+        .map(|snapshot| name(snapshot))
+        .collect();
+    objects.extend(
+        snapshots
+            .iter()
+            .zip(&inputs.snapshots)
+            .map(|(digest, snapshot)| (PublishedObjectKindV1::TrustSnapshot, *digest, snapshot)),
     );
     for (kind, digest, bytes) in objects {
         store.create(
@@ -684,7 +717,7 @@ pub fn forge_publish(store: &mut FilesystemPublicationStoreV1, inputs: &Inputs) 
         evaluator_release_object: name(&inputs.evaluator_release),
         limitations_object: report.limitations_digest,
         trust_policy_objects: policies,
-        trust_snapshot_object: name(&inputs.snapshot),
+        trust_snapshot_objects: snapshots,
         signer_key_id: signer_key_id(),
         claim_layers: vec![ClaimLayerV1::ArtifactIntegrity],
         evidence_class: EvidenceClassV1::LocalRelaxationEngineeringEvidence,

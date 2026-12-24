@@ -1,7 +1,7 @@
 use std::fmt::Debug;
 use std::io::Write as _;
 
-use pos_core::{EntityId, ErasureRecoveryLimitsV1, EventId};
+use pos_core::{EntityId, ErasureRecoveryLimitsV1, EventId, TimelineId};
 use pos_store::StoreConfig;
 
 use super::*;

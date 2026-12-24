@@ -272,6 +272,9 @@ impl Cursor<'_> {
                     b"ConformanceReportSigning" => KeyRoleV1::ConformanceReportSigning,
                     b"CommunityArtifactEncryption" => KeyRoleV1::CommunityArtifactEncryption,
                     b"ConformanceHistorySigning" => KeyRoleV1::ConformanceHistorySigning,
+                    b"ConformanceTrapReproductionSigning" => {
+                        KeyRoleV1::ConformanceTrapReproductionSigning
+                    }
                     _ => return Err(Error::InvalidSnapshot),
                 };
                 context.materialize(1).map(|()| role)
