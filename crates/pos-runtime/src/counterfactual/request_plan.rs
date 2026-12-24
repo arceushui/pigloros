@@ -34,6 +34,7 @@ const VALUE_DOMAIN: &[u8] = b"PiglorOS.GatewayInterventionValue.v1\0";
 const INTERVENTION_PROVENANCE_DOMAIN: &[u8] = b"PiglorOS.GatewayInterventionProvenance.v1\0";
 const FORK_PROVENANCE_DOMAIN: &[u8] = b"PiglorOS.GatewayForkProvenance.v1\0";
 const CBOR_NEGATIVE_MAJOR: u8 = 1 << 5;
+const CBOR_ARGUMENT_MASK: u8 = 0b0001_1111;
 
 /// Why a request plan cannot be derived.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -222,12 +223,40 @@ pub fn intervention_value_cbor_v1(value_micro: i64) -> Vec<u8> {
     out
 }
 
+/// The value behind the canonical CBOR bytes of an Intervention value.
+///
+/// Returns `None` for any bytes that [`intervention_value_cbor_v1`] does not
+/// produce, including non-canonical heads and trailing bytes.
+#[must_use]
+pub fn intervention_value_micro_from_cbor_v1(bytes: &[u8]) -> Option<i64> {
+    let (&head, tail) = bytes.split_first()?;
+    let mut argument = [0; 8];
+    argument[7] = head & CBOR_ARGUMENT_MASK;
+    let start = argument.len().checked_sub(tail.len())?;
+    argument[start..].copy_from_slice(tail);
+    let magnitude = i64::try_from(u64::from_be_bytes(argument)).ok()?;
+    let value = if head & CBOR_NEGATIVE_MAJOR == 0 {
+        magnitude
+    } else {
+        !magnitude
+    };
+    (intervention_value_cbor_v1(value) == bytes).then_some(value)
+}
+
 /// The digest INT1 records for an Intervention value.
 #[must_use]
 pub fn intervention_value_digest_v1(value_micro: i64) -> [u8; 32] {
+    intervention_value_digest_of_bytes_v1(&intervention_value_cbor_v1(value_micro))
+}
+
+/// The digest INT1 records for the canonical bytes of an Intervention value.
+///
+/// The bytes are hashed as given; this does not check that they are canonical.
+#[must_use]
+pub fn intervention_value_digest_of_bytes_v1(value_bytes: &[u8]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(VALUE_DOMAIN);
-    hasher.update(&intervention_value_cbor_v1(value_micro));
+    hasher.update(value_bytes);
     *hasher.finalize().as_bytes()
 }
 

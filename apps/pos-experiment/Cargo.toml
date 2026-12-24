@@ -150,6 +150,10 @@ pos-reference = { path = "../../crates/pos-reference", features = [
 ] }
 pos-plugin-agent = { path = "../../plugins/agent" }
 pos-plugin-rule-agent = { path = "../../plugins/entities/rule-agent" }
+# The counterfactual cascade tests drive the three area Drivers.
+pos-plugin-society = { path = "../../plugins/society", features = [
+  "installed-factory",
+] }
 pos-plugin-synthetic-obs = { path = "../../plugins/observations/synthetic" }
 rusqlite = { workspace = true }
 tempfile = "3"

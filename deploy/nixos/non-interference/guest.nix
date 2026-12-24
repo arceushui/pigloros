@@ -26,60 +26,50 @@ let
 
   staticRustFlags = "-C target-feature=+crt-static -C link-arg=-L${pkgs.glibc.static}/lib";
 
-  niBinaries = rustPlatform.buildRustPackage {
-    pname = "pos-ni-air-gapped-binaries";
-    version = "0";
-    src = source;
-    cargoLock.lockFile = repository + "/Cargo.lock";
-    cargoBuildFlags = [
-      "--package"
-      "pos-experiment"
-      "--bin"
-      "pos-ni-air-gapped-subject"
-      "--bin"
-      "pos-ni-g-ops-worker"
-      "--bin"
-      "pos-ni-air-gapped-driver"
-    ];
-    buildFeatures = [ "test-support" ];
-    env.RUSTFLAGS = staticRustFlags;
-    auditable = false;
-    doCheck = false;
+  sharedPrograms = import ../rust-programs.nix {
+    inherit
+      lib
+      pkgs
+      rustPlatform
+      source
+      ;
+    cargoLockFile = repository + "/Cargo.lock";
   };
 
-  sandboxdRelease = rustPlatform.buildRustPackage {
-    pname = "pos-sandboxd";
-    version = "0";
-    src = source;
-    cargoLock.lockFile = repository + "/Cargo.lock";
-    cargoBuildFlags = [
-      "--package"
-      "pos-sandboxd"
-      "--bin"
-      "pos-sandboxd"
-    ];
-    env.RUSTFLAGS = staticRustFlags;
-    auditable = false;
-    doCheck = false;
-    meta.mainProgram = "pos-sandboxd";
+  staticPrograms = sharedPrograms {
+    name = "piglor-non-interference-static-programs";
+    rustflags = staticRustFlags;
+    programs = {
+      niBinaries = {
+        pname = "pos-ni-air-gapped-binaries";
+        package = "pos-experiment";
+        bins = [
+          "pos-ni-air-gapped-subject"
+          "pos-ni-g-ops-worker"
+          "pos-ni-air-gapped-driver"
+        ];
+        features = [ "test-support" ];
+      };
+      sandboxdRelease = {
+        pname = "pos-sandboxd";
+        package = "pos-sandboxd";
+      };
+    };
   };
 
-  sandboxdConformance = rustPlatform.buildRustPackage {
-    pname = "pos-sandboxd-conformance";
-    version = "0";
-    src = source;
-    cargoLock.lockFile = repository + "/Cargo.lock";
-    cargoBuildFlags = [
-      "--package"
-      "pos-sandboxd"
-      "--bin"
-      "pos-sandboxd-conformance"
-    ];
-    buildFeatures = [ "test-support" ];
-    auditable = false;
-    doCheck = false;
-    meta.mainProgram = "pos-sandboxd-conformance";
+  defaultPrograms = sharedPrograms {
+    name = "piglor-non-interference-programs";
+    programs = {
+      sandboxdConformance = {
+        pname = "pos-sandboxd-conformance";
+        package = "pos-sandboxd";
+        features = [ "test-support" ];
+      };
+    };
   };
+
+  inherit (staticPrograms) niBinaries sandboxdRelease;
+  inherit (defaultPrograms) sandboxdConformance;
 
   niDdi =
     pkgs.runCommand "piglor-non-interference-ddi"

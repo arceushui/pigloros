@@ -19,6 +19,17 @@ pub const FORWARDED_ENVIRONMENT: &[&str] = if cfg!(coverage) {
 
 pub const RUNTIME_ENVIRONMENT: &[&str] = if cfg!(coverage) {
     &["__LLVM_PROFILE_RT_INIT_ONCE"]
+} else if cfg!(asan_build) {
+    &["ASAN_OPTIONS"]
+} else {
+    &[]
+};
+
+// `AddressSanitizer` start-up reads `RLIMIT_CORE` and writes it back. `confine`
+// runs at the same time, and a hard limit it lowers in between makes that write
+// abort the worker. This turns the write off; `confine` still sets the limit.
+const SANITIZER_SETTINGS: &[(&str, &str)] = if cfg!(asan_build) {
+    &[("ASAN_OPTIONS", "disable_coredump=0")]
 } else {
     &[]
 };
@@ -164,6 +175,7 @@ fn command(program: &WorkerProgramV1, mode: CommunityPluginModeV1) -> Command {
         .arg(mode_token(mode))
         .env_clear()
         .envs(forwarded)
+        .envs(SANITIZER_SETTINGS.iter().copied())
         .current_dir("/")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -243,6 +255,21 @@ mod tests {
         );
         assert_eq!(ceilings.data_bytes, u64::MAX);
         assert_eq!(ceilings.core_bytes, 0);
+    }
+
+    #[cfg(asan_build)]
+    #[test]
+    fn an_asan_worker_leaves_its_core_limit_to_the_supervisor() {
+        let program = WorkerProgramV1 {
+            path: PathBuf::from("/worker"),
+        };
+        let command = command(&program, CommunityPluginModeV1::Local);
+        let environment: Vec<_> = command.get_envs().collect();
+        let options = std::ffi::OsStr::new("disable_coredump=0");
+        assert_eq!(
+            environment,
+            [(std::ffi::OsStr::new("ASAN_OPTIONS"), Some(options))]
+        );
     }
 
     #[test]

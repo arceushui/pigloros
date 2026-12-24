@@ -6,11 +6,12 @@
 
 use crate::classified;
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::error::Error as _;
 use std::num::NonZeroU64;
 use std::ops::RangeInclusive;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use pos_conformance::counterfactual::checkpoint::{
     CheckpointDigestEntryV1, ExogenousCursorV1, RecomputeCheckpointV1,
@@ -47,8 +48,8 @@ use pos_core::{
     DependencyNodeRecordV1, DependencyPageRequestV1, DependencyPageV1, DependencyPagedRowV1,
     DependencyReadScopeV1, EntityId, ErasureArtifactClassV1, ErasureContainmentGateV1,
     ErasureHostErrorV1, ErasureInventoryPersistencePortV1, ErasureRecoveryLimitsV1,
-    ErasureReferenceV1, ErasureReplayClaimV1, Event, EventDraft, EventReadBounds, EventStore,
-    FactualCutV1, FactualDependencyErrorV1, FactualHeadV1, FactualOwnerIdV1,
+    ErasureReferenceV1, ErasureReplayClaimV1, Event, EventDraft, EventId, EventReadBounds,
+    EventStore, FactualCutV1, FactualDependencyErrorV1, FactualHeadV1, FactualOwnerIdV1,
     FactualPrefixReadPortV1, ForkAppendSourceIdentityV1, ForkEventClassificationV1,
     ForkEventOriginKindV1, ForkGenerationV1, ForkReproManifestInputV1, Hash,
     InvalidationConflictV1, KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, Kind,
@@ -84,7 +85,7 @@ use pos_runtime::counterfactual::suffix::{
 use pos_runtime::driver::{DeclaredOutputV1, DirectInputRefV1, InterventionTargetV1, StepOutput};
 use pos_runtime::{
     Driver, ErasureCoordinatorCompositionV1, ErasureExecutionHostV1, ObservationView,
-    PluginRegistry, RuntimeError,
+    PluginRegistry, RuntimeError, TimelineHistorySegment,
 };
 use pos_store::memory::MemoryStore;
 use pos_store::sqlite::SqliteStore;
@@ -371,6 +372,8 @@ enum StoreFault {
     DependencyNodesRead,
     /// Every page read of dependency edges fails.
     DependencyEdgesRead,
+    /// Persisted basis reads fail from this one on, counting from one.
+    BasisFrom(usize),
 }
 
 fn injected_read_failure() -> CoreError {
@@ -431,6 +434,8 @@ struct Faulty<B> {
     appends: usize,
     /// Whether an [`Interference::UnreadableUnknown`] append happened.
     in_doubt: bool,
+    /// The persisted basis reads so far.
+    basis_reads: Cell<usize>,
 }
 
 /// Report a committed Tick one `Seq` past its real head; only a test wrapper
@@ -449,6 +454,15 @@ const fn misreported(
 }
 
 impl<B> Faulty<B> {
+    /// Whether the persisted basis read just counted fails.
+    fn basis_fails(&self) -> bool {
+        let from_here = matches!(
+            self.fault,
+            StoreFault::BasisFrom(read) if self.basis_reads.get() >= read
+        );
+        from_here || self.fault == StoreFault::Basis || self.in_doubt
+    }
+
     fn falsify(&self, mut event: Event) -> Option<Event> {
         let seq = event.seq.as_u64();
         if self.fault == StoreFault::Altered(seq) {
@@ -777,7 +791,8 @@ impl<B: Backend> CounterfactualStorePortV1 for Faulty<B> {
         &self,
         fork: TimelineId,
     ) -> Result<CounterfactualBasisV1, CounterfactualStoreErrorV1> {
-        if self.fault == StoreFault::Basis || self.in_doubt {
+        self.basis_reads.set(self.basis_reads.get() + 1);
+        if self.basis_fails() {
             Err(CounterfactualStoreErrorV1::CorruptState)
         } else {
             self.inner.current_counterfactual_basis(fork)
@@ -814,6 +829,7 @@ impl<B: Backend> Backend for Faulty<B> {
             interference: Interference::None,
             appends: 0,
             in_doubt: false,
+            basis_reads: Cell::new(0),
         })
     }
 
@@ -2254,10 +2270,11 @@ fn changed_facts_make_the_next_tick_stale<B: RecordingBackend>() -> TestResult {
             CounterfactualTerminalErrorCodeV1::InvalidationConflict,
             14,
         )?;
-        // While the facts stay changed, every retry is stale too.
+        // While the facts stay changed, every retry is stale too, and is
+        // refused before the Tick is staged.
         let mut stager = Stager::default();
         assert_eq!(run(&mut setup, &mut stager)?, failed);
-        assert_eq!(stager.ticks(), vec![14]);
+        assert!(stager.seen.is_empty());
 
         let mut setup = republish(setup, |_| {})?;
         assert_eq!(run(&mut setup, &mut Stager::default())?, reference);
@@ -3426,7 +3443,7 @@ fn setup_classified<B: ClassifiedBackend>(generic_fork: bool) -> TestResult<Clas
 /// A plan edit that changes nothing.
 const NO_EDIT: fn(&mut CounterfactualPlanV1) = |_| {};
 
-fn declaring_stager(source: &Source) -> TestResult<DeclaringStager> {
+fn declaring_stager<B>(_: &B, _: TimelineId, source: &Source) -> TestResult<DeclaringStager> {
     DeclaringStager::new(source, Stager::default())
 }
 
@@ -3440,7 +3457,7 @@ fn setup_classified_with<B, S, F>(
 where
     B: ClassifiedBackend,
     S: CounterfactualDeclaringTickStagerV1,
-    F: FnOnce(&Source) -> TestResult<S>,
+    F: FnOnce(&B, TimelineId, &Source) -> TestResult<S>,
 {
     let mut store = B::open()?;
     let mut authority = classified::Authority::open(store.host())?;
@@ -3468,7 +3485,7 @@ where
         facts,
         mut source,
     } = seed_fork(&mut store, edit, root, fork)?;
-    let mut stager = stager_for(&source)?;
+    let mut stager = stager_for(&store, fork, &source)?;
     let receipt = {
         let mut lender = Lender::new(&authority, &permit);
         let receipt = CounterfactualCoordinatorV1::new(&mut store).admit(
@@ -4298,7 +4315,7 @@ fn observed_registry() -> TestResult<PluginRegistry> {
 }
 
 /// The Fork's ancestry and the Events it inherits through the cut.
-fn inherited(store: &MemoryStore) -> TestResult<(Vec<TimelineMeta>, Vec<Event>)> {
+fn inherited<S: EventStore>(store: &S) -> TestResult<(Vec<TimelineMeta>, Vec<Event>)> {
     let ancestry = fork_ancestry(store, fork_id())?;
     let range = SeqRange::bounded(Seq::from_u64(1), Seq::from_u64(CUT_SEQ));
     Ok((ancestry, store.read(root_id(), range)?))
@@ -4311,12 +4328,23 @@ fn seeded_memory() -> TestResult<(MemoryStore, Seeded)> {
     Ok((store, seeded))
 }
 
+/// [`inherited`], with `registry` restored over those Events.
+fn restored_inherited<S: EventStore>(
+    store: &S,
+    registry: &mut PluginRegistry,
+) -> TestResult<(Vec<TimelineMeta>, Vec<Event>)> {
+    let (ancestry, events) = inherited(store)?;
+    let segment = TimelineHistorySegment::new(root_id(), Seq::from_u64(CUT_SEQ));
+    registry.restore_driver_state(&[segment], &events)?;
+    Ok((ancestry, events))
+}
+
 /// Admit generation 1 with the registry-backed stager over `registry`.
 fn admit_registry_backed(
     registry: &mut PluginRegistry,
 ) -> TestResult<CounterfactualGenerationReceiptV1> {
     let (mut store, mut seeded) = seeded_memory()?;
-    let (ancestry, events) = inherited(&store)?;
+    let (ancestry, events) = restored_inherited(&store, registry)?;
     let cut = Seq::from_u64(CUT_SEQ);
     let mut stager = RegistryBackedStagerV1::new(registry, fork_id(), ancestry, cut, events);
     let request = admission_request(
@@ -4390,7 +4418,7 @@ fn reordering_the_registration_of_two_drivers_is_refused() -> TestResult {
 
 fn a_classified_suffix_refuses_a_changed_observation<B: ClassifiedBackend>() -> TestResult {
     let admitted = admitted_observation();
-    let (mut world, stager) = setup_classified_with::<B, _, _>(false, NO_EDIT, |source| {
+    let (mut world, stager) = setup_classified_with::<B, _, _>(false, NO_EDIT, |_, _, source| {
         DeclaringStager::new(source, observing(&admitted_observation()))
     })?;
     world.setup.declared = stager.declarations;
@@ -5051,7 +5079,7 @@ fn steps_world_with<B: ClassifiedBackend>(
     edit: fn(&mut CounterfactualPlanV1),
     shape: Shape,
 ) -> TestResult<ClassifiedSetup<B>> {
-    let (world, _) = setup_classified_with::<B, _, _>(generic, edit, |_| {
+    let (world, _) = setup_classified_with::<B, _, _>(generic, edit, |_, _, _| {
         Ok(StepsStager {
             inner: Stager::default(),
             shape,
@@ -5709,3 +5737,697 @@ fn a_lent_sqlite_store_produces_what_the_direct_run_produces() -> TestResult {
 fn a_lent_gateway_store_produces_what_the_direct_run_produces() -> TestResult {
     lent_sqlite_matches_direct(open_gateway_host)
 }
+
+/// The Event type of the seeded factual prefix.
+const PREFIX_TYPE: &str = "factual.tick";
+/// The Event type of a classified Fork's factual prefix.
+const CLASSIFIED_PREFIX_TYPE: &str = "factual";
+
+/// What one [`EchoDriver`] step observed.
+struct EchoSeen {
+    observed_through: Option<Seq>,
+    events: Vec<Event>,
+    verified: Option<Vec<Event>>,
+}
+
+type EchoLog = Arc<Mutex<Vec<EchoSeen>>>;
+
+/// The `causation_id` an [`EchoDriver`] sets on its draft.
+#[derive(Clone, Copy)]
+enum EchoCause {
+    Absent,
+    /// The first Event it is forwarded.
+    Forwarded,
+    /// The first Event of its verified prefix.
+    Prefix,
+}
+
+/// A Driver subscribed to its own output and the prefix type, which names the
+/// last Event it is forwarded.
+struct EchoDriver {
+    subscriptions: Vec<Kind>,
+    verified: bool,
+    cause: EchoCause,
+    log: EchoLog,
+}
+
+impl Driver for EchoDriver {
+    fn name(&self) -> &'static str {
+        "observed"
+    }
+
+    fn step(
+        &mut self,
+        _: TimelineId,
+        view: ObservationView<'_>,
+    ) -> Result<StepOutput, RuntimeError> {
+        self.log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(echo_seen(&view));
+        let step_inputs = view
+            .interventions()
+            .iter()
+            .map(|input| DirectInputRefV1::NodeDigest {
+                digest: input.root(),
+            })
+            .collect();
+        let named = view
+            .events()
+            .last()
+            .map(|event| event_input(event.seq.as_u64()));
+        let mut draft = event_draft(OBSERVED_EVENT, vec![1]);
+        draft.causation_id = match self.cause {
+            EchoCause::Absent => None,
+            EchoCause::Forwarded => view.events().first().map(|event| event.id),
+            EchoCause::Prefix => view.verified_prefix_events().and_then(first_id),
+        };
+        let output = DeclaredOutputV1 {
+            draft,
+            direct_inputs: named.into_iter().collect(),
+        };
+        Ok(StepOutput::declared(step_inputs, vec![output]))
+    }
+
+    fn event_subscriptions(&self) -> &[Kind] {
+        &self.subscriptions
+    }
+
+    fn requires_verified_event_prefix(&self) -> bool {
+        self.verified
+    }
+
+    fn intervention_targets(&self) -> Vec<InterventionTargetV1> {
+        vec![target(7, "velocity")]
+    }
+}
+
+fn first_id(events: &[Event]) -> Option<EventId> {
+    events.first().map(|event| event.id)
+}
+
+fn echo_seen(view: &ObservationView<'_>) -> EchoSeen {
+    EchoSeen {
+        observed_through: view
+            .anchor()
+            .map(pos_runtime::SnapshotAnchor::observed_through),
+        events: view.events().to_vec(),
+        verified: view.verified_prefix_events().map(<[Event]>::to_vec),
+    }
+}
+
+fn echo_registry(verified: bool, cause: EchoCause) -> TestResult<(PluginRegistry, EchoLog)> {
+    let log = EchoLog::default();
+    let driver = EchoDriver {
+        subscriptions: [OBSERVED_EVENT, PREFIX_TYPE, CLASSIFIED_PREFIX_TYPE]
+            .map(Kind::new)
+            .to_vec(),
+        verified,
+        cause,
+        log: Arc::clone(&log),
+    };
+    let mut registry = PluginRegistry::new().with_erasure_gate(open_gate());
+    registry.register_generated(&ObservedPlugin, None, Some(Box::new(driver)))?;
+    registry.compose_non_participant_drivers()?;
+    Ok((registry, log))
+}
+
+fn echo_stager<'a, S: EventStore>(
+    store: &S,
+    registry: &'a mut PluginRegistry,
+) -> TestResult<RegistryBackedStagerV1<'a>> {
+    let (ancestry, events) = inherited(store)?;
+    let cut = Seq::from_u64(CUT_SEQ);
+    Ok(RegistryBackedStagerV1::new(
+        registry,
+        fork_id(),
+        ancestry,
+        cut,
+        events,
+    ))
+}
+
+/// Admit generation 1 with the registry, restored at the cut.
+fn echo_setup<B: RecordingBackend>(registry: &mut PluginRegistry) -> TestResult<Setup<B>> {
+    let mut store = B::open()?;
+    let seeded = seed(&mut store, |_| {}, &boundary_prefix()?, CUT_SEQ)?;
+    restored_inherited(&store, registry)?;
+    admit_echo(store, seeded, registry)
+}
+
+fn admit_echo<B: RecordingBackend>(
+    mut store: B,
+    mut seeded: Seeded,
+    registry: &mut PluginRegistry,
+) -> TestResult<Setup<B>> {
+    let mut stager = echo_stager(&store, registry)?;
+    let request = admission_request(
+        &seeded.plan,
+        &seeded.profile,
+        &seeded.snapshot,
+        &seeded.claim,
+    );
+    let receipt = CounterfactualCoordinatorV1::new(&mut store).admit(
+        &request,
+        &Authority,
+        &mut seeded.source,
+        &mut stager,
+        &mut GenericForksOnlyV1,
+    )?;
+    Ok(Setup {
+        store,
+        source: seeded.source,
+        fixture: Fixture {
+            plan: seeded.plan,
+            profile: seeded.profile,
+            snapshot: seeded.snapshot,
+            claim: seeded.claim,
+            facts: seeded.facts,
+            receipt,
+        },
+        declared: BTreeMap::new(),
+    })
+}
+
+/// One bounded step with a stager built anew, as after a restart.
+fn echo_step<B: RecordingBackend>(
+    setup: &mut Setup<B>,
+    registry: &mut PluginRegistry,
+    budget: NonZeroU64,
+) -> TestResult<CounterfactualSuffixStepV1> {
+    let mut stager = echo_stager(&setup.store, registry)?;
+    Ok(
+        CounterfactualCoordinatorV1::new(&mut setup.store).recompute_suffix_step(
+            &suffix_request(&setup.fixture),
+            budget,
+            &mut stager,
+            &mut GenericForksOnlyV1,
+        )?,
+    )
+}
+
+/// Call [`echo_step`] until the result is sealed.
+fn echo_run<B: RecordingBackend>(
+    setup: &mut Setup<B>,
+    registry: &mut PluginRegistry,
+    budget: NonZeroU64,
+) -> TestResult<CounterfactualSuffixRunV1> {
+    loop {
+        if let CounterfactualSuffixStepV1::Sealed(run) = echo_step(setup, registry, budget)? {
+            return Ok(run);
+        }
+    }
+}
+
+/// The committed non-checkpoint Events of `fork` after the cut.
+fn stored_window<S: EventStore>(store: &S, fork: TimelineId) -> TestResult<Vec<Event>> {
+    let range = SeqRange::from_seq(Seq::from_u64(CUT_SEQ + 1));
+    let events = store.read(fork, range)?;
+    Ok(events
+        .into_iter()
+        .filter(|event| event.event_type.as_str() != COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1)
+        .collect())
+}
+
+/// The Fork head after the `index`th Tick of an echo generation: the cut, the
+/// first Tick's one Event, then one Event and a checkpoint per Tick.
+fn echo_head(index: usize) -> TestResult<Seq> {
+    let ticks = u64::try_from(index)?;
+    Ok(Seq::from_u64(
+        CUT_SEQ + ticks.min(1) + 2 * ticks.saturating_sub(1),
+    ))
+}
+
+/// Require the `index`th step to have observed exactly the Events of the
+/// earlier Ticks as stored.
+fn assert_echo_step(
+    seen: &EchoSeen,
+    index: usize,
+    window: &[Event],
+    verified_prefix: Option<&[Event]>,
+) -> TestResult {
+    assert_eq!(seen.observed_through, Some(echo_head(index)?));
+    assert_eq!(seen.events, window[..index]);
+    let verified = verified_prefix.map(|prefix| [prefix, &window[..index]].concat());
+    assert_eq!(seen.verified, verified);
+    Ok(())
+}
+
+fn assert_echo_window<S: EventStore>(
+    store: &S,
+    (root, fork): (TimelineId, TimelineId),
+    log: &EchoLog,
+    verified: bool,
+) -> TestResult {
+    let window = stored_window(store, fork)?;
+    let range = SeqRange::bounded(Seq::from_u64(1), Seq::from_u64(CUT_SEQ));
+    let prefix = store.read(root, range)?;
+    let seen = log.lock().unwrap_or_else(PoisonError::into_inner);
+    assert_eq!(seen.len(), window.len());
+    assert_eq!(seen.len() as u64, HORIZON_TICK - FRONTIER_TICK + 1);
+    seen.iter().enumerate().try_for_each(|(index, step)| {
+        let prefix = verified.then_some(prefix.as_slice());
+        assert_echo_step(step, index, &window, prefix)
+    })
+}
+
+/// The output of `tick` names the output of the Tick before it.
+fn assert_echo_edge<B: RecordingBackend>(
+    setup: &Setup<B>,
+    registry: &PluginRegistry,
+    tick: u64,
+) -> TestResult {
+    let owners = registry.factual_owner_ids();
+    let owner = owners.first().ok_or("no owner")?.1.as_str();
+    let (nodes, _) = recorded(setup)?;
+    let before = artifact(&recorded_node(&nodes, (tick - 1, owner, 1))?);
+    let after = recorded_node(&nodes, (tick, owner, 1))?;
+    assert!(after.input_digests().contains(&before));
+    Ok(())
+}
+
+fn later_ticks_observe_the_window<B: RecordingBackend>(
+    verified: bool,
+    budget: NonZeroU64,
+) -> TestResult {
+    let (mut registry, log) = echo_registry(verified, EchoCause::Absent)?;
+    let mut setup = echo_setup::<B>(&mut registry)?;
+    let run = echo_run(&mut setup, &mut registry, budget)?;
+    assert_eq!(run.failure, None);
+    assert_echo_window(&setup.store, (root_id(), fork_id()), &log, verified)?;
+    assert_echo_edge(&setup, &registry, HORIZON_TICK)
+}
+
+fn later_ticks_forward_the_stored_window<B: RecordingBackend>() -> TestResult {
+    later_ticks_observe_the_window::<B>(false, NonZeroU64::MAX)?;
+    later_ticks_observe_the_window::<B>(false, NonZeroU64::MIN)
+}
+both_backends!(later_ticks_forward_the_stored_window);
+
+fn a_verified_prefix_driver_reads_the_prefix_then_the_window<B: RecordingBackend>() -> TestResult {
+    later_ticks_observe_the_window::<B>(true, NonZeroU64::MAX)?;
+    later_ticks_observe_the_window::<B>(true, NonZeroU64::MIN)
+}
+both_backends!(a_verified_prefix_driver_reads_the_prefix_then_the_window);
+
+fn echo_causation_run<B: RecordingBackend>(
+    verified: bool,
+    cause: EchoCause,
+) -> TestResult<(Option<Failure>, u64)> {
+    let (mut registry, _) = echo_registry(verified, cause)?;
+    let mut setup = echo_setup::<B>(&mut registry)?;
+    let run = echo_run(&mut setup, &mut registry, NonZeroU64::MAX)?;
+    Ok((run.failure, head(&setup)?))
+}
+
+const WINDOW_CAUSATION: Failure =
+    Failure::DependencyDeclarationRejected(DependencyError::BindingMismatch);
+
+fn a_declared_step_may_not_name_a_window_event_as_its_cause<B: RecordingBackend>() -> TestResult {
+    let refused = echo_causation_run::<B>(false, EchoCause::Forwarded)?;
+    assert_eq!(refused, (Some(WINDOW_CAUSATION), CUT_SEQ + 1));
+    assert_eq!(echo_causation_run::<B>(true, EchoCause::Prefix)?.0, None);
+    Ok(())
+}
+both_backends!(a_declared_step_may_not_name_a_window_event_as_its_cause);
+
+/// A stager that declares Drivers subscribed to the world type.
+fn world_subscriber() -> Observed {
+    let driver = DeclaredDriverObservationV1 {
+        verified_prefix_required: false,
+        event_subscriptions: vec![Kind::new(WORLD_TYPE)],
+    };
+    (Vec::new(), vec![driver])
+}
+
+/// A records-form stager whose first draft names the first window Event, or
+/// `fallback` when the window is empty.
+struct CausingStager {
+    inner: DeclaringStager,
+    fallback: Option<EventId>,
+}
+
+impl CounterfactualDeclaringTickStagerV1 for CausingStager {
+    fn stage_tick_with_dependencies(
+        &mut self,
+        inputs: &CounterfactualTickInputsV1<'_>,
+    ) -> Result<CounterfactualStagedTickV1, CounterfactualTickFailureV1> {
+        let mut staged = self.inner.stage_tick_with_dependencies(inputs)?;
+        let window = inputs.provisional_events().first().map(|event| event.id);
+        staged
+            .drafts
+            .iter_mut()
+            .take(1)
+            .for_each(|draft| draft.causation_id = window.or(self.fallback));
+        Ok(staged)
+    }
+
+    fn declared_observation(&self) -> DeclaredObservationV1 {
+        self.inner.declared_observation()
+    }
+}
+
+fn run_causing<B: RecordingBackend>(
+    setup: &mut Setup<B>,
+    observed: &Observed,
+    fallback: Option<EventId>,
+) -> TestResult<Suffix> {
+    let inner = DeclaringStager::new(&setup.source, observing(observed))?;
+    let mut stager = CausingStager { inner, fallback };
+    Ok(
+        CounterfactualCoordinatorV1::new(&mut setup.store).recompute_suffix(
+            &suffix_request(&setup.fixture),
+            &mut stager,
+            &mut GenericForksOnlyV1,
+        ),
+    )
+}
+
+fn a_records_draft_may_not_name_a_window_event_as_its_cause<B: RecordingBackend>() -> TestResult {
+    let observed = world_subscriber();
+    let mut setup = setup_observing::<B>(&observed)?;
+    let refused = run_causing(&mut setup, &observed, None)??;
+    assert_eq!(refused.failure, Some(WINDOW_CAUSATION));
+    assert_eq!(head(&setup)?, FIRST_TICK_HEAD);
+    Ok(())
+}
+both_backends!(a_records_draft_may_not_name_a_window_event_as_its_cause);
+
+fn a_records_draft_may_name_a_prefix_event_as_its_cause<B: RecordingBackend>() -> TestResult {
+    let mut setup = prepare::<B>()?;
+    let cause = first_id(&inherited(&setup.store)?.1);
+    let run = run_causing(&mut setup, &(Vec::new(), Vec::new()), cause)??;
+    assert_eq!(run.failure, None);
+    Ok(())
+}
+both_backends!(a_records_draft_may_name_a_prefix_event_as_its_cause);
+
+fn changed_epochs_stop_the_next_tick_before_it_is_staged<B: RecordingBackend>() -> TestResult {
+    let mut setup = prepare::<Faulty<B>>()?;
+    step(&mut setup, &mut Stager::default(), budget_of(0))?;
+    let mut setup = republish(setup, ERASURE_CHANGE)?;
+    setup.store.basis_reads.set(0);
+    let mut stager = Stager::default();
+    let failed = run(&mut setup, &mut stager)?;
+    assert!(stager.seen.is_empty());
+    // One read binds the generation; one checks the Tick.
+    assert_eq!(setup.store.basis_reads.get(), 2);
+    assert_failed_at(
+        &setup,
+        &failed,
+        Failure::InvalidationConflict(InvalidationConflictV1::ErasureEpoch),
+        CounterfactualTerminalErrorCodeV1::InvalidationConflict,
+        13,
+    )
+}
+both_backends!(changed_epochs_stop_the_next_tick_before_it_is_staged);
+
+/// A generation whose reads fail after the first Tick's Events.
+fn unreadable_after_the_first_tick<B: RecordingBackend>() -> TestResult<Setup<Faulty<B>>> {
+    let setup = prepare::<Faulty<B>>()?;
+    let fault = StoreFault::ReadFailsFrom(FIRST_TICK_HEAD + 1);
+    configure(setup, fault, Interference::None)
+}
+
+fn an_unreadable_committed_tick_stops_the_call_and_stays_committed<B: RecordingBackend>(
+) -> TestResult {
+    let setup = stopped_after_an_unreadable_tick::<B>()?;
+    let mut setup = configure(setup, StoreFault::None, Interference::None)?;
+    assert_eq!(run(&mut setup, &mut Stager::default())?, reference()?);
+    Ok(())
+}
+
+/// Run into the unreadable Tick: it stops the call and stays committed.
+fn stopped_after_an_unreadable_tick<B: RecordingBackend>() -> TestResult<Setup<Faulty<B>>> {
+    let mut setup = unreadable_after_the_first_tick::<B>()?;
+    let mut stager = Stager::default();
+    assert_eq!(run(&mut setup, &mut stager), Err(STORAGE));
+    assert_eq!(stager.ticks(), vec![12]);
+    assert_eq!(head(&setup)?, committed_head(12));
+    Ok(setup)
+}
+both_backends!(an_unreadable_committed_tick_stops_the_call_and_stays_committed);
+
+/// A stager that fills every later Tick's batch, noting the window it is lent.
+struct WideStager {
+    inner: DeclaringStager,
+    windows: Vec<usize>,
+}
+
+impl CounterfactualDeclaringTickStagerV1 for WideStager {
+    fn stage_tick_with_dependencies(
+        &mut self,
+        inputs: &CounterfactualTickInputsV1<'_>,
+    ) -> Result<CounterfactualStagedTickV1, CounterfactualTickFailureV1> {
+        self.windows.push(inputs.provisional_events().len());
+        let mut staged = self.inner.stage_tick_with_dependencies(inputs)?;
+        staged.drafts = world_drafts(inputs.tick(), MAX_PIPELINE_DRAFTS_PER_BATCH - 1);
+        Ok(staged)
+    }
+
+    fn declared_observation(&self) -> DeclaredObservationV1 {
+        self.inner.declared_observation()
+    }
+}
+
+fn run_wide(
+    setup: &mut Setup<MemoryStore>,
+    observed: &Observed,
+) -> TestResult<(CounterfactualSuffixRunV1, Vec<usize>)> {
+    let inner = DeclaringStager::new(&setup.source, observing(observed))?;
+    let mut stager = WideStager {
+        inner,
+        windows: Vec::new(),
+    };
+    let run = CounterfactualCoordinatorV1::new(&mut setup.store).recompute_suffix(
+        &suffix_request(&setup.fixture),
+        &mut stager,
+        &mut GenericForksOnlyV1,
+    )?;
+    Ok((run, stager.windows))
+}
+
+#[test]
+fn a_window_over_the_count_bound_fails_the_tick_before_staging() -> TestResult {
+    let observed = world_subscriber();
+    let mut setup = setup_observing::<MemoryStore>(&observed)?;
+    let (failed, windows) = run_wide(&mut setup, &observed)?;
+    let full = Failure::DriverDeclarationRejected(FactualDependencyErrorV1::SetExhausted);
+    assert_eq!(failed.failure, Some(full));
+    // The first Tick's two Events, then 1023 per Tick: Tick 16 would see 4094.
+    assert_eq!(windows, vec![2, 1_025, 2_048, 3_071]);
+    // A resumed call rebuilds the same full window and stages nothing.
+    let (resumed, windows) = run_wide(&mut setup, &observed)?;
+    assert_eq!(resumed, failed);
+    assert_eq!(windows, Vec::<usize>::new());
+    Ok(())
+}
+
+#[test]
+fn drivers_that_subscribe_to_nothing_never_fill_the_window() -> TestResult {
+    let mut setup = prepare::<MemoryStore>()?;
+    let (run, windows) = run_wide(&mut setup, &(Vec::new(), Vec::new()))?;
+    assert_eq!(run.failure, None);
+    assert_eq!(windows, vec![0; 9]);
+    Ok(())
+}
+
+/// The Timeline `fork` was cut from.
+fn parent_of<S: EventStore>(store: &S, fork: TimelineId) -> TestResult<TimelineId> {
+    let timeline = store.get_timeline(fork)?;
+    let (parent, _) = timeline
+        .and_then(|timeline| timeline.meta.fork_point)
+        .ok_or("the Fork has a parent")?;
+    Ok(parent)
+}
+
+/// The registry-backed stager of `fork`, restored at the cut.
+fn classified_stager<'a, S: EventStore>(
+    store: &S,
+    fork: TimelineId,
+    registry: &'a mut PluginRegistry,
+) -> TestResult<RegistryBackedStagerV1<'a>> {
+    let root = parent_of(store, fork)?;
+    let (ancestry, events) = restored_on(store, (root, fork), registry)?;
+    let cut = Seq::from_u64(CUT_SEQ);
+    Ok(RegistryBackedStagerV1::new(
+        registry, fork, ancestry, cut, events,
+    ))
+}
+
+/// An echo generation on a classified Fork, with its Fork's parent.
+fn classified_echo<B: ClassifiedBackend>(
+    registry: &mut PluginRegistry,
+) -> TestResult<(ClassifiedSetup<B>, TimelineId)> {
+    let (world, _) = setup_classified_with::<B, _, _>(false, NO_EDIT, |store, fork, _| {
+        classified_stager(store, fork, registry)
+    })?;
+    let root = parent_of(&world.setup.store, world.fork)?;
+    Ok((world, root))
+}
+
+/// `registry` restored over `root` through the cut, with the ancestry of
+/// `fork` and the Events it inherits.
+fn restored_on<S: EventStore>(
+    store: &S,
+    (root, fork): (TimelineId, TimelineId),
+    registry: &mut PluginRegistry,
+) -> TestResult<(Vec<TimelineMeta>, Vec<Event>)> {
+    let ancestry = fork_ancestry(store, fork)?;
+    let range = SeqRange::bounded(Seq::from_u64(1), Seq::from_u64(CUT_SEQ));
+    let events = store.read(root, range)?;
+    let segment = TimelineHistorySegment::new(root, Seq::from_u64(CUT_SEQ));
+    registry.restore_driver_state(&[segment], &events)?;
+    Ok((ancestry, events))
+}
+
+/// One bounded classified step with a stager built anew.
+fn classified_echo_step<B: ClassifiedBackend>(
+    world: &mut ClassifiedSetup<B>,
+    registry: &mut PluginRegistry,
+    budget: NonZeroU64,
+) -> TestResult<CounterfactualSuffixStepV1> {
+    let mut stager = classified_stager(&world.setup.store, world.fork, registry)?;
+    let request = CounterfactualSuffixRequestV1 {
+        fork_append_authority: CounterfactualForkAppendAuthorityV1::ClassifiedAdmission,
+        ..suffix_request(&world.setup.fixture)
+    };
+    let mut lender = Lender::new(&world.authority, &world.permit);
+    Ok(
+        CounterfactualCoordinatorV1::new(&mut world.setup.store).recompute_suffix_step(
+            &request,
+            budget,
+            &mut stager,
+            &mut lender,
+        )?,
+    )
+}
+
+fn classified_echo_run<B: ClassifiedBackend>(
+    world: &mut ClassifiedSetup<B>,
+    registry: &mut PluginRegistry,
+    budget: NonZeroU64,
+) -> TestResult<CounterfactualSuffixRunV1> {
+    loop {
+        let step = classified_echo_step(world, registry, budget)?;
+        if let CounterfactualSuffixStepV1::Sealed(run) = step {
+            return Ok(run);
+        }
+    }
+}
+
+fn classified_ticks_observe_the_window<B: ClassifiedBackend>(
+    verified: bool,
+    budget: NonZeroU64,
+) -> TestResult {
+    let (mut registry, log) = echo_registry(verified, EchoCause::Absent)?;
+    let (mut world, root) = classified_echo::<B>(&mut registry)?;
+    let run = classified_echo_run(&mut world, &mut registry, budget)?;
+    assert_eq!(run.failure, None);
+    assert_echo_window(&world.setup.store, (root, world.fork), &log, verified)?;
+    assert_echo_edge(&world.setup, &registry, HORIZON_TICK)
+}
+
+fn a_classified_fork_forwards_the_window<B: ClassifiedBackend>() -> TestResult {
+    classified_ticks_observe_the_window::<B>(false, NonZeroU64::MAX)?;
+    classified_ticks_observe_the_window::<B>(false, NonZeroU64::MIN)
+}
+both_backends!(a_classified_fork_forwards_the_window);
+
+fn a_classified_verified_prefix_driver_reads_the_window<B: ClassifiedBackend>() -> TestResult {
+    classified_ticks_observe_the_window::<B>(true, NonZeroU64::MAX)?;
+    classified_ticks_observe_the_window::<B>(true, NonZeroU64::MIN)
+}
+both_backends!(a_classified_verified_prefix_driver_reads_the_window);
+
+fn a_failed_basis_read_before_staging_stops_the_call<B: RecordingBackend>() -> TestResult {
+    let setup = prepare::<Faulty<B>>()?;
+    // The first read binds the generation; the second checks the Tick.
+    let mut setup = configure(setup, StoreFault::BasisFrom(2), Interference::None)?;
+    setup.store.basis_reads.set(0);
+    let failed = SuffixError::Store(CounterfactualStoreErrorV1::CorruptState);
+    assert_rejected(&mut setup, failed);
+    assert_eq!(head(&setup)?, FIRST_TICK_HEAD);
+    Ok(())
+}
+both_backends!(a_failed_basis_read_before_staging_stops_the_call);
+
+/// Admit a further echo generation over the same registry.
+fn admit_echo_again<B: RecordingBackend>(
+    setup: &mut Setup<B>,
+    registry: &mut PluginRegistry,
+) -> TestResult {
+    let mut stager = echo_stager(&setup.store, registry)?;
+    let request = admission_request(
+        &setup.fixture.plan,
+        &setup.fixture.profile,
+        &setup.fixture.snapshot,
+        &setup.fixture.claim,
+    );
+    setup.fixture.receipt = CounterfactualCoordinatorV1::new(&mut setup.store).admit(
+        &request,
+        &Authority,
+        &mut setup.source,
+        &mut stager,
+        &mut GenericForksOnlyV1,
+    )?;
+    Ok(())
+}
+
+/// The next generation's first two Ticks observe nothing, then only its own
+/// first Event, after every Event of the earlier generation.
+fn assert_fresh_window<B: Backend>(setup: &Setup<B>, log: &EchoLog, before: u64) -> TestResult {
+    let range = SeqRange::bounded(Seq::from_u64(before + 1), Seq::from_u64(before + 1));
+    let own = setup.store.read(fork_id(), range)?;
+    let seen = std::mem::take(&mut *log.lock().unwrap_or_else(PoisonError::into_inner));
+    let observed: Vec<&[Event]> = seen.iter().map(|step| step.events.as_slice()).collect();
+    assert_eq!(observed, vec![&[][..], own.as_slice()]);
+    assert_eq!(seen[1].observed_through, Some(Seq::from_u64(before + 1)));
+    Ok(())
+}
+
+/// An echo generation with one Tick committed after its admitted one.
+fn echo_after_one_tick<B: RecordingBackend>() -> TestResult<(PluginRegistry, EchoLog, Setup<B>)> {
+    let (mut registry, log) = echo_registry(false, EchoCause::Absent)?;
+    let mut setup = echo_setup::<B>(&mut registry)?;
+    echo_step(&mut setup, &mut registry, NonZeroU64::MIN)?;
+    Ok((registry, log, setup))
+}
+
+fn a_new_generation_starts_with_an_empty_window<B: RecordingBackend>() -> TestResult {
+    let (mut registry, log, mut setup) = echo_after_one_tick::<B>()?;
+    let before = head(&setup)?;
+    log.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    admit_echo_again(&mut setup, &mut registry)?;
+    echo_step(&mut setup, &mut registry, NonZeroU64::MIN)?;
+    assert_fresh_window(&setup, &log, before)
+}
+both_backends!(a_new_generation_starts_with_an_empty_window);
+
+/// Run the suffix over a stager whose prefix lacks its last Event.
+fn run_with_a_short_prefix<B: RecordingBackend>(
+    setup: &mut Setup<B>,
+    registry: &mut PluginRegistry,
+) -> TestResult<CounterfactualSuffixRunV1> {
+    let (ancestry, mut events) = inherited(&setup.store)?;
+    events.pop();
+    let cut = Seq::from_u64(CUT_SEQ);
+    let mut stager = RegistryBackedStagerV1::new(registry, fork_id(), ancestry, cut, events);
+    Ok(
+        CounterfactualCoordinatorV1::new(&mut setup.store).recompute_suffix(
+            &suffix_request(&setup.fixture),
+            &mut stager,
+            &mut GenericForksOnlyV1,
+        )?,
+    )
+}
+
+fn a_prefix_short_of_the_cut_fails_a_verified_prefix_driver<B: RecordingBackend>() -> TestResult {
+    let (mut registry, _) = echo_registry(true, EchoCause::Absent)?;
+    let mut setup = echo_setup::<B>(&mut registry)?;
+    let run = run_with_a_short_prefix(&mut setup, &mut registry)?;
+    assert_eq!(run.failure, Some(Failure::PluginFailure));
+    assert_eq!(head(&setup)?, CUT_SEQ + 1);
+    Ok(())
+}
+both_backends!(a_prefix_short_of_the_cut_fails_a_verified_prefix_driver);
