@@ -7,6 +7,7 @@ import ast
 import copy
 import functools
 import hashlib
+import json
 import os
 import pathlib
 import re
@@ -32,6 +33,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 FILTER_PATH = ROOT / ".github" / "rust-scope.yml"
 CI_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "ci.yml"
 CODEQL_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "codeql.yml"
+VERDICT_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "ai-review-verdict.yml"
 RUST_CACHE_ACTION = "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0"
 TRUSTED_MAIN_SAVE_IF = "${{ github.ref == 'refs/heads/main' }}"
 RESTORE_ONLY_SAVE_IF = "false"
@@ -327,6 +329,7 @@ PREFLIGHT_POLICY_STEPS = {
             "run": (
                 "python scripts/test_check_cargo_crap_ci_policy.py\n"
                 "python scripts/test_check_cargo_crap_report.py\n"
+                "python scripts/test_cargo_crap_test_sources.py\n"
             ),
         },
         {
@@ -4257,6 +4260,303 @@ def load_tests(loader, tests, pattern):
     tests.addTests(loader.loadTestsFromModule(native_lcov_tests))
     tests.addTests(loader.loadTestsFromModule(qemu_guest_source_tests))
     return tests
+
+
+# A stateful `gh api` for the verdict script; `--jq` filters run through real jq.
+VERDICT_GH_STUB = r"""#!/usr/bin/env python3
+import json, pathlib, subprocess, sys, urllib.parse
+
+path = pathlib.Path(__file__).with_name("state.json")
+state = json.loads(path.read_text())
+args = sys.argv[2:]
+method, jq_filter, fields, url = "GET", None, {}, None
+while args:
+    arg = args.pop(0)
+    if arg == "-X":
+        method = args.pop(0)
+    elif arg == "--jq":
+        jq_filter = args.pop(0)
+    elif arg == "-f":
+        key, value = args.pop(0).split("=", 1)
+        fields[key] = value
+    elif arg != "--paginate":
+        url = arg
+parts = url.split("/")[3:]
+response = None
+paginate = "--paginate" in sys.argv
+if method == "GET" and parts == ["issues", "7", "events"]:
+    response = state["events"]
+elif method == "GET" and parts == ["pulls", "7", "reviews"]:
+    response = state["reviews"]
+elif method == "GET" and parts == ["pulls", "7"]:
+    response = {"head": {"sha": state["head"]}}
+elif method == "DELETE" and parts[:3] == ["issues", "7", "labels"]:
+    label = urllib.parse.unquote(parts[3])
+    if label not in state["labels"]:
+        sys.exit("gh: Label does not exist (HTTP 404)")
+    state["labels"].remove(label)
+    state["events"].append({
+        "id": state["events"][-1]["id"] + 1, "event": "unlabeled",
+        "created_at": "2026-01-01T09:00:00Z",
+        "actor": {"login": "github-actions[bot]"}, "label": {"name": label},
+    })
+elif method == "POST" and parts == ["pulls", "7", "reviews"]:
+    response = {
+        "id": 100 + len(state["reviews"]), "user": {"login": "github-actions[bot]"},
+        "state": {"APPROVE": "APPROVED", "REQUEST_CHANGES": "CHANGES_REQUESTED"}[fields["event"]],
+        "submitted_at": "2026-01-01T09:00:00Z", "commit_id": fields["commit_id"],
+    }
+    state["reviews"].append(response)
+elif method == "PUT" and parts[-1] == "dismissals":
+    next(r for r in state["reviews"] if r["id"] == int(parts[3]))["state"] = "DISMISSED"
+else:
+    sys.exit(f"unexpected gh api {method} {url}")
+path.write_text(json.dumps(state))
+if jq_filter:
+    # Like gh, filter each page separately and stop after one without --paginate.
+    pages = [response]
+    if isinstance(response, list):
+        half = (len(response) + 1) // 2
+        pages = [response[:half], response[half:]] if paginate else [response[:half]]
+    for page in pages:
+        subprocess.run(["jq", "-r", jq_filter], input=json.dumps(page), text=True, check=True)
+"""
+
+
+class VerdictPullRequest:
+    """A pull request whose label history the real verdict script runs against."""
+
+    def __init__(self, directory: str) -> None:
+        self.root = pathlib.Path(directory)
+        self.state_path = self.root / "state.json"
+        stub = self.root / "gh"
+        stub.write_text(VERDICT_GH_STUB, encoding="utf-8")
+        stub.chmod(0o755)
+        self.state = {"head": "a" * 40, "labels": [], "events": [], "reviews": []}
+        job = load_workflow(VERDICT_WORKFLOW_PATH)["jobs"]["verdict"]
+        self.script = job["steps"][0]["run"]
+
+    def label(self, name: str, at: str | None, *, removed_by: str | None = None) -> None:
+        if removed_by is None:
+            self.state["labels"].append(name)
+        else:
+            self.state["labels"].remove(name)
+        self.state["events"].append({
+            "id": len(self.state["events"]) + 1,
+            "event": "labeled" if removed_by is None else "unlabeled",
+            "created_at": None if at is None else f"2026-01-01T{at}Z",
+            "actor": {"login": removed_by or "reviewer"}, "label": {"name": name},
+        })
+
+    def review(self, state: str, at: str | None) -> None:
+        self.state["reviews"].append({
+            "id": 100 + len(self.state["reviews"]), "state": state,
+            "user": {"login": "github-actions[bot]"},
+            "submitted_at": None if at is None else f"2026-01-01T{at}Z",
+        })
+
+    def run(
+        self, trigger: str, *, head: str | None = None, at: str | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        """Run the job for `trigger`'s newest event, or for the one at `at`."""
+        listed = [
+            event["created_at"] for event in self.state["events"]
+            if event["event"] == "labeled" and event["label"]["name"] == trigger
+            and event["created_at"]
+        ]
+        event_time = f"2026-01-01T{at}Z" if at else max(listed, default="2026-01-01T00:00:00Z")
+        self.state_path.write_text(json.dumps(self.state), encoding="utf-8")
+        result = subprocess.run(
+            ["bash", "-c", self.script],
+            env={
+                "PATH": f"{self.root}{os.pathsep}{os.environ['PATH']}",
+                "GITHUB_REPOSITORY": "owner/repo", "PR_NUMBER": "7",
+                "LABEL_NAME": trigger, "HEAD_SHA": head or self.state["head"],
+                "EVENT_TIME": event_time,
+            },
+            text=True, capture_output=True, check=False,
+        )
+        self.state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        return result
+
+    def standing(self) -> list[str]:
+        return [r["state"] for r in self.state["reviews"] if r["state"] != "DISMISSED"]
+
+    def labels(self) -> set[str]:
+        return set(self.state["labels"])
+
+
+class AiReviewVerdictTests(unittest.TestCase):
+    READY = "ready for review"
+    APPROVED = "ai-approved"
+    CHANGES = "ai-changes-requested"
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.pr = VerdictPullRequest(directory.name)
+
+    def run_job(self, trigger: str, **event: str) -> None:
+        result = self.pr.run(trigger, **event)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def earlier_round(self, verdict: str, review_state: str) -> None:
+        self.pr.label(self.READY, "00:50:00")
+        self.pr.label(verdict, "01:00:00")
+        self.pr.review(review_state, "01:00:05")
+        self.pr.label(self.READY, "01:00:10", removed_by="github-actions[bot]")
+
+    def test_new_round_clears_an_older_verdict(self) -> None:
+        for verdict, state in ((self.APPROVED, "APPROVED"), (self.CHANGES, "CHANGES_REQUESTED")):
+            with self.subTest(verdict=verdict):
+                self.setUp()
+                self.earlier_round(verdict, state)
+                self.pr.label(self.READY, "02:00:00")
+                self.run_job(self.READY)
+                self.assertEqual(self.pr.labels(), {self.READY})
+                self.assertEqual(self.pr.standing(), [])
+
+    def test_new_round_without_a_verdict_label_succeeds(self) -> None:
+        self.pr.label(self.READY, "02:00:00")
+        self.run_job(self.READY)
+        self.assertEqual(self.pr.labels(), {self.READY})
+
+    def test_new_round_dismisses_a_review_posted_just_after_it_started(self) -> None:
+        self.earlier_round(self.APPROVED, "APPROVED")
+        self.pr.label(self.READY, "02:00:00")
+        self.pr.review("APPROVED", "02:00:01")
+        self.run_job(self.READY)
+        self.assertEqual(self.pr.standing(), [])
+
+    def test_events_and_reviews_on_a_second_page_are_read(self) -> None:
+        self.pr.review("APPROVED", "00:10:00")
+        self.pr.review("CHANGES_REQUESTED", "00:20:00")
+        self.pr.label(self.APPROVED, "00:30:00")
+        self.pr.label(self.READY, "02:00:00")
+        self.run_job(self.READY)
+        self.assertEqual(self.pr.labels(), {self.READY})
+        self.assertEqual(self.pr.standing(), [])
+
+    def test_round_and_verdict_jobs_agree_in_either_order(self) -> None:
+        verdicts = (
+            (self.APPROVED, "APPROVED"), (self.CHANGES, "CHANGES_REQUESTED"),
+        )
+        for verdict, state in verdicts:
+            for order in ((self.READY, verdict), (verdict, self.READY)):
+                with self.subTest(order=order):
+                    self.setUp()
+                    self.pr.label(self.READY, "01:11:00")
+                    self.pr.label(verdict, "01:16:00")
+                    for trigger in order:
+                        self.run_job(trigger)
+                    self.assertEqual(self.pr.labels(), {verdict})
+                    self.assertEqual(self.pr.standing(), [state])
+
+    def test_round_job_never_posts_a_review(self) -> None:
+        self.earlier_round(self.APPROVED, "APPROVED")
+        self.pr.state["head"] = "b" * 40
+        self.pr.label(self.READY, "02:00:00")
+        self.pr.label(self.APPROVED, "02:05:00")
+        self.run_job(self.READY)
+        self.assertEqual(len(self.pr.state["reviews"]), 1)
+
+    def test_stale_event_list_with_an_older_event_of_the_same_name_fails(self) -> None:
+        for trigger in (self.READY, self.APPROVED):
+            with self.subTest(trigger=trigger):
+                self.setUp()
+                self.earlier_round(self.APPROVED, "APPROVED")
+                before = copy.deepcopy(self.pr.state)
+                result = self.pr.run(trigger, head="b" * 40, at="02:05:00")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.pr.state["reviews"], before["reviews"])
+                self.assertEqual(self.pr.state["labels"], before["labels"])
+
+    def test_same_second_events_are_ordered_by_id(self) -> None:
+        self.pr.label(self.READY, "01:00:00")
+        self.pr.label(self.APPROVED, "01:00:00")
+        self.run_job(self.READY)
+        self.run_job(self.APPROVED)
+        self.assertEqual(self.pr.standing(), ["APPROVED"])
+
+        self.setUp()
+        self.pr.label(self.APPROVED, "01:00:00")
+        self.pr.review("APPROVED", "01:00:00")
+        self.pr.label(self.READY, "01:00:00")
+        self.run_job(self.APPROVED)
+        self.run_job(self.READY)
+        self.assertEqual(self.pr.labels(), {self.READY})
+        self.assertEqual(self.pr.standing(), [])
+
+    def test_late_verdict_job_leaves_a_newer_round_alone(self) -> None:
+        self.earlier_round(self.APPROVED, "APPROVED")
+        self.pr.label(self.READY, "02:00:00")
+        self.run_job(self.APPROVED, head="b" * 40)
+        self.assertEqual(self.pr.labels(), {self.APPROVED, self.READY})
+        self.assertEqual(len(self.pr.state["reviews"]), 1)
+
+    def test_old_verdict_job_cannot_touch_a_newer_verdict(self) -> None:
+        for newer in (self.APPROVED, self.CHANGES):
+            with self.subTest(newer=newer):
+                self.setUp()
+                self.earlier_round(self.APPROVED, "APPROVED")
+                if newer == self.APPROVED:
+                    self.pr.label(self.APPROVED, "01:30:00", removed_by="github-actions[bot]")
+                self.pr.label(self.READY, "01:50:00")
+                self.pr.label(newer, "02:00:00")
+                before = copy.deepcopy(self.pr.state)
+                self.run_job(self.APPROVED, head="b" * 40, at="01:00:00")
+                self.assertEqual(self.pr.state["reviews"], before["reviews"])
+                self.assertEqual(self.pr.state["labels"], before["labels"])
+
+    def test_verdict_for_a_moved_head_leaves_no_approval(self) -> None:
+        self.earlier_round(self.APPROVED, "APPROVED")
+        self.pr.label(self.APPROVED, "01:30:00", removed_by="github-actions[bot]")
+        self.pr.label(self.READY, "02:00:00")
+        self.pr.label(self.APPROVED, "02:05:00")
+        self.run_job(self.APPROVED, head="b" * 40)
+        self.assertEqual(self.pr.labels(), set())
+        self.assertEqual(self.pr.standing(), [])
+
+    def test_moved_head_or_removed_verdict_clears_an_older_approval(self) -> None:
+        for moved in (True, False):
+            for order in ((self.READY, self.CHANGES), (self.CHANGES, self.READY)):
+                with self.subTest(moved=moved, order=order):
+                    self.setUp()
+                    self.earlier_round(self.APPROVED, "APPROVED")
+                    self.pr.label(self.READY, "02:00:00")
+                    self.pr.label(self.CHANGES, "02:05:00")
+                    if not moved:
+                        self.pr.label(self.CHANGES, "02:06:00", removed_by="maintainer")
+                    for trigger in order:
+                        stale = moved and trigger == self.CHANGES
+                        self.run_job(trigger, **({"head": "b" * 40} if stale else {}))
+                    self.assertEqual(self.pr.labels(), set())
+                    self.assertEqual(self.pr.standing(), [])
+
+    def test_removed_verdict_posts_no_review_unless_the_workflow_removed_it(self) -> None:
+        for actor, standing in (("maintainer", []), ("github-actions[bot]", ["APPROVED"])):
+            with self.subTest(actor=actor):
+                self.setUp()
+                self.pr.label(self.APPROVED, "01:00:00")
+                self.pr.label(self.APPROVED, "01:01:00", removed_by=actor)
+                self.run_job(self.APPROVED)
+                self.assertEqual(self.pr.standing(), standing)
+
+    def test_unreadable_times_fail_without_changing_the_pull_request(self) -> None:
+        for at, event_time in ((None, "01:00:00"), ("01:00:00", "soon")):
+            with self.subTest(at=at, event_time=event_time):
+                self.setUp()
+                self.pr.label(self.APPROVED, at)
+                self.assertNotEqual(self.pr.run(self.APPROVED, at=event_time).returncode, 0)
+                self.assertEqual(self.pr.standing(), [])
+                self.assertEqual(self.pr.labels(), {self.APPROVED})
+
+    def test_verdict_job_stays_minimal_and_runs_no_pull_request_code(self) -> None:
+        workflow = load_workflow(VERDICT_WORKFLOW_PATH)
+        job = workflow["jobs"]["verdict"]
+        self.assertEqual(workflow["permissions"], {})
+        self.assertEqual(job["permissions"], {"pull-requests": "write"})
+        self.assertEqual([set(step) for step in job["steps"]], [{"name", "env", "run"}])
 
 
 if __name__ == "__main__":
