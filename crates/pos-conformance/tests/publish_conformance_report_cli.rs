@@ -465,6 +465,9 @@ fn bad_usage_exits_two_with_a_usage_line() -> TestResult {
     let store = cli.file("store");
     cli.init(&store)?;
     fs::write(cli.sandbox.path("bad.seed"), b"00")?;
+    // A whole seed followed by one more byte, which a read cut at the seed length would accept.
+    let long_seed = format!("{HISTORY_SEED:02x}").repeat(32) + "\nx";
+    fs::write(cli.sandbox.path("long.seed"), long_seed)?;
     let verify = cli.verify_arguments(&store, true);
     let publish = [cli.report_files(&store, None), cli.writing(&store)].concat();
     let init = cli.init_arguments(&cli.file("other"));
@@ -491,6 +494,7 @@ fn bad_usage_exits_two_with_a_usage_line() -> TestResult {
         with_value(remove.clone(), "--profile-digest", "zz")?,
         with_value(remove.clone(), "--current-stable-major", "many")?,
         with_value(publish.clone(), "--history-key", &cli.file("bad.seed"))?,
+        with_value(publish.clone(), "--history-key", &cli.file("long.seed"))?,
         [
             strings(&["publish-governance", &store]),
             cli.writing(&store),
