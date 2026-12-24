@@ -284,7 +284,8 @@ pub use terminal::{
 };
 pub use trap_records::{
     CheckpointHighWaterInputV1, CheckpointHighWaterV1, CommunityTrapAdjudicationInputV1,
-    CommunityTrapAdjudicationV1, TrapCaptureExportInputV1, TrapCaptureExportV1,
+    CommunityTrapAdjudicationV1, RetainedTrapInputFieldsV1, RetainedTrapInputV1,
+    RetainedTrapPlaintextV1, TrapCaptureExportInputV1, TrapCaptureExportV1,
     TrapPublicationPinInputV1, TrapPublicationPinV1, TrapWithdrawalCompletionInputV1,
     TrapWithdrawalCompletionV1, TrapWithdrawalMarkerV1, TrapWithdrawalPublicationV1,
     TrapWithdrawalV1,

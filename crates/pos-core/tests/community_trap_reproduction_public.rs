@@ -7,17 +7,18 @@ use pos_core::community_lifecycle::{
     CheckpointHighWaterInputV1 as HighWaterInput, CheckpointHighWaterV1 as HighWater,
     CommunityLifecycleErrorV1 as Error, CommunityTrapAdjudicationInputV1 as AdjudicationInput,
     CommunityTrapAdjudicationV1 as Adjudication, ComponentTrapClassV1 as Trap,
-    HostArchitectureV1 as Architecture, LookupTrustV1, TrapCaptureExportInputV1 as ExportInput,
-    TrapCaptureExportV1 as Export, TrapCoordinateInputV1 as CoordinateInput,
-    TrapCoordinateV1 as Coordinate, TrapLookupMissV1 as Miss, TrapMatchFieldV1 as Field,
-    TrapPublicationPinInputV1 as PinInput, TrapPublicationPinV1 as Pin,
-    TrapReproductionFindingV1 as Finding, TrapReproductionLookupPortV1 as Port,
-    TrapRevocationBasisV1 as Basis, TrapWithdrawalCompletionInputV1 as CompletionInput,
-    TrapWithdrawalCompletionV1 as Completion, TrapWithdrawalMarkerV1 as Marker,
-    TrapWithdrawalPublicationV1 as Publication, TrapWithdrawalV1 as Withdrawal,
-    TRAP_COORDINATE_BYTES_V1,
+    HostArchitectureV1 as Architecture, LookupTrustV1, RetainedTrapInputFieldsV1 as RetainedFields,
+    RetainedTrapInputV1 as Retained, RetainedTrapPlaintextV1 as Plaintext,
+    TrapCaptureExportInputV1 as ExportInput, TrapCaptureExportV1 as Export,
+    TrapCoordinateInputV1 as CoordinateInput, TrapCoordinateV1 as Coordinate,
+    TrapLookupMissV1 as Miss, TrapMatchFieldV1 as Field, TrapPublicationPinInputV1 as PinInput,
+    TrapPublicationPinV1 as Pin, TrapReproductionFindingV1 as Finding,
+    TrapReproductionLookupPortV1 as Port, TrapRevocationBasisV1 as Basis,
+    TrapWithdrawalCompletionInputV1 as CompletionInput, TrapWithdrawalCompletionV1 as Completion,
+    TrapWithdrawalMarkerV1 as Marker, TrapWithdrawalPublicationV1 as Publication,
+    TrapWithdrawalV1 as Withdrawal, TRAP_COORDINATE_BYTES_V1,
 };
-use pos_core::Hash;
+use pos_core::{Hash, TimelineId};
 
 type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
 type TestResult = Fallible<()>;
@@ -920,6 +921,163 @@ fn every_record_with_a_store_identifier_applies_its_rule() -> TestResult {
             ],
         )?;
         assert_eq!(Pin::from_canonical_cbor(&encoded).err(), Some(expected));
+    }
+    Ok(())
+}
+
+const MAX_CIN1_BYTES: usize = 2_101_248;
+const MAX_TRP1_BYTES: usize = 2_101_504;
+
+const fn retained_fields() -> RetainedFields {
+    RetainedFields {
+        timeline: TimelineId::from_ulid(ulid::Ulid::from_bytes([1; 16])),
+        generation: [2; 16],
+        invocation_failure_digest: hash(3),
+        member_binding_digest: hash(4),
+        coordinate_commitment: hash(5),
+        retention_id: [6; 16],
+        scope_cover_digest: hash(7),
+        envelope_artifact_digest: hash(8),
+        plaintext_length: 9,
+        evidence_not_after_micros: 10,
+    }
+}
+
+#[test]
+fn trn1_has_one_exact_strict_encoding() -> TestResult {
+    let golden = record(
+        b"TRN1",
+        vec![
+            bytes(&[1; 16]),
+            bytes(&[2; 16]),
+            digest_value(3),
+            digest_value(4),
+            digest_value(5),
+            bytes(&[6; 16]),
+            digest_value(7),
+            digest_value(8),
+            uint(9),
+            uint(10),
+        ],
+    )?;
+    let retained = Retained::new(retained_fields())?;
+    assert_eq!(retained.to_canonical_cbor().as_slice(), golden);
+    assert!(Retained::from_canonical_cbor(&golden)? == retained);
+    assert!(retained.as_input() == &retained_fields());
+    assert_eq!(retained.digest(), domain_hash("TRN1", &golden));
+    assert_strict(&golden, 640, Retained::from_canonical_cbor);
+    assert_nonzero_digests(&golden, None, Retained::from_canonical_cbor);
+    Ok(())
+}
+
+#[test]
+fn trn1_refuses_invalid_fields() {
+    type Change = fn(&mut RetainedFields);
+    let cases: [(Change, Error); 12] = [
+        (
+            |v| v.timeline = TimelineId::from_ulid(ulid::Ulid::from_bytes([0; 16])),
+            Error::InvalidBinding,
+        ),
+        (|v| v.generation = [0; 16], Error::InvalidBinding),
+        (
+            |v| v.invocation_failure_digest = Hash::zero(),
+            Error::InvalidBinding,
+        ),
+        (
+            |v| v.member_binding_digest = Hash::zero(),
+            Error::InvalidBinding,
+        ),
+        (
+            |v| v.coordinate_commitment = Hash::zero(),
+            Error::InvalidBinding,
+        ),
+        (
+            |v| v.scope_cover_digest = Hash::zero(),
+            Error::InvalidBinding,
+        ),
+        (
+            |v| v.envelope_artifact_digest = Hash::zero(),
+            Error::InvalidBinding,
+        ),
+        (|v| v.retention_id = [0; 16], Error::InvalidBinding),
+        (|v| v.plaintext_length = 0, Error::BoundsExceeded),
+        (
+            |v| v.plaintext_length = MAX_TRP1_BYTES as u64 + 1,
+            Error::BoundsExceeded,
+        ),
+        (|v| v.evidence_not_after_micros = 0, Error::BoundsExceeded),
+        (
+            |v| v.evidence_not_after_micros = u64::MAX,
+            Error::BoundsExceeded,
+        ),
+    ];
+    for (change, error) in cases {
+        let mut fields = retained_fields();
+        change(&mut fields);
+        assert_eq!(Retained::new(fields).err(), Some(error));
+    }
+    for length in [1, MAX_TRP1_BYTES as u64] {
+        let mut fields = retained_fields();
+        fields.plaintext_length = length;
+        assert!(Retained::new(fields).is_ok());
+    }
+}
+
+fn plaintext_record(cin1: &[u8]) -> Fallible<Vec<u8>> {
+    record(
+        b"TRP1",
+        vec![
+            bytes(cin1),
+            digest_value(11),
+            Value::Array(vec![
+                digest_value(1),
+                digest_value(2),
+                uint(1),
+                digest_value(3),
+                uint(0),
+                uint(5),
+            ]),
+        ],
+    )
+}
+
+#[test]
+fn trp1_has_one_exact_strict_encoding() -> TestResult {
+    let coordinate = Coordinate::new(coordinate_input())?;
+    let golden = plaintext_record(b"cin1")?;
+    let plaintext = Plaintext::new(b"cin1", [11; 32], coordinate)?;
+    assert_eq!(plaintext.to_canonical_cbor().as_slice(), golden);
+    let decoded = Plaintext::from_canonical_cbor(&golden)?;
+    assert!(decoded == plaintext);
+    assert_eq!(decoded.cin1(), b"cin1");
+    assert_eq!(decoded.salt(), &[11; 32]);
+    assert!(decoded.coordinate() == &coordinate);
+    assert_strict(&golden, MAX_TRP1_BYTES, |encoded| {
+        Plaintext::from_canonical_cbor(encoded).map(|_| ())
+    });
+    // The first 32-byte value is the salt, which is a key and not a digest.
+    assert_nonzero_digests(&golden, Some(0), |encoded| {
+        Plaintext::from_canonical_cbor(encoded).map(|_| ())
+    });
+    Ok(())
+}
+
+#[test]
+fn trp1_bounds_the_invocation_bytes() -> TestResult {
+    let coordinate = Coordinate::new(coordinate_input())?;
+    let longest = vec![1; MAX_CIN1_BYTES + 1];
+    for (length, expected) in [
+        (0, Some(Error::InvalidBinding)),
+        (1, None),
+        (MAX_CIN1_BYTES, None),
+        (MAX_CIN1_BYTES + 1, Some(Error::BoundsExceeded)),
+    ] {
+        let cin1 = &longest[..length];
+        let built = Plaintext::new(cin1, [11; 32], coordinate);
+        assert_eq!(built.err(), expected, "built {length}");
+        let encoded = plaintext_record(cin1)?;
+        let decoded = Plaintext::from_canonical_cbor(&encoded);
+        assert_eq!(decoded.err(), expected, "decoded {length}");
     }
     Ok(())
 }

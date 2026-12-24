@@ -1,17 +1,22 @@
-//! Owner-store trap records: adjudication, withdrawal, export and checkpoint marks.
+//! Owner-store trap records: the retained input and its encrypted plaintext,
+//! adjudication, withdrawal, export and checkpoint marks.
 //!
 //! A decoded record proves only its wire shape. The owner store authorizes
 //! every write and verifies every link.
 
 use super::failure::{read_trap, trap_code};
 use super::{
-    bounded_text, canonical_end, digest, fixed_bytes, read_hash, read_hashes, read_head,
-    record_cursor, record_prefix, validate_horizon, CommunityLifecycleErrorV1 as Error,
-    ComponentTrapClassV1, Result,
+    bounded_bytes, bounded_text, canonical_end, digest, encode_coordinates, fixed_bytes,
+    read_coordinates, read_hash, read_hashes, read_head, record_cursor, record_prefix,
+    validate_coordinates, validate_horizon, CommunityLifecycleErrorV1 as Error,
+    ComponentTrapClassV1, Result, TrapCoordinateV1, MAX_COMMUNITY_PREPARED_INVOCATION_BYTES_V1,
+    TRAP_COORDINATE_BYTES_V1,
 };
-use crate::{encode_bytes, encode_hash, encode_head, CborCursor, Hash};
+use crate::{encode_bytes, encode_hash, encode_head, CborCursor, Hash, TimelineId};
 use zeroize::Zeroizing;
 
+const MAX_RETAINED_INPUT_BYTES: usize = 640;
+const MAX_RETAINED_PLAINTEXT_BYTES: usize = 2_101_504;
 const MAX_ADJUDICATION_BYTES: usize = 1024;
 const MAX_WITHDRAWAL_BYTES: usize = 256;
 const MAX_EXPORT_BYTES: usize = 512;
@@ -19,6 +24,196 @@ const MAX_CHECKPOINT_MARK_BYTES: usize = 256;
 const MAX_STORE_ID_BYTES: usize = 128;
 const MAX_DESTINATION_LABEL_BYTES: usize = 128;
 const ISSUED_AT_BYTES: usize = 20;
+
+/// Untrusted TRN1 fields.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct RetainedTrapInputFieldsV1 {
+    /// Timeline of the aborted pass.
+    pub timeline: TimelineId,
+    /// Envelope and key generation.
+    pub generation: [u8; 16],
+    /// The CFI1 of the trapped invocation.
+    pub invocation_failure_digest: Hash,
+    /// CMB1 of the trapping member.
+    pub member_binding_digest: Hash,
+    /// Salted commitment to the trap coordinate.
+    pub coordinate_commitment: Hash,
+    /// Names the key that only this retained input uses.
+    pub retention_id: [u8; 16],
+    /// Scope cover the aborted pass was admitted under.
+    pub scope_cover_digest: Hash,
+    /// Artifact digest of the encrypted envelope.
+    pub envelope_artifact_digest: Hash,
+    /// Exact length of the encrypted TRP1 plaintext.
+    pub plaintext_length: u64,
+    /// Evidence horizon copied from the CFI1.
+    pub evidence_not_after_micros: u64,
+}
+
+/// TRN1, the clear index record of one retained trap input.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct RetainedTrapInputV1(RetainedTrapInputFieldsV1);
+
+impl RetainedTrapInputV1 {
+    /// Check the coordinates, links, retention id, length and horizon.
+    ///
+    /// # Errors
+    /// Returns `InvalidBinding` for a zero coordinate, digest or retention id;
+    /// `BoundsExceeded` for a plaintext length of zero or above the TRP1 bound,
+    /// or an out-of-range horizon.
+    pub fn new(input: RetainedTrapInputFieldsV1) -> Result<Self> {
+        validate_coordinates(input.timeline, input.generation)?;
+        require_digests(&[
+            input.invocation_failure_digest,
+            input.member_binding_digest,
+            input.coordinate_commitment,
+            input.scope_cover_digest,
+            input.envelope_artifact_digest,
+        ])?;
+        if input.retention_id == [0; 16] {
+            return Err(Error::InvalidBinding);
+        }
+        if !(1..=MAX_RETAINED_PLAINTEXT_BYTES as u64).contains(&input.plaintext_length) {
+            return Err(Error::BoundsExceeded);
+        }
+        validate_horizon(input.evidence_not_after_micros).map(|()| Self(input))
+    }
+
+    /// Borrow the fields without authenticating their sources.
+    #[must_use]
+    pub const fn as_input(&self) -> &RetainedTrapInputFieldsV1 {
+        &self.0
+    }
+
+    /// Encode the exact twelve-field TRN1.
+    #[must_use]
+    pub fn to_canonical_cbor(&self) -> Zeroizing<Vec<u8>> {
+        let input = self.as_input();
+        let mut out = Zeroizing::new(Vec::with_capacity(MAX_RETAINED_INPUT_BYTES));
+        record_prefix(&mut out, 12, *b"TRN1");
+        encode_coordinates(&mut out, input.timeline, input.generation);
+        encode_hash(&mut out, input.invocation_failure_digest);
+        encode_hash(&mut out, input.member_binding_digest);
+        encode_hash(&mut out, input.coordinate_commitment);
+        encode_bytes(&mut out, &input.retention_id, 2);
+        encode_hash(&mut out, input.scope_cover_digest);
+        encode_hash(&mut out, input.envelope_artifact_digest);
+        encode_head(&mut out, 0, input.plaintext_length);
+        encode_head(&mut out, 0, input.evidence_not_after_micros);
+        out
+    }
+
+    /// Protected TRN1 identity.
+    #[must_use]
+    pub fn digest(&self) -> Hash {
+        digest(b"PiglorOS.Community.TRN1.v1\0", &self.to_canonical_cbor())
+    }
+
+    /// Decode one whole preferred TRN1.
+    ///
+    /// # Errors
+    /// Rejects malformed, nonpreferred, trailing, versioned, oversized or
+    /// locally invalid records.
+    pub fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {
+        decode(bytes, MAX_RETAINED_INPUT_BYTES, 12, *b"TRN1", |cursor| {
+            let (timeline, generation) = read_coordinates(cursor)?;
+            let [invocation_failure_digest, member_binding_digest, coordinate_commitment] =
+                read_hashes::<3>(cursor)?;
+            let retention_id = fixed_bytes(cursor)?;
+            let [scope_cover_digest, envelope_artifact_digest] = read_hashes::<2>(cursor)?;
+            let plaintext_length = read_head(cursor, 0)?;
+            let evidence_not_after_micros = read_head(cursor, 0)?;
+            Self::new(RetainedTrapInputFieldsV1 {
+                timeline,
+                generation,
+                invocation_failure_digest,
+                member_binding_digest,
+                coordinate_commitment,
+                retention_id,
+                scope_cover_digest,
+                envelope_artifact_digest,
+                plaintext_length,
+                evidence_not_after_micros,
+            })
+        })
+    }
+}
+
+/// TRP1, the private plaintext of one retained trap input.
+///
+/// It exists in clear only inside its encrypted envelope.
+// No Debug/Serde implementation: the invocation and salt are private.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct RetainedTrapPlaintextV1<'a> {
+    cin1: &'a [u8],
+    salt: [u8; 32],
+    coordinate: TrapCoordinateV1,
+}
+
+impl<'a> RetainedTrapPlaintextV1<'a> {
+    /// Bound the invocation bytes without decoding or authenticating them.
+    ///
+    /// # Errors
+    /// Returns `InvalidBinding` for empty invocation bytes and
+    /// `BoundsExceeded` above the CIN1 bound.
+    pub const fn new(cin1: &'a [u8], salt: [u8; 32], coordinate: TrapCoordinateV1) -> Result<Self> {
+        if cin1.is_empty() {
+            Err(Error::InvalidBinding)
+        } else if cin1.len() > MAX_COMMUNITY_PREPARED_INVOCATION_BYTES_V1 {
+            Err(Error::BoundsExceeded)
+        } else {
+            Ok(Self {
+                cin1,
+                salt,
+                coordinate,
+            })
+        }
+    }
+
+    /// Borrow the exact CIN1 bytes.
+    #[must_use]
+    pub const fn cin1(&self) -> &'a [u8] {
+        self.cin1
+    }
+
+    /// Borrow the salt of the coordinate commitment.
+    #[must_use]
+    pub const fn salt(&self) -> &[u8; 32] {
+        &self.salt
+    }
+
+    /// Borrow the trap coordinate.
+    #[must_use]
+    pub const fn coordinate(&self) -> &TrapCoordinateV1 {
+        &self.coordinate
+    }
+
+    /// Encode the exact five-field TRP1 into one pre-sized zeroizing buffer.
+    #[must_use]
+    pub fn to_canonical_cbor(&self) -> Zeroizing<Vec<u8>> {
+        let mut out = Zeroizing::new(Vec::with_capacity(MAX_RETAINED_PLAINTEXT_BYTES));
+        record_prefix(&mut out, 5, *b"TRP1");
+        encode_bytes(&mut out, self.cin1, 2);
+        encode_bytes(&mut out, &self.salt, 2);
+        out.extend_from_slice(&self.coordinate.to_canonical_cbor());
+        out
+    }
+
+    /// Decode one whole preferred TRP1, borrowing its invocation bytes.
+    ///
+    /// # Errors
+    /// Rejects malformed, nonpreferred, trailing, versioned or oversized
+    /// records and an invalid coordinate.
+    pub fn from_canonical_cbor(bytes: &'a [u8]) -> Result<Self> {
+        let mut cursor = record_cursor(bytes, MAX_RETAINED_PLAINTEXT_BYTES, 5, *b"TRP1")?;
+        let cin1 = bounded_bytes(&mut cursor, MAX_COMMUNITY_PREPARED_INVOCATION_BYTES_V1)?;
+        let salt = fixed_bytes(&mut cursor)?;
+        let coordinate =
+            TrapCoordinateV1::from_canonical_cbor(cursor.take(TRAP_COORDINATE_BYTES_V1)?)?;
+        canonical_end(&cursor)?;
+        Self::new(cin1, salt, coordinate)
+    }
+}
 
 /// Untrusted CTJ1 fields.
 #[derive(Clone, Eq, PartialEq)]
