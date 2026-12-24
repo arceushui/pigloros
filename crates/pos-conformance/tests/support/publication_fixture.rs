@@ -931,8 +931,8 @@ pub fn sweep(
     Ok(())
 }
 
-/// As [`sweep`], failing only the first and the last call of each kind, for a run with too many
-/// port calls to repeat once for each.
+/// As [`sweep`], failing only the first and the last call of each kind and the first manifest
+/// lookups, for a run with too many port calls to repeat once for each.
 ///
 /// # Errors
 /// Returns the error of a failing setup or fixture step, or of the run without a failure.
@@ -949,11 +949,21 @@ pub fn sweep_kinds(
     let (outcome, calls) = attempt(&setup, &run, usize::MAX)?;
     outcome?;
     assert!(!calls.is_empty(), "the run made no port call");
+    // Manifest lookups come from several places, so more of the first ones are failed.
+    let node = discriminant(&StoreEntryV1::ManifestNode([0; 32]));
+    let lookups: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, call)| **call == ("read", Some(node)))
+        .map(|(index, _)| index)
+        .take(16)
+        .collect();
     let mut ends = HashMap::new();
     for (index, call) in calls.into_iter().enumerate() {
         ends.entry(call).or_insert((index, index)).1 = index;
     }
-    let chosen: BTreeSet<usize> = ends.into_values().flat_map(<[usize; 2]>::from).collect();
+    let mut chosen: BTreeSet<usize> = ends.into_values().flat_map(<[usize; 2]>::from).collect();
+    chosen.extend(lookups);
     for fail_at in chosen {
         assert_eq!(
             attempt(&setup, &run, fail_at)?.0,
