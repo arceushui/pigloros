@@ -1255,6 +1255,12 @@ fn published_with_a_large_set() -> TestResult<(Sandbox, Inputs)> {
     Ok((sandbox, inputs))
 }
 
+/// A publisher over the store the sandbox already holds.
+fn reopened(sandbox: &Sandbox) -> TestResult<Publisher> {
+    let store = FilesystemPublicationStoreV1::open_v1(&sandbox.path("store"))?;
+    Ok(ConformancePublisherV1::new(store))
+}
+
 fn watched(
     sandbox: &Sandbox,
     fail_nodes: bool,
@@ -1273,7 +1279,7 @@ fn a_verification_reads_only_the_revocation_nodes_its_lookups_need() -> TestResu
     let (sandbox, inputs) = published_with_a_large_set()?;
     // An older pin, so that several links have their checkpoints looked up.
     let pin = sandbox.anchor()?;
-    let mut writer = sandbox.publisher()?;
+    let mut writer = reopened(&sandbox)?;
     let above = renew(&mut writer, &inputs, pin, HISTORY_SEED)??;
     renew(&mut writer, &inputs, above, HISTORY_SEED)??;
     let (publisher, read) = watched(&sandbox, false)?;
@@ -1297,7 +1303,7 @@ fn a_revoked_entry_below_the_root_of_a_stored_set_is_found() -> TestResult {
     let revoked = with_epoch(&inputs, |policy| {
         policy.revocation_set_root = large_set(&[inputs.report.report_digest]);
     })?;
-    let mut publisher = sandbox.publisher()?;
+    let mut publisher = reopened(&sandbox)?;
     renew(&mut publisher, &revoked, pin, HISTORY_SEED)??;
     assert_eq!(
         verify(&publisher, &inputs, pin),
