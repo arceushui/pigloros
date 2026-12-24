@@ -61,6 +61,10 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
     /// and the label rules are checked again, and the history the manifest holds for the
     /// profile is replayed.
     ///
+    /// A node of a stored revocation set is read only when the keep rule or a lookup needs it,
+    /// so a successful verification does not notice a missing or altered node that neither
+    /// reaches. A refused one reports it.
+    ///
     /// # Errors
     /// Returns the first refusal: the current checkpoint, a removed report (`ReportRemoved`),
     /// an unpublished one, a missing, unsafe or altered entry, a trust or attestation failure,

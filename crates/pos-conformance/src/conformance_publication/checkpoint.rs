@@ -102,7 +102,7 @@ impl<S: ConformancePublicationStorePortV1> ManifestNodeSourceV1 for StoreNodes<'
     }
 }
 
-/// A node source that keeps every node it served.
+/// A node source that keeps every node it served and does not load a kept one again.
 struct Recording<F> {
     load: F,
     seen: RefCell<BTreeMap<[u8; 32], Vec<u8>>>,
@@ -112,7 +112,8 @@ impl<F: Fn(&[u8; 32]) -> Result<Option<Vec<u8>>, Error>> ManifestNodeSourceV1 fo
     type Error = Error;
 
     fn node(&self, digest: &[u8; 32]) -> Result<Option<Cow<'_, [u8]>>, Error> {
-        let bytes = (self.load)(digest)?;
+        let kept = self.seen.borrow().get(digest).cloned();
+        let bytes = kept.map_or_else(|| (self.load)(digest), |bytes| Ok(Some(bytes)))?;
         if let Some(bytes) = &bytes {
             self.seen.borrow_mut().insert(*digest, bytes.clone());
         }
@@ -466,23 +467,35 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
     }
 
     /// Run `run` over the admission of `stored` under `pins`, which reads a revocation node only
-    /// when a lookup needs it.
+    /// when the keep rule or a lookup needs it, and only once.
     ///
-    /// A refusal is replaced by the fault of the stored revocation sets when they have one, which
-    /// says more than the lookup that met it.
+    /// A refusal is replaced by the fault of the stored revocation sets when they have one, or
+    /// else by the first node read that failed. Either says more than the lookup that met it.
     fn admit_stored<T>(
         &self,
         stored: StoredTrust,
         pins: ConformanceTrustPinsV1,
         run: impl FnOnce(&ConformanceTrustAdmissionV1<'_>) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let load = |digest: &[u8; 32]| {
-            self.store.read(
-                &StoreEntryV1::RevocationNode(*digest),
-                MAX_STORE_MANIFEST_NODE_BYTES_V1,
-            )
+        let reads = Recording {
+            load: |digest: &[u8; 32]| {
+                self.store.read(
+                    &StoreEntryV1::RevocationNode(*digest),
+                    MAX_STORE_MANIFEST_NODE_BYTES_V1,
+                )
+            },
+            seen: RefCell::default(),
         };
-        let source = |digest: &[u8; 32]| load(digest).ok().flatten();
+        let load = |digest: &[u8; 32]| reads.node(digest).map(|bytes| bytes.map(Cow::into_owned));
+        let failed = RefCell::new(None);
+        let source = |digest: &[u8; 32]| {
+            load(digest)
+                .map_err(|error| {
+                    failed.borrow_mut().get_or_insert(error);
+                })
+                .ok()
+                .flatten()
+        };
         let chain: Vec<&[u8]> = stored.chain.iter().map(Vec::as_slice).collect();
         let snapshots: Vec<&[u8]> = stored.snapshots.iter().map(Vec::as_slice).collect();
         ConformanceTrustAdmissionV1::from_node_source_v1(
@@ -495,7 +508,16 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         )
         .map_err(Error::TrustBundle)
         .and_then(|admission| run(&admission))
-        .map_err(|error| revocation_nodes(stored.roots, load).err().unwrap_or(error))
+        .map_err(|error| {
+            let unread = failed.take().map(|error| {
+                let error = ConformanceManifestErrorV1::Source(error);
+                manifest_error(error, StoreEntryV1::RevocationNode)
+            });
+            revocation_nodes(stored.roots, load)
+                .err()
+                .or(unread)
+                .unwrap_or(error)
+        })
     }
 
     /// Run `use_checkpoint` over the newest checkpoint, verified in reader mode with `trust`, or

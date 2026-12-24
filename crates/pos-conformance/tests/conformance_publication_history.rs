@@ -14,10 +14,11 @@ use pos_conformance::conformance_publication::{
     StoreEntryV1,
 };
 use pos_conformance::{
-    ConformanceArtifactKindV1, ConformanceGovernanceErrorV1, ConformanceHistoryCheckpointV1,
-    ConformanceHistoryRecordKindV1 as Kind, ConformanceHistoryV1, ConformanceKeyRefusalV1,
-    ConformanceRetentionV1, ConformanceRevocationKindV1, ConformanceTrustPolicyV1, HistorySignerV1,
-    ReportAttestationErrorV1, HISTORY_CHECKPOINT_PAYLOAD_TYPE_V1,
+    ConformanceArtifactKindV1, ConformanceArtifactRefusalV1, ConformanceGovernanceErrorV1,
+    ConformanceHistoryCheckpointV1, ConformanceHistoryRecordKindV1 as Kind, ConformanceHistoryV1,
+    ConformanceKeyRefusalV1, ConformanceRetentionV1, ConformanceRevocationKindV1,
+    ConformanceTrustPolicyV1, HistorySignerV1, ReportAttestationErrorV1,
+    HISTORY_CHECKPOINT_PAYLOAD_TYPE_V1,
 };
 use pos_core::{KeyRegistryErrorV1, KeyRegistryStateV1, KeyRoleV1};
 use pos_crypto::dsse::DsseEnvelopeV1;
@@ -1227,14 +1228,19 @@ impl ConformancePublicationStorePortV1 for Watched {
     }
 }
 
-/// A store whose only policy revokes enough reports that the set spans many nodes, holding the
-/// standard report.
-fn published_with_a_large_set() -> TestResult<(Sandbox, Inputs)> {
+/// A set that revokes `more` and enough other reports that it spans many nodes.
+fn large_set(more: &[[u8; 32]]) -> Option<[u8; 32]> {
     let entries: Vec<(ConformanceRevocationKindV1, [u8; 32])> = (0..600_u32)
         .map(|number| *blake3::hash(&number.to_be_bytes()).as_bytes())
+        .chain(more.iter().copied())
         .map(|digest| (ConformanceRevocationKindV1::Report, digest))
         .collect();
-    let set = revoke(&entries);
+    revoke(&entries)
+}
+
+/// A store whose only policy revokes `large_set`, holding the standard report.
+fn published_with_a_large_set() -> TestResult<(Sandbox, Inputs)> {
+    let set = large_set(&[]);
     let sandbox = Sandbox::new()?;
     let mut inputs = Inputs::new()?.with_longer_trust()?;
     let previous = ConformanceTrustPolicyV1::from_canonical_cbor(&inputs.chain[0])?;
@@ -1265,12 +1271,13 @@ fn watched(
 #[test]
 fn a_verification_reads_only_the_revocation_nodes_its_lookups_need() -> TestResult {
     let (sandbox, inputs) = published_with_a_large_set()?;
+    // An older pin, so that several links have their checkpoints looked up.
+    let pin = sandbox.anchor()?;
+    let mut writer = sandbox.publisher()?;
+    let above = renew(&mut writer, &inputs, pin, HISTORY_SEED)??;
+    renew(&mut writer, &inputs, above, HISTORY_SEED)??;
     let (publisher, read) = watched(&sandbox, false)?;
-    publisher.verify_published_report_v1(
-        &inputs.report.report_digest,
-        inputs.pins,
-        sandbox.anchor()?,
-    )?;
+    publisher.verify_published_report_v1(&inputs.report.report_digest, inputs.pins, pin)?;
     let stored = fs::read_dir(sandbox.path("store/trust-revocation"))?.count();
     let distinct: BTreeSet<[u8; 32]> = read.borrow().iter().copied().collect();
     assert!(stored > 100, "{stored}");
@@ -1278,6 +1285,27 @@ fn a_verification_reads_only_the_revocation_nodes_its_lookups_need() -> TestResu
         !distinct.is_empty() && distinct.len() < 20,
         "{} of {stored}",
         distinct.len()
+    );
+    assert_eq!(read.borrow().len(), distinct.len(), "a node was read twice");
+    Ok(())
+}
+
+#[test]
+fn a_revoked_entry_below_the_root_of_a_stored_set_is_found() -> TestResult {
+    let (sandbox, inputs) = published_with_a_large_set()?;
+    let pin = sandbox.anchor()?;
+    let revoked = with_epoch(&inputs, |policy| {
+        policy.revocation_set_root = large_set(&[inputs.report.report_digest]);
+    })?;
+    let mut publisher = sandbox.publisher()?;
+    renew(&mut publisher, &revoked, pin, HISTORY_SEED)??;
+    assert_eq!(
+        verify(&publisher, &inputs, pin),
+        Some(Error::Attestation(
+            ReportAttestationErrorV1::ArtifactRevocation(
+                ConformanceArtifactRefusalV1::RevokedReport
+            )
+        ))
     );
     Ok(())
 }

@@ -286,7 +286,8 @@ type BoundSnapshots = BTreeMap<[u8; 32], TrustPolicySnapshotV1>;
 #[derive(Clone, Copy)]
 struct NodeSource<'a>(&'a dyn Fn(&[u8; 32]) -> Option<Vec<u8>>);
 
-/// A source is equal only to itself.
+/// Sources compare equal when their data shares an address, which the data of two zero-sized
+/// closures may.
 impl PartialEq for NodeSource<'_> {
     fn eq(&self, other: &Self) -> bool {
         std::ptr::addr_eq(self.0, other.0)
@@ -428,8 +429,10 @@ impl<'a> ConformanceTrustAdmissionV1<'a> {
         )
     }
 
-    /// [`Self::from_chain_v1`] reading each revocation node from `source` when it is needed, so
-    /// that a lookup reads only the nodes on its path.
+    /// [`Self::from_chain_v1`] reading each revocation node from `source` when it is needed.
+    ///
+    /// A lookup reads only the nodes on its path. The keep rule reads the nodes in which two
+    /// sets differ, which after no set is the whole of the newer one.
     ///
     /// # Errors
     /// Returns the closed [`ConformanceTrustAdmissionErrorV1`] of the first failing check.
