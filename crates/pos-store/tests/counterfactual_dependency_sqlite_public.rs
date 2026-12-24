@@ -185,6 +185,7 @@ impl Spec {
                 evictions: vec![hash(12)],
                 first_tick: self.first_tick,
                 first_tick_drafts: tick_drafts(&[7, 8], self.guarded),
+                declared_observation_digest: Hash::from_bytes([9; 32]),
             },
         ))
     }
