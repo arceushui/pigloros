@@ -36,6 +36,10 @@ rusqlite = { workspace = true }
 ed25519-dalek = { workspace = true }
 piglor-gateway = { path = "../piglor-gateway" }
 pos-conformance = { path = "../../crates/pos-conformance" }
+# The key-less store fixture builds its own credential directories.
+pos-local-erasure-loader = { path = "../../crates/pos-local-erasure-loader", features = [
+  "hand-built-credentials",
+] }
 pos-crypto = { path = "../../crates/pos-crypto" }
 
 # The ADR-136 acceptance tests include shared signing and key-less store
