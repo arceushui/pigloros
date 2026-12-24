@@ -1023,12 +1023,16 @@ fn trn1_refuses_invalid_fields() {
     }
 }
 
+fn trap_salt() -> [u8; 32] {
+    blake3::hash(b"trap salt").into()
+}
+
 fn plaintext_record(cin1: &[u8]) -> Fallible<Vec<u8>> {
     record(
         b"TRP1",
         vec![
             bytes(cin1),
-            digest_value(11),
+            bytes(&trap_salt()),
             Value::Array(vec![
                 digest_value(1),
                 digest_value(2),
@@ -1045,12 +1049,13 @@ fn plaintext_record(cin1: &[u8]) -> Fallible<Vec<u8>> {
 fn trp1_has_one_exact_strict_encoding() -> TestResult {
     let coordinate = Coordinate::new(coordinate_input())?;
     let golden = plaintext_record(b"cin1")?;
-    let plaintext = Plaintext::new(b"cin1", &[11; 32], coordinate)?;
+    let salt = trap_salt();
+    let plaintext = Plaintext::new(b"cin1", &salt, coordinate)?;
     assert_eq!(plaintext.to_canonical_cbor().as_slice(), golden);
     let decoded = Plaintext::from_canonical_cbor(&golden)?;
     assert!(decoded == plaintext);
     assert_eq!(decoded.cin1(), b"cin1");
-    assert_eq!(decoded.salt(), &[11; 32]);
+    assert_eq!(decoded.salt(), &salt);
     assert!(decoded.coordinate() == &coordinate);
     assert_strict(&golden, MAX_TRP1_BYTES, |encoded| {
         Plaintext::from_canonical_cbor(encoded).map(|_| ())
@@ -1066,6 +1071,7 @@ fn trp1_has_one_exact_strict_encoding() -> TestResult {
 fn trp1_bounds_the_invocation_bytes() -> TestResult {
     let coordinate = Coordinate::new(coordinate_input())?;
     let longest = vec![1; MAX_CIN1_BYTES + 1];
+    let salt = trap_salt();
     for (length, expected) in [
         (0, Some(Error::InvalidBinding)),
         (1, None),
@@ -1073,7 +1079,7 @@ fn trp1_bounds_the_invocation_bytes() -> TestResult {
         (MAX_CIN1_BYTES + 1, Some(Error::BoundsExceeded)),
     ] {
         let cin1 = &longest[..length];
-        let built = Plaintext::new(cin1, &[11; 32], coordinate);
+        let built = Plaintext::new(cin1, &salt, coordinate);
         assert_eq!(built.err(), expected, "built {length}");
         let encoded = plaintext_record(cin1)?;
         let decoded = Plaintext::from_canonical_cbor(&encoded);
