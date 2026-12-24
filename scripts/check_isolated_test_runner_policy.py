@@ -40,7 +40,7 @@ NET_ADMIN_OWNER_ROOT = "apps/pos-sandboxd/src/namespace_network/"
 # the pinned seccomp helper, and only where the host blocks unprivileged user
 # namespaces under `sudo -n -E unshare --net` with setpriv back to the
 # invoking user. It and its helper are pinned like the Docker runners, and
-# only the Gateway's Air-Gapped tests may own it.
+# only the owners listed below may use it.
 NAMESPACE_RUNNER = "air-gapped-namespace.sh"
 NAMESPACE_HELPER = "air_gapped_seccomp_exec.py"
 NAMESPACE_DIGESTS = {
@@ -54,6 +54,9 @@ NAMESPACE_OWNER_ROOTS = (
     "apps/pos-gateway-conformance-adapter/tests/",
     "apps/piglor-gateway/src/mode_profile/tests.rs",
     "apps/piglor-gateway/src/main.rs",
+    # Added separately, outside the acceptance above: compares one sealed
+    # counterfactual plan between a Local and an Air-Gapped host.
+    "apps/pos-experiment/tests/counterfactual_society_cascade.rs",
 )
 NAMESPACE_SUDO = "exec sudo -n -E unshare --net"
 # The two capability shapes: none, or exactly CAP_NET_ADMIN for --hold-network-capability.
