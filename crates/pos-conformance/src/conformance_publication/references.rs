@@ -17,7 +17,7 @@ use std::collections::BTreeSet;
 pub(super) const PROFILE_SPACE: u8 = 0;
 pub(super) const REPORT_SPACE: u8 = 1;
 pub(super) const TOMBSTONE_SPACE: u8 = 2;
-const REFERENCE_SPACE: u8 = 3;
+pub(super) const REFERENCE_SPACE: u8 = 3;
 
 /// The field codes of space 3. A code is never reused; a new digest field takes the next one.
 pub(super) const REFERENCE_CODES: std::ops::RangeInclusive<u8> = 0..=24;

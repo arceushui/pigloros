@@ -1,7 +1,9 @@
 //! The signed checkpoint as the commit point of the store: resolving the current one against the
 //! caller's history pin, reading the trust and the manifest it binds, and signing the next one.
 
-use super::references::{profile_key, tombstone_key, PROFILE_SPACE, REPORT_SPACE, TOMBSTONE_SPACE};
+use super::references::{
+    profile_key, tombstone_key, PROFILE_SPACE, REFERENCE_SPACE, REPORT_SPACE, TOMBSTONE_SPACE,
+};
 use super::{
     admission, history_entry, ConformancePublicationErrorV1 as Error,
     ConformancePublicationIndexV1, ConformancePublicationStorePortV1, ConformancePublisherV1,
@@ -341,16 +343,21 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         while later.sequence > head.anchor.sequence {
             let sequence = later.sequence - 1;
             // The pinned record is the one already compared with the anchor, not a second read.
-            let (digest, earlier) = if sequence == head.anchor.sequence {
-                (head.anchor.checkpoint_digest, head.pinned.clone())
-            } else {
-                let envelope = self.read_checkpoint(sequence)?;
-                let digest = *blake3::hash(&envelope).as_bytes();
-                (digest, decode_checkpoint(&envelope)?)
-            };
+            let envelope = (sequence != head.anchor.sequence)
+                .then(|| self.read_checkpoint(sequence))
+                .transpose()?;
+            let digest = envelope
+                .as_ref()
+                .map_or(head.anchor.checkpoint_digest, |envelope| {
+                    *blake3::hash(envelope).as_bytes()
+                });
             if later.previous_checkpoint_digest != Some(digest) {
                 return Err(Error::HistoryRolledBack);
             }
+            let earlier = envelope.map_or_else(
+                || Ok(head.pinned.clone()),
+                |envelope| decode_checkpoint(&envelope),
+            )?;
             if earlier.sequence != sequence
                 || !same_store(&earlier, &later)
                 || earlier.issued_at > later.issued_at
@@ -389,8 +396,8 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         Ok(None)
     }
 
-    /// Refuse a newer manifest that rewrites a history or a report's index, or drops a report
-    /// without its tombstone or a tombstone.
+    /// Refuse a newer manifest that rewrites a history or a report's index, drops a tombstone,
+    /// or drops a report or drops or changes one of its reference keys without its tombstone.
     fn check_extension(
         &self,
         pinned: Option<[u8; 32]>,
@@ -407,9 +414,15 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         for key in diff.removed.keys() {
             match key[0] {
                 PROFILE_SPACE => return Err(not_append_only()),
-                REPORT_SPACE => self.check_tombstoned_report(newest, key)?,
+                REPORT_SPACE => self.check_tombstoned_report(newest, &key[2..])?,
                 TOMBSTONE_SPACE => return Err(Error::CheckpointSetShrunk),
                 _ => {}
+            }
+        }
+        for key in diff.changed.keys().chain(diff.removed.keys()) {
+            if key[0] == REFERENCE_SPACE {
+                // A reference key ends in the digest of its report.
+                self.check_tombstoned_report(newest, &key[34..])?;
             }
         }
         Ok(())
@@ -423,9 +436,13 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         new.extends(&old, |digest| self.segment_bytes(profile, *digest))
     }
 
-    fn check_tombstoned_report(&self, root: Option<[u8; 32]>, key: &[u8]) -> Result<(), Error> {
+    fn check_tombstoned_report(
+        &self,
+        root: Option<[u8; 32]>,
+        report_digest: &[u8],
+    ) -> Result<(), Error> {
         let mut report = [0; 32];
-        report.copy_from_slice(&key[2..]);
+        report.copy_from_slice(report_digest);
         let tombstone = tombstone_key(ConformanceArtifactKindV1::Report, &report);
         self.manifest_value(root, &tombstone)?
             .map(drop)

@@ -435,7 +435,12 @@ fn an_undecodable_pinned_or_linked_checkpoint_is_refused() -> TestResult {
     };
     let invalid = Some(Error::HistoryCheckpointInvalid);
 
-    fs::write(checkpoint_path(&root, next.sequence), b"junk")?;
+    let junk: &[u8] = b"junk";
+    let mut relinked = checkpoint_at(&root, next.sequence + 1)?;
+    fs::write(checkpoint_path(&root, next.sequence), junk)?;
+    assert_eq!(verify(&publisher, pin), Some(Error::HistoryRolledBack));
+    relinked.previous_checkpoint_digest = Some(*blake3::hash(junk).as_bytes());
+    plant(&root, relinked)?;
     assert_eq!(verify(&publisher, pin), invalid);
     fs::remove_dir_all(root.join("checkpoints").join(next.sequence.to_string()))?;
     assert_eq!(verify(&publisher, pin), Some(Error::HistoryRolledBack));
@@ -697,23 +702,30 @@ fn a_newer_manifest_with_a_missing_node_is_refused() -> TestResult {
     Ok(())
 }
 
-/// The manifest does not freeze the keys a report is found by, which no reader trusts alone.
+/// Removal and correction checks find a published report by its reference keys.
 #[test]
-fn a_newer_manifest_that_changes_a_reference_value_is_accepted() -> TestResult {
+fn a_newer_manifest_that_drops_or_changes_a_reference_key_is_refused() -> TestResult {
     let (sandbox, publisher, inputs) = published()?;
     let pin = sandbox.anchor()?;
+    let root = sandbox.path("store");
     let report = inputs.report.report_digest;
     let mut key = manifest_key(3, 1, &inputs.report.subject_artifact_digest);
     key.extend_from_slice(&report);
-    forge_checkpoint(
-        &sandbox.path("store"),
-        &inputs,
-        &BTreeMap::from([(key, [6; 32])]),
-        &BTreeSet::new(),
-    )?;
-    assert!(publisher
-        .verify_published_report_v1(&report, inputs.pins, pin)
-        .is_ok());
+    let cases = [
+        (BTreeMap::from([(key.clone(), [6; 32])]), BTreeSet::new()),
+        (BTreeMap::new(), BTreeSet::from([key])),
+    ];
+    for (number, (inserts, deletes)) in cases.into_iter().enumerate() {
+        let next = forge_checkpoint(&root, &inputs, &inserts, &deletes)?;
+        assert_eq!(
+            publisher
+                .verify_published_report_v1(&report, inputs.pins, pin)
+                .err(),
+            Some(Error::CheckpointSetShrunk),
+            "case {number}"
+        );
+        fs::remove_dir_all(root.join("checkpoints").join(next.sequence.to_string()))?;
+    }
     Ok(())
 }
 

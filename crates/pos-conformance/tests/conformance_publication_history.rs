@@ -774,6 +774,19 @@ fn a_newer_manifest_that_drops_or_rewrites_anything_is_refused() -> TestResult {
 }
 
 #[test]
+fn a_reader_pinned_before_a_removal_accepts_the_dropped_keys() -> TestResult {
+    let (sandbox, mut publisher, inputs) = published()?;
+    let pin = sandbox.anchor()?;
+    remove_report(&sandbox, &mut publisher, &inputs)?;
+    let report = inputs.report.report_digest;
+    assert_eq!(
+        verify(&publisher, &inputs, pin),
+        Some(Error::ReportRemoved(report))
+    );
+    Ok(())
+}
+
+#[test]
 fn a_report_dropped_without_its_tombstone_is_refused() -> TestResult {
     let (sandbox, publisher, inputs) = published()?;
     let pin = sandbox.anchor()?;
