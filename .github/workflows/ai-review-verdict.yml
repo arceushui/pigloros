@@ -56,31 +56,23 @@ jobs:
               done
           }
 
-          # Fail on a time GitHub did not report rather than guess an order.
-          require_time() {
-            [[ $1 =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] ||
-              { echo "Unreadable GitHub time: '$1'" >&2; return 1; }
-          }
-
           # Jobs start late, run again or are cancelled while pending, so decide from the
-          # history of the three labels, by time and then id as a tie-breaker.
+          # history of the three labels, oldest first. "age" is the seconds from an event to
+          # the PR update in this job's payload; a missing or unreadable time fails here.
           events=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/events" --paginate \
             --jq '.[] | select(.event == "labeled" or .event == "unlabeled")
               | select(.label.name == ("ready for review", "ai-approved", "ai-changes-requested"))
-              | [.id, .event, .created_at // "null", .actor.login // "ghost", .label.name] | @tsv' |
-            sort -t $'\t' -k3,3 -k1,1n)
+              | [.id, .event, (env.EVENT_TIME | fromdate) - (.created_at | fromdate),
+                 .actor.login // "ghost", .label.name] | @tsv' |
+            sort -t $'\t' -k3,3nr -k1,1n)
 
-          # The event that started this job is at most a minute from the PR's update time
-          # in its payload. A list without it is stale, and nothing is decided from it.
-          require_time "${EVENT_TIME}"
-          event_epoch=$(date -u -d "${EVENT_TIME}" +%s)
+          # The event that started this job is at most a minute old in its payload. A list
+          # without it is stale, and nothing is decided from it.
           listed=false
           latest_name=
           latest_age=0
           retracted=false
-          while IFS=$'\t' read -r _ action at actor name; do
-            require_time "${at}"
-            age=$((event_epoch - $(date -u -d "${at}" +%s)))
+          while IFS=$'\t' read -r _ action age actor name; do
             if [ "${action}" = labeled ]; then
               latest_name=${name}
               latest_age=${age}
@@ -114,19 +106,15 @@ jobs:
             exit 0
           fi
 
-          # No approval may stand, or stay labelled, on a head that was not reviewed.
+          # No approval may stand, or stay labelled, once the head moved or the verdict
+          # was taken back.
           current_head=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '.head.sha')
-          if [ "${current_head}" != "${HEAD_SHA}" ]; then
-            echo "::notice::No review posted: the head moved from ${HEAD_SHA:0:12}."
-            remove_label "${LABEL_NAME}"
+          if [ "${current_head}" != "${HEAD_SHA}" ] || [ "${retracted}" = true ]; then
+            echo "::notice::No review posted: the head moved from ${HEAD_SHA:0:12}, or the label was removed."
+            remove_label ai-approved
+            remove_label ai-changes-requested
             remove_label "ready%20for%20review"
             dismiss_bot_reviews
-            exit 0
-          fi
-
-          if [ "${retracted}" = true ]; then
-            echo "::notice::No review posted: the ${LABEL_NAME} label was removed."
-            remove_label "ready%20for%20review"
             exit 0
           fi
 

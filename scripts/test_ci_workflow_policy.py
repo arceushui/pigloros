@@ -4456,6 +4456,22 @@ class AiReviewVerdictTests(unittest.TestCase):
         self.assertEqual(self.pr.labels(), set())
         self.assertEqual(self.pr.standing(), [])
 
+    def test_moved_head_or_removed_verdict_clears_an_older_approval(self) -> None:
+        for moved in (True, False):
+            for order in ((self.READY, self.CHANGES), (self.CHANGES, self.READY)):
+                with self.subTest(moved=moved, order=order):
+                    self.setUp()
+                    self.earlier_round(self.APPROVED, "APPROVED")
+                    self.pr.label(self.READY, "02:00:00")
+                    self.pr.label(self.CHANGES, "02:05:00")
+                    if not moved:
+                        self.pr.label(self.CHANGES, "02:06:00", removed_by="maintainer")
+                    for trigger in order:
+                        stale = moved and trigger == self.CHANGES
+                        self.run_job(trigger, **({"head": "b" * 40} if stale else {}))
+                    self.assertEqual(self.pr.labels(), set())
+                    self.assertEqual(self.pr.standing(), [])
+
     def test_removed_verdict_posts_no_review_unless_the_workflow_removed_it(self) -> None:
         for actor, standing in (("maintainer", []), ("github-actions[bot]", ["APPROVED"])):
             with self.subTest(actor=actor):
