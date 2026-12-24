@@ -12,6 +12,7 @@ pub mod carry;
 pub mod coordinator;
 #[cfg(target_os = "linux")]
 pub mod declared_generation;
+pub mod declared_observation;
 pub mod host_ports;
 #[cfg(target_os = "linux")]
 pub mod registry_stager;

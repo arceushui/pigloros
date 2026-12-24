@@ -766,6 +766,8 @@ pub struct CounterfactualInvalidationInputV1 {
     pub first_tick: u64,
     /// Ordered Event drafts of the first recomputation Tick.
     pub first_tick_drafts: PipelineDraftBatchV1,
+    /// Digest of the Driver observation the first Tick's stager declared.
+    pub declared_observation_digest: Hash,
 }
 
 /// One complete, validated counterfactual invalidation transaction.
@@ -910,6 +912,12 @@ impl CounterfactualInvalidationCommandV1 {
         &self.input.first_tick_drafts
     }
 
+    /// Return the declared Driver observation digest the receipt binds.
+    #[must_use]
+    pub const fn declared_observation_digest(&self) -> Hash {
+        self.input.declared_observation_digest
+    }
+
     /// Build the receipt for this command after its whole transaction committed.
     ///
     /// This is the sealed constructor: only a [`CounterfactualStorePortV1`]
@@ -945,6 +953,7 @@ impl CounterfactualInvalidationCommandV1 {
             first_tick: self.input.first_tick,
             first_tick_head,
             facts: self.expected_basis().facts,
+            declared_observation_digest: self.input.declared_observation_digest,
         })
     }
 }
@@ -1063,6 +1072,7 @@ pub struct CounterfactualGenerationReceiptV1 {
     first_tick: u64,
     first_tick_head: Seq,
     facts: CounterfactualFactsV1,
+    declared_observation_digest: Hash,
 }
 
 /// The persisted form of one committed [`CounterfactualGenerationReceiptV1`].
@@ -1085,6 +1095,9 @@ pub struct CounterfactualGenerationRecordV1 {
     pub first_tick_head: Seq,
     /// Host-published facts the generation was committed under.
     pub facts: CounterfactualFactsV1,
+    /// Digest of the declared Driver observation the generation was admitted
+    /// with.
+    pub declared_observation_digest: Hash,
 }
 
 impl CounterfactualGenerationReceiptV1 {
@@ -1112,6 +1125,7 @@ impl CounterfactualGenerationReceiptV1 {
             first_tick: record.first_tick,
             first_tick_head: record.first_tick_head,
             facts: record.facts,
+            declared_observation_digest: record.declared_observation_digest,
         })
     }
 
@@ -1125,6 +1139,7 @@ impl CounterfactualGenerationReceiptV1 {
             first_tick: self.first_tick,
             first_tick_head: self.first_tick_head,
             facts: self.facts,
+            declared_observation_digest: self.declared_observation_digest,
         }
     }
 
@@ -1164,6 +1179,13 @@ impl CounterfactualGenerationReceiptV1 {
         self.facts
     }
 
+    /// Return the digest of the declared Driver observation the generation was
+    /// admitted with.
+    #[must_use]
+    pub const fn declared_observation_digest(&self) -> Hash {
+        self.declared_observation_digest
+    }
+
     /// Return the basis a later Tick of this generation is appended on, with
     /// the Fork Logical Head `fork_logical_head` before that Tick.
     #[must_use]
@@ -1181,8 +1203,8 @@ impl CounterfactualGenerationReceiptV1 {
     /// bind this receipt's Fork, generation (`new_generation`), frontier
     /// digest, plan digest, and first Tick (`commit_tick`). Equal
     /// invalidation digests imply those `SIV1`-carried bindings; the
-    /// receipt's `first_tick_head` and published facts are attested by the
-    /// sealed adapter that committed it. Because a receipt exists only for a
+    /// receipt's `first_tick_head`, published facts, and declared-observation
+    /// digest are attested by the sealed adapter that committed it. Because a receipt exists only for a
     /// committed transaction (a `Committed` outcome, or
     /// [`CounterfactualStorePortV1::committed_generation_receipt`] rebuilding
     /// it from the record persisted in that transaction), a match also proves

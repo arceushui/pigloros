@@ -30,11 +30,12 @@ use std::sync::Arc;
 
 use pos_core::{
     local_erasure_bundle_signing_message_v1, local_erasure_coordinator_v1,
-    local_erasure_host_timeline_v1, local_erasure_signer_key_id_v1, CanonicalBytes,
-    ErasureInventoryPersistencePortV1, ErasurePersistencePortV1, ErasureRecordedAttemptReadV1,
-    ErasureRecoveryLimitsV1, ErasureReferenceV1, EventStore, Hash, KeyIdentityV1, KeyRoleV1,
-    LocalErasureBundleSignatureV1, LocalErasureBundleV1, LocalErasureExecutionBindingV1, OwnerIdV1,
-    PublicKey, Signature, TimelineId, ERASURE_MAX_INVENTORY_REQUESTS,
+    local_erasure_host_timeline_v1, local_erasure_signer_key_id_v1,
+    local_principal_consent_timeline, CanonicalBytes, ErasureInventoryPersistencePortV1,
+    ErasurePersistencePortV1, ErasureRecordedAttemptReadV1, ErasureRecoveryLimitsV1,
+    ErasureReferenceV1, EventStore, Hash, KeyIdentityV1, KeyRoleV1, LocalErasureBundleSignatureV1,
+    LocalErasureBundleV1, LocalErasureExecutionBindingV1, OwnerIdV1, PublicKey, Signature,
+    TimelineId, ERASURE_MAX_INVENTORY_REQUESTS,
 };
 use pos_crypto::signing::{verify, verifying_key_from_public_key};
 use pos_store::trust_policy_registry::{tps1_signed_by_operator_v1, CurrentTrustPolicyV1};
@@ -91,10 +92,10 @@ pub enum LocalErasureCompositionErrorV1 {
     /// The bundle names another policy than the one compiled into this
     /// binary, or another executor, Local Principal registry, store identity
     /// or live signer key than this deployment and store, its
-    /// `host_timelines` omit the store's Erasure Host Timeline, the store
-    /// identity, key registry or pinned trust cannot be read, or it is a
-    /// routine rotation refused while a request pins another bundle the
-    /// installed TPS1 does not revoke.
+    /// `host_timelines` omit the store's Erasure Host Timeline or the consent
+    /// Timeline, the store identity, key registry or pinned trust cannot be
+    /// read, or it is a routine rotation refused while a request pins another
+    /// bundle the installed TPS1 does not revoke.
     BundleMismatch,
     /// The installed TPS1 revokes the bundle root or the bundle signer.
     TrustRevoked,
@@ -156,7 +157,8 @@ impl ErasureCoordinatorCompositionV1 {
     /// deployment's; its `host_timelines` must list the Erasure Host
     /// Timeline of its store identity
     /// ([`pos_core::local_erasure_host_timeline_v1`]), the fence of key
-    /// destruction for erasure; and the key registry must hold its role-2
+    /// destruction for erasure, and the consent Timeline
+    /// ([`pos_core::local_principal_consent_timeline`]); and the key registry must hold its role-2
     /// signer key live, not destroyed. A routine rotation is refused while
     /// any request pins another bundle: a frozen request before its first
     /// attempt pins the bundle its obligation set names, and a request with
@@ -189,7 +191,7 @@ impl ErasureCoordinatorCompositionV1 {
         let revoked = &inputs.trust.snapshot().revoked_key_ids;
         verified_bundle(inputs)
             .and_then(|bundle| matches_store(&bundle, store).map(|()| bundle))
-            .and_then(lists_its_host_timeline)
+            .and_then(lists_its_host_timelines)
             .and_then(|bundle| {
                 rotation_admitted(&bundle, revoked, store)
                     .then_some(bundle)
@@ -343,13 +345,18 @@ where
         .ok_or(LocalErasureCompositionErrorV1::BundleMismatch)
 }
 
-/// The bundle must list its store's Erasure Host Timeline among its host
-/// Timelines; that Timeline records the fence of key destruction for erasure.
-fn lists_its_host_timeline(
+/// The bundle must list among its host Timelines its store's Erasure Host
+/// Timeline, which records the fence of key destruction for erasure, and the
+/// consent Timeline, which no erasure may freeze.
+fn lists_its_host_timelines(
     bundle: LocalErasureBundleV1,
 ) -> Result<LocalErasureBundleV1, LocalErasureCompositionErrorV1> {
     local_erasure_host_timeline_v1(bundle.store_identity)
-        .is_ok_and(|host| bundle.host_timelines.binary_search(&host).is_ok())
+        .is_ok_and(|erasure_host| {
+            [erasure_host, local_principal_consent_timeline()]
+                .iter()
+                .all(|host| bundle.host_timelines.binary_search(host).is_ok())
+        })
         .then_some(bundle)
         .ok_or(LocalErasureCompositionErrorV1::BundleMismatch)
 }

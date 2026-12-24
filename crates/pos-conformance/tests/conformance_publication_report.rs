@@ -10,14 +10,15 @@ use pos_conformance::conformance_publication::{
     ConformancePublicationErrorV1 as Error, ConformancePublicationIndexV1,
     ConformancePublicationStorePortV1, ConformancePublisherV1, EvidenceClassV1,
     FilesystemPublicationStoreV1, LifecycleCeilingV1, PublicationOutcomeV1, PublishedObjectKindV1,
-    PublishedObjectV1, StoreEntryV1, VerifiedPublishedReportV1, MAX_PUBLISHED_OBJECT_BYTES_V1,
-    MAX_PUBLISHED_TRUST_POLICIES_V1,
+    PublishedObjectV1, StoreEntryV1, StoreRecordKindV1, VerifiedPublishedReportV1,
+    MAX_PUBLISHED_OBJECT_BYTES_V1, MAX_PUBLISHED_TRUST_POLICIES_V1,
 };
 use pos_conformance::{
     ClaimLayerV1, ConformanceArtifactRefusalV1, ConformanceGovernanceErrorV1,
-    ConformanceHistoryRecordKindV1, ConformanceKeyRefusalV1, ConformanceTrustAdmissionErrorV1,
-    ConformanceTrustPolicyContractErrorV1, ConformanceTrustPolicyV1, ProfileLifecycleV1,
-    ReportAttestationErrorV1, TrustPolicySnapshotContractErrorV1,
+    ConformanceHistoryRecordKindV1, ConformanceKeyRefusalV1, ConformanceRevocationKindV1,
+    ConformanceTrustAdmissionErrorV1, ConformanceTrustPolicyContractErrorV1,
+    ConformanceTrustPolicyV1, ProfileLifecycleV1, ReportAttestationErrorV1,
+    TrustPolicySnapshotContractErrorV1, TrustPolicySnapshotV1,
     MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1, MAX_REPORT_ATTESTATION_BYTES_V1,
     MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
 };
@@ -31,6 +32,7 @@ use support::publication_fixture::{
     copy_tree, forge_publish, hex, other_signer, pins, policy_bytes, signer_key_id, sweep,
     tree_snapshot, Inputs, Sandbox, LIMITATIONS, TRUSTED_UTC_SECOND,
 };
+use support::revocations::revoke;
 use support::TestResult;
 
 type Publisher = ConformancePublisherV1<FilesystemPublicationStoreV1>;
@@ -290,7 +292,10 @@ fn a_newer_policy_that_revokes_the_report_is_seen() -> TestResult {
     let inputs = Inputs::new()?;
     inputs.publish(&mut publisher)?;
     let revoked = with_newer_policy(&inputs, |policy| {
-        policy.revoked_report_digests = vec![inputs.report.report_digest];
+        policy.revocation_set_root = revoke(&[(
+            ConformanceRevocationKindV1::Report,
+            inputs.report.report_digest,
+        )]);
     })?;
     assert_eq!(
         verify_with_trust(&publisher, &revoked).err(),
@@ -507,6 +512,22 @@ fn the_index_codec_is_canonical_and_bounded() -> TestResult {
         }),
         None
     );
+    assert_eq!(
+        edited(|index| index.trust_snapshot_objects.clear()),
+        out_of_bounds
+    );
+    // No more snapshots than policies.
+    assert_eq!(
+        edited(|index| index.trust_snapshot_objects = vec![[1; 32]; 2]),
+        out_of_bounds
+    );
+    assert_eq!(
+        edited(|index| {
+            index.trust_policy_objects = vec![[1; 32]; 2];
+            index.trust_snapshot_objects = vec![[1; 32]; 2];
+        }),
+        None
+    );
     assert_eq!(edited(|index| index.claim_layers.clear()), out_of_bounds);
     assert_eq!(index.validate(), Ok(()));
     let mut invalid = index.clone();
@@ -629,6 +650,69 @@ fn a_chain_of_two_policies_is_stored_and_verified() -> TestResult {
     inputs.publish(&mut publisher)?;
     let verified = verify(&publisher, &inputs)?;
     assert_eq!(verified.index.trust_policy_objects.len(), 2);
+    Ok(())
+}
+
+/// The inputs with a second epoch that binds a successor of the first TPS1, edited by `edit`.
+fn with_newer_snapshot(
+    inputs: &Inputs,
+    edit: impl FnOnce(&mut TrustPolicySnapshotV1),
+) -> TestResult<Inputs> {
+    let first = inputs.snapshots[0].clone();
+    let mut snapshot = TrustPolicySnapshotV1::from_canonical_cbor(&first)?;
+    snapshot.epoch += 1;
+    snapshot.previous_snapshot_digest = Some(*blake3::hash(&first).as_bytes());
+    edit(&mut snapshot);
+    let second = snapshot.to_canonical_cbor()?;
+    let mut inputs = with_newer_policy(inputs, |policy| {
+        policy.trust_policy_snapshot_digest = *blake3::hash(&second).as_bytes();
+    })?;
+    inputs.snapshots.push(second);
+    Ok(inputs)
+}
+
+#[test]
+fn every_bound_snapshot_is_stored_and_read_back() -> TestResult {
+    let inputs = with_newer_snapshot(&Inputs::new()?, |_| {})?;
+    let names: Vec<[u8; 32]> = inputs
+        .snapshots
+        .iter()
+        .map(|snapshot| *blake3::hash(snapshot).as_bytes())
+        .collect();
+    for name in &names {
+        let sandbox = Sandbox::new()?;
+        let mut publisher = sandbox.publisher()?;
+        inputs.publish(&mut publisher)?;
+        assert_eq!(
+            verify(&publisher, &inputs)?.index.trust_snapshot_objects,
+            names
+        );
+        fs::remove_dir_all(object_dir(&sandbox, "trust-snapshot", name))?;
+        assert_eq!(
+            verify(&publisher, &inputs).err(),
+            Some(Error::ObjectMissing(StoreEntryV1::Object(object(
+                PublishedObjectKindV1::TrustSnapshot,
+                *name
+            ))))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_report_the_current_snapshot_revokes_is_refused() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let mut publisher = sandbox.publisher()?;
+    let inputs = Inputs::new()?;
+    let revoked = with_newer_snapshot(&inputs, |snapshot| {
+        snapshot.revoked_artifact_digests = vec![inputs.report.report_digest];
+    })?;
+    let refusal = Some(Error::Attestation(
+        ReportAttestationErrorV1::ArtifactRevocation(ConformanceArtifactRefusalV1::RevokedReport),
+    ));
+    assert_eq!(revoked.publish(&mut publisher).err(), refusal);
+    inputs.publish(&mut publisher)?;
+    assert_eq!(verify_with_trust(&publisher, &revoked).err(), refusal);
     Ok(())
 }
 
@@ -799,15 +883,27 @@ fn a_store_whose_directory_is_gone_refuses_every_operation() -> TestResult {
 fn every_record_kind_has_its_own_directory() -> TestResult {
     let sandbox = Sandbox::new()?;
     let mut store = sandbox.store()?;
-    let directories = ["cwv1", "ccf1", "ccr1", "cia1", "cwd1", "crt1", "cpr1"];
+    let directories = [
+        "cwv1",
+        "ccf1",
+        "ccr1",
+        "cia1",
+        "cwd1",
+        "crt1",
+        "cpr1",
+        "impact-segment",
+        "conflict-segment",
+    ];
     for (number, kind) in [
-        ConformanceHistoryRecordKindV1::Waiver,
-        ConformanceHistoryRecordKindV1::Conflict,
-        ConformanceHistoryRecordKindV1::Correction,
-        ConformanceHistoryRecordKindV1::ImpactAnalysis,
-        ConformanceHistoryRecordKindV1::Withdrawal,
-        ConformanceHistoryRecordKindV1::Retention,
-        ConformanceHistoryRecordKindV1::Promotion,
+        StoreRecordKindV1::History(ConformanceHistoryRecordKindV1::Waiver),
+        StoreRecordKindV1::History(ConformanceHistoryRecordKindV1::Conflict),
+        StoreRecordKindV1::History(ConformanceHistoryRecordKindV1::Correction),
+        StoreRecordKindV1::History(ConformanceHistoryRecordKindV1::ImpactAnalysis),
+        StoreRecordKindV1::History(ConformanceHistoryRecordKindV1::Withdrawal),
+        StoreRecordKindV1::History(ConformanceHistoryRecordKindV1::Retention),
+        StoreRecordKindV1::History(ConformanceHistoryRecordKindV1::Promotion),
+        StoreRecordKindV1::ImpactSegment,
+        StoreRecordKindV1::ConflictSegment,
     ]
     .into_iter()
     .enumerate()
@@ -938,18 +1034,29 @@ fn every_publication_input_has_its_own_size_gate() -> TestResult {
     );
     assert_eq!(
         refused(&|inputs| {
-            inputs.snapshot = vec![0; MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1 + 1];
+            inputs.snapshots = vec![vec![0; MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1 + 1]];
         })?,
         too_large
     );
+    // A snapshot at the bound is matched by digest and then decoded.
     let at_bound = vec![0_u8; MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1];
+    let binds_it = policy_bytes(|policy| {
+        policy.trust_policy_snapshot_digest = *blake3::hash(&at_bound).as_bytes();
+    })?;
     assert_eq!(
-        refused(&|inputs| inputs.snapshot.clone_from(&at_bound))?,
+        refused(&|inputs| {
+            inputs.chain = vec![binds_it.clone()];
+            inputs.snapshots = vec![at_bound.clone()];
+        })?,
         Some(Error::TrustBundle(
             ConformanceTrustAdmissionErrorV1::Snapshot(
                 TrustPolicySnapshotContractErrorV1::InvalidEncoding
             )
         ))
+    );
+    assert_eq!(
+        refused(&|inputs| inputs.snapshots.push(inputs.snapshots[0].clone()))?,
+        too_large
     );
     assert_eq!(
         refused(&|inputs| {
@@ -969,7 +1076,7 @@ fn an_index_digest_field_of_the_wrong_length_is_refused() -> TestResult {
     let inputs = Inputs::new()?;
     inputs.publish(&mut publisher)?;
     let canonical = verify(&publisher, &inputs)?.index.to_canonical_cbor()?;
-    for position in [2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 16] {
+    for position in [2, 3, 4, 5, 6, 7, 8, 9, 12, 16] {
         for length in [31, 33] {
             let altered = with_item(&canonical, position, Value::Bytes(vec![1; length]))?;
             assert_eq!(
@@ -979,16 +1086,16 @@ fn an_index_digest_field_of_the_wrong_length_is_refused() -> TestResult {
             );
         }
     }
-    for length in [31, 33] {
+    for (position, length) in [(10, 31), (10, 33), (11, 31), (11, 33)] {
         let altered = with_item(
             &canonical,
-            10,
+            position,
             Value::Array(vec![Value::Bytes(vec![1; length])]),
         )?;
         assert_eq!(
             ConformancePublicationIndexV1::from_canonical_cbor(&altered).err(),
             Some(ConformanceGovernanceErrorV1::InvalidEncoding),
-            "policy element, {length} bytes"
+            "list element {position}, {length} bytes"
         );
     }
     Ok(())

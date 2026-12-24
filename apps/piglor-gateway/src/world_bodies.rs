@@ -29,9 +29,8 @@ use std::{collections::BTreeSet, io};
 
 use pos_core::{
     store::{EventReadBounds, SeqRange},
-    CanonicalBytes, EntityId, ErasureHostErrorV1, Event, EventDraft, Kind, TimelineId,
+    world_bodies_timeline, CanonicalBytes, EntityId, ErasureHostErrorV1, Event, EventDraft, Kind,
 };
-use pos_local_erasure_loader::local_principal::derived_timeline;
 #[cfg(target_os = "linux")]
 use pos_local_erasure_loader::{
     LocalErasureRecoveryV1, LocalErasureTrustSourceV1, MAX_WORLD_BODIES_CREDENTIAL_BYTES,
@@ -48,8 +47,6 @@ use zeroize::Zeroizing;
 
 use crate::{startup::erasure_host_failure, MAX_EVENTS_PER_TIMELINE};
 
-/// The derivation context of the `world-bodies` Timeline identity.
-const TIMELINE_CONTEXT: &str = "pigloros gateway world bodies timeline v1";
 /// The name the `world-bodies` Timeline is opened with; it is never looked up
 /// by this name.
 pub(crate) const WORLD_BODIES_TIMELINE_NAME: &str = "world-bodies";
@@ -82,11 +79,6 @@ pub enum WorldBodiesErrorV1 {
     /// The `world-bodies` Timeline holds its ceiling of Events.
     #[error("the world-bodies Timeline is full")]
     Full,
-}
-
-/// The identity of the host-owned `world-bodies` Timeline.
-pub(crate) fn world_bodies_timeline() -> TimelineId {
-    derived_timeline(TIMELINE_CONTEXT)
 }
 
 /// The operator's document, before its bodies are checked.

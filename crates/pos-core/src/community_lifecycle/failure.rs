@@ -6,7 +6,7 @@ use super::{
     validate_horizon, AtomicCommitFailureV1, BundleContentReasonV1, CommunityDigestListV1,
     CommunityGuestErrorCodeV1, CommunityGuestErrorV1, CommunityLifecycleErrorV1 as Error,
     CommunityPassKeyV1, CommunityPluginHostErrorV1 as Host, ComponentTrapClassV1, FieldRefV1,
-    Result, RevocationBasisV1, TrapReproductionV1, TrustDenialBasisV1,
+    Result, RevocationBasisV1, TrustDenialBasisV1,
 };
 use crate::{encode_bytes, encode_hash, encode_head, CborCursor, Hash};
 use zeroize::Zeroizing;
@@ -41,8 +41,8 @@ impl<'a> CommunityInvocationFailureV1<'a> {
     /// # Errors
     /// Rejects zero required/present identities, invalid guest payload or horizon,
     /// out-of-profile PMF1 indices or guest data attached to another host error.
-    /// Actual phase, exact PMF1 list membership, failure source, reproduction and
-    /// current authority remain independently checked by the qualified owner.
+    /// Actual phase, exact PMF1 list membership, failure source and current
+    /// authority remain independently checked by the qualified owner.
     pub fn new(input: CommunityInvocationFailureInputV1<'a>) -> Result<Self> {
         if [
             input.member_binding_digest,
@@ -396,15 +396,9 @@ fn encode_host(out: &mut Vec<u8>, error: Host) {
         Host::MissingFeature { index } | Host::CapabilityDenied { index } => {
             encode_scalar_failure(out, code, index as u64);
         }
-        Host::ComponentTrap {
-            class,
-            reproduction,
-        } => out.extend_from_slice(&[
-            0x83,
-            code,
-            trap_code(class),
-            reproduction_code(reproduction),
-        ]),
+        Host::ComponentTrap { class } => {
+            encode_scalar_failure(out, code, u64::from(trap_code(class)));
+        }
         Host::AtomicCommitFailed { failure } => {
             encode_scalar_failure(out, code, u64::from(atomic_code(failure)));
         }
@@ -442,12 +436,7 @@ fn read_host(cursor: &mut CborCursor<'_>) -> Result<Host> {
             (1, 8) => Ok(Host::UnsupportedSchema),
             (1, 9) => Ok(Host::StateMigrationFailed),
             (1, 10) => Ok(Host::GuestDeclaredFailure),
-            (3, 11) => read_trap(cursor).and_then(|class| {
-                read_reproduction(cursor).map(|reproduction| Host::ComponentTrap {
-                    class,
-                    reproduction,
-                })
-            }),
+            (2, 11) => read_trap(cursor).map(|class| Host::ComponentTrap { class }),
             (1, 12) => Ok(Host::WorkerCrashed),
             (1, 13) => Ok(Host::FuelExhausted),
             (1, 14) => Ok(Host::MemoryLimitExceeded),
@@ -490,7 +479,7 @@ const fn revocation_code(basis: RevocationBasisV1) -> u8 {
         RevocationBasisV1::OperatorDenial => 2,
     }
 }
-const fn trap_code(class: ComponentTrapClassV1) -> u8 {
+pub(super) const fn trap_code(class: ComponentTrapClassV1) -> u8 {
     match class {
         ComponentTrapClassV1::Unreachable => 0,
         ComponentTrapClassV1::MemoryOutOfBounds => 1,
@@ -499,12 +488,6 @@ const fn trap_code(class: ComponentTrapClassV1) -> u8 {
         ComponentTrapClassV1::IntegerArithmetic => 4,
         ComponentTrapClassV1::StackExhausted => 5,
         ComponentTrapClassV1::Other => 6,
-    }
-}
-const fn reproduction_code(value: TrapReproductionV1) -> u8 {
-    match value {
-        TrapReproductionV1::ReproducedByConformance => 0,
-        TrapReproductionV1::Unverified => 1,
     }
 }
 const fn atomic_code(value: AtomicCommitFailureV1) -> u8 {
@@ -540,7 +523,7 @@ fn read_revocation(cursor: &mut CborCursor<'_>) -> Result<RevocationBasisV1> {
         _ => Err(Error::InvalidEncoding),
     })
 }
-fn read_trap(cursor: &mut CborCursor<'_>) -> Result<ComponentTrapClassV1> {
+pub(super) fn read_trap(cursor: &mut CborCursor<'_>) -> Result<ComponentTrapClassV1> {
     read_head(cursor, 0).and_then(|code| match code {
         0 => Ok(ComponentTrapClassV1::Unreachable),
         1 => Ok(ComponentTrapClassV1::MemoryOutOfBounds),
@@ -549,13 +532,6 @@ fn read_trap(cursor: &mut CborCursor<'_>) -> Result<ComponentTrapClassV1> {
         4 => Ok(ComponentTrapClassV1::IntegerArithmetic),
         5 => Ok(ComponentTrapClassV1::StackExhausted),
         6 => Ok(ComponentTrapClassV1::Other),
-        _ => Err(Error::InvalidEncoding),
-    })
-}
-fn read_reproduction(cursor: &mut CborCursor<'_>) -> Result<TrapReproductionV1> {
-    read_head(cursor, 0).and_then(|code| match code {
-        0 => Ok(TrapReproductionV1::ReproducedByConformance),
-        1 => Ok(TrapReproductionV1::Unverified),
         _ => Err(Error::InvalidEncoding),
     })
 }
