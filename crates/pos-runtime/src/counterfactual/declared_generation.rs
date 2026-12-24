@@ -49,8 +49,9 @@ pub struct CounterfactualDeclaredGenerationV1 {
 /// an earlier Tick of the generation therefore resolves to the node at the
 /// `Seq` the committed Tick will give it.
 ///
-/// Only the staging seam's checks, and the window bound, run: plan validation, authorization, the
-/// Fork's basis and the frontier derivation are the caller's.
+/// Only the staging seam's checks and the window bound run here. Plan
+/// validation, authorization, the Fork's basis and the frontier derivation are
+/// the caller's.
 ///
 /// # Errors
 /// Returns the first error the coordinator's staging gives for a Tick: a

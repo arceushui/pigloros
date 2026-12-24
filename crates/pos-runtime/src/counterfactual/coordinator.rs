@@ -541,9 +541,8 @@ pub trait CounterfactualDeclaringTickStagerV1 {
     fn declared_observation(&self) -> DeclaredObservationV1;
 }
 
-/// The declared-observation digest of `stager`.
-pub(super) fn stager_observation_digest(stager: &impl CounterfactualDeclaringTickStagerV1) -> Hash {
-    let observation = stager.declared_observation();
+/// The digest of a stager's declared `observation`.
+pub(super) fn observation_digest(observation: &DeclaredObservationV1) -> Hash {
     declared_observation_digest_v1(
         &observation.intervention_targets,
         &observation.driver_observations,
@@ -717,7 +716,7 @@ impl<'s, S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
     where
         S: ClassifiedCounterfactualStorePortV1 + FactualPrefixReadPortV1,
     {
-        let observation = stager_observation_digest(stager);
+        let observation = observation_digest(&stager.declared_observation());
         match request.fork_append_authority {
             CounterfactualForkAppendAuthorityV1::Generic => self.admit_through(
                 request,

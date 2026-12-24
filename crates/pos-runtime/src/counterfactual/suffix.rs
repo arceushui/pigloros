@@ -288,7 +288,7 @@ use pos_store::{
 
 use super::carry::ProvisionalCarryV1;
 use super::coordinator::{
-    stager_observation_digest, ClassifiedSeamV1, CounterfactualAdmissionErrorV1,
+    observation_digest, ClassifiedSeamV1, CounterfactualAdmissionErrorV1,
     CounterfactualClassifiedSourceResolverV1, CounterfactualCoordinatorV1,
     CounterfactualDeclaringTickStagerV1, CounterfactualForkAppendAuthorityV1, RecordingSeamV1,
     TickSeamV1, TickStageV1, COMMIT_OUTCOME_UNKNOWN, COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1,
@@ -780,9 +780,10 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
             + FactualPrefixReadPortV1
             + CounterfactualDependencyReadPortV1,
     {
+        let observation = stager.declared_observation();
         let declared = StagerDeclarationV1 {
-            digest: stager_observation_digest(stager),
-            window: ProvisionalWindowV1::new(&stager.declared_observation().driver_observations),
+            digest: observation_digest(&observation),
+            window: ProvisionalWindowV1::new(&observation.driver_observations),
         };
         match request.fork_append_authority {
             CounterfactualForkAppendAuthorityV1::Generic => self.recompute_suffix_through(

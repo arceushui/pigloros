@@ -51,8 +51,10 @@ impl PluginRegistry {
     /// state is aborted before the call returns.
     ///
     /// # Errors
-    /// Returns [`RuntimeError::ForkPassRefused`] before any Driver runs when a
-    /// subscribing Driver's Event cursor is not `parent_cut_seq` or its carried
+    /// Returns [`RuntimeError::InvalidRecoveryEvidence`] before any Driver runs
+    /// when a `window` Event is at or before `parent_cut_seq`, or after
+    /// `observed_through`. Returns [`RuntimeError::ForkPassRefused`] before any
+    /// Driver runs when a subscribing Driver's Event cursor is not `parent_cut_seq` or its carried
     /// set is not empty, and after the pass when a Driver's forwarded Events
     /// were trimmed. Otherwise returns the fence, profile, Driver or draft
     /// validation error of the anchored pass, or the abort error of a Driver
@@ -72,23 +74,25 @@ impl PluginRegistry {
             .filter_map(intervention_input)
             .collect();
         let committed = [prefix, window].concat();
-        self.ensure_drivers_at_cut(parent_cut_seq).and_then(|()| {
-            self.step_anchored_transaction(
-                fork,
-                ancestry,
-                observed_through,
-                AnchoredSelection::All,
-                PassInputs {
-                    events: &committed,
-                    interventions: &delivered,
-                    fork_evidence: Some(ForkEvidence {
-                        prefix,
-                        parent_cut_seq,
-                    }),
-                },
-                &OperationContext::Public,
-            )
-        })?;
+        ensure_window_in_range(window, parent_cut_seq, observed_through)
+            .and_then(|()| self.ensure_drivers_at_cut(parent_cut_seq))
+            .and_then(|()| {
+                self.step_anchored_transaction(
+                    fork,
+                    ancestry,
+                    observed_through,
+                    AnchoredSelection::All,
+                    PassInputs {
+                        events: &committed,
+                        interventions: &delivered,
+                        fork_evidence: Some(ForkEvidence {
+                            prefix,
+                            parent_cut_seq,
+                        }),
+                    },
+                    &OperationContext::Public,
+                )
+            })?;
         let pending: Vec<PendingStep> = self.pending_step.take().into_iter().collect();
         let steps = self.untrimmed_steps(&pending, observed_through);
         let staged: Vec<PluginId> = pending
@@ -145,6 +149,26 @@ impl PluginRegistry {
 const CURSOR_NOT_AT_CUT: &str = "event cursor is not the parent cut";
 const CARRIED_NOT_EMPTY: &str = "carried set is not empty";
 const TRIMMED: &str = "forward plan trimmed";
+const WINDOW_OUT_OF_RANGE: &str = "window event is outside the Fork pass range";
+
+/// Require every `window` Event after the cut and no later than
+/// `observed_through`.
+fn ensure_window_in_range(
+    window: &[Event],
+    parent_cut_seq: Seq,
+    observed_through: Seq,
+) -> Result<(), RuntimeError> {
+    if window
+        .iter()
+        .all(|event| event.seq > parent_cut_seq && event.seq <= observed_through)
+    {
+        Ok(())
+    } else {
+        Err(RuntimeError::InvalidRecoveryEvidence {
+            reason: WINDOW_OUT_OF_RANGE,
+        })
+    }
+}
 
 fn is_subscribing_driver(entry: &PluginEntry) -> bool {
     entry.driver.is_some() && !entry.event_observation.event_subscriptions.is_empty()
