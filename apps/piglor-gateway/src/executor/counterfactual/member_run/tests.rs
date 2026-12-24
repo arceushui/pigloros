@@ -205,6 +205,16 @@ struct Double {
 }
 
 impl Double {
+    fn next_suffix(&mut self) -> Result<SuffixOutcomeV1, GuardFailureV1> {
+        match &mut self.chain {
+            Some(chain) => chain.step(),
+            None => self
+                .suffixes
+                .pop_front()
+                .unwrap_or(Err(GuardFailureV1::StalePin)),
+        }
+    }
+
     fn happy() -> Self {
         Self {
             forks: queue([Ok(timeline())]),
@@ -302,13 +312,7 @@ impl MemberPortsV1 for Double {
 
     async fn suffix_step(&mut self) -> Result<SuffixOutcomeV1, GuardFailureV1> {
         self.log("suffix");
-        match &mut self.chain {
-            Some(chain) => chain.step(),
-            None => self
-                .suffixes
-                .pop_front()
-                .unwrap_or(Err(GuardFailureV1::StalePin)),
-        }
+        self.next_suffix()
     }
 
     async fn verify_recorded_graph(&mut self) -> Result<(), GuardFailureV1> {
