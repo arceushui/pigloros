@@ -88,3 +88,20 @@ the public (spectator) listener, not ADR-060 deletion. The ADR-060 erasure
 lifecycle cannot be reached through the Gateway until a Gateway erasure route
 exists: once the Gateway owns its erasure host, no Gateway API or route runs an
 erasure command.
+
+For the artifact-integrity layer: results are Local-relaxation engineering
+evidence, not hosted conformance.
+
+For the plugin-conformance layer: results are Local-relaxation engineering
+evidence, not hosted conformance. This includes the runs in the dual-architecture
+QEMU TCG dev/test lane described above: they are test evidence, not Tier-1
+production release authority or Stable promotion.
+
+For the knowledge-non-interference layer: results are Local-relaxation
+engineering evidence, not hosted conformance.
+
+For the metric-conformance layer: results are Local-relaxation engineering
+evidence, not hosted conformance.
+
+For the empirical-evaluation layer: results are Local-relaxation engineering
+evidence, not hosted conformance.

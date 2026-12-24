@@ -97,7 +97,7 @@ pub(crate) fn classify(error: &wasmtime::Error) -> CommunityPluginHostErrorV1 {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use pos_runtime::community_plugin_host::{ComponentTrapClassV1, TrapReproductionV1};
+    use pos_runtime::community_plugin_host::ComponentTrapClassV1;
 
     use super::*;
 
@@ -169,14 +169,12 @@ mod tests {
                 wasmtime::Error::new(Trap::StackOverflow),
                 Error::ComponentTrap {
                     class: ComponentTrapClassV1::StackExhausted,
-                    reproduction: TrapReproductionV1::Unverified,
                 },
             ),
             (
                 wasmtime::Error::new(Trap::NullReference),
                 Error::ComponentTrap {
                     class: ComponentTrapClassV1::Other,
-                    reproduction: TrapReproductionV1::Unverified,
                 },
             ),
             (
