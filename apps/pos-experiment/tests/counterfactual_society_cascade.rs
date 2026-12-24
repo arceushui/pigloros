@@ -820,6 +820,9 @@ fn assert_air_gapped() -> TestResult {
     ] {
         assert!(status.lines().any(|line| line == expected), "{expected}");
     }
+    // Only the header line: a namespace of its own with no route at all.
+    let routes = fs::read_to_string("/proc/self/net/route")?;
+    assert_eq!(routes.lines().count(), 1, "{routes}");
     let documentation_address = SocketAddr::from(([192, 0, 2, 1], 9));
     let refused = TcpStream::connect_timeout(&documentation_address, Duration::from_secs(1))
         .err()
