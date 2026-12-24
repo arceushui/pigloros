@@ -8,6 +8,8 @@ pub mod classified;
 #[cfg(feature = "test-support")]
 mod agent_provider_replay;
 #[cfg(feature = "test-support")]
+mod counterfactual_society_cascade;
+#[cfg(feature = "test-support")]
 mod erasure_conformance;
 #[cfg(feature = "test-support")]
 mod factual_counterfactual_end_to_end;

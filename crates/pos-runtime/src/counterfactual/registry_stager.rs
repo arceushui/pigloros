@@ -1,7 +1,8 @@
 //! A stager that declares a Fork's Ticks from the registered Drivers.
 //!
 //! The stager holds the registry restored over the Fork's prefix and steps its
-//! Drivers against that prefix for every Tick. Each Driver's declared step
+//! Drivers from that state for every Tick, over the prefix followed by the
+//! Tick's provisional window. Each Driver's declared step
 //! takes its policy identity and one output authority per output from the
 //! registry entry, so a Driver cannot declare an authority its output policy
 //! does not bind. The stager never receives a store: the host supplies the
@@ -22,30 +23,30 @@ pub struct RegistryBackedStagerV1<'a> {
     registry: &'a mut PluginRegistry,
     fork: TimelineId,
     ancestry: Vec<TimelineMeta>,
-    observed_through: Seq,
+    parent_cut_seq: Seq,
     committed_events: Vec<Event>,
 }
 
 impl<'a> RegistryBackedStagerV1<'a> {
     /// Build a stager over `registry`, restored over the prefix of `fork`
-    /// through `observed_through`.
+    /// through `parent_cut_seq`.
     ///
     /// `ancestry` is the Fork's ancestry from `pos_core::fork_ancestry`, and
     /// `committed_events` the host-filtered Event prefix of the Fork through
-    /// `observed_through`.
+    /// `parent_cut_seq`.
     #[must_use]
     pub const fn new(
         registry: &'a mut PluginRegistry,
         fork: TimelineId,
         ancestry: Vec<TimelineMeta>,
-        observed_through: Seq,
+        parent_cut_seq: Seq,
         committed_events: Vec<Event>,
     ) -> Self {
         Self {
             registry,
             fork,
             ancestry,
-            observed_through,
+            parent_cut_seq,
             committed_events,
         }
     }
@@ -61,8 +62,10 @@ impl CounterfactualDeclaringTickStagerV1 for RegistryBackedStagerV1<'_> {
             .step_fork_drivers(
                 self.fork,
                 &self.ancestry,
-                self.observed_through,
+                self.parent_cut_seq,
+                inputs.observed_through(),
                 &self.committed_events,
+                inputs.provisional_events(),
                 inputs.effective_interventions(),
             )
             .map_err(|_| CounterfactualTickFailureV1)?;

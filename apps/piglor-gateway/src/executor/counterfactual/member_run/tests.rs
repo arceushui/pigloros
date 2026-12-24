@@ -197,12 +197,24 @@ struct Double {
     pendings: Vec<CounterfactualPendingCommitV1>,
     suffixes: VecDeque<Result<SuffixOutcomeV1, GuardFailureV1>>,
     verifies: VecDeque<Result<(), GuardFailureV1>>,
+    receipts: VecDeque<Result<(), GuardFailureV1>>,
+    chain: Option<Chain>,
     poisoned: bool,
     erased: bool,
     calls: Vec<String>,
 }
 
 impl Double {
+    fn next_suffix(&mut self) -> Result<SuffixOutcomeV1, GuardFailureV1> {
+        match &mut self.chain {
+            Some(chain) => chain.step(),
+            None => self
+                .suffixes
+                .pop_front()
+                .unwrap_or(Err(GuardFailureV1::StalePin)),
+        }
+    }
+
     fn happy() -> Self {
         Self {
             forks: queue([Ok(timeline())]),
@@ -214,6 +226,8 @@ impl Double {
             pendings: Vec::new(),
             suffixes: queue([Ok(SuffixOutcomeV1::Completed(sealed(Some(9))))]),
             verifies: queue([Ok(())]),
+            receipts: queue([Ok(())]),
+            chain: None,
             poisoned: false,
             erased: false,
             calls: Vec::new(),
@@ -289,11 +303,16 @@ impl MemberPortsV1 for Double {
             .unwrap_or(Err(GuardFailureV1::StalePin))
     }
 
-    async fn suffix_step(&mut self) -> Result<SuffixOutcomeV1, GuardFailureV1> {
-        self.log("suffix");
-        self.suffixes
+    async fn load_receipt(&mut self, generation: u64) -> Result<(), GuardFailureV1> {
+        self.log(&format!("receipt:{generation}"));
+        self.receipts
             .pop_front()
             .unwrap_or(Err(GuardFailureV1::StalePin))
+    }
+
+    async fn suffix_step(&mut self) -> Result<SuffixOutcomeV1, GuardFailureV1> {
+        self.log("suffix");
+        self.next_suffix()
     }
 
     async fn verify_recorded_graph(&mut self) -> Result<(), GuardFailureV1> {
@@ -1076,6 +1095,8 @@ fn assert_send<T: Send>(_: &T) {}
 
 fn generic_run_is_send<P: MemberPortsV1, B: BackoffV1>(ports: &mut P, backoff: &mut B) {
     assert_send(&run_member(ports, backoff, claim(), 2));
+    let generation = held_generation();
+    assert_send(&resume_member(ports, backoff, claim(), 2, &generation, 1));
 }
 
 #[test]
@@ -1084,4 +1105,118 @@ fn the_run_future_is_send_for_any_ports() {
     let mut pauses = Pauses::default();
     assert_send(&run_member(&mut double, &mut pauses, claim(), 2));
     generic_run_is_send(&mut double, &mut pauses);
+}
+
+/// The committed Ticks of one generation, which outlive the process.
+struct Chain {
+    ticks: Vec<u64>,
+    dies_at: Option<usize>,
+}
+
+impl Chain {
+    fn after_admission(dies_at: Option<usize>) -> Self {
+        Self {
+            ticks: vec![1],
+            dies_at,
+        }
+    }
+
+    fn step(&mut self) -> Result<SuffixOutcomeV1, GuardFailureV1> {
+        if self.dies_at == Some(self.ticks.len()) {
+            return Err(step(StepFailureV1::StaleStop));
+        }
+        let next = self.ticks.len() as u64 + 1;
+        self.ticks.extend((next <= 9).then_some(next));
+        Ok(self.outcome())
+    }
+
+    fn outcome(&self) -> SuffixOutcomeV1 {
+        let last = self.ticks.len() as u64;
+        if last < 9 {
+            return paused(last);
+        }
+        SuffixOutcomeV1::Completed(sealed(Some(last)))
+    }
+}
+
+fn held_generation() -> CommittedGenerationV1 {
+    CommittedGenerationV1 {
+        timeline_id: timeline(),
+        fork_generation: 1,
+        provenance: provenance(),
+    }
+}
+
+async fn resume(double: &mut Double, tick: u64) -> MemberOutcomeV1 {
+    let mut pauses = Pauses::default();
+    let generation = held_generation();
+    resume_member(double, &mut pauses, claim(), 2, &generation, tick).await
+}
+
+#[tokio::test]
+async fn a_resume_goes_from_the_receipt_to_the_suffix_without_admitting() {
+    let mut double = Double::happy();
+    assert_eq!(resume(&mut double, 4).await, ended(complete()));
+    assert_eq!(double.calls, ["fork", "receipt:1", "suffix", "verify"]);
+}
+
+#[tokio::test]
+async fn a_resume_that_cannot_rebuild_its_receipt_leaves_the_member_incomplete() {
+    let mut double = Double::happy();
+    let terminal = StepFailureV1::Terminal(INCOMPLETE);
+    double.receipts = queue([Err(step(terminal))]);
+    let expected = incomplete(4, None, "counterfactual-incomplete", false);
+    assert_eq!(resume(&mut double, 4).await, ended(expected));
+    assert_eq!(double.calls, ["fork", "receipt:1"]);
+}
+
+#[tokio::test]
+async fn a_resume_whose_fork_check_fails_leaves_the_member_incomplete() {
+    let mut double = Double::happy();
+    double.forks = queue([Err(ForkRefusalV1::Check(INCOMPLETE))]);
+    let expected = incomplete(4, None, "counterfactual-incomplete", false);
+    assert_eq!(resume(&mut double, 4).await, ended(expected));
+    assert_eq!(double.calls, ["fork"]);
+}
+
+#[tokio::test]
+async fn a_resume_must_advance_past_the_held_tick() {
+    let mut double = Double::happy();
+    double.suffixes = queue([Ok(paused(4))]);
+    let expected = incomplete(4, None, "internal-safe-failure", false);
+    assert_eq!(resume(&mut double, 4).await, ended(expected));
+}
+
+/// Stop the process after five committed Ticks and answer what they are.
+async fn interrupted() -> Vec<u64> {
+    let mut double = Double::happy();
+    double.chain = Some(Chain::after_admission(Some(5)));
+    assert_eq!(run(&mut double).await.0, MemberOutcomeV1::StaleStopped);
+    double.chain.map(|chain| chain.ticks).unwrap_or_default()
+}
+
+#[tokio::test]
+async fn a_resume_after_a_stop_mid_suffix_completes_without_recommitting_ticks() {
+    let ticks = interrupted().await;
+    assert_eq!(ticks, [1, 2, 3, 4, 5]);
+    let mut double = Double::happy();
+    double.chain = Some(Chain {
+        ticks,
+        dies_at: None,
+    });
+    assert_eq!(resume(&mut double, 5).await, ended(complete()));
+    assert_eq!(
+        double.calls,
+        [
+            "fork",
+            "receipt:1",
+            "suffix",
+            "suffix",
+            "suffix",
+            "suffix",
+            "verify"
+        ]
+    );
+    let committed = double.chain.map(|chain| chain.ticks);
+    assert_eq!(committed, Some((1..=9).collect()));
 }

@@ -7,6 +7,7 @@ on:
       - deploy/nixos/flake.nix
       - deploy/nixos/flake.lock
       - deploy/nixos/modules/mountfsd-activation.nix
+      - deploy/nixos/rust-programs.nix
       - deploy/nixos/dev-trust/**
       - deploy/nixos/non-interference/**
       - deploy/sysctl.d/**

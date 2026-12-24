@@ -1,9 +1,16 @@
 //! The declared steps of the registered Drivers on a Fork.
 //!
 //! A Fork's recomputation Tick is declared by stepping every registered Driver
-//! against the immutable prefix the Fork inherits at its cut. The step stages
-//! no Driver state: each call aborts what it staged, so the same registry
-//! stages the same steps for every Tick and for a resumed run.
+//! from its state at the cut, over the immutable prefix the Fork inherits
+//! followed by the provisional window of the generation's earlier Ticks. The
+//! step stages no Driver state: each call aborts what it staged, so the same
+//! registry stages the same steps for the same window, on every Tick and for a
+//! resumed run.
+//!
+//! The call fails closed with [`RuntimeError::ForkPassRefused`] when a Driver
+//! with Event subscriptions does not stand at the parent cut with an empty
+//! carried set, or when the pass would have to trim a Driver's forwarded
+//! Events.
 
 use pos_conformance::counterfactual::InterventionV1;
 use pos_core::{
@@ -14,7 +21,7 @@ use pos_core::{
 
 use super::{
     factual_dependencies::output_authorities, owner_id::entry_identity, AnchoredSelection,
-    OperationContext, PassInputs, PendingStep, PluginEntry, PluginRegistry,
+    ForkEvidence, OperationContext, PassInputs, PendingStep, PluginEntry, PluginRegistry,
 };
 use crate::{
     counterfactual::coordinator::CounterfactualDeclaredStepV1,
@@ -23,55 +30,108 @@ use crate::{
 };
 
 impl PluginRegistry {
-    /// Step every registered Driver against the Fork's prefix through
-    /// `observed_through` and return each Driver's declared step.
+    /// Step every registered Driver on the Fork and return each Driver's
+    /// declared step.
     ///
     /// The Driver at position `i` (0-based among the stepped Drivers) holds
     /// scheduler position `i + 1`. Each step carries the Driver's owner ID, its
     /// replay identity, its own output, and the replay obligation its output
-    /// policy declares for every output. `committed_events` is the
-    /// host-filtered Event prefix of the Fork through `observed_through`.
+    /// policy declares for every output.
+    ///
+    /// `prefix` is the host-filtered Event prefix of the Fork through
+    /// `parent_cut_seq`, and `window` the committed Events of the generation's
+    /// earlier Ticks, ending at or before `observed_through`. The Drivers are
+    /// forwarded from the prefix followed by the window. A verified-prefix
+    /// Driver's recovery evidence is `prefix` alone, ending at
+    /// `parent_cut_seq`, and its verified-prefix Events continue with the
+    /// window's.
+    ///
     /// `interventions` are the Interventions effective at or before the Tick; each
     /// Driver sees those that match a target it declared. The staged Driver
     /// state is aborted before the call returns.
     ///
     /// # Errors
-    /// Returns the fence, profile, Driver or draft validation error of the
-    /// anchored pass, or the abort error of a Driver that panics while its
-    /// staged state is discarded.
+    /// Returns [`RuntimeError::InvalidRecoveryEvidence`] before any Driver runs
+    /// when a `window` Event is at or before `parent_cut_seq`, or after
+    /// `observed_through`. Returns [`RuntimeError::ForkPassRefused`] before any
+    /// Driver runs when a subscribing Driver's Event cursor is not
+    /// `parent_cut_seq` or its carried set is not empty, and after the pass when
+    /// a Driver's forwarded Events were trimmed. Otherwise returns the fence,
+    /// profile, Driver or draft validation error of the anchored pass, or the
+    /// abort error of a Driver that panics while its staged state is discarded.
     pub fn step_fork_drivers(
         &mut self,
         fork: TimelineId,
         ancestry: &[TimelineMeta],
+        parent_cut_seq: Seq,
         observed_through: Seq,
-        committed_events: &[Event],
+        prefix: &[Event],
+        window: &[Event],
         interventions: &[InterventionV1],
     ) -> Result<Vec<CounterfactualDeclaredStepV1>, RuntimeError> {
         let delivered: Vec<InterventionInputV1> = interventions
             .iter()
             .filter_map(intervention_input)
             .collect();
-        self.step_anchored_transaction(
-            fork,
-            ancestry,
-            observed_through,
-            AnchoredSelection::All,
-            PassInputs {
-                events: committed_events,
-                interventions: &delivered,
-            },
-            &OperationContext::Public,
-        )?;
+        let committed = [prefix, window].concat();
+        ensure_window_in_range(window, parent_cut_seq, observed_through)
+            .and_then(|()| self.ensure_drivers_at_cut(parent_cut_seq))
+            .and_then(|()| {
+                self.step_anchored_transaction(
+                    fork,
+                    ancestry,
+                    observed_through,
+                    AnchoredSelection::All,
+                    PassInputs {
+                        events: &committed,
+                        interventions: &delivered,
+                        fork_evidence: Some(ForkEvidence {
+                            prefix,
+                            parent_cut_seq,
+                        }),
+                    },
+                    &OperationContext::Public,
+                )
+            })?;
         let pending: Vec<PendingStep> = self.pending_step.take().into_iter().collect();
-        let steps: Vec<CounterfactualDeclaredStepV1> = pending
-            .iter()
-            .flat_map(|staged| self.declared_steps(staged))
-            .collect();
+        let steps = self.untrimmed_steps(&pending, observed_through);
         let staged: Vec<PluginId> = pending
             .into_iter()
             .flat_map(|staged| staged.driver_ids)
             .collect();
-        self.abort_drivers(&staged).map_or(Ok(steps), Err)
+        self.abort_drivers(&staged).map_or(steps, Err)
+    }
+
+    /// Refuse the pass unless every subscribing Driver stands at the cut.
+    ///
+    /// A pass over all Drivers steps every entry that has one, and refuses
+    /// whole when one is unavailable, so the entries checked here are exactly
+    /// the stepped Drivers.
+    fn ensure_drivers_at_cut(&self, parent_cut_seq: Seq) -> Result<(), RuntimeError> {
+        self.plugins
+            .values()
+            .filter(|entry| is_subscribing_driver(entry))
+            .try_for_each(|entry| ensure_at_cut(entry, parent_cut_seq))
+    }
+
+    /// The declared steps of the pass, unless it trimmed a Driver's forwarded
+    /// Events: then the Driver's cursor stays before `observed_through`.
+    fn untrimmed_steps(
+        &self,
+        pending: &[PendingStep],
+        observed_through: Seq,
+    ) -> Result<Vec<CounterfactualDeclaredStepV1>, RuntimeError> {
+        let trimmed = pending
+            .iter()
+            .flat_map(|staged| &staged.event_cursors)
+            .find(|(_, cursor)| *cursor < observed_through);
+        if let Some((id, _)) = trimmed {
+            return Err(refused(&self.plugins[id], TRIMMED));
+        }
+        Ok(pending
+            .iter()
+            .flat_map(|staged| self.declared_steps(staged))
+            .collect())
     }
 
     /// The declared step of each Driver the pass staged, in schedule order.
@@ -83,6 +143,52 @@ impl PluginRegistry {
                 declared_step(&self.plugins[id], position, pending, index)
             })
             .collect()
+    }
+}
+
+const CURSOR_NOT_AT_CUT: &str = "event cursor is not the parent cut";
+const CARRIED_NOT_EMPTY: &str = "carried set is not empty";
+const TRIMMED: &str = "forward plan trimmed";
+const WINDOW_OUT_OF_RANGE: &str = "window event is outside the Fork pass range";
+
+/// Require every `window` Event after the cut and no later than
+/// `observed_through`.
+fn ensure_window_in_range(
+    window: &[Event],
+    parent_cut_seq: Seq,
+    observed_through: Seq,
+) -> Result<(), RuntimeError> {
+    if window
+        .iter()
+        .all(|event| event.seq > parent_cut_seq && event.seq <= observed_through)
+    {
+        Ok(())
+    } else {
+        Err(RuntimeError::InvalidRecoveryEvidence {
+            reason: WINDOW_OUT_OF_RANGE,
+        })
+    }
+}
+
+fn is_subscribing_driver(entry: &PluginEntry) -> bool {
+    entry.driver.is_some() && !entry.event_observation.event_subscriptions.is_empty()
+}
+
+/// Require `entry` to stand at the cut with nothing carried.
+fn ensure_at_cut(entry: &PluginEntry, parent_cut_seq: Seq) -> Result<(), RuntimeError> {
+    if entry.event_cursor != parent_cut_seq {
+        Err(refused(entry, CURSOR_NOT_AT_CUT))
+    } else if entry.pass_state.carried.is_empty() {
+        Ok(())
+    } else {
+        Err(refused(entry, CARRIED_NOT_EMPTY))
+    }
+}
+
+fn refused(entry: &PluginEntry, reason: &'static str) -> RuntimeError {
+    RuntimeError::ForkPassRefused {
+        driver: entry.name.clone(),
+        reason,
     }
 }
 
