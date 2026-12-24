@@ -133,9 +133,16 @@ them out, so the pessimistic policy would read them as untested code.
 only when every way to it passes through `#[cfg(test)]` (or a condition that
 requires `test`, such as `all(test, ...)`); `any(test, feature = "...")` does
 not, a file that production also reaches stays scored, and a file name alone
-means nothing. A source no target reaches stays scored and is reported, and if
-any reached source cannot be followed, nothing is derived. Each derived source
-is passed as a repository-relative `--allow` path, so a namesake in another
+means nothing. A source no target reaches stays scored and is reported.
+
+Macros are read conservatively: a `#[cfg(test)]` written inside macro tokens
+proves nothing, so a file that a `mod` item, an `include!` or a bare name in a
+macro's arguments may pull in stays scored. The step fails, with the file and
+the change to make, only for what could hide a production use: `mod $name;` in
+a macro outside test code, an `include!` there whose argument is neither a
+string literal nor under `OUT_DIR`, a non-literal `#[path]`, a conditional
+`#[path]` on an inline module, and source the script cannot read. A module that
+a dependency's macro generates is not seen. Each derived source is passed as a repository-relative `--allow` path, so a namesake in another
 package stays scored, and the same list is removed from the trusted baseline.
 An exception the rule cannot prove goes in that script's `REVIEWED_SOURCES`
 with its reason; its tests and `scripts/check_cargo_crap_ci_policy.py` refuse

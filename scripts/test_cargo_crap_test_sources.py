@@ -219,25 +219,78 @@ class TextTests(Workspace):
                 self.crate(f"#[cfg(test)]\nmod x;\n{source}", "src/x.rs")
                 listed, findings = self.derive()
                 self.assertEqual(listed, [])
-                self.assertIn("every file stays scored", findings[-1])
+                self.assertTrue(findings[-1].startswith("::error file=a/src/lib.rs::"))
+
+
+class MacroTests(Workspace):
+    PROBE = '#[cfg(test)]\n#[path = "x.rs"]\nmod probe;\n'
+
+    def listed_after(self, source: str, *files: str) -> list[str]:
+        self.packages.clear()
+        self.crate(source + "\n" + self.PROBE, "src/x.rs", *files)
+        listed, findings = self.derive()
+        self.assertEqual([finding for finding in findings if finding.startswith("::")], [])
+        return listed
+
+    def test_a_file_a_macro_may_declare_stays_scored(self) -> None:
+        for source in (
+            "quote!{ mod x; }",
+            "quote!{ #[cfg(test)] mod x; }",
+            "strip!{ #[cfg(test)] mod x; }",
+            "macro_rules! never { () => { #[cfg(test)] mod x; } }",
+            "m!(mod x;);",
+            "cfg_if!{ if #[cfg(test)] { mod y; } else { mod x; } }",
+            "decl!{ x }",
+            "decl!(y, x);",
+            'include!{"x.rs"}',
+            'include!["x.rs"];',
+            'fn f() { include!("x.rs",); }',
+            'quote!{ include!("x.rs"); }',
+            '#[cfg_attr(unix, path = "x.rs")]\nmod imp;',
+            '#[path = "absent.rs"]\n#[path = "x.rs"]\nmod imp;',
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(self.listed_after(source), [])
+
+    def test_valid_code_that_names_no_hidden_file_is_accepted(self) -> None:
+        for source in (
+            "quote!{ mod helpers; }",
+            "macro_rules! m { () => { mod nothere; } }",
+            "macro_rules! m { ($suite:ident) => { mod $suite { } } }",
+            "macro_rules! m { (mod $name:ident;) => {} }",
+            'include!(concat!(env!("OUT_DIR"), "/", "g.rs"));',
+            'include!{concat!(env!("OUT_DIR"), "/g.rs"),}',
+            "include!(env!(\"OUT_DIR\"));",
+            "#[cfg(any())]\nmod nothing;",
+            "assert!(a != b);",
+            "#[cfg(test)]\nmod t { macro_rules! m { ($n:ident) => { mod $n; include!($n); } } }",
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(self.listed_after(source), ["a/src/x.rs"])
+
+    def test_a_macro_in_a_test_module_stays_test_only(self) -> None:
+        self.crate("#[cfg(test)]\nmod t { quote!{ mod y; } decl!{ z } }\n", "src/t/y.rs", "src/t/z.rs")
+        self.assertEqual(self.derive()[0], ["a/src/t/y.rs"])
 
 
 class RefusalTests(Workspace):
-    def test_a_source_that_cannot_be_followed_derives_nothing_and_is_reported(self) -> None:
-        for extra in (
-            "mod missing;",
-            '#[cfg_attr(unix, path = "x.rs")]\nmod y;',
-            '#[path = "x.rs"]\n#[path = "x.rs"]\nmod y;',
-            '#[path = "absent.rs"]\nmod y;',
-            "include!(env!(\"SOMEWHERE\"));",
-            'include!(concat!(env!("HOME"), "/x.rs"));',
+    def test_a_form_that_could_hide_a_production_use_fails_and_says_what_to_change(self) -> None:
+        for source, advice in (
+            ("macro_rules! m { ($n:ident) => { mod $n; } }\nm!(x);", "literal mod item"),
+            ("macro_rules! m { ($n:ident) => { #[cfg(test)] mod $n; } }", "literal mod item"),
+            ('#[cfg_attr(unix, path = "u")]\nmod a { mod b; }', "two mods"),
+            ("macro_rules! m { ($p:literal) => { #[path = $p] mod y; } }", "write the path out"),
+            ("include!(env!(\"SOMEWHERE\"));", "string literal or under OUT_DIR"),
+            ('include!(concat!(env!("HOME"), "/x.rs"));', "string literal or under OUT_DIR"),
+            ("macro_rules! m { ($p:literal) => { include!($p); } }", "string literal or under OUT_DIR"),
         ):
-            with self.subTest(extra=extra):
+            with self.subTest(source=source):
                 self.packages.clear()
-                self.crate(f"#[cfg(test)]\nmod x;\n{extra}\n", "src/x.rs")
+                self.crate(f"#[cfg(test)]\nmod x;\n{source}\n", "src/x.rs")
                 listed, findings = self.derive()
                 self.assertEqual(listed, [])
-                self.assertIn("every file stays scored", findings[-1])
+                self.assertTrue(findings[-1].startswith("::error file=a/src/lib.rs::cannot follow"))
+                self.assertIn(advice, findings[-1])
 
     def test_the_same_path_in_two_packages_is_named_by_package(self) -> None:
         self.crate("#[cfg(test)]\nmod tests;\n", "src/tests.rs", name="a")
@@ -270,6 +323,12 @@ class CommandTests(Workspace):
         expected = sorted(["a/src/tests.rs", *SOURCES.REVIEWED_SOURCES])
         self.assertEqual(output.splitlines(), [f"--allow={path}" for path in expected])
         self.assertIn("a/src/orphan.rs: no target reaches it", errors)
+
+    def test_list_fails_and_prints_no_source_when_one_cannot_be_followed(self) -> None:
+        self.crate("#[cfg(test)]\nmod tests;\ninclude!(env!(\"X\"));\n", "src/tests.rs")
+        status, output, errors = self.run_main(["list"], json.dumps(self.metadata()))
+        self.assertEqual((status, output), (1, ""))
+        self.assertIn("::error file=a/src/lib.rs::", errors)
 
     def test_drop_removes_exactly_the_listed_sources_from_a_report(self) -> None:
         kept = [
@@ -313,8 +372,11 @@ class ReviewedSourceTests(unittest.TestCase):
                 self.assertTrue(SOURCES.REVIEWED_SOURCES[path].strip())
                 self.assertTrue((ROOT / path).is_file())
                 source = (ROOT / parent).read_text(encoding="utf-8")
-                before = source[: source.index(f"pub mod {module};")]
-                self.assertIn('#[cfg(any(test, feature = "test-support"))]', before[-200:])
+                lines = source[: source.index(f"pub mod {module};")].splitlines()
+                attributes = []
+                while lines and lines[-1].startswith("#["):
+                    attributes.append(lines.pop())
+                self.assertIn('#[cfg(any(test, feature = "test-support"))]', attributes)
 
 
 if __name__ == "__main__":

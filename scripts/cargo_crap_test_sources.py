@@ -8,8 +8,8 @@ reaches, and for each reviewed source below. ``drop`` removes the entries of tho
 report, so a baseline is compared under the same rule.
 
 A source that no target reaches, or that any production path also reaches, is
-never derived. If a reached source cannot be read or followed, nothing at all is
-derived.
+never derived. A ``cfg`` written inside macro tokens never proves test-only. A
+source that could hide a production use of a file fails ``list``.
 """
 
 from __future__ import annotations
@@ -46,6 +46,7 @@ TOKEN = re.compile(
     re.VERBOSE | re.DOTALL,
 )
 BLOCK_COMMENT_EDGE = re.compile(r"/\*|\*/")
+OUT_DIR = [("word", "env"), ("punct", "!"), ("punct", "("), ("string", "OUT_DIR")]
 OPENING = {"(": ")", "[": "]", "{": "}"}
 
 
@@ -127,48 +128,71 @@ def implies_test(predicate: list[tuple[str, str]]) -> bool:
     return predicate[0] == ("word", "any") and bool(operands) and all(operands)
 
 
-def module_attributes(attributes: list[list[tuple[str, str]]]) -> tuple[bool, str | None]:
-    """Return whether a ``mod`` item is test-only, and its ``#[path]``."""
-    test, paths = False, []
+def module_attributes(attributes: list[list[tuple[str, str]]], test: bool) -> tuple[bool, list[str], list[str]]:
+    """Return whether a ``mod`` item requires test, its ``#[path]``s and its conditional ones."""
+    own_test = False
+    paths: list[str] = []
+    conditional: list[str] = []
     for attribute in attributes:
         head = attribute[0] if attribute else None
         if head == ("word", "cfg") and len(attribute) > 3:
-            test = test or implies_test(attribute[2:-1])
-        elif head == ("word", "path") and [kind for kind, _ in attribute[1:]] == ["punct", "string"]:
-            paths.append(attribute[2][1])
-        elif head == ("word", "cfg_attr") and ("word", "path") in attribute:
-            raise SourceError("a conditional #[path] cannot be followed")
-    if len(paths) > 1:
-        raise SourceError("more than one #[path] on a mod item")
-    return test, paths[0] if paths else None
+            own_test = own_test or implies_test(attribute[2:-1])
+        elif head in (("word", "path"), ("word", "cfg_attr")):
+            for index, token in enumerate(attribute):
+                if token != ("word", "path") or attribute[index + 1 : index + 2] != [("punct", "=")]:
+                    continue
+                kind, value = attribute[index + 2]
+                if kind == "string":
+                    (paths if head == token else conditional).append(value)
+                elif not test:
+                    raise SourceError("cannot follow a #[path] that is not a string literal; write the path out")
+    return own_test, paths, conditional
 
 
-def included(argument: list[tuple[str, str]], file: Path, package: Path) -> Path | None:
-    """Return the file an ``include!`` names, or ``None`` for generated code."""
+def included(argument: list[tuple[str, str]], file: Path, package: Path, test: bool) -> Path | None:
+    """Return the file an ``include!`` names, or ``None`` if it names no source to follow."""
+    if argument[-1:] == [("punct", ",")]:
+        argument = argument[:-1]
+    if any(argument[index : index + 4] == OUT_DIR for index in range(len(argument))):
+        return None
     if len(argument) == 1 and argument[0][0] == "string":
         return file.parent / argument[0][1]
     words = [text for kind, text in argument if kind == "word"]
     strings = [text for kind, text in argument if kind == "string"]
-    if words == ["concat", "env"] and len(strings) == 2:
-        if strings[0] == "OUT_DIR":
-            return None
-        if strings[0] == "CARGO_MANIFEST_DIR":
-            return package / strings[1].lstrip("/")
-    raise SourceError("an include! argument cannot be followed")
+    if words == ["concat", "env"] and strings[:1] == ["CARGO_MANIFEST_DIR"]:
+        return package / "".join(strings[1:]).lstrip("/")
+    if test:
+        return None
+    raise SourceError("cannot follow this include!; name the file with a string literal or under OUT_DIR")
+
+
+def module_files(base: Path, name: str) -> list[tuple[Path, bool]]:
+    """Return ``(file, mod_rs)`` for both places ``mod name;`` may load from."""
+    return [(base / f"{name}.rs", False), (base / name / "mod.rs", True)]
+
+
+def macro_opening(stream: list[tuple[str, str]], index: int) -> int | None:
+    """Return the index of the delimiter that opens a macro invocation at ``index``."""
+    if stream[index][0] != "word" or stream[index + 1 : index + 2] != [("punct", "!")]:
+        return None
+    opening = index + 3 if stream[index][1] == "macro_rules" else index + 2
+    kind, text = stream[opening] if opening < len(stream) else ("", "")
+    return opening if kind == "punct" and text in OPENING else None
 
 
 def children(file: Path, mod_rs: bool, test: bool, package: Path) -> list[tuple[Path, bool, bool]]:
-    """Return ``(file, mod_rs, test)`` for every source that ``file`` pulls in."""
+    """Return ``(file, mod_rs, test)`` for every source that ``file`` may pull in."""
     stream = tokens(file.read_text(encoding="utf-8"))
     own_directory = file.parent if mod_rs else file.parent / file.stem
     # One frame per open brace: (inside cfg(test), directory of an inline mod).
     frames: list[tuple[bool, Path | None]] = []
     attributes: list[list[tuple[str, str]]] = []
     found: list[tuple[Path, bool, bool]] = []
+    macro_end = 0
     index = 0
     while index < len(stream):
         kind, text = stream[index]
-        following = stream[index + 1 : index + 3]
+        following = stream[index + 1 : index + 4]
         inside_test = frames[-1][0] if frames else test
         directory = frames[-1][1] if frames else None
         if (kind, text) == ("punct", "#") and following[:1] == [("punct", "[")]:
@@ -182,38 +206,50 @@ def children(file: Path, mod_rs: bool, test: bool, package: Path) -> list[tuple[
             else:
                 index += 1
             continue
-        if (kind, text) == ("word", "mod") and len(following) == 2 and following[0][0] == "word":
+        if (kind, text) == ("word", "mod") and following[:1] == [("punct", "$")]:
+            # A matcher reads `mod $name:ident`, and an inline module names no file.
+            if not inside_test and following[2:] not in ([("punct", ":")], [("punct", "{")]):
+                raise SourceError("cannot follow `mod $name;` in a macro; declare each module with a literal mod item")
+        elif (kind, text) == ("word", "mod") and len(following) > 1 and following[0][0] == "word":
             name = following[0][1].removeprefix("r#")
-            own_test, path = module_attributes(attributes)
-            module_test = inside_test or own_test
+            own_test, paths, conditional = module_attributes(attributes, inside_test)
+            module_test = inside_test or (own_test and index >= macro_end)
             attributes = []
             if following[1] == ("punct", "{"):
-                if path is None:
-                    inline = (directory or own_directory) / name
+                if conditional and not module_test:
+                    raise SourceError("cannot follow a conditional #[path] on an inline mod; use #[cfg] on two mods")
+                if paths:
+                    inline = (directory or file.parent) / paths[0]
                 else:
-                    inline = (directory or file.parent) / path
+                    inline = (directory or own_directory) / name
                 frames.append((module_test, inline))
                 index += 3
                 continue
             if following[1] == ("punct", ";"):
-                if path is not None:
-                    found.append(((directory or file.parent) / path, True, module_test))
-                else:
-                    base = directory or own_directory
-                    choices = [(base / f"{name}.rs", False), (base / name / "mod.rs", True)]
-                    present = [choice for choice in choices if choice[0].is_file()]
-                    if len(present) != 1:
-                        raise SourceError(f"mod {name} does not name exactly one file")
-                    found.append((*present[0], module_test))
+                found.extend(((directory or file.parent) / path, True, module_test) for path in paths + conditional)
+                if not paths:
+                    found.extend((*choice, module_test) for choice in module_files(directory or own_directory, name))
                 index += 3
                 continue
         attributes = []
-        if (kind, text) == ("word", "include") and following == [("punct", "!"), ("punct", "(")]:
-            end = group_end(stream, index + 2)
-            target = included(stream[index + 3 : end - 1], file, package)
-            if target is not None:
-                found.append((target, True, inside_test))
-            index = end
+        opening = macro_opening(stream, index)
+        if opening is not None:
+            end = group_end(stream, opening)
+            argument = stream[opening + 1 : end - 1]
+            if text == "include":
+                target = included(argument, file, package, inside_test)
+                if target is not None:
+                    found.append((target, True, inside_test))
+                index = end
+                continue
+            macro_end = max(macro_end, end)
+            # A macro may declare a module for each bare name it is given.
+            if not inside_test and all(kind == "word" or text in (",", ";") for kind, text in argument):
+                for word_kind, word in argument:
+                    if word_kind == "word":
+                        choices = module_files(directory or own_directory, word.removeprefix("r#"))
+                        found.extend((*choice, False) for choice in choices)
+            index = opening
             continue
         if (kind, text) == ("punct", "{"):
             frames.append((inside_test, directory))
@@ -224,7 +260,8 @@ def children(file: Path, mod_rs: bool, test: bool, package: Path) -> list[tuple[
         index += 1
     if frames:
         raise SourceError("unbalanced braces")
-    return found
+    # A name with no file, such as a generated or compiled-out module, hides no source.
+    return [child for child in found if child[0].is_file()]
 
 
 def target_roots(package: dict) -> list[tuple[Path, bool]]:
@@ -264,11 +301,11 @@ def test_only_sources(metadata: dict) -> tuple[list[str], list[str]]:
                     for child, child_mod_rs, child_test in children(file, mod_rs, test, directory)
                 )
             except (OSError, UnicodeError, SourceError) as error:
-                failures.append(f"{os.path.relpath(file, workspace)}: {error}")
+                failures.append(f"::error file={os.path.relpath(file, workspace)}::{error}")
     unreached = sources - reached[False] - reached[True]
     findings = sorted(f"{os.path.relpath(file, workspace)}: no target reaches it; it stays scored" for file in unreached)
     if failures:
-        return [], findings + sorted(failures) + ["a source cannot be followed; every file stays scored"]
+        return [], findings + sorted(set(failures))
     listed: list[str] = []
     for file in sorted(reached[True] - reached[False]):
         if not file.is_relative_to(workspace):
@@ -298,6 +335,8 @@ def main(argv: list[str]) -> int:
         listed, findings = test_only_sources(json.load(sys.stdin))
         for finding in findings:
             print(finding, file=sys.stderr)
+        if any(finding.startswith("::error ") for finding in findings):
+            return 1
         for path in sorted({*listed, *REVIEWED_SOURCES}):
             print(f"{PREFIX}{path}")
         return 0
