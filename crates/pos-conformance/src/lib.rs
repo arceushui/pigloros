@@ -28,6 +28,7 @@ pub mod catalog_auxiliary;
 mod conformance_conflict;
 mod conformance_correction;
 mod conformance_history;
+mod conformance_history_checkpoint;
 mod conformance_impact_analysis;
 mod conformance_promotion;
 mod conformance_promotion_gate;
@@ -96,16 +97,25 @@ pub use bundle_contract::{
     CONFORMANCE_BUNDLE_MAGIC_V1, MAX_CONFORMANCE_BUNDLE_BYTES_V1,
 };
 pub use conformance_conflict::{
-    ConformanceConflictV1, CONFORMANCE_CONFLICT_MAGIC_V1,
-    MAX_CONFORMANCE_CONFLICT_COORDINATE_BYTES_V1, MAX_CONFORMANCE_CONFLICT_REPORTS_V1,
+    ConformanceConflictSegmentV1, ConformanceConflictV1, CONFORMANCE_CONFLICT_MAGIC_V1,
+    CONFORMANCE_CONFLICT_SEGMENT_MAGIC_V1, MAX_CONFORMANCE_CONFLICT_COORDINATE_BYTES_V1,
 };
 pub use conformance_correction::{ConformanceCorrectionV1, CONFORMANCE_CORRECTION_MAGIC_V1};
 pub use conformance_history::{
-    ConformanceHistoryEntryV1, ConformanceHistoryStateV1, ConformanceHistoryV1,
-    CONFORMANCE_HISTORY_MAGIC_V1,
+    ConformanceHistoryEntryV1, ConformanceHistorySegmentV1, ConformanceHistoryStateV1,
+    ConformanceHistoryV1, CONFORMANCE_HISTORY_MAGIC_V1,
+};
+pub use conformance_history_checkpoint::{
+    sign_history_checkpoint_v1, verify_history_checkpoint_v1, ConformanceCheckpointPositionV1,
+    ConformanceHistoryCheckpointErrorV1, ConformanceHistoryCheckpointRequestV1,
+    ConformanceHistoryCheckpointV1, ConformanceHistoryPredecessorV1, ConformanceHistoryReadModeV1,
+    ConformanceSignedHistoryCheckpointV1, HistorySignerV1, CONFORMANCE_HISTORY_CHECKPOINT_MAGIC_V1,
+    HISTORY_CHECKPOINT_PAYLOAD_TYPE_V1, MAX_HISTORY_CHECKPOINT_BYTES_V1,
+    MAX_HISTORY_CHECKPOINT_VALIDITY_SECONDS_V1,
 };
 pub use conformance_impact_analysis::{
-    ConformanceAffectedReportV1, ConformanceImpactAnalysisV1, CONFORMANCE_IMPACT_ANALYSIS_MAGIC_V1,
+    ConformanceAffectedReportV1, ConformanceImpactAnalysisV1, ConformanceImpactSegmentV1,
+    CONFORMANCE_IMPACT_ANALYSIS_MAGIC_V1, CONFORMANCE_IMPACT_SEGMENT_MAGIC_V1,
 };
 pub use conformance_promotion::{
     ConformancePromotionReportsV1, ConformancePromotionV1, CONFORMANCE_PROMOTION_MAGIC_V1,
@@ -122,14 +132,17 @@ pub use conformance_store_manifest::{
     MAX_STORE_MANIFEST_NODE_BYTES_V1,
 };
 pub use conformance_trust_admission::{
-    conformance_revoked_key_id_v1, ConformanceArtifactRefusalV1, ConformanceKeyRefusalV1,
+    check_conformance_trust_pins_v1, check_minimum_protocol_v1, check_trust_snapshot_successor_v1,
+    conformance_revocation_key_v1, conformance_revoked_key_id_v1, trust_snapshot_single_root_v1,
+    ConformanceArtifactRefusalV1, ConformanceKeyRefusalV1, ConformanceRevocationKindV1,
     ConformanceTrustAdmissionErrorV1, ConformanceTrustAdmissionPortV1, ConformanceTrustAdmissionV1,
-    ConformanceTrustAnchorV1, ConformanceTrustRoleV1,
+    ConformanceTrustAnchorV1, ConformanceTrustPinErrorV1, ConformanceTrustRoleV1,
+    ConformanceTrustSnapshotContinuityErrorV1,
 };
 pub use conformance_trust_policy::{
     ConformanceTrustPolicyContractErrorV1, ConformanceTrustPolicyV1,
     CONFORMANCE_TRUST_POLICY_MAGIC_V1, MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1,
-    MAX_CONFORMANCE_TRUST_REVOCATIONS_V1, MAX_CONFORMANCE_TRUST_ROOTS_V1,
+    MAX_CONFORMANCE_TRUST_ROOTS_V1,
 };
 pub use conformance_waiver::{
     ConformanceWaiverEffectV1, ConformanceWaiverV1, CONFORMANCE_WAIVER_MAGIC_V1,

@@ -18,6 +18,7 @@ use std::sync::OnceLock;
 pub mod plugin_composite;
 #[cfg(unix)]
 pub mod publication_fixture;
+pub mod revocations;
 
 pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 

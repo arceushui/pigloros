@@ -22,8 +22,8 @@ use pos_runtime::community_plugin_host::{
     CommunityPluginHostErrorV1, CommunityPluginModeV1, CommunityPluginProfileErrorV1,
     ComponentTrapClassV1, EffectiveExecutionLimitsV1, ExecutionLimitV1, GatedCommunityReleaseV1,
     HostFailureClassV1, NegotiatedCommunityPluginV1, PassFailureV1, PinnedComponentRuntimeV1,
-    PinnedEngineConfigV1, RevocationBasisV1, TrapOutcomeV1, TrapReproductionV1, TrapTableEntryV1,
-    TrustDenialBasisV1, COMMUNITY_PLUGIN_ABI_MAJOR_V1,
+    PinnedEngineConfigV1, RevocationBasisV1, TrapOutcomeV1, TrapTableEntryV1, TrustDenialBasisV1,
+    COMMUNITY_PLUGIN_ABI_MAJOR_V1,
 };
 use pos_runtime::{PluginAvailabilityV1, PluginExecutionModeV1, RuntimeError};
 
@@ -58,8 +58,6 @@ const TRAP_CLASSES: [ComponentTrapClassV1; 7] = [
     ComponentTrapClassV1::Other,
 ];
 const TRAP: ComponentTrapClassV1 = ComponentTrapClassV1::StackExhausted;
-const REPRODUCED: TrapReproductionV1 = TrapReproductionV1::ReproducedByConformance;
-const UNVERIFIED: TrapReproductionV1 = TrapReproductionV1::Unverified;
 const TYPED: AtomicCommitFailureV1 = AtomicCommitFailureV1::DeterministicTypedResult;
 const UNTYPED: AtomicCommitFailureV1 = AtomicCommitFailureV1::Operational;
 const TRUST_EXPIRED: TrustDenialBasisV1 = TrustDenialBasisV1::Expired;
@@ -82,7 +80,7 @@ const REVOCATION_BASES: [(RevocationBasisV1, &str); 3] = [
     (RevocationBasisV1::OperatorDenial, "OperatorDenial"),
 ];
 /// Every closed error with its ADR name, class and V1 production.
-const ERRORS: [(Error, &str, HostFailureClassV1, bool); 23] = [
+const ERRORS: [(Error, &str, HostFailureClassV1, bool); 22] = [
     (Error::InvalidManifest, "InvalidManifest", REJECTION, true),
     (
         Error::InvalidBundleContent {
@@ -152,19 +150,7 @@ const ERRORS: [(Error, &str, HostFailureClassV1, bool); 23] = [
         true,
     ),
     (
-        Error::ComponentTrap {
-            class: TRAP,
-            reproduction: REPRODUCED,
-        },
-        "ComponentTrap",
-        AUTHORITATIVE,
-        true,
-    ),
-    (
-        Error::ComponentTrap {
-            class: TRAP,
-            reproduction: UNVERIFIED,
-        },
+        Error::ComponentTrap { class: TRAP },
         "ComponentTrap",
         OPERATIONAL,
         true,
@@ -334,15 +320,11 @@ fn every_closed_error_has_its_adr_name_class_and_v1_production() {
         messages.push(error.to_string());
     }
     let distinct = messages.iter().collect::<std::collections::BTreeSet<_>>();
-    // 23 rows name 21 errors: the two ComponentTrap and the two
-    // AtomicCommitFailed rows share one message each.
+    // 22 rows name 21 errors: the two AtomicCommitFailed rows share one
+    // message.
     assert_eq!(distinct.len(), 21);
     assert_eq!(
-        Error::ComponentTrap {
-            class: TRAP,
-            reproduction: UNVERIFIED
-        }
-        .to_string(),
+        Error::ComponentTrap { class: TRAP }.to_string(),
         "community Plugin Component trapped: stack-exhausted"
     );
     assert_eq!(
@@ -382,13 +364,7 @@ fn every_error_with_every_basis() -> Vec<Error> {
     );
     errors.extend(TRUST_BASES.map(|(basis, _)| Error::ArtifactTrustDenied { basis }));
     errors.extend(REVOCATION_BASES.map(|(basis, _)| Error::ArtifactRevoked { basis }));
-    for reproduction in [REPRODUCED, UNVERIFIED] {
-        let class = TRAP;
-        errors.push(Error::ComponentTrap {
-            class,
-            reproduction,
-        });
-    }
+    errors.push(Error::ComponentTrap { class: TRAP });
     for failure in [TYPED, UNTYPED] {
         errors.push(Error::AtomicCommitFailed { failure });
     }
@@ -552,13 +528,7 @@ fn trap_classes_are_the_closed_adr_set_and_outcomes_map_to_host_errors() {
     );
     for class in TRAP_CLASSES {
         let error = TrapOutcomeV1::Trap(class).error();
-        assert_eq!(
-            error,
-            Error::ComponentTrap {
-                class,
-                reproduction: UNVERIFIED
-            }
-        );
+        assert_eq!(error, Error::ComponentTrap { class });
         assert_eq!(error.class(), OPERATIONAL);
     }
     assert_eq!(TrapOutcomeV1::FuelExhausted.error(), Error::FuelExhausted);

@@ -4,15 +4,19 @@
 //! publish-conformance-report init <STORE>
 //! publish-conformance-report publish-report <STORE> --envelope F --subject F --profile F
 //!     --fixture-bundle F --evaluator F --evaluator-release F --limitations F --trust-policy F
-//!     [--trust-policy F]... --trust-snapshot F <PINS>
+//!     [--trust-policy F]... --trust-snapshot F [--trust-snapshot F]... <PINS>
 //! publish-conformance-report verify <STORE> --report-digest HEX <PINS>
-//!     [--trust-policy F... --trust-snapshot F]
+//!     [--trust-policy F... --trust-snapshot F...]
 //! publish-conformance-report publish-governance <STORE> --history F [--record F]...
-//!     --trust-policy F... --trust-snapshot F <PINS>
+//!     [--segment F]...
+//!     --trust-policy F... --trust-snapshot F... <PINS>
 //! publish-conformance-report remove <STORE> --retention-record HEX --profile-digest HEX
 //!     --today YYYY-MM-DD --current-stable-major N
 //! <PINS> = --operator-key HEX --anchor-epoch N --anchor-digest HEX --at YYYY-MM-DDTHH:MM:SSZ
 //! ```
+//!
+//! `--trust-snapshot` names the TPS1 records the chain binds, at least one and at most as many as
+//! there are `--trust-policy`.
 //!
 //! One line goes to stdout on success (exit 0). A refusal prints `refused: <reason>` to stderr
 //! (exit 1) and bad usage prints `usage: <reason>` to stderr (exit 2). Every input file is read
@@ -105,7 +109,13 @@ fn run(arguments: &[OsString]) -> Outcome {
         ),
         Some("publish-governance") => publish_governance(
             store,
-            &with_pins(&["history", "record", "trust-policy", "trust-snapshot"])?,
+            &with_pins(&[
+                "history",
+                "record",
+                "segment",
+                "trust-policy",
+                "trust-snapshot",
+            ])?,
         ),
         Some("remove") => remove(
             store,
@@ -204,14 +214,24 @@ fn verify(store: &Path, flags: &Flags) -> Outcome {
     Ok(format!("{} verified{withdrawn}", hex_digest(&digest)))
 }
 
+/// The bytes of every governance record file named by each flag.
+fn record_files(flags: &Flags, names: [&str; 2]) -> Result<[Vec<Vec<u8>>; 2], Failure> {
+    let files = |name| {
+        flags
+            .all(name)
+            .into_iter()
+            .map(|path| read(path, MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let [first, second] = names;
+    Ok([files(first)?, files(second)?])
+}
+
 fn publish_governance(store: &Path, flags: &Flags) -> Outcome {
     let history = flags.file("history", MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1)?;
-    let records = flags
-        .all("record")
-        .into_iter()
-        .map(|path| read(path, MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1))
-        .collect::<Result<Vec<_>, _>>()?;
+    let [records, segments] = record_files(flags, ["record", "segment"])?;
     let record_refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+    let segment_refs: Vec<&[u8]> = segments.iter().map(Vec::as_slice).collect();
     let trust = TrustFiles::load(flags)?;
     let mut publisher = ConformancePublisherV1::new(open(store)?);
     trust
@@ -219,6 +239,7 @@ fn publish_governance(store: &Path, flags: &Flags) -> Outcome {
             publisher.publish_governance_v1(&GovernancePublicationV1 {
                 history: &history,
                 records: &record_refs,
+                segments: &segment_refs,
                 trust: *trust,
             })
         })
@@ -355,31 +376,54 @@ impl Flags {
     }
 }
 
+/// The bytes of each file of a repeated flag.
+type RecordFiles = Vec<Vec<u8>>;
+
+/// The bytes of the `--trust-policy` files and of the `--trust-snapshot` files.
+fn read_trust_records(flags: &Flags) -> Result<(RecordFiles, RecordFiles), Failure> {
+    let chain = flags.all("trust-policy");
+    let snapshots = flags.all("trust-snapshot");
+    if snapshots.is_empty() || snapshots.len() > chain.len() {
+        return Err(usage(
+            "give --trust-snapshot at least once and at most as often as --trust-policy",
+        ));
+    }
+    let files = |paths: Vec<&OsStr>, max_bytes| {
+        paths
+            .into_iter()
+            .map(|path| read(path, max_bytes))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    Ok((
+        files(chain, MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1)?,
+        files(snapshots, MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1)?,
+    ))
+}
+
 /// The CTP1 chain and TPS1 snapshot files with the pins.
 struct TrustFiles {
-    chain: Vec<Vec<u8>>,
-    snapshot: Vec<u8>,
+    chain: RecordFiles,
+    snapshots: RecordFiles,
     pins: ConformanceTrustPinsV1,
 }
 
 impl TrustFiles {
     fn load(flags: &Flags) -> Result<Self, Failure> {
+        let (chain, snapshots) = read_trust_records(flags)?;
         Ok(Self {
-            chain: flags
-                .all("trust-policy")
-                .into_iter()
-                .map(|path| read(path, MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1))
-                .collect::<Result<_, _>>()?,
-            snapshot: flags.file("trust-snapshot", MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1)?,
+            chain,
+            snapshots,
             pins: flags.pins()?,
         })
     }
 
     fn with<R>(&self, use_bundle: impl FnOnce(&ConformanceTrustBundleV1<'_>) -> R) -> R {
         let chain: Vec<&[u8]> = self.chain.iter().map(Vec::as_slice).collect();
+        let snapshots: Vec<&[u8]> = self.snapshots.iter().map(Vec::as_slice).collect();
         use_bundle(&ConformanceTrustBundleV1 {
             policy_chain: &chain,
-            trust_policy_snapshot: &self.snapshot,
+            trust_policy_snapshots: &snapshots,
+            revocation_nodes: &[],
             pins: self.pins,
         })
     }

@@ -14,7 +14,7 @@
 use super::{
     ConformancePublicationErrorV1, ConformancePublicationIndexV1,
     ConformancePublicationStorePortV1, ConformancePublisherV1, PublishedObjectKindV1,
-    PublishedObjectV1, RemovalRequestV1, StoreEntryV1,
+    PublishedObjectV1, RemovalRequestV1, StoreEntryV1, StoreRecordKindV1,
 };
 use crate::{
     ConformanceArtifactKindV1, ConformanceGovernanceErrorV1 as Error,
@@ -183,7 +183,10 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         let retention_bytes = self
             .store
             .read(
-                &StoreEntryV1::Record(Kind::Retention, request.retention_record_digest),
+                &StoreEntryV1::Record(
+                    StoreRecordKindV1::History(Kind::Retention),
+                    request.retention_record_digest,
+                ),
                 MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1,
             )?
             .ok_or(ConformancePublicationErrorV1::RetentionRecordNotPublished)?;
@@ -191,7 +194,10 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             .map_err(ConformancePublicationErrorV1::Governance)?;
         if retention.record_digest != request.retention_record_digest {
             return Err(ConformancePublicationErrorV1::DigestConflict(
-                StoreEntryV1::Record(Kind::Retention, request.retention_record_digest),
+                StoreEntryV1::Record(
+                    StoreRecordKindV1::History(Kind::Retention),
+                    request.retention_record_digest,
+                ),
             ));
         }
         let target = Target::of(&retention)?;

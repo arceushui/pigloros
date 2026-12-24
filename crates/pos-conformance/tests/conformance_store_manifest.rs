@@ -7,6 +7,7 @@ use pos_conformance::{
     ConformanceManifestKindV1 as Kind, ConformanceManifestTrieV1 as Trie, ManifestNodeSourceV1,
     MAX_STORE_MANIFEST_NODE_BYTES_V1,
 };
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 
@@ -21,8 +22,11 @@ struct Store(BTreeMap<[u8; 32], Vec<u8>>);
 impl ManifestNodeSourceV1 for Store {
     type Error = Infallible;
 
-    fn node(&self, digest: &[u8; 32]) -> Result<Option<Vec<u8>>, Infallible> {
-        Ok(self.0.get(digest).cloned())
+    fn node(&self, digest: &[u8; 32]) -> Result<Option<Cow<'_, [u8]>>, Infallible> {
+        Ok(self
+            .0
+            .get(digest)
+            .map(|bytes| Cow::Borrowed(bytes.as_slice())))
     }
 }
 
@@ -32,7 +36,7 @@ struct Broken;
 impl ManifestNodeSourceV1 for Broken {
     type Error = &'static str;
 
-    fn node(&self, _digest: &[u8; 32]) -> Result<Option<Vec<u8>>, &'static str> {
+    fn node(&self, _digest: &[u8; 32]) -> Result<Option<Cow<'_, [u8]>>, &'static str> {
         Err("disk")
     }
 }
@@ -557,8 +561,8 @@ struct Echo(Vec<u8>);
 impl ManifestNodeSourceV1 for Echo {
     type Error = Infallible;
 
-    fn node(&self, _digest: &[u8; 32]) -> Result<Option<Vec<u8>>, Infallible> {
-        Ok(Some(self.0.clone()))
+    fn node(&self, _digest: &[u8; 32]) -> Result<Option<Cow<'_, [u8]>>, Infallible> {
+        Ok(Some(Cow::Borrowed(&self.0)))
     }
 }
 
