@@ -1,10 +1,7 @@
 //! Public native length contracts, checked against the existing byte encoders.
 
-#[path = "support/fae1_fixture.rs"]
-pub mod fixture;
-
+use crate::fae1::{hash, Fallible, Shape, Spec, World};
 use ciborium::value::Value;
-use fixture::{hash, Fallible, Shape, Spec, World};
 use pos_core::{
     ForkAdmissionRecordV1, ForkAttributionImportClosureV1, ForkClassifierSourceV1,
     ForkClassifierTableV1, ForkCreateCommitmentInputV1, ForkEventSourceDescriptorV1,

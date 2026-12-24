@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use crate::fixtures::{
+use crate::plugin_trust_registry_fixtures::{
     activation, bound_store, digest, release_one, release_three, release_two, spec, tps_after,
     trusted, Backend, Env, Gate, Harness, ManifestSpec, RegistryError, Spec, TestResult, TpsSpec,
     TICK, UTC,
