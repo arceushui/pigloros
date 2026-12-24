@@ -42,9 +42,10 @@ use super::{
     CommunityOutputUsageV1, CommunityPassKeyV1, CommunityPreparedInvocationInputV1,
     CommunitySharedCountsV1, CommunityStateProducerV1, CommunityStateRevisionInputV1,
     CommunityStateRevisionV1, CommunityTypedInputRefV1, CommunityTypedInputRefsV1, MeteringV1,
-    Result, COMMUNITY_CUMULATIVE_RECORD_LIMITS_V1, COMMUNITY_MAXIMUM_STORE_KEYS_V1,
-    COMMUNITY_SHARED_RECORD_LIMITS_V1, MAX_COMMUNITY_DIRECT_INPUTS_V1,
-    MAX_COMMUNITY_EXPANDED_INPUTS_V1, MAX_COMMUNITY_OBJECT_BINDINGS_V1, WIDEST_HORIZON_MICROS,
+    Result, COMMUNITY_CUMULATIVE_RECORD_LIMITS_V1, COMMUNITY_MAXIMUM_ROSTER_V1,
+    COMMUNITY_MAXIMUM_STORE_KEYS_V1, COMMUNITY_SHARED_RECORD_LIMITS_V1,
+    MAX_COMMUNITY_DIRECT_INPUTS_V1, MAX_COMMUNITY_EXPANDED_INPUTS_V1,
+    MAX_COMMUNITY_OBJECT_BINDINGS_V1, WIDEST_HORIZON_MICROS,
 };
 use crate::{ErasureArtifactClassV1, Hash, TimelineId};
 
@@ -310,6 +311,11 @@ pub struct CommunityPassDemandV1 {
 /// Measurement cohort, counted apart before Reserve.
 const PASS_STATE_KEYS: u64 = 5;
 
+// The input keys of trapped members need no count of their own: a failure
+// Abort creates none of the `H_g`, `H_r` and Measurement keys counted above,
+// and those three cover one key for each roster member.
+const _: () = assert!(COMMUNITY_MAXIMUM_ROSTER_V1 <= 3);
+
 /// The store keys of a pass's trace cohorts.
 ///
 /// The annotation cohort has no key of its own when its horizon is the
@@ -325,8 +331,7 @@ pub const fn community_trace_keys_v1(trace_horizon_is_generation: bool) -> u64 {
 
 /// Whether `trace_keys` fit the store key maximum beside the live keys.
 ///
-/// `own_keys` are the pass's State, observation, trap input and recording
-/// keys.
+/// `own_keys` are the pass's State, observation and recording keys.
 #[must_use]
 pub const fn community_trace_keys_fit_v1(live_keys: u64, own_keys: u64, trace_keys: u64) -> bool {
     live_keys
@@ -366,11 +371,7 @@ impl CommunityPassDemandV1 {
             fixed.recording_graph(sizes, quote.members.len()),
             state.maximum_depth.saturating_add(1),
         );
-        // A failed pass retains the input of each trapped member under a key
-        // of its own, so every due member counts one.
-        let own_keys = PASS_STATE_KEYS
-            .saturating_add(domain.observation_keys)
-            .saturating_add(count);
+        let own_keys = PASS_STATE_KEYS.saturating_add(domain.observation_keys);
         let state_keys = domain.live_keys.saturating_add(own_keys);
         let state_objects = quote
             .members
