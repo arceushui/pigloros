@@ -177,13 +177,6 @@ EXPECTED_BUILD_JOB = {
             "with": {"tool": "cargo-nextest@0.9.146", "fallback": "none"},
         },
         {
-            "uses": "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
-            "with": {
-                "shared-key": "asan-nightly-2026-07-01",
-                "save-if": "${{ github.ref == 'refs/heads/main' }}",
-            },
-        },
-        {
             "name": "cargo nextest archive with ASan",
             "env": EXPECTED_BUILD_ENV,
             "run": EXPECTED_BUILD_COMMAND,

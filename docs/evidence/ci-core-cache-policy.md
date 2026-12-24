@@ -8,17 +8,17 @@ save-if: ${{ github.ref == 'refs/heads/main' }}
 ```
 
 Every other Rust cache in `ci.yml`, the Docker layer cache (`cache-to` is
-empty off `main`), and the fuzz, sim1, benchmark and ThreadSanitizer caches
+empty off `main`), and the fuzz, benchmark and ThreadSanitizer caches
 follow the same rule. The repository cache budget is shared: on 2026-10-16
 per-PR writes held 10.7 GB against the 10 GB limit, so LRU eviction removed
 `main`'s `test` cache and every pull request compiled the workspace cold.
 `assert_pull_requests_never_write_caches` in the policy test keeps every
-`ci.yml`, fuzz, ThreadSanitizer and benchmark cache write on `main`. Only the
-pull-request-only mutation and sim1 proof-risk workflows still write from pull
-requests, each under its own key, because neither runs on `main`. Each writes
-one entry per qualifying pull request: about 140 MB for mutation (Rust-relevant
-pull requests) and 220 MB for the path-filtered sim1 check (sizes measured
-2026-10-16). The
+`ci.yml`, fuzz, ThreadSanitizer and benchmark cache write on `main`. The ASan
+archive build and the mutation workflow keep no Rust cache. Measured
+2026-12-23, the ASan build took 15m35s to 21m11s without its 1.4 GB cache and
+15m42s to 21m07s with it, and the mutation cache, saved only per pull request,
+left the baseline jobs read cold. The ASan and mutation policy tests reject a
+cache step in those jobs. The
 `workflow_dispatch` deploy workflow writes its Docker cache from whichever ref
 an operator dispatches, normally `main`.
 
