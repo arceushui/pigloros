@@ -169,22 +169,23 @@ def mirror(image: Image) -> None:
     print(f"copied: {image.source_reference} to {image.copy_reference}", flush=True)
 
 
-def require_public(images: list[Image]) -> None:
-    """Fail unless every copy can be read with no login at all."""
-    private = []
+def require_public(image: Image) -> None:
+    """Fail unless the copy can be read with no login at all."""
+    reference = f"{image.repository}@{image.digest}"
     with tempfile.TemporaryDirectory() as empty:
         # An empty Docker configuration holds no credentials.
         environment = {**os.environ, "DOCKER_CONFIG": empty}
         environment.pop("DOCKER_AUTH_CONFIG", None)
-        for image in images:
-            reference = f"{image.repository}@{image.digest}"
-            try:
-                require_digest(reference, image.digest, read_manifest(reference, environment))
-            except MirrorError as error:
-                private.append(f"{error}\n  make it public: {PACKAGE_SETTINGS}{image.name}/settings")
-    if private:
-        raise MirrorError("not readable without a login:\n" + "\n".join(private))
-    print("every copy is readable without a login", flush=True)
+        try:
+            require_digest(reference, image.digest, read_manifest(reference, environment))
+        except RateLimitedError:
+            # Says nothing about who may read the copy.
+            raise
+        except MirrorError as error:
+            raise MirrorError(
+                f"not readable without a login: {error}\n"
+                f"  make it public: {PACKAGE_SETTINGS}{image.name}/settings"
+            ) from error
 
 
 def mirror_all(images: list[Image]) -> list[Image]:
@@ -202,6 +203,7 @@ def mirror_all(images: list[Image]) -> list[Image]:
         for image in waiting:
             try:
                 mirror(image)
+                require_public(image)
                 copied.append(image)
             except RateLimitedError as error:
                 print(f"rate limited: {error}", file=sys.stderr, flush=True)
@@ -222,12 +224,13 @@ def main() -> int:
     try:
         images = read_list(path)
         copied = mirror_all(images)
-        if copied:
-            require_public(copied)
     except (MirrorError, OSError, ValueError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
-    return 0 if len(copied) == len(images) else 1
+    if len(copied) != len(images):
+        return 1
+    print("every copy is readable without a login", flush=True)
+    return 0
 
 
 if __name__ == "__main__":

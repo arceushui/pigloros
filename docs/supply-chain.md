@@ -234,8 +234,8 @@ readable without a login. A new package may start private; the failed run names
 its settings page, where an owner makes it public once; then run the workflow
 again.
 
-A source may rate-limit the copy (`429 Too Many Requests`). The script then
-tries that image again after waits of 1 to 5 minutes, 16.5 minutes in all, and
+A source or GHCR may rate-limit the script (`429 Too Many Requests`), also on
+the read without a login. It then tries that image again after waits of 1 to 5 minutes, 16.5 minutes in all, and
 goes on with the other images meanwhile. Layers already pushed to GHCR are not
 fetched again, so each try has less left to do, and so does a later run. No
 other failure is retried, and one image's failure does not stop the others.

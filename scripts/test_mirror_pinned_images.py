@@ -271,8 +271,8 @@ class Mirror(unittest.TestCase):
                 f"create --tag {copy(name)} {source(name)}",
                 f"inspect --raw {copy(name)}",
                 *(f"inspect --raw {held(name, digest)}" for digest, _ in CHILDREN),
+                f"anonymous inspect --raw {held(name, DIGEST)}",
             ]
-        expected += [f"anonymous inspect --raw {held(name, DIGEST)}" for name in names]
         self.assertEqual(calls, expected)
 
     def test_an_existing_copy_is_left_alone(self) -> None:
@@ -388,6 +388,19 @@ class Mirror(unittest.TestCase):
             len(mirror.RETRY_WAITS) + 1,
         )
         self.assertIn(f"anonymous inspect --raw {held('debian', DIGEST)}", calls)
+
+    def test_a_rate_limited_anonymous_read_is_not_a_private_copy(self) -> None:
+        for times, status, waits in ((1, 0, [60]), (100, 1, list(mirror.RETRY_WAITS))):
+            with self.subTest(times=times):
+                self.setUp()
+                self.put_image("rust")
+                # Only the read without a login names the index by its digest.
+                self.limit(held("rust", DIGEST), times)
+                result, _ = self.run_mirror(row("rust"))
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(self.waits(), waits)
+                self.assertIn("429 Too Many Requests", result.stderr)
+                self.assertNotIn("make it public", result.stderr)
 
     def test_an_error_after_a_rate_limit_is_not_retried(self) -> None:
         self.put_image("rust")
