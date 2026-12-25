@@ -87,7 +87,7 @@ when it can be, and drop a rule once its mistake can no longer happen.
 | Never rebase, amend or force-push a pushed branch | Same guard asks the owner |
 | Fetch and merge the latest `origin/main` and updated parent branch before each push | Judgment call — nothing enforces it |
 | Merge only through the Trunk queue | Branch protection and the queue (`docs/merge-queue.md`) |
-| Stale `Cargo.lock` after a merge: restore main's lock before `cargo generate-lockfile` | `.githooks/pre-commit` rejects a stale lock; the restore order is a judgment call |
+| Stale `Cargo.lock` after a merge: restore main's lock first, and run `cargo generate-lockfile` only if the hook still rejects it | `.githooks/pre-commit` rejects a lock Cargo would change for the staged manifests (tested by `scripts/test_pre_commit_lockfile.py` in CI); the restore order is a judgment call |
 | Label `ready-to-merge` only with explicit maintainer authorization, a clean independent review, and green CI | Judgment call — nothing enforces it |
 | Root-cause the first failing job before a rerun | Judgment call — nothing enforces it |
 | Report PR verification complete only after required CI is green on the pushed head | Judgment call — no status-reporting gate enforces it |

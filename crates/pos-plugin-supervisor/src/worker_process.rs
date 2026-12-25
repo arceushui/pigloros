@@ -272,7 +272,12 @@ mod tests {
             verify_environment(marker),
             Err(WorkerProcessErrorV1::Environment)
         );
-        assert!(RUNTIME_ENVIRONMENT.is_empty());
+        let sanitizer: &[&str] = if cfg!(asan_build) {
+            &["ASAN_OPTIONS"]
+        } else {
+            &[]
+        };
+        assert_eq!(RUNTIME_ENVIRONMENT, sanitizer);
     }
 
     #[test]

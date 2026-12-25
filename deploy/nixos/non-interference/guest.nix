@@ -26,60 +26,50 @@ let
 
   staticRustFlags = "-C target-feature=+crt-static -C link-arg=-L${pkgs.glibc.static}/lib";
 
-  niBinaries = rustPlatform.buildRustPackage {
-    pname = "pos-ni-air-gapped-binaries";
-    version = "0";
-    src = source;
-    cargoLock.lockFile = repository + "/Cargo.lock";
-    cargoBuildFlags = [
-      "--package"
-      "pos-experiment"
-      "--bin"
-      "pos-ni-air-gapped-subject"
-      "--bin"
-      "pos-ni-g-ops-worker"
-      "--bin"
-      "pos-ni-air-gapped-driver"
-    ];
-    buildFeatures = [ "test-support" ];
-    env.RUSTFLAGS = staticRustFlags;
-    auditable = false;
-    doCheck = false;
+  sharedPrograms = import ../rust-programs.nix {
+    inherit
+      lib
+      pkgs
+      rustPlatform
+      source
+      ;
+    cargoLockFile = repository + "/Cargo.lock";
   };
 
-  sandboxdRelease = rustPlatform.buildRustPackage {
-    pname = "pos-sandboxd";
-    version = "0";
-    src = source;
-    cargoLock.lockFile = repository + "/Cargo.lock";
-    cargoBuildFlags = [
-      "--package"
-      "pos-sandboxd"
-      "--bin"
-      "pos-sandboxd"
-    ];
-    env.RUSTFLAGS = staticRustFlags;
-    auditable = false;
-    doCheck = false;
-    meta.mainProgram = "pos-sandboxd";
+  staticPrograms = sharedPrograms {
+    name = "piglor-non-interference-static-programs";
+    rustflags = staticRustFlags;
+    programs = {
+      niBinaries = {
+        pname = "pos-ni-air-gapped-binaries";
+        package = "pos-experiment";
+        bins = [
+          "pos-ni-air-gapped-subject"
+          "pos-ni-g-ops-worker"
+          "pos-ni-air-gapped-driver"
+        ];
+        features = [ "test-support" ];
+      };
+      sandboxdRelease = {
+        pname = "pos-sandboxd";
+        package = "pos-sandboxd";
+      };
+    };
   };
 
-  sandboxdConformance = rustPlatform.buildRustPackage {
-    pname = "pos-sandboxd-conformance";
-    version = "0";
-    src = source;
-    cargoLock.lockFile = repository + "/Cargo.lock";
-    cargoBuildFlags = [
-      "--package"
-      "pos-sandboxd"
-      "--bin"
-      "pos-sandboxd-conformance"
-    ];
-    buildFeatures = [ "test-support" ];
-    auditable = false;
-    doCheck = false;
-    meta.mainProgram = "pos-sandboxd-conformance";
+  defaultPrograms = sharedPrograms {
+    name = "piglor-non-interference-programs";
+    programs = {
+      sandboxdConformance = {
+        pname = "pos-sandboxd-conformance";
+        package = "pos-sandboxd";
+        features = [ "test-support" ];
+      };
+    };
   };
+
+  inherit (staticPrograms) niBinaries sandboxdRelease;
+  inherit (defaultPrograms) sandboxdConformance;
 
   niDdi =
     pkgs.runCommand "piglor-non-interference-ddi"
@@ -103,24 +93,11 @@ let
       '';
 
   runner = "run-${config.system.name}-vm";
-  accelerator =
-    if pkgs.stdenv.hostPlatform.isAarch64 then
-      {
-        from = "-machine virt,gic-version=max,accel=kvm:tcg";
-        to = "-machine virt,gic-version=max -accel tcg";
-      }
-    else
-      {
-        from = "-machine accel=kvm:tcg";
-        to = "-accel tcg";
-      };
-  tcgVm = pkgs.runCommand "piglor-non-interference-vm-tcg" { } ''
-    mkdir -p "$out/bin"
-    cp ${config.system.build.vm}/bin/${runner} "$out/bin/${runner}"
-    chmod u+w "$out/bin/${runner}"
-    substituteInPlace "$out/bin/${runner}" \
-      --replace-fail ${lib.escapeShellArg accelerator.from} ${lib.escapeShellArg accelerator.to}
-  '';
+  acceleratedVm = import ../qemu-accelerator.nix { inherit lib pkgs; } {
+    name = "piglor-non-interference-vm";
+    vm = config.system.build.vm;
+    inherit runner;
+  };
 
   spi1 = pkgs.runCommand "piglor-non-interference-spi1" { nativeBuildInputs = [ pkgs.xxd ]; } ''
     printf '%s' 828764535049310184440a5800001650fd7069676c6f72000000000000000000187782440a59fffc199c401a4000000085190fa019109a19119419128e191388781b72756e74696d652d6174746573746174696f6e2e6564323535313958207f86cb86496e0965d97e3ead459b5d67e6d01755b5936ba844d5e66240a15e54 \
@@ -159,7 +136,7 @@ in
     rootHashCertificate = ../dev-trust/root-hash-dev-test.crt;
   };
 
-  system.build.piglorNonInterferenceVm = tcgVm;
+  system.build.piglorNonInterferenceVm = acceleratedVm;
   system.build.piglorNonInterferenceDdi = niDdi;
   system.build.piglorNonInterferenceCollector = collector;
 
@@ -189,7 +166,7 @@ in
   };
 
   systemd.services.piglor-ni-evidence = {
-    description = "Collect hosted Air-Gapped non-interference QEMU TCG evidence";
+    description = "Collect hosted Air-Gapped non-interference QEMU evidence";
     wantedBy = [ "multi-user.target" ];
     after = [ "systemd-mountfsd.socket" ];
     unitConfig = {

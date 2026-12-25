@@ -549,7 +549,7 @@ fn classification_rejects_malformed_child_codes_bools_and_shapes() -> TestResult
         fields(&mut fixture)?[11] = Value::Array(vec![row]);
         assert!(Proof::from_canonical_cbor(&encode(&fixture)?, &header).is_err());
     }
-    for (index, value) in [(5, uint(4)), (6, uint(9)), (12, bytes(&[]))] {
+    for (index, value) in [(5, uint(4)), (6, uint(10)), (12, bytes(&[]))] {
         let mut fixture = proof_value()?;
         fields(&mut fixture)?[index] = value;
         assert_eq!(

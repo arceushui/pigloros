@@ -19,7 +19,9 @@
 //!    maps to a quarantine reason, the CAB1, CAV1 and CAU1, and one COA1
 //!    and CMI1 per COW1, all sealed under the pass metadata key, which the
 //!    Abort then closes with the cohort key;
-//! 7. the writer's bound check, then one commit.
+//! 7. the retained input of each trapped member, encrypted under a key of its
+//!    own ([`super::super::trap_retention`]);
+//! 8. the writer's bound check, then one commit.
 
 mod records;
 
@@ -29,7 +31,8 @@ use pos_core::community_lifecycle::{
     CommunityArtifactOperationV1, CommunityBudgetQuoteV1, CommunityGenerationAdmissionV1,
     CommunityLifecycleErrorV1 as Error, CommunityMetadataSchemaV1, CommunityMetadataScopeInputV1,
     CommunityMetadataScopeV1, CommunityOriginalProvenanceV1, CommunityOwnerBindingV1,
-    CommunityQuarantineDeltaRowV1, CommunityScopeBindingV1, CommunityScopeMembersV1,
+    CommunityPluginHostErrorV1, CommunityPreparedInvocationV1, CommunityQuarantineDeltaRowV1,
+    CommunityScopeBindingV1, CommunityScopeMembersV1,
 };
 use pos_core::trusted_clock::TrustedClockReservationV1;
 use pos_core::{
@@ -53,10 +56,11 @@ use super::super::quarantine::{
 };
 use super::super::sealer::SealedMetadataV1;
 use super::super::store_domain::CommunityStoreDomainV1;
+use super::super::trap_retention::{StagedTrapInputsV1, TrapPassV1, TrappedMemberV1};
 use super::super::vault::VaultKeyV1;
 use super::failure::{
     check_roster_order, check_shape, derive_failure, CommunityPassAbortFailureInputV1,
-    CommunityPassAbortFailureV1, DerivedFailureV1,
+    CommunityPassAbortFailureV1, DerivedFailureV1, InvocationRecordV1,
 };
 use super::operator::{CommunityPassAbortReceiptV1, MetadataWriteV1};
 use super::{
@@ -86,6 +90,9 @@ pub struct CommunityPassAbortFailureCallV1<'a> {
     pub failure: &'a CommunityPassAbortFailureV1<'a>,
     /// The pass scope bytes of the live call.
     pub scope: CommunityPassAbortScopeV1<'a>,
+    /// The prepared invocations of the live call. The Abort retains those of
+    /// trapped members.
+    pub prepared_invocations: &'a [&'a CommunityPreparedInvocationV1<'a>],
 }
 
 /// The schema and canonical bytes of each record an Abort seals, in order.
@@ -108,6 +115,8 @@ struct StagedFailureAbortV1 {
     cohort_key: [u8; 16],
     /// The pending entry's rows the Abort registers: the CFO1 and its CFI1s.
     rows: u64,
+    /// The retained inputs of the trapped members.
+    trap_inputs: StagedTrapInputsV1,
     read_selection: Hash,
     inventory_generation: u64,
 }
@@ -138,6 +147,7 @@ struct FailureFactsV1<'a> {
     /// `H(CSB1)`, `H(CPV1)` and the COB1 digest.
     commitments: (Hash, Hash, Hash),
     scope: CommunityPassAbortScopeV1<'a>,
+    prepared: &'a [&'a CommunityPreparedInvocationV1<'a>],
 }
 
 impl MemoryCommunityDomainV1 {
@@ -162,7 +172,10 @@ impl MemoryCommunityDomainV1 {
     /// with other bound content and a control identity already used;
     /// `EvidenceExpired` for a retry at or after `H_r` and a decision bound
     /// after the metadata horizon; `StaleGeneration` and `StaleFrontier` for
-    /// a moved generation or head; and the codec refusals.
+    /// a moved generation or head; `InvalidBinding` for a trapped member
+    /// whose invocation the call does not hold; `StorageUnavailable` when,
+    /// with a trapped member, the key registry cannot be read or saved or no
+    /// random bytes can be drawn; and the codec refusals.
     pub fn abort_pass_failure(
         &mut self,
         seal: &'static AuthorityTrustRootSealV1,
@@ -262,6 +275,7 @@ impl MemoryCommunityDomainV1 {
             bound: abort_bound,
             commitments,
             scope: call.scope,
+            prepared: call.prepared_invocations,
         };
         self.stage_failure_abort(seal, lifecycle, &facts)
             .map(|staged| PreparedFailureV1::Staged(Box::new(staged), reservation, bound))
@@ -550,8 +564,12 @@ impl MemoryCommunityDomainV1 {
         let metadata_key = facts.record.reserved.metadata_key;
         let cohort_key = facts.record.reserved.failure_cohort_key;
         let inventory_generation = CommunityStoreDomainV1::inventory_generation(self);
-        let (admissions, mut sealed_plaintexts) =
-            self.failure_metadata(seal, lifecycle, facts, (&records, (&abort, abort_digest)))?;
+        let ((admissions, mut sealed_plaintexts), trap_inputs) = self
+            .failure_metadata(seal, lifecycle, facts, (&records, (&abort, abort_digest)))
+            .and_then(|metadata| {
+                self.failure_trap_inputs(facts)
+                    .map(|trap_inputs| (metadata, trap_inputs))
+            })?;
         let quarantine_base = sealed_plaintexts.len();
         for apply in &quarantine {
             sealed_plaintexts.push((CommunityMetadataSchemaV1::Cqc1, apply.request.clone()));
@@ -587,10 +605,32 @@ impl MemoryCommunityDomainV1 {
             quarantine_base,
             cohort_key,
             rows: 1 + facts.derived.invocations.len() as u64,
+            trap_inputs,
             read_selection: facts.fenced.selection_address,
             inventory_generation,
         })
     }
+}
+
+/// The trapped member `invocation` records, when its failure is a component
+/// trap.
+fn trapped_member(
+    record: &CommunityPassRecordV1,
+    invocation: &InvocationRecordV1,
+) -> Option<TrappedMemberV1> {
+    let CommunityPluginHostErrorV1::ComponentTrap { class } = invocation.host_failure else {
+        return None;
+    };
+    record
+        .reserved
+        .members
+        .iter()
+        .find(|member| member.cmb1_digest == invocation.member)
+        .map(|member| TrappedMemberV1 {
+            invocation_failure_digest: invocation.digest,
+            member: *member,
+            trap_class: class,
+        })
 }
 
 /// Reason 3 and reason 2 code 1 give 12 in V1 (R15.3(3), owner decision
@@ -681,6 +721,25 @@ fn quarantine_delta(applies: &[QuarantineApplyV1]) -> Result<Option<Hash>, Error
 }
 
 impl MemoryCommunityDomainV1 {
+    /// The retained input of each failure that is a component trap.
+    fn failure_trap_inputs(&self, facts: &FailureFactsV1<'_>) -> Result<StagedTrapInputsV1, Error> {
+        let pass = TrapPassV1 {
+            pass_key: facts.record.reserved.reservation.pass_key,
+            scope_cover_digest: facts.commitments.0,
+            evidence_not_after_micros: facts.horizon,
+            cohort_key: facts.record.reserved.failure_cohort_key,
+            roster: facts.context.profile.as_input().roster,
+            prepared: facts.prepared,
+        };
+        let trapped: Vec<TrappedMemberV1> = facts
+            .derived
+            .invocations
+            .iter()
+            .filter_map(|invocation| trapped_member(&facts.record, invocation))
+            .collect();
+        self.stage_trap_inputs(pass, &trapped)
+    }
+
     /// The in-Abort `SetReason` of each failure that carries a control
     /// identity.
     fn quarantine_applies(
@@ -764,16 +823,18 @@ impl MemoryCommunityDomainV1 {
 
     /// The atomic failure Abort commit (R15.1(8)): the inventory generation
     /// and the CSI1 are compared, the pending entry is found for the rows
-    /// the Abort registers, the records are sealed and the ARD1s published,
-    /// and only then does the entry go, the pass become Aborted, both keys
-    /// close, and the quarantine and retry indexes and the inventory
-    /// generation advance, once.
+    /// the Abort registers, the records are sealed, the ARD1s are checked,
+    /// the trap keys' registrations saved and the ARD1s published, and only
+    /// then does the entry go, the pass become Aborted, both keys close, and
+    /// the quarantine and retry indexes and the inventory generation advance,
+    /// once.
     ///
     /// # Errors
     /// Returns `EvidenceUnavailable` when either compared value moved or
     /// the pass metadata key is missing, `InvalidBinding` when the pass holds
     /// no pending entry for the rows, `Conflict` for an ARD1 already
-    /// catalogued and `CapacityExhausted` when the key cannot seal.
+    /// catalogued, `CapacityExhausted` when the key cannot seal and
+    /// `StorageUnavailable` when the key registry cannot be saved.
     fn commit_failure_abort(
         &mut self,
         seal: &'static AuthorityTrustRootSealV1,
@@ -786,8 +847,9 @@ impl MemoryCommunityDomainV1 {
             &staged.scope,
             &staged.plaintexts,
         )?;
-        self.store.commit_community_artifact_batch(&staged.batch)?;
+        self.publish_abort_batch(&staged.batch, &staged.trap_inputs)?;
         self.apply_abort(seal, &token).map(|()| {
+            self.publish_trap_inputs(staged.key, std::mem::take(&mut staged.trap_inputs));
             self.close_pass_metadata_key(staged.committed.metadata_key);
             self.close_pass_metadata_key(staged.cohort_key);
             self.close_reserve_cohort_keys(staged.key);
@@ -802,6 +864,22 @@ impl MemoryCommunityDomainV1 {
             );
             self.pass_aborts.insert(staged.key, staged.committed);
             receipt
+        })
+    }
+
+    /// Publish the ARD1s of `batch`, saving the trap keys' registrations
+    /// between its checks and its insertion, so that a refused batch
+    /// registers no key.
+    fn publish_abort_batch(
+        &mut self,
+        batch: &CommunityArtifactBatchV1,
+        trap_inputs: &StagedTrapInputsV1,
+    ) -> Result<(), Error> {
+        self.store.community_batch_rows(batch).and_then(|rows| {
+            self.register_trap_keys(trap_inputs).map(|()| {
+                self.store
+                    .publish_community_rows(batch.coordinates().0, rows);
+            })
         })
     }
 

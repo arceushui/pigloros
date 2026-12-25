@@ -15,7 +15,7 @@ ADAPTER = "apps/pos-plugin-conformance-adapter/README.md"
 
 ADAPTER_SENTENCE = "The EAI1/EAO1 subject adapter is `apps/pos-plugin-conformance-adapter`."
 EVIDENCE = (
-    "Hosted execution runs under the Sandbox Provider in the dual-architecture QEMU TCG dev/test"
+    "Hosted execution runs under the Sandbox Provider in the dual-architecture QEMU dev/test"
     " lane; in-process test runs remain Local-relaxation engineering evidence."
 )
 WORKER = "The pos-plugin-worker binary must be built into the directory of this binary."

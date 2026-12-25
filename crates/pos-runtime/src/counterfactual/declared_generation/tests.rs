@@ -8,7 +8,7 @@ use pos_core::output_policy::OutputAuthorityV1;
 use pos_core::{
     CanonicalBytes, CoreError, EntityId, EventDraft, FactualCutV1, FactualDependencyErrorV1,
     FactualFoldCursorV1, FactualFoldWindowV1, FactualHeadV1, FactualOwnerIdV1, Hash, Kind,
-    RecordedSetCountsV1, Seq, TimelineId,
+    RecordedSetCountsV1, SchemaVersion, Seq, TimelineId, MAX_PIPELINE_DRAFT_BATCH_BYTES,
 };
 use ulid::Ulid;
 
@@ -17,7 +17,9 @@ use crate::counterfactual::coordinator::{
     CounterfactualDeclaredStepV1, CounterfactualStagedTickV1, CounterfactualTickFailureV1,
     CounterfactualTickInputsV1,
 };
-use crate::counterfactual::declared_observation::DeclaredObservationV1;
+use crate::counterfactual::declared_observation::{
+    DeclaredDriverObservationV1, DeclaredObservationV1,
+};
 use crate::driver::{DeclaredOutputV1, DirectInputRefV1, StepOutput};
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -327,5 +329,106 @@ fn a_single_tick_plan_declares_the_roots_and_one_step() -> TestResult {
         coordinates(&declared),
         vec![(11, 0, 0), (11, 1, 0), (11, 1, 1)]
     );
+    Ok(())
+}
+
+/// A [`Chain`] whose Driver subscribes to its own Event type, with what each
+/// Tick was lent.
+struct Watching {
+    chain: Chain,
+    payload: usize,
+    seen: Vec<(Seq, Vec<Event>)>,
+}
+
+impl CounterfactualDeclaringTickStagerV1 for Watching {
+    fn stage_tick_with_dependencies(
+        &mut self,
+        inputs: &CounterfactualTickInputsV1<'_>,
+    ) -> Result<CounterfactualStagedTickV1, CounterfactualTickFailureV1> {
+        self.seen.push((
+            inputs.observed_through(),
+            inputs.provisional_events().to_vec(),
+        ));
+        let mut staged = self.chain.stage_tick_with_dependencies(inputs)?;
+        let draft = &mut staged.steps[0].output.outputs[0].draft;
+        draft.payload = CanonicalBytes::from_vec(vec![1; self.payload]);
+        draft.wall_time = (inputs.tick() == FIRST + 1).then(|| WallTime::from_micros(7));
+        Ok(staged)
+    }
+
+    fn declared_observation(&self) -> DeclaredObservationV1 {
+        DeclaredObservationV1 {
+            intervention_targets: Vec::new(),
+            driver_observations: vec![DeclaredDriverObservationV1 {
+                verified_prefix_required: false,
+                event_subscriptions: vec![Kind::new("tick.event")],
+            }],
+        }
+    }
+}
+
+fn watching(payload: usize) -> Result<Watching, Box<dyn Error>> {
+    Ok(Watching {
+        chain: chain(0, false)?,
+        payload,
+        seen: Vec::new(),
+    })
+}
+
+fn declare_watched(
+    stager: &mut Watching,
+) -> Result<CounterfactualDeclaredGenerationV1, CounterfactualAdmissionErrorV1> {
+    declare_generation(
+        stager,
+        &Prefix,
+        &plan(FIRST + 2, FIRST),
+        generation(),
+        (FIRST, HEAD),
+    )
+}
+
+/// The Event the dry run synthesizes for the one-byte draft at `seq`.
+fn synthesized(seq: u64, wall_time: u64) -> Event {
+    Event {
+        id: EventId::from_ulid(Ulid::from(u128::from(seq))),
+        entity: EntityId::from_ulid(Ulid::from(9_u128)),
+        event_type: Kind::new("tick.event"),
+        payload: CanonicalBytes::from_vec(vec![1]),
+        wall_time: WallTime::from_micros(wall_time),
+        seq: Seq::from_u64(seq),
+        causation_id: None,
+        correlation_id: None,
+        schema_version: SchemaVersion::V1,
+        signature: None,
+        signature_identity: None,
+        origin: None,
+        payload_hash: Hash::from_bytes(*blake3::hash(&[1]).as_bytes()),
+    }
+}
+
+#[test]
+fn later_ticks_are_lent_the_synthesized_window_at_the_predicted_head() -> TestResult {
+    let mut stager = watching(1)?;
+    declare_watched(&mut stager)?;
+    // The second Tick's checkpoint takes `HEAD + 3`, so its head is there.
+    let first = synthesized(HEAD + 1, 0);
+    let second = synthesized(HEAD + 2, 7);
+    let want = vec![
+        (Seq::from_u64(HEAD), Vec::new()),
+        (Seq::from_u64(HEAD + 1), vec![first.clone()]),
+        (Seq::from_u64(HEAD + 3), vec![first, second]),
+    ];
+    assert_eq!(stager.seen, want);
+    Ok(())
+}
+
+#[test]
+fn a_window_over_the_byte_bound_fails_the_declaration() -> TestResult {
+    let mut stager = watching(MAX_PIPELINE_DRAFT_BATCH_BYTES / 2)?;
+    let full = CounterfactualAdmissionErrorV1::DriverDeclarationRejected(
+        FactualDependencyErrorV1::SetExhausted,
+    );
+    assert_eq!(declare_watched(&mut stager).err(), Some(full));
+    assert_eq!(stager.seen.len(), 2);
     Ok(())
 }

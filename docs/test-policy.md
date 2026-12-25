@@ -16,7 +16,7 @@ Shared reference for humans and agents.
 | Layer | Tool | Notes |
 |---|---|---|
 | Attrs / doctests | Trunk `rust-test-policy` | `coverage(off)` test-only; bans ` ```ignore ` |
-| Git hooks | Versioned `.githooks/pre-commit` runs `cargo fmt --check`, the full Trunk check of the staged changes (every enabled linter and formatter, including `rust-test-policy`; check-only), a staged `Cargo.lock` check for manifest changes, and targeted Clippy; versioned `.githooks/pre-push` runs the full Trunk check over the pushed commits | Run once per clone: `git config core.hooksPath .githooks` |
+| Git hooks | Versioned `.githooks/pre-commit` runs `cargo fmt --check`, the full Trunk check of the staged changes (every enabled linter and formatter, including `rust-test-policy`; check-only), a staged lockfile check for manifest changes (`cargo update --workspace` on the staged tree must leave `Cargo.lock` and `fuzz/Cargo.lock` unchanged; a newer release alone does not fail it), and targeted Clippy; versioned `.githooks/pre-push` runs the full Trunk check over the pushed commits | Run once per clone: `git config core.hooksPath .githooks` |
 | Runtime | CI: `cargo nextest run --run-ignored all` in three `--partition slice:k/3` shards plus `cargo test --doc -- --include-ignored`; locally `cargo test -- --include-ignored` | Ignored tests still execute |
 | Summary check | `scripts/assert-no-ignored-in-test-summary.sh` | Matches libtest `test result:` and nextest `Summary` lines only (no log prose FP); outside `--partitioned=N` mode fails on any ignored or skipped test or a missing summary; `--partitioned=N` instead proves the N shards ran every test exactly once (partitioning itself causes skips) |
 | Coverage | `cargo llvm-cov nextest` with `--run-ignored all` + `covgate` | At least 99% lines + 99% regions for the whole workspace and new/changed Rust code |
@@ -134,25 +134,37 @@ numerical equality; every larger score increase fails, including increases on
 moved functions. Every new function must score at most 30. Standard Cargo
 integration-test, benchmark, and example targets are excluded with crate-relative
 `tests/**`, `benches/**`, and `examples/**` patterns; their execution still
-contributes coverage to production code. Internal test modules require an
-explicit crate-relative path in the CI allowlist. No broad `src/**` pattern is
-allowed, so production Rust remains in scope regardless of module placement.
-Repository
-`.cargo-crap.toml` files are prohibited so a change cannot suppress or truncate
-the report.
+contributes coverage to production code.
 
-The internal-test allowlist includes the `#[cfg(test)]` imported Fork Replay,
-cumulative-budget, public-consumer lifecycle (including native begin refusal),
-native Local replay, and protected-interval acquisition/cleanup companions.
-It also includes the sandbox execution-ownership (including owner-abandonment)
-and provider-barrier internal tests, whose fixture control flow is separate from
-the production score.
-Keep these fixtures in their private module trees; moving a private
-unit module beneath `tests/**` does not turn it into a Cargo integration target.
-Each companion has an exact literal path in both baseline and analysis commands,
-mirrored by `scripts/check_cargo_crap_ci_policy.py` and its independent adversarial
-tests. Family wildcards, production neighbours, and score-tolerance changes
-remain rejected; all fixture cases still execute in the workspace test run.
+Sources compiled only under `cfg(test)` are not scored either: coverage leaves
+them out, so the pessimistic policy would read them as untested code.
+`scripts/cargo_crap_test_sources.py` derives them in the job by following the
+`mod` items of every target that `cargo metadata` reports. A source is left out
+only when every way to it passes through `#[cfg(test)]` (or a condition that
+requires `test`, such as `all(test, ...)`); `any(test, feature = "...")` does
+not, a file that production also reaches stays scored, and a file name alone
+means nothing. A source no target reaches stays scored and is reported.
+
+Macros are read conservatively: a `#[cfg(test)]` written inside macro tokens
+proves nothing, so a file that a `mod` item, an `include!` or a bare name in a
+macro's arguments may pull in stays scored. The step fails, with the file and
+the change to make, only for what could hide a production use: `mod $name;` in
+a macro outside test code, an `include!` there whose argument is neither a
+string literal nor under `OUT_DIR`, a non-literal `#[path]`, a conditional
+`#[path]` on an inline module, a `#[$...]` attribute on a `mod` in a macro, a
+path written with escapes, and source the script cannot read. A bare name counts
+only when a macro's arguments are nothing but names, commas and semicolons, and
+each file kept that way alone is reported. A module declared by a dependency's
+macro or a procedural macro is not seen, nor is one whose `mod` item a macro
+assembles from tokens passed to it (`$keyword $name`, or `paste`).
+
+Each derived source is passed as a repository-relative `--allow` path, so a
+namesake in another package stays scored, and the same list is removed from the
+trusted baseline. An exception the rule cannot prove goes in that script's
+`REVIEWED_SOURCES` with its reason; its tests and
+`scripts/check_cargo_crap_ci_policy.py` refuse any other exclusion. All test
+cases still execute in the workspace test run. Repository `.cargo-crap.toml`
+files are prohibited so a change cannot suppress or truncate the report.
 
 Each successful `main` cargo-crap job publishes a 90-day baseline artifact named
 for its exact commit. The job starts as soon as hosted coverage (and the native

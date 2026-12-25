@@ -25,7 +25,7 @@
 //! 7. Each sub-case runs on a fresh world and the case result is decided by
 //!    [`map::case_result()`].
 //!
-//! Hosted execution runs under the Sandbox Provider in the dual-architecture QEMU TCG dev/test
+//! Hosted execution runs under the Sandbox Provider in the dual-architecture QEMU dev/test
 //! lane; in-process test runs remain Local-relaxation engineering evidence.
 
 use std::io::{Read, Write};

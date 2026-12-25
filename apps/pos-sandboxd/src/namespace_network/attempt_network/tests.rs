@@ -550,8 +550,13 @@ fn a_probe_network_inside_the_attempt_range_is_refused_before_anything_changes()
     Ok(())
 }
 
-#[tokio::test]
-async fn restart_reconciliation_probes_the_port_attempts_use() -> TestResult {
+#[test]
+fn restart_reconciliation_probes_the_port_attempts_use() -> TestResult {
+    // One blocking thread, so that the thread that probed can be asked what
+    // it timed.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()?;
     let directory = tempfile::tempdir()?;
     let (network, journal) = network(directory.path(), pinning(directory.path()), 24)?;
     // A /30 inside the attempt range is refused before the host is read, so
@@ -561,12 +566,14 @@ async fn restart_reconciliation_probes_the_port_attempts_use() -> TestResult {
         Arc::new(network),
         EgressProbe::new(Ipv4Addr::new(10, 213, 0, 4), 7000)?,
     );
-    let probed = crate::EgressPropertyProbe::probe_egress(&probe).await;
+    let probed = runtime.block_on(crate::EgressPropertyProbe::probe_egress(&probe));
     assert!(
         matches!(probed, Err(EgressProbeError::Network)),
         "{probed:?}"
     );
     assert!(entries(&journal).installed.is_empty());
+    let timed = runtime.block_on(runtime.spawn_blocking(crate::timing::take_steps))?;
+    assert_eq!(timed, [("egress probe", false)]);
     Ok(())
 }
 
@@ -826,7 +833,14 @@ fn the_probe_reaches_its_target_after_one_timeout_and_not_after_two() -> TestRes
         listener: SocketAddr::V4(target),
         calls: 0,
     };
+    crate::timing::take_steps();
     let (_, peer) = probe::reach(&mut once, target, &listener)?;
+    // Each attempt is timed on its own, not the pair of them.
+    let connect = "egress probe connect";
+    assert_eq!(
+        crate::timing::take_steps(),
+        [(connect, false), (connect, true)]
+    );
     assert_eq!(peer.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
     assert_eq!(once.calls, 2);
     let mut twice = TimesOutFirst {
@@ -839,6 +853,7 @@ fn the_probe_reaches_its_target_after_one_timeout_and_not_after_two() -> TestRes
         Err(EgressProbeError::Blocked(error)) if error.kind() == io::ErrorKind::TimedOut
     ));
     assert_eq!(twice.calls, 2);
+    assert_eq!(crate::timing::take_steps(), [(connect, false); 2]);
     Ok(())
 }
 
