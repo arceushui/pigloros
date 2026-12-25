@@ -1009,11 +1009,13 @@ fn a_delivered_intervention_exists_only_with_bytes_its_digest_binds() -> TestRes
         DeliveredInterventionV1::checked(&assigned, vec![0x20].into()),
         Err(InterventionValueRejectionV1::DigestMismatch)
     );
-    let largest = vec![0x5a; MAX_INTERVENTION_VALUE_BYTES_V1];
+    // The bound is 64 KiB, so the boundary sizes are written out.
+    assert_eq!(MAX_INTERVENTION_VALUE_BYTES_V1, 65_536);
+    let largest = vec![0x5a; 65_536];
     assigned.value_digest = intervention_value_digest_of_bytes_v1(&largest);
     let checked = DeliveredInterventionV1::checked(&assigned, largest.clone().into())?;
     assert_eq!(checked.value(), largest);
-    let oversize = vec![0x5a; MAX_INTERVENTION_VALUE_BYTES_V1 + 1];
+    let oversize = vec![0x5a; 65_537];
     assigned.value_digest = intervention_value_digest_of_bytes_v1(&oversize);
     assert_eq!(
         DeliveredInterventionV1::checked(&assigned, oversize.into()),
