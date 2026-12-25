@@ -16,20 +16,17 @@ from pathlib import Path
 
 import yaml
 
-# Docker Hub is absent: its limit on anonymous pulls fails whole CI runs.
-ALLOWED_SOURCES = (
-    "public.ecr.aws/docker/library/",
-    "mirror.gcr.io/library/",
-    "mirror.gcr.io/moby/buildkit",
-)
+# Only this project's own copies: any other registry's limit on anonymous
+# pulls is shared with strangers and fails whole CI runs.
+ALLOWED_SOURCES = ("ghcr.io/arceushui/pigloros/base/",)
 PINNED = re.compile(r"[^\s@$]+@sha256:[0-9a-f]{64}")
 # Images built earlier in the same job or by the script's caller.
 LOCAL_IMAGES = re.compile(r"pigloros-gateway:(ci|\$\{\{ inputs\.environment \}\})")
 # The only variables that may name an image, each in the one script that owns
 # it. The isolated runners' own checker pins what they hold.
 REVIEWED_VARIABLES = {
-    "scripts/run-isolated-test.sh": {"$image", "$ISOLATION_IMAGE"},
-    "scripts/run-isolated-with-net-admin-test.sh": {"$image", "$ISOLATION_IMAGE"},
+    "scripts/run-isolated-test.sh": {"$ISOLATION_IMAGE"},
+    "scripts/run-isolated-with-net-admin-test.sh": {"$ISOLATION_IMAGE"},
     "scripts/check-gateway-image-notices.sh": {"${image}"},
 }
 RUNNER_ARGUMENTS = "${docker_arguments[@]}"

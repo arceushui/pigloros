@@ -11,7 +11,7 @@ from check_image_sources import problems
 
 ROOT = Path(__file__).resolve().parent.parent
 DIGEST = "@sha256:" + "a" * 64
-ECR = f"public.ecr.aws/docker/library/ubuntu{DIGEST}"
+OURS = f"ghcr.io/arceushui/pigloros/base/ubuntu{DIGEST}"
 WORKFLOW = ".github/workflows/x.yml"
 JOB = "jobs:\n  a:\n    runs-on: ubuntu-24.04\n"
 STEP = JOB + "    steps:\n"
@@ -43,14 +43,17 @@ REFUSED = {
         "runs:\n  using: docker\n  image: docker://ubuntu:24.04\n",
     ),
     "second Dockerfile": ("tools/Dockerfile.extra", f"FROM ubuntu{DIGEST}\n"),
+    "Amazon ECR Public": ("Dockerfile", f"FROM public.ecr.aws/docker/library/ubuntu{DIGEST}\n"),
+    "mirror.gcr.io": ("Dockerfile", f"FROM mirror.gcr.io/library/ubuntu{DIGEST}\n"),
+    "another GHCR owner": ("Dockerfile", f"FROM ghcr.io/other/pigloros/base/ubuntu{DIGEST}\n"),
     "FROM after a tab": ("Dockerfile", "from\tbusybox\n"),
-    "unpinned listed source": ("Dockerfile", "FROM public.ecr.aws/docker/library/ubuntu:24.04\n"),
+    "unpinned listed source": ("Dockerfile", "FROM ghcr.io/arceushui/pigloros/base/ubuntu:24.04\n"),
     "FROM a build argument": ("Dockerfile", "ARG BASE\nFROM ${BASE}\n"),
-    "syntax frontend": ("Dockerfile", f"# syntax=docker/dockerfile:1\nFROM {ECR}\n"),
-    "COPY --from": ("Dockerfile", f"FROM {ECR}\nCOPY --from=nginx:1 /a /b\n"),
+    "syntax frontend": ("Dockerfile", f"# syntax=docker/dockerfile:1\nFROM {OURS}\n"),
+    "COPY --from": ("Dockerfile", f"FROM {OURS}\nCOPY --from=nginx:1 /a /b\n"),
     "RUN --mount from": (
         "Dockerfile",
-        f"FROM {ECR}\nRUN --mount=type=bind,from=busybox,target=/x true\n",
+        f"FROM {OURS}\nRUN --mount=type=bind,from=busybox,target=/x true\n",
     ),
     "compose image": ("docker-compose.yml", "services:\n  db:\n    image: postgres:18\n"),
     "compose inline Dockerfile": (
@@ -61,7 +64,7 @@ REFUSED = {
     "script continued run": ("scripts/a.sh", "docker run --rm \\\n  ubuntu true\n"),
     "script container pull": ("scripts/a.sh", "docker image pull ubuntu\n"),
     "script variable image": ("scripts/a.sh", 'docker pull "$image"\n'),
-    "script unreadable option": ("scripts/a.sh", f"docker run --new-option {ECR} ubuntu\n"),
+    "script unreadable option": ("scripts/a.sh", f"docker run --new-option {OURS} ubuntu\n"),
     "extra pull in a runner": (
         "scripts/run-isolated-test.sh",
         '"${docker[@]}" pull --quiet ubuntu:24.04\n',
@@ -71,13 +74,13 @@ REFUSED = {
 ACCEPTED = {
     "listed digest everywhere": (
         WORKFLOW,
-        JOB + f"    container: {ECR}\n    steps:\n      - uses: docker://{ECR}\n"
-        f"      - run: docker pull {ECR}\n",
+        JOB + f"    container: {OURS}\n    steps:\n      - uses: docker://{OURS}\n"
+        f"      - run: docker pull {OURS}\n",
     ),
     "locally built image": (WORKFLOW, STEP + "      - run: docker run --rm pigloros-gateway:ci\n"),
     "stage references": (
         "Dockerfile",
-        f"FROM {ECR} AS builder\nFROM builder AS next\nCOPY --from=builder /a /b\n",
+        f"FROM {OURS} AS builder\nFROM builder AS next\nCOPY --from=builder /a /b\n",
     ),
 }
 

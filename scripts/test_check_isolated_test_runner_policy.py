@@ -304,9 +304,8 @@ def check_runner_prepull(
     temporary: Path, runner_relative: Path, binary_relative: str, name: str
 ) -> None:
     """A runner pulls the pinned image before `docker run`, only when it is
-    absent, from the fallback when the first registry refuses, runs the
-    reference it found or pulled without pulling again, and fails closed when
-    no pull, the inspect or the lock wait is possible."""
+    absent, and fails closed when the pull, the inspect or the lock wait is
+    not possible."""
     root = temporary / f"prepull-{runner_relative.stem}"
     copy_fixture(root)
     fake = root / "fake-bin"
@@ -314,17 +313,10 @@ def check_runner_prepull(
     docker = fake / "docker"
     docker.write_text(
         "#!/bin/sh\n"
-        "registry() { case $1 in public.ecr.aws/*) echo primary ;;"
-        " mirror.gcr.io/*) echo fallback ;; *) echo other ;; esac; }\n"
-        'case "$1 $2" in\n'
-        "  'image inspect')\n"
-        f"    echo \"inspect $3\" >> '{root}/calls'\n"
-        f"    exit \"$(cat \"{root}/inspect-status-$(registry \"$3\")\")\" ;;\n"
-        "  'pull --quiet')\n"
-        f"    echo \"pull $3\" >> '{root}/calls'\n"
-        f"    exit \"$(cat \"{root}/pull-status-$(registry \"$3\")\")\" ;;\n"
-        "esac\n"
-        f"echo \"$*\" >> '{root}/calls'\n",
+        f"echo \"$*\" >> '{root}/calls'\n"
+        f"if [ \"$1 $2\" = 'image inspect' ]; then exit \"$(cat '{root}/inspect-status')\"; fi\n"
+        f"if [ \"$1\" = pull ]; then exit \"$(cat '{root}/pull-status')\"; fi\n"
+        "exit 0\n",
         encoding="utf-8",
     )
     docker.chmod(0o755)
@@ -352,45 +344,26 @@ PREPULL_REASONS = (
     "the image pull lock wait outlived its 1000s bound",
     "the image pull failed in all 3 attempts of 300s",
 )
-DIGEST = "sha256:224a1869083a311ef3f13648a154ba79832fbef6364d31493642ca03082da254"
-PRIMARY_IMAGE = f"public.ecr.aws/docker/library/ubuntu@{DIGEST}"
-FALLBACK_IMAGE = f"mirror.gcr.io/library/ubuntu@{DIGEST}"
-INSPECT_BOTH = [f"inspect {PRIMARY_IMAGE}", f"inspect {FALLBACK_IMAGE}"]
-# Description, (primary, fallback) inspect statuses, (primary, fallback) pull
-# statuses, flock status, runner exit status, Docker calls, and the diagnostics
-# reason on stderr (None for no diagnostics).
+# Description, inspect status, pull status, flock status, runner exit status,
+# Docker calls, and the diagnostics reason on stderr (None for no diagnostics).
 PREPULL_CASES = (
-    ("the image is present", ("0", "1"), ("1", "1"), "0", 0,
-     [f"inspect {PRIMARY_IMAGE}", f"run {PRIMARY_IMAGE}"], None),
-    ("only the fallback's image is present", ("1", "0"), ("1", "1"), "0", 0,
-     [*INSPECT_BOTH, f"run {FALLBACK_IMAGE}"], None),
-    ("the image is absent", ("1", "1"), ("0", "0"), "0", 0,
-     [*INSPECT_BOTH, f"pull {PRIMARY_IMAGE}", f"run {PRIMARY_IMAGE}"], None),
-    ("the first registry refuses", ("1", "1"), ("1", "0"), "0", 0,
-     [*INSPECT_BOTH, f"pull {PRIMARY_IMAGE}", f"pull {FALLBACK_IMAGE}", f"run {FALLBACK_IMAGE}"],
-     None),
-    ("both registries refuse", ("1", "1"), ("1", "1"), "0", 1,
-     [*INSPECT_BOTH, f"pull {PRIMARY_IMAGE}", f"pull {FALLBACK_IMAGE}", f"pull {PRIMARY_IMAGE}"],
-     PREPULL_REASONS[2]),
-    ("the inspect hits its bound", ("124", "0"), ("0", "0"), "0", 1,
-     [f"inspect {PRIMARY_IMAGE}"], PREPULL_REASONS[0]),
-    ("the fallback's inspect is killed", ("1", "137"), ("0", "0"), "0", 1,
-     INSPECT_BOTH, PREPULL_REASONS[0]),
-    ("the lock wait hits its bound", ("0", "0"), ("0", "0"), "1", 1, [], PREPULL_REASONS[1]),
+    ("the image is present", "0", "1", "0", 0, ["image inspect", "run"], None),
+    ("the image is absent", "1", "0", "0", 0, ["image inspect", "pull", "run"], None),
+    ("the pull never succeeds", "1", "1", "0", 1, ["image inspect", "pull"] * 3, PREPULL_REASONS[2]),
+    ("the inspect hits its bound", "124", "0", "0", 1, ["image inspect"], PREPULL_REASONS[0]),
+    ("the inspect is killed", "137", "0", "0", 1, ["image inspect"], PREPULL_REASONS[0]),
+    ("the lock wait hits its bound", "0", "0", "1", 1, [], PREPULL_REASONS[1]),
 )
 
 
 def prepull_docker_calls(root: Path) -> list[str]:
-    """The `image inspect`, `pull` and `run` calls the fake Docker in `root`
-    saw, each with its image; a `run` that may pull is shown as it was."""
-    calls = []
-    for call in (root / "calls").read_text(encoding="utf-8").splitlines():
-        words = call.split(" ")
-        if call.startswith("run --pull never "):
-            calls.append("run " + next(word for word in words if "@sha256:" in word))
-        elif words[0] == "run" or (words[0] in ("inspect", "pull") and "@sha256:" in call):
-            calls.append(call)
-    return calls
+    """The `image inspect`, `pull` and `run` calls the fake Docker in `root` saw."""
+    calls = (root / "calls").read_text(encoding="utf-8").splitlines()
+    return [
+        "image inspect" if call.startswith("image inspect") else call.split(" ")[0]
+        for call in calls
+        if call.startswith(("image inspect", "pull", "run"))
+    ]
 
 
 def check_prepull_case(
@@ -400,13 +373,7 @@ def check_prepull_case(
     diagnostics reason, if any, it printed."""
     description, inspect, pull, flock, expected_status, expected_calls, reason = case
     (root / "calls").write_text("", encoding="utf-8")
-    for file, value in (
-        ("inspect-status-primary", inspect[0]),
-        ("inspect-status-fallback", inspect[1]),
-        ("pull-status-primary", pull[0]),
-        ("pull-status-fallback", pull[1]),
-        ("flock-status", flock),
-    ):
+    for file, value in (("inspect-status", inspect), ("pull-status", pull), ("flock-status", flock)):
         (root / file).write_text(str(value), encoding="utf-8")
     result = subprocess.run(
         [str(runner), str(binary), name],
@@ -425,12 +392,6 @@ def check_prepull_case(
             f"{runner.name} pre-pull misbehaved when {description}: exit {result.returncode},"
             f" Docker calls {prepull_docker_calls(root)}, reasons {reasons}: {result.stderr}"
         )
-    refused = f"isolated runner: the pull of {PRIMARY_IMAGE} was refused"
-    served = f"isolated runner: pulled {FALLBACK_IMAGE}"
-    if description == "the first registry refuses" and not (
-        refused in result.stderr and served in result.stderr
-    ):
-        raise SystemExit(f"{runner.name} did not name both registries: {result.stderr}")
 
 
 def check_runner_prepulls(temporary: Path) -> None:
@@ -644,27 +605,20 @@ def prepull_unsafe_edits() -> list[tuple[Path, str, str]]:
 
 
 def image_unsafe_edits() -> list[tuple[Path, str, str]]:
-    """Edits to each runner that unpin the image, change its digest, source it
-    from Docker Hub, drop the fallback or let `docker run` pull."""
-    primary = '  "public.ecr.aws/docker/library/ubuntu@$ISOLATION_DIGEST"\n'
-    fallback = '  "mirror.gcr.io/library/ubuntu@$ISOLATION_DIGEST"\n'
+    """Edits to each runner that unpin the image, change its digest, take it
+    from another registry, reassign it or let `docker run` pull."""
+    image = "ghcr.io/arceushui/pigloros/base/ubuntu@sha256:224a"
     return [
         (runner, old, new)
         for runner in (PRIMARY_RUNNER, NET_ADMIN_RUNNER)
         for old, new in (
-            (primary, '  "public.ecr.aws/docker/library/ubuntu:24.04"\n'),
-            (fallback, '  "mirror.gcr.io/library/ubuntu:24.04"\n'),
-            ("readonly ISOLATION_DIGEST=sha256:224a", "readonly ISOLATION_DIGEST=sha256:324a"),
-            (primary, '  "ubuntu@$ISOLATION_DIGEST"\n'),
-            (primary, '  "docker.io/library/ubuntu@$ISOLATION_DIGEST"\n'),
-            (fallback, '  "docker.io/library/ubuntu@$ISOLATION_DIGEST"\n'),
-            (fallback, ""),
-            (fallback, primary),
-            ("      ISOLATION_IMAGE=$image\n", "      ISOLATION_IMAGE=ubuntu:24.04\n"),
+            (image, "ghcr.io/arceushui/pigloros/base/ubuntu:latest@x"),
+            (image, "ghcr.io/arceushui/pigloros/base/ubuntu@sha256:324a"),
+            (image, "ubuntu@sha256:224a"),
+            (image, "docker.io/library/ubuntu@sha256:224a"),
+            (image, "public.ecr.aws/docker/library/ubuntu@sha256:224a"),
             ("set +e\n", "set +e\nISOLATION_IMAGE=ubuntu:24.04\n"),
             ("set +e\n", "set +e\nprintf -v ISOLATION_IMAGE ubuntu\n"),
-            ("image=${ISOLATION_IMAGES[attempt % ${#ISOLATION_IMAGES[@]}]}", "image=${ISOLATION_IMAGES[0]}"),
-            ("readonly PULL_ATTEMPTS=3", "readonly PULL_ATTEMPTS=1"),
             ("docker run --pull never ", "docker run "),
         )
     ]
@@ -677,8 +631,8 @@ def check_repinned_runners(temporary: Path) -> None:
         temporary,
         "comment",
         NET_ADMIN_RUNNER,
-        "readonly ISOLATION_DIGEST=",
-        "# reviewed\nreadonly ISOLATION_DIGEST=",
+        "readonly ISOLATION_IMAGE=",
+        "# reviewed\nreadonly ISOLATION_IMAGE=",
     )
     if harmless.returncode != 0:
         raise SystemExit(f"checker refused a re-pinned harmless edit: {harmless.stderr}")

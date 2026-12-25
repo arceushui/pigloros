@@ -35,9 +35,9 @@ IMAGE_DIR = "/usr/share/doc/piglor-gateway/third-party/"
 CHECK_SCRIPT = "scripts/check-gateway-image-notices.sh"
 # No image comes from Docker Hub, whose limit on anonymous pulls fails whole runs.
 SETUP_BUILDX = "docker/setup-buildx-action@"
-BUILDKIT = re.compile(r"image=mirror\.gcr\.io/moby/buildkit:v[0-9.]+@sha256:[0-9a-f]{64}")
+BUILDKIT = re.compile(r"image=ghcr\.io/arceushui/pigloros/base/buildkit:v[0-9.]+@sha256:[0-9a-f]{64}")
 BASE_IMAGE = re.compile(
-    r"FROM public\.ecr\.aws/docker/library/[a-z]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64} AS [a-z]+"
+    r"FROM ghcr\.io/arceushui/pigloros/base/[a-z]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64} AS [a-z]+"
 )
 
 
@@ -163,7 +163,7 @@ def check_ci(workflow: dict) -> None:
 def check_dockerfile(text: str) -> None:
     bases = [line for line in text.splitlines() if re.match(r"\s*FROM\s", line, re.IGNORECASE)]
     if len(bases) != 2 or not all(BASE_IMAGE.fullmatch(base) for base in bases):
-        raise AssertionError("both base images must come from Amazon ECR Public by digest")
+        raise AssertionError("both base images must be this project's copies by digest")
     builder = text.split("AS runtime", 1)[0]
     config = "COPY .cargo/config.toml .cargo/config.toml"
     if config not in builder.splitlines() or builder.index(config) > builder.index("cargo build"):
@@ -278,7 +278,7 @@ class DeployNoticePolicy(unittest.TestCase):
         moved = text.replace(config, "").replace("AS runtime", "AS runtime\n" + config.rstrip(), 1)
         with self.assertRaisesRegex(AssertionError, "Cargo build config before building"):
             check_dockerfile(moved)
-        runtime = "\nFROM public.ecr.aws/docker/library/debian"
+        runtime = "\nFROM ghcr.io/arceushui/pigloros/base/debian"
         self.assertIn(runtime, text)
         late = text.replace(config, "").replace(runtime, "\n" + config + runtime, 1)
         with self.assertRaisesRegex(AssertionError, "Cargo build config before building"):
@@ -286,16 +286,16 @@ class DeployNoticePolicy(unittest.TestCase):
 
     def test_base_images_from_docker_hub_or_without_a_digest_are_rejected(self) -> None:
         text = DOCKERFILE.read_text(encoding="utf-8")
-        ecr = "public.ecr.aws/docker/library/"
+        ours = "ghcr.io/arceushui/pigloros/base/"
         for broken in (
-            text.replace(ecr + "rust", "rust"),
-            text.replace(ecr + "debian", "docker.io/library/debian"),
+            text.replace(ours + "rust", "rust"),
+            text.replace(ours + "debian", "docker.io/library/debian"),
             text.replace("@sha256:", "-"),
             text.replace("\nFROM ", "\nFROM busybox:latest AS extra\nFROM ", 1),
             text.replace("\nFROM ", "\nfrom\tbusybox:latest AS extra\nFROM ", 1),
         ):
             self.assertNotEqual(broken, text)
-            with self.assertRaisesRegex(AssertionError, "Amazon ECR Public by digest"):
+            with self.assertRaisesRegex(AssertionError, "copies by digest"):
                 check_dockerfile(broken)
 
     def test_the_builder_image_from_docker_hub_is_rejected(self) -> None:
@@ -304,7 +304,7 @@ class DeployNoticePolicy(unittest.TestCase):
             ("docker-build", CI, check_ci, "docker-build"),
         ):
             for options in (None, "image=moby/buildkit:buildx-stable-1",
-                            "image=mirror.gcr.io/moby/buildkit:v0.35.2"):
+                            "image=ghcr.io/arceushui/pigloros/base/buildkit:v0.35.2"):
                 workflow = load(path)
                 for step in workflow["jobs"][job]["steps"]:
                     if step.get("uses", "").startswith(SETUP_BUILDX):
