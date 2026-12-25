@@ -655,7 +655,7 @@ def image_unsafe_edits() -> list[tuple[Path, str, str]]:
             (fallback, ""),
             (fallback, primary),
             ("      ISOLATION_IMAGE=$image\n", "      ISOLATION_IMAGE=ubuntu:24.04\n"),
-            ("\nstarted=$(date +%s)\n", "\nISOLATION_IMAGE=ubuntu:24.04\nstarted=$(date +%s)\n"),
+            ("set +e\n", "set +e\nISOLATION_IMAGE=ubuntu:24.04\n"),
             ("image=${ISOLATION_IMAGES[attempt % ${#ISOLATION_IMAGES[@]}]}", "image=${ISOLATION_IMAGES[0]}"),
             ("readonly PULL_ATTEMPTS=3", "readonly PULL_ATTEMPTS=1"),
             ("docker run --pull never ", "docker run "),
