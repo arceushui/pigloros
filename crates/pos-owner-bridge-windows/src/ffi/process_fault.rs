@@ -458,11 +458,10 @@ pub(super) fn loaded_renderer_presence(
     environment: &ICoreWebView2Environment,
     expected: ProcessIdentity,
     token: &super::pump::StaToken,
+    deadline: std::time::Instant,
 ) -> Result<crate::RendererPresence, ()> {
-    // The caller holds no fault deadline yet; this only stops a lost callback
-    // from blocking.
-    let started = std::time::Instant::now();
-    let valid = || started.elapsed() < std::time::Duration::from_secs(1);
+    // Neither query waits past the caller's deadline.
+    let valid = || std::time::Instant::now() < deadline;
     renderer_presence_from_observations(
         expected,
         || query_hosting_processes(environment, token, &valid),

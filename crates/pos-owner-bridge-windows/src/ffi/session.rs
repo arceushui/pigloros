@@ -278,7 +278,10 @@ impl NativeOperations for Session {
     }
 
     #[cfg(test)]
-    fn loaded_renderer_presence(&self) -> Result<crate::RendererPresence, ()> {
+    fn loaded_renderer_presence(
+        &self,
+        deadline: std::time::Instant,
+    ) -> Result<crate::RendererPresence, ()> {
         if !self.preload_fault_owners_retained() {
             return Err(());
         }
@@ -288,6 +291,7 @@ impl NativeOperations for Session {
             &self.environment_ref().map_err(|_| ())?.raw,
             browser,
             &self.token,
+            deadline,
         )
     }
 

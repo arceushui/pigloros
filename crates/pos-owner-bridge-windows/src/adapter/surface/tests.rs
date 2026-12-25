@@ -278,8 +278,9 @@ fn quarantined_state_uses_the_loaded_presence_and_checks_after_reading_it() -> T
         fixture.factory.renderer_presence.set(Some(early));
         fixture.factory.loaded_presence.set(Some(loaded));
         fixture.factory.failure.set(during);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
         assert_eq!(
-            fixture.surface.quarantined_fault_state().is_ok(),
+            fixture.surface.quarantined_fault_state(deadline).is_ok(),
             accepted,
             "{early:?} {loaded:?} {during:?}"
         );
@@ -302,7 +303,10 @@ fn quarantined_fault_refuses_missing_state_and_unheld_keeper() -> TestResult {
     assert!(fixture.surface.generation.is_none());
     assert!(fixture.store.records_now().is_empty());
     assert!(fixture.surface.native.early_renderer_presence().is_err());
-    assert!(fixture.surface.quarantined_fault_state().is_err());
+    assert!(fixture
+        .surface
+        .quarantined_fault_state(std::time::Instant::now() + Duration::from_secs(10))
+        .is_err());
     let before = fixture.factory.calls.borrow().clone();
     let seal = crate::FaultSeal {
         trace: Rc::new(std::cell::RefCell::new(Vec::new())),

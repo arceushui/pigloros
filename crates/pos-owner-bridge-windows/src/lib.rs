@@ -771,7 +771,10 @@ pub(crate) trait NativeOperations {
     }
 
     #[cfg(test)]
-    fn loaded_renderer_presence(&self) -> Result<RendererPresence, ()> {
+    fn loaded_renderer_presence(
+        &self,
+        _deadline: std::time::Instant,
+    ) -> Result<RendererPresence, ()> {
         Err(())
     }
 

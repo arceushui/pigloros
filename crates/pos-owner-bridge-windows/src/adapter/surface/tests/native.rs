@@ -268,8 +268,11 @@ impl NativeOperations for Session {
         self.factory.renderer_presence.get().ok_or(())
     }
 
-    fn loaded_renderer_presence(&self) -> Result<crate::RendererPresence, ()> {
-        self.check("loaded_renderer_presence").map_err(|_| ())?;
+    fn loaded_renderer_presence(
+        &self,
+        _deadline: std::time::Instant,
+    ) -> Result<crate::RendererPresence, ()> {
+        self.effect("loaded_renderer_presence").map_err(|_| ())?;
         // Callbacks that the real query could dispatch while it waits.
         match self.factory.failure.get() {
             Some("loaded_presence_event") => {

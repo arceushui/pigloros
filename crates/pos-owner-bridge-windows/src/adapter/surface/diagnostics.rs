@@ -12,12 +12,9 @@ use super::{CloseState, Ownership, Surface};
 use std::rc::Rc;
 
 impl Surface {
+    /// Every quarantined requirement that is read without dispatching messages.
     #[cfg(test)]
-    pub(in crate::adapter) fn quarantined_fault_state(
-        &mut self,
-    ) -> Result<crate::ProcessExitState, ()> {
-        // Reading the presence dispatches messages, so every check follows it.
-        let renderer = self.native.loaded_renderer_presence();
+    fn quarantine_snapshot(&mut self) -> Result<crate::ProcessExitState, ()> {
         if self.ownership != Ownership::Controller
             || self.close != CloseState::Idle
             || self.failed_open
@@ -32,7 +29,6 @@ impl Surface {
             || self.native.buffer_close_uncertain()
             || !self.native.preload_fault_owners_retained()
             || !self.native.window().is_ok_and(|window| window.exists)
-            || renderer != Ok(crate::RendererPresence::Unique)
         {
             return Err(());
         }
@@ -58,6 +54,22 @@ impl Surface {
     }
 
     #[cfg(test)]
+    pub(in crate::adapter) fn quarantined_fault_state(
+        &mut self,
+        deadline: std::time::Instant,
+    ) -> Result<crate::ProcessExitState, ()> {
+        if std::time::Instant::now() >= deadline {
+            return Err(());
+        }
+        self.quarantine_snapshot()?;
+        // Reading the presence dispatches messages, so everything is read again.
+        if self.native.loaded_renderer_presence(deadline) != Ok(crate::RendererPresence::Unique) {
+            return Err(());
+        }
+        self.quarantine_snapshot()
+    }
+
+    #[cfg(test)]
     pub(in crate::adapter) fn inject_quarantined_fault(
         &mut self,
         target: crate::ProcessFaultTarget,
@@ -67,11 +79,11 @@ impl Surface {
         if !keeper_held.get() {
             return Err(());
         }
+        let (trace, deadline) = seal.into_parts();
         let browser = self
-            .quarantined_fault_state()
+            .quarantined_fault_state(deadline)
             .and_then(|_| self.identity.ok_or(()))?;
         let events = Rc::clone(&self.events);
-        let (trace, deadline) = seal.into_parts();
         let authority = crate::FaultAuthority {
             browser,
             target,
