@@ -271,6 +271,10 @@ PREFLIGHT_POLICY_STEPS = {
             "run": "python scripts/test_deploy_workflow_policy.py",
         },
         {
+            "name": "Test the image mirror and its workflow policy",
+            "run": "python scripts/test_mirror_pinned_images.py",
+        },
+        {
             "name": "Test ignored-test summary checker",
             "run": "python scripts/test_assert_no_ignored_in_test_summary.py",
         },

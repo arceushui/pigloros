@@ -9,9 +9,9 @@
 //! refuses with `Unsupported`.
 //!
 //! A writer holds an exclusive operating-system lock on the `STORE` marker file and a second one
-//! is refused with `StoreWriterBusy` without waiting. The lock ends with the handle that holds it
-//! or with its process. Readers take no lock. A new store needs none: nothing can open it before
-//! the one atomic rename that publishes it, which never replaces an existing directory.
+//! is refused with `StoreWriterBusy` without waiting. Its holder unlocks it when dropping it, and
+//! it ends with its process. Readers take no lock. A new store needs none: nothing can open it
+//! before the one atomic rename that publishes it, which never replaces an existing directory.
 //!
 //! Writers need a local file system: NFS refuses an exclusive lock on the read-only marker, so
 //! every write there fails with `StoreRead`. Where file locks are mandatory, as on Windows, a
@@ -102,12 +102,26 @@ pub struct ConformanceStoreInitV1<'a> {
     pub valid_through: &'a str,
 }
 
+/// The writer lock of a filesystem publication store.
+#[derive(Debug)]
+pub struct FilesystemWriterLockV1 {
+    marker: fs::File,
+}
+
+/// Unlocks before the file closes. A process forked while the lock is held keeps a copy of the
+/// descriptor until it execs, and closing this one alone would leave the store locked until then.
+impl Drop for FilesystemWriterLockV1 {
+    fn drop(&mut self) {
+        drop(self.marker.unlock());
+    }
+}
+
 /// A publication store in a directory of the local filesystem.
 #[derive(Debug)]
 pub struct FilesystemPublicationStoreV1 {
     root: PathBuf,
     /// The writer lock while this handle holds it, so that its own writes reuse it.
-    writer: Weak<fs::File>,
+    writer: Weak<FilesystemWriterLockV1>,
 }
 
 /// A clone is a separate writer: it does not share a held writer lock.
@@ -258,7 +272,7 @@ impl FilesystemPublicationStoreV1 {
 }
 
 impl ConformancePublicationStorePortV1 for FilesystemPublicationStoreV1 {
-    type WriterLock = Arc<fs::File>;
+    type WriterLock = Arc<FilesystemWriterLockV1>;
 
     fn lock_writer(&mut self) -> Result<Self::WriterLock, ConformancePublicationErrorV1> {
         if let Some(held) = self.writer.upgrade() {
@@ -268,7 +282,7 @@ impl ConformancePublicationStorePortV1 for FilesystemPublicationStoreV1 {
             .open_path(&[MARKER_FILE.to_owned()])?
             .ok_or(ConformancePublicationErrorV1::NotAStore)?;
         marker.try_lock().map_err(lock_error)?;
-        let lock = Arc::new(marker);
+        let lock = Arc::new(FilesystemWriterLockV1 { marker });
         self.writer = Arc::downgrade(&lock);
         Ok(lock)
     }
@@ -662,10 +676,35 @@ fn io_error<E>(_: E) -> ConformancePublicationErrorV1 {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::{
-        lock_error, publish_segment, ConformancePublicationErrorV1, CreateOutcomeV1, TryLockError,
+        lock_error, publish_segment, ConformancePublicationErrorV1,
+        ConformancePublicationStorePortV1, CreateOutcomeV1, FilesystemPublicationStoreV1,
+        TryLockError, MARKER_FILE,
     };
     use std::fs;
     use std::os::unix::fs::DirBuilderExt;
+    use std::sync::Weak;
+
+    #[test]
+    fn a_dropped_lock_is_free_while_a_copy_of_its_descriptor_is_open() {
+        let root =
+            std::env::temp_dir().join(format!("pigloros-writer-lock-{}", std::process::id()));
+        let mut directory = fs::DirBuilder::new();
+        directory.mode(0o700);
+        assert!(directory.create(&root).is_ok());
+        assert!(fs::write(root.join(MARKER_FILE), []).is_ok());
+        let mut store = FilesystemPublicationStoreV1 {
+            root: root.clone(),
+            writer: Weak::new(),
+        };
+        let held = store.lock_writer();
+        // A process forked while the lock is held has such a copy until it execs.
+        let copy = held.as_ref().ok().map(|lock| lock.marker.try_clone());
+        assert!(copy.as_ref().is_some_and(Result::is_ok));
+        drop(held);
+        assert!(store.lock_writer().is_ok());
+        drop(copy);
+        assert!(fs::remove_dir_all(&root).is_ok());
+    }
 
     #[test]
     fn only_a_held_lock_is_a_busy_writer() {
