@@ -21,12 +21,18 @@ composite actions, or a new Python script or action that starts Rust until it is
 listed, or a command or script file name built from variables. Components that
 ``rust-toolchain.toml`` asks for beyond those an install step names are not
 checked, so rustup may still download them at the first ``cargo`` call.
+
+Also not read: ``RUSTUP_TOOLCHAIN`` set anywhere but in an ``env:`` block
+(inline before the command, ``export``, ``$GITHUB_ENV``), ``rustup run``, and
+``working-directory`` when resolving a script. Removing ``rust-toolchain.toml``
+counts for the whole step that does it.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
 import re
+import tempfile
 import tomllib
 import unittest
 
@@ -74,7 +80,7 @@ def shell_scripts(code: str, directory: Path) -> list[Path]:
         found += [
             candidate.resolve()
             for candidate in (ROOT / name, directory / name)
-            if candidate.is_file()
+            if candidate.is_file() and candidate.resolve().is_relative_to(ROOT)
         ]
     return found
 
@@ -273,6 +279,13 @@ class Rule(unittest.TestCase):
                 self.assertIsNone(
                     first_use_without_install({"steps": steps}, environment)
                 )
+
+    def test_skips_a_script_outside_the_repository(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "outside.sh"
+            script.write_text("cargo build\n")
+            job = {"steps": [{"run": f"source {script}"}]}
+            self.assertIsNone(first_use_without_install(job))
 
     def test_allows_text_that_starts_nothing(self) -> None:
         for run in (
