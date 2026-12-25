@@ -109,6 +109,19 @@ class AsanCiPolicyTests(unittest.TestCase):
 
         self.assert_headroom_rejected(add_sdk_parent)
 
+    def test_rejects_missing_or_changed_disk_report(self) -> None:
+        for job_name in ("asan-build", "asan"):
+            for label, mutate in (
+                ("removed", lambda steps: steps.pop()),
+                ("conditional", lambda steps: steps.__setitem__(
+                    -1, {**steps[-1], "if": "${{ success() }}"}
+                )),
+            ):
+                with self.subTest(job=job_name, edit=label):
+                    self.assert_rejected(
+                        lambda w: mutate(w["jobs"][job_name]["steps"])
+                    )
+
     def test_sdk_headroom_requires_all_capacity_receipts(self) -> None:
         for phase in ("before", "after"):
             for kind, command in (("bytes", "df -B1"), ("inodes", "df -i")):
@@ -372,13 +385,6 @@ class AsanCiPolicyTests(unittest.TestCase):
                 )
 
     def test_archive_build_rejects_changed_setup(self) -> None:
-        def cache_step(workflow: dict) -> dict:
-            return next(
-                step
-                for step in workflow["jobs"]["asan-build"]["steps"]
-                if "rust-cache" in step.get("uses", "")
-            )
-
         def nextest_step(workflow: dict) -> dict:
             return next(
                 step
@@ -387,10 +393,6 @@ class AsanCiPolicyTests(unittest.TestCase):
             )
 
         mutations = {
-            "cache key": lambda w: cache_step(w)["with"].update({"shared-key": "other"}),
-            "cache saved on pull requests": lambda w: cache_step(w)["with"].update(
-                {"save-if": True}
-            ),
             "floating nextest": lambda w: nextest_step(w)["with"].update(
                 {"tool": "cargo-nextest"}
             ),
@@ -439,12 +441,12 @@ class AsanCiPolicyTests(unittest.TestCase):
     def test_archive_build_must_run_in_the_standard_stage(self) -> None:
         self.assert_rejected(
             lambda workflow: workflow["jobs"]["asan-build"].update(
-                {"needs": ["ci_change_scope", "preflight-gate"]}
+                {"needs": ["ci_change_scope"]}
             )
         )
         self.assert_rejected(
             lambda workflow: workflow["jobs"]["asan-build"].update(
-                {"needs": ["ci_change_scope", "core-gate"]}
+                {"needs": ["ci_change_scope", "coverage"]}
             )
         )
         for dropped in ("coverage", "test-shards", "trunk-pr"):
@@ -479,7 +481,7 @@ class AsanCiPolicyTests(unittest.TestCase):
                 )
         self.assert_rejected(
             lambda workflow: workflow["jobs"]["asan"].update(
-                {"needs": ["ci_change_scope", "standard-gate", "asan-build"]}
+                {"needs": ["ci_change_scope", "asan-build"]}
             )
         )
         self.assert_rejected(
@@ -638,7 +640,7 @@ class AsanCiPolicyTests(unittest.TestCase):
             (
                 "binary_id(pos-conformance::moat_proof_public))",
                 "binary_id(pos-conformance::moat_proof_public) | "
-                "binary_id(pos-conformance::provider_contract_public))",
+                "binary_id(pos-conformance::sandbox_provider_contract_public))",
             ),
             (
                 "binary_id(pos-conformance::bundle_contract_coverage_public)",
@@ -667,7 +669,7 @@ class AsanCiPolicyTests(unittest.TestCase):
             partial = (
                 "package(pos-conformance) & (kind(lib) | kind(bin) | "
                 "binary_id(pos-conformance::profile_contract_public) | "
-                "binary_id(pos-conformance::provider_contract_public))"
+                "binary_id(pos-conformance::sandbox_provider_contract_public))"
             )
             step["run"] = step["run"].replace(complete, partial)
             self.assertIn(partial, step["run"])
@@ -681,66 +683,19 @@ class AsanCiPolicyTests(unittest.TestCase):
             ].pop()
         )
 
-    def test_requires_aggregate_asan_gate(self) -> None:
-        self.assert_rejected(lambda workflow: workflow["jobs"].pop("asan-gate"))
-
-    def test_aggregate_gate_must_run_after_shard_failure(self) -> None:
-        self.assert_rejected(
-            lambda workflow: workflow["jobs"]["asan-gate"].pop("if")
-        )
-
-    def test_aggregate_gate_must_need_archive_build(self) -> None:
-        self.assert_rejected(
-            lambda workflow: workflow["jobs"]["asan-gate"]["needs"].remove(
-                "asan-build"
-            )
-        )
-
-    def test_aggregate_gate_must_check_archive_build(self) -> None:
-        def remove_build_check(workflow: dict) -> None:
-            step = workflow["jobs"]["asan-gate"]["steps"][0]
-            step["run"] = step["run"].replace(
-                'test "${ASAN_BUILD_RESULT}" = success\n', ""
-            )
-
-        self.assert_rejected(remove_build_check)
-
-    def test_aggregate_gate_verdicts(self) -> None:
-        script = self.workflow["jobs"]["asan-gate"]["steps"][0]["run"]
-        cases = (
-            (("success", "true", "success", "success"), True),
-            (("success", "false", "skipped", "skipped"), True),
-            (("success", "true", "failure", "skipped"), False),
-            (("success", "true", "skipped", "skipped"), False),
-            (("success", "true", "cancelled", "skipped"), False),
-            (("success", "true", "success", "failure"), False),
-            (("success", "true", "success", "skipped"), False),
-            (("success", "false", "success", "skipped"), False),
-            (("success", "false", "skipped", "success"), False),
-            (("failure", "false", "skipped", "skipped"), False),
-        )
-        for (scope, rust, build, shards), passes in cases:
-            with self.subTest(scope=scope, rust=rust, build=build, shards=shards):
-                env = {
-                    **os.environ,
-                    "SCOPE_JOB_RESULT": scope,
-                    "RUST_SCOPE_RESULT": rust,
-                    "ASAN_BUILD_RESULT": build,
-                    "ASAN_SHARDS_RESULT": shards,
-                }
-                result = subprocess.run(
-                    ["bash", "-c", script],
-                    env=env,
-                    capture_output=True,
-                    check=False,
+    def test_requires_both_asan_jobs_in_ci_gate(self) -> None:
+        for job in ("asan-build", "asan"):
+            with self.subTest(job=job):
+                self.assert_rejected(
+                    lambda workflow, job=job: workflow["jobs"]["ci-gate"]["needs"].remove(job)
                 )
-                self.assertEqual(result.returncode == 0, passes)
 
-    def test_aggregate_gate_must_require_shard_success(self) -> None:
+    def test_ci_gate_must_run_after_shard_failure(self) -> None:
+        self.assert_rejected(lambda workflow: workflow["jobs"]["ci-gate"].pop("if"))
+
+    def test_ci_gate_must_not_accept_every_asan_result(self) -> None:
         self.assert_rejected(
-            lambda workflow: workflow["jobs"]["asan-gate"]["steps"][0].update(
-                {"run": "true"}
-            )
+            lambda workflow: workflow["jobs"]["ci-gate"]["steps"][0].update({"run": "true"})
         )
 
     def test_rejects_commented_serialization(self) -> None:
@@ -974,16 +929,22 @@ class AsanCiPolicyTests(unittest.TestCase):
 
         self.assert_rejected(change_symbolizer_path)
 
-    def test_rejects_undated_cache_key(self) -> None:
-        def remove_cache_date(workflow: dict) -> None:
-            cache_step = next(
-                step
-                for step in workflow["jobs"]["asan-build"]["steps"]
-                if str(step.get("uses", "")).startswith("Swatinem/rust-cache@")
-            )
-            cache_step["with"]["shared-key"] = "asan"
-
-        self.assert_rejected(remove_cache_date)
+    def test_archive_build_rejects_any_build_cache(self) -> None:
+        caches = {
+            "rust-cache": {
+                "uses": "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
+                "with": {"shared-key": "asan-nightly-2026-07-01", "save-if": "false"},
+            },
+            "actions cache": {
+                "uses": "actions/cache@0000000000000000000000000000000000000000",
+                "with": {"path": "target", "key": "asan"},
+            },
+        }
+        for label, cache in caches.items():
+            with self.subTest(cache=label):
+                self.assert_rejected(
+                    lambda w, cache=cache: w["jobs"]["asan-build"]["steps"].insert(5, cache)
+                )
 
     def test_requires_incremental_artifacts_disabled(self) -> None:
         self.assert_rejected(

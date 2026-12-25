@@ -55,7 +55,9 @@ evaluator compares with its oracle entry. Every
 `expected/plugin-conformance/*.json` is `executed`: the
 independent evaluator dispatches the family through the adapter's exact `FixtureExecutorV1`
 declaration and passes it in both the Local and the Air-Gapped ExecutionProfile run under the
-dual-architecture hosted QEMU TCG Sandbox Provider dev/test lane (`hosted-sandbox-dev-test`, not
+dual-architecture hosted QEMU Sandbox Provider dev/test lane (aarch64 under TCG; x86_64 under KVM
+on pull requests when the runner offers it, and under TCG daily on `main`;
+`hosted-sandbox-dev-test`, not
 Tier-1 production release authority or Stable promotion). The result names each run's outcome
 and the actual output digest (the BLAKE3 of the oracle member) or failure code (the oracle's), and
 the time stays null; the generator derives the record from the oracle alone,

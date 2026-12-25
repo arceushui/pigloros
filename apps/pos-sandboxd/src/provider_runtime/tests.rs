@@ -468,7 +468,7 @@ fn reconciliation_reports_one_line_for_its_outcome() {
         &mut failed,
         &Err::<(), _>(Layered(
             "probe refused",
-            Some(Box::new(Layered("timed out", None))),
+            Some(Box::new(Layered("timed\nout", None))),
         )),
     );
     assert_eq!(

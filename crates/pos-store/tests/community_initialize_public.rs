@@ -5,15 +5,9 @@
 //! installed initializer owner.
 #![cfg(target_os = "linux")]
 
-#[path = "support/plugin_trust_registry_fixtures.rs"]
-pub mod plugin_trust_registry_fixtures;
-
-#[path = "support/community_initialization_fixture.rs"]
-pub mod community_initialization_fixture;
-
 use std::time::Duration;
 
-use community_initialization_fixture::*;
+use crate::community_initialization_fixture::*;
 use pos_core::community_lifecycle::{
     community_initializer_set_ref_v1, CommunityDurableProfileV1, CommunityGenerationAdmissionV1,
     CommunityInitializationSourceV1 as Source, CommunityLifecycleErrorV1 as Error,

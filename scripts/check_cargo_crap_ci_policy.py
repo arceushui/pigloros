@@ -12,12 +12,14 @@ import yaml
 from ci_stage_policy import (
     CODEQL_IF,
     CORE_STAGE_IF,
+    COVERAGE_IF,
     CORE_STAGE_NEEDS,
     DOCKER_BUILD_IF,
     MAIN_REPORT_IF,
+    MATERIALIZE_IF,
     MAIN_REPORT_NEEDS,
-    PREFLIGHT_STAGE_IF,
     PREFLIGHT_STAGE_NEEDS,
+    ci_gate_requires,
 )
 
 
@@ -29,7 +31,7 @@ BASELINE_RESOLVER = "scripts/resolve_cargo_crap_baseline.sh"
 COVERAGE_MERGER = "scripts/merge_owner_bridge_lcov.py"
 COVERAGE_MERGER_SHA256 = '5aded2c2efd208194ac002c902ea86773e95b75dddbd2323c8f5e4303768a99d'
 MERGE_COVERAGE_COMMAND = 'python scripts/merge_owner_bridge_lcov.py --linux "${{ runner.temp }}/coverage.lcov" --native "${{ runner.temp }}/owner-windows-lcov/owner-windows.lcov" --receipt "${{ runner.temp }}/owner-windows-lcov/owner-windows-lcov-receipt.json" --workspace "${{ github.workspace }}" --checkout "${{ github.sha }}" --output "${{ runner.temp }}/cargo-crap-coverage.lcov"\n'
-SCOPED_JOB_IF = PREFLIGHT_STAGE_IF
+SCOPED_JOB_IF = COVERAGE_IF
 SCOPED_CARGO_CRAP_JOB_IF = (
     "${{ !cancelled() && needs.coverage.result == 'success' && "
     "(needs.owner-bridge-windows.result == 'success' || "
@@ -56,8 +58,8 @@ SHIM_ALLOW_ENV = {
         "'crates/pos-owner-ctap/**' || '' }}"
     ),
 }
-SHIM_ALLOW_ARG = '${NATIVE_SHIM_ALLOW:+--allow "${NATIVE_SHIM_ALLOW}"} '
-UHID_ALLOW_ARG = '${UHID_ALLOW:+--allow "${UHID_ALLOW}"} '
+SHIM_ALLOW_ARG = '${NATIVE_SHIM_ALLOW:+--allow "${NATIVE_SHIM_ALLOW}"} \\\n  '
+UHID_ALLOW_ARG = '${UHID_ALLOW:+--allow "${UHID_ALLOW}"} \\\n  '
 # The owner U-tier (ADR-110 E20, Redmine #1476) ran unless the trusted scope
 # explicitly said 'false'; an empty or unknown scope fails closed to the merge.
 UHID_MEASURED = "${{ needs.ci_change_scope.outputs.owner_uhid != 'false' }}"
@@ -89,99 +91,70 @@ DROP_SHIM_BASELINE_COMMAND = (
 DROP_UHID_BASELINE_COMMAND = DROP_SHIM_BASELINE_COMMAND.replace(
     "(^|/)crates/pos-owner-bridge-windows/", "(^|/)crates/pos-owner-ctap/src/"
 )
-TEST_ONLY_EXCLUSIONS = (
-    "tests/**",
-    "benches/**",
-    "examples/**",
-    "src/selector/installation/tests/**",
-    "src/erasure_tests.rs",
-    "src/system_bus/tests.rs",
-    "src/image_activator/tests.rs",
-    "src/root_attachment/tests.rs",
-    "src/root_selector/tests/admission_bounds.rs",
-    "src/selector/installation/fixture.rs",
-    "src/provider_admission/test_support.rs",
-    "src/e2e_determinism.rs",
-    "src/action_admission_tests.rs",
-    "src/fork_event_authority/tests/local_replay.rs",
-    "src/sqlite/tests/protected_interval_cleanup.rs",
-    "src/sqlite/fork_replay/interval_tests.rs",
-    "src/imported_fork_replay_tests.rs",
-    "src/imported_fork_replay_tests/lifecycle.rs",
-    "src/imported_fork_replay_tests/lifecycle/begin.rs",
-    "src/imported_fork_replay_tests/cumulative_budget.rs",
-    "src/imported_fork_replay_tests/cumulative_budget/compare.rs",
-    "src/imported_fork_replay_tests/cumulative_budget/read_bounds.rs",
-    "src/imported_fork_replay_tests/cumulative_budget/sqlite.rs",
-    "src/imported_fork_replay_tests/cumulative_budget/sqlite/compare.rs",
-    "src/imported_fork_replay_tests/runtime_budget.rs",
-    "src/imported_fork_replay_tests/runtime_budget/deadline.rs",
-    "src/imported_fork_replay_tests/runtime_budget/repeat.rs",
-    "src/nested_imported_fork_replay_tests.rs",
-    "src/nested_imported_fork_replay_tests/intermediate_privacy.rs",
-    "src/ordinary_fork_lineage_tests.rs",
-    "src/execute/tests/ownership.rs",
-    "src/provider_barrier/tests.rs",
-    "src/execute/tests.rs",
-    "src/execute/terminal_hold/tests.rs",
-    "src/system_bus/terminal_capture/tests.rs",
-    "src/attempt_records/tests.rs",
-    "src/execute/tests/ownership/abandonment.rs",
-    "src/execute/tests/adapter.rs",
-    "src/revision/tests.rs",
-    "src/provider_lifecycle/tests.rs",
-    "src/provider_runtime/tests.rs",
-    "src/provider_runtime/endpoint/tests.rs",
-    "src/provider_runtime/serving/tests.rs",
-    "src/provider_runtime/recovery_peer/tests.rs",
-    "src/selector/recovery/tests.rs",
-    "src/provider_runtime/revocation/tests.rs",
-    "src/scenario_room/tests.rs",
-    "src/executor/scenario_room/tests.rs",
-    "src/decision_preview/tests.rs",
-    "src/executor/decision_preview/tests.rs",
-    "src/decision_preview/route/tests.rs",
-    "src/local_erasure_provision/tests.rs",
-    "src/local_erasure_composition/tests.rs",
-    "src/erasure/tests.rs",
-    "src/erasure/tests/acceptance.rs",
-    "src/mode_profile/tests.rs",
-    "src/community/memory_domain/tests.rs",
-    "src/community/initialize/tests.rs",
-    "src/community/extractor/tests.rs",
-    "src/community/quarantine/tests.rs",
-    "src/owner_store_tests.rs",
-    "src/profile_serve/tests.rs",
-    # The attempt records' test-only submodules.
-    "src/attempt_records/tests/**",
-    # The Windows owner bridge's #[cfg(test)] native harness; its fixtures
-    # (for example Fixture::consuming_step) see run-dependent native coverage.
-    "src/adapter/native_tests.rs",
-    "src/adapter/native_tests/**",
+# Every --exclude in the workflow, with why. cargo-crap reads each one relative
+# to every package, so a single source file is never named here: cfg(test)
+# sources are derived, and other exceptions are reviewed in the deriving script.
+EXCLUSIONS = {
+    "tests/**": "Cargo integration tests",
+    "benches/**": "Cargo benchmarks",
+    "examples/**": "Cargo examples",
+}
+EXCLUSION_ARGS = "".join(f"--exclude '{path}' \\\n  " for path in EXCLUSIONS)
+TEST_ONLY_ARG = '"${test_only[@]}" \\\n  '
+SCORE_PREAMBLE = (
+    "set -euo pipefail\n"
+    'mapfile -t test_only < "${RUNNER_TEMP}/cargo-crap-test-only.txt"\n'
+    "cargo crap --workspace \\\n"
+    '  --lcov "${{ runner.temp }}/cargo-crap-coverage.lcov" \\\n'
+    "  --missing pessimistic \\\n"
+    "  --jobs 2 \\\n  "
 )
-EXCLUSION_ARGS = "".join(f"--exclude '{path}' " for path in TEST_ONLY_EXCLUSIONS)
+DERIVE_COMMAND = (
+    "set -euo pipefail\n"
+    "cargo metadata --locked --no-deps --format-version 1 |\n"
+    '  python scripts/cargo_crap_test_sources.py list > "${RUNNER_TEMP}/cargo-crap-test-only.txt"\n'
+)
+DROP_TEST_ONLY_BASELINE_COMMAND = (
+    "python scripts/cargo_crap_test_sources.py drop "
+    '"${{ runner.temp }}/cargo-crap-baseline.json" '
+    '"${{ runner.temp }}/cargo-crap-test-only.txt"\n'
+)
+KEEP_BASELINE_COMMAND = (
+    "set -euo pipefail\n"
+    'listing="$(gh api --method GET --paginate "repos/${GITHUB_REPOSITORY}/actions/artifacts" '
+    '-f name="cargo-crap-baseline-${GITHUB_SHA}" -f per_page=100)"\n'
+    "# Count what the resolver would take, with its filters.\n"
+    """live="$(jq --slurp --arg sha "${GITHUB_SHA}" 'if length == 0 then "no listing" """
+    "else [.[].artifacts[] | select(.expired == false) "
+    '| select(.workflow_run.head_branch == "main") '
+    "| select(.workflow_run.head_sha == $sha) "
+    "| select(.workflow_run.head_repository_id == .workflow_run.repository_id)] "
+    """| length end' <<< "${listing}")"\n"""
+    'if [[ "${live}" == "0" ]]; then\n'
+    "  echo 'publish=true' >> \"${GITHUB_OUTPUT}\"\n"
+    "fi\n"
+)
 GENERATE_BASELINE_COMMAND = (
-    "cargo crap --workspace "
-    '--lcov "${{ runner.temp }}/cargo-crap-coverage.lcov" '
-    "--missing pessimistic --jobs 2 "
+    SCORE_PREAMBLE
     + EXCLUSION_ARGS
+    + TEST_ONLY_ARG
     + SHIM_ALLOW_ARG
     + UHID_ALLOW_ARG
-    + "--format json "
-    '--output "${{ runner.temp }}/cargo-crap-baseline.json"\n'
+    + "--format json \\\n"
+    '  --output "${{ runner.temp }}/cargo-crap-baseline.json"\n'
 )
 ANALYZE_COMMAND = (
-    "cargo crap --workspace "
-    '--lcov "${{ runner.temp }}/cargo-crap-coverage.lcov" '
-    "--missing pessimistic --jobs 2 "
+    SCORE_PREAMBLE
     + EXCLUSION_ARGS
+    + TEST_ONLY_ARG
     + SHIM_ALLOW_ARG
     + UHID_ALLOW_ARG
-    + '--baseline "${{ runner.temp }}/cargo-crap-baseline.json" '
-    "--epsilon 0 --format json "
-    '--output "${{ runner.temp }}/cargo-crap-report.json"\n'
+    + '--baseline "${{ runner.temp }}/cargo-crap-baseline.json" \\\n'
+    "  --epsilon 0 \\\n"
+    "  --format json \\\n"
+    '  --output "${{ runner.temp }}/cargo-crap-report.json"\n'
 )
-# Standard-stage jobs start from the complete core set (the core-gate pass
+# Standard-stage jobs start from the complete core set (the core stage pass
 # rule); cargo-crap starts from coverage. None consumes cargo-crap output, so
 # the native Windows lane that cargo-crap waits for never delays or hides their
 # findings. ci-gate requires cargo-crap directly.
@@ -190,13 +163,13 @@ STAGED_MAIN_JOBS = {
         (
             "rustdoc",
             "reference-evaluator-release",
-            "materialize-conformance-bundles",
             "audit",
             "world-client-wasm",
             "asan-build",
         ),
         (CORE_STAGE_NEEDS, CORE_STAGE_IF),
     ),
+    "materialize-conformance-bundles": (CORE_STAGE_NEEDS, MATERIALIZE_IF),
     "docker-build": (CORE_STAGE_NEEDS, DOCKER_BUILD_IF),
     "world-client-browser-parity": (
         ["ci_change_scope", "world-client-wasm"],
@@ -211,16 +184,6 @@ STAGED_MAIN_JOBS = {
 STANDARD_STAGE_JOBS = ("mutation-checks", "asan")
 
 
-CI_GATE_CARGO_CRAP_CHECK = (
-    "expected_cargo_crap=success\n"
-    'if [[ "${RUST_SCOPE_RESULT}" = false ]]; then\n'
-    "  expected_cargo_crap=skipped\n"
-    "fi\n"
-    'if [[ "${CARGO_CRAP_RESULT}" != "${expected_cargo_crap}" ]]; then\n'
-    '  echo "CARGO_CRAP_RESULT=${CARGO_CRAP_RESULT}" >&2\n'
-    "  failed=1\n"
-    "fi\n"
-)
 MAIN_REPORT_JOBS = ("modules-structure", "depgraph")
 
 
@@ -564,18 +527,20 @@ def check_workflow(
     require(job.get("timeout-minutes") == 70, "cargo-crap timeout changed")
     steps = job.get("steps")
     require(isinstance(steps, list), "cargo-crap steps must be an array")
-    require(len(steps) == 19, "cargo-crap must contain the exact trusted step sequence")
+    require(len(steps) == 22, "cargo-crap must contain the exact trusted step sequence")
     require([step.get("name") for step in steps] == [
         None, None, "Install cargo-crap", "Download hosted LCOV", "Download hosted native LCOV",
         "Bind native and Linux coverage to this checkout",
         "Use Linux coverage without the unmeasured native shim",
         "Download owner U-tier LCOV", "Add owner U-tier coverage to this checkout's LCOV",
-        "Reject repository cargo-crap configuration",
+        "Reject repository cargo-crap configuration", "Derive test-only sources",
         "Resolve trusted cargo-crap baseline", "Download trusted base baseline",
         "Drop the unmeasured native shim from the trusted baseline",
         "Drop the unmeasured owner U-tier sources from the trusted baseline",
+        "Drop test-only sources from the trusted baseline",
         "Generate trusted current baseline", "Analyze CRAP score changes", "Enforce cargo-crap policy",
-        "Upload cargo-crap report", "Publish trusted main baseline",
+        "Upload cargo-crap report", "Keep an existing baseline over a scheduled one",
+        "Publish trusted main baseline",
     ], "cargo-crap evidence steps must retain their reviewed order")
     require(steps[1] == {"uses": "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8",
                          "with": {"toolchain": "1.97.1"}}, "cargo-crap toolchain changed")
@@ -637,6 +602,14 @@ def check_workflow(
         "if": UHID_SKIPPED_BASELINE,
         "run": DROP_UHID_BASELINE_COMMAND,
     }, "only a skipped owner U-tier may drop pos-owner-ctap entries from the trusted baseline")
+    require(named_step(steps, "Derive test-only sources") == {
+        "name": "Derive test-only sources", "run": DERIVE_COMMAND,
+    }, "cargo-crap must derive the test-only sources of this checkout")
+    require(named_step(steps, "Drop test-only sources from the trusted baseline") == {
+        "name": "Drop test-only sources from the trusted baseline",
+        "if": "${{ steps.baseline.outputs.run-id != '' }}",
+        "run": DROP_TEST_ONLY_BASELINE_COMMAND,
+    }, "the trusted baseline must follow the same test-only rule")
     require(
         named_step(steps, "Reject repository cargo-crap configuration")
         == {
@@ -712,12 +685,24 @@ def check_workflow(
         "cargo-crap report must always upload through the pinned Action",
     )
     require(
+        named_step(steps, "Keep an existing baseline over a scheduled one")
+        == {
+            "name": "Keep an existing baseline over a scheduled one",
+            "id": "published",
+            "if": "${{ github.event_name == 'schedule' }}",
+            "env": {"GH_TOKEN": "${{ github.token }}"},
+            "run": KEEP_BASELINE_COMMAND,
+        },
+        "the daily run must not shadow an existing baseline",
+    )
+    require(
         named_step(steps, "Publish trusted main baseline")
         == {
             "name": "Publish trusted main baseline",
             "if": (
                 "${{ github.event_name != 'pull_request' && "
-                "github.ref == 'refs/heads/main' }}"
+                "github.ref == 'refs/heads/main' && (github.event_name != 'schedule' "
+                "|| steps.published.outputs.publish == 'true') }}"
             ),
             "uses": UPLOAD_ACTION,
             "with": {
@@ -731,38 +716,15 @@ def check_workflow(
     )
 
     # cargo-crap waits for the native Windows lane. ci-gate requires it, so
-    # neither standard-gate nor mutation and ASan (which follow the standard
-    # pass rule) may wait for it.
-    standard = jobs.get("standard-gate")
-    require(isinstance(standard, dict), "missing aggregate standard-gate")
-    require("cargo-crap" not in standard.get("needs", []),
-            "standard-gate must not delay mutation and ASan behind cargo-crap")
+    # neither mutation nor ASan (which follow the standard pass rule) may wait
+    # for it.
     for name in STANDARD_STAGE_JOBS:
         stage_job = jobs.get(name)
         require(isinstance(stage_job, dict), f"missing standard-stage job {name!r}")
         require("cargo-crap" not in stage_job.get("needs", []),
                 f"{name} must not wait for cargo-crap")
-    aggregate = jobs.get("ci-gate")
-    require(isinstance(aggregate, dict), "missing aggregate ci-gate")
-    require(aggregate.get("if") == "${{ always() }}", "ci-gate must always evaluate cargo-crap")
-    require("cargo-crap" in aggregate.get("needs", []), "ci-gate must need cargo-crap")
-    aggregate_steps = aggregate.get("steps")
-    require(isinstance(aggregate_steps, list), "ci-gate steps must be an array")
-    verdict = named_step(aggregate_steps, "Require every blocking CI job to pass")
-    require(
-        verdict.get("env", {}).get("CARGO_CRAP_RESULT")
-        == "${{ needs.cargo-crap.result }}",
-        "ci-gate must read the cargo-crap result",
-    )
-    require(
-        verdict.get("env", {}).get("RUST_SCOPE_RESULT")
-        == "${{ needs.ci_change_scope.outputs.rust }}",
-        "ci-gate must read the trusted Rust scope",
-    )
-    require(
-        CI_GATE_CARGO_CRAP_CHECK in verdict.get("run", ""),
-        "ci-gate must reject a non-success cargo-crap result in Rust scope",
-    )
+    require(ci_gate_requires(jobs, "cargo-crap"),
+            "ci-gate must reject a non-success cargo-crap result in Rust scope")
     for name in MAIN_REPORT_JOBS:
         report = jobs.get(name)
         require(isinstance(report, dict), f"missing main report job {name!r}")

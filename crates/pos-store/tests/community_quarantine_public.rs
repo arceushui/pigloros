@@ -5,16 +5,10 @@
 //! adopted a policy that revokes the member release.
 #![cfg(target_os = "linux")]
 
-#[path = "support/plugin_trust_registry_fixtures.rs"]
-pub mod plugin_trust_registry_fixtures;
-
-#[path = "support/community_initialization_fixture.rs"]
-pub mod community_initialization_fixture;
-
 use std::time::Duration;
 
-use community_initialization_fixture::*;
-use plugin_trust_registry_fixtures::{release_one, release_two, ManifestSpec};
+use crate::community_initialization_fixture::*;
+use crate::plugin_trust_registry_fixtures::{release_one, release_two, ManifestSpec};
 use pos_core::community_lifecycle::{
     CommunityDurableProfileV1, CommunityLifecycleErrorV1 as Error,
     CommunityPluginHostErrorV1 as Host, CommunityQuarantineDispositionV1 as Disposition,

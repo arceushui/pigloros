@@ -13,7 +13,7 @@ use pos_core::{Hash, KeyRoleV1, TimelineId};
 type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
 type TestResult = Fallible<()>;
 
-const ALL_KINDS: [Kind; 9] = [
+const ALL_KINDS: [Kind; 10] = [
     Kind::StateContent,
     Kind::StateRevisionOrHead,
     Kind::PreparedInvocation,
@@ -23,6 +23,7 @@ const ALL_KINDS: [Kind; 9] = [
     Kind::LifecycleControl,
     Kind::BoundedRecordBundle,
     Kind::ClassificationProof,
+    Kind::RetainedTrapInput,
 ];
 
 const fn hash(byte: u8) -> Hash {
@@ -227,12 +228,16 @@ fn decoded_kinds_and_slots_are_bounded_and_strictly_ascending() -> TestResult {
     let cases: [(&[u64], &[u64], Error); 8] = [
         (&[7, 6], &[], Error::InvalidBinding),
         (&[6, 6], &[], Error::InvalidBinding),
-        (&[0, 1, 2, 3, 4, 5, 6, 7, 8], &[], Error::InvalidBinding),
-        (&[0, 1, 2, 3, 4, 5, 6, 7, 8, 8], &[], Error::BoundsExceeded),
+        (&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], &[], Error::InvalidBinding),
+        (
+            &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9],
+            &[],
+            Error::BoundsExceeded,
+        ),
         (&[6], &[64], Error::BoundsExceeded),
         (&[6], &[70_000], Error::BoundsExceeded),
         (&[6], &[2, 1], Error::InvalidBinding),
-        (&[9], &[], Error::InvalidEncoding),
+        (&[10], &[], Error::InvalidEncoding),
     ];
     for (kinds, slots, error) in cases {
         let bytes = encode(&value((2, &[2; 16]), kinds, slots))?;

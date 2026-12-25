@@ -210,6 +210,47 @@ impl<S: ManifestNodeSourceV1> ConformanceManifestTrieV1<'_, S> {
         Ok(diff)
     }
 
+    /// Whether `new` holds every entry `old` holds.
+    ///
+    /// Only nodes on the way to an entry of `old` are read: not a subtree both roots share or one
+    /// only `new` has, and nothing under a subtree that is gone.
+    pub(crate) fn keeps(
+        &self,
+        old: Option<[u8; 32]>,
+        new: Option<[u8; 32]>,
+    ) -> Result<bool, ConformanceManifestErrorV1<S::Error>> {
+        old.map_or(Ok(true), |old| {
+            self.keeps_below(Child::Node(old), new.map(Child::Node).as_ref(), &[])
+        })
+    }
+
+    fn keeps_below(
+        &self,
+        old: Child,
+        new: Option<&Child>,
+        path: &[u8],
+    ) -> Result<bool, ConformanceManifestErrorV1<S::Error>> {
+        if new == Some(&old) {
+            return Ok(true);
+        }
+        // Nothing or another lone leaf is here. A node below the root holds at least two keys,
+        // so neither holds all of `old`.
+        let Some(Child::Node(new)) = new else {
+            return Ok(false);
+        };
+        let before = match old {
+            Child::Node(old) => self.load(&old, path)?,
+            Child::Leaf(key, value) => Entries::from([(key[path.len()], Child::Leaf(key, value))]),
+        };
+        let after = self.load(new, path)?;
+        let mut kept = true;
+        for (label, child) in before {
+            let below = [path, &[label]].concat();
+            kept &= self.keeps_below(child, after.get(&label), &below)?;
+        }
+        Ok(kept)
+    }
+
     fn is_key(&self, key: &[u8]) -> bool {
         key.first().and_then(|&space| key_length(self.kind, space)) == Some(key.len())
     }
@@ -532,4 +573,113 @@ fn fits_path(
                 Child::Leaf(key, _) => key.starts_with(path),
             })
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BTreeMap, BTreeSet, ConformanceManifestErrorV1, ConformanceManifestKindV1,
+        ConformanceManifestTrieV1, Cow, ManifestNodeSourceV1, Nodes,
+    };
+    use std::convert::Infallible;
+
+    struct Stored(Nodes);
+
+    impl ManifestNodeSourceV1 for Stored {
+        type Error = Infallible;
+
+        fn node(&self, digest: &[u8; 32]) -> Result<Option<Cow<'_, [u8]>>, Infallible> {
+            Ok(self
+                .0
+                .get(digest)
+                .map(|bytes| Cow::Borrowed(bytes.as_slice())))
+        }
+    }
+
+    /// A space 4 key whose path branches on `first` and then on `second`.
+    fn key((first, second): (u8, u8)) -> Vec<u8> {
+        let mut key = vec![0; 34];
+        key[0] = 4;
+        key[2] = first;
+        key[3] = second;
+        key
+    }
+
+    type TestResult = Result<(), ConformanceManifestErrorV1<Infallible>>;
+
+    #[test]
+    fn a_set_is_kept_exactly_when_the_newer_one_holds_all_of_it() -> TestResult {
+        let sets: [&[(u8, u8)]; 7] = [
+            &[],
+            &[(1, 1)],
+            &[(1, 1), (1, 2)],
+            &[(1, 1), (2, 1)],
+            &[(1, 2), (2, 1)],
+            &[(1, 1), (1, 2), (2, 1)],
+            &[(1, 3)],
+        ];
+        let kind = ConformanceManifestKindV1::RevocationSet;
+        let empty = Stored(Nodes::new());
+        let mut nodes = Nodes::new();
+        let mut roots = Vec::new();
+        for set in sets {
+            let inserts: BTreeMap<_, _> = set.iter().map(|&one| (key(one), [0; 32])).collect();
+            let trie = ConformanceManifestTrieV1 {
+                kind,
+                source: &empty,
+            };
+            let update = trie.apply(None, &inserts, &BTreeSet::new())?;
+            nodes.extend(update.nodes);
+            roots.push(update.root);
+        }
+        let stored = Stored(nodes);
+        let trie = ConformanceManifestTrieV1 {
+            kind,
+            source: &stored,
+        };
+        for (old, old_set) in roots.iter().zip(sets) {
+            for (new, new_set) in roots.iter().zip(sets) {
+                let holds = old_set.iter().all(|one| new_set.contains(one));
+                assert_eq!(trie.keeps(*old, *new), Ok(holds), "{old_set:?} {new_set:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_newer_set_is_read_only_against_an_older_one() -> TestResult {
+        let kind = ConformanceManifestKindV1::RevocationSet;
+        let empty = Stored(Nodes::new());
+        let trie = ConformanceManifestTrieV1 {
+            kind,
+            source: &empty,
+        };
+        let inserts = BTreeMap::from([(key((1, 1)), [0; 32]), (key((1, 2)), [0; 32])]);
+        let update = trie.apply(None, &inserts, &BTreeSet::new())?;
+        // No older set: nothing of the newer one is read, though none of it can be.
+        assert_eq!(trie.keeps(None, update.root), Ok(true));
+        // A dropped set is not read either.
+        assert_eq!(trie.keeps(update.root, None), Ok(false));
+        assert!(trie.keeps(update.root, Some([9; 32])).is_err());
+        assert!(trie.keeps(Some([9; 32]), update.root).is_err());
+        // An older node below the root that cannot be read is an error too.
+        let inserts = BTreeMap::from([(key((1, 1)), [0; 32]), (key((2, 1)), [0; 32])]);
+        let other = trie.apply(None, &inserts, &BTreeSet::new())?;
+        let mut nodes = other.nodes;
+        nodes.extend(
+            update
+                .nodes
+                .into_iter()
+                .filter(|(digest, _)| Some(*digest) == update.root),
+        );
+        let stored = Stored(nodes);
+        let partial = ConformanceManifestTrieV1 {
+            kind,
+            source: &stored,
+        };
+        assert!(partial.keeps(update.root, other.root).is_err());
+        // So is a newer node below the root.
+        assert!(partial.keeps(other.root, update.root).is_err());
+        Ok(())
+    }
 }

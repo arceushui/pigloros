@@ -489,6 +489,20 @@ impl CounterfactualForkStateV1 {
             .map(|(_, set)| set)
     }
 
+    /// The last recorded Tick of the current generation `generation`, else
+    /// the first Tick its receipt persists.
+    pub(super) fn last_committed_tick(&self, generation: u64) -> Result<Option<u64>, StoreError> {
+        let recorded = self.current_set().and_then(|set| set.last_record_tick);
+        require_that(
+            generation == self.generation,
+            StoreError::MixedForkGeneration,
+        )
+        .map(|()| {
+            let receipt = self.receipts.get(&generation);
+            receipt.map(|persisted| recorded.unwrap_or(persisted.first_tick))
+        })
+    }
+
     /// Check a record against the set of the current generation, whose
     /// receipt persists its first Tick.
     fn admit_dependencies(&self, record: &TickDependencyRecordV1) -> Result<(), StoreError> {

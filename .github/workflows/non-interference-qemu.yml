@@ -6,6 +6,7 @@ on:
       - .github/workflows/non-interference-qemu.yml
       - deploy/nixos/flake.nix
       - deploy/nixos/flake.lock
+      - deploy/nixos/qemu-accelerator.nix
       - deploy/nixos/modules/mountfsd-activation.nix
       - deploy/nixos/rust-programs.nix
       - deploy/nixos/dev-trust/**
@@ -13,29 +14,61 @@ on:
       - deploy/sysctl.d/**
       - Cargo.lock
       - Cargo.toml
+      - apps/piglor-gateway/**
+      - apps/piglor-ledger/**
       - apps/pos-experiment/**
+      - apps/pos-plugin-worker/**
       - apps/pos-sandboxd/**
+      - contracts/gateway/v1/execution-mode-profiles.json
       - crates/pos-conformance/**
       - crates/pos-core/**
       - crates/pos-crypto/**
+      - crates/pos-local-erasure-loader/**
+      - crates/pos-plugin-content/**
+      - crates/pos-plugin-host/**
+      - crates/pos-plugin-publisher/**
+      - crates/pos-plugin-release/**
       - crates/pos-plugin-supervisor/**
       - crates/pos-reference/**
       - crates/pos-runtime/**
       - crates/pos-state/**
       - crates/pos-store/**
-      - fixtures/conformance/non-interference/**
+      - crates/pos-time/**
+      - fixtures/conformance/**
+      - plugins/agent/src/lib.rs
+      - plugins/agent/src/protocol.rs
+      - plugins/agent/src/provider.rs
+      - plugins/agent/src/provider_driver.rs
+      - plugins/agent/src/reducer.rs
+      - plugins/agent/src/replay.rs
+      - plugins/community/wit/pigloros-plugin.wit
+      - plugins/entities/rule-agent/src/lib.rs
+      - plugins/entities/rule-agent/src/reducer.rs
+      - plugins/eval/**
+      - plugins/geo/**
+      - plugins/ledger/**
+      - plugins/observations/synthetic/src/lib.rs
+      - plugins/observations/synthetic/src/reducer.rs
+      - plugins/persona/**
+      - plugins/society/**
+      - plugins/world/**
       - scripts/qemu-non-interference.sh
       - scripts/check_non_interference_qemu.py
       - scripts/test_check_non_interference_qemu.py
       - scripts/install-pinned-nix.sh
       - scripts/qemu-kernel-cache.sh
       - scripts/qemu_qmp_query_kvm.py
+      - scripts/qemu_accelerator.py
+      - scripts/test_qemu_accelerator.py
+  schedule:
+    - cron: 23 1 * * *
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: non-interference-qemu-${{ github.ref }}
+  group: non-interference-qemu-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -48,11 +81,12 @@ jobs:
           persist-credentials: false
       - name: Test the non-interference QEMU checker
         run: python scripts/test_check_non_interference_qemu.py
+      - name: Test the accelerator selection and schedule
+        run: python scripts/test_qemu_accelerator.py
 
   evidence:
     name: evidence (${{ matrix.architecture }})
     needs: policy
-    if: ${{ github.event_name == 'pull_request' }}
     strategy:
       fail-fast: false
       matrix:
@@ -63,6 +97,7 @@ jobs:
     timeout-minutes: 180
     env:
       EVIDENCE_ARCHITECTURE: ${{ matrix.architecture }}
+      EVIDENCE_EVENT: ${{ github.event_name }}
       EVIDENCE_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -103,19 +138,21 @@ jobs:
           fi
       - name: Build the pinned guest and record its store identities
         run: bash scripts/qemu-non-interference.sh build "${EVIDENCE_ARCHITECTURE}" "${RUNNER_TEMP}/non-interference-qemu"
-      - name: Boot the guest under QEMU TCG without network
+      - name: Boot the guest under QEMU without network
+        id: boot
         run: bash scripts/qemu-non-interference.sh boot "${EVIDENCE_ARCHITECTURE}" "${RUNNER_TEMP}/non-interference-qemu"
       - name: Check the recorded evidence
         run: >
           python scripts/check_non_interference_qemu.py
           --architecture "${EVIDENCE_ARCHITECTURE}"
+          --event "${EVIDENCE_EVENT}"
           "${RUNNER_TEMP}/non-interference-qemu"
       - name: Hash every evidence file
         run: bash scripts/qemu-non-interference.sh seal "${RUNNER_TEMP}/non-interference-qemu"
       - name: Publish the hashed evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: non-interference-qemu-${{ matrix.architecture }}-${{ github.sha }}-${{ github.run_attempt }}
+          name: non-interference-qemu-${{ matrix.architecture }}-${{ github.sha }}-${{ github.run_attempt }}-${{ steps.boot.outputs.accelerator || 'unselected' }}
           path: ${{ runner.temp }}/non-interference-qemu/
           if-no-files-found: error
           retention-days: 90
@@ -123,7 +160,7 @@ jobs:
         if: ${{ !success() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: non-interference-qemu-diagnostics-${{ matrix.architecture }}-${{ github.sha }}-${{ github.run_attempt }}
+          name: non-interference-qemu-diagnostics-${{ matrix.architecture }}-${{ github.sha }}-${{ github.run_attempt }}-${{ steps.boot.outputs.accelerator || 'unselected' }}
           path: ${{ runner.temp }}/non-interference-qemu/
           if-no-files-found: ignore
           retention-days: 7

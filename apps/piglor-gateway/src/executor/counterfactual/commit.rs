@@ -1,0 +1,597 @@
+//! The commit command of a counterfactual Fork or Ensemble request.
+//!
+//! One call runs inside one store command: it looks the claim key up again,
+//! admits the inputs, derives the member plans, checks the quotas, opens the
+//! host Timeline and the actor root, and appends the content Event and then
+//! the claim. A retry that finds the claim appends nothing; its caller still
+//! re-checks both consents before it answers.
+
+mod plan;
+pub mod sources;
+mod values;
+
+pub use plan::{
+    build_content, pinned_authority, request_entity, AdmittedInputsV1, CommitRequestV1,
+    StoredContentV1,
+};
+pub use sources::{
+    load_commit_sources, load_room_sources, CommitSourcesErrorV1, CommitSourcesV1,
+    RoomSourcesErrorV1, RoomSourcesV1,
+};
+pub use values::{GatewayInterventionValuesV1, InterventionValuesErrorV1};
+
+use std::time::Instant;
+
+use pos_core::{
+    counterfactual_requests_timeline,
+    store::{EventReadBounds, SeqRange},
+    CanonicalBytes, ConsentAuthorityErrorV1, EntityId, ErasureHostErrorV1, Event, EventDraft,
+    EventId, Kind, TimelineId,
+};
+use pos_runtime::{ConsentSnapshotReadErrorV1, ErasureExecutionHostV1};
+use ulid::Ulid;
+
+use super::{
+    host::{open_requests_timeline, scan_requests, RequestsErrorV1, REQUEST_EVENT_TYPE},
+    quota::{CounterfactualQuotaV1, QuotaRefusalV1},
+    rebuild::HostClassificationV1,
+    records::{
+        ClaimRecordV1, ConsentRefsV1, CounterfactualKindV1, EventRefV1, RecordErrorV1,
+        MAX_CONTENT_BYTES,
+    },
+    timelines::{actor_results_root, CounterfactualTimelinesV1},
+};
+
+/// The reserved Event type of a request content record.
+pub const CONTENT_EVENT_TYPE: &str = "gateway.counterfactual.request-content.v1";
+/// The reserved Event type of a re-issue dispatch record, the longest on an actor root.
+pub const REISSUE_DISPATCH_EVENT_TYPE: &str = "gateway.counterfactual.reissue-dispatch.v1";
+/// The name an actor's results root is created with.
+pub const ACTOR_ROOT_NAME: &str = "counterfactual-results";
+
+/// Why a commit did not answer with a claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitErrorV1 {
+    /// The claim key names another request.
+    IdempotencyConflict,
+    /// An input or the stored content is erased.
+    Deleted,
+    /// The preview, room or parent cut is not one the requester may use.
+    NotFound,
+    /// A request field is out of bounds, or the request and room give no admissible plan.
+    Rejected,
+    /// A quota or ceiling refused the request.
+    Quota(QuotaRefusalV1),
+    /// A record cannot be encoded.
+    Record(RecordErrorV1),
+    /// A stored record or a host answer is not what the commit requires.
+    Internal,
+    /// The host refused or failed a command.
+    Host(ErasureHostErrorV1),
+    /// The consent read authority refused a fenced read.
+    Authority(ConsentAuthorityErrorV1),
+}
+
+impl From<ErasureHostErrorV1> for CommitErrorV1 {
+    fn from(error: ErasureHostErrorV1) -> Self {
+        if error == ErasureHostErrorV1::AccessFrozen {
+            Self::Deleted
+        } else {
+            Self::Host(error)
+        }
+    }
+}
+
+impl From<RequestsErrorV1> for CommitErrorV1 {
+    fn from(error: RequestsErrorV1) -> Self {
+        match error {
+            RequestsErrorV1::Host(error)
+            | RequestsErrorV1::Read(
+                ConsentSnapshotReadErrorV1::Host(error) | ConsentSnapshotReadErrorV1::Read(error),
+            ) => error.into(),
+            RequestsErrorV1::Read(ConsentSnapshotReadErrorV1::Authority(error)) => {
+                Self::Authority(error)
+            }
+            _ => Self::Internal,
+        }
+    }
+}
+
+impl From<ConsentSnapshotReadErrorV1<ErasureHostErrorV1>> for CommitErrorV1 {
+    fn from(error: ConsentSnapshotReadErrorV1<ErasureHostErrorV1>) -> Self {
+        RequestsErrorV1::from(error).into()
+    }
+}
+
+/// The host reads that re-validate a fresh request inside the commit.
+pub trait CommitInputsV1 {
+    /// Re-validate the preview, room, parent cut and Interventions.
+    ///
+    /// # Errors
+    /// The refusal of the admission step that fails.
+    fn admit(
+        &mut self,
+        host: &mut ErasureExecutionHostV1,
+        request: &CommitRequestV1,
+    ) -> Result<AdmittedInputsV1, CommitErrorV1>;
+}
+
+/// The acting Principal, its pinned consent decision and the claim key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequesterV1 {
+    /// The raw Principal identifier.
+    pub principal_id: [u8; 16],
+    /// The acting entity.
+    pub actor: Ulid,
+    /// The consent Timeline position of the admission decision.
+    pub consent_epoch: u64,
+    /// The digest of the admission decision.
+    pub consent_decision_digest: [u8; 32],
+    /// The room consent and the grant consent.
+    pub consent_refs: ConsentRefsV1,
+    /// The raw `Idempotency-Key` bytes.
+    pub idempotency_key: Vec<u8>,
+}
+
+/// One commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitCommandV1 {
+    /// Who asks.
+    pub requester: RequesterV1,
+    /// What is asked.
+    pub request: CommitRequestV1,
+    /// The quota clock reading.
+    pub now: Instant,
+}
+
+/// The store ceilings a commit runs under.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitLimitsV1 {
+    /// The most client root Timelines.
+    pub max_roots: usize,
+    /// The host-owned roots the root ceiling leaves out.
+    pub host_roots: Vec<TimelineId>,
+    /// The most Events on an actor root.
+    pub actor_root_events: u64,
+    /// The most Events on the host requests Timeline.
+    pub requests_events: u64,
+}
+
+/// The in-memory state a commit updates.
+#[derive(Debug)]
+pub struct CommitStateV1<'a> {
+    /// The quota ledger.
+    pub quota: &'a mut CounterfactualQuotaV1,
+    /// The set of counterfactual Timelines.
+    pub timelines: &'a mut CounterfactualTimelinesV1,
+}
+
+/// The claim a commit answers with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommittedClaimV1 {
+    /// The claim Event, the Fork or Ensemble identifier.
+    pub claim_event_id: Ulid,
+    /// The claim record.
+    pub claim: ClaimRecordV1,
+    /// The content record the claim names.
+    pub content: StoredContentV1,
+    /// Whether the claim was committed before this call.
+    pub retried: bool,
+}
+
+/// Commit one request, or answer the claim its key already has.
+///
+/// # Errors
+/// The [`CommitErrorV1`] of the first step that fails. Nothing is appended
+/// unless the request passes the admission, derivation and quota steps.
+pub fn commit_request(
+    host: &mut ErasureExecutionHostV1,
+    inputs: &mut impl CommitInputsV1,
+    state: &mut CommitStateV1<'_>,
+    limits: &CommitLimitsV1,
+    command: &CommitCommandV1,
+) -> Result<CommittedClaimV1, CommitErrorV1> {
+    let requester = &command.requester;
+    let entity = request_entity(
+        command.request.kind(),
+        requester.principal_id,
+        requester.actor,
+        &requester.idempotency_key,
+    );
+    let scan = scan_requests(host)?;
+    let found = scan
+        .events
+        .iter()
+        .find(|event| event.event_type.as_str() == REQUEST_EVENT_TYPE && event.entity == entity);
+    if let Some(claim) = found {
+        return existing_claim(host, state.quota, &scan.events, claim, command);
+    }
+    commit_fresh(host, inputs, state, limits, command, entity)
+}
+
+fn internal<E>(_: E) -> CommitErrorV1 {
+    CommitErrorV1::Internal
+}
+
+/// Every Event of an actor's results root, read within the root's bounds in one fenced read.
+pub(super) fn read_actor_root(
+    host: &mut ErasureExecutionHostV1,
+    root: TimelineId,
+) -> Result<Vec<Event>, ConsentSnapshotReadErrorV1<ErasureHostErrorV1>> {
+    let bounds = EventReadBounds::new(
+        MAX_CONTENT_BYTES,
+        REISSUE_DISPATCH_EVENT_TYPE.len(),
+        0,
+        usize::MAX,
+    );
+    host.read_fenced(|reads| reads.read_bounded(root, SeqRange::all(), bounds))
+}
+
+/// Count a stored claim the ledger missed after an append that persisted but errored.
+fn count_stored(
+    quota: &mut CounterfactualQuotaV1,
+    events: &[Event],
+    claim_event_id: Ulid,
+    claim: &ClaimRecordV1,
+    now: Instant,
+) {
+    quota.admit_claim(
+        claim_event_id,
+        claim.principal_id,
+        claim.actor_entity_id,
+        claim.member_count,
+        now,
+    );
+    if HostClassificationV1::of(events)
+        .marker_of(claim_event_id)
+        .is_some()
+    {
+        quota.claim_ended(claim_event_id);
+    }
+}
+
+fn existing_claim(
+    host: &mut ErasureExecutionHostV1,
+    quota: &mut CounterfactualQuotaV1,
+    events: &[Event],
+    event: &Event,
+    command: &CommitCommandV1,
+) -> Result<CommittedClaimV1, CommitErrorV1> {
+    let claim_event_id = event.id.inner();
+    let claim = ClaimRecordV1::from_payload(event.payload.as_slice()).map_err(internal)?;
+    count_stored(quota, events, claim_event_id, &claim, command.now);
+    let content = stored_content(host, event.entity, &claim)?;
+    let digest = command
+        .request
+        .request_digest()
+        .map_err(CommitErrorV1::Record)?;
+    if content.request_digest() != digest {
+        return Err(CommitErrorV1::IdempotencyConflict);
+    }
+    Ok(CommittedClaimV1 {
+        claim_event_id,
+        claim,
+        content,
+        retried: true,
+    })
+}
+
+/// A claim names a content Event of its own actor's results root only.
+fn content_root(claim: &ClaimRecordV1) -> Result<TimelineId, CommitErrorV1> {
+    let root = actor_results_root(claim.actor_entity_id);
+    if claim.request_content_ref.timeline_id == root.inner() {
+        Ok(root)
+    } else {
+        Err(CommitErrorV1::Internal)
+    }
+}
+
+/// The content record of an Event that is a content Event of the claim's entity.
+fn bound_content(
+    kind: CounterfactualKindV1,
+    entity: EntityId,
+    event: &Event,
+) -> Result<StoredContentV1, CommitErrorV1> {
+    (event.event_type.as_str() == CONTENT_EVENT_TYPE && event.entity == entity)
+        .then_some(event.payload.as_slice())
+        .and_then(|payload| StoredContentV1::from_payload(kind, payload).ok())
+        .ok_or(CommitErrorV1::Internal)
+}
+
+/// The Event the claim's content reference names on `root`, if it is there.
+fn read_content_event(
+    host: &mut ErasureExecutionHostV1,
+    root: TimelineId,
+    claim: &ClaimRecordV1,
+) -> Result<Option<Event>, ConsentSnapshotReadErrorV1<ErasureHostErrorV1>> {
+    let id = EventId::from_ulid(claim.request_content_ref.event_id);
+    host.read_fenced(|reads| reads.event_by_id(root, id))
+}
+
+pub(super) fn stored_content(
+    host: &mut ErasureExecutionHostV1,
+    entity: EntityId,
+    claim: &ClaimRecordV1,
+) -> Result<StoredContentV1, CommitErrorV1> {
+    let root = content_root(claim)?;
+    read_content_event(host, root, claim)?
+        .ok_or(CommitErrorV1::Internal)
+        .and_then(|event| bound_content(claim.kind, entity, &event))
+}
+
+/// The actor root as the commit finds it, loaded whole by every fresh commit.
+struct ActorRoot {
+    id: TimelineId,
+    recorded: bool,
+    events: Vec<Event>,
+}
+
+fn actor_root(host: &mut ErasureExecutionHostV1, actor: Ulid) -> Result<ActorRoot, CommitErrorV1> {
+    let id = actor_results_root(actor);
+    host.command_sender()
+        .and_then(|mut commands| commands.records_timeline(id))
+        .map_err(CommitErrorV1::from)
+        .and_then(|recorded| {
+            let events = if recorded {
+                read_actor_root(host, id).map_err(CommitErrorV1::from)
+            } else {
+                Ok(Vec::new())
+            };
+            events.map(|events| ActorRoot {
+                id,
+                recorded,
+                events,
+            })
+        })
+}
+
+fn root_slot_free(
+    host: &mut ErasureExecutionHostV1,
+    root: &ActorRoot,
+    limits: &CommitLimitsV1,
+) -> Result<bool, CommitErrorV1> {
+    if root.recorded {
+        return Ok(true);
+    }
+    host.read_fenced(|reads| {
+        reads.client_root_timeline_count_bounded(limits.max_roots, &limits.host_roots)
+    })
+    .map(|roots| roots < limits.max_roots)
+    .map_err(CommitErrorV1::from)
+}
+
+fn check_quota(
+    host: &mut ErasureExecutionHostV1,
+    quota: &CounterfactualQuotaV1,
+    root: &ActorRoot,
+    limits: &CommitLimitsV1,
+    command: &CommitCommandV1,
+) -> Result<(), CommitErrorV1> {
+    let used = u64::try_from(root.events.len()).unwrap_or(u64::MAX);
+    let mut slot = Ok(true);
+    let checked = quota.check_commit(
+        Ulid::from_bytes(command.requester.principal_id),
+        command.requester.actor,
+        command.request.member_count(),
+        limits.actor_root_events.saturating_sub(used),
+        command.now,
+        || {
+            slot = root_slot_free(host, root, limits);
+            slot == Ok(true)
+        },
+    );
+    slot.and_then(|_| checked.map_err(CommitErrorV1::Quota))
+}
+
+fn open_timelines(
+    host: &mut ErasureExecutionHostV1,
+    root: &ActorRoot,
+    actor: Ulid,
+) -> Result<(), CommitErrorV1> {
+    open_requests_timeline(host)?;
+    if root.recorded {
+        return Ok(());
+    }
+    host.command_sender()
+        .and_then(|mut commands| {
+            commands.create_owned_root_with_id(root.id, ACTOR_ROOT_NAME, EntityId::from_ulid(actor))
+        })
+        .map(drop)
+        .map_err(CommitErrorV1::from)
+}
+
+fn append(
+    host: &mut ErasureExecutionHostV1,
+    timeline: TimelineId,
+    (entity, event_type, payload): (EntityId, &str, Vec<u8>),
+    max_events: u64,
+) -> Result<Ulid, CommitErrorV1> {
+    let draft = EventDraft::new(
+        entity,
+        Kind::new(event_type),
+        CanonicalBytes::from_vec(payload),
+    );
+    host.command_sender()
+        .and_then(|mut commands| {
+            commands.append_bounded(timeline, std::slice::from_ref(&draft), max_events)
+        })
+        .map_err(CommitErrorV1::from)?
+        .and_then(|events| events.into_iter().next())
+        .map(|event| event.id.inner())
+        .ok_or(CommitErrorV1::Internal)
+}
+
+/// The content Event of an earlier, unfinished commit with exactly these bytes, or a new one.
+fn content_event(
+    host: &mut ErasureExecutionHostV1,
+    root: &ActorRoot,
+    entity: EntityId,
+    payload: Vec<u8>,
+    max_events: u64,
+) -> Result<Ulid, CommitErrorV1> {
+    let reusable = root.events.iter().rev().find(|event| {
+        event.event_type.as_str() == CONTENT_EVENT_TYPE
+            && event.entity == entity
+            && event.payload.as_slice() == payload
+    });
+    reusable.map_or_else(
+        || {
+            append(
+                host,
+                root.id,
+                (entity, CONTENT_EVENT_TYPE, payload),
+                max_events,
+            )
+        },
+        |event| Ok(event.id.inner()),
+    )
+}
+
+fn claim_record(
+    command: &CommitCommandV1,
+    inputs: AdmittedInputsV1,
+    content_ref: EventRefV1,
+) -> ClaimRecordV1 {
+    let requester = &command.requester;
+    let request = &command.request;
+    ClaimRecordV1 {
+        kind: request.kind(),
+        principal_id: Ulid::from_bytes(requester.principal_id),
+        actor_entity_id: requester.actor,
+        preview_id: request.preview_id(),
+        scenario_room: inputs.room,
+        parent_cut: request.parent_cut().clone(),
+        horizon_ticks: request.horizon_ticks(),
+        profile_id: request.profile_id().to_owned(),
+        profile_digest: inputs.bindings.execution_profile.profile_digest,
+        trust_policy_digest: inputs.bindings.trust_policy.snapshot_digest,
+        consent_refs: requester.consent_refs.clone(),
+        member_count: request.member_count(),
+        request_content_ref: content_ref,
+        mode_profile_digest: inputs.mode_profile_digest,
+    }
+}
+
+fn append_claim(
+    host: &mut ErasureExecutionHostV1,
+    entity: EntityId,
+    claim: &ClaimRecordV1,
+    max_events: u64,
+) -> Result<Ulid, CommitErrorV1> {
+    claim
+        .to_payload()
+        .map_err(CommitErrorV1::Record)
+        .and_then(|payload| {
+            append(
+                host,
+                counterfactual_requests_timeline(),
+                (entity, REQUEST_EVENT_TYPE, payload),
+                max_events,
+            )
+        })
+}
+
+/// A request that passed admission, derivation and encoding, with nothing written yet.
+struct DerivedRequest {
+    content: StoredContentV1,
+    content_payload: Vec<u8>,
+    /// Complete but for the content Event identifier.
+    claim: ClaimRecordV1,
+    entity: EntityId,
+}
+
+/// Derive the content and claim records and prove both encode.
+fn derive_request(
+    host: &mut ErasureExecutionHostV1,
+    inputs: &mut impl CommitInputsV1,
+    command: &CommitCommandV1,
+    entity: EntityId,
+) -> Result<DerivedRequest, CommitErrorV1> {
+    let admitted = inputs.admit(host, &command.request)?;
+    let content = build_content(&command.request, &command.requester, &admitted, entity)?;
+    let unwritten = EventRefV1 {
+        timeline_id: actor_results_root(command.requester.actor).inner(),
+        event_id: Ulid::nil(),
+    };
+    let claim = claim_record(command, admitted, unwritten);
+    content
+        .to_payload()
+        .and_then(|content_payload| claim.to_payload().map(|_| content_payload))
+        .map_err(CommitErrorV1::Record)
+        .map(|content_payload| DerivedRequest {
+            content,
+            content_payload,
+            claim,
+            entity,
+        })
+}
+
+/// Check the quotas, then open the Timelines the appends go to.
+fn reserve(
+    host: &mut ErasureExecutionHostV1,
+    state: &mut CommitStateV1<'_>,
+    limits: &CommitLimitsV1,
+    command: &CommitCommandV1,
+) -> Result<ActorRoot, CommitErrorV1> {
+    let actor = command.requester.actor;
+    let root = actor_root(host, actor)?;
+    check_quota(host, state.quota, &root, limits, command)?;
+    open_timelines(host, &root, actor)?;
+    state.timelines.insert_actor(actor);
+    Ok(root)
+}
+
+/// Append the content Event and then the claim.
+fn record(
+    host: &mut ErasureExecutionHostV1,
+    root: &ActorRoot,
+    limits: &CommitLimitsV1,
+    derived: DerivedRequest,
+) -> Result<CommittedClaimV1, CommitErrorV1> {
+    let DerivedRequest {
+        content,
+        content_payload,
+        mut claim,
+        entity,
+    } = derived;
+    claim.request_content_ref.event_id = content_event(
+        host,
+        root,
+        entity,
+        content_payload,
+        limits.actor_root_events,
+    )?;
+    append_claim(host, entity, &claim, limits.requests_events).map(|claim_event_id| {
+        CommittedClaimV1 {
+            claim_event_id,
+            claim,
+            content,
+            retried: false,
+        }
+    })
+}
+
+fn commit_fresh(
+    host: &mut ErasureExecutionHostV1,
+    inputs: &mut impl CommitInputsV1,
+    state: &mut CommitStateV1<'_>,
+    limits: &CommitLimitsV1,
+    command: &CommitCommandV1,
+    entity: EntityId,
+) -> Result<CommittedClaimV1, CommitErrorV1> {
+    let derived = derive_request(host, inputs, command, entity)?;
+    let root = reserve(host, state, limits, command)?;
+    let committed = record(host, &root, limits, derived)?;
+    state.quota.admit_claim(
+        committed.claim_event_id,
+        committed.claim.principal_id,
+        committed.claim.actor_entity_id,
+        committed.claim.member_count,
+        command.now,
+    );
+    Ok(committed)
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests;

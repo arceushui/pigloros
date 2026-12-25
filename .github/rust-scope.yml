@@ -12,8 +12,9 @@ rust:
 # The native Windows owner lane runs on a pull request only when it changes a
 # path the lane builds, lints, tests or executes, or a gate that consumes its
 # evidence. Transitive path dependencies of pos-crypto (pos-core,
-# pos-plugin-release, ...) are deliberately not listed: every push to main
-# still runs the complete lane. A base revision without this key, or failed
+# pos-plugin-release, ...) are deliberately not listed: every push to main runs
+# the complete lane, except that its readiness soak is left out when the queue
+# run of the same tree already passed it. A base revision without this key, or failed
 # change detection, runs the lane.
 owner_windows:
   - crates/pos-owner-bridge-windows/**

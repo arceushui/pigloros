@@ -4,10 +4,7 @@
 //! `headroom_is_exactly_one_worst_case_tick` test and the coordinator step
 //! tests, because a set that large cannot be built through a store.
 
-// Shared deliberately with pos-store so both crates exercise the same classified
-// Fork setup; it must move with that file.
-#[path = "../../pos-store/tests/support/classified_fork_fixture.rs"]
-pub mod classified;
+use crate::classified;
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -807,6 +804,13 @@ impl<B: Backend> CounterfactualStorePortV1 for Faulty<B> {
         at: ForkGenerationV1,
     ) -> Result<Option<CounterfactualGenerationReceiptV1>, CounterfactualStoreErrorV1> {
         self.inner.committed_generation_receipt(at)
+    }
+
+    fn last_committed_tick(
+        &self,
+        at: ForkGenerationV1,
+    ) -> Result<Option<u64>, CounterfactualStoreErrorV1> {
+        self.inner.last_committed_tick(at)
     }
 
     fn read_generation_artifact(

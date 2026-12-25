@@ -4,11 +4,11 @@
 from __future__ import annotations
 
 import copy
-import fnmatch
 import importlib.util
 import json
 import os
 import pathlib
+import re
 import shlex
 import subprocess
 import tempfile
@@ -29,82 +29,6 @@ REV_LIST_CALL = (
 )
 NO_ANCESTOR_REASON = (
     ", and none of its 30 nearest first-parent main ancestors has a baseline; failing closed"
-)
-EXPECTED_FORK_REPLAY_TEST_EXCLUSIONS = (
-    "src/fork_event_authority/tests/local_replay.rs",
-    "src/sqlite/tests/protected_interval_cleanup.rs",
-    "src/sqlite/fork_replay/interval_tests.rs",
-    "src/imported_fork_replay_tests.rs",
-    "src/imported_fork_replay_tests/lifecycle.rs",
-    "src/imported_fork_replay_tests/lifecycle/begin.rs",
-    "src/imported_fork_replay_tests/cumulative_budget.rs",
-    "src/imported_fork_replay_tests/cumulative_budget/compare.rs",
-    "src/imported_fork_replay_tests/cumulative_budget/read_bounds.rs",
-    "src/imported_fork_replay_tests/cumulative_budget/sqlite.rs",
-    "src/imported_fork_replay_tests/cumulative_budget/sqlite/compare.rs",
-    "src/imported_fork_replay_tests/runtime_budget.rs",
-    "src/imported_fork_replay_tests/runtime_budget/deadline.rs",
-    "src/imported_fork_replay_tests/runtime_budget/repeat.rs",
-    "src/nested_imported_fork_replay_tests.rs",
-    "src/nested_imported_fork_replay_tests/intermediate_privacy.rs",
-    "src/ordinary_fork_lineage_tests.rs",
-)
-EXPECTED_SANDBOX_EXECUTION_TEST_EXCLUSIONS = (
-    "src/execute/tests/ownership.rs",
-    "src/provider_barrier/tests.rs",
-    "src/execute/tests.rs",
-    "src/execute/terminal_hold/tests.rs",
-    "src/system_bus/terminal_capture/tests.rs",
-    "src/attempt_records/tests.rs",
-    "src/execute/tests/ownership/abandonment.rs",
-    "src/execute/tests/adapter.rs",
-    "src/revision/tests.rs",
-    "src/provider_lifecycle/tests.rs",
-    "src/provider_runtime/tests.rs",
-    "src/provider_runtime/endpoint/tests.rs",
-    "src/provider_runtime/serving/tests.rs",
-    "src/provider_runtime/recovery_peer/tests.rs",
-    "src/selector/recovery/tests.rs",
-    "src/provider_runtime/revocation/tests.rs",
-    "src/scenario_room/tests.rs",
-    "src/executor/scenario_room/tests.rs",
-    "src/decision_preview/tests.rs",
-    "src/executor/decision_preview/tests.rs",
-    "src/decision_preview/route/tests.rs",
-    "src/local_erasure_provision/tests.rs",
-    "src/local_erasure_composition/tests.rs",
-    "src/erasure/tests.rs",
-    "src/erasure/tests/acceptance.rs",
-    "src/mode_profile/tests.rs",
-    "src/community/memory_domain/tests.rs",
-    "src/community/initialize/tests.rs",
-    "src/community/extractor/tests.rs",
-    "src/community/quarantine/tests.rs",
-    "src/owner_store_tests.rs",
-    "src/profile_serve/tests.rs",
-)
-EXPECTED_OWNER_NATIVE_TEST_EXCLUSIONS = (
-    "src/adapter/native_tests.rs",
-    "src/adapter/native_tests/**",
-)
-EXPECTED_TEST_ONLY_EXCLUSIONS = (
-    "tests/**",
-    "benches/**",
-    "examples/**",
-    "src/selector/installation/tests/**",
-    "src/erasure_tests.rs",
-    "src/system_bus/tests.rs",
-    "src/image_activator/tests.rs",
-    "src/root_attachment/tests.rs",
-    "src/root_selector/tests/admission_bounds.rs",
-    "src/selector/installation/fixture.rs",
-    "src/provider_admission/test_support.rs",
-    "src/e2e_determinism.rs",
-    "src/action_admission_tests.rs",
-    *EXPECTED_FORK_REPLAY_TEST_EXCLUSIONS,
-    *EXPECTED_SANDBOX_EXECUTION_TEST_EXCLUSIONS,
-    "src/attempt_records/tests/**",
-    *EXPECTED_OWNER_NATIVE_TEST_EXCLUSIONS,
 )
 SPEC = importlib.util.spec_from_file_location("check_cargo_crap_ci_policy", CHECKER_PATH)
 if SPEC is None or SPEC.loader is None:
@@ -616,146 +540,127 @@ class CargoCrapCiPolicyTests(unittest.TestCase):
             with self.assertRaises(CHECKER.PolicyError):
                 CHECKER.check_coverage_merger(path)
 
-    def test_exclusions_are_the_literal_test_owned_allowlist(self) -> None:
-        for step_name in (
-            "Generate trusted current baseline",
-            "Analyze CRAP score changes",
-        ):
+    def test_every_exclusion_has_a_reason_and_none_names_a_source_file(self) -> None:
+        self.assertEqual(set(CHECKER.EXCLUSIONS), {"tests/**", "benches/**", "examples/**"})
+        for pattern, reason in CHECKER.EXCLUSIONS.items():
+            with self.subTest(pattern=pattern):
+                self.assertTrue(reason.strip())
+
+    def test_both_scoring_paths_use_the_listed_exclusions_and_the_derived_sources(self) -> None:
+        for step_name in ("Generate trusted current baseline", "Analyze CRAP score changes"):
             with self.subTest(step=step_name):
-                self.assertEqual(
-                    self.cargo_crap_exclusions(step_name),
-                    EXPECTED_TEST_ONLY_EXCLUSIONS,
-                )
-                self.assertNotIn("**/src/**", self.cargo_crap_exclusions(step_name))
+                run = self.cargo_crap_step(self.workflow, step_name)["run"]
+                self.assertEqual(self.cargo_crap_exclusions(step_name), tuple(CHECKER.EXCLUSIONS))
+                self.assertIn('mapfile -t test_only < "${RUNNER_TEMP}/cargo-crap-test-only.txt"', run)
+                self.assertIn('"${test_only[@]}"', run)
+                self.assertEqual(run.count("--allow "), 2)
 
-    def test_test_allowlist_does_not_match_adversarial_production_paths(self) -> None:
-        production_paths = (
-            "src/tests/engine.rs",
-            "src/protocol_tests.rs",
-            "src/examples/production.rs",
-            "src/system_bus/transport.rs",
-            "src/root_selector.rs",
-            "src/provider_admission.rs",
-            "src/root_selector/tests/admission_bounds_production.rs",
-            "src/fork_event_authority/tests/production.rs",
-            "src/sqlite/tests/production.rs",
-            "src/sqlite/fork_replay/production.rs",
-            "src/imported_fork_replay_tests/production.rs",
-            "src/imported_fork_replay_tests/lifecycle/production.rs",
-            "src/imported_fork_replay_tests/cumulative_budget/production.rs",
-            "src/imported_fork_replay_tests/runtime_budget/production.rs",
-            "src/nested_imported_fork_replay_tests/production.rs",
-            "src/ordinary_fork_lineage_tests/production.rs",
-            "src/execute.rs",
-            "src/execute/tests/production.rs",
-            "src/execute/tests/ownership/production.rs",
-            "src/provider_barrier.rs",
-            "src/provider_barrier/production.rs",
-            "src/provider_lifecycle.rs",
-            "src/provider_lifecycle/production.rs",
-            "src/attempt_records.rs",
-            "src/attempt_records/response.rs",
-            "src/attempt_records/tests_production.rs",
-            "src/adapter.rs",
-            "src/adapter/native.rs",
-            "src/adapter/native_tests_production.rs",
-            "src/adapter/surface/native_tests/production.rs",
-        )
-        for path in production_paths:
-            with self.subTest(path=path):
-                self.assertFalse(
-                    any(
-                        fnmatch.fnmatchcase(path, pattern)
-                        for pattern in EXPECTED_TEST_ONLY_EXCLUSIONS
-                    )
-                )
-
-    def test_internal_test_allowlist_paths_are_exact(self) -> None:
-        for path in (
-            *EXPECTED_FORK_REPLAY_TEST_EXCLUSIONS,
-            *EXPECTED_SANDBOX_EXECUTION_TEST_EXCLUSIONS,
-        ):
-            with self.subTest(path=path):
-                self.assertTrue(
-                    any(
-                        fnmatch.fnmatchcase(path, pattern)
-                        for pattern in self.cargo_crap_exclusions(
-                            "Analyze CRAP score changes"
-                        )
-                    )
-                )
-                production_neighbor = path.removesuffix(".rs") + "_production.rs"
-                self.assertFalse(
-                    any(
-                        fnmatch.fnmatchcase(production_neighbor, pattern)
-                        for pattern in EXPECTED_TEST_ONLY_EXCLUSIONS
-                    )
-                )
-
-    def test_rejects_internal_test_allowlist_scope_changes(self) -> None:
-        for step_name in (
-            "Generate trusted current baseline",
-            "Analyze CRAP score changes",
-        ):
-            for path in (
-                *EXPECTED_FORK_REPLAY_TEST_EXCLUSIONS,
-                *EXPECTED_SANDBOX_EXECUTION_TEST_EXCLUSIONS,
+    def test_rejects_hand_added_or_dropped_source_exclusions(self) -> None:
+        for step_name in ("Generate trusted current baseline", "Analyze CRAP score changes"):
+            for before, after in (
+                ('"${test_only[@]}"', "--exclude 'src/execute/tests.rs' \"${test_only[@]}\""),
+                ('"${test_only[@]}"', "--exclude '**/src/**' \"${test_only[@]}\""),
+                ('"${test_only[@]}"', "--allow 'src/execute.rs' \"${test_only[@]}\""),
+                ('"${test_only[@]}"', ""),
+                ('cargo-crap-test-only.txt"', 'hand-written.txt"'),
+                ("--exclude 'tests/**'", "--exclude 'src/**'"),
             ):
-                parent = str(pathlib.PurePosixPath(path).parent)
-                neighbor = path.removesuffix(".rs") + "_production.rs"
-                scope_changes = {
-                    "broadened": f"--exclude '{parent}/**'",
-                    "missing": "",
-                    "extra-production": f"--exclude '{path}' --exclude '{neighbor}'",
-                }
-                for change, replacement in scope_changes.items():
-                    with self.subTest(step=step_name, path=path, change=change):
-                        def change_scope(
-                            workflow, *, step_name=step_name, path=path,
-                            replacement=replacement,
-                        ):
-                            step = self.cargo_crap_step(workflow, step_name)
-                            step["run"] = step["run"].replace(
-                                f"--exclude '{path}'", replacement
-                            )
-
-                        self.assert_rejected(change_scope)
-
-    def test_rejects_admission_bounds_allowlist_scope_changes(self) -> None:
-        path = "src/root_selector/tests/admission_bounds.rs"
-        scope_changes = (
-            "",
-            "--exclude 'src/root_selector/tests/**'",
-            "--exclude 'src/root_selector/**'",
-            "--exclude 'src/root_selector.rs'",
-            "--exclude 'src/provider_admission.rs'",
-            f"--exclude '{path}' "
-            "--exclude 'src/root_selector/tests/admission_bounds_production.rs'",
-        )
-        for step_name in (
-            "Generate trusted current baseline",
-            "Analyze CRAP score changes",
-        ):
-            for replacement in scope_changes:
-                with self.subTest(step=step_name, replacement=replacement):
-                    def change_scope(
-                        workflow, *, step_name=step_name, replacement=replacement,
-                    ):
+                with self.subTest(step=step_name, after=after):
+                    def change(workflow: dict) -> None:
                         step = self.cargo_crap_step(workflow, step_name)
-                        step["run"] = step["run"].replace(
-                            f"--exclude '{path}'", replacement
-                        )
+                        self.assertIn(before, step["run"])
+                        step["run"] = step["run"].replace(before, after)
 
-                    self.assert_rejected(change_scope)
+                    self.assert_rejected(change)
 
-    def test_rejects_excluding_production_source(self) -> None:
-        def exclude_production(workflow: dict) -> None:
-            step = self.cargo_crap_step(workflow, "Analyze CRAP score changes")
-            step["run"] = step["run"].replace(
-                "--format json", "--exclude '**/src/**' --format json"
+    def test_the_derivation_and_the_baseline_filter_cannot_be_changed(self) -> None:
+        for name in ("Derive test-only sources", "Drop test-only sources from the trusted baseline"):
+            for key, value in (("run", "true"), ("if", "${{ false }}"), ("continue-on-error", True)):
+                with self.subTest(step=name, control=key):
+                    self.assert_rejected(
+                        lambda workflow: self.cargo_crap_step(workflow, name).update({key: value})
+                    )
+
+    def test_scoring_passes_every_derived_source_to_cargo_crap(self) -> None:
+        arguments = ["--allow=crates/a/src/tests.rs", "--allow=crates/b/src/x/tests.rs"]
+        for step_name in ("Generate trusted current baseline", "Analyze CRAP score changes"):
+            run = self.cargo_crap_step(self.workflow, step_name)["run"]
+            script = re.sub(r"\$\{\{[^}]*\}\}", "/tmp", run)
+            with self.subTest(step=step_name), tempfile.TemporaryDirectory() as directory:
+                listed = pathlib.Path(directory) / "cargo-crap-test-only.txt"
+                listed.write_text("".join(f"{line}\n" for line in arguments), encoding="utf-8")
+                result = subprocess.run(
+                    ["bash", "-c", "cargo() { printf '%s\\n' \"$@\"; }\n" + script],
+                    env=dict(os.environ, RUNNER_TEMP=directory, NATIVE_SHIM_ALLOW="", UHID_ALLOW=""),
+                    capture_output=True, text=True, check=True,
+                )
+                passed = [line for line in result.stdout.splitlines() if line.startswith("--allow")]
+                self.assertEqual(passed, arguments)
+                listed.unlink()
+                missing = subprocess.run(
+                    ["bash", "-c", "cargo() { :; }\n" + script],
+                    env=dict(os.environ, RUNNER_TEMP=directory), capture_output=True, check=False,
+                )
+                self.assertNotEqual(missing.returncode, 0)
+
+    def test_the_daily_run_publishes_only_a_missing_baseline(self) -> None:
+        def artifact(**changes) -> dict:
+            run = {"head_branch": "main", "head_sha": "abc",
+                   "head_repository_id": 1, "repository_id": 1}
+            expired = changes.pop("expired", False)
+            return {"expired": expired, "workflow_run": run | changes}
+
+        def listing(*artifacts: dict) -> str:
+            return json.dumps({"artifacts": list(artifacts)})
+
+        cases = [
+            (listing(), 0, "publish=true\n"),
+            (listing(artifact()), 0, ""),
+            (listing() + listing(artifact()), 0, ""),
+            ('{"message": "Not Found"}', 0, None),
+            ("not json", 0, None),
+            ("", 0, ""),
+            (listing(), 1, None),
+        ]
+        # The resolver ignores each of these, so none of them is a baseline.
+        cases += [
+            (listing(artifact(**change)), 0, "publish=true\n")
+            for change in (
+                {"expired": True}, {"head_branch": "feature"}, {"head_sha": "def"},
+                {"head_repository_id": 2},
             )
-
-        self.assert_rejected(exclude_production)
+        ]
+        for listing_text, status, expected in cases:
+            with self.subTest(listing=listing_text, status=status), \
+                    tempfile.TemporaryDirectory() as directory:
+                work = pathlib.Path(directory)
+                (work / "listing").write_text(listing_text, encoding="utf-8")
+                stub = work / "gh"
+                stub.write_text(
+                    f'#!/bin/sh\nprintf \'%s\\n\' "$@" > "{work}/arguments"\n'
+                    f'cat "{work}/listing"\nexit {status}\n',
+                    encoding="utf-8",
+                )
+                stub.chmod(0o755)
+                output = work / "output"
+                output.touch()
+                result = subprocess.run(
+                    ["bash", "-c", CHECKER.KEEP_BASELINE_COMMAND],
+                    env={
+                        "PATH": f"{work}:{os.environ['PATH']}",
+                        "GITHUB_REPOSITORY": "owner/repo",
+                        "GITHUB_SHA": "abc",
+                        "GITHUB_OUTPUT": str(output),
+                    },
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode == 0, expected is not None)
+                self.assertEqual(output.read_text(encoding="utf-8"), expected or "")
+                self.assertEqual((work / "arguments").read_text(encoding="utf-8").split(), [
+                    "api", "--method", "GET", "--paginate", "repos/owner/repo/actions/artifacts",
+                    "-f", "name=cargo-crap-baseline-abc", "-f", "per_page=100",
+                ])
 
     def test_resolver_executes_the_exact_trusted_artifact_query(self) -> None:
         result, logs = self.run_resolver("4242\n")
@@ -1527,7 +1432,7 @@ class CargoCrapCiPolicyTests(unittest.TestCase):
                     )
         self.assert_rejected(
             lambda workflow: workflow["jobs"]["rustdoc"].update(
-                needs=["ci_change_scope", "core-gate"]
+                needs=["ci_change_scope", "coverage"]
             )
         )
 
@@ -1705,60 +1610,37 @@ class CargoCrapCiPolicyTests(unittest.TestCase):
         )
 
     def test_requires_aggregate_verdict_to_read_cargo_crap(self) -> None:
-        def remove_result(workflow: dict) -> None:
-            step = workflow["jobs"]["ci-gate"]["steps"][0]
-            step["env"].pop("CARGO_CRAP_RESULT")
-
-        self.assert_rejected(remove_result)
+        self.assert_rejected(
+            lambda workflow: workflow["jobs"]["ci-gate"]["steps"][0]["env"].pop("NEEDS")
+        )
 
     def test_ci_gate_cargo_crap_verdict_cannot_be_weakened(self) -> None:
         for before, after in (
-            ('[[ "${RUST_SCOPE_RESULT}" = false ]]', '[[ "${RUST_SCOPE_RESULT}" != true ]]'),
-            ("expected_cargo_crap=success\n", "expected_cargo_crap=skipped\n"),
-            ("  failed=1\n", "  :\n"),
+            ('"asan-build", "asan", "static-launcher", "cargo-crap",',
+             '"asan-build", "asan", "static-launcher",'),
+            ('if $scope.rust == "false" then [', 'if $scope.rust != "never" then ['),
+            ("select(.value.result != $expected)", 'select(.value.result == "failure")'),
+            ("else .[], false end", "else .[] end"),
         ):
             with self.subTest(before=before):
                 def weaken(workflow: dict, before=before, after=after) -> None:
                     step = workflow["jobs"]["ci-gate"]["steps"][0]
-                    step["run"] = step["run"].replace(CHECKER.CI_GATE_CARGO_CRAP_CHECK,
-                                                      CHECKER.CI_GATE_CARGO_CRAP_CHECK.replace(before, after), 1)
+                    self.assertIn(before, step["run"])
+                    step["run"] = step["run"].replace(before, after, 1)
 
                 self.assert_rejected(weaken)
         self.assert_rejected(lambda workflow: workflow["jobs"]["ci-gate"].update({"if": "${{ success() }}"}))
-        self.assert_rejected(lambda workflow: workflow["jobs"]["ci-gate"]["steps"][0]["env"].update(
-            RUST_SCOPE_RESULT="false"))
 
-    def test_ci_gate_rejects_missing_failed_or_skipped_in_scope_cargo_crap(self) -> None:
-        step = self.workflow["jobs"]["ci-gate"]["steps"][0]
-        for rust, event, expected in (("true", "pull_request", "success"),
-                                      ("true", "push", "success"),
-                                      ("", "pull_request", "success"),
-                                      ("false", "pull_request", "skipped")):
-            for result in ("success", "failure", "cancelled", "skipped", ""):
-                with self.subTest(rust=rust, event=event, result=result):
-                    env = dict(os.environ, **{name: "success" for name in step["env"]})
-                    mutation = "success" if event == "pull_request" and rust == "true" else "skipped"
-                    owner = "success" if event != "pull_request" or rust == "true" else "skipped"
-                    env.update(EVENT_NAME=event, RUST_SCOPE_RESULT=rust, OWNER_WINDOWS_SCOPE="true",
-                               OWNER_UHID_SCOPE="true", MUTATION_RESULT=mutation,
-                               OWNER_WINDOWS_RESULT=owner, OWNER_UHID_RESULT=owner,
-                               CARGO_CRAP_RESULT=result,
-                               CREDENTIAL_CUSTODY_RESULT="skipped" if rust == "false" else "success")
-                    completed = subprocess.run(["bash", "-c", step["run"]], env=env,
-                                               capture_output=True, check=False)
-                    self.assertEqual(completed.returncode == 0, result == expected, completed.stderr)
-
-    def test_standard_gate_and_reports_keep_their_cargo_crap_contract(self) -> None:
-        self.assert_rejected(lambda workflow: workflow["jobs"]["standard-gate"]["needs"].append("cargo-crap"))
+    def test_reports_keep_their_cargo_crap_contract(self) -> None:
         for name in CHECKER.STANDARD_STAGE_JOBS:
             with self.subTest(job=name):
                 self.assert_rejected(lambda workflow, name=name: workflow["jobs"][name].update(
                     needs=[*workflow["jobs"][name]["needs"], "cargo-crap"]))
         for name in CHECKER.MAIN_REPORT_JOBS:
             with self.subTest(job=name):
-                self.assert_rejected(lambda workflow, name=name: workflow["jobs"][name].update(needs="standard-gate"))
+                self.assert_rejected(lambda workflow, name=name: workflow["jobs"][name].update(needs="coverage"))
                 self.assert_rejected(lambda workflow, name=name: workflow["jobs"][name].update(
-                    {"if": "${{ github.event_name != 'pull_request' && needs.standard-gate.result == 'success' }}"}))
+                    {"if": "${{ github.event_name != 'pull_request' && needs.cargo-crap.result == 'success' }}"}))
 
 
 if __name__ == "__main__":

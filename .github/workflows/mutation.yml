@@ -70,14 +70,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: mutation
       # The stable core suite does not prove nightly-only libtest arguments.
       # Prove them once on the full unmutated workspace before any shard starts.
       - name: Prove the mutation test harness
-        # Step-scoped jobs keep Swatinem/rust-cache's CARGO_* key identical to
-        # the shard workers; incremental matches baseline and mutant builds.
+        # Only this step raises the build job count; incremental matches the
+        # baseline and mutant builds.
         env:
           CARGO_BUILD_JOBS: "3"
           CARGO_INCREMENTAL: "1"
@@ -138,10 +135,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: mutation
-          save-if: 'false'
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-mutants@27.1.0
@@ -216,8 +209,7 @@ jobs:
           if-no-files-found: ignore
 
   mutation-gate:
-    # The caller waits on this fan-in before starting ASan. Individual shards
-    # must never be configured as independent merge approvals.
+    # Individual shards must never be configured as independent merge approvals.
     name: diff mutation testing
     if: always()
     needs: [mutation-changes, mutation-baseline, mutation-canary, mutation]

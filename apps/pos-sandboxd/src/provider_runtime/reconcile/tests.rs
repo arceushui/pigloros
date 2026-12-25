@@ -25,6 +25,7 @@ use super::{
     prepare_host, prepare_with, report_unisolated, retained_floor, sweep_captures, sweep_staging,
     HostReconciliation, Reconcile, ReconcileError, FB_TUNNELS_SYSCTL, ROOT,
 };
+use crate::provider_runtime::port::ExecutePort;
 use crate::provider_runtime::tests::{
     bind_as_provider, in_isolated_root, install_spi1, spi1, TestResult, RUNTIME_SEED,
 };
@@ -605,6 +606,21 @@ fn refuses_a_host_without_the_sysctl(
     Ok(())
 }
 
+/// Reconcile `host`, and check that the steps after the restart cleanup each
+/// reported their own timing line.
+fn reconciles_timing_each_step(
+    host: HostReconciliation<Network, Egress>,
+) -> Result<ExecutePort, ReconcileError> {
+    crate::timing::take_steps();
+    let reconciled = host.reconcile();
+    assert!(crate::timing::take_steps().ends_with(&[
+        ("sweep staging directory", true),
+        ("sweep capture store", true),
+        ("open attempt registry", true),
+    ]));
+    reconciled
+}
+
 #[test]
 fn reconciliation_opens_admission_only_over_a_clean_host() -> TestResult {
     if !in_isolated_root(
@@ -701,7 +717,7 @@ fn reconciliation_opens_admission_only_over_a_clean_host() -> TestResult {
     // removed, the published record kept byte for byte, and the lifecycle
     // holds the registry for the life of the process.
     let host = prepare_clean(&authority, &servers, &calls)?;
-    let lifecycle = host.reconcile()?;
+    let lifecycle = reconciles_timing_each_step(host)?;
     // Each step 7 subscribed, and each reconciliation listed the units.
     assert_eq!(
         calls.each_ref().map(|count| count.load(Ordering::SeqCst)),

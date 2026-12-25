@@ -11,7 +11,7 @@ from typing import Any
 
 import yaml
 
-from ci_stage_policy import PREFLIGHT_STAGE_IF, PREFLIGHT_STAGE_NEEDS
+from ci_stage_policy import COVERAGE_IF, PREFLIGHT_STAGE_IF, PREFLIGHT_STAGE_NEEDS
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -23,7 +23,7 @@ UPLOAD_ACTION = "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd
 COMPARATOR_STEP_NAME = "Test advisory benchmark comparator"
 COMPARATOR_COMMAND = "python3 scripts/test_compare_memory_store_benchmarks.py"
 REQUIRED_COMPARATOR_JOBS = frozenset({"test", "coverage"})
-SCOPED_JOB_IF = PREFLIGHT_STAGE_IF
+SCOPED_JOB_IFS = {"test": PREFLIGHT_STAGE_IF, "coverage": COVERAGE_IF}
 BENCHMARK_SOURCE_REF = "${{ github.event.pull_request.head.sha || github.sha }}"
 TRUSTED_EVENT_ORDER = ("push", "schedule")
 TRUSTED_BASELINE_CONDITION = (
@@ -335,7 +335,7 @@ def check_ci_workflow(workflow_path: pathlib.Path) -> None:
             f"{job_name} must retain required preflight dependencies",
         )
         require(
-            job.get("if") == SCOPED_JOB_IF,
+            job.get("if") == SCOPED_JOB_IFS[job_name],
             f"{job_name} must retain the executable Rust-scope condition",
         )
         require(

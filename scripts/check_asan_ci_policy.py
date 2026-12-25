@@ -9,7 +9,13 @@ import sys
 
 import yaml
 
-from ci_stage_policy import ASAN_IF, CORE_STAGE_IF, CORE_STAGE_NEEDS, STANDARD_STAGE_NEEDS
+from ci_stage_policy import (
+    ASAN_IF,
+    CORE_STAGE_IF,
+    CORE_STAGE_NEEDS,
+    STANDARD_STAGE_NEEDS,
+    ci_gate_requires,
+)
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -156,9 +162,14 @@ printf 'CI SDK headroom after (inodes)\\n'
 df -i -- / "${GITHUB_WORKSPACE}" "${RUNNER_TEMP}"
 """,
 }
+EXPECTED_DISK_REPORT_STEP = {
+    "name": "Report free disk space",
+    "if": "${{ always() && runner.os == 'Linux' }}",
+    "run": 'df -B1 -- / "${GITHUB_WORKSPACE}" "${RUNNER_TEMP}"',
+}
 EXPECTED_BUILD_JOB = {
     "name": "asan build (nextest archive)",
-    # Starts once the complete core set passes (the core-gate pass rule).
+    # Starts once the complete core set passes (the core stage pass rule).
     "needs": CORE_STAGE_NEEDS,
     "if": CORE_STAGE_IF,
     "runs-on": "ubuntu-24.04",
@@ -175,13 +186,6 @@ EXPECTED_BUILD_JOB = {
             "name": "Install cargo-nextest for the ASan archive",
             "uses": "taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83",
             "with": {"tool": "cargo-nextest@0.9.146", "fallback": "none"},
-        },
-        {
-            "uses": "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
-            "with": {
-                "shared-key": "asan-nightly-2026-07-01",
-                "save-if": "${{ github.ref == 'refs/heads/main' }}",
-            },
         },
         {
             "name": "cargo nextest archive with ASan",
@@ -227,6 +231,7 @@ RUSTFLAGS="-Z sanitizer=address" \\
                 "compression-level": 0,
             },
         },
+        EXPECTED_DISK_REPORT_STEP,
     ],
 }
 EXPECTED_WORKFLOW_ENV = {
@@ -270,35 +275,6 @@ EXPECTED_STRATEGY = {
             "moat-proof",
         ]
     },
-}
-EXPECTED_GATE_JOB = {
-    "name": "asan (address sanitizer)",
-    "if": "${{ always() }}",
-    "needs": ["ci_change_scope", "asan-build", "asan"],
-    "runs-on": "ubuntu-24.04",
-    "timeout-minutes": 5,
-    "steps": [
-        {
-            "name": "Require every ASan shard",
-            "env": {
-                "SCOPE_JOB_RESULT": "${{ needs.ci_change_scope.result }}",
-                "RUST_SCOPE_RESULT": "${{ needs.ci_change_scope.outputs.rust }}",
-                "ASAN_BUILD_RESULT": "${{ needs.asan-build.result }}",
-                "ASAN_SHARDS_RESULT": "${{ needs.asan.result }}",
-            },
-            "run": (
-                "set -euo pipefail\n"
-                'if [[ "${SCOPE_JOB_RESULT}" == "success" \\\n'
-                '  && "${RUST_SCOPE_RESULT}" == "false" \\\n'
-                '  && "${ASAN_BUILD_RESULT}" == "skipped" \\\n'
-                '  && "${ASAN_SHARDS_RESULT}" == "skipped" ]]; then\n'
-                "  exit 0\n"
-                "fi\n"
-                'test "${ASAN_BUILD_RESULT}" = success\n'
-                'test "${ASAN_SHARDS_RESULT}" = success\n'
-            ),
-        }
-    ],
 }
 EXPECTED_SETUP_STEPS = [
     {"uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"},
@@ -474,7 +450,7 @@ def check_workflow(
     steps = job.get("steps")
     require(isinstance(steps, list), "ASan job steps must be a list")
     require(
-        len(steps) == SETUP_STEP_COUNT + 2,
+        len(steps) == SETUP_STEP_COUNT + 3,
         "ASan job must contain the exact trusted step sequence",
     )
     require(
@@ -492,7 +468,11 @@ def check_workflow(
     ]
     require(len(test_steps) == 1, "ASan job must contain exactly one named test step")
     step = test_steps[0]
-    require(step is steps[-1], "ASan test must be the final trusted step")
+    require(step is steps[-2], "ASan test must be the last step before the disk report")
+    require(
+        steps[-1] == EXPECTED_DISK_REPORT_STEP,
+        "ASan job must end with the exact free disk report",
+    )
     require(
         set(step) == {"name", "env", "run"},
         "ASan test step must contain exactly name, env, and run",
@@ -511,12 +491,11 @@ def check_workflow(
     require(isinstance(command, str), "ASan test step must have a run command")
     require(command == EXPECTED_COMMAND, "ASan test command changed")
 
-    gate = jobs.get("asan-gate")
-    require(isinstance(gate, dict), "missing aggregate ASan gate")
-    require(
-        gate == EXPECTED_GATE_JOB,
-        "aggregate ASan gate must fail unless every shard succeeds",
-    )
+    for name in ("asan-build", "asan"):
+        require(
+            ci_gate_requires(jobs, name),
+            "ci-gate must fail unless the ASan build and every shard succeed",
+        )
 
 
 def main() -> int:

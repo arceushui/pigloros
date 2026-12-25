@@ -1,8 +1,12 @@
 #![cfg(target_os = "linux")]
 //! Process tests of the `sign-conformance-report` command line.
 
-pub mod support;
-
+use crate::support::publication_fixture::{
+    fixture, hex, policy_bytes, release_envelope, report_with, signer_key_id, standard_release,
+    Inputs, Sandbox, EVALUATOR_BINARY, LIMITATIONS, VALID_THROUGH,
+};
+use crate::support::revocations::{recorded_nodes, revoke};
+use crate::support::TestResult;
 use ed25519_dalek::{Signer as _, SigningKey};
 use pos_conformance::{
     conformance_revoked_key_id_v1, draft_trust_policy_snapshot_bytes_v1, ConformanceKeyRefusalV1,
@@ -15,12 +19,6 @@ use pos_crypto::dsse::{key_id_v1, DsseEnvelopeV1};
 use std::ffi::OsStr;
 use std::fs;
 use std::process::{Command, Stdio};
-use support::publication_fixture::{
-    fixture, hex, policy_bytes, release_envelope, report_with, signer_key_id, standard_release,
-    Inputs, Sandbox, EVALUATOR_BINARY, LIMITATIONS, VALID_THROUGH,
-};
-use support::revocations::{recorded_nodes, revoke};
-use support::TestResult;
 
 struct Run {
     code: Option<i32>,
@@ -115,7 +113,7 @@ impl Files {
             "--source-digest",
             &hex(&[7; 32]),
             "--provenance-digest",
-            &hex(&[17; 32]),
+            &hex(&standard_release().build_provenance_digest),
         ]);
         for (flag, name) in [
             ("--evaluator", "evaluator.bin"),
