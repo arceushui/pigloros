@@ -18,7 +18,7 @@
       "type": "urn:pigloros:gateway:v1:problem:origin-refused",
       "title": "Origin refused",
       "status": 403,
-      "detail": "the request's Host or Origin is not a name this listener answers to",
+      "detail": "the request's Host, Origin or target is not a name this listener answers to",
       "instance": "/v1/session",
       "code": "origin-refused",
       "schema_id": "urn:pigloros:gateway:v1:schema:problem",

@@ -48,8 +48,8 @@ piglor-gateway serve --profile gateway-mode-local-v1 \
 ```
 
 A name is a host without a scheme or port: ASCII letters, digits, `-`, `.` and `_`, not starting
-with `-`, or an IPv6 address in brackets. Binding another loopback address, such as `127.0.0.2`,
-also needs that address listed. The non-loopback (spectator)
+with `-`, or an IPv6 address in brackets, which matches any spelling of the same address. Binding
+another loopback address, such as `127.0.0.2`, also needs that address listed. The non-loopback (spectator)
 listener does not check these headers.
 
 ### Execution mode

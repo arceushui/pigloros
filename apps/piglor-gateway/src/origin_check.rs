@@ -31,7 +31,7 @@ impl FromStr for ListedHostV1 {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         is_host(value)
-            .then(|| Self(value.to_ascii_lowercase()))
+            .then(|| Self(canonical_host(value)))
             .ok_or(ListedHostErrorV1)
     }
 }
@@ -40,19 +40,27 @@ impl FromStr for ListedHostV1 {
 ///
 /// A leading `-` is refused, so a flag given where the name is missing is not taken as one.
 fn is_host(value: &str) -> bool {
-    value.strip_prefix('[').map_or_else(
-        || {
-            !value.is_empty()
-                && !value.starts_with('-')
-                && value
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"-._".contains(&byte))
-        },
-        |literal| {
-            literal
-                .strip_suffix(']')
-                .is_some_and(|address| address.parse::<Ipv6Addr>().is_ok())
-        },
+    if value.starts_with('[') {
+        ipv6_literal(value).is_some()
+    } else {
+        !value.is_empty()
+            && !value.starts_with('-')
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-._".contains(&byte))
+    }
+}
+
+/// The address of a bracketed IPv6 literal.
+fn ipv6_literal(host: &str) -> Option<Ipv6Addr> {
+    host.strip_prefix('[')?.strip_suffix(']')?.parse().ok()
+}
+
+/// `host` as it is compared: an IPv6 address in one spelling, any other host in lower case.
+fn canonical_host(host: &str) -> String {
+    ipv6_literal(host).map_or_else(
+        || host.to_ascii_lowercase(),
+        |address| format!("[{address}]"),
     )
 }
 
@@ -68,7 +76,7 @@ pub(crate) async fn refuse_foreign_origin(
         ProblemV1::new(
             ProblemCodeV1::OriginRefused,
             StatusCode::FORBIDDEN,
-            "the request's Host or Origin is not a name this listener answers to",
+            "the request's Host, Origin or target is not a name this listener answers to",
         )
         .into_response()
     }
@@ -99,12 +107,11 @@ fn addresses_listener(
 
 /// Whether the host of `authority` is a loopback or a listed name; the port is not compared.
 fn names_listener(authority: &str, listed: &BTreeSet<ListedHostV1>) -> bool {
-    host_name(authority).is_some_and(|name| {
-        LOOPBACK_HOSTS
-            .into_iter()
-            .chain(listed.iter().map(|host| host.0.as_str()))
-            .any(|known| known.eq_ignore_ascii_case(name))
-    })
+    host_name(authority)
+        .map(canonical_host)
+        .is_some_and(|name| {
+            LOOPBACK_HOSTS.contains(&name.as_str()) || listed.contains(&ListedHostV1(name))
+        })
 }
 
 /// The host of `host[:port]`, or `None` when what follows the host is not a port.
@@ -180,6 +187,8 @@ mod tests {
             ("127.0.0.1:65535", StatusCode::OK),
             ("[::1]", StatusCode::OK),
             ("[::1]:18080", StatusCode::OK),
+            ("[0:0:0:0:0:0:0:1]", StatusCode::OK),
+            ("[::2]", StatusCode::FORBIDDEN),
             ("rebound.example", StatusCode::FORBIDDEN),
             ("rebound.example:8080", StatusCode::FORBIDDEN),
             ("localhost.rebound.example", StatusCode::FORBIDDEN),
@@ -343,6 +352,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_listed_ipv6_address_matches_in_any_spelling() -> TestResult {
+        for (name, spellings) in [
+            ("[fd00:0:0::1]", ["[fd00::1]:8080", "[FD00:0:0:0:0:0:0:1]"]),
+            ("[fd00::1]", ["[fd00:0:0::1]", "[fd00::0001]:80"]),
+            (
+                "[::ffff:10.0.0.1]",
+                ["[::ffff:a00:1]:8080", "[::ffff:10.0.0.1]"],
+            ),
+            (
+                "[::ffff:a00:1]",
+                ["[::ffff:10.0.0.1]:8080", "[::FFFF:A00:1]"],
+            ),
+        ] {
+            let names = listed(&[name])?;
+            let app = router_for_addr("127.0.0.1:0".parse()?, memory_state()?, &names);
+            for host in spellings {
+                let headers = [(header::HOST, host.as_bytes())];
+                assert_eq!(
+                    status(&app, "/v1/ledger", &headers).await?,
+                    StatusCode::OK,
+                    "{name} {host}"
+                );
+            }
+            // Neither another address nor the IPv4 address a mapped literal carries.
+            for host in ["[fd00::2]", "10.0.0.1"] {
+                let headers = [(header::HOST, host.as_bytes())];
+                assert_eq!(
+                    status(&app, "/v1/ledger", &headers).await?,
+                    StatusCode::FORBIDDEN,
+                    "{name} {host}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_refusal_is_the_origin_refused_problem_of_the_route() -> TestResult {
         let app = router(memory_state()?);
         for (method, uri, instance) in [
@@ -374,7 +420,7 @@ mod tests {
                     "type": "urn:pigloros:gateway:v1:problem:origin-refused",
                     "title": "Origin refused",
                     "status": 403,
-                    "detail": "the request's Host or Origin is not a name this listener answers to",
+                    "detail": "the request's Host, Origin or target is not a name this listener answers to",
                     "instance": instance,
                     "code": "origin-refused",
                     "schema_id": "urn:pigloros:gateway:v1:schema:problem",

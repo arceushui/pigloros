@@ -44,7 +44,7 @@
             }
           },
           "403": {
-            "description": "`origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -104,7 +104,7 @@
             }
           },
           "403": {
-            "description": "`origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -184,7 +184,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized`: ledger writes are disabled. Also `origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`unauthorized`: ledger writes are disabled. Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -315,7 +315,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized` (no grant covers the actor and operation) or `revoked`. Also `origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`unauthorized` (no grant covers the actor and operation) or `revoked`. Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -470,7 +470,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized`. Also `origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`unauthorized`. Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -658,7 +658,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized`. Also `origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`unauthorized`. Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -822,7 +822,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized` (no grant covers the actor and operation, or the signal's `entity_id` is not the `x-piglor-actor-entity` actor) or `revoked`. Also `origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`unauthorized` (no grant covers the actor and operation, or the signal's `entity_id` is not the `x-piglor-actor-entity` actor) or `revoked`. Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -933,7 +933,7 @@
             }
           },
           "403": {
-            "description": "`origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -1025,7 +1025,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized` (no grant covers the actor and `session.read`) or `revoked` (the session authority was revoked or expired). Also `origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`unauthorized` (no grant covers the actor and `session.read`) or `revoked` (the session authority was revoked or expired). Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -1175,7 +1175,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized` (including a `persona` participant the Principal's grant does not cover), `revoked` or `consent-invalid` (a `privacy_export_ref` that names no consent granted to the Principal). The consent is checked before an exact retry is answered, so a retry after the consent was revoked is `403 revoked` (fail-closed). Also `origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`unauthorized` (including a `persona` participant the Principal's grant does not cover), `revoked` or `consent-invalid` (a `privacy_export_ref` that names no consent granted to the Principal). The consent is checked before an exact retry is answered, so a retry after the consent was revoked is `403 revoked` (fail-closed). Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -1367,7 +1367,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized`, `revoked` or `consent-invalid`, as for `createScenarioRoom`. The consent is checked before an exact retry is answered, so a retry after the consent was revoked is `403 revoked` (fail-closed). Also `origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`unauthorized`, `revoked` or `consent-invalid`, as for `createScenarioRoom`. The consent is checked before an exact retry is answered, so a retry after the consent was revoked is `403 revoked` (fail-closed). Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -1564,7 +1564,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized` or `revoked`: the authority decision precedes any lookup. Also `origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`unauthorized` or `revoked`: the authority decision precedes any lookup. Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -1711,7 +1711,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized` (no grant covers the actor and `preference.create`) or `revoked`; or `deleted`, retryable `false`: an erasure request of the subject holds it at or past its access freeze, so no revision of the subject is created until the request leaves that held state: its receipt, its rejection, or the revocation of the bundle it is pinned to. A failed attempt alone does not end it. Also `origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`unauthorized` (no grant covers the actor and `preference.create`) or `revoked`; or `deleted`, retryable `false`: an erasure request of the subject holds it at or past its access freeze, so no revision of the subject is created until the request leaves that held state: its receipt, its rejection, or the revocation of the bundle it is pinned to. A failed attempt alone does not end it. Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -1902,7 +1902,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized` (no grant covers the actor and `preference.read`) or `revoked`. Also `origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`unauthorized` (no grant covers the actor and `preference.read`) or `revoked`. Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -2085,7 +2085,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized` (no grant covers the actor and `option-spec.create`) or `revoked`; or `deleted`, retryable `false`: an erasure request of the subject holds it at or past its access freeze, so no revision of the subject is created until the request leaves that held state: its receipt, its rejection, or the revocation of the bundle it is pinned to. A failed attempt alone does not end it. Also `origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`unauthorized` (no grant covers the actor and `option-spec.create`) or `revoked`; or `deleted`, retryable `false`: an erasure request of the subject holds it at or past its access freeze, so no revision of the subject is created until the request leaves that held state: its receipt, its rejection, or the revocation of the bundle it is pinned to. A failed attempt alone does not end it. Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -2276,7 +2276,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized` (no grant covers the actor and `option-spec.read`) or `revoked`. Also `origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`unauthorized` (no grant covers the actor and `option-spec.read`) or `revoked`. Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -2444,7 +2444,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized`, `consent-invalid` or `revoked`: the grant, or the bound room's `privacy_export_ref` consent, checked under the operation's permit. The consent is checked before an exact retry is answered, so a retry after the consent was revoked is `403 revoked`. Also `origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`unauthorized`, `consent-invalid` or `revoked`: the grant, or the bound room's `privacy_export_ref` consent, checked under the operation's permit. The consent is checked before an exact retry is answered, so a retry after the consent was revoked is `403 revoked`. Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -2647,7 +2647,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized`, `consent-invalid` or `revoked`: the grant, or the preview's bound room consent. Also `origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`unauthorized`, `consent-invalid` or `revoked`: the grant, or the preview's bound room consent. Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -2824,7 +2824,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized`, `revoked` or `deleted`: the grant or the preview's consent, or the factual Timeline was erased. The consent is checked before an exact retry is answered, so a retry after the consent was revoked is `403 revoked`. Also `origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`unauthorized`, `revoked` or `deleted`: the grant or the preview's consent, or the factual Timeline was erased. The consent is checked before an exact retry is answered, so a retry after the consent was revoked is `403 revoked`. Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -3043,7 +3043,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized`, `revoked` or `deleted`: the grant `timeline.projection.read`, or the Timeline was erased. Also `origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`unauthorized`, `revoked` or `deleted`: the grant `timeline.projection.read`, or the Timeline was erased. Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -3244,7 +3244,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized`, `consent-invalid` or `revoked`: a consent the request names is missing, revoked, or lacks Fork permission, also for an exact retry. Also `origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`unauthorized`, `consent-invalid` or `revoked`: a consent the request names is missing, revoked, or lacks Fork permission, also for an exact retry. Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -3490,7 +3490,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized`, `consent-invalid` or `revoked`: a consent the request names is missing, revoked, or lacks Fork permission, also for an exact retry. A non-empty `measures` also needs the World-action decision on `parent_cut.timeline_id` that shows Projection values (`unauthorized`). Also `origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`unauthorized`, `consent-invalid` or `revoked`: a consent the request names is missing, revoked, or lacks Fork permission, also for an exact retry. A non-empty `measures` also needs the World-action decision on `parent_cut.timeline_id` that shows Projection values (`unauthorized`). Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -3738,7 +3738,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized`, `consent-invalid` or `revoked`: a consent the resource stored is missing or revoked. Also `origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`unauthorized`, `consent-invalid` or `revoked`: a consent the resource stored is missing or revoked. Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -3896,7 +3896,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized`, `consent-invalid` or `revoked`: a consent the resource stored is missing or revoked. Also `origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`unauthorized`, `consent-invalid` or `revoked`: a consent the resource stored is missing or revoked. Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -4054,7 +4054,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized`, `consent-invalid` or `revoked`: a consent the resource stored is missing or revoked. Also `origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`unauthorized`, `consent-invalid` or `revoked`: a consent the resource stored is missing or revoked. Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -4222,7 +4222,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized`, `consent-invalid` or `revoked`: the export's consent is missing or revoked, also for an exact retry. Also `origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`unauthorized`, `consent-invalid` or `revoked`: the export's consent is missing or revoked, also for an exact retry. Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -4440,7 +4440,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized`, `consent-invalid` or `revoked`: a consent the resource stored is missing or revoked. Also `origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`unauthorized`, `consent-invalid` or `revoked`: a consent the resource stored is missing or revoked. Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -4592,7 +4592,7 @@
             }
           },
           "403": {
-            "description": "`origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -4739,7 +4739,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized` (no grant covers the actor and `consent.revoke`) or `revoked` (the Principal's grant was revoked or expired). Also `origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`unauthorized` (no grant covers the actor and `consent.revoke`) or `revoked` (the Principal's grant was revoked or expired). Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -4922,7 +4922,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized` (no grant covers the actor and `erasure.request`) or `revoked` (the Principal's grant was revoked or expired). Also `origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`unauthorized` (no grant covers the actor and `erasure.request`) or `revoked` (the Principal's grant was revoked or expired). Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -5080,7 +5080,7 @@
             }
           },
           "403": {
-            "description": "`origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -5242,7 +5242,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized`, `consent-invalid` or `revoked`. Also `origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`unauthorized`, `consent-invalid` or `revoked`. Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -5448,7 +5448,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized` or `revoked` (the Principal's grant). Also `origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`unauthorized` or `revoked` (the Principal's grant). Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -5640,7 +5640,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized`, `revoked` or `consent-invalid` (the consent the export was created under), or `deleted` (the member's evidence is erased or frozen). Also `origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`unauthorized`, `revoked` or `consent-invalid` (the consent the export was created under), or `deleted` (the member's evidence is erased or frozen). Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"

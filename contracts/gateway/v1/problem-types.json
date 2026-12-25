@@ -258,7 +258,7 @@
       "statuses": [
         403
       ],
-      "description": "The loopback listener does not answer to the request's Host or Origin. The body was not read and nothing was recorded. Address the Gateway by a loopback name, or ask the operator to list the name; a retry alone never succeeds."
+      "description": "The loopback listener does not answer to the request's Host, Origin or absolute-form target. The body was not read and nothing was recorded. Address the Gateway by a loopback name, or ask the operator to list the name; a retry alone never succeeds."
     }
   ]
 }

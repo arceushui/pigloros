@@ -50,7 +50,7 @@
             "$ref": "#/components/responses/Problem"
           },
           "403": {
-            "description": "`origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -95,7 +95,7 @@
             "$ref": "#/components/responses/Problem"
           },
           "403": {
-            "description": "`origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -945,7 +945,7 @@
             "$ref": "#/components/responses/Problem"
           },
           "403": {
-            "description": "`origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -2851,7 +2851,7 @@
             }
           },
           "403": {
-            "description": "`origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "description": "`origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
