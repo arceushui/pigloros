@@ -10,14 +10,15 @@ use pos_core::{
     AuthorityPersistenceErrorV1, AuthorityPersistencePortV1, ConsentRevokedV1, CoreError, EntityId,
     ErasureErrorV1, ErasureLifecycleV1, ErasurePersistencePortV1, ErasureReferenceV1,
     ErasureRequestV1, ErasureScopeV1, Event, EventDraft, Hash, LocalErasureAuthorizationV1,
-    LocalErasureIdempotencyV1, PreparedErasureCasV1, ResidentEndCauseV1, ResidentEndedGrantV1,
-    ResidentErasureClassV1, ResidentErasureIdentityV1, ResidentFileNoteV1, ResidentGrantRefV1,
-    ResidentGrantStandingV1, ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyRowV1,
-    ResidentKeyStateV1, ResidentKeyStoreErrorV1, ResidentLogGrantV1, ResidentLoggedErasureV1,
-    ResidentNotedFileV1, ResidentRecordV1, ResidentRepeatNoteV1, ResidentRepeatV1,
-    ResidentRetentionEndV1, ResidentStartActionsV1, ResidentStartFactsV1, ResidentStartQueryV1,
-    ResidentStoredErasureV1, ResidentWithdrawnV1, StoredErasureManifestV1, TimelineId, WallTime,
-    EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
+    LocalErasureIdempotencyV1, PreparedErasureCasV1, ResidentDestructionReasonV1,
+    ResidentEndCauseV1, ResidentEndedGrantV1, ResidentErasureClassV1, ResidentErasureIdentityV1,
+    ResidentFileNoteV1, ResidentGrantRefV1, ResidentGrantStandingV1, ResidentHolderV1,
+    ResidentKeyAssignmentV1, ResidentKeyRowV1, ResidentKeyStateV1, ResidentKeyStoreErrorV1,
+    ResidentLogGrantV1, ResidentLoggedErasureV1, ResidentNotedFileV1, ResidentRecordV1,
+    ResidentRepeatNoteV1, ResidentRepeatV1, ResidentRetentionEndV1, ResidentStartActionsV1,
+    ResidentStartFactsV1, ResidentStartQueryV1, ResidentStoredErasureV1, ResidentWithdrawnV1,
+    StoredErasureManifestV1, TimelineId, WallTime, EVENT_TYPE_CONSENT_GRANTED_V1,
+    EVENT_TYPE_CONSENT_REVOKED_V1,
 };
 
 /// Key rows, by key id.
@@ -167,6 +168,7 @@ pub(crate) fn assign(
         kept_out_of_copy,
         state: ResidentKeyStateV1::Active,
         lost: false,
+        reason: None,
     };
     save(records, KEY, &key_id, &row)
 }
@@ -177,16 +179,86 @@ fn standalone_row(records: &impl ResidentRecordsV1, key_id: [u8; 16]) -> Outcome
     ensure_standalone_resident_role_v1(row.assignment.role()).map(|()| row)
 }
 
-pub(crate) fn advance(
+fn destroy(records: &mut impl ResidentRecordsV1, row: ResidentKeyRowV1) -> Outcome<()> {
+    let destroyed = ResidentKeyRowV1 {
+        state: ResidentKeyStateV1::Destroyed,
+        ..row
+    };
+    save(records, KEY, &row.key_id, &destroyed)
+}
+
+/// Whether the store has recorded `reason` and it covers the key of `row`.
+fn covers(
+    records: &impl ResidentRecordsV1,
+    host: &impl ResidentHostV1,
+    row: &ResidentKeyRowV1,
+    reason: ResidentDestructionReasonV1,
+) -> Outcome<bool> {
+    match reason {
+        ResidentDestructionReasonV1::Erasure(request) => {
+            frozen_erasures(records, host).map(|frozen| {
+                frozen.iter().any(|erasure| {
+                    erasure.identity.request == request
+                        && erasure.identity.class == ResidentErasureClassV1::PrivateSubjectData
+                        && row.assignment.person() == Some(erasure.identity.person)
+                })
+            })
+        }
+        ResidentDestructionReasonV1::GrantEnding(grant) => {
+            load(records, GRANT_ENDING, &grant_key(grant)).map(|ended| {
+                ended.is_some_and(|ended: ResidentEndedGrantV1| {
+                    row.assignment.grant() == Some((grant, ended.grant_digest))
+                })
+            })
+        }
+        ResidentDestructionReasonV1::RetentionEnding(room) => {
+            has(records, RETENTION_ENDING, &room.inner().to_bytes())
+                .map(|noted| noted && row.assignment.room() == Some(room))
+        }
+    }
+}
+
+pub(crate) fn begin_destruction(
     records: &mut impl ResidentRecordsV1,
+    host: &impl ResidentHostV1,
     key_id: [u8; 16],
-    state: ResidentKeyStateV1,
+    reason: ResidentDestructionReasonV1,
 ) -> Outcome<()> {
     let row = standalone_row(records, key_id)?;
-    if state < row.state {
+    if let Some(noted) = row.reason {
+        return (noted == reason)
+            .then_some(())
+            .ok_or(ResidentKeyStoreErrorV1::Conflict);
+    }
+    if row.state == ResidentKeyStateV1::Destroyed {
         return Err(ResidentKeyStoreErrorV1::BackwardState);
     }
-    save(records, KEY, &key_id, &ResidentKeyRowV1 { state, ..row })
+    if !covers(records, host, &row, reason)? {
+        return Err(ResidentKeyStoreErrorV1::NoDestructionReason);
+    }
+    let pending = ResidentKeyRowV1 {
+        state: ResidentKeyStateV1::DestructionPending,
+        reason: Some(reason),
+        ..row
+    };
+    save(records, KEY, &key_id, &pending)
+}
+
+pub(crate) fn finish_destruction(
+    records: &mut impl ResidentRecordsV1,
+    key_id: [u8; 16],
+) -> Outcome<()> {
+    let row = standalone_row(records, key_id)?;
+    if row.state == ResidentKeyStateV1::Active {
+        return Err(ResidentKeyStoreErrorV1::NoDestructionReason);
+    }
+    destroy(records, row)
+}
+
+/// Destroy a key that the key file's deletion log names. The log entry is the
+/// reason, so the row needs no recorded one.
+fn destroy_logged(records: &mut impl ResidentRecordsV1, key_id: [u8; 16]) -> Outcome<()> {
+    standalone_row(records, key_id).and_then(|row| destroy(records, row))
 }
 
 pub(crate) fn record_lost(records: &mut impl ResidentRecordsV1, key_id: [u8; 16]) -> Outcome<()> {
@@ -472,31 +544,32 @@ pub(crate) fn end_retention(
     records: &mut impl ResidentRecordsV1,
     room: EntityId,
     reading: Option<WallTime>,
-) -> Outcome<Option<ResidentRetentionEndV1>> {
+) -> Outcome<ResidentRetentionEndV1> {
     let room_key = room.inner().to_bytes();
     if let Some(ended) = load(records, RETENTION_ENDING, &room_key)? {
-        return Ok(Some(ended));
+        return Ok(ended);
     }
     let mut rows = key_rows(records)?;
     rows.retain(|row| {
         row.assignment.room() == Some(room) && row.state != ResidentKeyStateV1::Destroyed
     });
-    if rows.is_empty() {
-        return Ok(None);
-    }
-    rows.iter().try_for_each(|row| {
-        let pending = ResidentKeyRowV1 {
-            state: ResidentKeyStateV1::DestructionPending,
-            ..*row
-        };
-        save(records, KEY, &row.key_id, &pending)
-    })?;
+    let reason = Some(ResidentDestructionReasonV1::RetentionEnding(room));
+    rows.iter()
+        .filter(|row| row.state == ResidentKeyStateV1::Active)
+        .try_for_each(|row| {
+            let pending = ResidentKeyRowV1 {
+                state: ResidentKeyStateV1::DestructionPending,
+                reason,
+                ..*row
+            };
+            save(records, KEY, &row.key_id, &pending)
+        })?;
     let ended = ResidentRetentionEndV1 {
         room,
         time: new_time(records, reading)?,
         keys: rows.iter().map(|row| row.key_id).collect(),
     };
-    save(records, RETENTION_ENDING, &room_key, &ended).map(|()| Some(ended))
+    save(records, RETENTION_ENDING, &room_key, &ended).map(|()| ended)
 }
 
 fn refused(error: &dyn std::fmt::Display) -> CoreError {
@@ -637,7 +710,7 @@ pub(crate) fn apply_start(
     actions
         .destroyed
         .iter()
-        .try_for_each(|key_id| advance(records, *key_id, ResidentKeyStateV1::Destroyed))?;
+        .try_for_each(|key_id| destroy_logged(records, *key_id))?;
     actions
         .lost
         .iter()
@@ -669,13 +742,22 @@ macro_rules! resident_key_store_port {
                 })
             }
 
-            fn advance_resident_key(
+            fn begin_resident_key_destruction(
                 &mut self,
                 key_id: [u8; 16],
-                state: pos_core::ResidentKeyStateV1,
+                reason: pos_core::ResidentDestructionReasonV1,
+            ) -> Result<(), pos_core::ResidentKeyStoreErrorV1> {
+                self.resident_write(|records, store| {
+                    crate::resident_keys::begin_destruction(records, store, key_id, reason)
+                })
+            }
+
+            fn finish_resident_key_destruction(
+                &mut self,
+                key_id: [u8; 16],
             ) -> Result<(), pos_core::ResidentKeyStoreErrorV1> {
                 self.resident_write(|records, _| {
-                    crate::resident_keys::advance(records, key_id, state)
+                    crate::resident_keys::finish_destruction(records, key_id)
                 })
             }
 
@@ -764,8 +846,7 @@ macro_rules! resident_key_store_port {
             fn end_resident_room_retention(
                 &mut self,
                 room: pos_core::EntityId,
-            ) -> Result<Option<pos_core::ResidentRetentionEndV1>, pos_core::ResidentKeyStoreErrorV1>
-            {
+            ) -> Result<pos_core::ResidentRetentionEndV1, pos_core::ResidentKeyStoreErrorV1> {
                 let reading = self.resident_reading();
                 self.resident_write(|records, _| {
                     crate::resident_keys::end_retention(records, room, reading)

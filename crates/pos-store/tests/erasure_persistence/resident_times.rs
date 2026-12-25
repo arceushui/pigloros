@@ -312,13 +312,13 @@ fn check_every_time_is_higher<S: Store>(mut store: S, clock: &SetClock) -> TestR
     for (room, reading, time) in readings {
         clock.set(reading);
         let ended = store.end_resident_room_retention(entity(room))?;
-        assert_eq!(ended.map(|ended| ended.time), Some(micros(time)), "{room}");
+        assert_eq!(ended.time, micros(time), "{room}");
     }
     store.raise_resident_highest_time(micros(last + 100))?;
     store.raise_resident_highest_time(micros(1))?;
     clock.set(2);
     let ended = store.end_resident_room_retention(entity(8))?;
-    assert_eq!(ended.map(|ended| ended.time), Some(micros(last + 101)));
+    assert_eq!(ended.time, micros(last + 101));
     Ok(())
 }
 

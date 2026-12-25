@@ -7,9 +7,9 @@ use pos_core::{
     error::CoreError, AppendDedupScope, CanonicalBytes, ConsentAppendPermit,
     ConsentAppendRefusalV1, ConsentAuthority, ConsentAuthorityOriginV1, ConsentRevokedV1, EntityId,
     ErasureContainmentGateV1, EventDraft, EventId, EventStore as _, Hash, Kind, ResidentEndCauseV1,
-    ResidentGrantRefV1, ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyStateV1,
-    ResidentKeyStoreErrorV1, ResidentKeyStorePortV1 as _, ResidentLogGrantV1, ResidentStartQueryV1,
-    Seq, TimelineId, WallTime, EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
+    ResidentGrantRefV1, ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyStoreErrorV1,
+    ResidentKeyStorePortV1 as _, ResidentLogGrantV1, ResidentStartQueryV1, Seq, TimelineId,
+    WallTime, EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
 };
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use ulid::Ulid;
@@ -326,7 +326,7 @@ fn a_named_grant_on_an_unreadable_timeline_is_unavailable() -> TestResult {
 fn a_denied_delete_or_savepoint_is_unavailable() -> TestResult {
     let mut store = SqliteStore::open_in_memory()?;
     store.assign_resident_key([1; 16], ASSIGNMENT, false)?;
-    store.advance_resident_key([1; 16], ResidentKeyStateV1::Destroyed)?;
+    store.record_resident_key_lost([1; 16])?;
     store.conn.execute_batch(
         "CREATE TRIGGER deny_erase BEFORE DELETE ON resident_records
          BEGIN SELECT RAISE(ABORT, 'denied'); END",
