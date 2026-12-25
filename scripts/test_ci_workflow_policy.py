@@ -4090,6 +4090,9 @@ def simulate_jobs(jobs: dict, *, event: str, tested: str) -> dict[str, str]:
     return results
 
 
+MUTATION_SHARD_MATRIX = "${{ fromJSON(needs.mutation-plan.outputs.matrix) }}"
+
+
 def run_job_names(job_id: str, job: dict) -> list[str]:
     """The names GitHub gives this job's entries in a run."""
     name = job.get("name", job_id)
@@ -4108,11 +4111,10 @@ def run_job_names(job_id: str, job: dict) -> list[str]:
     names = [name]
     for key, values in matrix.items():
         placeholder = "${{ matrix." + key + " }}"
-        # A job output decides this matrix, so there are no names to expand.
-        # The unexpanded name is no left-out job, so the exact-list test fails
-        # if such a job is ever left out.
-        if (len(matrix) == 1 and isinstance(values, str)
-                and values.startswith("${{ fromJSON(") and placeholder in name):
+        # The mutation plan decides this matrix, so there are no names to
+        # expand. The unexpanded name is no left-out job, so the exact-list
+        # test fails if such a job is ever left out.
+        if len(matrix) == 1 and values == MUTATION_SHARD_MATRIX and placeholder in name:
             return [name]
         if not isinstance(values, list) or key in ("include", "exclude") or placeholder not in name:
             raise AssertionError(f"cannot expand the matrix of {job_id}")
@@ -4239,21 +4241,22 @@ class TestedPushTests(unittest.TestCase):
         self.assertIn(main_run_scope.SOAK_JOB, native)
         self.assertEqual(main_run_scope.SOAK_JOB.split(" / ")[1], "readiness-soak")
 
-    def test_only_an_output_matrix_keeps_its_name_unexpanded(self) -> None:
+    def test_only_the_mutation_shard_matrix_keeps_its_name_unexpanded(self) -> None:
         name = "shard (${{ matrix.shard }})"
 
-        def names(values: object, label: str = name) -> list[str]:
-            return run_job_names(
-                "job", {"name": label, "strategy": {"matrix": {"shard": values}}})
+        def names(matrix: dict, label: str = name) -> list[str]:
+            return run_job_names("job", {"name": label, "strategy": {"matrix": matrix}})
 
-        self.assertEqual(names("${{ fromJSON(needs.plan.outputs.matrix) }}"), [name])
-        for values, label in (
-            ("${{ needs.plan.outputs.matrix }}", name),
-            ("${{ fromJSON(needs.plan.outputs.matrix) }}", "shard"),
+        self.assertEqual(names({"shard": MUTATION_SHARD_MATRIX}), [name])
+        for case, matrix, label in (
+            ("another job's output",
+             {"shard": "${{ fromJSON(needs.plan.outputs.matrix) }}"}, name),
+            ("a second key", {"shard": MUTATION_SHARD_MATRIX, "os": ["linux"]}, name),
+            ("no placeholder", {"shard": MUTATION_SHARD_MATRIX}, "shard"),
         ):
-            with self.subTest(values=values, label=label):
+            with self.subTest(case=case):
                 with self.assertRaisesRegex(AssertionError, "cannot expand"):
-                    names(values, label)
+                    names(matrix, label)
 
     def test_no_left_out_job_depends_on_the_event_or_ref(self) -> None:
         checked = []

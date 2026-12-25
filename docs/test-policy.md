@@ -55,7 +55,7 @@ a caught mutant. The aggregate gate requires the plan, the shared baseline, the
 canary, and every planned shard. Manual workflow dispatch has the same requirement. The
 separate baseline has the normal test job's 30-minute limit. Mutant test limits
 are 240 seconds, build limits are 600 seconds, and the shard watchdog is 60
-minutes. The test limit also bounds each shard's unmutated baseline, and
+minutes. The test limit also bounds each run's unmutated baseline, and
 pos-store's suite takes about 120
 seconds or more (mutation run 44010869119 timed out its baseline at the former
 120-second limit). `scripts/test_mutation_workflow_policy.py`
