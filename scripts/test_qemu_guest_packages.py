@@ -44,7 +44,7 @@ ITEM = re.compile(r'(?:pub(?:\([^)]*\))?\s+)?(?:(?:unsafe|async|extern(?:\s+"[^"
 PATH_ATTRIBUTE = re.compile(r'#\[path = "([^"]+)"\]')
 # Comments and literals are matched so that only code is left for ``code``: every
 # ``include*!`` and every attribute that may name a path.
-CODE = re.compile(r"""//[^\n]*|/\*.*?\*/|(?<!\w)b?r(\#*)".*?"\1|"(?:[^"\\]|\\.)*"|'(?:[^'\\\n]|\\[^'\n]+)'
+CODE = re.compile(r"""//[^\n]*|/\*.*?\*/|(?<!\w)b?r(\#*)".*?"\1|"(?:[^"\\]|\\.)*"|'(?:[^'\\\n]|\\.[^'\n]*)'
                   |(?P<code>\binclude(?:_str|_bytes)?!\s*[(\[{]|\#!?\[\s*(?:path|cfg_attr)\b)""",
                   re.DOTALL | re.VERBOSE)
 STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
@@ -310,11 +310,31 @@ class Workspace:
             else:
                 activated.add(value)
         activated.update(key for key, _, weak in forwarded if not weak)
+        # ``key/feature`` on an optional dependency also enables the feature ``key``.
+        optional = self.optional_dependencies(path)
+        for key, _, weak in forwarded:
+            if not weak and key in optional and key in table and key not in seen:
+                return self.resolve(path, {*features, key})
         return seen, activated, forwarded
 
+    def optional_dependencies(self, path: str) -> set[str]:
+        manifest = self.manifests[path]
+        return {
+            key
+            for content in [manifest, *manifest.get("target", {}).values()]
+            for name in ("dependencies", "build-dependencies")
+            for key, spec in content.get(name, {}).items()
+            if isinstance(spec, dict) and spec.get("optional")
+        }
+
     def expand_features(self, node: tuple[str, bool], features: set[str]) -> frozenset[str]:
-        seen, activated, _ = self.resolve(node[0], features)
-        return frozenset(value for value in seen | activated if ":" not in value and "/" not in value)
+        seen, _, forwarded = self.resolve(node[0], features)
+        table = self.manifests[node[0]].get("features", {})
+        named = {value[4:] for values in table.values() for value in values
+                 if value.startswith("dep:")}
+        implicit = self.optional_dependencies(node[0]) - named
+        enabled = seen | {key for key, _, weak in forwarded if not weak}
+        return frozenset((seen & table.keys()) | (enabled & implicit))
 
     def expand(self, node: tuple[str, bool], features: set[str], architecture: str):
         path, host = node
@@ -338,7 +358,7 @@ def production(text: str, architecture: str, features: frozenset[str]):
         if any(low <= start < high for low, high in removed):
             continue
         opening = found.end() - 1
-        predicate = text[opening + 1:closing(masked, opening) - 1]
+        predicate = mask_comments(text[opening + 1:closing(masked, opening) - 1])
         if evaluate(predicate, architecture, features) is not False:
             continue
         index = closing(masked, masked.index("[", start))
@@ -431,11 +451,12 @@ def outside_reads(root: pathlib.Path, package: str, architecture: str,
         (name, text, None)
         for name, text in build_sources(root, package, architecture, features).items()
     ]
-    scanned = {name for name, _, _ in pending}
+    # A file under src/ is walked again with its directory when a path loads it.
+    walked = {(name, directory) for name, _, directory in pending}
 
     def follow(target: str, directory: str) -> None:
-        if target not in scanned:
-            scanned.add(target)
+        if (target, directory) not in walked:
+            walked.add((target, directory))
             source = (root / target).read_text(encoding="utf-8")
             pending.append((target, production(source, architecture, features)[0], directory))
 
@@ -698,6 +719,53 @@ mod inline {
         self.write("deploy/guest.nix", GUEST % '        features = [ "extra" ];\n')
         self.lane += ["crates/loud/**", "crates/optional/**"]
         self.assertEqual(self.check(), ({"data/a.txt"}, set()))
+
+    def test_a_file_loaded_by_path_has_its_modules_resolved_beside_it(self) -> None:
+        self.write("contracts/a.txt", "")
+        self.write("apps/app/src/lib.rs",
+                   '#[cfg(test)]\n#[path = "m/declaration.rs"]\nmod declaration;\n')
+        self.write("apps/app/build.rs", '#[path = "src/m/compiler.rs"]\nmod compiler;\n')
+        self.write("apps/app/src/m/compiler.rs", "mod declaration;\n")
+        self.write("apps/app/src/m/declaration.rs", 'include_str!("../../../../contracts/a.txt");\n')
+        self.lane.append("contracts/a.txt")
+        self.assertEqual(self.check(), (set(), set()))
+
+    def test_only_the_features_cargo_enables_are_set(self) -> None:
+        self.package("crates/core", "core", """\
+[features]
+loud = ["dep:hidden"]
+on = ["serde/derive", "tokio/rt", "weak?/std", "hidden/std"]
+tokio = ["plain"]
+plain = []
+[dependencies]
+hidden = { version = "1", optional = true }
+serde = { version = "1", optional = true }
+tokio = { version = "1", optional = true }
+weak = { version = "1", optional = true }
+""")
+        members = Workspace(self.root)
+        for features, expected in (
+            ({"default"}, set()),
+            ({"loud"}, {"loud"}),
+            ({"on"}, {"on", "serde", "tokio", "plain"}),
+            ({"weak"}, {"weak"}),
+        ):
+            with self.subTest(features=features):
+                self.assertEqual(members.expand_features(("crates/core", False), features), expected)
+
+    def test_a_comment_in_a_predicate_is_not_evaluated(self) -> None:
+        self.write("contracts/a.txt", "")
+        self.write("apps/app/src/lib.rs", '#[cfg(all(/* not, test, */ unix))]\n'
+                   'const A: &str = include_str!("../../../contracts/a.txt");\n')
+        self.lane.append("contracts/a.txt")
+        self.assertEqual(self.check(), (set(), set()))
+
+    def test_quote_character_literals_do_not_hide_an_include(self) -> None:
+        self.write("contracts/a.txt", "")
+        self.write("apps/app/src/lib.rs", "const Q: [char; 2] = ['\\'','\"'];\n"
+                   'const A: &str = include_str!("../../../contracts/a.txt");\n')
+        self.lane.append("contracts/a.txt")
+        self.assertEqual(self.check(), (set(), set()))
 
     def test_a_removed_block_ends_at_its_own_brace(self) -> None:
         for name in ("contracts/a.txt", "contracts/b.txt"):
