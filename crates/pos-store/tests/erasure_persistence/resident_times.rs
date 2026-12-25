@@ -473,3 +473,24 @@ fn a_frozen_request_without_a_time_is_returned_without_one() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn a_freeze_is_not_written_without_its_time() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("resident.sqlite3");
+    let location = path.to_str().ok_or("non-UTF-8 path")?;
+    let store = Rc::new(RefCell::new(SqliteStore::open(location)?));
+    let local = private(40, 41)?;
+    let mut coordinator = submitted(&store, &local)?;
+    rusqlite::Connection::open(&path)?.execute_batch(
+        "CREATE TRIGGER deny_time AFTER INSERT ON resident_records
+         WHEN NEW.kind = 3 BEGIN SELECT RAISE(ABORT, 'denied'); END",
+    )?;
+    let request = local.record.reference();
+    assert!(coordinator
+        .freeze_inventory(request, &transition())
+        .is_err());
+    assert_eq!(facts(&store)?.erasures, []);
+    assert_eq!(facts(&store)?.highest_time, micros(0));
+    Ok(())
+}
