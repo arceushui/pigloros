@@ -2322,12 +2322,27 @@ pub mod tests {
         credentials: &Path,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), ServeError> {
+        serve_composed_for_test(
+            world,
+            credentials,
+            fork_composition(&world.socket),
+            shutdown,
+        )
+        .await
+    }
+
+    async fn serve_composed_for_test(
+        world: &World,
+        credentials: &Path,
+        composition: GatewayServeCompositionV1,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(), ServeError> {
         serve_managed_local_fork_admission(
             ManagedLocalForkAdmissionV1 {
                 sqlite_path: world.path()?,
                 credential_directory: credentials,
                 profile: GatewayModeProfileIdV1::Local,
-                composition: fork_composition(&world.socket),
+                composition,
                 owntracks_owner_key: None,
                 ledger: LedgerConfig::new(None, false),
                 local_erasure_trust_state: None,
@@ -2387,6 +2402,50 @@ pub mod tests {
         })
         .await?;
         assert!(!world.socket.exists());
+        Ok(())
+    }
+
+    /// The status line `GET /v1/ledger` answers at `addr` to `host`.
+    fn ledger_status(addr: SocketAddr, host: &str) -> io::Result<String> {
+        let mut stream = std::net::TcpStream::connect(addr)?;
+        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+        write!(
+            stream,
+            "GET /v1/ledger HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+        )?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response)?;
+        Ok(response.lines().next().unwrap_or_default().to_owned())
+    }
+
+    #[tokio::test]
+    async fn the_managed_listener_answers_the_names_the_composition_lists() -> TestResult {
+        let world = unprovisioned_world()?;
+        let credentials = protected_credential_directory(world.runtime.path())?;
+        protected_credentials(&credentials, [7; 32], [8; 32])?;
+        bind_world(&world)?;
+        provision_local_fork_admission_authority(world.path()?, &credentials)?;
+        install_profile(&credentials, &profile_bytes(&[7])?)?;
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+        let mut composition = fork_composition(&world.socket);
+        composition.tcp_addr = addr;
+        composition.listed_hosts = std::iter::once("town.lan".parse()?).collect();
+        let (answered, answers) = std::sync::mpsc::channel();
+        // The listener is bound before the shutdown signal is first polled.
+        serve_composed_for_test(&world, &credentials, composition, async move {
+            let statuses = tokio::task::spawn_blocking(move || {
+                ["town.lan", "other.lan"].map(|host| ledger_status(addr, host).ok())
+            })
+            .await;
+            answered.send(statuses.ok()).ok();
+        })
+        .await?;
+        assert_eq!(
+            answers.recv()?,
+            Some(
+                ["HTTP/1.1 200 OK", "HTTP/1.1 403 Forbidden"].map(|status| Some(status.to_owned()))
+            )
+        );
         Ok(())
     }
 

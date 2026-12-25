@@ -8,11 +8,11 @@
 use crate::problem::{ProblemCodeV1, ProblemV1};
 use axum::{
     extract::{Request, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, uri::Authority, HeaderMap, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use std::{collections::BTreeSet, str::FromStr, sync::Arc};
+use std::{collections::BTreeSet, net::Ipv6Addr, str::FromStr, sync::Arc};
 
 /// The names every loopback listener answers to.
 const LOOPBACK_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "[::1]"];
@@ -30,10 +30,30 @@ impl FromStr for ListedHostV1 {
     type Err = ListedHostErrorV1;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        (!value.is_empty() && host_name(value) == Some(value))
+        is_host(value)
             .then(|| Self(value.to_ascii_lowercase()))
             .ok_or(ListedHostErrorV1)
     }
+}
+
+/// Whether `value` is a host name or a bracketed IPv6 address.
+///
+/// A leading `-` is refused, so a flag given where the name is missing is not taken as one.
+fn is_host(value: &str) -> bool {
+    value.strip_prefix('[').map_or_else(
+        || {
+            !value.is_empty()
+                && !value.starts_with('-')
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-._".contains(&byte))
+        },
+        |literal| {
+            literal
+                .strip_suffix(']')
+                .is_some_and(|address| address.parse::<Ipv6Addr>().is_ok())
+        },
+    )
 }
 
 /// Answer `403 origin-refused` to a request that does not address this listener.
@@ -42,7 +62,7 @@ pub(crate) async fn refuse_foreign_origin(
     request: Request,
     next: Next,
 ) -> Response {
-    if addresses_listener(request.headers(), &listed) {
+    if addresses_listener(request.uri().authority(), request.headers(), &listed) {
         next.run(request).await
     } else {
         ProblemV1::new(
@@ -54,13 +74,19 @@ pub(crate) async fn refuse_foreign_origin(
     }
 }
 
-/// Whether there is exactly one `Host` and every `Origin` names the listener, as `Host` does.
-fn addresses_listener(headers: &HeaderMap, listed: &BTreeSet<ListedHostV1>) -> bool {
+/// Whether there is exactly one `Host`, and it, the authority of an absolute-form `target` and
+/// every `Origin` name the listener.
+fn addresses_listener(
+    target: Option<&Authority>,
+    headers: &HeaderMap,
+    listed: &BTreeSet<ListedHostV1>,
+) -> bool {
     let mut hosts = headers.get_all(header::HOST).iter();
-    hosts
-        .next()
-        .and_then(|host| host.to_str().ok())
-        .is_some_and(|host| names_listener(host, listed))
+    target.is_none_or(|authority| names_listener(authority.as_str(), listed))
+        && hosts
+            .next()
+            .and_then(|host| host.to_str().ok())
+            .is_some_and(|host| names_listener(host, listed))
         && hosts.next().is_none()
         && headers.get_all(header::ORIGIN).iter().all(|origin| {
             origin
@@ -189,6 +215,38 @@ mod tests {
                 StatusCode::FORBIDDEN,
                 "{headers:?}"
             );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_host_of_an_absolute_request_target_passes_the_same_list() -> TestResult {
+        let app = router(memory_state()?);
+        for (uri, host, expected) in [
+            (
+                "http://localhost:8080/v1/ledger",
+                "localhost",
+                StatusCode::OK,
+            ),
+            ("http://[::1]/v1/ledger", "127.0.0.1", StatusCode::OK),
+            (
+                "http://rebound.example/v1/ledger",
+                "localhost",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "http://user@localhost/v1/ledger",
+                "localhost",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "http://localhost/v1/ledger",
+                "rebound.example",
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            let headers = [(header::HOST, host.as_bytes())];
+            assert_eq!(status(&app, uri, &headers).await?, expected, "{uri} {host}");
         }
         Ok(())
     }
@@ -366,14 +424,27 @@ mod tests {
             "Town.LAN".parse::<ListedHostV1>()?,
             "town.lan".parse::<ListedHostV1>()?
         );
-        assert_eq!(listed(&["town.lan", "[fd00::1]"])?.len(), 2);
+        assert_eq!(
+            listed(&["town.lan", "town_1-a.", "10.0.0.7", "[fd00::1]"])?.len(),
+            4
+        );
         for name in [
             "",
             "town.lan:8080",
             "http://town.lan",
+            "town.lan/",
+            "town.lan ",
+            "*",
+            "b\u{fc}cher.lan",
+            "-town.lan",
+            "--require-local-erasure",
+            "--require-local-fork-authority",
+            "--owner-store",
             "fd00::1",
             "[fd00::1]:80",
             "[fd00::1",
+            "[]",
+            "[town.lan]",
         ] {
             assert_eq!(
                 name.parse::<ListedHostV1>(),

@@ -801,11 +801,11 @@ erasure admissions, so it is not retryable.
 Every route of the loopback listener, unrouted paths included, first checks what the request
 addresses. Its `Host` must be `localhost`, `127.0.0.1`, `[::1]` or a name the operator listed with
 `piglor-gateway serve --allowed-host <name>`; the port is not compared, because a container may map
-it. A request with an `Origin` passes only when the Origin's host passes the same list, and a client
-that sends none, such as a command line tool, is served. Otherwise the answer is
-`403 origin-refused`, before the body is read and before anything is recorded. This stops a web page
-whose name is re-pointed at a loopback address, not a program on the same computer. The
-non-loopback listener does not check either header.
+it. A request target in absolute form names a host too, which must pass the same list. A request
+with an `Origin` passes only when the Origin's host passes the same list, and a client that sends
+none, such as a command line tool, is served. Otherwise the answer is `403 origin-refused`, before
+the body is read and before anything is recorded. This stops a web page whose name is re-pointed at
+a loopback address, not a program on the same computer. The non-loopback listener checks neither.
 
 Protected loopback routes use the host's Local Principal: loopback reachability is the trust
 boundary, and the protected API has no separate credential scheme. A request names the entity it

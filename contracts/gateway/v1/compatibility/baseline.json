@@ -48,6 +48,21 @@
           },
           "default": {
             "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "description": "`origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       }
@@ -78,6 +93,21 @@
           },
           "default": {
             "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "description": "`origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       }
@@ -913,6 +943,21 @@
           },
           "default": {
             "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "description": "`origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       }
@@ -2802,6 +2847,21 @@
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
+              }
+            }
+          },
+          "403": {
+            "description": "`origin-refused`: the request's `Host` or `Origin` is not a name the loopback listener answers to.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
               }
             }
           }
