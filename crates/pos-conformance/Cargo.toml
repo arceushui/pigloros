@@ -66,10 +66,6 @@ name = "bundle_contract_coverage_public"
 [[test]]
 name = "bundle_contract_public"
 
-# Its writer locks must not be inherited by the processes other tests start.
-[[test]]
-name = "conformance_publication_lock"
-
 [[test]]
 name = "moat_proof_public"
 
