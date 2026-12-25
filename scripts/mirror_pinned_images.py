@@ -72,8 +72,11 @@ def read_list(path: Path) -> list[Image]:
         ):
             raise MirrorError(f"unusable entry: {line}")
         images.append(image)
-    if not images or len({image.name for image in images}) != len(images):
-        raise MirrorError("the list must name at least one image, each name once")
+    # A name may have several digests, as while a pin moves.
+    digests = {(image.name, image.digest) for image in images}
+    tags = {image.copy_reference for image in images}
+    if not images or len(digests) != len(images) or len(tags) != len(images):
+        raise MirrorError("the list must name at least one image, each copy once")
     return images
 
 

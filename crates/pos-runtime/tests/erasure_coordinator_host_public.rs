@@ -40,16 +40,13 @@ fn view() -> Result<impl ErasureAuthorityReadViewV1, ErasureHostErrorV1> {
 }
 use pos_store::StoreConfig;
 
-#[path = "../../pos-core/tests/support/erasure.rs"]
-pub mod erasure_support;
-
 #[path = "erasure_coordinator_host_public/fence_readiness.rs"]
 mod fence_readiness;
 #[cfg(target_os = "linux")]
 #[path = "erasure_coordinator_host_public/frozen_read.rs"]
 mod frozen_read;
 
-use erasure_support::{
+use crate::erasure_support::{
     freeze_evidence_fixture, obligation, persistence_request, persistence_target, reference,
     retry_admission, FreezeEvidenceFixtureInput, RetryAdmissionFixture,
 };
@@ -1333,7 +1330,7 @@ fn sqlite_peer_request_fixture() -> Result<SqlitePeerRequestFixture, Box<dyn std
         let mut commands = test_stage("open second host sender", second_host.command_sender())?;
         let request = test_stage(
             "construct second host request",
-            erasure_support::request(erasure_support::RequestFixtureInput {
+            crate::erasure_support::request(crate::erasure_support::RequestFixtureInput {
                 request: reference(11),
                 subject: reference(12),
                 scope: ErasureScopeV1::PrivateSubjectData,

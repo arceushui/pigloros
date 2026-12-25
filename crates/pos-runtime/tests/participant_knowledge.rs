@@ -1,5 +1,3 @@
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
-
 use pos_core::{
     factual_artifact_digest, pipeline_authority_revision_v1, pipeline_delegation_revision_v1,
     pipeline_erasure_revision_v1, AppendDedupKey, AppendDedupScope, AppendIdentity,

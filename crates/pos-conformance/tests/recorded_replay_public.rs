@@ -1,5 +1,3 @@
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
-
 //! Public-interface tests for the `RecordedReplay` execution step:
 //! RPL-001, ERA-001, INV-001..003 and RES-001, and the closure binding.
 //!

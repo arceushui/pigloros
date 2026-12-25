@@ -1,4 +1,3 @@
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 #![forbid(unsafe_code)]
 
 //! Public-interface tests for the kernel-audited Air-Gapped non-interference

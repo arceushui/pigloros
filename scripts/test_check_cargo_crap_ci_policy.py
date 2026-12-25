@@ -603,6 +603,65 @@ class CargoCrapCiPolicyTests(unittest.TestCase):
                 )
                 self.assertNotEqual(missing.returncode, 0)
 
+    def test_the_daily_run_publishes_only_a_missing_baseline(self) -> None:
+        def artifact(**changes) -> dict:
+            run = {"head_branch": "main", "head_sha": "abc",
+                   "head_repository_id": 1, "repository_id": 1}
+            expired = changes.pop("expired", False)
+            return {"expired": expired, "workflow_run": run | changes}
+
+        def listing(*artifacts: dict) -> str:
+            return json.dumps({"artifacts": list(artifacts)})
+
+        cases = [
+            (listing(), 0, "publish=true\n"),
+            (listing(artifact()), 0, ""),
+            (listing() + listing(artifact()), 0, ""),
+            ('{"message": "Not Found"}', 0, None),
+            ("not json", 0, None),
+            ("", 0, ""),
+            (listing(), 1, None),
+        ]
+        # The resolver ignores each of these, so none of them is a baseline.
+        cases += [
+            (listing(artifact(**change)), 0, "publish=true\n")
+            for change in (
+                {"expired": True}, {"head_branch": "feature"}, {"head_sha": "def"},
+                {"head_repository_id": 2},
+            )
+        ]
+        for listing_text, status, expected in cases:
+            with self.subTest(listing=listing_text, status=status), \
+                    tempfile.TemporaryDirectory() as directory:
+                work = pathlib.Path(directory)
+                (work / "listing").write_text(listing_text, encoding="utf-8")
+                stub = work / "gh"
+                stub.write_text(
+                    f'#!/bin/sh\nprintf \'%s\\n\' "$@" > "{work}/arguments"\n'
+                    f'cat "{work}/listing"\nexit {status}\n',
+                    encoding="utf-8",
+                )
+                stub.chmod(0o755)
+                output = work / "output"
+                output.touch()
+                result = subprocess.run(
+                    ["bash", "-c", CHECKER.KEEP_BASELINE_COMMAND],
+                    env={
+                        "PATH": f"{work}:{os.environ['PATH']}",
+                        "GITHUB_REPOSITORY": "owner/repo",
+                        "GITHUB_SHA": "abc",
+                        "GITHUB_OUTPUT": str(output),
+                    },
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode == 0, expected is not None)
+                self.assertEqual(output.read_text(encoding="utf-8"), expected or "")
+                self.assertEqual((work / "arguments").read_text(encoding="utf-8").split(), [
+                    "api", "--method", "GET", "--paginate", "repos/owner/repo/actions/artifacts",
+                    "-f", "name=cargo-crap-baseline-abc", "-f", "per_page=100",
+                ])
+
     def test_resolver_executes_the_exact_trusted_artifact_query(self) -> None:
         result, logs = self.run_resolver("4242\n")
 
@@ -1373,7 +1432,7 @@ class CargoCrapCiPolicyTests(unittest.TestCase):
                     )
         self.assert_rejected(
             lambda workflow: workflow["jobs"]["rustdoc"].update(
-                needs=["ci_change_scope", "core-gate"]
+                needs=["ci_change_scope", "coverage"]
             )
         )
 
@@ -1551,60 +1610,37 @@ class CargoCrapCiPolicyTests(unittest.TestCase):
         )
 
     def test_requires_aggregate_verdict_to_read_cargo_crap(self) -> None:
-        def remove_result(workflow: dict) -> None:
-            step = workflow["jobs"]["ci-gate"]["steps"][0]
-            step["env"].pop("CARGO_CRAP_RESULT")
-
-        self.assert_rejected(remove_result)
+        self.assert_rejected(
+            lambda workflow: workflow["jobs"]["ci-gate"]["steps"][0]["env"].pop("NEEDS")
+        )
 
     def test_ci_gate_cargo_crap_verdict_cannot_be_weakened(self) -> None:
         for before, after in (
-            ('[[ "${RUST_SCOPE_RESULT}" = false ]]', '[[ "${RUST_SCOPE_RESULT}" != true ]]'),
-            ("expected_cargo_crap=success\n", "expected_cargo_crap=skipped\n"),
-            ("  failed=1\n", "  :\n"),
+            ('"asan-build", "asan", "static-launcher", "cargo-crap",',
+             '"asan-build", "asan", "static-launcher",'),
+            ('if $scope.rust == "false" then [', 'if $scope.rust != "never" then ['),
+            ("select(.value.result != $expected)", 'select(.value.result == "failure")'),
+            ("else .[], false end", "else .[] end"),
         ):
             with self.subTest(before=before):
                 def weaken(workflow: dict, before=before, after=after) -> None:
                     step = workflow["jobs"]["ci-gate"]["steps"][0]
-                    step["run"] = step["run"].replace(CHECKER.CI_GATE_CARGO_CRAP_CHECK,
-                                                      CHECKER.CI_GATE_CARGO_CRAP_CHECK.replace(before, after), 1)
+                    self.assertIn(before, step["run"])
+                    step["run"] = step["run"].replace(before, after, 1)
 
                 self.assert_rejected(weaken)
         self.assert_rejected(lambda workflow: workflow["jobs"]["ci-gate"].update({"if": "${{ success() }}"}))
-        self.assert_rejected(lambda workflow: workflow["jobs"]["ci-gate"]["steps"][0]["env"].update(
-            RUST_SCOPE_RESULT="false"))
 
-    def test_ci_gate_rejects_missing_failed_or_skipped_in_scope_cargo_crap(self) -> None:
-        step = self.workflow["jobs"]["ci-gate"]["steps"][0]
-        for rust, event, expected in (("true", "pull_request", "success"),
-                                      ("true", "push", "success"),
-                                      ("", "pull_request", "success"),
-                                      ("false", "pull_request", "skipped")):
-            for result in ("success", "failure", "cancelled", "skipped", ""):
-                with self.subTest(rust=rust, event=event, result=result):
-                    env = dict(os.environ, **{name: "success" for name in step["env"]})
-                    mutation = "success" if event == "pull_request" and rust == "true" else "skipped"
-                    owner = "success" if event != "pull_request" or rust == "true" else "skipped"
-                    env.update(EVENT_NAME=event, RUST_SCOPE_RESULT=rust, OWNER_WINDOWS_SCOPE="true",
-                               OWNER_UHID_SCOPE="true", MUTATION_RESULT=mutation,
-                               OWNER_WINDOWS_RESULT=owner, OWNER_UHID_RESULT=owner,
-                               CARGO_CRAP_RESULT=result,
-                               CREDENTIAL_CUSTODY_RESULT="skipped" if rust == "false" else "success")
-                    completed = subprocess.run(["bash", "-c", step["run"]], env=env,
-                                               capture_output=True, check=False)
-                    self.assertEqual(completed.returncode == 0, result == expected, completed.stderr)
-
-    def test_standard_gate_and_reports_keep_their_cargo_crap_contract(self) -> None:
-        self.assert_rejected(lambda workflow: workflow["jobs"]["standard-gate"]["needs"].append("cargo-crap"))
+    def test_reports_keep_their_cargo_crap_contract(self) -> None:
         for name in CHECKER.STANDARD_STAGE_JOBS:
             with self.subTest(job=name):
                 self.assert_rejected(lambda workflow, name=name: workflow["jobs"][name].update(
                     needs=[*workflow["jobs"][name]["needs"], "cargo-crap"]))
         for name in CHECKER.MAIN_REPORT_JOBS:
             with self.subTest(job=name):
-                self.assert_rejected(lambda workflow, name=name: workflow["jobs"][name].update(needs="standard-gate"))
+                self.assert_rejected(lambda workflow, name=name: workflow["jobs"][name].update(needs="coverage"))
                 self.assert_rejected(lambda workflow, name=name: workflow["jobs"][name].update(
-                    {"if": "${{ github.event_name != 'pull_request' && needs.standard-gate.result == 'success' }}"}))
+                    {"if": "${{ github.event_name != 'pull_request' && needs.cargo-crap.result == 'success' }}"}))
 
 
 if __name__ == "__main__":
