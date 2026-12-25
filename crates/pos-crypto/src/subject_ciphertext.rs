@@ -9,6 +9,10 @@ use crate::subject_key::{
     owner_string, parse_subject_owner_id, SubjectKeyUseV1, SubjectSubkeyV1, SUBJECT_OWNER_BYTES,
 };
 
+mod v2;
+
+pub use v2::SubjectCiphertextV2;
+
 pub const MAX_SUBJECT_CIPHERTEXT_BYTES: usize = 262_144;
 pub const MAX_SUBJECT_PUBLIC_HEADER_BYTES: usize = 65_536;
 pub const MAX_SUBJECT_EVENT_TYPE_BYTES: usize = 256;
@@ -44,6 +48,27 @@ impl StrictCborError for SubjectCiphertextErrorV1 {
 
     fn bounds_exceeded(ordinal: u8) -> Self {
         Self::BoundsExceeded { ordinal }
+    }
+}
+
+/// The field refusals that every encrypted form of a subject's data shares.
+pub(crate) trait FieldError: StrictCborError {
+    fn invalid_field(ordinal: u8) -> Self;
+    fn unsupported_version() -> Self;
+    fn context_mismatch(ordinal: u8) -> Self;
+}
+
+impl FieldError for SubjectCiphertextErrorV1 {
+    fn invalid_field(ordinal: u8) -> Self {
+        Self::InvalidField { ordinal }
+    }
+
+    fn unsupported_version() -> Self {
+        Self::UnsupportedVersion
+    }
+
+    fn context_mismatch(ordinal: u8) -> Self {
+        Self::ContextMismatch { ordinal }
     }
 }
 
@@ -88,8 +113,14 @@ impl SubjectCiphertextV1 {
         if !(1..=MAX_SUBJECT_NONCE_COUNTER).contains(&counter) {
             return Err(SubjectCiphertextErrorV1::InvalidField { ordinal: 14 });
         }
-        let header = expected_header(subkey, event, field_tag)?;
-        let context_digest = context_digest(event, public_header)?;
+        let header = expected_header::<SubjectCiphertextErrorV1>(
+            subkey.subject_id(),
+            subkey.epoch(),
+            subkey.key_use(),
+            event,
+            field_tag,
+        )?;
+        let context_digest = context_digest::<SubjectCiphertextErrorV1>(event, public_header)?;
         let aad = associated_data(&header, &context_digest, counter);
         // A slice is at most `isize::MAX` bytes, so these sums cannot overflow.
         let sealed_len = plaintext.len() + TAG_BYTES;
@@ -133,11 +164,18 @@ impl SubjectCiphertextV1 {
         public_header: &[u8],
         field_tag: &str,
     ) -> Result<Zeroizing<Vec<u8>>, SubjectCiphertextErrorV1> {
-        let expected = expected_header(subkey, event, field_tag)?;
+        let expected = expected_header::<SubjectCiphertextErrorV1>(
+            subkey.subject_id(),
+            subkey.epoch(),
+            subkey.key_use(),
+            event,
+            field_tag,
+        )?;
         if let Some(ordinal) = first_mismatch(&self.header, &expected) {
             return Err(SubjectCiphertextErrorV1::ContextMismatch { ordinal });
         }
-        if context_digest(event, public_header)? != self.context_digest {
+        let digest = context_digest::<SubjectCiphertextErrorV1>(event, public_header)?;
+        if digest != self.context_digest {
             return Err(SubjectCiphertextErrorV1::ContextMismatch { ordinal: 13 });
         }
         let split = self.ciphertext_and_tag.len() - TAG_BYTES;
@@ -164,9 +202,10 @@ impl SubjectCiphertextV1 {
         if bytes.len() > MAX_SUBJECT_CIPHERTEXT_BYTES {
             return Err(SubjectCiphertextErrorV1::BoundsExceeded { ordinal: DOCUMENT });
         }
-        let mut reader = Reader::new(bytes);
-        let (subject, epoch, key_use) = read_identity(&mut reader)?;
-        let header = read_event(&mut reader, subject, epoch, key_use)?;
+        let mut reader = Reader::<SubjectCiphertextErrorV1>::new(bytes);
+        reader.at(DOCUMENT);
+        reader.fixed_array(16)?;
+        let header = read_header(&mut reader, MAGIC, VERSION)?;
         reader.at(13);
         let context_digest = reader.bytes()?;
         reader.at(14);
@@ -263,60 +302,71 @@ impl SubjectCiphertextV1 {
     }
 }
 
-fn read_identity(
-    reader: &mut Reader<'_, SubjectCiphertextErrorV1>,
-) -> Result<([u8; 16], u64, SubjectKeyUseV1), SubjectCiphertextErrorV1> {
-    reader.at(DOCUMENT);
-    reader.fixed_array(16)?;
+/// Reads the first six elements of an encrypted form: magic, version, owner,
+/// subject, role and epoch.
+pub(crate) fn read_owner<E: FieldError>(
+    reader: &mut Reader<'_, E>,
+    magic: [u8; 4],
+    version: u64,
+) -> Result<([u8; 16], u64), E> {
     reader.at(0);
-    if reader.bytes::<4>()? != MAGIC {
-        return Err(SubjectCiphertextErrorV1::InvalidField { ordinal: 0 });
+    if reader.bytes::<4>()? != magic {
+        return Err(E::invalid_field(0));
     }
     reader.at(1);
-    if reader.unsigned()? != VERSION {
-        return Err(SubjectCiphertextErrorV1::UnsupportedVersion);
+    if reader.unsigned()? != version {
+        return Err(E::unsupported_version());
     }
     reader.at(2);
     let owner = parse_subject_owner_id(reader.text(SUBJECT_OWNER_BYTES)?)
-        .map_err(|_| SubjectCiphertextErrorV1::InvalidField { ordinal: 2 })?;
+        .map_err(|_| E::invalid_field(2))?;
     reader.at(3);
-    let subject = nonzero_id(reader.bytes()?, 3)?;
+    let subject = nonzero_id::<E>(reader.bytes()?, 3)?;
     if subject != owner.inner().to_bytes() {
-        return Err(SubjectCiphertextErrorV1::InvalidField { ordinal: 2 });
+        return Err(E::invalid_field(2));
     }
     reader.at(4);
     if reader.unsigned()? != u64::from(ROLE) {
-        return Err(SubjectCiphertextErrorV1::InvalidField { ordinal: 4 });
+        return Err(E::invalid_field(4));
     }
     reader.at(5);
-    let epoch = nonzero(reader.unsigned()?, 5)?;
-    reader.at(6);
-    let key_use = SubjectKeyUseV1::from_code(reader.unsigned()?)
-        .ok_or(SubjectCiphertextErrorV1::InvalidField { ordinal: 6 })?;
-    Ok((subject, epoch, key_use))
+    let epoch = nonzero::<E>(reader.unsigned()?, 5)?;
+    Ok((subject, epoch))
 }
 
-fn read_event(
-    reader: &mut Reader<'_, SubjectCiphertextErrorV1>,
+/// Reads elements 0 through 12, which both ciphertext versions share.
+fn read_header<E: FieldError>(
+    reader: &mut Reader<'_, E>,
+    magic: [u8; 4],
+    version: u64,
+) -> Result<Header, E> {
+    let (subject, epoch) = read_owner(reader, magic, version)?;
+    reader.at(6);
+    let key_use =
+        SubjectKeyUseV1::from_code(reader.unsigned()?).ok_or_else(|| E::invalid_field(6))?;
+    read_event(reader, subject, epoch, key_use)
+}
+
+fn read_event<E: FieldError>(
+    reader: &mut Reader<'_, E>,
     subject: [u8; 16],
     epoch: u64,
     key_use: SubjectKeyUseV1,
-) -> Result<Header, SubjectCiphertextErrorV1> {
+) -> Result<Header, E> {
     reader.at(7);
-    let origin_timeline = nonzero_id(reader.bytes()?, 7)?;
+    let origin_timeline = nonzero_id::<E>(reader.bytes()?, 7)?;
     reader.at(8);
-    let origin_logical_seq = nonzero(reader.unsigned()?, 8)?;
+    let origin_logical_seq = nonzero::<E>(reader.unsigned()?, 8)?;
     reader.at(9);
-    let event_id = nonzero_id(reader.bytes()?, 9)?;
+    let event_id = nonzero_id::<E>(reader.bytes()?, 9)?;
     reader.at(10);
     let event_type = reader.text(MAX_SUBJECT_EVENT_TYPE_BYTES)?.to_owned();
-    check_event_type(&event_type)?;
+    check_event_type::<E>(&event_type)?;
     reader.at(11);
-    let schema_version = u32::try_from(reader.unsigned()?)
-        .map_err(|_| SubjectCiphertextErrorV1::InvalidField { ordinal: 11 })?;
+    let schema_version = u32::try_from(reader.unsigned()?).map_err(|_| E::invalid_field(11))?;
     reader.at(12);
     let field_tag = reader.text(MAX_SUBJECT_FIELD_TAG_BYTES)?.to_owned();
-    check_field_tag(&field_tag)?;
+    check_field_tag::<E>(&field_tag)?;
     Ok(Header {
         subject,
         epoch,
@@ -342,18 +392,20 @@ fn read_counter(
     }
 }
 
-fn expected_header(
-    subkey: &SubjectSubkeyV1,
+fn expected_header<E: FieldError>(
+    subject: EntityId,
+    epoch: u64,
+    key_use: SubjectKeyUseV1,
     event: &TimelineEventEnvelopeInputV1,
     field_tag: &str,
-) -> Result<Header, SubjectCiphertextErrorV1> {
-    if event.entity_id != subkey.subject_id() {
-        return Err(SubjectCiphertextErrorV1::ContextMismatch { ordinal: 3 });
+) -> Result<Header, E> {
+    if event.entity_id != subject {
+        return Err(E::context_mismatch(3));
     }
     let header = Header {
         subject: event.entity_id.inner().to_bytes(),
-        epoch: subkey.epoch(),
-        key_use: subkey.key_use(),
+        epoch,
+        key_use,
         origin_timeline: event.origin_timeline_id.inner().to_bytes(),
         origin_logical_seq: event.origin_logical_seq.as_u64(),
         event_id: event.event_id.inner().to_bytes(),
@@ -364,45 +416,45 @@ fn expected_header(
     validate_header(&header).map(|()| header)
 }
 
-fn validate_header(header: &Header) -> Result<(), SubjectCiphertextErrorV1> {
-    nonzero_id(header.origin_timeline, 7)?;
-    nonzero(header.origin_logical_seq, 8)?;
-    nonzero_id(header.event_id, 9)?;
-    check_event_type(&header.event_type)?;
+fn validate_header<E: FieldError>(header: &Header) -> Result<(), E> {
+    nonzero_id::<E>(header.origin_timeline, 7)?;
+    nonzero::<E>(header.origin_logical_seq, 8)?;
+    nonzero_id::<E>(header.event_id, 9)?;
+    check_event_type::<E>(&header.event_type)?;
     check_field_tag(&header.field_tag)
 }
 
-fn nonzero_id(id: [u8; 16], ordinal: u8) -> Result<[u8; 16], SubjectCiphertextErrorV1> {
+pub(crate) fn nonzero_id<E: FieldError>(id: [u8; 16], ordinal: u8) -> Result<[u8; 16], E> {
     if id == [0; 16] {
-        Err(SubjectCiphertextErrorV1::InvalidField { ordinal })
+        Err(E::invalid_field(ordinal))
     } else {
         Ok(id)
     }
 }
 
-const fn nonzero(value: u64, ordinal: u8) -> Result<u64, SubjectCiphertextErrorV1> {
+pub(crate) fn nonzero<E: FieldError>(value: u64, ordinal: u8) -> Result<u64, E> {
     if value == 0 {
-        Err(SubjectCiphertextErrorV1::InvalidField { ordinal })
+        Err(E::invalid_field(ordinal))
     } else {
         Ok(value)
     }
 }
 
-const fn check_event_type(event_type: &str) -> Result<(), SubjectCiphertextErrorV1> {
+fn check_event_type<E: FieldError>(event_type: &str) -> Result<(), E> {
     if event_type.len() > MAX_SUBJECT_EVENT_TYPE_BYTES {
-        Err(SubjectCiphertextErrorV1::BoundsExceeded { ordinal: 10 })
+        Err(E::bounds_exceeded(10))
     } else if event_type.is_empty() {
-        Err(SubjectCiphertextErrorV1::InvalidField { ordinal: 10 })
+        Err(E::invalid_field(10))
     } else {
         Ok(())
     }
 }
 
-const fn check_field_tag(field_tag: &str) -> Result<(), SubjectCiphertextErrorV1> {
+fn check_field_tag<E: FieldError>(field_tag: &str) -> Result<(), E> {
     if field_tag.len() > MAX_SUBJECT_FIELD_TAG_BYTES {
-        Err(SubjectCiphertextErrorV1::BoundsExceeded { ordinal: 12 })
+        Err(E::bounds_exceeded(12))
     } else if field_tag.is_empty() || !field_tag.is_ascii() {
-        Err(SubjectCiphertextErrorV1::InvalidField { ordinal: 12 })
+        Err(E::invalid_field(12))
     } else {
         Ok(())
     }
@@ -424,16 +476,16 @@ fn first_mismatch(found: &Header, expected: &Header) -> Option<u8> {
     .find_map(|(ordinal, same)| (!same).then_some(ordinal))
 }
 
-fn context_digest(
+fn context_digest<E: FieldError>(
     event: &TimelineEventEnvelopeInputV1,
     public_header: &[u8],
-) -> Result<[u8; 32], SubjectCiphertextErrorV1> {
+) -> Result<[u8; 32], E> {
     let identity = &event.identity;
     if identity.role != KeyRoleV1::TimelineIntegritySigning || identity.epoch == 0 {
-        return Err(SubjectCiphertextErrorV1::InvalidField { ordinal: 13 });
+        return Err(E::invalid_field(13));
     }
     if public_header.len() > MAX_SUBJECT_PUBLIC_HEADER_BYTES {
-        return Err(SubjectCiphertextErrorV1::BoundsExceeded { ordinal: 13 });
+        return Err(E::bounds_exceeded(13));
     }
     let mut context = Vec::new();
     context.push(0x8f);
@@ -466,15 +518,33 @@ fn optional_id(output: &mut Vec<u8>, id: Option<Ulid>) {
     subject_cbor::byte_string(output, &id.to_bytes());
 }
 
-fn associated_data(header: &Header, context_digest: &[u8; 32], counter: u64) -> Vec<u8> {
+/// Writes the first six elements of an encrypted form.
+pub(crate) fn write_owner(
+    output: &mut Vec<u8>,
+    magic: [u8; 4],
+    version: u64,
+    subject: &[u8; 16],
+    epoch: u64,
+) {
+    subject_cbor::byte_string(output, &magic);
+    subject_cbor::unsigned(output, version);
+    subject_cbor::text(output, &owner_string(subject));
+    subject_cbor::byte_string(output, subject);
+    subject_cbor::unsigned(output, u64::from(ROLE));
+    subject_cbor::unsigned(output, epoch);
+}
+
+/// The 15-element array head and elements 0 through 13, which both ciphertext
+/// versions share.
+fn header_fields(
+    magic: [u8; 4],
+    version: u64,
+    header: &Header,
+    context_digest: &[u8; 32],
+) -> Vec<u8> {
     let mut output = Vec::new();
     output.push(0x8f);
-    subject_cbor::byte_string(&mut output, &MAGIC);
-    subject_cbor::unsigned(&mut output, VERSION);
-    subject_cbor::text(&mut output, &owner_string(&header.subject));
-    subject_cbor::byte_string(&mut output, &header.subject);
-    subject_cbor::unsigned(&mut output, u64::from(ROLE));
-    subject_cbor::unsigned(&mut output, header.epoch);
+    write_owner(&mut output, magic, version, &header.subject, header.epoch);
     subject_cbor::unsigned(&mut output, u64::from(header.key_use.code()));
     subject_cbor::byte_string(&mut output, &header.origin_timeline);
     subject_cbor::unsigned(&mut output, header.origin_logical_seq);
@@ -483,6 +553,11 @@ fn associated_data(header: &Header, context_digest: &[u8; 32], counter: u64) -> 
     subject_cbor::unsigned(&mut output, u64::from(header.schema_version));
     subject_cbor::text(&mut output, &header.field_tag);
     subject_cbor::byte_string(&mut output, context_digest);
+    output
+}
+
+fn associated_data(header: &Header, context_digest: &[u8; 32], counter: u64) -> Vec<u8> {
+    let mut output = header_fields(MAGIC, VERSION, header, context_digest);
     subject_cbor::byte_string(&mut output, &nonce(counter));
     output
 }
