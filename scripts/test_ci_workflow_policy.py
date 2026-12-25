@@ -276,6 +276,10 @@ PREFLIGHT_POLICY_STEPS = {
             "run": "python scripts/test_deploy_workflow_policy.py",
         },
         {
+            "name": "Test the image mirror and its workflow policy",
+            "run": "python scripts/test_mirror_pinned_images.py",
+        },
+        {
             "name": "Test ignored-test summary checker",
             "run": "python scripts/test_assert_no_ignored_in_test_summary.py",
         },
@@ -286,6 +290,10 @@ PREFLIGHT_POLICY_STEPS = {
         {
             "name": "Test agent edit guard",
             "run": "python scripts/test_agent_edit_guard.py",
+        },
+        {
+            "name": "Test the pre-commit lockfile check",
+            "run": "python scripts/test_pre_commit_lockfile.py",
         },
         {
             "name": "Test provider conformance judge",

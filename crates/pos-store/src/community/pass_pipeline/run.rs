@@ -172,6 +172,7 @@ struct AbortCallV1<'a> {
     reservation_operation_id: [u8; 16],
     publication: CommunityReservePublicationV1<'a>,
     input: CommunityPassAbortInputV1<'a>,
+    requests: &'a [CommunityWorkerRequestV1<'a>],
 }
 
 impl MemoryCommunityDomainV1 {
@@ -207,6 +208,7 @@ impl MemoryCommunityDomainV1 {
             reservation_operation_id: run.reserve.input.reservation_operation_id,
             publication: run.reserve.publication,
             input: run.abort,
+            requests: run.requests,
         };
         if !self.reserve_due(
             seal,
@@ -353,6 +355,11 @@ impl MemoryCommunityDomainV1 {
                 failures: &rows,
             },
         );
+        let prepared: Vec<_> = abort
+            .requests
+            .iter()
+            .map(|request| request.prepared)
+            .collect();
         self.abort_failure_in_context(
             seal,
             abort.publication.context,
@@ -361,6 +368,7 @@ impl MemoryCommunityDomainV1 {
             CommunityPassAbortFailureCallV1 {
                 failure: &sealed,
                 scope: abort.input.scope,
+                prepared_invocations: &prepared,
             },
         )
     }

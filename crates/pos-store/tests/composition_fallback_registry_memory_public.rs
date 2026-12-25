@@ -4,9 +4,6 @@
 //! The vectors are written once, in `support/composition_fallback_registry_vectors.rs`, and run
 //! unchanged on the `SQLite` adapter in `composition_fallback_registry_sqlite_public.rs`.
 
-#[path = "support/composition_fallback_fixtures.rs"]
-pub mod fixtures;
-
 mod vectors {
     type Store = pos_store::memory::MemoryStore;
     include!("support/composition_fallback_registry_vectors.rs");
@@ -14,7 +11,7 @@ mod vectors {
 
 /// Memory-only: a store without an erasure gate refuses every Event-bearing operation.
 mod ungated {
-    use super::fixtures::{policy, Harness, RegistryError, TestResult, SCOPE};
+    use crate::composition_fallback_fixtures::{policy, Harness, RegistryError, TestResult, SCOPE};
     use pos_store::composition_fallback_registry::CompositionFallbackRegistryV1;
     use pos_store::memory::MemoryStore;
 
