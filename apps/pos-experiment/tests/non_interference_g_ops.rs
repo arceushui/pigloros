@@ -1,4 +1,3 @@
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 // The G-OPS subject runs its guest through the community Plugin supervisor,
 // which launches workers only on Linux.
 #![cfg(target_os = "linux")]

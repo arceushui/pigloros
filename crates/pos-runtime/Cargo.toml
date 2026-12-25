@@ -1,4 +1,5 @@
 [package]
+autotests = false
 name = "pos-runtime"
 edition.workspace = true
 version.workspace = true
@@ -74,82 +75,6 @@ pos-plugin-publisher = { path = "../pos-plugin-publisher", features = [
 ] }
 
 [[test]]
-name = "community_gate_public"
-required-features = ["test-support"]
-
-[[test]]
-name = "community_plugin_host_public"
-required-features = ["test-support"]
-
-[[test]]
-name = "community_install_public"
-required-features = ["test-support"]
-
-[[test]]
-name = "community_rollback_public"
-required-features = ["test-support"]
-
-[[test]]
-name = "community_trust_bytes_public"
-required-features = ["test-support"]
-
-[[test]]
-name = "counterfactual_fork_steps_public"
-required-features = ["test-support"]
-
-[[test]]
-name = "counterfactual_suffix_public"
-required-features = ["test-support"]
-
-[[test]]
-name = "erasure_authority_view_public"
-required-features = ["test-support"]
-
-[[test]]
-name = "local_erasure_composition_public"
-required-features = ["test-support"]
-
-[[test]]
-name = "event_type_ownership"
-required-features = ["test-support"]
-
-[[test]]
-name = "human_admission"
-required-features = ["test-support"]
-
-[[test]]
-name = "inherited_scope_passes"
-required-features = ["test-support"]
-
-[[test]]
-name = "output_admission_public"
-required-features = ["test-support"]
-
-[[test]]
-name = "participant_knowledge"
-required-features = ["test-support"]
-
-[[test]]
-name = "plugin_composition"
-required-features = ["test-support"]
-
-[[test]]
-name = "protected_consent"
-required-features = ["test-support"]
-
-[[test]]
-name = "recovery_evidence"
-required-features = ["test-support"]
-
-[[test]]
-name = "scheduled_admission"
-required-features = ["test-support"]
-
-[[test]]
-name = "staged_reducer_admission"
-required-features = ["test-support"]
-
-[[test]]
 name = "staged_executor"
 required-features = ["test-support"]
 
@@ -158,20 +83,11 @@ name = "staged_executor_quarantine"
 required-features = ["test-support"]
 
 [[test]]
-name = "subscription_consent"
-required-features = ["test-support"]
-
-[[test]]
 name = "non_linux_profile"
 required-features = ["test-support"]
 
 [[test]]
-name = "manifest_owner_admission_public"
-required-features = ["test-support"]
-
-[[test]]
-name = "manifest_owner_link_public"
-required-features = ["test-support"]
+name = "suite"
 
 [lints]
 workspace = true

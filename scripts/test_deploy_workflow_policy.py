@@ -33,6 +33,12 @@ BUILD_PUSH = "docker/build-push-action@"
 NOTICES_DIR = "third-party-notices"
 IMAGE_DIR = "/usr/share/doc/piglor-gateway/third-party/"
 CHECK_SCRIPT = "scripts/check-gateway-image-notices.sh"
+# No image comes from Docker Hub, whose limit on anonymous pulls fails whole runs.
+SETUP_BUILDX = "docker/setup-buildx-action@"
+BUILDKIT = re.compile(r"image=ghcr\.io/arceushui/pigloros/base/buildkit:v[0-9.]+@sha256:[0-9a-f]{64}")
+BASE_IMAGE = re.compile(
+    r"FROM ghcr\.io/arceushui/pigloros/base/[a-z]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64} AS [a-z]+"
+)
 
 
 def load(path: pathlib.Path) -> dict:
@@ -72,6 +78,14 @@ def check_builds(steps: list[dict], label: str, push: bool) -> list[int]:
     return builds
 
 
+def check_builder_image(steps: list[dict], label: str) -> None:
+    index = step_index(
+        steps, lambda s: s.get("uses", "").startswith(SETUP_BUILDX), f"{label} Buildx setup"
+    )
+    if not BUILDKIT.fullmatch(steps[index].get("with", {}).get("driver-opts", "")):
+        raise AssertionError(f"{label} must take the builder image by digest, not from Docker Hub")
+
+
 def check_image_check(steps: list[dict], label: str, image: str) -> int:
     index = step_index(
         steps, lambda s: CHECK_SCRIPT in s.get("run", ""), f"{label} image notice check"
@@ -105,6 +119,7 @@ def check_deploy(workflow: dict) -> None:
         raise AssertionError("deploy.yml steps must stay blocking")
     download = check_download(steps, "deploy.yml")
     builds = check_builds(steps, "deploy.yml", push=True)
+    check_builder_image(steps, "deploy.yml")
     check_ok = check_image_check(
         steps, "deploy.yml", "pigloros-gateway:${{ inputs.environment }}"
     )
@@ -133,6 +148,7 @@ def check_ci(workflow: dict) -> None:
         raise AssertionError("docker-build must use the canonical core stage prerequisites")
     steps = job["steps"]
     download = check_download(steps, "docker-build")
+    check_builder_image(steps, "docker-build")
     builds = check_builds(steps, "docker-build", push=False)
     if steps[builds[0]]["with"].get("push") is not False:
         raise AssertionError("docker-build must never push")
@@ -145,6 +161,9 @@ def check_ci(workflow: dict) -> None:
 
 
 def check_dockerfile(text: str) -> None:
+    bases = [line for line in text.splitlines() if re.match(r"\s*FROM\s", line, re.IGNORECASE)]
+    if len(bases) != 2 or not all(BASE_IMAGE.fullmatch(base) for base in bases):
+        raise AssertionError("both base images must be this project's copies by digest")
     builder = text.split("AS runtime", 1)[0]
     config = "COPY .cargo/config.toml .cargo/config.toml"
     if config not in builder.splitlines() or builder.index(config) > builder.index("cargo build"):
@@ -259,9 +278,41 @@ class DeployNoticePolicy(unittest.TestCase):
         moved = text.replace(config, "").replace("AS runtime", "AS runtime\n" + config.rstrip(), 1)
         with self.assertRaisesRegex(AssertionError, "Cargo build config before building"):
             check_dockerfile(moved)
-        late = text.replace(config, "").replace("\nFROM debian", "\n" + config + "\nFROM debian", 1)
+        runtime = "\nFROM ghcr.io/arceushui/pigloros/base/debian"
+        self.assertIn(runtime, text)
+        late = text.replace(config, "").replace(runtime, "\n" + config + runtime, 1)
         with self.assertRaisesRegex(AssertionError, "Cargo build config before building"):
             check_dockerfile(late)
+
+    def test_base_images_from_docker_hub_or_without_a_digest_are_rejected(self) -> None:
+        text = DOCKERFILE.read_text(encoding="utf-8")
+        ours = "ghcr.io/arceushui/pigloros/base/"
+        for broken in (
+            text.replace(ours + "rust", "rust"),
+            text.replace(ours + "debian", "docker.io/library/debian"),
+            text.replace("@sha256:", "-"),
+            text.replace("\nFROM ", "\nFROM busybox:latest AS extra\nFROM ", 1),
+            text.replace("\nFROM ", "\nfrom\tbusybox:latest AS extra\nFROM ", 1),
+        ):
+            self.assertNotEqual(broken, text)
+            with self.assertRaisesRegex(AssertionError, "copies by digest"):
+                check_dockerfile(broken)
+
+    def test_the_builder_image_from_docker_hub_is_rejected(self) -> None:
+        for label, path, check, job in (
+            ("deploy.yml", DEPLOY, check_deploy, "build-and-push"),
+            ("docker-build", CI, check_ci, "docker-build"),
+        ):
+            for options in (None, "image=moby/buildkit:buildx-stable-1",
+                            "image=ghcr.io/arceushui/pigloros/base/buildkit:v0.35.2"):
+                workflow = load(path)
+                for step in workflow["jobs"][job]["steps"]:
+                    if step.get("uses", "").startswith(SETUP_BUILDX):
+                        step["with"] = {} if options is None else {"driver-opts": options}
+                with self.subTest(label=label, options=options), self.assertRaisesRegex(
+                    AssertionError, "not from Docker Hub"
+                ):
+                    check(workflow)
 
     def test_deploy_rejects_push_before_checks(self) -> None:
         def drop_check(jobs: dict) -> None:
@@ -320,7 +371,7 @@ class DeployNoticePolicy(unittest.TestCase):
             ),
             (
                 lambda j: j["docker-build"].update(
-                    {"needs": ["ci_change_scope", "core-gate", "third-party-notices"]}
+                    {"needs": ["ci_change_scope", "third-party-notices"]}
                 ),
                 "canonical core stage prerequisites",
             ),

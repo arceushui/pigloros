@@ -2,8 +2,13 @@
 //! Public-interface tests for the refusals of the publication store over incomplete trust,
 //! tampered entries and failing store calls.
 
-pub mod support;
-
+use crate::support::publication_fixture::{
+    anchor_at, checkpoint_at, checkpoint_path, chs1, forge_checkpoint, hex, history_signer,
+    manifest_key, pins, policy_bytes, signer_key_id, sweep, sweep_kinds, tree_snapshot,
+    with_signer, Inputs, Sandbox, HISTORY_SEED, STORE_ID, STORE_NONCE, TRUSTED_UTC_SECOND,
+};
+use crate::support::revocations::{recorded_nodes, revoke};
+use crate::support::TestResult;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use pos_conformance::conformance_publication::{
@@ -30,13 +35,6 @@ use std::convert::Infallible;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use support::publication_fixture::{
-    anchor_at, checkpoint_at, checkpoint_path, chs1, forge_checkpoint, hex, history_signer,
-    manifest_key, pins, policy_bytes, signer_key_id, sweep, sweep_kinds, tree_snapshot,
-    with_signer, Inputs, Sandbox, HISTORY_SEED, STORE_ID, STORE_NONCE, TRUSTED_UTC_SECOND,
-};
-use support::revocations::{recorded_nodes, revoke};
-use support::TestResult;
 
 type Publisher = ConformancePublisherV1<FilesystemPublicationStoreV1>;
 

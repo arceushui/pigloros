@@ -8,11 +8,11 @@
 
 use rusqlite::Connection;
 
-/// The source ID of the qualified image: rusqlite 0.41.1, libsqlite3-sys 0.39.1,
-/// `SQLite` 3.54.1. Every dependency bump, security bumps included, re-qualifies
+/// The source ID of the qualified image: rusqlite 0.44.0, libsqlite3-sys 0.41.0,
+/// `SQLite` 3.55.0. Every dependency bump, security bumps included, re-qualifies
 /// the image and updates this value with the record on Redmine #1451.
 const QUALIFIED_SOURCE_ID: &str =
-    "2026-10-16 14:45:20 555e07ef33f69a0957d24d8e555b702464a131d6f1607f4c3c1e4551e8e6ca76";
+    "2026-12-07 14:18:39 c63252be05c68d554991a6c822b67595ea358916c16f2c27d1c611000e56a985";
 
 #[test]
 fn the_bundled_sqlite_is_the_qualified_source() -> rusqlite::Result<()> {

@@ -1,9 +1,7 @@
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 //! Public-interface tests for the TPS1 continuity rules that the CTP1 trust admission and the
 //! pin check apply along a policy chain.
 
-pub mod support;
-
+use crate::support::TestResult;
 use ed25519_dalek::{Signer as _, SigningKey};
 use pos_conformance::{
     check_conformance_trust_pins_v1, check_minimum_protocol_v1, check_trust_snapshot_successor_v1,
@@ -17,7 +15,6 @@ use pos_conformance::{
     MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
 };
 use pos_crypto::dsse::key_id_v1;
-use support::TestResult;
 
 /// 2027-01-15T08:00:00Z.
 const NOW: i64 = 1_800_000_000;

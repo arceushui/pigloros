@@ -17,9 +17,10 @@ permissions:
   security-events: write
 
 # Matches ci.yml: pull request runs cancel superseded runs, while each main
-# push keeps its own group so overlapping main runs do not cancel each other.
+# push keeps its own group so overlapping main runs do not cancel each other,
+# and the daily run does not share a group with a manual run.
 concurrency:
-  group: codeql-${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  group: codeql-${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}${{ github.event_name == 'schedule' && '-schedule' || '' }}
   cancel-in-progress: true
 
 jobs:
