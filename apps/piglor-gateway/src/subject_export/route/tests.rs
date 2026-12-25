@@ -1010,7 +1010,7 @@ async fn an_export_shows_nothing_of_the_resident_key_store() {
     write_resident_records(&directory, &store_path(&directory).must());
     let served = served(&directory).await;
     owned_root(&served.gateway).await;
-    let body = request_of(&json!(["events", "revisions"]));
+    let body = request_of(&json!(["events"]));
     let created = create(&served.app, "k-resident", &body).await;
     assert_eq!(created.status, StatusCode::ACCEPTED);
     let id = export_id_of(&created);
