@@ -8,10 +8,10 @@ use pos_owner_bridge::ProcessIdentity;
 use pos_owner_bridge_codec::ImagePathSha256;
 
 use super::{
-    browser_candidate_from_observations, check_pre_close_identity,
-    renderer_presence_from_observations, verified_exit_observation, write_exit_query_failure,
-    COREWEBVIEW2_PROCESS_KIND, COREWEBVIEW2_PROCESS_KIND_BROWSER,
-    COREWEBVIEW2_PROCESS_KIND_RENDERER,
+    browser_candidate_from_observations, check_pre_close_identity, open_until, page_loaded,
+    renderer_presence_from_observations, required_state, select, verified_exit_observation,
+    without_frameless_renderers, write_exit_query_failure, COREWEBVIEW2_PROCESS_KIND,
+    COREWEBVIEW2_PROCESS_KIND_BROWSER, COREWEBVIEW2_PROCESS_KIND_RENDERER,
 };
 
 type IdentityObservation = Result<Option<(ProcessIdentity, PathBuf)>, ()>;
@@ -474,4 +474,105 @@ fn candidate_refuses_failed_absent_or_changed_second_identity_and_image() {
         assert_eq!(result, Err(()));
         assert_eq!(calls, ["identity", "snapshot", "identity"]);
     }
+}
+
+#[test]
+fn modeled_frame_hosts_are_read_only_once_the_page_loaded() {
+    use crate::ProcessFaultLifecycle as Lifecycle;
+    for lifecycle in [
+        Lifecycle::BeforeRecord,
+        Lifecycle::AwaitingLoad,
+        Lifecycle::Navigating,
+        Lifecycle::AwaitingExitSuccess,
+        Lifecycle::RecordlessOpening,
+        Lifecycle::PendingOpening,
+    ] {
+        assert!(!page_loaded(lifecycle));
+    }
+    for lifecycle in [
+        Lifecycle::Quarantined,
+        Lifecycle::PostedReceipt,
+        Lifecycle::PostedEmpty,
+        Lifecycle::PostedWriting,
+        Lifecycle::PostedReady,
+        Lifecycle::PostedConsuming,
+        Lifecycle::PostedRetry(crate::RetryPoint::Second),
+        Lifecycle::ReleasingSuccess,
+    ] {
+        assert!(page_loaded(lifecycle));
+    }
+}
+
+#[test]
+fn modeled_frameless_renderers_leave_one_snapshot_and_hosting_ones_stay() {
+    let entries = vec![
+        (11, COREWEBVIEW2_PROCESS_KIND_BROWSER),
+        (12, COREWEBVIEW2_PROCESS_KIND_RENDERER),
+        (13, COREWEBVIEW2_PROCESS_KIND_RENDERER),
+    ];
+    let one = without_frameless_renderers(entries.clone(), &[11, 13]);
+    assert_eq!(one, entries[..2]);
+    assert_eq!(select(&one, COREWEBVIEW2_PROCESS_KIND_RENDERER), Ok(12));
+    let two = without_frameless_renderers(entries, &[]);
+    assert!(select(&two, COREWEBVIEW2_PROCESS_KIND_RENDERER).is_err());
+}
+
+#[test]
+fn modeled_second_hosting_renderer_in_the_later_snapshot_is_refused() {
+    let expected = identity();
+    let renderer = ProcessIdentity {
+        browser_pid: 12,
+        ..expected
+    };
+    let one = vec![
+        (11, COREWEBVIEW2_PROCESS_KIND_BROWSER),
+        (12, COREWEBVIEW2_PROCESS_KIND_RENDERER),
+    ];
+    let mut two = one.clone();
+    two.push((13, COREWEBVIEW2_PROCESS_KIND_RENDERER));
+    let presence = |later: Vec<(u32, COREWEBVIEW2_PROCESS_KIND)>| {
+        let mut observations = [one.clone(), later].into_iter();
+        renderer_presence_from_observations(
+            expected,
+            || observations.next().ok_or(()),
+            |pid| {
+                let observed = if pid == 11 { expected } else { renderer };
+                Ok(Some((observed, PathBuf::from("owned-browser"))))
+            },
+        )
+    };
+    assert_eq!(presence(one.clone()), Ok(crate::RendererPresence::Unique));
+    assert!(presence(two).is_err());
+}
+
+#[test]
+fn modeled_faults_require_the_buffer_state_they_were_admitted_in() {
+    use crate::ProcessFaultLifecycle as Lifecycle;
+    use pos_owner_bridge_codec::ControlState;
+    for (lifecycle, state) in [
+        (Lifecycle::PostedReceipt, Some(ControlState::Received)),
+        (Lifecycle::PostedEmpty, Some(ControlState::Empty)),
+        (
+            Lifecycle::PostedRetry(crate::RetryPoint::Second),
+            Some(ControlState::Empty),
+        ),
+        (Lifecycle::PostedWriting, Some(ControlState::Writing)),
+        (Lifecycle::PostedReady, Some(ControlState::Ready)),
+        (Lifecycle::PostedConsuming, Some(ControlState::Consuming)),
+        (
+            Lifecycle::ReleasingSuccess,
+            Some(ControlState::ReleaseRequested),
+        ),
+        (Lifecycle::Quarantined, None),
+        (Lifecycle::BeforeRecord, None),
+    ] {
+        assert_eq!(required_state(lifecycle), state);
+    }
+}
+
+#[test]
+fn modeled_queries_stay_open_only_before_the_deadline() {
+    let now = std::time::Instant::now();
+    assert!(!open_until(now)());
+    assert!(open_until(now + std::time::Duration::from_secs(30))());
 }
