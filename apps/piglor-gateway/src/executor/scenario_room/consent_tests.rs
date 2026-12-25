@@ -7,7 +7,7 @@ use crate::executor::consent_read::fixtures::{
 };
 
 fn host_timelines_text(host: &mut ErasureExecutionHostV1) -> String {
-    error_text(host_timelines(host))
+    error_text(host_timelines::<RoomStoreErrorV1>(host))
 }
 
 #[test]
@@ -38,8 +38,9 @@ fn a_room_timeline_is_read_inside_the_snapshot() -> TestResult {
 fn room_events_are_read_inside_the_snapshot() -> TestResult {
     let timeline = TimelineId::new();
     let seed = |host: &mut ErasureExecutionHostV1| seed_root(host, timeline);
-    let text =
-        |host: &mut ErasureExecutionHostV1| error_text(read_events(host, timeline, "seed", 64));
+    let text = |host: &mut ErasureExecutionHostV1| {
+        error_text(read_events::<RoomStoreErrorV1>(host, timeline, "seed", 64))
+    };
     assert_eq!(sqlite_outcomes(&seed, &text)?, SQLITE_OUTCOMES);
     assert_eq!(memory_outcomes(&seed, &text)?, MEMORY_OUTCOMES);
     Ok(())

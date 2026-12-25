@@ -14,10 +14,12 @@ pub use plan::{
     build_content, pinned_authority, request_entity, AdmittedInputsV1, CommitRequestV1,
     StoredContentV1,
 };
+pub(super) use plan::{horizon_of, replay_claim_of, MemberPlanner};
 pub use sources::{
     load_commit_sources, load_room_sources, CommitSourcesErrorV1, CommitSourcesV1,
     RoomSourcesErrorV1, RoomSourcesV1,
 };
+pub(super) use values::load_claim_content;
 pub use values::{GatewayInterventionValuesV1, InterventionValuesErrorV1};
 
 use std::time::Instant;
