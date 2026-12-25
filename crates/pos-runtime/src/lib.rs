@@ -119,6 +119,9 @@ pub use error::{
     ActionRejectionOriginV1, ActionSubmissionError, RuntimeError, WorldInstallationErrorV1,
 };
 pub use measured_process_image::MeasuredProcessImageV1;
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[doc(hidden)]
+pub use output_admission::install_test_host_execution_profile_v1;
 pub use output_admission::{
     validate_output_policy_artifacts_v1, OutputAdmissionErrorV1, OutputAdmissionV1,
     OutputPolicyBindingV1, OutputPolicyClosureV1, OutputPolicySourceV1,
@@ -145,8 +148,8 @@ pub use registry::{
     StagedReducerAdmissionV1, EMPTY_CONFIGURATION_DETAILS_V1,
 };
 pub use reviewed_policy::{
-    canonical_plugin_configuration_v1, execution_profile_artifact_hash_v1, host_artifact_hash_v1,
-    implementation_artifact_hash_v1, installed_plugin_role_v1, reviewed_retention_policy_bytes_v1,
+    canonical_plugin_configuration_v1, host_artifact_hash_v1, implementation_artifact_hash_v1,
+    installed_plugin_role_v1, reviewed_retention_policy_bytes_v1,
     reviewed_retention_policy_hash_v1, ReviewedPolicyArtifactErrorV1,
     MAX_PLUGIN_CONFIGURATION_ARTIFACT_BYTES_V1, MAX_PLUGIN_CONFIGURATION_DETAILS_BYTES_V1,
     MAX_PLUGIN_IMPLEMENTATION_ARTIFACT_BYTES_V1,

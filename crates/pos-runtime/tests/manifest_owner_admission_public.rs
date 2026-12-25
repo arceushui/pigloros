@@ -110,7 +110,17 @@ fn fixture_registry(owner_verifier: FixtureOwner, binding: CutVerifierBinding) -
     }
 }
 
-fn register_fixture_plugins(mut registry: PluginRegistry) -> Result<FixtureSetup, Box<dyn Error>> {
+fn register_fixture_plugins(registry: PluginRegistry) -> Result<FixtureSetup, Box<dyn Error>> {
+    // The fixture cuts seal `hash(99)` as their execution profile.
+    register_metered_plugins(registry, [None, Some(99)])
+}
+
+/// Register the two fixture Plugins. After registering the `i`-th one,
+/// `meters[i]` names that meter in every budget that names none yet.
+fn register_metered_plugins(
+    mut registry: PluginRegistry,
+    meters: [Option<u8>; 2],
+) -> Result<FixtureSetup, Box<dyn Error>> {
     let plugins = [
         LocalPlugin {
             id: PluginId::new(),
@@ -120,9 +130,12 @@ fn register_fixture_plugins(mut registry: PluginRegistry) -> Result<FixtureSetup
         },
     ];
     let owner_id = OwnerIdV1::from_static("open-source-app");
-    for (plugin, role) in plugins.iter().zip(["world", "agent"]) {
+    for ((plugin, role), meter) in plugins.iter().zip(["world", "agent"]).zip(meters) {
         let slot = ManifestSlotV1::try_new(role)?;
         registry.register_local(plugin, slot, vec![role.to_owned()], None, None)?;
+        if let Some(byte) = meter {
+            registry.name_test_worldcut_meter(hash(byte));
+        }
     }
     let admitted = registry.admit_local_manifest_registration(owner_id, 1)?;
     Ok((registry, plugins, owner_id, admitted))
@@ -1140,6 +1153,70 @@ fn registry_commits_local_cut_owner_and_recovers_without_authority() -> TestResu
         recover_local_cut_owner_retry_v1(&conflicting, &store),
         Err(LocalCutOwnerErrorV1::Conflict)
     );
+    Ok(())
+}
+
+/// Commit one cut over Plugins named by `meters` and prove the store is untouched.
+fn assert_cut_without_the_sealed_meter_is_refused<S>(
+    meters: [Option<u8>; 2],
+    mut store: S,
+) -> TestResult
+where
+    S: ManifestOwnerAdmissionPersistencePortV1 + LocalCutOwnerPersistencePortV1,
+{
+    let timeline_id = TimelineId::new();
+    let admission_operation = hash(117);
+    let owner_verifier = verifier(timeline_id, admission_operation);
+    let signed_count = Arc::clone(&owner_verifier.signed);
+    let registry = fixture_registry(owner_verifier, CutVerifierBinding::Installed);
+    let (registry, _plugins, owner, admitted) = register_metered_plugins(registry, meters)?;
+    let sources = registry.admitted_manifest_policy_sources(&admitted)?;
+    let admission = request(&admitted, &sources, timeline_id, admission_operation)?;
+    registry.commit_admitted_manifest_owner_admission_v1(&admitted, admission, &mut store)?;
+
+    let owner_id = *pos_core::ArtifactRegistrationV1::owner_reference(&owner).as_bytes();
+    let admission_state = store
+        .read_manifest_owner_state_v1(owner_id)?
+        .ok_or("missing current admitted owner state")?;
+    let snapshot = admitted_snapshot(
+        &store,
+        owner_id,
+        admission_state.configuration_generation,
+        timeline_id,
+        "missing current admitted owner snapshot",
+    )?;
+    let local_cut = local_cut_request(owner_id, &admission_state, &snapshot)?;
+    let signatures_before_cut = signed_count.load(Ordering::Relaxed);
+
+    assert_eq!(
+        registry.commit_admitted_local_cut_owner_v1(&admitted, local_cut, &mut store),
+        Err(LocalCutOwnerErrorV1::UnsupportedProfile),
+        "meters {meters:?}"
+    );
+    assert_eq!(signed_count.load(Ordering::Relaxed), signatures_before_cut);
+    assert_eq!(store.read_local_cut_owner_state_v1(owner_id)?, None);
+    assert_eq!(store.read_local_cut_owner_commit_v1(owner_id, 1)?, None);
+    assert_eq!(
+        store.read_manifest_owner_state_v1(owner_id)?,
+        Some(admission_state)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_cut_without_the_sealed_meter_leaves_both_stores_unchanged() -> TestResult {
+    for meters in [
+        [None, None],
+        [Some(99), None],
+        [Some(98), Some(99)],
+        [None, Some(98)],
+    ] {
+        assert_cut_without_the_sealed_meter_is_refused(meters, memory_owner()?)?;
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("runtime-unmetered-cut.sqlite");
+        let database = database.to_str().ok_or("non-UTF8 test path")?;
+        assert_cut_without_the_sealed_meter_is_refused(meters, sqlite_owner(database)?)?;
+    }
     Ok(())
 }
 
