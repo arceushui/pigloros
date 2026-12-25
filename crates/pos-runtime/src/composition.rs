@@ -276,6 +276,8 @@ pub enum PluginPinFieldV1 {
     ImplementationKind,
     Isolation,
     Roles,
+    /// The retained `EPF1`, which the pin does not cover.
+    ExecutionProfile,
 }
 
 /// Closed composition validation and resolution failures.
@@ -438,6 +440,7 @@ pub struct RequiredPluginV1 {
     plugin_id: PluginId,
     version: String,
     pin: PluginPinV1,
+    execution_profile_digest: Option<Hash>,
 }
 
 impl RequiredPluginV1 {
@@ -458,7 +461,18 @@ impl RequiredPluginV1 {
             plugin_id,
             version,
             pin,
+            execution_profile_digest: None,
         })
+    }
+
+    /// Name the `EPF1` the implementation must be registered under.
+    ///
+    /// The pin does not cover `EPF1`. A requirement that names none matches
+    /// only a registration that retains none.
+    #[must_use]
+    pub const fn with_execution_profile_digest(mut self, digest: Hash) -> Self {
+        self.execution_profile_digest = Some(digest);
+        self
     }
 
     #[must_use]
@@ -474,6 +488,12 @@ impl RequiredPluginV1 {
     #[must_use]
     pub const fn pin(&self) -> &PluginPinV1 {
         &self.pin
+    }
+
+    /// The BLAKE3 digest of the required `EPF1`, if the requirement names one.
+    #[must_use]
+    pub const fn execution_profile_digest(&self) -> Option<Hash> {
+        self.execution_profile_digest
     }
 }
 

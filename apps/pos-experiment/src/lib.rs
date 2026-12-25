@@ -2850,7 +2850,8 @@ impl ExperimentSession {
     /// This is an ordinary Fork: its cut is the parent's head. The fresh
     /// registry comes from the factory, which receives the session's effective
     /// composition at the cut and must register exactly that composition,
-    /// including each entry's current implementation.
+    /// including each entry's current implementation, under the same execution
+    /// profile.
     ///
     /// The live registry's composition is the session's effective composition
     /// and its sole source of truth: no copy is kept, and every entry swap
@@ -2910,7 +2911,10 @@ impl ExperimentSession {
         if let Some(gate) = self.registry.clone_consent_gate() {
             registry = registry.with_consent_gate(gate);
         }
-        if registry.composition() != composition {
+        // Pins do not cover `EPF1`, so the execution profiles are compared too.
+        if registry.composition() != composition
+            || registry.execution_profile_digests() != self.registry.execution_profile_digests()
+        {
             return Err(ExperimentError::IncompatibleForkRegistry);
         }
         let (events, ancestry) = lock_store(&self.store).and_then(|store| {
@@ -6582,6 +6586,66 @@ pub mod tests {
         assert_eq!(child.registry.composition(), parent);
         let at_start = move |_: &pos_runtime::PluginComposition| pinned_registry(&[primary]);
         assert_incompatible_fork(swapped_session(primary, candidate, at_start));
+    }
+
+    /// Register `world` in `registry` with `EPF1` bytes from the host lookup.
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn register_world_under(
+        registry: &mut PluginRegistry,
+        world: &pos_plugin_world::WorldPlugin,
+        profile_bytes: Vec<u8>,
+    ) {
+        pos_runtime::install_test_host_execution_profile_v1(
+            "deterministic-local-v1",
+            profile_bytes,
+        );
+        let binding = pos_runtime::OutputPolicyBindingV1::from_source(
+            world,
+            pos_runtime::OutputPolicySourceV1::World,
+            b"fork-profile",
+            "deterministic-local-v1",
+        )
+        .test_ok();
+        registry
+            .register_with_verified_output_policy(world, binding, None, None)
+            .test_ok();
+    }
+
+    /// Pins do not cover `EPF1`: a factory that registers the same composition
+    /// under another execution profile is refused by the profile bytes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn ordinary_fork_refuses_a_registry_under_another_execution_profile() {
+        let profile = |id| pos_conformance::draft_execution_profile_bytes_v1(id).test_ok();
+        let world = Arc::new(pos_plugin_world::WorldPlugin::new());
+        let session_forking_under = |child_profile: Vec<u8>| {
+            let factory_world = Arc::clone(&world);
+            let mut experiment = Experiment::new(ExperimentConfig {
+                name: "execution-profile".to_owned(),
+                stop: StopCondition::MaxTicks(1),
+                store_config: StoreConfig::Memory,
+            })
+            .with_fork_registry_factory(move |_| {
+                let mut registry = PluginRegistry::new();
+                register_world_under(&mut registry, &factory_world, child_profile.clone());
+                Ok(registry)
+            });
+            let parent_profile = profile("deterministic-local-v1");
+            register_world_under(&mut experiment.registry, &world, parent_profile);
+            experiment.start().test_ok()
+        };
+
+        let mut matching = session_forking_under(profile("deterministic-local-v1"));
+        let child = matching.fork("same-profile").test_ok();
+        assert_eq!(
+            child.registry.execution_profile_digests(),
+            matching.registry.execution_profile_digests()
+        );
+        assert_incompatible_fork(session_forking_under(profile(
+            "deterministic-air-gapped-v1",
+        )));
     }
 
     #[test]

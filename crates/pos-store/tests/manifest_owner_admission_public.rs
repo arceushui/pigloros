@@ -1428,6 +1428,9 @@ fn a_changed_execution_profile_is_refused_against_the_recorded_closure_hash() ->
     let owner_id = [41; 32];
     let operation_id = hash(141);
     let mut candidate = request(genesis(owner_id, operation_id), &[timeline(41)])?;
+    // Positive control: the recorded sources prepare.
+    let control = FixtureOwner::new(vec![timeline(41)], operation_id);
+    prepare_manifest_owner_admission_v1(candidate.clone(), &control, None).map(drop)?;
     // The catalog keeps the closure hash recorded for the original EPF1.
     let mut changed_sources = sources()?;
     changed_sources[1] = (changed_policy, changed_closure);

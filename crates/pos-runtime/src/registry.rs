@@ -1532,6 +1532,16 @@ const fn plugin_name(entry: &PluginEntry) -> &str {
 }
 
 #[cfg(any(test, feature = "test-support"))]
+// The BLAKE3 digest of the `EPF1` a closure retains. `None` without a closure or with an empty
+// (Generated) member.
+fn retained_execution_profile_digest(entry: &PluginEntry) -> Option<Hash> {
+    let closure = entry.output_admission.as_ref();
+    let closure = closure.and_then(OutputAdmissionV1::closure);
+    let profile = closure.map(OutputPolicyClosureV1::execution_profile_artifact);
+    let profile = profile.filter(|bytes| !bytes.is_empty());
+    profile.map(|bytes| Hash::from_bytes(*blake3::hash(bytes).as_bytes()))
+}
+
 fn plugin_ownership_row(entry: &PluginEntry) -> (Vec<String>, Option<Vec<u8>>) {
     let owned = entry.owned_event_types.iter().map(Kind::as_str);
     let mut owned_event_types: Vec<String> = owned.map(str::to_owned).collect();
@@ -2188,14 +2198,26 @@ impl PluginRegistry {
         PluginComposition { plugins, schemas }
     }
 
+    /// The `EPF1` digest of each Plugin, in Plugin order.
+    ///
+    /// Pins do not cover `EPF1`, so a caller that must refuse a registry under
+    /// another execution profile compares these beside [`Self::composition`].
+    #[must_use]
+    pub fn execution_profile_digests(&self) -> Vec<(PluginId, Option<Hash>)> {
+        self.plugins
+            .iter()
+            .map(|(id, entry)| (*id, retained_execution_profile_digest(entry)))
+            .collect()
+    }
+
     /// Resolve a complete ordered set of required domain implementations.
     ///
     /// Resolution is exact: it never substitutes another implementation that
     /// claims the same role, and it returns no partial evidence.
     ///
     /// # Errors
-    /// Returns a closed composition error when mode, identity, order, pin, or
-    /// availability differs from the host registration snapshot.
+    /// Returns a closed composition error when mode, identity, order, pin,
+    /// `EPF1`, or availability differs from the host registration snapshot.
     pub fn resolve_required_composition(
         &self,
         required: &RequiredPluginCompositionV1,
@@ -2242,6 +2264,10 @@ impl PluginRegistry {
                 Some(PluginPinFieldV1::Isolation)
             } else if registration.pin().roles() != expected.pin().roles() {
                 Some(PluginPinFieldV1::Roles)
+            } else if retained_execution_profile_digest(entry)
+                != expected.execution_profile_digest()
+            {
+                Some(PluginPinFieldV1::ExecutionProfile)
             } else {
                 None
             };
@@ -5328,6 +5354,86 @@ mod tests {
             ))
         ));
         assert!(!registry.contains(&plugin.id()));
+    }
+
+    /// Rebuild one retained closure around another `EPF1`, leaving its pin unchanged.
+    #[cfg(target_os = "linux")]
+    fn replace_execution_profile(registry: &mut PluginRegistry, id: PluginId, profile: &[u8]) {
+        let entry = registry.plugins.get_mut(&id).test_ok();
+        let admission = entry.output_admission.as_ref().test_ok();
+        let closure = admission.closure().test_ok();
+        let mut bytes = b"OPC1".to_vec();
+        for member in [
+            closure.output_policy_bytes(),
+            closure.executable_budget_bytes(),
+            closure.implementation_artifact(),
+            closure.configuration_artifact(),
+            profile,
+            closure.retention_policy_artifact(),
+        ] {
+            bytes.extend_from_slice(&u64::try_from(member.len()).test_ok().to_be_bytes());
+            bytes.extend_from_slice(member);
+        }
+        let eop1 = closure.output_policy_bytes();
+        let changed =
+            OutputPolicyClosureV1::from_manifest_canonical_bytes_v1(&bytes, eop1).test_ok();
+        let resealed = admission.resealed(changed);
+        entry.output_admission = Some(resealed);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_requirement_refuses_the_same_pin_under_another_execution_profile() {
+        let plugin = simple_plugin("profiled", &["profiled.output"]);
+        let pin = crate::composition::PluginPinV1::try_new(
+            crate::composition::DomainImplementationKindV1::Plugin,
+            crate::composition::PluginIsolationV1::OperatorTrustedNative,
+            Hash::from_bytes([1; 32]),
+            vec!["profiled-role".to_owned()],
+        )
+        .test_ok();
+        let mut registry = gated_registry();
+        let registration = PluginRegistrationV1::new(pin.clone(), PluginAvailabilityV1::Available);
+        registry
+            .register_pinned_generated(&plugin, registration, None, None)
+            .test_ok();
+        let profile = |id| pos_conformance::draft_execution_profile_bytes_v1(id).test_ok();
+        let local = profile("deterministic-local-v1");
+        let air_gapped = profile("deterministic-air-gapped-v1");
+        let digest = |bytes: &[u8]| Hash::from_bytes(*blake3::hash(bytes).as_bytes());
+        let resolve = |registry: &PluginRegistry, named: Option<Hash>| {
+            let required =
+                RequiredPluginV1::try_new(plugin.id(), plugin.version(), pin.clone()).test_ok();
+            let required = named
+                .into_iter()
+                .fold(required, RequiredPluginV1::with_execution_profile_digest);
+            let composition =
+                RequiredPluginCompositionV1::try_new(PluginExecutionModeV1::Local, vec![required])
+                    .test_ok();
+            registry
+                .resolve_required_composition(&composition)
+                .map(drop)
+        };
+        let refused = Err(PluginCompositionErrorV1::IncompatibleImplementation {
+            plugin_id: plugin.id(),
+            field: PluginPinFieldV1::ExecutionProfile,
+        });
+
+        // A Generated closure retains no `EPF1`.
+        assert_eq!(registry.execution_profile_digests(), [(plugin.id(), None)]);
+        assert_eq!(resolve(&registry, None), Ok(()));
+        assert_eq!(resolve(&registry, Some(digest(&local))), refused);
+
+        let composition = registry.composition();
+        replace_execution_profile(&mut registry, plugin.id(), &local);
+        assert_eq!(registry.composition(), composition);
+        assert_eq!(
+            registry.execution_profile_digests(),
+            [(plugin.id(), Some(digest(&local)))]
+        );
+        assert_eq!(resolve(&registry, Some(digest(&local))), Ok(()));
+        assert_eq!(resolve(&registry, Some(digest(&air_gapped))), refused);
+        assert_eq!(resolve(&registry, None), refused);
     }
 
     #[test]
