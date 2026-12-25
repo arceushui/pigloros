@@ -107,6 +107,7 @@ mod recipient_export_publication_faults_public;
 mod recipient_export_publication_public;
 mod recipient_export_withdrawal_public;
 mod recipient_key_owner_public;
+mod resident_grant_endings;
 mod resident_key_rows;
 mod second_writer_public;
 mod sqlite_native_build_public;

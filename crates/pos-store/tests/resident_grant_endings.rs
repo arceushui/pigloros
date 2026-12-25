@@ -1,0 +1,397 @@
+//! The end of a `remember` grant and what a start's facts say about the grants
+//! and persons it names, on both adapters.
+#![cfg(all(feature = "sqlite", feature = "test-support"))]
+
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
+
+use pos_core::{
+    AdmissionClock, AppendDedupScope, AuthorityGranteeV1, AuthorityPersistenceHostV1,
+    AuthorityPersistencePortV1, AuthorityRegistrySnapshotV1, AuthorityRoleV1, CanonicalBytes,
+    CapabilityGrantDraftV1, CapabilityGrantV1, CapabilityScopeDraftV1, CapabilityScopeV1,
+    ConsentAppendPermit, ConsentAppendRefusalV1, ConsentAuthority, ConsentAuthorityOriginV1,
+    ConsentRevokedV1, CoreError, EntityId, ErasureContainmentGateV1, Event, EventDraft, EventStore,
+    Hash, KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, Kind, PrincipalRefV1,
+    ResidentEndedGrantV1, ResidentFileNoteV1, ResidentGrantRefV1, ResidentGrantStandingV1,
+    ResidentHolderV1, ResidentKeyStorePortV1, ResidentLogGrantV1, ResidentNotedFileV1,
+    ResidentStartFactsV1, ResidentStartQueryV1, Seq, TimelineEventEnvelopeV1, TimelineId, WallTime,
+    EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
+};
+use pos_crypto::{
+    key_roles::{sign_timeline_event_for_registered_role, SigningKeyMaterial},
+    signing::generate_keypair,
+};
+use pos_store::{consent_seed::ConsentSeedingStoreV1, memory::MemoryStore, sqlite::SqliteStore};
+use ulid::Ulid;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+trait Store: ConsentSeedingStoreV1 + ResidentKeyStorePortV1 + EventStore {}
+
+impl<T: ConsentSeedingStoreV1 + ResidentKeyStorePortV1 + EventStore> Store for T {}
+
+/// The time that every store's clock reads.
+const NOW: u64 = 5_000;
+
+struct FixedClock(Arc<AtomicU64>);
+
+impl AdmissionClock for FixedClock {
+    fn now(&mut self) -> Result<WallTime, CoreError> {
+        Ok(WallTime::from_micros(self.0.load(Ordering::SeqCst)))
+    }
+}
+
+/// A store with one consent Timeline that holds one grant.
+struct Seeded {
+    name: &'static str,
+    store: Box<dyn Store>,
+    clock: Arc<AtomicU64>,
+    timeline: TimelineId,
+    subject: EntityId,
+    grant: Event,
+    permit: ConsentAppendPermit,
+}
+
+impl Seeded {
+    fn new(
+        name: &'static str,
+        mut store: Box<dyn Store>,
+        clock: Arc<AtomicU64>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let (secret, _) = generate_keypair();
+        let material = SigningKeyMaterial::new(secret);
+        let identity = KeyIdentityV1::new("seed-owner", KeyRoleV1::TimelineIntegritySigning, 1);
+        let mut registry = KeyRegistryStateV1::new();
+        registry.register_key(KeyRegistrationV1::new(
+            identity,
+            material.material_digest(),
+            Some(material.public_verification_key()),
+        ))?;
+        store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+        store.save_key_registry(&registry)?;
+        let timeline = store.create_timeline("consent")?.id();
+        let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+        let permit = authority.serving_append_permit()?;
+        store.bind_consent_authority(permit)?;
+        let subject = EntityId::new();
+        let draft = EventDraft::new(
+            subject,
+            Kind::new(EVENT_TYPE_CONSENT_GRANTED_V1),
+            CanonicalBytes::from_vec(b"remember".to_vec()),
+        );
+        let mut sign = |authorized: &mut KeyRegistryStateV1,
+                        envelope: &TimelineEventEnvelopeV1,
+                        payload: &CanonicalBytes| {
+            sign_timeline_event_for_registered_role(authorized, &material, envelope, payload)
+                .map_err(|error| CoreError::Storage(error.to_string()))
+        };
+        let grant = store.seed_timeline_signed_authorized(
+            timeline,
+            &registry,
+            draft,
+            identity,
+            material.material_digest(),
+            material.public_verification_key(),
+            &mut sign,
+        )?;
+        Ok(Self {
+            name,
+            store,
+            clock,
+            timeline,
+            subject,
+            grant,
+            permit,
+        })
+    }
+
+    fn revocation(&self, grant_seq: u64, fence_seq: u64) -> Result<EventDraft, CoreError> {
+        let revocation = ConsentRevokedV1 {
+            subject_id: self.subject,
+            grantee_id: self.subject,
+            grant_seq,
+            fence_seq,
+        };
+        revocation
+            .encode()
+            .map(|payload| {
+                EventDraft::new(
+                    self.subject,
+                    Kind::new(EVENT_TYPE_CONSENT_REVOKED_V1),
+                    payload,
+                )
+            })
+            .map_err(|error| CoreError::Storage(error.to_string()))
+    }
+
+    fn end(&mut self, draft: &EventDraft) -> Result<Vec<Event>, CoreError> {
+        self.store.append_resident_grant_ending(
+            self.timeline,
+            draft,
+            self.permit,
+            AppendDedupScope::from_keyed_hash([6; 32]),
+        )
+    }
+
+    const fn grant_ref(&self) -> ResidentGrantRefV1 {
+        ResidentGrantRefV1 {
+            timeline: self.timeline,
+            event: self.grant.id,
+        }
+    }
+
+    const fn log_grant(&self) -> ResidentLogGrantV1 {
+        ResidentLogGrantV1 {
+            grant: self.grant_ref(),
+            digest: self.grant.payload_hash,
+        }
+    }
+
+    fn facts(
+        &self,
+        log_grants: Vec<ResidentLogGrantV1>,
+    ) -> Result<ResidentStartFactsV1, Box<dyn std::error::Error>> {
+        Ok(self.store.resident_start_facts(&ResidentStartQueryV1 {
+            holder: ResidentHolderV1::Gateway,
+            log_grants,
+            principal_grant: None,
+        })?)
+    }
+
+    fn standing(&self) -> Result<Vec<ResidentGrantStandingV1>, Box<dyn std::error::Error>> {
+        Ok(self.facts(vec![self.log_grant()])?.log_grants)
+    }
+}
+
+fn seeded() -> Result<Vec<Seeded>, Box<dyn std::error::Error>> {
+    let memory_clock = Arc::new(AtomicU64::new(NOW));
+    let sqlite_clock = Arc::new(AtomicU64::new(NOW));
+    let memory = MemoryStore::with_clock(Box::new(FixedClock(Arc::clone(&memory_clock))));
+    let sqlite =
+        SqliteStore::open_with_clock(":memory:", Box::new(FixedClock(Arc::clone(&sqlite_clock))))?;
+    Ok(vec![
+        Seeded::new("memory", Box::new(memory), memory_clock)?,
+        Seeded::new("sqlite", Box::new(sqlite), sqlite_clock)?,
+    ])
+}
+
+#[test]
+fn an_ending_is_appended_and_timed_together() -> TestResult {
+    for mut fixture in seeded()? {
+        let name = fixture.name;
+        assert_eq!(
+            fixture.standing()?,
+            [ResidentGrantStandingV1::Given],
+            "{name}"
+        );
+        let seq = fixture.grant.seq.as_u64();
+        let events = fixture.end(&fixture.revocation(seq, seq + 1)?)?;
+        assert_eq!(events.len(), 1, "{name}");
+        let ended = ResidentEndedGrantV1 {
+            grant: fixture.grant_ref(),
+            time: WallTime::from_micros(NOW),
+            logged: false,
+        };
+        let facts = fixture.facts(vec![fixture.log_grant()])?;
+        assert_eq!(facts.ended_grants, [ended], "{name}");
+        assert_eq!(facts.log_grants, [ResidentGrantStandingV1::Ended], "{name}");
+        assert_eq!(facts.highest_time, ended.time, "{name}");
+
+        // A second revocation of the grant keeps the first time.
+        fixture.clock.store(NOW + 1_000, Ordering::SeqCst);
+        fixture.end(&fixture.revocation(seq, seq + 2)?)?;
+        assert_eq!(fixture.facts(Vec::new())?.ended_grants, [ended], "{name}");
+
+        fixture.store.note_resident_key_file(
+            ResidentHolderV1::Gateway,
+            &ResidentFileNoteV1 {
+                file: ResidentNotedFileV1 {
+                    file_id: [1; 16],
+                    number: None,
+                },
+                logged_erasures: Vec::new(),
+                logged_grants: vec![fixture.grant_ref()],
+            },
+        )?;
+        assert_eq!(
+            fixture.facts(Vec::new())?.ended_grants,
+            [ResidentEndedGrantV1 {
+                logged: true,
+                ..ended
+            }],
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_refused_ending_notes_nothing() -> TestResult {
+    for mut fixture in seeded()? {
+        let name = fixture.name;
+        let seq = fixture.grant.seq.as_u64();
+        let unreadable = EventDraft::new(
+            fixture.subject,
+            Kind::new(EVENT_TYPE_CONSENT_REVOKED_V1),
+            CanonicalBytes::from_vec(vec![0xff]),
+        );
+        let no_grant = fixture.revocation(seq + 7, seq + 1)?;
+        for draft in [unreadable, no_grant] {
+            assert!(
+                matches!(fixture.end(&draft), Err(CoreError::Storage(_))),
+                "{name}"
+            );
+        }
+        fixture.permit =
+            ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared).serving_append_permit()?;
+        let draft = fixture.revocation(seq, seq + 1)?;
+        assert!(
+            matches!(
+                fixture.end(&draft),
+                Err(CoreError::ConsentAppendRefused(
+                    ConsentAppendRefusalV1::PermitMismatch
+                ))
+            ),
+            "{name}"
+        );
+        let facts = fixture.facts(vec![fixture.log_grant()])?;
+        assert_eq!(facts.ended_grants, [], "{name}");
+        assert_eq!(facts.highest_time, WallTime::from_micros(0), "{name}");
+        assert_eq!(facts.log_grants, [ResidentGrantStandingV1::Given], "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_revocation_without_a_noted_time_still_ends_the_grant() -> TestResult {
+    for mut fixture in seeded()? {
+        let seq = fixture.grant.seq.as_u64();
+        let draft = fixture.revocation(seq, seq + 1)?;
+        fixture.store.append_unshared_consent_revocation(
+            fixture.timeline,
+            &[draft],
+            fixture.permit,
+            AppendDedupScope::from_keyed_hash([6; 32]),
+        )?;
+        let facts = fixture.facts(vec![fixture.log_grant()])?;
+        assert_eq!(
+            facts.log_grants,
+            [ResidentGrantStandingV1::Ended],
+            "{}",
+            fixture.name
+        );
+        assert_eq!(facts.ended_grants, [], "{}", fixture.name);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_grant_is_held_only_by_its_reference_and_digest() -> TestResult {
+    for fixture in seeded()? {
+        let held = fixture.log_grant();
+        let other_digest = ResidentLogGrantV1 {
+            digest: Hash::from_bytes([9; 32]),
+            ..held
+        };
+        let other_event = ResidentLogGrantV1 {
+            grant: ResidentGrantRefV1 {
+                event: pos_core::EventId::new(),
+                ..held.grant
+            },
+            ..held
+        };
+        let other_timeline = ResidentLogGrantV1 {
+            grant: ResidentGrantRefV1 {
+                timeline: TimelineId::new(),
+                ..held.grant
+            },
+            ..held
+        };
+        let standing = fixture
+            .facts(vec![other_digest, held, other_event, other_timeline])?
+            .log_grants;
+        let not_held = ResidentGrantStandingV1::NotHeld;
+        assert_eq!(
+            standing,
+            [not_held, ResidentGrantStandingV1::Given, not_held, not_held],
+            "{}",
+            fixture.name
+        );
+    }
+    Ok(())
+}
+
+/// A root grant that names two actors, issued to `store`.
+fn issue_root_grant(store: &mut dyn AuthorityPersistencePortV1) -> TestResult {
+    let hash = |byte| Hash::from_bytes([byte; 32]);
+    let entity = |value: u128| EntityId::from_ulid(Ulid::from(value));
+    let scope = CapabilityScopeV1::try_from_draft(CapabilityScopeDraftV1 {
+        resources: vec!["profile".to_owned()],
+        actions: vec!["read".to_owned()],
+        purposes: vec!["planning".to_owned()],
+        audiences: vec!["local-host".to_owned()],
+        actor_entity_ids: vec![entity(10), entity(11)],
+        subject_ids: vec![entity(50)],
+        participant_ids: vec![entity(20)],
+        plugin_id: None,
+        principal_roles: vec![AuthorityRoleV1::Actor],
+        max_uses: 10,
+        budget: 100,
+        environment_constraints: vec!["local-only".to_owned()],
+    })?;
+    let grant = CapabilityGrantV1::try_from_draft(CapabilityGrantDraftV1 {
+        grant_id: hash(1),
+        grantor: PrincipalRefV1::try_new([1; 16], "local.test")?,
+        grantee: AuthorityGranteeV1::Principal(PrincipalRefV1::try_new([2; 16], "local.test")?),
+        trust_domain: "local.test".to_owned(),
+        scope,
+        valid_from_position: Seq::from_u64(1),
+        valid_until_position: Seq::from_u64(100),
+        parent_grant_id: None,
+        delegation_depth: 0,
+        max_delegation_depth: 0,
+        permitted_delegate_classes: Vec::new(),
+        consent_references: vec![hash(8)],
+        policy_revision: hash(9),
+        issuance_timeline: TimelineId::from_ulid(Ulid::from(30_u128)),
+        issuance_seq: Seq::from_u64(1),
+        revocation_epoch: 0,
+        revocation_fence: None,
+        authority_registry_digest: hash(7),
+    })?;
+    let registry = AuthorityRegistrySnapshotV1::try_new(
+        &pos_core::AuthorityTrustRootSealV1::for_composition_root(),
+        hash(7),
+        vec![hash(200)],
+        vec![grant.binding_digest()?],
+        Vec::new(),
+    )?;
+    let host = AuthorityPersistenceHostV1::new(&registry);
+    store.bind_authority_persistence(host.persistence_binding())?;
+    store.issue_capability_grant(host.authorize_grant(&grant)?, &grant)?;
+    Ok(())
+}
+
+#[test]
+fn the_facts_name_the_persons_of_the_local_principal() -> TestResult {
+    let mut memory = MemoryStore::new();
+    let mut sqlite = SqliteStore::open_in_memory()?;
+    issue_root_grant(&mut memory)?;
+    issue_root_grant(&mut sqlite)?;
+    let stores: [&dyn ResidentKeyStorePortV1; 2] = [&memory, &sqlite];
+    for store in stores {
+        let actors = |grant| {
+            store.resident_start_facts(&ResidentStartQueryV1 {
+                holder: ResidentHolderV1::Gateway,
+                log_grants: Vec::new(),
+                principal_grant: Some(Hash::from_bytes([grant; 32])),
+            })
+        };
+        let named = [10_u128, 11].map(|value| EntityId::from_ulid(Ulid::from(value)));
+        assert_eq!(actors(1)?.principal_actors, named);
+        assert_eq!(actors(2)?.principal_actors, []);
+    }
+    Ok(())
+}
