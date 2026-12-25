@@ -3,8 +3,10 @@
 //! refused, every writing operation holds the lock from its first store call to its last, and
 //! readers take none.
 
-pub mod support;
-
+use crate::support::publication_fixture::{
+    chs1, init_store, tree_snapshot, with_signer, Inputs, Sandbox, HISTORY_SEED,
+};
+use crate::support::TestResult;
 use pos_conformance::conformance_publication::{
     ConformanceHistoryAnchorV1, ConformancePublicationErrorV1 as Error,
     ConformancePublicationStorePortV1, ConformancePublisherV1, CreateOutcomeV1,
@@ -20,10 +22,6 @@ use std::fs::{self, File, TryLockError};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use support::publication_fixture::{
-    chs1, init_store, tree_snapshot, with_signer, Inputs, Sandbox, HISTORY_SEED,
-};
-use support::TestResult;
 
 type Lock = <FilesystemPublicationStoreV1 as ConformancePublicationStorePortV1>::WriterLock;
 
@@ -33,9 +31,14 @@ fn open(sandbox: &Sandbox) -> TestResult<FilesystemPublicationStoreV1> {
     )?)
 }
 
-/// Whether another file description holds the lock on `marker`.
+/// Whether another file description holds the lock on `marker`. A probe that takes the lock
+/// unlocks it, so that no forked process can keep it.
 fn is_held(marker: &Path) -> bool {
-    File::open(marker).is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
+    File::open(marker).is_ok_and(|file| {
+        let held = matches!(file.try_lock(), Err(TryLockError::WouldBlock));
+        drop(file.unlock());
+        held
+    })
 }
 
 /// Publish `history` with `records` on top of `anchor`.
