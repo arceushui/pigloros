@@ -3,7 +3,7 @@
 
 Every `expected/plugin-conformance/*.json` is `executed`, because the evaluator
 passes its case in both the Local and the Air-Gapped ExecutionProfile run
-(hosted Sandbox Provider dev/test QEMU TCG evidence on both x86_64 and aarch64;
+(hosted Sandbox Provider dev/test QEMU evidence on both x86_64 and aarch64;
 `apps/pos-plugin-worker/tests/provider_dispatch_public.rs` also verifies oracle
 parity on the in-process Local-relaxation path).
 The result names each run's outcome and the actual output digest (the BLAKE3 of the oracle member) or
