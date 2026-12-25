@@ -630,7 +630,12 @@ fn check_shared_values(tuples: &[DeploymentTupleV1<'_>]) -> RuleResult {
             .windows(2)
             .all(|pair| pair[0].source_tree_id == pair[1].source_tree_id),
         ExecutionProfileRuleErrorV1::SourceIdentityMismatch,
-    )?;
+    )
+    .and_then(|()| check_anchors(tuples))
+}
+
+/// One release anchor per scope, and no anchor in two scopes.
+fn check_anchors(tuples: &[DeploymentTupleV1<'_>]) -> RuleResult {
     require(
         tuples.iter().all(|left| {
             tuples

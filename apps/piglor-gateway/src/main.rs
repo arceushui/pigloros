@@ -333,8 +333,11 @@ fn trust_policy_command(
         let request = TrustPolicyOperatorCommandV1::parse(command, args)?;
         let credentials = credential_directory_from(credential_directory, unit_directory)?;
         request
-            .execute(&credentials, Path::new(DEPLOYMENT_TRUST_STATE_PATH))
-            .map(|report| output_stdout!("{report}"))
+            .execute(
+                &credentials,
+                Path::new(DEPLOYMENT_TRUST_STATE_PATH),
+                &mut std::io::stdout(),
+            )
             .map_err(Into::into)
     }
     #[cfg(not(target_os = "linux"))]
@@ -1870,6 +1873,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn trust_policy_commands_run_only_under_their_own_systemd_unit(
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {

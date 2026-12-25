@@ -207,52 +207,43 @@ impl CurrentTrustPolicyV1 {
 }
 
 /// Safe, closed TPS1 deployment admission errors.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum TrustPolicyRegistryErrorV1 {
+    #[error("invalid deployment TPS1 snapshot")]
     InvalidSnapshot,
+    #[error("TPS1 operator signature is not trusted")]
     InvalidOperatorSignature,
+    #[error("TPS1 genesis does not match the operator release")]
     InvalidGenesis,
+    #[error("deployment trust state is not provisioned")]
     MissingState,
+    #[error("deployment trust state is already provisioned")]
     AlreadyProvisioned,
+    #[error("deployment trust state is corrupt")]
     CorruptState,
+    #[error("TPS1 epoch or predecessor is stale")]
     StaleSnapshot,
+    #[error("global Gateway requires TPS1 position zero")]
     UnsupportedPosition,
+    #[error("TPS1 offline validity has expired or is invalid")]
     Expired,
     /// The host clock is before the stored UTC high-water mark.
+    #[error("host clock is before the UTC high-water mark")]
     TrustedTimeRegressed,
     /// The host clock is before the Unix epoch.
+    #[error("host clock cannot provide a UTC time")]
     TrustedTimeUnavailable,
+    #[error("EPF1 artifact or signing root is revoked")]
     Revoked,
+    #[error("EPF1 signing root is not current")]
     UnsupportedRoot,
+    #[error("EPF1 version is below the TPS1 minimum")]
     UnsupportedVersion,
+    #[error("EPF1 exact canonical artifact is invalid")]
     InvalidEpf1,
+    #[error("deployment trust storage is unavailable")]
     StorageUnavailable,
 }
-
-impl std::fmt::Display for TrustPolicyRegistryErrorV1 {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::InvalidSnapshot => "invalid deployment TPS1 snapshot",
-            Self::InvalidOperatorSignature => "TPS1 operator signature is not trusted",
-            Self::InvalidGenesis => "TPS1 genesis does not match the operator release",
-            Self::MissingState => "deployment trust state is not provisioned",
-            Self::AlreadyProvisioned => "deployment trust state is already provisioned",
-            Self::CorruptState => "deployment trust state is corrupt",
-            Self::StaleSnapshot => "TPS1 epoch or predecessor is stale",
-            Self::UnsupportedPosition => "global Gateway requires TPS1 position zero",
-            Self::Expired => "TPS1 offline validity has expired or is invalid",
-            Self::TrustedTimeRegressed => "host clock is before the UTC high-water mark",
-            Self::TrustedTimeUnavailable => "host clock cannot provide a UTC time",
-            Self::Revoked => "EPF1 artifact or signing root is revoked",
-            Self::UnsupportedRoot => "EPF1 signing root is not current",
-            Self::UnsupportedVersion => "EPF1 version is below the TPS1 minimum",
-            Self::InvalidEpf1 => "EPF1 exact canonical artifact is invalid",
-            Self::StorageUnavailable => "deployment trust storage is unavailable",
-        })
-    }
-}
-
-impl std::error::Error for TrustPolicyRegistryErrorV1 {}
 
 struct StoredSnapshot {
     snapshot: TrustPolicySnapshotV1,
@@ -278,8 +269,9 @@ struct AppliedPolicy {
 /// One private `SQLite` WAL state store owned by the Gateway host.
 ///
 /// A whole-store rollback while the host is stopped is outside the protection
-/// of this first deployment. The trusted host must own this single registry
-/// instance and hold its mutable borrow through registration mutation.
+/// of this first deployment. A serving Gateway owns one instance and holds its
+/// mutable borrow through registration mutation; an operator command opens its
+/// own, and the store's write transactions serialize the two.
 pub struct DeploymentTrustPolicyRegistryV1 {
     connection: Connection,
     release: OperatorReleaseTrustV1,
@@ -513,8 +505,10 @@ impl DeploymentTrustPolicyRegistryV1 {
     ///
     /// # Errors
     /// Rejects a stale, forged or expired TPS1, a clock before the high-water
-    /// mark, and corrupt or replaced state. A rejected TPS1 changes no state,
-    /// so its revocations do not apply.
+    /// mark, and corrupt or replaced state. A rejected TPS1 changes no state.
+    /// [`TrustPolicyRegistryErrorV1::CorruptState`] can also mean that the
+    /// state file was replaced after the commit, so the caller must not treat
+    /// it as proof that nothing was stored.
     pub fn advance_explicit(
         &mut self,
         exact_tps1: &[u8],
@@ -801,16 +795,24 @@ fn open_connection(path: &Path) -> Result<Connection, TrustPolicyRegistryErrorV1
 }
 
 fn read_state(connection: &Connection) -> Result<StoredSnapshot, TrustPolicyRegistryErrorV1> {
-    let (policy_id, epoch, full_digest, bytes, genesis_digest, utc_high_water): (
+    // One statement reads one database snapshot, so a concurrent advance cannot split the
+    // state row from its audit row.
+    let (policy_id, epoch, full_digest, bytes, genesis_digest, utc_high_water, audited): (
         String,
         i64,
         Vec<u8>,
         Vec<u8>,
         Vec<u8>,
         i64,
+        bool,
     ) = connection
         .query_row(
-            "SELECT policy_id, epoch, full_digest, exact_bytes, genesis_digest, utc_high_water FROM deployment_trust_state WHERE singleton = 1",
+            "SELECT policy_id, epoch, full_digest, exact_bytes, genesis_digest, utc_high_water,
+                    EXISTS (SELECT 1 FROM deployment_trust_audit AS latest
+                            WHERE latest.sequence = (SELECT max(sequence) FROM deployment_trust_audit)
+                              AND latest.epoch = state.epoch
+                              AND latest.full_digest = state.full_digest)
+             FROM deployment_trust_state AS state WHERE singleton = 1",
             [],
             |row| row.try_into(),
         )
@@ -820,24 +822,17 @@ fn read_state(connection: &Connection) -> Result<StoredSnapshot, TrustPolicyRegi
         })?;
     let snapshot = TrustPolicySnapshotV1::from_canonical_cbor(&bytes)
         .map_err(|_| TrustPolicyRegistryErrorV1::CorruptState)?;
-    let genesis_digest: [u8; 32] = genesis_digest
+    let (genesis_digest, utc_high_water) = genesis_digest
         .as_slice()
         .try_into()
-        .map_err(|_| TrustPolicyRegistryErrorV1::CorruptState)?;
-    let utc_high_water =
-        u64::try_from(utc_high_water).map_err(|_| TrustPolicyRegistryErrorV1::CorruptState)?;
-    let latest_audit: (i64, Vec<u8>) = connection
-        .query_row(
-            "SELECT epoch, full_digest FROM deployment_trust_audit ORDER BY sequence DESC LIMIT 1",
-            [],
-            |row| row.try_into(),
-        )
-        .map_err(|_| TrustPolicyRegistryErrorV1::CorruptState)?;
+        .ok()
+        .zip(u64::try_from(utc_high_water).ok())
+        .ok_or(TrustPolicyRegistryErrorV1::CorruptState)?;
     let digest = raw_digest(&bytes);
     if policy_id != snapshot.policy_id
         || u64::try_from(epoch).ok() != Some(snapshot.epoch)
         || full_digest != digest
-        || latest_audit != (epoch, full_digest)
+        || !audited
     {
         return Err(TrustPolicyRegistryErrorV1::CorruptState);
     }

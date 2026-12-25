@@ -405,3 +405,18 @@ fn rewrite_state(path: &Path, bytes: &[u8]) -> TestResult {
     )?;
     Ok(())
 }
+
+#[test]
+fn an_operator_advance_installs_the_signed_successor() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("trust.db");
+    let (mut successor, genesis) = provisioned(&path, "9999-12-31T23:59:59Z")?;
+    let anchor = release(&successor, &genesis);
+    successor.epoch = 2;
+    successor.previous_snapshot_digest = Some(*blake3::hash(&genesis).as_bytes());
+    let tps1 = signed(successor)?;
+    let mut registry = DeploymentTrustPolicyRegistryV1::open_current(&path, anchor)?;
+    assert_eq!(registry.advance_explicit(&tps1), Ok(2));
+    assert_eq!(registry.current_trust_policy()?.bytes(), tps1.as_slice());
+    Ok(())
+}

@@ -4,7 +4,10 @@ use ed25519_dalek::Signer as _;
 use pos_conformance::TrustPolicySnapshotV1;
 use pos_local_erasure_loader::deployment_trust::RELEASE_TRUST_CREDENTIAL_NAME;
 
-use super::{TrustPolicyOperatorCommandV1 as Command, TrustPolicyOperatorErrorV1 as Refusal};
+use super::{
+    read_policy, TrustPolicyOperatorCommandV1 as Command, TrustPolicyOperatorErrorV1 as Refusal,
+    MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
+};
 use crate::local_erasure_signing_fixture::{
     credential_directory, operator, Deployment, TestResult, BUNDLE_ROOT,
 };
@@ -50,8 +53,16 @@ impl Fixture {
     }
 
     fn run(&self, command: &Command) -> Result<String, Refusal> {
-        command.execute(&self.credentials, &self.deployment.state)
+        run(command, &self.credentials, &self.deployment.state)
     }
+}
+
+/// Run `command` and return the report it wrote.
+fn run(command: &Command, credentials: &Path, trust_state: &Path) -> Result<String, Refusal> {
+    let mut output = Vec::new();
+    command
+        .execute(credentials, trust_state, &mut output)
+        .map(|()| String::from_utf8_lossy(&output).into_owned())
 }
 
 fn refusal(result: Result<String, Refusal>) -> TestResult<String> {
@@ -65,11 +76,11 @@ fn refusal(result: Result<String, Refusal>) -> TestResult<String> {
 fn an_advance_installs_the_successor_and_its_revocations() -> TestResult {
     let fixture = Fixture::new()?;
     let command = fixture.successor("9999-12-31T23:59:59Z")?;
-    assert_eq!(fixture.run(&command)?, "TPS1 epoch 2 is installed");
+    assert_eq!(fixture.run(&command)?, "TPS1 epoch 2 is installed\n");
     let current = fixture.deployment.trust()?;
     assert_eq!(current.snapshot().epoch, 2);
     assert_eq!(current.snapshot().revoked_key_ids, [BUNDLE_ROOT]);
-    assert_eq!(fixture.run(&command)?, "TPS1 epoch 2 is installed");
+    assert_eq!(fixture.run(&command)?, "TPS1 epoch 2 is installed\n");
     Ok(())
 }
 
@@ -93,8 +104,12 @@ fn a_clock_reset_keeps_the_installed_policy() -> TestResult {
     let before = fixture.deployment.trust()?.digest();
     assert!(fixture.run(&Command::ResetClock)?.contains("reset"));
     assert_eq!(fixture.deployment.trust()?.digest(), before);
-    let absent = Command::ResetClock.execute(&fixture.credentials, Path::new("/absent/trust.db"));
-    assert!(refusal(absent)?.contains("was not reset"));
+    let absent = run(
+        &Command::ResetClock,
+        &fixture.credentials,
+        Path::new("/absent/trust.db"),
+    );
+    assert!(refusal(absent)?.contains("reset is not confirmed"));
     Ok(())
 }
 
@@ -114,9 +129,33 @@ fn unavailable_inputs_refuse_before_the_store_changes() -> TestResult {
             "credential is unavailable",
         ),
     ] {
-        let refused = Command::ResetClock.execute(&directory, &fixture.deployment.state);
+        let refused = run(&Command::ResetClock, &directory, &fixture.deployment.state);
         assert!(refusal(refused)?.contains(expected));
     }
+    Ok(())
+}
+
+#[test]
+fn a_report_that_cannot_be_written_says_that_the_command_succeeded() -> TestResult {
+    let fixture = Fixture::new()?;
+    let command = fixture.successor("9999-12-31T23:59:59Z")?;
+    let mut full: &mut [u8] = &mut [];
+    let refused = command
+        .execute(&fixture.credentials, &fixture.deployment.state, &mut full)
+        .err()
+        .ok_or("a full output refuses the report")?;
+    assert!(refused.to_string().contains("the command succeeded"));
+    assert_eq!(fixture.deployment.trust()?.snapshot().epoch, 2);
+    Ok(())
+}
+
+#[test]
+fn an_oversized_policy_file_is_read_one_byte_past_the_limit() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("oversized.tps1");
+    let limit = MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1 + 1;
+    std::fs::write(&path, vec![0; limit + 1])?;
+    assert_eq!(read_policy(&path)?.len(), limit);
     Ok(())
 }
 

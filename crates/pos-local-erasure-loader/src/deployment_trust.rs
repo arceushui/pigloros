@@ -156,9 +156,20 @@ mod tests {
         let local = document(&"01".repeat(32), &"fe".repeat(32));
         let air_gapped = local.replace("\"local\"", "\"air-gapped\"");
         let accepted = |text: String| release_trust_from_credential(text.as_bytes()).is_ok();
-        assert!(accepted(format!(
-            "{air_gapped}drift_margin_seconds = 86400\n"
-        )));
+        let with_margin = format!("{air_gapped}drift_margin_seconds = 86400\n");
+        let clock = |text: &str| {
+            toml::from_str::<ReleaseTrustDocumentV1>(text)
+                .ok()
+                .and_then(|document| document.clock())
+        };
+        assert_eq!(clock(&local), Some(DeploymentClockV1::Local));
+        assert_eq!(
+            clock(&with_margin),
+            Some(DeploymentClockV1::AirGapped {
+                drift_margin_seconds: 86_400
+            })
+        );
+        assert!(accepted(with_margin));
         assert!(!accepted(air_gapped));
         assert!(!accepted(format!("{local}drift_margin_seconds = 86400\n")));
         assert!(!accepted(

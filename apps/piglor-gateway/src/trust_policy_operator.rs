@@ -17,7 +17,7 @@
 
 use std::{
     fs::File,
-    io::{self, Read as _},
+    io::{self, Read as _, Write},
     path::{Path, PathBuf},
 };
 
@@ -47,14 +47,20 @@ pub enum TrustPolicyOperatorErrorV1 {
     #[error(transparent)]
     ReleaseTrust(DeploymentTrustErrorV1),
     #[error(
-        "the TPS1 is expired or too close to its expiry. Nothing was saved, and revocations in \
-         this file are NOT active. Sign a TPS1 with a later expiry and run the command again"
+        "the TPS1 is expired or too close to its expiry. Nothing was saved. Unless this exact \
+         TPS1 was already installed, its revocations are NOT active. Sign a TPS1 with a later \
+         expiry and run the command again"
     )]
     Expired,
-    #[error("{0}. The TPS1 was not installed, and revocations in this file are NOT active")]
+    #[error(
+        "{0}. The TPS1 is not confirmed as installed. Treat its revocations as NOT active until \
+         the command succeeds"
+    )]
     NotInstalled(TrustPolicyRegistryErrorV1),
-    #[error("the trust clock was not reset: {0}")]
+    #[error("the trust clock reset is not confirmed: {0}")]
     NotReset(TrustPolicyRegistryErrorV1),
+    #[error("the command succeeded, but its report cannot be written: {0}")]
+    Report(io::Error),
 }
 
 /// One parsed trust policy operator command.
@@ -83,7 +89,7 @@ impl TrustPolicyOperatorCommandV1 {
     }
 
     /// Run the command on the trust state store at `trust_state` under the
-    /// release anchor in `credential_directory`, and return its report.
+    /// release anchor in `credential_directory`, and write its report line.
     ///
     /// # Errors
     /// Returns a [`TrustPolicyOperatorErrorV1`] refusal.
@@ -91,9 +97,10 @@ impl TrustPolicyOperatorCommandV1 {
         &self,
         credential_directory: &Path,
         trust_state: &Path,
-    ) -> Result<String, TrustPolicyOperatorErrorV1> {
+        output: &mut dyn Write,
+    ) -> Result<(), TrustPolicyOperatorErrorV1> {
         let release = release_trust(credential_directory)?;
-        match self {
+        let report = match self {
             Self::Advance(path) => read_policy(path)
                 .map_err(TrustPolicyOperatorErrorV1::PolicyFile)
                 .and_then(|tps1| advance(trust_state, release, &tps1))
@@ -103,7 +110,8 @@ impl TrustPolicyOperatorCommandV1 {
                     .map_err(TrustPolicyOperatorErrorV1::NotReset)
                     .map(|()| "the trust clock mark is reset to the current host clock".to_owned())
             }
-        }
+        }?;
+        writeln!(output, "{report}").map_err(TrustPolicyOperatorErrorV1::Report)
     }
 }
 

@@ -376,14 +376,15 @@ credential and leaves an audit record on success:
 
 - [`piglor-gateway-trust-policy-advance.service`](../../deploy/systemd/piglor-gateway-trust-policy-advance.service)
   runs `advance-trust-policy /var/lib/pigloros/trust-policy-successor.tps1` and installs that signed
-  successor TPS1. It must have a higher epoch and name the digest of the installed TPS1.
+  successor TPS1. It must have a higher epoch and name the digest of the installed TPS1. The
+  `pigloros` service user must be able to read the file.
 - [`piglor-gateway-trust-clock-reset.service`](../../deploy/systemd/piglor-gateway-trust-clock-reset.service)
   runs `reset-trust-clock`. Use it only after correcting an Air-Gapped host clock that was set too
   far ahead. It never changes the TPS1.
 
 > **Warning:** a TPS1 that is expired, or within the Air-Gapped drift margin of its expiry, is
-> refused and nothing is saved. Revocations in that file are not active until you sign and install a
-> TPS1 with a later expiry.
+> refused and nothing is saved. Unless that exact TPS1 was already installed, its revocations are not
+> active until you sign and install a TPS1 with a later expiry.
 
 The Local erasure authority reads the TPS1 when `serve` starts, so restart the Gateway after
 installing a successor.
