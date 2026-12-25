@@ -200,8 +200,8 @@ The policy checks run as three parallel jobs so each one stays well inside its
 vector and notice policy tests), `source-policies` (the source-confinement
 checkers) and `owner-bridge-policies` (the owner-bridge unsafe, lock,
 subject-encryption and Windows shim coverage checks). Rust-affecting changes
-and every non-pull-request event run all three, and the next stage and the
-`preflight-gate` reporter require each to pass.
+and every non-pull-request event run all three, and the next stage and
+`ci-gate` require each to pass.
 
 ```mermaid
 flowchart LR
@@ -228,8 +228,7 @@ check.
 Each stage waits for the previous stage's jobs directly. Its job condition
 repeats that stage's pass rule (the canonical expressions live in
 `scripts/ci_stage_policy.py`), so no stage waits in the runner queue for an
-aggregator job first. `preflight-gate`, `core-gate` and `standard-gate` apply
-the same rules, but only to report each stage's verdict to `ci-gate`.
+aggregator job first.
 
 After preflight, the core jobs start together:
 
@@ -332,8 +331,7 @@ successful normal stage and `cargo-crap` on `main`, not on pull requests.
 ### Stages 4 and 5: mutation and ASan
 
 Mutation and the ASan shards begin once the complete standard set passes (the
-rule `standard-gate` reports) and run beside each other; `ci-gate` requires
-both.
+standard pass rule) and run beside each other; `ci-gate` requires both.
 Mutation is changed-line scoped and uses sixteen shards on at most eight
 concurrent runners. Each runner uses one mutation worker with one compiler job
 and four libtest harness threads. These four configured harness
@@ -371,8 +369,8 @@ flowchart TD
 ASan tests run beside mutation. Their instrumented build runs on one of the eight
 normal-stage runners: `asan-build` compiles the selected test targets once
 with `cargo nextest archive` and uploads a full archive plus a filtered
-`pos-conformance` archive. The standard pass rule, `standard-gate` and
-`asan-gate` all require it. It compiles crates four at a time while
+`pos-conformance` archive. The standard pass rule and `ci-gate` both require
+it. It compiles crates four at a time while
 `scripts/asan/serial-link.sh` admits one link at a time. The two remainder
 shards download the full archive; five conformance shards download the
 filtered archive. Each runs tests without compiling. The archive is extracted
@@ -402,7 +400,7 @@ flowchart LR
     J --> R1["remainder-1"]
     J --> R2["remainder-2"]
     J --> CR["conformance-remainder"]
-    P1 --> G["asan-gate"]
+    P1 --> G["ci-gate"]
     P2 --> G
     C --> G
     O --> G
@@ -415,19 +413,24 @@ All features, ignored tests, sanitizer instrumentation, leak detection, and the
 negative leak control remain required. Partitioning changes wall-clock time,
 not scope.
 
-The `ci-gate` job is the single blocking fan-in for the main CI workflow.
-Individual jobs are implementation details; branch protection should require
-the aggregate check.
+The `ci-gate` job is the single blocking fan-in for the main CI workflow. It
+needs every blocking job directly and requires each to succeed, except the jobs
+its script names as skipped for the event and change scope. A job added to its
+`needs` is therefore required to succeed, and the CI policy test rejects a
+blocking job that is missing from the list. Individual jobs are implementation
+details; branch protection should require the aggregate check. It runs even
+when the run is cancelled, because GitHub treats a skipped required check as
+passed.
 
 ```mermaid
 flowchart TD
-    B1["preflight-gate"] --> G["ci-gate"]
-    B2["core-gate"] --> G
-    B3["standard-gate"] --> G
+    B1["preflight jobs"] --> G["ci-gate"]
+    B2["core jobs"] --> G
+    B3["normal checks"] --> G
     B6["cargo-crap"] --> G
     B7["owner-bridge-windows (when in scope)"] --> G
     B4["diff mutation testing"] --> G
-    B5["asan-gate"] --> G
+    B5["ASan build and shards"] --> G
     G --> M{"All required results are success?"}
     M -->|"yes"| P["CI may be merged when other repository rules pass"]
     M -->|"no"| F["Pull request remains blocked"]

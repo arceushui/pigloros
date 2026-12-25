@@ -180,7 +180,7 @@ first-parent `main` ancestor among the 30 commits before it; a function `main`
 improved after that ancestor may then regrow up to its ancestor score, which
 the owner accepted. With no trusted baseline in that window, the job fails
 closed (pull requests that change no Rust, Cargo or toolchain input bootstrap
-instead). A failed core stage (as `core-gate` reports it) does not stop
+instead). A failed core job other than `coverage` does not stop
 cargo-crap from running; `ci-gate` still fails on it.
 
 PR #58 has one explicit initialization exception for pre-gate base
@@ -224,9 +224,8 @@ shards. Newly added conformance targets therefore join the remainder
 automatically rather than requiring an allowlist update. Each shard bounds test threads at two through the explicit
 cargo-nextest `--test-threads 2` cap. The two long remainder shards are
 scheduled first under the five-runner cap, so both begin together while the
-short moat shard waits. The required `asan (address sanitizer)` aggregate runs
-with `always()` and succeeds only when the archive build and every shard
-succeed. Partitioning reduces wall-clock time; it does not remove a package,
+short moat shard waits. The required `ci-gate` aggregate runs with `always()`
+and succeeds only when the archive build and every shard succeed. Partitioning reduces wall-clock time; it does not remove a package,
 feature, test target, sanitizer, or coverage requirement. ASan plus
 `build-std` produces unusually large test-binary links; concurrent lld workers
 can exhaust the runner's available resources and crash with `SIGBUS` before any
