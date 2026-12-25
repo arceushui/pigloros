@@ -51,6 +51,9 @@ pub enum ForkRefusalV1 {
     Check(FailureAnswerV1),
     /// The host refused the Fork Timeline.
     Create(ErasureHostErrorV1),
+    /// The consent read authority is fenced: nothing may be written until an
+    /// operator restarts the process.
+    Held,
 }
 
 /// What one guarded read returns.
@@ -179,7 +182,8 @@ pub enum MemberOutcomeV1 {
     },
     /// The store's mode binding is stale: write nothing and stop the process.
     StaleStopped,
-    /// The host is poisoned: write nothing and stop every member.
+    /// The host is poisoned or the consent read authority is fenced: write
+    /// nothing and stop every member.
     PoisonedStopped,
 }
 
@@ -440,9 +444,16 @@ async fn fork_call<P: MemberPortsV1>(ports: &mut P) -> Result<Ulid, Failure> {
     let outcome = ports.fork_step().await;
     match outcome {
         Ok(timeline) => Ok(timeline),
-        Err(ForkRefusalV1::Guard(failure)) => Err(plain(failure)),
-        Err(ForkRefusalV1::Check(answer)) => Err(Failure::End(answer)),
-        Err(ForkRefusalV1::Create(error)) => Err(creation_failure_of(ports, error).await),
+        Err(refusal) => Err(refusal_failure(ports, refusal).await),
+    }
+}
+
+async fn refusal_failure<P: MemberPortsV1>(ports: &mut P, refusal: ForkRefusalV1) -> Failure {
+    match refusal {
+        ForkRefusalV1::Guard(failure) => plain(failure),
+        ForkRefusalV1::Check(answer) => Failure::End(answer),
+        ForkRefusalV1::Create(error) => creation_failure_of(ports, error).await,
+        ForkRefusalV1::Held => Failure::Poisoned,
     }
 }
 
@@ -464,8 +475,9 @@ pub async fn run_member<P: MemberPortsV1, B: BackoffV1>(
 /// Finish the committed generation of a member without admitting it again.
 ///
 /// The suffix continues from the Events already committed, and a finished
-/// generation commits nothing and seals its result again. Every failure leaves
-/// the member incomplete.
+/// generation commits nothing and seals its result again. A failure or consent
+/// stop leaves the member incomplete. A stale stop and a poisoned stop, such as
+/// a held Fork step, give no result.
 pub async fn resume_member<P: MemberPortsV1, B: BackoffV1>(
     ports: &mut P,
     backoff: &mut B,
