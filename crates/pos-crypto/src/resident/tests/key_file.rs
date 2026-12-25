@@ -544,8 +544,8 @@ fn file_of_length(length: usize) -> Result<ResidentKeyFileV1, Box<dyn std::error
 #[test]
 fn a_file_longer_than_64_mib_is_neither_written_nor_read() -> TestResult {
     // The added entry has a fixed part; measure it once and take it off.
-    let probe = file_of_length(1 << 20)?;
-    let fixed = probe.encoded_len() - (1 << 20);
+    let probe = file_of_length(4 << 20)?;
+    let fixed = probe.encoded_len() - (4 << 20);
     let at_limit = file_of_length(MAX_RESIDENT_KEY_FILE_BYTES - fixed)?;
     assert_eq!(at_limit.encoded_len(), MAX_RESIDENT_KEY_FILE_BYTES);
     let sealed = at_limit.seal(&FILE_KEY)?;
