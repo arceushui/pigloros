@@ -335,8 +335,8 @@ Mutation and the ASan shards begin once the complete standard set passes (the
 rule `standard-gate` reports) and run beside each other; `ci-gate` requires
 both.
 Mutation is changed-line scoped. A `mutation-plan` job lists the diff's mutants
-without building, cuts each package's mutants into equal slices and packs them
-into at most sixteen shards, counting each run's build and baseline as six
+without building, cuts each package's mutants into equal slices and spreads
+them over at most sixteen shards, counting each run's build and baseline as six
 mutants; a shard may run slices of several packages. At most eight shards run at
 once; a diff with no
 mutants takes no shard runner. Each cargo-mutants run takes a slice of one

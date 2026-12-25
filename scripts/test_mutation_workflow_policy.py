@@ -96,7 +96,7 @@ VERIFY_RUN = """python3 scripts/plan_mutation_shards.py verify \\
   --shard "${{ matrix.shard }}" \\
   --assignments "${RUNNER_TEMP}/mutation-assignments"
 """
-PLANNER_SHA256 = "3e176c0d1607712bd9b565d30d6e05f05fc9f33e42512e01a9bdf4b5588ef581"
+PLANNER_SHA256 = "3f4e07a73639464dbc4d1ed5b0fc85270f685af3e97196ec7f88c468d654ec52"
 CANARY_SCRIPT_SHA256 = "63b2cd804a68009427485f06dc24a7880cabda0968e9a8fdb104c55d89cb6792"
 # Pin the complete reviewed parsed program, including comments and heredoc data.
 # This policy snapshot is not a shell-semantics oracle; digest changes need review.
@@ -794,17 +794,11 @@ class MutationWorkflowPolicyTests(unittest.TestCase):
 
     def test_rejects_shard_selection_the_plan_does_not_see(self) -> None:
         changed = copy.deepcopy(self.workflow)
-        step = next(
-            step for step in changed["jobs"]["mutation"]["steps"]
-            if step.get("name") == "Run mutants in changed lines"
-        )
-        step["run"] = step["run"].replace(
-            "--no-shuffle", "--no-shuffle --exclude 'crates/**'",
-        )
+        planned = PLANNER.selection_arguments
         with mock.patch.object(
-            sys.modules[__name__], "MUTATION_RUN_SHA256",
-            hashlib.sha256(step["run"].encode("utf-8")).hexdigest(),
-        ), self.assertRaises(AssertionError):
+            PLANNER, "selection_arguments",
+            lambda *arguments: [*planned(*arguments), "--exclude", "crates/**"],
+        ), self.assertRaisesRegex(AssertionError, "must select the same mutants"):
             check_contract(changed)
 
     def test_rejects_missing_or_wrong_mutator_version(self) -> None:
@@ -1149,6 +1143,11 @@ class ShardPlannerTests(unittest.TestCase):
             ("one large package", {"a": 1038}, 16, 71),
             ("eighteen packages", {f"p{i:02d}": 5 for i in range(18)}, 9, 22),
             ("forty-three packages", {f"p{i:02d}": 1 for i in range(43)}, 15, 21),
+            # One package more than the shards: cut some, leave no shard idle.
+            ("seventeen of forty", {f"p{i:02d}": 40 for i in range(17)}, 16, 64),
+            ("seventeen of thirty", {f"p{i:02d}": 30 for i in range(17)}, 16, 53),
+            ("thirty-three of twenty-five",
+             {f"p{i:02d}": 25 for i in range(33)}, 16, 80),
         ):
             with self.subTest(case=name):
                 plan = self.check_plan(counts)
@@ -1156,6 +1155,11 @@ class ShardPlannerTests(unittest.TestCase):
                     (len(plan), max(self.load(runs, counts) for runs in plan)),
                     (shards, largest),
                 )
+                if len(plan) < 16:
+                    for runs in plan:
+                        self.assertLessEqual(sum(
+                            counts[package] > 10 * of for package, _, of in runs
+                        ), 1)
 
     def test_one_package_takes_one_shard_per_ten_mutants_up_to_sixteen(self) -> None:
         for total, shards in (
@@ -1175,11 +1179,27 @@ class ShardPlannerTests(unittest.TestCase):
                 for index in range(generator.randint(1, 45))
             }
             total, packages = sum(counts.values()), len(counts)
-            # First fit opens a seventeenth shard only if the weights exceed
-            # eight capacities, which they cannot from this capacity on.
-            bound = max(18, -(-(3 * total + 12 * packages) // 16))
+            # With every slice at most `size` mutants there are at most sixteen
+            # runs more than packages, and the heaviest-first spread ends within
+            # one run of the even split.
+            size = max(10, -(-total // 16))
+            bound = -(-(total + 6 * packages) // 16) + size + 12
+            unsplit, _ = PLANNER.spread(
+                [(6 + count, package, 0, 1) for package, count in counts.items()], 16,
+            )
             with self.subTest(trial=trial, counts=counts):
-                self.assertLessEqual(self.largest_load(counts), bound)
+                plan = self.check_plan(counts)
+                largest = max(self.load(runs, counts) for runs in plan)
+                self.assertLessEqual(largest, bound)
+                self.assertLessEqual(largest, max(16, unsplit))
+                # Leaving shards idle never costs load: sixteen would not help.
+                if len(plan) < 16:
+                    units = [
+                        (self.load([run], counts), *run) for runs in plan for run in runs
+                    ]
+                    self.assertLessEqual(
+                        largest, max(16, PLANNER.spread(units, 16)[0]),
+                    )
 
     def test_plan_publishes_the_listing_and_the_matrix(self) -> None:
         mutants = mutants_of(("a", 11), ("b", 1))

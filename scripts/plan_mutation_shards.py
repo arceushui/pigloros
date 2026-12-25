@@ -3,10 +3,10 @@
 
 A shard's unmutated baseline tests every package it mutates under one per-test
 timeout, so each cargo-mutants run takes a slice of exactly one package. A shard
-may hold runs of several packages. `plan` publishes the mutant total and digest, the shard count and the matrix. `verify`
-lets a shard confirm, with the same listing command, that it cuts the planned
-mutants, and writes its package slices. Anything this script does not recognise
-is an error.
+may hold runs of several packages. `plan` publishes the mutant total and digest,
+the shard count and the matrix. `verify` lets a shard confirm, with the same
+listing command, that it cuts the planned mutants, and writes its package
+slices. Anything this script does not recognise is an error.
 """
 
 from __future__ import annotations
@@ -23,8 +23,8 @@ import sys
 # baseline before its first mutant and a caught mutant takes 25 to 64 s, so a
 # run weighs six mutants.
 RUN_WEIGHT = 6
-# The planner does not split finer than a run of this many mutants.
-MUTANTS_PER_SHARD = 10
+# The planner does not cut a slice of this many mutants or fewer.
+MUTANTS_PER_SLICE = 10
 MAX_SHARDS = 16
 PACKAGE_NAME = re.compile(r"[A-Za-z0-9_-]+")
 # cargo-mutants 27.1.0 exits 0 with an empty stdout and one of these lines on
@@ -54,47 +54,74 @@ def selection_arguments(diff: str, package: str | None = None) -> list[str]:
     ]
 
 
-def first_fit(
-    counts: dict[str, int], capacity: int,
-) -> list[list[tuple[str, int, int]]]:
-    """Pack equal slices of each package into shards of at most `capacity`."""
-    units = []
-    for package, count in counts.items():
-        room = capacity - RUN_WEIGHT
-        of = (count + room - 1) // room
-        chunk = (count + of - 1) // of
-        for index in range(of):
-            weight = RUN_WEIGHT + min(chunk, count - index * chunk)
-            units.append((weight, package, index, of))
-    shards: list[list[tuple[str, int, int]]] = []
-    loads: list[int] = []
+def spread(
+    units: list[tuple[int, str, int, int]], shards: int,
+) -> tuple[int, list[list[tuple[str, int, int]]]]:
+    """Give each run, heaviest first, to the lightest of `shards` shards.
+
+    Return the largest load and each shard's (package, slice, slices) runs.
+    """
+    loads = [0] * shards
+    plan: list[list[tuple[str, int, int]]] = [[] for _ in range(shards)]
     for weight, package, index, of in sorted(
         units, key=lambda unit: (-unit[0], unit[1], unit[2]),
     ):
-        shard = next(
-            (i for i, load in enumerate(loads) if load + weight <= capacity),
-            len(loads),
-        )
-        if shard == len(loads):
-            shards.append([])
-            loads.append(0)
-        shards[shard].append((package, index, of))
-        loads[shard] += weight
-    return shards
+        lightest = loads.index(min(loads))
+        plan[lightest].append((package, index, of))
+        loads[lightest] += weight
+    return max(loads), plan
 
 
 def pack_shards(mutants: list[tuple[str, str]]) -> list[list[tuple[str, int, int]]]:
     """Give each shard its (package, slice, slices) runs.
 
-    The capacity is the smallest one at which sixteen shards are enough.
+    Start with one slice per package and cut the package with the largest slice
+    once more, down to slices of ten mutants, keeping the cut whose largest
+    shard is lightest. Then use the fewest shards that keep that load, or the
+    load of a ten-mutant run if that is more.
     """
     counts: dict[str, int] = {}
     for package, _ in mutants:
         counts[package] = counts.get(package, 0) + 1
-    capacity = RUN_WEIGHT + MUTANTS_PER_SHARD
-    while len(shards := first_fit(counts, capacity)) > MAX_SHARDS:
-        capacity += 1
-    return shards
+    if not counts:
+        return []
+    slices = dict.fromkeys(counts, 1)
+
+    def size(package: str) -> int:
+        """Mutants in the package's largest slice, as cargo-mutants cuts it."""
+        return (counts[package] + slices[package] - 1) // slices[package]
+
+    best_load, best_units = None, []
+    while True:
+        units = [
+            (
+                RUN_WEIGHT + min(size(package), count - index * size(package)),
+                package, index, slices[package],
+            )
+            for package, count in counts.items()
+            for index in range(slices[package])
+        ]
+        load = spread(units, MAX_SHARDS)[0]
+        if best_load is None or load < best_load:
+            best_load, best_units = load, units
+        largest = max(counts, key=size)
+        # More slices only add weight, so none can beat an even split of it.
+        if (
+            size(largest) <= MUTANTS_PER_SLICE
+            or sum(unit[0] for unit in units) >= best_load * MAX_SHARDS
+        ):
+            break
+        # The fewest slices that make its largest one smaller, none empty.
+        smaller = size(largest) - 1
+        slices[largest] = (counts[largest] + smaller - 1) // smaller
+    limit = max(best_load, RUN_WEIGHT + MUTANTS_PER_SLICE)
+    return next(
+        plan
+        for load, plan in (
+            spread(best_units, shards) for shards in range(1, MAX_SHARDS + 1)
+        )
+        if load <= limit
+    )
 
 
 def parse_listing(status: int, stdout: str, stderr: str) -> list[tuple[str, str]]:
