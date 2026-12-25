@@ -108,6 +108,19 @@ fn logged(time: u64, deletion: ResidentDeletionV1, held: bool) -> ResidentLogFac
     }
 }
 
+/// A noted ending of a revoked grant.
+fn ending(n: u8, person: u8, time: u64, logged: bool) -> ResidentEndedGrantV1 {
+    ResidentEndedGrantV1 {
+        grant: grant(n),
+        room: entity(0x55),
+        person: entity(person),
+        grant_digest: digest(),
+        cause: ResidentEndCauseV1::Revoked,
+        time: at(time),
+        logged,
+    }
+}
+
 fn in_file(n: u8, handed_out: bool) -> ResidentKeyFactV1 {
     ResidentKeyFactV1 {
         key_id: key(n),
@@ -374,11 +387,7 @@ fn unfinished() -> Result<(ResidentFileFactsV1, ResidentStartFactsV1), ErasureEr
         pending(7, person_data),
     ];
     store.erasures = vec![frozen(1, 0x66, Some(100))?];
-    store.ended_grants = vec![ResidentEndedGrantV1 {
-        grant: grant(1),
-        time: at(90),
-        logged: false,
-    }];
+    store.ended_grants = vec![ending(1, 0x66, 90, false)];
     store.retentions = vec![ResidentRetentionEndV1 {
         room: entity(0x77),
         time: at(80),
@@ -511,18 +520,7 @@ fn older() -> Result<ResidentStartFactsV1, ErasureErrorV1> {
     store.keys = vec![active(1)];
     // Frozen again, later than the withdrawal that the log holds after it.
     store.erasures = vec![frozen(8, 0x33, Some(40))?];
-    store.ended_grants = vec![
-        ResidentEndedGrantV1 {
-            grant: grant(3),
-            time: at(11),
-            logged: false,
-        },
-        ResidentEndedGrantV1 {
-            grant: grant(9),
-            time: at(11),
-            logged: true,
-        },
-    ];
+    store.ended_grants = vec![ending(3, 0x66, 11, false), ending(9, 0x66, 11, true)];
     store.log_grants = vec![
         ResidentGrantStandingV1::Given,
         ResidentGrantStandingV1::NotHeld,
@@ -648,13 +646,7 @@ fn new_log_of(holder: ResidentHolderV1) -> Result<Vec<ResidentLogEntryV1>, Erasu
         pending(2, memory(0x66, 1)),
         pending(3, memory(0x44, 2)),
     ];
-    store.ended_grants = [(1, 70), (2, 80)]
-        .map(|(n, time)| ResidentEndedGrantV1 {
-            grant: grant(n),
-            time: at(time),
-            logged: true,
-        })
-        .to_vec();
+    store.ended_grants = vec![ending(1, 0x66, 70, true), ending(2, 0x44, 80, true)];
     store.withdrawn = vec![ResidentWithdrawnV1 {
         room: entity(0x55),
         person: entity(0x22),
@@ -754,13 +746,7 @@ fn an_ended_grant_gets_its_entry_while_unlogged_or_its_key_is_pending() -> TestR
         row(2, memory(0x66, 1), ResidentKeyStateV1::Active),
         pending(3, memory(0x44, 2)),
     ];
-    store.ended_grants = [(1, 90, false), (2, 91, true)]
-        .map(|(n, time, logged)| ResidentEndedGrantV1 {
-            grant: grant(n),
-            time: at(time),
-            logged,
-        })
-        .to_vec();
+    store.ended_grants = vec![ending(1, 0x66, 90, false), ending(2, 0x44, 91, true)];
     let plan = plan(facts, &store)?;
     let cause = ResidentEndCauseV1::Revoked;
     assert_eq!(
@@ -779,5 +765,32 @@ fn an_erasure_of_someone_without_a_key_is_logged_at_the_start() -> TestResult {
     store.erasures = vec![frozen(1, 0x66, Some(100))?];
     let plan = plan(file(), &store)?;
     assert_eq!(plan.file.log, [(erased(1, 0x66, Vec::new())?, at(100))]);
+    Ok(())
+}
+
+#[test]
+fn an_ended_grant_without_a_key_is_logged_with_its_cause() -> TestResult {
+    let mut store = store();
+    store.keys = vec![row(2, speech(0x55), ResidentKeyStateV1::Active)];
+    store.ended_grants = vec![
+        ResidentEndedGrantV1 {
+            cause: ResidentEndCauseV1::RanOut,
+            ..ending(1, 0x66, 90, false)
+        },
+        ending(2, 0x44, 91, true),
+    ];
+    let facts = ResidentFileFactsV1 {
+        keys: vec![in_file(2, true)],
+        ..file()
+    };
+    let ran_out = ended(1, 0x66, None, ResidentEndCauseV1::RanOut);
+    let plan = plan(facts, &store)?;
+    assert_eq!(plan.file.log, [(ran_out.clone(), at(90))]);
+    // A new log has the one noted as logged too.
+    let log: Vec<_> = log_for_new_file(GATEWAY, &[], &store)
+        .into_iter()
+        .map(|entry| (entry.time, entry.deletion))
+        .collect();
+    assert_eq!(log, [(at(90), ran_out), (at(91), revoked(2, 0x44))]);
     Ok(())
 }

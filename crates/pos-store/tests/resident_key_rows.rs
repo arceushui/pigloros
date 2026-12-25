@@ -195,6 +195,16 @@ fn a_row_is_erased_only_once_destroyed() -> TestResult {
         assert_eq!(store.resident_key([2; 16])?, None, "{name}");
         store.erase_resident_key([2; 16])?;
         assert!(store.resident_key([3; 16])?.is_some(), "{name}");
+        // The key id stays taken.
+        assert_eq!(
+            assign(&mut *store, rows()[1]),
+            Err(ResidentKeyStoreErrorV1::Conflict),
+            "{name}"
+        );
+        assert_eq!(store.resident_key([2; 16])?, None, "{name}");
+        // A key id that never had a row is free.
+        store.erase_resident_key([9; 16])?;
+        store.assign_resident_key([9; 16], rows()[1].assignment, false)?;
     }
     Ok(())
 }
@@ -523,6 +533,12 @@ fn a_rooms_retention_ends_once_with_its_remaining_keys() -> TestResult {
         let after = facts(&*store, Gateway)?;
         assert_eq!(after.retentions, std::slice::from_ref(&ended), "{name}");
         assert_eq!(after.highest_time, ended.time, "{name}");
+        assert_eq!(
+            store.assign_resident_key([10; 16], in_room(74), false),
+            Err(ResidentKeyStoreErrorV1::RetentionEnded),
+            "{name}"
+        );
+        assert_eq!(store.resident_key([10; 16])?, None, "{name}");
         // A room whose keys are all destroyed has nothing to note.
         store.advance_resident_key([2; 16], Destroyed)?;
         assert_eq!(
@@ -531,6 +547,41 @@ fn a_rooms_retention_ends_once_with_its_remaining_keys() -> TestResult {
             "{name}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn a_retention_end_that_fails_part_way_changes_no_row() -> TestResult {
+    let directory = tempdir()?;
+    let path = directory.path().join("resident.sqlite3");
+    let mut store = open(&path)?;
+    assign_all(&mut store)?;
+    // The record kind of the ends of retention is 5.
+    Connection::open(&path)?.execute_batch(
+        "CREATE TRIGGER deny_end AFTER INSERT ON resident_records
+         WHEN NEW.kind = 5 BEGIN SELECT RAISE(ABORT, 'denied'); END",
+    )?;
+    assert_eq!(
+        store.end_resident_room_retention(entity(13)),
+        Err(ResidentKeyStoreErrorV1::Unavailable)
+    );
+    let after = facts(&store, Gateway)?;
+    assert_eq!(after.keys, rows()[1..]);
+    assert_eq!(after.highest_time, WallTime::from_micros(0));
+    Ok(())
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn memory_changes_no_row_when_a_retention_end_fails_part_way() -> TestResult {
+    let mut store = MemoryStore::new();
+    assign_all(&mut store)?;
+    store.damage_resident_highest_time_for_test();
+    assert_eq!(
+        store.end_resident_room_retention(entity(13)),
+        Err(ResidentKeyStoreErrorV1::Damaged)
+    );
+    assert_eq!(store.resident_keys(Gateway, Active)?, rows()[1..]);
     Ok(())
 }
 

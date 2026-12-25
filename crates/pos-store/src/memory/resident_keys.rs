@@ -3,9 +3,9 @@
 use std::collections::BTreeMap;
 
 use pos_core::{
-    AppendDedupScope, ConsentAppendPermit, CoreError, ErasureErrorV1, ErasureReferenceV1, Event,
-    EventDraft, EventStore, PreparedErasureCasV1, ResidentKeyStoreErrorV1, SeqRange, TimelineId,
-    WallTime,
+    AppendDedupScope, ConsentAppendPermit, CoreError, EntityId, ErasureErrorV1, ErasureReferenceV1,
+    Event, EventDraft, EventStore, PreparedErasureCasV1, ResidentEndCauseV1,
+    ResidentKeyStoreErrorV1, SeqRange, StoredErasureManifestV1, TimelineId, WallTime,
 };
 
 use super::MemoryStore;
@@ -20,12 +20,12 @@ impl ResidentRecordsV1 for MemoryResidentRecordsV1 {
         Ok(self.0.get(&(kind, key.to_vec())).cloned())
     }
 
-    fn values(&self, kind: u8) -> Result<Vec<Vec<u8>>, ResidentKeyStoreErrorV1> {
+    fn entries(&self, kind: u8) -> Result<Vec<(Vec<u8>, Vec<u8>)>, ResidentKeyStoreErrorV1> {
         Ok(self
             .0
             .range((kind, Vec::new())..)
             .take_while(|((found, _), _)| *found == kind)
-            .map(|(_, value)| value.clone())
+            .map(|((_, key), value)| (key.clone(), value.clone()))
             .collect())
     }
 
@@ -41,8 +41,17 @@ impl ResidentRecordsV1 for MemoryResidentRecordsV1 {
 }
 
 impl ResidentHostV1 for MemoryStore {
-    fn erasure_requests(&self) -> Result<Vec<ErasureReferenceV1>, ResidentKeyStoreErrorV1> {
-        Ok(self.erasure_records.keys().copied().collect())
+    fn erasure_manifests(
+        &self,
+    ) -> Result<Vec<(ErasureReferenceV1, StoredErasureManifestV1)>, ResidentKeyStoreErrorV1> {
+        Ok(self
+            .erasure_records
+            .iter()
+            .map(|(request, (digest, bytes))| {
+                let manifest = StoredErasureManifestV1::from_stored(*digest, bytes.clone());
+                (*request, manifest)
+            })
+            .collect())
     }
 
     fn timeline_events(&self, timeline: TimelineId) -> Result<Vec<Event>, CoreError> {
@@ -92,12 +101,22 @@ impl MemoryStore {
         &mut self,
         timeline: TimelineId,
         draft: &EventDraft,
+        room: EntityId,
+        cause: ResidentEndCauseV1,
         permit: ConsentAppendPermit,
         cleanup_scope: AppendDedupScope,
     ) -> Result<Vec<Event>, CoreError> {
         let reading = self.resident_reading();
         let mut records = self.resident_records.clone();
-        crate::resident_keys::note_grant_ending(&mut records, self, timeline, draft, reading)?;
+        crate::resident_keys::note_grant_ending(
+            &mut records,
+            self,
+            timeline,
+            draft,
+            room,
+            cause,
+            reading,
+        )?;
         let events = self.append_unshared_consent_revocation(
             timeline,
             std::slice::from_ref(draft),
@@ -109,13 +128,22 @@ impl MemoryStore {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+impl MemoryStore {
+    /// Make the stored highest time unreadable, so no new time can be noted.
+    pub fn damage_resident_highest_time_for_test(&mut self) {
+        let key = (crate::resident_keys::HIGHEST_TIME, Vec::new());
+        self.resident_records.0.insert(key, Vec::new());
+    }
+}
+
 crate::resident_keys::resident_key_store_port!(MemoryStore);
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use pos_core::{
-        EntityId, ResidentKeyAssignmentV1, ResidentKeyRowV1, ResidentKeyStateV1,
+        ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyRowV1, ResidentKeyStateV1,
         ResidentKeyStorePortV1,
     };
 
@@ -143,7 +171,36 @@ mod tests {
             refused
         );
         assert_eq!(store.record_resident_key_lost(row.key_id), refused);
+        assert_eq!(store.erase_resident_key(row.key_id), refused);
         assert_eq!(store.resident_key(row.key_id), Ok(Some(row)));
+    }
+
+    #[test]
+    fn a_row_with_trailing_bytes_or_under_another_id_is_damaged() {
+        let row = ResidentKeyRowV1 {
+            key_id: [1; 16],
+            assignment: ResidentKeyAssignmentV1::RoomSpeech {
+                room: EntityId::new(),
+            },
+            kept_out_of_copy: false,
+            state: ResidentKeyStateV1::Active,
+            lost: false,
+        };
+        let mut bytes = Vec::new();
+        assert!(ciborium::into_writer(&row, &mut bytes).is_ok());
+        let trailing = [bytes.as_slice(), &[0]].concat();
+        let damaged = Err(ResidentKeyStoreErrorV1::Damaged);
+        for (key_id, record) in [([1; 16], trailing), ([2; 16], bytes)] {
+            let mut store = MemoryStore::new();
+            assert_eq!(store.resident_records.put(KEY, &key_id, &record), Ok(()));
+            assert_eq!(store.resident_key(key_id).map(drop), damaged);
+            assert_eq!(
+                store
+                    .resident_keys(ResidentHolderV1::Gateway, ResidentKeyStateV1::Active)
+                    .map(drop),
+                damaged
+            );
+        }
     }
 
     #[test]

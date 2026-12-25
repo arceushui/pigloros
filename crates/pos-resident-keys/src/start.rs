@@ -7,12 +7,12 @@ use std::fmt;
 use std::num::NonZeroU64;
 
 use pos_core::{
-    EntityId, ErasureReferenceV1, Hash, ResidentEndCauseV1, ResidentErasureIdentityV1,
-    ResidentFileNoteV1, ResidentGrantRefV1, ResidentGrantStandingV1, ResidentHolderV1,
-    ResidentKeyAssignmentV1, ResidentKeyRowV1, ResidentKeyStateV1, ResidentLogGrantV1,
-    ResidentLoggedErasureV1, ResidentNotedFileV1, ResidentRepeatNoteV1, ResidentStartActionsV1,
-    ResidentStartFactsV1, ResidentStartQueryV1, ResidentStoredErasureV1, ResidentWithdrawnV1,
-    WallTime,
+    EntityId, ErasureReferenceV1, Hash, ResidentEndCauseV1, ResidentEndedGrantV1,
+    ResidentErasureIdentityV1, ResidentFileNoteV1, ResidentGrantRefV1, ResidentGrantStandingV1,
+    ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyRowV1, ResidentKeyStateV1,
+    ResidentLogGrantV1, ResidentLoggedErasureV1, ResidentNotedFileV1, ResidentRepeatNoteV1,
+    ResidentStartActionsV1, ResidentStartFactsV1, ResidentStartQueryV1, ResidentStoredErasureV1,
+    ResidentWithdrawnV1, WallTime,
 };
 use pos_crypto::resident::key_file::{ResidentDeletionV1, ResidentLogEntryV1};
 use thiserror::Error;
@@ -330,14 +330,7 @@ impl<'a> Check<'a> {
                 add_erasure(&mut log, erasure, &pending, number);
             }
             for ended in &self.store.ended_grants {
-                for row in &self.store.keys {
-                    let entry = permission_of(row, ended.grant).filter(|_| {
-                        !ended.logged || row.state == ResidentKeyStateV1::DestructionPending
-                    });
-                    if let Some(entry) = entry {
-                        record(&mut log, entry, ended.time, number);
-                    }
-                }
+                add_ending(&mut log, ended, &self.store.keys, number);
             }
         }
         for retention in &self.store.retentions {
@@ -575,25 +568,46 @@ impl<'a> Check<'a> {
     }
 }
 
-/// The entry of an ended grant, from the row of a key that served it. The
-/// store doesn't say why the grant ended, so it counts as revoked.
-fn permission_of(row: &ResidentKeyRowV1, ended: ResidentGrantRefV1) -> Option<ResidentDeletionV1> {
+/// The grant that the memory key of a row serves.
+const fn served_grant(row: &ResidentKeyRowV1) -> Option<ResidentGrantRefV1> {
     match row.assignment {
-        ResidentKeyAssignmentV1::Memory {
-            room,
-            person,
-            grant,
-            grant_digest,
-        } if grant == ended => Some(ResidentDeletionV1::PermissionEnded {
-            room,
-            person,
-            key_id: Some(row.key_id),
-            grant_timeline: grant.timeline,
-            grant_event: grant.event,
-            grant_digest,
-            cause: ResidentEndCauseV1::Revoked,
-        }),
+        ResidentKeyAssignmentV1::Memory { grant, .. } => Some(grant),
         _ => None,
+    }
+}
+
+/// Adds the entry of an ended grant, with the key that served it, or without a
+/// key if none did. One noted as logged gets no entry without a key that is
+/// about to be destroyed.
+fn add_ending(
+    log: &mut Vec<ResidentLogEntryV1>,
+    ended: &ResidentEndedGrantV1,
+    rows: &[ResidentKeyRowV1],
+    number: u64,
+) {
+    let served: Vec<&ResidentKeyRowV1> = rows
+        .iter()
+        .filter(|row| served_grant(row) == Some(ended.grant))
+        .collect();
+    let mut key_ids: Vec<Option<[u8; 16]>> = served
+        .iter()
+        .filter(|row| !ended.logged || row.state == ResidentKeyStateV1::DestructionPending)
+        .map(|row| Some(row.key_id))
+        .collect();
+    if served.is_empty() && !ended.logged {
+        key_ids.push(None);
+    }
+    for key_id in key_ids {
+        let deletion = ResidentDeletionV1::PermissionEnded {
+            room: ended.room,
+            person: ended.person,
+            key_id,
+            grant_timeline: ended.grant.timeline,
+            grant_event: ended.grant.event,
+            grant_digest: ended.grant_digest,
+            cause: ended.cause,
+        };
+        record(log, deletion, ended.time, number);
     }
 }
 
@@ -687,11 +701,12 @@ pub fn log_for_new_file(
         }
     }
     for ended in &store.ended_grants {
-        for row in &store.keys {
-            if let Some(entry) = permission_of(row, ended.grant) {
-                record(&mut log, entry, ended.time, 1);
-            }
-        }
+        // The new log has every ending, noted as logged or not.
+        let unlogged = ResidentEndedGrantV1 {
+            logged: false,
+            ..*ended
+        };
+        add_ending(&mut log, &unlogged, &store.keys, 1);
     }
     for note in &store.withdrawn {
         let deletion = ResidentDeletionV1::PermissionEnded {

@@ -78,6 +78,19 @@ fn local(person: u8, key: u8, class: ResidentErasureClassV1) -> Result<Local, Er
         ResidentErasureClassV1::PrivateSubjectData => ErasureScopeV1::PrivateSubjectData,
         ResidentErasureClassV1::ConsentedSharedData => ErasureScopeV1::ConsentedSharedData,
     };
+    let body_digest = local_erasure_body_digest_v1(scope)?;
+    let mut local = scoped(person, key, scope, body_digest)?;
+    local.identity.class = class;
+    Ok(local)
+}
+
+/// A request of any scope. Its identity names the private class.
+fn scoped(
+    person: u8,
+    key: u8,
+    scope: ErasureScopeV1,
+    body_digest: ErasureReferenceV1,
+) -> Result<Local, ErasureErrorV1> {
     let principal_ref = reference(120);
     let erasure_id = local_erasure_id_v1(principal_ref, entity(person), reference(key))?;
     let request = local_erasure_request_v1(erasure_id)?;
@@ -93,7 +106,7 @@ fn local(person: u8, key: u8, class: ResidentErasureClassV1) -> Result<Local, Er
     };
     let idempotency = LocalErasureIdempotencyV1 {
         idempotency_key_digest: reference(key),
-        body_digest: local_erasure_body_digest_v1(scope)?,
+        body_digest,
     };
     let record = ErasureRequestV1::new(ErasureRequestInputV1 {
         request,
@@ -113,7 +126,7 @@ fn local(person: u8, key: u8, class: ResidentErasureClassV1) -> Result<Local, Er
             request,
             erasure_id,
             person: entity(person),
-            class,
+            class: ResidentErasureClassV1::PrivateSubjectData,
         },
         retained: [
             authorization.to_canonical_cbor()?,
@@ -293,7 +306,7 @@ fn check_every_time_is_higher<S: Store>(mut store: S, clock: &SetClock) -> TestR
         (3, 500, 1_001),
         (4, 9_000_000, 9_000_000),
         (5, last, last),
-        (6, last + 1, last + 1),
+        (6, last + 1_000, last + 1),
         (7, u64::MAX, last + 2),
     ];
     for (room, reading, time) in readings {
@@ -456,6 +469,50 @@ fn a_frozen_request_without_its_local_records_is_damage() -> TestResult {
     on_both!(check_a_foreign_request_is_damage)
 }
 
+fn check_a_class_the_log_has_no_entry_for<S: Store>(store: S, _clock: &SetClock) -> TestResult {
+    let store = Rc::new(RefCell::new(store));
+    let public = scoped(40, 41, ErasureScopeV1::PublicRecord, reference(1))?;
+    frozen(&store, &public)?;
+    assert_eq!(facts(&store), Err(ResidentKeyStoreErrorV1::Damaged));
+    Ok(())
+}
+
+#[test]
+fn a_frozen_erasure_of_another_scope_is_damage() -> TestResult {
+    on_both!(check_a_class_the_log_has_no_entry_for)
+}
+
+#[test]
+fn a_frozen_erasure_that_cannot_be_read_says_damaged_or_unavailable() -> TestResult {
+    use ResidentKeyStoreErrorV1::{Damaged, Unavailable};
+    let cases = [
+        ("UPDATE erasure_records SET manifest_cbor = x'00'", Damaged),
+        ("UPDATE erasure_records SET manifest_cbor = 'text'", Damaged),
+        (
+            "UPDATE erasure_records SET manifest_digest = x'00'",
+            Damaged,
+        ),
+        ("UPDATE erasure_records SET request_digest = x'00'", Damaged),
+        ("DELETE FROM erasure_states", Damaged),
+        ("DELETE FROM erasure_evidence", Damaged),
+        ("ALTER TABLE erasure_records RENAME TO gone", Unavailable),
+        ("ALTER TABLE erasure_states RENAME TO gone", Unavailable),
+        ("ALTER TABLE erasure_evidence RENAME TO gone", Unavailable),
+    ];
+    for (damage, expected) in cases {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("resident.sqlite3");
+        let location = path.to_str().ok_or("non-UTF-8 path")?;
+        let store = Rc::new(RefCell::new(SqliteStore::open(location)?));
+        frozen(&store, &private(40, 41)?)?;
+        rusqlite::Connection::open(&path)?.execute_batch(&format!(
+            "PRAGMA foreign_keys = OFF; PRAGMA ignore_check_constraints = ON; {damage}"
+        ))?;
+        assert_eq!(facts(&store), Err(expected), "{damage}");
+    }
+    Ok(())
+}
+
 #[test]
 fn a_frozen_request_without_a_time_is_returned_without_one() -> TestResult {
     let directory = tempfile::tempdir()?;
@@ -492,5 +549,23 @@ fn a_freeze_is_not_written_without_its_time() -> TestResult {
         .is_err());
     assert_eq!(facts(&store)?.erasures, []);
     assert_eq!(facts(&store)?.highest_time, micros(0));
+    Ok(())
+}
+
+#[cfg(feature = "test-support")]
+#[test]
+fn memory_does_not_write_a_freeze_without_its_time() -> TestResult {
+    let store = Rc::new(RefCell::new(MemoryStore::new()));
+    let local = private(40, 41)?;
+    let mut coordinator = submitted(&store, &local)?;
+    store.borrow_mut().damage_resident_highest_time_for_test();
+    let request = local.record.reference();
+    assert!(coordinator
+        .freeze_inventory(request, &transition())
+        .is_err());
+    let manifest = store.borrow().read_manifest(request)?;
+    let (state, _) = manifest.ok_or("no manifest")?.head_v1()?;
+    let state = store.borrow().resolve_state(state)?.ok_or("no state")?;
+    assert_eq!(state.freeze_position(), None);
     Ok(())
 }

@@ -1,13 +1,21 @@
 //! A port write is one durable transaction that restores the store's
 //! `synchronous=NORMAL`, and the records join a caller's transaction.
 
+use std::sync::Arc;
+
 use pos_core::{
-    EntityId, ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyStoreErrorV1,
-    ResidentKeyStorePortV1 as _, WallTime,
+    error::CoreError, AppendDedupScope, CanonicalBytes, ConsentAppendPermit,
+    ConsentAppendRefusalV1, ConsentAuthority, ConsentAuthorityOriginV1, ConsentRevokedV1, EntityId,
+    ErasureContainmentGateV1, EventDraft, EventId, EventStore as _, Hash, Kind, ResidentEndCauseV1,
+    ResidentGrantRefV1, ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyStateV1,
+    ResidentKeyStoreErrorV1, ResidentKeyStorePortV1 as _, ResidentLogGrantV1, ResidentStartQueryV1,
+    Seq, TimelineId, WallTime, EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
 };
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use ulid::Ulid;
 
 use super::{SqliteResidentRecords, SqliteStore};
+use crate::sqlite::FAIL_BEGIN_IMMEDIATE;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -133,5 +141,211 @@ fn a_store_without_its_table_is_unavailable() -> TestResult {
         unavailable
     );
     assert_eq!(level(&store)?, SYNCHRONOUS_NORMAL);
+    Ok(())
+}
+
+/// The revocation of the one grant of a consent Timeline.
+struct Ending {
+    timeline: TimelineId,
+    grant_seq: u64,
+    permit: ConsentAppendPermit,
+    revocation: EventDraft,
+}
+
+impl Ending {
+    /// End the grant on `store`.
+    fn on(&self, store: &mut SqliteStore) -> Result<(), CoreError> {
+        store
+            .append_resident_grant_ending(
+                self.timeline,
+                &self.revocation,
+                EntityId::from_ulid(Ulid::from_bytes([7; 16])),
+                ResidentEndCauseV1::Revoked,
+                self.permit,
+                AppendDedupScope::from_keyed_hash([6; 32]),
+            )
+            .map(drop)
+    }
+
+    fn assert_nothing_written(&self, store: &SqliteStore) -> TestResult {
+        assert_eq!(
+            store.logical_head(self.timeline)?,
+            Seq::from_u64(self.grant_seq)
+        );
+        let facts = store.resident_start_facts(&ResidentStartQueryV1 {
+            holder: ResidentHolderV1::Gateway,
+            log_grants: Vec::new(),
+            principal_grant: None,
+        })?;
+        assert_eq!(facts.ended_grants, []);
+        assert_eq!(facts.highest_time, WallTime::from_micros(0));
+        assert_eq!(level(store)?, SYNCHRONOUS_NORMAL);
+        Ok(())
+    }
+}
+
+/// A store with a consent Timeline that holds one grant, and its ending.
+fn granted() -> Result<(SqliteStore, Ending), Box<dyn std::error::Error>> {
+    let mut store = SqliteStore::open_in_memory()?;
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    let timeline = store.create_timeline("consent")?.id();
+    let permit =
+        ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared).serving_append_permit()?;
+    store.bind_consent_authority(permit)?;
+    let subject = EntityId::new();
+    let grant = EventDraft::new(
+        subject,
+        Kind::new(EVENT_TYPE_CONSENT_GRANTED_V1),
+        CanonicalBytes::from_vec(b"remember".to_vec()),
+    );
+    store.conn.execute_batch("BEGIN IMMEDIATE")?;
+    let grant = SqliteStore::append_one_in_transaction(
+        &store.conn,
+        store.hasher.as_ref(),
+        store.mode_binding_epoch,
+        timeline,
+        grant,
+    )?;
+    store.conn.execute_batch("COMMIT")?;
+    let grant_seq = grant.seq.as_u64();
+    let payload = ConsentRevokedV1 {
+        subject_id: subject,
+        grantee_id: subject,
+        grant_seq,
+        fence_seq: grant_seq + 1,
+    }
+    .encode()
+    .map_err(|error| error.to_string())?;
+    let revocation = EventDraft::new(subject, Kind::new(EVENT_TYPE_CONSENT_REVOKED_V1), payload);
+    let ending = Ending {
+        timeline,
+        grant_seq,
+        permit,
+        revocation,
+    };
+    Ok((store, ending))
+}
+
+#[test]
+fn the_gate_fence_is_taken_before_the_ending_begins() -> TestResult {
+    let (mut store, ending) = granted()?;
+    let mut gateless = SqliteStore::open_in_memory()?;
+    FAIL_BEGIN_IMMEDIATE.with(|flag| flag.set(true));
+    let unfenced = ending.on(&mut gateless);
+    let fenced = ending.on(&mut store);
+    FAIL_BEGIN_IMMEDIATE.with(|flag| flag.set(false));
+    assert!(matches!(
+        unfenced,
+        Err(CoreError::ErasureContainmentUnavailable)
+    ));
+    assert!(matches!(fenced, Err(CoreError::Storage(_))));
+    ending.assert_nothing_written(&store)
+}
+
+#[test]
+fn a_constraint_commit_failure_is_a_definite_refusal_of_the_ending() -> TestResult {
+    let (mut store, ending) = granted()?;
+    store.conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         CREATE TABLE commit_parent(id INTEGER PRIMARY KEY);
+         CREATE TABLE commit_child(
+             parent_id INTEGER REFERENCES commit_parent(id)
+                 DEFERRABLE INITIALLY DEFERRED
+         );
+         CREATE TRIGGER fail_commit AFTER INSERT ON resident_records
+         BEGIN INSERT INTO commit_child(parent_id) VALUES (1); END",
+    )?;
+    assert!(matches!(
+        ending.on(&mut store),
+        Err(CoreError::ConsentAppendRefused(
+            ConsentAppendRefusalV1::CommitRolledBack
+        ))
+    ));
+    ending.assert_nothing_written(&store)
+}
+
+#[test]
+fn an_ending_whose_rollback_fails_too_has_an_unknown_outcome() -> TestResult {
+    let (mut store, ending) = granted()?;
+    // The hook rolls the commit back, so the rollback after it fails.
+    store.conn.commit_hook(Some(|| true))?;
+    let ended = ending.on(&mut store);
+    store.conn.commit_hook(None::<fn() -> bool>)?;
+    assert!(matches!(ended, Err(CoreError::StorageOutcomeUnknown(_))));
+    Ok(())
+}
+
+/// The facts of a store that was damaged, for the given names.
+fn damaged_facts(
+    damage: &str,
+    log_grants: Vec<ResidentLogGrantV1>,
+) -> Result<Option<ResidentKeyStoreErrorV1>, Box<dyn std::error::Error>> {
+    let store = SqliteStore::open_in_memory()?;
+    store.conn.execute_batch(damage)?;
+    let query = ResidentStartQueryV1 {
+        holder: ResidentHolderV1::Gateway,
+        log_grants,
+        principal_grant: Some(Hash::from_bytes([9; 32])),
+    };
+    Ok(store.resident_start_facts(&query).err())
+}
+
+#[test]
+fn an_authority_record_that_cannot_be_read_says_why() -> TestResult {
+    assert_eq!(
+        damaged_facts("ALTER TABLE authority_state RENAME TO gone", Vec::new())?,
+        Some(ResidentKeyStoreErrorV1::Unavailable)
+    );
+    assert_eq!(
+        damaged_facts(
+            "INSERT INTO authority_state VALUES (1, 1, x'ff')",
+            Vec::new()
+        )?,
+        Some(ResidentKeyStoreErrorV1::Damaged)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_named_grant_on_an_unreadable_timeline_is_unavailable() -> TestResult {
+    let named = ResidentLogGrantV1 {
+        grant: ResidentGrantRefV1 {
+            timeline: TimelineId::from_ulid(Ulid::from_bytes([3; 16])),
+            event: EventId::from_ulid(Ulid::from_bytes([4; 16])),
+        },
+        digest: Hash::from_bytes([5; 32]),
+    };
+    assert_eq!(
+        damaged_facts("ALTER TABLE timelines RENAME TO gone", vec![named])?,
+        Some(ResidentKeyStoreErrorV1::Unavailable)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_denied_delete_or_savepoint_is_unavailable() -> TestResult {
+    let mut store = SqliteStore::open_in_memory()?;
+    store.assign_resident_key([1; 16], ASSIGNMENT, false)?;
+    store.advance_resident_key([1; 16], ResidentKeyStateV1::Destroyed)?;
+    store.conn.execute_batch(
+        "CREATE TRIGGER deny_erase BEFORE DELETE ON resident_records
+         BEGIN SELECT RAISE(ABORT, 'denied'); END",
+    )?;
+    assert_eq!(
+        store.erase_resident_key([1; 16]),
+        Err(ResidentKeyStoreErrorV1::Unavailable)
+    );
+    assert!(store.resident_key([1; 16])?.is_some());
+    store.conn.authorizer(Some(|context: AuthContext<'_>| {
+        if matches!(context.action, AuthAction::Savepoint { .. }) {
+            Authorization::Deny
+        } else {
+            Authorization::Allow
+        }
+    }))?;
+    assert_eq!(
+        store.resident_key([1; 16]).map(drop),
+        Err(ResidentKeyStoreErrorV1::Unavailable)
+    );
     Ok(())
 }

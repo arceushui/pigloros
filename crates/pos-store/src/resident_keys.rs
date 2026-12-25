@@ -10,14 +10,14 @@ use pos_core::{
     AuthorityPersistenceErrorV1, AuthorityPersistencePortV1, ConsentRevokedV1, CoreError, EntityId,
     ErasureErrorV1, ErasureLifecycleV1, ErasurePersistencePortV1, ErasureReferenceV1,
     ErasureRequestV1, ErasureScopeV1, Event, EventDraft, Hash, LocalErasureAuthorizationV1,
-    LocalErasureIdempotencyV1, PreparedErasureCasV1, ResidentEndedGrantV1, ResidentErasureClassV1,
-    ResidentErasureIdentityV1, ResidentFileNoteV1, ResidentGrantRefV1, ResidentGrantStandingV1,
-    ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyRowV1, ResidentKeyStateV1,
-    ResidentKeyStoreErrorV1, ResidentLogGrantV1, ResidentLoggedErasureV1, ResidentNotedFileV1,
-    ResidentRecordV1, ResidentRepeatNoteV1, ResidentRepeatV1, ResidentRetentionEndV1,
-    ResidentStartActionsV1, ResidentStartFactsV1, ResidentStartQueryV1, ResidentStoredErasureV1,
-    ResidentWithdrawnV1, TimelineId, WallTime, EVENT_TYPE_CONSENT_GRANTED_V1,
-    EVENT_TYPE_CONSENT_REVOKED_V1,
+    LocalErasureIdempotencyV1, PreparedErasureCasV1, ResidentEndCauseV1, ResidentEndedGrantV1,
+    ResidentErasureClassV1, ResidentErasureIdentityV1, ResidentFileNoteV1, ResidentGrantRefV1,
+    ResidentGrantStandingV1, ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyRowV1,
+    ResidentKeyStateV1, ResidentKeyStoreErrorV1, ResidentLogGrantV1, ResidentLoggedErasureV1,
+    ResidentNotedFileV1, ResidentRecordV1, ResidentRepeatNoteV1, ResidentRepeatV1,
+    ResidentRetentionEndV1, ResidentStartActionsV1, ResidentStartFactsV1, ResidentStartQueryV1,
+    ResidentStoredErasureV1, ResidentWithdrawnV1, StoredErasureManifestV1, TimelineId, WallTime,
+    EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
 };
 
 /// Key rows, by key id.
@@ -25,7 +25,7 @@ pub(crate) const KEY: u8 = 0;
 /// Each holder's noted files, the last noted one first, by holder code.
 const FILES: u8 = 1;
 /// The highest time, under the empty key.
-const HIGHEST_TIME: u8 = 2;
+pub(crate) const HIGHEST_TIME: u8 = 2;
 /// Freeze times, by request digest.
 const FREEZE_TIME: u8 = 3;
 /// Ended `remember` grants, by grant.
@@ -40,6 +40,8 @@ const LOGGED_GRANT: u8 = 7;
 const WITHDRAWN: u8 = 8;
 /// Erasures to be repeated, by request digest.
 const REPEAT: u8 = 9;
+/// Key ids whose rows are erased, so none is accepted again.
+const ERASED_KEY: u8 = 10;
 
 /// The last time that a clock reading counts: the end of the year 9999.
 const LAST_READING: WallTime = WallTime::from_micros(253_402_300_799_999_999);
@@ -49,8 +51,8 @@ type Outcome<T> = Result<T, ResidentKeyStoreErrorV1>;
 /// The records of one adapter.
 pub(crate) trait ResidentRecordsV1 {
     fn value(&self, kind: u8, key: &[u8]) -> Outcome<Option<Vec<u8>>>;
-    /// Every value of `kind`, ascending by key.
-    fn values(&self, kind: u8) -> Outcome<Vec<Vec<u8>>>;
+    /// Every key and value of `kind`, ascending by key.
+    fn entries(&self, kind: u8) -> Outcome<Vec<(Vec<u8>, Vec<u8>)>>;
     fn put(&mut self, kind: u8, key: &[u8], value: &[u8]) -> Outcome<()>;
     fn remove(&mut self, kind: u8, key: &[u8]) -> Outcome<()>;
 }
@@ -59,14 +61,19 @@ pub(crate) trait ResidentRecordsV1 {
 pub(crate) trait ResidentHostV1:
     ErasurePersistencePortV1 + AuthorityPersistencePortV1
 {
-    /// The digest of every stored erasure request.
-    fn erasure_requests(&self) -> Outcome<Vec<ErasureReferenceV1>>;
+    /// Every stored erasure request with its manifest, ascending by request.
+    fn erasure_manifests(&self) -> Outcome<Vec<(ErasureReferenceV1, StoredErasureManifestV1)>>;
     /// Every Event of a Timeline, outside the erasure fence.
     fn timeline_events(&self, timeline: TimelineId) -> Result<Vec<Event>, CoreError>;
 }
 
+/// Decode a record that is all of `bytes`.
 fn decode<T: ResidentRecordV1>(bytes: &[u8]) -> Outcome<T> {
-    ciborium::from_reader(bytes).map_err(|_| ResidentKeyStoreErrorV1::Damaged)
+    let mut rest = bytes;
+    ciborium::from_reader(&mut rest)
+        .ok()
+        .filter(|_: &T| rest.is_empty())
+        .ok_or(ResidentKeyStoreErrorV1::Damaged)
 }
 
 fn load<T: ResidentRecordV1>(
@@ -81,8 +88,36 @@ fn load<T: ResidentRecordV1>(
 
 fn load_all<T: ResidentRecordV1>(records: &impl ResidentRecordsV1, kind: u8) -> Outcome<Vec<T>> {
     records
-        .values(kind)
-        .and_then(|values| values.iter().map(|value| decode(value)).collect())
+        .entries(kind)
+        .and_then(|entries| entries.iter().map(|(_, value)| decode(value)).collect())
+}
+
+/// A stored key row, whose key id has to be the key of its record.
+fn keyed_row(key: &[u8], value: &[u8]) -> Outcome<ResidentKeyRowV1> {
+    decode::<ResidentKeyRowV1>(value).and_then(|row| {
+        (row.key_id == key)
+            .then_some(row)
+            .ok_or(ResidentKeyStoreErrorV1::Damaged)
+    })
+}
+
+fn key_row(
+    records: &impl ResidentRecordsV1,
+    key_id: [u8; 16],
+) -> Outcome<Option<ResidentKeyRowV1>> {
+    records
+        .value(KEY, &key_id)
+        .and_then(|value| value.map(|value| keyed_row(&key_id, &value)).transpose())
+}
+
+/// Every key row, ascending by key id.
+fn key_rows(records: &impl ResidentRecordsV1) -> Outcome<Vec<ResidentKeyRowV1>> {
+    records.entries(KEY).and_then(|entries| {
+        entries
+            .iter()
+            .map(|(key, value)| keyed_row(key, value))
+            .collect()
+    })
 }
 
 fn save<T: ResidentRecordV1>(
@@ -118,8 +153,13 @@ pub(crate) fn assign(
 ) -> Outcome<()> {
     ensure_resident_id_v1(key_id)?;
     ensure_standalone_resident_role_v1(assignment.role())?;
-    if has(records, KEY, &key_id)? {
+    if has(records, KEY, &key_id)? || has(records, ERASED_KEY, &key_id)? {
         return Err(ResidentKeyStoreErrorV1::Conflict);
+    }
+    if let Some(room) = assignment.room() {
+        if has(records, RETENTION_ENDING, &room.inner().to_bytes())? {
+            return Err(ResidentKeyStoreErrorV1::RetentionEnded);
+        }
     }
     let row = ResidentKeyRowV1 {
         key_id,
@@ -133,8 +173,7 @@ pub(crate) fn assign(
 
 /// The row of a key that the port may change on its own.
 fn standalone_row(records: &impl ResidentRecordsV1, key_id: [u8; 16]) -> Outcome<ResidentKeyRowV1> {
-    let row: ResidentKeyRowV1 =
-        load(records, KEY, &key_id)?.ok_or(ResidentKeyStoreErrorV1::NotFound)?;
+    let row = key_row(records, key_id)?.ok_or(ResidentKeyStoreErrorV1::NotFound)?;
     ensure_standalone_resident_role_v1(row.assignment.role()).map(|()| row)
 }
 
@@ -167,18 +206,22 @@ pub(crate) fn record_lost(records: &mut impl ResidentRecordsV1, key_id: [u8; 16]
 }
 
 pub(crate) fn erase(records: &mut impl ResidentRecordsV1, key_id: [u8; 16]) -> Outcome<()> {
-    let row: Option<ResidentKeyRowV1> = load(records, KEY, &key_id)?;
-    if row.is_some_and(|row| row.state != ResidentKeyStateV1::Destroyed) {
+    let Some(row) = key_row(records, key_id)? else {
+        return Ok(());
+    };
+    ensure_standalone_resident_role_v1(row.assignment.role())?;
+    if row.state != ResidentKeyStateV1::Destroyed {
         return Err(ResidentKeyStoreErrorV1::NotDestroyed);
     }
-    records.remove(KEY, &key_id)
+    records.remove(KEY, &key_id)?;
+    records.put(ERASED_KEY, &key_id, &key_id)
 }
 
 pub(crate) fn key(
     records: &impl ResidentRecordsV1,
     key_id: [u8; 16],
 ) -> Outcome<Option<ResidentKeyRowV1>> {
-    load(records, KEY, &key_id)
+    key_row(records, key_id)
 }
 
 /// Decode every row before filtering, so no damaged one is passed over.
@@ -186,7 +229,7 @@ fn holder_rows(
     records: &impl ResidentRecordsV1,
     holder: ResidentHolderV1,
 ) -> Outcome<Vec<ResidentKeyRowV1>> {
-    let mut rows: Vec<ResidentKeyRowV1> = load_all(records, KEY)?;
+    let mut rows = key_rows(records)?;
     rows.retain(|row| row.assignment.holder() == holder);
     Ok(rows)
 }
@@ -310,8 +353,13 @@ pub(crate) fn note_withdrawal(
     save(records, WITHDRAWN, &grant, withdrawn)
 }
 
-fn damaged<E>(_: E) -> ResidentKeyStoreErrorV1 {
-    ResidentKeyStoreErrorV1::Damaged
+/// Why a stored erasure record was not read: a failed read is unavailability,
+/// any other refusal damage.
+const fn unreadable(error: ErasureErrorV1) -> ResidentKeyStoreErrorV1 {
+    match error {
+        ErasureErrorV1::ReceiptCommitFailed => ResidentKeyStoreErrorV1::Unavailable,
+        _ => ResidentKeyStoreErrorV1::Damaged,
+    }
 }
 
 /// What names a stored request of the local host.
@@ -352,19 +400,15 @@ fn frozen_erasures(
     host: &impl ResidentHostV1,
 ) -> Outcome<Vec<ResidentStoredErasureV1>> {
     let mut frozen = Vec::new();
-    for request in host.erasure_requests()? {
-        let (state, receipt) = host
-            .read_manifest(request)
-            .and_then(|manifest| manifest.ok_or(ErasureErrorV1::ProvenanceMissing))
-            .and_then(|manifest| manifest.head_v1())
-            .map_err(damaged)?;
+    for (request, manifest) in host.erasure_manifests()? {
+        let (state, receipt) = manifest.head_v1().map_err(unreadable)?;
         let state = host
             .resolve_state(state)
             .and_then(|state| state.ok_or(ErasureErrorV1::ProvenanceMissing))
-            .map_err(damaged)?;
+            .map_err(unreadable)?;
         if state.freeze_position().is_some() {
             frozen.push(ResidentStoredErasureV1 {
-                identity: identity(host, request).map_err(damaged)?,
+                identity: identity(host, request).map_err(unreadable)?,
                 time: load(records, FREEZE_TIME, &request.digest())?,
                 receipt,
                 logged: has(records, LOGGED_ERASURE, &request.digest())?,
@@ -433,7 +477,7 @@ pub(crate) fn end_retention(
     if let Some(ended) = load(records, RETENTION_ENDING, &room_key)? {
         return Ok(Some(ended));
     }
-    let mut rows: Vec<ResidentKeyRowV1> = load_all(records, KEY)?;
+    let mut rows = key_rows(records)?;
     rows.retain(|row| {
         row.assignment.room() == Some(room) && row.state != ResidentKeyStateV1::Destroyed
     });
@@ -459,28 +503,29 @@ fn refused(error: &dyn std::fmt::Display) -> CoreError {
     CoreError::Storage(error.to_string())
 }
 
-/// Note the time at which `draft` ends the grant that it revokes, unless one
-/// is noted.
+/// Note the ending of the grant that `draft` revokes, unless one is noted.
 pub(crate) fn note_grant_ending(
     records: &mut impl ResidentRecordsV1,
     host: &impl ResidentHostV1,
     timeline: TimelineId,
     draft: &EventDraft,
+    room: EntityId,
+    cause: ResidentEndCauseV1,
     reading: Option<WallTime>,
 ) -> Result<(), CoreError> {
     let revocation = ConsentRevokedV1::decode(&draft.payload).map_err(|error| refused(&error))?;
     let events = host.timeline_events(timeline)?;
-    let grant = events
+    let given = events
         .iter()
         .find(|event| {
             event.seq.as_u64() == revocation.grant_seq
                 && event.event_type.as_str() == EVENT_TYPE_CONSENT_GRANTED_V1
         })
-        .map(|event| ResidentGrantRefV1 {
-            timeline,
-            event: event.id,
-        })
         .ok_or_else(|| refused(&"revocation names no grant of the Timeline"))?;
+    let grant = ResidentGrantRefV1 {
+        timeline,
+        event: given.id,
+    };
     let key = grant_key(grant);
     if has(records, GRANT_ENDING, &key).map_err(|error| refused(&error))? {
         return Ok(());
@@ -489,6 +534,10 @@ pub(crate) fn note_grant_ending(
         .and_then(|time| {
             let ended = ResidentEndedGrantV1 {
                 grant,
+                room,
+                person: revocation.subject_id,
+                grant_digest: given.payload_hash,
+                cause,
                 time,
                 logged: false,
             };
@@ -727,10 +776,12 @@ macro_rules! resident_key_store_port {
                 &mut self,
                 timeline: pos_core::TimelineId,
                 draft: &pos_core::EventDraft,
+                room: pos_core::EntityId,
+                cause: pos_core::ResidentEndCauseV1,
                 permit: pos_core::ConsentAppendPermit,
                 cleanup_scope: pos_core::AppendDedupScope,
             ) -> Result<Vec<pos_core::Event>, pos_core::CoreError> {
-                self.append_resident_ending(timeline, draft, permit, cleanup_scope)
+                self.append_resident_ending(timeline, draft, room, cause, permit, cleanup_scope)
             }
 
             fn resident_start_facts(

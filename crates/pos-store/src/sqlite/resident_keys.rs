@@ -4,14 +4,16 @@
 //! immediate transaction under `synchronous=FULL`.
 
 use pos_core::{
-    error::CoreError, AppendDedupScope, ConsentAppendPermit, ErasureErrorV1, ErasureReferenceV1,
-    Event, EventDraft, EventStore, PreparedErasureCasV1, ResidentKeyStoreErrorV1, SeqRange,
-    TimelineId, WallTime,
+    error::CoreError, AppendDedupScope, ConsentAppendPermit, EntityId, ErasureErrorV1,
+    ErasureProtectedOperationV1, ErasureReferenceV1, Event, EventDraft, EventStore,
+    PreparedErasureCasV1, ResidentEndCauseV1, ResidentKeyStoreErrorV1, SeqRange,
+    StoredErasureManifestV1, TimelineId, WallTime,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{
-    finish_transaction, immediate_begin_sql, SqliteSchemaColumn, SqliteSchemaTable, SqliteStore,
+    consent_commit_failure, finish_immediate_transaction_with, finish_transaction,
+    immediate_begin_sql, SqliteSchemaColumn, SqliteSchemaTable, SqliteStore,
 };
 use crate::resident_keys::{ResidentHostV1, ResidentRecordsV1};
 
@@ -33,13 +35,16 @@ pub(super) const RESIDENT_KEY_SCHEMA_TABLES: &[SqliteSchemaTable] = &[SqliteSche
         column("record_key", "BLOB", true),
         column("record", "BLOB", false),
     ],
-    constraints: &["CHECK (kind BETWEEN 0 AND 9)"],
+    constraints: &["CHECK (kind BETWEEN 0 AND 10)"],
 }];
 
-/// A column of the wrong type is damage, anything else unavailability.
+/// A column of the wrong type or length is damage, anything else
+/// unavailability.
 const fn storage_error(error: &rusqlite::Error) -> ResidentKeyStoreErrorV1 {
     match error {
-        rusqlite::Error::InvalidColumnType(..) => ResidentKeyStoreErrorV1::Damaged,
+        rusqlite::Error::InvalidColumnType(..) | rusqlite::Error::FromSqlConversionFailure(..) => {
+            ResidentKeyStoreErrorV1::Damaged
+        }
         _ => ResidentKeyStoreErrorV1::Unavailable,
     }
 }
@@ -63,12 +68,15 @@ impl ResidentRecordsV1 for SqliteResidentRecords<'_> {
             .map_err(|error| storage_error(&error))
     }
 
-    fn values(&self, kind: u8) -> Result<Vec<Vec<u8>>, ResidentKeyStoreErrorV1> {
+    fn entries(&self, kind: u8) -> Result<Vec<(Vec<u8>, Vec<u8>)>, ResidentKeyStoreErrorV1> {
         self.0
-            .prepare("SELECT record FROM resident_records WHERE kind = ?1 ORDER BY record_key")
+            .prepare(
+                "SELECT record_key, record FROM resident_records
+                 WHERE kind = ?1 ORDER BY record_key",
+            )
             .and_then(|mut statement| {
                 statement
-                    .query_map(params![kind], |row| row.get(0))
+                    .query_map(params![kind], |row| <(Vec<u8>, Vec<u8>)>::try_from(row))
                     .and_then(Iterator::collect)
             })
             .map_err(|error| storage_error(&error))
@@ -97,12 +105,19 @@ impl ResidentRecordsV1 for SqliteResidentRecords<'_> {
 }
 
 impl ResidentHostV1 for SqliteStore {
-    fn erasure_requests(&self) -> Result<Vec<ErasureReferenceV1>, ResidentKeyStoreErrorV1> {
+    fn erasure_manifests(
+        &self,
+    ) -> Result<Vec<(ErasureReferenceV1, StoredErasureManifestV1)>, ResidentKeyStoreErrorV1> {
         self.conn
-            .prepare("SELECT request_digest FROM erasure_records ORDER BY request_digest")
+            .prepare(
+                "SELECT request_digest, manifest_digest, manifest_cbor FROM erasure_records
+                 ORDER BY request_digest",
+            )
             .and_then(|mut statement| {
                 statement
-                    .query_map([], |row| row.get(0).map(ErasureReferenceV1::from_digest))
+                    .query_map([], |row| {
+                        <([u8; 32], [u8; 32], Vec<u8>)>::try_from(row).map(stored_manifest)
+                    })
                     .and_then(Iterator::collect)
             })
             .map_err(|error| storage_error(&error))
@@ -113,13 +128,42 @@ impl ResidentHostV1 for SqliteStore {
     }
 }
 
-/// Run `effect` in one immediate transaction under `synchronous=FULL`, then
-/// restore `NORMAL`.
+fn stored_manifest(
+    (request, digest, bytes): ([u8; 32], [u8; 32], Vec<u8>),
+) -> (ErasureReferenceV1, StoredErasureManifestV1) {
+    let digest = ErasureReferenceV1::from_digest(digest);
+    (
+        ErasureReferenceV1::from_digest(request),
+        StoredErasureManifestV1::from_stored(digest, bytes),
+    )
+}
+
+/// End the transaction of a port write.
+fn finish_record_write<T>(
+    conn: &Connection,
+    result: Result<T, ResidentKeyStoreErrorV1>,
+) -> Result<T, ResidentKeyStoreErrorV1> {
+    finish_transaction(
+        conn,
+        result,
+        |error, _| storage_error(&error),
+        |error, _| error,
+    )
+}
+
+/// End the transaction of a grant ending, with the errors of a consent append.
+fn finish_grant_ending<T>(conn: &Connection, result: Result<T, CoreError>) -> Result<T, CoreError> {
+    finish_immediate_transaction_with(conn, result, consent_commit_failure)
+}
+
+/// Run `effect` in one immediate transaction under `synchronous=FULL`, let
+/// `finish` end it, then restore `NORMAL`.
 ///
 /// A failed restore is not reported: the write is already durable.
 fn durably<T, E>(
     store: &mut SqliteStore,
     failed: fn(&rusqlite::Error) -> E,
+    finish: fn(&Connection, Result<T, E>) -> Result<T, E>,
     effect: impl FnOnce(&mut SqliteStore) -> Result<T, E>,
 ) -> Result<T, E> {
     let written = store
@@ -129,12 +173,7 @@ fn durably<T, E>(
         .map_err(|error| failed(&error))
         .and_then(|()| {
             let result = effect(store);
-            finish_transaction(
-                &store.conn,
-                result,
-                |error, _| failed(&error),
-                |error, _| error,
-            )
+            finish(&store.conn, result)
         });
     drop(store.conn.execute_batch("PRAGMA synchronous=NORMAL"));
     written
@@ -164,7 +203,7 @@ impl SqliteStore {
         &mut self,
         write: impl FnOnce(&mut SqliteResidentRecords<'_>, &Self) -> Result<T, ResidentKeyStoreErrorV1>,
     ) -> Result<T, ResidentKeyStoreErrorV1> {
-        durably(self, storage_error, |store| {
+        durably(self, storage_error, finish_record_write, |store| {
             write(&mut SqliteResidentRecords(&store.conn), store)
         })
     }
@@ -194,24 +233,31 @@ impl SqliteStore {
         &mut self,
         timeline: TimelineId,
         draft: &EventDraft,
+        room: EntityId,
+        cause: ResidentEndCauseV1,
         permit: ConsentAppendPermit,
         cleanup_scope: AppendDedupScope,
     ) -> Result<Vec<Event>, CoreError> {
         let reading = self.resident_reading();
-        durably(self, core_storage, |store| {
-            crate::resident_keys::note_grant_ending(
-                &mut SqliteResidentRecords(&store.conn),
-                store,
-                timeline,
-                draft,
-                reading,
-            )?;
-            store.append_unshared_consent_revocation(
-                timeline,
-                std::slice::from_ref(draft),
-                permit,
-                cleanup_scope,
-            )
+        // The gate fence is taken before `BEGIN IMMEDIATE`.
+        self.with_erasure_fence(timeline, ErasureProtectedOperationV1::Append, |store| {
+            durably(store, core_storage, finish_grant_ending, |store| {
+                crate::resident_keys::note_grant_ending(
+                    &mut SqliteResidentRecords(&store.conn),
+                    store,
+                    timeline,
+                    draft,
+                    room,
+                    cause,
+                    reading,
+                )?;
+                store.append_unshared_consent_revocation(
+                    timeline,
+                    std::slice::from_ref(draft),
+                    permit,
+                    cleanup_scope,
+                )
+            })
         })
     }
 }
