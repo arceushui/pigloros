@@ -240,6 +240,7 @@ impl NativeOperations for Session {
             authority,
             self.buffers.as_ref(),
             self.controller_creation.as_ref(),
+            &self.token,
         )
     }
 

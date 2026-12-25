@@ -11,9 +11,14 @@ fn fault_diagnostic(message: &'static str) {
     let _logged_or_unavailable = writeln!(std::io::stderr(), "{message}");
 }
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use pos_owner_bridge::ProcessIdentity;
+use webview2_com::GetProcessExtendedInfosCompletedHandler;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    ICoreWebView2Environment, ICoreWebView2Environment8, COREWEBVIEW2_PROCESS_KIND,
+    ICoreWebView2Environment, ICoreWebView2Environment13, ICoreWebView2Environment8,
+    ICoreWebView2ProcessExtendedInfoCollection, COREWEBVIEW2_PROCESS_KIND,
     COREWEBVIEW2_PROCESS_KIND_BROWSER, COREWEBVIEW2_PROCESS_KIND_RENDERER,
 };
 use windows::core::Interface;
@@ -169,6 +174,71 @@ fn candidates(
         entries.push((pid, kind));
     }
     Ok(entries)
+}
+
+fn frame_hosts(collection: &ICoreWebView2ProcessExtendedInfoCollection) -> Result<Vec<u32>, ()> {
+    let mut count = 0;
+    // SAFETY: the completed collection is live and count is a unique output.
+    unsafe { collection.Count(&raw mut count) }.map_err(|_| ())?;
+    if count > 64 {
+        return Err(());
+    }
+    let mut hosts = Vec::new();
+    for index in 0..count {
+        // SAFETY: index is within the checked collection count on the creating STA.
+        let extended = unsafe { collection.GetValueAtIndex(index) }.map_err(|_| ())?;
+        // SAFETY: live completed item on its creating STA.
+        let info = unsafe { extended.ProcessInfo() }.map_err(|_| ())?;
+        let mut pid = 0;
+        // SAFETY: live item and initialized unique output.
+        unsafe { info.ProcessId(&raw mut pid) }.map_err(|_| ())?;
+        // SAFETY: live completed item on its creating STA.
+        let frames = unsafe { extended.AssociatedFrameInfos() }.map_err(|_| ())?;
+        // SAFETY: live frame collection on its creating STA.
+        let iterator = unsafe { frames.GetIterator() }.map_err(|_| ())?;
+        let mut current = windows::core::BOOL::default();
+        // SAFETY: live iterator and initialized unique output.
+        unsafe { iterator.HasCurrent(&raw mut current) }.map_err(|_| ())?;
+        if current.as_bool() {
+            hosts.push(u32::try_from(pid).map_err(|_| ())?);
+        }
+    }
+    Ok(hosts)
+}
+
+/// The processes that currently host a frame, read while `valid` holds.
+fn query_frame_hosts(
+    environment: &ICoreWebView2Environment,
+    token: &super::pump::StaToken,
+    valid: &dyn Fn() -> bool,
+) -> Result<Vec<u32>, ()> {
+    let environment: ICoreWebView2Environment13 = environment.cast().map_err(|_| ())?;
+    let result = Rc::new(RefCell::new(None));
+    let completed = Rc::clone(&result);
+    let handler =
+        GetProcessExtendedInfosCompletedHandler::create(Box::new(move |status, collection| {
+            *completed.borrow_mut() = Some(
+                status
+                    .map_err(|_| ())
+                    .and_then(|()| collection.ok_or(()))
+                    .and_then(|collection| frame_hosts(&collection)),
+            );
+            Ok(())
+        }));
+    // SAFETY: retained environment and live callback on the creating STA.
+    unsafe { environment.GetProcessExtendedInfos(&handler) }.map_err(|_| ())?;
+    super::pump::dispatch_until(token, || result.borrow().is_some() || !valid())?;
+    result.take().ok_or(())?
+}
+
+/// Drop renderers that host no frame, such as a pre-started spare one.
+fn without_frameless_renderers(
+    mut entries: Vec<(u32, COREWEBVIEW2_PROCESS_KIND)>,
+    hosts: &[u32],
+) -> Vec<(u32, COREWEBVIEW2_PROCESS_KIND)> {
+    entries
+        .retain(|(pid, kind)| *kind != COREWEBVIEW2_PROCESS_KIND_RENDERER || hosts.contains(pid));
+    entries
 }
 
 fn select_optional(
@@ -516,13 +586,21 @@ struct FaultSelection {
     browser: (ProcessIdentity, std::path::PathBuf),
     kind: COREWEBVIEW2_PROCESS_KIND,
     pid: u32,
+    hosts: Vec<u32>,
 }
 
 fn select_fault_target(
     environment: &ICoreWebView2Environment,
     authority: &crate::FaultAuthority,
+    token: &super::pump::StaToken,
 ) -> Result<FaultSelection, ()> {
-    let first = candidates(environment)?;
+    let hosts = match authority.target() {
+        ProcessFaultTarget::Browser => Vec::new(),
+        ProcessFaultTarget::Renderer => {
+            query_frame_hosts(environment, token, &|| authority.valid())?
+        }
+    };
+    let first = without_frameless_renderers(candidates(environment)?, &hosts);
     let browser_pid = select(&first, COREWEBVIEW2_PROCESS_KIND_BROWSER)?;
     let expected = authority.browser();
     if browser_pid != expected.browser_pid {
@@ -542,6 +620,7 @@ fn select_fault_target(
         browser: (browser, browser_path),
         kind,
         pid,
+        hosts,
     })
 }
 
@@ -574,7 +653,7 @@ fn fault_target_changed(
     handle: HANDLE,
     target: &(ProcessIdentity, std::path::PathBuf),
 ) -> Result<bool, ()> {
-    let second = candidates(environment)?;
+    let second = without_frameless_renderers(candidates(environment)?, &selection.hosts);
     Ok(
         select(&second, COREWEBVIEW2_PROCESS_KIND_BROWSER)? != selection.browser_pid
             || super::process::inspect(selection.browser_pid)?.ok_or(())? != selection.browser
@@ -624,11 +703,12 @@ pub(super) fn inject(
     authority: &crate::FaultAuthority,
     buffers: Option<&super::buffers::Pair>,
     pending_controller: Option<&super::creation::ControllerCreation>,
+    token: &super::pump::StaToken,
 ) -> Result<Box<dyn ProcessFaultHandle>, ()> {
     if !authority.valid() {
         return Err(());
     }
-    let selection = select_fault_target(environment, authority)?;
+    let selection = select_fault_target(environment, authority, token)?;
     let (retained, target) = retain_fault_target(&selection, authority.browser())?;
     if fault_target_changed(environment, &selection, retained.handle, &target)?
         || !authority.valid()

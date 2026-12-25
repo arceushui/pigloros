@@ -9,8 +9,8 @@ use pos_owner_bridge_codec::ImagePathSha256;
 
 use super::{
     browser_candidate_from_observations, check_pre_close_identity,
-    renderer_presence_from_observations, verified_exit_observation, write_exit_query_failure,
-    COREWEBVIEW2_PROCESS_KIND, COREWEBVIEW2_PROCESS_KIND_BROWSER,
+    renderer_presence_from_observations, verified_exit_observation, without_frameless_renderers,
+    write_exit_query_failure, COREWEBVIEW2_PROCESS_KIND, COREWEBVIEW2_PROCESS_KIND_BROWSER,
     COREWEBVIEW2_PROCESS_KIND_RENDERER,
 };
 
@@ -474,4 +474,23 @@ fn candidate_refuses_failed_absent_or_changed_second_identity_and_image() {
         assert_eq!(result, Err(()));
         assert_eq!(calls, ["identity", "snapshot", "identity"]);
     }
+}
+
+#[test]
+fn modeled_frameless_renderers_are_not_fault_targets() {
+    let browser = (11, COREWEBVIEW2_PROCESS_KIND_BROWSER);
+    let main = (12, COREWEBVIEW2_PROCESS_KIND_RENDERER);
+    let spare = (13, COREWEBVIEW2_PROCESS_KIND_RENDERER);
+    assert_eq!(
+        without_frameless_renderers(vec![browser, spare, main], &[12]),
+        vec![browser, main]
+    );
+    assert_eq!(
+        without_frameless_renderers(vec![browser, spare], &[]),
+        vec![browser]
+    );
+    assert_eq!(
+        without_frameless_renderers(vec![main, spare], &[12, 13]),
+        vec![main, spare]
+    );
 }

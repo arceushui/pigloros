@@ -93,29 +93,14 @@ impl Pump {
         self.token
             .progress
             .set(self.token.progress.get().wrapping_add(1));
-        let mut message = MSG::default();
-        // SAFETY: initialized writable MSG; this dedicated STA owns this queue;
-        // no HWND restriction, so thread timers and COM callbacks are serviced.
-        let status = unsafe { GetMessageW(&raw mut message, None, 0, 0) };
-        if status.0 == -1 {
-            return Err(UNAVAILABLE);
-        }
-        if status.0 == 0 {
+        let Some(message) = receive()? else {
             return Ok(NativePulse::Quit);
-        }
+        };
         if message.message == WM_TIMER && message.hwnd.0.is_null() && message.wParam.0 == self.timer
         {
             return Ok(NativePulse::Timer);
         }
-        if super::window::intercept(&message) {
-            return Ok(NativePulse::Dispatched);
-        }
-        // SAFETY: only a successful GetMessage result is translated. Its BOOL
-        // reports whether translation occurred, not success/failure.
-        let _translated = unsafe { TranslateMessage(&raw const message) };
-        // SAFETY: the same valid initialized message is dispatched on its
-        // owning STA. The LRESULT is the procedure's message-specific result.
-        let _result = unsafe { DispatchMessageW(&raw const message) };
+        dispatch(&message);
         Ok(NativePulse::Dispatched)
     }
 
@@ -137,6 +122,45 @@ impl Drop for Pump {
         // timer even if the explicit final cleanup call failed.
         let _stopped = self.stop_timer();
     }
+}
+
+/// The next message of this STA's queue, or `None` once it received quit.
+fn receive() -> Result<Option<MSG>> {
+    let mut message = MSG::default();
+    // SAFETY: initialized writable MSG; this dedicated STA owns this queue;
+    // no HWND restriction, so thread timers and COM callbacks are serviced.
+    let status = unsafe { GetMessageW(&raw mut message, None, 0, 0) };
+    match status.0 {
+        -1 => Err(UNAVAILABLE),
+        0 => Ok(None),
+        _ => Ok(Some(message)),
+    }
+}
+
+fn dispatch(message: &MSG) {
+    if super::window::intercept(message) {
+        return;
+    }
+    // SAFETY: only a successful GetMessage result is translated. Its BOOL
+    // reports whether translation occurred, not success/failure.
+    let _translated = unsafe { TranslateMessage(message) };
+    // SAFETY: the same valid initialized message is dispatched on its
+    // owning STA. The LRESULT is the procedure's message-specific result.
+    let _result = unsafe { DispatchMessageW(message) };
+}
+
+/// Service this STA until `done`; the pump's thread timer keeps `done` polled.
+/// It grants no ceremony progress.
+#[cfg(test)]
+pub(super) fn dispatch_until(
+    token: &StaToken,
+    mut done: impl FnMut() -> bool,
+) -> std::result::Result<(), ()> {
+    token.check().map_err(|_| ())?;
+    while !done() {
+        dispatch(&receive().map_err(|_| ())?.ok_or(())?);
+    }
+    Ok(())
 }
 
 const UNAVAILABLE: NativeError = NativeError {

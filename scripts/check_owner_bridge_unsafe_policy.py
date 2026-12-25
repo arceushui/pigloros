@@ -1196,7 +1196,7 @@ def _check_shim_macros(label: str, scanned: Scan, found: list[str]) -> None:
 def _reviewed_fault_code(code: str) -> bool:
     """Accept only the reviewed test-only fixed process-fault implementation."""
     normalized = re.sub(r"\s+", "", code).encode()
-    return hashlib.sha256(normalized).hexdigest() == "4d6bab8adbc14b220ece10903de68ec5ac0c9b94a7847c5d3b512379ef8b200e"
+    return hashlib.sha256(normalized).hexdigest() == "575c25ac90faa4294526ba7f9f4f25fb845adba86acb661f80ea80efc1fed9d6"
 
 
 def _check_shim_sources(shim: Path, scanned_dirs: tuple[Path, ...], found: list[str]) -> ShimScan:
@@ -1498,7 +1498,7 @@ def _check_fault_authority(root: Path, scans: dict[str, tuple[Scan, tuple[Attrib
         ("src/lib.rs", "inject_process_fault", "294b987cde982e756d951216a786fbf47cddcb352b67d16b5fb3e343644662ed"),
         ("src/ffi/session.rs", "fault_owners_retained", "eccda5bd1bc5847953133394e934a30276c539d09fa2842f0e3ad42722556f69"),
         ("src/adapter/surface/mod.rs", "fault_owners_retained", "f5b290213a5da3871f225e3abbba1e1f61c7ae0b021766b7d9a3f63f05b14b9f"),
-        ("src/ffi/session.rs", "inject_process_fault", "bdb0fd4bf5bb50b76ac5174f0c070cbeb469f58242d50adcb1670cd4340dddc6"),
+        ("src/ffi/session.rs", "inject_process_fault", "09197e751649bfb6d23f109e24caab64f780fdb166b9eed57431fec477506044"),
         ("src/ffi/session.rs", "fault_lifecycle_admitted", "3651ac17a6e219ee50f0c9afc70b85ade88b4d523c852c71d4a37d2559343d29"),
         ("src/ffi/session.rs", "recordless_fault_admitted", "c14474a40ac77aff8e2b81c8a75e99dce639297cad8a1ec29770321b31e2aa14"),
         ("src/ffi/creation.rs", "succeeded", "abd90b783da539c962504dcb63f9a6f467fcbf0bf213e251f9b94c309a1f35f8"),
@@ -1911,13 +1911,13 @@ EXTERNAL_FIXTURE_SOURCES = {
     'crates/pos-owner-bridge-windows/src/adapter/surface/tests.rs': 'bd6ce6cae654ee04b191e8486c0b173a6c7eb41b1e2dfc29d91f3e4f14d99cca',
     'crates/pos-owner-bridge-windows/src/adapter/surface/tests/fault_states.rs': '11d4d03049b7b8a9533eec881e19626939e9f11f034f8288cb50ba9ffc63bb48',
     'crates/pos-owner-bridge-windows/src/adapter/surface/controller_qualification.rs': 'fefd0b9c7ddb6f9eb0c8b67c74d4c4d8bf6090c7cb5c79484505e7af767806f8',
-    'crates/pos-owner-bridge-windows/src/ffi/process_fault.rs': '22458323cf7cbcce46eed498886d741c86d39bf5b4295fa8ae7b2582dd61146c',
-    'crates/pos-owner-bridge-windows/src/ffi/process_fault/candidate_tests.rs': '29ea47f5ebe24db94d0d8104b2bb13e8338743c7411db543f00cd350d2fd22df',
+    'crates/pos-owner-bridge-windows/src/ffi/process_fault.rs': '121dbe972e8c78f51c7363a5aad3b52e2b3c443eeaecf0b211ebd283dc8b30d3',
+    'crates/pos-owner-bridge-windows/src/ffi/process_fault/candidate_tests.rs': '5dcee6448d4fc96c14d7cb97773a2a9e43c9d8a19aadd15d6faf8ed643cd7a72',
     'crates/pos-owner-bridge-windows/src/adapter/surface/mod.rs': 'e67443515d2c15e86aeaf7708d020264a0a23b3cc125fe2501575bcd7d529176',
     'crates/pos-owner-bridge-windows/src/ffi/events/controls.rs': '8c53ef70d3d845bebd2a1d84976765e4a37beafb44ba3a0eb5359b2725c91d29',
     'crates/pos-owner-bridge-windows/src/ffi/events/mod.rs': 'cf9f1cb7a28dea1bce36c1c939bd0f901177e3f84dc0b020d450c43d2b4359e7',
     'crates/pos-owner-bridge-windows/src/ffi/events/denial.rs': '71f6f8d17899bb398948fada325cb478cd7e71e532c38ac305f83dc686a0ddf9',
-    'crates/pos-owner-bridge-windows/src/ffi/session.rs': '4b8d0d6988f0d20b4238182d7d1b638f51bef11467fdd47fd502b70bc2a0ee5c',
+    'crates/pos-owner-bridge-windows/src/ffi/session.rs': '1781c780e5174698d7bf76c54891172d42eeb472a0d32d91e428a529842db7c0',
     'crates/pos-owner-bridge-windows/src/lib.rs': '1288a8544e61a087aa6c1e5eb1a0a79dce49086fb140cd6eea48fc2e548d5641',
     'crates/pos-owner-bridge-windows/src/adapter/native_tests/controls.rs': '88fbe08686eba330d9b3624bdb1ed5406efe331f5caabc67babf74b3ef98ae0e',
     'crates/pos-owner-bridge-windows/src/adapter/native_tests.rs': 'f71e6d2cc0c5363e878b0da78b226b3dcac0fa2f145b06e6f4d5c5dd27cd6ea8',
