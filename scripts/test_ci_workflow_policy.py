@@ -472,6 +472,13 @@ PREFLIGHT_POLICY_STEPS = {
             ),
         },
         {
+            "name": "Check resident key crate dependency policy",
+            "run": (
+                "python scripts/check_resident_keys_dependencies.py\n"
+                "python scripts/test_check_resident_keys_dependencies.py\n"
+            ),
+        },
+        {
             "name": "Check that a test program runs every test file",
             "run": (
                 "python scripts/check_test_suites.py\n"

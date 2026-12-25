@@ -8,6 +8,7 @@ members = [
   "crates/pos-query",
   "crates/pos-runtime",
   "crates/pos-local-erasure-loader",
+  "crates/pos-resident-keys",
   "crates/pos-conformance",
   "crates/pos-reference",
   "crates/pos-plugin-release",
