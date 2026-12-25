@@ -390,9 +390,12 @@ away once it is signed, and override `ExecStart` in a drop-in to name another ro
 
 #### Trust policy operations
 
-Two one-shot units work on the trust state store. Each reads only the `pigloros.release-trust`
+Three one-shot units work on the trust state store. Each reads only the `pigloros.release-trust`
 credential and leaves an audit record on success:
 
+- [`piglor-gateway-trust-state-provision.service`](../../deploy/systemd/piglor-gateway-trust-state-provision.service)
+  runs `provision-trust-state /var/lib/pigloros/trust-policy-genesis.tps1` and creates the store
+  from that signed genesis TPS1. See [First provisioning](#first-provisioning).
 - [`piglor-gateway-trust-policy-advance.service`](../../deploy/systemd/piglor-gateway-trust-policy-advance.service)
   runs `advance-trust-policy /var/lib/pigloros/trust-policy-successor.tps1` and installs that signed
   successor TPS1. It must have a higher epoch and name the digest of the installed TPS1. The
@@ -401,12 +404,32 @@ credential and leaves an audit record on success:
   runs `reset-trust-clock`. Use it only after correcting an Air-Gapped host clock that was set too
   far ahead. It never changes the TPS1.
 
-> **Warning:** a TPS1 that is expired, or within the Air-Gapped drift margin of its expiry, is
+> **Warning:** a successor TPS1 that is expired, or within the Air-Gapped drift margin of its expiry, is
 > refused and nothing is saved. Unless that exact TPS1 was already installed, its revocations are not
 > active until you sign and install a TPS1 with a later expiry.
 
 The Local erasure authority reads the TPS1 when `serve` starts, so restart the Gateway after
 installing a successor.
+
+#### First provisioning
+
+Run this once on a new host, before `provision-local-erasure`:
+
+1. Install the release trust credential as
+   `/etc/credstore.encrypted/pigloros.release-trust.cred`. Its `genesis_digest` is the BLAKE3
+   digest of the genesis TPS1.
+2. Copy the genesis TPS1 (epoch 1, no predecessor, signed by the release operator key) to
+   `/var/lib/pigloros/trust-policy-genesis.tps1`, readable by the `pigloros` service user.
+3. Run `systemctl start piglor-gateway-trust-state-provision.service` and check that it succeeded.
+
+The command creates `/var/lib/pigloros/trust-state.db` with mode `0600`, and on an Air-Gapped
+deployment records the current time as the UTC high-water mark. A genesis TPS1 that is expired, or
+within the Air-Gapped drift margin of its expiry, is refused; sign one with a later expiry and pin
+its digest in the credential. An existing store is refused and never changed, as is a leftover
+`trust-state.db-wal` or `trust-state.db-journal` of an earlier store, which `SQLite` would replay
+into the new one; move the whole earlier store away only if you mean to discard its revocations.
+A refused or failed run leaves no store, so it needs no cleanup before the next one. A run killed
+outright can leave a hidden `.trust-state-*` directory in `/var/lib/pigloros`; it is safe to delete.
 
 #### Serving with the Local erasure authority
 
@@ -424,7 +447,7 @@ three Fork-admission credentials when `--require-local-fork-authority` is also g
 
 Both serve modes read the installed TPS1 from the trust state store at
 `/var/lib/pigloros/trust-state.db` through the same loader as `provision-local-erasure`; an
-Air-Gapped deployment seeds that store with its bundled TPS1. Under the store lock and before the
+Air-Gapped deployment seeds that store with its bundled TPS1 through `provision-trust-state`. Under the store lock and before the
 erasure host opens, the Gateway checks the bundle against the TPS1, this binary's policy and
 executor, the store's Local Principal and erasure identity and the key registry. Any credential,
 trust, store or bundle error refuses startup with a payload-free reason; the Gateway never falls
@@ -460,9 +483,11 @@ cannot be read refuses fresh requests as a retryable `503 temporarily-unavailabl
 
 1. `provision-local-principal` (the Local Principal);
 2. `provision-local-fork-authority`, when the deployment admits Local Forks;
-3. `provision-local-erasure`, then sign the emitted ELB1 into ELB1S with the `erasure-bundle/`
+3. `provision-trust-state`, when the host has no trust state store yet (see
+   [First provisioning](#first-provisioning));
+4. `provision-local-erasure`, then sign the emitted ELB1 into ELB1S with the `erasure-bundle/`
    root, offline;
-4. install the four credentials above as encrypted credentials of the serve unit and add
+5. install the four credentials above as encrypted credentials of the serve unit and add
    `--require-local-erasure` to its `ExecStart` with a drop-in.
 
 The provisioning commands keep the closed erasure authority, so they must all run before the first
