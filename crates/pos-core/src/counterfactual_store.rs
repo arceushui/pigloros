@@ -384,6 +384,7 @@ pub struct RecomputationFrontierBytesV1 {
     bytes: Vec<u8>,
     digest: Hash,
     plan_digest: Hash,
+    parent_cut_digest: Hash,
     dependency_graph_digest: Hash,
 }
 
@@ -398,12 +399,13 @@ impl RecomputationFrontierBytesV1 {
     /// `DigestMismatch` when the trailing frontier digest is wrong.
     pub fn try_from_canonical(bytes: Vec<u8>) -> Result<Self, CounterfactualStoreErrorV1> {
         let (fields, digest) = FRONTIER_FRAMING.verify(&bytes)?;
-        let (plan_digest, dependency_graph_digest) =
+        let [plan_digest, parent_cut_digest, dependency_graph_digest] =
             frontier_header(fields).or(Err(CounterfactualStoreErrorV1::InvalidEncoding))?;
         Ok(Self {
             bytes,
             digest,
             plan_digest,
+            parent_cut_digest,
             dependency_graph_digest,
         })
     }
@@ -426,6 +428,12 @@ impl RecomputationFrontierBytesV1 {
         self.plan_digest
     }
 
+    /// Return the digest of the parent cut (field 4).
+    #[must_use]
+    pub const fn parent_cut_digest(&self) -> Hash {
+        self.parent_cut_digest
+    }
+
     /// Return the dependency-graph digest the frontier was derived from (field 5).
     #[must_use]
     pub const fn dependency_graph_digest(&self) -> Hash {
@@ -433,12 +441,12 @@ impl RecomputationFrontierBytesV1 {
     }
 }
 
-fn frontier_header(fields: &[u8]) -> Result<(Hash, Hash), CborReadError> {
+fn frontier_header(fields: &[u8]) -> Result<[Hash; 3], CborReadError> {
     let mut cursor = CborCursor::new(fields);
     read_id(&mut cursor)?;
     let plan_digest = read_hash(&mut cursor)?;
-    read_hash(&mut cursor)?;
-    read_hash(&mut cursor).map(|dependency_graph_digest| (plan_digest, dependency_graph_digest))
+    let parent_cut_digest = read_hash(&mut cursor)?;
+    read_hash(&mut cursor).map(|graph| [plan_digest, parent_cut_digest, graph])
 }
 
 /// Exact `SIV1` bytes whose framing, size, self-digest, header fields, and
@@ -1252,7 +1260,8 @@ pub enum CounterfactualInvalidationOutcomeV1 {
 ///   revision 12), which states its own adapter obligations.
 /// - Serve [`Self::current_fork_generation`],
 ///   [`Self::current_counterfactual_basis`],
-///   [`Self::committed_generation_receipt`], and
+///   [`Self::committed_generation_receipt`],
+///   [`Self::last_committed_tick`], and
 ///   [`Self::read_generation_artifact`] through the Fork's erasure read
 ///   fence.
 /// - Route every artifact read through [`ForkGenerationV1::resolve_read`],
@@ -1378,6 +1387,23 @@ pub trait CounterfactualStorePortV1 {
         &self,
         at: ForkGenerationV1,
     ) -> Result<Option<CounterfactualGenerationReceiptV1>, CounterfactualStoreErrorV1>;
+
+    /// Return the last Tick committed in the Fork's current generation `at`.
+    ///
+    /// It is the Tick of the generation's last dependency record, or the
+    /// receipt's first Tick when it has none. Only a record carries a Tick
+    /// number, so a later Tick appended through
+    /// [`Self::append_counterfactual_tick`] is not counted. The result is
+    /// `None` when no invalidation committed the current generation. One
+    /// stored value is read, whatever the suffix length.
+    ///
+    /// # Errors
+    /// Returns `MixedForkGeneration` unless `at` is the current generation,
+    /// `ForkNotFound`, `CorruptState`, or `StorageFailure`.
+    fn last_committed_tick(
+        &self,
+        at: ForkGenerationV1,
+    ) -> Result<Option<u64>, CounterfactualStoreErrorV1>;
 
     /// Read one artifact by digest at an exact Fork generation.
     ///
