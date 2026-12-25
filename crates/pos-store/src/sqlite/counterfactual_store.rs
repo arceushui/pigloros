@@ -963,6 +963,28 @@ fn read_generation_record(
     .map(|row| row.map(|row| decode_generation_record(at, row)).transpose())
 }
 
+/// The highest record Tick of one generation, else its first Tick.
+const LAST_TICK_SQL: &str = "SELECT COALESCE(
+         (SELECT max(record_tick) FROM counterfactual_dependency_records
+          WHERE timeline_id = ?1 AND generation = ?2),
+         first_tick)
+     FROM counterfactual_generations WHERE fork_id = ?1 AND generation = ?2";
+
+/// Read the last committed Tick of generation `at`; `None` when no
+/// invalidation committed it.
+fn read_last_tick(conn: &Connection, at: ForkGenerationV1) -> Staged<Option<u64>> {
+    then_staged(Ok(sql_integer(at.generation)), |generation| {
+        conn.query_row(
+            LAST_TICK_SQL,
+            params![at.fork.to_string(), generation],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(SqliteStore::into_storage_error)
+        .map(|tick| tick.map(stored_u64).transpose())
+    })
+}
+
 /// Read whether the Fork is published and the generation a publication
 /// continues at: its committed generation, else the floor a purge of an
 /// earlier Fork with this id left, else `0`.
@@ -1541,6 +1563,25 @@ impl CounterfactualStorePortV1 for SqliteStore {
                 })
                 .transpose()
         })
+    }
+
+    fn last_committed_tick(&self, at: ForkGenerationV1) -> Result<Option<u64>, StoreError> {
+        let fork = at.fork;
+        settle(
+            self.with_erasure_read_fence(fork, ErasureProtectedOperationV1::Read, |store| {
+                store.in_counterfactual_read(|store| {
+                    then_staged(store.visible_counterfactual_fork(fork), |()| {
+                        then_staged(read_fork_state(&store.conn, fork), |state| {
+                            if state.generation == at.generation {
+                                read_last_tick(&store.conn, at)
+                            } else {
+                                Ok(Err(StoreError::MixedForkGeneration))
+                            }
+                        })
+                    })
+                })
+            }),
+        )
     }
 
     fn read_generation_artifact(
