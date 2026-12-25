@@ -9,11 +9,12 @@ use pos_core::{
     ArtifactTransitionRuleV1, CanonicalBytes, CoreError, EntityId, ErasureArtifactClassV1,
     ErasureContainmentGateV1, ErasureReferenceV1, ErasureReplayClaimV1, EventDraft, EventId,
     EventStore, Hash, Kind, RegisteredArtifactV1, ReplayClaimEvaluatorV1,
-    ResidentDestructionReasonV1, ResidentFileNoteV1, ResidentGrantRefV1, ResidentGrantStandingV1,
-    ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyRowV1, ResidentKeyStateV1,
-    ResidentKeyStoreErrorV1, ResidentKeyStorePortV1, ResidentLogGrantV1, ResidentLoggedErasureV1,
-    ResidentNotedFileV1, ResidentStartActionsV1, ResidentStartFactsV1, ResidentStartQueryV1,
-    ResidentWithdrawnV1, TimelineId, WallTime,
+    ResidentDestructionReasonV1, ResidentErasureClassV1, ResidentErasureIdentityV1,
+    ResidentFileNoteV1, ResidentGrantRefV1, ResidentGrantStandingV1, ResidentHolderV1,
+    ResidentKeyAssignmentV1, ResidentKeyRowV1, ResidentKeyStateV1, ResidentKeyStoreErrorV1,
+    ResidentKeyStorePortV1, ResidentLogGrantV1, ResidentLoggedErasureV1, ResidentNotedFileV1,
+    ResidentRepeatNoteV1, ResidentRepeatV1, ResidentStartActionsV1, ResidentStartFactsV1,
+    ResidentStartQueryV1, ResidentWithdrawnV1, TimelineId, WallTime,
 };
 use pos_store::{export_timeline_own, memory::MemoryStore, sqlite::SqliteStore};
 use rusqlite::Connection;
@@ -761,6 +762,39 @@ fn the_actions_of_a_start_are_carried_out_together_or_not_at_all() -> TestResult
         assert_eq!(applied.highest_time, WallTime::from_micros(800), "{name}");
         assert_eq!(applied.withdrawn, [withdrawn(1, 700)], "{name}");
         assert_eq!(applied.files, [noted(1, NonZeroU64::new(3))], "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_start_notes_erasures_to_repeat_or_nothing() -> TestResult {
+    let note = ResidentRepeatNoteV1 {
+        identity: ResidentErasureIdentityV1 {
+            request: EXPORT_DIGEST,
+            erasure_id: Ulid::from_bytes([91; 16]),
+            person: entity(14),
+            class: ResidentErasureClassV1::PrivateSubjectData,
+        },
+        time: WallTime::from_micros(9),
+    };
+    for (name, mut store) in stores()? {
+        store.note_resident_key_file(Gateway, &file(1, NonZeroU64::new(5)))?;
+        // The file note is the last step, and its number is below the noted one.
+        let mut repeating = actions(Vec::new(), Vec::new());
+        repeating.repeats = vec![note];
+        assert_eq!(
+            store.apply_resident_start(&repeating),
+            Err(ResidentKeyStoreErrorV1::NumberLowered),
+            "{name}"
+        );
+        assert_eq!(facts(&*store, Gateway)?.repeats, [], "{name}");
+        repeating.file = file(1, NonZeroU64::new(6));
+        store.apply_resident_start(&repeating)?;
+        let noted = ResidentRepeatV1 {
+            note,
+            frozen_then: Vec::new(),
+        };
+        assert_eq!(facts(&*store, Gateway)?.repeats, [noted], "{name}");
     }
     Ok(())
 }

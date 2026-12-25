@@ -276,6 +276,64 @@ fn an_ending_whose_rollback_fails_too_has_an_unknown_outcome() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn a_port_write_whose_commit_fails_writes_nothing() -> TestResult {
+    let mut store = SqliteStore::open_in_memory()?;
+    store.conn.execute_batch(
+        "PRAGMA foreign_keys = ON;
+         CREATE TABLE commit_parent(id INTEGER PRIMARY KEY);
+         CREATE TABLE commit_child(
+             parent_id INTEGER REFERENCES commit_parent(id)
+                 DEFERRABLE INITIALLY DEFERRED
+         );
+         CREATE TRIGGER fail_commit AFTER INSERT ON resident_records
+         BEGIN INSERT INTO commit_child(parent_id) VALUES (1); END",
+    )?;
+    assert_eq!(
+        store.assign_resident_key([1; 16], ASSIGNMENT, false, WallTime::from_micros(0)),
+        Err(ResidentKeyStoreErrorV1::Unavailable)
+    );
+    assert_eq!(store.resident_key([1; 16])?, None);
+    assert!(store.conn.is_autocommit());
+    Ok(())
+}
+
+#[test]
+fn a_port_write_that_ends_its_own_transaction_keeps_its_error() -> TestResult {
+    let mut store = SqliteStore::open_in_memory()?;
+    // The trigger rolls back, so the rollback after the failed write fails.
+    store.conn.execute_batch(
+        "CREATE TRIGGER end_write BEFORE INSERT ON resident_records
+         BEGIN SELECT RAISE(ROLLBACK, 'ended'); END",
+    )?;
+    assert_eq!(
+        store.assign_resident_key([1; 16], ASSIGNMENT, false, WallTime::from_micros(0)),
+        Err(ResidentKeyStoreErrorV1::Unavailable)
+    );
+    assert_eq!(store.resident_key([1; 16])?, None);
+    Ok(())
+}
+
+#[test]
+fn an_erase_that_cannot_keep_the_key_id_keeps_the_row() -> TestResult {
+    let mut store = SqliteStore::open_in_memory()?;
+    store.assign_resident_key([1; 16], ASSIGNMENT, false, WallTime::from_micros(0))?;
+    store.record_resident_key_lost([1; 16])?;
+    let before = store.resident_key([1; 16])?;
+    // The record kind of the erased key ids is 10.
+    store.conn.execute_batch(
+        "CREATE TRIGGER deny_taken BEFORE INSERT ON resident_records
+         WHEN NEW.kind = 10 BEGIN SELECT RAISE(ABORT, 'denied'); END",
+    )?;
+    assert_eq!(
+        store.erase_resident_key([1; 16]),
+        Err(ResidentKeyStoreErrorV1::Unavailable)
+    );
+    assert!(before.is_some());
+    assert_eq!(store.resident_key([1; 16])?, before);
+    Ok(())
+}
+
 /// The facts of a store that was damaged, for the given names.
 fn damaged_facts(
     damage: &str,

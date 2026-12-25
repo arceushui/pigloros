@@ -171,12 +171,7 @@ pub(crate) fn assign(
     if highest_time_read > highest_time(records)? {
         return Err(ResidentKeyStoreErrorV1::TimeNotRead);
     }
-    let person = assignment.person();
-    if person.is_some()
-        && frozen_erasures(records, host)?
-            .iter()
-            .any(|erasure| erases_after(erasure, person, highest_time_read))
-    {
+    if erased_since(records, host, assignment.person(), highest_time_read)? {
         return Err(ResidentKeyStoreErrorV1::ErasedSince);
     }
     let row = ResidentKeyRowV1 {
@@ -217,6 +212,33 @@ fn erases_after(
         && erasure.time.is_some_and(|frozen| frozen > time)
 }
 
+/// Whether the store holds an erasure of the private data of `person` that
+/// froze above `time`. Only the requests with a time above it are read.
+fn erased_since(
+    records: &impl ResidentRecordsV1,
+    host: &impl ResidentHostV1,
+    person: Option<EntityId>,
+    time: WallTime,
+) -> Outcome<bool> {
+    if person.is_none() {
+        return Ok(false);
+    }
+    for (key, value) in records.entries(FREEZE_TIME)? {
+        if decode::<WallTime>(&value)? <= time {
+            continue;
+        }
+        let request = <[u8; 32]>::try_from(key)
+            .map(ErasureReferenceV1::from_digest)
+            .map_err(|_| ResidentKeyStoreErrorV1::Damaged)?;
+        if stored_erasure(records, host, request)?
+            .is_some_and(|erasure| erases_after(&erasure, person, time))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether the store has recorded `reason` and it covers the key of `row`.
 fn covers(
     records: &impl ResidentRecordsV1,
@@ -225,14 +247,12 @@ fn covers(
     reason: ResidentDestructionReasonV1,
 ) -> Outcome<bool> {
     match reason {
-        ResidentDestructionReasonV1::Erasure(request) => {
-            frozen_erasures(records, host).map(|frozen| {
-                frozen.iter().any(|erasure| {
-                    erasure.identity.request == request
-                        && erases_after(erasure, row.assignment.person(), row.highest_time_read)
+        ResidentDestructionReasonV1::Erasure(request) => stored_erasure(records, host, request)
+            .map(|stored| {
+                stored.is_some_and(|erasure| {
+                    erases_after(&erasure, row.assignment.person(), row.highest_time_read)
                 })
-            })
-        }
+            }),
         ResidentDestructionReasonV1::GrantEnding(grant) => {
             load(records, GRANT_ENDING, &grant_key(grant)).map(|ended| {
                 ended.is_some_and(|ended: ResidentEndedGrantV1| {
@@ -495,28 +515,53 @@ fn identity(
     })
 }
 
+/// The erasure of `request` as its `manifest` shows it, if it is frozen.
+fn frozen_erasure(
+    records: &impl ResidentRecordsV1,
+    host: &impl ResidentHostV1,
+    request: ErasureReferenceV1,
+    manifest: &StoredErasureManifestV1,
+) -> Outcome<Option<ResidentStoredErasureV1>> {
+    let (state, receipt) = manifest.head_v1().map_err(unreadable)?;
+    let state = host
+        .resolve_state(state)
+        .and_then(|state| state.ok_or(ErasureErrorV1::ProvenanceMissing))
+        .map_err(unreadable)?;
+    if state.freeze_position().is_none() {
+        return Ok(None);
+    }
+    Ok(Some(ResidentStoredErasureV1 {
+        identity: identity(host, request).map_err(unreadable)?,
+        time: load(records, FREEZE_TIME, &request.digest())?,
+        receipt,
+        logged: has(records, LOGGED_ERASURE, &request.digest())?,
+    }))
+}
+
+/// The erasure of one request, if the store holds it as frozen.
+fn stored_erasure(
+    records: &impl ResidentRecordsV1,
+    host: &impl ResidentHostV1,
+    request: ErasureReferenceV1,
+) -> Outcome<Option<ResidentStoredErasureV1>> {
+    host.read_manifest(request)
+        .map_err(unreadable)?
+        .map(|manifest| frozen_erasure(records, host, request, &manifest))
+        .transpose()
+        .map(Option::flatten)
+}
+
 /// Every stored erasure that is frozen.
 fn frozen_erasures(
     records: &impl ResidentRecordsV1,
     host: &impl ResidentHostV1,
 ) -> Outcome<Vec<ResidentStoredErasureV1>> {
-    let mut frozen = Vec::new();
-    for (request, manifest) in host.erasure_manifests()? {
-        let (state, receipt) = manifest.head_v1().map_err(unreadable)?;
-        let state = host
-            .resolve_state(state)
-            .and_then(|state| state.ok_or(ErasureErrorV1::ProvenanceMissing))
-            .map_err(unreadable)?;
-        if state.freeze_position().is_some() {
-            frozen.push(ResidentStoredErasureV1 {
-                identity: identity(host, request).map_err(unreadable)?,
-                time: load(records, FREEZE_TIME, &request.digest())?,
-                receipt,
-                logged: has(records, LOGGED_ERASURE, &request.digest())?,
-            });
-        }
-    }
-    Ok(frozen)
+    host.erasure_manifests()?
+        .iter()
+        .filter_map(|(request, manifest)| {
+            frozen_erasure(records, host, *request, manifest).transpose()
+        })
+        .collect()
 }
 
 /// Whether two identities are of the same person and class.
