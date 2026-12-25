@@ -55,7 +55,7 @@ use ulid::Ulid;
 const PREFIX_EVENT_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 const PREFIX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 const PREFIX_EVENTS: usize = 10_000;
-const PREFIX_READ_BOUNDS: EventReadBounds = EventReadBounds::new_with_total_bytes(
+pub(super) const PREFIX_READ_BOUNDS: EventReadBounds = EventReadBounds::new_with_total_bytes(
     PREFIX_EVENT_PAYLOAD_BYTES,
     MAX_FORK_EVENT_TYPE_BYTES_V1,
     usize::MAX,
@@ -538,7 +538,7 @@ fn candidate_ticks(plan: &CounterfactualPlanV1) -> Vec<u64> {
     }
 }
 
-fn read_prefix<P: CounterfactualEventReadPortV1 + ?Sized>(
+pub(super) fn read_prefix<P: CounterfactualEventReadPortV1 + ?Sized>(
     ports: &P,
     plan: &CounterfactualPlanV1,
     bounds: EventReadBounds,

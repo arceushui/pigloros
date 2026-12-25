@@ -1,0 +1,269 @@
+//! The reads of one dry run, taken in one guarded step.
+//!
+//! [`DryRunSnapshotV1`] answers the three read traits the declaration takes, so
+//! the dry run can run with no fence held. A read the capture did not make is a
+//! store error.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use pos_conformance::counterfactual::plan::CounterfactualPlanV1;
+use pos_core::factual_dependency::BoundFactualNodeV1;
+use pos_core::{
+    CoreError, CounterfactualDependencyErrorV1, CounterfactualDependencyReadPortV1,
+    CounterfactualStoreErrorV1, DependencyEdgeRecordV1, DependencyNodeRecordV1,
+    DependencyPageRequestV1, DependencyPageV1, DependencyPagedRowV1, DependencyReadScopeV1, Event,
+    EventReadBounds, FactualCutV1, FactualFoldCursorV1, FactualFoldWindowV1, FactualHeadV1,
+    FactualOwnerIdV1, FactualPrefixReadPortV1, Hash, RecordedSetCountsV1, Seq, SeqRange, Timeline,
+    TimelineId, TimelineMeta, MAX_DEPENDENCY_PAGE_ROWS_V1,
+};
+use pos_runtime::counterfactual::host_ports::{fork_ancestry_over, CounterfactualEventReadPortV1};
+use pos_time::counterfactual::dependency_graph::DependencyGraphBoundsV1;
+use ulid::Ulid;
+
+use crate::executor::counterfactual::run::{
+    read_prefix, DeclarationReadPortsV1, StepFailureV1, PREFIX_READ_BOUNDS,
+};
+
+/// The pages one paged read made, in order.
+type Pages<T> = Vec<(DependencyPageRequestV1, DependencyPageV1<T>)>;
+
+/// The owned reads of one dry run.
+#[derive(Debug)]
+pub struct DryRunSnapshotV1 {
+    revocation_epoch: u64,
+    fork: TimelineId,
+    parent: TimelineId,
+    cut: SeqRange,
+    ancestry: Vec<TimelineMeta>,
+    prefix: Vec<Event>,
+    node_pages: Pages<DependencyNodeRecordV1>,
+    edge_pages: Pages<DependencyEdgeRecordV1>,
+    event_nodes: BTreeMap<Seq, DependencyNodeRecordV1>,
+    digest_nodes: BTreeMap<Hash, BoundFactualNodeV1>,
+    step_nodes: BTreeMap<FactualOwnerIdV1, DependencyNodeRecordV1>,
+}
+
+/// The pages of one row kind of `scope`, `limit` rows each, through the last
+/// page or the first that passes `cap` rows. The frontier derivation refuses
+/// more than `cap` rows, so it asks for no page after that one.
+fn scope_pages<T: DependencyPagedRowV1>(
+    scope: DependencyReadScopeV1,
+    limit: usize,
+    cap: usize,
+    read: impl Fn(&DependencyPageRequestV1) -> Result<DependencyPageV1<T>, CounterfactualStoreErrorV1>,
+) -> Result<Pages<T>, CounterfactualStoreErrorV1> {
+    let mut pages = Vec::new();
+    let mut after = None;
+    let mut rows = 0;
+    loop {
+        let (request, page) = DependencyPageRequestV1::try_new(scope, after, limit)
+            .or(Err(CounterfactualDependencyErrorV1::READ_BACK_FAULT))
+            .and_then(|request| read(&request).map(|page| (request, page)))?;
+        rows += page.items().len();
+        after = page.next().cloned();
+        pages.push((request, page));
+        if after.is_none() || rows > cap {
+            return Ok(pages);
+        }
+    }
+}
+
+/// The page captured for `request`.
+fn page_of<T: Clone>(
+    pages: &Pages<T>,
+    request: &DependencyPageRequestV1,
+) -> Result<DependencyPageV1<T>, CounterfactualStoreErrorV1> {
+    pages
+        .iter()
+        .find(|(captured, _)| captured == request)
+        .map(|(_, page)| page.clone())
+        .ok_or(CounterfactualStoreErrorV1::StorageFailure)
+}
+
+fn not_captured() -> CoreError {
+    CoreError::Storage("the dry run snapshot did not capture this read".to_owned())
+}
+
+/// The keys the store answered with a node.
+fn found<K: Ord, V>(keys: impl IntoIterator<Item = K>, answers: Vec<Option<V>>) -> BTreeMap<K, V> {
+    keys.into_iter()
+        .zip(answers)
+        .filter_map(|(key, answer)| answer.map(|node| (key, node)))
+        .collect()
+}
+
+impl DryRunSnapshotV1 {
+    /// Make every read the dry run of `plan` on `fork` can ask for.
+    ///
+    /// Nodes are asked for by each parent Event, by each artifact digest and
+    /// for the last step of each owner of the parent prefix.
+    ///
+    /// # Errors
+    /// The step failure of the first read that fails.
+    pub fn capture<P: DeclarationReadPortsV1 + ?Sized>(
+        ports: &P,
+        plan: &CounterfactualPlanV1,
+        fork: TimelineId,
+        bounds: DependencyGraphBoundsV1,
+        revocation_epoch: u64,
+    ) -> Result<Self, StepFailureV1> {
+        let parent = TimelineId::from_ulid(Ulid::from_bytes(plan.parent_timeline_id));
+        let ancestry = fork_ancestry_over(ports, fork)?;
+        let prefix = read_prefix(ports, plan, PREFIX_READ_BOUNDS)?;
+        let scope = DependencyReadScopeV1::ParentPrefix {
+            timeline: parent,
+            through_tick: plan.parent_cut_tick,
+        };
+        let limit = MAX_DEPENDENCY_PAGE_ROWS_V1;
+        let node_pages = scope_pages(scope, limit, bounds.max_nodes, |request| {
+            ports.read_dependency_nodes(request)
+        })?;
+        let edge_pages = scope_pages(scope, limit, bounds.max_edges, |request| {
+            ports.read_dependency_edges(request)
+        })?;
+
+        let seqs: Vec<Seq> = prefix.iter().map(|event| event.seq).collect();
+        let event_answers = ports.nodes_for_committed_events(fork, &seqs)?;
+        let event_nodes = found(seqs.iter().copied(), event_answers);
+
+        let nodes = node_pages.iter().flat_map(|(_, page)| page.items());
+        let digests: Vec<Hash> = nodes
+            .clone()
+            .map(|node| node.coordinate().artifact_digest())
+            .collect();
+        let digest_answers = ports.nodes_by_digest(fork, &digests)?;
+        let digest_nodes = found(digests, digest_answers);
+
+        let owners: BTreeSet<FactualOwnerIdV1> = nodes
+            .map(|node| FactualOwnerIdV1::new(node.coordinate().owner_id().to_owned()))
+            .collect();
+        let step_answers = owners
+            .iter()
+            .map(|owner| ports.last_step_node(fork, owner))
+            .collect::<Result<Vec<_>, _>>()?;
+        let step_nodes = found(owners, step_answers);
+
+        Ok(Self {
+            revocation_epoch,
+            fork,
+            parent,
+            cut: SeqRange::bounded(Seq::from_u64(1), Seq::from_u64(plan.parent_cut_seq)),
+            ancestry,
+            prefix,
+            node_pages,
+            edge_pages,
+            event_nodes,
+            digest_nodes,
+            step_nodes,
+        })
+    }
+
+    /// The host revocation epoch the guarded read saw.
+    #[must_use]
+    pub const fn revocation_epoch(&self) -> u64 {
+        self.revocation_epoch
+    }
+
+    /// Factual nodes were captured for the Fork only.
+    fn of_fork(&self, timeline: TimelineId) -> Result<(), CoreError> {
+        (timeline == self.fork)
+            .then_some(())
+            .ok_or_else(not_captured)
+    }
+}
+
+impl CounterfactualEventReadPortV1 for DryRunSnapshotV1 {
+    fn get_timeline(&self, id: TimelineId) -> Result<Option<Timeline>, CoreError> {
+        let meta = self.ancestry.iter().find(|meta| meta.id == id);
+        Ok(meta.cloned().map(Timeline::new))
+    }
+
+    /// The captured read used the bounds of the declaration, so they are not
+    /// applied again.
+    fn read_bounded(
+        &self,
+        timeline: TimelineId,
+        range: SeqRange,
+        _: EventReadBounds,
+    ) -> Result<Vec<Event>, CoreError> {
+        (timeline == self.parent && range == self.cut)
+            .then(|| self.prefix.clone())
+            .ok_or_else(not_captured)
+    }
+}
+
+impl FactualPrefixReadPortV1 for DryRunSnapshotV1 {
+    fn last_committed_factual_tick(&self, _: TimelineId) -> Result<FactualHeadV1, CoreError> {
+        Err(not_captured())
+    }
+
+    fn cut_tick_at(&self, _: TimelineId, _: Seq) -> Result<FactualCutV1, CoreError> {
+        Err(not_captured())
+    }
+
+    fn nodes_for_committed_events(
+        &self,
+        timeline: TimelineId,
+        seqs: &[Seq],
+    ) -> Result<Vec<Option<DependencyNodeRecordV1>>, CoreError> {
+        self.of_fork(timeline)?;
+        Ok(seqs
+            .iter()
+            .map(|seq| self.event_nodes.get(seq).cloned())
+            .collect())
+    }
+
+    fn nodes_by_digest(
+        &self,
+        timeline: TimelineId,
+        digests: &[Hash],
+    ) -> Result<Vec<Option<BoundFactualNodeV1>>, CoreError> {
+        self.of_fork(timeline)?;
+        Ok(digests
+            .iter()
+            .map(|digest| self.digest_nodes.get(digest).cloned())
+            .collect())
+    }
+
+    fn last_step_node(
+        &self,
+        timeline: TimelineId,
+        owner: &FactualOwnerIdV1,
+    ) -> Result<Option<DependencyNodeRecordV1>, CoreError> {
+        self.of_fork(timeline)?;
+        Ok(self.step_nodes.get(owner).cloned())
+    }
+
+    fn factual_set_counts(&self, _: TimelineId) -> Result<RecordedSetCountsV1, CoreError> {
+        Err(not_captured())
+    }
+
+    fn fold_cursor(&self, _: TimelineId) -> Result<Option<FactualFoldCursorV1>, CoreError> {
+        Err(not_captured())
+    }
+
+    fn fold_window(&self, _: TimelineId, _: Seq, _: Seq) -> Result<FactualFoldWindowV1, CoreError> {
+        Err(not_captured())
+    }
+}
+
+impl CounterfactualDependencyReadPortV1 for DryRunSnapshotV1 {
+    fn read_dependency_nodes(
+        &self,
+        request: &DependencyPageRequestV1,
+    ) -> Result<DependencyPageV1<DependencyNodeRecordV1>, CounterfactualStoreErrorV1> {
+        page_of(&self.node_pages, request)
+    }
+
+    fn read_dependency_edges(
+        &self,
+        request: &DependencyPageRequestV1,
+    ) -> Result<DependencyPageV1<DependencyEdgeRecordV1>, CounterfactualStoreErrorV1> {
+        page_of(&self.edge_pages, request)
+    }
+}
+
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests;
