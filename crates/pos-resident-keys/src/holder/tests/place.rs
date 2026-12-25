@@ -1,11 +1,11 @@
 //! Setting up a second place, and what a look makes of one.
 
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{symlink, MetadataExt as _};
 use std::path::Path;
 
 use pos_crypto::resident::copy::MAX_RESIDENT_COPY_BYTES;
 
-use super::copy::{copy, look, place, placed, set_up, with_place};
+use super::copy::{again, copy, look, place, placed, set_up, with_place};
 use super::*;
 use crate::holder::files::Found;
 use crate::ResidentPlaceAnswerV1;
@@ -281,5 +281,60 @@ fn a_full_or_read_only_place_keeps_its_confirmed_copy_and_gets_no_new_one() -> T
     assert!(holder.content.host.begun_copies.is_empty());
     assert!(holder.content.host.confirmed_copy.is_some());
     assert_eq!(fs::read(state.path().join("resident-keys.v1"))?, bytes);
+
+    // Restarts try again, and the key file doesn't grow with them.
+    let confirmed = holder.content.host.confirmed_copy;
+    drop(holder);
+    for _ in 0..5 {
+        let mut holder = again(&state, &place)?;
+        let looked = look(&mut holder, now())?;
+        assert_eq!(looked.answer(), unwritable);
+        assert!(holder.prepare_copy(&looked, now()).is_err());
+        assert!(holder.content.host.begun_copies.is_empty());
+        assert_eq!(holder.content.host.confirmed_copy, confirmed);
+        let length = fs::metadata(state.path().join("resident-keys.v1"))?.len();
+        assert_eq!(length, bytes.len() as u64);
+    }
+    Ok(())
+}
+
+#[test]
+fn state_directory_root_and_place_on_three_file_systems() -> TestResult {
+    let on_root = state()?;
+    // `/run/lock` and `/dev/shm` are two memory file systems of their own.
+    let state = tempfile::tempdir_in("/run/lock")?;
+    fs::set_permissions(state.path(), Permissions::from_mode(0o700))?;
+    let place = place()?;
+    let device = |path: &Path| fs::metadata(path).map(|found| found.dev());
+    let root = device(Path::new("/"))?;
+    let devices = [device(state.path())?, device(place.path())?, root];
+    assert!(
+        devices[0] != devices[1] && devices[0] != root && devices[1] != root,
+        "{devices:?}"
+    );
+    assert_eq!(device(on_root.path())?, root);
+
+    let mut holder = holding(&state, place.path())?;
+    set_up(&mut holder)?;
+    let empty = ResidentPlaceAnswerV1::Empty { writable: true };
+    assert_eq!(look(&mut holder, now())?.answer(), empty);
+
+    // An unmounted place: the mount point is an ordinary directory on any of
+    // the three, without the mark of the disk that isn't there.
+    for (parent, shared) in [
+        (on_root.path(), true),
+        (state.path(), true),
+        (place.path(), false),
+    ] {
+        let mount_point = private_directory_in(parent, "unmounted")?;
+        holder.config.second_place = Some(mount_point.clone());
+        assert_eq!(look(&mut holder, now())?.answer(), AWAY);
+        if shared {
+            assert_eq!(set_up(&mut holder), Err(ResidentKeyErrorV1::PlaceRefused));
+            // Not even a mark makes it usable.
+            put_mark(&mount_point)?;
+            assert_eq!(look(&mut holder, now())?.answer(), AWAY);
+        }
+    }
     Ok(())
 }

@@ -45,4 +45,6 @@ pub enum ResidentKeyErrorV1 {
     NotInPlace,
     #[error("the second place is refused")]
     PlaceRefused,
+    #[error("the second place holds a copy that isn't ours to replace")]
+    CopyNotOurs,
 }

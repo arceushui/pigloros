@@ -2,6 +2,7 @@
 
 use pos_crypto::resident::key_file::ResidentLogEntryV1;
 
+use super::copy::{copy, place, with_place};
 use super::*;
 
 fn numbers(holder: &ResidentKeyHolder) -> Vec<u64> {
@@ -215,5 +216,118 @@ fn an_entry_that_is_not_due_keeps_every_later_one() -> TestResult {
     assert_eq!(numbers(&holder).len(), 2);
     holder.drop_due_entries(days(375), NonZeroU64::new(number))?;
     assert!(numbers(&holder).is_empty());
+    Ok(())
+}
+
+/// The length that a file would have with one more entry.
+fn with_entry(content: &ResidentKeyFileV1, deletion: ResidentDeletionV1) -> usize {
+    let mut longer = content.clone();
+    longer.shared.log.push(ResidentLogEntryV1 {
+        number: content.shared.number + 1,
+        time: now(),
+        deletion,
+    });
+    longer.counted_len()
+}
+
+/// An ended retention of so many keys that its entry leaves a file less than
+/// `margin` and at most `margin + 17` bytes below the limit for a new entry.
+fn leaving(content: &ResidentKeyFileV1, margin: usize) -> ResidentDeletionV1 {
+    const SOME: u32 = 3_000_000;
+    let length = with_entry(content, retention(countless(SOME)));
+    // Each further key id takes 17 bytes.
+    let more = (MAX_BYTES_WITH_NEW_ENTRY - margin - length) / 17;
+    let count = SOME + u32::try_from(more).unwrap_or(0);
+    retention(countless(count))
+}
+
+#[test]
+fn an_entry_is_measured_with_the_marks_of_the_start() -> TestResult {
+    let directory = state()?;
+    let mut holder = created(&directory, false)?;
+    holder.make_keys()?;
+    let mark: Vec<[u8; 16]> = holder.facts().keys.iter().map(|k| k.key_id).collect();
+    // It would fit without the 64 marks, which take 17 bytes each.
+    let large = leaving(&holder.content, 500);
+    let actions = ResidentFileActionsV1 {
+        log: vec![(large.clone(), now())],
+        destroy: Vec::new(),
+        mark,
+    };
+    let left = holder.begin_start(&actions, now())?;
+    assert_eq!(left.entries, [large]);
+    assert!(holder.facts().keys.iter().all(|key| key.handed_out));
+    assert!(holder.facts().log.is_empty());
+
+    // An entry that names no key is told of too.
+    let keyless = erasure(1, Vec::new())?;
+    let actions = ResidentFileActionsV1 {
+        log: vec![
+            (leaving(&holder.content, 10), now()),
+            (keyless.clone(), now()),
+        ],
+        ..ResidentFileActionsV1::default()
+    };
+    let left = holder.begin_start(&actions, now())?;
+    assert_eq!(left.entries, [keyless]);
+    assert!(left.keys.is_empty());
+    assert_eq!(holder.facts().log.len(), 1);
+    Ok(())
+}
+
+/// Ended permissions without a key, as many as leave a file just below the
+/// limit for a new entry.
+fn without_keys(content: &ResidentKeyFileV1) -> Vec<ResidentLogEntryV1> {
+    let entry = |index: u32| ResidentLogEntryV1 {
+        number: content.shared.number + 1,
+        time: now(),
+        deletion: ResidentDeletionV1::PermissionEnded {
+            room: room(),
+            person: person(),
+            key_id: None,
+            grant_timeline: TimelineId::from_ulid(Ulid::from_bytes([0x88; 16])),
+            grant_event: EventId::from_ulid(Ulid::from_bytes(u128::from(index).to_be_bytes())),
+            grant_digest: Hash::from_bytes([0xaa; 32]),
+            cause: ResidentEndCauseV1::Revoked,
+        },
+    };
+    let length = |count: u32| {
+        let mut longer = content.clone();
+        longer.shared.log = (0..count).map(entry).collect();
+        longer.counted_len()
+    };
+    let size = (length(2_000) - length(1_000)) / 1_000;
+    // A little is left for the longer head of a longer list.
+    let room_left = MAX_BYTES_WITH_NEW_ENTRY - length(1_000) - 16;
+    let count = u32::try_from(1_000 + room_left / size).unwrap_or(u32::MAX);
+    (0..count).map(entry).collect()
+}
+
+#[test]
+fn a_file_full_of_entries_notes_a_copy_and_takes_no_longer_one() -> TestResult {
+    let state = state()?;
+    let place = place()?;
+    let mut holder = with_place(&state, &place)?;
+    holder.make_keys()?;
+    let mut full = holder.content.clone();
+    full.shared.log = without_keys(&full);
+    holder.commit(full)?;
+    let counted = holder.content.counted_len();
+    assert!(counted <= MAX_BYTES_WITH_NEW_ENTRY && counted > MAX_BYTES_WITH_NEW_ENTRY - 400);
+
+    // The notes of a confirmed copy take the file past the limit all the same.
+    copy(&mut holder, now())?.ok_or("not confirmed")?;
+    assert_eq!(holder.status().deletions_not_final, 0);
+    assert!(holder.content.counted_len() > MAX_BYTES_WITH_NEW_ENTRY);
+
+    // Past it an entry is refused, unless the file gets no longer by it.
+    assert_eq!(
+        holder.destroy(erasure(1, Vec::new())?, now(), now()),
+        Err(ResidentKeyErrorV1::DeletionDoesNotFit)
+    );
+    let mut keys: Vec<[u8; 16]> = holder.facts().keys.iter().map(|k| k.key_id).collect();
+    keys.sort_unstable();
+    holder.destroy(retention(keys), now(), now())?;
+    assert!(holder.facts().keys.is_empty());
     Ok(())
 }

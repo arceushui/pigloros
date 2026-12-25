@@ -2,7 +2,7 @@
 //! neither the holder nor a lock, so a disk that hangs holds up nothing else.
 
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use pos_core::ResidentHolderV1;
 use pos_crypto::resident::copy::{
@@ -171,6 +171,8 @@ pub struct ResidentCopiedV1 {
     pub(super) outcome: ResidentCopyOutcomeV1,
     pub(super) note: ResidentCopyNoteV1,
     pub(super) keys: Vec<[u8; 16]>,
+    /// Which job this was.
+    pub(super) job: Weak<()>,
 }
 
 impl ResidentCopiedV1 {
@@ -191,11 +193,13 @@ impl ResidentCopyJobV1 {
             Err(Failed::BeforeRename) => ResidentCopyOutcomeV1::NotInPlace,
             Err(Failed::Unknown) => ResidentCopyOutcomeV1::Unknown,
         };
+        let job = Arc::downgrade(&self.token);
         drop(self.token);
         ResidentCopiedV1 {
             outcome,
             note: self.note,
             keys: self.keys,
+            job,
         }
     }
 

@@ -12,6 +12,10 @@ use crate::ResidentPlaceAnswerV1;
 
 const MINUTE_MICROS: u64 = 60_000_000;
 
+fn a_minute_on() -> WallTime {
+    WallTime::from_micros(NOW + MINUTE_MICROS)
+}
+
 const fn latest(receipt: ResidentReceiptStateV1) -> Option<ResidentReceiptTextV1> {
     match receipt {
         ResidentReceiptStateV1::Latest(text) => Some(text),
@@ -50,6 +54,17 @@ pub(super) fn copy(
     let looked = look(holder, time)?;
     let job = holder.prepare_copy(&looked, time)?;
     job.map(|job| holder.confirm(&job.run(), time)).transpose()
+}
+
+/// A look, and a copy job that fails at a step.
+fn try_and_fail(holder: &mut ResidentKeyHolder, step: Step) -> Result<()> {
+    let looked = look(holder, now())?;
+    let mut job = holder
+        .prepare_copy(&looked, now())?
+        .ok_or(ResidentKeyErrorV1::UnknownKey)?;
+    job.hook = fail_at(step, 1);
+    let written = job.run();
+    holder.confirm(&written, now()).map(|_| ())
 }
 
 /// A holder with a backup and a second place that has been set up.
@@ -322,6 +337,10 @@ fn a_second_holder_overwrites_nothing_and_makes_no_ready_key() -> TestResult {
     );
     assert_eq!(second.make_keys()?, 0);
     assert_eq!(
+        second.make_kept_out_key(ROOM),
+        Err(ResidentKeyErrorV1::CopyNotOurs)
+    );
+    assert_eq!(
         second.status().last_answer,
         Some(ResidentPlaceAnswerV1::NotOurs)
     );
@@ -336,6 +355,7 @@ fn a_second_holder_overwrites_nothing_and_makes_no_ready_key() -> TestResult {
     assert_eq!(second.make_keys()?, 0);
     set_up(&mut second)?;
     assert_eq!(second.make_keys()?, 64);
+    second.make_kept_out_key(ROOM)?;
     Ok(())
 }
 
@@ -460,15 +480,6 @@ fn notes_of_copies_grow_only_with_a_crash() -> TestResult {
     let state = state()?;
     let place = place()?;
     let mut holder = with_place(&state, &place)?;
-    let try_and_fail = |holder: &mut ResidentKeyHolder, step| {
-        let looked = look(holder, now())?;
-        let mut job = holder
-            .prepare_copy(&looked, now())?
-            .ok_or(ResidentKeyErrorV1::UnknownKey)?;
-        job.hook = fail_at(step, 1);
-        let written = job.run();
-        holder.confirm(&written, now()).map(|_| ())
-    };
     for _ in 0..3 {
         assert!(try_and_fail(&mut holder, Step::Written).is_err());
     }
@@ -487,6 +498,128 @@ fn notes_of_copies_grow_only_with_a_crash() -> TestResult {
     Ok(())
 }
 
+/// How a job ends without saying that its copy stayed away.
+#[derive(Clone, Copy, Debug)]
+enum Silent {
+    FailsAfterTheRename,
+    NeverReports,
+    ConfirmationNotWritten,
+}
+
+#[test]
+fn a_copy_that_may_be_at_the_place_keeps_its_note() -> TestResult {
+    for first in [
+        Silent::FailsAfterTheRename,
+        Silent::NeverReports,
+        Silent::ConfirmationNotWritten,
+    ] {
+        let state = state()?;
+        let place = place()?;
+        let mut holder = with_place(&state, &place)?;
+        if matches!(first, Silent::FailsAfterTheRename) {
+            assert!(try_and_fail(&mut holder, Step::Renamed).is_err());
+        } else {
+            let looked = look(&mut holder, now())?;
+            let written = holder.prepare_copy(&looked, now())?.ok_or("no job")?.run();
+            if matches!(first, Silent::ConfirmationNotWritten) {
+                holder.hook = fail_at(Step::Written, 1);
+                assert_eq!(
+                    holder.confirm(&written, now()).err(),
+                    Some(ResidentKeyErrorV1::NotWritten)
+                );
+                assert_eq!(holder.status().next_copy_try, Some(a_minute_on()));
+            }
+        }
+        // A later job with the same bytes stays away, and one of a new number.
+        assert!(try_and_fail(&mut holder, Step::Written).is_err());
+        holder.destroy(erasure(1, Vec::new())?, now(), now())?;
+        assert!(try_and_fail(&mut holder, Step::Written).is_err());
+        assert_eq!(
+            look(&mut holder, now())?.answer(),
+            ResidentPlaceAnswerV1::Replaceable { writable: true },
+            "{first:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_note_is_still_dropped_after_a_later_one_could_not_be_written() -> TestResult {
+    let state = state()?;
+    let place = place()?;
+    let mut holder = with_place(&state, &place)?;
+    assert!(try_and_fail(&mut holder, Step::Written).is_err());
+    let stayed_away = holder.content.host.begun_copies.clone();
+    holder.make_keys()?;
+    let looked = look(&mut holder, now())?;
+    holder.hook = fail_at(Step::Written, 1);
+    assert!(holder.prepare_copy(&looked, now()).is_err());
+    assert_eq!(holder.content.host.begun_copies, stayed_away);
+    holder.destroy(erasure(1, Vec::new())?, now(), now())?;
+    assert!(try_and_fail(&mut holder, Step::Written).is_err());
+    assert_eq!(holder.content.host.begun_copies.len(), 1);
+    assert_ne!(holder.content.host.begun_copies, stayed_away);
+    Ok(())
+}
+
+#[test]
+fn a_place_that_changes_after_the_look_gets_no_copy() -> TestResult {
+    // The mark goes, the mode changes, or no file takes the name of the copy.
+    let changes: [fn(&Path) -> std::io::Result<()>; 3] = [
+        |place| fs::remove_file(place.join("resident-keys.v1.place")),
+        |place| fs::set_permissions(place, Permissions::from_mode(0o750)),
+        |place| fs::create_dir(place.join("resident-keys.v1.copy")),
+    ];
+    for change in changes {
+        let state = state()?;
+        let place = place()?;
+        let mut holder = with_place(&state, &place)?;
+        let looked = look(&mut holder, now())?;
+        let job = holder.prepare_copy(&looked, now())?.ok_or("no job")?;
+        change(place.path())?;
+        assert_eq!(job.run().outcome(), ResidentCopyOutcomeV1::NotInPlace);
+        assert!(!copy_path(&place).is_file());
+    }
+    Ok(())
+}
+
+#[test]
+fn two_places_that_take_turns_are_never_refused() -> TestResult {
+    let state = state()?;
+    let one = place()?;
+    let two = place()?;
+    let turn = |holder: &mut ResidentKeyHolder, place: &TempDir| {
+        holder.config.second_place = Some(place.path().to_path_buf());
+    };
+    let changed = |holder: &mut ResidentKeyHolder, id: u8| -> TestResult {
+        holder.destroy(erasure(id, Vec::new())?, now(), now())?;
+        Ok(())
+    };
+    let mut holder = with_place(&state, &one)?;
+    turn(&mut holder, &two);
+    set_up(&mut holder)?;
+    for (id, place) in [(1, &one), (2, &two), (3, &one), (4, &two)] {
+        turn(&mut holder, place);
+        changed(&mut holder, id)?;
+        copy(&mut holder, now())?.ok_or("not confirmed")?;
+    }
+    // A stop between writing a copy and confirming it, then either place.
+    for (id, crashed, next) in [(5, &one, &two), (8, &two, &two), (11, &one, &one)] {
+        turn(&mut holder, crashed);
+        changed(&mut holder, id)?;
+        let looked = look(&mut holder, now())?;
+        drop(holder.prepare_copy(&looked, now())?.ok_or("no job")?.run());
+        drop(holder);
+        holder = again(&state, next)?;
+        copy(&mut holder, now())?.ok_or("not confirmed")?;
+        // The place whose copy was never confirmed comes round again.
+        turn(&mut holder, crashed);
+        changed(&mut holder, id + 1)?;
+        copy(&mut holder, now())?.ok_or("not confirmed")?;
+    }
+    Ok(())
+}
+
 #[test]
 fn a_note_that_cant_be_written_keeps_the_sealed_bytes() -> TestResult {
     let state = state()?;
@@ -500,6 +633,7 @@ fn a_note_that_cant_be_written_keeps_the_sealed_bytes() -> TestResult {
     );
     assert!(holder.content.host.begun_copies.is_empty());
     assert_eq!(holder.status().job_out_since, None);
+    assert_eq!(holder.status().next_copy_try, Some(a_minute_on()));
     assert!(copy(&mut holder, now())?.is_some());
     Ok(())
 }

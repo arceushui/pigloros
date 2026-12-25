@@ -1,5 +1,7 @@
 //! Ready keys, keys kept out of the copy, assigning, lending and the backup.
 
+use pos_crypto::resident::key_file::ResidentLogEntryV1;
+
 use super::*;
 
 fn count(holder: &ResidentKeyHolder, role: ResidentRoleV1) -> usize {
@@ -235,5 +237,25 @@ fn no_new_key_passes_the_size_bounds() -> TestResult {
         holder.make_kept_out_key(ROOM),
         Err(ResidentKeyErrorV1::Full)
     );
+    Ok(())
+}
+
+#[test]
+fn a_mark_and_a_deletion_are_written_past_the_size_for_a_new_key() -> TestResult {
+    let directory = state()?;
+    let mut holder = created(&directory, false)?;
+    holder.make_keys()?;
+    let key_id = holder.take_ready(ROOM)?.ok_or("no key")?;
+    let mut full = holder.content.clone();
+    full.shared.log.push(ResidentLogEntryV1 {
+        number: full.shared.number + 1,
+        time: now(),
+        deletion: retention(countless(1_000_000)),
+    });
+    holder.commit(full)?;
+    assert!(holder.status().file_is_large);
+    holder.mark_handed_out(key_id)?;
+    holder.destroy(erasure(1, Vec::new())?, now(), now())?;
+    assert_eq!(holder.facts().log.len(), 2);
     Ok(())
 }

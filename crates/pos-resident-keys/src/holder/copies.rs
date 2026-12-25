@@ -38,10 +38,28 @@ struct Sealed {
     bytes: Arc<[u8]>,
     /// The keys that the copy holds.
     keys: Vec<[u8; 16]>,
-    /// Its last job failed before the rename.
-    not_renamed: bool,
+    /// The jobs for these bytes that haven't said that they failed before the
+    /// rename; none at all while no job was made.
+    jobs: Option<Vec<Weak<()>>>,
     /// The note of an earlier copy that never got to the second place.
     replaces: Option<ResidentCopyNoteV1>,
+}
+
+impl Sealed {
+    /// The begun note that a copy of another number takes the place of. A copy
+    /// that may have reached the second place keeps its note.
+    fn stale_note(&self) -> Option<ResidentCopyNoteV1> {
+        self.jobs
+            .as_ref()
+            .map_or(self.replaces, |open| open.is_empty().then_some(self.note))
+    }
+
+    /// Takes the report of a job that failed before its rename.
+    fn stayed_away(&mut self, job: &Weak<()>) {
+        if let Some(open) = &mut self.jobs {
+            open.retain(|other| !other.ptr_eq(job));
+        }
+    }
 }
 
 /// What a holder remembers about its copy while it runs.
@@ -69,15 +87,11 @@ impl Copies {
         self.due = 0;
     }
 
-    const fn failed(&mut self, now: WallTime) {
-        let doubled = self.wait.saturating_mul(2);
-        self.wait = if doubled < FIRST_WAIT_MICROS {
-            FIRST_WAIT_MICROS
-        } else if doubled > LONGEST_WAIT_MICROS {
-            LONGEST_WAIT_MICROS
-        } else {
-            doubled
-        };
+    fn failed(&mut self, now: WallTime) {
+        self.wait = self
+            .wait
+            .saturating_mul(2)
+            .clamp(FIRST_WAIT_MICROS, LONGEST_WAIT_MICROS);
         self.due = now.as_micros().saturating_add(self.wait);
     }
 
@@ -248,7 +262,9 @@ impl ResidentKeyHolder {
             return Ok(None);
         }
         let token = self.copies.take_job(now)?;
-        self.note_copy(place, look.seen, token).map(Some)
+        self.note_copy(place, look.seen, token)
+            .map(Some)
+            .inspect_err(|_| self.copies.failed(now))
     }
 
     /// Seals a copy, or takes the sealed one of this number, notes its number
@@ -260,7 +276,7 @@ impl ResidentKeyHolder {
         token: Token,
     ) -> Result<ResidentCopyJobV1> {
         let number = self.content.shared.number;
-        let sealed = match self.copies.sealed.take() {
+        let mut sealed = match self.copies.sealed.take() {
             Some(sealed) if sealed.note.number == number => sealed,
             old => self.seal_copy(old)?,
         };
@@ -271,6 +287,10 @@ impl ResidentKeyHolder {
             begun.push(sealed.note);
         }
         let committed = self.commit(next);
+        if committed.is_ok() {
+            let open = sealed.jobs.get_or_insert_with(Vec::new);
+            open.push(Arc::downgrade(&token));
+        }
         let job = ResidentCopyJobV1 {
             place,
             bytes: Arc::clone(&sealed.bytes),
@@ -280,10 +300,7 @@ impl ResidentKeyHolder {
             token,
             hook: files::no_hook(),
         };
-        self.copies.sealed = Some(Sealed {
-            not_renamed: false,
-            ..sealed
-        });
+        self.copies.sealed = Some(sealed);
         committed.map(|()| job)
     }
 
@@ -303,8 +320,8 @@ impl ResidentKeyHolder {
                     .iter()
                     .map(|entry| entry.key.id())
                     .collect(),
-                not_renamed: false,
-                replaces: old.filter(|old| old.not_renamed).map(|old| old.note),
+                jobs: None,
+                replaces: old.and_then(|old| old.stale_note()),
             })
     }
 
@@ -324,8 +341,10 @@ impl ResidentKeyHolder {
         self.usable()?;
         let note = copied.note;
         if copied.outcome != ResidentCopyOutcomeV1::InPlace {
-            if let Some(sealed) = self.copies.sealed.as_mut() {
-                sealed.not_renamed = copied.outcome == ResidentCopyOutcomeV1::NotInPlace;
+            if copied.outcome == ResidentCopyOutcomeV1::NotInPlace {
+                if let Some(sealed) = self.copies.sealed.as_mut() {
+                    sealed.stayed_away(&copied.job);
+                }
             }
             self.copies.failed(now);
             return Err(ResidentKeyErrorV1::NotInPlace);
@@ -364,10 +383,12 @@ impl ResidentKeyHolder {
                 .into_iter()
                 .map(|number| ResidentFirstHeldV1 { number, time: now }),
         );
-        self.commit(next).map(|()| {
-            self.copies.succeeded(now);
-            self.store_note()
-        })
+        self.commit(next)
+            .map(|()| {
+                self.copies.succeeded(now);
+                self.store_note()
+            })
+            .inspect_err(|_| self.copies.failed(now))
     }
 
     /// A job that checks the second place and writes its mark there.

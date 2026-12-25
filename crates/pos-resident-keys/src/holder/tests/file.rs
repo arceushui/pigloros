@@ -169,7 +169,8 @@ fn a_start_has_two_file_steps_in_their_order() -> TestResult {
         destroy: vec![marked],
         mark: vec![unmarked, unmarked, marked, [9; 16]],
     };
-    assert_eq!(holder.begin_start(&actions, now())?, Vec::<[u8; 16]>::new());
+    let left = holder.begin_start(&actions, now())?;
+    assert_eq!(left, ResidentStartLeftV1::default());
     assert_eq!(holder.make_keys(), Err(ResidentKeyErrorV1::NotStarted));
     holder.finish_start()?;
     let facts = holder.facts();
@@ -205,8 +206,11 @@ fn a_start_keeps_the_keys_of_an_entry_that_does_not_fit() -> TestResult {
         mark: Vec::new(),
     };
     let left = holder.begin_start(&actions, now())?;
-    assert_eq!(left.len(), 3_500_001);
-    assert!(left.contains(&kept) && !left.contains(&gone));
+    assert_eq!(left.entries.len(), 1);
+    assert_eq!(left.keys.len(), 3_500_001);
+    assert!(left.keys.contains(&kept) && !left.keys.contains(&gone));
+    let text = format!("{left:?}");
+    assert_eq!(text, "ResidentStartLeftV1 { entries: 1, keys: 3500001 }");
     let facts = holder.facts();
     assert_eq!(facts.log.len(), 1);
     assert!(facts.keys.iter().any(|key| key.key_id == kept));

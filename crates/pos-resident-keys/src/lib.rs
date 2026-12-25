@@ -22,7 +22,7 @@ use pos_crypto::resident::key_file::{ResidentDeletionV1, ResidentLogEntryV1};
 pub use error::ResidentKeyErrorV1;
 pub use facts::{
     ResidentFileActionsV1, ResidentFileFactsV1, ResidentKeyFactV1, ResidentLogFactV1,
-    ResidentPlaceAnswerV1,
+    ResidentPlaceAnswerV1, ResidentStartLeftV1,
 };
 #[cfg(target_os = "linux")]
 pub use holder::{

@@ -96,6 +96,25 @@ impl fmt::Debug for ResidentFileActionsV1 {
     }
 }
 
+/// What a start couldn't write, because it doesn't fit the key file.
+#[derive(Clone, Default, Eq, PartialEq)]
+pub struct ResidentStartLeftV1 {
+    /// The deletions that aren't logged, with or without keys.
+    pub entries: Vec<ResidentDeletionV1>,
+    /// The keys they name, which stay.
+    pub keys: Vec<[u8; 16]>,
+}
+
+impl fmt::Debug for ResidentStartLeftV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResidentStartLeftV1")
+            .field("entries", &self.entries.len())
+            .field("keys", &self.keys.len())
+            .finish()
+    }
+}
+
 /// What a look at the second place found. With `writable`, a copy can be
 /// written there now.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

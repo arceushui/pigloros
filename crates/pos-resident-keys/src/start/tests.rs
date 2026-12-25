@@ -717,3 +717,67 @@ fn a_start_on_a_new_log_notes_no_permission_of_an_erased_person() -> TestResult 
     assert_eq!(noted, [grant(1), grant(2)]);
     Ok(())
 }
+
+#[test]
+fn a_withdrawal_at_the_time_of_an_erasure_is_noted() -> TestResult {
+    let facts = ResidentFileFactsV1 {
+        log: vec![
+            logged(11, revoked(3, 0x66), true),
+            logged(11, erased(1, 0x66, Vec::new())?, true),
+            logged(17, revoked(8, 0x33), true),
+        ],
+        ..file()
+    };
+    // One erasure is as old as its withdrawal by the log, one by the store.
+    let mut store = store();
+    store.erasures = vec![frozen(8, 0x33, Some(17))?];
+    store.log_grants = vec![ResidentGrantStandingV1::NotHeld; 2];
+    let plan = plan(facts, &store)?;
+    let withdrawn: Vec<_> = plan
+        .store
+        .withdrawn
+        .iter()
+        .map(|note| (note.grant, note.time))
+        .collect();
+    assert_eq!(withdrawn, [(grant(3), at(11)), (grant(8), at(17))]);
+    Ok(())
+}
+
+#[test]
+fn an_ended_grant_gets_its_entry_while_unlogged_or_its_key_is_pending() -> TestResult {
+    let facts = ResidentFileFactsV1 {
+        keys: vec![in_file(2, true), in_file(3, true)],
+        ..file()
+    };
+    let mut store = store();
+    store.keys = vec![
+        row(2, memory(0x66, 1), ResidentKeyStateV1::Active),
+        pending(3, memory(0x44, 2)),
+    ];
+    store.ended_grants = [(1, 90, false), (2, 91, true)]
+        .map(|(n, time, logged)| ResidentEndedGrantV1 {
+            grant: grant(n),
+            time: at(time),
+            logged,
+        })
+        .to_vec();
+    let plan = plan(facts, &store)?;
+    let cause = ResidentEndCauseV1::Revoked;
+    assert_eq!(
+        plan.file.log,
+        [
+            (ended(1, 0x66, Some(key(2)), cause), at(90)),
+            (ended(2, 0x44, Some(key(3)), cause), at(91)),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn an_erasure_of_someone_without_a_key_is_logged_at_the_start() -> TestResult {
+    let mut store = store();
+    store.erasures = vec![frozen(1, 0x66, Some(100))?];
+    let plan = plan(file(), &store)?;
+    assert_eq!(plan.file.log, [(erased(1, 0x66, Vec::new())?, at(100))]);
+    Ok(())
+}

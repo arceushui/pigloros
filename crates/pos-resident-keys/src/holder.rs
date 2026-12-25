@@ -32,7 +32,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     grant_of, named_keys, record, ResidentFileActionsV1, ResidentFileFactsV1, ResidentKeyErrorV1,
-    ResidentKeyFactV1, ResidentLogFactV1,
+    ResidentKeyFactV1, ResidentLogFactV1, ResidentStartLeftV1,
 };
 use copies::Copies;
 pub use copies::{ResidentReceiptStateV1, ResidentStatusV1};
@@ -313,8 +313,9 @@ impl ResidentKeyHolder {
     /// The first file step of a start: the log entries that are missing, the
     /// keys to destroy and the marks, in one change.
     ///
-    /// Returns the keys that stay, because the entry that names them doesn't
-    /// fit. Their rows stay `destruction-pending`.
+    /// Returns what didn't fit, for the operator to be told: the entries that
+    /// aren't logged and the keys that stay because of them. The rows of those
+    /// keys stay `destruction-pending`.
     ///
     /// # Errors
     /// Returns [`ResidentKeyErrorV1::Closed`] and the errors of a write.
@@ -322,37 +323,43 @@ impl ResidentKeyHolder {
         &mut self,
         actions: &ResidentFileActionsV1,
         now: WallTime,
-    ) -> Result<Vec<[u8; 16]>> {
+    ) -> Result<ResidentStartLeftV1> {
         self.not_closed()?;
         let number = self.content.shared.number + 1;
         let mut next = self.content.clone();
-        let mut left = BTreeSet::new();
+        // The marks come first, so that an entry is measured with them.
+        for id in &actions.mark {
+            if find(&next, *id).is_some() && !next.host.handed_out.contains(id) {
+                next.host.handed_out.push(*id);
+            }
+        }
+        let mut entries = Vec::new();
+        let mut kept = BTreeSet::new();
         for (deletion, time) in &actions.log {
             let mut trial = next.clone();
             record(&mut trial.shared.log, deletion.clone(), *time, number);
             forget(&mut trial, named_keys(deletion));
-            if fits(&next, &trial) {
+            if fits(&self.content, &trial) {
                 next = trial;
             } else {
-                left.extend(named_keys(deletion));
+                entries.push(deletion.clone());
+                kept.extend(named_keys(deletion));
             }
         }
         let destroyed: Vec<[u8; 16]> = actions
             .destroy
             .iter()
             .copied()
-            .filter(|id| !left.contains(id))
+            .filter(|id| !kept.contains(id))
             .collect();
         forget(&mut next, &destroyed);
-        for id in &actions.mark {
-            if find(&next, *id).is_some() && !next.host.handed_out.contains(id) {
-                next.host.handed_out.push(*id);
-            }
-        }
         self.hold_without_backup(&mut next, now);
         self.commit(next).map(|()| {
             self.phase = Phase::Starting;
-            left.into_iter().collect()
+            ResidentStartLeftV1 {
+                entries,
+                keys: kept.into_iter().collect(),
+            }
         })
     }
 
@@ -460,9 +467,13 @@ impl ResidentKeyHolder {
     /// It is never in the copy and doesn't wait for one.
     ///
     /// # Errors
-    /// Returns the errors of [`Self::make_keys`].
+    /// Returns [`ResidentKeyErrorV1::CopyNotOurs`] after a look that found a
+    /// copy that isn't ours, and the errors of [`Self::make_keys`].
     pub fn make_kept_out_key(&mut self, role: ResidentRoleV1) -> Result<[u8; 16]> {
         self.usable()?;
+        if self.copies.foreign() {
+            return Err(ResidentKeyErrorV1::CopyNotOurs);
+        }
         let handed_out = &self.content.host.handed_out;
         let spare = self
             .content

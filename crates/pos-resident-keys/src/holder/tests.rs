@@ -2,11 +2,11 @@
 //! crashes.
 
 mod copy;
-mod crash;
 mod file;
 mod keys;
 mod log;
 mod place;
+mod text;
 
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt as _;
