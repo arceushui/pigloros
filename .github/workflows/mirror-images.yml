@@ -1,6 +1,6 @@
 # Copies the images of .github/pinned-images.txt to this project's GHCR, so
 # that CI pulls them from a source it does not share with anonymous users.
-# It can publish, so it never runs on pull_request.
+# It can publish, so it never runs on pull_request and only publishes main.
 name: mirror images
 
 on:
@@ -14,13 +14,16 @@ on:
 
 permissions: {}
 
+# A newer waiting run replaces an older one of its group. Per ref, so only a
+# run of main replaces a run of main, and it reads the newer list.
 concurrency:
-  group: mirror-images
+  group: mirror-images-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   mirror:
     name: mirror
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:

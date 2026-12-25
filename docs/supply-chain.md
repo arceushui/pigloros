@@ -212,25 +212,27 @@ The `piglor-gateway` image ships the same bundle (#798) at
 with their digests unchanged, to `ghcr.io/arceushui/pigloros/base/<name>`. The
 copies are public, and public visibility cannot be undone: list only images the
 project may redistribute, unchanged. The `mirror images` workflow publishes
-them on a push to `main` that changes the list, or by hand. It never runs on
+`main` only: on a push that changes the list, or by hand. It never runs on
 `pull_request`.
 
 GitHub publishes no rate limit for GHCR.
 
-To add or move a pin:
+To add or move a pin, the list comes first and its use second:
 
-1. Resolve the digest (step 2 of the update procedure above) and change the
-   list on a branch.
-2. A maintainer runs the workflow on that branch, **before** the pull request
-   that uses the new digest runs CI: `gh workflow run mirror-images.yml --ref
-   <branch>`. The run uses that branch's list and script, so review both first.
-3. Use the new digest in the same pull request.
+1. Resolve the digest (step 2 of the update procedure above).
+2. Change the list, and the approved rows in
+   `scripts/test_mirror_pinned_images.py`, in a pull request of their own.
+   Merging it publishes the image.
+3. After the `mirror images` run succeeds, use the new digest in a second pull
+   request.
 
 The copy is tagged `<tag>-<first 12 hex of the digest>`, so an old pin keeps its
-tag. A new package may start private; set it public once in its package
-settings. The copy stops at the first failure without retrying; run it again to
-continue.
+tag, and a tag holding another digest is never overwritten. The run succeeds
+only when every listed copy, with every manifest of its index, is in place and
+readable without a login. A new package may start private; the failed run names
+its settings page, where an owner makes it public once; then run the workflow
+again. The copy stops at the first failure without retrying.
 
 BuildKit's own image has no automatic update. Pick a release from
-<https://github.com/moby/buildkit/releases>, move the `buildkit` line, publish
-as above, then move the `driver-opts` pins in `ci.yml` and `deploy.yml`.
+<https://github.com/moby/buildkit/releases> and move the `buildkit` line as
+above.

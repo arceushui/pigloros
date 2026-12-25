@@ -18,36 +18,138 @@ import mirror_pinned_images as mirror
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts/mirror_pinned_images.py"
 WORKFLOW = ROOT / ".github/workflows/mirror-images.yml"
-MANIFEST = b'{"schemaVersion": 2}'
-DIGEST = "sha256:" + hashlib.sha256(MANIFEST).hexdigest()
+CHILD = b'{"schemaVersion": 2, "layers": []}'
 OTHER = b'{"schemaVersion": 2, "other": true}'
-ROW = f"ubuntu mirror.gcr.io/library/ubuntu 24.04 {DIGEST}\n"
-SOURCE = f"mirror.gcr.io/library/ubuntu@{DIGEST}"
-COPY = f"ghcr.io/arceushui/pigloros/base/ubuntu:24.04-{DIGEST[7:19]}"
+
+
+def digest_of(manifest: bytes) -> str:
+    return "sha256:" + hashlib.sha256(manifest).hexdigest()
+
+
+CHILD_DIGEST = digest_of(CHILD)
+MANIFEST = f'{{"manifests": [{{"digest": "{CHILD_DIGEST}"}}]}}'.encode()
+DIGEST = digest_of(MANIFEST)
+APPROVED = tuple(
+    mirror.Image(name, source_repository, tag, "sha256:" + digest)
+    for name, source_repository, tag, digest in (
+        ("ubuntu", "mirror.gcr.io/library/ubuntu", "24.04",
+         "224a1869083a311ef3f13648a154ba79832fbef6364d31493642ca03082da254"),
+        ("rust", "mirror.gcr.io/library/rust", "1.97.1-slim-bookworm",
+         "99e09cb2284e2ddbb73a995deee3e91783fd04d177602ccf6eab326d778ee777"),
+        ("debian", "mirror.gcr.io/library/debian", "12-slim",
+         "7b140f374b289a7c2befc338f42ebe6441b7ea838a042bbd5acbfca6ec875818"),
+        ("buildkit", "mirror.gcr.io/moby/buildkit", "v0.35.2",
+         "806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c"),
+    )
+)
+REVIEWED_WORKFLOW = {
+    "name": "mirror images",
+    "on": {
+        "push": {
+            "branches": ["main"],
+            "paths": [
+                ".github/pinned-images.txt",
+                ".github/workflows/mirror-images.yml",
+                "scripts/mirror_pinned_images.py",
+            ],
+        },
+        "workflow_dispatch": "",
+    },
+    "permissions": {},
+    "concurrency": {
+        "group": "mirror-images-${{ github.ref }}",
+        "cancel-in-progress": "false",
+    },
+    "jobs": {
+        "mirror": {
+            "name": "mirror",
+            "if": "github.ref == 'refs/heads/main'",
+            "runs-on": "ubuntu-24.04",
+            "timeout-minutes": "30",
+            "permissions": {"contents": "read", "packages": "write"},
+            "steps": [
+                {
+                    "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+                    "with": {"persist-credentials": "false"},
+                },
+                {
+                    "name": "Log in to GitHub Container Registry",
+                    "uses": "docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550",
+                    "with": {
+                        "registry": "ghcr.io",
+                        "username": "${{ github.actor }}",
+                        "password": "${{ secrets.GITHUB_TOKEN }}",
+                    },
+                },
+                {
+                    "name": "Copy the listed images",
+                    "run": "python3 scripts/mirror_pinned_images.py",
+                },
+            ],
+        }
+    },
+}
+
 
 # A registry: each reference is a file holding its manifest, and `create`
-# copies the file named by the source to the one named by the tag.
+# copies the file named by the source, and its children, to the tag's
+# repository. A file named `private` hides the copies from a login-less read.
 FAKE_DOCKER = """#!{python}
-import pathlib, sys
+import hashlib, json, os, pathlib, sys
 registry = pathlib.Path({registry!r})
 def stored(reference):
     return registry / reference.replace("/", "_")
+def repository(reference):
+    return reference.split("@")[0] if "@" in reference else reference.rsplit(":", 1)[0]
 arguments = sys.argv[1:]
+anonymous = "DOCKER_CONFIG" in os.environ and not os.listdir(os.environ["DOCKER_CONFIG"])
 with (registry / "calls").open("a") as calls:
-    calls.write(" ".join(arguments[2:]) + "\\n")
+    calls.write(("anonymous " if anonymous else "") + " ".join(arguments[2:]) + "\\n")
 if arguments[2] == "inspect":
-    manifest = stored(arguments[4])
+    reference = arguments[4]
+    if (registry / "broken").exists():
+        sys.exit("ERROR: unexpected status: 403 Forbidden")
+    if anonymous and (registry / "private").exists():
+        sys.exit("ERROR: 401 Unauthorized")
+    manifest = stored(reference)
+    if "@" in reference and not manifest.exists():
+        # A pushed manifest is also found by its digest.
+        digest = reference.split("@")[1]
+        for other in registry.glob(repository(reference).replace("/", "_") + ":*"):
+            if "sha256:" + hashlib.sha256(other.read_bytes()).hexdigest() == digest:
+                manifest = other
     if not manifest.exists():
-        sys.exit("ERROR: not found")
+        sys.exit("ERROR: " + reference + ": not found")
     sys.stdout.buffer.write(manifest.read_bytes())
 else:
+    tag, source = arguments[4], arguments[5]
     if (registry / "refuse").exists():
         sys.exit("toomanyrequests: Rate exceeded")
-    content = stored(arguments[5]).read_bytes()
+    content = stored(source).read_bytes()
+    for child in json.loads(content).get("manifests", []):
+        held = stored(repository(source) + "@" + child["digest"])
+        if held.exists() and not (registry / "drop-children").exists():
+            stored(repository(tag) + "@" + child["digest"]).write_bytes(held.read_bytes())
     if (registry / "rewrite").exists():
         content += b" "
-    stored(arguments[4]).write_bytes(content)
+    stored(tag).write_bytes(content)
 """
+
+
+def row(name: str, manifest: bytes = MANIFEST) -> str:
+    return f"{name} mirror.gcr.io/library/{name} 1 {digest_of(manifest)}\n"
+
+
+def source(name: str, digest: str = DIGEST) -> str:
+    return f"mirror.gcr.io/library/{name}@{digest}"
+
+
+def copy(name: str, digest: str = DIGEST) -> str:
+    return f"ghcr.io/arceushui/pigloros/base/{name}:1-{digest[7:19]}"
+
+
+def held(name: str, digest: str) -> str:
+    return f"ghcr.io/arceushui/pigloros/base/{name}@{digest}"
 
 
 class Mirror(unittest.TestCase):
@@ -65,7 +167,13 @@ class Mirror(unittest.TestCase):
     def put(self, reference: str, content: bytes) -> None:
         (self.registry / reference.replace("/", "_")).write_bytes(content)
 
-    def run_mirror(self, rows: str = ROW) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    def put_image(self, name: str) -> None:
+        self.put(source(name), MANIFEST)
+        self.put(source(name, CHILD_DIGEST), CHILD)
+
+    def run_mirror(
+        self, rows: str = row("ubuntu")
+    ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
         images = self.registry / "images.txt"
         images.write_text(rows, encoding="utf-8")
         (self.registry / "calls").write_text("", encoding="utf-8")
@@ -78,59 +186,99 @@ class Mirror(unittest.TestCase):
         )
         return result, (self.registry / "calls").read_text(encoding="utf-8").splitlines()
 
-    def test_a_missing_copy_is_verified_copied_and_verified_again(self) -> None:
-        self.put(SOURCE, MANIFEST)
-        result, calls = self.run_mirror()
+    def assert_fails(self, message: str, rows: str = row("ubuntu")) -> list[str]:
+        result, calls = self.run_mirror(rows)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn(message, result.stderr)
+        return calls
+
+    def test_every_listed_image_is_copied_verified_and_read_without_a_login(self) -> None:
+        names = ("ubuntu", "rust", "debian")
+        for name in names:
+            self.put_image(name)
+        result, calls = self.run_mirror("".join(map(row, names)))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(
-            calls,
-            [
-                f"inspect --raw {COPY}",
-                f"inspect --raw {SOURCE}",
-                f"create --tag {COPY} {SOURCE}",
-                f"inspect --raw {COPY}",
-            ],
-        )
+        expected = []
+        for name in names:
+            expected += [
+                f"inspect --raw {copy(name)}",
+                f"inspect --raw {source(name)}",
+                f"create --tag {copy(name)} {source(name)}",
+                f"inspect --raw {copy(name)}",
+                f"inspect --raw {held(name, CHILD_DIGEST)}",
+            ]
+        expected += [f"anonymous inspect --raw {held(name, DIGEST)}" for name in names]
+        self.assertEqual(calls, expected)
 
     def test_an_existing_copy_is_left_alone(self) -> None:
-        self.put(COPY, MANIFEST)
+        self.put(copy("ubuntu"), MANIFEST)
+        self.put(held("ubuntu", CHILD_DIGEST), CHILD)
         result, calls = self.run_mirror()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls, [f"inspect --raw {COPY}"])
-
-    def test_a_source_with_another_digest_is_never_pushed(self) -> None:
-        self.put(SOURCE, OTHER)
-        result, calls = self.run_mirror()
-        self.assertEqual(result.returncode, 1)
-        self.assertIn(f"{SOURCE} is not {DIGEST}", result.stderr)
         self.assertFalse(any(call.startswith("create") for call in calls))
 
-    def test_a_missing_source_fails(self) -> None:
-        result, calls = self.run_mirror()
+    def test_a_tag_on_another_digest_is_never_overwritten(self) -> None:
+        self.put_image("ubuntu")
+        self.put(copy("ubuntu"), OTHER)
+        calls = self.assert_fails(f"is {digest_of(OTHER)}, not the listed {DIGEST}")
+        self.assertEqual(calls, [f"inspect --raw {copy('ubuntu')}"])
+
+    def test_an_unreadable_registry_creates_nothing(self) -> None:
+        self.put_image("ubuntu")
+        (self.registry / "broken").touch()
+        calls = self.assert_fails("cannot tell whether")
+        self.assertEqual(calls, [f"inspect --raw {copy('ubuntu')}"])
+
+    def test_an_existing_copy_without_a_child_fails(self) -> None:
+        self.put(copy("ubuntu"), MANIFEST)
+        self.assert_fails(f"cannot read {held('ubuntu', CHILD_DIGEST)}")
+
+    def test_a_new_copy_without_a_child_fails(self) -> None:
+        self.put_image("ubuntu")
+        (self.registry / "drop-children").touch()
+        self.assert_fails(f"cannot read {held('ubuntu', CHILD_DIGEST)}")
+
+    def test_a_private_copy_fails_and_names_its_settings(self) -> None:
+        self.put_image("ubuntu")
+        self.put_image("rust")
+        (self.registry / "private").touch()
+        result, _ = self.run_mirror(row("ubuntu") + row("rust"))
         self.assertEqual(result.returncode, 1)
-        self.assertIn("not found", result.stderr)
-        self.assertEqual(len(calls), 2)
+        for name in ("ubuntu", "rust"):
+            self.assertIn(f"pigloros%2Fbase%2F{name}/settings", result.stderr)
+
+    def test_a_source_with_another_digest_is_never_pushed(self) -> None:
+        self.put(source("ubuntu"), OTHER)
+        calls = self.assert_fails(f"not the listed {DIGEST}")
+        self.assertFalse(any(call.startswith("create") for call in calls))
+
+    def test_a_failure_stops_the_run(self) -> None:
+        self.put_image("ubuntu")
+        self.put_image("debian")
+        calls = self.assert_fails(
+            "not found", row("ubuntu") + row("rust") + row("debian")
+        )
+        self.assertFalse(any("debian" in call for call in calls))
 
     def test_a_refused_copy_fails_once_with_the_reason(self) -> None:
-        self.put(SOURCE, MANIFEST)
+        self.put_image("ubuntu")
         (self.registry / "refuse").touch()
-        result, calls = self.run_mirror()
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("toomanyrequests: Rate exceeded", result.stderr)
+        calls = self.assert_fails("toomanyrequests: Rate exceeded")
         self.assertEqual(sum(call.startswith("create") for call in calls), 1)
 
     def test_a_copy_with_another_digest_fails(self) -> None:
-        self.put(SOURCE, MANIFEST)
+        self.put_image("ubuntu")
         (self.registry / "rewrite").touch()
-        result, _ = self.run_mirror()
-        self.assertEqual(result.returncode, 1)
-        self.assertIn(f"{COPY} is not {DIGEST}", result.stderr)
+        self.assert_fails(f"not the listed {DIGEST}")
 
 
 class Policy(unittest.TestCase):
-    def test_the_committed_list_is_usable(self) -> None:
-        self.assertTrue(mirror.read_list(mirror.LIST))
+    def test_exactly_the_approved_images_are_listed(self) -> None:
+        # Everything listed becomes public for good: a new row is a reviewed
+        # edit here too.
+        self.assertEqual(mirror.read_list(mirror.LIST), list(APPROVED))
         self.assertEqual(mirror.DESTINATION, "ghcr.io/arceushui/pigloros/base")
+        self.assertEqual(mirror.SOURCES, ("mirror.gcr.io/", "public.ecr.aws/"))
 
     def test_unusable_lists_are_refused(self) -> None:
         for name, rows in {
@@ -138,10 +286,11 @@ class Policy(unittest.TestCase):
             "no digest": "ubuntu mirror.gcr.io/library/ubuntu 24.04\n",
             "short digest": "ubuntu mirror.gcr.io/library/ubuntu 24.04 sha256:abc\n",
             "Docker Hub": f"ubuntu docker.io/library/ubuntu 24.04 {DIGEST}\n",
+            "Docker Hub registry": f"ubuntu registry-1.docker.io/library/ubuntu 24.04 {DIGEST}\n",
             "bare Docker Hub name": f"ubuntu library/ubuntu 24.04 {DIGEST}\n",
-            "source with a digest": f"ubuntu {SOURCE} 24.04 {DIGEST}\n",
+            "source with a digest": f"ubuntu {source('ubuntu')} 24.04 {DIGEST}\n",
             "name outside the prefix": f"../piglor mirror.gcr.io/library/ubuntu 24.04 {DIGEST}\n",
-            "name twice": ROW + ROW,
+            "name twice": row("ubuntu") + row("ubuntu"),
         }.items():
             with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
                 images = Path(directory) / "images.txt"
@@ -149,40 +298,19 @@ class Policy(unittest.TestCase):
                 with self.assertRaises(mirror.MirrorError):
                     mirror.read_list(images)
 
-    def test_the_workflow_publishes_only_from_main_or_by_hand(self) -> None:
+    def test_the_workflow_is_exactly_the_reviewed_one(self) -> None:
         workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
-        self.assertEqual(
-            workflow["on"],
-            {
-                "push": {
-                    "branches": ["main"],
-                    "paths": [
-                        ".github/pinned-images.txt",
-                        ".github/workflows/mirror-images.yml",
-                        "scripts/mirror_pinned_images.py",
-                    ],
-                },
-                "workflow_dispatch": "",
-            },
-        )
-        self.assertEqual(workflow["permissions"], {})
-        self.assertEqual(list(workflow["jobs"]), ["mirror"])
-        job = workflow["jobs"]["mirror"]
-        self.assertEqual(job["permissions"], {"contents": "read", "packages": "write"})
-        self.assertEqual(
-            [step.get("uses", step.get("run")) for step in job["steps"]],
-            [
-                "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-                "docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550",
-                "python3 scripts/mirror_pinned_images.py",
-            ],
-        )
+        self.assertEqual(workflow, REVIEWED_WORKFLOW)
 
-    def test_no_pull_request_workflow_runs_the_mirror(self) -> None:
-        for path in (ROOT / ".github/workflows").glob("*.yml"):
-            text = path.read_text(encoding="utf-8")
-            if path != WORKFLOW:
-                self.assertNotIn("python3 scripts/mirror_pinned_images.py", text, path.name)
+    def test_no_other_workflow_or_action_names_the_mirror(self) -> None:
+        for path in (ROOT / ".github").rglob("*.y*ml"):
+            if path == WORKFLOW:
+                continue
+            text = path.read_text(encoding="utf-8").replace(
+                "scripts/test_mirror_pinned_images.py", ""
+            )
+            for name in ("mirror_pinned_images", "mirror-images", "mirror images"):
+                self.assertNotIn(name, text, str(path))
 
 
 if __name__ == "__main__":
