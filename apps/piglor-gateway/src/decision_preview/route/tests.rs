@@ -358,6 +358,7 @@ async fn exchange(app: &Router, request: Builder, body: Body) -> TestResult<Answ
 /// A JSON request that names no actor.
 fn builder(method: &str, uri: &str) -> Builder {
     Request::builder()
+        .header("host", "localhost")
         .method(method)
         .uri(uri)
         .header("content-type", "application/json")
@@ -509,6 +510,7 @@ async fn the_release_composition_refuses_every_fresh_request() -> TestResult {
         ),
         (
             Request::builder()
+                .header("host", "localhost")
                 .method("POST")
                 .uri(PREVIEWS)
                 .header("content-type", "text/plain")
