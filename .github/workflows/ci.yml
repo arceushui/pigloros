@@ -610,7 +610,11 @@ jobs:
       # The isolated runners' output is shown only when a test fails.
       - name: List the images the isolated tests pulled
         if: ${{ !cancelled() }}
-        run: docker image ls --digests
+        run: |
+          docker image ls --digests
+          # The daemon logs why a registry refused a pull that another served.
+          sudo journalctl -u docker --no-pager \
+            | grep -iE 'public\.ecr\.aws|mirror\.gcr\.io|registry-1\.docker\.io|toomanyrequests' || true
       - name: Upload shard summary log
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
