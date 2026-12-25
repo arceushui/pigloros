@@ -256,12 +256,9 @@ fn run_with_args_and_shutdown_with_environment_and_credentials(
             | "provision-local-principal"
             | "provision-world-bodies"),
         ) => provision_command(command, args, credential_directory),
-        Some("provision-local-erasure") => {
-            provision_local_erasure_command(&args[2..], credential_directory)
-        }
-        Some(command @ ("advance-trust-policy" | "reset-trust-clock")) => {
-            trust_policy_command(command, &args[2..], credential_directory)
-        }
+        Some(
+            command @ ("provision-local-erasure" | "advance-trust-policy" | "reset-trust-clock"),
+        ) => trust_state_command(command, &args[2..], credential_directory),
         Some("version") => {
             output_stdout!("piglor-gateway {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -313,6 +310,19 @@ fn usage(command: Option<&str>) -> Result<(), RunError> {
     output_stderr!("  advance-trust-policy is available only to its installed systemd unit");
     output_stderr!("  reset-trust-clock is available only to its installed systemd unit");
     Ok(())
+}
+
+/// Run a one-shot command against the deployment trust state store.
+fn trust_state_command(
+    command: &str,
+    args: &[String],
+    credential_directory: Option<OsString>,
+) -> Result<(), RunError> {
+    if command == "provision-local-erasure" {
+        provision_local_erasure_command(args, credential_directory)
+    } else {
+        trust_policy_command(command, args, credential_directory)
+    }
 }
 
 /// `advance-trust-policy <absolute-tps1-path>` and `reset-trust-clock`:
