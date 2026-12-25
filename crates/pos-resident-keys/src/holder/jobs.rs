@@ -39,6 +39,7 @@ pub struct ResidentLookJobV1 {
 }
 
 /// What a look job found.
+#[must_use = "give every look to the holder, with `take_look` or `prepare_copy`"]
 pub struct ResidentLookV1 {
     pub(super) answer: ResidentPlaceAnswerV1,
     /// The digest of the copy that is there and may be replaced.
@@ -61,7 +62,6 @@ impl ResidentLookV1 {
 impl ResidentLookJobV1 {
     /// Looks at the second place. It reads the copy first, and a copy that
     /// the holder may not replace decides the answer.
-    #[must_use]
     pub fn run(self) -> ResidentLookV1 {
         let (answer, seen, writable) = self.look();
         drop(self.token);

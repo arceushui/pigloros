@@ -463,16 +463,13 @@ fn missing_entries_are_written_and_their_keys_finished_on_both_sides() -> TestRe
 }
 
 #[test]
-fn rows_of_keys_that_the_file_kept_are_left() -> TestResult {
+fn the_debug_forms_of_a_start_name_no_key_or_person() -> TestResult {
     let (facts, store) = unfinished()?;
     let state = format!("{:?}", ResidentFileStateV1::Read(facts.clone()));
-    let mut plan = plan(facts, &store)?;
+    let plan = plan(facts, &store)?;
     let text = format!("{state} {plan:?} {:?}", plan.with_registry);
     assert!(!text.contains(&format!("{:?}", key(2))), "{text}");
     assert!(!text.contains("EntityId"), "{text}");
-    plan.keep_rows(&[key(3), key(7)]);
-    assert_eq!(plan.store.destroyed, [key(2), key(4)]);
-    assert!(plan.with_registry.is_empty());
     Ok(())
 }
 
@@ -784,7 +781,7 @@ fn an_ended_grant_gets_its_entry_while_unlogged_or_its_key_is_left() -> TestResu
         for_grant(pending(3, memory(0x44, 2)), 2),
         // A stop left this one active; the other is destroyed already.
         row(4, memory(0x33, 3), ResidentKeyStateV1::Active),
-        row(5, memory(0x22, 4), ResidentKeyStateV1::Destroyed),
+        for_grant(row(5, memory(0x22, 4), ResidentKeyStateV1::Destroyed), 4),
     ];
     store.ended_grants = vec![
         ending(1, 0x66, 90, false),
@@ -800,6 +797,69 @@ fn an_ended_grant_gets_its_entry_while_unlogged_or_its_key_is_left() -> TestResu
             (ended(1, 0x66, Some(key(2)), cause), at(90)),
             (ended(2, 0x44, Some(key(3)), cause), at(91)),
             (ended(3, 0x33, Some(key(4)), cause), at(92)),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_lost_key_of_a_grant_leaves_the_entry_to_the_key_that_followed_it() -> TestResult {
+    let lost = ResidentKeyRowV1 {
+        lost: true,
+        ..row(2, memory(0x66, 1), ResidentKeyStateV1::Destroyed)
+    };
+    let pending = for_grant(pending(3, memory(0x66, 1)), 1);
+    let active = row(3, memory(0x66, 1), ResidentKeyStateV1::Active);
+    for later in [pending, active] {
+        let mut store = store();
+        store.keys = vec![lost, later];
+        store.ended_grants = vec![ending(1, 0x66, 90, false)];
+        let facts = ResidentFileFactsV1 {
+            keys: vec![in_file(3, true)],
+            ..file()
+        };
+        let plan = plan(facts, &store)?;
+        let entry = ended(1, 0x66, Some(key(3)), ResidentEndCauseV1::Revoked);
+        assert_eq!(plan.file.log, [(entry.clone(), at(90))]);
+        assert_eq!(plan.file.destroy, [key(3)]);
+        assert_eq!(plan.store.destroyed, [key(3)]);
+        let new = log_for_new_file(GATEWAY, &[], &store);
+        let entries: Vec<_> = new.into_iter().map(|entry| entry.deletion).collect();
+        assert_eq!(entries, [entry]);
+    }
+    // A key destroyed for this ending is named while the grant isn't logged.
+    let mut store = store();
+    store.keys = vec![for_grant(
+        row(2, memory(0x66, 1), ResidentKeyStateV1::Destroyed),
+        1,
+    )];
+    store.ended_grants = vec![ending(1, 0x66, 90, false)];
+    let entry = ended(1, 0x66, Some(key(2)), ResidentEndCauseV1::Revoked);
+    assert_eq!(plan(file(), &store)?.file.log, [(entry, at(90))]);
+    Ok(())
+}
+
+#[test]
+fn an_ended_retention_names_only_the_keys_that_wait_for_it() -> TestResult {
+    let speech_of = ResidentKeyAssignmentV1::PersonSpeech {
+        room: entity(0x55),
+        person: entity(0x66),
+    };
+    let mut store = reasons()?;
+    store.keys = vec![
+        for_retention(pending(1, speech(0x55)), 0x55),
+        for_erasure(pending(2, speech_of), 3, 0x66)?,
+        for_grant(pending(3, memory(0x66, 1)), 1),
+    ];
+    assert_eq!(
+        plan(file(), &store)?.file.log,
+        [
+            (erased(3, 0x66, vec![key(2)])?, at(30)),
+            (
+                ended(1, 0x66, Some(key(3)), ResidentEndCauseV1::Revoked),
+                at(20)
+            ),
+            (retained(0x55, vec![key(1)]), at(1)),
         ]
     );
     Ok(())

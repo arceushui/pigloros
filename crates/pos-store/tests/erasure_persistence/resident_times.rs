@@ -638,6 +638,72 @@ fn an_erasure_without_a_time_refuses_no_key_and_covers_none() -> TestResult {
     Ok(())
 }
 
+fn check_an_unrelated_damaged_request_blocks_no_key<S: Store>(
+    store: S,
+    clock: &SetClock,
+) -> TestResult {
+    use ResidentKeyStoreErrorV1::Damaged;
+    let store = Rc::new(RefCell::new(store));
+    let assign = |key: u8, person, read| {
+        store
+            .borrow_mut()
+            .assign_resident_key([key; 16], speech(person), false, read)
+    };
+    let begin = |key: u8, local: &Local| {
+        store
+            .borrow_mut()
+            .begin_resident_key_destruction([key; 16], erasure(local))
+    };
+    // A frozen request that names no class of the deletion log.
+    let public = scoped(40, 41, ErasureScopeV1::PublicRecord, reference(1))?;
+    let before = store.borrow().resident_highest_time()?;
+    clock.set(5_000);
+    frozen(&store, &public)?;
+    // Frozen after the read, it could be of this person.
+    assert_eq!(assign(1, 40, before), Err(Damaged));
+    let after = store.borrow().resident_highest_time()?;
+    assign(1, 40, after)?;
+    assert_eq!(begin(1, &public), Err(Damaged));
+    let own = private(40, 45)?;
+    frozen(&store, &own)?;
+    assign(2, 42, after)?;
+    begin(1, &own)?;
+    assert_eq!(facts(&store), Err(Damaged));
+    Ok(())
+}
+
+#[test]
+fn an_unrelated_damaged_request_blocks_no_assignment_and_no_reason() -> TestResult {
+    on_both!(check_an_unrelated_damaged_request_blocks_no_key)
+}
+
+#[test]
+fn an_assignment_says_when_a_newer_freeze_cannot_be_read() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("resident.sqlite3");
+    let location = path.to_str().ok_or("non-UTF-8 path")?;
+    let store = Rc::new(RefCell::new(SqliteStore::open(location)?));
+    frozen(&store, &private(40, 41)?)?;
+    let assign = || {
+        store
+            .borrow_mut()
+            .assign_resident_key([1; 16], speech(40), false, micros(0))
+    };
+    let raw = rusqlite::Connection::open(&path)?;
+    // A freeze time under a key that is no request digest; 3 is its kind.
+    raw.execute_batch(
+        "INSERT INTO resident_records (kind, record_key, record)
+         SELECT kind, x'00', record FROM resident_records WHERE kind = 3",
+    )?;
+    assert_eq!(assign(), Err(ResidentKeyStoreErrorV1::Damaged));
+    raw.execute_batch(
+        "DELETE FROM resident_records WHERE record_key = x'00';
+         ALTER TABLE erasure_records RENAME TO gone",
+    )?;
+    assert_eq!(assign(), Err(ResidentKeyStoreErrorV1::Unavailable));
+    Ok(())
+}
+
 #[test]
 fn a_destruction_that_cannot_be_written_changes_no_row() -> TestResult {
     let directory = tempfile::tempdir()?;

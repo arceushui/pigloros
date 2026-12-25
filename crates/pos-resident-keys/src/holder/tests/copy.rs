@@ -761,6 +761,40 @@ fn a_copy_that_isnt_ours_leaves_new_deletions_not_final() -> TestResult {
 }
 
 #[test]
+fn a_look_counts_although_no_copy_is_prepared() -> TestResult {
+    let state = state()?;
+    let place = place()?;
+    drop(with_place(&state, &place)?);
+    put(&copy_path(&place), b"of another host")?;
+    let mut holder = ResidentKeyHolder::open(placed(&state, place.path()), file_key())?;
+    let hold = |holder: &ResidentKeyHolder| holder.status().not_ours_hold;
+    assert_eq!(hold(&holder), ResidentNotOursHoldV1::Off);
+    let looked = look(&mut holder, now())?;
+    holder.take_look(&looked)?;
+    let status = holder.status();
+    assert_eq!(status.last_answer, Some(ResidentPlaceAnswerV1::NotOurs));
+    assert_eq!(status.not_ours_hold, ResidentNotOursHoldV1::On);
+    start(&mut holder)?;
+    assert_eq!(holder.destroy(erasure(1, Vec::new())?, now(), now())?, None);
+
+    fs::remove_file(place.path().join("resident-keys.v1.place"))?;
+    fs::remove_file(copy_path(&place))?;
+    let away = look(&mut holder, now())?;
+    holder.take_look(&away)?;
+    let status = holder.status();
+    assert_eq!(status.last_answer, Some(ResidentPlaceAnswerV1::Away));
+    assert_eq!(status.not_ours_hold, ResidentNotOursHoldV1::On);
+    set_up(&mut holder)?;
+    let empty = look(&mut holder, now())?;
+    holder.take_look(&empty)?;
+    assert_eq!(hold(&holder), ResidentNotOursHoldV1::Off);
+
+    holder.phase = Phase::Closed;
+    assert_eq!(holder.take_look(&empty), Err(ResidentKeyErrorV1::Closed));
+    Ok(())
+}
+
+#[test]
 fn a_look_from_before_the_last_confirmation_is_stale() -> TestResult {
     let state = state()?;
     let place = place()?;
@@ -770,14 +804,71 @@ fn a_look_from_before_the_last_confirmation_is_stale() -> TestResult {
     let job = holder.prepare_copy(&looked, now())?.ok_or("no job")?;
     let written = job.run();
     holder.confirm(&written, now())?;
+    let outrun = Some(ResidentKeyErrorV1::StaleLook);
+    assert_eq!(holder.prepare_copy(&early, now()).err(), outrun);
+    // The last confirmed copy may be confirmed again, an outrun one may not.
+    let receipt = holder.content.host.receipt;
+    holder.confirm(&written, days(1))?;
+    assert_eq!(holder.content.host.receipt, receipt);
+    holder.destroy(erasure(1, Vec::new())?, now(), now())?;
+    copy(&mut holder, now())?.ok_or("not confirmed")?;
+    assert_eq!(holder.confirm(&written, now()).err(), outrun);
+    Ok(())
+}
+
+#[test]
+fn a_confirmed_copy_that_is_gone_is_written_again() -> TestResult {
+    let state = state()?;
+    let place = place()?;
+    let mut holder = with_place(&state, &place)?;
+    holder.make_keys()?;
+    copy(&mut holder, now())?.ok_or("not confirmed")?;
+    let bytes = fs::read(copy_path(&place))?;
+    fs::remove_file(copy_path(&place))?;
+    let looked = look(&mut holder, days(1))?;
     assert_eq!(
-        holder.prepare_copy(&early, now()).err(),
-        Some(ResidentKeyErrorV1::StaleLook)
+        looked.answer(),
+        ResidentPlaceAnswerV1::Empty { writable: true }
     );
+    let job = holder.prepare_copy(&looked, days(1))?.ok_or("no job")?;
+    assert!(holder.content.host.begun_copies.is_empty());
+    holder.confirm(&job.run(), days(1))?;
+    assert_eq!(fs::read(copy_path(&place))?, bytes);
+    assert_eq!(holder.status().deletions_not_final, 0);
+    assert!(holder.take_ready(ROOM)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn disks_swapped_with_no_change_in_between_get_the_confirmed_copy() -> TestResult {
+    let state = state()?;
+    let one = place()?;
+    let two = place()?;
+    let turn = |holder: &mut ResidentKeyHolder, place: &TempDir| {
+        holder.config.second_place = Some(place.path().to_path_buf());
+    };
+    let mut holder = with_place(&state, &one)?;
+    turn(&mut holder, &two);
+    set_up(&mut holder)?;
+    // The second disk is still empty.
+    turn(&mut holder, &one);
+    copy(&mut holder, now())?.ok_or("not confirmed")?;
+    turn(&mut holder, &two);
+    copy(&mut holder, now())?.ok_or("not written to the empty disk")?;
+    assert_eq!(fs::read(copy_path(&two))?, fs::read(copy_path(&one))?);
+
+    // The first disk now has an older copy.
+    holder.destroy(erasure(1, Vec::new())?, now(), now())?;
+    copy(&mut holder, now())?.ok_or("not confirmed")?;
+    turn(&mut holder, &one);
+    let looked = look(&mut holder, days(1))?;
     assert_eq!(
-        holder.confirm(&written, now()).err(),
-        Some(ResidentKeyErrorV1::StaleLook)
+        looked.answer(),
+        ResidentPlaceAnswerV1::Replaceable { writable: true }
     );
+    let job = holder.prepare_copy(&looked, days(1))?.ok_or("no job")?;
+    holder.confirm(&job.run(), days(1))?;
+    assert_eq!(fs::read(copy_path(&one))?, fs::read(copy_path(&two))?);
     Ok(())
 }
 
@@ -812,7 +903,10 @@ fn a_copy_is_only_prepared_for_a_started_holder() -> TestResult {
     let mut holder = ResidentKeyHolder::open(placed(&state, place.path()), file_key())?;
     let looked = look(&mut holder, now())?;
     let refused = ResidentKeyErrorV1::NotStarted;
+    assert_eq!(holder.status().last_answer, None);
     assert_eq!(holder.prepare_copy(&looked, now()).err(), Some(refused));
+    // The answer is noted all the same.
+    assert_eq!(holder.status().last_answer, Some(looked.answer()));
     assert_eq!(holder.begin_add_place(now()).err(), Some(refused));
     start(&mut holder)?;
     let job = holder.prepare_copy(&looked, now())?.ok_or("no job")?;

@@ -1026,9 +1026,13 @@ impl<D: Database> Town<D> {
         Ok(())
     }
 
+    /// Looks at the second place and gives the holder what was found.
     fn look(&mut self) -> TestResult<ResidentLookV1> {
         let now = self.tick();
-        Ok(self.holder()?.begin_look(now)?.run())
+        let holder = self.holder()?;
+        let look = holder.begin_look(now)?.run();
+        holder.take_look(&look)?;
+        Ok(look)
     }
 
     fn second_place_answer(&mut self) -> TestResult<Option<ResidentPlaceAnswerV1>> {
@@ -1051,13 +1055,12 @@ impl<D: Database> Town<D> {
     /// A start as the Gateway runs it, in the three steps, that ends the
     /// process after `stop`.
     fn start_until(&mut self, stop: Stop) -> TestResult<ResidentStartPlanV1> {
-        let mut plan = self.check()??.ok_or("nothing to start")?;
+        let plan = self.check()??.ok_or("nothing to start")?;
         if stop == Stop::BeforeFile {
             return Ok(plan);
         }
         let now = self.tick();
-        let left = self.holder()?.begin_start(&plan.file, now)?;
-        plan.keep_rows(&left.keys);
+        let (plan, _) = self.holder()?.begin_start(plan, now)?;
         if stop == Stop::File {
             return Ok(plan);
         }

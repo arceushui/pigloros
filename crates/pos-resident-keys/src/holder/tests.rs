@@ -14,13 +14,14 @@ use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 
 use pos_core::{
     EntityId, EventId, Hash, ResidentEndCauseV1, ResidentErasureClassV1, ResidentGrantRefV1,
-    TimelineId,
+    ResidentStartActionsV1, TimelineId,
 };
 use pos_crypto::resident::keys::ResidentRecoveryKeyV1;
 use tempfile::TempDir;
 use ulid::Ulid;
 
 use super::*;
+use crate::ResidentFileActionsV1;
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -69,8 +70,36 @@ fn key_path(directory: &TempDir) -> PathBuf {
     directory.path().join("resident-keys.v1")
 }
 
+/// A plan that writes these into the key file and asks nothing of the store.
+fn plan_of(file: ResidentFileActionsV1) -> ResidentStartPlanV1 {
+    let noted = ResidentNotedFileV1 {
+        file_id: [0; 16],
+        number: None,
+    };
+    ResidentStartPlanV1 {
+        file,
+        store: ResidentStartActionsV1 {
+            holder: ResidentHolderV1::Gateway,
+            highest_time: WallTime::from_micros(0),
+            destroyed: Vec::new(),
+            lost: Vec::new(),
+            withdrawn: Vec::new(),
+            repeats: Vec::new(),
+            file: ResidentFileNoteV1 {
+                file: noted,
+                logged_erasures: Vec::new(),
+                logged_grants: Vec::new(),
+            },
+        },
+        with_registry: Vec::new(),
+        revoke: Vec::new(),
+        askable: Vec::new(),
+        repeated: Vec::new(),
+    }
+}
+
 fn start(holder: &mut ResidentKeyHolder) -> Result<()> {
-    holder.begin_start(&ResidentFileActionsV1::default(), now())?;
+    holder.begin_start(plan_of(ResidentFileActionsV1::default()), now())?;
     holder.finish_start()
 }
 

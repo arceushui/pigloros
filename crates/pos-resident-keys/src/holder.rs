@@ -16,8 +16,8 @@ use pos_core::{
 };
 use pos_crypto::resident::key_file::{
     ResidentBackupV1, ResidentDeletionV1, ResidentFirstHeldV1, ResidentHostPartV1,
-    ResidentKeyEntryV1, ResidentKeyFileV1, ResidentSharedPartV1, MAX_RESIDENT_KEYS,
-    MAX_RESIDENT_KEY_FILE_BYTES,
+    ResidentKeyEntryV1, ResidentKeyFileV1, ResidentLogEntryV1, ResidentSharedPartV1,
+    MAX_RESIDENT_KEYS, MAX_RESIDENT_KEY_FILE_BYTES,
 };
 use pos_crypto::resident::keys::{
     ResidentCheckingKeyV1, ResidentKeyV1, ResidentRecoveryPublicKeyV1, ResidentSigningSeedV1,
@@ -31,11 +31,11 @@ use rustix::fd::OwnedFd;
 use zeroize::Zeroizing;
 
 use crate::{
-    grant_of, named_keys, record, ResidentFileActionsV1, ResidentFileFactsV1, ResidentKeyErrorV1,
-    ResidentKeyFactV1, ResidentLogFactV1, ResidentStartLeftV1,
+    grant_of, named_keys, GrowingLog, ResidentFileFactsV1, ResidentKeyErrorV1, ResidentKeyFactV1,
+    ResidentLogFactV1, ResidentStartLeftV1, ResidentStartPlanV1,
 };
 use copies::Copies;
-pub use copies::{ResidentReceiptStateV1, ResidentStatusV1};
+pub use copies::{ResidentNotOursHoldV1, ResidentReceiptStateV1, ResidentStatusV1};
 use files::{Found, Hook, Step, Unfinished};
 pub use jobs::{
     ResidentCopiedV1, ResidentCopyJobV1, ResidentCopyOutcomeV1, ResidentLookJobV1, ResidentLookV1,
@@ -313,42 +313,31 @@ impl ResidentKeyHolder {
     }
 
     /// The first file step of a start: the log entries that are missing, the
-    /// keys to destroy and the marks, in one change.
+    /// keys to destroy and the marks of [`ResidentStartPlanV1::file`], in one
+    /// change.
     ///
-    /// Returns what didn't fit, for the operator to be told: the entries that
-    /// aren't logged and the keys that stay because of them. The rows of those
-    /// keys stay `destruction-pending`.
+    /// Takes the plan and returns it for the store and the Gateway to apply,
+    /// without the rows of keys that stay. Also returns what didn't fit, for
+    /// the operator to be told: the entries that aren't logged and the keys
+    /// that stay because of them. The rows of those keys stay
+    /// `destruction-pending`.
     ///
     /// # Errors
     /// Returns [`ResidentKeyErrorV1::Closed`] and the errors of a write.
     pub fn begin_start(
         &mut self,
-        actions: &ResidentFileActionsV1,
+        mut plan: ResidentStartPlanV1,
         now: WallTime,
-    ) -> Result<ResidentStartLeftV1> {
+    ) -> Result<(ResidentStartPlanV1, ResidentStartLeftV1)> {
         self.not_closed()?;
         let number = self.content.shared.number + 1;
         let mut next = self.content.clone();
         // The marks come first, so that an entry is measured with them.
-        for id in &actions.mark {
-            if find(&next, *id).is_some() && !next.host.handed_out.contains(id) {
-                next.host.handed_out.push(*id);
-            }
-        }
-        let mut entries = Vec::new();
-        let mut kept = BTreeSet::new();
-        for (deletion, time) in &actions.log {
-            let mut trial = next.clone();
-            record(&mut trial.shared.log, deletion.clone(), *time, number);
-            forget(&mut trial, named_keys(deletion));
-            if fits(&self.content, &trial) {
-                next = trial;
-            } else {
-                entries.push(deletion.clone());
-                kept.extend(named_keys(deletion));
-            }
-        }
-        let destroyed: Vec<[u8; 16]> = actions
+        mark(&mut next, &plan.file.mark);
+        let left = add_entries(&self.content, &mut next, &plan.file.log, number);
+        let kept: BTreeSet<[u8; 16]> = left.keys.iter().copied().collect();
+        let destroyed: Vec<[u8; 16]> = plan
+            .file
             .destroy
             .iter()
             .copied()
@@ -358,10 +347,10 @@ impl ResidentKeyHolder {
         self.hold_as_stand_in(&mut next, now);
         self.commit(next).map(|()| {
             self.phase = Phase::Starting;
-            ResidentStartLeftV1 {
-                entries,
-                keys: kept.into_iter().collect(),
-            }
+            plan.store.destroyed.retain(|id| !kept.contains(id));
+            plan.with_registry
+                .retain(|action| !kept.contains(&action.key_id));
+            (plan, left)
         })
     }
 
@@ -476,7 +465,7 @@ impl ResidentKeyHolder {
         if self.copies.foreign() {
             return Err(ResidentKeyErrorV1::CopyNotOurs);
         }
-        let handed_out = &self.content.host.handed_out;
+        let handed_out: BTreeSet<&[u8; 16]> = self.content.host.handed_out.iter().collect();
         let spare = self
             .content
             .host
@@ -691,6 +680,7 @@ impl ResidentKeyHolder {
         let held = self.first_held();
         let held_entry = |number: u64| held.contains_key(&number);
         let mut logged_erasures: Vec<ResidentLoggedErasureV1> = Vec::new();
+        let mut told = BTreeSet::new();
         for entry in shared.log.iter().filter(|e| held_entry(e.number)) {
             if let ResidentDeletionV1::Erasure {
                 person,
@@ -698,7 +688,7 @@ impl ResidentKeyHolder {
                 ..
             } = &entry.deletion
             {
-                if logged_erasures.iter().all(|e| e.request != *request_digest) {
+                if told.insert(*request_digest) {
                     logged_erasures.push(ResidentLoggedErasureV1 {
                         request: *request_digest,
                         person: *person,
@@ -939,11 +929,87 @@ fn find(content: &ResidentKeyFileV1, key_id: [u8; 16]) -> Option<&ResidentKeyEnt
 
 /// Takes keys and their marks out of a content.
 fn forget(content: &mut ResidentKeyFileV1, key_ids: &[[u8; 16]]) {
-    let stays = |entry: &ResidentKeyEntryV1| !key_ids.contains(&entry.key.id());
+    let gone: BTreeSet<&[u8; 16]> = key_ids.iter().collect();
+    let stays = |entry: &ResidentKeyEntryV1| !gone.contains(&entry.key.id());
     content.shared.keys.retain(stays);
     content.host.kept_out_keys.retain(stays);
-    content.host.handed_out.retain(|id| !key_ids.contains(id));
-    content.host.held_keys.retain(|id| !key_ids.contains(id));
+    content.host.handed_out.retain(|id| !gone.contains(id));
+    content.host.held_keys.retain(|id| !gone.contains(id));
+}
+
+/// Marks as handed out the keys that are there and not marked yet.
+fn mark(content: &mut ResidentKeyFileV1, key_ids: &[[u8; 16]]) {
+    let entries = content.shared.keys.iter();
+    let there: BTreeSet<[u8; 16]> = entries
+        .chain(&content.host.kept_out_keys)
+        .map(|entry| entry.key.id())
+        .collect();
+    let mut marked: BTreeSet<[u8; 16]> = content.host.handed_out.iter().copied().collect();
+    let unmarked = key_ids
+        .iter()
+        .copied()
+        .filter(|id| there.contains(id) && marked.insert(*id));
+    content.host.handed_out.extend(unmarked);
+}
+
+/// Adds the entry of a deletion to a log, and returns the highest number under
+/// which the log tells of it.
+fn record(
+    log: &mut Vec<ResidentLogEntryV1>,
+    deletion: ResidentDeletionV1,
+    time: WallTime,
+    number: u64,
+) -> u64 {
+    let mut growing = GrowingLog::new(std::mem::take(log));
+    let told = growing.record(deletion, time, number);
+    *log = growing.entries;
+    told
+}
+
+/// Adds the entries of a start to `next` and takes out the keys that they
+/// name. An entry that doesn't fit the file is left, and its keys with it.
+fn add_entries(
+    before: &ResidentKeyFileV1,
+    next: &mut ResidentKeyFileV1,
+    deletions: &[(ResidentDeletionV1, WallTime)],
+    number: u64,
+) -> ResidentStartLeftV1 {
+    // With room for all entries beside every key, each one fits on its own, so
+    // they are added at once.
+    let mut all = next.clone();
+    let mut log = GrowingLog::new(std::mem::take(&mut all.shared.log));
+    for (deletion, time) in deletions {
+        log.record(deletion.clone(), *time, number);
+    }
+    all.shared.log = log.entries;
+    if all.counted_len() <= MAX_BYTES_WITH_NEW_ENTRY {
+        let named: Vec<[u8; 16]> = deletions
+            .iter()
+            .flat_map(|(deletion, _)| named_keys(deletion))
+            .copied()
+            .collect();
+        forget(&mut all, &named);
+        *next = all;
+        return ResidentStartLeftV1::default();
+    }
+    // Only a file at the limit gets here: each entry is tried on its own.
+    let mut entries = Vec::new();
+    let mut kept = BTreeSet::new();
+    for (deletion, time) in deletions {
+        let mut trial = next.clone();
+        record(&mut trial.shared.log, deletion.clone(), *time, number);
+        forget(&mut trial, named_keys(deletion));
+        if fits(before, &trial) {
+            *next = trial;
+        } else {
+            entries.push(deletion.clone());
+            kept.extend(named_keys(deletion));
+        }
+    }
+    ResidentStartLeftV1 {
+        entries,
+        keys: kept.into_iter().collect(),
+    }
 }
 
 #[cfg(test)]

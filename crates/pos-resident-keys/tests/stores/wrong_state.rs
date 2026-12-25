@@ -1,6 +1,6 @@
 //! An older, empty or unrelated database, an old key file and both at once.
 
-use pos_resident_keys::ResidentKeyErrorV1;
+use pos_resident_keys::{ResidentKeyErrorV1, ResidentNotOursHoldV1};
 
 use super::*;
 
@@ -144,6 +144,8 @@ fn both_set_back_with_the_second_place_away_overwrite_nothing<D: Database>() -> 
     let newer = town.copy_file();
     let look = town.look()?;
     assert_eq!(look.answer(), ResidentPlaceAnswerV1::NotOurs);
+    let hold = town.holder()?.status().not_ours_hold;
+    assert_eq!(hold, ResidentNotOursHoldV1::On);
     let now = town.tick();
     let refused = town.holder()?.prepare_copy(&look, now).err();
     assert_eq!(refused, Some(ResidentKeyErrorV1::NotWritable));

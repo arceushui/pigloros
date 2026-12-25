@@ -417,7 +417,9 @@ pub struct ResidentEndedGrantV1 {
 pub struct ResidentRetentionEndV1 {
     pub room: EntityId,
     pub time: WallTime,
-    /// The keys that the end of the retention destroys, ascending.
+    /// The keys that the end of the retention destroys, ascending. A key that
+    /// was pending for another reason is among them, and its log entry is that
+    /// reason's.
     pub keys: Vec<[u8; 16]>,
 }
 
