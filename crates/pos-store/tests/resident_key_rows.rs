@@ -9,9 +9,10 @@ use pos_core::{
     ArtifactTransitionRuleV1, CanonicalBytes, CoreError, EntityId, ErasureArtifactClassV1,
     ErasureContainmentGateV1, ErasureReferenceV1, ErasureReplayClaimV1, EventDraft, EventId,
     EventStore, Hash, Kind, RegisteredArtifactV1, ReplayClaimEvaluatorV1, ResidentFileNoteV1,
-    ResidentGrantRefV1, ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyRowV1,
-    ResidentKeyStateV1, ResidentKeyStoreErrorV1, ResidentKeyStorePortV1, ResidentNotedFileV1,
-    TimelineId,
+    ResidentGrantRefV1, ResidentGrantStandingV1, ResidentHolderV1, ResidentKeyAssignmentV1,
+    ResidentKeyRowV1, ResidentKeyStateV1, ResidentKeyStoreErrorV1, ResidentKeyStorePortV1,
+    ResidentLogGrantV1, ResidentNotedFileV1, ResidentStartActionsV1, ResidentStartFactsV1,
+    ResidentStartQueryV1, ResidentWithdrawnV1, TimelineId, WallTime,
 };
 use pos_store::{export_timeline_own, memory::MemoryStore, sqlite::SqliteStore};
 use rusqlite::Connection;
@@ -395,5 +396,247 @@ fn no_row_or_noted_file_appears_in_an_export() -> TestResult {
         store.note_resident_key_file(Gateway, &file(1, NonZeroU64::new(5)))?;
         assert_eq!(exported(&*store, timeline)?, before, "{name}");
     }
+    Ok(())
+}
+
+fn facts(
+    store: &dyn Store,
+    holder: ResidentHolderV1,
+) -> Result<ResidentStartFactsV1, ResidentKeyStoreErrorV1> {
+    store.resident_start_facts(&ResidentStartQueryV1 {
+        holder,
+        log_grants: Vec::new(),
+        principal_grant: None,
+    })
+}
+
+const fn withdrawn(event: u8, time: u64) -> ResidentWithdrawnV1 {
+    ResidentWithdrawnV1 {
+        room: entity(31),
+        person: entity(32),
+        grant: ResidentGrantRefV1 {
+            timeline: TimelineId::from_ulid(Ulid::from_bytes([33; 16])),
+            event: EventId::from_ulid(Ulid::from_bytes([event; 16])),
+        },
+        grant_digest: Hash::from_bytes([34; 32]),
+        time: WallTime::from_micros(time),
+    }
+}
+
+fn actions(destroyed: Vec<[u8; 16]>, lost: Vec<[u8; 16]>) -> ResidentStartActionsV1 {
+    ResidentStartActionsV1 {
+        holder: Gateway,
+        highest_time: WallTime::from_micros(800),
+        destroyed,
+        lost,
+        withdrawn: vec![withdrawn(1, 700)],
+        repeats: Vec::new(),
+        file: file(1, NonZeroU64::new(3)),
+    }
+}
+
+#[test]
+fn a_lost_key_is_destroyed_and_marked() -> TestResult {
+    for (name, mut store) in stores()? {
+        assign_all(&mut *store)?;
+        store.advance_resident_key([2; 16], DestructionPending)?;
+        for key_id in [[1; 16], [2; 16], [2; 16]] {
+            store.record_resident_key_lost(key_id)?;
+        }
+        for row in &rows()[..2] {
+            let lost = ResidentKeyRowV1 {
+                state: Destroyed,
+                lost: true,
+                ..*row
+            };
+            assert_eq!(store.resident_key(row.key_id)?, Some(lost), "{name}");
+        }
+        store.advance_resident_key([1; 16], Destroyed)?;
+        store.advance_resident_key([3; 16], Destroyed)?;
+        assert_eq!(
+            store.record_resident_key_lost([3; 16]),
+            Err(ResidentKeyStoreErrorV1::BackwardState),
+            "{name}"
+        );
+        assert_eq!(
+            store.record_resident_key_lost([9; 16]),
+            Err(ResidentKeyStoreErrorV1::NotFound),
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_withdrawal_is_noted_once_under_its_grant() -> TestResult {
+    for (name, mut store) in stores()? {
+        let (first, second) = (withdrawn(1, 700), withdrawn(2, 600));
+        for note in [second, first, first] {
+            store.note_resident_withdrawal(&note)?;
+        }
+        let changed = ResidentWithdrawnV1 {
+            time: WallTime::from_micros(701),
+            ..first
+        };
+        assert_eq!(
+            store.note_resident_withdrawal(&changed),
+            Err(ResidentKeyStoreErrorV1::Conflict),
+            "{name}"
+        );
+        assert_eq!(
+            facts(&*store, Gateway)?.withdrawn,
+            [first, second],
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_rooms_retention_ends_once_with_its_remaining_keys() -> TestResult {
+    let room = entity(70);
+    let in_room = |person| ResidentKeyAssignmentV1::PersonSpeech {
+        room,
+        person: entity(person),
+    };
+    for (name, mut store) in stores()? {
+        assert_eq!(store.end_resident_room_retention(room)?, None, "{name}");
+        assign_all(&mut *store)?;
+        for (byte, person) in [(7, 71), (8, 72), (9, 73)] {
+            store.assign_resident_key([byte; 16], in_room(person), false)?;
+        }
+        store.advance_resident_key([8; 16], DestructionPending)?;
+        store.advance_resident_key([9; 16], Destroyed)?;
+        let ended = store
+            .end_resident_room_retention(room)?
+            .ok_or("no retention end")?;
+        assert_eq!(ended.room, room, "{name}");
+        assert_eq!(ended.keys, [[7; 16], [8; 16]], "{name}");
+        assert_eq!(
+            store.end_resident_room_retention(room)?,
+            Some(ended.clone()),
+            "{name}"
+        );
+        let pending = store.resident_keys(Gateway, DestructionPending)?;
+        let ids: Vec<[u8; 16]> = pending.iter().map(|row| row.key_id).collect();
+        assert_eq!(ids, ended.keys, "{name}");
+        let after = facts(&*store, Gateway)?;
+        assert_eq!(after.retentions, std::slice::from_ref(&ended), "{name}");
+        assert_eq!(after.highest_time, ended.time, "{name}");
+        // A room whose keys are all destroyed has nothing to note.
+        store.advance_resident_key([2; 16], Destroyed)?;
+        assert_eq!(
+            store.end_resident_room_retention(entity(12))?,
+            None,
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn the_actions_of_a_start_are_carried_out_together_or_not_at_all() -> TestResult {
+    for (name, mut store) in stores()? {
+        assign_all(&mut *store)?;
+        assert_eq!(
+            store.apply_resident_start(&actions(vec![[2; 16]], vec![[9; 16]])),
+            Err(ResidentKeyStoreErrorV1::NotFound),
+            "{name}"
+        );
+        let untouched = facts(&*store, Gateway)?;
+        assert_eq!(untouched.keys, rows()[1..], "{name}");
+        assert_eq!(untouched.highest_time, WallTime::from_micros(0), "{name}");
+        assert_eq!(untouched.withdrawn, [], "{name}");
+        assert_eq!(untouched.files, [], "{name}");
+
+        store.apply_resident_start(&actions(vec![[2; 16]], vec![[3; 16]]))?;
+        let applied = facts(&*store, Gateway)?;
+        let states: Vec<(ResidentKeyStateV1, bool)> = applied
+            .keys
+            .iter()
+            .map(|row| (row.state, row.lost))
+            .collect();
+        assert_eq!(
+            states,
+            [(Destroyed, false), (Destroyed, true), (Active, false)],
+            "{name}"
+        );
+        assert_eq!(applied.highest_time, WallTime::from_micros(800), "{name}");
+        assert_eq!(applied.withdrawn, [withdrawn(1, 700)], "{name}");
+        assert_eq!(applied.files, [noted(1, NonZeroU64::new(3))], "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn the_facts_of_a_start_are_those_of_one_holder() -> TestResult {
+    let log_grant = ResidentLogGrantV1 {
+        grant: withdrawn(1, 0).grant,
+        digest: Hash::from_bytes([34; 32]),
+    };
+    for (name, mut store) in stores()? {
+        assign_all(&mut *store)?;
+        store.note_resident_key_file(Inference, &file(2, None))?;
+        let [provenance, ..] = rows();
+        let answered = store.resident_start_facts(&ResidentStartQueryV1 {
+            holder: Inference,
+            log_grants: vec![log_grant],
+            principal_grant: Some(Hash::from_bytes([80; 32])),
+        })?;
+        assert_eq!(
+            answered,
+            ResidentStartFactsV1 {
+                keys: vec![provenance],
+                files: vec![noted(2, None)],
+                erasures: Vec::new(),
+                ended_grants: Vec::new(),
+                retentions: Vec::new(),
+                log_grants: vec![ResidentGrantStandingV1::NotHeld],
+                withdrawn: Vec::new(),
+                repeats: Vec::new(),
+                highest_time: WallTime::from_micros(0),
+                principal_actors: Vec::new(),
+            },
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn notes_and_times_persist_across_a_reopen() -> TestResult {
+    let directory = tempdir()?;
+    let path = directory.path().join("resident.sqlite3");
+    let written = {
+        let mut store = open(&path)?;
+        assign_all(&mut store)?;
+        store.apply_resident_start(&actions(vec![[2; 16]], Vec::new()))?;
+        store.end_resident_room_retention(entity(13))?;
+        facts(&store, Gateway)?
+    };
+    assert_eq!(facts(&open(&path)?, Gateway)?, written);
+    Ok(())
+}
+
+#[test]
+fn a_write_that_fails_part_way_leaves_nothing() -> TestResult {
+    let directory = tempdir()?;
+    let path = directory.path().join("resident.sqlite3");
+    let mut store = open(&path)?;
+    assign_all(&mut store)?;
+    // The record kind of the noted files is 1, of the logged grants 7.
+    Connection::open(&path)?.execute_batch(
+        "CREATE TRIGGER deny_logged AFTER INSERT ON resident_records
+         WHEN NEW.kind = 7 BEGIN SELECT RAISE(ABORT, 'denied'); END",
+    )?;
+    let note = ResidentFileNoteV1 {
+        logged_grants: vec![withdrawn(1, 0).grant],
+        ..file(1, None)
+    };
+    assert_eq!(
+        store.note_resident_key_file(Gateway, &note),
+        Err(ResidentKeyStoreErrorV1::Unavailable)
+    );
+    assert_eq!(store.resident_key_files(Gateway)?, []);
     Ok(())
 }
