@@ -5,7 +5,7 @@ use pos_core::{
     plugin::{Capability, Plugin},
 };
 use pos_runtime::{
-    counterfactual::request_plan::intervention_value_micro_from_cbor_v1,
+    counterfactual::intervention_value::intervention_value_micro_from_cbor_v1,
     driver::{InterventionInputV1, InterventionTargetV1},
     DeclaredOutputV1, DirectInputRefV1, Driver, ObservationView, RuntimeError, StepOutput,
 };

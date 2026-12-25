@@ -1,4 +1,4 @@
-#![cfg(all(feature = "installed-factory", target_os = "linux"))]
+#![cfg(feature = "installed-factory")]
 
 use pos_core::{
     clock::{Seq, WallTime},
@@ -385,6 +385,7 @@ fn a_driver_step_is_deterministic_and_targets_its_entity() -> TestResult {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 mod registry {
     use std::sync::Arc;
 

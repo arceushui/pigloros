@@ -1052,6 +1052,13 @@ fn each_value_rejection_says_why() {
 
 #[test]
 fn delivering_a_value_does_not_change_the_declared_observation() -> TestResult {
+    // The digest of one `velocity` target and two Drivers with no
+    // subscriptions, computed outside the code under test.
+    const PINNED: [u8; 32] = [
+        0x58, 0xdc, 0xd8, 0xfb, 0xf2, 0xbc, 0x55, 0x86, 0x7d, 0xac, 0xde, 0x49, 0xa1, 0x95, 0x6b,
+        0xc7, 0x24, 0xec, 0x02, 0xa2, 0xcd, 0x4c, 0xd0, 0x87, 0x84, 0x2d, 0x22, 0x70, 0xa3, 0xcc,
+        0x48, 0xb9,
+    ];
     let digest = |registry: &PluginRegistry| {
         declared_observation_digest_v1(
             &registry.declared_intervention_targets(),
@@ -1059,8 +1066,13 @@ fn delivering_a_value_does_not_change_the_declared_observation() -> TestResult {
         )
     };
     let mut world = world_targeting(vec![target(7, VELOCITY)], Vec::new())?;
-    let before = digest(&world.registry);
+    assert_eq!(digest(&world.registry), Hash::from_bytes(PINNED));
     world.step_with(&delivered(&[intervention(7, VELOCITY, 3, 1)])?)?;
-    assert_eq!(digest(&world.registry), before);
+    let received: Vec<Vec<u8>> = world.lead.lock().delivered[0]
+        .iter()
+        .map(|input| input.value().to_vec())
+        .collect();
+    assert_eq!(received, vec![value_of(1)]);
+    assert_eq!(digest(&world.registry), Hash::from_bytes(PINNED));
     Ok(())
 }

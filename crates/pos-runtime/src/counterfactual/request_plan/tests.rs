@@ -9,6 +9,7 @@ use pos_conformance::counterfactual::{
 };
 
 use super::*;
+use crate::counterfactual::intervention_value::intervention_value_micro_from_cbor_v1;
 use crate::scenario_room::hex;
 
 type TestResult = Result<(), Box<dyn Error>>;

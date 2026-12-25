@@ -10,13 +10,11 @@ use pos_core::{
 };
 use serde::{Deserialize, Serialize};
 
-// The area Drivers read Intervention values through the counterfactual engine,
-// which exists only on Linux.
-#[cfg(all(feature = "installed-factory", target_os = "linux"))]
+#[cfg(feature = "installed-factory")]
 mod area;
 mod reducer;
 
-#[cfg(all(feature = "installed-factory", target_os = "linux"))]
+#[cfg(feature = "installed-factory")]
 pub use area::{
     SocietyArea, SocietyAreaDriver, SocietyAreaPlugin, AREA_A_INTERVENTION_FIELD,
     AREA_A_INTERVENTION_SCHEMA_ID, AREA_B_REACTION_VALUE, AREA_C_REACTION_VALUE,
