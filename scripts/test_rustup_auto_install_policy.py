@@ -59,6 +59,11 @@ class AutoInstall(unittest.TestCase):
         }
         self.assertEqual(other, set())
 
+    def test_the_image_builder_sets_it_before_it_builds(self) -> None:
+        builder = re.split("^FROM ", (ROOT / "Dockerfile").read_text(), flags=re.M)[1]
+        self.assertIn(f"\nENV {NAME}=0\n", builder.split("cargo build")[0])
+        self.assertEqual(builder.count(NAME), 1)
+
     def test_the_packager_keeps_it_across_its_cleared_environment(self) -> None:
         function = re.search(
             r"^trusted_rustup\(\) \{\n.*?^\}$", PACKAGER.read_text(), re.M | re.S
