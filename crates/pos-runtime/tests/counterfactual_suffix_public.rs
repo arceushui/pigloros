@@ -4,10 +4,7 @@
 //! `headroom_is_exactly_one_worst_case_tick` test and the coordinator step
 //! tests, because a set that large cannot be built through a store.
 
-// Shared deliberately with pos-store so both crates exercise the same classified
-// Fork setup; it must move with that file.
-#[path = "../../pos-store/tests/support/classified_fork_fixture.rs"]
-pub mod classified;
+use crate::classified;
 
 use std::cell::Cell;
 use std::collections::BTreeMap;

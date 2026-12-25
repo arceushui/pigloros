@@ -112,7 +112,9 @@ if ($nativeResult -ne 0) { throw 'Native coverage execution failed' }
 """
 
 EXPECTED_NATIVE = {'name': 'owner-bridge-windows',
- True: {'workflow_call': None, 'workflow_dispatch': None},
+ True: {'workflow_call': {'inputs': {'publish_only': {
+     'description': 'Run only the job whose coverage later runs consume.',
+     'type': 'boolean', 'default': False}}}, 'workflow_dispatch': None},
  'permissions': {'contents': 'read'},
  'jobs': {'owner-bridge-windows': {'runs-on': 'windows-latest',
                                    'timeout-minutes': 90,
@@ -368,6 +370,8 @@ cargo test -p pos-owner-bridge-windows --all-features --locked --lib -- --includ
 if ($LASTEXITCODE -ne 0) { throw 'Native readiness soak failed' }
 """
 EXPECTED_NATIVE["jobs"]["readiness-soak"] = {
+    # A tested main push needs only the other job's coverage.
+    "if": "${{ !inputs.publish_only }}",
     "runs-on": "windows-latest",
     "timeout-minutes": 90,
     "env": {"RUSTC_BOOTSTRAP": "1"},

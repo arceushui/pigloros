@@ -1,4 +1,3 @@
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 #![cfg(target_os = "linux")]
 
 use std::collections::BTreeMap;

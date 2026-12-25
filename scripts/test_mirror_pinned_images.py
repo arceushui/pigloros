@@ -305,14 +305,27 @@ class Mirror(unittest.TestCase):
         calls = self.assert_fails("toomanyrequests: Rate exceeded")
         self.assertEqual(sum(call.startswith("create") for call in calls), 1)
 
+    def test_both_digests_of_a_moving_pin_are_copied(self) -> None:
+        self.put_copy("ubuntu")
+        newer = b'{"schemaVersion": 2, "manifests": []}'
+        self.put(source("ubuntu", digest_of(newer)), newer)
+        result, calls = self.run_mirror(row("ubuntu") + row("ubuntu", newer))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            [call for call in calls if call.startswith("create")],
+            [f"create --tag {copy('ubuntu', digest_of(newer))} {source('ubuntu', digest_of(newer))}"],
+        )
+
     def test_a_copy_with_another_digest_fails(self) -> None:
         self.put_image("ubuntu")
         (self.registry / "rewrite").touch()
         self.assert_fails(f"not the listed {DIGEST}")
 
 
-# What `docker buildx imagetools inspect` printed against a registry answering
-# each status, with the reference replaced.
+# The not-found and status entries are what `docker buildx imagetools inspect`
+# printed against a registry, with the reference replaced. Three are constructed:
+# "another reference not found", "a missing credential helper" and "a bare
+# manifest unknown".
 HEAD = "ERROR: unexpected status from HEAD request to https://ghcr.io/v2/a/manifests/1: "
 ABSENT_REFERENCE = "ghcr.io/arceushui/pigloros/base/ubuntu:24.04-224a1869083a"
 ERRORS = {
@@ -356,13 +369,25 @@ class Policy(unittest.TestCase):
             "bare Docker Hub name": f"ubuntu library/ubuntu 24.04 {DIGEST}\n",
             "source with a digest": f"ubuntu {source('ubuntu')} 24.04 {DIGEST}\n",
             "name outside the prefix": f"../piglor mirror.gcr.io/library/ubuntu 24.04 {DIGEST}\n",
-            "name twice": row("ubuntu") + row("ubuntu"),
+            "row twice": row("ubuntu") + row("ubuntu"),
+            "digest under two tags": row("ubuntu") + row("ubuntu").replace(" 1 ", " 2 "),
+            "two digests under one copy tag": row("ubuntu")
+            + row("ubuntu").replace(DIGEST, DIGEST[:19] + "0" * 52),
         }.items():
             with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
                 images = Path(directory) / "images.txt"
                 images.write_text(rows, encoding="utf-8")
                 with self.assertRaises(mirror.MirrorError):
                     mirror.read_list(images)
+
+    def test_a_name_may_have_two_digests(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            images = Path(directory) / "images.txt"
+            images.write_text(row("ubuntu") + row("ubuntu", OTHER), encoding="utf-8")
+            self.assertEqual(
+                [image.digest for image in mirror.read_list(images)],
+                [DIGEST, digest_of(OTHER)],
+            )
 
     def test_the_workflow_is_exactly_the_reviewed_one(self) -> None:
         workflow = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
