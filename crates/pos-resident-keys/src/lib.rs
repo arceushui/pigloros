@@ -13,17 +13,23 @@ mod facts;
 #[cfg(target_os = "linux")]
 mod holder;
 
+#[cfg(target_os = "linux")]
 use pos_crypto::resident::key_file::ResidentDeletionV1;
 
 pub use error::ResidentKeyErrorV1;
 pub use facts::{
     ResidentFileActionsV1, ResidentFileFactsV1, ResidentKeyFactV1, ResidentLogFactV1,
-    ResidentStoreNoteV1,
+    ResidentPlaceAnswerV1, ResidentStoreNoteV1,
 };
 #[cfg(target_os = "linux")]
-pub use holder::{ResidentKeyConfigV1, ResidentKeyHolder, ResidentLentKeys};
+pub use holder::{
+    ResidentCopiedV1, ResidentCopyJobV1, ResidentCopyOutcomeV1, ResidentKeyConfigV1,
+    ResidentKeyHolder, ResidentLentKeys, ResidentLookJobV1, ResidentLookV1, ResidentPlaceJobV1,
+    ResidentPlaceSetUpV1, ResidentReceiptStateV1, ResidentStatusV1,
+};
 
 /// Whether two deletions tell of the same ending or erasure.
+#[cfg(target_os = "linux")]
 fn same_subject(one: &ResidentDeletionV1, other: &ResidentDeletionV1) -> bool {
     use ResidentDeletionV1::{Erasure, PermissionEnded, RetentionEnded};
     match (one, other) {
@@ -51,6 +57,7 @@ fn same_subject(one: &ResidentDeletionV1, other: &ResidentDeletionV1) -> bool {
 }
 
 /// The keys that a deletion names.
+#[cfg(target_os = "linux")]
 fn named_keys(deletion: &ResidentDeletionV1) -> &[[u8; 16]] {
     match deletion {
         ResidentDeletionV1::PermissionEnded { key_id, .. } => key_id.as_slice(),

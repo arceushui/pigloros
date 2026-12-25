@@ -120,3 +120,20 @@ impl fmt::Debug for ResidentStoreNoteV1 {
             .finish_non_exhaustive()
     }
 }
+
+/// What a look at the second place found. With `writable`, a copy can be
+/// written there now.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResidentPlaceAnswerV1 {
+    /// The place can't be used: nothing is written there and nothing there
+    /// counts as confirmed.
+    Away,
+    /// It holds a copy that the holder may not replace.
+    NotOurs,
+    /// It holds no copy.
+    Empty { writable: bool },
+    /// It holds the copy that the holder confirmed last.
+    Confirmed { writable: bool },
+    /// It holds another copy that the holder may replace.
+    Replaceable { writable: bool },
+}

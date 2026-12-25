@@ -1,6 +1,9 @@
 //! One holder's key file: its lock, its one way to change and its keys.
 
+mod copies;
 mod files;
+mod jobs;
+mod place;
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -28,7 +31,13 @@ use crate::{
     named_keys, same_subject, ResidentFileActionsV1, ResidentFileFactsV1, ResidentKeyErrorV1,
     ResidentKeyFactV1, ResidentLogFactV1, ResidentStoreNoteV1,
 };
+use copies::Copies;
+pub use copies::{ResidentReceiptStateV1, ResidentStatusV1};
 use files::{Found, Hook, Step, Unfinished};
+pub use jobs::{
+    ResidentCopiedV1, ResidentCopyJobV1, ResidentCopyOutcomeV1, ResidentLookJobV1, ResidentLookV1,
+    ResidentPlaceJobV1, ResidentPlaceSetUpV1,
+};
 
 /// The ready keys made at once for one role.
 const BATCH: usize = 32;
@@ -50,6 +59,9 @@ type Fill = fn(&mut [u8]) -> std::result::Result<(), getrandom::Error>;
 struct Names {
     file: &'static str,
     lock: &'static str,
+    /// The copy and the mark, at the second place.
+    copy: &'static str,
+    mark: &'static str,
 }
 
 impl Names {
@@ -58,10 +70,14 @@ impl Names {
             ResidentHolderV1::Gateway => &Self {
                 file: "resident-keys.v1",
                 lock: "resident-keys.v1.lock",
+                copy: "resident-keys.v1.copy",
+                mark: "resident-keys.v1.place",
             },
             ResidentHolderV1::Inference => &Self {
                 file: "provenance-keys.v1",
                 lock: "provenance-keys.v1.lock",
+                copy: "provenance-keys.v1.copy",
+                mark: "provenance-keys.v1.place",
             },
         }
     }
@@ -75,6 +91,12 @@ pub struct ResidentKeyConfigV1 {
     pub state_directory: PathBuf,
     /// The roles in use, for which ready keys are kept.
     pub roles: Vec<ResidentRoleV1>,
+    /// An absolute path to the directory the copy is written to, if one has
+    /// been named.
+    pub second_place: Option<PathBuf>,
+    /// Other directories whose file system the second place may not share,
+    /// such as the store's.
+    pub other_directories: Vec<PathBuf>,
 }
 
 /// How far a holder has come.
@@ -106,6 +128,7 @@ pub struct ResidentKeyHolder {
     content: ResidentKeyFileV1,
     phase: Phase,
     reserved: BTreeSet<[u8; 16]>,
+    copies: Copies,
     fill: Fill,
     hook: Hook,
 }
@@ -240,6 +263,7 @@ impl ResidentKeyHolder {
             content,
             phase: Phase::Opened,
             reserved: BTreeSet::new(),
+            copies: Copies::default(),
             fill: getrandom::fill,
             hook: files::no_hook(),
         }
@@ -343,7 +367,10 @@ impl ResidentKeyHolder {
         }
         let mut next = self.content.clone();
         next.host.just_restored = false;
-        self.commit(next).map(|()| self.phase = Phase::Started)
+        self.commit(next).map(|()| {
+            self.phase = Phase::Started;
+            self.copies.due_now();
+        })
     }
 
     /// Takes the public recovery key, makes the signing seed and the check
@@ -366,7 +393,10 @@ impl ResidentKeyHolder {
             let mut next = self.content.clone();
             next.shared.check_code = Some(code);
             next.host.backup = Some(backup);
-            self.commit(next).map(|()| checking_key)
+            self.commit(next).map(|()| {
+                self.copies.due_now();
+                checking_key
+            })
         })
     }
 
@@ -391,7 +421,8 @@ impl ResidentKeyHolder {
     }
 
     /// Makes 32 ready keys for each role in use of which at most 16 are left,
-    /// and returns how many it made.
+    /// and returns how many it made. It makes none after a look that found a
+    /// copy that isn't ours.
     ///
     /// # Errors
     /// Returns [`ResidentKeyErrorV1::NotStarted`], [`ResidentKeyErrorV1::Closed`],
@@ -400,7 +431,12 @@ impl ResidentKeyHolder {
     pub fn make_keys(&mut self) -> Result<usize> {
         self.usable()?;
         let mut next = self.content.clone();
-        for &role in &self.config.roles {
+        let roles = if self.copies.foreign() {
+            &[][..]
+        } else {
+            &self.config.roles[..]
+        };
+        for &role in roles {
             if self.unassigned(&next, role).len() <= LOW {
                 for _ in 0..BATCH {
                     next.shared.keys.push(new_key(role, self.fill)?);
@@ -411,7 +447,10 @@ impl ResidentKeyHolder {
         if made == 0 {
             return Ok(0);
         }
-        self.commit(next).map(|()| made)
+        self.commit(next).map(|()| {
+            self.copies.due_now();
+            made
+        })
     }
 
     /// Makes, or finds, one key for a room without a backup and reserves it.
@@ -538,6 +577,7 @@ impl ResidentKeyHolder {
         forget(&mut next, &keys);
         self.hold_without_backup(&mut next, now);
         self.commit(next)?;
+        self.copies.due_now();
         self.reserved.retain(|id| !keys.contains(id));
         Ok(self.is_held(told).then(|| self.store_note()))
     }

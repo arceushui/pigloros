@@ -1,9 +1,11 @@
 //! The holder of one key file: its operations, its limits, failed writes and
 //! crashes.
 
+mod copy;
 mod file;
 mod keys;
 mod log;
+mod place;
 
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt as _;
@@ -43,6 +45,8 @@ fn config(directory: &TempDir) -> ResidentKeyConfigV1 {
         holder: ResidentHolderV1::Gateway,
         state_directory: directory.path().to_path_buf(),
         roles: vec![ROOM, MEMORY],
+        second_place: None,
+        other_directories: Vec::new(),
     }
 }
 

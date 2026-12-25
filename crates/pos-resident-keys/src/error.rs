@@ -35,4 +35,14 @@ pub enum ResidentKeyErrorV1 {
     WrongCheckCode,
     #[error("no such resident key")]
     UnknownKey,
+    #[error("a job at the second place is still out")]
+    JobOut,
+    #[error("no copy can be written to the second place")]
+    NotWritable,
+    #[error("the notes on copies have changed since the look")]
+    StaleLook,
+    #[error("the copy isn't in place")]
+    NotInPlace,
+    #[error("the second place is refused")]
+    PlaceRefused,
 }
