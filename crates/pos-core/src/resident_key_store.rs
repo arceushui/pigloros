@@ -127,10 +127,29 @@ pub fn ensure_standalone_resident_role_v1(
 }
 
 /// Why a permission ended.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum ResidentEndCauseV1 {
     Revoked,
     RanOut,
+}
+
+impl ResidentEndCauseV1 {
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Revoked => 0,
+            Self::RanOut => 1,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_code(code: u64) -> Option<Self> {
+        match code {
+            0 => Some(Self::Revoked),
+            1 => Some(Self::RanOut),
+            _ => None,
+        }
+    }
 }
 
 /// The class of an erasure request that the deletion log can record.
@@ -138,6 +157,25 @@ pub enum ResidentEndCauseV1 {
 pub enum ResidentErasureClassV1 {
     PrivateSubjectData,
     ConsentedSharedData,
+}
+
+impl ResidentErasureClassV1 {
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::PrivateSubjectData => 0,
+            Self::ConsentedSharedData => 1,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_code(code: u64) -> Option<Self> {
+        match code {
+            0 => Some(Self::PrivateSubjectData),
+            1 => Some(Self::ConsentedSharedData),
+            _ => None,
+        }
+    }
 }
 
 /// The Event reference of a grant.
@@ -326,6 +364,10 @@ pub struct ResidentRepeatV1 {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ResidentEndedGrantV1 {
     pub grant: ResidentGrantRefV1,
+    pub room: EntityId,
+    pub person: EntityId,
+    pub grant_digest: Hash,
+    pub cause: ResidentEndCauseV1,
     pub time: WallTime,
     /// Whether the end is noted as logged.
     pub logged: bool,
@@ -569,7 +611,11 @@ pub trait ResidentKeyStorePortV1 {
     ) -> Result<Option<ResidentRetentionEndV1>, ResidentKeyStoreErrorV1>;
 
     /// Append the `consent.revoked.v1` that ends a `remember` grant and note
-    /// the time of that ending, in one transaction.
+    /// that ending, in one transaction.
+    ///
+    /// The note keeps `room`, `cause`, the subject of the revocation, the
+    /// digest of the grant and the time, for the log entry of a grant that has
+    /// no key. A grant whose ending is noted keeps the first one.
     ///
     /// The append is that of
     /// [`EventStore::append_unshared_consent_revocation`](crate::EventStore),
@@ -582,6 +628,8 @@ pub trait ResidentKeyStorePortV1 {
         &mut self,
         timeline: TimelineId,
         draft: &EventDraft,
+        room: EntityId,
+        cause: ResidentEndCauseV1,
         permit: ConsentAppendPermit,
         cleanup_scope: AppendDedupScope,
     ) -> Result<Vec<Event>, CoreError>;

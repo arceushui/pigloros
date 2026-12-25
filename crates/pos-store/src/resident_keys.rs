@@ -10,14 +10,14 @@ use pos_core::{
     AuthorityPersistenceErrorV1, AuthorityPersistencePortV1, ConsentRevokedV1, CoreError, EntityId,
     ErasureErrorV1, ErasureLifecycleV1, ErasurePersistencePortV1, ErasureReferenceV1,
     ErasureRequestV1, ErasureScopeV1, Event, EventDraft, Hash, LocalErasureAuthorizationV1,
-    LocalErasureIdempotencyV1, PreparedErasureCasV1, ResidentEndedGrantV1, ResidentErasureClassV1,
-    ResidentErasureIdentityV1, ResidentFileNoteV1, ResidentGrantRefV1, ResidentGrantStandingV1,
-    ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyRowV1, ResidentKeyStateV1,
-    ResidentKeyStoreErrorV1, ResidentLogGrantV1, ResidentLoggedErasureV1, ResidentNotedFileV1,
-    ResidentRecordV1, ResidentRepeatNoteV1, ResidentRepeatV1, ResidentRetentionEndV1,
-    ResidentStartActionsV1, ResidentStartFactsV1, ResidentStartQueryV1, ResidentStoredErasureV1,
-    ResidentWithdrawnV1, TimelineId, WallTime, EVENT_TYPE_CONSENT_GRANTED_V1,
-    EVENT_TYPE_CONSENT_REVOKED_V1,
+    LocalErasureIdempotencyV1, PreparedErasureCasV1, ResidentEndCauseV1, ResidentEndedGrantV1,
+    ResidentErasureClassV1, ResidentErasureIdentityV1, ResidentFileNoteV1, ResidentGrantRefV1,
+    ResidentGrantStandingV1, ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyRowV1,
+    ResidentKeyStateV1, ResidentKeyStoreErrorV1, ResidentLogGrantV1, ResidentLoggedErasureV1,
+    ResidentNotedFileV1, ResidentRecordV1, ResidentRepeatNoteV1, ResidentRepeatV1,
+    ResidentRetentionEndV1, ResidentStartActionsV1, ResidentStartFactsV1, ResidentStartQueryV1,
+    ResidentStoredErasureV1, ResidentWithdrawnV1, TimelineId, WallTime,
+    EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
 };
 
 /// Key rows, by key id.
@@ -459,28 +459,29 @@ fn refused(error: &dyn std::fmt::Display) -> CoreError {
     CoreError::Storage(error.to_string())
 }
 
-/// Note the time at which `draft` ends the grant that it revokes, unless one
-/// is noted.
+/// Note the ending of the grant that `draft` revokes, unless one is noted.
 pub(crate) fn note_grant_ending(
     records: &mut impl ResidentRecordsV1,
     host: &impl ResidentHostV1,
     timeline: TimelineId,
     draft: &EventDraft,
+    room: EntityId,
+    cause: ResidentEndCauseV1,
     reading: Option<WallTime>,
 ) -> Result<(), CoreError> {
     let revocation = ConsentRevokedV1::decode(&draft.payload).map_err(|error| refused(&error))?;
     let events = host.timeline_events(timeline)?;
-    let grant = events
+    let given = events
         .iter()
         .find(|event| {
             event.seq.as_u64() == revocation.grant_seq
                 && event.event_type.as_str() == EVENT_TYPE_CONSENT_GRANTED_V1
         })
-        .map(|event| ResidentGrantRefV1 {
-            timeline,
-            event: event.id,
-        })
         .ok_or_else(|| refused(&"revocation names no grant of the Timeline"))?;
+    let grant = ResidentGrantRefV1 {
+        timeline,
+        event: given.id,
+    };
     let key = grant_key(grant);
     if has(records, GRANT_ENDING, &key).map_err(|error| refused(&error))? {
         return Ok(());
@@ -489,6 +490,10 @@ pub(crate) fn note_grant_ending(
         .and_then(|time| {
             let ended = ResidentEndedGrantV1 {
                 grant,
+                room,
+                person: revocation.subject_id,
+                grant_digest: given.payload_hash,
+                cause,
                 time,
                 logged: false,
             };
@@ -727,10 +732,12 @@ macro_rules! resident_key_store_port {
                 &mut self,
                 timeline: pos_core::TimelineId,
                 draft: &pos_core::EventDraft,
+                room: pos_core::EntityId,
+                cause: pos_core::ResidentEndCauseV1,
                 permit: pos_core::ConsentAppendPermit,
                 cleanup_scope: pos_core::AppendDedupScope,
             ) -> Result<Vec<pos_core::Event>, pos_core::CoreError> {
-                self.append_resident_ending(timeline, draft, permit, cleanup_scope)
+                self.append_resident_ending(timeline, draft, room, cause, permit, cleanup_scope)
             }
 
             fn resident_start_facts(

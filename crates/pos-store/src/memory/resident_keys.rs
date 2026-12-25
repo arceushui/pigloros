@@ -3,9 +3,9 @@
 use std::collections::BTreeMap;
 
 use pos_core::{
-    AppendDedupScope, ConsentAppendPermit, CoreError, ErasureErrorV1, ErasureReferenceV1, Event,
-    EventDraft, EventStore, PreparedErasureCasV1, ResidentKeyStoreErrorV1, SeqRange, TimelineId,
-    WallTime,
+    AppendDedupScope, ConsentAppendPermit, CoreError, EntityId, ErasureErrorV1, ErasureReferenceV1,
+    Event, EventDraft, EventStore, PreparedErasureCasV1, ResidentEndCauseV1,
+    ResidentKeyStoreErrorV1, SeqRange, TimelineId, WallTime,
 };
 
 use super::MemoryStore;
@@ -92,12 +92,22 @@ impl MemoryStore {
         &mut self,
         timeline: TimelineId,
         draft: &EventDraft,
+        room: EntityId,
+        cause: ResidentEndCauseV1,
         permit: ConsentAppendPermit,
         cleanup_scope: AppendDedupScope,
     ) -> Result<Vec<Event>, CoreError> {
         let reading = self.resident_reading();
         let mut records = self.resident_records.clone();
-        crate::resident_keys::note_grant_ending(&mut records, self, timeline, draft, reading)?;
+        crate::resident_keys::note_grant_ending(
+            &mut records,
+            self,
+            timeline,
+            draft,
+            room,
+            cause,
+            reading,
+        )?;
         let events = self.append_unshared_consent_revocation(
             timeline,
             std::slice::from_ref(draft),
@@ -115,8 +125,7 @@ crate::resident_keys::resident_key_store_port!(MemoryStore);
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use pos_core::{
-        EntityId, ResidentKeyAssignmentV1, ResidentKeyRowV1, ResidentKeyStateV1,
-        ResidentKeyStorePortV1,
+        ResidentKeyAssignmentV1, ResidentKeyRowV1, ResidentKeyStateV1, ResidentKeyStorePortV1,
     };
 
     use super::*;

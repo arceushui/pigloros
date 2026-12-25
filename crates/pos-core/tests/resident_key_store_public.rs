@@ -3,8 +3,8 @@
 
 use pos_core::{
     ensure_resident_id_v1, ensure_standalone_resident_role_v1, EntityId, EventId, Hash,
-    ResidentGrantRefV1, ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyStoreErrorV1,
-    ResidentRoleV1, TimelineId,
+    ResidentEndCauseV1, ResidentErasureClassV1, ResidentGrantRefV1, ResidentHolderV1,
+    ResidentKeyAssignmentV1, ResidentKeyStoreErrorV1, ResidentRoleV1, TimelineId,
 };
 use ulid::Ulid;
 
@@ -101,6 +101,28 @@ fn holders_and_roles_have_the_codes_of_the_key_file() {
         assert_eq!(ResidentRoleV1::from_code(u64::from(code)), Some(role));
     }
     assert_eq!(ResidentRoleV1::from_code(5), None);
+}
+
+#[test]
+fn causes_and_classes_have_the_codes_of_the_deletion_log() {
+    let causes = [ResidentEndCauseV1::Revoked, ResidentEndCauseV1::RanOut];
+    for (code, cause) in (0..).zip(causes) {
+        assert_eq!(cause.code(), code);
+        assert_eq!(ResidentEndCauseV1::from_code(u64::from(code)), Some(cause));
+    }
+    assert_eq!(ResidentEndCauseV1::from_code(2), None);
+    let classes = [
+        ResidentErasureClassV1::PrivateSubjectData,
+        ResidentErasureClassV1::ConsentedSharedData,
+    ];
+    for (code, class) in (0..).zip(classes) {
+        assert_eq!(class.code(), code);
+        assert_eq!(
+            ResidentErasureClassV1::from_code(u64::from(code)),
+            Some(class)
+        );
+    }
+    assert_eq!(ResidentErasureClassV1::from_code(2), None);
 }
 
 #[test]

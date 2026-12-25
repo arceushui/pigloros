@@ -4,9 +4,9 @@
 //! immediate transaction under `synchronous=FULL`.
 
 use pos_core::{
-    error::CoreError, AppendDedupScope, ConsentAppendPermit, ErasureErrorV1, ErasureReferenceV1,
-    Event, EventDraft, EventStore, PreparedErasureCasV1, ResidentKeyStoreErrorV1, SeqRange,
-    TimelineId, WallTime,
+    error::CoreError, AppendDedupScope, ConsentAppendPermit, EntityId, ErasureErrorV1,
+    ErasureReferenceV1, Event, EventDraft, EventStore, PreparedErasureCasV1, ResidentEndCauseV1,
+    ResidentKeyStoreErrorV1, SeqRange, TimelineId, WallTime,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -194,6 +194,8 @@ impl SqliteStore {
         &mut self,
         timeline: TimelineId,
         draft: &EventDraft,
+        room: EntityId,
+        cause: ResidentEndCauseV1,
         permit: ConsentAppendPermit,
         cleanup_scope: AppendDedupScope,
     ) -> Result<Vec<Event>, CoreError> {
@@ -204,6 +206,8 @@ impl SqliteStore {
                 store,
                 timeline,
                 draft,
+                room,
+                cause,
                 reading,
             )?;
             store.append_unshared_consent_revocation(

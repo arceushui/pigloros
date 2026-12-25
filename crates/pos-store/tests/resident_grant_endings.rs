@@ -14,10 +14,10 @@ use pos_core::{
     ConsentAppendPermit, ConsentAppendRefusalV1, ConsentAuthority, ConsentAuthorityOriginV1,
     ConsentRevokedV1, CoreError, EntityId, ErasureContainmentGateV1, Event, EventDraft, EventStore,
     Hash, KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, Kind, PrincipalRefV1,
-    ResidentEndedGrantV1, ResidentFileNoteV1, ResidentGrantRefV1, ResidentGrantStandingV1,
-    ResidentHolderV1, ResidentKeyStorePortV1, ResidentLogGrantV1, ResidentNotedFileV1,
-    ResidentStartFactsV1, ResidentStartQueryV1, Seq, TimelineEventEnvelopeV1, TimelineId, WallTime,
-    EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
+    ResidentEndCauseV1, ResidentEndedGrantV1, ResidentFileNoteV1, ResidentGrantRefV1,
+    ResidentGrantStandingV1, ResidentHolderV1, ResidentKeyStorePortV1, ResidentLogGrantV1,
+    ResidentNotedFileV1, ResidentStartFactsV1, ResidentStartQueryV1, Seq, TimelineEventEnvelopeV1,
+    TimelineId, WallTime, EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
 };
 use pos_crypto::{
     key_roles::{sign_timeline_event_for_registered_role, SigningKeyMaterial},
@@ -34,6 +34,9 @@ impl<T: ConsentSeedingStoreV1 + ResidentKeyStorePortV1 + EventStore> Store for T
 
 /// The time that every store's clock reads.
 const NOW: u64 = 5_000;
+
+/// The room of the ended grant.
+const ROOM: EntityId = EntityId::from_ulid(Ulid::from_bytes([7; 16]));
 
 struct FixedClock(Arc<AtomicU64>);
 
@@ -127,9 +130,20 @@ impl Seeded {
     }
 
     fn end(&mut self, draft: &EventDraft) -> Result<Vec<Event>, CoreError> {
+        self.end_as(draft, ROOM, ResidentEndCauseV1::Revoked)
+    }
+
+    fn end_as(
+        &mut self,
+        draft: &EventDraft,
+        room: EntityId,
+        cause: ResidentEndCauseV1,
+    ) -> Result<Vec<Event>, CoreError> {
         self.store.append_resident_grant_ending(
             self.timeline,
             draft,
+            room,
+            cause,
             self.permit,
             AppendDedupScope::from_keyed_hash([6; 32]),
         )
@@ -191,6 +205,10 @@ fn an_ending_is_appended_and_timed_together() -> TestResult {
         assert_eq!(events.len(), 1, "{name}");
         let ended = ResidentEndedGrantV1 {
             grant: fixture.grant_ref(),
+            room: ROOM,
+            person: fixture.subject,
+            grant_digest: fixture.grant.payload_hash,
+            cause: ResidentEndCauseV1::Revoked,
             time: WallTime::from_micros(NOW),
             logged: false,
         };
@@ -199,9 +217,10 @@ fn an_ending_is_appended_and_timed_together() -> TestResult {
         assert_eq!(facts.log_grants, [ResidentGrantStandingV1::Ended], "{name}");
         assert_eq!(facts.highest_time, ended.time, "{name}");
 
-        // A second revocation of the grant keeps the first time.
+        // A second revocation of the grant keeps the first note.
         fixture.clock.store(NOW + 1_000, Ordering::SeqCst);
-        fixture.end(&fixture.revocation(seq, seq + 2)?)?;
+        let again = fixture.revocation(seq, seq + 2)?;
+        fixture.end_as(&again, EntityId::new(), ResidentEndCauseV1::RanOut)?;
         assert_eq!(fixture.facts(Vec::new())?.ended_grants, [ended], "{name}");
 
         fixture.store.note_resident_key_file(
@@ -223,6 +242,24 @@ fn an_ending_is_appended_and_timed_together() -> TestResult {
             }],
             "{name}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn an_ending_keeps_the_cause_that_the_caller_names() -> TestResult {
+    for mut fixture in seeded()? {
+        let name = fixture.name;
+        let seq = fixture.grant.seq.as_u64();
+        let draft = fixture.revocation(seq, seq + 1)?;
+        fixture.end_as(&draft, ROOM, ResidentEndCauseV1::RanOut)?;
+        let causes: Vec<_> = fixture
+            .facts(Vec::new())?
+            .ended_grants
+            .iter()
+            .map(|ended| ended.cause)
+            .collect();
+        assert_eq!(causes, [ResidentEndCauseV1::RanOut], "{name}");
     }
     Ok(())
 }
