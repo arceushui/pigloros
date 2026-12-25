@@ -70,6 +70,7 @@ pub use evaluator_release::{
 };
 pub use filesystem::{
     ConformanceStoreInitV1, ConformanceStoreInstanceV1, FilesystemPublicationStoreV1,
+    FilesystemWriterLockV1,
 };
 pub use index::{
     ConformancePublicationIndexV1, EvidenceClassV1, LifecycleCeilingV1,

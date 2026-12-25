@@ -33,9 +33,14 @@ fn open(sandbox: &Sandbox) -> TestResult<FilesystemPublicationStoreV1> {
     )?)
 }
 
-/// Whether another file description holds the lock on `marker`.
+/// Whether another file description holds the lock on `marker`. A probe that takes the lock
+/// unlocks it, so that no forked process can keep it.
 fn is_held(marker: &Path) -> bool {
-    File::open(marker).is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
+    File::open(marker).is_ok_and(|file| {
+        let held = matches!(file.try_lock(), Err(TryLockError::WouldBlock));
+        drop(file.unlock());
+        held
+    })
 }
 
 /// Publish `history` with `records` on top of `anchor`.
