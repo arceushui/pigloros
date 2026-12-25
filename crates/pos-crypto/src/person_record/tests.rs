@@ -469,16 +469,19 @@ fn a_row_opens_only_in_its_own_context() -> TestResult {
 }
 
 // A record rewritten to name another context passes the comparison with that
-// context, so only authentication can refuse it.
+// context, so only authentication can refuse it. Each starts from a record that
+// this code sealed, so its tag covers only what the code authenticates.
 
 #[test]
 fn a_rewritten_row_fails_authentication() -> TestResult {
     let material = material()?;
     let key = person_key(&material);
+    let sealed = PersonRowV1::encrypt_with_salt(key, preference(), &salt(), b"hello")?;
+    let record = sealed.as_bytes();
     let other = EntityId::from_ulid(Ulid::from_bytes(run(1)));
     let owner = Value::Text(subject_owner_id(other)?);
     let renamed = replaced(
-        &changed(PREFERENCE_RECORD, 2, owner)?,
+        &replaced(record, 2, owner)?,
         3,
         Value::Bytes(other.inner().to_bytes().to_vec()),
     )?;
@@ -490,23 +493,19 @@ fn a_rewritten_row_fails_authentication() -> TestResult {
     let resource = Value::Bytes(run::<16>(0x91).to_vec());
     for (bytes, key, expected) in [
         (renamed, other_person, preference()),
+        (replaced(record, 5, uint(2))?, next_epoch, preference()),
         (
-            changed(PREFERENCE_RECORD, 5, uint(2))?,
-            next_epoch,
-            preference(),
-        ),
-        (
-            changed(PREFERENCE_RECORD, 6, uint(2))?,
+            replaced(record, 6, uint(2))?,
             key,
             revision(GatewayRevisionKindV1::OptionSpec, 0x90, 1),
         ),
         (
-            changed(PREFERENCE_RECORD, 7, resource)?,
+            replaced(record, 7, resource)?,
             key,
             revision(GatewayRevisionKindV1::Preference, 0x91, 1),
         ),
         (
-            changed(PREFERENCE_RECORD, 8, uint(2))?,
+            replaced(record, 8, uint(2))?,
             key,
             revision(GatewayRevisionKindV1::Preference, 0x90, 2),
         ),
@@ -520,12 +519,21 @@ fn a_rewritten_row_fails_authentication() -> TestResult {
 #[test]
 fn a_rewritten_event_field_fails_authentication() -> TestResult {
     let material = material()?;
-    let next_epoch = PersonKeyV1 {
-        epoch: 2,
-        ..person_key(&material)
-    };
-    let read = SubjectCiphertextV2::from_bytes(&changed(DATA_RECORD, 5, uint(2))?)?;
-    assert_eq!(data_field().open(&read, next_epoch), AUTHENTICATION);
+    let key = person_key(&material);
+    let field = data_field();
+    let sealed = field.seal(key, DATA_PLAINTEXT)?;
+    let next_epoch = PersonKeyV1 { epoch: 2, ..key };
+    // Neither the HKDF info nor the context digest holds the field tag.
+    let mut retagged = field.clone();
+    retagged.tag = "other".to_owned();
+    for (index, value, expected, key) in [
+        (5, uint(2), &field, next_epoch),
+        (12, Value::Text("other".to_owned()), &retagged, key),
+    ] {
+        let bytes = replaced(sealed.as_bytes(), index, value)?;
+        let read = SubjectCiphertextV2::from_bytes(&bytes)?;
+        assert_eq!(expected.open(&read, key), AUTHENTICATION, "element {index}");
+    }
     Ok(())
 }
 
