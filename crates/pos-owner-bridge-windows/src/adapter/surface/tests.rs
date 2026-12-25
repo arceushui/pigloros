@@ -11,7 +11,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use pos_owner_bridge::fake::clock::FakeClock;
 use pos_owner_bridge::fake::host::{FakeLoopback, FakeStore};
 use pos_owner_bridge::{
-    BridgeError, LifecycleCode, MonotonicClock, OwnerWebSurface, ProcessIdentity, SurfaceSpec,
+    BridgeError, CleanupStore, LifecycleCode, MonotonicClock, OwnerWebSurface, ProcessIdentity,
+    SurfaceSpec,
 };
 use pos_owner_bridge_codec::{CeremonyId, ImagePathSha256};
 
