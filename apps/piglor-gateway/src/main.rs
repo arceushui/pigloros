@@ -40,6 +40,7 @@ use piglor_gateway::mode_profile::{
     GatewayModeBindingV1, GatewayModeProfileIdV1, GatewayModeStoreLockV1, GatewayNetworkGrantV1,
     GatewayServeCompositionV1,
 };
+use piglor_gateway::origin_check::ListedHostV1;
 #[cfg(all(target_os = "linux", feature = "test-support"))]
 use piglor_gateway::owner_mode_migration::migrate_owner_store_gateway_mode_v1;
 #[cfg(all(target_os = "linux", feature = "test-support"))]
@@ -107,7 +108,7 @@ macro_rules! migrate_mode_synopsis {
     };
 }
 const USAGE_SYNOPSIS: &str = concat!(
-    "Usage: piglor-gateway <owntracks|erasure-admissions|serve --profile <profile> [addr] [sqlite-path] [--network-grant <owntracks|public-read-only>]... [--owntracks-owner-key <path>] [--require-local-fork-authority] [--require-local-erasure]|",
+    "Usage: piglor-gateway <owntracks|erasure-admissions|serve --profile <profile> [addr] [sqlite-path] [--network-grant <owntracks|public-read-only>]... [--allowed-host <name>]... [--owntracks-owner-key <path>] [--require-local-fork-authority] [--require-local-erasure]|",
     migrate_mode_synopsis!(),
     "|provision-local-fork-authority <sqlite-path>|provision-local-principal <sqlite-path>|provision-world-bodies <sqlite-path>|provision-local-erasure <sqlite-path> --issued-by <key-id> --signer-owner <owner-id> --out <absolute-path> [--expiry <unix-seconds>] [--signer-epoch <epoch>] [--rotation routine|compromise]|advance-trust-policy <absolute-tps1-path>|reset-trust-clock|version>"
 );
@@ -738,12 +739,13 @@ fn parse_serve_args(args: &[String]) -> Result<ServeArgs, RunError> {
 }
 
 /// One `serve` invocation: its flags plus the required `--profile` and the
-/// repeatable `--network-grant` (ADR-134 §4).
+/// repeatable `--network-grant` and `--allowed-host`.
 #[derive(Debug)]
 struct ServeRequest {
     args: ServeArgs,
     profile: GatewayModeProfileIdV1,
     network_grants: BTreeSet<GatewayNetworkGrantV1>,
+    listed_hosts: BTreeSet<ListedHostV1>,
 }
 
 impl ServeRequest {
@@ -758,15 +760,18 @@ impl ServeRequest {
                 .then(|| PathBuf::from(FORK_ADMISSION_SOCKET)),
             ledger_source: environment.source.clone(),
             network_grants: self.network_grants.clone(),
+            listed_hosts: self.listed_hosts.clone(),
         }
     }
 }
 
-/// The execution-mode flags of `serve`, split from the other arguments.
+/// The `serve` flags of the composition that take a value, split from the
+/// other arguments.
 #[derive(Default)]
 struct ModeFlags {
     profile: Option<GatewayModeProfileIdV1>,
     network_grants: BTreeSet<GatewayNetworkGrantV1>,
+    listed_hosts: BTreeSet<ListedHostV1>,
     rest: Vec<String>,
 }
 
@@ -779,6 +784,7 @@ fn parse_serve_request(args: &[String]) -> Result<ServeRequest, RunError> {
             args,
             profile,
             network_grants: flags.network_grants,
+            listed_hosts: flags.listed_hosts,
         })
     })
 }
@@ -787,7 +793,10 @@ fn split_mode_flags(args: &[String]) -> Result<ModeFlags, RunError> {
     let mut flags = ModeFlags::default();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
-        if arg == "--profile" || arg == "--network-grant" {
+        if matches!(
+            arg.as_str(),
+            "--profile" | "--network-grant" | "--allowed-host"
+        ) {
             let value = args
                 .next()
                 .ok_or_else(|| format!("{arg} requires a value"))?;
@@ -800,14 +809,44 @@ fn split_mode_flags(args: &[String]) -> Result<ModeFlags, RunError> {
 }
 
 fn mode_flag(flags: &mut ModeFlags, flag: &str, value: &str) -> Result<(), RunError> {
-    if flag == "--profile" {
-        if flags.profile.replace(value.parse()?).is_some() {
-            return Err("--profile may be specified once".into());
-        }
-    } else if !flags.network_grants.insert(value.parse()?) {
-        return Err("each --network-grant may be specified once".into());
+    match flag {
+        "--profile" => profile_flag(flags, value),
+        "--network-grant" => insert_once(
+            &mut flags.network_grants,
+            value,
+            "each --network-grant may be specified once",
+        ),
+        _ => insert_once(
+            &mut flags.listed_hosts,
+            value,
+            "each --allowed-host may be specified once",
+        ),
+    }
+}
+
+fn profile_flag(flags: &mut ModeFlags, value: &str) -> Result<(), RunError> {
+    if flags.profile.replace(value.parse()?).is_some() {
+        return Err("--profile may be specified once".into());
     }
     Ok(())
+}
+
+/// Add the value of a repeatable flag, which may name each value once.
+fn insert_once<T>(
+    values: &mut BTreeSet<T>,
+    value: &str,
+    repeated: &'static str,
+) -> Result<(), RunError>
+where
+    T: std::str::FromStr + Ord,
+    T::Err: std::error::Error + Send + Sync + 'static,
+{
+    value.parse().map_err(RunError::from).and_then(|value| {
+        values
+            .insert(value)
+            .then_some(())
+            .ok_or_else(|| repeated.into())
+    })
 }
 
 fn credential_directory_from(
@@ -1111,6 +1150,7 @@ async fn serve_gateway(
                 ledger_view,
                 ledger_write,
             },
+            mode.listed_hosts(),
         ),
         mode,
     );
@@ -1432,6 +1472,44 @@ mod tests {
         fn test_ok(self) -> Result<T, Box<dyn std::error::Error + Send + Sync>> {
             self.ok_or_else(|| "expected a value".into())
         }
+    }
+
+    #[test]
+    fn serve_lists_each_allowed_host_once() -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+    {
+        let parse = |args: &[&str]| {
+            let args = args.iter().map(ToString::to_string).collect::<Vec<_>>();
+            parse_serve_request(&args)
+        };
+        let unlisted = parse(&["--profile", "gateway-mode-local-v1"]).test_ok()?;
+        assert!(unlisted.listed_hosts.is_empty());
+        let listed = parse(&[
+            "--profile",
+            "gateway-mode-local-v1",
+            "--allowed-host",
+            "town.lan",
+        ])
+        .test_ok()?;
+        let composition = listed.composition(&LedgerEnvironment::default());
+        assert_eq!(
+            composition.listed_hosts,
+            BTreeSet::from(["town.lan".parse::<ListedHostV1>()?])
+        );
+        for (args, expected) in [
+            (&["--allowed-host"][..], "requires a value"),
+            (
+                &["--allowed-host", "town.lan:8080"][..],
+                "one host name without a port",
+            ),
+            (
+                &["--allowed-host", "town.lan", "--allowed-host", "Town.LAN"][..],
+                "each --allowed-host may be specified once",
+            ),
+        ] {
+            let error = parse(args).test_err()?;
+            assert!(error.to_string().contains(expected), "{args:?}: {error}");
+        }
+        Ok(())
     }
 
     #[test]
@@ -3065,6 +3143,71 @@ mod erasure_gate_coverage_tests {
         Ok(response)
     }
 
+    /// The status line of `GET /v1/ledger` at `addr` under the name `host`.
+    fn ledger_status(addr: SocketAddr, host: &str) -> std::io::Result<String> {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(addr)?;
+        write!(
+            stream,
+            "GET /v1/ledger HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+        )?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response)?;
+        Ok(response.lines().next().unwrap_or_default().to_owned())
+    }
+
+    #[tokio::test]
+    async fn a_served_gateway_answers_the_names_the_operator_listed(
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let addr = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+        let args = [
+            "--profile",
+            "gateway-mode-local-v1",
+            "--allowed-host",
+            "town.lan",
+            "--allowed-host",
+            "[fd00::1]",
+            &addr.to_string(),
+        ]
+        .map(str::to_owned);
+        let request = parse_serve_request(&args)?;
+        let server = tokio::spawn(async move {
+            serve_request(
+                &request,
+                None,
+                std::future::pending(),
+                LedgerEnvironment::default(),
+            )
+            .await
+            .map_err(|error| error.to_string())
+        });
+        let statuses = tokio::task::spawn_blocking(move || {
+            // Wait for the listener to be bound, however long startup takes.
+            for _ in 0..3_000 {
+                if std::net::TcpStream::connect(addr).is_ok() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            ["town.lan:9000", "[fd00::1]", "localhost", "other.lan"]
+                .into_iter()
+                .map(|host| ledger_status(addr, host))
+                .collect::<std::io::Result<Vec<_>>>()
+        })
+        .await??;
+        assert_eq!(
+            statuses,
+            [
+                "HTTP/1.1 200 OK",
+                "HTTP/1.1 200 OK",
+                "HTTP/1.1 200 OK",
+                "HTTP/1.1 403 Forbidden",
+            ]
+        );
+        server.abort();
+        Ok(())
+    }
+
     /// ADR-134 §8 and H1 on #1021: a writer that migrates the store under a
     /// serving Gateway (bypassing the mode lock, as another process would)
     /// makes the Gateway's next write `503`, fires the stale signal that
@@ -3214,6 +3357,7 @@ fn local_request(
         },
         profile: GatewayModeProfileIdV1::Local,
         network_grants,
+        listed_hosts: BTreeSet::new(),
     }
 }
 

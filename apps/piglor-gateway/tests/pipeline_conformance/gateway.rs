@@ -143,6 +143,7 @@ fn bind_local_mode(
             fork_admission_socket: None,
             ledger_source: None,
             network_grants: std::collections::BTreeSet::new(),
+            listed_hosts: std::collections::BTreeSet::new(),
         },
         host,
     )

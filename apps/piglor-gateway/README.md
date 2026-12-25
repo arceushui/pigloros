@@ -33,6 +33,25 @@ cargo run -p piglor-gateway --locked -- \
   serve --profile gateway-mode-local-v1 127.0.0.1:8080 /tmp/piglor-gw.db
 ```
 
+### Host and Origin
+
+The loopback listener answers a request only when its `Host` is `localhost`, `127.0.0.1`, `[::1]`
+or a name you listed. The host of an absolute-form request target and, when the request carries an
+`Origin`, that Origin's host must be one of them too. The port is not compared. Anything else is `403 origin-refused` before the body is read, so a web page
+whose name is re-pointed at this computer cannot call the Gateway. A program on the same computer
+is not stopped. To list a name, for example the one a reverse proxy or a container network forwards,
+repeat `--allowed-host`:
+
+```bash
+piglor-gateway serve --profile gateway-mode-local-v1 \
+  --allowed-host town.lan --allowed-host '[fd00::1]' 127.0.0.1:8080 /tmp/piglor-gw.db
+```
+
+A name is a host without a scheme or port: ASCII letters, digits, `-`, `.` and `_`, not starting
+with `-`, or an IPv6 address in brackets, which matches any spelling of the same address. Binding
+another loopback address, such as `127.0.0.2`, also needs that address listed. The non-loopback (spectator)
+listener does not check these headers.
+
 ### Execution mode
 
 `serve` requires `--profile`, the Gateway execution-mode profile the process and its store serve

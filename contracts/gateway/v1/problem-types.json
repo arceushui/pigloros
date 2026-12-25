@@ -250,6 +250,15 @@
         503
       ],
       "description": "The operator closed new erasure admissions on this host; nothing was requested. Only the operator reopening them clears it, so a retry alone never succeeds. Exact retries of admitted requests, their status reads and their completion continue."
+    },
+    {
+      "code": "origin-refused",
+      "type": "urn:pigloros:gateway:v1:problem:origin-refused",
+      "title": "Origin refused",
+      "statuses": [
+        403
+      ],
+      "description": "The loopback listener does not answer to the request's Host, Origin or absolute-form target. The body was not read and nothing was recorded. Address the Gateway by a loopback name, or ask the operator to list the name; a retry alone never succeeds."
     }
   ]
 }
