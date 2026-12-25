@@ -1,3 +1,5 @@
+use std::{fmt::Debug, io::Write as _};
+
 use pos_core::Seq;
 
 use super::*;
@@ -11,9 +13,19 @@ use crate::executor::counterfactual::{
     worker::ConsentStopV1,
 };
 
-fn claim(actor: EntityId, refs: [&Value; 2]) -> TestResult<ClaimRecordV1> {
-    let consent = |value: &Value| Ulid::from_string(value.as_str().unwrap_or_default());
-    Ok(ClaimRecordV1 {
+fn must<T, E: Debug>(result: Result<T, E>) -> T {
+    result.unwrap_or_else(|error| {
+        drop(writeln!(
+            std::io::stderr().lock(),
+            "fixture failure: {error:?}"
+        ));
+        std::panic::resume_unwind(Box::new(format!("{error:?}")))
+    })
+}
+
+fn claim(actor: EntityId, refs: [&Value; 2]) -> ClaimRecordV1 {
+    let consent = |value: &Value| must(Ulid::from_string(value.as_str().unwrap_or_default()));
+    ClaimRecordV1 {
         kind: CounterfactualKindV1::Fork,
         principal_id: Ulid::from(3_u128),
         actor_entity_id: actor.inner(),
@@ -32,8 +44,8 @@ fn claim(actor: EntityId, refs: [&Value; 2]) -> TestResult<ClaimRecordV1> {
         profile_digest: [0x44; 32],
         trust_policy_digest: [0x45; 32],
         consent_refs: ConsentRefsV1 {
-            room: consent(refs[0])?,
-            grant: consent(refs[1])?,
+            room: consent(refs[0]),
+            grant: consent(refs[1]),
         },
         member_count: 1,
         request_content_ref: EventRefV1 {
@@ -41,57 +53,85 @@ fn claim(actor: EntityId, refs: [&Value; 2]) -> TestResult<ClaimRecordV1> {
             event_id: Ulid::from(11_u128),
         },
         mode_profile_digest: [0x4c; 32],
-    })
+    }
+}
+
+/// A Gateway over a Local store provisioned with three consents.
+struct Consented {
+    gateway: Gateway,
+    app: Router,
+    _directory: tempfile::TempDir,
+}
+
+fn consented_world() -> Consented {
+    let directory = must(tempfile::tempdir());
+    let path = must(sqlite_path(&directory));
+    must(bind_local(&path));
+    let provision = must(consented_provision());
+    let (gateway, app) = must(consented_gateway(&path, &provision));
+    Consented {
+        gateway,
+        app,
+        _directory: directory,
+    }
+}
+
+async fn consent_refs(app: &Router, actor: EntityId) -> [Value; 3] {
+    let session = must(session_of(app, actor).await);
+    [0, 1, 2].map(|index| session["consents"][index]["consent_ref"].clone())
+}
+
+/// `record` with a consent Timeline head one past the one it was read at.
+fn ahead_of(mut record: GatewayAuthorityRecordV1) -> GatewayAuthorityRecordV1 {
+    let consented = must(record.consented.as_mut().ok_or("consent-bound chains"));
+    consented.head = Seq::from_u64(consented.head.as_u64() + 1);
+    record
 }
 
 #[tokio::test]
-async fn a_revocation_stops_only_the_claims_that_name_the_consent() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let path = sqlite_path(&directory)?;
-    bind_local(&path)?;
-    let actor = actor()?;
-    let (gateway, app) = consented_gateway(&path, &consented_provision()?)?;
-    let session = session_of(&app, actor).await?;
-    let refs = [0, 1, 2].map(|index| session["consents"][index]["consent_ref"].clone());
-    let named = claim(actor, [&refs[0], &refs[1]])?;
-    let other = claim(actor, [&refs[0], &refs[2]])?;
-    assert_eq!(gateway.claimed_consent_stop(&named).await, Ok(None));
-    let (recorded, _) = revoke_with(&app, actor, &refs[1], "revoke-signals").await?;
-    assert_eq!(recorded, StatusCode::CREATED);
+async fn a_revocation_stops_only_the_claims_that_name_the_consent() {
+    let world = consented_world();
+    let actor = must(actor());
+    let refs = consent_refs(&world.app, actor).await;
+    let named = claim(actor, [&refs[0], &refs[1]]);
+    let other = claim(actor, [&refs[0], &refs[2]]);
+    assert_eq!(world.gateway.claimed_consent_stop(&named).await, Ok(None));
+    let revoked = revoke_with(&world.app, actor, &refs[1], "revoke-signals").await;
+    assert_eq!(must(revoked).0, StatusCode::CREATED);
     assert_eq!(
-        gateway.claimed_consent_stop(&named).await,
+        world.gateway.claimed_consent_stop(&named).await,
         Ok(Some(ConsentStopV1::Revoked))
     );
-    assert_eq!(gateway.claimed_consent_stop(&other).await, Ok(None));
+    assert_eq!(world.gateway.claimed_consent_stop(&other).await, Ok(None));
     // A store that no longer reads cannot prove the pin current.
-    gateway.shutdown().await?;
+    must(world.gateway.shutdown().await);
     assert_eq!(
-        gateway.claimed_consent_stop(&named).await,
+        world.gateway.claimed_consent_stop(&named).await,
         Err(WriteRefusalV1::Refused)
     );
-    drop(gateway);
-    drop(app);
-    Ok(())
+    drop(world);
 }
 
 /// A store record ahead of the pin, or one that did not read, proves no pin.
 #[tokio::test]
-async fn a_pin_the_store_is_ahead_of_is_not_current() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let path = sqlite_path(&directory)?;
-    bind_local(&path)?;
-    let (gateway, app) = consented_gateway(&path, &consented_provision()?)?;
-    let authorization = gateway.authorization.as_deref().ok_or("an authorizer")?;
-    let record = gateway.source_record(authorization).await?;
-    let mut ahead = record.clone().ok_or("a store record")?;
-    let consented = ahead.consented.as_mut().ok_or("consent-bound chains")?;
-    consented.head = Seq::from_u64(consented.head.as_u64() + 1);
-    assert!(current_pin(authorization, Ok(record)).is_some());
+async fn a_pin_the_store_is_ahead_of_is_not_current() {
+    let world = consented_world();
+    let authorization = must(
+        world
+            .gateway
+            .authorization
+            .as_deref()
+            .ok_or("an authorizer"),
+    );
+    // The pin holds no consents until it is first brought current.
+    must(world.gateway.bring_current(authorization).await);
+    let read = must(world.gateway.source_record(authorization).await);
+    let record = must(read.ok_or("a store record"));
+    let ahead = ahead_of(record.clone());
+    assert!(current_pin(authorization, Ok(Some(record))).is_some());
     assert!(current_pin(authorization, Ok(Some(ahead))).is_none());
     let unread = Err(crate::GatewayAuthorizationError::AuthorityUnavailable);
     assert!(current_pin(authorization, unread).is_none());
-    gateway.shutdown().await?;
-    drop(gateway);
-    drop(app);
-    Ok(())
+    must(world.gateway.shutdown().await);
+    drop(world);
 }
