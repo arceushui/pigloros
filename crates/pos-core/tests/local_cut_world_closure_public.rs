@@ -346,11 +346,11 @@ const fn structural_classification() -> ManifestOwnerLeafClassificationV1 {
     }
 }
 
-fn timeline_request(
+fn scope_source(
     timeline_id: TimelineId,
     sources: &[PolicySource],
-) -> Fallible<ManifestOwnerTimelineAdmissionRequestV1> {
-    let source = ManifestOwnerScopeSourceV1 {
+) -> Fallible<ManifestOwnerScopeSourceV1> {
+    Ok(ManifestOwnerScopeSourceV1 {
         owner_id: OWNER,
         timeline_id,
         rtp1_bytes: retention_policy()?.to_canonical_cbor(),
@@ -368,7 +368,32 @@ fn timeline_request(
                 opc1_bytes: closure.clone(),
             })
             .collect(),
-    };
+    })
+}
+
+/// `closure` with one byte appended to its member at `index`.
+fn with_longer_member(closure: &[u8], index: usize) -> Fallible<Vec<u8>> {
+    let mut rest = closure.get(4..).ok_or("short closure")?;
+    let mut rebuilt = b"OPC1".to_vec();
+    for member in 0..6 {
+        let (length, tail) = rest.split_at(8);
+        let (bytes, tail) = tail.split_at(usize::try_from(u64::from_be_bytes(length.try_into()?))?);
+        let mut bytes = bytes.to_vec();
+        if member == index {
+            bytes.push(0);
+        }
+        rebuilt.extend_from_slice(&u64::try_from(bytes.len())?.to_be_bytes());
+        rebuilt.extend_from_slice(&bytes);
+        rest = tail;
+    }
+    Ok(rebuilt)
+}
+
+fn timeline_request(
+    timeline_id: TimelineId,
+    sources: &[PolicySource],
+) -> Fallible<ManifestOwnerTimelineAdmissionRequestV1> {
+    let source = scope_source(timeline_id, sources)?;
     let scope = build_manifest_owner_scope_v1(&source, &|_, _| Some(structural_classification()))?;
     let reference = |kind| {
         scope
@@ -856,6 +881,30 @@ fn recorded_predecessor_must_be_the_latest_stored_binding() -> TestResult {
         validate_local_cut_owner_predecessors_v1(&batch, failing),
         Err(LocalCutOwnerErrorV1::StorageFailure)
     );
+    Ok(())
+}
+
+#[test]
+fn a_closure_member_that_differs_from_its_policy_is_refused() -> TestResult {
+    let (_, sources) = catalog([SEALED_METER; 2])?;
+    let honest = scope_source(timeline(1), &sources)?;
+    let build = |source: &ManifestOwnerScopeSourceV1| {
+        build_manifest_owner_scope_v1(source, &|_, _| Some(structural_classification()))
+    };
+    assert!(build(&honest).is_ok());
+    // The implementation, the base configuration and the retention policy.
+    for member in [2, 3, 5] {
+        let mut edited = honest.clone();
+        let copy = edited
+            .policy_sources
+            .first_mut()
+            .ok_or("missing fixture policy")?;
+        copy.opc1_bytes = with_longer_member(&copy.opc1_bytes, member)?;
+        assert_eq!(
+            build(&edited).err(),
+            Some(ManifestOwnerAdmissionErrorV1::InvalidBatch)
+        );
+    }
     Ok(())
 }
 
