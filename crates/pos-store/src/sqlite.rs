@@ -236,6 +236,7 @@ mod plugin_trust_registry_schema;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod qualified_host_store;
 mod registry_durability;
+mod resident_keys;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod subject_append_receipts;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
@@ -2715,10 +2716,12 @@ impl SqliteStore {
                  {}
                  {}
                  {}
+                 {}
                  COMMIT;",
                 sqlite_schema_ddl(gateway_mode_binding::GATEWAY_MODE_SCHEMA_TABLES),
                 sqlite_schema_ddl(gateway_revision::GATEWAY_REVISION_SCHEMA_TABLES),
-                sqlite_schema_ddl(erasure_admissions::ERASURE_ADMISSIONS_SCHEMA_TABLES)
+                sqlite_schema_ddl(erasure_admissions::ERASURE_ADMISSIONS_SCHEMA_TABLES),
+                sqlite_schema_ddl(resident_keys::RESIDENT_KEY_SCHEMA_TABLES)
             ))
             .map_err(Self::into_storage_error)
             .and_then(|()| self.prepare_gateway_revision_indexes())
@@ -2730,6 +2733,7 @@ impl SqliteStore {
             .and_then(|()| self.validate_gateway_mode_schema())
             .and_then(|()| self.validate_gateway_revision_schema())
             .and_then(|()| self.validate_erasure_admissions_schema())
+            .and_then(|()| self.validate_resident_key_schema())
             .and_then(|()| {
                 read_authority_state(&self.conn)
                     .map(|_| ())

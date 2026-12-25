@@ -1,0 +1,120 @@
+//! The resident key types: what each assignment names, the codes of holders
+//! and roles, and which ids and roles are refused.
+
+use pos_core::{
+    ensure_resident_id_v1, ensure_standalone_resident_role_v1, EntityId, EventId, Hash,
+    ResidentGrantRefV1, ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyStoreErrorV1,
+    ResidentRoleV1, TimelineId,
+};
+use ulid::Ulid;
+
+const fn entity(byte: u8) -> EntityId {
+    EntityId::from_ulid(Ulid::from_bytes([byte; 16]))
+}
+
+const fn grant() -> ResidentGrantRefV1 {
+    ResidentGrantRefV1 {
+        timeline: TimelineId::from_ulid(Ulid::from_bytes([3; 16])),
+        event: EventId::from_ulid(Ulid::from_bytes([4; 16])),
+    }
+}
+
+#[test]
+fn each_assignment_names_its_role_holder_room_person_and_grant() {
+    let (room, person) = (entity(1), entity(2));
+    let digest = Hash::from_bytes([5; 32]);
+    let gateway = ResidentHolderV1::Gateway;
+    let cases = [
+        (
+            ResidentKeyAssignmentV1::Provenance { room },
+            ResidentRoleV1::Provenance,
+            (ResidentHolderV1::Inference, Some(room), None, None),
+        ),
+        (
+            ResidentKeyAssignmentV1::RoomSpeech { room },
+            ResidentRoleV1::RoomSpeech,
+            (gateway, Some(room), None, None),
+        ),
+        (
+            ResidentKeyAssignmentV1::PersonSpeech { room, person },
+            ResidentRoleV1::PersonSpeech,
+            (gateway, Some(room), Some(person), None),
+        ),
+        (
+            ResidentKeyAssignmentV1::Memory {
+                room,
+                person,
+                grant: grant(),
+                grant_digest: digest,
+            },
+            ResidentRoleV1::Memory,
+            (gateway, Some(room), Some(person), Some((grant(), digest))),
+        ),
+        (
+            ResidentKeyAssignmentV1::PersonData { person },
+            ResidentRoleV1::PersonData,
+            (gateway, None, Some(person), None),
+        ),
+    ];
+    for (assignment, role, expected) in cases {
+        assert_eq!(assignment.role(), role);
+        assert_eq!(
+            (
+                assignment.holder(),
+                assignment.room(),
+                assignment.person(),
+                assignment.grant()
+            ),
+            expected
+        );
+    }
+}
+
+#[test]
+fn only_an_id_of_zeros_is_refused() {
+    assert_eq!(
+        ensure_resident_id_v1([0; 16]),
+        Err(ResidentKeyStoreErrorV1::ZeroId)
+    );
+    let mut last_byte_set = [0; 16];
+    last_byte_set[15] = 1;
+    assert_eq!(ensure_resident_id_v1(last_byte_set), Ok(()));
+}
+
+#[test]
+fn holders_and_roles_have_the_codes_of_the_key_file() {
+    let holders = [ResidentHolderV1::Gateway, ResidentHolderV1::Inference];
+    for (code, holder) in (0..).zip(holders) {
+        assert_eq!(holder.code(), code);
+        assert_eq!(ResidentHolderV1::from_code(u64::from(code)), Some(holder));
+    }
+    assert_eq!(ResidentHolderV1::from_code(2), None);
+    let roles = [
+        ResidentRoleV1::Provenance,
+        ResidentRoleV1::RoomSpeech,
+        ResidentRoleV1::PersonSpeech,
+        ResidentRoleV1::Memory,
+        ResidentRoleV1::PersonData,
+    ];
+    for (code, role) in (0..).zip(roles) {
+        assert_eq!(role.code(), code);
+        assert_eq!(ResidentRoleV1::from_code(u64::from(code)), Some(role));
+    }
+    assert_eq!(ResidentRoleV1::from_code(5), None);
+}
+
+#[test]
+fn only_a_person_key_needs_the_key_registry() {
+    assert_eq!(
+        ensure_standalone_resident_role_v1(ResidentRoleV1::PersonData),
+        Err(ResidentKeyStoreErrorV1::NeedsKeyRegistry)
+    );
+    for role in [
+        ResidentRoleV1::Provenance,
+        ResidentRoleV1::RoomSpeech,
+        ResidentRoleV1::PersonSpeech,
+        ResidentRoleV1::Memory,
+    ] {
+        assert_eq!(ensure_standalone_resident_role_v1(role), Ok(()));
+    }
+}

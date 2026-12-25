@@ -1,17 +1,19 @@
 //! Writing and reading of the arrays of a key file.
 
-use pos_core::{EntityId, ErasureReferenceV1, EventId, Hash, TimelineId, WallTime};
+use pos_core::{
+    EntityId, ErasureReferenceV1, EventId, Hash, ResidentEndCauseV1, ResidentErasureClassV1,
+    TimelineId, WallTime,
+};
 use ulid::Ulid;
 
 use super::{
-    ResidentBackupV1, ResidentCopyNoteV1, ResidentDeletionV1, ResidentEndCauseV1,
-    ResidentErasureClassV1, ResidentFirstHeldV1, ResidentHostPartV1, ResidentKeyEntryV1,
-    ResidentLogEntryV1, ResidentReceiptNoteV1, ResidentSharedPartV1,
+    ResidentBackupV1, ResidentCopyNoteV1, ResidentDeletionV1, ResidentFirstHeldV1,
+    ResidentHostPartV1, ResidentKeyEntryV1, ResidentLogEntryV1, ResidentReceiptNoteV1,
+    ResidentSharedPartV1,
 };
 use crate::resident::keys::{ResidentKeyV1, ResidentRecoveryPublicKeyV1, ResidentSigningSeedV1};
 use crate::resident::{
-    encoded, read_id, read_list, read_magic, Cbor, Out, ResidentErrorV1, ResidentHolderV1,
-    ResidentRoleV1,
+    encoded, holder_of, read_id, read_list, read_magic, role_of, Cbor, Out, ResidentErrorV1,
 };
 
 const SHARED_MAGIC: [u8; 4] = *b"RKS1";
@@ -40,7 +42,7 @@ pub(super) fn write_shared(out: &mut Out, shared: &ResidentSharedPartV1) {
 pub(super) fn read_shared(reader: &mut Cbor<'_>) -> Result<ResidentSharedPartV1, ResidentErrorV1> {
     read_magic(reader, 9, SHARED_MAGIC)?;
     Ok(ResidentSharedPartV1 {
-        holder: ResidentHolderV1::from_code(reader.unsigned()?)?,
+        holder: holder_of(reader.unsigned()?)?,
         file_id: read_id(reader)?,
         number: reader.unsigned()?,
         keys: read_keys(reader)?,
@@ -150,7 +152,7 @@ fn read_keys(reader: &mut Cbor<'_>) -> Result<Vec<ResidentKeyEntryV1>, ResidentE
     read_list(reader, usize::MAX, |reader| {
         reader.fixed_array(3)?;
         let id = reader.bytes()?;
-        let role = ResidentRoleV1::from_code(reader.unsigned()?)?;
+        let role = role_of(reader.unsigned()?)?;
         ResidentKeyV1::new(id, reader.bytes()?).map(|key| ResidentKeyEntryV1 { role, key })
     })
 }

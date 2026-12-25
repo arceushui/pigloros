@@ -74,6 +74,7 @@ pub mod pipeline_evidence;
 pub mod plugin;
 pub mod recipient_key;
 pub mod repro_manifest_root;
+pub mod resident_key_store;
 pub mod retention;
 pub mod staged_install;
 pub mod state;
@@ -344,6 +345,12 @@ pub use manifest_roster_comparison::{
 pub use repro_manifest_root::{
     ReproManifestRootErrorV1, ReproManifestRootInputV1, ReproManifestRootV1,
     MAX_REPRO_MANIFEST_LABEL_BYTES_V1, MAX_REPRO_MANIFEST_ROOT_BYTES_V1,
+};
+pub use resident_key_store::{
+    ensure_resident_id_v1, ensure_standalone_resident_role_v1, ResidentEndCauseV1,
+    ResidentErasureClassV1, ResidentGrantRefV1, ResidentHolderV1, ResidentKeyAssignmentV1,
+    ResidentKeyRowV1, ResidentKeyStateV1, ResidentKeyStoreErrorV1, ResidentKeyStorePortV1,
+    ResidentNotedFileV1, ResidentRoleV1,
 };
 pub use world_artifact::{
     WorldArtifactErrorV1, WorldArtifactKeyDependencyV1, WorldArtifactKindV1,

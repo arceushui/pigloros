@@ -139,6 +139,7 @@ mod local_erasure;
 mod pipeline_admission;
 #[cfg(target_os = "linux")]
 mod plugin_trust_registry;
+mod resident_keys;
 
 #[cfg(test)]
 thread_local! {
@@ -417,6 +418,8 @@ pub struct MemoryStore {
     gateway_revisions: gateway_revision::MemoryGatewayRevisionsV1,
     /// The operator's Local erasure admissions record (#1408).
     erasure_admissions: pos_core::ErasureAdmissionsStateV1,
+    /// Host-owned resident key rows and noted key files.
+    resident_rows: resident_keys::MemoryResidentRowsV1,
     hasher: Box<dyn Hasher>,
     clock: Box<dyn AdmissionClock>,
 }
@@ -896,6 +899,7 @@ impl MemoryStore {
             mode_binding: gateway_mode_binding::MemoryGatewayModeStateV1::default(),
             gateway_revisions: gateway_revision::MemoryGatewayRevisionsV1::default(),
             erasure_admissions: pos_core::ErasureAdmissionsStateV1::Open,
+            resident_rows: resident_keys::MemoryResidentRowsV1::default(),
             hasher,
             clock: Box::new(SystemAdmissionClock),
         }

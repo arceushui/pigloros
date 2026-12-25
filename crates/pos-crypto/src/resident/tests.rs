@@ -8,18 +8,21 @@ mod record;
 mod text;
 
 use ciborium::Value;
-use pos_core::{EntityId, ErasureReferenceV1, EventId, Hash, TimelineId, WallTime};
+use pos_core::{
+    EntityId, ErasureReferenceV1, EventId, Hash, ResidentEndCauseV1, ResidentErasureClassV1,
+    ResidentHolderV1, ResidentRoleV1, TimelineId, WallTime,
+};
 use ulid::Ulid;
 
 use super::key_file::{
-    ResidentBackupV1, ResidentCopyNoteV1, ResidentDeletionV1, ResidentEndCauseV1,
-    ResidentErasureClassV1, ResidentFirstHeldV1, ResidentHostPartV1, ResidentKeyEntryV1,
-    ResidentKeyFileV1, ResidentLogEntryV1, ResidentReceiptNoteV1, ResidentSharedPartV1,
+    ResidentBackupV1, ResidentCopyNoteV1, ResidentDeletionV1, ResidentFirstHeldV1,
+    ResidentHostPartV1, ResidentKeyEntryV1, ResidentKeyFileV1, ResidentLogEntryV1,
+    ResidentReceiptNoteV1, ResidentSharedPartV1,
 };
 use super::keys::{
     ResidentCheckingKeyV1, ResidentKeyV1, ResidentRecoveryKeyV1, ResidentSigningSeedV1,
 };
-use super::{ResidentErrorV1, ResidentHolderV1, ResidentRoleV1};
+use super::ResidentErrorV1;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
