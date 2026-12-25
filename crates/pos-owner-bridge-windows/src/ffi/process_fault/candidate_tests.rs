@@ -8,10 +8,10 @@ use pos_owner_bridge::ProcessIdentity;
 use pos_owner_bridge_codec::ImagePathSha256;
 
 use super::{
-    browser_candidate_from_observations, check_pre_close_identity, page_loaded,
-    renderer_presence_from_observations, verified_exit_observation, without_frameless_renderers,
-    write_exit_query_failure, COREWEBVIEW2_PROCESS_KIND, COREWEBVIEW2_PROCESS_KIND_BROWSER,
-    COREWEBVIEW2_PROCESS_KIND_RENDERER,
+    browser_candidate_from_observations, check_pre_close_identity, hosting_snapshot, page_loaded,
+    renderer_presence_from_observations, select, verified_exit_observation,
+    without_frameless_renderers, write_exit_query_failure, COREWEBVIEW2_PROCESS_KIND,
+    COREWEBVIEW2_PROCESS_KIND_BROWSER, COREWEBVIEW2_PROCESS_KIND_RENDERER,
 };
 
 type IdentityObservation = Result<Option<(ProcessIdentity, PathBuf)>, ()>;
@@ -498,17 +498,88 @@ fn modeled_frame_hosts_are_read_only_once_the_page_loaded() {
     use crate::ProcessFaultLifecycle as Lifecycle;
     for lifecycle in [
         Lifecycle::BeforeRecord,
-        Lifecycle::Navigating,
         Lifecycle::AwaitingLoad,
+        Lifecycle::Navigating,
+        Lifecycle::AwaitingExitSuccess,
+        Lifecycle::RecordlessOpening,
+        Lifecycle::PendingOpening,
     ] {
         assert!(!page_loaded(lifecycle));
     }
     for lifecycle in [
+        Lifecycle::Quarantined,
         Lifecycle::PostedReceipt,
         Lifecycle::PostedEmpty,
+        Lifecycle::PostedWriting,
+        Lifecycle::PostedReady,
+        Lifecycle::PostedConsuming,
+        Lifecycle::PostedRetry(crate::RetryPoint::Second),
         Lifecycle::ReleasingSuccess,
-        Lifecycle::Quarantined,
     ] {
         assert!(page_loaded(lifecycle));
     }
+}
+
+#[test]
+fn modeled_renderer_that_appears_between_observations_is_refused() {
+    let first = (12, COREWEBVIEW2_PROCESS_KIND_RENDERER);
+    let new = (13, COREWEBVIEW2_PROCESS_KIND_RENDERER);
+    let order = RefCell::new(Vec::new());
+    let observe = |entries: Vec<(u32, COREWEBVIEW2_PROCESS_KIND)>, hosts: Vec<u32>| {
+        hosting_snapshot(
+            || {
+                order.borrow_mut().push("snapshot");
+                Ok(entries)
+            },
+            || {
+                order.borrow_mut().push("hosts");
+                Ok(Some(hosts))
+            },
+        )
+    };
+    let before = observe(vec![first], vec![12]);
+    let after = observe(vec![first, new], vec![12, 13]);
+    assert_eq!(
+        before.and_then(|entries| select(&entries, COREWEBVIEW2_PROCESS_KIND_RENDERER)),
+        Ok(12)
+    );
+    assert!(after
+        .and_then(|entries| select(&entries, COREWEBVIEW2_PROCESS_KIND_RENDERER))
+        .is_err());
+    assert_eq!(*order.borrow(), ["snapshot", "hosts", "snapshot", "hosts"]);
+    assert!(hosting_snapshot(|| Err(()), || Ok(None)).is_err());
+    assert!(hosting_snapshot(|| Ok(vec![first]), || Err(())).is_err());
+}
+
+#[test]
+fn modeled_loaded_presence_counts_only_frame_hosting_renderers() {
+    let expected = identity();
+    let renderer = ProcessIdentity {
+        browser_pid: 12,
+        ..expected
+    };
+    let presence = |hosts: Option<&[u32]>| {
+        renderer_presence_from_observations(
+            expected,
+            || {
+                hosting_snapshot(
+                    || {
+                        Ok(vec![
+                            (11, COREWEBVIEW2_PROCESS_KIND_BROWSER),
+                            (12, COREWEBVIEW2_PROCESS_KIND_RENDERER),
+                            (13, COREWEBVIEW2_PROCESS_KIND_RENDERER),
+                        ])
+                    },
+                    || Ok(hosts.map(<[u32]>::to_vec)),
+                )
+            },
+            |pid| {
+                let observed = if pid == 11 { expected } else { renderer };
+                Ok(Some((observed, PathBuf::from("owned-browser"))))
+            },
+        )
+    };
+    assert_eq!(presence(Some(&[12])), Ok(crate::RendererPresence::Unique));
+    assert_eq!(presence(Some(&[])), Ok(crate::RendererPresence::Absent));
+    assert!(presence(None).is_err());
 }

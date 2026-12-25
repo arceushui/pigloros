@@ -231,14 +231,22 @@ fn query_frame_hosts(
     result.take().ok_or(())?
 }
 
-/// Whether the fixture page has loaded, so that its renderer hosts a frame and
-/// dispatching messages cannot move the lifecycle past the fault boundary.
+/// Lifecycles reached only after the fixture page loaded. Frame hosts are read
+/// for these alone: reading them dispatches messages, which could let a page
+/// that is still loading pass its fault point. Shared-buffer states are
+/// rechecked afterwards.
 const fn page_loaded(lifecycle: crate::ProcessFaultLifecycle) -> bool {
-    !matches!(
+    use crate::ProcessFaultLifecycle as Lifecycle;
+    matches!(
         lifecycle,
-        crate::ProcessFaultLifecycle::BeforeRecord
-            | crate::ProcessFaultLifecycle::Navigating
-            | crate::ProcessFaultLifecycle::AwaitingLoad
+        Lifecycle::Quarantined
+            | Lifecycle::PostedReceipt
+            | Lifecycle::PostedEmpty
+            | Lifecycle::PostedWriting
+            | Lifecycle::PostedReady
+            | Lifecycle::PostedConsuming
+            | Lifecycle::PostedRetry(_)
+            | Lifecycle::ReleasingSuccess
     )
 }
 
@@ -251,6 +259,34 @@ fn without_frameless_renderers(
         *kind != COREWEBVIEW2_PROCESS_KIND_RENDERER || hosts.is_none_or(|hosts| hosts.contains(pid))
     });
     entries
+}
+
+/// A process snapshot, then the frame hosts read for that same snapshot, so a
+/// renderer it lists is never judged by hosts read before it started.
+fn hosting_snapshot(
+    snapshot: impl FnOnce() -> Result<Vec<(u32, COREWEBVIEW2_PROCESS_KIND)>, ()>,
+    hosts: impl FnOnce() -> Result<Option<Vec<u32>>, ()>,
+) -> Result<Vec<(u32, COREWEBVIEW2_PROCESS_KIND)>, ()> {
+    let entries = snapshot()?;
+    Ok(without_frameless_renderers(entries, hosts()?.as_deref()))
+}
+
+/// The processes eligible for the declared fault, observed now.
+fn fault_snapshot(
+    environment: &ICoreWebView2Environment,
+    authority: &crate::FaultAuthority,
+    token: &super::pump::StaToken,
+) -> Result<Vec<(u32, COREWEBVIEW2_PROCESS_KIND)>, ()> {
+    let queried =
+        authority.target() == ProcessFaultTarget::Renderer && page_loaded(authority.lifecycle());
+    hosting_snapshot(
+        || candidates(environment),
+        || {
+            queried
+                .then(|| query_frame_hosts(environment, token, &|| authority.valid()))
+                .transpose()
+        },
+    )
 }
 
 fn select_optional(
@@ -415,6 +451,28 @@ fn renderer_presence_from_observations(
         }
         _ => Err(()),
     }
+}
+
+/// `renderer_presence` for a loaded page, counting only renderers that host a frame.
+pub(super) fn loaded_renderer_presence(
+    environment: &ICoreWebView2Environment,
+    expected: ProcessIdentity,
+    token: &super::pump::StaToken,
+) -> Result<crate::RendererPresence, ()> {
+    // The caller holds no fault deadline yet; this only stops a lost callback
+    // from blocking.
+    let started = std::time::Instant::now();
+    let valid = || started.elapsed() < std::time::Duration::from_secs(1);
+    renderer_presence_from_observations(
+        expected,
+        || {
+            hosting_snapshot(
+                || candidates(environment),
+                || query_frame_hosts(environment, token, &valid).map(Some),
+            )
+        },
+        super::process::inspect,
+    )
 }
 
 /// Discovery has no caller-provided PID and confers no termination authority.
@@ -598,7 +656,6 @@ struct FaultSelection {
     browser: (ProcessIdentity, std::path::PathBuf),
     kind: COREWEBVIEW2_PROCESS_KIND,
     pid: u32,
-    hosts: Option<Vec<u32>>,
 }
 
 fn select_fault_target(
@@ -606,11 +663,7 @@ fn select_fault_target(
     authority: &crate::FaultAuthority,
     token: &super::pump::StaToken,
 ) -> Result<FaultSelection, ()> {
-    let hosts = (authority.target() == ProcessFaultTarget::Renderer
-        && page_loaded(authority.lifecycle()))
-    .then(|| query_frame_hosts(environment, token, &|| authority.valid()))
-    .transpose()?;
-    let first = without_frameless_renderers(candidates(environment)?, hosts.as_deref());
+    let first = fault_snapshot(environment, authority, token)?;
     let browser_pid = select(&first, COREWEBVIEW2_PROCESS_KIND_BROWSER)?;
     let expected = authority.browser();
     if browser_pid != expected.browser_pid {
@@ -630,7 +683,6 @@ fn select_fault_target(
         browser: (browser, browser_path),
         kind,
         pid,
-        hosts,
     })
 }
 
@@ -659,11 +711,13 @@ fn retain_fault_target(
 
 fn fault_target_changed(
     environment: &ICoreWebView2Environment,
+    authority: &crate::FaultAuthority,
+    token: &super::pump::StaToken,
     selection: &FaultSelection,
     handle: HANDLE,
     target: &(ProcessIdentity, std::path::PathBuf),
 ) -> Result<bool, ()> {
-    let second = without_frameless_renderers(candidates(environment)?, selection.hosts.as_deref());
+    let second = fault_snapshot(environment, authority, token)?;
     Ok(
         select(&second, COREWEBVIEW2_PROCESS_KIND_BROWSER)? != selection.browser_pid
             || super::process::inspect(selection.browser_pid)?.ok_or(())? != selection.browser
@@ -720,7 +774,15 @@ pub(super) fn inject(
     }
     let selection = select_fault_target(environment, authority, token)?;
     let (retained, target) = retain_fault_target(&selection, authority.browser())?;
-    if fault_target_changed(environment, &selection, retained.handle, &target)?
+    let changed = fault_target_changed(
+        environment,
+        authority,
+        token,
+        &selection,
+        retained.handle,
+        &target,
+    )?;
+    if changed
         || !authority.valid()
         || posted_state_differs(authority, buffers)?
         || pending_controller_succeeded(authority, pending_controller)?

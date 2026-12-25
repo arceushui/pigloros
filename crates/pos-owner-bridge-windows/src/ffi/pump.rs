@@ -8,8 +8,10 @@ use crate::{Failure, NativeError, NativePulse, NativeResult, Operation};
 use windows::Win32::System::Com::{
     CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
 };
+#[cfg(test)]
+use windows::Win32::UI::WindowsAndMessaging::PostQuitMessage;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, KillTimer, SetTimer, TranslateMessage, MSG, WM_TIMER,
+    DispatchMessageW, GetMessageW, KillTimer, SetTimer, TranslateMessage, MSG, WM_QUIT, WM_TIMER,
 };
 
 type Result<T> = NativeResult<T>;
@@ -93,9 +95,10 @@ impl Pump {
         self.token
             .progress
             .set(self.token.progress.get().wrapping_add(1));
-        let Some(message) = receive()? else {
+        let message = receive()?;
+        if message.message == WM_QUIT {
             return Ok(NativePulse::Quit);
-        };
+        }
         if message.message == WM_TIMER && message.hwnd.0.is_null() && message.wParam.0 == self.timer
         {
             return Ok(NativePulse::Timer);
@@ -124,17 +127,16 @@ impl Drop for Pump {
     }
 }
 
-/// The next message of this STA's queue, or `None` once it received quit.
-fn receive() -> Result<Option<MSG>> {
+/// The next message of this STA's queue, including a posted quit.
+fn receive() -> Result<MSG> {
     let mut message = MSG::default();
     // SAFETY: initialized writable MSG; this dedicated STA owns this queue;
     // no HWND restriction, so thread timers and COM callbacks are serviced.
     let status = unsafe { GetMessageW(&raw mut message, None, 0, 0) };
-    match status.0 {
-        -1 => Err(UNAVAILABLE),
-        0 => Ok(None),
-        _ => Ok(Some(message)),
+    if status.0 == -1 {
+        return Err(UNAVAILABLE);
     }
+    Ok(message)
 }
 
 fn dispatch(message: &MSG) {
@@ -149,8 +151,16 @@ fn dispatch(message: &MSG) {
     let _result = unsafe { DispatchMessageW(message) };
 }
 
+/// Retrieving a quit clears it, so post it again for the owning pump.
+#[cfg(test)]
+fn repost_quit(quit: &MSG) {
+    let code = i32::try_from(quit.wParam.0.cast_signed()).unwrap_or_default();
+    // SAFETY: marks only the calling thread's own queue; no pointers are passed.
+    unsafe { PostQuitMessage(code) };
+}
+
 /// Service this STA until `done`; the pump's thread timer keeps `done` polled.
-/// It grants no ceremony progress.
+/// It grants no ceremony progress and fails at a quit, which stays posted.
 #[cfg(test)]
 pub(super) fn dispatch_until(
     token: &StaToken,
@@ -158,7 +168,12 @@ pub(super) fn dispatch_until(
 ) -> std::result::Result<(), ()> {
     token.check().map_err(|_| ())?;
     while !done() {
-        dispatch(&receive().map_err(|_| ())?.ok_or(())?);
+        let message = receive().map_err(|_| ())?;
+        if message.message == WM_QUIT {
+            repost_quit(&message);
+            return Err(());
+        }
+        dispatch(&message);
     }
     Ok(())
 }
@@ -167,3 +182,16 @@ const UNAVAILABLE: NativeError = NativeError {
     operation: Operation::Sta,
     failure: Failure::CallFailed,
 };
+
+#[cfg(test)]
+impl crate::Native {
+    /// A quit seen while waiting fails the wait and still reaches the pump.
+    pub(crate) fn native_wait_leaves_quit_for_the_pump() -> Result<()> {
+        let mut pump = Pump::new()?;
+        assert_eq!(dispatch_until(&pump.token, || true), Ok(()));
+        repost_quit(&MSG::default());
+        assert_eq!(dispatch_until(&pump.token, || false), Err(()));
+        assert!((0..100).any(|_| matches!(pump.next(), Ok(NativePulse::Quit))));
+        pump.stop_timer()
+    }
+}

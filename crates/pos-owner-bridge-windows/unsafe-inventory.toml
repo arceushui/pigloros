@@ -765,7 +765,7 @@ hosted_test = "native_resource_denial_callback_failure_does_not_contact_listener
 
 [[block]]
 file = "src/ffi/pump.rs"
-line = 24
+line = 26
 function = "new"
 operation = "CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)"
 invariant = "initialize this dedicated surface thread as a COM STA. Both S_OK and S_FALSE require one matching CoUninitialize on this thread; an existing incompatible apartment is refused."
@@ -773,7 +773,7 @@ hosted_test = "native_window_environment_and_buffers_lifecycle"
 
 [[block]]
 file = "src/ffi/pump.rs"
-line = 35
+line = 37
 function = "drop"
 operation = "CoUninitialize()"
 invariant = "!Send affinity and stack/field order keep this on the thread initialized above, after every WebView COM owner has been released."
@@ -781,7 +781,7 @@ hosted_test = "native_window_environment_and_buffers_lifecycle"
 
 [[block]]
 file = "src/ffi/pump.rs"
-line = 74
+line = 76
 function = "new"
 operation = "SetTimer(None, 0, 10, None)"
 invariant = "create a thread timer without any callback pointer or HWND. Its WM_TIMER messages survive ceremony-window loss, so every release and browser-exit timeout can still advance the portable driver."
@@ -789,7 +789,7 @@ hosted_test = "native_window_environment_and_buffers_lifecycle"
 
 [[block]]
 file = "src/ffi/pump.rs"
-line = 132
+line = 135
 function = "receive"
 operation = "GetMessageW(&raw mut message, None, 0, 0)"
 invariant = "initialized writable MSG; this dedicated STA owns this queue; no HWND restriction, so thread timers and COM callbacks are serviced."
@@ -797,7 +797,7 @@ hosted_test = "native_window_environment_and_buffers_lifecycle"
 
 [[block]]
 file = "src/ffi/pump.rs"
-line = 146
+line = 148
 function = "dispatch"
 operation = "TranslateMessage(message)"
 invariant = "only a successful GetMessage result is translated. Its BOOL reports whether translation occurred, not success/failure."
@@ -805,7 +805,7 @@ hosted_test = "native_window_environment_and_buffers_lifecycle"
 
 [[block]]
 file = "src/ffi/pump.rs"
-line = 149
+line = 151
 function = "dispatch"
 operation = "DispatchMessageW(message)"
 invariant = "the same valid initialized message is dispatched on its owning STA. The LRESULT is the procedure's message-specific result."
@@ -813,7 +813,15 @@ hosted_test = "native_window_environment_and_buffers_lifecycle"
 
 [[block]]
 file = "src/ffi/pump.rs"
-line = 111
+line = 159
+function = "repost_quit"
+operation = "PostQuitMessage(code)"
+invariant = "marks only the calling thread's own queue; no pointers are passed."
+hosted_test = "native_wait_leaves_quit_for_the_pump"
+
+[[block]]
+file = "src/ffi/pump.rs"
+line = 114
 function = "stop_timer"
 operation = "KillTimer(None, self.timer)"
 invariant = "this thread owns the still-live timer identifier."
@@ -821,7 +829,7 @@ hosted_test = "native_window_environment_and_buffers_lifecycle"
 
 [[block]]
 file = "src/ffi/session.rs"
-line = 405
+line = 419
 function = "fit_controller"
 operation = "controller.SetBounds(bounds)"
 invariant = "retained creating-STA controller and copied initialized client RECT."
@@ -829,7 +837,7 @@ hosted_test = "native_window_environment_and_buffers_lifecycle"
 
 [[block]]
 file = "src/ffi/session.rs"
-line = 410
+line = 424
 function = "focus_controller"
 operation = "controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)"
 invariant = "retained creating-STA controller; fixed programmatic focus reason."
@@ -837,7 +845,7 @@ hosted_test = "native_window_environment_and_buffers_lifecycle"
 
 [[block]]
 file = "src/ffi/session.rs"
-line = 470
+line = 484
 function = "controller_completion"
 operation = "controller.CoreWebView2()"
 invariant = "successfully completed retained controller on its creating STA."
@@ -845,7 +853,7 @@ hosted_test = "native_window_environment_and_buffers_lifecycle"
 
 [[block]]
 file = "src/ffi/session.rs"
-line = 482
+line = 496
 function = "browser_pid"
 operation = "view.BrowserProcessId(&raw mut pid)"
 invariant = "retained creating-STA view and initialized unique PID output."
@@ -853,7 +861,7 @@ hosted_test = "native_window_environment_and_buffers_lifecycle"
 
 [[block]]
 file = "src/ffi/session.rs"
-line = 511
+line = 525
 function = "navigate_owner"
 operation = "view.Navigate(w!( ))"
 invariant = "retained creating-STA view and the fixed packaged owner document URL."
@@ -861,7 +869,7 @@ hosted_test = "native_window_environment_and_buffers_lifecycle"
 
 [[block]]
 file = "src/ffi/session.rs"
-line = 572
+line = 586
 function = "close_controller"
 operation = "controller.Close()"
 invariant = "retained creating-STA controller; all buffer borrows ended. Failure retains the COM owner so the safe policy can quarantine/retry."
@@ -1853,7 +1861,7 @@ hosted_test = "native_verified_owned_process_faults_retire"
 
 [[block]]
 file = "src/ffi/process_fault.rs"
-line = 305
+line = 341
 function = "open_owned_process"
 operation = "OpenProcess"
 invariant = "Only an environment-discovered unique candidate, fixed query and terminate rights, no inheritance."
@@ -1861,7 +1869,7 @@ hosted_test = "native_verified_owned_process_faults_retire"
 
 [[block]]
 file = "src/ffi/process_fault.rs"
-line = 318
+line = 354
 function = "terminate_owned_process"
 operation = "TerminateProcess"
 invariant = "One declared fault after retained-handle identity, class, topology and membership revalidation; fixed exit code 0x535."

@@ -30,7 +30,7 @@ impl Surface {
             || self.native.buffer_close_uncertain()
             || !self.native.preload_fault_owners_retained()
             || !self.native.window().is_ok_and(|window| window.exists)
-            || self.native.early_renderer_presence() != Ok(crate::RendererPresence::Unique)
+            || self.native.loaded_renderer_presence() != Ok(crate::RendererPresence::Unique)
         {
             return Err(());
         }

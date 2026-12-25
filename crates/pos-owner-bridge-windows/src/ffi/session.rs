@@ -264,6 +264,20 @@ impl NativeOperations for Session {
     }
 
     #[cfg(test)]
+    fn loaded_renderer_presence(&self) -> Result<crate::RendererPresence, ()> {
+        if !self.preload_fault_owners_retained() {
+            return Err(());
+        }
+        let pid = self.browser_pid().map_err(|_| ())?;
+        let browser = super::process::inspect(pid)?.ok_or(())?.0;
+        super::process_fault::loaded_renderer_presence(
+            &self.environment_ref().map_err(|_| ())?.raw,
+            browser,
+            &self.token,
+        )
+    }
+
+    #[cfg(test)]
     fn preload_fault_owners_retained(&self) -> bool {
         self.check().is_ok()
             && self

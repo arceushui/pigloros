@@ -477,6 +477,7 @@ mod tests {
         assert!(session.environment_creation_completion().is_none());
         assert!(session.recordless_controller_completion().is_none());
         assert!(session.early_renderer_presence().is_err());
+        assert!(session.loaded_renderer_presence().is_err());
         assert!(session.pending_opening_browser_candidate().is_err());
         assert!(session.recordless_browser_candidate().is_err());
         assert!(!session.pending());

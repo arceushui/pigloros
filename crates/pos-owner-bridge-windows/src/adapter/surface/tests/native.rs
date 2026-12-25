@@ -266,6 +266,11 @@ impl NativeOperations for Session {
         self.factory.renderer_presence.get().ok_or(())
     }
 
+    fn loaded_renderer_presence(&self) -> Result<crate::RendererPresence, ()> {
+        self.check("loaded_renderer_presence").map_err(|_| ())?;
+        self.factory.renderer_presence.get().ok_or(())
+    }
+
     fn retained_exit_membership(&self, handle: &dyn crate::RetainedExitHandle) -> Result<(), ()> {
         if self.controller
             || self.factory.failure.get() == Some("exit_membership")
