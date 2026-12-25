@@ -36,6 +36,7 @@ use crate::namespace_network::netlink::{
     in_namespace, NetlinkError, NetlinkSession, NetlinkTransport, ROUTE,
 };
 use crate::namespace_network::{route, IpPrefix, LinkName, NamespaceControl, NamespaceName};
+use crate::timing::timed;
 use netlink_packet_route::address::AddressAttribute;
 use netlink_packet_route::route::{RouteAddress, RouteAttribute};
 use netlink_packet_route::RouteNetlinkMessage;
@@ -72,7 +73,8 @@ pub(super) fn reach(
     target: SocketAddrV4,
     listener: &TcpListener,
 ) -> Result<(TcpStream, SocketAddr), EgressProbeError> {
-    connect_once_more(|| connector.connect(SocketAddr::V4(target), PROBE_TIMEOUT))
+    let mut attempt = || connector.connect(SocketAddr::V4(target), PROBE_TIMEOUT);
+    connect_once_more(|| timed("egress probe connect", &mut attempt))
         .and_then(|_| listener.accept())
         .map_err(EgressProbeError::Blocked)
 }
@@ -479,7 +481,9 @@ where
     fn probe_egress(&self) -> impl Future<Output = Result<(), EgressProbeError>> + Send {
         let network = Arc::clone(&self.network);
         let probe = self.probe;
-        on_blocking_pool(move || network.probe_egress(probe))
+        // Timed inside the task, so a probe that outlives the reconciliation
+        // deadline can still report its own outcome.
+        on_blocking_pool(move || timed("egress probe", || network.probe_egress(probe)))
     }
 }
 

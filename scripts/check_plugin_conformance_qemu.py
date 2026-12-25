@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify hosted QEMU TCG evidence produced by scripts/qemu-plugin-conformance.sh."""
+"""Verify hosted QEMU evidence produced by scripts/qemu-plugin-conformance.sh."""
 
 from __future__ import annotations
 
@@ -8,6 +8,8 @@ import json
 import pathlib
 import re
 import sys
+
+import qemu_accelerator
 
 
 SHA1_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -97,17 +99,6 @@ def check_net_dev(text: str) -> None:
         raise EvidenceError(f"QEMU network namespace is not isolated: {interfaces!r}")
 
 
-def check_qmp_kvm(text: str) -> None:
-    try:
-        payload = json.loads(text)
-    except json.JSONDecodeError as error:
-        raise EvidenceError(f"invalid qemu-query-kvm.json: {error}") from error
-    ret = payload.get("return") if isinstance(payload, dict) else None
-    enabled = ret.get("enabled") if isinstance(ret, dict) else None
-    if type(enabled) is not bool or enabled:
-        raise EvidenceError(f"QEMU did not report TCG (query-kvm returned {payload!r})")
-
-
 def allowed_qemu_binaries(store_paths: dict, architecture: str) -> tuple[str, str]:
     qemu_store = store_paths.get("qemu")
     if not isinstance(qemu_store, str) or not qemu_store.startswith("/nix/store/"):
@@ -118,33 +109,22 @@ def allowed_qemu_binaries(store_paths: dict, architecture: str) -> tuple[str, st
     )
 
 
-def check_qemu_argv(raw: bytes, store_paths: dict, architecture: str) -> None:
+def check_qemu_argv(raw: bytes, store_paths: dict, architecture: str) -> list[str]:
     args = [part.decode("utf-8", errors="replace") for part in raw.split(b"\x00") if part]
     if not args:
         raise EvidenceError("host/qemu-argv is empty")
     allowed = allowed_qemu_binaries(store_paths, architecture)
     if args[0] not in allowed:
         raise EvidenceError(f"QEMU argv[0] {args[0]!r} does not match pinned store path")
-    has_tcg = False
     has_nic_none = False
     idx = 1
     while idx < len(args):
         arg = args[idx]
-        if arg == "-enable-kvm":
-            raise EvidenceError("QEMU argv contains -enable-kvm")
         if arg in ("-net", "-netdev"):
             raise EvidenceError(f"QEMU argv contains forbidden networking flag {arg!r}")
-        if arg == "-accel":
-            if idx + 1 >= len(args) or args[idx + 1] != "tcg":
-                raise EvidenceError(f"QEMU argv has non-tcg -accel: {args[idx : idx + 2]!r}")
-            has_tcg = True
-            idx += 2
-            continue
         if arg == "-machine":
             if idx + 1 >= len(args) or args[idx + 1].startswith("-"):
                 raise EvidenceError("QEMU -machine missing value")
-            if "kvm" in args[idx + 1].lower():
-                raise EvidenceError(f"QEMU -machine references kvm: {args[idx + 1]!r}")
             idx += 2
             continue
         if arg == "-nic":
@@ -156,10 +136,9 @@ def check_qemu_argv(raw: bytes, store_paths: dict, architecture: str) -> None:
         if arg == "-device" and idx + 1 < len(args) and "virtio-net" in args[idx + 1].lower():
             raise EvidenceError(f"QEMU argv adds network device: {args[idx + 1]!r}")
         idx += 1
-    if not has_tcg:
-        raise EvidenceError("QEMU argv missing '-accel tcg'")
     if not has_nic_none:
         raise EvidenceError("QEMU argv missing '-nic none'")
+    return args
 
 
 def check_qemu_exe(exe: str, store_paths: dict, architecture: str) -> None:
@@ -189,8 +168,9 @@ def check_closure_metadata(
             raise EvidenceError(f"path-info.json missing entry for {key!r}: {path}")
 
 
-def check_provenance(text: str) -> None:
+def check_provenance(text: str, event: str) -> None:
     commits: dict[str, str] = {}
+    parents: list[str] = []
     file_count = 0
     for line in text.splitlines():
         parts = line.split("\t")
@@ -198,12 +178,23 @@ def check_provenance(text: str) -> None:
             if not SHA1_RE.match(parts[1]):
                 raise EvidenceError(f"malformed {parts[0]} in host/provenance: {parts[1]!r}")
             commits[parts[0]] = parts[1]
+        elif len(parts) == 2 and parts[0] == "merge-parent" and SHA1_RE.match(parts[1]):
+            parents.append(parts[1])
         elif len(parts) == 3 and parts[0] == "file":
             if not SHA256_RE.match(parts[2]) or parts[2] == ZERO_SHA256:
                 raise EvidenceError(f"malformed file digest in host/provenance: {line!r}")
             file_count += 1
-    if set(commits.keys()) != {"git-head", "github-sha", "pr-head-sha"} or file_count == 0:
+    required = {"git-head", "github-sha"}
+    if event == "pull_request":
+        required.add("pr-head-sha")
+    if set(commits.keys()) != required or file_count == 0:
         raise EvidenceError("host/provenance missing required commit SHAs or file digests")
+    if event != "pull_request":
+        if parents:
+            raise EvidenceError("host/provenance names merge parents outside a pull request")
+    # pull_request tests refs/pull/N/merge: base first, pull request head second.
+    elif len(parents) != 2 or parents[1] != commits["pr-head-sha"]:
+        raise EvidenceError("the tested commit is not the merge of the recorded pull request head")
 
 
 def check_runner(text: str, architecture: str) -> None:
@@ -289,7 +280,7 @@ def check_cleanup_record(text: str) -> None:
         raise EvidenceError(f"incomplete VM cleanup record: {entries!r}")
 
 
-def check_evidence(evidence_dir: pathlib.Path, architecture: str) -> None:
+def check_evidence(evidence_dir: pathlib.Path, architecture: str, event: str) -> None:
     if architecture not in VALID_ARCHITECTURES:
         raise EvidenceError(f"unsupported architecture: {architecture}")
 
@@ -304,11 +295,21 @@ def check_evidence(evidence_dir: pathlib.Path, architecture: str) -> None:
     flake_metadata = read_json_object(host / "flake-metadata.json")
     path_info = read_json_object(host / "path-info.json")
     check_closure_metadata(flake_metadata, store_paths, path_info)
-    check_provenance(read_text(host / "provenance"))
+    check_provenance(read_text(host / "provenance"), event)
     check_runner(read_text(host / "runner"), architecture)
 
-    check_qmp_kvm(read_text(host / "qemu-query-kvm.json"))
-    check_qemu_argv(read_bytes(host / "qemu-argv"), store_paths, architecture)
+    args = check_qemu_argv(read_bytes(host / "qemu-argv"), store_paths, architecture)
+    try:
+        qemu_accelerator.check(
+            read_text(host / qemu_accelerator.RECORD),
+            args,
+            read_text(host / "qemu-groups"),
+            read_text(host / "qemu-query-kvm.json"),
+            architecture,
+            event,
+        )
+    except qemu_accelerator.AcceleratorError as error:
+        raise EvidenceError(str(error)) from error
     check_qemu_exe(read_single_line(host / "qemu-exe"), store_paths, architecture)
     check_net_dev(read_text(host / "qemu-net-dev"))
 
@@ -364,10 +365,11 @@ def check_evidence(evidence_dir: pathlib.Path, architecture: str) -> None:
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--architecture", required=True, choices=VALID_ARCHITECTURES)
+    parser.add_argument("--event", required=True, choices=qemu_accelerator.EVENTS)
     parser.add_argument("evidence_dir", type=pathlib.Path)
     args = parser.parse_args(argv)
     try:
-        check_evidence(args.evidence_dir, args.architecture)
+        check_evidence(args.evidence_dir, args.architecture, args.event)
     except EvidenceError as error:
         print(f"plugin conformance QEMU check failed: {error}", file=sys.stderr)
         return 1

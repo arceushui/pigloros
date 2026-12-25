@@ -5,16 +5,26 @@
 //! from it is recomputed with an Intervention on area A: area B reacts to
 //! area A one Tick later, and area C to area B one Tick after that, each from
 //! the provisional Events of the earlier Ticks of the same generation.
+//!
+//! The same sealed plans also run in the Air-Gapped test shape of
+//! `scripts/air-gapped-namespace.sh`: the test binary re-executes itself in a
+//! network namespace and must reach the digests the Local run reached.
 
 #![cfg(target_os = "linux")]
 
 use std::error::Error;
+use std::fs;
+use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
+use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 
 use pos_conformance::counterfactual::plan::{
     CounterfactualPlanV1, FrozenArtifactDescriptorV1, PlanExecutionProfileRefV1,
     PlanTrustPolicyRefV1,
 };
+use pos_conformance::counterfactual::result::CounterfactualResultV1;
 use pos_conformance::counterfactual::{InterventionOperationV1, InterventionV1};
 use pos_conformance::{
     draft_execution_profile_bytes_v1, draft_trust_policy_snapshot_bytes_v1, ExecutionProfileV1,
@@ -89,6 +99,18 @@ const TICKS: usize = 4;
 
 /// The signal values of areas A, B and C in one Tick.
 type TickValues = [f64; 3];
+
+/// What one Fork makes authoritative: its `RCP1` chain, suffix digest and
+/// recorded dependency-graph digest.
+type Authoritative = (Vec<Vec<u8>>, [u8; 32], [u8; 32]);
+
+/// The exchange directory, set only for the re-executed Air-Gapped child.
+const EXCHANGE: &str = "PIGLOROS_AIR_GAPPED_TEST_EXCHANGE";
+const AIR_GAPPED_TEST: &str = "local_and_air_gapped_hosts_reach_identical_digests";
+const PLANS_FILE: &str = "sealed-plans.json";
+const DIGESTS_FILE: &str = "air-gapped-digests.json";
+/// The Linux `ENETUNREACH` error number.
+const NETWORK_UNREACHABLE: i32 = 101;
 
 trait Backend:
     ScheduledAdmissionStoreV1
@@ -370,9 +392,14 @@ fn trust_snapshot() -> TestResult<TrustPolicySnapshotV1> {
 }
 
 fn host(cut: FactualHeadV1, variant: Variant) -> TestResult<Host> {
+    let plan = sealed_plan(cut, variant, &execution_profile()?, &trust_snapshot()?)?;
+    host_for(plan)
+}
+
+/// The host records around an already sealed plan.
+fn host_for(plan: CounterfactualPlanV1) -> TestResult<Host> {
     let profile = execution_profile()?;
     let snapshot = trust_snapshot()?;
-    let plan = sealed_plan(cut, variant, &profile, &snapshot)?;
     Ok(Host {
         plan,
         profile,
@@ -742,4 +769,116 @@ fn independent_hosts_reach_identical_authoritative_digests() -> TestResult {
     let sqlite = run_variant::<SqliteStore>(&plugins, Variant::Adversarial)?;
     assert_eq!(memory, sqlite);
     Ok(())
+}
+
+/// The sealed `CFP1` bytes of the ordinary and the adversarial Fork.
+fn sealed_plans() -> TestResult<Vec<Vec<u8>>> {
+    let cut = factual_history::<SqliteStore>(&area_plugins())?.cut;
+    [Variant::Ordinary, Variant::Adversarial]
+        .into_iter()
+        .map(|variant| Ok(host(cut, variant)?.plan.to_canonical_cbor()?))
+        .collect()
+}
+
+/// Recompute one sealed plan on this host, with its own store and registry.
+fn recompute_sealed(plan: &[u8]) -> TestResult<Recomputed> {
+    let mut fork = fork::<SqliteStore>(&area_plugins())?;
+    let host = host_for(CounterfactualPlanV1::from_canonical_cbor(plan)?)?;
+    let (recomputed, _) = recompute(&mut fork, &host)?;
+    Ok(recomputed)
+}
+
+fn run_sealed(plan: &[u8]) -> TestResult<Authoritative> {
+    let recomputed = recompute_sealed(plan)?;
+    assert_eq!(recomputed.run.failure, None);
+    assert_eq!(recomputed.run.checkpoints.len(), TICKS);
+    assert_eq!(recomputed.recorded_graph, recomputed.published_graph);
+    let result = CounterfactualResultV1::from_canonical_cbor(&recomputed.run.result)?;
+    Ok((
+        recomputed.run.checkpoints,
+        result.suffix_digest,
+        recomputed.recorded_graph,
+    ))
+}
+
+fn run_all_sealed(plans: &[Vec<u8>]) -> TestResult<Vec<Authoritative>> {
+    plans.iter().map(|plan| run_sealed(plan)).collect()
+}
+
+/// Fail unless this process holds no capability, runs under the address-family
+/// filter and has no route off the host.
+fn assert_air_gapped() -> TestResult {
+    let status = fs::read_to_string("/proc/self/status")?;
+    for expected in [
+        "CapInh:\t0000000000000000",
+        "CapPrm:\t0000000000000000",
+        "CapEff:\t0000000000000000",
+        "CapBnd:\t0000000000000000",
+        "CapAmb:\t0000000000000000",
+        "NoNewPrivs:\t1",
+        "Seccomp:\t2",
+    ] {
+        assert!(status.lines().any(|line| line == expected), "{expected}");
+    }
+    // Only the header line: a namespace of its own with no route at all.
+    let routes = fs::read_to_string("/proc/self/net/route")?;
+    assert_eq!(routes.lines().count(), 1, "{routes}");
+    let documentation_address = SocketAddr::from(([192, 0, 2, 1], 9));
+    let refused = TcpStream::connect_timeout(&documentation_address, Duration::from_secs(1))
+        .err()
+        .and_then(|error| error.raw_os_error());
+    assert_eq!(refused, Some(NETWORK_UNREACHABLE));
+    Ok(())
+}
+
+fn write_exchange<T: serde::Serialize + ?Sized>(path: &Path, value: &T) -> TestResult {
+    fs::write(path, serde_json::to_vec(value)?)?;
+    Ok(())
+}
+
+fn read_exchange<T: serde::de::DeserializeOwned>(path: &Path) -> TestResult<T> {
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
+/// The Air-Gapped child: run the plans the parent sealed.
+fn run_air_gapped_child(exchange: &Path) -> TestResult {
+    assert_air_gapped()?;
+    let plans: Vec<Vec<u8>> = read_exchange(&exchange.join(PLANS_FILE))?;
+    let digests = run_all_sealed(&plans)?;
+    write_exchange(&exchange.join(DIGESTS_FILE), &digests)
+}
+
+/// Re-execute this test in the Air-Gapped test shape over `exchange`.
+fn reexecute_air_gapped(exchange: &Path) -> TestResult {
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/air-gapped-namespace.sh");
+    let status = Command::new(script)
+        .arg(std::env::current_exe()?)
+        .args(["--exact", AIR_GAPPED_TEST, "--nocapture"])
+        .env(EXCHANGE, exchange)
+        .status()?;
+    assert!(status.success(), "the Air-Gapped run failed: {status}");
+    Ok(())
+}
+
+fn run_in_air_gapped_namespace(plans: &[Vec<u8>]) -> TestResult<Vec<Authoritative>> {
+    let exchange = tempfile::tempdir()?;
+    write_exchange(&exchange.path().join(PLANS_FILE), plans)?;
+    reexecute_air_gapped(exchange.path())?;
+    read_exchange(&exchange.path().join(DIGESTS_FILE))
+}
+
+fn compare_local_with_air_gapped() -> TestResult {
+    let plans = sealed_plans()?;
+    let local = run_all_sealed(&plans)?;
+    assert_ne!(local[0], local[1]);
+    assert_eq!(run_in_air_gapped_namespace(&plans)?, local);
+    Ok(())
+}
+
+#[test]
+fn local_and_air_gapped_hosts_reach_identical_digests() -> TestResult {
+    std::env::var_os(EXCHANGE).map_or_else(compare_local_with_air_gapped, |exchange| {
+        run_air_gapped_child(Path::new(&exchange))
+    })
 }

@@ -99,6 +99,10 @@ mod system_bus;
 #[doc(hidden)]
 #[path = "system_bus/terminal_capture.rs"]
 pub mod terminal_capture;
+// Public module reachability keeps its functions `pub(crate)`, as above.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub mod timing;
 // Shared by the tests of several modules. Keeping it public, like the sibling
 // crates' test support modules, avoids suppressing visibility lints.
 #[cfg(all(test, unix))]

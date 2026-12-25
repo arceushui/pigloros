@@ -175,6 +175,11 @@ wat = { workspace = true, optional = true }
 [[test]]
 name = "suite"
 
+# Its Air-Gapped test re-runs this program and selects itself by test name.
+[[test]]
+name = "counterfactual_society_cascade"
+required-features = ["test-support"]
+
 # It verifies a copy of its own executable, whose size the evaluator bounds.
 [[test]]
 name = "replay_provider_dispatch_public"

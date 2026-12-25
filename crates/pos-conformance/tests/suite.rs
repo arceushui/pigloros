@@ -13,6 +13,8 @@ mod authoritative_comparison_public;
 mod conformance_history_checkpoint;
 mod conformance_publication_evaluator_release;
 mod conformance_publication_governance;
+mod conformance_publication_history;
+mod conformance_publication_refusals;
 mod conformance_publication_report;
 mod conformance_publication_retention;
 mod conformance_store_manifest;
