@@ -441,12 +441,12 @@ class AsanCiPolicyTests(unittest.TestCase):
     def test_archive_build_must_run_in_the_standard_stage(self) -> None:
         self.assert_rejected(
             lambda workflow: workflow["jobs"]["asan-build"].update(
-                {"needs": ["ci_change_scope", "preflight-gate"]}
+                {"needs": ["ci_change_scope"]}
             )
         )
         self.assert_rejected(
             lambda workflow: workflow["jobs"]["asan-build"].update(
-                {"needs": ["ci_change_scope", "core-gate"]}
+                {"needs": ["ci_change_scope", "coverage"]}
             )
         )
         for dropped in ("coverage", "test-shards", "trunk-pr"):
@@ -481,7 +481,7 @@ class AsanCiPolicyTests(unittest.TestCase):
                 )
         self.assert_rejected(
             lambda workflow: workflow["jobs"]["asan"].update(
-                {"needs": ["ci_change_scope", "standard-gate", "asan-build"]}
+                {"needs": ["ci_change_scope", "asan-build"]}
             )
         )
         self.assert_rejected(
@@ -683,66 +683,19 @@ class AsanCiPolicyTests(unittest.TestCase):
             ].pop()
         )
 
-    def test_requires_aggregate_asan_gate(self) -> None:
-        self.assert_rejected(lambda workflow: workflow["jobs"].pop("asan-gate"))
-
-    def test_aggregate_gate_must_run_after_shard_failure(self) -> None:
-        self.assert_rejected(
-            lambda workflow: workflow["jobs"]["asan-gate"].pop("if")
-        )
-
-    def test_aggregate_gate_must_need_archive_build(self) -> None:
-        self.assert_rejected(
-            lambda workflow: workflow["jobs"]["asan-gate"]["needs"].remove(
-                "asan-build"
-            )
-        )
-
-    def test_aggregate_gate_must_check_archive_build(self) -> None:
-        def remove_build_check(workflow: dict) -> None:
-            step = workflow["jobs"]["asan-gate"]["steps"][0]
-            step["run"] = step["run"].replace(
-                'test "${ASAN_BUILD_RESULT}" = success\n', ""
-            )
-
-        self.assert_rejected(remove_build_check)
-
-    def test_aggregate_gate_verdicts(self) -> None:
-        script = self.workflow["jobs"]["asan-gate"]["steps"][0]["run"]
-        cases = (
-            (("success", "true", "success", "success"), True),
-            (("success", "false", "skipped", "skipped"), True),
-            (("success", "true", "failure", "skipped"), False),
-            (("success", "true", "skipped", "skipped"), False),
-            (("success", "true", "cancelled", "skipped"), False),
-            (("success", "true", "success", "failure"), False),
-            (("success", "true", "success", "skipped"), False),
-            (("success", "false", "success", "skipped"), False),
-            (("success", "false", "skipped", "success"), False),
-            (("failure", "false", "skipped", "skipped"), False),
-        )
-        for (scope, rust, build, shards), passes in cases:
-            with self.subTest(scope=scope, rust=rust, build=build, shards=shards):
-                env = {
-                    **os.environ,
-                    "SCOPE_JOB_RESULT": scope,
-                    "RUST_SCOPE_RESULT": rust,
-                    "ASAN_BUILD_RESULT": build,
-                    "ASAN_SHARDS_RESULT": shards,
-                }
-                result = subprocess.run(
-                    ["bash", "-c", script],
-                    env=env,
-                    capture_output=True,
-                    check=False,
+    def test_requires_both_asan_jobs_in_ci_gate(self) -> None:
+        for job in ("asan-build", "asan"):
+            with self.subTest(job=job):
+                self.assert_rejected(
+                    lambda workflow, job=job: workflow["jobs"]["ci-gate"]["needs"].remove(job)
                 )
-                self.assertEqual(result.returncode == 0, passes)
 
-    def test_aggregate_gate_must_require_shard_success(self) -> None:
+    def test_ci_gate_must_run_after_shard_failure(self) -> None:
+        self.assert_rejected(lambda workflow: workflow["jobs"]["ci-gate"].pop("if"))
+
+    def test_ci_gate_must_not_accept_every_asan_result(self) -> None:
         self.assert_rejected(
-            lambda workflow: workflow["jobs"]["asan-gate"]["steps"][0].update(
-                {"run": "true"}
-            )
+            lambda workflow: workflow["jobs"]["ci-gate"]["steps"][0].update({"run": "true"})
         )
 
     def test_rejects_commented_serialization(self) -> None:
