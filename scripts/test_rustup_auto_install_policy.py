@@ -5,13 +5,16 @@ With ``RUSTUP_AUTO_INSTALL: "0"`` a job that uses Rust without installing it
 fails with rustup's own message instead of downloading inside some other step.
 Reusable workflows do not inherit ``env``, so every workflow file sets it.
 
-Only ``.github/workflows`` and ``scripts`` are read, and a command that clears
-its environment would drop the setting.
+A command that clears its environment drops the setting and has to set it
+again. Only ``.github/workflows`` and ``scripts`` are read, and no test here
+finds a new command of that kind.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+import re
+import subprocess
 import unittest
 
 import yaml
@@ -19,6 +22,11 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 NAME = "RUSTUP_AUTO_INSTALL"
 SETTING = f'  {NAME}: "0"'
+ACCEPTED = {
+    ".py": re.compile(f'"{NAME}": "0"'),
+    ".sh": re.compile(rf"(?<![\w$]){NAME}=0(?=\s|$)"),
+}
+PACKAGER = ROOT / "scripts" / "package-reference-evaluator.sh"
 WORKFLOWS = [
     path
     for pattern in ("*.yml", "*.yaml")
@@ -44,12 +52,27 @@ class AutoInstall(unittest.TestCase):
             f"{path.relative_to(ROOT).as_posix()}: {line.strip()}"
             for path in (ROOT / "scripts").rglob("*")
             if path.is_file()
-            and path.suffix in (".py", ".sh")
+            and path.suffix in ACCEPTED
             and path != Path(__file__).resolve()
             for line in mentions(path)
-            if f'"{NAME}": "0"' not in line
+            if NAME in ACCEPTED[path.suffix].sub("", line)
         }
         self.assertEqual(other, set())
+
+    def test_the_packager_keeps_it_across_its_cleared_environment(self) -> None:
+        function = re.search(
+            r"^trusted_rustup\(\) \{\n.*?^\}$", PACKAGER.read_text(), re.M | re.S
+        )
+        self.assertIsNotNone(function)
+        script = (
+            "set -eu\n"
+            "trusted_tool_path=$PATH user_home=/nonexistent RUSTUP_HOME=/nonexistent\n"
+            f"rustup_path=$(command -v env)\n{function.group()}\ntrusted_rustup\n"
+        )
+        environment = subprocess.run(
+            ["bash", "-c", script], capture_output=True, check=True, text=True
+        ).stdout
+        self.assertIn(f"{NAME}=0", environment.splitlines())
 
 
 if __name__ == "__main__":

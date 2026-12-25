@@ -26,9 +26,11 @@ Shared reference for humans and agents.
 ## Rust toolchain installation
 
 Every workflow sets `RUSTUP_AUTO_INSTALL: "0"` in its top-level `env`, so
-rustup never downloads a toolchain or component as a side effect of another
-command. A job that uses Rust installs the toolchain in its own step and names
-there each component and target it needs; the component list in
+rustup does not download a toolchain or component as a side effect of another
+command that inherits that environment. A command that clears it, such as the
+`env -i` in `scripts/package-reference-evaluator.sh`, has to set it again; no
+test finds a new one. A job that uses Rust installs the toolchain in its own
+step and names there each component and target it needs; the component list in
 `rust-toolchain.toml` is not applied in CI. A missing toolchain or component
 fails with rustup's own message. `scripts/test_rustup_auto_install_policy.py`
 keeps the setting in place. The `Dockerfile` build runs outside this setting.
