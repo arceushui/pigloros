@@ -574,5 +574,5 @@ fn modeled_faults_require_the_buffer_state_they_were_admitted_in() {
 fn modeled_queries_stay_open_only_before_the_deadline() {
     let now = std::time::Instant::now();
     assert!(!open_until(now)());
-    assert!(open_until(now + std::time::Duration::from_secs(60))());
+    assert!(open_until(now + std::time::Duration::from_secs(30))());
 }
