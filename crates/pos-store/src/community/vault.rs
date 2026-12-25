@@ -252,7 +252,8 @@ pub(super) fn fresh_identity() -> Result<[u8; 16], Error> {
         .ok_or(Error::StorageUnavailable)
 }
 
-fn fresh_material() -> Result<Box<Zeroizing<[u8; 32]>>, Error> {
+/// Fresh 32 secret bytes from the OS CSPRNG.
+pub(super) fn fresh_material() -> Result<Box<Zeroizing<[u8; 32]>>, Error> {
     let mut material = Box::new(Zeroizing::new([0_u8; 32]));
     SysRng
         .try_fill_bytes(material.as_mut_slice())
