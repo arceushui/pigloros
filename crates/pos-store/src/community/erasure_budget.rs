@@ -96,20 +96,24 @@ impl CommunityPendingReservationV1 {
 }
 
 /// One initialized Timeline's quarantine reserve inputs: the roster
-/// members of its contexts and its active `(member, reason)` pairs.
+/// members of its contexts, its active `(member, reason)` pairs and its live
+/// retained trap inputs.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct CommunityErasureContextV1 {
     pub(super) members: u64,
     pub(super) active_pairs: u64,
+    pub(super) live_trap_inputs: u64,
 }
 
 #[cfg(target_os = "linux")]
 impl CommunityErasureContextV1 {
-    /// `8n` less the two targets each active pair already spent.
+    /// `10n` less the two targets each active pair and each live trap input
+    /// already spent.
     pub(super) const fn reserve(self) -> u64 {
         (COMMUNITY_QUARANTINE_RESERVE_PER_MEMBER_V1 * self.members)
             .saturating_sub(2 * self.active_pairs)
+            .saturating_sub(2 * self.live_trap_inputs)
     }
 
     /// `F_q^rows`: one row for every two unspent targets (ADR-129 revision
@@ -165,17 +169,25 @@ impl MemoryCommunityDomainV1 {
         let context = self.erasure_contexts.entry(timeline).or_default();
         context.active_pairs = (context.active_pairs + after).saturating_sub(before);
     }
+
+    /// Record `added` live retained trap inputs on `timeline`, in the
+    /// transaction that publishes them.
+    pub(super) fn count_trap_inputs(&mut self, timeline: TimelineId, added: u64) {
+        self.erasure_contexts
+            .entry(timeline)
+            .or_default()
+            .live_trap_inputs += added;
+    }
 }
 
 #[cfg(target_os = "linux")]
 impl MemoryCommunityDomainV1 {
     /// R13.1(3) for `initialize`: for every actor of `timeline`'s scope,
     /// `targets(A)` with the pending reservations, the context's `5n` rows at
-    /// two targets each and its `F_q` of `8n` targets stay within the
+    /// two targets each and its `F_q` of `10n` targets stay within the
     /// community line, and every `rows(U)` with its pending rows and
     /// `F_q^rows(U)`, `timeline`'s also with the `5n` rows and its own
-    /// `4n` `F_q` rows, stays within 4,096 (ADR-129 revisions 13 and 14,
-    /// RN.3).
+    /// `5n` `F_q` rows, stays within 4,096.
     ///
     /// # Errors
     /// Returns `CapacityExhausted` when either line does not fit, and the

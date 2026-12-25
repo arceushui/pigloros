@@ -32,9 +32,7 @@ use pos_core::{
 };
 use ulid::Ulid;
 
-pub mod common;
-
-use common::{
+use crate::common::{
     attribution_identity, encode, evidence, hash, issuer, items, timeline_id, Fallible, TestResult,
 };
 

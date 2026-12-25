@@ -5,15 +5,12 @@
 //! every closed validation error, and zero partial visibility, each on
 //! `MemoryStore` and file-backed `SqliteStore`.
 
-#[path = "support/fae1_fixture.rs"]
-pub mod fixture;
-
-use ciborium::value::Value;
-use ed25519_dalek::SigningKey;
-use fixture::{
+use crate::fae1::{
     hash, pin_policy, pinned_policy, Built, Fallible, FtiOwner, Shape, Spec, World, PARENT_CUT,
     POLICY_SCOPE,
 };
+use ciborium::value::Value;
+use ed25519_dalek::SigningKey;
 use pos_core::{
     fork_authentication::{
         principal_digest_v1, AuthenticatedPrincipalRecordV1, ForkAuthenticationAdapterPolicyV1,

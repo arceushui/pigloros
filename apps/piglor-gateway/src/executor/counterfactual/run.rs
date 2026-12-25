@@ -653,6 +653,10 @@ impl<'a, A: CounterfactualInterventionAuthorityV1> MemberExecutionV1<'a, A> {
     /// fails, and `counterfactual-incomplete` when no candidate Tick's derived
     /// frontier starts at the Tick that dry run declared. Only that mismatch
     /// moves on to the next candidate; every other failure ends the call.
+    ///
+    /// `registry` must already be restored over the parent prefix with
+    /// `restore_driver_state`; otherwise a pass with a subscribing Driver is
+    /// refused.
     pub fn declare<P: DeclarationReadPortsV1 + ?Sized>(
         &self,
         ports: &P,
@@ -734,6 +738,10 @@ impl<'a, A: CounterfactualInterventionAuthorityV1> MemberExecutionV1<'a, A> {
 
     /// Admit the declared generation and commit its first Tick.
     ///
+    /// `registry` must already be restored over the parent prefix with
+    /// `restore_driver_state`; otherwise a pass with a subscribing Driver is
+    /// refused.
+    ///
     /// # Errors
     /// Returns the step failure of the engine's admission error.
     pub fn admit(
@@ -797,6 +805,10 @@ impl<'a, A: CounterfactualInterventionAuthorityV1> MemberExecutionV1<'a, A> {
     /// A sealed result that records a failed Tick is returned as
     /// [`SuffixProgressV1::Failed`], with that Tick's step failure and the
     /// sealed result.
+    ///
+    /// `registry` must already be restored over the parent prefix with
+    /// `restore_driver_state`; otherwise a pass with a subscribing Driver is
+    /// refused.
     ///
     /// # Errors
     /// Returns the step failure of the engine's suffix error, or an internal

@@ -47,6 +47,8 @@ use super::private_hash::scope_set_digest;
 use super::quarantine::{CommittedQuarantineControlV1, QuarantineLedgerV1};
 use super::sealer::SealedMetadataV1;
 use super::store_domain::CommunityStoreDomainV1;
+#[cfg(target_os = "linux")]
+use super::trap_retention::CommunityTrapRetentionV1;
 use super::vault::{fresh_identity, VaultKeyV1};
 use crate::memory::MemoryStore;
 use crate::trusted_clock::MemoryTrustedClockAuthorityV1;
@@ -260,6 +262,9 @@ pub struct MemoryCommunityDomainV1 {
     /// the CGC1 and CQC1 `control_operation_id`s share (R9.7, R16.9(4)).
     #[cfg(target_os = "linux")]
     pub(super) materialization_ids: BTreeSet<(TimelineId, [u8; 16])>,
+    /// The retained inputs of trapped members and their byte bounds.
+    #[cfg(target_os = "linux")]
+    pub(super) trap_retention: CommunityTrapRetentionV1,
 }
 
 impl MemoryCommunityDomainV1 {
@@ -329,6 +334,8 @@ impl MemoryCommunityDomainV1 {
                 pass_commits: BTreeMap::new(),
                 #[cfg(target_os = "linux")]
                 materialization_ids: BTreeSet::new(),
+                #[cfg(target_os = "linux")]
+                trap_retention: CommunityTrapRetentionV1::default(),
             })
         }
     }

@@ -115,7 +115,7 @@ impl Files {
             "--source-digest",
             &hex(&[7; 32]),
             "--provenance-digest",
-            &hex(&[17; 32]),
+            &hex(&standard_release().build_provenance_digest),
         ]);
         for (flag, name) in [
             ("--evaluator", "evaluator.bin"),
