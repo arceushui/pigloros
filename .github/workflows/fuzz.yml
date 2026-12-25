@@ -19,6 +19,7 @@ permissions:
   contents: read
 
 env:
+  RUSTUP_AUTO_INSTALL: "0"
   CARGO_FUZZ_VERSION: 0.13.2
 
 concurrency:

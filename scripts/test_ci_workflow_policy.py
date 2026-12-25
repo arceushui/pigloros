@@ -270,6 +270,11 @@ PREFLIGHT_POLICY_SETUP_STEPS = len(PREFLIGHT_POLICY_SETUP)
 PREFLIGHT_POLICY_STEPS = {
     "pinned-dependencies": (
         {
+            "name": "Install the pinned Rust toolchain",
+            "uses": "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8",
+            "with": {"toolchain": "1.97.1"},
+        },
+        {
             "name": "Check immutable Action and Docker references",
             "run": "bash scripts/check-pinned-dependencies.sh",
         },
@@ -321,6 +326,10 @@ PREFLIGHT_POLICY_STEPS = {
         {
             "name": "Test the pre-commit lockfile check",
             "run": "python scripts/test_pre_commit_lockfile.py",
+        },
+        {
+            "name": "Test that no workflow lets rustup install on its own",
+            "run": "python scripts/test_rustup_auto_install_policy.py",
         },
         {
             "name": "Test provider conformance judge",
@@ -1645,9 +1654,11 @@ def assert_codeql_preparation_contract(workflow: dict) -> None:
     """Prepare real missing inputs without narrowing the native analysis."""
     job = workflow["jobs"]["analyze"]
     steps = job["steps"]
-    if job["timeout-minutes"] != 45 or len(steps) != 5:
+    if job["timeout-minutes"] != 45 or len(steps) != 6:
         raise AssertionError("retain the analysis deadline and complete step inventory")
     if steps[3:] != [
+        {"uses": "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8",
+         "with": {"toolchain": "1.97.1"}},
         {"uses": "github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934",
          "with": {"languages": "rust", "build-mode": "none"}},
         {"uses": "github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934",
@@ -3605,7 +3616,7 @@ class CiWorkflowPolicyTests(unittest.TestCase):
 
         def drop_one_command(job: dict) -> None:
             step = next(s for s in job["steps"][PREFLIGHT_POLICY_SETUP_STEPS:]
-                        if len(s["run"].splitlines()) > 1)
+                        if len(s.get("run", "").splitlines()) > 1)
             step["run"] = "".join(step["run"].splitlines(keepends=True)[1:])
 
         for policy_name in PREFLIGHT_POLICY_STEPS:
@@ -4057,7 +4068,7 @@ def assert_static_launcher_contract(workflow: dict) -> None:
         raise AssertionError("static-launcher requires unfiltered pull-request and manual triggers")
     if workflow.get("permissions") != {"actions": "read", "contents": "read"}:
         raise AssertionError("static-launcher requires read-only workflow permissions")
-    if workflow.get("env") != {"CARGO_TERM_COLOR": "always", "RUSTFLAGS": "-D warnings"}:
+    if workflow.get("env") != {"RUSTUP_AUTO_INSTALL": "0", "CARGO_TERM_COLOR": "always", "RUSTFLAGS": "-D warnings"}:
         raise AssertionError("static-launcher requires the reviewed workflow environment")
     jobs = workflow.get("jobs", {})
     if sorted(jobs) != STATIC_LAUNCHER_JOB_SET:
@@ -4090,6 +4101,9 @@ def simulate_jobs(jobs: dict, *, event: str, tested: str) -> dict[str, str]:
     return results
 
 
+MUTATION_SHARD_MATRIX = "${{ fromJSON(needs.mutation-plan.outputs.matrix) }}"
+
+
 def run_job_names(job_id: str, job: dict) -> list[str]:
     """The names GitHub gives this job's entries in a run."""
     name = job.get("name", job_id)
@@ -4108,6 +4122,11 @@ def run_job_names(job_id: str, job: dict) -> list[str]:
     names = [name]
     for key, values in matrix.items():
         placeholder = "${{ matrix." + key + " }}"
+        # The mutation plan decides this matrix, so there are no names to
+        # expand. The unexpanded name is no left-out job, so the exact-list
+        # test fails if such a job is ever left out.
+        if len(matrix) == 1 and values == MUTATION_SHARD_MATRIX and placeholder in name:
+            return [name]
         if not isinstance(values, list) or key in ("include", "exclude") or placeholder not in name:
             raise AssertionError(f"cannot expand the matrix of {job_id}")
         names = [item.replace(placeholder, str(value)) for item in names for value in values]
@@ -4232,6 +4251,23 @@ class TestedPushTests(unittest.TestCase):
         native = run_job_names("owner-bridge-windows", self.jobs["owner-bridge-windows"])
         self.assertIn(main_run_scope.SOAK_JOB, native)
         self.assertEqual(main_run_scope.SOAK_JOB.split(" / ")[1], "readiness-soak")
+
+    def test_only_the_mutation_shard_matrix_keeps_its_name_unexpanded(self) -> None:
+        name = "shard (${{ matrix.shard }})"
+
+        def names(matrix: dict, label: str = name) -> list[str]:
+            return run_job_names("job", {"name": label, "strategy": {"matrix": matrix}})
+
+        self.assertEqual(names({"shard": MUTATION_SHARD_MATRIX}), [name])
+        for case, matrix, label in (
+            ("another job's output",
+             {"shard": "${{ fromJSON(needs.plan.outputs.matrix) }}"}, name),
+            ("a second key", {"shard": MUTATION_SHARD_MATRIX, "os": ["linux"]}, name),
+            ("no placeholder", {"shard": MUTATION_SHARD_MATRIX}, "shard"),
+        ):
+            with self.subTest(case=case):
+                with self.assertRaisesRegex(AssertionError, "cannot expand"):
+                    names(matrix, label)
 
     def test_no_left_out_job_depends_on_the_event_or_ref(self) -> None:
         checked = []

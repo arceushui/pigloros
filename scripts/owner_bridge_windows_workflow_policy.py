@@ -115,6 +115,7 @@ EXPECTED_NATIVE = {'name': 'owner-bridge-windows',
  True: {'workflow_call': {'inputs': {'publish_only': {
      'description': 'Run only the job whose coverage later runs consume.',
      'type': 'boolean', 'default': False}}}, 'workflow_dispatch': None},
+ 'env': {"RUSTUP_AUTO_INSTALL": "0"},
  'permissions': {'contents': 'read'},
  'jobs': {'owner-bridge-windows': {'runs-on': 'windows-latest',
                                    'timeout-minutes': 90,
