@@ -2,7 +2,9 @@
 
 use std::num::NonZeroU16;
 
-use pos_conformance::counterfactual::plan::CounterfactualPlanContractErrorV1;
+use pos_conformance::counterfactual::plan::{
+    CounterfactualPlanContractErrorV1, CounterfactualPlanV1,
+};
 use pos_conformance::counterfactual::InterventionContractErrorV1;
 use pos_conformance::counterfactual::InterventionV1;
 use pos_conformance::ReplayClaimV1;
@@ -16,9 +18,9 @@ use ulid::Ulid;
 use super::{internal, CommitErrorV1, RequesterV1};
 use crate::executor::counterfactual::host_inputs::authority::PinnedAuthorityV1;
 use crate::executor::counterfactual::records::{
-    ensemble_plan_digest, plan_id, truncated, value_descriptors, CounterfactualKindV1,
-    EnsembleContentV1, EnsembleRequestV1, ForkContentV1, ForkRequestV1, InterventionRequestV1,
-    ParentCutV1, RecordErrorV1, RequestedClaimV1, RoomRevisionRefV1,
+    ensemble_plan_digest, plan_id, truncated, value_descriptors, ConsentRefsV1,
+    CounterfactualKindV1, EnsembleContentV1, EnsembleRequestV1, ForkContentV1, ForkRequestV1,
+    InterventionRequestV1, ParentCutV1, RecordErrorV1, RequestedClaimV1, RoomRevisionRefV1,
 };
 use crate::GatewayOperationV1;
 
@@ -219,13 +221,45 @@ const fn requested_claim(claim: ReplayClaimV1) -> RequestedClaimV1 {
     }
 }
 
-struct MemberPlanner<'a> {
-    requester: &'a RequesterV1,
-    pinned: PinnedAuthorityV1,
-    inputs: &'a AdmittedInputsV1,
-    entity: EntityId,
-    request_digest: [u8; 32],
-    horizon: NonZeroU16,
+/// The stored claim a requested claim stands for.
+#[must_use]
+pub(in crate::executor::counterfactual) const fn replay_claim_of(
+    claim: RequestedClaimV1,
+) -> ReplayClaimV1 {
+    match claim {
+        RequestedClaimV1::Exact => ReplayClaimV1::Exact,
+        RequestedClaimV1::ExactAuthoritativeWithRedactedViews => {
+            ReplayClaimV1::ExactAuthoritativeWithRedactedViews
+        }
+        RequestedClaimV1::StructuralOnly => ReplayClaimV1::StructuralOnly,
+        RequestedClaimV1::UnverifiableArtifactsMissing => {
+            ReplayClaimV1::UnverifiableArtifactsMissing
+        }
+        RequestedClaimV1::IncompatibleProfile => ReplayClaimV1::IncompatibleProfile,
+    }
+}
+
+/// The plan horizon of a request horizon; a zero horizon, which the request
+/// digest refuses, reads as one Tick.
+#[must_use]
+pub(in crate::executor::counterfactual) const fn horizon_of(horizon_ticks: u16) -> NonZeroU16 {
+    NonZeroU16::MIN.saturating_add(horizon_ticks.saturating_sub(1))
+}
+
+/// Derives the member plans of one claim, at the commit and at every rebuild.
+pub(in crate::executor::counterfactual) struct MemberPlanner<'a> {
+    /// The room consent and the grant consent.
+    pub(in crate::executor::counterfactual) consent_refs: &'a ConsentRefsV1,
+    /// The identity every Intervention binds.
+    pub(in crate::executor::counterfactual) pinned: PinnedAuthorityV1,
+    /// The host inputs.
+    pub(in crate::executor::counterfactual) inputs: &'a AdmittedInputsV1,
+    /// The claim-key entity.
+    pub(in crate::executor::counterfactual) entity: EntityId,
+    /// The digest of the whole request.
+    pub(in crate::executor::counterfactual) request_digest: [u8; 32],
+    /// The horizon in Ticks.
+    pub(in crate::executor::counterfactual) horizon: NonZeroU16,
 }
 
 impl MemberPlanner<'_> {
@@ -237,10 +271,7 @@ impl MemberPlanner<'_> {
             capability: self.pinned.capability.clone(),
             consent_epoch: self.pinned.consent_epoch,
             consent_decision_digest: self.pinned.consent_decision_digest,
-            consent_refs: [
-                self.requester.consent_refs.room,
-                self.requester.consent_refs.grant,
-            ],
+            consent_refs: [self.consent_refs.room, self.consent_refs.grant],
         }
     }
 
@@ -261,11 +292,11 @@ impl MemberPlanner<'_> {
         derive_interventions_v1(&self.origin(member), &resolved).map_err(internal)
     }
 
-    fn plan_digest(
+    fn plan(
         &self,
         member: u8,
         interventions: Vec<InterventionV1>,
-    ) -> Result<[u8; 32], CommitErrorV1> {
+    ) -> Result<CounterfactualPlanV1, CommitErrorV1> {
         let values: Vec<_> = interventions
             .iter()
             .map(|item| (item.value_digest, item.consent_decision_digest))
@@ -282,8 +313,24 @@ impl MemberPlanner<'_> {
             .iter()
             .any(|item| item.effective_tick > horizon_tick);
         derive_plan_v1(bindings, self.horizon, interventions)
-            .map(|plan| plan.plan_digest)
             .map_err(|error| refusal(error, past_horizon))
+    }
+
+    /// The plan of member `member` with the Interventions `requested`.
+    ///
+    /// # Errors
+    /// A member the host inputs do not cover, or a plan the request cannot derive.
+    pub(in crate::executor::counterfactual) fn member_plan(
+        &self,
+        member: u8,
+        requested: &[InterventionRequestV1],
+    ) -> Result<CounterfactualPlanV1, CommitErrorV1> {
+        self.inputs
+            .schema_ids
+            .get(usize::from(member))
+            .ok_or(CommitErrorV1::Internal)
+            .and_then(|schemas| self.interventions(member, requested, schemas))
+            .and_then(|interventions| self.plan(member, interventions))
     }
 
     fn member_digest(
@@ -291,12 +338,8 @@ impl MemberPlanner<'_> {
         member: u8,
         requested: &[InterventionRequestV1],
     ) -> Result<[u8; 32], CommitErrorV1> {
-        self.inputs
-            .schema_ids
-            .get(usize::from(member))
-            .ok_or(CommitErrorV1::Internal)
-            .and_then(|schemas| self.interventions(member, requested, schemas))
-            .and_then(|interventions| self.plan_digest(member, interventions))
+        self.member_plan(member, requested)
+            .map(|plan| plan.plan_digest)
     }
 
     const fn replay_claim(&self) -> RequestedClaimV1 {
@@ -410,7 +453,7 @@ pub fn build_content(
 ) -> Result<StoredContentV1, CommitErrorV1> {
     let request_digest = request.request_digest().map_err(digest_refusal)?;
     let planner = MemberPlanner {
-        requester,
+        consent_refs: &requester.consent_refs,
         pinned: pinned_authority(
             request.kind(),
             requester.principal_id,
@@ -420,8 +463,7 @@ pub fn build_content(
         inputs,
         entity,
         request_digest,
-        // The request digest has already refused a zero horizon.
-        horizon: NonZeroU16::MIN.saturating_add(request.horizon_ticks().saturating_sub(1)),
+        horizon: horizon_of(request.horizon_ticks()),
     };
     match request {
         CommitRequestV1::Fork(fork) => planner.fork_content(fork),

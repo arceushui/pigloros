@@ -1,0 +1,534 @@
+use std::time::Instant;
+
+use pos_conformance::counterfactual::plan::{PlanExecutionProfileRefV1, PlanTrustPolicyRefV1};
+use pos_conformance::{ReplayClaimV1, UnknownEdgePolicyV1};
+use pos_core::{counterfactual_requests_timeline, EntityId, Event};
+use pos_store::StoreConfig;
+use ulid::Ulid;
+
+use super::*;
+use crate::executor::counterfactual::{
+    commit::{
+        commit_request, read_actor_root, request_entity,
+        sources::tests::{must, parent, Sources},
+        CommitCommandV1, CommitErrorV1, CommitInputsV1, CommitLimitsV1, CommitRequestV1,
+        CommitStateV1, CommittedClaimV1, RequesterV1,
+    },
+    quota::{CounterfactualQuotaV1, QuotaLimitsV1},
+    records::{
+        ConditionV1, ConsentRefsV1, CounterfactualKindV1, EnsembleForkRequestV1, EnsembleRequestV1,
+        ForkRequestV1, ParentCutV1,
+    },
+    timelines::{actor_results_root, CounterfactualTimelinesV1},
+};
+
+const PRINCIPAL: [u8; 16] = [0x51; 16];
+const PRINCIPAL_TEXT: &str = "2HA58N2MAHA58N2MAHA58N2MAH";
+const ACTOR: u128 = 0x52;
+const DECISION: [u8; 32] = [0x77; 32];
+const CUT: u64 = 2;
+const INCOMPATIBLE: FailureAnswerV1 = FailureAnswerV1::Code {
+    code: FailureCodeV1::IncompatibleProfile,
+    retryable: false,
+};
+
+type Change = fn(&mut AdmittedInputsV1);
+
+/// What the host binds, with every value the claim fixes deliberately wrong.
+fn installed(sources: &Sources) -> AdmittedInputsV1 {
+    AdmittedInputsV1 {
+        bindings: PlanBindingsV1 {
+            plan_id: [0; 16],
+            room_id: "room-1".to_owned(),
+            room_digest: [0x99; 32],
+            room_max_ticks: 600,
+            intervention_policy: 1,
+            parent_timeline_id: [0x99; 16],
+            parent_cut_seq: 99,
+            parent_cut_tick: 4,
+            parent_cut_digest: [0x99; 32],
+            classification_bundle_digest: [0x43; 32],
+            unknown_edge_policy: UnknownEdgePolicyV1::Reject,
+            execution_profile: PlanExecutionProfileRefV1 {
+                profile_id: "deterministic-local-v1".to_owned(),
+                semantic_version: "1.0.0".to_owned(),
+                profile_digest: [0x44; 32],
+            },
+            trust_policy: PlanTrustPolicyRefV1 {
+                policy_id: "tps-1".to_owned(),
+                epoch: 3,
+                snapshot_digest: [0x45; 32],
+            },
+            plugin_composition_digest: sources.composition_hash,
+            scheduler_digest: [0x47; 32],
+            numeric_profile_digest: [0x48; 32],
+            budget_digest: [0x49; 32],
+            failure_policy_digest: [0x4a; 32],
+            replay_claim: ReplayClaimV1::Exact,
+            exogenous_descriptors: Vec::new(),
+            fixed_policy_descriptors: Vec::new(),
+        },
+        room: sources.room.clone(),
+        mode_profile_digest: [0x4c; 32],
+        schema_ids: vec![vec![7], vec![7]],
+    }
+}
+
+/// The commit inputs, with the room and parent values read by the shared loader.
+struct Inputs(AdmittedInputsV1);
+
+impl CommitInputsV1 for Inputs {
+    fn admit(
+        &mut self,
+        host: &mut ErasureExecutionHostV1,
+        request: &CommitRequestV1,
+    ) -> Result<AdmittedInputsV1, CommitErrorV1> {
+        let cut = request.parent_cut();
+        let sources = must(load_commit_sources(host, &self.0.room, cut));
+        let mut admitted = self.0.clone();
+        admitted.bindings.room_digest = sources.descriptor_hash;
+        admitted.bindings.parent_timeline_id = cut.timeline_id.to_bytes();
+        admitted.bindings.parent_cut_seq = cut.seq;
+        admitted.bindings.parent_cut_digest = sources.parent_cut_digest;
+        Ok(admitted)
+    }
+}
+
+fn intervention(value_micro: i64) -> InterventionRequestV1 {
+    InterventionRequestV1 {
+        effective_tick: 5,
+        ordinal: 0,
+        target_entity_id: Ulid::from(9_u128),
+        field: "price".to_owned(),
+        value_micro,
+        rationale: None,
+    }
+}
+
+fn cut() -> ParentCutV1 {
+    ParentCutV1 {
+        timeline_id: parent().inner(),
+        seq: CUT,
+    }
+}
+
+fn fork_request() -> CommitRequestV1 {
+    CommitRequestV1::Fork(ForkRequestV1 {
+        preview_id: Ulid::from(6_u128),
+        parent_cut: cut(),
+        horizon_ticks: 10,
+        profile_id: "deterministic-local-v1".to_owned(),
+        label: "first".to_owned(),
+        interventions: vec![intervention(1)],
+    })
+}
+
+fn ensemble_request() -> CommitRequestV1 {
+    let member = |condition, value_micro| EnsembleForkRequestV1 {
+        label: "member".to_owned(),
+        condition,
+        interventions: vec![intervention(value_micro)],
+    };
+    CommitRequestV1::Ensemble(EnsembleRequestV1 {
+        preview_id: Ulid::from(6_u128),
+        parent_cut: cut(),
+        horizon_ticks: 10,
+        profile_id: "deterministic-local-v1".to_owned(),
+        forks: vec![
+            member(ConditionV1::Ordinary, 1),
+            member(ConditionV1::Adversarial, 2),
+        ],
+    })
+}
+
+/// One claim committed through the commit command.
+struct Fixture {
+    sources: Sources,
+    committed: CommittedClaimV1,
+    entity: EntityId,
+}
+
+impl Fixture {
+    fn over(config: StoreConfig, request: CommitRequestV1, claim: ReplayClaimV1) -> Self {
+        let mut sources = Sources::over(config);
+        let mut admitted = installed(&sources);
+        admitted.bindings.replay_claim = claim;
+        let kind = request.kind();
+        let command = CommitCommandV1 {
+            requester: RequesterV1 {
+                principal_id: PRINCIPAL,
+                actor: Ulid::from(ACTOR),
+                consent_epoch: 42,
+                consent_decision_digest: DECISION,
+                consent_refs: ConsentRefsV1 {
+                    room: Ulid::from(21_u128),
+                    grant: Ulid::from(22_u128),
+                },
+                idempotency_key: b"key".to_vec(),
+            },
+            request,
+            now: Instant::now(),
+        };
+        let limits = CommitLimitsV1 {
+            max_roots: 64,
+            host_roots: vec![counterfactual_requests_timeline()],
+            actor_root_events: 100,
+            requests_events: 100,
+        };
+        let mut quota = CounterfactualQuotaV1::new(QuotaLimitsV1::SERVED);
+        let mut timelines = CounterfactualTimelinesV1::default();
+        let mut state = CommitStateV1 {
+            quota: &mut quota,
+            timelines: &mut timelines,
+        };
+        let committed = must(commit_request(
+            &mut sources.host,
+            &mut Inputs(admitted),
+            &mut state,
+            &limits,
+            &command,
+        ));
+        let entity = request_entity(kind, PRINCIPAL, Ulid::from(ACTOR), b"key");
+        Self {
+            sources,
+            committed,
+            entity,
+        }
+    }
+
+    fn fork() -> Self {
+        Self::over(
+            StoreConfig::Memory,
+            fork_request(),
+            ReplayClaimV1::StructuralOnly,
+        )
+    }
+
+    fn stored_digests(&self) -> Vec<[u8; 32]> {
+        match &self.committed.content {
+            StoredContentV1::Fork(content) => vec![content.plan_digest],
+            StoredContentV1::Ensemble(content) => content.plan_digests.clone(),
+        }
+    }
+
+    fn rebuild(
+        &mut self,
+        member: u8,
+        installed: AdmittedInputsV1,
+    ) -> Result<RebuiltMemberV1, PlanRebuildErrorV1> {
+        let claim = ClaimRefV1 {
+            claim_event_id: self.committed.claim_event_id,
+            entity: self.entity,
+            record: &self.committed.claim,
+        };
+        rebuild_member_plan(&mut self.sources.host, claim, member, installed)
+    }
+
+    fn rebuild_changed(
+        &mut self,
+        member: u8,
+        changes: &[Change],
+    ) -> Result<RebuiltMemberV1, PlanRebuildErrorV1> {
+        let mut now = installed(&self.sources);
+        for change in changes {
+            change(&mut now);
+        }
+        self.rebuild(member, now)
+    }
+
+    fn refused(&mut self, member: u8, changes: &[Change]) -> PlanRebuildErrorV1 {
+        must(self.rebuild_changed(member, changes).err().ok_or("rebuilt"))
+    }
+}
+
+fn assert_identity(plan: &CounterfactualPlanV1, capability: &str) {
+    let identities: Vec<_> = plan
+        .interventions
+        .iter()
+        .map(|item| (item.principal_id.as_str(), item.capability.as_str()))
+        .collect();
+    assert_eq!(identities, vec![(PRINCIPAL_TEXT, capability)]);
+}
+
+/// The chain over `events`, from 32 zero bytes, with no domain tag.
+fn chain(events: &[Event]) -> [u8; 32] {
+    events.iter().fold([0; 32], |previous, event| {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&previous);
+        hasher.update(event.id.to_string().as_bytes());
+        hasher.update(event.payload.as_slice());
+        *hasher.finalize().as_bytes()
+    })
+}
+
+fn assert_fork_rebuild(config: StoreConfig) {
+    let mut fixture = Fixture::over(config, fork_request(), ReplayClaimV1::StructuralOnly);
+    let rebuilt = must(fixture.rebuild_changed(0, &[]));
+    assert_eq!(fixture.stored_digests(), vec![rebuilt.plan.plan_digest]);
+    assert_identity(&rebuilt.plan, "fork.create");
+    let events = must(read_actor_root(&mut fixture.sources.host, parent()));
+    let cut_digest = chain(&events[..2]);
+    assert_eq!(rebuilt.plan.parent_cut_digest, cut_digest);
+    assert_eq!(
+        rebuilt.provenance,
+        ForkProvenanceV1 {
+            descriptor_hash: fixture.sources.descriptor_hash,
+            parent_logical_head_seq: CUT,
+            parent_logical_head_digest: cut_digest,
+            tick_boundary_seq: CUT,
+            scheduler_seed: [4; 32],
+            plugin_composition_hash: fixture.sources.composition_hash,
+        }
+    );
+}
+
+#[test]
+fn a_fork_rebuilds_the_plan_the_commit_stored() {
+    assert_fork_rebuild(StoreConfig::Memory);
+}
+
+#[test]
+fn a_fork_rebuilds_the_plan_the_commit_stored_over_sqlite() {
+    assert_fork_rebuild(StoreConfig::SqliteInMemory);
+}
+
+#[test]
+fn each_ensemble_member_rebuilds_its_own_stored_plan() {
+    let mut fixture = Fixture::over(
+        StoreConfig::Memory,
+        ensemble_request(),
+        ReplayClaimV1::StructuralOnly,
+    );
+    let digests = fixture.stored_digests();
+    for (member, digest) in (0..).zip(digests) {
+        let rebuilt = must(fixture.rebuild_changed(member, &[]));
+        assert_eq!(rebuilt.plan.plan_digest, digest);
+        assert_identity(&rebuilt.plan, "ensemble.create");
+    }
+    assert_eq!(
+        fixture.refused(2, &[]),
+        PlanRebuildErrorV1::Answer(INTERNAL)
+    );
+}
+
+#[test]
+fn the_requested_claim_comes_from_the_content_record() {
+    let claims = [
+        ReplayClaimV1::Exact,
+        ReplayClaimV1::ExactAuthoritativeWithRedactedViews,
+        ReplayClaimV1::StructuralOnly,
+        ReplayClaimV1::UnverifiableArtifactsMissing,
+        ReplayClaimV1::IncompatibleProfile,
+    ];
+    for claim in claims {
+        let mut fixture = Fixture::over(StoreConfig::Memory, fork_request(), claim);
+        let mut now = installed(&fixture.sources);
+        now.bindings.replay_claim = if claim == ReplayClaimV1::Exact {
+            ReplayClaimV1::StructuralOnly
+        } else {
+            ReplayClaimV1::Exact
+        };
+        let rebuilt = must(fixture.rebuild(0, now));
+        assert_eq!(rebuilt.plan.replay_claim, claim);
+        assert_eq!(fixture.stored_digests(), vec![rebuilt.plan.plan_digest]);
+    }
+}
+
+#[test]
+fn a_changed_composition_profile_or_trust_policy_is_incompatible() {
+    let mut fixture = Fixture::fork();
+    let changes: [Change; 3] = [
+        |now| now.bindings.plugin_composition_digest = [0x55; 32],
+        |now| now.bindings.execution_profile.profile_digest = [0x55; 32],
+        |now| now.bindings.trust_policy.snapshot_digest = [0x55; 32],
+    ];
+    for change in changes {
+        assert_eq!(
+            fixture.refused(0, &[change]),
+            PlanRebuildErrorV1::Answer(INCOMPATIBLE)
+        );
+    }
+}
+
+#[test]
+fn another_difference_in_the_plan_is_internal() {
+    let mut fixture = Fixture::fork();
+    let changes: [Change; 4] = [
+        |now| now.bindings.scheduler_digest = [0x55; 32],
+        |now| now.schema_ids = vec![vec![8]],
+        // No schema for the member.
+        |now| now.schema_ids = Vec::new(),
+        // The horizon lies beyond the room, so no plan is derived.
+        |now| now.bindings.room_max_ticks = 5,
+    ];
+    for change in changes {
+        assert_eq!(
+            fixture.refused(0, &[change]),
+            PlanRebuildErrorV1::Answer(INTERNAL)
+        );
+    }
+}
+
+#[test]
+fn a_changed_profile_decides_the_code_when_no_plan_derives() {
+    let mut fixture = Fixture::fork();
+    let changes: [Change; 2] = [
+        |now| now.bindings.room_max_ticks = 5,
+        |now| now.bindings.plugin_composition_digest = [0x55; 32],
+    ];
+    assert_eq!(
+        fixture.refused(0, &changes),
+        PlanRebuildErrorV1::Answer(INCOMPATIBLE)
+    );
+}
+
+#[test]
+fn a_fork_has_no_second_member() {
+    let mut fixture = Fixture::fork();
+    assert_eq!(
+        fixture.refused(1, &[]),
+        PlanRebuildErrorV1::Answer(INTERNAL)
+    );
+}
+
+#[test]
+fn a_lost_room_revision_is_internal() {
+    let mut fixture = Fixture::fork();
+    fixture.committed.claim.scenario_room.provenance_digest = [9; 32];
+    assert_eq!(
+        fixture.refused(0, &[]),
+        PlanRebuildErrorV1::Answer(INTERNAL)
+    );
+}
+
+#[test]
+fn a_missing_or_foreign_content_record_is_internal() {
+    let mut fixture = Fixture::fork();
+    fixture.committed.claim.kind = CounterfactualKindV1::Ensemble;
+    assert_eq!(
+        fixture.refused(0, &[]),
+        PlanRebuildErrorV1::Answer(INTERNAL)
+    );
+    fixture.committed.claim.kind = CounterfactualKindV1::Fork;
+    fixture.committed.claim.request_content_ref.event_id = Ulid::from(1_u128);
+    assert_eq!(
+        fixture.refused(0, &[]),
+        PlanRebuildErrorV1::Answer(INTERNAL)
+    );
+}
+
+#[test]
+fn an_erased_actor_root_deletes_the_input() {
+    let mut fixture = Fixture::fork();
+    let root = actor_results_root(Ulid::from(ACTOR));
+    fixture.sources.host.freeze_timeline_for_test(root);
+    assert_eq!(
+        fixture.refused(0, &[]),
+        PlanRebuildErrorV1::Answer(INPUT_DELETED)
+    );
+}
+
+#[test]
+fn an_erased_parent_is_refused_by_the_host() {
+    let mut fixture = Fixture::fork();
+    fixture.sources.host.freeze_timeline_for_test(parent());
+    let refused = fixture.refused(0, &[]);
+    assert_eq!(
+        refused,
+        PlanRebuildErrorV1::Host(ErasureHostErrorV1::AccessFrozen)
+    );
+}
+
+#[test]
+fn every_content_failure_has_its_answer() {
+    let stale = ErasureHostErrorV1::StaleGeneration;
+    let busy = ConsentAuthorityErrorV1::Busy;
+    let internal = PlanRebuildErrorV1::Answer(INTERNAL);
+    let cases = [
+        (InterventionValuesErrorV1::Missing, internal),
+        (InterventionValuesErrorV1::Corrupt, internal),
+        (
+            InterventionValuesErrorV1::Erased,
+            PlanRebuildErrorV1::Answer(INPUT_DELETED),
+        ),
+        (
+            InterventionValuesErrorV1::Host(stale),
+            PlanRebuildErrorV1::Host(stale),
+        ),
+        (
+            InterventionValuesErrorV1::Authority(busy),
+            PlanRebuildErrorV1::Authority(busy),
+        ),
+    ];
+    for (error, expected) in cases {
+        assert_eq!(content_refusal(error), expected);
+    }
+}
+
+#[test]
+fn every_room_and_parent_failure_has_its_answer() {
+    let frozen = ErasureHostErrorV1::AccessFrozen;
+    let stale = ErasureHostErrorV1::ModeBindingStale;
+    let fenced = ConsentAuthorityErrorV1::LeaseFenced;
+    let internal = PlanRebuildErrorV1::Answer(INTERNAL);
+    let room = CommitSourcesErrorV1::Room;
+    let parent = CommitSourcesErrorV1::Parent;
+    let cases = [
+        (room(RoomSourcesErrorV1::NotFound), internal),
+        (room(RoomSourcesErrorV1::Unreadable), internal),
+        (
+            room(RoomSourcesErrorV1::Host(frozen)),
+            PlanRebuildErrorV1::Host(frozen),
+        ),
+        (
+            room(RoomSourcesErrorV1::Authority(fenced)),
+            PlanRebuildErrorV1::Authority(fenced),
+        ),
+        (
+            parent(ConsentSnapshotReadErrorV1::Host(stale)),
+            PlanRebuildErrorV1::Host(stale),
+        ),
+        (
+            parent(ConsentSnapshotReadErrorV1::Read(frozen)),
+            PlanRebuildErrorV1::Host(frozen),
+        ),
+        (
+            parent(ConsentSnapshotReadErrorV1::Authority(fenced)),
+            PlanRebuildErrorV1::Authority(fenced),
+        ),
+    ];
+    for (error, expected) in cases {
+        assert_eq!(source_refusal(error), expected);
+    }
+}
+
+#[test]
+fn each_refusal_maps_to_the_pre_fork_step() {
+    let adapter = ErasureHostErrorV1::AdapterFailure;
+    let retry = ForkRefusalV1::Guard(GuardFailureV1::Step(stale_pin()));
+    let cases = [
+        (
+            PlanRebuildErrorV1::Answer(INCOMPATIBLE),
+            Some(ForkRefusalV1::Check(INCOMPATIBLE)),
+        ),
+        (
+            PlanRebuildErrorV1::Host(adapter),
+            Some(ForkRefusalV1::Create(adapter)),
+        ),
+        (
+            PlanRebuildErrorV1::Authority(ConsentAuthorityErrorV1::Busy),
+            Some(retry),
+        ),
+        (
+            PlanRebuildErrorV1::Authority(ConsentAuthorityErrorV1::LeaseFenced),
+            None,
+        ),
+        (
+            PlanRebuildErrorV1::Authority(ConsentAuthorityErrorV1::Quarantined),
+            None,
+        ),
+    ];
+    for (error, expected) in cases {
+        assert_eq!(error.fork_refusal(), expected);
+    }
+}

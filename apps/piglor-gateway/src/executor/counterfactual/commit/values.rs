@@ -75,17 +75,12 @@ impl GatewayInterventionValuesV1 {
         entity: EntityId,
         claim: &ClaimRecordV1,
     ) -> Result<Self, InterventionValuesErrorV1> {
-        recorded_content_event(host, claim)
-            .and_then(|event| {
-                bound_content(claim.kind, entity, &event)
-                    .map_err(|_| InterventionValuesErrorV1::Corrupt)
-            })
-            .and_then(|content| Self::from_content(&content))
+        load_claim_content(host, entity, claim).map(|content| Self::from_content(&content))
     }
 
-    fn from_content(content: &StoredContentV1) -> Result<Self, InterventionValuesErrorV1> {
-        verified_interventions(content).map(|interventions| Self {
-            values: interventions
+    fn from_content(content: &StoredContentV1) -> Self {
+        Self {
+            values: interventions_of(content)
                 .into_iter()
                 .map(|item| {
                     (
@@ -94,7 +89,7 @@ impl GatewayInterventionValuesV1 {
                     )
                 })
                 .collect(),
-        })
+        }
     }
 }
 
@@ -131,26 +126,47 @@ fn recorded_content_event(
         .and_then(|event| event.ok_or(InterventionValuesErrorV1::Missing))
 }
 
-/// The Interventions of a record whose request still has its stored digest.
-fn verified_interventions(
-    content: &StoredContentV1,
-) -> Result<Vec<&InterventionRequestV1>, InterventionValuesErrorV1> {
-    let (computed, interventions): (_, Vec<_>) = match content {
-        StoredContentV1::Fork(fork) => (
-            fork.request.request_digest(),
-            fork.request.interventions.iter().collect(),
-        ),
-        StoredContentV1::Ensemble(ensemble) => (
-            ensemble.request.request_digest(),
-            ensemble
-                .request
-                .forks
-                .iter()
-                .flat_map(|fork| &fork.interventions)
-                .collect(),
-        ),
+/// The content record a claim names, checked to be that claim's and intact.
+///
+/// `entity` is that of the claim Event, which its content Event shares. The
+/// actor root is looked up first; the content Event is then read in one fenced
+/// read.
+///
+/// # Errors
+/// The [`InterventionValuesErrorV1`] of a content record that is absent,
+/// damaged, erased or refused.
+pub(in crate::executor::counterfactual) fn load_claim_content(
+    host: &mut ErasureExecutionHostV1,
+    entity: EntityId,
+    claim: &ClaimRecordV1,
+) -> Result<StoredContentV1, InterventionValuesErrorV1> {
+    recorded_content_event(host, claim)
+        .and_then(|event| {
+            bound_content(claim.kind, entity, &event)
+                .map_err(|_| InterventionValuesErrorV1::Corrupt)
+        })
+        .and_then(intact)
+}
+
+/// A record whose request still has its stored digest.
+fn intact(content: StoredContentV1) -> Result<StoredContentV1, InterventionValuesErrorV1> {
+    let computed = match &content {
+        StoredContentV1::Fork(fork) => fork.request.request_digest(),
+        StoredContentV1::Ensemble(ensemble) => ensemble.request.request_digest(),
     };
     (computed == Ok(content.request_digest()))
-        .then_some(interventions)
+        .then_some(content)
         .ok_or(InterventionValuesErrorV1::Corrupt)
+}
+
+fn interventions_of(content: &StoredContentV1) -> Vec<&InterventionRequestV1> {
+    match content {
+        StoredContentV1::Fork(fork) => fork.request.interventions.iter().collect(),
+        StoredContentV1::Ensemble(ensemble) => ensemble
+            .request
+            .forks
+            .iter()
+            .flat_map(|fork| &fork.interventions)
+            .collect(),
+    }
 }
