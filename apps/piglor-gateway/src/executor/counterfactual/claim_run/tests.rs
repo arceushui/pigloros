@@ -731,7 +731,7 @@ async fn stopped(script: Script) -> ClaimOutcomeV1 {
 }
 
 #[tokio::test]
-async fn a_stale_or_poisoned_member_writes_nothing() {
+async fn a_stale_poisoned_or_held_member_writes_nothing() {
     let stale = GuardFailureV1::Step(StepFailureV1::StaleStop);
     assert_eq!(
         stopped(refused_fork(ForkRefusalV1::Guard(stale))).await,
@@ -740,6 +740,10 @@ async fn a_stale_or_poisoned_member_writes_nothing() {
     let poisoned = ForkRefusalV1::Create(ErasureHostErrorV1::RecoveryUnavailable);
     assert_eq!(
         stopped(refused_fork(poisoned)).await,
+        ClaimOutcomeV1::PoisonedStopped
+    );
+    assert_eq!(
+        stopped(refused_fork(ForkRefusalV1::Held)).await,
         ClaimOutcomeV1::PoisonedStopped
     );
 }

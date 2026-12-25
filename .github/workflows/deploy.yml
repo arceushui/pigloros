@@ -11,6 +11,9 @@ on:
           - production
         default: staging
 
+env:
+  RUSTUP_AUTO_INSTALL: "0"
+
 jobs:
   # The image ships the third-party notice bundle (#798). The reusable #545
   # workflow fails on an unknown or unaccepted licence or a missing licence

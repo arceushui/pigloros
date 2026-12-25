@@ -16,6 +16,9 @@ COPY fixtures/ fixtures/
 COPY contracts/gateway/v1/execution-mode-profiles.json contracts/gateway/v1/execution-mode-profiles.json
 
 ENV CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse
+# The image carries the pinned toolchain; rustup must not fetch the rest of
+# the components `rust-toolchain.toml` lists.
+ENV RUSTUP_AUTO_INSTALL=0
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --locked --release --bin piglor-gateway
 

@@ -771,6 +771,14 @@ pub(crate) trait NativeOperations {
     }
 
     #[cfg(test)]
+    fn loaded_renderer_presence(
+        &self,
+        _deadline: std::time::Instant,
+    ) -> Result<RendererPresence, ()> {
+        Err(())
+    }
+
+    #[cfg(test)]
     fn lose_controller_parent(&mut self, _seal: ControllerParentLossSeal) -> Result<(), ()> {
         Err(())
     }
@@ -950,6 +958,11 @@ mod tests {
     fn native_delivery_adversaries_retry_without_stale_receipt(
     ) -> Result<(), Box<dyn std::error::Error>> {
         crate::Native::native_delivery_adversaries()
+    }
+
+    #[test]
+    fn native_wait_leaves_quit_for_the_pump() -> crate::NativeResult<()> {
+        crate::Native::native_wait_leaves_quit_for_the_pump()
     }
 
     #[test]
