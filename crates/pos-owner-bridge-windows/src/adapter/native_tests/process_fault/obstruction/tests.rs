@@ -109,6 +109,9 @@ fn obstruction_preserves_fail_closed_defaults_for_unsupported_fault_capabilities
     };
     assert!(session.environment_creation_completion().is_none());
     assert!(session.early_renderer_presence().is_err());
+    assert!(session
+        .loaded_renderer_presence(std::time::Instant::now())
+        .is_err());
     assert!(!session.pending_opening_owners_retained());
     assert!(session.pending_opening_browser_candidate().is_err());
     assert!(session.recordless_controller_completion().is_none());

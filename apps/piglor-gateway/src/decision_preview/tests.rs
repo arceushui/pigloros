@@ -69,6 +69,7 @@ pub(crate) async fn send(
     body: Option<&Value>,
 ) -> TestResult<(StatusCode, Value)> {
     let mut builder = Request::builder()
+        .header("host", "localhost")
         .method(method)
         .uri(uri)
         .header(ACTOR_ENTITY_HEADER, ACTOR)

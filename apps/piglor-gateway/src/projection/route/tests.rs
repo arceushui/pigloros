@@ -39,6 +39,7 @@ impl Answer {
 /// The answer of `app` to a `GET` of `uri`.
 async fn get(app: &Router, uri: &str) -> Answer {
     let request = Request::builder()
+        .header("host", "localhost")
         .method("GET")
         .uri(uri)
         .header(ACTOR_ENTITY_HEADER, ACTOR)

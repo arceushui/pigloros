@@ -739,6 +739,17 @@ fn two_anchors_in_one_scope_reject() -> TestResult {
 }
 
 #[test]
+fn one_anchor_in_two_scopes_rejects() -> TestResult {
+    let table = Table::new()?;
+    let mut tuples = table.tuples();
+    for tuple in &mut tuples {
+        tuple.anchor = anchor(DeploymentScopeV1::Local);
+    }
+    assert_eq!(validate(&tuples), Err(RuleError::AnchorShared));
+    Ok(())
+}
+
+#[test]
 fn two_source_identities_reject() -> TestResult {
     let table = Table::new()?;
     let mut tuples = table.tuples();
