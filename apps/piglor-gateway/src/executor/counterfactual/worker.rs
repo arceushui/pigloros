@@ -411,7 +411,7 @@ pub enum ClaimEndV1 {
     },
     /// The actor root, the content Event or the parent is erased.
     InputDeleted,
-    /// The claim record does not decode.
+    /// A record the claim depends on is corrupt or lost.
     Corrupt,
 }
 
