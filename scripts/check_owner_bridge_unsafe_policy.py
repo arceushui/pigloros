@@ -1911,7 +1911,7 @@ EXTERNAL_FIXTURE_SOURCES = {
     'crates/pos-owner-bridge-windows/src/adapter/surface/tests.rs': 'bd6ce6cae654ee04b191e8486c0b173a6c7eb41b1e2dfc29d91f3e4f14d99cca',
     'crates/pos-owner-bridge-windows/src/adapter/surface/tests/fault_states.rs': '11d4d03049b7b8a9533eec881e19626939e9f11f034f8288cb50ba9ffc63bb48',
     'crates/pos-owner-bridge-windows/src/adapter/surface/controller_qualification.rs': 'fefd0b9c7ddb6f9eb0c8b67c74d4c4d8bf6090c7cb5c79484505e7af767806f8',
-    'crates/pos-owner-bridge-windows/src/ffi/process_fault.rs': '121dbe972e8c78f51c7363a5aad3b52e2b3c443eeaecf0b211ebd283dc8b30d3',
+    'crates/pos-owner-bridge-windows/src/ffi/process_fault.rs': '41e8380fe51b29ca678fb939913810d386a478dde50294cf09861f450320a637',
     'crates/pos-owner-bridge-windows/src/ffi/process_fault/candidate_tests.rs': '5dcee6448d4fc96c14d7cb97773a2a9e43c9d8a19aadd15d6faf8ed643cd7a72',
     'crates/pos-owner-bridge-windows/src/adapter/surface/mod.rs': 'e67443515d2c15e86aeaf7708d020264a0a23b3cc125fe2501575bcd7d529176',
     'crates/pos-owner-bridge-windows/src/ffi/events/controls.rs': '8c53ef70d3d845bebd2a1d84976765e4a37beafb44ba3a0eb5359b2725c91d29',

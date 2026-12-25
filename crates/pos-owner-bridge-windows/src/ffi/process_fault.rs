@@ -231,7 +231,7 @@ fn query_frame_hosts(
     result.take().ok_or(())?
 }
 
-/// Drop renderers that host no frame, such as a pre-started spare one.
+/// Drop renderers that host no frame; they are never the fixture page's renderer.
 fn without_frameless_renderers(
     mut entries: Vec<(u32, COREWEBVIEW2_PROCESS_KIND)>,
     hosts: &[u32],
