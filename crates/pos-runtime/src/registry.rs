@@ -1439,9 +1439,9 @@ impl DriverEventObservation {
         interventions
             .iter()
             .filter(|intervention| {
-                self.intervention_targets
-                    .iter()
-                    .any(|target| target.matches(intervention))
+                self.intervention_targets.iter().any(|target| {
+                    target.matches(intervention.target_schema_id(), intervention.target_field())
+                })
             })
             .cloned()
             .collect()

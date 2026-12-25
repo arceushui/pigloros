@@ -1,11 +1,11 @@
 use pos_core::{
     clock::Seq,
-    crypto::Hash,
     event::{Event, Kind},
     ids::{EntityId, PluginId, TimelineId},
     plugin::{Capability, Plugin},
 };
 use pos_runtime::{
+    counterfactual::request_plan::intervention_value_micro_from_cbor_v1,
     driver::{InterventionInputV1, InterventionTargetV1},
     DeclaredOutputV1, DirectInputRefV1, Driver, ObservationView, RuntimeError, StepOutput,
 };
@@ -27,44 +27,11 @@ pub const AREA_A_INTERVENTION_SCHEMA_ID: u32 = 7001;
 /// Field of the Intervention target that area A declares.
 pub const AREA_A_INTERVENTION_FIELD: &str = "signal";
 
-/// Value digest of the moderate Intervention that area A recognises.
-///
-/// The scenario builder must use exactly this digest.
-pub const AREA_A_MODERATE_INTERVENTION_DIGEST: Hash = Hash::from_bytes([0xA1; 32]);
-
-/// Value digest of the adversarial Intervention that area A recognises.
-///
-/// The scenario builder must use exactly this digest.
-pub const AREA_A_ADVERSARIAL_INTERVENTION_DIGEST: Hash = Hash::from_bytes([0xA2; 32]);
-
-/// Signal value area A emits for the moderate Intervention.
-pub const AREA_A_MODERATE_VALUE: f64 = 0.25;
-
-/// Signal value area A emits for the adversarial Intervention.
-pub const AREA_A_ADVERSARIAL_VALUE: f64 = 0.75;
-
 /// Factor area B applies to the value of the last area A Event it observes.
 pub const AREA_B_REACTION_VALUE: f64 = 0.5;
 
 /// Factor area C applies to the value of the last area B Event it observes.
 pub const AREA_C_REACTION_VALUE: f64 = 0.75;
-
-const AREA_A_TABLE: [(Hash, f64); 2] = [
-    (AREA_A_MODERATE_INTERVENTION_DIGEST, AREA_A_MODERATE_VALUE),
-    (
-        AREA_A_ADVERSARIAL_INTERVENTION_DIGEST,
-        AREA_A_ADVERSARIAL_VALUE,
-    ),
-];
-
-/// Signal value area A emits for a known Intervention value digest.
-#[must_use]
-pub fn area_a_signal_value(digest: Hash) -> Option<f64> {
-    AREA_A_TABLE
-        .iter()
-        .find(|(known, _)| *known == digest)
-        .map(|(_, value)| *value)
-}
 
 /// One of the three areas of the society scenario.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,17 +202,40 @@ fn event_reaction(
     (value, inputs)
 }
 
-fn intervention_reaction(interventions: &[InterventionInputV1]) -> (f64, Vec<DirectInputRefV1>) {
-    let known: Vec<(f64, Hash)> = interventions
+/// The signal of a value in micro-units: the nearest `f64`, divided by one
+/// million.
+fn micro_signal(value_micro: i64) -> f64 {
+    let [hi0, hi1, hi2, hi3, lo0, lo1, lo2, lo3] = value_micro.to_be_bytes();
+    let upper = f64::from(i32::from_be_bytes([hi0, hi1, hi2, hi3]));
+    let lower = f64::from(u32::from_be_bytes([lo0, lo1, lo2, lo3]));
+    upper.mul_add(4_294_967_296.0, lower) / 1_000_000.0
+}
+
+/// The signal of the last assigned value, naming every Intervention read.
+fn intervention_reaction(
+    interventions: &[InterventionInputV1],
+) -> Result<(f64, Vec<DirectInputRefV1>), RuntimeError> {
+    interventions
         .iter()
-        .filter_map(|input| area_a_signal_value(input.value_digest()).map(|v| (v, input.root())))
-        .collect();
-    let value = known.last().map_or(0.0, |(value, _)| *value);
-    let inputs = known
-        .into_iter()
-        .map(|(_, digest)| DirectInputRefV1::NodeDigest { digest })
-        .collect();
-    (value, inputs)
+        .map(|input| {
+            intervention_value_micro_from_cbor_v1(input.value())
+                .map(|value_micro| (value_micro, input.root()))
+                .ok_or_else(|| RuntimeError::InvalidPayload {
+                    event_type: EVENT_TYPE_SIGNAL_AREA_A.to_owned(),
+                    reason: "an Intervention value is not a canonical integer".to_owned(),
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(|values| {
+            let value = values
+                .last()
+                .map_or(0.0, |(value_micro, _)| micro_signal(*value_micro));
+            let inputs = values
+                .into_iter()
+                .map(|(_, digest)| DirectInputRefV1::NodeDigest { digest })
+                .collect();
+            (value, inputs)
+        })
 }
 
 impl Driver for SocietyAreaDriver {
@@ -258,24 +248,26 @@ impl Driver for SocietyAreaDriver {
         _timeline: TimelineId,
         observations: ObservationView<'_>,
     ) -> Result<StepOutput, RuntimeError> {
-        let (value, direct_inputs) = match self.area.reaction() {
-            Some((trigger, factor)) => event_reaction(trigger, factor, observations.events()),
+        let reaction = match self.area.reaction() {
+            Some((trigger, factor)) => Ok(event_reaction(trigger, factor, observations.events())),
             None => intervention_reaction(observations.interventions()),
         };
-        let signal = SocietySignal {
-            dimension: self.area.dimension(),
-            value,
-            subject: None,
-            object: None,
-        };
-        let draft = draft_signal_of_type(self.entity, self.area.event_type(), &signal);
-        Ok(StepOutput::declared(
-            Vec::new(),
-            vec![DeclaredOutputV1 {
-                draft,
-                direct_inputs,
-            }],
-        ))
+        reaction.map(|(value, direct_inputs)| {
+            let signal = SocietySignal {
+                dimension: self.area.dimension(),
+                value,
+                subject: None,
+                object: None,
+            };
+            let draft = draft_signal_of_type(self.entity, self.area.event_type(), &signal);
+            StepOutput::declared(
+                Vec::new(),
+                vec![DeclaredOutputV1 {
+                    draft,
+                    direct_inputs,
+                }],
+            )
+        })
     }
 
     fn event_subscriptions(&self) -> &[Kind] {

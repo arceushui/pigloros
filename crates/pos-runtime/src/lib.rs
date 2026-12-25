@@ -70,7 +70,7 @@ pub use composition_fallback::{
 };
 pub use counterfactual::host_ports::{
     CounterfactualEventReadPortV1, CounterfactualHostPortsV1,
-    CounterfactualInterventionValueReadPortV1,
+    CounterfactualInterventionValueReadPortV1, NoInterventionValuesV1,
 };
 pub use decision_preview::{
     match_score_v1, ComputedRecommendationV1, MatchScoreErrorV1, OptionScoreV1, PreferenceWeightV1,

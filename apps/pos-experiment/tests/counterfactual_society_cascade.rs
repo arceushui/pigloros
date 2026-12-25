@@ -4,7 +4,9 @@
 //! The factual history runs the area Drivers with no Intervention. A Fork cut
 //! from it is recomputed with an Intervention on area A: area B reacts to
 //! area A one Tick later, and area C to area B one Tick after that, each from
-//! the provisional Events of the earlier Ticks of the same generation.
+//! the provisional Events of the earlier Ticks of the same generation. Area A
+//! emits the assigned value, whose bytes the host's value port resolves by the
+//! digest the plan binds.
 //!
 //! The same sealed plans also run in the Air-Gapped test shape of
 //! `scripts/air-gapped-namespace.sh`: the test binary re-executes itself in a
@@ -33,7 +35,7 @@ use pos_conformance::{
 use pos_core::{
     factual_classification_bundle_digest, fork_ancestry, AppendDedupKey, AppendDedupScope,
     AppendIdentity, ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1,
-    ArtifactStateV1, ArtifactTransitionRuleV1, AuthorityTrustRootSealV1, CanonicalBytes,
+    ArtifactStateV1, ArtifactTransitionRuleV1, AuthorityTrustRootSealV1, CanonicalBytes, CoreError,
     CounterfactualDependencyReadPortV1, CounterfactualDependencyRecordingPortV1,
     CounterfactualFactsV1, CounterfactualStoreErrorV1, CounterfactualStorePortV1,
     DependencyEdgeRecordV1, DependencyNodeRecordV1, DependencyPageRequestV1, DependencyPageV1,
@@ -44,10 +46,8 @@ use pos_core::{
     ReplayClaimEvaluatorV1, Seq, SeqRange, TimelineId, TimelineMeta,
 };
 use pos_plugin_society::{
-    decode_signal, SocietyArea, SocietyAreaDriver, SocietyAreaPlugin,
-    AREA_A_ADVERSARIAL_INTERVENTION_DIGEST, AREA_A_ADVERSARIAL_VALUE, AREA_A_INTERVENTION_FIELD,
-    AREA_A_INTERVENTION_SCHEMA_ID, AREA_A_MODERATE_INTERVENTION_DIGEST, AREA_A_MODERATE_VALUE,
-    AREA_B_REACTION_VALUE, AREA_C_REACTION_VALUE,
+    decode_signal, SocietyArea, SocietyAreaDriver, SocietyAreaPlugin, AREA_A_INTERVENTION_FIELD,
+    AREA_A_INTERVENTION_SCHEMA_ID, AREA_B_REACTION_VALUE, AREA_C_REACTION_VALUE,
 };
 use pos_runtime::counterfactual::coordinator::{
     CounterfactualAdmissionErrorV1, CounterfactualAdmissionRequestV1, CounterfactualCoordinatorV1,
@@ -58,12 +58,15 @@ use pos_runtime::counterfactual::coordinator::{
 };
 use pos_runtime::counterfactual::declared_generation::declare_generation;
 use pos_runtime::counterfactual::registry_stager::RegistryBackedStagerV1;
+use pos_runtime::counterfactual::request_plan::{
+    intervention_value_cbor_v1, intervention_value_digest_of_bytes_v1, intervention_value_digest_v1,
+};
 use pos_runtime::counterfactual::suffix::{
     CounterfactualSuffixRequestV1, CounterfactualSuffixRunV1,
 };
 use pos_runtime::{
-    LocalScheduledAdmissionHostV1, PluginRegistry, ScheduledAdmissionStoreV1,
-    ScheduledPassAdmissionV1, TimelineHistorySegment,
+    CounterfactualInterventionValueReadPortV1, LocalScheduledAdmissionHostV1, PluginRegistry,
+    ScheduledAdmissionStoreV1, ScheduledPassAdmissionV1, TimelineHistorySegment,
 };
 use pos_store::memory::MemoryStore;
 use pos_store::sqlite::SqliteStore;
@@ -96,6 +99,11 @@ const EVALUATOR: [u8; 32] = [0xa2; 32];
 const CUT_PASSES: usize = 2;
 /// Recomputation Ticks, and factual Ticks after the cut.
 const TICKS: usize = 4;
+
+/// The assigned value of the ordinary Fork, in micro-units.
+const ORDINARY_MICRO: i64 = 250_000;
+/// The assigned value of the adversarial Fork, in micro-units.
+const ADVERSARIAL_MICRO: i64 = 750_000;
 
 /// The signal values of areas A, B and C in one Tick.
 type TickValues = [f64; 3];
@@ -339,29 +347,51 @@ enum Variant {
 }
 
 impl Variant {
-    const fn value_digest(self) -> Hash {
+    const fn value_micro(self) -> i64 {
         match self {
-            Self::Ordinary => AREA_A_MODERATE_INTERVENTION_DIGEST,
-            Self::Adversarial => AREA_A_ADVERSARIAL_INTERVENTION_DIGEST,
+            Self::Ordinary => ORDINARY_MICRO,
+            Self::Adversarial => ADVERSARIAL_MICRO,
         }
     }
 
     const fn area_a_value(self) -> f64 {
         match self {
-            Self::Ordinary => AREA_A_MODERATE_VALUE,
-            Self::Adversarial => AREA_A_ADVERSARIAL_VALUE,
+            Self::Ordinary => 0.25,
+            Self::Adversarial => 0.75,
         }
     }
 }
 
-fn intervention(effective_tick: u64, variant: Variant) -> InterventionV1 {
+/// The value bytes the host holds, resolved by their digest.
+struct Values(Vec<Vec<u8>>);
+
+impl CounterfactualInterventionValueReadPortV1 for Values {
+    fn value_bytes(&self, value_digest: &[u8; 32]) -> Result<Option<Vec<u8>>, CoreError> {
+        Ok(self
+            .0
+            .iter()
+            .find(|value| intervention_value_digest_of_bytes_v1(value) == *value_digest)
+            .cloned())
+    }
+}
+
+/// The values of both variants.
+fn scenario_values() -> Values {
+    Values(
+        [ORDINARY_MICRO, ADVERSARIAL_MICRO]
+            .map(intervention_value_cbor_v1)
+            .into(),
+    )
+}
+
+fn intervention(id: u8, effective_tick: u64, value_digest: [u8; 32]) -> InterventionV1 {
     InterventionV1 {
-        intervention_id: [1; 16],
+        intervention_id: [id; 16],
         target_schema_id: AREA_A_INTERVENTION_SCHEMA_ID,
         target_entity_id: "body".to_owned(),
         target_field: AREA_A_INTERVENTION_FIELD.to_owned(),
         operation: InterventionOperationV1::AssignValue,
-        value_digest: *variant.value_digest().as_bytes(),
+        value_digest,
         effective_tick,
         ordinal: 0,
         principal_id: "principal:operator".to_owned(),
@@ -414,6 +444,17 @@ fn sealed_plan(
     profile: &ExecutionProfileV1,
     snapshot: &TrustPolicySnapshotV1,
 ) -> TestResult<CounterfactualPlanV1> {
+    let digest = intervention_value_digest_v1(variant.value_micro());
+    let interventions = vec![intervention(1, cut.tick + 1, digest)];
+    plan_with(cut, interventions, profile, snapshot)
+}
+
+fn plan_with(
+    cut: FactualHeadV1,
+    interventions: Vec<InterventionV1>,
+    profile: &ExecutionProfileV1,
+    snapshot: &TrustPolicySnapshotV1,
+) -> TestResult<CounterfactualPlanV1> {
     let first_tick = cut.tick + 1;
     let mut plan = CounterfactualPlanV1 {
         plan_id: [1; 16],
@@ -425,7 +466,7 @@ fn sealed_plan(
         parent_cut_digest: [4; 32],
         first_tick,
         horizon_tick: first_tick + u64::try_from(TICKS - 1)?,
-        interventions: vec![intervention(first_tick, variant)],
+        interventions,
         exogenous_descriptors: Vec::new(),
         fixed_policy_descriptors: Vec::new(),
         classification_bundle_digest: *factual_classification_bundle_digest().as_bytes(),
@@ -512,8 +553,9 @@ fn recompute<B: Backend>(
         cut.last_seq,
         fork.prefix.clone(),
     );
-    let derivation = published(&mut stager, store, &host.plan)?;
-    let admitted = admit_and_recompute(store, host, &mut stager, derivation)?;
+    let values = scenario_values();
+    let derivation = published(&mut stager, &values, store, &host.plan)?;
+    let admitted = admit_and_recompute(store, host, (&mut stager, &values), derivation)?;
     read_back(&*store, &host.plan, cut.last_seq, admitted)
 }
 
@@ -527,7 +569,7 @@ struct Admitted {
 fn admit_and_recompute<B: Backend>(
     store: &mut B,
     host: &Host,
-    stager: &mut RegistryBackedStagerV1<'_>,
+    (stager, values): (&mut RegistryBackedStagerV1<'_>, &Values),
     derivation: CounterfactualFrontierDerivationV1,
 ) -> TestResult<Admitted> {
     let published_graph = derivation.frontier.dependency_graph_digest;
@@ -537,6 +579,7 @@ fn admit_and_recompute<B: Backend>(
         &Authority,
         &mut Precomputed(derivation),
         stager,
+        values,
         &mut GenericForksOnlyV1,
     )?;
     let request = CounterfactualSuffixRequestV1 {
@@ -547,7 +590,7 @@ fn admit_and_recompute<B: Backend>(
         evaluator_identity_digest: EVALUATOR,
     };
     Ok(Admitted {
-        run: coordinator.recompute_suffix(&request, stager, &mut GenericForksOnlyV1)?,
+        run: coordinator.recompute_suffix(&request, stager, values, &mut GenericForksOnlyV1)?,
         published_graph,
         observation: receipt.declared_observation_digest(),
     })
@@ -573,21 +616,24 @@ fn read_back<B: Backend>(
 /// The frontier the dry run derives, with its facts published on the Fork.
 fn published<B: Backend>(
     stager: &mut RegistryBackedStagerV1<'_>,
+    values: &Values,
     store: &mut B,
     plan: &CounterfactualPlanV1,
 ) -> TestResult<CounterfactualFrontierDerivationV1> {
-    let derivation = dry_run(stager, &*store, plan)?;
+    let derivation = dry_run(stager, values, &*store, plan)?;
     publish(store, plan, &derivation)?;
     Ok(derivation)
 }
 
 fn dry_run<B: Backend>(
     stager: &mut RegistryBackedStagerV1<'_>,
+    values: &Values,
     store: &B,
     plan: &CounterfactualPlanV1,
 ) -> TestResult<CounterfactualFrontierDerivationV1> {
     let declared = declare_generation(
         stager,
+        values,
         store,
         plan,
         generation(),
@@ -757,6 +803,87 @@ fn the_variants_plans_differ_only_in_the_intervention_value() -> TestResult {
     adversarial.plan_digest = ordinary.plan_digest;
     assert_eq!(adversarial, ordinary);
     Ok(())
+}
+
+/// 250,000 micro-units from the first Tick, then 750,000 from the second:
+/// area A follows the later value and names both Interventions.
+fn a_later_intervention_replaces_the_value<B: Backend>() -> TestResult {
+    let plugins = area_plugins();
+    let mut fork = fork::<B>(&plugins)?;
+    let cut = fork.history.cut;
+    let first = intervention(1, cut.tick + 1, intervention_value_digest_v1(250_000));
+    let second = intervention(2, cut.tick + 2, intervention_value_digest_v1(750_000));
+    let roots = [first.digest()?, second.digest()?];
+    let interventions = vec![first, second];
+    let profile = execution_profile()?;
+    let plan = plan_with(cut, interventions, &profile, &trust_snapshot()?)?;
+    let host = host_for(plan)?;
+    let (recomputed, graph) = recompute(&mut fork, &host)?;
+    assert_eq!(recomputed.run.failure, None);
+    assert_eq!(
+        recomputed.values,
+        vec![
+            [0.25, 0.0, 0.0],
+            [0.75, 0.125, 0.0],
+            [0.75, 0.375, 0.09375],
+            [0.75, 0.375, 0.28125],
+        ]
+    );
+    let a = output_node(&graph, &fork.registry, (host.plan.first_tick + 1, 0))?;
+    for root in roots {
+        assert!(a.input_digests.contains(&root));
+    }
+    Ok(())
+}
+
+#[test]
+fn memory_a_later_intervention_replaces_the_value() -> TestResult {
+    a_later_intervention_replaces_the_value::<MemoryStore>()
+}
+
+#[test]
+fn sqlite_a_later_intervention_replaces_the_value() -> TestResult {
+    a_later_intervention_replaces_the_value::<SqliteStore>()
+}
+
+/// Area A cannot decode a byte string, so the Tick is a `PluginFailure`.
+fn a_value_that_is_not_an_integer_fails_the_tick<B: Backend>() -> TestResult {
+    let plugins = area_plugins();
+    let mut fork = fork::<B>(&plugins)?;
+    let cut = fork.history.cut;
+    let bytes = vec![0x40];
+    let digest = intervention_value_digest_of_bytes_v1(&bytes);
+    let interventions = vec![intervention(1, cut.tick + 1, digest)];
+    let profile = execution_profile()?;
+    let plan = plan_with(cut, interventions, &profile, &trust_snapshot()?)?;
+    let History { store, .. } = &fork.history;
+    let mut stager = RegistryBackedStagerV1::new(
+        &mut fork.registry,
+        fork_id(),
+        fork_ancestry(store, fork_id())?,
+        cut.last_seq,
+        fork.prefix.clone(),
+    );
+    let declared = declare_generation(
+        &mut stager,
+        &Values(vec![bytes]),
+        store,
+        &plan,
+        generation(),
+        (plan.first_tick, plan.parent_cut_seq),
+    );
+    assert_eq!(declared, Err(CounterfactualAdmissionErrorV1::PluginFailure));
+    Ok(())
+}
+
+#[test]
+fn memory_a_value_that_is_not_an_integer_fails_the_tick() -> TestResult {
+    a_value_that_is_not_an_integer_fails_the_tick::<MemoryStore>()
+}
+
+#[test]
+fn sqlite_a_value_that_is_not_an_integer_fails_the_tick() -> TestResult {
+    a_value_that_is_not_an_integer_fails_the_tick::<SqliteStore>()
 }
 
 /// Two independent hosts, with their own stores, Event IDs and wall times,

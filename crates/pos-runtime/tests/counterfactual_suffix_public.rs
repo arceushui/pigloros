@@ -9,7 +9,7 @@
 #[path = "../../pos-store/tests/support/classified_fork_fixture.rs"]
 pub mod classified;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::error::Error as _;
 use std::num::NonZeroU64;
@@ -73,13 +73,16 @@ use pos_runtime::counterfactual::coordinator::{
     CounterfactualInterventionAuthorityV1, CounterfactualProvisionalOutputV1,
     CounterfactualStagedTickV1, CounterfactualTickFailureV1, CounterfactualTickInputsV1,
     FrozenArtifactAvailabilityV1, GenericForksOnlyV1, InterventionDecisionV1,
-    COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1,
+    InterventionValueRejectionV1, COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1,
+    MAX_INTERVENTION_VALUE_BYTES_V1,
 };
+use pos_runtime::counterfactual::declared_generation::declare_generation;
 use pos_runtime::counterfactual::declared_observation::{
     declared_observation_digest_v1, DeclaredDriverObservationV1, DeclaredObservationV1,
 };
 use pos_runtime::counterfactual::host_ports::CounterfactualHostPortsV1;
 use pos_runtime::counterfactual::registry_stager::RegistryBackedStagerV1;
+use pos_runtime::counterfactual::request_plan::intervention_value_digest_of_bytes_v1;
 use pos_runtime::counterfactual::suffix::{
     CounterfactualSuffixErrorV1 as SuffixError, CounterfactualSuffixFailureV1 as Failure,
     CounterfactualSuffixRequestV1, CounterfactualSuffixResumeV1, CounterfactualSuffixRunV1,
@@ -87,8 +90,9 @@ use pos_runtime::counterfactual::suffix::{
 };
 use pos_runtime::driver::{DeclaredOutputV1, DirectInputRefV1, InterventionTargetV1, StepOutput};
 use pos_runtime::{
-    Driver, ErasureCoordinatorCompositionV1, ErasureExecutionHostV1, ObservationView,
-    PluginRegistry, RuntimeError, TimelineHistorySegment,
+    CounterfactualInterventionValueReadPortV1, Driver, ErasureCoordinatorCompositionV1,
+    ErasureExecutionHostV1, NoInterventionValuesV1, ObservationView, PluginRegistry, RuntimeError,
+    TimelineHistorySegment,
 };
 use pos_store::memory::MemoryStore;
 use pos_store::sqlite::SqliteStore;
@@ -177,6 +181,8 @@ const INTERVENTION_A_ID: [u8; 16] = [1; 16];
 const INTERVENTION_B_ID: [u8; 16] = [2; 16];
 const RESULT_ID: [u8; 16] = [0xa1; 16];
 const EVALUATOR: [u8; 32] = [0xa2; 32];
+/// The value bytes every fixture Intervention assigns: the integer zero.
+const VALUE: [u8; 1] = [0x00];
 /// The largest suffix Tick span one result can checkpoint.
 const MAX_SPAN: u64 = 65_535;
 const STATE_DOMAIN: &[u8] = b"PiglorOS.CounterfactualSuffixState.v1\0";
@@ -855,7 +861,7 @@ fn intervention(effective_tick: u64, intervention_id: [u8; 16]) -> InterventionV
         target_entity_id: "body".to_owned(),
         target_field: "velocity".to_owned(),
         operation: InterventionOperationV1::AssignValue,
-        value_digest: [2; 32],
+        value_digest: intervention_value_digest_of_bytes_v1(&VALUE),
         effective_tick,
         ordinal: 0,
         principal_id: "principal:operator".to_owned(),
@@ -1105,6 +1111,18 @@ enum Fault {
     LongType,
 }
 
+/// The value port of a host that holds [`VALUE`].
+struct FixtureValues;
+
+impl CounterfactualInterventionValueReadPortV1 for FixtureValues {
+    fn value_bytes(&self, _: &[u8; 32]) -> Result<Option<Vec<u8>>, CoreError> {
+        Ok(Some(VALUE.to_vec()))
+    }
+}
+
+/// One delivered Intervention: its ID and its value bytes.
+type Delivery = ([u8; 16], Vec<u8>);
+
 /// What the stager saw: only its staged inputs.
 #[derive(Debug, Eq, PartialEq)]
 struct Seen {
@@ -1122,6 +1140,8 @@ struct Stager {
     fault: Option<(u64, Fault)>,
     seen: Vec<Seen>,
     observed: Observed,
+    /// What each staged Tick delivered.
+    delivered: Vec<Vec<Delivery>>,
 }
 
 /// The Intervention targets and Driver observations a test stager declares.
@@ -1133,6 +1153,7 @@ impl Stager {
             fault: Some((tick, fault)),
             seen: Vec::new(),
             observed: (Vec::new(), Vec::new()),
+            delivered: Vec::new(),
         }
     }
 
@@ -1146,6 +1167,12 @@ impl Stager {
         inputs: &CounterfactualTickInputsV1<'_>,
     ) -> Result<Vec<EventDraft>, CounterfactualTickFailureV1> {
         let tick = inputs.tick();
+        let delivered = inputs
+            .delivered_interventions()
+            .iter()
+            .map(|one| (one.intervention().intervention_id, one.value().to_vec()))
+            .collect();
+        self.delivered.push(delivered);
         self.seen.push(Seen {
             generation: inputs.generation(),
             tick,
@@ -1649,6 +1676,7 @@ fn setup_admitting<B: RecordingBackend>(
         &Authority,
         &mut source,
         &mut stager,
+        &FixtureValues,
         &mut GenericForksOnlyV1,
     )?;
     Ok(Setup {
@@ -1733,6 +1761,7 @@ fn run_recording<B: RecordingBackend>(
     CounterfactualCoordinatorV1::new(&mut setup.store).recompute_suffix(
         &suffix_request(&setup.fixture),
         stager,
+        &FixtureValues,
         &mut GenericForksOnlyV1,
     )
 }
@@ -1760,6 +1789,7 @@ fn step<B: RecordingBackend>(
         &suffix_request(&setup.fixture),
         budget,
         &mut declaring,
+        &FixtureValues,
         &mut GenericForksOnlyV1,
     );
     *stager = declaring.inner;
@@ -2520,6 +2550,7 @@ fn stale_generation_and_foreign_plans_are_rejected<B: RecordingBackend>() -> Tes
         &Authority,
         source,
         &mut stager,
+        &FixtureValues,
         &mut GenericForksOnlyV1,
     )?;
     assert_rejected(
@@ -2549,6 +2580,7 @@ fn stale_generation_and_foreign_plans_are_rejected<B: RecordingBackend>() -> Tes
         let result = CounterfactualCoordinatorV1::new(&mut setup.store).recompute_suffix(
             &request,
             &mut stager,
+            &FixtureValues,
             &mut GenericForksOnlyV1,
         );
         assert_eq!(result, Err(expected));
@@ -2581,6 +2613,7 @@ fn another_generations_invalidation_is_rejected() -> TestResult {
         &Authority,
         source,
         &mut stager,
+        &FixtureValues,
         &mut GenericForksOnlyV1,
     )?;
     // The store serves generation 1's retained `SIV1` for generation 2's.
@@ -2886,6 +2919,7 @@ fn zero_result_identities_are_rejected_before_staging() -> TestResult {
             CounterfactualCoordinatorV1::new(&mut setup.store).recompute_suffix(
                 &request,
                 &mut stager,
+                &FixtureValues,
                 &mut GenericForksOnlyV1
             ),
             Err(SuffixError::InvalidResultIdentity)
@@ -3507,6 +3541,7 @@ where
             &Authority,
             &mut source,
             &mut stager,
+            &FixtureValues,
             &mut lender,
         )?;
         let lends = usize::from(!generic_fork);
@@ -3555,6 +3590,7 @@ fn run_classified<B: RecordingBackend>(
     let result = CounterfactualCoordinatorV1::new(&mut setup.store).recompute_suffix(
         &request,
         &mut declaring,
+        &FixtureValues,
         resolver,
     );
     *stager = declaring.inner;
@@ -3740,6 +3776,7 @@ fn a_non_internal_permit_is_an_invalid_request<B: ClassifiedBackend>() -> TestRe
         &Authority,
         source,
         &mut stager,
+        &FixtureValues,
         &mut external,
     );
     assert_eq!(
@@ -3801,10 +3838,11 @@ fn generic_forks_never_ask_the_resolver<B: RecordingBackend>() -> TestResult {
         &Authority,
         source,
         &mut stager,
+        &FixtureValues,
         &mut resolver,
     )?;
     let request = suffix_request(fixture);
-    let run = coordinator.recompute_suffix(&request, &mut stager, &mut resolver)?;
+    let run = coordinator.recompute_suffix(&request, &mut stager, &FixtureValues, &mut resolver)?;
     assert_eq!(run.failure, None);
     assert_eq!(fixture.receipt.generation().generation, 2);
     assert_eq!(resolver.calls, 0, "a Generic Fork never asks the resolver");
@@ -4216,6 +4254,7 @@ fn an_invalid_result_identity_is_reported_before_the_observation() -> TestResult
         CounterfactualCoordinatorV1::new(&mut setup.store).recompute_suffix(
             &request,
             &mut stager,
+            &FixtureValues,
             &mut GenericForksOnlyV1
         ),
         Err(SuffixError::InvalidResultIdentity)
@@ -4238,6 +4277,7 @@ fn admit_again<B: RecordingBackend>(setup: &mut Setup<B>) -> TestResult {
         &Authority,
         &mut setup.source,
         &mut stager,
+        &FixtureValues,
         &mut GenericForksOnlyV1,
     )?;
     Ok(())
@@ -4368,6 +4408,7 @@ fn admit_registry_backed(
         &Authority,
         &mut seeded.source,
         &mut stager,
+        &FixtureValues,
         &mut GenericForksOnlyV1,
     )?)
 }
@@ -4418,6 +4459,7 @@ fn reordering_the_registration_of_two_drivers_is_refused() -> TestResult {
             &suffix_request(&setup.fixture),
             budget_of(0),
             &mut stager,
+            &FixtureValues,
             &mut GenericForksOnlyV1,
         ),
         Err(SuffixError::DeclaredObservationMismatch)
@@ -4533,6 +4575,7 @@ fn prepare_steps<B: RecordingBackend>(shape: Shape) -> TestResult<Setup<B>> {
         &Authority,
         &mut source,
         &mut stager,
+        &FixtureValues,
         &mut GenericForksOnlyV1,
     )?;
     Ok(Setup {
@@ -4559,6 +4602,7 @@ fn run_steps_with<B: RecordingBackend>(
     CounterfactualCoordinatorV1::new(&mut setup.store).recompute_suffix(
         &suffix_request(&setup.fixture),
         &mut stager,
+        &FixtureValues,
         &mut GenericForksOnlyV1,
     )
 }
@@ -5038,6 +5082,7 @@ fn declared_steps_recompute_a_classified_suffix<B: ClassifiedBackend>() -> TestR
     let run = CounterfactualCoordinatorV1::new(&mut world.setup.store).recompute_suffix(
         &request,
         &mut stager,
+        &FixtureValues,
         &mut lender,
     )?;
     assert_eq!(run.failure, None);
@@ -5121,6 +5166,7 @@ fn run_steps_in<B: ClassifiedBackend>(
     CounterfactualCoordinatorV1::new(&mut world.setup.store).recompute_suffix(
         &request,
         &mut stager,
+        &FixtureValues,
         &mut lender,
     )
 }
@@ -5622,6 +5668,7 @@ fn lend(ports: &mut dyn CounterfactualHostPortsV1, seeded: Seeded) -> TestResult
         &Authority,
         &mut source,
         &mut stager,
+        &FixtureValues,
         &mut GenericForksOnlyV1,
     )?;
     let fixture = Fixture {
@@ -5647,6 +5694,7 @@ fn lend_suffix(
     let run = CounterfactualCoordinatorV1::new(&mut *ports).recompute_suffix(
         &suffix_request(fixture),
         &mut stager,
+        &FixtureValues,
         &mut GenericForksOnlyV1,
     )?;
     Ok((run, lent_events(ports)?))
@@ -5758,6 +5806,7 @@ struct EchoSeen {
     observed_through: Option<Seq>,
     events: Vec<Event>,
     verified: Option<Vec<Event>>,
+    values: Vec<Vec<u8>>,
 }
 
 type EchoLog = Arc<Mutex<Vec<EchoSeen>>>;
@@ -5843,6 +5892,11 @@ fn echo_seen(view: &ObservationView<'_>) -> EchoSeen {
             .map(pos_runtime::SnapshotAnchor::observed_through),
         events: view.events().to_vec(),
         verified: view.verified_prefix_events().map(<[Event]>::to_vec),
+        values: view
+            .interventions()
+            .iter()
+            .map(|input| input.value().to_vec())
+            .collect(),
     }
 }
 
@@ -5902,6 +5956,7 @@ fn admit_echo<B: RecordingBackend>(
         &Authority,
         &mut seeded.source,
         &mut stager,
+        &FixtureValues,
         &mut GenericForksOnlyV1,
     )?;
     Ok(Setup {
@@ -5931,6 +5986,7 @@ fn echo_step<B: RecordingBackend>(
             &suffix_request(&setup.fixture),
             budget,
             &mut stager,
+            &FixtureValues,
             &mut GenericForksOnlyV1,
         )?,
     )
@@ -6108,6 +6164,7 @@ fn run_causing<B: RecordingBackend>(
         CounterfactualCoordinatorV1::new(&mut setup.store).recompute_suffix(
             &suffix_request(&setup.fixture),
             &mut stager,
+            &FixtureValues,
             &mut GenericForksOnlyV1,
         ),
     )
@@ -6212,6 +6269,7 @@ fn run_wide(
     let run = CounterfactualCoordinatorV1::new(&mut setup.store).recompute_suffix(
         &suffix_request(&setup.fixture),
         &mut stager,
+        &FixtureValues,
         &mut GenericForksOnlyV1,
     )?;
     Ok((run, stager.windows))
@@ -6308,6 +6366,7 @@ fn classified_echo_step<B: ClassifiedBackend>(
             &request,
             budget,
             &mut stager,
+            &FixtureValues,
             &mut lender,
         )?,
     )
@@ -6379,6 +6438,7 @@ fn admit_echo_again<B: RecordingBackend>(
         &Authority,
         &mut setup.source,
         &mut stager,
+        &FixtureValues,
         &mut GenericForksOnlyV1,
     )?;
     Ok(())
@@ -6427,6 +6487,7 @@ fn run_with_a_short_prefix<B: RecordingBackend>(
         CounterfactualCoordinatorV1::new(&mut setup.store).recompute_suffix(
             &suffix_request(&setup.fixture),
             &mut stager,
+            &FixtureValues,
             &mut GenericForksOnlyV1,
         )?,
     )
@@ -6441,3 +6502,488 @@ fn a_prefix_short_of_the_cut_fails_a_verified_prefix_driver<B: RecordingBackend>
     Ok(())
 }
 both_backends!(a_prefix_short_of_the_cut_fails_a_verified_prefix_driver);
+
+/// What a value port answers for every digest.
+#[derive(Clone, Copy)]
+enum Answer {
+    /// The bytes of [`VALUE`].
+    Held,
+    Nothing,
+    /// The canonical bytes of the integer -1, which the fixture digest does
+    /// not bind.
+    Other,
+    /// Exactly the largest accepted value.
+    Largest,
+    /// One byte more than the largest accepted value.
+    Oversize,
+    StorageDown,
+    StaleBinding,
+    UnknownOutcome,
+}
+
+fn largest_bytes() -> Vec<u8> {
+    vec![0x5a; MAX_INTERVENTION_VALUE_BYTES_V1]
+}
+
+fn oversize_bytes() -> Vec<u8> {
+    vec![0x5a; MAX_INTERVENTION_VALUE_BYTES_V1 + 1]
+}
+
+/// A value port that gives every digest the same answer and records the
+/// digests it is asked for.
+struct ScriptedValues {
+    answer: Answer,
+    calls: RefCell<Vec<[u8; 32]>>,
+}
+
+impl ScriptedValues {
+    const fn answering(answer: Answer) -> Self {
+        Self {
+            answer,
+            calls: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.borrow().len()
+    }
+}
+
+impl CounterfactualInterventionValueReadPortV1 for ScriptedValues {
+    fn value_bytes(&self, value_digest: &[u8; 32]) -> Result<Option<Vec<u8>>, CoreError> {
+        self.calls.borrow_mut().push(*value_digest);
+        match self.answer {
+            Answer::Held => Ok(Some(VALUE.to_vec())),
+            Answer::Nothing => Ok(None),
+            Answer::Other => Ok(Some(vec![0x20])),
+            Answer::Largest => Ok(Some(largest_bytes())),
+            Answer::Oversize => Ok(Some(oversize_bytes())),
+            Answer::StorageDown => Err(CoreError::Storage("down".to_owned())),
+            Answer::StaleBinding => Err(CoreError::ModeBindingStale),
+            Answer::UnknownOutcome => Err(CoreError::StorageOutcomeUnknown("lost".to_owned())),
+        }
+    }
+}
+
+/// A stager observation whose one target matches the fixture Interventions.
+fn targeted() -> Observed {
+    (vec![target(7, "velocity")], Vec::new())
+}
+
+fn targeted_stager<B>(_: &B, _: TimelineId, source: &Source) -> TestResult<DeclaringStager> {
+    DeclaringStager::new(source, observing(&targeted()))
+}
+
+/// A world on either route whose first Tick delivered [`VALUE`], with what
+/// that Tick's stager saw.
+fn targeted_world<B: ClassifiedBackend>(
+    generic: bool,
+    edit: fn(&mut CounterfactualPlanV1),
+) -> TestResult<(ClassifiedSetup<B>, Stager)> {
+    let (mut world, stager) = setup_classified_with::<B, _, _>(generic, edit, targeted_stager)?;
+    world.setup.declared = stager.declarations;
+    Ok((world, stager.inner))
+}
+
+/// Recompute the world's suffix with a targeted stager reading `values`.
+fn run_targeted<B: ClassifiedBackend>(
+    world: &mut ClassifiedSetup<B>,
+    generic: bool,
+    values: &dyn CounterfactualInterventionValueReadPortV1,
+) -> (Suffix, Stager) {
+    let mut lender = Lender::new(&world.authority, &world.permit);
+    let request = CounterfactualSuffixRequestV1 {
+        fork_append_authority: append_authority(generic),
+        ..suffix_request(&world.setup.fixture)
+    };
+    let mut stager = DeclaringStager {
+        inner: observing(&targeted()),
+        declarations: world.setup.declared.clone(),
+        tamper: None,
+    };
+    let result = CounterfactualCoordinatorV1::new(&mut world.setup.store).recompute_suffix(
+        &request,
+        &mut stager,
+        values,
+        &mut lender,
+    );
+    (result, stager.inner)
+}
+
+/// Every Tick reads and checks its delivered values again, one read per
+/// delivered Intervention.
+fn every_tick_reads_and_delivers_the_value<B: ClassifiedBackend>(generic: bool) -> TestResult {
+    let (mut world, admitted) = targeted_world::<B>(generic, NO_EDIT)?;
+    let first = (INTERVENTION_A_ID, VALUE.to_vec());
+    let both = vec![first.clone(), (INTERVENTION_B_ID, VALUE.to_vec())];
+    assert_eq!(admitted.delivered, vec![vec![first.clone()]]);
+    let values = ScriptedValues::answering(Answer::Held);
+    let (result, stager) = run_targeted(&mut world, generic, &values);
+    assert_eq!(result?.failure, None);
+    let expected: Vec<Vec<Delivery>> = (FRONTIER_TICK + 1..=HORIZON_TICK)
+        .map(|tick| {
+            if tick >= 13 {
+                both.clone()
+            } else {
+                vec![first.clone()]
+            }
+        })
+        .collect();
+    assert_eq!(stager.delivered, expected);
+    assert_eq!(values.calls(), 1 + 2 * 8);
+    Ok(())
+}
+every_route!(every_tick_reads_and_delivers_the_value);
+
+/// A value that fails its check seals the suffix at the Tick it rides, which
+/// commits nothing.
+fn a_rejected_value_seals_the_suffix_at_its_tick<B: ClassifiedBackend>(
+    generic: bool,
+) -> TestResult {
+    let rows: [(
+        Answer,
+        InterventionValueRejectionV1,
+        CounterfactualTerminalErrorCodeV1,
+    ); 3] = [
+        (
+            Answer::Nothing,
+            InterventionValueRejectionV1::Missing,
+            CounterfactualTerminalErrorCodeV1::FrozenArtifactMissing,
+        ),
+        (
+            Answer::Other,
+            InterventionValueRejectionV1::DigestMismatch,
+            CounterfactualTerminalErrorCodeV1::FrozenArtifactDigestMismatch,
+        ),
+        (
+            Answer::Oversize,
+            InterventionValueRejectionV1::OutOfBounds,
+            CounterfactualTerminalErrorCodeV1::ResourceLimitExceeded,
+        ),
+    ];
+    for (answer, rejection, code) in rows {
+        let (mut world, _) = targeted_world::<B>(generic, NO_EDIT)?;
+        let (result, stager) =
+            run_targeted(&mut world, generic, &ScriptedValues::answering(answer));
+        assert!(stager.delivered.is_empty());
+        let failure = Failure::InterventionValueRejected(rejection);
+        assert_failed_at(&world.setup, &result?, failure, code, FRONTIER_TICK + 1)?;
+    }
+    Ok(())
+}
+every_route!(a_rejected_value_seals_the_suffix_at_its_tick);
+
+fn second_assigns_an_artifact(plan: &mut CounterfactualPlanV1) {
+    plan.interventions[1].operation = InterventionOperationV1::AssignArtifact;
+}
+
+fn an_artifact_assignment_fails_the_tick_it_first_rides<B: ClassifiedBackend>(
+    generic: bool,
+) -> TestResult {
+    let (mut world, _) = targeted_world::<B>(generic, second_assigns_an_artifact)?;
+    let (result, stager) = run_targeted(&mut world, generic, &FixtureValues);
+    assert_eq!(
+        stager.delivered,
+        vec![vec![(INTERVENTION_A_ID, VALUE.to_vec())]]
+    );
+    let failure =
+        Failure::InterventionValueRejected(InterventionValueRejectionV1::UnsupportedOperation);
+    assert_failed_at(
+        &world.setup,
+        &result?,
+        failure,
+        CounterfactualTerminalErrorCodeV1::SchemaUnsupported,
+        13,
+    )
+}
+every_route!(an_artifact_assignment_fails_the_tick_it_first_rides);
+
+/// A failed read is a call error that commits nothing, so the call is
+/// retried.
+fn a_failed_value_read_leaves_the_tick_to_be_retried<B: ClassifiedBackend>(
+    generic: bool,
+) -> TestResult {
+    let (mut world, _) = targeted_world::<B>(generic, NO_EDIT)?;
+    let values = ScriptedValues::answering(Answer::StorageDown);
+    let (result, stager) = run_targeted(&mut world, generic, &values);
+    assert_eq!(result, Err(STORAGE));
+    assert!(stager.delivered.is_empty());
+    assert_eq!(classified_head(&world)?, FIRST_TICK_HEAD);
+    let (retried, _) = run_targeted(&mut world, generic, &FixtureValues);
+    assert_eq!(retried?.failure, None);
+    Ok(())
+}
+every_route!(a_failed_value_read_leaves_the_tick_to_be_retried);
+
+fn a_value_missing_at_a_later_admission_writes_nothing<B: ClassifiedBackend>(
+    generic: bool,
+) -> TestResult {
+    let (mut world, _) = targeted_world::<B>(generic, NO_EDIT)?;
+    let mut lender = Lender::new(&world.authority, &world.permit);
+    let mut stager = DeclaringStager::new(&world.setup.source, observing(&targeted()))?;
+    let fixture = &world.setup.fixture;
+    let request = CounterfactualAdmissionRequestV1 {
+        fork: world.fork,
+        fork_append_authority: append_authority(generic),
+        ..admission_request(
+            &fixture.plan,
+            &fixture.profile,
+            &fixture.snapshot,
+            &fixture.claim,
+        )
+    };
+    let admitted = CounterfactualCoordinatorV1::new(&mut world.setup.store).admit(
+        &request,
+        &Authority,
+        &mut world.setup.source,
+        &mut stager,
+        &ScriptedValues::answering(Answer::Nothing),
+        &mut lender,
+    );
+    assert_eq!(
+        admitted,
+        Err(AdmissionError::InterventionValueRejected(
+            InterventionValueRejectionV1::Missing
+        ))
+    );
+    assert!(lender.calls.is_empty());
+    assert!(stager.inner.seen.is_empty());
+    assert_eq!(classified_head(&world)?, FIRST_TICK_HEAD);
+    Ok(())
+}
+every_route!(a_value_missing_at_a_later_admission_writes_nothing);
+
+/// A store after the first admission of the plan `edit` changes, with the
+/// stager that staged it and the admission's answer.
+type FirstAdmission<B> = (
+    B,
+    Stager,
+    Result<CounterfactualGenerationReceiptV1, AdmissionError>,
+);
+
+fn admit_reading<B: RecordingBackend>(
+    edit: fn(&mut CounterfactualPlanV1),
+    observed: &Observed,
+    values: &dyn CounterfactualInterventionValueReadPortV1,
+) -> TestResult<FirstAdmission<B>> {
+    let mut store = B::open()?;
+    let mut seeded = seed(&mut store, edit, &boundary_prefix()?, CUT_SEQ)?;
+    let mut stager = DeclaringStager::new(&seeded.source, observing(observed))?;
+    let request = admission_request(
+        &seeded.plan,
+        &seeded.profile,
+        &seeded.snapshot,
+        &seeded.claim,
+    );
+    let admitted = CounterfactualCoordinatorV1::new(&mut store).admit(
+        &request,
+        &Authority,
+        &mut seeded.source,
+        &mut stager,
+        values,
+        &mut GenericForksOnlyV1,
+    );
+    Ok((store, stager.inner, admitted))
+}
+
+const fn rejected(rejection: InterventionValueRejectionV1) -> AdmissionError {
+    AdmissionError::InterventionValueRejected(rejection)
+}
+
+fn a_refused_value_writes_nothing_at_admission<B: RecordingBackend>() -> TestResult {
+    let rows: [(Answer, AdmissionError); 6] = [
+        (
+            Answer::Nothing,
+            rejected(InterventionValueRejectionV1::Missing),
+        ),
+        (
+            Answer::Other,
+            rejected(InterventionValueRejectionV1::DigestMismatch),
+        ),
+        (
+            Answer::Oversize,
+            rejected(InterventionValueRejectionV1::OutOfBounds),
+        ),
+        (
+            Answer::StorageDown,
+            AdmissionError::Store(CounterfactualStoreErrorV1::StorageFailure),
+        ),
+        (
+            Answer::StaleBinding,
+            AdmissionError::Store(CounterfactualStoreErrorV1::ModeBindingStale),
+        ),
+        (
+            Answer::UnknownOutcome,
+            AdmissionError::Store(CounterfactualStoreErrorV1::OutcomeUnknown),
+        ),
+    ];
+    for (answer, error) in rows {
+        let values = ScriptedValues::answering(answer);
+        let (store, stager, admitted) = admit_reading::<B>(NO_EDIT, &targeted(), &values)?;
+        assert_eq!(admitted, Err(error));
+        assert!(stager.seen.is_empty());
+        let asked = intervention_value_digest_of_bytes_v1(&VALUE);
+        assert_eq!(values.calls.into_inner(), vec![asked]);
+        assert_eq!(store.logical_head(fork_id())?.as_u64(), CUT_SEQ);
+    }
+    Ok(())
+}
+both_backends!(a_refused_value_writes_nothing_at_admission);
+
+fn first_binds_the_largest_value(plan: &mut CounterfactualPlanV1) {
+    plan.interventions[0].value_digest = intervention_value_digest_of_bytes_v1(&largest_bytes());
+}
+
+fn first_binds_an_oversize_value(plan: &mut CounterfactualPlanV1) {
+    plan.interventions[0].value_digest = intervention_value_digest_of_bytes_v1(&oversize_bytes());
+}
+
+fn a_value_of_the_largest_size_is_delivered_and_one_byte_more_is_not<B: RecordingBackend>(
+) -> TestResult {
+    let values = ScriptedValues::answering(Answer::Largest);
+    let (_, stager, admitted) =
+        admit_reading::<B>(first_binds_the_largest_value, &targeted(), &values)?;
+    assert!(admitted.is_ok());
+    assert_eq!(
+        stager.delivered,
+        vec![vec![(INTERVENTION_A_ID, largest_bytes())]]
+    );
+    let values = ScriptedValues::answering(Answer::Oversize);
+    let (_, _, refused) = admit_reading::<B>(first_binds_an_oversize_value, &targeted(), &values)?;
+    assert_eq!(
+        refused,
+        Err(rejected(InterventionValueRejectionV1::OutOfBounds))
+    );
+    Ok(())
+}
+both_backends!(a_value_of_the_largest_size_is_delivered_and_one_byte_more_is_not);
+
+fn first_assigns_an_artifact(plan: &mut CounterfactualPlanV1) {
+    plan.interventions[0].operation = InterventionOperationV1::AssignArtifact;
+}
+
+/// The value is read before the operation is checked.
+fn an_artifact_assignment_is_refused_after_its_read<B: RecordingBackend>() -> TestResult {
+    let rows: [(Answer, InterventionValueRejectionV1); 2] = [
+        (
+            Answer::Held,
+            InterventionValueRejectionV1::UnsupportedOperation,
+        ),
+        (Answer::Nothing, InterventionValueRejectionV1::Missing),
+    ];
+    for (answer, rejection) in rows {
+        let values = ScriptedValues::answering(answer);
+        let (_, _, admitted) = admit_reading::<B>(first_assigns_an_artifact, &targeted(), &values)?;
+        assert_eq!(admitted, Err(rejected(rejection)));
+    }
+    Ok(())
+}
+both_backends!(an_artifact_assignment_is_refused_after_its_read);
+
+/// With no declared target no value is read, at admission or after it.
+fn an_untargeted_value_is_never_read<B: RecordingBackend>() -> TestResult {
+    let values = ScriptedValues::answering(Answer::Nothing);
+    let (_, stager, admitted) = admit_reading::<B>(NO_EDIT, &(Vec::new(), Vec::new()), &values)?;
+    assert!(admitted.is_ok());
+    assert_eq!(stager.delivered, vec![Vec::new()]);
+    let mut setup = prepare::<B>()?;
+    let mut declaring = DeclaringStager {
+        inner: Stager::default(),
+        declarations: setup.declared.clone(),
+        tamper: None,
+    };
+    let run = CounterfactualCoordinatorV1::new(&mut setup.store).recompute_suffix(
+        &suffix_request(&setup.fixture),
+        &mut declaring,
+        &values,
+        &mut GenericForksOnlyV1,
+    )?;
+    assert_eq!(run.failure, None);
+    assert_eq!(values.calls(), 0);
+    Ok(())
+}
+both_backends!(an_untargeted_value_is_never_read);
+
+/// A stale basis is reported before any value is read.
+fn a_stale_basis_is_reported_before_a_missing_value<B: ClassifiedBackend>(
+    generic: bool,
+) -> TestResult {
+    let (mut world, _) = targeted_world::<B>(generic, NO_EDIT)?;
+    let mut facts = world.setup.fixture.facts;
+    ERASURE_CHANGE(&mut facts);
+    world
+        .setup
+        .store
+        .publish_counterfactual_facts(world.fork, facts)?;
+    let values = ScriptedValues::answering(Answer::Nothing);
+    let (result, _) = run_targeted(&mut world, generic, &values);
+    assert_failed_at(
+        &world.setup,
+        &result?,
+        Failure::InvalidationConflict(InvalidationConflictV1::ErasureEpoch),
+        CounterfactualTerminalErrorCodeV1::InvalidationConflict,
+        FRONTIER_TICK + 1,
+    )?;
+    assert_eq!(values.calls(), 0);
+    Ok(())
+}
+every_route!(a_stale_basis_is_reported_before_a_missing_value);
+
+/// The dry run refuses what the admission refuses, and otherwise declares the
+/// rows the admission records.
+fn the_dry_run_declares_the_rows_the_admission_records<B: RecordingBackend>() -> TestResult {
+    let (mut registry, _) = echo_registry(false, EchoCause::Absent)?;
+    let setup = echo_setup::<B>(&mut registry)?;
+    let (nodes, edges) = recorded(&setup)?;
+    let (mut fresh, log) = echo_registry(false, EchoCause::Absent)?;
+    let mut store = B::open()?;
+    let seeded = seed(&mut store, |_| {}, &boundary_prefix()?, CUT_SEQ)?;
+    restored_inherited(&store, &mut fresh)?;
+    let mut stager = echo_stager(&store, &mut fresh)?;
+    let generation = setup.fixture.receipt.generation();
+    let ticks = (FRONTIER_TICK, CUT_SEQ);
+    let missing = declare_generation(
+        &mut stager,
+        &NoInterventionValuesV1,
+        &store,
+        &seeded.plan,
+        generation,
+        ticks,
+    );
+    assert_eq!(
+        missing,
+        Err(rejected(InterventionValueRejectionV1::Missing))
+    );
+    let declared = declare_generation(
+        &mut stager,
+        &FixtureValues,
+        &store,
+        &seeded.plan,
+        generation,
+        ticks,
+    )?;
+    let admitted = |tick: u64| tick <= FRONTIER_TICK;
+    let first_nodes = declared
+        .nodes
+        .iter()
+        .filter(|row| admitted(row.coordinate().tick()))
+        .count();
+    assert_eq!(first_nodes, nodes.len());
+    assert!(nodes.iter().all(|row| declared.nodes.contains(row)));
+    assert!(edges.iter().all(|row| declared.edges.contains(row)));
+    // The refused Tick ran no Driver, so only the declared Ticks are logged.
+    let seen: Vec<Vec<Vec<u8>>> = log
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .map(|step| step.values.clone())
+        .collect();
+    let one = vec![VALUE.to_vec()];
+    let two = vec![VALUE.to_vec(), VALUE.to_vec()];
+    let expected: Vec<Vec<Vec<u8>>> = (FRONTIER_TICK..=HORIZON_TICK)
+        .map(|tick| if tick >= 13 { two.clone() } else { one.clone() })
+        .collect();
+    assert_eq!(seen, expected);
+    Ok(())
+}
+both_backends!(the_dry_run_declares_the_rows_the_admission_records);

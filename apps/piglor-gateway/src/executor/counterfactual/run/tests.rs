@@ -27,7 +27,10 @@ use pos_core::{
 };
 use pos_runtime::counterfactual::coordinator::{
     CounterfactualFrozenArtifactsV1, CounterfactualHostPreflightV1, FrozenArtifactAvailabilityV1,
-    InterventionDecisionV1,
+    InterventionDecisionV1, MAX_INTERVENTION_VALUE_BYTES_V1,
+};
+use pos_runtime::counterfactual::request_plan::{
+    intervention_value_cbor_v1, intervention_value_digest_v1,
 };
 use pos_runtime::counterfactual::suffix::CounterfactualSuffixRunV1;
 use pos_runtime::driver::InterventionTargetV1;
@@ -59,6 +62,8 @@ const PROVENANCE: [u8; 32] = [0x82; 32];
 const RESULT_ID: [u8; 16] = [0xa1; 16];
 const EVALUATOR: [u8; 32] = [0xa2; 32];
 const HORIZON_SPAN: u64 = 2;
+/// The value the Intervention assigns, in micro-units.
+const VALUE_MICRO: i64 = 1_500_000;
 const STORE_IDENTITY: [u8; 32] = [0x5a; 32];
 const BOUNDS: DependencyGraphBoundsV1 = DependencyGraphBoundsV1 {
     max_nodes: 5_000,
@@ -163,10 +168,18 @@ impl Driver for TestDriver {
         _: TimelineId,
         observations: ObservationView<'_>,
     ) -> Result<StepOutput, RuntimeError> {
+        let payload =
+            observations
+                .interventions()
+                .iter()
+                .fold(b"run".to_vec(), |mut payload, input| {
+                    payload.extend_from_slice(input.value());
+                    payload
+                });
         let draft = EventDraft::new(
             EntityId::from_ulid(Ulid::from(ENTITY)),
             Kind::new(self.event_type),
-            CanonicalBytes::from_static(b"run"),
+            CanonicalBytes::from_vec(payload),
         );
         let output = DeclaredOutputV1 {
             draft,
@@ -320,7 +333,7 @@ fn intervention(effective_tick: u64) -> InterventionV1 {
         target_entity_id: "body".to_owned(),
         target_field: TARGET_FIELD.to_owned(),
         operation: InterventionOperationV1::AssignValue,
-        value_digest: [2; 32],
+        value_digest: intervention_value_digest_v1(VALUE_MICRO),
         effective_tick,
         ordinal: 0,
         principal_id: "principal:operator".to_owned(),
@@ -457,7 +470,31 @@ impl Inputs {
     }
 }
 
+/// The value bytes the lab's host holds for every digest.
+#[derive(Clone, Copy)]
+enum Held {
+    /// The bytes of [`VALUE_MICRO`].
+    Assigned,
+    Nothing,
+    /// The canonical bytes of another value.
+    Other,
+    /// One byte more than the largest accepted value.
+    Oversize,
+}
+
+impl CounterfactualInterventionValueReadPortV1 for Held {
+    fn value_bytes(&self, _: &[u8; 32]) -> Result<Option<Vec<u8>>, CoreError> {
+        Ok(match self {
+            Self::Assigned => Some(intervention_value_cbor_v1(VALUE_MICRO)),
+            Self::Nothing => None,
+            Self::Other => Some(intervention_value_cbor_v1(-1)),
+            Self::Oversize => Some(vec![0; MAX_INTERVENTION_VALUE_BYTES_V1 + 1]),
+        })
+    }
+}
+
 struct Lab {
+    values: Held,
     host: ErasureExecutionHostV1,
     registry: PluginRegistry,
     fork: TimelineId,
@@ -542,6 +579,7 @@ fn lab_over(store: MemoryStore, runtime: PluginRegistry, fork: TimelineId) -> Te
     ))]));
     let registry = runtime.with_consent_gate(Arc::<ForkConsentGateV1>::clone(&consent));
     Ok(Lab {
+        values: Held::Assigned,
         host: host(store)?,
         registry,
         fork,
@@ -574,7 +612,8 @@ fn declare(
     lab: &mut Lab,
     run: &MemberExecutionV1<'_, Decides>,
 ) -> TestResult<Result<DeclaredGenerationV1, StepFailureV1>> {
-    lab.lend(|ports, registry| run.declare(&*ports, registry))
+    let values = lab.values;
+    lab.lend(|ports, registry| run.declare(&*ports, registry, &values))
 }
 
 fn publish(
@@ -590,7 +629,8 @@ fn admit(
     run: &MemberExecutionV1<'_, Decides>,
     declared: &DeclaredGenerationV1,
 ) -> TestResult<Result<CounterfactualGenerationReceiptV1, StepFailureV1>> {
-    lab.lend(|ports, registry| run.admit(ports, registry, declared))
+    let values = lab.values;
+    lab.lend(|ports, registry| run.admit(ports, registry, declared, &values))
 }
 
 fn suffix(
@@ -598,7 +638,8 @@ fn suffix(
     run: &MemberExecutionV1<'_, Decides>,
     receipt: CounterfactualGenerationReceiptV1,
 ) -> TestResult<Result<SuffixProgressV1, StepFailureV1>> {
-    lab.lend(|ports, registry| run.suffix_step(ports, registry, receipt, NonZeroU64::MIN))
+    let values = lab.values;
+    lab.lend(|ports, registry| run.suffix_step(ports, registry, receipt, NonZeroU64::MIN, &values))
 }
 
 fn step(
@@ -735,6 +776,87 @@ fn a_member_runs_from_declaration_to_the_horizon() -> TestResult {
     let finished = sealed(step(&mut lab, &run, receipt)?)?;
     assert_eq!(finished.failure, None);
     assert_eq!(finished.checkpoints.len(), 3);
+    Ok(())
+}
+
+/// Each way the held bytes are not the plan's value, with the code it ends
+/// the member with.
+fn rejected_values() -> [(Held, InterventionValueRejectionV1, FailureCodeV1); 3] {
+    [
+        (
+            Held::Nothing,
+            InterventionValueRejectionV1::Missing,
+            FailureCodeV1::ArtifactMissing,
+        ),
+        (
+            Held::Other,
+            InterventionValueRejectionV1::DigestMismatch,
+            FailureCodeV1::ArtifactUntrusted,
+        ),
+        (
+            Held::Oversize,
+            InterventionValueRejectionV1::OutOfBounds,
+            FailureCodeV1::CounterfactualIncomplete,
+        ),
+    ]
+}
+
+#[test]
+fn a_declaring_driver_receives_the_canonical_value_bytes() -> TestResult {
+    let (inputs, mut lab) = standard()?;
+    let run = inputs.execution(lab.fork, &ALLOW);
+    admit_all(&mut lab, &run)?;
+    let fork = lab.fork;
+    let events = lab.lend(|ports, _| {
+        CounterfactualEventReadPortV1::read_bounded(
+            &*ports,
+            fork,
+            SeqRange::all(),
+            PREFIX_READ_BOUNDS,
+        )
+    })??;
+    let written = events
+        .iter()
+        .rev()
+        .find(|event| event.event_type.as_str() == ALPHA_EVENT)
+        .ok_or("the admitted Tick writes the declaring Driver's Event")?;
+    assert_eq!(written.payload.as_slice(), b"run\x1a\x00\x16\xe3\x60");
+    Ok(())
+}
+
+#[test]
+fn a_rejected_value_ends_admission_by_its_cause() -> TestResult {
+    for (held, _, code) in rejected_values() {
+        let (inputs, mut lab) = standard()?;
+        let run = inputs.execution(lab.fork, &ALLOW);
+        let declared = declare_settled(&mut lab, &run)?;
+        publish_settled(&mut lab, &run, &declared)?;
+        lab.values = held;
+        assert_eq!(
+            admit(&mut lab, &run, &declared)?.err(),
+            Some(terminal(code))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_rejected_value_seals_the_failed_result_by_its_cause() -> TestResult {
+    for (held, rejection, code) in rejected_values() {
+        let (inputs, mut lab) = standard()?;
+        let run = inputs.execution(lab.fork, &ALLOW);
+        let admitted = admit_all(&mut lab, &run)?;
+        lab.values = held;
+        let failed = failed(step(&mut lab, &run, admitted.receipt)?)?;
+        assert_eq!(failed.failure, terminal(code));
+        assert_eq!(
+            failed.run.failure,
+            Some(CounterfactualSuffixFailureV1::InterventionValueRejected(
+                rejection
+            ))
+        );
+        assert_failed_result(&failed, &inputs.plan)?;
+    }
     Ok(())
 }
 
@@ -1216,6 +1338,14 @@ fn admission_errors_that_name_a_profile_or_artifact_map_to_their_codes() {
             Admission::ReplayClaimInsufficient,
             terminal(FailureCodeV1::ReplayClaimInsufficient),
         ),
+        (
+            Admission::InterventionValueRejected(InterventionValueRejectionV1::Missing),
+            terminal(FailureCodeV1::ArtifactMissing),
+        ),
+        (
+            Admission::InterventionValueRejected(InterventionValueRejectionV1::DigestMismatch),
+            terminal(FailureCodeV1::ArtifactUntrusted),
+        ),
     ]);
 }
 
@@ -1260,6 +1390,16 @@ fn admission_errors_of_the_graph_and_the_stager_end_incomplete() {
             incomplete,
         ),
         (Admission::PluginFailure, incomplete),
+        (
+            Admission::InterventionValueRejected(InterventionValueRejectionV1::OutOfBounds),
+            incomplete,
+        ),
+        (
+            Admission::InterventionValueRejected(
+                InterventionValueRejectionV1::UnsupportedOperation,
+            ),
+            incomplete,
+        ),
         (
             Admission::StagedTickRejected(PipelineContractErrorV1::Incomplete),
             incomplete,
@@ -1441,6 +1581,22 @@ fn failed_suffix_ticks_map_to_their_dispositions() {
             incomplete,
         ),
         (Tick::FrontierBindingMismatch, incomplete),
+        (
+            Tick::InterventionValueRejected(InterventionValueRejectionV1::Missing),
+            terminal(FailureCodeV1::ArtifactMissing),
+        ),
+        (
+            Tick::InterventionValueRejected(InterventionValueRejectionV1::DigestMismatch),
+            terminal(FailureCodeV1::ArtifactUntrusted),
+        ),
+        (
+            Tick::InterventionValueRejected(InterventionValueRejectionV1::OutOfBounds),
+            incomplete,
+        ),
+        (
+            Tick::InterventionValueRejected(InterventionValueRejectionV1::UnsupportedOperation),
+            incomplete,
+        ),
     ];
     for (failure, expected) in cases {
         assert_eq!(StepFailureV1::from(&failure), expected);
