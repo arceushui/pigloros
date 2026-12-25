@@ -1,5 +1,3 @@
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
-
 //! Public-interface tests for ADR-058 RVR1 verification preflight.
 
 use pos_conformance::{

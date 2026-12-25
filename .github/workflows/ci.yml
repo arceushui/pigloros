@@ -37,8 +37,12 @@
 # feature-matrix, clippy, rustdoc, asan-build and asan) only for the members
 # it can affect (scripts/affected_packages.py). Coverage, cargo-crap,
 # mutation, CodeQL, Docker, conformance and the Windows lanes keep the whole
-# workspace. Pushes to main, manual runs and Trunk merge-queue test pull
-# requests always run the whole workspace in every job.
+# workspace. Pushes to main, scheduled and manual runs and Trunk merge-queue
+# test pull requests always run the whole workspace in every job they run.
+#
+# A push to main runs every job unless scripts/main_run_scope.py shows that a
+# merge-queue test already passed on the same tree. Such a run keeps coverage,
+# the two owner lanes, cargo-crap (the trusted baseline), CodeQL and ci-gate.
 
 name: ci
 
@@ -46,13 +50,17 @@ on:
   push:
     branches: [main]
   pull_request:
+  # A main push whose tree a merge-queue test already passed runs only the jobs
+  # that publish for later runs, so the whole set also runs on main every day.
+  schedule:
+    - cron: 41 3 * * *
   workflow_dispatch:
 
 # A new push cancels the superseded pull request run. Every main push gets its
 # own group so main runs are never cancelled: each main commit must publish the
 # trusted cargo-crap baseline that later pull requests resolve against.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}${{ github.event_name == 'schedule' && '-schedule' || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -77,12 +85,12 @@ env:
 # beside every other stage: only cargo-crap (native LCOV) waits for it, and
 # ci-gate requires both results directly.
 #
-# preflight-gate, core-gate and standard-gate only report stage verdicts to
-# ci-gate. Each later stage needs the gate's underlying jobs directly and
-# repeats the gate's pass rule as its condition (the *-stage-needs and
-# *-stage-if anchors), so no stage waits in the runner queue for an empty
-# aggregator. scripts/ci_stage_policy.py holds the canonical conditions and
-# scripts/test_ci_workflow_policy.py proves each equals its gate's verdict.
+# Each later stage needs the earlier stages' jobs directly and repeats their
+# pass rule as its condition (the *-stage-needs and *-stage-if anchors), so no
+# stage waits in the runner queue for an empty aggregator.
+# scripts/ci_stage_policy.py holds the canonical conditions and
+# scripts/test_ci_workflow_policy.py proves each agrees with ci-gate's verdict
+# on the same jobs.
 
 jobs:
 
@@ -112,6 +120,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
+      actions: read
       contents: read
       pull-requests: read
     outputs:
@@ -121,12 +130,30 @@ jobs:
       rust_packages: ${{ steps.rust_packages.outputs.rust_packages }}
       rust_doc_packages: ${{ steps.rust_packages.outputs.rust_doc_packages }}
       conformance: ${{ steps.rust_packages.outputs.conformance }}
+      tested: ${{ steps.tested.outputs.tested }}
+      soak_proven: ${{ steps.tested.outputs.soak_proven }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'pull_request'
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           fetch-depth: 1
+      # Only a push to main may skip jobs a merge-queue test ran. A step that
+      # fails leaves the output empty, which runs every job.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Look for a merge-queue test of this tree
+        id: tested
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/main_run_scope.py
       - name: Detect Rust-affecting changes
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: scope
@@ -283,11 +310,8 @@ jobs:
       - name: Trunk Check (pull-request diff)
         uses: trunk-io/trunk-action@e1234e67a86010d61ddac8d8ebf4b783e2ffd2fa # v2.0.0
 
-  # Reports the preflight verdict to core-gate and ci-gate. The next stage
-  # starts from *preflight-stage-needs and *preflight-stage-if instead.
-  preflight-gate:
-    name: preflight-gate
-    if: ${{ always() }}
+  fmt:
+    name: fmt
     needs: &preflight-stage-needs
       - ci_change_scope
       - trunk-pr
@@ -298,54 +322,12 @@ jobs:
       - conformance-non-linux
       - plugin-component-fixtures
       - third-party-notices
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - name: Require fast preflight checks
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          SCOPE_RESULT: ${{ needs.ci_change_scope.result }}
-          RUST_SCOPE: ${{ needs.ci_change_scope.outputs.rust }}
-          TRUNK_RESULT: ${{ needs.trunk-pr.result }}
-          POLICY_RESULT: ${{ needs.pinned-dependencies.result }}
-          SOURCE_POLICY_RESULT: ${{ needs.source-policies.result }}
-          OWNER_POLICY_RESULT: ${{ needs.owner-bridge-policies.result }}
-          FIXTURES_RESULT: ${{ needs.conformance-fixtures.result }}
-          NON_LINUX_RESULT: ${{ needs.conformance-non-linux.result }}
-          PLUGIN_FIXTURES_RESULT: ${{ needs.plugin-component-fixtures.result }}
-          NOTICES_RESULT: ${{ needs.third-party-notices.result }}
-        run: |
-          set -euo pipefail
-          test "${SCOPE_RESULT}" = success
-          test "${FIXTURES_RESULT}" = success
-          test "${NON_LINUX_RESULT}" = success
-          if [[ "${EVENT_NAME}" = pull_request ]]; then
-            test "${TRUNK_RESULT}" = success
-          else
-            test "${TRUNK_RESULT}" = skipped
-          fi
-          if [[ "${RUST_SCOPE}" = true ]]; then
-            test "${POLICY_RESULT}" = success
-            test "${SOURCE_POLICY_RESULT}" = success
-            test "${OWNER_POLICY_RESULT}" = success
-            test "${PLUGIN_FIXTURES_RESULT}" = success
-            test "${NOTICES_RESULT}" = success
-          else
-            test "${POLICY_RESULT}" = skipped
-            test "${SOURCE_POLICY_RESULT}" = skipped
-            test "${OWNER_POLICY_RESULT}" = skipped
-            test "${PLUGIN_FIXTURES_RESULT}" = skipped
-            test "${NOTICES_RESULT}" = skipped
-          fi
-
-  fmt:
-    name: fmt
-    needs: *preflight-stage-needs
     # The preflight pass rule accepts the push-only skip of trunk-pr and the
     # Rust-scope skips. !cancelled() keeps those skips from propagating here;
     # the explicit result checks still stop the stage after a failed preflight.
     if: &preflight-stage-if >-
       ${{ !cancelled() && needs.ci_change_scope.result == 'success' &&
+      needs.ci_change_scope.outputs.tested != 'true' &&
       needs.conformance-fixtures.result == 'success' &&
       needs.conformance-non-linux.result == 'success' &&
       ((github.event_name == 'pull_request' && needs.trunk-pr.result == 'success') ||
@@ -613,6 +595,10 @@ jobs:
             --user-config-file none --ignore-default-filter \
             --run-ignored all --no-fail-fast --no-tests="${no_tests}" \
             --partition "slice:${SHARD}/3" 2>&1 | tee -a "${log}"
+      # The isolated runners' output is shown only when a test fails.
+      - name: List the images the isolated tests pulled
+        if: ${{ !cancelled() }}
+        run: docker image ls --digests
       - name: Upload shard summary log
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -699,6 +685,7 @@ jobs:
   conformance-fixtures:
     name: conformance-fixtures
     needs: ci_change_scope
+    if: ${{ needs.ci_change_scope.outputs.tested != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -769,7 +756,34 @@ jobs:
   materialize-conformance-bundles:
     name: materialize-conformance-bundles
     needs: *core-stage-needs
-    if: *core-stage-if
+    # A tested push runs it too: the queue materializes the pull-request variant,
+    # never the published bundles.
+    if: >-
+      ${{ !cancelled() && needs.ci_change_scope.result == 'success' &&
+      (needs.ci_change_scope.outputs.tested == 'true' ||
+      (needs.conformance-fixtures.result == 'success' &&
+      needs.conformance-non-linux.result == 'success' && ((github.event_name ==
+      'pull_request' && needs.trunk-pr.result == 'success') || (github.event_name !=
+      'pull_request' && needs.trunk-pr.result == 'skipped')) &&
+      ((needs.ci_change_scope.outputs.rust == 'true' && needs.pinned-dependencies.result
+      == 'success' && needs.source-policies.result == 'success' &&
+      needs.owner-bridge-policies.result == 'success' &&
+      needs.plugin-component-fixtures.result == 'success' &&
+      needs.third-party-notices.result == 'success') ||
+      (needs.ci_change_scope.outputs.rust != 'true' && needs.pinned-dependencies.result ==
+      'skipped' && needs.source-policies.result == 'skipped' &&
+      needs.owner-bridge-policies.result == 'skipped' &&
+      needs.plugin-component-fixtures.result == 'skipped' &&
+      needs.third-party-notices.result == 'skipped')) &&
+      ((needs.ci_change_scope.outputs.rust != 'false' && needs.fmt.result == 'success' &&
+      needs.feature-matrix.result == 'success' && needs.test.result == 'success' &&
+      needs.test-shards.result == 'success' && needs.clippy.result == 'success' &&
+      needs.coverage.result == 'success') || (needs.ci_change_scope.outputs.rust ==
+      'false' && needs.fmt.result == 'skipped' && needs.feature-matrix.result == 'skipped'
+      && needs.test.result == 'skipped' && needs.test-shards.result == 'skipped' &&
+      needs.clippy.result == 'skipped' && needs.coverage.result == 'skipped')) &&
+      (needs.ci_change_scope.outputs.rust == 'true' || github.event_name !=
+      'pull_request'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -842,6 +856,7 @@ jobs:
   conformance-non-linux:
     name: conformance-non-linux
     needs: ci_change_scope
+    if: ${{ needs.ci_change_scope.outputs.tested != 'true' }}
     runs-on: macos-latest
     timeout-minutes: 20
     steps:
@@ -874,7 +889,7 @@ jobs:
   plugin-component-fixtures:
     name: plugin-component-fixtures
     needs: ci_change_scope
-    if: ${{ needs.ci_change_scope.outputs.rust == 'true' || github.event_name != 'pull_request' }}
+    if: ${{ (needs.ci_change_scope.outputs.rust == 'true' || github.event_name != 'pull_request') && needs.ci_change_scope.outputs.tested != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -907,13 +922,13 @@ jobs:
   third-party-notices:
     name: third-party-notices
     needs: ci_change_scope
-    if: ${{ needs.ci_change_scope.outputs.rust == 'true' || github.event_name != 'pull_request' }}
+    if: ${{ (needs.ci_change_scope.outputs.rust == 'true' || github.event_name != 'pull_request') && needs.ci_change_scope.outputs.tested != 'true' }}
     uses: ./.github/workflows/third-party-notices.yml
 
   ledger-windows:
     name: ledger-windows
     needs: ci_change_scope
-    if: ${{ needs.ci_change_scope.outputs.rust == 'true' || github.event_name != 'pull_request' }}
+    if: ${{ (needs.ci_change_scope.outputs.rust == 'true' || github.event_name != 'pull_request') && needs.ci_change_scope.outputs.tested != 'true' }}
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -944,8 +959,15 @@ jobs:
   owner-bridge-windows:
     name: owner-bridge-windows
     needs: [ci_change_scope, ledger-windows]
-    if: ${{ needs.ci_change_scope.outputs.rust == 'true' && needs.ci_change_scope.outputs.owner_windows == 'true' }}
+    if: >-
+      ${{ !cancelled() && needs.ci_change_scope.result == 'success' &&
+      (needs.ledger-windows.result == 'success' ||
+      (needs.ci_change_scope.outputs.tested == 'true' && needs.ledger-windows.result == 'skipped')) &&
+      needs.ci_change_scope.outputs.rust == 'true' &&
+      needs.ci_change_scope.outputs.owner_windows == 'true' }}
     uses: ./.github/workflows/owner-bridge-windows.yml
+    with:
+      publish_only: ${{ needs.ci_change_scope.outputs.soak_proven == 'true' }}
     permissions:
       contents: read
 
@@ -1106,7 +1128,27 @@ jobs:
   coverage:
     name: coverage
     needs: *preflight-stage-needs
-    if: *preflight-stage-if
+    if: >-
+      ${{ !cancelled() && needs.ci_change_scope.result == 'success' &&
+      (needs.ci_change_scope.outputs.tested == 'true' ||
+      (needs.conformance-fixtures.result == 'success' &&
+      needs.conformance-non-linux.result == 'success' &&
+      ((github.event_name == 'pull_request' && needs.trunk-pr.result == 'success') ||
+      (github.event_name != 'pull_request' && needs.trunk-pr.result == 'skipped')) &&
+      ((needs.ci_change_scope.outputs.rust == 'true' &&
+      needs.pinned-dependencies.result == 'success' &&
+      needs.source-policies.result == 'success' &&
+      needs.owner-bridge-policies.result == 'success' &&
+      needs.plugin-component-fixtures.result == 'success' &&
+      needs.third-party-notices.result == 'success') ||
+      (needs.ci_change_scope.outputs.rust != 'true' &&
+      needs.pinned-dependencies.result == 'skipped' &&
+      needs.source-policies.result == 'skipped' &&
+      needs.owner-bridge-policies.result == 'skipped' &&
+      needs.plugin-component-fixtures.result == 'skipped' &&
+      needs.third-party-notices.result == 'skipped')) &&
+      (needs.ci_change_scope.outputs.rust == 'true' ||
+      github.event_name != 'pull_request'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -1221,54 +1263,12 @@ jobs:
           if-no-files-found: error
       - *report-free-disk
 
-  # Reports the core verdict to standard-gate and ci-gate. The standard stage
-  # starts from *core-stage-needs and *core-stage-if instead.
-  core-gate:
-    name: core-gate
-    if: ${{ always() }}
-    needs:
-      - ci_change_scope
-      - preflight-gate
-      - fmt
-      - feature-matrix
-      - test
-      - test-shards
-      - clippy
-      - coverage
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - name: Require fmt, feature matrix, doctests, test shards, clippy, and coverage
-        env:
-          SCOPE_RESULT: ${{ needs.ci_change_scope.result }}
-          RUST_SCOPE: ${{ needs.ci_change_scope.outputs.rust }}
-          PREFLIGHT_RESULT: ${{ needs.preflight-gate.result }}
-          FMT_RESULT: ${{ needs.fmt.result }}
-          FEATURE_MATRIX_RESULT: ${{ needs.feature-matrix.result }}
-          TEST_RESULT: ${{ needs.test.result }}
-          TEST_SHARDS_RESULT: ${{ needs.test-shards.result }}
-          CLIPPY_RESULT: ${{ needs.clippy.result }}
-          COVERAGE_RESULT: ${{ needs.coverage.result }}
-        run: |
-          set -euo pipefail
-          test "${SCOPE_RESULT}" = success
-          test "${PREFLIGHT_RESULT}" = success
-          expected=success
-          if [[ "${RUST_SCOPE}" = false ]]; then
-            expected=skipped
-          fi
-          test "${FMT_RESULT}" = "${expected}"
-          test "${FEATURE_MATRIX_RESULT}" = "${expected}"
-          test "${TEST_RESULT}" = "${expected}"
-          test "${TEST_SHARDS_RESULT}" = "${expected}"
-          test "${CLIPPY_RESULT}" = "${expected}"
-          test "${COVERAGE_RESULT}" = "${expected}"
-
   cargo-crap:
     name: cargo-crap
-    # Starts from coverage, not core-gate: the score depends only on the LCOV
-    # inputs, and ci-gate still requires core-gate. On main this publishes the
-    # trusted baseline that pull requests wait for as early as possible.
+    # Starts from coverage, not the whole core set: the score depends only on
+    # the LCOV inputs, and ci-gate still requires every core job. On main this
+    # publishes the trusted baseline that pull requests wait for as early as
+    # possible.
     needs:
       - ci_change_scope
       - coverage
@@ -1454,8 +1454,23 @@ jobs:
           name: cargo-crap-report-${{ github.sha }}
           path: ${{ runner.temp }}/cargo-crap-report.json
           if-no-files-found: ignore
+      # The resolver takes the newest baseline of a commit, so the daily run
+      # must not put a second one over the push run's.
+      - name: Keep an existing baseline over a scheduled one
+        id: published
+        if: ${{ github.event_name == 'schedule' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          listing="$(gh api --method GET --paginate "repos/${GITHUB_REPOSITORY}/actions/artifacts" -f name="cargo-crap-baseline-${GITHUB_SHA}" -f per_page=100)"
+          # Count what the resolver would take, with its filters.
+          live="$(jq --slurp --arg sha "${GITHUB_SHA}" 'if length == 0 then "no listing" else [.[].artifacts[] | select(.expired == false) | select(.workflow_run.head_branch == "main") | select(.workflow_run.head_sha == $sha) | select(.workflow_run.head_repository_id == .workflow_run.repository_id)] | length end' <<< "${listing}")"
+          if [[ "${live}" == "0" ]]; then
+            echo 'publish=true' >> "${GITHUB_OUTPUT}"
+          fi
       - name: Publish trusted main baseline
-        if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+        if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && (github.event_name != 'schedule' || steps.published.outputs.publish == 'true') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cargo-crap-baseline-${{ github.sha }}
@@ -1511,6 +1526,7 @@ jobs:
     needs: *core-stage-needs
     if: >-
       ${{ !cancelled() && needs.ci_change_scope.result == 'success' &&
+      (needs.ci_change_scope.outputs.tested == 'true' ||
       ((needs.ci_change_scope.result == 'success' &&
       needs.conformance-fixtures.result == 'success' &&
       needs.conformance-non-linux.result == 'success' &&
@@ -1536,7 +1552,7 @@ jobs:
       needs.feature-matrix.result == 'skipped' && needs.test.result == 'skipped' &&
       needs.test-shards.result == 'skipped' && needs.clippy.result == 'skipped' &&
       needs.coverage.result == 'skipped'))) ||
-      needs.ci_change_scope.outputs.rust == 'false') }}
+      needs.ci_change_scope.outputs.rust == 'false')) }}
     permissions:
       actions: read
       contents: read
@@ -1895,33 +1911,6 @@ jobs:
           python scripts/check_lsan_suppression_report.py "${RUNNER_TEMP}/asan.log"
       - *report-free-disk
 
-  asan-gate:
-    name: asan (address sanitizer)
-    if: ${{ always() }}
-    needs:
-      - ci_change_scope
-      - asan-build
-      - asan
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - name: Require every ASan shard
-        env:
-          SCOPE_JOB_RESULT: ${{ needs.ci_change_scope.result }}
-          RUST_SCOPE_RESULT: ${{ needs.ci_change_scope.outputs.rust }}
-          ASAN_BUILD_RESULT: ${{ needs.asan-build.result }}
-          ASAN_SHARDS_RESULT: ${{ needs.asan.result }}
-        run: |
-          set -euo pipefail
-          if [[ "${SCOPE_JOB_RESULT}" == "success" \
-            && "${RUST_SCOPE_RESULT}" == "false" \
-            && "${ASAN_BUILD_RESULT}" == "skipped" \
-            && "${ASAN_SHARDS_RESULT}" == "skipped" ]]; then
-            exit 0
-          fi
-          test "${ASAN_BUILD_RESULT}" = success
-          test "${ASAN_SHARDS_RESULT}" = success
-
   docker-build:
     name: docker-build
     needs: *core-stage-needs
@@ -1967,6 +1956,9 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # The builder's own image would otherwise come from Docker Hub.
+          driver-opts: image=ghcr.io/arceushui/pigloros/base/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
 
       - name: Build Docker image (no push)
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -2053,60 +2045,6 @@ jobs:
           WASM_BINDGEN_TEST_WEBDRIVER_JSON: ${{ runner.temp }}/world-client-webdriver.json
         run: bash scripts/check-world-client-wasm.sh browser
 
-  # Reports the standard verdict to ci-gate. Mutation, the ASan shards and the
-  # main-only reports start from the standard pass rule instead.
-  standard-gate:
-    name: standard-gate
-    if: ${{ always() }}
-    needs:
-      - ci_change_scope
-      - core-gate
-      - rustdoc
-      - reference-evaluator-release
-      - materialize-conformance-bundles
-      - audit
-      - codeql
-      - ledger-windows
-      - docker-build
-      - world-client-wasm
-      - world-client-browser-parity
-      - asan-build
-      - static-launcher
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - name: Require normal blocking checks
-        env:
-          RUST_SCOPE: ${{ needs.ci_change_scope.outputs.rust }}
-          CORE_RESULT: ${{ needs.core-gate.result }}
-          RUSTDOC_RESULT: ${{ needs.rustdoc.result }}
-          REFERENCE_RESULT: ${{ needs.reference-evaluator-release.result }}
-          MATERIALIZE_RESULT: ${{ needs.materialize-conformance-bundles.result }}
-          DEPENDENCY_RESULT: ${{ needs.audit.result }}
-          CODEQL_RESULT: ${{ needs.codeql.result }}
-          LEDGER_WINDOWS_RESULT: ${{ needs.ledger-windows.result }}
-          DOCKER_RESULT: ${{ needs.docker-build.result }}
-          WASM_RESULT: ${{ needs.world-client-wasm.result }}
-          BROWSER_RESULT: ${{ needs.world-client-browser-parity.result }}
-          ASAN_BUILD_RESULT: ${{ needs.asan-build.result }}
-          STATIC_LAUNCHER_RESULT: ${{ needs.static-launcher.result }}
-        run: |
-          set -euo pipefail
-          test "${CORE_RESULT}" = success
-          test "${CODEQL_RESULT}" = success
-          expected=success
-          if [[ "${RUST_SCOPE}" = false ]]; then
-            expected=skipped
-          fi
-          for result in \
-            "${RUSTDOC_RESULT}" "${REFERENCE_RESULT}" \
-            "${MATERIALIZE_RESULT}" "${DEPENDENCY_RESULT}" \
-            "${LEDGER_WINDOWS_RESULT}" "${DOCKER_RESULT}" \
-            "${WASM_RESULT}" "${BROWSER_RESULT}" "${ASAN_BUILD_RESULT}" \
-            "${STATIC_LAUNCHER_RESULT}"; do
-            test "${result}" = "${expected}"
-          done
-
   mutation-checks:
     name: diff mutation testing
     needs: *standard-stage-needs
@@ -2187,7 +2125,7 @@ jobs:
   pinned-dependencies:
     name: pinned-dependencies
     needs: ci_change_scope
-    if: ${{ needs.ci_change_scope.outputs.rust == 'true' || github.event_name != 'pull_request' }}
+    if: ${{ (needs.ci_change_scope.outputs.rust == 'true' || github.event_name != 'pull_request') && needs.ci_change_scope.outputs.tested != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -2207,8 +2145,14 @@ jobs:
         run: bash scripts/check-pinned-dependencies.sh
       - name: Test pinned dependency checker
         run: bash scripts/test-check-pinned-dependencies.sh
+      - name: Check and test container image sources
+        run: |
+          python scripts/check_image_sources.py
+          python scripts/test_check_image_sources.py
       - name: Test CI workflow policy
         run: python scripts/test_ci_workflow_policy.py
+      - name: Test the main run decision
+        run: python3 scripts/test_main_run_scope.py
       - name: Test the affected-package resolver
         run: python scripts/test_affected_packages.py
       - name: Test mutation workflow policy
@@ -2287,7 +2231,7 @@ jobs:
   source-policies:
     name: source-policies
     needs: ci_change_scope
-    if: ${{ needs.ci_change_scope.outputs.rust == 'true' || github.event_name != 'pull_request' }}
+    if: ${{ (needs.ci_change_scope.outputs.rust == 'true' || github.event_name != 'pull_request') && needs.ci_change_scope.outputs.tested != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -2337,7 +2281,7 @@ jobs:
   owner-bridge-policies:
     name: owner-bridge-policies
     needs: ci_change_scope
-    if: ${{ needs.ci_change_scope.outputs.rust == 'true' || github.event_name != 'pull_request' }}
+    if: ${{ (needs.ci_change_scope.outputs.rust == 'true' || github.event_name != 'pull_request') && needs.ci_change_scope.outputs.tested != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -2399,7 +2343,7 @@ jobs:
     if: &main-report-if >-
       ${{ !cancelled() && github.event_name != 'pull_request' &&
       needs.ci_change_scope.result == 'success' &&
-      needs.conformance-fixtures.result == 'success' &&
+      (needs.ci_change_scope.outputs.tested == 'true' || (needs.conformance-fixtures.result == 'success' &&
       needs.conformance-non-linux.result == 'success' &&
       ((github.event_name == 'pull_request' && needs.trunk-pr.result == 'success') ||
       (github.event_name != 'pull_request' && needs.trunk-pr.result == 'skipped')) &&
@@ -2439,7 +2383,7 @@ jobs:
       needs.docker-build.result == 'skipped' &&
       needs.world-client-wasm.result == 'skipped' &&
       needs.world-client-browser-parity.result == 'skipped' &&
-      needs.asan-build.result == 'skipped' && needs.static-launcher.result == 'skipped'))
+      needs.asan-build.result == 'skipped' && needs.static-launcher.result == 'skipped'))))
       && needs.cargo-crap.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -2508,18 +2452,43 @@ jobs:
           path: artifacts/depgraph.svg
 
   # One stable fan-in covers every staged blocking check. Individual jobs and
-  # shards are implementation details, not independent merge approvals.
+  # shards are implementation details, not independent merge approvals. Every
+  # job in needs must succeed unless the rule below names it as skipped for
+  # this scope and event, so a job added to needs is required by default.
   ci-gate:
     name: ci-gate
     if: ${{ always() }}
     needs:
       - ci_change_scope
-      - preflight-gate
-      - core-gate
-      - standard-gate
+      - trunk-pr
+      - pinned-dependencies
+      - source-policies
+      - owner-bridge-policies
+      - conformance-fixtures
+      - conformance-non-linux
+      - plugin-component-fixtures
+      - third-party-notices
+      - fmt
+      - feature-matrix
+      - test
+      - test-shard
+      - test-shards
+      - clippy
+      - coverage
+      - codeql
+      - rustdoc
+      - reference-evaluator-release
+      - materialize-conformance-bundles
+      - audit
+      - ledger-windows
+      - docker-build
+      - world-client-wasm
+      - world-client-browser-parity
+      - asan-build
+      - static-launcher
       - cargo-crap
       - mutation-checks
-      - asan-gate
+      - asan
       - owner-bridge-windows
       - owner-ctap-uhid
       - credential-custody
@@ -2528,88 +2497,49 @@ jobs:
     steps:
       - name: Require every blocking CI job to pass
         env:
-          SCOPE_JOB_RESULT: ${{ needs.ci_change_scope.result }}
-          RUST_SCOPE_RESULT: ${{ needs.ci_change_scope.outputs.rust }}
+          NEEDS: ${{ toJSON(needs) }}
           EVENT_NAME: ${{ github.event_name }}
-          PREFLIGHT_RESULT: ${{ needs.preflight-gate.result }}
-          CORE_RESULT: ${{ needs.core-gate.result }}
-          STANDARD_RESULT: ${{ needs.standard-gate.result }}
-          CARGO_CRAP_RESULT: ${{ needs.cargo-crap.result }}
-          MUTATION_RESULT: ${{ needs.mutation-checks.result }}
-          ASAN_RESULT: ${{ needs.asan-gate.result }}
-          OWNER_WINDOWS_SCOPE: ${{ needs.ci_change_scope.outputs.owner_windows }}
-          OWNER_WINDOWS_RESULT: ${{ needs.owner-bridge-windows.result }}
-          OWNER_UHID_SCOPE: ${{ needs.ci_change_scope.outputs.owner_uhid }}
-          OWNER_UHID_RESULT: ${{ needs.owner-ctap-uhid.result }}
-          CREDENTIAL_CUSTODY_RESULT: ${{ needs.credential-custody.result }}
         run: |
           set -euo pipefail
-          failed=0
-          if [[ "${SCOPE_JOB_RESULT}" != "success" ]]; then
-            echo "SCOPE_JOB_RESULT=${SCOPE_JOB_RESULT}" >&2
-            failed=1
-          fi
-
-          for result_name in PREFLIGHT_RESULT CORE_RESULT STANDARD_RESULT ASAN_RESULT; do
-            result="${!result_name}"
-            if [[ "${result}" != success ]]; then
-              echo "${result_name}=${result}" >&2
-              failed=1
-            fi
-          done
-
-          # cargo-crap waits for the native Windows lane, so it is required
-          # here rather than in the standard pass rule that mutation and ASan
-          # follow.
-          expected_cargo_crap=success
-          if [[ "${RUST_SCOPE_RESULT}" = false ]]; then
-            expected_cargo_crap=skipped
-          fi
-          if [[ "${CARGO_CRAP_RESULT}" != "${expected_cargo_crap}" ]]; then
-            echo "CARGO_CRAP_RESULT=${CARGO_CRAP_RESULT}" >&2
-            failed=1
-          fi
-
-          expected_mutation=skipped
-          if [[ "${EVENT_NAME}" = pull_request && "${RUST_SCOPE_RESULT}" = true ]]; then
-            expected_mutation=success
-          fi
-          if [[ "${MUTATION_RESULT}" != "${expected_mutation}" ]]; then
-            echo "MUTATION_RESULT=${MUTATION_RESULT}" >&2
-            failed=1
-          fi
-
-          # Every non-pull-request event runs the native Windows owner lane; a
-          # pull request runs it for Rust-affecting Windows-owner changes.
-          expected_owner_windows=skipped
-          if [[ "${EVENT_NAME}" != pull_request \
-            || ( "${RUST_SCOPE_RESULT}" = true && "${OWNER_WINDOWS_SCOPE}" != false ) ]]; then
-            expected_owner_windows=success
-          fi
-          if [[ "${OWNER_WINDOWS_RESULT}" != "${expected_owner_windows}" ]]; then
-            echo "OWNER_WINDOWS_RESULT=${OWNER_WINDOWS_RESULT}" >&2
-            failed=1
-          fi
-
-          # Every non-pull-request event runs the Linux owner U-tier; a pull
-          # request runs it for Rust-affecting Linux-owner changes.
-          expected_owner_uhid=skipped
-          if [[ "${EVENT_NAME}" != pull_request \
-            || ( "${RUST_SCOPE_RESULT}" = true && "${OWNER_UHID_SCOPE}" != false ) ]]; then
-            expected_owner_uhid=success
-          fi
-          if [[ "${OWNER_UHID_RESULT}" != "${expected_owner_uhid}" ]]; then
-            echo "OWNER_UHID_RESULT=${OWNER_UHID_RESULT}" >&2
-            failed=1
-          fi
-
-          expected_custody=success
-          if [[ "${RUST_SCOPE_RESULT}" = false ]]; then
-            expected_custody=skipped
-          fi
-          if [[ "${CREDENTIAL_CUSTODY_RESULT}" != "${expected_custody}" ]]; then
-            echo "CREDENTIAL_CUSTODY_RESULT=${CREDENTIAL_CUSTODY_RESULT}" >&2
-            failed=1
-          fi
-
-          exit "${failed}"
+          # An empty scope output is neither 'true' nor 'false', so it skips
+          # only what each of those comparisons allows.
+          jq --null-input --exit-status --raw-output '
+            ($ENV.NEEDS | fromjson) as $needs
+            | $needs.ci_change_scope.outputs as $scope
+            | ($ENV.EVENT_NAME == "pull_request") as $pr
+            | ($ENV.EVENT_NAME == "push" and $scope.tested == "true") as $tested
+            | ( (if $pr then [] else ["trunk-pr"] end)
+              + (if $scope.rust == "true" then [] else [
+                  "pinned-dependencies", "source-policies", "owner-bridge-policies",
+                  "plugin-component-fixtures", "third-party-notices"
+                ] end)
+              + (if $scope.rust == "false" then [
+                  "fmt", "feature-matrix", "test", "test-shard", "test-shards", "clippy",
+                  "coverage", "rustdoc", "reference-evaluator-release",
+                  "materialize-conformance-bundles", "audit", "ledger-windows",
+                  "docker-build", "world-client-wasm", "world-client-browser-parity",
+                  "asan-build", "asan", "static-launcher", "cargo-crap",
+                  "credential-custody"
+                ] else [] end)
+              + (if $tested then [
+                  "pinned-dependencies", "source-policies", "owner-bridge-policies",
+                  "conformance-fixtures", "conformance-non-linux",
+                  "plugin-component-fixtures", "third-party-notices", "fmt",
+                  "feature-matrix", "test", "test-shard", "test-shards", "clippy",
+                  "rustdoc", "reference-evaluator-release",
+                  "audit", "ledger-windows",
+                  "docker-build", "world-client-wasm", "world-client-browser-parity",
+                  "asan-build", "asan", "static-launcher", "credential-custody"
+                ] else [] end)
+              + (if $pr and $scope.rust == "true" then [] else ["mutation-checks"] end)
+              + (if $pr and ($scope.rust != "true" or $scope.owner_windows == "false")
+                 then ["owner-bridge-windows"] else [] end)
+              + (if $pr and ($scope.rust != "true" or $scope.owner_uhid == "false")
+                 then ["owner-ctap-uhid"] else [] end)
+              ) as $skipped
+            | [ $needs | to_entries[]
+                | (if IN(.key; $skipped[]) then "skipped" else "success" end) as $expected
+                | select(.value.result != $expected)
+                | "\(.key) is \(.value.result), expected \($expected)" ]
+            | if length == 0 then "Every blocking CI job passed." else .[], false end
+          '

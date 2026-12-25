@@ -2,6 +2,11 @@ name: owner-bridge-windows
 
 on:
   workflow_call:
+    inputs:
+      publish_only:
+        description: Run only the job whose coverage later runs consume.
+        type: boolean
+        default: false
   workflow_dispatch:
 
 permissions:
@@ -310,6 +315,7 @@ jobs:
   # uninstrumented beside the coverage job, and the lane fails unless both
   # jobs succeed.
   readiness-soak:
+    if: ${{ !inputs.publish_only }}
     runs-on: windows-latest
     timeout-minutes: 90
     env:

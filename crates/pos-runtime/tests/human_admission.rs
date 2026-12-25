@@ -1,5 +1,4 @@
 //! ADR-021 human `ProposedAction` admission through the shared host seam (#319).
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
