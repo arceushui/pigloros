@@ -2,14 +2,14 @@ use std::time::Instant;
 
 use pos_conformance::counterfactual::plan::{PlanExecutionProfileRefV1, PlanTrustPolicyRefV1};
 use pos_conformance::{ReplayClaimV1, UnknownEdgePolicyV1};
-use pos_core::{counterfactual_requests_timeline, EntityId, Event};
+use pos_core::{counterfactual_requests_timeline, EntityId};
 use pos_store::StoreConfig;
 use ulid::Ulid;
 
 use super::*;
 use crate::executor::counterfactual::{
     commit::{
-        commit_request, read_actor_root, request_entity,
+        commit_request, request_entity,
         sources::tests::{must, parent, Sources},
         CommitCommandV1, CommitErrorV1, CommitInputsV1, CommitLimitsV1, CommitRequestV1,
         CommitStateV1, CommittedClaimV1, RequesterV1,
@@ -250,24 +250,14 @@ fn assert_identity(plan: &CounterfactualPlanV1, capability: &str) {
     assert_eq!(identities, vec![(PRINCIPAL_TEXT, capability)]);
 }
 
-/// The chain over `events`, from 32 zero bytes, with no domain tag.
-fn chain(events: &[Event]) -> [u8; 32] {
-    events.iter().fold([0; 32], |previous, event| {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&previous);
-        hasher.update(event.id.to_string().as_bytes());
-        hasher.update(event.payload.as_slice());
-        *hasher.finalize().as_bytes()
-    })
-}
-
 fn assert_fork_rebuild(config: StoreConfig) {
     let mut fixture = Fixture::over(config, fork_request(), ReplayClaimV1::StructuralOnly);
     let rebuilt = must(fixture.rebuild_changed(0, &[]));
     assert_eq!(fixture.stored_digests(), vec![rebuilt.plan.plan_digest]);
     assert_identity(&rebuilt.plan, "fork.create");
-    let events = must(read_actor_root(&mut fixture.sources.host, parent()));
-    let cut_digest = chain(&events[..2]);
+    // Ticks 5 to 14 follow the cut Tick 4 over the horizon of 10.
+    assert_eq!(rebuilt.plan.horizon_tick, 14);
+    let cut_digest = fixture.sources.chain_hash(CUT);
     assert_eq!(rebuilt.plan.parent_cut_digest, cut_digest);
     assert_eq!(
         rebuilt.provenance,
