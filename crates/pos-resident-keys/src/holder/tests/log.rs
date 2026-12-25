@@ -1,5 +1,7 @@
 //! Destroying keys, the deletion log and dropping its entries.
 
+use pos_crypto::resident::key_file::ResidentLogEntryV1;
+
 use super::*;
 
 fn numbers(holder: &ResidentKeyHolder) -> Vec<u64> {
@@ -161,6 +163,17 @@ fn a_deletion_that_does_not_fit_leaves_the_keys() -> TestResult {
         Err(ResidentKeyErrorV1::DeletionDoesNotFit)
     );
     assert_eq!(holder.facts(), facts);
+    // A file past the limit still takes the notes of a copy.
+    let mut full = holder.content.clone();
+    full.shared.log.push(ResidentLogEntryV1 {
+        number: full.shared.number,
+        time: now(),
+        deletion: retention(countless(3_500_000)),
+    });
+    let mut noted = full.clone();
+    noted.host.handed_out.push([9; 16]);
+    assert!(!entry_fits(full.counted_len(), noted.counted_len()));
+    assert!(fits(&full, &noted));
     Ok(())
 }
 

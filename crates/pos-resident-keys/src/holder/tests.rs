@@ -2,6 +2,7 @@
 //! crashes.
 
 mod copy;
+mod crash;
 mod file;
 mod keys;
 mod log;

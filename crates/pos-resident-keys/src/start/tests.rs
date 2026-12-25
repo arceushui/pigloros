@@ -420,9 +420,11 @@ fn missing_entries_are_written_and_their_keys_finished_on_both_sides() -> TestRe
 #[test]
 fn rows_of_keys_that_the_file_kept_are_left() -> TestResult {
     let (facts, store) = unfinished()?;
+    let state = format!("{:?}", ResidentFileStateV1::Read(facts.clone()));
     let mut plan = plan(facts, &store)?;
-    let text = format!("{plan:?} {:?} {:?}", plan.with_registry, plan.revoke);
+    let text = format!("{state} {plan:?} {:?}", plan.with_registry);
     assert!(!text.contains(&format!("{:?}", key(2))), "{text}");
+    assert!(!text.contains("EntityId"), "{text}");
     plan.keep_rows(&[key(3), key(7)]);
     assert_eq!(plan.store.destroyed, [key(2), key(4)]);
     assert!(plan.with_registry.is_empty());
@@ -565,6 +567,8 @@ fn permissions_of_the_log_are_revoked_again_or_noted_as_withdrawn() -> TestResul
     let plan = plan(facts, &older()?)?;
     let revoked_again: Vec<_> = plan.revoke.iter().map(|r| r.grant).collect();
     assert_eq!(revoked_again, [grant(2)]);
+    let text = format!("{:?}", plan.revoke);
+    assert!(!text.contains("EntityId"), "{text}");
     let withdrawn: Vec<_> = plan
         .store
         .withdrawn

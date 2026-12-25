@@ -64,7 +64,7 @@ pub(super) fn with_place(
     Ok(holder)
 }
 
-fn again(state: &TempDir, place: &TempDir) -> Result<ResidentKeyHolder> {
+pub(super) fn again(state: &TempDir, place: &TempDir) -> Result<ResidentKeyHolder> {
     let mut holder = ResidentKeyHolder::open(placed(state, place.path()), file_key())?;
     start(&mut holder)?;
     Ok(holder)
@@ -625,25 +625,5 @@ fn keys_run_out_while_the_place_is_away_and_come_back_alone() -> TestResult {
     put(&away, &mark)?;
     copy(&mut holder, days(1))?.ok_or("not confirmed")?;
     assert!(holder.take_ready(ROOM)?.is_some());
-    Ok(())
-}
-
-#[test]
-fn a_panic_of_an_operation_names_no_key_or_id() -> TestResult {
-    let state = state()?;
-    let place = place()?;
-    let mut holder = with_place(&state, &place)?;
-    let marked = handed_out(&mut holder, ROOM).or_else(|_| {
-        copy(&mut holder, now())?;
-        handed_out(&mut holder, ROOM)
-    })?;
-    let secret = format!("{marked:?}");
-    holder.hook = crash_at(Step::Created);
-    let deletion = erasure(1, vec![marked])?;
-    let crashed = catch_unwind(AssertUnwindSafe(|| holder.destroy(deletion, now(), now())));
-    let message = crashed.err().ok_or("no panic")?;
-    let text = message.downcast_ref::<&str>().ok_or("another payload")?;
-    assert!(!text.contains(&secret));
-    assert!(!format!("{:?} {holder:?}", holder.status()).contains(&secret));
     Ok(())
 }
