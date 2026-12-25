@@ -1132,8 +1132,9 @@ fn missing_or_changed_content_is_corrupt() {
         ..fork_content(RequestedClaimV1::Exact)
     });
     assert_corrupt(Fixture::over(StoreConfig::Memory, &changed));
-    let miscounted = Fixture::edited(StoreConfig::Memory, &content, |record| {
-        record.member_count = 2;
+    let ensemble = ensemble_of(RequestedClaimV1::Exact);
+    let miscounted = Fixture::edited(StoreConfig::Memory, &ensemble, |record| {
+        record.member_count = 3;
     });
     assert_corrupt(miscounted);
 }
@@ -1142,9 +1143,24 @@ fn missing_or_changed_content_is_corrupt() {
 fn a_claim_without_an_actor_root_is_corrupt() {
     let content = fork_of(RequestedClaimV1::Exact);
     let fixture = Fixture::edited(StoreConfig::Memory, &content, |record| {
-        record.actor_entity_id = Ulid::from(0x99_u128);
+        let actor = Ulid::from(0x99_u128);
+        record.actor_entity_id = actor;
+        record.request_content_ref.timeline_id = actor_results_root(actor).inner();
     });
     assert_corrupt(fixture);
+}
+
+#[test]
+fn a_missing_parent_is_no_erasure() {
+    let mut content = fork_content(RequestedClaimV1::Exact);
+    content.request.parent_cut.timeline_id = Ulid::from(99_u128);
+    content.request_digest = must(content.request.request_digest());
+    let content = StoredContentV1::Fork(content);
+    let mut fixture = Fixture::edited(StoreConfig::Memory, &content, |record| {
+        record.parent_cut.timeline_id = Ulid::from(99_u128);
+    });
+    let expected = fixture.fork_view(view("first", LifecycleV1::Admitted));
+    assert_eq!(fixture.read_fork(), Ok(expected));
 }
 
 #[test]

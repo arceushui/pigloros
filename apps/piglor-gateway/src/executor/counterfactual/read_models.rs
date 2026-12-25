@@ -345,25 +345,49 @@ fn says_erased(marker: &TerminalMarkerV1) -> bool {
     marker.state == MemberStateV1::Failed && marker.code.as_deref() == Some(INPUT_DELETED)
 }
 
+/// Whether the store records the Timeline `timeline`.
+///
+/// The erasure host refuses to read one it does not record as unavailable, so a
+/// missing record is told apart here and every refusal of a read stands.
+fn records(
+    host: &mut ErasureExecutionHostV1,
+    timeline: TimelineId,
+) -> Result<bool, CounterfactualReadErrorV1> {
+    let recorded = host
+        .command_sender()
+        .and_then(|mut commands| commands.records_timeline(timeline))
+        .map_err(CommitErrorV1::from)?;
+    Ok(recorded)
+}
+
+/// Refuse an erased Timeline, and answer whether the store records it.
+fn check_erased(
+    host: &mut ErasureExecutionHostV1,
+    timeline: TimelineId,
+) -> Result<bool, CounterfactualReadErrorV1> {
+    let recorded = records(host, timeline)?;
+    if recorded {
+        host.read_fenced(|reads| reads.timeline(timeline))
+            .map_err(CommitErrorV1::from)?;
+    }
+    Ok(recorded)
+}
+
 /// Refuse an erased parent or member Fork Timeline, and answer whether a
-/// recorded Fork Timeline is missing.
+/// member's Fork Timeline is missing. A missing parent is not an erased one.
 fn check_timelines(
     host: &mut ErasureExecutionHostV1,
     timelines: &CounterfactualTimelinesV1,
     claim_event_id: Ulid,
     record: &ClaimRecordV1,
 ) -> Result<bool, CounterfactualReadErrorV1> {
-    let parent = TimelineId::from_ulid(record.parent_cut.timeline_id);
-    host.read_fenced(|reads| reads.timeline(parent))
-        .map_err(CommitErrorV1::from)?;
+    check_erased(host, TimelineId::from_ulid(record.parent_cut.timeline_id))?;
     let mut missing = false;
     let forks =
         (0..record.member_count).filter_map(|member| timelines.member(claim_event_id, member));
     for fork in forks {
-        let found = host
-            .read_fenced(|reads| reads.timeline(fork))
-            .map_err(CommitErrorV1::from)?;
-        missing = missing || found.is_none();
+        let recorded = check_erased(host, fork)?;
+        missing = missing || !recorded;
     }
     Ok(missing)
 }
@@ -381,10 +405,14 @@ fn locate(
     if matches!(&marker, Ok(Some(marker)) if says_erased(marker)) {
         return Err(CounterfactualReadErrorV1::Deleted);
     }
-    let content = match stored_content(host, event.entity, &record) {
-        Ok(content) => Some(content),
-        Err(CommitErrorV1::Internal) => None,
-        Err(error) => return Err(error.into()),
+    let content = if records(host, actor_results_root(record.actor_entity_id))? {
+        match stored_content(host, event.entity, &record) {
+            Ok(content) => Some(content),
+            Err(CommitErrorV1::Internal) => None,
+            Err(error) => return Err(error.into()),
+        }
+    } else {
+        None
     };
     Ok(LocatedV1 {
         entity: event.entity,
