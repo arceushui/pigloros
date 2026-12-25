@@ -551,14 +551,20 @@ fn members_with_two_interventions_rebuild_their_stored_plans() {
 
 #[test]
 fn a_missing_parent_or_a_cut_above_the_head_is_a_host_refusal() {
-    let adapter = PlanRebuildErrorV1::Host(ErasureHostErrorV1::AdapterFailure);
-    let cuts = [(Ulid::from(0x99_u128), CUT), (parent().inner(), 99)];
-    for (timeline_id, seq) in cuts {
+    let cuts = [
+        (
+            Ulid::from(0x99_u128),
+            CUT,
+            ErasureHostErrorV1::RecoveryUnavailable,
+        ),
+        (parent().inner(), 99, ErasureHostErrorV1::AdapterFailure),
+    ];
+    for (timeline_id, seq, error) in cuts {
         for config in [StoreConfig::Memory, StoreConfig::SqliteInMemory] {
             let claim = ReplayClaimV1::StructuralOnly;
             let mut fixture = Fixture::over(config, fork_request(), claim);
             fixture.recut(ParentCutV1 { timeline_id, seq });
-            assert_eq!(fixture.refused(0, &[]), adapter);
+            assert_eq!(fixture.refused(0, &[]), PlanRebuildErrorV1::Host(error));
         }
     }
 }

@@ -268,11 +268,20 @@ fn a_room_read_failure_keeps_its_cause() {
     );
 }
 
+// The erasure gate refuses a Timeline it has not classified before the store
+// reads it, so a missing parent and a cut above the head fail differently.
 #[test]
-fn a_missing_parent_or_a_cut_above_the_head_fails_the_adapter() {
-    let failed = ConsentSnapshotReadErrorV1::Read(ErasureHostErrorV1::AdapterFailure);
-    let cuts = [(Ulid::from(0x99_u128), 1), (Ulid::from(PARENT), 3)];
-    for (timeline_id, seq) in cuts {
+fn a_missing_parent_or_a_cut_above_the_head_fails_the_read() {
+    let cuts = [
+        (
+            Ulid::from(0x99_u128),
+            1,
+            ErasureHostErrorV1::RecoveryUnavailable,
+        ),
+        (Ulid::from(PARENT), 3, ErasureHostErrorV1::AdapterFailure),
+    ];
+    for (timeline_id, seq, error) in cuts {
+        let failed = ConsentSnapshotReadErrorV1::Read(error);
         for config in [StoreConfig::Memory, StoreConfig::SqliteInMemory] {
             let mut sources = Sources::over(config);
             let cut = ParentCutV1 { timeline_id, seq };
