@@ -1,0 +1,475 @@
+//! The times of freezes and endings in the resident key store, and what it
+//! says about frozen erasures, on both adapters.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use pos_core::{
+    local_erasure_body_digest_v1, local_erasure_id_v1, local_erasure_request_v1, AdmissionClock,
+    EntityId, ErasureRequestInputV1, LocalErasureAuthorizationV1, LocalErasureIdempotencyV1,
+    ResidentErasureClassV1, ResidentErasureIdentityV1, ResidentFileNoteV1, ResidentGrantRefV1,
+    ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyStoreErrorV1, ResidentKeyStorePortV1,
+    ResidentLoggedErasureV1, ResidentNotedFileV1, ResidentRepeatNoteV1, ResidentRepeatV1,
+    ResidentStartFactsV1, ResidentStartQueryV1, ResidentStoredErasureV1, ResidentWithdrawnV1,
+    WallTime,
+};
+
+use super::*;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+trait Store:
+    ResidentKeyStorePortV1 + ErasurePersistencePortV1 + ErasureInventoryPersistencePortV1
+{
+}
+
+impl<T> Store for T where
+    T: ResidentKeyStorePortV1 + ErasurePersistencePortV1 + ErasureInventoryPersistencePortV1
+{
+}
+
+/// The microseconds that a store's clock reads; `u64::MAX` can't be read.
+#[derive(Clone, Default)]
+struct SetClock(Arc<AtomicU64>);
+
+impl SetClock {
+    fn set(&self, micros: u64) {
+        self.0.store(micros, Ordering::SeqCst);
+    }
+}
+
+impl AdmissionClock for SetClock {
+    fn now(&mut self) -> Result<WallTime, CoreError> {
+        Some(self.0.load(Ordering::SeqCst))
+            .filter(|micros| *micros != u64::MAX)
+            .map(WallTime::from_micros)
+            .ok_or_else(|| CoreError::Storage("no clock".to_owned()))
+    }
+}
+
+/// Run one check on each adapter, with a clock that the check sets.
+macro_rules! on_both {
+    ($check:ident) => {{
+        let clock = SetClock::default();
+        $check(MemoryStore::with_clock(Box::new(clock.clone())), &clock)?;
+        let clock = SetClock::default();
+        let store = SqliteStore::open_with_clock(":memory:", Box::new(clock.clone()))?;
+        $check(store, &clock)?;
+        Ok(())
+    }};
+}
+
+const fn entity(byte: u8) -> EntityId {
+    EntityId::from_ulid(Ulid::from_bytes([byte; 16]))
+}
+
+const fn micros(micros: u64) -> WallTime {
+    WallTime::from_micros(micros)
+}
+
+/// One erasure request of the local host, with its retained records.
+struct Local {
+    record: ErasureRequestV1,
+    identity: ResidentErasureIdentityV1,
+    retained: [Vec<u8>; 2],
+}
+
+fn local(person: u8, key: u8, class: ResidentErasureClassV1) -> Result<Local, ErasureErrorV1> {
+    let scope = match class {
+        ResidentErasureClassV1::PrivateSubjectData => ErasureScopeV1::PrivateSubjectData,
+        ResidentErasureClassV1::ConsentedSharedData => ErasureScopeV1::ConsentedSharedData,
+    };
+    let principal_ref = reference(120);
+    let erasure_id = local_erasure_id_v1(principal_ref, entity(person), reference(key))?;
+    let request = local_erasure_request_v1(erasure_id)?;
+    let authorization = LocalErasureAuthorizationV1 {
+        principal_ref,
+        actor_entity: entity(person),
+        operation: "erasure.request".to_owned(),
+        authority_registry_digest: reference(121),
+        authority_chain: TimelineId::from_ulid(Ulid::from_bytes([122; 16])),
+        chain_head_position: 1,
+        revocation_epoch: 0,
+        erq1_request: request,
+    };
+    let idempotency = LocalErasureIdempotencyV1 {
+        idempotency_key_digest: reference(key),
+        body_digest: local_erasure_body_digest_v1(scope)?,
+    };
+    let record = ErasureRequestV1::new(ErasureRequestInputV1 {
+        request,
+        subject: reference(person),
+        scope,
+        selectors: vec![reference(123)],
+        requester: reference(124),
+        authorization: authorization.reference()?,
+        policy: reference(6),
+        request_position: 9,
+        horizon_position: 20,
+        provenance: idempotency.reference()?,
+    })?;
+    Ok(Local {
+        record,
+        identity: ResidentErasureIdentityV1 {
+            request,
+            erasure_id,
+            person: entity(person),
+            class,
+        },
+        retained: [
+            authorization.to_canonical_cbor()?,
+            idempotency.to_canonical_cbor()?,
+        ],
+    })
+}
+
+fn private(person: u8, key: u8) -> Result<Local, ErasureErrorV1> {
+    local(person, key, ResidentErasureClassV1::PrivateSubjectData)
+}
+
+type Coordinator<S> = ErasureCoordinatorStateMachineV1<Host<S>>;
+
+/// Submit and authorize `local`; every CAS is then retried exactly.
+fn submitted<S: Store>(
+    store: &Rc<RefCell<S>>,
+    local: &Local,
+) -> Result<Coordinator<S>, ErasureErrorV1> {
+    for object in &local.retained {
+        store.borrow_mut().retain_erasure_object(object, 8_192)?;
+    }
+    let mut coordinator = ErasureCoordinatorStateMachineV1::new(
+        Host {
+            store: Rc::clone(store),
+            targets: vec![target()],
+            topology_override: None,
+            verify_exact_retry: true,
+            fail_read_object: false,
+            manifest_sequence: None,
+        },
+        reference(30),
+    );
+    coordinator.submit(local.record.clone(), local.record.provenance())?;
+    coordinator.authorize(local.record.reference(), reference(31))?;
+    Ok(coordinator)
+}
+
+fn frozen<S: Store>(
+    store: &Rc<RefCell<S>>,
+    local: &Local,
+) -> Result<Coordinator<S>, ErasureErrorV1> {
+    let mut coordinator = submitted(store, local)?;
+    coordinator.freeze_inventory(local.record.reference(), &transition())?;
+    Ok(coordinator)
+}
+
+/// Take a frozen request to its first receipt.
+fn finish<S: Store>(coordinator: &mut Coordinator<S>, local: &Local) -> Result<(), ErasureErrorV1> {
+    let request = local.record.reference();
+    let target = target();
+    coordinator.dispatch_attempt(request, &admission(request, target)?)?;
+    coordinator.acknowledge(
+        request,
+        ErasureAcknowledgementV1 {
+            obligation: obligation(request, target)?.reference(),
+            target,
+            owner: target.replica_id,
+            evidence: reference(32),
+            outcome: ErasureAcknowledgementOutcomeV1::Acknowledged,
+        },
+    )?;
+    coordinator.finalize(
+        request,
+        ErasureReceiptInputV1 {
+            request: reference(0),
+            terminal_state: reference(0),
+            coordinator: reference(0),
+            lifecycle: ErasureLifecycleV1::Complete,
+            freeze_position: 10,
+            acknowledgements: Vec::new(),
+            frozen_targets: vec![target],
+            pending_owners: Vec::new(),
+            failed_owners: Vec::new(),
+            inventories: ErasureReceiptInventoriesV1 {
+                artifacts: vec![inventory(target)],
+                keys: Vec::new(),
+                replicas: Vec::new(),
+                backups: Vec::new(),
+            },
+            replay_claim: ErasureReplayClaimV1::StructuralOnly,
+            policy: reference(0),
+            trust: reference(0),
+            provenance: reference(0),
+            issue_position: 21,
+            signature: reference(33),
+            receipt_digest: reference(0),
+        },
+    )?;
+    Ok(())
+}
+
+fn facts<S: Store>(
+    store: &Rc<RefCell<S>>,
+) -> Result<ResidentStartFactsV1, ResidentKeyStoreErrorV1> {
+    store.borrow().resident_start_facts(&ResidentStartQueryV1 {
+        holder: ResidentHolderV1::Gateway,
+        log_grants: Vec::new(),
+        principal_grant: None,
+    })
+}
+
+const fn stored(
+    local: &Local,
+    time: Option<WallTime>,
+    receipt: bool,
+    logged: bool,
+) -> ResidentStoredErasureV1 {
+    ResidentStoredErasureV1 {
+        identity: local.identity,
+        time,
+        receipt,
+        logged,
+    }
+}
+
+fn check_one_time_at_the_first_freeze<S: Store>(store: S, clock: &SetClock) -> TestResult {
+    let store = Rc::new(RefCell::new(store));
+    let local = private(40, 41)?;
+    clock.set(4_000);
+    let mut coordinator = submitted(&store, &local)?;
+    assert_eq!(facts(&store)?.erasures, []);
+    assert_eq!(facts(&store)?.highest_time, micros(0));
+    clock.set(5_000);
+    coordinator.freeze_inventory(local.record.reference(), &transition())?;
+    let first = facts(&store)?;
+    assert_eq!(
+        first.erasures,
+        [stored(&local, Some(micros(5_000)), false, false)]
+    );
+    assert_eq!(first.highest_time, micros(5_000));
+    clock.set(9_000);
+    finish(&mut coordinator, &local)?;
+    let last = facts(&store)?;
+    assert_eq!(
+        last.erasures,
+        [stored(&local, Some(micros(5_000)), true, false)]
+    );
+    assert_eq!(last.highest_time, micros(5_000));
+    Ok(())
+}
+
+#[test]
+fn a_freeze_gets_one_time_and_later_states_keep_it() -> TestResult {
+    on_both!(check_one_time_at_the_first_freeze)
+}
+
+fn check_a_freeze_without_a_clock<S: Store>(store: S, clock: &SetClock) -> TestResult {
+    let store = Rc::new(RefCell::new(store));
+    store
+        .borrow_mut()
+        .raise_resident_highest_time(micros(700))?;
+    let local = private(40, 41)?;
+    clock.set(u64::MAX);
+    frozen(&store, &local)?;
+    assert_eq!(
+        facts(&store)?.erasures,
+        [stored(&local, Some(micros(701)), false, false)]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_freeze_neither_fails_nor_waits_without_a_clock() -> TestResult {
+    on_both!(check_a_freeze_without_a_clock)
+}
+
+fn check_every_time_is_higher<S: Store>(mut store: S, clock: &SetClock) -> TestResult {
+    let last = 253_402_300_799_999_999;
+    for room in 1..=8 {
+        let assignment = ResidentKeyAssignmentV1::RoomSpeech { room: entity(room) };
+        store.assign_resident_key([room; 16], assignment, false)?;
+    }
+    let readings = [
+        (1, 0, 1),
+        (2, 1_000, 1_000),
+        (3, 500, 1_001),
+        (4, 9_000_000, 9_000_000),
+        (5, last, last),
+        (6, last + 1, last + 1),
+        (7, u64::MAX, last + 2),
+    ];
+    for (room, reading, time) in readings {
+        clock.set(reading);
+        let ended = store.end_resident_room_retention(entity(room))?;
+        assert_eq!(ended.map(|ended| ended.time), Some(micros(time)), "{room}");
+    }
+    store.raise_resident_highest_time(micros(last + 100))?;
+    store.raise_resident_highest_time(micros(1))?;
+    clock.set(2);
+    let ended = store.end_resident_room_retention(entity(8))?;
+    assert_eq!(ended.map(|ended| ended.time), Some(micros(last + 101)));
+    Ok(())
+}
+
+#[test]
+fn every_new_time_is_higher_than_all_before_it() -> TestResult {
+    on_both!(check_every_time_is_higher)
+}
+
+const fn withdrawn(person: u8, event: u8, time: u64) -> ResidentWithdrawnV1 {
+    ResidentWithdrawnV1 {
+        room: entity(60),
+        person: entity(person),
+        grant: ResidentGrantRefV1 {
+            timeline: TimelineId::from_ulid(Ulid::from_bytes([61; 16])),
+            event: pos_core::EventId::from_ulid(Ulid::from_bytes([event; 16])),
+        },
+        grant_digest: pos_core::Hash::from_bytes([62; 32]),
+        time: micros(time),
+    }
+}
+
+/// The note of a file whose copy holds the erasure of `local` at `time`.
+fn copy_holds(local: &Local, time: u64) -> ResidentFileNoteV1 {
+    ResidentFileNoteV1 {
+        file: ResidentNotedFileV1 {
+            file_id: [1; 16],
+            number: None,
+        },
+        logged_erasures: vec![ResidentLoggedErasureV1 {
+            request: local.identity.request,
+            person: local.identity.person,
+            time: micros(time),
+        }],
+        logged_grants: Vec::new(),
+    }
+}
+
+fn check_a_logged_erasure_takes_earlier_notes<S: Store>(store: S, clock: &SetClock) -> TestResult {
+    let store = Rc::new(RefCell::new(store));
+    let local = private(40, 41)?;
+    clock.set(5_000);
+    frozen(&store, &local)?;
+    let notes = [
+        withdrawn(40, 1, 4_999),
+        withdrawn(40, 2, 5_000),
+        withdrawn(40, 3, 6_000),
+        withdrawn(42, 4, 1),
+    ];
+    for note in &notes {
+        store.borrow_mut().note_resident_withdrawal(note)?;
+    }
+    let holder = ResidentHolderV1::Gateway;
+    // The store's time of the freeze is the higher one.
+    store
+        .borrow_mut()
+        .note_resident_key_file(holder, &copy_holds(&local, 10))?;
+    let after = facts(&store)?;
+    assert_eq!(after.withdrawn, notes[1..]);
+    assert_eq!(
+        after.erasures,
+        [stored(&local, Some(micros(5_000)), false, true)]
+    );
+    // The log's time is the higher one, and an equal note stays.
+    store
+        .borrow_mut()
+        .note_resident_key_file(holder, &copy_holds(&local, 6_000))?;
+    assert_eq!(facts(&store)?.withdrawn, notes[2..]);
+    Ok(())
+}
+
+#[test]
+fn a_logged_erasure_takes_away_the_earlier_withdrawal_notes() -> TestResult {
+    on_both!(check_a_logged_erasure_takes_earlier_notes)
+}
+
+fn check_a_repeat<S: Store>(store: S, clock: &SetClock) -> TestResult {
+    let store = Rc::new(RefCell::new(store));
+    clock.set(100);
+    let first = private(40, 41)?;
+    let mut first_coordinator = frozen(&store, &first)?;
+    let note = ResidentRepeatNoteV1 {
+        identity: private(40, 50)?.identity,
+        time: micros(90),
+    };
+    let request = note.identity.request;
+    store.borrow_mut().note_resident_erasure_to_repeat(&note)?;
+    store.borrow_mut().note_resident_erasure_to_repeat(&note)?;
+    let other_time = ResidentRepeatNoteV1 {
+        time: micros(91),
+        ..note
+    };
+    assert_eq!(
+        store
+            .borrow_mut()
+            .note_resident_erasure_to_repeat(&other_time),
+        Err(ResidentKeyStoreErrorV1::Conflict)
+    );
+    let noted = ResidentRepeatV1 {
+        note,
+        frozen_then: vec![first.identity.request],
+    };
+    assert_eq!(facts(&store)?.repeats, [noted]);
+
+    let end = || store.borrow_mut().end_resident_erasure_to_repeat(request);
+    let not_repeated = Err(ResidentKeyStoreErrorV1::NotRepeated);
+    // Frozen at the note: its receipt does not count.
+    finish(&mut first_coordinator, &first)?;
+    assert_eq!(end(), not_repeated);
+    // Another person, and another class.
+    for other in [
+        private(42, 43)?,
+        local(40, 44, ResidentErasureClassV1::ConsentedSharedData)?,
+    ] {
+        finish(&mut frozen(&store, &other)?, &other)?;
+        assert_eq!(end(), not_repeated);
+    }
+    let later = private(40, 45)?;
+    let mut later_coordinator = frozen(&store, &later)?;
+    assert_eq!(end(), not_repeated);
+    finish(&mut later_coordinator, &later)?;
+    assert_eq!(end(), Ok(()));
+    assert_eq!(facts(&store)?.repeats, []);
+    assert_eq!(end(), Ok(()));
+    Ok(())
+}
+
+#[test]
+fn a_noted_erasure_is_repeated_by_one_frozen_after_the_note() -> TestResult {
+    on_both!(check_a_repeat)
+}
+
+fn check_a_foreign_request_is_damage<S: Store>(store: S, _clock: &SetClock) -> TestResult {
+    let (store, ..) = complete(store)?;
+    assert_eq!(facts(&store), Err(ResidentKeyStoreErrorV1::Damaged));
+    let note = ResidentRepeatNoteV1 {
+        identity: private(40, 50)?.identity,
+        time: micros(90),
+    };
+    assert_eq!(
+        store.borrow_mut().note_resident_erasure_to_repeat(&note),
+        Err(ResidentKeyStoreErrorV1::Damaged)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_frozen_request_without_its_local_records_is_damage() -> TestResult {
+    on_both!(check_a_foreign_request_is_damage)
+}
+
+#[test]
+fn a_frozen_request_without_a_time_is_returned_without_one() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("resident.sqlite3");
+    let location = path.to_str().ok_or("non-UTF-8 path")?;
+    let store = Rc::new(RefCell::new(SqliteStore::open(location)?));
+    let local = private(40, 41)?;
+    frozen(&store, &local)?;
+    let removed = rusqlite::Connection::open(&path)?
+        .execute("DELETE FROM resident_records WHERE kind = 3", [])?;
+    assert_eq!(removed, 1);
+    assert_eq!(
+        facts(&store)?.erasures,
+        [stored(&local, None, false, false)]
+    );
+    Ok(())
+}

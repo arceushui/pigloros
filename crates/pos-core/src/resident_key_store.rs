@@ -1,20 +1,25 @@
-//! Host-owned rows about resident keys and their store port.
+//! Host-owned records about resident keys and their store port.
 //!
-//! A row holds an assignment or a noted file id, never a key. The rows live
-//! outside every Timeline, so no export reads them.
+//! A record holds an assignment, a note or a time, never a key. The records
+//! live outside every Timeline, so no export reads them.
 
 use std::num::NonZeroU64;
 
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use thiserror::Error;
+use ulid::Ulid;
 
-use crate::{EntityId, EventId, Hash, TimelineId};
+use crate::{
+    AppendDedupScope, ConsentAppendPermit, CoreError, EntityId, ErasureReferenceV1, Event,
+    EventDraft, EventId, Hash, TimelineId, WallTime,
+};
 
-/// Why a read or write of the resident key rows was refused.
+/// Why a read or write of the resident key records was refused.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum ResidentKeyStoreErrorV1 {
     #[error("resident key id or file id is zero")]
     ZeroId,
-    #[error("resident key id has a row already")]
+    #[error("resident key row or note differs from the stored one")]
     Conflict,
     #[error("a person key row changes only with the key registry")]
     NeedsKeyRegistry,
@@ -26,9 +31,11 @@ pub enum ResidentKeyStoreErrorV1 {
     NotDestroyed,
     #[error("resident key file number cannot go down")]
     NumberLowered,
-    #[error("stored resident key row is damaged")]
+    #[error("no later erasure with a receipt has repeated the noted one")]
+    NotRepeated,
+    #[error("stored resident key record is damaged")]
     Damaged,
-    #[error("resident key rows are unavailable")]
+    #[error("resident key records are unavailable")]
     Unavailable,
 }
 
@@ -127,21 +134,21 @@ pub enum ResidentEndCauseV1 {
 }
 
 /// The class of an erasure request that the deletion log can record.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum ResidentErasureClassV1 {
     PrivateSubjectData,
     ConsentedSharedData,
 }
 
 /// The Event reference of a grant.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct ResidentGrantRefV1 {
     pub timeline: TimelineId,
     pub event: EventId,
 }
 
 /// What a key is assigned to.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum ResidentKeyAssignmentV1 {
     Provenance {
         room: EntityId,
@@ -221,7 +228,7 @@ impl ResidentKeyAssignmentV1 {
 }
 
 /// The state of a key row. It only moves towards `Destroyed`.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub enum ResidentKeyStateV1 {
     Active,
     DestructionPending,
@@ -229,34 +236,198 @@ pub enum ResidentKeyStateV1 {
 }
 
 /// The one row of one key.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ResidentKeyRowV1 {
     pub key_id: [u8; 16],
     pub assignment: ResidentKeyAssignmentV1,
     /// Whether the key stays out of the holder's copy.
     pub kept_out_of_copy: bool,
     pub state: ResidentKeyStateV1,
+    /// Whether the key was lost rather than destroyed on purpose.
+    pub lost: bool,
 }
 
 /// A key file id that the store has noted for a holder.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ResidentNotedFileV1 {
     pub file_id: [u8; 16],
     /// The highest number noted under this file id, if any was.
     pub number: Option<NonZeroU64>,
 }
 
-/// The host's rows about resident keys. No row holds key material.
+/// An erasure whose log entry a confirmed copy holds.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ResidentLoggedErasureV1 {
+    pub request: ErasureReferenceV1,
+    pub person: EntityId,
+    /// The time of the erasure's entry in the log.
+    pub time: WallTime,
+}
+
+/// A holder's key file as noted, with what its confirmed copy holds.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResidentFileNoteV1 {
+    /// The file id and the number of the last confirmed copy.
+    pub file: ResidentNotedFileV1,
+    pub logged_erasures: Vec<ResidentLoggedErasureV1>,
+    /// The grants whose ends the confirmed copy holds.
+    pub logged_grants: Vec<ResidentGrantRefV1>,
+}
+
+/// A permission that the log ends and whose grant the store does not hold.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ResidentWithdrawnV1 {
+    pub room: EntityId,
+    pub person: EntityId,
+    pub grant: ResidentGrantRefV1,
+    pub grant_digest: Hash,
+    /// The time of the permission's entry in the log.
+    pub time: WallTime,
+}
+
+/// What names one erasure request.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ResidentErasureIdentityV1 {
+    pub request: ErasureReferenceV1,
+    pub erasure_id: Ulid,
+    pub person: EntityId,
+    pub class: ResidentErasureClassV1,
+}
+
+/// An erasure that the store holds as frozen.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResidentStoredErasureV1 {
+    pub identity: ResidentErasureIdentityV1,
+    /// The time of the freeze; none for a freeze that no time was noted for.
+    pub time: Option<WallTime>,
+    /// Whether it has its first receipt.
+    pub receipt: bool,
+    /// Whether it is noted as logged.
+    pub logged: bool,
+}
+
+/// An erasure of the log that has to be asked for again.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ResidentRepeatNoteV1 {
+    pub identity: ResidentErasureIdentityV1,
+    /// The time of the erasure's entry in the log.
+    pub time: WallTime,
+}
+
+/// A noted erasure to be repeated, as the store keeps it.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ResidentRepeatV1 {
+    pub note: ResidentRepeatNoteV1,
+    /// The erasures of that person and class that were frozen at the note.
+    pub frozen_then: Vec<ErasureReferenceV1>,
+}
+
+/// A `remember` grant whose end the store noted.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ResidentEndedGrantV1 {
+    pub grant: ResidentGrantRefV1,
+    pub time: WallTime,
+    /// Whether the end is noted as logged.
+    pub logged: bool,
+}
+
+/// The end of a room's retention.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ResidentRetentionEndV1 {
+    pub room: EntityId,
+    pub time: WallTime,
+    /// The keys that the end of the retention destroys, ascending.
+    pub keys: Vec<[u8; 16]>,
+}
+
+/// A grant that the deletion log names.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResidentLogGrantV1 {
+    pub grant: ResidentGrantRefV1,
+    pub digest: Hash,
+}
+
+/// How the store holds a grant that the log names.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResidentGrantStandingV1 {
+    /// The store has no grant Event with that reference and digest.
+    NotHeld,
+    /// The store shows the permission as given.
+    Given,
+    Ended,
+}
+
+/// What a start check asks the store.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResidentStartQueryV1 {
+    pub holder: ResidentHolderV1,
+    pub log_grants: Vec<ResidentLogGrantV1>,
+    /// The Local Principal's root grant, if the host has one.
+    pub principal_grant: Option<Hash>,
+}
+
+/// What the store knows for the start check of one holder's key file.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResidentStartFactsV1 {
+    /// The rows of the holder's keys in every state, ascending by key id.
+    pub keys: Vec<ResidentKeyRowV1>,
+    /// The holder's noted files, the last noted one first.
+    pub files: Vec<ResidentNotedFileV1>,
+    /// Every frozen erasure.
+    pub erasures: Vec<ResidentStoredErasureV1>,
+    pub ended_grants: Vec<ResidentEndedGrantV1>,
+    pub retentions: Vec<ResidentRetentionEndV1>,
+    /// One standing for each grant of the query, in its order.
+    pub log_grants: Vec<ResidentGrantStandingV1>,
+    pub withdrawn: Vec<ResidentWithdrawnV1>,
+    pub repeats: Vec<ResidentRepeatV1>,
+    pub highest_time: WallTime,
+    /// The persons that the Local Principal record names.
+    pub principal_actors: Vec<EntityId>,
+}
+
+/// The store actions of one start check.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResidentStartActionsV1 {
+    pub holder: ResidentHolderV1,
+    /// The greatest time in the key file's log, or zero.
+    pub highest_time: WallTime,
+    /// Keys whose rows become `destroyed`.
+    pub destroyed: Vec<[u8; 16]>,
+    /// Keys to record as lost.
+    pub lost: Vec<[u8; 16]>,
+    pub withdrawn: Vec<ResidentWithdrawnV1>,
+    pub repeats: Vec<ResidentRepeatNoteV1>,
+    pub file: ResidentFileNoteV1,
+}
+
+/// A record that a store adapter keeps as CBOR.
+pub trait ResidentRecordV1: DeserializeOwned + Serialize {}
+
+impl<T: ResidentRecordV1> ResidentRecordV1 for Vec<T> {}
+impl ResidentRecordV1 for WallTime {}
+impl ResidentRecordV1 for ResidentGrantRefV1 {}
+impl ResidentRecordV1 for ResidentKeyRowV1 {}
+impl ResidentRecordV1 for ResidentNotedFileV1 {}
+impl ResidentRecordV1 for ResidentLoggedErasureV1 {}
+impl ResidentRecordV1 for ResidentWithdrawnV1 {}
+impl ResidentRecordV1 for ResidentRepeatV1 {}
+impl ResidentRecordV1 for ResidentEndedGrantV1 {}
+impl ResidentRecordV1 for ResidentRetentionEndV1 {}
+
+/// The host's records about resident keys. No record holds key material.
 ///
-/// Every write is durable when it returns.
+/// Every method is one transaction, and a write is durable when it returns.
+/// Every method can return [`ResidentKeyStoreErrorV1::Damaged`] for a stored
+/// record that does not decode and [`ResidentKeyStoreErrorV1::Unavailable`]
+/// if the store cannot read or write.
 pub trait ResidentKeyStorePortV1 {
     /// Store the row of a newly assigned key, which is active.
     ///
     /// # Errors
     /// Returns [`ResidentKeyStoreErrorV1::ZeroId`] for a key id of zeros,
-    /// [`ResidentKeyStoreErrorV1::NeedsKeyRegistry`] for a person key,
-    /// [`ResidentKeyStoreErrorV1::Conflict`] for a key id that has a row, and
-    /// [`ResidentKeyStoreErrorV1::Unavailable`] if the store cannot write.
+    /// [`ResidentKeyStoreErrorV1::NeedsKeyRegistry`] for a person key and
+    /// [`ResidentKeyStoreErrorV1::Conflict`] for a key id that has a row.
     fn assign_resident_key(
         &mut self,
         key_id: [u8; 16],
@@ -268,28 +439,37 @@ pub trait ResidentKeyStorePortV1 {
     ///
     /// # Errors
     /// Returns [`ResidentKeyStoreErrorV1::NotFound`] without a row,
-    /// [`ResidentKeyStoreErrorV1::NeedsKeyRegistry`] for a person key,
-    /// [`ResidentKeyStoreErrorV1::BackwardState`] for an earlier state, and
-    /// [`ResidentKeyStoreErrorV1::Unavailable`] if the store cannot write.
+    /// [`ResidentKeyStoreErrorV1::NeedsKeyRegistry`] for a person key and
+    /// [`ResidentKeyStoreErrorV1::BackwardState`] for an earlier state.
     fn advance_resident_key(
         &mut self,
         key_id: [u8; 16],
         state: ResidentKeyStateV1,
     ) -> Result<(), ResidentKeyStoreErrorV1>;
 
+    /// Record a key as lost and its row as `destroyed`.
+    ///
+    /// Recording a lost key again changes nothing.
+    ///
+    /// # Errors
+    /// Returns [`ResidentKeyStoreErrorV1::NotFound`] without a row,
+    /// [`ResidentKeyStoreErrorV1::NeedsKeyRegistry`] for a person key and
+    /// [`ResidentKeyStoreErrorV1::BackwardState`] for a row that was destroyed
+    /// on purpose.
+    fn record_resident_key_lost(&mut self, key_id: [u8; 16])
+        -> Result<(), ResidentKeyStoreErrorV1>;
+
     /// Erase the row of a destroyed key. A missing row stays missing.
     ///
     /// # Errors
     /// Returns [`ResidentKeyStoreErrorV1::NotDestroyed`] for a row in another
-    /// state, and [`ResidentKeyStoreErrorV1::Unavailable`] if the store cannot
-    /// write.
+    /// state.
     fn erase_resident_key(&mut self, key_id: [u8; 16]) -> Result<(), ResidentKeyStoreErrorV1>;
 
     /// The row of one key.
     ///
     /// # Errors
-    /// Returns [`ResidentKeyStoreErrorV1::Damaged`] for a row that does not decode
-    /// and [`ResidentKeyStoreErrorV1::Unavailable`] if the store cannot read.
+    /// Returns the errors of any read.
     fn resident_key(
         &self,
         key_id: [u8; 16],
@@ -298,38 +478,130 @@ pub trait ResidentKeyStorePortV1 {
     /// The rows of one holder's keys in `state`, ascending by key id.
     ///
     /// # Errors
-    /// Returns [`ResidentKeyStoreErrorV1::Damaged`] if any key row does not decode
-    /// and [`ResidentKeyStoreErrorV1::Unavailable`] if the store cannot read.
+    /// Returns the errors of any read.
     fn resident_keys(
         &self,
         holder: ResidentHolderV1,
         state: ResidentKeyStateV1,
     ) -> Result<Vec<ResidentKeyRowV1>, ResidentKeyStoreErrorV1>;
 
-    /// Note a holder's key file id as the last one, with its confirmed number.
+    /// Note a holder's key file id as the last one, with its confirmed number,
+    /// and the erasures and grants that are now logged.
     ///
-    /// The number is that of the last confirmed copy. Without one, a number
-    /// noted before is kept.
+    /// Without a number, one noted before is kept. Each logged erasure takes
+    /// away the withdrawal notes of its person that are earlier than the
+    /// higher of its two times.
     ///
     /// # Errors
-    /// Returns [`ResidentKeyStoreErrorV1::ZeroId`] for a file id of zeros,
-    /// [`ResidentKeyStoreErrorV1::NumberLowered`] for a number below the one noted
-    /// under this file id, and [`ResidentKeyStoreErrorV1::Unavailable`] if the
-    /// store cannot write.
+    /// Returns [`ResidentKeyStoreErrorV1::ZeroId`] for a file id of zeros and
+    /// [`ResidentKeyStoreErrorV1::NumberLowered`] for a number below the one
+    /// noted under this file id.
     fn note_resident_key_file(
         &mut self,
         holder: ResidentHolderV1,
-        file_id: [u8; 16],
-        number: Option<NonZeroU64>,
+        note: &ResidentFileNoteV1,
     ) -> Result<(), ResidentKeyStoreErrorV1>;
 
     /// Every file id noted for a holder, the last noted one first.
     ///
     /// # Errors
-    /// Returns [`ResidentKeyStoreErrorV1::Damaged`] for a row that does not decode
-    /// and [`ResidentKeyStoreErrorV1::Unavailable`] if the store cannot read.
+    /// Returns the errors of any read.
     fn resident_key_files(
         &self,
         holder: ResidentHolderV1,
     ) -> Result<Vec<ResidentNotedFileV1>, ResidentKeyStoreErrorV1>;
+
+    /// Raise the highest time to `time`. It never goes down.
+    ///
+    /// # Errors
+    /// Returns the errors of any write.
+    fn raise_resident_highest_time(
+        &mut self,
+        time: WallTime,
+    ) -> Result<(), ResidentKeyStoreErrorV1>;
+
+    /// Note a withdrawn permission. Noting it again changes nothing.
+    ///
+    /// # Errors
+    /// Returns [`ResidentKeyStoreErrorV1::Conflict`] if the grant has another
+    /// note.
+    fn note_resident_withdrawal(
+        &mut self,
+        withdrawn: &ResidentWithdrawnV1,
+    ) -> Result<(), ResidentKeyStoreErrorV1>;
+
+    /// Note an erasure to be repeated, with the erasures of its person and
+    /// class that are frozen now. Noting it again changes nothing.
+    ///
+    /// # Errors
+    /// Returns [`ResidentKeyStoreErrorV1::Conflict`] if the request has another
+    /// note.
+    fn note_resident_erasure_to_repeat(
+        &mut self,
+        note: &ResidentRepeatNoteV1,
+    ) -> Result<(), ResidentKeyStoreErrorV1>;
+
+    /// Take away the note of an erasure to be repeated, once another has
+    /// repeated it. A missing note stays missing.
+    ///
+    /// Another erasure repeats it if it is of the same person and class, was
+    /// not frozen when the note was written, and has its first receipt.
+    ///
+    /// # Errors
+    /// Returns [`ResidentKeyStoreErrorV1::NotRepeated`] while no erasure does.
+    fn end_resident_erasure_to_repeat(
+        &mut self,
+        request: ErasureReferenceV1,
+    ) -> Result<(), ResidentKeyStoreErrorV1>;
+
+    /// End a room's retention: its rows that are not destroyed become
+    /// `destruction-pending`, and the time of the ending is noted with their
+    /// key ids.
+    ///
+    /// A room whose ending is noted keeps the first one. A room without such a
+    /// key has nothing to note.
+    ///
+    /// # Errors
+    /// Returns the errors of any write.
+    fn end_resident_room_retention(
+        &mut self,
+        room: EntityId,
+    ) -> Result<Option<ResidentRetentionEndV1>, ResidentKeyStoreErrorV1>;
+
+    /// Append the `consent.revoked.v1` that ends a `remember` grant and note
+    /// the time of that ending, in one transaction.
+    ///
+    /// The append is that of
+    /// [`EventStore::append_unshared_consent_revocation`](crate::EventStore),
+    /// with its checks.
+    ///
+    /// # Errors
+    /// Returns [`CoreError::Storage`] if the draft names no grant on the
+    /// Timeline or the time cannot be noted, and the errors of the append.
+    fn append_resident_grant_ending(
+        &mut self,
+        timeline: TimelineId,
+        draft: &EventDraft,
+        permit: ConsentAppendPermit,
+        cleanup_scope: AppendDedupScope,
+    ) -> Result<Vec<Event>, CoreError>;
+
+    /// What the store knows for one holder's start check.
+    ///
+    /// # Errors
+    /// Returns the errors of any read.
+    fn resident_start_facts(
+        &self,
+        query: &ResidentStartQueryV1,
+    ) -> Result<ResidentStartFactsV1, ResidentKeyStoreErrorV1>;
+
+    /// Carry out the store actions of a start check, all or none. The highest
+    /// time is raised first.
+    ///
+    /// # Errors
+    /// Returns the errors of the single writes that it is made of.
+    fn apply_resident_start(
+        &mut self,
+        actions: &ResidentStartActionsV1,
+    ) -> Result<(), ResidentKeyStoreErrorV1>;
 }

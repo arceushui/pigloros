@@ -11346,7 +11346,8 @@ impl ErasurePersistencePortV1 for SqliteStore {
         self.conn
             .execute_batch(immediate_begin_sql())
             .map_err(|_| ErasureErrorV1::ReceiptCommitFailed)?;
-        let result = apply_sqlite_erasure_cas(&self.conn, &mutation);
+        let result = apply_sqlite_erasure_cas(&self.conn, &mutation)
+            .and_then(|outcome| self.note_resident_freeze_time(&mutation).map(|()| outcome));
         let result = finish_erasure_transaction(&self.conn, result);
         self.invalidate_inventory_generation_after_cas(result);
         result

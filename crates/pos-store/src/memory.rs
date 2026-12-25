@@ -418,8 +418,8 @@ pub struct MemoryStore {
     gateway_revisions: gateway_revision::MemoryGatewayRevisionsV1,
     /// The operator's Local erasure admissions record (#1408).
     erasure_admissions: pos_core::ErasureAdmissionsStateV1,
-    /// Host-owned resident key rows and noted key files.
-    resident_rows: resident_keys::MemoryResidentRowsV1,
+    /// Host-owned records about resident keys.
+    resident_records: resident_keys::MemoryResidentRecordsV1,
     hasher: Box<dyn Hasher>,
     clock: Box<dyn AdmissionClock>,
 }
@@ -899,7 +899,7 @@ impl MemoryStore {
             mode_binding: gateway_mode_binding::MemoryGatewayModeStateV1::default(),
             gateway_revisions: gateway_revision::MemoryGatewayRevisionsV1::default(),
             erasure_admissions: pos_core::ErasureAdmissionsStateV1::Open,
-            resident_rows: resident_keys::MemoryResidentRowsV1::default(),
+            resident_records: resident_keys::MemoryResidentRecordsV1::default(),
             hasher,
             clock: Box::new(SystemAdmissionClock),
         }
@@ -4428,7 +4428,14 @@ impl ErasurePersistencePortV1 for MemoryStore {
                 StoredErasureManifestV1::new(*digest, bytes.clone()).map(|stored| stored.digest())
             })
             .transpose()
-            .and_then(|current_digest| apply_memory_erasure_cas(self, &mutation, current_digest));
+            .and_then(|current_digest| {
+                let records = self.records_with_freeze_time(&mutation)?;
+                let outcome = apply_memory_erasure_cas(self, &mutation, current_digest)?;
+                if let Some(records) = records {
+                    self.resident_records = records;
+                }
+                Ok(outcome)
+            });
         self.invalidate_inventory_generation_after_cas(result);
         result
     }

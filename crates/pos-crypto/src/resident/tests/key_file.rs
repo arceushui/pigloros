@@ -3,7 +3,7 @@ use ciborium::Value;
 use pos_core::{ResidentHolderV1, ResidentRoleV1, WallTime};
 
 use super::{
-    all, broken_shared_rules, bytes_of, entry, expected_error, hex, push, put, repeat, swap,
+    all, broken_shared_rules, bytes_of, entry, expected_error, hex, items, push, put, repeat, swap,
     to_bytes, to_value, uint, vector_file, Change, TestResult, FILE_KEY, FILE_NONCE, T,
 };
 use crate::resident::key_file::{
@@ -316,6 +316,212 @@ fn a_shared_part_alone_follows_the_same_rules() -> TestResult {
     Ok(())
 }
 
+fn pop(path: &'static [usize]) -> Change {
+    Box::new(move |value| items(value, path)?.pop().map(drop).ok_or("no such item"))
+}
+
+/// The file itself, its magic and version, and every element of the shared
+/// part, by its path from the root of `RKF1`, with one entry of each of the
+/// three kinds in the log.
+const SHARED_ELEMENTS: &[&[usize]] = &[
+    &[],
+    &[0],
+    &[1],
+    &[2],
+    &[2, 0],
+    &[2, 1],
+    &[2, 2],
+    &[2, 3],
+    &[2, 4],
+    &[2, 5],
+    &[2, 5, 0],
+    &[2, 5, 0, 0],
+    &[2, 5, 0, 1],
+    &[2, 5, 0, 2],
+    &[2, 6],
+    &[2, 6, 0],
+    &[2, 6, 0, 0],
+    &[2, 6, 0, 1],
+    &[2, 6, 0, 2],
+    &[2, 6, 0, 3],
+    &[2, 6, 0, 4],
+    &[2, 6, 0, 5],
+    &[2, 6, 0, 6],
+    &[2, 6, 0, 6, 0],
+    &[2, 6, 0, 6, 1],
+    &[2, 6, 0, 7],
+    &[2, 6, 0, 8],
+    &[2, 6, 1],
+    &[2, 6, 1, 0],
+    &[2, 6, 1, 1],
+    &[2, 6, 1, 2],
+    &[2, 6, 1, 3],
+    &[2, 6, 1, 4],
+    &[2, 6, 1, 4, 0],
+    &[2, 6, 2],
+    &[2, 6, 2, 0],
+    &[2, 6, 2, 1],
+    &[2, 6, 2, 2],
+    &[2, 6, 2, 3],
+    &[2, 6, 2, 4],
+    &[2, 6, 2, 5],
+    &[2, 6, 2, 6],
+    &[2, 6, 2, 7],
+    &[2, 7],
+    &[2, 8],
+];
+
+/// Every element of the host part, likewise. The list of begun copies is empty
+/// in the vector file, so its members have cases of their own.
+const HOST_ELEMENTS: &[&[usize]] = &[
+    &[3],
+    &[3, 0],
+    &[3, 0, 0],
+    &[3, 0, 0, 0],
+    &[3, 0, 0, 1],
+    &[3, 0, 0, 2],
+    &[3, 1],
+    &[3, 1, 0],
+    &[3, 2],
+    &[3, 2, 0],
+    &[3, 2, 1],
+    &[3, 3],
+    &[3, 4],
+    &[3, 4, 0],
+    &[3, 5],
+    &[3, 5, 0],
+    &[3, 5, 0, 0],
+    &[3, 5, 0, 1],
+    &[3, 6],
+    &[3, 7],
+    &[3, 7, 0],
+    &[3, 7, 1],
+    &[3, 8],
+    &[3, 9],
+    &[3, 9, 0],
+    &[3, 9, 1],
+];
+
+#[test]
+fn an_element_of_another_type_is_refused() -> TestResult {
+    // No layout holds a text string, so it is of another type everywhere.
+    let text = || Value::Text("x".to_owned());
+    for path in SHARED_ELEMENTS.iter().chain(HOST_ELEMENTS) {
+        let read = read_changed(&put(path, text()))?.map(|_| ());
+        assert_eq!(read, Err(ResidentErrorV1::InvalidEncoding), "{path:?}");
+    }
+    let note = |number, digest| Value::Array(vec![Value::Array(vec![number, digest])]);
+    let members: [(&'static [usize], Value); 4] = [
+        (&[2, 6, 2, 4], Value::Array(vec![text()])),
+        (&[3, 3], Value::Array(vec![text()])),
+        (&[3, 3], note(text(), bytes_of(1, 32))),
+        (&[3, 3], note(uint(5), text())),
+    ];
+    for (path, value) in members {
+        let read = read_changed(&put(path, value))?.map(|_| ());
+        assert_eq!(read, Err(ResidentErrorV1::InvalidEncoding), "{path:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn short_content_is_refused() -> TestResult {
+    let strings: [(&'static [usize], usize); 15] = [
+        (&[2, 0], 3),
+        (&[2, 3], 15),
+        (&[2, 5, 0, 0], 15),
+        (&[2, 5, 0, 2], 31),
+        (&[2, 6, 0, 3], 15),
+        (&[2, 6, 0, 4], 15),
+        (&[2, 6, 0, 7], 31),
+        (&[2, 6, 2, 5], 15),
+        (&[2, 6, 2, 6], 31),
+        (&[2, 8], 4),
+        (&[3, 1, 0], 15),
+        (&[3, 2, 1], 31),
+        (&[3, 4, 0], 15),
+        (&[3, 9, 0], 31),
+        (&[3, 9, 1], 31),
+    ];
+    for (path, length) in strings {
+        let read = read_changed(&put(path, bytes_of(1, length)))?.map(|_| ());
+        assert_eq!(read, Err(ResidentErrorV1::InvalidEncoding), "{path:?}");
+    }
+    let arrays: [&'static [usize]; 12] = [
+        &[],
+        &[2],
+        &[2, 5, 0],
+        &[2, 6, 0],
+        &[2, 6, 0, 6],
+        &[2, 6, 1],
+        &[2, 6, 2],
+        &[3],
+        &[3, 2],
+        &[3, 5, 0],
+        &[3, 7],
+        &[3, 9],
+    ];
+    for path in arrays {
+        let read = read_changed(&pop(path))?.map(|_| ());
+        assert_eq!(read, Err(ResidentErrorV1::InvalidEncoding), "{path:?}");
+    }
+    let plaintext = vector_file()?.plaintext()?;
+    let cut = &plaintext[..plaintext.len() - 1];
+    let read = open(&encrypt(0, cut)?).map(|_| ());
+    assert_eq!(read, Err(ResidentErrorV1::InvalidEncoding));
+    let mut trailing = encode_shared(&vector_file()?.shared).to_vec();
+    trailing.push(0);
+    let read = decode_shared(&trailing).map(|_| ());
+    assert_eq!(read, Err(ResidentErrorV1::InvalidEncoding));
+    Ok(())
+}
+
+#[test]
+fn a_broken_envelope_of_the_key_file_is_refused() -> TestResult {
+    let sealed = vector_file()?.seal_with_nonce(&FILE_KEY, &FILE_NONCE)?;
+    let text = || Value::Text("x".to_owned());
+    let encoding = ResidentErrorV1::InvalidEncoding;
+    let cases: Vec<(Change, ResidentErrorV1)> = vec![
+        (put(&[], text()), encoding),
+        (put(&[0], text()), encoding),
+        (put(&[1], text()), encoding),
+        (put(&[2], text()), encoding),
+        (put(&[2], uint(2)), ResidentErrorV1::InvalidField),
+        (put(&[3], text()), encoding),
+        (put(&[3], bytes_of(1, 11)), encoding),
+        (put(&[4], text()), encoding),
+        (put(&[4], bytes_of(1, 15)), ResidentErrorV1::InvalidField),
+        (
+            put(&[4], bytes_of(1, 16)),
+            ResidentErrorV1::AuthenticationFailed,
+        ),
+        (pop(&[]), encoding),
+        (push(&[], uint(0)), encoding),
+    ];
+    for (index, (change, error)) in cases.iter().enumerate() {
+        let mut value = to_value(&sealed)?;
+        change(&mut value)?;
+        let read = open(&to_bytes(&value)?).map(|_| ());
+        assert_eq!(read, Err(*error), "case {index}");
+    }
+    let mut trailing = sealed.clone();
+    trailing.push(0);
+    for bytes in [&sealed[..sealed.len() - 1], &trailing] {
+        assert_eq!(open(bytes).map(|_| ()), Err(encoding));
+    }
+    Ok(())
+}
+
+#[test]
+fn the_gateway_holds_person_data_keys() -> TestResult {
+    let mut file = vector_file()?;
+    file.shared.keys[0].role = ResidentRoleV1::PersonData;
+    let read = open(&file.seal(&FILE_KEY)?)?;
+    assert_eq!(read.shared.keys[0].role, ResidentRoleV1::PersonData);
+    assert_eq!(ResidentRoleV1::PersonData.code(), 4);
+    Ok(())
+}
+
 #[test]
 fn what_the_rules_allow_is_accepted() -> TestResult {
     let no_backup: Change = all(vec![
@@ -498,8 +704,9 @@ fn a_file_holds_at_most_65536_keys() -> TestResult {
     Ok(())
 }
 
-/// Fills the file with notes of begun copies, 36 bytes each, and retention
-/// keys, 17 bytes each, to exactly `length` bytes.
+/// Adds notes of begun copies, 36 bytes each, and retention keys, 17 bytes
+/// each, that fill the file to `length` bytes. The fixed part of the log entry
+/// that holds the keys comes on top.
 fn file_of_length(length: usize) -> Result<ResidentKeyFileV1, Box<dyn std::error::Error>> {
     let note = |index: usize| {
         let mut digest = [1; 32];

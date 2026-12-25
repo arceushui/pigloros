@@ -348,9 +348,13 @@ pub use repro_manifest_root::{
 };
 pub use resident_key_store::{
     ensure_resident_id_v1, ensure_standalone_resident_role_v1, ResidentEndCauseV1,
-    ResidentErasureClassV1, ResidentGrantRefV1, ResidentHolderV1, ResidentKeyAssignmentV1,
+    ResidentEndedGrantV1, ResidentErasureClassV1, ResidentErasureIdentityV1, ResidentFileNoteV1,
+    ResidentGrantRefV1, ResidentGrantStandingV1, ResidentHolderV1, ResidentKeyAssignmentV1,
     ResidentKeyRowV1, ResidentKeyStateV1, ResidentKeyStoreErrorV1, ResidentKeyStorePortV1,
-    ResidentNotedFileV1, ResidentRoleV1,
+    ResidentLogGrantV1, ResidentLoggedErasureV1, ResidentNotedFileV1, ResidentRecordV1,
+    ResidentRepeatNoteV1, ResidentRepeatV1, ResidentRetentionEndV1, ResidentRoleV1,
+    ResidentStartActionsV1, ResidentStartFactsV1, ResidentStartQueryV1, ResidentStoredErasureV1,
+    ResidentWithdrawnV1,
 };
 pub use world_artifact::{
     WorldArtifactErrorV1, WorldArtifactKeyDependencyV1, WorldArtifactKindV1,

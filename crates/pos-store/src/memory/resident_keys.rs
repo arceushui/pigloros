@@ -1,149 +1,129 @@
-//! `MemoryStore` adapter for the host-owned resident key rows.
+//! `MemoryStore` adapter for the host-owned resident key records.
 
-use std::{
-    collections::{btree_map::Entry, BTreeMap},
-    num::NonZeroU64,
-};
+use std::collections::BTreeMap;
 
 use pos_core::{
-    ensure_resident_id_v1, ensure_standalone_resident_role_v1, ResidentHolderV1,
-    ResidentKeyAssignmentV1, ResidentKeyRowV1, ResidentKeyStateV1, ResidentKeyStoreErrorV1,
-    ResidentKeyStorePortV1, ResidentNotedFileV1,
+    AppendDedupScope, ConsentAppendPermit, CoreError, ErasureErrorV1, ErasureReferenceV1, Event,
+    EventDraft, EventStore, PreparedErasureCasV1, ResidentKeyStoreErrorV1, SeqRange, TimelineId,
+    WallTime,
 };
 
 use super::MemoryStore;
+use crate::resident_keys::{ResidentHostV1, ResidentRecordsV1};
 
-/// Every resident key row and noted file of one adapter instance.
-#[derive(Debug, Default)]
-pub(super) struct MemoryResidentRowsV1 {
-    keys: BTreeMap<[u8; 16], ResidentKeyRowV1>,
-    /// Each holder's noted files, the last noted one first.
-    files: BTreeMap<ResidentHolderV1, Vec<ResidentNotedFileV1>>,
-}
+/// Every resident key record of one adapter instance, by kind and key.
+#[derive(Clone, Debug, Default)]
+pub(super) struct MemoryResidentRecordsV1(BTreeMap<(u8, Vec<u8>), Vec<u8>>);
 
-impl ResidentKeyStorePortV1 for MemoryStore {
-    fn assign_resident_key(
-        &mut self,
-        key_id: [u8; 16],
-        assignment: ResidentKeyAssignmentV1,
-        kept_out_of_copy: bool,
-    ) -> Result<(), ResidentKeyStoreErrorV1> {
-        ensure_resident_id_v1(key_id)?;
-        ensure_standalone_resident_role_v1(assignment.role())?;
-        match self.resident_rows.keys.entry(key_id) {
-            Entry::Occupied(_) => Err(ResidentKeyStoreErrorV1::Conflict),
-            Entry::Vacant(slot) => {
-                slot.insert(ResidentKeyRowV1 {
-                    key_id,
-                    assignment,
-                    kept_out_of_copy,
-                    state: ResidentKeyStateV1::Active,
-                });
-                Ok(())
-            }
-        }
+impl ResidentRecordsV1 for MemoryResidentRecordsV1 {
+    fn value(&self, kind: u8, key: &[u8]) -> Result<Option<Vec<u8>>, ResidentKeyStoreErrorV1> {
+        Ok(self.0.get(&(kind, key.to_vec())).cloned())
     }
 
-    fn advance_resident_key(
-        &mut self,
-        key_id: [u8; 16],
-        state: ResidentKeyStateV1,
-    ) -> Result<(), ResidentKeyStoreErrorV1> {
-        let row = self
-            .resident_rows
-            .keys
-            .get_mut(&key_id)
-            .ok_or(ResidentKeyStoreErrorV1::NotFound)?;
-        ensure_standalone_resident_role_v1(row.assignment.role())?;
-        if state < row.state {
-            return Err(ResidentKeyStoreErrorV1::BackwardState);
-        }
-        row.state = state;
-        Ok(())
-    }
-
-    fn erase_resident_key(&mut self, key_id: [u8; 16]) -> Result<(), ResidentKeyStoreErrorV1> {
-        let keys = &mut self.resident_rows.keys;
-        if keys
-            .get(&key_id)
-            .is_some_and(|row| row.state != ResidentKeyStateV1::Destroyed)
-        {
-            return Err(ResidentKeyStoreErrorV1::NotDestroyed);
-        }
-        keys.remove(&key_id);
-        Ok(())
-    }
-
-    fn resident_key(
-        &self,
-        key_id: [u8; 16],
-    ) -> Result<Option<ResidentKeyRowV1>, ResidentKeyStoreErrorV1> {
-        Ok(self.resident_rows.keys.get(&key_id).copied())
-    }
-
-    fn resident_keys(
-        &self,
-        holder: ResidentHolderV1,
-        state: ResidentKeyStateV1,
-    ) -> Result<Vec<ResidentKeyRowV1>, ResidentKeyStoreErrorV1> {
+    fn values(&self, kind: u8) -> Result<Vec<Vec<u8>>, ResidentKeyStoreErrorV1> {
         Ok(self
-            .resident_rows
-            .keys
-            .values()
-            .filter(|row| row.assignment.holder() == holder && row.state == state)
-            .copied()
+            .0
+            .range((kind, Vec::new())..)
+            .take_while(|((found, _), _)| *found == kind)
+            .map(|(_, value)| value.clone())
             .collect())
     }
 
-    fn note_resident_key_file(
-        &mut self,
-        holder: ResidentHolderV1,
-        file_id: [u8; 16],
-        number: Option<NonZeroU64>,
-    ) -> Result<(), ResidentKeyStoreErrorV1> {
-        ensure_resident_id_v1(file_id)?;
-        let files = self.resident_rows.files.entry(holder).or_default();
-        let position = files.iter().position(|file| file.file_id == file_id);
-        let noted = position.and_then(|index| files[index].number);
-        let kept = number.or(noted);
-        if kept < noted {
-            return Err(ResidentKeyStoreErrorV1::NumberLowered);
-        }
-        if let Some(index) = position {
-            files.remove(index);
-        }
-        files.insert(
-            0,
-            ResidentNotedFileV1 {
-                file_id,
-                number: kept,
-            },
-        );
+    fn put(&mut self, kind: u8, key: &[u8], value: &[u8]) -> Result<(), ResidentKeyStoreErrorV1> {
+        self.0.insert((kind, key.to_vec()), value.to_vec());
         Ok(())
     }
 
-    fn resident_key_files(
-        &self,
-        holder: ResidentHolderV1,
-    ) -> Result<Vec<ResidentNotedFileV1>, ResidentKeyStoreErrorV1> {
-        Ok(self
-            .resident_rows
-            .files
-            .get(&holder)
-            .cloned()
-            .unwrap_or_default())
+    fn remove(&mut self, kind: u8, key: &[u8]) -> Result<(), ResidentKeyStoreErrorV1> {
+        self.0.remove(&(kind, key.to_vec()));
+        Ok(())
     }
 }
+
+impl ResidentHostV1 for MemoryStore {
+    fn erasure_requests(&self) -> Result<Vec<ErasureReferenceV1>, ResidentKeyStoreErrorV1> {
+        Ok(self.erasure_records.keys().copied().collect())
+    }
+
+    fn timeline_events(&self, timeline: TimelineId) -> Result<Vec<Event>, CoreError> {
+        self.collect_events_in_range(timeline, SeqRange::all())
+    }
+}
+
+impl MemoryStore {
+    fn resident_read<T>(
+        &self,
+        read: impl FnOnce(&MemoryResidentRecordsV1, &Self) -> Result<T, ResidentKeyStoreErrorV1>,
+    ) -> Result<T, ResidentKeyStoreErrorV1> {
+        read(&self.resident_records, self)
+    }
+
+    /// Change a copy of the records and keep it only if every step succeeded.
+    fn resident_write<T>(
+        &mut self,
+        write: impl FnOnce(&mut MemoryResidentRecordsV1, &Self) -> Result<T, ResidentKeyStoreErrorV1>,
+    ) -> Result<T, ResidentKeyStoreErrorV1> {
+        let mut records = self.resident_records.clone();
+        let written = write(&mut records, self)?;
+        self.resident_records = records;
+        Ok(written)
+    }
+
+    fn resident_reading(&mut self) -> Option<WallTime> {
+        self.clock.now().ok()
+    }
+
+    /// The records as they are after `mutation`, if it freezes its request.
+    pub(super) fn records_with_freeze_time(
+        &mut self,
+        mutation: &PreparedErasureCasV1,
+    ) -> Result<Option<MemoryResidentRecordsV1>, ErasureErrorV1> {
+        if !crate::resident_keys::freezes(mutation) {
+            return Ok(None);
+        }
+        let mut records = self.resident_records.clone();
+        let clock = &mut self.clock;
+        crate::resident_keys::note_freeze(&mut records, mutation.request(), || clock.now().ok())
+            .map_err(|_| ErasureErrorV1::ReceiptCommitFailed)?;
+        Ok(Some(records))
+    }
+
+    fn append_resident_ending(
+        &mut self,
+        timeline: TimelineId,
+        draft: &EventDraft,
+        permit: ConsentAppendPermit,
+        cleanup_scope: AppendDedupScope,
+    ) -> Result<Vec<Event>, CoreError> {
+        let reading = self.resident_reading();
+        let mut records = self.resident_records.clone();
+        crate::resident_keys::note_grant_ending(&mut records, self, timeline, draft, reading)?;
+        let events = self.append_unshared_consent_revocation(
+            timeline,
+            std::slice::from_ref(draft),
+            permit,
+            cleanup_scope,
+        )?;
+        self.resident_records = records;
+        Ok(events)
+    }
+}
+
+crate::resident_keys::resident_key_store_port!(MemoryStore);
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use pos_core::EntityId;
+    use pos_core::{
+        EntityId, ResidentKeyAssignmentV1, ResidentKeyRowV1, ResidentKeyStateV1,
+        ResidentKeyStorePortV1,
+    };
 
     use super::*;
+    use crate::resident_keys::KEY;
 
     #[test]
-    fn a_person_key_row_does_not_change_state_alone() {
+    fn a_person_key_row_does_not_change_alone() {
         let mut store = MemoryStore::new();
         let row = ResidentKeyRowV1 {
             key_id: [1; 16],
@@ -152,12 +132,31 @@ mod tests {
             },
             kept_out_of_copy: false,
             state: ResidentKeyStateV1::Active,
+            lost: false,
         };
-        store.resident_rows.keys.insert(row.key_id, row);
+        let mut bytes = Vec::new();
+        assert!(ciborium::into_writer(&row, &mut bytes).is_ok());
+        assert_eq!(store.resident_records.put(KEY, &row.key_id, &bytes), Ok(()));
+        let refused = Err(ResidentKeyStoreErrorV1::NeedsKeyRegistry);
         assert_eq!(
             store.advance_resident_key(row.key_id, ResidentKeyStateV1::DestructionPending),
-            Err(ResidentKeyStoreErrorV1::NeedsKeyRegistry)
+            refused
         );
+        assert_eq!(store.record_resident_key_lost(row.key_id), refused);
         assert_eq!(store.resident_key(row.key_id), Ok(Some(row)));
+    }
+
+    #[test]
+    fn a_record_that_does_not_decode_is_damaged() {
+        let mut store = MemoryStore::new();
+        assert_eq!(store.resident_records.put(KEY, &[1; 16], &[0xff]), Ok(()));
+        assert_eq!(
+            store.resident_key([1; 16]),
+            Err(ResidentKeyStoreErrorV1::Damaged)
+        );
+        assert_eq!(
+            store.erase_resident_key([1; 16]),
+            Err(ResidentKeyStoreErrorV1::Damaged)
+        );
     }
 }
