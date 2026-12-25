@@ -66,9 +66,13 @@ pub enum HeldMemberV1 {
     Committed {
         /// The committed generation.
         generation: CommittedGenerationV1,
-        /// The last committed Tick, when it can be proven.
-        committed_through_tick: Option<u64>,
+        /// The last committed Tick.
+        committed_through_tick: u64,
     },
+    /// A record of the member is missing, corrupt or not of the claim's plan,
+    /// which ends the claim. That is a record of its committed generation, or
+    /// a Fork state that does not decode, where a commit is unknown.
+    Lost,
 }
 
 /// The reads and record writes of one claim.
@@ -94,9 +98,6 @@ pub trait ClaimStorePortsV1: Send {
     ) -> impl Future<Output = Result<Option<ConsentStopV1>, WriteRefusalV1>> + Send;
 
     /// Read what the store holds of member `member`.
-    ///
-    /// A committed member's last Tick is null only when it truly cannot be
-    /// proven: under the Local composition that ends the run unread.
     fn held_member(
         &mut self,
         member: u8,
@@ -163,8 +164,7 @@ pub enum HostWorkV1<'a> {
 pub enum ClaimOutcomeV1 {
     /// The claim has its terminal marker.
     Marked,
-    /// A read kept being refused, or it succeeded and held a committed
-    /// member whose last Tick cannot be proven; the claim has no marker.
+    /// A read kept being refused; the claim has no marker.
     Unread,
     /// A record write kept being refused; the claim has no marker.
     Unwritten,
@@ -340,30 +340,30 @@ fn closed_failure() -> FailureV1 {
 /// The result of a member that ends on what the store holds of it.
 fn held_result(claim: Ulid, member: u8, held: HeldMemberV1, failure: FailureV1) -> MemberResultV1 {
     match held {
-        HeldMemberV1::NoChild => failed_result(claim, member, None, failure),
+        HeldMemberV1::NoChild | HeldMemberV1::Lost => failed_result(claim, member, None, failure),
         HeldMemberV1::Uncommitted { timeline_id } => {
             failed_result(claim, member, Some(timeline_id), failure)
         }
         HeldMemberV1::Committed {
             generation,
             committed_through_tick,
-        } => MemberResultV1 {
+        } => incomplete_result(
+            claim,
+            member,
+            &generation,
             committed_through_tick,
-            ..incomplete_result(claim, member, &generation, 0, None, failure)
-        },
+            None,
+            failure,
+        ),
     }
 }
 
-/// Refuse a committed generation whose last Tick cannot be proven.
-///
-/// Only the closed composition may record such a member.
-const fn prove_tick(held: &HeldMemberV1) -> Result<(), Halt> {
+/// Pass a held member on, unless a record of it is lost, which ends the whole
+/// claim as a corrupt one does.
+const fn unless_lost(held: HeldMemberV1) -> Result<HeldMemberV1, Halt> {
     match held {
-        HeldMemberV1::Committed {
-            committed_through_tick: None,
-            ..
-        } => Err(Halt::Stop(ClaimOutcomeV1::Unread)),
-        _ => Ok(()),
+        HeldMemberV1::Lost => Err(Halt::Mark(ClaimEndV1::Corrupt)),
+        held => Ok(held),
     }
 }
 
@@ -497,8 +497,7 @@ impl<P: ClaimRunPortsV1, B: BackoffV1> Claim<'_, P, B> {
     }
 
     async fn result_of(&mut self, member: u8) -> Result<MemberResultV1, Halt> {
-        let held = persist!(self, Unread, self.ports.held_member(member))?;
-        prove_tick(&held)?;
+        let held = persist!(self, Unread, self.ports.held_member(member)).and_then(unless_lost)?;
         match self.stop {
             Some(cause) => Ok(self.stopped(member, held, cause)),
             None => self.drive(member, held).await,
@@ -519,9 +518,10 @@ impl<P: ClaimRunPortsV1, B: BackoffV1> Claim<'_, P, B> {
         let outcome = match held {
             HeldMemberV1::Committed {
                 generation,
-                committed_through_tick: Some(tick),
+                committed_through_tick,
             } => {
                 let backoff = &mut *self.backoff;
+                let tick = committed_through_tick;
                 resume_member(&mut ports, backoff, self.id, member, &generation, tick).await
             }
             _ => run_member(&mut ports, &mut *self.backoff, self.id, member).await,
@@ -564,7 +564,8 @@ impl<P: ClaimStorePortsV1, B: BackoffV1> Claim<'_, P, B> {
     }
 
     async fn closed_member(&mut self, member: u8) -> Result<(), Halt> {
-        let held = self.ports.held_member(member).await.map_err(unread)?;
+        let read = self.ports.held_member(member).await.map_err(unread);
+        let held = read.and_then(unless_lost)?;
         let result = held_result(self.id, member, held, closed_failure());
         self.record(result).await
     }
