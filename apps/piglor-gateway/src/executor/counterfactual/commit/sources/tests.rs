@@ -1,4 +1,4 @@
-use std::fmt::Debug;
+use std::{fmt::Debug, io::Write as _};
 
 use pos_core::{CanonicalBytes, CoreError, ErasureRecoveryLimitsV1, EventDraft, Kind, TimelineId};
 use pos_runtime::{
@@ -22,7 +22,13 @@ use crate::{
 const PARENT: u128 = 0x07;
 
 pub fn must<T, E: Debug>(result: Result<T, E>) -> T {
-    result.unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))))
+    result.unwrap_or_else(|error| {
+        drop(writeln!(
+            std::io::stderr().lock(),
+            "fixture failure: {error:?}"
+        ));
+        std::panic::resume_unwind(Box::new(format!("{error:?}")))
+    })
 }
 
 #[must_use]
