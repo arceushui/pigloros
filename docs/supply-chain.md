@@ -213,7 +213,8 @@ with their digests unchanged, to `ghcr.io/arceushui/pigloros/base/<name>`. The
 copies are public, and public visibility cannot be undone: list only images the
 project may redistribute, unchanged. The `mirror images` workflow publishes
 `main` only: on a push that changes the list, or by hand. It never runs on
-`pull_request`.
+`pull_request`. That holds for the reviewed workflow file: a run dispatched on
+a branch uses that branch's copy of it.
 
 GitHub publishes no rate limit for GHCR.
 

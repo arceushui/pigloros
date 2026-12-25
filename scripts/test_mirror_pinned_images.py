@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -27,7 +28,20 @@ def digest_of(manifest: bytes) -> str:
 
 
 CHILD_DIGEST = digest_of(CHILD)
-MANIFEST = f'{{"manifests": [{{"digest": "{CHILD_DIGEST}"}}]}}'.encode()
+ATTESTATION = b'{"schemaVersion": 2, "layers": [], "subject": {}}'
+ATTESTATION_DIGEST = digest_of(ATTESTATION)
+CHILDREN = ((CHILD_DIGEST, CHILD), (ATTESTATION_DIGEST, ATTESTATION))
+MANIFEST = json.dumps(
+    {
+        "manifests": [
+            {"digest": CHILD_DIGEST, "platform": {"architecture": "amd64", "os": "linux"}},
+            {
+                "digest": ATTESTATION_DIGEST,
+                "platform": {"architecture": "unknown", "os": "unknown"},
+            },
+        ]
+    }
+).encode()
 DIGEST = digest_of(MANIFEST)
 APPROVED = tuple(
     mirror.Image(name, source_repository, tag, "sha256:" + digest)
@@ -102,7 +116,11 @@ def stored(reference):
 def repository(reference):
     return reference.split("@")[0] if "@" in reference else reference.rsplit(":", 1)[0]
 arguments = sys.argv[1:]
-anonymous = "DOCKER_CONFIG" in os.environ and not os.listdir(os.environ["DOCKER_CONFIG"])
+anonymous = (
+    "DOCKER_CONFIG" in os.environ
+    and not os.listdir(os.environ["DOCKER_CONFIG"])
+    and "DOCKER_AUTH_CONFIG" not in os.environ
+)
 with (registry / "calls").open("a") as calls:
     calls.write(("anonymous " if anonymous else "") + " ".join(arguments[2:]) + "\\n")
 if arguments[2] == "inspect":
@@ -169,7 +187,13 @@ class Mirror(unittest.TestCase):
 
     def put_image(self, name: str) -> None:
         self.put(source(name), MANIFEST)
-        self.put(source(name, CHILD_DIGEST), CHILD)
+        for digest, child in CHILDREN:
+            self.put(source(name, digest), child)
+
+    def put_copy(self, name: str) -> None:
+        self.put(copy(name), MANIFEST)
+        for digest, child in CHILDREN:
+            self.put(held(name, digest), child)
 
     def run_mirror(
         self, rows: str = row("ubuntu")
@@ -182,7 +206,11 @@ class Mirror(unittest.TestCase):
             check=False,
             capture_output=True,
             text=True,
-            env={"PATH": f"{self.registry}:{os.environ['PATH']}"},
+            env={
+                "PATH": f"{self.registry}:{os.environ['PATH']}",
+                # Credentials Docker would read beside its configuration.
+                "DOCKER_AUTH_CONFIG": '{"auths": {"ghcr.io": {"auth": "eDp5"}}}',
+            },
         )
         return result, (self.registry / "calls").read_text(encoding="utf-8").splitlines()
 
@@ -205,14 +233,13 @@ class Mirror(unittest.TestCase):
                 f"inspect --raw {source(name)}",
                 f"create --tag {copy(name)} {source(name)}",
                 f"inspect --raw {copy(name)}",
-                f"inspect --raw {held(name, CHILD_DIGEST)}",
+                *(f"inspect --raw {held(name, digest)}" for digest, _ in CHILDREN),
             ]
         expected += [f"anonymous inspect --raw {held(name, DIGEST)}" for name in names]
         self.assertEqual(calls, expected)
 
     def test_an_existing_copy_is_left_alone(self) -> None:
-        self.put(copy("ubuntu"), MANIFEST)
-        self.put(held("ubuntu", CHILD_DIGEST), CHILD)
+        self.put_copy("ubuntu")
         result, calls = self.run_mirror()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(any(call.startswith("create") for call in calls))
@@ -229,9 +256,21 @@ class Mirror(unittest.TestCase):
         calls = self.assert_fails("cannot tell whether")
         self.assertEqual(calls, [f"inspect --raw {copy('ubuntu')}"])
 
-    def test_an_existing_copy_without_a_child_fails(self) -> None:
-        self.put(copy("ubuntu"), MANIFEST)
-        self.assert_fails(f"cannot read {held('ubuntu', CHILD_DIGEST)}")
+    def test_an_existing_copy_without_any_one_child_fails(self) -> None:
+        for digest, _ in CHILDREN:
+            with self.subTest(digest=digest):
+                self.put_copy("ubuntu")
+                (self.registry / held("ubuntu", digest).replace("/", "_")).unlink()
+                self.assert_fails(f"cannot read {held('ubuntu', digest)}")
+
+    def test_a_child_with_other_content_fails(self) -> None:
+        for digest, _ in CHILDREN:
+            with self.subTest(digest=digest):
+                self.put_copy("ubuntu")
+                self.put(held("ubuntu", digest), OTHER)
+                self.assert_fails(
+                    f"{held('ubuntu', digest)} is {digest_of(OTHER)}, not the listed {digest}"
+                )
 
     def test_a_new_copy_without_a_child_fails(self) -> None:
         self.put_image("ubuntu")
@@ -272,7 +311,34 @@ class Mirror(unittest.TestCase):
         self.assert_fails(f"not the listed {DIGEST}")
 
 
+# What `docker buildx imagetools inspect` printed against a registry answering
+# each status, with the reference replaced.
+HEAD = "ERROR: unexpected status from HEAD request to https://ghcr.io/v2/a/manifests/1: "
+ABSENT_REFERENCE = "ghcr.io/arceushui/pigloros/base/ubuntu:24.04-224a1869083a"
+ERRORS = {
+    "GHCR, package that does not exist": (True, f"ERROR: {ABSENT_REFERENCE}: not found"),
+    "404 MANIFEST_UNKNOWN": (True, f"ERROR: {ABSENT_REFERENCE}: not found"),
+    "404 NAME_UNKNOWN": (True, f"ERROR: {ABSENT_REFERENCE}: not found"),
+    "401": (False, HEAD + "401 Unauthorized"),
+    "403": (False, HEAD + "403 Forbidden"),
+    "429": (False, HEAD + "429 Too Many Requests"),
+    "500": (False, HEAD + "500 Internal Server Error"),
+    "another reference not found": (False, "ERROR: ghcr.io/other/image:1: not found"),
+    "a missing credential helper": (
+        False,
+        'error getting credentials - err: exec: "docker-credential-x": '
+        "executable file not found in $PATH",
+    ),
+    "a bare manifest unknown": (False, "ERROR: manifest unknown: manifest unknown"),
+}
+
+
 class Policy(unittest.TestCase):
+    def test_only_a_404_on_the_reference_means_absent(self) -> None:
+        for name, (absent, error) in ERRORS.items():
+            with self.subTest(name=name):
+                self.assertIs(mirror.is_absent(ABSENT_REFERENCE, error), absent)
+
     def test_exactly_the_approved_images_are_listed(self) -> None:
         # Everything listed becomes public for good: a new row is a reviewed
         # edit here too.

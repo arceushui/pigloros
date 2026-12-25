@@ -98,7 +98,8 @@ def digest_of(manifest: bytes) -> str:
 
 def is_absent(reference: str, error: str) -> bool:
     """Whether Docker's error says that the registry has no such manifest."""
-    return f"{reference}: not found" in error or "manifest unknown" in error.lower()
+    # Docker prints this for a 404, whichever error code the registry sends.
+    return f"{reference}: not found" in error
 
 
 def read_manifest(reference: str, environment: dict[str, str] | None = None) -> bytes:
@@ -149,6 +150,7 @@ def require_public(images: list[Image]) -> None:
     with tempfile.TemporaryDirectory() as empty:
         # An empty Docker configuration holds no credentials.
         environment = {**os.environ, "DOCKER_CONFIG": empty}
+        environment.pop("DOCKER_AUTH_CONFIG", None)
         for image in images:
             reference = f"{image.repository}@{image.digest}"
             try:
