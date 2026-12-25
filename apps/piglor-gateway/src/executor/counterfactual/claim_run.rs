@@ -170,7 +170,8 @@ pub enum ClaimOutcomeV1 {
     Unwritten,
     /// The store's mode binding is stale: stop the process.
     StaleStopped,
-    /// The host is poisoned: stop every member.
+    /// The host is poisoned or the consent read authority is fenced: write
+    /// nothing and stop every member.
     PoisonedStopped,
     /// No handler is registered for this claim.
     Unhandled,
