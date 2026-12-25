@@ -343,7 +343,7 @@ and four libtest harness threads. These four configured harness
 slots are not a hard CPU or process limit. The shards retain the full
 selection and the existing 60-minute watchdog, 240-second Test limit and
 600-second Build limit; they do not omit slow tests or extend their deadlines.
-A separate `mutation-baseline` first runs the full unmutated workspace with all features,
+A separate `mutation-baseline` runs the full unmutated workspace with all features,
 the locked dependency graph, and the same pinned nightly and libtest arguments
 as the shards. Stable core tests cannot prove the nightly-only harness. It runs
 beside the shards, and the fan-in rejects their results unless it passes. Every
