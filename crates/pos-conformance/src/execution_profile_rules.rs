@@ -128,6 +128,9 @@ pub enum ExecutionProfileRuleErrorV1 {
     /// One scope names two trust anchors.
     #[error("one scope has two trust anchors")]
     AnchorMismatch,
+    /// Two scopes name the same trust anchor.
+    #[error("two scopes share one trust anchor")]
+    AnchorShared,
     /// The rows name more than one source identity.
     #[error("table rows have different source identities")]
     SourceIdentityMismatch,
@@ -635,6 +638,14 @@ fn check_shared_values(tuples: &[DeploymentTupleV1<'_>]) -> RuleResult {
                 .all(|right| left.scope != right.scope || left.anchor == right.anchor)
         }),
         ExecutionProfileRuleErrorV1::AnchorMismatch,
+    )?;
+    require(
+        tuples.iter().all(|left| {
+            tuples
+                .iter()
+                .all(|right| left.scope == right.scope || left.anchor != right.anchor)
+        }),
+        ExecutionProfileRuleErrorV1::AnchorShared,
     )
 }
 
