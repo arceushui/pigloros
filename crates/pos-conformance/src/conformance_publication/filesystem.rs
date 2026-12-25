@@ -10,8 +10,8 @@
 //!
 //! A writer holds an exclusive operating-system lock on the `STORE` marker file and a second one
 //! is refused with `StoreWriterBusy` without waiting. Its holder unlocks it when dropping it, and
-//! it ends with its process. Readers take no lock. A new store needs none: nothing can open it before
-//! the one atomic rename that publishes it, which never replaces an existing directory.
+//! it ends with its process. Readers take no lock. A new store needs none: nothing can open it
+//! before the one atomic rename that publishes it, which never replaces an existing directory.
 //!
 //! Writers need a local file system: NFS refuses an exclusive lock on the read-only marker, so
 //! every write there fails with `StoreRead`. Where file locks are mandatory, as on Windows, a
