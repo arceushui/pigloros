@@ -51,7 +51,9 @@ pub const fn refusal_of(error: ErasureHostErrorV1) -> WriteRefusalV1 {
     }
 }
 
-const fn read_refusal(error: ConsentSnapshotReadErrorV1<ErasureHostErrorV1>) -> WriteRefusalV1 {
+pub(super) const fn read_refusal(
+    error: ConsentSnapshotReadErrorV1<ErasureHostErrorV1>,
+) -> WriteRefusalV1 {
     match error {
         ConsentSnapshotReadErrorV1::Host(error) | ConsentSnapshotReadErrorV1::Read(error) => {
             refusal_of(error)
