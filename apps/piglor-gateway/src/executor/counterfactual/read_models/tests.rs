@@ -1024,6 +1024,24 @@ fn a_marker_that_is_not_the_claims_own_is_corrupt() {
 }
 
 #[test]
+fn a_marker_is_bound_by_both_its_entity_and_its_claim() {
+    let mut fixture = Fixture::fork();
+    fixture.mark(MemberStateV1::Failed, None);
+    let events = must(scan_requests(&mut fixture.sources.host)).events;
+    let marker = must(events.last().ok_or("no marker")).clone();
+    let other = Ulid::from(1_u128);
+    let own = fixture.marker(MemberStateV1::Failed, None);
+    let corrupt = Some(CounterfactualReadErrorV1::Corrupt);
+    assert_eq!(bound_marker(&marker, fixture.claim, entity()), Ok(own));
+    assert_eq!(bound_marker(&marker, other, entity()).err(), corrupt);
+    let elsewhere = EntityId::from_ulid(other);
+    assert_eq!(
+        bound_marker(&marker, fixture.claim, elsewhere).err(),
+        corrupt
+    );
+}
+
+#[test]
 fn a_second_marker_is_corrupt() {
     let mut fixture = Fixture::fork();
     let result = fixture.failed(0, "append-conflict");
