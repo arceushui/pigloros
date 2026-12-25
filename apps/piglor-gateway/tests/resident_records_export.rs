@@ -60,7 +60,7 @@ fn exchanges() -> [Exchange; 5] {
         get(format!("/v1/me/exports/{UNKNOWN}"), StatusCode::NOT_FOUND),
         get(
             format!("/v1/me/exports/{UNKNOWN}/members/0"),
-            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
         ),
         get(
             format!("/v1/timelines/{UNKNOWN}/events"),

@@ -1069,7 +1069,7 @@ async fn serve_gateway(
     // listener is bound and stop before the executor drains.
     let driver = LocalErasureDriverTaskV1::spawn(&gateway, erasure);
     let maintenance = spawn_receipt_maintenance(&gateway, held);
-    announce_listening(addr);
+    announce_listening(listener.local_addr().unwrap_or(addr));
     let serve_result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_or_stale(shutdown, mode))
         .await;
