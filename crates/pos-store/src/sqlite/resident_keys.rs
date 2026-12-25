@@ -1,383 +1,141 @@
-//! `SQLite` adapter for the host-owned resident key rows.
+//! `SQLite` adapter for the host-owned resident key records.
 //!
-//! Two tables sit beside the other host-owned records: one row per key, and
-//! the key file ids noted for each holder. Every write is one statement, so it
-//! is atomic on its own and joins a transaction that the caller already holds.
-//! The port writes run under `synchronous=FULL`.
-
-use std::num::NonZeroU64;
+//! One table sits beside the other host-owned records. A port write is one
+//! immediate transaction under `synchronous=FULL`.
 
 use pos_core::{
-    ensure_resident_id_v1, ensure_standalone_resident_role_v1, error::CoreError, EntityId, EventId,
-    Hash, ResidentGrantRefV1, ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyRowV1,
-    ResidentKeyStateV1, ResidentKeyStoreErrorV1, ResidentKeyStorePortV1, ResidentNotedFileV1,
-    ResidentRoleV1, TimelineId,
+    error::CoreError, AppendDedupScope, ConsentAppendPermit, ErasureReferenceV1, Event, EventDraft,
+    EventStore, ResidentKeyStoreErrorV1, SeqRange, TimelineId, WallTime,
 };
-use rusqlite::{params, Connection, Params, Row};
-use ulid::Ulid;
+use rusqlite::{params, Connection, OptionalExtension};
 
-use super::{SqliteSchemaColumn, SqliteSchemaTable, SqliteStore};
+use super::{
+    finish_transaction, immediate_begin_sql, SqliteSchemaColumn, SqliteSchemaTable, SqliteStore,
+};
+use crate::resident_keys::{ResidentHostV1, ResidentRecordsV1};
 
-const fn key_column(name: &'static str, kind: &'static str) -> SqliteSchemaColumn {
+const fn column(name: &'static str, kind: &'static str, primary_key: bool) -> SqliteSchemaColumn {
     SqliteSchemaColumn {
         name,
         kind,
         not_null: true,
-        primary_key: true,
+        primary_key,
     }
 }
 
-const fn required_column(name: &'static str, kind: &'static str) -> SqliteSchemaColumn {
-    SqliteSchemaColumn {
-        name,
-        kind,
-        not_null: true,
-        primary_key: false,
-    }
-}
+/// The resident key record table, created and validated exactly.
+pub(super) const RESIDENT_KEY_SCHEMA_TABLES: &[SqliteSchemaTable] = &[SqliteSchemaTable {
+    name: "resident_records",
+    columns_query: "PRAGMA table_info(resident_records)",
+    columns: &[
+        column("kind", "INTEGER", true),
+        column("record_key", "BLOB", true),
+        column("record", "BLOB", false),
+    ],
+    constraints: &["CHECK (kind BETWEEN 0 AND 9)"],
+}];
 
-const fn optional_column(name: &'static str, kind: &'static str) -> SqliteSchemaColumn {
-    SqliteSchemaColumn {
-        name,
-        kind,
-        not_null: false,
-        primary_key: false,
-    }
-}
-
-/// The two resident key tables, created and validated exactly.
-pub(super) const RESIDENT_KEY_SCHEMA_TABLES: &[SqliteSchemaTable] = &[
-    SqliteSchemaTable {
-        name: "resident_key_rows",
-        columns_query: "PRAGMA table_info(resident_key_rows)",
-        columns: &[
-            key_column("key_id", "BLOB"),
-            required_column("role", "INTEGER"),
-            optional_column("room", "BLOB"),
-            optional_column("person", "BLOB"),
-            optional_column("grant_timeline", "BLOB"),
-            optional_column("grant_event", "BLOB"),
-            optional_column("grant_digest", "BLOB"),
-            required_column("kept_out", "INTEGER"),
-            required_column("state", "INTEGER"),
-        ],
-        constraints: &[
-            "CHECK (length(key_id) = 16 AND key_id <> zeroblob(16))",
-            "CHECK (role BETWEEN 0 AND 4)",
-            "CHECK ((room IS NULL) = (role = 4))",
-            "CHECK ((person IS NULL) = (role < 2))",
-            "CHECK ((grant_timeline IS NULL) = (role <> 3))",
-            "CHECK ((grant_event IS NULL) = (role <> 3))",
-            "CHECK ((grant_digest IS NULL) = (role <> 3))",
-            "CHECK (length(room) = 16)",
-            "CHECK (length(person) = 16)",
-            "CHECK (length(grant_timeline) = 16)",
-            "CHECK (length(grant_event) = 16)",
-            "CHECK (length(grant_digest) = 32)",
-            "CHECK (kept_out IN (0, 1))",
-            "CHECK (state IN (0, 1, 2))",
-        ],
-    },
-    SqliteSchemaTable {
-        name: "resident_key_files",
-        columns_query: "PRAGMA table_info(resident_key_files)",
-        columns: &[
-            key_column("holder", "INTEGER"),
-            key_column("file_id", "BLOB"),
-            optional_column("number", "BLOB"),
-            required_column("noted", "INTEGER"),
-        ],
-        constraints: &[
-            "CHECK (holder IN (0, 1))",
-            "CHECK (length(file_id) = 16 AND file_id <> zeroblob(16))",
-            "CHECK (length(number) = 8 AND number <> zeroblob(8))",
-            "UNIQUE (holder, noted)",
-        ],
-    },
-];
-
-const SELECT_KEYS: &str = "SELECT key_id, role, room, person, grant_timeline, grant_event,
-    grant_digest, kept_out, state FROM resident_key_rows";
-
-/// The raw columns of one key row, in the order of [`SELECT_KEYS`].
-type KeyColumns = (
-    [u8; 16],
-    u8,
-    Option<[u8; 16]>,
-    Option<[u8; 16]>,
-    Option<[u8; 16]>,
-    Option<[u8; 16]>,
-    Option<[u8; 32]>,
-    u8,
-    u8,
-);
-
-/// A column of the wrong type or size is damage, anything else unavailability.
+/// A column of the wrong type is damage, anything else unavailability.
 const fn storage_error(error: &rusqlite::Error) -> ResidentKeyStoreErrorV1 {
     match error {
-        rusqlite::Error::FromSqlConversionFailure(..)
-        | rusqlite::Error::IntegralValueOutOfRange(..)
-        | rusqlite::Error::InvalidColumnType(..) => ResidentKeyStoreErrorV1::Damaged,
+        rusqlite::Error::InvalidColumnType(..) => ResidentKeyStoreErrorV1::Damaged,
         _ => ResidentKeyStoreErrorV1::Unavailable,
     }
 }
 
-/// Run one statement and return how many rows it changed.
-fn execute(
-    conn: &Connection,
-    statement: &str,
-    values: impl Params,
-) -> Result<usize, ResidentKeyStoreErrorV1> {
-    conn.execute(statement, values)
-        .map_err(|error| storage_error(&error))
+fn core_storage(error: &rusqlite::Error) -> CoreError {
+    CoreError::Storage(error.to_string())
 }
 
-/// Read every row of `query`; one that does not decode is damaged.
-fn read_all<T>(
-    conn: &Connection,
-    query: &str,
-    values: impl Params,
-    decode: fn(&Row<'_>) -> rusqlite::Result<Option<T>>,
-) -> Result<Vec<T>, ResidentKeyStoreErrorV1> {
-    conn.prepare(query)
-        .and_then(|mut statement| {
-            statement
-                .query_map(values, decode)
-                .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
-        })
-        .map_err(|error| storage_error(&error))
-        .and_then(|rows| {
-            rows.into_iter()
-                .map(|row| row.ok_or(ResidentKeyStoreErrorV1::Damaged))
-                .collect()
-        })
-}
+/// The records on one connection, inside whatever transaction it holds.
+pub(super) struct SqliteResidentRecords<'a>(pub(super) &'a Connection);
 
-const fn entity_bytes(entity: EntityId) -> [u8; 16] {
-    entity.inner().to_bytes()
-}
-
-const fn entity_of(bytes: [u8; 16]) -> EntityId {
-    EntityId::from_ulid(Ulid::from_bytes(bytes))
-}
-
-const fn grant_ref(timeline: [u8; 16], event: [u8; 16]) -> ResidentGrantRefV1 {
-    ResidentGrantRefV1 {
-        timeline: TimelineId::from_ulid(Ulid::from_bytes(timeline)),
-        event: EventId::from_ulid(Ulid::from_bytes(event)),
+impl ResidentRecordsV1 for SqliteResidentRecords<'_> {
+    fn value(&self, kind: u8, key: &[u8]) -> Result<Option<Vec<u8>>, ResidentKeyStoreErrorV1> {
+        self.0
+            .query_row(
+                "SELECT record FROM resident_records WHERE kind = ?1 AND record_key = ?2",
+                params![kind, key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| storage_error(&error))
     }
-}
 
-const fn state_code(state: ResidentKeyStateV1) -> u8 {
-    match state {
-        ResidentKeyStateV1::Active => 0,
-        ResidentKeyStateV1::DestructionPending => 1,
-        ResidentKeyStateV1::Destroyed => 2,
-    }
-}
-
-const fn state_of(code: u8) -> Option<ResidentKeyStateV1> {
-    match code {
-        0 => Some(ResidentKeyStateV1::Active),
-        1 => Some(ResidentKeyStateV1::DestructionPending),
-        2 => Some(ResidentKeyStateV1::Destroyed),
-        _ => None,
-    }
-}
-
-const fn flag_of(code: u8) -> Option<bool> {
-    match code {
-        0 => Some(false),
-        1 => Some(true),
-        _ => None,
-    }
-}
-
-/// The assignment of a row whose columns fit its role code.
-fn assignment_of(columns: &KeyColumns) -> Option<ResidentKeyAssignmentV1> {
-    let (_, code, room, person, timeline, event, digest, ..) = *columns;
-    let role = ResidentRoleV1::from_code(u64::from(code))?;
-    match (
-        role,
-        room.map(entity_of),
-        person.map(entity_of),
-        timeline,
-        event,
-        digest,
-    ) {
-        (ResidentRoleV1::Provenance, Some(room), None, None, None, None) => {
-            Some(ResidentKeyAssignmentV1::Provenance { room })
-        }
-        (ResidentRoleV1::RoomSpeech, Some(room), None, None, None, None) => {
-            Some(ResidentKeyAssignmentV1::RoomSpeech { room })
-        }
-        (ResidentRoleV1::PersonSpeech, Some(room), Some(person), None, None, None) => {
-            Some(ResidentKeyAssignmentV1::PersonSpeech { room, person })
-        }
-        (
-            ResidentRoleV1::Memory,
-            Some(room),
-            Some(person),
-            Some(timeline),
-            Some(event),
-            Some(digest),
-        ) => Some(ResidentKeyAssignmentV1::Memory {
-            room,
-            person,
-            grant: grant_ref(timeline, event),
-            grant_digest: Hash::from_bytes(digest),
-        }),
-        (ResidentRoleV1::PersonData, None, Some(person), None, None, None) => {
-            Some(ResidentKeyAssignmentV1::PersonData { person })
-        }
-        _ => None,
-    }
-}
-
-fn key_of(columns: KeyColumns) -> Option<ResidentKeyRowV1> {
-    let (key_id, .., kept_out, state) = columns;
-    Some(ResidentKeyRowV1 {
-        key_id,
-        assignment: assignment_of(&columns)?,
-        kept_out_of_copy: flag_of(kept_out)?,
-        state: state_of(state)?,
-    })
-}
-
-fn key_row(row: &Row<'_>) -> rusqlite::Result<Option<ResidentKeyRowV1>> {
-    <KeyColumns>::try_from(row).map(key_of)
-}
-
-fn read_key(
-    conn: &Connection,
-    key_id: [u8; 16],
-) -> Result<Option<ResidentKeyRowV1>, ResidentKeyStoreErrorV1> {
-    read_all(
-        conn,
-        &format!("{SELECT_KEYS} WHERE key_id = ?1"),
-        params![key_id],
-        key_row,
-    )
-    .map(|rows| rows.into_iter().next())
-}
-
-/// Store a new row.
-pub(super) fn insert_key(
-    conn: &Connection,
-    row: &ResidentKeyRowV1,
-) -> Result<(), ResidentKeyStoreErrorV1> {
-    let assignment = row.assignment;
-    let grant = assignment.grant();
-    let changed = execute(
-        conn,
-        "INSERT INTO resident_key_rows
-         (key_id, role, room, person, grant_timeline, grant_event, grant_digest, kept_out, state)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-         ON CONFLICT(key_id) DO NOTHING",
-        params![
-            row.key_id,
-            assignment.role().code(),
-            assignment.room().map(entity_bytes),
-            assignment.person().map(entity_bytes),
-            grant.map(|(grant, _)| grant.timeline.inner().to_bytes()),
-            grant.map(|(grant, _)| grant.event.inner().to_bytes()),
-            grant.map(|(_, digest)| *digest.as_bytes()),
-            row.kept_out_of_copy,
-            state_code(row.state)
-        ],
-    )?;
-    if changed == 0 {
-        return Err(ResidentKeyStoreErrorV1::Conflict);
-    }
-    Ok(())
-}
-
-/// Move a row's state forward.
-pub(super) fn advance_key(
-    conn: &Connection,
-    key_id: [u8; 16],
-    state: ResidentKeyStateV1,
-) -> Result<(), ResidentKeyStoreErrorV1> {
-    let changed = execute(
-        conn,
-        "UPDATE resident_key_rows SET state = ?2 WHERE key_id = ?1 AND state <= ?2",
-        params![key_id, state_code(state)],
-    )?;
-    if changed == 0 {
-        return Err(
-            read_key(conn, key_id)?.map_or(ResidentKeyStoreErrorV1::NotFound, |_| {
-                ResidentKeyStoreErrorV1::BackwardState
-            }),
-        );
-    }
-    Ok(())
-}
-
-/// Erase a destroyed key's row.
-pub(super) fn erase_key(
-    conn: &Connection,
-    key_id: [u8; 16],
-) -> Result<(), ResidentKeyStoreErrorV1> {
-    let changed = execute(
-        conn,
-        "DELETE FROM resident_key_rows WHERE key_id = ?1 AND state = ?2",
-        params![key_id, state_code(ResidentKeyStateV1::Destroyed)],
-    )?;
-    if changed == 0 && read_key(conn, key_id)?.is_some() {
-        return Err(ResidentKeyStoreErrorV1::NotDestroyed);
-    }
-    Ok(())
-}
-
-/// Note a holder's file id as the last one, never lowering its number.
-pub(super) fn note_file(
-    conn: &Connection,
-    holder: ResidentHolderV1,
-    file_id: [u8; 16],
-    number: Option<NonZeroU64>,
-) -> Result<(), ResidentKeyStoreErrorV1> {
-    let changed = execute(
-        conn,
-        "INSERT INTO resident_key_files (holder, file_id, number, noted)
-         VALUES (?1, ?2, ?3,
-             (SELECT COALESCE(MAX(noted), 0) + 1 FROM resident_key_files WHERE holder = ?1))
-         ON CONFLICT(holder, file_id) DO UPDATE
-         SET number = COALESCE(excluded.number, number), noted = excluded.noted
-         WHERE excluded.number IS NULL OR number IS NULL OR excluded.number >= number",
-        params![
-            holder.code(),
-            file_id,
-            number.map(|number| number.get().to_be_bytes())
-        ],
-    )?;
-    if changed == 0 {
-        return Err(ResidentKeyStoreErrorV1::NumberLowered);
-    }
-    Ok(())
-}
-
-fn file_row(row: &Row<'_>) -> rusqlite::Result<Option<ResidentNotedFileV1>> {
-    <([u8; 16], Option<[u8; 8]>)>::try_from(row).map(|(file_id, number)| {
-        number
-            .map_or(Some(None), |bytes| {
-                NonZeroU64::new(u64::from_be_bytes(bytes)).map(Some)
+    fn values(&self, kind: u8) -> Result<Vec<Vec<u8>>, ResidentKeyStoreErrorV1> {
+        self.0
+            .prepare("SELECT record FROM resident_records WHERE kind = ?1 ORDER BY record_key")
+            .and_then(|mut statement| {
+                statement
+                    .query_map(params![kind], |row| row.get(0))
+                    .and_then(Iterator::collect)
             })
-            .map(|number| ResidentNotedFileV1 { file_id, number })
-    })
+            .map_err(|error| storage_error(&error))
+    }
+
+    fn put(&mut self, kind: u8, key: &[u8], value: &[u8]) -> Result<(), ResidentKeyStoreErrorV1> {
+        self.0
+            .execute(
+                "INSERT INTO resident_records (kind, record_key, record) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(kind, record_key) DO UPDATE SET record = excluded.record",
+                params![kind, key, value],
+            )
+            .map(drop)
+            .map_err(|error| storage_error(&error))
+    }
+
+    fn remove(&mut self, kind: u8, key: &[u8]) -> Result<(), ResidentKeyStoreErrorV1> {
+        self.0
+            .execute(
+                "DELETE FROM resident_records WHERE kind = ?1 AND record_key = ?2",
+                params![kind, key],
+            )
+            .map(drop)
+            .map_err(|error| storage_error(&error))
+    }
 }
 
-/// Run one write under `synchronous=FULL`, then restore `NORMAL`.
+impl ResidentHostV1 for SqliteStore {
+    fn erasure_requests(&self) -> Result<Vec<ErasureReferenceV1>, ResidentKeyStoreErrorV1> {
+        self.conn
+            .prepare("SELECT request_digest FROM erasure_records ORDER BY request_digest")
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| row.get(0).map(ErasureReferenceV1::from_digest))
+                    .and_then(Iterator::collect)
+            })
+            .map_err(|error| storage_error(&error))
+    }
+
+    fn timeline_events(&self, timeline: TimelineId) -> Result<Vec<Event>, CoreError> {
+        Self::read_unchecked_on(&self.conn, timeline, SeqRange::all())
+    }
+}
+
+/// Run `effect` in one immediate transaction under `synchronous=FULL`, then
+/// restore `NORMAL`.
 ///
 /// A failed restore is not reported: the write is already durable.
-fn durably(
-    conn: &Connection,
-    write: impl FnOnce(&Connection) -> Result<(), ResidentKeyStoreErrorV1>,
-) -> Result<(), ResidentKeyStoreErrorV1> {
-    let written = conn
+fn durably<T, E>(
+    store: &mut SqliteStore,
+    failed: fn(&rusqlite::Error) -> E,
+    effect: impl FnOnce(&mut SqliteStore) -> Result<T, E>,
+) -> Result<T, E> {
+    let written = store
+        .conn
         .execute_batch("PRAGMA synchronous=FULL")
-        .map_err(|error| storage_error(&error))
-        .and_then(|()| write(conn));
-    drop(conn.execute_batch("PRAGMA synchronous=NORMAL"));
+        .and_then(|()| store.conn.execute_batch(immediate_begin_sql()))
+        .map_err(|error| failed(&error))
+        .and_then(|()| {
+            let result = effect(store);
+            finish_transaction(
+                &store.conn,
+                result,
+                |error, _| failed(&error),
+                |error, _| error,
+            )
+        });
+    drop(store.conn.execute_batch("PRAGMA synchronous=NORMAL"));
     written
 }
 
@@ -387,90 +145,60 @@ impl SqliteStore {
             .iter()
             .try_for_each(|table| self.validate_sqlite_schema_table(table))
     }
-}
 
-impl ResidentKeyStorePortV1 for SqliteStore {
-    fn assign_resident_key(
-        &mut self,
-        key_id: [u8; 16],
-        assignment: ResidentKeyAssignmentV1,
-        kept_out_of_copy: bool,
-    ) -> Result<(), ResidentKeyStoreErrorV1> {
-        ensure_resident_id_v1(key_id)?;
-        ensure_standalone_resident_role_v1(assignment.role())?;
-        let row = ResidentKeyRowV1 {
-            key_id,
-            assignment,
-            kept_out_of_copy,
-            state: ResidentKeyStateV1::Active,
-        };
-        durably(&self.conn, |conn| insert_key(conn, &row))
-    }
-
-    fn advance_resident_key(
-        &mut self,
-        key_id: [u8; 16],
-        state: ResidentKeyStateV1,
-    ) -> Result<(), ResidentKeyStoreErrorV1> {
-        if let Some(row) = read_key(&self.conn, key_id)? {
-            ensure_standalone_resident_role_v1(row.assignment.role())?;
-        }
-        durably(&self.conn, |conn| advance_key(conn, key_id, state))
-    }
-
-    fn erase_resident_key(&mut self, key_id: [u8; 16]) -> Result<(), ResidentKeyStoreErrorV1> {
-        durably(&self.conn, |conn| erase_key(conn, key_id))
-    }
-
-    fn resident_key(
+    /// Read in one savepoint, which also nests in a caller's transaction.
+    fn resident_read<T>(
         &self,
-        key_id: [u8; 16],
-    ) -> Result<Option<ResidentKeyRowV1>, ResidentKeyStoreErrorV1> {
-        read_key(&self.conn, key_id)
+        read: impl FnOnce(&SqliteResidentRecords<'_>, &Self) -> Result<T, ResidentKeyStoreErrorV1>,
+    ) -> Result<T, ResidentKeyStoreErrorV1> {
+        self.conn
+            .execute_batch("SAVEPOINT resident_read")
+            .map_err(|error| storage_error(&error))?;
+        let result = read(&SqliteResidentRecords(&self.conn), self);
+        drop(self.conn.execute_batch("RELEASE resident_read"));
+        result
     }
 
-    /// Decode every row before filtering, so no damaged one is passed over.
-    fn resident_keys(
-        &self,
-        holder: ResidentHolderV1,
-        state: ResidentKeyStateV1,
-    ) -> Result<Vec<ResidentKeyRowV1>, ResidentKeyStoreErrorV1> {
-        read_all(
-            &self.conn,
-            &format!("{SELECT_KEYS} ORDER BY key_id"),
-            [],
-            key_row,
-        )
-        .map(|rows| {
-            rows.into_iter()
-                .filter(|row| row.assignment.holder() == holder && row.state == state)
-                .collect()
+    fn resident_write<T>(
+        &mut self,
+        write: impl FnOnce(&mut SqliteResidentRecords<'_>, &Self) -> Result<T, ResidentKeyStoreErrorV1>,
+    ) -> Result<T, ResidentKeyStoreErrorV1> {
+        durably(self, storage_error, |store| {
+            write(&mut SqliteResidentRecords(&store.conn), store)
         })
     }
 
-    fn note_resident_key_file(
-        &mut self,
-        holder: ResidentHolderV1,
-        file_id: [u8; 16],
-        number: Option<NonZeroU64>,
-    ) -> Result<(), ResidentKeyStoreErrorV1> {
-        ensure_resident_id_v1(file_id)?;
-        durably(&self.conn, |conn| note_file(conn, holder, file_id, number))
+    fn resident_reading(&mut self) -> Option<WallTime> {
+        self.clock.now().ok()
     }
 
-    fn resident_key_files(
-        &self,
-        holder: ResidentHolderV1,
-    ) -> Result<Vec<ResidentNotedFileV1>, ResidentKeyStoreErrorV1> {
-        read_all(
-            &self.conn,
-            "SELECT file_id, number FROM resident_key_files WHERE holder = ?1
-             ORDER BY noted DESC",
-            params![holder.code()],
-            file_row,
-        )
+    fn append_resident_ending(
+        &mut self,
+        timeline: TimelineId,
+        draft: &EventDraft,
+        permit: ConsentAppendPermit,
+        cleanup_scope: AppendDedupScope,
+    ) -> Result<Vec<Event>, CoreError> {
+        let reading = self.resident_reading();
+        durably(self, core_storage, |store| {
+            crate::resident_keys::note_grant_ending(
+                &mut SqliteResidentRecords(&store.conn),
+                store,
+                timeline,
+                draft,
+                reading,
+            )?;
+            store.append_unshared_consent_revocation(
+                timeline,
+                std::slice::from_ref(draft),
+                permit,
+                cleanup_scope,
+            )
+        })
     }
 }
+
+crate::resident_keys::resident_key_store_port!(SqliteStore);
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]

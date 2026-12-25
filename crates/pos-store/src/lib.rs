@@ -136,6 +136,10 @@ pub mod owner_store_pre_screen;
 pub mod plugin_trust_registry;
 #[cfg(target_os = "linux")]
 pub mod protected_sqlite_namespace;
+// Public module reachability keeps the crate-only items of the resident key
+// rules compatible with both visibility lints.
+#[doc(hidden)]
+pub mod resident_keys;
 pub mod stitch;
 #[cfg(any(test, feature = "test-support"))]
 pub mod subject_data_consumer;
