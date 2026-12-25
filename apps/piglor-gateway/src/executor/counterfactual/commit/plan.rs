@@ -19,8 +19,9 @@ use super::{internal, CommitErrorV1, RequesterV1};
 use crate::executor::counterfactual::host_inputs::authority::PinnedAuthorityV1;
 use crate::executor::counterfactual::records::{
     ensemble_plan_digest, plan_id, truncated, value_descriptors, ConsentRefsV1,
-    CounterfactualKindV1, EnsembleContentV1, EnsembleRequestV1, ForkContentV1, ForkRequestV1,
-    InterventionRequestV1, ParentCutV1, RecordErrorV1, RequestedClaimV1, RoomRevisionRefV1,
+    CounterfactualKindV1, EnsembleContentV1, EnsembleForkRequestV1, EnsembleRequestV1,
+    ForkContentV1, ForkRequestV1, InterventionRequestV1, ParentCutV1, RecordErrorV1,
+    RequestedClaimV1, RoomRevisionRefV1,
 };
 use crate::GatewayOperationV1;
 
@@ -246,6 +247,19 @@ pub(in crate::executor::counterfactual) const fn horizon_of(horizon_ticks: u16) 
     NonZeroU16::MIN.saturating_add(horizon_ticks.saturating_sub(1))
 }
 
+/// The ensemble plan digest of the member digests and conditions.
+pub(super) fn members_digest(
+    plan_digests: &[[u8; 32]],
+    forks: &[EnsembleForkRequestV1],
+) -> [u8; 32] {
+    let members: Vec<_> = plan_digests
+        .iter()
+        .copied()
+        .zip(forks.iter().map(|fork| fork.condition))
+        .collect();
+    ensemble_plan_digest(&members)
+}
+
 /// Derives the member plans of one claim, at the commit and at every rebuild.
 pub(in crate::executor::counterfactual) struct MemberPlanner<'a> {
     /// The room consent and the grant consent.
@@ -368,15 +382,10 @@ impl MemberPlanner<'_> {
             .zip(&request.forks)
             .map(|(member, fork)| self.member_digest(member, &fork.interventions))
             .collect::<Result<Vec<_>, _>>()?;
-        let members: Vec<_> = plan_digests
-            .iter()
-            .copied()
-            .zip(request.forks.iter().map(|fork| fork.condition))
-            .collect();
         Ok(StoredContentV1::Ensemble(EnsembleContentV1 {
             request: request.clone(),
             request_digest: self.request_digest,
-            ensemble_plan_digest: ensemble_plan_digest(&members),
+            ensemble_plan_digest: members_digest(&plan_digests, &request.forks),
             plan_digests,
             consent_epoch: self.pinned.consent_epoch,
             consent_decision_digest: self.pinned.consent_decision_digest,

@@ -132,12 +132,8 @@ fn derived_plan(
     let record = claim.record;
     let inputs = AdmittedInputsV1 {
         bindings: PlanBindingsV1 {
-            room_digest: sources.descriptor_hash,
-            parent_timeline_id: record.parent_cut.timeline_id.to_bytes(),
-            parent_cut_seq: record.parent_cut.seq,
-            parent_cut_digest: sources.parent_cut_digest,
             replay_claim: replay_claim_of(stored.replay_claim),
-            ..installed.bindings
+            ..sources.bind(&record.parent_cut, installed.bindings)
         },
         ..installed
     };
@@ -167,7 +163,7 @@ fn checked_member(
 ) -> Result<RebuiltMemberV1, FailureAnswerV1> {
     let record = claim.record;
     let bindings = &installed.bindings;
-    let profile = bindings.plugin_composition_digest == sources.plugin_composition_hash
+    let profile = bindings.plugin_composition_digest == sources.room.plugin_composition_hash
         && bindings.execution_profile.profile_digest == record.profile_digest
         && bindings.trust_policy.snapshot_digest == record.trust_policy_digest;
     let rebuilt = stored_member(content, member)
@@ -187,8 +183,8 @@ fn checked_member(
             parent_logical_head_seq: plan.parent_cut_seq,
             parent_logical_head_digest: plan.parent_cut_digest,
             tick_boundary_seq: plan.parent_cut_seq,
-            scheduler_seed: sources.scheduler_seed,
-            plugin_composition_hash: sources.plugin_composition_hash,
+            scheduler_seed: sources.room.scheduler_seed,
+            plugin_composition_hash: sources.room.plugin_composition_hash,
         },
         plan,
     })
@@ -226,12 +222,11 @@ const fn source_refusal(error: CommitSourcesErrorV1) -> PlanRebuildErrorV1 {
 /// Rebuild the plan of member `member` of the claim and check it before its
 /// Fork Timeline is created.
 ///
-/// `installed` holds what the host binds now. Of its bindings, the room digest,
+/// `installed` holds what the host binds now. Of its bindings, the room values,
 /// parent Timeline, cut sequence, cut digest and requested claim are replaced
 /// by the values the claim fixes, and `plan_id` and `exogenous_descriptors` are
 /// derived for the member. Its `room` and `mode_profile_digest` are not read.
-/// The caller must take `room_id`, `room_max_ticks` and `intervention_policy`
-/// from the claim's room revision, and `parent_cut_tick` from the claim's cut.
+/// The caller must take `parent_cut_tick` from the claim's cut.
 ///
 /// The structural `composition()` comparison is not made here: the caller must
 /// make it and answer `incompatible-profile`.

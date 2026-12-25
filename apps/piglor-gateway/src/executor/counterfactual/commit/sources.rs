@@ -4,6 +4,7 @@
 //! commit and a later rebuild of the same claim can read the same values here.
 
 use pos_core::{ConsentAuthorityErrorV1, EntityId, ErasureHostErrorV1, Seq, TimelineId};
+use pos_runtime::counterfactual::request_plan::PlanBindingsV1;
 use pos_runtime::{ConsentSnapshotReadErrorV1, ErasureExecutionHostV1};
 
 use crate::executor::{
@@ -15,19 +16,38 @@ use crate::executor::{
 /// The values of one room revision and parent cut.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommitSourcesV1 {
-    /// The room revision's descriptor hash.
-    pub descriptor_hash: [u8; 32],
-    /// The room revision's scheduler seed.
-    pub scheduler_seed: [u8; 32],
-    /// The room revision's Plugin composition hash.
-    pub plugin_composition_hash: [u8; 32],
+    /// The values of the room revision.
+    pub room: RoomSourcesV1,
     /// The parent Timeline's chain hash at the cut.
     pub parent_cut_digest: [u8; 32],
+}
+
+impl CommitSourcesV1 {
+    /// `bindings` with every value the room revision and `parent_cut` fix.
+    #[must_use]
+    pub fn bind(&self, parent_cut: &ParentCutV1, bindings: PlanBindingsV1) -> PlanBindingsV1 {
+        PlanBindingsV1 {
+            room_id: self.room.room_id.to_string(),
+            room_digest: self.room.descriptor_hash,
+            room_max_ticks: self.room.max_ticks,
+            intervention_policy: self.room.intervention_policy,
+            parent_timeline_id: parent_cut.timeline_id.to_bytes(),
+            parent_cut_seq: parent_cut.seq,
+            parent_cut_digest: self.parent_cut_digest,
+            ..bindings
+        }
+    }
 }
 
 /// The values of one room revision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RoomSourcesV1 {
+    /// The Scenario Room.
+    pub room_id: EntityId,
+    /// The last Tick a plan may reach.
+    pub max_ticks: u32,
+    /// The permitted Intervention operations.
+    pub intervention_policy: u8,
     /// The descriptor hash.
     pub descriptor_hash: [u8; 32],
     /// The scheduler seed.
@@ -95,6 +115,9 @@ pub fn load_room_sources(
         room.provenance_digest,
     )
     .map(|descriptor| RoomSourcesV1 {
+        room_id: descriptor.room_id(),
+        max_ticks: descriptor.input().max_ticks,
+        intervention_policy: descriptor.input().intervention_policy,
         descriptor_hash: *descriptor.descriptor_hash().as_bytes(),
         scheduler_seed: descriptor.input().scheduler_seed,
         plugin_composition_hash: *descriptor.plugin_composition_hash().as_bytes(),
@@ -116,9 +139,7 @@ pub fn load_commit_sources(
     host.read_fenced(|reads| reads.export_chain_hash_at(parent, seq))
         .map_err(CommitSourcesErrorV1::Parent)
         .map(|digest| CommitSourcesV1 {
-            descriptor_hash: room.descriptor_hash,
-            scheduler_seed: room.scheduler_seed,
-            plugin_composition_hash: room.plugin_composition_hash,
+            room,
             parent_cut_digest: *digest.as_bytes(),
         })
 }

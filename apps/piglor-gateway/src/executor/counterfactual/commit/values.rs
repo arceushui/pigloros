@@ -12,7 +12,10 @@ use pos_runtime::{
     ConsentSnapshotReadErrorV1, CounterfactualInterventionValueReadPortV1, ErasureExecutionHostV1,
 };
 
-use super::{bound_content, content_root, read_content_event, StoredContentV1};
+use super::{
+    bound_content, content_root, plan::members_digest, read_content_event, CommitRequestV1,
+    StoredContentV1,
+};
 use crate::executor::counterfactual::records::{ClaimRecordV1, InterventionRequestV1};
 
 /// Why the Intervention values of a claim could not be read.
@@ -146,6 +149,7 @@ pub(in crate::executor::counterfactual) fn load_claim_content(
                 .map_err(|_| InterventionValuesErrorV1::Corrupt)
         })
         .and_then(intact)
+        .and_then(|content| of_claim(claim, content))
 }
 
 /// A record whose request still has its stored digest.
@@ -157,6 +161,43 @@ fn intact(content: StoredContentV1) -> Result<StoredContentV1, InterventionValue
     (computed == Ok(content.request_digest()))
         .then_some(content)
         .ok_or(InterventionValuesErrorV1::Corrupt)
+}
+
+/// A record that asks for what its claim names and, for an ensemble, whose
+/// members still have their stored digest.
+fn of_claim(
+    claim: &ClaimRecordV1,
+    content: StoredContentV1,
+) -> Result<StoredContentV1, InterventionValuesErrorV1> {
+    let (request, members_intact) = match &content {
+        StoredContentV1::Fork(fork) => (CommitRequestV1::Fork(fork.request.clone()), true),
+        StoredContentV1::Ensemble(ensemble) => (
+            CommitRequestV1::Ensemble(ensemble.request.clone()),
+            ensemble.ensemble_plan_digest
+                == members_digest(&ensemble.plan_digests, &ensemble.request.forks),
+        ),
+    };
+    (members_intact && names(claim, &request))
+        .then_some(content)
+        .ok_or(InterventionValuesErrorV1::Corrupt)
+}
+
+fn names(claim: &ClaimRecordV1, request: &CommitRequestV1) -> bool {
+    let claimed = (
+        claim.preview_id,
+        &claim.parent_cut,
+        claim.horizon_ticks,
+        claim.profile_id.as_str(),
+        claim.member_count,
+    );
+    let requested = (
+        request.preview_id(),
+        request.parent_cut(),
+        request.horizon_ticks(),
+        request.profile_id(),
+        request.member_count(),
+    );
+    claimed == requested
 }
 
 fn interventions_of(content: &StoredContentV1) -> Vec<&InterventionRequestV1> {

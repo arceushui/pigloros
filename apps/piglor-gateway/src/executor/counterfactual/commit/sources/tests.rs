@@ -144,6 +144,17 @@ impl Sources {
         }
     }
 
+    /// Append a second room revision Event that does not decode.
+    pub fn append_undecodable_revision(&mut self) {
+        let draft = EventDraft::new(
+            EntityId::from_ulid(Ulid::from(0x0e_u128)),
+            Kind::new("room.revision.v1"),
+            CanonicalBytes::from_vec(vec![1]),
+        );
+        let mut commands = must(self.host.command_sender());
+        must(commands.append(self.room_timeline, &[draft]));
+    }
+
     pub fn chain_hash(&mut self, seq: u64) -> [u8; 32] {
         let mut reads = must(self.host.read_sender());
         *must(reads.export_chain_hash_at(parent(), Seq::from_u64(seq))).as_bytes()
@@ -163,9 +174,14 @@ fn assert_values(mut sources: Sources) {
     let second = sources.chain_hash(2);
     assert_ne!(first, second);
     let expected = CommitSourcesV1 {
-        descriptor_hash: sources.descriptor_hash,
-        scheduler_seed: [4; 32],
-        plugin_composition_hash: sources.composition_hash,
+        room: RoomSourcesV1 {
+            room_id: EntityId::from_ulid(sources.room.room_id),
+            max_ticks: 600,
+            intervention_policy: 1,
+            descriptor_hash: sources.descriptor_hash,
+            scheduler_seed: [4; 32],
+            plugin_composition_hash: sources.composition_hash,
+        },
         parent_cut_digest: first,
     };
     assert_eq!(sources.load(1), Ok(expected));
@@ -250,6 +266,35 @@ fn a_room_read_failure_keeps_its_cause() {
         RoomSourcesErrorV1::from(FencedReadErrorV1::Authority(busy)),
         RoomSourcesErrorV1::Authority(busy)
     );
+}
+
+#[test]
+fn a_missing_parent_or_a_cut_above_the_head_fails_the_adapter() {
+    let failed = ConsentSnapshotReadErrorV1::Read(ErasureHostErrorV1::AdapterFailure);
+    let cuts = [(Ulid::from(0x99_u128), 1), (Ulid::from(PARENT), 3)];
+    for (timeline_id, seq) in cuts {
+        for config in [StoreConfig::Memory, StoreConfig::SqliteInMemory] {
+            let mut sources = Sources::over(config);
+            let cut = ParentCutV1 { timeline_id, seq };
+            assert_eq!(
+                load_commit_sources(&mut sources.host, &sources.room, &cut),
+                Err(CommitSourcesErrorV1::Parent(failed))
+            );
+        }
+    }
+}
+
+#[test]
+fn an_undecodable_room_revision_is_unreadable() {
+    for config in [StoreConfig::Memory, StoreConfig::SqliteInMemory] {
+        let mut sources = Sources::over(config);
+        sources.append_undecodable_revision();
+        sources.room.revision = 2;
+        assert_eq!(
+            load_room_sources(&mut sources.host, &sources.room),
+            Err(RoomSourcesErrorV1::Unreadable)
+        );
+    }
 }
 
 // The room read is bounded to the room Event type, so an Event of a longer type

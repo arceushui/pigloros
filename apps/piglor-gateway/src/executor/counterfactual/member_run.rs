@@ -475,8 +475,9 @@ pub async fn run_member<P: MemberPortsV1, B: BackoffV1>(
 /// Finish the committed generation of a member without admitting it again.
 ///
 /// The suffix continues from the Events already committed, and a finished
-/// generation commits nothing and seals its result again. Every failure leaves
-/// the member incomplete.
+/// generation commits nothing and seals its result again. A failure or consent
+/// stop leaves the member incomplete. A stale stop and a poisoned stop, such as
+/// a held Fork step, give no result.
 pub async fn resume_member<P: MemberPortsV1, B: BackoffV1>(
     ports: &mut P,
     backoff: &mut B,
