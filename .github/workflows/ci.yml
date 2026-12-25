@@ -68,6 +68,7 @@ permissions:
   contents: read
 
 env:
+  RUSTUP_AUTO_INSTALL: "0"
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
 
@@ -1488,6 +1489,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: 1.97.1
+
       - name: Install cargo-audit
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
@@ -1500,9 +1505,6 @@ jobs:
           tool: cargo-deny
       - name: cargo deny check
         run: cargo deny --locked check
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: 1.97.1
       - name: Check the Wasmtime pin and resolved feature set
         run: |
           set -euo pipefail
@@ -2147,6 +2149,10 @@ jobs:
         run: >
           python -m pip install --require-hashes --only-binary=:all:
           --requirement requirements-pinned-dependencies.txt
+      - name: Install the pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: 1.97.1
       - name: Check immutable Action and Docker references
         run: bash scripts/check-pinned-dependencies.sh
       - name: Test pinned dependency checker
@@ -2175,6 +2181,8 @@ jobs:
         run: python scripts/test_agent_edit_guard.py
       - name: Test the pre-commit lockfile check
         run: python scripts/test_pre_commit_lockfile.py
+      - name: Test that no workflow lets rustup install on its own
+        run: python scripts/test_rustup_auto_install_policy.py
       - name: Test provider conformance judge
         run: python scripts/test_check_provider_conformance.py
       - name: Check and test the PCR1-U assembly

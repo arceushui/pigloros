@@ -49,6 +49,7 @@ async fn send_export_request(
     body: Option<&Value>,
 ) -> (StatusCode, Value) {
     let mut builder = Request::builder()
+        .header("host", "localhost")
         .method(method)
         .uri(uri)
         .header(ACTOR_ENTITY_HEADER, actor().must().to_string())

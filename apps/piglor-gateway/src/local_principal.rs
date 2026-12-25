@@ -2146,6 +2146,7 @@ mod tests {
         body: Option<Value>,
     ) -> TestResult<(StatusCode, Value)> {
         let mut builder = Request::builder()
+            .header("host", "localhost")
             .method(method)
             .uri(uri)
             .header("idempotency-key", "local-principal");
@@ -2651,6 +2652,7 @@ mod tests {
                 .clone()
                 .oneshot(
                     Request::builder()
+                        .header("host", "localhost")
                         .method("POST")
                         .uri("/v1/timelines")
                         .header("content-type", "application/json")
@@ -2665,6 +2667,52 @@ mod tests {
             send(&app, "GET", "/health", None, None).await?.0,
             StatusCode::OK
         );
+        gateway.shutdown().await?;
+        drop(gateway);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_refused_origin_leaves_no_timeline_and_no_denial_record() -> TestResult {
+        use pos_core::store::EventStore as _;
+        let Served {
+            _directory,
+            path,
+            gateway,
+            app,
+        } = served_store(&served_provision()?)?;
+        let timelines = SqliteStore::open(&path)?.list_timelines()?.len();
+        let denials = || -> TestResult<usize> {
+            Ok(SqliteStore::open(&path)?
+                .load_authorization_denials(0, pos_core::MAX_AUTHORIZATION_DENIALS_PER_READ)?
+                .len())
+        };
+        let stranger = EntityId::new();
+        // The granted actor's write would commit a Timeline and a stranger's a
+        // denial record; under a foreign name both are refused before that.
+        for actor in [actor()?, stranger] {
+            for (host, origin) in [
+                ("rebound.example", "http://localhost"),
+                ("localhost", "http://rebound.example"),
+            ] {
+                let request = Request::builder()
+                    .method("POST")
+                    .uri("/v1/timelines")
+                    .header("host", host)
+                    .header("origin", origin)
+                    .header("content-type", "application/json")
+                    .header(ACTOR_ENTITY_HEADER, actor.to_string())
+                    .body(Body::from(json!({"name": "rebound"}).to_string()))?;
+                let response = app.clone().oneshot(request).await?;
+                assert_eq!(response.status(), StatusCode::FORBIDDEN, "{host} {origin}");
+            }
+        }
+        assert_eq!(SqliteStore::open(&path)?.list_timelines()?.len(), timelines);
+        assert_eq!(denials()?, 0);
+        let (status, problem) = create(&app, Some(stranger)).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(problem["code"], "unauthorized");
+        assert_eq!(denials()?, 1);
         gateway.shutdown().await?;
         drop(gateway);
         Ok(())
@@ -3750,6 +3798,7 @@ mod tests {
         body["payload"]["params"] = json!([f64::from(marker), 0.0]);
         body["payload"]["tick"] = json!(marker);
         let request = Request::builder()
+            .header("host", "localhost")
             .method("POST")
             .uri(format!("/v1/timelines/{timeline}/actions"))
             .header("idempotency-key", format!("action-{marker}"))
@@ -3772,6 +3821,7 @@ mod tests {
         key: &str,
     ) -> TestResult<(StatusCode, Value)> {
         let request = Request::builder()
+            .header("host", "localhost")
             .method("POST")
             .uri("/v1/me/consent-revocations")
             .header("idempotency-key", key)
@@ -3989,6 +4039,7 @@ mod tests {
                 fork_admission_socket: None,
                 ledger_source: None,
                 network_grants: std::collections::BTreeSet::new(),
+                listed_hosts: std::collections::BTreeSet::new(),
             },
             &mut host,
         )?;

@@ -9,6 +9,7 @@ use crate::{
         ReadPreferenceOperation, ReadProjectionOperation, ReadScenarioRoomOperation,
         ReadSessionOperation, RequestErasureOperation, RevokeConsentOperation,
     },
+    origin_check::{refuse_foreign_origin, ListedHostV1},
     problem::{
         method_not_allowed, not_routed, problem_instance, ContractJson, ContractPath,
         ProblemCodeV1, ProblemV1,
@@ -38,7 +39,7 @@ use pos_core::{
 use pos_plugin_ledger::NewPrediction;
 use pos_runtime::ErasureHostStatusV1;
 use serde_json::json;
-use std::net::SocketAddr;
+use std::{collections::BTreeSet, net::SocketAddr, sync::Arc};
 
 /// Shared axum state.
 #[derive(Clone)]
@@ -111,13 +112,16 @@ mod coverage_tests {
 }
 
 /// Build the Gateway v1 loopback router (the route table of `contracts/gateway/v1/openapi.json`).
+///
+/// It answers the loopback names only; [`router_for_addr`] also answers the names an operator
+/// listed.
 pub fn router(state: AppState) -> Router {
     build_router(state, MAX_HTTP_BODY_BYTES)
 }
 
-fn router_with_owntracks(state: AppState) -> Router {
+fn router_with_owntracks(state: AppState, listed: &BTreeSet<ListedHostV1>) -> Router {
     let gateway = state.gateway.clone();
-    finish(
+    loopback_router(
         loopback_routes(&state).route(
             "/v1/bridges/owntracks",
             post(move |headers, body| {
@@ -126,28 +130,58 @@ fn router_with_owntracks(state: AppState) -> Router {
         ),
         state,
         MAX_HTTP_BODY_BYTES,
+        listed,
     )
 }
 
 /// Build the only route table that can activate the local `OwnTracks` bridge.
-pub fn router_for_addr(addr: SocketAddr, state: AppState) -> Router {
+///
+/// A loopback `addr` also answers the names the operator `listed`.
+pub fn router_for_addr(
+    addr: SocketAddr,
+    state: AppState,
+    listed: &BTreeSet<ListedHostV1>,
+) -> Router {
     if !addr.ip().is_loopback() {
         spectator_router(state)
     } else if state.gateway.owntracks_enabled {
-        router_with_owntracks(state)
+        router_with_owntracks(state, listed)
     } else {
-        router(state)
+        loopback_router(loopback_routes(&state), state, MAX_HTTP_BODY_BYTES, listed)
     }
 }
 
 /// Build the spectator surface: GET `/`, `/health`, `/ledger`, and `/v1/ledger`.
 /// Timeline and Ledger mutation routes are available only on a loopback Gateway.
 pub fn spectator_router(state: AppState) -> Router {
-    finish(spectator_routes(), state, MAX_HTTP_BODY_BYTES)
+    finish(
+        with_fallbacks(spectator_routes()),
+        state,
+        MAX_HTTP_BODY_BYTES,
+    )
 }
 
 fn build_router(state: AppState, max_body_bytes: usize) -> Router {
-    finish(loopback_routes(&state), state, max_body_bytes)
+    loopback_router(
+        loopback_routes(&state),
+        state,
+        max_body_bytes,
+        &BTreeSet::new(),
+    )
+}
+
+/// A router of the loopback listener, whose every answer passes the `Host` and `Origin` check.
+fn loopback_router(
+    routes: Router<AppState>,
+    state: AppState,
+    max_body_bytes: usize,
+    listed: &BTreeSet<ListedHostV1>,
+) -> Router {
+    let checked = with_fallbacks(routes).layer(middleware::from_fn_with_state(
+        Arc::new(listed.clone()),
+        refuse_foreign_origin,
+    ));
+    finish(checked, state, max_body_bytes)
 }
 
 fn loopback_routes(state: &AppState) -> Router<AppState> {
@@ -209,10 +243,14 @@ fn protected_loopback_routes(state: &AppState) -> Router<AppState> {
         ))
 }
 
-fn finish(routes: Router<AppState>, state: AppState, max_body_bytes: usize) -> Router {
+fn with_fallbacks(routes: Router<AppState>) -> Router<AppState> {
     routes
         .fallback(not_routed)
         .method_not_allowed_fallback(method_not_allowed)
+}
+
+fn finish(routes: Router<AppState>, state: AppState, max_body_bytes: usize) -> Router {
+    routes
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(middleware::from_fn(problem_instance))
         .layer(middleware::map_response(no_store))
@@ -1383,6 +1421,7 @@ mod tests {
                 .clone()
                 .oneshot(
                     Request::builder()
+                        .header("host", "localhost")
                         .method(method)
                         .uri(format!(
                             "{}{query}",
@@ -1416,6 +1455,39 @@ mod tests {
         }
         gateway.shutdown().await.test_ok();
         drop(gateway);
+    }
+
+    #[tokio::test]
+    async fn every_loopback_route_refuses_a_foreign_host() {
+        let app = test_app();
+        let timeline = TimelineId::new().to_string();
+        let open = ["/", "/ledger", "/health", "/v1/ledger"].map(|route| ("GET", route));
+        for &(method, route) in PROTECTED_ROUTES.iter().chain(&open) {
+            let uri = route
+                .split('/')
+                .map(|segment| {
+                    if segment.starts_with('{') {
+                        timeline.as_str()
+                    } else {
+                        segment
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("host", "rebound.example")
+                        .body(Body::empty())
+                        .test_ok(),
+                )
+                .await
+                .test_ok();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {route}");
+        }
     }
 
     #[test]
@@ -1639,6 +1711,7 @@ mod tests {
                     ledger_view: LedgerView::default(),
                     ledger_write: LedgerWriteMode::Disabled,
                 },
+                &std::collections::BTreeSet::new(),
             )
         };
         for (app, method, uri, status) in [
@@ -1670,6 +1743,7 @@ mod tests {
             let response = app
                 .oneshot(
                     Request::builder()
+                        .header("host", "localhost")
                         .method(method)
                         .uri(uri)
                         .body(Body::empty())
@@ -1698,9 +1772,11 @@ mod tests {
                 ledger_view: LedgerView::default(),
                 ledger_write: LedgerWriteMode::Disabled,
             },
+            &std::collections::BTreeSet::new(),
         )
         .oneshot(
             Request::builder()
+                .header("host", "localhost")
                 .method("POST")
                 .uri("/v1/bridges/owntracks")
                 .body(Body::empty())
@@ -1797,7 +1873,10 @@ mod tests {
         uri: &str,
         body: Option<serde_json::Value>,
     ) -> (StatusCode, serde_json::Value) {
-        let mut builder = Request::builder().method(method).uri(uri);
+        let mut builder = Request::builder()
+            .header("host", "localhost")
+            .method(method)
+            .uri(uri);
         if method == "POST" {
             builder = builder
                 .header(IDEMPOTENCY_KEY_HEADER, next_idempotency_key())
@@ -1828,7 +1907,13 @@ mod tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     async fn root_redirects_to_ledger_page() {
         let response = test_app()
-            .oneshot(Request::builder().uri("/").body(Body::empty()).test_ok())
+            .oneshot(
+                Request::builder()
+                    .header("host", "localhost")
+                    .uri("/")
+                    .body(Body::empty())
+                    .test_ok(),
+            )
             .await
             .test_ok();
         assert_eq!(response.status(), StatusCode::FOUND);
@@ -1841,7 +1926,13 @@ mod tests {
         let app = test_app();
         let response = app
             .clone()
-            .oneshot(Request::builder().uri("/").body(Body::empty()).test_ok())
+            .oneshot(
+                Request::builder()
+                    .header("host", "localhost")
+                    .uri("/")
+                    .body(Body::empty())
+                    .test_ok(),
+            )
             .await
             .test_ok();
         assert_eq!(response.status(), StatusCode::FOUND);
@@ -1849,6 +1940,7 @@ mod tests {
         let target = app
             .oneshot(
                 Request::builder()
+                    .header("host", "localhost")
                     .uri("/ledger")
                     .body(Body::empty())
                     .test_ok(),
@@ -1864,6 +1956,7 @@ mod tests {
         let response = test_app()
             .oneshot(
                 Request::builder()
+                    .header("host", "localhost")
                     .uri("/ledger")
                     .body(Body::empty())
                     .test_ok(),
@@ -1895,7 +1988,13 @@ mod tests {
         for uri in ["/ledger", "/health", "/v1/ledger"] {
             let response = app
                 .clone()
-                .oneshot(Request::builder().uri(uri).body(Body::empty()).test_ok())
+                .oneshot(
+                    Request::builder()
+                        .header("host", "localhost")
+                        .uri(uri)
+                        .body(Body::empty())
+                        .test_ok(),
+                )
                 .await
                 .test_ok();
             assert_eq!(response.status(), StatusCode::OK, "{uri} must stay public");
@@ -2033,6 +2132,7 @@ osf_link = \"https://osf.io/example\"\n";
             .clone()
             .oneshot(
                 Request::builder()
+                    .header("host", "localhost")
                     .uri("/ledger")
                     .body(Body::empty())
                     .test_ok(),
@@ -2098,6 +2198,7 @@ osf_link = \"https://osf.io/example\"\n";
         let response = app
             .oneshot(
                 Request::builder()
+                    .header("host", "localhost")
                     .method("GET")
                     .uri(format!("/v1/timelines/{id}/events?from_seq=0&limit=10"))
                     .header("x-piglor-actor-entity", entity.clone())
@@ -2126,7 +2227,10 @@ osf_link = \"https://osf.io/example\"\n";
         headers: &[(&str, &str)],
         body: Option<Body>,
     ) -> (StatusCode, String, serde_json::Value) {
-        let mut builder = Request::builder().method(method).uri(uri);
+        let mut builder = Request::builder()
+            .header("host", "localhost")
+            .method(method)
+            .uri(uri);
         for (name, value) in headers {
             builder = builder.header(*name, *value);
         }
@@ -3108,6 +3212,7 @@ osf_link = \"https://osf.io/example\"\n";
 
     async fn read_as(app: Router, timeline: &str, actor: EntityId) -> (StatusCode, Vec<u8>) {
         let request = Request::builder()
+            .header("host", "localhost")
             .method("GET")
             .uri(format!("/v1/timelines/{timeline}/events?limit=1"))
             .header("x-piglor-actor-entity", actor.to_string())
@@ -3179,6 +3284,7 @@ osf_link = \"https://osf.io/example\"\n";
             assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
             assert_eq!(problem["code"], "invalid-request", "{uri}");
             let request = Request::builder()
+                .header("host", "localhost")
                 .method("GET")
                 .uri(&uri)
                 .header("x-piglor-actor-entity", &wrong_actor)
@@ -3194,6 +3300,7 @@ osf_link = \"https://osf.io/example\"\n";
         }
 
         let request = Request::builder()
+            .header("host", "localhost")
             .method("GET")
             .uri("/v1/timelines/not-a-timeline/events?limit=1")
             .header("x-piglor-actor-entity", actor.to_string())
@@ -3204,6 +3311,7 @@ osf_link = \"https://osf.io/example\"\n";
 
         let wrong = EntityId::new().to_string();
         let request = Request::builder()
+            .header("host", "localhost")
             .method("GET")
             .uri(format!("/v1/timelines/{id}/events?limit=1"))
             .header("x-piglor-actor-entity", wrong)
@@ -3213,6 +3321,7 @@ osf_link = \"https://osf.io/example\"\n";
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
 
         let request = Request::builder()
+            .header("host", "localhost")
             .method("GET")
             .uri(format!("/v1/timelines/{id}/events?limit=1"))
             .header("x-piglor-actor-entity", actor.to_string())
@@ -3237,6 +3346,7 @@ osf_link = \"https://osf.io/example\"\n";
         let id = created["id"].as_str().test_ok();
 
         let req = Request::builder()
+            .header("host", "localhost")
             .method("POST")
             .uri(format!("/v1/timelines/{id}/actions"))
             .header("content-type", "application/json")
@@ -3367,6 +3477,7 @@ osf_link = \"https://osf.io/example\"\n";
     async fn oversized_body_returns_payload_too_large() {
         let app = test_app_with_body_limit(32);
         let req = Request::builder()
+            .header("host", "localhost")
             .method("POST")
             .uri("/v1/timelines")
             .header("content-type", "application/json")
