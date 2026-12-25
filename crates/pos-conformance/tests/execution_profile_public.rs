@@ -1,5 +1,3 @@
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
-
 //! Public-interface tests for the ADR-058 EPF1 execution-profile contract.
 
 use ciborium::value::Value;

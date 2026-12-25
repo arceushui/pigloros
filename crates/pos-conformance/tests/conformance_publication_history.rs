@@ -3,8 +3,14 @@
 //! store: the history pin, writer and reader modes, admission before any write, tampering,
 //! trust at publication and history key changes.
 
-pub mod support;
-
+use crate::support::publication_fixture::{
+    anchor_at, checkpoint_at, checkpoint_path, chs1, forge_checkpoint, hex, history_signer,
+    manifest_key, manifest_value, pins, policy_bytes, registered, sweep, tree_snapshot,
+    with_signer, Inputs, Sandbox, HISTORY_SEED, LATER_VALID_THROUGH, LIMITATIONS, STORE_ID,
+    STORE_NONCE, TRUSTED_UTC_SECOND, VALID_THROUGH,
+};
+use crate::support::revocations::revoke;
+use crate::support::TestResult;
 use ed25519_dalek::SigningKey;
 use pos_conformance::conformance_publication::{
     ConformanceHistoryAnchorV1, ConformancePublicationErrorV1 as Error,
@@ -28,14 +34,6 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use support::publication_fixture::{
-    anchor_at, checkpoint_at, checkpoint_path, chs1, forge_checkpoint, hex, history_signer,
-    manifest_key, manifest_value, pins, policy_bytes, registered, sweep, tree_snapshot,
-    with_signer, Inputs, Sandbox, HISTORY_SEED, LATER_VALID_THROUGH, LIMITATIONS, STORE_ID,
-    STORE_NONCE, TRUSTED_UTC_SECOND, VALID_THROUGH,
-};
-use support::revocations::revoke;
-use support::TestResult;
 
 type Publisher = ConformancePublisherV1<FilesystemPublicationStoreV1>;
 
