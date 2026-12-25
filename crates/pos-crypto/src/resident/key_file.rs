@@ -27,6 +27,7 @@ const FIRST_HELD_NOTE_BYTES: usize = 19;
 const FILE_MAGIC: [u8; 4] = *b"RKF1";
 const SEALED_MAGIC: [u8; 4] = *b"RKE1";
 const TAG_BYTES: usize = 16;
+const NONCE_BYTES: usize = 12;
 
 /// A key of a file and its role.
 #[derive(Clone, Debug)]
@@ -185,7 +186,7 @@ impl ResidentKeyFileV1 {
     pub(crate) fn seal_with_nonce(
         &self,
         file_key: &[u8; 32],
-        nonce: &[u8; 12],
+        nonce: &[u8; NONCE_BYTES],
     ) -> Result<Vec<u8>, ResidentErrorV1> {
         let plaintext = self.plaintext()?;
         let holder = self.shared.holder;
@@ -224,7 +225,7 @@ impl ResidentKeyFileV1 {
         let mut reader = Cbor::new(bytes);
         read_magic(&mut reader, 5, SEALED_MAGIC)?;
         let outer = ResidentHolderV1::from_code(reader.unsigned()?)?;
-        let nonce = reader.bytes::<12>()?;
+        let nonce = reader.bytes::<NONCE_BYTES>()?;
         let prefix_end = reader.offset();
         let sealed = reader.byte_string(MAX_RESIDENT_KEY_FILE_BYTES)?;
         reader.finish()?;
@@ -253,11 +254,11 @@ impl ResidentKeyFileV1 {
     #[must_use]
     pub fn encoded_len(&self) -> usize {
         let sealed = measured(|out| self.write(out)) + TAG_BYTES;
-        let prefix = measured(|out| {
-            write_sealed_prefix(out, 5, self.shared.holder, &[0; 12]);
+        let framing = measured(|out| {
+            write_sealed_head(out, 5, self.shared.holder);
             out.head(2, sealed as u64);
         });
-        prefix + sealed
+        framing + NONCE_BYTES + sealed
     }
 
     /// The length that decides whether a log entry still fits: the file's,
@@ -309,10 +310,21 @@ impl ResidentKeyFileV1 {
     }
 }
 
-fn write_sealed_prefix(out: &mut Out, members: usize, holder: ResidentHolderV1, nonce: &[u8; 12]) {
+/// The elements of `RKE1` up to the bytes of its nonce.
+fn write_sealed_head(out: &mut Out, members: usize, holder: ResidentHolderV1) {
     out.magic(members, SEALED_MAGIC);
     out.unsigned(u64::from(holder.code()));
-    out.byte_string(nonce);
+    out.head(2, NONCE_BYTES as u64);
+}
+
+fn write_sealed_prefix(
+    out: &mut Out,
+    members: usize,
+    holder: ResidentHolderV1,
+    nonce: &[u8; NONCE_BYTES],
+) {
+    write_sealed_head(out, members, holder);
+    out.raw(nonce);
 }
 
 /// The `RKS1` bytes of a shared part that has already been checked.
