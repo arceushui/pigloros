@@ -24,18 +24,6 @@ use zeroize::Zeroizing;
 pub const MAX_COMMUNITY_KEY_ENCRYPTION_ORDINAL_V1: u32 = 65_536;
 const MAX_INTENT: usize = 65_536;
 const MAX_USE: usize = 512;
-const KINDS: [CommunityArtifactKindV1; 9] = [
-    CommunityArtifactKindV1::StateContent,
-    CommunityArtifactKindV1::StateRevisionOrHead,
-    CommunityArtifactKindV1::PreparedInvocation,
-    CommunityArtifactKindV1::ExecutionProvenance,
-    CommunityArtifactKindV1::TraceAnnotation,
-    CommunityArtifactKindV1::ReplayReceiptOrRoot,
-    CommunityArtifactKindV1::LifecycleControl,
-    CommunityArtifactKindV1::BoundedRecordBundle,
-    CommunityArtifactKindV1::ClassificationProof,
-];
-
 /// Closed set of COH1 record kinds one key intent admits, in code order.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct CommunityRecordKindsV1(u16);
@@ -61,7 +49,9 @@ impl CommunityRecordKindsV1 {
 
     /// Iterate admitted kinds in strictly ascending code order.
     pub fn iter(self) -> impl Iterator<Item = CommunityArtifactKindV1> {
-        KINDS.into_iter().filter(move |kind| self.contains(*kind))
+        CommunityArtifactKindV1::ALL
+            .into_iter()
+            .filter(move |kind| self.contains(*kind))
     }
 }
 
@@ -388,7 +378,7 @@ fn read_intent(cursor: &mut CborCursor<'_>) -> Result<CommunityKeyIntentInputV1>
 
 fn read_kinds(cursor: &mut CborCursor<'_>) -> Result<CommunityRecordKindsV1> {
     read_head(cursor, 4).and_then(|count| {
-        if count > KINDS.len() as u64 {
+        if count > CommunityArtifactKindV1::ALL.len() as u64 {
             return Err(Error::BoundsExceeded);
         }
         (0..count).try_fold(CommunityRecordKindsV1::empty(), |kinds, _| {
