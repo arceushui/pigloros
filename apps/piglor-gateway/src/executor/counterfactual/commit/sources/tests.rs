@@ -169,6 +169,20 @@ impl Sources {
     }
 }
 
+fn participant_scope(allows_set: bool) -> RoomScopeV1 {
+    let participant = EntityId::from_ulid(Ulid::from(0x52_u128));
+    RoomScopeV1::new([participant.to_string()], allows_set)
+}
+
+#[test]
+fn only_the_set_bit_permits_an_intervention_value() {
+    for (policy, allows_set) in [(0, false), (1, true), (2, false), (3, true)] {
+        let mut given = input();
+        given.intervention_policy = policy;
+        assert_eq!(room_scope(&given), participant_scope(allows_set));
+    }
+}
+
 fn assert_values(mut sources: Sources) {
     let first = sources.chain_hash(1);
     let second = sources.chain_hash(2);
@@ -181,10 +195,11 @@ fn assert_values(mut sources: Sources) {
             descriptor_hash: sources.descriptor_hash,
             scheduler_seed: [4; 32],
             plugin_composition_hash: sources.composition_hash,
+            scope: participant_scope(true),
         },
         parent_cut_digest: first,
     };
-    assert_eq!(sources.load(1), Ok(expected));
+    assert_eq!(sources.load(1), Ok(expected.clone()));
     let later = CommitSourcesV1 {
         parent_cut_digest: second,
         ..expected

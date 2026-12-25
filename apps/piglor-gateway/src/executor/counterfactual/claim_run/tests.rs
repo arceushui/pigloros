@@ -743,7 +743,7 @@ async fn a_stale_poisoned_or_held_member_writes_nothing() {
         ClaimOutcomeV1::PoisonedStopped
     );
     assert_eq!(
-        stopped(refused_fork(ForkRefusalV1::Held)).await,
+        stopped(refused_fork(ForkRefusalV1::Guard(GuardFailureV1::Held))).await,
         ClaimOutcomeV1::PoisonedStopped
     );
 }
