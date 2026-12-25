@@ -87,20 +87,24 @@ pub(crate) fn seal_with_salt(
         return Err(ResidentErrorV1::BoundsExceeded);
     }
     let associated_data = encoded(|out| header(out, 7));
-    let (key, nonce) = content_key(&keys, context.role, &ids, salt)?;
     let mut sealed = Zeroizing::new([plaintext, &[0; TAG_BYTES]].concat());
-    let (body, tag_room) = sealed.split_at_mut(plaintext.len());
-    let tag = aes_gcm_seal(&key, &nonce, &associated_data, body)
-        .ok_or(ResidentErrorV1::EncryptionFailed)?;
-    tag_room.copy_from_slice(&tag);
-    let bytes = encoded(|out| {
-        header(out, 8);
-        out.byte_string(&sealed);
-    });
-    digest_key(&keys, context.role, &ids, salt).map(|digest_key| SealedResidentRecordV1 {
-        bytes: bytes.to_vec(),
-        digest_key,
-    })
+    content_key(&keys, context.role, &ids, salt)
+        .and_then(|(key, nonce)| {
+            let body = &mut sealed[..plaintext.len()];
+            aes_gcm_seal(&key, &nonce, &associated_data, body)
+                .ok_or(ResidentErrorV1::EncryptionFailed)
+        })
+        .and_then(|tag| {
+            sealed[plaintext.len()..].copy_from_slice(&tag);
+            let bytes = encoded(|out| {
+                header(out, 8);
+                out.byte_string(&sealed);
+            });
+            digest_key(&keys, context.role, &ids, salt).map(|digest_key| SealedResidentRecordV1 {
+                bytes: bytes.to_vec(),
+                digest_key,
+            })
+        })
 }
 
 /// Opens a record that must have the given type, id, role and keys.
@@ -144,14 +148,15 @@ pub fn open_resident_record_v1(
     // The associated data is the first seven elements as their own array.
     let mut associated_data = bytes[..header_end].to_vec();
     associated_data[0] = 0x87;
-    let (key, nonce) = content_key(&keys, role, &ids, &salt)?;
     let mut plaintext = Zeroizing::new(body.to_vec());
-    if !aes_gcm_open(&key, &nonce, &associated_data, &mut plaintext, tag) {
-        return Err(ResidentErrorV1::AuthenticationFailed);
-    }
-    digest_key(&keys, role, &ids, &salt).map(|digest_key| OpenedResidentRecordV1 {
-        plaintext,
-        digest_key,
+    content_key(&keys, role, &ids, &salt).and_then(|(key, nonce)| {
+        if !aes_gcm_open(&key, &nonce, &associated_data, &mut plaintext, tag) {
+            return Err(ResidentErrorV1::AuthenticationFailed);
+        }
+        digest_key(&keys, role, &ids, &salt).map(|digest_key| OpenedResidentRecordV1 {
+            plaintext,
+            digest_key,
+        })
     })
 }
 
@@ -218,7 +223,7 @@ fn derive<const N: usize>(
     let expanded =
         Hkdf::<Sha256>::new(Some(salt), input.as_flattened()).expand(info, output.as_mut_slice());
     expanded
-        .map_err(|_| ResidentErrorV1::EncryptionFailed)
+        .or(Err(ResidentErrorV1::EncryptionFailed))
         .map(|()| output)
 }
 
