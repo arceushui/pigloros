@@ -761,6 +761,46 @@ fn a_copy_that_isnt_ours_leaves_new_deletions_not_final() -> TestResult {
 }
 
 #[test]
+fn a_change_while_a_copy_is_written_leaves_the_next_one_due() -> TestResult {
+    let due = Some(WallTime::from_micros(0));
+    for destroys in [true, false] {
+        let state = state()?;
+        let place = place()?;
+        let mut holder = with_place(&state, &place)?;
+        let looked = look(&mut holder, now())?;
+        let job = holder.prepare_copy(&looked, now())?.ok_or("no job")?;
+        if destroys {
+            holder.destroy(erasure(1, Vec::new())?, now(), now())?;
+        } else {
+            assert_eq!(holder.make_keys()?, 64);
+        }
+        holder.confirm(&job.run(), now())?;
+        assert_eq!(holder.status().next_copy_try, due, "{destroys}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_copy_confirmed_again_is_a_day_ahead_only_without_a_change() -> TestResult {
+    let state = state()?;
+    let place = place()?;
+    let mut holder = with_place(&state, &place)?;
+    let looked = look(&mut holder, now())?;
+    let written = holder.prepare_copy(&looked, now())?.ok_or("no job")?.run();
+    for _ in 0..2 {
+        holder.confirm(&written, now())?;
+        assert_eq!(holder.status().next_copy_try, Some(days(1)));
+    }
+    holder.destroy(erasure(1, Vec::new())?, now(), now())?;
+    holder.confirm(&written, now())?;
+    assert_eq!(
+        holder.status().next_copy_try,
+        Some(WallTime::from_micros(0))
+    );
+    Ok(())
+}
+
+#[test]
 fn a_look_counts_although_no_copy_is_prepared() -> TestResult {
     let state = state()?;
     let place = place()?;
