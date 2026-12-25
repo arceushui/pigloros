@@ -513,7 +513,7 @@ fn modeled_frameless_renderers_leave_one_snapshot_and_hosting_ones_stay() {
     let one = without_frameless_renderers(entries.clone(), &[11, 13]);
     assert_eq!(one, entries[..2]);
     assert_eq!(select(&one, COREWEBVIEW2_PROCESS_KIND_RENDERER), Ok(12));
-    let two = without_frameless_renderers(entries.clone(), &[]);
+    let two = without_frameless_renderers(entries, &[]);
     assert!(select(&two, COREWEBVIEW2_PROCESS_KIND_RENDERER).is_err());
 }
 
