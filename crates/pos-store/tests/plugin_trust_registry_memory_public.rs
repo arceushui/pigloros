@@ -6,7 +6,7 @@
 #![cfg(target_os = "linux")]
 
 #[path = "support/plugin_trust_registry_fixtures.rs"]
-pub mod fixtures;
+pub mod plugin_trust_registry_fixtures;
 
 mod core_vectors {
     type Store = pos_store::memory::MemoryStore;
@@ -16,7 +16,9 @@ mod core_vectors {
 /// Vector E2 on an erased Timeline: Memory-only, because erasure completion is driven through the
 /// test-open gate that the `SQLite` store builds differently.
 mod erased_activation {
-    use super::fixtures::{activation, release_one, Env, RegistryError, TestResult};
+    use super::plugin_trust_registry_fixtures::{
+        activation, release_one, Env, RegistryError, TestResult,
+    };
     use pos_core::store::EventStore;
     use pos_store::{
         memory::MemoryStore,

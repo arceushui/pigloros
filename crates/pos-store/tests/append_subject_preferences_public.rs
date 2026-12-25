@@ -1,4 +1,3 @@
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 #![cfg(feature = "sqlite")]
 
 //! Public append-policy regressions, including verified historical imports.

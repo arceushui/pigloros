@@ -53,6 +53,8 @@ mod protection;
 mod quarantine;
 mod sealer;
 mod store_domain;
+#[cfg(target_os = "linux")]
+mod trap_retention;
 mod vault;
 
 #[cfg(target_os = "linux")]
@@ -192,4 +194,9 @@ pub use quarantine::{
     CommunityPreExecutionFailureInputV1, CommunityPreExecutionFailureV1,
     CommunityPreExecutionTrustV1, CommunityQuarantineContextV1, CommunityQuarantineReceiptV1,
     CommunityQuarantineResetCallV1, CommunityResetTrustEvidenceV1, CommunitySetReasonCallV1,
+};
+#[cfg(target_os = "linux")]
+pub use trap_retention::{
+    CommunityTrapInputNotRetainedCauseV1, CommunityTrapInputNotRetainedV1,
+    COMMUNITY_TRAP_INPUT_DEFAULT_BOUND_BYTES_V1, COMMUNITY_TRAP_INPUT_MAXIMUM_BOUND_BYTES_V1,
 };
