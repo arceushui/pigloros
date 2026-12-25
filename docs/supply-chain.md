@@ -81,10 +81,18 @@ Use a reviewed dependency update rather than editing a tag in place.
 CI, deploy and local builds pull only this project's public copies under
 `ghcr.io/arceushui/pigloros/base/`, always by digest, so they share no pull
 limit with anonymous users of Docker Hub or another public registry.
-`scripts/check_image_sources.py` refuses any other source, or a reference
-without a digest, in workflows, actions, Dockerfiles, compose files and shell
-scripts. To move a pin, first copy the new image (see "Images copied to this
-project's GHCR"), then change every reference:
+`scripts/check_image_sources.py` checks the tracked workflows, actions,
+Dockerfiles, compose files, Nix files, Makefiles and shell scripts. Every image
+reference there must be a copy listed in `.github/pinned-images.txt`, by digest.
+A `docker` command must be one of the lines the checker lists, and a `docker/*`
+action one it lists with its inputs, so a new use is reviewed there. It does not
+see Docker started by Python or another program, an image passed at run time
+through a variable of a listed line, other image tools such as skopeo or kind,
+actions outside `docker/*` that pull images themselves, generated files, or
+shell written to hide the word `docker`.
+
+To move a pin, first copy the new image (see "Images copied to this project's
+GHCR"), then change every reference:
 
 - the two base images in the `Dockerfile`;
 - the `ubuntu` image of the two isolated test runners, whose digest

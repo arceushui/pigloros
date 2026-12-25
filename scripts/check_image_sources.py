@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
-"""Refuse a container image that does not come from a listed source by digest.
+"""Refuse a container image that is not one of this project's copies by digest.
 
-Scans workflows, composite actions, Dockerfiles, compose files, Nix files and
-shell scripts. What it cannot read it refuses, so a new form of Docker use is
-added here in the same review.
+Scans the tracked workflows, composite actions, Dockerfiles, compose files, Nix
+files, Makefiles and shell scripts. A `docker` command in a `run:` step, script
+or Makefile must be one of the reviewed lines below, and a `docker/*` action one
+of those listed with its inputs, so a new use is added here in the same review.
+
+Out of scope: Docker started by Python or another program; an image named at run
+time through a variable of a reviewed line; other image tools (such as skopeo or
+kind); actions and reusable workflows outside `docker/*` that pull images
+themselves; generated files; and shell written to hide the word `docker`.
 """
 
 from __future__ import annotations
 
 import re
-import shlex
+import subprocess
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -19,92 +25,143 @@ import yaml
 # Only this project's own copies: any other registry's limit on anonymous
 # pulls is shared with strangers and fails whole CI runs.
 ALLOWED_SOURCES = ("ghcr.io/arceushui/pigloros/base/",)
-PINNED = re.compile(r"[^\s@$]+@sha256:[0-9a-f]{64}")
-# Images built earlier in the same job or by the script's caller.
-LOCAL_IMAGES = re.compile(r"pigloros-gateway:(ci|\$\{\{ inputs\.environment \}\})")
-# The only variables that may name an image, each in the one script that owns
-# it. The isolated runners' own checker pins what they hold.
-REVIEWED_VARIABLES = {
-    "scripts/run-isolated-test.sh": {"$ISOLATION_IMAGE"},
-    "scripts/run-isolated-with-net-admin-test.sh": {"$ISOLATION_IMAGE"},
-    "scripts/check-gateway-image-notices.sh": {"${image}"},
-}
-RUNNER_ARGUMENTS = "${docker_arguments[@]}"
-SKIPPED_DIRECTORIES = {".git", "target", "node_modules"}
-
-# `docker pull`, `docker run`, `"${docker[@]}" pull` and the same under
-# `docker container`/`docker image`.
-DOCKER_COMMAND = re.compile(
-    r"(?<![\w./-])(?:docker|podman|\"?\$\{docker\[@\]\}\"?)\s+"
-    r"(?:(?:container|image)\s+)?(run|create|pull)(?![\w-])(.*)"
+LIST = ".github/pinned-images.txt"
+PINNED = re.compile(r"(?P<name>[a-z0-9-]+)(?::(?P<tag>[\w.-]+))?@(?P<digest>sha256:[0-9a-f]{64})")
+REFERENCE = re.compile(re.escape(ALLOWED_SOURCES[0]) + r"""[^\s'",;)]*""")
+# The word `docker` as a command, also after a path or as `"${docker[@]}"`.
+DOCKER_WORD = re.compile(
+    r"(?<![\w.$-])(?:docker(?:-compose)?|podman)(?:\.exe)?(?![\w./:-])"
 )
-FLAGS = {"--rm", "-d", "-i", "-t", "-it", "--init", "--read-only", "--quiet", "-q"}
-VALUE_FLAGS = {"--name", "-p", "--entrypoint", "-e", "--env", "--pull", "--network"}
+SHELL_SHEBANG = re.compile(r"#!.*\b(?:ba|da|z)?sh\b")
+
+RUNNER_LINES = (
+    "local docker=(",
+    'DOCKER_HOST="$DOCKER_SOCKET" docker',
+    'DOCKER_HOST="$DOCKER_SOCKET" timeout --kill-after=2s 10s docker',
+    '"${docker[@]}" inspect "$CONTAINER_NAME"',
+    '"${docker[@]}" rm -f "$CONTAINER_NAME"',
+    '"${docker[@]}" ps -a',
+    '"${docker[@]}" events --since "$1" --until "$2"',
+    '"${docker[@]}" info',
+    'if timeout --kill-after=2s 10s "${docker[@]}" image inspect "$ISOLATION_IMAGE"'
+    " >/dev/null 2>&1; then",
+    'if timeout --kill-after=5s "$PULL_SECONDS" "${docker[@]}" pull --quiet'
+    ' "$ISOLATION_IMAGE" >&2; then',
+)
+RUNNER_START = (
+    'timeout --signal=TERM --kill-after=5s "$DOCKER_SECONDS" env -i'
+    ' "PATH=$RUNNER_PATH" HOME=/nonexistent "DOCKER_HOST=$DOCKER_SOCKET"'
+    ' docker run --pull never "${docker_arguments[@]}" "$ISOLATION_IMAGE"'
+    ' timeout --preserve-status --signal=TERM --kill-after=5s "$TEST_SECONDS"'
+)
+SMOKE_RUN = "docker run --rm -d -p 8080:8080 --name pigloros-smoke pigloros-gateway:"
+# Every `docker` line of the repository, by file, continuations joined and
+# spacing collapsed. The isolated runners' own checker pins what they hold.
+REVIEWED_LINES = {
+    ".github/workflows/ci.yml": {
+        "docker image ls --digests",
+        SMOKE_RUN + "ci",
+        "docker stop pigloros-smoke",
+    },
+    ".github/workflows/deploy.yml": {
+        SMOKE_RUN + "${{ inputs.environment }}",
+        "docker stop pigloros-smoke",
+    },
+    "scripts/check-gateway-image-notices.sh": {
+        'docker run --rm --entrypoint sh "${image}" -c "${inspect}" sh'
+        ' "${dir}/THIRD-PARTY-NOTICES.txt" "${dir}/third-party-notices.json"',
+    },
+    "scripts/run-isolated-test.sh": {
+        *RUNNER_LINES,
+        RUNNER_START + ' "$TEST_BINARY" --exact "$TEST_NAME" --nocapture',
+    },
+    "scripts/run-isolated-with-net-admin-test.sh": {
+        *RUNNER_LINES,
+        RUNNER_START + ' /bin/sh -c "$READ_ONLY_PROBE" read-only-probe'
+        ' "$TEST_BINARY" --exact "$TEST_NAME" --nocapture',
+    },
+}
+# The `docker/*` actions in use, with the inputs they may take; None for any.
+# An input left out here, such as `sbom`, `attests`, `build-args` or
+# `build-contexts`, can name or pull another image.
+REVIEWED_ACTIONS = {
+    "docker/login-action": None,
+    "docker/metadata-action": None,
+    "docker/setup-buildx-action": {"driver-opts"},
+    "docker/build-push-action": {
+        "cache-from",
+        "cache-to",
+        "context",
+        "labels",
+        "load",
+        "push",
+        "tags",
+    },
+}
 
 
-def allowed(reference: str) -> bool:
-    return PINNED.fullmatch(reference) is not None and reference.startswith(ALLOWED_SOURCES)
+def listed_images(root: Path) -> dict[str, tuple[str, str]]:
+    """The tag and digest of each image the project copies, by name."""
+    images = {}
+    file = root / LIST
+    if file.is_file():
+        for line in file.read_text(encoding="utf-8").splitlines():
+            words = line.split("#", 1)[0].split()
+            if len(words) == 4:
+                images[words[0]] = (words[2], words[3])
+    return images
 
 
-def shell_image(words: list[str]) -> str | None:
-    """The image argument of `docker run|create|pull`, or None if unreadable."""
-    index = 0
-    while index < len(words):
-        word = words[index]
-        if word in FLAGS or word == RUNNER_ARGUMENTS:
-            index += 1
-        elif word in VALUE_FLAGS:
-            index += 2
-        elif word.startswith("-"):
-            return None
-        else:
-            return word
-    return None
+def allowed(reference: str, images: dict[str, tuple[str, str]]) -> bool:
+    if not reference.startswith(ALLOWED_SOURCES[0]):
+        return False
+    match = PINNED.fullmatch(reference.removeprefix(ALLOWED_SOURCES[0]))
+    if match is None or match["name"] not in images:
+        return False
+    tag, digest = images[match["name"]]
+    return match["digest"] == digest and match["tag"] in {None, tag}
+
+
+def without_comments(text: str) -> str:
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+
+
+def reference_problems(text: str, images: dict) -> Iterator[str]:
+    """Every mention of a copy, also outside a command, must be a listed one."""
+    for reference in REFERENCE.findall(without_comments(text)):
+        if not allowed(reference, images):
+            yield f"not a listed copy: {reference}"
 
 
 def shell_problems(text: str, path: str) -> Iterator[str]:
-    for line in text.replace("\\\n", " ").splitlines():
-        if line.lstrip().startswith("#"):
-            continue
-        for command in DOCKER_COMMAND.finditer(line):
-            # Expressions hold spaces; keep each one word.
-            rest = re.sub(r"\$\{\{ *([\w.]+) *\}\}", r"${{\1}}", command.group(2))
-            try:
-                lexer = shlex.shlex(rest, posix=True, punctuation_chars=";&|<>")
-                lexer.whitespace_split = True
-                words = list(lexer)
-            except ValueError:
-                words = []
-            image = shell_image(words)
-            if image is not None:
-                image = re.sub(r"\$\{\{([\w.]+)\}\}", r"${{ \1 }}", image)
-            if image is None or not (
-                allowed(image)
-                or LOCAL_IMAGES.fullmatch(image)
-                or image in REVIEWED_VARIABLES.get(path, set())
-            ):
-                yield f"docker {command.group(1)} of an unlisted image: {line.strip()}"
+    # A comment's backslash does not continue it, so comments go first.
+    for line in without_comments(text).replace("\\\n", " ").splitlines():
+        line = " ".join(line.split())
+        if DOCKER_WORD.search(line) and line not in REVIEWED_LINES.get(path, set()):
+            yield f"docker command that is not reviewed: {line}"
 
 
-def dockerfile_problems(text: str) -> Iterator[str]:
+def dockerfile_problems(text: str, images: dict) -> Iterator[str]:
     stages: set[str] = set()
-    joined = re.sub(r"\\[ \t]*\n", " ", text)
-    for line in joined.splitlines():
+    for line in text.splitlines():
         directive = re.match(r"\s*#\s*syntax\s*=\s*(\S+)", line, re.I)
-        if directive and not allowed(directive.group(1)):
+        if directive and not allowed(directive.group(1), images):
             yield f"syntax frontend from an unlisted source: {directive.group(1)}"
+    # Docker drops comment lines before it joins continued ones.
+    for line in re.sub(r"\\[ \t]*\n", " ", without_comments(text)).splitlines():
         words = line.split()
-        if not words or words[0].startswith("#"):
+        if words and words[0].upper() == "ONBUILD":
+            words = words[1:]
+        if not words:
             continue
         instruction = words[0].upper()
+        stage = None
         sources: list[str] = []
         if instruction == "FROM":
             arguments = [word for word in words[1:] if not word.startswith("--")]
             sources = arguments[:1] or [""]
             if len(arguments) == 3 and arguments[1].upper() == "AS":
                 stage = arguments[2].lower()
-            else:
-                stage = None
         elif instruction in {"COPY", "ADD"}:
             sources = [word[7:] for word in words if word.startswith("--from=")]
         elif instruction == "RUN":
@@ -116,35 +173,41 @@ def dockerfile_problems(text: str) -> Iterator[str]:
                 if option.startswith("from=")
             ]
         for source in sources:
-            if not (allowed(source) or source.lower() in stages):
+            if not (allowed(source, images) or source.lower() in stages):
                 yield f"{instruction} takes an unlisted image: {source}"
-        if instruction == "FROM" and stage:
+        if stage:
             stages.add(stage)
 
 
-def buildx_problems(step: dict) -> Iterator[str]:
-    options = step.get("with") or {}
-    if options.get("driver") == "docker":
+def action_problems(step: dict, images: dict) -> Iterator[str]:
+    """Problems of a `docker/*` action used by a step or as a reusable workflow."""
+    name = str(step.get("uses", "")).partition("@")[0].lower()
+    if not name.startswith("docker/"):
         return
-    images = [
-        option.strip()[6:]
-        for option in re.split(r"[\n,]", str(options.get("driver-opts", "")))
-        if option.strip().startswith("image=")
-    ]
-    if len(images) != 1 or not allowed(images[0]):
-        yield f"setup-buildx needs a builder image from a listed source: {images}"
+    if name not in REVIEWED_ACTIONS:
+        yield f"docker action that is not reviewed: {name}"
+        return
+    options = step.get("with") or {}
+    inputs = REVIEWED_ACTIONS[name]
+    if inputs is not None and set(options) - inputs:
+        yield f"{name} input that is not reviewed: {sorted(set(options) - inputs)}"
+    elif name == "docker/build-push-action" and options.get("context") != ".":
+        yield f"{name} must build the checked-out tree"
+    elif name == "docker/setup-buildx-action":
+        builders = [
+            option.strip()[6:]
+            for option in re.split(r"[\n,]", str(options.get("driver-opts", "")))
+            if option.strip().startswith("image=")
+        ]
+        if len(builders) != 1 or not allowed(builders[0], images):
+            yield f"setup-buildx needs a builder image from a listed source: {builders}"
 
 
-def step_problems(step: dict, path: str) -> Iterator[str]:
+def step_problems(step: dict, path: str, images: dict) -> Iterator[str]:
     uses = str(step.get("uses", ""))
-    if uses.startswith("docker://") and not allowed(uses.removeprefix("docker://")):
+    if uses.startswith("docker://") and not allowed(uses.removeprefix("docker://"), images):
         yield f"Docker action from an unlisted source: {uses}"
-    if uses.startswith("docker/setup-buildx-action@"):
-        yield from buildx_problems(step)
-    if uses.startswith("docker/build-push-action@") and "build-contexts" in (
-        step.get("with") or {}
-    ):
-        yield "build-contexts can replace a base image and is not reviewed"
+    yield from action_problems(step, images)
     if "run" in step:
         yield from shell_problems(str(step["run"]), path)
 
@@ -153,7 +216,7 @@ def container_image(value: object) -> str:
     return str(value.get("image", "") if isinstance(value, dict) else value)
 
 
-def workflow_problems(document: object, path: str) -> Iterator[str]:
+def workflow_problems(document: object, path: str, images: dict) -> Iterator[str]:
     """Problems of a workflow or of a composite or Docker action."""
     if not isinstance(document, dict):
         yield "is not a YAML mapping"
@@ -163,65 +226,90 @@ def workflow_problems(document: object, path: str) -> Iterator[str]:
         if "container" in job:
             containers.append(job["container"])
         for container in containers:
-            if not allowed(container_image(container)):
+            if not allowed(container_image(container), images):
                 yield f"job container from an unlisted source: {container_image(container)}"
+        yield from action_problems(job, images)
         for step in job.get("steps") or []:
-            yield from step_problems(step, path)
+            yield from step_problems(step, path, images)
     runs = document.get("runs") or {}
     image = str(runs.get("image", ""))
-    if image.startswith("docker://") and not allowed(image.removeprefix("docker://")):
+    if image.startswith("docker://") and not allowed(image.removeprefix("docker://"), images):
         yield f"Docker action from an unlisted source: {image}"
     for step in runs.get("steps") or []:
-        yield from step_problems(step, path)
+        yield from step_problems(step, path, images)
 
 
-def compose_problems(document: object) -> Iterator[str]:
+def is_compose(name: str, document: object) -> bool:
+    """A compose file by its name, or by services that name or build an image."""
+    if name.startswith(("docker-compose", "compose")):
+        return True
+    services = document.get("services") if isinstance(document, dict) else None
+    return isinstance(services, dict) and any(
+        isinstance(service, dict) and ("image" in service or "build" in service)
+        for service in services.values()
+    )
+
+
+def compose_problems(document: object, images: dict) -> Iterator[str]:
     services = document.get("services") if isinstance(document, dict) else None
     for service in (services or {}).values():
         build = service.get("build")
-        if "image" in service and not allowed(str(service["image"])):
+        if "image" in service and not allowed(str(service["image"]), images):
             yield f"compose image from an unlisted source: {service['image']}"
         if isinstance(build, dict):
             if "dockerfile_inline" in build:
-                yield from dockerfile_problems(str(build["dockerfile_inline"]))
+                yield from dockerfile_problems(str(build["dockerfile_inline"]), images)
             if "additional_contexts" in build:
                 yield "additional_contexts can replace a base image and is not reviewed"
 
 
-def file_problems(file: Path, path: str) -> Iterator[str]:
+def file_problems(file: Path, path: str, images: dict) -> Iterator[str]:
     name = file.name.lower()
     yaml_file = file.suffix in {".yml", ".yaml"}
     is_action = name in {"action.yml", "action.yaml"}
     is_workflow = yaml_file and path.startswith(".github/workflows/")
-    is_compose = yaml_file and name.startswith(("docker-compose", "compose"))
     is_dockerfile = "dockerfile" in name or "containerfile" in name
-    is_shell = file.suffix in {".sh", ".bash", ".ps1"} or path.startswith(".githooks/")
-    if not (is_action or is_workflow or is_compose or is_dockerfile or is_shell or file.suffix == ".nix"):
-        return
+    is_shell = (
+        file.suffix in {".sh", ".bash", ".ps1", ".mk"}
+        or name in {"makefile", "gnumakefile", "justfile"}
+        or path.startswith(".githooks/")
+    )
+    if not (is_shell or yaml_file or is_dockerfile or file.suffix == ".nix"):
+        with file.open("rb") as stream:
+            first = stream.readline(200).decode("utf-8", "replace")
+        is_shell = SHELL_SHEBANG.match(first) is not None
+        if not is_shell:
+            return
     text = file.read_text(encoding="utf-8")
+    found: list[str] = []
     if is_dockerfile:
-        yield from dockerfile_problems(text)
+        found = list(dockerfile_problems(text, images))
     elif is_shell:
-        yield from shell_problems(text, path)
+        found = list(shell_problems(text, path))
     elif file.suffix == ".nix":
         if "dockerTools.pullImage" in text:
-            yield "dockerTools.pullImage is not a reviewed image source"
+            found = ["dockerTools.pullImage is not a reviewed image source"]
+    elif is_action or is_workflow:
+        found = list(workflow_problems(yaml.safe_load(text), path, images))
     else:
-        document = yaml.safe_load(text)
-        if is_compose:
-            yield from compose_problems(document)
-        else:
-            yield from workflow_problems(document, path)
+        documents = list(yaml.safe_load_all(text))
+        if not any(is_compose(name, document) for document in documents):
+            return
+        for document in documents:
+            found.extend(compose_problems(document, images))
+    yield from found or reference_problems(text, images)
 
 
 def problems(root: Path) -> list[str]:
+    images = listed_images(root)
+    listing = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "-z"], check=True, capture_output=True
+    )
     found = []
-    for file in sorted(root.rglob("*")):
-        relative = file.relative_to(root)
-        if SKIPPED_DIRECTORIES.intersection(relative.parts) or not file.is_file():
-            continue
-        path = relative.as_posix()
-        found.extend(f"{path}: {problem}" for problem in file_problems(file, path))
+    for path in sorted(filter(None, listing.stdout.decode("utf-8").split("\0"))):
+        file = root / path
+        if file.is_file():
+            found.extend(f"{path}: {problem}" for problem in file_problems(file, path, images))
     return found
 
 
