@@ -231,6 +231,16 @@ fn hosted_open_error(error: LocalErasureOpenErrorV1) -> ExperimentError {
     }
 }
 
+// Pins do not cover `EPF1`, so a fork compares the execution profiles too.
+fn fork_composition(
+    registry: &PluginRegistry,
+) -> (
+    pos_runtime::PluginComposition,
+    Vec<(pos_core::ids::PluginId, Option<Hash>)>,
+) {
+    (registry.composition(), registry.execution_profile_digests())
+}
+
 fn bind_fork_registry_erasure_gate(
     registry: &mut PluginRegistry,
     parent: &PluginRegistry,
@@ -2911,10 +2921,7 @@ impl ExperimentSession {
         if let Some(gate) = self.registry.clone_consent_gate() {
             registry = registry.with_consent_gate(gate);
         }
-        // Pins do not cover `EPF1`, so the execution profiles are compared too.
-        if registry.composition() != composition
-            || registry.execution_profile_digests() != self.registry.execution_profile_digests()
-        {
+        if fork_composition(&registry) != fork_composition(&self.registry) {
             return Err(ExperimentError::IncompatibleForkRegistry);
         }
         let (events, ancestry) = lock_store(&self.store).and_then(|store| {

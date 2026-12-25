@@ -44,9 +44,9 @@ use crate::{
         AdmittedCompositionV1, AdmittedManifestPolicySourceV1, DomainImplementationKindV1,
         ManifestRegistrationErrorV1, ManifestSlotErrorV1, ManifestSlotV1, PluginAvailabilityV1,
         PluginComposition, PluginCompositionErrorV1, PluginExecutionModeV1, PluginIsolationV1,
-        PluginPinFieldV1, PluginRegistrationV1, RegisteredEventSchema, RegisteredPlugin,
-        RequiredPluginCompositionV1, RequiredPluginV1, ResolvedPluginCompositionV1,
-        ResolvedPluginV1,
+        PluginPinFieldV1, PluginPinV1, PluginRegistrationV1, RegisteredEventSchema,
+        RegisteredPlugin, RequiredPluginCompositionV1, RequiredPluginV1,
+        ResolvedPluginCompositionV1, ResolvedPluginV1,
     },
     counterfactual::declared_observation::DeclaredDriverObservationV1,
     driver::{
@@ -1531,7 +1531,6 @@ const fn plugin_name(entry: &PluginEntry) -> &str {
     entry.name.as_str()
 }
 
-#[cfg(any(test, feature = "test-support"))]
 // The BLAKE3 digest of the `EPF1` a closure retains. `None` without a closure or with an empty
 // (Generated) member.
 fn retained_execution_profile_digest(entry: &PluginEntry) -> Option<Hash> {
@@ -1542,6 +1541,30 @@ fn retained_execution_profile_digest(entry: &PluginEntry) -> Option<Hash> {
     profile.map(|bytes| Hash::from_bytes(*blake3::hash(bytes).as_bytes()))
 }
 
+// The first field in which a registration differs from a required Plugin.
+fn mismatched_pin_field(
+    entry: &PluginEntry,
+    pin: &PluginPinV1,
+    expected: &RequiredPluginV1,
+) -> Option<PluginPinFieldV1> {
+    if entry.version != expected.version() {
+        Some(PluginPinFieldV1::Version)
+    } else if pin.configuration_digest() != expected.pin().configuration_digest() {
+        Some(PluginPinFieldV1::ConfigurationDigest)
+    } else if pin.implementation_kind() != expected.pin().implementation_kind() {
+        Some(PluginPinFieldV1::ImplementationKind)
+    } else if pin.isolation() != expected.pin().isolation() {
+        Some(PluginPinFieldV1::Isolation)
+    } else if pin.roles() != expected.pin().roles() {
+        Some(PluginPinFieldV1::Roles)
+    } else if retained_execution_profile_digest(entry) != expected.execution_profile_digest() {
+        Some(PluginPinFieldV1::ExecutionProfile)
+    } else {
+        None
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
 fn plugin_ownership_row(entry: &PluginEntry) -> (Vec<String>, Option<Vec<u8>>) {
     let owned = entry.owned_event_types.iter().map(Kind::as_str);
     let mut owned_event_types: Vec<String> = owned.map(str::to_owned).collect();
@@ -2250,27 +2273,7 @@ impl PluginRegistry {
                     plugin_id: expected.plugin_id(),
                 });
             };
-            let field = if entry.version != expected.version() {
-                Some(PluginPinFieldV1::Version)
-            } else if registration.pin().configuration_digest()
-                != expected.pin().configuration_digest()
-            {
-                Some(PluginPinFieldV1::ConfigurationDigest)
-            } else if registration.pin().implementation_kind()
-                != expected.pin().implementation_kind()
-            {
-                Some(PluginPinFieldV1::ImplementationKind)
-            } else if registration.pin().isolation() != expected.pin().isolation() {
-                Some(PluginPinFieldV1::Isolation)
-            } else if registration.pin().roles() != expected.pin().roles() {
-                Some(PluginPinFieldV1::Roles)
-            } else if retained_execution_profile_digest(entry)
-                != expected.execution_profile_digest()
-            {
-                Some(PluginPinFieldV1::ExecutionProfile)
-            } else {
-                None
-            };
+            let field = mismatched_pin_field(entry, registration.pin(), expected);
             if let Some(field) = field {
                 return Err(PluginCompositionErrorV1::IncompatibleImplementation {
                     plugin_id: expected.plugin_id(),
