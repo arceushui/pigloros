@@ -500,7 +500,13 @@ fn check_an_erasure_is_a_reason<S: Store>(store: S, _clock: &SetClock) -> TestRe
     use ResidentKeyStoreErrorV1::{Conflict, NoDestructionReason};
     let store = Rc::new(RefCell::new(store));
     let room_speech = ResidentKeyAssignmentV1::RoomSpeech { room: entity(50) };
-    for (key, assignment) in (1..).zip([speech(40), speech(42), room_speech]) {
+    let memory = ResidentKeyAssignmentV1::Memory {
+        room: entity(50),
+        person: entity(40),
+        grant: withdrawn(40, 1, 0).grant,
+        grant_digest: withdrawn(40, 1, 0).grant_digest,
+    };
+    for (key, assignment) in (1..).zip([speech(40), speech(42), room_speech, memory]) {
         store
             .borrow_mut()
             .assign_resident_key([key; 16], assignment, false, micros(0))?;
@@ -532,8 +538,18 @@ fn check_an_erasure_is_a_reason<S: Store>(store: S, _clock: &SetClock) -> TestRe
             (ResidentKeyStateV1::DestructionPending, Some(erasure(&own))),
             (ResidentKeyStateV1::Active, None),
             (ResidentKeyStateV1::Active, None),
+            (ResidentKeyStateV1::Active, None),
         ]
     );
+    // The erasure covers the person's memory key too. The room's retention end
+    // then leaves each pending row its first reason.
+    begin(4, &own)?;
+    let ended = store.borrow_mut().end_resident_room_retention(entity(50))?;
+    assert_eq!(ended.keys, [[1; 16], [2; 16], [3; 16], [4; 16]]);
+    let retention = ResidentDestructionReasonV1::RetentionEnding(entity(50));
+    let reasons: Vec<_> = facts(&store)?.keys.iter().map(|row| row.reason).collect();
+    let first = [erasure(&own), retention, retention, erasure(&own)];
+    assert_eq!(reasons, first.map(Some));
     store
         .borrow_mut()
         .finish_resident_key_destruction([1; 16])?;

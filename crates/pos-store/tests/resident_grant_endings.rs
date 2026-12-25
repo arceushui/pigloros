@@ -330,28 +330,64 @@ fn a_noted_grant_ending_is_a_reason_for_the_keys_of_that_grant() -> TestResult {
         fixture.store.finish_resident_key_destruction([1; 16])?;
         let row = fixture.store.resident_key([1; 16])?.ok_or("no row")?;
         assert_eq!(row.reason, Some(ended), "{name}");
-        // The ended grant takes no new key, whatever digest is named; another
-        // grant and a key that serves none still do.
+    }
+    Ok(())
+}
+
+#[test]
+fn an_ended_grant_takes_no_new_key() -> TestResult {
+    for mut fixture in seeded()? {
+        let name = fixture.name;
+        let (subject, grant) = (fixture.subject, fixture.grant_ref());
+        let digest = fixture.grant.payload_hash;
+        let memory = |grant, grant_digest| ResidentKeyAssignmentV1::Memory {
+            room: ROOM,
+            person: subject,
+            grant,
+            grant_digest,
+        };
+        let other = ResidentGrantRefV1 {
+            event: EventId::new(),
+            ..grant
+        };
+        let seq = fixture.grant.seq.as_u64();
+        fixture.end(&fixture.revocation(seq, seq + 1)?)?;
+        // Whatever digest is named; another grant and a key that serves none
+        // are still taken.
         let read = fixture.store.resident_highest_time()?;
+        let refused = Err(ResidentKeyStoreErrorV1::GrantEnded);
+        let speech = ResidentKeyAssignmentV1::PersonSpeech {
+            room: ROOM,
+            person: subject,
+        };
         for (key, assignment, expected) in [
-            (
-                5,
-                memory(grant, digest),
-                Err(ResidentKeyStoreErrorV1::GrantEnded),
-            ),
-            (
-                6,
-                memory(grant, Hash::from_bytes([9; 32])),
-                Err(ResidentKeyStoreErrorV1::GrantEnded),
-            ),
-            (7, memory(other, digest), Ok(())),
-            (8, speech, Ok(())),
+            (1, memory(grant, digest), refused),
+            (2, memory(grant, Hash::from_bytes([9; 32])), refused),
+            (3, memory(other, digest), Ok(())),
+            (4, speech, Ok(())),
         ] {
             let assigned = fixture
                 .store
                 .assign_resident_key([key; 16], assignment, false, read);
             assert_eq!(assigned, expected, "{name} {key}");
         }
+        // Also once the log entry of the end is noted.
+        let logged = ResidentFileNoteV1 {
+            file: ResidentNotedFileV1 {
+                file_id: [1; 16],
+                number: None,
+            },
+            logged_erasures: Vec::new(),
+            logged_grants: vec![grant],
+        };
+        fixture
+            .store
+            .note_resident_key_file(ResidentHolderV1::Gateway, &logged)?;
+        let assigned =
+            fixture
+                .store
+                .assign_resident_key([5; 16], memory(grant, digest), false, read);
+        assert_eq!(assigned, refused, "{name}");
     }
     Ok(())
 }
