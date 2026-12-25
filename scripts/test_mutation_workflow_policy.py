@@ -94,7 +94,7 @@ VERIFY_RUN = """python3 scripts/plan_mutation_shards.py verify \\
   --shards "${{ needs.mutation-plan.outputs.shards }}" \\
   --shard "${{ matrix.shard }}"
 """
-PLANNER_SHA256 = "fd6d92b906e477d52bfdde158b14a621f49d4cd96f73ddd9dbb5fabc530649e6"
+PLANNER_SHA256 = "14d8534074ef8c70892d83b939edce532eacc49b1d4292f2fc7e995a1a2a7073"
 CANARY_SCRIPT_SHA256 = "63b2cd804a68009427485f06dc24a7880cabda0968e9a8fdb104c55d89cb6792"
 # Pin the complete reviewed parsed program, including comments and heredoc data.
 # This policy snapshot is not a shell-semantics oracle; digest changes need review.
@@ -1139,7 +1139,7 @@ class ShardPlannerTests(unittest.TestCase):
         self.assertEqual(verify("11", "2", "0"), 0)
         self.assertEqual(verify("11", "2", "1"), 0)
         reordered = json.dumps(list(reversed(json.loads(listing(11)))))
-        self.assertEqual(verify("11", "2", "0", stdout=reordered), 0)
+        self.assertEqual(verify("11", "2", "0", stdout=reordered), 1)
         self.assertEqual(verify("11", "2", "0", stdout=listing(11, first=1)), 1)
         self.assertEqual(verify("11", "2", "0", digest=""), 1)
         for name, arguments in (

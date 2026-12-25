@@ -79,8 +79,8 @@ def mutant_names(status: int, stdout: str, stderr: str) -> list[str]:
 
 
 def digest_of(names: list[str]) -> str:
-    """Identify the set of mutants, whatever order it is listed in."""
-    return hashlib.sha256(json.dumps(sorted(names)).encode("utf-8")).hexdigest()
+    """Identify the mutants in listing order, which is what shards slice."""
+    return hashlib.sha256(json.dumps(names).encode("utf-8")).hexdigest()
 
 
 def list_mutants(diff: str) -> list[str]:
@@ -114,7 +114,7 @@ def verify(diff: str, total: int, digest: str, shards: int, shard: int) -> None:
     if found != total:
         raise PlanError(f"this shard lists {found} mutants, the plan has {total}")
     if digest_of(names) != digest:
-        raise PlanError("this shard lists a different set of mutants than the plan")
+        raise PlanError("this shard lists different mutants, or another order, than the plan")
     if shards != shard_count(found):
         raise PlanError(f"{found} mutants need {shard_count(found)} shards, not {shards}")
     if not 0 <= shard < shards:

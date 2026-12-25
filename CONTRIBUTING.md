@@ -337,8 +337,8 @@ both.
 Mutation is changed-line scoped. A `mutation-plan` job lists the diff's mutants
 without building and plans one shard per ten mutants, at most sixteen, on at
 most eight concurrent runners; a diff with no mutants takes no shard runner.
-Each shard lists them again and rejects a total or shard count that differs
-from the plan. Each runner uses one mutation worker with one compiler job
+Each shard lists them again and rejects a mutant set, total or shard count that
+differs from the plan. Each runner uses one mutation worker with one compiler job
 and four libtest harness threads. These four configured harness
 slots are not a hard CPU or process limit. The shards retain the full
 selection and the existing 60-minute watchdog, 240-second Test limit and
