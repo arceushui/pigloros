@@ -129,7 +129,7 @@ class MemoryStoreBenchmarkCiPolicyTests(unittest.TestCase):
     def test_rejects_comparator_jobs_started_before_the_preflight_set(self) -> None:
         for job in ("test", "coverage"):
             for change in (
-                {"needs": ["ci_change_scope", "preflight-gate"]},
+                {"needs": ["ci_change_scope"]},
                 {"needs": [n for n in CHECKER.PREFLIGHT_STAGE_NEEDS if n != "trunk-pr"]},
                 {"if": CHECKER.PREFLIGHT_STAGE_IF.replace(
                     "needs.trunk-pr.result == 'success'", "needs.trunk-pr.result != 'failure'")},

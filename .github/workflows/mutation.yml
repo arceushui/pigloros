@@ -209,8 +209,7 @@ jobs:
           if-no-files-found: ignore
 
   mutation-gate:
-    # The caller waits on this fan-in before starting ASan. Individual shards
-    # must never be configured as independent merge approvals.
+    # Individual shards must never be configured as independent merge approvals.
     name: diff mutation testing
     if: always()
     needs: [mutation-changes, mutation-baseline, mutation-canary, mutation]
