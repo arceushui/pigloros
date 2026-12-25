@@ -22,8 +22,8 @@ def require(text: str, fragment: str, source: Path) -> None:
 # structural checks below still hold over the pinned text, so a pin cannot be
 # moved to a runner that drops them.
 RUNNER_DIGESTS = {
-    "run-isolated-test.sh": "c40a8b96cf469e5a564468ef864dfccaf12ac1f12df32ba3e74460fc788728f0",
-    "run-isolated-with-net-admin-test.sh": "81d98a53cce45d6f7be6b2539c714e818b8268cb6a60faba29f85ac78fcfb880",
+    "run-isolated-test.sh": "2ad111c40bd8e0df0096e39c6e1718c409a8ee4abb7e3c5b51d0d5961617ed54",
+    "run-isolated-with-net-admin-test.sh": "6bc953b4c5af3ef659b46fe5a0e9eac0ef4e9db048c3215d7d7d62d193c5aedf",
 }
 # Owner decision 2026-11-09 (#911): the one runner that may add capabilities,
 # exactly these, for the Local namespace adapter tests that own it.
@@ -215,8 +215,10 @@ PULL_FUNCTION = (
     '    image=${ISOLATION_IMAGES[attempt % ${#ISOLATION_IMAGES[@]}]}\n'
     '    if timeout --kill-after=5s "$PULL_SECONDS" "${docker[@]}" pull --quiet "$image" >&2; then\n'
     '      ISOLATION_IMAGE=$image\n'
+    '      echo "isolated runner: pulled $image" >&2\n'
     '      return 0\n'
     '    fi\n'
+    '    echo "isolated runner: the pull of $image was refused" >&2\n'
     '    if ((attempt + 1 < PULL_ATTEMPTS)); then\n'
     '      sleep 5\n'
     '    fi\n'
@@ -224,7 +226,6 @@ PULL_FUNCTION = (
     '  prepull_failed "$began" "the image pull failed in all $PULL_ATTEMPTS attempts of $PULL_SECONDS"\n'
     '}\n'
 )
-ISOLATION_ASSIGNMENT = re.compile(r"\bISOLATION_(?:DIGEST|IMAGES?)\b(?:\[[^]]*\])?\+?=")
 # What every runner keeps: a bounded, networkless, read-only container that
 # drops every capability and sees the host read-only.
 # Inspect reads the container's State before it is removed; info, the likeliest
@@ -328,9 +329,9 @@ def check_runner(runner_path: Path) -> None:
         raise SystemExit(f"{runner_path}: ambient sudo and privileged containers are forbidden")
     if re.search(r"(?m)(?:^[ \t]*|[;&|][ \t]*)rm[ \t]+-[^\n]*r", runner):
         raise SystemExit(f"{runner_path}: recursive host-path deletion is forbidden")
-    assigned = ISOLATION_ASSIGNMENT.findall(runner)
-    if assigned != ISOLATION_ASSIGNMENT.findall(ISOLATION_IMAGE_DEFINITION + PULL_FUNCTION):
-        raise SystemExit(f"{runner_path}: chooses an isolation image of its own: {assigned}")
+    reviewed = ISOLATION_IMAGE_DEFINITION + PULL_FUNCTION + RUNNER_DOCKER
+    if runner.count("ISOLATION_") != reviewed.count("ISOLATION_"):
+        raise SystemExit(f"{runner_path}: uses the isolation image outside its reviewed lines")
     for fragment in RUNNER_FRAGMENTS:
         require(runner, fragment, runner_path)
     positions = [runner.find(fragment) for fragment in PREPULL_ORDER]

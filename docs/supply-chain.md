@@ -76,10 +76,13 @@ Use a reviewed dependency update rather than editing a tag in place.
    ```
 
    Replace the `sha256:` digest while retaining the human-readable tag before
-   `@`.
+   `@` where the reference has one, as the Dockerfile's bases do.
 
 No image comes from Docker Hub: its limit on anonymous pulls fails whole CI
-runs. Resolve and name images on these sources, always by digest:
+runs. `scripts/check_image_sources.py` refuses an image from an unlisted source
+or without a digest in workflows, actions, Dockerfiles, compose files and shell
+scripts. The runners' references carry no tag. Resolve and
+name images on these sources, always by digest:
 
 - The Dockerfile's base images come from Amazon ECR Public
   (`public.ecr.aws/docker/library/`). A Dockerfile has no fallback registry, and
@@ -88,7 +91,11 @@ runs. Resolve and name images on these sources, always by digest:
   `mirror.gcr.io/library/`. The digest is written once in each runner and again
   in `scripts/check_isolated_test_runner_policy.py`; change all three together.
 - The CI and deploy BuildKit builders pull `mirror.gcr.io/moby/buildkit`
-  (`driver-opts` of the Buildx setup step).
+  (`driver-opts` of the Buildx setup step). Nothing updates this pin
+  automatically. To move it, pick a release from
+  <https://github.com/moby/buildkit/releases>, resolve its digest with
+  `docker buildx imagetools inspect mirror.gcr.io/moby/buildkit:vX.Y.Z`, and
+  change the tag and digest in `ci.yml` and `deploy.yml` together.
 
 ECR Public's [published quotas](https://docs.aws.amazon.com/AmazonECR/latest/public/public-service-quotas.html)
 for anonymous use are one image pull per second per Region and 500 GB of data a

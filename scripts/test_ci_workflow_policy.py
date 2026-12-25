@@ -255,6 +255,11 @@ PREFLIGHT_POLICY_STEPS = {
             "run": "bash scripts/test-check-pinned-dependencies.sh",
         },
         {
+            "name": "Check and test container image sources",
+            "run": "python scripts/check_image_sources.py\n"
+            "python scripts/test_check_image_sources.py\n",
+        },
+        {
             "name": "Test CI workflow policy",
             "run": "python scripts/test_ci_workflow_policy.py",
         },

@@ -1200,7 +1200,7 @@ class WorkflowContractTests(unittest.TestCase):
     def assert_gateway_build_contract(self, dockerfile: str) -> None:
         # This reviewed builder has exactly one RUN; do not accept extra flags
         # or shell commands after the default-feature release build.
-        builder, separator, _ = dockerfile.partition("\nFROM ")
+        builder, separator, _ = dockerfile.rpartition("\nFROM ")
         self.assertTrue(separator)
         commands = [
             shlex.split(line, comments=True)

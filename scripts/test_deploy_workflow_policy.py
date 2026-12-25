@@ -161,7 +161,7 @@ def check_ci(workflow: dict) -> None:
 
 
 def check_dockerfile(text: str) -> None:
-    bases = [line for line in text.splitlines() if line.lstrip().upper().startswith("FROM ")]
+    bases = [line for line in text.splitlines() if re.match(r"\s*FROM\s", line, re.IGNORECASE)]
     if len(bases) != 2 or not all(BASE_IMAGE.fullmatch(base) for base in bases):
         raise AssertionError("both base images must come from Amazon ECR Public by digest")
     builder = text.split("AS runtime", 1)[0]
@@ -292,6 +292,7 @@ class DeployNoticePolicy(unittest.TestCase):
             text.replace(ecr + "debian", "docker.io/library/debian"),
             text.replace("@sha256:", "-"),
             text.replace("\nFROM ", "\nFROM busybox:latest AS extra\nFROM ", 1),
+            text.replace("\nFROM ", "\nfrom\tbusybox:latest AS extra\nFROM ", 1),
         ):
             self.assertNotEqual(broken, text)
             with self.assertRaisesRegex(AssertionError, "Amazon ECR Public by digest"):

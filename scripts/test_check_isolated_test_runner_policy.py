@@ -425,6 +425,12 @@ def check_prepull_case(
             f"{runner.name} pre-pull misbehaved when {description}: exit {result.returncode},"
             f" Docker calls {prepull_docker_calls(root)}, reasons {reasons}: {result.stderr}"
         )
+    refused = f"isolated runner: the pull of {PRIMARY_IMAGE} was refused"
+    served = f"isolated runner: pulled {FALLBACK_IMAGE}"
+    if description == "the first registry refuses" and not (
+        refused in result.stderr and served in result.stderr
+    ):
+        raise SystemExit(f"{runner.name} did not name both registries: {result.stderr}")
 
 
 def check_runner_prepulls(temporary: Path) -> None:
@@ -656,6 +662,7 @@ def image_unsafe_edits() -> list[tuple[Path, str, str]]:
             (fallback, primary),
             ("      ISOLATION_IMAGE=$image\n", "      ISOLATION_IMAGE=ubuntu:24.04\n"),
             ("set +e\n", "set +e\nISOLATION_IMAGE=ubuntu:24.04\n"),
+            ("set +e\n", "set +e\nprintf -v ISOLATION_IMAGE ubuntu\n"),
             ("image=${ISOLATION_IMAGES[attempt % ${#ISOLATION_IMAGES[@]}]}", "image=${ISOLATION_IMAGES[0]}"),
             ("readonly PULL_ATTEMPTS=3", "readonly PULL_ATTEMPTS=1"),
             ("docker run --pull never ", "docker run "),

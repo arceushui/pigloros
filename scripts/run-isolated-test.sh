@@ -149,8 +149,10 @@ pull_isolation_image() {
     image=${ISOLATION_IMAGES[attempt % ${#ISOLATION_IMAGES[@]}]}
     if timeout --kill-after=5s "$PULL_SECONDS" "${docker[@]}" pull --quiet "$image" >&2; then
       ISOLATION_IMAGE=$image
+      echo "isolated runner: pulled $image" >&2
       return 0
     fi
+    echo "isolated runner: the pull of $image was refused" >&2
     if ((attempt + 1 < PULL_ATTEMPTS)); then
       sleep 5
     fi

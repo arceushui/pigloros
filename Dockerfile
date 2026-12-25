@@ -1,7 +1,6 @@
-FROM public.ecr.aws/docker/library/rust:1.97.1-slim-bookworm@sha256:99e09cb2284e2ddbb73a995deee3e91783fd04d177602ccf6eab326d778ee777 AS builder
-
 # Base images come from Amazon ECR Public, not Docker Hub, whose limit on
 # anonymous pulls fails whole runs. The digest alone says what is built.
+FROM public.ecr.aws/docker/library/rust:1.97.1-slim-bookworm@sha256:99e09cb2284e2ddbb73a995deee3e91783fd04d177602ccf6eab326d778ee777 AS builder
 
 WORKDIR /src
 
