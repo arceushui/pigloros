@@ -1924,6 +1924,8 @@ mod tests {
     };
     use axum::response::IntoResponse;
 
+    mod claim_consents;
+
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
     const PRINCIPAL: &str = "01JC0GATEWAYQ0CA1PR1NC1PA1";
