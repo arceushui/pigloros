@@ -645,8 +645,9 @@ pub trait ResidentKeyStorePortV1 {
     /// Take away the note of an erasure to be repeated, once another has
     /// repeated it. A missing note stays missing.
     ///
-    /// Another erasure repeats it if it is of the same person and class, was
-    /// not frozen when the note was written, and has its first receipt.
+    /// Another erasure repeats it if it is of the same person and class, has
+    /// its first receipt, and was not frozen when the note was written or
+    /// froze at a time above the logged one.
     ///
     /// # Errors
     /// Returns [`ResidentKeyStoreErrorV1::NotRepeated`] while no erasure does.

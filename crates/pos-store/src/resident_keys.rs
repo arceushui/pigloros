@@ -532,7 +532,8 @@ pub(crate) fn end_repeat(
     let repeated = frozen_erasures(records, host)?.iter().any(|erasure| {
         erasure.receipt
             && same_kind(erasure.identity, noted.note.identity)
-            && !noted.frozen_then.contains(&erasure.identity.request)
+            && (!noted.frozen_then.contains(&erasure.identity.request)
+                || erasure.time.is_some_and(|time| time > noted.note.time))
     });
     if !repeated {
         return Err(ResidentKeyStoreErrorV1::NotRepeated);

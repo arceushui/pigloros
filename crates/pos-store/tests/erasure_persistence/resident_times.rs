@@ -6,11 +6,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use pos_core::{
     local_erasure_body_digest_v1, local_erasure_id_v1, local_erasure_request_v1, AdmissionClock,
     EntityId, ErasureRequestInputV1, LocalErasureAuthorizationV1, LocalErasureIdempotencyV1,
-    ResidentErasureClassV1, ResidentErasureIdentityV1, ResidentFileNoteV1, ResidentGrantRefV1,
-    ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyStoreErrorV1, ResidentKeyStorePortV1,
-    ResidentLoggedErasureV1, ResidentNotedFileV1, ResidentRepeatNoteV1, ResidentRepeatV1,
-    ResidentStartFactsV1, ResidentStartQueryV1, ResidentStoredErasureV1, ResidentWithdrawnV1,
-    WallTime,
+    ResidentDestructionReasonV1, ResidentErasureClassV1, ResidentErasureIdentityV1,
+    ResidentFileNoteV1, ResidentGrantRefV1, ResidentHolderV1, ResidentKeyAssignmentV1,
+    ResidentKeyStateV1, ResidentKeyStoreErrorV1, ResidentKeyStorePortV1, ResidentLoggedErasureV1,
+    ResidentNotedFileV1, ResidentRepeatNoteV1, ResidentRepeatV1, ResidentStartFactsV1,
+    ResidentStartQueryV1, ResidentStoredErasureV1, ResidentWithdrawnV1, WallTime,
 };
 
 use super::*;
@@ -448,6 +448,128 @@ fn check_a_repeat<S: Store>(store: S, clock: &SetClock) -> TestResult {
 #[test]
 fn a_noted_erasure_is_repeated_by_one_frozen_after_the_note() -> TestResult {
     on_both!(check_a_repeat)
+}
+
+fn check_a_repeat_that_the_times_show<S: Store>(store: S, clock: &SetClock) -> TestResult {
+    let store = Rc::new(RefCell::new(store));
+    clock.set(100);
+    let later = private(40, 45)?;
+    let mut coordinator = frozen(&store, &later)?;
+    // Both are noted after the later one froze, so only the times can show it.
+    let at_the_freeze = ResidentRepeatNoteV1 {
+        identity: private(40, 50)?.identity,
+        time: micros(100),
+    };
+    let before_it = ResidentRepeatNoteV1 {
+        identity: private(40, 51)?.identity,
+        time: micros(99),
+    };
+    for note in [at_the_freeze, before_it] {
+        store.borrow_mut().note_resident_erasure_to_repeat(&note)?;
+    }
+    let end = |note: ResidentRepeatNoteV1| {
+        let request = note.identity.request;
+        store.borrow_mut().end_resident_erasure_to_repeat(request)
+    };
+    let not_repeated = Err(ResidentKeyStoreErrorV1::NotRepeated);
+    assert_eq!(end(before_it), not_repeated);
+    finish(&mut coordinator, &later)?;
+    assert_eq!(end(at_the_freeze), not_repeated);
+    assert_eq!(end(before_it), Ok(()));
+    assert_eq!(facts(&store)?.repeats.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_noted_erasure_is_repeated_by_one_whose_freeze_time_is_higher() -> TestResult {
+    on_both!(check_a_repeat_that_the_times_show)
+}
+
+const fn speech(person: u8) -> ResidentKeyAssignmentV1 {
+    ResidentKeyAssignmentV1::PersonSpeech {
+        room: entity(50),
+        person: entity(person),
+    }
+}
+
+const fn erasure(local: &Local) -> ResidentDestructionReasonV1 {
+    ResidentDestructionReasonV1::Erasure(local.identity.request)
+}
+
+fn check_an_erasure_is_a_reason<S: Store>(store: S, _clock: &SetClock) -> TestResult {
+    use ResidentKeyStoreErrorV1::{Conflict, NoDestructionReason};
+    let store = Rc::new(RefCell::new(store));
+    let room_speech = ResidentKeyAssignmentV1::RoomSpeech { room: entity(50) };
+    for (key, assignment) in (1..).zip([speech(40), speech(42), room_speech]) {
+        store
+            .borrow_mut()
+            .assign_resident_key([key; 16], assignment, false)?;
+    }
+    let own = private(40, 41)?;
+    let shared = local(40, 43, ResidentErasureClassV1::ConsentedSharedData)?;
+    let begin = |key: u8, local: &Local| {
+        store
+            .borrow_mut()
+            .begin_resident_key_destruction([key; 16], erasure(local))
+    };
+    // A submitted erasure is not frozen yet.
+    let mut coordinator = submitted(&store, &own)?;
+    assert_eq!(begin(1, &own), Err(NoDestructionReason));
+    coordinator.freeze_inventory(own.record.reference(), &transition())?;
+    frozen(&store, &shared)?;
+    // Another person's key, a key without a person, and the other class.
+    for (key, local) in [(2, &own), (3, &own), (1, &shared)] {
+        assert_eq!(begin(key, local), Err(NoDestructionReason), "{key}");
+    }
+    begin(1, &own)?;
+    begin(1, &own)?;
+    assert_eq!(begin(1, &shared), Err(Conflict));
+    let keys = facts(&store)?.keys;
+    let states: Vec<_> = keys.iter().map(|row| (row.state, row.reason)).collect();
+    assert_eq!(
+        states,
+        [
+            (ResidentKeyStateV1::DestructionPending, Some(erasure(&own))),
+            (ResidentKeyStateV1::Active, None),
+            (ResidentKeyStateV1::Active, None),
+        ]
+    );
+    store
+        .borrow_mut()
+        .finish_resident_key_destruction([1; 16])?;
+    Ok(())
+}
+
+#[test]
+fn a_private_data_erasure_is_a_reason_for_the_keys_of_its_person() -> TestResult {
+    on_both!(check_an_erasure_is_a_reason)
+}
+
+#[test]
+fn a_destruction_that_cannot_be_written_changes_no_row() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("resident.sqlite3");
+    let location = path.to_str().ok_or("non-UTF-8 path")?;
+    let store = Rc::new(RefCell::new(SqliteStore::open(location)?));
+    store
+        .borrow_mut()
+        .assign_resident_key([1; 16], speech(40), false)?;
+    let local = private(40, 41)?;
+    frozen(&store, &local)?;
+    let before = facts(&store)?.keys;
+    // The record kind of the key rows is 0.
+    rusqlite::Connection::open(&path)?.execute_batch(
+        "CREATE TRIGGER deny_pending AFTER UPDATE ON resident_records
+         WHEN NEW.kind = 0 BEGIN SELECT RAISE(ABORT, 'denied'); END",
+    )?;
+    assert_eq!(
+        store
+            .borrow_mut()
+            .begin_resident_key_destruction([1; 16], erasure(&local)),
+        Err(ResidentKeyStoreErrorV1::Unavailable)
+    );
+    assert_eq!(facts(&store)?.keys, before);
+    Ok(())
 }
 
 fn check_a_foreign_request_is_damage<S: Store>(store: S, _clock: &SetClock) -> TestResult {

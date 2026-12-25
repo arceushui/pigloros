@@ -12,10 +12,11 @@ use pos_core::{
     AuthorityPersistencePortV1, AuthorityRegistrySnapshotV1, AuthorityRoleV1, CanonicalBytes,
     CapabilityGrantDraftV1, CapabilityGrantV1, CapabilityScopeDraftV1, CapabilityScopeV1,
     ConsentAppendPermit, ConsentAppendRefusalV1, ConsentAuthority, ConsentAuthorityOriginV1,
-    ConsentRevokedV1, CoreError, EntityId, ErasureContainmentGateV1, Event, EventDraft, EventStore,
-    Hash, KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, Kind, PrincipalRefV1,
-    ResidentEndCauseV1, ResidentEndedGrantV1, ResidentFileNoteV1, ResidentGrantRefV1,
-    ResidentGrantStandingV1, ResidentHolderV1, ResidentKeyStorePortV1, ResidentLogGrantV1,
+    ConsentRevokedV1, CoreError, EntityId, ErasureContainmentGateV1, Event, EventDraft, EventId,
+    EventStore, Hash, KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, Kind,
+    PrincipalRefV1, ResidentDestructionReasonV1, ResidentEndCauseV1, ResidentEndedGrantV1,
+    ResidentFileNoteV1, ResidentGrantRefV1, ResidentGrantStandingV1, ResidentHolderV1,
+    ResidentKeyAssignmentV1, ResidentKeyStoreErrorV1, ResidentKeyStorePortV1, ResidentLogGrantV1,
     ResidentNotedFileV1, ResidentStartFactsV1, ResidentStartQueryV1, Seq, TimelineEventEnvelopeV1,
     TimelineId, WallTime, EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
 };
@@ -260,6 +261,72 @@ fn an_ending_keeps_the_cause_that_the_caller_names() -> TestResult {
             .map(|ended| ended.cause)
             .collect();
         assert_eq!(causes, [ResidentEndCauseV1::RanOut], "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_noted_grant_ending_is_a_reason_for_the_keys_of_that_grant() -> TestResult {
+    for mut fixture in seeded()? {
+        let name = fixture.name;
+        let (subject, grant) = (fixture.subject, fixture.grant_ref());
+        let digest = fixture.grant.payload_hash;
+        let other = ResidentGrantRefV1 {
+            event: EventId::new(),
+            ..grant
+        };
+        let memory = |grant, grant_digest| ResidentKeyAssignmentV1::Memory {
+            room: ROOM,
+            person: subject,
+            grant,
+            grant_digest,
+        };
+        let speech = ResidentKeyAssignmentV1::PersonSpeech {
+            room: ROOM,
+            person: subject,
+        };
+        let assignments = [
+            memory(grant, digest),
+            memory(grant, Hash::from_bytes([9; 32])),
+            memory(other, digest),
+            speech,
+        ];
+        for (key, assignment) in (1..).zip(assignments) {
+            fixture
+                .store
+                .assign_resident_key([key; 16], assignment, false)?;
+        }
+        let ended = ResidentDestructionReasonV1::GrantEnding(grant);
+        let unnoted = ResidentDestructionReasonV1::GrantEnding(other);
+        let refused = Err(ResidentKeyStoreErrorV1::NoDestructionReason);
+        assert_eq!(
+            fixture.store.begin_resident_key_destruction([1; 16], ended),
+            refused,
+            "{name}"
+        );
+        let seq = fixture.grant.seq.as_u64();
+        fixture.end(&fixture.revocation(seq, seq + 1)?)?;
+        for (key, reason) in [
+            (2, ended),
+            (3, ended),
+            (3, unnoted),
+            (4, ended),
+            (1, unnoted),
+        ] {
+            assert_eq!(
+                fixture
+                    .store
+                    .begin_resident_key_destruction([key; 16], reason),
+                refused,
+                "{name} {key}"
+            );
+        }
+        fixture
+            .store
+            .begin_resident_key_destruction([1; 16], ended)?;
+        fixture.store.finish_resident_key_destruction([1; 16])?;
+        let row = fixture.store.resident_key([1; 16])?.ok_or("no row")?;
+        assert_eq!(row.reason, Some(ended), "{name}");
     }
     Ok(())
 }

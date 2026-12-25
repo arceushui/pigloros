@@ -11,9 +11,9 @@ use pos_core::{
     EventStore, Hash, Kind, RegisteredArtifactV1, ReplayClaimEvaluatorV1,
     ResidentDestructionReasonV1, ResidentFileNoteV1, ResidentGrantRefV1, ResidentGrantStandingV1,
     ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyRowV1, ResidentKeyStateV1,
-    ResidentKeyStoreErrorV1, ResidentKeyStorePortV1, ResidentLogGrantV1, ResidentNotedFileV1,
-    ResidentStartActionsV1, ResidentStartFactsV1, ResidentStartQueryV1, ResidentWithdrawnV1,
-    TimelineId, WallTime,
+    ResidentKeyStoreErrorV1, ResidentKeyStorePortV1, ResidentLogGrantV1, ResidentLoggedErasureV1,
+    ResidentNotedFileV1, ResidentStartActionsV1, ResidentStartFactsV1, ResidentStartQueryV1,
+    ResidentWithdrawnV1, TimelineId, WallTime,
 };
 use pos_store::{export_timeline_own, memory::MemoryStore, sqlite::SqliteStore};
 use rusqlite::Connection;
@@ -201,6 +201,75 @@ fn a_state_only_moves_forward() -> TestResult {
         }
     }
     Ok(())
+}
+
+#[test]
+fn a_reason_that_is_not_noted_for_the_key_is_refused() -> TestResult {
+    for (name, mut store) in stores()? {
+        assign_all(&mut *store)?;
+        store.end_resident_room_retention(entity(90))?;
+        // Key 2 is of room 12, whose retention has not ended.
+        let reasons = [
+            retention(90),
+            retention(12),
+            ResidentDestructionReasonV1::GrantEnding(withdrawn(1, 0).grant),
+            ResidentDestructionReasonV1::Erasure(EXPORT_DIGEST),
+        ];
+        for reason in reasons {
+            assert_eq!(
+                store.begin_resident_key_destruction([2; 16], reason),
+                Err(ResidentKeyStoreErrorV1::NoDestructionReason),
+                "{name}"
+            );
+        }
+        assert_eq!(store.resident_key([2; 16])?, Some(rows()[1]), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_damaged_reason_record_is_no_reason() -> TestResult {
+    let directory = tempdir()?;
+    let path = directory.path().join("resident.sqlite3");
+    let mut store = open(&path)?;
+    assign_all(&mut store)?;
+    let grant = withdrawn(1, 0).grant;
+    let key = [
+        grant.timeline.inner().to_bytes(),
+        grant.event.inner().to_bytes(),
+    ]
+    .concat();
+    // The record kind of the ended grants is 4.
+    Connection::open(&path)?.execute(
+        "INSERT INTO resident_records (kind, record_key, record) VALUES (4, ?1, x'ff')",
+        [key],
+    )?;
+    assert_eq!(
+        store.begin_resident_key_destruction(
+            [4; 16],
+            ResidentDestructionReasonV1::GrantEnding(grant)
+        ),
+        Err(ResidentKeyStoreErrorV1::Damaged)
+    );
+    assert_eq!(store.resident_key([4; 16])?, Some(rows()[3]));
+    Ok(())
+}
+
+#[test]
+fn the_debug_form_of_a_file_note_shows_no_id() {
+    let note = ResidentFileNoteV1 {
+        logged_erasures: vec![ResidentLoggedErasureV1 {
+            request: EXPORT_DIGEST,
+            person: entity(14),
+            time: WallTime::from_micros(9),
+        }],
+        logged_grants: vec![withdrawn(1, 0).grant],
+        ..file(1, NonZeroU64::new(5))
+    };
+    assert_eq!(
+        format!("{note:?}"),
+        "ResidentFileNoteV1 { number: Some(5), logged_erasures: 1, logged_grants: 1, .. }"
+    );
 }
 
 #[test]
