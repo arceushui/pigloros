@@ -13,8 +13,7 @@ use pos_runtime::{
 };
 
 use super::{
-    bound_content, content_root, plan::members_digest, read_content_event, CommitRequestV1,
-    StoredContentV1,
+    bound_content, content_root, plan::members_digest, read_content_event, StoredContentV1,
 };
 use crate::executor::counterfactual::records::{ClaimRecordV1, InterventionRequestV1};
 
@@ -169,20 +168,31 @@ fn of_claim(
     claim: &ClaimRecordV1,
     content: StoredContentV1,
 ) -> Result<StoredContentV1, InterventionValuesErrorV1> {
-    let (request, members_intact) = match &content {
-        StoredContentV1::Fork(fork) => (CommitRequestV1::Fork(fork.request.clone()), true),
-        StoredContentV1::Ensemble(ensemble) => (
-            CommitRequestV1::Ensemble(ensemble.request.clone()),
-            ensemble.ensemble_plan_digest
-                == members_digest(&ensemble.plan_digests, &ensemble.request.forks),
-        ),
+    let (requested, members_intact) = match &content {
+        StoredContentV1::Fork(fork) => {
+            let request = &fork.request;
+            let requested = (
+                request.preview_id,
+                &request.parent_cut,
+                request.horizon_ticks,
+                request.profile_id.as_str(),
+                1,
+            );
+            (requested, true)
+        }
+        StoredContentV1::Ensemble(ensemble) => {
+            let request = &ensemble.request;
+            let requested = (
+                request.preview_id,
+                &request.parent_cut,
+                request.horizon_ticks,
+                request.profile_id.as_str(),
+                u8::try_from(request.forks.len()).unwrap_or_default(),
+            );
+            let digest = members_digest(&ensemble.plan_digests, &request.forks);
+            (requested, ensemble.ensemble_plan_digest == digest)
+        }
     };
-    (members_intact && names(claim, &request))
-        .then_some(content)
-        .ok_or(InterventionValuesErrorV1::Corrupt)
-}
-
-fn names(claim: &ClaimRecordV1, request: &CommitRequestV1) -> bool {
     let claimed = (
         claim.preview_id,
         &claim.parent_cut,
@@ -190,14 +200,9 @@ fn names(claim: &ClaimRecordV1, request: &CommitRequestV1) -> bool {
         claim.profile_id.as_str(),
         claim.member_count,
     );
-    let requested = (
-        request.preview_id(),
-        request.parent_cut(),
-        request.horizon_ticks(),
-        request.profile_id(),
-        request.member_count(),
-    );
-    claimed == requested
+    (members_intact && claimed == requested)
+        .then_some(content)
+        .ok_or(InterventionValuesErrorV1::Corrupt)
 }
 
 fn interventions_of(content: &StoredContentV1) -> Vec<&InterventionRequestV1> {
