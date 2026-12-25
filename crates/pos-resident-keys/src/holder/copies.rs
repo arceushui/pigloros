@@ -83,6 +83,13 @@ impl Copies {
         self.foreign
     }
 
+    fn take(&mut self, answer: ResidentPlaceAnswerV1) {
+        self.answer = Some(answer);
+        if answer != ResidentPlaceAnswerV1::Away {
+            self.foreign = answer == ResidentPlaceAnswerV1::NotOurs;
+        }
+    }
+
     /// Makes a copy due now.
     pub(super) const fn due_now(&mut self) {
         self.due = 0;
@@ -130,6 +137,15 @@ pub enum ResidentReceiptStateV1 {
     Latest(ResidentReceiptTextV1),
 }
 
+/// Whether a copy that isn't ours holds deletions and new keys back.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResidentNotOursHoldV1 {
+    Off,
+    /// A look found a copy that isn't ours and none since found otherwise: no
+    /// new deletion is final and no key is made.
+    On,
+}
+
 /// What the operator is shown about a holder.
 pub struct ResidentStatusV1 {
     pub file_number: u64,
@@ -147,6 +163,7 @@ pub struct ResidentStatusV1 {
     pub second_place_named: bool,
     /// What the last look found.
     pub last_answer: Option<ResidentPlaceAnswerV1>,
+    pub not_ours_hold: ResidentNotOursHoldV1,
     /// When the next look is due.
     pub next_copy_try: Option<WallTime>,
     /// Since when a job is out.
@@ -161,6 +178,7 @@ impl fmt::Debug for ResidentStatusV1 {
             .field("confirmed_number", &self.confirmed_number)
             .field("deletions_not_final", &self.deletions_not_final)
             .field("last_answer", &self.last_answer)
+            .field("not_ours_hold", &self.not_ours_hold)
             .finish_non_exhaustive()
     }
 }
@@ -227,8 +245,19 @@ impl ResidentKeyHolder {
         })
     }
 
-    /// Takes the answer of a look. If a copy is to be written, it notes the
-    /// copy's digest in the key file and returns the job that writes it.
+    /// Notes what a look found. Give it every look, also one for which no copy
+    /// is prepared: a copy that isn't ours counts from then on, see
+    /// [`ResidentStatusV1::not_ours_hold`].
+    ///
+    /// # Errors
+    /// Returns [`ResidentKeyErrorV1::Closed`].
+    pub fn take_look(&mut self, look: &ResidentLookV1) -> Result<()> {
+        self.not_closed().map(|()| self.copies.take(look.answer))
+    }
+
+    /// Takes a look as [`Self::take_look`] does. If a copy is to be written, it
+    /// notes the copy's digest in the key file and returns the job that writes
+    /// it.
     ///
     /// # Errors
     /// Returns [`ResidentKeyErrorV1::NotStarted`],
@@ -242,11 +271,8 @@ impl ResidentKeyHolder {
         look: &ResidentLookV1,
         now: WallTime,
     ) -> Result<Option<ResidentCopyJobV1>> {
+        self.take_look(look)?;
         self.usable()?;
-        self.copies.answer = Some(look.answer);
-        if look.answer != ResidentPlaceAnswerV1::Away {
-            self.copies.foreign = look.answer == ResidentPlaceAnswerV1::NotOurs;
-        }
         let Some(place) = look.writable.clone() else {
             self.copies.failed(now);
             return Err(ResidentKeyErrorV1::NotWritable);
@@ -282,9 +308,11 @@ impl ResidentKeyHolder {
             old => self.seal_copy(old)?,
         };
         let mut next = self.content.clone();
+        let confirmed = next.host.confirmed_copy;
         let begun = &mut next.host.begun_copies;
         begun.retain(|note| Some(*note) != sealed.replaces);
-        if !begun.contains(&sealed.note) {
+        // The confirmed copy, written again, needs no note as begun.
+        if confirmed != Some(sealed.note) && !begun.contains(&sealed.note) {
             begun.push(sealed.note);
         }
         let committed = self.commit(next);
@@ -333,7 +361,8 @@ impl ResidentKeyHolder {
     /// Returns [`ResidentKeyErrorV1::NotStarted`],
     /// [`ResidentKeyErrorV1::Closed`], [`ResidentKeyErrorV1::NotInPlace`]
     /// unless the copy is in place, [`ResidentKeyErrorV1::StaleLook`] for a
-    /// copy that isn't noted as begun and the errors of a write.
+    /// copy that is noted neither as begun nor as the last confirmed one, and
+    /// the errors of a write.
     pub fn confirm(
         &mut self,
         copied: &ResidentCopiedV1,
@@ -350,7 +379,8 @@ impl ResidentKeyHolder {
             self.copies.failed(now);
             return Err(ResidentKeyErrorV1::NotInPlace);
         }
-        if !self.content.host.begun_copies.contains(&note) {
+        let host = &self.content.host;
+        if host.confirmed_copy != Some(note) && !host.begun_copies.contains(&note) {
             return Err(ResidentKeyErrorV1::StaleLook);
         }
         let mut next = self.content.clone();
@@ -359,12 +389,13 @@ impl ResidentKeyHolder {
         next.host
             .begun_copies
             .retain(|begun| begun.number > note.number);
+        let in_copy: BTreeSet<&[u8; 16]> = copied.keys.iter().collect();
         next.host.held_keys = next
             .shared
             .keys
             .iter()
             .map(|entry| entry.key.id())
-            .filter(|id| copied.keys.contains(id))
+            .filter(|id| in_copy.contains(id))
             .collect();
         let held = self.first_held();
         let newly: BTreeSet<u64> = next
@@ -470,6 +501,11 @@ impl ResidentKeyHolder {
             check_code_entered: host.check_code_entered,
             second_place_named: self.config.second_place.is_some(),
             last_answer: self.copies.answer,
+            not_ours_hold: if self.copies.foreign {
+                ResidentNotOursHoldV1::On
+            } else {
+                ResidentNotOursHoldV1::Off
+            },
             next_copy_try: host
                 .backup
                 .as_ref()

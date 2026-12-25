@@ -1,6 +1,7 @@
 //! Creating, opening, starting, and what failed writes and crashes leave.
 
 use super::*;
+use crate::ResidentRegistryActionV1;
 
 const STEPS: [Step; 6] = [
     Step::Created,
@@ -169,7 +170,7 @@ fn a_start_has_two_file_steps_in_their_order() -> TestResult {
         destroy: vec![marked],
         mark: vec![unmarked, unmarked, marked, [9; 16]],
     };
-    let left = holder.begin_start(&actions, now())?;
+    let (_, left) = holder.begin_start(plan_of(actions), now())?;
     assert_eq!(left, ResidentStartLeftV1::default());
     assert_eq!(holder.make_keys(), Err(ResidentKeyErrorV1::NotStarted));
     holder.finish_start()?;
@@ -205,7 +206,19 @@ fn a_start_keeps_the_keys_of_an_entry_that_does_not_fit() -> TestResult {
         destroy: vec![kept],
         mark: Vec::new(),
     };
-    let left = holder.begin_start(&actions, now())?;
+    let mut plan = plan_of(actions);
+    plan.store.destroyed = vec![kept, gone];
+    plan.with_registry = [kept, gone]
+        .map(|key_id| ResidentRegistryActionV1 {
+            key_id,
+            lost: false,
+        })
+        .to_vec();
+    let (plan, left) = holder.begin_start(plan, now())?;
+    // The row of a key that stays is left to the next start.
+    assert_eq!(plan.store.destroyed, [gone]);
+    let registry: Vec<_> = plan.with_registry.iter().map(|a| a.key_id).collect();
+    assert_eq!(registry, [gone]);
     assert_eq!(left.entries.len(), 1);
     assert_eq!(left.keys.len(), 3_500_001);
     assert!(left.keys.contains(&kept) && !left.keys.contains(&gone));
@@ -284,9 +297,10 @@ fn a_holder_that_cant_settle_a_write_stays_closed() -> TestResult {
     assert_eq!(holder.with_keys(&[marked], |_| ()), closed);
     assert_eq!(holder.finish_start(), closed);
     assert_eq!(holder.enter_check_code([0; 5]), closed);
+    let actions = plan_of(ResidentFileActionsV1::default());
     assert_eq!(
-        holder.begin_start(&ResidentFileActionsV1::default(), now()),
-        Err(ResidentKeyErrorV1::Closed)
+        holder.begin_start(actions, now()).err(),
+        Some(ResidentKeyErrorV1::Closed)
     );
     assert_eq!(
         holder.set_up_backup(recovery()?),

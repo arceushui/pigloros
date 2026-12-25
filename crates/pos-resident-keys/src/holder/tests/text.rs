@@ -31,6 +31,59 @@ fn refused<T>(said: &mut String, wanted: ResidentKeyErrorV1, result: Result<T>) 
     Ok(())
 }
 
+/// Runs an operation in which something panics, and returns what a crash
+/// report would say.
+fn panicked<T>(operation: impl FnOnce() -> T) -> std::result::Result<String, &'static str> {
+    let Err(payload) = catch_unwind(AssertUnwindSafe(operation)) else {
+        return Err("no panic");
+    };
+    let message = payload.downcast::<String>();
+    message.map(|text| *text).map_err(|_| "another payload")
+}
+
+fn broken(_: &mut [u8]) -> std::result::Result<(), getrandom::Error> {
+    resume_unwind(Box::new("the entropy source broke".to_owned()))
+}
+
+#[test]
+fn a_panic_passes_through_and_leaves_the_holder_and_the_file() -> TestResult {
+    let Town {
+        state,
+        mut holder,
+        marked,
+        secrets,
+        ..
+    } = town()?;
+    let before = fs::read(key_path(&state))?;
+    // In the closure that is lent the keys.
+    let mut said = panicked(|| {
+        holder.with_keys::<()>(&[marked], |lent| {
+            resume_unwind(Box::new(format!("{lent:?}")))
+        })
+    })?;
+    // In the entropy source.
+    holder.fill = broken;
+    said += &panicked(|| holder.make_kept_out_key(MEMORY))?;
+    holder.fill = known;
+    // In a write, before the rename.
+    holder.hook = Box::new(|step| {
+        if step == Step::Rechecked {
+            resume_unwind(Box::new(format!("{step:?}")));
+        }
+        Ok(())
+    });
+    said += &panicked(|| holder.make_kept_out_key(MEMORY))?;
+    holder.hook = files::no_hook();
+    silent(&said, &secrets);
+
+    assert_eq!(fs::read(key_path(&state))?, before);
+    holder.with_keys(&[marked], |_| ())?;
+    holder.make_kept_out_key(MEMORY)?;
+    assert_ne!(fs::read(key_path(&state))?, before);
+    assert!(!state.path().join("resident-keys.v1.new").exists());
+    Ok(())
+}
+
 /// A holder whose keys, ids and paths must not be said.
 struct Town {
     state: TempDir,
@@ -145,8 +198,8 @@ fn a_failed_write_names_no_key_id_path_or_person() -> TestResult {
     refused(&mut said, Error::NotWritten, destroyed)?;
     let entered = holder.enter_check_code(code);
     refused(&mut said, Error::NotWritten, entered)?;
-    let actions = ResidentFileActionsV1::default();
-    let started = holder.begin_start(&actions, now());
+    let actions = plan_of(ResidentFileActionsV1::default());
+    let started = holder.begin_start(actions, now());
     refused(&mut said, Error::NotWritten, started)?;
     holder.phase = Phase::Starting;
     let finished = holder.finish_start();

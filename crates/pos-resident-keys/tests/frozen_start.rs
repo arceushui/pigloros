@@ -371,9 +371,8 @@ fn start(
     let gateway = ResidentHolderV1::Gateway;
     let file = ResidentFileStateV1::Read(holder.facts());
     let facts = store.resident_start_facts(&resident_start_query(gateway, &file, None))?;
-    let mut plan = check_start(gateway, &file, None, &facts)?.ok_or("nothing to start")?;
-    let left = holder.begin_start(&plan.file, WallTime::now())?;
-    plan.keep_rows(&left.keys);
+    let plan = check_start(gateway, &file, None, &facts)?.ok_or("nothing to start")?;
+    let (plan, _) = holder.begin_start(plan, WallTime::now())?;
     store.apply_resident_start(&plan.store)?;
     holder.finish_start()?;
     Ok(plan)
