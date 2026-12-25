@@ -1,4 +1,4 @@
-# In-guest collector for hosted Air-Gapped non-interference QEMU TCG execution.
+# In-guest collector for hosted Air-Gapped non-interference QEMU execution.
 # writeShellApplication supplies the shebang and `set -euo pipefail`.
 # Writes raw evidence files, 48 mode-A NIA1, and 1 host-signed NIR1 under $1
 # and records `status` ("ok") on success.

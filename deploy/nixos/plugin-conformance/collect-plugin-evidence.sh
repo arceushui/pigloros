@@ -1,4 +1,4 @@
-# In-guest collector for hosted Plugin conformance QEMU TCG verification.
+# In-guest collector for hosted Plugin conformance QEMU verification.
 # writeShellApplication supplies the shebang and `set -euo pipefail`.
 # Writes raw evidence files under $1 and records `status` ("ok") on success.
 
