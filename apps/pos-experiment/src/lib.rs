@@ -6614,8 +6614,19 @@ pub mod tests {
             "deterministic-local-v1",
         )
         .test_ok();
+        let driver = pos_plugin_world::WorldDriver::new_live(
+            Vec::new(),
+            pos_runtime::HostWorldProfileV1::moat_proof(),
+        )
+        .test_ok();
+        let reducer = Box::new(pos_plugin_world::WorldReducer);
         registry
-            .register_with_verified_output_policy(world, binding, None, None)
+            .register_with_verified_output_policy(
+                world,
+                binding,
+                Some(reducer),
+                Some(Box::new(driver)),
+            )
             .test_ok();
     }
 
