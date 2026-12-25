@@ -320,9 +320,13 @@ fn pop(path: &'static [usize]) -> Change {
     Box::new(move |value| items(value, path)?.pop().map(drop).ok_or("no such item"))
 }
 
-/// Every element of the shared part, by its path from the root of `RKF1`, with
-/// one entry of each of the three kinds in the log.
+/// The file itself, its magic and version, and every element of the shared
+/// part, by its path from the root of `RKF1`, with one entry of each of the
+/// three kinds in the log.
 const SHARED_ELEMENTS: &[&[usize]] = &[
+    &[],
+    &[0],
+    &[1],
     &[2],
     &[2, 0],
     &[2, 1],
@@ -478,6 +482,7 @@ fn a_broken_envelope_of_the_key_file_is_refused() -> TestResult {
     let text = || Value::Text("x".to_owned());
     let encoding = ResidentErrorV1::InvalidEncoding;
     let cases: Vec<(Change, ResidentErrorV1)> = vec![
+        (put(&[], text()), encoding),
         (put(&[0], text()), encoding),
         (put(&[1], text()), encoding),
         (put(&[2], text()), encoding),
