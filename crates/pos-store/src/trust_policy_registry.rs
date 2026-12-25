@@ -1789,6 +1789,16 @@ mod tests {
                 "UPDATE deployment_trust_audit SET full_digest = zeroblob(32)",
                 TrustPolicyRegistryErrorV1::CorruptState,
             ),
+            (
+                "UPDATE deployment_trust_state SET epoch = 2;
+                 UPDATE deployment_trust_audit SET epoch = 2",
+                TrustPolicyRegistryErrorV1::CorruptState,
+            ),
+            (
+                "UPDATE deployment_trust_state SET full_digest = zeroblob(32);
+                 UPDATE deployment_trust_audit SET full_digest = zeroblob(32)",
+                TrustPolicyRegistryErrorV1::CorruptState,
+            ),
         ] {
             let (_directory, path, snapshot, genesis, _) = provisioned()?;
             Connection::open(&path)?.execute_batch(tamper)?;
