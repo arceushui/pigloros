@@ -18,7 +18,9 @@ use super::{
         MemberPlanner, RoomSourcesErrorV1, StoredContentV1,
     },
     member_run::{ForkRefusalV1, GuardFailureV1},
-    records::{ConditionV1, ForkProvenanceV1, InterventionRequestV1, RequestedClaimV1},
+    records::{
+        ClaimRecordV1, ConditionV1, ForkProvenanceV1, InterventionRequestV1, RequestedClaimV1,
+    },
     run::{FailureAnswerV1, FailureCodeV1},
     worker::{pre_fork_check, stale_pin, PlanComparisonV1},
 };
@@ -153,6 +155,19 @@ fn derived_plan(
     planner.member_plan(member, stored.interventions).ok()
 }
 
+/// Whether the installed profile is the one the request was claimed under.
+fn profile_unchanged(
+    record: &ClaimRecordV1,
+    bindings: &PlanBindingsV1,
+    room_composition: [u8; 32],
+    composition_unchanged: bool,
+) -> bool {
+    composition_unchanged
+        && bindings.plugin_composition_digest == room_composition
+        && bindings.execution_profile.profile_digest == record.profile_digest
+        && bindings.trust_policy.snapshot_digest == record.trust_policy_digest
+}
+
 /// The rebuilt plan, unless the pre-Fork check ends the member.
 fn checked_member(
     claim: ClaimRefV1<'_>,
@@ -163,11 +178,12 @@ fn checked_member(
     composition_unchanged: bool,
 ) -> Result<RebuiltMemberV1, FailureAnswerV1> {
     let record = claim.record;
-    let bindings = &installed.bindings;
-    let profile = composition_unchanged
-        && bindings.plugin_composition_digest == sources.room.plugin_composition_hash
-        && bindings.execution_profile.profile_digest == record.profile_digest
-        && bindings.trust_policy.snapshot_digest == record.trust_policy_digest;
+    let profile = profile_unchanged(
+        record,
+        &installed.bindings,
+        sources.room.plugin_composition_hash,
+        composition_unchanged,
+    );
     let rebuilt = stored_member(content, member)
         .filter(|_| declares_adversarial(content))
         .and_then(|stored| {
