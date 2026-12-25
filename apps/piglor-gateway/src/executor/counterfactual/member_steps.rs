@@ -4,7 +4,7 @@
 //! [`MemberStepsV1::guarded_read`] captured. Every other method is the body of
 //! one guarded step: its caller holds the member guard across it. A step that
 //! reads or checks the host revocation epoch takes the one the caller read under
-//! that guard.
+//! that guard, and any refused host call on a poisoned host holds the member.
 
 pub mod snapshot;
 
@@ -13,7 +13,8 @@ use std::num::NonZeroU64;
 use pos_conformance::counterfactual::result::CounterfactualResultV1;
 use pos_conformance::{ExecutionProfileV1, TrustPolicySnapshotV1};
 use pos_core::{
-    ConsentAuthorityErrorV1, CounterfactualGenerationReceiptV1, ReplayClaimEvaluationV1, TimelineId,
+    ConsentAuthorityErrorV1, CounterfactualGenerationReceiptV1, ErasureHostErrorV1,
+    ReplayClaimEvaluationV1, TimelineId,
 };
 use pos_runtime::counterfactual::coordinator::{
     CounterfactualAdmissionRequestV1, CounterfactualForkAppendAuthorityV1,
@@ -40,7 +41,7 @@ use super::{
         resolve_pending, DeclaredGenerationV1, FailureAnswerV1, FailureCodeV1, MemberExecutionV1,
         StepFailureV1, SuffixProgressV1,
     },
-    worker::{creation_failure, revocation_unmoved, stale_pin, WorkerFailureV1},
+    worker::{lending_failure, revocation_unmoved, stale_pin},
 };
 
 /// The Gateway counts no erasures, so the erasure epoch of every plan is zero.
@@ -56,6 +57,13 @@ const INPUT_DELETED: StepFailureV1 = StepFailureV1::Terminal(FailureAnswerV1::Co
     code: FailureCodeV1::InputDeleted,
     retryable: false,
 });
+/// An unavailable recovery of a value read, on a host that is not poisoned.
+const UNAVAILABLE_VALUES: StepFailureV1 = StepFailureV1::Retry {
+    then: FailureAnswerV1::Code {
+        code: FailureCodeV1::InternalSafeFailure,
+        retryable: false,
+    },
+};
 
 /// What the host supplies for the steps of one member, apart from its plan.
 #[derive(Debug)]
@@ -98,19 +106,16 @@ pub struct MemberStepsV1<'a> {
 }
 
 /// How a step answers a failed read of the claim's Intervention values.
-fn value_failure(
-    error: InterventionValuesErrorV1,
-    poisoned: impl FnOnce() -> bool,
-) -> GuardFailureV1 {
+fn value_failure(error: InterventionValuesErrorV1) -> GuardFailureV1 {
     match error {
         InterventionValuesErrorV1::Missing | InterventionValuesErrorV1::Corrupt => {
             GuardFailureV1::Step(INTERNAL)
         }
         InterventionValuesErrorV1::Erased => GuardFailureV1::Step(INPUT_DELETED),
-        InterventionValuesErrorV1::Host(error) => match creation_failure(error, poisoned) {
-            WorkerFailureV1::Step(step) => GuardFailureV1::Step(step),
-            WorkerFailureV1::PoisonedStop => GuardFailureV1::Held,
-        },
+        InterventionValuesErrorV1::Host(ErasureHostErrorV1::RecoveryUnavailable) => {
+            GuardFailureV1::Step(UNAVAILABLE_VALUES)
+        }
+        InterventionValuesErrorV1::Host(error) => GuardFailureV1::Step(lending_failure(error)),
         InterventionValuesErrorV1::Authority(ConsentAuthorityErrorV1::Busy) => {
             GuardFailureV1::Step(stale_pin())
         }
@@ -120,15 +125,25 @@ fn value_failure(
     }
 }
 
+/// The answer to a refused host call: a poisoned host holds the member.
+fn unless_poisoned(host: &mut ErasureExecutionHostV1, answer: GuardFailureV1) -> GuardFailureV1 {
+    if host_poisoned(host) {
+        GuardFailureV1::Held
+    } else {
+        answer
+    }
+}
+
 /// Run `step` in one lending of the Fork's counterfactual store.
 fn lend<T>(
     host: &mut ErasureExecutionHostV1,
     fork: TimelineId,
     step: impl FnOnce(&mut dyn CounterfactualHostPortsV1) -> Result<T, StepFailureV1>,
 ) -> Result<T, GuardFailureV1> {
-    host.command_sender()
-        .and_then(|mut commands| commands.with_counterfactual_store(fork, step))
-        .map_err(GuardFailureV1::Lending)
+    let lent = host
+        .command_sender()
+        .and_then(|mut commands| commands.with_counterfactual_store(fork, step));
+    lent.map_err(|error| unless_poisoned(host, GuardFailureV1::Lending(error)))
         .and_then(|outcome| outcome.map_err(GuardFailureV1::Step))
 }
 
@@ -158,7 +173,7 @@ impl MemberStepsV1<'_> {
         host: &mut ErasureExecutionHostV1,
     ) -> Result<GatewayInterventionValuesV1, GuardFailureV1> {
         GatewayInterventionValuesV1::load(host, self.claim.entity, self.claim.record)
-            .map_err(|error| value_failure(error, || host_poisoned(host)))
+            .map_err(|error| unless_poisoned(host, value_failure(error)))
     }
 
     /// The bytes of the plan's Intervention values that `values` holds.

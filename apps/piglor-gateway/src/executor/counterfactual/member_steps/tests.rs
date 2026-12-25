@@ -68,7 +68,8 @@ impl Plugin for TestPlugin {
     }
 }
 
-/// Emits one Event a Tick, and names every Intervention it is delivered.
+/// Emits one Event a Tick, and names every Intervention it is delivered as an
+/// input of its step and of that Event.
 struct TestDriver {
     subscriptions: Vec<Kind>,
 }
@@ -99,7 +100,7 @@ impl Driver for TestDriver {
             Kind::new(EVENT),
             CanonicalBytes::from_static(b"run"),
         );
-        let direct_inputs = observations
+        let delivered: Vec<DirectInputRefV1> = observations
             .interventions()
             .iter()
             .map(|input| DirectInputRefV1::NodeDigest {
@@ -108,9 +109,9 @@ impl Driver for TestDriver {
             .collect();
         let output = DeclaredOutputV1 {
             draft,
-            direct_inputs,
+            direct_inputs: delivered.clone(),
         };
-        Ok(StepOutput::declared(Vec::new(), vec![output]))
+        Ok(StepOutput::declared(delivered, vec![output]))
     }
 }
 
@@ -204,8 +205,10 @@ fn request() -> CommitRequestV1 {
     })
 }
 
-/// One committed claim whose member 0 has its Fork Timeline.
+/// One committed claim whose member 0 has its Fork Timeline. The steps run as
+/// `member`, 0 unless a test changes it.
 pub(super) struct Lab {
+    member: u8,
     pub(super) fixture: Fixture,
     pub(super) forked: ForkedMemberV1,
     pub(super) inputs: MemberHostInputsV1,
@@ -243,6 +246,7 @@ impl Lab {
             evaluator_identity_digest: [0xa2; 32],
         };
         Self {
+            member: 0,
             fixture,
             forked,
             inputs,
@@ -261,7 +265,7 @@ impl Lab {
                 entity: self.fixture.entity,
                 record: &self.fixture.committed.claim,
             },
-            member: 0,
+            member: self.member,
             forked: &self.forked,
             inputs: &self.inputs,
         };
@@ -415,6 +419,38 @@ fn a_member_runs_its_steps_to_the_horizon_over_sqlite() {
     assert_full_run(StoreConfig::SqliteInMemory);
 }
 
+#[test]
+fn a_members_ordinal_names_its_identities() {
+    let mut lab = Lab::new(StoreConfig::Memory);
+    lab.member = 1;
+    let (_, admitted) = lab.admitted();
+    must(lab.suffix(admitted.receipt));
+    let result = completed(must(lab.suffix(admitted.receipt)));
+    let identities = worker_identities(lab.fixture.committed.claim_event_id, 1);
+    assert_eq!(result.result_id, identities.result_id);
+}
+
+#[test]
+fn a_published_digest_that_differs_from_the_recorded_graph_ends_incomplete() {
+    let mut lab = Lab::new(StoreConfig::Memory);
+    let (declared, admitted) = lab.admitted();
+    must(lab.suffix(admitted.receipt));
+    completed(must(lab.suffix(admitted.receipt)));
+    let other = DeclaredGenerationV1 {
+        facts: CounterfactualFactsV1 {
+            dependency_graph_digest: Hash::from_bytes([0xee; 32]),
+            ..declared.facts
+        },
+        ..declared
+    };
+    assert_eq!(lab.publish(&other, EPOCH), Ok(()));
+    let incomplete = StepFailureV1::Terminal(FailureAnswerV1::Code {
+        code: FailureCodeV1::CounterfactualIncomplete,
+        retryable: false,
+    });
+    assert_eq!(lab.verify(), Err(GuardFailureV1::Step(incomplete)));
+}
+
 const MOVED: GuardFailureV1 = GuardFailureV1::Step(StepFailureV1::Restart {
     then: FailureAnswerV1::Code {
         code: FailureCodeV1::AppendConflict,
@@ -499,10 +535,9 @@ fn assert_poisoned(config: StoreConfig) {
     assert_eq!(lab.read(false), Err(GuardFailureV1::Held));
     assert_eq!(lab.admit(&declared, EPOCH), Err(GuardFailureV1::Held));
     assert_eq!(lab.suffix(admitted.receipt), Err(GuardFailureV1::Held));
-    let refused = GuardFailureV1::Lending(ErasureHostErrorV1::RecoveryUnavailable);
-    assert_eq!(lab.publish(&declared, EPOCH), Err(refused));
-    assert_eq!(lab.resolve(admitted.receipt), Err(refused));
-    assert_eq!(lab.verify(), Err(refused));
+    assert_eq!(lab.publish(&declared, EPOCH), Err(GuardFailureV1::Held));
+    assert_eq!(lab.resolve(admitted.receipt), Err(GuardFailureV1::Held));
+    assert_eq!(lab.verify(), Err(GuardFailureV1::Held));
 }
 
 #[test]
@@ -529,66 +564,50 @@ fn a_frozen_fork_refuses_the_lending() {
 #[test]
 fn an_erased_content_record_ends_a_step_as_a_deleted_input() {
     let mut lab = Lab::new(StoreConfig::Memory);
-    let declared = lab.published();
+    let (declared, admitted) = lab.admitted();
     let root = actor_results_root(lab.fixture.committed.claim.actor_entity_id);
     lab.fixture.sources.host.freeze_timeline_for_test(root);
     let deleted = GuardFailureV1::Step(INPUT_DELETED);
     assert_eq!(lab.read(false), Err(deleted));
     assert_eq!(lab.admit(&declared, EPOCH), Err(deleted));
+    assert_eq!(lab.suffix(admitted.receipt), Err(deleted));
 }
 
 #[test]
 fn each_failed_value_read_answers_by_its_cause() {
     use InterventionValuesErrorV1 as Read;
     let retried = GuardFailureV1::Step(stale_pin());
-    let probed = GuardFailureV1::Step(StepFailureV1::Retry {
+    let unavailable = GuardFailureV1::Step(StepFailureV1::Retry {
         then: FailureAnswerV1::Code {
             code: FailureCodeV1::InternalSafeFailure,
             retryable: false,
         },
     });
     let cases = [
-        (Read::Missing, false, GuardFailureV1::Step(INTERNAL)),
-        (Read::Corrupt, false, GuardFailureV1::Step(INTERNAL)),
-        (Read::Erased, false, GuardFailureV1::Step(INPUT_DELETED)),
-        (
-            Read::Host(ErasureHostErrorV1::AdapterFailure),
-            false,
-            retried,
-        ),
+        (Read::Missing, GuardFailureV1::Step(INTERNAL)),
+        (Read::Corrupt, GuardFailureV1::Step(INTERNAL)),
+        (Read::Erased, GuardFailureV1::Step(INPUT_DELETED)),
+        (Read::Host(ErasureHostErrorV1::AdapterFailure), retried),
         (
             Read::Host(ErasureHostErrorV1::ModeBindingStale),
-            false,
             GuardFailureV1::Step(StepFailureV1::StaleStop),
         ),
         (
             Read::Host(ErasureHostErrorV1::RecoveryUnavailable),
-            false,
-            probed,
+            unavailable,
         ),
-        (
-            Read::Host(ErasureHostErrorV1::RecoveryUnavailable),
-            true,
-            GuardFailureV1::Held,
-        ),
-        (
-            Read::Authority(ConsentAuthorityErrorV1::Busy),
-            false,
-            retried,
-        ),
+        (Read::Authority(ConsentAuthorityErrorV1::Busy), retried),
         (
             Read::Authority(ConsentAuthorityErrorV1::LeaseFenced),
-            false,
             GuardFailureV1::Held,
         ),
         (
             Read::Authority(ConsentAuthorityErrorV1::Quarantined),
-            false,
             GuardFailureV1::Held,
         ),
     ];
-    for (error, poisoned, expected) in cases {
-        assert_eq!(value_failure(error, || poisoned), expected);
+    for (error, expected) in cases {
+        assert_eq!(value_failure(error), expected);
     }
 }
 

@@ -322,6 +322,53 @@ fn the_paged_read_stops_after_the_page_that_passes_the_cap() {
     );
 }
 
+#[test]
+fn the_row_caps_never_pass_the_graph_ceilings() {
+    let oversized = DependencyGraphBoundsV1 {
+        max_nodes: usize::MAX,
+        max_edges: usize::MAX,
+    };
+    let ceilings = (MAX_DEPENDENCY_GRAPH_NODES_V1, MAX_DEPENDENCY_GRAPH_EDGES_V1);
+    assert_eq!(row_caps(oversized), ceilings);
+    let small = DependencyGraphBoundsV1 {
+        max_nodes: 3,
+        max_edges: 4,
+    };
+    assert_eq!(row_caps(small), (3, 4));
+}
+
+fn row_count<T: DependencyPagedRowV1>(pages: &Pages<T>) -> usize {
+    pages.iter().map(|(_, page)| page.items().len()).sum()
+}
+
+#[test]
+fn a_capture_pages_each_row_kind_up_to_its_bound() {
+    let history = history(MemoryStore::new());
+    let paged = |bounds| {
+        must(DryRunSnapshotV1::capture_paged(
+            &history.store,
+            &history.plan,
+            history.fork,
+            bounds,
+            EPOCH,
+            1,
+        ))
+    };
+    let whole = capture(&history);
+    let (nodes, edges) = (row_count(&whole.node_pages), row_count(&whole.edge_pages));
+    assert!(nodes > 1);
+    assert!(edges > 1);
+    let all = paged(BOUNDS);
+    assert_eq!(row_count(&all.node_pages), nodes);
+    assert_eq!(row_count(&all.edge_pages), edges);
+    let capped = paged(DependencyGraphBoundsV1 {
+        max_nodes: 1,
+        max_edges: 0,
+    });
+    assert_eq!(capped.node_pages.len(), 2);
+    assert_eq!(capped.edge_pages.len(), 1);
+}
+
 /// The store, failing the one read `fails` names.
 struct Faulty<'a> {
     store: &'a MemoryStore,

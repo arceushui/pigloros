@@ -17,7 +17,9 @@ use pos_core::{
     TimelineId, TimelineMeta, MAX_DEPENDENCY_PAGE_ROWS_V1,
 };
 use pos_runtime::counterfactual::host_ports::{fork_ancestry_over, CounterfactualEventReadPortV1};
-use pos_time::counterfactual::dependency_graph::DependencyGraphBoundsV1;
+use pos_time::counterfactual::dependency_graph::{
+    DependencyGraphBoundsV1, MAX_DEPENDENCY_GRAPH_EDGES_V1, MAX_DEPENDENCY_GRAPH_NODES_V1,
+};
 use ulid::Ulid;
 
 use crate::executor::counterfactual::run::{
@@ -43,6 +45,14 @@ pub struct DryRunSnapshotV1 {
     step_nodes: BTreeMap<FactualOwnerIdV1, DependencyNodeRecordV1>,
 }
 
+/// The most node and edge rows the frontier derivation accepts under `bounds`.
+fn row_caps(bounds: DependencyGraphBoundsV1) -> (usize, usize) {
+    (
+        bounds.max_nodes.min(MAX_DEPENDENCY_GRAPH_NODES_V1),
+        bounds.max_edges.min(MAX_DEPENDENCY_GRAPH_EDGES_V1),
+    )
+}
+
 /// The pages of one row kind of `scope`, `limit` rows each, through the last
 /// page or the first that passes `cap` rows. The frontier derivation refuses
 /// more than `cap` rows, so it asks for no page after that one.
@@ -54,12 +64,12 @@ fn scope_pages<T: DependencyPagedRowV1>(
 ) -> Result<Pages<T>, CounterfactualStoreErrorV1> {
     let mut pages = Vec::new();
     let mut after = None;
-    let mut rows = 0;
+    let mut rows = 0_usize;
     loop {
         let (request, page) = DependencyPageRequestV1::try_new(scope, after, limit)
             .or(Err(CounterfactualDependencyErrorV1::READ_BACK_FAULT))
             .and_then(|request| read(&request).map(|page| (request, page)))?;
-        rows += page.items().len();
+        rows = rows.saturating_add(page.items().len());
         after = page.next().cloned();
         pages.push((request, page));
         if after.is_none() || rows > cap {
@@ -107,6 +117,19 @@ impl DryRunSnapshotV1 {
         bounds: DependencyGraphBoundsV1,
         revocation_epoch: u64,
     ) -> Result<Self, StepFailureV1> {
+        let limit = MAX_DEPENDENCY_PAGE_ROWS_V1;
+        Self::capture_paged(ports, plan, fork, bounds, revocation_epoch, limit)
+    }
+
+    /// [`Self::capture`] with `limit` rows in each dependency page.
+    fn capture_paged<P: DeclarationReadPortsV1 + ?Sized>(
+        ports: &P,
+        plan: &CounterfactualPlanV1,
+        fork: TimelineId,
+        bounds: DependencyGraphBoundsV1,
+        revocation_epoch: u64,
+        limit: usize,
+    ) -> Result<Self, StepFailureV1> {
         let parent = TimelineId::from_ulid(Ulid::from_bytes(plan.parent_timeline_id));
         let ancestry = fork_ancestry_over(ports, fork)?;
         let prefix = read_prefix(ports, plan, PREFIX_READ_BOUNDS)?;
@@ -114,11 +137,11 @@ impl DryRunSnapshotV1 {
             timeline: parent,
             through_tick: plan.parent_cut_tick,
         };
-        let limit = MAX_DEPENDENCY_PAGE_ROWS_V1;
-        let node_pages = scope_pages(scope, limit, bounds.max_nodes, |request| {
+        let (max_nodes, max_edges) = row_caps(bounds);
+        let node_pages = scope_pages(scope, limit, max_nodes, |request| {
             ports.read_dependency_nodes(request)
         })?;
-        let edge_pages = scope_pages(scope, limit, bounds.max_edges, |request| {
+        let edge_pages = scope_pages(scope, limit, max_edges, |request| {
             ports.read_dependency_edges(request)
         })?;
 
