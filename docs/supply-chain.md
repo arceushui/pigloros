@@ -204,3 +204,33 @@ The `piglor-gateway` image ships the same bundle (#798) at
   contract, which cannot run outside a manual dispatch.
 - Existing image callers still choose the default workspace-wide superset.
   They can select `scope: gateway` when adopting the gateway-only mode (#1093).
+
+## Images copied to this project's GHCR
+
+`.github/pinned-images.txt` lists images that
+`scripts/mirror_pinned_images.py` copies, as their whole multi-arch index and
+with their digests unchanged, to `ghcr.io/arceushui/pigloros/base/<name>`. The
+copies are public, and public visibility cannot be undone: list only images the
+project may redistribute, unchanged. The `mirror images` workflow publishes
+them on a push to `main` that changes the list, or by hand. It never runs on
+`pull_request`.
+
+GitHub publishes no rate limit for GHCR.
+
+To add or move a pin:
+
+1. Resolve the digest (step 2 of the update procedure above) and change the
+   list on a branch.
+2. A maintainer runs the workflow on that branch, **before** the pull request
+   that uses the new digest runs CI: `gh workflow run mirror-images.yml --ref
+   <branch>`. The run uses that branch's list and script, so review both first.
+3. Use the new digest in the same pull request.
+
+The copy is tagged `<tag>-<first 12 hex of the digest>`, so an old pin keeps its
+tag. A new package may start private; set it public once in its package
+settings. The copy stops at the first failure without retrying; run it again to
+continue.
+
+BuildKit's own image has no automatic update. Pick a release from
+<https://github.com/moby/buildkit/releases>, move the `buildkit` line, publish
+as above, then move the `driver-opts` pins in `ci.yml` and `deploy.yml`.

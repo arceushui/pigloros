@@ -1,0 +1,40 @@
+# Copies the images of .github/pinned-images.txt to this project's GHCR, so
+# that CI pulls them from a source it does not share with anonymous users.
+# It can publish, so it never runs on pull_request.
+name: mirror images
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/pinned-images.txt
+      - .github/workflows/mirror-images.yml
+      - scripts/mirror_pinned_images.py
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: mirror-images
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    name: mirror
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Copy the listed images
+        run: python3 scripts/mirror_pinned_images.py
