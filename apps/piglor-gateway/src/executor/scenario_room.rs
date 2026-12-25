@@ -322,7 +322,7 @@ fn derive_room(
     input: ScenarioRoomInputV1,
     admission: &RoomAdmissionV1,
 ) -> RoomResult<RoomOutcomeV1> {
-    let (timeline, revisions) = room_revisions(host, room_id)?;
+    let (timeline, revisions) = room_revisions::<RoomStoreErrorV1>(host, room_id)?;
     let candidate = revision_at(&revisions, parent_revision)
         .ok_or(RoomStoreErrorV1::NotFound)
         .and_then(descriptor_of)
@@ -546,21 +546,24 @@ fn append_revision(
 }
 
 /// The Timeline and revision Events of `room_id`, in revision order.
-pub(super) fn room_revisions(
+pub(super) fn room_revisions<E>(
     host: &mut ErasureExecutionHostV1,
     room_id: EntityId,
-) -> RoomResult<(TimelineId, Vec<Event>)> {
+) -> Result<(TimelineId, Vec<Event>), E>
+where
+    E: From<FencedReadErrorV1> + From<RoomStoreErrorV1>,
+{
     find_root(host, &room_timeline_name(room_id))
-        .and_then(|timeline| timeline.ok_or(RoomStoreErrorV1::NotFound))
+        .and_then(|timeline| timeline.ok_or_else(|| E::from(RoomStoreErrorV1::NotFound)))
         .and_then(|timeline| {
             read_revision_events(host, timeline.id()).map(|events| (timeline.id(), events))
         })
 }
 
-fn read_revision_events(
+fn read_revision_events<E: From<FencedReadErrorV1>>(
     host: &mut ErasureExecutionHostV1,
     timeline: TimelineId,
-) -> RoomResult<Vec<Event>> {
+) -> Result<Vec<Event>, E> {
     read_events(
         host,
         timeline,
@@ -570,12 +573,12 @@ fn read_revision_events(
 }
 
 /// Every Event of `event_type` on `timeline`, in Timeline Order.
-fn read_events(
+fn read_events<E: From<FencedReadErrorV1>>(
     host: &mut ErasureExecutionHostV1,
     timeline: TimelineId,
     event_type: &str,
     payload_bytes: usize,
-) -> RoomResult<Vec<Event>> {
+) -> Result<Vec<Event>, E> {
     let bounds = EventReadBounds::new(payload_bytes, event_type.len(), 0, usize::MAX);
     host.read_fenced(|sender| sender.read_bounded(timeline, SeqRange::all(), bounds))
         .map(|events| {
@@ -584,7 +587,7 @@ fn read_events(
                 .filter(|event| event.event_type.as_str() == event_type)
                 .collect()
         })
-        .map_err(RoomStoreErrorV1::from)
+        .map_err(E::from)
 }
 
 /// Every Event of a room or the request Timeline: revisions and claims.
@@ -613,19 +616,24 @@ pub(super) fn descriptor_of(event: &Event) -> RoomResult<ScenarioRoomDescriptorV
 
 /// The descriptor of the revision of `room_id` whose `provenance.digest` is
 /// `provenance`; an absent revision and another digest are both not found.
-pub(super) fn bound_revision(
+///
+/// The error type is the caller's, so a failed read can keep the host's cause.
+pub(super) fn bound_revision<E>(
     host: &mut ErasureExecutionHostV1,
     room_id: EntityId,
     revision: u64,
     provenance: [u8; 32],
-) -> RoomResult<ScenarioRoomDescriptorV1> {
-    let (_, revisions) = room_revisions(host, room_id)?;
+) -> Result<ScenarioRoomDescriptorV1, E>
+where
+    E: From<FencedReadErrorV1> + From<RoomStoreErrorV1>,
+{
+    let (_, revisions) = room_revisions::<E>(host, room_id)?;
     let event = revision_at(&revisions, revision).ok_or(RoomStoreErrorV1::NotFound)?;
     let descriptor = descriptor_of(event)?;
     let digest = revision_provenance_digest_v1(&descriptor.descriptor_hash(), event.id);
     (digest == blake3::Hash::from_bytes(provenance).to_hex().as_str())
         .then_some(descriptor)
-        .ok_or(RoomStoreErrorV1::NotFound)
+        .ok_or_else(|| E::from(RoomStoreErrorV1::NotFound))
 }
 
 /// The erasure generation the Event at `seq` of `timeline` reads under.
@@ -696,14 +704,18 @@ fn stored(
         })
 }
 
-fn host_timelines(host: &mut ErasureExecutionHostV1) -> RoomResult<Vec<Timeline>> {
-    host.read_fenced(sender_timelines)
-        .map_err(RoomStoreErrorV1::from)
+fn host_timelines<E: From<FencedReadErrorV1>>(
+    host: &mut ErasureExecutionHostV1,
+) -> Result<Vec<Timeline>, E> {
+    host.read_fenced(sender_timelines).map_err(E::from)
 }
 
 /// The root Timeline named `name`. The host has no name index, so this lists
 /// its Timelines, at most the root-Timeline ceiling of them.
-fn find_root(host: &mut ErasureExecutionHostV1, name: &str) -> RoomResult<Option<Timeline>> {
+fn find_root<E: From<FencedReadErrorV1>>(
+    host: &mut ErasureExecutionHostV1,
+    name: &str,
+) -> Result<Option<Timeline>, E> {
     host_timelines(host).map(|timelines| {
         timelines
             .into_iter()
