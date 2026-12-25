@@ -16,7 +16,7 @@ Shared reference for humans and agents.
 | Layer | Tool | Notes |
 |---|---|---|
 | Attrs / doctests | Trunk `rust-test-policy` | `coverage(off)` test-only; bans ` ```ignore ` |
-| Git hooks | Versioned `.githooks/pre-commit` runs `cargo fmt --check`, the full Trunk check of the staged changes (every enabled linter and formatter, including `rust-test-policy`; check-only), a staged `Cargo.lock` check for manifest changes, and targeted Clippy; versioned `.githooks/pre-push` runs the full Trunk check over the pushed commits | Run once per clone: `git config core.hooksPath .githooks` |
+| Git hooks | Versioned `.githooks/pre-commit` runs `cargo fmt --check`, the full Trunk check of the staged changes (every enabled linter and formatter, including `rust-test-policy`; check-only), a staged lockfile check for manifest changes (`cargo update --workspace` on the staged tree must leave `Cargo.lock` and `fuzz/Cargo.lock` unchanged; a newer release alone does not fail it), and targeted Clippy; versioned `.githooks/pre-push` runs the full Trunk check over the pushed commits | Run once per clone: `git config core.hooksPath .githooks` |
 | Runtime | CI: `cargo nextest run --run-ignored all` in three `--partition slice:k/3` shards plus `cargo test --doc -- --include-ignored`; locally `cargo test -- --include-ignored` | Ignored tests still execute |
 | Summary check | `scripts/assert-no-ignored-in-test-summary.sh` | Matches libtest `test result:` and nextest `Summary` lines only (no log prose FP); outside `--partitioned=N` mode fails on any ignored or skipped test or a missing summary; `--partitioned=N` instead proves the N shards ran every test exactly once (partitioning itself causes skips) |
 | Coverage | `cargo llvm-cov nextest` with `--run-ignored all` + `covgate` | At least 99% lines + 99% regions for the whole workspace and new/changed Rust code |
@@ -116,6 +116,16 @@ DIFF_COVERAGE_BASE=<pull-request-base-sha> ./scripts/ci.sh
 
 `covgate` resolves the supplied base against the current worktree, so local
 staged and unstaged tracked production-Rust edits use the same scope as CI.
+
+## Integration-test programs
+
+Cargo builds every file in `tests/` as its own program and links each one with
+the crate and its dependencies. A crate may instead set `autotests = false` and
+build them as modules of one program, `tests/suite.rs`, as `pos-core` does.
+Add a new test file of such a crate to `suite.rs`, and put `#[cfg(feature = "…")]`
+on the module when it needs a feature. A file keeps its own `[[test]]` entry only
+when it needs its own process setup or when CI runs it by name.
+`scripts/check_test_suites.py` fails when a test file is in neither.
 
 ## Change-risk policy
 

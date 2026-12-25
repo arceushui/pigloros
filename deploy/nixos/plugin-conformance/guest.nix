@@ -103,24 +103,11 @@ let
       '';
 
   runner = "run-${config.system.name}-vm";
-  accelerator =
-    if pkgs.stdenv.hostPlatform.isAarch64 then
-      {
-        from = "-machine virt,gic-version=max,accel=kvm:tcg";
-        to = "-machine virt,gic-version=max -accel tcg";
-      }
-    else
-      {
-        from = "-machine accel=kvm:tcg";
-        to = "-accel tcg";
-      };
-  tcgVm = pkgs.runCommand "piglor-plugin-conformance-vm-tcg" { } ''
-    mkdir -p "$out/bin"
-    cp ${config.system.build.vm}/bin/${runner} "$out/bin/${runner}"
-    chmod u+w "$out/bin/${runner}"
-    substituteInPlace "$out/bin/${runner}" \
-      --replace-fail ${lib.escapeShellArg accelerator.from} ${lib.escapeShellArg accelerator.to}
-  '';
+  acceleratedVm = import ../qemu-accelerator.nix { inherit lib pkgs; } {
+    name = "piglor-plugin-conformance-vm";
+    vm = config.system.build.vm;
+    inherit runner;
+  };
 
   spi1 = pkgs.runCommand "piglor-plugin-conformance-spi1" { nativeBuildInputs = [ pkgs.xxd ]; } ''
     printf '%s' 828764535049310184440a5800001650fd7069676c6f72000000000000000000187782440a59fffc199c401a4000000085190fa019109a19119419128e191388781b72756e74696d652d6174746573746174696f6e2e6564323535313958207f86cb86496e0965d97e3ead459b5d67e6d01755b5936ba844d5e66240a15e54 \
@@ -167,7 +154,7 @@ in
   system.build.piglorPluginConformanceRootSelector = rootSelector;
   system.build.piglorPluginConformanceEvaluator = evaluator;
   system.build.piglorPluginConformanceCollector = collector;
-  system.build.piglorPluginConformanceVm = tcgVm;
+  system.build.piglorPluginConformanceVm = acceleratedVm;
 
   system.stateVersion = "26.05";
   boot.kernelModules = [
@@ -195,7 +182,7 @@ in
   };
 
   systemd.services.piglor-plugin-conformance = {
-    description = "Verify hosted Plugin conformance DDI under QEMU TCG";
+    description = "Verify hosted Plugin conformance DDI under QEMU";
     wantedBy = [ "multi-user.target" ];
     after = [ "systemd-mountfsd.socket" ];
     unitConfig = {

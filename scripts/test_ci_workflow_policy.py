@@ -283,6 +283,10 @@ PREFLIGHT_POLICY_STEPS = {
             "run": "python scripts/test_agent_edit_guard.py",
         },
         {
+            "name": "Test the pre-commit lockfile check",
+            "run": "python scripts/test_pre_commit_lockfile.py",
+        },
+        {
             "name": "Test provider conformance judge",
             "run": "python scripts/test_check_provider_conformance.py",
         },
@@ -429,6 +433,13 @@ PREFLIGHT_POLICY_STEPS = {
             "run": (
                 "python scripts/check_hand_built_credentials_feature.py\n"
                 "python scripts/test_check_hand_built_credentials_feature.py\n"
+            ),
+        },
+        {
+            "name": "Check that a test program runs every test file",
+            "run": (
+                "python scripts/check_test_suites.py\n"
+                "python scripts/test_check_test_suites.py\n"
             ),
         },
     ),

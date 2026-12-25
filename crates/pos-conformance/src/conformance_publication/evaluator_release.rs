@@ -23,10 +23,7 @@ use crate::conformance_trust_admission::{
     ConformanceKeyRefusalV1, ConformanceTrustAdmissionPortV1, ConformanceTrustRoleV1,
 };
 use crate::semantic_version_precedence;
-use crate::{
-    decode_hex_digest, hex_digest, ConformanceReportV1, ConformanceTrustAdmissionV1,
-    IN_TOTO_STATEMENT_TYPE_V1,
-};
+use crate::{decode_hex_digest, hex_digest, ConformanceReportV1, IN_TOTO_STATEMENT_TYPE_V1};
 use pos_core::{KeyIdentityV1, KeyRegistryErrorV1, KeyRegistrySigningPortV1, KeyRoleV1};
 use pos_crypto::dsse::{
     DsseEnvelopeV1, DsseParseErrorV1, DsseSignatureErrorV1, IN_TOTO_PAYLOAD_TYPE_V1,
@@ -186,16 +183,17 @@ pub fn verify_evaluator_release_v1(
     })
 }
 
-/// Verify the release statement of a report's evaluator binary under `admission`, and require
-/// it to repeat the evaluator digests of the report and a protocol version not below the
-/// policy minimum.
+/// Verify the release statement of a report's evaluator binary under `trust`, and require it to
+/// repeat the evaluator digests of the report and a protocol version not below
+/// `minimum_version`.
 pub(super) fn verify_release_for_report(
     envelope: &[u8],
-    admission: &ConformanceTrustAdmissionV1,
+    trust: &dyn ConformanceTrustAdmissionPortV1,
+    minimum_version: &str,
     evaluator_binary: &[u8],
     report: &ConformanceReportV1,
 ) -> Result<(), ConformancePublicationErrorV1> {
-    let verified = verify_evaluator_release_v1(envelope, admission, evaluator_binary)
+    let verified = verify_evaluator_release_v1(envelope, trust, evaluator_binary)
         .map_err(ConformancePublicationErrorV1::EvaluatorRelease)?;
     let release = verified.release();
     if [
@@ -209,11 +207,7 @@ pub(super) fn verify_release_for_report(
     ] {
         return Err(ConformancePublicationErrorV1::EvaluatorReleaseMismatch);
     }
-    if semantic_version_precedence(
-        &release.protocol_version,
-        &admission.policy().minimum_evaluator_protocol_version,
-    ) == Ordering::Less
-    {
+    if semantic_version_precedence(&release.protocol_version, minimum_version) == Ordering::Less {
         return Err(ConformancePublicationErrorV1::EvaluatorProtocolBelowMinimum);
     }
     Ok(())
