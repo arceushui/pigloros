@@ -181,7 +181,7 @@ flowchart TD
     P --> C["Core: at most eight runners"]
     C --> R["cargo-crap"]
     R --> N["Normal checks: at most eight runners"]
-    N --> M["Mutation: up to sixteen shards, at most eight runners"]
+    N --> M["Mutation: up to sixteen shards on at most eight shard runners, plus the baseline"]
     M --> A["ASan: seven shards"]
     A --> G["ci-gate"]
     P -. "failure" .-> X["Stop downstream work"]

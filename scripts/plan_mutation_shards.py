@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Size the mutation shard matrix from the mutants the diff selects.
 
-`plan` publishes the mutant total, the shard count and the matrix. `verify` lets
-a shard confirm, with the same listing command, that it divides the planned set.
+`plan` publishes the mutant total and digest, the shard count and the matrix.
+`verify` lets a shard confirm, with the same listing command, that it divides the
+planned set.
 Anything this script does not recognise is an error.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -47,7 +49,7 @@ def shard_count(total: int) -> int:
     return min(MAX_SHARDS, (total + MUTANTS_PER_SHARD - 1) // MUTANTS_PER_SHARD)
 
 
-def count_mutants(status: int, stdout: str, stderr: str) -> int:
+def mutant_names(status: int, stdout: str, stderr: str) -> list[str]:
     if status != 0:
         raise PlanError(f"cargo mutants --list exited with status {status}")
     lines = [ANSI_ESCAPE.sub("", line).strip() for line in stderr.splitlines()]
@@ -57,7 +59,7 @@ def count_mutants(status: int, stdout: str, stderr: str) -> int:
             line.startswith(("WARN", "ERROR")) for line in lines
         ):
             raise PlanError("empty listing without exactly one known no-mutant message")
-        return 0
+        return []
     try:
         mutants = json.loads(stdout)
     except ValueError as error:
@@ -73,10 +75,15 @@ def count_mutants(status: int, stdout: str, stderr: str) -> int:
         )
     ):
         raise PlanError("listing is not a non-empty array of named mutants")
-    return len(mutants)
+    return [mutant["name"] for mutant in mutants]
 
 
-def list_mutants(diff: str) -> int:
+def digest_of(names: list[str]) -> str:
+    """Identify the set of mutants, whatever order it is listed in."""
+    return hashlib.sha256(json.dumps(sorted(names)).encode("utf-8")).hexdigest()
+
+
+def list_mutants(diff: str) -> list[str]:
     result = subprocess.run(
         ["cargo", "mutants", "--list", "--json", *selection_arguments(diff)],
         capture_output=True,
@@ -84,23 +91,30 @@ def list_mutants(diff: str) -> int:
         check=False,
     )
     sys.stderr.write(result.stderr)
-    return count_mutants(result.returncode, result.stdout, result.stderr)
+    return mutant_names(result.returncode, result.stdout, result.stderr)
 
 
 def plan(diff: str) -> None:
     output = os.environ["GITHUB_OUTPUT"]
-    total = list_mutants(diff)
+    names = list_mutants(diff)
+    total = len(names)
     shards = shard_count(total)
     matrix = json.dumps(list(range(shards)), separators=(",", ":"))
     with open(output, "a", encoding="utf-8") as handle:
-        handle.write(f"total={total}\nshards={shards}\nmatrix={matrix}\n")
+        handle.write(
+            f"total={total}\ndigest={digest_of(names)}\n"
+            f"shards={shards}\nmatrix={matrix}\n"
+        )
     print(f"{total} mutants in {shards} shards")
 
 
-def verify(diff: str, total: int, shards: int, shard: int) -> None:
-    found = list_mutants(diff)
+def verify(diff: str, total: int, digest: str, shards: int, shard: int) -> None:
+    names = list_mutants(diff)
+    found = len(names)
     if found != total:
         raise PlanError(f"this shard lists {found} mutants, the plan has {total}")
+    if digest_of(names) != digest:
+        raise PlanError("this shard lists a different set of mutants than the plan")
     if shards != shard_count(found):
         raise PlanError(f"{found} mutants need {shard_count(found)} shards, not {shards}")
     if not 0 <= shard < shards:
@@ -117,12 +131,16 @@ def main(arguments: list[str] | None = None) -> int:
         if name == "verify":
             for option in ("--total", "--shards", "--shard"):
                 command.add_argument(option, type=int, required=True)
+            command.add_argument("--digest", required=True)
     options = parser.parse_args(arguments)
     try:
         if options.command == "plan":
             plan(options.diff)
         else:
-            verify(options.diff, options.total, options.shards, options.shard)
+            verify(
+                options.diff, options.total, options.digest, options.shards,
+                options.shard,
+            )
     except PlanError as error:
         print(f"mutation shard plan rejected: {error}", file=sys.stderr)
         return 1

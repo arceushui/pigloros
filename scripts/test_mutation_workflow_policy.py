@@ -90,10 +90,11 @@ PLAN_RUN = (
 VERIFY_RUN = """python3 scripts/plan_mutation_shards.py verify \\
   --diff "${{ runner.temp }}/changes.diff" \\
   --total "${{ needs.mutation-plan.outputs.total }}" \\
+  --digest "${{ needs.mutation-plan.outputs.digest }}" \\
   --shards "${{ needs.mutation-plan.outputs.shards }}" \\
   --shard "${{ matrix.shard }}"
 """
-PLANNER_SHA256 = "5e460311045131fc8dcb6ccfe4067743d75cf435fea19d063fc352f6795acc82"
+PLANNER_SHA256 = "fd6d92b906e477d52bfdde158b14a621f49d4cd96f73ddd9dbb5fabc530649e6"
 CANARY_SCRIPT_SHA256 = "63b2cd804a68009427485f06dc24a7880cabda0968e9a8fdb104c55d89cb6792"
 # Pin the complete reviewed parsed program, including comments and heredoc data.
 # This policy snapshot is not a shell-semantics oracle; digest changes need review.
@@ -131,11 +132,20 @@ BASELINE_STEPS = [
     },
 ]
 MUTATION_DIFF_RUN = """set -euo pipefail
-base_ref="${{ github.event.pull_request.base.ref || github.event.repository.default_branch }}"
 git diff --relative --unified=0 \\
-  "origin/${base_ref}...HEAD" \\
+  "origin/${BASE_REF}...HEAD" \\
   > "${RUNNER_TEMP}/changes.diff"
 """
+MUTATION_DIFF_STEP = {
+    "name": "Capture pull-request diff",
+    "env": {
+        "BASE_REF": (
+            "${{ github.event.pull_request.base.ref || "
+            "github.event.repository.default_branch }}"
+        ),
+    },
+    "run": MUTATION_DIFF_RUN,
+}
 
 
 def cargo_mutants_arguments(command: str) -> list[str]:
@@ -262,6 +272,8 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
             expected_step_env = (
                 harness_env if harness_name and step.get("name") == harness_name else None
             )
+            if name != "mutation-baseline" and step.get("name") == MUTATION_DIFF_STEP["name"]:
+                expected_step_env = MUTATION_DIFF_STEP["env"]
             if "continue-on-error" in step or step.get("env") != expected_step_env:
                 raise AssertionError(
                     "only harness steps must override build jobs or incremental compilation; "
@@ -321,7 +333,7 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
         "timeout-minutes": 10,
         "outputs": {
             name: "${{ steps.plan.outputs." + name + " }}"
-            for name in ("total", "shards", "matrix")
+            for name in ("total", "digest", "shards", "matrix")
         },
         "steps": [
             {
@@ -336,7 +348,7 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
                 "uses": "taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83",
                 "with": {"tool": "cargo-mutants@27.1.0"},
             },
-            {"name": "Capture pull-request diff", "run": MUTATION_DIFF_RUN},
+            MUTATION_DIFF_STEP,
             {"id": "plan", "name": "Plan the mutation shards", "run": PLAN_RUN},
         ],
     }:
@@ -436,7 +448,7 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
             "uses": "taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83",
             "with": {"tool": "cargo-mutants@27.1.0"},
         },
-        {"name": "Capture pull-request diff", "run": MUTATION_DIFF_RUN},
+        MUTATION_DIFF_STEP,
         {"name": "Confirm the shard plan", "run": VERIFY_RUN},
         {
             "name": "Run mutants in changed lines",
@@ -1005,8 +1017,14 @@ class MutationWorkflowPolicyTests(unittest.TestCase):
 NO_MUTANTS = "\x1b[32m INFO\x1b[0m No mutants to filter\n"
 
 
-def listing(count: int) -> str:
-    return json.dumps([{"name": f"mutant {index}"} for index in range(count)], indent=2)
+def listing(count: int, first: int = 0) -> str:
+    return json.dumps(
+        [{"name": f"mutant {index}"} for index in range(first, first + count)], indent=2,
+    )
+
+
+def names_digest(count: int) -> str:
+    return PLANNER.digest_of([f"mutant {index}" for index in range(count)])
 
 
 class ShardPlannerTests(unittest.TestCase):
@@ -1056,6 +1074,7 @@ class ShardPlannerTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(outputs["total"], str(total))
+                self.assertEqual(outputs["digest"], names_digest(total))
                 self.assertEqual(outputs["shards"], str(shards))
                 self.assertEqual(json.loads(outputs["matrix"]), list(range(shards)))
                 self.assertEqual(argv, [
@@ -1075,7 +1094,8 @@ class ShardPlannerTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(
-                    outputs, {"total": "0", "shards": "0", "matrix": "[]"},
+                    outputs,
+                    {"total": "0", "digest": names_digest(0), "shards": "0", "matrix": "[]"},
                 )
 
     def test_rejects_an_untrusted_listing(self) -> None:
@@ -1102,18 +1122,26 @@ class ShardPlannerTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertEqual(outputs, {})
 
-    def test_shard_confirms_the_planned_total_and_count(self) -> None:
-        def verify(total: str, shards: str, shard: str, listed: int = 11) -> int:
+    def test_shard_confirms_the_planned_mutants_and_count(self) -> None:
+        planned = names_digest(11)
+
+        def verify(
+            total: str, shards: str, shard: str, digest: str = planned,
+            stdout: str = listing(11), stderr: str = "",
+        ) -> int:
             result, _, _ = self.run_planner(
                 ["verify", "--diff", "changes.diff", "--total", total,
-                 "--shards", shards, "--shard", shard],
-                listing(listed) if listed else "",
-                "" if listed else NO_MUTANTS,
+                 "--digest", digest, "--shards", shards, "--shard", shard],
+                stdout, stderr,
             )
             return result.returncode
 
         self.assertEqual(verify("11", "2", "0"), 0)
         self.assertEqual(verify("11", "2", "1"), 0)
+        reordered = json.dumps(list(reversed(json.loads(listing(11)))))
+        self.assertEqual(verify("11", "2", "0", stdout=reordered), 0)
+        self.assertEqual(verify("11", "2", "0", stdout=listing(11, first=1)), 1)
+        self.assertEqual(verify("11", "2", "0", digest=""), 1)
         for name, arguments in (
             ("different total", ("12", "2", "0")),
             ("too few shards", ("11", "1", "0")),
@@ -1125,8 +1153,9 @@ class ShardPlannerTests(unittest.TestCase):
         ):
             with self.subTest(case=name):
                 self.assertNotEqual(verify(*arguments), 0)
-        self.assertNotEqual(verify("0", "0", "0", listed=0), 0)
-
+        self.assertNotEqual(
+            verify("0", "0", "0", names_digest(0), "", NO_MUTANTS), 0,
+        )
 
 if __name__ == "__main__":
     unittest.main()

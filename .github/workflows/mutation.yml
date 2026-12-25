@@ -69,6 +69,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       total: ${{ steps.plan.outputs.total }}
+      digest: ${{ steps.plan.outputs.digest }}
       shards: ${{ steps.plan.outputs.shards }}
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
@@ -82,11 +83,12 @@ jobs:
         with:
           tool: cargo-mutants@27.1.0
       - name: Capture pull-request diff
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref || github.event.repository.default_branch }}
         run: |
           set -euo pipefail
-          base_ref="${{ github.event.pull_request.base.ref || github.event.repository.default_branch }}"
           git diff --relative --unified=0 \
-            "origin/${base_ref}...HEAD" \
+            "origin/${BASE_REF}...HEAD" \
             > "${RUNNER_TEMP}/changes.diff"
       - id: plan
         name: Plan the mutation shards
@@ -173,17 +175,19 @@ jobs:
         with:
           tool: cargo-mutants@27.1.0
       - name: Capture pull-request diff
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref || github.event.repository.default_branch }}
         run: |
           set -euo pipefail
-          base_ref="${{ github.event.pull_request.base.ref || github.event.repository.default_branch }}"
           git diff --relative --unified=0 \
-            "origin/${base_ref}...HEAD" \
+            "origin/${BASE_REF}...HEAD" \
             > "${RUNNER_TEMP}/changes.diff"
       - name: Confirm the shard plan
         run: |
           python3 scripts/plan_mutation_shards.py verify \
             --diff "${{ runner.temp }}/changes.diff" \
             --total "${{ needs.mutation-plan.outputs.total }}" \
+            --digest "${{ needs.mutation-plan.outputs.digest }}" \
             --shards "${{ needs.mutation-plan.outputs.shards }}" \
             --shard "${{ matrix.shard }}"
       # The shared baseline proves the workspace harness. Each worker also
