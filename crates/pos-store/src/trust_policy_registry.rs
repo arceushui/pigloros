@@ -506,9 +506,10 @@ impl DeploymentTrustPolicyRegistryV1 {
     /// # Errors
     /// Rejects a stale, forged or expired TPS1, a clock before the high-water
     /// mark, and corrupt or replaced state. A rejected TPS1 changes no state.
-    /// [`TrustPolicyRegistryErrorV1::CorruptState`] can also mean that the
-    /// state file was replaced after the commit, so the caller must not treat
-    /// it as proof that nothing was stored.
+    /// [`TrustPolicyRegistryErrorV1::CorruptState`] and
+    /// [`TrustPolicyRegistryErrorV1::MissingState`] can also mean that the
+    /// state file was replaced or removed after the commit, so the caller must
+    /// not treat them as proof that nothing was stored.
     pub fn advance_explicit(
         &mut self,
         exact_tps1: &[u8],
