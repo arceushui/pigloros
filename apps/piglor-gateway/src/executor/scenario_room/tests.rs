@@ -352,7 +352,7 @@ fn every_ceiling_refuses_before_the_claim() -> TestResult {
         // Nothing was claimed: the host has no Timeline yet, and an
         // unlimited host creates under the same key.
         assert!(
-            ok(host_timelines(&mut host))?.is_empty(),
+            ok(host_timelines::<RoomStoreErrorV1>(&mut host))?.is_empty(),
             "{max_timelines} {max_events}"
         );
         assert!(shape(&ok(create(&mut host, 1, 1, 1, &admission()?)?)?).0);
@@ -467,7 +467,7 @@ fn an_unbound_store_refuses_before_anything_commits() -> TestResult {
         refusal(derive(&mut host, 1, EntityId::new(), 1, 1)?),
         "ModeUnavailable"
     );
-    assert!(ok(host_timelines(&mut host))?.is_empty());
+    assert!(ok(host_timelines::<RoomStoreErrorV1>(&mut host))?.is_empty());
     Ok(())
 }
 

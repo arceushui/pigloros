@@ -1,6 +1,6 @@
 use std::{fmt::Debug, io::Write as _};
 
-use pos_core::{CanonicalBytes, CoreError, ErasureRecoveryLimitsV1, EventDraft, Kind, TimelineId};
+use pos_core::{CanonicalBytes, ErasureRecoveryLimitsV1, EventDraft, Kind, TimelineId};
 use pos_runtime::{
     ErasureCoordinatorCompositionV1, RoomParticipantKindV1, RoomParticipantV1, RoomPluginRefV1,
     ScenarioRoomInputV1,
@@ -220,27 +220,45 @@ fn an_erased_parent_keeps_its_cause() {
 
 #[test]
 fn a_room_read_failure_keeps_its_cause() {
-    let cases = [
-        (
-            RoomStoreErrorV1::Store(CoreError::ErasureAccessFrozen),
-            RoomSourcesErrorV1::Host(ErasureHostErrorV1::AccessFrozen),
-        ),
-        (
-            RoomStoreErrorV1::Store(CoreError::ModeBindingStale),
-            RoomSourcesErrorV1::Host(ErasureHostErrorV1::ModeBindingStale),
-        ),
-        (
-            RoomStoreErrorV1::Store(CoreError::ConsentAuthority(ConsentAuthorityErrorV1::Busy)),
-            RoomSourcesErrorV1::Authority(ConsentAuthorityErrorV1::Busy),
-        ),
-        (
-            RoomStoreErrorV1::EventCeiling,
-            RoomSourcesErrorV1::Unreadable,
-        ),
+    let errors = [
+        ErasureHostErrorV1::RecoveryUnavailable,
+        ErasureHostErrorV1::AccessFrozen,
+        ErasureHostErrorV1::StaleGeneration,
+        ErasureHostErrorV1::AuthorizationDenied,
+        ErasureHostErrorV1::Conflict,
+        ErasureHostErrorV1::AdapterFailure,
+        ErasureHostErrorV1::ModeBindingStale,
     ];
-    for (error, expected) in cases {
-        assert_eq!(room_failure(&error), expected);
+    assert_eq!(errors.len(), ErasureHostErrorV1::COUNT);
+    for error in errors {
+        let reads = [
+            ConsentSnapshotReadErrorV1::Host(error),
+            ConsentSnapshotReadErrorV1::Read(error),
+        ];
+        for read in reads {
+            assert_eq!(
+                RoomSourcesErrorV1::from(read),
+                RoomSourcesErrorV1::Host(error)
+            );
+        }
     }
+    let busy = ConsentAuthorityErrorV1::Busy;
+    assert_eq!(
+        RoomSourcesErrorV1::from(FencedReadErrorV1::Authority(busy)),
+        RoomSourcesErrorV1::Authority(busy)
+    );
+}
+
+#[test]
+fn a_refused_revision_is_missing_or_unreadable() {
+    assert_eq!(
+        RoomSourcesErrorV1::from(RoomStoreErrorV1::NotFound),
+        RoomSourcesErrorV1::NotFound
+    );
+    assert_eq!(
+        RoomSourcesErrorV1::from(RoomStoreErrorV1::EventCeiling),
+        RoomSourcesErrorV1::Unreadable
+    );
 }
 
 // A frozen Timeline is not listed by name. Only an offline import or a manual

@@ -2,7 +2,10 @@ use std::time::Instant;
 
 use pos_conformance::counterfactual::plan::{PlanExecutionProfileRefV1, PlanTrustPolicyRefV1};
 use pos_conformance::{ReplayClaimV1, UnknownEdgePolicyV1};
-use pos_core::{counterfactual_requests_timeline, EntityId};
+use pos_core::{
+    counterfactual_requests_timeline, CanonicalBytes, EntityId, Event, EventDraft, EventReadBounds,
+    Kind, SeqRange,
+};
 use pos_store::StoreConfig;
 use ulid::Ulid;
 
@@ -250,14 +253,40 @@ fn assert_identity(plan: &CounterfactualPlanV1, capability: &str) {
     assert_eq!(identities, vec![(PRINCIPAL_TEXT, capability)]);
 }
 
+/// Append an Event to the parent, so the cut lies below its head.
+fn advance_parent(host: &mut ErasureExecutionHostV1) -> Vec<Event> {
+    let draft = EventDraft::new(
+        EntityId::from_ulid(Ulid::from(0x0e_u128)),
+        Kind::new("world.observed"),
+        CanonicalBytes::from_vec(vec![2]),
+    );
+    let mut commands = must(host.command_sender());
+    must(commands.append(parent(), &[draft]));
+    let bounds = EventReadBounds::new(64, 64, 0, 8);
+    must(host.read_fenced(|reads| reads.read_bounded(parent(), SeqRange::all(), bounds)))
+}
+
+/// The chain over `events`, built by hand from 32 zero bytes.
+fn chain(events: &[Event]) -> [u8; 32] {
+    events.iter().fold([0; 32], |previous, event| {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&previous);
+        hasher.update(event.id.to_string().as_bytes());
+        hasher.update(event.payload.as_slice());
+        *hasher.finalize().as_bytes()
+    })
+}
+
 fn assert_fork_rebuild(config: StoreConfig) {
     let mut fixture = Fixture::over(config, fork_request(), ReplayClaimV1::StructuralOnly);
+    let events = advance_parent(&mut fixture.sources.host);
+    assert_eq!(events.len(), 3);
+    let cut_digest = chain(&events[..2]);
     let rebuilt = must(fixture.rebuild_changed(0, &[]));
     assert_eq!(fixture.stored_digests(), vec![rebuilt.plan.plan_digest]);
     assert_identity(&rebuilt.plan, "fork.create");
     // Ticks 5 to 14 follow the cut Tick 4 over the horizon of 10.
     assert_eq!(rebuilt.plan.horizon_tick, 14);
-    let cut_digest = fixture.sources.chain_hash(CUT);
     assert_eq!(rebuilt.plan.parent_cut_digest, cut_digest);
     assert_eq!(
         rebuilt.provenance,
@@ -298,6 +327,32 @@ fn each_ensemble_member_rebuilds_its_own_stored_plan() {
     assert_eq!(
         fixture.refused(2, &[]),
         PlanRebuildErrorV1::Answer(INTERNAL)
+    );
+}
+
+#[test]
+fn an_ensemble_without_an_adversarial_member_is_refused() {
+    let mut request = ensemble_request();
+    if let CommitRequestV1::Ensemble(ensemble) = &mut request {
+        for fork in &mut ensemble.forks {
+            fork.condition = ConditionV1::Ordinary;
+        }
+    }
+    let mut fixture = Fixture::over(StoreConfig::Memory, request, ReplayClaimV1::StructuralOnly);
+    assert_eq!(
+        fixture.refused(0, &[]),
+        PlanRebuildErrorV1::Answer(INTERNAL)
+    );
+    assert_eq!(
+        fixture.refused(0, &[|now| now.bindings.scheduler_digest = [0x55; 32]]),
+        PlanRebuildErrorV1::Answer(INTERNAL)
+    );
+    assert_eq!(
+        fixture.refused(
+            0,
+            &[|now| now.bindings.plugin_composition_digest = [0x55; 32]]
+        ),
+        PlanRebuildErrorV1::Answer(INCOMPATIBLE)
     );
 }
 
@@ -499,23 +554,23 @@ fn each_refusal_maps_to_the_pre_fork_step() {
     let cases = [
         (
             PlanRebuildErrorV1::Answer(INCOMPATIBLE),
-            Some(ForkRefusalV1::Check(INCOMPATIBLE)),
+            ForkRefusalV1::Check(INCOMPATIBLE),
         ),
         (
             PlanRebuildErrorV1::Host(adapter),
-            Some(ForkRefusalV1::Create(adapter)),
+            ForkRefusalV1::Create(adapter),
         ),
         (
             PlanRebuildErrorV1::Authority(ConsentAuthorityErrorV1::Busy),
-            Some(retry),
+            retry,
         ),
         (
             PlanRebuildErrorV1::Authority(ConsentAuthorityErrorV1::LeaseFenced),
-            None,
+            ForkRefusalV1::Held,
         ),
         (
             PlanRebuildErrorV1::Authority(ConsentAuthorityErrorV1::Quarantined),
-            None,
+            ForkRefusalV1::Held,
         ),
     ];
     for (error, expected) in cases {

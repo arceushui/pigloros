@@ -221,7 +221,7 @@ const fn requested_claim(claim: ReplayClaimV1) -> RequestedClaimV1 {
     }
 }
 
-/// The stored claim a requested claim stands for.
+/// The plan claim a stored requested claim stands for.
 #[must_use]
 pub(in crate::executor::counterfactual) const fn replay_claim_of(
     claim: RequestedClaimV1,

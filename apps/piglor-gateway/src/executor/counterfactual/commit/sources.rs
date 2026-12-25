@@ -3,10 +3,11 @@
 //! They are read from the room revision and the parent Timeline, so the
 //! commit and a later rebuild of the same claim can read the same values here.
 
-use pos_core::{ConsentAuthorityErrorV1, CoreError, EntityId, ErasureHostErrorV1, Seq, TimelineId};
+use pos_core::{ConsentAuthorityErrorV1, EntityId, ErasureHostErrorV1, Seq, TimelineId};
 use pos_runtime::{ConsentSnapshotReadErrorV1, ErasureExecutionHostV1};
 
 use crate::executor::{
+    consent_read::FencedReadErrorV1,
     counterfactual::records::{ParentCutV1, RoomRevisionRefV1},
     scenario_room::{bound_revision, RoomStoreErrorV1},
 };
@@ -57,14 +58,25 @@ pub enum CommitSourcesErrorV1 {
     Parent(ConsentSnapshotReadErrorV1<ErasureHostErrorV1>),
 }
 
-fn room_failure(error: &RoomStoreErrorV1) -> RoomSourcesErrorV1 {
-    match error {
-        RoomStoreErrorV1::NotFound => RoomSourcesErrorV1::NotFound,
-        RoomStoreErrorV1::Store(CoreError::ConsentAuthority(error)) => {
-            RoomSourcesErrorV1::Authority(*error)
+/// A failed room read keeps its cause.
+impl From<FencedReadErrorV1> for RoomSourcesErrorV1 {
+    fn from(error: FencedReadErrorV1) -> Self {
+        match error {
+            ConsentSnapshotReadErrorV1::Host(error) | ConsentSnapshotReadErrorV1::Read(error) => {
+                Self::Host(error)
+            }
+            ConsentSnapshotReadErrorV1::Authority(error) => Self::Authority(error),
         }
-        RoomStoreErrorV1::Store(error) => RoomSourcesErrorV1::Host(error.into()),
-        _ => RoomSourcesErrorV1::Unreadable,
+    }
+}
+
+/// A refusal of the revision itself, once it was read.
+impl From<RoomStoreErrorV1> for RoomSourcesErrorV1 {
+    fn from(error: RoomStoreErrorV1) -> Self {
+        match error {
+            RoomStoreErrorV1::NotFound => Self::NotFound,
+            _ => Self::Unreadable,
+        }
     }
 }
 
@@ -82,7 +94,6 @@ pub fn load_room_sources(
         room.revision,
         room.provenance_digest,
     )
-    .map_err(|error| room_failure(&error))
     .map(|descriptor| RoomSourcesV1 {
         descriptor_hash: *descriptor.descriptor_hash().as_bytes(),
         scheduler_seed: descriptor.input().scheduler_seed,

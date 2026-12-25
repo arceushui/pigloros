@@ -18,7 +18,7 @@ use super::{
         MemberPlanner, RoomSourcesErrorV1, StoredContentV1,
     },
     member_run::{ForkRefusalV1, GuardFailureV1},
-    records::{ForkProvenanceV1, InterventionRequestV1, RequestedClaimV1},
+    records::{ConditionV1, ForkProvenanceV1, InterventionRequestV1, RequestedClaimV1},
     run::{FailureAnswerV1, FailureCodeV1},
     worker::{pre_fork_check, stale_pin, PlanComparisonV1},
 };
@@ -45,19 +45,18 @@ pub enum PlanRebuildErrorV1 {
 }
 
 impl PlanRebuildErrorV1 {
-    /// How the pre-Fork step refuses, or `None` when nothing may be written
-    /// until an operator restarts the process.
+    /// How the pre-Fork step refuses.
     #[must_use]
-    pub const fn fork_refusal(self) -> Option<ForkRefusalV1> {
+    pub const fn fork_refusal(self) -> ForkRefusalV1 {
         match self {
-            Self::Answer(answer) => Some(ForkRefusalV1::Check(answer)),
-            Self::Host(error) => Some(ForkRefusalV1::Create(error)),
+            Self::Answer(answer) => ForkRefusalV1::Check(answer),
+            Self::Host(error) => ForkRefusalV1::Create(error),
             Self::Authority(ConsentAuthorityErrorV1::Busy) => {
-                Some(ForkRefusalV1::Guard(GuardFailureV1::Step(stale_pin())))
+                ForkRefusalV1::Guard(GuardFailureV1::Step(stale_pin()))
             }
             Self::Authority(
                 ConsentAuthorityErrorV1::LeaseFenced | ConsentAuthorityErrorV1::Quarantined,
-            ) => None,
+            ) => ForkRefusalV1::Held,
         }
     }
 }
@@ -105,6 +104,19 @@ fn stored_member(content: &StoredContentV1, member: u8) -> Option<StoredMemberV1
                 replay_claim: ensemble.replay_claim,
                 interventions: &fork.interventions,
             }),
+    }
+}
+
+/// Whether an ensemble declares the adversarial member it needs; a Fork needs
+/// none.
+fn declares_adversarial(content: &StoredContentV1) -> bool {
+    match content {
+        StoredContentV1::Fork(_) => true,
+        StoredContentV1::Ensemble(ensemble) => ensemble
+            .request
+            .forks
+            .iter()
+            .any(|fork| fork.condition == ConditionV1::Adversarial),
     }
 }
 
@@ -158,10 +170,12 @@ fn checked_member(
     let profile = bindings.plugin_composition_digest == sources.plugin_composition_hash
         && bindings.execution_profile.profile_digest == record.profile_digest
         && bindings.trust_policy.snapshot_digest == record.trust_policy_digest;
-    let rebuilt = stored_member(content, member).and_then(|stored| {
-        derived_plan(claim, member, stored, sources, installed)
-            .filter(|plan| plan.plan_digest == stored.plan_digest)
-    });
+    let rebuilt = stored_member(content, member)
+        .filter(|_| declares_adversarial(content))
+        .and_then(|stored| {
+            derived_plan(claim, member, stored, sources, installed)
+                .filter(|plan| plan.plan_digest == stored.plan_digest)
+        });
     pre_fork_check(PlanComparisonV1 {
         plan_digest: rebuilt.is_some(),
         profile,
@@ -212,14 +226,20 @@ const fn source_refusal(error: CommitSourcesErrorV1) -> PlanRebuildErrorV1 {
 /// Rebuild the plan of member `member` of the claim and check it before its
 /// Fork Timeline is created.
 ///
-/// `installed` holds what the host binds now. Its room digest, parent cut and
-/// requested claim are replaced by the ones the claim fixes.
+/// `installed` holds what the host binds now. Only its room digest, parent
+/// Timeline, cut sequence, cut digest and requested claim are replaced, and
+/// its `room` is not read. The caller must take `room_id`, `room_max_ticks`
+/// and `intervention_policy` from the claim's room revision, and
+/// `parent_cut_tick` from the claim's cut.
+///
+/// The structural `composition()` comparison is not made here: the caller must
+/// make it and answer `incompatible-profile`.
 ///
 /// # Errors
 /// The refusal of the content, room or parent read, then
 /// `incompatible-profile` when the composition, profile or trust policy
-/// changed, and `internal-safe-failure` when the plan otherwise differs from
-/// the stored one.
+/// changed, and `internal-safe-failure` when an ensemble declares no
+/// adversarial member or the plan otherwise differs from the stored one.
 pub fn rebuild_member_plan(
     host: &mut ErasureExecutionHostV1,
     claim: ClaimRefV1<'_>,
