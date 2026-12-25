@@ -291,6 +291,7 @@ fn owner_error_conversions_preserve_retryable_classes() {
         (Local::InvalidBatch, Admission::CorruptState),
         (Local::OwnerRejected, Admission::CorruptState),
         (Local::CorruptState, Admission::CorruptState),
+        (Local::UnsupportedProfile, Admission::CorruptState),
     ] {
         assert_eq!(Admission::from(local), admission);
     }
