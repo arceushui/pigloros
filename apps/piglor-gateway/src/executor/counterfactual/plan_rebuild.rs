@@ -155,7 +155,7 @@ fn derived_plan(
     planner.member_plan(member, stored.interventions).ok()
 }
 
-/// Whether the installed profile is the one the request was claimed under.
+/// Whether the composition, execution profile and trust policy all still match.
 fn profile_unchanged(
     record: &ClaimRecordV1,
     bindings: &PlanBindingsV1,

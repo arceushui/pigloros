@@ -499,6 +499,21 @@ fn a_changed_composition_profile_or_trust_policy_is_incompatible() {
 }
 
 #[test]
+fn a_changed_structural_composition_is_incompatible() {
+    let mut fixture = Fixture::fork();
+    let now = installed(&fixture.sources);
+    let claim = ClaimRefV1 {
+        claim_event_id: fixture.committed.claim_event_id,
+        entity: fixture.entity,
+        record: &fixture.committed.claim,
+    };
+    assert_eq!(
+        rebuild_member_plan(&mut fixture.sources.host, claim, 0, now, false).err(),
+        Some(PlanRebuildErrorV1::Answer(INCOMPATIBLE))
+    );
+}
+
+#[test]
 fn another_difference_in_the_plan_is_internal() {
     let mut fixture = Fixture::fork();
     let changes: [Change; 3] = [
