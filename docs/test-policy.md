@@ -40,8 +40,8 @@ same pinned nightly and libtest arguments as the shards. The workflow sets
 nightly-only harness arguments work.
 
 `mutation-plan` lists the diff's mutants without building, with the shards' own
-selection arguments, and splits each package's mutants into slices of ten or
-more, at most sixteen shards. It plans none only when cargo-mutants reports that
+selection arguments, and splits each package's mutants into slices of at most
+ten, larger only to stay within sixteen shards. It plans none only when cargo-mutants reports that
 the diff selects no mutant; any other unexpected output fails the job. Each
 shard lists the mutants again, and each of its packages alone, and rejects a
 plan it cannot reproduce. Every run mutates one package: its baseline shares the
