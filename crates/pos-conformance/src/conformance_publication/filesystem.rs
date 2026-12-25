@@ -699,7 +699,7 @@ mod tests {
         let held = store.lock_writer();
         // A process forked while the lock is held has such a copy until it execs.
         let copy = held.as_ref().ok().map(|lock| lock.marker.try_clone());
-        assert!(matches!(copy, Some(Ok(_))));
+        assert!(copy.as_ref().is_some_and(Result::is_ok));
         drop(held);
         assert!(store.lock_writer().is_ok());
         drop(copy);
