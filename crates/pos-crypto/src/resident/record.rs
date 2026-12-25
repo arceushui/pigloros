@@ -222,7 +222,7 @@ fn derive<const N: usize>(
         .map(|()| output)
 }
 
-type ContentKey = (Zeroizing<[u8; 32]>, [u8; 12]);
+pub(crate) type ContentKey = (Zeroizing<[u8; 32]>, [u8; 12]);
 
 pub(crate) fn content_key(
     keys: &[&ResidentKeyV1],
@@ -230,7 +230,16 @@ pub(crate) fn content_key(
     ids: &[[u8; 16]],
     salt: &[u8; 32],
 ) -> Result<ContentKey, ResidentErrorV1> {
-    derive::<44>(keys, salt, &info(RECORD_DOMAIN, role, ids)).map(|output| {
+    derived_content_key(keys, salt, &info(RECORD_DOMAIN, role, ids))
+}
+
+/// The AES-256-GCM key and nonce that the keys, salt and info give.
+pub(crate) fn derived_content_key(
+    keys: &[&ResidentKeyV1],
+    salt: &[u8; 32],
+    info: &[u8],
+) -> Result<ContentKey, ResidentErrorV1> {
+    derive::<44>(keys, salt, info).map(|output| {
         let mut key = Zeroizing::new([0; 32]);
         let mut nonce = [0; 12];
         key.copy_from_slice(&output[..32]);
