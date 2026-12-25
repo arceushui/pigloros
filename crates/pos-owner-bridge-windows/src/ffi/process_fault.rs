@@ -231,13 +231,25 @@ fn query_frame_hosts(
     result.take().ok_or(())?
 }
 
-/// Drop renderers that host no frame; they are never the fixture page's renderer.
+/// Whether the fixture page has loaded, so that its renderer hosts a frame and
+/// dispatching messages cannot move the lifecycle past the fault boundary.
+const fn page_loaded(lifecycle: crate::ProcessFaultLifecycle) -> bool {
+    !matches!(
+        lifecycle,
+        crate::ProcessFaultLifecycle::BeforeRecord
+            | crate::ProcessFaultLifecycle::Navigating
+            | crate::ProcessFaultLifecycle::AwaitingLoad
+    )
+}
+
+/// With known frame hosts, drop every other renderer.
 fn without_frameless_renderers(
     mut entries: Vec<(u32, COREWEBVIEW2_PROCESS_KIND)>,
-    hosts: &[u32],
+    hosts: Option<&[u32]>,
 ) -> Vec<(u32, COREWEBVIEW2_PROCESS_KIND)> {
-    entries
-        .retain(|(pid, kind)| *kind != COREWEBVIEW2_PROCESS_KIND_RENDERER || hosts.contains(pid));
+    entries.retain(|(pid, kind)| {
+        *kind != COREWEBVIEW2_PROCESS_KIND_RENDERER || hosts.is_none_or(|hosts| hosts.contains(pid))
+    });
     entries
 }
 
@@ -586,7 +598,7 @@ struct FaultSelection {
     browser: (ProcessIdentity, std::path::PathBuf),
     kind: COREWEBVIEW2_PROCESS_KIND,
     pid: u32,
-    hosts: Vec<u32>,
+    hosts: Option<Vec<u32>>,
 }
 
 fn select_fault_target(
@@ -594,13 +606,11 @@ fn select_fault_target(
     authority: &crate::FaultAuthority,
     token: &super::pump::StaToken,
 ) -> Result<FaultSelection, ()> {
-    let hosts = match authority.target() {
-        ProcessFaultTarget::Browser => Vec::new(),
-        ProcessFaultTarget::Renderer => {
-            query_frame_hosts(environment, token, &|| authority.valid())?
-        }
-    };
-    let first = without_frameless_renderers(candidates(environment)?, &hosts);
+    let hosts = (authority.target() == ProcessFaultTarget::Renderer
+        && page_loaded(authority.lifecycle()))
+    .then(|| query_frame_hosts(environment, token, &|| authority.valid()))
+    .transpose()?;
+    let first = without_frameless_renderers(candidates(environment)?, hosts.as_deref());
     let browser_pid = select(&first, COREWEBVIEW2_PROCESS_KIND_BROWSER)?;
     let expected = authority.browser();
     if browser_pid != expected.browser_pid {
@@ -653,7 +663,7 @@ fn fault_target_changed(
     handle: HANDLE,
     target: &(ProcessIdentity, std::path::PathBuf),
 ) -> Result<bool, ()> {
-    let second = without_frameless_renderers(candidates(environment)?, &selection.hosts);
+    let second = without_frameless_renderers(candidates(environment)?, selection.hosts.as_deref());
     Ok(
         select(&second, COREWEBVIEW2_PROCESS_KIND_BROWSER)? != selection.browser_pid
             || super::process::inspect(selection.browser_pid)?.ok_or(())? != selection.browser

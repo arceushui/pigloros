@@ -8,7 +8,7 @@ use pos_owner_bridge::ProcessIdentity;
 use pos_owner_bridge_codec::ImagePathSha256;
 
 use super::{
-    browser_candidate_from_observations, check_pre_close_identity,
+    browser_candidate_from_observations, check_pre_close_identity, page_loaded,
     renderer_presence_from_observations, verified_exit_observation, without_frameless_renderers,
     write_exit_query_failure, COREWEBVIEW2_PROCESS_KIND, COREWEBVIEW2_PROCESS_KIND_BROWSER,
     COREWEBVIEW2_PROCESS_KIND_RENDERER,
@@ -481,16 +481,34 @@ fn modeled_frameless_renderers_are_not_fault_targets() {
     let browser = (11, COREWEBVIEW2_PROCESS_KIND_BROWSER);
     let main = (12, COREWEBVIEW2_PROCESS_KIND_RENDERER);
     let spare = (13, COREWEBVIEW2_PROCESS_KIND_RENDERER);
+    let all = vec![browser, spare, main];
     assert_eq!(
-        without_frameless_renderers(vec![browser, spare, main], &[12]),
+        without_frameless_renderers(all.clone(), Some(&[12])),
         vec![browser, main]
     );
     assert_eq!(
-        without_frameless_renderers(vec![browser, spare], &[]),
+        without_frameless_renderers(all.clone(), Some(&[])),
         vec![browser]
     );
-    assert_eq!(
-        without_frameless_renderers(vec![main, spare], &[12, 13]),
-        vec![main, spare]
-    );
+    assert_eq!(without_frameless_renderers(all.clone(), None), all);
+}
+
+#[test]
+fn modeled_frame_hosts_are_read_only_once_the_page_loaded() {
+    use crate::ProcessFaultLifecycle as Lifecycle;
+    for lifecycle in [
+        Lifecycle::BeforeRecord,
+        Lifecycle::Navigating,
+        Lifecycle::AwaitingLoad,
+    ] {
+        assert!(!page_loaded(lifecycle));
+    }
+    for lifecycle in [
+        Lifecycle::PostedReceipt,
+        Lifecycle::PostedEmpty,
+        Lifecycle::ReleasingSuccess,
+        Lifecycle::Quarantined,
+    ] {
+        assert!(page_loaded(lifecycle));
+    }
 }

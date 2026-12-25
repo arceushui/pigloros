@@ -1196,7 +1196,7 @@ def _check_shim_macros(label: str, scanned: Scan, found: list[str]) -> None:
 def _reviewed_fault_code(code: str) -> bool:
     """Accept only the reviewed test-only fixed process-fault implementation."""
     normalized = re.sub(r"\s+", "", code).encode()
-    return hashlib.sha256(normalized).hexdigest() == "575c25ac90faa4294526ba7f9f4f25fb845adba86acb661f80ea80efc1fed9d6"
+    return hashlib.sha256(normalized).hexdigest() == "e4e9dee5956c410be2ec5e03ebc07665f98f8b1b191a15cae9779c870fd81207"
 
 
 def _check_shim_sources(shim: Path, scanned_dirs: tuple[Path, ...], found: list[str]) -> ShimScan:
@@ -1911,8 +1911,8 @@ EXTERNAL_FIXTURE_SOURCES = {
     'crates/pos-owner-bridge-windows/src/adapter/surface/tests.rs': 'bd6ce6cae654ee04b191e8486c0b173a6c7eb41b1e2dfc29d91f3e4f14d99cca',
     'crates/pos-owner-bridge-windows/src/adapter/surface/tests/fault_states.rs': '11d4d03049b7b8a9533eec881e19626939e9f11f034f8288cb50ba9ffc63bb48',
     'crates/pos-owner-bridge-windows/src/adapter/surface/controller_qualification.rs': 'fefd0b9c7ddb6f9eb0c8b67c74d4c4d8bf6090c7cb5c79484505e7af767806f8',
-    'crates/pos-owner-bridge-windows/src/ffi/process_fault.rs': '41e8380fe51b29ca678fb939913810d386a478dde50294cf09861f450320a637',
-    'crates/pos-owner-bridge-windows/src/ffi/process_fault/candidate_tests.rs': '5dcee6448d4fc96c14d7cb97773a2a9e43c9d8a19aadd15d6faf8ed643cd7a72',
+    'crates/pos-owner-bridge-windows/src/ffi/process_fault.rs': 'ff8c16df8414b9d1b61a357a57295d3be1448dc968f5879becfa03866a3a94dc',
+    'crates/pos-owner-bridge-windows/src/ffi/process_fault/candidate_tests.rs': '4b8c1ddc1ed82a09c672109bd17b4a791961f849faf24c572a13d4d0aab3eee6',
     'crates/pos-owner-bridge-windows/src/adapter/surface/mod.rs': 'e67443515d2c15e86aeaf7708d020264a0a23b3cc125fe2501575bcd7d529176',
     'crates/pos-owner-bridge-windows/src/ffi/events/controls.rs': '8c53ef70d3d845bebd2a1d84976765e4a37beafb44ba3a0eb5359b2725c91d29',
     'crates/pos-owner-bridge-windows/src/ffi/events/mod.rs': 'cf9f1cb7a28dea1bce36c1c939bd0f901177e3f84dc0b020d450c43d2b4359e7',
