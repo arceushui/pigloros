@@ -33,13 +33,10 @@ use pos_store::plugin_trust_registry::{
     PluginTrustPolicyRegistryErrorV1 as Reg, PluginTrustPolicyRegistryV1, TrustedUtcSecondV1,
 };
 
-#[path = "common/host_errors.rs"]
-pub mod host_errors;
-#[path = "common/scripted_registry.rs"]
-pub mod scripted_registry;
-
-use host_errors::{Error, ARTIFACT, EXPIRED, KEY, MISMATCH, NOT_ACTIVE, OPERATOR, TSU, UNTRUSTED};
-use scripted_registry::Scripted;
+use crate::host_errors::{
+    Error, ARTIFACT, EXPIRED, KEY, MISMATCH, NOT_ACTIVE, OPERATOR, TSU, UNTRUSTED,
+};
+use crate::scripted_registry::Scripted;
 
 type Gate = Result<(GatedCommunityReleaseV1, CommunityPassAuthorizationV1), Error>;
 type TestResult = BoxResult<()>;

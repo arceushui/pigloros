@@ -1,5 +1,3 @@
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
-
 //! Parity guard between the conformance `RCF1`/`SIV1` codecs and the
 //! `pos-core` counterfactual storage port, which carries both records as
 //! verified canonical bytes without a CBOR decoder.

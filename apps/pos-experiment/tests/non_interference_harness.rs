@@ -1,4 +1,3 @@
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 // The Local runner tests spawn `/bin/sh` and the probe binary as POSIX processes.
 #![cfg(unix)]
 

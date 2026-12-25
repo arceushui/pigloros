@@ -87,9 +87,6 @@ use pos_time::counterfactual::frontier_source::RecordedFrontierSourceV1;
 use pos_time::counterfactual::prefix_seeded_source::PrefixSeededFrontierSourceV1;
 use ulid::Ulid;
 
-#[path = "../../../crates/pos-store/tests/support/classified_fork_fixture.rs"]
-pub mod classified;
-
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 type Declaration = (Vec<DependencyNodeRecordV1>, Vec<DependencyEdgeRecordV1>);
 /// Per owner: the earliest Tick, scheduler position, output ordinal, and the
@@ -699,7 +696,7 @@ trait Backend:
     + ClassifiedCounterfactualStorePortV1
     + CounterfactualDependencyReadPortV1
     + FactualPrefixReadPortV1
-    + classified::Host
+    + crate::classified::Host
     + Sized
 {
     fn open(gate: &Arc<ErasureContainmentGateV1>) -> TestResult<Self>;
@@ -1416,7 +1413,7 @@ struct Prepared<B> {
     cut: FactualHeadV1,
     registry: PluginRegistry,
     setup: Setup,
-    authority: Option<Arc<classified::Authority>>,
+    authority: Option<Arc<crate::classified::Authority>>,
 }
 
 /// Run the factual history, cut it, restore the Fork runtime, and build the
@@ -1437,7 +1434,7 @@ fn prepare_classified<B: Backend>() -> TestResult<Prepared<B>> {
     let mut store = B::open(&setup.gate)?;
     let history = factual_history(&mut store, &setup)?;
     let cut = history.cut(CutChoice::Head);
-    let authority = Arc::new(classified::Authority::open(&mut store)?);
+    let authority = Arc::new(crate::classified::Authority::open(&mut store)?);
     let hook: ForkHook<B> = {
         let authority = Arc::clone(&authority);
         Arc::new(move |store, parent, at| classified_fork(&authority, store, parent, at))
@@ -1449,7 +1446,7 @@ fn prepare_classified<B: Backend>() -> TestResult<Prepared<B>> {
 
 /// Admit the Fork of `parent` at `at` through the Fork admission authority.
 fn classified_fork<B: Backend>(
-    authority: &classified::Authority,
+    authority: &crate::classified::Authority,
     store: &mut B,
     parent: TimelineId,
     at: Seq,
@@ -1472,7 +1469,7 @@ fn assemble<B: Backend>(
     store: Shared<B>,
     (setup, history, cut): (Setup, History, FactualHeadV1),
     runtime: ForkRuntime,
-    authority: Option<Arc<classified::Authority>>,
+    authority: Option<Arc<crate::classified::Authority>>,
 ) -> TestResult<Prepared<B>> {
     let prefix = resolve_prefix(&store, &runtime, cut)?;
     let host = plan_for_cut(history.root, cut)?;
@@ -1951,7 +1948,7 @@ fn record_declared<B: Backend>(
 
 /// Lends the live Fork admission session and one append permit.
 struct Lender<'a> {
-    authority: &'a classified::Authority,
+    authority: &'a crate::classified::Authority,
     permit: &'a ForkAppendSourcePermitV1,
 }
 

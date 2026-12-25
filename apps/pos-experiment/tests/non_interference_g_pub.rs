@@ -1,4 +1,3 @@
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 // The Local runner spawns the G-PUB subject binary as a POSIX process.
 #![cfg(unix)]
 

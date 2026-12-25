@@ -13,10 +13,9 @@
 //! the evidence of the step revokes: the authorization must refuse it as `PublisherKeyRevoked`.
 #![cfg(target_os = "linux")]
 
-pub mod support;
-
 use std::path::PathBuf;
 
+use crate::support::plugin_composite::{pieces_of, Pieces};
 use ciborium::value::Value;
 use pos_conformance::{
     authenticate_plugin_tps1_v1, verify_plugin_tps1_policy_v1, PluginTrustPolicyAnchorV1,
@@ -31,7 +30,6 @@ use pos_plugin_release::{
     InMemoryReleaseEntryV1, InMemoryReleaseSourceV1, ReleaseSourceV1, VerifiedReleaseBundleV1,
 };
 use serde_json::Value as Json;
-use support::plugin_composite::{pieces_of, Pieces};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 

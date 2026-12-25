@@ -1,8 +1,12 @@
 #![cfg(target_os = "linux")]
 //! The checked-in test-only trust fixtures: keys, CTP1 policy and TPS1 snapshot.
 
-pub mod support;
-
+use crate::support::publication_fixture::{
+    build_provenance, fixture, registered, release_envelope, report_with, standard_release,
+    with_signer, Sandbox, EVALUATOR_BINARY, STORE_ID, STORE_NONCE, SUBJECT_ARTIFACT,
+    TRUSTED_UTC_SECOND, VALID_THROUGH,
+};
+use crate::support::TestResult;
 use ed25519_dalek::SigningKey;
 use pos_conformance::conformance_publication::{
     ConformancePublisherV1, ConformanceStoreInitV1, ConformanceStoreInstanceV1,
@@ -19,12 +23,6 @@ use pos_core::KeyRoleV1;
 use pos_crypto::dsse::key_id_v1;
 use std::fs;
 use std::process::Command;
-use support::publication_fixture::{
-    build_provenance, fixture, registered, release_envelope, report_with, standard_release,
-    with_signer, Sandbox, EVALUATOR_BINARY, STORE_ID, STORE_NONCE, SUBJECT_ARTIFACT,
-    TRUSTED_UTC_SECOND, VALID_THROUGH,
-};
-use support::TestResult;
 
 const SHIPPED_LIMITATIONS: &[u8] =
     include_bytes!("../../../fixtures/conformance/support/limitations.md");
