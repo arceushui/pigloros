@@ -1188,3 +1188,41 @@ fn c13_plain_methods_keep_working_and_record_nothing() {
     // The plain Tick did not move the persisted record Tick.
     assert!(append(store, fork, &tick_18()).is_ok());
 }
+
+#[test]
+fn the_last_committed_tick_follows_the_generation_records() {
+    let mut fixture = published();
+    let fork = fixture.fork;
+    let store = &mut fixture.store;
+    assert_eq!(store.last_committed_tick(at(fork, 0)), Ok(None));
+    committed(store, &command(fork, 1, 0), &tick_17());
+    assert_eq!(store.last_committed_tick(at(fork, 1)), Ok(Some(17)));
+    assert!(append(store, fork, &tick_18()).is_ok());
+    assert!(append(store, fork, &empty_at(25)).is_ok());
+    assert_eq!(store.last_committed_tick(at(fork, 1)), Ok(Some(25)));
+
+    // A new generation without a record answers its first Tick.
+    invalidate(store, fork, 5, 1);
+    assert_eq!(store.last_committed_tick(at(fork, 2)), Ok(Some(FIRST_TICK)));
+    for other in [0, 1, 3] {
+        assert_eq!(
+            store.last_committed_tick(at(fork, other)),
+            Err(StoreError::MixedForkGeneration)
+        );
+    }
+}
+
+#[test]
+fn the_last_committed_tick_of_a_missing_or_contained_fork_fails_closed() {
+    let fixture = recorded();
+    let (fork, root) = (fixture.fork, fixture.root);
+    assert_eq!(
+        fixture.store.last_committed_tick(at(root, 1)),
+        Err(StoreError::ForkNotFound)
+    );
+    fixture.gate.block_timeline(fork);
+    assert_eq!(
+        fixture.store.last_committed_tick(at(fork, 1)),
+        Err(StoreError::StorageFailure)
+    );
+}

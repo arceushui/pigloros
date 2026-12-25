@@ -156,6 +156,11 @@ printf 'CI SDK headroom after (inodes)\\n'
 df -i -- / "${GITHUB_WORKSPACE}" "${RUNNER_TEMP}"
 """,
 }
+EXPECTED_DISK_REPORT_STEP = {
+    "name": "Report free disk space",
+    "if": "${{ always() && runner.os == 'Linux' }}",
+    "run": 'df -B1 -- / "${GITHUB_WORKSPACE}" "${RUNNER_TEMP}"',
+}
 EXPECTED_BUILD_JOB = {
     "name": "asan build (nextest archive)",
     # Starts once the complete core set passes (the core-gate pass rule).
@@ -220,6 +225,7 @@ RUSTFLAGS="-Z sanitizer=address" \\
                 "compression-level": 0,
             },
         },
+        EXPECTED_DISK_REPORT_STEP,
     ],
 }
 EXPECTED_WORKFLOW_ENV = {
@@ -467,7 +473,7 @@ def check_workflow(
     steps = job.get("steps")
     require(isinstance(steps, list), "ASan job steps must be a list")
     require(
-        len(steps) == SETUP_STEP_COUNT + 2,
+        len(steps) == SETUP_STEP_COUNT + 3,
         "ASan job must contain the exact trusted step sequence",
     )
     require(
@@ -485,7 +491,11 @@ def check_workflow(
     ]
     require(len(test_steps) == 1, "ASan job must contain exactly one named test step")
     step = test_steps[0]
-    require(step is steps[-1], "ASan test must be the final trusted step")
+    require(step is steps[-2], "ASan test must be the last step before the disk report")
+    require(
+        steps[-1] == EXPECTED_DISK_REPORT_STEP,
+        "ASan job must end with the exact free disk report",
+    )
     require(
         set(step) == {"name", "env", "run"},
         "ASan test step must contain exactly name, env, and run",
