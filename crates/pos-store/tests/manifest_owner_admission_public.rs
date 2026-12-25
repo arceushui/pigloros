@@ -1418,12 +1418,7 @@ fn a_changed_execution_profile_is_refused_against_the_recorded_closure_hash() ->
     let members = native_members(plugin(2), 2)?;
     let mut changed = members.clone();
     changed.profile = b"EPF1-changed".to_vec();
-    let input = policy_input(plugin(2), &members)?;
-    let (policy, closure) = assemble(input.clone(), &members)?;
-    let (changed_policy, changed_closure) = assemble(input, &changed)?;
-    // The EOP1 and its EBP1 do not see EPF1; the closure hash does.
-    assert_eq!(changed_policy.digest(), policy.digest());
-    assert_ne!(opc1_digest(&changed_closure), opc1_digest(&closure));
+    let changed_source = assemble(policy_input(plugin(2), &members)?, &changed)?;
 
     let owner_id = [41; 32];
     let operation_id = hash(141);
@@ -1433,7 +1428,7 @@ fn a_changed_execution_profile_is_refused_against_the_recorded_closure_hash() ->
     prepare_manifest_owner_admission_v1(candidate.clone(), &control, None).map(drop)?;
     // The catalog keeps the closure hash recorded for the original EPF1.
     let mut changed_sources = sources()?;
-    changed_sources[1] = (changed_policy, changed_closure);
+    changed_sources[1] = changed_source;
     candidate.timelines[0] = timeline_request(
         owner_id,
         &default_lease(timeline(41))?,

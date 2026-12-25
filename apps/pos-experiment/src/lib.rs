@@ -6598,22 +6598,29 @@ pub mod tests {
     /// Register `world` in `registry` with `EPF1` bytes from the host lookup.
     #[cfg(target_os = "linux")]
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn register_world_under(
-        registry: &mut PluginRegistry,
+    fn world_binding_under(
         world: &pos_plugin_world::WorldPlugin,
         profile_bytes: Vec<u8>,
-    ) {
+    ) -> pos_runtime::OutputPolicyBindingV1 {
         pos_runtime::install_test_host_execution_profile_v1(
             "deterministic-local-v1",
             profile_bytes,
         );
-        let binding = pos_runtime::OutputPolicyBindingV1::from_source(
+        pos_runtime::OutputPolicyBindingV1::from_source(
             world,
             pos_runtime::OutputPolicySourceV1::World,
             b"fork-profile",
             "deterministic-local-v1",
         )
-        .test_ok();
+        .test_ok()
+    }
+
+    fn register_world_under(
+        registry: &mut PluginRegistry,
+        world: &pos_plugin_world::WorldPlugin,
+        profile_bytes: Vec<u8>,
+    ) {
+        let binding = world_binding_under(world, profile_bytes);
         let driver = pos_plugin_world::WorldDriver::new_live(
             Vec::new(),
             pos_runtime::HostWorldProfileV1::moat_proof(),
@@ -6654,6 +6661,17 @@ pub mod tests {
             register_world_under(&mut experiment.registry, &world, parent_profile);
             experiment.start().test_ok()
         };
+
+        // EOP1 and EBP1 are the same under either profile; the closure hash is not.
+        let local_binding = world_binding_under(&world, profile("deterministic-local-v1"));
+        let air_gapped_binding =
+            world_binding_under(&world, profile("deterministic-air-gapped-v1"));
+        assert_eq!(local_binding.policy(), air_gapped_binding.policy());
+        assert_eq!(local_binding.budget(), air_gapped_binding.budget());
+        assert_ne!(
+            local_binding.manifest_closure_hash().test_ok(),
+            air_gapped_binding.manifest_closure_hash().test_ok()
+        );
 
         // Only the profile bytes tell the two apart: the pins are the same.
         let registry_under = |child_profile: Vec<u8>| {
