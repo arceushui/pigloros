@@ -287,6 +287,27 @@ class DecideTest(unittest.TestCase):
         ]
         self.assertEqual(vouched, ["c3", "c2"])
 
+    def vouched(self, main: list, base: str, tree: str) -> list:
+        """The commits a run of `tree`, queued on a branch grown from `base`, covers."""
+        older = main[[entry["sha"] for entry in main].index(base):]
+        head = f"queue-{tree}"
+        queue = [commit(head, base, tree), *older]
+        api = self.api([queue_run(tree)], [main], {head: queue})
+        return [
+            entry["sha"] for entry in main
+            if scope.landed_by(api, REPOSITORY, main, entry["sha"], queue_run(tree))
+        ]
+
+    def test_a_change_queued_with_its_revert_is_not_vouched_for(self) -> None:
+        tested = commit("x", "c0", "t")
+        bad = commit("c1", "x", "bad")
+        main = [commit("y", "c1", "t"), bad, tested, self.base]
+        self.assertEqual(self.vouched(main, "x", "t"), ["y", "x"])
+
+    def test_every_commit_with_the_tested_tree_is_covered(self) -> None:
+        main = [commit("empty", "x", "t"), commit("x", "c0", "t"), self.base]
+        self.assertEqual(self.vouched(main, "x", "t"), ["empty", "x"])
+
     def test_a_revert_to_the_tested_tree_does_not_vouch_for_what_it_reverted(self) -> None:
         # c0, x (tree t, tested), c1, then a revert of c1 that restores t.
         tested = commit("x", "c0", "t")

@@ -176,8 +176,9 @@ merge-queue test run that the Trunk app started in this repository, that had
 completed with success by the time of the decision, and that either has the git
 tree of the pushed commit or has the tree of a later first-parent `main` commit
 whose queue branch grew from a `main` commit older than the pushed one. Only the
-first commit after that base to reach the tested tree counts, so a later revert
-back to it does not. Such an earlier commit is covered by the tested tree, not
+first commit after that base to reach the tested tree counts, and none when the
+base already has it, so a revert back to the tree vouches for nothing before
+it. Such an earlier commit is covered by the tested tree, not
 by a test of its own tree. The decision runs right after the push and waits at
 most a minute for a young commit, so a queue run still running then does not
 count.

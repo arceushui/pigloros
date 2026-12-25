@@ -4110,6 +4110,53 @@ def run_job_names(job_id: str, job: dict) -> list[str]:
     return names
 
 
+EVENT_OR_REF = re.compile(
+    r"github\.(event|ref|head_ref|base_ref)|GITHUB_(REF|EVENT|HEAD_REF|BASE_REF)")
+# Reviewed: each of these gives a queue run and a main push the same value, the
+# whole workspace with the conformance shards.
+HARMLESS_ENV = frozenset(
+    (name, "${{ github.event_name == 'pull_request' && needs.ci_change_scope.outputs."
+     + output + " || " + fallback + " }}")
+    for name, output, fallback in (
+        ("CARGO_PACKAGES", "rust_packages", "'--workspace'"),
+        ("CARGO_DOC_PACKAGES", "rust_doc_packages", "'--workspace'"),
+        ("ASAN_CONFORMANCE", "conformance", "'true'"),
+    )
+)
+
+
+def left_out_jobs(jobs: dict, prefix: str = ""):
+    """Each left-out job, and every caller and called job on the way to it."""
+    left_out = {*main_run_scope.LEFT_OUT_JOBS, main_run_scope.SOAK_JOB}
+    for job_id, job in jobs.items():
+        if not left_out & {prefix + name for name in run_job_names(job_id, job)}:
+            continue
+        yield job_id, job
+        if "uses" in job:
+            callee = load_workflow(ROOT / job["uses"].removeprefix("./"))
+            yield from left_out_jobs(callee["jobs"], f"{prefix}{job.get('name', job_id)} / ")
+
+
+def event_dependencies(job: dict) -> list[str]:
+    """Where a job's steps could tell a main push from a queue run.
+
+    A cache-write input may differ, so other inputs are only checked for the
+    index syntax and, on a called workflow, for what they pass in.
+    """
+    found = [] if "github[" not in json.dumps(job) else ["index syntax"]
+    if "uses" in job and EVENT_OR_REF.search(json.dumps(job.get("with", {}))):
+        found.append("called workflow input")
+    for place in (job, *job.get("steps", [])):
+        for name, value in place.get("env", {}).items():
+            if EVENT_OR_REF.search(str(value)) and (name, value) not in HARMLESS_ENV:
+                found.append(f"env {name}")
+    for step in job.get("steps", []):
+        found.extend(
+            f"{key} of {step.get('name')}" for key in ("if", "run")
+            if EVENT_OR_REF.search(str(step.get(key, ""))))
+    return found
+
+
 class TestedPushTests(unittest.TestCase):
     """A push whose tree the queue tested runs the publishers and nothing else."""
 
@@ -4180,22 +4227,37 @@ class TestedPushTests(unittest.TestCase):
         self.assertIn(main_run_scope.SOAK_JOB, native)
         self.assertEqual(main_run_scope.SOAK_JOB.split(" / ")[1], "readiness-soak")
 
-    def test_no_left_out_job_has_a_step_that_only_main_runs(self) -> None:
-        native = load_workflow(ROOT / ".github/workflows/owner-bridge-windows.yml")["jobs"]
-        notices = load_workflow(ROOT / ".github/workflows/third-party-notices.yml")["jobs"]
-        jobs = {**self.jobs, **notices, "readiness-soak": native["readiness-soak"]}
-        checked = set()
-        for job_id, job in jobs.items():
-            names = {name.split(" / ")[-1] for name in main_run_scope.LEFT_OUT_JOBS}
-            names.add("readiness-soak")
-            if "uses" in job or not names & set(run_job_names(job_id, job)):
-                continue
-            checked.add(job_id)
-            for step in job["steps"]:
-                with self.subTest(job=job_id, step=step.get("name")):
-                    self.assertNotRegex(
-                        str(step.get("if", "")), r"github\.(event|ref|head_ref|base_ref)")
-        self.assertLessEqual({"fmt", "test-shard", "asan", "notices", "readiness-soak"}, checked)
+    def test_no_left_out_job_depends_on_the_event_or_ref(self) -> None:
+        checked = []
+        for job_id, job in left_out_jobs(self.jobs):
+            checked.append(job_id)
+            with self.subTest(job=job_id):
+                self.assertEqual(event_dependencies(job), [])
+        self.assertLessEqual(
+            {"fmt", "test-shard", "asan", "third-party-notices", "notices",
+             "owner-bridge-windows", "readiness-soak"}, set(checked))
+
+    def test_every_way_of_reading_the_event_or_ref_is_rejected(self) -> None:
+        main_only = "${{ github.event_name == 'push' }}"
+        for label, mutate in (
+            ("step condition", lambda job, step: step.update({"if": main_only})),
+            ("index syntax", lambda job, step: step.update(
+                {"if": "${{ github['event_name'] == 'push' }}"})),
+            ("index in an input", lambda job, step: step.update(
+                {"with": {"x": "${{ github['ref'] }}"}})),
+            ("step env", lambda job, step: step.update(env={"EVENT": main_only})),
+            ("job env", lambda job, step: job.update(env={"REF": "${{ github.ref }}"})),
+            ("script variable", lambda job, step: step.update(run='test "$GITHUB_REF" = x')),
+            ("script event", lambda job, step: step.update(run="echo $GITHUB_EVENT_NAME")),
+            ("script expression", lambda job, step: step.update(
+                run="echo ${{ github.event_name }}")),
+            ("changed allowlisted value", lambda job, step: step.update(
+                env={"CARGO_PACKAGES": main_only})),
+        ):
+            job = copy.deepcopy(self.jobs["fmt"])
+            mutate(job, job["steps"][-1])
+            with self.subTest(label):
+                self.assertNotEqual(event_dependencies(job), [])
 
     def test_the_daily_run_does_not_share_a_manual_runs_group(self) -> None:
         codeql = load_workflow(ROOT / ".github/workflows/codeql.yml")

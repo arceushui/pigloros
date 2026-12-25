@@ -3,9 +3,10 @@
 
 A push may leave a job out only if that job concluded `success` in a queue test
 the Trunk app started for the same git tree, or for the tree of a later `main`
-commit whose queue branch grew from a `main` commit older than the pushed one. `tested=true` in GITHUB_OUTPUT means every job in
-`LEFT_OUT_JOBS` did so; `soak_proven=true` means the Windows readiness soak did
-too. Every doubt, failure or unknown state writes `false`, which runs the jobs.
+commit whose queue branch grew from a `main` commit older than the pushed one.
+`tested=true` in GITHUB_OUTPUT means every job in `LEFT_OUT_JOBS` did so;
+`soak_proven=true` means the Windows readiness soak did too. Every doubt,
+failure or unknown state writes `false`, which runs the jobs.
 
 The queue run tests the merge of its branch head into its base. Trunk builds
 the head on that base, so the tested tree is the head's tree; a commit pushed
@@ -130,8 +131,9 @@ def landed_by(fetch: Fetch, repository: str, main: list, sha: str, run: dict) ->
 
     It does for a commit with that tree. It also does for an earlier commit if
     the queue branch grew from a `main` commit older than it, up to the first
-    commit after that one to reach the tested tree. A later return to the same
-    tree, such as a revert, was not part of the run.
+    commit after that one to reach the tested tree, and to none if that one
+    already has it. A later return to the same tree, such as a revert, proves
+    nothing about the commits it reverted.
     """
     tree = run["head_commit"]["tree_id"]
     order = [commit["sha"] for commit in main]
@@ -153,7 +155,7 @@ def landed_by(fetch: Fetch, repository: str, main: list, sha: str, run: dict) ->
     if base is None:
         return False
     end = order.index(base)
-    tip = max((index for index in matches if index < end), default=None)
+    tip = max((index for index in matches if index <= end), default=None)
     return tip is not None and tip <= own < end
 
 
