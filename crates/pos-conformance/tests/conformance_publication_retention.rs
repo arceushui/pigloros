@@ -2,8 +2,11 @@
 //! Public-interface tests for retention-checked removal: nothing is deleted before both CRT1
 //! bounds are met, and a removed artifact can never be published again.
 
-pub mod support;
-
+use crate::support::publication_fixture::{
+    chs1, forge_checkpoint, hex, manifest_key, manifest_value, newest_anchor, sweep, tree_snapshot,
+    with_signer, Inputs, Sandbox, HISTORY_SEED, LIMITATIONS,
+};
+use crate::support::TestResult;
 use ciborium::value::Value;
 use pos_conformance::conformance_publication::{
     ConformancePublicationErrorV1 as Error, ConformancePublicationIndexV1,
@@ -19,11 +22,6 @@ use pos_conformance::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
-use support::publication_fixture::{
-    chs1, forge_checkpoint, hex, manifest_key, manifest_value, newest_anchor, sweep, tree_snapshot,
-    with_signer, Inputs, Sandbox, HISTORY_SEED, LIMITATIONS,
-};
-use support::TestResult;
 
 type Publisher = ConformancePublisherV1<FilesystemPublicationStoreV1>;
 

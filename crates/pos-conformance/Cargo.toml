@@ -5,6 +5,7 @@ version.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+autotests = false
 
 [dependencies]
 base64 = { workspace = true, features = ["alloc"] }
@@ -52,6 +53,27 @@ rustix = { version = "1.1.4", default-features = false, features = [
   "std",
   "fs",
 ] }
+
+# `cargo test` runs the programs in name order, and the diff-mutation job stops at the first
+# failure, so this name sorts the suite before the slow `bundle_contract_*` programs.
+[[test]]
+name = "all_suite"
+path = "tests/suite.rs"
+
+[[test]]
+name = "bundle_contract_coverage_public"
+
+[[test]]
+name = "bundle_contract_public"
+
+[[test]]
+name = "moat_proof_public"
+
+[[test]]
+name = "profile_contract_public"
+
+[[test]]
+name = "sandbox_provider_contract_public"
 
 [lints]
 workspace = true

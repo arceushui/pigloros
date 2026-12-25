@@ -1,8 +1,13 @@
 #![cfg(target_os = "linux")]
 //! Process tests of the `publish-conformance-report` command line over a real store.
 
-pub mod support;
-
+use crate::support::publication_fixture::{
+    build_provenance, chs1, copy_tree, hex, newest_anchor, operator, policy_bytes,
+    release_envelope, signer_key_id, standard_release, Inputs, Sandbox, HISTORY_SEED, STORE_ID,
+    VALID_THROUGH,
+};
+use crate::support::revocations::{recorded_nodes, revoke};
+use crate::support::TestResult;
 use pos_conformance::conformance_publication::{
     ConformancePublicationErrorV1, ConformancePublicationStorePortV1, EvaluatorReleaseErrorV1,
     FilesystemPublicationStoreV1, MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
@@ -21,13 +26,6 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::Command;
-use support::publication_fixture::{
-    build_provenance, chs1, copy_tree, hex, newest_anchor, operator, policy_bytes,
-    release_envelope, signer_key_id, standard_release, Inputs, Sandbox, HISTORY_SEED, STORE_ID,
-    VALID_THROUGH,
-};
-use support::revocations::{recorded_nodes, revoke};
-use support::TestResult;
 
 struct Run {
     code: Option<i32>,

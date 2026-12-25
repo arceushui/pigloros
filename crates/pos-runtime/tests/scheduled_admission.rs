@@ -1,5 +1,4 @@
 //! ADR-021 scheduled AI Driver passes through atomic host admission (#318).
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
