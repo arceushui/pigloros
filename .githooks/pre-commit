@@ -34,25 +34,27 @@ if [ -n "$changed_cargo_manifests" ]; then
     trap 'rm -rf "$staged_tree"' EXIT
     git checkout-index --prefix="$staged_tree/" -a
 
+    # Cargo resolves from the staged lock, as a --locked build does, and writes
+    # the lock only if it would change it, so locked versions are kept. Comparing
+    # the file is stricter than --locked, which tolerates a leftover path entry.
+    # Running inside the staged tree applies its .cargo config and toolchain file.
     check_staged_lockfile() {
-        local manifest=$1
-        local lockfile=$2
-        echo "pre-commit: verify staged $lockfile from $manifest"
-        cargo generate-lockfile --manifest-path "$staged_tree/$manifest"
+        local directory=$1
+        local lockfile=${directory}Cargo.lock
+        echo "pre-commit: verify staged $lockfile from ${directory}Cargo.toml"
+        (cd "$staged_tree/$directory" && cargo update --workspace)
         if ! cmp -s <(git show ":$lockfile") "$staged_tree/$lockfile"; then
-            echo "pre-commit: $lockfile is stale for the staged manifests; generate and stage it before committing" >&2
+            echo "pre-commit: $lockfile is stale for the staged manifests; Cargo would change it. Update and stage it before committing" >&2
             exit 1
         fi
     }
 
     workspace_manifest_changed=false
-    fuzz_manifest_changed=false
     while IFS= read -r manifest; do
         [ -n "$manifest" ] || continue
         if [ "$manifest" = "fuzz/Cargo.toml" ]; then
-            if git cat-file -e ":$manifest" 2>/dev/null; then
-                fuzz_manifest_changed=true
-            elif git cat-file -e :fuzz/Cargo.lock 2>/dev/null; then
+            if ! git cat-file -e ":$manifest" 2>/dev/null &&
+                git cat-file -e :fuzz/Cargo.lock 2>/dev/null; then
                 echo "pre-commit: deleting fuzz/Cargo.toml requires deleting fuzz/Cargo.lock" >&2
                 exit 1
             fi
@@ -64,10 +66,12 @@ if [ -n "$changed_cargo_manifests" ]; then
         fi
     done <<< "$changed_cargo_manifests"
     if [ "$workspace_manifest_changed" = true ]; then
-        check_staged_lockfile "Cargo.toml" "Cargo.lock"
+        check_staged_lockfile ""
     fi
-    if [ "$fuzz_manifest_changed" = true ]; then
-        check_staged_lockfile "fuzz/Cargo.toml" "fuzz/Cargo.lock"
+    # The fuzz workspace depends on workspace crates by path, so any manifest
+    # change can make its lock stale.
+    if git cat-file -e :fuzz/Cargo.toml 2>/dev/null; then
+        check_staged_lockfile "fuzz/"
     fi
 fi
 
