@@ -3093,8 +3093,14 @@ mod erasure_gate_coverage_tests {
             .await
             .map_err(|error| error.to_string())
         });
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         let statuses = tokio::task::spawn_blocking(move || {
+            // Wait for the listener to be bound, however long startup takes.
+            for _ in 0..3_000 {
+                if std::net::TcpStream::connect(addr).is_ok() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             ["town.lan:9000", "[fd00::1]", "localhost", "other.lan"]
                 .into_iter()
                 .map(|host| ledger_status(addr, host))
