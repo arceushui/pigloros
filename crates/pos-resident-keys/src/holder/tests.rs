@@ -11,7 +11,10 @@ use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt as _;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 
-use pos_core::{EntityId, EventId, Hash, ResidentEndCauseV1, ResidentErasureClassV1, TimelineId};
+use pos_core::{
+    EntityId, EventId, Hash, ResidentEndCauseV1, ResidentErasureClassV1, ResidentGrantRefV1,
+    TimelineId,
+};
 use pos_crypto::resident::keys::ResidentRecoveryKeyV1;
 use tempfile::TempDir;
 use ulid::Ulid;

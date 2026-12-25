@@ -46,7 +46,7 @@ pub(super) fn look(holder: &mut ResidentKeyHolder, time: WallTime) -> Result<Res
 pub(super) fn copy(
     holder: &mut ResidentKeyHolder,
     time: WallTime,
-) -> Result<Option<ResidentStoreNoteV1>> {
+) -> Result<Option<ResidentFileNoteV1>> {
     let looked = look(holder, time)?;
     let job = holder.prepare_copy(&looked, time)?;
     job.map(|job| holder.confirm(&job.run(), time)).transpose()
@@ -112,7 +112,7 @@ fn a_copy_is_written_confirmed_and_makes_keys_ready() -> TestResult {
     assert!(!unfinished_path(&place).exists());
     let note = holder.confirm(&written, now())?;
     let status = holder.status();
-    assert_eq!(note.number, NonZeroU64::new(status.file_number));
+    assert_eq!(note.file.number, NonZeroU64::new(status.file_number));
     assert_eq!(status.confirmed_number, Some(status.file_number));
     assert_eq!(status.ready, [(ROOM, 32), (MEMORY, 32)]);
     assert_eq!(status.deletions_not_final, 0);
@@ -427,8 +427,8 @@ fn a_deletion_is_final_and_has_a_receipt_once_a_copy_holds_it() -> TestResult {
     assert_eq!(status.next_copy_try, Some(WallTime::from_micros(0)));
 
     let note = copy(&mut holder, days(1))?.ok_or("not confirmed")?;
-    assert_eq!(note.erasures, [[1; 16]]);
-    assert_eq!(note.grants.len(), 1);
+    assert_eq!(note.logged_erasures.len(), 1);
+    assert_eq!(note.logged_grants.len(), 1);
     let status = holder.status();
     assert_eq!(status.deletions_not_final, 0);
     assert_eq!(latest(status.receipt).ok_or("no receipt")?.time, days(1));

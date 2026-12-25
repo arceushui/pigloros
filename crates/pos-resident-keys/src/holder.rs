@@ -10,11 +10,14 @@ use std::fmt;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 
-use pos_core::{ResidentGrantRefV1, ResidentHolderV1, ResidentRoleV1, WallTime};
+use pos_core::{
+    ResidentFileNoteV1, ResidentHolderV1, ResidentLoggedErasureV1, ResidentNotedFileV1,
+    ResidentRoleV1, WallTime,
+};
 use pos_crypto::resident::key_file::{
     ResidentBackupV1, ResidentDeletionV1, ResidentFirstHeldV1, ResidentHostPartV1,
-    ResidentKeyEntryV1, ResidentKeyFileV1, ResidentLogEntryV1, ResidentSharedPartV1,
-    MAX_RESIDENT_KEYS, MAX_RESIDENT_KEY_FILE_BYTES,
+    ResidentKeyEntryV1, ResidentKeyFileV1, ResidentSharedPartV1, MAX_RESIDENT_KEYS,
+    MAX_RESIDENT_KEY_FILE_BYTES,
 };
 use pos_crypto::resident::keys::{
     ResidentCheckingKeyV1, ResidentKeyV1, ResidentRecoveryPublicKeyV1, ResidentSigningSeedV1,
@@ -28,8 +31,8 @@ use rustix::fd::OwnedFd;
 use zeroize::Zeroizing;
 
 use crate::{
-    named_keys, same_subject, ResidentFileActionsV1, ResidentFileFactsV1, ResidentKeyErrorV1,
-    ResidentKeyFactV1, ResidentLogFactV1, ResidentStoreNoteV1,
+    grant_of, named_keys, record, ResidentFileActionsV1, ResidentFileFactsV1, ResidentKeyErrorV1,
+    ResidentKeyFactV1, ResidentLogFactV1,
 };
 use copies::Copies;
 pub use copies::{ResidentReceiptStateV1, ResidentStatusV1};
@@ -568,7 +571,7 @@ impl ResidentKeyHolder {
         deletion: ResidentDeletionV1,
         time: WallTime,
         now: WallTime,
-    ) -> Result<Option<ResidentStoreNoteV1>> {
+    ) -> Result<Option<ResidentFileNoteV1>> {
         self.usable()?;
         let keys = named_keys(&deletion).to_vec();
         let mut next = self.content.clone();
@@ -671,38 +674,44 @@ impl ResidentKeyHolder {
     }
 
     /// What the store must note about this file and its held entries.
-    fn store_note(&self) -> ResidentStoreNoteV1 {
+    fn store_note(&self) -> ResidentFileNoteV1 {
         let shared = &self.content.shared;
         let host = &self.content.host;
-        let mut erasures = BTreeSet::new();
-        let mut grants = Vec::new();
+        let mut logged_erasures: Vec<ResidentLoggedErasureV1> = Vec::new();
         for entry in shared.log.iter().filter(|e| self.is_held(e.number)) {
-            match &entry.deletion {
-                ResidentDeletionV1::Erasure { erasure_id, .. } => {
-                    erasures.insert(erasure_id.to_bytes());
+            if let ResidentDeletionV1::Erasure {
+                person,
+                request_digest,
+                ..
+            } = &entry.deletion
+            {
+                if logged_erasures.iter().all(|e| e.request != *request_digest) {
+                    logged_erasures.push(ResidentLoggedErasureV1 {
+                        request: *request_digest,
+                        person: *person,
+                        time: entry.time,
+                    });
                 }
-                ResidentDeletionV1::PermissionEnded {
-                    grant_timeline,
-                    grant_event,
-                    ..
-                } => grants.push(ResidentGrantRefV1 {
-                    timeline: *grant_timeline,
-                    event: *grant_event,
-                }),
-                ResidentDeletionV1::RetentionEnded { .. } => {}
             }
         }
+        let logged_grants = shared
+            .log
+            .iter()
+            .filter(|entry| self.is_held(entry.number))
+            .filter_map(|entry| grant_of(&entry.deletion))
+            .collect();
         let number = if host.backup.is_some() {
             host.confirmed_copy.map(|note| note.number)
         } else {
             Some(shared.number)
         };
-        ResidentStoreNoteV1 {
-            holder: shared.holder,
-            file_id: shared.file_id,
-            number: number.and_then(NonZeroU64::new),
-            erasures: erasures.into_iter().collect(),
-            grants,
+        ResidentFileNoteV1 {
+            file: ResidentNotedFileV1 {
+                file_id: shared.file_id,
+                number: number.and_then(NonZeroU64::new),
+            },
+            logged_erasures,
+            logged_grants,
         }
     }
 
@@ -912,48 +921,6 @@ fn forget(content: &mut ResidentKeyFileV1, key_ids: &[[u8; 16]]) {
     content.host.kept_out_keys.retain(stays);
     content.host.handed_out.retain(|id| !key_ids.contains(id));
     content.host.held_keys.retain(|id| !key_ids.contains(id));
-}
-
-/// Adds the entry of a deletion, unless the log tells of it already, and
-/// returns the highest number under which the log tells of it.
-///
-/// An erasure or an ended retention that destroys keys in steps gets one entry
-/// for each step, with only the keys of that step and the time of the first.
-fn record(
-    log: &mut Vec<ResidentLogEntryV1>,
-    mut deletion: ResidentDeletionV1,
-    mut time: WallTime,
-    number: u64,
-) -> u64 {
-    let told: Vec<&ResidentLogEntryV1> = log
-        .iter()
-        .filter(|entry| same_subject(&entry.deletion, &deletion))
-        .collect();
-    let latest = told.iter().map(|entry| entry.number).max();
-    if let Some((latest, first)) = latest.zip(told.first()) {
-        time = first.time;
-        let named: BTreeSet<[u8; 16]> = told
-            .iter()
-            .flat_map(|entry| named_keys(&entry.deletion))
-            .copied()
-            .collect();
-        match &mut deletion {
-            ResidentDeletionV1::PermissionEnded { .. } => return latest,
-            ResidentDeletionV1::RetentionEnded { key_ids, .. }
-            | ResidentDeletionV1::Erasure { key_ids, .. } => {
-                key_ids.retain(|id| !named.contains(id));
-                if key_ids.is_empty() {
-                    return latest;
-                }
-            }
-        }
-    }
-    log.push(ResidentLogEntryV1 {
-        number,
-        time,
-        deletion,
-    });
-    number
 }
 
 #[cfg(test)]

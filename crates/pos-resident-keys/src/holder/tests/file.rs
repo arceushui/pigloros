@@ -337,7 +337,7 @@ fn no_debug_form_and_no_file_holds_an_id_in_clear() -> TestResult {
     let directory = state()?;
     let mut holder = created(&directory, false)?;
     let marked = handed_out(&mut holder, ROOM)?;
-    let note = holder.destroy(erasure(0x77, Vec::new())?, now(), now())?;
+    holder.destroy(erasure(0x77, Vec::new())?, now(), now())?;
     let lent = holder.with_keys(&[marked], |keys| format!("{keys:?}"))?;
     let facts = holder.facts();
     let actions = ResidentFileActionsV1 {
@@ -346,7 +346,7 @@ fn no_debug_form_and_no_file_holds_an_id_in_clear() -> TestResult {
         mark: vec![marked],
     };
     let text = format!(
-        "{holder:?} {lent} {facts:?} {:?} {:?} {actions:?} {note:?}",
+        "{holder:?} {lent} {facts:?} {:?} {:?} {actions:?}",
         facts.keys, facts.log
     );
     let person = person().inner().to_string();

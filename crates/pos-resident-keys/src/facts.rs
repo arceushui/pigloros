@@ -2,9 +2,8 @@
 //! Every debug form leaves out the ids.
 
 use std::fmt;
-use std::num::NonZeroU64;
 
-use pos_core::{ResidentGrantRefV1, ResidentHolderV1, ResidentRoleV1, WallTime};
+use pos_core::{ResidentHolderV1, ResidentRoleV1, WallTime};
 use pos_crypto::resident::key_file::{ResidentDeletionV1, ResidentLogEntryV1};
 
 /// One key of a file, without the key.
@@ -94,30 +93,6 @@ impl fmt::Debug for ResidentFileActionsV1 {
             .field("destroy", &self.destroy.len())
             .field("mark", &self.mark.len())
             .finish()
-    }
-}
-
-/// What the store must now note about a key file and what it has logged.
-#[derive(Clone, Eq, PartialEq)]
-pub struct ResidentStoreNoteV1 {
-    pub holder: ResidentHolderV1,
-    pub file_id: [u8; 16],
-    pub number: Option<NonZeroU64>,
-    /// The erasures whose log entries are held.
-    pub erasures: Vec<[u8; 16]>,
-    /// The ended grants whose log entries are held.
-    pub grants: Vec<ResidentGrantRefV1>,
-}
-
-impl fmt::Debug for ResidentStoreNoteV1 {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ResidentStoreNoteV1")
-            .field("holder", &self.holder)
-            .field("number", &self.number)
-            .field("erasures", &self.erasures.len())
-            .field("grants", &self.grants.len())
-            .finish_non_exhaustive()
     }
 }
 

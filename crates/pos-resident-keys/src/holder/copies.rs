@@ -6,7 +6,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
-use pos_core::{ResidentRoleV1, WallTime};
+use pos_core::{ResidentFileNoteV1, ResidentRoleV1, WallTime};
 use pos_crypto::resident::copy::{resident_copy_digest_v1, seal_resident_copy_v1};
 use pos_crypto::resident::key_file::{
     ResidentCopyNoteV1, ResidentFirstHeldV1, ResidentReceiptNoteV1,
@@ -21,7 +21,7 @@ use super::{
     ResidentLookJobV1, ResidentLookV1, ResidentPlaceJobV1, ResidentPlaceSetUpV1, Result,
     MAX_BYTES_WITH_NEW_KEY,
 };
-use crate::{ResidentKeyErrorV1, ResidentPlaceAnswerV1, ResidentStoreNoteV1};
+use crate::{ResidentKeyErrorV1, ResidentPlaceAnswerV1};
 
 /// The wait after a failed try: one minute, then twice as long each time.
 const FIRST_WAIT_MICROS: u64 = 60_000_000;
@@ -320,7 +320,7 @@ impl ResidentKeyHolder {
         &mut self,
         copied: &ResidentCopiedV1,
         now: WallTime,
-    ) -> Result<ResidentStoreNoteV1> {
+    ) -> Result<ResidentFileNoteV1> {
         self.usable()?;
         let note = copied.note;
         if copied.outcome != ResidentCopyOutcomeV1::InPlace {

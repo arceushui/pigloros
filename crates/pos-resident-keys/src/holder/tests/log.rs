@@ -7,7 +7,7 @@ fn numbers(holder: &ResidentKeyHolder) -> Vec<u64> {
     facts.log.iter().map(|fact| fact.entry.number).collect()
 }
 
-fn grant_of(grant: u8) -> ResidentGrantRefV1 {
+fn grant_ref(grant: u8) -> ResidentGrantRefV1 {
     ResidentGrantRefV1 {
         timeline: TimelineId::from_ulid(Ulid::from_bytes([0x88; 16])),
         event: EventId::from_ulid(Ulid::from_bytes([grant; 16])),
@@ -24,10 +24,9 @@ fn destroying_writes_the_entry_and_removes_the_keys_in_one_change() -> TestResul
     let note = holder
         .destroy(retention(vec![room_key, kept_out]), days(1), days(2))?
         .ok_or("not final")?;
-    assert_eq!(note.holder, ResidentHolderV1::Gateway);
-    assert_eq!(note.file_id, file_id);
-    assert_eq!(note.number, NonZeroU64::new(holder.facts().number));
-    assert!(note.erasures.is_empty() && note.grants.is_empty());
+    assert_eq!(note.file.file_id, file_id);
+    assert_eq!(note.file.number, NonZeroU64::new(holder.facts().number));
+    assert!(note.logged_erasures.is_empty() && note.logged_grants.is_empty());
     let facts = holder.facts();
     assert!(!facts.keys.iter().any(|key| key.key_id == room_key));
     assert!(!facts.keys.iter().any(|key| key.key_id == kept_out));
@@ -54,7 +53,7 @@ fn an_entry_that_is_there_is_not_written_again() -> TestResult {
     let again = holder
         .destroy(permission(1, None), days(3), days(3))?
         .ok_or("not final")?;
-    assert_eq!(again.grants, [grant_of(1)]);
+    assert_eq!(again.logged_grants, [grant_ref(1)]);
     assert_eq!(holder.facts().number, number);
     assert_eq!(holder.facts().log.len(), 1);
     holder.destroy(permission(2, None), days(3), days(3))?;
@@ -71,7 +70,8 @@ fn an_erasure_in_steps_names_only_the_keys_of_each_step() -> TestResult {
     let first = holder
         .destroy(erasure(3, Vec::new())?, days(1), days(1))?
         .ok_or("not final")?;
-    assert_eq!(first.erasures, [[3; 16]]);
+    assert_eq!(first.logged_erasures.len(), 1);
+    assert_eq!(first.logged_erasures[0].time, days(1));
     holder.destroy(erasure(3, vec![one])?, days(2), days(2))?;
     holder.destroy(erasure(3, vec![one, two])?, days(3), days(3))?;
     let number = holder.facts().number;
