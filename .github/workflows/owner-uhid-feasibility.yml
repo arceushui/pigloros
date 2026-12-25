@@ -16,6 +16,9 @@ on:
 permissions:
   contents: read
 
+env:
+  RUSTUP_AUTO_INSTALL: "0"
+
 jobs:
   ug1:
     name: UG1 hosted uhid feasibility

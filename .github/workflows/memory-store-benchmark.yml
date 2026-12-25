@@ -70,6 +70,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  RUSTUP_AUTO_INSTALL: "0"
   BASELINE_ARTIFACT_NAME: memory-store-benchmark-baseline-v1
   # This is the repository-owned Actions workflow ID for the path below. Keep
   # both identities explicit so artifact provenance fails closed if either drifts.

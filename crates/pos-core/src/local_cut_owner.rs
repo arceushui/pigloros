@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::executable_budget::{ExecutableBudgetPolicyV1, WorldCutMeterIdentityV1};
 use crate::local_cut_commit::{LocalCutCommitInputV1, LocalCutCommitV1, LocalCutReceiptV1};
 use crate::local_cut_heads::{
     LocalCutExpectedHeadRowV1, LocalCutHeadsTableV1, LocalCutResultHeadRowV1,
@@ -21,6 +22,7 @@ use crate::local_cut_world_closure::{
 use crate::manifest_owner_admission::{
     validate_manifest_owner_admission_snapshot_v1, ManifestOwnerAdmissionErrorV1,
     ManifestOwnerAdmissionOwnerStateV1, ManifestOwnerAdmissionSnapshotV1,
+    ManifestOwnerPolicyCopiesV1, OutputPolicyClosureEnvelopeV1,
 };
 use crate::world_dependency_packing::WorldDependencyDirectoryV1;
 use crate::world_key_evidence::{
@@ -55,6 +57,10 @@ pub enum LocalCutOwnerErrorV1 {
     /// The durable transaction outcome could not be determined.
     #[error("local-cut owner storage outcome is unavailable")]
     StorageFailure,
+    /// An admitted output policy names no `WorldCut` meter, or not the meter
+    /// profile that the seal binds.
+    #[error("local-cut execution profile has no matching WorldCut meter")]
+    UnsupportedProfile,
 }
 
 /// Read an admitted-owner failure through the local-cut boundary.
@@ -101,7 +107,8 @@ impl From<LocalCutOwnerErrorV1> for ManifestOwnerAdmissionErrorV1 {
             LocalCutOwnerErrorV1::BoundExceeded
             | LocalCutOwnerErrorV1::InvalidBatch
             | LocalCutOwnerErrorV1::OwnerRejected
-            | LocalCutOwnerErrorV1::CorruptState => Self::CorruptState,
+            | LocalCutOwnerErrorV1::CorruptState
+            | LocalCutOwnerErrorV1::UnsupportedProfile => Self::CorruptState,
         }
     }
 }
@@ -571,8 +578,11 @@ pub fn local_cut_owner_intent_digest_v1(
 /// recorded read limits returns `BoundExceeded`; kind-4/kind-5 rows that
 /// differ from their tables, the admitted Timelines, the kind-8 predecessor or
 /// the derived WCB1, and a leaf set that cannot pack into one WDB1 directory,
-/// return `InvalidBatch`. The request is authenticated before any WCB1 is
-/// derived from it, and cannot supply authority, evidence, or a signature.
+/// return `InvalidBatch`. An admitted policy that names no `WorldCut` meter, or
+/// not the meter profile the seal binds, returns `UnsupportedProfile` before
+/// the verifier is asked anything. The request is authenticated before any
+/// WCB1 is derived from it, and cannot supply authority, evidence, or a
+/// signature.
 pub fn prepare_local_cut_owner_commit_v1(
     request: LocalCutOwnerRequestV1,
     current_state: Option<&LocalCutOwnerStateV1>,
@@ -585,7 +595,8 @@ pub fn prepare_local_cut_owner_commit_v1(
     if let Some(state) = current_state {
         state.validate()?;
     }
-    let catalog = validate_current_admissions(admission_state, admissions)?;
+    let catalog = validate_current_admissions(admission_state, admissions)
+        .and_then(|catalog| require_worldcut_meter(&request, admissions).map(|()| catalog))?;
     validate_seal_prestate(&request, current_state, admission_state)?;
     validate_manifest_binding(&request, admission_state, admissions)?;
     validate_composition_bindings(&request.composition_rows, admission_state, catalog)?;
@@ -848,6 +859,37 @@ fn validate_current_admissions<'a>(
         }
     }
     Ok(catalog)
+}
+
+/// Refuse a cut unless every admitted policy copy names the meter profile that
+/// the seal binds.
+///
+/// Comparing each copy with the seal also refuses a copy without a meter and
+/// copies that name different meters.
+fn require_worldcut_meter(
+    request: &LocalCutOwnerRequestV1,
+    admissions: &[ManifestOwnerAdmissionSnapshotV1],
+) -> Result<(), LocalCutOwnerErrorV1> {
+    let sealed = WorldCutMeterIdentityV1::MeterProfile(
+        request.seal.as_input().execution_profile_native_hash,
+    );
+    admissions
+        .iter()
+        .flat_map(|snapshot| &snapshot.timeline.policy_copies)
+        .all(|copy| worldcut_meter_of(copy) == Some(sealed))
+        .then_some(())
+        .ok_or(LocalCutOwnerErrorV1::UnsupportedProfile)
+}
+
+/// The meter that one admitted copy's EBP1 names. Snapshot validation has
+/// already decoded every copy.
+fn worldcut_meter_of(copy: &ManifestOwnerPolicyCopiesV1) -> Option<WorldCutMeterIdentityV1> {
+    OutputPolicyClosureEnvelopeV1::from_canonical_bytes_v1(&copy.opc1_bytes, &copy.eop1_bytes)
+        .ok()
+        .and_then(|envelope| {
+            ExecutableBudgetPolicyV1::from_canonical_cbor(envelope.executable_budget_bytes()).ok()
+        })
+        .map(|budget| budget.fields().worldcut_meter)
 }
 
 fn validate_seal_prestate(

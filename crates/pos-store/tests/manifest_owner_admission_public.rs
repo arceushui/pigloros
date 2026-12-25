@@ -23,7 +23,7 @@ use pos_core::{
     PluginId, SignedManifestSlotAdmissionReceiptV1, TimelineId, WorkloadProfileV1,
     WorldArtifactKeyDependencyV1, WorldArtifactKindV1, WorldArtifactLeafInputV1,
     WorldArtifactLeafV1, WorldClosureReadLimitsV1, WorldConsumerSetInputV1, WorldConsumerSetV1,
-    WorldConsumerV1, WorldProducerV1, WorldReplayClosureV1,
+    WorldConsumerV1, WorldCutMeterIdentityV1, WorldProducerV1, WorldReplayClosureV1,
     MAX_MANIFEST_OWNER_MEMBER_NATIVE_BYTES_V1, MAX_MANIFEST_OWNER_POLICY_COPY_BYTES_V1,
 };
 use pos_store::{memory::MemoryStore, ManifestOwnerAdmissionPersistencePortV1};
@@ -295,7 +295,7 @@ const fn fidelity(level: u8, max_cpu_us: u32) -> FidelityBudgetV1 {
     }
 }
 
-fn budget(plugin_id: PluginId, profile_hash: Hash) -> FixtureResult<ExecutableBudgetPolicyV1> {
+fn budget(plugin_id: PluginId) -> FixtureResult<ExecutableBudgetPolicyV1> {
     Ok(ExecutableBudgetPolicyV1::new(
         ExecutableBudgetPolicyInputV1 {
             revision: 1,
@@ -312,7 +312,7 @@ fn budget(plugin_id: PluginId, profile_hash: Hash) -> FixtureResult<ExecutableBu
                 cpu_reservations_us: [100, 100, 100],
             }],
             accounting_semantics: 0,
-            execution_profile_hash: profile_hash,
+            worldcut_meter: WorldCutMeterIdentityV1::NotInstalled,
             max_pass_wall_duration_us: 1_000,
         },
     )?)
@@ -336,7 +336,7 @@ fn native_members(plugin_id: PluginId, seed: u8) -> FixtureResult<NativeMembers>
         Vec::new()
     };
     Ok(NativeMembers {
-        budget: budget(plugin_id, plain_digest(&profile))?.to_canonical_cbor(),
+        budget: budget(plugin_id)?.to_canonical_cbor(),
         implementation: format!("implementation-{seed}").into_bytes(),
         configuration: format!("CFG1-{seed}").into_bytes(),
         profile,
@@ -1234,7 +1234,7 @@ fn assert_policy_edges(scope: &ManifestOwnerScopeV1) -> TestResult {
             sorted(children.clone())
         );
         let profile = envelope.execution_profile_artifact();
-        let budget_children = if profile.is_empty() {
+        let profile_children = if profile.is_empty() {
             Vec::new()
         } else {
             let kind = WorldArtifactKindV1::ExecutionProfile;
@@ -1245,12 +1245,9 @@ fn assert_policy_edges(scope: &ManifestOwnerScopeV1) -> TestResult {
             .iter()
             .find(|member| member.leaf.digest() == budget)
             .ok_or("missing budget leaf")?;
-        assert_eq!(
-            budget_leaf.leaf.as_input().child_node_hashes,
-            budget_children
-        );
+        assert!(budget_leaf.leaf.as_input().child_node_hashes.is_empty());
         children.push(copy.eop1_leaf.digest());
-        children.extend(budget_children);
+        children.extend(profile_children);
         assert_eq!(
             copy.opc1_leaf.as_input().child_node_hashes,
             sorted(children)
@@ -1351,8 +1348,6 @@ fn inconsistent_plugin_sources() -> FixtureResult<Vec<PolicySource>> {
     foreign_implementation.implementation_hash = hash(2);
     let mut foreign_budget = input.clone();
     foreign_budget.executable_profile_hash = hash(3);
-    let mut foreign_profile = members.clone();
-    foreign_profile.budget = budget(plugin(2), hash(4))?.to_canonical_cbor();
     let mut undecodable_budget = members.clone();
     undecodable_budget.budget = b"EBP1".to_vec();
     Ok(vec![
@@ -1361,7 +1356,6 @@ fn inconsistent_plugin_sources() -> FixtureResult<Vec<PolicySource>> {
         assemble(foreign_configuration, &members)?,
         assemble(foreign_implementation, &members)?,
         assemble(foreign_budget, &members)?,
-        assemble(policy_input(plugin(2), &foreign_profile)?, &foreign_profile)?,
         assemble(input, &undecodable_budget)?,
     ])
 }
@@ -1416,6 +1410,37 @@ fn scope_builder_rejects_inconsistent_native_members() -> TestResult {
             Err(ManifestOwnerAdmissionErrorV1::InvalidBatch)
         );
     }
+    Ok(())
+}
+
+#[test]
+fn a_changed_execution_profile_is_refused_against_the_recorded_closure_hash() -> TestResult {
+    let members = native_members(plugin(2), 2)?;
+    let mut changed = members.clone();
+    changed.profile = b"EPF1-changed".to_vec();
+    let changed_source = assemble(policy_input(plugin(2), &members)?, &changed)?;
+
+    let owner_id = [41; 32];
+    let operation_id = hash(141);
+    let mut candidate = request(genesis(owner_id, operation_id), &[timeline(41)])?;
+    // Positive control: the recorded sources prepare.
+    let control = FixtureOwner::new(vec![timeline(41)], operation_id);
+    prepare_manifest_owner_admission_v1(candidate.clone(), &control, None).map(drop)?;
+    // The catalog keeps the closure hash recorded for the original EPF1.
+    let mut changed_sources = sources()?;
+    changed_sources[1] = changed_source;
+    candidate.timelines[0] = timeline_request(
+        owner_id,
+        &default_lease(timeline(41))?,
+        &changed_sources,
+        &*structural(),
+    )?;
+    let owner = FixtureOwner::new(vec![timeline(41)], operation_id);
+    assert_rejected_before_signing(
+        candidate,
+        &owner,
+        ManifestOwnerAdmissionErrorV1::InvalidBatch,
+    );
     Ok(())
 }
 

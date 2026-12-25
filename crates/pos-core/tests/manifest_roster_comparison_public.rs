@@ -1,6 +1,6 @@
 use pos_core::executable_budget::{
     ExecutableBudgetPolicyInputV1, ExecutableBudgetPolicyV1, FidelityBudgetV1,
-    PluginCpuReservationV1, WorkloadProfileV1,
+    PluginCpuReservationV1, WorkloadProfileV1, WorldCutMeterIdentityV1,
 };
 use pos_core::output_policy::{
     OutputAuthorityV1, OutputDeclarationV1, OutputFidelityV1, OutputPolicyInputV1, OutputPolicyV1,
@@ -45,7 +45,7 @@ struct Budget {
     revision: u32,
     workload: WorkloadProfileV1,
     max_event_bytes: u32,
-    profile_hash: u8,
+    meter: Option<u8>,
     wall_us: u64,
     events: [u32; 3],
     bytes: [u64; 3],
@@ -57,7 +57,7 @@ const fn standard_budget(rows: Rows) -> Budget {
         revision: 1,
         workload: WorkloadProfileV1::Interactive,
         max_event_bytes: 4096,
-        profile_hash: 7,
+        meter: None,
         wall_us: 1_000,
         events: [100; 3],
         bytes: [100_000; 3],
@@ -97,7 +97,11 @@ fn budget_input(budget: &Budget) -> ExecutableBudgetPolicyInputV1 {
         ],
         plugin_cpu_reservations: reservations,
         accounting_semantics: 0,
-        execution_profile_hash: hash(budget.profile_hash),
+        worldcut_meter: budget
+            .meter
+            .map_or(WorldCutMeterIdentityV1::NotInstalled, |byte| {
+                WorldCutMeterIdentityV1::MeterProfile(hash(byte))
+            }),
         max_pass_wall_duration_us: budget.wall_us,
     }
 }
@@ -443,7 +447,7 @@ fn policy_cases() -> [(Field, &'static str, Edit); 15] {
             run.budget.max_event_bytes = 2048;
         }),
         (Field::BudgetScalars, scalars, |run| {
-            run.budget.profile_hash = 8;
+            run.budget.meter = Some(8);
         }),
         (Field::BudgetScalars, scalars, |run| {
             run.budget.wall_us = 2_000;
@@ -570,10 +574,11 @@ fn with_own(run: &mut Run, edit: fn(&mut Budget)) {
 
 #[test]
 fn closures_sharing_a_profile_must_agree_on_budget_and_table() -> TestResult {
-    let edits: [Edit; 3] = [
+    let edits: [Edit; 4] = [
         |run| with_own(run, |own| own.max_event_bytes = 2048),
         |run| with_own(run, |own| own.events[1] = 50),
         |run| with_own(run, |own| own.rows[2].1 = [9, 9, 9]),
+        |run| with_own(run, |own| own.meter = Some(8)),
     ];
     let conflict = |side| reservation("beta", Some(side), Kind::ConflictingProfile);
     for edit in edits {
@@ -592,9 +597,10 @@ fn closures_sharing_a_profile_must_agree_on_budget_and_table() -> TestResult {
 
 #[test]
 fn different_execution_profiles_are_grouped_apart() -> TestResult {
+    // Neither closure names a meter: the EPF1 bytes alone separate the groups.
     let mut baseline = standard_run([1, 2, 3], "Sensor");
+    baseline.plugins[1].profile = b"other-profile".to_vec();
     with_own(&mut baseline, |own| {
-        own.profile_hash = 8;
         own.max_event_bytes = 2048;
         own.events[1] = 50;
         own.rows[2].1 = [9, 9, 9];
