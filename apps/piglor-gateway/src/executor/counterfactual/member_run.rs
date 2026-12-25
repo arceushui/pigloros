@@ -283,19 +283,39 @@ fn lending_step(
     )
 }
 
+/// The step failure of a refused lending, or else of a stale pin.
+fn refused_step(
+    failure: GuardFailureV1,
+    pending: Option<CounterfactualPendingCommitV1>,
+) -> StepFailureV1 {
+    match failure {
+        GuardFailureV1::Lending(error) => lending_step(error, pending),
+        _ => stale_pin(),
+    }
+}
+
+/// The step failure of a guarded step, or the end it puts the member to.
+fn guard_step(
+    failure: GuardFailureV1,
+    pending: Option<CounterfactualPendingCommitV1>,
+) -> Result<StepFailureV1, Failure> {
+    match failure {
+        GuardFailureV1::Consent(cause) => Err(Failure::Consent(cause)),
+        GuardFailureV1::Held => Err(Failure::Poisoned),
+        GuardFailureV1::Step(step) => Ok(step),
+        refused => Ok(refused_step(refused, pending)),
+    }
+}
+
 fn guard_failure(
     failure: GuardFailureV1,
     scope: Scope,
     pending: Option<CounterfactualPendingCommitV1>,
 ) -> Failure {
-    let step = match failure {
-        GuardFailureV1::Consent(cause) => return Failure::Consent(cause),
-        GuardFailureV1::Held => return Failure::Poisoned,
-        GuardFailureV1::Step(step) => step,
-        GuardFailureV1::StalePin => stale_pin(),
-        GuardFailureV1::Lending(error) => lending_step(error, pending),
-    };
-    confine(resolution(step, pending), scope)
+    match guard_step(failure, pending) {
+        Ok(step) => confine(resolution(step, pending), scope),
+        Err(ended) => ended,
+    }
 }
 
 fn plain(failure: GuardFailureV1) -> Failure {
