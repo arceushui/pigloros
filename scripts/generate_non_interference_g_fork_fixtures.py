@@ -186,9 +186,7 @@ GENERATED_FIDELITY = (
     (1, 1_000, 64 << 20, 250_000),
     (2, 1_000, 16 << 20, 50_000),
 )
-GENERATED_CPU_RESERVATION = (10, 10, 10)
 GENERATED_MAX_EVENT_BYTES = 4_096
-GENERATED_MAX_PASS_WALL_US = 1_000
 OUTPUT_DECLARATION_MAX_BYTES = 4_096
 
 
@@ -201,7 +199,8 @@ def policy_identity(name: str, event_type: str) -> bytes:
     """`OutputPolicyClosureV1::replay_identity_digest` of a `register_generated` Plugin:
     the generated implementation artifact, the CFG1 configuration with no details, the
     reviewed RTP1, one Authoritative L0 declaration and the generated EBP1 budget. The
-    budget's `WorldCut` meter identity is not part of it."""
+    budget's `WorldCut` meter identity, CPU reservations and pass wall-time limit are not
+    part of it."""
     version = PLUGIN_VERSION.encode()
     implementation = (
         b"pigloros.generated-implementation.v1\0"
@@ -224,9 +223,8 @@ def policy_identity(name: str, event_type: str) -> bytes:
     value += le32(1) + b"\0" + b"\0" + le32(GENERATED_MAX_EVENT_BYTES)
     for level, events, max_bytes, cpu in GENERATED_FIDELITY:
         value += bytes([level]) + le32(events) + max_bytes.to_bytes(8, "little")
-        value += le32(cpu) + le32(0)
-    value += b"".join(le32(reservation) for reservation in GENERATED_CPU_RESERVATION)
-    value += b"\0" + GENERATED_MAX_PASS_WALL_US.to_bytes(8, "little")
+        value += le32(cpu)
+    value += b"\0"  # accounting_semantics
     for member in (implementation, configuration, b"", RTP1):
         value += framed(member)
     return b3(value)

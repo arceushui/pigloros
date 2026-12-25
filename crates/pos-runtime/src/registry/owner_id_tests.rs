@@ -3,7 +3,10 @@
 use std::time::Duration;
 
 use pos_core::crypto::Hash;
-use pos_core::{ExecutableBudgetPolicyV1, WorldCutMeterIdentityV1};
+use pos_core::{
+    ExecutableBudgetPolicyInputV1, ExecutableBudgetPolicyV1, PluginCpuReservationV1,
+    WorldCutMeterIdentityV1,
+};
 
 use super::pass_state_tests::{gated_registry, ids, probe};
 use super::test_ext::TestValueExt;
@@ -211,34 +214,89 @@ fn a_closureless_driver_takes_the_zero_identity_and_is_listed() {
     }
 }
 
+type BudgetChange = fn(&mut ExecutableBudgetPolicyInputV1);
+
+/// A closure whose budget differs from the first one only by `change`.
+fn with_budget_change(
+    closure: &OutputPolicyClosureV1,
+    change: BudgetChange,
+) -> OutputPolicyClosureV1 {
+    let mut fields = closure.executable_budget().fields().clone();
+    change(&mut fields);
+    closure.with_budget(ExecutableBudgetPolicyV1::new(fields).test_ok())
+}
+
 #[test]
-fn a_worldcut_meter_changes_the_closure_hashes_but_not_the_owner_id() {
+fn measurement_and_reservation_values_change_the_closure_hashes_but_not_the_owner_id() {
     let registry = twin_registry([1, 2]);
     let entry = entry_of_marker(&registry, 1);
     let admission = entry.output_admission.as_ref().test_ok();
-    let unmetered = admission.closure().test_ok();
-    let mut fields = unmetered.executable_budget().fields().clone();
-    fields.worldcut_meter = WorldCutMeterIdentityV1::MeterProfile(Hash::from_bytes([7; 32]));
-    let metered = unmetered.with_budget(ExecutableBudgetPolicyV1::new(fields).test_ok());
+    let original = admission.closure().test_ok();
+    let changes: [(&str, BudgetChange); 5] = [
+        ("worldcut_meter", |fields| {
+            fields.worldcut_meter =
+                WorldCutMeterIdentityV1::MeterProfile(Hash::from_bytes([7; 32]));
+        }),
+        ("plugin_cpu_reservations", |fields| {
+            fields.plugin_cpu_reservations[0].cpu_reservations_us[0] += 1;
+        }),
+        ("another reservation row", |fields| {
+            fields.plugin_cpu_reservations.push(PluginCpuReservationV1 {
+                plugin_id: PluginId::new(),
+                cpu_reservations_us: [1; 3],
+            });
+            fields
+                .plugin_cpu_reservations
+                .sort_by_key(|row| row.plugin_id);
+        }),
+        ("shared_host_cpu_reservation_us", |fields| {
+            fields.fidelity_budgets[0].shared_host_cpu_reservation_us += 1;
+        }),
+        ("max_pass_wall_duration_us", |fields| {
+            fields.max_pass_wall_duration_us += 1;
+        }),
+    ];
+    for (name, change) in changes {
+        let resealed = with_budget_change(original, change);
+        assert_ne!(
+            resealed.executable_budget().digest(),
+            original.executable_budget().digest(),
+            "{name}"
+        );
+        assert_ne!(
+            resealed.output_policy().digest(),
+            original.output_policy().digest(),
+            "{name}"
+        );
+        assert_ne!(
+            resealed.manifest_closure_hash(),
+            original.manifest_closure_hash(),
+            "{name}"
+        );
+        assert_eq!(
+            resealed.replay_identity_digest(),
+            original.replay_identity_digest(),
+            "{name}"
+        );
+        assert_eq!(
+            registry.factual_owner_id_for(None, Some(&resealed), "twin"),
+            registry.factual_owner_id_for(None, Some(original), "twin"),
+            "{name}"
+        );
+    }
+}
 
+#[test]
+fn the_cpu_limit_still_changes_the_replay_identity() {
+    let registry = twin_registry([1, 2]);
+    let entry = entry_of_marker(&registry, 1);
+    let original = entry.output_admission.as_ref().test_ok();
+    let original = original.closure().test_ok();
+    let resealed = with_budget_change(original, |fields| {
+        fields.fidelity_budgets[0].max_cpu_us -= 1;
+    });
     assert_ne!(
-        metered.executable_budget().digest(),
-        unmetered.executable_budget().digest()
-    );
-    assert_ne!(
-        metered.output_policy().digest(),
-        unmetered.output_policy().digest()
-    );
-    assert_ne!(
-        metered.manifest_closure_hash(),
-        unmetered.manifest_closure_hash()
-    );
-    assert_eq!(
-        metered.replay_identity_digest(),
-        unmetered.replay_identity_digest()
-    );
-    assert_eq!(
-        registry.factual_owner_id_for(None, Some(&metered), "twin"),
-        registry.factual_owner_id_for(None, Some(unmetered), "twin")
+        resealed.replay_identity_digest(),
+        original.replay_identity_digest()
     );
 }

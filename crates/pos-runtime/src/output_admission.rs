@@ -1157,7 +1157,9 @@ impl OutputPolicyClosureV1 {
     /// IDs are intentionally excluded from this comparison identity.  The
     /// typed policy and budget fields, together with every non-address
     /// artifact, still participate in the digest.  The `WorldCut` meter
-    /// identity is left out, so installing a meter does not change it.
+    /// identity, the Plugin and shared-host CPU reservations and the pass
+    /// wall-time limit are left out: they say how a call is measured, reserved
+    /// and limited, never what it outputs.
     #[must_use]
     pub fn replay_identity_digest(&self) -> Hash {
         let mut hasher = blake3::Hasher::new();
@@ -1209,21 +1211,8 @@ impl OutputPolicyClosureV1 {
             hasher.update(&fidelity.max_events.to_le_bytes());
             hasher.update(&fidelity.max_bytes.to_le_bytes());
             hasher.update(&fidelity.max_cpu_us.to_le_bytes());
-            hasher.update(&fidelity.shared_host_cpu_reservation_us.to_le_bytes());
-        }
-        let mut reservations = budget
-            .plugin_cpu_reservations
-            .iter()
-            .map(|reservation| reservation.cpu_reservations_us)
-            .collect::<Vec<_>>();
-        reservations.sort_unstable();
-        for reservation in reservations {
-            for value in reservation {
-                hasher.update(&value.to_le_bytes());
-            }
         }
         hasher.update(&[budget.accounting_semantics]);
-        hasher.update(&budget.max_pass_wall_duration_us.to_le_bytes());
         for bytes in [
             self.implementation_artifact(),
             self.configuration_artifact(),
