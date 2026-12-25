@@ -20,9 +20,8 @@ use pos_core::{EntityId, EventId};
 use ulid::Ulid;
 
 use crate::community_plugin_host::cbor;
+use crate::counterfactual::intervention_value::intervention_value_cbor_v1;
 use crate::scenario_room::hex;
-
-pub use super::intervention_value::intervention_value_cbor_v1;
 
 /// The rationale recorded for an Intervention that carries none.
 pub const DEFAULT_RATIONALE_V1: &str = "gateway-intervention";

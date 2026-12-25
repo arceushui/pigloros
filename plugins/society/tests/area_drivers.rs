@@ -392,9 +392,8 @@ mod registry {
     use pos_conformance::counterfactual::{InterventionOperationV1, InterventionV1};
     use pos_core::{fork_ancestry, ErasureContainmentGateV1, EventStore, SeqRange};
     use pos_runtime::counterfactual::coordinator::DeliveredInterventionV1;
-    use pos_runtime::counterfactual::request_plan::{
-        intervention_value_cbor_v1, intervention_value_digest_of_bytes_v1,
-    };
+    use pos_runtime::counterfactual::intervention_value::intervention_value_cbor_v1;
+    use pos_runtime::counterfactual::request_plan::intervention_value_digest_of_bytes_v1;
     use pos_runtime::{PluginRegistry, RuntimeError, TimelineHistorySegment};
     use pos_store::memory::MemoryStore;
 

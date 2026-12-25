@@ -29,9 +29,8 @@ use pos_runtime::counterfactual::coordinator::{
     CounterfactualFrozenArtifactsV1, CounterfactualHostPreflightV1, FrozenArtifactAvailabilityV1,
     InterventionDecisionV1, MAX_INTERVENTION_VALUE_BYTES_V1,
 };
-use pos_runtime::counterfactual::request_plan::{
-    intervention_value_cbor_v1, intervention_value_digest_v1,
-};
+use pos_runtime::counterfactual::intervention_value::intervention_value_cbor_v1;
+use pos_runtime::counterfactual::request_plan::intervention_value_digest_v1;
 use pos_runtime::counterfactual::suffix::CounterfactualSuffixRunV1;
 use pos_runtime::driver::InterventionTargetV1;
 use pos_runtime::{

@@ -5,9 +5,8 @@ use std::collections::BTreeMap;
 use pos_core::{
     ConsentAuthorityErrorV1, CoreError, EntityId, ErasureHostErrorV1, Event, TimelineId,
 };
-use pos_runtime::counterfactual::request_plan::{
-    intervention_value_cbor_v1, intervention_value_digest_v1,
-};
+use pos_runtime::counterfactual::intervention_value::intervention_value_cbor_v1;
+use pos_runtime::counterfactual::request_plan::intervention_value_digest_v1;
 use pos_runtime::{
     ConsentSnapshotReadErrorV1, CounterfactualInterventionValueReadPortV1, ErasureExecutionHostV1,
 };

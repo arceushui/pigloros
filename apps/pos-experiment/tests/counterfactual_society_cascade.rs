@@ -57,9 +57,10 @@ use pos_runtime::counterfactual::coordinator::{
     InterventionDecisionV1,
 };
 use pos_runtime::counterfactual::declared_generation::declare_generation;
+use pos_runtime::counterfactual::intervention_value::intervention_value_cbor_v1;
 use pos_runtime::counterfactual::registry_stager::RegistryBackedStagerV1;
 use pos_runtime::counterfactual::request_plan::{
-    intervention_value_cbor_v1, intervention_value_digest_of_bytes_v1, intervention_value_digest_v1,
+    intervention_value_digest_of_bytes_v1, intervention_value_digest_v1,
 };
 use pos_runtime::counterfactual::suffix::{
     CounterfactualSuffixRequestV1, CounterfactualSuffixRunV1,

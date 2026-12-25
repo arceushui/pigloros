@@ -20,10 +20,9 @@ use pos_runtime::counterfactual::coordinator::{
 use pos_runtime::counterfactual::declared_observation::{
     declared_observation_digest_v1, DeclaredDriverObservationV1, DeclaredObservationV1,
 };
+use pos_runtime::counterfactual::intervention_value::intervention_value_cbor_v1;
 use pos_runtime::counterfactual::registry_stager::RegistryBackedStagerV1;
-use pos_runtime::counterfactual::request_plan::{
-    intervention_value_cbor_v1, intervention_value_digest_of_bytes_v1,
-};
+use pos_runtime::counterfactual::request_plan::intervention_value_digest_of_bytes_v1;
 use pos_runtime::driver::{
     InterventionInputV1, InterventionTargetV1, MAX_INTERVENTION_TARGETS_V1,
     MAX_INTERVENTION_TARGET_FIELD_BYTES_V1,
@@ -1003,8 +1002,7 @@ fn a_late_driver_without_subscriptions_stages_normally() -> TestResult {
 #[test]
 fn a_delivered_intervention_exists_only_with_bytes_its_digest_binds() -> TestResult {
     let mut assigned = intervention(7, VELOCITY, 3, 0);
-    let value: Arc<[u8]> = vec![0x00].into();
-    let checked = DeliveredInterventionV1::checked(&assigned, Arc::clone(&value))?;
+    let checked = DeliveredInterventionV1::checked(&assigned, vec![0x00].into())?;
     assert_eq!(checked.intervention(), &assigned);
     assert_eq!(checked.value(), [0x00]);
     assert_eq!(
@@ -1022,11 +1020,20 @@ fn a_delivered_intervention_exists_only_with_bytes_its_digest_binds() -> TestRes
         Err(InterventionValueRejectionV1::OutOfBounds)
     );
     assigned.operation = InterventionOperationV1::AssignArtifact;
-    assigned.value_digest = intervention_value_digest_of_bytes_v1(&value);
-    assert_eq!(
-        DeliveredInterventionV1::checked(&assigned, value),
-        Err(InterventionValueRejectionV1::UnsupportedOperation)
-    );
+    // The operation is refused first: for bytes the digest binds, for too
+    // many bytes, and for bytes the digest does not bind.
+    let oversize = vec![0x5a; MAX_INTERVENTION_VALUE_BYTES_V1 + 1];
+    for (bound, bytes) in [
+        (vec![0x00], vec![0x00]),
+        (oversize.clone(), oversize),
+        (vec![0x00], vec![0x20]),
+    ] {
+        assigned.value_digest = intervention_value_digest_of_bytes_v1(&bound);
+        assert_eq!(
+            DeliveredInterventionV1::checked(&assigned, bytes.into()),
+            Err(InterventionValueRejectionV1::UnsupportedOperation)
+        );
+    }
     Ok(())
 }
 
