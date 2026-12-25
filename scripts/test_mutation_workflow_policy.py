@@ -226,6 +226,7 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
     }:
         raise AssertionError("preserve mutation workflow concurrency controls")
     if workflow.get("env") != {
+        "RUSTUP_AUTO_INSTALL": "0",
         "RUSTUP_TOOLCHAIN": NIGHTLY,
         "CARGO_PROFILE_TEST_DEBUG": "line-tables-only",
         "CARGO_BUILD_JOBS": "1",

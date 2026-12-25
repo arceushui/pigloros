@@ -235,6 +235,7 @@ RUSTFLAGS="-Z sanitizer=address" \\
     ],
 }
 EXPECTED_WORKFLOW_ENV = {
+    "RUSTUP_AUTO_INSTALL": "0",
     "CARGO_TERM_COLOR": "always",
     "RUSTFLAGS": "-D warnings",
 }
