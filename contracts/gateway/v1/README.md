@@ -442,7 +442,8 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   `{state_schema_id, entity_id, field}` items. A measure's index is its position in the array.
   `state_schema_id` and `entity_id` are those of a `getProjection` entry and `field` is a field
   of its State. For a population member, `entity_id` is its handle: its `EntityId` in the room,
-  used as sent. All three are open identifiers; the server accepts the following.
+  used as sent. `state_schema_id`, `entity_id` and `field` are open identifiers; the server
+  accepts the following.
 
   | `state_schema_id` | `field` | Source unit | Result `unit` |
   |---|---|---|---|
@@ -537,8 +538,8 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   from 0 within its effective Tick. `rationale` is optional and defaults to `gateway-intervention`.
   The Gateway derives the Intervention's identity, the principal, capability and consent fields,
   the target schema and the value digest; a client never supplies them. `target_entity_id` is a
-  participant's `entity_id` or a population member's handle, and is used as sent. Each is `422
-  admission-rejected` when its `effective_tick` lies outside the Fork's Ticks, when `horizon_ticks`
+  participant's `entity_id` or a population member's handle, and is used as sent. An Intervention
+  is `422 admission-rejected` when its `effective_tick` lies outside the Fork's Ticks, when `horizon_ticks`
   exceeds the room's `max_ticks`, when its target is neither a participant of the room nor a
   population member's handle, is not declared intervenable by a registered Driver or is consent,
   capability, trust, erasure, Timeline identity or audit state, when the room's
