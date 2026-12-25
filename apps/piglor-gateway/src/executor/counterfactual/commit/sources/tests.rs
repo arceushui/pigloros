@@ -116,7 +116,12 @@ pub struct Sources {
 impl Sources {
     #[must_use]
     pub fn over(config: StoreConfig) -> Self {
-        let mut host = open_host(config);
+        Self::on(open_host(config))
+    }
+
+    /// The room and parent written through `host`.
+    #[must_use]
+    pub fn on(mut host: ErasureExecutionHostV1) -> Self {
         drop(test_bound_host(&mut host, GatewayModeProfileIdV1::Local));
         let (room, stored) = create_room(&mut host);
         let draft = EventDraft::new(

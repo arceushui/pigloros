@@ -1,4 +1,4 @@
-use std::fmt::Write as _;
+use std::{fmt::Write as _, sync::Arc};
 
 use pos_core::counterfactual_store::test_fixtures::{
     draft, facts, frontier_frame, hash, hash_field, id_field, invalidation_frame,
@@ -7,16 +7,17 @@ use pos_core::counterfactual_store::test_fixtures::{
 use pos_core::{
     CanonicalBytes, ConsentAuthorityErrorV1, CounterfactualInvalidationCommandV1,
     CounterfactualInvalidationInputV1, CounterfactualInvalidationOutcomeV1, EntityId,
-    ErasureHostErrorV1, EventDraft, Hash, Kind, PipelineDraftBatchV1, RecomputationFrontierBytesV1,
-    Seq, SuffixInvalidationBytesV1,
+    ErasureHostErrorV1, ErasureRecoveryLimitsV1, EventDraft, Hash, Kind, PipelineDraftBatchV1,
+    RecomputationFrontierBytesV1, Seq, SuffixInvalidationBytesV1,
 };
+use pos_runtime::{ErasureCoordinatorAuthorityV1, ErasureCoordinatorCompositionV1};
 use pos_store::StoreConfig;
 use ulid::Ulid;
 
 use super::*;
 use crate::executor::counterfactual::{
     commit::{
-        sources::tests::{must, open_host, parent, Sources},
+        sources::tests::{must, parent, Sources},
         ACTOR_ROOT_NAME, CONTENT_EVENT_TYPE,
     },
     records::{
@@ -26,6 +27,7 @@ use crate::executor::counterfactual::{
     },
     timelines::actor_results_root,
 };
+use crate::local_fork_service::tests::ForkTestAuthority;
 
 const CLAIM: u128 = 0x0c;
 const CUT: u64 = 2;
@@ -180,9 +182,21 @@ fn invalidation(child: TimelineId) -> CounterfactualInvalidationCommandV1 {
     ))
 }
 
+/// A host whose authority admits Forks, which the closed composition refuses.
+fn fork_host(config: StoreConfig) -> ErasureExecutionHostV1 {
+    let authority: Arc<dyn ErasureCoordinatorAuthorityV1> = Arc::new(ForkTestAuthority::default());
+    let coordinator = ErasureReferenceV1::from_digest([30; 32]);
+    let composition = must(ErasureCoordinatorCompositionV1::new(authority, coordinator));
+    must(ErasureExecutionHostV1::open_with_authority(
+        config,
+        &composition,
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    ))
+}
+
 impl Fixture {
     fn over(config: StoreConfig) -> Self {
-        let mut sources = Sources::over(config);
+        let mut sources = Sources::on(fork_host(config));
         let content_ref = write_content(&mut sources, *hash(5).as_bytes());
         let record = record(&sources, content_ref);
         Self { sources, record }
@@ -362,10 +376,10 @@ fn changed(sql: &str) -> (tempfile::TempDir, Fixture) {
     let mut fixture = Fixture::over(StoreConfig::Sqlite { path: text.clone() });
     let child = fixture.fork(0);
     fixture.commit(child);
-    fixture.sources.host = open_host(StoreConfig::Memory);
+    fixture.sources.host = fork_host(StoreConfig::Memory);
     let statements = format!("PRAGMA ignore_check_constraints = ON; {sql};");
     must(rusqlite::Connection::open(&path).and_then(|file| file.execute_batch(&statements)));
-    fixture.sources.host = open_host(StoreConfig::Sqlite { path: text });
+    fixture.sources.host = fork_host(StoreConfig::Sqlite { path: text });
     (directory, fixture)
 }
 
