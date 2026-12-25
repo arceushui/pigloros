@@ -172,27 +172,30 @@ the whole workspace before anything reaches `main`.
 ### Pushes to `main` that the merge queue already tested
 
 On a push to `main`, `scripts/main_run_scope.py` asks the GitHub API for a
-merge-queue test run that the Trunk app started in this repository, that
-concluded with success, and that either has the git tree of the pushed commit or
-has the tree of a later first-parent `main` commit whose queue branch grew from
-a `main` commit older than the pushed one, so that run's batch landed it. An
-earlier commit of a batch is covered by the tree of the batch tip, not by a test
-of its own tree.
+merge-queue test run that the Trunk app started in this repository, that had
+completed with success by the time of the decision, and that either has the git
+tree of the pushed commit or has the tree of a later first-parent `main` commit
+whose queue branch grew from a `main` commit older than the pushed one. Only the
+first commit after that base to reach the tested tree counts, so a later revert
+back to it does not. Such an earlier commit is covered by the tested tree, not
+by a test of its own tree. The decision runs right after the push and waits at
+most a minute for a young commit, so a queue run still running then does not
+count.
 
 The push leaves a job out only if that same job, including every called and
 matrix job, concluded `success` in that run's latest attempt. A job the queue
 run skipped, failed, renamed or does not list makes the push run in full. The
 Windows readiness soak is judged on its own: the push leaves it out only if the
 queue run passed it. A tested push therefore keeps coverage and the two owner
-lanes (inputs of the cargo-crap baseline), cargo-crap itself, CodeQL, and the
-module and dependency-graph reports, which the queue never runs. `ci-gate`
-judges exactly that set.
+lanes (inputs of the cargo-crap baseline), cargo-crap itself, CodeQL, the module
+and dependency-graph reports, which the queue never runs, and the bundle
+materialization, whose published variant the queue never runs. `ci-gate` judges
+exactly that set.
 
 The artifacts the left-out jobs upload are not made for such a commit, among
-them `reference-evaluator-<sha>`, `sandbox-provider-v1-<sha>` and
-`conformance-bundles-<sha>`. No workflow, script or deployment reads those
-three; `deploy.yml` builds its own notice bundle. The daily run makes them for
-the commit it runs on.
+them `reference-evaluator-<sha>`, which no workflow, script or deployment reads;
+`deploy.yml` builds its own notice bundle. The daily run makes them for the
+commit it runs on.
 
 The run is a full one when the commit changes a Cargo manifest or lockfile, the
 toolchain, Cargo configuration, a Dockerfile or anything under `.github/` (a

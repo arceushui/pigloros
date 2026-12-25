@@ -16,6 +16,7 @@ from ci_stage_policy import (
     CORE_STAGE_NEEDS,
     DOCKER_BUILD_IF,
     MAIN_REPORT_IF,
+    MATERIALIZE_IF,
     MAIN_REPORT_NEEDS,
     PREFLIGHT_STAGE_NEEDS,
     ci_gate_requires,
@@ -120,9 +121,15 @@ DROP_TEST_ONLY_BASELINE_COMMAND = (
 )
 KEEP_BASELINE_COMMAND = (
     "set -euo pipefail\n"
-    'listing="$(gh api --method GET "repos/${GITHUB_REPOSITORY}/actions/artifacts" '
+    'listing="$(gh api --method GET --paginate "repos/${GITHUB_REPOSITORY}/actions/artifacts" '
     '-f name="cargo-crap-baseline-${GITHUB_SHA}" -f per_page=100)"\n'
-    """live="$(jq '[.artifacts[] | select(.expired != true)] | length' <<< "${listing}")"\n"""
+    "# Count what the resolver would take, with its filters.\n"
+    """live="$(jq --slurp --arg sha "${GITHUB_SHA}" 'if length == 0 then "no listing" """
+    "else [.[].artifacts[] | select(.expired == false) "
+    '| select(.workflow_run.head_branch == "main") '
+    "| select(.workflow_run.head_sha == $sha) "
+    "| select(.workflow_run.head_repository_id == .workflow_run.repository_id)] "
+    """| length end' <<< "${listing}")"\n"""
     'if [[ "${live}" == "0" ]]; then\n'
     "  echo 'publish=true' >> \"${GITHUB_OUTPUT}\"\n"
     "fi\n"
@@ -156,13 +163,13 @@ STAGED_MAIN_JOBS = {
         (
             "rustdoc",
             "reference-evaluator-release",
-            "materialize-conformance-bundles",
             "audit",
             "world-client-wasm",
             "asan-build",
         ),
         (CORE_STAGE_NEEDS, CORE_STAGE_IF),
     ),
+    "materialize-conformance-bundles": (CORE_STAGE_NEEDS, MATERIALIZE_IF),
     "docker-build": (CORE_STAGE_NEEDS, DOCKER_BUILD_IF),
     "world-client-browser-parity": (
         ["ci_change_scope", "world-client-wasm"],

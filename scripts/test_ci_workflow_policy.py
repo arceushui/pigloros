@@ -231,7 +231,7 @@ MAIN_RUN_DECISION_STEPS = [
 # What a push whose tree the queue tested still runs: the publishers.
 TESTED_PUSH_JOBS = frozenset({
     "ci_change_scope", "coverage", "owner-bridge-windows", "owner-ctap-uhid",
-    "cargo-crap", "codeql", "codeql-required", "mutation-required", "modules-structure", "depgraph", "ci-gate",
+    "cargo-crap", "codeql", "codeql-required", "mutation-required", "modules-structure", "depgraph", "materialize-conformance-bundles", "ci-gate",
 })
 # One group per main push, and the daily run apart from a manual one.
 CONCURRENCY_KEY = (
@@ -1122,9 +1122,10 @@ STAGE_REFERENCE = {
     ),
     "materialize-conformance-bundles": (
         ["ci_change_scope", "conformance-fixtures", "core-stage"],
-        "${{ !cancelled() && " + NOT_TESTED + " && needs.ci_change_scope.result == 'success' && "
-        "needs.conformance-fixtures.result == 'success' && "
-        "needs.core-stage.result == 'success' && " + IN_SCOPE + " }}",
+        "${{ !cancelled() && needs.ci_change_scope.result == 'success' && "
+        "(needs.ci_change_scope.outputs.tested == 'true' || "
+        "(needs.conformance-fixtures.result == 'success' && "
+        "needs.core-stage.result == 'success' && " + IN_SCOPE + ")) }}",
     ),
     "docker-build": (
         ["ci_change_scope", "core-stage", "third-party-notices"],
@@ -3723,7 +3724,7 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         representatives: dict[str, str] = {}
         for name, (_, _, condition) in stages.STAGE_CONSUMERS.items():
             representatives.setdefault(condition, name)
-        self.assertEqual(len(representatives), 8)
+        self.assertEqual(len(representatives), 9)
         for condition, name in representatives.items():
             checked = re.findall(r"needs\.[\w-]+\.result == '(?:success|skipped)'", condition)
             self.assertTrue(checked)
@@ -3912,11 +3913,11 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         workflow = load_workflow(CI_WORKFLOW_PATH)
         materialization = workflow["jobs"]["materialize-conformance-bundles"]
         self.assertEqual(materialization["needs"], stages.CORE_STAGE_NEEDS)
-        self.assertEqual(materialization["if"], stages.CORE_STAGE_IF)
+        self.assertEqual(materialization["if"], stages.MATERIALIZE_IF)
         self.assertIn("needs.conformance-fixtures.result == 'success'", materialization["if"])
         self.assertTrue(materialization["if"].endswith(
             "(needs.ci_change_scope.outputs.rust == 'true' || "
-            "github.event_name != 'pull_request') }}"))
+            "github.event_name != 'pull_request'))) }}"))
 
 
 
@@ -4178,6 +4179,23 @@ class TestedPushTests(unittest.TestCase):
         native = run_job_names("owner-bridge-windows", self.jobs["owner-bridge-windows"])
         self.assertIn(main_run_scope.SOAK_JOB, native)
         self.assertEqual(main_run_scope.SOAK_JOB.split(" / ")[1], "readiness-soak")
+
+    def test_no_left_out_job_has_a_step_that_only_main_runs(self) -> None:
+        native = load_workflow(ROOT / ".github/workflows/owner-bridge-windows.yml")["jobs"]
+        notices = load_workflow(ROOT / ".github/workflows/third-party-notices.yml")["jobs"]
+        jobs = {**self.jobs, **notices, "readiness-soak": native["readiness-soak"]}
+        checked = set()
+        for job_id, job in jobs.items():
+            names = {name.split(" / ")[-1] for name in main_run_scope.LEFT_OUT_JOBS}
+            names.add("readiness-soak")
+            if "uses" in job or not names & set(run_job_names(job_id, job)):
+                continue
+            checked.add(job_id)
+            for step in job["steps"]:
+                with self.subTest(job=job_id, step=step.get("name")):
+                    self.assertNotRegex(
+                        str(step.get("if", "")), r"github\.(event|ref|head_ref|base_ref)")
+        self.assertLessEqual({"fmt", "test-shard", "asan", "notices", "readiness-soak"}, checked)
 
     def test_the_daily_run_does_not_share_a_manual_runs_group(self) -> None:
         codeql = load_workflow(ROOT / ".github/workflows/codeql.yml")

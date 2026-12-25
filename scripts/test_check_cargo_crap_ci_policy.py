@@ -604,22 +604,37 @@ class CargoCrapCiPolicyTests(unittest.TestCase):
                 self.assertNotEqual(missing.returncode, 0)
 
     def test_the_daily_run_publishes_only_a_missing_baseline(self) -> None:
-        live = '{"artifacts": [{"expired": false}]}'
-        cases = (
-            ('{"artifacts": []}', 0, "publish=true\n"),
-            ('{"artifacts": [{"expired": true}]}', 0, "publish=true\n"),
-            (live, 0, ""),
-            ('{"artifacts": [{}]}', 0, ""),
+        def artifact(**changes) -> dict:
+            run = {"head_branch": "main", "head_sha": "abc",
+                   "head_repository_id": 1, "repository_id": 1}
+            expired = changes.pop("expired", False)
+            return {"expired": expired, "workflow_run": run | changes}
+
+        def listing(*artifacts: dict) -> str:
+            return json.dumps({"artifacts": list(artifacts)})
+
+        cases = [
+            (listing(), 0, "publish=true\n"),
+            (listing(artifact()), 0, ""),
+            (listing() + listing(artifact()), 0, ""),
             ('{"message": "Not Found"}', 0, None),
             ("not json", 0, None),
             ("", 0, ""),
-            ('{"artifacts": []}', 1, None),
-        )
-        for listing, status, expected in cases:
-            with self.subTest(listing=listing, status=status), \
+            (listing(), 1, None),
+        ]
+        # The resolver ignores each of these, so none of them is a baseline.
+        cases += [
+            (listing(artifact(**change)), 0, "publish=true\n")
+            for change in (
+                {"expired": True}, {"head_branch": "feature"}, {"head_sha": "def"},
+                {"head_repository_id": 2},
+            )
+        ]
+        for listing_text, status, expected in cases:
+            with self.subTest(listing=listing_text, status=status), \
                     tempfile.TemporaryDirectory() as directory:
                 work = pathlib.Path(directory)
-                (work / "listing").write_text(listing, encoding="utf-8")
+                (work / "listing").write_text(listing_text, encoding="utf-8")
                 stub = work / "gh"
                 stub.write_text(
                     f'#!/bin/sh\nprintf \'%s\\n\' "$@" > "{work}/arguments"\n'
@@ -643,7 +658,7 @@ class CargoCrapCiPolicyTests(unittest.TestCase):
                 self.assertEqual(result.returncode == 0, expected is not None)
                 self.assertEqual(output.read_text(encoding="utf-8"), expected or "")
                 self.assertEqual((work / "arguments").read_text(encoding="utf-8").split(), [
-                    "api", "--method", "GET", "repos/owner/repo/actions/artifacts",
+                    "api", "--method", "GET", "--paginate", "repos/owner/repo/actions/artifacts",
                     "-f", "name=cargo-crap-baseline-abc", "-f", "per_page=100",
                 ])
 

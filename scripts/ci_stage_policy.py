@@ -122,6 +122,12 @@ CORE_STAGE_IF = _condition(CORE_PASSED, IN_RUST_SCOPE)
 DOCKER_BUILD_IF = _condition(
     CORE_PASSED, "needs.third-party-notices.result == 'success'", IN_RUST_SCOPE
 )
+# The queue materializes only the pull-request variant of the bundles, so a
+# tested push runs the published one itself.
+MATERIALIZE_IF = _condition(
+    SCOPE_SUCCEEDED,
+    f"({TESTED} || ({CORE_PASSED.removeprefix(f'{SCOPE_SUCCEEDED} && ')} && {IN_RUST_SCOPE}))",
+)
 # The ruleset's code_scanning rule needs an analysis for every pull-request
 # head, so documentation-only pull requests run CodeQL whatever core reports.
 # A tested push still publishes main's code scanning result.
@@ -161,12 +167,12 @@ STAGE_CONSUMERS = {
         for name in (
             "rustdoc",
             "reference-evaluator-release",
-            "materialize-conformance-bundles",
             "audit",
             "asan-build",
             "world-client-wasm",
         )
     },
+    "materialize-conformance-bundles": ("core", CORE_STAGE_NEEDS, MATERIALIZE_IF),
     "docker-build": ("core", CORE_STAGE_NEEDS, DOCKER_BUILD_IF),
     "codeql": ("core", CORE_STAGE_NEEDS, CODEQL_IF),
     "mutation-checks": ("standard", STANDARD_STAGE_NEEDS, MUTATION_IF),

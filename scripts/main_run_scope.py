@@ -2,8 +2,8 @@
 """Decide whether a main push repeats what a merge-queue test already ran.
 
 A push may leave a job out only if that job concluded `success` in a queue test
-the Trunk app started for the same git tree, or for the tip of the queue batch
-that landed this commit. `tested=true` in GITHUB_OUTPUT means every job in
+the Trunk app started for the same git tree, or for the tree of a later `main`
+commit whose queue branch grew from a `main` commit older than the pushed one. `tested=true` in GITHUB_OUTPUT means every job in
 `LEFT_OUT_JOBS` did so; `soak_proven=true` means the Windows readiness soak did
 too. Every doubt, failure or unknown state writes `false`, which runs the jobs.
 
@@ -48,7 +48,6 @@ LEFT_OUT_JOBS = (
     "clippy",
     "rustdoc",
     "reference-evaluator-release",
-    "materialize-conformance-bundles",
     "dependency-policy (audit / deny / shear)",
     "ledger-windows",
     "docker-build",
@@ -127,22 +126,23 @@ def first_parents(commits: list, head: str) -> list:
 
 
 def landed_by(fetch: Fetch, repository: str, main: list, sha: str, run: dict) -> bool:
-    """Whether the queue batch that `run` tested landed `sha` on main.
+    """Whether the tree `run` tested vouches for `sha`.
 
-    The batch is what main gained after the commit the queue branch grew from,
-    up to the commit with the tested tree.
+    It does for a commit with that tree. It also does for an earlier commit if
+    the queue branch grew from a `main` commit older than it, up to the first
+    commit after that one to reach the tested tree. A later return to the same
+    tree, such as a revert, was not part of the run.
     """
     tree = run["head_commit"]["tree_id"]
     order = [commit["sha"] for commit in main]
-    tip = next(
-        (index for index, commit in enumerate(main) if commit["commit"]["tree"]["sha"] == tree),
-        None,
-    )
+    matches = [
+        index for index, commit in enumerate(main) if commit["commit"]["tree"]["sha"] == tree
+    ]
     own = order.index(sha)
-    if tip is None or own < tip:
-        return False
-    if own == tip:
+    if own in matches:
         return True
+    if not any(index < own for index in matches):
+        return False
     head = run["head_sha"]
     listed = fetch(f"repos/{repository}/commits?sha={head}&per_page={PAGE}")
     history = first_parents(listed, head)
@@ -150,7 +150,11 @@ def landed_by(fetch: Fetch, repository: str, main: list, sha: str, run: dict) ->
         return False
     on_main = set(order)
     base = next((commit["sha"] for commit in history if commit["sha"] in on_main), None)
-    return base is not None and own < order.index(base)
+    if base is None:
+        return False
+    end = order.index(base)
+    tip = max((index for index in matches if index < end), default=None)
+    return tip is not None and tip <= own < end
 
 
 def job_conclusions(fetch: Fetch, repository: str, run_id: int) -> dict:

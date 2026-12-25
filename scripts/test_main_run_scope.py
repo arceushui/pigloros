@@ -66,9 +66,11 @@ class Api:
     def __init__(self, history: list, runs: list, queues: dict, jobs: list) -> None:
         self.history, self.runs, self.queues, self.jobs = history, runs, queues, jobs
         self.listings = 0
+        self.requests: list[str] = []
         self.total: int | None = None
 
     def __call__(self, path: str) -> object:
+        self.requests.append(path)
         if path == MAIN_COMMITS:
             listing = self.history[min(self.listings, len(self.history) - 1)]
             self.listings += 1
@@ -122,7 +124,9 @@ class DecideTest(unittest.TestCase):
             main = [self.own, tip, self.base]
         parents = {"c0": "root", "c1": "c0", "c2": "c1"}
         temporary = commit("temp", base, "t-temp")
-        grown = [commit(f"queue-{tree}", "temp", tree), temporary]
+        head = commit(f"queue-{tree}", "temp", tree)
+        head["parents"].append({"sha": "pull"})
+        grown = [head, temporary, commit("pull", "c0", "t-pull")]
         grown += [commit(sha, parents[sha], "x") for sha in parents]
         return self.api([queue_run(tree)], [main], {f"queue-{tree}": grown})
 
@@ -265,8 +269,38 @@ class DecideTest(unittest.TestCase):
                 self.assertFalse(self.is_tested(self.batch(base=base)))
 
     def test_a_tree_older_than_the_commit_does_not_count(self) -> None:
-        self.assertFalse(self.is_tested(self.batch(base="c0", own_first=False)))
+        older = self.batch(base="c0", own_first=False)
+        self.assertFalse(self.is_tested(older))
+        self.assertNotIn("sha=queue-", " ".join(older.requests))
         self.assertFalse(self.is_tested(self.api([queue_run("t0")])))
+
+    def test_the_base_follows_only_the_first_parents_of_the_queue_branch(self) -> None:
+        main = [commit("c3", "c2", "t3"), commit("c2", "c1", "t2"), self.own, self.base]
+        head = commit("queue-t3", "temp", "t3")
+        head["parents"].append({"sha": "pull"})
+        queue = [head, commit("temp", "c1", "x"), commit("pull", "c0", "x"),
+                 commit("c1", "c0", "t1"), commit("c0", "root", "t0")]
+        api = self.api([queue_run("t3")], [main], {"queue-t3": queue})
+        vouched = [
+            entry["sha"] for entry in main
+            if scope.landed_by(api, REPOSITORY, main, entry["sha"], queue_run("t3"))
+        ]
+        self.assertEqual(vouched, ["c3", "c2"])
+
+    def test_a_revert_to_the_tested_tree_does_not_vouch_for_what_it_reverted(self) -> None:
+        # c0, x (tree t, tested), c1, then a revert of c1 that restores t.
+        tested = commit("x", "c0", "t")
+        self.own = commit("c1", "x", "bad")
+        revert = commit("y", "c1", "t")
+        main = [revert, self.own, tested, self.base]
+        queue = [commit("queue-t", "c0", "t"), self.base]
+        api = self.api([queue_run("t")], [main], {"queue-t": queue})
+        self.assertEqual(self.decide(api), (False, False))
+        vouched = [
+            entry["sha"] for entry in main
+            if scope.landed_by(api, REPOSITORY, main, entry["sha"], queue_run("t"))
+        ]
+        self.assertEqual(vouched, ["y", "x"])
 
     def test_a_queue_branch_that_does_not_show_its_base_is_doubt(self) -> None:
         for listing in (

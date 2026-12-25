@@ -751,7 +751,34 @@ jobs:
   materialize-conformance-bundles:
     name: materialize-conformance-bundles
     needs: *core-stage-needs
-    if: *core-stage-if
+    # A tested push runs it too: the queue materializes the pull-request variant,
+    # never the published bundles.
+    if: >-
+      ${{ !cancelled() && needs.ci_change_scope.result == 'success' &&
+      (needs.ci_change_scope.outputs.tested == 'true' ||
+      (needs.conformance-fixtures.result == 'success' &&
+      needs.conformance-non-linux.result == 'success' && ((github.event_name ==
+      'pull_request' && needs.trunk-pr.result == 'success') || (github.event_name !=
+      'pull_request' && needs.trunk-pr.result == 'skipped')) &&
+      ((needs.ci_change_scope.outputs.rust == 'true' && needs.pinned-dependencies.result
+      == 'success' && needs.source-policies.result == 'success' &&
+      needs.owner-bridge-policies.result == 'success' &&
+      needs.plugin-component-fixtures.result == 'success' &&
+      needs.third-party-notices.result == 'success') ||
+      (needs.ci_change_scope.outputs.rust != 'true' && needs.pinned-dependencies.result ==
+      'skipped' && needs.source-policies.result == 'skipped' &&
+      needs.owner-bridge-policies.result == 'skipped' &&
+      needs.plugin-component-fixtures.result == 'skipped' &&
+      needs.third-party-notices.result == 'skipped')) &&
+      ((needs.ci_change_scope.outputs.rust != 'false' && needs.fmt.result == 'success' &&
+      needs.feature-matrix.result == 'success' && needs.test.result == 'success' &&
+      needs.test-shards.result == 'success' && needs.clippy.result == 'success' &&
+      needs.coverage.result == 'success') || (needs.ci_change_scope.outputs.rust ==
+      'false' && needs.fmt.result == 'skipped' && needs.feature-matrix.result == 'skipped'
+      && needs.test.result == 'skipped' && needs.test-shards.result == 'skipped' &&
+      needs.clippy.result == 'skipped' && needs.coverage.result == 'skipped')) &&
+      (needs.ci_change_scope.outputs.rust == 'true' || github.event_name !=
+      'pull_request'))) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -1431,8 +1458,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          listing="$(gh api --method GET "repos/${GITHUB_REPOSITORY}/actions/artifacts" -f name="cargo-crap-baseline-${GITHUB_SHA}" -f per_page=100)"
-          live="$(jq '[.artifacts[] | select(.expired != true)] | length' <<< "${listing}")"
+          listing="$(gh api --method GET --paginate "repos/${GITHUB_REPOSITORY}/actions/artifacts" -f name="cargo-crap-baseline-${GITHUB_SHA}" -f per_page=100)"
+          # Count what the resolver would take, with its filters.
+          live="$(jq --slurp --arg sha "${GITHUB_SHA}" 'if length == 0 then "no listing" else [.[].artifacts[] | select(.expired == false) | select(.workflow_run.head_branch == "main") | select(.workflow_run.head_sha == $sha) | select(.workflow_run.head_repository_id == .workflow_run.repository_id)] | length end' <<< "${listing}")"
           if [[ "${live}" == "0" ]]; then
             echo 'publish=true' >> "${GITHUB_OUTPUT}"
           fi
@@ -2480,7 +2508,7 @@ jobs:
                   "plugin-component-fixtures", "third-party-notices", "fmt",
                   "feature-matrix", "test", "test-shard", "test-shards", "clippy",
                   "rustdoc", "reference-evaluator-release",
-                  "materialize-conformance-bundles", "audit", "ledger-windows",
+                  "audit", "ledger-windows",
                   "docker-build", "world-client-wasm", "world-client-browser-parity",
                   "asan-build", "asan", "static-launcher", "credential-custody"
                 ] else [] end)
