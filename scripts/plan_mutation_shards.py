@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Split the mutants the diff selects into shards that each respect packages.
+"""Split the mutants the diff selects into shards of single-package runs.
 
 A shard's unmutated baseline tests every package it mutates under one per-test
-timeout, so each cargo-mutants run takes a slice of exactly one package. `plan`
-publishes the mutant total and digest, the shard count and the matrix. `verify`
+timeout, so each cargo-mutants run takes a slice of exactly one package. A shard
+may hold runs of several packages. `plan` publishes the mutant total and digest, the shard count and the matrix. `verify`
 lets a shard confirm, with the same listing command, that it cuts the planned
 mutants, and writes its package slices. Anything this script does not recognise
 is an error.
@@ -19,7 +19,12 @@ import re
 import subprocess
 import sys
 
-MUTANTS_PER_SLICE = 10
+# Loads are counted in mutants. A run spends about 260 s on its build and
+# baseline before its first mutant and a caught mutant takes 25 to 64 s, so a
+# run weighs six mutants.
+RUN_WEIGHT = 6
+# The planner does not split finer than a run of this many mutants.
+MUTANTS_PER_SHARD = 10
 MAX_SHARDS = 16
 PACKAGE_NAME = re.compile(r"[A-Za-z0-9_-]+")
 # cargo-mutants 27.1.0 exits 0 with an empty stdout and one of these lines on
@@ -49,40 +54,46 @@ def selection_arguments(diff: str, package: str | None = None) -> list[str]:
     ]
 
 
-def pack_shards(mutants: list[tuple[str, str]]) -> list[list[tuple[str, int, int]]]:
-    """Give each shard its (package, slice, slices) runs."""
-    counts: dict[str, int] = {}
-    for package, _ in mutants:
-        counts[package] = counts.get(package, 0) + 1
-
-    def slices(count: int, size: int) -> int:
-        return (count + size - 1) // size
-
-    # With at most sixteen packages, the smallest slice that gives every slice
-    # its own shard. With more, packages have to share a shard.
-    size = MUTANTS_PER_SLICE
-    if len(counts) <= MAX_SHARDS:
-        while sum(slices(count, size) for count in counts.values()) > MAX_SHARDS:
-            size += 1
-    else:
-        size = max(size, slices(len(mutants), MAX_SHARDS))
+def first_fit(
+    counts: dict[str, int], capacity: int,
+) -> list[list[tuple[str, int, int]]]:
+    """Pack equal slices of each package into shards of at most `capacity`."""
     units = []
     for package, count in counts.items():
-        of = slices(count, size)
-        chunk = slices(count, of)
+        room = capacity - RUN_WEIGHT
+        of = (count + room - 1) // room
+        chunk = (count + of - 1) // of
         for index in range(of):
-            weight = min(chunk, count - index * chunk)
+            weight = RUN_WEIGHT + min(chunk, count - index * chunk)
             units.append((weight, package, index, of))
-    shards: list[list[tuple[str, int, int]]] = [
-        [] for _ in range(min(MAX_SHARDS, len(units)))
-    ]
-    loads = [0] * len(shards)
+    shards: list[list[tuple[str, int, int]]] = []
+    loads: list[int] = []
     for weight, package, index, of in sorted(
         units, key=lambda unit: (-unit[0], unit[1], unit[2]),
     ):
-        lightest = loads.index(min(loads))
-        shards[lightest].append((package, index, of))
-        loads[lightest] += weight
+        shard = next(
+            (i for i, load in enumerate(loads) if load + weight <= capacity),
+            len(loads),
+        )
+        if shard == len(loads):
+            shards.append([])
+            loads.append(0)
+        shards[shard].append((package, index, of))
+        loads[shard] += weight
+    return shards
+
+
+def pack_shards(mutants: list[tuple[str, str]]) -> list[list[tuple[str, int, int]]]:
+    """Give each shard its (package, slice, slices) runs.
+
+    The capacity is the smallest one at which sixteen shards are enough.
+    """
+    counts: dict[str, int] = {}
+    for package, _ in mutants:
+        counts[package] = counts.get(package, 0) + 1
+    capacity = RUN_WEIGHT + MUTANTS_PER_SHARD
+    while len(shards := first_fit(counts, capacity)) > MAX_SHARDS:
+        capacity += 1
     return shards
 
 

@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import random
 import shlex
 import subprocess
 import sys
@@ -95,12 +96,12 @@ VERIFY_RUN = """python3 scripts/plan_mutation_shards.py verify \\
   --shard "${{ matrix.shard }}" \\
   --assignments "${RUNNER_TEMP}/mutation-assignments"
 """
-PLANNER_SHA256 = "01fa0b583172a3a9f08a2031d1a9415b6ee216f71627d11302a80965b0b415be"
+PLANNER_SHA256 = "3e176c0d1607712bd9b565d30d6e05f05fc9f33e42512e01a9bdf4b5588ef581"
 CANARY_SCRIPT_SHA256 = "63b2cd804a68009427485f06dc24a7880cabda0968e9a8fdb104c55d89cb6792"
 # Pin the complete reviewed parsed program, including comments and heredoc data.
 # This policy snapshot is not a shell-semantics oracle; digest changes need review.
 MUTATION_RUN_SHA256 = (
-    "3b4502734d21c6ef59c7a886190ee850141e8127fbaf0d869a74c5c6b74caa60"
+    "4eb44da077ab158c886c0262b5b6cb453553cf893e254027e2c5d1e230dc2dc4"
 )
 SHARED_HARNESS_ARGS = [
     "--workspace", "--all-features", "--no-shuffle", "--baseline", "run",
@@ -1123,15 +1124,38 @@ class ShardPlannerTests(unittest.TestCase):
         )
         return shards
 
-    def test_plan_covers_every_mutant_once_within_sixteen_shards(self) -> None:
-        for total in (*range(1, 400), 1038):
-            with self.subTest(total=total):
-                self.check_plan({"a": total})
-                self.check_plan({"a": total, "b": 1, "c": total // 2 + 1})
-        for packages in (2, 15, 16, 17, 43):
-            for size in (1, 10, 11, 70):
-                with self.subTest(packages=packages, size=size):
-                    self.check_plan({f"p{index}": size + index for index in range(packages)})
+    @staticmethod
+    def load(runs: list[tuple[str, int, int]], counts: dict[str, int]) -> int:
+        """A shard's weight: six mutants per run, plus its mutants."""
+        return sum(
+            6 + len(range(counts[package])[
+                index * -(-counts[package] // of):
+                (index + 1) * -(-counts[package] // of)
+            ])
+            for package, index, of in runs
+        )
+
+    def largest_load(self, counts: dict[str, int]) -> int:
+        shards = self.check_plan(counts)
+        return max(self.load(runs, counts) for runs in shards)
+
+    def test_small_packages_share_shards_beside_big_ones(self) -> None:
+        for name, counts, shards, largest in (
+            ("one big, fifteen small",
+             {"big": 150, **{f"p{i:02d}": 1 for i in range(15)}}, 15, 21),
+            ("two big, fourteen small",
+             {"a": 60, "b": 60, **{f"p{i:02d}": 2 for i in range(14)}}, 15, 21),
+            ("one package", {"a": 150}, 15, 16),
+            ("one large package", {"a": 1038}, 16, 71),
+            ("eighteen packages", {f"p{i:02d}": 5 for i in range(18)}, 9, 22),
+            ("forty-three packages", {f"p{i:02d}": 1 for i in range(43)}, 15, 21),
+        ):
+            with self.subTest(case=name):
+                plan = self.check_plan(counts)
+                self.assertEqual(
+                    (len(plan), max(self.load(runs, counts) for runs in plan)),
+                    (shards, largest),
+                )
 
     def test_one_package_takes_one_shard_per_ten_mutants_up_to_sixteen(self) -> None:
         for total, shards in (
@@ -1141,16 +1165,21 @@ class ShardPlannerTests(unittest.TestCase):
             with self.subTest(total=total):
                 self.assertEqual(len(self.check_plan({"a": total})), shards)
 
-    def test_shards_share_no_run_and_packages_share_no_shard(self) -> None:
-        shards = self.check_plan({"gateway": 40, "core": 10, "store": 20, "time": 1})
-        self.assertEqual(len(shards), 8)
-        self.assertEqual([len(runs) for runs in shards], [1] * 8)
-
-    def test_more_than_sixteen_packages_share_shards_evenly(self) -> None:
-        counts = {f"p{index:02d}": 3 for index in range(20)}
-        shards = self.check_plan(counts)
-        self.assertEqual(len(shards), 16)
-        self.assertEqual(sorted(len(runs) for runs in shards), [1] * 12 + [2] * 4)
+    def test_random_mixes_are_covered_once_under_the_stated_bound(self) -> None:
+        generator = random.Random(1901)
+        for trial in range(1500):
+            counts = {
+                f"p{index:02d}": generator.choice(
+                    (1, 2, 9, 10, 11, generator.randint(1, 60), generator.randint(1, 400)),
+                )
+                for index in range(generator.randint(1, 45))
+            }
+            total, packages = sum(counts.values()), len(counts)
+            # First fit opens a seventeenth shard only if the weights exceed
+            # eight capacities, which they cannot from this capacity on.
+            bound = max(18, -(-(3 * total + 12 * packages) // 16))
+            with self.subTest(trial=trial, counts=counts):
+                self.assertLessEqual(self.largest_load(counts), bound)
 
     def test_plan_publishes_the_listing_and_the_matrix(self) -> None:
         mutants = mutants_of(("a", 11), ("b", 1))
@@ -1211,6 +1240,23 @@ class ShardPlannerTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertEqual(outputs, {})
 
+    def test_shards_together_write_every_planned_run(self) -> None:
+        counts = {f"p{index:02d}": 3 for index in range(19)}
+        mutants = mutants_of(*counts.items())
+        planned = PLANNER.pack_shards(mutants)
+        self.assertTrue(any(len(runs) > 1 for runs in planned))
+        written = []
+        for shard in range(len(planned)):
+            result, _, _, assignments = self.run_planner(
+                ["verify", "--diff", "changes.diff", "--total", str(len(mutants)),
+                 "--digest", PLANNER.digest_of(mutants),
+                 "--shards", str(len(planned)), "--shard", str(shard)],
+                listing(mutants),
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            written += assignments.splitlines()
+        self.assertEqual(sorted(written), [f"{package} 0 1" for package in counts])
+
     def test_shard_confirms_the_plan_and_each_package_listing(self) -> None:
         mutants = mutants_of(("a", 11), ("b", 2))
         planned = PLANNER.digest_of(mutants)
@@ -1232,8 +1278,10 @@ class ShardPlannerTests(unittest.TestCase):
             status, written, argv = verify(shard=shard)
             self.assertEqual(status, 0)
             runs += written.splitlines()
-            package = written.split()[0]
-            self.assertEqual(argv[1][3:5], ["--package", package])
+            self.assertEqual(
+                sorted({call[4] for call in argv[1:]}),
+                sorted({line.split()[0] for line in written.splitlines()}),
+            )
         self.assertEqual(sorted(runs), ["a 0 2", "a 1 2", "b 0 1"])
         same_size = mutants_of(("a", 11)) + [("b", "other 0"), ("b", "other 1")]
         for name, rejected in (
@@ -1262,7 +1310,7 @@ class ShardRunTests(unittest.TestCase):
 
     def run_step(
         self, assignments: str | None, statuses: dict[str, int],
-    ) -> tuple[int, list[str]]:
+    ) -> tuple[int, list[str], list[str]]:
         workflow = yaml.safe_load(
             (ROOT / ".github/workflows/mutation.yml").read_text(encoding="utf-8")
         )
@@ -1283,7 +1331,7 @@ class ShardRunTests(unittest.TestCase):
                 "#!/usr/bin/env bash\n"
                 # `timeout --foreground Ns cargo mutants --package P ... --shard S`
                 'package="$6"\n'
-                'while [[ "$1" != --shard ]]; do shift; done\n'
+                'while [[ "$1" != --shard ]]; do shift || exit 99; done\n'
                 f'echo "$package $2" >> "{root}/calls"\n'
                 f'case "$package $2" in\n{table}    *) exit 0 ;;\nesac\n',
                 encoding="utf-8",
@@ -1296,28 +1344,43 @@ class ShardRunTests(unittest.TestCase):
             })
             result = subprocess.run(
                 ["bash", "-e", "-c", run.replace("${{ runner.temp }}", temporary)],
-                capture_output=True, check=False, env=env, cwd=temporary,
+                capture_output=True, text=True, check=False, env=env, cwd=temporary,
             )
             calls = root / "calls"
             return result.returncode, (
                 calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
-            )
+            ), result.stdout.splitlines()
 
     def test_runs_every_package_slice_and_keeps_the_first_failure(self) -> None:
         assignments = "a 0 2\na 1 2\nb 0 1\n"
         every = ["a 0/2", "a 1/2", "b 0/1"]
-        self.assertEqual(self.run_step(assignments, {}), (0, every))
-        self.assertEqual(self.run_step(assignments, {"a 0/2": 2, "b 0/1": 4}), (2, every))
-        self.assertEqual(self.run_step(assignments, {"a 1/2": 4}), (4, every))
-        self.assertEqual(self.run_step(assignments, {"b 0/1": 3}), (3, every))
-        self.assertEqual(self.run_step(assignments, {"a 1/2": 124}), (124, every[:2]))
+        for statuses, status, ran in (
+            ({}, 0, every),
+            ({"a 0/2": 2, "b 0/1": 4}, 2, every),
+            ({"a 1/2": 4}, 4, every),
+            ({"b 0/1": 3}, 3, every),
+            ({"a 1/2": 124}, 124, every[:2]),
+            ({"a 0/2": 2, "a 1/2": 124}, 124, every[:2]),
+        ):
+            with self.subTest(statuses=statuses):
+                self.assertEqual(self.run_step(assignments, statuses)[:2], (status, ran))
+
+    def test_names_each_slice_and_those_not_run_after_a_watchdog_stop(self) -> None:
+        _, _, output = self.run_step(
+            "a 0 2\na 1 2\nb 0 1\n", {"a 0/2": 2, "a 1/2": 124},
+        )
+        self.assertEqual(output[-4:], [
+            "a 0/2: exit 2", "a 1/2: exit 124", "b 0/1: not run",
+            "First failure: a 0/2",
+        ])
 
     def test_fails_without_a_slice_to_run(self) -> None:
         for assignments in (None, ""):
             with self.subTest(assignments=assignments):
-                status, calls = self.run_step(assignments, {})
+                status, calls, _ = self.run_step(assignments, {})
                 self.assertNotEqual(status, 0)
                 self.assertEqual(calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()
