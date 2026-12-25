@@ -184,6 +184,7 @@ fn frontier_bytes_expose_verified_digests() {
     assert_eq!(frontier.as_bytes(), bytes.as_slice());
     assert_eq!(frontier.digest(), trailing_digest(&bytes));
     assert_eq!(frontier.plan_digest(), hash(5));
+    assert_eq!(frontier.parent_cut_digest(), hash(2));
     assert_eq!(frontier.dependency_graph_digest(), hash(6));
 }
 
@@ -1076,6 +1077,11 @@ impl CounterfactualStorePortV1 for FakeStore {
             .get(&at.generation)
             .map(|record| CounterfactualGenerationReceiptV1::from_record(&SEAL, *record))
             .transpose()
+    }
+
+    fn last_committed_tick(&self, at: ForkGenerationV1) -> Result<Option<u64>, StoreError> {
+        self.committed_generation_receipt(at)
+            .map(|receipt| receipt.map(|receipt| receipt.first_tick()))
     }
 
     fn read_generation_artifact(
