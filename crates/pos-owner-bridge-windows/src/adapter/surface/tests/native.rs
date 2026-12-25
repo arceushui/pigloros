@@ -59,6 +59,7 @@ pub(in crate::adapter) struct Factory {
     pub(super) exit_code: Cell<Option<u32>>,
     pub(in crate::adapter) preload_owners: Cell<bool>,
     pub(in crate::adapter) renderer_presence: Cell<Option<crate::RendererPresence>>,
+    pub(in crate::adapter) loaded_presence: Cell<Option<crate::RendererPresence>>,
     pub(in crate::adapter) pending_browser: Cell<Option<pos_owner_bridge::ProcessIdentity>>,
     pub(super) client: Cell<ClientBounds>,
     clock: FakeClock,
@@ -99,6 +100,7 @@ impl Factory {
             exit_code: Cell::new(None),
             preload_owners: Cell::new(false),
             renderer_presence: Cell::new(None),
+            loaded_presence: Cell::new(None),
             pending_browser: Cell::new(None),
             client: Cell::new(ClientBounds {
                 left: 0,
@@ -268,7 +270,17 @@ impl NativeOperations for Session {
 
     fn loaded_renderer_presence(&self) -> Result<crate::RendererPresence, ()> {
         self.check("loaded_renderer_presence").map_err(|_| ())?;
-        self.factory.renderer_presence.get().ok_or(())
+        // Callbacks that the real query could dispatch while it waits.
+        match self.factory.failure.get() {
+            Some("loaded_presence_event") => {
+                if let Some(sink) = self.factory.sink.borrow().clone() {
+                    let _action = sink.event(crate::NativeEvent::NewWindow);
+                }
+            }
+            Some("loaded_presence_window") => self.factory.window_exists.set(false),
+            _ => {}
+        }
+        self.factory.loaded_presence.get().ok_or(())
     }
 
     fn retained_exit_membership(&self, handle: &dyn crate::RetainedExitHandle) -> Result<(), ()> {

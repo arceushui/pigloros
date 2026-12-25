@@ -8,8 +8,8 @@ use pos_owner_bridge::ProcessIdentity;
 use pos_owner_bridge_codec::ImagePathSha256;
 
 use super::{
-    browser_candidate_from_observations, check_pre_close_identity, hosting_snapshot, page_loaded,
-    renderer_presence_from_observations, select, verified_exit_observation,
+    browser_candidate_from_observations, check_pre_close_identity, page_loaded,
+    renderer_presence_from_observations, required_state, select, verified_exit_observation,
     without_frameless_renderers, write_exit_query_failure, COREWEBVIEW2_PROCESS_KIND,
     COREWEBVIEW2_PROCESS_KIND_BROWSER, COREWEBVIEW2_PROCESS_KIND_RENDERER,
 };
@@ -477,23 +477,6 @@ fn candidate_refuses_failed_absent_or_changed_second_identity_and_image() {
 }
 
 #[test]
-fn modeled_frameless_renderers_are_not_fault_targets() {
-    let browser = (11, COREWEBVIEW2_PROCESS_KIND_BROWSER);
-    let main = (12, COREWEBVIEW2_PROCESS_KIND_RENDERER);
-    let spare = (13, COREWEBVIEW2_PROCESS_KIND_RENDERER);
-    let all = vec![browser, spare, main];
-    assert_eq!(
-        without_frameless_renderers(all.clone(), Some(&[12])),
-        vec![browser, main]
-    );
-    assert_eq!(
-        without_frameless_renderers(all.clone(), Some(&[])),
-        vec![browser]
-    );
-    assert_eq!(without_frameless_renderers(all.clone(), None), all);
-}
-
-#[test]
 fn modeled_frame_hosts_are_read_only_once_the_page_loaded() {
     use crate::ProcessFaultLifecycle as Lifecycle;
     for lifecycle in [
@@ -521,65 +504,68 @@ fn modeled_frame_hosts_are_read_only_once_the_page_loaded() {
 }
 
 #[test]
-fn modeled_renderer_that_appears_between_observations_is_refused() {
-    let first = (12, COREWEBVIEW2_PROCESS_KIND_RENDERER);
-    let new = (13, COREWEBVIEW2_PROCESS_KIND_RENDERER);
-    let order = RefCell::new(Vec::new());
-    let observe = |entries: Vec<(u32, COREWEBVIEW2_PROCESS_KIND)>, hosts: Vec<u32>| {
-        hosting_snapshot(
-            || {
-                order.borrow_mut().push("snapshot");
-                Ok(entries)
-            },
-            || {
-                order.borrow_mut().push("hosts");
-                Ok(Some(hosts))
-            },
-        )
-    };
-    let before = observe(vec![first], vec![12]);
-    let after = observe(vec![first, new], vec![12, 13]);
-    assert_eq!(
-        before.and_then(|entries| select(&entries, COREWEBVIEW2_PROCESS_KIND_RENDERER)),
-        Ok(12)
-    );
-    assert!(after
-        .and_then(|entries| select(&entries, COREWEBVIEW2_PROCESS_KIND_RENDERER))
-        .is_err());
-    assert_eq!(*order.borrow(), ["snapshot", "hosts", "snapshot", "hosts"]);
-    assert!(hosting_snapshot(|| Err(()), || Ok(None)).is_err());
-    assert!(hosting_snapshot(|| Ok(vec![first]), || Err(())).is_err());
+fn modeled_frameless_renderers_leave_one_snapshot_and_hosting_ones_stay() {
+    let entries = vec![
+        (11, COREWEBVIEW2_PROCESS_KIND_BROWSER),
+        (12, COREWEBVIEW2_PROCESS_KIND_RENDERER),
+        (13, COREWEBVIEW2_PROCESS_KIND_RENDERER),
+    ];
+    let one = without_frameless_renderers(entries.clone(), &[11, 13]);
+    assert_eq!(one, entries[..2]);
+    assert_eq!(select(&one, COREWEBVIEW2_PROCESS_KIND_RENDERER), Ok(12));
+    let two = without_frameless_renderers(entries.clone(), &[]);
+    assert!(select(&two, COREWEBVIEW2_PROCESS_KIND_RENDERER).is_err());
 }
 
 #[test]
-fn modeled_loaded_presence_counts_only_frame_hosting_renderers() {
+fn modeled_second_hosting_renderer_in_the_later_snapshot_is_refused() {
     let expected = identity();
     let renderer = ProcessIdentity {
         browser_pid: 12,
         ..expected
     };
-    let presence = |hosts: Option<&[u32]>| {
+    let one = vec![
+        (11, COREWEBVIEW2_PROCESS_KIND_BROWSER),
+        (12, COREWEBVIEW2_PROCESS_KIND_RENDERER),
+    ];
+    let mut two = one.clone();
+    two.push((13, COREWEBVIEW2_PROCESS_KIND_RENDERER));
+    let presence = |later: Vec<(u32, COREWEBVIEW2_PROCESS_KIND)>| {
+        let mut observations = [one.clone(), later].into_iter();
         renderer_presence_from_observations(
             expected,
-            || {
-                hosting_snapshot(
-                    || {
-                        Ok(vec![
-                            (11, COREWEBVIEW2_PROCESS_KIND_BROWSER),
-                            (12, COREWEBVIEW2_PROCESS_KIND_RENDERER),
-                            (13, COREWEBVIEW2_PROCESS_KIND_RENDERER),
-                        ])
-                    },
-                    || Ok(hosts.map(<[u32]>::to_vec)),
-                )
-            },
+            || observations.next().ok_or(()),
             |pid| {
                 let observed = if pid == 11 { expected } else { renderer };
                 Ok(Some((observed, PathBuf::from("owned-browser"))))
             },
         )
     };
-    assert_eq!(presence(Some(&[12])), Ok(crate::RendererPresence::Unique));
-    assert_eq!(presence(Some(&[])), Ok(crate::RendererPresence::Absent));
-    assert!(presence(None).is_err());
+    assert_eq!(presence(one.clone()), Ok(crate::RendererPresence::Unique));
+    assert!(presence(two).is_err());
+}
+
+#[test]
+fn modeled_faults_require_the_buffer_state_they_were_admitted_in() {
+    use crate::ProcessFaultLifecycle as Lifecycle;
+    use pos_owner_bridge_codec::ControlState;
+    for (lifecycle, state) in [
+        (Lifecycle::PostedReceipt, Some(ControlState::Received)),
+        (Lifecycle::PostedEmpty, Some(ControlState::Empty)),
+        (
+            Lifecycle::PostedRetry(crate::RetryPoint::Second),
+            Some(ControlState::Empty),
+        ),
+        (Lifecycle::PostedWriting, Some(ControlState::Writing)),
+        (Lifecycle::PostedReady, Some(ControlState::Ready)),
+        (Lifecycle::PostedConsuming, Some(ControlState::Consuming)),
+        (
+            Lifecycle::ReleasingSuccess,
+            Some(ControlState::ReleaseRequested),
+        ),
+        (Lifecycle::Quarantined, None),
+        (Lifecycle::BeforeRecord, None),
+    ] {
+        assert_eq!(required_state(lifecycle), state);
+    }
 }

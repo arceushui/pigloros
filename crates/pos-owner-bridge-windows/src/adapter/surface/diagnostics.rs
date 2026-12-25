@@ -16,6 +16,8 @@ impl Surface {
     pub(in crate::adapter) fn quarantined_fault_state(
         &mut self,
     ) -> Result<crate::ProcessExitState, ()> {
+        // Reading the presence dispatches messages, so every check follows it.
+        let renderer = self.native.loaded_renderer_presence();
         if self.ownership != Ownership::Controller
             || self.close != CloseState::Idle
             || self.failed_open
@@ -30,7 +32,7 @@ impl Surface {
             || self.native.buffer_close_uncertain()
             || !self.native.preload_fault_owners_retained()
             || !self.native.window().is_ok_and(|window| window.exists)
-            || self.native.loaded_renderer_presence() != Ok(crate::RendererPresence::Unique)
+            || renderer != Ok(crate::RendererPresence::Unique)
         {
             return Err(());
         }

@@ -15,11 +15,13 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use pos_owner_bridge::ProcessIdentity;
+use pos_owner_bridge_codec::ControlState;
 use webview2_com::GetProcessExtendedInfosCompletedHandler;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2Environment, ICoreWebView2Environment13, ICoreWebView2Environment8,
-    ICoreWebView2ProcessExtendedInfoCollection, COREWEBVIEW2_PROCESS_KIND,
-    COREWEBVIEW2_PROCESS_KIND_BROWSER, COREWEBVIEW2_PROCESS_KIND_RENDERER,
+    ICoreWebView2ProcessExtendedInfoCollection, ICoreWebView2ProcessInfo,
+    COREWEBVIEW2_PROCESS_KIND, COREWEBVIEW2_PROCESS_KIND_BROWSER,
+    COREWEBVIEW2_PROCESS_KIND_RENDERER,
 };
 use windows::core::Interface;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -161,37 +163,49 @@ fn candidates(
     for index in 0..count {
         // SAFETY: index is within the checked collection count on the creating STA.
         let info = unsafe { collection.GetValueAtIndex(index) }.map_err(|_| ())?;
-        let mut pid = 0;
-        let mut kind = COREWEBVIEW2_PROCESS_KIND::default();
-        // SAFETY: live item and distinct initialized output pointers.
-        unsafe { info.ProcessId(&raw mut pid) }.map_err(|_| ())?;
-        // SAFETY: live item and initialized unique kind output.
-        unsafe { info.Kind(&raw mut kind) }.map_err(|_| ())?;
-        let pid = u32::try_from(pid).ok().filter(|pid| *pid != 0).ok_or(())?;
-        if entries.iter().any(|(existing, _)| *existing == pid) {
-            return Err(());
-        }
-        entries.push((pid, kind));
+        push_process(&mut entries, &info)?;
     }
     Ok(entries)
 }
 
-fn frame_hosts(collection: &ICoreWebView2ProcessExtendedInfoCollection) -> Result<Vec<u32>, ()> {
+/// Append one process, refusing a zero or repeated PID, and return its PID.
+fn push_process(
+    entries: &mut Vec<(u32, COREWEBVIEW2_PROCESS_KIND)>,
+    info: &ICoreWebView2ProcessInfo,
+) -> Result<u32, ()> {
+    let mut pid = 0;
+    let mut kind = COREWEBVIEW2_PROCESS_KIND::default();
+    // SAFETY: live item and distinct initialized output pointers.
+    unsafe { info.ProcessId(&raw mut pid) }.map_err(|_| ())?;
+    // SAFETY: live item and initialized unique kind output.
+    unsafe { info.Kind(&raw mut kind) }.map_err(|_| ())?;
+    let pid = u32::try_from(pid).ok().filter(|pid| *pid != 0).ok_or(())?;
+    if entries.iter().any(|(existing, _)| *existing == pid) {
+        return Err(());
+    }
+    entries.push((pid, kind));
+    Ok(pid)
+}
+
+/// Every process of one completed collection, without the renderers that host
+/// no frame.
+fn frame_hosting_processes(
+    collection: &ICoreWebView2ProcessExtendedInfoCollection,
+) -> Result<Vec<(u32, COREWEBVIEW2_PROCESS_KIND)>, ()> {
     let mut count = 0;
     // SAFETY: the completed collection is live and count is a unique output.
     unsafe { collection.Count(&raw mut count) }.map_err(|_| ())?;
     if count > 64 {
         return Err(());
     }
-    let mut hosts = Vec::new();
+    let mut entries = Vec::new();
+    let mut frameless = Vec::new();
     for index in 0..count {
         // SAFETY: index is within the checked collection count on the creating STA.
         let extended = unsafe { collection.GetValueAtIndex(index) }.map_err(|_| ())?;
         // SAFETY: live completed item on its creating STA.
         let info = unsafe { extended.ProcessInfo() }.map_err(|_| ())?;
-        let mut pid = 0;
-        // SAFETY: live item and initialized unique output.
-        unsafe { info.ProcessId(&raw mut pid) }.map_err(|_| ())?;
+        let pid = push_process(&mut entries, &info)?;
         // SAFETY: live completed item on its creating STA.
         let frames = unsafe { extended.AssociatedFrameInfos() }.map_err(|_| ())?;
         // SAFETY: live frame collection on its creating STA.
@@ -199,19 +213,20 @@ fn frame_hosts(collection: &ICoreWebView2ProcessExtendedInfoCollection) -> Resul
         let mut current = windows::core::BOOL::default();
         // SAFETY: live iterator and initialized unique output.
         unsafe { iterator.HasCurrent(&raw mut current) }.map_err(|_| ())?;
-        if current.as_bool() {
-            hosts.push(u32::try_from(pid).map_err(|_| ())?);
+        if !current.as_bool() {
+            frameless.push(pid);
         }
     }
-    Ok(hosts)
+    Ok(without_frameless_renderers(entries, &frameless))
 }
 
-/// The processes that currently host a frame, read while `valid` holds.
-fn query_frame_hosts(
+/// One snapshot of the processes and the frames they host, read while `valid`
+/// holds. It dispatches this STA's messages while waiting.
+fn query_hosting_processes(
     environment: &ICoreWebView2Environment,
     token: &super::pump::StaToken,
     valid: &dyn Fn() -> bool,
-) -> Result<Vec<u32>, ()> {
+) -> Result<Vec<(u32, COREWEBVIEW2_PROCESS_KIND)>, ()> {
     let environment: ICoreWebView2Environment13 = environment.cast().map_err(|_| ())?;
     let result = Rc::new(RefCell::new(None));
     let completed = Rc::clone(&result);
@@ -221,7 +236,7 @@ fn query_frame_hosts(
                 status
                     .map_err(|_| ())
                     .and_then(|()| collection.ok_or(()))
-                    .and_then(|collection| frame_hosts(&collection)),
+                    .and_then(|collection| frame_hosting_processes(&collection)),
             );
             Ok(())
         }));
@@ -231,10 +246,10 @@ fn query_frame_hosts(
     result.take().ok_or(())?
 }
 
-/// Lifecycles reached only after the fixture page loaded. Frame hosts are read
-/// for these alone: reading them dispatches messages, which could let a page
-/// that is still loading pass its fault point. Shared-buffer states are
-/// rechecked afterwards.
+/// Lifecycles reached only after the fixture page loaded. The frame-hosting
+/// snapshot is read for these alone: reading it dispatches messages, which could
+/// let a page that is still loading pass its fault point. What was admitted
+/// before is checked again afterwards.
 const fn page_loaded(lifecycle: crate::ProcessFaultLifecycle) -> bool {
     use crate::ProcessFaultLifecycle as Lifecycle;
     matches!(
@@ -250,43 +265,28 @@ const fn page_loaded(lifecycle: crate::ProcessFaultLifecycle) -> bool {
     )
 }
 
-/// With known frame hosts, drop every other renderer.
+/// Drop the renderers listed as hosting no frame; every other process stays.
 fn without_frameless_renderers(
     mut entries: Vec<(u32, COREWEBVIEW2_PROCESS_KIND)>,
-    hosts: Option<&[u32]>,
+    frameless: &[u32],
 ) -> Vec<(u32, COREWEBVIEW2_PROCESS_KIND)> {
     entries.retain(|(pid, kind)| {
-        *kind != COREWEBVIEW2_PROCESS_KIND_RENDERER || hosts.is_none_or(|hosts| hosts.contains(pid))
+        *kind != COREWEBVIEW2_PROCESS_KIND_RENDERER || !frameless.contains(pid)
     });
     entries
 }
 
-/// A process snapshot, then the frame hosts read for that same snapshot, so a
-/// renderer it lists is never judged by hosts read before it started.
-fn hosting_snapshot(
-    snapshot: impl FnOnce() -> Result<Vec<(u32, COREWEBVIEW2_PROCESS_KIND)>, ()>,
-    hosts: impl FnOnce() -> Result<Option<Vec<u32>>, ()>,
-) -> Result<Vec<(u32, COREWEBVIEW2_PROCESS_KIND)>, ()> {
-    let entries = snapshot()?;
-    Ok(without_frameless_renderers(entries, hosts()?.as_deref()))
-}
-
-/// The processes eligible for the declared fault, observed now.
+/// The processes eligible for the declared fault, from one snapshot.
 fn fault_snapshot(
     environment: &ICoreWebView2Environment,
     authority: &crate::FaultAuthority,
     token: &super::pump::StaToken,
 ) -> Result<Vec<(u32, COREWEBVIEW2_PROCESS_KIND)>, ()> {
-    let queried =
-        authority.target() == ProcessFaultTarget::Renderer && page_loaded(authority.lifecycle());
-    hosting_snapshot(
-        || candidates(environment),
-        || {
-            queried
-                .then(|| query_frame_hosts(environment, token, &|| authority.valid()))
-                .transpose()
-        },
-    )
+    if authority.target() == ProcessFaultTarget::Renderer && page_loaded(authority.lifecycle()) {
+        query_hosting_processes(environment, token, &|| authority.valid())
+    } else {
+        candidates(environment)
+    }
 }
 
 fn select_optional(
@@ -465,12 +465,7 @@ pub(super) fn loaded_renderer_presence(
     let valid = || started.elapsed() < std::time::Duration::from_secs(1);
     renderer_presence_from_observations(
         expected,
-        || {
-            hosting_snapshot(
-                || candidates(environment),
-                || query_frame_hosts(environment, token, &valid).map(Some),
-            )
-        },
+        || query_hosting_processes(environment, token, &valid),
         super::process::inspect,
     )
 }
@@ -726,29 +721,33 @@ fn fault_target_changed(
     )
 }
 
+/// The shared-buffer state a fault at this lifecycle was admitted in.
+const fn required_state(lifecycle: crate::ProcessFaultLifecycle) -> Option<ControlState> {
+    use crate::ProcessFaultLifecycle as Lifecycle;
+    match lifecycle {
+        Lifecycle::PostedReceipt => Some(ControlState::Received),
+        Lifecycle::PostedEmpty | Lifecycle::PostedRetry(_) => Some(ControlState::Empty),
+        Lifecycle::PostedWriting => Some(ControlState::Writing),
+        Lifecycle::PostedReady => Some(ControlState::Ready),
+        Lifecycle::PostedConsuming => Some(ControlState::Consuming),
+        Lifecycle::ReleasingSuccess => Some(ControlState::ReleaseRequested),
+        Lifecycle::Quarantined
+        | Lifecycle::BeforeRecord
+        | Lifecycle::AwaitingLoad
+        | Lifecycle::Navigating
+        | Lifecycle::AwaitingExitSuccess
+        | Lifecycle::RecordlessOpening
+        | Lifecycle::PendingOpening => None,
+    }
+}
+
 fn posted_state_differs(
     authority: &crate::FaultAuthority,
     buffers: Option<&super::buffers::Pair>,
 ) -> Result<bool, ()> {
-    Ok(match authority.lifecycle() {
-        crate::ProcessFaultLifecycle::PostedEmpty
-        | crate::ProcessFaultLifecycle::PostedRetry(_) => {
-            buffers.ok_or(())?.load_state().map_err(|_| ())?
-                != pos_owner_bridge_codec::ControlState::Empty as u32
-        }
-        crate::ProcessFaultLifecycle::PostedWriting => {
-            buffers.ok_or(())?.load_state().map_err(|_| ())?
-                != pos_owner_bridge_codec::ControlState::Writing as u32
-        }
-        crate::ProcessFaultLifecycle::PostedReady => {
-            buffers.ok_or(())?.load_state().map_err(|_| ())?
-                != pos_owner_bridge_codec::ControlState::Ready as u32
-        }
-        crate::ProcessFaultLifecycle::PostedConsuming => {
-            buffers.ok_or(())?.load_state().map_err(|_| ())?
-                != pos_owner_bridge_codec::ControlState::Consuming as u32
-        }
-        _ => false,
+    Ok(match required_state(authority.lifecycle()) {
+        Some(state) => buffers.ok_or(())?.load_state().map_err(|_| ())? != state as u32,
+        None => false,
     })
 }
 
@@ -768,6 +767,7 @@ pub(super) fn inject(
     buffers: Option<&super::buffers::Pair>,
     pending_controller: Option<&super::creation::ControllerCreation>,
     token: &super::pump::StaToken,
+    still_admitted: &dyn Fn() -> bool,
 ) -> Result<Box<dyn ProcessFaultHandle>, ()> {
     if !authority.valid() {
         return Err(());
@@ -784,6 +784,7 @@ pub(super) fn inject(
     )?;
     if changed
         || !authority.valid()
+        || (page_loaded(authority.lifecycle()) && !still_admitted())
         || posted_state_differs(authority, buffers)?
         || pending_controller_succeeded(authority, pending_controller)?
         || retained.exit_code()?.is_some()

@@ -829,7 +829,7 @@ hosted_test = "native_window_environment_and_buffers_lifecycle"
 
 [[block]]
 file = "src/ffi/session.rs"
-line = 419
+line = 433
 function = "fit_controller"
 operation = "controller.SetBounds(bounds)"
 invariant = "retained creating-STA controller and copied initialized client RECT."
@@ -837,7 +837,7 @@ hosted_test = "native_window_environment_and_buffers_lifecycle"
 
 [[block]]
 file = "src/ffi/session.rs"
-line = 424
+line = 438
 function = "focus_controller"
 operation = "controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)"
 invariant = "retained creating-STA controller; fixed programmatic focus reason."
@@ -845,7 +845,7 @@ hosted_test = "native_window_environment_and_buffers_lifecycle"
 
 [[block]]
 file = "src/ffi/session.rs"
-line = 484
+line = 498
 function = "controller_completion"
 operation = "controller.CoreWebView2()"
 invariant = "successfully completed retained controller on its creating STA."
@@ -853,7 +853,7 @@ hosted_test = "native_window_environment_and_buffers_lifecycle"
 
 [[block]]
 file = "src/ffi/session.rs"
-line = 496
+line = 510
 function = "browser_pid"
 operation = "view.BrowserProcessId(&raw mut pid)"
 invariant = "retained creating-STA view and initialized unique PID output."
@@ -861,7 +861,7 @@ hosted_test = "native_window_environment_and_buffers_lifecycle"
 
 [[block]]
 file = "src/ffi/session.rs"
-line = 525
+line = 539
 function = "navigate_owner"
 operation = "view.Navigate(w!( ))"
 invariant = "retained creating-STA view and the fixed packaged owner document URL."
@@ -869,7 +869,7 @@ hosted_test = "native_window_environment_and_buffers_lifecycle"
 
 [[block]]
 file = "src/ffi/session.rs"
-line = 586
+line = 600
 function = "close_controller"
 operation = "controller.Close()"
 invariant = "retained creating-STA controller; all buffer borrows ended. Failure retains the COM owner so the safe policy can quarantine/retry."
@@ -1741,7 +1741,7 @@ hosted_test = "windows_nonce_ledger_storage_native"
 
 [[block]]
 file = "src/ffi/process_fault.rs"
-line = 130
+line = 132
 function = "drop"
 operation = "CloseHandle"
 invariant = "Single close of the retained process object on every exit path."
@@ -1749,7 +1749,7 @@ hosted_test = "native_verified_owned_process_faults_retire"
 
 [[block]]
 file = "src/ffi/process_fault.rs"
-line = 142
+line = 144
 function = "exit_code"
 operation = "GetExitCodeProcess"
 invariant = "Immediate query on the live retained process handle with a writable output."
@@ -1757,7 +1757,7 @@ hosted_test = "native_verified_owned_process_faults_retire"
 
 [[block]]
 file = "src/ffi/process_fault.rs"
-line = 153
+line = 155
 function = "candidates"
 operation = "GetProcessInfos"
 invariant = "Current retained environment on its creating STA; no other source."
@@ -1765,7 +1765,7 @@ hosted_test = "native_verified_owned_process_faults_retire"
 
 [[block]]
 file = "src/ffi/process_fault.rs"
-line = 156
+line = 158
 function = "candidates"
 operation = "Count"
 invariant = "Live collection and initialized count; reject more than 64."
@@ -1773,7 +1773,7 @@ hosted_test = "native_verified_owned_process_faults_retire"
 
 [[block]]
 file = "src/ffi/process_fault.rs"
-line = 163
+line = 165
 function = "candidates"
 operation = "GetValueAtIndex"
 invariant = "Index stays within the checked bounded collection."
@@ -1781,80 +1781,72 @@ hosted_test = "native_verified_owned_process_faults_retire"
 
 [[block]]
 file = "src/ffi/process_fault.rs"
-line = 167
-function = "candidates"
+line = 179
+function = "push_process"
 operation = "ProcessId"
 invariant = "Live collection item and initialized unique output."
 hosted_test = "native_verified_owned_process_faults_retire"
 
 [[block]]
 file = "src/ffi/process_fault.rs"
-line = 169
-function = "candidates"
+line = 181
+function = "push_process"
 operation = "Kind"
 invariant = "Live collection item and initialized unique output."
 hosted_test = "native_verified_owned_process_faults_retire"
 
 [[block]]
 file = "src/ffi/process_fault.rs"
-line = 182
-function = "frame_hosts"
+line = 197
+function = "frame_hosting_processes"
 operation = "Count"
 invariant = "Completed live collection and initialized count; reject more than 64."
 hosted_test = "native_verified_owned_process_faults_retire"
 
 [[block]]
 file = "src/ffi/process_fault.rs"
-line = 189
-function = "frame_hosts"
+line = 205
+function = "frame_hosting_processes"
 operation = "GetValueAtIndex"
 invariant = "Index stays within the checked bounded collection."
 hosted_test = "native_verified_owned_process_faults_retire"
 
 [[block]]
 file = "src/ffi/process_fault.rs"
-line = 191
-function = "frame_hosts"
+line = 207
+function = "frame_hosting_processes"
 operation = "ProcessInfo"
 invariant = "Live completed item on its creating STA."
 hosted_test = "native_verified_owned_process_faults_retire"
 
 [[block]]
 file = "src/ffi/process_fault.rs"
-line = 194
-function = "frame_hosts"
-operation = "ProcessId"
-invariant = "Live item and initialized unique output."
-hosted_test = "native_verified_owned_process_faults_retire"
-
-[[block]]
-file = "src/ffi/process_fault.rs"
-line = 196
-function = "frame_hosts"
+line = 210
+function = "frame_hosting_processes"
 operation = "AssociatedFrameInfos"
 invariant = "Live completed item on its creating STA."
 hosted_test = "native_verified_owned_process_faults_retire"
 
 [[block]]
 file = "src/ffi/process_fault.rs"
-line = 198
-function = "frame_hosts"
+line = 212
+function = "frame_hosting_processes"
 operation = "GetIterator"
 invariant = "Live frame collection on its creating STA."
 hosted_test = "native_verified_owned_process_faults_retire"
 
 [[block]]
 file = "src/ffi/process_fault.rs"
-line = 201
-function = "frame_hosts"
+line = 215
+function = "frame_hosting_processes"
 operation = "HasCurrent"
 invariant = "Live iterator and initialized unique output."
 hosted_test = "native_verified_owned_process_faults_retire"
 
 [[block]]
 file = "src/ffi/process_fault.rs"
-line = 229
-function = "query_frame_hosts"
+line = 244
+function = "query_hosting_processes"
 operation = "GetProcessExtendedInfos"
 invariant = "Retained environment and live callback on its creating STA; read-only query."
 hosted_test = "native_verified_owned_process_faults_retire"

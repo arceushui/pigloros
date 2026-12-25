@@ -261,6 +261,38 @@ fn reused_surface_observes_only_the_admitted_opening() -> TestResult {
 }
 
 #[test]
+fn quarantined_state_uses_the_loaded_presence_and_checks_after_reading_it() -> TestResult {
+    use crate::RendererPresence::{Absent, Unique};
+    for (early, loaded, during, accepted) in [
+        (Absent, Unique, None, true),
+        (Unique, Absent, None, false),
+        (Unique, Unique, Some("loaded_presence_event"), false),
+        (Unique, Unique, Some("loaded_presence_window"), false),
+    ] {
+        let mut fixture = Fixture::new(Creation::Ready)?;
+        fixture.factory.preload_owners.set(true);
+        fixture.ready()?;
+        fixture.surface.generation = Some(1);
+        fixture.store.preload(vec![0x80]);
+        fixture.factory.renderer_presence.set(Some(early));
+        fixture.factory.loaded_presence.set(Some(loaded));
+        fixture.factory.failure.set(during);
+        assert_eq!(
+            fixture.surface.quarantined_fault_state().is_ok(),
+            accepted,
+            "{early:?} {loaded:?} {during:?}"
+        );
+        fixture.factory.window_exists.set(true);
+        fixture
+            .store
+            .delete_record(&[0x80])
+            .map_err(|_| "restore modeled record")?;
+        fixture.finish()?;
+    }
+    Ok(())
+}
+
+#[test]
 #[cfg(test)]
 fn quarantined_fault_refuses_missing_state_and_unheld_keeper() -> TestResult {
     let mut fixture = Fixture::new(Creation::Ready)?;
