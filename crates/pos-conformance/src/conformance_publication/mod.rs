@@ -1,21 +1,34 @@
 //! The immutable publication store of signed conformance reports.
 //!
-//! A store holds content-addressed objects, one index entry per report (CPI1, the commit point
-//! of a report), governance records and their list segments, one CHS1 history per profile and
-//! CRM1 removal tombstones.
+//! A store holds content-addressed objects, one index entry per report (CPI1), governance
+//! records and their list segments, the CHS1 history segments of each profile and CRM1 removal
+//! tombstones. A signed CHC1 checkpoint names the manifest that binds them and is the commit
+//! point of every change: it is written last, and a reader accepts nothing the newest checkpoint
+//! does not bind. The caller pins a checkpoint, so a store cannot be rolled back behind it.
 //! Nothing is rewritten: a correction or withdrawal is a new record, and the only way to delete
-//! anything is [`ConformancePublisherV1::remove_retired_v1`], which first checks the CRT1
-//! retention bounds. Every report is Local-relaxation engineering evidence, at most Candidate,
-//! and never organizationally independent. A report is published only with the signed release
-//! statement of its evaluator binary, stored as an object beside the binary; the statement must
-//! be admitted by the trust policy, repeat the evaluator digests of the report and carry a
-//! protocol version not below the policy minimum. Publication and verification work from bytes only;
-//! nothing here uses the network. A store has one writer at a time: publication and removal
-//! check and then act, so concurrent writers must be serialised by the caller.
+//! anything published is [`ConformancePublisherV1::remove_retired_v1`], which first checks the
+//! CRT1 retention bounds. An index a stopped publication left, which no checkpoint lists, is
+//! replaced by the next publication of its report. Every report is Local-relaxation engineering
+//! evidence, at most Candidate, and never organizationally independent. A report is published only
+//! with the signed release statement of its evaluator binary, stored as an object beside the
+//! binary; the statement must be admitted by the trust policy, repeat the evaluator digests of the
+//! report and carry a protocol version not below the policy minimum. Publication and verification
+//! work from bytes only; nothing here uses the network. Publication, renewal and removal check
+//! and then act, so each holds the store's writer lock for its whole duration and a second writer
+//! is refused with `StoreWriterBusy`; verification and other reads take no lock.
+//!
+//! Damage to a stored revocation node is only partly caught. A read with the store's trust reads
+//! a node only when the keep rule or a lookup needs it, so a successful one does not notice
+//! damage elsewhere, while a refused one reports it. A write does not read the stored sets: it
+//! checks the nodes of the caller's bundle, writes a missing one again, refuses a changed one
+//! (`DigestConflict`), and checks no stored node when it commits nothing.
 
+mod checkpoint;
 mod evaluator_release;
 mod filesystem;
 mod index;
+mod provenance;
+mod references;
 mod removal;
 mod verify;
 
@@ -26,95 +39,113 @@ use crate::{
     ConformanceArtifactKindV1, ConformanceConflictV1, ConformanceCorrectionV1,
     ConformanceGovernanceErrorV1, ConformanceHistoryRecordKindV1 as Kind,
     ConformanceHistorySegmentV1, ConformanceHistoryV1, ConformanceImpactAnalysisV1,
-    ConformanceImpactEffectV1, ConformanceKeyRefusalV1, ConformanceProfileV1, ConformanceReportV1,
-    ConformanceTrustAdmissionErrorV1, ConformanceTrustAdmissionPortV1, ConformanceTrustAdmissionV1,
-    ConformanceTrustAnchorV1, ConformanceTrustRoleV1, ConformanceWithdrawalReasonV1,
-    ConformanceWithdrawalSourceKindV1, ConformanceWithdrawalSourceV1, ConformanceWithdrawalV1,
-    ProfileLifecycleV1, ReportAttestationArtifactsV1, ReportAttestationErrorV1,
-    VerifiedReportAttestationV1, MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1,
-    MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1, MAX_REPORT_ATTESTATION_BYTES_V1,
-    MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
+    ConformanceImpactEffectV1, ConformanceKeyRefusalV1, ConformanceManifestUpdateV1,
+    ConformanceProfileV1, ConformanceReportV1, ConformanceTrustAdmissionErrorV1,
+    ConformanceTrustAdmissionPortV1, ConformanceTrustAdmissionV1, ConformanceTrustAnchorV1,
+    ConformanceTrustRoleV1, ConformanceWithdrawalReasonV1, ConformanceWithdrawalSourceKindV1,
+    ConformanceWithdrawalSourceV1, ConformanceWithdrawalV1, HistorySignerV1, ProfileLifecycleV1,
+    ReportAttestationArtifactsV1, ReportAttestationErrorV1, VerifiedReportAttestationV1,
+    MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1, MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1,
+    MAX_REPORT_ATTESTATION_BYTES_V1, MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
 };
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
+use checkpoint::{
+    admit_history_signer, decode_policy, trust_content, Content, ReadTrust, WriteRequest, Writing,
+};
 use evaluator_release::verify_release_for_report;
+use pos_core::{KeyRegistryErrorV1, KeyRegistrySigningPortV1};
 use pos_crypto::dsse::DsseEnvelopeV1;
+use provenance::check_build_provenance;
+use references::{profile_key, reference_keys, reference_prefix, report_key, REFERENCE_CODES};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
+pub use checkpoint::ConformanceHistoryAnchorV1;
 pub use evaluator_release::{
     sign_evaluator_release_v1, verify_evaluator_release_v1, EvaluatorReleaseErrorV1,
     EvaluatorReleaseV1, VerifiedEvaluatorReleaseV1, EVALUATOR_RELEASE_PREDICATE_SCHEMA_V1,
     EVALUATOR_RELEASE_PREDICATE_TYPE_V1, EVALUATOR_RELEASE_SUBJECT_NAME_V1,
     MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
 };
-pub use filesystem::FilesystemPublicationStoreV1;
+pub use filesystem::{
+    ConformanceStoreInitV1, ConformanceStoreInstanceV1, FilesystemPublicationStoreV1,
+};
 pub use index::{
     ConformancePublicationIndexV1, EvidenceClassV1, LifecycleCeilingV1,
     CONFORMANCE_PUBLICATION_INDEX_MAGIC_V1,
 };
+pub use provenance::MAX_BUILD_PROVENANCE_BYTES_V1;
 pub use removal::{ConformanceRemovalV1, CONFORMANCE_REMOVAL_MAGIC_V1};
 
 /// The content of the `STORE` file that marks a directory as a publication store.
 pub const CONFORMANCE_PUBLICATION_STORE_MARKER_V1: &[u8] =
-    b"PiglorOS.ConformancePublicationStore.v1\n";
+    b"PiglorOS.ConformancePublicationStore.v2\n";
 /// The largest published object (1 GiB, inclusive), except for the bounded kinds below it.
 pub const MAX_PUBLISHED_OBJECT_BYTES_V1: usize = 1 << 30;
-/// The most CTP1 policies of one report's trust chain.
-pub const MAX_PUBLISHED_TRUST_POLICIES_V1: usize = 64;
+/// The largest published CPF1 profile (16 MiB, inclusive), the bound of the profile contract.
+pub const MAX_PUBLISHED_PROFILE_BYTES_V1: usize = 16 << 20;
+/// The largest published limitations text (1 MiB, inclusive).
+pub const MAX_PUBLISHED_LIMITATIONS_BYTES_V1: usize = 1 << 20;
+/// The bounds of the subject artifact, profile, fixture bundle, evaluator binary and
+/// limitations text, in that order.
+const OBJECT_BOUNDS: [usize; 5] = [
+    MAX_PUBLISHED_OBJECT_BYTES_V1,
+    MAX_PUBLISHED_PROFILE_BYTES_V1,
+    MAX_PUBLISHED_OBJECT_BYTES_V1,
+    MAX_PUBLISHED_OBJECT_BYTES_V1,
+    MAX_PUBLISHED_LIMITATIONS_BYTES_V1,
+];
 
-/// The kind of a content-addressed object.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub enum PublishedObjectKindV1 {
+/// Declares the object kinds with the store directory and file name of each, so that no kind can
+/// be added without them.
+macro_rules! published_object_kinds {
+    ($($(#[$doc:meta])* $kind:ident => ($directory:literal, $file:literal),)+) => {
+        /// The kind of a content-addressed object.
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+        pub enum PublishedObjectKindV1 {
+            $($(#[$doc])* $kind,)+
+        }
+
+        impl PublishedObjectKindV1 {
+            /// Every kind.
+            pub const ALL: [Self; [$(Self::$kind),+].len()] = [$(Self::$kind),+];
+
+            /// The store directory and file name of the kind.
+            pub(crate) const fn names(self) -> (&'static str, &'static str) {
+                match self {
+                    $(Self::$kind => ($directory, $file),)+
+                }
+            }
+        }
+    };
+}
+
+published_object_kinds! {
     /// A report attestation envelope, named by the BLAKE3 digest of its bytes.
-    ReportAttestation,
+    ReportAttestation => ("attestation", "envelope.json"),
     /// The subject artifact, named by its BLAKE3 digest.
-    SubjectArtifact,
+    SubjectArtifact => ("subject", "subject.bin"),
     /// A CPF1 profile, named by its profile digest.
-    Profile,
+    Profile => ("profile", "profile.cpf1"),
     /// A CFB1 fixture bundle, named by its BLAKE3 digest.
-    FixtureBundle,
+    FixtureBundle => ("fixture-bundle", "bundle.cfb1"),
     /// An evaluator binary, named by its BLAKE3 digest.
-    EvaluatorBinary,
+    EvaluatorBinary => ("evaluator", "evaluator.bin"),
     /// The evaluator-release envelope of an evaluator binary, named by the BLAKE3 digest of its
     /// bytes.
-    EvaluatorRelease,
+    EvaluatorRelease => ("evaluator-release", "release.json"),
     /// A limitations text, named by its BLAKE3 digest.
-    Limitations,
+    Limitations => ("limitations", "limitations.md"),
     /// A CTP1 trust policy, named by the BLAKE3 digest of its bytes.
-    TrustPolicy,
+    TrustPolicy => ("trust-policy", "policy.ctp1"),
     /// A TPS1 trust policy snapshot, named by the BLAKE3 digest of its bytes.
-    TrustSnapshot,
+    TrustSnapshot => ("trust-snapshot", "snapshot.tps1"),
+    /// An evaluator build provenance, named by its BLAKE3 digest.
+    BuildProvenance => ("build-provenance", "provenance.json"),
 }
 
 impl PublishedObjectKindV1 {
-    /// Every kind.
-    pub const ALL: [Self; 9] = [
-        Self::ReportAttestation,
-        Self::SubjectArtifact,
-        Self::Profile,
-        Self::FixtureBundle,
-        Self::EvaluatorBinary,
-        Self::EvaluatorRelease,
-        Self::Limitations,
-        Self::TrustPolicy,
-        Self::TrustSnapshot,
-    ];
-
-    /// The store directory and file name of the kind.
-    pub(crate) const fn names(self) -> (&'static str, &'static str) {
-        match self {
-            Self::ReportAttestation => ("attestation", "envelope.json"),
-            Self::SubjectArtifact => ("subject", "subject.bin"),
-            Self::Profile => ("profile", "profile.cpf1"),
-            Self::FixtureBundle => ("fixture-bundle", "bundle.cfb1"),
-            Self::EvaluatorBinary => ("evaluator", "evaluator.bin"),
-            Self::EvaluatorRelease => ("evaluator-release", "release.json"),
-            Self::Limitations => ("limitations", "limitations.md"),
-            Self::TrustPolicy => ("trust-policy", "policy.ctp1"),
-            Self::TrustSnapshot => ("trust-snapshot", "snapshot.tps1"),
-        }
-    }
-
     /// The artifact kind of a removable object kind.
     pub(crate) const fn removal_kind(self) -> Option<ConformanceArtifactKindV1> {
         match self {
@@ -153,11 +184,17 @@ pub enum StoreEntryV1 {
     Record(StoreRecordKindV1, [u8; 32]),
     /// The CPI1 index entry of a report, by CNR1 report digest.
     ReportIndex([u8; 32]),
-    /// The CHS1 history of a profile with exactly `position` entries.
+    /// A CHS1 history segment of a profile, by record digest.
     History {
         profile_digest: [u8; 32],
-        position: u16,
+        record_digest: [u8; 32],
     },
+    /// The CHC1 checkpoint envelope of a sequence.
+    Checkpoint(u64),
+    /// A CSN1 node of the store manifest, by node digest.
+    ManifestNode([u8; 32]),
+    /// A CSN1 node of a CTP1 revocation set, by node digest.
+    RevocationNode([u8; 32]),
     /// The CRM1 tombstone of a removed artifact.
     Removal {
         artifact_kind: ConformanceArtifactKindV1,
@@ -174,6 +211,18 @@ pub enum CreateOutcomeV1 {
 
 /// The storage a publisher runs over.
 pub trait ConformancePublicationStorePortV1 {
+    /// The held writer lock; dropping it releases the lock.
+    type WriterLock;
+
+    /// Take the store's exclusive writer lock without waiting. A writer holds it from its first
+    /// read to its last write. `create` and `remove` take it themselves when the caller does not
+    /// hold it.
+    ///
+    /// # Errors
+    /// Returns `StoreWriterBusy` while another writer holds the lock, and the refusal of reaching
+    /// the store.
+    fn lock_writer(&mut self) -> Result<Self::WriterLock, ConformancePublicationErrorV1>;
+
     /// The bytes of `entry`, or `None` when it does not exist.
     ///
     /// # Errors
@@ -196,31 +245,26 @@ pub trait ConformancePublicationStorePortV1 {
         bytes: &[u8],
     ) -> Result<CreateOutcomeV1, ConformancePublicationErrorV1>;
 
-    /// Delete an object or a report index. Every other entry is permanent.
+    /// Delete a report index or a removable object. Trust policies, TPS1 snapshots, build
+    /// provenance and every other entry are permanent.
     ///
     /// # Errors
     /// Returns `RemovalForbidden` for a permanent entry and `ObjectMissing` for an absent one.
     fn remove(&mut self, entry: &StoreEntryV1) -> Result<(), ConformancePublicationErrorV1>;
 
-    /// The CNR1 digests of every indexed report, ascending.
+    /// The sequences of the stored checkpoints, ascending.
     ///
     /// # Errors
-    /// Returns `StoreRead` or `UnsafeEntry` when the store cannot be listed.
-    fn report_digests(&self) -> Result<Vec<[u8; 32]>, ConformancePublicationErrorV1>;
-
-    /// The most entries of any stored history of the profile.
-    ///
-    /// # Errors
-    /// Returns `StoreRead` or `UnsafeEntry` when the store cannot be listed.
-    fn latest_history_position(
-        &self,
-        profile_digest: &[u8; 32],
-    ) -> Result<Option<u16>, ConformancePublicationErrorV1>;
+    /// Returns `HistoryCheckpointInvalid` for an entry that is no checkpoint or staging
+    /// directory, and `StoreRead` or `UnsafeEntry` when the store cannot be listed.
+    fn checkpoint_sequences(&self) -> Result<Vec<u64>, ConformancePublicationErrorV1>;
 }
 
 /// Why a publication, verification or removal was refused.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ConformancePublicationErrorV1 {
+    #[error("another writer holds the publication store")]
+    StoreWriterBusy,
     #[error("the store writer refused: {0}")]
     Writer(AtomicPublicationErrorV1),
     #[error("a store entry could not be read")]
@@ -269,8 +313,38 @@ pub enum ConformancePublicationErrorV1 {
     IndexMismatch,
     #[error("the supplied records are not the records the history adds")]
     HistoryRecordsMismatch,
-    #[error("another history already holds this position")]
-    HistoryPositionConflict,
+    #[error("the store does not reach the pinned checkpoint")]
+    HistoryRolledBack,
+    #[error("the store holds a checkpoint newer than the pinned one")]
+    HistoryCheckpointUnpinned,
+    #[error("a history checkpoint is invalid")]
+    HistoryCheckpointInvalid,
+    #[error("the history checkpoint signer is not admitted: {0:?}")]
+    HistoryCheckpointSignerNotAdmitted(ConformanceKeyRefusalV1),
+    #[error("the history checkpoint signature does not verify")]
+    HistoryCheckpointSignature,
+    #[error("a history checkpoint is revoked")]
+    HistoryCheckpointRevoked,
+    #[error("the store id is reserved for the project store")]
+    StoreIdReserved,
+    #[error("the history checkpoint is stale")]
+    HistoryCheckpointStale,
+    #[error("the next checkpoint already exists")]
+    HistoryCheckpointConflict,
+    #[error("the history checkpoint validity window is refused")]
+    HistoryCheckpointValidity,
+    #[error("history checkpoint signing was refused: {0}")]
+    HistoryCheckpointSigning(KeyRegistryErrorV1),
+    #[error("an entry the checkpoint binds is missing or differs: {0:?}")]
+    CheckpointEntryMismatch(StoreEntryV1),
+    #[error("a store manifest node is invalid")]
+    ManifestNodeInvalid,
+    #[error("the newest checkpoint drops or changes a published report, its reference keys or a tombstone")]
+    CheckpointSetShrunk,
+    #[error("the trust policy of the publication is not on the current chain")]
+    PublicationTrustNotOnChain,
+    #[error("the build provenance is not the one of the evaluator the report names")]
+    BuildProvenanceMismatch,
     #[error("a correction was supplied without its impact analysis")]
     CorrectionWithoutImpactAnalysis,
     #[error("a withdrawn report has no withdrawal: {0:?}")]
@@ -285,6 +359,8 @@ pub enum ConformancePublicationErrorV1 {
     StillReferenced([u8; 32]),
     #[error("this store entry can never be removed")]
     RemovalForbidden,
+    #[error("the oldest trust policy names no predecessor but is not epoch 1")]
+    TrustChainNotFromFirstEpoch,
 }
 
 /// The caller-pinned inputs of CTP1 trust: the operator key, the anti-rollback anchor and the
@@ -302,7 +378,8 @@ pub struct ConformanceTrustBundleV1<'a> {
     pub policy_chain: &'a [&'a [u8]],
     /// In any order.
     pub trust_policy_snapshots: &'a [&'a [u8]],
-    /// The nodes of the chain's revocation sets, in any order. The store does not keep them.
+    /// The nodes of the chain's revocation sets, in any order. The store keeps those the
+    /// chain's revocation roots reach.
     pub revocation_nodes: &'a [&'a [u8]],
     pub pins: ConformanceTrustPinsV1,
 }
@@ -315,7 +392,11 @@ pub struct ReportPublicationV1<'a> {
     pub evaluator_release: &'a [u8],
     pub artifacts: ReportAttestationArtifactsV1<'a>,
     pub limitations: &'a [u8],
+    /// The build provenance of `artifacts.evaluator_binary`.
+    pub build_provenance: &'a [u8],
     pub trust: ConformanceTrustBundleV1<'a>,
+    /// The `offline_valid_through` of the checkpoint that commits the report.
+    pub valid_through: &'a str,
 }
 
 /// Whether a publication wrote new entries or every entry was already published.
@@ -332,28 +413,33 @@ pub struct PublishedReportV1 {
     /// The CPI1 record digest.
     pub index_digest: [u8; 32],
     pub outcome: PublicationOutcomeV1,
+    /// The newest checkpoint after the call.
+    pub checkpoint: ConformanceHistoryAnchorV1,
 }
 
-/// A CHS1 history and the governance records it adds to the published history.
+/// The new CHS1 segments of a history and the governance records they add to the published one.
 #[derive(Clone, Copy, Debug)]
 pub struct GovernancePublicationV1<'a> {
-    pub history: &'a [u8],
-    /// The records of the last `records.len()` entries of `history`, in order.
+    /// The segments the store does not hold yet, in any order.
+    pub history: &'a [&'a [u8]],
+    /// The records of the last `records.len()` entries of the history, in order.
     pub records: &'a [&'a [u8]],
     /// Exactly the CIS1 and CCS1 segments of the CIA1 and CCF1 records in `records`, in any
     /// order.
     pub segments: &'a [&'a [u8]],
     /// The trust that admits the signer of every withdrawal.
     pub trust: ConformanceTrustBundleV1<'a>,
+    /// The `offline_valid_through` of the checkpoint that commits the history.
+    pub valid_through: &'a str,
 }
 
-/// A published history position.
+/// A published history.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PublishedHistoryV1 {
     pub profile_digest: [u8; 32],
-    /// The entry count of the history.
-    pub position: u16,
     pub outcome: PublicationOutcomeV1,
+    /// The newest checkpoint after the call.
+    pub checkpoint: ConformanceHistoryAnchorV1,
 }
 
 /// A request to remove a retired artifact under a published CRT1 record.
@@ -364,6 +450,12 @@ pub struct RemovalRequestV1<'a> {
     /// The UTC calendar date `YYYY-MM-DD` of the removal.
     pub today: &'a str,
     pub current_stable_major: u64,
+    /// The trust the new checkpoint names.
+    pub trust: ConformanceTrustBundleV1<'a>,
+    /// The pinned checkpoint.
+    pub anchor: ConformanceHistoryAnchorV1,
+    /// The `offline_valid_through` of the checkpoint that commits the removal.
+    pub valid_through: &'a str,
 }
 
 /// A report verified from published bytes.
@@ -390,15 +482,21 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         Self { store }
     }
 
-    /// Verify a signed report fully, then publish its objects and last its index entry.
+    /// Verify a signed report fully, then publish its objects, its index entry and the
+    /// checkpoint that binds them.
     ///
     /// # Errors
-    /// Returns the first refusal: a size bound, the trust bundle, the attestation, the
-    /// evaluator release, a label rule, a removed object or report, or a conflicting entry already in the store.
-    pub fn publish_report_v1(
+    /// Returns `StoreWriterBusy` while another writer holds the store, or else the first
+    /// refusal: a size bound, the trust bundle, the attestation, the evaluator release, the build
+    /// provenance, a label rule, the history signer, the current checkpoint, a removed object or
+    /// report, or a conflicting entry already in the store.
+    pub fn publish_report_v1<R: KeyRegistrySigningPortV1>(
         &mut self,
         input: &ReportPublicationV1<'_>,
+        anchor: ConformanceHistoryAnchorV1,
+        signer: &mut HistorySignerV1<'_, R>,
     ) -> Result<PublishedReportV1, ConformancePublicationErrorV1> {
+        let _writer = self.store.lock_writer()?;
         if !within_bounds(input) {
             return Err(ConformancePublicationErrorV1::InputTooLarge);
         }
@@ -407,103 +505,201 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             .map_err(ConformancePublicationErrorV1::Attestation)?;
         let report = verified.report();
         check_release_and_labels(input, &admission, report)?;
-        let snapshots = bound_snapshot_objects(&input.trust, &admission);
-        let mut index = ConformancePublicationIndexV1 {
-            report_digest: report.report_digest,
-            attestation_object: *blake3::hash(input.envelope).as_bytes(),
-            subject_object: report.subject_artifact_digest,
-            profile_digest: report.profile_digest,
-            fixture_bundle_object: report.fixture_bundle_digest,
-            evaluator_object: report.evaluator_binary_digest,
-            evaluator_release_object: *blake3::hash(input.evaluator_release).as_bytes(),
-            limitations_object: report.limitations_digest,
-            trust_policy_objects: input
-                .trust
-                .policy_chain
-                .iter()
-                .map(|policy| *blake3::hash(policy).as_bytes())
-                .collect(),
-            trust_snapshot_objects: snapshots.iter().map(|(name, _)| *name).collect(),
-            signer_key_id: *verified.key_id(),
-            claim_layers: claim_layers(report),
-            evidence_class: EvidenceClassV1::LocalRelaxationEngineeringEvidence,
-            lifecycle_ceiling: LifecycleCeilingV1::Candidate,
-            record_digest: [0; 32],
-        };
-        index.record_digest = index.computed_record_digest();
+        let index = publication_index(input, &admission, report, *verified.key_id());
         let index_bytes = index
             .to_canonical_cbor()
             .map_err(ConformancePublicationErrorV1::IndexInvalid)?;
-        self.ensure_report_not_removed(&index.report_digest)?;
-        let existing = self.store.read(
-            &StoreEntryV1::ReportIndex(index.report_digest),
-            MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1,
-        )?;
-        if existing.is_some_and(|stored| stored != index_bytes) {
-            return Err(ConformancePublicationErrorV1::DigestConflict(
-                StoreEntryV1::ReportIndex(index.report_digest),
-            ));
-        }
-        let artifacts = input.artifacts;
-        let bytes = [
-            input.envelope,
-            artifacts.subject_artifact,
-            artifacts.profile_cpf1,
-            artifacts.fixture_bundle,
-            artifacts.evaluator_binary,
-            input.evaluator_release,
-            input.limitations,
-        ]
-        .into_iter()
-        .chain(input.trust.policy_chain.iter().copied())
-        .chain(snapshots.iter().map(|(_, bytes)| *bytes));
-        let objects = index.objects();
-        for object in &objects {
-            self.ensure_not_removed(*object)?;
-        }
-        for (object, bytes) in objects.into_iter().zip(bytes) {
-            self.put(StoreEntryV1::Object(object), bytes)?;
-        }
-        let outcome = self.put(StoreEntryV1::ReportIndex(index.report_digest), &index_bytes)?;
-        Ok(PublishedReportV1 {
+        let trusted_second = input.trust.pins.trusted_utc_second;
+        admit_history_signer(&admission, trusted_second, signer)?;
+        let writing = self.writing(WriteRequest {
+            admission: &admission,
+            anchor,
+            trusted_second,
+            valid_through: input.valid_through,
+        })?;
+        let published = |outcome, checkpoint| PublishedReportV1 {
             report_digest: index.report_digest,
             index_digest: index.record_digest,
-            outcome: match outcome {
-                CreateOutcomeV1::Created => PublicationOutcomeV1::Published,
-                CreateOutcomeV1::AlreadyExists => PublicationOutcomeV1::AlreadyPublished,
-            },
-        })
+            outcome,
+            checkpoint,
+        };
+        if self.is_published(&writing, &index)? {
+            return Ok(published(PublicationOutcomeV1::AlreadyPublished, anchor));
+        }
+        let mut content = object_content(input, &index);
+        content.push((
+            StoreEntryV1::ReportIndex(index.report_digest),
+            Cow::Owned(index_bytes),
+        ));
+        content.extend(trust_content(&input.trust, &admission)?);
+        let snapshot = admission.policy().trust_policy_snapshot_digest;
+        let inserts = reference_keys(report, &index, snapshot)
+            .into_iter()
+            .chain([report_key(&index.report_digest)])
+            .map(|key| (key, index.record_digest))
+            .collect();
+        let update = self.manifest_update(writing.manifest_root(), &inserts, &BTreeSet::new())?;
+        self.commit(&writing, content, update, signer)
+            .map(|checkpoint| published(PublicationOutcomeV1::Published, checkpoint))
     }
 
-    /// Publish a history position and the records and segments it adds, in append-only order.
+    /// Whether the manifest already holds exactly this index. A removed report, a removed
+    /// object the index names or another index of the report is refused.
+    fn is_published(
+        &self,
+        writing: &Writing<'_>,
+        index: &ConformancePublicationIndexV1,
+    ) -> Result<bool, ConformancePublicationErrorV1> {
+        let root = writing.manifest_root();
+        let digest = index.report_digest;
+        if self
+            .tombstone(root, ConformanceArtifactKindV1::Report, digest)?
+            .is_some()
+        {
+            return Err(ConformancePublicationErrorV1::ReportRemoved(digest));
+        }
+        if let Some(stored) = self.manifest_value(root, &report_key(&digest))? {
+            return if stored == index.record_digest {
+                Ok(true)
+            } else {
+                Err(ConformancePublicationErrorV1::DigestConflict(
+                    StoreEntryV1::ReportIndex(digest),
+                ))
+            };
+        }
+        for object in index.objects() {
+            if let Some(kind) = object.kind.removal_kind() {
+                if self.tombstone(root, kind, object.name)?.is_some() {
+                    return Err(ConformancePublicationErrorV1::ObjectRemoved(object));
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Delete the index a stopped publication left at `entry` when it is not the one being
+    /// published. The manifest must not list the report.
+    fn drop_unlisted_index(
+        &mut self,
+        entry: &StoreEntryV1,
+        index_bytes: &[u8],
+    ) -> Result<(), ConformancePublicationErrorV1> {
+        match self
+            .store
+            .read(entry, MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1)?
+        {
+            Some(stored) if stored != index_bytes => self.store.remove(entry),
+            _ => Ok(()),
+        }
+    }
+
+    /// Publish new history segments and the records and list segments they add, in append-only
+    /// order, under a new checkpoint.
     ///
     /// # Errors
-    /// Returns the first refusal: the trust bundle, a record, segment or history rule, a
-    /// missing segment (`ObjectMissing`), a segment no added record names, a missing
-    /// impact analysis or withdrawal, an unpublished or unadmitted withdrawal, a Stable
-    /// lifecycle, or another history already at the position.
-    pub fn publish_governance_v1(
+    /// Returns `StoreWriterBusy` while another writer holds the store, or else the first
+    /// refusal: the trust bundle, the history signer, the current checkpoint,
+    /// a record, segment or history rule, a missing segment (`ObjectMissing`), a segment no
+    /// added record or history names, a missing impact analysis or withdrawal, an unpublished
+    /// or unadmitted withdrawal, or a Stable lifecycle.
+    pub fn publish_governance_v1<R: KeyRegistrySigningPortV1>(
         &mut self,
         input: &GovernancePublicationV1<'_>,
+        anchor: ConformanceHistoryAnchorV1,
+        signer: &mut HistorySignerV1<'_, R>,
     ) -> Result<PublishedHistoryV1, ConformancePublicationErrorV1> {
+        let _writer = self.store.lock_writer()?;
         let admission = admission(&input.trust)?;
-        let history = segment_history(input.history)?;
-        let published_len = history.entries.len();
+        let trusted_second = input.trust.pins.trusted_utc_second;
+        admit_history_signer(&admission, trusted_second, signer)?;
+        let writing = self.writing(WriteRequest {
+            admission: &admission,
+            anchor,
+            trusted_second,
+            valid_through: input.valid_through,
+        })?;
+        let root = writing.manifest_root();
+        let (supplied, history) = self.supplied_chain(input)?;
+        let profile_digest = supplied.newest.profile_digest;
+        let base_len = history.entries.len() - input.records.len();
+        let listed = self.listed_extension(root, &supplied, &history, base_len)?;
+        let segments = self.check_new_records(root, &history, base_len, input, &admission)?;
+        let published = |outcome, checkpoint| PublishedHistoryV1 {
+            profile_digest,
+            outcome,
+            checkpoint,
+        };
+        let newest_digest = supplied.newest.record_digest;
+        if listed == Some(newest_digest) {
+            return Ok(published(PublicationOutcomeV1::AlreadyPublished, anchor));
+        }
+        let added = &history.entries[base_len..];
+        let content = governance_content(input, added, segments, &supplied, &admission)?;
+        let inserts = BTreeMap::from([(profile_key(&profile_digest), newest_digest)]);
+        let update = self.manifest_update(root, &inserts, &BTreeSet::new())?;
+        self.commit(&writing, content, update, signer)
+            .map(|checkpoint| published(PublicationOutcomeV1::Published, checkpoint))
+    }
+
+    /// The supplied segments and the history they chain to, which must hold at least the added
+    /// records and every supplied segment.
+    fn supplied_chain<'a>(
+        &self,
+        input: &GovernancePublicationV1<'a>,
+    ) -> Result<(SuppliedHistory<'a>, ConformanceHistoryV1), ConformancePublicationErrorV1> {
+        let supplied = supplied_history(input.history)?;
+        let load = |digest: &[u8; 32]| self.new_segment(&supplied, digest);
+        let history = ConformanceHistoryV1::from_newest_segment(supplied.newest.clone(), load)?;
+        // A loaded history always segments again; an empty chain would refuse the publication.
+        let chain: BTreeSet<[u8; 32]> = history
+            .segments()
+            .unwrap_or_default()
+            .iter()
+            .map(|segment| segment.record_digest)
+            .collect();
         let count = input.records.len();
-        if count == 0 || count > published_len {
+        if count == 0
+            || count > history.entries.len()
+            || !supplied.bytes.keys().all(|digest| chain.contains(digest))
+        {
             return Err(ConformancePublicationErrorV1::HistoryRecordsMismatch);
         }
-        let base_len = published_len - count;
-        let latest = self.latest_history(&history.profile_digest)?;
-        let latest_len = latest.as_ref().map_or(0, |latest| latest.entries.len());
-        if let Some(latest) = &latest {
-            history
-                .extends(&latest.head_digest())
-                .map_err(ConformancePublicationErrorV1::Governance)?;
-        }
-        if latest_len != base_len && latest_len != published_len {
-            return Err(ConformancePublicationErrorV1::HistoryRecordsMismatch);
-        }
+        Ok((supplied, history))
+    }
+
+    /// The newest segment digest the manifest lists for the profile, after checking that the
+    /// supplied history extends it from the first `base_len` entries or already equals it.
+    fn listed_extension(
+        &self,
+        root: Option<[u8; 32]>,
+        supplied: &SuppliedHistory<'_>,
+        history: &ConformanceHistoryV1,
+        base_len: usize,
+    ) -> Result<Option<[u8; 32]>, ConformancePublicationErrorV1> {
+        let mismatch = ConformancePublicationErrorV1::HistoryRecordsMismatch;
+        let Some((newest, published)) =
+            self.listed_history(root, supplied.newest.profile_digest)?
+        else {
+            return (base_len == 0).then_some(None).ok_or(mismatch);
+        };
+        let load = |digest: &[u8; 32]| self.new_segment(supplied, digest);
+        supplied.newest.extends(&newest, load)?;
+        [base_len, history.entries.len()]
+            .contains(&published.entries.len())
+            .then_some(Some(newest.record_digest))
+            .ok_or(mismatch)
+    }
+
+    /// Replay the whole history with the added records and check them, returning the segments
+    /// their lists name.
+    fn check_new_records<'a>(
+        &self,
+        root: Option<[u8; 32]>,
+        history: &ConformanceHistoryV1,
+        base_len: usize,
+        input: &GovernancePublicationV1<'a>,
+        admission: &ConformanceTrustAdmissionV1,
+    ) -> Result<Vec<(StoreEntryV1, &'a [u8])>, ConformancePublicationErrorV1> {
         let mut records = self.stored_records(&history.entries[..base_len])?;
         records.extend(input.records.iter().copied().map(<[u8]>::to_vec));
         let record_refs: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
@@ -518,37 +714,86 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             .map(|entry| entry.record_kind)
             .zip(input.records.iter().copied())
             .collect();
-        let segments = self.check_added(&added, input.segments, &admission)?;
-        self.put_records(&history.entries[base_len..], input.records, &segments)?;
-        let position = u16::try_from(published_len)
-            .or(Err(ConformancePublicationErrorV1::HistoryRecordsMismatch))?;
-        let entry = StoreEntryV1::History {
-            profile_digest: history.profile_digest,
-            position,
+        self.check_added(root, &added, input.segments, admission)
+    }
+
+    /// Sign the next checkpoint over the same manifest with a new validity window, which also
+    /// takes a newer CTP1 policy and another history key into use. An expired store can be
+    /// renewed.
+    ///
+    /// # Errors
+    /// Returns `StoreWriterBusy` while another writer holds the store, or the refusal of the
+    /// trust bundle, the history signer, the current checkpoint, the validity window or the
+    /// store.
+    pub fn renew_history_checkpoint_v1<R: KeyRegistrySigningPortV1>(
+        &mut self,
+        anchor: ConformanceHistoryAnchorV1,
+        trust: &ConformanceTrustBundleV1<'_>,
+        valid_through: &str,
+        signer: &mut HistorySignerV1<'_, R>,
+    ) -> Result<ConformanceHistoryAnchorV1, ConformancePublicationErrorV1> {
+        let _writer = self.store.lock_writer()?;
+        let admission = admission(trust)?;
+        let trusted_second = trust.pins.trusted_utc_second;
+        admit_history_signer(&admission, trusted_second, signer)?;
+        let writing = self.writing(WriteRequest {
+            admission: &admission,
+            anchor,
+            trusted_second,
+            valid_through,
+        })?;
+        let update = ConformanceManifestUpdateV1 {
+            root: writing.manifest_root(),
+            nodes: BTreeMap::new(),
         };
-        let outcome = match self.store.create(&entry, input.history)? {
-            CreateOutcomeV1::Created => PublicationOutcomeV1::Published,
-            CreateOutcomeV1::AlreadyExists => {
-                let stored = self
-                    .store
-                    .read(&entry, MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1)?;
-                if stored.as_deref() == Some(input.history) {
-                    PublicationOutcomeV1::AlreadyPublished
-                } else {
-                    return Err(ConformancePublicationErrorV1::HistoryPositionConflict);
-                }
-            }
-        };
-        Ok(PublishedHistoryV1 {
-            profile_digest: history.profile_digest,
-            position,
-            outcome,
+        let content = trust_content(trust, &admission)?;
+        self.commit(&writing, content, update, signer)
+    }
+
+    /// The history of a profile and the record of each of its entries, as the newest checkpoint
+    /// binds them: the input of the promotion gate. A profile without a history has an empty one.
+    ///
+    /// # Errors
+    /// Returns the refusal of the current checkpoint in reader mode, or of reading the history.
+    pub fn checkpointed_history_v1(
+        &self,
+        profile_digest: [u8; 32],
+        pins: ConformanceTrustPinsV1,
+        anchor: ConformanceHistoryAnchorV1,
+    ) -> Result<(ConformanceHistoryV1, Vec<Vec<u8>>), ConformancePublicationErrorV1> {
+        self.read_current(anchor, ReadTrust::Stored(pins), |top, _| {
+            let history = self
+                .listed_history(top.checkpoint().manifest_root, profile_digest)?
+                .map_or_else(
+                    || ConformanceHistoryV1::new(profile_digest),
+                    |(_, history)| history,
+                );
+            let records = self.stored_records(&history.entries)?;
+            Ok((history, records))
         })
+    }
+
+    /// A segment of a history being published: a supplied one, or else a stored one.
+    fn new_segment(
+        &self,
+        supplied: &SuppliedHistory<'_>,
+        digest: &[u8; 32],
+    ) -> Result<Vec<u8>, ConformancePublicationErrorV1> {
+        supplied.bytes.get(digest).map_or_else(
+            || {
+                self.read_required(
+                    &history_entry(supplied.newest.profile_digest, *digest),
+                    MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1,
+                )
+            },
+            |bytes| Ok(bytes.to_vec()),
+        )
     }
 
     /// Check the added records and return the segments their lists name.
     fn check_added<'a>(
         &self,
+        root: Option<[u8; 32]>,
         added: &[(Kind, &[u8])],
         supplied: &'a [&'a [u8]],
         admission: &ConformanceTrustAdmissionV1,
@@ -562,29 +807,14 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         }) {
             return Err(ConformancePublicationErrorV1::HistoryRecordsMismatch);
         }
-        self.check_corrections(added, &lists.impacts)?;
-        self.check_withdrawals(added, admission)?;
+        self.check_corrections(root, added, &lists.impacts)?;
+        self.check_withdrawals(root, added, admission)?;
         Ok(lists.segments.into_values().collect())
-    }
-
-    fn put_records(
-        &mut self,
-        entries: &[crate::ConformanceHistoryEntryV1],
-        records: &[&[u8]],
-        segments: &[(StoreEntryV1, &[u8])],
-    ) -> Result<(), ConformancePublicationErrorV1> {
-        let records = entries
-            .iter()
-            .map(|entry| history_record(entry.record_kind, entry.record_digest))
-            .zip(records.iter().copied());
-        for (entry, bytes) in records.chain(segments.iter().copied()) {
-            self.put(entry, bytes)?;
-        }
-        Ok(())
     }
 
     fn check_corrections(
         &self,
+        root: Option<[u8; 32]>,
         added: &[(Kind, &[u8])],
         impacts: &[ListedImpact],
     ) -> Result<(), ConformancePublicationErrorV1> {
@@ -606,7 +836,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             impact.validate_listed(
                 correction,
                 affected_reports,
-                &self.reports_naming(&correction.old_digest)?,
+                &self.reports_naming(root, &correction.old_digest)?,
             )?;
             let source = ConformanceWithdrawalSourceV1 {
                 kind: ConformanceWithdrawalSourceKindV1::Correction,
@@ -632,6 +862,7 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
 
     fn check_withdrawals(
         &self,
+        root: Option<[u8; 32]>,
         added: &[(Kind, &[u8])],
         admission: &ConformanceTrustAdmissionV1,
     ) -> Result<(), ConformancePublicationErrorV1> {
@@ -641,32 +872,90 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             ConformanceWithdrawalV1::from_canonical_cbor,
         );
         for withdrawal in &withdrawals {
-            let index = self.require_index(&withdrawal.withdrawn_report_digest)?;
-            withdrawal
-                .flag(&self.report_cnr1(&index)?)
-                .map_err(ConformancePublicationErrorV1::Governance)?;
-            admission
-                .admit_key(
-                    ConformanceTrustRoleV1::ReportSigning,
-                    &withdrawal.signer_key_id,
-                )
-                .map_err(ConformancePublicationErrorV1::WithdrawalSignerNotAdmitted)?;
+            self.check_withdrawal(root, withdrawal, admission)?;
         }
         Ok(())
     }
 
-    /// The digests of every indexed report whose CNR1 contains `digest`.
+    /// Check that a withdrawal flags a published report and that its signer is admitted.
+    fn check_withdrawal(
+        &self,
+        root: Option<[u8; 32]>,
+        withdrawal: &ConformanceWithdrawalV1,
+        admission: &ConformanceTrustAdmissionV1,
+    ) -> Result<(), ConformancePublicationErrorV1> {
+        let digest = withdrawal.withdrawn_report_digest;
+        let record_digest = self
+            .manifest_value(root, &report_key(&digest))?
+            .ok_or(ConformancePublicationErrorV1::ReportNotPublished(digest))?;
+        let index = self.listed_index(digest, record_digest)?;
+        withdrawal
+            .flag(&self.report_cnr1(&index)?)
+            .map_err(ConformancePublicationErrorV1::Governance)?;
+        admission
+            .admit_key(
+                ConformanceTrustRoleV1::ReportSigning,
+                &withdrawal.signer_key_id,
+            )
+            .map_err(ConformancePublicationErrorV1::WithdrawalSignerNotAdmitted)?;
+        Ok(())
+    }
+
+    /// The digests of every published report that binds `digest` in any field.
     fn reports_naming(
         &self,
+        root: Option<[u8; 32]>,
         digest: &[u8; 32],
     ) -> Result<Vec<[u8; 32]>, ConformancePublicationErrorV1> {
-        let mut naming = Vec::new();
-        for report in self.store.report_digests()? {
-            let cnr1 = self.report_cnr1(&self.require_index(&report)?)?;
-            let names = cnr1.windows(32).any(|window| window == digest.as_slice());
-            naming.extend(names.then_some(report));
+        let naming = self.reference_entries(root, digest)?;
+        for (report, record_digest) in &naming {
+            self.listed_index(*report, *record_digest)?;
+        }
+        Ok(naming.into_keys().collect())
+    }
+
+    /// The CPI1 record digest the manifest holds, by report digest, of every report with a
+    /// reference key for `digest`.
+    fn reference_entries(
+        &self,
+        root: Option<[u8; 32]>,
+        digest: &[u8; 32],
+    ) -> Result<BTreeMap<[u8; 32], [u8; 32]>, ConformancePublicationErrorV1> {
+        let mut naming = BTreeMap::new();
+        for code in REFERENCE_CODES {
+            let prefix = reference_prefix(code, digest);
+            for (key, record_digest) in self.manifest_keys(root, &prefix)? {
+                let mut report = [0; 32];
+                report.copy_from_slice(&key[prefix.len()..]);
+                naming.insert(report, record_digest);
+            }
         }
         Ok(naming)
+    }
+
+    /// The report the stored attestation of an index embeds.
+    fn stored_report(
+        &self,
+        index: &ConformancePublicationIndexV1,
+    ) -> Result<ConformanceReportV1, ConformancePublicationErrorV1> {
+        ConformanceReportV1::from_canonical_cbor(&self.report_cnr1(index)?).map_err(|_| {
+            ConformancePublicationErrorV1::Attestation(ReportAttestationErrorV1::StatementShape)
+        })
+    }
+
+    /// The TPS1 digest the CTP1 policy of an index binds.
+    fn bound_snapshot(
+        &self,
+        index: &ConformancePublicationIndexV1,
+    ) -> Result<[u8; 32], ConformancePublicationErrorV1> {
+        let policy = self.read_object(
+            PublishedObjectV1 {
+                kind: PublishedObjectKindV1::TrustPolicy,
+                name: index.trust_policy_object,
+            },
+            MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1,
+        )?;
+        Ok(decode_policy(&policy)?.trust_policy_snapshot_digest)
     }
 
     /// The exact CNR1 bytes embedded in the stored attestation of a report.
@@ -734,13 +1023,12 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             .ok_or(ConformancePublicationErrorV1::ObjectMissing(*entry))
     }
 
-    /// An object's bytes, checked against its name and the removal tombstones.
+    /// An object's bytes, checked against its name.
     fn read_object(
         &self,
         object: PublishedObjectV1,
         max_bytes: usize,
     ) -> Result<Vec<u8>, ConformancePublicationErrorV1> {
-        self.ensure_not_removed(object)?;
         let entry = StoreEntryV1::Object(object);
         let bytes = self.read_required(&entry, max_bytes)?;
         let digest = match object.kind {
@@ -754,110 +1042,6 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         } else {
             Err(ConformancePublicationErrorV1::ObjectDigestMismatch(entry))
         }
-    }
-
-    fn ensure_not_removed(
-        &self,
-        object: PublishedObjectV1,
-    ) -> Result<(), ConformancePublicationErrorV1> {
-        let Some(artifact_kind) = object.kind.removal_kind() else {
-            return Ok(());
-        };
-        let tombstone = StoreEntryV1::Removal {
-            artifact_kind,
-            artifact_digest: object.name,
-        };
-        if self
-            .store
-            .read(&tombstone, MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1)?
-            .is_some()
-        {
-            Err(ConformancePublicationErrorV1::ObjectRemoved(object))
-        } else {
-            Ok(())
-        }
-    }
-
-    fn ensure_report_not_removed(
-        &self,
-        report_digest: &[u8; 32],
-    ) -> Result<(), ConformancePublicationErrorV1> {
-        let tombstone = StoreEntryV1::Removal {
-            artifact_kind: ConformanceArtifactKindV1::Report,
-            artifact_digest: *report_digest,
-        };
-        if self
-            .store
-            .read(&tombstone, MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1)?
-            .is_some()
-        {
-            Err(ConformancePublicationErrorV1::ReportRemoved(*report_digest))
-        } else {
-            Ok(())
-        }
-    }
-
-    /// The CPI1 entry of a report, or `None` when it is not indexed.
-    fn read_index(
-        &self,
-        report_digest: &[u8; 32],
-    ) -> Result<Option<ConformancePublicationIndexV1>, ConformancePublicationErrorV1> {
-        self.store
-            .read(
-                &StoreEntryV1::ReportIndex(*report_digest),
-                MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1,
-            )?
-            .map(|bytes| {
-                ConformancePublicationIndexV1::from_canonical_cbor(&bytes)
-                    .map_err(ConformancePublicationErrorV1::IndexInvalid)
-                    .and_then(|index| {
-                        if index.report_digest == *report_digest {
-                            Ok(index)
-                        } else {
-                            Err(ConformancePublicationErrorV1::IndexMismatch)
-                        }
-                    })
-            })
-            .transpose()
-    }
-
-    fn require_index(
-        &self,
-        report_digest: &[u8; 32],
-    ) -> Result<ConformancePublicationIndexV1, ConformancePublicationErrorV1> {
-        self.read_index(report_digest)?
-            .ok_or(ConformancePublicationErrorV1::ReportNotPublished(
-                *report_digest,
-            ))
-    }
-
-    /// The highest stored CHS1 history of a profile.
-    fn latest_history(
-        &self,
-        profile_digest: &[u8; 32],
-    ) -> Result<Option<ConformanceHistoryV1>, ConformancePublicationErrorV1> {
-        self.store
-            .latest_history_position(profile_digest)?
-            .map(|position| {
-                self.read_required(
-                    &StoreEntryV1::History {
-                        profile_digest: *profile_digest,
-                        position,
-                    },
-                    MAX_CONFORMANCE_GOVERNANCE_RECORD_BYTES_V1,
-                )
-                .and_then(|bytes| segment_history(&bytes))
-                .and_then(|history| {
-                    if history.profile_digest == *profile_digest {
-                        Ok(history)
-                    } else {
-                        Err(ConformancePublicationErrorV1::Governance(
-                            ConformanceGovernanceErrorV1::ProfileMismatch,
-                        ))
-                    }
-                })
-            })
-            .transpose()
     }
 
     /// The stored record of each history entry, in order.
@@ -879,6 +1063,128 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
 
 const fn history_record(kind: Kind, record_digest: [u8; 32]) -> StoreEntryV1 {
     StoreEntryV1::Record(StoreRecordKindV1::History(kind), record_digest)
+}
+
+const fn history_entry(profile_digest: [u8; 32], record_digest: [u8; 32]) -> StoreEntryV1 {
+    StoreEntryV1::History {
+        profile_digest,
+        record_digest,
+    }
+}
+
+/// The record entries of history entries and their bytes.
+fn record_content<'a>(
+    entries: &[crate::ConformanceHistoryEntryV1],
+    records: &[&'a [u8]],
+) -> Vec<Content<'a>> {
+    entries
+        .iter()
+        .zip(records)
+        .map(|(entry, bytes)| {
+            let record = history_record(entry.record_kind, entry.record_digest);
+            (record, Cow::Borrowed(*bytes))
+        })
+        .collect()
+}
+
+/// The entries of a governance publication: the added records, the segments their lists name,
+/// the supplied history segments and the trust.
+fn governance_content<'a>(
+    input: &GovernancePublicationV1<'a>,
+    added: &[crate::ConformanceHistoryEntryV1],
+    segments: Vec<(StoreEntryV1, &'a [u8])>,
+    supplied: &SuppliedHistory<'a>,
+    admission: &ConformanceTrustAdmissionV1,
+) -> Result<Vec<Content<'a>>, ConformancePublicationErrorV1> {
+    let mut content = record_content(added, input.records);
+    content.extend(
+        segments
+            .into_iter()
+            .map(|(entry, bytes)| (entry, Cow::Borrowed(bytes))),
+    );
+    let profile_digest = supplied.newest.profile_digest;
+    content.extend(supplied.bytes.iter().map(|(digest, bytes)| {
+        let entry = history_entry(profile_digest, *digest);
+        (entry, Cow::Borrowed(*bytes))
+    }));
+    content.extend(trust_content(&input.trust, admission)?);
+    Ok(content)
+}
+
+/// The CPI1 entry of a verified report under the current policy of `admission`.
+fn publication_index(
+    input: &ReportPublicationV1<'_>,
+    admission: &ConformanceTrustAdmissionV1<'_>,
+    report: &ConformanceReportV1,
+    signer_key_id: [u8; 32],
+) -> ConformancePublicationIndexV1 {
+    let mut index = ConformancePublicationIndexV1 {
+        report_digest: report.report_digest,
+        attestation_object: *blake3::hash(input.envelope).as_bytes(),
+        subject_object: report.subject_artifact_digest,
+        profile_digest: report.profile_digest,
+        fixture_bundle_object: report.fixture_bundle_digest,
+        evaluator_object: report.evaluator_binary_digest,
+        evaluator_release_object: *blake3::hash(input.evaluator_release).as_bytes(),
+        limitations_object: report.limitations_digest,
+        build_provenance_object: report.evaluator_build_provenance_digest,
+        trust_policy_object: admission.policy_digest(),
+        signer_key_id,
+        claim_layers: claim_layers(report),
+        evidence_class: EvidenceClassV1::LocalRelaxationEngineeringEvidence,
+        lifecycle_ceiling: LifecycleCeilingV1::Candidate,
+        record_digest: [0; 32],
+    };
+    index.record_digest = index.computed_record_digest();
+    index
+}
+
+/// The objects of a publication other than its trust, in the order [`ConformancePublicationIndexV1`]
+/// names them.
+fn object_content<'a>(
+    input: &ReportPublicationV1<'a>,
+    index: &ConformancePublicationIndexV1,
+) -> Vec<Content<'a>> {
+    let artifacts = input.artifacts;
+    let bytes = [
+        input.envelope,
+        artifacts.subject_artifact,
+        artifacts.profile_cpf1,
+        artifacts.fixture_bundle,
+        artifacts.evaluator_binary,
+        input.evaluator_release,
+        input.limitations,
+        input.build_provenance,
+    ];
+    index
+        .objects()
+        .into_iter()
+        .zip(bytes)
+        .map(|(object, bytes)| (StoreEntryV1::Object(object), Cow::Borrowed(bytes)))
+        .collect()
+}
+
+/// The new segments of a history, by record digest, and the newest of them.
+struct SuppliedHistory<'a> {
+    newest: ConformanceHistorySegmentV1,
+    bytes: SuppliedSegments<'a>,
+}
+
+fn supplied_history<'a>(
+    supplied: &[&'a [u8]],
+) -> Result<SuppliedHistory<'a>, ConformancePublicationErrorV1> {
+    let mut segments = Vec::new();
+    let mut bytes = SuppliedSegments::new();
+    for segment_bytes in supplied {
+        let segment = ConformanceHistorySegmentV1::from_canonical_cbor(segment_bytes)?;
+        bytes.insert(segment.record_digest, *segment_bytes);
+        segments.push(segment);
+    }
+    segments
+        .into_iter()
+        .max_by_key(|segment| segment.first_index)
+        .map(|newest| SuppliedHistory { newest, bytes })
+        .ok_or(ConformancePublicationErrorV1::HistoryRecordsMismatch)
 }
 
 /// The supplied segments by record digest, which is the last field of their bytes.
@@ -951,18 +1257,6 @@ fn named_lists<'a>(
     Ok(NamedLists { segments, impacts })
 }
 
-/// The history a CHS1 segment holds on its own. The store keeps no earlier segments, so a
-/// segment that names one is refused.
-fn segment_history(bytes: &[u8]) -> Result<ConformanceHistoryV1, ConformancePublicationErrorV1> {
-    ConformanceHistorySegmentV1::from_canonical_cbor(bytes)
-        .and_then(|segment| {
-            ConformanceHistoryV1::from_newest_segment(segment, |_| {
-                Err(ConformanceGovernanceErrorV1::BrokenHistoryLink)
-            })
-        })
-        .map_err(ConformancePublicationErrorV1::Governance)
-}
-
 /// Decode every added record of `kind`. The history replay has already validated every record,
 /// so a record that does not decode cannot occur here and is skipped.
 fn decode_added<T>(
@@ -991,33 +1285,11 @@ fn admission<'a>(
     .map_err(ConformancePublicationErrorV1::TrustBundle)
 }
 
-/// The name and bytes of each distinct TPS1 the admitted chain binds, in chain order.
-///
-/// The admission has already matched every one of them, and no chain it admits returns to an
-/// earlier TPS1.
-fn bound_snapshot_objects<'a>(
-    trust: &ConformanceTrustBundleV1<'a>,
-    admission: &ConformanceTrustAdmissionV1<'_>,
-) -> Vec<([u8; 32], &'a [u8])> {
-    let supplied: BTreeMap<[u8; 32], &'a [u8]> = trust
-        .trust_policy_snapshots
-        .iter()
-        .map(|bytes| (*blake3::hash(bytes).as_bytes(), *bytes))
-        .collect();
-    let mut names = admission.bound_snapshot_digests();
-    names.dedup();
-    names
-        .into_iter()
-        .map(|name| (name, supplied[&name]))
-        .collect()
-}
-
-/// Whether the chain and its snapshots are within their maximum counts and record sizes.
+/// Whether the chain has no more snapshots than policies and every record is within its size.
 fn trust_within_bounds(trust: &ConformanceTrustBundleV1<'_>) -> bool {
     let chain = trust.policy_chain;
     let snapshots = trust.trust_policy_snapshots;
-    chain.len() <= MAX_PUBLISHED_TRUST_POLICIES_V1
-        && snapshots.len() <= chain.len()
+    snapshots.len() <= chain.len()
         && snapshots
             .iter()
             .all(|snapshot| snapshot.len() <= MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1)
@@ -1027,10 +1299,10 @@ fn trust_within_bounds(trust: &ConformanceTrustBundleV1<'_>) -> bool {
 }
 
 fn within_bounds(input: &ReportPublicationV1<'_>) -> bool {
-    within_bounds_with(input, MAX_PUBLISHED_OBJECT_BYTES_V1)
+    within_bounds_with(input, OBJECT_BOUNDS)
 }
 
-fn within_bounds_with(input: &ReportPublicationV1<'_>, max_object_bytes: usize) -> bool {
+fn within_bounds_with(input: &ReportPublicationV1<'_>, bounds: [usize; 5]) -> bool {
     let artifacts = &input.artifacts;
     trust_within_bounds(&input.trust)
         && [
@@ -1039,6 +1311,7 @@ fn within_bounds_with(input: &ReportPublicationV1<'_>, max_object_bytes: usize) 
                 input.evaluator_release.len(),
                 MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
             ),
+            (input.build_provenance.len(), MAX_BUILD_PROVENANCE_BYTES_V1),
         ]
         .iter()
         .all(|(length, maximum)| length <= maximum)
@@ -1050,11 +1323,22 @@ fn within_bounds_with(input: &ReportPublicationV1<'_>, max_object_bytes: usize) 
             input.limitations,
         ]
         .iter()
-        .all(|bytes| bytes.len() <= max_object_bytes)
+        .zip(bounds)
+        .all(|(bytes, maximum)| bytes.len() <= maximum)
 }
 
-/// The evaluator release and label rules every published report must meet.
+/// The evaluator release, provenance and label rules every published report must meet.
 fn check_release_and_labels(
+    input: &ReportPublicationV1<'_>,
+    admission: &ConformanceTrustAdmissionV1,
+    report: &ConformanceReportV1,
+) -> Result<(), ConformancePublicationErrorV1> {
+    check_evaluator_evidence(input, admission, report)?;
+    check_labels(report, input.limitations)
+}
+
+/// The signed release and the build provenance of the evaluator must match the report.
+fn check_evaluator_evidence(
     input: &ReportPublicationV1<'_>,
     admission: &ConformanceTrustAdmissionV1,
     report: &ConformanceReportV1,
@@ -1062,10 +1346,15 @@ fn check_release_and_labels(
     verify_release_for_report(
         input.evaluator_release,
         admission,
+        &admission.policy().minimum_evaluator_protocol_version,
         input.artifacts.evaluator_binary,
         report,
     )?;
-    check_labels(report, input.limitations)
+    check_build_provenance(
+        input.build_provenance,
+        report,
+        input.artifacts.evaluator_binary,
+    )
 }
 
 /// The sorted, distinct claim layers of a report's cases.
@@ -1148,8 +1437,9 @@ fn labelled(text: &NormalizedText, layer: ClaimLayerV1) -> bool {
 mod tests {
     use super::{
         labelled, normalized, within_bounds, within_bounds_with, ConformanceTrustBundleV1,
-        ConformanceTrustPinsV1, ReportPublicationV1, MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1,
-        MAX_PUBLISHED_OBJECT_BYTES_V1, MAX_PUBLISHED_TRUST_POLICIES_V1,
+        ConformanceTrustPinsV1, ReportPublicationV1, MAX_BUILD_PROVENANCE_BYTES_V1,
+        MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1, MAX_PUBLISHED_LIMITATIONS_BYTES_V1,
+        MAX_PUBLISHED_OBJECT_BYTES_V1, MAX_PUBLISHED_PROFILE_BYTES_V1, OBJECT_BOUNDS,
     };
     use crate::{ClaimLayerV1, ConformanceTrustAnchorV1, ReportAttestationArtifactsV1};
 
@@ -1202,6 +1492,8 @@ mod tests {
                 evaluator_binary,
             },
             limitations,
+            build_provenance: &[],
+            valid_through: "",
             trust: ConformanceTrustBundleV1 {
                 policy_chain: &[],
                 trust_policy_snapshots: &[],
@@ -1228,11 +1520,11 @@ mod tests {
         const MAX: usize = 16;
         for position in 0..5 {
             assert!(
-                within_bounds_with(&input(only(position, &[0; MAX])), MAX),
+                within_bounds_with(&input(only(position, &[0; MAX])), [MAX; 5]),
                 "{position} at"
             );
             assert!(
-                !within_bounds_with(&input(only(position, &[0; MAX + 1])), MAX),
+                !within_bounds_with(&input(only(position, &[0; MAX + 1])), [MAX; 5]),
                 "{position} beyond"
             );
         }
@@ -1241,7 +1533,13 @@ mod tests {
     #[test]
     fn the_published_bounds_are_the_documented_ones() {
         assert_eq!(MAX_PUBLISHED_OBJECT_BYTES_V1, 1 << 30);
-        assert_eq!(MAX_PUBLISHED_TRUST_POLICIES_V1, 64);
+        assert_eq!(MAX_PUBLISHED_PROFILE_BYTES_V1, 16_777_216);
+        assert_eq!(MAX_PUBLISHED_LIMITATIONS_BYTES_V1, 1_048_576);
+        assert_eq!(
+            OBJECT_BOUNDS,
+            [1 << 30, 16_777_216, 1 << 30, 1 << 30, 1_048_576]
+        );
+        assert_eq!(MAX_BUILD_PROVENANCE_BYTES_V1, 1_048_576);
         assert_eq!(MAX_EVALUATOR_RELEASE_ATTESTATION_BYTES_V1, 65_536);
         assert!(within_bounds(&input([&[]; 5])));
     }
