@@ -1,0 +1,150 @@
+//! Offline operator commands over the deployment trust state store.
+//!
+//! ```text
+//! piglor-gateway advance-trust-policy <absolute-tps1-path>
+//! piglor-gateway reset-trust-clock
+//! ```
+//!
+//! Each command runs under its own systemd unit, whose credential directory
+//! holds exactly the deployment release anchor
+//! [`pos_local_erasure_loader::deployment_trust::RELEASE_TRUST_CREDENTIAL_NAME`].
+//! The store's write transaction serializes them with a running Gateway, and
+//! each success leaves an audit record.
+//!
+//! `advance-trust-policy` is the only production command that installs a
+//! successor TPS1. `reset-trust-clock` moves the Air-Gapped UTC high-water
+//! mark to the current host clock and never changes the TPS1.
+
+use std::{
+    fs::File,
+    io::{self, Read as _},
+    path::{Path, PathBuf},
+};
+
+use pos_conformance::MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1;
+use pos_local_erasure_loader::credentials::read_single_credential;
+use pos_local_erasure_loader::deployment_trust::{
+    release_trust_from_credential, DeploymentTrustErrorV1, MAX_RELEASE_TRUST_CREDENTIAL_BYTES,
+    RELEASE_TRUST_CREDENTIAL_NAME,
+};
+use pos_store::trust_policy_registry::{
+    DeploymentTrustPolicyRegistryV1, OperatorReleaseTrustV1, TrustPolicyRegistryErrorV1,
+};
+use thiserror::Error;
+
+/// Closed refusals of the trust policy operator commands.
+#[derive(Debug, Error)]
+pub enum TrustPolicyOperatorErrorV1 {
+    #[error(
+        "Usage: piglor-gateway advance-trust-policy <absolute-tps1-path> | \
+         piglor-gateway reset-trust-clock"
+    )]
+    Usage,
+    #[error("the TPS1 file cannot be read: {0}")]
+    PolicyFile(io::Error),
+    #[error("the release trust credential is unavailable")]
+    Credentials,
+    #[error(transparent)]
+    ReleaseTrust(DeploymentTrustErrorV1),
+    #[error(
+        "the TPS1 is expired or too close to its expiry. Nothing was saved, and revocations in \
+         this file are NOT active. Sign a TPS1 with a later expiry and run the command again"
+    )]
+    Expired,
+    #[error("{0}. The TPS1 was not installed, and revocations in this file are NOT active")]
+    NotInstalled(TrustPolicyRegistryErrorV1),
+    #[error("the trust clock was not reset: {0}")]
+    NotReset(TrustPolicyRegistryErrorV1),
+}
+
+/// One parsed trust policy operator command.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TrustPolicyOperatorCommandV1 {
+    /// Install the successor TPS1 in this file.
+    Advance(PathBuf),
+    /// Reset the Air-Gapped UTC high-water mark.
+    ResetClock,
+}
+
+impl TrustPolicyOperatorCommandV1 {
+    /// Parse a command name and its arguments.
+    ///
+    /// # Errors
+    /// Returns [`TrustPolicyOperatorErrorV1::Usage`] for an unknown command,
+    /// a wrong argument count or a path that is not absolute.
+    pub fn parse(command: &str, arguments: &[String]) -> Result<Self, TrustPolicyOperatorErrorV1> {
+        match (command, arguments) {
+            ("advance-trust-policy", [path]) if Path::new(path).is_absolute() => {
+                Ok(Self::Advance(PathBuf::from(path)))
+            }
+            ("reset-trust-clock", []) => Ok(Self::ResetClock),
+            _ => Err(TrustPolicyOperatorErrorV1::Usage),
+        }
+    }
+
+    /// Run the command on the trust state store at `trust_state` under the
+    /// release anchor in `credential_directory`, and return its report.
+    ///
+    /// # Errors
+    /// Returns a [`TrustPolicyOperatorErrorV1`] refusal.
+    pub fn execute(
+        &self,
+        credential_directory: &Path,
+        trust_state: &Path,
+    ) -> Result<String, TrustPolicyOperatorErrorV1> {
+        let release = release_trust(credential_directory)?;
+        match self {
+            Self::Advance(path) => read_policy(path)
+                .map_err(TrustPolicyOperatorErrorV1::PolicyFile)
+                .and_then(|tps1| advance(trust_state, release, &tps1))
+                .map(|epoch| format!("TPS1 epoch {epoch} is installed")),
+            Self::ResetClock => {
+                DeploymentTrustPolicyRegistryV1::reset_clock_explicit(trust_state, release)
+                    .map_err(TrustPolicyOperatorErrorV1::NotReset)
+                    .map(|()| "the trust clock mark is reset to the current host clock".to_owned())
+            }
+        }
+    }
+}
+
+fn release_trust(
+    credential_directory: &Path,
+) -> Result<OperatorReleaseTrustV1, TrustPolicyOperatorErrorV1> {
+    read_single_credential(
+        credential_directory,
+        RELEASE_TRUST_CREDENTIAL_NAME,
+        rustix::process::geteuid().as_raw(),
+        MAX_RELEASE_TRUST_CREDENTIAL_BYTES,
+    )
+    .map_err(|_| TrustPolicyOperatorErrorV1::Credentials)
+    .and_then(|bytes| {
+        release_trust_from_credential(&bytes).map_err(TrustPolicyOperatorErrorV1::ReleaseTrust)
+    })
+}
+
+/// Read at most one byte more than the largest TPS1; the registry refuses
+/// the oversized record.
+fn read_policy(path: &Path) -> io::Result<Vec<u8>> {
+    let limit = MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1 as u64 + 1;
+    let mut bytes = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(limit).read_to_end(&mut bytes))
+        .map(|_| bytes)
+}
+
+fn advance(
+    trust_state: &Path,
+    release: OperatorReleaseTrustV1,
+    tps1: &[u8],
+) -> Result<u64, TrustPolicyOperatorErrorV1> {
+    DeploymentTrustPolicyRegistryV1::open_current(trust_state, release)
+        .and_then(|mut registry| registry.advance_explicit(tps1))
+        .map_err(|error| match error {
+            TrustPolicyRegistryErrorV1::Expired => TrustPolicyOperatorErrorV1::Expired,
+            error => TrustPolicyOperatorErrorV1::NotInstalled(error),
+        })
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests;

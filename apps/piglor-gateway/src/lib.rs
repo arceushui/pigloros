@@ -92,6 +92,8 @@ pub mod store_installation;
 // Public so its crate-only items satisfy `unreachable_pub` and
 // `clippy::redundant_pub_crate`, as `host_timelines` above.
 pub mod subject_export;
+#[cfg(target_os = "linux")]
+pub mod trust_policy_operator;
 pub mod world_bodies;
 
 pub use authorization::{

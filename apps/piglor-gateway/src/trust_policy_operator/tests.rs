@@ -1,0 +1,169 @@
+use std::path::{Path, PathBuf};
+
+use ed25519_dalek::Signer as _;
+use pos_conformance::TrustPolicySnapshotV1;
+use pos_local_erasure_loader::deployment_trust::RELEASE_TRUST_CREDENTIAL_NAME;
+
+use super::{TrustPolicyOperatorCommandV1 as Command, TrustPolicyOperatorErrorV1 as Refusal};
+use crate::local_erasure_signing_fixture::{
+    credential_directory, operator, Deployment, TestResult, BUNDLE_ROOT,
+};
+
+struct Fixture {
+    directory: tempfile::TempDir,
+    deployment: Deployment,
+    credentials: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> TestResult<Self> {
+        let directory = tempfile::tempdir()?;
+        let deployment = Deployment::new(&[])?;
+        let credentials = credential_directory(
+            &directory.path().join("credentials"),
+            &[(RELEASE_TRUST_CREDENTIAL_NAME, deployment.release.as_bytes())],
+        )?;
+        Ok(Self {
+            directory,
+            deployment,
+            credentials,
+        })
+    }
+
+    /// Write a signed successor that revokes the bundle root.
+    fn successor(&self, valid_through: &str) -> TestResult<Command> {
+        let current = self.deployment.trust()?;
+        let mut snapshot = TrustPolicySnapshotV1::from_canonical_cbor(current.bytes())?;
+        snapshot.epoch += 1;
+        snapshot.previous_snapshot_digest = Some(current.digest());
+        snapshot.revoked_key_ids = vec![BUNDLE_ROOT.to_owned()];
+        valid_through.clone_into(&mut snapshot.offline_valid_through);
+        let message = snapshot.operator_signature_message_v1()?;
+        snapshot.operator_signature = operator().sign(&message).to_bytes();
+        self.file(&snapshot.to_canonical_cbor()?)
+    }
+
+    fn file(&self, bytes: &[u8]) -> TestResult<Command> {
+        let path = self.directory.path().join("successor.tps1");
+        std::fs::write(&path, bytes)?;
+        Ok(Command::Advance(path))
+    }
+
+    fn run(&self, command: &Command) -> Result<String, Refusal> {
+        command.execute(&self.credentials, &self.deployment.state)
+    }
+}
+
+fn refusal(result: Result<String, Refusal>) -> TestResult<String> {
+    Ok(result
+        .err()
+        .ok_or("the command must be refused")?
+        .to_string())
+}
+
+#[test]
+fn an_advance_installs_the_successor_and_its_revocations() -> TestResult {
+    let fixture = Fixture::new()?;
+    let command = fixture.successor("9999-12-31T23:59:59Z")?;
+    assert_eq!(fixture.run(&command)?, "TPS1 epoch 2 is installed");
+    let current = fixture.deployment.trust()?;
+    assert_eq!(current.snapshot().epoch, 2);
+    assert_eq!(current.snapshot().revoked_key_ids, [BUNDLE_ROOT]);
+    assert_eq!(fixture.run(&command)?, "TPS1 epoch 2 is installed");
+    Ok(())
+}
+
+#[test]
+fn a_refused_advance_says_that_its_revocations_are_not_active() -> TestResult {
+    let fixture = Fixture::new()?;
+    let expired = refusal(fixture.run(&fixture.successor("2020-01-01T00:00:00Z")?))?;
+    assert!(expired.contains("Nothing was saved"));
+    assert!(expired.contains("NOT active"));
+    assert!(expired.contains("later expiry"));
+    let malformed = refusal(fixture.run(&fixture.file(b"not a TPS1")?))?;
+    assert!(malformed.contains("invalid deployment TPS1 snapshot"));
+    assert!(malformed.contains("NOT active"));
+    assert_eq!(fixture.deployment.trust()?.snapshot().epoch, 1);
+    Ok(())
+}
+
+#[test]
+fn a_clock_reset_keeps_the_installed_policy() -> TestResult {
+    let fixture = Fixture::new()?;
+    let before = fixture.deployment.trust()?.digest();
+    assert!(fixture.run(&Command::ResetClock)?.contains("reset"));
+    assert_eq!(fixture.deployment.trust()?.digest(), before);
+    let absent = Command::ResetClock.execute(&fixture.credentials, Path::new("/absent/trust.db"));
+    assert!(refusal(absent)?.contains("was not reset"));
+    Ok(())
+}
+
+#[test]
+fn unavailable_inputs_refuse_before_the_store_changes() -> TestResult {
+    let fixture = Fixture::new()?;
+    let absent = Command::Advance(fixture.directory.path().join("absent.tps1"));
+    assert!(refusal(fixture.run(&absent))?.contains("cannot be read"));
+    let invalid = credential_directory(
+        &fixture.directory.path().join("invalid"),
+        &[(RELEASE_TRUST_CREDENTIAL_NAME, b"policy_id = 1")],
+    )?;
+    for (directory, expected) in [
+        (invalid, "credential is invalid"),
+        (
+            fixture.directory.path().join("absent"),
+            "credential is unavailable",
+        ),
+    ] {
+        let refused = Command::ResetClock.execute(&directory, &fixture.deployment.state);
+        assert!(refusal(refused)?.contains(expected));
+    }
+    Ok(())
+}
+
+#[test]
+fn only_the_documented_command_lines_parse() -> TestResult {
+    let parse = |command: &str, arguments: &[&str]| {
+        let arguments: Vec<String> = arguments.iter().map(|text| (*text).to_owned()).collect();
+        Command::parse(command, &arguments)
+    };
+    assert_eq!(
+        parse("advance-trust-policy", &["/policy.tps1"])?,
+        Command::Advance(PathBuf::from("/policy.tps1"))
+    );
+    assert_eq!(parse("reset-trust-clock", &[])?, Command::ResetClock);
+    for (command, arguments) in [
+        ("advance-trust-policy", [].as_slice()),
+        ("advance-trust-policy", ["policy.tps1"].as_slice()),
+        ("advance-trust-policy", ["/a", "/b"].as_slice()),
+        ("reset-trust-clock", ["/a"].as_slice()),
+        ("other", [].as_slice()),
+    ] {
+        assert!(matches!(parse(command, arguments), Err(Refusal::Usage)));
+    }
+    Ok(())
+}
+
+#[test]
+fn each_unit_runs_a_command_that_parses() -> TestResult {
+    for (unit, expected) in [
+        (
+            include_str!("../../../../deploy/systemd/piglor-gateway-trust-policy-advance.service"),
+            Command::Advance(PathBuf::from(
+                "/var/lib/pigloros/trust-policy-successor.tps1",
+            )),
+        ),
+        (
+            include_str!("../../../../deploy/systemd/piglor-gateway-trust-clock-reset.service"),
+            Command::ResetClock,
+        ),
+    ] {
+        let line = unit
+            .lines()
+            .find_map(|line| line.strip_prefix("ExecStart=/usr/bin/piglor-gateway "))
+            .ok_or("the unit starts the Gateway binary")?;
+        let words: Vec<String> = line.split(' ').map(str::to_owned).collect();
+        let (command, arguments) = words.split_first().ok_or("the unit names a command")?;
+        assert_eq!(Command::parse(command, arguments)?, expected);
+    }
+    Ok(())
+}

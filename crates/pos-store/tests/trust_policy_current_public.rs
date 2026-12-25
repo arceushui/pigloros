@@ -37,6 +37,7 @@ fn release(snapshot: &TrustPolicySnapshotV1, genesis: &[u8]) -> OperatorReleaseT
         snapshot.policy_id.clone(),
         operator().verifying_key().to_bytes(),
         *blake3::hash(genesis).as_bytes(),
+        DeploymentClockV1::Local,
     )
 }
 

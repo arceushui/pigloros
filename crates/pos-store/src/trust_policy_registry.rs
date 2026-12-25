@@ -70,20 +70,18 @@ pub struct OperatorReleaseTrustV1 {
 impl OperatorReleaseTrustV1 {
     /// Construct release inputs; the trusted Gateway host must pin these to
     /// its independently approved release, not accept them from a caller.
-    ///
-    /// Admission under this value follows [`DeploymentClockV1::Local`]. A
-    /// host that admits an EPF1 uses [`Self::select`] instead.
     #[must_use]
     pub const fn new(
         policy_id: String,
         operator_public_key: [u8; 32],
         genesis_digest: [u8; 32],
+        clock: DeploymentClockV1,
     ) -> Self {
         Self {
             policy_id,
             operator_public_key,
             genesis_digest,
-            clock: DeploymentClockV1::Local,
+            clock,
         }
     }
 
@@ -264,6 +262,19 @@ struct StoredSnapshot {
     utc_high_water: u64,
 }
 
+/// An incoming TPS1 that passed every check needing no stored state.
+struct IncomingPolicy {
+    snapshot: TrustPolicySnapshotV1,
+    digest: [u8; 32],
+    expiry: u64,
+}
+
+/// What applying a TPS1 did inside a transaction still to be committed.
+struct AppliedPolicy {
+    changed: bool,
+    mark: Option<u64>,
+}
+
 /// One private `SQLite` WAL state store owned by the Gateway host.
 ///
 /// A whole-store rollback while the host is stopped is outside the protection
@@ -363,7 +374,7 @@ impl DeploymentTrustPolicyRegistryV1 {
             .and_then(|transaction| {
                 read_trusted_state(&transaction, release).and_then(|_| {
                     store_mark(&transaction, now)
-                        .and_then(|()| audit_clock_reset(&transaction))
+                        .and_then(|()| audit_current(&transaction, "operator-clock-reset"))
                         .and_then(|()| transaction.commit())
                         .map_err(storage_unavailable)
                 })
@@ -467,21 +478,15 @@ impl DeploymentTrustPolicyRegistryV1 {
         request: GatewayEpf1TrustRequestV1<'_>,
         now: u64,
     ) -> Result<AdmittedTrustSnapshotV1, TrustPolicyRegistryErrorV1> {
-        self.ensure_path_identity()?;
-        let incoming = authenticate(exact_tps1, &self.release)?;
-        require_global_position(&incoming)?;
-        let expiry = readable_expiry(&incoming)?;
-        let digest = raw_digest(exact_tps1);
+        let incoming = self.check_incoming(exact_tps1)?;
         let release = &self.release;
         self.connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage_unavailable)
             .and_then(|transaction| {
-                let stored = read_trusted_state(&transaction, release)?;
-                let mark = release.clock.check(now, expiry, stored.utc_high_water)?;
-                advance_state(&transaction, &stored, exact_tps1, &incoming, &digest)?;
-                let verdict = verify_epf1(&incoming, &request);
-                if let Some(mark) = mark.filter(|_| verdict.is_ok()) {
+                let applied = apply_policy(&transaction, release, exact_tps1, &incoming, now)?;
+                let verdict = verify_epf1(&incoming.snapshot, &request);
+                if let Some(mark) = applied.mark.filter(|_| verdict.is_ok()) {
                     store_mark(&transaction, mark).map_err(storage_unavailable)?;
                 }
                 transaction
@@ -491,11 +496,69 @@ impl DeploymentTrustPolicyRegistryV1 {
             })
             .and_then(|verdict| self.ensure_path_identity().and(verdict))
             .map(|(raw_epf1_digest, signing_root)| AdmittedTrustSnapshotV1 {
-                digest,
-                epoch: incoming.epoch,
+                digest: incoming.digest,
+                epoch: incoming.snapshot.epoch,
                 raw_epf1_digest,
                 signing_root,
             })
+    }
+
+    /// Explicit operator advance to one signed successor TPS1, serialized
+    /// with a running Gateway by the store's write transaction.
+    ///
+    /// It applies the same checks as an admission, without an EPF1, and
+    /// returns the installed epoch. Resubmitting the current TPS1 changes
+    /// only the Air-Gapped high-water mark. Every success leaves an audit
+    /// record.
+    ///
+    /// # Errors
+    /// Rejects a stale, forged or expired TPS1, a clock before the high-water
+    /// mark, and corrupt or replaced state. A rejected TPS1 changes no state,
+    /// so its revocations do not apply.
+    pub fn advance_explicit(
+        &mut self,
+        exact_tps1: &[u8],
+    ) -> Result<u64, TrustPolicyRegistryErrorV1> {
+        utc_seconds(SystemTime::now()).and_then(|now| self.advance_at(exact_tps1, now))
+    }
+
+    fn advance_at(
+        &mut self,
+        exact_tps1: &[u8],
+        now: u64,
+    ) -> Result<u64, TrustPolicyRegistryErrorV1> {
+        let incoming = self.check_incoming(exact_tps1)?;
+        let release = &self.release;
+        self.connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_unavailable)
+            .and_then(|transaction| {
+                let applied = apply_policy(&transaction, release, exact_tps1, &incoming, now)?;
+                if !applied.changed {
+                    audit_current(&transaction, "operator-resubmit")
+                        .map_err(storage_unavailable)?;
+                }
+                if let Some(mark) = applied.mark {
+                    store_mark(&transaction, mark).map_err(storage_unavailable)?;
+                }
+                transaction.commit().map_err(storage_unavailable)
+            })
+            .and_then(|()| self.ensure_path_identity())
+            .map(|()| incoming.snapshot.epoch)
+    }
+
+    fn check_incoming(
+        &self,
+        exact_tps1: &[u8],
+    ) -> Result<IncomingPolicy, TrustPolicyRegistryErrorV1> {
+        self.ensure_path_identity()?;
+        let snapshot = authenticate(exact_tps1, &self.release)?;
+        require_global_position(&snapshot)?;
+        readable_expiry(&snapshot).map(|expiry| IncomingPolicy {
+            snapshot,
+            digest: raw_digest(exact_tps1),
+            expiry,
+        })
     }
 
     fn ensure_path_identity(&self) -> Result<(), TrustPolicyRegistryErrorV1> {
@@ -513,31 +576,52 @@ fn path_identity(path: &Path) -> Result<(u64, u64), TrustPolicyRegistryErrorV1> 
         .map_err(|_| TrustPolicyRegistryErrorV1::MissingState)
 }
 
+/// Check the clock against the stored state, then advance it to `incoming`
+/// inside the caller's transaction. The caller stores the returned mark.
+fn apply_policy(
+    connection: &Connection,
+    release: &OperatorReleaseTrustV1,
+    exact_tps1: &[u8],
+    incoming: &IncomingPolicy,
+    now: u64,
+) -> Result<AppliedPolicy, TrustPolicyRegistryErrorV1> {
+    let stored = read_trusted_state(connection, release)?;
+    let mark = release
+        .clock
+        .check(now, incoming.expiry, stored.utc_high_water)?;
+    advance_state(connection, &stored, exact_tps1, incoming)
+        .map(|changed| AppliedPolicy { changed, mark })
+}
+
 /// Advance stored TPS1 to one signed successor inside the caller's
-/// transaction; resubmitting the current exact bytes is a no-op.
+/// transaction and report whether it changed; resubmitting the current exact
+/// bytes is a no-op.
 fn advance_state(
     connection: &Connection,
     stored: &StoredSnapshot,
     exact_tps1: &[u8],
-    incoming: &TrustPolicySnapshotV1,
-    digest: &[u8; 32],
-) -> Result<(), TrustPolicyRegistryErrorV1> {
+    incoming: &IncomingPolicy,
+) -> Result<bool, TrustPolicyRegistryErrorV1> {
+    let IncomingPolicy {
+        snapshot, digest, ..
+    } = incoming;
     if exact_tps1 == stored.bytes.as_slice() {
-        return Ok(());
+        return Ok(false);
     }
-    if incoming.epoch <= stored.snapshot.epoch
-        || incoming.previous_snapshot_digest != Some(stored.digest)
+    if snapshot.epoch <= stored.snapshot.epoch
+        || snapshot.previous_snapshot_digest != Some(stored.digest)
     {
         return Err(TrustPolicyRegistryErrorV1::StaleSnapshot);
     }
     let epoch =
-        i64::try_from(incoming.epoch).map_err(|_| TrustPolicyRegistryErrorV1::InvalidSnapshot)?;
+        i64::try_from(snapshot.epoch).map_err(|_| TrustPolicyRegistryErrorV1::InvalidSnapshot)?;
     connection
         .execute(
             "UPDATE deployment_trust_state SET epoch = ?1, full_digest = ?2, exact_bytes = ?3 WHERE singleton = 1",
             params![epoch, digest.as_slice(), exact_tps1],
         )
         .and_then(|_| audit(connection, "operator-successor", epoch, digest))
+        .map(|()| true)
         .map_err(storage_unavailable)
 }
 
@@ -780,13 +864,13 @@ fn audit(
         .map(|_| ())
 }
 
-/// Record a mark reset against the unchanged current TPS1.
-fn audit_clock_reset(connection: &Connection) -> rusqlite::Result<()> {
+/// Record an operator action that leaves the current TPS1 unchanged.
+fn audit_current(connection: &Connection, action: &str) -> rusqlite::Result<()> {
     connection
         .execute(
             "INSERT INTO deployment_trust_audit(action, epoch, full_digest)
-             SELECT 'operator-clock-reset', epoch, full_digest FROM deployment_trust_state",
-            [],
+             SELECT ?1, epoch, full_digest FROM deployment_trust_state",
+            params![action],
         )
         .map(|_| ())
 }
@@ -890,6 +974,7 @@ mod tests {
             snapshot.policy_id.clone(),
             signer().verifying_key().to_bytes(),
             raw_digest(genesis),
+            DeploymentClockV1::Local,
         )
     }
 
@@ -1136,6 +1221,7 @@ mod tests {
             "another-policy".to_owned(),
             signer().verifying_key().to_bytes(),
             raw_digest(&genesis),
+            DeploymentClockV1::Local,
         );
         assert_eq!(
             DeploymentTrustPolicyRegistryV1::provision_explicit(&path, &wrong_policy, &genesis),
@@ -1145,6 +1231,7 @@ mod tests {
             snapshot.policy_id.clone(),
             signer().verifying_key().to_bytes(),
             [7; 32],
+            DeploymentClockV1::Local,
         );
         assert_eq!(
             DeploymentTrustPolicyRegistryV1::provision_explicit(&path, &wrong_genesis, &genesis),
@@ -1468,6 +1555,7 @@ mod tests {
             snapshot.policy_id.clone(),
             SigningKey::from_bytes(&[30; 32]).verifying_key().to_bytes(),
             raw_digest(&genesis),
+            DeploymentClockV1::Local,
         );
         assert!(matches!(
             DeploymentTrustPolicyRegistryV1::open_current(&path, foreign_release),
@@ -1973,5 +2061,78 @@ mod tests {
             utc_seconds(UNIX_EPOCH - std::time::Duration::from_secs(1)),
             Err(TrustPolicyRegistryErrorV1::TrustedTimeUnavailable)
         );
+    }
+
+    #[test]
+    fn an_operator_advance_follows_the_clock_rule_and_is_audited(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, path, snapshot, genesis, _) = provisioned()?;
+        let expiry = readable_expiry(&snapshot)?;
+        let mark = i64::try_from(TEST_NOW)?;
+        let mut revoking = successor_of(&snapshot, &genesis);
+        revoking
+            .revoked_key_ids
+            .push(snapshot.trust_roots[0].key_id.clone());
+        let successor = signed(revoking)?;
+        let mut registry =
+            DeploymentTrustPolicyRegistryV1::open_current(&path, air_gapped(&snapshot, &genesis))?;
+        assert_eq!(
+            registry.advance_at(&successor, expiry - MARGIN + 1),
+            Err(TrustPolicyRegistryErrorV1::Expired)
+        );
+        assert_eq!(stored_row(&path)?, (1, 0));
+        assert_eq!(registry.advance_at(&genesis, TEST_NOW), Ok(1));
+        assert_eq!(stored_row(&path)?, (1, mark));
+        assert_eq!(
+            registry.advance_at(&successor, TEST_NOW - 1),
+            Err(TrustPolicyRegistryErrorV1::TrustedTimeRegressed)
+        );
+        assert_eq!(stored_row(&path)?, (1, mark));
+        assert_eq!(registry.advance_at(&successor, TEST_NOW + 1), Ok(2));
+        assert_eq!(stored_row(&path)?, (2, mark + 1));
+        assert_eq!(
+            registry.advance_at(&genesis, TEST_NOW + 1),
+            Err(TrustPolicyRegistryErrorV1::StaleSnapshot)
+        );
+        let actions: String = Connection::open(&path)?.query_row(
+            "SELECT group_concat(action) FROM
+             (SELECT action FROM deployment_trust_audit ORDER BY sequence)",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(
+            actions,
+            "operator-genesis,operator-resubmit,operator-successor"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_operator_advance_that_cannot_be_recorded_changes_nothing(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for (denied, successor) in [
+            ("INSERT ON deployment_trust_audit", false),
+            ("UPDATE OF utc_high_water ON deployment_trust_state", true),
+        ] {
+            let (_directory, path, snapshot, genesis, _) = provisioned()?;
+            let mut registry = DeploymentTrustPolicyRegistryV1::open_current(
+                &path,
+                air_gapped(&snapshot, &genesis),
+            )?;
+            Connection::open(&path)?.execute_batch(&format!(
+                "CREATE TRIGGER deny BEFORE {denied} BEGIN SELECT RAISE(ABORT, 'denied'); END;"
+            ))?;
+            let tps1 = if successor {
+                signed(successor_of(&snapshot, &genesis))?
+            } else {
+                genesis
+            };
+            assert_eq!(
+                registry.advance_at(&tps1, TEST_NOW),
+                Err(TrustPolicyRegistryErrorV1::StorageUnavailable)
+            );
+            assert_eq!(stored_row(&path)?, (1, 0));
+        }
+        Ok(())
     }
 }

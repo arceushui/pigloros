@@ -52,6 +52,8 @@ use piglor_gateway::startup::{
     stale_binding_exit, stop_after_bind_failure, GatewayHostStoreV1,
 };
 #[cfg(target_os = "linux")]
+use piglor_gateway::trust_policy_operator::TrustPolicyOperatorCommandV1;
+#[cfg(target_os = "linux")]
 use piglor_gateway::world_bodies::provision_world_bodies_from_credentials;
 use piglor_gateway::{
     erasure_admissions, owntracks, router_for_addr, AppState, Gateway, LedgerConfig,
@@ -79,6 +81,10 @@ const LOCAL_PRINCIPAL_CREDENTIAL_DIRECTORY: &str =
     "/run/credentials/piglor-gateway-local-principal-provision.service";
 const LOCAL_ERASURE_CREDENTIAL_DIRECTORY: &str =
     "/run/credentials/piglor-gateway-local-erasure-provision.service";
+const ADVANCE_TRUST_POLICY_CREDENTIAL_DIRECTORY: &str =
+    "/run/credentials/piglor-gateway-trust-policy-advance.service";
+const RESET_TRUST_CLOCK_CREDENTIAL_DIRECTORY: &str =
+    "/run/credentials/piglor-gateway-trust-clock-reset.service";
 const WORLD_BODIES_CREDENTIAL_DIRECTORY: &str =
     "/run/credentials/piglor-gateway-world-bodies-provision.service";
 #[cfg(all(target_os = "linux", feature = "test-support"))]
@@ -103,7 +109,7 @@ macro_rules! migrate_mode_synopsis {
 const USAGE_SYNOPSIS: &str = concat!(
     "Usage: piglor-gateway <owntracks|erasure-admissions|serve --profile <profile> [addr] [sqlite-path] [--network-grant <owntracks|public-read-only>]... [--owntracks-owner-key <path>] [--require-local-fork-authority] [--require-local-erasure]|",
     migrate_mode_synopsis!(),
-    "|provision-local-fork-authority <sqlite-path>|provision-local-principal <sqlite-path>|provision-world-bodies <sqlite-path>|provision-local-erasure <sqlite-path> --issued-by <key-id> --signer-owner <owner-id> --out <absolute-path> [--expiry <unix-seconds>] [--signer-epoch <epoch>] [--rotation routine|compromise]|version>"
+    "|provision-local-fork-authority <sqlite-path>|provision-local-principal <sqlite-path>|provision-world-bodies <sqlite-path>|provision-local-erasure <sqlite-path> --issued-by <key-id> --signer-owner <owner-id> --out <absolute-path> [--expiry <unix-seconds>] [--signer-epoch <epoch>] [--rotation routine|compromise]|advance-trust-policy <absolute-tps1-path>|reset-trust-clock|version>"
 );
 const MIGRATE_MODE_USAGE: &str = concat!("Usage: piglor-gateway ", migrate_mode_synopsis!());
 
@@ -253,6 +259,9 @@ fn run_with_args_and_shutdown_with_environment_and_credentials(
         Some("provision-local-erasure") => {
             provision_local_erasure_command(&args[2..], credential_directory)
         }
+        Some(command @ ("advance-trust-policy" | "reset-trust-clock")) => {
+            trust_policy_command(command, &args[2..], credential_directory)
+        }
         Some("version") => {
             output_stdout!("piglor-gateway {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -301,7 +310,38 @@ fn usage(command: Option<&str>) -> Result<(), RunError> {
     output_stderr!("  provision-local-principal is available only to its installed systemd unit");
     output_stderr!("  provision-world-bodies is available only to its installed systemd unit");
     output_stderr!("  provision-local-erasure is available only to its installed systemd unit");
+    output_stderr!("  advance-trust-policy is available only to its installed systemd unit");
+    output_stderr!("  reset-trust-clock is available only to its installed systemd unit");
     Ok(())
+}
+
+/// `advance-trust-policy <absolute-tps1-path>` and `reset-trust-clock`:
+/// one-shot, each only under its own systemd unit, against the deployment
+/// trust state store at its fixed path.
+fn trust_policy_command(
+    command: &str,
+    args: &[String],
+    credential_directory: Option<OsString>,
+) -> Result<(), RunError> {
+    let unit_directory = if command == "reset-trust-clock" {
+        RESET_TRUST_CLOCK_CREDENTIAL_DIRECTORY
+    } else {
+        ADVANCE_TRUST_POLICY_CREDENTIAL_DIRECTORY
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let request = TrustPolicyOperatorCommandV1::parse(command, args)?;
+        let credentials = credential_directory_from(credential_directory, unit_directory)?;
+        request
+            .execute(&credentials, Path::new(DEPLOYMENT_TRUST_STATE_PATH))
+            .map(|report| output_stdout!("{report}"))
+            .map_err(Into::into)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        drop((args, credential_directory, unit_directory));
+        Err("trust policy commands require Linux systemd credentials".into())
+    }
 }
 
 /// `provision-local-erasure <sqlite-path> --issued-by <key-id> --signer-owner
@@ -1776,6 +1816,8 @@ mod tests {
             "provision-local-principal <sqlite-path>",
             "provision-world-bodies <sqlite-path>",
             "provision-local-erasure <sqlite-path>",
+            "advance-trust-policy <absolute-tps1-path>",
+            "reset-trust-clock",
         ] {
             assert!(USAGE_SYNOPSIS.contains(command), "{command}");
         }
@@ -1825,6 +1867,38 @@ mod tests {
         assert!(!unavailable.to_string().is_empty());
         assert!(!database.exists());
         assert!(!out.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn trust_policy_commands_run_only_under_their_own_systemd_unit(
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let advance = ["advance-trust-policy", "/absent.tps1"].as_slice();
+        let reset = ["reset-trust-clock"].as_slice();
+        let advance_unit = "/run/credentials/piglor-gateway-trust-policy-advance.service";
+        let reset_unit = "/run/credentials/piglor-gateway-trust-clock-reset.service";
+        for (command, credentials, expected) in [
+            (["advance-trust-policy"].as_slice(), None, "Usage:"),
+            (advance, None, "CREDENTIALS_DIRECTORY"),
+            (reset, None, "CREDENTIALS_DIRECTORY"),
+            (advance, Some(reset_unit), "does not match"),
+            (reset, Some(advance_unit), "does not match"),
+            (advance, Some(advance_unit), "credential is unavailable"),
+            (reset, Some(reset_unit), "credential is unavailable"),
+        ] {
+            let args: Vec<String> = std::iter::once("piglor-gateway")
+                .chain(command.iter().copied())
+                .map(str::to_owned)
+                .collect();
+            let error = run_with_args_and_shutdown_with_environment_and_credentials(
+                &args,
+                Box::pin(async {}),
+                LedgerEnvironment::default(),
+                credentials.map(OsString::from),
+            )
+            .test_err()?;
+            assert!(error.to_string().contains(expected), "{command:?}: {error}");
+        }
         Ok(())
     }
 
