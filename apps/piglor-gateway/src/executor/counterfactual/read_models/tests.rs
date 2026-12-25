@@ -416,7 +416,7 @@ impl Fixture {
 
     fn room_correlation_id(&mut self) -> [u8; 16] {
         let room = &self.record.scenario_room;
-        let descriptor = must(bound_revision(
+        let descriptor = must(bound_revision::<RoomStoreErrorV1>(
             &mut self.sources.host,
             EntityId::from_ulid(room.room_id),
             room.revision,

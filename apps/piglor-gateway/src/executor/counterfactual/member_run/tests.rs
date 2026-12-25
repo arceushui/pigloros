@@ -748,6 +748,16 @@ async fn a_poisoned_host_stops_every_member() {
 }
 
 #[tokio::test]
+async fn a_fenced_authority_stops_with_nothing_written() {
+    let mut double = Double::happy();
+    double.forks = queue([Err(ForkRefusalV1::Held)]);
+    let (outcome, pauses) = run(&mut double).await;
+    assert_eq!(outcome, MemberOutcomeV1::PoisonedStopped);
+    assert!(pauses.is_empty());
+    assert_eq!(double.calls, ["fork"]);
+}
+
+#[tokio::test]
 async fn an_unavailable_recovery_on_a_healthy_host_retries_then_ends_internal() {
     let mut double = Double::happy();
     double.forks = (0..4)

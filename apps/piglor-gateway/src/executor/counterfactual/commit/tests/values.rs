@@ -116,13 +116,14 @@ fn an_ensemble_claim_over_sqlite_resolves_the_values_of_every_member() {
 fn naming(
     fixture: &mut Fixture,
     claim: &ClaimRecordV1,
+    entity: EntityId,
     event_type: &str,
     payload: Vec<u8>,
 ) -> ClaimRecordV1 {
     let event_id = must(append(
         &mut fixture.host,
         actor_results_root(Ulid::from(ACTOR)),
-        (expected_entity(0x01, "key"), event_type, payload),
+        (entity, event_type, payload),
         100,
     ));
     let mut named = claim.clone();
@@ -168,7 +169,8 @@ fn assert_corrupt_events(fixture: &mut Fixture, committed: &CommittedClaimV1) {
         (CONTENT_EVENT_TYPE, altered(&committed.content)),
     ];
     for (event_type, payload) in events {
-        let named = naming(fixture, &committed.claim, event_type, payload);
+        let entity = expected_entity(0x01, "key");
+        let named = naming(fixture, &committed.claim, entity, event_type, payload);
         assert_eq!(refusal(fixture, &named), InterventionValuesErrorV1::Corrupt);
     }
 }
@@ -216,6 +218,58 @@ fn missing_corrupt_and_erased_content_fail_closed() {
 fn missing_corrupt_and_erased_content_fail_closed_over_sqlite() {
     let (_directory, fixture) = sqlite();
     assert_refusals(fixture);
+}
+
+#[test]
+fn a_claim_that_disagrees_with_its_content_is_corrupt() {
+    let mut fixture = Fixture::new();
+    let committed = fixture.commit(&command("key"));
+    let changes: [Change; 6] = [
+        |claim| claim.preview_id = Ulid::from(1_u128),
+        |claim| claim.profile_id = "another-profile".to_owned(),
+        |claim| claim.parent_cut.timeline_id = Ulid::from(1_u128),
+        |claim| claim.parent_cut.seq += 1,
+        |claim| claim.horizon_ticks = 0,
+        |claim| claim.member_count = 2,
+    ];
+    for change in changes {
+        let mut claim = committed.claim.clone();
+        change(&mut claim);
+        assert_eq!(
+            refusal(&mut fixture, &claim),
+            InterventionValuesErrorV1::Corrupt
+        );
+    }
+}
+
+#[test]
+fn an_ensemble_record_that_disagrees_with_its_members_is_corrupt() {
+    let mut fixture = Fixture::new();
+    let request = CommitRequestV1::Ensemble(ensemble_request());
+    let committed = fixture.commit(&command_of("key", request));
+    let entity = expected_entity(0x02, "key");
+    let mut claim = committed.claim.clone();
+    claim.member_count = 3;
+    assert_eq!(
+        refusal_for(&mut fixture, entity, &claim),
+        InterventionValuesErrorV1::Corrupt
+    );
+    let mut altered = committed.content.clone();
+    if let StoredContentV1::Ensemble(ensemble) = &mut altered {
+        ensemble.ensemble_plan_digest = [9; 32];
+    }
+    let payload = must(altered.to_payload());
+    let named = naming(
+        &mut fixture,
+        &committed.claim,
+        entity,
+        CONTENT_EVENT_TYPE,
+        payload,
+    );
+    assert_eq!(
+        refusal_for(&mut fixture, entity, &named),
+        InterventionValuesErrorV1::Corrupt
+    );
 }
 
 #[test]
