@@ -10,12 +10,9 @@
 //! `SQLite` through raw edits; the `MemoryStore` matrix needs private state
 //! and lives beside its adapter.
 
-#[path = "support/fae1_fixture.rs"]
-pub mod fixture;
-
 use std::cell::Cell;
 
-use fixture::{
+use crate::fae1::{
     attribution_identity, attribution_material, gateway_source, hash, open_session, pin_policy,
     Built, Fallible, Port, Shape, Spec, World, GATEWAY_REGISTRAR, PARENT_CUT,
 };
@@ -48,7 +45,7 @@ fn on_both_adapters(scenario: &impl Scenario) -> Fallible<()> {
 }
 
 fn request<'a>(world: &'a World, built: &'a Built) -> Request<'a> {
-    fixture::request_for(world, built)
+    crate::fae1::request_for(world, built)
 }
 
 /// Seed the destination parent, install the admitting policy, and import. The

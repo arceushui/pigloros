@@ -5,6 +5,7 @@ version.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+autotests = false
 
 # Backend features — sqlite is on by default; disable with --no-default-features
 [features]
@@ -63,29 +64,7 @@ name = "memory_erasure"
 harness = false
 
 [[test]]
-name = "owner_consent_permit_public"
-required-features = ["test-support"]
-
-[[test]]
-name = "recipient_export_publication_faults_public"
-required-features = ["test-support"]
-
-# CI runs `--all-features`, so this test always builds there.
-[[test]]
-name = "counterfactual_dependency_memory_prefix_public"
-required-features = ["test-support"]
-
-[[test]]
-name = "counterfactual_dependency_sqlite_public"
-required-features = ["test-support"]
-
-[[test]]
-name = "owner_store_admission_public"
-required-features = ["test-support"]
-
-[[test]]
-name = "owner_store_installation_public"
-required-features = ["test-support"]
+name = "suite"
 
 [[test]]
 name = "owner_store_interlock_public"
@@ -96,8 +75,19 @@ name = "owner_store_two_process_public"
 required-features = ["test-support"]
 
 [[test]]
-name = "subject_data_consumer_public"
-required-features = ["test-support"]
+name = "plugin_trust_registry_memory_evaluation_public"
+
+[[test]]
+name = "plugin_trust_registry_memory_policy_public"
+
+[[test]]
+name = "plugin_trust_registry_memory_public"
+
+[[test]]
+name = "protected_sqlite_namespace_public"
+
+[[test]]
+name = "recipient_export_decryption_unsupported_public"
 
 [lints]
 workspace = true

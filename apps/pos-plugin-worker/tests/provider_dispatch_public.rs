@@ -10,7 +10,7 @@
 //! fresh `pos-plugin-worker` process. The evaluator's CNR1 report is the verifier verdict.
 //! These in-process Local and Air-Gapped runs verify oracle and failure-code parity on the
 //! Local-relaxation path against the checked-in hosted Sandbox Provider dev/test expected records;
-//! kernel-isolated hosted execution is verified in the dual-architecture QEMU TCG lane.
+//! kernel-isolated hosted execution is verified in the dual-architecture QEMU lane.
 //!
 //! A family's evidence-status record is `executed` exactly when its case passes in both runs;
 //! the record then names each run's outcome and its actual output digest or failure code, and

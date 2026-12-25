@@ -6,17 +6,19 @@ use pos_core::community_lifecycle::{
     CommunityAbortReasonV1 as Reason, CommunityAbortV1, CommunityArtifactOperationV1,
     CommunityBudgetQuoteV1, CommunityHostProgressV1, CommunityLifecycleErrorV1 as Error,
     CommunityOriginalProvenanceInputV1, CommunityOriginalProvenanceV1, CommunityPassKeyV1,
-    CommunityPreparedInvocationInputV1, CommunityPreparedInvocationV1, CommunityProfileMemberV1,
-    CommunityScopeBindingInputV1, CommunityScopeBindingV1, CommunityScopeCoverageRowV1,
-    CommunityScopeCoverageRowsV1, CommunityScopeMemberV1, CommunityScopeMembersV1,
-    CommunityTypedInputRefV1, CommunityTypedInputRefsV1, TimelinePositionV1,
+    CommunityPluginHostErrorV1 as HostError, CommunityPreparedInvocationInputV1,
+    CommunityPreparedInvocationV1, CommunityProfileMemberV1, CommunityScopeBindingInputV1,
+    CommunityScopeBindingV1, CommunityScopeCoverageRowV1, CommunityScopeCoverageRowsV1,
+    CommunityScopeMemberV1, CommunityScopeMembersV1, CommunityTypedInputRefV1,
+    CommunityTypedInputRefsV1, ComponentTrapClassV1, TimelinePositionV1,
 };
 use pos_core::{AuthorityTrustRootSealV1, TimelineId};
 use pos_crypto::plugin_execution::DeterministicBudgetV1;
 
 use super::super::tests::{closes_at, declared, limits, prepared};
 use super::super::{
-    CommunityFixtureFailureV1, CommunityFixtureWorkerV1, CommunityWorkerLimitsV1,
+    CommunityFixtureFailureV1, CommunityFixtureWorkerV1, CommunityPassWorkerOutputV1,
+    CommunityPassWorkerV1, CommunityWorkerFailureV1, CommunityWorkerLimitsV1,
     CommunityWorkerRequestV1,
 };
 use super::{
@@ -672,6 +674,43 @@ fn a_failed_invocation_aborts_the_pass_and_the_later_member_still_runs() -> Test
         let controls = &case.domain.world.domain.quarantine_controls;
         assert!(controls.contains_key(&(target(), parts.control_ids[0])));
         assert!(!controls.contains_key(&(target(), parts.control_ids[1])));
+        Ok(())
+    })
+}
+
+/// A worker whose member of roster index 0 traps; the others succeed.
+#[derive(Default)]
+struct TrappingWorker(CommunityFixtureWorkerV1);
+
+impl CommunityPassWorkerV1 for TrappingWorker {
+    fn invoke(
+        &mut self,
+        request: &CommunityWorkerRequestV1<'_>,
+    ) -> Result<CommunityPassWorkerOutputV1, CommunityWorkerFailureV1> {
+        if request.roster_index == 0 {
+            Err(CommunityWorkerFailureV1::host(HostError::ComponentTrap {
+                class: ComponentTrapClassV1::Unreachable,
+            }))
+        } else {
+            self.0.invoke(request)
+        }
+    }
+}
+
+#[test]
+fn a_trapped_member_of_a_run_retains_its_input() -> TestResult {
+    scene(|case, parts| {
+        let mut worker = TrappingWorker::default();
+        let outcome = drive(case, &parts, &mut worker, &mut always())??;
+        assert!(matches!(
+            abort_reason(outcome)?,
+            Reason::ValidatedInvocationFailure
+        ));
+        let domain = &case.domain.world.domain;
+        assert_eq!(domain.retained_trap_inputs(target()).len(), 1);
+        assert!(domain
+            .trap_inputs_not_retained(target(), OPERATION)
+            .is_empty());
         Ok(())
     })
 }
