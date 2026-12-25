@@ -70,6 +70,7 @@ REVIEWED_WORKFLOW = {
         "workflow_dispatch": "",
     },
     "permissions": {},
+    "env": {"RUSTUP_AUTO_INSTALL": "0"},
     "concurrency": {
         "group": "mirror-images-${{ github.ref }}",
         "cancel-in-progress": "false",

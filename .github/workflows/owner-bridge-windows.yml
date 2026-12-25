@@ -7,6 +7,9 @@ on:
 permissions:
   contents: read
 
+env:
+  RUSTUP_AUTO_INSTALL: "0"
+
 jobs:
   owner-bridge-windows:
     runs-on: windows-latest

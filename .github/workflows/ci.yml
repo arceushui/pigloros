@@ -60,6 +60,7 @@ permissions:
   contents: read
 
 env:
+  RUSTUP_AUTO_INSTALL: "0"
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
 
@@ -1476,7 +1477,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: 1.97.1
-          components: clippy, rustfmt, llvm-tools-preview
 
       - name: Install cargo-audit
         uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
@@ -2203,7 +2203,6 @@ jobs:
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: 1.97.1
-          components: clippy, rustfmt, llvm-tools-preview
       - name: Check immutable Action and Docker references
         run: bash scripts/check-pinned-dependencies.sh
       - name: Test pinned dependency checker
@@ -2226,8 +2225,8 @@ jobs:
         run: python scripts/test_agent_edit_guard.py
       - name: Test the pre-commit lockfile check
         run: python scripts/test_pre_commit_lockfile.py
-      - name: Test that every job installs its Rust toolchain
-        run: python scripts/test_toolchain_install_policy.py
+      - name: Test that no workflow lets rustup install on its own
+        run: python scripts/test_rustup_auto_install_policy.py
       - name: Test provider conformance judge
         run: python scripts/test_check_provider_conformance.py
       - name: Check and test the PCR1-U assembly

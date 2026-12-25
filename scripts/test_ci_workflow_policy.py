@@ -250,10 +250,7 @@ PREFLIGHT_POLICY_STEPS = {
         {
             "name": "Install the pinned Rust toolchain",
             "uses": "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8",
-            "with": {
-                "toolchain": "1.97.1",
-                "components": "clippy, rustfmt, llvm-tools-preview",
-            },
+            "with": {"toolchain": "1.97.1"},
         },
         {
             "name": "Check immutable Action and Docker references",
@@ -300,8 +297,8 @@ PREFLIGHT_POLICY_STEPS = {
             "run": "python scripts/test_pre_commit_lockfile.py",
         },
         {
-            "name": "Test that every job installs its Rust toolchain",
-            "run": "python scripts/test_toolchain_install_policy.py",
+            "name": "Test that no workflow lets rustup install on its own",
+            "run": "python scripts/test_rustup_auto_install_policy.py",
         },
         {
             "name": "Test provider conformance judge",
@@ -1654,8 +1651,7 @@ def assert_codeql_preparation_contract(workflow: dict) -> None:
         raise AssertionError("retain the analysis deadline and complete step inventory")
     if steps[3:] != [
         {"uses": "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8",
-         "with": {"toolchain": "1.97.1",
-                  "components": "clippy, rustfmt, llvm-tools-preview"}},
+         "with": {"toolchain": "1.97.1"}},
         {"uses": "github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934",
          "with": {"languages": "rust", "build-mode": "none"}},
         {"uses": "github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934",
@@ -4321,7 +4317,7 @@ def assert_static_launcher_contract(workflow: dict) -> None:
         raise AssertionError("static-launcher requires unfiltered pull-request and manual triggers")
     if workflow.get("permissions") != {"actions": "read", "contents": "read"}:
         raise AssertionError("static-launcher requires read-only workflow permissions")
-    if workflow.get("env") != {"CARGO_TERM_COLOR": "always", "RUSTFLAGS": "-D warnings"}:
+    if workflow.get("env") != {"RUSTUP_AUTO_INSTALL": "0", "CARGO_TERM_COLOR": "always", "RUSTFLAGS": "-D warnings"}:
         raise AssertionError("static-launcher requires the reviewed workflow environment")
     jobs = workflow.get("jobs", {})
     if sorted(jobs) != STATIC_LAUNCHER_JOB_SET:

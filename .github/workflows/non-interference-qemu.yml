@@ -44,6 +44,9 @@ concurrency:
   group: non-interference-qemu-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  RUSTUP_AUTO_INSTALL: "0"
+
 jobs:
   policy:
     runs-on: ubuntu-24.04

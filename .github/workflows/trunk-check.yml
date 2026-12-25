@@ -18,6 +18,9 @@ concurrency:
 
 permissions: read-all
 
+env:
+  RUSTUP_AUTO_INSTALL: "0"
+
 jobs:
   trunk_check:
     name: Trunk Code Quality

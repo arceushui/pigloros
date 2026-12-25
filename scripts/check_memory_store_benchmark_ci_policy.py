@@ -259,6 +259,7 @@ def expected_benchmark_workflow() -> dict[str, Any]:
             "cancel-in-progress": True,
         },
         "env": {
+            "RUSTUP_AUTO_INSTALL": "0",
             "BASELINE_ARTIFACT_NAME": COMPARATOR.ARTIFACT_NAME,
             "BENCHMARK_WORKFLOW_ID": BENCHMARK_WORKFLOW_ID,
             "BENCHMARK_WORKFLOW_PATH": COMPARATOR.WORKFLOW_PATH,

@@ -16,6 +16,7 @@ concurrency:
 # Installing nightly alone does not override the repository's stable pin.
 # Baseline and mutant subprocesses must select the same libtest harness.
 env:
+  RUSTUP_AUTO_INSTALL: "0"
   # Match ASan's nightly to avoid a reported Bevy solver memory regression.
   # https://github.com/rust-lang/rust/issues/161748
   RUSTUP_TOOLCHAIN: nightly-2026-07-01

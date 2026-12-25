@@ -23,6 +23,16 @@ Shared reference for humans and agents.
 | Change risk | `cargo-crap` over the hosted LCOV report | Existing function scores must not regress; new functions must score at most 30 for Rust-affecting changes |
 | Dependencies | **cargo-deny** | Crates/licenses/advisories/sources only |
 
+## Rust toolchain installation
+
+Every workflow sets `RUSTUP_AUTO_INSTALL: "0"` in its top-level `env`, so
+rustup never downloads a toolchain or component as a side effect of another
+command. A job that uses Rust installs the toolchain in its own step and names
+there each component and target it needs; the component list in
+`rust-toolchain.toml` is not applied in CI. A missing toolchain or component
+fails with rustup's own message. `scripts/test_rustup_auto_install_policy.py`
+keeps the setting in place. The `Dockerfile` build runs outside this setting.
+
 ## Mutation baseline policy
 
 Every mutation-relevant run also executes `mutation-canary` alongside the

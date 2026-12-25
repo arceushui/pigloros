@@ -113,6 +113,7 @@ if ($nativeResult -ne 0) { throw 'Native coverage execution failed' }
 
 EXPECTED_NATIVE = {'name': 'owner-bridge-windows',
  True: {'workflow_call': None, 'workflow_dispatch': None},
+ 'env': {"RUSTUP_AUTO_INSTALL": "0"},
  'permissions': {'contents': 'read'},
  'jobs': {'owner-bridge-windows': {'runs-on': 'windows-latest',
                                    'timeout-minutes': 90,
