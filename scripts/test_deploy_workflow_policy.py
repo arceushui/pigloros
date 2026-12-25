@@ -371,7 +371,7 @@ class DeployNoticePolicy(unittest.TestCase):
             ),
             (
                 lambda j: j["docker-build"].update(
-                    {"needs": ["ci_change_scope", "core-gate", "third-party-notices"]}
+                    {"needs": ["ci_change_scope", "third-party-notices"]}
                 ),
                 "canonical core stage prerequisites",
             ),

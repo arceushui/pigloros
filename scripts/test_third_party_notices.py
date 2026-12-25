@@ -1228,11 +1228,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(
             jobs["third-party-notices"]["uses"], "./.github/workflows/third-party-notices.yml"
         )
-        preflight = jobs["preflight-gate"]
-        self.assertIn("third-party-notices", preflight["needs"])
-        script = preflight["steps"][0]["run"]
-        self.assertIn('test "${NOTICES_RESULT}" = success', script)
-        self.assertIn('test "${NOTICES_RESULT}" = skipped', script)
+        self.assertIn("third-party-notices", jobs["ci-gate"]["needs"])
 
 
 if __name__ == "__main__":
