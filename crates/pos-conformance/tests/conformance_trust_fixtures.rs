@@ -5,7 +5,9 @@ pub mod support;
 
 use ed25519_dalek::SigningKey;
 use pos_conformance::conformance_publication::{
-    ConformanceTrustBundleV1, ConformanceTrustPinsV1, PublicationOutcomeV1, ReportPublicationV1,
+    ConformancePublisherV1, ConformanceStoreInitV1, ConformanceStoreInstanceV1,
+    ConformanceTrustBundleV1, ConformanceTrustPinsV1, FilesystemPublicationStoreV1,
+    PublicationOutcomeV1, ReportPublicationV1,
 };
 use pos_conformance::{
     draft_trust_policy_snapshot_bytes_v1, hex_digest, sign_report_attestation_v1,
@@ -18,8 +20,9 @@ use pos_crypto::dsse::key_id_v1;
 use std::fs;
 use std::process::Command;
 use support::publication_fixture::{
-    fixture, registered, release_envelope, report_with, standard_release, Sandbox,
-    EVALUATOR_BINARY, SUBJECT_ARTIFACT, TRUSTED_UTC_SECOND,
+    build_provenance, fixture, registered, release_envelope, report_with, standard_release,
+    with_signer, Sandbox, EVALUATOR_BINARY, STORE_ID, STORE_NONCE, SUBJECT_ARTIFACT,
+    TRUSTED_UTC_SECOND, VALID_THROUGH,
 };
 use support::TestResult;
 
@@ -231,9 +234,29 @@ fn a_report_signed_with_the_fixture_keys_publishes_with_the_shipped_limitations(
         0x22,
     )?;
     let sandbox = Sandbox::new()?;
-    let mut publisher = sandbox.publisher()?;
     let pins = pins()?;
-    let result = publisher.publish_report_v1(&ReportPublicationV1 {
+    let trust = ConformanceTrustBundleV1 {
+        policy_chain: &[POLICY],
+        trust_policy_snapshots: &[SNAPSHOT],
+        revocation_nodes: &[],
+        pins,
+    };
+    let init = ConformanceStoreInitV1 {
+        instance: ConformanceStoreInstanceV1::Project,
+        store_id: STORE_ID,
+        store_nonce: STORE_NONCE,
+        trust,
+        valid_through: VALID_THROUGH,
+    };
+    // The checked-in history seed is 0x44 repeated.
+    assert_eq!(key(HISTORY_SEED)?.to_bytes(), [0x44; 32]);
+    let root = sandbox.path("store");
+    let anchor = with_signer(0x44, |signer| {
+        FilesystemPublicationStoreV1::init_v1(&root, &init, signer)
+    })??;
+    let mut publisher = ConformancePublisherV1::new(FilesystemPublicationStoreV1::open_v1(&root)?);
+    let provenance = build_provenance();
+    let input = ReportPublicationV1 {
         envelope: &envelope,
         evaluator_release: &release,
         artifacts: ReportAttestationArtifactsV1 {
@@ -243,16 +266,16 @@ fn a_report_signed_with_the_fixture_keys_publishes_with_the_shipped_limitations(
             evaluator_binary: EVALUATOR_BINARY,
         },
         limitations: SHIPPED_LIMITATIONS,
-        trust: ConformanceTrustBundleV1 {
-            policy_chain: &[POLICY],
-            trust_policy_snapshots: &[SNAPSHOT],
-            revocation_nodes: &[],
-            pins,
-        },
-    })?;
+        build_provenance: &provenance,
+        trust,
+        valid_through: VALID_THROUGH,
+    };
+    let result = with_signer(0x44, |signer| {
+        publisher.publish_report_v1(&input, anchor, signer)
+    })??;
     assert_eq!(result.report_digest, report.report_digest);
     assert_eq!(result.outcome, PublicationOutcomeV1::Published);
-    publisher.verify_published_report_v1(&report.report_digest, pins)?;
+    publisher.verify_published_report_v1(&report.report_digest, pins, result.checkpoint)?;
     Ok(())
 }
 
