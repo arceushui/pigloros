@@ -565,14 +565,12 @@ fn policy_member_leaves(
     let configuration = envelope.configuration_artifact();
     let implementation = envelope.implementation_artifact();
     let profile_bytes = envelope.execution_profile_artifact();
-    let profile_digest = budget.fields().execution_profile_hash;
     if fields.retention_policy_hash != retention.digest
         || envelope.retention_policy_artifact() != retention.bytes
         || fields.base_configuration_digest
             != host_artifact_digest(BASE_CONFIGURATION_DOMAIN, configuration)
         || fields.implementation_hash != host_artifact_digest(IMPLEMENTATION_DOMAIN, implementation)
         || fields.executable_profile_hash != budget.digest()
-        || profile_digest != Hash::from_bytes(*blake3::hash(profile_bytes).as_bytes())
     {
         return Err(ManifestOwnerAdmissionErrorV1::InvalidBatch);
     }
@@ -582,7 +580,7 @@ fn policy_member_leaves(
     } else {
         Some(leaves.member(
             WorldArtifactKindV1::ExecutionProfile,
-            profile_digest,
+            Hash::from_bytes(*blake3::hash(profile_bytes).as_bytes()),
             profile_bytes,
             Vec::new(),
         )?)
@@ -592,7 +590,7 @@ fn policy_member_leaves(
             WorldArtifactKindV1::ExecutableBudgetPolicy,
             budget.digest(),
             budget_bytes,
-            profile.into_iter().collect(),
+            Vec::new(),
         )?,
         configuration: leaves.member(
             WorldArtifactKindV1::BaseConfiguration,

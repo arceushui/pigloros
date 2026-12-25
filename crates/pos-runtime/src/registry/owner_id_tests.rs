@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use pos_core::crypto::Hash;
+use pos_core::{ExecutableBudgetPolicyV1, WorldCutMeterIdentityV1};
 
 use super::pass_state_tests::{gated_registry, ids, probe};
 use super::test_ext::TestValueExt;
@@ -208,4 +209,36 @@ fn a_closureless_driver_takes_the_zero_identity_and_is_listed() {
         assert_eq!(*listed_id, id);
         assert_eq!(owner, &registry.plugins[&id].pass_state.owner_id);
     }
+}
+
+#[test]
+fn a_worldcut_meter_changes_the_closure_hashes_but_not_the_owner_id() {
+    let registry = twin_registry([1, 2]);
+    let entry = entry_of_marker(&registry, 1);
+    let admission = entry.output_admission.as_ref().test_ok();
+    let unmetered = admission.closure().test_ok();
+    let mut fields = unmetered.executable_budget().fields().clone();
+    fields.worldcut_meter = WorldCutMeterIdentityV1::MeterProfile(Hash::from_bytes([7; 32]));
+    let metered = unmetered.with_budget(ExecutableBudgetPolicyV1::new(fields).test_ok());
+
+    assert_ne!(
+        metered.executable_budget().digest(),
+        unmetered.executable_budget().digest()
+    );
+    assert_ne!(
+        metered.output_policy().digest(),
+        unmetered.output_policy().digest()
+    );
+    assert_ne!(
+        metered.manifest_closure_hash(),
+        unmetered.manifest_closure_hash()
+    );
+    assert_eq!(
+        metered.replay_identity_digest(),
+        unmetered.replay_identity_digest()
+    );
+    assert_eq!(
+        registry.factual_owner_id_for(None, Some(&metered), "twin"),
+        registry.factual_owner_id_for(None, Some(unmetered), "twin")
+    );
 }

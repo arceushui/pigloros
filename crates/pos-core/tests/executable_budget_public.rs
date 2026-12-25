@@ -1,6 +1,6 @@
 use pos_core::{
     ExecutableBudgetErrorV1, ExecutableBudgetPolicyInputV1, ExecutableBudgetPolicyV1,
-    FidelityBudgetV1, Hash, PluginCpuReservationV1, WorkloadProfileV1,
+    FidelityBudgetV1, Hash, PluginCpuReservationV1, WorkloadProfileV1, WorldCutMeterIdentityV1,
 };
 
 fn policy_input() -> ExecutableBudgetPolicyInputV1 {
@@ -37,7 +37,7 @@ fn policy_input() -> ExecutableBudgetPolicyInputV1 {
             cpu_reservations_us: [100, 100, 100],
         }],
         accounting_semantics: 0,
-        execution_profile_hash: Hash::from_bytes([7; 32]),
+        worldcut_meter: WorldCutMeterIdentityV1::MeterProfile(Hash::from_bytes([7; 32])),
         max_pass_wall_duration_us: 1_000,
     }
 }
@@ -55,7 +55,7 @@ fn public_policy_round_trips_and_has_stable_identity() -> Result<(), Box<dyn std
         policy
     );
     let mut changed = policy.fields().clone();
-    changed.execution_profile_hash = Hash::from_bytes([8; 32]);
+    changed.worldcut_meter = WorldCutMeterIdentityV1::MeterProfile(Hash::from_bytes([8; 32]));
     assert_ne!(
         policy.digest(),
         ExecutableBudgetPolicyV1::new(changed)?.digest()
@@ -150,4 +150,93 @@ fn public_decoder_closes_truncation_and_envelope_boundaries(
         Err(ExecutableBudgetErrorV1::FieldOutOfBounds)
     );
     Ok(())
+}
+
+/// The canonical bytes of `policy_input()` with `meter` as the encoded position 9.
+#[rustfmt::skip]
+fn golden_policy_bytes(meter: &[u8]) -> Vec<u8> {
+    [
+        &[
+            0x8b, 0x44, b'E', b'B', b'P', b'1', 0x01,
+            0x01, 0x00, 0x00, 0x19, 0x10, 0x00,
+            0x83,
+            0x85, 0x00, 0x18, 0x64, 0x1a, 0x00, 0x01, 0x86, 0xa0,
+            0x1a, 0x00, 0x07, 0xa1, 0x20, 0x18, 0x64,
+            0x85, 0x01, 0x18, 0x64, 0x1a, 0x00, 0x01, 0x86, 0xa0,
+            0x1a, 0x00, 0x03, 0xd0, 0x90, 0x18, 0x64,
+            0x85, 0x02, 0x18, 0x64, 0x1a, 0x00, 0x01, 0x86, 0xa0,
+            0x19, 0xc3, 0x50, 0x18, 0x64,
+            0x81, 0x82, 0x50, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+            0x83, 0x18, 0x64, 0x18, 0x64, 0x18, 0x64,
+            0x00,
+        ][..],
+        meter,
+        &[0x19, 0x03, 0xe8],
+    ]
+    .concat()
+}
+
+/// `[kind, bstr32]` with every digest byte equal to `fill`.
+fn meter_with_digest(kind: u8, fill: u8) -> Vec<u8> {
+    [&[0x82, kind, 0x58, 0x20][..], &[fill; 32]].concat()
+}
+
+#[test]
+fn worldcut_meter_identity_has_golden_bytes_and_round_trips(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let cases = [
+        (WorldCutMeterIdentityV1::NotInstalled, vec![0x81, 0x00]),
+        (
+            WorldCutMeterIdentityV1::MeterProfile(Hash::from_bytes([7; 32])),
+            meter_with_digest(1, 7),
+        ),
+    ];
+    for (worldcut_meter, encoded) in cases {
+        let mut input = policy_input();
+        input.worldcut_meter = worldcut_meter;
+        let policy = ExecutableBudgetPolicyV1::new(input)?;
+        let bytes = golden_policy_bytes(&encoded);
+        assert_eq!(policy.to_canonical_cbor(), bytes);
+        assert_eq!(
+            ExecutableBudgetPolicyV1::from_canonical_cbor(&bytes)?,
+            policy
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn worldcut_meter_identity_decoder_refuses_every_other_shape() {
+    use ExecutableBudgetErrorV1::{
+        FieldOutOfBounds, InvalidEncoding, NonCanonical, UnsupportedValue,
+    };
+    let bare_hash = [&[0x58, 0x20][..], &[7; 32]].concat();
+    let cases = [
+        (bare_hash, InvalidEncoding),
+        (vec![0x00], InvalidEncoding),
+        (vec![0x80], InvalidEncoding),
+        (meter_with_digest(0, 7), InvalidEncoding),
+        (vec![0x81, 0x01], InvalidEncoding),
+        (vec![0x82, 0x01, 0x41, 0x07], InvalidEncoding),
+        (vec![0x81, 0x02], UnsupportedValue),
+        (meter_with_digest(2, 7), UnsupportedValue),
+        (meter_with_digest(1, 0), FieldOutOfBounds),
+        (vec![0x81, 0x18, 0x00], NonCanonical),
+    ];
+    for (encoded, expected) in cases {
+        assert_eq!(
+            ExecutableBudgetPolicyV1::from_canonical_cbor(&golden_policy_bytes(&encoded)),
+            Err(expected),
+            "meter bytes {encoded:02x?}"
+        );
+    }
+    let mut trailing = golden_policy_bytes(&[0x81, 0x00]);
+    trailing.push(0);
+    assert_eq!(
+        ExecutableBudgetPolicyV1::from_canonical_cbor(&trailing),
+        Err(NonCanonical)
+    );
+    let mut zero = policy_input();
+    zero.worldcut_meter = WorldCutMeterIdentityV1::MeterProfile(Hash::zero());
+    assert_eq!(ExecutableBudgetPolicyV1::new(zero), Err(FieldOutOfBounds));
 }

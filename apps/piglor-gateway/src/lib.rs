@@ -557,6 +557,41 @@ mod coverage_tests {
         assert_eq!(registry.composition().schemas.len(), schemas_before);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn production_registration_takes_epf1_only_from_the_host_table() {
+        let table_bytes =
+            pos_conformance::draft_execution_profile_bytes_v1("deterministic-local-v1").test_ok();
+        pos_runtime::install_test_host_execution_profile_v1(
+            "deterministic-local-v1",
+            table_bytes.clone(),
+        );
+        let configuration = CountedGatewayConfiguration::new(vec![EntityId::new()]);
+        let mut registry = PluginRegistry::new().without_erasure_gate();
+        registry
+            .register_from_host_catalogue_entry(
+                &HostCatalogueEntryV1::<CountedGatewayConfiguration>::gateway(),
+                &configuration,
+                "deterministic-local-v1",
+            )
+            .test_ok();
+        assert!(registry.composition().plugins[0].pin.is_some());
+        let rows = registry.plugin_ownership_rows();
+        let closure = rows[0].1.as_deref().test_ok();
+        let envelope =
+            pos_core::OutputPolicyClosureEnvelopeV1::from_canonical_bytes_unbound_v1(closure)
+                .test_ok();
+        assert_eq!(envelope.execution_profile_artifact(), table_bytes);
+        let budget = pos_core::ExecutableBudgetPolicyV1::from_canonical_cbor(
+            envelope.executable_budget_bytes(),
+        )
+        .test_ok();
+        assert_eq!(
+            budget.fields().worldcut_meter,
+            pos_core::WorldCutMeterIdentityV1::NotInstalled
+        );
+    }
+
     #[test]
     fn nonproduction_gateway_entry_builds_once_without_pin_or_admitted_composition() {
         let configuration = CountedGatewayConfiguration::new(vec![EntityId::new()]);

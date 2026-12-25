@@ -200,8 +200,8 @@ def le32(value: int) -> bytes:
 def policy_identity(name: str, event_type: str) -> bytes:
     """`OutputPolicyClosureV1::replay_identity_digest` of a `register_generated` Plugin:
     the generated implementation artifact, the CFG1 configuration with no details, the
-    reviewed RTP1, one Authoritative L0 declaration and the generated EBP1 budget, whose
-    execution-profile hash is the BLAKE3 digest of the empty (Generated) EPF1 member."""
+    reviewed RTP1, one Authoritative L0 declaration and the generated EBP1 budget. The
+    budget's `WorldCut` meter identity is not part of it."""
     version = PLUGIN_VERSION.encode()
     implementation = (
         b"pigloros.generated-implementation.v1\0"
@@ -226,7 +226,7 @@ def policy_identity(name: str, event_type: str) -> bytes:
         value += bytes([level]) + le32(events) + max_bytes.to_bytes(8, "little")
         value += le32(cpu) + le32(0)
     value += b"".join(le32(reservation) for reservation in GENERATED_CPU_RESERVATION)
-    value += b"\0" + b3(b"") + GENERATED_MAX_PASS_WALL_US.to_bytes(8, "little")
+    value += b"\0" + GENERATED_MAX_PASS_WALL_US.to_bytes(8, "little")
     for member in (implementation, configuration, b"", RTP1):
         value += framed(member)
     return b3(value)

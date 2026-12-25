@@ -29,8 +29,8 @@ use pos_core::{
     PreparedLocalCutOwnerCommitV1, SignedLocalCutReceiptV1, SignedManifestSlotAdmissionReceiptV1,
     TimelineId, WorkloadProfileV1, WorldArtifactKindV1, WorldArtifactLeafV1, WorldClosureBindingV1,
     WorldClosureCutCoordinateV1, WorldClosureReadLimitsV1, WorldConsumerSetInputV1,
-    WorldConsumerSetV1, WorldConsumerV1, WorldDependencyDirectoryV1, WorldProducerV1,
-    WorldRecordingReceiptInputV1, WorldRecordingReceiptV1,
+    WorldConsumerSetV1, WorldConsumerV1, WorldCutMeterIdentityV1, WorldDependencyDirectoryV1,
+    WorldProducerV1, WorldRecordingReceiptInputV1, WorldRecordingReceiptV1,
 };
 
 type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
@@ -57,6 +57,9 @@ const READ_LIMITS: WorldClosureReadLimitsV1 = WorldClosureReadLimitsV1 {
 const fn hash(byte: u8) -> Hash {
     Hash::from_bytes([byte; 32])
 }
+
+/// The meter profile that the fixture cuts seal.
+const SEALED_METER: WorldCutMeterIdentityV1 = WorldCutMeterIdentityV1::MeterProfile(hash(99));
 
 const fn plugin(byte: u8) -> PluginId {
     PluginId::from_ulid(ulid::Ulid::from_bytes([byte; 16]))
@@ -233,7 +236,10 @@ const fn fidelity(level: u8, max_cpu_us: u32) -> FidelityBudgetV1 {
     }
 }
 
-fn budget(plugin_id: PluginId, profile: &[u8]) -> Fallible<ExecutableBudgetPolicyV1> {
+fn budget(
+    plugin_id: PluginId,
+    worldcut_meter: WorldCutMeterIdentityV1,
+) -> Fallible<ExecutableBudgetPolicyV1> {
     let input = ExecutableBudgetPolicyInputV1 {
         revision: 1,
         workload_profile: WorkloadProfileV1::Interactive,
@@ -249,7 +255,7 @@ fn budget(plugin_id: PluginId, profile: &[u8]) -> Fallible<ExecutableBudgetPolic
             cpu_reservations_us: [100, 100, 100],
         }],
         accounting_semantics: 0,
-        execution_profile_hash: Hash::from_bytes(*blake3::hash(profile).as_bytes()),
+        worldcut_meter,
         max_pass_wall_duration_us: 1_000,
     };
     let budget = ExecutableBudgetPolicyV1::new(input)?;
@@ -257,7 +263,11 @@ fn budget(plugin_id: PluginId, profile: &[u8]) -> Fallible<ExecutableBudgetPolic
 }
 
 /// Self-consistent EOP1/OPC1 pair; even seeds carry a non-empty EPF1.
-fn policy_and_closure(plugin_id: PluginId, seed: u8) -> Fallible<PolicySource> {
+fn policy_and_closure(
+    plugin_id: PluginId,
+    seed: u8,
+    meter: WorldCutMeterIdentityV1,
+) -> Fallible<PolicySource> {
     let retention = retention_policy()?;
     let implementation = format!("implementation-{seed}").into_bytes();
     let configuration = format!("CFG1-{seed}").into_bytes();
@@ -266,7 +276,7 @@ fn policy_and_closure(plugin_id: PluginId, seed: u8) -> Fallible<PolicySource> {
     } else {
         Vec::new()
     };
-    let budget = budget(plugin_id, &profile)?;
+    let budget = budget(plugin_id, meter)?;
     let policy = OutputPolicyV1::new(OutputPolicyInputV1 {
         plugin_id,
         plugin_version: "1.0.0".to_owned(),
@@ -300,10 +310,12 @@ fn opc1_digest(bytes: &[u8]) -> Hash {
     Hash::from_bytes(*hasher.finalize().as_bytes())
 }
 
-fn catalog() -> Fallible<(ManifestAdmissionCatalogV1, Vec<PolicySource>)> {
+fn catalog(
+    meters: [WorldCutMeterIdentityV1; 2],
+) -> Fallible<(ManifestAdmissionCatalogV1, Vec<PolicySource>)> {
     let sources = vec![
-        policy_and_closure(plugin(1), 1)?,
-        policy_and_closure(plugin(2), 2)?,
+        policy_and_closure(plugin(1), 1, meters[0])?,
+        policy_and_closure(plugin(2), 2, meters[1])?,
     ];
     let rows = sources
         .iter()
@@ -396,7 +408,16 @@ struct Admitted {
 }
 
 fn admit(timelines: &[TimelineId], read_limits: WorldClosureReadLimitsV1) -> Fallible<Admitted> {
-    let (catalog, sources) = catalog()?;
+    admit_metered(timelines, read_limits, [SEALED_METER; 2])
+}
+
+/// Admit the two fixture Plugins with one meter identity each.
+fn admit_metered(
+    timelines: &[TimelineId],
+    read_limits: WorldClosureReadLimitsV1,
+    meters: [WorldCutMeterIdentityV1; 2],
+) -> Fallible<Admitted> {
+    let (catalog, sources) = catalog(meters)?;
     let timeline_requests = timelines
         .iter()
         .map(|timeline_id| timeline_request(*timeline_id, &sources))
@@ -709,6 +730,35 @@ fn zero_event_cut_records_one_exact_wcb1_and_wcr1_per_owned_timeline() -> TestRe
         validate_local_cut_owner_predecessors_v1(&batch, |_| Ok(None)),
         Ok(())
     );
+    Ok(())
+}
+
+#[test]
+fn a_cut_without_the_sealed_worldcut_meter_is_refused_before_the_verifier() -> TestResult {
+    let other = WorldCutMeterIdentityV1::MeterProfile(hash(98));
+    let none = WorldCutMeterIdentityV1::NotInstalled;
+    // A verifier that fails on every call would replace the refusal if asked.
+    let failing = CutOwner {
+        authenticated: Err(LocalCutOwnerErrorV1::StorageFailure),
+        genesis: Err(LocalCutOwnerErrorV1::StorageFailure),
+    };
+    for meters in [
+        [SEALED_METER, none],
+        [none, SEALED_METER],
+        [none, none],
+        [SEALED_METER, other],
+        [other, other],
+    ] {
+        let admitted = admit_metered(&[timeline(1), timeline(2)], READ_LIMITS, meters)?;
+        let request = cut_request(&admitted, KEEP_INPUTS, KEEP_RESULTS)?;
+        for owner in [&ATTESTED, &failing] {
+            assert_eq!(
+                prepare(&admitted, request.clone(), owner),
+                Err(LocalCutOwnerErrorV1::UnsupportedProfile),
+                "meters {meters:?}"
+            );
+        }
+    }
     Ok(())
 }
 

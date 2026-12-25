@@ -30,7 +30,7 @@ exclude_globs = [
 exclude_re = [
   'crates/pos-local-erasure-loader/src/lib\.rs:372:\d+: replace recovered -> ',
   'crates/pos-runtime/src/measured_process_image\.rs:65:\d+: replace MeasuredProcessImageV1::capture -> ',
-  'crates/pos-runtime/src/output_admission\.rs:1383:\d+: replace validate_optional_execution_profile_artifact_v1 -> ',
+  'crates/pos-runtime/src/output_admission\.rs:1373:\d+: replace validate_optional_execution_profile_artifact_v1 -> ',
   # `PROFILE_FILE_BYTES` evaluates `1 << 30` only under `cfg(coverage)`, which
   # the mutation build does not enable.
   'crates/pos-plugin-supervisor/src/launch\.rs:29:\d+: replace << with >>',

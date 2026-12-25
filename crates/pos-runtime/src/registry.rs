@@ -760,7 +760,7 @@ mod coverage_entrypoints {
                 cpu_reservations_us: [10; 3],
             }],
             accounting_semantics: 0,
-            execution_profile_hash: Hash::from_bytes([0x41; 32]),
+            worldcut_meter: pos_core::WorldCutMeterIdentityV1::NotInstalled,
             max_pass_wall_duration_us: 1_000,
         })
         .unwrap_or_else(|error| {
@@ -3628,7 +3628,7 @@ impl PluginRegistry {
                 cpu_reservations_us: [10; 3],
             }],
             accounting_semantics: 0,
-            execution_profile_hash: Hash::zero(),
+            worldcut_meter: pos_core::WorldCutMeterIdentityV1::NotInstalled,
             max_pass_wall_duration_us: 1_000,
         }
     }
@@ -3656,7 +3656,7 @@ impl PluginRegistry {
     fn generated_output_binding_with_budget_input_and_details(
         plugin: &dyn Plugin,
         plugin_version: &str,
-        mut budget_input: pos_core::ExecutableBudgetPolicyInputV1,
+        budget_input: pos_core::ExecutableBudgetPolicyInputV1,
         configuration_details: &[u8],
     ) -> Result<
         (
@@ -3665,7 +3665,6 @@ impl PluginRegistry {
         ),
         RuntimeError,
     > {
-        budget_input.execution_profile_hash = crate::execution_profile_artifact_hash_v1(&[]);
         let budget = pos_core::ExecutableBudgetPolicyV1::new(budget_input).map_err(|error| {
             RuntimeError::CapabilityMismatch {
                 name: plugin.name().to_owned(),
@@ -4981,7 +4980,7 @@ mod tests {
                 cpu_reservations_us: [10; 3],
             }],
             accounting_semantics: 0,
-            execution_profile_hash: Hash::from_bytes([0x41; 32]),
+            worldcut_meter: pos_core::WorldCutMeterIdentityV1::NotInstalled,
             max_pass_wall_duration_us: 1_000,
         })
         .test_ok();
@@ -5091,52 +5090,16 @@ mod tests {
     }
 
     #[test]
-    fn generated_binding_does_not_claim_a_named_execution_profile() {
+    fn generated_producers_name_no_worldcut_meter() {
         let plugin = simple_plugin("profile-fixture", &["profile.output"]);
-        let result = PluginRegistry::generated_output_binding_with_budget_input(
-            &plugin,
-            plugin.version(),
-            ExecutableBudgetPolicyInputV1 {
-                revision: 1,
-                workload_profile: WorkloadProfileV1::Interactive,
-                cut_budget_family: 0,
-                max_event_bytes: 4_096,
-                fidelity_budgets: [
-                    FidelityBudgetV1 {
-                        level: 0,
-                        max_events: 10,
-                        max_bytes: 10_000,
-                        max_cpu_us: 10_000,
-                        shared_host_cpu_reservation_us: 0,
-                    },
-                    FidelityBudgetV1 {
-                        level: 1,
-                        max_events: 10,
-                        max_bytes: 10_000,
-                        max_cpu_us: 10_000,
-                        shared_host_cpu_reservation_us: 0,
-                    },
-                    FidelityBudgetV1 {
-                        level: 2,
-                        max_events: 10,
-                        max_bytes: 10_000,
-                        max_cpu_us: 10_000,
-                        shared_host_cpu_reservation_us: 0,
-                    },
-                ],
-                plugin_cpu_reservations: vec![PluginCpuReservationV1 {
-                    plugin_id: plugin.id,
-                    cpu_reservations_us: [10, 20, 30],
-                }],
-                accounting_semantics: 0,
-                execution_profile_hash: Hash::zero(),
-                max_pass_wall_duration_us: 1_000,
-            },
-        );
-        let (_, budget) = result.test_ok();
         assert_eq!(
-            budget.fields().execution_profile_hash,
-            crate::execution_profile_artifact_hash_v1(&[])
+            PluginRegistry::generated_budget_input(&plugin).worldcut_meter,
+            pos_core::WorldCutMeterIdentityV1::NotInstalled
+        );
+        let binding = PluginRegistry::generated_output_binding(&plugin).test_ok();
+        assert_eq!(
+            binding.budget().fields().worldcut_meter,
+            pos_core::WorldCutMeterIdentityV1::NotInstalled
         );
     }
 
@@ -6686,14 +6649,6 @@ mod tests {
             }
             .validate(),
             Err(crate::OutputAdmissionErrorV1::PolicyIdentityMismatch)
-        );
-        assert_eq!(
-            CatalogueLinksV1 {
-                execution_profile: b"EPF1-corrupt",
-                ..links
-            }
-            .validate(),
-            identity("EPF1")
         );
         assert_eq!(
             CatalogueLinksV1 {
@@ -9685,7 +9640,7 @@ mod tests {
                     cpu_reservations_us: [10; 3],
                 }],
                 accounting_semantics: 0,
-                execution_profile_hash: Hash::from_bytes([0x41; 32]),
+                worldcut_meter: pos_core::WorldCutMeterIdentityV1::NotInstalled,
                 max_pass_wall_duration_us: 1_000,
             },
         )
@@ -10034,7 +9989,7 @@ mod erasure_gate_coverage {
                 }; 3],
                 plugin_cpu_reservations: vec![],
                 accounting_semantics: 0,
-                execution_profile_hash: Hash::zero(),
+                worldcut_meter: pos_core::WorldCutMeterIdentityV1::NotInstalled,
                 max_pass_wall_duration_us: 0,
             },
         );
