@@ -165,5 +165,13 @@ required-features = ["test-support"]
 name = "non_linux_profile"
 required-features = ["test-support"]
 
+[[test]]
+name = "manifest_owner_admission_public"
+required-features = ["test-support"]
+
+[[test]]
+name = "manifest_owner_link_public"
+required-features = ["test-support"]
+
 [lints]
 workspace = true

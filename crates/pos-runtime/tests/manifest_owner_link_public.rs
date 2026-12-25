@@ -1,6 +1,5 @@
 //! Public acceptance for the ADR-089 Revision 4 installed historical
 //! owner-link verifier on Memory and `SQLite` owner stores.
-#![cfg(feature = "test-support")]
 
 use std::{collections::BTreeMap, error::Error, sync::Arc};
 

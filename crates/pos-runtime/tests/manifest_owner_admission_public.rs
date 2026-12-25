@@ -1,5 +1,3 @@
-#![cfg(feature = "test-support")]
-
 use std::{
     collections::BTreeMap,
     error::Error,
