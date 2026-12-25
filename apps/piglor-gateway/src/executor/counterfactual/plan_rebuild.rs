@@ -251,4 +251,4 @@ pub fn rebuild_member_plan(
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod tests;
+pub mod tests;
