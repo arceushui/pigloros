@@ -33,7 +33,7 @@ use pos_runtime::{
 };
 use tokio::sync::oneshot;
 
-use crate::mode_profile::GatewayModeProfileIdV1;
+use crate::{mode_profile::GatewayModeProfileIdV1, scenario_room::revision_provenance_digest_v1};
 
 use super::consent_read::{core_error, FencedReadErrorV1};
 use super::{
@@ -609,6 +609,23 @@ pub(super) fn revision_at(revisions: &[Event], revision: u64) -> Option<&Event> 
 
 pub(super) fn descriptor_of(event: &Event) -> RoomResult<ScenarioRoomDescriptorV1> {
     ScenarioRoomDescriptorV1::from_payload(event.payload.as_slice()).map_err(RoomStoreErrorV1::from)
+}
+
+/// The descriptor of the revision of `room_id` whose `provenance.digest` is
+/// `provenance`; an absent revision and another digest are both not found.
+pub(super) fn bound_revision(
+    host: &mut ErasureExecutionHostV1,
+    room_id: EntityId,
+    revision: u64,
+    provenance: [u8; 32],
+) -> RoomResult<ScenarioRoomDescriptorV1> {
+    let (_, revisions) = room_revisions(host, room_id)?;
+    let event = revision_at(&revisions, revision).ok_or(RoomStoreErrorV1::NotFound)?;
+    let descriptor = descriptor_of(event)?;
+    let digest = revision_provenance_digest_v1(&descriptor.descriptor_hash(), event.id);
+    (digest == blake3::Hash::from_bytes(provenance).to_hex().as_str())
+        .then_some(descriptor)
+        .ok_or(RoomStoreErrorV1::NotFound)
 }
 
 /// The erasure generation the Event at `seq` of `timeline` reads under.
