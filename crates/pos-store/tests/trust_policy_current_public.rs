@@ -299,6 +299,7 @@ fn a_table_that_breaks_the_key_or_anchor_rules_selects_nothing() -> TestResult {
         &[local(b"a"), live(b"a"), air_gapped(b"b")],
         "replay-v1"
     ));
+    assert!(!selects(&[local(b"a")], "live-local-v1"));
     assert!(!selects(&[local(b"a"), local(b"a")], "replay-v1"));
     assert!(!selects(&[local(b"a"), live(b"b")], "replay-v1"));
     assert!(!selects(&[local(b"a"), air_gapped(b"a")], "replay-v1"));

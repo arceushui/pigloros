@@ -1925,7 +1925,8 @@ mod tests {
         let mut registry =
             DeploymentTrustPolicyRegistryV1::open_current(&path, release(&snapshot, &genesis))?;
         Connection::open(&path)?.execute_batch(
-            "CREATE TRIGGER deny_mark BEFORE UPDATE OF utc_high_water ON deployment_trust_state
+            "UPDATE deployment_trust_state SET utc_high_water = 9223372036854775807;
+             CREATE TRIGGER deny_mark BEFORE UPDATE OF utc_high_water ON deployment_trust_state
              BEGIN SELECT RAISE(ABORT, 'denied'); END;",
         )?;
         let mut admit = |tps1: &[u8], now| {
@@ -1939,7 +1940,7 @@ mod tests {
         );
         assert_eq!(admit(&genesis, expiry), None);
         assert_eq!(admit(&genesis, TEST_NOW), None);
-        assert_eq!(stored_row(&path)?, (1, 0));
+        assert_eq!(stored_row(&path)?, (1, i64::MAX));
         Ok(())
     }
 
