@@ -1,0 +1,28 @@
+{
+  "name": "session-origin-refused",
+  "operation_id": "getSession",
+  "request": {
+    "headers": {
+      "Host": "localhost:8080",
+      "Origin": "http://rebound.example",
+      "x-piglor-actor-entity": "01JC0GATEWAYF1XTVREACT0R00"
+    }
+  },
+  "request_valid": true,
+  "response": {
+    "status": 403,
+    "headers": {
+      "Cache-Control": "no-store"
+    },
+    "body": {
+      "type": "urn:pigloros:gateway:v1:problem:origin-refused",
+      "title": "Origin refused",
+      "status": 403,
+      "detail": "the request's Host or Origin is not a name this listener answers to",
+      "instance": "/v1/session",
+      "code": "origin-refused",
+      "schema_id": "urn:pigloros:gateway:v1:schema:problem",
+      "retryable": false
+    }
+  }
+}

@@ -5753,7 +5753,8 @@
               "erasure-scope-retained",
               "erasure-scope-too-large",
               "erasure-quota-exhausted",
-              "erasure-admissions-closed"
+              "erasure-admissions-closed",
+              "origin-refused"
             ]
           },
           "schema_id": {

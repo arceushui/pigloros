@@ -4501,7 +4501,8 @@
               "erasure-scope-retained",
               "erasure-scope-too-large",
               "erasure-quota-exhausted",
-              "erasure-admissions-closed"
+              "erasure-admissions-closed",
+              "origin-refused"
             ]
           },
           "schema_id": {
@@ -8441,6 +8442,14 @@
       "title": "Erasure admissions closed",
       "statuses": [
         503
+      ]
+    },
+    {
+      "code": "origin-refused",
+      "type": "urn:pigloros:gateway:v1:problem:origin-refused",
+      "title": "Origin refused",
+      "statuses": [
+        403
       ]
     }
   ]

@@ -454,6 +454,7 @@ async fn serve_started(
                 ledger_view,
                 ledger_write,
             },
+            mode.listed_hosts(),
         ),
         mode,
     );
@@ -587,6 +588,7 @@ pub mod tests {
             fork_admission_socket: Some(socket.to_path_buf()),
             ledger_source: None,
             network_grants: std::collections::BTreeSet::new(),
+            listed_hosts: std::collections::BTreeSet::new(),
         }
     }
 
@@ -1081,7 +1083,10 @@ pub mod tests {
     }
 
     async fn health(gateway: &Gateway) -> TestResult<StatusCode> {
-        let request = Request::builder().uri("/health").body(Body::empty())?;
+        let request = Request::builder()
+            .header("host", "localhost")
+            .uri("/health")
+            .body(Body::empty())?;
         let status = http(gateway, request).await?;
         Ok(status)
     }
@@ -1093,6 +1098,7 @@ pub mod tests {
 
     async fn read_status(gateway: &Gateway, timeline: TimelineId) -> TestResult<StatusCode> {
         let request = Request::builder()
+            .header("host", "localhost")
             .uri(format!("/v1/timelines/{timeline}/events"))
             .header(
                 crate::operation::ACTOR_ENTITY_HEADER,
@@ -1110,6 +1116,7 @@ pub mod tests {
             "value": 0.4,
         });
         let request = Request::builder()
+            .header("host", "localhost")
             .method("POST")
             .uri(format!("/v1/timelines/{timeline}/signals"))
             .header("content-type", "application/json")
