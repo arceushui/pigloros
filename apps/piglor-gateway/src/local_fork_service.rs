@@ -1268,11 +1268,13 @@ pub mod tests {
         Ok((admission, authorization))
     }
 
-    /// Classifies every tracked Timeline as unaffected until the request's
+    /// A test authority that admits Forks.
+    ///
+    /// It classifies every tracked Timeline as unaffected until the request's
     /// access freeze commits `scope`; afterwards `scope` is its included
     /// scope. A candidate child is tracked when it is first observed.
     #[derive(Default)]
-    struct ForkTestAuthority {
+    pub struct ForkTestAuthority {
         timelines: Mutex<Vec<TimelineId>>,
         scope: Mutex<Vec<TimelineId>>,
         frozen: AtomicBool,
