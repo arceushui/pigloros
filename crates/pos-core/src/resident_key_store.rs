@@ -33,6 +33,8 @@ pub enum ResidentKeyStoreErrorV1 {
     NumberLowered,
     #[error("no later erasure with a receipt has repeated the noted one")]
     NotRepeated,
+    #[error("the room's retention has ended")]
+    RetentionEnded,
     #[error("stored resident key record is damaged")]
     Damaged,
     #[error("resident key records are unavailable")]
@@ -468,8 +470,11 @@ pub trait ResidentKeyStorePortV1 {
     ///
     /// # Errors
     /// Returns [`ResidentKeyStoreErrorV1::ZeroId`] for a key id of zeros,
-    /// [`ResidentKeyStoreErrorV1::NeedsKeyRegistry`] for a person key and
-    /// [`ResidentKeyStoreErrorV1::Conflict`] for a key id that has a row.
+    /// [`ResidentKeyStoreErrorV1::NeedsKeyRegistry`] for a person key,
+    /// [`ResidentKeyStoreErrorV1::Conflict`] for a key id that was accepted
+    /// before, also if its row is erased since, and
+    /// [`ResidentKeyStoreErrorV1::RetentionEnded`] for a room whose retention
+    /// ending is noted.
     fn assign_resident_key(
         &mut self,
         key_id: [u8; 16],
@@ -503,8 +508,11 @@ pub trait ResidentKeyStorePortV1 {
 
     /// Erase the row of a destroyed key. A missing row stays missing.
     ///
+    /// The store goes on knowing that the key id was accepted.
+    ///
     /// # Errors
-    /// Returns [`ResidentKeyStoreErrorV1::NotDestroyed`] for a row in another
+    /// Returns [`ResidentKeyStoreErrorV1::NeedsKeyRegistry`] for a person key
+    /// and [`ResidentKeyStoreErrorV1::NotDestroyed`] for a row in another
     /// state.
     fn erase_resident_key(&mut self, key_id: [u8; 16]) -> Result<(), ResidentKeyStoreErrorV1>;
 
@@ -623,7 +631,8 @@ pub trait ResidentKeyStorePortV1 {
     ///
     /// # Errors
     /// Returns [`CoreError::Storage`] if the draft names no grant on the
-    /// Timeline or the time cannot be noted, and the errors of the append.
+    /// Timeline or the ending cannot be noted, and the errors of the append,
+    /// also for a commit that fails.
     fn append_resident_grant_ending(
         &mut self,
         timeline: TimelineId,

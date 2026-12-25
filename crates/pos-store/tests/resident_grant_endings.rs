@@ -325,6 +325,27 @@ fn a_revocation_without_a_noted_time_still_ends_the_grant() -> TestResult {
 }
 
 #[test]
+fn a_revocation_of_another_grant_leaves_the_grant_given() -> TestResult {
+    for mut fixture in seeded()? {
+        let name = fixture.name;
+        let seq = fixture.grant.seq.as_u64();
+        let other = fixture.revocation(seq + 7, seq + 1)?;
+        fixture.store.append_unshared_consent_revocation(
+            fixture.timeline,
+            std::slice::from_ref(&other),
+            fixture.permit,
+            AppendDedupScope::from_keyed_hash([6; 32]),
+        )?;
+        assert_eq!(
+            fixture.standing()?,
+            [ResidentGrantStandingV1::Given],
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn a_grant_is_held_only_by_its_reference_and_digest() -> TestResult {
     for fixture in seeded()? {
         let held = fixture.log_grant();
