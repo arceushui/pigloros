@@ -1,6 +1,9 @@
 use std::{fmt::Debug, io::Write as _};
 
-use pos_core::{CanonicalBytes, CoreError, ErasureRecoveryLimitsV1, EventDraft, Kind, TimelineId};
+use pos_core::{
+    CanonicalBytes, ConsentAuthority, ConsentAuthorityOriginV1, ConsentQuarantineCauseV1,
+    ErasureRecoveryLimitsV1, EventDraft, Kind, TimelineId,
+};
 use pos_runtime::{
     ErasureCoordinatorCompositionV1, RoomParticipantKindV1, RoomParticipantV1, RoomPluginRefV1,
     ScenarioRoomInputV1,
@@ -141,6 +144,17 @@ impl Sources {
         }
     }
 
+    /// Append a second room revision Event that does not decode.
+    pub fn append_undecodable_revision(&mut self) {
+        let draft = EventDraft::new(
+            EntityId::from_ulid(Ulid::from(0x0e_u128)),
+            Kind::new("room.revision.v1"),
+            CanonicalBytes::from_vec(vec![1]),
+        );
+        let mut commands = must(self.host.command_sender());
+        must(commands.append(self.room_timeline, &[draft]));
+    }
+
     pub fn chain_hash(&mut self, seq: u64) -> [u8; 32] {
         let mut reads = must(self.host.read_sender());
         *must(reads.export_chain_hash_at(parent(), Seq::from_u64(seq))).as_bytes()
@@ -160,9 +174,14 @@ fn assert_values(mut sources: Sources) {
     let second = sources.chain_hash(2);
     assert_ne!(first, second);
     let expected = CommitSourcesV1 {
-        descriptor_hash: sources.descriptor_hash,
-        scheduler_seed: [4; 32],
-        plugin_composition_hash: sources.composition_hash,
+        room: RoomSourcesV1 {
+            room_id: EntityId::from_ulid(sources.room.room_id),
+            max_ticks: 600,
+            intervention_policy: 1,
+            descriptor_hash: sources.descriptor_hash,
+            scheduler_seed: [4; 32],
+            plugin_composition_hash: sources.composition_hash,
+        },
         parent_cut_digest: first,
     };
     assert_eq!(sources.load(1), Ok(expected));
@@ -220,27 +239,116 @@ fn an_erased_parent_keeps_its_cause() {
 
 #[test]
 fn a_room_read_failure_keeps_its_cause() {
-    let cases = [
-        (
-            RoomStoreErrorV1::Store(CoreError::ErasureAccessFrozen),
-            RoomSourcesErrorV1::Host(ErasureHostErrorV1::AccessFrozen),
-        ),
-        (
-            RoomStoreErrorV1::Store(CoreError::ModeBindingStale),
-            RoomSourcesErrorV1::Host(ErasureHostErrorV1::ModeBindingStale),
-        ),
-        (
-            RoomStoreErrorV1::Store(CoreError::ConsentAuthority(ConsentAuthorityErrorV1::Busy)),
-            RoomSourcesErrorV1::Authority(ConsentAuthorityErrorV1::Busy),
-        ),
-        (
-            RoomStoreErrorV1::EventCeiling,
-            RoomSourcesErrorV1::Unreadable,
-        ),
+    let errors = [
+        ErasureHostErrorV1::RecoveryUnavailable,
+        ErasureHostErrorV1::AccessFrozen,
+        ErasureHostErrorV1::StaleGeneration,
+        ErasureHostErrorV1::AuthorizationDenied,
+        ErasureHostErrorV1::Conflict,
+        ErasureHostErrorV1::AdapterFailure,
+        ErasureHostErrorV1::ModeBindingStale,
     ];
-    for (error, expected) in cases {
-        assert_eq!(room_failure(&error), expected);
+    assert_eq!(errors.len(), ErasureHostErrorV1::COUNT);
+    for error in errors {
+        let reads = [
+            ConsentSnapshotReadErrorV1::Host(error),
+            ConsentSnapshotReadErrorV1::Read(error),
+        ];
+        for read in reads {
+            assert_eq!(
+                RoomSourcesErrorV1::from(read),
+                RoomSourcesErrorV1::Host(error)
+            );
+        }
     }
+    let busy = ConsentAuthorityErrorV1::Busy;
+    assert_eq!(
+        RoomSourcesErrorV1::from(FencedReadErrorV1::Authority(busy)),
+        RoomSourcesErrorV1::Authority(busy)
+    );
+}
+
+// The erasure gate refuses a Timeline it has not classified before the store
+// reads it, so a missing parent and a cut above the head fail differently.
+#[test]
+fn a_missing_parent_or_a_cut_above_the_head_fails_the_read() {
+    let cuts = [
+        (
+            Ulid::from(0x99_u128),
+            1,
+            ErasureHostErrorV1::RecoveryUnavailable,
+        ),
+        (Ulid::from(PARENT), 3, ErasureHostErrorV1::AdapterFailure),
+    ];
+    for (timeline_id, seq, error) in cuts {
+        let failed = ConsentSnapshotReadErrorV1::Read(error);
+        for config in [StoreConfig::Memory, StoreConfig::SqliteInMemory] {
+            let mut sources = Sources::over(config);
+            let cut = ParentCutV1 { timeline_id, seq };
+            assert_eq!(
+                load_commit_sources(&mut sources.host, &sources.room, &cut),
+                Err(CommitSourcesErrorV1::Parent(failed))
+            );
+        }
+    }
+}
+
+#[test]
+fn an_undecodable_room_revision_is_unreadable() {
+    for config in [StoreConfig::Memory, StoreConfig::SqliteInMemory] {
+        let mut sources = Sources::over(config);
+        sources.append_undecodable_revision();
+        sources.room.revision = 2;
+        assert_eq!(
+            load_room_sources(&mut sources.host, &sources.room),
+            Err(RoomSourcesErrorV1::Unreadable)
+        );
+    }
+}
+
+// The room read is bounded to the room Event type, so an Event of a longer type
+// makes the read itself fail.
+#[test]
+fn a_room_read_the_store_fails_keeps_the_host_cause() {
+    for config in [StoreConfig::Memory, StoreConfig::SqliteInMemory] {
+        let mut sources = Sources::over(config);
+        let draft = EventDraft::new(
+            EntityId::from_ulid(Ulid::from(0x0e_u128)),
+            Kind::new("room.revision.v1.oversized"),
+            CanonicalBytes::from_vec(vec![1]),
+        );
+        let mut commands = must(sources.host.command_sender());
+        must(commands.append(sources.room_timeline, &[draft]));
+        assert_eq!(
+            load_room_sources(&mut sources.host, &sources.room),
+            Err(RoomSourcesErrorV1::Host(ErasureHostErrorV1::AdapterFailure))
+        );
+    }
+}
+
+#[test]
+fn a_room_read_the_authority_refuses_keeps_the_refusal() {
+    let mut sources = Sources::over(StoreConfig::Memory);
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+    authority.quarantine(ConsentQuarantineCauseV1::Unknown);
+    sources.host.bind_consent_read_authority(authority);
+    let refused = ConsentAuthorityErrorV1::Quarantined;
+    assert_eq!(
+        load_room_sources(&mut sources.host, &sources.room),
+        Err(RoomSourcesErrorV1::Authority(refused))
+    );
+}
+
+#[test]
+fn a_refused_revision_is_missing_or_unreadable() {
+    assert_eq!(
+        RoomSourcesErrorV1::from(RoomStoreErrorV1::NotFound),
+        RoomSourcesErrorV1::NotFound
+    );
+    assert_eq!(
+        RoomSourcesErrorV1::from(RoomStoreErrorV1::EventCeiling),
+        RoomSourcesErrorV1::Unreadable
+    );
 }
 
 // A frozen Timeline is not listed by name. Only an offline import or a manual

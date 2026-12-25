@@ -116,6 +116,16 @@ def stored(reference):
 def repository(reference):
     return reference.split("@")[0] if "@" in reference else reference.rsplit(":", 1)[0]
 arguments = sys.argv[1:]
+def limit(reference):
+    remaining = stored("limit " + reference)
+    if remaining.exists() and int(remaining.read_text()):
+        remaining.write_text(str(int(remaining.read_text()) - 1))
+        sys.exit(
+            "#1 ERROR: copy: unexpected status from GET request to a: 403 Forbidden\\n"
+            "ERROR: copy: failed to copy: httpReadSeeker: failed open: unexpected "
+            "status from GET request to https://mirror.gcr.io/v2/a/blobs/b: "
+            "429 Too Many Requests\\ntoomanyrequests: Quota exceeded"
+        )
 anonymous = (
     "DOCKER_CONFIG" in os.environ
     and not os.listdir(os.environ["DOCKER_CONFIG"])
@@ -125,6 +135,7 @@ with (registry / "calls").open("a") as calls:
     calls.write(("anonymous " if anonymous else "") + " ".join(arguments[2:]) + "\\n")
 if arguments[2] == "inspect":
     reference = arguments[4]
+    limit(reference)
     if (registry / "broken").exists():
         sys.exit("ERROR: unexpected status: 403 Forbidden")
     if anonymous and (registry / "private").exists():
@@ -141,6 +152,7 @@ if arguments[2] == "inspect":
     sys.stdout.buffer.write(manifest.read_bytes())
 else:
     tag, source = arguments[4], arguments[5]
+    limit(source + " create")
     if (registry / "refuse").exists():
         sys.exit("toomanyrequests: Rate exceeded")
     content = stored(source).read_bytes()
@@ -151,6 +163,17 @@ else:
     if (registry / "rewrite").exists():
         content += b" "
     stored(tag).write_bytes(content)
+"""
+# Runs the script with its waits recorded instead of slept.
+RUNNER = """
+import pathlib, runpy, sys, time
+waits, script = pathlib.Path(sys.argv[1]), sys.argv[2]
+def record(seconds):
+    with waits.open("a") as log:
+        log.write(str(seconds) + "\\n")
+time.sleep = record
+sys.argv = sys.argv[2:]
+runpy.run_path(script, run_name="__main__")
 """
 
 
@@ -202,7 +225,14 @@ class Mirror(unittest.TestCase):
         images.write_text(rows, encoding="utf-8")
         (self.registry / "calls").write_text("", encoding="utf-8")
         result = subprocess.run(
-            [sys.executable, str(SCRIPT), str(images)],
+            [
+                sys.executable,
+                "-c",
+                RUNNER,
+                str(self.registry / "waits"),
+                str(SCRIPT),
+                str(images),
+            ],
             check=False,
             capture_output=True,
             text=True,
@@ -213,6 +243,13 @@ class Mirror(unittest.TestCase):
             },
         )
         return result, (self.registry / "calls").read_text(encoding="utf-8").splitlines()
+
+    def limit(self, reference: str, times: int) -> None:
+        self.put(f"limit {reference}", str(times).encode())
+
+    def waits(self) -> list[int]:
+        log = self.registry / "waits"
+        return [int(line) for line in log.read_text().split()] if log.exists() else []
 
     def assert_fails(self, message: str, rows: str = row("ubuntu")) -> list[str]:
         result, calls = self.run_mirror(rows)
@@ -234,8 +271,8 @@ class Mirror(unittest.TestCase):
                 f"create --tag {copy(name)} {source(name)}",
                 f"inspect --raw {copy(name)}",
                 *(f"inspect --raw {held(name, digest)}" for digest, _ in CHILDREN),
+                f"anonymous inspect --raw {held(name, DIGEST)}",
             ]
-        expected += [f"anonymous inspect --raw {held(name, DIGEST)}" for name in names]
         self.assertEqual(calls, expected)
 
     def test_an_existing_copy_is_left_alone(self) -> None:
@@ -291,19 +328,87 @@ class Mirror(unittest.TestCase):
         calls = self.assert_fails(f"not the listed {DIGEST}")
         self.assertFalse(any(call.startswith("create") for call in calls))
 
-    def test_a_failure_stops_the_run(self) -> None:
+    def test_a_failure_does_not_stop_the_other_images(self) -> None:
         self.put_image("ubuntu")
         self.put_image("debian")
         calls = self.assert_fails(
             "not found", row("ubuntu") + row("rust") + row("debian")
         )
-        self.assertFalse(any("debian" in call for call in calls))
+        self.assertIn(f"create --tag {copy('debian')} {source('debian')}", calls)
+        self.assertIn(f"anonymous inspect --raw {held('debian', DIGEST)}", calls)
+        self.assertNotIn(f"anonymous inspect --raw {held('rust', DIGEST)}", calls)
+        self.assertEqual(self.waits(), [])
 
     def test_a_refused_copy_fails_once_with_the_reason(self) -> None:
         self.put_image("ubuntu")
         (self.registry / "refuse").touch()
         calls = self.assert_fails("toomanyrequests: Rate exceeded")
         self.assertEqual(sum(call.startswith("create") for call in calls), 1)
+        self.assertEqual(self.waits(), [])
+
+    def test_a_rate_limited_copy_is_tried_again_after_a_wait(self) -> None:
+        self.put_image("rust")
+        self.limit(f"{source('rust')} create", 2)
+        result, calls = self.run_mirror(row("rust"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sum(call.startswith("create") for call in calls), 3)
+        self.assertEqual(self.waits(), [60, 90])
+
+    def test_a_rate_limited_read_is_tried_again(self) -> None:
+        for reference in (copy("rust"), source("rust"), held("rust", CHILD_DIGEST)):
+            with self.subTest(reference=reference):
+                self.setUp()
+                self.put_image("rust")
+                self.limit(reference, 1)
+                result, _ = self.run_mirror(row("rust"))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.waits(), [60])
+
+    def test_one_rate_limited_image_does_not_hold_back_the_others(self) -> None:
+        self.put_image("rust")
+        self.put_image("debian")
+        self.limit(f"{source('rust')} create", 1)
+        result, calls = self.run_mirror(row("rust") + row("debian"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        creates = [call.split()[2] for call in calls if call.startswith("create")]
+        self.assertEqual(creates, [copy("rust"), copy("debian"), copy("rust")])
+        self.assertEqual(self.waits(), [60])
+
+    def test_a_rate_limit_that_outlasts_the_waits_fails(self) -> None:
+        self.put_image("rust")
+        self.put_image("debian")
+        self.limit(f"{source('rust')} create", 100)
+        rows = row("rust") + row("debian")
+        result, calls = self.run_mirror(rows)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("ERROR: cannot copy", result.stderr)
+        self.assertEqual(self.waits(), list(mirror.RETRY_WAITS))
+        self.assertEqual(
+            sum(call.startswith(f"create --tag {copy('rust')}") for call in calls),
+            len(mirror.RETRY_WAITS) + 1,
+        )
+        self.assertIn(f"anonymous inspect --raw {held('debian', DIGEST)}", calls)
+
+    def test_a_rate_limited_anonymous_read_is_not_a_private_copy(self) -> None:
+        for times, status, waits in ((1, 0, [60]), (100, 1, list(mirror.RETRY_WAITS))):
+            with self.subTest(times=times):
+                self.setUp()
+                self.put_image("rust")
+                # Only the read without a login names the index by its digest.
+                self.limit(held("rust", DIGEST), times)
+                result, _ = self.run_mirror(row("rust"))
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(self.waits(), waits)
+                self.assertIn("429 Too Many Requests", result.stderr)
+                self.assertNotIn("make it public", result.stderr)
+
+    def test_an_error_after_a_rate_limit_is_not_retried(self) -> None:
+        self.put_image("rust")
+        self.limit(f"{source('rust')} create", 1)
+        (self.registry / "refuse").touch()
+        calls = self.assert_fails("toomanyrequests: Rate exceeded", row("rust"))
+        self.assertEqual(sum(call.startswith("create") for call in calls), 2)
+        self.assertEqual(self.waits(), [60])
 
     def test_both_digests_of_a_moving_pin_are_copied(self) -> None:
         self.put_copy("ubuntu")
@@ -346,7 +451,34 @@ ERRORS = {
 }
 
 
+LIMITED = "unexpected status from GET request to https://a/v2/b: 429 Too Many Requests"
+RATE_LIMITS = {
+    "the failed copy": (True, f"#1 [internal] pushing\n------\nERROR: copy: {LIMITED}\ntoomanyrequests: Quota"),
+    "a HEAD": (True, HEAD + "429 Too Many Requests"),
+    "401": (False, HEAD + "401 Unauthorized"),
+    "403": (False, HEAD + "403 Forbidden"),
+    "500": (False, HEAD + "500 Internal Server Error"),
+    "another layer limited, ending on 403": (
+        False,
+        f"#1 ERROR: copy: {LIMITED}\nERROR: {LIMITED}\nERROR: " + HEAD + "403 Forbidden",
+    ),
+    "only the wording": (False, "ERROR: toomanyrequests: Rate exceeded"),
+    "no error line": (False, LIMITED),
+    "429 inside a digest": (False, "ERROR: sha256:429 Too Many Requests: not found"),
+}
+
+
 class Policy(unittest.TestCase):
+    def test_only_a_429_is_a_rate_limit(self) -> None:
+        for name, (limited, error) in RATE_LIMITS.items():
+            with self.subTest(name=name):
+                self.assertIs(mirror.is_rate_limited(error), limited)
+
+    def test_the_waits_fit_inside_the_job(self) -> None:
+        minutes = int(REVIEWED_WORKFLOW["jobs"]["mirror"]["timeout-minutes"])
+        self.assertEqual(mirror.RETRY_WAITS[0], 60)
+        self.assertLessEqual(sum(mirror.RETRY_WAITS), (minutes - 10) * 60)
+
     def test_only_a_404_on_the_reference_means_absent(self) -> None:
         for name, (absent, error) in ERRORS.items():
             with self.subTest(name=name):
