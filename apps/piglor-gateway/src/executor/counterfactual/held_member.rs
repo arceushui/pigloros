@@ -23,16 +23,16 @@ use super::{
 
 /// A committed generation, its last Tick and what its frontier recorded.
 #[derive(Clone, Copy)]
-struct CommittedV1 {
-    at: ForkGenerationV1,
-    tick: u64,
-    plan_digest: [u8; 32],
+pub(super) struct CommittedV1 {
+    pub(super) at: ForkGenerationV1,
+    pub(super) tick: u64,
+    pub(super) plan_digest: [u8; 32],
     parent_cut_digest: [u8; 32],
 }
 
 /// What the counterfactual store holds of a committed generation.
 #[derive(Clone, Copy)]
-enum ForkHeldV1 {
+pub(super) enum ForkHeldV1 {
     /// A record of the committed generation is lost for good.
     Lost,
     Committed(CommittedV1),
@@ -63,7 +63,7 @@ fn with_frontier(
 }
 
 /// Generation `at`; one without a receipt has lost it.
-fn committed_at(
+pub(super) fn committed_at(
     ports: &dyn CounterfactualHostPortsV1,
     at: ForkGenerationV1,
 ) -> Result<ForkHeldV1, CounterfactualStoreErrorV1> {
@@ -78,7 +78,7 @@ fn committed_at(
 }
 
 /// A failed read of a committed generation that no retry can repair.
-const fn lost_for_good(
+pub(super) const fn lost_for_good(
     error: CounterfactualStoreErrorV1,
 ) -> Result<ForkHeldV1, CounterfactualStoreErrorV1> {
     match error {
@@ -91,7 +91,7 @@ const fn lost_for_good(
 
 /// The committed generation of the member's Fork, or the failure to read it;
 /// `None` when nothing committed.
-fn committed_generation(
+pub(super) fn committed_generation(
     ports: &dyn CounterfactualHostPortsV1,
     child: TimelineId,
 ) -> Option<Result<ForkGenerationV1, CounterfactualStoreErrorV1>> {

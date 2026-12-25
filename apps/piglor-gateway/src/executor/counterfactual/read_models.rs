@@ -1,9 +1,10 @@
 //! The read models of `getFork` and `getEnsemble`.
 //!
-//! Each function runs inside one store command and writes nothing. It finds the
-//! requester's claim, checks the erasure of its inputs and derives every state
-//! from the claim, its content Event, its member results and, for a member that
-//! is still running, the committed generation of its Fork Timeline.
+//! Each function holds the host for its whole read, so it runs as one store
+//! command, and writes nothing. It finds the requester's claim, checks the
+//! erasure of its inputs and derives every state from the claim, its content
+//! Event, its member results and, for a member that is still running, the
+//! committed generation of its Fork Timeline.
 //!
 //! No consent is checked here. A caller takes the claim from [`locate_claim`],
 //! checks both of its consents, and only then reads the resource, so a revoked
@@ -13,7 +14,8 @@ use std::{collections::BTreeMap, num::NonZeroU64};
 
 use pos_core::{
     counterfactual_requests_timeline, ConsentAuthorityErrorV1, CoreError,
-    CounterfactualStoreErrorV1, EntityId, ErasureHostErrorV1, Event, EventId, Seq, TimelineId,
+    CounterfactualStoreErrorV1, EntityId, ErasureHostErrorV1, Event, EventId,
+    GatewayModeBindingErrorV1, Seq, TimelineId,
 };
 use pos_runtime::{
     counterfactual::request_plan::ForkProvenanceRecordV1, CounterfactualHostPortsV1,
@@ -24,11 +26,12 @@ use ulid::Ulid;
 use super::{
     claim_records::{claim_results, ClaimRefV1},
     commit::{read_actor_root, stored_content, CommitErrorV1, StoredContentV1},
+    held_member::{committed_at, committed_generation, lost_for_good, ForkHeldV1},
     host::{scan_requests, REQUEST_EVENT_TYPE, TERMINAL_EVENT_TYPE},
     records::{
-        is_replay_claim, ClaimRecordV1, ConditionV1, CounterfactualKindV1, FailureV1,
-        ForkProvenanceV1, MemberResultV1, MemberStateV1, RequestedClaimV1, RoomRevisionRefV1,
-        TerminalMarkerV1,
+        ensemble_plan_digest, is_replay_claim, ClaimRecordV1, ConditionV1, CounterfactualKindV1,
+        FailureV1, ForkProvenanceV1, MemberResultV1, MemberStateV1, ParentCutV1, RequestedClaimV1,
+        RoomRevisionRefV1, TerminalMarkerV1,
     },
     timelines::{actor_results_root, CounterfactualTimelinesV1},
     worker::ensemble_state,
@@ -40,8 +43,15 @@ use crate::{
 
 /// The marker code of a claim whose inputs are erased.
 const INPUT_DELETED: &str = "input-deleted";
-/// The marker code of a claim ended by a corrupt or lost record.
-const CORRUPT_ENDING: &str = "internal-safe-failure";
+/// The failure code of a member a revoked consent stopped.
+const REVOKED: &str = "revoked";
+/// The tier of every admitted claim: only the mode's deterministic profile is
+/// admitted.
+const TIER: &str = "strict";
+/// What every admitted claim of that tier claims.
+const COUNTERFACTUAL_CLAIM: &str = "profile-recomputation";
+/// People's actions after the parent cut are left out.
+const PEOPLE_AFTER_CUT: &str = "absent";
 
 /// One read of a Fork or an Ensemble by its requester.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +73,11 @@ pub enum CounterfactualReadErrorV1 {
     Deleted,
     /// A record the claim depends on is corrupt or lost.
     Corrupt,
+    /// A claimed consent was revoked and stopped a member; that stop is never
+    /// served.
+    Revoked,
+    /// The store did not read its mode binding.
+    Binding(GatewayModeBindingErrorV1),
     /// The host refused or failed a read.
     Host(ErasureHostErrorV1),
     /// The consent authority refused a fenced read.
@@ -145,6 +160,10 @@ pub struct CounterfactualResourceV1 {
     pub mode_profile: ClaimModeProfileV1,
     /// The weakest replay claim of the members.
     pub replay_claim: RequestedClaimV1,
+    /// The served tier.
+    pub tier: &'static str,
+    /// Whether people's actions after the cut are left out or held fixed.
+    pub people_after_cut: &'static str,
 }
 
 /// The members a Fork and every Ensemble Fork share.
@@ -164,6 +183,8 @@ pub struct ForkMemberViewV1 {
     pub recomputed_through_tick: Option<u64>,
     /// The failure of an incomplete or failed member.
     pub failure: Option<FailureV1>,
+    /// What the member claims.
+    pub counterfactual_claim: &'static str,
 }
 
 /// One Fork as `getFork` reads it.
@@ -175,7 +196,8 @@ pub struct ForkViewV1 {
     pub member: ForkMemberViewV1,
     /// The bound Scenario Room's correlation ID.
     pub correlation_id: [u8; 16],
-    /// The Fork provenance digest, once the member's result records it.
+    /// The `host-derived` Fork provenance digest, once the member's result
+    /// records it.
     pub provenance_digest: Option<[u8; 32]>,
 }
 
@@ -184,6 +206,12 @@ pub struct ForkViewV1 {
 pub struct EnsembleForkViewV1 {
     /// The declared condition.
     pub condition: ConditionV1,
+    /// The position of the Fork's condition in the request.
+    pub condition_index: u8,
+    /// The replicate of that condition.
+    pub replicate_index: u8,
+    /// Whether the Fork is the control's check run.
+    pub control_check: bool,
     /// The members shared with a Fork.
     pub member: ForkMemberViewV1,
 }
@@ -195,20 +223,25 @@ pub struct EnsembleViewV1 {
     pub resource: CounterfactualResourceV1,
     /// The state derived from the Forks.
     pub state: LifecycleV1,
+    /// The weakest claim of the Forks.
+    pub counterfactual_claim: &'static str,
     /// The Forks in ordinal order.
     pub forks: Vec<EnsembleForkViewV1>,
 }
 
 /// A claim of the requester whose inputs are not erased.
 ///
-/// The marker and the content record are judged only when the resource is
-/// built, after the consent check.
+/// What is corrupt in it is answered only when the resource is built, after the
+/// consent check.
 struct LocatedV1 {
     record: ClaimRecordV1,
     entity: EntityId,
     seq: Seq,
-    marker: Result<Option<String>, CounterfactualReadErrorV1>,
-    content: Result<StoredContentV1, CommitErrorV1>,
+    marker: Result<Option<TerminalMarkerV1>, CounterfactualReadErrorV1>,
+    /// `None` when the content record is missing or damaged.
+    content: Option<StoredContentV1>,
+    /// Whether a recorded Fork Timeline does not exist.
+    missing_fork: bool,
 }
 
 /// What the content record says of one member.
@@ -284,40 +317,53 @@ fn bound_marker(
         .ok_or(CounterfactualReadErrorV1::Corrupt)
 }
 
-/// The code of the claim's marker; a second marker is a corrupt record.
-fn marker_code(
+/// The claim's marker: the first terminal Event it caused that follows the
+/// claim Event in Timeline order. A second one is a corrupt record; an earlier
+/// one is a stray.
+fn claim_marker(
     events: &[Event],
-    claim_event_id: Ulid,
-    entity: EntityId,
-) -> Result<Option<String>, CounterfactualReadErrorV1> {
-    let cause = Some(EventId::from_ulid(claim_event_id));
-    let mut markers = events.iter().filter(|event| {
-        event.event_type.as_str() == TERMINAL_EVENT_TYPE && event.causation_id == cause
-    });
+    claim: &Event,
+) -> Result<Option<TerminalMarkerV1>, CounterfactualReadErrorV1> {
+    let cause = Some(claim.id);
+    let mut markers = events
+        .iter()
+        .skip_while(|event| event.id != claim.id)
+        .filter(|event| {
+            event.event_type.as_str() == TERMINAL_EVENT_TYPE && event.causation_id == cause
+        });
     match (markers.next(), markers.next()) {
         (None, _) => Ok(None),
-        (Some(marker), None) => {
-            bound_marker(marker, claim_event_id, entity).map(|record| record.code)
-        }
+        (Some(marker), None) => bound_marker(marker, claim.id.inner(), claim.entity).map(Some),
         _ => Err(CounterfactualReadErrorV1::Corrupt),
     }
 }
 
-/// Refuse an erased parent or member Fork Timeline.
+/// Whether the marker says that an input of the claim is erased.
+fn says_erased(marker: &TerminalMarkerV1) -> bool {
+    marker.state == MemberStateV1::Failed && marker.code.as_deref() == Some(INPUT_DELETED)
+}
+
+/// Refuse an erased parent or member Fork Timeline, and answer whether a
+/// recorded Fork Timeline is missing.
 fn check_timelines(
     host: &mut ErasureExecutionHostV1,
     timelines: &CounterfactualTimelinesV1,
     claim_event_id: Ulid,
     record: &ClaimRecordV1,
-) -> Result<(), CounterfactualReadErrorV1> {
+) -> Result<bool, CounterfactualReadErrorV1> {
     let parent = TimelineId::from_ulid(record.parent_cut.timeline_id);
+    host.read_fenced(|reads| reads.timeline(parent))
+        .map_err(CommitErrorV1::from)?;
+    let mut missing = false;
     let forks =
         (0..record.member_count).filter_map(|member| timelines.member(claim_event_id, member));
-    for timeline in std::iter::once(parent).chain(forks) {
-        host.read_fenced(|reads| reads.timeline(timeline))
+    for fork in forks {
+        let found = host
+            .read_fenced(|reads| reads.timeline(fork))
             .map_err(CommitErrorV1::from)?;
+        missing = missing || found.is_none();
     }
-    Ok(())
+    Ok(missing)
 }
 
 fn locate(
@@ -328,58 +374,113 @@ fn locate(
 ) -> Result<LocatedV1, CounterfactualReadErrorV1> {
     let scan = scan_requests(host).map_err(CommitErrorV1::from)?;
     let (event, record) = owned_claim(&scan.events, kind, query)?;
-    check_timelines(host, timelines, query.claim_event_id, &record)?;
-    let content = stored_content(host, event.entity, &record);
-    let marker = marker_code(&scan.events, query.claim_event_id, event.entity);
-    let erased = matches!(content, Err(CommitErrorV1::Deleted))
-        || matches!(&marker, Ok(Some(code)) if code == INPUT_DELETED);
-    if erased {
+    let missing_fork = check_timelines(host, timelines, query.claim_event_id, &record)?;
+    let marker = claim_marker(&scan.events, event);
+    if matches!(&marker, Ok(Some(marker)) if says_erased(marker)) {
         return Err(CounterfactualReadErrorV1::Deleted);
     }
+    let content = match stored_content(host, event.entity, &record) {
+        Ok(content) => Some(content),
+        Err(CommitErrorV1::Internal) => None,
+        Err(error) => return Err(error.into()),
+    };
     Ok(LocatedV1 {
         entity: event.entity,
         seq: event.seq,
         record,
         marker,
         content,
+        missing_fork,
     })
 }
 
-/// The content of a request that still has its stored digest.
-fn intact_content(content: StoredContentV1) -> Result<ContentV1, CounterfactualReadErrorV1> {
-    let (computed, stored, content) = match content {
-        StoredContentV1::Fork(fork) => (
-            fork.request.request_digest(),
-            fork.request_digest,
-            ContentV1 {
-                requested: fork.replay_claim,
-                members: vec![ContentMemberV1 {
-                    label: fork.request.label,
-                    condition: ConditionV1::Ordinary,
-                    plan_digest: fork.plan_digest,
-                }],
-            },
-        ),
-        StoredContentV1::Ensemble(ensemble) => (
-            ensemble.request.request_digest(),
-            ensemble.request_digest,
-            ContentV1 {
-                requested: ensemble.replay_claim,
-                members: ensemble
-                    .request
-                    .forks
-                    .into_iter()
-                    .zip(ensemble.plan_digests)
-                    .map(|(fork, plan_digest)| ContentMemberV1 {
-                        label: fork.label,
-                        condition: fork.condition,
-                        plan_digest,
-                    })
-                    .collect(),
-            },
-        ),
+/// Whether a request names what its claim records.
+fn asks_as_claimed(
+    claim: &ClaimRecordV1,
+    preview_id: Ulid,
+    parent_cut: &ParentCutV1,
+    horizon_ticks: u16,
+    profile_id: &str,
+) -> bool {
+    claim.preview_id == preview_id
+        && claim.parent_cut == *parent_cut
+        && claim.horizon_ticks == horizon_ticks
+        && claim.profile_id == profile_id
+}
+
+/// Whether an Ensemble's members declare an adversarial condition and have the
+/// digest the content record stores for them.
+fn planned_as_stored(members: &[ContentMemberV1], stored: [u8; 32]) -> bool {
+    let planned: Vec<_> = members
+        .iter()
+        .map(|member| (member.plan_digest, member.condition))
+        .collect();
+    members
+        .iter()
+        .any(|member| member.condition == ConditionV1::Adversarial)
+        && ensemble_plan_digest(&planned) == stored
+}
+
+/// The content of the claim's request, as it was stored.
+fn intact_content(
+    content: StoredContentV1,
+    claim: &ClaimRecordV1,
+) -> Result<ContentV1, CounterfactualReadErrorV1> {
+    let (intact, content) = match content {
+        StoredContentV1::Fork(fork) => {
+            let request = fork.request;
+            let intact = request.request_digest() == Ok(fork.request_digest)
+                && asks_as_claimed(
+                    claim,
+                    request.preview_id,
+                    &request.parent_cut,
+                    request.horizon_ticks,
+                    &request.profile_id,
+                );
+            let members = vec![ContentMemberV1 {
+                label: request.label,
+                condition: ConditionV1::Ordinary,
+                plan_digest: fork.plan_digest,
+            }];
+            (
+                intact,
+                ContentV1 {
+                    requested: fork.replay_claim,
+                    members,
+                },
+            )
+        }
+        StoredContentV1::Ensemble(ensemble) => {
+            let request = ensemble.request;
+            let asked = request.request_digest() == Ok(ensemble.request_digest)
+                && asks_as_claimed(
+                    claim,
+                    request.preview_id,
+                    &request.parent_cut,
+                    request.horizon_ticks,
+                    &request.profile_id,
+                );
+            let members: Vec<_> = request
+                .forks
+                .into_iter()
+                .zip(ensemble.plan_digests)
+                .map(|(fork, plan_digest)| ContentMemberV1 {
+                    label: fork.label,
+                    condition: fork.condition,
+                    plan_digest,
+                })
+                .collect();
+            let intact = asked && planned_as_stored(&members, ensemble.ensemble_plan_digest);
+            (
+                intact,
+                ContentV1 {
+                    requested: ensemble.replay_claim,
+                    members,
+                },
+            )
+        }
     };
-    (computed == Ok(stored))
+    (intact && content.members.len() == usize::from(claim.member_count))
         .then_some(content)
         .ok_or(CounterfactualReadErrorV1::Corrupt)
 }
@@ -402,6 +503,32 @@ fn member_results(
     Ok(members)
 }
 
+/// A marked claim is over: unless the marker ends it for an erased or corrupt
+/// input, every member has a result and the marker states what they give.
+fn check_marker(
+    marker: &TerminalMarkerV1,
+    results: &BTreeMap<u8, MemberResultV1>,
+    member_count: u8,
+) -> Result<(), CounterfactualReadErrorV1> {
+    let states: Vec<_> = results.values().map(|result| result.state).collect();
+    let agrees = matches!(
+        marker.code.as_deref(),
+        None | Some(REVOKED | "consent-invalid")
+    ) && states.len() == usize::from(member_count)
+        && ensemble_state(&states) == marker.state;
+    agrees
+        .then_some(())
+        .ok_or(CounterfactualReadErrorV1::Corrupt)
+}
+
+/// A port failure that may pass, unless the stored binding itself is bad.
+const fn binding_error(error: GatewayModeBindingErrorV1) -> CounterfactualReadErrorV1 {
+    match error {
+        GatewayModeBindingErrorV1::InvalidRecord => CounterfactualReadErrorV1::Corrupt,
+        error => CounterfactualReadErrorV1::Binding(error),
+    }
+}
+
 /// The binding the claim's commit evidence records, which must be the one the
 /// claim names.
 fn mode_profile(
@@ -412,24 +539,24 @@ fn mode_profile(
     let binding = host.gateway_mode_binding();
     let epoch = binding
         .load_commit_epoch(counterfactual_requests_timeline(), seq)
-        .ok()
-        .flatten();
-    epoch
-        .zip(binding.load_mode_binding_history().ok())
-        .and_then(|(epoch, history)| {
-            let entry = history
-                .into_iter()
-                .find(|entry| entry.record().binding_epoch() == epoch)?;
+        .map_err(binding_error)?
+        .ok_or(CounterfactualReadErrorV1::Corrupt)?;
+    binding
+        .load_mode_binding_history()
+        .map_err(binding_error)?
+        .into_iter()
+        .find(|entry| entry.record().binding_epoch() == epoch)
+        .and_then(|entry| {
             let profile = entry.record().profile();
-            let id = profile
+            profile
                 .profile_id()
                 .parse::<GatewayModeProfileIdV1>()
-                .ok()?;
-            Some(ClaimModeProfileV1 {
-                profile: id,
-                digest: profile.profile_digest(),
-                binding_epoch: epoch,
-            })
+                .ok()
+                .map(|id| ClaimModeProfileV1 {
+                    profile: id,
+                    digest: profile.profile_digest(),
+                    binding_epoch: epoch,
+                })
         })
         .filter(|mode| mode.digest == digest)
         .ok_or(CounterfactualReadErrorV1::Corrupt)
@@ -447,10 +574,14 @@ const fn weakened(claim: RequestedClaimV1) -> RequestedClaimV1 {
     }
 }
 
+/// The claim of a member that stopped before any generation committed. An
+/// erased or missing artifact never strengthens the requested claim.
 fn failed_claim(requested: RequestedClaimV1, code: &str) -> RequestedClaimV1 {
     match code {
         "incompatible-profile" => RequestedClaimV1::IncompatibleProfile,
-        "artifact-missing" | INPUT_DELETED => RequestedClaimV1::UnverifiableArtifactsMissing,
+        "artifact-missing" | INPUT_DELETED => {
+            weakest([requested, RequestedClaimV1::UnverifiableArtifactsMissing])
+        }
         _ => weakened(requested),
     }
 }
@@ -479,6 +610,13 @@ const fn weakness(claim: RequestedClaimV1) -> u8 {
     }
 }
 
+fn weakest(claims: impl IntoIterator<Item = RequestedClaimV1>) -> RequestedClaimV1 {
+    claims
+        .into_iter()
+        .max_by_key(|claim| weakness(*claim))
+        .unwrap_or_default()
+}
+
 fn ended_member(
     requested: RequestedClaimV1,
     content: ContentMemberV1,
@@ -498,49 +636,47 @@ fn ended_member(
             suffix_digest: result.suffix_digest,
             recomputed_through_tick: result.committed_through_tick,
             failure: result.failure,
+            counterfactual_claim: COUNTERFACTUAL_CLAIM,
         },
     }
 }
 
-/// The committed generation of a Fork and its last Tick, if one committed.
-fn committed_progress(
+/// What the store holds of a running member's generation; `None` when nothing
+/// committed.
+fn held_generation(
     ports: &dyn CounterfactualHostPortsV1,
     child: TimelineId,
-) -> Result<Option<(u64, u64)>, CounterfactualStoreErrorV1> {
-    let at = match ports.current_fork_generation(child) {
-        Err(CounterfactualStoreErrorV1::ForkNotFound) => return Ok(None),
-        read => read?,
-    };
-    if at.generation == 0 {
-        return Ok(None);
-    }
-    ports
-        .last_committed_tick(at)?
-        .ok_or(CounterfactualStoreErrorV1::CorruptState)
-        .map(|tick| Some((at.generation, tick)))
+) -> Result<Option<ForkHeldV1>, CounterfactualStoreErrorV1> {
+    committed_generation(ports, child)
+        .map(|generation| {
+            generation
+                .and_then(|at| committed_at(ports, at))
+                .or_else(lost_for_good)
+        })
+        .transpose()
 }
 
-/// A store failure that no retry repairs is a corrupt record.
-const fn store_error(error: CounterfactualStoreErrorV1) -> CounterfactualReadErrorV1 {
-    match error {
-        CounterfactualStoreErrorV1::CorruptState
-        | CounterfactualStoreErrorV1::InvalidArtifactReuse
-        | CounterfactualStoreErrorV1::ForkNotFound => CounterfactualReadErrorV1::Corrupt,
-        error => CounterfactualReadErrorV1::Store(error),
-    }
-}
-
-fn fork_progress(
+/// The committed generation of a running member and its last Tick. Its stored
+/// frontier must verify and be of the member's plan.
+fn running_progress(
     host: &mut ErasureExecutionHostV1,
     child: TimelineId,
+    plan_digest: [u8; 32],
 ) -> Result<Option<(u64, u64)>, CounterfactualReadErrorV1> {
-    let read = host
+    let held = host
         .command_sender()
         .and_then(|mut commands| {
-            commands.with_counterfactual_store(child, |ports| committed_progress(ports, child))
+            commands.with_counterfactual_store(child, |ports| held_generation(ports, child))
         })
-        .map_err(CommitErrorV1::from)?;
-    read.map_err(store_error)
+        .map_err(CommitErrorV1::from)?
+        .map_err(CounterfactualReadErrorV1::Store)?;
+    match held {
+        None => Ok(None),
+        Some(ForkHeldV1::Committed(committed)) if committed.plan_digest == plan_digest => {
+            Ok(Some((committed.at.generation, committed.tick)))
+        }
+        Some(_) => Err(CounterfactualReadErrorV1::Corrupt),
+    }
 }
 
 /// A member without a result: admitted until its Fork Timeline exists.
@@ -551,7 +687,7 @@ fn open_member(
     child: Option<TimelineId>,
 ) -> Result<MemberV1, CounterfactualReadErrorV1> {
     let progress = child
-        .map(|child| fork_progress(host, child))
+        .map(|child| running_progress(host, child, content.plan_digest))
         .transpose()?
         .flatten();
     Ok(MemberV1 {
@@ -568,8 +704,23 @@ fn open_member(
             suffix_digest: None,
             recomputed_through_tick: progress.map(|(_, tick)| tick),
             failure: None,
+            counterfactual_claim: COUNTERFACTUAL_CLAIM,
         },
     })
+}
+
+/// A member with a result, which names no Fork Timeline but its own.
+fn recorded_member(
+    requested: RequestedClaimV1,
+    content: ContentMemberV1,
+    result: MemberResultV1,
+    child: Option<TimelineId>,
+) -> Result<MemberV1, CounterfactualReadErrorV1> {
+    let known = child.map(|child| child.inner());
+    if result.timeline_id.is_some_and(|named| known != Some(named)) {
+        return Err(CounterfactualReadErrorV1::Corrupt);
+    }
+    Ok(ended_member(requested, content, result))
 }
 
 fn read_resource(
@@ -579,20 +730,31 @@ fn read_resource(
     query: CounterfactualReadQueryV1,
 ) -> Result<ReadV1, CounterfactualReadErrorV1> {
     let located = locate(host, timelines, kind, query)?;
-    if matches!(located.marker?, Some(code) if code == CORRUPT_ENDING) {
-        return Err(CounterfactualReadErrorV1::Corrupt);
-    }
     let record = located.record;
-    let content = intact_content(located.content?)?;
-    if content.members.len() != usize::from(record.member_count) {
-        return Err(CounterfactualReadErrorV1::Corrupt);
-    }
     let claim = ClaimRefV1 {
         claim_event_id: query.claim_event_id,
         entity: located.entity,
         record: &record,
     };
     let mut results = member_results(host, claim)?;
+    let revoked = results
+        .values()
+        .filter_map(|result| result.failure.as_ref())
+        .any(|failure| failure.code == REVOKED);
+    if revoked {
+        return Err(CounterfactualReadErrorV1::Revoked);
+    }
+    let marker = located.marker?;
+    if located.missing_fork {
+        return Err(CounterfactualReadErrorV1::Corrupt);
+    }
+    let content = located
+        .content
+        .ok_or(CounterfactualReadErrorV1::Corrupt)
+        .and_then(|content| intact_content(content, &record))?;
+    if let Some(marker) = &marker {
+        check_marker(marker, &results, record.member_count)?;
+    }
     let mode_profile = mode_profile(host, located.seq, record.mode_profile_digest)?;
     let requested = content.requested;
     let members = content
@@ -600,25 +762,23 @@ fn read_resource(
         .into_iter()
         .zip(0..)
         .map(|(content, member)| {
+            let child = timelines.member(query.claim_event_id, member);
             if let Some(result) = results.remove(&member) {
-                Ok(ended_member(requested, content, result))
+                recorded_member(requested, content, result, child)
             } else {
-                let child = timelines.member(query.claim_event_id, member);
                 open_member(host, requested, content, child)
             }
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let replay_claim = members
-        .iter()
-        .map(|member| member.replay_claim)
-        .max_by_key(|claim| weakness(*claim))
-        .unwrap_or_default();
+    let replay_claim = weakest(members.iter().map(|member| member.replay_claim));
     Ok(ReadV1 {
         resource: CounterfactualResourceV1 {
             claim_event_id: query.claim_event_id,
             claim: record,
             mode_profile,
             replay_claim,
+            tier: TIER,
+            people_after_cut: PEOPLE_AFTER_CUT,
         },
         members,
     })
@@ -681,7 +841,8 @@ fn provenance_digest(
 /// [`CounterfactualReadErrorV1::NotFound`] before
 /// [`CounterfactualReadErrorV1::Deleted`]; a claim Event that does not decode
 /// is [`CounterfactualReadErrorV1::Corrupt`], and a failed read keeps its
-/// cause.
+/// cause. A missing or damaged record found here is answered by the read of the
+/// resource.
 pub fn locate_claim(
     host: &mut ErasureExecutionHostV1,
     timelines: &CounterfactualTimelinesV1,
@@ -695,8 +856,9 @@ pub fn locate_claim(
 ///
 /// # Errors
 /// Those of [`locate_claim`], [`CounterfactualReadErrorV1::Corrupt`] for any
-/// record that does not read as it was written, and the causes of a failed
-/// read.
+/// record that does not read as it was written,
+/// [`CounterfactualReadErrorV1::Revoked`] when a revoked consent stopped a
+/// member, and the causes of a failed read.
 pub fn read_fork(
     host: &mut ErasureExecutionHostV1,
     timelines: &CounterfactualTimelinesV1,
@@ -751,17 +913,23 @@ pub fn read_ensemble(
 ) -> Result<EnsembleViewV1, CounterfactualReadErrorV1> {
     let read = read_resource(host, timelines, CounterfactualKindV1::Ensemble, query)?;
     let state = ensemble_lifecycle(&read.members);
+    // Every condition has one Fork, so its index is the Fork's ordinal.
     let forks = read
         .members
         .into_iter()
-        .map(|member| EnsembleForkViewV1 {
+        .zip(0..)
+        .map(|(member, condition_index)| EnsembleForkViewV1 {
             condition: member.condition,
+            condition_index,
+            replicate_index: 0,
+            control_check: false,
             member: member.view,
         })
         .collect();
     Ok(EnsembleViewV1 {
         resource: read.resource,
         state,
+        counterfactual_claim: COUNTERFACTUAL_CLAIM,
         forks,
     })
 }

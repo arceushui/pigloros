@@ -1,4 +1,4 @@
-use pos_core::counterfactual_store::test_fixtures::facts;
+use pos_core::counterfactual_store::test_fixtures::{facts, hash};
 use pos_core::{CanonicalBytes, ErasureReferenceV1, EventDraft, Kind};
 use pos_store::StoreConfig;
 
@@ -23,6 +23,11 @@ const ENTITY: u128 = 0x0e;
 const CUT: u64 = 2;
 /// The Tick the committed generation of the shared invalidation reaches.
 const TICK: u64 = 17;
+
+/// The plan the shared invalidation commits.
+fn plan() -> [u8; 32] {
+    *hash(5).as_bytes()
+}
 
 fn entity() -> EntityId {
     EntityId::from_ulid(Ulid::from(ENTITY))
@@ -62,7 +67,7 @@ fn fork_content(replay_claim: RequestedClaimV1) -> ForkContentV1 {
     ForkContentV1 {
         request_digest: must(request.request_digest()),
         request,
-        plan_digest: [0x11; 32],
+        plan_digest: plan(),
         consent_epoch: 42,
         consent_decision_digest: [0x77; 32],
         replay_claim,
@@ -91,8 +96,11 @@ fn ensemble_content(replay_claim: RequestedClaimV1) -> EnsembleContentV1 {
     EnsembleContentV1 {
         request_digest: must(request.request_digest()),
         request,
-        ensemble_plan_digest: [0x12; 32],
-        plan_digests: vec![[0x11; 32], [0x13; 32]],
+        ensemble_plan_digest: ensemble_plan_digest(&[
+            (plan(), ConditionV1::Ordinary),
+            ([0x13; 32], ConditionV1::Adversarial),
+        ]),
+        plan_digests: vec![plan(), [0x13; 32]],
         consent_epoch: 42,
         consent_decision_digest: [0x77; 32],
         replay_claim,
@@ -192,6 +200,7 @@ fn view(label: &str, state: LifecycleV1) -> ForkMemberViewV1 {
         suffix_digest: None,
         recomputed_through_tick: None,
         failure: None,
+        counterfactual_claim: "profile-recomputation",
     }
 }
 
@@ -376,16 +385,16 @@ impl Fixture {
         append(&mut self.sources.host, timeline, event, Some(cause));
     }
 
-    fn marker(&self, code: Option<&str>) -> TerminalMarkerV1 {
+    fn marker(&self, state: MemberStateV1, code: Option<&str>) -> TerminalMarkerV1 {
         TerminalMarkerV1 {
             claim_event_id: self.claim,
-            state: MemberStateV1::Incomplete,
+            state,
             code: code.map(str::to_owned),
         }
     }
 
-    fn mark(&mut self, code: Option<&str>) {
-        let payload = must(self.marker(code).to_payload());
+    fn mark(&mut self, state: MemberStateV1, code: Option<&str>) {
+        let payload = must(self.marker(state, code).to_payload());
         let cause = self.cause();
         self.plant_marker(entity(), payload, cause);
     }
@@ -400,6 +409,8 @@ impl Fixture {
                 binding_epoch: NonZeroU64::MIN,
             },
             replay_claim,
+            tier: "strict",
+            people_after_cut: "absent",
         }
     }
 
@@ -432,13 +443,20 @@ impl Fixture {
         EnsembleViewV1 {
             resource: self.resource(replay_claim),
             state,
+            counterfactual_claim: "profile-recomputation",
             forks: vec![
                 EnsembleForkViewV1 {
                     condition: ConditionV1::Ordinary,
+                    condition_index: 0,
+                    replicate_index: 0,
+                    control_check: false,
                     member: first,
                 },
                 EnsembleForkViewV1 {
                     condition: ConditionV1::Adversarial,
+                    condition_index: 1,
+                    replicate_index: 0,
+                    control_check: false,
                     member: second,
                 },
             ],
@@ -480,7 +498,7 @@ fn assert_fork_stages(config: StoreConfig) {
         plugin_composition_hash: [0x63; 32],
     };
     complete.provenance_digest =
-        Some(record.digest(&complete.correlation_id, &[0x11; 32], fixture.cause()));
+        Some(record.digest(&complete.correlation_id, &plan(), fixture.cause()));
     assert_eq!(fixture.read_fork(), Ok(complete));
 }
 
@@ -568,6 +586,51 @@ fn an_ensemble_whose_forks_all_completed_is_complete() {
 }
 
 #[test]
+fn an_ensemble_with_a_completed_and_a_failed_fork_is_incomplete() {
+    let mut fixture = Fixture::ensemble();
+    let first = fixture.start(0);
+    let result = fixture.complete(0, first);
+    fixture.write(&result);
+    let result = fixture.failed(1, "append-conflict");
+    fixture.write(&result);
+    fixture.mark(MemberStateV1::Incomplete, None);
+    let complete = ForkMemberViewV1 {
+        state: LifecycleV1::Complete,
+        fork_generation: Some(1),
+        suffix_digest: Some([0x5a; 32]),
+        recomputed_through_tick: Some(TICK),
+        ..running("calm", first)
+    };
+    let failed = ForkMemberViewV1 {
+        failure: Some(failure("append-conflict")),
+        ..view("shock", LifecycleV1::Failed)
+    };
+    let expected = fixture.ensemble_view(
+        LifecycleV1::Incomplete,
+        RequestedClaimV1::StructuralOnly,
+        [complete, failed],
+    );
+    assert_eq!(fixture.read_ensemble(), Ok(expected));
+}
+
+#[test]
+fn an_ensemble_with_a_fork_still_to_start_is_forking() {
+    let mut fixture = Fixture::ensemble();
+    let result = fixture.failed(0, "append-conflict");
+    fixture.write(&result);
+    let failed = ForkMemberViewV1 {
+        failure: Some(failure("append-conflict")),
+        ..view("calm", LifecycleV1::Failed)
+    };
+    let expected = fixture.ensemble_view(
+        LifecycleV1::Forking,
+        RequestedClaimV1::StructuralOnly,
+        [failed, view("shock", LifecycleV1::Admitted)],
+    );
+    assert_eq!(fixture.read_ensemble(), Ok(expected));
+}
+
+#[test]
 fn an_ensemble_of_failed_forks_is_failed_with_the_weakest_claim() {
     for codes in [
         ["incompatible-profile", "artifact-missing"],
@@ -620,7 +683,7 @@ fn each_member_result_gives_its_replay_claim() {
         ("incompatible-profile", IncompatibleProfile),
         ("artifact-missing", Missing),
         ("input-deleted", Missing),
-        ("revoked", StructuralOnly),
+        ("consent-invalid", StructuralOnly),
     ];
     for (code, expected) in failed {
         let mut fixture = Fixture::fork();
@@ -630,6 +693,10 @@ fn each_member_result_gives_its_replay_claim() {
             .read_fork()
             .map(|fork| (fork.member.state, fork.resource.replay_claim));
         assert_eq!(read, Ok((LifecycleV1::Failed, expected)));
+    }
+    for code in ["artifact-missing", "input-deleted"] {
+        let requested = IncompatibleProfile;
+        assert_eq!(failed_claim(requested, code), IncompatibleProfile);
     }
     let mut fixture = Fixture::over(StoreConfig::Memory, &fork_of(Redacted));
     let child = fixture.start(0);
@@ -669,7 +736,7 @@ fn each_state_has_its_served_text() {
 #[test]
 fn only_the_requester_reads_its_claim_and_only_as_its_kind() {
     let mut fixture = Fixture::fork();
-    fixture.mark(None);
+    fixture.mark(MemberStateV1::Failed, None);
     let owned = fixture.query();
     let kind = CounterfactualKindV1::Fork;
     assert_eq!(fixture.locate(kind, owned), Ok(fixture.record.clone()));
@@ -798,18 +865,84 @@ fn erased_content_is_deleted() {
 #[test]
 fn a_claim_marked_input_deleted_is_deleted() {
     let mut fixture = Fixture::fork();
-    fixture.mark(Some("input-deleted"));
+    fixture.mark(MemberStateV1::Failed, Some("input-deleted"));
     assert_deleted(&mut fixture);
 }
 
 #[test]
-fn a_marker_without_a_corrupt_or_erased_code_leaves_the_derived_state() {
-    for code in [None, Some("revoked")] {
+fn a_marker_that_agrees_with_the_results_leaves_the_derived_state() {
+    let mut fixture = Fixture::fork();
+    let child = fixture.start(0);
+    let result = fixture.complete(0, child);
+    fixture.write(&result);
+    fixture.mark(MemberStateV1::Complete, None);
+    let read = fixture.read_fork().map(|fork| fork.member.state);
+    assert_eq!(read, Ok(LifecycleV1::Complete));
+
+    for code in ["revoked", "consent-invalid"] {
         let mut fixture = Fixture::fork();
-        fixture.mark(code);
-        let expected = fixture.fork_view(view("first", LifecycleV1::Admitted));
-        assert_eq!(fixture.read_fork(), Ok(expected));
+        let result = fixture.failed(0, "consent-invalid");
+        fixture.write(&result);
+        fixture.mark(MemberStateV1::Failed, Some(code));
+        let read = fixture.read_fork().map(|fork| fork.member.state);
+        assert_eq!(read, Ok(LifecycleV1::Failed), "{code}");
     }
+}
+
+#[test]
+fn a_marker_that_ends_a_member_without_a_result_is_corrupt() {
+    for code in [None, Some("revoked"), Some("consent-invalid")] {
+        let mut fixture = Fixture::fork();
+        fixture.mark(MemberStateV1::Failed, code);
+        assert_corrupt(fixture);
+    }
+}
+
+#[test]
+fn a_marker_that_contradicts_the_results_is_corrupt() {
+    let cases = [
+        (MemberStateV1::Incomplete, None),
+        (MemberStateV1::Failed, Some("quota-exceeded")),
+        (MemberStateV1::Failed, Some("internal-safe-failure")),
+        (MemberStateV1::Incomplete, Some("internal-safe-failure")),
+        (MemberStateV1::Incomplete, Some("input-deleted")),
+    ];
+    for (state, code) in cases {
+        let mut fixture = Fixture::fork();
+        let result = fixture.failed(0, "append-conflict");
+        fixture.write(&result);
+        fixture.mark(state, code);
+        assert_corrupt(fixture);
+    }
+}
+
+#[test]
+fn a_stop_for_a_revoked_consent_is_never_served() {
+    let mut fixture = Fixture::fork();
+    let result = fixture.failed(0, "revoked");
+    fixture.write(&result);
+    assert_eq!(fixture.read_fork(), Err(CounterfactualReadErrorV1::Revoked));
+
+    let mut fixture = Fixture::ensemble();
+    let child = fixture.start(1);
+    let result = fixture.incomplete(1, child, "revoked");
+    fixture.write(&result);
+    assert_eq!(
+        fixture.read_ensemble(),
+        Err(CounterfactualReadErrorV1::Revoked)
+    );
+}
+
+#[test]
+fn a_terminal_event_before_the_claim_is_no_marker() {
+    let mut fixture = Fixture::fork();
+    fixture.mark(MemberStateV1::Failed, None);
+    let events = must(scan_requests(&mut fixture.sources.host)).events;
+    let [claim, marker] = [0, 1].map(|at| must(events.get(at).ok_or("no Event")).clone());
+    let own = fixture.marker(MemberStateV1::Failed, None);
+    assert_eq!(claim_marker(&events, &claim), Ok(Some(own)));
+    let earlier = [marker, claim.clone()];
+    assert_eq!(claim_marker(&earlier, &claim), Ok(None));
 }
 
 #[test]
@@ -819,6 +952,13 @@ fn records_of_another_claim_are_ignored() {
     let elsewhere = EventId::from_ulid(Ulid::from(1_u128));
     fixture.plant_marker(other, vec![0xff], elsewhere);
     fixture.plant_result(other, vec![0xff], Some(elsewhere));
+    let cause = Some(fixture.cause());
+    append(
+        &mut fixture.sources.host,
+        counterfactual_requests_timeline(),
+        (entity(), "other.v1", vec![0xff]),
+        cause,
+    );
     let expected = fixture.fork_view(view("first", LifecycleV1::Admitted));
     assert_eq!(fixture.read_fork(), Ok(expected));
 }
@@ -829,13 +969,18 @@ fn assert_corrupt(mut fixture: Fixture) {
     let query = fixture.query();
     let kind = fixture.record.kind;
     assert_eq!(fixture.locate(kind, query), Ok(fixture.record.clone()));
-    assert_eq!(fixture.read_fork(), Err(CounterfactualReadErrorV1::Corrupt));
+    let corrupt = Some(CounterfactualReadErrorV1::Corrupt);
+    let read = match kind {
+        CounterfactualKindV1::Fork => fixture.read_fork().err(),
+        CounterfactualKindV1::Ensemble => fixture.read_ensemble().err(),
+    };
+    assert_eq!(read, corrupt);
 }
 
 #[test]
 fn a_claim_ended_by_a_corrupt_record_is_corrupt() {
     let mut fixture = Fixture::fork();
-    fixture.mark(Some("internal-safe-failure"));
+    fixture.mark(MemberStateV1::Failed, Some("internal-safe-failure"));
     assert_corrupt(fixture);
 }
 
@@ -849,7 +994,7 @@ fn a_marker_that_is_not_the_claims_own_is_corrupt() {
     let mut fixture = Fixture::fork();
     let named = TerminalMarkerV1 {
         claim_event_id: Ulid::from(1_u128),
-        ..fixture.marker(None)
+        ..fixture.marker(MemberStateV1::Failed, None)
     };
     let cause = fixture.cause();
     fixture.plant_marker(entity(), must(named.to_payload()), cause);
@@ -857,7 +1002,7 @@ fn a_marker_that_is_not_the_claims_own_is_corrupt() {
 
     let mut fixture = Fixture::fork();
     let other = EntityId::from_ulid(Ulid::from(1_u128));
-    let payload = must(fixture.marker(None).to_payload());
+    let payload = must(fixture.marker(MemberStateV1::Failed, None).to_payload());
     let cause = fixture.cause();
     fixture.plant_marker(other, payload, cause);
     assert_corrupt(fixture);
@@ -866,9 +1011,98 @@ fn a_marker_that_is_not_the_claims_own_is_corrupt() {
 #[test]
 fn a_second_marker_is_corrupt() {
     let mut fixture = Fixture::fork();
-    fixture.mark(None);
-    fixture.mark(None);
+    let result = fixture.failed(0, "append-conflict");
+    fixture.write(&result);
+    fixture.mark(MemberStateV1::Failed, None);
+    assert!(fixture.read_fork().is_ok());
+    fixture.mark(MemberStateV1::Failed, None);
     assert_corrupt(fixture);
+}
+
+#[test]
+fn a_recorded_fork_that_does_not_exist_is_corrupt() {
+    let missing = TimelineId::from_ulid(Ulid::from(99_u128));
+    let mut fixture = Fixture::fork();
+    fixture.timelines.insert_member(fixture.claim, 0, missing);
+    assert_corrupt(fixture);
+
+    let mut fixture = Fixture::ensemble();
+    fixture.timelines.insert_member(fixture.claim, 1, missing);
+    assert_corrupt(fixture);
+}
+
+#[test]
+fn a_result_that_names_another_fork_is_corrupt() {
+    let mut fixture = Fixture::fork();
+    fixture.start(0);
+    let other = TimelineId::from_ulid(Ulid::from(99_u128));
+    let result = fixture.complete(0, other);
+    fixture.write(&result);
+    assert_corrupt(fixture);
+
+    let mut fixture = Fixture::fork();
+    let result = fixture.incomplete(0, other, "append-conflict");
+    fixture.write(&result);
+    assert_corrupt(fixture);
+}
+
+#[test]
+fn a_frontier_of_another_plan_is_corrupt() {
+    let changed = StoredContentV1::Fork(ForkContentV1 {
+        plan_digest: [0x11; 32],
+        ..fork_content(RequestedClaimV1::Exact)
+    });
+    let mut fixture = Fixture::over(StoreConfig::Memory, &changed);
+    let child = fixture.start(0);
+    fixture.publish(child);
+    fixture.commit(child);
+    assert_corrupt(fixture);
+}
+
+#[test]
+fn content_that_asks_for_something_else_than_its_claim_is_corrupt() {
+    let edits: [fn(&mut ClaimRecordV1); 4] = [
+        |record| record.preview_id = Ulid::from(7_u128),
+        |record| record.parent_cut.seq = 1,
+        |record| record.horizon_ticks = 11,
+        |record| record.profile_id = "deterministic-other-v1".to_owned(),
+    ];
+    for edit in edits {
+        for content in [
+            fork_of(RequestedClaimV1::Exact),
+            ensemble_of(RequestedClaimV1::Exact),
+        ] {
+            assert_corrupt(Fixture::edited(StoreConfig::Memory, &content, edit));
+        }
+    }
+}
+
+#[test]
+fn a_changed_ensemble_record_is_corrupt() {
+    let damaged = StoredContentV1::Ensemble(EnsembleContentV1 {
+        request_digest: [9; 32],
+        ..ensemble_content(RequestedClaimV1::Exact)
+    });
+    assert_corrupt(Fixture::over(StoreConfig::Memory, &damaged));
+
+    let replanned = StoredContentV1::Ensemble(EnsembleContentV1 {
+        ensemble_plan_digest: [0x12; 32],
+        ..ensemble_content(RequestedClaimV1::Exact)
+    });
+    assert_corrupt(Fixture::over(StoreConfig::Memory, &replanned));
+
+    let mut content = ensemble_content(RequestedClaimV1::Exact);
+    content.request.forks = vec![
+        ensemble_member("calm", ConditionV1::Ordinary),
+        ensemble_member("shock", ConditionV1::Ordinary),
+    ];
+    content.request_digest = must(content.request.request_digest());
+    content.ensemble_plan_digest = ensemble_plan_digest(&[
+        (plan(), ConditionV1::Ordinary),
+        ([0x13; 32], ConditionV1::Ordinary),
+    ]);
+    let unopposed = StoredContentV1::Ensemble(content);
+    assert_corrupt(Fixture::over(StoreConfig::Memory, &unopposed));
 }
 
 #[test]
@@ -897,13 +1131,13 @@ fn a_result_that_cannot_be_the_claims_is_corrupt() {
     assert_corrupt(fixture);
 
     let mut fixture = Fixture::fork();
-    let result = fixture.failed(0, "revoked");
+    let result = fixture.failed(0, "append-conflict");
     fixture.write(&result);
     fixture.write(&result);
     assert_corrupt(fixture);
 
     let mut fixture = Fixture::fork();
-    let beyond = fixture.failed(1, "revoked");
+    let beyond = fixture.failed(1, "append-conflict");
     fixture.write(&beyond);
     assert_corrupt(fixture);
 }
@@ -983,11 +1217,17 @@ fn a_damaged_generation_of_a_running_member_is_corrupt() {
         // The Fork's own state row does not decode.
         "DROP TRIGGER counterfactual_forks_generation_monotonic;
          UPDATE counterfactual_forks SET generation = -1",
-        // No invalidation committed the current generation.
+        // No receipt for the current generation.
         "UPDATE counterfactual_forks SET generation = 2",
         // The committed generation's Tick does not decode.
         "DROP TRIGGER counterfactual_generations_immutable;
          UPDATE counterfactual_generations SET first_tick = -1",
+        // The frontier is gone.
+        "DROP TRIGGER counterfactual_artifacts_retained;
+         DELETE FROM counterfactual_artifacts",
+        // The frontier does not verify.
+        "DROP TRIGGER counterfactual_artifacts_immutable;
+         UPDATE counterfactual_artifacts SET artifact_bytes = x'00'",
     ];
     for sql in statements {
         assert_eq!(
@@ -996,6 +1236,52 @@ fn a_damaged_generation_of_a_running_member_is_corrupt() {
             "{sql}"
         );
     }
+}
+
+#[test]
+fn a_frontier_read_that_may_pass_keeps_its_cause() {
+    let sql = "DROP TRIGGER counterfactual_artifacts_immutable;
+               UPDATE counterfactual_artifacts SET artifact_bytes = 7";
+    let failed = CounterfactualStoreErrorV1::StorageFailure;
+    assert_eq!(
+        read_after(sql),
+        Err(CounterfactualReadErrorV1::Store(failed))
+    );
+}
+
+#[test]
+fn a_damaged_mode_binding_keeps_its_cause() {
+    let unavailable = GatewayModeBindingErrorV1::Unavailable;
+    let cases = [
+        (
+            "DELETE FROM gateway_mode_commit_epochs",
+            CounterfactualReadErrorV1::Corrupt,
+        ),
+        (
+            "UPDATE gateway_mode_commit_epochs SET binding_epoch = 0",
+            CounterfactualReadErrorV1::Binding(unavailable),
+        ),
+        (
+            "UPDATE gateway_mode_binding_history SET kind = 9",
+            CounterfactualReadErrorV1::Corrupt,
+        ),
+    ];
+    for (sql, expected) in cases {
+        assert_eq!(read_after(sql), Err(expected), "{sql}");
+    }
+}
+
+#[test]
+fn only_a_bad_binding_record_is_corrupt() {
+    let unavailable = GatewayModeBindingErrorV1::Unavailable;
+    assert_eq!(
+        binding_error(GatewayModeBindingErrorV1::InvalidRecord),
+        CounterfactualReadErrorV1::Corrupt
+    );
+    assert_eq!(
+        binding_error(unavailable),
+        CounterfactualReadErrorV1::Binding(unavailable)
+    );
 }
 
 #[test]
@@ -1017,22 +1303,6 @@ fn shared_read_failures_keep_their_causes() {
     for (error, expected) in commit {
         assert_eq!(CounterfactualReadErrorV1::from(error), expected);
     }
-}
-
-#[test]
-fn only_a_lasting_store_failure_is_a_corrupt_record() {
-    for lasting in [
-        CounterfactualStoreErrorV1::CorruptState,
-        CounterfactualStoreErrorV1::InvalidArtifactReuse,
-        CounterfactualStoreErrorV1::ForkNotFound,
-    ] {
-        assert_eq!(store_error(lasting), CounterfactualReadErrorV1::Corrupt);
-    }
-    let passing = CounterfactualStoreErrorV1::StorageFailure;
-    assert_eq!(
-        store_error(passing),
-        CounterfactualReadErrorV1::Store(passing)
-    );
 }
 
 #[test]
