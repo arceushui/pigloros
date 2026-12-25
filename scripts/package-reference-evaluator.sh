@@ -43,6 +43,7 @@ trusted_rustup() {
     PATH="${trusted_tool_path}" \
     HOME="${user_home}" \
     RUSTUP_HOME="${RUSTUP_HOME}" \
+    RUSTUP_AUTO_INSTALL=0 \
     "${rustup_path}" "$@"
 }
 

@@ -17,6 +17,9 @@ concurrency:
   group: thread-sanitizer-${{ github.workflow }}
   cancel-in-progress: true
 
+env:
+  RUSTUP_AUTO_INSTALL: "0"
+
 jobs:
   tsan:
     name: ThreadSanitizer
