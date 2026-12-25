@@ -12,6 +12,7 @@ package or directory and one entry per other file.
 
 from __future__ import annotations
 
+import functools
 import pathlib
 import posixpath
 import re
@@ -26,15 +27,20 @@ LANES = ("non-interference", "plugin-conformance")
 ARCHITECTURES = ("x86_64", "aarch64")
 WORKSPACE_DIRS = ("apps/", "contracts/", "crates/", "fixtures/", "plugins/")
 
-PROGRAM = re.compile(r'^ *package = "([^"]+)";\n(?: *bins = \[[^\]]*\];\n)?'
+PROGRAM = re.compile(r'^ *pname = "([^"]+)";\n *package = "([^"]+)";\n(?: *bins = \[([^\]]*)\];\n)?'
                      r"(?: *features = \[([^\]]*)\];\n)?( *\};)?", re.MULTILINE)
 # Anything that would make the guest build something PROGRAM does not describe.
 OTHER_BUILDS = re.compile(r"buildRustPackage|buildPackage|cargoBuild|craneLib")
 FEATURE_SWITCHES = re.compile(r"(?i)no-?default-?features|all-?features")
 CFG = re.compile(r"cfg\((.*)\)\Z")
 
-TEST_ONLY = re.compile(r"#!?\[cfg\((?:test\)|all\(test\b)")
-MODULE = re.compile(r"(?:pub(?:\([^)]*\))? )?mod (\w+);")
+CFG_ATTRIBUTE = re.compile(r"#(!?)\[\s*cfg\s*\(")
+MODULE = re.compile(r"(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;")
+# A module declaration with the attributes before it.
+DECLARATION = re.compile(r"((?:#\[[^\]]*\]\s*)*)(?<![\w])" + MODULE.pattern)
+# An item that a comma does not end.
+ITEM = re.compile(r'(?:pub(?:\([^)]*\))?\s+)?(?:(?:unsafe|async|extern(?:\s+"[^"]*")?)\s+)*'
+                  r"(?:fn|mod|impl|struct|enum|trait|union|type|static|const|use|let|macro_rules!)(?!\w)")
 PATH_ATTRIBUTE = re.compile(r'#\[path = "([^"]+)"\]')
 # Comments and literals are matched so that only code is left for ``code``: every
 # ``include*!`` and every attribute that may name a path.
@@ -45,19 +51,21 @@ STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
 PLAIN = re.compile(r'"([^"\\]*)"')
 CONDITIONAL_PATH = re.compile(r"#!?\[\s*cfg_attr\b[^\]]*\bpath\s*=")
 # A build script stepping upwards one component at a time.
-PARENT_STEP = re.compile(r'\b(?:join|push|new|from)\(\s*r?#*"(?:[^"\n]*/)?\.\."')
+PARENT_STEP = re.compile(r'\b(?:join|push|new|from)\(\s*r?#*"(?:[^"\n]*/)?\.\."'
+                         r"|\.\s*(?:parent|pop)\s*\(|\bancestors\s*\(")
 PARENT_LITERAL = re.compile(r'"((?:[^"\\\n]*/)?\.\./[^"\\\n]*)"')
 
 
-def programs(guest: str) -> list[tuple[str, list[str]]]:
-    """Return the package and features of every Rust program the guest builds."""
+def programs(guest: str) -> list[tuple[str, list[str], list[str]]]:
+    """Return the package, features and binaries of every Rust program the guest builds."""
     code = re.sub(r"(?m)^\s*#.*$", "", guest)
     found = PROGRAM.findall(code)
     if not found or len(found) != len(re.findall(r"\bpackage = ", code)):
         raise AssertionError("a guest program is not in the understood shape")
-    if OTHER_BUILDS.search(code) or any(not end for _, _, end in found):
+    if OTHER_BUILDS.search(code) or any(not program[-1] for program in found):
         raise AssertionError("the guest builds Rust in a way this test does not understand")
-    return [(package, re.findall(r'"([^"]+)"', features)) for package, features, _ in found]
+    return [(package, re.findall(r'"([^"]+)"', features), re.findall(r'"([^"]+)"', bins) or [name])
+            for name, package, bins, features, _ in found]
 
 
 def split_arguments(text: str) -> list[str]:
@@ -70,13 +78,8 @@ def split_arguments(text: str) -> list[str]:
     return [argument.strip() for argument in [*arguments, text[start:]] if argument.strip()]
 
 
-def holds(predicate: str, architecture: str) -> bool:
-    """Whether a target predicate holds for a Linux guest of ``architecture``."""
-    call = re.fullmatch(r"(all|any|not)\((.*)\)", predicate.strip(), re.DOTALL)
-    if call:
-        values = [holds(argument, architecture) for argument in split_arguments(call.group(2))]
-        return {"all": all(values), "any": any(values), "not": not all(values)}[call.group(1)]
-    known = {
+def target_predicates(architecture: str) -> dict[str, bool]:
+    return {
         "unix": True,
         "windows": False,
         'target_os = "linux"': True,
@@ -86,9 +89,86 @@ def holds(predicate: str, architecture: str) -> bool:
         'target_arch = "x86_64"': architecture == "x86_64",
         'target_arch = "aarch64"': architecture == "aarch64",
     }
-    if predicate.strip() not in known:
+
+
+def evaluate(predicate: str, architecture: str, features: frozenset[str]) -> bool | None:
+    """Evaluate a ``cfg`` predicate for a guest build; ``None`` when undecided."""
+    predicate = predicate.strip().removesuffix(",").strip()
+    call = re.fullmatch(r"(all|any|not)\s*\((.*)\)", predicate, re.DOTALL)
+    if call:
+        values = [evaluate(argument, architecture, features)
+                  for argument in split_arguments(call.group(2))]
+        if call.group(1) == "not":
+            return None if values[0] is None else not values[0]
+        decisive = call.group(1) == "any"
+        if decisive in values:
+            return decisive
+        return None if None in values else not decisive
+    if predicate == "test":
+        return False
+    feature = re.fullmatch(r'feature\s*=\s*"([^"]+)"', predicate)
+    if feature:
+        return feature.group(1) in features
+    return target_predicates(architecture).get(predicate)
+
+
+def holds(predicate: str, architecture: str) -> bool:
+    """Whether a manifest's target predicate holds for a guest of ``architecture``."""
+    value = evaluate(predicate, architecture, frozenset())
+    if value is None:
         raise AssertionError(f"unknown target predicate: {predicate}")
-    return known[predicate.strip()]
+    return value
+
+
+def mask_comments(text: str) -> str:
+    """Blank comments only."""
+    return CODE.sub(lambda found: " " if found.group().startswith(("//", "/*")) else found.group(), text)
+
+
+@functools.lru_cache(maxsize=None)
+def mask(text: str) -> str:
+    """Blank comments and literals, keeping every other character in place."""
+    def blank(found: re.Match[str]) -> str:
+        if found.group("code") is not None:
+            return found.group()
+        kept = re.sub(r"[^\n]", " ", found.group())
+        return f'"{kept[1:-1]}"' if found.group().startswith('"') else kept
+
+    return CODE.sub(blank, text)
+
+
+def closing(masked: str, opening: int) -> int:
+    """Return the position after the bracket that closes the one at ``opening``."""
+    depth = 0
+    for index in range(opening, len(masked)):
+        depth += (masked[index] in "([{") - (masked[index] in ")]}")
+        if not depth:
+            return index + 1
+    return len(masked)
+
+
+def item_end(masked: str, start: int) -> int:
+    """Return where the item, field, arm or statement at ``start`` ends.
+
+    Stopping early only keeps more code, which can only add reads.
+    """
+    stops = ";" if ITEM.match(masked, start) else ";,"
+    index = start
+    while index < len(masked):
+        character = masked[index]
+        if character == "{":
+            end = closing(masked, index)
+            following = re.compile(r"\s*[;,]").match(masked, end)
+            return following.end() if following else end
+        if character in "([":
+            index = closing(masked, index)
+            continue
+        if character in stops:
+            return index + 1
+        if character in ")]}":
+            return index
+        index += 1
+    return index
 
 
 def argument(text: str, start: int) -> str:
@@ -106,6 +186,7 @@ def argument(text: str, start: int) -> str:
     return text[start:index].strip().removesuffix(",").strip()
 
 
+@functools.lru_cache(maxsize=None)
 def included(text: str, name: str, package: str) -> list[tuple[str, bool]]:
     """Return each compile-time read as ``(workspace path, compiled as Rust)``."""
     here = posixpath.dirname(name)
@@ -191,8 +272,8 @@ class Workspace:
                     features.append("default")
                 yield key, target, spec.get("optional", False), features
 
-    def linked(self, package: str, features: list[str], architecture: str) -> set[str]:
-        """Return the members that ``cargo build --package`` compiles."""
+    def builds(self, package: str, features: list[str], architecture: str):
+        """Return each member ``cargo build --package`` compiles with its ``cfg`` features."""
         # A node is a member built for the target or for the build host.
         enabled: dict[tuple[str, bool], set[str]] = {}
         pending = [((self.paths[package], False), {"default", *features})]
@@ -202,10 +283,14 @@ class Workspace:
                 continue
             enabled.setdefault(node, set()).update(added)
             pending.extend(self.expand(node, enabled[node], architecture))
-        return {path for path, _ in enabled}
+        return [(path, self.expand_features((path, host), found)) for (path, host), found in
+                enabled.items()]
 
-    def expand(self, node: tuple[str, bool], features: set[str], architecture: str):
-        path, host = node
+    def linked(self, package: str, features: list[str], architecture: str) -> set[str]:
+        return {path for path, _ in self.builds(package, features, architecture)}
+
+    def resolve(self, path: str, features: set[str]):
+        """Return the feature values, activated dependencies and forwarded features."""
         table = self.manifests[path].get("features", {})
         activated: set[str] = set()
         forwarded: list[tuple[str, str, bool]] = []
@@ -225,6 +310,15 @@ class Workspace:
             else:
                 activated.add(value)
         activated.update(key for key, _, weak in forwarded if not weak)
+        return seen, activated, forwarded
+
+    def expand_features(self, node: tuple[str, bool], features: set[str]) -> frozenset[str]:
+        seen, activated, _ = self.resolve(node[0], features)
+        return frozenset(value for value in seen | activated if ":" not in value and "/" not in value)
+
+    def expand(self, node: tuple[str, bool], features: set[str], architecture: str):
+        path, host = node
+        _, activated, forwarded = self.resolve(path, features)
         for name, build in (("dependencies", host), ("build-dependencies", True)):
             for key, target, optional, wanted in self.dependencies(path, name, architecture):
                 if optional and key not in activated:
@@ -233,49 +327,55 @@ class Workspace:
                 yield (target, build), {*wanted, *extra}
 
 
-def production_lines(text: str) -> tuple[str, list[tuple[str, str | None]]]:
-    """Drop ``#[cfg(test)]`` items; also return the modules they declared.
-
-    This relies on rustfmt: a block closes with a brace at the item's own
-    indentation, and any other item ends there or left of it.
-    """
-    kept: list[str] = []
+@functools.lru_cache(maxsize=None)
+def production(text: str, architecture: str, features: frozenset[str]):
+    """Drop what the build's ``cfg`` removes; also return the modules dropped."""
+    masked = mask(text)
+    removed: list[tuple[int, int]] = []
     dropped: list[tuple[str, str | None]] = []
-    lines = iter(text.splitlines())
-    for line in lines:
-        if not TEST_ONLY.match(line.strip()):
-            kept.append(line)
+    for found in CFG_ATTRIBUTE.finditer(masked):
+        start = found.start()
+        if any(low <= start < high for low, high in removed):
             continue
-        if line.strip().startswith("#!"):
-            return "", dropped
-        indent = len(line) - len(line.lstrip())
+        opening = found.end() - 1
+        predicate = text[opening + 1:closing(masked, opening) - 1]
+        if evaluate(predicate, architecture, features) is not False:
+            continue
+        index = closing(masked, masked.index("[", start))
+        if found.group(1):
+            # An inner attribute removes the file only when it heads the file.
+            if not re.sub(r"#!\[[^\]]*\]", "", masked[:start]).strip():
+                return "", dropped
+            continue
         explicit = None
-        item = next(lines, "")
-        while item.strip().startswith(("#", "//")) or not item.strip():
-            attribute = PATH_ATTRIBUTE.match(item.strip())
+        while True:
+            index = re.compile(r"\s*").match(masked, index).end()
+            if not masked.startswith("#[", index):
+                break
+            attribute = PATH_ATTRIBUTE.match(text, index)
             explicit = attribute.group(1) if attribute else explicit
-            item = next(lines, "")
-        module = MODULE.match(item.strip())
+            index = closing(masked, index + 1)
+        module = MODULE.match(masked, index)
         if module:
             dropped.append((module.group(1), explicit))
-        closing = (" " * indent + "}", " " * indent + "};")
-        end, block = item.rstrip(), False
-        while True:
-            outer = len(end) - len(end.lstrip()) <= indent
-            block = block or (outer and end.endswith("{"))
-            if end in closing if block else outer and end.endswith((";", "}", ",")):
-                break
-            following = next(lines, None)
-            if following is None:
-                break
-            end = following.rstrip()
-    return "\n".join(kept), dropped
+        removed.append((start, item_end(masked, index)))
+    for low, high in reversed(removed):
+        text = text[:low] + re.sub(r"[^\n]", " ", text[low:high]) + text[high:]
+    return text, dropped
 
 
-def build_sources(root: pathlib.Path, package: str) -> dict[str, str]:
-    """Return the production text of every Rust file of a package's build."""
+@functools.lru_cache(maxsize=None)
+def declarations(text: str) -> list[str]:
+    """Return the modules declared without a ``path`` attribute."""
+    return [name for attributes, name in DECLARATION.findall(mask(text)) if "path" not in attributes]
+
+
+def build_sources(root: pathlib.Path, package: str, architecture: str,
+                  features: frozenset[str]) -> dict[str, str]:
+    """Return the compiled text of the Rust files of a package's build."""
     texts: dict[str, str] = {}
-    excluded: list[str] = []
+    excluded: set[str] = set()
+    declared: set[str] = set()
     manifest = workspace.load_toml(root / package / "Cargo.toml")
     build = manifest.get("package", {}).get("build", "build.rs")
     if isinstance(build, str) and posixpath.normpath(build) != "build.rs":
@@ -297,55 +397,87 @@ def build_sources(root: pathlib.Path, package: str) -> dict[str, str]:
         if not source.is_file():
             continue
         name = source.relative_to(root).as_posix()
-        texts[name], dropped = production_lines(source.read_text(encoding="utf-8"))
+        texts[name], dropped = production(source.read_text(encoding="utf-8"), architecture, features)
         directory, stem = posixpath.split(name.removesuffix(".rs"))
         if stem not in ("lib", "main", "mod"):
             directory = f"{directory}/{stem}"
         for module, explicit in dropped:
             if explicit:
-                excluded.append(posixpath.normpath(f"{posixpath.dirname(name)}/{explicit}"))
+                excluded.add(posixpath.normpath(f"{posixpath.dirname(name)}/{explicit}"))
             else:
-                excluded += [f"{directory}/{module}.rs", f"{directory}/{module}"]
+                excluded |= {f"{directory}/{module}.rs", f"{directory}/{module}"}
+        for module in declarations(texts[name]):
+            declared |= {f"{directory}/{module}.rs", f"{directory}/{module}"}
     return {
         name: text for name, text in texts.items()
-        if not any(workspace.is_within(name, path) for path in excluded)
+        if not any(workspace.is_within(name, path) for path in excluded - declared)
     }
 
 
-def outside_reads(root: pathlib.Path, package: str) -> set[str]:
+def module_file(root: pathlib.Path, directory: str, module: str, name: str) -> str:
+    for candidate in (f"{directory}/{module}.rs", f"{directory}/{module}/mod.rs"):
+        if (root / candidate).is_file():
+            return candidate
+    raise AssertionError(f"{name}: the file of module {module} is not found")
+
+
+def outside_reads(root: pathlib.Path, package: str, architecture: str,
+                  features: frozenset[str]) -> set[str]:
     """Return what a package's build reads outside its own directory."""
     found: set[str] = set()
-    pending = list(build_sources(root, package).items())
-    scanned = {name for name, _ in pending}
+    # A module directory is given only for a file reached by ``include!`` or a
+    # path: the files under src/ are all scanned already.
+    pending: list[tuple[str, str, str | None]] = [
+        (name, text, None)
+        for name, text in build_sources(root, package, architecture, features).items()
+    ]
+    scanned = {name for name, _, _ in pending}
+
+    def follow(target: str, directory: str) -> None:
+        if target not in scanned:
+            scanned.add(target)
+            source = (root / target).read_text(encoding="utf-8")
+            pending.append((target, production(source, architecture, features)[0], directory))
+
     while pending:
-        name, text = pending.pop()
-        reads = included(text, name, package)
+        name, text, directory = pending.pop()
+        reads = list(included(text, name, package))
         if name == f"{package}/build.rs":
-            if PARENT_STEP.search(text):
-                raise AssertionError(f"{name}: a path built from '..' steps is not understood")
+            if PARENT_STEP.search(mask_comments(text)):
+                raise AssertionError(f"{name}: a path stepping upwards is not understood")
             reads += [(posixpath.normpath(f"{package}/{literal}"), False)
                       for literal in PARENT_LITERAL.findall(text)]
         for target, compiled in reads:
-            if workspace.is_within(target, package):
-                continue
-            if target.startswith("../") or not (root / target).exists():
+            inside = workspace.is_within(target, package)
+            if target.startswith("../") or not (inside or (root / target).exists()):
                 raise AssertionError(f"{name} reads {target}, which is not in the repository")
-            found.add(target)
-            if compiled and target.endswith(".rs") and target not in scanned:
-                scanned.add(target)
-                source = (root / target).read_text(encoding="utf-8")
-                pending.append((target, production_lines(source)[0]))
+            if not inside:
+                found.add(target)
+            if compiled and (root / target).is_file():
+                follow(target, posixpath.dirname(target))
+        if directory is not None:
+            for module in declarations(text):
+                child = module_file(root, directory, module, name)
+                if not workspace.is_within(child, package):
+                    found.add(child)
+                follow(child, f"{directory}/{module}")
     return found
 
 
 def guest_inputs(root: pathlib.Path, guest: str) -> set[str]:
     """Return the trigger patterns a lane needs for the workspace inputs of ``guest``."""
     members = Workspace(root)
-    packages: set[str] = set()
-    for package, features in programs((root / guest).read_text(encoding="utf-8")):
+    built: set[tuple[str, str, frozenset[str]]] = set()
+    for package, features, binaries in programs((root / guest).read_text(encoding="utf-8")):
+        for program in members.manifests[members.paths[package]].get("bin", []):
+            top = posixpath.normpath(program.get("path", "src")).split("/")[0]
+            if program.get("name") in binaries and top in workspace.TEST_ONLY_DIRECTORIES:
+                raise AssertionError(f"{package}: a guest program under {top}/ is not scanned")
         for architecture in ARCHITECTURES:
-            packages |= members.linked(package, features, architecture)
-    reads = set().union(*(outside_reads(root, package) for package in packages))
+            built |= {(path, architecture, enabled)
+                      for path, enabled in members.builds(package, features, architecture)}
+    packages = {path for path, _, _ in built}
+    reads = set().union(*(outside_reads(root, *build) for build in built))
     directories = packages | {path for path in reads if (root / path).is_dir()}
     files = {
         path for path in reads - directories
@@ -527,12 +659,76 @@ mod inline {
         self.assertEqual(self.check(), (set(), set()))
 
     def test_a_build_script_stepping_upwards_is_refused(self) -> None:
-        for step in ('.join("..").join("x")', '.join(r"..")', '.join("a/..")', '.push("..")'):
+        for step in ('.join("..").join("x")', '.join(r"..")', '.join("a/..")', '.push("..")',
+                     ".parent()", ".ancestors().nth(2)", ".pop()"):
             with self.subTest(step=step):
                 self.write("apps/app/build.rs", f"let path = manifest{step};\n")
-                self.assert_refused("steps")
+                self.assert_refused("stepping upwards")
         self.write("apps/app/build.rs", 'let parent = name != "..";\n')
         self.assertEqual(self.check(), (set(), set()))
+
+    def test_compiled_files_outside_src_are_followed(self) -> None:
+        self.write("data/a.txt", "")
+        self.write("apps/app/src/lib.rs",
+                   'include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/mod.rs"));\n')
+        self.write("apps/app/tests/support/mod.rs",
+                   "pub mod one;\nmod two;\n#[cfg(test)]\nmod absent;\n")
+        self.write("apps/app/tests/support/one.rs", "mod deeper;\n")
+        self.write("apps/app/tests/support/one/deeper.rs", "")
+        self.write("apps/app/tests/support/two/mod.rs", "")
+        self.assertEqual(self.check(), (set(), set()))
+        for name in ("mod.rs", "one.rs", "one/deeper.rs", "two/mod.rs"):
+            path = self.root / "apps/app/tests/support" / name
+            original = path.read_text(encoding="utf-8")
+            up = "../" * len(path.relative_to(self.root).parts[:-1])
+            path.write_text(f'{original}include_str!("{up}data/a.txt");\n', encoding="utf-8")
+            with self.subTest(name=name):
+                self.assertEqual(self.check(), ({"data/a.txt"}, set()))
+            path.write_text(original, encoding="utf-8")
+        self.write("apps/app/tests/support/one.rs", "mod gone;\n")
+        self.assert_refused("module gone is not found")
+
+    def test_features_decide_what_is_compiled(self) -> None:
+        self.write("data/a.txt", "")
+        self.write("apps/app/src/lib.rs", '#[cfg(feature = "extra")]\n#[path = "../tests/w.rs"]\n'
+                   "mod w;\n")
+        self.write("apps/app/tests/w.rs", '#![cfg(any(test, feature = "extra"))]\n'
+                   'include_str!("../../../data/a.txt");\n')
+        self.assertEqual(self.check(), (set(), set()))
+        self.write("deploy/guest.nix", GUEST % '        features = [ "extra" ];\n')
+        self.lane += ["crates/loud/**", "crates/optional/**"]
+        self.assertEqual(self.check(), ({"data/a.txt"}, set()))
+
+    def test_a_removed_block_ends_at_its_own_brace(self) -> None:
+        for name in ("contracts/a.txt", "contracts/b.txt"):
+            self.write(name, "")
+        self.write("apps/app/src/lib.rs", """\
+#[cfg(test)]
+mod tests {
+    const JSON: &str = r#"
+}
+"#;
+    const C: &str = include_str!("../../../contracts/b.txt");
+}
+const A: &str = include_str!("../../../contracts/a.txt");
+struct S {
+    #[cfg(test)]
+    field: u8}
+const B: &str = include_str!("../../../contracts/b.txt");
+""")
+        self.lane += ["contracts/a.txt", "contracts/b.txt"]
+        self.assertEqual(self.check(), (set(), set()))
+        self.write("apps/app/src/lib.rs", 'mod tests {\n    #![cfg(test)]\n}\n'
+                   'const A: &str = include_str!("../../../contracts/a.txt");\n')
+        self.lane.remove("contracts/b.txt")
+        self.assertEqual(self.check(), (set(), set()))
+
+    def test_a_guest_program_under_a_test_directory_is_refused(self) -> None:
+        for directory in ("tests", "benches", "examples"):
+            self.write("apps/app/Cargo.toml", '[package]\nname = "app"\n[[bin]]\n'
+                       f'name = "subject"\npath = "{directory}/subject.rs"\n')
+            with self.subTest(directory=directory):
+                self.assert_refused("is not scanned")
 
     def test_an_unreadable_guest_or_target_is_refused(self) -> None:
         for guest in ("", 'package = "app";\n', GUEST % "        buildNoDefaultFeatures = true;\n",
