@@ -42,9 +42,10 @@ use super::{
     CommunityOutputUsageV1, CommunityPassKeyV1, CommunityPreparedInvocationInputV1,
     CommunitySharedCountsV1, CommunityStateProducerV1, CommunityStateRevisionInputV1,
     CommunityStateRevisionV1, CommunityTypedInputRefV1, CommunityTypedInputRefsV1, MeteringV1,
-    Result, COMMUNITY_CUMULATIVE_RECORD_LIMITS_V1, COMMUNITY_MAXIMUM_STORE_KEYS_V1,
-    COMMUNITY_SHARED_RECORD_LIMITS_V1, MAX_COMMUNITY_DIRECT_INPUTS_V1,
-    MAX_COMMUNITY_EXPANDED_INPUTS_V1, MAX_COMMUNITY_OBJECT_BINDINGS_V1, WIDEST_HORIZON_MICROS,
+    Result, COMMUNITY_CUMULATIVE_RECORD_LIMITS_V1, COMMUNITY_MAXIMUM_ROSTER_V1,
+    COMMUNITY_MAXIMUM_STORE_KEYS_V1, COMMUNITY_SHARED_RECORD_LIMITS_V1,
+    MAX_COMMUNITY_DIRECT_INPUTS_V1, MAX_COMMUNITY_EXPANDED_INPUTS_V1,
+    MAX_COMMUNITY_OBJECT_BINDINGS_V1, WIDEST_HORIZON_MICROS,
 };
 use crate::{ErasureArtifactClassV1, Hash, TimelineId};
 
@@ -309,6 +310,11 @@ pub struct CommunityPassDemandV1 {
 /// `ExecutionState` `H_g` cohort, the CED1/CEB1 `H_r` cohort and the
 /// Measurement cohort, counted apart before Reserve.
 const PASS_STATE_KEYS: u64 = 5;
+
+// The input keys of trapped members need no count of their own: a failure
+// Abort creates none of the `H_g`, `H_r` and Measurement keys counted above,
+// and those three cover one key for each roster member.
+const _: () = assert!(COMMUNITY_MAXIMUM_ROSTER_V1 <= 3);
 
 /// The store keys of a pass's trace cohorts.
 ///

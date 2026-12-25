@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Boot the hosted Plugin conformance NixOS guest under QEMU TCG on a
+# Boot the hosted Plugin conformance NixOS guest under QEMU on a
 # GitHub-hosted runner of the guest's own architecture.
 #
 #   build ARCH OUT   realise the pinned guest and record its store identities
-#   boot ARCH OUT    boot it once under QEMU TCG in an empty network namespace
+#   boot ARCH OUT    boot it once in an empty network namespace, under the
+#                    accelerator that qemu_accelerator.py selects
 #   seal OUT         hash every evidence file into OUT/SHA256SUMS
 #
 # scripts/check_plugin_conformance_qemu.py judges the result between boot and
@@ -21,10 +22,13 @@ provenance_files=(
   scripts/test_build_plugin_ddi.py
   scripts/qemu-plugin-conformance.sh
   scripts/qemu_qmp_query_kvm.py
+  scripts/qemu_accelerator.py
+  scripts/test_qemu_accelerator.py
   scripts/install-pinned-nix.sh
   scripts/qemu-kernel-cache.sh
   deploy/nixos/flake.nix
   deploy/nixos/flake.lock
+  deploy/nixos/qemu-accelerator.nix
   deploy/nixos/modules/mountfsd-activation.nix
   deploy/nixos/rust-programs.nix
   deploy/nixos/plugin-conformance/guest.nix
@@ -86,8 +90,12 @@ record_provenance() {
   {
     printf 'git-head\t%s\n' "$(git -C "${root}" rev-parse HEAD)"
     printf 'github-sha\t%s\n' "${GITHUB_SHA:?}"
-    printf 'pr-head-sha\t%s\n' "${EVIDENCE_PR_HEAD_SHA:?}"
-    git -C "${root}" cat-file commit HEAD | awk '/^$/ { body = 1 } !body && $1 == "parent" { print "merge-parent\t" $2 }'
+    if [[ ${EVIDENCE_EVENT:?} == pull_request ]]; then
+      printf 'pr-head-sha\t%s\n' "${EVIDENCE_PR_HEAD_SHA:?}"
+    fi
+    if [[ ${EVIDENCE_EVENT} == pull_request ]]; then
+      git -C "${root}" cat-file commit HEAD | awk '/^$/ { body = 1 } !body && $1 == "parent" { print "merge-parent\t" $2 }'
+    fi
     for file in "${provenance_files[@]}"; do
       printf 'file\t%s\t%s\n' "${file}" "$(sha256sum <"${root}/${file}" | cut -d' ' -f1)"
     done
@@ -128,6 +136,7 @@ record_qemu() { # PID OUT
   sudo cat "/proc/$1/cmdline" >"$2/host/qemu-argv" || failed=1
   sudo readlink "/proc/$1/exe" >"$2/host/qemu-exe" || failed=1
   sudo cat "/proc/$1/net/dev" >"$2/host/qemu-net-dev" || failed=1
+  sudo grep '^Groups:' "/proc/$1/status" >"$2/host/qemu-groups" || failed=1
   return "${failed}"
 }
 
@@ -211,8 +220,24 @@ boot() {
     fi
   } >"${out}/host/runner"
 
-  sudo unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups -- \
+  local accelerator group groups=(--clear-groups)
+  python3 -I "${root}/scripts/qemu_accelerator.py" "${architecture}" "${EVIDENCE_EVENT:?}" \
+    "$(id -u)" "$(id -g)" >"${out}/host/qemu-accelerator.json"
+  cat "${out}/host/qemu-accelerator.json"
+  accelerator="$(jq --exit-status --raw-output .accelerator "${out}/host/qemu-accelerator.json")"
+  group="$(jq --raw-output '.group // empty' "${out}/host/qemu-accelerator.json")"
+  [[ -z ${group} ]] || groups=(--groups="${group}")
+  if [[ -n ${GITHUB_OUTPUT-} ]]; then
+    printf 'accelerator=%s\n' "${accelerator}" >>"${GITHUB_OUTPUT}"
+  fi
+  if [[ -n ${GITHUB_STEP_SUMMARY-} ]]; then
+    printf 'Plugin conformance guest accelerator: `%s` (`%s`)\n' "${accelerator}" \
+      "$(jq --raw-output .reason "${out}/host/qemu-accelerator.json")" >>"${GITHUB_STEP_SUMMARY}"
+  fi
+
+  sudo unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" "${groups[@]}" -- \
     env -i PATH="${PATH}" HOME="${HOME}" TMPDIR="${_boot_work}" USE_TMPDIR=1 \
+    PIGLOR_QEMU_ACCEL="${accelerator}" \
     timeout --kill-after=60 2700 \
     bash -c 'printf "%s\n" "$$" >"$1" && exec "$2"' launcher "${_boot_work}/qemu.pid" "${runner}" \
     </dev/null >"${out}/host/serial-console.log" 2>&1 &

@@ -524,6 +524,11 @@ fn a_signed_record_that_breaks_a_rule_is_refused() -> TestResult {
         (10, text("2027-04-15")),
         (2, text("Store")),
         (2, text("-store")),
+        (2, text("a-p-b")),
+        (2, text("a-b-c")),
+        (2, text("a/b")),
+        (2, text("a..b")),
+        (2, text("a.lock")),
         (10, text(ISSUED)),
         (10, text("2027-01-15T07:59:59Z")),
         (10, text("2027-04-15T08:00:01Z")),
@@ -746,8 +751,8 @@ fn the_issue_instant_is_the_trusted_second_in_utc() -> TestResult {
     let mut trust = Trust {
         chain: Vec::new(),
         snapshot: snapshot.to_canonical_cbor()?,
-        nodes: Vec::new(),
         bound: Vec::new(),
+        nodes: Vec::new(),
     };
     trust.push(|policy| policy.offline_valid_through = until_2200.to_owned())?;
     for (second, issued, until) in [
