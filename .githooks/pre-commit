@@ -45,6 +45,9 @@ if [ -n "$changed_cargo_manifests" ]; then
         (cd "$staged_tree/$directory" && cargo update --workspace)
         if ! cmp -s <(git show ":$lockfile") "$staged_tree/$lockfile"; then
             echo "pre-commit: $lockfile is stale for the staged manifests; Cargo would change it. Update and stage it before committing" >&2
+            # diff exits 1 on a difference, which must not end the hook here.
+            diff -u --label "staged $lockfile" --label "expected $lockfile" \
+                <(git show ":$lockfile") "$staged_tree/$lockfile" >&2 || true
             exit 1
         fi
     }

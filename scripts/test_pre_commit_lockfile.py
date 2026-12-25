@@ -5,6 +5,9 @@ Each case builds a temporary git repository with a workspace, a fuzz workspace
 and a vendored directory source, so no network is used. ``cargo fmt``,
 ``cargo clippy`` and ``trunk`` are stubbed: only the lockfile check is under
 test.
+
+This test starts a real Cargo, so it runs in hosted CI only. Do not run it
+where local Cargo is not allowed.
 """
 
 from __future__ import annotations
@@ -42,6 +45,8 @@ class LockfileCheck(unittest.TestCase):
         base = Path(temporary.name)
         self.repo = base / "repo"
         stubs = base / "bin"
+        self.scratch = base / "tmp"
+        self.scratch.mkdir()
         real_cargo = shutil.which("cargo")
         self.assertIsNotNone(real_cargo, "this test needs cargo")
         self.write(
@@ -60,6 +65,7 @@ class LockfileCheck(unittest.TestCase):
         }
         self.environment["PATH"] = f"{stubs}{os.pathsep}{os.environ['PATH']}"
         self.environment["CARGO_NET_OFFLINE"] = "true"
+        self.environment["TMPDIR"] = str(self.scratch)
         self.environment["GIT_CONFIG_GLOBAL"] = os.devnull
         self.environment["GIT_CONFIG_NOSYSTEM"] = "1"
 
@@ -151,13 +157,28 @@ class LockfileCheck(unittest.TestCase):
         path.write_text(text.replace(old, new, 1))
 
     def hook(self) -> subprocess.CompletedProcess[str]:
+        """Stage every change, then run the hook."""
         self.git("add", "--all")
-        return self.run_in_repo("bash", str(HOOK))
+        return self.hook_on_index()
 
-    def assert_rejected(self, message: str) -> None:
-        result = self.hook()
+    def hook_on_index(self) -> subprocess.CompletedProcess[str]:
+        result = self.run_in_repo("bash", str(HOOK))
+        left = list(self.scratch.iterdir())
+        self.assertEqual(left, [], "the hook left its temporary directory")
+        return result
+
+    def assert_rejected(
+        self, message: str, result: subprocess.CompletedProcess[str] | None = None
+    ) -> str:
+        result = result or self.hook()
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn(message, result.stderr)
+        return result.stderr
+
+    def assert_refused_before_resolving(self, message: str) -> None:
+        result = self.hook()
+        self.assert_rejected(message, result)
+        self.assertNotIn("verify staged", result.stdout)
 
     def test_correct_locks_pass_when_a_newer_release_exists(self) -> None:
         self.release("dep", "1.0.1")
@@ -170,7 +191,10 @@ class LockfileCheck(unittest.TestCase):
 
     def test_workspace_missing_entry_fails(self) -> None:
         self.edit("app/Cargo.toml", 'dep = "1"\n', 'dep = "1"\nmore = "1"\n')
-        self.assert_rejected(STALE_WORKSPACE)
+        output = self.assert_rejected(STALE_WORKSPACE)
+        self.assertIn("--- staged Cargo.lock", output)
+        self.assertIn("+++ expected Cargo.lock", output)
+        self.assertIn('+name = "more"', output)
 
     def test_workspace_leftover_registry_entry_fails(self) -> None:
         self.edit("app/Cargo.toml", 'extra = "1"\n', "")
@@ -187,7 +211,9 @@ class LockfileCheck(unittest.TestCase):
 
     def test_fuzz_missing_entry_fails(self) -> None:
         self.edit("fuzz/Cargo.toml", 'dep = "1"\n', 'dep = "1"\nmore = "1"\n')
-        self.assert_rejected(STALE_FUZZ)
+        output = self.assert_rejected(STALE_FUZZ)
+        self.assertIn("+++ expected fuzz/Cargo.lock", output)
+        self.assertIn('+name = "more"', output)
 
     def test_fuzz_leftover_registry_entry_fails(self) -> None:
         # `app` still needs `extra`, so drop both uses and keep the root lock right.
@@ -211,6 +237,51 @@ class LockfileCheck(unittest.TestCase):
         self.edit("app/Cargo.toml", 'dep = "1"\n', 'dep = "1"\nmore = "1"\n')
         self.cargo("update", "--workspace")
         self.assert_rejected(STALE_FUZZ)
+
+    def test_unresolvable_requirement_fails(self) -> None:
+        self.edit("app/Cargo.toml", 'dep = "1"', 'dep = "2"')
+        result = self.hook()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("failed to select a version", result.stderr)
+
+    def test_stale_index_fails_when_the_working_tree_is_correct(self) -> None:
+        original = (self.repo / "app/Cargo.toml").read_text()
+        self.edit("app/Cargo.toml", 'dep = "1"\n', 'dep = "1"\nmore = "1"\n')
+        self.git("add", "--all")
+        self.write_repo("app/Cargo.toml", original)
+        self.assert_rejected(STALE_WORKSPACE, self.hook_on_index())
+
+    def test_correct_index_passes_when_the_working_tree_is_stale(self) -> None:
+        self.edit("app/Cargo.toml", "[package]", "# changed\n[package]")
+        self.git("add", "--all")
+        self.edit("app/Cargo.toml", 'dep = "1"\n', 'dep = "1"\nmore = "1"\n')
+        result = self.hook_on_index()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("verify staged Cargo.lock ", result.stdout)
+
+    def test_deleted_fuzz_manifest_with_a_kept_lock_fails(self) -> None:
+        (self.repo / "fuzz/Cargo.toml").unlink()
+        self.assert_refused_before_resolving(
+            "deleting fuzz/Cargo.toml requires deleting fuzz/Cargo.lock"
+        )
+
+    def test_deleted_workspace_manifest_fails(self) -> None:
+        (self.repo / "Cargo.toml").unlink()
+        self.assert_refused_before_resolving(
+            "deleting the workspace Cargo.toml is not supported"
+        )
+
+    def test_workspace_lock_removed_from_the_index_fails(self) -> None:
+        self.edit("app/Cargo.toml", "[package]", "# changed\n[package]")
+        self.git("add", "--all")
+        self.git("rm", "--cached", "--quiet", "Cargo.lock")
+        self.assert_rejected(STALE_WORKSPACE, self.hook_on_index())
+
+    def test_fuzz_lock_removed_from_the_index_fails(self) -> None:
+        self.edit("app/Cargo.toml", "[package]", "# changed\n[package]")
+        self.git("add", "--all")
+        self.git("rm", "--cached", "--quiet", "fuzz/Cargo.lock")
+        self.assert_rejected(STALE_FUZZ, self.hook_on_index())
 
 
 if __name__ == "__main__":
