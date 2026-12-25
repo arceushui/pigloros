@@ -5,8 +5,8 @@
 //! grant a runtime Plugin pin by itself.
 
 use pos_conformance::{
-    DeploymentScopeV1, DeploymentTupleV1, ExecutionProfileV1, TrustPolicyRootV1,
-    TrustPolicySnapshotV1,
+    DeploymentScopeV1, DeploymentTupleV1, ExecutionProfileRowV1, ExecutionProfileV1,
+    TrustPolicyRootV1, TrustPolicySnapshotV1,
 };
 use rusqlite::{params, Connection, ErrorCode, OpenFlags, TransactionBehavior};
 use std::io::ErrorKind;
@@ -36,22 +36,22 @@ impl DeploymentClockV1 {
     }
 
     /// Check the clock against the expiry and the stored mark, and return the
-    /// mark a successful admission stores.
-    fn check(
+    /// mark a successful admission stores, if this rule keeps one.
+    const fn check(
         self,
         now: u64,
         expiry: u64,
-        utc_high_water: i64,
-    ) -> Result<i64, TrustPolicyRegistryErrorV1> {
+        utc_high_water: u64,
+    ) -> Result<Option<u64>, TrustPolicyRegistryErrorV1> {
         let (drift_margin_seconds, mark) = match self {
-            Self::Local => (0, utc_high_water),
+            Self::Local => (0, None),
             Self::AirGapped {
                 drift_margin_seconds,
-            } => (drift_margin_seconds, stored_seconds(now)),
+            } => (drift_margin_seconds, Some(now)),
         };
         if now.saturating_add(drift_margin_seconds) > expiry {
             Err(TrustPolicyRegistryErrorV1::Expired)
-        } else if mark < utc_high_water {
+        } else if mark.is_some() && now < utc_high_water {
             Err(TrustPolicyRegistryErrorV1::TrustedTimeRegressed)
         } else {
             Ok(mark)
@@ -87,26 +87,33 @@ impl OperatorReleaseTrustV1 {
         }
     }
 
-    /// Select the anchor of one deployment from a validated release table by
-    /// profile ID and the scope of `clock`.
+    /// Select the anchor of one deployment from the release table by profile
+    /// ID and the scope of `clock`.
     ///
-    /// Every tuple of a scope names that scope's one anchor. `None` means the
-    /// table has no such tuple; another scope's anchor is never returned.
+    /// `None` means the key is not a table row, the table does not hold
+    /// exactly one such tuple, or the scope does not have one anchor of its
+    /// own.
     #[must_use]
     pub fn select(
         tuples: &[DeploymentTupleV1<'_>],
         profile_id: &str,
         clock: DeploymentClockV1,
     ) -> Option<Self> {
-        tuples
+        let scope = clock.scope();
+        let row = ExecutionProfileRowV1::from_key(profile_id, scope)?;
+        let mut matching = tuples.iter().filter(|tuple| {
+            ExecutionProfileRowV1::from_key(tuple.profile_id, tuple.scope) == Some(row)
+        });
+        let anchor = matching.next()?.anchor;
+        let own_anchor = tuples
             .iter()
-            .find(|tuple| tuple.profile_id == profile_id && tuple.scope == clock.scope())
-            .map(|tuple| Self {
-                policy_id: tuple.anchor.policy_id.to_owned(),
-                operator_public_key: tuple.anchor.operator_key,
-                genesis_digest: tuple.anchor.genesis_tps1_digest,
-                clock,
-            })
+            .all(|tuple| (tuple.scope == scope) == (tuple.anchor == anchor));
+        (matching.next().is_none() && own_anchor).then(|| Self {
+            policy_id: anchor.policy_id.to_owned(),
+            operator_public_key: anchor.operator_key,
+            genesis_digest: anchor.genesis_tps1_digest,
+            clock,
+        })
     }
 
     /// The operator's Ed25519 public key this release pins: the key
@@ -254,7 +261,7 @@ struct StoredSnapshot {
     bytes: Vec<u8>,
     digest: [u8; 32],
     genesis_digest: [u8; 32],
-    utc_high_water: i64,
+    utc_high_water: u64,
 }
 
 /// One private `SQLite` WAL state store owned by the Gateway host.
@@ -339,17 +346,14 @@ impl DeploymentTrustPolicyRegistryV1 {
         path: &Path,
         release: OperatorReleaseTrustV1,
     ) -> Result<(), TrustPolicyRegistryErrorV1> {
-        Self::reset_clock_at(path, release, host_utc_seconds())
+        utc_seconds(SystemTime::now()).and_then(|now| Self::reset_clock_at(path, release, now))
     }
 
     fn reset_clock_at(
         path: &Path,
         release: OperatorReleaseTrustV1,
-        now: Option<u64>,
+        now: u64,
     ) -> Result<(), TrustPolicyRegistryErrorV1> {
-        let mark = now
-            .map(stored_seconds)
-            .ok_or(TrustPolicyRegistryErrorV1::TrustedTimeUnavailable)?;
         let mut registry = Self::open_current(path, release)?;
         let release = &registry.release;
         registry
@@ -358,7 +362,7 @@ impl DeploymentTrustPolicyRegistryV1 {
             .map_err(storage_unavailable)
             .and_then(|transaction| {
                 read_trusted_state(&transaction, release).and_then(|_| {
-                    store_mark(&transaction, mark)
+                    store_mark(&transaction, now)
                         .and_then(|()| audit_clock_reset(&transaction))
                         .and_then(|()| transaction.commit())
                         .map_err(storage_unavailable)
@@ -424,7 +428,8 @@ impl DeploymentTrustPolicyRegistryV1 {
     /// expiry cannot be read is rejected without changing state.
     ///
     /// Only a successful Air-Gapped admission advances the UTC high-water
-    /// mark, in the transaction that commits the TPS1 state.
+    /// mark, in the transaction that commits the TPS1 state. That happens
+    /// before the callback runs, so the mark stays advanced if it fails.
     ///
     /// The callback receives evidence only after that check succeeds.
     /// The callback must perform registry mutation synchronously and must not
@@ -439,10 +444,8 @@ impl DeploymentTrustPolicyRegistryV1 {
         request: GatewayEpf1TrustRequestV1<'_>,
         register: impl FnOnce(&AdmittedTrustSnapshotV1) -> Result<T, TrustPolicyRegistryErrorV1>,
     ) -> Result<T, TrustPolicyRegistryErrorV1> {
-        // A clock before the Unix epoch cannot prove validity, so it is
-        // treated as later than every expiry.
-        let now = host_utc_seconds().unwrap_or(u64::MAX);
-        self.with_admitted_epf1_at(exact_tps1, request, now, register)
+        utc_seconds(SystemTime::now())
+            .and_then(|now| self.with_admitted_epf1_at(exact_tps1, request, now, register))
     }
 
     fn with_admitted_epf1_at<T>(
@@ -478,7 +481,7 @@ impl DeploymentTrustPolicyRegistryV1 {
                 let mark = release.clock.check(now, expiry, stored.utc_high_water)?;
                 advance_state(&transaction, &stored, exact_tps1, &incoming, &digest)?;
                 let verdict = verify_epf1(&incoming, &request);
-                if verdict.is_ok() {
+                if let Some(mark) = mark.filter(|_| verdict.is_ok()) {
                     store_mark(&transaction, mark).map_err(storage_unavailable)?;
                 }
                 transaction
@@ -538,23 +541,20 @@ fn advance_state(
         .map_err(storage_unavailable)
 }
 
-fn host_utc_seconds() -> Option<u64> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+/// Unix seconds of `time`; a time before the Unix epoch proves nothing.
+fn utc_seconds(time: SystemTime) -> Result<u64, TrustPolicyRegistryErrorV1> {
+    time.duration_since(UNIX_EPOCH)
         .ok()
         .map(|elapsed| elapsed.as_secs())
+        .ok_or(TrustPolicyRegistryErrorV1::TrustedTimeUnavailable)
 }
 
-/// Seconds as `SQLite` stores them; a value beyond its range saturates.
-fn stored_seconds(seconds: u64) -> i64 {
-    i64::try_from(seconds).unwrap_or(i64::MAX)
-}
-
-fn store_mark(connection: &Connection, mark: i64) -> rusqlite::Result<()> {
+/// Store the high-water mark; a value beyond the `SQLite` range saturates.
+fn store_mark(connection: &Connection, mark: u64) -> rusqlite::Result<()> {
     connection
         .execute(
             "UPDATE deployment_trust_state SET utc_high_water = ?1 WHERE singleton = 1",
-            params![mark],
+            params![i64::try_from(mark).unwrap_or(i64::MAX)],
         )
         .map(|_| ())
 }
@@ -740,6 +740,8 @@ fn read_state(connection: &Connection) -> Result<StoredSnapshot, TrustPolicyRegi
         .as_slice()
         .try_into()
         .map_err(|_| TrustPolicyRegistryErrorV1::CorruptState)?;
+    let utc_high_water =
+        u64::try_from(utc_high_water).map_err(|_| TrustPolicyRegistryErrorV1::CorruptState)?;
     let latest_audit: (i64, Vec<u8>) = connection
         .query_row(
             "SELECT epoch, full_digest FROM deployment_trust_audit ORDER BY sequence DESC LIMIT 1",
@@ -1684,6 +1686,10 @@ mod tests {
                 TrustPolicyRegistryErrorV1::CorruptState,
             ),
             (
+                "UPDATE deployment_trust_state SET utc_high_water = -1",
+                TrustPolicyRegistryErrorV1::CorruptState,
+            ),
+            (
                 "DELETE FROM deployment_trust_audit",
                 TrustPolicyRegistryErrorV1::CorruptState,
             ),
@@ -1918,6 +1924,10 @@ mod tests {
         let successor = signed(successor_of(&snapshot, &genesis))?;
         let mut registry =
             DeploymentTrustPolicyRegistryV1::open_current(&path, release(&snapshot, &genesis))?;
+        Connection::open(&path)?.execute_batch(
+            "CREATE TRIGGER deny_mark BEFORE UPDATE OF utc_high_water ON deployment_trust_state
+             BEGIN SELECT RAISE(ABORT, 'denied'); END;",
+        )?;
         let mut admit = |tps1: &[u8], now| {
             registry
                 .with_admitted_epf1_at(tps1, request(&snapshot, &profile), now, |_| Ok(()))
@@ -1956,17 +1966,11 @@ mod tests {
     }
 
     #[test]
-    fn a_clock_reset_needs_a_utc_time() -> Result<(), Box<dyn std::error::Error>> {
-        let (_directory, path, snapshot, genesis, _) = provisioned()?;
+    fn a_time_before_the_unix_epoch_is_unavailable() {
+        assert_eq!(utc_seconds(UNIX_EPOCH), Ok(0));
         assert_eq!(
-            DeploymentTrustPolicyRegistryV1::reset_clock_at(
-                &path,
-                air_gapped(&snapshot, &genesis),
-                None
-            ),
+            utc_seconds(UNIX_EPOCH - std::time::Duration::from_secs(1)),
             Err(TrustPolicyRegistryErrorV1::TrustedTimeUnavailable)
         );
-        assert_eq!(stored_row(&path)?, (1, 0));
-        Ok(())
     }
 }

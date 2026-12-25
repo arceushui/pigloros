@@ -272,6 +272,42 @@ fn each_scope_opens_only_its_own_trust_state() -> TestResult {
 }
 
 #[test]
+fn a_table_that_breaks_the_key_or_anchor_rules_selects_nothing() -> TestResult {
+    let snapshot = genesis_snapshot("9999-12-31T23:59:59Z")?;
+    let policy_id = snapshot.policy_id.as_str();
+    let local = |genesis| tuple("replay-v1", DeploymentScopeV1::Local, policy_id, genesis);
+    let live = |genesis| {
+        tuple(
+            "live-local-v1",
+            DeploymentScopeV1::Local,
+            policy_id,
+            genesis,
+        )
+    };
+    let air_gapped = |genesis| {
+        tuple(
+            "replay-v1",
+            DeploymentScopeV1::AirGapped,
+            policy_id,
+            genesis,
+        )
+    };
+    let selects = |tuples: &[DeploymentTupleV1<'_>], profile_id| {
+        OperatorReleaseTrustV1::select(tuples, profile_id, DeploymentClockV1::Local).is_some()
+    };
+    assert!(selects(
+        &[local(b"a"), live(b"a"), air_gapped(b"b")],
+        "replay-v1"
+    ));
+    assert!(!selects(&[local(b"a"), local(b"a")], "replay-v1"));
+    assert!(!selects(&[local(b"a"), live(b"b")], "replay-v1"));
+    assert!(!selects(&[local(b"a"), air_gapped(b"a")], "replay-v1"));
+    let misplaced = tuple(AIR_GAPPED_ID, DeploymentScopeV1::Local, policy_id, b"a");
+    assert!(!selects(&[misplaced], AIR_GAPPED_ID));
+    Ok(())
+}
+
+#[test]
 fn a_clock_behind_the_mark_denies_until_an_audited_reset() -> TestResult {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("trust.db");
