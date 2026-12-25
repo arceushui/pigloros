@@ -6655,6 +6655,20 @@ pub mod tests {
             experiment.start().test_ok()
         };
 
+        // Only the profile bytes tell the two apart: the pins are the same.
+        let registry_under = |child_profile: Vec<u8>| {
+            let mut registry = PluginRegistry::new();
+            register_world_under(&mut registry, &world, child_profile);
+            registry
+        };
+        let local = registry_under(profile("deterministic-local-v1"));
+        let air_gapped = registry_under(profile("deterministic-air-gapped-v1"));
+        assert_eq!(local.composition(), air_gapped.composition());
+        assert_ne!(
+            local.execution_profile_digests(),
+            air_gapped.execution_profile_digests()
+        );
+
         let mut matching = session_forking_under(profile("deterministic-local-v1"));
         let child = matching.fork("same-profile").test_ok();
         assert_eq!(
