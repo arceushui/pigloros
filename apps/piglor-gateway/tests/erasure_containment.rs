@@ -466,7 +466,12 @@ async fn recovered_access_frozen_gateway_health_is_payload_free(
         ledger_view: piglor_ledger::LedgerView::default(),
         ledger_write: LedgerWriteMode::Disabled,
     })
-    .oneshot(Request::builder().uri("/health").body(Body::empty())?)
+    .oneshot(
+        Request::builder()
+            .header("host", "localhost")
+            .uri("/health")
+            .body(Body::empty())?,
+    )
     .await?;
     assert_eq!(response.status(), StatusCode::OK);
     let body = axum::body::to_bytes(response.into_body(), 4_096).await?;
@@ -541,6 +546,7 @@ async fn specialized_gate_gateway_constructors_bind_and_shutdown(
             network_grants: std::collections::BTreeSet::from([
                 piglor_gateway::mode_profile::GatewayNetworkGrantV1::OwnTracks,
             ]),
+            listed_hosts: std::collections::BTreeSet::new(),
         },
         &mut owntracks_host,
     )?;
