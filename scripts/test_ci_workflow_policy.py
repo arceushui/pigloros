@@ -23,6 +23,7 @@ import ci_stage_policy as stages
 import test_check_owner_runtime_custody_policy as custody_policy_tests
 import test_check_workspace_coverage_floor as coverage_floor_tests
 import test_merge_owner_bridge_lcov as native_lcov_tests
+import test_qemu_guest_packages as qemu_guest_package_tests
 import test_qemu_guest_sources as qemu_guest_source_tests
 import owner_bridge_windows_workflow_policy as native_policy
 from check_owner_runtime_custody_policy import UniqueKeys
@@ -254,6 +255,11 @@ PREFLIGHT_POLICY_STEPS = {
         {
             "name": "Test pinned dependency checker",
             "run": "bash scripts/test-check-pinned-dependencies.sh",
+        },
+        {
+            "name": "Check and test container image sources",
+            "run": "python scripts/check_image_sources.py\n"
+            "python scripts/test_check_image_sources.py\n",
         },
         {
             "name": "Test CI workflow policy",
@@ -4375,6 +4381,7 @@ def load_tests(loader, tests, pattern):
     tests.addTests(loader.loadTestsFromModule(coverage_floor_tests))
     tests.addTests(loader.loadTestsFromModule(native_lcov_tests))
     tests.addTests(loader.loadTestsFromModule(qemu_guest_source_tests))
+    tests.addTests(loader.loadTestsFromModule(qemu_guest_package_tests))
     return tests
 
 

@@ -67,7 +67,7 @@ Literal filesystem provisioning checks those names like any other path before
 creating a file; it cannot use a SQLite special name to escape a reserved cwd.
 
 SQLite URI semantics are grounded in the [official URI specification](https://sqlite.org/uri.html)
-and the locked `libsqlite3-sys 0.39.1` package's bundled `SQLite 3.54.1`
+and the locked `libsqlite3-sys 0.41.0` package's bundled `SQLite 3.55.0`
 amalgamation's `sqlite3ParseUri`. The guard only denies; it does not implement
 a new VFS or certify a native file.
 

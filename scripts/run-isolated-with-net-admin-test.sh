@@ -53,7 +53,9 @@ if [[ ! $DOCKER_SOCKET =~ ^unix:///[A-Za-z0-9._/-]+$ || $DOCKER_SOCKET == *..* ]
   exit 2
 fi
 
-readonly ISOLATION_IMAGE='ubuntu:24.04@sha256:224a1869083a311ef3f13648a154ba79832fbef6364d31493642ca03082da254'
+# ubuntu 24.04, this project's own copy of it: no pull limit shared with
+# strangers.
+readonly ISOLATION_IMAGE='ghcr.io/arceushui/pigloros/base/ubuntu@sha256:224a1869083a311ef3f13648a154ba79832fbef6364d31493642ca03082da254'
 # A container that outlives its test by a minute is a Docker fault, not a slow
 # test, so Docker's create, start and remove get their own bound. The inner
 # timeout keeps the test's own status so that 124 means the outer bound; a test
@@ -225,7 +227,7 @@ started_seconds=$SECONDS
 set +e
 timeout --signal=TERM --kill-after=5s "$DOCKER_SECONDS" \
   env -i "PATH=$RUNNER_PATH" HOME=/nonexistent "DOCKER_HOST=$DOCKER_SOCKET" \
-  docker run "${docker_arguments[@]}" "$ISOLATION_IMAGE" \
+  docker run --pull never "${docker_arguments[@]}" "$ISOLATION_IMAGE" \
   timeout --preserve-status --signal=TERM --kill-after=5s "$TEST_SECONDS" \
   /bin/sh -c "$READ_ONLY_PROBE" read-only-probe \
   "$TEST_BINARY" --exact "$TEST_NAME" --nocapture

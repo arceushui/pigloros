@@ -1,12 +1,7 @@
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 //! ADR-062 Revision 8 slice G2 (#1237): the CTP1 `ConformanceTrustPolicyV1` codec and the CTP1
 //! implementation of `ConformanceTrustAdmissionPortV1`, through their public seams.
-//!
-//! The file name places this suite next to the report attestation suite, before the slow
-//! `bundle_contract_*` suites in `cargo test`'s alphabetical order.
 
-pub mod support;
-
+use crate::support::revocations::{recorded_nodes, revoke};
 use ciborium::value::Value;
 use ed25519_dalek::{Signer as _, SigningKey};
 use pos_conformance::{
@@ -21,7 +16,6 @@ use pos_conformance::{
     MAX_STORE_MANIFEST_NODE_BYTES_V1,
 };
 use pos_crypto::dsse::key_id_v1;
-use support::revocations::{recorded_nodes, revoke};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
