@@ -404,18 +404,19 @@ flowchart TD
 
 ASan tests run beside mutation. Their instrumented build runs on one of the eight
 normal-stage runners: `asan-build` compiles the selected test targets once
-with `cargo nextest archive` and uploads a full archive plus a filtered
-`pos-conformance` archive. The standard pass rule and `ci-gate` both require
-it. It compiles crates four at a time while
-`scripts/asan/serial-link.sh` admits one link at a time. The two remainder
-shards download the full archive; five conformance shards download the
-filtered archive. Each runs tests without compiling. The archive is extracted
-into the workspace, so `target/` sits at the path compiled into
+with `cargo nextest archive` and uploads three archives: two that split the
+tests outside `pos-conformance` by package, one for each remainder shard, and
+a filtered `pos-conformance` archive. The standard pass rule and `ci-gate` both
+require it. It compiles crates four at a time while
+`scripts/asan/serial-link.sh` admits one link at a time. Each remainder shard
+downloads its own archive; five conformance shards download the filtered
+archive. Each runs tests without compiling. The archive is extracted into the
+workspace, so `target/` sits at the path compiled into
 `CARGO_BIN_EXE_*`.
 
 The previously dominant `bundle_contract_public` target is split through
 nextest's native `slice:1/2` partitioning. The non-conformance workspace
-remainder uses the same disjoint slices, while `conformance-remainder` runs
+remainder is split by two complementary package filtersets, while `conformance-remainder` runs
 the conformance library, binaries, and profile/provider targets. Shards select
 their tests with nextest filtersets. The selected packages, features, test
 targets, ignored-test handling, and sanitizer scope are unchanged.
