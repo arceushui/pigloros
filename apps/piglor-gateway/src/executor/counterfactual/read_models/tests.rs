@@ -271,7 +271,7 @@ impl Fixture {
         CounterfactualReadQueryV1 {
             claim_event_id: self.claim,
             principal_id: Ulid::from(PRINCIPAL),
-            actor: Ulid::from(ACTOR),
+            actor: self.record.actor_entity_id,
         }
     }
 
@@ -879,14 +879,12 @@ fn a_marker_that_agrees_with_the_results_leaves_the_derived_state() {
     let read = fixture.read_fork().map(|fork| fork.member.state);
     assert_eq!(read, Ok(LifecycleV1::Complete));
 
-    for code in ["revoked", "consent-invalid"] {
-        let mut fixture = Fixture::fork();
-        let result = fixture.failed(0, "consent-invalid");
-        fixture.write(&result);
-        fixture.mark(MemberStateV1::Failed, Some(code));
-        let read = fixture.read_fork().map(|fork| fork.member.state);
-        assert_eq!(read, Ok(LifecycleV1::Failed), "{code}");
-    }
+    let mut fixture = Fixture::fork();
+    let result = fixture.failed(0, "consent-invalid");
+    fixture.write(&result);
+    fixture.mark(MemberStateV1::Failed, Some("consent-invalid"));
+    let read = fixture.read_fork().map(|fork| fork.member.state);
+    assert_eq!(read, Ok(LifecycleV1::Failed));
 }
 
 #[test]
@@ -896,12 +894,21 @@ fn a_marker_that_ends_a_member_without_a_result_is_corrupt() {
         fixture.mark(MemberStateV1::Failed, code);
         assert_corrupt(fixture);
     }
+
+    let mut fixture = Fixture::ensemble();
+    let result = fixture.failed(0, "consent-invalid");
+    fixture.write(&result);
+    fixture.mark(MemberStateV1::Failed, Some("consent-invalid"));
+    assert_corrupt(fixture);
 }
 
 #[test]
 fn a_marker_that_contradicts_the_results_is_corrupt() {
     let cases = [
         (MemberStateV1::Incomplete, None),
+        // No member stopped for consent.
+        (MemberStateV1::Failed, Some("revoked")),
+        (MemberStateV1::Failed, Some("consent-invalid")),
         (MemberStateV1::Failed, Some("quota-exceeded")),
         (MemberStateV1::Failed, Some("internal-safe-failure")),
         (MemberStateV1::Incomplete, Some("internal-safe-failure")),
@@ -918,6 +925,14 @@ fn a_marker_that_contradicts_the_results_is_corrupt() {
 
 #[test]
 fn a_stop_for_a_revoked_consent_is_never_served() {
+    // A run resumed after a consent stop can mark the claim revoked over
+    // members that stopped as consent-invalid.
+    let mut fixture = Fixture::fork();
+    let result = fixture.failed(0, "consent-invalid");
+    fixture.write(&result);
+    fixture.mark(MemberStateV1::Failed, Some("revoked"));
+    assert_eq!(fixture.read_fork(), Err(CounterfactualReadErrorV1::Revoked));
+
     let mut fixture = Fixture::fork();
     let result = fixture.failed(0, "revoked");
     fixture.write(&result);
@@ -1121,6 +1136,15 @@ fn missing_or_changed_content_is_corrupt() {
         record.member_count = 2;
     });
     assert_corrupt(miscounted);
+}
+
+#[test]
+fn a_claim_without_an_actor_root_is_corrupt() {
+    let content = fork_of(RequestedClaimV1::Exact);
+    let fixture = Fixture::edited(StoreConfig::Memory, &content, |record| {
+        record.actor_entity_id = Ulid::from(0x99_u128);
+    });
+    assert_corrupt(fixture);
 }
 
 #[test]

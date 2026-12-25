@@ -43,8 +43,10 @@ use crate::{
 
 /// The marker code of a claim whose inputs are erased.
 const INPUT_DELETED: &str = "input-deleted";
-/// The failure code of a member a revoked consent stopped.
+/// The code of a revoked consent.
 const REVOKED: &str = "revoked";
+/// The code of a consent that is not found or not valid.
+const CONSENT_INVALID: &str = "consent-invalid";
 /// The tier of every admitted claim: only the mode's deterministic profile is
 /// admitted.
 const TIER: &str = "strict";
@@ -73,7 +75,7 @@ pub enum CounterfactualReadErrorV1 {
     Deleted,
     /// A record the claim depends on is corrupt or lost.
     Corrupt,
-    /// A claimed consent was revoked and stopped a member; that stop is never
+    /// A claimed consent was revoked and stopped the claim; that stop is never
     /// served.
     Revoked,
     /// The store did not read its mode binding.
@@ -504,21 +506,35 @@ fn member_results(
 }
 
 /// A marked claim is over: unless the marker ends it for an erased or corrupt
-/// input, every member has a result and the marker states what they give.
+/// input, every member has a result and the marker states what they give. A
+/// consent code also needs a member that stopped for consent; a revoked member
+/// is answered before this, and a marker that says revoked is never served.
 fn check_marker(
     marker: &TerminalMarkerV1,
     results: &BTreeMap<u8, MemberResultV1>,
     member_count: u8,
 ) -> Result<(), CounterfactualReadErrorV1> {
     let states: Vec<_> = results.values().map(|result| result.state).collect();
-    let agrees = matches!(
-        marker.code.as_deref(),
-        None | Some(REVOKED | "consent-invalid")
-    ) && states.len() == usize::from(member_count)
+    let stopped = results
+        .values()
+        .filter_map(|result| result.failure.as_ref())
+        .any(|failure| failure.code == CONSENT_INVALID);
+    let code = marker.code.as_deref();
+    let written = match code {
+        None => true,
+        Some(REVOKED | CONSENT_INVALID) => stopped,
+        Some(_) => false,
+    };
+    let agrees = written
+        && states.len() == usize::from(member_count)
         && ensemble_state(&states) == marker.state;
-    agrees
-        .then_some(())
-        .ok_or(CounterfactualReadErrorV1::Corrupt)
+    if !agrees {
+        return Err(CounterfactualReadErrorV1::Corrupt);
+    }
+    if code == Some(REVOKED) {
+        return Err(CounterfactualReadErrorV1::Revoked);
+    }
+    Ok(())
 }
 
 /// A port failure that may pass, unless the stored binding itself is bad.
@@ -731,6 +747,8 @@ fn read_resource(
 ) -> Result<ReadV1, CounterfactualReadErrorV1> {
     let located = locate(host, timelines, kind, query)?;
     let record = located.record;
+    // A claim whose content is lost may have no actor root to read.
+    let content = located.content.ok_or(CounterfactualReadErrorV1::Corrupt)?;
     let claim = ClaimRefV1 {
         claim_event_id: query.claim_event_id,
         entity: located.entity,
@@ -745,16 +763,13 @@ fn read_resource(
         return Err(CounterfactualReadErrorV1::Revoked);
     }
     let marker = located.marker?;
-    if located.missing_fork {
-        return Err(CounterfactualReadErrorV1::Corrupt);
-    }
-    let content = located
-        .content
-        .ok_or(CounterfactualReadErrorV1::Corrupt)
-        .and_then(|content| intact_content(content, &record))?;
     if let Some(marker) = &marker {
         check_marker(marker, &results, record.member_count)?;
     }
+    if located.missing_fork {
+        return Err(CounterfactualReadErrorV1::Corrupt);
+    }
+    let content = intact_content(content, &record)?;
     let mode_profile = mode_profile(host, located.seq, record.mode_profile_digest)?;
     let requested = content.requested;
     let members = content
@@ -857,8 +872,8 @@ pub fn locate_claim(
 /// # Errors
 /// Those of [`locate_claim`], [`CounterfactualReadErrorV1::Corrupt`] for any
 /// record that does not read as it was written,
-/// [`CounterfactualReadErrorV1::Revoked`] when a revoked consent stopped a
-/// member, and the causes of a failed read.
+/// [`CounterfactualReadErrorV1::Revoked`] when a revoked consent stopped the
+/// claim, and the causes of a failed read.
 pub fn read_fork(
     host: &mut ErasureExecutionHostV1,
     timelines: &CounterfactualTimelinesV1,
