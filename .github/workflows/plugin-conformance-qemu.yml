@@ -14,10 +14,20 @@ on:
       - deploy/sysctl.d/**
       - Cargo.lock
       - Cargo.toml
+      - apps/piglor-gateway/src/authorization.rs
+      - apps/piglor-gateway/src/executor.rs
+      - apps/piglor-gateway/src/http.rs
+      - apps/piglor-gateway/src/ledger_config.rs
+      - apps/piglor-gateway/src/lib.rs
+      - apps/piglor-gateway/src/main.rs
+      - apps/piglor-gateway/src/owntracks.rs
+      - apps/piglor-gateway/src/owntracks_http.rs
+      - apps/pos-experiment/src/lib.rs
+      - apps/pos-experiment/src/moat_proof.rs
       - apps/pos-plugin-conformance-adapter/**
       - apps/pos-plugin-worker/**
-      - apps/pos-sandboxd/**
       - apps/pos-root-selector/**
+      - apps/pos-sandboxd/**
       - crates/pos-conformance/**
       - crates/pos-core/**
       - crates/pos-crypto/**
@@ -31,7 +41,21 @@ on:
       - crates/pos-state/**
       - crates/pos-store/**
       - fixtures/conformance/**
-      - plugins/**
+      - plugins/agent/src/lib.rs
+      - plugins/agent/src/protocol.rs
+      - plugins/agent/src/provider.rs
+      - plugins/agent/src/provider_driver.rs
+      - plugins/agent/src/reducer.rs
+      - plugins/agent/src/replay.rs
+      - plugins/community/wit/pigloros-plugin.wit
+      - plugins/entities/rule-agent/src/lib.rs
+      - plugins/entities/rule-agent/src/reducer.rs
+      - plugins/observations/synthetic/src/lib.rs
+      - plugins/observations/synthetic/src/reducer.rs
+      - plugins/society/src/lib.rs
+      - plugins/society/src/reducer.rs
+      - plugins/world/src/lib.rs
+      - plugins/world/src/reducer.rs
       - scripts/qemu-plugin-conformance.sh
       - scripts/check_plugin_conformance_qemu.py
       - scripts/test_check_plugin_conformance_qemu.py
