@@ -1,6 +1,9 @@
 use std::{fmt::Debug, io::Write as _};
 
-use pos_core::{CanonicalBytes, ErasureRecoveryLimitsV1, EventDraft, Kind, TimelineId};
+use pos_core::{
+    CanonicalBytes, ConsentAuthority, ConsentAuthorityOriginV1, ConsentQuarantineCauseV1,
+    ErasureRecoveryLimitsV1, EventDraft, Kind, TimelineId,
+};
 use pos_runtime::{
     ErasureCoordinatorCompositionV1, RoomParticipantKindV1, RoomParticipantV1, RoomPluginRefV1,
     ScenarioRoomInputV1,
@@ -246,6 +249,39 @@ fn a_room_read_failure_keeps_its_cause() {
     assert_eq!(
         RoomSourcesErrorV1::from(FencedReadErrorV1::Authority(busy)),
         RoomSourcesErrorV1::Authority(busy)
+    );
+}
+
+// The room read is bounded to the room Event type, so an Event of a longer type
+// makes the read itself fail.
+#[test]
+fn a_room_read_the_store_fails_keeps_the_host_cause() {
+    for config in [StoreConfig::Memory, StoreConfig::SqliteInMemory] {
+        let mut sources = Sources::over(config);
+        let draft = EventDraft::new(
+            EntityId::from_ulid(Ulid::from(0x0e_u128)),
+            Kind::new("room.revision.v1.oversized"),
+            CanonicalBytes::from_vec(vec![1]),
+        );
+        let mut commands = must(sources.host.command_sender());
+        must(commands.append(sources.room_timeline, &[draft]));
+        assert_eq!(
+            load_room_sources(&mut sources.host, &sources.room),
+            Err(RoomSourcesErrorV1::Host(ErasureHostErrorV1::AdapterFailure))
+        );
+    }
+}
+
+#[test]
+fn a_room_read_the_authority_refuses_keeps_the_refusal() {
+    let mut sources = Sources::over(StoreConfig::Memory);
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+    authority.quarantine(ConsentQuarantineCauseV1::Unknown);
+    sources.host.bind_consent_read_authority(authority);
+    let refused = ConsentAuthorityErrorV1::Quarantined;
+    assert_eq!(
+        load_room_sources(&mut sources.host, &sources.room),
+        Err(RoomSourcesErrorV1::Authority(refused))
     );
 }
 

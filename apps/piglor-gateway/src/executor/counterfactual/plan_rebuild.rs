@@ -226,11 +226,12 @@ const fn source_refusal(error: CommitSourcesErrorV1) -> PlanRebuildErrorV1 {
 /// Rebuild the plan of member `member` of the claim and check it before its
 /// Fork Timeline is created.
 ///
-/// `installed` holds what the host binds now. Only its room digest, parent
-/// Timeline, cut sequence, cut digest and requested claim are replaced, and
-/// its `room` is not read. The caller must take `room_id`, `room_max_ticks`
-/// and `intervention_policy` from the claim's room revision, and
-/// `parent_cut_tick` from the claim's cut.
+/// `installed` holds what the host binds now. Of its bindings, the room digest,
+/// parent Timeline, cut sequence, cut digest and requested claim are replaced
+/// by the values the claim fixes, and `plan_id` and `exogenous_descriptors` are
+/// derived for the member. Its `room` and `mode_profile_digest` are not read.
+/// The caller must take `room_id`, `room_max_ticks` and `intervention_policy`
+/// from the claim's room revision, and `parent_cut_tick` from the claim's cut.
 ///
 /// The structural `composition()` comparison is not made here: the caller must
 /// make it and answer `incompatible-profile`.
