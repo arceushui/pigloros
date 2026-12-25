@@ -1,9 +1,9 @@
 //! The store values a plan and a Fork provenance record bind.
 //!
 //! They are read from the room revision and the parent Timeline, so the
-//! commit and a later rebuild of the same claim read the same values here.
+//! commit and a later rebuild of the same claim can read the same values here.
 
-use pos_core::{EntityId, ErasureHostErrorV1, Seq, TimelineId};
+use pos_core::{ConsentAuthorityErrorV1, CoreError, EntityId, ErasureHostErrorV1, Seq, TimelineId};
 use pos_runtime::{ConsentSnapshotReadErrorV1, ErasureExecutionHostV1};
 
 use crate::executor::{
@@ -44,6 +44,8 @@ pub enum RoomSourcesErrorV1 {
     Unreadable,
     /// The host refused or failed the room read.
     Host(ErasureHostErrorV1),
+    /// The consent authority refused the room read.
+    Authority(ConsentAuthorityErrorV1),
 }
 
 /// Why the values of a room revision and parent cut were not read.
@@ -58,6 +60,9 @@ pub enum CommitSourcesErrorV1 {
 fn room_failure(error: &RoomStoreErrorV1) -> RoomSourcesErrorV1 {
     match error {
         RoomStoreErrorV1::NotFound => RoomSourcesErrorV1::NotFound,
+        RoomStoreErrorV1::Store(CoreError::ConsentAuthority(error)) => {
+            RoomSourcesErrorV1::Authority(*error)
+        }
         RoomStoreErrorV1::Store(error) => RoomSourcesErrorV1::Host(error.into()),
         _ => RoomSourcesErrorV1::Unreadable,
     }

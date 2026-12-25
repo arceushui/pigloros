@@ -1,4 +1,4 @@
-use std::{fmt::Debug, io::Write as _};
+use std::{fmt::Debug, io::Write as _, pin::pin, time::Duration};
 
 use pos_core::Seq;
 
@@ -109,6 +109,35 @@ async fn a_revocation_stops_only_the_claims_that_name_the_consent() {
         world.gateway.claimed_consent_stop(&named).await,
         Err(WriteRefusalV1::Refused)
     );
+    drop(world);
+}
+
+/// No revocation commits while the consents are read.
+#[tokio::test]
+async fn the_check_waits_for_an_exclusive_authority_fence() {
+    let world = consented_world();
+    let actor = must(actor());
+    let refs = consent_refs(&world.app, actor).await;
+    let named = claim(actor, [&refs[0], &refs[1]]);
+    // Bring the pin current first, so that only the read needs the fence.
+    assert_eq!(world.gateway.claimed_consent_stop(&named).await, Ok(None));
+    let authorization = must(
+        world
+            .gateway
+            .authorization
+            .as_deref()
+            .ok_or("an authorizer"),
+    );
+    let fence = authorization.exclusive_fence().await;
+    // The check borrows the Gateway, so it ends before the shutdown.
+    {
+        let mut check = pin!(world.gateway.claimed_consent_stop(&named));
+        let early = tokio::time::timeout(Duration::from_millis(500), &mut check).await;
+        assert!(early.is_err());
+        drop(fence);
+        assert_eq!(check.await, Ok(None));
+    }
+    must(world.gateway.shutdown().await);
     drop(world);
 }
 

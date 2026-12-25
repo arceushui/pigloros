@@ -50,6 +50,7 @@ fn with_frontier(
         .map(|bytes| {
             bytes
                 .and_then(|bytes| RecomputationFrontierBytesV1::try_from_canonical(bytes).ok())
+                .filter(|frontier| frontier.digest() == frontier_digest)
                 .map_or(ForkHeldV1::Lost, |frontier| {
                     ForkHeldV1::Committed(CommittedV1 {
                         at,
@@ -139,7 +140,10 @@ const fn room_answer(error: RoomSourcesErrorV1) -> Result<HeldMemberV1, WriteRef
     match error {
         RoomSourcesErrorV1::NotFound | RoomSourcesErrorV1::Unreadable => Ok(HeldMemberV1::Lost),
         // Only the Fork and parent checks say that an input is erased.
-        RoomSourcesErrorV1::Host(ErasureHostErrorV1::AccessFrozen) => Err(WriteRefusalV1::Refused),
+        RoomSourcesErrorV1::Authority(_)
+        | RoomSourcesErrorV1::Host(ErasureHostErrorV1::AccessFrozen) => {
+            Err(WriteRefusalV1::Refused)
+        }
         RoomSourcesErrorV1::Host(error) => Err(refusal_of(error)),
     }
 }
@@ -199,8 +203,8 @@ fn committed_member(
 }
 
 /// A committed member, checked for an erased parent before its records are
-/// read. A member with nothing committed goes on to its run, which meets an
-/// erased parent itself.
+/// read. A member with nothing committed is not checked here: its run, unless
+/// the claim is stopped first, meets an erased parent.
 fn held_child(
     host: &mut ErasureExecutionHostV1,
     claim: ClaimRefV1<'_>,

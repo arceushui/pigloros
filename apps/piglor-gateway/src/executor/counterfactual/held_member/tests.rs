@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use pos_core::counterfactual_store::test_fixtures::{
     draft, facts, frontier_frame, hash, hash_field, id_field, invalidation_frame,
     invalidation_middle, uint,
@@ -122,10 +124,15 @@ fn record(sources: &Sources, request_content_ref: EventRefV1) -> ClaimRecordV1 {
 /// The `RCF1` frame of the plan `hash(5)`, whose parent cut digest is
 /// [`CUT_DIGEST`].
 fn frontier_bytes() -> Vec<u8> {
+    frontier_of(CUT_DIGEST)
+}
+
+/// The `RCF1` frame of the plan `hash(5)` with the parent cut digest `cut`.
+fn frontier_of(cut: [u8; 32]) -> Vec<u8> {
     let fields = [
         id_field([1; 16]),
         hash_field(hash(5)),
-        hash_field(Hash::from_bytes(CUT_DIGEST)),
+        hash_field(Hash::from_bytes(cut)),
         hash_field(hash(3)),
         vec![0x01],
     ]
@@ -401,6 +408,19 @@ fn a_lost_record_of_a_committed_generation_is_lost() {
 }
 
 #[test]
+fn another_frontier_stored_under_the_receipt_digest_is_lost() {
+    let mut other = String::new();
+    for byte in frontier_of([0x43; 32]) {
+        must(write!(other, "{byte:02x}"));
+    }
+    let sql = format!(
+        "DROP TRIGGER counterfactual_artifacts_immutable;
+         UPDATE counterfactual_artifacts SET artifact_bytes = x'{other}'"
+    );
+    assert_eq!(held_after(&sql), Ok(HeldMemberV1::Lost));
+}
+
+#[test]
 fn a_read_that_may_pass_is_refused() {
     let sql = "DROP TRIGGER counterfactual_artifacts_immutable;
                UPDATE counterfactual_artifacts SET artifact_bytes = 7";
@@ -480,6 +500,10 @@ fn every_room_failure_has_its_answer() {
         ),
         (RoomSourcesErrorV1::NotFound, Ok(HeldMemberV1::Lost)),
         (RoomSourcesErrorV1::Unreadable, Ok(HeldMemberV1::Lost)),
+        (
+            RoomSourcesErrorV1::Authority(ConsentAuthorityErrorV1::Quarantined),
+            Err(WriteRefusalV1::Refused),
+        ),
     ];
     for (error, expected) in cases {
         assert_eq!(room_answer(error), expected);

@@ -219,6 +219,10 @@ fn a_room_read_failure_keeps_its_cause() {
             RoomSourcesErrorV1::Host(ErasureHostErrorV1::ModeBindingStale),
         ),
         (
+            RoomStoreErrorV1::Store(CoreError::ConsentAuthority(ConsentAuthorityErrorV1::Busy)),
+            RoomSourcesErrorV1::Authority(ConsentAuthorityErrorV1::Busy),
+        ),
+        (
             RoomStoreErrorV1::EventCeiling,
             RoomSourcesErrorV1::Unreadable,
         ),
