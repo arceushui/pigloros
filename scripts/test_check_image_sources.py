@@ -15,7 +15,9 @@ DIGEST = "@sha256:" + "a" * 64
 BASE = "ghcr.io/arceushui/pigloros/base"
 OURS = f"{BASE}/ubuntu{DIGEST}"
 OTHER_DIGEST = "@sha256:" + "c" * 64
-LIST = f"ubuntu mirror.gcr.io/library/ubuntu 24.04 {DIGEST[1:]}\n"
+ROW = "ubuntu mirror.gcr.io/library/ubuntu 24.04 "
+LIST = f"{ROW}{DIGEST[1:]}\n"
+NEW_ROW = f"{ROW}{OTHER_DIGEST[1:]}\n"
 WORKFLOW = ".github/workflows/x.yml"
 JOB = "jobs:\n  a:\n    runs-on: ubuntu-24.04\n"
 STEP = JOB + "    steps:\n"
@@ -119,6 +121,12 @@ REFUSED = {
         RUNNER,
         '"${docker[@]}" pull --quiet ubuntu:24.04\n',
     ),
+    "nix container": (
+        "deploy/a.nix",
+        'virtualisation.oci-containers.containers.a.image = "nginx";\n',
+    ),
+    "broken compose": ("deploy/stack.yml", "services:\n  a: [\n"),
+    "broken workflow": (WORKFLOW, "jobs: [\n"),
     "nix image pull": ("deploy/a.nix", "pkgs.dockerTools.pullImage { imageName = \"a\"; }\n"),
 }
 ACCEPTED = {
@@ -132,6 +140,8 @@ ACCEPTED = {
         ".github/workflows/ci.yml",
         STEP + "      - run: |\n          docker stop   pigloros-smoke\n",
     ),
+    "a template that is not YAML": ("deploy/chart.yaml", "a: {{ b }}\n{% c %}\n"),
+    "an empty compose service": ("docker-compose.yml", "services:\n  a:\n  b:\n    build: .\n"),
     "a comment about docker": ("scripts/a.sh", "# docker pull ubuntu\n"),
     "words that only contain docker": run_step("cat /var/run/docker.sock docker-build.txt"),
     "stage references": (
@@ -142,14 +152,14 @@ ACCEPTED = {
 
 
 class ImageSourcePolicy(unittest.TestCase):
-    def check(self, path: str, text: str) -> list[str]:
+    def check(self, path: str, text: str, rows: str = LIST) -> list[str]:
         with tempfile.TemporaryDirectory() as directory:
             file = Path(directory) / path
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_text(text, encoding="utf-8")
             listing = Path(directory) / ".github/pinned-images.txt"
             listing.parent.mkdir(exist_ok=True)
-            listing.write_text(LIST, encoding="utf-8")
+            listing.write_text(rows, encoding="utf-8")
             for command in (["init", "--quiet"], ["add", "--force", "."]):
                 subprocess.run(["git", "-C", directory, *command], check=True)
             return problems(Path(directory))
@@ -167,6 +177,41 @@ class ImageSourcePolicy(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(self.check(path, text), [])
 
+
+    def test_a_pin_moves_in_two_pull_requests(self) -> None:
+        old = f"FROM {OURS}\n"
+        new = f"FROM {BASE}/ubuntu{OTHER_DIGEST}\n"
+        # The new digest is refused until it has a row.
+        self.assertTrue(self.check("Dockerfile", new))
+        # First: add the row and leave the references, so main can publish it.
+        self.assertEqual(self.check("Dockerfile", old, LIST + NEW_ROW), [])
+        # Second: switch the references and drop the old row.
+        self.assertEqual(self.check("Dockerfile", new, NEW_ROW), [])
+        self.assertTrue(self.check("Dockerfile", old, NEW_ROW))
+
+    def test_a_digest_in_no_row_is_refused(self) -> None:
+        unlisted = f"FROM {BASE}/ubuntu@sha256:{'d' * 64}\n"
+        self.assertEqual(len(self.check("Dockerfile", unlisted, LIST + NEW_ROW)), 1)
+
+    def test_a_row_or_copy_tag_may_not_repeat(self) -> None:
+        for name, rows in {
+            "row twice": LIST + LIST,
+            "digest under two tags": LIST + LIST.replace("24.04", "24.10"),
+            "two digests under one copy tag": LIST + LIST.replace(DIGEST[1:], DIGEST[1:20] + "0" * 52),
+        }.items():
+            with self.subTest(name=name):
+                found = self.check("Dockerfile", f"FROM {OURS}\n", rows)
+                self.assertTrue(found[0].startswith(".github/pinned-images.txt: "), found)
+
+    def test_a_refusal_says_where_to_allow_it(self) -> None:
+        for name, (path, text) in REFUSED.items():
+            if name == "broken workflow":
+                continue
+            with self.subTest(name=name):
+                self.assertRegex(
+                    self.check(path, text)[0],
+                    r"; after checking .*(check_image_sources\.py|pinned-images\.txt)",
+                )
 
     def test_only_tracked_files_are_read(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

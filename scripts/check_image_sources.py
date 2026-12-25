@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Refuse a container image that is not one of this project's copies by digest.
 
-Scans the tracked workflows, composite actions, Dockerfiles, compose files, Nix
-files, Makefiles and shell scripts. A `docker` command in a `run:` step, script
+Scans the tracked workflows, composite actions, Dockerfiles, compose files,
+Makefiles and shell scripts; in Nix files it refuses `dockerTools.pullImage` and
+`oci-containers`, and checks mentions of the copies. A `docker` command in a `run:` step, script
 or Makefile must be one of the reviewed lines below, and a `docker/*` action one
 of those listed with its inputs, so a new use is added here in the same review.
 
@@ -28,6 +29,13 @@ ALLOWED_SOURCES = ("ghcr.io/arceushui/pigloros/base/",)
 LIST = ".github/pinned-images.txt"
 PINNED = re.compile(r"(?P<name>[a-z0-9-]+)(?::(?P<tag>[\w.-]+))?@(?P<digest>sha256:[0-9a-f]{64})")
 REFERENCE = re.compile(re.escape(ALLOWED_SOURCES[0]) + r"""[^\s'",;)]*""")
+# How each refusal ends: where a harmless use is allowed.
+ADD_LINE = "; after checking its image, add it to REVIEWED_LINES in scripts/check_image_sources.py"
+ADD_ACTION = (
+    "; after checking what it pulls, add it to REVIEWED_ACTIONS in scripts/check_image_sources.py"
+)
+ADD_IMAGE = f"; after checking the image, add its row to {LIST} and use the copy by digest"
+EXTEND = "; after checking what it pulls, teach scripts/check_image_sources.py this form"
 # The word `docker` as a command, also after a path or as `"${docker[@]}"`.
 DOCKER_WORD = re.compile(
     r"(?<![\w.$-])(?:docker(?:-compose)?|podman)(?:\.exe)?(?![\w./:-])"
@@ -100,26 +108,40 @@ REVIEWED_ACTIONS = {
 }
 
 
-def listed_images(root: Path) -> dict[str, tuple[str, str]]:
-    """The tag and digest of each image the project copies, by name."""
-    images = {}
+def list_rows(root: Path) -> list[list[str]]:
     file = root / LIST
-    if file.is_file():
-        for line in file.read_text(encoding="utf-8").splitlines():
-            words = line.split("#", 1)[0].split()
-            if len(words) == 4:
-                images[words[0]] = (words[2], words[3])
+    if not file.is_file():
+        return []
+    lines = file.read_text(encoding="utf-8").splitlines()
+    return [words for line in lines if len(words := line.split("#", 1)[0].split()) == 4]
+
+
+def list_problems(rows: list[list[str]]) -> Iterator[str]:
+    """A name may have several digests, but each row must be its own copy."""
+    digests, tags = set(), set()
+    for name, _, tag, digest in rows:
+        if (name, digest) in digests or (name, tag, digest[7:19]) in tags:
+            yield f"{name} {tag} {digest} repeats a row or its copy tag; remove one"
+        digests.add((name, digest))
+        tags.add((name, tag, digest[7:19]))
+
+
+def listed_images(rows: list[list[str]]) -> dict[str, dict[str, str]]:
+    """The tag of each copied digest, by image name."""
+    images: dict[str, dict[str, str]] = {}
+    for name, _, tag, digest in rows:
+        images.setdefault(name, {})[digest] = tag
     return images
 
 
-def allowed(reference: str, images: dict[str, tuple[str, str]]) -> bool:
+def allowed(reference: str, images: dict[str, dict[str, str]]) -> bool:
     if not reference.startswith(ALLOWED_SOURCES[0]):
         return False
     match = PINNED.fullmatch(reference.removeprefix(ALLOWED_SOURCES[0]))
-    if match is None or match["name"] not in images:
+    if match is None:
         return False
-    tag, digest = images[match["name"]]
-    return match["digest"] == digest and match["tag"] in {None, tag}
+    tag = images.get(match["name"], {}).get(match["digest"])
+    return tag is not None and match["tag"] in {None, tag}
 
 
 def without_comments(text: str) -> str:
@@ -130,7 +152,7 @@ def reference_problems(text: str, images: dict) -> Iterator[str]:
     """Every mention of a copy, also outside a command, must be a listed one."""
     for reference in REFERENCE.findall(without_comments(text)):
         if not allowed(reference, images):
-            yield f"not a listed copy: {reference}"
+            yield f"not a listed copy: {reference}{ADD_IMAGE}"
 
 
 def shell_problems(text: str, path: str) -> Iterator[str]:
@@ -138,7 +160,7 @@ def shell_problems(text: str, path: str) -> Iterator[str]:
     for line in without_comments(text).replace("\\\n", " ").splitlines():
         line = " ".join(line.split())
         if DOCKER_WORD.search(line) and line not in REVIEWED_LINES.get(path, set()):
-            yield f"docker command that is not reviewed: {line}"
+            yield f"docker command that is not reviewed: {line}{ADD_LINE}"
 
 
 def dockerfile_problems(text: str, images: dict) -> Iterator[str]:
@@ -146,7 +168,7 @@ def dockerfile_problems(text: str, images: dict) -> Iterator[str]:
     for line in text.splitlines():
         directive = re.match(r"\s*#\s*syntax\s*=\s*(\S+)", line, re.I)
         if directive and not allowed(directive.group(1), images):
-            yield f"syntax frontend from an unlisted source: {directive.group(1)}"
+            yield f"syntax frontend from an unlisted source: {directive.group(1)}{ADD_IMAGE}"
     # Docker drops comment lines before it joins continued ones.
     for line in re.sub(r"\\[ \t]*\n", " ", without_comments(text)).splitlines():
         words = line.split()
@@ -174,7 +196,7 @@ def dockerfile_problems(text: str, images: dict) -> Iterator[str]:
             ]
         for source in sources:
             if not (allowed(source, images) or source.lower() in stages):
-                yield f"{instruction} takes an unlisted image: {source}"
+                yield f"{instruction} takes an unlisted image: {source}{ADD_IMAGE}"
         if stage:
             stages.add(stage)
 
@@ -185,14 +207,14 @@ def action_problems(step: dict, images: dict) -> Iterator[str]:
     if not name.startswith("docker/"):
         return
     if name not in REVIEWED_ACTIONS:
-        yield f"docker action that is not reviewed: {name}"
+        yield f"docker action that is not reviewed: {name}{ADD_ACTION}"
         return
     options = step.get("with") or {}
     inputs = REVIEWED_ACTIONS[name]
     if inputs is not None and set(options) - inputs:
-        yield f"{name} input that is not reviewed: {sorted(set(options) - inputs)}"
+        yield f"{name} input that is not reviewed: {sorted(set(options) - inputs)}{ADD_ACTION}"
     elif name == "docker/build-push-action" and options.get("context") != ".":
-        yield f"{name} must build the checked-out tree"
+        yield f"{name} must build the checked-out tree{EXTEND}"
     elif name == "docker/setup-buildx-action":
         builders = [
             option.strip()[6:]
@@ -200,13 +222,13 @@ def action_problems(step: dict, images: dict) -> Iterator[str]:
             if option.strip().startswith("image=")
         ]
         if len(builders) != 1 or not allowed(builders[0], images):
-            yield f"setup-buildx needs a builder image from a listed source: {builders}"
+            yield f"setup-buildx needs a builder image from a listed source: {builders}{ADD_IMAGE}"
 
 
 def step_problems(step: dict, path: str, images: dict) -> Iterator[str]:
     uses = str(step.get("uses", ""))
     if uses.startswith("docker://") and not allowed(uses.removeprefix("docker://"), images):
-        yield f"Docker action from an unlisted source: {uses}"
+        yield f"Docker action from an unlisted source: {uses}{ADD_IMAGE}"
     yield from action_problems(step, images)
     if "run" in step:
         yield from shell_problems(str(step["run"]), path)
@@ -227,14 +249,14 @@ def workflow_problems(document: object, path: str, images: dict) -> Iterator[str
             containers.append(job["container"])
         for container in containers:
             if not allowed(container_image(container), images):
-                yield f"job container from an unlisted source: {container_image(container)}"
+                yield f"job container from an unlisted source: {container_image(container)}{ADD_IMAGE}"
         yield from action_problems(job, images)
         for step in job.get("steps") or []:
             yield from step_problems(step, path, images)
     runs = document.get("runs") or {}
     image = str(runs.get("image", ""))
     if image.startswith("docker://") and not allowed(image.removeprefix("docker://"), images):
-        yield f"Docker action from an unlisted source: {image}"
+        yield f"Docker action from an unlisted source: {image}{ADD_IMAGE}"
     for step in runs.get("steps") or []:
         yield from step_problems(step, path, images)
 
@@ -252,15 +274,17 @@ def is_compose(name: str, document: object) -> bool:
 
 def compose_problems(document: object, images: dict) -> Iterator[str]:
     services = document.get("services") if isinstance(document, dict) else None
-    for service in (services or {}).values():
+    for service in services.values() if isinstance(services, dict) else []:
+        if not isinstance(service, dict):
+            continue
         build = service.get("build")
         if "image" in service and not allowed(str(service["image"]), images):
-            yield f"compose image from an unlisted source: {service['image']}"
+            yield f"compose image from an unlisted source: {service['image']}{ADD_IMAGE}"
         if isinstance(build, dict):
             if "dockerfile_inline" in build:
                 yield from dockerfile_problems(str(build["dockerfile_inline"]), images)
             if "additional_contexts" in build:
-                yield "additional_contexts can replace a base image and is not reviewed"
+                yield f"additional_contexts can replace a base image and is not reviewed{EXTEND}"
 
 
 def file_problems(file: Path, path: str, images: dict) -> Iterator[str]:
@@ -287,12 +311,26 @@ def file_problems(file: Path, path: str, images: dict) -> Iterator[str]:
     elif is_shell:
         found = list(shell_problems(text, path))
     elif file.suffix == ".nix":
-        if "dockerTools.pullImage" in text:
-            found = ["dockerTools.pullImage is not a reviewed image source"]
+        found = [
+            f"{form} is not a reviewed image source{EXTEND}"
+            for form in ("dockerTools.pullImage", "oci-containers")
+            if form in without_comments(text)
+        ]
     elif is_action or is_workflow:
-        found = list(workflow_problems(yaml.safe_load(text), path, images))
+        try:
+            document = yaml.safe_load(text)
+        except yaml.YAMLError:
+            yield "cannot be read as YAML; fix its syntax"
+            return
+        found = list(workflow_problems(document, path, images))
     else:
-        documents = list(yaml.safe_load_all(text))
+        try:
+            documents = list(yaml.safe_load_all(text))
+        except yaml.YAMLError:
+            # Templates are not YAML; only one that declares services matters.
+            if re.search(r"^\s*services:", text, re.M):
+                yield f"declares services but cannot be read as YAML{EXTEND}"
+            return
         if not any(is_compose(name, document) for document in documents):
             return
         for document in documents:
@@ -301,11 +339,12 @@ def file_problems(file: Path, path: str, images: dict) -> Iterator[str]:
 
 
 def problems(root: Path) -> list[str]:
-    images = listed_images(root)
+    rows = list_rows(root)
+    images = listed_images(rows)
     listing = subprocess.run(
         ["git", "-C", str(root), "ls-files", "-z"], check=True, capture_output=True
     )
-    found = []
+    found = [f"{LIST}: {problem}" for problem in list_problems(rows)]
     for path in sorted(filter(None, listing.stdout.decode("utf-8").split("\0"))):
         file = root / path
         if file.is_file():
