@@ -6595,7 +6595,7 @@ pub mod tests {
         assert_incompatible_fork(swapped_session(primary, candidate, at_start));
     }
 
-    /// Register `world` in `registry` with `EPF1` bytes from the host lookup.
+    /// Bind `world` to `EPF1` bytes from the host lookup.
     #[cfg(target_os = "linux")]
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn world_binding_under(
@@ -6615,6 +6615,9 @@ pub mod tests {
         .test_ok()
     }
 
+    /// Register `world` in `registry` with `EPF1` bytes from the host lookup.
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn register_world_under(
         registry: &mut PluginRegistry,
         world: &pos_plugin_world::WorldPlugin,
