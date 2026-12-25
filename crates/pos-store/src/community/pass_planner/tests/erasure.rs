@@ -17,7 +17,7 @@ const ROWS: u64 = COMMUNITY_ERASURE_ROW_LIMIT_V1;
 const ACTOR: EntityId = EntityId::from_ulid(Ulid::from_bytes([0xa1; 16]));
 const OTHER: EntityId = EntityId::from_ulid(Ulid::from_bytes([0xb1; 16]));
 /// `F_q` of a three-member context.
-const RESERVE: u64 = 24;
+const RESERVE: u64 = 30;
 
 fn other_timeline() -> TimelineId {
     TimelineId::from_ulid(Ulid::from_bytes([9; 16]))
