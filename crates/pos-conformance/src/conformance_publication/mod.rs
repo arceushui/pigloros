@@ -16,6 +16,12 @@
 //! work from bytes only; nothing here uses the network. Publication, renewal and removal check
 //! and then act, so each holds the store's writer lock for its whole duration and a second writer
 //! is refused with `StoreWriterBusy`; verification and other reads take no lock.
+//!
+//! Damage to a stored revocation node is only partly caught. A read with the store's trust reads
+//! a node only when the keep rule or a lookup needs it, so a successful one does not notice
+//! damage elsewhere, while a refused one reports it. A write does not read the stored sets: it
+//! checks the nodes of the caller's bundle, writes a missing one again, refuses a changed one
+//! (`DigestConflict`), and checks no stored node when it commits nothing.
 
 mod checkpoint;
 mod evaluator_release;

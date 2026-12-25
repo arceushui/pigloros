@@ -57,29 +57,12 @@ pub(super) struct Head {
     position: Position,
 }
 
-/// The CTP1 chain, TPS1 snapshots and revocation nodes a store holds for one policy.
+/// The CTP1 chain and TPS1 snapshots a store holds for one policy, with the roots of the
+/// chain's revocation sets.
 struct StoredTrust {
     chain: Vec<Vec<u8>>,
     snapshots: Vec<Vec<u8>>,
-    nodes: Vec<Vec<u8>>,
-}
-
-impl StoredTrust {
-    fn with<R>(
-        &self,
-        pins: ConformanceTrustPinsV1,
-        run: impl FnOnce(&ConformanceTrustBundleV1<'_>) -> R,
-    ) -> R {
-        let chain: Vec<&[u8]> = self.chain.iter().map(Vec::as_slice).collect();
-        let snapshots: Vec<&[u8]> = self.snapshots.iter().map(Vec::as_slice).collect();
-        let nodes: Vec<&[u8]> = self.nodes.iter().map(Vec::as_slice).collect();
-        run(&ConformanceTrustBundleV1 {
-            policy_chain: &chain,
-            trust_policy_snapshots: &snapshots,
-            revocation_nodes: &nodes,
-            pins,
-        })
-    }
+    roots: BTreeSet<[u8; 32]>,
 }
 
 /// What a signing call supplies to resolve the checkpoint it builds on.
@@ -119,7 +102,7 @@ impl<S: ConformancePublicationStorePortV1> ManifestNodeSourceV1 for StoreNodes<'
     }
 }
 
-/// A node source that keeps every node it served.
+/// A node source that keeps every node it served and does not load a kept one again.
 struct Recording<F> {
     load: F,
     seen: RefCell<BTreeMap<[u8; 32], Vec<u8>>>,
@@ -129,7 +112,8 @@ impl<F: Fn(&[u8; 32]) -> Result<Option<Vec<u8>>, Error>> ManifestNodeSourceV1 fo
     type Error = Error;
 
     fn node(&self, digest: &[u8; 32]) -> Result<Option<Cow<'_, [u8]>>, Error> {
-        let bytes = (self.load)(digest)?;
+        let kept = self.seen.borrow().get(digest).cloned();
+        let bytes = kept.map_or_else(|| (self.load)(digest), |bytes| Ok(Some(bytes)))?;
         if let Some(bytes) = &bytes {
             self.seen.borrow_mut().insert(*digest, bytes.clone());
         }
@@ -449,7 +433,8 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             .ok_or(Error::CheckpointSetShrunk)
     }
 
-    /// The trust the store holds for the CTP1 policy `policy_object` and its predecessors.
+    /// The trust the store holds for the CTP1 policy `policy_object` and its predecessors, apart
+    /// from the revocation nodes.
     fn stored_trust(&self, policy_object: [u8; 32]) -> Result<StoredTrust, Error> {
         let mut chain = Vec::new();
         let mut snapshots = BTreeMap::new();
@@ -474,16 +459,64 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
             chain.push(bytes);
         }
         chain.reverse();
-        let nodes = revocation_nodes(roots, |digest| {
-            self.store.read(
-                &StoreEntryV1::RevocationNode(*digest),
-                MAX_STORE_MANIFEST_NODE_BYTES_V1,
-            )
-        })?;
         Ok(StoredTrust {
             chain,
             snapshots: snapshots.into_values().collect(),
-            nodes: nodes.into_values().collect(),
+            roots,
+        })
+    }
+
+    /// Run `run` over the admission of `stored` under `pins`, which reads a revocation node only
+    /// when the keep rule or a lookup needs it, and only once.
+    ///
+    /// A refusal is replaced by the fault of the stored revocation sets when they have one, or
+    /// else by the first node read that failed. Either says more than the lookup that met it.
+    fn admit_stored<T>(
+        &self,
+        stored: StoredTrust,
+        pins: ConformanceTrustPinsV1,
+        run: impl FnOnce(&ConformanceTrustAdmissionV1<'_>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let reads = Recording {
+            load: |digest: &[u8; 32]| {
+                self.store.read(
+                    &StoreEntryV1::RevocationNode(*digest),
+                    MAX_STORE_MANIFEST_NODE_BYTES_V1,
+                )
+            },
+            seen: RefCell::default(),
+        };
+        let load = |digest: &[u8; 32]| reads.node(digest).map(|bytes| bytes.map(Cow::into_owned));
+        let failed = RefCell::new(None);
+        let source = |digest: &[u8; 32]| {
+            load(digest)
+                .map_err(|error| {
+                    failed.borrow_mut().get_or_insert(error);
+                })
+                .ok()
+                .flatten()
+        };
+        let chain: Vec<&[u8]> = stored.chain.iter().map(Vec::as_slice).collect();
+        let snapshots: Vec<&[u8]> = stored.snapshots.iter().map(Vec::as_slice).collect();
+        ConformanceTrustAdmissionV1::from_node_source_v1(
+            &chain,
+            &snapshots,
+            &source,
+            &pins.operator_public_key,
+            pins.anchor,
+            pins.trusted_utc_second,
+        )
+        .map_err(Error::TrustBundle)
+        .and_then(|admission| run(&admission))
+        .map_err(|error| {
+            let unread = failed.take().map(|error| {
+                let error = ConformanceManifestErrorV1::Source(error);
+                manifest_error(error, StoreEntryV1::RevocationNode)
+            });
+            revocation_nodes(stored.roots, load)
+                .err()
+                .or(unread)
+                .unwrap_or(error)
         })
     }
 
@@ -499,17 +532,20 @@ impl<S: ConformancePublicationStorePortV1> ConformancePublisherV1<S> {
         ) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let head = self.head(anchor, Mode::Reader)?;
-        let checked = |bundle: &ConformanceTrustBundleV1<'_>| {
-            let admission = admission(bundle)?;
-            let second = bundle.pins.trusted_utc_second;
-            let top = self.check_head(&head, &admission, second, Mode::Reader)?;
-            use_checkpoint(&top, &admission)
+        let checked = |admission: &ConformanceTrustAdmissionV1<'_>, second| {
+            let top = self.check_head(&head, admission, second, Mode::Reader)?;
+            use_checkpoint(&top, admission)
         };
         match trust {
-            ReadTrust::Supplied(bundle) => checked(bundle),
-            ReadTrust::Stored(pins) => self
-                .stored_trust(head.newest.current_trust_policy_object)?
-                .with(pins, checked),
+            ReadTrust::Supplied(bundle) => {
+                checked(&admission(bundle)?, bundle.pins.trusted_utc_second)
+            }
+            ReadTrust::Stored(pins) => {
+                let stored = self.stored_trust(head.newest.current_trust_policy_object)?;
+                self.admit_stored(stored, pins, |admission| {
+                    checked(admission, pins.trusted_utc_second)
+                })
+            }
         }
     }
 
