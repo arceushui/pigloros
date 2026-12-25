@@ -258,4 +258,4 @@ pub fn read_held_member(
 #[cfg(test)]
 #[cfg(target_os = "linux")]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod tests;
+pub mod tests;

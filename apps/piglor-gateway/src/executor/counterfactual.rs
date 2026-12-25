@@ -7,6 +7,7 @@ pub mod host;
 pub mod host_inputs;
 pub mod member_run;
 pub mod quota;
+pub mod read_models;
 pub mod rebuild;
 pub mod records;
 pub mod run;

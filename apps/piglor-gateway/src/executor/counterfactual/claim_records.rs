@@ -114,7 +114,10 @@ fn bound_result(event: &Event, claim: ClaimRefV1<'_>) -> Option<MemberResultV1> 
 }
 
 /// Every result of `claim`, or `None` when one of them is corrupt.
-fn claim_results(events: &[Event], claim: ClaimRefV1<'_>) -> Option<Vec<MemberResultV1>> {
+pub(super) fn claim_results(
+    events: &[Event],
+    claim: ClaimRefV1<'_>,
+) -> Option<Vec<MemberResultV1>> {
     events
         .iter()
         .filter(|event| belongs(event, claim))
