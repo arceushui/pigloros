@@ -14,17 +14,44 @@ on:
       - deploy/sysctl.d/**
       - Cargo.lock
       - Cargo.toml
+      - apps/piglor-gateway/**
+      - apps/piglor-ledger/**
       - apps/pos-experiment/**
+      - apps/pos-plugin-worker/**
       - apps/pos-sandboxd/**
+      - contracts/gateway/v1/execution-mode-profiles.json
       - crates/pos-conformance/**
       - crates/pos-core/**
       - crates/pos-crypto/**
+      - crates/pos-local-erasure-loader/**
+      - crates/pos-plugin-content/**
+      - crates/pos-plugin-host/**
+      - crates/pos-plugin-publisher/**
+      - crates/pos-plugin-release/**
       - crates/pos-plugin-supervisor/**
       - crates/pos-reference/**
       - crates/pos-runtime/**
       - crates/pos-state/**
       - crates/pos-store/**
-      - fixtures/conformance/non-interference/**
+      - crates/pos-time/**
+      - fixtures/conformance/**
+      - plugins/agent/src/lib.rs
+      - plugins/agent/src/protocol.rs
+      - plugins/agent/src/provider.rs
+      - plugins/agent/src/provider_driver.rs
+      - plugins/agent/src/reducer.rs
+      - plugins/agent/src/replay.rs
+      - plugins/community/wit/pigloros-plugin.wit
+      - plugins/entities/rule-agent/src/lib.rs
+      - plugins/entities/rule-agent/src/reducer.rs
+      - plugins/eval/**
+      - plugins/geo/**
+      - plugins/ledger/**
+      - plugins/observations/synthetic/src/lib.rs
+      - plugins/observations/synthetic/src/reducer.rs
+      - plugins/persona/**
+      - plugins/society/**
+      - plugins/world/**
       - scripts/qemu-non-interference.sh
       - scripts/check_non_interference_qemu.py
       - scripts/test_check_non_interference_qemu.py
