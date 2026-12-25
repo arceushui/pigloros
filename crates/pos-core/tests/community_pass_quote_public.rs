@@ -1301,8 +1301,8 @@ fn the_capacity_table_follows_from_the_pass_demand() -> TestResult {
         (3, [64, 57, 32, 15]),
         (9, [22, 21, 10, 4]),
     ] {
-        let one = 2 + 10 * members + 8 * members;
-        let fork = 3 + 10 * members + 2 * 8 * members;
+        let one = 2 + 10 * members + 10 * members;
+        let fork = 3 + 10 * members + 2 * 10 * members;
         let column = |contexts, fixed, observation| Column {
             contexts,
             fixed,
@@ -1321,11 +1321,11 @@ fn the_capacity_table_follows_from_the_pass_demand() -> TestResult {
             .collect::<Fallible<Vec<_>>>()?;
         assert_eq!(observed, expected, "n = {members}");
     }
-    // With one pending F_p at a time only n = 9, E = 500 changes, to 5.
-    for (members, expected) in [(9, 5), (3, 15)] {
+    // With one pending F_p at a time no row changes.
+    for (members, expected) in [(9, 4), (3, 15)] {
         let single = Column {
             contexts: 2,
-            fixed: 3 + 10 * members + 2 * 8 * members,
+            fixed: 3 + 10 * members + 2 * 10 * members,
             reserves: 1,
             observation: prefix_of_500,
         };

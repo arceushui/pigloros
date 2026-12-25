@@ -5,19 +5,18 @@
 //! ```text
 //! [ "CPI1", 1, report_digest, attestation_object, subject_object, profile_digest,
 //!   fixture_bundle_object, evaluator_object, evaluator_release_object, limitations_object,
-//!   [trust_policy_object, ...],
-//!   [trust_snapshot_object, ...], signer_key_id, [claim_layer, ...], evidence_class,
-//!   lifecycle_ceiling, record_digest ]
+//!   build_provenance_object, trust_policy_object, signer_key_id, [claim_layer, ...],
+//!   evidence_class, lifecycle_ceiling, record_digest ]
 //! ```
 //!
-//! The trust policy objects are the CTP1 chain, oldest first, and the trust snapshot objects the
-//! distinct TPS1 snapshots it binds, in chain order. The claim layers are strictly
+//! The trust policy object is the newest CTP1 at publication; earlier policies are reached by
+//! its links and each names its own TPS1 snapshot. The claim layers are strictly
 //! ascending CPF1 wire codes. The only evidence class is Local-relaxation engineering
 //! evidence and the only lifecycle ceiling is Candidate, so a Stable or hosted label cannot be
 //! represented. The record is a store-internal format, not a wire value of the conformance
 //! records.
 
-use super::{PublishedObjectKindV1, PublishedObjectV1, MAX_PUBLISHED_TRUST_POLICIES_V1};
+use super::{PublishedObjectKindV1, PublishedObjectV1};
 use crate::{
     ClaimLayerV1, ConformanceGovernanceErrorV1 as Error, GovernanceEncoder, GovernanceRecordV1,
 };
@@ -73,8 +72,8 @@ pub struct ConformancePublicationIndexV1 {
     pub evaluator_object: [u8; 32],
     pub evaluator_release_object: [u8; 32],
     pub limitations_object: [u8; 32],
-    pub trust_policy_objects: Vec<[u8; 32]>,
-    pub trust_snapshot_objects: Vec<[u8; 32]>,
+    pub build_provenance_object: [u8; 32],
+    pub trust_policy_object: [u8; 32],
     pub signer_key_id: [u8; 32],
     pub claim_layers: Vec<ClaimLayerV1>,
     pub evidence_class: EvidenceClassV1,
@@ -113,18 +112,12 @@ impl ConformancePublicationIndexV1 {
         crate::governance_decode(bytes)
     }
 
-    /// Whether it names one to the maximum trust policies, and one to as many trust snapshots.
-    fn has_bounded_trust_objects(&self) -> bool {
-        let policies = self.trust_policy_objects.len();
-        (1..=MAX_PUBLISHED_TRUST_POLICIES_V1).contains(&policies)
-            && (1..=policies).contains(&self.trust_snapshot_objects.len())
-    }
-
     /// Every object the entry names, in publication order: the attestation, the four bound
-    /// subjects, the evaluator release, the limitations, the CTP1 chain and its TPS1 snapshots.
+    /// subjects, the evaluator release, the limitations, the build provenance and the CTP1
+    /// policy.
     pub(crate) fn objects(&self) -> Vec<PublishedObjectV1> {
         let object = |kind, name| PublishedObjectV1 { kind, name };
-        [
+        vec![
             object(
                 PublishedObjectKindV1::ReportAttestation,
                 self.attestation_object,
@@ -144,19 +137,12 @@ impl ConformancePublicationIndexV1 {
                 self.evaluator_release_object,
             ),
             object(PublishedObjectKindV1::Limitations, self.limitations_object),
+            object(
+                PublishedObjectKindV1::BuildProvenance,
+                self.build_provenance_object,
+            ),
+            object(PublishedObjectKindV1::TrustPolicy, self.trust_policy_object),
         ]
-        .into_iter()
-        .chain(
-            self.trust_policy_objects
-                .iter()
-                .map(|name| object(PublishedObjectKindV1::TrustPolicy, *name)),
-        )
-        .chain(
-            self.trust_snapshot_objects
-                .iter()
-                .map(|name| object(PublishedObjectKindV1::TrustSnapshot, *name)),
-        )
-        .collect()
     }
 }
 
@@ -183,8 +169,8 @@ impl GovernanceRecordV1 for ConformancePublicationIndexV1 {
         encoder.bytes(&self.evaluator_object);
         encoder.bytes(&self.evaluator_release_object);
         encoder.bytes(&self.limitations_object);
-        encoder.digests(&self.trust_policy_objects);
-        encoder.digests(&self.trust_snapshot_objects);
+        encoder.bytes(&self.build_provenance_object);
+        encoder.bytes(&self.trust_policy_object);
         encoder.bytes(&self.signer_key_id);
         encoder.open_array(self.claim_layers.len());
         for layer in &self.claim_layers {
@@ -197,8 +183,8 @@ impl GovernanceRecordV1 for ConformancePublicationIndexV1 {
     fn decode_body(body: Vec<Value>, record_digest: [u8; 32]) -> Result<Self, Error> {
         let [report, attestation, subject, profile, bundle, evaluator, rest @ ..] =
             crate::governance_fields::<14>(body)?;
-        let [release, limitations, policies, snapshots, signer, layers, class, ceiling] = rest;
-        let [report_digest, attestation_object, subject_object, profile_digest, fixture_bundle_object, evaluator_object, evaluator_release_object, limitations_object] =
+        let [release, limitations, provenance, policy, signer, layers, class, ceiling] = rest;
+        let [report_digest, attestation_object, subject_object, profile_digest, fixture_bundle_object, evaluator_object, evaluator_release_object, limitations_object, build_provenance_object, trust_policy_object] =
             fixed_digests([
                 report,
                 attestation,
@@ -208,6 +194,8 @@ impl GovernanceRecordV1 for ConformancePublicationIndexV1 {
                 evaluator,
                 release,
                 limitations,
+                provenance,
+                policy,
             ])?;
         Ok(Self {
             report_digest,
@@ -218,8 +206,8 @@ impl GovernanceRecordV1 for ConformancePublicationIndexV1 {
             evaluator_object,
             evaluator_release_object,
             limitations_object,
-            trust_policy_objects: crate::governance_digests(policies)?,
-            trust_snapshot_objects: crate::governance_digests(snapshots)?,
+            build_provenance_object,
+            trust_policy_object,
             signer_key_id: crate::governance_fixed(signer)?,
             claim_layers: crate::governance_array(layers)?
                 .iter()
@@ -239,7 +227,7 @@ impl GovernanceRecordV1 for ConformancePublicationIndexV1 {
     }
 
     fn check(&self) -> Result<(), Error> {
-        if !self.has_bounded_trust_objects() || self.claim_layers.is_empty() {
+        if self.claim_layers.is_empty() {
             Err(Error::FieldOutOfBounds)
         } else if crate::strictly_ordered(&self.claim_layers) {
             Ok(())

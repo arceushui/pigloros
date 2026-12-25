@@ -1,8 +1,5 @@
 //! Exact closed metadata framing is separate from authenticated/current use.
 
-#[path = "support/community_nonce_properties.rs"]
-pub mod nonce_properties;
-
 use ciborium::value::Value;
 use pos_core::community_lifecycle::{
     CommunityArtifactHeaderInputV1 as HeaderInput, CommunityArtifactHeaderV1 as Header,
@@ -74,7 +71,7 @@ fn fields(value: &mut Value) -> Fallible<&mut Vec<Value>> {
 
 #[test]
 fn exact_native_envelope_domain_and_borrowed_original_nested_ranges() -> TestResult {
-    nonce_properties::check(any::<[u8; 12]>(), |nonce| {
+    crate::nonce_properties::check(any::<[u8; 12]>(), |nonce| {
         let scope = scope_bytes()?;
         let envelope = envelope(header(&scope)?, nonce)?;
         let metadata = Metadata::new(Schema::Nmp1, &scope, &envelope)?;
@@ -107,7 +104,7 @@ fn exact_native_envelope_domain_and_borrowed_original_nested_ranges() -> TestRes
 
 #[test]
 fn whitelist_is_exactly_the_31_accepted_native_metadata_schemas() -> TestResult {
-    nonce_properties::check(any::<[u8; 12]>(), |nonce| {
+    crate::nonce_properties::check(any::<[u8; 12]>(), |nonce| {
         let scope = scope_bytes()?;
         let envelope = envelope(header(&scope)?, nonce)?;
         for (expected_schema, magic) in [
@@ -176,7 +173,7 @@ fn whitelist_is_exactly_the_31_accepted_native_metadata_schemas() -> TestResult 
 
 #[test]
 fn header_requires_exact_control_anchor_and_scope_with_no_deadline_extension() -> TestResult {
-    nonce_properties::check(any::<[u8; 12]>(), |nonce| {
+    crate::nonce_properties::check(any::<[u8; 12]>(), |nonce| {
         let scope = scope_bytes()?;
         let original = header(&scope)?;
         for substitute in [
@@ -241,7 +238,7 @@ fn header_requires_exact_control_anchor_and_scope_with_no_deadline_extension() -
 
 #[test]
 fn full_ciphertext_and_scope_limits_fit_the_native_wrapper() -> TestResult {
-    nonce_properties::check(any::<[u8; 12]>(), |nonce| {
+    crate::nonce_properties::check(any::<[u8; 12]>(), |nonce| {
         use pos_core::community_lifecycle::{
             CommunityScopeMemberV1, MAX_COMMUNITY_SCOPE_MEMBERS_V1,
         };
@@ -282,7 +279,7 @@ fn full_ciphertext_and_scope_limits_fit_the_native_wrapper() -> TestResult {
 
 #[test]
 fn complete_wrapper_rejects_malformed_nested_or_outer_framing() -> TestResult {
-    nonce_properties::check(any::<[u8; 12]>(), |nonce| {
+    crate::nonce_properties::check(any::<[u8; 12]>(), |nonce| {
         let scope = scope_bytes()?;
         let envelope = envelope(header(&scope)?, nonce)?;
         assert!(Metadata::new(Schema::Nmp1, b"invalid", &envelope).is_err());

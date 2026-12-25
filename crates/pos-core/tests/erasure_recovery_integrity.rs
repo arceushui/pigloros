@@ -8,12 +8,7 @@ use std::collections::BTreeMap;
 
 use ciborium::value::Value;
 
-#[path = "support/coordinator.rs"]
-pub mod coordinator_support;
-#[path = "support/erasure.rs"]
-pub mod erasure_support;
-
-use coordinator_support::{
+use crate::coordinator_support::{
     PublicCoordinatorFault, PublicCoordinatorOperation, PublicCoordinatorPort,
     PublicCoordinatorPortConfig, ATTEMPT_ADMITTED_INVENTORY_FIELD,
     ATTEMPT_EFFECTIVE_INVENTORY_FIELD, ATTEMPT_OUTCOME_FIELD, ATTEMPT_RECEIPT_PROVENANCE_FIELD,
@@ -28,7 +23,7 @@ use coordinator_support::{
     OBLIGATION_SET_POLICY_FIELD, OBLIGATION_SET_REFERENCES_FIELD, OBLIGATION_SET_TRUST_FIELD,
     SCOPE_COMMITMENT_TARGET_CLOSURE_FIELD, SCOPE_NODE_EXTENSION_FIELD,
 };
-use erasure_support::{
+use crate::erasure_support::{
     obligation as fixture_obligation, reference, replay_target as target,
     request as fixture_request, retry_admission as fixture_retry_admission, RequestFixtureInput,
     RetryAdmissionFixture,

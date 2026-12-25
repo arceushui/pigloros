@@ -148,7 +148,7 @@ fn the_installation_sums_equal_the_r13_3_floor_for_every_roster() -> TestResult 
     // R13.3 and I145: the target, registration and edge sums of the
     // minimum pass repeated 64 times equal an independent rebuild, for every
     // admissible roster and at any State limit; at the roster maximum the
-    // targets are 3,910 of the 3,968 under the community line.
+    // targets are 3,916 of the 3,968 under the community line.
     let key = ImplementationKeyV1::new("plugin-a".into(), "host-v1".into(), hash(11))?;
     for members in 1_u64..=3 {
         let entries: Vec<String> = (0..members).map(|index| format!("entry-{index}")).collect();
@@ -162,7 +162,7 @@ fn the_installation_sums_equal_the_r13_3_floor_for_every_roster() -> TestResult 
                 // cut, 64 passes of 9n + 3 rows and F_p, two targets a row.
                 targets: 2
                     + 2 * 5 * members
-                    + 8 * members
+                    + 10 * members
                     + 2 * 3
                     + 64 * 2 * (9 * members + 3)
                     + 2 * (members + 1),
@@ -170,12 +170,12 @@ fn the_installation_sums_equal_the_r13_3_floor_for_every_roster() -> TestResult 
                 edges: 6 * members + 1 + 64 * 11 * members,
             };
             assert_eq!(installed.lifetime, rebuilt);
-            assert_eq!(installed.lifetime.targets, 394 + 1172 * members);
+            assert_eq!(installed.lifetime.targets, 394 + 1174 * members);
         }
     }
     const {
-        assert!(394 + 1172 * 3 <= COMMUNITY_ERASURE_TARGET_LINE_V1);
-        assert!(394 + 1172 * 4 > COMMUNITY_ERASURE_TARGET_LINE_V1);
+        assert!(394 + 1174 * 3 <= COMMUNITY_ERASURE_TARGET_LINE_V1);
+        assert!(394 + 1174 * 4 > COMMUNITY_ERASURE_TARGET_LINE_V1);
     }
     Ok(())
 }
