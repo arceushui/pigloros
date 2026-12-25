@@ -307,7 +307,7 @@ impl ResidentKeyHolder {
                 })
                 .collect(),
             confirmed_number: host.confirmed_copy.map(|note| note.number),
-            copy_begun: !stands_in(&self.content),
+            stands_in: stands_in(&self.content),
             backup: host.backup.is_some(),
         }
     }
@@ -649,10 +649,11 @@ impl ResidentKeyHolder {
     }
 
     /// While the file stands in for a confirmed copy, a new entry is held as
-    /// soon as it is written.
+    /// soon as it is written, unless the last look found a copy that isn't
+    /// ours.
     fn hold_as_stand_in(&self, next: &mut ResidentKeyFileV1, now: WallTime) {
         let added = next.shared.log.len() > self.content.shared.log.len();
-        if added && stands_in(next) {
+        if added && stands_in(next) && !self.copies.foreign() {
             next.host.first_held.push(ResidentFirstHeldV1 {
                 number: self.content.shared.number + 1,
                 time: now,

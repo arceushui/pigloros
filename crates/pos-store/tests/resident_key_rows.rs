@@ -8,11 +8,12 @@ use pos_core::{
     ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactStateV1,
     ArtifactTransitionRuleV1, CanonicalBytes, CoreError, EntityId, ErasureArtifactClassV1,
     ErasureContainmentGateV1, ErasureReferenceV1, ErasureReplayClaimV1, EventDraft, EventId,
-    EventStore, Hash, Kind, RegisteredArtifactV1, ReplayClaimEvaluatorV1, ResidentFileNoteV1,
-    ResidentGrantRefV1, ResidentGrantStandingV1, ResidentHolderV1, ResidentKeyAssignmentV1,
-    ResidentKeyRowV1, ResidentKeyStateV1, ResidentKeyStoreErrorV1, ResidentKeyStorePortV1,
-    ResidentLogGrantV1, ResidentNotedFileV1, ResidentStartActionsV1, ResidentStartFactsV1,
-    ResidentStartQueryV1, ResidentWithdrawnV1, TimelineId, WallTime,
+    EventStore, Hash, Kind, RegisteredArtifactV1, ReplayClaimEvaluatorV1,
+    ResidentDestructionReasonV1, ResidentFileNoteV1, ResidentGrantRefV1, ResidentGrantStandingV1,
+    ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyRowV1, ResidentKeyStateV1,
+    ResidentKeyStoreErrorV1, ResidentKeyStorePortV1, ResidentLogGrantV1, ResidentLoggedErasureV1,
+    ResidentNotedFileV1, ResidentStartActionsV1, ResidentStartFactsV1, ResidentStartQueryV1,
+    ResidentWithdrawnV1, TimelineId, WallTime,
 };
 use pos_store::{export_timeline_own, memory::MemoryStore, sqlite::SqliteStore};
 use rusqlite::Connection;
@@ -30,6 +31,9 @@ type Stores = Vec<(&'static str, Box<dyn Store>)>;
 
 use ResidentHolderV1::{Gateway, Inference};
 use ResidentKeyStateV1::{Active, Destroyed, DestructionPending};
+
+/// The highest time of a store that has noted none.
+const UNREAD: WallTime = WallTime::from_micros(0);
 
 const EXPORT_DIGEST: ErasureReferenceV1 = ErasureReferenceV1::from_digest([181; 32]);
 
@@ -67,6 +71,8 @@ fn rows() -> [ResidentKeyRowV1; 4] {
         kept_out_of_copy,
         state: Active,
         lost: false,
+        reason: None,
+        highest_time_read: UNREAD,
     };
     [
         row(
@@ -92,11 +98,25 @@ fn rows() -> [ResidentKeyRowV1; 4] {
 }
 
 fn assign(store: &mut dyn Store, row: ResidentKeyRowV1) -> Result<(), ResidentKeyStoreErrorV1> {
-    store.assign_resident_key(row.key_id, row.assignment, row.kept_out_of_copy)
+    store.assign_resident_key(row.key_id, row.assignment, row.kept_out_of_copy, UNREAD)
 }
 
 fn assign_all(store: &mut dyn Store) -> Result<(), ResidentKeyStoreErrorV1> {
     rows().iter().rev().try_for_each(|row| assign(store, *row))
+}
+
+const fn retention(room: u8) -> ResidentDestructionReasonV1 {
+    ResidentDestructionReasonV1::RetentionEnding(entity(room))
+}
+
+/// End the retention of `room`, which leaves its keys pending, and finish one.
+fn destroy(
+    store: &mut dyn Store,
+    room: u8,
+    key_id: [u8; 16],
+) -> Result<(), ResidentKeyStoreErrorV1> {
+    store.end_resident_room_retention(entity(room))?;
+    store.finish_resident_key_destruction(key_id)
 }
 
 const fn noted(byte: u8, number: Option<NonZeroU64>) -> ResidentNotedFileV1 {
@@ -139,16 +159,17 @@ fn a_row_of_each_role_is_read_back_by_id_and_by_holder() -> TestResult {
 fn a_state_only_moves_forward() -> TestResult {
     for (name, mut store) in stores()? {
         assign_all(&mut *store)?;
-        for state in [Active, DestructionPending, DestructionPending] {
-            store.advance_resident_key([4; 16], state)?;
-        }
         assert_eq!(
-            store.advance_resident_key([4; 16], Active),
-            Err(ResidentKeyStoreErrorV1::BackwardState),
+            store.finish_resident_key_destruction([4; 16]),
+            Err(ResidentKeyStoreErrorV1::NoDestructionReason),
             "{name}"
         );
+        assert_eq!(store.resident_key([4; 16])?, Some(rows()[3]), "{name}");
+        store.end_resident_room_retention(entity(21))?;
+        store.begin_resident_key_destruction([4; 16], retention(21))?;
         let pending = ResidentKeyRowV1 {
             state: DestructionPending,
+            reason: Some(retention(21)),
             ..rows()[3]
         };
         assert_eq!(
@@ -156,55 +177,140 @@ fn a_state_only_moves_forward() -> TestResult {
             [pending],
             "{name}"
         );
-        store.advance_resident_key([4; 16], Destroyed)?;
-        store.advance_resident_key([3; 16], Destroyed)?;
-        for earlier in [Active, DestructionPending] {
+        store.finish_resident_key_destruction([4; 16])?;
+        store.finish_resident_key_destruction([4; 16])?;
+        store.begin_resident_key_destruction([4; 16], retention(21))?;
+        let destroyed = ResidentKeyRowV1 {
+            state: Destroyed,
+            ..pending
+        };
+        assert_eq!(store.resident_key([4; 16])?, Some(destroyed), "{name}");
+        assert_eq!(
+            store.begin_resident_key_destruction([4; 16], retention(13)),
+            Err(ResidentKeyStoreErrorV1::Conflict),
+            "{name}"
+        );
+        // A lost row has no reason, and none moves it back.
+        store.record_resident_key_lost([3; 16])?;
+        assert_eq!(
+            store.begin_resident_key_destruction([3; 16], retention(13)),
+            Err(ResidentKeyStoreErrorV1::BackwardState),
+            "{name}"
+        );
+        for refused in [
+            store.begin_resident_key_destruction([9; 16], retention(21)),
+            store.finish_resident_key_destruction([9; 16]),
+        ] {
+            assert_eq!(refused, Err(ResidentKeyStoreErrorV1::NotFound), "{name}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_reason_that_is_not_noted_for_the_key_is_refused() -> TestResult {
+    for (name, mut store) in stores()? {
+        assign_all(&mut *store)?;
+        store.end_resident_room_retention(entity(90))?;
+        // Key 2 is of room 12, whose retention has not ended.
+        let reasons = [
+            retention(90),
+            retention(12),
+            ResidentDestructionReasonV1::GrantEnding(withdrawn(1, 0).grant),
+            ResidentDestructionReasonV1::Erasure(EXPORT_DIGEST),
+        ];
+        for reason in reasons {
             assert_eq!(
-                store.advance_resident_key([4; 16], earlier),
-                Err(ResidentKeyStoreErrorV1::BackwardState),
+                store.begin_resident_key_destruction([2; 16], reason),
+                Err(ResidentKeyStoreErrorV1::NoDestructionReason),
                 "{name}"
             );
         }
-        let destroyed = store.resident_keys(Gateway, Destroyed)?;
-        let ids: Vec<[u8; 16]> = destroyed.iter().map(|row| row.key_id).collect();
-        assert_eq!(ids, [[3; 16], [4; 16]], "{name}");
-        assert_eq!(
-            store.advance_resident_key([9; 16], Destroyed),
-            Err(ResidentKeyStoreErrorV1::NotFound),
-            "{name}"
-        );
+        assert_eq!(store.resident_key([2; 16])?, Some(rows()[1]), "{name}");
     }
     Ok(())
+}
+
+#[test]
+fn a_damaged_reason_record_is_no_reason() -> TestResult {
+    let directory = tempdir()?;
+    let path = directory.path().join("resident.sqlite3");
+    let mut store = open(&path)?;
+    assign_all(&mut store)?;
+    let grant = withdrawn(1, 0).grant;
+    let key = [
+        grant.timeline.inner().to_bytes(),
+        grant.event.inner().to_bytes(),
+    ]
+    .concat();
+    // The record kind of the ended grants is 4.
+    Connection::open(&path)?.execute(
+        "INSERT INTO resident_records (kind, record_key, record) VALUES (4, ?1, x'ff')",
+        [key],
+    )?;
+    assert_eq!(
+        store.begin_resident_key_destruction(
+            [4; 16],
+            ResidentDestructionReasonV1::GrantEnding(grant)
+        ),
+        Err(ResidentKeyStoreErrorV1::Damaged)
+    );
+    assert_eq!(store.resident_key([4; 16])?, Some(rows()[3]));
+    Ok(())
+}
+
+#[test]
+fn the_debug_form_of_a_file_note_shows_no_id() {
+    let note = ResidentFileNoteV1 {
+        logged_erasures: vec![ResidentLoggedErasureV1 {
+            request: EXPORT_DIGEST,
+            person: entity(14),
+            time: WallTime::from_micros(9),
+        }],
+        logged_grants: vec![withdrawn(1, 0).grant],
+        ..file(1, NonZeroU64::new(5))
+    };
+    assert_eq!(
+        format!("{note:?}"),
+        "ResidentFileNoteV1 { number: Some(5), logged_erasures: 1, logged_grants: 1, .. }"
+    );
 }
 
 #[test]
 fn a_row_is_erased_only_once_destroyed() -> TestResult {
     for (name, mut store) in stores()? {
         assign_all(&mut *store)?;
-        for state in [Active, DestructionPending] {
-            store.advance_resident_key([2; 16], state)?;
-            assert_eq!(
-                store.erase_resident_key([2; 16]),
-                Err(ResidentKeyStoreErrorV1::NotDestroyed),
-                "{name}"
-            );
-        }
-        store.advance_resident_key([2; 16], Destroyed)?;
+        assert_eq!(
+            store.erase_resident_key([2; 16]),
+            Err(ResidentKeyStoreErrorV1::NotDestroyed),
+            "{name}"
+        );
+        store.end_resident_room_retention(entity(12))?;
+        assert_eq!(
+            store.erase_resident_key([2; 16]),
+            Err(ResidentKeyStoreErrorV1::NotDestroyed),
+            "{name}"
+        );
+        store.finish_resident_key_destruction([2; 16])?;
         assert!(store.resident_key([2; 16])?.is_some(), "{name}");
         store.erase_resident_key([2; 16])?;
         assert_eq!(store.resident_key([2; 16])?, None, "{name}");
         store.erase_resident_key([2; 16])?;
         assert!(store.resident_key([3; 16])?.is_some(), "{name}");
         // The key id stays taken.
+        let again = ResidentKeyRowV1 {
+            assignment: rows()[2].assignment,
+            ..rows()[1]
+        };
         assert_eq!(
-            assign(&mut *store, rows()[1]),
+            assign(&mut *store, again),
             Err(ResidentKeyStoreErrorV1::Conflict),
             "{name}"
         );
         assert_eq!(store.resident_key([2; 16])?, None, "{name}");
         // A key id that never had a row is free.
         store.erase_resident_key([9; 16])?;
-        store.assign_resident_key([9; 16], rows()[1].assignment, false)?;
+        store.assign_resident_key([9; 16], rows()[2].assignment, false, UNREAD)?;
     }
     Ok(())
 }
@@ -248,7 +354,7 @@ fn a_person_key_row_is_not_assigned_alone() -> TestResult {
     let person_key = ResidentKeyAssignmentV1::PersonData { person: entity(15) };
     for (name, mut store) in stores()? {
         assert_eq!(
-            store.assign_resident_key([5; 16], person_key, false),
+            store.assign_resident_key([5; 16], person_key, false, UNREAD),
             Err(ResidentKeyStoreErrorV1::NeedsKeyRegistry),
             "{name}"
         );
@@ -324,13 +430,14 @@ fn rows_and_noted_files_persist_across_a_reopen() -> TestResult {
     {
         let mut store = open(&path)?;
         assign_all(&mut store)?;
-        store.advance_resident_key([4; 16], Destroyed)?;
+        destroy(&mut store, 21, [4; 16])?;
         store.note_resident_key_file(Gateway, &file(1, NonZeroU64::new(5)))?;
         store.note_resident_key_file(Gateway, &file(2, None))?;
     }
     let store = open(&path)?;
     let destroyed = ResidentKeyRowV1 {
         state: Destroyed,
+        reason: Some(retention(21)),
         ..rows()[3]
     };
     assert_eq!(store.resident_key([4; 16])?, Some(destroyed));
@@ -449,20 +556,22 @@ fn actions(destroyed: Vec<[u8; 16]>, lost: Vec<[u8; 16]>) -> ResidentStartAction
 fn a_lost_key_is_destroyed_and_marked() -> TestResult {
     for (name, mut store) in stores()? {
         assign_all(&mut *store)?;
-        store.advance_resident_key([2; 16], DestructionPending)?;
+        store.end_resident_room_retention(entity(12))?;
         for key_id in [[1; 16], [2; 16], [2; 16]] {
             store.record_resident_key_lost(key_id)?;
         }
-        for row in &rows()[..2] {
+        let [first, second, ..] = rows();
+        for (row, reason) in [(first, None), (second, Some(retention(12)))] {
             let lost = ResidentKeyRowV1 {
                 state: Destroyed,
                 lost: true,
-                ..*row
+                reason,
+                ..row
             };
             assert_eq!(store.resident_key(row.key_id)?, Some(lost), "{name}");
         }
-        store.advance_resident_key([1; 16], Destroyed)?;
-        store.advance_resident_key([3; 16], Destroyed)?;
+        store.finish_resident_key_destruction([1; 16])?;
+        destroy(&mut *store, 13, [3; 16])?;
         assert_eq!(
             store.record_resident_key_lost([3; 16]),
             Err(ResidentKeyStoreErrorV1::BackwardState),
@@ -510,42 +619,55 @@ fn a_rooms_retention_ends_once_with_its_remaining_keys() -> TestResult {
         person: entity(person),
     };
     for (name, mut store) in stores()? {
-        assert_eq!(store.end_resident_room_retention(room)?, None, "{name}");
         assign_all(&mut *store)?;
         for (byte, person) in [(7, 71), (8, 72), (9, 73)] {
-            store.assign_resident_key([byte; 16], in_room(person), false)?;
+            store.assign_resident_key([byte; 16], in_room(person), false, UNREAD)?;
         }
-        store.advance_resident_key([8; 16], DestructionPending)?;
-        store.advance_resident_key([9; 16], Destroyed)?;
-        let ended = store
-            .end_resident_room_retention(room)?
-            .ok_or("no retention end")?;
+        store.record_resident_key_lost([9; 16])?;
+        let ended = store.end_resident_room_retention(room)?;
         assert_eq!(ended.room, room, "{name}");
         assert_eq!(ended.keys, [[7; 16], [8; 16]], "{name}");
-        assert_eq!(
-            store.end_resident_room_retention(room)?,
-            Some(ended.clone()),
-            "{name}"
-        );
+        assert_eq!(store.end_resident_room_retention(room)?, ended, "{name}");
         let pending = store.resident_keys(Gateway, DestructionPending)?;
         let ids: Vec<[u8; 16]> = pending.iter().map(|row| row.key_id).collect();
         assert_eq!(ids, ended.keys, "{name}");
+        let reason = Some(ResidentDestructionReasonV1::RetentionEnding(room));
+        assert!(pending.iter().all(|row| row.reason == reason), "{name}");
         let after = facts(&*store, Gateway)?;
         assert_eq!(after.retentions, std::slice::from_ref(&ended), "{name}");
         assert_eq!(after.highest_time, ended.time, "{name}");
         assert_eq!(
-            store.assign_resident_key([10; 16], in_room(74), false),
+            store.assign_resident_key([10; 16], in_room(74), false, UNREAD),
             Err(ResidentKeyStoreErrorV1::RetentionEnded),
             "{name}"
         );
         assert_eq!(store.resident_key([10; 16])?, None, "{name}");
-        // A room whose keys are all destroyed has nothing to note.
-        store.advance_resident_key([2; 16], Destroyed)?;
-        assert_eq!(
-            store.end_resident_room_retention(entity(12))?,
-            None,
-            "{name}"
-        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_retention_end_is_noted_for_a_room_without_a_live_key() -> TestResult {
+    for (name, mut store) in stores()? {
+        assign_all(&mut *store)?;
+        destroy(&mut *store, 12, [2; 16])?;
+        for room in [entity(12), entity(90)] {
+            let ended = store.end_resident_room_retention(room)?;
+            assert_eq!((ended.room, ended.keys.len()), (room, 0), "{name}");
+            assert_eq!(store.end_resident_room_retention(room)?, ended, "{name}");
+            assert_eq!(
+                store.assign_resident_key(
+                    [10; 16],
+                    ResidentKeyAssignmentV1::RoomSpeech { room },
+                    false,
+                    UNREAD
+                ),
+                Err(ResidentKeyStoreErrorV1::RetentionEnded),
+                "{name}"
+            );
+        }
+        assert_eq!(store.resident_key([10; 16])?, None, "{name}");
+        assert_eq!(facts(&*store, Gateway)?.retentions.len(), 2, "{name}");
     }
     Ok(())
 }
@@ -579,6 +701,10 @@ fn memory_changes_no_row_when_a_retention_end_fails_part_way() -> TestResult {
     store.damage_resident_highest_time_for_test();
     assert_eq!(
         store.end_resident_room_retention(entity(13)),
+        Err(ResidentKeyStoreErrorV1::Damaged)
+    );
+    assert_eq!(
+        store.assign_resident_key([9; 16], rows()[1].assignment, false, UNREAD),
         Err(ResidentKeyStoreErrorV1::Damaged)
     );
     assert_eq!(store.resident_keys(Gateway, Active)?, rows()[1..]);

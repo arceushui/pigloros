@@ -353,7 +353,10 @@ fn a_second_holder_overwrites_nothing_and_makes_no_ready_key() -> TestResult {
     assert_eq!(looked.answer(), ResidentPlaceAnswerV1::Away);
     assert!(second.prepare_copy(&looked, days(1)).is_err());
     assert_eq!(second.make_keys()?, 0);
+    // Setting the place up doesn't either; the next look does.
     set_up(&mut second)?;
+    assert_eq!(second.make_keys()?, 0);
+    copy(&mut second, days(1))?.ok_or("not confirmed")?;
     assert_eq!(second.make_keys()?, 64);
     second.make_kept_out_key(ROOM)?;
     Ok(())
@@ -632,7 +635,7 @@ fn a_note_that_cant_be_written_keeps_the_sealed_bytes() -> TestResult {
         Some(ResidentKeyErrorV1::NotWritten)
     );
     assert!(holder.content.host.begun_copies.is_empty());
-    assert!(!holder.facts().copy_begun);
+    assert!(holder.facts().stands_in);
     assert_eq!(holder.status().job_out_since, None);
     assert_eq!(holder.status().next_copy_try, Some(a_minute_on()));
     assert!(copy(&mut holder, now())?.is_some());
@@ -683,12 +686,12 @@ fn the_key_file_stands_in_until_the_first_copy_is_begun() -> TestResult {
         .destroy(erasure(1, Vec::new())?, now(), now())?
         .ok_or("not final")?;
     assert_eq!(note.file.number, NonZeroU64::new(holder.facts().number));
-    assert!(!holder.facts().copy_begun);
+    assert!(holder.facts().stands_in);
 
     // From the note of the first copy on only a confirmed copy counts.
     let looked = look(&mut holder, now())?;
     let job = holder.prepare_copy(&looked, now())?.ok_or("no job")?;
-    assert!(holder.facts().copy_begun);
+    assert!(!holder.facts().stands_in);
     assert_eq!(holder.take_ready(ROOM)?, None);
     let after = holder.destroy(erasure(2, vec![key_id])?, now(), now())?;
     assert_eq!(after, None);
@@ -704,13 +707,56 @@ fn the_key_file_stands_in_until_the_first_copy_is_begun() -> TestResult {
     drop(job.run());
     drop(holder);
     let mut holder = again(&state, &place)?;
-    assert!(holder.facts().copy_begun);
+    assert!(!holder.facts().stands_in);
     assert_eq!(holder.take_ready(ROOM)?, None);
     assert_eq!(holder.status().deletions_not_final, 1);
     let confirmed = copy(&mut holder, now())?.ok_or("not confirmed")?;
     assert_eq!(confirmed.logged_erasures.len(), 2);
     assert_eq!(holder.status().deletions_not_final, 0);
     assert!(holder.take_ready(ROOM)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn a_copy_that_isnt_ours_leaves_new_deletions_not_final() -> TestResult {
+    let state = state()?;
+    let place = place()?;
+    let mut holder = with_place(&state, &place)?;
+    let before = holder.destroy(erasure(1, Vec::new())?, now(), now())?;
+    assert!(before.is_some());
+    put(&copy_path(&place), b"of another host")?;
+    let looked = look(&mut holder, now())?;
+    assert_eq!(looked.answer(), ResidentPlaceAnswerV1::NotOurs);
+    assert!(holder.prepare_copy(&looked, now()).is_err());
+    // No copy is begun, so only the look holds the deletion back.
+    assert!(holder.facts().stands_in);
+    let after = holder.destroy(erasure(2, Vec::new())?, now(), now())?;
+    assert_eq!(after, None);
+
+    // Pulling the disk out doesn't lift it, nor does setting the place up.
+    fs::remove_file(place.path().join("resident-keys.v1.place"))?;
+    fs::remove_file(copy_path(&place))?;
+    let looked = look(&mut holder, now())?;
+    assert_eq!(looked.answer(), ResidentPlaceAnswerV1::Away);
+    assert!(holder.prepare_copy(&looked, now()).is_err());
+    assert_eq!(holder.destroy(erasure(3, Vec::new())?, now(), now())?, None);
+    set_up(&mut holder)?;
+    assert_eq!(holder.destroy(erasure(4, Vec::new())?, now(), now())?, None);
+    assert_eq!(holder.status().deletions_not_final, 3);
+
+    // A look that finds no copy does. The note of the copy can't be written,
+    // so the file still stands in.
+    let looked = look(&mut holder, now())?;
+    assert_eq!(
+        looked.answer(),
+        ResidentPlaceAnswerV1::Empty { writable: true }
+    );
+    holder.hook = fail_at(Step::Written, 1);
+    assert!(holder.prepare_copy(&looked, now()).is_err());
+    let lifted = holder.destroy(erasure(5, Vec::new())?, now(), now())?;
+    assert!(lifted.is_some());
+    copy(&mut holder, now())?.ok_or("not confirmed")?;
+    assert_eq!(holder.status().deletions_not_final, 0);
     Ok(())
 }
 

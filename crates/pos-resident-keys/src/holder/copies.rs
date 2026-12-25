@@ -69,7 +69,8 @@ pub(super) struct Copies {
     out: Option<(Weak<()>, WallTime)>,
     sealed: Option<Sealed>,
     answer: Option<ResidentPlaceAnswerV1>,
-    /// The last look that reached a copy found one that isn't ours.
+    /// The last look that reached a copy found one that isn't ours. Only the
+    /// answer of a later look lifts this.
     foreign: bool,
     /// The wait after the last try, in microseconds, if it failed.
     wait: u64,
@@ -435,7 +436,6 @@ impl ResidentKeyHolder {
             })
             .map(|()| {
                 self.copies.answer = None;
-                self.copies.foreign = false;
                 self.copies.wait = 0;
                 self.copies.due_now();
             })

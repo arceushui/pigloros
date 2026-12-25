@@ -143,8 +143,8 @@ crate::resident_keys::resident_key_store_port!(MemoryStore);
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use pos_core::{
-        ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyRowV1, ResidentKeyStateV1,
-        ResidentKeyStorePortV1,
+        ResidentDestructionReasonV1, ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyRowV1,
+        ResidentKeyStateV1, ResidentKeyStorePortV1,
     };
 
     use super::*;
@@ -161,15 +161,19 @@ mod tests {
             kept_out_of_copy: false,
             state: ResidentKeyStateV1::Active,
             lost: false,
+            reason: None,
+            highest_time_read: WallTime::from_micros(0),
         };
         let mut bytes = Vec::new();
         assert!(ciborium::into_writer(&row, &mut bytes).is_ok());
         assert_eq!(store.resident_records.put(KEY, &row.key_id, &bytes), Ok(()));
         let refused = Err(ResidentKeyStoreErrorV1::NeedsKeyRegistry);
+        let reason = ResidentDestructionReasonV1::RetentionEnding(EntityId::new());
         assert_eq!(
-            store.advance_resident_key(row.key_id, ResidentKeyStateV1::DestructionPending),
+            store.begin_resident_key_destruction(row.key_id, reason),
             refused
         );
+        assert_eq!(store.finish_resident_key_destruction(row.key_id), refused);
         assert_eq!(store.record_resident_key_lost(row.key_id), refused);
         assert_eq!(store.erase_resident_key(row.key_id), refused);
         assert_eq!(store.resident_key(row.key_id), Ok(Some(row)));
@@ -185,6 +189,8 @@ mod tests {
             kept_out_of_copy: false,
             state: ResidentKeyStateV1::Active,
             lost: false,
+            reason: None,
+            highest_time_read: WallTime::from_micros(0),
         };
         let mut bytes = Vec::new();
         assert!(ciborium::into_writer(&row, &mut bytes).is_ok());

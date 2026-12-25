@@ -3,12 +3,13 @@ use ciborium::Value;
 use pos_core::{ResidentHolderV1, ResidentRoleV1, WallTime};
 
 use super::{
-    all, broken_shared_rules, bytes_of, entry, expected_error, hex, items, push, put, repeat, swap,
-    to_bytes, to_value, uint, vector_file, Change, TestResult, FILE_KEY, FILE_NONCE, T,
+    all, broken_shared_rules, bytes_of, entry, expected_error, file_nonce, hex, items, push, put,
+    repeat, swap, to_bytes, to_value, uint, vector_file, Change, TestResult, FILE_KEY, T,
 };
 use crate::resident::key_file::{
-    decode_shared, encode_shared, ResidentCopyNoteV1, ResidentDeletionV1, ResidentKeyEntryV1,
-    ResidentKeyFileV1, ResidentLogEntryV1, MAX_RESIDENT_KEYS, MAX_RESIDENT_KEY_FILE_BYTES,
+    decode_shared, encode_shared, ResidentCopyNoteV1, ResidentDeletionV1, ResidentFirstHeldV1,
+    ResidentKeyEntryV1, ResidentKeyFileV1, ResidentLogEntryV1, MAX_RESIDENT_KEYS,
+    MAX_RESIDENT_KEY_FILE_BYTES,
 };
 use crate::resident::keys::ResidentKeyV1;
 use crate::resident::ResidentErrorV1;
@@ -21,17 +22,18 @@ fn open(bytes: &[u8]) -> Result<ResidentKeyFileV1, ResidentErrorV1> {
 
 /// Encrypts any plaintext as `RKE1`, to show what a reader refuses.
 fn encrypt(holder: u64, plaintext: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let nonce = file_nonce()?;
     let mut value = vec![
         Value::Bytes(b"RKE1".to_vec()),
         uint(1),
         uint(holder),
-        Value::Bytes(FILE_NONCE.to_vec()),
+        Value::Bytes(nonce.to_vec()),
     ];
     let associated_data = to_bytes(&Value::Array(value.clone()))?;
     let mut sealed = plaintext.to_vec();
     let tag = Aes256GcmSiv::new((&FILE_KEY).into())
         .encrypt_inout_detached(
-            (&FILE_NONCE).into(),
+            (&nonce).into(),
             &associated_data,
             sealed.as_mut_slice().into(),
         )
@@ -59,7 +61,7 @@ fn the_key_file_matches_the_published_vector() -> TestResult {
     assert_eq!(encode_shared(&file.shared).len(), 420);
     let plaintext = file.plaintext()?;
     assert_eq!(plaintext.len(), 694);
-    let sealed = file.seal_with_nonce(&FILE_KEY, &FILE_NONCE)?;
+    let sealed = file.seal_with_nonce(&FILE_KEY, &file_nonce()?)?;
     assert_eq!(sealed.len(), 734);
     assert_eq!(file.encoded_len(), 734);
     assert_eq!(
@@ -107,7 +109,7 @@ fn lists_are_written_in_order_whatever_order_they_are_given_in() -> TestResult {
 
 #[test]
 fn every_changed_byte_of_the_key_file_is_refused() -> TestResult {
-    let sealed = vector_file()?.seal_with_nonce(&FILE_KEY, &FILE_NONCE)?;
+    let sealed = vector_file()?.seal_with_nonce(&FILE_KEY, &file_nonce()?)?;
     for index in 0..sealed.len() {
         for change in 1..=u8::MAX {
             let mut changed = sealed.clone();
@@ -131,7 +133,7 @@ fn every_changed_byte_of_the_key_file_is_refused() -> TestResult {
 #[test]
 fn the_key_file_is_bound_to_its_key_and_holder() -> TestResult {
     let file = vector_file()?;
-    let sealed = file.seal_with_nonce(&FILE_KEY, &FILE_NONCE)?;
+    let sealed = file.seal_with_nonce(&FILE_KEY, &file_nonce()?)?;
     let other_key = ResidentKeyFileV1::open(&sealed, &[0xc2; 32], ResidentHolderV1::Gateway);
     assert!(matches!(
         other_key,
@@ -478,7 +480,7 @@ fn short_content_is_refused() -> TestResult {
 
 #[test]
 fn a_broken_envelope_of_the_key_file_is_refused() -> TestResult {
-    let sealed = vector_file()?.seal_with_nonce(&FILE_KEY, &FILE_NONCE)?;
+    let sealed = vector_file()?.seal_with_nonce(&FILE_KEY, &file_nonce()?)?;
     let text = || Value::Text("x".to_owned());
     let encoding = ResidentErrorV1::InvalidEncoding;
     let cases: Vec<(Change, ResidentErrorV1)> = vec![
@@ -660,6 +662,34 @@ fn the_counted_length_reserves_one_note_for_each_unnoted_number() -> TestResult 
     assert_eq!(file.counted_len(), file.encoded_len());
     file.host.first_held.clear();
     assert_eq!(file.counted_len(), file.encoded_len() + 38);
+
+    let entry = file.shared.log[0].clone();
+    file.shared.log = [2, 3, 3, 4, 5, 5, 5]
+        .map(|number| ResidentLogEntryV1 {
+            number,
+            ..entry.clone()
+        })
+        .to_vec();
+    // The noted numbers, and how many log numbers are left without a note.
+    let cases: [(&[u64], usize); 6] = [
+        (&[], 4),
+        (&[2], 3),
+        (&[5], 3),
+        (&[2, 3], 2),
+        (&[2, 3, 5], 1),
+        (&[2, 3, 4, 5], 0),
+    ];
+    for (noted, unnoted) in cases {
+        file.host.first_held = noted
+            .iter()
+            .map(|&number| ResidentFirstHeldV1 {
+                number,
+                time: WallTime::from_micros(T),
+            })
+            .collect();
+        let expected = file.encoded_len() + 19 * unnoted;
+        assert_eq!(file.counted_len(), expected, "{noted:?}");
+    }
     Ok(())
 }
 

@@ -3,7 +3,7 @@
 //! A record holds an assignment, a note or a time, never a key. The records
 //! live outside every Timeline, so no export reads them.
 
-use std::num::NonZeroU64;
+use std::{fmt, num::NonZeroU64};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use thiserror::Error;
@@ -35,6 +35,14 @@ pub enum ResidentKeyStoreErrorV1 {
     NotRepeated,
     #[error("the room's retention has ended")]
     RetentionEnded,
+    #[error("no recorded reason covers the key's destruction")]
+    NoDestructionReason,
+    #[error("the grant's permission has ended")]
+    GrantEnded,
+    #[error("the person was erased after the given time was read")]
+    ErasedSince,
+    #[error("the given time is above the store's highest time")]
+    TimeNotRead,
     #[error("stored resident key record is damaged")]
     Damaged,
     #[error("resident key records are unavailable")]
@@ -275,6 +283,17 @@ pub enum ResidentKeyStateV1 {
     Destroyed,
 }
 
+/// The recorded reason that a key is destroyed for.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum ResidentDestructionReasonV1 {
+    /// A frozen erasure of the row's person, by its request.
+    Erasure(ErasureReferenceV1),
+    /// The noted ending of the grant that the row serves.
+    GrantEnding(ResidentGrantRefV1),
+    /// The noted end of the retention of the row's room.
+    RetentionEnding(EntityId),
+}
+
 /// The one row of one key.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ResidentKeyRowV1 {
@@ -285,6 +304,12 @@ pub struct ResidentKeyRowV1 {
     pub state: ResidentKeyStateV1,
     /// Whether the key was lost rather than destroyed on purpose.
     pub lost: bool,
+    /// Why the row was made `destruction-pending`, also once it is destroyed.
+    /// A row that never was pending has none.
+    pub reason: Option<ResidentDestructionReasonV1>,
+    /// The store's highest time that the caller read before it assigned the
+    /// key. An erasure covers the key only if it froze at a higher one.
+    pub highest_time_read: WallTime,
 }
 
 /// A key file id that the store has noted for a holder.
@@ -305,13 +330,25 @@ pub struct ResidentLoggedErasureV1 {
 }
 
 /// A holder's key file as noted, with what its confirmed copy holds.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct ResidentFileNoteV1 {
     /// The file id and the number of the last confirmed copy.
     pub file: ResidentNotedFileV1,
     pub logged_erasures: Vec<ResidentLoggedErasureV1>,
     /// The grants whose ends the confirmed copy holds.
     pub logged_grants: Vec<ResidentGrantRefV1>,
+}
+
+/// The debug form counts the logged entries and shows no id.
+impl fmt::Debug for ResidentFileNoteV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResidentFileNoteV1")
+            .field("number", &self.file.number)
+            .field("logged_erasures", &self.logged_erasures.len())
+            .field("logged_grants", &self.logged_grants.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// A permission that the log ends and whose grant the store does not hold.
@@ -436,7 +473,8 @@ pub struct ResidentStartActionsV1 {
     pub holder: ResidentHolderV1,
     /// The greatest time in the key file's log, or zero.
     pub highest_time: WallTime,
-    /// Keys whose rows become `destroyed`.
+    /// Keys whose rows become `destroyed`, from any state. The key file's
+    /// deletion log is the reason, so the store asks for no recorded one.
     pub destroyed: Vec<[u8; 16]>,
     /// Keys to record as lost.
     pub lost: Vec<[u8; 16]>,
@@ -468,35 +506,69 @@ impl ResidentRecordV1 for ResidentRetentionEndV1 {}
 pub trait ResidentKeyStorePortV1 {
     /// Store the row of a newly assigned key, which is active.
     ///
+    /// `highest_time_read` is [`Self::resident_highest_time`] as the caller
+    /// read it before it checked the person and before it read anything that
+    /// the key will protect. A person's key is refused if a frozen erasure of
+    /// their private data has a higher time, with or without its receipt. The
+    /// check of the person stays the caller's: the store can't verify it or
+    /// the order of the read.
+    ///
     /// # Errors
     /// Returns [`ResidentKeyStoreErrorV1::ZeroId`] for a key id of zeros,
     /// [`ResidentKeyStoreErrorV1::NeedsKeyRegistry`] for a person key,
     /// [`ResidentKeyStoreErrorV1::Conflict`] for a key id that was accepted
-    /// before, also if its row is erased since, and
+    /// before, also if its row is erased since,
     /// [`ResidentKeyStoreErrorV1::RetentionEnded`] for a room whose retention
-    /// ending is noted.
+    /// ending is noted, [`ResidentKeyStoreErrorV1::GrantEnded`] for a memory
+    /// key of a grant whose ending is noted,
+    /// [`ResidentKeyStoreErrorV1::TimeNotRead`] for a time above the store's
+    /// highest one and [`ResidentKeyStoreErrorV1::ErasedSince`] for a person
+    /// erased since that time.
     fn assign_resident_key(
         &mut self,
         key_id: [u8; 16],
         assignment: ResidentKeyAssignmentV1,
         kept_out_of_copy: bool,
+        highest_time_read: WallTime,
     ) -> Result<(), ResidentKeyStoreErrorV1>;
 
-    /// Move a key's state forward. Naming its present state changes nothing.
+    /// Make a key `destruction-pending` for a reason that the store has
+    /// recorded, and keep that reason in its row.
+    ///
+    /// An erasure covers a key if it is frozen, of private subject data, of
+    /// the row's person and has a time above the row's. A grant ending covers the key that serves the grant,
+    /// and the end of a room's retention the keys of the room. A row has one
+    /// reason: naming it again changes nothing.
+    ///
+    /// # Errors
+    /// Returns [`ResidentKeyStoreErrorV1::NotFound`] without a row,
+    /// [`ResidentKeyStoreErrorV1::NeedsKeyRegistry`] for a person key,
+    /// [`ResidentKeyStoreErrorV1::Conflict`] for a row with another reason,
+    /// [`ResidentKeyStoreErrorV1::BackwardState`] for a row that was destroyed
+    /// without one and [`ResidentKeyStoreErrorV1::NoDestructionReason`] if the
+    /// store has not recorded the named reason or it does not cover the key.
+    fn begin_resident_key_destruction(
+        &mut self,
+        key_id: [u8; 16],
+        reason: ResidentDestructionReasonV1,
+    ) -> Result<(), ResidentKeyStoreErrorV1>;
+
+    /// Record a `destruction-pending` key as `destroyed`. A destroyed key
+    /// stays as it is.
     ///
     /// # Errors
     /// Returns [`ResidentKeyStoreErrorV1::NotFound`] without a row,
     /// [`ResidentKeyStoreErrorV1::NeedsKeyRegistry`] for a person key and
-    /// [`ResidentKeyStoreErrorV1::BackwardState`] for an earlier state.
-    fn advance_resident_key(
+    /// [`ResidentKeyStoreErrorV1::NoDestructionReason`] for an active key.
+    fn finish_resident_key_destruction(
         &mut self,
         key_id: [u8; 16],
-        state: ResidentKeyStateV1,
     ) -> Result<(), ResidentKeyStoreErrorV1>;
 
     /// Record a key as lost and its row as `destroyed`.
     ///
-    /// Recording a lost key again changes nothing.
+    /// A lost key is gone already, so it needs no reason. Recording it again
+    /// changes nothing.
     ///
     /// # Errors
     /// Returns [`ResidentKeyStoreErrorV1::NotFound`] without a row,
@@ -561,6 +633,13 @@ pub trait ResidentKeyStorePortV1 {
         holder: ResidentHolderV1,
     ) -> Result<Vec<ResidentNotedFileV1>, ResidentKeyStoreErrorV1>;
 
+    /// The highest time of the store: every freeze and ending that it has
+    /// noted is at or below it.
+    ///
+    /// # Errors
+    /// Returns the errors of any read.
+    fn resident_highest_time(&self) -> Result<WallTime, ResidentKeyStoreErrorV1>;
+
     /// Raise the highest time to `time`. It never goes down.
     ///
     /// # Errors
@@ -594,8 +673,9 @@ pub trait ResidentKeyStorePortV1 {
     /// Take away the note of an erasure to be repeated, once another has
     /// repeated it. A missing note stays missing.
     ///
-    /// Another erasure repeats it if it is of the same person and class, was
-    /// not frozen when the note was written, and has its first receipt.
+    /// Another erasure repeats it if it is of the same person and class, has
+    /// its first receipt, and was not frozen when the note was written or
+    /// froze at a time above the logged one.
     ///
     /// # Errors
     /// Returns [`ResidentKeyStoreErrorV1::NotRepeated`] while no erasure does.
@@ -604,19 +684,20 @@ pub trait ResidentKeyStorePortV1 {
         request: ErasureReferenceV1,
     ) -> Result<(), ResidentKeyStoreErrorV1>;
 
-    /// End a room's retention: its rows that are not destroyed become
-    /// `destruction-pending`, and the time of the ending is noted with their
-    /// key ids.
+    /// End a room's retention: its active rows become `destruction-pending`
+    /// for that end, and the time of the ending is noted with the ids of its
+    /// keys that are not destroyed. A row that is pending keeps its reason.
     ///
-    /// A room whose ending is noted keeps the first one. A room without such a
-    /// key has nothing to note.
+    /// A room whose ending is noted keeps the first one. The ending of a room
+    /// without such a key is noted with no key id, so that no key is assigned
+    /// to it later.
     ///
     /// # Errors
     /// Returns the errors of any write.
     fn end_resident_room_retention(
         &mut self,
         room: EntityId,
-    ) -> Result<Option<ResidentRetentionEndV1>, ResidentKeyStoreErrorV1>;
+    ) -> Result<ResidentRetentionEndV1, ResidentKeyStoreErrorV1>;
 
     /// Append the `consent.revoked.v1` that ends a `remember` grant and note
     /// that ending, in one transaction.

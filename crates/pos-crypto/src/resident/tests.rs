@@ -29,10 +29,16 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 /// The vectors' time T, in microseconds.
 const T: u64 = 1_800_000_000_000_000;
 const FILE_KEY: [u8; 32] = [0xc1; 32];
-const FILE_NONCE: [u8; 12] = [0xf1; 12];
 const SIGNING_SEED: [u8; 32] = [0xd1; 32];
 const COPY_DIGEST: &str = "8500ae8eea70fb0b196054c2b86cef2f828718decae5db2bac0dfa01bcf1de7d";
 const REQUEST_DIGEST: &str = "0d1441251bad59080c1b3b33f1a6210a41ece4d651a1d967463b5de2423cc0b5";
+
+/// The nonce of the published key file vector, kept as vector data.
+fn file_nonce() -> Result<[u8; 12], serde_json::Error> {
+    serde_json::from_slice(include_bytes!(
+        "../../tests/vectors/resident-key-file-nonce.json"
+    ))
+}
 
 fn hex(text: &str) -> Vec<u8> {
     let digits: Vec<u8> = text

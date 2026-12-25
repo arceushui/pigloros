@@ -60,7 +60,7 @@ fn exchanges() -> [Exchange; 5] {
         get(format!("/v1/me/exports/{UNKNOWN}"), StatusCode::NOT_FOUND),
         get(
             format!("/v1/me/exports/{UNKNOWN}/members/0"),
-            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
         ),
         get(
             format!("/v1/timelines/{UNKNOWN}/events"),
@@ -110,7 +110,8 @@ fn write_resident_records(directory: &std::path::Path, path: &str) -> TestResult
     let room = entity(0xB2);
     let person = entity(0xC3);
     let assignment = ResidentKeyAssignmentV1::PersonSpeech { room, person };
-    store.assign_resident_key([0xA1; 16], assignment, false)?;
+    let read = store.resident_highest_time()?;
+    store.assign_resident_key([0xA1; 16], assignment, false, read)?;
     store.note_resident_key_file(
         ResidentHolderV1::Gateway,
         &ResidentFileNoteV1 {
@@ -138,7 +139,7 @@ fn write_resident_records(directory: &std::path::Path, path: &str) -> TestResult
     })?;
     let refusals = [
         store
-            .assign_resident_key([0xA1; 16], assignment, true)
+            .assign_resident_key([0xA1; 16], assignment, true, read)
             .err(),
         store.erase_resident_key([0xA1; 16]).err(),
     ];

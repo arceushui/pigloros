@@ -2,9 +2,9 @@
 //! starting again.
 
 use pos_core::{
-    local_erasure_request_v1, ErasureErrorV1, EventId, ResidentEndedGrantV1,
-    ResidentErasureClassV1, ResidentErasureIdentityV1, ResidentRepeatV1, ResidentRetentionEndV1,
-    ResidentRoleV1, TimelineId,
+    local_erasure_request_v1, ErasureErrorV1, EventId, ResidentDestructionReasonV1,
+    ResidentEndedGrantV1, ResidentErasureClassV1, ResidentErasureIdentityV1, ResidentRepeatV1,
+    ResidentRetentionEndV1, ResidentRoleV1, TimelineId,
 };
 use ulid::Ulid;
 
@@ -140,7 +140,7 @@ fn file() -> ResidentFileFactsV1 {
         keys: Vec::new(),
         log: Vec::new(),
         confirmed_number: Some(4),
-        copy_begun: true,
+        stands_in: false,
         backup: true,
     }
 }
@@ -187,6 +187,8 @@ fn row(n: u8, assignment: ResidentKeyAssignmentV1, state: ResidentKeyStateV1) ->
         kept_out_of_copy: false,
         state,
         lost: false,
+        reason: None,
+        highest_time_read: at(0),
     }
 }
 
@@ -194,8 +196,36 @@ fn active(n: u8) -> ResidentKeyRowV1 {
     row(n, speech(0x55), ResidentKeyStateV1::Active)
 }
 
+/// A row that waits to be destroyed, with no recorded reason.
 fn pending(n: u8, assignment: ResidentKeyAssignmentV1) -> ResidentKeyRowV1 {
     row(n, assignment, ResidentKeyStateV1::DestructionPending)
+}
+
+fn because(row: ResidentKeyRowV1, reason: ResidentDestructionReasonV1) -> ResidentKeyRowV1 {
+    ResidentKeyRowV1 {
+        reason: Some(reason),
+        ..row
+    }
+}
+
+fn for_erasure(
+    row: ResidentKeyRowV1,
+    n: u8,
+    person: u8,
+) -> Result<ResidentKeyRowV1, ErasureErrorV1> {
+    identity(n, person)
+        .map(|identity| because(row, ResidentDestructionReasonV1::Erasure(identity.request)))
+}
+
+fn for_grant(row: ResidentKeyRowV1, n: u8) -> ResidentKeyRowV1 {
+    because(row, ResidentDestructionReasonV1::GrantEnding(grant(n)))
+}
+
+fn for_retention(row: ResidentKeyRowV1, room: u8) -> ResidentKeyRowV1 {
+    because(
+        row,
+        ResidentDestructionReasonV1::RetentionEnding(entity(room)),
+    )
 }
 
 fn check(
@@ -341,7 +371,7 @@ fn only_an_active_row_without_a_key_and_an_entry_is_lost() {
     store.keys = vec![
         active(1),
         active(2),
-        pending(3, speech(0x55)),
+        for_retention(pending(3, speech(0x55)), 0x55),
         row(4, speech(0x55), ResidentKeyStateV1::Destroyed),
         ResidentKeyRowV1 {
             kept_out_of_copy: true,
@@ -385,12 +415,12 @@ fn unfinished() -> Result<(ResidentFileFactsV1, ResidentStartFactsV1), ErasureEr
     };
     store.keys = vec![
         active(1),
-        pending(2, memory(0x66, 1)),
-        pending(3, person_speech),
-        pending(4, speech(0x77)),
+        for_grant(pending(2, memory(0x66, 1)), 1),
+        for_erasure(pending(3, person_speech), 1, 0x66)?,
+        for_retention(pending(4, speech(0x77)), 0x77),
         row(5, speech(0x55), ResidentKeyStateV1::Destroyed),
         active(6),
-        pending(7, person_data),
+        for_erasure(pending(7, person_data), 1, 0x66)?,
     ];
     store.erasures = vec![frozen(1, 0x66, Some(100))?];
     store.ended_grants = vec![ending(1, 0x66, 90, false)];
@@ -407,7 +437,7 @@ fn missing_entries_are_written_and_their_keys_finished_on_both_sides() -> TestRe
     let (facts, store) = unfinished()?;
     let plan = plan(facts, &store)?;
     let entries = vec![
-        (erased(1, 0x66, vec![key(2), key(3), key(7)])?, at(100)),
+        (erased(1, 0x66, vec![key(3), key(7)])?, at(100)),
         (
             ended(1, 0x66, Some(key(2)), ResidentEndCauseV1::Revoked),
             at(90),
@@ -614,7 +644,7 @@ fn held_entries_are_noted_with_the_file_and_without_a_backup_its_number() -> Tes
     let facts = ResidentFileFactsV1 {
         backup: false,
         confirmed_number: None,
-        copy_begun: false,
+        stands_in: true,
         log: vec![logged(7, erased(1, 0x66, Vec::new())?, true)],
         ..file()
     };
@@ -650,8 +680,8 @@ fn new_log_of(holder: ResidentHolderV1) -> Result<Vec<ResidentLogEntryV1>, Erasu
     ];
     store.keys = vec![
         active(9),
-        pending(2, memory(0x66, 1)),
-        pending(3, memory(0x44, 2)),
+        for_grant(pending(2, memory(0x66, 1)), 1),
+        for_grant(pending(3, memory(0x44, 2)), 2),
     ];
     store.ended_grants = vec![ending(1, 0x66, 70, true), ending(2, 0x44, 80, true)];
     store.withdrawn = vec![ResidentWithdrawnV1 {
@@ -743,17 +773,25 @@ fn a_withdrawal_at_the_time_of_an_erasure_is_noted() -> TestResult {
 }
 
 #[test]
-fn an_ended_grant_gets_its_entry_while_unlogged_or_its_key_is_pending() -> TestResult {
+fn an_ended_grant_gets_its_entry_while_unlogged_or_its_key_is_left() -> TestResult {
     let facts = ResidentFileFactsV1 {
-        keys: vec![in_file(2, true), in_file(3, true)],
+        keys: vec![in_file(2, true), in_file(3, true), in_file(4, true)],
         ..file()
     };
     let mut store = store();
     store.keys = vec![
         row(2, memory(0x66, 1), ResidentKeyStateV1::Active),
-        pending(3, memory(0x44, 2)),
+        for_grant(pending(3, memory(0x44, 2)), 2),
+        // A stop left this one active; the other is destroyed already.
+        row(4, memory(0x33, 3), ResidentKeyStateV1::Active),
+        row(5, memory(0x22, 4), ResidentKeyStateV1::Destroyed),
     ];
-    store.ended_grants = vec![ending(1, 0x66, 90, false), ending(2, 0x44, 91, true)];
+    store.ended_grants = vec![
+        ending(1, 0x66, 90, false),
+        ending(2, 0x44, 91, true),
+        ending(3, 0x33, 92, true),
+        ending(4, 0x22, 93, true),
+    ];
     let plan = plan(facts, &store)?;
     let cause = ResidentEndCauseV1::Revoked;
     assert_eq!(
@@ -761,6 +799,7 @@ fn an_ended_grant_gets_its_entry_while_unlogged_or_its_key_is_pending() -> TestR
         [
             (ended(1, 0x66, Some(key(2)), cause), at(90)),
             (ended(2, 0x44, Some(key(3)), cause), at(91)),
+            (ended(3, 0x33, Some(key(4)), cause), at(92)),
         ]
     );
     Ok(())
@@ -806,7 +845,7 @@ fn an_ended_grant_without_a_key_is_logged_with_its_cause() -> TestResult {
 fn until_a_copy_is_begun_the_file_is_noted_with_its_own_number() -> TestResult {
     let facts = ResidentFileFactsV1 {
         confirmed_number: None,
-        copy_begun: false,
+        stands_in: true,
         ..file()
     };
     assert_eq!(plan(facts, &store())?.store.file.file, noted(FILE, 5));
@@ -819,50 +858,123 @@ fn until_a_copy_is_begun_the_file_is_noted_with_its_own_number() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn a_row_waiting_to_be_destroyed_needs_a_reason() -> TestResult {
-    let room = entity(0x55);
-    let person = entity(0x66);
-    let damage = Some(Refusal::ResidentStoreDamaged);
-    let assignments = [
-        speech(0x55),
-        memory(0x66, 1),
-        ResidentKeyAssignmentV1::PersonSpeech { room, person },
-        ResidentKeyAssignmentV1::PersonData { person },
-    ];
-    for assignment in assignments {
-        let mut store = store();
-        store.keys = vec![pending(9, assignment)];
-        // Reasons for other keys, grants and people are none.
-        store.retentions = vec![ResidentRetentionEndV1 {
-            room,
-            time: at(1),
-            keys: vec![key(8)],
-        }];
-        store.ended_grants = vec![ending(2, 0x66, 90, true)];
-        store.erasures = vec![frozen(1, 0x22, Some(5))?];
-        assert_eq!(check(file(), &store).err(), damage);
+/// A store that holds one reason of each kind.
+fn reasons() -> Result<ResidentStartFactsV1, ErasureErrorV1> {
+    let retention = ResidentRetentionEndV1 {
+        room: entity(0x55),
+        time: at(1),
+        keys: vec![key(9)],
+    };
+    frozen(3, 0x66, Some(30)).map(|erasure| ResidentStartFactsV1 {
+        erasures: vec![erasure],
+        ended_grants: vec![ending(1, 0x66, 20, true)],
+        retentions: vec![retention],
+        ..store()
+    })
+}
 
-        // The end of the room's retention, or the key file's log, is one.
-        let mut retained_store = store.clone();
-        retained_store.retentions[0].keys = vec![key(9)];
-        assert!(check(file(), &retained_store).is_ok());
-        let logs_it = ResidentFileFactsV1 {
-            log: vec![logged(10, retained(0x55, vec![key(9)]), false)],
-            ..file()
-        };
-        assert!(check(logs_it, &store).is_ok());
+/// What a start says to a row that waits to be destroyed.
+fn waiting(
+    row: ResidentKeyRowV1,
+    store: &ResidentStartFactsV1,
+    log: Vec<ResidentLogFactV1>,
+) -> Option<Refusal> {
+    let store = ResidentStartFactsV1 {
+        keys: vec![row],
+        ..store.clone()
+    };
+    check(ResidentFileFactsV1 { log, ..file() }, &store).err()
+}
+
+#[test]
+fn a_row_waiting_to_be_destroyed_needs_a_valid_reason_or_an_entry() -> TestResult {
+    let damage = Some(Refusal::ResidentStoreDamaged);
+    let store = reasons()?;
+    let served = || pending(9, memory(0x66, 1));
+    let erasable = for_erasure(served(), 3, 0x66)?;
+    let fitting = [
+        for_retention(pending(9, speech(0x55)), 0x55),
+        for_grant(served(), 1),
+        erasable,
+    ];
+    for row in fitting {
+        assert_eq!(waiting(row, &store, Vec::new()), None);
     }
-    // The end of its grant is one for a memory key.
-    let mut ended_store = store();
-    ended_store.keys = vec![pending(9, memory(0x66, 1))];
-    ended_store.ended_grants = vec![ending(1, 0x66, 90, true)];
-    assert!(check(file(), &ended_store).is_ok());
-    // An erasure of its person is one for a person's key.
-    let mut erased_store = store();
-    erased_store.keys = vec![pending(9, ResidentKeyAssignmentV1::PersonData { person })];
-    erased_store.erasures = vec![frozen(1, 0x66, Some(5))?];
-    assert!(check(file(), &erased_store).is_ok());
+
+    let other_digest = ResidentKeyAssignmentV1::Memory {
+        room: entity(0x55),
+        person: entity(0x66),
+        grant: grant(1),
+        grant_digest: Hash::from_bytes([1; 32]),
+    };
+    let unfitting = [
+        pending(9, speech(0x55)),
+        // Another room, and an ending that isn't noted.
+        for_retention(pending(9, speech(0x77)), 0x55),
+        for_retention(pending(9, speech(0x77)), 0x77),
+        // Another grant, another digest and a key that serves none.
+        for_grant(pending(9, memory(0x66, 2)), 2),
+        for_grant(pending(9, memory(0x66, 2)), 1),
+        for_grant(pending(9, other_digest), 1),
+        for_grant(pending(9, speech(0x55)), 1),
+        // An erasure that the store lacks, of another person, of a key for no
+        // person and from before the key.
+        for_erasure(served(), 4, 0x66)?,
+        for_erasure(pending(9, memory(0x22, 1)), 3, 0x66)?,
+        for_erasure(pending(9, speech(0x55)), 3, 0x66)?,
+        ResidentKeyRowV1 {
+            highest_time_read: at(30),
+            ..erasable
+        },
+    ];
+    for row in unfitting {
+        assert_eq!(waiting(row, &store, Vec::new()), damage);
+    }
+
+    let mut shared = reasons()?;
+    shared.erasures[0].identity.class = ResidentErasureClassV1::ConsentedSharedData;
+    assert_eq!(waiting(erasable, &shared, Vec::new()), damage);
+    // An erasure without a time of its own covers nothing.
+    let mut untimed = reasons()?;
+    untimed.erasures[0].time = None;
+    let log = vec![logged(30, erased(3, 0x66, Vec::new())?, false)];
+    assert_eq!(waiting(erasable, &untimed, log), damage);
+
+    // A key that the log names is destroyed whatever its row says.
+    let log = vec![logged(10, retained(0x55, vec![key(9)]), false)];
+    assert_eq!(waiting(pending(9, speech(0x77)), &store, log), None);
+    Ok(())
+}
+
+#[test]
+fn a_waiting_key_goes_only_into_the_entry_of_its_reason() -> TestResult {
+    let mut store = store();
+    // Besides the erasure that the key waits for, the same person has one of
+    // shared data and one that was completed long ago.
+    let mut shared = frozen(2, 0x66, Some(20))?;
+    shared.identity.class = ResidentErasureClassV1::ConsentedSharedData;
+    let completed = ResidentStoredErasureV1 {
+        logged: true,
+        ..frozen(1, 0x66, Some(10))?
+    };
+    store.erasures = vec![completed, shared, frozen(3, 0x66, Some(30))?];
+    store.keys = vec![for_erasure(pending(2, memory(0x66, 1)), 3, 0x66)?];
+    store.ended_grants = vec![ending(1, 0x66, 90, false)];
+    let shared_entry = ResidentDeletionV1::Erasure {
+        person: shared.identity.person,
+        key_ids: Vec::new(),
+        erasure_id: shared.identity.erasure_id,
+        request_digest: shared.identity.request,
+        class: shared.identity.class,
+    };
+    assert_eq!(
+        plan(file(), &store)?.file.log,
+        [
+            (shared_entry, at(20)),
+            (erased(3, 0x66, vec![key(2)])?, at(30)),
+            (revoked(1, 0x66), at(90)),
+        ]
+    );
     Ok(())
 }
 
@@ -901,9 +1013,11 @@ fn an_erasure_that_a_later_one_repeated_is_not_asked_for_again() -> TestResult {
     let repeated = holding(frozen(2, 0x66, Some(20))?);
     let log = vec![first.clone(), second];
     assert!(asked_again(log.clone(), &repeated)?.is_empty());
-    // The log's time counts where it is the higher one.
+    // Only the store's own freeze time counts, not the log's.
     let early = holding(frozen(2, 0x66, Some(5))?);
-    assert!(asked_again(log.clone(), &early)?.is_empty());
+    assert_eq!(asked_again(log.clone(), &early)?, [id(1)]);
+    let untimed = holding(frozen(2, 0x66, None)?);
+    assert_eq!(asked_again(log.clone(), &untimed)?, [id(1)]);
     // A still older database asks again.
     assert_eq!(asked_again(log, &store())?, [id(1), id(2)]);
 
@@ -917,5 +1031,60 @@ fn an_erasure_that_a_later_one_repeated_is_not_asked_for_again() -> TestResult {
     for store in [equal, other_person, other_class, without_receipt] {
         assert_eq!(asked_again(vec![first.clone()], &store)?, [id(1)]);
     }
+    Ok(())
+}
+
+#[test]
+fn an_erasure_frozen_before_the_logged_one_does_not_repeat_it() -> TestResult {
+    // A database froze E3 at 50 and stopped before the log had it. An older
+    // one was put back, E1 was frozen at 100, and E3 was sent again with its
+    // old key and logged at 120. Then the first database came back.
+    let log = vec![
+        logged(100, erased(1, 0x66, Vec::new())?, true),
+        logged(120, erased(3, 0x66, Vec::new())?, true),
+    ];
+    let first_database = holding(frozen(3, 0x66, Some(50))?);
+    let asked = asked_again(log, &first_database)?;
+    assert_eq!(asked, [Ulid::from_bytes([1; 16])]);
+    Ok(())
+}
+
+#[test]
+fn a_note_is_ended_once_its_erasure_has_been_repeated() -> TestResult {
+    let note = ResidentRepeatNoteV1 {
+        identity: identity(1, 0x66)?,
+        time: at(10),
+    };
+    // What a start ends of this note, with the erasure that the store holds.
+    let ended = |erasure: ResidentStoredErasureV1,
+                 receipt: bool,
+                 frozen_then: bool|
+     -> Result<bool, Box<dyn std::error::Error>> {
+        let mut store = store();
+        store.repeats = vec![ResidentRepeatV1 {
+            note,
+            frozen_then: frozen_then
+                .then_some(erasure.identity.request)
+                .into_iter()
+                .collect(),
+        }];
+        store.erasures = vec![ResidentStoredErasureV1 { receipt, ..erasure }];
+        let ended = plan(file(), &store)?.repeated;
+        Ok(ended == [note.identity.request])
+    };
+
+    // Not frozen when the note was written, whatever its time.
+    assert!(ended(frozen(2, 0x66, Some(5))?, true, false)?);
+    assert!(ended(frozen(2, 0x66, None)?, true, false)?);
+    // Frozen then, but after the logged time.
+    assert!(ended(frozen(2, 0x66, Some(20))?, true, true)?);
+    // Neither, or no receipt, or another person or class.
+    assert!(!ended(frozen(2, 0x66, Some(10))?, true, true)?);
+    assert!(!ended(frozen(2, 0x66, None)?, true, true)?);
+    assert!(!ended(frozen(2, 0x66, Some(20))?, false, false)?);
+    assert!(!ended(frozen(2, 0x22, Some(20))?, true, false)?);
+    let mut other_class = frozen(2, 0x66, Some(20))?;
+    other_class.identity.class = ResidentErasureClassV1::ConsentedSharedData;
+    assert!(!ended(other_class, true, false)?);
     Ok(())
 }

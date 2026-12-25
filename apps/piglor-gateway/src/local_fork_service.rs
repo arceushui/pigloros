@@ -470,7 +470,7 @@ async fn serve_started(
     };
     let driver = LocalErasureDriverTaskV1::spawn(&gateway, erasure);
     let maintenance = spawn_receipt_maintenance(&gateway, held);
-    announce_listening(addr);
+    announce_listening(tcp.local_addr().unwrap_or(addr));
     let serve_result = axum::serve(tcp, app)
         .with_graceful_shutdown(shutdown_or_stale(shutdown, mode))
         .await;

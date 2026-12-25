@@ -7,12 +7,12 @@ use std::fmt;
 use std::num::NonZeroU64;
 
 use pos_core::{
-    EntityId, ErasureReferenceV1, Hash, ResidentEndCauseV1, ResidentEndedGrantV1,
-    ResidentErasureIdentityV1, ResidentFileNoteV1, ResidentGrantRefV1, ResidentGrantStandingV1,
-    ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyRowV1, ResidentKeyStateV1,
-    ResidentLogGrantV1, ResidentLoggedErasureV1, ResidentNotedFileV1, ResidentRepeatNoteV1,
-    ResidentStartActionsV1, ResidentStartFactsV1, ResidentStartQueryV1, ResidentStoredErasureV1,
-    ResidentWithdrawnV1, WallTime,
+    EntityId, ErasureReferenceV1, Hash, ResidentDestructionReasonV1, ResidentEndCauseV1,
+    ResidentEndedGrantV1, ResidentErasureClassV1, ResidentErasureIdentityV1, ResidentFileNoteV1,
+    ResidentGrantRefV1, ResidentGrantStandingV1, ResidentHolderV1, ResidentKeyAssignmentV1,
+    ResidentKeyRowV1, ResidentKeyStateV1, ResidentLogGrantV1, ResidentLoggedErasureV1,
+    ResidentNotedFileV1, ResidentRepeatNoteV1, ResidentStartActionsV1, ResidentStartFactsV1,
+    ResidentStartQueryV1, ResidentStoredErasureV1, ResidentWithdrawnV1, WallTime,
 };
 use pos_crypto::resident::key_file::{ResidentDeletionV1, ResidentLogEntryV1};
 use thiserror::Error;
@@ -85,6 +85,8 @@ pub struct ResidentStartPlanV1 {
     /// The erasures noted to be repeated that the Local Principal record
     /// lets someone ask for.
     pub askable: Vec<ErasureReferenceV1>,
+    /// The noted erasures that have been repeated: the store ends their notes.
+    pub repeated: Vec<ErasureReferenceV1>,
 }
 
 impl ResidentStartPlanV1 {
@@ -213,8 +215,8 @@ pub fn check_start(
         .map_or_else(|| Ok(Some(check.plan(holder))), Err)
 }
 
-/// Whether a frozen erasure has no time, or a key that waits to be destroyed
-/// has no reason, in the store and in the log.
+/// Whether a frozen erasure has no time in the store and in the log, or a key
+/// that waits to be destroyed has no valid reason and the log doesn't name it.
 fn damaged(facts: Option<&ResidentFileFactsV1>, store: &ResidentStartFactsV1) -> bool {
     let log = || facts.into_iter().flat_map(|facts| &facts.log);
     let logged: BTreeSet<ErasureReferenceV1> = log()
@@ -230,25 +232,31 @@ fn damaged(facts: Option<&ResidentFileFactsV1>, store: &ResidentStartFactsV1) ->
         .any(|erasure| erasure.time.is_none() && !logged.contains(&erasure.identity.request));
     let unexplained = store.keys.iter().any(|row| {
         row.state == ResidentKeyStateV1::DestructionPending
-            && !named.contains(&row.key_id)
             && !has_reason(row, store)
+            && !named.contains(&row.key_id)
     });
     untimed || unexplained
 }
 
-/// Whether the store holds why the key of a row is to be destroyed: an erasure
-/// of its person, the end of its grant or the end of its room's retention.
+/// Whether the store holds the reason that a row records and it fits the key:
+/// an erasure of the person's private data that froze after the key was asked
+/// for, the end of the grant that the key serves or of its room's retention.
 fn has_reason(row: &ResidentKeyRowV1, store: &ResidentStartFactsV1) -> bool {
-    let erased = row.assignment.person().is_some_and(|person| {
-        let mut erasures = store.erasures.iter();
-        erasures.any(|erasure| erasure.identity.person == person)
-    });
-    let ended = served_grant(row).is_some_and(|grant| {
-        let mut ended = store.ended_grants.iter();
-        ended.any(|ending| ending.grant == grant)
-    });
-    let mut retentions = store.retentions.iter();
-    erased || ended || retentions.any(|retention| retention.keys.contains(&row.key_id))
+    row.reason.is_some_and(|reason| match reason {
+        ResidentDestructionReasonV1::Erasure(request) => store.erasures.iter().any(|erasure| {
+            erasure.identity.request == request
+                && erasure.identity.class == ResidentErasureClassV1::PrivateSubjectData
+                && row.assignment.person() == Some(erasure.identity.person)
+                && erasure.time > Some(row.highest_time_read)
+        }),
+        ResidentDestructionReasonV1::GrantEnding(grant) => store.ended_grants.iter().any(|ended| {
+            ended.grant == grant && row.assignment.grant() == Some((grant, ended.grant_digest))
+        }),
+        ResidentDestructionReasonV1::RetentionEnding(room) => {
+            row.assignment.room() == Some(room)
+                && store.retentions.iter().any(|ending| ending.room == room)
+        }
+    })
 }
 
 /// What a start does with key rows.
@@ -359,11 +367,8 @@ impl<'a> Check<'a> {
             }
         }
         for retention in &self.store.retentions {
-            let key_ids: Vec<[u8; 16]> = pending
-                .iter()
-                .map(|row| row.key_id)
-                .filter(|id| retention.keys.contains(id))
-                .collect();
+            let reason = ResidentDestructionReasonV1::RetentionEnding(retention.room);
+            let key_ids = keys_for(&pending, reason);
             if !key_ids.is_empty() {
                 let deletion = ResidentDeletionV1::RetentionEnded {
                     room: retention.room,
@@ -383,10 +388,10 @@ impl<'a> Check<'a> {
             .copied()
             .collect();
         let rows = self.row_actions(&named);
-        let repeats = if holder == ResidentHolderV1::Gateway {
-            self.repeats()
+        let (repeats, repeated) = if holder == ResidentHolderV1::Gateway {
+            (self.repeats(), self.ended_repeats())
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         let askable = repeats
             .iter()
@@ -409,6 +414,7 @@ impl<'a> Check<'a> {
             with_registry: rows.with_registry,
             revoke,
             askable,
+            repeated,
         }
     }
 
@@ -537,41 +543,45 @@ impl<'a> Check<'a> {
             .log
             .iter()
             .filter_map(|fact| repeat_of(&fact.entry))
-            .filter(|note| !self.repeated(note) && known.insert(note.identity.request))
+            .filter(|note| !self.repeated(note, None) && known.insert(note.identity.request))
             .collect()
     }
 
-    /// Whether the store holds a later erasure of the same person and class
-    /// that has its first receipt.
-    fn repeated(&self, note: &ResidentRepeatNoteV1) -> bool {
+    /// The notes of erasures to be repeated that have been repeated, which a
+    /// stop between a receipt and the end of a note can leave behind.
+    fn ended_repeats(&self) -> Vec<ErasureReferenceV1> {
+        let noted = self.store.repeats.iter();
+        noted
+            .filter(|repeat| self.repeated(&repeat.note, Some(&repeat.frozen_then)))
+            .map(|repeat| repeat.note.identity.request)
+            .collect()
+    }
+
+    /// Whether the store holds an erasure of the same person and class with its
+    /// first receipt that it froze after the logged time, or that wasn't frozen
+    /// when the note was written.
+    fn repeated(
+        &self,
+        note: &ResidentRepeatNoteV1,
+        frozen_then: Option<&[ErasureReferenceV1]>,
+    ) -> bool {
         self.store.erasures.iter().any(|erasure| {
+            let since = frozen_then.is_some_and(|then| !then.contains(&erasure.identity.request));
             erasure.identity.person == note.identity.person
                 && erasure.identity.class == note.identity.class
                 && erasure.receipt
-                && self.later_time(erasure) > Some(note.time)
+                && (since || erasure.time > Some(note.time))
         })
-    }
-
-    /// The higher of the times that the store and the log have for an erasure.
-    fn later_time(&self, erasure: &ResidentStoredErasureV1) -> Option<WallTime> {
-        let request = Some(erasure.identity.request);
-        let logged = self
-            .facts
-            .log
-            .iter()
-            .filter(|fact| erasure_request(&fact.entry.deletion) == request)
-            .map(|fact| fact.entry.time);
-        erasure.time.into_iter().chain(logged).max()
     }
 
     /// The file and the number of its last confirmed copy, or until the first
     /// copy is begun its own, with what the store holds whose entries that
     /// copy holds.
     fn file_note(&self) -> ResidentFileNoteV1 {
-        let number = if self.facts.copy_begun {
-            self.facts.confirmed_number
-        } else {
+        let number = if self.facts.stands_in {
             Some(self.facts.number)
+        } else {
+            self.facts.confirmed_number
         };
         let held: Vec<&ResidentLogEntryV1> = self
             .facts
@@ -625,25 +635,30 @@ const fn served_grant(row: &ResidentKeyRowV1) -> Option<ResidentGrantRefV1> {
     }
 }
 
+/// The keys that wait to be destroyed for a reason.
+fn keys_for(pending: &[&ResidentKeyRowV1], reason: ResidentDestructionReasonV1) -> Vec<[u8; 16]> {
+    let rows = pending.iter().filter(|row| row.reason == Some(reason));
+    rows.map(|row| row.key_id).collect()
+}
+
 /// Adds the entry of an ended grant, with the key that served it, or without a
-/// key if none did. One noted as logged gets no entry without a key that is
-/// about to be destroyed.
+/// key. A key that is destroyed for another reason is left to that one. A grant
+/// noted as logged gets no entry without a key that isn't destroyed yet.
 fn add_ending(
     log: &mut Vec<ResidentLogEntryV1>,
     ended: &ResidentEndedGrantV1,
     rows: &[ResidentKeyRowV1],
     number: u64,
 ) {
-    let served: Vec<&ResidentKeyRowV1> = rows
+    let reason = Some(ResidentDestructionReasonV1::GrantEnding(ended.grant));
+    let mut key_ids: Vec<Option<[u8; 16]>> = rows
         .iter()
         .filter(|row| served_grant(row) == Some(ended.grant))
-        .collect();
-    let mut key_ids: Vec<Option<[u8; 16]>> = served
-        .iter()
-        .filter(|row| !ended.logged || row.state == ResidentKeyStateV1::DestructionPending)
+        .filter(|row| row.reason.is_none() || row.reason == reason)
+        .filter(|row| !ended.logged || row.state != ResidentKeyStateV1::Destroyed)
         .map(|row| Some(row.key_id))
         .collect();
-    if served.is_empty() && !ended.logged {
+    if key_ids.is_empty() && !ended.logged {
         key_ids.push(None);
     }
     for key_id in key_ids {
@@ -660,8 +675,8 @@ fn add_ending(
     }
 }
 
-/// Adds the entry of a frozen erasure, with the keys of its person that are
-/// about to be destroyed. One noted as logged gets no entry without such a key.
+/// Adds the entry of a frozen erasure, with the keys that are about to be
+/// destroyed for it. One noted as logged gets no entry without such a key.
 fn add_erasure(
     log: &mut Vec<ResidentLogEntryV1>,
     erasure: &ResidentStoredErasureV1,
@@ -669,11 +684,8 @@ fn add_erasure(
     number: u64,
 ) {
     let identity = erasure.identity;
-    let key_ids: Vec<[u8; 16]> = pending
-        .iter()
-        .filter(|row| row.assignment.person() == Some(identity.person))
-        .map(|row| row.key_id)
-        .collect();
+    let reason = ResidentDestructionReasonV1::Erasure(identity.request);
+    let key_ids = keys_for(pending, reason);
     if erasure.logged && key_ids.is_empty() {
         return;
     }

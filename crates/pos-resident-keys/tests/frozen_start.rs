@@ -24,9 +24,9 @@ use pos_core::{
     ErasureReplayClaimV1, ErasureRequestInputV1, ErasureRequestV1, ErasureRetryAdmissionV1,
     ErasureScopeCommitmentInputV1, ErasureScopeCommitmentV1, ErasureScopeExtensionV1,
     ErasureScopeV1, ErasureStateTransitionV1, ErasureVerifiedTopologyObservationV1,
-    LocalErasureAuthorizationV1, LocalErasureIdempotencyV1, ResidentHolderV1,
-    ResidentKeyAssignmentV1, ResidentKeyStateV1, ResidentKeyStorePortV1, ResidentRoleV1,
-    TimelineId, TimelineMeta, WallTime, ERASURE_MAX_INVENTORY_REQUESTS,
+    LocalErasureAuthorizationV1, LocalErasureIdempotencyV1, ResidentDestructionReasonV1,
+    ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyStateV1, ResidentKeyStorePortV1,
+    ResidentRoleV1, TimelineId, TimelineMeta, WallTime, ERASURE_MAX_INVENTORY_REQUESTS,
 };
 use pos_crypto::resident::key_file::ResidentDeletionV1;
 use pos_resident_keys::{
@@ -396,7 +396,8 @@ fn a_start_after_a_frozen_erasure_destroys_and_logs_the_persons_key() -> TestRes
         .ok_or("no ready key")?;
     let room = entity(0x55);
     let assignment = ResidentKeyAssignmentV1::PersonSpeech { room, person };
-    store.assign_resident_key(key, assignment, false)?;
+    let seen = store.resident_highest_time()?;
+    store.assign_resident_key(key, assignment, false, seen)?;
     holder.mark_handed_out(key)?;
     drop(store);
     drop(holder);
@@ -404,7 +405,8 @@ fn a_start_after_a_frozen_erasure_destroys_and_logs_the_persons_key() -> TestRes
     let request = freeze(path, person)?;
     let mut store = SqliteStore::open(path)?;
     // The erasure driver does this before the key goes.
-    store.advance_resident_key(key, ResidentKeyStateV1::DestructionPending)?;
+    let reason = ResidentDestructionReasonV1::Erasure(request);
+    store.begin_resident_key_destruction(key, reason)?;
 
     let mut holder = ResidentKeyHolder::open(config(directory.path()), file_key())?;
     let plan = start(&mut holder, &mut store)?;
