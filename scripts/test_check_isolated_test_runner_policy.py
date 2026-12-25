@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -607,16 +608,18 @@ def prepull_unsafe_edits() -> list[tuple[Path, str, str]]:
 def image_unsafe_edits() -> list[tuple[Path, str, str]]:
     """Edits to each runner that unpin the image, change its digest, take it
     from another registry, reassign it or let `docker run` pull."""
-    image = "ghcr.io/arceushui/pigloros/base/ubuntu@sha256:224a"
+    image = runpy.run_path(str(CHECKER))["ISOLATION_IMAGE_DEFINITION"].split("'")[1]
+    repository, digest = image.split("@sha256:")
+    other = ("1" if digest.startswith("0") else "0") + digest[1:]
     return [
         (runner, old, new)
         for runner in (PRIMARY_RUNNER, NET_ADMIN_RUNNER)
         for old, new in (
-            (image, "ghcr.io/arceushui/pigloros/base/ubuntu:latest@x"),
-            (image, "ghcr.io/arceushui/pigloros/base/ubuntu@sha256:324a"),
-            (image, "ubuntu@sha256:224a"),
-            (image, "docker.io/library/ubuntu@sha256:224a"),
-            (image, "public.ecr.aws/docker/library/ubuntu@sha256:224a"),
+            (image, f"{repository}:latest@x"),
+            (image, f"{repository}@sha256:{other}"),
+            (image, f"ubuntu@sha256:{digest}"),
+            (image, f"docker.io/library/ubuntu@sha256:{digest}"),
+            (image, f"public.ecr.aws/docker/library/ubuntu@sha256:{digest}"),
             ("set +e\n", "set +e\nISOLATION_IMAGE=ubuntu:24.04\n"),
             ("set +e\n", "set +e\nprintf -v ISOLATION_IMAGE ubuntu\n"),
             ("docker run --pull never ", "docker run "),

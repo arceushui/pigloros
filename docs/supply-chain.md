@@ -97,7 +97,9 @@ request changes every reference:
 
 - the two base images in the `Dockerfile`;
 - the `ubuntu` image of the two isolated test runners, whose digest
-  `scripts/check_isolated_test_runner_policy.py` also holds;
+  `scripts/check_isolated_test_runner_policy.py` also holds in
+  `ISOLATION_IMAGE_DEFINITION`, together with each runner's own SHA-256 in
+  `RUNNER_DIGESTS`;
 - the BuildKit builder image in `driver-opts` of the Buildx setup step of
   `ci.yml` and `deploy.yml`.
 
