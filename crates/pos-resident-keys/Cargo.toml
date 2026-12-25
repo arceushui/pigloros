@@ -20,6 +20,9 @@ zeroize = { workspace = true }
 rustix = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
+# The integration tests freeze real erasures through the coordinator host.
+pos-runtime = { path = "../pos-runtime", features = ["test-support"] }
+pos-store = { path = "../pos-store", features = ["sqlite", "test-support"] }
 tempfile = { workspace = true }
 ulid = { workspace = true }
 
