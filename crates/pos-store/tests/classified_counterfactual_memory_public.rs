@@ -10,14 +10,9 @@
 //! authority graph, a `FOP1` injected at an occupied `Seq`) live in the
 //! adapter's unit tests.
 
-#[path = "support/classified_fork_fixture.rs"]
-pub mod classified;
-#[path = "support/fae1_fixture.rs"]
-pub mod fae1;
-
 use std::sync::Arc;
 
-use classified::{
+use crate::classified::{
     batch, draft, empty_record, facts, hash, node_record, Authority, Fallible, Spec, FIRST_TICK,
     PARENT_CUT, TICK_KIND,
 };
@@ -332,12 +327,12 @@ fn a_session_that_is_not_live_is_unauthenticated_even_for_a_missing_fork() -> Fa
 #[test]
 fn an_imported_fork_is_an_invalid_request() -> Fallible<()> {
     let mut store = MemoryStore::new();
-    let source = fae1::World::new(fae1::Shape::EmptyClassified, false)?;
-    let built = source.build(&fae1::Spec::default())?;
+    let source = crate::fae1::World::new(crate::fae1::Shape::EmptyClassified, false)?;
+    let built = source.build(&crate::fae1::Spec::default())?;
     // Seeding the destination binds the open erasure gate.
     source.seed_destination(&mut store)?;
-    fae1::pin_policy(&mut store, &built.policy)?;
-    store.import_verified(&fae1::request_for(&source, &built))?;
+    crate::fae1::pin_policy(&mut store, &built.policy)?;
+    store.import_verified(&crate::fae1::request_for(&source, &built))?;
     let imported = source.child_at(0)?.id;
     store.publish_counterfactual_facts(imported, facts())?;
     // A live session and a valid permit, both for a local classified Fork.
@@ -346,7 +341,7 @@ fn an_imported_fork_is_an_invalid_request() -> Fallible<()> {
     let permit = authority.host_permit(&store, local)?;
     let lent = authority.lend(&permit);
     let spec = Spec {
-        head: fae1::PARENT_CUT,
+        head: crate::fae1::PARENT_CUT,
         ..Spec::new(imported)
     };
     let record = empty_record(FIRST_TICK, PROVISIONAL)?;

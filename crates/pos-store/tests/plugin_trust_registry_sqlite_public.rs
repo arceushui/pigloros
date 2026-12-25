@@ -3,9 +3,6 @@
 //! the `SQLite`-only clauses of S1 and restart retention.
 #![cfg(all(target_os = "linux", feature = "sqlite"))]
 
-#[path = "support/plugin_trust_registry_fixtures.rs"]
-pub mod fixtures;
-
 mod core_vectors {
     type Store = pos_store::sqlite::SqliteStore;
     include!("support/plugin_trust_registry_vectors_core.rs");
@@ -13,7 +10,9 @@ mod core_vectors {
 
 use std::sync::Arc;
 
-use fixtures::{activation, release_one, release_two, Env, Harness, RegistryError, TestResult};
+use crate::plugin_trust_registry_fixtures::{
+    activation, release_one, release_two, Env, Harness, RegistryError, TestResult,
+};
 use pos_core::{store::EventStore, store::SeqRange, ErasureContainmentGateV1};
 use pos_store::{
     plugin_trust_registry::{

@@ -31,10 +31,7 @@ use pos_core::{
 use pos_store::memory::MemoryStore;
 use ulid::Ulid;
 
-#[path = "../../pos-core/tests/support/erasure.rs"]
-pub mod erasure_support;
-
-use erasure_support::{
+use crate::erasure_support::{
     freeze_evidence_fixture, obligation, persistence_request as request,
     persistence_target as target, reference, retry_admission as fixture_retry_admission,
     FreezeEvidenceFixtureInput, RequestFixtureInput, RetryAdmissionFixture,
@@ -1471,7 +1468,7 @@ where
 }
 
 fn overlapping_request() -> Result<ErasureRequestV1, ErasureErrorV1> {
-    erasure_support::request(RequestFixtureInput {
+    crate::erasure_support::request(RequestFixtureInput {
         request: reference(41),
         subject: reference(42),
         scope: ErasureScopeV1::PrivateSubjectData,

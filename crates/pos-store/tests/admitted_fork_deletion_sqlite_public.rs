@@ -9,16 +9,11 @@
 //! adapter's unit tests.
 #![cfg(feature = "sqlite")]
 
-#[path = "support/classified_fork_fixture.rs"]
-pub mod classified;
-#[path = "support/fae1_fixture.rs"]
-pub mod fae1;
-
 use std::mem::discriminant;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use classified::{
+use crate::classified::{
     batch, database_rows_at, draft, empty_record, hash, node_record, Authority, Fallible, Spec,
     FIRST_TICK, PARENT_CUT, TICK_KIND,
 };
@@ -272,23 +267,23 @@ fn an_imported_fork_is_refused_and_keeps_its_child_id() -> Fallible<()> {
     let directory = tempdir()?;
     let path = directory.path().join("imported.db");
     let mut store = SqliteStore::open(path.to_str().ok_or("utf-8 path")?)?;
-    let source = fae1::World::new(fae1::Shape::Mixed, false)?;
-    let built = source.build(&fae1::Spec::default())?;
+    let source = crate::fae1::World::new(crate::fae1::Shape::Mixed, false)?;
+    let built = source.build(&crate::fae1::Spec::default())?;
     // Seeding the destination binds the open erasure gate.
     source.seed_destination(&mut store)?;
-    fae1::pin_policy(&mut store, &built.policy)?;
-    let receipt = store.import_verified(&fae1::request_for(&source, &built))?;
+    crate::fae1::pin_policy(&mut store, &built.policy)?;
+    let receipt = store.import_verified(&crate::fae1::request_for(&source, &built))?;
     let child = source.child_at(0)?.id;
     assert_refused(&mut store, &path, child)?;
-    let suffix = store.read_fork_event_suffix(child, fae1::PARENT_CUT + 1)?;
+    let suffix = store.read_fork_event_suffix(child, crate::fae1::PARENT_CUT + 1)?;
     assert_eq!(suffix.len(), 4);
-    let head = fae1::PARENT_CUT + fae1::Shape::Mixed.events();
+    let head = crate::fae1::PARENT_CUT + crate::fae1::Shape::Mixed.events();
     let committed = store.read_committed(child, head)?;
     assert_eq!(committed.receipt.final_logical_head, head);
-    let retried = store.import_verified(&fae1::request_for(&source, &built));
+    let retried = store.import_verified(&crate::fae1::request_for(&source, &built));
     assert_eq!(retried, Ok(receipt));
-    let other = source.build(&fae1::Spec::distinct(0))?;
-    let conflicting = store.import_verified(&fae1::request_for(&source, &other));
+    let other = source.build(&crate::fae1::Spec::distinct(0))?;
+    let conflicting = store.import_verified(&crate::fae1::request_for(&source, &other));
     assert_eq!(conflicting, Err(ImportError::Conflict));
     assert_not_recreatable(&mut store, child)
 }
