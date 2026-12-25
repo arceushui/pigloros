@@ -117,7 +117,9 @@ impl ErasureReadSenderV1<'_> {
             .map_store_error()
     }
 
-    /// The chain hash of `parent` at `fork_seq`, field 7 of a Fork's `EXE1`.
+    /// The chain hash of `parent` at `fork_seq`, a Fork's parent cut digest.
+    ///
+    /// It is also field 7 of the Fork's `EXE1`.
     ///
     /// It opens no host fence of its own: a build calls it inside the child's
     /// `Export` ancestry fence, whose ancestry includes `parent` (ADR-142 P10).
