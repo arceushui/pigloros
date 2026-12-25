@@ -292,9 +292,12 @@ fn a_noted_grant_ending_is_a_reason_for_the_keys_of_that_grant() -> TestResult {
             speech,
         ];
         for (key, assignment) in (1..).zip(assignments) {
-            fixture
-                .store
-                .assign_resident_key([key; 16], assignment, false)?;
+            fixture.store.assign_resident_key(
+                [key; 16],
+                assignment,
+                false,
+                WallTime::from_micros(0),
+            )?;
         }
         let ended = ResidentDestructionReasonV1::GrantEnding(grant);
         let unnoted = ResidentDestructionReasonV1::GrantEnding(other);
@@ -327,6 +330,28 @@ fn a_noted_grant_ending_is_a_reason_for_the_keys_of_that_grant() -> TestResult {
         fixture.store.finish_resident_key_destruction([1; 16])?;
         let row = fixture.store.resident_key([1; 16])?.ok_or("no row")?;
         assert_eq!(row.reason, Some(ended), "{name}");
+        // The ended grant takes no new key, whatever digest is named; another
+        // grant and a key that serves none still do.
+        let read = fixture.store.resident_highest_time()?;
+        for (key, assignment, expected) in [
+            (
+                5,
+                memory(grant, digest),
+                Err(ResidentKeyStoreErrorV1::GrantEnded),
+            ),
+            (
+                6,
+                memory(grant, Hash::from_bytes([9; 32])),
+                Err(ResidentKeyStoreErrorV1::GrantEnded),
+            ),
+            (7, memory(other, digest), Ok(())),
+            (8, speech, Ok(())),
+        ] {
+            let assigned = fixture
+                .store
+                .assign_resident_key([key; 16], assignment, false, read);
+            assert_eq!(assigned, expected, "{name} {key}");
+        }
     }
     Ok(())
 }

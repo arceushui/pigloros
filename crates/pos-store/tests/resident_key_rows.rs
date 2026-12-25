@@ -32,6 +32,9 @@ type Stores = Vec<(&'static str, Box<dyn Store>)>;
 use ResidentHolderV1::{Gateway, Inference};
 use ResidentKeyStateV1::{Active, Destroyed, DestructionPending};
 
+/// The highest time of a store that has noted none.
+const UNREAD: WallTime = WallTime::from_micros(0);
+
 const EXPORT_DIGEST: ErasureReferenceV1 = ErasureReferenceV1::from_digest([181; 32]);
 
 fn stores() -> Result<Stores, CoreError> {
@@ -69,6 +72,7 @@ fn rows() -> [ResidentKeyRowV1; 4] {
         state: Active,
         lost: false,
         reason: None,
+        highest_time_read: UNREAD,
     };
     [
         row(
@@ -94,7 +98,7 @@ fn rows() -> [ResidentKeyRowV1; 4] {
 }
 
 fn assign(store: &mut dyn Store, row: ResidentKeyRowV1) -> Result<(), ResidentKeyStoreErrorV1> {
-    store.assign_resident_key(row.key_id, row.assignment, row.kept_out_of_copy)
+    store.assign_resident_key(row.key_id, row.assignment, row.kept_out_of_copy, UNREAD)
 }
 
 fn assign_all(store: &mut dyn Store) -> Result<(), ResidentKeyStoreErrorV1> {
@@ -306,7 +310,7 @@ fn a_row_is_erased_only_once_destroyed() -> TestResult {
         assert_eq!(store.resident_key([2; 16])?, None, "{name}");
         // A key id that never had a row is free.
         store.erase_resident_key([9; 16])?;
-        store.assign_resident_key([9; 16], rows()[2].assignment, false)?;
+        store.assign_resident_key([9; 16], rows()[2].assignment, false, UNREAD)?;
     }
     Ok(())
 }
@@ -350,7 +354,7 @@ fn a_person_key_row_is_not_assigned_alone() -> TestResult {
     let person_key = ResidentKeyAssignmentV1::PersonData { person: entity(15) };
     for (name, mut store) in stores()? {
         assert_eq!(
-            store.assign_resident_key([5; 16], person_key, false),
+            store.assign_resident_key([5; 16], person_key, false, UNREAD),
             Err(ResidentKeyStoreErrorV1::NeedsKeyRegistry),
             "{name}"
         );
@@ -617,7 +621,7 @@ fn a_rooms_retention_ends_once_with_its_remaining_keys() -> TestResult {
     for (name, mut store) in stores()? {
         assign_all(&mut *store)?;
         for (byte, person) in [(7, 71), (8, 72), (9, 73)] {
-            store.assign_resident_key([byte; 16], in_room(person), false)?;
+            store.assign_resident_key([byte; 16], in_room(person), false, UNREAD)?;
         }
         store.record_resident_key_lost([9; 16])?;
         let ended = store.end_resident_room_retention(room)?;
@@ -633,7 +637,7 @@ fn a_rooms_retention_ends_once_with_its_remaining_keys() -> TestResult {
         assert_eq!(after.retentions, std::slice::from_ref(&ended), "{name}");
         assert_eq!(after.highest_time, ended.time, "{name}");
         assert_eq!(
-            store.assign_resident_key([10; 16], in_room(74), false),
+            store.assign_resident_key([10; 16], in_room(74), false, UNREAD),
             Err(ResidentKeyStoreErrorV1::RetentionEnded),
             "{name}"
         );
@@ -655,7 +659,8 @@ fn a_retention_end_is_noted_for_a_room_without_a_live_key() -> TestResult {
                 store.assign_resident_key(
                     [10; 16],
                     ResidentKeyAssignmentV1::RoomSpeech { room },
-                    false
+                    false,
+                    UNREAD
                 ),
                 Err(ResidentKeyStoreErrorV1::RetentionEnded),
                 "{name}"
@@ -696,6 +701,10 @@ fn memory_changes_no_row_when_a_retention_end_fails_part_way() -> TestResult {
     store.damage_resident_highest_time_for_test();
     assert_eq!(
         store.end_resident_room_retention(entity(13)),
+        Err(ResidentKeyStoreErrorV1::Damaged)
+    );
+    assert_eq!(
+        store.assign_resident_key([9; 16], rows()[1].assignment, false, UNREAD),
         Err(ResidentKeyStoreErrorV1::Damaged)
     );
     assert_eq!(store.resident_keys(Gateway, Active)?, rows()[1..]);

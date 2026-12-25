@@ -298,7 +298,7 @@ fn check_every_time_is_higher<S: Store>(mut store: S, clock: &SetClock) -> TestR
     let last = 253_402_300_799_999_999;
     for room in 1..=8 {
         let assignment = ResidentKeyAssignmentV1::RoomSpeech { room: entity(room) };
-        store.assign_resident_key([room; 16], assignment, false)?;
+        store.assign_resident_key([room; 16], assignment, false, micros(0))?;
     }
     let readings = [
         (1, 0, 1),
@@ -503,7 +503,7 @@ fn check_an_erasure_is_a_reason<S: Store>(store: S, _clock: &SetClock) -> TestRe
     for (key, assignment) in (1..).zip([speech(40), speech(42), room_speech]) {
         store
             .borrow_mut()
-            .assign_resident_key([key; 16], assignment, false)?;
+            .assign_resident_key([key; 16], assignment, false, micros(0))?;
     }
     let own = private(40, 41)?;
     let shared = local(40, 43, ResidentErasureClassV1::ConsentedSharedData)?;
@@ -545,6 +545,83 @@ fn a_private_data_erasure_is_a_reason_for_the_keys_of_its_person() -> TestResult
     on_both!(check_an_erasure_is_a_reason)
 }
 
+fn check_a_key_is_refused_after_a_freeze<S: Store>(store: S, clock: &SetClock) -> TestResult {
+    use ResidentKeyStoreErrorV1::{ErasedSince, NoDestructionReason, TimeNotRead};
+    let store = Rc::new(RefCell::new(store));
+    let assign = |key: u8, assignment, read| {
+        store
+            .borrow_mut()
+            .assign_resident_key([key; 16], assignment, false, read)
+    };
+    let highest = || store.borrow().resident_highest_time();
+    let begin = |key: u8, local: &Local| {
+        store
+            .borrow_mut()
+            .begin_resident_key_destruction([key; 16], erasure(local))
+    };
+    let own = private(40, 41)?;
+    let shared = local(40, 43, ResidentErasureClassV1::ConsentedSharedData)?;
+    let read = highest()?;
+    clock.set(5_000);
+    let mut coordinator = frozen(&store, &own)?;
+    // Frozen between the read and the assignment, before and after its receipt.
+    assert_eq!(assign(1, speech(40), read), Err(ErasedSince));
+    finish(&mut coordinator, &own)?;
+    assert_eq!(assign(1, speech(40), read), Err(ErasedSince));
+    assert_eq!(store.borrow().resident_key([1; 16])?, None);
+    // Another person, and a key without one.
+    assign(2, speech(42), read)?;
+    assign(
+        3,
+        ResidentKeyAssignmentV1::RoomSpeech { room: entity(50) },
+        read,
+    )?;
+    let after = highest()?;
+    assert_eq!(after, micros(5_000));
+    assert_eq!(assign(1, speech(40), micros(5_001)), Err(TimeNotRead));
+    // The other class refuses no key.
+    frozen(&store, &shared)?;
+    assign(1, speech(40), after)?;
+    let row = store.borrow().resident_key([1; 16])?.ok_or("no row")?;
+    assert_eq!(row.highest_time_read, after);
+    // The erasure before the key does not cover it; the next one does, also
+    // with the clock set back.
+    assert_eq!(begin(1, &own), Err(NoDestructionReason));
+    clock.set(10);
+    let next = private(40, 45)?;
+    frozen(&store, &next)?;
+    begin(1, &next)?;
+    Ok(())
+}
+
+#[test]
+fn a_key_is_refused_if_its_person_was_erased_since_the_read() -> TestResult {
+    on_both!(check_a_key_is_refused_after_a_freeze)
+}
+
+#[test]
+fn an_erasure_without_a_time_refuses_no_key_and_covers_none() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("resident.sqlite3");
+    let location = path.to_str().ok_or("non-UTF-8 path")?;
+    let store = Rc::new(RefCell::new(SqliteStore::open(location)?));
+    let local = private(40, 41)?;
+    frozen(&store, &local)?;
+    // The record kind of the freeze times is 3.
+    rusqlite::Connection::open(&path)?
+        .execute("DELETE FROM resident_records WHERE kind = 3", [])?;
+    store
+        .borrow_mut()
+        .assign_resident_key([1; 16], speech(40), false, micros(0))?;
+    assert_eq!(
+        store
+            .borrow_mut()
+            .begin_resident_key_destruction([1; 16], erasure(&local)),
+        Err(ResidentKeyStoreErrorV1::NoDestructionReason)
+    );
+    Ok(())
+}
+
 #[test]
 fn a_destruction_that_cannot_be_written_changes_no_row() -> TestResult {
     let directory = tempfile::tempdir()?;
@@ -553,7 +630,7 @@ fn a_destruction_that_cannot_be_written_changes_no_row() -> TestResult {
     let store = Rc::new(RefCell::new(SqliteStore::open(location)?));
     store
         .borrow_mut()
-        .assign_resident_key([1; 16], speech(40), false)?;
+        .assign_resident_key([1; 16], speech(40), false, micros(0))?;
     let local = private(40, 41)?;
     frozen(&store, &local)?;
     let before = facts(&store)?.keys;

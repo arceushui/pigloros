@@ -162,6 +162,7 @@ mod tests {
             state: ResidentKeyStateV1::Active,
             lost: false,
             reason: None,
+            highest_time_read: WallTime::from_micros(0),
         };
         let mut bytes = Vec::new();
         assert!(ciborium::into_writer(&row, &mut bytes).is_ok());
@@ -189,6 +190,7 @@ mod tests {
             state: ResidentKeyStateV1::Active,
             lost: false,
             reason: None,
+            highest_time_read: WallTime::from_micros(0),
         };
         let mut bytes = Vec::new();
         assert!(ciborium::into_writer(&row, &mut bytes).is_ok());

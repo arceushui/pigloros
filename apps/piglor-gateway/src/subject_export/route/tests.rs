@@ -961,6 +961,7 @@ fn write_resident_records(directory: &tempfile::TempDir, path: &str) {
                 person: marked(0xC3),
             },
             false,
+            pos_core::WallTime::from_micros(0),
         )
         .must();
     store

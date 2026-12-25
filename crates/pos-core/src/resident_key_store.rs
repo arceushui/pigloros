@@ -37,6 +37,12 @@ pub enum ResidentKeyStoreErrorV1 {
     RetentionEnded,
     #[error("no recorded reason covers the key's destruction")]
     NoDestructionReason,
+    #[error("the grant's permission has ended")]
+    GrantEnded,
+    #[error("the person was erased after the given time was read")]
+    ErasedSince,
+    #[error("the given time is above the store's highest time")]
+    TimeNotRead,
     #[error("stored resident key record is damaged")]
     Damaged,
     #[error("resident key records are unavailable")]
@@ -301,6 +307,9 @@ pub struct ResidentKeyRowV1 {
     /// Why the row was made `destruction-pending`, also once it is destroyed.
     /// A row that never was pending has none.
     pub reason: Option<ResidentDestructionReasonV1>,
+    /// The store's highest time that the caller read before it assigned the
+    /// key. An erasure covers the key only if it froze at a higher one.
+    pub highest_time_read: WallTime,
 }
 
 /// A key file id that the store has noted for a holder.
@@ -497,25 +506,37 @@ impl ResidentRecordV1 for ResidentRetentionEndV1 {}
 pub trait ResidentKeyStorePortV1 {
     /// Store the row of a newly assigned key, which is active.
     ///
+    /// `highest_time_read` is [`Self::resident_highest_time`] as the caller
+    /// read it before it checked the person and before it read anything that
+    /// the key will protect. A person's key is refused if a frozen erasure of
+    /// their private data has a higher time, with or without its receipt. The
+    /// check of the person stays the caller's: the store can't verify it or
+    /// the order of the read.
+    ///
     /// # Errors
     /// Returns [`ResidentKeyStoreErrorV1::ZeroId`] for a key id of zeros,
     /// [`ResidentKeyStoreErrorV1::NeedsKeyRegistry`] for a person key,
     /// [`ResidentKeyStoreErrorV1::Conflict`] for a key id that was accepted
-    /// before, also if its row is erased since, and
+    /// before, also if its row is erased since,
     /// [`ResidentKeyStoreErrorV1::RetentionEnded`] for a room whose retention
-    /// ending is noted.
+    /// ending is noted, [`ResidentKeyStoreErrorV1::GrantEnded`] for a memory
+    /// key of a grant whose ending is noted,
+    /// [`ResidentKeyStoreErrorV1::TimeNotRead`] for a time above the store's
+    /// highest one and [`ResidentKeyStoreErrorV1::ErasedSince`] for a person
+    /// erased since that time.
     fn assign_resident_key(
         &mut self,
         key_id: [u8; 16],
         assignment: ResidentKeyAssignmentV1,
         kept_out_of_copy: bool,
+        highest_time_read: WallTime,
     ) -> Result<(), ResidentKeyStoreErrorV1>;
 
     /// Make a key `destruction-pending` for a reason that the store has
     /// recorded, and keep that reason in its row.
     ///
-    /// An erasure covers a key if it is frozen, of private subject data and of
-    /// the row's person. A grant ending covers the key that serves the grant,
+    /// An erasure covers a key if it is frozen, of private subject data, of
+    /// the row's person and has a time above the row's. A grant ending covers the key that serves the grant,
     /// and the end of a room's retention the keys of the room. A row has one
     /// reason: naming it again changes nothing.
     ///
@@ -611,6 +632,13 @@ pub trait ResidentKeyStorePortV1 {
         &self,
         holder: ResidentHolderV1,
     ) -> Result<Vec<ResidentNotedFileV1>, ResidentKeyStoreErrorV1>;
+
+    /// The highest time of the store: every freeze and ending that it has
+    /// noted is at or below it.
+    ///
+    /// # Errors
+    /// Returns the errors of any read.
+    fn resident_highest_time(&self) -> Result<WallTime, ResidentKeyStoreErrorV1>;
 
     /// Raise the highest time to `time`. It never goes down.
     ///

@@ -148,9 +148,10 @@ fn grant_key(grant: ResidentGrantRefV1) -> Vec<u8> {
 
 pub(crate) fn assign(
     records: &mut impl ResidentRecordsV1,
+    host: &impl ResidentHostV1,
     key_id: [u8; 16],
     assignment: ResidentKeyAssignmentV1,
-    kept_out_of_copy: bool,
+    (kept_out_of_copy, highest_time_read): (bool, WallTime),
 ) -> Outcome<()> {
     ensure_resident_id_v1(key_id)?;
     ensure_standalone_resident_role_v1(assignment.role())?;
@@ -162,6 +163,22 @@ pub(crate) fn assign(
             return Err(ResidentKeyStoreErrorV1::RetentionEnded);
         }
     }
+    if let Some((grant, _)) = assignment.grant() {
+        if has(records, GRANT_ENDING, &grant_key(grant))? {
+            return Err(ResidentKeyStoreErrorV1::GrantEnded);
+        }
+    }
+    if highest_time_read > highest_time(records)? {
+        return Err(ResidentKeyStoreErrorV1::TimeNotRead);
+    }
+    let person = assignment.person();
+    if person.is_some()
+        && frozen_erasures(records, host)?
+            .iter()
+            .any(|erasure| erases_after(erasure, person, highest_time_read))
+    {
+        return Err(ResidentKeyStoreErrorV1::ErasedSince);
+    }
     let row = ResidentKeyRowV1 {
         key_id,
         assignment,
@@ -169,6 +186,7 @@ pub(crate) fn assign(
         state: ResidentKeyStateV1::Active,
         lost: false,
         reason: None,
+        highest_time_read,
     };
     save(records, KEY, &key_id, &row)
 }
@@ -187,6 +205,18 @@ fn destroy(records: &mut impl ResidentRecordsV1, row: ResidentKeyRowV1) -> Outco
     save(records, KEY, &row.key_id, &destroyed)
 }
 
+/// Whether `erasure` is of the private data of `person` and froze above
+/// `time`. One without a time did neither.
+fn erases_after(
+    erasure: &ResidentStoredErasureV1,
+    person: Option<EntityId>,
+    time: WallTime,
+) -> bool {
+    erasure.identity.class == ResidentErasureClassV1::PrivateSubjectData
+        && person == Some(erasure.identity.person)
+        && erasure.time.is_some_and(|frozen| frozen > time)
+}
+
 /// Whether the store has recorded `reason` and it covers the key of `row`.
 fn covers(
     records: &impl ResidentRecordsV1,
@@ -199,8 +229,7 @@ fn covers(
             frozen_erasures(records, host).map(|frozen| {
                 frozen.iter().any(|erasure| {
                     erasure.identity.request == request
-                        && erasure.identity.class == ResidentErasureClassV1::PrivateSubjectData
-                        && row.assignment.person() == Some(erasure.identity.person)
+                        && erases_after(erasure, row.assignment.person(), row.highest_time_read)
                 })
             })
         }
@@ -737,9 +766,11 @@ macro_rules! resident_key_store_port {
                 key_id: [u8; 16],
                 assignment: pos_core::ResidentKeyAssignmentV1,
                 kept_out_of_copy: bool,
+                highest_time_read: pos_core::WallTime,
             ) -> Result<(), pos_core::ResidentKeyStoreErrorV1> {
-                self.resident_write(|records, _| {
-                    crate::resident_keys::assign(records, key_id, assignment, kept_out_of_copy)
+                self.resident_write(|records, store| {
+                    let given = (kept_out_of_copy, highest_time_read);
+                    crate::resident_keys::assign(records, store, key_id, assignment, given)
                 })
             }
 
@@ -806,6 +837,12 @@ macro_rules! resident_key_store_port {
                 holder: pos_core::ResidentHolderV1,
             ) -> Result<Vec<pos_core::ResidentNotedFileV1>, pos_core::ResidentKeyStoreErrorV1> {
                 self.resident_read(|records, _| crate::resident_keys::files(records, holder))
+            }
+
+            fn resident_highest_time(
+                &self,
+            ) -> Result<pos_core::WallTime, pos_core::ResidentKeyStoreErrorV1> {
+                self.resident_read(|records, _| crate::resident_keys::highest_time(records))
             }
 
             fn raise_resident_highest_time(

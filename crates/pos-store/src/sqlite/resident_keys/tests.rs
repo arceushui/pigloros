@@ -65,7 +65,7 @@ fn a_port_write_is_refused_inside_an_open_transaction_and_a_read_is_not() -> Tes
     let mut store = SqliteStore::open_in_memory()?;
     store.conn.execute_batch("BEGIN IMMEDIATE")?;
     assert_eq!(
-        store.assign_resident_key([1; 16], ASSIGNMENT, false),
+        store.assign_resident_key([1; 16], ASSIGNMENT, false, WallTime::from_micros(0)),
         Err(ResidentKeyStoreErrorV1::Unavailable)
     );
     assert_eq!(store.resident_key([1; 16])?, None);
@@ -80,9 +80,10 @@ fn the_records_join_and_roll_back_with_a_callers_transaction() -> TestResult {
     let assign = || {
         crate::resident_keys::assign(
             &mut SqliteResidentRecords(&store.conn),
+            &store,
             [1; 16],
             ASSIGNMENT,
-            false,
+            (false, WallTime::from_micros(0)),
         )
     };
 
@@ -105,7 +106,7 @@ fn the_records_join_and_roll_back_with_a_callers_transaction() -> TestResult {
 fn a_damaged_record_is_refused() -> TestResult {
     for record in ["x'ff'", "'text'"] {
         let mut store = SqliteStore::open_in_memory()?;
-        store.assign_resident_key([1; 16], ASSIGNMENT, false)?;
+        store.assign_resident_key([1; 16], ASSIGNMENT, false, WallTime::from_micros(0))?;
         store
             .conn
             .execute_batch(&format!("UPDATE resident_records SET record = {record}"))?;
@@ -325,7 +326,7 @@ fn a_named_grant_on_an_unreadable_timeline_is_unavailable() -> TestResult {
 #[test]
 fn a_denied_delete_or_savepoint_is_unavailable() -> TestResult {
     let mut store = SqliteStore::open_in_memory()?;
-    store.assign_resident_key([1; 16], ASSIGNMENT, false)?;
+    store.assign_resident_key([1; 16], ASSIGNMENT, false, WallTime::from_micros(0))?;
     store.record_resident_key_lost([1; 16])?;
     store.conn.execute_batch(
         "CREATE TRIGGER deny_erase BEFORE DELETE ON resident_records
