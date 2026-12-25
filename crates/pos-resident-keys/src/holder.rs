@@ -5,7 +5,7 @@ mod files;
 mod jobs;
 mod place;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
@@ -278,6 +278,7 @@ impl ResidentKeyHolder {
         let shared = &self.content.shared;
         let host = &self.content.host;
         let handed_out: BTreeSet<&[u8; 16]> = host.handed_out.iter().collect();
+        let held = self.first_held();
         let keys = shared
             .keys
             .iter()
@@ -302,10 +303,11 @@ impl ResidentKeyHolder {
                 .iter()
                 .map(|entry| ResidentLogFactV1 {
                     entry: entry.clone(),
-                    held: self.is_held(entry.number),
+                    held: held.contains_key(&entry.number),
                 })
                 .collect(),
             confirmed_number: host.confirmed_copy.map(|note| note.number),
+            copy_begun: !stands_in(&self.content),
             backup: host.backup.is_some(),
         }
     }
@@ -353,7 +355,7 @@ impl ResidentKeyHolder {
             .filter(|id| !kept.contains(id))
             .collect();
         forget(&mut next, &destroyed);
-        self.hold_without_backup(&mut next, now);
+        self.hold_as_stand_in(&mut next, now);
         self.commit(next).map(|()| {
             self.phase = Phase::Starting;
             ResidentStartLeftV1 {
@@ -589,11 +591,12 @@ impl ResidentKeyHolder {
         let number = next.shared.number + 1;
         let told = record(&mut next.shared.log, deletion, time, number);
         forget(&mut next, &keys);
-        self.hold_without_backup(&mut next, now);
+        self.hold_as_stand_in(&mut next, now);
         self.commit(next)?;
         self.copies.due_now();
         self.reserved.retain(|id| !keys.contains(id));
-        Ok(self.is_held(told).then(|| self.store_note()))
+        let held = self.first_held().contains_key(&told);
+        Ok(held.then(|| self.store_note()))
     }
 
     /// Drops the log entries whose 365 days are over and whose number the
@@ -606,9 +609,12 @@ impl ResidentKeyHolder {
         self.usable()?;
         let noted = noted.map_or(0, NonZeroU64::get);
         let numbers: BTreeSet<u64> = self.content.shared.log.iter().map(|e| e.number).collect();
+        let held = self.first_held();
         let through = numbers
             .into_iter()
-            .take_while(|number| *number <= noted && self.is_due(*number, now))
+            .take_while(|number| {
+                *number <= noted && held.get(number).is_some_and(|first| is_due(*first, now))
+            })
             .last();
         let Some(through) = through else {
             return Ok(());
@@ -635,25 +641,18 @@ impl ResidentKeyHolder {
         }
     }
 
-    /// Whether a confirmed copy, or without a backup the file, holds the log
-    /// entries of a number.
-    fn is_held(&self, number: u64) -> bool {
-        let notes = &self.content.host.first_held;
-        notes.iter().any(|note| note.number == number)
+    /// When a confirmed copy, or the file that stands in for one, first held
+    /// each log number that it holds.
+    fn first_held(&self) -> BTreeMap<u64, WallTime> {
+        let notes = self.content.host.first_held.iter();
+        notes.map(|note| (note.number, note.time)).collect()
     }
 
-    fn is_due(&self, number: u64, now: WallTime) -> bool {
-        self.content.host.first_held.iter().any(|note| {
-            note.number == number
-                && now.as_micros().saturating_sub(note.time.as_micros()) >= KEPT_MICROS
-        })
-    }
-
-    /// Without a backup the file stands in for a confirmed copy, so a new
-    /// entry is held as soon as it is written.
-    fn hold_without_backup(&self, next: &mut ResidentKeyFileV1, now: WallTime) {
+    /// While the file stands in for a confirmed copy, a new entry is held as
+    /// soon as it is written.
+    fn hold_as_stand_in(&self, next: &mut ResidentKeyFileV1, now: WallTime) {
         let added = next.shared.log.len() > self.content.shared.log.len();
-        if added && next.host.backup.is_none() {
+        if added && stands_in(next) {
             next.host.first_held.push(ResidentFirstHeldV1 {
                 number: self.content.shared.number + 1,
                 time: now,
@@ -674,13 +673,13 @@ impl ResidentKeyHolder {
             .collect()
     }
 
-    /// The keys of a role that may be assigned now: with a backup, those that
-    /// a confirmed copy holds.
+    /// The keys of a role that may be assigned now: once a copy is begun,
+    /// those that a confirmed copy holds.
     fn ready(&self, role: ResidentRoleV1) -> Vec<[u8; 16]> {
-        let host = &self.content.host;
-        let held: BTreeSet<&[u8; 16]> = host.held_keys.iter().collect();
+        let held: BTreeSet<&[u8; 16]> = self.content.host.held_keys.iter().collect();
+        let stands_in = stands_in(&self.content);
         let mut ready = self.unassigned(&self.content, role);
-        ready.retain(|id| host.backup.is_none() || held.contains(id));
+        ready.retain(|id| stands_in || held.contains(id));
         ready
     }
 
@@ -688,8 +687,10 @@ impl ResidentKeyHolder {
     fn store_note(&self) -> ResidentFileNoteV1 {
         let shared = &self.content.shared;
         let host = &self.content.host;
+        let held = self.first_held();
+        let held_entry = |number: u64| held.contains_key(&number);
         let mut logged_erasures: Vec<ResidentLoggedErasureV1> = Vec::new();
-        for entry in shared.log.iter().filter(|e| self.is_held(e.number)) {
+        for entry in shared.log.iter().filter(|e| held_entry(e.number)) {
             if let ResidentDeletionV1::Erasure {
                 person,
                 request_digest,
@@ -708,13 +709,13 @@ impl ResidentKeyHolder {
         let logged_grants = shared
             .log
             .iter()
-            .filter(|entry| self.is_held(entry.number))
+            .filter(|entry| held_entry(entry.number))
             .filter_map(|entry| grant_of(&entry.deletion))
             .collect();
-        let number = if host.backup.is_some() {
-            host.confirmed_copy.map(|note| note.number)
-        } else {
+        let number = if stands_in(&self.content) {
             Some(shared.number)
+        } else {
+            host.confirmed_copy.map(|note| note.number)
         };
         ResidentFileNoteV1 {
             file: ResidentNotedFileV1 {
@@ -897,6 +898,16 @@ fn differs(old: &ResidentSharedPartV1, new: &ResidentSharedPartV1) -> bool {
         || old.log != new.log
         || old.dropped_through != new.dropped_through
         || old.check_code != new.check_code
+}
+
+/// Whether the key file stands in for the last confirmed copy: until the first
+/// copy of a backup is begun.
+const fn stands_in(content: &ResidentKeyFileV1) -> bool {
+    content.host.confirmed_copy.is_none() && content.host.begun_copies.is_empty()
+}
+
+const fn is_due(first_held: WallTime, now: WallTime) -> bool {
+    now.as_micros().saturating_sub(first_held.as_micros()) >= KEPT_MICROS
 }
 
 const fn key_count(content: &ResidentKeyFileV1) -> usize {

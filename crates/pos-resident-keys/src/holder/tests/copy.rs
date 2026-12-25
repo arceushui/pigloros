@@ -115,13 +115,13 @@ fn a_copy_is_written_confirmed_and_makes_keys_ready() -> TestResult {
     let place = place()?;
     let mut holder = with_place(&state, &place)?;
     holder.make_keys()?;
-    assert_eq!(holder.take_ready(ROOM)?, None);
     let looked = look(&mut holder, now())?;
     assert_eq!(
         looked.answer(),
         ResidentPlaceAnswerV1::Empty { writable: true }
     );
     let job = holder.prepare_copy(&looked, now())?.ok_or("no job")?;
+    assert_eq!(holder.take_ready(ROOM)?, None);
     let written = job.run();
     assert_eq!(written.outcome(), ResidentCopyOutcomeV1::InPlace);
     assert!(!unfinished_path(&place).exists());
@@ -632,6 +632,7 @@ fn a_note_that_cant_be_written_keeps_the_sealed_bytes() -> TestResult {
         Some(ResidentKeyErrorV1::NotWritten)
     );
     assert!(holder.content.host.begun_copies.is_empty());
+    assert!(!holder.facts().copy_begun);
     assert_eq!(holder.status().job_out_since, None);
     assert_eq!(holder.status().next_copy_try, Some(a_minute_on()));
     assert!(copy(&mut holder, now())?.is_some());
@@ -668,6 +669,48 @@ fn one_job_is_out_at_a_time_and_holds_up_nothing_else() -> TestResult {
     assert_eq!(holder.begin_look(days(2)).err(), Some(refused));
     drop(job);
     assert!(holder.begin_look(days(2)).is_ok());
+    Ok(())
+}
+
+#[test]
+fn the_key_file_stands_in_until_the_first_copy_is_begun() -> TestResult {
+    let state = state()?;
+    let place = place()?;
+    let mut holder = with_place(&state, &place)?;
+    // No copy is begun: ready keys are usable and a deletion is final at once.
+    let key_id = handed_out(&mut holder, ROOM)?;
+    let note = holder
+        .destroy(erasure(1, Vec::new())?, now(), now())?
+        .ok_or("not final")?;
+    assert_eq!(note.file.number, NonZeroU64::new(holder.facts().number));
+    assert!(!holder.facts().copy_begun);
+
+    // From the note of the first copy on only a confirmed copy counts.
+    let looked = look(&mut holder, now())?;
+    let job = holder.prepare_copy(&looked, now())?.ok_or("no job")?;
+    assert!(holder.facts().copy_begun);
+    assert_eq!(holder.take_ready(ROOM)?, None);
+    let after = holder.destroy(erasure(2, vec![key_id])?, now(), now())?;
+    assert_eq!(after, None);
+    assert_eq!(holder.status().deletions_not_final, 1);
+    // The deletion from before stays final, and no number is noted.
+    let before = holder
+        .destroy(erasure(1, Vec::new())?, now(), now())?
+        .ok_or("no longer final")?;
+    assert_eq!(before.file.number, None);
+    assert_eq!(before.logged_erasures.len(), 1);
+
+    // A stop between the note and the confirmation changes none of this.
+    drop(job.run());
+    drop(holder);
+    let mut holder = again(&state, &place)?;
+    assert!(holder.facts().copy_begun);
+    assert_eq!(holder.take_ready(ROOM)?, None);
+    assert_eq!(holder.status().deletions_not_final, 1);
+    let confirmed = copy(&mut holder, now())?.ok_or("not confirmed")?;
+    assert_eq!(confirmed.logged_erasures.len(), 2);
+    assert_eq!(holder.status().deletions_not_final, 0);
+    assert!(holder.take_ready(ROOM)?.is_some());
     Ok(())
 }
 
@@ -709,8 +752,9 @@ fn the_next_try_comes_after_a_minute_then_twice_as_long_up_to_an_hour() -> TestR
         wait = (wait * 2).min(60 * MINUTE_MICROS);
     }
     assert_eq!(wait, 60 * MINUTE_MICROS);
-    // Without a named place no deletion is final.
-    assert_eq!(holder.destroy(erasure(1, Vec::new())?, now(), now())?, None);
+    // No copy is begun without a place, so the key file stands in for one.
+    let note = holder.destroy(erasure(1, Vec::new())?, now(), now())?;
+    assert!(note.is_some());
     Ok(())
 }
 

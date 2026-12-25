@@ -2,7 +2,7 @@
 
 use pos_crypto::resident::key_file::ResidentLogEntryV1;
 
-use super::copy::{copy, place, with_place};
+use super::copy::{copy, look, place, with_place};
 use super::*;
 
 fn numbers(holder: &ResidentKeyHolder) -> Vec<u64> {
@@ -115,14 +115,29 @@ fn an_ended_retention_is_logged_once_for_its_keys() -> TestResult {
 }
 
 #[test]
-fn with_a_backup_a_deletion_is_not_final_before_a_copy_holds_it() -> TestResult {
+fn once_a_copy_is_begun_a_deletion_is_not_final_before_one_holds_it() -> TestResult {
     let directory = state()?;
-    let mut holder = created(&directory, true)?;
+    let other = place()?;
+    let mut holder = with_place(&directory, &other)?;
+    let looked = look(&mut holder, now())?;
+    drop(holder.prepare_copy(&looked, now())?.ok_or("no job")?);
     let note = holder.destroy(erasure(3, Vec::new())?, now(), now())?;
     assert_eq!(note, None);
     assert!(!holder.facts().log[0].held);
     // The entry that is there is still not held.
     assert_eq!(holder.destroy(erasure(3, Vec::new())?, now(), now())?, None);
+    Ok(())
+}
+
+#[test]
+fn an_entry_names_its_keys_ascending_as_the_file_does() -> TestResult {
+    let directory = state()?;
+    let mut holder = created(&directory, false)?;
+    holder.destroy(retention(vec![[9; 16], [3; 16]]), now(), now())?;
+    let facts = holder.facts();
+    assert_eq!(named_keys(&facts.log[0].entry.deletion), [[3; 16], [9; 16]]);
+    drop(holder);
+    assert_eq!(reopened(&directory)?.facts(), facts);
     Ok(())
 }
 
@@ -293,14 +308,14 @@ fn without_keys(content: &ResidentKeyFileV1) -> Vec<ResidentLogEntryV1> {
     };
     let length = |count: u32| {
         let mut longer = content.clone();
-        longer.shared.log = (0..count).map(entry).collect();
+        longer.shared.log = (1..=count).map(entry).collect();
         longer.counted_len()
     };
     let size = (length(2_000) - length(1_000)) / 1_000;
     // A little is left for the longer head of a longer list.
     let room_left = MAX_BYTES_WITH_NEW_ENTRY - length(1_000) - 16;
     let count = u32::try_from(1_000 + room_left / size).unwrap_or(u32::MAX);
-    (0..count).map(entry).collect()
+    (1..=count).map(entry).collect()
 }
 
 #[test]

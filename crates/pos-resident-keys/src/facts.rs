@@ -55,6 +55,9 @@ pub struct ResidentFileFactsV1 {
     pub log: Vec<ResidentLogFactV1>,
     /// The number of the last confirmed copy, if there is one.
     pub confirmed_number: Option<u64>,
+    /// Whether the first copy of a backup has been begun. Until then the file
+    /// stands in for a confirmed copy.
+    pub copy_begun: bool,
     pub backup: bool,
 }
 
@@ -69,6 +72,7 @@ impl fmt::Debug for ResidentFileFactsV1 {
             .field("keys", &self.keys.len())
             .field("log", &self.log.len())
             .field("confirmed_number", &self.confirmed_number)
+            .field("copy_begun", &self.copy_begun)
             .field("backup", &self.backup)
             .finish_non_exhaustive()
     }

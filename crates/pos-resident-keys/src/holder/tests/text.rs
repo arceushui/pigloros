@@ -99,8 +99,9 @@ fn debug_forms_and_refusals_name_no_key_id_path_or_person() -> TestResult {
     write!(said, " {:?} {:?}", facts.keys, facts.log)?;
     said += &holder.with_keys(&[marked], |lent| format!("{lent:?}"))?;
 
+    // The lock is taken before the file is looked for.
     let made_again = ResidentKeyHolder::create(settings(), file_key(), None);
-    refused(&mut said, Error::Exists, made_again)?;
+    refused(&mut said, Error::Busy, made_again)?;
     let busy = ResidentKeyHolder::open(settings(), file_key());
     refused(&mut said, Error::Busy, busy)?;
     let lent = holder.with_keys(&[unmarked], |_| ());
@@ -114,6 +115,9 @@ fn debug_forms_and_refusals_name_no_key_id_path_or_person() -> TestResult {
     refused(&mut said, Error::WrongCheckCode, other_code)?;
     let second_backup = holder.set_up_backup(recovery()?);
     refused(&mut said, Error::BackupExists, second_backup)?;
+    drop(holder);
+    let exists = ResidentKeyHolder::create(settings(), file_key(), None);
+    refused(&mut said, Error::Exists, exists)?;
     silent(&said, &secrets);
     Ok(())
 }
@@ -165,7 +169,10 @@ fn a_failed_write_names_no_key_id_path_or_person() -> TestResult {
 #[test]
 fn a_failed_copy_or_set_up_names_no_key_id_path_or_person() -> TestResult {
     use ResidentKeyErrorV1 as Error;
+    // The directories are kept: without them the place is away.
     let Town {
+        state: _state,
+        place: _place,
         mut holder,
         secrets,
         ..

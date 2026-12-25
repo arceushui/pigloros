@@ -1,6 +1,6 @@
 //! Ready keys, keys kept out of the copy, assigning, lending and the backup.
 
-use pos_crypto::resident::key_file::ResidentLogEntryV1;
+use pos_crypto::resident::key_file::{ResidentCopyNoteV1, ResidentLogEntryV1};
 
 use super::*;
 
@@ -102,6 +102,11 @@ fn with_a_backup_only_keys_of_a_confirmed_copy_are_ready() -> TestResult {
     let directory = state()?;
     let mut holder = created(&directory, true)?;
     holder.make_keys()?;
+    // Once a copy is begun.
+    holder.content.host.begun_copies = vec![ResidentCopyNoteV1 {
+        number: holder.content.shared.number,
+        digest: [1; 32],
+    }];
     assert_eq!(holder.take_ready(ROOM)?, None);
     let held = holder.facts().keys[0].key_id;
     holder.content.host.held_keys = vec![held];

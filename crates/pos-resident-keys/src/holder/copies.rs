@@ -365,12 +365,13 @@ impl ResidentKeyHolder {
             .map(|entry| entry.key.id())
             .filter(|id| copied.keys.contains(id))
             .collect();
+        let held = self.first_held();
         let newly: BTreeSet<u64> = next
             .shared
             .log
             .iter()
             .map(|entry| entry.number)
-            .filter(|number| *number <= note.number && !self.is_held(*number))
+            .filter(|number| *number <= note.number && !held.contains_key(number))
             .collect();
         if first_copy || !newly.is_empty() {
             next.host.receipt = Some(ResidentReceiptNoteV1 {
@@ -445,6 +446,7 @@ impl ResidentKeyHolder {
     pub fn status(&self) -> ResidentStatusV1 {
         let shared = &self.content.shared;
         let host = &self.content.host;
+        let held = self.first_held();
         ResidentStatusV1 {
             file_number: shared.number,
             confirmed_number: host.confirmed_copy.map(|note| note.number),
@@ -457,7 +459,7 @@ impl ResidentKeyHolder {
             deletions_not_final: shared
                 .log
                 .iter()
-                .filter(|entry| !self.is_held(entry.number))
+                .filter(|entry| !held.contains_key(&entry.number))
                 .count(),
             receipt: self.receipt(),
             file_is_large: self.content.encoded_len() >= MAX_BYTES_WITH_NEW_KEY,

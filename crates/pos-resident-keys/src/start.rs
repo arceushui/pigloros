@@ -42,7 +42,7 @@ impl ResidentFileStateV1 {
 /// Why a start is refused. Nothing is changed then.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum ResidentStartRefusalV1 {
-    #[error("the store holds a frozen erasure without its time")]
+    #[error("the store lacks an erasure's time or the reason of a destruction")]
     ResidentStoreDamaged,
     #[error("the resident key file is lost or old")]
     KeyFileLostOrOld,
@@ -213,17 +213,42 @@ pub fn check_start(
         .map_or_else(|| Ok(Some(check.plan(holder))), Err)
 }
 
-/// Whether a frozen erasure has no time, neither in the store nor in the log.
+/// Whether a frozen erasure has no time, or a key that waits to be destroyed
+/// has no reason, in the store and in the log.
 fn damaged(facts: Option<&ResidentFileFactsV1>, store: &ResidentStartFactsV1) -> bool {
-    let logged: BTreeSet<ErasureReferenceV1> = facts
-        .into_iter()
-        .flat_map(|facts| &facts.log)
+    let log = || facts.into_iter().flat_map(|facts| &facts.log);
+    let logged: BTreeSet<ErasureReferenceV1> = log()
         .filter_map(|fact| erasure_request(&fact.entry.deletion))
         .collect();
-    store
+    let named: BTreeSet<[u8; 16]> = log()
+        .flat_map(|fact| named_keys(&fact.entry.deletion))
+        .copied()
+        .collect();
+    let untimed = store
         .erasures
         .iter()
-        .any(|erasure| erasure.time.is_none() && !logged.contains(&erasure.identity.request))
+        .any(|erasure| erasure.time.is_none() && !logged.contains(&erasure.identity.request));
+    let unexplained = store.keys.iter().any(|row| {
+        row.state == ResidentKeyStateV1::DestructionPending
+            && !named.contains(&row.key_id)
+            && !has_reason(row, store)
+    });
+    untimed || unexplained
+}
+
+/// Whether the store holds why the key of a row is to be destroyed: an erasure
+/// of its person, the end of its grant or the end of its room's retention.
+fn has_reason(row: &ResidentKeyRowV1, store: &ResidentStartFactsV1) -> bool {
+    let erased = row.assignment.person().is_some_and(|person| {
+        let mut erasures = store.erasures.iter();
+        erasures.any(|erasure| erasure.identity.person == person)
+    });
+    let ended = served_grant(row).is_some_and(|grant| {
+        let mut ended = store.ended_grants.iter();
+        ended.any(|ending| ending.grant == grant)
+    });
+    let mut retentions = store.retentions.iter();
+    erased || ended || retentions.any(|retention| retention.keys.contains(&row.key_id))
 }
 
 /// What a start does with key rows.
@@ -502,7 +527,7 @@ impl<'a> Check<'a> {
     }
 
     /// The erasures of the log that the store neither holds as frozen nor has
-    /// noted to be repeated.
+    /// noted to be repeated, and that no later one has repeated.
     fn repeats(&self) -> Vec<ResidentRepeatNoteV1> {
         let held = self.store.erasures.iter().map(|erasure| erasure.identity);
         let noted = self.store.repeats.iter().map(|repeat| repeat.note.identity);
@@ -512,14 +537,38 @@ impl<'a> Check<'a> {
             .log
             .iter()
             .filter_map(|fact| repeat_of(&fact.entry))
-            .filter(|note| known.insert(note.identity.request))
+            .filter(|note| !self.repeated(note) && known.insert(note.identity.request))
             .collect()
     }
 
-    /// The file and the number of its last confirmed copy, or without a backup
-    /// its own, with what the store holds whose entries that copy holds.
+    /// Whether the store holds a later erasure of the same person and class
+    /// that has its first receipt.
+    fn repeated(&self, note: &ResidentRepeatNoteV1) -> bool {
+        self.store.erasures.iter().any(|erasure| {
+            erasure.identity.person == note.identity.person
+                && erasure.identity.class == note.identity.class
+                && erasure.receipt
+                && self.later_time(erasure) > Some(note.time)
+        })
+    }
+
+    /// The higher of the times that the store and the log have for an erasure.
+    fn later_time(&self, erasure: &ResidentStoredErasureV1) -> Option<WallTime> {
+        let request = Some(erasure.identity.request);
+        let logged = self
+            .facts
+            .log
+            .iter()
+            .filter(|fact| erasure_request(&fact.entry.deletion) == request)
+            .map(|fact| fact.entry.time);
+        erasure.time.into_iter().chain(logged).max()
+    }
+
+    /// The file and the number of its last confirmed copy, or until the first
+    /// copy is begun its own, with what the store holds whose entries that
+    /// copy holds.
     fn file_note(&self) -> ResidentFileNoteV1 {
-        let number = if self.facts.backup {
+        let number = if self.facts.copy_begun {
             self.facts.confirmed_number
         } else {
             Some(self.facts.number)
@@ -700,8 +749,12 @@ pub fn log_for_new_file(
             record(&mut log, deletion, time, 1);
         }
     }
-    for ended in &store.ended_grants {
-        // The new log has every ending, noted as logged or not.
+    let revoked = store
+        .ended_grants
+        .iter()
+        .filter(|ended| ended.cause == ResidentEndCauseV1::Revoked);
+    for ended in revoked {
+        // The new log has every one, noted as logged or not.
         let unlogged = ResidentEndedGrantV1 {
             logged: false,
             ..*ended

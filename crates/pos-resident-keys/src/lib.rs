@@ -107,6 +107,12 @@ fn record(
     mut time: WallTime,
     number: u64,
 ) -> u64 {
+    // Key ids ascend, as the key file writes them.
+    if let ResidentDeletionV1::RetentionEnded { key_ids, .. }
+    | ResidentDeletionV1::Erasure { key_ids, .. } = &mut deletion
+    {
+        key_ids.sort_unstable();
+    }
     let told: Vec<&ResidentLogEntryV1> = log
         .iter()
         .filter(|entry| same_subject(&entry.deletion, &deletion))
