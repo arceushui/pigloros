@@ -4,8 +4,9 @@
 //! immediate transaction under `synchronous=FULL`.
 
 use pos_core::{
-    error::CoreError, AppendDedupScope, ConsentAppendPermit, ErasureReferenceV1, Event, EventDraft,
-    EventStore, ResidentKeyStoreErrorV1, SeqRange, TimelineId, WallTime,
+    error::CoreError, AppendDedupScope, ConsentAppendPermit, ErasureErrorV1, ErasureReferenceV1,
+    Event, EventDraft, EventStore, PreparedErasureCasV1, ResidentKeyStoreErrorV1, SeqRange,
+    TimelineId, WallTime,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -170,6 +171,23 @@ impl SqliteStore {
 
     fn resident_reading(&mut self) -> Option<WallTime> {
         self.clock.now().ok()
+    }
+
+    /// Note the freeze time in the transaction that `mutation` runs in.
+    pub(super) fn note_resident_freeze_time(
+        &mut self,
+        mutation: &PreparedErasureCasV1,
+    ) -> Result<(), ErasureErrorV1> {
+        if !crate::resident_keys::freezes(mutation) {
+            return Ok(());
+        }
+        let clock = &mut self.clock;
+        crate::resident_keys::note_freeze(
+            &mut SqliteResidentRecords(&self.conn),
+            mutation.request(),
+            || clock.now().ok(),
+        )
+        .map_err(|_| ErasureErrorV1::ReceiptCommitFailed)
     }
 
     fn append_resident_ending(

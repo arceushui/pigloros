@@ -8,15 +8,16 @@
 use pos_core::{
     ensure_resident_id_v1, ensure_standalone_resident_role_v1, local_erasure_id_v1,
     AuthorityPersistenceErrorV1, AuthorityPersistencePortV1, ConsentRevokedV1, CoreError, EntityId,
-    ErasureErrorV1, ErasurePersistencePortV1, ErasureReferenceV1, ErasureRequestV1, ErasureScopeV1,
-    Event, EventDraft, Hash, LocalErasureAuthorizationV1, LocalErasureIdempotencyV1,
-    ResidentEndedGrantV1, ResidentErasureClassV1, ResidentErasureIdentityV1, ResidentFileNoteV1,
-    ResidentGrantRefV1, ResidentGrantStandingV1, ResidentHolderV1, ResidentKeyAssignmentV1,
-    ResidentKeyRowV1, ResidentKeyStateV1, ResidentKeyStoreErrorV1, ResidentLogGrantV1,
-    ResidentLoggedErasureV1, ResidentNotedFileV1, ResidentRecordV1, ResidentRepeatNoteV1,
-    ResidentRepeatV1, ResidentRetentionEndV1, ResidentStartActionsV1, ResidentStartFactsV1,
-    ResidentStartQueryV1, ResidentStoredErasureV1, ResidentWithdrawnV1, TimelineId, WallTime,
-    EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
+    ErasureErrorV1, ErasureLifecycleV1, ErasurePersistencePortV1, ErasureReferenceV1,
+    ErasureRequestV1, ErasureScopeV1, Event, EventDraft, Hash, LocalErasureAuthorizationV1,
+    LocalErasureIdempotencyV1, PreparedErasureCasV1, ResidentEndedGrantV1, ResidentErasureClassV1,
+    ResidentErasureIdentityV1, ResidentFileNoteV1, ResidentGrantRefV1, ResidentGrantStandingV1,
+    ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyRowV1, ResidentKeyStateV1,
+    ResidentKeyStoreErrorV1, ResidentLogGrantV1, ResidentLoggedErasureV1, ResidentNotedFileV1,
+    ResidentRecordV1, ResidentRepeatNoteV1, ResidentRepeatV1, ResidentRetentionEndV1,
+    ResidentStartActionsV1, ResidentStartFactsV1, ResidentStartQueryV1, ResidentStoredErasureV1,
+    ResidentWithdrawnV1, TimelineId, WallTime, EVENT_TYPE_CONSENT_GRANTED_V1,
+    EVENT_TYPE_CONSENT_REVOKED_V1,
 };
 
 /// Key rows, by key id.
@@ -273,6 +274,28 @@ fn new_time(records: &mut impl ResidentRecordsV1, reading: Option<WallTime>) -> 
         .filter(|time| *time <= LAST_READING)
         .map_or(next, |time| time.max(next));
     save(records, HIGHEST_TIME, &[], &time).map(|()| time)
+}
+
+/// Whether a prepared erasure change writes an `AccessFrozen` state.
+pub(crate) fn freezes(mutation: &PreparedErasureCasV1) -> bool {
+    mutation
+        .new_states()
+        .iter()
+        .any(|state| state.state().lifecycle() == ErasureLifecycleV1::AccessFrozen)
+}
+
+/// Note the time of a request's freeze, unless one is noted.
+pub(crate) fn note_freeze(
+    records: &mut impl ResidentRecordsV1,
+    request: ErasureReferenceV1,
+    clock: impl FnOnce() -> Option<WallTime>,
+) -> Outcome<()> {
+    let request = request.digest();
+    if has(records, FREEZE_TIME, &request)? {
+        return Ok(());
+    }
+    let time = new_time(records, clock())?;
+    save(records, FREEZE_TIME, &request, &time)
 }
 
 pub(crate) fn note_withdrawal(

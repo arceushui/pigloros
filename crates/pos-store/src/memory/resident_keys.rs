@@ -3,8 +3,9 @@
 use std::collections::BTreeMap;
 
 use pos_core::{
-    AppendDedupScope, ConsentAppendPermit, CoreError, ErasureReferenceV1, Event, EventDraft,
-    EventStore, ResidentKeyStoreErrorV1, SeqRange, TimelineId, WallTime,
+    AppendDedupScope, ConsentAppendPermit, CoreError, ErasureErrorV1, ErasureReferenceV1, Event,
+    EventDraft, EventStore, PreparedErasureCasV1, ResidentKeyStoreErrorV1, SeqRange, TimelineId,
+    WallTime,
 };
 
 use super::MemoryStore;
@@ -70,6 +71,21 @@ impl MemoryStore {
 
     fn resident_reading(&mut self) -> Option<WallTime> {
         self.clock.now().ok()
+    }
+
+    /// The records as they are after `mutation`, if it freezes its request.
+    pub(super) fn records_with_freeze_time(
+        &mut self,
+        mutation: &PreparedErasureCasV1,
+    ) -> Result<Option<MemoryResidentRecordsV1>, ErasureErrorV1> {
+        if !crate::resident_keys::freezes(mutation) {
+            return Ok(None);
+        }
+        let mut records = self.resident_records.clone();
+        let clock = &mut self.clock;
+        crate::resident_keys::note_freeze(&mut records, mutation.request(), || clock.now().ok())
+            .map_err(|_| ErasureErrorV1::ReceiptCommitFailed)?;
+        Ok(Some(records))
     }
 
     fn append_resident_ending(

@@ -4428,7 +4428,14 @@ impl ErasurePersistencePortV1 for MemoryStore {
                 StoredErasureManifestV1::new(*digest, bytes.clone()).map(|stored| stored.digest())
             })
             .transpose()
-            .and_then(|current_digest| apply_memory_erasure_cas(self, &mutation, current_digest));
+            .and_then(|current_digest| {
+                let records = self.records_with_freeze_time(&mutation)?;
+                let outcome = apply_memory_erasure_cas(self, &mutation, current_digest)?;
+                if let Some(records) = records {
+                    self.resident_records = records;
+                }
+                Ok(outcome)
+            });
         self.invalidate_inventory_generation_after_cas(result);
         result
     }
