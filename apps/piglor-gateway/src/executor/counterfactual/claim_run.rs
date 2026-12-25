@@ -358,11 +358,12 @@ fn held_result(claim: Ulid, member: u8, held: HeldMemberV1, failure: FailureV1) 
     }
 }
 
-/// A lost record ends the whole claim as a corrupt one does.
-const fn check_lost(held: &HeldMemberV1) -> Result<(), Halt> {
+/// Pass a held member on, unless a record of it is lost, which ends the whole
+/// claim as a corrupt one does.
+const fn unless_lost(held: HeldMemberV1) -> Result<HeldMemberV1, Halt> {
     match held {
         HeldMemberV1::Lost => Err(Halt::Mark(ClaimEndV1::Corrupt)),
-        _ => Ok(()),
+        held => Ok(held),
     }
 }
 
@@ -496,8 +497,7 @@ impl<P: ClaimRunPortsV1, B: BackoffV1> Claim<'_, P, B> {
     }
 
     async fn result_of(&mut self, member: u8) -> Result<MemberResultV1, Halt> {
-        let held = persist!(self, Unread, self.ports.held_member(member))?;
-        check_lost(&held)?;
+        let held = persist!(self, Unread, self.ports.held_member(member)).and_then(unless_lost)?;
         match self.stop {
             Some(cause) => Ok(self.stopped(member, held, cause)),
             None => self.drive(member, held).await,
@@ -564,8 +564,8 @@ impl<P: ClaimStorePortsV1, B: BackoffV1> Claim<'_, P, B> {
     }
 
     async fn closed_member(&mut self, member: u8) -> Result<(), Halt> {
-        let held = self.ports.held_member(member).await.map_err(unread)?;
-        check_lost(&held)?;
+        let read = self.ports.held_member(member).await.map_err(unread);
+        let held = read.and_then(unless_lost)?;
         let result = held_result(self.id, member, held, closed_failure());
         self.record(result).await
     }
