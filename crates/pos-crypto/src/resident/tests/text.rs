@@ -236,6 +236,17 @@ fn a_receipt_and_a_check_code_refuse_zeros_and_unknown_holders() -> TestResult {
 }
 
 #[test]
+fn a_signer_and_a_noted_text_refuse_an_unknown_holder() -> TestResult {
+    let signer = [&[1, 2], checking_key().to_bytes().as_slice()].concat();
+    let read = ResidentSignerTextV1::from_text(&of_bytes("pgsigner", &signer)?);
+    assert_eq!(read, Err(ResidentErrorV1::InvalidField));
+    let noted = [&[1, 2, 0], [0x44; 16].as_slice(), &u64::to_be_bytes(5)].concat();
+    let read = ResidentNotedTextV1::from_text(&of_bytes("pgnoted", &noted)?);
+    assert_eq!(read, Err(ResidentErrorV1::InvalidField));
+    Ok(())
+}
+
+#[test]
 fn what_the_store_notes_has_zeros_only_where_the_kind_allows() -> TestResult {
     let zero_id = [0; 16];
     let id = [0x44; 16];
