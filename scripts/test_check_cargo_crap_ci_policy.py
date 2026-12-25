@@ -603,6 +603,65 @@ class CargoCrapCiPolicyTests(unittest.TestCase):
                 )
                 self.assertNotEqual(missing.returncode, 0)
 
+    def test_the_daily_run_publishes_only_a_missing_baseline(self) -> None:
+        def artifact(**changes) -> dict:
+            run = {"head_branch": "main", "head_sha": "abc",
+                   "head_repository_id": 1, "repository_id": 1}
+            expired = changes.pop("expired", False)
+            return {"expired": expired, "workflow_run": run | changes}
+
+        def listing(*artifacts: dict) -> str:
+            return json.dumps({"artifacts": list(artifacts)})
+
+        cases = [
+            (listing(), 0, "publish=true\n"),
+            (listing(artifact()), 0, ""),
+            (listing() + listing(artifact()), 0, ""),
+            ('{"message": "Not Found"}', 0, None),
+            ("not json", 0, None),
+            ("", 0, ""),
+            (listing(), 1, None),
+        ]
+        # The resolver ignores each of these, so none of them is a baseline.
+        cases += [
+            (listing(artifact(**change)), 0, "publish=true\n")
+            for change in (
+                {"expired": True}, {"head_branch": "feature"}, {"head_sha": "def"},
+                {"head_repository_id": 2},
+            )
+        ]
+        for listing_text, status, expected in cases:
+            with self.subTest(listing=listing_text, status=status), \
+                    tempfile.TemporaryDirectory() as directory:
+                work = pathlib.Path(directory)
+                (work / "listing").write_text(listing_text, encoding="utf-8")
+                stub = work / "gh"
+                stub.write_text(
+                    f'#!/bin/sh\nprintf \'%s\\n\' "$@" > "{work}/arguments"\n'
+                    f'cat "{work}/listing"\nexit {status}\n',
+                    encoding="utf-8",
+                )
+                stub.chmod(0o755)
+                output = work / "output"
+                output.touch()
+                result = subprocess.run(
+                    ["bash", "-c", CHECKER.KEEP_BASELINE_COMMAND],
+                    env={
+                        "PATH": f"{work}:{os.environ['PATH']}",
+                        "GITHUB_REPOSITORY": "owner/repo",
+                        "GITHUB_SHA": "abc",
+                        "GITHUB_OUTPUT": str(output),
+                    },
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode == 0, expected is not None)
+                self.assertEqual(output.read_text(encoding="utf-8"), expected or "")
+                self.assertEqual((work / "arguments").read_text(encoding="utf-8").split(), [
+                    "api", "--method", "GET", "--paginate", "repos/owner/repo/actions/artifacts",
+                    "-f", "name=cargo-crap-baseline-abc", "-f", "per_page=100",
+                ])
+
     def test_resolver_executes_the_exact_trusted_artifact_query(self) -> None:
         result, logs = self.run_resolver("4242\n")
 

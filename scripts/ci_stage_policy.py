@@ -8,6 +8,9 @@ cargo-crap, Memory benchmark) all compare against them, so the copies in
 ci.yml cannot drift apart. ci-gate applies the same rule to every blocking job,
 and its real script is executed here to judge a job's result.
 
+A push to main whose tree a merge-queue test passed (``tested``) starts only
+coverage and CodeQL from these stages; the jobs that publish nothing skip.
+
 Every stage condition starts with ``!cancelled()`` so a skipped dependency is
 judged by the explicit result checks below rather than by implicit success().
 """
@@ -21,6 +24,13 @@ import subprocess
 
 RUST_SCOPE = "needs.ci_change_scope.outputs.rust"
 IN_RUST_SCOPE = f"({RUST_SCOPE} == 'true' || github.event_name != 'pull_request')"
+TESTED_SCOPE = "needs.ci_change_scope.outputs.tested"
+TESTED = f"{TESTED_SCOPE} == 'true'"
+NOT_TESTED = f"{TESTED_SCOPE} != 'true'"
+SCOPE_SUCCEEDED = "needs.ci_change_scope.result == 'success'"
+# The conditions of the jobs the preflight stage waits for.
+PREFLIGHT_SCOPED_IF = "${{ " + f"{IN_RUST_SCOPE} && {NOT_TESTED}" + " }}"
+PREFLIGHT_ALWAYS_IF = "${{ " + NOT_TESTED + " }}"
 
 # Preflight stage: always-required jobs, Trunk (pull requests only) and the
 # Rust-scoped policy jobs.
@@ -100,24 +110,40 @@ def _condition(*terms: str) -> str:
     return "${{ !cancelled() && " + " && ".join(terms) + " }}"
 
 
-PREFLIGHT_STAGE_IF = _condition(PREFLIGHT_PASSED, IN_RUST_SCOPE)
+# Preflight's own checks, after the scope job's result.
+_PREFLIGHT_CHECKS = PREFLIGHT_PASSED.removeprefix(f"{SCOPE_SUCCEEDED} && ")
+PREFLIGHT_STAGE_IF = _condition(SCOPE_SUCCEEDED, NOT_TESTED, _PREFLIGHT_CHECKS, IN_RUST_SCOPE)
+# Coverage feeds the trusted cargo-crap baseline, so a tested push runs it
+# although the jobs it otherwise waits for are skipped.
+COVERAGE_IF = _condition(
+    SCOPE_SUCCEEDED, f"({TESTED} || ({_PREFLIGHT_CHECKS} && {IN_RUST_SCOPE}))"
+)
 CORE_STAGE_IF = _condition(CORE_PASSED, IN_RUST_SCOPE)
 DOCKER_BUILD_IF = _condition(
     CORE_PASSED, "needs.third-party-notices.result == 'success'", IN_RUST_SCOPE
 )
+# The queue materializes only the pull-request variant of the bundles, so a
+# tested push runs the published one itself.
+MATERIALIZE_IF = _condition(
+    SCOPE_SUCCEEDED,
+    f"({TESTED} || ({CORE_PASSED.removeprefix(f'{SCOPE_SUCCEEDED} && ')} && {IN_RUST_SCOPE}))",
+)
 # The ruleset's code_scanning rule needs an analysis for every pull-request
 # head, so documentation-only pull requests run CodeQL whatever core reports.
+# A tested push still publishes main's code scanning result.
 CODEQL_IF = _condition(
-    "needs.ci_change_scope.result == 'success'",
-    f"(({CORE_PASSED}) || {RUST_SCOPE} == 'false')",
+    SCOPE_SUCCEEDED,
+    f"({TESTED} || (({CORE_PASSED}) || {RUST_SCOPE} == 'false'))",
 )
 MUTATION_IF = _condition(
     STANDARD_PASSED, "github.event_name == 'pull_request'", f"{RUST_SCOPE} == 'true'"
 )
 ASAN_IF = _condition(STANDARD_PASSED, "needs.asan-build.result == 'success'", IN_RUST_SCOPE)
+# The queue never runs the main reports, so a tested push runs them.
 MAIN_REPORT_IF = _condition(
     "github.event_name != 'pull_request'",
-    STANDARD_PASSED,
+    SCOPE_SUCCEEDED,
+    f"({TESTED} || ({STANDARD_PASSED.removeprefix(f'{SCOPE_SUCCEEDED} && ')}))",
     "needs.cargo-crap.result == 'success'",
 )
 
@@ -132,21 +158,21 @@ STAGE_CONSUMERS = {
             "test-shard",
             "clippy",
             "static-launcher",
-            "coverage",
             "credential-custody",
         )
     },
+    "coverage": ("preflight", PREFLIGHT_STAGE_NEEDS, COVERAGE_IF),
     **{
         name: ("core", CORE_STAGE_NEEDS, CORE_STAGE_IF)
         for name in (
             "rustdoc",
             "reference-evaluator-release",
-            "materialize-conformance-bundles",
             "audit",
             "asan-build",
             "world-client-wasm",
         )
     },
+    "materialize-conformance-bundles": ("core", CORE_STAGE_NEEDS, MATERIALIZE_IF),
     "docker-build": ("core", CORE_STAGE_NEEDS, DOCKER_BUILD_IF),
     "codeql": ("core", CORE_STAGE_NEEDS, CODEQL_IF),
     "mutation-checks": ("standard", STANDARD_STAGE_NEEDS, MUTATION_IF),

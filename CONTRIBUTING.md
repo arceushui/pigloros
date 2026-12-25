@@ -107,8 +107,8 @@ exempted merely to satisfy coverage.
 
 ## How CI chooses its scope
 
-The main CI workflow runs for pull requests, pushes to `main`, and manual
-dispatches. Pull requests first run `ci_change_scope`. The trusted base
+The main CI workflow runs for pull requests, pushes to `main`, a daily
+schedule, and manual dispatches. Pull requests first run `ci_change_scope`. The trusted base
 revision provides `.github/rust-scope.yml`, which keeps the decision about
 whether a change affects Rust code out of the pull request's untrusted edits.
 
@@ -168,6 +168,42 @@ workflows, a new crate), or a resolver failure. Because every Cargo command
 runs with `--locked`, a change to the internal dependency graph also changes
 `Cargo.lock` and so runs everything. The merge queue therefore always tests
 the whole workspace before anything reaches `main`.
+
+### Pushes to `main` that the merge queue already tested
+
+On a push to `main`, `scripts/main_run_scope.py` asks the GitHub API for a
+merge-queue test run that the Trunk app started in this repository, that had
+completed with success by the time of the decision, and that either has the git
+tree of the pushed commit or has the tree of a later first-parent `main` commit
+whose queue branch grew from a `main` commit older than the pushed one. Only the
+first commit after that base to reach the tested tree counts, and none when the
+base already has it, so a revert back to the tree vouches for nothing before
+it. Such an earlier commit is covered by the tested tree, not
+by a test of its own tree. The decision runs right after the push and waits at
+most a minute for a young commit, so a queue run still running then does not
+count.
+
+The push leaves a job out only if that same job, including every called and
+matrix job, concluded `success` in that run's latest attempt. A job the queue
+run skipped, failed, renamed or does not list makes the push run in full. The
+Windows readiness soak is judged on its own: the push leaves it out only if the
+queue run passed it. A tested push therefore keeps coverage and the two owner
+lanes (inputs of the cargo-crap baseline), cargo-crap itself, CodeQL, the module
+and dependency-graph reports, which the queue never runs, and the bundle
+materialization, whose published variant the queue never runs. `ci-gate` judges
+exactly that set.
+
+The artifacts the left-out jobs upload are not made for such a commit, among
+them `reference-evaluator-<sha>`, which no workflow, script or deployment reads;
+`deploy.yml` builds its own notice bundle. The daily run makes them for the
+commit it runs on.
+
+The run is a full one when the commit changes a Cargo manifest or lockfile, the
+toolchain, Cargo configuration, a Dockerfile or anything under `.github/` (a
+cache key or the checks themselves may change), and whenever the API answer is
+missing, failed or unexpected. The daily run is always full, so a main-only
+cache that GitHub evicted is written again within a day. It publishes a
+cargo-crap baseline only for a commit that has none.
 
 ## Required CI sequence
 
