@@ -118,6 +118,15 @@ DROP_TEST_ONLY_BASELINE_COMMAND = (
     '"${{ runner.temp }}/cargo-crap-baseline.json" '
     '"${{ runner.temp }}/cargo-crap-test-only.txt"\n'
 )
+KEEP_BASELINE_COMMAND = (
+    "set -euo pipefail\n"
+    'listing="$(gh api --method GET "repos/${GITHUB_REPOSITORY}/actions/artifacts" '
+    '-f name="cargo-crap-baseline-${GITHUB_SHA}" -f per_page=100)"\n'
+    """live="$(jq '[.artifacts[] | select(.expired != true)] | length' <<< "${listing}")"\n"""
+    'if [[ "${live}" == "0" ]]; then\n'
+    "  echo 'publish=true' >> \"${GITHUB_OUTPUT}\"\n"
+    "fi\n"
+)
 GENERATE_BASELINE_COMMAND = (
     SCORE_PREAMBLE
     + EXCLUSION_ARGS
@@ -511,7 +520,7 @@ def check_workflow(
     require(job.get("timeout-minutes") == 70, "cargo-crap timeout changed")
     steps = job.get("steps")
     require(isinstance(steps, list), "cargo-crap steps must be an array")
-    require(len(steps) == 21, "cargo-crap must contain the exact trusted step sequence")
+    require(len(steps) == 22, "cargo-crap must contain the exact trusted step sequence")
     require([step.get("name") for step in steps] == [
         None, None, "Install cargo-crap", "Download hosted LCOV", "Download hosted native LCOV",
         "Bind native and Linux coverage to this checkout",
@@ -523,7 +532,8 @@ def check_workflow(
         "Drop the unmeasured owner U-tier sources from the trusted baseline",
         "Drop test-only sources from the trusted baseline",
         "Generate trusted current baseline", "Analyze CRAP score changes", "Enforce cargo-crap policy",
-        "Upload cargo-crap report", "Publish trusted main baseline",
+        "Upload cargo-crap report", "Keep an existing baseline over a scheduled one",
+        "Publish trusted main baseline",
     ], "cargo-crap evidence steps must retain their reviewed order")
     require(steps[1] == {"uses": "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8",
                          "with": {"toolchain": "1.97.1"}}, "cargo-crap toolchain changed")
@@ -668,12 +678,24 @@ def check_workflow(
         "cargo-crap report must always upload through the pinned Action",
     )
     require(
+        named_step(steps, "Keep an existing baseline over a scheduled one")
+        == {
+            "name": "Keep an existing baseline over a scheduled one",
+            "id": "published",
+            "if": "${{ github.event_name == 'schedule' }}",
+            "env": {"GH_TOKEN": "${{ github.token }}"},
+            "run": KEEP_BASELINE_COMMAND,
+        },
+        "the daily run must not shadow an existing baseline",
+    )
+    require(
         named_step(steps, "Publish trusted main baseline")
         == {
             "name": "Publish trusted main baseline",
             "if": (
                 "${{ github.event_name != 'pull_request' && "
-                "github.ref == 'refs/heads/main' }}"
+                "github.ref == 'refs/heads/main' && (github.event_name != 'schedule' "
+                "|| steps.published.outputs.publish == 'true') }}"
             ),
             "uses": UPLOAD_ACTION,
             "with": {

@@ -133,9 +133,11 @@ MUTATION_IF = _condition(
     STANDARD_PASSED, "github.event_name == 'pull_request'", f"{RUST_SCOPE} == 'true'"
 )
 ASAN_IF = _condition(STANDARD_PASSED, "needs.asan-build.result == 'success'", IN_RUST_SCOPE)
+# The queue never runs the main reports, so a tested push runs them.
 MAIN_REPORT_IF = _condition(
     "github.event_name != 'pull_request'",
-    STANDARD_PASSED,
+    SCOPE_SUCCEEDED,
+    f"({TESTED} || ({STANDARD_PASSED.removeprefix(f'{SCOPE_SUCCEEDED} && ')}))",
     "needs.cargo-crap.result == 'success'",
 )
 

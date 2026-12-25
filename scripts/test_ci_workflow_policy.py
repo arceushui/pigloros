@@ -20,6 +20,7 @@ import unittest
 import yaml
 
 import ci_stage_policy as stages
+import main_run_scope
 import test_check_owner_runtime_custody_policy as custody_policy_tests
 import test_check_workspace_coverage_floor as coverage_floor_tests
 import test_merge_owner_bridge_lcov as native_lcov_tests
@@ -230,8 +231,13 @@ MAIN_RUN_DECISION_STEPS = [
 # What a push whose tree the queue tested still runs: the publishers.
 TESTED_PUSH_JOBS = frozenset({
     "ci_change_scope", "coverage", "owner-bridge-windows", "owner-ctap-uhid",
-    "cargo-crap", "codeql", "codeql-required", "mutation-required", "ci-gate",
+    "cargo-crap", "codeql", "codeql-required", "mutation-required", "modules-structure", "depgraph", "ci-gate",
 })
+# One group per main push, and the daily run apart from a manual one.
+CONCURRENCY_KEY = (
+    "${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}"
+    "${{ github.event_name == 'schedule' && '-schedule' || '' }}"
+)
 CI_WORKFLOW_POLICY_TEST_STEP = {
     "name": "Test CI workflow policy",
     "run": "python scripts/test_ci_workflow_policy.py",
@@ -1154,8 +1160,10 @@ STAGE_REFERENCE = {
         ("modules-structure", "depgraph"),
         (
             ["ci_change_scope", "standard-stage", "cargo-crap"],
-            "${{ " + NOT_TESTED + " && github.event_name != 'pull_request' && "
-            "needs.standard-stage.result == 'success' && "
+            "${{ !cancelled() && github.event_name != 'pull_request' && "
+            "needs.ci_change_scope.result == 'success' && "
+            "(needs.ci_change_scope.outputs.tested == 'true' || "
+            "needs.standard-stage.result == 'success') && "
             "needs.cargo-crap.result == 'success' }}",
         ),
     ),
@@ -1502,7 +1510,7 @@ def assert_owner_windows_lane(workflow: dict, native: dict) -> None:
         "needs": ["ci_change_scope", "ledger-windows"],
         "if": OWNER_WINDOWS_LANE_IF,
         "uses": "./.github/workflows/owner-bridge-windows.yml",
-        "with": {"publish_only": "${{ needs.ci_change_scope.outputs.tested == 'true' }}"},
+        "with": {"publish_only": "${{ needs.ci_change_scope.outputs.soak_proven == 'true' }}"},
         "permissions": {"contents": "read"},
     }
     if jobs.get("owner-bridge-windows") != expected:
@@ -4028,7 +4036,7 @@ def assert_static_launcher_contract(workflow: dict) -> None:
     if set(workflow) != {"name", trigger_key, "concurrency", "permissions", "env", "jobs"}:
         raise AssertionError("static-launcher requires the reviewed workflow root envelope")
     if workflow["name"] != "ci" or workflow["concurrency"] != {
-        "group": "ci-${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}",
+        "group": "ci-" + CONCURRENCY_KEY,
         "cancel-in-progress": True,
     }:
         raise AssertionError("static-launcher requires the reviewed workflow controls")
@@ -4073,6 +4081,32 @@ def simulate_jobs(jobs: dict, *, event: str, tested: str) -> dict[str, str]:
             results[name] = "success" if starts else "skipped"
             pending.remove(name)
     return results
+
+
+def run_job_names(job_id: str, job: dict) -> list[str]:
+    """The names GitHub gives this job's entries in a run."""
+    name = job.get("name", job_id)
+    if "uses" in job:
+        callee = load_workflow(ROOT / job["uses"].removeprefix("./"))
+        return [
+            f"{name} / {inner}"
+            for inner_id, inner_job in callee["jobs"].items()
+            for inner in run_job_names(inner_id, inner_job)
+        ]
+    matrix = job.get("strategy", {}).get("matrix")
+    if matrix is None:
+        if "${{" in name:
+            raise AssertionError(f"cannot expand the name of {job_id}")
+        return [name]
+    names = [name]
+    for key, values in matrix.items():
+        placeholder = "${{ matrix." + key + " }}"
+        if not isinstance(values, list) or key in ("include", "exclude") or placeholder not in name:
+            raise AssertionError(f"cannot expand the matrix of {job_id}")
+        names = [item.replace(placeholder, str(value)) for item in names for value in values]
+    if any("${{" in item for item in names):
+        raise AssertionError(f"cannot expand the name of {job_id}")
+    return names
 
 
 class TestedPushTests(unittest.TestCase):
@@ -4126,8 +4160,28 @@ class TestedPushTests(unittest.TestCase):
         scope = self.jobs["ci_change_scope"]
         self.assertEqual(scope["steps"][1:3], MAIN_RUN_DECISION_STEPS)
         self.assertEqual(scope["outputs"]["tested"], "${{ steps.tested.outputs.tested }}")
+        self.assertEqual(
+            scope["outputs"]["soak_proven"], "${{ steps.tested.outputs.soak_proven }}")
         self.assertEqual(scope["permissions"], {
             "actions": "read", "contents": "read", "pull-requests": "read"})
+
+    def test_the_decision_names_exactly_the_jobs_a_tested_push_leaves_out(self) -> None:
+        full = simulate_jobs(self.jobs, event="push", tested="false")
+        tested = simulate_jobs(self.jobs, event="push", tested="true")
+        left_out = [
+            name
+            for job_id, job in self.jobs.items()
+            if full.get(job_id) == "success" and tested[job_id] == "skipped"
+            for name in run_job_names(job_id, job)
+        ]
+        self.assertEqual(sorted(main_run_scope.LEFT_OUT_JOBS), sorted(left_out))
+        native = run_job_names("owner-bridge-windows", self.jobs["owner-bridge-windows"])
+        self.assertIn(main_run_scope.SOAK_JOB, native)
+        self.assertEqual(main_run_scope.SOAK_JOB.split(" / ")[1], "readiness-soak")
+
+    def test_the_daily_run_does_not_share_a_manual_runs_group(self) -> None:
+        codeql = load_workflow(ROOT / ".github/workflows/codeql.yml")
+        self.assertEqual(codeql["concurrency"]["group"], "codeql-" + CONCURRENCY_KEY)
 
     def test_the_windows_soak_publishes_nothing_and_skips_a_tested_push(self) -> None:
         native = load_workflow(ROOT / ".github/workflows/owner-bridge-windows.yml")

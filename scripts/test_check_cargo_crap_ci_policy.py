@@ -603,6 +603,50 @@ class CargoCrapCiPolicyTests(unittest.TestCase):
                 )
                 self.assertNotEqual(missing.returncode, 0)
 
+    def test_the_daily_run_publishes_only_a_missing_baseline(self) -> None:
+        live = '{"artifacts": [{"expired": false}]}'
+        cases = (
+            ('{"artifacts": []}', 0, "publish=true\n"),
+            ('{"artifacts": [{"expired": true}]}', 0, "publish=true\n"),
+            (live, 0, ""),
+            ('{"artifacts": [{}]}', 0, ""),
+            ('{"message": "Not Found"}', 0, None),
+            ("not json", 0, None),
+            ("", 0, ""),
+            ('{"artifacts": []}', 1, None),
+        )
+        for listing, status, expected in cases:
+            with self.subTest(listing=listing, status=status), \
+                    tempfile.TemporaryDirectory() as directory:
+                work = pathlib.Path(directory)
+                (work / "listing").write_text(listing, encoding="utf-8")
+                stub = work / "gh"
+                stub.write_text(
+                    f'#!/bin/sh\nprintf \'%s\\n\' "$@" > "{work}/arguments"\n'
+                    f'cat "{work}/listing"\nexit {status}\n',
+                    encoding="utf-8",
+                )
+                stub.chmod(0o755)
+                output = work / "output"
+                output.touch()
+                result = subprocess.run(
+                    ["bash", "-c", CHECKER.KEEP_BASELINE_COMMAND],
+                    env={
+                        "PATH": f"{work}:{os.environ['PATH']}",
+                        "GITHUB_REPOSITORY": "owner/repo",
+                        "GITHUB_SHA": "abc",
+                        "GITHUB_OUTPUT": str(output),
+                    },
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(result.returncode == 0, expected is not None)
+                self.assertEqual(output.read_text(encoding="utf-8"), expected or "")
+                self.assertEqual((work / "arguments").read_text(encoding="utf-8").split(), [
+                    "api", "--method", "GET", "repos/owner/repo/actions/artifacts",
+                    "-f", "name=cargo-crap-baseline-abc", "-f", "per_page=100",
+                ])
+
     def test_resolver_executes_the_exact_trusted_artifact_query(self) -> None:
         result, logs = self.run_resolver("4242\n")
 

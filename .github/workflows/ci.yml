@@ -60,7 +60,7 @@ on:
 # own group so main runs are never cancelled: each main commit must publish the
 # trusted cargo-crap baseline that later pull requests resolve against.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}${{ github.event_name == 'schedule' && '-schedule' || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -130,6 +130,7 @@ jobs:
       rust_doc_packages: ${{ steps.rust_packages.outputs.rust_doc_packages }}
       conformance: ${{ steps.rust_packages.outputs.conformance }}
       tested: ${{ steps.tested.outputs.tested }}
+      soak_proven: ${{ steps.tested.outputs.soak_proven }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'pull_request'
@@ -934,7 +935,7 @@ jobs:
       needs.ci_change_scope.outputs.owner_windows == 'true' }}
     uses: ./.github/workflows/owner-bridge-windows.yml
     with:
-      publish_only: ${{ needs.ci_change_scope.outputs.tested == 'true' }}
+      publish_only: ${{ needs.ci_change_scope.outputs.soak_proven == 'true' }}
     permissions:
       contents: read
 
@@ -1421,8 +1422,22 @@ jobs:
           name: cargo-crap-report-${{ github.sha }}
           path: ${{ runner.temp }}/cargo-crap-report.json
           if-no-files-found: ignore
+      # The resolver takes the newest baseline of a commit, so the daily run
+      # must not put a second one over the push run's.
+      - name: Keep an existing baseline over a scheduled one
+        id: published
+        if: ${{ github.event_name == 'schedule' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          listing="$(gh api --method GET "repos/${GITHUB_REPOSITORY}/actions/artifacts" -f name="cargo-crap-baseline-${GITHUB_SHA}" -f per_page=100)"
+          live="$(jq '[.artifacts[] | select(.expired != true)] | length' <<< "${listing}")"
+          if [[ "${live}" == "0" ]]; then
+            echo 'publish=true' >> "${GITHUB_OUTPUT}"
+          fi
       - name: Publish trusted main baseline
-        if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+        if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && (github.event_name != 'schedule' || steps.published.outputs.publish == 'true') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cargo-crap-baseline-${{ github.sha }}
@@ -2281,7 +2296,7 @@ jobs:
     if: &main-report-if >-
       ${{ !cancelled() && github.event_name != 'pull_request' &&
       needs.ci_change_scope.result == 'success' &&
-      needs.conformance-fixtures.result == 'success' &&
+      (needs.ci_change_scope.outputs.tested == 'true' || (needs.conformance-fixtures.result == 'success' &&
       needs.conformance-non-linux.result == 'success' &&
       ((github.event_name == 'pull_request' && needs.trunk-pr.result == 'success') ||
       (github.event_name != 'pull_request' && needs.trunk-pr.result == 'skipped')) &&
@@ -2321,7 +2336,7 @@ jobs:
       needs.docker-build.result == 'skipped' &&
       needs.world-client-wasm.result == 'skipped' &&
       needs.world-client-browser-parity.result == 'skipped' &&
-      needs.asan-build.result == 'skipped' && needs.static-launcher.result == 'skipped'))
+      needs.asan-build.result == 'skipped' && needs.static-launcher.result == 'skipped'))))
       && needs.cargo-crap.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
