@@ -204,3 +204,36 @@ The `piglor-gateway` image ships the same bundle (#798) at
   contract, which cannot run outside a manual dispatch.
 - Existing image callers still choose the default workspace-wide superset.
   They can select `scope: gateway` when adopting the gateway-only mode (#1093).
+
+## Images copied to this project's GHCR
+
+`.github/pinned-images.txt` lists images that
+`scripts/mirror_pinned_images.py` copies, as their whole multi-arch index and
+with their digests unchanged, to `ghcr.io/arceushui/pigloros/base/<name>`. The
+copies are public, and public visibility cannot be undone: list only images the
+project may redistribute, unchanged. The `mirror images` workflow publishes
+`main` only: on a push that changes the list, or by hand. It never runs on
+`pull_request`. That holds for the reviewed workflow file: a run dispatched on
+a branch uses that branch's copy of it.
+
+GitHub publishes no rate limit for GHCR.
+
+To add or move a pin, the list comes first and its use second:
+
+1. Resolve the digest (step 2 of the update procedure above).
+2. Change the list, and the approved rows in
+   `scripts/test_mirror_pinned_images.py`, in a pull request of their own.
+   Merging it publishes the image.
+3. After the `mirror images` run succeeds, use the new digest in a second pull
+   request.
+
+The copy is tagged `<tag>-<first 12 hex of the digest>`, so an old pin keeps its
+tag, and a tag holding another digest is never overwritten. The run succeeds
+only when every listed copy, with every manifest of its index, is in place and
+readable without a login. A new package may start private; the failed run names
+its settings page, where an owner makes it public once; then run the workflow
+again. The copy stops at the first failure without retrying.
+
+BuildKit's own image has no automatic update. Pick a release from
+<https://github.com/moby/buildkit/releases> and move the `buildkit` line as
+above.
