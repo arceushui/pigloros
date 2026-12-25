@@ -125,6 +125,14 @@ fn assert_member_timeline(
     assert_eq!(timelines.member(claim_event_id, member), Some(child));
 }
 
+/// Every Timeline of the store with its head, in identifier order.
+fn timelines_of(fixture: &mut Fixture) -> Vec<Timeline> {
+    let mut reads = must(fixture.sources.host.read_sender());
+    let mut all = must(reads.timelines());
+    all.sort_by_key(|timeline| timeline.meta.id);
+    all
+}
+
 fn assert_forked(config: StoreConfig) {
     let mut fixture = claim_of(config, fork_request());
     let mut timelines = CounterfactualTimelinesV1::default();
@@ -133,9 +141,14 @@ fn assert_forked(config: StoreConfig) {
     let forked = must(fork(&mut fixture, &mut timelines, 0, given.clone()));
     assert_eq!(forked.rebuilt, rebuilt);
     assert_member_timeline(&mut fixture, &timelines, 0, forked.timeline_id);
-    // A restart gets the same Fork Timeline back.
-    let again = fork(&mut fixture, &mut timelines, 0, given);
-    assert_eq!(again, Ok(forked));
+    // A restart whose set never got the child, as after a crash between the
+    // Fork and the set, gets the same Fork Timeline back and writes nothing.
+    let written = timelines_of(&mut fixture);
+    let mut restarted = CounterfactualTimelinesV1::default();
+    let again = fork(&mut fixture, &mut restarted, 0, given);
+    assert_eq!(again, Ok(forked.clone()));
+    assert_eq!(timelines_of(&mut fixture), written);
+    assert_member_timeline(&mut fixture, &restarted, 0, forked.timeline_id);
 }
 
 #[test]
@@ -185,6 +198,29 @@ fn a_plan_that_differs_from_the_stored_one_keeps_its_answer() {
     let mut given = inputs(&fixture);
     given.admitted.bindings.scheduler_digest = [0x99; 32];
     assert_refused(fixture, given, INTERNAL);
+}
+
+#[test]
+fn a_structural_difference_decides_a_plan_that_also_differs() {
+    let fixture = fork_claim();
+    let mut given = PreForkInputsV1 {
+        built: composition(Some("world.observed")),
+        ..inputs(&fixture)
+    };
+    given.admitted.bindings.scheduler_digest = [0x99; 32];
+    assert_refused(fixture, given, INCOMPATIBLE);
+}
+
+#[test]
+fn an_erased_parent_outranks_a_structural_difference() {
+    let fixture = fork_claim();
+    fixture.sources.host.freeze_timeline_for_test(parent());
+    let given = PreForkInputsV1 {
+        built: composition(Some("world.observed")),
+        ..inputs(&fixture)
+    };
+    let refusal = ForkRefusalV1::Create(ErasureHostErrorV1::AccessFrozen);
+    assert_refused(fixture, given, refusal);
 }
 
 #[test]

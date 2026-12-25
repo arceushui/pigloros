@@ -289,7 +289,7 @@ impl Fixture {
             entity: self.entity,
             record: &self.committed.claim,
         };
-        rebuild_member_plan(&mut self.sources.host, claim, member, installed)
+        rebuild_member_plan(&mut self.sources.host, claim, member, installed, true)
     }
 
     fn rebuild_changed(

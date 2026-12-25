@@ -17,7 +17,6 @@ use super::{
     plan_rebuild::{rebuild_member_plan, PlanRebuildErrorV1, RebuiltMemberV1},
     records::fork_operation,
     timelines::CounterfactualTimelinesV1,
-    worker::{pre_fork_check, PlanComparisonV1},
 };
 
 /// What the host supplies for one member's pre-Fork check.
@@ -39,18 +38,6 @@ pub struct ForkedMemberV1 {
     pub timeline_id: TimelineId,
     /// The plan and provenance the later steps run under.
     pub rebuilt: RebuiltMemberV1,
-}
-
-/// The structural composition check, made next to the composition hash check.
-fn same_composition(
-    installed: &PluginComposition,
-    built: &PluginComposition,
-) -> Result<(), ForkRefusalV1> {
-    pre_fork_check(PlanComparisonV1 {
-        plan_digest: true,
-        profile: installed == built,
-    })
-    .map_err(ForkRefusalV1::Check)
 }
 
 /// Create the member's Fork Timeline at the claim's parent cut, with arguments
@@ -77,9 +64,9 @@ fn create_fork(
 /// Timeline is added to `timelines` in the same call.
 ///
 /// # Errors
-/// The refusal of the plan rebuild, then `incompatible-profile` for a
-/// structural composition that differs, then the host's refusal of the Fork
-/// Timeline. A refusal of either check writes nothing.
+/// The refusal of the plan rebuild, which answers a structural composition
+/// that differs as `incompatible-profile`, then the host's refusal of the Fork
+/// Timeline. A refused rebuild writes nothing.
 pub fn fork_member(
     host: &mut ErasureExecutionHostV1,
     timelines: &mut CounterfactualTimelinesV1,
@@ -92,9 +79,8 @@ pub fn fork_member(
         installed,
         built,
     } = inputs;
-    let rebuilt = rebuild_member_plan(host, claim, member, admitted)
+    let rebuilt = rebuild_member_plan(host, claim, member, admitted, installed == built)
         .map_err(PlanRebuildErrorV1::fork_refusal)?;
-    same_composition(&installed, &built)?;
     let timeline_id = create_fork(host, claim, member).map_err(ForkRefusalV1::Create)?;
     timelines.insert_member(claim.claim_event_id, member, timeline_id);
     Ok(ForkedMemberV1 {

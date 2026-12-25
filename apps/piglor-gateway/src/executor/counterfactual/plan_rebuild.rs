@@ -160,10 +160,12 @@ fn checked_member(
     content: &StoredContentV1,
     sources: CommitSourcesV1,
     installed: AdmittedInputsV1,
+    composition_unchanged: bool,
 ) -> Result<RebuiltMemberV1, FailureAnswerV1> {
     let record = claim.record;
     let bindings = &installed.bindings;
-    let profile = bindings.plugin_composition_digest == sources.room.plugin_composition_hash
+    let profile = composition_unchanged
+        && bindings.plugin_composition_digest == sources.room.plugin_composition_hash
         && bindings.execution_profile.profile_digest == record.profile_digest
         && bindings.trust_policy.snapshot_digest == record.trust_policy_digest;
     let rebuilt = stored_member(content, member)
@@ -228,8 +230,8 @@ const fn source_refusal(error: CommitSourcesErrorV1) -> PlanRebuildErrorV1 {
 /// derived for the member. Its `room` and `mode_profile_digest` are not read.
 /// The caller must take `parent_cut_tick` from the claim's cut.
 ///
-/// The structural `composition()` comparison is not made here: the caller must
-/// make it and answer `incompatible-profile`.
+/// `composition_unchanged` says whether the installed registry's structural
+/// `composition()` equals that of the registry built for the Fork.
 ///
 /// # Errors
 /// The refusal of the content, room or parent read, then
@@ -241,12 +243,21 @@ pub fn rebuild_member_plan(
     claim: ClaimRefV1<'_>,
     member: u8,
     installed: AdmittedInputsV1,
+    composition_unchanged: bool,
 ) -> Result<RebuiltMemberV1, PlanRebuildErrorV1> {
     let record = claim.record;
     let content = load_claim_content(host, claim.entity, record).map_err(content_refusal)?;
     let sources = load_commit_sources(host, &record.scenario_room, &record.parent_cut)
         .map_err(source_refusal)?;
-    checked_member(claim, member, &content, sources, installed).map_err(PlanRebuildErrorV1::Answer)
+    checked_member(
+        claim,
+        member,
+        &content,
+        sources,
+        installed,
+        composition_unchanged,
+    )
+    .map_err(PlanRebuildErrorV1::Answer)
 }
 
 #[cfg(test)]
