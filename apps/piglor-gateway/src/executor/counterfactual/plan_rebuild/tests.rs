@@ -13,7 +13,10 @@ use super::*;
 use crate::executor::counterfactual::{
     commit::{
         commit_request, request_entity,
-        sources::tests::{must, parent, Sources},
+        sources::{
+            tests::{must, parent, Sources},
+            RoomSourcesV1,
+        },
         CommitCommandV1, CommitErrorV1, CommitInputsV1, CommitLimitsV1, CommitRequestV1,
         CommitStateV1, CommittedClaimV1, RequesterV1, CONTENT_EVENT_TYPE,
     },
@@ -366,6 +369,39 @@ fn assert_fork_rebuild(config: StoreConfig) {
             plugin_composition_hash: fixture.sources.composition_hash,
         }
     );
+}
+
+#[test]
+fn binding_the_sources_replaces_every_value_the_room_and_cut_fix() {
+    let fixture = Sources::over(StoreConfig::Memory);
+    let sources = CommitSourcesV1 {
+        room: RoomSourcesV1 {
+            room_id: EntityId::from_ulid(Ulid::from(0x31_u128)),
+            max_ticks: 71,
+            intervention_policy: 3,
+            descriptor_hash: [0x32; 32],
+            scheduler_seed: [0x36; 32],
+            plugin_composition_hash: [0x37; 32],
+        },
+        parent_cut_digest: [0x33; 32],
+    };
+    let parent_cut = ParentCutV1 {
+        timeline_id: Ulid::from(0x34_u128),
+        seq: 35,
+    };
+    let given = installed(&fixture).bindings;
+    let expected = PlanBindingsV1 {
+        room_id: sources.room.room_id.to_string(),
+        room_digest: [0x32; 32],
+        room_max_ticks: 71,
+        intervention_policy: 3,
+        parent_timeline_id: parent_cut.timeline_id.to_bytes(),
+        parent_cut_seq: 35,
+        parent_cut_digest: [0x33; 32],
+        ..given.clone()
+    };
+
+    assert_eq!(sources.bind(&parent_cut, given), expected);
 }
 
 #[test]
