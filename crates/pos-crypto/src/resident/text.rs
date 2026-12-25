@@ -55,17 +55,15 @@ fn read<const N: usize>(hrp: Hrp, text: &str) -> Result<Zeroizing<[u8; N]>, Resi
     Ok(fields)
 }
 
-/// The next `N` bytes of a text's fields.
-fn take<const N: usize>(fields: &mut &[u8]) -> Result<[u8; N], ResidentErrorV1> {
-    let (field, rest) = fields
-        .split_first_chunk::<N>()
-        .ok_or(ResidentErrorV1::InvalidText)?;
-    *fields = rest;
-    Ok(*field)
+/// The next `N` bytes of a text's fields. [`read`] has fixed their number, and
+/// each kind of text takes exactly that many.
+fn take<const N: usize>(fields: &mut impl Iterator<Item = u8>) -> [u8; N] {
+    std::array::from_fn(|_| fields.next().unwrap_or_default())
 }
 
-fn take_holder(fields: &mut &[u8]) -> Result<ResidentHolderV1, ResidentErrorV1> {
-    take::<1>(fields).and_then(|[code]| ResidentHolderV1::from_code(u64::from(code)))
+fn take_holder(fields: &mut impl Iterator<Item = u8>) -> Result<ResidentHolderV1, ResidentErrorV1> {
+    let [code] = take(fields);
+    ResidentHolderV1::from_code(u64::from(code))
 }
 
 /// `pgreceipt`: which copy a holder last confirmed.
@@ -100,16 +98,16 @@ impl ResidentReceiptTextV1 {
     /// unknown holder, an id of zeros or the number zero.
     pub fn from_text(text: &str) -> Result<Self, ResidentErrorV1> {
         let bytes = read::<33>(RECEIPT, text)?;
-        let mut fields = bytes.as_slice();
+        let mut fields = bytes.iter().copied();
         let holder = take_holder(&mut fields)?;
-        let file_id = non_zero(take(&mut fields)?)?;
-        let number = u64::from_be_bytes(take(&mut fields)?);
+        let file_id = non_zero(take(&mut fields))?;
+        let number = u64::from_be_bytes(take(&mut fields));
         require(number != 0)?;
-        take(&mut fields).map(|time| Self {
+        Ok(Self {
             holder,
             file_id,
             number,
-            time: WallTime::from_micros(u64::from_be_bytes(time)),
+            time: WallTime::from_micros(u64::from_be_bytes(take(&mut fields))),
         })
     }
 }
@@ -137,14 +135,12 @@ impl ResidentSignerTextV1 {
     /// [`ResidentCheckingKeyV1::from_bytes`] refuses.
     pub fn from_text(text: &str) -> Result<Self, ResidentErrorV1> {
         let bytes = read::<33>(SIGNER, text)?;
-        let mut fields = bytes.as_slice();
+        let mut fields = bytes.iter().copied();
         let holder = take_holder(&mut fields)?;
-        take(&mut fields)
-            .and_then(ResidentCheckingKeyV1::from_bytes)
-            .map(|checking_key| Self {
-                holder,
-                checking_key,
-            })
+        ResidentCheckingKeyV1::from_bytes(take(&mut fields)).map(|checking_key| Self {
+            holder,
+            checking_key,
+        })
     }
 }
 
@@ -176,9 +172,11 @@ impl ResidentCheckCodeTextV1 {
     /// [`ResidentErrorV1::InvalidField`] for an unknown holder.
     pub fn from_text(text: &str) -> Result<Self, ResidentErrorV1> {
         let bytes = read::<6>(CHECK, text)?;
-        let mut fields = bytes.as_slice();
-        let holder = take_holder(&mut fields)?;
-        take(&mut fields).map(|check_code| Self { holder, check_code })
+        let mut fields = bytes.iter().copied();
+        take_holder(&mut fields).map(|holder| Self {
+            holder,
+            check_code: take(&mut fields),
+        })
     }
 }
 
@@ -222,11 +220,11 @@ impl ResidentNotedTextV1 {
     /// id or number that the kind does not allow.
     pub fn from_text(text: &str) -> Result<Self, ResidentErrorV1> {
         let bytes = read::<26>(NOTED, text)?;
-        let mut fields = bytes.as_slice();
+        let mut fields = bytes.iter().copied();
         let holder = take_holder(&mut fields)?;
-        let [kind] = take(&mut fields)?;
-        let file_id: [u8; 16] = take(&mut fields)?;
-        let number = u64::from_be_bytes(take(&mut fields)?);
+        let [kind] = take(&mut fields);
+        let file_id: [u8; 16] = take(&mut fields);
+        let number = u64::from_be_bytes(take(&mut fields));
         let noted = match kind {
             0 => non_zero(file_id).map(|file_id| ResidentNotedV1::Earlier { file_id, number }),
             1 => non_zero(file_id).map(|file_id| ResidentNotedV1::Last { file_id, number }),

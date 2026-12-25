@@ -191,16 +191,19 @@ impl ResidentKeyFileV1 {
         let holder = self.shared.holder;
         let associated_data = encoded(|out| write_sealed_prefix(out, 4, holder, nonce));
         let mut sealed = Zeroizing::new([plaintext.as_slice(), &[0; TAG_BYTES]].concat());
-        let (content, tag_room) = sealed.split_at_mut(plaintext.len());
-        let tag = Aes256GcmSiv::new(file_key.into())
+        let content = &mut sealed[..plaintext.len()];
+        let cipher = Aes256GcmSiv::new(file_key.into());
+        cipher
             .encrypt_inout_detached(nonce.into(), &associated_data, content.into())
-            .map_err(|_| ResidentErrorV1::EncryptionFailed)?;
-        tag_room.copy_from_slice(&tag);
-        let file = encoded(|out| {
-            write_sealed_prefix(out, 5, holder, nonce);
-            out.byte_string(&sealed);
-        });
-        Ok(file.to_vec())
+            .or(Err(ResidentErrorV1::EncryptionFailed))
+            .map(|tag| {
+                sealed[plaintext.len()..].copy_from_slice(&tag);
+                let file = encoded(|out| {
+                    write_sealed_prefix(out, 5, holder, nonce);
+                    out.byte_string(&sealed);
+                });
+                file.to_vec()
+            })
     }
 
     /// Decrypts and checks a key file of the expected holder.

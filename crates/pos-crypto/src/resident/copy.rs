@@ -107,9 +107,14 @@ pub(crate) fn seal_with_rng(
         recovery_key_id: recovery_key_id(backup.recovery_public_key),
     };
     let padded = pad(&encode_shared(&file.shared));
-    let (enc, ciphertext) = hpke_seal(header, backup.recovery_public_key, &padded, rng)?;
-    let signing_key = backup.signing_seed.signing_key();
-    Ok(sign(header, &enc, &ciphertext, &signing_key))
+    hpke_seal(header, backup.recovery_public_key, &padded, rng).map(|(enc, ciphertext)| {
+        sign(
+            header,
+            &enc,
+            &ciphertext,
+            &backup.signing_seed.signing_key(),
+        )
+    })
 }
 
 pub(crate) fn hpke_seal(
@@ -135,7 +140,7 @@ pub(crate) fn hpke_seal(
                 (bytes, ciphertext)
             })
         })
-        .map_err(|_| ResidentErrorV1::EncryptionFailed)
+        .or(Err(ResidentErrorV1::EncryptionFailed))
 }
 
 /// The bytes of a copy: the header, `enc` and the ciphertext, signed.
@@ -261,12 +266,15 @@ pub(crate) fn unpad(padded: &[u8]) -> Result<&[u8], ResidentErrorV1> {
     padded
         .split_first_chunk::<8>()
         .and_then(|(length, rest)| {
-            let length = usize::try_from(u64::from_be_bytes(*length)).ok()?;
-            let (shared, zeros) = rest.split_at_checked(length)?;
-            // Exactly the zeros up to the next multiple, and no more.
-            let fits = (length + 8).next_multiple_of(PADDING_BYTES) == padded.len()
-                && zeros.iter().all(|byte| *byte == 0);
-            fits.then_some(shared)
+            usize::try_from(u64::from_be_bytes(*length))
+                .ok()
+                .and_then(|length| rest.split_at_checked(length))
+                .and_then(|(shared, zeros)| {
+                    // Exactly the zeros up to the next multiple, and no more.
+                    let fits = (shared.len() + 8).next_multiple_of(PADDING_BYTES) == padded.len()
+                        && zeros.iter().all(|byte| *byte == 0);
+                    fits.then_some(shared)
+                })
         })
         .ok_or(ResidentErrorV1::InvalidEncoding)
 }
