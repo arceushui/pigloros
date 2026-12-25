@@ -383,8 +383,9 @@ selection and the existing 60-minute watchdog, 240-second Test limit and
 600-second Build limit; they do not omit slow tests or extend their deadlines.
 A separate `mutation-baseline` runs the full unmutated workspace with all features,
 the locked dependency graph, and the same pinned nightly and libtest arguments
-as the shards. Stable core tests cannot prove the nightly-only harness. It runs
-beside the shards, and the fan-in rejects their results unless it passes. Every
+as the shards, split by package into two parts so each has room under its limit.
+Stable core tests cannot prove the nightly-only harness. It runs beside the
+shards, and the fan-in rejects their results unless every part passes. Every
 shard uses `--baseline run` to prove its
 own unmutated scratch copy before testing mutations. This prevents missing
 scratch-copy fixtures from counting as caught mutants. The aggregate requires
@@ -399,7 +400,7 @@ run.
 flowchart TD
     G["standard pass rule"] --> R{"Mutation-relevant PR?"}
     R -->|"no"| S["Successful skip"]
-    R -->|"yes"| B["Full same-nightly mutation baseline"]
+    R -->|"yes"| B["Full same-nightly mutation baseline, two parts"]
     R -->|"yes"| C["Deliberately weakened-test canary"]
     R -->|"yes"| P["Shard plan from the diff"]
     P --> M["Planned changed-line shards, at most eight runners"]

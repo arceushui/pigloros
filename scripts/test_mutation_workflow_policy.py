@@ -14,6 +14,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest import mock
 
@@ -27,7 +28,18 @@ PLANNER_SPEC = importlib.util.spec_from_file_location("plan_mutation_shards", PL
 PLANNER = importlib.util.module_from_spec(PLANNER_SPEC)
 PLANNER_SPEC.loader.exec_module(PLANNER)
 BASELINE_RUN = """set -euo pipefail
-cargo test --workspace --all-features --locked -- \\
+apps=(
+  piglor-gateway piglor-ledger piglor-owner piglor-world-client pos-cli
+  pos-experiment pos-gateway-conformance-adapter pos-plugin-host
+  pos-plugin-supervisor pos-plugin-worker
+)
+case "$PART" in
+  apps) select=() flag=-p ;;
+  rest) select=(--workspace) flag=--exclude ;;
+  *) echo "unknown baseline part: $PART" >&2; exit 1 ;;
+esac
+for package in "${apps[@]}"; do select+=("$flag" "$package"); done
+cargo test "${select[@]}" --all-features --locked -- \\
   -Zunstable-options --fail-fast --include-ignored --test-threads=4 \\
   2>&1 | tee "${RUNNER_TEMP}/mutation-baseline.log"
 bash scripts/assert-no-ignored-in-test-summary.sh "${RUNNER_TEMP}/mutation-baseline.log"
@@ -109,6 +121,17 @@ SHARED_HARNESS_ARGS = [
     "--", "--", "-Zunstable-options", "--fail-fast", "--include-ignored",
     "--test-threads=4",
 ]
+LIBTEST_ARGUMENTS = [
+    "-Zunstable-options", "--fail-fast", "--include-ignored", "--test-threads=4",
+]
+BASELINE_PARTS = ["apps", "rest"]
+BASELINE_ENV = {
+    "CARGO_BUILD_JOBS": "3",
+    "CARGO_INCREMENTAL": "1",
+    "CARGO_UNSTABLE_FEATURE_UNIFICATION": "true",
+    "CARGO_RESOLVER_FEATURE_UNIFICATION": "workspace",
+    "PART": "${{ matrix.part }}",
+}
 BASELINE_STEPS = [
     {
         "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
@@ -119,7 +142,7 @@ BASELINE_STEPS = [
     },
     {
         "name": "Prove the mutation test harness",
-        "env": {"CARGO_BUILD_JOBS": "3", "CARGO_INCREMENTAL": "1"},
+        "env": BASELINE_ENV,
         "run": BASELINE_RUN,
     },
     {
@@ -127,7 +150,7 @@ BASELINE_STEPS = [
         "if": "always()",
         "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
         "with": {
-            "name": "mutation-baseline",
+            "name": "mutation-baseline-${{ matrix.part }}",
             "path": "${{ runner.temp }}/mutation-baseline.log",
             "if-no-files-found": "error",
         },
@@ -243,7 +266,7 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
         "mutation-plan": (None, None),
         "mutation-baseline": (
             "Prove the mutation test harness",
-            {"CARGO_BUILD_JOBS": "3", "CARGO_INCREMENTAL": "1"},
+            BASELINE_ENV,
         ),
         "mutation": (
             "Run mutants in changed lines",
@@ -283,11 +306,13 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
                 )
     baseline = jobs["mutation-baseline"]
     if set(baseline) != {
-        "name", "needs", "if", "runs-on", "timeout-minutes", "steps",
+        "name", "needs", "if", "runs-on", "timeout-minutes", "strategy", "steps",
     }:
         raise AssertionError("baseline job controls must remain allowlisted")
     if (
-        baseline.get("name") != "mutation test baseline"
+        baseline.get("name") != "mutation test baseline (${{ matrix.part }})"
+        or baseline.get("strategy")
+        != {"fail-fast": False, "matrix": {"part": BASELINE_PARTS}}
         or baseline.get("needs") != "mutation-changes"
         or baseline.get("runs-on") != "ubuntu-24.04"
         or baseline.get("if") != "needs.mutation-changes.outputs.relevant == 'true'"
@@ -297,7 +322,7 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
     baseline_runs = [step for step in baseline["steps"] if "run" in step]
     if baseline_runs != [{
         "name": "Prove the mutation test harness",
-        "env": {"CARGO_BUILD_JOBS": "3", "CARGO_INCREMENTAL": "1"},
+        "env": BASELINE_ENV,
         "run": BASELINE_RUN,
     }]:
         raise AssertionError("baseline must execute the complete mutation harness")
@@ -523,6 +548,86 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
         }]
     }:
         raise AssertionError("fan-in must require the baseline and every shard")
+
+
+def workspace_packages(root: pathlib.Path = ROOT) -> set[str]:
+    """Name every member of the workspace manifest."""
+    manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
+    names = set()
+    for pattern in manifest["workspace"]["members"]:
+        directories = sorted(root.glob(pattern))
+        if not directories:
+            raise AssertionError(f"workspace member matches nothing: {pattern}")
+        for directory in directories:
+            member = tomllib.loads((directory / "Cargo.toml").read_text(encoding="utf-8"))
+            names.add(member["package"]["name"])
+    return names
+
+
+def baseline_cargo_arguments(run: str, part: str) -> list[str]:
+    """Run the real baseline script against a recording cargo."""
+    with tempfile.TemporaryDirectory() as directory:
+        temporary = pathlib.Path(directory)
+        cargo = temporary / "cargo"
+        cargo.write_text(
+            "#!/usr/bin/env bash\n"
+            'printf "%s\\n" "$@" > "${RUNNER_TEMP}/arguments"\n'
+            "echo 'test result: ok. 1 passed; 0 failed; 0 ignored;'\n",
+            encoding="utf-8",
+        )
+        cargo.chmod(0o755)
+        result = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-c", run],
+            cwd=ROOT, capture_output=True, text=True, check=False,
+            env={
+                **os.environ,
+                "PATH": f"{temporary}{os.pathsep}{os.environ['PATH']}",
+                "RUNNER_TEMP": str(temporary),
+                "PART": part,
+            },
+        )
+        if result.returncode != 0:
+            raise AssertionError(f"baseline part {part} failed: {result.stderr}")
+        return (temporary / "arguments").read_text(encoding="utf-8").splitlines()
+
+
+def check_partition(run: str, parts: list[str], packages: set[str]) -> None:
+    """Require every workspace package, whole, in exactly one baseline part."""
+    seen: list[str] = []
+    for part in parts:
+        arguments = baseline_cargo_arguments(run, part)
+        split = arguments.index("--")
+        cargo, libtest = arguments[:split], arguments[split + 1:]
+        if cargo[:1] != ["test"] or libtest != LIBTEST_ARGUMENTS:
+            raise AssertionError("every part must run the whole libtest harness")
+        named: list[str] = []
+        excluded: list[str] = []
+        flags: list[str] = []
+        remaining = iter(cargo[1:])
+        for argument in remaining:
+            if argument == "-p":
+                named.append(next(remaining))
+            elif argument == "--exclude":
+                excluded.append(next(remaining))
+            else:
+                flags.append(argument)
+        workspace = "--workspace" in flags
+        if sorted(flags) != sorted(
+            ["--all-features", "--locked", *(["--workspace"] if workspace else [])]
+        ):
+            raise AssertionError("a part must not narrow the tests of its packages")
+        if (workspace and named) or (not workspace and (excluded or not named)):
+            raise AssertionError("a part selects by -p, or by --workspace and --exclude")
+        unknown = set(named + excluded) - packages
+        if unknown:
+            raise AssertionError(f"not workspace packages: {sorted(unknown)}")
+        seen.extend(packages - set(excluded) if workspace else named)
+    missing = packages - set(seen)
+    repeated = {name for name in seen if seen.count(name) > 1}
+    if missing or repeated:
+        raise AssertionError(
+            f"packages in no part: {sorted(missing)}; in several: {sorted(repeated)}"
+        )
 
 
 class MutationWorkflowPolicyTests(unittest.TestCase):
@@ -849,6 +954,72 @@ class MutationWorkflowPolicyTests(unittest.TestCase):
         step["run"] = step["run"].replace("--test-threads=4", "--test-threads=2")
         with self.assertRaisesRegex(AssertionError, "complete mutation harness"):
             check_contract(changed)
+
+    def test_every_package_is_in_exactly_one_baseline_part(self) -> None:
+        packages = workspace_packages()
+        check_partition(BASELINE_RUN, BASELINE_PARTS, packages)
+        # A package added later lands in a part without an edit.
+        check_partition(BASELINE_RUN, BASELINE_PARTS, packages | {"pos-added-later"})
+
+    def test_rejects_packages_outside_or_twice_in_the_baseline(self) -> None:
+        packages = workspace_packages()
+        cargo = 'cargo test "${select[@]}" --all-features --locked'
+        loop = 'for package in "${apps[@]}"; do select+=("$flag" "$package"); done'
+        for message, before, after in (
+            ("in several", "rest) select=(--workspace) flag=--exclude ;;",
+             "rest) select=(--workspace) flag=--exclude; apps=() ;;"),
+            ("in no part", loop,
+             loop + '; [ "$PART" = rest ] && select+=(--exclude pos-core)'),
+            ("in several", loop,
+             loop + '; [ "$PART" = apps ] && select+=(-p pos-core)'),
+            ("not workspace packages", "pos-experiment pos-gateway",
+             "pos-experiment pos-removed pos-gateway"),
+            ("must not narrow", cargo, cargo + " --lib"),
+            ("must not narrow", cargo, cargo.replace(" --all-features", "")),
+            ("libtest harness", "--include-ignored ", ""),
+            ("selects by", "rest) select=(--workspace)", "rest) select=()"),
+            ("failed", "  apps) select=() flag=-p ;;\n", ""),
+        ):
+            with self.subTest(after=after):
+                self.assertEqual(BASELINE_RUN.count(before), 1)
+                with self.assertRaisesRegex(AssertionError, message):
+                    check_partition(
+                        BASELINE_RUN.replace(before, after), BASELINE_PARTS, packages,
+                    )
+        for message, parts in (
+            ("in no part", ["apps"]),
+            ("in no part", ["rest"]),
+            ("in several", ["apps", "rest", "rest"]),
+            ("unknown baseline part", ["apps", "rest", "other"]),
+        ):
+            with self.subTest(parts=parts), self.assertRaisesRegex(AssertionError, message):
+                check_partition(BASELINE_RUN, parts, packages)
+
+    def test_rejects_a_reshaped_baseline_matrix_or_unification(self) -> None:
+        for strategy in (
+            None,
+            {"fail-fast": False, "matrix": {"part": ["apps"]}},
+            {"fail-fast": False, "matrix": {"part": ["apps", "rest"], "exclude": [
+                {"part": "rest"}]}},
+            {"fail-fast": True, "matrix": {"part": BASELINE_PARTS}},
+        ):
+            with self.subTest(strategy=strategy):
+                changed = copy.deepcopy(self.workflow)
+                if strategy is None:
+                    del changed["jobs"]["mutation-baseline"]["strategy"]
+                    message = "controls must remain allowlisted"
+                else:
+                    changed["jobs"]["mutation-baseline"]["strategy"] = strategy
+                    message = "every relevant change"
+                with self.assertRaisesRegex(AssertionError, message):
+                    check_contract(changed)
+        for name in ("CARGO_UNSTABLE_FEATURE_UNIFICATION",
+                     "CARGO_RESOLVER_FEATURE_UNIFICATION", "PART"):
+            with self.subTest(removed=name):
+                changed = copy.deepcopy(self.workflow)
+                del changed["jobs"]["mutation-baseline"]["steps"][2]["env"][name]
+                with self.assertRaisesRegex(AssertionError, "override build jobs"):
+                    check_contract(changed)
 
     def test_rejects_missing_or_nonserial_compiler_jobs(self) -> None:
         for value in (None, "", "auto", "2", "4", 1):
