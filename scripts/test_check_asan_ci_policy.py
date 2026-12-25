@@ -372,13 +372,6 @@ class AsanCiPolicyTests(unittest.TestCase):
                 )
 
     def test_archive_build_rejects_changed_setup(self) -> None:
-        def cache_step(workflow: dict) -> dict:
-            return next(
-                step
-                for step in workflow["jobs"]["asan-build"]["steps"]
-                if "rust-cache" in step.get("uses", "")
-            )
-
         def nextest_step(workflow: dict) -> dict:
             return next(
                 step
@@ -387,10 +380,6 @@ class AsanCiPolicyTests(unittest.TestCase):
             )
 
         mutations = {
-            "cache key": lambda w: cache_step(w)["with"].update({"shared-key": "other"}),
-            "cache saved on pull requests": lambda w: cache_step(w)["with"].update(
-                {"save-if": True}
-            ),
             "floating nextest": lambda w: nextest_step(w)["with"].update(
                 {"tool": "cargo-nextest"}
             ),
@@ -974,16 +963,22 @@ class AsanCiPolicyTests(unittest.TestCase):
 
         self.assert_rejected(change_symbolizer_path)
 
-    def test_rejects_undated_cache_key(self) -> None:
-        def remove_cache_date(workflow: dict) -> None:
-            cache_step = next(
-                step
-                for step in workflow["jobs"]["asan-build"]["steps"]
-                if str(step.get("uses", "")).startswith("Swatinem/rust-cache@")
-            )
-            cache_step["with"]["shared-key"] = "asan"
-
-        self.assert_rejected(remove_cache_date)
+    def test_archive_build_rejects_any_build_cache(self) -> None:
+        caches = {
+            "rust-cache": {
+                "uses": "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
+                "with": {"shared-key": "asan-nightly-2026-07-01", "save-if": "false"},
+            },
+            "actions cache": {
+                "uses": "actions/cache@0000000000000000000000000000000000000000",
+                "with": {"path": "target", "key": "asan"},
+            },
+        }
+        for label, cache in caches.items():
+            with self.subTest(cache=label):
+                self.assert_rejected(
+                    lambda w, cache=cache: w["jobs"]["asan-build"]["steps"].insert(5, cache)
+                )
 
     def test_requires_incremental_artifacts_disabled(self) -> None:
         self.assert_rejected(

@@ -80,10 +80,6 @@ BASELINE_STEPS = [
         "with": {"toolchain": "${{ env.RUSTUP_TOOLCHAIN }}"},
     },
     {
-        "uses": "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
-        "with": {"shared-key": "mutation"},
-    },
-    {
         "name": "Prove the mutation test harness",
         "env": {"CARGO_BUILD_JOBS": "3", "CARGO_INCREMENTAL": "1"},
         "run": BASELINE_RUN,
@@ -145,7 +141,7 @@ def shared_harness_arguments(arguments: list[str]) -> list[str]:
     return shared
 
 
-MUTATION_RUST_CACHE_ACTION = "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0"
+BUILD_CACHE_ACTIONS = ("Swatinem/rust-cache@", "actions/cache")
 
 
 def check_contract(workflow: dict, canary_script: str | None = None) -> None:
@@ -191,10 +187,6 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
             {"CARGO_INCREMENTAL": "1"},
         ),
     }
-    expected_caches = {
-        "mutation-baseline": {"shared-key": "mutation"},
-        "mutation": {"shared-key": "mutation", "save-if": "false"},
-    }
     for name in ("mutation-baseline", "mutation"):
         job = jobs[name]
         if job.get("env") is not None or "continue-on-error" in job:
@@ -209,17 +201,11 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
             "toolchain": "${{ env.RUSTUP_TOOLCHAIN }}"
         }:
             raise AssertionError("install the selected nightly in both jobs")
-        caches = [
-            step for step in job["steps"]
-            if step.get("uses", "").startswith("Swatinem/rust-cache@")
-        ]
-        if len(caches) != 1 or caches[0] != {
-            "uses": MUTATION_RUST_CACHE_ACTION,
-            "with": expected_caches[name],
-        }:
-            raise AssertionError(
-                "mutation cache must share one baseline key with restore-only shards"
-            )
+        if any(
+            step.get("uses", "").startswith(BUILD_CACHE_ACTIONS)
+            for step in job["steps"]
+        ):
+            raise AssertionError("mutation jobs must not restore or save a build cache")
         harness_name, harness_env = harness_steps[name]
         for step in job["steps"]:
             expected_step_env = harness_env if step.get("name") == harness_name else None
@@ -361,10 +347,6 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
         {
             "uses": "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8",
             "with": {"toolchain": "${{ env.RUSTUP_TOOLCHAIN }}"},
-        },
-        {
-            "uses": MUTATION_RUST_CACHE_ACTION,
-            "with": {"shared-key": "mutation", "save-if": "false"},
         },
         {
             "uses": "taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83",
@@ -745,24 +727,18 @@ class MutationWorkflowPolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "override workflow env"):
             check_contract(changed)
 
-    def test_rejects_missing_or_wrong_mutation_cache_policy(self) -> None:
-        def cache_step(workflow: dict, job_name: str) -> dict:
-            return next(
-                s for s in workflow["jobs"][job_name]["steps"]
-                if s.get("uses", "").startswith("Swatinem/rust-cache@")
-            )
-
-        for name, mutate in (
-            ("shard saves cache", lambda w: cache_step(w, "mutation")["with"].pop("save-if")),
-            ("shard bool save-if", lambda w: cache_step(w, "mutation")["with"].update({"save-if": False})),
-            ("shard mismatched key", lambda w: cache_step(w, "mutation")["with"].update({"shared-key": "other"})),
-            ("baseline save-if disabled", lambda w: cache_step(w, "mutation-baseline")["with"].update({"save-if": "false"})),
-        ):
-            with self.subTest(case=name):
-                changed = copy.deepcopy(self.workflow)
-                mutate(changed)
-                with self.assertRaisesRegex(AssertionError, "restore-only shards"):
-                    check_contract(changed)
+    def test_rejects_any_mutation_build_cache(self) -> None:
+        for name in ("mutation-baseline", "mutation"):
+            for uses in (
+                "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0",
+                "actions/cache@0000000000000000000000000000000000000000",
+                "actions/cache/restore@0000000000000000000000000000000000000000",
+            ):
+                with self.subTest(job=name, uses=uses):
+                    changed = copy.deepcopy(self.workflow)
+                    changed["jobs"][name]["steps"].insert(2, {"uses": uses})
+                    with self.assertRaisesRegex(AssertionError, "build cache"):
+                        check_contract(changed)
 
     def test_rejects_missing_or_wrong_harness_incremental_mode(self) -> None:
         for name in ("mutation-baseline", "mutation"):

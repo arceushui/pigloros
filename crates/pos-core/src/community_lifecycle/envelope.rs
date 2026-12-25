@@ -54,6 +54,7 @@ impl CommunityArtifactPurposeV1 {
                     | K::StateRevisionOrHead
                     | K::PreparedInvocation
                     | K::ExecutionProvenance
+                    | K::RetainedTrapInput
             ) | (Self::PresentationTrace, K::TraceAnnotation)
                 | (Self::ReplayEvidence, K::ReplayReceiptOrRoot)
                 | (Self::LifecycleControl, K::LifecycleControl)
@@ -64,42 +65,49 @@ impl CommunityArtifactPurposeV1 {
 
 /// Closed plaintext kind; bundles still require their actual schema extractor.
 #[derive(Clone, Copy, Eq, PartialEq)]
+#[repr(u16)]
 pub enum CommunityArtifactKindV1 {
     /// Code0.
-    StateContent,
+    StateContent = 0,
     /// Code1.
-    StateRevisionOrHead,
+    StateRevisionOrHead = 1,
     /// Code2.
-    PreparedInvocation,
+    PreparedInvocation = 2,
     /// Code3.
-    ExecutionProvenance,
+    ExecutionProvenance = 3,
     /// Code4.
-    TraceAnnotation,
+    TraceAnnotation = 4,
     /// Code5.
-    ReplayReceiptOrRoot,
+    ReplayReceiptOrRoot = 5,
     /// Code6.
-    LifecycleControl,
+    LifecycleControl = 6,
     /// Code7; not permission for arbitrary nested schemas.
-    BoundedRecordBundle,
+    BoundedRecordBundle = 7,
     /// Code8.
-    ClassificationProof,
+    ClassificationProof = 8,
+    /// Code9; the input of one trapped invocation, kept for reproduction.
+    RetainedTrapInput = 9,
 }
 
 impl CommunityArtifactKindV1 {
+    /// Every kind, in code order.
+    pub(super) const ALL: [Self; 10] = [
+        Self::StateContent,
+        Self::StateRevisionOrHead,
+        Self::PreparedInvocation,
+        Self::ExecutionProvenance,
+        Self::TraceAnnotation,
+        Self::ReplayReceiptOrRoot,
+        Self::LifecycleControl,
+        Self::BoundedRecordBundle,
+        Self::ClassificationProof,
+        Self::RetainedTrapInput,
+    ];
+
     /// Return the fixed ADR-128 record-kind code.
     #[must_use]
     pub const fn code(self) -> u16 {
-        match self {
-            Self::StateContent => 0,
-            Self::StateRevisionOrHead => 1,
-            Self::PreparedInvocation => 2,
-            Self::ExecutionProvenance => 3,
-            Self::TraceAnnotation => 4,
-            Self::ReplayReceiptOrRoot => 5,
-            Self::LifecycleControl => 6,
-            Self::BoundedRecordBundle => 7,
-            Self::ClassificationProof => 8,
-        }
+        self as u16
     }
 }
 
@@ -423,17 +431,11 @@ pub(super) fn read_purpose(cursor: &mut CborCursor<'_>) -> Result<CommunityArtif
 }
 
 pub(super) fn read_kind(cursor: &mut CborCursor<'_>) -> Result<CommunityArtifactKindV1> {
-    read_head(cursor, 0).and_then(|code| match code {
-        0 => Ok(CommunityArtifactKindV1::StateContent),
-        1 => Ok(CommunityArtifactKindV1::StateRevisionOrHead),
-        2 => Ok(CommunityArtifactKindV1::PreparedInvocation),
-        3 => Ok(CommunityArtifactKindV1::ExecutionProvenance),
-        4 => Ok(CommunityArtifactKindV1::TraceAnnotation),
-        5 => Ok(CommunityArtifactKindV1::ReplayReceiptOrRoot),
-        6 => Ok(CommunityArtifactKindV1::LifecycleControl),
-        7 => Ok(CommunityArtifactKindV1::BoundedRecordBundle),
-        8 => Ok(CommunityArtifactKindV1::ClassificationProof),
-        _ => Err(Error::InvalidEncoding),
+    read_head(cursor, 0).and_then(|code| {
+        CommunityArtifactKindV1::ALL
+            .into_iter()
+            .find(|kind| u64::from(kind.code()) == code)
+            .ok_or(Error::InvalidEncoding)
     })
 }
 

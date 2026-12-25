@@ -69,6 +69,7 @@ use pos_reference::selector::installation::authority::{
 use pos_reference::selector::installation::{InstallationObjectKind, InstalledSelectorState};
 use pos_reference::selector::InstallationError;
 
+use crate::timing::with_causes;
 use crate::{
     AttemptLifecycle, KeyFileRuntimeSigner, ProviderInstallation, ProviderInstallationError,
     RuntimeKey,
@@ -304,11 +305,10 @@ fn report_outcome<T, E: std::error::Error>(sink: &mut impl Write, outcome: &Resu
     match outcome {
         Ok(_) => writeln!(sink, "pos-sandboxd: restart reconciliation finished"),
         Err(error) => {
-            let causes = std::iter::successors(error.source(), |cause| cause.source())
-                .fold(String::new(), |all, cause| format!("{all}: {cause}"));
+            let reason = with_causes(error);
             writeln!(
                 sink,
-                "pos-sandboxd: restart reconciliation failed: {error}{causes}"
+                "pos-sandboxd: restart reconciliation failed: {reason}"
             )
         }
     }

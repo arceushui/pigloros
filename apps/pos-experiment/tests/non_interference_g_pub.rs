@@ -217,6 +217,27 @@ fn subject_events(permitted_input: &[u8]) -> TestResult<Vec<Event>> {
     Ok(events)
 }
 
+/// The steps failed public captures recorded in the run directories below
+/// `work`, for a failure message.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn failed_steps(work: &Path) -> String {
+    let mut steps = Vec::new();
+    for runner in ["local", "replay", "fork"] {
+        for entry in fs::read_dir(work.join(runner))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if let Ok(step) = fs::read_to_string(entry.path().join("g-pub-failed-step")) {
+                let run = entry.file_name();
+                steps.push(format!("\n{runner}/{}: {step}", run.to_string_lossy()));
+            }
+        }
+    }
+    steps.sort();
+    steps.concat()
+}
+
 /// Run every G-PUB coordinate once and return the executed cases. Every
 /// non-executed case must carry its typed cause and no claim.
 fn execute_every_coordinate(
@@ -239,7 +260,12 @@ fn execute_every_coordinate(
                     );
                     assert_eq!(outcome.claim(), None, "{id}");
                 } else {
-                    assert_eq!(outcome.claim(), Some(true), "{id}: {outcome:?}");
+                    assert_eq!(
+                        outcome.claim(),
+                        Some(true),
+                        "{id}: {outcome:?}{}",
+                        failed_steps(work)
+                    );
                     let execution = outcome.execution().ok_or("not executed")?.clone();
                     executed.insert((fixture_id.to_owned(), variant, mode), execution);
                 }
@@ -607,19 +633,34 @@ fn a_capture_without_an_adapter_or_a_seam_is_typed_non_executed() -> TestResult 
     );
     let mut events = subject_events(&permitted)?;
     events[0].payload = CanonicalBytes::from_vec(vec![0xff]);
+    // A failed public capture names its step: a store that is a directory
+    // cannot be opened, and the non-signal Event fails the exchange.
+    let blocked = directory
+        .path()
+        .join("local/run-1")
+        .join(G_PUB_STORE_FILE_V1);
+    fs::create_dir_all(&blocked)?;
+    let exchange = directory.path().join("replay/run-1");
+    fs::create_dir_all(&exchange)?;
+    for store in [blocked, exchange.join(G_PUB_STORE_FILE_V1)] {
+        assert_eq!(
+            g_pub_capture_v1(
+                &GPubRunV1 {
+                    fixture_id: G_PUB_PUBLIC_FIXTURE_ID_V1,
+                    variant: NonInterferenceVariantV1::Success,
+                    permitted_input: &permitted,
+                    unauthorized_value: b"x",
+                },
+                &events,
+                &store,
+            )
+            .err(),
+            Some(NonInterferenceNonExecutedCauseV1::Unavailable)
+        );
+    }
     assert_eq!(
-        g_pub_capture_v1(
-            &GPubRunV1 {
-                fixture_id: G_PUB_PUBLIC_FIXTURE_ID_V1,
-                variant: NonInterferenceVariantV1::Success,
-                permitted_input: &permitted,
-                unauthorized_value: b"x",
-            },
-            &events,
-            &directory.path().join("non-signal.sqlite"),
-        )
-        .err(),
-        Some(NonInterferenceNonExecutedCauseV1::Unavailable)
+        failed_steps(directory.path()),
+        "\nlocal/run-1: open\nreplay/run-1: exchange=false shutdown=true"
     );
     Ok(())
 }

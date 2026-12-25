@@ -1,31 +1,40 @@
 //! Signed report, trust and store-directory fixtures for the publication store tests.
 //!
-//! Keys are repository test keys: seeds 7 and 8 are admitted for report signing, seed 6 is not.
+//! Keys are repository test keys: seeds 7 and 8 are admitted for report signing, seed 6 is not,
+//! and seed 10 signs history checkpoints.
 
 use super::revocations::recorded_nodes;
 use super::{current_archives, TestResult};
 use ed25519_dalek::{Signer as _, SigningKey};
 use pos_conformance::conformance_publication::{
-    sign_evaluator_release_v1, ConformancePublicationErrorV1, ConformancePublicationIndexV1,
-    ConformancePublicationStorePortV1, ConformancePublisherV1, ConformanceTrustBundleV1,
+    sign_evaluator_release_v1, ConformanceHistoryAnchorV1, ConformancePublicationErrorV1,
+    ConformancePublicationIndexV1, ConformancePublicationStorePortV1, ConformancePublisherV1,
+    ConformanceStoreInitV1, ConformanceStoreInstanceV1, ConformanceTrustBundleV1,
     ConformanceTrustPinsV1, CreateOutcomeV1, EvaluatorReleaseV1, EvidenceClassV1,
     FilesystemPublicationStoreV1, LifecycleCeilingV1, PublishedObjectKindV1, PublishedObjectV1,
     PublishedReportV1, ReportPublicationV1, StoreEntryV1,
 };
 use pos_conformance::{
-    sign_report_attestation_v1, BundleMemberRoleV1, BundleModeV1, CaseOutcomeStatusV1,
-    CaseOutcomeV1, ClaimLayerV1, ConformanceBundleV1, ConformanceHistoryV1, ConformanceProfileV1,
-    ConformanceReportV1, ConformanceTrustAnchorV1, ConformanceTrustPolicyV1, ExecutionModeV1,
-    ImplementationIdentityV1, IndependenceEvidenceV1, RedactionStateV1, ReplayClaimV1,
-    ReportAttestationArtifactsV1,
+    sign_history_checkpoint_v1, sign_report_attestation_v1, verify_history_checkpoint_v1,
+    BundleMemberRoleV1, BundleModeV1, CaseOutcomeStatusV1, CaseOutcomeV1, ClaimLayerV1,
+    ConformanceBundleV1, ConformanceCheckpointPositionV1, ConformanceHistoryCheckpointRequestV1,
+    ConformanceHistoryCheckpointV1, ConformanceHistoryPredecessorV1, ConformanceHistoryReadModeV1,
+    ConformanceHistoryV1, ConformanceManifestKindV1, ConformanceManifestTrieV1,
+    ConformanceProfileV1, ConformanceReportV1, ConformanceTrustAdmissionV1,
+    ConformanceTrustAnchorV1, ConformanceTrustPolicyV1, ExecutionModeV1, HistorySignerV1,
+    ImplementationIdentityV1, IndependenceEvidenceV1, ManifestNodeSourceV1, RedactionStateV1,
+    ReplayClaimV1, ReportAttestationArtifactsV1, TrustPolicySnapshotV1,
 };
 use pos_core::{KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1};
-use pos_crypto::dsse::key_id_v1;
+use pos_crypto::dsse::{key_id_v1, DsseEnvelopeV1};
 use pos_crypto::key_roles::SigningKeyMaterial;
 use pos_crypto::signing::public_key_from_verifying_key;
-use std::cell::Cell;
-use std::collections::BTreeMap;
+use sha2::{Digest as _, Sha256};
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
+use std::mem::{discriminant, Discriminant};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -50,6 +59,13 @@ engineering evidence, not hosted conformance.\n";
 pub const TRUSTED_UTC_SECOND: i64 = 1_800_000_000;
 /// One second after [`TRUSTED_UTC_SECOND`].
 pub const VALID_THROUGH: &str = "2027-01-15T08:00:01Z";
+/// The end of the longer trust of [`Inputs::with_longer_trust`].
+pub const LATER_VALID_THROUGH: &str = "2027-03-01T00:00:00Z";
+/// The store id and nonce of a sandbox store.
+pub const STORE_ID: &str = "test-store";
+pub const STORE_NONCE: [u8; 32] = [3; 32];
+/// The seed of the admitted history signing key.
+pub const HISTORY_SEED: u8 = 10;
 
 /// A materialized Air-Gapped CFB1 archive, its CPF1 profile, that profile's digest and the
 /// archive's TPS1 snapshot.
@@ -214,6 +230,23 @@ pub fn registered(
     Ok((registry, material, identity))
 }
 
+/// The canonical build provenance of [`EVALUATOR_BINARY`].
+#[must_use]
+pub fn build_provenance() -> Vec<u8> {
+    format!(
+        concat!(
+            "{{\"cargo_lock_blake3\":\"00\",\"commit\":\"abc\",",
+            "\"evaluator_blake3\":\"{}\",\"evaluator_sha256\":\"{}\",",
+            "\"repository\":\"pigloros\",\"run_attempt\":\"1\",\"run_id\":\"2\",",
+            "\"runner_image\":\"ubuntu\",\"rustc_version\":\"rustc\",",
+            "\"workflow_path\":\"a.yml\",\"workflow_ref\":\"main\"}}"
+        ),
+        hex(blake3::hash(EVALUATOR_BINARY).as_bytes()),
+        hex(&Sha256::digest(EVALUATOR_BINARY).into()),
+    )
+    .into_bytes()
+}
+
 /// The standard evaluator release.
 ///
 /// Its digests are those of [`report_with`] and its protocol version 1.0.0 equals the minimum of
@@ -224,7 +257,7 @@ pub fn standard_release() -> EvaluatorReleaseV1 {
         protocol_digest: [9; 32],
         protocol_version: "1.0.0".to_owned(),
         source_digest: [7; 32],
-        build_provenance_digest: [17; 32],
+        build_provenance_digest: *blake3::hash(&build_provenance()).as_bytes(),
     }
 }
 
@@ -321,7 +354,7 @@ pub fn report_with(
         replay_claim: ReplayClaimV1::Exact,
         redaction_state: RedactionStateV1::None,
         limitations_digest: *blake3::hash(limitations).as_bytes(),
-        evaluator_build_provenance_digest: [17; 32],
+        evaluator_build_provenance_digest: *blake3::hash(&build_provenance()).as_bytes(),
         report_digest: [0; 32],
     };
     edit(&mut report);
@@ -342,6 +375,8 @@ pub struct Inputs {
     pub evaluator: Vec<u8>,
     pub evaluator_release: Vec<u8>,
     pub limitations: Vec<u8>,
+    pub build_provenance: Vec<u8>,
+    pub valid_through: String,
     pub chain: Vec<Vec<u8>>,
     pub snapshots: Vec<Vec<u8>>,
     pub pins: ConformanceTrustPinsV1,
@@ -389,6 +424,8 @@ impl Inputs {
             evaluator: EVALUATOR_BINARY.to_vec(),
             evaluator_release: standard_release_envelope()?,
             limitations: limitations.to_vec(),
+            build_provenance: build_provenance(),
+            valid_through: VALID_THROUGH.to_owned(),
             snapshots: vec![fixture.snapshot.clone()],
             pins: pins(&policy, TRUSTED_UTC_SECOND)?,
             chain: vec![policy],
@@ -408,16 +445,26 @@ impl Inputs {
         })
     }
 
-    /// Publish these inputs to `publisher` with their own trust bundle.
+    /// Publish these inputs to `publisher` with their own trust bundle, building on the
+    /// checkpoint `anchor` pins.
     ///
     /// # Errors
     /// Returns the error of the first step that fails.
     pub fn publish<S: ConformancePublicationStorePortV1>(
         &self,
         publisher: &mut ConformancePublisherV1<S>,
+        anchor: ConformanceHistoryAnchorV1,
     ) -> Result<PublishedReportV1, ConformancePublicationErrorV1> {
+        let (mut registry, material, identity) =
+            registered(KeyRoleV1::ConformanceHistorySigning, HISTORY_SEED)
+                .map_err(|_| ConformancePublicationErrorV1::StoreRead)?;
+        let mut signer = HistorySignerV1 {
+            registry: &mut registry,
+            key: &material,
+            identity,
+        };
         self.with_bundle(|trust| {
-            publisher.publish_report_v1(&ReportPublicationV1 {
+            let input = ReportPublicationV1 {
                 envelope: &self.envelope,
                 evaluator_release: &self.evaluator_release,
                 artifacts: ReportAttestationArtifactsV1 {
@@ -427,10 +474,210 @@ impl Inputs {
                     evaluator_binary: &self.evaluator,
                 },
                 limitations: &self.limitations,
+                build_provenance: &self.build_provenance,
                 trust: *trust,
-            })
+                valid_through: &self.valid_through,
+            };
+            publisher.publish_report_v1(&input, anchor, &mut signer)
         })
     }
+
+    /// These inputs under a single policy and snapshot that both last to
+    /// [`LATER_VALID_THROUGH`].
+    ///
+    /// # Errors
+    /// Returns the error of the first step that fails.
+    pub fn with_longer_trust(mut self) -> TestResult<Self> {
+        let mut snapshot = TrustPolicySnapshotV1::from_canonical_cbor(&self.snapshots[0])?;
+        LATER_VALID_THROUGH.clone_into(&mut snapshot.offline_valid_through);
+        let snapshot = snapshot.to_canonical_cbor()?;
+        let policy = policy_bytes(|policy| {
+            policy.trust_policy_snapshot_digest = *blake3::hash(&snapshot).as_bytes();
+            LATER_VALID_THROUGH.clone_into(&mut policy.offline_valid_through);
+        })?;
+        self.pins = pins(&policy, TRUSTED_UTC_SECOND)?;
+        self.chain = vec![policy];
+        self.snapshots = vec![snapshot];
+        Ok(self)
+    }
+}
+
+/// Run `run` with the history signer of the key with `seed`.
+///
+/// # Errors
+/// Returns the error of the registration.
+pub fn with_signer<T>(
+    seed: u8,
+    run: impl FnOnce(&mut HistorySignerV1<'_, KeyRegistryStateV1>) -> T,
+) -> TestResult<T> {
+    let (mut registry, material, identity) =
+        registered(KeyRoleV1::ConformanceHistorySigning, seed)?;
+    Ok(run(&mut HistorySignerV1 {
+        registry: &mut registry,
+        key: &material,
+        identity,
+    }))
+}
+
+/// Create a store at `root` holding the trust of `inputs`.
+///
+/// # Errors
+/// Returns the error of the first step that fails.
+pub fn init_store(root: &Path, inputs: &Inputs) -> TestResult<ConformanceHistoryAnchorV1> {
+    let anchor = inputs.with_bundle(|trust| {
+        let input = ConformanceStoreInitV1 {
+            instance: ConformanceStoreInstanceV1::Project,
+            store_id: STORE_ID,
+            store_nonce: STORE_NONCE,
+            trust: *trust,
+            valid_through: &inputs.valid_through,
+        };
+        with_signer(HISTORY_SEED, |signer| {
+            FilesystemPublicationStoreV1::init_v1(root, &input, signer)
+        })
+    })??;
+    Ok(anchor)
+}
+
+/// The path of the checkpoint of `sequence` in the store at `root`.
+#[must_use]
+pub fn checkpoint_path(root: &Path, sequence: u64) -> PathBuf {
+    root.join("checkpoints")
+        .join(sequence.to_string())
+        .join("checkpoint.json")
+}
+
+/// The anchor of the checkpoint of `sequence` in the store at `root`.
+///
+/// # Errors
+/// Returns the error of reading it.
+pub fn anchor_at(root: &Path, sequence: u64) -> TestResult<ConformanceHistoryAnchorV1> {
+    let envelope = fs::read(checkpoint_path(root, sequence))?;
+    Ok(ConformanceHistoryAnchorV1 {
+        sequence,
+        checkpoint_digest: *blake3::hash(&envelope).as_bytes(),
+    })
+}
+
+/// The anchor of the newest checkpoint of the store at `root`: the pin of a caller that accepts
+/// every checkpoint.
+///
+/// # Errors
+/// Returns the error of the first step that fails.
+pub fn newest_anchor(root: &Path) -> TestResult<ConformanceHistoryAnchorV1> {
+    let mut newest = 0;
+    for entry in fs::read_dir(root.join("checkpoints"))? {
+        let name = entry?.file_name();
+        newest = name
+            .to_str()
+            .and_then(|name| name.parse().ok())
+            .map_or(newest, |sequence: u64| sequence.max(newest));
+    }
+    anchor_at(root, newest)
+}
+
+/// The checkpoint record of `sequence` in the store at `root`.
+///
+/// # Errors
+/// Returns the error of the first step that fails.
+pub fn checkpoint_at(root: &Path, sequence: u64) -> TestResult<ConformanceHistoryCheckpointV1> {
+    let envelope = fs::read(checkpoint_path(root, sequence))?;
+    let envelope = DsseEnvelopeV1::from_canonical_json(&envelope, 1 << 16)?;
+    Ok(ConformanceHistoryCheckpointV1::from_canonical_cbor(
+        envelope.payload(),
+    )?)
+}
+
+/// The manifest nodes of a store on disk.
+struct DiskNodes<'a>(&'a Path);
+
+impl ManifestNodeSourceV1 for DiskNodes<'_> {
+    type Error = std::io::Error;
+
+    fn node(&self, digest: &[u8; 32]) -> Result<Option<Cow<'_, [u8]>>, Self::Error> {
+        fs::read(self.0.join("manifest").join(hex(digest)).join("node.csn1"))
+            .map(|bytes| Some(Cow::Owned(bytes)))
+    }
+}
+
+/// The value of `key` in the manifest of the checkpoint of `sequence`.
+///
+/// # Errors
+/// Returns the error of the first step that fails.
+pub fn manifest_value(root: &Path, sequence: u64, key: &[u8]) -> TestResult<Option<[u8; 32]>> {
+    let nodes = DiskNodes(root);
+    let trie = ConformanceManifestTrieV1 {
+        kind: ConformanceManifestKindV1::StoreManifest,
+        source: &nodes,
+    };
+    Ok(trie.lookup(checkpoint_at(root, sequence)?.manifest_root, key)?)
+}
+
+/// The manifest key of `digest` in `space` with the second byte `tag`.
+#[must_use]
+pub fn manifest_key(space: u8, tag: u8, digest: &[u8; 32]) -> Vec<u8> {
+    let mut key = vec![space, tag];
+    key.extend_from_slice(digest);
+    key
+}
+
+/// Sign, with the fixture history key, the next checkpoint over the newest manifest with `inserts`
+/// added and `deletes` removed, without any of the writer's checks, and return its anchor.
+///
+/// # Errors
+/// Returns the error of the first step that fails.
+pub fn forge_checkpoint(
+    root: &Path,
+    inputs: &Inputs,
+    inserts: &BTreeMap<Vec<u8>, [u8; 32]>,
+    deletes: &BTreeSet<Vec<u8>>,
+) -> TestResult<ConformanceHistoryAnchorV1> {
+    let pinned = newest_anchor(root)?;
+    let envelope = fs::read(checkpoint_path(root, pinned.sequence))?;
+    let nodes = DiskNodes(root);
+    let trie = ConformanceManifestTrieV1 {
+        kind: ConformanceManifestKindV1::StoreManifest,
+        source: &nodes,
+    };
+    let previous_root = checkpoint_at(root, pinned.sequence)?.manifest_root;
+    let update = trie.apply(previous_root, inserts, deletes)?;
+    let next = inputs.with_bundle(|trust| -> TestResult<_> {
+        let admission = ConformanceTrustAdmissionV1::from_chain_v1(
+            trust.policy_chain,
+            trust.trust_policy_snapshots,
+            trust.revocation_nodes,
+            &trust.pins.operator_public_key,
+            trust.pins.anchor,
+            trust.pins.trusted_utc_second,
+        )?;
+        let previous = verify_history_checkpoint_v1(
+            &envelope,
+            &admission,
+            trust.pins.trusted_utc_second,
+            ConformanceHistoryReadModeV1::Writer,
+            ConformanceCheckpointPositionV1::Pinned {
+                digest: pinned.checkpoint_digest,
+            },
+        )?;
+        let request = ConformanceHistoryCheckpointRequestV1 {
+            predecessor: ConformanceHistoryPredecessorV1::After {
+                checkpoint: &previous,
+                anchor_digest: pinned.checkpoint_digest,
+            },
+            manifest_root: update.root,
+            offline_valid_through: &inputs.valid_through,
+        };
+        Ok(with_signer(HISTORY_SEED, |signer| {
+            sign_history_checkpoint_v1(request, &admission, trust.pins.trusted_utc_second, signer)
+        })??)
+    })?;
+    let mut store = FilesystemPublicationStoreV1::open_v1(root)?;
+    for (digest, bytes) in &update.nodes {
+        store.create(&StoreEntryV1::ManifestNode(*digest), bytes)?;
+    }
+    let sequence = next.checkpoint().sequence;
+    store.create(&StoreEntryV1::Checkpoint(sequence), next.envelope())?;
+    anchor_at(root, sequence)
 }
 
 /// A private temporary directory, removed on drop.
@@ -461,12 +708,30 @@ impl Sandbox {
         self.root.join(name)
     }
 
-    /// A new store named `store` in the sandbox.
+    /// A new store named `store` in the sandbox, holding the trust of the standard inputs.
     ///
     /// # Errors
     /// Returns the error of the first step that fails.
     pub fn store(&self) -> TestResult<FilesystemPublicationStoreV1> {
-        Ok(FilesystemPublicationStoreV1::init_v1(&self.path("store"))?)
+        self.store_of(&Inputs::new()?)
+    }
+
+    /// A new store named `store` in the sandbox, holding the trust of `inputs`.
+    ///
+    /// # Errors
+    /// Returns the error of the first step that fails.
+    pub fn store_of(&self, inputs: &Inputs) -> TestResult<FilesystemPublicationStoreV1> {
+        let root = self.path("store");
+        init_store(&root, inputs)?;
+        Ok(FilesystemPublicationStoreV1::open_v1(&root)?)
+    }
+
+    /// The anchor of the newest checkpoint of the store.
+    ///
+    /// # Errors
+    /// Returns the error of the first step that fails.
+    pub fn anchor(&self) -> TestResult<ConformanceHistoryAnchorV1> {
+        newest_anchor(&self.path("store"))
     }
 
     /// A publisher over a new store.
@@ -543,17 +808,25 @@ pub fn hex(bytes: &[u8; 32]) -> String {
     blake3::Hash::from_bytes(*bytes).to_hex().to_string()
 }
 
+/// One port call: the method and, where it names one, the kind of its entry.
+pub type PortCall = (&'static str, Option<Discriminant<StoreEntryV1>>);
+
 /// A store whose `fail_at`-th port call, counting from zero, fails with `StoreRead`.
 pub struct FailNth {
     inner: FilesystemPublicationStoreV1,
     fail_at: usize,
-    calls: Rc<Cell<usize>>,
+    calls: Rc<RefCell<Vec<PortCall>>>,
 }
 
 impl FailNth {
-    fn tick(&self) -> Result<(), ConformancePublicationErrorV1> {
-        let call = self.calls.get();
-        self.calls.set(call + 1);
+    fn tick(
+        &self,
+        method: &'static str,
+        entry: Option<&StoreEntryV1>,
+    ) -> Result<(), ConformancePublicationErrorV1> {
+        let mut calls = self.calls.borrow_mut();
+        let call = calls.len();
+        calls.push((method, entry.map(discriminant)));
         if call == self.fail_at {
             Err(ConformancePublicationErrorV1::StoreRead)
         } else {
@@ -563,12 +836,20 @@ impl FailNth {
 }
 
 impl ConformancePublicationStorePortV1 for FailNth {
+    type WriterLock =
+        <FilesystemPublicationStoreV1 as ConformancePublicationStorePortV1>::WriterLock;
+
+    fn lock_writer(&mut self) -> Result<Self::WriterLock, ConformancePublicationErrorV1> {
+        self.inner.lock_writer()
+    }
+
     fn read(
         &self,
         entry: &StoreEntryV1,
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, ConformancePublicationErrorV1> {
-        self.tick().and_then(|()| self.inner.read(entry, max_bytes))
+        self.tick("read", Some(entry))
+            .and_then(|()| self.inner.read(entry, max_bytes))
     }
 
     fn create(
@@ -576,26 +857,42 @@ impl ConformancePublicationStorePortV1 for FailNth {
         entry: &StoreEntryV1,
         bytes: &[u8],
     ) -> Result<CreateOutcomeV1, ConformancePublicationErrorV1> {
-        self.tick()?;
+        self.tick("create", Some(entry))?;
         self.inner.create(entry, bytes)
     }
 
     fn remove(&mut self, entry: &StoreEntryV1) -> Result<(), ConformancePublicationErrorV1> {
-        self.tick()?;
+        self.tick("remove", Some(entry))?;
         self.inner.remove(entry)
     }
 
-    fn report_digests(&self) -> Result<Vec<[u8; 32]>, ConformancePublicationErrorV1> {
-        self.tick().and_then(|()| self.inner.report_digests())
+    fn checkpoint_sequences(&self) -> Result<Vec<u64>, ConformancePublicationErrorV1> {
+        self.tick("checkpoint_sequences", None)
+            .and_then(|()| self.inner.checkpoint_sequences())
     }
+}
 
-    fn latest_history_position(
-        &self,
-        profile_digest: &[u8; 32],
-    ) -> Result<Option<u16>, ConformancePublicationErrorV1> {
-        self.tick()
-            .and_then(|()| self.inner.latest_history_position(profile_digest))
-    }
+/// Run `run` once on a new store prepared by `setup`, failing its port call `fail_at`, and
+/// return how it ended with the port calls it made.
+fn attempt(
+    setup: &impl Fn(&Sandbox, &mut ConformancePublisherV1<FilesystemPublicationStoreV1>) -> TestResult,
+    run: &impl Fn(
+        &Sandbox,
+        &mut ConformancePublisherV1<FailNth>,
+    ) -> Result<(), ConformancePublicationErrorV1>,
+    fail_at: usize,
+) -> TestResult<(Result<(), ConformancePublicationErrorV1>, Vec<PortCall>)> {
+    let sandbox = Sandbox::new()?;
+    setup(&sandbox, &mut sandbox.publisher()?)?;
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let mut publisher = ConformancePublisherV1::new(FailNth {
+        inner: FilesystemPublicationStoreV1::open_v1(&sandbox.path("store"))?,
+        fail_at,
+        calls: Rc::clone(&calls),
+    });
+    let outcome = run(&sandbox, &mut publisher);
+    let made = calls.borrow().clone();
+    Ok((outcome, made))
 }
 
 /// Run `run` on a new store prepared by `setup`, failing each port call of `run` in turn: every
@@ -609,27 +906,22 @@ impl ConformancePublicationStorePortV1 for FailNth {
 /// swallows the injected failure.
 pub fn sweep(
     setup: impl Fn(&Sandbox, &mut ConformancePublisherV1<FilesystemPublicationStoreV1>) -> TestResult,
-    run: impl Fn(&mut ConformancePublisherV1<FailNth>) -> Result<(), ConformancePublicationErrorV1>,
+    run: impl Fn(
+        &Sandbox,
+        &mut ConformancePublisherV1<FailNth>,
+    ) -> Result<(), ConformancePublicationErrorV1>,
 ) -> TestResult {
     for fail_at in 0.. {
-        let sandbox = Sandbox::new()?;
-        setup(&sandbox, &mut sandbox.publisher()?)?;
-        let calls = Rc::new(Cell::new(0));
-        let mut publisher = ConformancePublisherV1::new(FailNth {
-            inner: FilesystemPublicationStoreV1::open_v1(&sandbox.path("store"))?,
-            fail_at,
-            calls: Rc::clone(&calls),
-        });
-        match run(&mut publisher) {
-            Ok(()) => {
+        match attempt(&setup, &run, fail_at)? {
+            (Ok(()), calls) => {
                 assert!(fail_at > 0, "the run made no port call");
                 assert!(
-                    calls.get() <= fail_at,
+                    calls.len() <= fail_at,
                     "the failure at port call {fail_at} was swallowed"
                 );
                 break;
             }
-            Err(error) => assert_eq!(
+            (Err(error), _) => assert_eq!(
                 error,
                 ConformancePublicationErrorV1::StoreRead,
                 "port call {fail_at}"
@@ -639,74 +931,85 @@ pub fn sweep(
     Ok(())
 }
 
-/// Write every object and the index of a report to the store without any check.
+/// As [`sweep`], failing only the first and the last call of each kind and the first manifest
+/// lookups, for a run with too many port calls to repeat once for each.
+///
+/// # Errors
+/// Returns the error of a failing setup or fixture step, or of the run without a failure.
+///
+/// # Panics
+/// Panics when the run makes no port call or a failed run ends in another error.
+pub fn sweep_kinds(
+    setup: impl Fn(&Sandbox, &mut ConformancePublisherV1<FilesystemPublicationStoreV1>) -> TestResult,
+    run: impl Fn(
+        &Sandbox,
+        &mut ConformancePublisherV1<FailNth>,
+    ) -> Result<(), ConformancePublicationErrorV1>,
+) -> TestResult {
+    let (outcome, calls) = attempt(&setup, &run, usize::MAX)?;
+    outcome?;
+    assert!(!calls.is_empty(), "the run made no port call");
+    // Manifest lookups come from several places, so more of the first ones are failed.
+    let node = discriminant(&StoreEntryV1::ManifestNode([0; 32]));
+    let lookups: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, call)| **call == ("read", Some(node)))
+        .map(|(index, _)| index)
+        .take(16)
+        .collect();
+    let mut ends = HashMap::new();
+    for (index, call) in calls.into_iter().enumerate() {
+        ends.entry(call).or_insert((index, index)).1 = index;
+    }
+    let mut chosen: BTreeSet<usize> = ends.into_values().flat_map(<[usize; 2]>::from).collect();
+    chosen.extend(lookups);
+    for fail_at in chosen {
+        assert_eq!(
+            attempt(&setup, &run, fail_at)?.0,
+            Err(ConformancePublicationErrorV1::StoreRead),
+            "port call {fail_at}"
+        );
+    }
+    Ok(())
+}
+
+/// Write every object and the index of a report to the sandbox store without any check, and
+/// commit the index under a new checkpoint.
 ///
 /// # Errors
 /// Returns the error of the first step that fails.
-pub fn forge_publish(store: &mut FilesystemPublicationStoreV1, inputs: &Inputs) -> TestResult {
+pub fn forge_publish(sandbox: &Sandbox, inputs: &Inputs) -> TestResult {
     let report = &inputs.report;
     let name = |bytes: &[u8]| *blake3::hash(bytes).as_bytes();
-    let mut objects = vec![
-        (
-            PublishedObjectKindV1::ReportAttestation,
-            name(&inputs.envelope),
-            &inputs.envelope,
-        ),
-        (
-            PublishedObjectKindV1::SubjectArtifact,
-            report.subject_artifact_digest,
-            &inputs.subject,
-        ),
-        (
-            PublishedObjectKindV1::Profile,
-            report.profile_digest,
-            &inputs.profile,
-        ),
-        (
-            PublishedObjectKindV1::FixtureBundle,
-            report.fixture_bundle_digest,
-            &inputs.fixture_bundle,
-        ),
-        (
-            PublishedObjectKindV1::EvaluatorBinary,
-            report.evaluator_binary_digest,
-            &inputs.evaluator,
-        ),
+    let objects = [
+        (PublishedObjectKindV1::ReportAttestation, &inputs.envelope),
+        (PublishedObjectKindV1::SubjectArtifact, &inputs.subject),
+        (PublishedObjectKindV1::FixtureBundle, &inputs.fixture_bundle),
+        (PublishedObjectKindV1::EvaluatorBinary, &inputs.evaluator),
         (
             PublishedObjectKindV1::EvaluatorRelease,
-            name(&inputs.evaluator_release),
             &inputs.evaluator_release,
         ),
+        (PublishedObjectKindV1::Limitations, &inputs.limitations),
         (
-            PublishedObjectKindV1::Limitations,
-            report.limitations_digest,
-            &inputs.limitations,
+            PublishedObjectKindV1::BuildProvenance,
+            &inputs.build_provenance,
         ),
     ];
-    let policies: Vec<[u8; 32]> = inputs.chain.iter().map(|policy| name(policy)).collect();
-    objects.extend(
-        policies
-            .iter()
-            .zip(&inputs.chain)
-            .map(|(digest, policy)| (PublishedObjectKindV1::TrustPolicy, *digest, policy)),
-    );
-    let snapshots: Vec<[u8; 32]> = inputs
-        .snapshots
-        .iter()
-        .map(|snapshot| name(snapshot))
-        .collect();
-    objects.extend(
-        snapshots
-            .iter()
-            .zip(&inputs.snapshots)
-            .map(|(digest, snapshot)| (PublishedObjectKindV1::TrustSnapshot, *digest, snapshot)),
-    );
-    for (kind, digest, bytes) in objects {
-        store.create(
-            &StoreEntryV1::Object(PublishedObjectV1 { kind, name: digest }),
-            bytes,
-        )?;
+    let mut store = FilesystemPublicationStoreV1::open_v1(&sandbox.path("store"))?;
+    for (kind, bytes) in objects {
+        let object = PublishedObjectV1 {
+            kind,
+            name: name(bytes),
+        };
+        store.create(&StoreEntryV1::Object(object), bytes)?;
     }
+    let profile = PublishedObjectV1 {
+        kind: PublishedObjectKindV1::Profile,
+        name: report.profile_digest,
+    };
+    store.create(&StoreEntryV1::Object(profile), &inputs.profile)?;
     let mut index = ConformancePublicationIndexV1 {
         report_digest: report.report_digest,
         attestation_object: name(&inputs.envelope),
@@ -716,8 +1019,8 @@ pub fn forge_publish(store: &mut FilesystemPublicationStoreV1, inputs: &Inputs) 
         evaluator_object: report.evaluator_binary_digest,
         evaluator_release_object: name(&inputs.evaluator_release),
         limitations_object: report.limitations_digest,
-        trust_policy_objects: policies,
-        trust_snapshot_objects: snapshots,
+        build_provenance_object: name(&inputs.build_provenance),
+        trust_policy_object: name(&inputs.chain[0]),
         signer_key_id: signer_key_id(),
         claim_layers: vec![ClaimLayerV1::ArtifactIntegrity],
         evidence_class: EvidenceClassV1::LocalRelaxationEngineeringEvidence,
@@ -729,5 +1032,10 @@ pub fn forge_publish(store: &mut FilesystemPublicationStoreV1, inputs: &Inputs) 
         &StoreEntryV1::ReportIndex(report.report_digest),
         &index.to_canonical_cbor()?,
     )?;
+    let inserts = BTreeMap::from([(
+        manifest_key(1, 0, &report.report_digest),
+        index.record_digest,
+    )]);
+    forge_checkpoint(&sandbox.path("store"), inputs, &inserts, &BTreeSet::new())?;
     Ok(())
 }

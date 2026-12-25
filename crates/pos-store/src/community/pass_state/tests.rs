@@ -291,7 +291,7 @@ fn the_pending_demand_follows_each_actors_scope() -> TestResult {
 }
 
 /// ADR-129 revision 14, RN.3 and O10: the budget carries each Timeline's
-/// unspent `SetReason` rows, half its unspent `F_q` targets: `4n` per
+/// unspent `SetReason` rows, half its unspent `F_q` targets: `5n` per
 /// context, less one row per `(member, reason)` pair spent.
 #[test]
 fn the_budget_holds_the_unspent_quarantine_rows_per_timeline() -> TestResult {
@@ -299,14 +299,14 @@ fn the_budget_holds_the_unspent_quarantine_rows_per_timeline() -> TestResult {
     domain.count_erasure_context(id(1), 3);
     domain.count_erasure_context(id(2), 1);
     let rows = domain.erasure_budget(id(1))?.quarantine_rows;
-    assert_eq!(rows, BTreeMap::from([(id(1), 12), (id(2), 4)]));
+    assert_eq!(rows, BTreeMap::from([(id(1), 15), (id(2), 5)]));
     // Two active pairs spent two targets and one row each.
     domain.count_quarantine_pairs(id(1), 0, 2);
     let rows = domain.erasure_budget(id(1))?.quarantine_rows;
-    assert_eq!(rows, BTreeMap::from([(id(1), 10), (id(2), 4)]));
+    assert_eq!(rows, BTreeMap::from([(id(1), 13), (id(2), 5)]));
     // A Timeline of the scope with no context holds none.
     domain.erasure_contexts.remove(&id(2));
     let rows = domain.erasure_budget(id(1))?.quarantine_rows;
-    assert_eq!(rows, BTreeMap::from([(id(1), 10)]));
+    assert_eq!(rows, BTreeMap::from([(id(1), 13)]));
     Ok(())
 }
