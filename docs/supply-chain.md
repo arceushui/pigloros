@@ -232,7 +232,13 @@ tag, and a tag holding another digest is never overwritten. The run succeeds
 only when every listed copy, with every manifest of its index, is in place and
 readable without a login. A new package may start private; the failed run names
 its settings page, where an owner makes it public once; then run the workflow
-again. The copy stops at the first failure without retrying.
+again.
+
+A source may rate-limit the copy (`429 Too Many Requests`). The script then
+tries that image again after waits of 1 to 5 minutes, 16.5 minutes in all, and
+goes on with the other images meanwhile. Layers already pushed to GHCR are not
+fetched again, so each try has less left to do, and so does a later run. No
+other failure is retried, and one image's failure does not stop the others.
 
 BuildKit's own image has no automatic update. Pick a release from
 <https://github.com/moby/buildkit/releases> and move the `buildkit` line as
