@@ -22,8 +22,8 @@ def require(text: str, fragment: str, source: Path) -> None:
 # structural checks below still hold over the pinned text, so a pin cannot be
 # moved to a runner that drops them.
 RUNNER_DIGESTS = {
-    "run-isolated-test.sh": "24a0632364fe5fcf2fec6f866665da16a7e9344594c5660567c6830d009044ec",
-    "run-isolated-with-net-admin-test.sh": "e4d29ff26570cc4fe0b1775d6dc6aa2b4d601860112ebfd7bae6797200cfbf7c",
+    "run-isolated-test.sh": "c40a8b96cf469e5a564468ef864dfccaf12ac1f12df32ba3e74460fc788728f0",
+    "run-isolated-with-net-admin-test.sh": "81d98a53cce45d6f7be6b2539c714e818b8268cb6a60faba29f85ac78fcfb880",
 }
 # Owner decision 2026-11-09 (#911): the one runner that may add capabilities,
 # exactly these, for the Local namespace adapter tests that own it.
@@ -167,12 +167,64 @@ RUNNER_DOCKER_SOCKET = (
 )
 RUNNER_DOCKER = (
     'env -i "PATH=$RUNNER_PATH" HOME=/nonexistent "DOCKER_HOST=$DOCKER_SOCKET" \\\n'
-    '  docker run "${docker_arguments[@]}" "$ISOLATION_IMAGE"'
+    '  docker run --pull never "${docker_arguments[@]}" "$ISOLATION_IMAGE"'
 )
 # What the container sees of the host: the worktree read-only, or for the
 # NET_ADMIN runner, whose test may remount, only the test binary read-only.
 HOST_BIND_SOURCES = {NET_ADMIN_RUNNER: "$TEST_BINARY"}
 WORKTREE_SOURCE = "$REPOSITORY_ROOT"
+# The one image every runner runs: ubuntu 24.04 by digest, from Amazon ECR
+# Public with mirror.gcr.io as the fallback. Docker Hub is not a source. Both
+# runners hold these exact lines, so neither can drift from the other.
+ISOLATION_IMAGE_DEFINITION = (
+    "readonly ISOLATION_DIGEST=sha256:224a1869083a311ef3f13648a154ba79832fbef6364d31493642ca03082da254\n"
+    "readonly ISOLATION_IMAGES=(\n"
+    '  "public.ecr.aws/docker/library/ubuntu@$ISOLATION_DIGEST"\n'
+    '  "mirror.gcr.io/library/ubuntu@$ISOLATION_DIGEST"\n'
+    ")\n"
+)
+# Finds the image under either name, or pulls it from each registry in turn,
+# and leaves the reference it used in ISOLATION_IMAGE.
+PULL_FUNCTION = (
+    'pull_isolation_image() {\n'
+    '  local docker=(\n'
+    '    env --ignore-environment PATH="$RUNNER_PATH" HOME=/nonexistent\n'
+    '    DOCKER_HOST="$DOCKER_SOCKET" docker\n'
+    '  )\n'
+    '  local attempt image status\n'
+    '  local began\n'
+    '  began=$(date +%s)\n'
+    '  exec 9<"${BASH_SOURCE[0]}"\n'
+    '  if ! flock -w "$PULL_LOCK_SECONDS" 9; then\n'
+    '    prepull_failed "$began" "the image pull lock wait outlived its ${PULL_LOCK_SECONDS}s bound"\n'
+    '  fi\n'
+    '  # Docker finds an image only under a name it was pulled by, so the run uses\n'
+    '  # the reference that is found or pulled here.\n'
+    '  for image in "${ISOLATION_IMAGES[@]}"; do\n'
+    '    if timeout --kill-after=2s 10s "${docker[@]}" image inspect "$image" >/dev/null 2>&1; then\n'
+    '      ISOLATION_IMAGE=$image\n'
+    '      return 0\n'
+    '    else\n'
+    '      status=$?\n'
+    '      if ((status == 124 || status == 137)); then\n'
+    '        prepull_failed "$began" "image inspect outlived its 10s bound"\n'
+    '      fi\n'
+    '    fi\n'
+    '  done\n'
+    '  for ((attempt = 0; attempt < PULL_ATTEMPTS; attempt++)); do\n'
+    '    image=${ISOLATION_IMAGES[attempt % ${#ISOLATION_IMAGES[@]}]}\n'
+    '    if timeout --kill-after=5s "$PULL_SECONDS" "${docker[@]}" pull --quiet "$image" >&2; then\n'
+    '      ISOLATION_IMAGE=$image\n'
+    '      return 0\n'
+    '    fi\n'
+    '    if ((attempt + 1 < PULL_ATTEMPTS)); then\n'
+    '      sleep 5\n'
+    '    fi\n'
+    '  done\n'
+    '  prepull_failed "$began" "the image pull failed in all $PULL_ATTEMPTS attempts of $PULL_SECONDS"\n'
+    '}\n'
+)
+ISOLATION_ASSIGNMENT = re.compile(r"\bISOLATION_(?:DIGEST|IMAGES?)\b(?:\[[^]]*\])?\+?=")
 # What every runner keeps: a bounded, networkless, read-only container that
 # drops every capability and sees the host read-only.
 # Inspect reads the container's State before it is removed; info, the likeliest
@@ -208,9 +260,10 @@ RUNNER_FRAGMENTS = (
     "readonly TEST_SECONDS=30s",
     "readonly DOCKER_SECONDS=90s",
     "readonly PULL_SECONDS=300s",
-    'flock -w "$PULL_LOCK_SECONDS" 9',
-    'timeout --kill-after=2s 10s "${docker[@]}" image inspect "$ISOLATION_IMAGE"',
-    'timeout --kill-after=5s "$PULL_SECONDS" "${docker[@]}" pull --quiet "$ISOLATION_IMAGE"',
+    "readonly PULL_ATTEMPTS=3",
+    "readonly PULL_LOCK_SECONDS=1000",
+    ISOLATION_IMAGE_DEFINITION,
+    PULL_FUNCTION,
     PREPULL_BEFORE_DOCKER_BOUND,
     PREPULL_FAILED,
     'timeout --signal=TERM --kill-after=5s "$DOCKER_SECONDS" \\\n  env -i',
@@ -275,8 +328,9 @@ def check_runner(runner_path: Path) -> None:
         raise SystemExit(f"{runner_path}: ambient sudo and privileged containers are forbidden")
     if re.search(r"(?m)(?:^[ \t]*|[;&|][ \t]*)rm[ \t]+-[^\n]*r", runner):
         raise SystemExit(f"{runner_path}: recursive host-path deletion is forbidden")
-    if not re.search(r"readonly ISOLATION_IMAGE='[^']+@sha256:[0-9a-f]{64}'", runner):
-        raise SystemExit(f"{runner_path}: isolation image must be digest-pinned")
+    assigned = ISOLATION_ASSIGNMENT.findall(runner)
+    if assigned != ISOLATION_ASSIGNMENT.findall(ISOLATION_IMAGE_DEFINITION + PULL_FUNCTION):
+        raise SystemExit(f"{runner_path}: chooses an isolation image of its own: {assigned}")
     for fragment in RUNNER_FRAGMENTS:
         require(runner, fragment, runner_path)
     positions = [runner.find(fragment) for fragment in PREPULL_ORDER]

@@ -53,7 +53,13 @@ if [[ ! $DOCKER_SOCKET =~ ^unix:///[A-Za-z0-9._/-]+$ || $DOCKER_SOCKET == *..* ]
   exit 2
 fi
 
-readonly ISOLATION_IMAGE='ubuntu:24.04@sha256:224a1869083a311ef3f13648a154ba79832fbef6364d31493642ca03082da254'
+# ubuntu 24.04. The digest alone says what runs, so either registry may serve
+# it. Docker Hub is not a source: its limit on anonymous pulls fails whole runs.
+readonly ISOLATION_DIGEST=sha256:224a1869083a311ef3f13648a154ba79832fbef6364d31493642ca03082da254
+readonly ISOLATION_IMAGES=(
+  "public.ecr.aws/docker/library/ubuntu@$ISOLATION_DIGEST"
+  "mirror.gcr.io/library/ubuntu@$ISOLATION_DIGEST"
+)
 # A container that outlives its test by a minute is a Docker fault, not a slow
 # test, so Docker's create, start and remove get their own bound. The inner
 # timeout keeps the test's own status so that 124 means the outer bound; a test
@@ -64,6 +70,7 @@ readonly DOCKER_SECONDS=90s
 # its own bounds and retries and happens before the Docker bound starts. The
 # lock on this script file serialises concurrent runs of the same script, so
 # one pulls and the rest find the image; its wait covers every pull attempt.
+# The attempts take the registries in turn.
 readonly PULL_SECONDS=300s
 readonly PULL_ATTEMPTS=3
 readonly PULL_LOCK_SECONDS=1000
@@ -192,15 +199,18 @@ pull_isolation_image() {
     env --ignore-environment PATH="$RUNNER_PATH" HOME=/nonexistent
     DOCKER_HOST="$DOCKER_SOCKET" docker
   )
-  local attempt status
+  local attempt image status
   local began
   began=$(date +%s)
   exec 9<"${BASH_SOURCE[0]}"
   if ! flock -w "$PULL_LOCK_SECONDS" 9; then
     prepull_failed "$began" "the image pull lock wait outlived its ${PULL_LOCK_SECONDS}s bound"
   fi
-  for ((attempt = 1; attempt <= PULL_ATTEMPTS; attempt++)); do
-    if timeout --kill-after=2s 10s "${docker[@]}" image inspect "$ISOLATION_IMAGE" >/dev/null 2>&1; then
+  # Docker finds an image only under a name it was pulled by, so the run uses
+  # the reference that is found or pulled here.
+  for image in "${ISOLATION_IMAGES[@]}"; do
+    if timeout --kill-after=2s 10s "${docker[@]}" image inspect "$image" >/dev/null 2>&1; then
+      ISOLATION_IMAGE=$image
       return 0
     else
       status=$?
@@ -208,10 +218,14 @@ pull_isolation_image() {
         prepull_failed "$began" "image inspect outlived its 10s bound"
       fi
     fi
-    if timeout --kill-after=5s "$PULL_SECONDS" "${docker[@]}" pull --quiet "$ISOLATION_IMAGE" >&2; then
+  done
+  for ((attempt = 0; attempt < PULL_ATTEMPTS; attempt++)); do
+    image=${ISOLATION_IMAGES[attempt % ${#ISOLATION_IMAGES[@]}]}
+    if timeout --kill-after=5s "$PULL_SECONDS" "${docker[@]}" pull --quiet "$image" >&2; then
+      ISOLATION_IMAGE=$image
       return 0
     fi
-    if ((attempt < PULL_ATTEMPTS)); then
+    if ((attempt + 1 < PULL_ATTEMPTS)); then
       sleep 5
     fi
   done
@@ -225,7 +239,7 @@ started_seconds=$SECONDS
 set +e
 timeout --signal=TERM --kill-after=5s "$DOCKER_SECONDS" \
   env -i "PATH=$RUNNER_PATH" HOME=/nonexistent "DOCKER_HOST=$DOCKER_SOCKET" \
-  docker run "${docker_arguments[@]}" "$ISOLATION_IMAGE" \
+  docker run --pull never "${docker_arguments[@]}" "$ISOLATION_IMAGE" \
   timeout --preserve-status --signal=TERM --kill-after=5s "$TEST_SECONDS" \
   /bin/sh -c "$READ_ONLY_PROBE" read-only-probe \
   "$TEST_BINARY" --exact "$TEST_NAME" --nocapture

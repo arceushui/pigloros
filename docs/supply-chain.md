@@ -78,6 +78,27 @@ Use a reviewed dependency update rather than editing a tag in place.
    Replace the `sha256:` digest while retaining the human-readable tag before
    `@`.
 
+No image comes from Docker Hub: its limit on anonymous pulls fails whole CI
+runs. Resolve and name images on these sources, always by digest:
+
+- The Dockerfile's base images come from Amazon ECR Public
+  (`public.ecr.aws/docker/library/`). A Dockerfile has no fallback registry, and
+  ECR Public is the source documented for direct anonymous pulls.
+- The isolated test runners pull their image from ECR Public and fall back to
+  `mirror.gcr.io/library/`. The digest is written once in each runner and again
+  in `scripts/check_isolated_test_runner_policy.py`; change all three together.
+- The CI and deploy BuildKit builders pull `mirror.gcr.io/moby/buildkit`
+  (`driver-opts` of the Buildx setup step).
+
+ECR Public's [published quotas](https://docs.aws.amazon.com/AmazonECR/latest/public/public-service-quotas.html)
+for anonymous use are one image pull per second per Region and 500 GB of data a
+month. Google documents `mirror.gcr.io` as a
+[cache of Docker Hub](https://docs.cloud.google.com/artifact-registry/docs/pull-cached-dockerhub-images)
+to be used through the Docker daemon's mirror setting, publishes no limit for
+it, and may drop an image nobody requests; that is why it is only the fallback
+for the runners, and why a failing BuildKit pull there means choosing another
+source.
+
 3. Run both policy commands above, then build and smoke-test the image. The
    image build needs the third-party notice bundle in `third-party-notices/`
    (see below); download the `third-party-notices` artifact of a ci run into
