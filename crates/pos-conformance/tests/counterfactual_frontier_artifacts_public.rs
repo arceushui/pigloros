@@ -1,5 +1,3 @@
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
-
 //! Public-interface tests for the ADR-064 `RCF1` and `SIV1` artifact codecs.
 
 use ciborium::value::Value;

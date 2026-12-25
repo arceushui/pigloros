@@ -1,18 +1,11 @@
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 //! ADR-062 Revision 8 slice G1 (#1236): the signed conformance-report attestation through its
 //! public seams, `sign_report_attestation_v1` and `verify_report_attestation_v1`, with the
 //! owner decisions of `ADR-062_R8_Report_Attestation_Binding` (split trust steps, subjects bound
 //! to their CNR1 fields). Since slice G2 (#1237) the envelope is signed by a registered
 //! `ConformanceReportSigning` key and verified through the CTP1 trust admission, built from the
 //! TPS1 snapshot of a materialized Air-Gapped archive.
-//!
-//! The file name only places this suite before the slow `bundle_contract_*` suites in
-//! `cargo test`'s alphabetical order. That is incidental: it keeps the bounded test phase of the
-//! diff-mutation job from being spent in those pre-existing suites before it reaches the only
-//! tests that kill mutants of `report_attestation.rs`, but it does not make them faster.
 
-pub mod support;
-
+use crate::support::revocations::{recorded_nodes, revoke};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
@@ -39,7 +32,6 @@ use pos_crypto::signing::public_key_from_verifying_key;
 use serde_json::{json, Value};
 use sha2::{Digest as _, Sha256};
 use std::sync::OnceLock;
-use support::revocations::{recorded_nodes, revoke};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -68,7 +60,7 @@ struct Fixture {
 static FIXTURE: OnceLock<Result<Fixture, String>> = OnceLock::new();
 
 fn materialize() -> TestResult<Fixture> {
-    let (archive, bundle) = support::current_archives()?
+    let (archive, bundle) = crate::support::current_archives()?
         .into_iter()
         .map(|archive| {
             ConformanceBundleV1::from_canonical_cbor(&archive).map(|bundle| (archive, bundle))

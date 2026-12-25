@@ -9,7 +9,7 @@ Shared reference for humans and agents.
 3. Prefer deleting/simplifying unhittable branches over exemptions.
 4. Do not use rustdoc ` ```ignore ` fences — use ` ```text ` or a real doctest.
 5. Pull requests recognized as documentation-only by `.github/rust-scope.yml` skip Rust test, coverage, and cargo-crap jobs; Rust-affecting changes retain those gates.
-6. On a Rust-affecting pull request whose changes all lie inside workspace member directories, `test-shard`, doctests, `feature-matrix`, `clippy`, `rustdoc` and the ASan archive and shards run only the members the change can affect (`scripts/affected_packages.py`; see [How CI chooses its scope](../CONTRIBUTING.md#affected-package-scope-phase-1)). Coverage, cargo-crap and mutation keep the whole workspace, and pushes to `main`, manual runs and Trunk merge-queue test pull requests run the whole workspace everywhere. Every selected test still runs exactly once across the shards; only a scoped selection lets a shard or ASan partition run no test.
+6. On a Rust-affecting pull request whose changes all lie inside workspace member directories, `test-shard`, doctests, `feature-matrix`, `clippy`, `rustdoc` and the ASan archive and shards run only the members the change can affect (`scripts/affected_packages.py`; see [How CI chooses its scope](../CONTRIBUTING.md#affected-package-scope-phase-1)). Coverage, cargo-crap and mutation keep the whole workspace, and pushes to `main`, scheduled and manual runs and Trunk merge-queue test pull requests run the whole workspace in every job they run (a push whose tree the merge queue already tested runs [only the publishing jobs](../CONTRIBUTING.md#pushes-to-main-that-the-merge-queue-already-tested)). Every selected test still runs exactly once across the shards; only a scoped selection lets a shard or ASan partition run no test.
 
 ## Enforcement
 
@@ -188,7 +188,7 @@ first-parent `main` ancestor among the 30 commits before it; a function `main`
 improved after that ancestor may then regrow up to its ancestor score, which
 the owner accepted. With no trusted baseline in that window, the job fails
 closed (pull requests that change no Rust, Cargo or toolchain input bootstrap
-instead). A failed core stage (as `core-gate` reports it) does not stop
+instead). A failed core job other than `coverage` does not stop
 cargo-crap from running; `ci-gate` still fails on it.
 
 PR #58 has one explicit initialization exception for pre-gate base
@@ -232,9 +232,8 @@ shards. Newly added conformance targets therefore join the remainder
 automatically rather than requiring an allowlist update. Each shard bounds test threads at two through the explicit
 cargo-nextest `--test-threads 2` cap. The two long remainder shards are
 scheduled first under the five-runner cap, so both begin together while the
-short moat shard waits. The required `asan (address sanitizer)` aggregate runs
-with `always()` and succeeds only when the archive build and every shard
-succeed. Partitioning reduces wall-clock time; it does not remove a package,
+short moat shard waits. The required `ci-gate` aggregate runs with `always()`
+and succeeds only when the archive build and every shard succeed. Partitioning reduces wall-clock time; it does not remove a package,
 feature, test target, sanitizer, or coverage requirement. ASan plus
 `build-std` produces unusually large test-binary links; concurrent lld workers
 can exhaust the runner's available resources and crash with `SIGBUS` before any

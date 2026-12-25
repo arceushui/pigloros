@@ -1,5 +1,3 @@
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
-
 //! The checked-in non-interference evidence (ADR-062 Revision 8 slices
 //! N1-N4; owner notes `ADR-062_R8_NonInterference_Executions`, decision 5,
 //! and `ADR-062_R8_NonInterference_Fork`, decision 1).

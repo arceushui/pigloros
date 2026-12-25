@@ -107,8 +107,8 @@ exempted merely to satisfy coverage.
 
 ## How CI chooses its scope
 
-The main CI workflow runs for pull requests, pushes to `main`, and manual
-dispatches. Pull requests first run `ci_change_scope`. The trusted base
+The main CI workflow runs for pull requests, pushes to `main`, a daily
+schedule, and manual dispatches. Pull requests first run `ci_change_scope`. The trusted base
 revision provides `.github/rust-scope.yml`, which keeps the decision about
 whether a change affects Rust code out of the pull request's untrusted edits.
 
@@ -169,6 +169,42 @@ runs with `--locked`, a change to the internal dependency graph also changes
 `Cargo.lock` and so runs everything. The merge queue therefore always tests
 the whole workspace before anything reaches `main`.
 
+### Pushes to `main` that the merge queue already tested
+
+On a push to `main`, `scripts/main_run_scope.py` asks the GitHub API for a
+merge-queue test run that the Trunk app started in this repository, that had
+completed with success by the time of the decision, and that either has the git
+tree of the pushed commit or has the tree of a later first-parent `main` commit
+whose queue branch grew from a `main` commit older than the pushed one. Only the
+first commit after that base to reach the tested tree counts, and none when the
+base already has it, so a revert back to the tree vouches for nothing before
+it. Such an earlier commit is covered by the tested tree, not
+by a test of its own tree. The decision runs right after the push and waits at
+most a minute for a young commit, so a queue run still running then does not
+count.
+
+The push leaves a job out only if that same job, including every called and
+matrix job, concluded `success` in that run's latest attempt. A job the queue
+run skipped, failed, renamed or does not list makes the push run in full. The
+Windows readiness soak is judged on its own: the push leaves it out only if the
+queue run passed it. A tested push therefore keeps coverage and the two owner
+lanes (inputs of the cargo-crap baseline), cargo-crap itself, CodeQL, the module
+and dependency-graph reports, which the queue never runs, and the bundle
+materialization, whose published variant the queue never runs. `ci-gate` judges
+exactly that set.
+
+The artifacts the left-out jobs upload are not made for such a commit, among
+them `reference-evaluator-<sha>`, which no workflow, script or deployment reads;
+`deploy.yml` builds its own notice bundle. The daily run makes them for the
+commit it runs on.
+
+The run is a full one when the commit changes a Cargo manifest or lockfile, the
+toolchain, Cargo configuration, a Dockerfile or anything under `.github/` (a
+cache key or the checks themselves may change), and whenever the API answer is
+missing, failed or unexpected. The daily run is always full, so a main-only
+cache that GitHub evicted is written again within a day. It publishes a
+cargo-crap baseline only for a commit that has none.
+
 ## Required CI sequence
 
 CI is deliberately staged. A broken pull request receives useful feedback
@@ -200,8 +236,8 @@ The policy checks run as three parallel jobs so each one stays well inside its
 vector and notice policy tests), `source-policies` (the source-confinement
 checkers) and `owner-bridge-policies` (the owner-bridge unsafe, lock,
 subject-encryption and Windows shim coverage checks). Rust-affecting changes
-and every non-pull-request event run all three, and the next stage and the
-`preflight-gate` reporter require each to pass.
+and every non-pull-request event run all three, and the next stage and
+`ci-gate` require each to pass.
 
 ```mermaid
 flowchart LR
@@ -228,8 +264,7 @@ check.
 Each stage waits for the previous stage's jobs directly. Its job condition
 repeats that stage's pass rule (the canonical expressions live in
 `scripts/ci_stage_policy.py`), so no stage waits in the runner queue for an
-aggregator job first. `preflight-gate`, `core-gate` and `standard-gate` apply
-the same rules, but only to report each stage's verdict to `ci-gate`.
+aggregator job first.
 
 After preflight, the core jobs start together:
 
@@ -332,17 +367,16 @@ successful normal stage and `cargo-crap` on `main`, not on pull requests.
 ### Stages 4 and 5: mutation and ASan
 
 Mutation and the ASan shards begin once the complete standard set passes (the
-rule `standard-gate` reports) and run beside each other; `ci-gate` requires
-both.
+standard pass rule) and run beside each other; `ci-gate` requires both.
 Mutation is changed-line scoped. A `mutation-plan` job lists the diff's mutants
 without building, cuts each package's mutants into equal slices and spreads
 them over at most sixteen shards, counting each run's build and baseline as six
 mutants; a shard may run slices of several packages. At most eight shards run at
-once; a diff with no
-mutants takes no shard runner. Each cargo-mutants run takes a slice of one
-package, so its unmutated baseline tests only that package, as each of its
-mutants does. Each shard lists the mutants again and rejects a mutant set, total
-or shard count that differs from the plan. Each runner uses one mutation worker with one compiler job
+once; a diff with no mutants takes no shard runner. Each cargo-mutants run takes
+a slice of one package, so its unmutated baseline tests only that package, as
+each of its mutants does. Each shard lists the mutants again and rejects a
+mutant set, total or shard count that differs from the plan. Each runner uses
+one mutation worker with one compiler job
 and four libtest harness threads. These four configured harness
 slots are not a hard CPU or process limit. The shards retain the full
 selection and the existing 60-minute watchdog, 240-second Test limit and
@@ -381,8 +415,8 @@ flowchart TD
 ASan tests run beside mutation. Their instrumented build runs on one of the eight
 normal-stage runners: `asan-build` compiles the selected test targets once
 with `cargo nextest archive` and uploads a full archive plus a filtered
-`pos-conformance` archive. The standard pass rule, `standard-gate` and
-`asan-gate` all require it. It compiles crates four at a time while
+`pos-conformance` archive. The standard pass rule and `ci-gate` both require
+it. It compiles crates four at a time while
 `scripts/asan/serial-link.sh` admits one link at a time. The two remainder
 shards download the full archive; five conformance shards download the
 filtered archive. Each runs tests without compiling. The archive is extracted
@@ -412,7 +446,7 @@ flowchart LR
     J --> R1["remainder-1"]
     J --> R2["remainder-2"]
     J --> CR["conformance-remainder"]
-    P1 --> G["asan-gate"]
+    P1 --> G["ci-gate"]
     P2 --> G
     C --> G
     O --> G
@@ -425,19 +459,24 @@ All features, ignored tests, sanitizer instrumentation, leak detection, and the
 negative leak control remain required. Partitioning changes wall-clock time,
 not scope.
 
-The `ci-gate` job is the single blocking fan-in for the main CI workflow.
-Individual jobs are implementation details; branch protection should require
-the aggregate check.
+The `ci-gate` job is the single blocking fan-in for the main CI workflow. It
+needs every blocking job directly and requires each to succeed, except the jobs
+its script names as skipped for the event and change scope. A job added to its
+`needs` is therefore required to succeed, and the CI policy test rejects a
+blocking job that is missing from the list. Individual jobs are implementation
+details; branch protection should require the aggregate check. It runs even
+when the run is cancelled, because GitHub treats a skipped required check as
+passed.
 
 ```mermaid
 flowchart TD
-    B1["preflight-gate"] --> G["ci-gate"]
-    B2["core-gate"] --> G
-    B3["standard-gate"] --> G
+    B1["preflight jobs"] --> G["ci-gate"]
+    B2["core jobs"] --> G
+    B3["normal checks"] --> G
     B6["cargo-crap"] --> G
     B7["owner-bridge-windows (when in scope)"] --> G
     B4["diff mutation testing"] --> G
-    B5["asan-gate"] --> G
+    B5["ASan build and shards"] --> G
     G --> M{"All required results are success?"}
     M -->|"yes"| P["CI may be merged when other repository rules pass"]
     M -->|"no"| F["Pull request remains blocked"]

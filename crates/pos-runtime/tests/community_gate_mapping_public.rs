@@ -17,10 +17,7 @@ use pos_runtime::community_plugin_host::{
 };
 use pos_store::plugin_trust_registry::PluginTrustPolicyRegistryErrorV1 as Reg;
 
-#[path = "common/host_errors.rs"]
-pub mod host_errors;
-
-use host_errors::{
+use crate::host_errors::{
     Error as Host, ARTIFACT, EXPIRED, INVALID, KEY, MISMATCH, NOT_ACTIVE, OPERATOR, TSU, UNTRUSTED,
 };
 

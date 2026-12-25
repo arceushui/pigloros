@@ -1,5 +1,3 @@
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
-
 //! Public-interface tests for the EPF1 deployment-table profile rules.
 
 use pos_conformance::{

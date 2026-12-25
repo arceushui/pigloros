@@ -1,5 +1,3 @@
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
-
 //! Public-interface tests for the ADR-062 Revision 8 slice R4 replay-conformance
 //! subject adapter (#1222), and for the slice R5 paired Local and Air-Gapped
 //! executions of every #172 family (#1224).

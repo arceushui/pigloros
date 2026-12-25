@@ -1200,7 +1200,7 @@ class WorkflowContractTests(unittest.TestCase):
     def assert_gateway_build_contract(self, dockerfile: str) -> None:
         # This reviewed builder has exactly one RUN; do not accept extra flags
         # or shell commands after the default-feature release build.
-        builder, separator, _ = dockerfile.partition("\nFROM ")
+        builder, separator, _ = dockerfile.rpartition("\nFROM ")
         self.assertTrue(separator)
         commands = [
             shlex.split(line, comments=True)
@@ -1228,11 +1228,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(
             jobs["third-party-notices"]["uses"], "./.github/workflows/third-party-notices.yml"
         )
-        preflight = jobs["preflight-gate"]
-        self.assertIn("third-party-notices", preflight["needs"])
-        script = preflight["steps"][0]["run"]
-        self.assertIn('test "${NOTICES_RESULT}" = success', script)
-        self.assertIn('test "${NOTICES_RESULT}" = skipped', script)
+        self.assertIn("third-party-notices", jobs["ci-gate"]["needs"])
 
 
 if __name__ == "__main__":

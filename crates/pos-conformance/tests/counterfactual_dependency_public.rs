@@ -1,5 +1,3 @@
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
-
 //! Public-interface tests for the ADR-064 IDP1 input-dependency contract.
 
 use ciborium::value::Value;

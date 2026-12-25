@@ -2,8 +2,11 @@
 //! Public-interface tests for corrections, withdrawals and history publication: a report is
 //! never rewritten, and every governance record enters through the append-only history.
 
-pub mod support;
-
+use crate::support::publication_fixture::{
+    chs1, forge_checkpoint, hex, manifest_key, signer_key_id, sweep, tree_snapshot, with_signer,
+    Inputs, Sandbox, HISTORY_SEED, LIMITATIONS,
+};
+use crate::support::TestResult;
 use pos_conformance::conformance_publication::{
     ConformancePublicationErrorV1 as Error, ConformancePublicationIndexV1,
     ConformancePublicationStorePortV1, ConformancePublisherV1, CreateOutcomeV1, EvidenceClassV1,
@@ -24,11 +27,6 @@ use pos_conformance::{
     ConformanceWithdrawalSourceV1, ConformanceWithdrawalV1, ImplementationIdentityV1,
     ProfileLifecycleV1,
 };
-use support::publication_fixture::{
-    chs1, forge_checkpoint, hex, manifest_key, signer_key_id, sweep, tree_snapshot, with_signer,
-    Inputs, Sandbox, HISTORY_SEED, LIMITATIONS,
-};
-use support::TestResult;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
