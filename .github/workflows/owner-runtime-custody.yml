@@ -16,6 +16,9 @@ on:
 permissions:
   contents: read
 
+env:
+  RUSTUP_AUTO_INSTALL: "0"
+
 jobs:
   manifest-contract:
     runs-on: ubuntu-24.04

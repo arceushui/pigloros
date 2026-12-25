@@ -17,6 +17,9 @@ concurrency:
   group: qemu-control-exchange-diag-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  RUSTUP_AUTO_INSTALL: "0"
+
 jobs:
   boot:
     name: boot ${{ matrix.repeat }}

@@ -530,3 +530,85 @@ fn idle_surface_refuses_every_fault_injection_exit_capture_and_finish() -> TestR
     fixture.assert_no_ceremony_data();
     Ok(())
 }
+
+fn presence_reads(fixture: &Fixture) -> usize {
+    fixture
+        .factory
+        .calls
+        .borrow()
+        .iter()
+        .filter(|call| **call == "loaded_renderer_presence")
+        .count()
+}
+
+#[test]
+fn quarantined_state_reads_no_presence_before_load_or_after_its_deadline() -> TestResult {
+    let mut fixture = Fixture::new(Creation::Ready)?;
+    fixture.factory.preload_owners.set(true);
+    fixture.factory.navigation_succeeds.set(true);
+    fixture
+        .open(&spec(40))
+        .map_err(pos_owner_bridge::SurfaceError::error)?;
+    assert!(fixture.surface.navigate().is_pending());
+    fixture.loopback.set_served(1, true);
+    fixture.surface.generation = Some(1);
+    fixture.store.preload(vec![0x80]);
+    fixture
+        .factory
+        .loaded_presence
+        .set(Some(crate::RendererPresence::Unique));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    assert!(fixture.surface.quarantined_fault_state(deadline).is_err());
+    assert_eq!(presence_reads(&fixture), 0);
+
+    let sink = fixture
+        .factory
+        .sink
+        .borrow()
+        .clone()
+        .ok_or("missing sink")?;
+    sink.event(NativeEvent::Navigation {
+        uri: crate::NativeText::fixture(crate::OWNER_URL),
+        id: 7,
+        redirected: false,
+    });
+    sink.event(NativeEvent::DomLoaded {
+        id: 7,
+        uri: crate::NativeText::fixture(crate::OWNER_URL),
+    });
+    assert!(fixture.surface.navigate().is_ready());
+    let expired = Instant::now();
+    assert!(fixture.surface.quarantined_fault_state(expired).is_err());
+    let expired_seal = FaultSeal {
+        trace: Rc::default(),
+        deadline: expired,
+    };
+    let held = Rc::new(std::cell::Cell::new(true));
+    assert!(fixture
+        .surface
+        .inject_quarantined_fault(ProcessFaultTarget::Renderer, expired_seal, held)
+        .is_err());
+    assert_eq!(presence_reads(&fixture), 0);
+
+    assert!(fixture.surface.quarantined_fault_state(deadline).is_ok());
+    assert_eq!(presence_reads(&fixture), 1);
+    assert_eq!(fixture.factory.presence_deadline.get(), Some(deadline));
+    let sealed = Instant::now() + Duration::from_secs(20);
+    let seal = FaultSeal {
+        trace: Rc::default(),
+        deadline: sealed,
+    };
+    let held = Rc::new(std::cell::Cell::new(true));
+    // The modeled session admits the state but provides no process fault.
+    assert!(fixture
+        .surface
+        .inject_quarantined_fault(ProcessFaultTarget::Renderer, seal, held)
+        .is_err());
+    assert_eq!(presence_reads(&fixture), 2);
+    assert_eq!(fixture.factory.presence_deadline.get(), Some(sealed));
+    fixture
+        .store
+        .delete_record(&[0x80])
+        .map_err(|_| "restore modeled record")?;
+    fixture.finish()
+}

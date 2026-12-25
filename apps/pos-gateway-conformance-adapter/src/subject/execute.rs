@@ -260,6 +260,7 @@ fn bind_mode(
             fork_admission_socket: None,
             ledger_source: None,
             network_grants: BTreeSet::new(),
+            listed_hosts: BTreeSet::new(),
         },
         host,
     )
@@ -462,6 +463,9 @@ fn request(exchange: &ExchangeV2, slots: &Slots, key: &str) -> Request<Body> {
         .replace(ROOM_SLOT, slots.room.as_deref().unwrap_or_default())
         .replace(ERASURE_SLOT, slots.erasure.as_deref().unwrap_or_default());
     *request.uri_mut() = Uri::try_from(path).unwrap_or_default();
+    request
+        .headers_mut()
+        .insert(header::HOST, HeaderValue::from_static("localhost"));
     if exchange.body.is_some() {
         request.headers_mut().insert(
             header::CONTENT_TYPE,

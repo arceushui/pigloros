@@ -19,6 +19,9 @@ concurrency:
   group: sim1-proof-risk-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  RUSTUP_AUTO_INSTALL: "0"
+
 jobs:
   heap-measurement:
     runs-on: ubuntu-24.04
