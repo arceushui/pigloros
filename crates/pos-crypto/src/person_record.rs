@@ -302,18 +302,22 @@ pub(crate) fn seal_record(
     if associated_data.len() + length_head.len() + sealed_len > MAX_SUBJECT_CIPHERTEXT_BYTES {
         return Err(PersonRecordErrorV1::BoundsExceeded { ordinal: document });
     }
-    let (content_key, nonce) = content_key(key, key_use, salt)?;
     let mut sealed = Zeroizing::new([plaintext, &[0; TAG_BYTES]].concat());
-    let (body, tag_room) = sealed.split_at_mut(plaintext.len());
-    let tag = aes_gcm_seal(&content_key, &nonce, &associated_data, body)
-        .ok_or(PersonRecordErrorV1::EncryptionFailed)?;
-    tag_room.copy_from_slice(&tag);
-    let mut bytes = associated_data;
-    // The array head counts its members in its low bits.
-    bytes[0] += 1;
-    bytes.extend_from_slice(&length_head);
-    bytes.extend_from_slice(&sealed);
-    Ok((bytes, sealed.to_vec()))
+    content_key(key, key_use, salt)
+        .and_then(|(record_key, nonce)| {
+            let body = &mut sealed[..plaintext.len()];
+            aes_gcm_seal(&record_key, &nonce, &associated_data, body)
+                .ok_or(PersonRecordErrorV1::EncryptionFailed)
+        })
+        .map(|tag| {
+            sealed[plaintext.len()..].copy_from_slice(&tag);
+            let mut bytes = associated_data;
+            // The array head counts its members in its low bits.
+            bytes[0] += 1;
+            bytes.extend_from_slice(&length_head);
+            bytes.extend_from_slice(&sealed);
+            (bytes, sealed.to_vec())
+        })
 }
 
 /// Decrypts a ciphertext that its reader has found to hold at least a tag.
@@ -324,16 +328,17 @@ pub(crate) fn open_record(
     associated_data: &[u8],
     ciphertext_and_tag: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, PersonRecordErrorV1> {
-    let (content_key, nonce) = content_key(key, key_use, salt)?;
     let split = ciphertext_and_tag.len() - TAG_BYTES;
     let mut plaintext = Zeroizing::new(ciphertext_and_tag[..split].to_vec());
     let mut tag = [0; TAG_BYTES];
     tag.copy_from_slice(&ciphertext_and_tag[split..]);
-    if aes_gcm_open(&content_key, &nonce, associated_data, &mut plaintext, &tag) {
-        Ok(plaintext)
-    } else {
-        Err(PersonRecordErrorV1::AuthenticationFailed)
-    }
+    content_key(key, key_use, salt).and_then(|(record_key, nonce)| {
+        if aes_gcm_open(&record_key, &nonce, associated_data, &mut plaintext, &tag) {
+            Ok(plaintext)
+        } else {
+            Err(PersonRecordErrorV1::AuthenticationFailed)
+        }
+    })
 }
 
 /// Reads the last two elements of a record, the salt and the ciphertext with

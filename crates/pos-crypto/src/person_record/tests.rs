@@ -19,7 +19,7 @@ use crate::subject_ciphertext::{
     SubjectCiphertextV2, MAX_SUBJECT_CIPHERTEXT_BYTES, MAX_SUBJECT_EVENT_TYPE_BYTES,
     MAX_SUBJECT_FIELD_TAG_BYTES, MAX_SUBJECT_PUBLIC_HEADER_BYTES,
 };
-use crate::subject_key::SubjectKeyUseV1;
+use crate::subject_key::{subject_owner_id, SubjectKeyUseV1};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type Refusal = Result<(), PersonRecordErrorV1>;
@@ -468,6 +468,67 @@ fn a_row_opens_only_in_its_own_context() -> TestResult {
     Ok(())
 }
 
+// A record rewritten to name another context passes the comparison with that
+// context, so only authentication can refuse it.
+
+#[test]
+fn a_rewritten_row_fails_authentication() -> TestResult {
+    let material = material()?;
+    let key = person_key(&material);
+    let other = EntityId::from_ulid(Ulid::from_bytes(run(1)));
+    let owner = Value::Text(subject_owner_id(other)?);
+    let renamed = replaced(
+        &changed(PREFERENCE_RECORD, 2, owner)?,
+        3,
+        Value::Bytes(other.inner().to_bytes().to_vec()),
+    )?;
+    let other_person = PersonKeyV1 {
+        person: other,
+        ..key
+    };
+    let next_epoch = PersonKeyV1 { epoch: 2, ..key };
+    let resource = Value::Bytes(run::<16>(0x91).to_vec());
+    for (bytes, key, expected) in [
+        (renamed, other_person, preference()),
+        (
+            changed(PREFERENCE_RECORD, 5, uint(2))?,
+            next_epoch,
+            preference(),
+        ),
+        (
+            changed(PREFERENCE_RECORD, 6, uint(2))?,
+            key,
+            revision(GatewayRevisionKindV1::OptionSpec, 0x90, 1),
+        ),
+        (
+            changed(PREFERENCE_RECORD, 7, resource)?,
+            key,
+            revision(GatewayRevisionKindV1::Preference, 0x91, 1),
+        ),
+        (
+            changed(PREFERENCE_RECORD, 8, uint(2))?,
+            key,
+            revision(GatewayRevisionKindV1::Preference, 0x90, 2),
+        ),
+    ] {
+        let row = PersonRowV1::from_bytes(&bytes)?;
+        assert_eq!(row.decrypt(key, expected).map(|_| ()), AUTHENTICATION);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_rewritten_event_field_fails_authentication() -> TestResult {
+    let material = material()?;
+    let next_epoch = PersonKeyV1 {
+        epoch: 2,
+        ..person_key(&material)
+    };
+    let read = SubjectCiphertextV2::from_bytes(&changed(DATA_RECORD, 5, uint(2))?)?;
+    assert_eq!(data_field().open(&read, next_epoch), AUTHENTICATION);
+    Ok(())
+}
+
 #[test]
 fn an_event_field_is_sealed_only_for_a_readable_context() -> TestResult {
     let material = material()?;
@@ -554,8 +615,15 @@ fn changed(
     index: usize,
     value: Value,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let original = hex(record);
-    let mut items: Value = ciborium::from_reader(original.as_slice())?;
+    replaced(&hex(record), index, value)
+}
+
+fn replaced(
+    record: &[u8],
+    index: usize,
+    value: Value,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut items: Value = ciborium::from_reader(record)?;
     let item = items
         .as_array_mut()
         .and_then(|items| items.get_mut(index))
@@ -627,9 +695,12 @@ fn a_row_that_breaks_a_rule_is_not_read() -> TestResult {
         (6, uint(3), invalid(6)),
         (6, uint(257), invalid(6)),
         (7, zeros(16), invalid(7)),
+        (7, uint(1), encoding(7)),
         (8, uint(0), invalid(8)),
+        (8, zeros(1), encoding(8)),
         (9, zeros(31), encoding(9)),
         (10, zeros(15), invalid(10)),
+        (10, uint(0), encoding(10)),
     ] {
         let bytes = changed(PREFERENCE_RECORD, index, value)?;
         assert_eq!(read(&bytes), refusal, "element {index}");
