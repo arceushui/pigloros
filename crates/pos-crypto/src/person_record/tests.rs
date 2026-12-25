@@ -291,6 +291,21 @@ fn event_fields_match_the_check_values() -> TestResult {
 }
 
 #[test]
+fn an_event_field_names_the_epoch_it_was_sealed_at() -> TestResult {
+    let material = material()?;
+    let key = PersonKeyV1 {
+        epoch: OPTION_EPOCH,
+        ..person_key(&material)
+    };
+    let field = data_field();
+    let sealed = field.seal(key, b"x")?;
+    let read = SubjectCiphertextV2::from_bytes(sealed.as_bytes())?;
+    assert_eq!(read.epoch(), OPTION_EPOCH);
+    assert_eq!(field.open(&read, key), Ok(()));
+    Ok(())
+}
+
+#[test]
 fn rows_match_the_check_values() -> TestResult {
     let material = material()?;
     for (epoch, revision, [info, secret, record]) in row_vectors() {
