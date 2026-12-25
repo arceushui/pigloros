@@ -1,5 +1,3 @@
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
-
 //! Parity guard between the conformance `IDP1` codec and the `pos-core`
 //! counterfactual dependency record contract, which carries each edge as
 //! verified canonical bytes without a CBOR decoder.
