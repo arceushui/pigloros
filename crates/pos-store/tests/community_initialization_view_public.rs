@@ -6,15 +6,9 @@
 //! (decisions 3 and 15), the clock latch and the inventory generation (G5).
 #![cfg(target_os = "linux")]
 
-#[path = "support/plugin_trust_registry_fixtures.rs"]
-pub mod plugin_trust_registry_fixtures;
-
-#[path = "support/community_initialization_fixture.rs"]
-pub mod community_initialization_fixture;
-
+use crate::community_initialization_fixture::*;
+use crate::plugin_trust_registry_fixtures::release_one;
 use ciborium::Value;
-use community_initialization_fixture::*;
-use plugin_trust_registry_fixtures::release_one;
 use pos_core::community_lifecycle::{
     community_initializer_set_ref_v1, CommunityArtifactKindV1, CommunityArtifactOperationV1,
     CommunityArtifactPurposeV1, CommunityAuthorityEvidenceV1, CommunityCurrentViewV1,

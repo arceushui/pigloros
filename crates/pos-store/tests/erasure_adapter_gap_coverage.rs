@@ -8,10 +8,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-#[path = "../../pos-core/tests/support/erasure.rs"]
-pub mod erasure_support;
-
-use erasure_support::{
+use crate::erasure_support::{
     freeze_evidence_fixture, obligation, persistence_request as request,
     persistence_target as target, reference, retry_admission as fixture_retry_admission,
     FreezeEvidenceFixtureInput, RetryAdmissionFixture,

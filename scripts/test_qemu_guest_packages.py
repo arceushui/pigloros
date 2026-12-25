@@ -36,8 +36,16 @@ CFG = re.compile(r"cfg\((.*)\)\Z")
 TEST_ONLY = re.compile(r"#!?\[cfg\((?:test\)|all\(test\b)")
 MODULE = re.compile(r"(?:pub(?:\([^)]*\))? )?mod (\w+);")
 PATH_ATTRIBUTE = re.compile(r'#\[path = "([^"]+)"\]')
-COMPILED = re.compile(r'(include(?:_str|_bytes)?)!\s*\(\s*(concat!\(\s*env!\("CARGO_MANIFEST_DIR"\),\s*)?'
-                      r'"([^"]+)"|#\[(path) = "([^"]+)"\]')
+# Comments and literals are matched so that only code is left for ``code``: every
+# ``include*!`` and every attribute that may name a path.
+CODE = re.compile(r"""//[^\n]*|/\*.*?\*/|(?<!\w)b?r(\#*)".*?"\1|"(?:[^"\\]|\\.)*"|'(?:[^'\\\n]|\\[^'\n]+)'
+                  |(?P<code>\binclude(?:_str|_bytes)?!\s*[(\[{]|\#!?\[\s*(?:path|cfg_attr)\b)""",
+                  re.DOTALL | re.VERBOSE)
+STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
+PLAIN = re.compile(r'"([^"\\]*)"')
+CONDITIONAL_PATH = re.compile(r"#!?\[\s*cfg_attr\b[^\]]*\bpath\s*=")
+# A build script stepping upwards one component at a time.
+PARENT_STEP = re.compile(r'\b(?:join|push|new|from)\(\s*r?#*"(?:[^"\n]*/)?\.\."')
 PARENT_LITERAL = re.compile(r'"((?:[^"\\\n]*/)?\.\./[^"\\\n]*)"')
 
 
@@ -83,6 +91,66 @@ def holds(predicate: str, architecture: str) -> bool:
     return known[predicate.strip()]
 
 
+def argument(text: str, start: int) -> str:
+    """Return the text from ``start`` up to the parenthesis that closes it."""
+    depth, index = 1, start
+    while index < len(text):
+        literal = STRING.match(text, index)
+        if literal:
+            index = literal.end()
+            continue
+        depth += {"(": 1, ")": -1}.get(text[index], 0)
+        if not depth:
+            break
+        index += 1
+    return text[start:index].strip().removesuffix(",").strip()
+
+
+def included(text: str, name: str, package: str) -> list[tuple[str, bool]]:
+    """Return each compile-time read as ``(workspace path, compiled as Rust)``."""
+    here = posixpath.dirname(name)
+    reads = []
+    for found in CODE.finditer(text):
+        token, position = found.group("code"), found.start()
+        if token is None:
+            continue
+        if token.startswith("#"):
+            if token.endswith("path"):
+                attribute = PATH_ATTRIBUTE.match(text, position)
+                if attribute is None:
+                    raise AssertionError(f"{name}: this path attribute is not understood")
+                reads.append((posixpath.normpath(f"{here}/{attribute.group(1)}"), True))
+            elif CONDITIONAL_PATH.match(text, position):
+                raise AssertionError(f"{name}: a conditional path attribute is not understood")
+            continue
+        macro = token.split("!")[0]
+        value = argument(text, found.end())
+        refusal = AssertionError(f"{name}: {macro}! of {value!r} is not understood")
+        if not token.endswith("("):
+            raise refusal
+        base, rest = here, [value]
+        if value.startswith("concat!(") and value.endswith(")"):
+            rest = split_arguments(value[len("concat!("):-1])
+            if rest and rest[0] == 'env!("OUT_DIR")':
+                continue
+            if rest and rest[0] == 'env!("CARGO_MANIFEST_DIR")':
+                base, rest = package, rest[1:]
+        literal = PLAIN.fullmatch(rest[0]) if rest else None
+        if literal is None:
+            raise refusal
+        # Further pieces may only name something below the directory the first one ends in,
+        # and only inside the package.
+        if rest[1:] and not (literal.group(1).endswith("/") and all(
+                re.fullmatch(r'\$\w+|"(?:(?!\.\.)[^"\\])*"', piece) for piece in rest[1:])):
+            raise refusal
+        target = literal.group(1).lstrip("/") if base == package else literal.group(1)
+        target = posixpath.normpath(f"{base}/{target}")
+        if rest[1:] and not workspace.is_within(target, package):
+            raise refusal
+        reads.append((target, macro == "include"))
+    return reads
+
+
 class Workspace:
     def __init__(self, root: pathlib.Path) -> None:
         self.root = root
@@ -93,6 +161,10 @@ class Workspace:
             for path in workspace.member_paths(root, manifest)
         }
         self.paths = {m["package"]["name"]: path for path, m in self.manifests.items()}
+        overrides = workspace.load_toml(root / "Cargo.toml")
+        for table in ("patch", "replace"):
+            if re.search(r"'path':", repr(overrides.get(table, {}))):
+                raise AssertionError(f"[{table}] with a path is not understood")
 
     def dependencies(self, path: str, table: str, architecture: str):
         """Yield ``(key, member path, optional, features)`` for each path dependency."""
@@ -106,10 +178,14 @@ class Workspace:
                 tables.append(content.get(table, {}))
         for entries in tables:
             for key, spec in entries.items():
+                shared = {}
+                if isinstance(spec, dict) and spec.get("workspace"):
+                    shared = self.inherited[key]
                 target = workspace.dependency_path(path, key, spec, self.inherited)
                 if target not in self.manifests:
+                    if isinstance(spec, dict) and ("path" in spec or "path" in shared):
+                        raise AssertionError(f"{path}: {key} is a path outside the members")
                     continue
-                shared = self.inherited[key] if spec.get("workspace") else {}
                 features = [*shared.get("features", []), *spec.get("features", [])]
                 if shared.get("default-features", spec.get("default-features", True)):
                     features.append("default")
@@ -200,7 +276,23 @@ def build_sources(root: pathlib.Path, package: str) -> dict[str, str]:
     """Return the production text of every Rust file of a package's build."""
     texts: dict[str, str] = {}
     excluded: list[str] = []
-    files = sorted((root / package / "src").rglob("*.rs")) + [root / package / "build.rs"]
+    manifest = workspace.load_toml(root / package / "Cargo.toml")
+    build = manifest.get("package", {}).get("build", "build.rs")
+    if isinstance(build, str) and posixpath.normpath(build) != "build.rs":
+        raise AssertionError(f"{package}: a custom build script path is not scanned")
+    library = posixpath.normpath(manifest.get("lib", {}).get("path", "src/lib.rs"))
+    if not library.startswith("src/"):
+        raise AssertionError(f"{package}: a library outside src/ is not scanned")
+    # Programs may live outside src/; their directory is part of the build.
+    directories = {"src"} | {
+        posixpath.dirname(posixpath.normpath(program["path"]))
+        for program in manifest.get("bin", []) if "path" in program
+    }
+    files = sorted({
+        source for directory in directories
+        if directory.split("/")[0] not in workspace.TEST_ONLY_DIRECTORIES
+        for source in (root / package / directory).rglob("*.rs")
+    }) + [root / package / "build.rs"]
     for source in files:
         if not source.is_file():
             continue
@@ -227,13 +319,10 @@ def outside_reads(root: pathlib.Path, package: str) -> set[str]:
     scanned = {name for name, _ in pending}
     while pending:
         name, text = pending.pop()
-        here = posixpath.dirname(name)
-        reads = []
-        for macro, manifest, literal, path, attribute in COMPILED.findall(text):
-            base = package if manifest else here
-            target = posixpath.normpath(f"{base}/{(literal or attribute).lstrip('/')}")
-            reads.append((target, macro == "include" or bool(path)))
+        reads = included(text, name, package)
         if name == f"{package}/build.rs":
+            if PARENT_STEP.search(text):
+                raise AssertionError(f"{name}: a path built from '..' steps is not understood")
             reads += [(posixpath.normpath(f"{package}/{literal}"), False)
                       for literal in PARENT_LITERAL.findall(text)]
         for target, compiled in reads:
@@ -269,7 +358,9 @@ def guest_inputs(root: pathlib.Path, guest: str) -> set[str]:
 
 def differences(patterns: list[str], needed: set[str]) -> tuple[set[str], set[str]]:
     """Return the missing and the surplus workspace patterns of a lane."""
-    listed = {pattern for pattern in patterns if pattern.lstrip("!").startswith(WORKSPACE_DIRS)}
+    if any(pattern.startswith("!") for pattern in patterns):
+        raise AssertionError("a lane may not exclude paths")
+    listed = {pattern for pattern in patterns if pattern.startswith(WORKSPACE_DIRS)}
     return needed - listed, listed - needed
 
 
@@ -387,6 +478,61 @@ mod inline {
         self.lane += ["crates/dev/src/shared.rs", "data/a.txt", "data/b.txt"]
         needed = guest_inputs(self.root, "deploy/guest.nix")
         self.assertEqual(needed, set(self.lane) | {"fixtures/set/**"})
+
+    def assert_refused(self, message: str) -> None:
+        with self.assertRaisesRegex(AssertionError, message):
+            self.check()
+
+    def test_a_negated_lane_pattern_is_refused(self) -> None:
+        for pattern in ("!**/*.rs", "!c*/**", "!crates/core/**"):
+            with self.subTest(pattern=pattern), self.assertRaisesRegex(AssertionError, "exclude"):
+                differences([*self.lane, pattern], set(self.lane))
+
+    def test_a_path_outside_the_members_is_refused(self) -> None:
+        manifest = self.root / "apps/app/Cargo.toml"
+        original = manifest.read_text(encoding="utf-8")
+        self.write("apps/app/Cargo.toml",
+                   original + '[dependencies.stray]\npath = "../../vendor/stray"\n')
+        self.assert_refused("outside the members")
+        self.write("apps/app/Cargo.toml", original)
+        with (self.root / "Cargo.toml").open("a", encoding="utf-8") as root:
+            root.write('[patch.crates-io]\nserde = { path = "vendor/serde" }\n')
+        self.assert_refused(r"\[patch\] with a path")
+
+    def test_an_unscanned_build_script_or_library_is_refused(self) -> None:
+        for rest, message in (('build = "gen.rs"\n', "build script"),
+                              ('[lib]\npath = "code/lib.rs"\n', "library outside")):
+            with self.subTest(rest=rest):
+                self.package("crates/core", "core", rest)
+                self.assert_refused(message)
+
+    def test_a_program_outside_src_is_scanned(self) -> None:
+        self.write("data/a.txt", "")
+        with (self.root / "apps/app/Cargo.toml").open("a", encoding="utf-8") as manifest:
+            manifest.write('[[bin]]\nname = "tool"\npath = "tool/main.rs"\n')
+        self.write("apps/app/tool/main.rs", 'include_str!("../../../data/a.txt");\n')
+        self.assertEqual(self.check(), ({"data/a.txt"}, set()))
+
+    def test_an_unreadable_include_or_path_is_refused(self) -> None:
+        for source in ('include_str!(r"../x");', 'include!{"x"}', 'include![ "x" ];',
+                       'include_str!(SOME_PATH);', 'include!(concat!(env!("HOME"), "/x"));',
+                       'include_str!(concat!("../../../data/", "x"));',
+                       'include_str!(concat!("a/", "../../../x"));',
+                       '#[cfg_attr(unix, path = "x")]\nmod m;', '#[path = r"x"]\nmod m;'):
+            with self.subTest(source=source):
+                self.write("apps/app/src/lib.rs", source + "\n")
+                self.assert_refused("understood")
+        self.write("apps/app/src/lib.rs",
+                   '// include!{"x"}\ninclude!(concat!(env!("OUT_DIR"), "/x.rs"));\n')
+        self.assertEqual(self.check(), (set(), set()))
+
+    def test_a_build_script_stepping_upwards_is_refused(self) -> None:
+        for step in ('.join("..").join("x")', '.join(r"..")', '.join("a/..")', '.push("..")'):
+            with self.subTest(step=step):
+                self.write("apps/app/build.rs", f"let path = manifest{step};\n")
+                self.assert_refused("steps")
+        self.write("apps/app/build.rs", 'let parent = name != "..";\n')
+        self.assertEqual(self.check(), (set(), set()))
 
     def test_an_unreadable_guest_or_target_is_refused(self) -> None:
         for guest in ("", 'package = "app";\n', GUEST % "        buildNoDefaultFeatures = true;\n",
