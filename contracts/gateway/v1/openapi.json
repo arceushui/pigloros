@@ -8152,7 +8152,8 @@
             "maximum": 9007199254740991
           },
           "target_entity_id": {
-            "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+            "$ref": "urn:pigloros:gateway:v1:schema:ulid",
+            "description": "A participant's `entity_id`, or a population member's handle: its `EntityId` in the room. Either is used as sent."
           },
           "field": {
             "$ref": "urn:pigloros:gateway:v1:schema:domain-key"
@@ -8224,7 +8225,7 @@
           },
           "entity_id": {
             "$ref": "urn:pigloros:gateway:v1:schema:ulid",
-            "description": "The `entity_id` of that Projection entry."
+            "description": "The `entity_id` of that Projection entry. For a population member it is the member's handle in the room."
           },
           "field": {
             "$ref": "urn:pigloros:gateway:v1:schema:domain-key",
@@ -10890,7 +10891,7 @@
                 },
                 "entity_id": {
                   "$ref": "urn:pigloros:gateway:v1:schema:ulid",
-                  "description": "The `entity_id` of that Projection entry."
+                  "description": "The `entity_id` of that Projection entry. For a population member it is the member's handle in the room."
                 },
                 "field": {
                   "$ref": "urn:pigloros:gateway:v1:schema:domain-key",
