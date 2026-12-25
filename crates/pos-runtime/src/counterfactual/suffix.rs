@@ -27,6 +27,10 @@
 //!    receipt's Tick basis with the persisted basis, one read, so no Driver
 //!    observes provisional Events under other facts than the admitted ones,
 //!    and requires the provisional window to be within its bounds; it then
+//!    reads and checks, again for this Tick, the value bytes of every
+//!    Intervention it delivers through the host's value port (a failed read
+//!    is [`CounterfactualSuffixErrorV1::Store`], a rejected value
+//!    [`CounterfactualSuffixFailureV1::InterventionValueRejected`]), and
 //!    stages the Tick, over that window and the Fork head after the previous
 //!    Tick, through the same [`CounterfactualDeclaringTickStagerV1`] seam and
 //!    staged inputs as the first Tick (the plan's exact frozen
@@ -56,7 +60,7 @@
 //! [`CounterfactualSuffixFailureV1::DependencyDeclarationRejected`] (or
 //! [`CounterfactualSuffixFailureV1::DriverDeclarationRejected`] for a declared
 //! step input that does not resolve, or a generation whose recorded set is
-//! full), a `PluginFailure` terminal code like every other staging rejection,
+//! full), a `PluginFailure` terminal code like a stager failure,
 //! and a retry re-stages the same Tick from the same inputs. A steps-form
 //! Intervention that no declared node consumes is
 //! [`CounterfactualSuffixFailureV1::FrontierBindingMismatch`], also a
@@ -227,7 +231,11 @@
 //!   stager failure, an empty, malformed, or oversized staged batch, a
 //!   reserved Event type, and a rejected dependency declaration are
 //!   `PluginFailure`, except the `Reject` refusal of an input-free step
-//!   node, which is `DependencyGraphIncomplete`; an append the store rejects
+//!   node, which is `DependencyGraphIncomplete`; a rejected Intervention value
+//!   is `SchemaUnsupported` (`UnsupportedOperation`), `FrozenArtifactMissing`
+//!   (`Missing`), `ResourceLimitExceeded` (`OutOfBounds`), or
+//!   `FrozenArtifactDigestMismatch` (`DigestMismatch`); an append the store
+//!   rejects
 //!   or fails (`ForkNotFound`, `CorruptState`, `StorageFailure`, or a
 //!   dependency record the store rejects, such as a `DuplicateIdentity`
 //!   across records), or whose unknown outcome the persisted basis proves
@@ -290,10 +298,11 @@ use super::carry::ProvisionalCarryV1;
 use super::coordinator::{
     observation_digest, ClassifiedSeamV1, CounterfactualAdmissionErrorV1,
     CounterfactualClassifiedSourceResolverV1, CounterfactualCoordinatorV1,
-    CounterfactualDeclaringTickStagerV1, CounterfactualForkAppendAuthorityV1, RecordingSeamV1,
-    TickSeamV1, TickStageV1, COMMIT_OUTCOME_UNKNOWN, COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1,
+    CounterfactualDeclaringTickStagerV1, CounterfactualForkAppendAuthorityV1,
+    InterventionValueRejectionV1, RecordingSeamV1, TickSeamV1, TickStageV1, COMMIT_OUTCOME_UNKNOWN,
+    COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1,
 };
-use super::host_ports::CounterfactualEventReadPortV1;
+use super::host_ports::{CounterfactualEventReadPortV1, CounterfactualInterventionValueReadPortV1};
 use super::window::ProvisionalWindowV1;
 
 /// `RCP1` owner of the chained suffix state digest.
@@ -364,6 +373,9 @@ pub enum CounterfactualSuffixFailureV1 {
     /// A persisted fact differs from the generation's Tick basis: a newer
     /// generation, a moved Fork head, or a changed published fact.
     InvalidationConflict(InvalidationConflictV1),
+    /// The value of an Intervention the Tick delivers was rejected; see
+    /// [`CounterfactualAdmissionErrorV1::InterventionValueRejected`].
+    InterventionValueRejected(InterventionValueRejectionV1),
     /// The stager failed to stage the Tick.
     PluginFailure,
     /// The staged drafts, with the checkpoint Event, are empty, malformed, or
@@ -406,7 +418,8 @@ impl CounterfactualSuffixFailureV1 {
     }
 
     /// The terminal code of a failure other than the two [`Self::code`]
-    /// answers itself: the incomplete graph, or else a `PluginFailure`.
+    /// answers itself: the incomplete graph, a rejected Intervention value's
+    /// own code, or else a `PluginFailure`.
     ///
     /// `code` handles `InvalidationConflict` and `AtomicCommitFailed` before it
     /// delegates, so those two are listed here only to keep the match
@@ -422,8 +435,29 @@ impl CounterfactualSuffixFailureV1 {
             | Self::DependencyDeclarationRejected(_)
             | Self::DriverDeclarationRejected(_)
             | Self::FrontierBindingMismatch
+            | Self::InterventionValueRejected(_)
             | Self::InvalidationConflict(_)
-            | Self::AtomicCommitFailed => CounterfactualTerminalErrorCodeV1::PluginFailure,
+            | Self::AtomicCommitFailed => self.value_code(),
+        }
+    }
+
+    /// The terminal code of a rejected Intervention value, or else
+    /// `PluginFailure`.
+    const fn value_code(&self) -> CounterfactualTerminalErrorCodeV1 {
+        match self {
+            Self::InterventionValueRejected(InterventionValueRejectionV1::UnsupportedOperation) => {
+                CounterfactualTerminalErrorCodeV1::SchemaUnsupported
+            }
+            Self::InterventionValueRejected(InterventionValueRejectionV1::Missing) => {
+                CounterfactualTerminalErrorCodeV1::FrozenArtifactMissing
+            }
+            Self::InterventionValueRejected(InterventionValueRejectionV1::OutOfBounds) => {
+                CounterfactualTerminalErrorCodeV1::ResourceLimitExceeded
+            }
+            Self::InterventionValueRejected(InterventionValueRejectionV1::DigestMismatch) => {
+                CounterfactualTerminalErrorCodeV1::FrozenArtifactDigestMismatch
+            }
+            _ => CounterfactualTerminalErrorCodeV1::PluginFailure,
         }
     }
 
@@ -490,8 +524,9 @@ pub enum CounterfactualSuffixErrorV1 {
     #[error("counterfactual suffix artifact could not be encoded")]
     ArtifactEncoding,
     /// The counterfactual store rejected or failed a read, including a read of
-    /// the Fork's stored rows while the carry is rebuilt or a Tick is staged,
-    /// or a Tick append found the Gateway mode binding stale.
+    /// the Fork's stored rows while the carry is rebuilt or a Tick is staged
+    /// and a read of an Intervention value, or a Tick append found the Gateway
+    /// mode binding stale.
     #[error("counterfactual store operation failed")]
     Store(#[source] CounterfactualStoreErrorV1),
     /// A Tick append's outcome is unknown and the persisted basis no longer
@@ -586,8 +621,10 @@ impl ConcludedV1<'_> {
     }
 }
 
-/// The facts every Tick of one call is bound to.
+/// The facts every Tick of one call is bound to, and the value port each
+/// Tick reads afresh.
 struct SuffixContextV1<'a> {
+    values: &'a dyn CounterfactualInterventionValueReadPortV1,
     plan: &'a CounterfactualPlanV1,
     receipt: CounterfactualGenerationReceiptV1,
     provenance: [u8; 32],
@@ -720,6 +757,7 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
         &mut self,
         request: &CounterfactualSuffixRequestV1<'_>,
         stager: &mut impl CounterfactualDeclaringTickStagerV1,
+        values: &dyn CounterfactualInterventionValueReadPortV1,
         resolver: &mut impl CounterfactualClassifiedSourceResolverV1,
     ) -> Result<CounterfactualSuffixRunV1, CounterfactualSuffixErrorV1>
     where
@@ -727,7 +765,7 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
             + FactualPrefixReadPortV1
             + CounterfactualDependencyReadPortV1,
     {
-        self.recompute_dispatch(request, u64::MAX, stager, resolver)
+        self.recompute_dispatch(request, u64::MAX, (stager, values), resolver)
             .and_then(ConcludedV1::seal)
     }
 
@@ -755,6 +793,7 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
         request: &CounterfactualSuffixRequestV1<'_>,
         tick_budget: NonZeroU64,
         stager: &mut impl CounterfactualDeclaringTickStagerV1,
+        values: &dyn CounterfactualInterventionValueReadPortV1,
         resolver: &mut impl CounterfactualClassifiedSourceResolverV1,
     ) -> Result<CounterfactualSuffixStepV1, CounterfactualSuffixErrorV1>
     where
@@ -762,7 +801,7 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
             + FactualPrefixReadPortV1
             + CounterfactualDependencyReadPortV1,
     {
-        self.recompute_dispatch(request, tick_budget.get(), stager, resolver)
+        self.recompute_dispatch(request, tick_budget.get(), (stager, values), resolver)
             .and_then(ConcludedV1::step)
     }
 
@@ -772,7 +811,10 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
         &mut self,
         request: &CounterfactualSuffixRequestV1<'a>,
         tick_budget: u64,
-        stager: &mut impl CounterfactualDeclaringTickStagerV1,
+        (stager, values): (
+            &mut impl CounterfactualDeclaringTickStagerV1,
+            &'a dyn CounterfactualInterventionValueReadPortV1,
+        ),
         resolver: &mut impl CounterfactualClassifiedSourceResolverV1,
     ) -> Result<ConcludedV1<'a>, CounterfactualSuffixErrorV1>
     where
@@ -789,12 +831,12 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
             CounterfactualForkAppendAuthorityV1::Generic => self.recompute_suffix_through(
                 request,
                 tick_budget,
-                &mut RecordingSeamV1(stager),
+                (&mut RecordingSeamV1(stager), values),
                 declared,
             ),
             CounterfactualForkAppendAuthorityV1::ClassifiedAdmission => {
                 let mut seam = ClassifiedSeamV1::new(stager, resolver, request.plan);
-                self.recompute_suffix_through(request, tick_budget, &mut seam, declared)
+                self.recompute_suffix_through(request, tick_budget, (&mut seam, values), declared)
             }
         }
     }
@@ -805,7 +847,7 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
         &mut self,
         request: &CounterfactualSuffixRequestV1<'a>,
         tick_budget: u64,
-        seam: &mut M,
+        (seam, values): (&mut M, &'a dyn CounterfactualInterventionValueReadPortV1),
         declared: StagerDeclarationV1,
     ) -> Result<ConcludedV1<'a>, CounterfactualSuffixErrorV1>
     where
@@ -815,6 +857,7 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
         check_request(request).and_then(|()| check_observation(request, declared.digest))?;
         let (basis, invalidation) = self.checked_invalidation::<M>(request)?;
         let context = SuffixContextV1 {
+            values,
             plan,
             receipt: request.receipt,
             provenance: invalidation.provenance_digest,
@@ -1084,6 +1127,7 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
                 carry: &progress.carry,
                 observed_through: Seq::from_u64(progress.head),
                 window: progress.window.events(),
+                values: context.values,
             },
         );
         let (batch, record) = match staged {
@@ -1292,8 +1336,8 @@ impl RecoveryWalkV1<'_> {
 ///
 /// A failed read of the Fork's stored rows is an operational error, as it is
 /// when the carry is rebuilt, not a failure of the Tick's declaration. The
-/// seam otherwise returns only `PluginFailure`, `StagedTickRejected`,
-/// `ReservedEventType`, `DependencyDeclarationRejected`,
+/// seam otherwise returns only `InterventionValueRejected`, `PluginFailure`,
+/// `StagedTickRejected`, `ReservedEventType`, `DependencyDeclarationRejected`,
 /// `DriverDeclarationRejected`, `FrontierBindingMismatch`, and
 /// `DependencyGraphIncomplete`.
 fn staging_failure(error: CounterfactualAdmissionErrorV1) -> TickStepV1 {
@@ -1338,8 +1382,7 @@ fn driver_failure(error: CounterfactualAdmissionErrorV1) -> CounterfactualSuffix
     }
 }
 
-/// Map a refused graph to its Tick failure, and any other staging error (the
-/// stager's own `PluginFailure`) to `PluginFailure`.
+/// Map a refused graph to its Tick failure.
 fn graph_failure(error: CounterfactualAdmissionErrorV1) -> CounterfactualSuffixFailureV1 {
     match error {
         CounterfactualAdmissionErrorV1::DependencyGraphIncomplete(coordinate) => {
@@ -1347,6 +1390,17 @@ fn graph_failure(error: CounterfactualAdmissionErrorV1) -> CounterfactualSuffixF
         }
         CounterfactualAdmissionErrorV1::FrontierBindingMismatch => {
             CounterfactualSuffixFailureV1::FrontierBindingMismatch
+        }
+        other => value_failure(&other),
+    }
+}
+
+/// Map a rejected Intervention value to its Tick failure, and any other
+/// staging error (the stager's own `PluginFailure`) to `PluginFailure`.
+const fn value_failure(error: &CounterfactualAdmissionErrorV1) -> CounterfactualSuffixFailureV1 {
+    match error {
+        CounterfactualAdmissionErrorV1::InterventionValueRejected(rejection) => {
+            CounterfactualSuffixFailureV1::InterventionValueRejected(*rejection)
         }
         _ => CounterfactualSuffixFailureV1::PluginFailure,
     }

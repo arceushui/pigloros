@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pos_conformance::counterfactual::plan::FrozenArtifactDescriptorV1;
 use pos_runtime::community_plugin_host::cbor;
-use pos_runtime::counterfactual::request_plan::intervention_value_cbor_v1;
+use pos_runtime::counterfactual::intervention_value::intervention_value_cbor_v1;
 use ulid::Ulid;
 
 use super::host_inputs::frozen::INTERVENTION_VALUE_SCHEMA_ID;

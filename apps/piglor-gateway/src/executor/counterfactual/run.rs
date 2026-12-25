@@ -35,7 +35,7 @@ use pos_runtime::counterfactual::coordinator::{
     CounterfactualAdmissionErrorV1, CounterfactualAdmissionRequestV1, CounterfactualCoordinatorV1,
     CounterfactualForkAppendAuthorityV1, CounterfactualFrontierDerivationV1,
     CounterfactualFrontierSourceV1, CounterfactualInterventionAuthorityV1,
-    CounterfactualPendingCommitV1, GenericForksOnlyV1,
+    CounterfactualPendingCommitV1, GenericForksOnlyV1, InterventionValueRejectionV1,
 };
 use pos_runtime::counterfactual::declared_generation::declare_generation;
 use pos_runtime::counterfactual::host_ports::{
@@ -46,7 +46,7 @@ use pos_runtime::counterfactual::suffix::{
     CounterfactualSuffixErrorV1, CounterfactualSuffixFailureV1, CounterfactualSuffixRequestV1,
     CounterfactualSuffixResumeV1, CounterfactualSuffixRunV1, CounterfactualSuffixStepV1,
 };
-use pos_runtime::PluginRegistry;
+use pos_runtime::{CounterfactualInterventionValueReadPortV1, PluginRegistry};
 use pos_time::counterfactual::dependency_graph::DependencyGraphBoundsV1;
 use pos_time::counterfactual::frontier_source::RecordedFrontierSourceV1;
 use pos_time::counterfactual::prefix_seeded_source::PrefixSeededFrontierSourceV1;
@@ -296,12 +296,14 @@ const fn profile_code(error: &CounterfactualAdmissionErrorV1) -> Option<FailureC
         | CounterfactualAdmissionErrorV1::PluginCompositionMismatch => {
             Some(FailureCodeV1::IncompatibleProfile)
         }
-        CounterfactualAdmissionErrorV1::FrozenArtifactMissing => {
-            Some(FailureCodeV1::ArtifactMissing)
-        }
-        CounterfactualAdmissionErrorV1::FrozenArtifactDigestMismatch => {
-            Some(FailureCodeV1::ArtifactUntrusted)
-        }
+        CounterfactualAdmissionErrorV1::FrozenArtifactMissing
+        | CounterfactualAdmissionErrorV1::InterventionValueRejected(
+            InterventionValueRejectionV1::Missing,
+        ) => Some(FailureCodeV1::ArtifactMissing),
+        CounterfactualAdmissionErrorV1::FrozenArtifactDigestMismatch
+        | CounterfactualAdmissionErrorV1::InterventionValueRejected(
+            InterventionValueRejectionV1::DigestMismatch,
+        ) => Some(FailureCodeV1::ArtifactUntrusted),
         CounterfactualAdmissionErrorV1::ReplayClaimInsufficient => {
             Some(FailureCodeV1::ReplayClaimInsufficient)
         }
@@ -330,6 +332,10 @@ const fn incomplete_code(error: &CounterfactualAdmissionErrorV1) -> Option<Failu
         | CounterfactualAdmissionErrorV1::FrontierBindingMismatch
         | CounterfactualAdmissionErrorV1::FrontierOutOfRange
         | CounterfactualAdmissionErrorV1::Invalidation(_)
+        | CounterfactualAdmissionErrorV1::InterventionValueRejected(
+            InterventionValueRejectionV1::UnsupportedOperation
+            | InterventionValueRejectionV1::OutOfBounds,
+        )
         | CounterfactualAdmissionErrorV1::PluginFailure
         | CounterfactualAdmissionErrorV1::StagedTickRejected(_)
         | CounterfactualAdmissionErrorV1::ReservedEventType
@@ -416,8 +422,19 @@ impl From<&CounterfactualSuffixFailureV1> for StepFailureV1 {
             CounterfactualSuffixFailureV1::AtomicCommitFailed => Self::Retry {
                 then: FailureAnswerV1::InputDeletedIfErased,
             },
-            _ => Self::Terminal(INCOMPLETE),
+            other => Self::Terminal(staging_failure_answer(other)),
         }
+    }
+}
+
+/// The answer of a Tick that failed to stage: a rejected Intervention value
+/// ends the member as it does on admission, any other failure incomplete.
+fn staging_failure_answer(failure: &CounterfactualSuffixFailureV1) -> FailureAnswerV1 {
+    match failure {
+        CounterfactualSuffixFailureV1::InterventionValueRejected(rejection) => admission_answer(
+            &CounterfactualAdmissionErrorV1::InterventionValueRejected(*rejection),
+        ),
+        _ => INCOMPLETE,
     }
 }
 
@@ -646,7 +663,9 @@ impl<'a, A: CounterfactualInterventionAuthorityV1> MemberExecutionV1<'a, A> {
     /// derive the frontier and facts it will be admitted with.
     ///
     /// It writes nothing. The registry's consent gate decides which drafts
-    /// the Drivers may stage.
+    /// the Drivers may stage, and `values` resolves the bytes of the
+    /// Interventions they declare a target for. Load `values` for this command;
+    /// do not keep it across commands.
     ///
     /// # Errors
     /// Returns the step failure of the first read, staging or derivation that
@@ -661,22 +680,27 @@ impl<'a, A: CounterfactualInterventionAuthorityV1> MemberExecutionV1<'a, A> {
         &self,
         ports: &P,
         registry: &mut PluginRegistry,
+        values: &dyn CounterfactualInterventionValueReadPortV1,
     ) -> Result<DeclaredGenerationV1, StepFailureV1> {
         first_declared(&candidate_ticks(self.request.plan), |tick| {
-            self.attempt(ports, registry, tick)
+            self.attempt(ports, (registry, values), tick)
         })
     }
 
     fn attempt<P: DeclarationReadPortsV1 + ?Sized>(
         &self,
         ports: &P,
-        registry: &mut PluginRegistry,
+        (registry, values): (
+            &mut PluginRegistry,
+            &dyn CounterfactualInterventionValueReadPortV1,
+        ),
         first_tick: u64,
     ) -> Result<Option<DeclaredGenerationV1>, StepFailureV1> {
         let plan = self.request.plan;
         let mut stager = registry_stager(ports, registry, plan, self.request.fork)?;
         let declared = declare_generation(
             &mut stager,
+            values,
             ports,
             plan,
             first_generation(self.request.fork),
@@ -749,6 +773,7 @@ impl<'a, A: CounterfactualInterventionAuthorityV1> MemberExecutionV1<'a, A> {
         ports: &mut dyn CounterfactualHostPortsV1,
         registry: &mut PluginRegistry,
         declared: &DeclaredGenerationV1,
+        values: &dyn CounterfactualInterventionValueReadPortV1,
     ) -> Result<CounterfactualGenerationReceiptV1, StepFailureV1> {
         let mut stager = registry_stager(&*ports, registry, self.request.plan, self.request.fork)?;
         let receipt = CounterfactualCoordinatorV1::new(ports).admit(
@@ -756,6 +781,7 @@ impl<'a, A: CounterfactualInterventionAuthorityV1> MemberExecutionV1<'a, A> {
             self.authority,
             &mut PrecomputedFrontierV1(declared.derivation.clone()),
             &mut stager,
+            values,
             &mut GenericForksOnlyV1,
         )?;
         Ok(receipt)
@@ -819,6 +845,7 @@ impl<'a, A: CounterfactualInterventionAuthorityV1> MemberExecutionV1<'a, A> {
         registry: &mut PluginRegistry,
         receipt: CounterfactualGenerationReceiptV1,
         tick_budget: NonZeroU64,
+        values: &dyn CounterfactualInterventionValueReadPortV1,
     ) -> Result<SuffixProgressV1, StepFailureV1> {
         let plan = self.request.plan;
         let mut stager = registry_stager(&*ports, registry, plan, self.request.fork)?;
@@ -833,6 +860,7 @@ impl<'a, A: CounterfactualInterventionAuthorityV1> MemberExecutionV1<'a, A> {
             &request,
             tick_budget,
             &mut stager,
+            values,
             &mut GenericForksOnlyV1,
         )?;
         suffix_progress(step)

@@ -8,12 +8,10 @@ use pos_core::{
     Plugin,
 };
 use pos_plugin_society::{
-    area_a_signal_value, decode_signal, draft_signal, SocietyArea, SocietyAreaDriver,
-    SocietyAreaPlugin, SocietyDimension, SocietySignal, AREA_A_ADVERSARIAL_INTERVENTION_DIGEST,
-    AREA_A_ADVERSARIAL_VALUE, AREA_A_INTERVENTION_FIELD, AREA_A_INTERVENTION_SCHEMA_ID,
-    AREA_A_MODERATE_INTERVENTION_DIGEST, AREA_A_MODERATE_VALUE, AREA_B_REACTION_VALUE,
-    AREA_C_REACTION_VALUE, EVENT_TYPE_SIGNAL_AREA_A, EVENT_TYPE_SIGNAL_AREA_B,
-    EVENT_TYPE_SIGNAL_AREA_C,
+    decode_signal, draft_signal, SocietyArea, SocietyAreaDriver, SocietyAreaPlugin,
+    SocietyDimension, SocietySignal, AREA_A_INTERVENTION_FIELD, AREA_A_INTERVENTION_SCHEMA_ID,
+    AREA_B_REACTION_VALUE, AREA_C_REACTION_VALUE, EVENT_TYPE_SIGNAL_AREA_A,
+    EVENT_TYPE_SIGNAL_AREA_B, EVENT_TYPE_SIGNAL_AREA_C,
 };
 use pos_runtime::{
     driver::InterventionTargetV1, DeclaredOutputV1, DirectInputRefV1, Driver, ObservationView,
@@ -187,27 +185,7 @@ fn drivers_keep_the_default_cadence_and_need_no_verified_prefix() {
 }
 
 #[test]
-fn area_a_table_maps_known_digests_and_ignores_unknown_ones() {
-    let bits = |digest| area_a_signal_value(digest).map(f64::to_bits);
-    assert_eq!(
-        bits(AREA_A_MODERATE_INTERVENTION_DIGEST),
-        Some(0.25_f64.to_bits())
-    );
-    assert_eq!(
-        bits(AREA_A_ADVERSARIAL_INTERVENTION_DIGEST),
-        Some(0.75_f64.to_bits())
-    );
-    assert_eq!(bits(Hash::from_bytes([0xA3; 32])), None);
-    assert_eq!(
-        AREA_A_MODERATE_INTERVENTION_DIGEST,
-        Hash::from_bytes([0xA1; 32])
-    );
-    assert_eq!(
-        AREA_A_ADVERSARIAL_INTERVENTION_DIGEST,
-        Hash::from_bytes([0xA2; 32])
-    );
-    assert_eq!(AREA_A_MODERATE_VALUE.to_bits(), 0.25_f64.to_bits());
-    assert_eq!(AREA_A_ADVERSARIAL_VALUE.to_bits(), 0.75_f64.to_bits());
+fn each_reacting_area_has_a_fixed_factor() {
     assert_eq!(AREA_B_REACTION_VALUE.to_bits(), 0.5_f64.to_bits());
     assert_eq!(AREA_C_REACTION_VALUE.to_bits(), 0.75_f64.to_bits());
 }
@@ -413,10 +391,25 @@ mod registry {
 
     use pos_conformance::counterfactual::{InterventionOperationV1, InterventionV1};
     use pos_core::{fork_ancestry, ErasureContainmentGateV1, EventStore, SeqRange};
-    use pos_runtime::{PluginRegistry, TimelineHistorySegment};
+    use pos_runtime::counterfactual::coordinator::DeliveredInterventionV1;
+    use pos_runtime::counterfactual::intervention_value::intervention_value_cbor_v1;
+    use pos_runtime::counterfactual::request_plan::intervention_value_digest_of_bytes_v1;
+    use pos_runtime::{PluginRegistry, RuntimeError, TimelineHistorySegment};
     use pos_store::memory::MemoryStore;
 
     use super::*;
+
+    /// One Intervention with the value bytes its digest binds.
+    type Valued = (InterventionV1, Vec<u8>);
+
+    fn valued(id: u8, value_micro: i64, schema: u32, field: &str) -> Valued {
+        with_bytes(id, intervention_value_cbor_v1(value_micro), schema, field)
+    }
+
+    fn with_bytes(id: u8, value: Vec<u8>, schema: u32, field: &str) -> Valued {
+        let digest = intervention_value_digest_of_bytes_v1(&value);
+        (intervention(id, digest, schema, field), value)
+    }
 
     fn intervention(id: u8, digest: [u8; 32], schema: u32, field: &str) -> InterventionV1 {
         InterventionV1 {
@@ -480,26 +473,32 @@ mod registry {
         registry: &mut PluginRegistry,
         store: &mut MemoryStore,
         root: TimelineId,
-        interventions: &[InterventionV1],
+        interventions: &[Valued],
     ) -> TestResult<Vec<StepOutput>> {
         let (cut, events) = restore_at_head(registry, store, root)?;
         let fork = registry
             .fork_restored_timeline(store, root, cut, "fork")?
             .id();
         let ancestry = fork_ancestry(&*store, fork)?;
+        let delivered = interventions
+            .iter()
+            .map(|(intervention, value)| {
+                DeliveredInterventionV1::checked(intervention, value.as_slice().into())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let steps =
-            registry.step_fork_drivers(fork, &ancestry, cut, cut, &events, &[], interventions)?;
+            registry.step_fork_drivers(fork, &ancestry, cut, cut, &events, &[], &delivered)?;
         Ok(steps.into_iter().map(|step| step.output).collect())
     }
 
-    fn fork_step(interventions: &[InterventionV1]) -> TestResult<Vec<StepOutput>> {
+    fn fork_step(interventions: &[Valued]) -> TestResult<Vec<StepOutput>> {
         let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
         let (mut store, root) = seeded_store(&gate)?;
         let mut registry = area_registry(&gate)?;
         fork_and_step(&mut registry, &mut store, root, interventions)
     }
 
-    fn area_a_signal(interventions: &[InterventionV1]) -> TestResult<(u64, Vec<DirectInputRefV1>)> {
+    fn area_a_signal(interventions: &[Valued]) -> TestResult<(u64, Vec<DirectInputRefV1>)> {
         let outputs = fork_step(interventions)?;
         assert_eq!(outputs.len(), 3);
         let only = only_output(&outputs[0]);
@@ -508,7 +507,7 @@ mod registry {
         Ok((signal.value.to_bits(), only.direct_inputs.clone()))
     }
 
-    fn node(intervention: &InterventionV1) -> TestResult<DirectInputRefV1> {
+    fn node((intervention, _): &Valued) -> TestResult<DirectInputRefV1> {
         Ok(DirectInputRefV1::NodeDigest {
             digest: Hash::from_bytes(intervention.digest()?),
         })
@@ -534,36 +533,48 @@ mod registry {
     }
 
     #[test]
-    fn area_a_maps_the_moderate_intervention_to_its_fixed_value() -> TestResult {
-        let moderate = intervention(1, [0xA1; 32], 7001, "signal");
-        assert_eq!(
-            area_a_signal(std::slice::from_ref(&moderate))?,
-            (0.25_f64.to_bits(), vec![node(&moderate)?])
-        );
+    fn area_a_emits_the_delivered_value_in_units() -> TestResult {
+        let rows = [
+            (0_i64, 0.0_f64),
+            (250_000, 0.25),
+            (750_000, 0.75),
+            (-250_000, -0.25),
+            (5_000_000_000, 5_000.0),
+            (-5_000_000_000, -5_000.0),
+        ];
+        for (value_micro, expected) in rows {
+            let assigned = valued(1, value_micro, 7001, "signal");
+            assert_eq!(
+                area_a_signal(std::slice::from_ref(&assigned))?,
+                (expected.to_bits(), vec![node(&assigned)?]),
+                "{value_micro} micro-units"
+            );
+        }
         Ok(())
     }
 
     #[test]
-    fn area_a_maps_the_adversarial_intervention_to_its_fixed_value() -> TestResult {
-        let adversarial = intervention(2, [0xA2; 32], 7001, "signal");
-        assert_eq!(
-            area_a_signal(std::slice::from_ref(&adversarial))?,
-            (0.75_f64.to_bits(), vec![node(&adversarial)?])
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn area_a_does_not_react_to_an_unknown_digest() -> TestResult {
-        let unknown = intervention(3, [0xA3; 32], 7001, "signal");
-        assert_eq!(area_a_signal(&[unknown])?, (0.0_f64.to_bits(), Vec::new()));
+    fn area_a_refuses_a_value_that_is_not_a_canonical_integer() -> TestResult {
+        for bytes in [vec![0x40], vec![0x18, 0x05]] {
+            let undecodable = with_bytes(3, bytes, 7001, "signal");
+            let Err(error) = fork_step(&[undecodable]) else {
+                return Err("the step must fail".into());
+            };
+            let failure = error.downcast_ref::<RuntimeError>();
+            assert!(matches!(
+                failure,
+                Some(RuntimeError::InvalidPayload { event_type, reason })
+                    if event_type == "society.signal.area_a"
+                        && reason == "an Intervention value is not a canonical integer"
+            ));
+        }
         Ok(())
     }
 
     #[test]
     fn area_a_does_not_see_an_intervention_on_another_target() -> TestResult {
-        let other_field = intervention(4, [0xA1; 32], 7001, "other");
-        let other_schema = intervention(5, [0xA1; 32], 7002, "signal");
+        let other_field = valued(4, 250_000, 7001, "other");
+        let other_schema = valued(5, 250_000, 7002, "signal");
         assert_eq!(
             area_a_signal(&[other_field, other_schema])?,
             (0.0_f64.to_bits(), Vec::new())
@@ -572,12 +583,11 @@ mod registry {
     }
 
     #[test]
-    fn the_last_recognised_intervention_sets_the_value_and_all_are_inputs() -> TestResult {
-        let first = intervention(6, [0xA2; 32], 7001, "signal");
-        let skipped = intervention(7, [0xA3; 32], 7001, "signal");
-        let last = intervention(8, [0xA1; 32], 7001, "signal");
+    fn the_last_intervention_sets_the_value_and_all_are_inputs() -> TestResult {
+        let first = valued(6, 750_000, 7001, "signal");
+        let last = valued(8, 250_000, 7001, "signal");
         assert_eq!(
-            area_a_signal(&[first.clone(), skipped, last.clone()])?,
+            area_a_signal(&[first.clone(), last.clone()])?,
             (0.25_f64.to_bits(), vec![node(&first)?, node(&last)?])
         );
         Ok(())
