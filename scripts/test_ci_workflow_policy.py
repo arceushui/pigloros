@@ -26,6 +26,7 @@ import test_merge_owner_bridge_lcov as native_lcov_tests
 import test_qemu_guest_sources as qemu_guest_source_tests
 import owner_bridge_windows_workflow_policy as native_policy
 from check_owner_runtime_custody_policy import UniqueKeys
+from check_asan_ci_policy import EXPECTED_DISK_REPORT_STEP
 from check_asan_ci_policy import EXPECTED_SDK_HEADROOM_STEP
 
 
@@ -611,24 +612,46 @@ CORE_JOB_NEEDS = stages.PREFLIGHT_STAGE_NEEDS
 CORE_JOB_IF = stages.PREFLIGHT_STAGE_IF
 
 
+# A test shard needs less space than the runner starts with, so it deletes the
+# SDKs only below this; the other heavy jobs always delete them.
+SDK_KEEP_FREE_GIB = 70
+SDK_KEEP_FREE_CHECK = f"""ci_sdk_keep_free_bytes=$(({SDK_KEEP_FREE_GIB} * 1024 * 1024 * 1024))
+ci_root_free_bytes="$(df -B1 --output=avail -- / | tail -n 1 | tr -dc '0-9')"
+if (( ci_root_free_bytes >= ci_sdk_keep_free_bytes )); then
+  printf 'CI SDKs kept: %s bytes free on /\\n' "${{ci_root_free_bytes}}"
+  exit 0
+fi
+"""
+EXPECTED_TEST_SHARD_SDK_HEADROOM_STEP = {
+    **EXPECTED_SDK_HEADROOM_STEP,
+    "run": EXPECTED_SDK_HEADROOM_STEP["run"].replace(
+        "ci_root_device=", SDK_KEEP_FREE_CHECK + "ci_root_device=", 1
+    ),
+}
+
+
 def assert_core_sdk_headroom(workflow: dict) -> None:
     """Protect the two workers observed exhausting disk during compilation."""
-    for job_name in ("test-shard", "coverage"):
+    for job_name, expected in (
+        ("test-shard", EXPECTED_TEST_SHARD_SDK_HEADROOM_STEP),
+        ("coverage", EXPECTED_SDK_HEADROOM_STEP),
+    ):
         steps = workflow["jobs"][job_name]["steps"]
         if (
             len(steps) < 2
             or steps[0].get("uses")
             != "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
-            or steps[1] != EXPECTED_SDK_HEADROOM_STEP
-            or sum(
-                step.get("name") == EXPECTED_SDK_HEADROOM_STEP["name"]
-                for step in steps
-            )
-            != 1
+            or steps[1] != expected
+            or sum(step.get("name") == expected["name"] for step in steps) != 1
         ):
             raise AssertionError(
                 f"{job_name} must reclaim bounded SDK headroom immediately after checkout"
             )
+        if (
+            steps[-1] != EXPECTED_DISK_REPORT_STEP
+            or sum(step == EXPECTED_DISK_REPORT_STEP for step in steps) != 1
+        ):
+            raise AssertionError(f"{job_name} must end by reporting free disk space")
 
 
 def load_patterns(key: str = "rust") -> list[str]:
@@ -3275,6 +3298,84 @@ class CiWorkflowPolicyTests(unittest.TestCase):
                     steps[1].update(extra)
                     with self.assertRaisesRegex(AssertionError, "SDK headroom"):
                         assert_core_sdk_headroom(workflow)
+
+    def test_core_headroom_rejects_a_changed_free_space_threshold(self) -> None:
+        threshold = f"$(({SDK_KEEP_FREE_GIB} * "
+        for label, old, new in (
+            ("removed", SDK_KEEP_FREE_CHECK, ""),
+            ("raised", threshold, f"$(({SDK_KEEP_FREE_GIB + 1} * "),
+            ("lowered", threshold, f"$(({SDK_KEEP_FREE_GIB - 1} * "),
+        ):
+            with self.subTest(edit=label):
+                workflow = copy.deepcopy(load_workflow(CI_WORKFLOW_PATH))
+                step = workflow["jobs"]["test-shard"]["steps"][1]
+                self.assertIn(old, step["run"])
+                step["run"] = step["run"].replace(old, new)
+                with self.assertRaisesRegex(AssertionError, "SDK headroom"):
+                    assert_core_sdk_headroom(workflow)
+
+    def test_coverage_headroom_cannot_keep_the_sdks(self) -> None:
+        workflow = copy.deepcopy(load_workflow(CI_WORKFLOW_PATH))
+        jobs = workflow["jobs"]
+        jobs["coverage"]["steps"][1] = jobs["test-shard"]["steps"][1]
+        with self.assertRaisesRegex(AssertionError, "coverage must reclaim"):
+            assert_core_sdk_headroom(workflow)
+
+    def test_core_headroom_requires_the_closing_disk_report(self) -> None:
+        for job_name in ("test-shard", "coverage"):
+            with self.subTest(job=job_name):
+                workflow = copy.deepcopy(load_workflow(CI_WORKFLOW_PATH))
+                workflow["jobs"][job_name]["steps"].pop()
+                with self.assertRaisesRegex(AssertionError, "reporting free disk"):
+                    assert_core_sdk_headroom(workflow)
+
+    def run_test_shard_headroom(self, free_bytes: int) -> tuple[str, list[str], list[str]]:
+        """Run the shard's script with df, stat and sudo stubbed and temporary SDKs."""
+        script = load_workflow(CI_WORKFLOW_PATH)["jobs"]["test-shard"]["steps"][1]["run"]
+        sdk_paths = "/usr/local/lib/android/sdk /usr/share/dotnet/sdk"
+        self.assertEqual(script.count(sdk_paths), 1)
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory).resolve()
+            sdks = [root / "android-sdk", root / "dotnet-sdk"]
+            for sdk in sdks:
+                sdk.mkdir()
+            removals = root / "removals"
+            removals.touch()
+            for name, body in (
+                ("df", f'case "$*" in *--output=avail*) printf "Avail\\n{free_bytes}\\n";; esac'),
+                ("stat", "echo 1"),
+                ("sudo", f'printf "%s\\n" "$*" >>"{removals}"'),
+            ):
+                stub = root / name
+                stub.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+                stub.chmod(0o755)
+            result = subprocess.run(
+                ["bash", "-c", script.replace(sdk_paths, " ".join(map(str, sdks)))],
+                env={
+                    "PATH": f"{root}{os.pathsep}{os.environ['PATH']}",
+                    "GITHUB_WORKSPACE": str(root),
+                    "RUNNER_TEMP": str(root),
+                },
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            expected = [f"rm -rf --one-file-system -- {sdk}" for sdk in sdks]
+            return result.stdout, removals.read_text(encoding="utf-8").splitlines(), expected
+
+    def test_test_shard_keeps_or_removes_sdks_by_free_space(self) -> None:
+        threshold = SDK_KEEP_FREE_GIB * 1024**3
+        for free_bytes in (threshold, threshold + 1):
+            with self.subTest(free_bytes=free_bytes):
+                output, removals, _ = self.run_test_shard_headroom(free_bytes)
+                self.assertIn(f"CI SDKs kept: {free_bytes} bytes free on /", output)
+                self.assertEqual(removals, [])
+        for free_bytes in (threshold - 1, 0):
+            with self.subTest(free_bytes=free_bytes):
+                output, removals, expected = self.run_test_shard_headroom(free_bytes)
+                self.assertNotIn("CI SDKs kept", output)
+                self.assertEqual(removals, expected)
 
     def test_workspace_coverage_floor_uses_exported_json(self) -> None:
         workflow = load_workflow(CI_WORKFLOW_PATH)

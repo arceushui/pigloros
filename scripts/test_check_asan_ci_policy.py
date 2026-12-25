@@ -109,6 +109,19 @@ class AsanCiPolicyTests(unittest.TestCase):
 
         self.assert_headroom_rejected(add_sdk_parent)
 
+    def test_rejects_missing_or_changed_disk_report(self) -> None:
+        for job_name in ("asan-build", "asan"):
+            for label, mutate in (
+                ("removed", lambda steps: steps.pop()),
+                ("conditional", lambda steps: steps.__setitem__(
+                    -1, {**steps[-1], "if": "${{ success() }}"}
+                )),
+            ):
+                with self.subTest(job=job_name, edit=label):
+                    self.assert_rejected(
+                        lambda w: mutate(w["jobs"][job_name]["steps"])
+                    )
+
     def test_sdk_headroom_requires_all_capacity_receipts(self) -> None:
         for phase in ("before", "after"):
             for kind, command in (("bytes", "df -B1"), ("inodes", "df -i")):
