@@ -453,6 +453,11 @@ fn renderer_presence_from_observations(
     }
 }
 
+/// Whether `deadline` is still ahead, asked anew on every call.
+fn open_until(deadline: std::time::Instant) -> impl Fn() -> bool {
+    move || std::time::Instant::now() < deadline
+}
+
 /// `renderer_presence` for a loaded page, counting only renderers that host a frame.
 pub(super) fn loaded_renderer_presence(
     environment: &ICoreWebView2Environment,
@@ -461,7 +466,7 @@ pub(super) fn loaded_renderer_presence(
     deadline: std::time::Instant,
 ) -> Result<crate::RendererPresence, ()> {
     // Neither query waits past the caller's deadline.
-    let valid = || std::time::Instant::now() < deadline;
+    let valid = open_until(deadline);
     renderer_presence_from_observations(
         expected,
         || query_hosting_processes(environment, token, &valid),

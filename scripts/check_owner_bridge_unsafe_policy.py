@@ -1196,7 +1196,7 @@ def _check_shim_macros(label: str, scanned: Scan, found: list[str]) -> None:
 def _reviewed_fault_code(code: str) -> bool:
     """Accept only the reviewed test-only fixed process-fault implementation."""
     normalized = re.sub(r"\s+", "", code).encode()
-    return hashlib.sha256(normalized).hexdigest() == "340c1e041f77a44fbe95e18cba74379b3da1213c7ccec0a5482f8df661fc5766"
+    return hashlib.sha256(normalized).hexdigest() == "7903842465d81222efa23daf6621be66f1645f4b1d4fa204a14694c02d16b33f"
 
 
 def _check_shim_sources(shim: Path, scanned_dirs: tuple[Path, ...], found: list[str]) -> ShimScan:
@@ -1899,8 +1899,8 @@ EXTERNAL_FIXTURE_SOURCES = {
     'crates/pos-owner-bridge-windows/src/adapter/surface/tests/exit_boundary_tests.rs': 'e8fe541efe44f7eda4565a6086fbdcf1900889af1299abc3bed72e9112b5ba92',
     'crates/pos-owner-bridge-windows/src/adapter/host.rs': '66613c69c3f2dd4d2a0a5b940127ce0f229c3da39153726ff617aff0a6fdfa88',
     'crates/pos-owner-bridge-windows/src/adapter/host/tests.rs': 'f987aa8a99b0e5d55e476f1b8db2e4665942dd934997269b54639f7e63030236',
-    'crates/pos-owner-bridge-windows/src/adapter/surface/tests/native.rs': '45c5b925f4a662f8b6b6e367032d923ed9fd80026037089661f110e87b477a2c',
-    'crates/pos-owner-bridge-windows/src/adapter/surface/tests/fault_admission.rs': 'cc109d96fda741461428ed64016c58889f1ab033143a31ba3e563d2d9d519da3',
+    'crates/pos-owner-bridge-windows/src/adapter/surface/tests/native.rs': '04d7b7a6a3329e45e54db9a9b31659ca54be783398689484a1b460561b743305',
+    'crates/pos-owner-bridge-windows/src/adapter/surface/tests/fault_admission.rs': 'a69e70b6c46f90b01323775fc3d6c5aa594d397e55d50b3424ae84779890a61a',
     'crates/pos-owner-bridge-windows/src/adapter/native_tests/process_fault/obstruction/tests.rs': '1f3fc174476c362a6ae1412313deb4c86888e7a3873582e4a7b7d0b5f6179ce7',
     'crates/pos-owner-bridge-windows/src/adapter/native_tests/readiness.rs': '50f51e9f73bcf81978a9bc42f3b88a27012e9c513547a67f9e3e4ff0236660c7',
     'crates/pos-owner-bridge-windows/src/ffi/window.rs': '75ab4125d3d73408247b96d86724aaf1afa9e1163ff67efe3f962c4c779e61dc',
@@ -1912,8 +1912,8 @@ EXTERNAL_FIXTURE_SOURCES = {
     'crates/pos-owner-bridge-windows/src/adapter/surface/tests.rs': 'bf816344fc2a8528a6e5212a8b18fee306f4de2e88934c8ef9aabd703fdc9709',
     'crates/pos-owner-bridge-windows/src/adapter/surface/tests/fault_states.rs': '11d4d03049b7b8a9533eec881e19626939e9f11f034f8288cb50ba9ffc63bb48',
     'crates/pos-owner-bridge-windows/src/adapter/surface/controller_qualification.rs': 'fefd0b9c7ddb6f9eb0c8b67c74d4c4d8bf6090c7cb5c79484505e7af767806f8',
-    'crates/pos-owner-bridge-windows/src/ffi/process_fault.rs': '2bf2bac2b9ce8056fd3df3f48af85530c9efde95e86523bac90d33391bbc80c2',
-    'crates/pos-owner-bridge-windows/src/ffi/process_fault/candidate_tests.rs': 'd3be4bb79d3345ee45ff47bcd1e3c765886527cc7e69d65e033f4f3465006113',
+    'crates/pos-owner-bridge-windows/src/ffi/process_fault.rs': '261bd2239166f0fb1e4c4ff0be5de93591cc0fa01be19d3b8132a604b9c9deef',
+    'crates/pos-owner-bridge-windows/src/ffi/process_fault/candidate_tests.rs': '8feaa680a97cfdcf02fcb9b9226841229a480f0a16ade9f844cf31bd6b2d515b',
     'crates/pos-owner-bridge-windows/src/adapter/surface/mod.rs': 'e67443515d2c15e86aeaf7708d020264a0a23b3cc125fe2501575bcd7d529176',
     'crates/pos-owner-bridge-windows/src/ffi/events/controls.rs': '8c53ef70d3d845bebd2a1d84976765e4a37beafb44ba3a0eb5359b2725c91d29',
     'crates/pos-owner-bridge-windows/src/ffi/events/mod.rs': 'cf9f1cb7a28dea1bce36c1c939bd0f901177e3f84dc0b020d450c43d2b4359e7',

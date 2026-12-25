@@ -60,6 +60,7 @@ pub(in crate::adapter) struct Factory {
     pub(in crate::adapter) preload_owners: Cell<bool>,
     pub(in crate::adapter) renderer_presence: Cell<Option<crate::RendererPresence>>,
     pub(in crate::adapter) loaded_presence: Cell<Option<crate::RendererPresence>>,
+    pub(in crate::adapter) presence_deadline: Cell<Option<std::time::Instant>>,
     pub(in crate::adapter) pending_browser: Cell<Option<pos_owner_bridge::ProcessIdentity>>,
     pub(super) client: Cell<ClientBounds>,
     clock: FakeClock,
@@ -101,6 +102,7 @@ impl Factory {
             preload_owners: Cell::new(false),
             renderer_presence: Cell::new(None),
             loaded_presence: Cell::new(None),
+            presence_deadline: Cell::new(None),
             pending_browser: Cell::new(None),
             client: Cell::new(ClientBounds {
                 left: 0,
@@ -270,8 +272,9 @@ impl NativeOperations for Session {
 
     fn loaded_renderer_presence(
         &self,
-        _deadline: std::time::Instant,
+        deadline: std::time::Instant,
     ) -> Result<crate::RendererPresence, ()> {
+        self.factory.presence_deadline.set(Some(deadline));
         self.effect("loaded_renderer_presence").map_err(|_| ())?;
         // Callbacks that the real query could dispatch while it waits.
         match self.factory.failure.get() {

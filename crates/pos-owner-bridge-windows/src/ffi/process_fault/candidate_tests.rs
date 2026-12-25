@@ -8,7 +8,7 @@ use pos_owner_bridge::ProcessIdentity;
 use pos_owner_bridge_codec::ImagePathSha256;
 
 use super::{
-    browser_candidate_from_observations, check_pre_close_identity, page_loaded,
+    browser_candidate_from_observations, check_pre_close_identity, open_until, page_loaded,
     renderer_presence_from_observations, required_state, select, verified_exit_observation,
     without_frameless_renderers, write_exit_query_failure, COREWEBVIEW2_PROCESS_KIND,
     COREWEBVIEW2_PROCESS_KIND_BROWSER, COREWEBVIEW2_PROCESS_KIND_RENDERER,
@@ -568,4 +568,11 @@ fn modeled_faults_require_the_buffer_state_they_were_admitted_in() {
     ] {
         assert_eq!(required_state(lifecycle), state);
     }
+}
+
+#[test]
+fn modeled_queries_stay_open_only_before_the_deadline() {
+    let now = std::time::Instant::now();
+    assert!(!open_until(now)());
+    assert!(open_until(now + std::time::Duration::from_secs(60))());
 }

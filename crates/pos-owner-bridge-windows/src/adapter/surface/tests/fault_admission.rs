@@ -592,6 +592,20 @@ fn quarantined_state_reads_no_presence_before_load_or_after_its_deadline() -> Te
 
     assert!(fixture.surface.quarantined_fault_state(deadline).is_ok());
     assert_eq!(presence_reads(&fixture), 1);
+    assert_eq!(fixture.factory.presence_deadline.get(), Some(deadline));
+    let sealed = Instant::now() + Duration::from_secs(20);
+    let seal = FaultSeal {
+        trace: Rc::default(),
+        deadline: sealed,
+    };
+    let held = Rc::new(std::cell::Cell::new(true));
+    // The modeled session admits the state but provides no process fault.
+    assert!(fixture
+        .surface
+        .inject_quarantined_fault(ProcessFaultTarget::Renderer, seal, held)
+        .is_err());
+    assert_eq!(presence_reads(&fixture), 2);
+    assert_eq!(fixture.factory.presence_deadline.get(), Some(sealed));
     fixture
         .store
         .delete_record(&[0x80])
