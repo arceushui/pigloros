@@ -109,6 +109,19 @@ class AsanCiPolicyTests(unittest.TestCase):
 
         self.assert_headroom_rejected(add_sdk_parent)
 
+    def test_rejects_missing_or_changed_disk_report(self) -> None:
+        for job_name in ("asan-build", "asan"):
+            for label, mutate in (
+                ("removed", lambda steps: steps.pop()),
+                ("conditional", lambda steps: steps.__setitem__(
+                    -1, {**steps[-1], "if": "${{ success() }}"}
+                )),
+            ):
+                with self.subTest(job=job_name, edit=label):
+                    self.assert_rejected(
+                        lambda w: mutate(w["jobs"][job_name]["steps"])
+                    )
+
     def test_sdk_headroom_requires_all_capacity_receipts(self) -> None:
         for phase in ("before", "after"):
             for kind, command in (("bytes", "df -B1"), ("inodes", "df -i")):
@@ -627,7 +640,7 @@ class AsanCiPolicyTests(unittest.TestCase):
             (
                 "binary_id(pos-conformance::moat_proof_public))",
                 "binary_id(pos-conformance::moat_proof_public) | "
-                "binary_id(pos-conformance::provider_contract_public))",
+                "binary_id(pos-conformance::sandbox_provider_contract_public))",
             ),
             (
                 "binary_id(pos-conformance::bundle_contract_coverage_public)",
@@ -656,7 +669,7 @@ class AsanCiPolicyTests(unittest.TestCase):
             partial = (
                 "package(pos-conformance) & (kind(lib) | kind(bin) | "
                 "binary_id(pos-conformance::profile_contract_public) | "
-                "binary_id(pos-conformance::provider_contract_public))"
+                "binary_id(pos-conformance::sandbox_provider_contract_public))"
             )
             step["run"] = step["run"].replace(complete, partial)
             self.assertIn(partial, step["run"])

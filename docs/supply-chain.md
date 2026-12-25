@@ -76,7 +76,34 @@ Use a reviewed dependency update rather than editing a tag in place.
    ```
 
    Replace the `sha256:` digest while retaining the human-readable tag before
-   `@`.
+   `@` where the reference has one, as the Dockerfile's bases do.
+
+CI, deploy and local builds pull only this project's public copies under
+`ghcr.io/arceushui/pigloros/base/`, always by digest, so they share no pull
+limit with anonymous users of Docker Hub or another public registry.
+`scripts/check_image_sources.py` checks the tracked workflows, actions,
+Dockerfiles, compose files, Makefiles and shell scripts. Every image reference
+there must be a copy listed in `.github/pinned-images.txt`, by digest. A
+`docker` command must be one of the lines the checker lists, and a `docker/*`
+action one it lists with its inputs, so a new use is reviewed there. In Nix files
+it refuses `dockerTools.pullImage` and `oci-containers` and checks only mentions
+of the copies otherwise. It does not see Docker started by Python or another
+program, an image passed at run time through a variable of a listed line, other
+image tools such as skopeo or kind, actions outside `docker/*` that pull images
+themselves, generated files, or shell written to hide the word `docker`.
+
+To move a pin, follow "Images copied to this project's GHCR". Its second pull
+request changes every reference:
+
+- the two base images in the `Dockerfile`;
+- the `ubuntu` image of the two isolated test runners, whose digest
+  `scripts/check_isolated_test_runner_policy.py` also holds in
+  `ISOLATION_IMAGE_DEFINITION`, together with each runner's own SHA-256 in
+  `RUNNER_DIGESTS`;
+- the BuildKit builder image in `driver-opts` of the Buildx setup step of
+  `ci.yml` and `deploy.yml`.
+
+GitHub publishes no rate limit for GHCR, so none is promised here.
 
 3. Run both policy commands above, then build and smoke-test the image. The
    image build needs the third-party notice bundle in `third-party-notices/`
@@ -218,14 +245,19 @@ a branch uses that branch's copy of it.
 
 GitHub publishes no rate limit for GHCR.
 
-To add or move a pin, the list comes first and its use second:
+A pin moves in two pull requests, because `main` publishes the new image only
+after the first one merges, and CI cannot pull it before. Adding an image is the
+same, with no old row to drop.
 
 1. Resolve the digest (step 2 of the update procedure above).
-2. Change the list, and the approved rows in
-   `scripts/test_mirror_pinned_images.py`, in a pull request of their own.
-   Merging it publishes the image.
-3. After the `mirror images` run succeeds, use the new digest in a second pull
-   request.
+2. First pull request: add a row for the new digest under the same name, keeping
+   the old row, and update the approved rows in
+   `scripts/test_mirror_pinned_images.py`. Merging it publishes the image.
+3. After the `mirror images` run succeeds, second pull request: switch every
+   reference to the new digest, and drop the old row from the list and the
+   approved rows.
+
+A name may have several rows, but no digest and no copy tag twice.
 
 The copy is tagged `<tag>-<first 12 hex of the digest>`, so an old pin keeps its
 tag, and a tag holding another digest is never overwritten. The run succeeds

@@ -323,6 +323,7 @@ delegate! {
         shared current_fork_generation(fork: TimelineId) -> Result<ForkGenerationV1, CounterfactualStoreErrorV1>;
         shared current_counterfactual_basis(fork: TimelineId) -> Result<CounterfactualBasisV1, CounterfactualStoreErrorV1>;
         shared committed_generation_receipt(at: ForkGenerationV1) -> Result<Option<CounterfactualGenerationReceiptV1>, CounterfactualStoreErrorV1>;
+        shared last_committed_tick(at: ForkGenerationV1) -> Result<Option<u64>, CounterfactualStoreErrorV1>;
         shared read_generation_artifact(at: ForkGenerationV1, artifact_digest: Hash) -> Result<Option<Vec<u8>>, CounterfactualStoreErrorV1>;
     }
     pos_core::GatewayRevisionPortV1 => {

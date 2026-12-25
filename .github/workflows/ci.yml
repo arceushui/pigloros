@@ -546,8 +546,7 @@ jobs:
         shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - &reclaim-sdk-headroom
-        name: Reclaim unused SDK headroom
+      - name: Reclaim unused SDK headroom
         if: ${{ runner.environment == 'github-hosted' && runner.os == 'Linux' }}
         run: |
           set -euo pipefail
@@ -555,6 +554,12 @@ jobs:
           df -B1 -- / "${GITHUB_WORKSPACE}" "${RUNNER_TEMP}"
           printf 'CI SDK headroom before (inodes)\n'
           df -i -- / "${GITHUB_WORKSPACE}" "${RUNNER_TEMP}"
+          ci_sdk_keep_free_bytes=$((70 * 1024 * 1024 * 1024))
+          ci_root_free_bytes="$(df -B1 --output=avail -- / | tail -n 1 | tr -dc '0-9')"
+          if (( ci_root_free_bytes >= ci_sdk_keep_free_bytes )); then
+            printf 'CI SDKs kept: %s bytes free on /\n' "${ci_root_free_bytes}"
+            exit 0
+          fi
           ci_root_device="$(stat -c '%d' -- /)"
           for ci_sdk_path in /usr/local/lib/android/sdk /usr/share/dotnet/sdk; do
             if [[ ! -e "${ci_sdk_path}" && ! -L "${ci_sdk_path}" ]]; then
@@ -607,6 +612,10 @@ jobs:
             --user-config-file none --ignore-default-filter \
             --run-ignored all --no-fail-fast --no-tests="${no_tests}" \
             --partition "slice:${SHARD}/3" 2>&1 | tee -a "${log}"
+      # The isolated runners' output is shown only when a test fails.
+      - name: List the images the isolated tests pulled
+        if: ${{ !cancelled() }}
+        run: docker image ls --digests
       - name: Upload shard summary log
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -617,6 +626,10 @@ jobs:
           if-no-files-found: error
           # A re-run of one shard replaces its earlier attempt's log.
           overwrite: true
+      - &report-free-disk
+        name: Report free disk space
+        if: ${{ always() && runner.os == 'Linux' }}
+        run: df -B1 -- / "${GITHUB_WORKSPACE}" "${RUNNER_TEMP}"
 
   test-shards:
     name: test-shards
@@ -1108,7 +1121,35 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - *reclaim-sdk-headroom
+      - &reclaim-sdk-headroom
+        name: Reclaim unused SDK headroom
+        if: ${{ runner.environment == 'github-hosted' && runner.os == 'Linux' }}
+        run: |
+          set -euo pipefail
+          printf 'CI SDK headroom before (bytes)\n'
+          df -B1 -- / "${GITHUB_WORKSPACE}" "${RUNNER_TEMP}"
+          printf 'CI SDK headroom before (inodes)\n'
+          df -i -- / "${GITHUB_WORKSPACE}" "${RUNNER_TEMP}"
+          ci_root_device="$(stat -c '%d' -- /)"
+          for ci_sdk_path in /usr/local/lib/android/sdk /usr/share/dotnet/sdk; do
+            if [[ ! -e "${ci_sdk_path}" && ! -L "${ci_sdk_path}" ]]; then
+              printf 'CI SDK absent: %s\n' "${ci_sdk_path}"
+              continue
+            fi
+            printf 'CI SDK candidate: %s\n' "${ci_sdk_path}"
+            test -d "${ci_sdk_path}"
+            test ! -L "${ci_sdk_path}"
+            test "$(readlink -e -- "${ci_sdk_path}")" = "${ci_sdk_path}"
+            ci_sdk_device="$(stat -c '%d' -- "${ci_sdk_path}")"
+            printf 'CI SDK device: %s root=%s sdk=%s\n' "${ci_sdk_path}" "${ci_root_device}" "${ci_sdk_device}"
+            test "${ci_sdk_device}" = "${ci_root_device}"
+            sudo rm -rf --one-file-system -- "${ci_sdk_path}"
+            printf 'CI SDK removed: %s\n' "${ci_sdk_path}"
+          done
+          printf 'CI SDK headroom after (bytes)\n'
+          df -B1 -- / "${GITHUB_WORKSPACE}" "${RUNNER_TEMP}"
+          printf 'CI SDK headroom after (inodes)\n'
+          df -i -- / "${GITHUB_WORKSPACE}" "${RUNNER_TEMP}"
       - name: Test advisory benchmark comparator
         run: python3 scripts/test_compare_memory_store_benchmarks.py
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
@@ -1181,6 +1222,7 @@ jobs:
           path: ${{ runner.temp }}/coverage.lcov
           retention-days: 1
           if-no-files-found: error
+      - *report-free-disk
 
   # Reports the core verdict to standard-gate and ci-gate. The standard stage
   # starts from *core-stage-needs and *core-stage-if instead.
@@ -1599,6 +1641,7 @@ jobs:
           if-no-files-found: ignore
           overwrite: true
           compression-level: 0
+      - *report-free-disk
 
   # Shards do not compile: they run tests from the asan-build archive, so
   # rust-src is intentionally absent.
@@ -1852,6 +1895,7 @@ jobs:
               ;;
           esac 2>&1 | tee "${RUNNER_TEMP}/asan.log"
           python scripts/check_lsan_suppression_report.py "${RUNNER_TEMP}/asan.log"
+      - *report-free-disk
 
   asan-gate:
     name: asan (address sanitizer)
@@ -1925,6 +1969,9 @@ jobs:
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # The builder's own image would otherwise come from Docker Hub.
+          driver-opts: image=ghcr.io/arceushui/pigloros/base/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
 
       - name: Build Docker image (no push)
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -2161,6 +2208,10 @@ jobs:
         run: bash scripts/check-pinned-dependencies.sh
       - name: Test pinned dependency checker
         run: bash scripts/test-check-pinned-dependencies.sh
+      - name: Check and test container image sources
+        run: |
+          python scripts/check_image_sources.py
+          python scripts/test_check_image_sources.py
       - name: Test CI workflow policy
         run: python scripts/test_ci_workflow_policy.py
       - name: Test the affected-package resolver

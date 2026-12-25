@@ -14580,7 +14580,7 @@ fn sqlite_insert_pending_fork_delivery(
     .map(|_| ())
     .map_err(|error| {
         if matches!(
-            error.sqlite_error().map(|failure| failure.extended_code),
+            error.sqlite_extended_error_code(),
             Some(
                 rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
                     | rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
