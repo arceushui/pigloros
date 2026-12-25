@@ -208,6 +208,26 @@ fn a_state_only_moves_forward() -> TestResult {
 }
 
 #[test]
+fn a_retention_end_is_a_reason_for_a_key_of_every_role() -> TestResult {
+    for (name, mut store) in stores()? {
+        assign_all(&mut *store)?;
+        for row in rows() {
+            let room = row.assignment.room().ok_or("no room")?;
+            store.end_resident_room_retention(room)?;
+            let reason = ResidentDestructionReasonV1::RetentionEnding(room);
+            store.begin_resident_key_destruction(row.key_id, reason)?;
+            let pending = ResidentKeyRowV1 {
+                state: DestructionPending,
+                reason: Some(reason),
+                ..row
+            };
+            assert_eq!(store.resident_key(row.key_id)?, Some(pending), "{name}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_reason_that_is_not_noted_for_the_key_is_refused() -> TestResult {
     for (name, mut store) in stores()? {
         assign_all(&mut *store)?;
