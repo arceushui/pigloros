@@ -92,14 +92,15 @@ VERIFY_RUN = """python3 scripts/plan_mutation_shards.py verify \\
   --total "${{ needs.mutation-plan.outputs.total }}" \\
   --digest "${{ needs.mutation-plan.outputs.digest }}" \\
   --shards "${{ needs.mutation-plan.outputs.shards }}" \\
-  --shard "${{ matrix.shard }}"
+  --shard "${{ matrix.shard }}" \\
+  --assignments "${RUNNER_TEMP}/mutation-assignments"
 """
-PLANNER_SHA256 = "14d8534074ef8c70892d83b939edce532eacc49b1d4292f2fc7e995a1a2a7073"
+PLANNER_SHA256 = "01fa0b583172a3a9f08a2031d1a9415b6ee216f71627d11302a80965b0b415be"
 CANARY_SCRIPT_SHA256 = "63b2cd804a68009427485f06dc24a7880cabda0968e9a8fdb104c55d89cb6792"
 # Pin the complete reviewed parsed program, including comments and heredoc data.
 # This policy snapshot is not a shell-semantics oracle; digest changes need review.
 MUTATION_RUN_SHA256 = (
-    "eac0d45002b369f2d64d753fcf7047deab11a4d682cf1ab8f5809a1855295475"
+    "3b4502734d21c6ef59c7a886190ee850141e8127fbaf0d869a74c5c6b74caa60"
 )
 SHARED_HARNESS_ARGS = [
     "--workspace", "--all-features", "--no-shuffle", "--baseline", "run",
@@ -188,8 +189,8 @@ def shared_harness_arguments(arguments: list[str]) -> list[str]:
 
 def selection_arguments(arguments: list[str]) -> list[str]:
     """Drop the options that only say how to run the selected mutants."""
-    run_options = {"--shard", "--baseline", "--jobs", "--timeout", "--build-timeout",
-                   "--cap-lints"}
+    run_options = {"--shard", "--output", "--baseline", "--jobs", "--timeout",
+                   "--build-timeout", "--cap-lints"}
     selected: list[str] = []
     index = 0
     while arguments[index] != "--":
@@ -461,7 +462,7 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
             "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
             "with": {
                 "name": "mutation-report-shard-${{ matrix.shard }}",
-                "path": "mutants.out",
+                "path": "${{ runner.temp }}/mutants",
                 "if-no-files-found": "ignore",
             },
         },
@@ -469,15 +470,18 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
         raise AssertionError("mutation workers must retain their ordered reviewed steps")
     command = " ".join(mutation_step["run"].replace("\\\n", " ").split())
     required = (
-        "timeout --foreground 60m cargo mutants --workspace --all-features "
-        '--in-diff "${{ runner.temp }}/changes.diff" --no-shuffle '
-        '--shard "${{ matrix.shard }}/${{ needs.mutation-plan.outputs.shards }}" '
-        "--baseline run --jobs 1 "
+        'timeout --foreground "${remaining}s" cargo mutants --package "$package" '
+        '--all-features --in-diff "${{ runner.temp }}/changes.diff" --no-shuffle '
+        '--shard "${slice}/${slices}" --output "$report" --baseline run --jobs 1 '
         "--timeout 240 --build-timeout 600 --cap-lints true --cargo-arg=--locked "
         "-- -- -Zunstable-options --fail-fast --include-ignored --test-threads=4 "
         "mutation_status=$? set -e"
     )
-    if required not in command or not command.endswith('exit "$mutation_status"'):
+    if (
+        "remaining=$((3600 - SECONDS))" not in command
+        or required not in command
+        or not command.endswith('exit "$failed_status"')
+    ):
         raise AssertionError("preserve mutation scope, limits, harness and exit status")
     if (
         hashlib.sha256(mutation_step["run"].encode("utf-8")).hexdigest()
@@ -489,11 +493,15 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
     worker_selection = selection_arguments(
         shlex.split(" ".join(["cargo", "mutants", *worker_arguments]))[2:]
     )
-    if worker_selection != PLANNER.selection_arguments("${{ runner.temp }}/changes.diff"):
+    if worker_selection != PLANNER.selection_arguments(
+        "${{ runner.temp }}/changes.diff", "$package",
+    ):
         raise AssertionError("the plan and the shards must select the same mutants")
     canary_harness = shared_harness_arguments(canary_arguments)
     worker_harness = shared_harness_arguments(worker_arguments)
-    if canary_harness != SHARED_HARNESS_ARGS or worker_harness != SHARED_HARNESS_ARGS:
+    # The canary's crate is its whole workspace; a shard run names one package.
+    worker_expected = [a for a in SHARED_HARNESS_ARGS if a != "--workspace"]
+    if canary_harness != SHARED_HARNESS_ARGS or worker_harness != worker_expected:
         raise AssertionError("canary and mutation shards must share the test harness")
     if "--annotations=none" not in canary_arguments:
         raise AssertionError("the expected canary survivor must not emit a GitHub warning")
@@ -710,12 +718,12 @@ class MutationWorkflowPolicyTests(unittest.TestCase):
         )
         for name, inert in (
             ("early success", "exit 0\n" + run),
-            ("false branch", "mutation_status=0\nif false; then\n" + run
-             + 'fi\nexit "$mutation_status"\n'),
+            ("false branch", "failed_status=0\nif false; then\n" + run
+             + 'fi\nexit "$failed_status"\n'),
             ("unused function", "never_run_mutants() {\n" + run
-             + '}\nmutation_status=0\nexit "$mutation_status"\n'),
+             + '}\nfailed_status=0\nexit "$failed_status"\n'),
             ("inert heredoc", ": <<'DISABLED_MUTATION'\n" + run
-             + 'DISABLED_MUTATION\nmutation_status=0\nexit "$mutation_status"\n'),
+             + 'DISABLED_MUTATION\nfailed_status=0\nexit "$failed_status"\n'),
         ):
             with self.subTest(program=name):
                 changed = copy.deepcopy(self.workflow)
@@ -816,8 +824,7 @@ class MutationWorkflowPolicyTests(unittest.TestCase):
 
     def test_rejects_worker_harness_and_deadline_drift(self) -> None:
         for before, after in (
-            ('--shard "${{ matrix.shard }}/${{ needs.mutation-plan.outputs.shards }}"',
-             '--shard "${{ matrix.shard }}/16"'),
+            ('--shard "${slice}/${slices}"', '--shard "0/1"'),
             ("--baseline run", "--baseline skip"),
             ("--jobs 1", "--jobs 0"),
             ("--jobs 1", "--jobs 2"),
@@ -826,7 +833,8 @@ class MutationWorkflowPolicyTests(unittest.TestCase):
             ("--timeout 240", "--timeout 120"),
             ("--timeout 240", "--timeout 241"),
             ("--build-timeout 600", "--build-timeout 601"),
-            ("--foreground 60m", "--foreground 61m"),
+            ("3600 - SECONDS", "3660 - SECONDS"),
+            ('--package "$package"', "--workspace"),
         ):
             with self.subTest(before=before, after=after):
                 changed = copy.deepcopy(self.workflow)
@@ -1017,14 +1025,38 @@ class MutationWorkflowPolicyTests(unittest.TestCase):
 NO_MUTANTS = "\x1b[32m INFO\x1b[0m No mutants to filter\n"
 
 
-def listing(count: int, first: int = 0) -> str:
+def mutants_of(*counts: tuple[str, int]) -> list[tuple[str, str]]:
+    return [
+        (package, f"{package} mutant {index}")
+        for package, count in counts
+        for index in range(count)
+    ]
+
+
+def listing(mutants: list[tuple[str, str]]) -> str:
     return json.dumps(
-        [{"name": f"mutant {index}"} for index in range(first, first + count)], indent=2,
+        [{"package": package, "name": name} for package, name in mutants], indent=2,
     )
 
 
-def names_digest(count: int) -> str:
-    return PLANNER.digest_of([f"mutant {index}" for index in range(count)])
+FAKE_CARGO = """#!/usr/bin/env python3
+import json, pathlib, sys
+root = pathlib.Path(__file__).parent
+arguments = sys.argv[1:]
+with (root / "argv").open("a") as handle:
+    handle.write(json.dumps(arguments) + "\\n")
+stdout = (root / "stdout").read_text()
+if "--package" in arguments:
+    package = arguments[arguments.index("--package") + 1]
+    override = root / ("stdout-" + package)
+    if override.exists():
+        stdout = override.read_text()
+    else:
+        stdout = json.dumps([m for m in json.loads(stdout) if m["package"] == package])
+sys.stdout.write(stdout)
+sys.stderr.write((root / "stderr").read_text())
+sys.exit(int((root / "status").read_text()))
+"""
 
 
 class ShardPlannerTests(unittest.TestCase):
@@ -1032,25 +1064,28 @@ class ShardPlannerTests(unittest.TestCase):
 
     def run_planner(
         self, arguments: list[str], stdout: str, stderr: str = "", status: int = 0,
-    ) -> tuple[subprocess.CompletedProcess, dict[str, str], list[str]]:
+        alone: dict[str, str] | None = None,
+    ) -> tuple[subprocess.CompletedProcess, dict[str, str], list[list[str]], str | None]:
         with tempfile.TemporaryDirectory() as temporary:
             root = pathlib.Path(temporary)
-            (root / "stdout").write_text(stdout, encoding="utf-8")
-            (root / "stderr").write_text(stderr, encoding="utf-8")
+            files = {"stdout": stdout, "stderr": stderr, "status": str(status)}
+            files.update({
+                "stdout-" + package: text for package, text in (alone or {}).items()
+            })
+            for name, text in files.items():
+                (root / name).write_text(text, encoding="utf-8")
             cargo = root / "cargo"
-            cargo.write_text(
-                "#!/usr/bin/env bash\n"
-                f'printf "%s\\n" "$@" > "{root}/argv"\n'
-                f'cat "{root}/stdout"\ncat "{root}/stderr" >&2\nexit {status}\n',
-                encoding="utf-8",
-            )
+            cargo.write_text(FAKE_CARGO, encoding="utf-8")
             cargo.chmod(0o755)
             output = root / "github-output"
+            assignments = root / "assignments"
             env = dict(os.environ)
             env.update({
                 "GITHUB_OUTPUT": str(output),
                 "PATH": str(root) + os.pathsep + env["PATH"],
             })
+            if arguments[0] == "verify":
+                arguments = [*arguments, "--assignments", str(assignments)]
             result = subprocess.run(
                 [sys.executable, str(PLANNER_PATH), *arguments],
                 capture_output=True, text=True, check=False, env=env,
@@ -1060,27 +1095,77 @@ class ShardPlannerTests(unittest.TestCase):
                 for line in output.read_text(encoding="utf-8").splitlines()
             ) if output.exists() else {}
             argv = root / "argv"
-            recorded = argv.read_text(encoding="utf-8").splitlines() if argv.exists() else []
-            return result, outputs, recorded
+            recorded = [
+                json.loads(line)
+                for line in argv.read_text(encoding="utf-8").splitlines()
+            ] if argv.exists() else []
+            written = (
+                assignments.read_text(encoding="utf-8") if assignments.exists() else None
+            )
+            return result, outputs, recorded, written
 
-    def test_plans_one_shard_per_ten_mutants_up_to_sixteen(self) -> None:
+    def check_plan(self, counts: dict[str, int]) -> list[list[tuple[str, int, int]]]:
+        """Every mutant lands in exactly one slice of its own package."""
+        shards = PLANNER.pack_shards(mutants_of(*counts.items()))
+        self.assertLessEqual(len(shards), 16)
+        covered: dict[str, list[int]] = {}
+        for runs in shards:
+            self.assertTrue(runs)
+            for package, index, of in runs:
+                chunk = -(-counts[package] // of)
+                # cargo-mutants' slice sharding of the package's own listing.
+                cut = list(range(counts[package]))[index * chunk:(index + 1) * chunk]
+                self.assertTrue(cut, (package, index, of))
+                covered.setdefault(package, []).extend(cut)
+        self.assertEqual(
+            {package: sorted(cut) for package, cut in covered.items()},
+            {package: list(range(count)) for package, count in counts.items()},
+        )
+        return shards
+
+    def test_plan_covers_every_mutant_once_within_sixteen_shards(self) -> None:
+        for total in (*range(1, 400), 1038):
+            with self.subTest(total=total):
+                self.check_plan({"a": total})
+                self.check_plan({"a": total, "b": 1, "c": total // 2 + 1})
+        for packages in (2, 15, 16, 17, 43):
+            for size in (1, 10, 11, 70):
+                with self.subTest(packages=packages, size=size):
+                    self.check_plan({f"p{index}": size + index for index in range(packages)})
+
+    def test_one_package_takes_one_shard_per_ten_mutants_up_to_sixteen(self) -> None:
         for total, shards in (
-            (1, 1), (9, 1), (10, 1), (11, 2), (20, 2), (21, 3), (150, 15),
-            (151, 16), (160, 16), (161, 16), (1038, 16),
+            (1, 1), (10, 1), (11, 2), (21, 3), (150, 15), (160, 16), (161, 15),
+            (1038, 16),
         ):
             with self.subTest(total=total):
-                result, outputs, argv = self.run_planner(
-                    ["plan", "--diff", "changes.diff"], listing(total),
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(outputs["total"], str(total))
-                self.assertEqual(outputs["digest"], names_digest(total))
-                self.assertEqual(outputs["shards"], str(shards))
-                self.assertEqual(json.loads(outputs["matrix"]), list(range(shards)))
-                self.assertEqual(argv, [
-                    "mutants", "--list", "--json", "--workspace", "--all-features",
-                    "--in-diff", "changes.diff", "--no-shuffle", "--cargo-arg=--locked",
-                ])
+                self.assertEqual(len(self.check_plan({"a": total})), shards)
+
+    def test_shards_share_no_run_and_packages_share_no_shard(self) -> None:
+        shards = self.check_plan({"gateway": 40, "core": 10, "store": 20, "time": 1})
+        self.assertEqual(len(shards), 8)
+        self.assertEqual([len(runs) for runs in shards], [1] * 8)
+
+    def test_more_than_sixteen_packages_share_shards_evenly(self) -> None:
+        counts = {f"p{index:02d}": 3 for index in range(20)}
+        shards = self.check_plan(counts)
+        self.assertEqual(len(shards), 16)
+        self.assertEqual(sorted(len(runs) for runs in shards), [1] * 12 + [2] * 4)
+
+    def test_plan_publishes_the_listing_and_the_matrix(self) -> None:
+        mutants = mutants_of(("a", 11), ("b", 1))
+        result, outputs, argv, _ = self.run_planner(
+            ["plan", "--diff", "changes.diff"], listing(mutants),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(outputs, {
+            "total": "12", "digest": PLANNER.digest_of(mutants),
+            "shards": "3", "matrix": "[0,1,2]",
+        })
+        self.assertEqual(argv, [[
+            "mutants", "--list", "--json", "--workspace", "--all-features",
+            "--in-diff", "changes.diff", "--no-shuffle", "--cargo-arg=--locked",
+        ]])
 
     def test_plans_no_shard_only_for_a_known_no_mutant_message(self) -> None:
         for message in (
@@ -1088,19 +1173,20 @@ class ShardPlannerTests(unittest.TestCase):
             "No mutants to filter",
         ):
             with self.subTest(message=message):
-                result, outputs, _ = self.run_planner(
+                result, outputs, _, _ = self.run_planner(
                     ["plan", "--diff", "changes.diff"], "",
                     f"    Updating crates.io index\n\x1b[32m INFO\x1b[0m {message}\n",
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(
-                    outputs,
-                    {"total": "0", "digest": names_digest(0), "shards": "0", "matrix": "[]"},
-                )
+                self.assertEqual(outputs, {
+                    "total": "0", "digest": PLANNER.digest_of([]),
+                    "shards": "0", "matrix": "[]",
+                })
 
     def test_rejects_an_untrusted_listing(self) -> None:
+        good = listing(mutants_of(("a", 3)))
         for name, stdout, stderr, status in (
-            ("tool failure", listing(3), "", 1),
+            ("tool failure", good, "", 1),
             ("diff mismatch", "", NO_MUTANTS, 5),
             ("silent", "", "", 0),
             ("unknown message", "", " INFO Nothing to do\n", 0),
@@ -1110,52 +1196,128 @@ class ShardPlannerTests(unittest.TestCase):
             ("error", "", NO_MUTANTS + "ERROR something\n", 0),
             ("message on stdout", "No mutants to filter\n", "", 0),
             ("empty array", "[]", NO_MUTANTS, 0),
-            ("truncated", listing(3)[:-5], "", 0),
-            ("object", '{"name": "a"}', "", 0),
+            ("truncated", good[:-5], "", 0),
+            ("object", '{"name": "a", "package": "a"}', "", 0),
             ("unnamed", '[{"package": "a"}]', "", 0),
-            ("blank name", '[{"name": ""}]', "", 0),
+            ("blank name", '[{"name": "", "package": "a"}]', "", 0),
+            ("no package", '[{"name": "a"}]', "", 0),
+            ("unsafe package", '[{"name": "a", "package": "a b"}]', "", 0),
+            ("path package", '[{"name": "a", "package": "../a"}]', "", 0),
         ):
             with self.subTest(case=name):
-                result, outputs, _ = self.run_planner(
+                result, outputs, _, _ = self.run_planner(
                     ["plan", "--diff", "changes.diff"], stdout, stderr, status,
                 )
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertEqual(outputs, {})
 
-    def test_shard_confirms_the_planned_mutants_and_count(self) -> None:
-        planned = names_digest(11)
+    def test_shard_confirms_the_plan_and_each_package_listing(self) -> None:
+        mutants = mutants_of(("a", 11), ("b", 2))
+        planned = PLANNER.digest_of(mutants)
 
         def verify(
-            total: str, shards: str, shard: str, digest: str = planned,
-            stdout: str = listing(11), stderr: str = "",
-        ) -> int:
-            result, _, _ = self.run_planner(
+            total: str = "13", shards: str = "3", shard: str = "0",
+            digest: str = planned, stdout: str = listing(mutants),
+            alone: dict[str, str] | None = None,
+        ) -> tuple[int, str | None, list[list[str]]]:
+            result, _, argv, written = self.run_planner(
                 ["verify", "--diff", "changes.diff", "--total", total,
                  "--digest", digest, "--shards", shards, "--shard", shard],
-                stdout, stderr,
+                stdout, alone=alone,
             )
-            return result.returncode
+            return result.returncode, written, argv
 
-        self.assertEqual(verify("11", "2", "0"), 0)
-        self.assertEqual(verify("11", "2", "1"), 0)
-        reordered = json.dumps(list(reversed(json.loads(listing(11)))))
-        self.assertEqual(verify("11", "2", "0", stdout=reordered), 1)
-        self.assertEqual(verify("11", "2", "0", stdout=listing(11, first=1)), 1)
-        self.assertEqual(verify("11", "2", "0", digest=""), 1)
-        for name, arguments in (
-            ("different total", ("12", "2", "0")),
-            ("too few shards", ("11", "1", "0")),
-            ("too many shards", ("11", "16", "0")),
-            ("shard past the plan", ("11", "2", "2")),
-            ("negative shard", ("11", "2", "-1")),
-            ("empty total", ("", "2", "0")),
-            ("empty shards", ("11", "", "0")),
+        runs = []
+        for shard in ("0", "1", "2"):
+            status, written, argv = verify(shard=shard)
+            self.assertEqual(status, 0)
+            runs += written.splitlines()
+            package = written.split()[0]
+            self.assertEqual(argv[1][3:5], ["--package", package])
+        self.assertEqual(sorted(runs), ["a 0 2", "a 1 2", "b 0 1"])
+        same_size = mutants_of(("a", 11)) + [("b", "other 0"), ("b", "other 1")]
+        for name, rejected in (
+            ("another set", {"stdout": listing(same_size)}),
+            ("another order", {"stdout": listing(list(reversed(mutants)))}),
+            ("another package", {"stdout": listing(mutants_of(("a", 11), ("c", 2)))}),
+            ("package alone differs", {"alone": {"a": listing(mutants_of(("a", 10)))}}),
+            ("package alone reordered",
+             {"alone": {"a": listing(list(reversed(mutants_of(("a", 11)))))}}),
+            ("empty digest", {"digest": ""}),
+            ("different total", {"total": "12"}),
+            ("too few shards", {"shards": "2"}),
+            ("too many shards", {"shards": "16"}),
+            ("shard past the plan", {"shard": "3"}),
+            ("negative shard", {"shard": "-1"}),
+            ("empty total", {"total": ""}),
         ):
             with self.subTest(case=name):
-                self.assertNotEqual(verify(*arguments), 0)
-        self.assertNotEqual(
-            verify("0", "0", "0", names_digest(0), "", NO_MUTANTS), 0,
+                status, written, _ = verify(**rejected)
+                self.assertNotEqual(status, 0)
+                self.assertIsNone(written)
+
+
+class ShardRunTests(unittest.TestCase):
+    """Run the shard step's program against a fake timeout and cargo mutants."""
+
+    def run_step(
+        self, assignments: str | None, statuses: dict[str, int],
+    ) -> tuple[int, list[str]]:
+        workflow = yaml.safe_load(
+            (ROOT / ".github/workflows/mutation.yml").read_text(encoding="utf-8")
         )
+        run = next(
+            step["run"] for step in workflow["jobs"]["mutation"]["steps"]
+            if step.get("name") == "Run mutants in changed lines"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            if assignments is not None:
+                (root / "mutation-assignments").write_text(assignments, encoding="utf-8")
+            table = "".join(
+                f'    "{run_name}") exit {status} ;;\n'
+                for run_name, status in statuses.items()
+            )
+            timeout = root / "timeout"
+            timeout.write_text(
+                "#!/usr/bin/env bash\n"
+                # `timeout --foreground Ns cargo mutants --package P ... --shard S`
+                'package="$6"\n'
+                'while [[ "$1" != --shard ]]; do shift; done\n'
+                f'echo "$package $2" >> "{root}/calls"\n'
+                f'case "$package $2" in\n{table}    *) exit 0 ;;\nesac\n',
+                encoding="utf-8",
+            )
+            timeout.chmod(0o755)
+            env = dict(os.environ)
+            env.update({
+                "RUNNER_TEMP": temporary,
+                "PATH": str(root) + os.pathsep + env["PATH"],
+            })
+            result = subprocess.run(
+                ["bash", "-e", "-c", run.replace("${{ runner.temp }}", temporary)],
+                capture_output=True, check=False, env=env, cwd=temporary,
+            )
+            calls = root / "calls"
+            return result.returncode, (
+                calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
+            )
+
+    def test_runs_every_package_slice_and_keeps_the_first_failure(self) -> None:
+        assignments = "a 0 2\na 1 2\nb 0 1\n"
+        every = ["a 0/2", "a 1/2", "b 0/1"]
+        self.assertEqual(self.run_step(assignments, {}), (0, every))
+        self.assertEqual(self.run_step(assignments, {"a 0/2": 2, "b 0/1": 4}), (2, every))
+        self.assertEqual(self.run_step(assignments, {"a 1/2": 4}), (4, every))
+        self.assertEqual(self.run_step(assignments, {"b 0/1": 3}), (3, every))
+        self.assertEqual(self.run_step(assignments, {"a 1/2": 124}), (124, every[:2]))
+
+    def test_fails_without_a_slice_to_run(self) -> None:
+        for assignments in (None, ""):
+            with self.subTest(assignments=assignments):
+                status, calls = self.run_step(assignments, {})
+                self.assertNotEqual(status, 0)
+                self.assertEqual(calls, [])
 
 if __name__ == "__main__":
     unittest.main()

@@ -40,10 +40,13 @@ same pinned nightly and libtest arguments as the shards. The workflow sets
 nightly-only harness arguments work.
 
 `mutation-plan` lists the diff's mutants without building, with the shards' own
-selection arguments, and plans one shard per ten mutants, at most sixteen. It
-plans none only when cargo-mutants reports that the diff selects no mutant; any
-other unexpected output fails the job. Each shard lists the mutants again and
-rejects a plan it cannot reproduce. Every shard must use `--baseline run`
+selection arguments, and splits each package's mutants into slices of ten or
+more, at most sixteen shards. It plans none only when cargo-mutants reports that
+the diff selects no mutant; any other unexpected output fails the job. Each
+shard lists the mutants again, and each of its packages alone, and rejects a
+plan it cannot reproduce. Every run mutates one package: its baseline shares the
+240-second test limit with each mutant, so it must test no more than they do.
+Every run must use `--baseline run`
 to prove its own unmutated scratch copy before testing mutations. A fixture
 missing only from the copied tree must fail the baseline rather than count as
 a caught mutant. The aggregate gate requires the plan, the shared baseline, the

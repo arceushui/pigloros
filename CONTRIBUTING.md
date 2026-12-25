@@ -335,10 +335,12 @@ Mutation and the ASan shards begin once the complete standard set passes (the
 rule `standard-gate` reports) and run beside each other; `ci-gate` requires
 both.
 Mutation is changed-line scoped. A `mutation-plan` job lists the diff's mutants
-without building and plans one shard per ten mutants, at most sixteen, on at
-most eight concurrent runners; a diff with no mutants takes no shard runner.
-Each shard lists them again and rejects a mutant set, total or shard count that
-differs from the plan. Each runner uses one mutation worker with one compiler job
+without building and splits each package's mutants into slices of ten or more,
+at most sixteen shards on at most eight concurrent runners; a diff with no
+mutants takes no shard runner. Each cargo-mutants run takes a slice of one
+package, so its unmutated baseline tests only that package, as each of its
+mutants does. Each shard lists the mutants again and rejects a mutant set, total
+or shard count that differs from the plan. Each runner uses one mutation worker with one compiler job
 and four libtest harness threads. These four configured harness
 slots are not a hard CPU or process limit. The shards retain the full
 selection and the existing 60-minute watchdog, 240-second Test limit and

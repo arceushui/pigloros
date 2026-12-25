@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Size the mutation shard matrix from the mutants the diff selects.
+"""Split the mutants the diff selects into shards that each respect packages.
 
-`plan` publishes the mutant total and digest, the shard count and the matrix.
-`verify` lets a shard confirm, with the same listing command, that it divides the
-planned set.
-Anything this script does not recognise is an error.
+A shard's unmutated baseline tests every package it mutates under one per-test
+timeout, so each cargo-mutants run takes a slice of exactly one package. `plan`
+publishes the mutant total and digest, the shard count and the matrix. `verify`
+lets a shard confirm, with the same listing command, that it cuts the planned
+mutants, and writes its package slices. Anything this script does not recognise
+is an error.
 """
 
 from __future__ import annotations
@@ -17,8 +19,9 @@ import re
 import subprocess
 import sys
 
-MUTANTS_PER_SHARD = 10
+MUTANTS_PER_SLICE = 10
 MAX_SHARDS = 16
+PACKAGE_NAME = re.compile(r"[A-Za-z0-9_-]+")
 # cargo-mutants 27.1.0 exits 0 with an empty stdout and one of these lines on
 # stderr when a diff selects nothing.
 NO_MUTANT_MESSAGES = (
@@ -33,10 +36,11 @@ class PlanError(Exception):
     """The listing cannot be trusted."""
 
 
-def selection_arguments(diff: str) -> list[str]:
-    """Return the arguments that decide which mutants the shards divide."""
+def selection_arguments(diff: str, package: str | None = None) -> list[str]:
+    """Return the arguments that decide which mutants a slice is cut from."""
+    scope = ["--workspace"] if package is None else ["--package", package]
     return [
-        "--workspace",
+        *scope,
         "--all-features",
         "--in-diff",
         diff,
@@ -45,11 +49,45 @@ def selection_arguments(diff: str) -> list[str]:
     ]
 
 
-def shard_count(total: int) -> int:
-    return min(MAX_SHARDS, (total + MUTANTS_PER_SHARD - 1) // MUTANTS_PER_SHARD)
+def pack_shards(mutants: list[tuple[str, str]]) -> list[list[tuple[str, int, int]]]:
+    """Give each shard its (package, slice, slices) runs."""
+    counts: dict[str, int] = {}
+    for package, _ in mutants:
+        counts[package] = counts.get(package, 0) + 1
+
+    def slices(count: int, size: int) -> int:
+        return (count + size - 1) // size
+
+    # With at most sixteen packages, the smallest slice that gives every slice
+    # its own shard. With more, packages have to share a shard.
+    size = MUTANTS_PER_SLICE
+    if len(counts) <= MAX_SHARDS:
+        while sum(slices(count, size) for count in counts.values()) > MAX_SHARDS:
+            size += 1
+    else:
+        size = max(size, slices(len(mutants), MAX_SHARDS))
+    units = []
+    for package, count in counts.items():
+        of = slices(count, size)
+        chunk = slices(count, of)
+        for index in range(of):
+            weight = min(chunk, count - index * chunk)
+            units.append((weight, package, index, of))
+    shards: list[list[tuple[str, int, int]]] = [
+        [] for _ in range(min(MAX_SHARDS, len(units)))
+    ]
+    loads = [0] * len(shards)
+    for weight, package, index, of in sorted(
+        units, key=lambda unit: (-unit[0], unit[1], unit[2]),
+    ):
+        lightest = loads.index(min(loads))
+        shards[lightest].append((package, index, of))
+        loads[lightest] += weight
+    return shards
 
 
-def mutant_names(status: int, stdout: str, stderr: str) -> list[str]:
+def parse_listing(status: int, stdout: str, stderr: str) -> list[tuple[str, str]]:
+    """Return (package, name) of each listed mutant, in listing order."""
     if status != 0:
         raise PlanError(f"cargo mutants --list exited with status {status}")
     lines = [ANSI_ESCAPE.sub("", line).strip() for line in stderr.splitlines()]
@@ -71,54 +109,67 @@ def mutant_names(status: int, stdout: str, stderr: str) -> list[str]:
             isinstance(mutant, dict)
             and isinstance(mutant.get("name"), str)
             and mutant["name"]
+            and isinstance(mutant.get("package"), str)
+            and PACKAGE_NAME.fullmatch(mutant["package"])
             for mutant in mutants
         )
     ):
-        raise PlanError("listing is not a non-empty array of named mutants")
-    return [mutant["name"] for mutant in mutants]
+        raise PlanError("listing is not a non-empty array of named mutants of packages")
+    return [(mutant["package"], mutant["name"]) for mutant in mutants]
 
 
-def digest_of(names: list[str]) -> str:
-    """Identify the mutants in listing order, which is what shards slice."""
-    return hashlib.sha256(json.dumps(names).encode("utf-8")).hexdigest()
+def digest_of(mutants: list[tuple[str, str]]) -> str:
+    """Identify the mutants in listing order, which is what slices are cut from."""
+    return hashlib.sha256(json.dumps(mutants).encode("utf-8")).hexdigest()
 
 
-def list_mutants(diff: str) -> list[str]:
+def list_mutants(diff: str, package: str | None = None) -> list[tuple[str, str]]:
     result = subprocess.run(
-        ["cargo", "mutants", "--list", "--json", *selection_arguments(diff)],
+        ["cargo", "mutants", "--list", "--json", *selection_arguments(diff, package)],
         capture_output=True,
         text=True,
         check=False,
     )
     sys.stderr.write(result.stderr)
-    return mutant_names(result.returncode, result.stdout, result.stderr)
+    return parse_listing(result.returncode, result.stdout, result.stderr)
 
 
 def plan(diff: str) -> None:
     output = os.environ["GITHUB_OUTPUT"]
-    names = list_mutants(diff)
-    total = len(names)
-    shards = shard_count(total)
-    matrix = json.dumps(list(range(shards)), separators=(",", ":"))
+    mutants = list_mutants(diff)
+    shards = pack_shards(mutants)
+    matrix = json.dumps(list(range(len(shards))), separators=(",", ":"))
     with open(output, "a", encoding="utf-8") as handle:
         handle.write(
-            f"total={total}\ndigest={digest_of(names)}\n"
-            f"shards={shards}\nmatrix={matrix}\n"
+            f"total={len(mutants)}\ndigest={digest_of(mutants)}\n"
+            f"shards={len(shards)}\nmatrix={matrix}\n"
         )
-    print(f"{total} mutants in {shards} shards")
+    print(f"{len(mutants)} mutants in {len(shards)} shards")
+    for index, runs in enumerate(shards):
+        print(f"shard {index}: " + ", ".join(f"{p} {s}/{n}" for p, s, n in runs))
 
 
-def verify(diff: str, total: int, digest: str, shards: int, shard: int) -> None:
-    names = list_mutants(diff)
-    found = len(names)
-    if found != total:
-        raise PlanError(f"this shard lists {found} mutants, the plan has {total}")
-    if digest_of(names) != digest:
+def verify(
+    diff: str, total: int, digest: str, shards: int, shard: int, assignments: str,
+) -> None:
+    mutants = list_mutants(diff)
+    if len(mutants) != total:
+        raise PlanError(f"this shard lists {len(mutants)} mutants, the plan has {total}")
+    if digest_of(mutants) != digest:
         raise PlanError("this shard lists different mutants, or another order, than the plan")
-    if shards != shard_count(found):
-        raise PlanError(f"{found} mutants need {shard_count(found)} shards, not {shards}")
+    planned = pack_shards(mutants)
+    if shards != len(planned):
+        raise PlanError(f"these mutants need {len(planned)} shards, not {shards}")
     if not 0 <= shard < shards:
         raise PlanError(f"shard {shard} is outside a plan of {shards} shards")
+    # A slice is cut from the package's own listing, so that listing must be
+    # exactly the package's part of the planned one.
+    for package in sorted({run[0] for run in planned[shard]}):
+        if list_mutants(diff, package) != [m for m in mutants if m[0] == package]:
+            raise PlanError(f"{package} alone lists other mutants than the plan")
+    with open(assignments, "w", encoding="utf-8") as handle:
+        for package, index, of in planned[shard]:
+            handle.write(f"{package} {index} {of}\n")
     print(f"shard {shard} of {shards} divides the planned {total} mutants")
 
 
@@ -132,6 +183,7 @@ def main(arguments: list[str] | None = None) -> int:
             for option in ("--total", "--shards", "--shard"):
                 command.add_argument(option, type=int, required=True)
             command.add_argument("--digest", required=True)
+            command.add_argument("--assignments", required=True)
     options = parser.parse_args(arguments)
     try:
         if options.command == "plan":
@@ -139,7 +191,7 @@ def main(arguments: list[str] | None = None) -> int:
         else:
             verify(
                 options.diff, options.total, options.digest, options.shards,
-                options.shard,
+                options.shard, options.assignments,
             )
     except PlanError as error:
         print(f"mutation shard plan rejected: {error}", file=sys.stderr)
