@@ -190,14 +190,29 @@ class LockfileCheck(unittest.TestCase):
         self.assertIn("verify staged Cargo.lock ", result.stdout)
         self.assertIn("verify staged fuzz/Cargo.lock ", result.stdout)
 
+    def assert_clippy_without_incremental_cache(self, first_call: str) -> None:
+        for inherited in (None, "1"):
+            with self.subTest(first_call=first_call, inherited=inherited):
+                self.environment.pop("CARGO_INCREMENTAL", None)
+                if inherited is not None:
+                    self.environment["CARGO_INCREMENTAL"] = inherited
+                result = self.hook()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(first_call, result.stdout)
+                self.assertIn("  clippy: fuzz/Cargo.toml\n", result.stdout)
+                settings = [
+                    line
+                    for line in result.stdout.splitlines()
+                    if line.startswith("clippy incremental=")
+                ]
+                self.assertEqual(settings, ["clippy incremental=0"] * 2)
+
     def test_clippy_runs_without_the_incremental_cache(self) -> None:
-        self.environment["CARGO_INCREMENTAL"] = "1"
         for relative in ("app/src/lib.rs", "fuzz/src/lib.rs"):
             self.write_repo(relative, "// changed\n")
-        result = self.hook()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.count("clippy incremental=0"), 2)
-        self.assertEqual(result.stdout.count("clippy incremental="), 2)
+        self.assert_clippy_without_incremental_cache("  clippy: app\n")
+        self.edit("Cargo.toml", "[workspace]", "# changed\n[workspace]")
+        self.assert_clippy_without_incremental_cache("  (workspace-level clippy)\n")
 
     def test_workspace_missing_entry_fails(self) -> None:
         self.edit("app/Cargo.toml", 'dep = "1"\n', 'dep = "1"\nmore = "1"\n')
