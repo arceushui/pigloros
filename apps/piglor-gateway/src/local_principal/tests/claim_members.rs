@@ -46,6 +46,7 @@ use crate::executor::counterfactual::{
         sources::tests::{must, parent, Sources},
         AdmittedInputsV1, CommitRequestV1,
     },
+    host::{scan_requests, TERMINAL_EVENT_TYPE},
     member_fork::tests::{fork_host, poison},
     member_run::{
         run_member, AdmittedV1, BackoffV1, ForkRefusalV1, GuardFailureV1, MemberOutcomeV1,
@@ -58,7 +59,7 @@ use crate::executor::counterfactual::{
     },
     records::{
         ConsentRefsV1, ForkRequestV1, InterventionRequestV1, MemberResultV1, MemberStateV1,
-        ParentCutV1,
+        ParentCutV1, TerminalMarkerV1,
     },
     run::{DeclaredGenerationV1, FailureAnswerV1, FailureCodeV1, StepFailureV1},
     timelines::{actor_results_root, CounterfactualTimelinesV1},
@@ -607,7 +608,27 @@ async fn assert_runs_to_completion(lab: Lab) -> TestResult {
     assert_eq!(lab.child(), None);
     assert_marked_complete(lab.ports(Script::default()), lab.claim.claim_event_id).await;
     assert!(lab.child().is_some());
+    let marker = TerminalMarkerV1 {
+        claim_event_id: lab.claim.claim_event_id,
+        state: MemberStateV1::Complete,
+        code: None,
+    };
+    assert_eq!(stored_markers(&lab.gateway).await, [marker]);
     lab.close().await
+}
+
+/// Every terminal marker the host requests Timeline holds.
+async fn stored_markers(gateway: &Gateway) -> Vec<TerminalMarkerV1> {
+    let scanned = gateway
+        .store
+        .run_on_host(|host| scan_requests(host).map(|scan| scan.events))
+        .await;
+    let events = must(must(scanned).ok_or("no erasure host"));
+    must(events)
+        .iter()
+        .filter(|event| event.event_type.as_str() == TERMINAL_EVENT_TYPE)
+        .map(|event| must(TerminalMarkerV1::from_payload(event.payload.as_slice())))
+        .collect()
 }
 
 /// The Drivers of a Fork draft about the acting entity and an unrelated agent.
