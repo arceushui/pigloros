@@ -84,14 +84,6 @@ pub fn implementation_artifact_hash_v1(bytes: &[u8]) -> Hash {
     host_artifact_hash_v1(b"pigloros.implementation-artifact.v1", bytes)
 }
 
-/// Hash an exact executable-profile artifact by its recorded BLAKE3 member
-/// identity.  EPF1 profiles are independently materialized by the conformance
-/// authority and are passed in by the composition root.
-#[must_use]
-pub fn execution_profile_artifact_hash_v1(bytes: &[u8]) -> Hash {
-    Hash::from_bytes(*blake3::hash(bytes).as_bytes())
-}
-
 /// Hash the accepted canonical RTP1 retention policy artifact.
 #[must_use]
 pub fn reviewed_retention_policy_hash_v1() -> Hash {

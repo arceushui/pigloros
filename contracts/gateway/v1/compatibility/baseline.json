@@ -48,6 +48,21 @@
           },
           "default": {
             "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "description": "`origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       }
@@ -78,6 +93,21 @@
           },
           "default": {
             "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "description": "`origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       }
@@ -913,6 +943,21 @@
           },
           "default": {
             "$ref": "#/components/responses/Problem"
+          },
+          "403": {
+            "description": "`origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       }
@@ -2804,6 +2849,21 @@
                 "$ref": "#/components/headers/CacheControl"
               }
             }
+          },
+          "403": {
+            "description": "`origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       }
@@ -4501,7 +4561,8 @@
               "erasure-scope-retained",
               "erasure-scope-too-large",
               "erasure-quota-exhausted",
-              "erasure-admissions-closed"
+              "erasure-admissions-closed",
+              "origin-refused"
             ]
           },
           "schema_id": {
@@ -8441,6 +8502,14 @@
       "title": "Erasure admissions closed",
       "statuses": [
         503
+      ]
+    },
+    {
+      "code": "origin-refused",
+      "type": "urn:pigloros:gateway:v1:problem:origin-refused",
+      "title": "Origin refused",
+      "statuses": [
+        403
       ]
     }
   ]

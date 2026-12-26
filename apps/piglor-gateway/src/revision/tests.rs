@@ -129,6 +129,7 @@ async fn send(
     body: Option<&Value>,
 ) -> TestResult<(StatusCode, Value)> {
     let mut builder = Request::builder()
+        .header("host", "localhost")
         .method(method)
         .uri(uri)
         .header("content-type", "application/json");
@@ -992,6 +993,7 @@ async fn a_writer_whose_binding_moved_commits_nothing_and_stops() -> TestResult 
         .clone()
         .oneshot(
             Request::builder()
+                .header("host", "localhost")
                 .method("POST")
                 .uri(PREFERENCES)
                 .header("content-type", "application/json")

@@ -51,7 +51,9 @@ mod local_adapter_recording_public;
 #[cfg(feature = "test-support")]
 mod local_erasure_composition_public;
 mod local_manifest_owner_public;
+#[cfg(feature = "test-support")]
 mod manifest_owner_admission_public;
+#[cfg(feature = "test-support")]
 mod manifest_owner_link_public;
 mod manifest_roster_public;
 mod manifest_slots_public;

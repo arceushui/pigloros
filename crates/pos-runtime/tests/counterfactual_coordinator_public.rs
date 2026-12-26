@@ -61,6 +61,7 @@ use pos_runtime::counterfactual::declared_observation::{
     DeclaredDriverObservationV1, DeclaredObservationV1,
 };
 use pos_runtime::driver::{DeclaredOutputV1, DirectInputRefV1, InterventionTargetV1, StepOutput};
+use pos_runtime::NoInterventionValuesV1;
 use pos_store::memory::MemoryStore;
 use pos_store::sqlite::SqliteStore;
 use pos_store::{
@@ -1384,6 +1385,7 @@ fn admit<B: RecordingBackend>(setup: &mut Setup<B>) -> (Admission, Stager) {
         &Authority::default(),
         &mut setup.source,
         &mut stager,
+        &NoInterventionValuesV1,
         &mut GenericForksOnlyV1,
     );
     (result, stager.inner)
@@ -1567,6 +1569,7 @@ fn admit_classified<B: RecordingBackend>(
         &Authority::default(),
         &mut setup.source,
         &mut stager,
+        &NoInterventionValuesV1,
         resolver,
     );
     (result, stager.inner)
@@ -1850,6 +1853,7 @@ fn every_check_precedes_the_classified_resolver<B: RecordingBackend>() -> TestRe
         &Authority::default(),
         &mut setup.source,
         &mut stager,
+        &NoInterventionValuesV1,
         &mut resolver,
     );
     assert_rejected(
@@ -1872,6 +1876,7 @@ fn every_check_precedes_the_classified_resolver<B: RecordingBackend>() -> TestRe
         },
         &mut setup.source,
         &mut stager,
+        &NoInterventionValuesV1,
         &mut resolver,
     );
     assert_rejected(
@@ -2018,6 +2023,7 @@ fn intervention_authority_denials_are_closed<B: RecordingBackend>() -> TestResul
             &Authority { denials },
             &mut setup.source,
             &mut stager,
+            &NoInterventionValuesV1,
             &mut GenericForksOnlyV1,
         );
         assert_rejected(&setup, &(result, stager.inner), &expected, 0)?;
@@ -2040,6 +2046,7 @@ fn profile_and_trust_policy_must_be_the_plans<B: RecordingBackend>() -> TestResu
         &Authority::default(),
         &mut setup.source,
         &mut stager,
+        &NoInterventionValuesV1,
         &mut GenericForksOnlyV1,
     );
     assert_rejected(
@@ -2060,6 +2067,7 @@ fn profile_and_trust_policy_must_be_the_plans<B: RecordingBackend>() -> TestResu
         &Authority::default(),
         &mut setup.source,
         &mut stager,
+        &NoInterventionValuesV1,
         &mut GenericForksOnlyV1,
     );
     assert_rejected(
@@ -2085,6 +2093,7 @@ fn fork_and_parent_cut_must_match<B: RecordingBackend>() -> TestResult {
         &Authority::default(),
         &mut root.source,
         &mut stager,
+        &NoInterventionValuesV1,
         &mut GenericForksOnlyV1,
     );
     assert_rejected(
@@ -2401,6 +2410,7 @@ fn invalidation_contract_violations_are_rejected<B: RecordingBackend>() -> TestR
             &Authority::default(),
             &mut setup.source,
             &mut stager,
+            &NoInterventionValuesV1,
             &mut GenericForksOnlyV1,
         );
         assert_rejected(&setup, &(result, stager.inner), &expected, 0)?;
@@ -2417,6 +2427,7 @@ fn invalidation_contract_violations_are_rejected<B: RecordingBackend>() -> TestR
         &Authority::default(),
         &mut setup.source,
         &mut stager,
+        &NoInterventionValuesV1,
         &mut GenericForksOnlyV1,
     );
     assert_rejected(
@@ -2459,6 +2470,7 @@ fn failed_or_empty_staging_commits_nothing<B: RecordingBackend>() -> TestResult 
             &Authority::default(),
             &mut setup.source,
             &mut stager,
+            &NoInterventionValuesV1,
             &mut GenericForksOnlyV1,
         );
         assert_rejected(&setup, &(result, stager.inner), &expected, 1)?;
@@ -2480,6 +2492,7 @@ fn first_tick_event_type_is_bounded<B: RecordingBackend>() -> TestResult {
         &Authority::default(),
         &mut accepting.source,
         &mut stager,
+        &NoInterventionValuesV1,
         &mut GenericForksOnlyV1,
     );
     assert!(result.is_ok());
@@ -2506,6 +2519,7 @@ fn first_tick_event_type_is_bounded<B: RecordingBackend>() -> TestResult {
         &Authority::default(),
         &mut rejecting.source,
         &mut stager,
+        &NoInterventionValuesV1,
         &mut GenericForksOnlyV1,
     );
     assert_rejected(
@@ -2702,6 +2716,7 @@ macro_rules! admit_recording {
             &Authority::default(),
             &mut $setup.source,
             $stager,
+            &NoInterventionValuesV1,
             &mut GenericForksOnlyV1,
         )
     };
@@ -3236,6 +3251,7 @@ fn first_preflight_error_wins<B: RecordingBackend>() -> TestResult {
             &Authority::default(),
             &mut setup.source,
             &mut stager,
+            &NoInterventionValuesV1,
             &mut GenericForksOnlyV1,
         );
         assert_rejected(&setup, &(result, stager.inner), &peel.expected, 0)?;
@@ -3280,6 +3296,7 @@ fn preflight_follows_the_profile_and_precedes_the_store_reads<B: RecordingBacken
             &Authority::default(),
             &mut setup.source,
             &mut stager,
+            &NoInterventionValuesV1,
             &mut GenericForksOnlyV1,
         );
         assert_rejected(&setup, &(result, stager.inner), &expected, 0)?;
@@ -4015,6 +4032,7 @@ fn admit_steps<B: ClassifiedBackend>(
         &Authority::default(),
         &mut setup.source,
         &mut stager,
+        &NoInterventionValuesV1,
         &mut lender,
     );
     (result, lender.calls.len())

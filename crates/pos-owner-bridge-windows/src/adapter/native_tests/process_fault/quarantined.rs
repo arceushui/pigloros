@@ -172,7 +172,7 @@ fn observe_case(
     }
     let state = fixture
         .surface
-        .quarantined_fault_state()
+        .quarantined_fault_state(fixture.deadline)
         .map_err(|()| "quarantined owners not established")?;
     fixture
         .trace
@@ -187,7 +187,10 @@ fn observe_case(
         "competing admission changed quarantined owners"
     );
     assert_eq!(
-        fixture.surface.quarantined_fault_state().ok(),
+        fixture
+            .surface
+            .quarantined_fault_state(fixture.deadline)
+            .ok(),
         Some(state),
         "competing admission changed quarantined owners"
     );

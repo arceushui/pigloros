@@ -37,6 +37,7 @@ EXPECTED = {
         "workflow_dispatch": None,
     },
     "permissions": {"contents": "read"},
+    "env": {"RUSTUP_AUTO_INSTALL": "0"},
     "jobs": {
         "manifest-contract": {
             "runs-on": "ubuntu-24.04", "timeout-minutes": 5,

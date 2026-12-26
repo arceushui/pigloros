@@ -42,8 +42,8 @@ use pos_core::{
     SignedManifestSlotAdmissionReceiptV1, TimelineId, WorkloadProfileV1, WorldArtifactKindV1,
     WorldArtifactLeafInputV1, WorldArtifactLeafV1, WorldClosureBindingInputV1,
     WorldClosureBindingV1, WorldClosureCutCoordinateV1, WorldClosureReadLimitsV1,
-    WorldConsumerSetInputV1, WorldConsumerSetV1, WorldConsumerV1, WorldDependencyDirectoryV1,
-    WorldProducerV1, MAX_MANIFEST_OWNER_PLUGINS_V1,
+    WorldConsumerSetInputV1, WorldConsumerSetV1, WorldConsumerV1, WorldCutMeterIdentityV1,
+    WorldDependencyDirectoryV1, WorldProducerV1, MAX_MANIFEST_OWNER_PLUGINS_V1,
 };
 use pos_store::memory::MemoryStore;
 
@@ -285,7 +285,8 @@ const fn fidelity(level: u8, max_cpu_us: u32) -> FidelityBudgetV1 {
     }
 }
 
-fn budget(plugin_id: PluginId, profile: &[u8]) -> Fallible<ExecutableBudgetPolicyV1> {
+/// Every fixture budget names the meter profile that the fixture cut seals.
+fn budget(plugin_id: PluginId) -> Fallible<ExecutableBudgetPolicyV1> {
     let input = ExecutableBudgetPolicyInputV1 {
         revision: 1,
         workload_profile: WorkloadProfileV1::Interactive,
@@ -301,7 +302,7 @@ fn budget(plugin_id: PluginId, profile: &[u8]) -> Fallible<ExecutableBudgetPolic
             cpu_reservations_us: [100, 100, 100],
         }],
         accounting_semantics: 0,
-        execution_profile_hash: Hash::from_bytes(*blake3::hash(profile).as_bytes()),
+        worldcut_meter: WorldCutMeterIdentityV1::MeterProfile(hash(99)),
         max_pass_wall_duration_us: 1_000,
     };
     let budget = ExecutableBudgetPolicyV1::new(input)?;
@@ -318,7 +319,7 @@ fn policy_and_closure(plugin_id: PluginId, seed: u16) -> Fallible<PolicySource> 
     } else {
         Vec::new()
     };
-    let budget = budget(plugin_id, &profile)?;
+    let budget = budget(plugin_id)?;
     let policy = OutputPolicyV1::new(OutputPolicyInputV1 {
         plugin_id,
         plugin_version: "1.0.0".to_owned(),
@@ -1052,8 +1053,8 @@ fn assert_full_roster_deduplication(cut: &RecordedCut) -> TestResult {
 }
 
 /// The WDB1 holds the exact transitive closure: every recorded leaf's native
-/// children are recorded, each even-seed EBP1 names its own EPF1, RTP1 names
-/// the audience reference leaf and RLS1 names RTP1.
+/// children are recorded, each even-seed OPC1 names its own EPF1 and no EBP1
+/// has a child, RTP1 names the audience reference leaf and RLS1 names RTP1.
 fn assert_transitive_closure(cut: &RecordedCut) -> TestResult {
     let snapshot = &cut.admitted.snapshot;
     let leaves = cut.directory.leaves();
@@ -1066,12 +1067,17 @@ fn assert_transitive_closure(cut: &RecordedCut) -> TestResult {
     let rows = snapshot.catalog.as_input().rows.len();
     assert_eq!(profiles.len(), rows.div_ceil(2));
     let budgets = kind_leaves(leaves, WorldArtifactKindV1::ExecutableBudgetPolicy);
-    let mut budget_children: Vec<Hash> = budgets
-        .into_iter()
-        .flat_map(|budget| budget.as_input().child_node_hashes.iter().copied())
-        .collect();
-    budget_children.sort();
-    assert_eq!(budget_children, profiles);
+    assert!(budgets
+        .iter()
+        .all(|budget| budget.as_input().child_node_hashes.is_empty()));
+    let closure_children: BTreeSet<Hash> =
+        kind_leaves(leaves, WorldArtifactKindV1::OutputPolicyClosure)
+            .into_iter()
+            .flat_map(|closure| closure.as_input().child_node_hashes.iter().copied())
+            .collect();
+    assert!(profiles
+        .iter()
+        .all(|profile| closure_children.contains(profile)));
     let audience = member_leaf(snapshot, WorldArtifactKindV1::AudiencePolicy)?;
     let rtp1 = member_leaf(snapshot, WorldArtifactKindV1::RetentionPolicy)?;
     let rls1 = member_leaf(snapshot, WorldArtifactKindV1::RetentionLease)?;

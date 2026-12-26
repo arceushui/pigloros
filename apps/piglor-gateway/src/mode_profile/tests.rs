@@ -79,6 +79,7 @@ fn composition(addr: IpAddr) -> GatewayServeCompositionV1 {
         fork_admission_socket: None,
         ledger_source: None,
         network_grants: BTreeSet::new(),
+        listed_hosts: BTreeSet::new(),
     }
 }
 

@@ -184,6 +184,7 @@ mod served {
         body: Option<&str>,
     ) -> TestResult<(StatusCode, Value)> {
         let mut builder = Request::builder()
+            .header("host", "localhost")
             .method(method)
             .uri(uri)
             .header(ACTOR_ENTITY_HEADER, ACTOR)
