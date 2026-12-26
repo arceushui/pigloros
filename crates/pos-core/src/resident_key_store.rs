@@ -23,6 +23,10 @@ pub enum ResidentKeyStoreErrorV1 {
     Conflict,
     #[error("a person key row changes only with the key registry")]
     NeedsKeyRegistry,
+    #[error("the resident key is not a person key")]
+    NotPersonKey,
+    #[error("the person already has a key that isn't destroyed")]
+    PersonHasKey,
     #[error("resident key row is not stored")]
     NotFound,
     #[error("resident key state cannot move backwards")]
@@ -227,6 +231,9 @@ pub enum ResidentKeyAssignmentV1 {
     },
     PersonData {
         person: EntityId,
+        /// The epoch of the key in the key registry. The person and the epoch
+        /// name one row and one registry record.
+        epoch: u64,
     },
 }
 
@@ -267,7 +274,7 @@ impl ResidentKeyAssignmentV1 {
         match self {
             Self::PersonSpeech { person, .. }
             | Self::Memory { person, .. }
-            | Self::PersonData { person } => Some(person),
+            | Self::PersonData { person, .. } => Some(person),
             Self::Provenance { .. } | Self::RoomSpeech { .. } => None,
         }
     }
@@ -313,6 +320,9 @@ pub enum ResidentDestructionReasonV1 {
     GrantEnding(ResidentGrantRefV1),
     /// The noted end of the retention of the row's room.
     RetentionEnding(EntityId),
+    /// The deletion log names the row's person key: the digest of that entry,
+    /// which is the authorization of the key registry record.
+    LogEntry(Hash),
 }
 
 /// The debug form names the kind of reason and no id.
@@ -322,7 +332,104 @@ impl fmt::Debug for ResidentDestructionReasonV1 {
             Self::Erasure(_) => "Erasure(..)",
             Self::GrantEnding(_) => "GrantEnding(..)",
             Self::RetentionEnding(_) => "RetentionEnding(..)",
+            Self::LogEntry(_) => "LogEntry(..)",
         })
+    }
+}
+
+/// Why a person key is destroyed, with the authorization that the key registry
+/// records for it.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum ResidentPersonDestructionV1 {
+    /// A frozen erasure of the person, by its request, under the authorization
+    /// of the erasure's step.
+    Erasure {
+        request: ErasureReferenceV1,
+        authorization: Hash,
+    },
+    /// The deletion log names the key: the digest of that entry.
+    LogEntry(Hash),
+}
+
+/// The debug form names the kind of reason and no id or digest.
+impl fmt::Debug for ResidentPersonDestructionV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Erasure { .. } => "Erasure(..)",
+            Self::LogEntry(_) => "LogEntry(..)",
+        })
+    }
+}
+
+impl ResidentPersonDestructionV1 {
+    /// The reason that the key's row records.
+    #[must_use]
+    pub const fn reason(self) -> ResidentDestructionReasonV1 {
+        match self {
+            Self::Erasure { request, .. } => ResidentDestructionReasonV1::Erasure(request),
+            Self::LogEntry(digest) => ResidentDestructionReasonV1::LogEntry(digest),
+        }
+    }
+
+    /// The authorization that the key registry records.
+    #[must_use]
+    pub const fn authorization(self) -> Hash {
+        match self {
+            Self::Erasure { authorization, .. } => authorization,
+            Self::LogEntry(digest) => digest,
+        }
+    }
+}
+
+/// The state of a person key's registry record.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum ResidentPersonRecordStateV1 {
+    Active,
+    /// Its destruction has begun under this authorization.
+    DestructionPending(Hash),
+    Destroyed,
+}
+
+/// The debug form holds no authorization digest.
+impl fmt::Debug for ResidentPersonRecordStateV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Active => "Active",
+            Self::DestructionPending(_) => "DestructionPending(..)",
+            Self::Destroyed => "Destroyed",
+        })
+    }
+}
+
+impl ResidentPersonRecordStateV1 {
+    /// The state that the key's row has to be in.
+    #[must_use]
+    pub const fn key_state(self) -> ResidentKeyStateV1 {
+        match self {
+            Self::Active => ResidentKeyStateV1::Active,
+            Self::DestructionPending(_) => ResidentKeyStateV1::DestructionPending,
+            Self::Destroyed => ResidentKeyStateV1::Destroyed,
+        }
+    }
+}
+
+/// One key registry record of a person key.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct ResidentPersonRecordV1 {
+    /// None if the record's owner names no person.
+    pub person: Option<EntityId>,
+    pub epoch: u64,
+    pub state: ResidentPersonRecordStateV1,
+}
+
+/// The debug form names no person.
+impl fmt::Debug for ResidentPersonRecordV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResidentPersonRecordV1")
+            .field("epoch", &self.epoch)
+            .field("state", &self.state)
+            .finish_non_exhaustive()
     }
 }
 
@@ -588,6 +695,9 @@ impl fmt::Debug for ResidentStartQueryV1 {
 pub struct ResidentStartFactsV1 {
     /// The rows of the holder's keys in every state, ascending by key id.
     pub keys: Vec<ResidentKeyRowV1>,
+    /// The key registry record of each person key, for the Gateway's holder:
+    /// each has to have its row, and each person key row its record.
+    pub person_records: Vec<ResidentPersonRecordV1>,
     /// The holder's noted files, the last noted one first.
     pub files: Vec<ResidentNotedFileV1>,
     /// Every frozen erasure.
@@ -609,6 +719,7 @@ impl fmt::Debug for ResidentStartFactsV1 {
         formatter
             .debug_struct("ResidentStartFactsV1")
             .field("keys", &self.keys.len())
+            .field("person_records", &self.person_records.len())
             .field("files", &self.files.len())
             .field("erasures", &self.erasures.len())
             .field("ended_grants", &self.ended_grants.len())
@@ -684,7 +795,8 @@ pub trait ResidentKeyStorePortV1 {
     ///
     /// # Errors
     /// Returns [`ResidentKeyStoreErrorV1::ZeroId`] for a key id of zeros,
-    /// [`ResidentKeyStoreErrorV1::NeedsKeyRegistry`] for a person key,
+    /// [`ResidentKeyStoreErrorV1::NeedsKeyRegistry`] for a person key, which
+    /// [`Self::assign_resident_person_key`] assigns,
     /// [`ResidentKeyStoreErrorV1::Conflict`] for a key id that was accepted
     /// before, also if its row is erased since,
     /// [`ResidentKeyStoreErrorV1::RetentionEnded`] for a room whose retention
@@ -751,13 +863,93 @@ pub trait ResidentKeyStorePortV1 {
 
     /// Erase the row of a destroyed key. A missing row stays missing.
     ///
-    /// The store goes on knowing that the key id was accepted.
+    /// The store goes on knowing that the key id was accepted. A person key's
+    /// row stays as long as its key registry record.
     ///
     /// # Errors
     /// Returns [`ResidentKeyStoreErrorV1::NeedsKeyRegistry`] for a person key
     /// and [`ResidentKeyStoreErrorV1::NotDestroyed`] for a row in another
     /// state.
     fn erase_resident_key(&mut self, key_id: [u8; 16]) -> Result<(), ResidentKeyStoreErrorV1>;
+
+    /// Store the row of a newly assigned person key together with its key
+    /// registry record, and return the key's epoch.
+    ///
+    /// The epoch is the next one of the person in the key registry, and
+    /// `material_digest` is the key's fingerprint there. A person key is never
+    /// kept out of the copy. `highest_time_read` is as for
+    /// [`Self::assign_resident_key`].
+    ///
+    /// # Errors
+    /// Returns [`ResidentKeyStoreErrorV1::ZeroId`] for a key id or person of
+    /// zeros, [`ResidentKeyStoreErrorV1::Conflict`] for a key id that was
+    /// accepted before or a fingerprint that the registry has,
+    /// [`ResidentKeyStoreErrorV1::TimeNotRead`] and
+    /// [`ResidentKeyStoreErrorV1::ErasedSince`] as for a room's key and
+    /// [`ResidentKeyStoreErrorV1::PersonHasKey`] while a key of the person
+    /// isn't destroyed, also one that is pending.
+    fn assign_resident_person_key(
+        &mut self,
+        key_id: [u8; 16],
+        person: EntityId,
+        material_digest: Hash,
+        highest_time_read: WallTime,
+    ) -> Result<u64, ResidentKeyStoreErrorV1>;
+
+    /// Make a person key and its registry record `destruction-pending`, and
+    /// keep the reason in the row.
+    ///
+    /// An erasure has to cover the key as it covers a room's. The store can't
+    /// read the deletion log, so it takes the digest of a log entry as it is
+    /// and records it as the authorization. Naming the same reason and
+    /// authorization again changes nothing.
+    ///
+    /// # Errors
+    /// Returns [`ResidentKeyStoreErrorV1::NotFound`] without a row,
+    /// [`ResidentKeyStoreErrorV1::NotPersonKey`] for another key,
+    /// [`ResidentKeyStoreErrorV1::Damaged`] if the row and the record differ,
+    /// [`ResidentKeyStoreErrorV1::Conflict`] for a row with another reason or
+    /// a record with another authorization,
+    /// [`ResidentKeyStoreErrorV1::BackwardState`] for a row that was destroyed
+    /// without a reason and [`ResidentKeyStoreErrorV1::NoDestructionReason`]
+    /// for an erasure that does not cover the key.
+    fn begin_resident_person_key_destruction(
+        &mut self,
+        key_id: [u8; 16],
+        destruction: ResidentPersonDestructionV1,
+    ) -> Result<(), ResidentKeyStoreErrorV1>;
+
+    /// Record a `destruction-pending` person key and its registry record as
+    /// `destroyed`, under the authorization that the record has. A destroyed
+    /// key stays as it is.
+    ///
+    /// # Errors
+    /// Returns [`ResidentKeyStoreErrorV1::NotFound`] without a row,
+    /// [`ResidentKeyStoreErrorV1::NotPersonKey`] for another key,
+    /// [`ResidentKeyStoreErrorV1::Damaged`] if the row and the record differ
+    /// and [`ResidentKeyStoreErrorV1::NoDestructionReason`] for an active key.
+    fn finish_resident_person_key_destruction(
+        &mut self,
+        key_id: [u8; 16],
+    ) -> Result<(), ResidentKeyStoreErrorV1>;
+
+    /// Record a person key as lost, and its row and registry record as
+    /// `destroyed`.
+    ///
+    /// The record goes through both steps of a destruction, under the digest
+    /// of the lost key, or under the authorization that a pending record
+    /// already has. Recording it again changes nothing.
+    ///
+    /// # Errors
+    /// Returns [`ResidentKeyStoreErrorV1::NotFound`] without a row,
+    /// [`ResidentKeyStoreErrorV1::NotPersonKey`] for another key,
+    /// [`ResidentKeyStoreErrorV1::Damaged`] if the row and the record differ
+    /// and [`ResidentKeyStoreErrorV1::BackwardState`] for a row that was
+    /// destroyed on purpose.
+    fn record_resident_person_key_lost(
+        &mut self,
+        key_id: [u8; 16],
+    ) -> Result<(), ResidentKeyStoreErrorV1>;
 
     /// The row of one key.
     ///

@@ -239,6 +239,7 @@ fn crash_at(wanted: Step) -> Hook {
 fn store_with(keys: Vec<ResidentKeyRowV1>) -> ResidentStartFactsV1 {
     ResidentStartFactsV1 {
         keys,
+        person_records: Vec::new(),
         files: Vec::new(),
         erasures: Vec::new(),
         ended_grants: Vec::new(),

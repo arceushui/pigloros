@@ -352,6 +352,7 @@ pub use resident_key_store::{
     ResidentFileNoteV1, ResidentGrantRefV1, ResidentGrantStandingV1, ResidentHolderV1,
     ResidentKeyAssignmentV1, ResidentKeyRowV1, ResidentKeyStateV1, ResidentKeyStoreErrorV1,
     ResidentKeyStorePortV1, ResidentLogGrantV1, ResidentLoggedErasureV1, ResidentNotedFileV1,
+    ResidentPersonDestructionV1, ResidentPersonRecordStateV1, ResidentPersonRecordV1,
     ResidentRecordV1, ResidentRepeatNoteV1, ResidentRepeatV1, ResidentRetentionEndV1,
     ResidentRoleV1, ResidentStartActionsV1, ResidentStartFactsV1, ResidentStartQueryV1,
     ResidentStoredErasureV1, ResidentWithdrawnV1,

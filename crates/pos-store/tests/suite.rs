@@ -96,6 +96,7 @@ mod owner_store_installation_public;
 mod owntracks_enrollment;
 #[cfg(feature = "sqlite")]
 mod owntracks_ingress;
+mod person_key_rows;
 #[cfg(feature = "sqlite")]
 mod pipeline_admission;
 mod plugin_trust_registry_sqlite_evaluation_public;
