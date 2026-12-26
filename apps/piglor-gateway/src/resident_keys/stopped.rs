@@ -31,10 +31,10 @@ const ROLES: [ResidentRoleV1; 4] = [
     ResidentRoleV1::Memory,
 ];
 
-const PUT_CREDENTIAL_IN_PLACE: &str =
+pub(super) const PUT_CREDENTIAL_IN_PLACE: &str =
     "The new credential has to be put in place before the Gateway starts; the script does that.";
 
-fn config(
+pub(super) fn config(
     host: &ResidentHostV1<'_>,
     database: Option<&str>,
     second_place: Option<&Path>,
@@ -51,7 +51,7 @@ fn config(
 
 /// Opens the Gateway's database as an offline writer. The lock lives as long
 /// as the returned guard.
-fn open_database(
+pub(super) fn open_database(
     database: &str,
 ) -> Result<(GatewayModeStoreLockV1, SqliteStore), ResidentCommandErrorV1> {
     existing_database(database)?;
@@ -106,7 +106,7 @@ fn change<T>(
     act(&mut holder, &noted)
 }
 
-fn required_key(
+pub(super) fn required_key(
     host: &ResidentHostV1<'_>,
     old_allowed: bool,
 ) -> Result<FileKey, ResidentCommandErrorV1> {
@@ -119,11 +119,11 @@ const fn is_switched_on(facts: &ResidentFileFactsV1) -> bool {
 }
 
 /// The 32 hexadecimal digits of a file id.
-fn file_id_text(file_id: [u8; 16]) -> String {
+pub(super) fn file_id_text(file_id: [u8; 16]) -> String {
     format!("{:032x}", u128::from_be_bytes(file_id))
 }
 
-fn checking_key_text(checking_key: ResidentCheckingKeyV1) -> String {
+pub(super) fn checking_key_text(checking_key: ResidentCheckingKeyV1) -> String {
     ResidentSignerTextV1 {
         holder: ResidentHolderV1::Gateway,
         checking_key,
@@ -140,23 +140,29 @@ pub(super) fn finished(run: &ResidentFinishedV1, switched_on: bool) -> ResidentO
     } else {
         ("An earlier starting again", RESIDENT_EARLIER_RUN_EXIT_CODE)
     };
+    let report = finished_report(run, what, run.restore.is_none() && !switched_on);
+    ResidentOutcomeV1 { report, exit_code }
+}
+
+/// Names the key file that an earlier run of `what` wrote. `lost_keys` says
+/// that the database may not have recorded the keys that the file lacks.
+pub(super) fn finished_report(run: &ResidentFinishedV1, what: &str, lost_keys: bool) -> String {
     let written = run
         .time
         .map_or_else(|| "at an unknown time".to_owned(), resident_utc_text);
     let checking_key = run.checking_key.map_or_else(String::new, |checking_key| {
         format!("Checking key: {}\n", checking_key_text(checking_key))
     });
-    let lost_keys = if run.restore.is_none() && !switched_on {
+    let lost_keys = if lost_keys {
         "If the next start is refused for lost keys, start again once more, which records them.\n"
     } else {
         ""
     };
-    let report = format!(
+    format!(
         "{what} had written the key file under the new file key. It is on disk now.\nKey file: id {}, number {}, written {written}.\n{checking_key}{lost_keys}{PUT_CREDENTIAL_IN_PLACE}",
         file_id_text(run.file_id),
         run.number,
-    );
-    ResidentOutcomeV1 { report, exit_code }
+    )
 }
 
 /// What switching on needs to know of the database.
@@ -185,6 +191,32 @@ fn switch_on_facts(database: &str) -> Result<SwitchOnFacts, ResidentCommandError
         .ok_or(ResidentCommandErrorV1::Database)
 }
 
+/// What [`finish_unless_restored`] found.
+pub(super) struct Earlier {
+    /// What opening the key file with the new file key answered before.
+    there: Result<ResidentFileFactsV1, ResidentKeyErrorV1>,
+    /// The earlier run that was finished, if one wrote the key file.
+    pub(super) run: Option<ResidentFinishedV1>,
+}
+
+/// Finishes an earlier run that wrote the key file under the new file key,
+/// but refuses while that run was a restore that isn't finished.
+pub(super) fn finish_unless_restored(
+    key_file: &dyn Fn() -> ResidentKeyConfigV1,
+    key: &FileKey,
+) -> Result<Earlier, ResidentCommandErrorV1> {
+    let there = ResidentKeyHolder::open(key_file(), key.clone()).map(|holder| holder.facts());
+    // A file that can't be looked at now isn't finished unseen.
+    if matches!(there, Err(ResidentKeyErrorV1::Busy)) {
+        return Err(ResidentKeyErrorV1::Busy.into());
+    }
+    if there.as_ref().is_ok_and(|facts| facts.just_restored) {
+        return Err(ResidentCommandErrorV1::RestoreUnfinished);
+    }
+    let run = ResidentKeyHolder::finish_earlier_run(key_file(), key)?;
+    Ok(Earlier { there, run })
+}
+
 /// The program's step of switching resident keys on: finishes an earlier run,
 /// or writes the first key file under the new file key.
 pub(super) fn switch_on(
@@ -194,22 +226,13 @@ pub(super) fn switch_on(
     let key = file_key(host.credential_directory, true)?
         .ok_or(ResidentCommandErrorV1::NoNewCredential)?;
     let config = || config(host, Some(database), None);
-    let opened = ResidentKeyHolder::open(config(), key.clone());
-    // A file that can't be looked at now isn't finished unseen.
-    if let Err(busy @ ResidentKeyErrorV1::Busy) = &opened {
-        return Err((*busy).into());
-    }
-    let no_file = matches!(opened, Err(ResidentKeyErrorV1::Missing));
-    let there = opened.ok().map(|holder| holder.facts());
-    if there.as_ref().is_some_and(|facts| facts.just_restored) {
-        return Err(ResidentCommandErrorV1::RestoreUnfinished);
-    }
-    let run = ResidentKeyHolder::finish_earlier_run(config(), &key)?;
+    let Earlier { there, run } = finish_unless_restored(&config, &key)?;
+    let no_file = matches!(there, Err(ResidentKeyErrorV1::Missing));
     let facts = switch_on_facts(database)?;
     if let Some(run) = run {
         // A starting again may leave a file like a new one, but not a
         // database that assigns no key.
-        let switched_on = !facts.assigns && there.as_ref().is_some_and(is_switched_on);
+        let switched_on = !facts.assigns && there.as_ref().is_ok_and(is_switched_on);
         return Ok(finished(&run, switched_on));
     }
     // A file that is there is refused by the writing of a new one instead.

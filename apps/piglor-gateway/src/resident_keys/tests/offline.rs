@@ -22,7 +22,7 @@ const TYPE_IT: &str = "Type the private recovery key (spaces don't matter): ";
 const PRESS_ENTER: &str = "Press Enter when you have written it down. ";
 
 /// What the operator types at a prompt.
-enum Typed {
+pub(super) enum Typed {
     Line(String),
     /// The private key that was shown, as it was shown.
     Shown,
@@ -31,8 +31,8 @@ enum Typed {
 }
 
 /// A terminal that keeps what it shows and types what a test says.
-struct Script {
-    shown: Vec<String>,
+pub(super) struct Script {
+    pub(super) shown: Vec<String>,
     typed: VecDeque<Typed>,
     broken: bool,
     /// How many texts are shown before the terminal is gone.
@@ -40,7 +40,7 @@ struct Script {
 }
 
 impl Script {
-    fn new(typed: impl IntoIterator<Item = Typed>) -> Self {
+    pub(super) fn new(typed: impl IntoIterator<Item = Typed>) -> Self {
         Self {
             shown: Vec::new(),
             typed: typed.into_iter().collect(),

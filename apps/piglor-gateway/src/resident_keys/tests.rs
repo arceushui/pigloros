@@ -1,6 +1,7 @@
 //! The commands of a host, their arguments, and what they say.
 
 mod offline;
+mod recovery;
 mod status_file;
 mod terminal;
 
@@ -615,6 +616,14 @@ fn a_command_takes_only_the_credential_of_its_unit() -> TestResult {
         (1, refused.to_owned())
     );
 
+    // Beside a new file key the old one is read too.
+    let fixture = Fixture::new()?;
+    fixture.credential(OLD_CREDENTIAL, &[1; 31])?;
+    assert_eq!(
+        fixture.refused(&["switch-on", &fixture.database()?])?,
+        (1, refused.to_owned())
+    );
+
     for wrong in [&KEY[..31], &[7; 33][..]] {
         let fixture = Fixture::new()?;
         fixture.credential(CREDENTIAL, wrong)?;
@@ -644,7 +653,7 @@ fn a_command_without_a_credential_says_so() -> TestResult {
         fixture.refused(&["switch-on", &fixture.database()?])?,
         (
             1,
-            "The unit has no new resident key credential. Run switch-on through its script, which makes one.".to_owned()
+            "The unit has no new resident key credential. Run the command through its script, which makes one.".to_owned()
         )
     );
     fs::remove_dir(fixture.credentials.path())?;
@@ -1237,6 +1246,12 @@ fn every_command_of_a_host_has_its_own_unit() -> TestResult {
         (
             &["change-recovery-key", "/db", &public_key],
             "change-recovery-key",
+        ),
+        (&["confirm-database", "/db"], "confirm-database"),
+        (&["start-again", "/db"], "start-again"),
+        (
+            &["start-again-without-old-file", "/db"],
+            "start-again-without-old-file",
         ),
     ] {
         let command = ResidentStoppedCommandV1::parse(

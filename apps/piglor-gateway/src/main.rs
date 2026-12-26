@@ -55,7 +55,7 @@ use piglor_gateway::resident_keys::terminal::ResidentTtyV1;
 #[cfg(target_os = "linux")]
 use piglor_gateway::resident_keys::{
     ResidentCommandErrorV1, ResidentHostV1, ResidentKeyCommandV1, ResidentOutcomeV1,
-    ResidentStoppedCommandV1, RESIDENT_STATE_DIRECTORY,
+    ResidentRestoreCommandV1, RESIDENT_STATE_DIRECTORY,
 };
 use piglor_gateway::startup::{
     announce_listening, bound_router, open_recovered_erasure_host, shutdown_or_stale,
@@ -330,9 +330,20 @@ fn run_resident_keys(
     credential_directory: Option<OsString>,
 ) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
     match ResidentKeyCommandV1::parse(arguments)? {
-        ResidentKeyCommandV1::Stopped(command) => {
-            run_resident_keys_on_host(&command, credential_directory)
-        }
+        ResidentKeyCommandV1::Stopped(command) => on_resident_host(
+            command.credential_directory(),
+            credential_directory,
+            |host| command.execute(host, WallTime::now()),
+        ),
+        ResidentKeyCommandV1::Restore(command) => on_resident_host(
+            ResidentRestoreCommandV1::CREDENTIAL_DIRECTORY,
+            credential_directory,
+            |host| {
+                let mut terminal =
+                    ResidentTtyV1::new(std::io::stdin().as_fd(), std::io::stdout().as_fd());
+                command.execute(host, terminal.as_mut(), WallTime::now())
+            },
+        ),
         ResidentKeyCommandV1::Offline(command) => {
             let mut terminal =
                 ResidentTtyV1::new(std::io::stdin().as_fd(), std::io::stdout().as_fd());
@@ -341,23 +352,22 @@ fn run_resident_keys(
     }
 }
 
+/// Runs a command against the host's fixed paths, if its credential directory
+/// is that of its own unit.
 #[cfg(target_os = "linux")]
-fn run_resident_keys_on_host(
-    command: &ResidentStoppedCommandV1,
+fn on_resident_host(
+    unit_directory: &'static str,
     credential_directory: Option<OsString>,
+    run: impl FnOnce(&ResidentHostV1<'_>) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1>,
 ) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
-    let credentials =
-        credential_directory_from(credential_directory, command.credential_directory())
-            .or(Err(ResidentCommandErrorV1::WrongUnit))?;
-    command.execute(
-        &ResidentHostV1 {
-            credential_directory: &credentials,
-            state_directory: Path::new(RESIDENT_STATE_DIRECTORY),
-            status_file: Path::new(RESIDENT_STATUS_FILE),
-            binding_note: Path::new(RESIDENT_BINDING_NOTE),
-        },
-        WallTime::now(),
-    )
+    let credentials = credential_directory_from(credential_directory, unit_directory)
+        .or(Err(ResidentCommandErrorV1::WrongUnit))?;
+    run(&ResidentHostV1 {
+        credential_directory: &credentials,
+        state_directory: Path::new(RESIDENT_STATE_DIRECTORY),
+        status_file: Path::new(RESIDENT_STATUS_FILE),
+        binding_note: Path::new(RESIDENT_BINDING_NOTE),
+    })
 }
 
 /// Run an offline operator-record command, `owntracks` or
@@ -2044,6 +2054,22 @@ mod tests {
         assert_eq!(
             run(&["status"], Some(status)),
             words(ResidentCommandErrorV1::NoCredential)
+        );
+        let restore_unit = ResidentRestoreCommandV1::CREDENTIAL_DIRECTORY;
+        let checking_key = pos_crypto::resident::text::ResidentSignerTextV1 {
+            holder: pos_core::ResidentHolderV1::Gateway,
+            checking_key: pos_crypto::resident::keys::ResidentSigningSeedV1::from_bytes([3; 32])
+                .checking_key(),
+        }
+        .to_text();
+        let restore = ["restore", "/db", "/place", &checking_key, "none"];
+        assert_eq!(
+            run(&restore, Some(status)),
+            words(ResidentCommandErrorV1::WrongUnit)
+        );
+        assert_eq!(
+            run(&restore, Some(restore_unit)),
+            words(ResidentCommandErrorV1::NoNewCredential)
         );
         // Refused for want of a terminal or, run on one, for its path.
         let offline = run(&["make-recovery-key", "/absent/key"], None);

@@ -143,18 +143,40 @@ pub(super) fn open_copy(
 ) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
     let (copy_name, enter) = words_of(signer.holder);
     let bytes = read_copy(copy).or(Err(ResidentCommandErrorV1::CopyFile(copy_name)))?;
-    // The copy is checked before the private key is asked for.
-    let header = verify_resident_copy_v1(&bytes, signer.holder, signer.checking_key)
-        .or(Err(ResidentCommandErrorV1::NotThatCopy))?;
-    let key = typed_key(terminal, |key| {
-        key.public_key().id() == header.recovery_key_id
-    })?
-    .ok_or(ResidentCommandErrorV1::WrongRecoveryKey)?;
+    let key = key_of_copy(&bytes, signer, terminal)?;
     open_resident_copy_v1(&bytes, signer.holder, signer.checking_key, &key)
         // A copy that opens has a check code.
         .and_then(|shared| shared.check_code.ok_or(ResidentErrorV1::InvalidField))
         .map(|check_code| check_code_report(signer.holder, check_code, enter))
         .map_err(ResidentCommandErrorV1::CopyNotOpened)
+}
+
+/// The private recovery key that the copy in the second place `directory` is
+/// sealed to, typed at the terminal.
+pub(super) fn key_of_place(
+    directory: &Path,
+    signer: ResidentSignerTextV1,
+    terminal: &mut dyn ResidentTerminalV1,
+) -> Result<ResidentRecoveryKeyV1, ResidentCommandErrorV1> {
+    let (copy_name, _) = words_of(signer.holder);
+    read_copy(&directory.join(copy_name))
+        .or(Err(ResidentCommandErrorV1::CopyFile(copy_name)))
+        .and_then(|bytes| key_of_copy(&bytes, signer, terminal))
+}
+
+/// The private key of a copy, typed at most three times. The copy is checked
+/// before the key is asked for.
+fn key_of_copy(
+    bytes: &[u8],
+    signer: ResidentSignerTextV1,
+    terminal: &mut dyn ResidentTerminalV1,
+) -> Result<ResidentRecoveryKeyV1, ResidentCommandErrorV1> {
+    let header = verify_resident_copy_v1(bytes, signer.holder, signer.checking_key)
+        .or(Err(ResidentCommandErrorV1::NotThatCopy))?;
+    typed_key(terminal, |key| {
+        key.public_key().id() == header.recovery_key_id
+    })?
+    .ok_or(ResidentCommandErrorV1::WrongRecoveryKey)
 }
 
 /// The name of a holder's copy, and how its check code is entered.
