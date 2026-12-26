@@ -42,6 +42,7 @@ mod conformance_withdrawal;
 pub mod counterfactual;
 mod execution_profile;
 mod execution_profile_rules;
+mod export_replay;
 mod non_interference;
 mod non_interference_report;
 mod plugin_trust_bridge;
@@ -166,6 +167,11 @@ pub use execution_profile_rules::{
     AIR_GAPPED_CLOSURE_PREFIX_V1, BUDGET_DIGEST_DOMAIN_V1, CLASSIFICATION_BUNDLE_PREFIX_V1,
     EVALUATOR_IDENTITY_DOMAIN_V1, EVALUATOR_IDENTITY_PREFIX_V1, FAILURE_POLICY_PREFIX_V1,
     NUMERIC_DIGEST_DOMAIN_V1, SCHEDULER_DIGEST_DOMAIN_V1, UNKNOWN_EDGE_POLICY_PREFIX_V1,
+};
+pub use export_replay::{
+    execute_export_replay_v1, export_manifest_signature_invalid, export_timeline_result_v1,
+    ExportReplayInputV1, ExportResultDisclosureV1, ExportTimelineResultErrorV1,
+    ExportTimelineResultV1, NO_SCENARIO_ROOM_DIGEST_V1, NO_SCHEDULER_DIGEST_V1,
 };
 pub use non_interference::{
     execute_non_interference_pair, execute_wave8_non_interference_matrix,
