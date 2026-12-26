@@ -77,8 +77,10 @@ sign-conformance-report public-key --key local-bundle.pem
 
 On Unix a key file is readable and writable by its owner alone. On Windows it gets the access
 rights of its folder, so keep it in a folder only you can read. The line `public-key <hex>` above
-the PEM is what refuses a damaged file, so keep it; an encrypted Ed25519 key that OpenSSL wrote,
-without the line, is read without that check.
+the PEM is what refuses a damaged file, so the tool reads no key file without it: OpenSSL can read
+these files, but the tool does not read one that OpenSSL wrote. It also refuses a file larger than
+4096 bytes, and one that asks for another key derivation than scrypt with N from 2^14 to 2^17, r 8
+and p from 1 to 16.
 
 A key file may instead hold one Ed25519 seed as 64 lowercase hex digits, as the fixtures above do.
 `sign-erasure-bundle` does not take one.
@@ -130,7 +132,8 @@ epoch after it.
 ### Revoking a bundle key
 
 `--revoked-key-id erasure-bundle/NAME` revokes that bundle root in the new record, and every later
-record keeps the revocation. Once the record is installed, the Local erasure loader refuses every
+record keeps the revocation. `NAME` must be a bundle root of the `--previous` record; any other
+name is refused. Once the record is installed, the Local erasure loader refuses every
 bundle the root signed. The root stays in the record, so its key cannot come back under another
 name, and `--bundle-root` cannot name the revoked key id. To replace the key, make a new one and add
 its root under a new name, in the same record:
@@ -154,9 +157,10 @@ same way.
 
 `sign-erasure-bundle` signs the ELB1 that
 [`provision-local-erasure`](../../../apps/piglor-gateway/README.md#local-erasure-authority) wrote
-into its ELB1S, with the bundle key of that VM. It takes an encrypted key file only and prints
-`signed <issued_by> <public key>`. It does not read the TPS1: check that the two are the root the
-installed record holds.
+into its ELB1S, with the bundle key of that VM. It takes an encrypted key file only. Before it asks
+for the passphrase it shows the `issued_by`, `signer_key_id`, store identity and expiry of the ELB1:
+check them before you type it. It prints `signed <issued_by> <public key>`. It does not read the
+TPS1: check that the two are the root the installed record holds.
 
 ```text
 sign-conformance-report sign-erasure-bundle --bundle local-erasure-bundle.elb1 \

@@ -3,8 +3,11 @@
 //! A key file is a PKCS#8 `ENCRYPTED PRIVATE KEY` PEM: PBES2 with scrypt (N 2^14, r 8, p 5) and
 //! AES-256-CBC, which OpenSSL 3 reads. One line before the PEM, `public-key <hex>`, names the key
 //! the file holds. The cipher does not authenticate the file, so that line is what refuses a
-//! damaged file that still decrypts. A file without it, such as one OpenSSL wrote, is read
-//! without that check.
+//! damaged file that still decrypts, and a file without it is refused. A key file that OpenSSL
+//! wrote has no such line and is not read.
+//!
+//! The scrypt cost a file names is computed only within bounds: N a power of two from 2^14 to
+//! 2^17, r 8 and p from 1 to 16.
 //!
 //! Every passphrase is read through a [`PassphrasePromptV1`] of the caller and is zeroized when
 //! dropped.
@@ -12,7 +15,7 @@
 use crate::{decode_hex_digest, hex_digest};
 use ed25519::pkcs8::{EncodePrivateKey as _, KeypairBytes};
 use ed25519_dalek::{Signer as _, SigningKey};
-use pkcs8::pkcs5::{pbes2, scrypt};
+use pkcs8::pkcs5::{pbes2, scrypt, EncryptionScheme};
 use pkcs8::{EncryptedPrivateKeyInfoRef, LineEnding, PrivateKeyInfoRef, SecretDocument};
 use pos_core::{
     local_erasure_bundle_signing_message_v1, ErasureErrorV1, LocalErasureBundleSignatureV1,
@@ -31,6 +34,7 @@ const PUBLIC_KEY_LINE: &str = "public-key ";
 const SCRYPT_LOG_N: u8 = 14;
 const SCRYPT_R: u32 = 8;
 const SCRYPT_P: u32 = 5;
+const SCRYPT_MAX_P: u16 = 16;
 
 /// Shows the prompt it is given and returns the passphrase typed at it.
 pub type PassphrasePromptV1<'a> = dyn FnMut(&str) -> std::io::Result<Zeroizing<String>> + 'a;
@@ -47,10 +51,17 @@ pub enum OwnerKeyErrorV1 {
     /// A new passphrase was not typed the same way twice.
     #[error("the two passphrases differ")]
     PassphraseMismatch,
+    /// The file is longer than [`MAX_KEY_FILE_BYTES_V1`].
+    #[error("the key file is larger than {} bytes", MAX_KEY_FILE_BYTES_V1)]
+    TooLarge,
+    /// The encrypted key is not preceded by the line that names its public key.
+    #[error("the key file has no `public-key <hex>` line before its encrypted key")]
+    NoPublicKeyLine,
     /// The file holds no encrypted private key.
     #[error("not an encrypted private key file")]
     NotEncrypted,
-    /// The passphrase does not open the file, or the file is damaged.
+    /// The passphrase does not open the file, the file is damaged or it asks for a key
+    /// derivation that is not this tool's.
     #[error("wrong passphrase or damaged key file")]
     Unopenable,
     /// No random bytes or no encryption could be had.
@@ -123,28 +134,35 @@ fn sealed_pem(
 
 /// The key of the encrypted key file `file`, opened with the passphrase `ask` returns.
 ///
-/// The passphrase is asked for only once the file has been read as an encrypted private key.
+/// The passphrase is asked for only once the file has been read as an encrypted private key whose
+/// cost is within bounds.
 ///
 /// # Errors
-/// Returns a refusal for a file that holds no encrypted private key, a failed prompt, a wrong
-/// passphrase or a damaged file.
+/// Returns a refusal for a file that is too large, holds no encrypted private key or lacks its
+/// public key line, a failed prompt, a wrong passphrase or a damaged file.
 pub fn open_key_file_v1(
     file: &[u8],
     ask: &mut PassphrasePromptV1<'_>,
 ) -> Result<SigningKey, OwnerKeyErrorV1> {
+    if file.len() > MAX_KEY_FILE_BYTES_V1 {
+        return Err(OwnerKeyErrorV1::TooLarge);
+    }
     let (preamble, pem) = std::str::from_utf8(file)
         .ok()
         .and_then(|text| text.find(PEM_BEGIN).map(|start| text.split_at(start)))
         .ok_or(OwnerKeyErrorV1::NotEncrypted)?;
     let named = named_public_key(preamble)?;
     let (_, document) = SecretDocument::from_pem(pem).map_err(unopenable)?;
-    let sealed = EncryptedPrivateKeyInfoRef::try_from(document.as_bytes()).map_err(unopenable)?;
+    let sealed = EncryptedPrivateKeyInfoRef::try_from(document.as_bytes())
+        .ok()
+        .filter(|sealed| is_bounded_scrypt(&sealed.encryption_algorithm))
+        .ok_or(OwnerKeyErrorV1::Unopenable)?;
     let passphrase = ask("Passphrase: ")?;
     sealed
         .decrypt(passphrase.as_bytes())
         .ok()
         .and_then(|plain| signing_key(&plain))
-        .filter(|key| named.is_none_or(|named| named == key.verifying_key().to_bytes()))
+        .filter(|key| named == key.verifying_key().to_bytes())
         .ok_or(OwnerKeyErrorV1::Unopenable)
 }
 
@@ -152,17 +170,26 @@ fn unopenable<E>(_: E) -> OwnerKeyErrorV1 {
     OwnerKeyErrorV1::Unopenable
 }
 
-/// The public key the text before the PEM names, or `None` when there is no such text.
-fn named_public_key(preamble: &str) -> Result<Option<[u8; 32]>, OwnerKeyErrorV1> {
-    if preamble.is_empty() {
-        return Ok(None);
-    }
+/// Whether `scheme` is PBES2 with scrypt at a cost this side of the bounds, so that computing it
+/// neither fails nor takes the memory or time of the machine.
+fn is_bounded_scrypt(scheme: &EncryptionScheme) -> bool {
+    scheme
+        .pbes2()
+        .and_then(|parameters| parameters.kdf.scrypt())
+        .is_some_and(|cost| {
+            matches!(cost.cost_parameter, 0x4000 | 0x8000 | 0x1_0000 | 0x2_0000)
+                && u32::from(cost.block_size) == SCRYPT_R
+                && (1..=SCRYPT_MAX_P).contains(&cost.parallelization)
+        })
+}
+
+/// The public key the line before the PEM names.
+fn named_public_key(preamble: &str) -> Result<[u8; 32], OwnerKeyErrorV1> {
     preamble
         .trim_end()
         .strip_prefix(PUBLIC_KEY_LINE)
         .and_then(decode_hex_digest)
-        .map(Some)
-        .ok_or(OwnerKeyErrorV1::Unopenable)
+        .ok_or(OwnerKeyErrorV1::NoPublicKeyLine)
 }
 
 fn signing_key(plain: &SecretDocument) -> Option<SigningKey> {

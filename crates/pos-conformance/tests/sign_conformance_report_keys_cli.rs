@@ -6,8 +6,8 @@ use crate::support::publication_fixture::{hex, Sandbox};
 use crate::support::TestResult;
 use ed25519::pkcs8::{EncodePrivateKey as _, KeypairBytes, PublicKeyBytes};
 use ed25519_dalek::{Signature, SigningKey, Verifier as _};
-use pkcs8::pkcs5::pbes2;
-use pkcs8::{LineEnding, PrivateKeyInfoRef, SecretDocument};
+use pkcs8::pkcs5::{pbes2, scrypt};
+use pkcs8::{EncryptedPrivateKeyInfoRef, LineEnding, PrivateKeyInfoRef, SecretDocument};
 use pos_conformance::{
     draft_execution_profile_bytes_v1, draft_trust_policy_snapshot_bytes_v1, encrypted_key_file_v1,
     new_passphrase_v1, open_key_file_v1, sign_erasure_bundle_v1, OwnerKeyErrorV1,
@@ -279,6 +279,9 @@ fn a_new_passphrase_is_typed_twice_alike_and_is_not_empty() -> TestResult {
         &on_terminal(&sandbox, &arguments, &[""])?,
         "refused: the passphrase is empty\n",
     );
+    let nowhere = without_terminal(&sandbox, &["generate-key"], "")?;
+    assert_eq!(nowhere.code, Some(2));
+    assert_eq!(nowhere.stderr, "usage: --out is required exactly once\n");
     assert_eq!(names(&sandbox)?, Vec::<String>::new());
     Ok(())
 }
@@ -349,13 +352,30 @@ const SIGN: [&str; 7] = [
     "bundle.elb1s",
 ];
 
+/// What `sign-erasure-bundle` shows of [`bundle`] before it asks for the passphrase.
+fn shown() -> String {
+    format!(
+        "issued_by erasure-bundle/vm1\nsigner_key_id {}\nstore_identity {}\n\
+         expiry 0 (Unix seconds; 0 never expires)\n",
+        local_erasure_signer_key_id_v1(&key(9).verifying_key().to_bytes()),
+        hex(&[2; 32])
+    )
+}
+
 #[test]
 fn an_erasure_bundle_is_signed_with_an_encrypted_key() -> TestResult {
     let sandbox = Sandbox::new()?;
     fs::write(sandbox.path("bundle.elb1"), bundle().to_canonical_cbor()?)?;
     fs::write(sandbox.path("key.pem"), encrypted(BUNDLE_SEED)?)?;
+    // What is signed is shown although no passphrase can be asked for.
+    let unasked = without_terminal(&sandbox, &SIGN, "")?;
+    let expected = format!("{}refused: --key: cannot read the passphrase: ", shown());
+    assert_eq!(unasked.code, Some(1));
+    assert!(unasked.stderr.starts_with(&expected), "{}", unasked.stderr);
+
     let signed = on_terminal(&sandbox, &SIGN, &[PASSPHRASE])?;
     succeeded(&signed);
+    assert_eq!(signed.stderr, shown());
     assert_eq!(
         signed.stdout,
         format!("signed erasure-bundle/vm1 {}\n", public_hex(BUNDLE_SEED))
@@ -385,10 +405,12 @@ fn a_bundle_or_key_that_cannot_be_used_leaves_no_signature() -> TestResult {
     let elb1 = bundle().to_canonical_cbor()?;
     fs::write(sandbox.path("bundle.elb1"), &elb1)?;
     let good = encrypted(BUNDLE_SEED)?;
+    let (line, pem) = good.split_once('\n').ok_or("no first line")?;
     fs::write(sandbox.path("key.pem"), &good)?;
+    let damaged = "refused: --key: wrong passphrase or damaged key file\n";
     refused(
         &on_terminal(&sandbox, &SIGN, &[OTHER_PASSPHRASE])?,
-        "refused: --key: wrong passphrase or damaged key file\n",
+        &format!("{}{damaged}", shown()),
     );
 
     let plain = KeypairBytes {
@@ -398,18 +420,24 @@ fn a_bundle_or_key_that_cannot_be_used_leaves_no_signature() -> TestResult {
     .to_pkcs8_der()?;
     let unencrypted = plain.to_pem("PRIVATE KEY", LineEnding::LF)?;
     let mislabelled = plain.to_pem("ENCRYPTED PRIVATE KEY", LineEnding::LF)?;
+    let mislabelled = format!("{line}\n{}", mislabelled.as_str());
     let not_encrypted = "refused: --key: not an encrypted private key file\n";
-    let damaged = "refused: --key: wrong passphrase or damaged key file\n";
+    let unnamed =
+        "refused: --key: the key file has no `public-key <hex>` line before its encrypted key\n";
     let seed = format!("{}\n", hex(&[BUNDLE_SEED; 32]));
     for (text, stderr) in [
         (unencrypted.as_str(), not_encrypted),
         (seed.as_str(), not_encrypted),
+        (pem, unnamed),
         (mislabelled.as_str(), damaged),
         (&good[..good.len() / 2], damaged),
     ] {
         fs::write(sandbox.path("key.pem"), text)?;
         // Each is refused before a passphrase is asked for.
-        refused(&without_terminal(&sandbox, &SIGN, "")?, stderr);
+        refused(
+            &without_terminal(&sandbox, &SIGN, "")?,
+            &format!("{}{stderr}", shown()),
+        );
     }
 
     fs::write(sandbox.path("key.pem"), &good)?;
@@ -431,7 +459,8 @@ fn a_bundle_or_key_that_cannot_be_used_leaves_no_signature() -> TestResult {
     fs::write(sandbox.path("bundle.elb1"), &elb1)?;
     fs::remove_file(sandbox.path("key.pem"))?;
     let keyless = without_terminal(&sandbox, &SIGN, "")?;
-    assert!(keyless.stderr.starts_with("refused: cannot read key.pem: "));
+    let expected = format!("{}refused: cannot read key.pem: ", shown());
+    assert!(keyless.stderr.starts_with(&expected), "{}", keyless.stderr);
     for flag in ["--bundle", "--key", "--out"] {
         let at = SIGN
             .iter()
@@ -460,9 +489,12 @@ fn a_key_file_opens_only_with_its_passphrase_and_unchanged() -> TestResult {
     assert_ne!(good, encrypted(BUNDLE_SEED)?, "salt and IV are fresh");
     let (line, pem) = good.split_once('\n').ok_or("no first line")?;
     assert_eq!(line, format!("public-key {}", public_hex(BUNDLE_SEED)));
-    // Without the public key line, as OpenSSL writes a key, and with CRLF line ends.
-    assert!(opened(pem.as_bytes(), PASSPHRASE).is_ok());
-    assert!(opened(good.replace('\n', "\r\n").as_bytes(), PASSPHRASE).is_ok());
+    // As saved on Windows, with CRLF line ends.
+    let windows = good.replace('\n', "\r\n");
+    assert_eq!(
+        opened(windows.as_bytes(), PASSPHRASE)?.to_bytes(),
+        [BUNDLE_SEED; 32]
+    );
 
     let damaged = |text: &str| {
         matches!(
@@ -470,24 +502,36 @@ fn a_key_file_opens_only_with_its_passphrase_and_unchanged() -> TestResult {
             Err(OwnerKeyErrorV1::Unopenable)
         )
     };
-    // A changed bit in any block of the 64 bytes of ciphertext is refused, also one that still
-    // decrypts to another key.
+    // A changed bit in any block of the 64 bytes of ciphertext is refused. One in the second
+    // block, at offset 16, still decrypts, to another key.
     let (_, record) = SecretDocument::from_pem(pem)?;
-    let length = record.as_bytes().len();
-    for at in (length - 64..length).step_by(7) {
+    let start = record.as_bytes().len() - 64;
+    for offset in [0, 16, 31, 32, 48, 63] {
         let mut changed = record.as_bytes().to_vec();
-        changed[at] ^= 1;
+        changed[start + offset] ^= 1;
         let changed = SecretDocument::try_from(changed.as_slice())?;
         let changed = changed.to_pem("ENCRYPTED PRIVATE KEY", LineEnding::LF)?;
-        assert!(damaged(&format!("{line}\n{}", changed.as_str())), "{at}");
+        assert!(
+            damaged(&format!("{line}\n{}", changed.as_str())),
+            "{offset}"
+        );
     }
     let other = public_hex(OPERATOR_SEED);
     assert!(damaged(&format!("public-key {other}\n{pem}")));
-    assert!(damaged(&format!("public-key 12\n{pem}")));
-    assert!(damaged(&format!("{other}\n{pem}")));
-    assert!(damaged(
-        "-----BEGIN ENCRYPTED PRIVATE KEY-----\n!!!!\n-----END ENCRYPTED PRIVATE KEY-----\n"
-    ));
+    let unreadable =
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----\n!!!!\n-----END ENCRYPTED PRIVATE KEY-----\n";
+    assert!(damaged(&format!("{line}\n{unreadable}")));
+    // Damage could open an unnamed file as another key, so none is read.
+    for unnamed in [
+        pem.to_owned(),
+        format!("public-key 12\n{pem}"),
+        format!("{other}\n{pem}"),
+    ] {
+        assert!(matches!(
+            opened(unnamed.as_bytes(), PASSPHRASE),
+            Err(OwnerKeyErrorV1::NoPublicKeyLine)
+        ));
+    }
     for unencrypted in [
         b"".as_slice(),
         &[0xff, 0xfe],
@@ -498,7 +542,118 @@ fn a_key_file_opens_only_with_its_passphrase_and_unchanged() -> TestResult {
             Err(OwnerKeyErrorV1::NotEncrypted)
         ));
     }
-    assert!(good.len() < MAX_KEY_FILE_BYTES_V1);
+    Ok(())
+}
+
+/// The key file of [`BUNDLE_SEED`] asking for the key derivation `kdf`.
+fn asking(kdf: pbes2::Kdf) -> TestResult<String> {
+    let good = encrypted(BUNDLE_SEED)?;
+    let (line, pem) = good.split_once('\n').ok_or("no first line")?;
+    let (_, record) = SecretDocument::from_pem(pem)?;
+    let mut info = EncryptedPrivateKeyInfoRef::try_from(record.as_bytes())?;
+    info.encryption_algorithm = pbes2::Parameters {
+        kdf,
+        encryption: pbes2::EncryptionScheme::Aes256Cbc { iv: [1; 16] },
+    }
+    .into();
+    let changed = SecretDocument::try_from(&info)?;
+    let changed = changed.to_pem("ENCRYPTED PRIVATE KEY", LineEnding::LF)?;
+    Ok(format!("{line}\n{}", changed.as_str()))
+}
+
+fn scrypt_cost(n: u64, r: u16, p: u16) -> TestResult<pbes2::Kdf> {
+    Ok(pbes2::Kdf::Scrypt(pbes2::ScryptParams {
+        salt: b"sixteen byte salt".as_slice().try_into()?,
+        cost_parameter: n,
+        block_size: r,
+        parallelization: p,
+        key_length: None,
+    }))
+}
+
+/// Why `text` does not open when no passphrase can be had.
+fn refusal_unasked(text: &str) -> Option<String> {
+    let mut ask = answering(&[]);
+    open_key_file_v1(text.as_bytes(), &mut ask)
+        .err()
+        .map(|error| error.to_string())
+}
+
+#[test]
+fn a_key_file_may_ask_only_for_a_bounded_scrypt_cost() -> TestResult {
+    // The prompt fails, so a cost that is within bounds is not computed.
+    let asked = Some("cannot read the passphrase: no more answers".to_owned());
+    for (n, r, p) in [
+        (1 << 14, 8, 1),
+        (1 << 15, 8, 5),
+        (1 << 16, 8, 5),
+        (1 << 17, 8, 16),
+    ] {
+        let file = asking(scrypt_cost(n, r, p)?)?;
+        assert_eq!(refusal_unasked(&file), asked, "{n} {r} {p}");
+    }
+    let unopened = Some("wrong passphrase or damaged key file".to_owned());
+    for (n, r, p) in [
+        (0, 8, 5),
+        (1 << 13, 8, 5),
+        (20_000, 8, 5),
+        (1 << 18, 8, 5),
+        (1 << 62, 8, 5),
+        (1 << 14, 0, 5),
+        (1 << 14, 7, 5),
+        (1 << 14, 9, 5),
+        (1 << 14, 8, 0),
+        (1 << 14, 8, 17),
+        (1 << 14, 8, u16::MAX),
+    ] {
+        let file = asking(scrypt_cost(n, r, p)?)?;
+        assert_eq!(refusal_unasked(&file), unopened, "{n} {r} {p}");
+    }
+    let pbkdf2 =
+        pbes2::Parameters::generate_pbkdf2_sha256_aes256cbc(2048, b"sixteen byte salt", [1; 16])?;
+    assert_eq!(refusal_unasked(&asking(pbkdf2.kdf)?), unopened);
+    Ok(())
+}
+
+#[test]
+fn a_key_file_larger_than_the_limit_is_refused() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let good = encrypted(BUNDLE_SEED)?;
+    let (line, pem) = good.split_once('\n').ok_or("no first line")?;
+    // Blank lines before the key fill the file to a length.
+    let filled = |length: usize| {
+        let blank = "\n".repeat(length - line.len() - pem.len());
+        format!("{line}{blank}{pem}")
+    };
+    assert_eq!(MAX_KEY_FILE_BYTES_V1, 4096);
+    let largest = filled(4096);
+    assert_eq!(largest.len(), 4096);
+    assert!(opened(largest.as_bytes(), PASSPHRASE).is_ok());
+    assert!(matches!(
+        opened(filled(4097).as_bytes(), PASSPHRASE),
+        Err(OwnerKeyErrorV1::TooLarge)
+    ));
+
+    let arguments = ["public-key", "--key", "key.pem"];
+    fs::write(sandbox.path("key.pem"), &largest)?;
+    succeeded(&on_terminal(&sandbox, &arguments, &[PASSPHRASE])?);
+    let too_large = "refused: --key: the key file is larger than 4096 bytes\n";
+    for text in [filled(4097), "a".repeat(4097)] {
+        fs::write(sandbox.path("key.pem"), text)?;
+        refused(&without_terminal(&sandbox, &arguments, "")?, too_large);
+    }
+    // At the limit a file is read whole, and so is a key file whose BEGIN line is damaged.
+    let damaged = good.replacen("-----BEGIN", "----BEGIN", 1);
+    for text in ["a".repeat(4096), damaged] {
+        fs::write(sandbox.path("key.pem"), text)?;
+        let run = without_terminal(&sandbox, &arguments, "")?;
+        assert_eq!(run.code, Some(2));
+        assert_eq!(
+            run.stderr,
+            "usage: --key is neither an encrypted key file nor 64 lowercase hex digits with an \
+             optional final line feed\n"
+        );
+    }
     Ok(())
 }
 
@@ -509,12 +664,14 @@ fn naming(public_key: [u8; 32]) -> TestResult<String> {
         public_key: Some(PublicKeyBytes(public_key)),
     }
     .to_pkcs8_der()?;
+    let cost = scrypt::Params::new(14, 8, 1)?;
     let parameters =
-        pbes2::Parameters::generate_pbkdf2_sha256_aes256cbc(2048, b"sixteen byte salt", [1; 16])?;
+        pbes2::Parameters::generate_scrypt_aes256cbc(cost, b"sixteen byte salt", [1; 16])?;
     let sealed = PrivateKeyInfoRef::try_from(plain.as_bytes())?
         .encrypt_with_params(parameters, PASSPHRASE)?;
     let pem = sealed.to_pem("ENCRYPTED PRIVATE KEY", LineEnding::LF)?;
-    Ok(pem.to_string())
+    let line = format!("public-key {}", public_hex(BUNDLE_SEED));
+    Ok(format!("{line}\n{}", pem.as_str()))
 }
 
 #[test]
@@ -577,7 +734,7 @@ fn openssl(sandbox: &Sandbox, arguments: &[&str], input: &str) -> TestResult<Vec
 }
 
 #[test]
-fn openssl_and_the_tool_read_each_others_key_files() -> TestResult {
+fn openssl_reads_the_tools_key_files_and_the_tool_none_of_openssls() -> TestResult {
     let sandbox = Sandbox::new()?;
     fs::write(sandbox.path("ours.pem"), encrypted(BUNDLE_SEED)?)?;
     let line = format!("{PASSPHRASE}\n");
@@ -605,22 +762,10 @@ fn openssl_and_the_tool_read_each_others_key_files() -> TestResult {
         &line,
     )?;
     let theirs = fs::read(sandbox.path("theirs.pem"))?;
-    let opened = opened(&theirs, PASSPHRASE)?;
-    let public = openssl(
-        &sandbox,
-        &[
-            "pkey",
-            "-in",
-            "theirs.pem",
-            "-passin",
-            "stdin",
-            "-pubout",
-            "-outform",
-            "DER",
-        ],
-        &line,
-    )?;
-    assert!(public.ends_with(&opened.verifying_key().to_bytes()));
+    assert!(matches!(
+        opened(&theirs, PASSPHRASE),
+        Err(OwnerKeyErrorV1::NoPublicKeyLine)
+    ));
     Ok(())
 }
 
@@ -897,8 +1042,15 @@ fn a_revoked_bundle_root_stays_revoked_and_cannot_be_added() -> TestResult {
     let renamed = bundle_root("vm3", BUNDLE_SEED);
     for (epoch, extra, stderr) in [
         (
-            "1",
-            vec!["--revoked-key-id", revoked, "--bundle-root", &vm1],
+            "2",
+            vec![
+                "--previous",
+                "e1.tps1",
+                "--revoked-key-id",
+                revoked,
+                "--bundle-root",
+                &vm1,
+            ],
             is_revoked,
         ),
         (
@@ -910,6 +1062,22 @@ fn a_revoked_bundle_root_stays_revoked_and_cannot_be_added() -> TestResult {
             "4",
             vec!["--previous", "e3.tps1", "--bundle-root", &renamed],
             "refused: two trust roots hold the same key\n",
+        ),
+        // A mistyped name, and a first record, which has no root to revoke.
+        (
+            "4",
+            vec![
+                "--previous",
+                "e3.tps1",
+                "--revoked-key-id",
+                "erasure-bundle/vm9",
+            ],
+            "refused: --revoked-key-id erasure-bundle/vm9 names no root of --previous\n",
+        ),
+        (
+            "1",
+            vec!["--revoked-key-id", revoked],
+            "refused: --revoked-key-id erasure-bundle/vm1 names no root of --previous\n",
         ),
     ] {
         let mut arguments = snapshot_arguments(epoch, "out");
@@ -923,15 +1091,10 @@ fn a_revoked_bundle_root_stays_revoked_and_cannot_be_added() -> TestResult {
         assert_eq!(run.code, Some(2), "{id}");
         assert_eq!(
             run.stderr,
-            "usage: --revoked-key-id is not ckr1- and 64 lowercase hex digits, or \
-             erasure-bundle/NAME\n"
+            "usage: --revoked-key-id is not ckr1- or erasure-signer/ and 64 lowercase hex \
+             digits, or erasure-bundle/NAME\n"
         );
     }
-    // The record's own rules still bound the name.
-    let mut arguments = snapshot_arguments("1", "out");
-    arguments.extend(["--revoked-key-id", "erasure-bundle/VM"]);
-    let run = without_terminal(&sandbox, &arguments, "")?;
-    assert_eq!(run.code, Some(1), "{}", run.stderr);
     assert!(!sandbox.path("out").exists());
     Ok(())
 }

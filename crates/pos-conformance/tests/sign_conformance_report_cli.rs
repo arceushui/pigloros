@@ -565,7 +565,7 @@ fn artifacts_that_do_not_match_the_report_are_refused_before_signing() -> TestRe
 fn a_key_file_is_64_lowercase_hex_digits_and_at_most_one_final_line_feed() -> TestResult {
     let files = Files::new()?;
     let digits = hex(&[7; 32]);
-    let invalid = "usage: --key is not 64 lowercase hex digits with an optional final line feed\n";
+    let invalid = "usage: --key is neither an encrypted key file nor 64 lowercase hex digits with an optional final line feed\n";
     let cases = [
         (digits.clone(), 0, ""),
         (format!("{digits}\n"), 0, ""),
@@ -785,13 +785,13 @@ fn a_release_needs_every_flag_and_valid_values() -> TestResult {
     refused(
         &run(&arguments)?,
         2,
-        "usage: --key is not 64 lowercase hex digits with an optional final line feed\n",
+        "usage: --key is neither an encrypted key file nor 64 lowercase hex digits with an optional final line feed\n",
     );
     fs::write(files.sandbox.path("seed9"), [0xff; 65])?;
     refused(
         &run(&arguments)?,
         2,
-        "usage: --key is not 64 lowercase hex digits with an optional final line feed\n",
+        "usage: --key is neither an encrypted key file nor 64 lowercase hex digits with an optional final line feed\n",
     );
     Ok(())
 }
@@ -818,7 +818,7 @@ fn a_trust_policy_needs_every_flag_and_a_writable_destination() -> TestResult {
     refused(
         &run(&arguments)?,
         2,
-        "usage: --operator-key is not 64 lowercase hex digits with an optional final line feed\n",
+        "usage: --operator-key is neither an encrypted key file nor 64 lowercase hex digits with an optional final line feed\n",
     );
     fs::write(files.sandbox.path("seed15"), seed_text(15))?;
     let result = run(&files.standard_policy_arguments("/nonexistent/dir/out"))?;
@@ -1473,7 +1473,7 @@ fn a_public_key_needs_a_readable_seed_file() -> TestResult {
     refused(
         &run(&["public-key", "--key", &files.file("short")])?,
         2,
-        "usage: --key is not 64 lowercase hex digits with an optional final line feed\n",
+        "usage: --key is neither an encrypted key file nor 64 lowercase hex digits with an optional final line feed\n",
     );
     cannot_read(&run(&["public-key", "--key", &files.file("missing")])?);
     Ok(())
@@ -1721,7 +1721,7 @@ fn a_trust_snapshot_needs_every_flag_and_valid_values() -> TestResult {
     refused(
         &run(&arguments)?,
         2,
-        "usage: --operator-key is not 64 lowercase hex digits with an optional final line feed\n",
+        "usage: --operator-key is neither an encrypted key file nor 64 lowercase hex digits with an optional final line feed\n",
     );
     assert!(!files.sandbox.path("out").exists());
     Ok(())
@@ -1748,6 +1748,16 @@ fn a_trust_snapshot_takes_a_revoked_key_id_in_its_revoking_form_only() -> TestRe
             "usage: --revoked-key-id is not ckr1- or erasure-signer/ and 64 lowercase hex digits, or erasure-bundle/NAME\n",
         );
     }
+    let rooted = followed_by(arguments.clone(), &[("--bundle-root", "root")]);
+    refused(
+        &run(&with_value(
+            &rooted,
+            "--bundle-root",
+            OsStr::from_bytes(&[0xff]),
+        ))?,
+        2,
+        "usage: --bundle-root is not UTF-8\n",
+    );
     let revoking = followed_by(arguments.clone(), &[("--revoked-key-id", "key")]);
     refused(
         &run(&with_value(

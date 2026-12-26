@@ -25,11 +25,15 @@
 //! KEY`, that on Unix only its owner may read or write, and is refused where that cannot be
 //! ensured. It asks for the new passphrase twice. Every other command that takes a key file asks
 //! for its passphrase once. A passphrase is read from the terminal without echo and from nowhere
-//! else: no flag and no environment variable holds one.
+//! else: no flag and no environment variable holds one. A key file is refused when it is larger
+//! than 4096 bytes, lacks its `public-key <hex>` line or asks for another key derivation than
+//! scrypt within the bounds of this tool.
 //!
 //! A key file may instead hold one Ed25519 seed as 64 lowercase hex digits and an optional final
 //! `\n`, as the test fixtures do; any other content that is not a PEM is a usage error.
-//! `sign-erasure-bundle` takes an encrypted key file only.
+//! `sign-erasure-bundle` takes an encrypted key file only. Before it asks for the passphrase it
+//! shows on stderr the `issued_by`, `signer_key_id`, store identity and expiry of the ELB1 it would
+//! sign.
 //!
 //! The root keys of `trust-policy` are public keys given as 64 lowercase hex digits; a role the
 //! chain does not use has none. A flag value may not start with `--`. The output file must not
@@ -43,8 +47,9 @@
 //! `--revoked-key-id` is `ckr1-` and the 64 lowercase hex digits of the key id,
 //! `erasure-signer/` and those of the public key of an ELB1 signer, or `erasure-bundle/NAME`,
 //! which revokes that bundle root: the Local erasure loader then refuses every bundle the root
-//! signed. The root itself stays in the record, and no `--bundle-root` may
-//! name a revoked key id. Without `--previous` its epoch is 1 and its minimum versions are those
+//! signed. A newly given `erasure-bundle/NAME` must be a root of the `--previous` record, so that
+//! a mistyped name revokes nothing silently. The root itself stays in the record, and no
+//! `--bundle-root` may name a revoked key id. Without `--previous` its epoch is 1 and its minimum versions are those
 //! of the Draft snapshot.
 //!
 //! A record with an `erasure-bundle/` root is for a deployment host. A CTP1 binds only a record
@@ -70,8 +75,9 @@
 //! stays and the exit is 1 with a stderr diagnostic. A refusal prints `refused: <reason>` to
 //! stderr (exit 1) and bad usage prints `usage: <reason>` to stderr (exit 2); every flag, key
 //! file and hex or text value is checked before any input file is read, except that the bounds of a
-//! record's own fields are refusals made when the record is built, and that
-//! `--revocations-dir` is required only once `--previous` is known to need it. `--previous` of
+//! record's own fields are refusals made when the record is built, that `--revocations-dir` is
+//! required only once `--previous` is known to need it, and that `sign-erasure-bundle` reads
+//! `--bundle` before its key file, to show what it would sign. `--previous` of
 //! `trust-policy` names the CTP1 record of the epoch before: the new record follows it and keeps
 //! its revocations. It needs `--previous-snapshot`, the TPS1 record that CTP1 record binds:
 //! `--snapshot` is that record or a successor of it, and `--minimum-protocol-version` is not
@@ -95,7 +101,7 @@ use pos_conformance::{
     sign_report_attestation_v1, trust_snapshot_host_operator_root_v1,
     trust_snapshot_single_root_v1, ConformanceManifestKindV1, ConformanceManifestTrieV1,
     ConformanceProfileV1, ConformanceReportV1, ConformanceRevocationKindV1,
-    ConformanceTrustPolicyV1, ManifestNodeSourceV1, MinimumArtifactVersionV1,
+    ConformanceTrustPolicyV1, ManifestNodeSourceV1, MinimumArtifactVersionV1, OwnerKeyErrorV1,
     ReportAttestationArtifactsV1, ReportAttestationErrorV1, TrustPolicyRootV1,
     TrustPolicySnapshotV1, MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1, MAX_KEY_FILE_BYTES_V1,
     MAX_STORE_MANIFEST_NODE_BYTES_V1, MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
@@ -119,6 +125,8 @@ const SIGNER_NAME: &str = "conformance-signer";
 const SIGNER_EPOCH: u64 = 1;
 /// The size bound of an ELB1 record.
 const ERASURE_BUNDLE_BYTES: usize = 64 * 1024;
+/// One byte more than a key file may hold, so that an oversized one shows.
+const KEY_FILE_READ_BYTES: usize = MAX_KEY_FILE_BYTES_V1 + 1;
 /// The start of a PEM boundary, which no seed file holds.
 const PEM_MARK: &[u8] = b"-----BEGIN ";
 /// The role of the operator key, and its key id as the trust root of a snapshot.
@@ -480,6 +488,7 @@ fn sign_erasure_bundle(flags: &Flags) -> Outcome {
     let bytes = flags.file("bundle", ERASURE_BUNDLE_BYTES)?;
     let bundle = LocalErasureBundleV1::from_canonical_cbor(&bytes)
         .map_err(|_| Failure::Refused("--bundle is not a canonical ELB1".to_owned()))?;
+    show_bundle(&bundle);
     let key = flags
         .key_file("key")
         .and_then(|bytes| encrypted_key("key", &bytes))?;
@@ -493,6 +502,19 @@ fn sign_erasure_bundle(flags: &Flags) -> Outcome {
                 hex_digest(&key.verifying_key().to_bytes())
             )
         })
+}
+
+/// Show on stderr what a signature over `bundle` would authorize, before the passphrase is asked
+/// for.
+fn show_bundle(bundle: &LocalErasureBundleV1) {
+    drop(writeln!(
+        std::io::stderr().lock(),
+        "issued_by {}\nsigner_key_id {}\nstore_identity {}\nexpiry {} (Unix seconds; 0 never expires)",
+        bundle.issued_by,
+        bundle.signer_key_id,
+        hex_digest(&bundle.store_identity.digest()),
+        bundle.expiry
+    ));
 }
 
 fn public_key(flags: &Flags) -> Outcome {
@@ -638,7 +660,8 @@ fn previous_operator_key(flags: &Flags) -> Result<Option<[u8; 32]>, Failure> {
 }
 
 /// The trust roots of a snapshot in key id order: the operator key, the `erasure-bundle/` roots
-/// of `previous` and the `added` ones, none of which `revoked` or `previous` may revoke.
+/// of `previous` and the `added` ones, none of which `revoked` or `previous` may revoke. Each
+/// bundle root in `revoked`, the newly given revocations, is one of `previous`.
 fn snapshot_roots(
     operator: [u8; 32],
     previous: Option<&TrustPolicySnapshotV1>,
@@ -659,6 +682,14 @@ fn snapshot_roots(
         .filter(|root| root.key_id.starts_with(ERASURE_BUNDLE_ROOT_PREFIX_V1))
         .map(|root| (root.key_id.clone(), root.clone()))
         .collect();
+    if let Some(key_id) = revoked
+        .iter()
+        .find(|key_id| is_bundle_root_id(key_id) && !roots.contains_key(*key_id))
+    {
+        return Err(Failure::Refused(format!(
+            "--revoked-key-id {key_id} names no root of --previous"
+        )));
+    }
     for (key_id, public_key) in added {
         let root = roots
             .entry(key_id.clone())
@@ -1130,21 +1161,27 @@ impl Flags {
             .and_then(|bytes| key_from_file(name, &bytes))
     }
 
-    /// The bytes of the key file named by the `name` flag, at most one more than a key file
-    /// may hold.
+    /// The bytes of the key file named by the `name` flag, which may not be larger than a key
+    /// file.
     fn key_file(&self, name: &str) -> Result<Zeroizing<Vec<u8>>, Failure> {
         let path = self.value(name);
         // Sized for a whole key file, so that reading does not reallocate and copy a secret.
-        let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_KEY_FILE_BYTES_V1 + 1));
+        let mut bytes = Zeroizing::new(Vec::with_capacity(KEY_FILE_READ_BYTES));
         std::fs::File::open(path)
             .and_then(|file| {
-                file.take(MAX_KEY_FILE_BYTES_V1 as u64 + 1)
+                file.take(KEY_FILE_READ_BYTES as u64)
                     .read_to_end(&mut bytes)
             })
             .map_err(|error| {
                 Failure::Refused(format!("cannot read {}: {error}", path.to_string_lossy()))
             })
-            .map(|_| bytes)
+            .and_then(|_| {
+                if bytes.len() > MAX_KEY_FILE_BYTES_V1 {
+                    Err(key_refusal(name, &OwnerKeyErrorV1::TooLarge))
+                } else {
+                    Ok(bytes)
+                }
+            })
     }
 
     /// Every value given for `name`, as text.
@@ -1196,8 +1233,12 @@ fn key_from_file(name: &str, bytes: &[u8]) -> Result<SigningKey, Failure> {
 
 /// The signing key of an encrypted key file, opened with the passphrase typed at the terminal.
 fn encrypted_key(name: &str, bytes: &[u8]) -> Result<SigningKey, Failure> {
-    open_key_file_v1(bytes, &mut ask_terminal)
-        .map_err(|error| Failure::Refused(format!("--{name}: {error}")))
+    open_key_file_v1(bytes, &mut ask_terminal).map_err(|error| key_refusal(name, &error))
+}
+
+/// The refusal of the key file named by the `name` flag.
+fn key_refusal(name: &str, error: &OwnerKeyErrorV1) -> Failure {
+    Failure::Refused(format!("--{name}: {error}"))
 }
 
 /// The signing key of a seed file.
@@ -1206,7 +1247,7 @@ fn seed_key(name: &str, bytes: &[u8]) -> Result<SigningKey, Failure> {
         .map(|seed| SigningKey::from_bytes(&seed))
         .ok_or_else(|| {
             Failure::Usage(format!(
-                "--{name} is not 64 lowercase hex digits with an optional final line feed"
+                "--{name} is neither an encrypted key file nor 64 lowercase hex digits with an optional final line feed"
             ))
         })
 }
