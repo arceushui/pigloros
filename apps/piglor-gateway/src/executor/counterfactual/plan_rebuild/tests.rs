@@ -30,6 +30,7 @@ use crate::executor::counterfactual::{
     },
     timelines::{actor_results_root, CounterfactualTimelinesV1},
 };
+use crate::mode_profile::{test_attach_host, test_binding, GatewayModeProfileIdV1};
 
 const PRINCIPAL: [u8; 16] = [0x51; 16];
 const PRINCIPAL_TEXT: &str = "2HA58N2MAHA58N2MAHA58N2MAH";
@@ -149,8 +150,10 @@ fn factual_tick(tick: u64) -> SeededFactualTickV1 {
     }
 }
 
-/// Run `work` on the `SQLite` file at `path` while the host of `sources` is
-/// closed, then open it again with `open`.
+/// Run `work` on the `SQLite` file at `path` while its host is closed.
+///
+/// The host of `sources` is then opened again with `open` and attached to the
+/// mode the file is bound to, as `serve` does after a restart.
 pub fn while_closed(
     sources: &mut Sources,
     path: &str,
@@ -159,9 +162,11 @@ pub fn while_closed(
 ) {
     sources.host = open(StoreConfig::Memory);
     work(path);
-    sources.host = open(StoreConfig::Sqlite {
+    let reopened = open(StoreConfig::Sqlite {
         path: path.to_owned(),
     });
+    let mode = test_binding(GatewayModeProfileIdV1::Local, []);
+    sources.host = test_attach_host(reopened, &mode);
 }
 
 /// Record the factual Tick `tick` in the `SQLite` file at `path`.
