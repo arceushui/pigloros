@@ -70,16 +70,15 @@ impl Default for CounterfactualStateV1 {
 
 impl CounterfactualStateV1 {
     /// Whether `timeline` is a counterfactual Timeline, or the results root of
-    /// an actor the session may act as.
+    /// an actor the session may act as. A poisoned set hides every Timeline.
     pub(crate) fn hides(
         &self,
         timeline: TimelineId,
         authorization: Option<&GatewayAuthorization>,
     ) -> bool {
-        let timelines = self
-            .timelines
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
+        let Ok(timelines) = self.timelines.read() else {
+            return true;
+        };
         let hidden = timelines.contains(timeline)
             || authorization
                 .into_iter()
@@ -125,6 +124,9 @@ pub enum CounterfactualStartErrorV1 {
     /// A Fork admission receipt lookup failed.
     #[error("a Fork admission receipt did not read: {0:?}")]
     Lookup(ErasureHostErrorV1),
+    /// A read of an open claim was refused at the closed-composition end.
+    #[error("an open counterfactual claim did not read")]
+    Unread,
 }
 
 fn claim_events(events: &[Event]) -> impl Iterator<Item = &Event> {
@@ -166,7 +168,7 @@ fn restore_claims(
     state: &CounterfactualStateV1,
     actors: &[EntityId],
     events: &[Event],
-) -> Result<(), CounterfactualStartErrorV1> {
+) -> Result<Vec<OpenClaimV1>, CounterfactualStartErrorV1> {
     let classified = HostClassificationV1::of(events);
     CounterfactualTimelinesV1::rebuild(classified.rebuild_claims(), |operation| {
         host.command_sender()
@@ -187,12 +189,13 @@ fn restore_claims(
             .timelines
             .write()
             .unwrap_or_else(PoisonError::into_inner) = timelines;
+        open_claims(events)
     })
 }
 
 /// Rebuild the set and the ledger from the store, as one command, so no client
-/// can name a counterfactual Timeline the set lacks.
-async fn rebuild(gateway: &Gateway) -> Result<(), CounterfactualStartErrorV1> {
+/// can name a counterfactual Timeline the set lacks. Returns the open claims.
+async fn rebuild(gateway: &Gateway) -> Result<Vec<OpenClaimV1>, CounterfactualStartErrorV1> {
     let state = gateway.counterfactual.clone();
     let authorization = gateway.authorization.as_deref();
     let actors = authorization
@@ -297,18 +300,19 @@ trait PassesV1: Send {
 /// Run passes until one stops the worker. A wake starts the next, and while a
 /// claim is unsettled so does a doubling delay.
 async fn drive(mut passes: impl PassesV1, wake: Arc<Notify>) {
-    let mut unsettled = 0;
+    // Only a delay that ran out lengthens the next one: wakes do not.
+    let mut expired = 0;
     loop {
         let answer = passes.pass().await;
         match answer {
             PassV1::Settled => {
-                unsettled = 0;
+                expired = 0;
                 wake.notified().await;
             }
             PassV1::Pending => {
-                unsettled += 1;
-                let delay = repeat_delay(unsettled);
-                tokio::time::timeout(delay, wake.notified()).await.ok();
+                let delay = repeat_delay(expired + 1);
+                let woken = tokio::time::timeout(delay, wake.notified()).await;
+                expired += u32::from(woken.is_err());
             }
             PassV1::Stopped => break,
         }
@@ -357,6 +361,24 @@ impl WorkerV1 {
                 self.end_unrun(work).await
             }
         }
+    }
+
+    /// End every open claim of a closed composition before anything is served.
+    /// A claim whose records are not written stays for the worker's repeats.
+    async fn end_at_startup(
+        &mut self,
+        claims: Vec<OpenClaimV1>,
+    ) -> Result<(), CounterfactualStartErrorV1> {
+        let mut claims = claims.into_iter();
+        let mut pass = PassV1::Settled;
+        while let Some(claim) = claims.next().filter(|_| pass != PassV1::Stopped) {
+            let outcome = self.run_claim(claim).await;
+            if outcome == ClaimOutcomeV1::Unread {
+                return Err(CounterfactualStartErrorV1::Unread);
+            }
+            pass = after(outcome, &self.stale, pass);
+        }
+        Ok(())
     }
 
     /// Run the open claims in order until one stops the worker.
@@ -453,8 +475,9 @@ impl CounterfactualWorkerTaskV1 {
 
 /// Rebuild the counterfactual state of `gateway`, then spawn its worker.
 ///
-/// A serve path awaits this before it listens. `erasure` says whether members
-/// can run, and a stale write of the worker stops the process through `mode`.
+/// A serve path awaits this before it serves. `erasure` says whether members
+/// can run; when they cannot, every open claim ends here. A stale write of the
+/// worker stops the process through `mode`.
 ///
 /// # Errors
 /// A [`CounterfactualStartErrorV1`] when the state cannot be rebuilt.
@@ -473,12 +496,14 @@ pub(crate) async fn start(
     local: bool,
     stale: Arc<GatewayModeStaleSignalV1>,
 ) -> Result<CounterfactualWorkerTaskV1, CounterfactualStartErrorV1> {
-    rebuild(gateway).await.map(|()| {
-        let worker = WorkerV1::new(gateway, local, stale);
-        let wake = Arc::clone(&gateway.counterfactual.wake);
-        CounterfactualWorkerTaskV1 {
-            task: tokio::spawn(drive(worker, wake)),
-        }
+    let claims = rebuild(gateway).await?;
+    let mut worker = WorkerV1::new(gateway, local, stale);
+    if !local {
+        worker.end_at_startup(claims).await?;
+    }
+    let wake = Arc::clone(&gateway.counterfactual.wake);
+    Ok(CounterfactualWorkerTaskV1 {
+        task: tokio::spawn(drive(worker, wake)),
     })
 }
 

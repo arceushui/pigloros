@@ -15,6 +15,7 @@ use crate::{
         claim_consents::tests::pinned_consented,
         claim_ports::store::tests::{
             append_event, failed, loopback, marker, open_host, parent, root, seed,
+            seed_without_parent,
         },
         claim_run::ClaimStorePortsV1,
         member_fork::tests::{fork_host, poison},
@@ -150,6 +151,14 @@ async fn a_wake_starts_the_next_pass_and_a_settled_one_resets_the_delay() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn wakes_do_not_lengthen_the_delay() {
+    let woken = (PassV1::Pending, true);
+    let waited = (PassV1::Pending, false);
+    let answers = [woken, woken, woken, waited, waited, waited];
+    assert_eq!(gaps(answers).await, [0, 0, 0, 1, 2]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_repeats_of_a_run_wait_as_the_passes_do() {
     let before = Instant::now();
     DoublingBackoffV1.pause(3).await;
@@ -185,7 +194,7 @@ async fn assert_closed_worker(config: StoreConfig) {
     let corrupt = append_event(&mut host, requests, REQUEST_EVENT_TYPE, b"no".to_vec());
     append_event(&mut host, requests, REQUEST_EVENT_TYPE, REPLAY.to_vec());
     let gateway = harness(host);
-    must(rebuild(&gateway).await);
+    drop(must(rebuild(&gateway).await));
     assert!(gateway.hidden_from_clients(root()));
     assert!(!gateway.hidden_from_clients(parent()));
     assert_eq!(
@@ -195,7 +204,8 @@ async fn assert_closed_worker(config: StoreConfig) {
     let mode = test_binding(GatewayModeProfileIdV1::Local, []);
     let erasure = LocalErasureStartV1::default();
     let worker = must(start_counterfactual_worker(&gateway, &erasure, &mode).await);
-    let marked = until_marked(&gateway, 2).await;
+    // The claims end before the start returns, not when the worker gets to run.
+    let marked = marked_claims(&gateway).await;
     worker.stop().await;
     assert_eq!(marked, [claim.claim_event_id, corrupt.inner()]);
     assert_eq!(room_for_sixteen(&gateway, &claim), Ok(()));
@@ -237,17 +247,50 @@ fn seeded() -> (Gateway, Arc<StoredClaimV1>) {
     (harness(host), claim)
 }
 
+/// A claim whose parent does not read ends nothing without a Local erasure
+/// composition and refuses the start; with one, a member's run meets it.
+#[tokio::test]
+async fn an_unreadable_claim_refuses_the_start_of_a_closed_composition() {
+    let mut host = open_host(StoreConfig::Memory);
+    let claim = seed_without_parent(&mut host);
+    let gateway = harness(host);
+    let refused = start(&gateway, false, Arc::default()).await.err();
+    assert_eq!(refused, Some(CounterfactualStartErrorV1::Unread));
+    assert!(marked_claims(&gateway).await.is_empty());
+    assert!(results_of(&gateway, &claim).await.is_empty());
+    let worker = must(start(&gateway, true, Arc::default()).await);
+    worker.stop().await;
+    must(gateway.shutdown().await);
+    drop(gateway);
+}
+
+#[tokio::test]
+async fn a_poisoned_set_hides_every_timeline() {
+    let gateway = harness(open_host(StoreConfig::Memory));
+    let other = TimelineId::new();
+    assert!(!gateway.hidden_from_clients(other));
+    let timelines = gateway.counterfactual_timelines();
+    let poisoner = std::thread::spawn(move || {
+        let held = timelines.write();
+        std::panic::resume_unwind(Box::new(held.is_ok()));
+    });
+    assert!(poisoner.join().is_err());
+    assert!(gateway.hidden_from_clients(other));
+    must(gateway.shutdown().await);
+    drop(gateway);
+}
+
 #[tokio::test]
 async fn a_written_result_stops_counting_its_member() {
     let (mut gateway, claim) = seeded();
-    must(rebuild(&gateway).await);
+    drop(must(rebuild(&gateway).await));
     let mut ports = GatewayClaimStoreV1::new(&gateway, Arc::clone(&claim), ParentCheckV1::Skip);
     assert_eq!(ports.append_result(&failed(&claim)).await, Ok(()));
     drop(ports);
     assert_eq!(room_for_sixteen(&gateway, &claim), Ok(()));
     // A restart counts the members from the results the store holds.
     gateway.counterfactual = CounterfactualStateV1::default();
-    must(rebuild(&gateway).await);
+    drop(must(rebuild(&gateway).await));
     assert_eq!(room_for_sixteen(&gateway, &claim), Ok(()));
     must(gateway.shutdown().await);
     drop(gateway);
@@ -256,7 +299,7 @@ async fn a_written_result_stops_counting_its_member() {
 #[tokio::test]
 async fn a_marker_stops_counting_its_claim() {
     let (gateway, claim) = seeded();
-    must(rebuild(&gateway).await);
+    drop(must(rebuild(&gateway).await));
     let running = Err(QuotaRefusalV1::Running);
     assert_eq!(room_for_sixteen(&gateway, &claim), running);
     let mut ports = GatewayClaimStoreV1::new(&gateway, Arc::clone(&claim), ParentCheckV1::Skip);
@@ -287,7 +330,7 @@ async fn the_rebuild_records_the_root_of_every_granted_actor() {
     let authorization = pinned_consented();
     let actors = authorization.granted_actors();
     gateway.authorization = Some(Arc::new(authorization));
-    must(rebuild(&gateway).await);
+    drop(must(rebuild(&gateway).await));
     let holds = |root| {
         let timelines = gateway.counterfactual.timelines.read();
         timelines
@@ -322,7 +365,7 @@ async fn a_store_that_does_not_read_refuses_the_start() {
     assert_eq!(worker.pass().await, PassV1::Stopped);
     drop(worker);
     let closed = rebuild(&gateway).await;
-    assert_eq!(closed, Err(CounterfactualStartErrorV1::Store));
+    assert_eq!(closed.err(), Some(CounterfactualStartErrorV1::Store));
     drop(gateway);
 }
 
@@ -332,6 +375,7 @@ fn every_start_refusal_reads_as_a_sentence() {
         CounterfactualStartErrorV1::Store,
         CounterfactualStartErrorV1::Requests(RequestsErrorV1::Full),
         CounterfactualStartErrorV1::Lookup(ErasureHostErrorV1::AccessFrozen),
+        CounterfactualStartErrorV1::Unread,
     ] {
         assert!(!error.to_string().is_empty());
     }
@@ -349,6 +393,10 @@ async fn a_migrated_store_stops_the_worker_and_fires_the_stale_signal() {
     let air_gapped = GatewayModeProfileIdV1::AirGapped;
     must(migrate_gateway_mode_v1(&path, local, air_gapped));
     let stale = Arc::<GatewayModeStaleSignalV1>::default();
+    let command =
+        |host: &mut ErasureExecutionHostV1| scan_requests(host).map(drop).map_err(marker_refusal);
+    let scanned = gateway.store.run_on_host(command).await;
+    assert!(matches!(scanned, Ok(Some(Err(WriteRefusalV1::Stale)))));
     let mut worker = WorkerV1::new(&gateway, true, Arc::clone(&stale));
     assert_eq!(worker.pass().await, PassV1::Stopped);
     assert!(stale.fired());

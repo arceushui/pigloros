@@ -13,11 +13,15 @@ use std::{
 use axum::Router;
 use pos_runtime::{ErasureCoordinatorCompositionV1, ErasureExecutionHostV1};
 use pos_store::StoreConfig;
+#[cfg(target_os = "linux")]
 use tokio::net::TcpListener;
 
+#[cfg(target_os = "linux")]
 use crate::{
     counterfactual_service::{start_counterfactual_worker, CounterfactualWorkerTaskV1},
     local_erasure_composition::LocalErasureStartV1,
+};
+use crate::{
     mode_profile::{GatewayModeBindingV1, GatewayModeErrorV1},
     Gateway,
 };
@@ -136,6 +140,7 @@ pub async fn stop_after_bind_failure(
 ///
 /// # Errors
 /// A bind failure, or a failed rebuild, which refuses startup.
+#[cfg(target_os = "linux")]
 pub async fn bind_with_counterfactual_worker(
     gateway: &Gateway,
     erasure: &LocalErasureStartV1,
@@ -165,6 +170,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_listener_is_given_out_only_with_a_rebuilt_worker() -> io::Result<()> {
         let mode = crate::mode_profile::test_binding(
@@ -188,6 +194,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_taken_address_fails_before_the_rebuild() -> io::Result<()> {
         let taken = std::net::TcpListener::bind("127.0.0.1:0")?;

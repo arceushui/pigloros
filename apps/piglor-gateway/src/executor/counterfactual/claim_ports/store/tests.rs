@@ -135,10 +135,19 @@ pub fn append_event(
 
 /// Write the parent, the host Timelines and one claim with its content.
 pub fn seed(host: &mut ErasureExecutionHostV1) -> StoredClaimV1 {
-    must(open_requests_timeline(host));
     {
         let mut commands = must(host.command_sender());
         must(commands.open_root_timeline(parent(), "parent"));
+    }
+    seed_without_parent(host)
+}
+
+/// [`seed`] with a parent Timeline that was never created.
+#[must_use]
+pub fn seed_without_parent(host: &mut ErasureExecutionHostV1) -> StoredClaimV1 {
+    must(open_requests_timeline(host));
+    {
+        let mut commands = must(host.command_sender());
         must(commands.create_owned_root_with_id(
             root(),
             ACTOR_ROOT_NAME,

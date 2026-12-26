@@ -621,6 +621,8 @@ async fn assert_worker_marks(lab: Lab) -> TestResult {
     };
     assert_eq!(result.state, MemberStateV1::Failed);
     assert_eq!(result.timeline_id, Some(child.inner()));
+    let code = result.failure.as_ref().map(|failure| failure.code.as_str());
+    assert_eq!(code, Some("incompatible-profile"));
     lab.close().await
 }
 

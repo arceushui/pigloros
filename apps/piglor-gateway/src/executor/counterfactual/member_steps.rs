@@ -9,6 +9,7 @@
 pub mod snapshot;
 
 use std::num::NonZeroU64;
+use std::sync::atomic::AtomicBool;
 
 use pos_conformance::counterfactual::result::CounterfactualResultV1;
 use pos_conformance::{ExecutionProfileV1, TrustPolicySnapshotV1};
@@ -242,7 +243,8 @@ impl MemberStepsV1<'_> {
         })
     }
 
-    /// Dry-run the first generation over `snapshot`; it reads no host.
+    /// Dry-run the first generation over `snapshot`; it reads no host. No
+    /// Tick is staged once `abandoned` is set.
     ///
     /// # Errors
     /// The step failure of [`MemberExecutionV1::declare`].
@@ -250,6 +252,7 @@ impl MemberStepsV1<'_> {
         &self,
         snapshot: &DryRunSnapshotV1,
         registry: &mut PluginRegistry,
+        abandoned: &AtomicBool,
     ) -> Result<DeclaredGenerationV1, StepFailureV1> {
         let targets = DeclaredTargetsV1::new(
             registry
@@ -259,7 +262,7 @@ impl MemberStepsV1<'_> {
         );
         let values = snapshot.values();
         self.with_execution(snapshot.revocation_epoch(), &targets, values, |execution| {
-            execution.declare(snapshot, registry, values)
+            execution.declare(snapshot, registry, values, abandoned)
         })
     }
 

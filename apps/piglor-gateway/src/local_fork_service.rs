@@ -1783,7 +1783,9 @@ pub mod tests {
             LocalErasureStartV1::default(),
         );
         let served = tokio::time::timeout(Duration::from_secs(30), serve).await?;
-        assert!(served.is_err());
+        let refusal = served.err().map(|error| error.to_string());
+        let lookup = "a Fork admission receipt did not read";
+        assert!(refusal.is_some_and(|refusal| refusal.contains(lookup)));
         assert!(!gateway.is_ready());
         drop(gateway);
         assert!(!world.socket.exists());

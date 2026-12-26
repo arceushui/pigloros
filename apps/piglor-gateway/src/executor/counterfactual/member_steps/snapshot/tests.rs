@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{atomic::AtomicBool, Arc};
 
 use pos_core::{
     fork_ancestry, AuthorityTrustRootSealV1, CanonicalBytes, EntityId, ErasureContainmentGateV1,
@@ -272,11 +272,12 @@ fn assert_same_dry_run<S: RecordingStore>(history: &History<S>) {
             .map(|target| (target.target_schema_id, target.target_field)),
     );
     let direct = steps.with_execution(EPOCH, &targets, &history.values, |execution| {
-        execution.declare(&history.store, &mut registry, &history.values)
+        let abandoned = AtomicBool::new(false);
+        execution.declare(&history.store, &mut registry, &history.values, &abandoned)
     });
     let snapshot = capture(history);
     let mut replaying = restored(history).with_consent_gate(consent());
-    let replayed = steps.declare(&snapshot, &mut replaying);
+    let replayed = steps.declare(&snapshot, &mut replaying, &AtomicBool::new(false));
     assert_eq!(replayed, direct);
     let declared = must(replayed);
     assert_eq!(

@@ -3334,10 +3334,17 @@ impl Gateway {
 
     /// Whether no client route may name `timeline`.
     fn hidden_from_clients(&self, timeline: TimelineId) -> bool {
-        self.host_timelines().contains(timeline)
-            || self
-                .counterfactual
-                .hides(timeline, self.authorization.as_deref())
+        #[cfg(target_os = "linux")]
+        let counterfactual = self
+            .counterfactual
+            .hides(timeline, self.authorization.as_deref());
+        // No counterfactual Timeline exists without the executor.
+        #[cfg(not(target_os = "linux"))]
+        let counterfactual = {
+            let counterfactual_service::CounterfactualStateV1 = self.counterfactual;
+            false
+        };
+        counterfactual || self.host_timelines().contains(timeline)
     }
 
     /// Append one Gateway-owned consent revocation at its durable fence.

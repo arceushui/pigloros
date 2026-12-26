@@ -612,7 +612,8 @@ fn declare(
     run: &MemberExecutionV1<'_, Decides>,
 ) -> TestResult<Result<DeclaredGenerationV1, StepFailureV1>> {
     let values = lab.values;
-    lab.lend(|ports, registry| run.declare(&*ports, registry, &values))
+    let abandoned = AtomicBool::new(false);
+    lab.lend(|ports, registry| run.declare(&*ports, registry, &values, &abandoned))
 }
 
 fn publish(
@@ -914,6 +915,23 @@ fn a_gate_that_refuses_the_drafts_ends_the_dry_run_incomplete() -> TestResult {
     assert_eq!(
         declare(&mut lab, &run)?.err(),
         Some(terminal(FailureCodeV1::CounterfactualIncomplete))
+    );
+    Ok(())
+}
+
+#[test]
+fn an_abandoned_dry_run_stages_no_tick() -> TestResult {
+    let (inputs, mut lab) = standard()?;
+    let run = inputs.execution(lab.fork, &ALLOW);
+    let values = lab.values;
+    let abandoned = AtomicBool::new(true);
+    let declared =
+        lab.lend(|ports, registry| run.declare(&*ports, registry, &values, &abandoned))?;
+    assert_eq!(
+        declared.err(),
+        Some(StepFailureV1::from(
+            CounterfactualAdmissionErrorV1::PluginFailure
+        ))
     );
     Ok(())
 }

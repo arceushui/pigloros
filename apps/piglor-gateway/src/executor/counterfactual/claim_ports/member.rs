@@ -7,7 +7,10 @@
 //! run holds no fence.
 
 use std::num::NonZeroU64;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, MutexGuard, PoisonError, RwLock,
+};
 
 use pos_core::{CounterfactualGenerationReceiptV1, EntityId, ForkGenerationV1, TimelineId};
 use pos_runtime::counterfactual::coordinator::CounterfactualPendingCommitV1;
@@ -132,6 +135,16 @@ struct LiveMemberV1 {
 /// The value of `slot`; a poisoned lock still holds it.
 fn locked<T>(slot: &Mutex<T>) -> MutexGuard<'_, T> {
     slot.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Abandons a blocking step once the future that awaits it is gone.
+#[derive(Default)]
+struct AbandonOnDrop(Arc<AtomicBool>);
+
+impl Drop for AbandonOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
 }
 
 /// A step whose room did not read writes nothing; a stale mode binding stops
@@ -435,6 +448,8 @@ impl MemberPortsV1 for GatewayMemberPortsV1<'_> {
         let claim = Arc::clone(&self.claim);
         let live = Arc::clone(&self.live);
         let member = self.member;
+        let abandon = AbandonOnDrop::default();
+        let abandoned = Arc::clone(&abandon.0);
         let ran = tokio::task::spawn_blocking(move || {
             let mut slot = locked(&live);
             slot.as_mut().map_or(Err(INTERNAL), |live| {
@@ -444,7 +459,9 @@ impl MemberPortsV1 for GatewayMemberPortsV1<'_> {
                     forked: &live.forked,
                     inputs: &live.inputs,
                 };
-                steps.declare(&snapshot, &mut live.registry).map(Arc::new)
+                steps
+                    .declare(&snapshot, &mut live.registry, &abandoned)
+                    .map(Arc::new)
             })
         })
         .await;
