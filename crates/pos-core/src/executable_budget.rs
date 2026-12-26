@@ -66,6 +66,18 @@ pub struct PluginCpuReservationV1 {
     pub cpu_reservations_us: [u32; 3],
 }
 
+/// Identity of the `WorldCut` meter that an EBP1 policy names.
+///
+/// Decoding a meter profile proves only its shape and gives no authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorldCutMeterIdentityV1 {
+    /// No `WorldCut` meter is installed.
+    NotInstalled,
+    /// Digest of the installed meter profile, under the domain
+    /// `pigloros.worldcut.meter-profile.v1`.
+    MeterProfile(Hash),
+}
+
 /// Closed structural errors for EBP1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ExecutableBudgetErrorV1 {
@@ -89,7 +101,7 @@ pub struct ExecutableBudgetPolicyInputV1 {
     pub fidelity_budgets: [FidelityBudgetV1; 3],
     pub plugin_cpu_reservations: Vec<PluginCpuReservationV1>,
     pub accounting_semantics: u8,
-    pub execution_profile_hash: Hash,
+    pub worldcut_meter: WorldCutMeterIdentityV1,
     pub max_pass_wall_duration_us: u64,
 }
 
@@ -108,7 +120,7 @@ impl ExecutableBudgetPolicyV1 {
         if input.revision == 0
             || input.cut_budget_family != 0
             || input.accounting_semantics != 0
-            || input.execution_profile_hash == Hash::zero()
+            || input.worldcut_meter == WorldCutMeterIdentityV1::MeterProfile(Hash::zero())
             || input.max_pass_wall_duration_us == 0
             || input.max_event_bytes == 0
             || input.max_event_bytes > input.workload_profile.max_event_bytes()
@@ -181,8 +193,7 @@ impl ExecutableBudgetPolicyV1 {
         }
         encode_rows(&mut out, &self.0.plugin_cpu_reservations);
         encode_uint(&mut out, u64::from(self.0.accounting_semantics));
-        out.extend_from_slice(&[0x58, 32]);
-        out.extend_from_slice(self.0.execution_profile_hash.as_bytes());
+        encode_worldcut_meter(&mut out, self.0.worldcut_meter);
         encode_uint(&mut out, self.0.max_pass_wall_duration_us);
         out
     }
@@ -224,7 +235,7 @@ impl ExecutableBudgetPolicyV1 {
         }
         let plugin_cpu_reservations = reader.rows()?;
         let accounting_semantics = reader.uint_u8()?;
-        let execution_profile_hash = Hash::from_bytes(reader.blob::<32>()?);
+        let worldcut_meter = reader.worldcut_meter()?;
         let max_pass_wall_duration_us = reader.uint()?;
         if reader.offset != bytes.len() {
             return Err(ExecutableBudgetErrorV1::NonCanonical);
@@ -237,7 +248,7 @@ impl ExecutableBudgetPolicyV1 {
             fidelity_budgets,
             plugin_cpu_reservations,
             accounting_semantics,
-            execution_profile_hash,
+            worldcut_meter,
             max_pass_wall_duration_us,
         })?;
         Ok(policy)
@@ -283,6 +294,16 @@ fn encode_uint(out: &mut Vec<u8>, value: u64) {
 
 const fn byte(value: u64) -> u8 {
     value.to_le_bytes()[0]
+}
+
+fn encode_worldcut_meter(out: &mut Vec<u8>, meter: WorldCutMeterIdentityV1) {
+    match meter {
+        WorldCutMeterIdentityV1::NotInstalled => out.extend_from_slice(&[0x81, 0x00]),
+        WorldCutMeterIdentityV1::MeterProfile(digest) => {
+            out.extend_from_slice(&[0x82, 0x01, 0x58, 32]);
+            out.extend_from_slice(digest.as_bytes());
+        }
+    }
 }
 
 fn encode_rows(out: &mut Vec<u8>, rows: &[PluginCpuReservationV1]) {
@@ -395,6 +416,21 @@ impl<'a> Reader<'a> {
             .map_err(|_| ExecutableBudgetErrorV1::InvalidEncoding)
     }
 
+    fn worldcut_meter(&mut self) -> Result<WorldCutMeterIdentityV1, ExecutableBudgetErrorV1> {
+        let length = self.head(4)?.1;
+        if length == 0 {
+            return Err(ExecutableBudgetErrorV1::InvalidEncoding);
+        }
+        match (self.uint()?, length) {
+            (0, 1) => Ok(WorldCutMeterIdentityV1::NotInstalled),
+            (1, 2) => self
+                .blob::<32>()
+                .map(|digest| WorldCutMeterIdentityV1::MeterProfile(Hash::from_bytes(digest))),
+            (0 | 1, _) => Err(ExecutableBudgetErrorV1::InvalidEncoding),
+            _ => Err(ExecutableBudgetErrorV1::UnsupportedValue),
+        }
+    }
+
     fn rows(&mut self) -> Result<Vec<PluginCpuReservationV1>, ExecutableBudgetErrorV1> {
         let count = self.head(4)?.1;
         if count == 0 || count > MAX_PLUGIN_CPU_RESERVATIONS_V1 as u64 {
@@ -459,7 +495,7 @@ mod tests {
                 cpu_reservations_us: [100, 100, 100],
             }],
             accounting_semantics: 0,
-            execution_profile_hash: Hash::from_bytes([7; 32]),
+            worldcut_meter: WorldCutMeterIdentityV1::MeterProfile(Hash::from_bytes([7; 32])),
             max_pass_wall_duration_us: 1_000,
         }
     }
@@ -637,7 +673,7 @@ mod tests {
             Err(ExecutableBudgetErrorV1::FieldOutOfBounds)
         );
         let mut invalid = input();
-        invalid.execution_profile_hash = Hash::zero();
+        invalid.worldcut_meter = WorldCutMeterIdentityV1::MeterProfile(Hash::zero());
         assert_eq!(
             ExecutableBudgetPolicyV1::new(invalid),
             Err(ExecutableBudgetErrorV1::FieldOutOfBounds)

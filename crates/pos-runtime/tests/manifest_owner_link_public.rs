@@ -337,6 +337,8 @@ fn world(timeline_count: usize) -> Fallible<World> {
         registry.register_local(&plugin, slot, vec![role.to_owned()], None, None)?;
     }
     let owner = OwnerIdV1::from_static("open-source-app");
+    // The fixture cuts seal `hash(99)` as their execution profile.
+    registry.name_test_worldcut_meter(hash(99));
     let admitted = registry.admit_local_manifest_registration(owner, 1)?;
     let sources = registry.admitted_manifest_policy_sources(&admitted)?;
     let first = sources.first().ok_or("empty admitted Plugin set")?;
