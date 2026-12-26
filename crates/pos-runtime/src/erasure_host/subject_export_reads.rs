@@ -119,13 +119,10 @@ impl ErasureReadSenderV1<'_> {
 
     /// The chain hash of `parent` at `fork_seq`, a Fork's parent cut digest.
     ///
-    /// It is also field 7 of the Fork's `EXE1`.
-    ///
-    /// It opens no host fence of its own: a build calls it inside the child's
-    /// `Export` ancestry fence, whose ancestry includes `parent` (ADR-142 P10).
-    /// The store adapters' `chain_hash_at` still opens its own `Export` read
-    /// fence on `parent`, so a frozen parent is refused also when this is
-    /// called outside any host fence.
+    /// It opens no host ancestry fence of its own. The store adapters'
+    /// `chain_hash_at` opens its own `Export` read fence on `parent`, so a
+    /// frozen parent is refused also when this is called outside any host
+    /// fence.
     ///
     /// # Errors
     /// A payload-free host error for a stale sender or a failed store read.
@@ -144,10 +141,9 @@ impl ErasureReadSenderV1<'_> {
 
     /// Read one `events` member's own segment up to `local_head` (ADR-142 P10).
     ///
-    /// The read runs inside `meta`'s `Export` ancestry fence. For a Fork it
-    /// first reads the parent's chain hash at the Fork point and then checks
-    /// the deadline; every chunk is charged and then checks the deadline. A
-    /// member with `local_head` 0 reads no Event, so a root of head 0 checks
+    /// The read runs inside `meta`'s `Export` ancestry fence. It never reads
+    /// the parent's chain hash. Every chunk is charged and then checks the
+    /// deadline, so a member with `local_head` 0 reads no Event and checks
     /// nothing. The Events come back with local sequences from 1.
     ///
     /// # Errors
@@ -185,7 +181,6 @@ impl ErasureReadSenderV1<'_> {
         local_head: u64,
         budget: &mut ExportReadBudgetV1,
     ) -> Result<ExportTimelineReadV1, ExportReadErrorV1> {
-        let parent_fork_hash = self.export_parent_hash(meta.fork_point, budget)?;
         let offset = meta.fork_point.map_or(0, |(_, fork_seq)| fork_seq.as_u64());
         let mut events = Vec::new();
         for first in (1..=local_head).step_by(EXPORT_READ_CHUNK_EVENTS_V1) {
@@ -204,25 +199,7 @@ impl ErasureReadSenderV1<'_> {
                     .map(|event| export_local_event(event, offset)),
             );
         }
-        Ok(ExportTimelineReadV1 {
-            events,
-            parent_fork_hash,
-        })
-    }
-
-    fn export_parent_hash(
-        &mut self,
-        fork_point: Option<(TimelineId, Seq)>,
-        budget: &ExportReadBudgetV1,
-    ) -> Result<Option<Hash>, ExportReadErrorV1> {
-        fork_point
-            .map(|(parent, fork_seq)| {
-                let hash = self
-                    .export_chain_hash_at(parent, fork_seq)
-                    .map_err(ExportReadErrorV1::Host);
-                hash.and_then(|hash| check_export_deadline(budget).map(|()| hash))
-            })
-            .transpose()
+        Ok(ExportTimelineReadV1 { events })
     }
 }
 

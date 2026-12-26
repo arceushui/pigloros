@@ -4,7 +4,7 @@
 //! Gateway:
 //!
 //! - the four canonical records: `EXQ1`, the claim payload of an
-//!   `export.request.v1` Event ([`ExportClaimV1`]); `EXE1`, the `events`
+//!   `export.request.v1` Event ([`ExportClaimV1`]); `EXE2`, the `events`
 //!   member of one Timeline ([`ExportEventsMemberV1`]); `EXR1`, the member of
 //!   one Preference or `OptionSpec` revision ([`ExportRevisionMemberV1`]); and
 //!   `EXM1`, the unsigned export manifest ([`ExportManifestV1`]);
@@ -32,8 +32,8 @@ use pos_core::{
     ArtifactOptionalityV1, ArtifactRedactionStateV1, ArtifactStateV1, ArtifactTransitionRuleV1,
     CorrelationId, EntityId, ErasureArtifactClassV1, ErasureHostErrorV1, ErasureReferenceV1,
     ErasureReplayClaimV1, Event, EventId, GatewayModeBindingRecordV1, GatewayModeProfileRefV1,
-    GatewayRevisionKeyV1, GatewayRevisionKindV1, GatewayRevisionStateV1, Hash, KeyIdentityV1,
-    KeyRoleV1, Kind, OwnerIdV1, RegisteredArtifactV1, ReplayClaimEvaluatorV1, TimelineId,
+    GatewayRevisionKeyV1, GatewayRevisionKindV1, GatewayRevisionStateV1, KeyIdentityV1, KeyRoleV1,
+    Kind, OwnerIdV1, RegisteredArtifactV1, ReplayClaimEvaluatorV1, TimelineId,
 };
 use ulid::Ulid;
 
@@ -142,14 +142,14 @@ const CUT_DOMAIN: &[u8] = b"PiglorOS.GatewaySubjectExportCut.v1\0";
 const PROVENANCE_DOMAIN: &[u8] = b"PiglorOS.GatewaySubjectExportProvenance.v1\0";
 const PROVENANCE_ORIGIN: &str = "host-derived";
 const CLAIM_MAGIC: &str = "EXQ1";
-const EVENTS_MAGIC: &str = "EXE1";
+const EVENTS_MAGIC: &str = "EXE2";
 const REVISION_MAGIC: &str = "EXR1";
 const MANIFEST_MAGIC: &str = "EXM1";
 const MANIFEST_SIGNATURE: &str = "unsigned";
 const RECORD_VERSION: u64 = 1;
 const EVENT_SCHEMA_VERSION: u64 = 1;
 const CLAIM_FIELDS: usize = 11;
-const EVENTS_FIELDS: usize = 9;
+const EVENTS_FIELDS: usize = 8;
 const REVISION_FIELDS: usize = 9;
 const MANIFEST_FIELDS: usize = 10;
 const MANIFEST_ROW_FIELDS: usize = 9;
@@ -208,7 +208,7 @@ pub enum SubjectExportErrorV1 {
 pub enum SubjectExportClassV1 {
     /// The `EXM1` manifest, member 0 of every export.
     ReproManifest,
-    /// One `EXE1` Timeline member.
+    /// One `EXE2` Timeline member.
     Events,
     /// One `EXR1` revision member.
     Revisions,
@@ -367,11 +367,13 @@ pub struct ExportForkPointV1 {
     pub parent: TimelineId,
     /// The parent sequence the Fork was cut at.
     pub fork_seq: u64,
-    /// The parent's chain hash at `fork_seq`.
-    pub parent_fork_hash: [u8; 32],
 }
 
-/// The `EXE1` member of one Timeline (ADR-142 P10); its head is its row count.
+/// The `EXE2` member of one Timeline; its head is its row count.
+///
+/// A Fork holds no chain hash of its parent: the hash covers every parent
+/// Event without a secret, so it would let a reader test guesses about a
+/// withheld one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportEventsMemberV1 {
     /// The Timeline.
@@ -519,13 +521,11 @@ pub enum ExportReadErrorV1 {
     DeadlineExceeded,
 }
 
-/// The own-segment Events of one `events` member and its parent hash.
+/// The own-segment Events of one `events` member.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportTimelineReadV1 {
     /// The Events from local sequence 1 to the pinned head, renumbered local.
     pub events: Vec<Event>,
-    /// The parent's chain hash at the Fork point, for a Fork.
-    pub parent_fork_hash: Option<Hash>,
 }
 
 /// The ADR-142 P13 code of a member class.
@@ -786,7 +786,7 @@ pub fn export_event_rows_v1(
     })
 }
 
-/// The `EXE1` bytes of one Timeline member of `actor`'s export (ADR-142 P10).
+/// The `EXE2` bytes of one Timeline member of `actor`'s export.
 ///
 /// # Errors
 /// [`SubjectExportErrorV1::Invalid`] when a kept row is another entity's or
@@ -810,8 +810,6 @@ pub fn encode_export_events_member_v1(
     );
     write_export_optional(&mut out, fork.map(|fork| fork.fork_seq), cbor::unsigned);
     cbor::unsigned(&mut out, cbor::length(member.rows.len()));
-    let hash = fork.map(|fork| fork.parent_fork_hash);
-    write_export_optional(&mut out, hash, |out, hash| cbor::bytes(out, &hash));
     cbor::array(&mut out, member.rows.len());
     for (position, row) in (1..).zip(&member.rows) {
         write_export_row(&mut out, position, row);
@@ -825,7 +823,7 @@ pub fn encode_export_events_member_v1(
         .ok_or(SubjectExportErrorV1::Invalid)
 }
 
-/// Read an `EXE1` member of `actor`'s export back.
+/// Read an `EXE2` member of `actor`'s export back.
 ///
 /// # Errors
 /// [`SubjectExportErrorV1::Corrupt`] for bytes over 8 MiB, an `owner` that
@@ -1478,17 +1476,13 @@ fn read_export_events_member(
     let parent = reader.export_optional(ExportReaderV1::export_fixed::<16>);
     let fork_seq = reader.export_optional(ExportReaderV1::export_uint);
     reader.export_uint();
-    let parent_fork_hash = reader.export_optional(ExportReaderV1::export_fixed::<32>);
     let rows = reader.export_list(usize::MAX, read_export_row);
-    let fork =
-        parent
-            .zip(fork_seq)
-            .zip(parent_fork_hash)
-            .map(|((parent, fork_seq), parent_fork_hash)| ExportForkPointV1 {
-                parent: TimelineId::from_ulid(Ulid::from_bytes(parent)),
-                fork_seq,
-                parent_fork_hash,
-            });
+    let fork = parent
+        .zip(fork_seq)
+        .map(|(parent, fork_seq)| ExportForkPointV1 {
+            parent: TimelineId::from_ulid(Ulid::from_bytes(parent)),
+            fork_seq,
+        });
     ExportEventsMemberV1 {
         timeline_id,
         actor_owned: owner == Some(actor.inner().to_bytes()),
