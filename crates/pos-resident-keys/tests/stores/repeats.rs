@@ -6,6 +6,7 @@ use super::*;
 on_both!(
     an_id_frozen_again_keeps_the_logs_time_and_closes_the_routes,
     a_rejected_old_request_leaves_the_note_until_the_person_asks_again,
+    a_noted_erasure_stays_noted_and_askable_until_it_is_repeated,
     a_log_time_from_another_database_repeats_nothing,
     only_a_later_receipted_erasure_of_the_person_and_class_repeats,
     an_erasure_without_a_time_repeats_nothing,
@@ -142,6 +143,43 @@ fn a_rejected_old_request_leaves_the_note_until_the_person_asks_again<D: Databas
     town.crash()?;
     town.start()?;
     assert_eq!(town.data.noted_repeats()?, []);
+    Ok(())
+}
+
+/// What a start would let someone ask for, had the Local Principal named the
+/// person. This setup has no Local Principal, so it is added to real facts.
+fn askable<D: Database>(town: &mut Town<D>) -> TestResult<Vec<ErasureReferenceV1>> {
+    let file = ResidentFileStateV1::Read(town.holder()?.facts());
+    let query = resident_start_query(GATEWAY, &file, None);
+    let mut store = town.data.port().resident_start_facts(&query)?;
+    store.principal_actors = vec![PERSON];
+    let plan = check_start(GATEWAY, &file, None, &store)?.ok_or("nothing to start")?;
+    Ok(plan.askable)
+}
+
+fn a_noted_erasure_stays_noted_and_askable_until_it_is_repeated<D: Database>() -> TestResult {
+    let Erased {
+        mut town,
+        older,
+        erasure,
+        ..
+    } = erased::<D>()?;
+    town.put_data(older)?;
+    town.start()?;
+    // The host stops before anyone asks.
+    town.crash()?;
+    assert_eq!(askable(&mut town)?, [erasure.request()]);
+    let second = town.start()?;
+    assert!(second.store.repeats.is_empty());
+    assert!(second.repeated.is_empty());
+    assert_eq!(town.data.noted_repeats()?, [erasure.request()]);
+
+    let asked = Erasure::private(PERSON, 2)?;
+    town.data.freeze(&asked)?;
+    town.data.finish(&asked)?;
+    assert_eq!(askable(&mut town)?, []);
+    let third = town.start()?;
+    assert_eq!(third.repeated, [erasure.request()]);
     Ok(())
 }
 
