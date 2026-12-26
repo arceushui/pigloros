@@ -90,7 +90,7 @@ fn show_once(
 
 /// The text in groups of five characters.
 fn grouped(text: &str) -> Zeroizing<String> {
-    let mut groups = Zeroizing::new(String::with_capacity(text.len() * 2));
+    let mut groups = Zeroizing::new(String::with_capacity(text.len().saturating_mul(2)));
     for (index, character) in text.chars().enumerate() {
         if index > 0 && index % 5 == 0 {
             groups.push(' ');
