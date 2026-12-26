@@ -1,6 +1,6 @@
 //! The directory the copy is written to: its mark and its file system.
 
-use std::fs::read_to_string;
+use std::fs::read;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -92,13 +92,21 @@ fn named_mount(table: &str, mount_id: u64) -> Option<ResidentPlaceMountV1> {
     })
 }
 
+/// A mount table as text. A name that isn't UTF-8, of any mount on the host,
+/// must not hide the other mounts.
+fn table_text(table: &[u8]) -> String {
+    String::from_utf8_lossy(table).into_owned()
+}
+
 /// The mount id of an open directory and the mount table of the process.
 fn mount_table_of(directory: &OwnedFd) -> Option<(u64, String)> {
     let mask = StatxFlags::MNT_ID;
     let status = fs::statx(directory, "", AtFlags::EMPTY_PATH, mask)
         .ok()
         .filter(|status| StatxFlags::from_bits_retain(status.stx_mask).contains(mask));
-    let table = read_to_string("/proc/self/mountinfo").ok();
+    let table = read("/proc/self/mountinfo")
+        .ok()
+        .map(|table| table_text(&table));
     status.map(|status| status.stx_mnt_id).zip(table)
 }
 

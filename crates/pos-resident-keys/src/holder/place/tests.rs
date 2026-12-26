@@ -77,6 +77,15 @@ fn the_names_of_a_mount_are_told_without_the_tables_escapes() {
 }
 
 #[test]
+fn a_name_that_is_not_utf8_hides_no_other_mount() {
+    let table = table_text(
+        b"22 1 8:1 / /mnt/\xff rw - ext4 /dev/sda1 rw\n\
+          36 22 0:31 / /data rw - btrfs /dev/sdb rw\n",
+    );
+    assert_eq!(mount_line(&table, 36), Some(("/data", "/dev/sdb")));
+}
+
+#[test]
 fn a_directory_has_the_source_of_its_mount() -> TestResult {
     let directory = tempfile::tempdir()?;
     let open = files::open_directory(directory.path())?;
