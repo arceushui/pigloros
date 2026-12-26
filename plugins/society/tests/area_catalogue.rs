@@ -111,6 +111,14 @@ fn a_room_can_describe_an_area_without_an_approver() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn an_area_has_the_empty_configuration_details() {
+    assert_eq!(
+        <SocietyAreaPlugin as InstalledPluginFactoryV1>::configuration_details(&SocietyArea::A),
+        pos_runtime::EMPTY_CONFIGURATION_DETAILS_V1
+    );
+}
+
 /// How a factory of this test differs from the reviewed one.
 #[derive(Clone, Copy)]
 enum Change {
