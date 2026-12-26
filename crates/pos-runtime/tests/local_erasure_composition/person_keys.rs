@@ -671,6 +671,47 @@ fn a_pass_asks_a_refusing_key_file_once() -> TestResult {
     Ok(())
 }
 
+/// The bytes that the write-ahead log of `store` holds: none after a purge.
+fn logged(store: &LocalStore) -> TestResult<u64> {
+    Ok(std::fs::metadata(format!("{}-wal", store.path))?.len())
+}
+
+/// The local replica waits for a refused key, so the database file is purged
+/// ahead of it, with no owner result. A purge that fails holds nothing up and
+/// is tried again in a later pass.
+#[test]
+fn what_is_erased_is_purged_while_the_replica_waits() -> TestResult {
+    let request = request_of(1)?;
+    let (mut fixture, ()) = Fixture::open(
+        Adapter::Sqlite,
+        &GrantShape::standard(),
+        (driver_case()?, 4_096),
+        readable_by_the_person_key,
+    )?;
+    fixture
+        .host
+        .bind_resident_key_file(key_file(|_| Err(DoesNotFit)));
+    submitted(&mut fixture.host, 1, ErasureScopeV1::PrivateSubjectData)?;
+    let store = fixture.sqlite.as_ref().ok_or("no store")?;
+    let driver = driver();
+    // A held reader keeps the purge from emptying the log.
+    let reader = held_reader(store)?;
+    assert_eq!(
+        driver.drive(&mut fixture.host, request).map(drop),
+        Err(ErasureHostErrorV1::AdapterFailure)
+    );
+    assert!(logged(store)? > 0);
+    drop(reader);
+    let results = retained(&store.path)?;
+    assert_eq!(
+        driver.drive(&mut fixture.host, request).map(drop),
+        Err(ErasureHostErrorV1::AdapterFailure)
+    );
+    assert_eq!(logged(store)?, 0);
+    assert_eq!(retained(&store.path)?, results);
+    Ok(())
+}
+
 /// Only a key file that refuses is passed over: a store that refuses the key
 /// step stops the pass at its first command, a key command.
 #[test]

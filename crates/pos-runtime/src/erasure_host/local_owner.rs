@@ -370,6 +370,23 @@ impl ErasureCommandSenderV1<'_> {
             .and_then(|()| erased_revisions(self.host.store.host_store(), command))
     }
 
+    /// Purge what an attempt's erasures have left in the database file, while
+    /// its `local-replica` command still waits for a refused key step. It
+    /// runs outside every fence and writes no owner result and no record, so
+    /// it can be repeated; the `local-replica` command purges again.
+    ///
+    /// # Errors
+    /// A payload-free host error when the host is stale or the purge fails.
+    pub(crate) fn purge_erased_residue(&mut self) -> Result<(), ErasureHostErrorV1> {
+        self.host.ensure_generation(self.generation).and_then(|()| {
+            self.host
+                .store
+                .host_store()
+                .purge_local_replica_residue()
+                .map_err(map_erasure_error)
+        })
+    }
+
     /// Run the owner work of one dispatched command and return its owner
     /// result, or `None` when the command is held back with nothing committed
     /// for it; `LocalErasureExecutorV1` is the only caller.

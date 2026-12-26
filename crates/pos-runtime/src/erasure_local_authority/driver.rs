@@ -80,6 +80,9 @@ pub struct LocalErasureDriverV1 {
     /// The key commands whose key step was refused in the pass that
     /// [`Self::advance`] is in the middle of.
     refused: Mutex<RefusedV1>,
+    /// The requests whose database file was purged while a refused key step
+    /// held their local replica back. A restart purges once more.
+    purged: Mutex<BTreeSet<ErasureReferenceV1>>,
 }
 
 /// The key commands of one pass whose key step was refused. Each try copies
@@ -147,6 +150,7 @@ impl LocalErasureDriverV1 {
         Self {
             signer,
             refused: Mutex::new(BTreeSet::new()),
+            purged: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -391,9 +395,25 @@ impl LocalErasureDriverV1 {
                     })
             })
             .and_then(|executed| match executed {
-                Some(result) => self.acknowledged(host, request, &result),
-                None => self.next_attempt(host, request),
+                OutboxV1::Ran(result) => self.acknowledged(host, request, &result),
+                OutboxV1::Empty => self.next_attempt(host, request),
+                OutboxV1::Held => {
+                    self.purge_ahead(host, request);
+                    Err(ErasureHostErrorV1::AdapterFailure)
+                }
             })
+    }
+
+    /// Purge the database file once for `request`, whose outbox holds only
+    /// refused and waiting commands, so what has been erased doesn't stay in
+    /// it until the local replica can run. A purge that fails holds nothing
+    /// up and is tried again in a later pass.
+    fn purge_ahead(&self, host: &mut ErasureExecutionHostV1, request: ErasureReferenceV1) {
+        once_done(&self.purged, request, || {
+            host.command_sender()
+                .and_then(|mut sender| sender.purge_erased_residue())
+                .is_ok()
+        });
     }
 
     /// Acknowledge `result` under a purpose-1 ELS1 over its ELO1.
@@ -486,26 +506,44 @@ fn run_once(
     outcome
 }
 
+/// What a run of an attempt's outbox came to.
+#[derive(Debug, Eq, PartialEq)]
+enum OutboxV1<R> {
+    /// There is no command.
+    Empty,
+    /// The owner result that a command made durable.
+    Ran(R),
+    /// Every command is held back: refused, or waiting for one that was.
+    Held,
+}
+
 /// Run the outbox `commands` in order up to the first that makes an owner
 /// result durable, passing over each command that is held back (`run` gives
-/// `None`). `None` when there is no command.
+/// `None`).
 ///
 /// # Errors
-/// That of the first command that fails, after which none runs; and
-/// [`ErasureHostErrorV1::AdapterFailure`] when every command is held back.
+/// That of the first command that fails, after which none runs.
 fn first_result<C, R>(
     commands: &[C],
     mut run: impl FnMut(&C) -> Result<Option<R>, ErasureHostErrorV1>,
-) -> Result<Option<R>, ErasureHostErrorV1> {
+) -> Result<OutboxV1<R>, ErasureHostErrorV1> {
     for command in commands {
         if let Some(result) = run(command)? {
-            return Ok(Some(result));
+            return Ok(OutboxV1::Ran(result));
         }
     }
-    if commands.is_empty() {
-        Ok(None)
+    Ok(if commands.is_empty() {
+        OutboxV1::Empty
     } else {
-        Err(ErasureHostErrorV1::AdapterFailure)
+        OutboxV1::Held
+    })
+}
+
+/// Run `act` for `subject` unless it has succeeded for it before.
+fn once_done<T: Ord>(done: &Mutex<BTreeSet<T>>, subject: T, act: impl FnOnce() -> bool) {
+    let mut done = done.lock().unwrap_or_else(PoisonError::into_inner);
+    if !done.contains(&subject) && act() {
+        done.insert(subject);
     }
 }
 
@@ -554,7 +592,7 @@ mod tests {
     /// `outcomes`, and report how many ran.
     fn ran(
         outcomes: &[Result<Option<usize>, ErasureHostErrorV1>],
-    ) -> (Result<Option<usize>, ErasureHostErrorV1>, usize) {
+    ) -> (Result<OutboxV1<usize>, ErasureHostErrorV1>, usize) {
         let mut calls = 0;
         let result = first_result(outcomes, |outcome| {
             calls += 1;
@@ -565,14 +603,13 @@ mod tests {
 
     #[test]
     fn a_held_command_is_passed_over_up_to_the_first_result() {
-        assert_eq!(ran(&[]), (Ok(None), 0));
-        assert_eq!(ran(&[Ok(Some(1)), Ok(Some(2))]), (Ok(Some(1)), 1));
-        assert_eq!(ran(&[Ok(None), Ok(None), Ok(Some(3))]), (Ok(Some(3)), 3));
-        // Every command held back is an error, never an empty outbox.
+        assert_eq!(ran(&[]), (Ok(OutboxV1::Empty), 0));
+        assert_eq!(ran(&[Ok(Some(1)), Ok(Some(2))]), (Ok(OutboxV1::Ran(1)), 1));
         assert_eq!(
-            ran(&[Ok(None), Ok(None)]),
-            (Err(ErasureHostErrorV1::AdapterFailure), 2)
+            ran(&[Ok(None), Ok(None), Ok(Some(3))]),
+            (Ok(OutboxV1::Ran(3)), 3)
         );
+        assert_eq!(ran(&[Ok(None), Ok(None)]), (Ok(OutboxV1::Held), 2));
     }
 
     #[test]
@@ -591,5 +628,18 @@ mod tests {
                 "{error:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_purge_runs_until_it_succeeds_and_then_once_for_each_request() {
+        let done = Mutex::default();
+        let mut calls = Vec::new();
+        for (request, succeeds) in [(1, false), (1, true), (1, true), (2, true), (2, false)] {
+            once_done(&done, request, || {
+                calls.push((request, succeeds));
+                succeeds
+            });
+        }
+        assert_eq!(calls, [(1, false), (1, true), (2, true)]);
     }
 }
