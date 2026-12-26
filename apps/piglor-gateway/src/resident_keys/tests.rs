@@ -9,15 +9,18 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 use pos_core::{
-    ErasureInventoryPersistencePortV1 as _, Hash, ResidentFileNoteV1, ResidentHolderV1,
+    EntityId, ErasureInventoryPersistencePortV1 as _, Hash, ResidentFileNoteV1, ResidentHolderV1,
     ResidentKeyStorePortV1 as _, ResidentNotedFileV1, ResidentRoleV1, WallTime,
 };
-use pos_crypto::resident::key_file::ResidentKeyFileV1;
-use pos_crypto::resident::keys::ResidentRecoveryPairV1;
+use pos_crypto::resident::key_file::{
+    ResidentDeletionV1, ResidentKeyEntryV1, ResidentKeyFileV1, ResidentLogEntryV1,
+};
+use pos_crypto::resident::keys::{ResidentKeyV1, ResidentRecoveryPairV1};
 use pos_crypto::resident::text::{ResidentCheckCodeTextV1, ResidentSignerTextV1};
 use pos_resident_keys::{ResidentKeyConfigV1, ResidentKeyErrorV1, ResidentKeyHolder};
 use pos_store::sqlite::SqliteStore;
 use tempfile::TempDir;
+use ulid::Ulid;
 use zeroize::Zeroizing;
 
 use super::status_file::{
@@ -285,6 +288,44 @@ fn a_file_of_an_earlier_starting_again_is_finished_with_exit_code_81() -> TestRe
             fixture.signer()?
         )
     );
+    Ok(())
+}
+
+/// Only a file as switching on writes it counts as that run's own.
+#[test]
+fn a_file_with_anything_more_is_of_an_earlier_starting_again() -> TestResult {
+    let place = place()?;
+    let (backed_up, _) = Fixture::backed_up(&place)?;
+    let backed_up = backed_up.file()?;
+    let key = ResidentKeyEntryV1 {
+        role: ResidentRoleV1::Memory,
+        key: ResidentKeyV1::new([7; 16], [8; 32])?,
+    };
+    let entry = ResidentLogEntryV1 {
+        number: 1,
+        time: WallTime::from_micros(NOW),
+        deletion: ResidentDeletionV1::RetentionEnded {
+            room: EntityId::from_ulid(Ulid::from_bytes([5; 16])),
+            key_ids: vec![[7; 16]],
+        },
+    };
+    let changes: [&dyn Fn(&mut ResidentKeyFileV1); 4] = [
+        &|file| file.shared.number = 2,
+        &|file| file.shared.keys.push(key.clone()),
+        &|file| file.shared.log.push(entry.clone()),
+        &|file| {
+            file.shared.check_code = backed_up.shared.check_code;
+            file.host.backup.clone_from(&backed_up.host.backup);
+        },
+    ];
+    for change in changes {
+        let fixture = Fixture::switched_on()?;
+        let mut file = fixture.file()?;
+        change(&mut file);
+        fixture.write_file(&file)?;
+        let outcome = fixture.run(&["switch-on", &fixture.database()?])?;
+        assert_eq!(outcome.exit_code, 81, "{}", outcome.report);
+    }
     Ok(())
 }
 
