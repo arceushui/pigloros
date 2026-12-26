@@ -240,8 +240,6 @@ struct ExportCutTimelineV1 {
     local_head: u64,
     /// The metadata of a readable Timeline; `None` for one pinned unavailable.
     meta: Option<TimelineMeta>,
-    /// Whether an unavailable Timeline is hidden rather than frozen.
-    hidden: bool,
 }
 
 /// One stored claim, as a read finds it.
@@ -736,7 +734,6 @@ fn export_cut_timeline(
             id: row.id,
             local_head: 0,
             meta: None,
-            hidden: !row.frozen,
         });
     }
     host.read_fenced(|reads| reads.timeline(row.id))
@@ -746,7 +743,6 @@ fn export_cut_timeline(
             id: row.id,
             local_head: timeline.head.as_u64(),
             meta: Some(timeline.meta),
-            hidden: false,
         })
 }
 
@@ -805,19 +801,9 @@ fn build_cut_member(
     limits: &ExportLimitsV1,
 ) -> BuildResult<BuiltExportMemberV1> {
     timeline.meta.as_ref().map_or_else(
-        || Ok(unread_cut_member(timeline)),
+        || Ok(frozen_export_member(timeline.id)),
         |meta| build_timeline_member(host, actor, meta, timeline.local_head, budget, limits),
     )
-}
-
-/// The member of a Timeline the cut pins without a read; a freeze takes
-/// precedence over geographic evidence.
-const fn unread_cut_member(timeline: &ExportCutTimelineV1) -> BuiltExportMemberV1 {
-    if timeline.hidden {
-        hidden_export_member(timeline.id)
-    } else {
-        frozen_export_member(timeline.id)
-    }
 }
 
 /// Add `member`'s bytes to the build's running total, then check the total

@@ -885,7 +885,6 @@ fn a_frozen_member_contributes_no_commit_epoch() {
         id: root,
         local_head: 1,
         meta: None,
-        hidden: false,
     }];
     let limits = ExportLimitsV1::SERVED;
     let budget = export_budget(&limits, Instant::now());
@@ -2493,7 +2492,6 @@ fn the_epoch_lookups_check_the_deadline_after_every_chunk() {
             id: meta.id,
             meta: Some(meta.clone()),
             local_head,
-            hidden: false,
         };
         let mut epochs = BTreeSet::new();
         let looked_up = export_timeline_epochs(binding, &timeline, &mut epochs, (deadline, &clock));
@@ -2506,7 +2504,6 @@ fn the_epoch_lookups_check_the_deadline_after_every_chunk() {
         id: meta.id,
         meta: Some(meta),
         local_head: 257,
-        hidden: false,
     };
     let late = || deadline;
     let mut epochs = BTreeSet::new();
@@ -2628,7 +2625,6 @@ fn a_failing_binding_port_is_a_store_failure() {
         id: meta.id,
         meta: Some(meta),
         local_head: 1,
-        hidden: false,
     };
     let deadline = Instant::now() + Duration::from_secs(1);
     for (error, expected) in [
@@ -2715,7 +2711,6 @@ fn every_local_sequence_is_looked_up_exactly_once() {
         id: meta.id,
         meta: Some(meta),
         local_head: 600,
-        hidden: false,
     };
     let port = ScriptedBindingV1::recording_binding_port();
     let mut epochs = BTreeSet::new();
