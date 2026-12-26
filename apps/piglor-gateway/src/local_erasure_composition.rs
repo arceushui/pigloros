@@ -18,7 +18,7 @@
 //! Both serve modes load the installed TPS1 through the shared deployment
 //! trust loader ([`pos_local_erasure_loader::deployment_trust`]); an
 //! Air-Gapped deployment seeds the same trust state store with its bundled
-//! TPS1 (D17).
+//! genesis TPS1.
 //!
 //! Composition runs under the store's shared mode lock, before the erasure
 //! host opens: the shared loader
