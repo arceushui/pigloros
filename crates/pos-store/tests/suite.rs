@@ -109,6 +109,7 @@ mod recipient_export_withdrawal_public;
 mod recipient_key_owner_public;
 mod resident_grant_endings;
 mod resident_key_rows;
+mod resident_store_failures;
 mod second_writer_public;
 mod sqlite_native_build_public;
 #[cfg(feature = "test-support")]

@@ -440,11 +440,94 @@ fn a_refused_ending_notes_nothing() -> TestResult {
             ),
             "{name}"
         );
+        let held = fixture.timeline;
+        fixture.timeline = TimelineId::new();
+        let unknown = fixture.revocation(seq, seq + 1)?;
+        assert!(fixture.end(&unknown).is_err(), "{name}");
+        fixture.timeline = held;
         let facts = fixture.facts(vec![fixture.log_grant()])?;
         assert_eq!(facts.ended_grants, [], "{name}");
         assert_eq!(facts.highest_time, WallTime::from_micros(0), "{name}");
         assert_eq!(facts.log_grants, [ResidentGrantStandingV1::Given], "{name}");
     }
+    Ok(())
+}
+
+/// A `SQLite` fixture in a file, so a second connection can damage it.
+fn seeded_in(directory: &tempfile::TempDir) -> Result<Seeded, Box<dyn std::error::Error>> {
+    let path = directory.path().join("resident.sqlite3");
+    let location = path.to_str().ok_or("non-UTF-8 path")?;
+    let clock = Arc::new(AtomicU64::new(NOW));
+    let store = SqliteStore::open_with_clock(location, Box::new(FixedClock(Arc::clone(&clock))))?;
+    Seeded::new("sqlite file", Box::new(store), clock)
+}
+
+/// The record key of the fixture's grant, as a `SQLite` blob literal.
+fn grant_blob(fixture: &Seeded) -> String {
+    let grant = fixture.grant_ref();
+    let timeline = u128::from_be_bytes(grant.timeline.inner().to_bytes());
+    let event = u128::from_be_bytes(grant.event.inner().to_bytes());
+    format!("x'{timeline:032x}{event:032x}'")
+}
+
+#[test]
+fn an_ending_that_cannot_be_read_or_noted_is_not_appended() -> TestResult {
+    // The record kind of the ended grants is 4.
+    let cases = [
+        (
+            "INSERT INTO resident_records VALUES (4, GRANT, 'text')",
+            "DELETE FROM resident_records WHERE kind = 4",
+        ),
+        (
+            "CREATE TRIGGER deny BEFORE INSERT ON resident_records
+             WHEN NEW.kind = 4 BEGIN SELECT RAISE(ABORT, 'denied'); END",
+            "DROP TRIGGER deny",
+        ),
+    ];
+    for (damage, repair) in cases {
+        let directory = tempfile::tempdir()?;
+        let mut fixture = seeded_in(&directory)?;
+        let raw = rusqlite::Connection::open(directory.path().join("resident.sqlite3"))?;
+        raw.execute_batch(&damage.replace("GRANT", &grant_blob(&fixture)))?;
+        let seq = fixture.grant.seq.as_u64();
+        let draft = fixture.revocation(seq, seq + 1)?;
+        assert!(
+            matches!(fixture.end(&draft), Err(CoreError::Storage(_))),
+            "{damage}"
+        );
+        raw.execute_batch(repair)?;
+        let facts = fixture.facts(vec![fixture.log_grant()])?;
+        assert_eq!(facts.ended_grants, [], "{damage}");
+        assert_eq!(
+            facts.log_grants,
+            [ResidentGrantStandingV1::Given],
+            "{damage}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn an_unreadable_logged_note_of_an_ending_is_damage() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let mut fixture = seeded_in(&directory)?;
+    let seq = fixture.grant.seq.as_u64();
+    fixture.end(&fixture.revocation(seq, seq + 1)?)?;
+    let raw = rusqlite::Connection::open(directory.path().join("resident.sqlite3"))?;
+    // The record kind of the logged grants is 7.
+    let grant = grant_blob(&fixture);
+    raw.execute_batch(&format!(
+        "INSERT INTO resident_records VALUES (7, {grant}, 'text')"
+    ))?;
+    let query = ResidentStartQueryV1 {
+        holder: ResidentHolderV1::Gateway,
+        log_grants: Vec::new(),
+        principal_grant: None,
+    };
+    assert_eq!(
+        fixture.store.resident_start_facts(&query),
+        Err(ResidentKeyStoreErrorV1::Damaged)
+    );
     Ok(())
 }
 

@@ -369,15 +369,42 @@ fn no_debug_form_and_no_file_holds_an_id_in_clear() -> TestResult {
     );
     let person = person().inner().to_string();
     let room = room().inner().to_string();
-    for secret in [
+    for (index, secret) in [
         format!("{marked:?}"),
         format!("{:?}", facts.file_id),
         person,
         room,
         directory.path().display().to_string(),
-    ] {
-        assert!(!text.contains(&secret), "{secret} in {text}");
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(!text.contains(secret), "secret {index} is said");
     }
+    assert_eq!(
+        format!("{holder:?} {lent}"),
+        "ResidentKeyHolder { holder: Gateway, .. } ResidentLentKeys { role: RoomSpeech, .. }"
+    );
+    let number = facts.number;
+    assert_eq!(
+        format!("{facts:?}"),
+        format!(
+            "ResidentFileFactsV1 {{ holder: Gateway, number: {number}, dropped_through: 0, \
+             just_restored: false, keys: 64, log: 1, confirmed_number: None, \
+             stands_in: true, backup: false, .. }}"
+        )
+    );
+    assert!(format!("{:?}", facts.keys).contains(
+        "ResidentKeyFactV1 { role: RoomSpeech, handed_out: true, \
+             kept_out_of_copy: false, .. }"
+    ));
+    assert_eq!(
+        format!("{:?} {actions:?}", facts.log),
+        format!(
+            "[ResidentLogFactV1 {{ number: {number}, held: true, .. }}] \
+             ResidentFileActionsV1 {{ log: 1, destroy: 1, mark: 1 }}"
+        )
+    );
     let bytes = fs::read(key_path(&directory))?;
     for id in [marked, facts.file_id, [0x77; 16], [0x66; 16]] {
         assert!(!bytes.windows(id.len()).any(|window| window == id));
