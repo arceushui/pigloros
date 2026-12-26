@@ -39,7 +39,7 @@ fn no_change_is_written_to_a_file_older_than_the_store_says() -> TestResult {
         let destroyed = holder.destroy(erasure(1, Vec::new())?, now(), now());
         assert_eq!(destroyed.err(), Some(not_started));
         assert_eq!(holder.drop_due_entries(now(), None), Err(not_started));
-        assert_eq!(fs::read(key_path(&state))?, before, "{backup}");
+        assert!(fs::read(key_path(&state))? == before, "{backup}");
     }
     Ok(())
 }
@@ -54,7 +54,10 @@ fn a_copy_is_not_prepared_before_a_start() -> TestResult {
     let looked = look(&mut holder, now())?;
     let prepared = holder.prepare_copy(&looked, now());
     assert_eq!(prepared.err(), Some(ResidentKeyErrorV1::NotStarted));
-    assert_eq!(fs::read(key_path(&state))?, before);
+    assert!(
+        fs::read(key_path(&state))? == before,
+        "the key file differs"
+    );
     Ok(())
 }
 
@@ -104,7 +107,7 @@ fn a_start_takes_only_the_file_that_was_checked() -> TestResult {
         let before = fs::read(key_path(&state))?;
         let started = holder.begin_start(plan, now());
         assert_eq!(started.err(), Some(ResidentKeyErrorV1::StalePlan));
-        assert_eq!(fs::read(key_path(&state))?, before, "{again}");
+        assert!(fs::read(key_path(&state))? == before, "{again}");
     }
     Ok(())
 }
@@ -125,7 +128,10 @@ fn a_second_place_is_set_up_before_a_start_unless_the_file_is_old() -> TestResul
     let current = [noted(facts.file_id, facts.number)];
     let done = holder.begin_add_place(now(), &current)?.run();
     assert_eq!(holder.add_second_place(&done, &newer), Err(older));
-    assert_eq!(fs::read(key_path(&state))?, before);
+    assert!(
+        fs::read(key_path(&state))? == before,
+        "the key file differs"
+    );
     holder.add_second_place(&done, &current)?;
     assert!(holder.facts().number > facts.number);
     Ok(())

@@ -140,7 +140,10 @@ fn the_largest_new_file_takes_its_first_copy_and_a_longer_one_is_refused() -> Te
         holder.start_again(&store, 0, now()),
         Err(ResidentKeyErrorV1::DeletionDoesNotFit)
     );
-    assert_eq!(fs::read(key_path(&state))?, before);
+    assert!(
+        fs::read(key_path(&state))? == before,
+        "the key file differs"
+    );
 
     holder.content.shared.log = log_of(LARGEST, measured)?;
     holder.start_again(&store, 0, now())?;

@@ -344,7 +344,10 @@ fn only_an_erasure_takes_a_persons_data_key() -> TestResult {
         let refused = holder.destroy(deletion, now(), now());
         assert_eq!(refused.err(), Some(ResidentKeyErrorV1::Refused));
     }
-    assert_eq!(fs::read(key_path(&state))?, before);
+    assert!(
+        fs::read(key_path(&state))? == before,
+        "the key file differs"
+    );
     holder.destroy(erasure(1, vec![person_key])?, now(), now())?;
     assert!(!ids(&holder.facts()).contains(&person_key));
     Ok(())
