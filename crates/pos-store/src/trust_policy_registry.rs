@@ -206,6 +206,10 @@ impl CurrentTrustPolicyV1 {
     }
 }
 
+/// Whether the current TPS1 permits one EPF1 and its claimed signing root: the
+/// raw digest and that root, or why not. The EPF1 signature is not verified.
+pub type Epf1TrustVerdictV1 = Result<([u8; 32], TrustPolicyRootV1), TrustPolicyRegistryErrorV1>;
+
 /// Safe, closed TPS1 deployment admission errors.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum TrustPolicyRegistryErrorV1 {
@@ -406,16 +410,57 @@ impl DeploymentTrustPolicyRegistryV1 {
     /// authenticates against the release anchor, or holds an expiry that is
     /// not a valid UTC time.
     pub fn current_trust_policy(&self) -> Result<CurrentTrustPolicyV1, TrustPolicyRegistryErrorV1> {
+        self.read_current().map(|(current, _)| current)
+    }
+
+    /// Check each EPF1 of `requests` against the current TPS1 at `now`,
+    /// without changing the store.
+    ///
+    /// One read of the store serves the whole call, so the returned policy and
+    /// every verdict, in request order, belong to the same TPS1 even while an
+    /// operator command installs a successor. The checks are those of
+    /// [`Self::with_admitted_epf1`], but the Air-Gapped high-water mark is only
+    /// compared, never advanced.
+    ///
+    /// # Errors
+    /// Fails as [`Self::current_trust_policy`] does, when `now` is before the
+    /// Unix epoch, and when the release's [`DeploymentClockV1`] refuses `now`.
+    /// A refusal of one EPF1 is its own verdict and leaves the others
+    /// unaffected.
+    pub fn verify_current_epf1s(
+        &self,
+        requests: &[GatewayEpf1TrustRequestV1<'_>],
+        now: SystemTime,
+    ) -> Result<(CurrentTrustPolicyV1, Vec<Epf1TrustVerdictV1>), TrustPolicyRegistryErrorV1> {
+        let now = utc_seconds(now)?;
+        let (current, utc_high_water) = self.read_current()?;
+        self.release
+            .clock
+            .check(now, current.expiry, utc_high_water)
+            .map(|_| {
+                let verdicts = requests
+                    .iter()
+                    .map(|request| verify_epf1(&current.snapshot, request))
+                    .collect();
+                (current, verdicts)
+            })
+    }
+
+    /// The current TPS1 and the UTC high-water mark stored with it.
+    fn read_current(&self) -> Result<(CurrentTrustPolicyV1, u64), TrustPolicyRegistryErrorV1> {
         self.ensure_path_identity()
             .and_then(|()| read_trusted_state(&self.connection, &self.release))
             .and_then(|stored| {
                 parse_utc_seconds(&stored.snapshot.offline_valid_through)
                     .ok_or(TrustPolicyRegistryErrorV1::CorruptState)
-                    .map(|expiry| CurrentTrustPolicyV1 {
-                        bytes: stored.bytes,
-                        digest: stored.digest,
-                        snapshot: stored.snapshot,
-                        expiry,
+                    .map(|expiry| {
+                        let current = CurrentTrustPolicyV1 {
+                            bytes: stored.bytes,
+                            digest: stored.digest,
+                            snapshot: stored.snapshot,
+                            expiry,
+                        };
+                        (current, stored.utc_high_water)
                     })
             })
     }
@@ -706,7 +751,7 @@ fn readable_expiry(snapshot: &TrustPolicySnapshotV1) -> Result<u64, TrustPolicyR
 fn verify_epf1(
     snapshot: &TrustPolicySnapshotV1,
     request: &GatewayEpf1TrustRequestV1<'_>,
-) -> Result<([u8; 32], TrustPolicyRootV1), TrustPolicyRegistryErrorV1> {
+) -> Epf1TrustVerdictV1 {
     let profile = ExecutionProfileV1::from_canonical_cbor(request.exact_epf1)
         .map_err(|_| TrustPolicyRegistryErrorV1::InvalidEpf1)?;
     let raw_epf1_digest = raw_digest(request.exact_epf1);
@@ -2155,6 +2200,176 @@ mod tests {
             Some(TrustPolicyRegistryErrorV1::StorageUnavailable)
         );
         assert_eq!(stored_row(&path)?, (1, 0));
+        Ok(())
+    }
+
+    fn at(now: u64) -> SystemTime {
+        UNIX_EPOCH + std::time::Duration::from_secs(now)
+    }
+
+    #[test]
+    fn each_epf1_gets_its_own_verdict_from_one_policy() -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, path, snapshot, genesis, profile) = provisioned()?;
+        let registry =
+            DeploymentTrustPolicyRegistryV1::open_current(&path, release(&snapshot, &genesis))?;
+        let good = request(&snapshot, &profile);
+        let foreign = GatewayEpf1TrustRequestV1 {
+            signing_key_id: "foreign",
+            ..good
+        };
+        let damaged = GatewayEpf1TrustRequestV1 {
+            exact_epf1: b"not canonical EPF1",
+            ..good
+        };
+        let (current, verdicts) =
+            registry.verify_current_epf1s(&[foreign, good, damaged], at(TEST_NOW))?;
+        assert_eq!(current.bytes(), genesis);
+        assert_eq!(
+            verdicts,
+            [
+                Err(TrustPolicyRegistryErrorV1::UnsupportedRoot),
+                Ok((raw_digest(&profile), snapshot.trust_roots[0].clone())),
+                Err(TrustPolicyRegistryErrorV1::InvalidEpf1),
+            ]
+        );
+        assert!(registry
+            .verify_current_epf1s(&[], at(TEST_NOW))?
+            .1
+            .is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn an_open_registry_applies_a_successor_from_another_connection(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        type Change = fn(&mut TrustPolicySnapshotV1, [u8; 32]);
+        let changes: [(Change, TrustPolicyRegistryErrorV1); 5] = [
+            (
+                |policy, epf1| policy.revoked_artifact_digests.push(epf1),
+                TrustPolicyRegistryErrorV1::Revoked,
+            ),
+            (
+                |policy, _| {
+                    let revoked = policy.trust_roots[0].key_id.clone();
+                    policy.revoked_key_ids.push(revoked);
+                },
+                TrustPolicyRegistryErrorV1::Revoked,
+            ),
+            (
+                |policy, _| policy.trust_roots[0].root_version += 1,
+                TrustPolicyRegistryErrorV1::UnsupportedRoot,
+            ),
+            (
+                |policy, _| {
+                    policy
+                        .minimum_versions
+                        .retain(|minimum| minimum.artifact_kind != "execution-profile");
+                },
+                TrustPolicyRegistryErrorV1::UnsupportedVersion,
+            ),
+            (
+                |policy, _| {
+                    for minimum in &mut policy.minimum_versions {
+                        "999.0.0".clone_into(&mut minimum.semantic_version);
+                    }
+                },
+                TrustPolicyRegistryErrorV1::UnsupportedVersion,
+            ),
+        ];
+        for (change, refusal) in changes {
+            let (_directory, path, snapshot, genesis, profile) = provisioned()?;
+            let open = || {
+                DeploymentTrustPolicyRegistryV1::open_current(&path, release(&snapshot, &genesis))
+            };
+            let registry = open()?;
+            let mut successor = successor_of(&snapshot, &genesis);
+            change(&mut successor, raw_digest(&profile));
+            let successor = signed(successor)?;
+            open()?.advance_at(&successor, TEST_NOW)?;
+            let (current, verdicts) =
+                registry.verify_current_epf1s(&[request(&snapshot, &profile)], at(TEST_NOW))?;
+            assert_eq!(current.bytes(), successor);
+            assert_eq!(verdicts, [Err(refusal)]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_read_during_an_advance_sees_one_whole_policy() -> Result<(), Box<dyn std::error::Error>> {
+        const LAST_EPOCH: u64 = 40;
+        let (_directory, path, snapshot, genesis, _) = provisioned()?;
+        let open =
+            || DeploymentTrustPolicyRegistryV1::open_current(&path, release(&snapshot, &genesis));
+        let (reader, mut operator) = (open()?, open()?);
+        let mut successors = Vec::new();
+        let mut previous = genesis.clone();
+        for epoch in 2..=LAST_EPOCH {
+            let mut successor = successor_of(&snapshot, &previous);
+            successor.epoch = epoch;
+            previous = signed(successor)?;
+            successors.push(previous.clone());
+        }
+        let advances = std::thread::spawn(move || {
+            successors
+                .iter()
+                .try_for_each(|tps1| operator.advance_at(tps1, TEST_NOW).map(|_| ()))
+        });
+        while !advances.is_finished() {
+            reader.verify_current_epf1s(&[], at(TEST_NOW))?;
+        }
+        assert_eq!(advances.join().ok(), Some(Ok(())));
+        let (current, _) = reader.verify_current_epf1s(&[], at(TEST_NOW))?;
+        assert_eq!(current.snapshot().epoch, LAST_EPOCH);
+        Ok(())
+    }
+
+    #[test]
+    fn a_verification_compares_the_clock_and_writes_no_mark(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, path, snapshot, genesis, profile) = provisioned()?;
+        let expiry = readable_expiry(&snapshot)?;
+        let mut registry =
+            DeploymentTrustPolicyRegistryV1::open_current(&path, air_gapped(&snapshot, &genesis))?;
+        let refusal = |registry: &DeploymentTrustPolicyRegistryV1, now| {
+            registry
+                .verify_current_epf1s(&[request(&snapshot, &profile)], now)
+                .err()
+        };
+        assert_eq!(refusal(&registry, at(expiry - MARGIN)), None);
+        assert_eq!(stored_row(&path)?, (1, 0));
+        registry.advance_at(&genesis, TEST_NOW)?;
+        let mark = i64::try_from(TEST_NOW)?;
+        assert_eq!(refusal(&registry, at(TEST_NOW)), None);
+        for (now, expected) in [
+            (
+                at(TEST_NOW - 1),
+                TrustPolicyRegistryErrorV1::TrustedTimeRegressed,
+            ),
+            (at(expiry - MARGIN + 1), TrustPolicyRegistryErrorV1::Expired),
+            (
+                UNIX_EPOCH - std::time::Duration::from_secs(1),
+                TrustPolicyRegistryErrorV1::TrustedTimeUnavailable,
+            ),
+        ] {
+            assert_eq!(refusal(&registry, now), Some(expected));
+        }
+        assert_eq!(stored_row(&path)?, (1, mark));
+        Ok(())
+    }
+
+    #[test]
+    fn a_verification_refuses_state_tampered_after_open() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (_directory, path, snapshot, genesis, profile) = provisioned()?;
+        let registry =
+            DeploymentTrustPolicyRegistryV1::open_current(&path, release(&snapshot, &genesis))?;
+        Connection::open(&path)?.execute("DELETE FROM deployment_trust_audit", [])?;
+        assert_eq!(
+            registry
+                .verify_current_epf1s(&[request(&snapshot, &profile)], at(TEST_NOW))
+                .err(),
+            Some(TrustPolicyRegistryErrorV1::CorruptState)
+        );
         Ok(())
     }
 
