@@ -4368,7 +4368,10 @@ class TestedPushTests(unittest.TestCase):
 
 # The check names the main ruleset requires from ci.yml, other than the
 # pull-request diff check, which every pull request runs.
-REQUIRED_CHECKS = frozenset({"ci-gate", "diff mutation testing", "CodeQL (Rust)"})
+# The required checks a draft withholds. Trunk Code Quality is required too, and
+# really runs on a draft.
+WITHHELD_CHECKS = frozenset({"ci-gate", "diff mutation testing", "CodeQL (Rust)"})
+REQUIRED_CHECKS = WITHHELD_CHECKS | {"Trunk Code Quality"}
 # The jobs whose own condition reads the draft state; the rest follow coverage.
 QUICK_RULE_JOBS = {
     "ci.yml": {"coverage", "codeql", "owner-bridge-windows", "owner-ctap-uhid"},
@@ -4422,7 +4425,7 @@ def assert_quick_rule_placement(workflows: dict[str, dict]) -> None:
     """Exactly the reviewed lanes read the draft state, and their triggers see it."""
     for file_name, workflow in workflows.items():
         triggers = workflow_triggers(workflow)
-        if triggers["pull_request"].get("types") != stages.QUICK_TRIGGER_TYPES:
+        if (triggers["pull_request"] or {}).get("types") != stages.QUICK_TRIGGER_TYPES:
             raise AssertionError(f"{file_name} must start a full run on ready_for_review")
         ruled = {
             job_id for job_id, job in workflow["jobs"].items()
@@ -4434,15 +4437,17 @@ def assert_quick_rule_placement(workflows: dict[str, dict]) -> None:
             condition = " ".join(workflow["jobs"][job_id]["if"].split())
             if stages.NOT_QUICK not in condition:
                 raise AssertionError(f"{file_name} {job_id} must use the canonical draft rule")
-            if file_name != "ci.yml" and condition not in (
-                "${{ " + stages.NOT_QUICK + " }}",
-                "${{ github.event_name == 'pull_request' && " + stages.NOT_QUICK + " }}",
+            # Only the closure evidence is limited to pull requests.
+            event = ("github.event_name == 'pull_request' && "
+                     if file_name == "qemu-closure-evidence.yml" else "")
+            if file_name != "ci.yml" and condition != (
+                "${{ " + event + stages.NOT_QUICK + " }}"
             ):
                 raise AssertionError(f"{file_name} {job_id} condition changed")
 
 
 def assert_quick_runs(jobs: dict) -> None:
-    """A draft runs the quick jobs only and can satisfy no required check."""
+    """A draft runs the quick jobs only and reports no withheld check."""
     needs = job_needs(jobs["ci-gate"])
     for label, (event, head_ref, draft, quick) in DRAFT_RUNS.items():
         for rust in ("true", "false") if event == "pull_request" else ("true",):
@@ -4471,10 +4476,10 @@ def assert_quick_runs(jobs: dict) -> None:
                 if left_out != allowed:
                     raise AssertionError(f"{label} (rust={rust}) leaves out {sorted(left_out)}")
             names = check_names(jobs, results, quick=gate_env == "true")
-            reported = REQUIRED_CHECKS.intersection(names)
+            reported = WITHHELD_CHECKS.intersection(names)
             if quick and reported:
                 raise AssertionError(f"{label} (rust={rust}) reports {sorted(reported)}")
-            if not quick and reported != REQUIRED_CHECKS:
+            if not quick and reported != WITHHELD_CHECKS:
                 raise AssertionError(f"{label} (rust={rust}) must report every required check")
 
 
@@ -4506,13 +4511,13 @@ class DraftQuickRunTests(unittest.TestCase):
             ["opened", "synchronize", "reopened", "ready_for_review"])
         assert_quick_rule_placement(self.workflows)
         others = sorted(
-            path.name for path in (ROOT / ".github/workflows").glob("*.yml")
+            path.name for path in (ROOT / ".github/workflows").glob("*.y*ml")
             if path.name not in QUICK_RULE_JOBS
             and "pull_request.draft" in path.read_text(encoding="utf-8"))
         self.assertEqual(others, [])
 
     def test_no_other_pull_request_workflow_reports_a_required_name(self) -> None:
-        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        for path in sorted((ROOT / ".github/workflows").glob("*.y*ml")):
             workflow = load_workflow(path)
             triggers = workflow.get("on", workflow.get(True))
             if path.name == "ci.yml" or "pull_request" not in triggers:
@@ -4521,7 +4526,7 @@ class DraftQuickRunTests(unittest.TestCase):
                 names = {job.get("name", job_id) for job_id, job in workflow["jobs"].items()}
                 self.assertEqual(names & REQUIRED_CHECKS, set())
 
-    def test_a_draft_runs_the_quick_jobs_and_reports_no_required_check(self) -> None:
+    def test_a_draft_runs_the_quick_jobs_and_reports_no_withheld_check(self) -> None:
         assert_quick_runs(self.jobs)
         quick = simulate_jobs(self.jobs, event="pull_request", tested="", draft=True)
         self.assertEqual(
@@ -4634,7 +4639,11 @@ class DraftQuickRunTests(unittest.TestCase):
             ("no ready_for_review", "fuzz.yml",
              lambda workflow: workflow_triggers(workflow)["pull_request"]["types"].pop()),
             ("default trigger types", "ci.yml",
-             lambda workflow: workflow_triggers(workflow)["pull_request"].pop("types")),
+             lambda workflow: workflow_triggers(workflow).update(pull_request=None)),
+            ("fuzz limited to pull requests", "fuzz.yml",
+             lambda workflow: workflow["jobs"]["fuzz"].update(
+                 {"if": "${{ github.event_name == 'pull_request' && "
+                        + stages.NOT_QUICK + " }}"})),
             ("heavy lane without the rule", "non-interference-qemu.yml",
              lambda workflow: workflow["jobs"]["evidence"].pop("if")),
             ("policy job gains the rule", "plugin-conformance-qemu.yml",
