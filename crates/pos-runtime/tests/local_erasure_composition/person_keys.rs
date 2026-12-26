@@ -678,7 +678,7 @@ fn logged(store: &LocalStore) -> TestResult<u64> {
 
 /// The local replica waits for a refused key, so the database file is purged
 /// ahead of it, with no owner result. A purge that fails holds nothing up and
-/// is tried again in a later pass.
+/// pauses; a restart tries at once.
 #[test]
 fn what_is_erased_is_purged_while_the_replica_waits() -> TestResult {
     let request = request_of(1)?;
@@ -693,21 +693,24 @@ fn what_is_erased_is_purged_while_the_replica_waits() -> TestResult {
         .bind_resident_key_file(key_file(|_| Err(DoesNotFit)));
     submitted(&mut fixture.host, 1, ErasureScopeV1::PrivateSubjectData)?;
     let store = fixture.sqlite.as_ref().ok_or("no store")?;
-    let driver = driver();
+    let (used, fresh) = (driver(), driver());
     // A held reader keeps the purge from emptying the log.
     let reader = held_reader(store)?;
     assert_eq!(
-        driver.drive(&mut fixture.host, request).map(drop),
+        used.drive(&mut fixture.host, request).map(drop),
         Err(ErasureHostErrorV1::AdapterFailure)
     );
     assert!(logged(store)? > 0);
     drop(reader);
     let results = retained(&store.path)?;
-    assert_eq!(
-        driver.drive(&mut fixture.host, request).map(drop),
-        Err(ErasureHostErrorV1::AdapterFailure)
-    );
-    assert_eq!(logged(store)?, 0);
+    // The pause keeps the next pass from trying, and a new driver has none.
+    for (driver, purged) in [(used, false), (fresh, true)] {
+        assert_eq!(
+            driver.drive(&mut fixture.host, request).map(drop),
+            Err(ErasureHostErrorV1::AdapterFailure)
+        );
+        assert_eq!(logged(store)? == 0, purged);
+    }
     assert_eq!(retained(&store.path)?, results);
     Ok(())
 }

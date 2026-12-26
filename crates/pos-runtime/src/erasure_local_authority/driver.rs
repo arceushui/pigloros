@@ -10,8 +10,9 @@
 //! admission covers. Every step is one durable transition, so a crash
 //! anywhere resumes at the next step on restart.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use pos_core::{
     ErasureAcknowledgementOutcomeV1, ErasureAcknowledgementV1, ErasureHostErrorV1,
@@ -80,9 +81,22 @@ pub struct LocalErasureDriverV1 {
     /// The key commands whose key step was refused in the pass that
     /// [`Self::advance`] is in the middle of.
     refused: Mutex<RefusedV1>,
-    /// The requests whose database file was purged while a refused key step
-    /// held their local replica back. A restart purges once more.
-    purged: Mutex<BTreeSet<ErasureReferenceV1>>,
+    /// The purges tried for requests whose local replica a refused key step
+    /// holds back. A restart purges once more.
+    purges: Mutex<BTreeMap<ErasureReferenceV1, PurgeV1>>,
+}
+
+/// The pause after a purge that failed, doubled after each further failure.
+/// Every try rewrites the whole database, and other commands wait for it.
+const FIRST_PURGE_PAUSE: Duration = Duration::from_mins(1);
+/// The longest pause between two tries of a purge.
+const LONGEST_PURGE_PAUSE: Duration = Duration::from_hours(1);
+
+/// Where the purge ahead of one request's local replica stands.
+#[derive(Clone, Copy)]
+enum PurgeV1 {
+    Done,
+    Failed { pause: Duration, until: Instant },
 }
 
 /// The key commands of one pass whose key step was refused. Each try copies
@@ -150,7 +164,7 @@ impl LocalErasureDriverV1 {
         Self {
             signer,
             refused: Mutex::new(BTreeSet::new()),
-            purged: Mutex::new(BTreeSet::new()),
+            purges: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -407,9 +421,9 @@ impl LocalErasureDriverV1 {
     /// Purge the database file once for `request`, whose outbox holds only
     /// refused and waiting commands, so what has been erased doesn't stay in
     /// it until the local replica can run. A purge that fails holds nothing
-    /// up and is tried again in a later pass.
+    /// up and is tried again in a pass after its pause.
     fn purge_ahead(&self, host: &mut ErasureExecutionHostV1, request: ErasureReferenceV1) {
-        once_done(&self.purged, request, || {
+        purge_if_due(&self.purges, request, Instant::now(), || {
             host.command_sender()
                 .and_then(|mut sender| sender.purge_erased_residue())
                 .is_ok()
@@ -539,11 +553,32 @@ fn first_result<C, R>(
     })
 }
 
-/// Run `act` for `subject` unless it has succeeded for it before.
-fn once_done<T: Ord>(done: &Mutex<BTreeSet<T>>, subject: T, act: impl FnOnce() -> bool) {
-    let mut done = done.lock().unwrap_or_else(PoisonError::into_inner);
-    if !done.contains(&subject) && act() {
-        done.insert(subject);
+/// Run `purge` for `request` if it is due at `now`: never again once it has
+/// succeeded, and after a failure only when its pause is over.
+fn purge_if_due<K: Ord>(
+    purges: &Mutex<BTreeMap<K, PurgeV1>>,
+    request: K,
+    now: Instant,
+    purge: impl FnOnce() -> bool,
+) {
+    let mut purges = purges.lock().unwrap_or_else(PoisonError::into_inner);
+    let pause = match purges.get(&request) {
+        None => Some(FIRST_PURGE_PAUSE),
+        Some(&PurgeV1::Failed { pause, until }) if until <= now => {
+            Some(pause.saturating_mul(2).min(LONGEST_PURGE_PAUSE))
+        }
+        Some(PurgeV1::Done | PurgeV1::Failed { .. }) => None,
+    };
+    if let Some(pause) = pause {
+        let next = if purge() {
+            PurgeV1::Done
+        } else {
+            PurgeV1::Failed {
+                pause,
+                until: now + pause,
+            }
+        };
+        purges.insert(request, next);
     }
 }
 
@@ -630,16 +665,41 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_purge_runs_until_it_succeeds_and_then_once_for_each_request() {
-        let done = Mutex::default();
-        let mut calls = Vec::new();
-        for (request, succeeds) in [(1, false), (1, true), (1, true), (2, true), (2, false)] {
-            once_done(&done, request, || {
-                calls.push((request, succeeds));
-                succeeds
+    /// The minutes after `start`, out of `minutes`, at which a purge of
+    /// request 1 runs when each of its tries ends as `succeeds` says.
+    fn tried(start: Instant, minutes: u64, succeeds: impl Fn(u64) -> bool) -> Vec<u64> {
+        let purges = Mutex::default();
+        let mut tried = Vec::new();
+        for minute in 0..minutes {
+            purge_if_due(&purges, 1, start + Duration::from_mins(minute), || {
+                tried.push(minute);
+                succeeds(minute)
             });
         }
-        assert_eq!(calls, [(1, false), (1, true), (2, true)]);
+        tried
+    }
+
+    #[test]
+    fn a_failed_purge_waits_longer_each_time_up_to_an_hour() {
+        let start = Instant::now();
+        assert_eq!(
+            tried(start, 250, |_| false),
+            [0, 1, 3, 7, 15, 31, 63, 123, 183, 243]
+        );
+    }
+
+    #[test]
+    fn a_purge_that_succeeded_never_runs_again_and_each_request_has_its_own() {
+        let start = Instant::now();
+        assert_eq!(tried(start, 100, |minute| minute == 3), [0, 1, 3]);
+        let purges = Mutex::default();
+        let mut tried = Vec::new();
+        for request in [1, 1, 2, 2] {
+            purge_if_due(&purges, request, start, || {
+                tried.push(request);
+                true
+            });
+        }
+        assert_eq!(tried, [1, 2]);
     }
 }
