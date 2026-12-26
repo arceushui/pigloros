@@ -399,15 +399,17 @@ fn check_a_repeat<S: Store>(store: S, clock: &SetClock) -> TestResult {
     clock.set(100);
     let first = private(40, 41)?;
     let mut first_coordinator = frozen(&store, &first)?;
+    // The logged time is above every freeze here, so only the frozen ids can
+    // show a repetition.
     let note = ResidentRepeatNoteV1 {
         identity: private(40, 50)?.identity,
-        time: micros(90),
+        time: micros(1_000),
     };
     let request = note.identity.request;
     store.borrow_mut().note_resident_erasure_to_repeat(&note)?;
     store.borrow_mut().note_resident_erasure_to_repeat(&note)?;
     let other_time = ResidentRepeatNoteV1 {
-        time: micros(91),
+        time: micros(1_001),
         ..note
     };
     assert_eq!(

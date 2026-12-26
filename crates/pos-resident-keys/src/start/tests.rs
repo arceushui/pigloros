@@ -1129,7 +1129,12 @@ fn a_note_is_ended_once_its_erasure_has_been_repeated() -> TestResult {
                 .collect(),
         }];
         store.erasures = vec![ResidentStoredErasureV1 { receipt, ..erasure }];
-        let ended = plan(file(), &store)?.repeated;
+        // Without a time the log has to tell of it, or the store is damaged.
+        let log = match erasure.time {
+            Some(_) => Vec::new(),
+            None => vec![logged(30, erased(2, 0x66, Vec::new())?, false)],
+        };
+        let ended = plan(ResidentFileFactsV1 { log, ..file() }, &store)?.repeated;
         Ok(ended == [note.identity.request])
     };
 

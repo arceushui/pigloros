@@ -573,7 +573,7 @@ pub use event::{
 };
 pub use executable_budget::{
     ExecutableBudgetErrorV1, ExecutableBudgetPolicyInputV1, ExecutableBudgetPolicyV1,
-    FidelityBudgetV1, PluginCpuReservationV1, WorkloadProfileV1,
+    FidelityBudgetV1, PluginCpuReservationV1, WorkloadProfileV1, WorldCutMeterIdentityV1,
     MAX_EXECUTABLE_BUDGET_POLICY_BYTES_V1, MAX_PLUGIN_CPU_RESERVATIONS_V1,
 };
 pub use factual_dependency::{

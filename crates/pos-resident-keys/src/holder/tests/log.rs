@@ -290,42 +290,20 @@ fn an_entry_is_measured_with_the_marks_of_the_start() -> TestResult {
     Ok(())
 }
 
-/// Ended permissions without a key, as many as leave a file just below the
-/// limit for a new entry.
-fn without_keys(content: &ResidentKeyFileV1) -> Vec<ResidentLogEntryV1> {
-    let entry = |index: u32| ResidentLogEntryV1 {
-        number: content.shared.number + 1,
-        time: now(),
-        deletion: ResidentDeletionV1::PermissionEnded {
-            room: room(),
-            person: person(),
-            key_id: None,
-            grant_timeline: TimelineId::from_ulid(Ulid::from_bytes([0x88; 16])),
-            grant_event: EventId::from_ulid(Ulid::from_bytes(u128::from(index).to_be_bytes())),
-            grant_digest: Hash::from_bytes([0xaa; 32]),
-            cause: ResidentEndCauseV1::Revoked,
-        },
-    };
-    let length = |count: u32| {
-        let mut longer = content.clone();
-        longer.shared.log = (1..=count).map(entry).collect();
-        longer.counted_len()
-    };
-    let size = (length(2_000) - length(1_000)) / 1_000;
-    // A little is left for the longer head of a longer list.
-    let room_left = MAX_BYTES_WITH_NEW_ENTRY - length(1_000) - 16;
-    let count = u32::try_from(1_000 + room_left / size).unwrap_or(u32::MAX);
-    (1..=count).map(entry).collect()
-}
-
 #[test]
-fn a_file_full_of_entries_notes_a_copy_and_takes_no_longer_one() -> TestResult {
+fn a_full_file_notes_a_copy_and_takes_no_longer_one() -> TestResult {
     let state = state()?;
     let place = place()?;
     let mut holder = with_place(&state, &place)?;
     holder.make_keys()?;
     let mut full = holder.content.clone();
-    full.shared.log = without_keys(&full);
+    // One long entry: the file is written and read far faster than with many.
+    let filling = ResidentLogEntryV1 {
+        number: full.shared.number + 1,
+        time: now(),
+        deletion: leaving(&full, 100),
+    };
+    full.shared.log = vec![filling];
     holder.commit(full)?;
     let counted = holder.content.counted_len();
     assert!(counted <= MAX_BYTES_WITH_NEW_ENTRY && counted > MAX_BYTES_WITH_NEW_ENTRY - 400);

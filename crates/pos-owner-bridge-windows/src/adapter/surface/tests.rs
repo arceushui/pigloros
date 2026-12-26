@@ -11,7 +11,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use pos_owner_bridge::fake::clock::FakeClock;
 use pos_owner_bridge::fake::host::{FakeLoopback, FakeStore};
 use pos_owner_bridge::{
-    BridgeError, LifecycleCode, MonotonicClock, OwnerWebSurface, ProcessIdentity, SurfaceSpec,
+    BridgeError, CleanupStore, LifecycleCode, MonotonicClock, OwnerWebSurface, ProcessIdentity,
+    SurfaceSpec,
 };
 use pos_owner_bridge_codec::{CeremonyId, ImagePathSha256};
 
@@ -261,6 +262,39 @@ fn reused_surface_observes_only_the_admitted_opening() -> TestResult {
 }
 
 #[test]
+fn quarantined_state_uses_the_loaded_presence_and_checks_after_reading_it() -> TestResult {
+    use crate::RendererPresence::{Absent, Unique};
+    for (early, loaded, during, accepted) in [
+        (Absent, Unique, None, true),
+        (Unique, Absent, None, false),
+        (Unique, Unique, Some("loaded_presence_event"), false),
+        (Unique, Unique, Some("loaded_presence_window"), false),
+    ] {
+        let mut fixture = Fixture::new(Creation::Ready)?;
+        fixture.factory.preload_owners.set(true);
+        fixture.ready()?;
+        fixture.surface.generation = Some(1);
+        fixture.store.preload(vec![0x80]);
+        fixture.factory.renderer_presence.set(Some(early));
+        fixture.factory.loaded_presence.set(Some(loaded));
+        fixture.factory.failure.set(during);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        assert_eq!(
+            fixture.surface.quarantined_fault_state(deadline).is_ok(),
+            accepted,
+            "{early:?} {loaded:?} {during:?}"
+        );
+        fixture.factory.window_exists.set(true);
+        fixture
+            .store
+            .delete_record(&[0x80])
+            .map_err(|_| "restore modeled record")?;
+        fixture.finish()?;
+    }
+    Ok(())
+}
+
+#[test]
 #[cfg(test)]
 fn quarantined_fault_refuses_missing_state_and_unheld_keeper() -> TestResult {
     let mut fixture = Fixture::new(Creation::Ready)?;
@@ -269,7 +303,10 @@ fn quarantined_fault_refuses_missing_state_and_unheld_keeper() -> TestResult {
     assert!(fixture.surface.generation.is_none());
     assert!(fixture.store.records_now().is_empty());
     assert!(fixture.surface.native.early_renderer_presence().is_err());
-    assert!(fixture.surface.quarantined_fault_state().is_err());
+    assert!(fixture
+        .surface
+        .quarantined_fault_state(std::time::Instant::now() + Duration::from_secs(10))
+        .is_err());
     let before = fixture.factory.calls.borrow().clone();
     let seal = crate::FaultSeal {
         trace: Rc::new(std::cell::RefCell::new(Vec::new())),

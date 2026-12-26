@@ -79,6 +79,7 @@ fn request_of(
     body: String,
 ) -> Request<Body> {
     let mut request = Request::builder()
+        .header("host", "localhost")
         .method("POST")
         .uri(format!("/v1/decision-previews/{preview_id}/actions"))
         .header(ACTOR_ENTITY_HEADER, ACTOR)

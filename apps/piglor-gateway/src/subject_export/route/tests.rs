@@ -93,6 +93,7 @@ async fn call(
     acting: bool,
 ) -> Reply {
     let mut builder = Request::builder()
+        .header("host", "localhost")
         .method(method)
         .uri(uri)
         .header("content-type", "application/json");

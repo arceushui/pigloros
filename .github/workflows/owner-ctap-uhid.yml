@@ -12,6 +12,9 @@ on:
 permissions:
   contents: read
 
+env:
+  RUSTUP_AUTO_INSTALL: "0"
+
 jobs:
   owner-ctap-uhid:
     runs-on: ubuntu-24.04

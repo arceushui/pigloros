@@ -229,17 +229,32 @@ impl NativeOperations for Session {
         if !environment.subscribed() {
             return Err(());
         }
-        self.fault_lifecycle_admitted(
-            environment,
-            authority.lifecycle(),
-            authority.target(),
-            authority.browser(),
-        )?;
+        let admitted = || {
+            self.fault_lifecycle_admitted(
+                environment,
+                authority.lifecycle(),
+                authority.target(),
+                authority.browser(),
+            )
+        };
+        admitted()?;
+        // Selection may dispatch messages, so admission and, for a quarantined
+        // fault, the window and process failures are checked again after it.
+        let still_admitted = || {
+            self.check().is_ok()
+                && environment.subscribed()
+                && admitted().is_ok()
+                && (authority.lifecycle() != crate::ProcessFaultLifecycle::Quarantined
+                    || (crate::Native::process_failure_observations().is_empty()
+                        && self.window().is_ok_and(|window| window.exists)))
+        };
         super::process_fault::inject(
             &environment.raw,
             authority,
             self.buffers.as_ref(),
             self.controller_creation.as_ref(),
+            &self.token,
+            &still_admitted,
         )
     }
 
@@ -259,6 +274,24 @@ impl NativeOperations for Session {
         super::process_fault::renderer_presence(
             &self.environment_ref().map_err(|_| ())?.raw,
             browser,
+        )
+    }
+
+    #[cfg(test)]
+    fn loaded_renderer_presence(
+        &self,
+        deadline: std::time::Instant,
+    ) -> Result<crate::RendererPresence, ()> {
+        if !self.preload_fault_owners_retained() {
+            return Err(());
+        }
+        let pid = self.browser_pid().map_err(|_| ())?;
+        let browser = super::process::inspect(pid)?.ok_or(())?.0;
+        super::process_fault::loaded_renderer_presence(
+            &self.environment_ref().map_err(|_| ())?.raw,
+            browser,
+            &self.token,
+            deadline,
         )
     }
 

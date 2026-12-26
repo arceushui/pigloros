@@ -39,7 +39,14 @@
 //! 9. the frontier's dependency-graph digest against the persisted basis;
 //! 10. the `SIV1` invalidation built here, with its invalid-artifact index and
 //!     cache/checkpoint eviction set;
-//! 11. the first recomputation Tick and its dependencies, staged by the
+//! 11. the value bytes of every Intervention the first Tick delivers: each one
+//!     effective at that Tick that matches a target the stager declares is read
+//!     through the host [`CounterfactualInterventionValueReadPortV1`] and
+//!     checked by [`DeliveredInterventionV1::checked`]
+//!     ([`CounterfactualAdmissionErrorV1::InterventionValueRejected`], or
+//!     [`CounterfactualAdmissionErrorV1::Store`] for a failed read). No other
+//!     value is read, and there is no delivery without its bytes;
+//! 12. the first recomputation Tick and its dependencies, staged by the
 //!     [`CounterfactualDeclaringTickStagerV1`] from staged inputs only and
 //!     validated here as the Tick's [`TickDependencyRecordV1`]. A stager
 //!     declares the Tick either as records or as Driver steps (see
@@ -87,6 +94,7 @@
 //!
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashSet};
+use std::sync::Arc;
 
 use pos_conformance::counterfactual::frontier_artifacts::{
     FrontierArtifactErrorV1, UnknownEdgeCoordinateV1,
@@ -95,7 +103,7 @@ use pos_conformance::counterfactual::plan::{
     CounterfactualPlanContractErrorV1, CounterfactualPlanV1, FrozenArtifactDescriptorV1,
     PlanExecutionProfileRefV1, PlanTrustPolicyRefV1,
 };
-use pos_conformance::counterfactual::InterventionV1;
+use pos_conformance::counterfactual::{InterventionOperationV1, InterventionV1};
 use pos_conformance::{
     DependencyClassV1, DependencyNodeV1, ExecutionProfileV1, InvalidArtifactV1,
     RecomputationFrontierV1, ReplayClaimV1, SuffixInvalidationReasonV1, SuffixInvalidationV1,
@@ -123,11 +131,83 @@ use pos_store::{
 };
 use ulid::Ulid;
 
-use crate::driver::{DeclaredOutputV1, DirectInputRefV1, StepOutput};
+use crate::driver::{DeclaredOutputV1, DirectInputRefV1, InterventionTargetV1, StepOutput};
 
 use super::carry::{PlanRootV1, ProvisionalCarryV1};
 use super::declared_observation::{declared_observation_digest_v1, DeclaredObservationV1};
-use super::host_ports::CounterfactualEventReadPortV1;
+use super::host_ports::{CounterfactualEventReadPortV1, CounterfactualInterventionValueReadPortV1};
+use super::request_plan::intervention_value_digest_of_bytes_v1;
+
+/// The most bytes in one delivered Intervention value.
+pub const MAX_INTERVENTION_VALUE_BYTES_V1: usize = 64 * 1024;
+
+/// Why the value of an Intervention cannot be delivered to a Driver.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum InterventionValueRejectionV1 {
+    /// The operation has no value bytes: it is not `AssignValue`.
+    #[error("the Intervention operation has no value bytes")]
+    UnsupportedOperation,
+    /// The host holds no bytes for the value digest.
+    #[error("the Intervention value is missing")]
+    Missing,
+    /// The bytes exceed [`MAX_INTERVENTION_VALUE_BYTES_V1`].
+    #[error("the Intervention value is too large")]
+    OutOfBounds,
+    /// The bytes are not those of the Intervention's value digest.
+    #[error("the Intervention value does not match its digest")]
+    DigestMismatch,
+}
+
+/// One Intervention with the value bytes checked against its value digest.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeliveredInterventionV1<'a> {
+    intervention: &'a InterventionV1,
+    value: Arc<[u8]>,
+}
+
+impl<'a> DeliveredInterventionV1<'a> {
+    /// Check `value` against `intervention`; this is the only constructor.
+    ///
+    /// # Errors
+    /// Returns, in this order, `UnsupportedOperation` for an operation other
+    /// than `AssignValue`, `OutOfBounds` for more than
+    /// [`MAX_INTERVENTION_VALUE_BYTES_V1`] bytes, and `DigestMismatch` when
+    /// the value digest of `value` is not the Intervention's.
+    pub fn checked(
+        intervention: &'a InterventionV1,
+        value: Arc<[u8]>,
+    ) -> Result<Self, InterventionValueRejectionV1> {
+        if intervention.operation != InterventionOperationV1::AssignValue {
+            Err(InterventionValueRejectionV1::UnsupportedOperation)
+        } else if value.len() > MAX_INTERVENTION_VALUE_BYTES_V1 {
+            Err(InterventionValueRejectionV1::OutOfBounds)
+        } else if intervention_value_digest_of_bytes_v1(&value) != intervention.value_digest {
+            Err(InterventionValueRejectionV1::DigestMismatch)
+        } else {
+            Ok(Self {
+                intervention,
+                value,
+            })
+        }
+    }
+
+    /// Borrow the Intervention.
+    #[must_use]
+    pub const fn intervention(&self) -> &'a InterventionV1 {
+        self.intervention
+    }
+
+    /// Borrow the checked value bytes.
+    #[must_use]
+    pub fn value(&self) -> &[u8] {
+        &self.value
+    }
+
+    /// Share the checked value bytes without copying them.
+    pub(crate) fn shared_value(&self) -> Arc<[u8]> {
+        Arc::clone(&self.value)
+    }
+}
 
 /// `SIV1` artifact class of every invalidated endogenous output.
 pub const ENDOGENOUS_ARTIFACT_CLASS_V1: &str = "EndogenousRecomputed";
@@ -201,6 +281,10 @@ pub enum CounterfactualAdmissionErrorV1 {
     /// The built invalidation violates the standalone `SIV1` contract.
     #[error("counterfactual invalidation violates the SIV1 contract")]
     Invalidation(#[source] FrontierArtifactErrorV1),
+    /// The value of an Intervention the first Tick delivers was rejected;
+    /// nothing was staged or committed.
+    #[error("counterfactual Intervention value is rejected")]
+    InterventionValueRejected(#[source] InterventionValueRejectionV1),
     /// The stager failed to stage the first recomputation Tick.
     #[error("counterfactual first Tick staging failed")]
     PluginFailure,
@@ -374,6 +458,7 @@ pub struct CounterfactualTickInputsV1<'a> {
     generation: ForkGenerationV1,
     tick: u64,
     interventions: &'a [InterventionV1],
+    delivered: &'a [DeliveredInterventionV1<'a>],
     exogenous_descriptors: &'a [FrozenArtifactDescriptorV1],
     fixed_policy_descriptors: &'a [FrozenArtifactDescriptorV1],
     observed_through: Seq,
@@ -397,6 +482,13 @@ impl<'a> CounterfactualTickInputsV1<'a> {
     #[must_use]
     pub const fn effective_interventions(&self) -> &'a [InterventionV1] {
         self.interventions
+    }
+
+    /// Borrow the effective Interventions that match a target the stager
+    /// declares, in plan order, each with its checked value bytes.
+    #[must_use]
+    pub const fn delivered_interventions(&self) -> &'a [DeliveredInterventionV1<'a>] {
+        self.delivered
     }
 
     /// Borrow the plan's `ExogenousFrozen` descriptors.
@@ -432,6 +524,7 @@ impl<'a> CounterfactualTickInputsV1<'a> {
         generation: ForkGenerationV1,
         tick: u64,
         interventions: &'a [InterventionV1],
+        delivered: &'a [DeliveredInterventionV1<'a>],
         exogenous_descriptors: &'a [FrozenArtifactDescriptorV1],
         fixed_policy_descriptors: &'a [FrozenArtifactDescriptorV1],
         observed_through: Seq,
@@ -441,6 +534,7 @@ impl<'a> CounterfactualTickInputsV1<'a> {
             generation,
             tick,
             interventions,
+            delivered,
             exogenous_descriptors,
             fixed_policy_descriptors,
             observed_through,
@@ -695,12 +789,19 @@ impl<'s, S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
         authority: &impl CounterfactualInterventionAuthorityV1,
         frontier_source: &mut impl CounterfactualFrontierSourceV1,
         stager: &mut impl CounterfactualDeclaringTickStagerV1,
+        values: &dyn CounterfactualInterventionValueReadPortV1,
         resolver: &mut impl CounterfactualClassifiedSourceResolverV1,
     ) -> Result<CounterfactualGenerationReceiptV1, CounterfactualAdmissionErrorV1>
     where
         S: ClassifiedCounterfactualStorePortV1 + FactualPrefixReadPortV1,
     {
-        self.admit_dispatch(request, authority, frontier_source, stager, resolver)
+        self.admit_dispatch(
+            request,
+            authority,
+            frontier_source,
+            (stager, values),
+            resolver,
+        )
     }
 
     /// Select the seam the Fork's declared append authority commits through,
@@ -710,7 +811,10 @@ impl<'s, S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
         request: &CounterfactualAdmissionRequestV1<'_>,
         authority: &impl CounterfactualInterventionAuthorityV1,
         frontier_source: &mut impl CounterfactualFrontierSourceV1,
-        stager: &mut impl CounterfactualDeclaringTickStagerV1,
+        (stager, values): (
+            &mut impl CounterfactualDeclaringTickStagerV1,
+            &dyn CounterfactualInterventionValueReadPortV1,
+        ),
         resolver: &mut impl CounterfactualClassifiedSourceResolverV1,
     ) -> Result<CounterfactualGenerationReceiptV1, CounterfactualAdmissionErrorV1>
     where
@@ -722,14 +826,17 @@ impl<'s, S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
                 request,
                 authority,
                 frontier_source,
-                &mut RecordingSeamV1(stager),
+                (&mut RecordingSeamV1(stager), values),
                 observation,
             ),
             CounterfactualForkAppendAuthorityV1::ClassifiedAdmission => self.admit_through(
                 request,
                 authority,
                 frontier_source,
-                &mut ClassifiedSeamV1::new(stager, resolver, request.plan),
+                (
+                    &mut ClassifiedSeamV1::new(stager, resolver, request.plan),
+                    values,
+                ),
                 observation,
             ),
         }
@@ -742,7 +849,7 @@ impl<'s, S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
         request: &CounterfactualAdmissionRequestV1<'_>,
         authority: &impl CounterfactualInterventionAuthorityV1,
         frontier_source: &mut impl CounterfactualFrontierSourceV1,
-        seam: &mut M,
+        (seam, values): (&mut M, &dyn CounterfactualInterventionValueReadPortV1),
         observation: Hash,
     ) -> Result<CounterfactualGenerationReceiptV1, CounterfactualAdmissionErrorV1> {
         let plan = request.plan;
@@ -775,6 +882,7 @@ impl<'s, S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
                 carry: &ProvisionalCarryV1::new(&plan.interventions),
                 observed_through: Seq::from_u64(plan.parent_cut_seq),
                 window: &[],
+                values,
             },
         )?;
         // Both records were validated above, so only the command's own
@@ -1343,6 +1451,8 @@ pub(crate) struct TickStageV1<'a> {
     pub(crate) observed_through: Seq,
     /// The retained committed Events of the generation's earlier Ticks.
     pub(crate) window: &'a [Event],
+    /// The host's read of Intervention value bytes.
+    pub(crate) values: &'a dyn CounterfactualInterventionValueReadPortV1,
 }
 
 /// How the coordinator stages each Tick and commits it with the Tick's
@@ -1562,6 +1672,8 @@ fn recorded_parent_cut<S: ?Sized + FactualPrefixReadPortV1>(
 /// one and every later one alike. It returns the first closed error, in this
 /// order, and makes no store write before any of it:
 ///
+/// 0. the value bytes of every Intervention the Tick delivers, read and checked
+///    before the stager runs ([`delivered_values`]);
 /// 1. the stager's own failure ([`CounterfactualAdmissionErrorV1::PluginFailure`]);
 ///    then a draft, in either form, whose `causation_id` names an Event of the
 ///    Tick's provisional window
@@ -1593,18 +1705,60 @@ pub(super) fn stage_declared_tick<S: ?Sized + FactualPrefixReadPortV1>(
     store: &S,
     at: &TickStageV1<'_>,
 ) -> Result<(PipelineDraftBatchV1, TickDependencyRecordV1), CounterfactualAdmissionErrorV1> {
-    let declaration = stager
-        .stage_tick_with_dependencies(&tick_inputs(at))
-        .or(Err(CounterfactualAdmissionErrorV1::PluginFailure))
-        .and_then(|declaration| refuse_window_causation(at.window, declaration))?;
-    stage_declaration(
-        store,
-        at.plan,
-        at.generation,
-        (at.tick, at.after_tick),
-        at.carry,
-        declaration,
-    )
+    let targets = stager.declared_observation().intervention_targets;
+    let effective = effective_interventions(at);
+    delivered_values(&targets, at.values, effective)
+        .and_then(|delivered| {
+            stager
+                .stage_tick_with_dependencies(&tick_inputs(at, effective, &delivered))
+                .or(Err(CounterfactualAdmissionErrorV1::PluginFailure))
+        })
+        .and_then(|declaration| refuse_window_causation(at.window, declaration))
+        .and_then(|declaration| {
+            stage_declaration(
+                store,
+                at.plan,
+                at.generation,
+                (at.tick, at.after_tick),
+                at.carry,
+                declaration,
+            )
+        })
+}
+
+/// Read and check, in plan order, the value of every effective Intervention
+/// that matches one of the `targets`; no other value is read.
+fn delivered_values<'a>(
+    targets: &[InterventionTargetV1],
+    values: &dyn CounterfactualInterventionValueReadPortV1,
+    effective: &'a [InterventionV1],
+) -> Result<Vec<DeliveredInterventionV1<'a>>, CounterfactualAdmissionErrorV1> {
+    effective
+        .iter()
+        .filter(|intervention| {
+            targets.iter().any(|target| {
+                target.matches(intervention.target_schema_id, &intervention.target_field)
+            })
+        })
+        .map(|intervention| delivered_value(values, intervention))
+        .collect()
+}
+
+/// Read the value of `intervention` and check it.
+fn delivered_value<'a>(
+    values: &dyn CounterfactualInterventionValueReadPortV1,
+    intervention: &'a InterventionV1,
+) -> Result<DeliveredInterventionV1<'a>, CounterfactualAdmissionErrorV1> {
+    values
+        .value_bytes(&intervention.value_digest)
+        .map_err(|error| {
+            CounterfactualAdmissionErrorV1::Store(CounterfactualStoreErrorV1::from(&error))
+        })
+        .and_then(|held| {
+            held.ok_or(InterventionValueRejectionV1::Missing)
+                .and_then(|value| DeliveredInterventionV1::checked(intervention, value.into()))
+                .map_err(CounterfactualAdmissionErrorV1::InterventionValueRejected)
+        })
 }
 
 /// Refuse a draft, of either form, whose causation names a window Event.
@@ -2090,17 +2244,26 @@ fn declared_record(
         .map_err(CounterfactualAdmissionErrorV1::DependencyDeclarationRejected)
 }
 
-/// The staged inputs of `tick`: the Interventions effective at or before it
-/// and the plan's frozen descriptors.
-fn tick_inputs<'a>(at: &TickStageV1<'a>) -> CounterfactualTickInputsV1<'a> {
+/// The plan's Interventions effective at or before the Tick of `at`.
+fn effective_interventions<'a>(at: &TickStageV1<'a>) -> &'a [InterventionV1] {
+    let interventions = &at.plan.interventions;
+    let end = interventions.partition_point(|intervention| intervention.effective_tick <= at.tick);
+    &interventions[..end]
+}
+
+/// The staged inputs of a Tick: its `effective` Interventions, those it
+/// `delivered`, and the plan's frozen descriptors.
+fn tick_inputs<'a>(
+    at: &TickStageV1<'a>,
+    effective: &'a [InterventionV1],
+    delivered: &'a [DeliveredInterventionV1<'a>],
+) -> CounterfactualTickInputsV1<'a> {
     let plan = at.plan;
-    let end = plan
-        .interventions
-        .partition_point(|intervention| intervention.effective_tick <= at.tick);
     CounterfactualTickInputsV1::new(
         at.generation,
         at.tick,
-        &plan.interventions[..end],
+        effective,
+        delivered,
         &plan.exogenous_descriptors,
         &plan.fixed_policy_descriptors,
         at.observed_through,

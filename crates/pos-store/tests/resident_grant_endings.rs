@@ -285,13 +285,11 @@ fn a_noted_grant_ending_is_a_reason_for_the_keys_of_that_grant() -> TestResult {
             room: ROOM,
             person: subject,
         };
-        let assignments = [
-            memory(grant, digest),
-            memory(grant, Hash::from_bytes([9; 32])),
-            memory(other, digest),
-            speech,
-        ];
-        for (key, assignment) in (1..).zip(assignments) {
+        for (key, assignment) in [
+            (1, memory(grant, digest)),
+            (3, memory(other, digest)),
+            (4, speech),
+        ] {
             fixture.store.assign_resident_key(
                 [key; 16],
                 assignment,
@@ -309,13 +307,7 @@ fn a_noted_grant_ending_is_a_reason_for_the_keys_of_that_grant() -> TestResult {
         );
         let seq = fixture.grant.seq.as_u64();
         fixture.end(&fixture.revocation(seq, seq + 1)?)?;
-        for (key, reason) in [
-            (2, ended),
-            (3, ended),
-            (3, unnoted),
-            (4, ended),
-            (1, unnoted),
-        ] {
+        for (key, reason) in [(3, ended), (3, unnoted), (4, ended), (1, unnoted)] {
             assert_eq!(
                 fixture
                     .store
@@ -330,6 +322,33 @@ fn a_noted_grant_ending_is_a_reason_for_the_keys_of_that_grant() -> TestResult {
         fixture.store.finish_resident_key_destruction([1; 16])?;
         let row = fixture.store.resident_key([1; 16])?.ok_or("no row")?;
         assert_eq!(row.reason, Some(ended), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_noted_ending_is_no_reason_for_a_key_with_another_digest() -> TestResult {
+    for mut fixture in seeded()? {
+        let grant = fixture.grant_ref();
+        let other_digest = ResidentKeyAssignmentV1::Memory {
+            room: ROOM,
+            person: fixture.subject,
+            grant,
+            grant_digest: Hash::from_bytes([9; 32]),
+        };
+        let read = WallTime::from_micros(0);
+        fixture
+            .store
+            .assign_resident_key([2; 16], other_digest, false, read)?;
+        let seq = fixture.grant.seq.as_u64();
+        fixture.end(&fixture.revocation(seq, seq + 1)?)?;
+        let ended = ResidentDestructionReasonV1::GrantEnding(grant);
+        assert_eq!(
+            fixture.store.begin_resident_key_destruction([2; 16], ended),
+            Err(ResidentKeyStoreErrorV1::NoDestructionReason),
+            "{}",
+            fixture.name
+        );
     }
     Ok(())
 }

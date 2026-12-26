@@ -279,6 +279,7 @@ impl Served {
         body: Option<Value>,
     ) -> TestResult<Answer> {
         let mut request = Request::builder()
+            .header("host", "localhost")
             .method(method)
             .uri(uri)
             .header(ACTOR_ENTITY_HEADER, actor.to_string());
@@ -1150,7 +1151,10 @@ fn routed(gateway: &Gateway) -> Router {
 
 /// One raw request without an actor or body.
 async fn status_of(app: &Router, method: &str, uri: &str, key: bool) -> TestResult<StatusCode> {
-    let mut request = Request::builder().method(method).uri(uri);
+    let mut request = Request::builder()
+        .header("host", "localhost")
+        .method(method)
+        .uri(uri);
     if key {
         request = request
             .header("idempotency-key", "erasure-1")

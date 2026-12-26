@@ -228,6 +228,53 @@ fn a_retention_end_is_a_reason_for_a_key_of_every_role() -> TestResult {
     Ok(())
 }
 
+/// A memory key of one person for the grant that `event` names.
+const fn memory_of(room: u8, event: u8, digest: u8) -> ResidentKeyAssignmentV1 {
+    ResidentKeyAssignmentV1::Memory {
+        room: entity(room),
+        person: entity(22),
+        grant: ResidentGrantRefV1 {
+            timeline: TimelineId::from_ulid(Ulid::from_bytes([23; 16])),
+            event: EventId::from_ulid(Ulid::from_bytes([event; 16])),
+        },
+        grant_digest: Hash::from_bytes([digest; 32]),
+    }
+}
+
+#[test]
+fn a_grant_has_at_most_one_memory_key_that_is_not_destroyed() -> TestResult {
+    let refused = Err(ResidentKeyStoreErrorV1::GrantHasKey);
+    for (name, mut store) in stores()? {
+        store.assign_resident_key([1; 16], memory_of(21, 24, 25), false, UNREAD)?;
+        // The reference names the grant, whatever the digest and the room.
+        let second = memory_of(22, 24, 26);
+        assert_eq!(
+            store.assign_resident_key([2; 16], second, false, UNREAD),
+            refused,
+            "{name}"
+        );
+        assert_eq!(store.resident_key([2; 16])?, None, "{name}");
+        // Another grant is not affected.
+        store.assign_resident_key([3; 16], memory_of(21, 27, 25), false, UNREAD)?;
+        store.end_resident_room_retention(entity(21))?;
+        assert_eq!(
+            store.assign_resident_key([2; 16], second, false, UNREAD),
+            refused,
+            "{name}"
+        );
+        store.finish_resident_key_destruction([1; 16])?;
+        store.assign_resident_key([2; 16], second, false, UNREAD)?;
+        assert_eq!(
+            store.assign_resident_key([4; 16], second, false, UNREAD),
+            refused,
+            "{name}"
+        );
+        store.record_resident_key_lost([2; 16])?;
+        store.assign_resident_key([4; 16], second, false, UNREAD)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn a_reason_that_is_not_noted_for_the_key_is_refused() -> TestResult {
     for (name, mut store) in stores()? {
@@ -671,7 +718,8 @@ fn a_rooms_retention_ends_once_with_its_remaining_keys() -> TestResult {
 fn a_retention_end_is_noted_for_a_room_without_a_live_key() -> TestResult {
     for (name, mut store) in stores()? {
         assign_all(&mut *store)?;
-        destroy(&mut *store, 12, [2; 16])?;
+        // Lost, so room 12 has no live key and no noted end yet.
+        store.record_resident_key_lost([2; 16])?;
         for room in [entity(12), entity(90)] {
             let ended = store.end_resident_room_retention(room)?;
             assert_eq!((ended.room, ended.keys.len()), (room, 0), "{name}");
