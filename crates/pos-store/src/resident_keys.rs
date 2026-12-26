@@ -5,20 +5,25 @@
 //! method as one transaction. All rules are here, so both adapters behave
 //! alike.
 
+// Public module reachability keeps the crate-only items of the person key rules
+// compatible with both visibility lints.
+#[doc(hidden)]
+pub mod person;
+
 use pos_core::{
     ensure_resident_id_v1, ensure_standalone_resident_role_v1, local_erasure_id_v1,
     AuthorityPersistenceErrorV1, AuthorityPersistencePortV1, ConsentRevokedV1, CoreError, EntityId,
     ErasureErrorV1, ErasureLifecycleV1, ErasurePersistencePortV1, ErasureReferenceV1,
-    ErasureRequestV1, ErasureScopeV1, Event, EventDraft, Hash, LocalErasureAuthorizationV1,
-    LocalErasureIdempotencyV1, PreparedErasureCasV1, ResidentDestructionReasonV1,
-    ResidentEndCauseV1, ResidentEndedGrantV1, ResidentErasureClassV1, ResidentErasureIdentityV1,
-    ResidentFileNoteV1, ResidentGrantRefV1, ResidentGrantStandingV1, ResidentHolderV1,
-    ResidentKeyAssignmentV1, ResidentKeyRowV1, ResidentKeyStateV1, ResidentKeyStoreErrorV1,
-    ResidentLogGrantV1, ResidentLoggedErasureV1, ResidentNotedFileV1, ResidentRecordV1,
-    ResidentRepeatNoteV1, ResidentRepeatV1, ResidentRetentionEndV1, ResidentStartActionsV1,
-    ResidentStartFactsV1, ResidentStartQueryV1, ResidentStoredErasureV1, ResidentWithdrawnV1,
-    StoredErasureManifestV1, TimelineId, WallTime, EVENT_TYPE_CONSENT_GRANTED_V1,
-    EVENT_TYPE_CONSENT_REVOKED_V1,
+    ErasureRequestV1, ErasureScopeV1, Event, EventDraft, EventStore, Hash,
+    LocalErasureAuthorizationV1, LocalErasureIdempotencyV1, PreparedErasureCasV1,
+    ResidentDestructionReasonV1, ResidentEndCauseV1, ResidentEndedGrantV1, ResidentErasureClassV1,
+    ResidentErasureIdentityV1, ResidentFileNoteV1, ResidentGrantRefV1, ResidentGrantStandingV1,
+    ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyRowV1, ResidentKeyStateV1,
+    ResidentKeyStoreErrorV1, ResidentLogGrantV1, ResidentLoggedErasureV1, ResidentNotedFileV1,
+    ResidentRecordV1, ResidentRepeatNoteV1, ResidentRepeatV1, ResidentRetentionEndV1,
+    ResidentStartActionsV1, ResidentStartFactsV1, ResidentStartQueryV1, ResidentStoredErasureV1,
+    ResidentWithdrawnV1, StoredErasureManifestV1, TimelineId, WallTime,
+    EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
 };
 
 /// Key rows, by key id.
@@ -62,7 +67,7 @@ pub(crate) trait ResidentRecordsV1 {
 
 /// What the rules read from a store besides its resident records.
 pub(crate) trait ResidentHostV1:
-    ErasurePersistencePortV1 + AuthorityPersistencePortV1
+    ErasurePersistencePortV1 + AuthorityPersistencePortV1 + EventStore
 {
     /// Every stored erasure request with its manifest, ascending by request.
     fn erasure_manifests(&self) -> Outcome<Vec<(ErasureReferenceV1, StoredErasureManifestV1)>>;
@@ -160,6 +165,30 @@ fn has_live_key(records: &impl ResidentRecordsV1, grant: ResidentGrantRefV1) -> 
         .map(|row| row.is_some_and(|row| row.state != ResidentKeyStateV1::Destroyed))
 }
 
+/// A key id is accepted once, also after its row is erased.
+fn ensure_unused_id(records: &impl ResidentRecordsV1, key_id: [u8; 16]) -> Outcome<()> {
+    if has(records, KEY, &key_id)? || has(records, ERASED_KEY, &key_id)? {
+        return Err(ResidentKeyStoreErrorV1::Conflict);
+    }
+    Ok(())
+}
+
+/// Refuses a time that the store has not reached, and a person erased after it.
+fn ensure_not_erased_since(
+    records: &impl ResidentRecordsV1,
+    host: &impl ResidentHostV1,
+    person: Option<EntityId>,
+    highest_time_read: WallTime,
+) -> Outcome<()> {
+    if highest_time_read > highest_time(records)? {
+        return Err(ResidentKeyStoreErrorV1::TimeNotRead);
+    }
+    if erased_since(records, host, person, highest_time_read)? {
+        return Err(ResidentKeyStoreErrorV1::ErasedSince);
+    }
+    Ok(())
+}
+
 pub(crate) fn assign(
     records: &mut impl ResidentRecordsV1,
     host: &impl ResidentHostV1,
@@ -169,9 +198,7 @@ pub(crate) fn assign(
 ) -> Outcome<()> {
     ensure_resident_id_v1(key_id)?;
     ensure_standalone_resident_role_v1(assignment.role())?;
-    if has(records, KEY, &key_id)? || has(records, ERASED_KEY, &key_id)? {
-        return Err(ResidentKeyStoreErrorV1::Conflict);
-    }
+    ensure_unused_id(records, key_id)?;
     if let Some(room) = assignment.room() {
         if has(records, RETENTION_ENDING, &room.inner().to_bytes())? {
             return Err(ResidentKeyStoreErrorV1::RetentionEnded);
@@ -185,12 +212,7 @@ pub(crate) fn assign(
             return Err(ResidentKeyStoreErrorV1::GrantHasKey);
         }
     }
-    if highest_time_read > highest_time(records)? {
-        return Err(ResidentKeyStoreErrorV1::TimeNotRead);
-    }
-    if erased_since(records, host, assignment.person(), highest_time_read)? {
-        return Err(ResidentKeyStoreErrorV1::ErasedSince);
-    }
+    ensure_not_erased_since(records, host, assignment.person(), highest_time_read)?;
     let row = ResidentKeyRowV1 {
         key_id,
         assignment,
@@ -284,6 +306,8 @@ fn covers(
             has(records, RETENTION_ENDING, &room.inner().to_bytes())
                 .map(|noted| noted && row.assignment.room() == Some(room))
         }
+        // Only a person key has this reason, and the store can't read the log.
+        ResidentDestructionReasonV1::LogEntry(_) => Ok(false),
     }
 }
 
@@ -787,6 +811,7 @@ pub(crate) fn start_facts(
 ) -> Outcome<ResidentStartFactsV1> {
     Ok(ResidentStartFactsV1 {
         keys: holder_rows(records, query.holder)?,
+        person_records: person::records(host, query.holder)?,
         files: files(records, query.holder)?,
         erasures: frozen_erasures(records, host)?,
         ended_grants: ended_grants(records)?,
@@ -829,7 +854,7 @@ pub(crate) fn apply_start(
 }
 
 /// Implement the port for a store that has `resident_read`, `resident_write`,
-/// `resident_reading` and `append_resident_ending`.
+/// `resident_person_write`, `resident_reading` and `append_resident_ending`.
 macro_rules! resident_key_store_port {
     ($store:ty) => {
         impl pos_core::ResidentKeyStorePortV1 for $store {
@@ -877,6 +902,55 @@ macro_rules! resident_key_store_port {
                 key_id: [u8; 16],
             ) -> Result<(), pos_core::ResidentKeyStoreErrorV1> {
                 self.resident_write(|records, _| crate::resident_keys::erase(records, key_id))
+            }
+
+            fn assign_resident_person_key(
+                &mut self,
+                key_id: [u8; 16],
+                person: pos_core::EntityId,
+                material_digest: pos_core::Hash,
+                highest_time_read: pos_core::WallTime,
+            ) -> Result<u64, pos_core::ResidentKeyStoreErrorV1> {
+                self.resident_person_write(|records, registry, store| {
+                    let given = (material_digest, highest_time_read);
+                    crate::resident_keys::person::assign(
+                        records, store, registry, key_id, person, given,
+                    )
+                })
+            }
+
+            fn begin_resident_person_key_destruction(
+                &mut self,
+                key_id: [u8; 16],
+                destruction: pos_core::ResidentPersonDestructionV1,
+            ) -> Result<(), pos_core::ResidentKeyStoreErrorV1> {
+                self.resident_person_write(|records, registry, store| {
+                    crate::resident_keys::person::begin_destruction(
+                        records,
+                        store,
+                        registry,
+                        key_id,
+                        destruction,
+                    )
+                })
+            }
+
+            fn finish_resident_person_key_destruction(
+                &mut self,
+                key_id: [u8; 16],
+            ) -> Result<(), pos_core::ResidentKeyStoreErrorV1> {
+                self.resident_person_write(|records, registry, _| {
+                    crate::resident_keys::person::finish_destruction(records, registry, key_id)
+                })
+            }
+
+            fn record_resident_person_key_lost(
+                &mut self,
+                key_id: [u8; 16],
+            ) -> Result<(), pos_core::ResidentKeyStoreErrorV1> {
+                self.resident_person_write(|records, registry, _| {
+                    crate::resident_keys::person::record_lost(records, registry, key_id)
+                })
             }
 
             fn resident_key(

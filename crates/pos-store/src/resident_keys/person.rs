@@ -1,0 +1,283 @@
+//! The rules of person keys, whose rows change together with their records in
+//! the key registry.
+//!
+//! An adapter keeps the row and the registry of one method in one transaction.
+//! A row and its record have to be in the same state, or the store is damaged.
+
+use pos_core::{
+    deletion_receipt, ensure_resident_id_v1, CoreError, EntityId, EventStore, Hash,
+    KeyDestructionBeginOutcomeV1, KeyDestructionRequestV1, KeyIdentityV1, KeyRegistrationV1,
+    KeyRegistryStateV1, KeyRoleV1, OwnerIdV1, ResidentHolderV1, ResidentKeyAssignmentV1,
+    ResidentKeyRowV1, ResidentKeyStateV1, ResidentKeyStoreErrorV1, ResidentPersonDestructionV1,
+    ResidentPersonRecordStateV1, ResidentPersonRecordV1, WallTime,
+};
+use pos_crypto::resident::authorization::resident_lost_key_authorization;
+use pos_crypto::subject_key::{parse_subject_owner_id, subject_owner_id};
+
+use super::{
+    covers, ensure_not_erased_since, ensure_unused_id, key_row, save, Outcome, ResidentHostV1,
+    ResidentRecordsV1, KEY,
+};
+
+const ROLE: KeyRoleV1 = KeyRoleV1::SubjectDataEncryption;
+
+/// The key registry inside the transaction of one port write.
+pub(crate) trait ResidentRegistryV1 {
+    fn registry(&self) -> Outcome<KeyRegistryStateV1>;
+    /// Write `next`, which has to be an allowed replacement of the registry.
+    fn replace_registry(&mut self, next: &KeyRegistryStateV1) -> Outcome<()>;
+}
+
+/// The error of a registry read or write that failed.
+pub(crate) const fn registry_failure(error: &CoreError) -> ResidentKeyStoreErrorV1 {
+    match error {
+        CoreError::Serialization(_) => ResidentKeyStoreErrorV1::Damaged,
+        _ => ResidentKeyStoreErrorV1::Unavailable,
+    }
+}
+
+/// The store's key registry, which is empty until a key is registered.
+pub(crate) fn stored_registry(store: &impl EventStore) -> Outcome<KeyRegistryStateV1> {
+    store
+        .load_key_registry()
+        .map(Option::unwrap_or_default)
+        .map_err(|error| registry_failure(&error))
+}
+
+fn owner(person: EntityId) -> Outcome<OwnerIdV1> {
+    subject_owner_id(person)
+        .ok()
+        .and_then(|owner| OwnerIdV1::new(owner).ok())
+        .ok_or(ResidentKeyStoreErrorV1::ZeroId)
+}
+
+/// The state of a registry record and the fingerprint of its key.
+fn record(
+    registry: &KeyRegistryStateV1,
+    identity: KeyIdentityV1,
+) -> Option<(ResidentPersonRecordStateV1, Hash)> {
+    if let Some(tombstone) = registry.tombstone(identity) {
+        let material = tombstone.destroyed_material_digest;
+        return Some((ResidentPersonRecordStateV1::Destroyed, material));
+    }
+    let state = registry
+        .pending_destruction_requests()
+        .find(|request| request.identity == identity)
+        .map_or(ResidentPersonRecordStateV1::Active, |request| {
+            ResidentPersonRecordStateV1::DestructionPending(request.authorization_digest)
+        });
+    registry
+        .key_record(identity)
+        .and_then(|record| record.private_material_digest)
+        .map(|material| (state, material))
+}
+
+/// A person key whose row and registry record agree.
+struct PersonKey {
+    row: ResidentKeyRowV1,
+    person: EntityId,
+    epoch: u64,
+    identity: KeyIdentityV1,
+    state: ResidentPersonRecordStateV1,
+    material: Hash,
+}
+
+impl PersonKey {
+    const fn request(&self, authorization: Hash) -> KeyDestructionRequestV1 {
+        KeyDestructionRequestV1::new(self.identity, self.material, authorization)
+    }
+
+    const fn row_in(&self, state: ResidentKeyStateV1) -> ResidentKeyRowV1 {
+        ResidentKeyRowV1 { state, ..self.row }
+    }
+}
+
+fn person_key(
+    records: &impl ResidentRecordsV1,
+    registry: &KeyRegistryStateV1,
+    key_id: [u8; 16],
+) -> Outcome<PersonKey> {
+    let row = key_row(records, key_id)?.ok_or(ResidentKeyStoreErrorV1::NotFound)?;
+    let ResidentKeyAssignmentV1::PersonData { person, epoch } = row.assignment else {
+        return Err(ResidentKeyStoreErrorV1::NotPersonKey);
+    };
+    let identity = KeyIdentityV1::new(owner(person)?, ROLE, epoch);
+    let (state, material) = record(registry, identity)
+        .filter(|(state, _)| state.key_state() == row.state)
+        .ok_or(ResidentKeyStoreErrorV1::Damaged)?;
+    Ok(PersonKey {
+        row,
+        person,
+        epoch,
+        identity,
+        state,
+        material,
+    })
+}
+
+pub(crate) fn assign(
+    records: &mut impl ResidentRecordsV1,
+    host: &impl ResidentHostV1,
+    registry: &mut impl ResidentRegistryV1,
+    key_id: [u8; 16],
+    person: EntityId,
+    (material_digest, highest_time_read): (Hash, WallTime),
+) -> Outcome<u64> {
+    ensure_resident_id_v1(key_id)?;
+    let owner = owner(person)?;
+    ensure_unused_id(records, key_id)?;
+    ensure_not_erased_since(records, host, Some(person), highest_time_read)?;
+    let mut next = registry.registry()?;
+    if next.active_key(&owner, ROLE).is_some() {
+        return Err(ResidentKeyStoreErrorV1::PersonHasKey);
+    }
+    let epoch = next
+        .highest_epoch(&owner, ROLE)
+        .unwrap_or_default()
+        .saturating_add(1);
+    let identity = KeyIdentityV1::new(owner, ROLE, epoch);
+    next.register_key(KeyRegistrationV1::new(identity, material_digest, None))
+        .ok()
+        .ok_or(ResidentKeyStoreErrorV1::Conflict)?;
+    let row = ResidentKeyRowV1 {
+        key_id,
+        assignment: ResidentKeyAssignmentV1::PersonData { person, epoch },
+        kept_out_of_copy: false,
+        state: ResidentKeyStateV1::Active,
+        lost: false,
+        reason: None,
+        highest_time_read,
+    };
+    save(records, KEY, &key_id, &row)?;
+    registry.replace_registry(&next).map(|()| epoch)
+}
+
+pub(crate) fn begin_destruction(
+    records: &mut impl ResidentRecordsV1,
+    host: &impl ResidentHostV1,
+    registry: &mut impl ResidentRegistryV1,
+    key_id: [u8; 16],
+    destruction: ResidentPersonDestructionV1,
+) -> Outcome<()> {
+    let mut next = registry.registry()?;
+    let key = person_key(records, &next, key_id)?;
+    let reason = destruction.reason();
+    match key.row.reason {
+        Some(noted) if noted != reason => return Err(ResidentKeyStoreErrorV1::Conflict),
+        Some(_) => {}
+        None if key.row.state == ResidentKeyStateV1::Destroyed => {
+            return Err(ResidentKeyStoreErrorV1::BackwardState)
+        }
+        // The store can't read the deletion log, so only an erasure is checked.
+        None => {
+            if matches!(destruction, ResidentPersonDestructionV1::Erasure { .. })
+                && !covers(records, host, &key.row, reason)?
+            {
+                return Err(ResidentKeyStoreErrorV1::NoDestructionReason);
+            }
+        }
+    }
+    let outcome = next
+        .begin_key_destruction(key.request(destruction.authorization()))
+        .ok()
+        .ok_or(ResidentKeyStoreErrorV1::Conflict)?;
+    if outcome != KeyDestructionBeginOutcomeV1::Started {
+        return Ok(());
+    }
+    let pending = ResidentKeyRowV1 {
+        reason: Some(reason),
+        ..key.row_in(ResidentKeyStateV1::DestructionPending)
+    };
+    save(records, KEY, &key_id, &pending)?;
+    registry.replace_registry(&next)
+}
+
+/// Take a pending record to its tombstone and write `row` with it.
+fn complete(
+    records: &mut impl ResidentRecordsV1,
+    registry: &mut impl ResidentRegistryV1,
+    mut next: KeyRegistryStateV1,
+    request: KeyDestructionRequestV1,
+    row: ResidentKeyRowV1,
+) -> Outcome<()> {
+    next.complete_key_destruction(request, deletion_receipt(&request))
+        .ok()
+        .ok_or(ResidentKeyStoreErrorV1::Damaged)?;
+    save(records, KEY, &row.key_id, &row)?;
+    registry.replace_registry(&next)
+}
+
+pub(crate) fn finish_destruction(
+    records: &mut impl ResidentRecordsV1,
+    registry: &mut impl ResidentRegistryV1,
+    key_id: [u8; 16],
+) -> Outcome<()> {
+    let next = registry.registry()?;
+    let key = person_key(records, &next, key_id)?;
+    match key.state {
+        ResidentPersonRecordStateV1::Active => Err(ResidentKeyStoreErrorV1::NoDestructionReason),
+        ResidentPersonRecordStateV1::Destroyed => Ok(()),
+        ResidentPersonRecordStateV1::DestructionPending(authorization) => {
+            let row = key.row_in(ResidentKeyStateV1::Destroyed);
+            complete(records, registry, next, key.request(authorization), row)
+        }
+    }
+}
+
+pub(crate) fn record_lost(
+    records: &mut impl ResidentRecordsV1,
+    registry: &mut impl ResidentRegistryV1,
+    key_id: [u8; 16],
+) -> Outcome<()> {
+    let mut next = registry.registry()?;
+    let key = person_key(records, &next, key_id)?;
+    if key.row.lost {
+        return Ok(());
+    }
+    let authorization = match key.state {
+        ResidentPersonRecordStateV1::Destroyed => {
+            return Err(ResidentKeyStoreErrorV1::BackwardState)
+        }
+        // A record that is already pending keeps the authorization it has.
+        ResidentPersonRecordStateV1::DestructionPending(authorization) => authorization,
+        ResidentPersonRecordStateV1::Active => {
+            // The registry takes a tombstone only for a record that it has
+            // stored as pending.
+            let authorization = resident_lost_key_authorization(key_id, key.person, key.epoch);
+            next.begin_key_destruction(key.request(authorization))
+                .ok()
+                .ok_or(ResidentKeyStoreErrorV1::Damaged)?;
+            registry.replace_registry(&next)?;
+            authorization
+        }
+    };
+    let row = ResidentKeyRowV1 {
+        lost: true,
+        ..key.row_in(ResidentKeyStateV1::Destroyed)
+    };
+    complete(records, registry, next, key.request(authorization), row)
+}
+
+/// The registry record of each person key, which only the Gateway's holder
+/// compares with its rows.
+pub(crate) fn records(
+    host: &impl ResidentHostV1,
+    holder: ResidentHolderV1,
+) -> Outcome<Vec<ResidentPersonRecordV1>> {
+    if holder != ResidentHolderV1::Gateway {
+        return Ok(Vec::new());
+    }
+    let registry = stored_registry(host)?;
+    Ok(registry
+        .key_records()
+        .filter(|found| found.identity.role == ROLE)
+        .filter_map(|found| {
+            let identity = found.identity;
+            record(&registry, identity).map(|(state, _)| ResidentPersonRecordV1 {
+                person: parse_subject_owner_id(identity.owner_id.as_str()).ok(),
+                epoch: identity.epoch,
+                state,
+            })
+        })
+        .collect())
+}

@@ -4,11 +4,12 @@ use std::collections::BTreeMap;
 
 use pos_core::{
     AppendDedupScope, ConsentAppendPermit, CoreError, EntityId, ErasureErrorV1, ErasureReferenceV1,
-    Event, EventDraft, EventStore, PreparedErasureCasV1, ResidentEndCauseV1,
+    Event, EventDraft, EventStore, KeyRegistryStateV1, PreparedErasureCasV1, ResidentEndCauseV1,
     ResidentKeyStoreErrorV1, SeqRange, StoredErasureManifestV1, TimelineId, WallTime,
 };
 
 use super::MemoryStore;
+use crate::resident_keys::person::{stored_registry, ResidentRegistryV1};
 use crate::resident_keys::{ResidentHostV1, ResidentRecordsV1};
 
 /// Every resident key record of one adapter instance, by kind and key.
@@ -59,6 +60,36 @@ impl ResidentHostV1 for MemoryStore {
     }
 }
 
+/// The registry as one port write leaves it.
+struct MemoryResidentRegistryV1<'a> {
+    store: &'a MemoryStore,
+    next: Option<KeyRegistryStateV1>,
+}
+
+impl ResidentRegistryV1 for MemoryResidentRegistryV1<'_> {
+    fn registry(&self) -> Result<KeyRegistryStateV1, ResidentKeyStoreErrorV1> {
+        self.next
+            .clone()
+            .map_or_else(|| stored_registry(self.store), Ok)
+    }
+
+    fn replace_registry(
+        &mut self,
+        next: &KeyRegistryStateV1,
+    ) -> Result<(), ResidentKeyStoreErrorV1> {
+        self.store
+            .ensure_key_registry_write_allowed()
+            .ok()
+            .ok_or(ResidentKeyStoreErrorV1::Unavailable)?;
+        self.registry()?
+            .validate_replacement(next)
+            .ok()
+            .ok_or(ResidentKeyStoreErrorV1::Damaged)?;
+        self.next = Some(next.clone());
+        Ok(())
+    }
+}
+
 impl MemoryStore {
     fn resident_read<T>(
         &self,
@@ -74,6 +105,29 @@ impl MemoryStore {
     ) -> Result<T, ResidentKeyStoreErrorV1> {
         let mut records = self.resident_records.clone();
         let written = write(&mut records, self)?;
+        self.resident_records = records;
+        Ok(written)
+    }
+
+    /// As [`Self::resident_write`], with the key registry kept or dropped
+    /// together with the records.
+    fn resident_person_write<T>(
+        &mut self,
+        write: impl FnOnce(
+            &mut MemoryResidentRecordsV1,
+            &mut MemoryResidentRegistryV1<'_>,
+            &Self,
+        ) -> Result<T, ResidentKeyStoreErrorV1>,
+    ) -> Result<T, ResidentKeyStoreErrorV1> {
+        let mut records = self.resident_records.clone();
+        let mut registry = MemoryResidentRegistryV1 {
+            store: self,
+            next: None,
+        };
+        let written = write(&mut records, &mut registry, self)?;
+        if let Some(next) = registry.next {
+            self.key_registry = Some(next);
+        }
         self.resident_records = records;
         Ok(written)
     }
@@ -145,6 +199,7 @@ mod tests {
     use pos_core::{
         EventId, Hash, ResidentDestructionReasonV1, ResidentGrantRefV1, ResidentHolderV1,
         ResidentKeyAssignmentV1, ResidentKeyRowV1, ResidentKeyStateV1, ResidentKeyStorePortV1,
+        ResidentPersonDestructionV1,
     };
 
     use super::*;
@@ -210,6 +265,7 @@ mod tests {
             key_id: [1; 16],
             assignment: ResidentKeyAssignmentV1::PersonData {
                 person: EntityId::new(),
+                epoch: 1,
             },
             kept_out_of_copy: false,
             state: ResidentKeyStateV1::Active,
@@ -230,6 +286,30 @@ mod tests {
         assert_eq!(store.record_resident_key_lost(row.key_id), refused);
         assert_eq!(store.erase_resident_key(row.key_id), refused);
         assert_eq!(store.resident_key(row.key_id), Ok(Some(row)));
+    }
+
+    #[test]
+    fn a_person_key_row_without_its_registry_record_is_damage() {
+        let mut store = MemoryStore::new();
+        let person = EntityId::new();
+        let material = Hash::from_bytes([1; 32]);
+        let read = WallTime::from_micros(0);
+        assert_eq!(
+            store.assign_resident_person_key([1; 16], person, material, read),
+            Ok(1)
+        );
+        store.key_registry = None;
+        let destruction = ResidentPersonDestructionV1::LogEntry(material);
+        let damaged = Err(ResidentKeyStoreErrorV1::Damaged);
+        assert_eq!(
+            store.begin_resident_person_key_destruction([1; 16], destruction),
+            damaged
+        );
+        assert_eq!(
+            store.finish_resident_person_key_destruction([1; 16]),
+            damaged
+        );
+        assert_eq!(store.record_resident_person_key_lost([1; 16]), damaged);
     }
 
     #[test]
