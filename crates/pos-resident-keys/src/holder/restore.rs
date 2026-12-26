@@ -168,7 +168,8 @@ impl ResidentKeyHolder {
     ///
     /// Run [`Self::finish_earlier_run`] first. After a crash before the file
     /// was written, run the restore again. Keys of rooms without a backup are
-    /// gone.
+    /// gone. `agreed` is what [`Self::check_restore`] answered and the
+    /// operator agreed to.
     ///
     /// # Errors
     /// Returns [`ResidentKeyErrorV1::PlaceRefused`] for a second place that
@@ -183,6 +184,8 @@ impl ResidentKeyHolder {
     /// [`ResidentKeyErrorV1::ReceiptDiffers`],
     /// [`ResidentKeyErrorV1::StoreNotesLater`],
     /// [`ResidentKeyErrorV1::StoreNotesAnotherFile`],
+    /// [`ResidentKeyErrorV1::LossNotAgreed`] if what would be lost isn't what
+    /// was agreed to,
     /// [`ResidentKeyErrorV1::Busy`], [`ResidentKeyErrorV1::Unreadable`] for a
     /// state directory or lock file that can't be used,
     /// [`ResidentKeyErrorV1::Entropy`] and the errors of a write. The key file
@@ -191,22 +194,28 @@ impl ResidentKeyHolder {
         config: ResidentKeyConfigV1,
         recovery_key: &ResidentRecoveryKeyV1,
         given: &ResidentRestoreV1<'_>,
+        agreed: ResidentRestoreCheckV1,
         now: WallTime,
     ) -> Result<ResidentRestoredV1> {
+        let fill = getrandom::fill;
         let hooks = [files::no_hook(), files::no_hook()];
-        Self::restore_with(config, recovery_key, given, now, getrandom::fill, hooks)
+        Self::restore_with(config, recovery_key, given, agreed, now, fill, hooks)
     }
 
     pub(super) fn restore_with(
         config: ResidentKeyConfigV1,
         recovery_key: &ResidentRecoveryKeyV1,
         given: &ResidentRestoreV1<'_>,
+        agreed: ResidentRestoreCheckV1,
         now: WallTime,
         fill: Fill,
         [hook, mark_hook]: [Hook; 2],
     ) -> Result<ResidentRestoredV1> {
         let (state, lock) = enter(&config)?;
         let admitted = given.admit(&state, &config)?;
+        if admitted.check != agreed {
+            return Err(ResidentKeyErrorV1::LossNotAgreed);
+        }
         let bytes = &admitted.bytes;
         let shared = open_resident_copy_v1(bytes, config.holder, given.checking_key, recovery_key)
             .map_err(ResidentKeyErrorV1::CopyNotOpened)?;

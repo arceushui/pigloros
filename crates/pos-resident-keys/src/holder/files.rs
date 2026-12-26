@@ -4,7 +4,9 @@
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
 use std::path::Path;
+use std::time::UNIX_EPOCH;
 
+use pos_core::WallTime;
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{self, AtFlags, FileType, FlockOperation, Mode, OFlags, Stat, CWD};
 use rustix::io::Errno;
@@ -164,6 +166,18 @@ pub(super) fn remove(directory: &OwnedFd, name: &str) -> io::Result<()> {
             Err(error.into())
         }
     })
+}
+
+/// When the file under a name was last written, if that can be read.
+pub(super) fn written_at(directory: &OwnedFd, name: &str) -> Option<WallTime> {
+    fs::openat(directory, name, READ_FLAGS, Mode::empty())
+        .map_err(io::Error::from)
+        .and_then(|file| File::from(file).metadata())
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .and_then(|since| u64::try_from(since.as_micros()).ok())
+        .map(WallTime::from_micros)
 }
 
 /// A new file beside the one that it will replace.

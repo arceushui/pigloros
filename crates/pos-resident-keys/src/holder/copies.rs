@@ -17,7 +17,7 @@ use pos_crypto::resident::text::ResidentReceiptTextV1;
 use super::jobs::Token;
 use super::place::Place;
 use super::{
-    files, random, Names, ResidentCopiedV1, ResidentCopyJobV1, ResidentCopyOutcomeV1,
+    files, random, unsealable, Names, ResidentCopiedV1, ResidentCopyJobV1, ResidentCopyOutcomeV1,
     ResidentKeyConfigV1, ResidentKeyHolder, ResidentLookJobV1, ResidentLookV1, ResidentPlaceJobV1,
     ResidentPlaceSetUpV1, Result, MAX_BYTES_WITH_NEW_KEY,
 };
@@ -214,7 +214,7 @@ pub(super) fn begin_first_copy(content: &mut ResidentKeyFileV1) -> Result<Sealed
 
 fn seal_copy(content: &ResidentKeyFileV1, replaces: Option<ResidentCopyNoteV1>) -> Result<Sealed> {
     seal_resident_copy_v1(content)
-        .map_err(|_| ResidentKeyErrorV1::Refused)
+        .map_err(unsealable)
         .map(|bytes| Sealed {
             note: ResidentCopyNoteV1 {
                 number: content.shared.number,

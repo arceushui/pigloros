@@ -12,13 +12,23 @@ impl ResidentKeyHolder {
     /// operator has confirmed, and returns how many there were. They get no
     /// log entry. `store` is what that store knows for a start of this holder.
     ///
+    /// It refuses while the store notes a higher number than the file's. The
+    /// write would raise the file's number to that one, so a start would take
+    /// an older file for the latest, and what only the newer one had logged
+    /// would never be logged again.
+    ///
     /// # Errors
     /// Returns [`ResidentKeyErrorV1::Start`](crate::ResidentKeyErrorV1::Start)
-    /// while the database is too old to know what to delete,
+    /// while the key file is older than the database says, or the database is
+    /// too old to know what to delete,
     /// [`ResidentKeyErrorV1::Closed`](crate::ResidentKeyErrorV1::Closed) and
     /// the errors of a write.
     pub fn destroy_unknown(&mut self, store: &ResidentStartFactsV1) -> Result<usize> {
         self.not_closed()?;
+        let noted = noted_number(&store.files, self.content.shared.file_id);
+        if noted.is_some_and(|number| number > self.content.shared.number) {
+            return Err(ResidentStartRefusalV1::KeyFileLostOrOld.into());
+        }
         self.new_enough(store)?;
         let unknown = self.unknown_to(store);
         let mut next = self.content.clone();

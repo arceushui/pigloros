@@ -36,13 +36,13 @@ fn later_copies_are_sealed_to_the_new_key_and_hold_a_new_code() -> TestResult {
     assert_eq!(opens(&holder, &place, 7)?, Ok(()));
 
     // The present key changes nothing.
-    holder.change_recovery_key(recovery()?)?;
+    assert_eq!(holder.change_recovery_key(recovery()?), Ok(false));
     assert_eq!(holder.content.shared.check_code, Some(code));
     assert!(holder.status().check_code_entered);
     assert_eq!(holder.status().file_number, status.file_number);
     assert_eq!(holder.status().next_copy_try, Some(days(1)));
 
-    holder.change_recovery_key(other()?)?;
+    assert_eq!(holder.change_recovery_key(other()?), Ok(true));
     let changed = holder.status();
     assert_ne!(holder.content.shared.check_code, Some(code));
     assert!(!changed.check_code_entered);

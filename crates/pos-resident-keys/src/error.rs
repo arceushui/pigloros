@@ -50,8 +50,8 @@ pub enum ResidentKeyErrorV1 {
     PlaceRefused,
     #[error("the second place holds a copy that isn't ours to replace")]
     CopyNotOurs,
-    /// What would refuse a start refuses starting again, or confirming a
-    /// database, too.
+    /// A reason of the start check that also refuses starting again or
+    /// confirming a database. Each operation says which it refuses for.
     #[error(transparent)]
     Start(#[from] ResidentStartRefusalV1),
     #[error("no private copy can be read at the second place")]
@@ -76,4 +76,6 @@ pub enum ResidentKeyErrorV1 {
     KeyFileNotPrivate,
     #[error("the key file that is there is larger than a key file can be")]
     KeyFileTooLarge,
+    #[error("what would be lost isn't what was agreed to")]
+    LossNotAgreed,
 }

@@ -746,9 +746,7 @@ impl ResidentKeyHolder {
 
     /// Writes a content and takes it over once the directory is synced.
     fn persist(&mut self, next: ResidentKeyFileV1) -> Result<()> {
-        let bytes = next
-            .seal(&self.file_key)
-            .map_err(|_| ResidentKeyErrorV1::Refused)?;
+        let bytes = next.seal(&self.file_key).map_err(unsealable)?;
         match self.store(&bytes) {
             Ok(()) => {
                 self.content = next;
@@ -959,6 +957,16 @@ fn mark(content: &mut ResidentKeyFileV1, key_ids: &[[u8; 16]]) {
         .copied()
         .filter(|id| there.contains(id) && marked.insert(*id));
     content.host.handed_out.extend(unmarked);
+}
+
+/// The error for a content that can't be sealed. Only a log too long for any
+/// key file passes the size bound of a reader.
+fn unsealable(error: ResidentErrorV1) -> ResidentKeyErrorV1 {
+    if error == ResidentErrorV1::BoundsExceeded {
+        ResidentKeyErrorV1::DeletionDoesNotFit
+    } else {
+        ResidentKeyErrorV1::Refused
+    }
 }
 
 /// Adds the entry of a deletion to a log, and returns the highest number under

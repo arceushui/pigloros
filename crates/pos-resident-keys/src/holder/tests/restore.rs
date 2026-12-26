@@ -3,16 +3,19 @@
 use std::fs::File;
 use std::os::unix::fs::symlink;
 use std::path::Path;
+use std::time::{Duration, UNIX_EPOCH};
 
-use pos_crypto::resident::copy::{resident_copy_digest_v1, verify_resident_copy_v1};
+use pos_crypto::resident::copy::{
+    open_resident_copy_v1, resident_copy_digest_v1, verify_resident_copy_v1,
+};
 use pos_crypto::resident::text::ResidentReceiptTextV1;
 
 use super::copy::{copy, copy_path, look, place, placed, put, with_place};
 use super::*;
 use crate::holder::standing::judge;
 use crate::{
-    ResidentFinishedRestoreV1, ResidentFinishedV1, ResidentNewFileV1, ResidentRestoreV1,
-    ResidentRestoredV1,
+    ResidentFinishedRestoreV1, ResidentFinishedV1, ResidentNewFileV1, ResidentRestoreCheckV1,
+    ResidentRestoreV1, ResidentRestoredV1,
 };
 
 const NEW_KEY: [u8; 32] = [0xd2; 32];
@@ -105,14 +108,16 @@ impl Town {
         ResidentKeyHolder::check_restore(&self.config(), given).map(|check| check.kept_out_lost)
     }
 
-    /// Restores with the recovery key of a fill byte.
+    /// Restores with the recovery key of a fill byte, agreeing to what the
+    /// check says would be lost.
     fn restore_with_key(
         &self,
         fill: u8,
         given: &ResidentRestoreV1<'_>,
     ) -> std::result::Result<Result<ResidentRestoredV1>, ResidentErrorV1> {
+        let agreed = ResidentKeyHolder::check_restore(&self.config(), given).unwrap_or_default();
         recovery_key(fill)
-            .map(|key| ResidentKeyHolder::restore(self.config(), &key, given, days(3)))
+            .map(|key| ResidentKeyHolder::restore(self.config(), &key, given, agreed, days(3)))
     }
 
     /// Restores with the right recovery key.
@@ -154,6 +159,15 @@ impl Town {
     }
 }
 
+/// Sets when a file was last written, in seconds after 1970.
+fn date(path: &Path, seconds: u64) -> std::io::Result<()> {
+    let time = UNIX_EPOCH + Duration::from_secs(seconds);
+    File::options()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.set_modified(time))
+}
+
 fn mark_path(place: &TempDir) -> PathBuf {
     place.path().join("resident-keys.v1.place")
 }
@@ -183,6 +197,12 @@ fn a_restore_writes_the_key_file_from_the_copy() -> TestResult {
         .all(|key| key.handed_out && !key.kept_out_of_copy));
     assert!(ids(&facts).contains(&town.kept));
     assert!(!ids(&facts).contains(&town.gone) && !ids(&facts).contains(&town.outside));
+    let gateway = ResidentHolderV1::Gateway;
+    let shared = open_resident_copy_v1(&bytes, gateway, town.checking_key, &recovery_key(7)?)?;
+    let copied = sorted(shared.keys.iter().map(|entry| entry.key.id()).collect());
+    assert_eq!(ids(&facts), copied);
+    // The keys made ahead of time are among them.
+    assert!(copied.len() > 1);
     assert_eq!(facts.log.len(), 1);
     assert!(facts.log[0].held);
     let host = &holder.content.host;
@@ -423,6 +443,12 @@ fn a_file_that_isnt_a_whole_private_one_stops_every_new_file() -> TestResult {
         let path = key_path(&town.state);
         amiss.make(&path, &town.state.path().join("beside"))?;
         let before = fs::symlink_metadata(&path)?;
+        let content = || {
+            fs::read(&path)
+                .ok()
+                .map(|bytes| resident_copy_digest_v1(&bytes))
+        };
+        let held = content();
         let refused = Some(amiss.refusal());
         // With the file key that opens it and without one.
         for present_file_key in [Some(&FILE_KEY), None] {
@@ -442,6 +468,7 @@ fn a_file_that_isnt_a_whole_private_one_stops_every_new_file() -> TestResult {
             let again = ResidentKeyHolder::start_again_without_old_file(
                 town.config(),
                 &new_file,
+                false,
                 &store,
                 now(),
             );
@@ -451,6 +478,7 @@ fn a_file_that_isnt_a_whole_private_one_stops_every_new_file() -> TestResult {
         let after = fs::symlink_metadata(&path)?;
         assert_eq!(after.len(), before.len(), "{amiss:?}");
         assert_eq!(after.file_type(), before.file_type());
+        assert_eq!(content(), held, "{amiss:?}");
     }
     Ok(())
 }
@@ -468,11 +496,13 @@ fn a_finished_restore_is_reported_and_never_written_over() -> TestResult {
     town.lose_the_file()?;
     assert!(town.finish()?.is_none());
     let restored = town.restore(&town.given())??;
+    date(&key_path(&town.state), 1_000)?;
     let finished = town.finish()?.ok_or("not finished")?;
     assert_eq!(
         (finished.file_id, finished.number),
         (town.file_id, town.number)
     );
+    assert_eq!(finished.time, Some(WallTime::from_micros(1_000_000_000)));
     assert_eq!(finished.checking_key, Some(restored.checking_key));
     assert_eq!(finished.restore, Some(AS_NAMED));
     assert!(town.open(NEW_KEY)?.facts().just_restored);
@@ -483,10 +513,11 @@ fn a_finished_restore_is_reported_and_never_written_over() -> TestResult {
     let finished = town.finish()?.ok_or("not finished")?;
     let another = ResidentFinishedRestoreV1 {
         named_copy: Some(false),
-        place_marked: true,
+        place_marked: false,
     };
     assert_eq!(finished.restore, Some(another));
-    assert_eq!(fs::read(mark_path(&town.place))?, MARK);
+    // A place with another copy is set up with its own check code.
+    assert!(!mark_path(&town.place).exists());
 
     // No copy can be read.
     fs::remove_file(copy_path(&town.place))?;
@@ -511,6 +542,7 @@ fn a_finished_restore_is_reported_and_never_written_over() -> TestResult {
     let again = ResidentKeyHolder::start_again_without_old_file(
         town.config(),
         &new_file,
+        false,
         &town.store(),
         now(),
     );
@@ -524,8 +556,10 @@ fn a_file_of_another_command_is_finished_and_isnt_a_restore() -> TestResult {
     town.lose_the_file()?;
     let new_key = Zeroizing::new(NEW_KEY);
     drop(ResidentKeyHolder::create(town.config(), new_key, None)?);
+    date(&key_path(&town.state), 2_000)?;
     let finished = town.finish()?.ok_or("not finished")?;
     assert_eq!(finished.number, 1);
+    assert_eq!(finished.time, Some(WallTime::from_micros(2_000_000_000)));
     assert_ne!(finished.file_id, town.file_id);
     assert!(finished.checking_key.is_none() && finished.restore.is_none());
     let refused = ResidentKeyErrorV1::KeyFileUnderNewKey;
@@ -639,6 +673,7 @@ fn a_missing_mark_is_written_only_where_a_place_may_be() -> TestResult {
         placed(&town.state, beside.path()),
         &recovery_key(7)?,
         &town.given(),
+        ResidentRestoreCheckV1::default(),
         now(),
     )?;
     assert!(!restored.place_marked);
@@ -657,6 +692,7 @@ fn a_restore_reports_what_it_cant_do() -> TestResult {
             town.config(),
             &key,
             &given,
+            ResidentRestoreCheckV1::default(),
             now(),
             fill,
             [hook, files::no_hook()],
@@ -709,6 +745,7 @@ fn a_restore_can_be_run_again_after_a_crash_at_any_step() -> TestResult {
                 town.config(),
                 &key,
                 &given,
+                ResidentRestoreCheckV1::default(),
                 now(),
                 getrandom::fill,
                 hooks,
@@ -749,4 +786,107 @@ fn a_restore_can_be_run_again_after_a_crash_at_any_step() -> TestResult {
 fn finished_writing(town: &Town) -> bool {
     let mark = town.place.path().join("resident-keys.v1.place.new");
     finished(&town.state) && !mark.exists()
+}
+
+#[test]
+fn a_refused_receipt_or_store_note_leaves_an_older_file_and_the_mark() -> TestResult {
+    let town = Town::new()?;
+    let older = fs::read(key_path(&town.state))?;
+    town.advance()?;
+    put(&key_path(&town.state), &older)?;
+    let mark = fs::read(mark_path(&town.place))?;
+    let gateway = ResidentHolderV1::Gateway;
+    let bytes = fs::read(copy_path(&town.place))?;
+    let current = verify_resident_copy_v1(&bytes, gateway, town.checking_key)?.number;
+    // The receipt of the copy that is there, and others with its number.
+    let mut latest = town.receipt;
+    latest.number = current;
+    let mut other_file = latest;
+    other_file.file_id = [9; 16];
+    let mut other_holder = latest;
+    other_holder.holder = ResidentHolderV1::Inference;
+    let mut above = latest;
+    above.number = current + 1;
+    let later = [noted(town.file_id, current + 1)];
+    let another = [noted([9; 16], 1)];
+    let differs = ResidentKeyErrorV1::ReceiptDiffers;
+    let refusals = [
+        (Some(other_file), &[][..], differs),
+        (Some(other_holder), &[], differs),
+        (Some(above), &[], differs),
+        (None, &later, ResidentKeyErrorV1::StoreNotesLater),
+        (None, &another, ResidentKeyErrorV1::StoreNotesAnotherFile),
+    ];
+    for (receipt, noted, refusal) in refusals {
+        let mut given = town.given();
+        given.receipt = receipt;
+        given.noted = noted;
+        assert_eq!(town.check(&given), Err(refusal));
+        assert_eq!(town.restore(&given)?.err(), Some(refusal));
+        assert_eq!(fs::read(key_path(&town.state))?, older, "{refusal:?}");
+        assert_eq!(fs::read(mark_path(&town.place))?, mark, "{refusal:?}");
+    }
+    let mut given = town.given();
+    given.receipt = Some(latest);
+    assert_eq!(town.check(&given), Ok(1));
+    Ok(())
+}
+
+#[test]
+fn nothing_is_written_if_the_loss_isnt_the_one_agreed_to() -> TestResult {
+    let town = Town::new()?;
+    let older = fs::read(key_path(&town.state))?;
+    town.advance()?;
+    put(&key_path(&town.state), &older)?;
+    let key = recovery_key(7)?;
+    // One key would be lost, and the file can be read.
+    for agreed in [
+        ResidentRestoreCheckV1::default(),
+        ResidentRestoreCheckV1 {
+            kept_out_lost: 1,
+            replaces_unreadable: true,
+        },
+    ] {
+        let restored =
+            ResidentKeyHolder::restore(town.config(), &key, &town.given(), agreed, now());
+        assert_eq!(restored.err(), Some(ResidentKeyErrorV1::LossNotAgreed));
+        assert_eq!(fs::read(key_path(&town.state))?, older);
+    }
+    Ok(())
+}
+
+#[test]
+fn finishing_can_be_run_again_after_a_crash_at_any_step() -> TestResult {
+    let mark_steps = [
+        Step::Created,
+        Step::Written,
+        Step::Synced,
+        Step::Renamed,
+        Step::DirectorySynced,
+    ];
+    let steps = STEPS
+        .map(|step| (step, false))
+        .into_iter()
+        .chain(mark_steps.map(|step| (step, true)));
+    for (step, at_mark) in steps {
+        let town = Town::new()?;
+        town.lose_the_file()?;
+        town.restore(&town.given())??;
+        // Without its mark the place is written to by finishing.
+        fs::remove_file(mark_path(&town.place))?;
+        let hooks = if at_mark {
+            [files::no_hook(), crash_at(step)]
+        } else {
+            [crash_at(step), files::no_hook()]
+        };
+        let crashed = catch_unwind(AssertUnwindSafe(|| {
+            ResidentKeyHolder::finish_with(town.config(), &NEW_KEY, hooks).map(drop)
+        }));
+        assert!(crashed.is_err(), "{step:?} {at_mark}");
+        let finished = town.finish()?.ok_or("not finished")?;
+        assert_eq!(finished.restore, Some(AS_NAMED), "{step:?} {at_mark}");
+        assert_eq!(fs::read(mark_path(&town.place))?, MARK);
+        assert!(finished_writing(&town), "{step:?} {at_mark}");
+    }
+    Ok(())
 }

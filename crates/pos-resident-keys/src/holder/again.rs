@@ -21,8 +21,8 @@ use super::{
     enter, files, new_content, Fill, Hook, Phase, ResidentKeyConfigV1, ResidentKeyHolder, Result,
 };
 use crate::{
-    log_for_new_file, named_keys, ResidentKeyErrorV1, ResidentRegistryActionV1,
-    ResidentStartRefusalV1,
+    log_for_new_file, named_keys, ResidentFileFactsV1, ResidentKeyErrorV1,
+    ResidentRegistryActionV1, ResidentStartRefusalV1,
 };
 
 /// What the store must record after starting again.
@@ -80,23 +80,30 @@ impl ResidentKeyHolder {
     /// copy is noted as begun, so no deletion is final before one is
     /// confirmed. The holder has to be started again.
     ///
-    /// `store` is what the store knows for a start of this holder.
+    /// `store` is what the store knows for a start of this holder, and
+    /// `unknown_agreed` the number of handed-out keys without a row there that
+    /// the operator has agreed to lose. They aren't in the new file.
     ///
     /// # Errors
-    /// Returns [`ResidentKeyErrorV1::Start`] while the database is too old to
-    /// know what to delete, or lacks the row of a handed-out key, which
-    /// [`Self::destroy_unknown`] ends. Also returns
-    /// [`ResidentKeyErrorV1::Closed`], [`ResidentKeyErrorV1::Entropy`] and the
-    /// errors of a write.
+    /// Returns [`ResidentKeyErrorV1::Start`] for a damaged store, while the
+    /// database is too old to know what to delete, or if the number of keys
+    /// without a row isn't the one agreed to. Also returns
+    /// [`ResidentKeyErrorV1::Closed`], [`ResidentKeyErrorV1::Entropy`],
+    /// [`ResidentKeyErrorV1::DeletionDoesNotFit`] for a log that no key file
+    /// can hold and the errors of a write.
     pub fn start_again(
         &mut self,
         store: &ResidentStartFactsV1,
+        unknown_agreed: usize,
         now: WallTime,
     ) -> Result<ResidentStartedAgainV1> {
         self.not_closed()?;
+        if ResidentFileFactsV1::store_damaged(Some(&self.facts()), store) {
+            return Err(ResidentStartRefusalV1::ResidentStoreDamaged.into());
+        }
         self.new_enough(store)?;
         let unknown = self.unknown_to(store).len();
-        if unknown > 0 {
+        if unknown != unknown_agreed {
             return Err(ResidentStartRefusalV1::UnknownHandedOutKeys(unknown).into());
         }
         new_content(self.config.holder, None, self.fill).and_then(|mut next| {
@@ -131,6 +138,10 @@ impl ResidentKeyHolder {
     /// recovery key is given. It has no key, and the log has what the store
     /// holds. Run [`Self::finish_earlier_run`] first.
     ///
+    /// `replaces_unreadable` is what
+    /// [`Self::check_start_again_without_old_file`] answered and the operator
+    /// agreed to.
+    ///
     /// # Errors
     /// Returns [`ResidentKeyErrorV1::Exists`] for a file that the present file
     /// key opens, which [`Self::start_again`] takes,
@@ -138,30 +149,41 @@ impl ResidentKeyHolder {
     /// wrote, [`ResidentKeyErrorV1::KeyFileNotRead`],
     /// [`ResidentKeyErrorV1::KeyFileNotPrivate`] or
     /// [`ResidentKeyErrorV1::KeyFileTooLarge`] for one that may be healthy,
-    /// [`ResidentKeyErrorV1::Busy`] while another process holds the lock,
-    /// [`ResidentKeyErrorV1::Unreadable`] for a state directory or lock file
-    /// that can't be used, [`ResidentKeyErrorV1::Entropy`] and the errors of a
-    /// write.
+    /// [`ResidentKeyErrorV1::LossNotAgreed`] if the file that is there has
+    /// changed since the check, [`ResidentKeyErrorV1::Start`] for a damaged
+    /// store, [`ResidentKeyErrorV1::Busy`] while another process holds the
+    /// lock, [`ResidentKeyErrorV1::Unreadable`] for a state directory or lock
+    /// file that can't be used, [`ResidentKeyErrorV1::Entropy`],
+    /// [`ResidentKeyErrorV1::DeletionDoesNotFit`] for a log that no key file
+    /// can hold and the errors of a write.
     pub fn start_again_without_old_file(
         config: ResidentKeyConfigV1,
         given: &ResidentNewFileV1<'_>,
+        replaces_unreadable: bool,
         store: &ResidentStartFactsV1,
         now: WallTime,
     ) -> Result<(Self, ResidentStartedAgainV1)> {
+        let fill = getrandom::fill;
         let hook = files::no_hook();
-        Self::without_old_file_with(config, given, store, now, getrandom::fill, hook)
+        Self::without_old_file_with(config, given, replaces_unreadable, store, now, fill, hook)
     }
 
     pub(super) fn without_old_file_with(
         config: ResidentKeyConfigV1,
         given: &ResidentNewFileV1<'_>,
+        agreed: bool,
         store: &ResidentStartFactsV1,
         now: WallTime,
         fill: Fill,
         hook: Hook,
     ) -> Result<(Self, ResidentStartedAgainV1)> {
         let (directory, lock) = enter(&config)?;
-        given.replaces_unreadable(&directory, config.holder)?;
+        if given.replaces_unreadable(&directory, config.holder)? != agreed {
+            return Err(ResidentKeyErrorV1::LossNotAgreed);
+        }
+        if ResidentFileFactsV1::store_damaged(None, store) {
+            return Err(ResidentStartRefusalV1::ResidentStoreDamaged.into());
+        }
         new_content(config.holder, given.recovery, fill).and_then(|next| {
             let file_key = Zeroizing::new(*given.new_file_key);
             let mut holder = Self::held(config, directory, lock, file_key, next.clone());

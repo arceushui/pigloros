@@ -1,6 +1,7 @@
 //! Finishing an earlier run that wrote the key file under the new file key
 //! before the new credential was put in place.
 
+use pos_core::WallTime;
 use pos_crypto::resident::copy::resident_copy_digest_v1;
 use pos_crypto::resident::key_file::ResidentCopyNoteV1;
 use pos_crypto::resident::keys::ResidentCheckingKeyV1;
@@ -10,7 +11,7 @@ use super::copies::second_place;
 use super::place::Place;
 use super::restore::{mark_place, read_copy};
 use super::standing::{standing, Standing};
-use super::{enter, files, Hook, ResidentKeyConfigV1, ResidentKeyHolder, Result};
+use super::{enter, files, Hook, Names, ResidentKeyConfigV1, ResidentKeyHolder, Result};
 #[cfg(doc)]
 use crate::ResidentKeyErrorV1;
 
@@ -18,6 +19,9 @@ use crate::ResidentKeyErrorV1;
 pub struct ResidentFinishedV1 {
     pub file_id: [u8; 16],
     pub number: u64,
+    /// When the file had been written, read before this run wrote it again;
+    /// none if that can't be told.
+    pub time: Option<WallTime>,
     /// The file's checking key, to be shown to the operator; none without a
     /// backup.
     pub checking_key: Option<ResidentCheckingKeyV1>,
@@ -32,15 +36,17 @@ pub struct ResidentFinishedRestoreV1 {
     /// Whether the file was restored from the copy that is at the second place
     /// now; none if no copy can be read there.
     pub named_copy: Option<bool>,
-    /// Whether that place has its mark; false if no copy can be read there.
+    /// Whether that place has its mark. False without the copy that the file
+    /// was restored from: such a place has to be set up again.
     pub place_marked: bool,
 }
 
 impl ResidentKeyHolder {
     /// Finishes an earlier run if the key file opens with `new_file_key`:
     /// writes it once more, so that it is on disk, and after a restore writes
-    /// the mark at the second place if it is missing. Returns `None` if no
-    /// such file is there. Run this first with every new file key.
+    /// the mark at the second place if it is missing there and the copy there
+    /// is the restored one. Returns `None` if no such file is there. Run this
+    /// first with every new file key.
     ///
     /// # Errors
     /// Returns [`ResidentKeyErrorV1::KeyFileNotRead`],
@@ -65,6 +71,7 @@ impl ResidentKeyHolder {
         let Standing::New(file) = standing(&state, config.holder, new_file_key, None)? else {
             return Ok(None);
         };
+        let time = files::written_at(&state, Names::of(config.holder).file);
         let place = second_place(&config);
         let file_key = Zeroizing::new(*new_file_key);
         let mut holder = Self::held(config, state, lock, file_key, *file.clone());
@@ -77,6 +84,7 @@ impl ResidentKeyHolder {
             Some(ResidentFinishedV1 {
                 file_id: shared.file_id,
                 number: shared.number,
+                time,
                 checking_key: host
                     .backup
                     .as_ref()
@@ -88,7 +96,7 @@ impl ResidentKeyHolder {
 }
 
 /// Compares the copy at the second place with the one that the restored file
-/// confirmed, and writes the mark there.
+/// confirmed, and writes the mark there if it is that one.
 fn finish_restore(
     place: Option<Place>,
     confirmed: Option<ResidentCopyNoteV1>,
@@ -99,9 +107,11 @@ fn finish_restore(
         let digest = resident_copy_digest_v1(bytes);
         confirmed.is_some_and(|note| note.digest == digest)
     });
+    let place_marked = copy
+        .filter(|_| named_copy == Some(true))
+        .is_some_and(|(place, (directory, _))| mark_place(place, &directory, hook));
     ResidentFinishedRestoreV1 {
         named_copy,
-        place_marked: copy
-            .is_some_and(|(place, (directory, _))| mark_place(place, &directory, hook)),
+        place_marked,
     }
 }

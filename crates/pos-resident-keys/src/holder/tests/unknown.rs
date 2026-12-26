@@ -35,6 +35,10 @@ fn only_handed_out_keys_without_a_row_are_destroyed_and_not_logged() -> TestResu
         Some(WallTime::from_micros(0))
     );
     assert_eq!(holder.destroy_unknown(&store), Ok(0));
+    // A store that noted this very number has the latest file.
+    let mut latest = store.clone();
+    latest.files = vec![noted(facts.file_id, facts.number)];
+    assert_eq!(holder.destroy_unknown(&latest), Ok(0));
     holder.phase = Phase::Closed;
     assert_eq!(
         holder.destroy_unknown(&store),

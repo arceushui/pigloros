@@ -208,6 +208,14 @@ pub fn check_start(
         .map_or_else(|| Ok(Some(check.plan(holder))), Err)
 }
 
+impl ResidentFileFactsV1 {
+    /// Whether `store` is damaged for a holder whose file says `facts`, or
+    /// has none that can be read.
+    pub(crate) fn store_damaged(facts: Option<&Self>, store: &ResidentStartFactsV1) -> bool {
+        damaged(facts, store)
+    }
+}
+
 /// Whether a frozen erasure has no time in the store and in the log, or a key
 /// that waits to be destroyed has no valid reason and the log doesn't name it.
 fn damaged(facts: Option<&ResidentFileFactsV1>, store: &ResidentStartFactsV1) -> bool {

@@ -142,7 +142,7 @@ fn it_keeps_the_keys_that_an_active_row_assigns_and_no_others() -> TestResult {
     ]);
     store.erasures = vec![stored(1, now())?];
 
-    let started = holder.start_again(&store, days(1))?;
+    let started = holder.start_again(&store, 0, days(1))?;
     assert_eq!(started.lost, [gone]);
     let expected = ResidentRegistryActionV1 {
         key_id: person_gone,
@@ -199,7 +199,7 @@ fn a_key_that_the_new_log_names_stays_out() -> TestResult {
     let key_id = handed_out(&mut holder, MEMORY)?;
     let mut store = store_with(vec![row(key_id, memory(2), ResidentKeyStateV1::Active)]);
     store.ended_grants = vec![ended(2, now())];
-    let started = holder.start_again(&store, now())?;
+    let started = holder.start_again(&store, 0, now())?;
     assert_eq!(started, ResidentStartedAgainV1::default());
     assert!(holder.facts().keys.is_empty());
     assert_eq!(holder.facts().log.len(), 1);
@@ -224,7 +224,7 @@ fn with_a_backup_no_deletion_is_final_until_a_new_copy_is_confirmed() -> TestRes
         let old_copy = fs::read(copy_path(&place))?;
         let store = store_with(vec![active(kept)]);
 
-        let started = holder.start_again(&store, days(1))?;
+        let started = holder.start_again(&store, 0, days(1))?;
         assert_eq!(started, ResidentStartedAgainV1::default());
         assert_eq!(holder.content.shared.check_code, Some(code));
         let status = holder.status();
@@ -285,14 +285,14 @@ fn it_is_refused_for_an_old_database_and_then_for_unknown_keys() -> TestResult {
     ] {
         let mut store = store_with(Vec::new());
         store.files = files;
-        assert_eq!(holder.start_again(&store, now()), Err(too_old));
+        assert_eq!(holder.start_again(&store, 0, now()), Err(too_old));
         assert_eq!(holder.destroy_unknown(&store), Err(too_old));
         assert_eq!(holder.facts(), facts);
     }
     let mut store = store_with(vec![active(known)]);
     store.files = vec![noted(facts.file_id, dropped)];
     let unknown = ResidentKeyErrorV1::Start(ResidentStartRefusalV1::UnknownHandedOutKeys(1));
-    assert_eq!(holder.start_again(&store, now()), Err(unknown));
+    assert_eq!(holder.start_again(&store, 0, now()), Err(unknown));
     assert_eq!(
         unknown.to_string(),
         "1 handed-out resident keys have no row"
@@ -300,7 +300,7 @@ fn it_is_refused_for_an_old_database_and_then_for_unknown_keys() -> TestResult {
     assert_eq!(holder.facts(), facts);
     // Confirming the database comes first.
     assert_eq!(holder.destroy_unknown(&store), Ok(1));
-    holder.start_again(&store, now())?;
+    holder.start_again(&store, 0, now())?;
     assert_eq!(ids(&holder.facts()), [known]);
     Ok(())
 }
@@ -315,7 +315,7 @@ fn the_new_log_has_the_old_entries_and_the_stores_each_once() -> TestResult {
     let mut store = store_with(Vec::new());
     store.erasures = vec![stored(1, time(900))?, stored(3, time(400))?];
     store.ended_grants = vec![ended(2, time(900)), ended(4, time(500))];
-    holder.start_again(&store, now())?;
+    holder.start_again(&store, 0, now())?;
     let times = [100, 200, 300, 400, 500].map(|micros| (1, time(micros)));
     assert_eq!(logged(&holder), times);
     Ok(())
@@ -328,7 +328,7 @@ fn a_database_from_before_brings_back_neither_the_person_nor_the_permission() ->
     holder.destroy(erasure(1, Vec::new())?, time(100), now())?;
     holder.destroy(permission(2, None), time(200), now())?;
     // The database in use never held either.
-    holder.start_again(&store_with(Vec::new()), now())?;
+    holder.start_again(&store_with(Vec::new()), 0, now())?;
     let mut older = store_with(Vec::new());
     older.log_grants = vec![ResidentGrantStandingV1::Given];
     let plan = host_starts(&mut holder, &older, None)?;
@@ -346,7 +346,7 @@ fn a_withdrawal_by_someone_erased_later_leaves_no_note() -> TestResult {
         let mut holder = created(&directory, false)?;
         holder.destroy(permission(2, None), time(200), now())?;
         holder.destroy(erasure(1, Vec::new())?, time(erased), now())?;
-        holder.start_again(&store_with(Vec::new()), now())?;
+        holder.start_again(&store_with(Vec::new()), 0, now())?;
         let mut older = store_with(Vec::new());
         older.log_grants = vec![ResidentGrantStandingV1::NotHeld];
         let plan = host_starts(&mut holder, &older, None)?;
@@ -370,8 +370,13 @@ fn without_the_old_file_the_new_one_has_the_store_and_no_keys() -> TestResult {
         let checked =
             ResidentKeyHolder::check_start_again_without_old_file(&config(&state), &given);
         assert_eq!(checked, Ok(there));
-        let (holder, started) =
-            ResidentKeyHolder::start_again_without_old_file(config(&state), &given, &store, now())?;
+        let (holder, started) = ResidentKeyHolder::start_again_without_old_file(
+            config(&state),
+            &given,
+            there,
+            &store,
+            now(),
+        )?;
         assert_eq!(started.lost, [[1; 16], [2; 16]]);
         let facts = holder.facts();
         assert!(facts.keys.is_empty() && facts.backup && !facts.stands_in);
@@ -399,6 +404,7 @@ fn without_a_backup_the_new_file_stands_in() -> TestResult {
     let (mut holder, started) = ResidentKeyHolder::start_again_without_old_file(
         config(&state),
         &new_file(None),
+        false,
         &store,
         days(1),
     )?;
@@ -418,8 +424,16 @@ fn a_file_that_can_be_read_isnt_written_over_without_it() -> TestResult {
     let store = store_with(Vec::new());
     let given = new_file(None);
     let without = |fill: Fill, hook: Hook| {
-        ResidentKeyHolder::without_old_file_with(config(&state), &given, &store, now(), fill, hook)
-            .map(drop)
+        ResidentKeyHolder::without_old_file_with(
+            config(&state),
+            &given,
+            false,
+            &store,
+            now(),
+            fill,
+            hook,
+        )
+        .map(drop)
     };
     let check = || ResidentKeyHolder::check_start_again_without_old_file(&config(&state), &given);
     let busy = Err(ResidentKeyErrorV1::Busy);
@@ -455,19 +469,19 @@ fn starting_again_reports_what_it_cant_write() -> TestResult {
     let store = store_with(Vec::new());
     holder.fill = |_| Err(getrandom::Error::UNSUPPORTED);
     assert_eq!(
-        holder.start_again(&store, now()),
+        holder.start_again(&store, 0, now()),
         Err(ResidentKeyErrorV1::Entropy)
     );
     holder.fill = getrandom::fill;
     holder.hook = fail_at(Step::Written, 1);
     assert_eq!(
-        holder.start_again(&store, now()),
+        holder.start_again(&store, 0, now()),
         Err(ResidentKeyErrorV1::NotWritten)
     );
     assert_eq!(holder.facts(), facts);
     holder.phase = Phase::Closed;
     assert_eq!(
-        holder.start_again(&store, now()),
+        holder.start_again(&store, 0, now()),
         Err(ResidentKeyErrorV1::Closed)
     );
     Ok(())
@@ -486,13 +500,13 @@ fn starting_again_can_be_run_again_after_a_crash_at_any_step() -> TestResult {
             store.erasures = vec![stored(2, now())?];
             holder.hook = crash_at(step);
             let crashed = catch_unwind(AssertUnwindSafe(|| {
-                holder.start_again(&store, now()).map(drop)
+                holder.start_again(&store, 0, now()).map(drop)
             }));
             assert!(crashed.is_err(), "{step:?}");
             drop(holder);
 
             let mut holder = ResidentKeyHolder::open(config(&state), file_key())?;
-            let started = holder.start_again(&store, now())?;
+            let started = holder.start_again(&store, 0, now())?;
             assert_eq!(started.lost, [[3; 16]], "{step:?}");
             record_lost(&mut store, &started);
             host_starts(&mut holder, &store, None)?;
@@ -518,6 +532,7 @@ fn a_crash_without_the_old_file_leaves_one_that_can_be_started_again() -> TestRe
             ResidentKeyHolder::without_old_file_with(
                 config(&state),
                 &given,
+                true,
                 &store,
                 now(),
                 getrandom::fill,
@@ -537,7 +552,7 @@ fn a_crash_without_the_old_file_leaves_one_that_can_be_started_again() -> TestRe
                 .ok_or("not finished")?;
             assert!(finished.restore.is_none());
             let mut holder = ResidentKeyHolder::open(config(&state), new_key_file())?;
-            let started = holder.start_again(&store, now())?;
+            let started = holder.start_again(&store, 0, now())?;
             (holder, started)
         } else {
             again(files::no_hook())?
@@ -559,6 +574,7 @@ fn a_new_file_is_sealed_to_the_second_place_it_is_told_of() -> TestResult {
     let (mut holder, _) = ResidentKeyHolder::start_again_without_old_file(
         placed(&state, place.path()),
         &new_file(Some(recovery()?)),
+        false,
         &store,
         now(),
     )?;
@@ -569,5 +585,120 @@ fn a_new_file_is_sealed_to_the_second_place_it_is_told_of() -> TestResult {
         holder.status().confirmed_number,
         Some(holder.facts().number)
     );
+    Ok(())
+}
+
+#[test]
+fn an_older_file_is_started_again_with_the_unknown_keys_agreed_to() -> TestResult {
+    let directory = state()?;
+    let mut holder = created(&directory, false)?;
+    let known = handed_out(&mut holder, ROOM)?;
+    handed_out(&mut holder, MEMORY)?;
+    let facts = holder.facts();
+    let mut store = store_with(vec![active(known)]);
+    store.files = vec![noted(facts.file_id, facts.number + 1)];
+    // Confirming would raise the file's number to the noted one.
+    let older = ResidentKeyErrorV1::Start(ResidentStartRefusalV1::KeyFileLostOrOld);
+    assert_eq!(holder.destroy_unknown(&store), Err(older));
+    assert_eq!(holder.facts(), facts);
+    let unknown = ResidentKeyErrorV1::Start(ResidentStartRefusalV1::UnknownHandedOutKeys(1));
+    for agreed in [0, 2] {
+        assert_eq!(holder.start_again(&store, agreed, now()), Err(unknown));
+        assert_eq!(holder.facts(), facts);
+    }
+    holder.start_again(&store, 1, now())?;
+    assert_ne!(holder.facts().file_id, facts.file_id);
+    assert_eq!(ids(&holder.facts()), [known]);
+    Ok(())
+}
+
+#[test]
+fn a_damaged_store_stops_starting_again_before_anything_is_written() -> TestResult {
+    let damaged = ResidentKeyErrorV1::Start(ResidentStartRefusalV1::ResidentStoreDamaged);
+    let mut untimed = stored(1, now())?;
+    untimed.time = None;
+    let mut store = store_with(Vec::new());
+    store.erasures = vec![untimed];
+
+    let directory = state()?;
+    let mut holder = created(&directory, false)?;
+    let before = fs::read(key_path(&directory))?;
+    assert_eq!(holder.start_again(&store, 0, now()), Err(damaged));
+    assert_eq!(fs::read(key_path(&directory))?, before);
+    // With the erasure in the old log, its time is there.
+    holder.destroy(erasure(1, Vec::new())?, time(100), now())?;
+    holder.start_again(&store, 0, now())?;
+
+    let directory = state()?;
+    let again = ResidentKeyHolder::start_again_without_old_file(
+        config(&directory),
+        &new_file(None),
+        false,
+        &store,
+        now(),
+    );
+    assert_eq!(again.err(), Some(damaged));
+    assert!(!key_path(&directory).exists());
+    Ok(())
+}
+
+#[test]
+fn starting_again_needs_the_loss_that_was_agreed_to() -> TestResult {
+    for there in [false, true] {
+        let state = state()?;
+        if there {
+            put(&key_path(&state), b"damaged")?;
+        }
+        let again = ResidentKeyHolder::start_again_without_old_file(
+            config(&state),
+            &new_file(None),
+            !there,
+            &store_with(Vec::new()),
+            now(),
+        );
+        assert_eq!(again.err(), Some(ResidentKeyErrorV1::LossNotAgreed));
+        assert_eq!(key_path(&state).exists(), there);
+        if there {
+            assert_eq!(fs::read(key_path(&state))?, b"damaged");
+        }
+    }
+    Ok(())
+}
+
+/// Puts an entry that names this many keys into the log that is held.
+fn add_long_entry(holder: &mut ResidentKeyHolder, keys: u32) {
+    let number = holder.content.shared.number;
+    holder.content.shared.log.push(ResidentLogEntryV1 {
+        number,
+        time: now(),
+        deletion: retention(countless(keys)),
+    });
+}
+
+#[test]
+fn starting_again_keeps_every_entry_up_to_the_largest_key_file() -> TestResult {
+    let state = state()?;
+    let mut holder = created(&state, false)?;
+    // Past the bound for a new entry, and within that of the file.
+    add_long_entry(&mut holder, 3_500_000);
+    holder.start_again(&store_with(Vec::new()), 0, now())?;
+    assert_eq!(holder.facts().log.len(), 1);
+    assert!(fs::metadata(key_path(&state))?.len() > 58_720_256);
+    Ok(())
+}
+
+#[test]
+fn a_log_that_no_key_file_can_hold_refuses_starting_again() -> TestResult {
+    for backup in [false, true] {
+        let state = state()?;
+        let mut holder = created(&state, backup)?;
+        let before = fs::read(key_path(&state))?;
+        add_long_entry(&mut holder, 4_000_000);
+        assert_eq!(
+            holder.start_again(&store_with(Vec::new()), 0, now()).err(),
+            Some(ResidentKeyErrorV1::DeletionDoesNotFit)
+        );
+        assert_eq!(fs::read(key_path(&state))?, before, "{backup}");
+    }
     Ok(())
 }
