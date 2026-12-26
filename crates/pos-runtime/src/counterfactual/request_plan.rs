@@ -20,6 +20,7 @@ use pos_core::{EntityId, EventId};
 use ulid::Ulid;
 
 use crate::community_plugin_host::cbor;
+use crate::counterfactual::intervention_value::intervention_value_cbor_v1;
 use crate::scenario_room::hex;
 
 /// The rationale recorded for an Intervention that carries none.
@@ -33,8 +34,6 @@ const INTERVENTION_ID_CONTEXT: &str = "PiglorOS Gateway InterventionId v1";
 const VALUE_DOMAIN: &[u8] = b"PiglorOS.GatewayInterventionValue.v1\0";
 const INTERVENTION_PROVENANCE_DOMAIN: &[u8] = b"PiglorOS.GatewayInterventionProvenance.v1\0";
 const FORK_PROVENANCE_DOMAIN: &[u8] = b"PiglorOS.GatewayForkProvenance.v1\0";
-const CBOR_NEGATIVE_MAJOR: u8 = 1 << 5;
-const CBOR_ARGUMENT_MASK: u8 = 0b0001_1111;
 
 /// Why a request plan cannot be derived.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -208,39 +207,6 @@ impl ForkProvenanceRecordV1 {
         cbor::text(&mut out, &claim_event_id.to_string());
         *blake3::hash(&out).as_bytes()
     }
-}
-
-/// The canonical CBOR bytes of an Intervention value, as the content Event carries them.
-#[must_use]
-pub fn intervention_value_cbor_v1(value_micro: i64) -> Vec<u8> {
-    let argument = (value_micro ^ (value_micro >> 63)).cast_unsigned();
-    let major = u8::from(value_micro < 0) * CBOR_NEGATIVE_MAJOR;
-    let mut out = Vec::new();
-    cbor::unsigned(&mut out, argument);
-    out.first_mut()
-        .into_iter()
-        .for_each(|head| *head = head.wrapping_add(major));
-    out
-}
-
-/// The value behind the canonical CBOR bytes of an Intervention value.
-///
-/// Returns `None` for any bytes that [`intervention_value_cbor_v1`] does not
-/// produce, including non-canonical heads and trailing bytes.
-#[must_use]
-pub fn intervention_value_micro_from_cbor_v1(bytes: &[u8]) -> Option<i64> {
-    let (&head, tail) = bytes.split_first()?;
-    let mut argument = [0; 8];
-    argument[7] = head & CBOR_ARGUMENT_MASK;
-    let start = argument.len().checked_sub(tail.len())?;
-    argument[start..].copy_from_slice(tail);
-    let magnitude = i64::try_from(u64::from_be_bytes(argument)).ok()?;
-    let value = if head & CBOR_NEGATIVE_MAJOR == 0 {
-        magnitude
-    } else {
-        !magnitude
-    };
-    (intervention_value_cbor_v1(value) == bytes).then_some(value)
 }
 
 /// The digest INT1 records for an Intervention value.

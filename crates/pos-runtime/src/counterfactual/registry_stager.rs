@@ -7,7 +7,8 @@
 //! registry entry, so a Driver cannot declare an authority its output policy
 //! does not bind. The stager never receives a store: the host supplies the
 //! Fork's ancestry and its committed Event prefix once. Each Tick delivers the
-//! Interventions effective at or before it to the Drivers that declared their target.
+//! Interventions effective at or before it, with their checked value bytes, to
+//! the Drivers that declared their target.
 
 use pos_core::{ids::TimelineId, Event, Seq, TimelineMeta};
 
@@ -66,7 +67,7 @@ impl CounterfactualDeclaringTickStagerV1 for RegistryBackedStagerV1<'_> {
                 inputs.observed_through(),
                 &self.committed_events,
                 inputs.provisional_events(),
-                inputs.effective_interventions(),
+                inputs.delivered_interventions(),
             )
             .map_err(|_| CounterfactualTickFailureV1)?;
         Ok(CounterfactualStagedTickV1 {
