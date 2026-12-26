@@ -53,6 +53,7 @@ pub use jobs::{
     ResidentPlaceJobV1, ResidentPlaceSetUpV1,
 };
 use leave::Leave;
+pub use place::ResidentPlaceMountV1;
 pub use restore::{ResidentRestoreCheckV1, ResidentRestoreV1, ResidentRestoredV1};
 pub use restore_record::ResidentRestoreNoteV1;
 

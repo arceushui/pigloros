@@ -1,11 +1,12 @@
 //! The directory the copy is written to: its mark and its file system.
 
-use std::fs::read_to_string;
+use std::fs::read;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use rustix::fd::OwnedFd;
 use rustix::fs::{self, AtFlags, FsWord, Mode, OFlags, StatxFlags, CWD};
+use rustix::io::Errno;
 
 use super::files::{self, Found};
 use super::Names;
@@ -16,6 +17,15 @@ pub(super) const MARK: &[u8] = b"PiglorOS.ResidentCopyPlace.v1";
 /// The file system types that give their parts device numbers of their own.
 const BTRFS_SUPER_MAGIC: FsWord = 0x9123_683E;
 const ZFS_SUPER_MAGIC: FsWord = 0x2FC1_2FC1;
+
+/// What the mount table says of the file system of a second place.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResidentPlaceMountV1 {
+    /// The device or share that is mounted.
+    pub source: String,
+    /// Where it is mounted, as the mount table writes it.
+    pub mount_point: String,
+}
 
 /// What more than one device number may share.
 #[derive(Debug, Eq, PartialEq)]
@@ -54,26 +64,60 @@ fn pool(kind: FsWord, source: Option<&str>) -> Option<Pool> {
     }
 }
 
-/// The source that a mount table names for a mount id.
-fn mount_source(table: &str, mount_id: u64) -> Option<&str> {
+/// The mount point and the source that a mount table names for a mount id.
+fn mount_line(table: &str, mount_id: u64) -> Option<(&str, &str)> {
     let wanted = mount_id.to_string();
     table
         .lines()
         .filter_map(|line| line.split_once(" - "))
         .find(|(before, _)| before.split(' ').next() == Some(wanted.as_str()))
-        .and_then(|(_, after)| after.split(' ').nth(1))
+        .and_then(|(before, after)| before.split(' ').nth(4).zip(after.split(' ').nth(1)))
 }
 
-/// The source that the mount table names for the file system of a directory.
-fn source_of(directory: &OwnedFd) -> Option<String> {
+/// A field of the mount table, with its escapes of a space, a tab, a line
+/// end and a backslash undone. The backslash comes last.
+fn unescaped(field: &str) -> String {
+    field
+        .replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+}
+
+/// What a mount table says of a mount id, with the names as they are.
+fn named_mount(table: &str, mount_id: u64) -> Option<ResidentPlaceMountV1> {
+    mount_line(table, mount_id).map(|(mount_point, source)| ResidentPlaceMountV1 {
+        source: unescaped(source),
+        mount_point: unescaped(mount_point),
+    })
+}
+
+/// A mount table as text. A name that isn't UTF-8, of any mount on the host,
+/// must not hide the other mounts.
+fn table_text(table: &[u8]) -> String {
+    String::from_utf8_lossy(table).into_owned()
+}
+
+/// The mount id of an open directory and the mount table of the process.
+fn mount_table_of(directory: &OwnedFd) -> Option<(u64, String)> {
     let mask = StatxFlags::MNT_ID;
     let status = fs::statx(directory, "", AtFlags::EMPTY_PATH, mask)
         .ok()
         .filter(|status| StatxFlags::from_bits_retain(status.stx_mask).contains(mask));
-    let table = read_to_string("/proc/self/mountinfo").ok();
-    status
-        .zip(table)
-        .and_then(|(status, table)| mount_source(&table, status.stx_mnt_id).map(str::to_owned))
+    let table = read("/proc/self/mountinfo")
+        .ok()
+        .map(|table| table_text(&table));
+    status.map(|status| status.stx_mnt_id).zip(table)
+}
+
+/// What the mount table says of the file system of a directory.
+fn mount_of(directory: &OwnedFd) -> Option<ResidentPlaceMountV1> {
+    mount_table_of(directory).and_then(|(mount_id, table)| named_mount(&table, mount_id))
+}
+
+/// The source that the mount table names for the file system of a directory.
+fn source_of(directory: &OwnedFd) -> Option<String> {
+    mount_of(directory).map(|mount| mount.source)
 }
 
 /// The file system of an open directory, read as one of a given type.
@@ -127,6 +171,23 @@ impl Place {
         private && self.apart(directory)
     }
 
+    /// Whether the open directory can be set up: it is usable, and what
+    /// stands under the names of the mark and the copy are private files.
+    pub(super) fn can_be_set_up(&self, directory: &OwnedFd) -> bool {
+        self.usable(directory)
+            && private_or_absent(directory, self.names.mark)
+            && private_or_absent(directory, self.names.copy)
+    }
+
+    /// What the mount table says of the place, if it can be set up. Nothing
+    /// is written.
+    pub(super) fn mount(&self) -> Option<ResidentPlaceMountV1> {
+        self.open()
+            .ok()
+            .filter(|directory| self.can_be_set_up(directory))
+            .and_then(|directory| mount_of(&directory))
+    }
+
     /// Whether the open directory shares no file system with another one. A
     /// directory whose file system isn't known counts as shared.
     fn apart(&self, directory: &OwnedFd) -> bool {
@@ -154,6 +215,14 @@ impl Place {
             && fs::fstatvfs(directory)
                 .is_ok_and(|system| has_space(system.f_bavail, system.f_frsize, needed))
     }
+}
+
+/// Whether nothing, or a private file, stands under a name.
+fn private_or_absent(directory: &OwnedFd, name: &str) -> bool {
+    fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW).map_or_else(
+        |error| error == Errno::NOENT,
+        |stat| files::private_file(&stat),
+    )
 }
 
 #[cfg(test)]

@@ -52,12 +52,37 @@ fn a_pool_without_a_known_source_is_unknown() {
 
 #[test]
 fn the_mount_table_names_the_source_of_a_mount_id() {
+    let mount_source = |table, mount_id| mount_line(table, mount_id).map(|(_, source)| source);
     let table = "22 1 8:1 / / rw shared:1 - ext4 /dev/sda1 rw\n\
                  36 22 0:31 /@ /data rw,noatime - btrfs /dev/sdb rw\n\
                  a line without the separator";
     assert_eq!(mount_source(table, 36), Some("/dev/sdb"));
     assert_eq!(mount_source(table, 22), Some("/dev/sda1"));
     assert_eq!(mount_source(table, 3), None);
+    assert_eq!(mount_line(table, 36), Some(("/data", "/dev/sdb")));
+    assert_eq!(mount_line(table, 22), Some(("/", "/dev/sda1")));
+}
+
+#[test]
+fn the_names_of_a_mount_are_told_without_the_tables_escapes() {
+    let table = r"36 22 8:1 / /mnt/my\040disk\011a\012b rw - ext4 LABEL=my\040disk\134040 rw";
+    assert_eq!(
+        named_mount(table, 36),
+        Some(ResidentPlaceMountV1 {
+            source: "LABEL=my disk\\040".to_owned(),
+            mount_point: "/mnt/my disk\ta\nb".to_owned(),
+        })
+    );
+    assert_eq!(named_mount(table, 22), None);
+}
+
+#[test]
+fn a_name_that_is_not_utf8_hides_no_other_mount() {
+    let table = table_text(
+        b"22 1 8:1 / /mnt/\xff rw - ext4 /dev/sda1 rw\n\
+          36 22 0:31 / /data rw - btrfs /dev/sdb rw\n",
+    );
+    assert_eq!(mount_line(&table, 36), Some(("/data", "/dev/sdb")));
 }
 
 #[test]

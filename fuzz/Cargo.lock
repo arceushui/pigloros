@@ -1228,6 +1228,7 @@ dependencies = [
  "pos-plugin-ledger",
  "pos-plugin-society",
  "pos-plugin-world",
+ "pos-resident-keys",
  "pos-runtime",
  "pos-state",
  "pos-store",
@@ -1476,6 +1477,18 @@ dependencies = [
  "serde_json",
  "thiserror",
  "ulid",
+]
+
+[[package]]
+name = "pos-resident-keys"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.4",
+ "pos-core",
+ "pos-crypto",
+ "rustix",
+ "thiserror",
+ "zeroize",
 ]
 
 [[package]]

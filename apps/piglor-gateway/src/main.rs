@@ -48,6 +48,13 @@ use piglor_gateway::profile_serve::{
     start_owner_store_gateway, ProfileServeInputsV1, ProfileServedV1,
 };
 use piglor_gateway::receipt_maintenance::{hold_action_admission, spawn_receipt_maintenance};
+#[cfg(target_os = "linux")]
+use piglor_gateway::resident_keys::status_file::{RESIDENT_BINDING_NOTE, RESIDENT_STATUS_FILE};
+#[cfg(target_os = "linux")]
+use piglor_gateway::resident_keys::{
+    ResidentCommandErrorV1, ResidentHostV1, ResidentOutcomeV1, ResidentStoppedCommandV1,
+    RESIDENT_STATE_DIRECTORY,
+};
 use piglor_gateway::startup::{
     announce_listening, bound_router, open_recovered_erasure_host, shutdown_or_stale,
     stale_binding_exit, stop_after_bind_failure, GatewayHostStoreV1,
@@ -61,6 +68,8 @@ use piglor_gateway::{
     LedgerWriteMode, OwnTracksOwnerKey,
 };
 use piglor_ledger::LedgerView;
+#[cfg(target_os = "linux")]
+use pos_core::WallTime;
 use pos_local_erasure_loader::deployment_trust::DEPLOYMENT_TRUST_STATE_PATH;
 use pos_store::StoreConfig;
 use std::{
@@ -110,7 +119,7 @@ macro_rules! migrate_mode_synopsis {
 const USAGE_SYNOPSIS: &str = concat!(
     "Usage: piglor-gateway <owntracks|erasure-admissions|serve --profile <profile> [addr] [sqlite-path] [--network-grant <owntracks|public-read-only>]... [--allowed-host <name>]... [--owntracks-owner-key <path>] [--require-local-fork-authority] [--require-local-erasure]|",
     migrate_mode_synopsis!(),
-    "|provision-local-fork-authority <sqlite-path>|provision-local-principal <sqlite-path>|provision-world-bodies <sqlite-path>|provision-local-erasure <sqlite-path> --issued-by <key-id> --signer-owner <owner-id> --out <absolute-path> [--expiry <unix-seconds>] [--signer-epoch <epoch>] [--rotation routine|compromise]|advance-trust-policy <absolute-tps1-path>|reset-trust-clock|version>"
+    "|provision-local-fork-authority <sqlite-path>|provision-local-principal <sqlite-path>|provision-world-bodies <sqlite-path>|provision-local-erasure <sqlite-path> --issued-by <key-id> --signer-owner <owner-id> --out <absolute-path> [--expiry <unix-seconds>] [--signer-epoch <epoch>] [--rotation routine|compromise]|advance-trust-policy <absolute-tps1-path>|reset-trust-clock|resident-keys <command>|version>"
 );
 const MIGRATE_MODE_USAGE: &str = concat!("Usage: piglor-gateway ", migrate_mode_synopsis!());
 
@@ -123,6 +132,11 @@ fn main() -> std::process::ExitCode {
 }
 
 fn main_with_args(args: &[String]) -> std::process::ExitCode {
+    if args.get(1).map(String::as_str) == Some("resident-keys") {
+        // Its refusals have exit codes of their own.
+        let credentials = std::env::var_os("CREDENTIALS_DIRECTORY");
+        return resident_keys_command(&args[2..], credentials);
+    }
     match run_main(args) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
@@ -268,6 +282,59 @@ fn run_with_args_and_shutdown_with_environment_and_credentials(
     }
 }
 
+/// `resident-keys <command>`: prints what the command says and returns its
+/// exit code.
+fn resident_keys_command(
+    arguments: &[String],
+    credential_directory: Option<OsString>,
+) -> std::process::ExitCode {
+    #[cfg(target_os = "linux")]
+    {
+        print_resident_keys(run_resident_keys(arguments, credential_directory)).into()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        drop((arguments, credential_directory));
+        output_stderr!("Error: resident-keys requires Linux");
+        std::process::ExitCode::FAILURE
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn print_resident_keys(result: Result<ResidentOutcomeV1, ResidentCommandErrorV1>) -> u8 {
+    match result {
+        Ok(outcome) => {
+            output_stdout!("{}", outcome.report);
+            outcome.exit_code
+        }
+        Err(error) => {
+            handle_run_error(&error);
+            error.exit_code()
+        }
+    }
+}
+
+/// A command runs under its own systemd unit, against the fixed paths.
+#[cfg(target_os = "linux")]
+fn run_resident_keys(
+    arguments: &[String],
+    credential_directory: Option<OsString>,
+) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
+    let command = ResidentStoppedCommandV1::parse(arguments)?;
+    let credentials =
+        credential_directory_from(credential_directory, command.credential_directory())
+            .or(Err(ResidentCommandErrorV1::WrongUnit))?;
+    command.execute(
+        &ResidentHostV1 {
+            credential_directory: &credentials,
+            state_directory: Path::new(RESIDENT_STATE_DIRECTORY),
+            status_file: Path::new(RESIDENT_STATUS_FILE),
+            binding_note: Path::new(RESIDENT_BINDING_NOTE),
+        },
+        WallTime::now(),
+    )
+}
+
 /// Run an offline operator-record command, `owntracks` or
 /// `erasure-admissions`, and print its terminal output.
 fn operator_record_command(command: &str, arguments: &[String]) -> Result<(), RunError> {
@@ -310,6 +377,7 @@ fn usage(command: Option<&str>) -> Result<(), RunError> {
     output_stderr!("  provision-local-erasure is available only to its installed systemd unit");
     output_stderr!("  advance-trust-policy is available only to its installed systemd unit");
     output_stderr!("  reset-trust-clock is available only to its installed systemd unit");
+    output_stderr!("  resident-keys lists its commands when it is given none");
     Ok(())
 }
 
@@ -1909,9 +1977,58 @@ mod tests {
             "provision-local-erasure <sqlite-path>",
             "advance-trust-policy <absolute-tps1-path>",
             "reset-trust-clock",
+            "resident-keys <command>",
         ] {
             assert!(USAGE_SYNOPSIS.contains(command), "{command}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resident_key_commands_run_only_under_their_own_systemd_unit() {
+        let arguments = |arguments: &[&str]| -> Vec<String> {
+            arguments.iter().map(ToString::to_string).collect()
+        };
+        let run = |command: &[&str], credentials: Option<&str>| {
+            run_resident_keys(&arguments(command), credentials.map(OsString::from))
+                .err()
+                .map(|error| error.to_string())
+        };
+        let words = |error: ResidentCommandErrorV1| Some(error.to_string());
+        let status = "/run/credentials/piglor-gateway-resident-keys-status.service";
+        let switch_on = "/run/credentials/piglor-gateway-resident-keys-switch-on.service";
+        assert_eq!(run(&[], None), words(ResidentCommandErrorV1::Usage));
+        for credentials in [None, Some(switch_on)] {
+            assert_eq!(
+                run(&["status"], credentials),
+                words(ResidentCommandErrorV1::WrongUnit)
+            );
+        }
+        // Its own unit passes, and then finds no credential on this machine.
+        assert_eq!(
+            run(&["status"], Some(status)),
+            words(ResidentCommandErrorV1::NoCredential)
+        );
+        let process = arguments(&["piglor-gateway", "resident-keys"]);
+        assert_eq!(
+            format!("{:?}", main_with_args(&process)),
+            format!("{:?}", std::process::ExitCode::FAILURE)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resident_key_commands_have_their_own_exit_codes() {
+        let done = ResidentOutcomeV1 {
+            report: "done".to_owned(),
+            exit_code: 81,
+        };
+        assert_eq!(print_resident_keys(Ok(done)), 81);
+        assert_eq!(
+            print_resident_keys(Err(ResidentCommandErrorV1::NoErasureIdentity)),
+            80
+        );
+        assert_eq!(print_resident_keys(Err(ResidentCommandErrorV1::Usage)), 1);
     }
 
     #[test]

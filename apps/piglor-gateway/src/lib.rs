@@ -82,6 +82,8 @@ pub mod profile_serve;
 pub mod profile_startup;
 pub mod projection;
 pub mod receipt_maintenance;
+#[cfg(target_os = "linux")]
+pub mod resident_keys;
 pub mod revision;
 pub mod scenario_room;
 // Public so its crate-only items satisfy `unreachable_pub` and
