@@ -23,8 +23,9 @@ use pos_core::{
 use pos_runtime::{
     check_handoff_reserve, require_staged_release, teardown_signal, ExecutorHealthV1,
     GuardedFoldWindowV1, HostProjectionProviderV1, InstalledPluginFactoryV1,
-    InstalledPluginProductV1, NoActionApproverV1, ScriptedGuardWaitV1, StagedFoldErrorV1,
-    StagedFoldExecutorV1, StagedFoldPlanV1, GUARD_RELEASE_LATE_SIGNAL, MAX_STAGED_INPUT_BYTES_V1,
+    InstalledPluginProductV1, NoActionApproverV1, PluginRunInputsV1, ScriptedGuardWaitV1,
+    StagedFoldErrorV1, StagedFoldExecutorV1, StagedFoldPlanV1, GUARD_RELEASE_LATE_SIGNAL,
+    MAX_STAGED_INPUT_BYTES_V1,
 };
 use pos_state::{
     CandidateBuildV1, InitialStateV1, ProjectionCandidateErrorV1, ProtectedProjectionProviderV1,
@@ -300,9 +301,10 @@ impl InstalledPluginFactoryV1 for FixturePlugin {
     fn configuration_details(_configuration: &FixtureConfiguration) -> Vec<u8> {
         NAME.as_bytes().to_vec()
     }
-
     fn build(
         configuration: &FixtureConfiguration,
+
+        _inputs: &PluginRunInputsV1,
     ) -> InstalledPluginProductV1<Self, NoActionApproverV1> {
         let build = configuration.builds.fetch_add(1, Ordering::SeqCst);
         assert_ne!(
@@ -319,7 +321,8 @@ impl InstalledPluginFactoryV1 for FixturePlugin {
                 name: if renamed { "renamed" } else { NAME },
             },
             reducer: Some((configuration.reducer)(build)),
-            approver: NoActionApproverV1,
+            driver: None,
+            approver: None,
         }
     }
 }

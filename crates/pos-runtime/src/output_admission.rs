@@ -131,6 +131,8 @@ pub enum OutputPolicySourceV1 {
     SyntheticObservation,
     /// The Society plugin composition root.
     Society,
+    /// The three society area Plugins and their Drivers.
+    SocietyAreas,
     /// The experiment proof composition root.
     Experiment,
 }
@@ -409,6 +411,41 @@ static SOCIETY_SOURCE: OutputPolicySourceDescriptorV1 = OutputPolicySourceDescri
     ],
 };
 
+static SOCIETY_AREAS_SOURCE: OutputPolicySourceDescriptorV1 = OutputPolicySourceDescriptorV1 {
+    plugins: &[
+        InstalledPluginV1 {
+            name: "society-area-a",
+            type_name: "pos_plugin_society::area::SocietyAreaPlugin",
+            event_types: &["society.signal.area_a"],
+            driver_type: Some("pos_plugin_society::area::SocietyAreaDriver"),
+        },
+        InstalledPluginV1 {
+            name: "society-area-b",
+            type_name: "pos_plugin_society::area::SocietyAreaPlugin",
+            event_types: &["society.signal.area_b"],
+            driver_type: Some("pos_plugin_society::area::SocietyAreaDriver"),
+        },
+        InstalledPluginV1 {
+            name: "society-area-c",
+            type_name: "pos_plugin_society::area::SocietyAreaPlugin",
+            event_types: &["society.signal.area_c"],
+            driver_type: Some("pos_plugin_society::area::SocietyAreaDriver"),
+        },
+    ],
+    approver_type: None,
+    workload_profile: WorkloadProfileV1::Fork,
+    source_files: &[
+        (
+            "src/lib.rs",
+            include_bytes!("../../../plugins/society/src/lib.rs"),
+        ),
+        (
+            "src/area.rs",
+            include_bytes!("../../../plugins/society/src/area.rs"),
+        ),
+    ],
+};
+
 static EXPERIMENT_SOURCE: OutputPolicySourceDescriptorV1 = OutputPolicySourceDescriptorV1 {
     plugins: &[
         InstalledPluginV1 {
@@ -477,6 +514,7 @@ impl OutputPolicySourceV1 {
             Self::Agent => &AGENT_SOURCE,
             Self::SyntheticObservation => &SYNTHETIC_OBSERVATION_SOURCE,
             Self::Society => &SOCIETY_SOURCE,
+            Self::SocietyAreas => &SOCIETY_AREAS_SOURCE,
             Self::Experiment => &EXPERIMENT_SOURCE,
         }
     }
@@ -498,11 +536,16 @@ impl OutputPolicySourceV1 {
     }
 
     fn accepts_driver<D: Driver + 'static>(self, plugin_name: &str) -> bool {
+        self.accepts_driver_type(plugin_name, type_name::<D>())
+    }
+
+    /// [`Self::accepts_driver`] for a Driver whose concrete type is named.
+    pub(crate) fn accepts_driver_type(self, plugin_name: &str, driver_type: &str) -> bool {
         if matches!(self, Self::Generated) {
             return true;
         }
         self.installed_plugin(plugin_name)
-            .is_some_and(|installed| installed.driver_type == Some(type_name::<D>()))
+            .is_some_and(|installed| installed.driver_type == Some(driver_type))
     }
 
     pub(crate) fn accepts_approver<A: ActionApprover + 'static>(self) -> bool {
@@ -1757,6 +1800,7 @@ mod tests {
             OutputPolicySourceV1::Agent,
             OutputPolicySourceV1::SyntheticObservation,
             OutputPolicySourceV1::Society,
+            OutputPolicySourceV1::SocietyAreas,
             OutputPolicySourceV1::Experiment,
         ] {
             assert_eq!(
@@ -1820,6 +1864,7 @@ mod tests {
             OutputPolicySourceV1::Gateway,
             OutputPolicySourceV1::Agent,
             OutputPolicySourceV1::Society,
+            OutputPolicySourceV1::SocietyAreas,
             OutputPolicySourceV1::World,
             OutputPolicySourceV1::RuleAgent,
             OutputPolicySourceV1::SyntheticObservation,
@@ -1847,6 +1892,7 @@ mod tests {
             OutputPolicySourceV1::Agent,
             OutputPolicySourceV1::SyntheticObservation,
             OutputPolicySourceV1::Society,
+            OutputPolicySourceV1::SocietyAreas,
             OutputPolicySourceV1::Experiment,
         ] {
             assert!(!source.accepts_approver::<BindingTestApprover>());
@@ -2180,7 +2226,7 @@ mod tests {
         artifact
     }
 
-    const fn policy_sources() -> [OutputPolicySourceV1; 8] {
+    const fn policy_sources() -> [OutputPolicySourceV1; 9] {
         [
             OutputPolicySourceV1::Generated,
             OutputPolicySourceV1::Gateway,
@@ -2189,6 +2235,7 @@ mod tests {
             OutputPolicySourceV1::Agent,
             OutputPolicySourceV1::SyntheticObservation,
             OutputPolicySourceV1::Society,
+            OutputPolicySourceV1::SocietyAreas,
             OutputPolicySourceV1::Experiment,
         ]
     }
@@ -2205,7 +2252,8 @@ mod tests {
             OutputPolicySourceV1::Agent => sources[4],
             OutputPolicySourceV1::SyntheticObservation => sources[5],
             OutputPolicySourceV1::Society => sources[6],
-            OutputPolicySourceV1::Experiment => sources[7],
+            OutputPolicySourceV1::SocietyAreas => sources[7],
+            OutputPolicySourceV1::Experiment => sources[8],
         }
     }
 
@@ -2252,6 +2300,9 @@ mod tests {
                     "pos_plugin_society::SocietyPlugin",
                     "pos_plugin_society::SocietySignalProjectionPlugin",
                 ],
+                OutputPolicySourceV1::SocietyAreas => {
+                    &["pos_plugin_society::area::SocietyAreaPlugin"; 3]
+                }
                 OutputPolicySourceV1::Experiment => &[
                     "pos_experiment::moat_proof::SiblingProbePlugin",
                     "pos_experiment::moat_proof::FailureProbePlugin",
@@ -2277,6 +2328,7 @@ mod tests {
                 OutputPolicySourceV1::Agent => &["agent.action", "runtime.recorded_output"],
                 OutputPolicySourceV1::SyntheticObservation => &["obs.synthetic"],
                 OutputPolicySourceV1::Society => &["society.signal"],
+                OutputPolicySourceV1::SocietyAreas => &["society.signal.area_a"],
                 OutputPolicySourceV1::Experiment => &["proof.failure.sibling"],
             };
             let mut expected_event_types = expected_event_types
@@ -2315,6 +2367,7 @@ mod tests {
                 }
                 OutputPolicySourceV1::World
                 | OutputPolicySourceV1::Society
+                | OutputPolicySourceV1::SocietyAreas
                 | OutputPolicySourceV1::Experiment => WorkloadProfileV1::Fork,
             };
             assert_eq!(source.workload_profile(), expected_profile);

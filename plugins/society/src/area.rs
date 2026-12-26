@@ -7,7 +7,9 @@ use pos_core::{
 use pos_runtime::{
     counterfactual::intervention_value::intervention_value_micro_from_cbor_v1,
     driver::{InterventionInputV1, InterventionTargetV1},
-    DeclaredOutputV1, DirectInputRefV1, Driver, ObservationView, RuntimeError, StepOutput,
+    CatalogueDriverV1, DeclaredOutputV1, DirectInputRefV1, Driver, InstalledPluginFactoryV1,
+    InstalledPluginProductV1, NoActionApproverV1, ObservationView, PluginRunInputsV1, RuntimeError,
+    StepOutput, EMPTY_CONFIGURATION_DETAILS_V1,
 };
 
 use crate::{decode_signal, draft_signal_of_type, SocietyDimension, SocietySignal};
@@ -142,6 +144,13 @@ impl SocietyArea {
     }
 }
 
+/// The names of the area Drivers, in registration order.
+pub const SOCIETY_AREA_DRIVER_ORDER_V1: [&str; 3] = [
+    SocietyArea::A.driver_name(),
+    SocietyArea::B.driver_name(),
+    SocietyArea::C.driver_name(),
+];
+
 /// Plugin of one society area, with a Driver and no Reducer.
 pub struct SocietyAreaPlugin {
     id: PluginId,
@@ -174,6 +183,35 @@ impl Plugin for SocietyAreaPlugin {
             owned_entity_kinds: Vec::new(),
             has_driver: true,
             has_reducer: false,
+        }
+    }
+}
+
+/// The catalogue factory of the three areas; the configuration names the one.
+impl InstalledPluginFactoryV1 for SocietyAreaPlugin {
+    type Configuration = SocietyArea;
+    type Plugin = Self;
+    type Approver = NoActionApproverV1;
+
+    fn configuration_details(_area: &SocietyArea) -> Vec<u8> {
+        EMPTY_CONFIGURATION_DETAILS_V1.to_vec()
+    }
+
+    fn build(
+        area: &SocietyArea,
+        inputs: &PluginRunInputsV1,
+    ) -> InstalledPluginProductV1<Self, NoActionApproverV1> {
+        InstalledPluginProductV1 {
+            plugin: Self {
+                id: inputs.plugin_id,
+                area: *area,
+            },
+            reducer: None,
+            driver: Some(CatalogueDriverV1::new(SocietyAreaDriver::new(
+                *area,
+                inputs.driver_entity,
+            ))),
+            approver: None,
         }
     }
 }

@@ -355,7 +355,7 @@ pub mod test_support {
     };
     use pos_runtime::{
         ErasureCoordinatorCompositionV1, ErasureExecutionHostV1, HostProjectionProviderV1,
-        InstalledPluginFactoryV1, InstalledPluginProductV1, NoActionApproverV1,
+        InstalledPluginFactoryV1, InstalledPluginProductV1, NoActionApproverV1, PluginRunInputsV1,
         StagedFoldExecutorV1, VerifiedWorldReplayV1, WorldReplayUseV1,
         WorldReplayVerificationErrorV1, WorldReplayVerifierV1,
     };
@@ -413,9 +413,10 @@ pub mod test_support {
         fn configuration_details(configuration: &FixtureConfiguration) -> Vec<u8> {
             configuration.name.as_bytes().to_vec()
         }
-
         fn build(
             configuration: &FixtureConfiguration,
+
+            _inputs: &PluginRunInputsV1,
         ) -> InstalledPluginProductV1<Self, NoActionApproverV1> {
             InstalledPluginProductV1 {
                 plugin: Self {
@@ -423,7 +424,8 @@ pub mod test_support {
                     name: configuration.name,
                 },
                 reducer: Some((configuration.reducer)()),
-                approver: NoActionApproverV1,
+                driver: None,
+                approver: None,
             }
         }
     }

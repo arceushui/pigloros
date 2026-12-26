@@ -1,6 +1,8 @@
 use pos_core::Plugin;
 
-use super::catalogue::{first_broken_link, HostCatalogueEntryV1, InstalledPluginFactoryV1};
+use super::catalogue::{
+    first_broken_link, HostCatalogueEntryV1, InstalledPluginFactoryV1, PluginRunInputsV1,
+};
 use super::PluginRegistry;
 use crate::composition::PluginAvailabilityV1;
 use crate::error::RuntimeError;
@@ -38,7 +40,8 @@ impl PluginRegistry {
 
 impl<F: InstalledPluginFactoryV1> HostCatalogueEntryV1<F> {
     /// Build a Scenario Room catalogue from the reviewed factory's Plugin
-    /// product. This checks the Plugin and approver links before reading its
+    /// product. This checks the Plugin link, and the approver link when there
+    /// is an approver, before reading its
     /// name, version, and capability-set hash. It does not register, admit, or
     /// run the product.
     ///
@@ -51,14 +54,14 @@ impl<F: InstalledPluginFactoryV1> HostCatalogueEntryV1<F> {
         &self,
         frozen_configuration: &F::Configuration,
     ) -> Result<ScenarioRoomCatalogueV1, RuntimeError> {
-        let product = F::build(frozen_configuration);
+        let product = F::build(frozen_configuration, &PluginRunInputsV1::unstepped());
         first_broken_link([
             (
                 self.spec.accepts_plugin(&product.plugin),
                 crate::OutputAdmissionErrorV1::PluginMismatch,
             ),
             (
-                self.spec.accepts_approver::<F::Approver>(),
+                product.approver.is_none() || self.spec.accepts_approver::<F::Approver>(),
                 crate::OutputAdmissionErrorV1::CallbackMismatch { kind: "approver" },
             ),
         ])
@@ -115,11 +118,13 @@ mod tests {
 
         fn build(
             _configuration: &(),
+            inputs: &PluginRunInputsV1,
         ) -> InstalledPluginProductV1<DescribedPlugin, NoActionApproverV1> {
             InstalledPluginProductV1 {
-                plugin: DescribedPlugin(PluginId::new()),
+                plugin: DescribedPlugin(inputs.plugin_id),
                 reducer: None,
-                approver: NoActionApproverV1,
+                driver: None,
+                approver: None,
             }
         }
     }

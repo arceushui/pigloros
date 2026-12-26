@@ -12,7 +12,9 @@ use pos_plugin_geo::{
     CompactLocationMetadata, CompactLocationObservation, GeoError, SourceTimeBucket,
     V1SpatialCloaker, Wgs84Point,
 };
-use pos_runtime::{InstalledPluginFactoryV1, InstalledPluginProductV1, NoActionApproverV1};
+use pos_runtime::{
+    InstalledPluginFactoryV1, InstalledPluginProductV1, NoActionApproverV1, PluginRunInputsV1,
+};
 use serde::{Deserialize, Serialize};
 
 mod reducer;
@@ -179,11 +181,17 @@ impl InstalledPluginFactoryV1 for BridgePlugin {
         pos_runtime::EMPTY_CONFIGURATION_DETAILS_V1.to_vec()
     }
 
-    fn build(_configuration: &()) -> InstalledPluginProductV1<Self, NoActionApproverV1> {
+    fn build(
+        _configuration: &(),
+        inputs: &PluginRunInputsV1,
+    ) -> InstalledPluginProductV1<Self, NoActionApproverV1> {
         InstalledPluginProductV1 {
-            plugin: Self::new(),
+            plugin: Self {
+                id: inputs.plugin_id,
+            },
             reducer: Some(Box::new(BridgeReducer)),
-            approver: NoActionApproverV1,
+            driver: None,
+            approver: None,
         }
     }
 }

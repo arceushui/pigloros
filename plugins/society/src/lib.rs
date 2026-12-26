@@ -20,7 +20,7 @@ pub use area::{
     AREA_A_INTERVENTION_SCHEMA_ID, AREA_B_INTERVENTION_FIELD, AREA_B_INTERVENTION_SCHEMA_ID,
     AREA_B_REACTION_VALUE, AREA_C_INTERVENTION_FIELD, AREA_C_INTERVENTION_SCHEMA_ID,
     AREA_C_REACTION_VALUE, EVENT_TYPE_SIGNAL_AREA_A, EVENT_TYPE_SIGNAL_AREA_B,
-    EVENT_TYPE_SIGNAL_AREA_C,
+    EVENT_TYPE_SIGNAL_AREA_C, SOCIETY_AREA_DRIVER_ORDER_V1,
 };
 pub use reducer::SocietyReducer;
 
@@ -134,11 +134,15 @@ impl pos_runtime::InstalledPluginFactoryV1 for SocietyPlugin {
 
     fn build(
         _configuration: &(),
+        inputs: &pos_runtime::PluginRunInputsV1,
     ) -> pos_runtime::InstalledPluginProductV1<Self, pos_runtime::NoActionApproverV1> {
         pos_runtime::InstalledPluginProductV1 {
-            plugin: Self::new(),
+            plugin: Self {
+                id: inputs.plugin_id,
+            },
             reducer: Some(Box::new(SocietyReducer)),
-            approver: pos_runtime::NoActionApproverV1,
+            driver: None,
+            approver: None,
         }
     }
 }

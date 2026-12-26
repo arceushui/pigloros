@@ -2,28 +2,33 @@
 //!
 //! A trusted composition root selects one reviewed [`HostCatalogueEntryV1`]
 //! for its compiled [`InstalledPluginFactoryV1`] and passes a frozen
-//! configuration. The runtime invokes the factory once per registration,
-//! checks the actual Plugin and approver against the entry's reviewed
-//! specification, seals the product with its CFG1, EPF1, EOP1 and candidate
+//! configuration and the run inputs. The runtime invokes the factory once per
+//! registration, checks the actual Plugin, Driver and approver against the
+//! entry's reviewed specification, seals the product with its CFG1, EPF1, EOP1 and candidate
 //! pin links, and commits it to the [`PluginRegistry`] atomically. A staged
 //! Reducer entry is also built once per protected candidate.
 //!
 //! Closure over factory types is enforced at runtime: an entry can be
 //! selected for any factory type, and registration rejects a product whose
-//! Plugin or approver type is not the one the reviewed specification names,
+//! Plugin, Driver or approver type is not the one the reviewed specification
+//! names,
 //! before any registry mutation. The catalogue's `compile_fail` doctest
 //! proves only that entry fields are private.
 
+use std::any::type_name;
+
 use pos_core::{
     event::{EventDraft, Kind},
-    ActionApprover, ActionRejected, Plugin, ProposedAction, Reducer,
+    ActionApprover, ActionRejected, EntityId, Plugin, PluginId, ProposedAction, Reducer,
 };
+use ulid::Ulid;
 
 use super::{PendingRegistrationCallbacksV1, PluginRegistry, ReducerSlotV1, RegistrationOptions};
 use crate::{
     composition::{
         DomainImplementationKindV1, PluginAvailabilityV1, PluginIsolationV1, PluginRegistrationV1,
     },
+    driver::Driver,
     error::RuntimeError,
     output_admission::{OutputPolicyBindingV1, OutputPolicySourceV1},
 };
@@ -35,24 +40,67 @@ use crate::{
 /// and invokes [`Self::build`] once per registration and once per protected
 /// candidate opened by [`pos_state::ProtectedProjectionProviderV1`], from the
 /// same frozen configuration; a candidate build uses only `reducer`. `build`
-/// must therefore be deterministic and free of effects. The factory returns
-/// only the actual Plugin and callbacks: it cannot supply CFG1, EOP1, a
+/// must therefore be deterministic and free of effects. The built Plugin's id
+/// is the one in [`PluginRunInputsV1`], or registration refuses it. The
+/// factory returns only the actual Plugin and callbacks: it cannot supply CFG1, EOP1, a
 /// registration pin, or any registry or catalogue capability.
 pub trait InstalledPluginFactoryV1 {
     /// Immutable configuration with every default resolved by the host.
     type Configuration;
     /// Actual Plugin built by this factory.
     type Plugin: Plugin;
-    /// Actual action approver built by this factory.
+    /// Actual action approver type; [`NoActionApproverV1`] when the products
+    /// have none.
     type Approver: ActionApprover + 'static;
 
     /// Deterministic details of the complete frozen configuration.
     fn configuration_details(configuration: &Self::Configuration) -> Vec<u8>;
 
-    /// Build the actual Plugin and callbacks from the frozen configuration.
+    /// Build the actual Plugin and callbacks from the frozen configuration
+    /// and the run inputs.
     fn build(
         configuration: &Self::Configuration,
+        inputs: &PluginRunInputsV1,
     ) -> InstalledPluginProductV1<Self::Plugin, Self::Approver>;
+}
+
+/// The values of one build that the host or the run fixes, which are not part
+/// of CFG1.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PluginRunInputsV1 {
+    /// Identity the composition root chose for the built Plugin.
+    pub plugin_id: PluginId,
+    /// Entity a built Driver emits on.
+    pub driver_entity: EntityId,
+}
+
+impl PluginRunInputsV1 {
+    /// Inputs of a build whose Driver never steps: a fresh id and the nil
+    /// entity.
+    #[must_use]
+    pub fn unstepped() -> Self {
+        Self {
+            plugin_id: PluginId::new(),
+            driver_entity: EntityId::from_ulid(Ulid::nil()),
+        }
+    }
+}
+
+/// A Driver built by one catalogue factory, with its concrete type.
+pub struct CatalogueDriverV1 {
+    driver: Box<dyn Driver>,
+    type_name: &'static str,
+}
+
+impl CatalogueDriverV1 {
+    /// Keep `driver` and the name of its concrete type.
+    #[must_use]
+    pub fn new<D: Driver + 'static>(driver: D) -> Self {
+        Self {
+            driver: Box::new(driver),
+            type_name: type_name::<D>(),
+        }
+    }
 }
 
 /// Actual Plugin and callbacks built by one catalogue factory invocation.
@@ -61,8 +109,10 @@ pub struct InstalledPluginProductV1<P, A> {
     pub plugin: P,
     /// Reducer, present exactly when the Plugin declares one.
     pub reducer: Option<Box<dyn Reducer>>,
-    /// Action approver for the reviewed action route.
-    pub approver: A,
+    /// Driver, present exactly when the Plugin declares one.
+    pub driver: Option<CatalogueDriverV1>,
+    /// Action approver; with one, the Plugin takes the reviewed action route.
+    pub approver: Option<A>,
 }
 
 /// Configuration details of a factory whose frozen configuration is empty.
@@ -71,10 +121,9 @@ pub struct InstalledPluginProductV1<P, A> {
 /// configuration are explicit in every identity derived from them.
 pub const EMPTY_CONFIGURATION_DETAILS_V1: &[u8] = b"pigloros.empty-configuration.v1";
 
-/// Approver built by a catalogue factory whose Plugin owns no action route.
+/// The approver type of a catalogue factory whose products have no approver.
 ///
-/// It rejects every proposal, so a reducer-only or Driver Plugin's factory
-/// can satisfy [`InstalledPluginFactoryV1::Approver`] without an action path.
+/// It rejects every proposal.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoActionApproverV1;
 
@@ -86,15 +135,15 @@ impl ActionApprover for NoActionApproverV1 {
 
 /// One reviewed entry of the runtime-owned closed host catalogue.
 ///
-/// The entry fixes the reviewed output specification: accepted native Plugin
-/// and approver types, source closure, declarations, and executable budget.
-/// A composition root can only select [`Self::gateway`] for its compiled
-/// factory; there is no constructor that accepts callbacks or a specification.
+/// The entry fixes the reviewed output specification: accepted native Plugin,
+/// Driver and approver types, source closure, declarations, and executable
+/// budget. A composition root can only select [`Self::gateway`] or
+/// [`Self::society_areas`] for its compiled factory; there is no constructor that accepts callbacks or a specification.
 ///
 /// Closure over the factory is enforced at runtime, not by the type system:
 /// `F` may be any [`InstalledPluginFactoryV1`], and registration rejects a
-/// product whose actual Plugin or approver type is not the one the reviewed
-/// specification names (`PluginMismatch` / `CallbackMismatch`) before any
+/// product whose actual Plugin, Driver or approver type is not the one the
+/// reviewed specification names (`PluginMismatch` / `CallbackMismatch`) before any
 /// registry mutation. The runtime cannot seal `F` at compile time, because
 /// the reviewed factories live in downstream composition roots that a
 /// runtime-owned sealed trait could not be implemented for.
@@ -126,6 +175,18 @@ impl<F: InstalledPluginFactoryV1> HostCatalogueEntryV1<F> {
     pub const fn gateway() -> Self {
         Self {
             spec: OutputPolicySourceV1::Gateway,
+            factory: std::marker::PhantomData,
+        }
+    }
+
+    /// Select the reviewed society area entry for the area factory.
+    ///
+    /// As with [`Self::gateway`], only the society crate's own factory can
+    /// register successfully.
+    #[must_use]
+    pub const fn society_areas() -> Self {
+        Self {
+            spec: OutputPolicySourceV1::SocietyAreas,
             factory: std::marker::PhantomData,
         }
     }
@@ -170,8 +231,9 @@ impl CatalogueEvidenceV1 {
 pub(super) struct InstalledPluginBundleV1<P> {
     plugin: Box<P>,
     reducer: Option<Box<dyn Reducer>>,
-    approver: Box<dyn ActionApprover>,
-    route: Kind,
+    driver: Option<Box<dyn Driver>>,
+    approver: Option<Box<dyn ActionApprover>>,
+    route: Option<Kind>,
     configuration: Vec<u8>,
     pub(super) binding: OutputPolicyBindingV1,
     pub(super) pin: crate::composition::PluginPinV1,
@@ -182,7 +244,7 @@ impl<P: Plugin> InstalledPluginBundleV1<P> {
     pub(super) fn links(&self) -> CatalogueLinksV1<'_> {
         CatalogueLinksV1 {
             plugin: &*self.plugin,
-            route: &self.route,
+            route: self.route.as_ref(),
             configuration: &self.configuration,
             policy: self.binding.policy(),
             budget: self.binding.budget(),
@@ -198,7 +260,7 @@ impl<P: Plugin> InstalledPluginBundleV1<P> {
 #[derive(Clone, Copy)]
 pub(super) struct CatalogueLinksV1<'a> {
     pub(super) plugin: &'a dyn Plugin,
-    pub(super) route: &'a Kind,
+    pub(super) route: Option<&'a Kind>,
     pub(super) configuration: &'a [u8],
     pub(super) policy: &'a pos_core::output_policy::OutputPolicyV1,
     pub(super) budget: &'a pos_core::ExecutableBudgetPolicyV1,
@@ -242,7 +304,10 @@ impl CatalogueLinksV1<'_> {
                 crate::OutputAdmissionErrorV1::PluginVersionMismatch,
             ),
             (
-                declared == owned && declared.contains(&self.route.as_str()),
+                declared == owned
+                    && self
+                        .route
+                        .is_none_or(|route| declared.contains(&route.as_str())),
                 crate::OutputAdmissionErrorV1::ArtifactIdentityMismatch {
                     kind: "declaration",
                 },
@@ -305,28 +370,37 @@ pub(super) fn first_broken_link<const N: usize>(
 
 /// Invoke the selected factory once and seal its product with the evidence.
 ///
-/// The selected entry's reviewed specification checks the actual Plugin and
-/// approver types whatever the evidence; only the EPF1/source provenance of
+/// The selected entry's reviewed specification checks the actual Plugin,
+/// Driver and approver types whatever the evidence; only the EPF1/source provenance of
 /// the binding varies. Installed evidence resolves the host-verified EPF1.
 /// If the selected profile has no installed EPF1, production sealing fails
 /// closed.
 pub(super) fn seal_catalogue_bundle<F: InstalledPluginFactoryV1>(
     profile_id: &str,
     entry: &HostCatalogueEntryV1<F>,
-    frozen_configuration: &F::Configuration,
+    (frozen_configuration, inputs): (&F::Configuration, &PluginRunInputsV1),
     evidence: CatalogueEvidenceV1,
 ) -> Result<InstalledPluginBundleV1<F::Plugin>, RuntimeError> {
     let source = evidence.binding_source(entry.spec);
     let details = F::configuration_details(frozen_configuration);
-    let product = F::build(frozen_configuration);
+    let product = F::build(frozen_configuration, inputs);
     let plugin = Box::new(product.plugin);
+    let driver_accepted = product.driver.as_ref().is_none_or(|built| {
+        entry
+            .spec
+            .accepts_driver_type(plugin.name(), built.type_name)
+    });
     let resolved = first_broken_link([
         (
-            entry.spec.accepts_plugin(&*plugin),
+            entry.spec.accepts_plugin(&*plugin) && plugin.id() == inputs.plugin_id,
             crate::OutputAdmissionErrorV1::PluginMismatch,
         ),
         (
-            entry.spec.accepts_approver::<F::Approver>(),
+            driver_accepted,
+            crate::OutputAdmissionErrorV1::CallbackMismatch { kind: "driver" },
+        ),
+        (
+            product.approver.is_none() || entry.spec.accepts_approver::<F::Approver>(),
             crate::OutputAdmissionErrorV1::CallbackMismatch { kind: "approver" },
         ),
     ])
@@ -353,11 +427,18 @@ pub(super) fn seal_catalogue_bundle<F: InstalledPluginFactoryV1>(
         .map_err(RuntimeError::from)
     });
     resolved.and_then(|(configuration, binding, pin)| {
+        let approver = product
+            .approver
+            .map(|approver| Box::new(approver) as Box<dyn ActionApprover>);
+        let route = approver
+            .is_some()
+            .then(|| Kind::new(crate::output_admission::WORLD_ACTION_EVENT_TYPE_V1));
         let bundle = InstalledPluginBundleV1 {
             plugin,
             reducer: product.reducer,
-            approver: Box::new(product.approver),
-            route: Kind::new(crate::output_admission::WORLD_ACTION_EVENT_TYPE_V1),
+            driver: product.driver.map(|built| built.driver),
+            approver,
+            route,
             configuration,
             binding,
             pin,
@@ -373,28 +454,29 @@ impl PluginRegistry {
     ///
     /// This is the sole production Plugin registration operation. The
     /// trusted composition root selects `entry`, passes a frozen
-    /// configuration, and passes the profile selected by its bound Gateway
-    /// execution mode.
+    /// configuration and the run inputs, and passes the profile selected by
+    /// its bound Gateway execution mode.
     /// The selection never authorizes: runtime invokes the entry's factory
-    /// once, checks the actual Plugin and approver against the reviewed
-    /// specification, freezes CFG1, resolves the host-verified EPF1 of the
+    /// once, checks the actual Plugin, Driver and approver against the
+    /// reviewed specification, freezes CFG1, resolves the host-verified EPF1 of the
     /// selected profile, checks every retained link, and commits atomically.
     /// Every execution mode selects a profile. A profile with no installed
     /// EPF1 fails closed before any registry mutation.
     ///
     /// # Errors
-    /// Rejects a foreign Plugin or approver,
-    /// invalid configuration, an unavailable installed EPF1, a broken artifact
+    /// Rejects a foreign Plugin, Driver or approver, a Driver or Reducer that
+    /// does not match the Plugin's declaration, invalid configuration, an unavailable installed EPF1, a broken artifact
     /// link, or a registration conflict, without changing the registry.
     pub fn register_from_host_catalogue_entry<F: InstalledPluginFactoryV1>(
         &mut self,
         entry: &HostCatalogueEntryV1<F>,
         frozen_configuration: &F::Configuration,
+        inputs: &PluginRunInputsV1,
         registration_profile_id: &str,
     ) -> Result<(), RuntimeError> {
         self.register_catalogue_entry(
             entry,
-            frozen_configuration,
+            (frozen_configuration, inputs),
             CatalogueEvidenceV1::Installed,
             registration_profile_id,
         )
@@ -416,11 +498,12 @@ impl PluginRegistry {
         &mut self,
         entry: &HostCatalogueEntryV1<F>,
         frozen_configuration: &F::Configuration,
+        inputs: &PluginRunInputsV1,
         draft_profile_id: &str,
     ) -> Result<(), RuntimeError> {
         self.register_catalogue_entry(
             entry,
-            frozen_configuration,
+            (frozen_configuration, inputs),
             CatalogueEvidenceV1::Generated,
             draft_profile_id,
         )
@@ -429,11 +512,11 @@ impl PluginRegistry {
     fn register_catalogue_entry<F: InstalledPluginFactoryV1>(
         &mut self,
         entry: &HostCatalogueEntryV1<F>,
-        frozen_configuration: &F::Configuration,
+        configured: (&F::Configuration, &PluginRunInputsV1),
         evidence: CatalogueEvidenceV1,
         profile_id: &str,
     ) -> Result<(), RuntimeError> {
-        seal_catalogue_bundle(profile_id, entry, frozen_configuration, evidence)
+        seal_catalogue_bundle(profile_id, entry, configured, evidence)
             .and_then(|bundle| self.commit_catalogue_bundle(bundle))
     }
 
@@ -446,6 +529,7 @@ impl PluginRegistry {
         let InstalledPluginBundleV1 {
             plugin,
             reducer,
+            driver,
             approver,
             route,
             configuration: _,
@@ -459,9 +543,9 @@ impl PluginRegistry {
             binding,
             reducer,
             PendingRegistrationCallbacksV1 {
-                driver: None,
-                approver: Some(approver),
-                approver_event_types: [route],
+                driver,
+                approver,
+                approver_event_types: route,
             },
             RegistrationOptions {
                 registration,

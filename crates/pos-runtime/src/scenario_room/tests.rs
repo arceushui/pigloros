@@ -836,14 +836,16 @@ impl crate::InstalledPluginFactoryV1 for RoomTestFactory {
     fn configuration_details(_configuration: &()) -> Vec<u8> {
         Vec::new()
     }
-
     fn build(
         _configuration: &(),
+
+        _inputs: &crate::PluginRunInputsV1,
     ) -> crate::InstalledPluginProductV1<TestPlugin, crate::NoActionApproverV1> {
         crate::InstalledPluginProductV1 {
             plugin: test_plugin("gateway-test-actions", "gateway-test-actions.v1"),
             reducer: None,
-            approver: crate::NoActionApproverV1,
+            driver: None,
+            approver: None,
         }
     }
 }

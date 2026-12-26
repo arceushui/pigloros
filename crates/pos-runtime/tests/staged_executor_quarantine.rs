@@ -21,8 +21,8 @@ use pos_core::{
 };
 use pos_runtime::{
     require_staged_release, ExecutorHealthV1, GuardedFoldWindowV1, HostProjectionProviderV1,
-    InstalledPluginFactoryV1, InstalledPluginProductV1, NoActionApproverV1, StagedFoldErrorV1,
-    StagedFoldExecutorV1, StagedFoldPlanV1,
+    InstalledPluginFactoryV1, InstalledPluginProductV1, NoActionApproverV1, PluginRunInputsV1,
+    StagedFoldErrorV1, StagedFoldExecutorV1, StagedFoldPlanV1,
 };
 use pos_state::{ProtectedProjectionProviderV1, RecordedConsumerV1};
 use std::{
@@ -112,16 +112,18 @@ impl InstalledPluginFactoryV1 for FixturePlugin {
     fn configuration_details(_configuration: &Self::Configuration) -> Vec<u8> {
         NAME.as_bytes().to_vec()
     }
-
     fn build(
         configuration: &Self::Configuration,
+
+        _inputs: &PluginRunInputsV1,
     ) -> InstalledPluginProductV1<Self, NoActionApproverV1> {
         InstalledPluginProductV1 {
             plugin: Self {
                 id: PluginId::new(),
             },
             reducer: Some(Box::new(FixtureReducer(configuration.clone()))),
-            approver: NoActionApproverV1,
+            driver: None,
+            approver: None,
         }
     }
 }

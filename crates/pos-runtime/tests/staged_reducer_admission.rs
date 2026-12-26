@@ -13,7 +13,7 @@ use pos_core::{
 use pos_runtime::{
     fold_detached_candidate_v1, is_reviewed_staged_factory, HostProjectionProviderV1,
     InstalledPluginFactoryV1, InstalledPluginProductV1, NoActionApproverV1, PluginRegistry,
-    StagedReducerAdmissionErrorV1,
+    PluginRunInputsV1, StagedReducerAdmissionErrorV1,
 };
 use pos_state::{
     EntityStateProjection, InitialStateV1, ProjectionCandidateErrorV1,
@@ -137,9 +137,10 @@ impl InstalledPluginFactoryV1 for CountingPlugin {
     fn configuration_details(configuration: &FixtureConfiguration) -> Vec<u8> {
         configuration.details.clone()
     }
-
     fn build(
         configuration: &FixtureConfiguration,
+
+        _inputs: &PluginRunInputsV1,
     ) -> InstalledPluginProductV1<Self, NoActionApproverV1> {
         let previous = configuration.builds.fetch_add(1, Ordering::SeqCst);
         let yields_reducer = configuration
@@ -155,7 +156,8 @@ impl InstalledPluginFactoryV1 for CountingPlugin {
                 id: configuration.fixed_id.unwrap_or_default(),
             },
             reducer,
-            approver: NoActionApproverV1,
+            driver: None,
+            approver: None,
         }
     }
 }
@@ -192,14 +194,18 @@ impl InstalledPluginFactoryV1 for EntityStatePlugin {
     fn configuration_details(_configuration: &()) -> Vec<u8> {
         Vec::new()
     }
+    fn build(
+        _configuration: &(),
 
-    fn build(_configuration: &()) -> InstalledPluginProductV1<Self, NoActionApproverV1> {
+        _inputs: &PluginRunInputsV1,
+    ) -> InstalledPluginProductV1<Self, NoActionApproverV1> {
         InstalledPluginProductV1 {
             plugin: Self {
                 id: PluginId::new(),
             },
             reducer: Some(Box::new(EntityStateProjection)),
-            approver: NoActionApproverV1,
+            driver: None,
+            approver: None,
         }
     }
 }
