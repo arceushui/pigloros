@@ -227,13 +227,15 @@ impl ErasureCommandSenderV1<'_> {
     /// key pending.
     ///
     /// A crash between the transactions leaves the pending destruction; the
-    /// next run of the same command finds it and completes it. A key the
+    /// next run of the same command finds it and completes it. A person key
+    /// that is pending under another command or a start is finished too,
+    /// under the authorization that its record has. A key the
     /// registry already tombstoned, under any authorization, yields a
     /// positive ELO1 bound to that tombstone's existing receipt, committed
     /// only while the registry still holds it, so a repeat is idempotent. A
-    /// key without registered private material, or one whose pending phase
-    /// the registry refuses (another authorization is pending), is the
-    /// permanent negative `KeyDestructionFailed`.
+    /// key without registered private material, or one without a person key
+    /// row whose pending phase the registry refuses (another authorization is
+    /// pending), is the permanent negative `KeyDestructionFailed`.
     ///
     /// # Errors
     /// [`ErasureHostErrorV1::Conflict`] unless `command` is a dispatched

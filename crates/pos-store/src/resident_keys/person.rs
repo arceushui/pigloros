@@ -322,7 +322,12 @@ pub(crate) fn begin_erasure(
         request,
         authorization,
     };
-    begin_destruction(records, host, registry, row.key_id, destruction)?;
+    // A key that is already pending, after an attempt pinned to a revoked
+    // bundle, a removal that did not fit the log or a start, is not begun
+    // again: it is finished under the authorization that its record has.
+    if row.state == ResidentKeyStateV1::Active {
+        begin_destruction(records, host, registry, row.key_id, destruction)?;
+    }
     let key = person_key(records, &registry.registry()?, row.key_id)?;
     let ResidentPersonRecordStateV1::DestructionPending(held) = key.state else {
         return Err(ResidentKeyStoreErrorV1::BackwardState);

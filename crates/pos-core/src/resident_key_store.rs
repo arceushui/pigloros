@@ -1008,7 +1008,9 @@ pub trait ResidentPersonErasurePortV1 {
 
     /// Make the row and the registry record of that key
     /// `destruction-pending` for the frozen erasure `request` under
-    /// `authorization`, in one transaction. Repeating it changes nothing.
+    /// `authorization`, in one transaction. A key that is already pending is
+    /// not begun again: it keeps its reason and the authorization of its
+    /// record, which the answer names. So a repeat changes nothing.
     ///
     /// # Errors
     /// Returns [`ResidentKeyStoreErrorV1::NotFound`] without a row, and the

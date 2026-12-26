@@ -8,8 +8,8 @@ use super::*;
 
 use pos_core::{
     ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyFilePortV1, ResidentKeyRemovalErrorV1,
-    ResidentKeyStorePortV1, ResidentPersonKeyRemovalV1, ResidentPersonRecordStateV1,
-    ResidentStartFactsV1, ResidentStartQueryV1,
+    ResidentKeyStorePortV1, ResidentPersonDestructionV1, ResidentPersonKeyRemovalV1,
+    ResidentPersonRecordStateV1, ResidentStartFactsV1, ResidentStartQueryV1,
 };
 use ResidentKeyRemovalErrorV1::{DoesNotFit, Unavailable};
 use ResidentPersonRecordStateV1::{Active, Destroyed, DestructionPending};
@@ -383,5 +383,98 @@ fn a_driven_erasure_destroys_every_epoch_once_its_key_file_answers() -> TestResu
             assert_eq!(states(&store.path)?, [(1, Destroyed), (2, Destroyed)]);
         }
     }
+    Ok(())
+}
+
+/// An erasure pinned to a revoked bundle leaves the key pending. The next
+/// erasure finishes it under the authorization it has, and names the first
+/// erasure to the key file, without any start check in between.
+#[test]
+fn a_new_erasure_finishes_a_key_that_an_earlier_one_left_pending() -> TestResult {
+    let attempted = executor_attempted(person_store()?, Vec::new())?;
+    let path = attempted.store.path.clone();
+    let file = key_file(|call| match call {
+        1 => Err(DoesNotFit),
+        _ => Ok(()),
+    });
+    let (mut host, key) = dispatched_with(&attempted, &file)?;
+    assert_eq!(
+        executor().execute(&key, &mut host),
+        Err(ErasureErrorV1::ProvenanceMissing)
+    );
+    drop(host);
+    let revoked = attempted.bundle.signer_key_id.clone();
+    let mut rotated = rotated_bundle(&attempted.store)?;
+    rotated.host_timelines = required_host_timelines();
+    rotated.issued_by = OTHER_ROOT.to_owned();
+    let case = Case::signed(&rotated, &other_root(), &[revoked.as_str()])?;
+    let mut host = attempted.store.host(&case, 4_096)?;
+    host.bind_resident_key_file(file.clone());
+    submitted(&mut host, 2, ErasureScopeV1::PrivateSubjectData)?;
+    let driver = LocalErasureDriverV1::new(signer_of(rotated_signer(), 2));
+    let receipt = finalized(driver.drive(&mut host, request_of(2)?)?)?;
+    let mut keys = Vec::new();
+    for acknowledgement in receipt.acknowledgements() {
+        if class_of(acknowledgement.owner)? == "key-registry" {
+            keys.push(acknowledgement.outcome);
+        }
+    }
+    assert_eq!(keys, [ErasureAcknowledgementOutcomeV1::Acknowledged]);
+    assert_eq!(states(&path)?, [(1, Destroyed)]);
+    let removed = file.removed();
+    assert_eq!(removed.len(), 2);
+    assert_eq!(removed[1], removed[0]);
+    assert_eq!(
+        removed[1].erasure.map(|(identity, _)| identity.request),
+        Some(attempted.request)
+    );
+    // The key is destroyed under the first command's authorization.
+    let first = subject_key_destruction(Hash::from_bytes(key.destruction.command.digest()))?;
+    let registry = attempted
+        .store
+        .sqlite()?
+        .load_key_registry()?
+        .ok_or("no key registry")?;
+    assert_eq!(
+        registry
+            .tombstone(subject_key(1)?)
+            .map(|tombstone| tombstone.deletion_receipt),
+        Some(deletion_receipt(&first))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_key_that_a_start_made_pending_is_finished_by_the_command() -> TestResult {
+    let attempted = executor_attempted(person_store()?, Vec::new())?;
+    let path = attempted.store.path.clone();
+    let entry = Hash::from_bytes([0x55; 32]);
+    attempted
+        .store
+        .sqlite()?
+        .begin_resident_person_key_destruction(
+            PERSON_KEY,
+            ResidentPersonDestructionV1::LogEntry(entry),
+        )?;
+    let file = key_file(|_| Ok(()));
+    let (mut host, key) = dispatched_with(&attempted, &file)?;
+    let destroyed = executor().execute(&key, &mut host).map_err(fail)?;
+    assert_eq!(destroyed.error(), None);
+    assert_eq!(states(&path)?, [(1, Destroyed)]);
+    // The log entry already names the key, so no erasure is handed on.
+    assert_eq!(
+        file.removed(),
+        [ResidentPersonKeyRemovalV1 {
+            key_id: PERSON_KEY,
+            person: actor(),
+            erasure: None,
+        }]
+    );
+    drop(host);
+    let receipt = deletion_receipt(&subject_key_destruction(entry)?);
+    assert_eq!(
+        attempted.store.elo1(&destroyed)?.effect_digest,
+        ErasureReferenceV1::from_digest(*receipt.as_bytes())
+    );
     Ok(())
 }

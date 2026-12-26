@@ -4,8 +4,8 @@
 use pos_core::{
     deletion_receipt, Hash, KeyDestructionRequestV1, KeyIdentityV1, KeyRegistrationV1, KeyRoleV1,
     LocalOwnerEffectV1, LocalOwnerResultBindingV1, OwnerIdV1, PreparedLocalOwnerEffectV1,
-    ResidentKeyRowV1, ResidentPersonErasurePortV1, ResidentPersonErasureStepV1,
-    ResidentPersonKeyRemovalV1, ResidentPersonRecordStateV1,
+    ResidentKeyRowV1, ResidentPersonDestructionV1, ResidentPersonErasurePortV1,
+    ResidentPersonErasureStepV1, ResidentPersonKeyRemovalV1, ResidentPersonRecordStateV1,
 };
 use pos_crypto::subject_key::subject_owner_id;
 
@@ -207,23 +207,61 @@ fn an_erasure_that_does_not_cover_the_key_begins_nothing() -> TestResult {
     on_both!(check_an_erasure_that_does_not_cover)
 }
 
-fn check_another_authorization<S: PersonStore>(store: S, clock: &SetClock) -> TestResult {
+fn check_a_pending_key_keeps_its_authorization<S: PersonStore>(
+    store: S,
+    clock: &SetClock,
+) -> TestResult {
     let store = assigned(store)?;
     let identity = identity(PERSON, 1)?;
-    let local = private(PERSON, 1)?;
+    let first = private(PERSON, 1)?;
     clock.set(10);
-    frozen(&store, &local)?;
-    begin(&store, identity, &local, AUTHORIZATION)?;
+    frozen(&store, &first)?;
+    let begun = begin(&store, identity, &first, AUTHORIZATION)?;
+    let second = private(PERSON, 2)?;
+    clock.set(20);
+    frozen(&store, &second)?;
+    let other = Hash::from_bytes([8; 32]);
+    for erasure in [&first, &second] {
+        assert_eq!(begin(&store, identity, erasure, other)?, begun);
+    }
     assert_eq!(
-        begin(&store, identity, &local, Hash::from_bytes([8; 32])),
-        Err(ResidentKeyStoreErrorV1::Conflict)
+        row(&store)?.reason,
+        Some(ResidentDestructionReasonV1::Erasure(
+            first.record.reference()
+        ))
     );
     Ok(())
 }
 
 #[test]
-fn a_pending_key_is_not_begun_under_another_authorization() -> TestResult {
-    on_both!(check_another_authorization)
+fn a_pending_key_is_finished_under_the_authorization_it_has() -> TestResult {
+    on_both!(check_a_pending_key_keeps_its_authorization)
+}
+
+/// A key that a start made pending names no erasure: the log already names it.
+fn check_a_key_pending_from_the_log<S: PersonStore>(store: S, clock: &SetClock) -> TestResult {
+    let store = assigned(store)?;
+    let identity = identity(PERSON, 1)?;
+    let entry = Hash::from_bytes([5; 32]);
+    let logged = ResidentPersonDestructionV1::LogEntry(entry);
+    store
+        .borrow_mut()
+        .begin_resident_person_key_destruction(KEY, logged)?;
+    let local = private(PERSON, 1)?;
+    clock.set(10);
+    frozen(&store, &local)?;
+    let step = begin(&store, identity, &local, AUTHORIZATION)?;
+    assert_eq!(step.removal.erasure, None);
+    assert_eq!(
+        step.destruction,
+        KeyDestructionRequestV1::new(identity, MATERIAL, entry)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_key_pending_from_the_log_names_no_erasure() -> TestResult {
+    on_both!(check_a_key_pending_from_the_log)
 }
 
 /// A second transaction that fails writes neither the row nor the record, and
@@ -264,5 +302,37 @@ fn a_failed_commit_and_a_damaged_freeze_time_change_nothing() -> TestResult {
     assert_eq!(row(&store)?.state, ResidentKeyStateV1::DestructionPending);
     commit(&store, step.destruction, 1)?;
     assert_eq!(row(&store)?.state, ResidentKeyStateV1::Destroyed);
+    Ok(())
+}
+
+/// An erasure whose freeze time is damaged begins no person key.
+#[test]
+fn a_damaged_freeze_time_begins_no_person_key() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("store.db");
+    let path = path.to_str().ok_or("non-UTF-8 path")?;
+    let clock = SetClock::default();
+    let store = assigned(SqliteStore::open_with_clock(path, Box::new(clock.clone()))?)?;
+    let local = private(PERSON, 1)?;
+    clock.set(10);
+    frozen(&store, &local)?;
+    // Kind 3 holds the freeze times.
+    rusqlite::Connection::open(path)?
+        .execute_batch("UPDATE resident_records SET record = X'ff' WHERE kind = 3")?;
+    let erasure = ResidentPersonDestructionV1::Erasure {
+        request: local.record.reference(),
+        authorization: AUTHORIZATION,
+    };
+    let answered = store
+        .borrow_mut()
+        .begin_resident_person_key_destruction(KEY, erasure);
+    assert_eq!(answered, Err(ResidentKeyStoreErrorV1::Damaged));
+    let active = (
+        ResidentKeyStateV1::Active,
+        ResidentPersonRecordStateV1::Active,
+    );
+    let registry = store.borrow().load_key_registry()?.ok_or("no registry")?;
+    assert_eq!(row(&store)?.state, active.0);
+    assert_eq!(registry.pending_destruction_requests().count(), 0);
     Ok(())
 }
