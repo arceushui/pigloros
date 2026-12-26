@@ -143,7 +143,8 @@ fn frontier_of(cut: [u8; 32]) -> Vec<u8> {
 }
 
 /// The invalidation that commits generation 1 of `child`.
-fn invalidation(child: TimelineId) -> CounterfactualInvalidationCommandV1 {
+#[must_use]
+pub fn invalidation(child: TimelineId) -> CounterfactualInvalidationCommandV1 {
     let frontier = must(RecomputationFrontierBytesV1::try_from_canonical(
         frontier_bytes(),
     ));
@@ -183,7 +184,8 @@ fn invalidation(child: TimelineId) -> CounterfactualInvalidationCommandV1 {
 }
 
 /// A host whose authority admits Forks, which the closed composition refuses.
-fn fork_host(config: StoreConfig) -> ErasureExecutionHostV1 {
+#[must_use]
+pub fn fork_host(config: StoreConfig) -> ErasureExecutionHostV1 {
     let authority: Arc<dyn ErasureCoordinatorAuthorityV1> = Arc::new(ForkTestAuthority::default());
     let coordinator = ErasureReferenceV1::from_digest([30; 32]);
     let composition = must(ErasureCoordinatorCompositionV1::new(authority, coordinator));
