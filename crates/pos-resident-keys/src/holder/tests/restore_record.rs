@@ -299,7 +299,10 @@ fn a_record_that_cant_be_written_or_named_is_reported() -> TestResult {
     let mut holder = town.open(NEW_KEY)?;
     let actions = plan_of(&holder, ResidentFileActionsV1::default());
     holder.begin_start(actions, now())?;
-    assert_eq!(holder.finish_start(), Ok(Some(not_finished)));
+    let unnamed = ResidentStartDoneV1 {
+        record: Some(not_finished),
+    };
+    assert_eq!(holder.finish_start(), Ok(unnamed));
     assert!(!holder.facts().just_restored);
     holder.make_keys()?;
     assert!(unfinished_record_path(&town).exists());
@@ -308,7 +311,7 @@ fn a_record_that_cant_be_written_or_named_is_reported() -> TestResult {
     let mut holder = town.open(NEW_KEY)?;
     let actions = plan_of(&holder, ResidentFileActionsV1::default());
     holder.begin_start(actions, now())?;
-    assert_eq!(holder.finish_start(), Ok(None));
+    assert_eq!(holder.finish_start(), Ok(SAID_NOTHING));
     assert!(!unfinished_record_path(&town).exists());
     Ok(())
 }

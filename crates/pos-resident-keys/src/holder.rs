@@ -169,6 +169,15 @@ impl fmt::Debug for ResidentKeyHolder {
     }
 }
 
+/// What there is to say about a start that is finished.
+#[must_use = "what a start has to say is lost unless the host says it"]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResidentStartDoneV1 {
+    /// Set to [`ResidentKeyErrorV1::RestoreNotFinished`] if the record of a
+    /// restore couldn't get its name. The holder is started all the same.
+    pub record: Option<ResidentKeyErrorV1>,
+}
+
 /// Keys that are marked as handed out, lent to seal and open records. They
 /// can't be taken out.
 pub struct ResidentLentKeys {
@@ -385,15 +394,12 @@ impl ResidentKeyHolder {
     /// now is the holder started. Call it when all store changes of the start
     /// have committed. Before the mark goes, an unfinished restore record
     /// that belongs to the file gets its name, and any other is removed.
-    ///
-    /// Returns [`ResidentKeyErrorV1::RestoreNotFinished`] as its value if
-    /// that record couldn't get its name. The holder is started all the
-    /// same; the value is only there to be said.
+    /// Returns what there is to say about that.
     ///
     /// # Errors
     /// Returns [`ResidentKeyErrorV1::NotStarted`] before [`Self::begin_start`],
     /// [`ResidentKeyErrorV1::Closed`] and the errors of a write.
-    pub fn finish_start(&mut self) -> Result<Option<ResidentKeyErrorV1>> {
+    pub fn finish_start(&mut self) -> Result<ResidentStartDoneV1> {
         let leave = self.starting()?;
         let record = self.names.record;
         let named = restore_record::settle(&self.directory, record, &self.content, &mut self.hook);
@@ -402,7 +408,8 @@ impl ResidentKeyHolder {
         self.commit(next, leave).map(|()| {
             self.phase = Phase::Started;
             self.copies.due_now();
-            named.err().map(|_| ResidentKeyErrorV1::RestoreNotFinished)
+            let record = named.err().map(|_| ResidentKeyErrorV1::RestoreNotFinished);
+            ResidentStartDoneV1 { record }
         })
     }
 

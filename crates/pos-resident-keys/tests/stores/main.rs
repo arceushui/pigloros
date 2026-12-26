@@ -1114,7 +1114,7 @@ impl<D: Database> Town<D> {
         if stop == Stop::Repeats {
             return Ok(plan);
         }
-        self.holder()?.finish_start()?;
+        assert_eq!(self.holder()?.finish_start()?.record, None);
         Ok(plan)
     }
 

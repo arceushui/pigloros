@@ -173,7 +173,7 @@ fn a_start_has_two_file_steps_in_their_order() -> TestResult {
     let (_, left) = holder.begin_start(plan_of(&holder, actions), now())?;
     assert_eq!(left, ResidentStartLeftV1::default());
     assert_eq!(holder.make_keys(), Err(ResidentKeyErrorV1::NotStarted));
-    holder.finish_start()?;
+    assert_eq!(holder.finish_start()?, SAID_NOTHING);
     let facts = holder.facts();
     assert!(!facts.just_restored);
     let fact = |id| facts.keys.iter().find(|key| key.key_id == id);
