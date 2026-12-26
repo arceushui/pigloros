@@ -84,8 +84,8 @@ pub struct ResidentStartPlanV1 {
     pub store: ResidentStartActionsV1,
     pub with_registry: Vec<ResidentRegistryActionV1>,
     pub revoke: Vec<ResidentRevocationV1>,
-    /// The erasures noted to be repeated that the Local Principal record
-    /// lets someone ask for.
+    /// The erasures still noted to be repeated, by this start or an earlier
+    /// one, that the Local Principal record lets someone ask for.
     pub askable: Vec<ErasureReferenceV1>,
     /// The noted erasures that have been repeated: the store ends their notes.
     pub repeated: Vec<ErasureReferenceV1>,
@@ -438,17 +438,14 @@ impl<'a> Check<'a> {
             .copied()
             .collect();
         let rows = self.row_actions(&named);
-        let (repeats, repeated) = if holder == ResidentHolderV1::Gateway {
-            (self.repeats(), self.ended_repeats())
+        let (repeats, repeated, askable) = if holder == ResidentHolderV1::Gateway {
+            let repeats = self.repeats();
+            let repeated = self.ended_repeats();
+            let askable = self.askable(&repeats, &repeated);
+            (repeats, repeated, askable)
         } else {
-            (Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), Vec::new())
         };
-        let actors: BTreeSet<&EntityId> = self.store.principal_actors.iter().collect();
-        let askable = repeats
-            .iter()
-            .filter(|note| actors.contains(&note.identity.person))
-            .map(|note| note.identity.request)
-            .collect();
         let (revoke, withdrawn) = self.permissions(&log);
         let times = self.facts.log.iter().map(|fact| fact.entry.time);
         ResidentStartPlanV1 {
@@ -598,6 +595,24 @@ impl<'a> Check<'a> {
             .iter()
             .filter_map(|fact| repeat_of(&fact.entry))
             .filter(|note| known.insert(note.identity.request) && !self.repeated(note, None))
+            .collect()
+    }
+
+    /// The erasures whose notes stay after this start, those of `new`
+    /// included, and whose person the Local Principal record names.
+    fn askable(
+        &self,
+        new: &[ResidentRepeatNoteV1],
+        ended: &[ErasureReferenceV1],
+    ) -> Vec<ErasureReferenceV1> {
+        let actors: BTreeSet<&EntityId> = self.store.principal_actors.iter().collect();
+        let ended: BTreeSet<&ErasureReferenceV1> = ended.iter().collect();
+        let noted = self.store.repeats.iter().map(|repeat| &repeat.note);
+        noted
+            .filter(|note| !ended.contains(&note.identity.request))
+            .chain(new)
+            .filter(|note| actors.contains(&note.identity.person))
+            .map(|note| note.identity.request)
             .collect()
     }
 

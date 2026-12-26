@@ -1061,6 +1061,43 @@ fn holding(erasure: ResidentStoredErasureV1) -> ResidentStartFactsV1 {
 }
 
 #[test]
+fn a_noted_erasure_stays_askable_at_each_start_until_it_is_repeated() -> TestResult {
+    let facts = ResidentFileFactsV1 {
+        log: vec![logged(10, erased(1, 0x66, Vec::new())?, true)],
+        ..file()
+    };
+    let request = identity(1, 0x66)?.request;
+    let mut store = store();
+    store.principal_actors = vec![entity(0x66)];
+
+    let first = plan(facts.clone(), &store)?;
+    assert_eq!(first.askable, [request]);
+    // The host stops before anyone asks: the store holds only the note.
+    store.repeats = first
+        .store
+        .repeats
+        .into_iter()
+        .map(|note| ResidentRepeatV1 {
+            note,
+            frozen_then: Vec::new(),
+        })
+        .collect();
+    let second = plan(facts.clone(), &store)?;
+    assert!(second.store.repeats.is_empty());
+    assert!(second.repeated.is_empty());
+    assert_eq!(second.askable, [request]);
+
+    store.erasures = vec![ResidentStoredErasureV1 {
+        receipt: true,
+        ..frozen(2, 0x66, Some(20))?
+    }];
+    let third = plan(facts, &store)?;
+    assert_eq!(third.repeated, [request]);
+    assert!(third.askable.is_empty());
+    Ok(())
+}
+
+#[test]
 fn an_erasure_that_a_later_one_repeated_is_not_asked_for_again() -> TestResult {
     let first = logged(10, erased(1, 0x66, Vec::new())?, true);
     let second = logged(20, erased(2, 0x66, Vec::new())?, true);
