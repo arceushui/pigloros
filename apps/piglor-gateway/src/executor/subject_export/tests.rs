@@ -7,7 +7,7 @@ use std::{cell::Cell, fmt::Debug, io::Write};
 use pos_core::{
     ErasureContainmentGateV1, ErasureRecoveryLimitsV1, ErasureReferenceV1, ErasureReplayClaimV1,
     EventStore, GatewayModeBindingHostV1, GatewayModeProfileRefV1, GatewayRevisionKindV1,
-    GatewayRevisionStateV1, GatewayRevisionTombstoneV1,
+    GatewayRevisionStateV1, GatewayRevisionTombstoneV1, Hash,
 };
 use pos_runtime::{
     decode_export_events_member_v1, decode_export_manifest_v1, decode_export_revision_member_v1,
@@ -583,17 +583,15 @@ fn assert_pinned_unavailable(claim: &ExportClaimV1, id: TimelineId, head: u64) {
     );
 }
 
-/// A `SQLite` host whose store holds a root of `actor` and a Fork of it that
-/// `other` owns, with one Event of `other`; the host APIs give a Fork its
-/// parent's owner, so only a store seeded before the host opens can hold it.
-fn foreign_fork_host(
+/// A bound `SQLite` host over a store that `seed` filled before the host
+/// opened, and what `seed` returned.
+fn seeded_export_host<T>(
     directory: &tempfile::TempDir,
-    actor: EntityId,
-    other: EntityId,
-) -> (ErasureExecutionHostV1, TimelineId) {
+    seed: impl FnOnce(&mut SqliteStore) -> T,
+) -> (ErasureExecutionHostV1, T) {
     let path = directory
         .path()
-        .join("foreign.db")
+        .join("seeded.db")
         .to_str()
         .ok_or("temporary path is not UTF-8")
         .must()
@@ -603,14 +601,7 @@ fn foreign_fork_host(
         .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
         .must();
     bind_test_store(&mut store, GatewayModeProfileIdV1::Local).must();
-    let root = store
-        .create_timeline_with_meta(TimelineMeta::root_owned("r", actor))
-        .must()
-        .id();
-    let meta = TimelineMeta::forked_from_owned(root, Seq::ZERO, "f", other);
-    let fork = store.create_timeline_with_meta(meta).must().id();
-    let draft = EventDraft::new(other, Kind::new("note"), CanonicalBytes::from_vec(vec![1]));
-    store.append(fork, &[draft]).must();
+    let seeded = seed(&mut store);
     drop(store);
     let host = open_recovered_erasure_host(
         StoreConfig::Sqlite { path },
@@ -619,7 +610,95 @@ fn foreign_fork_host(
     )
     .must();
     let host = test_attach_host(host, &test_binding(GatewayModeProfileIdV1::Local, []));
-    (host, fork)
+    (host, seeded)
+}
+
+/// A host whose store holds a root of `actor` and a Fork of it that `other`
+/// owns, with one Event of `other`; the host APIs give a Fork its parent's
+/// owner, so only a seeded store can hold it.
+fn foreign_fork_host(
+    directory: &tempfile::TempDir,
+    actor: EntityId,
+    other: EntityId,
+) -> (ErasureExecutionHostV1, TimelineId) {
+    seeded_export_host(directory, |store| {
+        let root = store
+            .create_timeline_with_meta(TimelineMeta::root_owned("r", actor))
+            .must()
+            .id();
+        let meta = TimelineMeta::forked_from_owned(root, Seq::ZERO, "f", other);
+        let fork = store.create_timeline_with_meta(meta).must().id();
+        let draft = EventDraft::new(other, Kind::new("note"), CanonicalBytes::from_vec(vec![1]));
+        store.append(fork, &[draft]).must();
+        fork
+    })
+}
+
+/// The parent's chain hash at the Fork point and the exported Fork member,
+/// over a parent whose first Event, another entity's, holds `hidden`. The
+/// Fork has one Event of another entity, and every ID in its member is fixed.
+fn fork_member_over_hidden_event(hidden: u8) -> (Hash, Vec<u8>) {
+    let directory = tempfile::tempdir().must();
+    let fixed = |seed| TimelineId::from_ulid(Ulid::from_bytes([seed; 16]));
+    let actor = EntityId::from_ulid(Ulid::from_bytes([0x0a; 16]));
+    let (mut host, hash) = seeded_export_host(&directory, |store| {
+        let note = |entity, byte| {
+            EventDraft::new(
+                entity,
+                Kind::new("note"),
+                CanonicalBytes::from_vec(vec![byte]),
+            )
+        };
+        let mut root = TimelineMeta::root_owned("r", actor);
+        root.id = fixed(0x21);
+        let root = store.create_timeline_with_meta(root).must().id();
+        let parent = [
+            note(EntityId::new(), hidden),
+            note(actor, 2),
+            note(actor, 3),
+        ];
+        store.append(root, &parent).must();
+        let at = Seq::from_u64(3);
+        let mut fork = TimelineMeta::forked_from_owned(root, at, "f", actor);
+        fork.id = fixed(0x22);
+        let fork = store.create_timeline_with_meta(fork).must().id();
+        store.append(fork, &[note(EntityId::new(), 4)]).must();
+        store.chain_hash_at(root, at).must()
+    });
+    let admitted = export_ok(admit_export(
+        &mut host,
+        &fresh_export_commit(actor, "k-1", EVENTS),
+        &export_admission_of(ExportLimitsV1::SERVED),
+    ))
+    .must();
+    assert_eq!(pinned_ids(&admitted.claim), [fixed(0x21), fixed(0x22)]);
+    let bytes = export_ok(member_bytes_of(&mut host, actor, admitted.export_id, 2)).must();
+    (hash, bytes)
+}
+
+/// Two parents that differ only in one hidden Event give the same Fork
+/// member bytes, so the member cannot test a guess about that Event.
+#[test]
+fn the_fork_member_does_not_depend_on_hidden_parent_events() {
+    let (first_hash, first) = fork_member_over_hidden_event(1);
+    let (second_hash, second) = fork_member_over_hidden_event(9);
+    assert_ne!(first_hash, second_hash);
+    // `EXE2`: version 1, the Fork, its owner, the parent, the Fork point 3,
+    // head 1 and one row withheld as another entity's.
+    let expected = [
+        &[0x88, 0x64][..],
+        b"EXE2",
+        &[0x01, 0x50],
+        &[0x22; 16],
+        &[0x50],
+        &[0x0a; 16],
+        &[0x50],
+        &[0x21; 16],
+        &[0x03, 0x01, 0x81, 0x83, 0x01, 0x01, 0x02],
+    ]
+    .concat();
+    assert_eq!(first, expected);
+    assert_eq!(second, expected);
 }
 
 /// A descendant Fork of another owner is in the cut, its owner is closed in
@@ -855,10 +934,10 @@ fn an_empty_timeline_is_a_readable_member_without_rows() {
         .map_err(|error| error.to_string())
         .must();
     assert!(decoded.rows.is_empty());
-    // The `EXE1` of an owned root with head 0 is 46 bytes: the array head,
-    // the magic, the version, two IDs, three nulls, the head, a null and an
-    // empty array.
-    assert_eq!(bytes.len(), 46);
+    // The `EXE2` of an owned root with head 0 is 45 bytes: the array head,
+    // the magic, the version, two IDs, two nulls, the head and an empty
+    // array.
+    assert_eq!(bytes.len(), 45);
 }
 
 /// P30: the member count and the encoded total are refused at their bound
@@ -870,7 +949,7 @@ fn the_member_count_and_the_encoded_total_refuse_past_their_bound() {
     owned_root(&mut host, actor, 0);
     let one = ExportLimitsV1 {
         data_members: 1,
-        bytes: 46,
+        bytes: 45,
         ..ExportLimitsV1::SERVED
     };
     let none = export_admission_of(ExportLimitsV1 {
@@ -885,14 +964,14 @@ fn the_member_count_and_the_encoded_total_refuse_past_their_bound() {
         )),
         "Gateway(ExportBuildTooLarge { maximum: 0 })"
     );
-    let short = export_admission_of(ExportLimitsV1 { bytes: 45, ..one });
+    let short = export_admission_of(ExportLimitsV1 { bytes: 44, ..one });
     assert_eq!(
         refusal_text(admit_export(
             &mut host,
             &fresh_export_commit(actor, "k-1", EVENTS),
             &short
         )),
-        "Gateway(ExportBuildTooLarge { maximum: 45 })"
+        "Gateway(ExportBuildTooLarge { maximum: 44 })"
     );
     assert!(!export_ok(export_timeline_recorded(&mut host)).must());
     export_ok(admit_export(
