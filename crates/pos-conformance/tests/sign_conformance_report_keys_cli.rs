@@ -19,7 +19,8 @@ use pos_core::{
     LocalErasureSignerIdentityV1,
 };
 use pos_store::trust_policy_registry::{
-    DeploymentTrustPolicyRegistryV1, GatewayEpf1TrustRequestV1, OperatorReleaseTrustV1,
+    DeploymentClockV1, DeploymentTrustPolicyRegistryV1, GatewayEpf1TrustRequestV1,
+    OperatorReleaseTrustV1,
 };
 use rustix::fs::{Mode, OFlags};
 use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
@@ -852,6 +853,7 @@ fn the_trust_state_store_takes_a_record_with_bundle_roots_and_its_successors() -
             "owner-trust".to_owned(),
             operator.public_key,
             *blake3::hash(&genesis).as_bytes(),
+            DeploymentClockV1::Local,
         )
     };
     let state = sandbox.path("trust-state.db");

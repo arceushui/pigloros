@@ -94,6 +94,8 @@ rand = "0.10"
 zeroize = "1.9"
 httparse = { version = "=1.10.1", default-features = false }
 base64 = { version = "=0.23.1", default-features = false }
+# ADR-150 texts typed by hand (Bech32m).
+bech32 = { version = "=0.12.0", default-features = false }
 p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa"] }
 getrandom = "=0.4.4"
 # ADR-110 Windows shim; non-Windows consumers do not inherit this dependency.
@@ -148,7 +150,7 @@ tempfile = "3"
 # wasm-tools release (wasmparser 0.258) that builds the guest fixtures.
 wat = "=1.264.0"
 wit-parser = { version = "=0.264.0", default-features = false }
-jsonschema = { version = "=0.66.1", default-features = false }
+jsonschema = { version = "=0.67.0", default-features = false }
 
 # Data files
 toml = "1.1"
