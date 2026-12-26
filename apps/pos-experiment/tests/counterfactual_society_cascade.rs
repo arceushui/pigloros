@@ -17,37 +17,42 @@
 use std::error::Error;
 use std::fs;
 use std::net::{SocketAddr, TcpStream};
+use std::num::{NonZeroU64, NonZeroU8};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
 use pos_conformance::counterfactual::plan::{
-    CounterfactualPlanV1, FrozenArtifactDescriptorV1, PlanExecutionProfileRefV1,
-    PlanTrustPolicyRefV1,
+    CounterfactualPlanContractErrorV1, CounterfactualPlanV1, FrozenArtifactDescriptorV1,
+    PlanExecutionProfileRefV1, PlanTrustPolicyRefV1,
 };
 use pos_conformance::counterfactual::result::CounterfactualResultV1;
-use pos_conformance::counterfactual::{InterventionOperationV1, InterventionV1};
+use pos_conformance::counterfactual::{InterventionContractErrorV1, InterventionV1};
 use pos_conformance::{
     draft_execution_profile_bytes_v1, draft_trust_policy_snapshot_bytes_v1, ExecutionProfileV1,
-    ReplayClaimV1, TrustPolicySnapshotV1, UnknownEdgePolicyV1,
+    TrustPolicySnapshotV1,
 };
 use pos_core::{
-    factual_classification_bundle_digest, fork_ancestry, AppendDedupKey, AppendDedupScope,
-    AppendIdentity, ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1,
-    ArtifactStateV1, ArtifactTransitionRuleV1, AuthorityTrustRootSealV1, CanonicalBytes, CoreError,
-    CounterfactualDependencyReadPortV1, CounterfactualDependencyRecordingPortV1,
-    CounterfactualFactsV1, CounterfactualStoreErrorV1, CounterfactualStorePortV1,
-    DependencyEdgeRecordV1, DependencyNodeRecordV1, DependencyPageRequestV1, DependencyPageV1,
-    EntityId, ErasureArtifactClassV1, ErasureContainmentGateV1, ErasureReferenceV1,
-    ErasureReplayClaimV1, Event, EventDraft, EventStore, FactualHeadV1, FactualPrefixReadPortV1,
-    ForkGenerationV1, Hash, Kind, PipelineAttemptIdV1, PipelineEvidenceRefV1,
-    PipelineSecurityRevisionsV1, RegisteredArtifactV1, ReplayClaimEvaluationV1,
-    ReplayClaimEvaluatorV1, Seq, SeqRange, TimelineId, TimelineMeta,
+    fork_ancestry, AppendDedupKey, AppendDedupScope, AppendIdentity, ArtifactClaimInputV1,
+    ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactStateV1, ArtifactTransitionRuleV1,
+    AuthorityTrustRootSealV1, CanonicalBytes, CounterfactualDependencyReadPortV1,
+    CounterfactualDependencyRecordingPortV1, CounterfactualFactsV1, CounterfactualStoreErrorV1,
+    CounterfactualStorePortV1, DependencyEdgeRecordV1, DependencyNodeRecordV1,
+    DependencyPageRequestV1, DependencyPageV1, EntityId, ErasureArtifactClassV1,
+    ErasureContainmentGateV1, ErasureReferenceV1, ErasureReplayClaimV1, Event, EventDraft,
+    EventStore, FactualHeadV1, FactualPrefixReadPortV1, ForkGenerationV1, Hash, Kind,
+    PipelineAttemptIdV1, PipelineEvidenceRefV1, PipelineSecurityRevisionsV1, RegisteredArtifactV1,
+    ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, Seq, SeqRange, TimelineId, TimelineMeta,
+};
+use pos_experiment::society_scenario::{
+    society_intervention_v1, society_plan_v1, SocietyForkPointV1, SocietyInterventionValuesV1,
+    SocietyPlanVariantV1, SocietyScenarioV1, SOCIETY_COMPOSITION_DIGEST_V1, SOCIETY_ROOM_DIGEST_V1,
+    SOCIETY_ROOM_ID_V1,
 };
 use pos_plugin_society::{
-    decode_signal, SocietyArea, SocietyAreaDriver, SocietyAreaPlugin, AREA_A_INTERVENTION_FIELD,
-    AREA_A_INTERVENTION_SCHEMA_ID, AREA_B_REACTION_VALUE, AREA_C_REACTION_VALUE,
+    decode_signal, AREA_A_INTERVENTION_FIELD, AREA_A_INTERVENTION_SCHEMA_ID, AREA_B_REACTION_VALUE,
+    AREA_C_REACTION_VALUE,
 };
 use pos_runtime::counterfactual::coordinator::{
     CounterfactualAdmissionErrorV1, CounterfactualAdmissionRequestV1, CounterfactualCoordinatorV1,
@@ -86,9 +91,6 @@ const BOUNDS: DependencyGraphBoundsV1 = DependencyGraphBoundsV1 {
     max_nodes: 5_000,
     max_edges: 5_000,
 };
-const ROOM_ID: &str = "room.society";
-const ROOM_DIGEST: [u8; 32] = [2; 32];
-const COMPOSITION_DIGEST: [u8; 32] = [6; 32];
 const REVOCATION_EPOCH: u64 = 7;
 const ERASURE_EPOCH: u64 = 8;
 const FRONTIER_ID: [u8; 16] = [0x81; 16];
@@ -100,11 +102,8 @@ const EVALUATOR: [u8; 32] = [0xa2; 32];
 const CUT_PASSES: usize = 2;
 /// Recomputation Ticks, and factual Ticks after the cut.
 const TICKS: usize = 4;
-
-/// The assigned value of the ordinary Fork, in micro-units.
-const ORDINARY_MICRO: i64 = 250_000;
-/// The assigned value of the adversarial Fork, in micro-units.
-const ADVERSARIAL_MICRO: i64 = 750_000;
+const FIRST_ID: NonZeroU8 = NonZeroU8::MIN;
+const SECOND_ID: NonZeroU8 = NonZeroU8::MIN.saturating_add(1);
 
 /// The signal values of areas A, B and C in one Tick.
 type TickValues = [f64; 3];
@@ -209,27 +208,6 @@ fn entity() -> EntityId {
     EntityId::from_ulid(Ulid::from(9_u128))
 }
 
-/// The three area Plugins. Owner IDs derive from policy identity, name and
-/// rank, not `PluginId`, so every registry of the area Drivers derives the same
-/// ones.
-fn area_plugins() -> [SocietyAreaPlugin; 3] {
-    SocietyArea::all().map(SocietyAreaPlugin::new)
-}
-
-fn registry(
-    gate: &Arc<ErasureContainmentGateV1>,
-    plugins: &[SocietyAreaPlugin; 3],
-) -> TestResult<PluginRegistry> {
-    let mut registry =
-        PluginRegistry::new().with_erasure_gate(Arc::<ErasureContainmentGateV1>::clone(gate));
-    for (plugin, area) in plugins.iter().zip(SocietyArea::all()) {
-        let driver = SocietyAreaDriver::new(area, entity());
-        registry.register_generated(plugin, None, Some(Box::new(driver)))?;
-    }
-    registry.compose_non_participant_drivers()?;
-    Ok(registry)
-}
-
 /// Step the area Drivers over the history and return the head they observed.
 fn step_head<B: Backend>(store: &B, registry: &mut PluginRegistry) -> TestResult<Seq> {
     let events = store.read(root_id(), SeqRange::all())?;
@@ -299,10 +277,14 @@ fn seeded_store<B: Backend>(gate: &Arc<ErasureContainmentGateV1>) -> TestResult<
     Ok(store)
 }
 
-fn factual_history<B: Backend>(plugins: &[SocietyAreaPlugin; 3]) -> TestResult<History<B>> {
+fn scenario() -> SocietyScenarioV1 {
+    SocietyScenarioV1::new(entity())
+}
+
+fn factual_history<B: Backend>(scenario: &SocietyScenarioV1) -> TestResult<History<B>> {
     let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
     let mut store = seeded_store::<B>(&gate)?;
-    let mut factual = registry(&gate, plugins)?;
+    let mut factual = scenario.registry(Arc::<ErasureContainmentGateV1>::clone(&gate))?;
     let cut = run_passes(&mut store, &mut factual, CUT_PASSES)?;
     run_passes(&mut store, &mut factual, TICKS)?;
     Ok(History { store, gate, cut })
@@ -340,76 +322,13 @@ fn exact_evaluation() -> TestResult<ReplayClaimEvaluationV1> {
     )?)
 }
 
-/// The two counterfactual variants: the plan differs only in the value.
-#[derive(Clone, Copy)]
-enum Variant {
-    Ordinary,
-    Adversarial,
-}
-
-impl Variant {
-    const fn value_micro(self) -> i64 {
-        match self {
-            Self::Ordinary => ORDINARY_MICRO,
-            Self::Adversarial => ADVERSARIAL_MICRO,
-        }
-    }
-
-    const fn area_a_value(self) -> f64 {
-        match self {
-            Self::Ordinary => 0.25,
-            Self::Adversarial => 0.75,
-        }
-    }
-}
-
-/// The value bytes the host holds, resolved by their digest.
-struct Values(Vec<Vec<u8>>);
-
-impl CounterfactualInterventionValueReadPortV1 for Values {
-    fn value_bytes(&self, value_digest: &[u8; 32]) -> Result<Option<Vec<u8>>, CoreError> {
-        Ok(self
-            .0
-            .iter()
-            .find(|value| intervention_value_digest_of_bytes_v1(value) == *value_digest)
-            .cloned())
-    }
-}
-
-/// The values of both variants.
-fn scenario_values() -> Values {
-    Values(
-        [ORDINARY_MICRO, ADVERSARIAL_MICRO]
-            .map(intervention_value_cbor_v1)
-            .into(),
-    )
-}
-
-fn intervention(id: u8, effective_tick: u64, value_digest: [u8; 32]) -> InterventionV1 {
-    InterventionV1 {
-        intervention_id: [id; 16],
-        target_schema_id: AREA_A_INTERVENTION_SCHEMA_ID,
-        target_entity_id: "body".to_owned(),
-        target_field: AREA_A_INTERVENTION_FIELD.to_owned(),
-        operation: InterventionOperationV1::AssignValue,
-        value_digest,
-        effective_tick,
-        ordinal: 0,
-        principal_id: "principal:operator".to_owned(),
-        capability: "intervene".to_owned(),
-        consent_epoch: 3,
-        consent_decision_digest: [4; 32],
-        rationale: "what if".to_owned(),
-        provenance_digest: [6; 32],
-    }
-}
-
 /// The plan and the host records it binds.
 struct Host {
     plan: CounterfactualPlanV1,
     profile: ExecutionProfileV1,
     snapshot: TrustPolicySnapshotV1,
     claim: ReplayClaimEvaluationV1,
+    values: SocietyInterventionValuesV1,
 }
 
 fn execution_profile() -> TestResult<ExecutionProfileV1> {
@@ -422,9 +341,22 @@ fn trust_snapshot() -> TestResult<TrustPolicySnapshotV1> {
     Ok(TrustPolicySnapshotV1::from_canonical_cbor(&bytes)?)
 }
 
-fn host(cut: FactualHeadV1, variant: Variant) -> TestResult<Host> {
-    let plan = sealed_plan(cut, variant, &execution_profile()?, &trust_snapshot()?)?;
-    host_for(plan)
+fn fork_point(cut: FactualHeadV1) -> TestResult<SocietyForkPointV1> {
+    let ticks = NonZeroU64::new(u64::try_from(TICKS)?).ok_or("no Ticks")?;
+    Ok(SocietyForkPointV1 {
+        parent: root_id(),
+        cut,
+        parent_cut_digest: [4; 32],
+        ticks,
+        execution_profile: PlanExecutionProfileRefV1::from_execution_profile_v1(
+            &execution_profile()?,
+        )?,
+        trust_policy: PlanTrustPolicyRefV1::from_trust_policy_snapshot_v1(&trust_snapshot()?)?,
+    })
+}
+
+fn host(cut: FactualHeadV1, variant: SocietyPlanVariantV1) -> TestResult<Host> {
+    host_for(variant.plan(&fork_point(cut)?)?)
 }
 
 /// The host records around an already sealed plan.
@@ -436,55 +368,8 @@ fn host_for(plan: CounterfactualPlanV1) -> TestResult<Host> {
         profile,
         snapshot,
         claim: exact_evaluation()?,
+        values: SocietyInterventionValuesV1::of_variants(),
     })
-}
-
-fn sealed_plan(
-    cut: FactualHeadV1,
-    variant: Variant,
-    profile: &ExecutionProfileV1,
-    snapshot: &TrustPolicySnapshotV1,
-) -> TestResult<CounterfactualPlanV1> {
-    let digest = intervention_value_digest_v1(variant.value_micro());
-    let interventions = vec![intervention(1, cut.tick + 1, digest)];
-    plan_with(cut, interventions, profile, snapshot)
-}
-
-fn plan_with(
-    cut: FactualHeadV1,
-    interventions: Vec<InterventionV1>,
-    profile: &ExecutionProfileV1,
-    snapshot: &TrustPolicySnapshotV1,
-) -> TestResult<CounterfactualPlanV1> {
-    let first_tick = cut.tick + 1;
-    let mut plan = CounterfactualPlanV1 {
-        plan_id: [1; 16],
-        room_id: ROOM_ID.to_owned(),
-        room_digest: ROOM_DIGEST,
-        parent_timeline_id: root_id().inner().to_bytes(),
-        parent_cut_seq: cut.last_seq.as_u64(),
-        parent_cut_tick: cut.tick,
-        parent_cut_digest: [4; 32],
-        first_tick,
-        horizon_tick: first_tick + u64::try_from(TICKS - 1)?,
-        interventions,
-        exogenous_descriptors: Vec::new(),
-        fixed_policy_descriptors: Vec::new(),
-        classification_bundle_digest: *factual_classification_bundle_digest().as_bytes(),
-        unknown_edge_policy: UnknownEdgePolicyV1::Reject,
-        execution_profile: PlanExecutionProfileRefV1::from_execution_profile_v1(profile)?,
-        trust_policy: PlanTrustPolicyRefV1::from_trust_policy_snapshot_v1(snapshot)?,
-        plugin_composition_digest: COMPOSITION_DIGEST,
-        scheduler_digest: [7; 32],
-        numeric_profile_digest: [8; 32],
-        budget_digest: [9; 32],
-        failure_policy_digest: [10; 32],
-        replay_claim: ReplayClaimV1::Exact,
-        previous_plan_digest: None,
-        plan_digest: [0; 32],
-    };
-    plan.plan_digest = plan.digest()?;
-    Ok(plan)
 }
 
 const fn generation() -> ForkGenerationV1 {
@@ -504,20 +389,20 @@ struct Fork<B> {
 /// A registry restored over the history through the cut, with that prefix.
 fn restored<B: Backend>(
     history: &History<B>,
-    plugins: &[SocietyAreaPlugin; 3],
+    scenario: &SocietyScenarioV1,
 ) -> TestResult<(PluginRegistry, Vec<Event>)> {
     let through = history.cut.last_seq;
     let range = SeqRange::bounded(Seq::from_u64(1), through);
     let prefix = history.store.read(root_id(), range)?;
-    let mut registry = registry(&history.gate, plugins)?;
+    let mut registry = scenario.registry(Arc::<ErasureContainmentGateV1>::clone(&history.gate))?;
     let segment = TimelineHistorySegment::new(root_id(), through);
     registry.restore_driver_state(&[segment], &prefix)?;
     Ok((registry, prefix))
 }
 
-fn fork<B: Backend>(plugins: &[SocietyAreaPlugin; 3]) -> TestResult<Fork<B>> {
-    let mut history = factual_history::<B>(plugins)?;
-    let (registry, prefix) = restored(&history, plugins)?;
+fn fork<B: Backend>(scenario: &SocietyScenarioV1) -> TestResult<Fork<B>> {
+    let mut history = factual_history::<B>(scenario)?;
+    let (registry, prefix) = restored(&history, scenario)?;
     let through = history.cut.last_seq;
     history.store.create_timeline_with_meta(TimelineMeta {
         id: fork_id(),
@@ -554,9 +439,8 @@ fn recompute<B: Backend>(
         cut.last_seq,
         fork.prefix.clone(),
     );
-    let values = scenario_values();
-    let derivation = published(&mut stager, &values, store, &host.plan)?;
-    let admitted = admit_and_recompute(store, host, (&mut stager, &values), derivation)?;
+    let derivation = published(&mut stager, &host.values, store, &host.plan)?;
+    let admitted = admit_and_recompute(store, host, &mut stager, derivation)?;
     read_back(&*store, &host.plan, cut.last_seq, admitted)
 }
 
@@ -570,7 +454,7 @@ struct Admitted {
 fn admit_and_recompute<B: Backend>(
     store: &mut B,
     host: &Host,
-    (stager, values): (&mut RegistryBackedStagerV1<'_>, &Values),
+    stager: &mut RegistryBackedStagerV1<'_>,
     derivation: CounterfactualFrontierDerivationV1,
 ) -> TestResult<Admitted> {
     let published_graph = derivation.frontier.dependency_graph_digest;
@@ -580,7 +464,7 @@ fn admit_and_recompute<B: Backend>(
         &Authority,
         &mut Precomputed(derivation),
         stager,
-        values,
+        &host.values,
         &mut GenericForksOnlyV1,
     )?;
     let request = CounterfactualSuffixRequestV1 {
@@ -591,7 +475,12 @@ fn admit_and_recompute<B: Backend>(
         evaluator_identity_digest: EVALUATOR,
     };
     Ok(Admitted {
-        run: coordinator.recompute_suffix(&request, stager, values, &mut GenericForksOnlyV1)?,
+        run: coordinator.recompute_suffix(
+            &request,
+            stager,
+            &host.values,
+            &mut GenericForksOnlyV1,
+        )?,
         published_graph,
         observation: receipt.declared_observation_digest(),
     })
@@ -617,7 +506,7 @@ fn read_back<B: Backend>(
 /// The frontier the dry run derives, with its facts published on the Fork.
 fn published<B: Backend>(
     stager: &mut RegistryBackedStagerV1<'_>,
-    values: &Values,
+    values: &SocietyInterventionValuesV1,
     store: &mut B,
     plan: &CounterfactualPlanV1,
 ) -> TestResult<CounterfactualFrontierDerivationV1> {
@@ -628,7 +517,7 @@ fn published<B: Backend>(
 
 fn dry_run<B: Backend>(
     stager: &mut RegistryBackedStagerV1<'_>,
-    values: &Values,
+    values: &SocietyInterventionValuesV1,
     store: &B,
     plan: &CounterfactualPlanV1,
 ) -> TestResult<CounterfactualFrontierDerivationV1> {
@@ -669,9 +558,9 @@ fn admission_request(host: &Host) -> CounterfactualAdmissionRequestV1<'_> {
         execution_profile: &host.profile,
         trust_policy: &host.snapshot,
         preflight: CounterfactualHostPreflightV1 {
-            room_id: ROOM_ID,
-            room_digest: ROOM_DIGEST,
-            plugin_composition_digest: COMPOSITION_DIGEST,
+            room_id: SOCIETY_ROOM_ID_V1,
+            room_digest: SOCIETY_ROOM_DIGEST_V1,
+            plugin_composition_digest: SOCIETY_COMPOSITION_DIGEST_V1,
             frozen_artifacts: &AllPresent,
             replay_claim: &host.claim,
         },
@@ -753,27 +642,35 @@ fn assert_cascade_edges(
     Ok(())
 }
 
+/// Area A's signal value in a Fork of the variant.
+const fn area_a_value(variant: SocietyPlanVariantV1) -> f64 {
+    match variant {
+        SocietyPlanVariantV1::Ordinary => 0.25,
+        SocietyPlanVariantV1::Adversarial => -0.75,
+    }
+}
+
 fn run_variant<B: Backend>(
-    plugins: &[SocietyAreaPlugin; 3],
-    variant: Variant,
+    scenario: &SocietyScenarioV1,
+    variant: SocietyPlanVariantV1,
 ) -> TestResult<Recomputed> {
-    let mut fork = fork::<B>(plugins)?;
+    let mut fork = fork::<B>(scenario)?;
     let host = host(fork.history.cut, variant)?;
     let (recomputed, graph) = recompute(&mut fork, &host)?;
     assert_eq!(recomputed.run.failure, None);
-    assert_eq!(recomputed.values, cascade(variant.area_a_value()));
+    assert_eq!(recomputed.values, cascade(area_a_value(variant)));
     assert_eq!(recomputed.recorded_graph, recomputed.published_graph);
     assert_cascade_edges(&graph, &fork.registry, host.plan.first_tick)?;
     Ok(recomputed)
 }
 
 fn the_cascade_differs_between_the_factual_and_both_forks<B: Backend>() -> TestResult {
-    let plugins = area_plugins();
-    let history = factual_history::<B>(&plugins)?;
+    let scenario = scenario();
+    let history = factual_history::<B>(&scenario)?;
     let factual = tick_values(&history.store, root_id(), history.cut.last_seq)?;
     assert_eq!(factual, vec![[0.0; 3]; TICKS]);
-    let ordinary = run_variant::<B>(&plugins, Variant::Ordinary)?;
-    let adversarial = run_variant::<B>(&plugins, Variant::Adversarial)?;
+    let ordinary = run_variant::<B>(&scenario, SocietyPlanVariantV1::Ordinary)?;
+    let adversarial = run_variant::<B>(&scenario, SocietyPlanVariantV1::Adversarial)?;
     assert_ne!(ordinary.values, factual);
     assert_ne!(adversarial.values, factual);
     assert_ne!(ordinary.values, adversarial.values);
@@ -797,8 +694,8 @@ fn the_variants_plans_differ_only_in_the_intervention_value() -> TestResult {
         tick: 2,
         last_seq: Seq::from_u64(7),
     };
-    let ordinary = host(cut, Variant::Ordinary)?.plan;
-    let mut adversarial = host(cut, Variant::Adversarial)?.plan;
+    let ordinary = host(cut, SocietyPlanVariantV1::Ordinary)?.plan;
+    let mut adversarial = host(cut, SocietyPlanVariantV1::Adversarial)?.plan;
     assert_ne!(adversarial, ordinary);
     adversarial.interventions[0].value_digest = ordinary.interventions[0].value_digest;
     adversarial.plan_digest = ordinary.plan_digest;
@@ -806,19 +703,137 @@ fn the_variants_plans_differ_only_in_the_intervention_value() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn a_variant_plan_assigns_area_a_from_the_first_tick_after_the_cut() -> TestResult {
+    let cut = FactualHeadV1 {
+        tick: 2,
+        last_seq: Seq::from_u64(7),
+    };
+    let plan = SocietyPlanVariantV1::Ordinary.plan(&fork_point(cut)?)?;
+    plan.validate()?;
+    assert_eq!(plan.parent_timeline_id, root_id().inner().to_bytes());
+    assert_eq!((plan.parent_cut_seq, plan.parent_cut_tick), (7, 2));
+    assert_eq!((plan.first_tick, plan.horizon_tick), (3, 6));
+    assert_eq!(plan.plan_digest, plan.digest()?);
+    assert_eq!(plan.interventions.len(), 1);
+    let assigned = &plan.interventions[0];
+    assert_eq!(assigned.target_schema_id, AREA_A_INTERVENTION_SCHEMA_ID);
+    assert_eq!(assigned.target_field, AREA_A_INTERVENTION_FIELD);
+    assert_eq!(assigned.effective_tick, 3);
+    assert_eq!(assigned.value_digest, intervention_value_digest_v1(250_000));
+    assert_eq!(SocietyPlanVariantV1::Ordinary.value_micro(), 250_000);
+    assert_eq!(SocietyPlanVariantV1::Adversarial.value_micro(), -750_000);
+    Ok(())
+}
+
+/// A factual head at `tick`.
+const fn cut_at(tick: u64) -> FactualHeadV1 {
+    FactualHeadV1 {
+        tick,
+        last_seq: Seq::from_u64(7),
+    }
+}
+
+#[test]
+fn a_horizon_past_the_last_tick_is_out_of_bounds() -> TestResult {
+    let variant = SocietyPlanVariantV1::Ordinary;
+    let last = variant.plan(&fork_point(cut_at(u64::MAX - 4))?)?;
+    assert_eq!(
+        (last.first_tick, last.horizon_tick),
+        (u64::MAX - 3, u64::MAX)
+    );
+    let out_of_bounds = Err(CounterfactualPlanContractErrorV1::FieldOutOfBounds);
+    for tick in [u64::MAX - 3, u64::MAX] {
+        assert_eq!(variant.plan(&fork_point(cut_at(tick))?), out_of_bounds);
+        let point = fork_point(cut_at(tick))?;
+        assert_eq!(society_plan_v1(&point, Vec::new()), out_of_bounds);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_plan_that_breaks_a_cfp1_rule_is_refused() -> TestResult {
+    use CounterfactualPlanContractErrorV1 as Plan;
+    use InterventionContractErrorV1 as Int1;
+
+    // The window of this point is Ticks 3 to 6.
+    let point = fork_point(cut_at(2))?;
+    let digest = intervention_value_digest_v1(250_000);
+    let at = |id, tick| society_intervention_v1(id, tick, digest);
+    let mut unencodable = at(FIRST_ID, 3);
+    unencodable.rationale = "x".repeat(4_097);
+    let cases = [
+        (Vec::new(), Plan::Intervention(Int1::FieldOutOfBounds)),
+        (
+            vec![at(FIRST_ID, 3); 1_025],
+            Plan::Intervention(Int1::FieldOutOfBounds),
+        ),
+        (
+            vec![unencodable],
+            Plan::Intervention(Int1::FieldOutOfBounds),
+        ),
+        (
+            vec![at(SECOND_ID, 4), at(FIRST_ID, 3)],
+            Plan::Intervention(Int1::NonCanonicalOrder),
+        ),
+        (
+            vec![at(FIRST_ID, 3), at(FIRST_ID, 4)],
+            Plan::Intervention(Int1::DuplicateIdentity),
+        ),
+        (vec![at(FIRST_ID, 2)], Plan::InterventionBeforeCut),
+        (vec![at(FIRST_ID, 7)], Plan::FieldOutOfBounds),
+    ];
+    for (interventions, expected) in cases {
+        assert_eq!(society_plan_v1(&point, interventions), Err(expected));
+    }
+
+    let no_parent = SocietyForkPointV1 {
+        parent: TimelineId::from_ulid(Ulid(0)),
+        ..point.clone()
+    };
+    let no_cut_digest = SocietyForkPointV1 {
+        parent_cut_digest: [0; 32],
+        ..point
+    };
+    for broken in [no_parent, no_cut_digest] {
+        let refused = SocietyPlanVariantV1::Ordinary.plan(&broken);
+        assert_eq!(refused, Err(Plan::FieldOutOfBounds));
+    }
+    Ok(())
+}
+
+#[test]
+fn the_value_port_holds_no_bytes_for_an_unknown_digest() -> TestResult {
+    let values = SocietyInterventionValuesV1::of_variants();
+    assert_eq!(
+        values.value_bytes(&intervention_value_digest_v1(250_000))?,
+        Some(intervention_value_cbor_v1(250_000))
+    );
+    assert_eq!(
+        values.value_bytes(&intervention_value_digest_v1(-750_000))?,
+        Some(intervention_value_cbor_v1(-750_000))
+    );
+    assert_eq!(
+        values.value_bytes(&intervention_value_digest_v1(750_000))?,
+        None
+    );
+    Ok(())
+}
+
 /// 250,000 micro-units from the first Tick, then 750,000 from the second:
 /// area A follows the later value and names both Interventions.
 fn a_later_intervention_replaces_the_value<B: Backend>() -> TestResult {
-    let plugins = area_plugins();
-    let mut fork = fork::<B>(&plugins)?;
+    let mut fork = fork::<B>(&scenario())?;
     let cut = fork.history.cut;
-    let first = intervention(1, cut.tick + 1, intervention_value_digest_v1(250_000));
-    let second = intervention(2, cut.tick + 2, intervention_value_digest_v1(750_000));
+    let moderate = intervention_value_digest_v1(250_000);
+    let larger = intervention_value_digest_v1(750_000);
+    let first = society_intervention_v1(FIRST_ID, cut.tick + 1, moderate);
+    let second = society_intervention_v1(SECOND_ID, cut.tick + 2, larger);
     let roots = [first.digest()?, second.digest()?];
     let interventions = vec![first, second];
-    let profile = execution_profile()?;
-    let plan = plan_with(cut, interventions, &profile, &trust_snapshot()?)?;
-    let host = host_for(plan)?;
+    let mut host = host_for(society_plan_v1(&fork_point(cut)?, interventions)?)?;
+    let held = [250_000, 750_000].map(intervention_value_cbor_v1);
+    host.values = SocietyInterventionValuesV1::new(held.into());
     let (recomputed, graph) = recompute(&mut fork, &host)?;
     assert_eq!(recomputed.run.failure, None);
     assert_eq!(
@@ -849,14 +864,12 @@ fn sqlite_a_later_intervention_replaces_the_value() -> TestResult {
 
 /// Area A cannot decode a byte string, so the Tick is a `PluginFailure`.
 fn a_value_that_is_not_an_integer_fails_the_tick<B: Backend>() -> TestResult {
-    let plugins = area_plugins();
-    let mut fork = fork::<B>(&plugins)?;
+    let mut fork = fork::<B>(&scenario())?;
     let cut = fork.history.cut;
     let bytes = vec![0x40];
     let digest = intervention_value_digest_of_bytes_v1(&bytes);
-    let interventions = vec![intervention(1, cut.tick + 1, digest)];
-    let profile = execution_profile()?;
-    let plan = plan_with(cut, interventions, &profile, &trust_snapshot()?)?;
+    let interventions = vec![society_intervention_v1(FIRST_ID, cut.tick + 1, digest)];
+    let plan = society_plan_v1(&fork_point(cut)?, interventions)?;
     let History { store, .. } = &fork.history;
     let mut stager = RegistryBackedStagerV1::new(
         &mut fork.registry,
@@ -867,7 +880,7 @@ fn a_value_that_is_not_an_integer_fails_the_tick<B: Backend>() -> TestResult {
     );
     let declared = declare_generation(
         &mut stager,
-        &Values(vec![bytes]),
+        &SocietyInterventionValuesV1::new(vec![bytes]),
         store,
         &plan,
         generation(),
@@ -892,25 +905,28 @@ fn sqlite_a_value_that_is_not_an_integer_fails_the_tick() -> TestResult {
 /// graph digests.
 #[test]
 fn independent_hosts_reach_identical_authoritative_digests() -> TestResult {
-    let plugins = area_plugins();
-    let memory = run_variant::<MemoryStore>(&plugins, Variant::Adversarial)?;
-    let sqlite = run_variant::<SqliteStore>(&plugins, Variant::Adversarial)?;
+    let scenario = scenario();
+    let memory = run_variant::<MemoryStore>(&scenario, SocietyPlanVariantV1::Adversarial)?;
+    let sqlite = run_variant::<SqliteStore>(&scenario, SocietyPlanVariantV1::Adversarial)?;
     assert_eq!(memory, sqlite);
     Ok(())
 }
 
 /// The sealed `CFP1` bytes of the ordinary and the adversarial Fork.
 fn sealed_plans() -> TestResult<Vec<Vec<u8>>> {
-    let cut = factual_history::<SqliteStore>(&area_plugins())?.cut;
-    [Variant::Ordinary, Variant::Adversarial]
-        .into_iter()
-        .map(|variant| Ok(host(cut, variant)?.plan.to_canonical_cbor()?))
-        .collect()
+    let cut = factual_history::<SqliteStore>(&scenario())?.cut;
+    [
+        SocietyPlanVariantV1::Ordinary,
+        SocietyPlanVariantV1::Adversarial,
+    ]
+    .into_iter()
+    .map(|variant| Ok(host(cut, variant)?.plan.to_canonical_cbor()?))
+    .collect()
 }
 
 /// Recompute one sealed plan on this host, with its own store and registry.
 fn recompute_sealed(plan: &[u8]) -> TestResult<Recomputed> {
-    let mut fork = fork::<SqliteStore>(&area_plugins())?;
+    let mut fork = fork::<SqliteStore>(&scenario())?;
     let host = host_for(CounterfactualPlanV1::from_canonical_cbor(plan)?)?;
     let (recomputed, _) = recompute(&mut fork, &host)?;
     Ok(recomputed)
