@@ -1278,6 +1278,24 @@ class CheckGatewayContractTest(unittest.TestCase):
     def assert_compatible(self, document: dict) -> None:
         self.assertGreater(checker.check_compatibility(contract(document=document)), 0)
 
+    def test_a_projection_entry_has_a_state_digest_exactly_with_its_value(self) -> None:
+        current = contract()
+        operations = checker.operations_by_id(current)
+        page = example("projection-at-seq")
+        shown, withheld = page["response"]["body"]["entries"]
+        digest = shown.pop("state_digest")
+        with self.assertRaisesRegex(checker.ContractError, "state_digest"):
+            checker.check_example(current, operations, "shown", page)
+        shown["state_digest"] = digest
+        checker.check_example(current, operations, "restored", page)
+        withheld["state_digest"] = digest
+        with self.assertRaisesRegex(checker.ContractError, "value"):
+            checker.check_example(current, operations, "withheld", page)
+        document = copy.deepcopy(DOCUMENT)
+        entries = document_node(document, "ProjectionView", ("properties", "entries", "items"))
+        del entries["dependentRequired"]
+        self.assert_breaking(document, "dependentRequired of a frozen schema changed")
+
     def test_an_added_optional_member_stays_in_v1(self) -> None:
         document = copy.deepcopy(DOCUMENT)
         schemas = document["components"]["schemas"]
