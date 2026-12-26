@@ -58,17 +58,19 @@ pub enum KeyRoleV1 {
 }
 
 impl KeyRoleV1 {
-    const ROLES_BY_CODE: [Self; 10] = [
-        Self::SubjectDataEncryption,
-        Self::SubjectAttributionSigning,
-        Self::TimelineIntegritySigning,
-        Self::PluginReleaseSigning,
-        Self::ExportRecipientEncryption,
-        Self::ConformanceEvaluatorSigning,
-        Self::ConformanceReportSigning,
-        Self::CommunityArtifactEncryption,
-        Self::ConformanceHistorySigning,
-        Self::ConformanceTrapReproductionSigning,
+    const ROLES_BY_CODE: [Result<Self, KeyRegistryErrorV1>; 12] = [
+        Ok(Self::SubjectDataEncryption),
+        Ok(Self::SubjectAttributionSigning),
+        Ok(Self::TimelineIntegritySigning),
+        Ok(Self::PluginReleaseSigning),
+        Ok(Self::ExportRecipientEncryption),
+        Ok(Self::ConformanceEvaluatorSigning),
+        Ok(Self::ConformanceReportSigning),
+        Ok(Self::CommunityArtifactEncryption),
+        Ok(Self::ConformanceHistorySigning),
+        Ok(Self::ConformanceTrapReproductionSigning),
+        Err(KeyRegistryErrorV1::InvalidRoleCode),
+        Ok(Self::ExportManifestSigning),
     ];
 
     /// Return the stable wire code for this role.
@@ -83,10 +85,10 @@ impl KeyRoleV1 {
     ///
     /// Returns [`KeyRegistryErrorV1::InvalidRoleCode`] for an unknown code.
     pub const fn from_code(code: u8) -> Result<Self, KeyRegistryErrorV1> {
-        match code {
-            0..=9 => Ok(Self::ROLES_BY_CODE[code as usize]),
-            11 => Ok(Self::ExportManifestSigning),
-            _ => Err(KeyRegistryErrorV1::InvalidRoleCode),
+        if code <= Self::ExportManifestSigning as u8 {
+            Self::ROLES_BY_CODE[code as usize]
+        } else {
+            Err(KeyRegistryErrorV1::InvalidRoleCode)
         }
     }
 
