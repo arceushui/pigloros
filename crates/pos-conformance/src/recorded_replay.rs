@@ -86,7 +86,7 @@ use std::collections::HashMap;
 use crate::authoritative_comparison::AuthoritativeStreamV1;
 use crate::verification_execution::{
     admit_class, authoritative_stream, event_count, incompatible, missing, preflight_bound_closure,
-    rebuild_in_ancestry, recorded_replay_closure_digest_v1, refuse_incomplete_closure,
+    rebuild_projections, recorded_replay_closure_digest_v1, refuse_incomplete_closure,
     resource_limit_exceeded, Refusal, ResultHeader, VerificationExecutionOutcomeV1,
 };
 
@@ -201,7 +201,7 @@ pub(crate) fn run_recorded_replay(
                 .and_then(|claim| admit_budget(claim, export.export, resource_limit))
                 .and_then(|claim| admit_order(claim, export.export))
                 .and_then(|claim| {
-                    rebuild_in_ancestry(
+                    rebuild_projections(
                         projections,
                         claim,
                         export.export.timeline.id(),

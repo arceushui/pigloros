@@ -113,9 +113,8 @@ impl ExportResultDisclosureV1<'_> {
 /// `events` are in Timeline Order with the inherited Events of a Fork, and
 /// `ancestry` is the chain [`pos_core::fork_ancestry()`] gives for
 /// `timeline`. `projections` must hold the Reducers the export names and a
-/// host-bound
-/// erasure gate; its State is cleared and rebuilt. `may_continue` is asked
-/// before each Event is folded and before and after the final digest.
+/// host-bound erasure gate; its State is cleared and rebuilt. `may_continue`
+/// is asked before each Event is folded and before and after the final digest.
 ///
 /// # Errors
 /// Returns `NonCanonicalOrder` for a history a Replay would refuse, `Stopped`

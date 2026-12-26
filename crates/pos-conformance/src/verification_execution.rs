@@ -324,25 +324,15 @@ pub fn event_count(events: &[Event]) -> u64 {
     u64::try_from(events.len()).unwrap_or(u64::MAX)
 }
 
-/// Fold `events` into `projections` from empty State and read its Snapshot
-/// under the registry's erasure fence; a denied fence is
-/// `UnverifiableArtifactsMissing`.
+/// Fold `events` into `projections` from empty State and read its Snapshot.
+///
+/// The read is under the erasure fence of `timeline` and, when `ancestry` is
+/// given, of every Timeline of it.
 ///
 /// # Errors
-/// Returns the `UnverifiableArtifactsMissing` refusal when the erasure fence
-/// denies the Snapshot read.
+/// Returns the `UnverifiableArtifactsMissing` refusal when an erasure fence
+/// denies the Snapshot read or `ancestry` is not the Timeline's.
 pub fn rebuild_projections(
-    projections: &mut ProjectionRegistry,
-    claim: ReplayClaimV1,
-    timeline: TimelineId,
-    events: &[Event],
-) -> Result<HashMap<String, StateRegistry>, Refusal> {
-    rebuild_in_ancestry(projections, claim, timeline, None, events)
-}
-
-/// [`rebuild_projections`] whose Snapshot read is also fenced by every
-/// Timeline of `ancestry`, when one is given.
-pub(crate) fn rebuild_in_ancestry(
     projections: &mut ProjectionRegistry,
     claim: ReplayClaimV1,
     timeline: TimelineId,
