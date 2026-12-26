@@ -96,11 +96,17 @@ jobs:
         run: python3 scripts/plan_mutation_shards.py plan --diff "${{ runner.temp }}/changes.diff"
 
   mutation-baseline:
-    name: mutation test baseline
+    name: mutation test baseline (${{ matrix.part }})
     needs: mutation-changes
     if: needs.mutation-changes.outputs.relevant == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    # The parts split the workspace so that each has room under the limit.
+    # "rest" takes every package the other part does not name.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [apps, rest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
@@ -108,16 +114,31 @@ jobs:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
       # The stable core suite does not prove nightly-only libtest arguments.
       # Prove them once on the full unmutated workspace, beside the shards; the
-      # fan-in rejects every shard result unless this passes.
+      # fan-in rejects every shard result unless every part passes.
       - name: Prove the mutation test harness
         # Only this step raises the build job count; incremental matches the
-        # baseline and mutant builds.
+        # baseline and mutant builds. Workspace feature unification gives each
+        # part the features a whole-workspace build resolves.
         env:
           CARGO_BUILD_JOBS: "3"
           CARGO_INCREMENTAL: "1"
+          CARGO_UNSTABLE_FEATURE_UNIFICATION: "true"
+          CARGO_RESOLVER_FEATURE_UNIFICATION: workspace
+          PART: ${{ matrix.part }}
         run: |
           set -euo pipefail
-          cargo test --workspace --all-features --locked -- \
+          apps=(
+            piglor-gateway piglor-ledger piglor-owner piglor-world-client pos-cli
+            pos-experiment pos-gateway-conformance-adapter pos-plugin-host
+            pos-plugin-supervisor pos-plugin-worker
+          )
+          case "$PART" in
+            apps) select=() flag=-p ;;
+            rest) select=(--workspace) flag=--exclude ;;
+            *) echo "unknown baseline part: $PART" >&2; exit 1 ;;
+          esac
+          for package in "${apps[@]}"; do select+=("$flag" "$package"); done
+          cargo test "${select[@]}" --all-features --locked -- \
             -Zunstable-options --fail-fast --include-ignored --test-threads=4 \
             2>&1 | tee "${RUNNER_TEMP}/mutation-baseline.log"
           bash scripts/assert-no-ignored-in-test-summary.sh "${RUNNER_TEMP}/mutation-baseline.log"
@@ -125,7 +146,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: mutation-baseline
+          name: mutation-baseline-${{ matrix.part }}
           path: ${{ runner.temp }}/mutation-baseline.log
           if-no-files-found: error
 

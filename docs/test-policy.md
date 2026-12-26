@@ -46,7 +46,13 @@ seconds. Runner time is incurred once per mutation-relevant run.
 
 `mutation-baseline` runs beside the diff-mutation shards and must pass the full
 unmutated workspace with all features, the locked dependency graph, and the
-same pinned nightly and libtest arguments as the shards. The workflow sets
+same pinned nightly and libtest arguments as the shards. It runs in two parts,
+because one job came too close to its limit: `apps` names the packages with the
+application, Wasm and game dependencies, and `rest` is the workspace without
+them, so a new package is tested without an edit. Cargo's nightly workspace
+feature unification gives each part the features a whole-workspace build
+resolves. The policy test runs the job's script and requires every workspace
+package, with all its targets, in exactly one part. The workflow sets
 `RUSTUP_TOOLCHAIN` explicitly: installing nightly alone does not override
 `rust-toolchain.toml`. A successful stable core test run cannot prove that
 nightly-only harness arguments work.
@@ -65,7 +71,7 @@ to prove its own unmutated scratch copy before testing mutations. A fixture
 missing only from the copied tree must fail the baseline rather than count as
 a caught mutant. The aggregate gate requires the plan, the shared baseline, the
 canary, and every planned shard. Manual workflow dispatch has the same requirement. The
-separate baseline has the normal test job's 30-minute limit. Mutant test limits
+baseline parts each have the normal test job's 30-minute limit. Mutant test limits
 are 240 seconds, build limits are 600 seconds, and the shard watchdog is 60
 minutes. The test limit also bounds each run's unmutated baseline, and
 pos-store's suite takes about 120
