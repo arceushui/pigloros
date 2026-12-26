@@ -11,9 +11,10 @@ queued pull requests.
 
 ```mermaid
 flowchart LR
-    A["Open PR"] --> B["PR CI green"]
-    B --> C["Independent review<br/>of the current commits"]
-    C --> D["ready-to-merge<br/>label added"]
+    A["Open draft PR"] --> Q["Quick checks green +<br/>independent review clean"]
+    Q --> B["Mark ready:<br/>full CI green"]
+    B --> V["ready for review<br/>(automated review)"]
+    V --> D["ready-to-merge<br/>label added"]
     D --> F["Trunk tests main + PRs ahead<br/>on a draft test PR"]
     F -- pass --> G["Trunk merges into main"]
     F -- fail --> H["PR removed with a comment;<br/>others re-tested without it"]
@@ -21,16 +22,21 @@ flowchart LR
 
 ## Merging a pull request
 
-1. Open the pull request against `main` and let its CI run.
+1. Open the pull request against `main` as a **draft**. Each push to a draft
+   runs only the [quick checks](../CONTRIBUTING.md#draft-pull-requests-run-the-quick-checks).
 2. The changes get an independent review, re-run after every later change.
    Agents working for the maintainer run that review themselves.
-3. Once the review is clean and CI is green, the maintainer or an agent
+3. Once the quick checks are green and the review is clean, mark the pull
+   request ready. That starts the full run on the same commit; wait for it to be
+   green, then add `ready for review` for the automated review. To fix anything,
+   convert the pull request back to draft, push, and mark it ready again.
+4. Once the review is clean and CI is green, the maintainer or an agent
    acting on an explicit request or standing authorization for this PR adds the
    **`ready-to-merge`** label. That label is the only
    way into the queue; `/trunk merge` comments are switched off (see
    [Who can merge](#who-can-merge)). Wait for the required checks on the current
    head before adding it; Trunk also checks GitHub's mergeability state.
-4. Wait. Trunk posts its status on the pull request and merges when the queue
+5. Wait. Trunk posts its status on the pull request and merges when the queue
    test passes.
 
 Removing the label, or cancelling in the Trunk web app, takes the pull request
@@ -130,12 +136,16 @@ these.
     `diff mutation testing`, `Trunk Code Quality` and `CodeQL (Rust)`;
     "require branches to be up to date" stays **off**. `ci-gate` needs every
     blocking CI job directly and checks each result, so no further job of that
-    workflow needs to be a required check.
+    workflow needs to be a required check. A draft run reports `ci-gate`,
+    `diff mutation testing` and `CodeQL (Rust)` under `draft-*` names, so they
+    stay pending: GitHub counts a skipped required check as passed, and quick
+    checks alone must never satisfy the ruleset. Trunk's `trunk-merge/*` test
+    pull requests are drafts and always run everything.
   - `main` — pull request required (0 approvals), resolved conversations,
     linear history, CodeQL alerts block (code scanning rule). That rule needs
-    an uploaded CodeQL analysis for every pull-request head, so the `codeql`
-    job runs even for documentation-only pull requests; skipping it leaves the
-    PR "Not mergeable" and it never enters the queue.
+    an uploaded CodeQL analysis for every head that merges, so the `codeql`
+    job runs even for documentation-only pull requests once they are ready;
+    skipping it leaves the PR "Not mergeable" and it never enters the queue.
 - Trunk must not bypass the two mergeability rulesets: they decide when a pull
   request may enter the queue.
 - Keep Trunk's merge method compatible with linear history (squash or rebase).
