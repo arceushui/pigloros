@@ -1359,6 +1359,7 @@ fn manifest_of(members: &[(bool, SubjectExportMemberFactV1)]) -> ExportManifestV
         })
         .collect();
     ExportManifestV1 {
+        include: BOTH,
         members: rows,
         ..empty_manifest()
     }
@@ -1366,10 +1367,7 @@ fn manifest_of(members: &[(bool, SubjectExportMemberFactV1)]) -> ExportManifestV
 
 fn check_lifecycle(members: &mut [(bool, SubjectExportMemberFactV1)]) {
     members.sort_by_key(|(_, fact)| !export_fact_is_timeline(*fact));
-    let manifest = ExportManifestV1 {
-        include: BOTH,
-        ..manifest_of(members)
-    };
+    let manifest = manifest_of(members);
     let evaluation = ok(evaluate_export_manifest_v1(&manifest));
     let weakened = members
         .iter()
