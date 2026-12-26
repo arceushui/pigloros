@@ -3,8 +3,8 @@ use std::path::Path;
 
 #[cfg(target_os = "linux")]
 use pos_store::trust_policy_registry::{
-    CurrentTrustPolicyV1, DeploymentTrustPolicyRegistryV1, OperatorReleaseTrustV1,
-    TrustPolicyRegistryErrorV1,
+    CurrentTrustPolicyV1, DeploymentClockV1, DeploymentTrustPolicyRegistryV1,
+    OperatorReleaseTrustV1, TrustPolicyRegistryErrorV1,
 };
 #[cfg(target_os = "linux")]
 use serde::Deserialize;
@@ -33,13 +33,39 @@ struct ReleaseTrustDocumentV1 {
     policy_id: String,
     operator_public_key: String,
     genesis_digest: String,
+    deployment_scope: ReleaseScopeV1,
+    drift_margin_seconds: Option<u64>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum ReleaseScopeV1 {
+    Local,
+    AirGapped,
+}
+
+#[cfg(target_os = "linux")]
+impl ReleaseTrustDocumentV1 {
+    const fn clock(&self) -> Option<DeploymentClockV1> {
+        match (&self.deployment_scope, self.drift_margin_seconds) {
+            (ReleaseScopeV1::Local, None) => Some(DeploymentClockV1::Local),
+            (ReleaseScopeV1::AirGapped, Some(drift_margin_seconds)) => {
+                Some(DeploymentClockV1::AirGapped {
+                    drift_margin_seconds,
+                })
+            }
+            _ => None,
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
 /// # Errors
 /// Returns [`DeploymentTrustErrorV1::ReleaseTrustInvalid`] for anything but
-/// UTF-8 TOML with exactly the three documented fields, each key and digest
-/// 64 lowercase hex characters.
+/// UTF-8 TOML with exactly the documented fields, each key and digest 64
+/// lowercase hex characters, and a drift margin for the Air-Gapped scope
+/// only.
 pub fn release_trust_from_credential(
     bytes: &[u8],
 ) -> Result<OperatorReleaseTrustV1, DeploymentTrustErrorV1> {
@@ -49,11 +75,13 @@ pub fn release_trust_from_credential(
         .and_then(|document| {
             lower_hex_32(&document.operator_public_key)
                 .zip(lower_hex_32(&document.genesis_digest))
-                .map(|(operator_public_key, genesis_digest)| {
+                .zip(document.clock())
+                .map(|((operator_public_key, genesis_digest), clock)| {
                     OperatorReleaseTrustV1::new(
                         document.policy_id,
                         operator_public_key,
                         genesis_digest,
+                        clock,
                     )
                 })
         })
@@ -98,7 +126,7 @@ mod tests {
 
     fn document(key: &str, digest: &str) -> String {
         format!(
-            "policy_id = \"pigloros-local\"\noperator_public_key = \"{key}\"\ngenesis_digest = \"{digest}\"\n"
+            "policy_id = \"pigloros-local\"\noperator_public_key = \"{key}\"\ngenesis_digest = \"{digest}\"\ndeployment_scope = \"local\"\n"
         )
     }
 
@@ -124,6 +152,33 @@ mod tests {
     }
 
     #[test]
+    fn the_release_trust_states_its_scope_and_an_air_gapped_margin() {
+        let local = document(&"01".repeat(32), &"fe".repeat(32));
+        let air_gapped = local.replace("\"local\"", "\"air-gapped\"");
+        let accepted = |text: String| release_trust_from_credential(text.as_bytes()).is_ok();
+        let with_margin = format!("{air_gapped}drift_margin_seconds = 86400\n");
+        let clock = |text: &str| {
+            toml::from_str::<ReleaseTrustDocumentV1>(text)
+                .ok()
+                .and_then(|document| document.clock())
+        };
+        assert_eq!(clock(&local), Some(DeploymentClockV1::Local));
+        assert_eq!(
+            clock(&with_margin),
+            Some(DeploymentClockV1::AirGapped {
+                drift_margin_seconds: 86_400
+            })
+        );
+        assert!(accepted(with_margin));
+        assert!(!accepted(air_gapped));
+        assert!(!accepted(format!("{local}drift_margin_seconds = 86400\n")));
+        assert!(!accepted(
+            local.replace("deployment_scope = \"local\"\n", "")
+        ));
+        assert!(!accepted(local.replace("\"local\"", "\"other\"")));
+    }
+
+    #[test]
     fn lower_hex_decodes_each_byte_from_its_high_and_low_nibble() {
         let key = "0123456789abcdef".repeat(4);
         let expected: [u8; 32] = std::array::from_fn(|index| {
@@ -136,7 +191,12 @@ mod tests {
     #[test]
     fn a_missing_trust_state_store_is_unavailable() -> TestResult {
         let directory = tempfile::tempdir()?;
-        let release = OperatorReleaseTrustV1::new("pigloros-local".to_owned(), [1; 32], [2; 32]);
+        let release = OperatorReleaseTrustV1::new(
+            "pigloros-local".to_owned(),
+            [1; 32],
+            [2; 32],
+            DeploymentClockV1::Local,
+        );
         let error = load_deployment_trust_v1(&directory.path().join("absent.db"), release)
             .err()
             .ok_or("an absent store has no trust")?;
