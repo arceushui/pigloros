@@ -52,6 +52,7 @@ on:
       - plugins/entities/rule-agent/src/reducer.rs
       - plugins/observations/synthetic/src/lib.rs
       - plugins/observations/synthetic/src/reducer.rs
+      - plugins/society/src/area.rs
       - plugins/society/src/lib.rs
       - plugins/society/src/reducer.rs
       - plugins/world/src/lib.rs
