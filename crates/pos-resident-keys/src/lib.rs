@@ -31,7 +31,8 @@ pub use holder::{
     ResidentFinishedV1, ResidentKeyConfigV1, ResidentKeyHolder, ResidentLentKeys,
     ResidentLookJobV1, ResidentLookV1, ResidentNewFileV1, ResidentNotOursHoldV1,
     ResidentPlaceJobV1, ResidentPlaceSetUpV1, ResidentReceiptStateV1, ResidentRestoreCheckV1,
-    ResidentRestoreV1, ResidentRestoredV1, ResidentStartedAgainV1, ResidentStatusV1,
+    ResidentRestoreNoteV1, ResidentRestoreV1, ResidentRestoredV1, ResidentStartDoneV1,
+    ResidentStartedAgainV1, ResidentStatusV1,
 };
 pub use start::{
     check_start, log_for_new_file, resident_start_query, ResidentFileStateV1,

@@ -44,6 +44,8 @@ pub enum ResidentKeyErrorV1 {
     NotWritable,
     #[error("the notes on copies have changed since the look")]
     StaleLook,
+    #[error("the key file has changed since the start was checked")]
+    StalePlan,
     #[error("the copy isn't in place")]
     NotInPlace,
     #[error("the second place is refused")]
@@ -78,4 +80,6 @@ pub enum ResidentKeyErrorV1 {
     KeyFileTooLarge,
     #[error("what would be lost isn't what was agreed to")]
     LossNotAgreed,
+    #[error("the resident key file is restored, but its restore record isn't finished")]
+    RestoreNotFinished,
 }
