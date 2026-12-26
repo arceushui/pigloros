@@ -99,8 +99,8 @@ struct Told {
     latest: u64,
     /// The time of the first of them.
     time: WallTime,
-    /// The keys that they name.
-    named: BTreeSet<[u8; 16]>,
+    /// Where those that name keys stand.
+    naming: Vec<usize>,
 }
 
 /// A log that entries are added to, with what it tells of each subject.
@@ -128,10 +128,12 @@ impl GrowingLog {
             .or_insert_with(|| Told {
                 latest: entry.number,
                 time: entry.time,
-                named: BTreeSet::new(),
+                naming: Vec::new(),
             });
         told.latest = told.latest.max(entry.number);
-        told.named.extend(named_keys(&entry.deletion));
+        if !named_keys(&entry.deletion).is_empty() {
+            told.naming.push(self.entries.len());
+        }
         self.entries.push(entry);
     }
 
@@ -154,7 +156,17 @@ impl GrowingLog {
                 ResidentDeletionV1::PermissionEnded { .. } => return told.latest,
                 ResidentDeletionV1::RetentionEnded { key_ids, .. }
                 | ResidentDeletionV1::Erasure { key_ids, .. } => {
-                    key_ids.retain(|id| !told.named.contains(id));
+                    // Only the keys of this step go into a set: the entries
+                    // that are there may name very many.
+                    let step: BTreeSet<[u8; 16]> = key_ids.iter().copied().collect();
+                    let named: BTreeSet<[u8; 16]> = told
+                        .naming
+                        .iter()
+                        .flat_map(|&at| named_keys(&self.entries[at].deletion))
+                        .filter(|id| step.contains(*id))
+                        .copied()
+                        .collect();
+                    key_ids.retain(|id| !named.contains(id));
                     if key_ids.is_empty() {
                         return told.latest;
                     }
