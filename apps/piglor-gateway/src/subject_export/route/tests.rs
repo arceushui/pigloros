@@ -11,7 +11,9 @@ use axum::{
 };
 use piglor_ledger::LedgerView;
 use pos_core::{
-    CoreError, EntityId, ErasureReplayClaimV1, GatewayModeProfileRefV1, PrincipalRefV1,
+    CoreError, EntityId, ErasureReferenceV1, ErasureReplayClaimV1, GatewayModeProfileRefV1,
+    PrincipalRefV1, ResidentFileNoteV1, ResidentHolderV1, ResidentKeyAssignmentV1,
+    ResidentKeyStorePortV1, ResidentLoggedErasureV1, ResidentNotedFileV1, WallTime,
 };
 use pos_runtime::{
     export_manifest_digest_v1, export_member_digest_v1, ErasureCoordinatorCompositionV1,
@@ -937,6 +939,94 @@ async fn an_export_is_admitted_retried_read_and_delivered() {
     assert_eq!(second["members"].as_array().map(Vec::len), Some(1));
     assert_eq!(second["members"][0]["index"], 1);
     assert_eq!(second["next_cursor"], Value::Null);
+    finish(&served).await;
+    drop(served);
+}
+
+/// The bytes that mark the values of the resident rows, notes and files.
+const RESIDENT_MARKS: [u8; 6] = [0x5A, 0xA1, 0xB2, 0xC3, 0xD4, 0xE5];
+
+/// Write a marked row and note to the store at `path`, and marked key files
+/// beside it.
+fn write_resident_records(directory: &tempfile::TempDir, path: &str) {
+    for name in ["resident-keys.v1", "resident-keys.v1.copy"] {
+        std::fs::write(directory.path().join(name), [0x5A; 64]).must();
+    }
+    let marked = |byte| EntityId::from_ulid(ulid::Ulid::from_bytes([byte; 16]));
+    let mut store = SqliteStore::open(path).must();
+    store
+        .assign_resident_key(
+            [0xA1; 16],
+            ResidentKeyAssignmentV1::PersonSpeech {
+                room: marked(0xB2),
+                person: marked(0xC3),
+            },
+            false,
+            pos_core::WallTime::from_micros(0),
+        )
+        .must();
+    store
+        .note_resident_key_file(
+            ResidentHolderV1::Gateway,
+            &ResidentFileNoteV1 {
+                file: ResidentNotedFileV1 {
+                    file_id: [0xD4; 16],
+                    number: NonZeroU64::new(7),
+                },
+                logged_erasures: vec![ResidentLoggedErasureV1 {
+                    request: ErasureReferenceV1::from_digest([0xE5; 32]),
+                    person: marked(0xC3),
+                    time: WallTime::from_micros(7),
+                }],
+                logged_grants: Vec::new(),
+            },
+        )
+        .must();
+}
+
+/// `output` holds no marked value as bytes, as a CBOR or JSON list of
+/// numbers, as hex or as a ULID.
+fn assert_shows_no_resident_record(output: &[u8]) {
+    for byte in RESIDENT_MARKS {
+        let forms = [
+            vec![byte; 16],
+            [0x18, byte].repeat(16),
+            vec![byte.to_string(); 16].join(",").into_bytes(),
+            format!("{byte:02x}").repeat(16).into_bytes(),
+            ulid::Ulid::from_bytes([byte; 16]).to_string().into_bytes(),
+        ];
+        for form in forms {
+            assert!(
+                !output.windows(form.len()).any(|window| window == form),
+                "{byte:#x}"
+            );
+        }
+    }
+}
+
+/// No page or member of a Subject Export shows a row or note of the resident
+/// key store, or a key file beside the store.
+#[tokio::test]
+async fn an_export_shows_nothing_of_the_resident_key_store() {
+    let directory = tempfile::tempdir().must();
+    write_resident_records(&directory, &store_path(&directory).must());
+    let served = served(&directory).await;
+    owned_root(&served.gateway).await;
+    let body = request_of(&json!(["events"]));
+    let created = create(&served.app, "k-resident", &body).await;
+    assert_eq!(created.status, StatusCode::ACCEPTED);
+    let id = export_id_of(&created);
+    let page = get(&served.app, &format!("/v1/me/exports/{id}")).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert_shows_no_resident_record(&created.body);
+    assert_shows_no_resident_record(&page.body);
+    let count = page.json()["member_count"].as_u64().unwrap_or_default();
+    assert!(count >= 2);
+    for index in 0..count {
+        let delivered = get(&served.app, &format!("/v1/me/exports/{id}/members/{index}")).await;
+        assert_eq!(delivered.status, StatusCode::OK);
+        assert_shows_no_resident_record(&delivered.body);
+    }
     finish(&served).await;
     drop(served);
 }

@@ -7,14 +7,16 @@ mod rules;
 use std::fmt;
 
 use aes_gcm_siv::{AeadInOut, Aes256GcmSiv, KeyInit};
-use pos_core::{EntityId, ErasureReferenceV1, EventId, Hash, TimelineId, WallTime};
+use pos_core::{
+    EntityId, ErasureReferenceV1, EventId, Hash, ResidentEndCauseV1, ResidentErasureClassV1,
+    ResidentHolderV1, ResidentRoleV1, TimelineId, WallTime,
+};
 use ulid::Ulid;
 use zeroize::Zeroizing;
 
 use super::keys::{ResidentKeyV1, ResidentRecoveryPublicKeyV1, ResidentSigningSeedV1};
 use super::{
-    encoded, entropy, expected, measured, read_magic, Cbor, Out, ResidentErrorV1, ResidentHolderV1,
-    ResidentRoleV1,
+    encoded, entropy, expected, holder_of, measured, read_magic, Cbor, Out, ResidentErrorV1,
 };
 
 /// The longest key file that a reader accepts.
@@ -34,20 +36,6 @@ const NONCE_BYTES: usize = 12;
 pub struct ResidentKeyEntryV1 {
     pub role: ResidentRoleV1,
     pub key: ResidentKeyV1,
-}
-
-/// Why a permission ended.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ResidentEndCauseV1 {
-    Revoked,
-    RanOut,
-}
-
-/// The class of an erasure request.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ResidentErasureClassV1 {
-    PrivateSubjectData,
-    ConsentedSharedData,
 }
 
 /// What one deletion log entry records.
@@ -224,7 +212,7 @@ impl ResidentKeyFileV1 {
         }
         let mut reader = Cbor::new(bytes);
         read_magic(&mut reader, 5, SEALED_MAGIC)?;
-        let outer = ResidentHolderV1::from_code(reader.unsigned()?)?;
+        let outer = holder_of(reader.unsigned()?)?;
         let nonce = reader.bytes::<NONCE_BYTES>()?;
         let prefix_end = reader.offset();
         let sealed = reader.byte_string(MAX_RESIDENT_KEY_FILE_BYTES)?;

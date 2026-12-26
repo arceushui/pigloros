@@ -1,6 +1,6 @@
 use bech32::primitives::iter::{ByteIterExt, Fe32IterExt};
 use bech32::{Bech32, Bech32m, Fe32, Hrp};
-use pos_core::WallTime;
+use pos_core::{ResidentHolderV1, WallTime};
 
 use super::{checking_key, recovery_key, TestResult, T};
 use crate::resident::keys::{
@@ -11,7 +11,7 @@ use crate::resident::text::{
     ResidentCheckCodeTextV1, ResidentNotedTextV1, ResidentNotedV1, ResidentReceiptTextV1,
     ResidentSignerTextV1,
 };
-use crate::resident::{ResidentErrorV1, ResidentHolderV1};
+use crate::resident::ResidentErrorV1;
 
 const RECEIPT: &str = "pgreceipt1qyqyg3zyg3zyg3zyg3zyg3zyg3zygqqqqqqqqqqqq5qqvegh9zvgqqc0l43nf";
 const RECOVERY: &str = "pgrecovery1qyqqzqsrqszsvpcgpy9qkrqdpc83qygjzv2p29shrqv35xcur5097gf09wa";

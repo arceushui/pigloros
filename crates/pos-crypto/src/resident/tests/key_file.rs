@@ -1,6 +1,6 @@
 use aes_gcm_siv::{AeadInOut, Aes256GcmSiv, KeyInit};
 use ciborium::Value;
-use pos_core::WallTime;
+use pos_core::{ResidentHolderV1, ResidentRoleV1, WallTime};
 
 use super::{
     all, broken_shared_rules, bytes_of, entry, expected_error, file_nonce, hex, items, push, put,
@@ -12,7 +12,7 @@ use crate::resident::key_file::{
     MAX_RESIDENT_KEY_FILE_BYTES,
 };
 use crate::resident::keys::ResidentKeyV1;
-use crate::resident::{ResidentErrorV1, ResidentHolderV1, ResidentRoleV1};
+use crate::resident::ResidentErrorV1;
 
 const SEALED_DIGEST: &str = "0a0a95b7a393649755807eb3b0ad5b2b04a9380bc6bf1a054c57a7ea9615d396";
 

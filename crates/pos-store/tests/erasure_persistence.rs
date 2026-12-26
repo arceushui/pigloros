@@ -52,6 +52,10 @@ mod fence_reconcile;
 #[path = "erasure_persistence/fence_writers.rs"]
 mod fence_writers;
 
+#[cfg(feature = "sqlite")]
+#[path = "erasure_persistence/resident_times.rs"]
+mod resident_times;
+
 fn admission(
     request: ErasureReferenceV1,
     target: ErasureRequiredTargetV1,
