@@ -536,6 +536,7 @@ pub mod tests {
             store::tests::{root as results_root, seed},
             StoredClaimV1,
         },
+        records::fork_operation,
         timelines::actor_results_root,
     };
     use pos_runtime::ErasureCoordinatorCompositionV1;
@@ -1760,16 +1761,24 @@ pub mod tests {
     #[tokio::test]
     async fn a_failed_counterfactual_rebuild_refuses_the_start() -> TestResult {
         let (world, _) = provisioned_world(&[])?;
-        leave_a_claim_open(&world)?;
+        let claim = leave_a_claim_open(&world)?;
+        // The receipt of the claim's first member names no Timeline. It is
+        // stored before the open: a later commit by another connection would
+        // fail the read of the requests Timeline first.
+        let operation = fork_operation(claim.claim_event_id, 0);
+        rusqlite::Connection::open(&world.database)?.execute(
+            "INSERT INTO erasure_fork_admissions (operation_digest, binding_digest, \
+             expected_generation, child_scope, child_id, child_mode, parent_id, fork_seq, \
+             successor_generation, receipt_digest) \
+             VALUES (?1, ?2, ?2, ?2, 'no Timeline', '', '', 0, ?2, ?2)",
+            params![operation.as_slice(), [0_u8; 32].as_slice()],
+        )?;
         let started = open_at(
             world.path()?,
             current_peer_managed()?,
             None,
             &ErasureCoordinatorCompositionV1::closed(),
         )?;
-        // The receipt lookup of the claim's member now fails.
-        rusqlite::Connection::open(&world.database)?
-            .execute_batch("DROP TABLE erasure_fork_admissions")?;
         let gateway = started.0.clone();
         let mode = crate::mode_profile::test_binding_of(
             GatewayModeProfileIdV1::Local,
@@ -1784,8 +1793,10 @@ pub mod tests {
         );
         let served = tokio::time::timeout(Duration::from_secs(30), serve).await?;
         let refusal = served.err().map(|error| error.to_string());
-        let lookup = "a Fork admission receipt did not read";
-        assert!(refusal.is_some_and(|refusal| refusal.contains(lookup)));
+        assert_eq!(
+            refusal.as_deref(),
+            Some("a Fork admission receipt did not read: RecoveryUnavailable")
+        );
         assert!(!gateway.is_ready());
         drop(gateway);
         assert!(!world.socket.exists());
