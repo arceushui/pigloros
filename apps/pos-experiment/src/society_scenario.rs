@@ -88,6 +88,15 @@ pub struct SocietyForkPointV1 {
     pub trust_policy: PlanTrustPolicyRefV1,
 }
 
+/// The entity that an assignment to `area` names as its target.
+const fn area_entity_id(area: SocietyArea) -> &'static str {
+    match area {
+        SocietyArea::A => "area-a",
+        SocietyArea::B => "area-b",
+        SocietyArea::C => "area-c",
+    }
+}
+
 /// An assignment to the Intervention target of `area` at `effective_tick`.
 #[must_use]
 pub fn society_intervention_v1(
@@ -96,15 +105,10 @@ pub fn society_intervention_v1(
     effective_tick: u64,
     value_digest: [u8; 32],
 ) -> InterventionV1 {
-    let target_entity_id = match area {
-        SocietyArea::A => "area-a",
-        SocietyArea::B => "area-b",
-        SocietyArea::C => "area-c",
-    };
     InterventionV1 {
         intervention_id: [id.get(); 16],
         target_schema_id: area.intervention_schema_id(),
-        target_entity_id: target_entity_id.to_owned(),
+        target_entity_id: area_entity_id(area).to_owned(),
         target_field: area.intervention_field().to_owned(),
         operation: InterventionOperationV1::AssignValue,
         value_digest,
