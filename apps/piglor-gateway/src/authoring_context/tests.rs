@@ -194,7 +194,10 @@ async fn send_get(
     actor: Option<&str>,
     origin: Option<&str>,
 ) -> TestResult<(StatusCode, Option<String>, Value)> {
-    let mut builder = Request::builder().method("GET").uri(path);
+    let mut builder = Request::builder()
+        .method("GET")
+        .uri(path)
+        .header(header::HOST, "localhost");
     if let Some(actor) = actor {
         builder = builder.header(ACTOR_ENTITY_HEADER, actor);
     }
