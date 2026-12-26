@@ -127,6 +127,15 @@ fn a_copy_is_written_confirmed_and_makes_keys_ready() -> TestResult {
     assert!(!unfinished_path(&place).exists());
     let note = holder.confirm(&written, now())?;
     let status = holder.status();
+    let number = status.file_number;
+    assert_eq!(
+        format!("{status:?}"),
+        format!(
+            "ResidentStatusV1 {{ file_number: {number}, confirmed_number: Some({number}), \
+             deletions_not_final: 0, last_answer: Some(Empty {{ writable: true }}), \
+             not_ours_hold: Off, .. }}"
+        )
+    );
     assert_eq!(note.file.number, NonZeroU64::new(status.file_number));
     assert_eq!(status.confirmed_number, Some(status.file_number));
     assert_eq!(status.ready, [(ROOM, 32), (MEMORY, 32)]);
@@ -958,6 +967,58 @@ fn a_copy_is_only_prepared_for_a_started_holder() -> TestResult {
         holder.begin_look(now()).err(),
         Some(ResidentKeyErrorV1::Closed)
     );
+    assert_eq!(
+        holder.prepare_copy(&looked, now()).err(),
+        Some(ResidentKeyErrorV1::Closed)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_late_report_of_a_copy_that_stayed_away_changes_no_note() -> TestResult {
+    let state = state()?;
+    let place = place()?;
+    let mut holder = with_place(&state, &place)?;
+    let looked = look(&mut holder, now())?;
+    let mut job = holder.prepare_copy(&looked, now())?.ok_or("no job")?;
+    job.hook = fail_at(Step::Written, 1);
+    let stayed_away = job.run();
+    let refused = Some(ResidentKeyErrorV1::NotInPlace);
+
+    // The note of a later copy can't be written, so no job was made for it.
+    holder.make_keys()?;
+    let looked = look(&mut holder, now())?;
+    holder.hook = fail_at(Step::Written, 1);
+    assert!(holder.prepare_copy(&looked, now()).is_err());
+    let noted = holder.content.host.begun_copies.clone();
+    assert_eq!(holder.confirm(&stayed_away, now()).err(), refused);
+    assert_eq!(holder.content.host.begun_copies, noted);
+
+    // A restarted holder has sealed no copy yet.
+    drop(holder);
+    let mut holder = again(&state, &place)?;
+    assert_eq!(holder.confirm(&stayed_away, now()).err(), refused);
+    assert_eq!(holder.content.host.begun_copies, noted);
+    assert_eq!(holder.status().next_copy_try, Some(a_minute_on()));
+    assert!(copy(&mut holder, now())?.is_some());
+    Ok(())
+}
+
+#[test]
+fn a_holder_without_a_backup_writes_no_copy_for_the_look_of_another() -> TestResult {
+    let bare_state = state()?;
+    let state = state()?;
+    let place = place()?;
+    let mut holder = with_place(&state, &place)?;
+    let looked = look(&mut holder, now())?;
+    let mut bare = created(&bare_state, false)?;
+    let bytes = fs::read(key_path(&bare_state))?;
+    assert_eq!(
+        bare.prepare_copy(&looked, now()).err(),
+        Some(ResidentKeyErrorV1::Refused)
+    );
+    assert_eq!(fs::read(key_path(&bare_state))?, bytes);
+    assert!(!copy_path(&place).exists());
     Ok(())
 }
 
