@@ -45,6 +45,14 @@ conformance.
 The source is `src/replay_conformance.rs`. The fixtures, oracles, and status records are under
 [`fixtures/conformance`](../../fixtures/conformance/README.md), in the `replay-conformance` layer.
 
+## Three-area society scenario
+
+With `test-support`, and on Linux only, `src/society_scenario.rs` builds the fixture for the three
+society areas. It registers the area Plugins and Drivers in area order, and seals the `CFP1` plan of
+an ordinary or an adversarial Fork. The two plans differ only in the value assigned to area A, which
+is the only area that declares an Intervention target. It does not run a Timeline or a Fork; the
+caller does.
+
 ## Non-interference harness
 
 The harness executes a control and canary pair, normalizes the captures, compares them, and signs
