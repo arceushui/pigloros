@@ -670,6 +670,15 @@ async fn a_restart_asked_by_the_graph_check_ends_incomplete_without_a_pause() {
 }
 
 #[tokio::test]
+async fn a_held_suffix_step_writes_nothing_even_after_admission() {
+    let mut double = Double::happy();
+    double.suffixes = queue([Ok(paused(4)), Err(GuardFailureV1::Held)]);
+    let (outcome, pauses) = run(&mut double).await;
+    assert_eq!(outcome, MemberOutcomeV1::PoisonedStopped);
+    assert!(pauses.is_empty());
+}
+
+#[tokio::test]
 async fn a_consent_stop_before_admission_keeps_the_fork_timeline() {
     let mut double = Double::happy();
     double.publishes = queue([Err(GuardFailureV1::Consent(ConsentStopV1::Revoked))]);
@@ -750,7 +759,7 @@ async fn a_poisoned_host_stops_every_member() {
 #[tokio::test]
 async fn a_fenced_authority_stops_with_nothing_written() {
     let mut double = Double::happy();
-    double.forks = queue([Err(ForkRefusalV1::Held)]);
+    double.forks = queue([Err(ForkRefusalV1::Guard(GuardFailureV1::Held))]);
     let (outcome, pauses) = run(&mut double).await;
     assert_eq!(outcome, MemberOutcomeV1::PoisonedStopped);
     assert!(pauses.is_empty());
