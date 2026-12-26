@@ -25,7 +25,7 @@ pub enum ResidentKeyStoreErrorV1 {
     NeedsKeyRegistry,
     #[error("the resident key is not a person key")]
     NotPersonKey,
-    #[error("the person already has an active key")]
+    #[error("the person already has a key that isn't destroyed")]
     PersonHasKey,
     #[error("resident key row is not stored")]
     NotFound,
@@ -293,7 +293,7 @@ pub enum ResidentKeyStateV1 {
 }
 
 /// The recorded reason that a key is destroyed for.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
 pub enum ResidentDestructionReasonV1 {
     /// A frozen erasure of the row's person, by its request.
     Erasure(ErasureReferenceV1),
@@ -306,9 +306,24 @@ pub enum ResidentDestructionReasonV1 {
     LogEntry(Hash),
 }
 
+/// The debug form holds no authorization digest.
+impl fmt::Debug for ResidentDestructionReasonV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Erasure(request) => formatter.debug_tuple("Erasure").field(request).finish(),
+            Self::GrantEnding(grant) => formatter.debug_tuple("GrantEnding").field(grant).finish(),
+            Self::RetentionEnding(room) => formatter
+                .debug_tuple("RetentionEnding")
+                .field(room)
+                .finish(),
+            Self::LogEntry(_) => formatter.write_str("LogEntry(..)"),
+        }
+    }
+}
+
 /// Why a person key is destroyed, with the authorization that the key registry
 /// records for it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub enum ResidentPersonDestructionV1 {
     /// A frozen erasure of the person, by its request, under the authorization
     /// of the erasure's step.
@@ -318,6 +333,19 @@ pub enum ResidentPersonDestructionV1 {
     },
     /// The deletion log names the key: the digest of that entry.
     LogEntry(Hash),
+}
+
+/// The debug form holds no authorization digest.
+impl fmt::Debug for ResidentPersonDestructionV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Erasure { request, .. } => formatter
+                .debug_struct("Erasure")
+                .field("request", request)
+                .finish_non_exhaustive(),
+            Self::LogEntry(_) => formatter.write_str("LogEntry(..)"),
+        }
+    }
 }
 
 impl ResidentPersonDestructionV1 {
@@ -341,12 +369,23 @@ impl ResidentPersonDestructionV1 {
 }
 
 /// The state of a person key's registry record.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub enum ResidentPersonRecordStateV1 {
     Active,
     /// Its destruction has begun under this authorization.
     DestructionPending(Hash),
     Destroyed,
+}
+
+/// The debug form holds no authorization digest.
+impl fmt::Debug for ResidentPersonRecordStateV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Active => "Active",
+            Self::DestructionPending(_) => "DestructionPending(..)",
+            Self::Destroyed => "Destroyed",
+        })
+    }
 }
 
 impl ResidentPersonRecordStateV1 {
@@ -698,8 +737,8 @@ pub trait ResidentKeyStorePortV1 {
     /// accepted before or a fingerprint that the registry has,
     /// [`ResidentKeyStoreErrorV1::TimeNotRead`] and
     /// [`ResidentKeyStoreErrorV1::ErasedSince`] as for a room's key and
-    /// [`ResidentKeyStoreErrorV1::PersonHasKey`] while the person has an
-    /// active key.
+    /// [`ResidentKeyStoreErrorV1::PersonHasKey`] while a key of the person
+    /// isn't destroyed, also one that is pending.
     fn assign_resident_person_key(
         &mut self,
         key_id: [u8; 16],

@@ -222,6 +222,23 @@ fn a_refused_assignment_changes_nothing() -> TestResult {
 }
 
 #[test]
+fn a_person_whose_key_waits_to_be_destroyed_gets_no_second_key() -> TestResult {
+    for (name, mut store) in stores()? {
+        assigned(&mut *store)?;
+        store.begin_resident_person_key_destruction(KEY, logged(hash(9)))?;
+        let before = snapshot(&*store)?;
+        let second = store.assign_resident_person_key([2; 16], PERSON, hash(2), UNREAD);
+        assert_eq!(second, Err(PersonHasKey), "{name}");
+        assert_eq!(snapshot(&*store)?, before, "{name}");
+        assert_eq!(store.resident_key([2; 16])?, None, "{name}");
+        store.finish_resident_person_key_destruction(KEY)?;
+        let second = store.assign_resident_person_key([2; 16], PERSON, hash(2), UNREAD);
+        assert_eq!(second, Ok(2), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_destruction_takes_both_through_both_states_and_a_replay_changes_nothing() -> TestResult {
     for (name, mut store) in stores()? {
         assigned(&mut *store)?;
@@ -581,6 +598,29 @@ fn a_row_without_a_record_or_an_unreadable_registry_is_refused() -> TestResult {
         assert_eq!(store.record_resident_person_key_lost(KEY), Err(refused));
         assert_eq!(store.resident_key(KEY)?, Some(row(1, Active)), "{change}");
         assert_eq!(listed(&store), records, "{change}");
+        // A registry that can't be read takes no new key.
+        if records.is_err() {
+            let second = store.assign_resident_person_key([2; 16], PERSON, hash(2), UNREAD);
+            assert_eq!(second, Err(refused), "{change}");
+        }
     }
+    Ok(())
+}
+
+#[test]
+fn a_person_key_row_that_cannot_be_read_is_damage() -> TestResult {
+    let directory = tempdir()?;
+    let path = directory.path().join("store.sqlite");
+    let mut store = open(&path)?;
+    assigned(&mut store)?;
+    Connection::open(&path)?
+        .execute_batch("UPDATE resident_records SET record = X'ff' WHERE kind = 0")?;
+    let begun = store.begin_resident_person_key_destruction(KEY, logged(hash(9)));
+    assert_eq!(begun, Err(Damaged));
+    assert_eq!(
+        store.finish_resident_person_key_destruction(KEY),
+        Err(Damaged)
+    );
+    assert_eq!(store.record_resident_person_key_lost(KEY), Err(Damaged));
     Ok(())
 }

@@ -69,6 +69,53 @@ fn a_named_person_key_is_begun_with_the_digest_of_its_entry() -> TestResult {
 }
 
 #[test]
+fn each_named_person_key_has_the_digest_of_its_own_entry() -> TestResult {
+    let (facts, store) = named()?;
+    let first = logged(30, erased(3, 0x66, vec![key(7)])?, false);
+    let second = logged(31, erased(4, 0x44, vec![key(8)])?, false);
+    let entries = [first.entry.clone(), second.entry.clone()];
+    assert_ne!(
+        resident_log_entry_authorization(&entries[0]),
+        resident_log_entry_authorization(&entries[1])
+    );
+    let facts = ResidentFileFactsV1 {
+        log: vec![first, second],
+        ..facts
+    };
+    assert_eq!(
+        plan(facts, &store)?.with_registry,
+        [
+            action(7, false, Some(&entries[0])),
+            action(8, false, Some(&entries[1])),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn an_active_person_key_named_only_by_another_entry_is_refused() -> TestResult {
+    let retired = retained(0x55, vec![key(7)]);
+    let mut store = store();
+    store.keys = vec![person_row(7, 0x66, 1, ResidentKeyStateV1::Active)];
+    store.person_records = vec![record(0x66, 1, LIVE)];
+    let naming = |log| ResidentFileFactsV1 {
+        log,
+        ..holding_keys(&[7])
+    };
+    let only = naming(vec![logged(30, retired.clone(), false)]);
+    assert_eq!(
+        check(only, &store).err(),
+        Some(Refusal::ResidentStoreDamaged)
+    );
+    // An erasure that names it too gives its digest.
+    let erasure = logged(31, erased(3, 0x66, vec![key(7)])?, false);
+    let entry = erasure.entry.clone();
+    let plan = plan(naming(vec![logged(30, retired, false), erasure]), &store)?;
+    assert_eq!(plan.with_registry, [action(7, false, Some(&entry))]);
+    Ok(())
+}
+
+#[test]
 fn the_digest_of_a_named_key_is_the_same_after_starting_again() -> TestResult {
     let (facts, store) = named()?;
     let old: Vec<_> = facts.log.iter().map(|fact| fact.entry.clone()).collect();
@@ -215,5 +262,15 @@ fn the_debug_forms_of_person_facts_name_no_key_or_person() -> TestResult {
     assert!(text.contains("logged: true"), "{text}");
     assert!(!text.contains(&format!("{:?}", key(7))), "{text}");
     assert!(!text.contains("EntityId"), "{text}");
+
+    // No form of a pending key shows the authorization it is pending under.
+    let reason = ResidentDestructionReasonV1::LogEntry(digest());
+    let mut waiting = store;
+    waiting.keys = vec![because(person_row(7, 0x66, 1, PENDING), reason)];
+    waiting.person_records = vec![record(0x66, 1, pending_under(digest()))];
+    let text = format!("{waiting:?}");
+    assert!(text.contains("LogEntry(..)"), "{text}");
+    assert!(text.contains("DestructionPending(..)"), "{text}");
+    assert!(!text.contains(&format!("{:?}", digest())), "{text}");
     Ok(())
 }

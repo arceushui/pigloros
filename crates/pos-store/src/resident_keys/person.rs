@@ -101,17 +101,19 @@ fn person_key(
     let ResidentKeyAssignmentV1::PersonData { person, epoch } = row.assignment else {
         return Err(ResidentKeyStoreErrorV1::NotPersonKey);
     };
-    let identity = KeyIdentityV1::new(owner(person)?, ROLE, epoch);
-    let (state, material) = record(registry, identity)
-        .filter(|(state, _)| state.key_state() == row.state)
-        .ok_or(ResidentKeyStoreErrorV1::Damaged)?;
-    Ok(PersonKey {
-        row,
-        person,
-        epoch,
-        identity,
-        state,
-        material,
+    owner(person).and_then(|owner| {
+        let identity = KeyIdentityV1::new(owner, ROLE, epoch);
+        record(registry, identity)
+            .filter(|(state, _)| state.key_state() == row.state)
+            .ok_or(ResidentKeyStoreErrorV1::Damaged)
+            .map(|(state, material)| PersonKey {
+                row,
+                person,
+                epoch,
+                identity,
+                state,
+                material,
+            })
     })
 }
 
@@ -128,7 +130,12 @@ pub(crate) fn assign(
     ensure_unused_id(records, key_id)?;
     ensure_not_erased_since(records, host, Some(person), highest_time_read)?;
     let mut next = registry.registry()?;
-    if next.active_key(&owner, ROLE).is_some() {
+    // A key that waits to be destroyed is still the person's key.
+    let unfinished = next.key_records().any(|found| {
+        let identity = found.identity;
+        identity.owner_id == owner && identity.role == ROLE && next.tombstone(identity).is_none()
+    });
+    if unfinished {
         return Err(ResidentKeyStoreErrorV1::PersonHasKey);
     }
     let epoch = next
@@ -202,9 +209,9 @@ fn complete(
 ) -> Outcome<()> {
     next.complete_key_destruction(request, deletion_receipt(&request))
         .ok()
-        .ok_or(ResidentKeyStoreErrorV1::Damaged)?;
-    save(records, KEY, &row.key_id, &row)?;
-    registry.replace_registry(&next)
+        .ok_or(ResidentKeyStoreErrorV1::Damaged)
+        .and_then(|_| save(records, KEY, &row.key_id, &row))
+        .and_then(|()| registry.replace_registry(&next))
 }
 
 pub(crate) fn finish_destruction(
@@ -246,8 +253,8 @@ pub(crate) fn record_lost(
             let authorization = resident_lost_key_authorization(key_id, key.person, key.epoch);
             next.begin_key_destruction(key.request(authorization))
                 .ok()
-                .ok_or(ResidentKeyStoreErrorV1::Damaged)?;
-            registry.replace_registry(&next)?;
+                .ok_or(ResidentKeyStoreErrorV1::Damaged)
+                .and_then(|_| registry.replace_registry(&next))?;
             authorization
         }
     };

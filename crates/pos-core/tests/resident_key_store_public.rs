@@ -195,3 +195,43 @@ fn a_person_record_gives_its_rows_state_and_names_no_person_in_debug_text() {
         "ResidentPersonRecordV1 { epoch: 3, state: Active, .. }"
     );
 }
+
+#[test]
+fn the_debug_forms_that_carry_an_authorization_digest_leave_it_out() {
+    let digest = Hash::from_bytes([7; 32]);
+    let request = ErasureReferenceV1::from_digest([6; 32]);
+    let erasure = ResidentPersonDestructionV1::Erasure {
+        request,
+        authorization: digest,
+    };
+    let states = [
+        ResidentPersonRecordStateV1::Active,
+        ResidentPersonRecordStateV1::DestructionPending(digest),
+        ResidentPersonRecordStateV1::Destroyed,
+    ];
+    assert_eq!(
+        format!("{states:?}"),
+        "[Active, DestructionPending(..), Destroyed]"
+    );
+    assert_eq!(
+        format!("{erasure:?}"),
+        format!("Erasure {{ request: {request:?}, .. }}")
+    );
+    let logged = ResidentPersonDestructionV1::LogEntry(digest);
+    assert_eq!(format!("{logged:?}"), "LogEntry(..)");
+    assert_eq!(format!("{:?}", logged.reason()), "LogEntry(..)");
+    let reasons = [
+        (erasure.reason(), format!("Erasure({request:?})")),
+        (
+            ResidentDestructionReasonV1::GrantEnding(grant()),
+            format!("GrantEnding({:?})", grant()),
+        ),
+        (
+            ResidentDestructionReasonV1::RetentionEnding(entity(1)),
+            format!("RetentionEnding({:?})", entity(1)),
+        ),
+    ];
+    for (reason, expected) in reasons {
+        assert_eq!(format!("{reason:?}"), expected);
+    }
+}

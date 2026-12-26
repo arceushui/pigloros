@@ -44,7 +44,10 @@ impl ResidentFileStateV1 {
 /// Why a start is refused. Nothing is changed then.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum ResidentStartRefusalV1 {
-    #[error("the store lacks an erasure's time or the reason of a destruction")]
+    #[error(
+        "the store lacks an erasure's time or the reason of a destruction, \
+         or a person key's row doesn't fit the key registry or the deletion log"
+    )]
     ResidentStoreDamaged,
     #[error("the resident key file is lost or old")]
     KeyFileLostOrOld,
@@ -225,9 +228,10 @@ impl ResidentFileFactsV1 {
     }
 }
 
-/// Whether the person key rows differ from the key registry, a frozen erasure
-/// has no time in the store and in the log, or a key that waits to be destroyed
-/// has no valid reason and the log doesn't name it.
+/// Whether the person key rows differ from the key registry, the log names an
+/// active person key in no erasure's entry, a frozen erasure has no time in
+/// the store and in the log, or a key that waits to be destroyed has no valid
+/// reason and the log doesn't name it.
 fn damaged(facts: Option<&ResidentFileFactsV1>, store: &ResidentStartFactsV1) -> bool {
     let log = || facts.into_iter().flat_map(|facts| &facts.log);
     let logged: BTreeSet<ErasureReferenceV1> = log()
@@ -241,13 +245,20 @@ fn damaged(facts: Option<&ResidentFileFactsV1>, store: &ResidentStartFactsV1) ->
         .erasures
         .iter()
         .any(|erasure| erasure.time.is_none() && !logged.contains(&erasure.identity.request));
+    // Only an erasure's entry names a person key.
+    let misnamed = store.keys.iter().any(|row| {
+        row.state == ResidentKeyStateV1::Active
+            && matches!(row.assignment, ResidentKeyAssignmentV1::PersonData { .. })
+            && named.contains(&row.key_id)
+            && naming_digest(log().map(|fact| &fact.entry), row.key_id).is_none()
+    });
     let reasons = Reasons::of(store);
     let unexplained = store.keys.iter().any(|row| {
         row.state == ResidentKeyStateV1::DestructionPending
             && !reasons.holds(row)
             && !named.contains(&row.key_id)
     });
-    unregistered(store) || untimed || unexplained
+    unregistered(store) || misnamed || untimed || unexplained
 }
 
 /// A person, an epoch and the state that a row or a registry record has.
@@ -371,8 +382,11 @@ fn receipted(erasures: &[ResidentStoredErasureV1]) -> BTreeMap<(EntityId, u8), R
 }
 
 /// The digest of the first entry that names a key.
-fn naming_digest(log: &[ResidentLogEntryV1], key_id: [u8; 16]) -> Option<Hash> {
-    log.iter()
+fn naming_digest<'a>(
+    log: impl IntoIterator<Item = &'a ResidentLogEntryV1>,
+    key_id: [u8; 16],
+) -> Option<Hash> {
+    log.into_iter()
         .filter(|entry| named_keys(&entry.deletion).contains(&key_id))
         .find_map(resident_log_entry_authorization)
 }
