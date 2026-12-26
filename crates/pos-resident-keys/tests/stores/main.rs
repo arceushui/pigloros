@@ -1114,7 +1114,7 @@ impl<D: Database> Town<D> {
         if stop == Stop::Repeats {
             return Ok(plan);
         }
-        self.holder()?.finish_start()?;
+        assert_eq!(self.holder()?.finish_start()?.record, None);
         Ok(plan)
     }
 
@@ -1297,9 +1297,9 @@ impl<D: Database> Town<D> {
     /// Expects exactly these log entries, in any order.
     fn assert_logged(&mut self, expected: &[ResidentDeletionV1]) -> TestResult {
         let logged = self.logged()?;
-        assert_eq!(logged.len(), expected.len(), "{logged:?}");
-        for deletion in expected {
-            assert!(logged.contains(deletion), "{logged:?}");
+        assert_eq!(logged.len(), expected.len(), "entries in the log");
+        for (index, deletion) in expected.iter().enumerate() {
+            assert!(logged.contains(deletion), "entry {index} isn't logged");
         }
         Ok(())
     }

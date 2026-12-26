@@ -374,7 +374,7 @@ fn start(
     let plan = check_start(gateway, &file, None, &facts)?.ok_or("nothing to start")?;
     let (plan, _) = holder.begin_start(plan, WallTime::now())?;
     store.apply_resident_start(&plan.store)?;
-    holder.finish_start()?;
+    assert_eq!(holder.finish_start()?.record, None);
     Ok(plan)
 }
 

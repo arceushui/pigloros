@@ -242,10 +242,16 @@ fn with_a_backup_no_deletion_is_final_until_a_new_copy_is_confirmed() -> TestRes
 
         let started = holder.start_again(&store, 0, days(1))?;
         assert_eq!(started, ResidentStartedAgainV1::default());
-        assert_eq!(holder.content.shared.check_code, Some(code));
+        assert!(
+            holder.content.shared.check_code == Some(code),
+            "the check code differs"
+        );
         let status = holder.status();
         assert!(status.check_code_entered);
-        assert_eq!(status.checking_key, checking_key);
+        assert!(
+            status.checking_key == checking_key,
+            "the checking key differs"
+        );
         assert!(status.receipt == ResidentReceiptStateV1::NoCopy);
         assert_eq!(status.confirmed_number, None);
         assert_eq!(status.next_copy_try, Some(WallTime::from_micros(0)));
@@ -270,7 +276,7 @@ fn with_a_backup_no_deletion_is_final_until_a_new_copy_is_confirmed() -> TestRes
         let looked = look(&mut holder, days(1))?;
         assert_eq!(looked.answer(), ResidentPlaceAnswerV1::NotOurs);
         assert!(holder.prepare_copy(&looked, days(1)).is_err());
-        assert_eq!(fs::read(copy_path(&place))?, old_copy);
+        assert!(fs::read(copy_path(&place))? == old_copy, "the copy differs");
         fs::remove_file(copy_path(&place))?;
         let looked = look(&mut holder, days(2))?;
         let job = holder.prepare_copy(&looked, days(2))?.ok_or("no job")?;
@@ -669,7 +675,10 @@ fn a_damaged_store_stops_starting_again_before_anything_is_written() -> TestResu
         let before = fs::read(key_path(&directory))?;
         assert_eq!(holder.start_again(&kind, 0, now()), Err(damaged));
         assert_eq!(holder.destroy_unknown(&kind), Err(damaged));
-        assert_eq!(fs::read(key_path(&directory))?, before);
+        assert!(
+            fs::read(key_path(&directory))? == before,
+            "the key file differs"
+        );
         let other = state()?;
         let again = ResidentKeyHolder::start_again_without_old_file(
             config(&other),
@@ -696,7 +705,10 @@ fn starting_again_keeps_a_check_code_that_wasnt_entered() -> TestResult {
     let mut holder = created(&state, true)?;
     let code = holder.content.shared.check_code;
     holder.start_again(&store_with(Vec::new()), 0, now())?;
-    assert_eq!(holder.content.shared.check_code, code);
+    assert!(
+        holder.content.shared.check_code == code,
+        "the check code differs"
+    );
     assert!(!holder.status().check_code_entered);
     Ok(())
 }
@@ -767,7 +779,7 @@ fn a_log_that_no_key_file_can_hold_refuses_starting_again() -> TestResult {
             holder.start_again(&store_with(Vec::new()), 0, now()).err(),
             Some(ResidentKeyErrorV1::DeletionDoesNotFit)
         );
-        assert_eq!(fs::read(key_path(&state))?, before, "{backup}");
+        assert!(fs::read(key_path(&state))? == before, "{backup}");
     }
     Ok(())
 }

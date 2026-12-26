@@ -46,7 +46,7 @@ fn records_match_the_published_vectors() -> TestResult {
         let expected = record(receipt)?;
         let bytes = hex(vector);
         assert_eq!(bytes.len(), length);
-        assert_eq!(expected.to_bytes()?, bytes);
+        assert!(expected.to_bytes()? == bytes, "the record differs");
         assert_eq!(ResidentRestoreRecordV1::from_bytes(&bytes)?, expected);
     }
     Ok(())
