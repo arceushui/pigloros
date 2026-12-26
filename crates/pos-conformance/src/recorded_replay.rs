@@ -64,6 +64,12 @@
 //! scheme documented in [`crate::verification_execution`]; Event payloads are
 //! compared as canonical bytes.
 //!
+//! # One stored result
+//!
+//! [`execute_export_replay_v1`](crate::execute_export_replay_v1) takes the
+//! same steps over the full logical history of an exported Timeline and
+//! compares the published form of the result with one stored value.
+//!
 //! [`preflight_verification_v1`]: crate::preflight_verification_v1
 
 use crate::{
@@ -71,9 +77,11 @@ use crate::{
     VerificationPreflightCoordinateV1, VerificationPreflightInputV1,
 };
 use pos_core::{
-    CoreError, ErasureArtifactClassV1, ErasureReferenceV1, ReplayClaimEvaluationV1, TimelineExport,
+    CoreError, ErasureArtifactClassV1, ErasureReferenceV1, Event, ReplayClaimEvaluationV1,
+    StateRegistry, TimelineExport, TimelineId,
 };
 use pos_state::ProjectionRegistry;
+use std::collections::HashMap;
 
 use crate::authoritative_comparison::AuthoritativeStreamV1;
 use crate::verification_execution::{
@@ -142,6 +150,31 @@ pub fn execute_recorded_replay_v1(
         expected,
         fixture_digest,
     } = input;
+    run_recorded_replay(
+        preflight,
+        closure,
+        replay_claim_evaluation,
+        fixture_digest,
+        projections,
+        |header, claim, _, actual| header.compare(claim, expected, actual),
+    )
+}
+
+/// Admit and rebuild one `RecordedReplay` closure and let `compare` judge the
+/// rebuilt stream of its export; a refusal is sealed without a comparison.
+pub(crate) fn run_recorded_replay(
+    preflight: VerificationPreflightInputV1<'_>,
+    closure: RecordedReplayClosureV1<'_>,
+    replay_claim_evaluation: &ReplayClaimEvaluationV1,
+    fixture_digest: Option<[u8; 32]>,
+    projections: &mut ProjectionRegistry,
+    compare: impl FnOnce(
+        &ResultHeader,
+        ReplayClaimV1,
+        &TimelineExport,
+        &AuthoritativeStreamV1,
+    ) -> Result<VerificationExecutionOutcomeV1, CoreError>,
+) -> Result<VerificationExecutionOutcomeV1, CoreError> {
     let header = ResultHeader::new(
         &preflight,
         closure
@@ -177,15 +210,23 @@ pub fn execute_recorded_replay_v1(
         _ => Err(refuse_incomplete_closure(preflight)),
     };
     match rebuilt {
-        Ok((claim, export, snapshot)) => authoritative_stream(
-            export.timeline.id().inner().to_bytes(),
-            &export.events,
-            &snapshot,
-            |event| event.id.inner().to_bytes(),
-        )
-        .and_then(|actual| header.compare(claim, expected, &actual)),
+        Ok((claim, export, snapshot)) => {
+            history_stream(export.timeline.id(), &export.events, &snapshot)
+                .and_then(|actual| compare(&header, claim, export, &actual))
+        }
         Err(refusal) => header.refuse(refusal),
     }
+}
+
+/// The authoritative stream of one Timeline's recorded history.
+pub(crate) fn history_stream<S: std::hash::BuildHasher>(
+    timeline: TimelineId,
+    events: &[Event],
+    snapshot: &HashMap<String, StateRegistry, S>,
+) -> Result<AuthoritativeStreamV1, CoreError> {
+    authoritative_stream(timeline.inner().to_bytes(), events, snapshot, |event| {
+        event.id.inner().to_bytes()
+    })
 }
 
 fn degrade_claim(

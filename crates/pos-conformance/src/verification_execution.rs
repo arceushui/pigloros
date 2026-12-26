@@ -64,8 +64,8 @@ use pos_core::{CoreError, Event, StateRegistry, TimelineId};
 use pos_state::ProjectionRegistry;
 
 use crate::authoritative_comparison::{
-    first_divergence_v1, AuthoritativeStreamV1, CheckpointDigestV1, ComparedEventV1,
-    DivergenceContextV1, TickBoundaryCoordinateV1, TimelinePositionV1,
+    first_divergence_v1, result_divergence_v1, AuthoritativeStreamV1, CheckpointDigestV1,
+    ComparedEventV1, DivergenceContextV1, TickBoundaryCoordinateV1, TimelinePositionV1,
 };
 
 const EVENT_IDENTITY_DOMAIN_V1: &[u8] = b"PiglorOS.RecordedReplayEventIdentity.v1";
@@ -337,11 +337,28 @@ pub fn rebuild_projections(
     timeline: TimelineId,
     events: &[Event],
 ) -> Result<HashMap<String, StateRegistry>, Refusal> {
-    projections.clear_state();
-    projections.fold_events(timeline, events);
+    fold_history(projections, timeline, events, || true);
     projections
         .state_snapshot(timeline)
         .map_err(|_| missing(claim))
+}
+
+/// Clear `projections` and fold `events` into it, asking `may_continue`
+/// before each Event; `false` when it said no and the fold stopped there.
+pub(crate) fn fold_history(
+    projections: &mut ProjectionRegistry,
+    timeline: TimelineId,
+    events: &[Event],
+    mut may_continue: impl FnMut() -> bool,
+) -> bool {
+    projections.clear_state();
+    for event in events {
+        if !may_continue() {
+            return false;
+        }
+        projections.fold_events(timeline, std::slice::from_ref(event));
+    }
+    true
 }
 
 /// The authoritative stream of `events` and their Projection `snapshot`,
@@ -361,11 +378,7 @@ pub fn authoritative_stream<S: std::hash::BuildHasher>(
         let bytes = bytes.as_slice();
         let mut digest = domain_hasher(CHECKPOINT_DOMAIN_V1);
         digest.update(bytes);
-        let coordinate = TickBoundaryCoordinateV1 {
-            timeline_id,
-            fold_cursor: events.last().map_or(0, |event| event.seq.as_u64()),
-            tick: 0,
-        };
+        let coordinate = checkpoint_coordinate(timeline_id, events);
         let checkpoint = CheckpointDigestV1 {
             digest: *digest.finalize().as_bytes(),
             size: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
@@ -379,6 +392,18 @@ pub fn authoritative_stream<S: std::hash::BuildHasher>(
             ..AuthoritativeStreamV1::default()
         }
     })
+}
+
+/// The coordinate of the one Projection checkpoint of `events`.
+pub(crate) fn checkpoint_coordinate(
+    timeline_id: [u8; 16],
+    events: &[Event],
+) -> TickBoundaryCoordinateV1 {
+    TickBoundaryCoordinateV1 {
+        timeline_id,
+        fold_cursor: events.last().map_or(0, |event| event.seq.as_u64()),
+        tick: 0,
+    }
 }
 
 fn compared_event(
@@ -408,7 +433,7 @@ fn compared_event(
     (position, compared)
 }
 
-fn authoritative_result_digest(actual: &AuthoritativeStreamV1) -> [u8; 32] {
+pub(crate) fn authoritative_result_digest(actual: &AuthoritativeStreamV1) -> [u8; 32] {
     let mut digest = domain_hasher(AUTHORITATIVE_RESULT_DOMAIN_V1);
     digest.update(&count(actual.events.len()));
     for (position, event) in &actual.events {
@@ -586,7 +611,26 @@ impl ResultHeader {
         expected: &AuthoritativeStreamV1,
         actual: &AuthoritativeStreamV1,
     ) -> Result<VerificationExecutionOutcomeV1, CoreError> {
-        let context = DivergenceContextV1 {
+        let result_digest = authoritative_result_digest(actual);
+        first_divergence_v1(&self.context(replay_claim), expected, actual)
+            .and_then(|divergence| self.conclude(replay_claim, result_digest, divergence))
+    }
+
+    /// Compare the published form of a result with the one stored value:
+    /// `VerifiedExact`, or `Diverged` with a `DVR1` at `checkpoint`.
+    pub(crate) fn compare_published(
+        &self,
+        replay_claim: ReplayClaimV1,
+        checkpoint: TickBoundaryCoordinateV1,
+        expected: [u8; 32],
+        actual: [u8; 32],
+    ) -> Result<VerificationExecutionOutcomeV1, CoreError> {
+        result_divergence_v1(&self.context(replay_claim), checkpoint, expected, actual)
+            .and_then(|divergence| self.conclude(replay_claim, actual, divergence))
+    }
+
+    const fn context(&self, replay_claim: ReplayClaimV1) -> DivergenceContextV1 {
+        DivergenceContextV1 {
             request_digest: self.request_digest,
             manifest_digest: self.manifest_digest,
             execution_profile_digest: self.execution_profile_digest,
@@ -594,23 +638,29 @@ impl ResultHeader {
             evaluator_digest: self.evaluator_digest,
             reproducibility_class: self.reproducibility_class,
             replay_claim,
+        }
+    }
+
+    /// Seal a compared run; `divergence` decides the outcome.
+    fn conclude(
+        &self,
+        replay_claim: ReplayClaimV1,
+        authoritative_result_digest: [u8; 32],
+        divergence: Option<DivergenceReportV1>,
+    ) -> Result<VerificationExecutionOutcomeV1, CoreError> {
+        let outcome = if divergence.is_some() {
+            VerificationOutcomeV1::Diverged
+        } else {
+            VerificationOutcomeV1::VerifiedExact
         };
-        let authoritative_result_digest = Some(authoritative_result_digest(actual));
-        first_divergence_v1(&context, expected, actual).and_then(|divergence| {
-            let outcome = if divergence.is_some() {
-                VerificationOutcomeV1::Diverged
-            } else {
-                VerificationOutcomeV1::VerifiedExact
-            };
-            self.seal(Verdict {
-                outcome,
-                replay_claim,
-                authoritative_result_digest,
-                divergence_report_digest: divergence.as_ref().map(|report| report.report_digest),
-                first_error: None,
-            })
-            .map(|result| VerificationExecutionOutcomeV1 { result, divergence })
+        self.seal(Verdict {
+            outcome,
+            replay_claim,
+            authoritative_result_digest: Some(authoritative_result_digest),
+            divergence_report_digest: divergence.as_ref().map(|report| report.report_digest),
+            first_error: None,
         })
+        .map(|result| VerificationExecutionOutcomeV1 { result, divergence })
     }
 
     /// Set the result digest and pass the result through the `VRR1` codec.
