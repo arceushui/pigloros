@@ -356,20 +356,21 @@ fn a_driven_erasure_destroys_every_epoch_once_its_key_file_answers() -> TestResu
                 two_epochs(store)
             },
         )?;
-        let refusal = Arc::new(Mutex::new(Some(Unavailable)));
-        let file = answering(&refusal);
+        let file = key_file(|call| match call {
+            1 => Err(Unavailable),
+            2 => Err(DoesNotFit),
+            _ => Ok(()),
+        });
         submitted(&mut fixture.host, 1, ErasureScopeV1::PrivateSubjectData)?;
-        for next in [Some(DoesNotFit), None] {
+        for _ in 0..2 {
             fixture.host.bind_resident_key_file(file.clone());
             assert_eq!(
                 driver().drive(&mut fixture.host, request).map(drop),
                 Err(ErasureHostErrorV1::AdapterFailure),
                 "{adapter:?}"
             );
-            *refusal.lock().unwrap_or_else(PoisonError::into_inner) = next;
             fixture = fixture.restarted()?;
         }
-        let refused = file.removed().len();
         fixture.host.bind_resident_key_file(file.clone());
         let receipt = finalized(driver().drive(&mut fixture.host, request)?)?;
         assert_eq!(receipt.lifecycle(), ErasureLifecycleV1::PartialFailure);
@@ -384,9 +385,9 @@ fn a_driven_erasure_destroys_every_epoch_once_its_key_file_answers() -> TestResu
             [ErasureAcknowledgementOutcomeV1::Acknowledged; 2],
             "{adapter:?}"
         );
-        // Only the live key was in the key file, and one more call removed it.
+        // Only the live key was in the key file, and a pass asked for it once.
         let removed = file.removed();
-        assert_eq!(removed.len(), refused + 1, "{adapter:?}");
+        assert_eq!(removed.len(), 3, "{adapter:?}");
         assert!(removed.iter().all(|removal| removal.key_id == PERSON_KEY));
         if let Some(store) = &fixture.sqlite {
             assert_eq!(states(&store.path)?, [(1, Destroyed), (2, Destroyed)]);
@@ -626,6 +627,46 @@ fn a_refused_key_erases_the_rest_and_what_waits_for_it_follows() -> TestResult {
             }
             assert_eq!(redacted, artifacts, "{adapter:?}");
         }
+    }
+    Ok(())
+}
+
+/// One store command of [`LocalErasureDriverV1::advance`] after another, up
+/// to the one that finds nothing to do.
+fn advanced_pass(
+    driver: &LocalErasureDriverV1,
+    host: &mut ErasureExecutionHostV1,
+) -> TestResult<usize> {
+    let mut steps = 0;
+    while driver.advance(host)?.step != LocalErasureStepV1::Idle {
+        steps += 1;
+    }
+    Ok(steps)
+}
+
+/// Every try of a key step copies and measures a key file, so a pass tries a
+/// refused one once, however many commands it runs after it.
+#[test]
+fn a_pass_asks_a_refusing_key_file_once() -> TestResult {
+    for adapter in ADAPTERS {
+        let (mut fixture, ()) = Fixture::open(
+            adapter,
+            &GrantShape::standard(),
+            (driver_case()?, 4_096),
+            readable_by_the_person_key,
+        )?;
+        let file = key_file(|_| Err(DoesNotFit));
+        fixture.host.bind_resident_key_file(file.clone());
+        submitted(&mut fixture.host, 1, ErasureScopeV1::PrivateSubjectData)?;
+        let driver = driver();
+        assert!(
+            advanced_pass(&driver, &mut fixture.host)? > 1,
+            "{adapter:?}"
+        );
+        assert_eq!(file.removed().len(), 1, "{adapter:?}");
+        // The next pass asks again, once.
+        assert_eq!(advanced_pass(&driver, &mut fixture.host)?, 0);
+        assert_eq!(file.removed().len(), 2, "{adapter:?}");
     }
     Ok(())
 }

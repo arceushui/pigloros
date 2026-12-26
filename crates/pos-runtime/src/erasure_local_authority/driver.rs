@@ -10,11 +10,14 @@
 //! admission covers. Every step is one durable transition, so a crash
 //! anywhere resumes at the next step on restart.
 
+use std::collections::BTreeSet;
+use std::sync::{Mutex, PoisonError};
+
 use pos_core::{
     ErasureAcknowledgementOutcomeV1, ErasureAcknowledgementV1, ErasureHostErrorV1,
-    ErasureLifecycleV1, ErasureOwnerCommandV1, ErasureOwnerResultV1, ErasureReceiptInputV1,
-    ErasureReceiptV1, ErasureReferenceV1, ErasureReplayClaimV1, ErasureRetryAdmissionV1,
-    ErasureStateTransitionV1,
+    ErasureInventoryCategoryV1, ErasureLifecycleV1, ErasureOwnerCommandV1, ErasureOwnerResultV1,
+    ErasureReceiptInputV1, ErasureReceiptV1, ErasureReferenceV1, ErasureReplayClaimV1,
+    ErasureRetryAdmissionV1, ErasureStateTransitionV1,
 };
 
 use super::freeze::LOCAL_FREEZE_POSITION;
@@ -23,7 +26,7 @@ use super::{
     LOCAL_ERASURE_MAX_REPREPARE_V1,
 };
 use crate::erasure_host::{LocalAttemptPreparationV1, LocalFreezePreparationV1};
-use crate::ErasureExecutionHostV1;
+use crate::{ErasureCommandSenderV1, ErasureExecutionHostV1};
 
 /// The one durable transition [`LocalErasureDriverV1::step`] committed.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -74,7 +77,14 @@ pub enum LocalErasureSweepV1 {
 /// The single-host erasure driver of one deployment.
 pub struct LocalErasureDriverV1 {
     signer: LocalErasureSignerV1,
+    /// The key commands whose key step was refused in the pass that
+    /// [`Self::advance`] is in the middle of.
+    refused: Mutex<RefusedV1>,
 }
+
+/// The key commands of one pass whose key step was refused. Each try copies
+/// and measures a whole key file, so a pass tries a command once.
+type RefusedV1 = BTreeSet<ErasureReferenceV1>;
 
 /// The transition of an access freeze under `provenance` (ADR-136 §6: the
 /// freeze position is 1).
@@ -134,7 +144,10 @@ impl LocalErasureDriverV1 {
     /// A driver that signs with `signer`.
     #[must_use]
     pub const fn new(signer: LocalErasureSignerV1) -> Self {
-        Self { signer }
+        Self {
+            signer,
+            refused: Mutex::new(BTreeSet::new()),
+        }
     }
 
     /// The startup sweep of unreferenced ELS1, ELO1, ELAD1, ELCG1, ELNEG1
@@ -179,6 +192,9 @@ impl LocalErasureDriverV1 {
     /// host interleaves between two transitions (ADR-136 §5; owner decision
     /// D7 of 2026-11-18 on #1413).
     ///
+    /// The calls up to the next [`LocalErasureStepV1::Idle`] are one pass,
+    /// which tries a refused key command once.
+    ///
     /// # Errors
     /// The payload-free error of a host whose requests cannot be listed.
     pub fn advance(
@@ -189,9 +205,10 @@ impl LocalErasureDriverV1 {
             .and_then(|mut sender| sender.local_erasure_requests())
             .map(|requests| {
                 let mut deferred = Vec::new();
+                let mut pass = std::mem::take(&mut *self.refused());
                 let step = requests
                     .into_iter()
-                    .find_map(|request| match self.step(host, request) {
+                    .find_map(|request| match self.step_in(host, request, &mut pass) {
                         Ok(LocalErasureStepV1::Idle) => None,
                         Ok(step) => Some(step),
                         Err(_) => {
@@ -200,6 +217,9 @@ impl LocalErasureDriverV1 {
                         }
                     })
                     .unwrap_or(LocalErasureStepV1::Idle);
+                if step != LocalErasureStepV1::Idle {
+                    *self.refused() = pass;
+                }
                 LocalErasureAdvanceV1 { step, deferred }
             })
     }
@@ -216,8 +236,9 @@ impl LocalErasureDriverV1 {
         request: ErasureReferenceV1,
     ) -> Result<LocalErasureStepV1, ErasureHostErrorV1> {
         let mut last = LocalErasureStepV1::Idle;
+        let mut pass = RefusedV1::new();
         loop {
-            match self.step(host, request)? {
+            match self.step_in(host, request, &mut pass)? {
                 LocalErasureStepV1::Idle => return Ok(last),
                 step => last = step,
             }
@@ -256,6 +277,21 @@ impl LocalErasureDriverV1 {
         host: &mut ErasureExecutionHostV1,
         request: ErasureReferenceV1,
     ) -> Result<LocalErasureStepV1, ErasureHostErrorV1> {
+        self.step_in(host, request, &mut RefusedV1::new())
+    }
+
+    /// The refused key commands of the pass of [`Self::advance`].
+    fn refused(&self) -> std::sync::MutexGuard<'_, RefusedV1> {
+        self.refused.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// [`Self::step`] in a pass that has refused the commands of `pass`.
+    fn step_in(
+        &self,
+        host: &mut ErasureExecutionHostV1,
+        request: ErasureReferenceV1,
+        pass: &mut RefusedV1,
+    ) -> Result<LocalErasureStepV1, ErasureHostErrorV1> {
         host.read_sender()
             .and_then(|mut reads| reads.erasure_state(request))
             .and_then(|state| {
@@ -272,7 +308,7 @@ impl LocalErasureDriverV1 {
                         ErasureLifecycleV1::AccessFrozen
                         | ErasureLifecycleV1::DestructionDispatched
                         | ErasureLifecycleV1::AwaitingAcknowledgements
-                        | ErasureLifecycleV1::PartialFailure => self.attempt(host, request),
+                        | ErasureLifecycleV1::PartialFailure => self.attempt(host, request, pass),
                     }
                 })
             })
@@ -344,15 +380,14 @@ impl LocalErasureDriverV1 {
         &self,
         host: &mut ErasureExecutionHostV1,
         request: ErasureReferenceV1,
+        pass: &mut RefusedV1,
     ) -> Result<LocalErasureStepV1, ErasureHostErrorV1> {
         host.command_sender()
             .and_then(|mut sender| {
                 sender
                     .dispatched_owner_commands(request)
                     .and_then(|commands| {
-                        first_result(&commands, |command| {
-                            LocalErasureExecutorV1::run(&mut sender, command)
-                        })
+                        first_result(&commands, |command| run_once(&mut sender, command, pass))
                     })
             })
             .and_then(|executed| match executed {
@@ -431,6 +466,24 @@ impl LocalErasureDriverV1 {
                 .map(|receipt| LocalErasureStepV1::Finalized(Box::new(receipt)))
         })
     }
+}
+
+/// Run `command`, unless it is a key command that `pass` has refused. A key
+/// command that is held back was refused, and `pass` keeps it.
+fn run_once(
+    sender: &mut ErasureCommandSenderV1<'_>,
+    command: &ErasureOwnerCommandV1,
+    pass: &mut RefusedV1,
+) -> Result<Option<ErasureOwnerResultV1>, ErasureHostErrorV1> {
+    let destruction = command.destruction;
+    if pass.contains(&destruction.command) {
+        return Ok(None);
+    }
+    let outcome = LocalErasureExecutorV1::run(sender, command);
+    if outcome == Ok(None) && destruction.category == ErasureInventoryCategoryV1::Key {
+        pass.insert(destruction.command);
+    }
+    outcome
 }
 
 /// Run the outbox `commands` in order up to the first that makes an owner
