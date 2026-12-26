@@ -1,5 +1,5 @@
-//! Pure host inputs of a counterfactual admission: the frozen-artifact port
-//! and the Intervention authority decision.
+//! Pure host inputs of a counterfactual admission: the Intervention value
+//! schema and the Intervention authority decision.
 
 pub mod authority;
 pub mod frozen;

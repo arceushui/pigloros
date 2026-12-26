@@ -1,9 +1,13 @@
-//! The read that resolves a claim's Intervention values to their bytes.
+//! A claim's Intervention values: their bytes and their artifact availability.
 
 use std::collections::BTreeMap;
 
+use pos_conformance::counterfactual::plan::FrozenArtifactDescriptorV1;
 use pos_core::{
     ConsentAuthorityErrorV1, CoreError, EntityId, ErasureHostErrorV1, Event, TimelineId,
+};
+use pos_runtime::counterfactual::coordinator::{
+    CounterfactualFrozenArtifactsV1, FrozenArtifactAvailabilityV1,
 };
 use pos_runtime::counterfactual::intervention_value::intervention_value_cbor_v1;
 use pos_runtime::counterfactual::request_plan::intervention_value_digest_v1;
@@ -14,7 +18,10 @@ use pos_runtime::{
 use super::{
     bound_content, content_root, plan::members_digest, read_content_event, StoredContentV1,
 };
-use crate::executor::counterfactual::records::{ClaimRecordV1, InterventionRequestV1};
+use crate::executor::counterfactual::{
+    host_inputs::frozen::INTERVENTION_VALUE_SCHEMA_ID,
+    records::{ClaimRecordV1, InterventionRequestV1},
+};
 
 /// Why the Intervention values of a claim could not be read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,8 +62,9 @@ impl From<ConsentSnapshotReadErrorV1<ErasureHostErrorV1>> for InterventionValues
 /// The Intervention value bytes of one claim, resolved by their digest.
 ///
 /// This is a snapshot of one read. Load it for each use and do not keep it
-/// across commands: an erasure after [`Self::load`] is not seen.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// across commands: an erasure after [`Self::load`] is not seen. It also
+/// answers which value artifacts it holds, and the default holds none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GatewayInterventionValuesV1 {
     values: BTreeMap<[u8; 32], Vec<u8>>,
 }
@@ -97,6 +105,24 @@ impl GatewayInterventionValuesV1 {
 impl CounterfactualInterventionValueReadPortV1 for GatewayInterventionValuesV1 {
     fn value_bytes(&self, value_digest: &[u8; 32]) -> Result<Option<Vec<u8>>, CoreError> {
         Ok(self.values.get(value_digest).cloned())
+    }
+}
+
+/// An artifact is `Present` when its schema is the Intervention value schema
+/// and its digest is that of a held value, and `Missing` otherwise. No value is
+/// keyed by anything but its digest, so a digest mismatch is never reported.
+impl CounterfactualFrozenArtifactsV1 for GatewayInterventionValuesV1 {
+    fn availability(
+        &self,
+        descriptor: &FrozenArtifactDescriptorV1,
+    ) -> FrozenArtifactAvailabilityV1 {
+        if descriptor.schema_id == INTERVENTION_VALUE_SCHEMA_ID
+            && self.values.contains_key(&descriptor.artifact_digest)
+        {
+            FrozenArtifactAvailabilityV1::Present
+        } else {
+            FrozenArtifactAvailabilityV1::Missing
+        }
     }
 }
 
