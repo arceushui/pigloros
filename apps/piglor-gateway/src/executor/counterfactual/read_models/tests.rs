@@ -1,5 +1,8 @@
 use pos_core::counterfactual_store::test_fixtures::{facts, hash};
-use pos_core::{CanonicalBytes, ErasureReferenceV1, EventDraft, EventId, Kind};
+use pos_core::{
+    CanonicalBytes, ErasureReferenceV1, EventDraft, EventId, GatewayModeBindingHostV1,
+    GatewayModeProfileRefV1, Kind,
+};
 use pos_store::StoreConfig;
 
 use super::*;
@@ -212,6 +215,29 @@ fn running(label: &str, child: TimelineId) -> ForkMemberViewV1 {
     }
 }
 
+/// The mode binding a fixture's claim commits under.
+#[derive(Clone, Copy)]
+struct BoundMode {
+    profile: GatewayModeProfileIdV1,
+    /// The profile's served text.
+    id: &'static str,
+    epoch: u8,
+}
+
+/// The binding a fixture's host starts with.
+const FIRST_BINDING: BoundMode = BoundMode {
+    profile: GatewayModeProfileIdV1::Local,
+    id: "gateway-mode-local-v1",
+    epoch: 1,
+};
+
+/// The binding after one migration.
+const MIGRATED_BINDING: BoundMode = BoundMode {
+    profile: GatewayModeProfileIdV1::AirGapped,
+    id: "gateway-mode-air-gapped-v1",
+    epoch: 2,
+};
+
 /// One deterministic CBOR text item of at most 255 bytes.
 fn text_item(text: &str) -> Vec<u8> {
     let length = must(u8::try_from(text.len()));
@@ -230,11 +256,12 @@ fn hex_item(digest: &[u8; 32]) -> Vec<u8> {
 }
 
 /// The provenance digest built byte by byte, from the stored claim payload, the
-/// result payload digests by member and the fixtures' Local mode binding.
+/// result payload digests by member and the claim's mode binding.
 fn hand_built_digest(
     record: &ClaimRecordV1,
     claim: Ulid,
     results: &BTreeMap<u8, [u8; 32]>,
+    mode: BoundMode,
 ) -> [u8; 32] {
     let (kind, plans) = match record.kind {
         CounterfactualKindV1::Fork => ("fork", vec![plan()]),
@@ -256,9 +283,9 @@ fn hand_built_digest(
         let result = results.get(&member);
         bytes.extend(result.map_or_else(|| vec![0xf6], hex_item));
     }
-    bytes.extend(text_item("gateway-mode-local-v1"));
+    bytes.extend(text_item(mode.id));
     bytes.extend(hex_item(&record.mode_profile_digest));
-    bytes.push(0x01);
+    bytes.push(mode.epoch);
     *blake3::hash(&bytes).as_bytes()
 }
 
@@ -270,6 +297,7 @@ struct Fixture {
     claim: Ulid,
     /// The payload digest of each member's written result.
     results: BTreeMap<u8, [u8; 32]>,
+    mode: BoundMode,
 }
 
 impl Fixture {
@@ -278,7 +306,31 @@ impl Fixture {
         content: &StoredContentV1,
         edit: impl FnOnce(&mut ClaimRecordV1),
     ) -> Self {
+        let sources = Sources::on(fork_host(config));
+        Self::on(sources, FIRST_BINDING, content, edit)
+    }
+
+    /// A claim committed after the store migrated to the air-gapped profile.
+    fn migrated(config: StoreConfig, content: &StoredContentV1) -> Self {
         let mut sources = Sources::on(fork_host(config));
+        let binding = sources.host.gateway_mode_binding();
+        let current = must(binding.load_mode_binding());
+        let from = must(current.ok_or("unbound host")).profile().clone();
+        let to = must(GatewayModeProfileRefV1::try_new(
+            MIGRATED_BINDING.id,
+            [0x7a; 32],
+        ));
+        let permit = must(GatewayModeBindingHostV1::new().authorize_migration(from, to));
+        must(binding.migrate_mode(permit));
+        Self::on(sources, MIGRATED_BINDING, content, |_| {})
+    }
+
+    fn on(
+        mut sources: Sources,
+        mode: BoundMode,
+        content: &StoredContentV1,
+        edit: impl FnOnce(&mut ClaimRecordV1),
+    ) -> Self {
         must(open_requests_timeline(&mut sources.host));
         {
             let mut commands = must(sources.host.command_sender());
@@ -306,6 +358,7 @@ impl Fixture {
             record,
             claim: claim.inner(),
             results: BTreeMap::new(),
+            mode,
         }
     }
 
@@ -445,7 +498,7 @@ impl Fixture {
     }
 
     fn hand_built(&self) -> [u8; 32] {
-        hand_built_digest(&self.record, self.claim, &self.results)
+        hand_built_digest(&self.record, self.claim, &self.results, self.mode)
     }
 
     /// The generation and digest of the Ensemble read, whose digest is the
@@ -491,9 +544,9 @@ impl Fixture {
             claim_event_id: self.claim,
             claim: self.record.clone(),
             mode_profile: ClaimModeProfileV1 {
-                profile: GatewayModeProfileIdV1::Local,
+                profile: self.mode.profile,
                 digest: self.record.mode_profile_digest,
-                binding_epoch: NonZeroU64::MIN,
+                binding_epoch: must(NonZeroU64::try_from(u64::from(self.mode.epoch))),
             },
             replay_claim,
             tier: "strict",
@@ -613,6 +666,15 @@ fn an_ended_fork_is_at_generation_two_with_its_result_in_the_digest() {
         assert_eq!(ended.generation, 2);
         assert_eq!(ended.provenance_digest, fixture.hand_built());
         assert_ne!(ended.provenance_digest, admitted.provenance_digest);
+    }
+}
+
+#[test]
+fn a_claim_under_a_later_binding_hashes_that_profile_and_epoch() {
+    for config in [StoreConfig::Memory, StoreConfig::SqliteInMemory] {
+        let mut fixture = Fixture::migrated(config, &fork_of(RequestedClaimV1::Exact));
+        let expected = fixture.fork_view(view("first", LifecycleV1::Admitted));
+        assert_eq!(fixture.read_fork(), Ok(expected));
     }
 }
 
