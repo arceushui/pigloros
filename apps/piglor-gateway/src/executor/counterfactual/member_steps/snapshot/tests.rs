@@ -15,7 +15,7 @@ use pos_store::StoreConfig;
 use super::*;
 use crate::executor::counterfactual::{
     claim_records::ClaimRefV1,
-    commit::sources::tests::must,
+    commit::{sources::tests::must, GatewayInterventionValuesV1},
     host_inputs::authority::DeclaredTargetsV1,
     member_fork::ForkedMemberV1,
     member_steps::{
@@ -37,6 +37,7 @@ struct History<S> {
     cut: Seq,
     fork: TimelineId,
     plan: CounterfactualPlanV1,
+    values: GatewayInterventionValuesV1,
 }
 
 trait RecordingStore: EventStore + ScheduledAdmissionPortsV1 + DeclarationReadPortsV1 {}
@@ -88,7 +89,13 @@ fn history<S: RecordingStore>(mut store: S) -> History<S> {
     let child = forking.fork_restored_timeline(&mut store, root, head.last_seq, "fork");
     let fork = must(child).id();
 
-    let mut plan = Lab::new(StoreConfig::Memory).forked.rebuilt.plan;
+    let mut lab = Lab::new(StoreConfig::Memory);
+    let values = must(GatewayInterventionValuesV1::load(
+        &mut lab.fixture.sources.host,
+        lab.fixture.entity,
+        &lab.fixture.committed.claim,
+    ));
+    let mut plan = lab.forked.rebuilt.plan;
     plan.parent_timeline_id = root.inner().to_bytes();
     plan.parent_cut_seq = head.last_seq.as_u64();
     plan.parent_cut_tick = head.tick;
@@ -105,6 +112,7 @@ fn history<S: RecordingStore>(mut store: S) -> History<S> {
         cut: head.last_seq,
         fork,
         plan,
+        values,
     }
 }
 
@@ -115,6 +123,7 @@ fn capture<S: RecordingStore>(history: &History<S>) -> DryRunSnapshotV1 {
         history.fork,
         BOUNDS,
         EPOCH,
+        history.values.clone(),
     ))
 }
 
@@ -263,7 +272,7 @@ fn assert_same_dry_run<S: RecordingStore>(history: &History<S>) {
             .map(|target| (target.target_schema_id, target.target_field)),
     );
     let direct = steps.with_execution(EPOCH, &targets, &[], |execution| {
-        execution.declare(&history.store, &mut registry)
+        execution.declare(&history.store, &mut registry, &history.values)
     });
     let snapshot = capture(history);
     let mut replaying = restored(history).with_consent_gate(consent());
@@ -351,6 +360,7 @@ fn a_capture_pages_each_row_kind_up_to_its_bound() {
             history.fork,
             bounds,
             EPOCH,
+            history.values.clone(),
             1,
         ))
     };
@@ -505,7 +515,9 @@ fn a_failed_read_fails_the_capture_with_its_cause() {
             store: &history.store,
             fails,
         };
-        let captured = DryRunSnapshotV1::capture(&port, &history.plan, history.fork, BOUNDS, EPOCH);
+        let values = history.values.clone();
+        let captured =
+            DryRunSnapshotV1::capture(&port, &history.plan, history.fork, BOUNDS, EPOCH, values);
         assert_eq!(captured.map(drop), Err(expected), "{fails}");
     }
 }

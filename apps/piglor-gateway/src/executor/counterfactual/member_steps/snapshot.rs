@@ -1,4 +1,4 @@
-//! The reads of one dry run, taken in one guarded step.
+//! The reads and Intervention values of one dry run, taken in one guarded step.
 //!
 //! [`DryRunSnapshotV1`] answers the three read traits the declaration takes, so
 //! the dry run can run with no fence held. A read the capture did not make is a
@@ -22,14 +22,15 @@ use pos_time::counterfactual::dependency_graph::{
 };
 use ulid::Ulid;
 
-use crate::executor::counterfactual::run::{
-    read_prefix, DeclarationReadPortsV1, StepFailureV1, PREFIX_READ_BOUNDS,
+use crate::executor::counterfactual::{
+    commit::GatewayInterventionValuesV1,
+    run::{read_prefix, DeclarationReadPortsV1, StepFailureV1, PREFIX_READ_BOUNDS},
 };
 
 /// The pages one paged read made, in order.
 type Pages<T> = Vec<(DependencyPageRequestV1, DependencyPageV1<T>)>;
 
-/// The owned reads of one dry run.
+/// The owned reads and Intervention values of one dry run.
 #[derive(Debug)]
 pub struct DryRunSnapshotV1 {
     revocation_epoch: u64,
@@ -43,6 +44,7 @@ pub struct DryRunSnapshotV1 {
     event_nodes: BTreeMap<Seq, DependencyNodeRecordV1>,
     digest_nodes: BTreeMap<Hash, BoundFactualNodeV1>,
     step_nodes: BTreeMap<FactualOwnerIdV1, DependencyNodeRecordV1>,
+    values: GatewayInterventionValuesV1,
 }
 
 /// The most node and edge rows the frontier derivation accepts under `bounds`.
@@ -103,7 +105,8 @@ fn found<K: Ord, V>(keys: impl IntoIterator<Item = K>, answers: Vec<Option<V>>) 
 }
 
 impl DryRunSnapshotV1 {
-    /// Make every read the dry run of `plan` on `fork` can ask for.
+    /// Make every read the dry run of `plan` on `fork` can ask for, and keep
+    /// the `values` loaded for it.
     ///
     /// Nodes are asked for by each parent Event, by each artifact digest and
     /// for the last step of each owner of the parent prefix.
@@ -116,9 +119,10 @@ impl DryRunSnapshotV1 {
         fork: TimelineId,
         bounds: DependencyGraphBoundsV1,
         revocation_epoch: u64,
+        values: GatewayInterventionValuesV1,
     ) -> Result<Self, StepFailureV1> {
         let limit = MAX_DEPENDENCY_PAGE_ROWS_V1;
-        Self::capture_paged(ports, plan, fork, bounds, revocation_epoch, limit)
+        Self::capture_paged(ports, plan, fork, bounds, revocation_epoch, values, limit)
     }
 
     /// [`Self::capture`] with `limit` rows in each dependency page.
@@ -128,6 +132,7 @@ impl DryRunSnapshotV1 {
         fork: TimelineId,
         bounds: DependencyGraphBoundsV1,
         revocation_epoch: u64,
+        values: GatewayInterventionValuesV1,
         limit: usize,
     ) -> Result<Self, StepFailureV1> {
         let parent = TimelineId::from_ulid(Ulid::from_bytes(plan.parent_timeline_id));
@@ -178,7 +183,14 @@ impl DryRunSnapshotV1 {
             event_nodes,
             digest_nodes,
             step_nodes,
+            values,
         })
+    }
+
+    /// The Intervention values loaded for the dry run.
+    #[must_use]
+    pub const fn values(&self) -> &GatewayInterventionValuesV1 {
+        &self.values
     }
 
     /// The host revocation epoch the guarded read saw.

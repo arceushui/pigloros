@@ -241,13 +241,13 @@ impl MemberStepsV1<'_> {
         restarted: bool,
         revocation_epoch: u64,
     ) -> Result<GuardedReadV1<DryRunSnapshotV1>, GuardFailureV1> {
-        self.values(host)?;
+        let values = self.values(host)?;
         let fork = self.forked.timeline_id;
         let plan = &self.forked.rebuilt.plan;
         let bounds = self.inputs.bounds;
         lend(host, fork, |ports| {
             let generation = restarted.then(|| ports.current_fork_generation(fork));
-            DryRunSnapshotV1::capture(&*ports, plan, fork, bounds, revocation_epoch).map(
+            DryRunSnapshotV1::capture(&*ports, plan, fork, bounds, revocation_epoch, values).map(
                 |snapshot| GuardedReadV1 {
                     snapshot,
                     revocation_epoch,
@@ -273,7 +273,7 @@ impl MemberStepsV1<'_> {
                 .map(|target| (target.target_schema_id, target.target_field)),
         );
         self.with_execution(snapshot.revocation_epoch(), &targets, &[], |execution| {
-            execution.declare(snapshot, registry)
+            execution.declare(snapshot, registry, snapshot.values())
         })
     }
 
@@ -324,7 +324,7 @@ impl MemberStepsV1<'_> {
         );
         lend(host, self.forked.timeline_id, |ports| {
             self.with_execution(revocation_epoch, &targets, &frozen, |execution| {
-                execution.admit(ports, registry, declared)
+                execution.admit(ports, registry, declared, &values)
             })
         })
         .map(|receipt| self.admitted(receipt))
@@ -368,11 +368,11 @@ impl MemberStepsV1<'_> {
         receipt: CounterfactualGenerationReceiptV1,
         tick_budget: NonZeroU64,
     ) -> Result<SuffixOutcomeV1, GuardFailureV1> {
-        self.values(host)?;
+        let values = self.values(host)?;
         let targets = DeclaredTargetsV1::default();
         lend(host, self.forked.timeline_id, |ports| {
             self.with_execution(UNREAD_EPOCH, &targets, &[], |execution| {
-                execution.suffix_step(ports, registry, receipt, tick_budget)
+                execution.suffix_step(ports, registry, receipt, tick_budget, &values)
             })
             .and_then(suffix_outcome)
         })

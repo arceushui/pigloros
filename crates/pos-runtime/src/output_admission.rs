@@ -8,7 +8,7 @@ use pos_core::{
     plugin::{PluginInstanceIdentity, PluginOwnerTokenV1},
     retention::{WorldRetentionPolicyV1, MAX_WORLD_RETENTION_RECORD_BYTES_V1},
     ActionApprover, ExecutableBudgetPolicyInputV1, ExecutableBudgetPolicyV1, FidelityBudgetV1,
-    Hash, Plugin, PluginCpuReservationV1, PluginId, WorkloadProfileV1,
+    Hash, Plugin, PluginCpuReservationV1, PluginId, WorkloadProfileV1, WorldCutMeterIdentityV1,
     MAX_EXECUTABLE_BUDGET_POLICY_BYTES_V1,
 };
 use std::{any::type_name, sync::Mutex};
@@ -550,7 +550,6 @@ impl OutputPolicySourceV1 {
     fn build_budget(
         self,
         plugin_id: PluginId,
-        execution_profile_hash: Hash,
     ) -> Result<ExecutableBudgetPolicyV1, OutputAdmissionErrorV1> {
         let workload_profile = self.workload_profile();
         let max_event_bytes = match workload_profile {
@@ -590,7 +589,7 @@ impl OutputPolicySourceV1 {
                 cpu_reservations_us: [250_000, 125_000, 25_000],
             }],
             accounting_semantics: 0,
-            execution_profile_hash,
+            worldcut_meter: WorldCutMeterIdentityV1::NotInstalled,
             max_pass_wall_duration_us: 1_000,
         })
         .map_err(|_| OutputAdmissionErrorV1::ArtifactInvalid { kind: "EBP1" })
@@ -758,12 +757,7 @@ impl OutputPolicyBindingV1 {
             b"pigloros.base-configuration.v1",
             artifacts.configuration_artifact(),
         );
-        let budget = source.build_budget(
-            plugin.id(),
-            crate::reviewed_policy::execution_profile_artifact_hash_v1(
-                artifacts.execution_profile_artifact(),
-            ),
-        )?;
+        let budget = source.build_budget(plugin.id())?;
         let implementation_hash = crate::reviewed_policy::implementation_artifact_hash_v1(
             artifacts.implementation_artifact(),
         );
@@ -1035,12 +1029,8 @@ impl OutputPolicyClosureV1 {
                 kind: "configuration",
             });
         }
-        let expected_profile =
-            crate::reviewed_policy::execution_profile_artifact_hash_v1(execution_profile_artifact);
-        if executable_budget.fields().execution_profile_hash != expected_profile
-            || output_policy.fields().executable_profile_hash != executable_budget.digest()
-        {
-            return Err(OutputAdmissionErrorV1::ArtifactIdentityMismatch { kind: "EPF1" });
+        if output_policy.fields().executable_profile_hash != executable_budget.digest() {
+            return Err(OutputAdmissionErrorV1::ArtifactIdentityMismatch { kind: "EBP1" });
         }
         if output_policy.fields().retention_policy_hash != retention_policy.digest() {
             return Err(OutputAdmissionErrorV1::ArtifactIdentityMismatch { kind: "RTP1" });
@@ -1166,7 +1156,10 @@ impl OutputPolicyClosureV1 {
     /// accessors and [`Self::to_canonical_bytes`], but their allocated Plugin
     /// IDs are intentionally excluded from this comparison identity.  The
     /// typed policy and budget fields, together with every non-address
-    /// artifact, still participate in the digest.
+    /// artifact, still participate in the digest.  The `WorldCut` meter
+    /// identity, the Plugin and shared-host CPU reservations and the pass
+    /// wall-time limit are left out: they say how a call is measured, reserved
+    /// and limited, never what it outputs.
     #[must_use]
     pub fn replay_identity_digest(&self) -> Hash {
         let mut hasher = blake3::Hasher::new();
@@ -1218,22 +1211,8 @@ impl OutputPolicyClosureV1 {
             hasher.update(&fidelity.max_events.to_le_bytes());
             hasher.update(&fidelity.max_bytes.to_le_bytes());
             hasher.update(&fidelity.max_cpu_us.to_le_bytes());
-            hasher.update(&fidelity.shared_host_cpu_reservation_us.to_le_bytes());
-        }
-        let mut reservations = budget
-            .plugin_cpu_reservations
-            .iter()
-            .map(|reservation| reservation.cpu_reservations_us)
-            .collect::<Vec<_>>();
-        reservations.sort_unstable();
-        for reservation in reservations {
-            for value in reservation {
-                hasher.update(&value.to_le_bytes());
-            }
         }
         hasher.update(&[budget.accounting_semantics]);
-        hasher.update(budget.execution_profile_hash.as_bytes());
-        hasher.update(&budget.max_pass_wall_duration_us.to_le_bytes());
         for bytes in [
             self.implementation_artifact(),
             self.configuration_artifact(),
@@ -1397,7 +1376,7 @@ fn execution_profile_artifact_v1(
     }
     #[cfg(target_os = "linux")]
     {
-        pos_conformance::host_verified_execution_profile_bytes_v1(profile_id)
+        host_execution_profile_bytes_v1(profile_id)
             .map_err(|_| OutputAdmissionErrorV1::ArtifactInvalid { kind: "EPF1" })
     }
     #[cfg(not(target_os = "linux"))]
@@ -1405,6 +1384,42 @@ fn execution_profile_artifact_v1(
         let _ = profile_id;
         Err(OutputAdmissionErrorV1::ArtifactInvalid { kind: "EPF1" })
     }
+}
+
+#[cfg(all(target_os = "linux", not(any(test, feature = "test-support"))))]
+use pos_conformance::host_verified_execution_profile_bytes_v1 as host_execution_profile_bytes_v1;
+
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+thread_local! {
+    static TEST_HOST_PROFILE: std::cell::RefCell<Option<(String, Vec<u8>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Add one EPF1 to the host profile lookup of the calling test thread.
+///
+/// Test support only: the installed table is empty, so this is the only way a
+/// test reaches production registration with a host profile.
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[doc(hidden)]
+pub fn install_test_host_execution_profile_v1(profile_id: &str, bytes: Vec<u8>) {
+    TEST_HOST_PROFILE.set(Some((profile_id.to_owned(), bytes)));
+}
+
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+fn host_execution_profile_bytes_v1(
+    profile_id: &str,
+) -> Result<Vec<u8>, pos_conformance::BundleContractErrorV1> {
+    TEST_HOST_PROFILE
+        .with_borrow(|profile| {
+            profile
+                .as_ref()
+                .filter(|(id, _)| *id == profile_id)
+                .map(|(_, bytes)| bytes.clone())
+        })
+        .map_or_else(
+            || pos_conformance::host_verified_execution_profile_bytes_v1(profile_id),
+            Ok,
+        )
 }
 
 /// Deterministic, host-side validation of one Plugin's complete output batch.
@@ -1736,6 +1751,32 @@ mod tests {
     }
 
     #[test]
+    fn every_source_budget_names_no_worldcut_meter() {
+        for source in policy_sources() {
+            let budget = source.build_budget(PluginId::new()).or_resume();
+            assert_eq!(
+                budget.fields().worldcut_meter,
+                WorldCutMeterIdentityV1::NotInstalled
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn installed_sources_take_epf1_from_the_host_lookup_of_the_selected_profile() {
+        let bytes = b"host profile".to_vec();
+        install_test_host_execution_profile_v1("deterministic-local-v1", bytes.clone());
+        assert_eq!(
+            execution_profile_artifact_v1("deterministic-local-v1", OutputPolicySourceV1::Gateway),
+            Ok(bytes)
+        );
+        assert_eq!(
+            execution_profile_artifact_v1("live-local-v1", OutputPolicySourceV1::Gateway),
+            Err(OutputAdmissionErrorV1::ArtifactInvalid { kind: "EPF1" })
+        );
+    }
+
+    #[test]
     fn policy_sources_reject_unrelated_driver_types() {
         for source in [
             OutputPolicySourceV1::Gateway,
@@ -1849,7 +1890,7 @@ mod tests {
                 cpu_reservations_us,
             }],
             accounting_semantics: 0,
-            execution_profile_hash: Hash::from_bytes([7; 32]),
+            worldcut_meter: WorldCutMeterIdentityV1::NotInstalled,
             max_pass_wall_duration_us: 1_000,
         })
         .or_resume()
@@ -1990,7 +2031,6 @@ mod tests {
         workload_profile: WorkloadProfileV1,
     ) -> OutputPolicyClosureV1 {
         let profile = [];
-        let profile_hash = crate::reviewed_policy::execution_profile_artifact_hash_v1(&profile);
         let budget = ExecutableBudgetPolicyV1::new(ExecutableBudgetPolicyInputV1 {
             revision: 1,
             workload_profile,
@@ -2027,7 +2067,7 @@ mod tests {
                 cpu_reservations_us: [10, 20, 30],
             }],
             accounting_semantics: 0,
-            execution_profile_hash: profile_hash,
+            worldcut_meter: WorldCutMeterIdentityV1::NotInstalled,
             max_pass_wall_duration_us: 1_000,
         })
         .or_resume();
@@ -2245,9 +2285,7 @@ mod tests {
                 accepts_plugin,
                 matches!(source, OutputPolicySourceV1::Generated)
             );
-            let budget = source
-                .build_budget(plugin.id, Hash::from_bytes([9; 32]))
-                .or_resume();
+            let budget = source.build_budget(plugin.id).or_resume();
             if matches!(source, OutputPolicySourceV1::Generated) {
                 assert!(accepts_plugin);
                 source
@@ -2302,7 +2340,7 @@ mod tests {
             events: vec![Kind::new("")],
         };
         let budget = OutputPolicySourceV1::Generated
-            .build_budget(empty.id, Hash::from_bytes([9; 32]))
+            .build_budget(empty.id)
             .or_resume();
         assert!(OutputPolicySourceV1::Generated
             .build_policy(
@@ -2317,7 +2355,7 @@ mod tests {
             version: long_version,
         };
         let budget = OutputPolicySourceV1::Generated
-            .build_budget(long_version_plugin.id(), Hash::from_bytes([9; 32]))
+            .build_budget(long_version_plugin.id())
             .or_resume();
         assert!(OutputPolicySourceV1::Generated
             .build_policy(

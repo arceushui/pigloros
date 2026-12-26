@@ -12,7 +12,6 @@
 //! carried set, or when the pass would have to trim a Driver's forwarded
 //! Events.
 
-use pos_conformance::counterfactual::InterventionV1;
 use pos_core::{
     ids::{PluginId, TimelineId},
     output_policy::OutputAuthorityV1,
@@ -24,7 +23,7 @@ use super::{
     ForkEvidence, OperationContext, PassInputs, PendingStep, PluginEntry, PluginRegistry,
 };
 use crate::{
-    counterfactual::coordinator::CounterfactualDeclaredStepV1,
+    counterfactual::coordinator::{CounterfactualDeclaredStepV1, DeliveredInterventionV1},
     driver::{DeclaredOutputV1, InterventionInputV1, StepOutput},
     error::RuntimeError,
 };
@@ -46,9 +45,9 @@ impl PluginRegistry {
     /// `parent_cut_seq`, and its verified-prefix Events continue with the
     /// window's.
     ///
-    /// `interventions` are the Interventions effective at or before the Tick; each
-    /// Driver sees those that match a target it declared. The staged Driver
-    /// state is aborted before the call returns.
+    /// `interventions` are Interventions effective at or before the Tick, each
+    /// with its checked value bytes; each Driver sees those that match a target
+    /// it declared. The staged Driver state is aborted before the call returns.
     ///
     /// # Errors
     /// Returns [`RuntimeError::InvalidRecoveryEvidence`] before any Driver runs
@@ -67,7 +66,7 @@ impl PluginRegistry {
         observed_through: Seq,
         prefix: &[Event],
         window: &[Event],
-        interventions: &[InterventionV1],
+        interventions: &[DeliveredInterventionV1<'_>],
     ) -> Result<Vec<CounterfactualDeclaredStepV1>, RuntimeError> {
         let delivered: Vec<InterventionInputV1> = interventions
             .iter()
@@ -192,9 +191,10 @@ fn refused(entry: &PluginEntry, reason: &'static str) -> RuntimeError {
     }
 }
 
-/// The view of `intervention` a Driver may see, or `None` when it has no valid
-/// digest.
-fn intervention_input(intervention: &InterventionV1) -> Option<InterventionInputV1> {
+/// The view of `delivered` a Driver may see, or `None` when its Intervention
+/// has no valid digest.
+fn intervention_input(delivered: &DeliveredInterventionV1<'_>) -> Option<InterventionInputV1> {
+    let intervention = delivered.intervention();
     intervention
         .digest()
         .ok()
@@ -204,6 +204,7 @@ fn intervention_input(intervention: &InterventionV1) -> Option<InterventionInput
             target_entity_id: intervention.target_entity_id.clone(),
             target_field: intervention.target_field.clone(),
             value_digest: Hash::from_bytes(intervention.value_digest),
+            value: delivered.shared_value(),
             effective_tick: intervention.effective_tick,
         })
 }

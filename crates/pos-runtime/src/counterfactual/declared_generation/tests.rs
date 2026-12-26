@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::error::Error;
 
 use pos_conformance::counterfactual::plan::{PlanExecutionProfileRefV1, PlanTrustPolicyRefV1};
@@ -15,12 +16,14 @@ use ulid::Ulid;
 use super::*;
 use crate::counterfactual::coordinator::{
     CounterfactualDeclaredStepV1, CounterfactualStagedTickV1, CounterfactualTickFailureV1,
-    CounterfactualTickInputsV1,
+    CounterfactualTickInputsV1, InterventionValueRejectionV1,
 };
 use crate::counterfactual::declared_observation::{
     DeclaredDriverObservationV1, DeclaredObservationV1,
 };
-use crate::driver::{DeclaredOutputV1, DirectInputRefV1, StepOutput};
+use crate::counterfactual::host_ports::NoInterventionValuesV1;
+use crate::counterfactual::request_plan::intervention_value_digest_of_bytes_v1;
+use crate::driver::{DeclaredOutputV1, DirectInputRefV1, InterventionTargetV1, StepOutput};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -88,7 +91,7 @@ fn intervention(effective_tick: u64) -> InterventionV1 {
         target_entity_id: "body".to_owned(),
         target_field: "velocity".to_owned(),
         operation: InterventionOperationV1::AssignValue,
-        value_digest: [2; 32],
+        value_digest: intervention_value_digest_of_bytes_v1(&[0x00]),
         effective_tick,
         ordinal: 0,
         principal_id: "principal:operator".to_owned(),
@@ -243,6 +246,7 @@ fn declare_from(
 ) -> Result<CounterfactualDeclaredGenerationV1, CounterfactualAdmissionErrorV1> {
     declare_generation(
         stager,
+        &NoInterventionValuesV1,
         &Prefix,
         &plan(horizon_tick, effective_tick),
         generation(),
@@ -338,6 +342,7 @@ struct Watching {
     chain: Chain,
     payload: usize,
     seen: Vec<(Seq, Vec<Event>)>,
+    targets: Vec<InterventionTargetV1>,
 }
 
 impl CounterfactualDeclaringTickStagerV1 for Watching {
@@ -358,7 +363,7 @@ impl CounterfactualDeclaringTickStagerV1 for Watching {
 
     fn declared_observation(&self) -> DeclaredObservationV1 {
         DeclaredObservationV1 {
-            intervention_targets: Vec::new(),
+            intervention_targets: self.targets.clone(),
             driver_observations: vec![DeclaredDriverObservationV1 {
                 verified_prefix_required: false,
                 event_subscriptions: vec![Kind::new("tick.event")],
@@ -372,7 +377,30 @@ fn watching(payload: usize) -> Result<Watching, Box<dyn Error>> {
         chain: chain(0, false)?,
         payload,
         seen: Vec::new(),
+        targets: Vec::new(),
     })
+}
+
+/// A watching Driver that declares the plan's Intervention target.
+fn targeted(payload: usize) -> Result<Watching, Box<dyn Error>> {
+    Ok(Watching {
+        targets: vec![InterventionTargetV1 {
+            target_schema_id: 7,
+            target_field: "velocity".to_owned(),
+        }],
+        ..watching(payload)?
+    })
+}
+
+/// Holds the value for the given number of reads, then holds nothing.
+struct RunsOut(Cell<u32>);
+
+impl CounterfactualInterventionValueReadPortV1 for RunsOut {
+    fn value_bytes(&self, _: &[u8; 32]) -> Result<Option<Vec<u8>>, CoreError> {
+        let left = self.0.get();
+        self.0.set(left.saturating_sub(1));
+        Ok((left > 0).then(|| vec![0x00]))
+    }
 }
 
 fn declare_watched(
@@ -380,6 +408,7 @@ fn declare_watched(
 ) -> Result<CounterfactualDeclaredGenerationV1, CounterfactualAdmissionErrorV1> {
     declare_generation(
         stager,
+        &NoInterventionValuesV1,
         &Prefix,
         &plan(FIRST + 2, FIRST),
         generation(),
@@ -431,4 +460,79 @@ fn a_window_over_the_byte_bound_fails_the_declaration() -> TestResult {
     assert_eq!(declare_watched(&mut stager).err(), Some(full));
     assert_eq!(stager.seen.len(), 2);
     Ok(())
+}
+
+#[test]
+fn a_full_window_is_reported_before_a_missing_value() -> TestResult {
+    let mut stager = targeted(MAX_PIPELINE_DRAFT_BATCH_BYTES / 2)?;
+    let values = RunsOut(Cell::new(2));
+    let declared = declare_generation(
+        &mut stager,
+        &values,
+        &Prefix,
+        &plan(FIRST + 2, FIRST),
+        generation(),
+        (FIRST, HEAD),
+    );
+    let full = CounterfactualAdmissionErrorV1::DriverDeclarationRejected(
+        FactualDependencyErrorV1::SetExhausted,
+    );
+    assert_eq!(declared.err(), Some(full));
+    assert_eq!(stager.seen.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn the_dry_run_reads_the_value_of_every_tick() -> TestResult {
+    let missing = CounterfactualAdmissionErrorV1::InterventionValueRejected(
+        InterventionValueRejectionV1::Missing,
+    );
+    let mut stager = targeted(1)?;
+    let values = RunsOut(Cell::new(2));
+    let declared = declare_generation(
+        &mut stager,
+        &values,
+        &Prefix,
+        &plan(FIRST + 2, FIRST),
+        generation(),
+        (FIRST, HEAD),
+    );
+    assert_eq!(declared.err(), Some(missing));
+    assert_eq!(stager.seen.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn the_first_rejected_value_in_plan_order_is_reported() -> TestResult {
+    let mut two = plan(FIRST, FIRST);
+    let mut second = intervention(FIRST);
+    second.intervention_id = [2; 16];
+    second.value_digest = intervention_value_digest_of_bytes_v1(&[0x20]);
+    two.interventions.push(second);
+    let mut stager = targeted(1)?;
+    // The first value is missing; the second would not match its digest.
+    let values = FirstMissing(Cell::new(true));
+    let declared = declare_generation(
+        &mut stager,
+        &values,
+        &Prefix,
+        &two,
+        generation(),
+        (FIRST, HEAD),
+    );
+    let missing = CounterfactualAdmissionErrorV1::InterventionValueRejected(
+        InterventionValueRejectionV1::Missing,
+    );
+    assert_eq!(declared.err(), Some(missing));
+    assert!(stager.seen.is_empty());
+    Ok(())
+}
+
+/// Holds nothing on the first read, and other bytes on every later one.
+struct FirstMissing(Cell<bool>);
+
+impl CounterfactualInterventionValueReadPortV1 for FirstMissing {
+    fn value_bytes(&self, _: &[u8; 32]) -> Result<Option<Vec<u8>>, CoreError> {
+        Ok((!self.0.replace(false)).then(|| vec![0x40]))
+    }
 }

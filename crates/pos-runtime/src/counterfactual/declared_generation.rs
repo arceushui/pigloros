@@ -3,9 +3,10 @@
 //! The dry run stages every Tick of a plan through the same seam the
 //! coordinator stages with, so the nodes and edges it returns are the records
 //! admission and the suffix will commit for a stager that declares the same
-//! steps. It reads the Fork's inherited prefix through the lent port and
-//! writes nothing, so a host can predict the graph its frontier source must
-//! report before it admits.
+//! steps. It reads the Fork's inherited prefix through the lent port and the
+//! delivered Intervention values through the host's value port, and writes
+//! nothing, so a host can predict the graph its frontier source must report
+//! before it admits.
 //!
 //! Each later Tick is staged over a synthesized provisional window of the same
 //! shape as the suffix's, built from the earlier Ticks' drafts: each Event
@@ -26,6 +27,7 @@ use super::coordinator::{
     stage_declared_tick, CounterfactualAdmissionErrorV1, CounterfactualDeclaringTickStagerV1,
     TickStageV1,
 };
+use super::host_ports::CounterfactualInterventionValueReadPortV1;
 use super::window::ProvisionalWindowV1;
 
 /// The nodes and edges one generation declares, in Tick order.
@@ -55,11 +57,13 @@ pub struct CounterfactualDeclaredGenerationV1 {
 ///
 /// # Errors
 /// Returns the first error the coordinator's staging gives for a Tick: a
-/// failed stager, a rejected declaration, or a failed prefix read; and
+/// rejected or failed Intervention value read, a failed stager, a rejected
+/// declaration, or a failed prefix read; and
 /// `DriverDeclarationRejected(SetExhausted)` when the provisional window of a
 /// Tick is over its bounds, as the suffix would.
 pub fn declare_generation<S: ?Sized + FactualPrefixReadPortV1>(
     stager: &mut impl CounterfactualDeclaringTickStagerV1,
+    values: &dyn CounterfactualInterventionValueReadPortV1,
     store: &S,
     plan: &CounterfactualPlanV1,
     generation: ForkGenerationV1,
@@ -67,6 +71,7 @@ pub fn declare_generation<S: ?Sized + FactualPrefixReadPortV1>(
 ) -> Result<CounterfactualDeclaredGenerationV1, CounterfactualAdmissionErrorV1> {
     let mut walk = DeclaredWalkV1 {
         store,
+        values,
         plan,
         generation,
         carry: ProvisionalCarryV1::new(&plan.interventions),
@@ -84,6 +89,7 @@ pub fn declare_generation<S: ?Sized + FactualPrefixReadPortV1>(
 /// The state carried from one declared Tick to the next.
 struct DeclaredWalkV1<'a, S: ?Sized> {
     store: &'a S,
+    values: &'a dyn CounterfactualInterventionValueReadPortV1,
     plan: &'a CounterfactualPlanV1,
     generation: ForkGenerationV1,
     carry: ProvisionalCarryV1,
@@ -114,6 +120,7 @@ impl<S: ?Sized + FactualPrefixReadPortV1> DeclaredWalkV1<'_, S> {
                     carry: &self.carry,
                     observed_through: self.observed_through,
                     window: self.window.events(),
+                    values: self.values,
                 },
             )
         })?;
