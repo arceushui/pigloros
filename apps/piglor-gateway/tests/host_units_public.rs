@@ -1,0 +1,156 @@
+//! The shipped systemd units and drop-ins of a Local or Air-Gapped host.
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    const LOCAL: &str = include_str!("../../../deploy/systemd/piglor-gateway.service");
+    const AIR_GAPPED: &str =
+        include_str!("../../../deploy/systemd/air-gapped/piglor-gateway.service");
+    const FORK: &str = include_str!("../../../deploy/systemd/drop-ins/local-fork-admission.conf");
+    const ERASURE: &str = include_str!("../../../deploy/systemd/drop-ins/local-erasure.conf");
+    const AIR_GAPPED_ERASURE: &str =
+        include_str!("../../../deploy/systemd/drop-ins/air-gapped-local-erasure.conf");
+    const ERASURE_PROVISION: &str =
+        include_str!("../../../deploy/systemd/piglor-gateway-local-erasure-provision.service");
+
+    const LOCAL_SERVE: &str = "ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db";
+    const AIR_GAPPED_SERVE: &str = "ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-air-gapped-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db";
+    const SERVE_UNIT: [&str; 13] = [
+        "Type=exec",
+        "User=pigloros",
+        "Group=pigloros",
+        "UMask=0007",
+        "StateDirectory=pigloros",
+        "StateDirectoryMode=0700",
+        "NoNewPrivileges=yes",
+        "PrivateMounts=yes",
+        "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6",
+        "PrivateTmp=yes",
+        "ProtectHome=yes",
+        "ProtectSystem=strict",
+        "WantedBy=multi-user.target",
+    ];
+
+    fn require(unit: &str, required: &[&str]) {
+        let lines = unit.lines().collect::<Vec<_>>();
+        for line in required {
+            assert!(lines.contains(line), "{line}");
+        }
+    }
+
+    fn starting_with<'a>(unit: &'a str, prefix: &str) -> Vec<&'a str> {
+        unit.lines()
+            .filter(|line| line.starts_with(prefix))
+            .collect()
+    }
+
+    fn credential(name: &str) -> String {
+        format!("LoadCredentialEncrypted={name}:/etc/credstore.encrypted/{name}.cred")
+    }
+
+    fn require_credentials(unit: &str, names: &[&str]) {
+        let expected = names
+            .iter()
+            .map(|name| credential(name))
+            .collect::<Vec<_>>();
+        assert_eq!(starting_with(unit, "LoadCredential"), expected);
+    }
+
+    #[test]
+    fn each_serve_unit_starts_without_a_credential_or_a_socket() {
+        for (unit, serve) in [(LOCAL, LOCAL_SERVE), (AIR_GAPPED, AIR_GAPPED_SERVE)] {
+            require(unit, &SERVE_UNIT);
+            assert_eq!(starting_with(unit, "ExecStart"), [serve]);
+            assert_eq!(
+                starting_with(unit, "ReadWritePaths"),
+                ["ReadWritePaths=/var/lib/pigloros"]
+            );
+            require_credentials(unit, &[]);
+            assert!(starting_with(unit, "RuntimeDirectory").is_empty());
+            assert!(starting_with(unit, "Sockets").is_empty());
+        }
+    }
+
+    #[test]
+    fn the_air_gapped_unit_has_no_network_path() {
+        require(
+            AIR_GAPPED,
+            &[
+                "PrivateNetwork=yes",
+                "CapabilityBoundingSet=",
+                "AmbientCapabilities=",
+            ],
+        );
+        assert_eq!(
+            starting_with(AIR_GAPPED, "InaccessiblePaths"),
+            [
+                "InaccessiblePaths=-/run/systemd/resolve -/run/avahi-daemon -/run/nscd -/run/dbus",
+                "InaccessiblePaths=-/run/docker.sock -/run/docker -/run/containerd -/run/podman -/run/crio",
+            ]
+        );
+        assert!(starting_with(LOCAL, "PrivateNetwork").is_empty());
+    }
+
+    #[test]
+    fn the_fork_drop_in_adds_the_socket_and_its_three_credentials() {
+        require_credentials(
+            FORK,
+            &[
+                "pigloros.fork-admission-auth",
+                "pigloros.fork-admission-host-signer",
+                "pigloros.fork-classifier-profile",
+            ],
+        );
+        let serve = format!("{LOCAL_SERVE} --require-local-fork-authority");
+        assert_eq!(
+            starting_with(FORK, "ExecStart"),
+            ["ExecStart=", serve.as_str()]
+        );
+        require(
+            FORK,
+            &[
+                "[Service]",
+                "RuntimeDirectory=pigloros",
+                "RuntimeDirectoryMode=0750",
+                "ReadWritePaths=/run/pigloros",
+            ],
+        );
+    }
+
+    #[test]
+    fn each_erasure_drop_in_keeps_its_profile_and_loads_four_credentials() {
+        for (drop_in, serve) in [
+            (ERASURE, LOCAL_SERVE),
+            (AIR_GAPPED_ERASURE, AIR_GAPPED_SERVE),
+        ] {
+            require(drop_in, &["[Service]"]);
+            require_credentials(
+                drop_in,
+                &[
+                    "pigloros.local-erasure-bundle",
+                    "pigloros.local-erasure-bundle-signature",
+                    "pigloros.local-erasure-signer",
+                    "pigloros.release-trust",
+                ],
+            );
+            let serve = format!("{serve} --require-local-erasure");
+            assert_eq!(
+                starting_with(drop_in, "ExecStart"),
+                ["ExecStart=", serve.as_str()]
+            );
+        }
+    }
+
+    #[test]
+    fn the_erasure_provisioning_root_is_local_unless_a_drop_in_names_another() {
+        assert_eq!(
+            starting_with(ERASURE_PROVISION, "Environment"),
+            ["Environment=PIGLOR_ERASURE_ROOT=erasure-bundle/local"]
+        );
+        assert_eq!(
+            starting_with(ERASURE_PROVISION, "ExecStart"),
+            ["ExecStart=/usr/bin/piglor-gateway provision-local-erasure /var/lib/pigloros/gateway.db --issued-by ${PIGLOR_ERASURE_ROOT} --signer-owner pigloros.local-erasure-signer --out /var/lib/pigloros/local-erasure-bundle.elb1"]
+        );
+    }
+}
