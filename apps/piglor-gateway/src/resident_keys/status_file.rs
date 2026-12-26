@@ -6,7 +6,7 @@
 //! person, room or key.
 
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::Path;
@@ -120,7 +120,7 @@ fn receipt_line(receipt: ResidentReceiptStateV1) -> String {
         }
         // A receipt of a confirmed copy has its text.
         ResidentReceiptStateV1::Latest(receipt) => format!(
-            "Receipt, to keep in place of the one you have: {}",
+            "Receipt, to keep: {}\nIt replaces your earlier ones. If the one you hold is later, keep yours: this key file is old.",
             receipt.to_text().unwrap_or_default()
         ),
     }
@@ -340,27 +340,35 @@ pub fn write_resident_status_file(
 /// of this user, or that isn't of the form this module writes.
 pub fn read_resident_status_file(path: &Path) -> io::Result<Option<ResidentStatusFileV1>> {
     let flags = rustix::fs::OFlags::NOFOLLOW.union(rustix::fs::OFlags::NONBLOCK);
-    let mut file = match OpenOptions::new()
+    match OpenOptions::new()
         .read(true)
         .custom_flags(flags.bits().cast_signed())
         .open(path)
     {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        opened => opened?,
-    };
-    let metadata = file.metadata()?;
-    let private = metadata.is_file()
-        && metadata.uid() == rustix::process::geteuid().as_raw()
-        && metadata.mode() & 0o7777 == 0o600
-        && metadata.nlink() == 1
-        && metadata.len() <= MAX_STATUS_BYTES;
-    let mut content = String::new();
-    if private {
-        file.read_to_string(&mut content)?;
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        opened => opened.and_then(private_content).and_then(|content| {
+            parse(&content)
+                .map(Some)
+                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
+        }),
     }
-    parse(&content)
-        .map(Some)
-        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
+}
+
+/// The content of an open status file. One that isn't a private file of this
+/// user is left unread, and so is of no form.
+fn private_content(file: File) -> io::Result<String> {
+    file.metadata().and_then(|metadata| {
+        let private = metadata.is_file()
+            && metadata.uid() == rustix::process::geteuid().as_raw()
+            && metadata.mode() & 0o7777 == 0o600
+            && metadata.nlink() == 1
+            && metadata.len() <= MAX_STATUS_BYTES;
+        let limit = if private { MAX_STATUS_BYTES } else { 0 };
+        let mut content = String::new();
+        file.take(limit)
+            .read_to_string(&mut content)
+            .map(|_| content)
+    })
 }
 
 fn parse(content: &str) -> Option<ResidentStatusFileV1> {

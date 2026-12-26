@@ -10,14 +10,18 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use pos_core::{
     EntityId, ErasureInventoryPersistencePortV1 as _, Hash, ResidentFileNoteV1, ResidentHolderV1,
-    ResidentKeyStorePortV1 as _, ResidentNotedFileV1, ResidentRoleV1, WallTime,
+    ResidentKeyAssignmentV1, ResidentKeyStorePortV1 as _, ResidentNotedFileV1, ResidentRoleV1,
+    WallTime,
 };
 use pos_crypto::resident::key_file::{
     ResidentDeletionV1, ResidentKeyEntryV1, ResidentKeyFileV1, ResidentLogEntryV1,
 };
 use pos_crypto::resident::keys::{ResidentKeyV1, ResidentRecoveryPairV1};
 use pos_crypto::resident::text::{ResidentCheckCodeTextV1, ResidentSignerTextV1};
-use pos_resident_keys::{ResidentKeyConfigV1, ResidentKeyErrorV1, ResidentKeyHolder};
+use pos_resident_keys::{
+    ResidentFinishedRestoreV1, ResidentFinishedV1, ResidentKeyConfigV1, ResidentKeyErrorV1,
+    ResidentKeyHolder,
+};
 use pos_store::sqlite::SqliteStore;
 use tempfile::TempDir;
 use ulid::Ulid;
@@ -26,6 +30,7 @@ use zeroize::Zeroizing;
 use super::status_file::{
     write_resident_status_file, ResidentRunningStatusV1, ResidentTpmBindingV1,
 };
+use super::stopped::finished;
 use super::{ResidentCommandErrorV1, ResidentHostV1, ResidentOutcomeV1, ResidentStoppedCommandV1};
 use crate::mode_profile::{attach_offline_writer_v1, bind_test_store, GatewayModeProfileIdV1};
 
@@ -48,6 +53,19 @@ fn place() -> std::io::Result<TempDir> {
     let directory = tempfile::tempdir_in("/dev/shm")?;
     fs::set_permissions(directory.path(), Permissions::from_mode(0o700))?;
     Ok(directory)
+}
+
+/// The source and the mount point of `/dev/shm`, where the second places are.
+fn shared_memory() -> TestResult<[String; 2]> {
+    let table = fs::read_to_string("/proc/self/mountinfo")?;
+    let source = table
+        .lines()
+        .rev()
+        .filter_map(|line| line.split_once(" - "))
+        .find(|(before, _)| before.split(' ').nth(4) == Some("/dev/shm"))
+        .and_then(|(_, after)| after.split(' ').nth(1))
+        .ok_or("no /dev/shm mount")?;
+    Ok([source.to_owned(), "/dev/shm".to_owned()])
 }
 
 fn put(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
@@ -103,13 +121,46 @@ impl Fixture {
     fn backed_up(place: &TempDir) -> TestResult<(Self, ResidentRecoveryPairV1)> {
         let fixture = Self::switched_on()?;
         let pair = ResidentRecoveryPairV1::generate()?;
-        fixture.run(&[
-            "set-up-backup",
-            &fixture.database()?,
-            &pair.public_key.to_text(),
-            &text(place.path())?,
-        ])?;
+        let public_key = pair.public_key.to_text();
+        fixture.set_up_backup(&public_key, place.path())?;
         Ok((fixture, pair))
+    }
+
+    fn set_up_backup(&self, public_key: &str, place: &Path) -> TestResult<String> {
+        let [source, mount_point] = shared_memory()?;
+        self.done(&[
+            "set-up-backup",
+            &self.database()?,
+            public_key,
+            &text(place)?,
+            &source,
+            &mount_point,
+        ])
+    }
+
+    /// `add-second-place` with what is mounted on `/dev/shm`.
+    fn add_second_place(
+        &self,
+        place: &Path,
+    ) -> TestResult<Result<ResidentOutcomeV1, ResidentCommandErrorV1>> {
+        let [source, mount_point] = shared_memory()?;
+        Ok(self.run(&[
+            "add-second-place",
+            &self.database()?,
+            &text(place)?,
+            &source,
+            &mount_point,
+        ]))
+    }
+
+    /// Stores a note of the Gateway's key files that can't be read.
+    fn damage_the_noted_files(&self) -> TestResult {
+        let database = rusqlite::Connection::open(self.database()?)?;
+        database.execute(
+            "INSERT INTO resident_records (kind, record_key, record) VALUES (1, x'00', x'ff')",
+            [],
+        )?;
+        Ok(())
     }
 
     fn database(&self) -> TestResult<String> {
@@ -154,7 +205,7 @@ impl Fixture {
     /// The report of a command that succeeds with exit code 0.
     fn done(&self, arguments: &[&str]) -> TestResult<String> {
         let outcome = self.run(arguments)?;
-        assert_eq!(outcome.exit_code, 0, "{}", outcome.report);
+        assert_eq!(outcome.exit_code, 0);
         Ok(outcome.report)
     }
 
@@ -268,6 +319,100 @@ fn a_second_run_finishes_the_first() -> TestResult {
     Ok(())
 }
 
+/// A starting again can leave a file like a new one. The database still
+/// assigns the keys that it lost.
+#[test]
+fn a_new_looking_file_of_a_database_that_assigns_keys_is_of_a_starting_again() -> TestResult {
+    let fixture = Fixture::switched_on()?;
+    fixture.store()?.assign_resident_key(
+        [3; 16],
+        ResidentKeyAssignmentV1::RoomSpeech {
+            room: EntityId::from_ulid(Ulid::from_bytes([5; 16])),
+        },
+        false,
+        WallTime::from_micros(0),
+    )?;
+    let outcome = fixture.run(&["switch-on", &fixture.database()?])?;
+    assert_eq!(outcome.exit_code, 81);
+    assert!(outcome
+        .report
+        .starts_with("An earlier starting again had written the key file"));
+    Ok(())
+}
+
+/// What is said of a finished run comes from what the file says, whatever was
+/// seen of it before.
+#[test]
+fn a_finished_restore_is_never_reported_as_switching_on() {
+    let run = ResidentFinishedV1 {
+        file_id: [0x11; 16],
+        number: 4,
+        time: None,
+        checking_key: None,
+        restore: Some(ResidentFinishedRestoreV1 {
+            named_copy: None,
+            place_marked: false,
+        }),
+    };
+    let outcome = finished(&run, true);
+    assert_eq!(outcome.exit_code, 81);
+    assert_eq!(
+        outcome.report,
+        format!(
+            "An earlier restore had written the key file under the new file key. It is on disk now.\nKey file: id {}, number 4, written at an unknown time.\n{SWITCHED_ON_TAIL}",
+            "11".repeat(16)
+        )
+    );
+}
+
+/// An unmounted state directory has no key file. Writing a new one would
+/// make the script replace the only credential.
+#[test]
+fn a_database_that_had_a_key_file_refuses_switching_on() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.store()?.note_resident_key_file(
+        ResidentHolderV1::Gateway,
+        &ResidentFileNoteV1 {
+            file: ResidentNotedFileV1 {
+                file_id: [6; 16],
+                number: None,
+            },
+            logged_erasures: Vec::new(),
+            logged_grants: Vec::new(),
+        },
+    )?;
+    assert_eq!(
+        fixture.refused(&["switch-on", &fixture.database()?])?,
+        (
+            80,
+            "Refused, nothing was changed: this database had a key file, so keys were switched on before. Restore that key file or start again. If the state directory is on a disk of its own, check that it is mounted.".to_owned()
+        )
+    );
+    assert!(!fixture.key_path().exists());
+    Ok(())
+}
+
+const UNUSABLE: &str = "The database can't be used. Check that it is the Gateway's database, that it isn't damaged and that the Gateway is stopped, then run this again.";
+
+#[test]
+fn a_damaged_database_is_refused() -> TestResult {
+    let fixture = Fixture::switched_on()?;
+    fixture.damage_the_noted_files()?;
+    let database = fixture.database()?;
+    let code = ResidentCheckCodeTextV1 {
+        holder: ResidentHolderV1::Gateway,
+        check_code: [1; 5],
+    }
+    .to_text();
+    for arguments in [
+        &["switch-on", &database][..],
+        &["enter-check-code", &database, &code],
+    ] {
+        assert_eq!(fixture.refused(arguments)?, (1, UNUSABLE.to_owned()));
+    }
+    Ok(())
+}
+
 /// A file that an earlier starting again wrote isn't what was asked.
 #[test]
 fn a_file_of_an_earlier_starting_again_is_finished_with_exit_code_81() -> TestResult {
@@ -324,7 +469,7 @@ fn a_file_with_anything_more_is_of_an_earlier_starting_again() -> TestResult {
         change(&mut file);
         fixture.write_file(&file)?;
         let outcome = fixture.run(&["switch-on", &fixture.database()?])?;
-        assert_eq!(outcome.exit_code, 81, "{}", outcome.report);
+        assert_eq!(outcome.exit_code, 81);
     }
     Ok(())
 }
@@ -414,10 +559,21 @@ fn other_failures_of_switching_on_have_exit_code_1() -> TestResult {
     assert!(!Path::new(&absent).exists());
     let unbound = text(&fixture.other.path().join("unbound.db"))?;
     drop(SqliteStore::open(&unbound)?);
-    let (code, words) = fixture.refused(&["switch-on", &unbound])?;
-    assert_eq!(code, 1);
-    assert!(words.starts_with("The database can't be used ("), "{words}");
+    assert_eq!(
+        fixture.refused(&["switch-on", &unbound])?,
+        (1, UNUSABLE.to_owned())
+    );
     assert!(!fixture.key_path().exists());
+    // The key file can't be written.
+    fs::create_dir(fixture.state.path().join("resident-keys.v1.new"))?;
+    assert_eq!(
+        fixture.refused(&["switch-on", &fixture.database()?])?,
+        (
+            1,
+            "The key file wasn't changed. Check the disk and its free space, then run this again."
+                .to_owned()
+        )
+    );
     Ok(())
 }
 
@@ -453,38 +609,50 @@ fn a_command_without_a_credential_says_so() -> TestResult {
     let fixture = Fixture::new()?;
     fs::remove_file(fixture.credentials.path().join(CREDENTIAL))?;
     assert_eq!(fixture.refused(&["status"])?, (1, missing.to_owned()));
+    let public_key = ResidentRecoveryPairV1::generate()?.public_key.to_text();
+    assert_eq!(
+        fixture.refused(&["change-recovery-key", &fixture.database()?, &public_key])?,
+        (1, missing.to_owned())
+    );
     assert_eq!(
         fixture.refused(&["switch-on", &fixture.database()?])?,
-        (1, missing.to_owned())
+        (
+            1,
+            "The unit has no new resident key credential. Run switch-on through its script, which makes one.".to_owned()
+        )
     );
     fs::remove_dir(fixture.credentials.path())?;
     assert_eq!(fixture.refused(&["status"])?, (1, missing.to_owned()));
     Ok(())
 }
 
+const NEXT_DROP_IN: &str = "Next: name this directory to the Gateway in a drop-in of piglor-gateway.service, with its serve option and in ReadWritePaths.";
+
 #[test]
 fn setting_up_a_backup_gives_the_checking_key_and_sets_up_the_place() -> TestResult {
     let fixture = Fixture::switched_on()?;
     let place = place()?;
-    let pair = ResidentRecoveryPairV1::generate()?;
-    let arguments = [
-        "set-up-backup",
-        &fixture.database()?,
-        &pair.public_key.to_text(),
-        &text(place.path())?,
-    ];
-    let report = fixture.done(&arguments)?;
+    let public_key = ResidentRecoveryPairV1::generate()?.public_key.to_text();
+    let report = fixture.set_up_backup(&public_key, place.path())?;
     assert_eq!(
         report,
         format!(
-            "The backup is set up and the second place is ready.\nChecking key: {}\nKeep the checking key with the recovery key, away from the database backup.\nNext: start the Gateway, which writes the copy to the second place. Then stop it, open the copy on the offline machine with open-copy, and enter its check code with enter-check-code.",
+            "The backup is set up and the second place is ready.\nChecking key: {}\nKeep the checking key with the recovery key, away from the database backup.\n{NEXT_DROP_IN} Then start the Gateway, which writes the copy there. Then stop it, open the copy on the offline machine with open-copy, and enter its check code with enter-check-code.",
             fixture.signer()?
         )
     );
     assert!(!report.contains(&fixture.check_code()?));
     assert!(place.path().join("resident-keys.v1.place").is_file());
+    let [source, mount_point] = shared_memory()?;
     assert_eq!(
-        fixture.refused(&arguments)?,
+        fixture.refused(&[
+            "set-up-backup",
+            &fixture.database()?,
+            &public_key,
+            &text(place.path())?,
+            &source,
+            &mount_point,
+        ])?,
         (
             1,
             "There is a backup already. Use add-second-place for another directory, or change-recovery-key.".to_owned()
@@ -493,41 +661,132 @@ fn setting_up_a_backup_gives_the_checking_key_and_sets_up_the_place() -> TestRes
     Ok(())
 }
 
+const REFUSED_PLACE: &str = "The second place is refused. It has to be a directory of the service user with mode 0700, on another file system than the root, the key file and the database, and what it holds under the names of the copy and the mark has to be private files.";
+
 #[test]
-fn a_refused_second_place_leaves_the_backup_set_up() -> TestResult {
-    let refused_place = "The second place is refused. It has to be a directory of the service user with mode 0700, on another file system than the root, the key file and the database, and what it holds under the names of the copy and the mark has to be private files.";
+fn what_is_mounted_at_a_second_place_is_shown_without_writing() -> TestResult {
+    let fixture = Fixture::switched_on()?;
+    let place = place()?;
+    let second = text(place.path())?;
+    let before = fs::read(fixture.key_path())?;
+    let [source, mount_point] = shared_memory()?;
+    assert_eq!(
+        fixture.done(&["show-second-place", &fixture.database()?, &second])?,
+        format!(
+            "The second place passes the checks that write nothing.\nSource: {source}\nMounted at: {mount_point}\nIf that is the disk you mean, give set-up-backup or add-second-place this source and this mount point after the directory."
+        )
+    );
+    assert_eq!(fs::read_dir(place.path())?.count(), 0);
+    assert_eq!(fs::read(fixture.key_path())?, before);
+    let absent = text(&fixture.other.path().join("absent.db"))?;
+    assert_eq!(
+        fixture.refused(&["show-second-place", &absent, &second])?.0,
+        1
+    );
+    Ok(())
+}
+
+/// The database's file system alone refuses the place, also when the given
+/// path is a link from another one.
+#[test]
+fn a_second_place_beside_the_linked_database_is_refused() -> TestResult {
+    let fixture = Fixture::switched_on()?;
+    let disk = place()?;
+    let second = disk.path().join("second");
+    fs::create_dir(&second)?;
+    fs::set_permissions(&second, Permissions::from_mode(0o700))?;
+    let second = text(&second)?;
+    fixture.done(&["show-second-place", &fixture.database()?, &second])?;
+    let real = disk.path().join("gateway.db");
+    fs::copy(fixture.database()?, &real)?;
+    let link = fixture.other.path().join("linked.db");
+    std::os::unix::fs::symlink(&real, &link)?;
+    assert_eq!(
+        fixture.refused(&["show-second-place", &text(&link)?, &second])?,
+        (1, REFUSED_PLACE.to_owned())
+    );
+    Ok(())
+}
+
+#[test]
+fn a_refused_second_place_is_refused_before_anything_is_written() -> TestResult {
     let fixture = Fixture::switched_on()?;
     let same_disk = private_directory()?;
-    let pair = ResidentRecoveryPairV1::generate()?;
+    let public_key = ResidentRecoveryPairV1::generate()?.public_key.to_text();
+    let database = fixture.database()?;
+    let before = fs::read(fixture.key_path())?;
+    let [source, mount_point] = shared_memory()?;
+    let set_up = |place: &str, source: &str, mount_point: &str| {
+        fixture.refused(&[
+            "set-up-backup",
+            &database,
+            &public_key,
+            place,
+            source,
+            mount_point,
+        ])
+    };
+    assert_eq!(
+        set_up(&text(same_disk.path())?, &source, &mount_point)?,
+        (1, REFUSED_PLACE.to_owned())
+    );
+    let place = place()?;
+    let second = text(place.path())?;
+    let differs = format!(
+        "Refused, nothing was changed: the second place is {source}, mounted at {mount_point}, which isn't what you gave. Check that the right disk is mounted, then run this again with what show-second-place prints."
+    );
+    for (given_source, given_mount_point) in [("other", "/dev/shm"), (source.as_str(), "/mnt")] {
+        assert_eq!(
+            set_up(&second, given_source, given_mount_point)?,
+            (1, differs.clone())
+        );
+    }
+    assert_eq!(fs::read(fixture.key_path())?, before);
+    assert_eq!(fs::read_dir(place.path())?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_mark_that_cannot_be_written_leaves_the_backup_set_up() -> TestResult {
+    let fixture = Fixture::switched_on()?;
+    let place = place()?;
+    let second = text(place.path())?;
+    let unfinished = place.path().join("resident-keys.v1.place.new");
+    fs::create_dir(&unfinished)?;
+    let public_key = ResidentRecoveryPairV1::generate()?.public_key.to_text();
+    let [source, mount_point] = shared_memory()?;
     let (code, words) = fixture.refused(&[
         "set-up-backup",
         &fixture.database()?,
-        &pair.public_key.to_text(),
-        &text(same_disk.path())?,
+        &public_key,
+        &second,
+        &source,
+        &mount_point,
     ])?;
     assert_eq!(code, 1);
     assert_eq!(
         words,
         format!(
-            "The backup is set up, but the second place isn't. {refused_place}\nChecking key: {}\nPut that right, then run add-second-place.",
+            "The backup is set up, but the second place isn't. {REFUSED_PLACE}\nChecking key: {}\nPut that right, then run show-second-place and add-second-place.",
             fixture.signer()?
         )
     );
+    let refused = fixture
+        .add_second_place(place.path())?
+        .err()
+        .ok_or("set up over a directory")?;
+    assert_eq!(refused.to_string(), REFUSED_PLACE);
+    fs::remove_dir(&unfinished)?;
+    let code_before = fixture.check_code()?;
     assert_eq!(
-        fixture.refused(&[
-            "add-second-place",
-            &fixture.database()?,
-            &text(same_disk.path())?
-        ])?,
-        (1, refused_place.to_owned())
+        fixture.add_second_place(place.path())??.report,
+        format!(
+            "The second place is ready. Copies hold a new check code, which isn't entered yet.\n{NEXT_DROP_IN} Then start the Gateway, which writes a copy there. Then stop it, open that copy on the offline machine with open-copy, and enter its check code with enter-check-code."
+        )
     );
-    let before = fixture.check_code()?;
-    let place = place()?;
-    assert_eq!(
-        fixture.done(&["add-second-place", &fixture.database()?, &text(place.path())?])?,
-        "The second place is ready. Copies hold a new check code, which isn't entered yet.\nNext: start the Gateway, which writes a copy there. Then stop it, open that copy on the offline machine with open-copy, and enter its check code with enter-check-code."
-    );
-    assert_ne!(fixture.check_code()?, before);
+    // Compared apart, so that a failure shows no code.
+    let changed = fixture.check_code()? != code_before;
+    assert!(changed);
     Ok(())
 }
 
@@ -579,20 +838,18 @@ fn a_key_file_older_than_the_database_says_is_not_changed() -> TestResult {
     let code = fixture.check_code()?;
     let database = fixture.database()?;
     let public_key = ResidentRecoveryPairV1::generate()?.public_key.to_text();
-    let second = text(place.path())?;
+    let old = "The database notes a later number for this key file than the file has, so the key file is old. Nothing was changed. Restore the key file, or start again.";
     for arguments in [
         &["enter-check-code", &database, &code][..],
         &["change-recovery-key", &database, &public_key],
-        &["add-second-place", &database, &second],
     ] {
-        assert_eq!(
-            fixture.refused(arguments)?,
-            (
-                1,
-                "The database notes a later number for this key file than the file has, so the key file is old. Nothing was changed. Restore the key file, or start again.".to_owned()
-            )
-        );
+        assert_eq!(fixture.refused(arguments)?, (1, old.to_owned()));
     }
+    let refused = fixture
+        .add_second_place(place.path())?
+        .err()
+        .ok_or("an old file was changed")?;
+    assert_eq!(refused.to_string(), old);
     assert_eq!(fs::read(fixture.key_path())?, before);
     Ok(())
 }
@@ -633,13 +890,32 @@ fn backup_commands_need_a_backup_and_a_key_file() -> TestResult {
     for arguments in [
         &["enter-check-code", &database, &code][..],
         &["change-recovery-key", &database, &public_key],
-        &["add-second-place", &database, &second],
     ] {
         assert_eq!(fixture.refused(arguments)?, (1, no_backup.to_owned()));
     }
-    fs::remove_file(fixture.key_path())?;
+    let refused = fixture
+        .add_second_place(place.path())?
+        .err()
+        .ok_or("set up without a backup")?;
+    assert_eq!(refused.to_string(), no_backup);
+    let absent = text(&fixture.other.path().join("absent.db"))?;
     assert_eq!(
-        fixture.refused(&["set-up-backup", &database, &public_key, &second])?,
+        fixture
+            .refused(&["change-recovery-key", &absent, &public_key])?
+            .0,
+        1
+    );
+    fs::remove_file(fixture.key_path())?;
+    let [source, mount_point] = shared_memory()?;
+    assert_eq!(
+        fixture.refused(&[
+            "set-up-backup",
+            &database,
+            &public_key,
+            &second,
+            &source,
+            &mount_point
+        ])?,
         (1, no_file.to_owned())
     );
     assert_eq!(fixture.refused(&["status"])?, (1, no_file.to_owned()));
@@ -671,7 +947,7 @@ fn status_reads_the_key_file_when_its_lock_is_free() -> TestResult {
         fixture.refused(&["status"])?,
         (
             1,
-            "The key file can't be read. It has to be a private file of the service user that opens with this host's credential. If a restore was begun, run it again. Otherwise put the file right, restore it or start again.".to_owned()
+            "The key file can't be read. The state directory has to belong to the service user with mode 0700, the key file and its lock file with mode 0600, and the key file has to open with this host's credential. If a restore was begun, run it again. Otherwise put them right, restore the key file or start again.".to_owned()
         )
     );
     Ok(())
@@ -746,6 +1022,26 @@ fn every_refusal_of_the_key_file_says_what_to_do() {
         assert_eq!(refused.to_string(), words);
         assert_eq!(refused.exit_code(), 1);
     }
+    // The key file was written for the backup before the place failed.
+    for (cause, words) in [
+        (
+            ResidentKeyErrorV1::NotWritten,
+            "The key file couldn't be written again. Check the disk and its free space.",
+        ),
+        (
+            ResidentKeyErrorV1::Closed,
+            "A later write of the key file failed. Check the disk.",
+        ),
+    ] {
+        let refused = ResidentCommandErrorV1::SetUpWithoutPlace {
+            checking_key: "key".to_owned(),
+            cause,
+        };
+        assert_eq!(
+            refused.to_string(),
+            format!("The backup is set up, but the second place isn't. {words}\nChecking key: key\nPut that right, then run show-second-place and add-second-place.")
+        );
+    }
     assert_eq!(
         ResidentCommandErrorV1::from(ResidentKeyErrorV1::Full).to_string(),
         format!(
@@ -766,11 +1062,37 @@ fn arguments_are_checked_before_anything_is_touched() -> TestResult {
         &["switch-on", "relative.db"],
         &["status", "/extra"],
         &["restore", "/database"],
-        &["set-up-backup", "/database", &public_key],
-        &["set-up-backup", "relative", &public_key, "/place"],
-        &["set-up-backup", "/database", &public_key, "relative"],
-        &["add-second-place", "relative", "/place"],
-        &["add-second-place", "/database", "relative"],
+        &["set-up-backup", "/database", &public_key, "/place"],
+        &[
+            "set-up-backup",
+            "relative",
+            &public_key,
+            "/place",
+            "s",
+            "/m",
+        ],
+        &[
+            "set-up-backup",
+            "/database",
+            &public_key,
+            "relative",
+            "s",
+            "/m",
+        ],
+        &[
+            "set-up-backup",
+            "/database",
+            &public_key,
+            "/place",
+            "s",
+            "m",
+        ],
+        &["add-second-place", "/database", "/place"],
+        &["add-second-place", "relative", "/place", "s", "/m"],
+        &["add-second-place", "/database", "relative", "s", "/m"],
+        &["add-second-place", "/database", "/place", "s", "m"],
+        &["show-second-place", "relative", "/place"],
+        &["show-second-place", "/database", "relative"],
         &["enter-check-code", "relative", "code"],
         &["change-recovery-key", "relative", &public_key],
     ] {
@@ -786,6 +1108,11 @@ fn arguments_are_checked_before_anything_is_touched() -> TestResult {
             "{arguments:?}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn a_text_of_the_wrong_kind_is_named() {
     let inference = ResidentCheckCodeTextV1 {
         holder: ResidentHolderV1::Inference,
         check_code: [1; 5],
@@ -796,7 +1123,14 @@ fn arguments_are_checked_before_anything_is_touched() -> TestResult {
     let check_code_words = "That isn't a check code of the Gateway. Type the pgcheck1 text that open-copy showed for the Gateway's copy.";
     for (arguments, words) in [
         (
-            &["set-up-backup", "/database", "pgpublic1", "/place"][..],
+            &[
+                "set-up-backup",
+                "/database",
+                "pgpublic1",
+                "/place",
+                "s",
+                "/m",
+            ][..],
             public_key_words,
         ),
         (
@@ -824,7 +1158,6 @@ fn arguments_are_checked_before_anything_is_touched() -> TestResult {
             "{arguments:?}"
         );
     }
-    Ok(())
 }
 
 #[test]
@@ -838,11 +1171,15 @@ fn every_command_of_a_host_has_its_own_unit() -> TestResult {
     for (arguments, unit) in [
         (&["switch-on", "/db"][..], "switch-on"),
         (&["status"], "status"),
+        (&["show-second-place", "/db", "/place"], "show-second-place"),
         (
-            &["set-up-backup", "/db", &public_key, "/place"],
+            &["set-up-backup", "/db", &public_key, "/place", "s", "/m"],
             "set-up-backup",
         ),
-        (&["add-second-place", "/db", "/place"], "add-second-place"),
+        (
+            &["add-second-place", "/db", "/place", "s", "/m"],
+            "add-second-place",
+        ),
         (&["enter-check-code", "/db", &code], "enter-check-code"),
         (
             &["change-recovery-key", "/db", &public_key],

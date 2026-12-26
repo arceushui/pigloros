@@ -11,8 +11,6 @@ use pos_crypto::resident::copy::{
 use pos_crypto::resident::key_file::ResidentCopyNoteV1;
 use pos_crypto::resident::keys::ResidentCheckingKeyV1;
 use rustix::fd::OwnedFd;
-use rustix::fs::{self, AtFlags};
-use rustix::io::Errno;
 
 use super::files::{self, Found, Hook, Step, Unfinished};
 use super::place::{Place, MARK};
@@ -284,11 +282,7 @@ impl ResidentPlaceJobV1 {
         let hook = &mut self.hook;
         let directory = place.open()?;
         let names = place.names;
-        files::enforce(
-            place.usable(&directory)
-                && private_or_absent(&directory, names.mark)
-                && private_or_absent(&directory, names.copy),
-        )?;
+        files::enforce(place.can_be_set_up(&directory))?;
         // Twice, so that syncing and renaming over a file are both tried.
         (0..2).try_for_each(|_| write_mark(&directory, names.mark, hook))?;
         files::enforce(place.marked(&directory))
@@ -301,12 +295,4 @@ fn write_mark(directory: &OwnedFd, name: &str, hook: &mut Hook) -> io::Result<()
             .and_then(|()| file.check_name())
             .and_then(|()| file.rename(name, hook))
     })
-}
-
-/// Whether nothing, or a private file, stands under a name.
-fn private_or_absent(directory: &OwnedFd, name: &str) -> bool {
-    fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW).map_or_else(
-        |error| error == Errno::NOENT,
-        |stat| files::private_file(&stat),
-    )
 }
