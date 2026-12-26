@@ -140,7 +140,7 @@ pub enum ResidentCommandErrorV1 {
     LostNotRecorded,
     #[error("{0}\nNothing was changed.")]
     Refused(Box<Self>),
-    #[error("This command needs a terminal for its input and output. Run it in a terminal on the offline machine.")]
+    #[error("This command needs a terminal for its input and output. Run it at a terminal.")]
     NoTerminal,
     #[error("{}", terminal_advice(.0))]
     Terminal(#[from] std::io::Error),

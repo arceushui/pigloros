@@ -390,7 +390,7 @@ fn an_offline_command_needs_a_terminal() -> TestResult {
             .ok_or("ran without a terminal")?;
         assert_eq!(
             refused.to_string(),
-            "This command needs a terminal for its input and output. Run it in a terminal on the offline machine."
+            "This command needs a terminal for its input and output. Run it at a terminal."
         );
         assert_eq!(refused.exit_code(), 1);
     }
