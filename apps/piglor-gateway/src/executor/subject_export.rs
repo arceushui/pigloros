@@ -1408,7 +1408,7 @@ fn pinned_timeline_member(
 ///
 /// A pinned Timeline is never deleted, so one the store no longer finds is
 /// hidden for geographic evidence. A member unavailable at creation is never
-/// read again (P19); any other is built from its recorded metadata.
+/// read again; any other is built from its recorded metadata.
 fn recorded_timeline_member(
     host: &mut ErasureExecutionHostV1,
     actor: EntityId,

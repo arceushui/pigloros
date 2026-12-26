@@ -187,6 +187,19 @@ const REVISION_REGISTRATION: Registration = (
     ArtifactDataClassV1::PrivateSubjectData,
     ArtifactTransitionRuleV1::RetainStructure,
 );
+/// The registration and state input of each [`SubjectExportMemberFactV1`], in
+/// its declaration order.
+const MEMBER_EVALUATOR_INPUTS: [(Registration, ArtifactStateV1); 6] = [
+    (TIMELINE_REGISTRATION, ArtifactStateV1::Retained),
+    (TIMELINE_REGISTRATION, ArtifactStateV1::TransitionApplied),
+    (TIMELINE_REGISTRATION, ArtifactStateV1::Invalidated),
+    (
+        TIMELINE_REGISTRATION,
+        ArtifactStateV1::MissingRequiredOutput,
+    ),
+    (REVISION_REGISTRATION, ArtifactStateV1::Retained),
+    (REVISION_REGISTRATION, ArtifactStateV1::TransitionApplied),
+];
 /// Never answered: a one-row evaluation always succeeds.
 const UNEVALUATED: ExportMemberEvaluationV1 = ExportMemberEvaluationV1 {
     state: ArtifactRedactionStateV1::EvidenceMissing,
@@ -565,27 +578,7 @@ pub const fn export_class_name_v1(class: SubjectExportClassV1) -> &'static str {
 /// the fact, and the claim before it is always `Exact`.
 #[must_use]
 pub const fn export_member_state_v1(fact: SubjectExportMemberFactV1) -> ExportEvaluatorRowV1 {
-    let (registration, state) = match fact {
-        SubjectExportMemberFactV1::TimelineReadable => {
-            (TIMELINE_REGISTRATION, ArtifactStateV1::Retained)
-        }
-        SubjectExportMemberFactV1::TimelineWithheld => {
-            (TIMELINE_REGISTRATION, ArtifactStateV1::TransitionApplied)
-        }
-        SubjectExportMemberFactV1::TimelineFrozen => {
-            (TIMELINE_REGISTRATION, ArtifactStateV1::Invalidated)
-        }
-        SubjectExportMemberFactV1::TimelineHidden => (
-            TIMELINE_REGISTRATION,
-            ArtifactStateV1::MissingRequiredOutput,
-        ),
-        SubjectExportMemberFactV1::RevisionPresent => {
-            (REVISION_REGISTRATION, ArtifactStateV1::Retained)
-        }
-        SubjectExportMemberFactV1::RevisionErased => {
-            (REVISION_REGISTRATION, ArtifactStateV1::TransitionApplied)
-        }
-    };
+    let (registration, state) = MEMBER_EVALUATOR_INPUTS[fact as usize];
     let (artifact_class, data_class, transition_rule) = registration;
     ExportEvaluatorRowV1 {
         artifact_class,

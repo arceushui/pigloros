@@ -79,8 +79,7 @@ pub enum SubjectExportFailureV1 {
     StaleCursor,
     /// The cursor's index is at or beyond the export's member count (P36).
     CursorOutOfRange,
-    /// The member's evidence is erased or frozen, so it has no bytes (P39
-    /// step 7).
+    /// The member's evidence is erased or frozen, so it has no bytes.
     MemberDeleted,
     /// The store is inconsistent: the closed internal-failure arm (P32).
     Internal,
