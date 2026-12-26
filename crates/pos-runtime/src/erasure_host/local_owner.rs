@@ -17,6 +17,11 @@
 //! or written is a host error: nothing is committed, the host is not
 //! poisoned, and the driver runs the command again.
 //!
+//! A command is held back, with nothing committed, when the key file refuses
+//! its key step, and when it is a disposition that waits for a person key
+//! that is still to be destroyed. The driver passes over a held command and
+//! runs the others.
+//!
 //! | ack class | effect |
 //! |---|---|
 //! | `key-registry` | the two key-destruction phases, the tombstone bound to ELO1 |
@@ -251,6 +256,17 @@ impl ErasureCommandSenderV1<'_> {
         command: &ErasureOwnerCommandV1,
         identity: KeyIdentityV1,
     ) -> Result<ErasureOwnerResultV1, ErasureHostErrorV1> {
+        self.key_destruction(command, identity)
+            .and_then(|result| result.ok_or(ErasureHostErrorV1::AdapterFailure))
+    }
+
+    /// [`Self::destroy_key_for_erasure`], which is `None` when the key file
+    /// refused the key step.
+    fn key_destruction(
+        &mut self,
+        command: &ErasureOwnerCommandV1,
+        identity: KeyIdentityV1,
+    ) -> Result<Option<ErasureOwnerResultV1>, ErasureHostErrorV1> {
         let key_file = self.host.resident_key_file.clone();
         self.host
             .ensure_generation(self.generation)
@@ -355,7 +371,8 @@ impl ErasureCommandSenderV1<'_> {
     }
 
     /// Run the owner work of one dispatched command and return its owner
-    /// result; `LocalErasureExecutorV1` is the only caller.
+    /// result, or `None` when the command is held back with nothing committed
+    /// for it; `LocalErasureExecutorV1` is the only caller.
     ///
     /// A `key-registry` command whose target names no registered key is the
     /// permanent negative `KeyDestructionFailed`; every other key command
@@ -363,6 +380,10 @@ impl ErasureCommandSenderV1<'_> {
     /// runs [`Self::withdraw_recipient_export_for_erasure`]. A
     /// `local-replica` command runs only once every other obligation of the
     /// attempt has a retained ELO1 (F1), an ELXW1 positive included.
+    ///
+    /// A key command whose key step the key file refuses is held back, and
+    /// leaves its key pending destruction. While it is, so are the local
+    /// replica and every artifact disposition that depends on that key.
     ///
     /// # Errors
     /// [`ErasureHostErrorV1::Conflict`] for a command that is not
@@ -372,26 +393,42 @@ impl ErasureCommandSenderV1<'_> {
     pub(crate) fn execute_local_owner(
         &mut self,
         command: &ErasureOwnerCommandV1,
-    ) -> Result<ErasureOwnerResultV1, ErasureHostErrorV1> {
+    ) -> Result<Option<ErasureOwnerResultV1>, ErasureHostErrorV1> {
         self.host
             .ensure_generation(self.generation)
             .and_then(|()| owner_work(self.host.store.host_store(), command))
             .and_then(|(work, active)| match work {
                 OwnerWorkV1::KeyDestruction => self.registered_key_destruction(command),
-                OwnerWorkV1::RecipientExportWithdrawal => {
-                    self.withdraw_recipient_export_for_erasure(command)
-                }
-                OwnerWorkV1::ReplicaPurge => {
-                    let limits = self.host.recovery_limits;
-                    let store = self.host.store.host_store();
-                    others_executed(store, command, &active, limits)
-                        .and_then(|()| purged_replica(store, command))
-                }
+                OwnerWorkV1::RecipientExportWithdrawal => self
+                    .withdraw_recipient_export_for_erasure(command)
+                    .map(Some),
+                OwnerWorkV1::ReplicaPurge => self.replica_purge(command, &active),
                 other => self.artifact_owner_result(other, command, &active),
             })
     }
 
-    /// The owner result of the artifact classes that read no key registry:
+    /// The `local-replica` purge: held back while a key of the attempt
+    /// waits for its key step, and run only once every other owner has an
+    /// owner result.
+    fn replica_purge(
+        &mut self,
+        command: &ErasureOwnerCommandV1,
+        active: &ErasureRetryAdmissionV1,
+    ) -> Result<Option<ErasureOwnerResultV1>, ErasureHostErrorV1> {
+        let limits = self.host.recovery_limits;
+        let store = self.host.store.host_store();
+        awaits_key(store, command, active, |_| true).and_then(|awaits| {
+            if awaits {
+                Ok(None)
+            } else {
+                others_executed(store, command, active, limits)
+                    .and_then(|()| purged_replica(store, command))
+                    .map(Some)
+            }
+        })
+    }
+
+    /// The owner result of the classes with no key command and no replica:
     /// the disposition, the revision erasure, the cache signal and the
     /// refused classes.
     fn artifact_owner_result(
@@ -399,17 +436,18 @@ impl ErasureCommandSenderV1<'_> {
         work: OwnerWorkV1,
         command: &ErasureOwnerCommandV1,
         active: &ErasureRetryAdmissionV1,
-    ) -> Result<ErasureOwnerResultV1, ErasureHostErrorV1> {
+    ) -> Result<Option<ErasureOwnerResultV1>, ErasureHostErrorV1> {
         let store = self.host.store.host_store();
         match work {
             OwnerWorkV1::GatewayRevisionErasure => {
-                self.erase_gateway_revisions_for_erasure(command)
+                self.erase_gateway_revisions_for_erasure(command).map(Some)
             }
             OwnerWorkV1::CacheGeneration => revisions_executed(store, command, active)
                 .and_then(|()| cache_effect(store, command, active))
-                .and_then(|effect| committed(store, command, None, effect)),
-            OwnerWorkV1::Refused(error) => negative(store, command, error),
-            _ => disposition(store, command),
+                .and_then(|effect| committed(store, command, None, effect))
+                .map(Some),
+            OwnerWorkV1::Refused(error) => negative(store, command, error).map(Some),
+            _ => disposition_after_keys(store, command, active),
         }
     }
 
@@ -458,7 +496,7 @@ impl ErasureCommandSenderV1<'_> {
     fn registered_key_destruction(
         &mut self,
         command: &ErasureOwnerCommandV1,
-    ) -> Result<ErasureOwnerResultV1, ErasureHostErrorV1> {
+    ) -> Result<Option<ErasureOwnerResultV1>, ErasureHostErrorV1> {
         let key_digest = command.destruction.target.key_digest;
         loaded_registry(self.host.store.host_store())
             .map(|registry| key_identity(registry.as_ref(), key_digest))
@@ -468,9 +506,10 @@ impl ErasureCommandSenderV1<'_> {
                         self.host.store.host_store(),
                         command,
                         ErasureErrorV1::KeyDestructionFailed,
-                    );
+                    )
+                    .map(Some);
                 };
-                self.destroy_key_for_erasure(command, identity)
+                self.key_destruction(command, identity)
             })
     }
 }
@@ -791,7 +830,7 @@ fn destroyed_key(
     key_file: Option<&dyn ResidentKeyFilePortV1>,
     command: &ErasureOwnerCommandV1,
     identity: KeyIdentityV1,
-) -> Result<ErasureOwnerResultV1, ErasureHostErrorV1> {
+) -> Result<Option<ErasureOwnerResultV1>, ErasureHostErrorV1> {
     owner_work(store, command)
         .and_then(|(work, _)| {
             (work == OwnerWorkV1::KeyDestruction
@@ -812,7 +851,7 @@ fn destroyed_key(
                     .ok_or(ErasureHostErrorV1::AdapterFailure)
                     .and_then(|row| match row {
                         Some(_) => person_key_phases(store, key_file, command, identity),
-                        None => key_phases(store, command, identity, registry),
+                        None => key_phases(store, command, identity, registry).map(Some),
                     });
             };
             committed(
@@ -821,6 +860,7 @@ fn destroyed_key(
                 None,
                 LocalOwnerEffectV1::ExistingTombstone(Box::new(tombstone)),
             )
+            .map(Some)
         })
 }
 
@@ -834,7 +874,7 @@ fn person_key_phases(
     key_file: Option<&dyn ResidentKeyFilePortV1>,
     command: &ErasureOwnerCommandV1,
     identity: KeyIdentityV1,
-) -> Result<ErasureOwnerResultV1, ErasureHostErrorV1> {
+) -> Result<Option<ErasureOwnerResultV1>, ErasureHostErrorV1> {
     let authorization = Hash::from_bytes(command.destruction.command.digest());
     // Without the key file step nothing is written.
     key_file
@@ -844,20 +884,22 @@ fn person_key_phases(
                 .begin_resident_person_erasure(identity, command.request, authorization)
                 .ok()
                 .ok_or(ErasureHostErrorV1::AdapterFailure)
-                .and_then(|step| {
+                .map(|step| {
                     key_file
                         .remove_person_key(&step.removal)
                         .ok()
-                        .ok_or(ErasureHostErrorV1::AdapterFailure)
                         .map(|()| step.destruction)
                 })
         })
-        .and_then(|destruction| {
-            let effect = LocalOwnerEffectV1::KeyTombstone {
-                request: Box::new(destruction),
-                deletion_receipt: deletion_receipt(&destruction),
-            };
-            committed(store, command, None, effect)
+        .and_then(|removed| {
+            // A key file that refused leaves the key pending.
+            removed.map_or(Ok(None), |destruction| {
+                let effect = LocalOwnerEffectV1::KeyTombstone {
+                    request: Box::new(destruction),
+                    deletion_receipt: deletion_receipt(&destruction),
+                };
+                committed(store, command, None, effect).map(Some)
+            })
         })
 }
 
@@ -957,6 +999,62 @@ fn registered_dependencies(
                         .map(|dependency| dependency.identity)
                         .collect()
                 })
+        })
+}
+
+/// Whether a key that `wanted` names is pending destruction and `active`
+/// has its key command: the key file refused its step, and what needs the
+/// key gone waits.
+fn awaits_key(
+    store: &dyn ErasureHostStore,
+    command: &ErasureOwnerCommandV1,
+    active: &ErasureRetryAdmissionV1,
+    wanted: impl Fn(&KeyIdentityV1) -> bool,
+) -> Result<bool, ErasureHostErrorV1> {
+    loaded_registry(store)
+        .map(|registry| {
+            registry
+                .iter()
+                .flat_map(KeyRegistryStateV1::pending_destruction_requests)
+                .map(|pending| pending.identity)
+                .filter(wanted)
+                .filter_map(|identity| local_erasure_key_digest_v1(&identity).ok())
+                .collect::<Vec<_>>()
+        })
+        .and_then(|pending| {
+            if pending.is_empty() {
+                Ok(false)
+            } else {
+                other_commands(store, command, active).map(|others| {
+                    others.iter().any(|other| {
+                        other.destruction.category == Key
+                            && pending.contains(&other.destruction.target.key_digest)
+                    })
+                })
+            }
+        })
+}
+
+/// [`disposition`], held back while a key that the ARD1 row of `command`'s
+/// target depends on waits for its key step.
+fn disposition_after_keys(
+    store: &mut dyn ErasureHostStore,
+    command: &ErasureOwnerCommandV1,
+    active: &ErasureRetryAdmissionV1,
+) -> Result<Option<ErasureOwnerResultV1>, ErasureHostErrorV1> {
+    registered_dependencies(store, command.request, command.destruction.target)
+        .map(Option::unwrap_or_default)
+        .and_then(|dependencies| {
+            awaits_key(store, command, active, |identity| {
+                dependencies.contains(identity)
+            })
+        })
+        .and_then(|awaits| {
+            if awaits {
+                Ok(None)
+            } else {
+                disposition(store, command).map(Some)
+            }
         })
 }
 

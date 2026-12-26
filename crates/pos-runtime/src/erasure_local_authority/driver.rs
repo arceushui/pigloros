@@ -12,8 +12,9 @@
 
 use pos_core::{
     ErasureAcknowledgementOutcomeV1, ErasureAcknowledgementV1, ErasureHostErrorV1,
-    ErasureLifecycleV1, ErasureOwnerResultV1, ErasureReceiptInputV1, ErasureReceiptV1,
-    ErasureReferenceV1, ErasureReplayClaimV1, ErasureRetryAdmissionV1, ErasureStateTransitionV1,
+    ErasureLifecycleV1, ErasureOwnerCommandV1, ErasureOwnerResultV1, ErasureReceiptInputV1,
+    ErasureReceiptV1, ErasureReferenceV1, ErasureReplayClaimV1, ErasureRetryAdmissionV1,
+    ErasureStateTransitionV1,
 };
 
 use super::freeze::LOCAL_FREEZE_POSITION;
@@ -329,14 +330,16 @@ impl LocalErasureDriverV1 {
         })
     }
 
-    /// The next attempt step of a frozen request: run the first command of
-    /// the active attempt's outbox through the executor, which fences key
-    /// destruction on the store's Erasure Host Timeline, and acknowledge its
-    /// owner result; with the outbox empty, finalize the active attempt or
-    /// dispatch the attempt that is due.
+    /// The next attempt step of a frozen request: run the active attempt's
+    /// outbox through the executor, which fences key destruction on the
+    /// store's Erasure Host Timeline, up to its first owner result, and
+    /// acknowledge that; with the outbox empty, finalize the active attempt
+    /// or dispatch the attempt that is due.
     ///
     /// The outbox orders keys first and the local replica last, so the
-    /// replica's purge runs once per attempt, after every other owner.
+    /// replica's purge runs once per attempt, after every other owner. A key
+    /// whose step the key file refuses does not stop the others: the rest is
+    /// erased, and the attempt stays open until that key is destroyed.
     fn attempt(
         &self,
         host: &mut ErasureExecutionHostV1,
@@ -347,10 +350,9 @@ impl LocalErasureDriverV1 {
                 sender
                     .dispatched_owner_commands(request)
                     .and_then(|commands| {
-                        commands
-                            .first()
-                            .map(|command| LocalErasureExecutorV1::run(&mut sender, command))
-                            .transpose()
+                        first_result(&commands, |command| {
+                            LocalErasureExecutorV1::run(&mut sender, command)
+                        })
                     })
             })
             .and_then(|executed| match executed {
@@ -431,6 +433,29 @@ impl LocalErasureDriverV1 {
     }
 }
 
+/// Run the outbox `commands` in order up to the first that makes an owner
+/// result durable, passing over each command that is held back (`run` gives
+/// `None`). `None` when there is no command.
+///
+/// # Errors
+/// That of the first command that fails, after which none runs; and
+/// [`ErasureHostErrorV1::AdapterFailure`] when every command is held back.
+fn first_result<C, R>(
+    commands: &[C],
+    mut run: impl FnMut(&C) -> Result<Option<R>, ErasureHostErrorV1>,
+) -> Result<Option<R>, ErasureHostErrorV1> {
+    for command in commands {
+        if let Some(result) = run(command)? {
+            return Ok(Some(result));
+        }
+    }
+    if commands.is_empty() {
+        Ok(None)
+    } else {
+        Err(ErasureHostErrorV1::AdapterFailure)
+    }
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -470,5 +495,48 @@ mod tests {
             counted(&[ErasureHostErrorV1::Conflict]),
             (Err(ErasureHostErrorV1::Conflict), 1)
         );
+    }
+
+    /// Run [`first_result`] over commands that each give their entry of
+    /// `outcomes`, and report how many ran.
+    fn ran(
+        outcomes: &[Result<Option<usize>, ErasureHostErrorV1>],
+    ) -> (Result<Option<usize>, ErasureHostErrorV1>, usize) {
+        let mut calls = 0;
+        let result = first_result(outcomes, |outcome| {
+            calls += 1;
+            *outcome
+        });
+        (result, calls)
+    }
+
+    #[test]
+    fn a_held_command_is_passed_over_up_to_the_first_result() {
+        assert_eq!(ran(&[]), (Ok(None), 0));
+        assert_eq!(ran(&[Ok(Some(1)), Ok(Some(2))]), (Ok(Some(1)), 1));
+        assert_eq!(ran(&[Ok(None), Ok(None), Ok(Some(3))]), (Ok(Some(3)), 3));
+        // Every command held back is an error, never an empty outbox.
+        assert_eq!(
+            ran(&[Ok(None), Ok(None)]),
+            (Err(ErasureHostErrorV1::AdapterFailure), 2)
+        );
+    }
+
+    #[test]
+    fn a_failed_command_ends_the_pass_after_a_held_one() {
+        // A store that fails or whose commit is uncertain, a host that is
+        // poisoned or closed, a stale host and a command that cannot run yet.
+        for error in [
+            ErasureHostErrorV1::AdapterFailure,
+            ErasureHostErrorV1::RecoveryUnavailable,
+            ErasureHostErrorV1::StaleGeneration,
+            ErasureHostErrorV1::Conflict,
+        ] {
+            assert_eq!(
+                ran(&[Ok(None), Err(error), Ok(Some(1))]),
+                (Err(error), 2),
+                "{error:?}"
+            );
+        }
     }
 }

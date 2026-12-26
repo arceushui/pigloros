@@ -7541,6 +7541,7 @@ trait SeedStore:
     EventStore
     + ErasureInventoryPersistencePortV1
     + ErasureAdmissionsPortV1
+    + AdapterRecordingStoreV1
     + pos_core::ResidentKeyStorePortV1
 {
 }
@@ -7549,6 +7550,7 @@ impl<T> SeedStore for T where
     T: EventStore
         + ErasureInventoryPersistencePortV1
         + ErasureAdmissionsPortV1
+        + AdapterRecordingStoreV1
         + pos_core::ResidentKeyStorePortV1
 {
 }

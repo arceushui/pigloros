@@ -57,6 +57,18 @@ fn key_file(answer: impl Fn(usize) -> Answer + Send + Sync + 'static) -> Arc<Key
     })
 }
 
+/// A key file step that refuses with what `refusal` holds, and removes once
+/// it holds nothing.
+fn answering(refusal: &Arc<Mutex<Option<ResidentKeyRemovalErrorV1>>>) -> Arc<KeyFile> {
+    let refusal = refusal.clone();
+    key_file(move |_| {
+        refusal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .map_or(Ok(()), Err)
+    })
+}
+
 /// [`OwnedStore`], with the actor's subject key as a person key.
 fn person_store() -> TestResult<OwnedStore> {
     let store = LocalStore::new(&GrantShape::standard())?;
@@ -344,21 +356,20 @@ fn a_driven_erasure_destroys_every_epoch_once_its_key_file_answers() -> TestResu
                 two_epochs(store)
             },
         )?;
-        let file = key_file(|call| match call {
-            1 => Err(Unavailable),
-            2 => Err(DoesNotFit),
-            _ => Ok(()),
-        });
+        let refusal = Arc::new(Mutex::new(Some(Unavailable)));
+        let file = answering(&refusal);
         submitted(&mut fixture.host, 1, ErasureScopeV1::PrivateSubjectData)?;
-        for _ in 0..2 {
+        for next in [Some(DoesNotFit), None] {
             fixture.host.bind_resident_key_file(file.clone());
             assert_eq!(
                 driver().drive(&mut fixture.host, request).map(drop),
                 Err(ErasureHostErrorV1::AdapterFailure),
                 "{adapter:?}"
             );
+            *refusal.lock().unwrap_or_else(PoisonError::into_inner) = next;
             fixture = fixture.restarted()?;
         }
+        let refused = file.removed().len();
         fixture.host.bind_resident_key_file(file.clone());
         let receipt = finalized(driver().drive(&mut fixture.host, request)?)?;
         assert_eq!(receipt.lifecycle(), ErasureLifecycleV1::PartialFailure);
@@ -373,9 +384,9 @@ fn a_driven_erasure_destroys_every_epoch_once_its_key_file_answers() -> TestResu
             [ErasureAcknowledgementOutcomeV1::Acknowledged; 2],
             "{adapter:?}"
         );
-        // Only the live key was in the key file.
+        // Only the live key was in the key file, and one more call removed it.
         let removed = file.removed();
-        assert_eq!(removed.len(), 3, "{adapter:?}");
+        assert_eq!(removed.len(), refused + 1, "{adapter:?}");
         assert!(removed.iter().all(|removal| removal.key_id == PERSON_KEY));
         if let Some(store) = &fixture.sqlite {
             assert_eq!(states(&store.path)?, [(1, Destroyed), (2, Destroyed)]);
@@ -414,14 +425,12 @@ fn a_new_erasure_finishes_a_key_that_an_earlier_one_left_pending() -> TestResult
     let mut host = attempted.store.host(&case, 4_096)?;
     host.bind_resident_key_file(file.clone());
     let driver = LocalErasureDriverV1::new(signer_of(rotated_signer(), 2));
-    // The pinned attempt makes no progress while the key file step refuses.
+    // The pinned attempt destroys no key while the key file step refuses. It
+    // erases the next thing it holds, which it can no longer acknowledge.
     let before = retained(&path)?;
-    assert_eq!(
-        driver.drive(&mut host, attempted.request).map(drop),
-        Err(ErasureHostErrorV1::AdapterFailure)
-    );
+    assert!(driver.drive(&mut host, attempted.request).is_err());
     assert_eq!(states(&path)?, [(1, pending_under(&key))]);
-    assert_eq!(retained(&path)?, before);
+    assert!(retained(&path)? > before);
     // The execution and the drive each asked the key file step once.
     assert_eq!(file.removed().len(), 2);
     refusing.store(false, Ordering::SeqCst);
@@ -517,5 +526,145 @@ fn the_host_changes_no_person_record_alone() -> TestResult {
         Err(ErasureHostErrorV1::AdapterFailure)
     );
     assert_eq!(states(&path)?, [(1, Active)]);
+    Ok(())
+}
+
+/// The driver content with the actor's person key, and one recording that
+/// only that key can read.
+fn readable_by_the_person_key(store: &mut dyn SeedStore) -> TestResult {
+    driver_timelines(&mut *store)?;
+    let read = store.resident_highest_time()?;
+    store.assign_resident_person_key(PERSON_KEY, actor(), MATERIAL, read)?;
+    let verifier = TestOnlyStructuralOwnerVerifier {
+        recording_data_class: ArtifactDataClassV1::PrivateSubjectData,
+        recording_keys: vec![pos_core::ArtifactKeyDependencyV1 {
+            identity: subject_key(1)?,
+            material_digest: MATERIAL,
+            private_material_required: true,
+        }],
+    };
+    let timeline = memory_owned_timeline();
+    let (owner_id, root_address, inputs) =
+        prepare_repro_manifest_inputs(0x51, timeline, &verifier)?;
+    let batch = prepare_artifact_registration_batch_v1(
+        owner_id,
+        root_address,
+        Some(timeline),
+        inputs,
+        &verifier,
+    )?;
+    close_repro_manifest_recording(&mut *store, &batch)?;
+    EventStore::commit_artifact_registration_batch(store, batch)?;
+    Ok(())
+}
+
+/// The categories of the commands of `request` that have no acknowledgement.
+fn outstanding(
+    host: &mut ErasureExecutionHostV1,
+    request: ErasureReferenceV1,
+) -> TestResult<Vec<ErasureInventoryCategoryV1>> {
+    Ok(host
+        .command_sender()?
+        .dispatched_owner_commands(request)?
+        .iter()
+        .map(|command| command.destruction.category)
+        .collect())
+}
+
+/// How many of `categories` are `category`.
+fn count(categories: &[ErasureInventoryCategoryV1], category: ErasureInventoryCategoryV1) -> usize {
+    categories.iter().filter(|held| **held == category).count()
+}
+
+/// While a key file refuses, everything that does not need the key gone is
+/// erased. What waits for it follows once the key is gone, after a restart
+/// and without a new request.
+#[test]
+fn a_refused_key_erases_the_rest_and_what_waits_for_it_follows() -> TestResult {
+    use ErasureInventoryCategoryV1::{Artifact, Key, Replica};
+
+    let request = request_of(1)?;
+    for adapter in ADAPTERS {
+        for refused_with in [DoesNotFit, Unavailable] {
+            let (mut fixture, ()) = Fixture::open(
+                adapter,
+                &GrantShape::standard(),
+                (driver_case()?, 4_096),
+                readable_by_the_person_key,
+            )?;
+            let refusal = Arc::new(Mutex::new(Some(refused_with)));
+            let file = answering(&refusal);
+            submitted(&mut fixture.host, 1, ErasureScopeV1::PrivateSubjectData)?;
+            fixture.host.bind_resident_key_file(file.clone());
+            assert_eq!(
+                driver().drive(&mut fixture.host, request).map(drop),
+                Err(ErasureHostErrorV1::AdapterFailure),
+                "{adapter:?}"
+            );
+            // Left are the key, what only it can read, and the replica.
+            let waiting = outstanding(&mut fixture.host, request)?;
+            let (keys, artifacts, replicas) = (
+                count(&waiting, Key),
+                count(&waiting, Artifact),
+                count(&waiting, Replica),
+            );
+            assert!(keys > 0 && artifacts > 0 && replicas > 0, "{adapter:?}");
+            assert_eq!(keys + artifacts + replicas, waiting.len(), "{adapter:?}");
+
+            *refusal.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            fixture = fixture.restarted()?;
+            fixture.host.bind_resident_key_file(file.clone());
+            let receipt = finalized(driver().drive(&mut fixture.host, request)?)?;
+            // What waited was redacted, not given up on.
+            let mut redacted = 0;
+            for acknowledgement in receipt.acknowledgements() {
+                if class_of(acknowledgement.owner)? == "artifact-store"
+                    && acknowledgement.outcome == ErasureAcknowledgementOutcomeV1::Acknowledged
+                {
+                    redacted += 1;
+                }
+            }
+            assert_eq!(redacted, artifacts, "{adapter:?}");
+        }
+    }
+    Ok(())
+}
+
+/// Only a key file that refuses is passed over: a store that refuses the key
+/// step stops the pass at its first command, a key command.
+#[test]
+fn a_store_that_refuses_the_key_step_stops_the_pass() -> TestResult {
+    let request = request_of(1)?;
+    let (mut fixture, ()) = Fixture::open(
+        Adapter::Sqlite,
+        &GrantShape::standard(),
+        (driver_case()?, 4_096),
+        readable_by_the_person_key,
+    )?;
+    let path = fixture.sqlite.as_ref().ok_or("no store")?.path.clone();
+    rusqlite::Connection::open(path)?.execute_batch(
+        "CREATE TRIGGER deny_row BEFORE UPDATE ON resident_records
+         WHEN instr(NEW.record, CAST('DestructionPending' AS BLOB)) > 0
+         BEGIN SELECT RAISE(ABORT, 'denied'); END",
+    )?;
+    fixture = fixture.restarted()?;
+    let file = key_file(|_| Ok(()));
+    fixture.host.bind_resident_key_file(file.clone());
+    submitted(&mut fixture.host, 1, ErasureScopeV1::PrivateSubjectData)?;
+    let mut acknowledged = 0;
+    let error = loop {
+        match driver().step(&mut fixture.host, request) {
+            Ok(LocalErasureStepV1::Idle) => break None,
+            Ok(step) => {
+                acknowledged += usize::from(matches!(step, LocalErasureStepV1::Acknowledged(_)));
+            }
+            Err(error) => break Some(error),
+        }
+    };
+    assert_eq!(
+        (acknowledged, error),
+        (0, Some(ErasureHostErrorV1::AdapterFailure))
+    );
+    assert_eq!(file.removed(), []);
     Ok(())
 }

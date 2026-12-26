@@ -38,6 +38,11 @@ const fn execution_error(error: ErasureHostErrorV1) -> ErasureErrorV1 {
     }
 }
 
+/// The owner result of a command; one held back made none durable.
+fn made(result: Option<ErasureOwnerResultV1>) -> Result<ErasureOwnerResultV1, ErasureHostErrorV1> {
+    result.ok_or(ErasureHostErrorV1::AdapterFailure)
+}
+
 impl LocalErasureExecutorV1 {
     /// Replay the dispatch outbox of `request`: execute every command of
     /// its active attempt that has no acknowledgement yet, in the outbox's
@@ -60,7 +65,7 @@ impl LocalErasureExecutorV1 {
                 .and_then(|commands| {
                     commands
                         .iter()
-                        .map(|command| Self::run(&mut sender, command))
+                        .map(|command| Self::run(&mut sender, command).and_then(made))
                         .collect()
                 })
         })
@@ -73,7 +78,7 @@ impl LocalErasureExecutorV1 {
     pub(super) fn run(
         sender: &mut ErasureCommandSenderV1<'_>,
         command: &ErasureOwnerCommandV1,
-    ) -> Result<ErasureOwnerResultV1, ErasureHostErrorV1> {
+    ) -> Result<Option<ErasureOwnerResultV1>, ErasureHostErrorV1> {
         sender.execute_local_owner(command)
     }
 }
@@ -101,6 +106,7 @@ impl ErasureAuthorityExecutionV1 for LocalErasureExecutorV1 {
         context
             .command_sender()
             .and_then(|mut sender| Self::run(&mut sender, command))
+            .and_then(made)
             .map_err(execution_error)
     }
 }
