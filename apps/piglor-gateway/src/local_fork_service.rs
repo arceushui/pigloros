@@ -1820,8 +1820,12 @@ pub mod tests {
         let client = async {
             let marked = until_marked(&gateway, 1).await;
             let payload = fork_payload(91, results_root())?;
-            let response =
-                tokio::task::spawn_blocking(move || request(&socket, &payload, false)).await??;
+            let response = tokio::task::spawn_blocking(move || {
+                let bound = request(&socket, &bind_payload(90), false)?;
+                assert_eq!(&bound[..10], &BIND_OK);
+                request(&socket, &payload, false)
+            })
+            .await??;
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>((marked, response))
         };
         let (marked, response) = tokio::select! {
