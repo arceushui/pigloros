@@ -453,13 +453,35 @@ fn a_refused_ending_notes_nothing() -> TestResult {
     Ok(())
 }
 
-/// A `SQLite` fixture in a file, so a second connection can damage it.
-fn seeded_in(directory: &tempfile::TempDir) -> Result<Seeded, Box<dyn std::error::Error>> {
+/// Open the store file in `directory`.
+fn open_in(
+    directory: &tempfile::TempDir,
+    clock: &Arc<AtomicU64>,
+) -> Result<SqliteStore, Box<dyn std::error::Error>> {
     let path = directory.path().join("resident.sqlite3");
     let location = path.to_str().ok_or("non-UTF-8 path")?;
+    let clock = Box::new(FixedClock(Arc::clone(clock)));
+    Ok(SqliteStore::open_with_clock(location, clock)?)
+}
+
+/// A `SQLite` fixture in a file, so a second connection can damage it.
+fn seeded_in(directory: &tempfile::TempDir) -> Result<Seeded, Box<dyn std::error::Error>> {
     let clock = Arc::new(AtomicU64::new(NOW));
-    let store = SqliteStore::open_with_clock(location, Box::new(FixedClock(Arc::clone(&clock))))?;
+    let store = open_in(directory, &clock)?;
     Seeded::new("sqlite file", Box::new(store), clock)
+}
+
+/// Replace the fixture's store by one opened now. A store appends nothing once
+/// another connection has written to its file, so only a store opened after
+/// that write gets as far as the damaged record.
+fn reopen(fixture: &mut Seeded, directory: &tempfile::TempDir) -> TestResult {
+    let mut store = open_in(directory, &fixture.clock)?;
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
+    fixture.permit = authority.serving_append_permit()?;
+    store.bind_consent_authority(fixture.permit)?;
+    fixture.store = Box::new(store);
+    Ok(())
 }
 
 /// The record key of the fixture's grant, as a `SQLite` blob literal.
@@ -477,23 +499,27 @@ fn an_ending_that_cannot_be_read_or_noted_is_not_appended() -> TestResult {
         (
             "INSERT INTO resident_records VALUES (4, GRANT, 'text')",
             "DELETE FROM resident_records WHERE kind = 4",
+            "stored resident key record is damaged",
         ),
         (
             "CREATE TRIGGER deny BEFORE INSERT ON resident_records
              WHEN NEW.kind = 4 BEGIN SELECT RAISE(ABORT, 'denied'); END",
             "DROP TRIGGER deny",
+            "resident key records are unavailable",
         ),
     ];
-    for (damage, repair) in cases {
+    for (damage, repair, refusal) in cases {
         let directory = tempfile::tempdir()?;
         let mut fixture = seeded_in(&directory)?;
-        let raw = rusqlite::Connection::open(directory.path().join("resident.sqlite3"))?;
-        raw.execute_batch(&damage.replace("GRANT", &grant_blob(&fixture)))?;
         let seq = fixture.grant.seq.as_u64();
         let draft = fixture.revocation(seq, seq + 1)?;
+        let raw = rusqlite::Connection::open(directory.path().join("resident.sqlite3"))?;
+        raw.execute_batch(&damage.replace("GRANT", &grant_blob(&fixture)))?;
+        reopen(&mut fixture, &directory)?;
+        let ended = fixture.end(&draft);
         assert!(
-            matches!(fixture.end(&draft), Err(CoreError::Storage(_))),
-            "{damage}"
+            matches!(&ended, Err(CoreError::Storage(message)) if message == refusal),
+            "{damage}: {ended:?}"
         );
         raw.execute_batch(repair)?;
         let facts = fixture.facts(vec![fixture.log_grant()])?;
@@ -503,6 +529,9 @@ fn an_ending_that_cannot_be_read_or_noted_is_not_appended() -> TestResult {
             [ResidentGrantStandingV1::Given],
             "{damage}"
         );
+        // The same ending is appended once the damage is gone.
+        reopen(&mut fixture, &directory)?;
+        assert_eq!(fixture.end(&draft)?.len(), 1, "{damage}");
     }
     Ok(())
 }
