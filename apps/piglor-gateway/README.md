@@ -490,6 +490,29 @@ publishes the container only on the host loopback interface; an intentional
 public Ledger deployment may publish the container port because its
 non-loopback listener is spectator-only.
 
+## Resident key commands
+
+`piglor-gateway resident-keys <command>` works on the resident key file
+`/var/lib/pigloros/resident-keys.v1`; run without a command it lists them. Paths are absolute.
+
+| Command | What it does |
+|---|---|
+| `switch-on <database>` | writes the first key file, or finishes an earlier run |
+| `status` | reads the key file, or the running Gateway's status file |
+| `set-up-backup <database> <recovery-public-key> <second-place>` | adds a backup and sets up its second place |
+| `add-second-place <database> <second-place>` | sets up another directory, or a new disk |
+| `enter-check-code <database> <check-code>` | proves the copy |
+| `change-recovery-key <database> <recovery-public-key>` | seals later copies to another key |
+
+A command runs only under its own systemd unit,
+`piglor-gateway-resident-keys-<command>.service`, which gives it the file key as the credential
+`pigloros.resident-keys`; `switch-on` may also find `pigloros.resident-keys.old`. All of them but
+`status` need the Gateway stopped. These units are not installed yet.
+
+`switch-on` exits with 80 when it refuses without having changed anything (the database has no
+erasure identity, or there is a key file already), with 81 when it finished an earlier starting
+again instead, and with 1 for every other failure. After 81 or 1, keep both credentials.
+
 ## Owner store deployment
 
 A deployment with subject-data encryption runs the Gateway and `piglor-owner` as one OS user, the

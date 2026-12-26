@@ -5610,6 +5610,7 @@ dependencies = [
  "pos-plugin-persona",
  "pos-plugin-society",
  "pos-plugin-world",
+ "pos-resident-keys",
  "pos-runtime",
  "pos-state",
  "pos-store",

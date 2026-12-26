@@ -1,0 +1,823 @@
+//! The commands of a host, their arguments, and what they say.
+
+mod status_file;
+
+use std::fs::{self, File, Permissions};
+use std::num::NonZeroU64;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
+
+use pos_core::{
+    ErasureInventoryPersistencePortV1 as _, Hash, ResidentFileNoteV1, ResidentHolderV1,
+    ResidentKeyStorePortV1 as _, ResidentNotedFileV1, ResidentRoleV1, WallTime,
+};
+use pos_crypto::resident::key_file::ResidentKeyFileV1;
+use pos_crypto::resident::keys::ResidentRecoveryPairV1;
+use pos_crypto::resident::text::{ResidentCheckCodeTextV1, ResidentSignerTextV1};
+use pos_resident_keys::{ResidentKeyConfigV1, ResidentKeyErrorV1, ResidentKeyHolder};
+use pos_store::sqlite::SqliteStore;
+use tempfile::TempDir;
+use zeroize::Zeroizing;
+
+use super::status_file::{
+    write_resident_status_file, ResidentRunningStatusV1, ResidentTpmBindingV1,
+};
+use super::{ResidentCommandErrorV1, ResidentHostV1, ResidentOutcomeV1, ResidentStoppedCommandV1};
+use crate::mode_profile::{attach_offline_writer_v1, bind_test_store, GatewayModeProfileIdV1};
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+const KEY: [u8; 32] = [0x9a; 32];
+const CREDENTIAL: &str = "pigloros.resident-keys";
+const OLD_CREDENTIAL: &str = "pigloros.resident-keys.old";
+/// 2027-01-15 08:00:00 UTC.
+const NOW: u64 = 1_800_000_000_000_000;
+
+fn private_directory() -> std::io::Result<TempDir> {
+    let directory = tempfile::tempdir()?;
+    fs::set_permissions(directory.path(), Permissions::from_mode(0o700))?;
+    Ok(directory)
+}
+
+/// A second place, on another file system than the other directories.
+fn place() -> std::io::Result<TempDir> {
+    let directory = tempfile::tempdir_in("/dev/shm")?;
+    fs::set_permissions(directory.path(), Permissions::from_mode(0o700))?;
+    Ok(directory)
+}
+
+fn put(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+    if path.exists() {
+        fs::set_permissions(path, Permissions::from_mode(0o600))?;
+    }
+    fs::write(path, bytes)?;
+    fs::set_permissions(path, Permissions::from_mode(mode))
+}
+
+fn text(path: &Path) -> TestResult<String> {
+    Ok(path.to_str().ok_or("a path that isn't UTF-8")?.to_owned())
+}
+
+/// The directories and files of one host.
+struct Fixture {
+    state: TempDir,
+    credentials: TempDir,
+    other: TempDir,
+}
+
+impl Fixture {
+    /// A host with its credential and a database that has no erasure identity.
+    fn bare() -> TestResult<Self> {
+        let fixture = Self {
+            state: private_directory()?,
+            credentials: private_directory()?,
+            other: private_directory()?,
+        };
+        fixture.credential(CREDENTIAL, &KEY)?;
+        let mut store = SqliteStore::open(&fixture.database()?)?;
+        bind_test_store(&mut store, GatewayModeProfileIdV1::Local)?;
+        Ok(fixture)
+    }
+
+    /// A host that Local erasure is set up on.
+    fn new() -> TestResult<Self> {
+        let fixture = Self::bare()?;
+        fixture
+            .store()?
+            .init_erasure_store_identity(Hash::from_bytes([1; 32]))?;
+        Ok(fixture)
+    }
+
+    /// A host whose keys are switched on.
+    fn switched_on() -> TestResult<Self> {
+        let fixture = Self::new()?;
+        fixture.switch_on()?;
+        Ok(fixture)
+    }
+
+    /// A host with a backup whose second place is set up.
+    fn backed_up(place: &TempDir) -> TestResult<(Self, ResidentRecoveryPairV1)> {
+        let fixture = Self::switched_on()?;
+        let pair = ResidentRecoveryPairV1::generate()?;
+        fixture.run(&[
+            "set-up-backup",
+            &fixture.database()?,
+            &pair.public_key.to_text(),
+            &text(place.path())?,
+        ])?;
+        Ok((fixture, pair))
+    }
+
+    fn database(&self) -> TestResult<String> {
+        text(&self.other.path().join("gateway.db"))
+    }
+
+    fn store(&self) -> TestResult<SqliteStore> {
+        let mut store = SqliteStore::open(&self.database()?)?;
+        attach_offline_writer_v1(&mut store)?;
+        Ok(store)
+    }
+
+    fn credential(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+        put(&self.credentials.path().join(name), bytes, 0o400)
+    }
+
+    fn key_path(&self) -> PathBuf {
+        self.state.path().join("resident-keys.v1")
+    }
+
+    fn status_path(&self) -> PathBuf {
+        self.other.path().join("resident-keys.status.v1")
+    }
+
+    fn note_path(&self) -> PathBuf {
+        self.other.path().join("resident-keys.credential")
+    }
+
+    fn run(&self, arguments: &[&str]) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
+        let arguments: Vec<String> = arguments.iter().map(ToString::to_string).collect();
+        ResidentStoppedCommandV1::parse(&arguments)?.execute(
+            &ResidentHostV1 {
+                credential_directory: self.credentials.path(),
+                state_directory: self.state.path(),
+                status_file: &self.status_path(),
+                binding_note: &self.note_path(),
+            },
+            WallTime::from_micros(NOW),
+        )
+    }
+
+    /// The report of a command that succeeds with exit code 0.
+    fn done(&self, arguments: &[&str]) -> TestResult<String> {
+        let outcome = self.run(arguments)?;
+        assert_eq!(outcome.exit_code, 0, "{}", outcome.report);
+        Ok(outcome.report)
+    }
+
+    /// The exit code and the words of a command that is refused.
+    fn refused(&self, arguments: &[&str]) -> TestResult<(u8, String)> {
+        let error = self
+            .run(arguments)
+            .err()
+            .ok_or("the command was not refused")?;
+        Ok((error.exit_code(), error.to_string()))
+    }
+
+    fn switch_on(&self) -> TestResult<String> {
+        self.done(&["switch-on", &self.database()?])
+    }
+
+    fn file(&self) -> TestResult<ResidentKeyFileV1> {
+        Ok(ResidentKeyFileV1::open(
+            &fs::read(self.key_path())?,
+            &KEY,
+            ResidentHolderV1::Gateway,
+        )?)
+    }
+
+    fn write_file(&self, file: &ResidentKeyFileV1) -> TestResult {
+        put(&self.key_path(), &file.seal(&KEY)?, 0o600)?;
+        Ok(())
+    }
+
+    fn file_id(&self) -> TestResult<String> {
+        Ok(format!(
+            "{:032x}",
+            u128::from_be_bytes(self.file()?.shared.file_id)
+        ))
+    }
+
+    fn signer(&self) -> TestResult<String> {
+        let backup = self.file()?.host.backup.ok_or("no backup")?;
+        Ok(ResidentSignerTextV1 {
+            holder: ResidentHolderV1::Gateway,
+            checking_key: backup.signing_seed.checking_key(),
+        }
+        .to_text())
+    }
+
+    fn check_code(&self) -> TestResult<String> {
+        let check_code = self.file()?.shared.check_code.ok_or("no check code")?;
+        Ok(ResidentCheckCodeTextV1 {
+            holder: ResidentHolderV1::Gateway,
+            check_code,
+        }
+        .to_text())
+    }
+
+    /// Holds the key file's lock, as a running Gateway does.
+    fn hold(&self) -> TestResult<ResidentKeyHolder> {
+        let config = ResidentKeyConfigV1 {
+            holder: ResidentHolderV1::Gateway,
+            state_directory: self.state.path().to_path_buf(),
+            roles: vec![ResidentRoleV1::Memory],
+            second_place: None,
+            other_directories: Vec::new(),
+        };
+        Ok(ResidentKeyHolder::open(config, Zeroizing::new(KEY))?)
+    }
+}
+
+const SWITCHED_ON_TAIL: &str =
+    "The new credential has to be put in place before the Gateway starts; the script does that.";
+
+#[test]
+fn switching_on_writes_the_first_key_file() -> TestResult {
+    let fixture = Fixture::new()?;
+    let report = fixture.switch_on()?;
+    assert_eq!(
+        report,
+        format!(
+            "Resident keys are switched on: the key file is written under the new file key.\nKey file: id {}, number 1.\n{SWITCHED_ON_TAIL}",
+            fixture.file_id()?
+        )
+    );
+    // The file key, as hexadecimal digits.
+    assert!(!report.contains(&"9a".repeat(8)));
+    let file = fixture.file()?;
+    assert!(file.shared.keys.is_empty());
+    assert!(file.host.backup.is_none());
+    assert_eq!(
+        fs::metadata(fixture.key_path())?.permissions().mode() & 0o7777,
+        0o600
+    );
+    Ok(())
+}
+
+/// The script was stopped before it put the credential in place, so it runs
+/// the same step again with both credentials.
+#[test]
+fn a_second_run_finishes_the_first() -> TestResult {
+    let fixture = Fixture::switched_on()?;
+    fixture.credential(OLD_CREDENTIAL, &[1; 32])?;
+    File::options()
+        .write(true)
+        .open(fixture.key_path())?
+        .set_modified(UNIX_EPOCH + Duration::from_micros(NOW))?;
+    let id = fixture.file_id()?;
+    assert_eq!(
+        fixture.switch_on()?,
+        format!(
+            "An earlier run had written the key file under the new file key. It is on disk now.\nKey file: id {id}, number 1, written 2027-01-15 08:00:00 UTC.\n{SWITCHED_ON_TAIL}"
+        )
+    );
+    Ok(())
+}
+
+/// A file that an earlier starting again wrote isn't what was asked.
+#[test]
+fn a_file_of_an_earlier_starting_again_is_finished_with_exit_code_81() -> TestResult {
+    let place = place()?;
+    let (fixture, _) = Fixture::backed_up(&place)?;
+    File::options()
+        .write(true)
+        .open(fixture.key_path())?
+        .set_modified(UNIX_EPOCH + Duration::from_micros(NOW))?;
+    let number = fixture.file()?.shared.number;
+    let outcome = fixture.run(&["switch-on", &fixture.database()?])?;
+    assert_eq!(outcome.exit_code, 81);
+    assert_eq!(
+        outcome.report,
+        format!(
+            "An earlier starting again had written the key file under the new file key. It is on disk now.\nKey file: id {}, number {number}, written 2027-01-15 08:00:00 UTC.\nChecking key: {}\nIf the next start is refused for lost keys, start again once more, which records them.\n{SWITCHED_ON_TAIL}",
+            fixture.file_id()?,
+            fixture.signer()?
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn a_restore_that_is_not_finished_refuses_switching_on() -> TestResult {
+    let place = place()?;
+    let (fixture, _) = Fixture::backed_up(&place)?;
+    let mut file = fixture.file()?;
+    file.host.just_restored = true;
+    fixture.write_file(&file)?;
+    let before = fs::read(fixture.key_path())?;
+    assert_eq!(
+        fixture.refused(&["switch-on", &fixture.database()?])?,
+        (
+            1,
+            "Refused, nothing was changed: the key file was just restored and that restore isn't finished. Run the restore again.".to_owned()
+        )
+    );
+    assert_eq!(fs::read(fixture.key_path())?, before);
+    Ok(())
+}
+
+#[test]
+fn switching_on_needs_an_erasure_identity() -> TestResult {
+    let fixture = Fixture::bare()?;
+    assert_eq!(
+        fixture.refused(&["switch-on", &fixture.database()?])?,
+        (
+            80,
+            "Refused, nothing was changed: the database has no erasure identity. Set up Local erasure first with provision-local-erasure, then switch keys on.".to_owned()
+        )
+    );
+    assert!(!fixture.key_path().exists());
+    Ok(())
+}
+
+#[test]
+fn a_key_file_under_another_key_refuses_switching_on() -> TestResult {
+    let fixture = Fixture::switched_on()?;
+    let before = fs::read(fixture.key_path())?;
+    fixture.credential(CREDENTIAL, &[2; 32])?;
+    assert_eq!(
+        fixture.refused(&["switch-on", &fixture.database()?])?,
+        (
+            80,
+            "Refused, nothing was changed: there is a key file already, so keys are switched on. `resident-keys status` shows what it holds. If it can't be read, restore it or start again.".to_owned()
+        )
+    );
+    assert_eq!(fs::read(fixture.key_path())?, before);
+    Ok(())
+}
+
+/// What the key file's state can't tell apart is left to the script, which
+/// keeps both credentials.
+#[test]
+fn other_failures_of_switching_on_have_exit_code_1() -> TestResult {
+    let fixture = Fixture::switched_on()?;
+    let holder = fixture.hold()?;
+    assert_eq!(
+        fixture.refused(&["switch-on", &fixture.database()?])?,
+        (
+            1,
+            "The key file is in use. Stop the Gateway and any other key command, then run this again.".to_owned()
+        )
+    );
+    drop(holder);
+    fs::set_permissions(fixture.key_path(), Permissions::from_mode(0o644))?;
+    assert_eq!(
+        fixture.refused(&["switch-on", &fixture.database()?])?,
+        (
+            1,
+            "The key file that is there isn't a private file with mode 0600 and one link. Nothing was changed. Put it right, then run this again.".to_owned()
+        )
+    );
+
+    let fixture = Fixture::new()?;
+    let absent = text(&fixture.other.path().join("absent.db"))?;
+    assert_eq!(
+        fixture.refused(&["switch-on", &absent])?,
+        (
+            1,
+            "There is no database at that path. Give the path of the Gateway's database."
+                .to_owned()
+        )
+    );
+    assert!(!Path::new(&absent).exists());
+    let unbound = text(&fixture.other.path().join("unbound.db"))?;
+    drop(SqliteStore::open(&unbound)?);
+    let (code, words) = fixture.refused(&["switch-on", &unbound])?;
+    assert_eq!(code, 1);
+    assert!(words.starts_with("The database can't be used ("), "{words}");
+    assert!(!fixture.key_path().exists());
+    Ok(())
+}
+
+#[test]
+fn a_command_takes_only_the_credential_of_its_unit() -> TestResult {
+    let refused = "The resident key credential is refused. It has to be the private 32-byte credential of this command's unit. Run the command through its script.";
+    let fixture = Fixture::switched_on()?;
+    fixture.credential(OLD_CREDENTIAL, &[1; 32])?;
+    assert_eq!(fixture.refused(&["status"])?, (1, refused.to_owned()));
+    fixture.credential("pigloros.other", &[1; 32])?;
+    assert_eq!(
+        fixture.refused(&["switch-on", &fixture.database()?])?,
+        (1, refused.to_owned())
+    );
+
+    for wrong in [&KEY[..31], &[7; 33][..]] {
+        let fixture = Fixture::new()?;
+        fixture.credential(CREDENTIAL, wrong)?;
+        assert_eq!(fixture.refused(&["status"])?, (1, refused.to_owned()));
+    }
+    let fixture = Fixture::new()?;
+    fs::set_permissions(
+        fixture.credentials.path().join(CREDENTIAL),
+        Permissions::from_mode(0o444),
+    )?;
+    assert_eq!(fixture.refused(&["status"])?, (1, refused.to_owned()));
+    Ok(())
+}
+
+#[test]
+fn a_command_without_a_credential_says_so() -> TestResult {
+    let missing = "There is no resident key credential, so the key file can't be opened. If keys were never switched on, switch them on first. If the credential is lost, restore the key file or start again.";
+    let fixture = Fixture::new()?;
+    fs::remove_file(fixture.credentials.path().join(CREDENTIAL))?;
+    assert_eq!(fixture.refused(&["status"])?, (1, missing.to_owned()));
+    assert_eq!(
+        fixture.refused(&["switch-on", &fixture.database()?])?,
+        (1, missing.to_owned())
+    );
+    fs::remove_dir(fixture.credentials.path())?;
+    assert_eq!(fixture.refused(&["status"])?, (1, missing.to_owned()));
+    Ok(())
+}
+
+#[test]
+fn setting_up_a_backup_gives_the_checking_key_and_sets_up_the_place() -> TestResult {
+    let fixture = Fixture::switched_on()?;
+    let place = place()?;
+    let pair = ResidentRecoveryPairV1::generate()?;
+    let arguments = [
+        "set-up-backup",
+        &fixture.database()?,
+        &pair.public_key.to_text(),
+        &text(place.path())?,
+    ];
+    let report = fixture.done(&arguments)?;
+    assert_eq!(
+        report,
+        format!(
+            "The backup is set up and the second place is ready.\nChecking key: {}\nKeep the checking key with the recovery key, away from the database backup.\nNext: start the Gateway, which writes the copy to the second place. Then stop it, open the copy on the offline machine with open-copy, and enter its check code with enter-check-code.",
+            fixture.signer()?
+        )
+    );
+    assert!(!report.contains(&fixture.check_code()?));
+    assert!(place.path().join("resident-keys.v1.place").is_file());
+    assert_eq!(
+        fixture.refused(&arguments)?,
+        (
+            1,
+            "There is a backup already. Use add-second-place for another directory, or change-recovery-key.".to_owned()
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn a_refused_second_place_leaves_the_backup_set_up() -> TestResult {
+    let refused_place = "The second place is refused. It has to be a directory of the service user with mode 0700, on another file system than the root, the key file and the database, and what it holds under the names of the copy and the mark has to be private files.";
+    let fixture = Fixture::switched_on()?;
+    let same_disk = private_directory()?;
+    let pair = ResidentRecoveryPairV1::generate()?;
+    let (code, words) = fixture.refused(&[
+        "set-up-backup",
+        &fixture.database()?,
+        &pair.public_key.to_text(),
+        &text(same_disk.path())?,
+    ])?;
+    assert_eq!(code, 1);
+    assert_eq!(
+        words,
+        format!(
+            "The backup is set up, but the second place isn't. {refused_place}\nChecking key: {}\nPut that right, then run add-second-place.",
+            fixture.signer()?
+        )
+    );
+    assert_eq!(
+        fixture.refused(&[
+            "add-second-place",
+            &fixture.database()?,
+            &text(same_disk.path())?
+        ])?,
+        (1, refused_place.to_owned())
+    );
+    let before = fixture.check_code()?;
+    let place = place()?;
+    assert_eq!(
+        fixture.done(&["add-second-place", &fixture.database()?, &text(place.path())?])?,
+        "The second place is ready. Copies hold a new check code, which isn't entered yet.\nNext: start the Gateway, which writes a copy there. Then stop it, open that copy on the offline machine with open-copy, and enter its check code with enter-check-code."
+    );
+    assert_ne!(fixture.check_code()?, before);
+    Ok(())
+}
+
+#[test]
+fn the_check_code_of_the_key_file_is_entered() -> TestResult {
+    let place = place()?;
+    let (fixture, _) = Fixture::backed_up(&place)?;
+    let right = fixture.check_code()?;
+    let mut code = fixture.file()?.shared.check_code.ok_or("no check code")?;
+    code[0] ^= 1;
+    let wrong = ResidentCheckCodeTextV1 {
+        holder: ResidentHolderV1::Gateway,
+        check_code: code,
+    }
+    .to_text();
+    assert_eq!(
+        fixture.refused(&["enter-check-code", &fixture.database()?, &wrong])?,
+        (
+            1,
+            "That isn't the check code of this key file. Nothing was changed. Open the newest copy on the offline machine and enter the code it shows.".to_owned()
+        )
+    );
+    assert!(!fixture.file()?.host.check_code_entered);
+    assert_eq!(
+        fixture.done(&["enter-check-code", &fixture.database()?, &right])?,
+        "The check code is entered: the copy with this recovery key and second place is proven."
+    );
+    assert!(fixture.file()?.host.check_code_entered);
+    Ok(())
+}
+
+#[test]
+fn a_key_file_older_than_the_database_says_is_not_changed() -> TestResult {
+    let place = place()?;
+    let (fixture, _) = Fixture::backed_up(&place)?;
+    let file = fixture.file()?;
+    fixture.store()?.note_resident_key_file(
+        ResidentHolderV1::Gateway,
+        &ResidentFileNoteV1 {
+            file: ResidentNotedFileV1 {
+                file_id: file.shared.file_id,
+                number: NonZeroU64::new(file.shared.number + 1),
+            },
+            logged_erasures: Vec::new(),
+            logged_grants: Vec::new(),
+        },
+    )?;
+    let before = fs::read(fixture.key_path())?;
+    let code = fixture.check_code()?;
+    let database = fixture.database()?;
+    let public_key = ResidentRecoveryPairV1::generate()?.public_key.to_text();
+    let second = text(place.path())?;
+    for arguments in [
+        &["enter-check-code", &database, &code][..],
+        &["change-recovery-key", &database, &public_key],
+        &["add-second-place", &database, &second],
+    ] {
+        assert_eq!(
+            fixture.refused(arguments)?,
+            (
+                1,
+                "The database notes a later number for this key file than the file has, so the key file is old. Nothing was changed. Restore the key file, or start again.".to_owned()
+            )
+        );
+    }
+    assert_eq!(fs::read(fixture.key_path())?, before);
+    Ok(())
+}
+
+#[test]
+fn the_recovery_key_is_changed() -> TestResult {
+    let place = place()?;
+    let (fixture, pair) = Fixture::backed_up(&place)?;
+    let database = fixture.database()?;
+    assert_eq!(
+        fixture.done(&["change-recovery-key", &database, &pair.public_key.to_text()])?,
+        "That is the present recovery key. Nothing was changed."
+    );
+    let new = ResidentRecoveryPairV1::generate()?.public_key;
+    assert_eq!(
+        fixture.done(&["change-recovery-key", &database, &new.to_text()])?,
+        "The recovery key is changed. Copies from now on are sealed to it and hold a new check code, which isn't entered yet.\nKeep the old private key until a new copy is proven, then destroy it.\nNext: start the Gateway, which writes a new copy. Then stop it, open that copy on the offline machine with open-copy, and enter its check code with enter-check-code."
+    );
+    let backup = fixture.file()?.host.backup.ok_or("no backup")?;
+    assert_eq!(backup.recovery_public_key, new);
+    Ok(())
+}
+
+#[test]
+fn backup_commands_need_a_backup_and_a_key_file() -> TestResult {
+    let no_backup = "There is no backup. Set one up first with set-up-backup.";
+    let no_file = "There is no key file. If keys were never switched on, switch them on first. If the key file is lost, restore it or start again.";
+    let fixture = Fixture::switched_on()?;
+    let database = fixture.database()?;
+    let public_key = ResidentRecoveryPairV1::generate()?.public_key.to_text();
+    let place = place()?;
+    let second = text(place.path())?;
+    let code = ResidentCheckCodeTextV1 {
+        holder: ResidentHolderV1::Gateway,
+        check_code: [1; 5],
+    }
+    .to_text();
+    for arguments in [
+        &["enter-check-code", &database, &code][..],
+        &["change-recovery-key", &database, &public_key],
+        &["add-second-place", &database, &second],
+    ] {
+        assert_eq!(fixture.refused(arguments)?, (1, no_backup.to_owned()));
+    }
+    fs::remove_file(fixture.key_path())?;
+    assert_eq!(
+        fixture.refused(&["set-up-backup", &database, &public_key, &second])?,
+        (1, no_file.to_owned())
+    );
+    assert_eq!(fixture.refused(&["status"])?, (1, no_file.to_owned()));
+    Ok(())
+}
+
+const UNKNOWN: &str = "Second place, copy tries, erasures to repeat and refusals: unknown, only the running Gateway knows them.";
+
+#[test]
+fn status_reads_the_key_file_when_its_lock_is_free() -> TestResult {
+    let fixture = Fixture::switched_on()?;
+    let expected = format!(
+        "The key file was read. What only the running Gateway knows is shown as unknown.\nKey file number: 1\nConfirmed copy: none\nDeletions not yet final: 0\nReceipt: none, because no copy is confirmed\nBackup: none. Set one up with set-up-backup.\nReady keys: person data 0, room speech 0, person speech 0, memory 0\nKey file size: under 16 MiB\nLast restore: none\nCredential binding: not recorded\n{UNKNOWN}"
+    );
+    assert_eq!(fixture.done(&["status"])?, expected);
+    // A status file that a stopped Gateway left is not read.
+    fs::write(fixture.status_path(), "left over")?;
+    assert_eq!(fixture.done(&["status"])?, expected);
+    // The lock is free again.
+    drop(fixture.hold()?);
+
+    put(&fixture.note_path(), b"host+tpm2\n", 0o644)?;
+    assert!(fixture
+        .done(&["status"])?
+        .contains("\nCredential binding: bound to a TPM when it was made\n"));
+
+    fixture.credential(CREDENTIAL, &[2; 32])?;
+    assert_eq!(
+        fixture.refused(&["status"])?,
+        (
+            1,
+            "The key file can't be read. It has to be a private file of the service user that opens with this host's credential. If a restore was begun, run it again. Otherwise put the file right, restore it or start again.".to_owned()
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn status_reads_the_status_file_while_the_lock_is_held() -> TestResult {
+    let fixture = Fixture::switched_on()?;
+    let holder = fixture.hold()?;
+    assert_eq!(
+        fixture.refused(&["status"])?,
+        (
+            1,
+            "The key file is in use and there is no status: the Gateway is starting or changing its key file, or another key command is running. Try again.".to_owned()
+        )
+    );
+    write_resident_status_file(
+        &fixture.status_path(),
+        &holder.status(),
+        ResidentTpmBindingV1::NotBound,
+        &ResidentRunningStatusV1 {
+            written: WallTime::from_micros(NOW),
+            erasures_to_repeat: 2,
+            erasures_nobody_can_ask: 1,
+            erasures_refused: None,
+        },
+    )?;
+    assert_eq!(
+        fixture.done(&["status"])?,
+        "The key file is in use. The status that the Gateway wrote at 2027-01-15 08:00:00 UTC:\nKey file number: 1\nConfirmed copy: none\nDeletions not yet final: 0\nReceipt: none, because no copy is confirmed\nBackup: none. Set one up with set-up-backup.\nReady keys: memory 0\nKey file size: under 16 MiB\nLast restore: none\nCredential binding: not bound\nSecond place: not named; last look: none yet\nCopy that isn't ours: nothing held back\nNext copy try: none\nCopy job: none\nErasures still to be repeated: 2\nOf those, nobody here can ask for: 1\nNew erasure requests: accepted"
+    );
+    fs::write(fixture.status_path(), "half a st")?;
+    assert_eq!(
+        fixture.refused(&["status"])?,
+        (
+            1,
+            "The key file is in use and the status file can't be read. Try again.".to_owned()
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn every_refusal_of_the_key_file_says_what_to_do() {
+    for (error, words) in [
+        (
+            ResidentKeyErrorV1::KeyFileNotRead,
+            "The key file that is there couldn't be read. Nothing was changed. Check the disk, then run this again.",
+        ),
+        (
+            ResidentKeyErrorV1::KeyFileTooLarge,
+            "The key file that is there is larger than a key file can be. Nothing was changed. Put the right file back, then run this again.",
+        ),
+        (
+            ResidentKeyErrorV1::NotWritten,
+            "The key file wasn't changed. Check the disk and its free space, then run this again.",
+        ),
+        (
+            ResidentKeyErrorV1::Closed,
+            "A write failed, so what the key file holds isn't known. Check the disk, then run this again.",
+        ),
+        (
+            ResidentKeyErrorV1::Entropy,
+            "The system gave no random bytes. Run this again.",
+        ),
+        (
+            ResidentKeyErrorV1::RestoreNotFinished,
+            "The key file is written, but the record of its restore can't be finished. Check the disk, then run this again.",
+        ),
+    ] {
+        let refused = ResidentCommandErrorV1::from(error);
+        assert_eq!(refused.to_string(), words);
+        assert_eq!(refused.exit_code(), 1);
+    }
+    assert_eq!(
+        ResidentCommandErrorV1::from(ResidentKeyErrorV1::Full).to_string(),
+        format!(
+            "The key file operation was refused: {}.",
+            ResidentKeyErrorV1::Full
+        )
+    );
+}
+
+#[test]
+fn arguments_are_checked_before_anything_is_touched() -> TestResult {
+    let usage = ResidentCommandErrorV1::Usage.to_string();
+    assert!(usage.starts_with("Usage: piglor-gateway resident-keys <command>."));
+    let public_key = ResidentRecoveryPairV1::generate()?.public_key.to_text();
+    for arguments in [
+        &[][..],
+        &["switch-on"],
+        &["switch-on", "relative.db"],
+        &["status", "/extra"],
+        &["restore", "/database"],
+        &["set-up-backup", "/database", &public_key],
+        &["set-up-backup", "relative", &public_key, "/place"],
+        &["set-up-backup", "/database", &public_key, "relative"],
+        &["add-second-place", "relative", "/place"],
+        &["add-second-place", "/database", "relative"],
+        &["enter-check-code", "relative", "code"],
+        &["change-recovery-key", "relative", &public_key],
+    ] {
+        let parsed = ResidentStoppedCommandV1::parse(
+            &arguments
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            parsed.err().map(|error| error.to_string()),
+            Some(usage.clone()),
+            "{arguments:?}"
+        );
+    }
+    let inference = ResidentCheckCodeTextV1 {
+        holder: ResidentHolderV1::Inference,
+        check_code: [1; 5],
+    }
+    .to_text();
+    let public_key_words =
+        "That isn't a public recovery key. Give the pgpublic1 text that make-recovery-key showed.";
+    let check_code_words = "That isn't a check code of the Gateway. Type the pgcheck1 text that open-copy showed for the Gateway's copy.";
+    for (arguments, words) in [
+        (
+            &["set-up-backup", "/database", "pgpublic1", "/place"][..],
+            public_key_words,
+        ),
+        (
+            &["change-recovery-key", "/database", "pgpublic1"],
+            public_key_words,
+        ),
+        (
+            &["enter-check-code", "/database", "12345"],
+            check_code_words,
+        ),
+        (
+            &["enter-check-code", "/database", &inference],
+            check_code_words,
+        ),
+    ] {
+        let parsed = ResidentStoppedCommandV1::parse(
+            &arguments
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            parsed.err().map(|error| error.to_string()).as_deref(),
+            Some(words),
+            "{arguments:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn every_command_of_a_host_has_its_own_unit() -> TestResult {
+    let public_key = ResidentRecoveryPairV1::generate()?.public_key.to_text();
+    let code = ResidentCheckCodeTextV1 {
+        holder: ResidentHolderV1::Gateway,
+        check_code: [1; 5],
+    }
+    .to_text();
+    for (arguments, unit) in [
+        (&["switch-on", "/db"][..], "switch-on"),
+        (&["status"], "status"),
+        (
+            &["set-up-backup", "/db", &public_key, "/place"],
+            "set-up-backup",
+        ),
+        (&["add-second-place", "/db", "/place"], "add-second-place"),
+        (&["enter-check-code", "/db", &code], "enter-check-code"),
+        (
+            &["change-recovery-key", "/db", &public_key],
+            "change-recovery-key",
+        ),
+    ] {
+        let command = ResidentStoppedCommandV1::parse(
+            &arguments
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+        )?;
+        assert_eq!(
+            command.credential_directory(),
+            format!("/run/credentials/piglor-gateway-resident-keys-{unit}.service")
+        );
+    }
+    Ok(())
+}
