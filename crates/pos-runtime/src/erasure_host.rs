@@ -4778,6 +4778,45 @@ impl ErasureCommandSenderV1<'_> {
         self.apply_state_command(&HostedCoordinatorCommandV1::submit(request, provenance))
     }
 
+    /// The operator's admissions record, as it refuses a fresh request.
+    fn operator_admission(&mut self) -> Result<(), LocalErasureSubmitErrorV1> {
+        self.host
+            .store
+            .host_store()
+            .erasure_admissions()
+            .map_err(|_| LocalErasureSubmitErrorV1::Host(ErasureHostErrorV1::AdapterFailure))
+            .and_then(|admissions| match admissions {
+                ErasureAdmissionsStateV1::Open => Ok(()),
+                ErasureAdmissionsStateV1::Closed => Err(LocalErasureSubmitErrorV1::OperatorClosed),
+            })
+    }
+
+    /// Whether a fresh erasure request would be admitted at the moment, for
+    /// the operator's status.
+    ///
+    /// # Errors
+    /// Returns [`LocalErasureSubmitErrorV1::OperatorClosed`] while the
+    /// operator's admissions record is closed,
+    /// [`LocalErasureSubmitErrorV1::AdmissionsClosed`] once the installed
+    /// TPS1 or the bundle has expired,
+    /// [`LocalErasureSubmitErrorV1::Unserved`] on a host without a Local
+    /// composition, and a payload-free host error for a stale sender or an
+    /// unreadable record.
+    pub fn local_erasure_admission(&mut self) -> Result<(), LocalErasureSubmitErrorV1> {
+        let preparation = self
+            .host
+            .local_submission
+            .as_ref()
+            .map(|binding| Arc::clone(&binding.preparation))
+            .ok_or(LocalErasureSubmitErrorV1::Unserved)?;
+        self.host.ensure_generation(self.generation)?;
+        self.operator_admission().and_then(|()| {
+            preparation
+                .submissions_open()
+                .map_err(|_| LocalErasureSubmitErrorV1::AdmissionsClosed)
+        })
+    }
+
     /// Submit one Local erasure request (ADR-136 §6).
     ///
     /// The host derives the `erasure_id` from the Principal, the actor and
@@ -4862,16 +4901,7 @@ impl ErasureCommandSenderV1<'_> {
         // which is exactly what happened; the request is not frozen,
         // conflicting or unauthorized, and the recovered inventory is still
         // sound. The Gateway answers it as a retryable `503`.
-        let operator = self
-            .host
-            .store
-            .host_store()
-            .erasure_admissions()
-            .map_err(|_| LocalErasureSubmitErrorV1::Host(ErasureHostErrorV1::AdapterFailure))
-            .and_then(|admissions| match admissions {
-                ErasureAdmissionsStateV1::Open => Ok(()),
-                ErasureAdmissionsStateV1::Closed => Err(LocalErasureSubmitErrorV1::OperatorClosed),
-            });
+        let operator = self.operator_admission();
         // `Some` is the answer to an exact replay, with the policy its
         // installed ERQ1 pins; `None` admits a fresh request whose records
         // may now be retained.

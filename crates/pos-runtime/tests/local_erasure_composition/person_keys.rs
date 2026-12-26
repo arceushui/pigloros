@@ -779,3 +779,50 @@ fn the_host_reaches_its_resident_key_rows() -> TestResult {
         .is_err());
     Ok(())
 }
+
+/// The status learns why a fresh erasure request would be refused: the
+/// operator's record, or a trust admission that has expired.
+#[test]
+fn the_host_says_why_a_fresh_request_is_refused() -> TestResult {
+    for adapter in ADAPTERS {
+        for (clock, closed, expected) in [
+            (present as fn() -> u64, false, Ok(())),
+            (
+                present,
+                true,
+                Err(LocalErasureSubmitErrorV1::OperatorClosed),
+            ),
+            (
+                after_trust_expiry,
+                false,
+                Err(LocalErasureSubmitErrorV1::AdmissionsClosed),
+            ),
+        ] {
+            let mut case = local_case()?;
+            case.clock = clock;
+            let (mut fixture, _) =
+                Fixture::open(adapter, &GrantShape::standard(), (case, 4_096), |store| {
+                    let state = if closed {
+                        ErasureAdmissionsStateV1::Closed
+                    } else {
+                        ErasureAdmissionsStateV1::Open
+                    };
+                    Ok(store.set_erasure_admissions(state)?)
+                })?;
+            assert_eq!(
+                fixture.host.command_sender()?.local_erasure_admission(),
+                expected,
+                "{adapter:?}"
+            );
+        }
+    }
+    let mut bare = ErasureExecutionHostV1::open_verified_empty(
+        StoreConfig::Memory,
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    )?;
+    assert_eq!(
+        bare.command_sender()?.local_erasure_admission(),
+        Err(LocalErasureSubmitErrorV1::Unserved)
+    );
+    Ok(())
+}
