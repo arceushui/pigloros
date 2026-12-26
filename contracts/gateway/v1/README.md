@@ -716,9 +716,9 @@ to the TRX1 `export_id`.
   `evidence-missing`), `state`, `replay_claim` and `optionality`. A member without evidence is
   withheld as `/members/<i>/digest`, `<i>` being its position in the page, and a page stops
   before a 65th withheld entry. The reason is `deleted`, or `unavailable` for the `events`
-  member of a Timeline the store hides for geographic evidence, also when that evidence arrives
-  after the export was created. The export's `replay_claim` is the weakest
-  required member's; `state` is `exported`, or `degraded` once a member available at creation is
+  member of a Timeline the store hides for geographic evidence and does not refuse as frozen,
+  also when that evidence arrives after the export was created. The export's `replay_claim` is
+  the weakest required member's; `state` is `exported`, or `degraded` once a member available at creation is
   `evidence-missing` or `structural-only`. `generation` is the store's redaction generation. An
   unknown export, another subject's and another Principal's answer the same
   `404 not-found-or-unavailable`; a refused decision is `403`, since the decision precedes any
@@ -783,7 +783,9 @@ receipt or projection, an export page or member body, a Timeline Projection, and
    `availability.state` `partial`, or `unavailable` when nothing is left to show. A `degraded`
    Decision Preview withholds `/recommendation` with reason `deleted` and state `partial`, and
    a Decision Preview whose factual Timeline is erased withholds `/last_action` the same way;
-   an export withholds each erased or frozen member as `/members/<i>/digest` the same way;
+   an export withholds each erased or frozen member as `/members/<i>/digest` the same way, and
+   the `events` member of a Timeline that is hidden for geographic evidence and not frozen at
+   the same place with reason `unavailable`;
    every other erased resource is wholly refused as in rule 3, so its `availability` withholds
    nothing.
    A Projection page withholds a value the actor may not act on as `unauthorized`, with the
