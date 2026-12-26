@@ -1,13 +1,21 @@
 //! The Gateway side of the Fork and Ensemble operations over a served `SQLite`
 //! store. The fixtures are shared with the route tests of [`super::route`].
 
-use std::{fmt::Debug, sync::Arc};
+use std::{
+    fmt::Debug,
+    sync::{Arc, PoisonError},
+    time::{Duration, Instant},
+};
 
 use axum::http::StatusCode;
-use pos_core::{CanonicalBytes, EventDraft, Kind, Seq};
+use pos_core::{
+    counterfactual_requests_timeline, decision_previews_timeline, CanonicalBytes, EventDraft, Kind,
+    Seq,
+};
 use pos_runtime::{PreviewRequestV1, RoomParticipantKindV1, RoomParticipantV1};
 use pos_store::memory::MemoryStore;
 use serde_json::{json, Value};
+use tokio::sync::Notify;
 
 use super::*;
 use crate::{
@@ -17,9 +25,13 @@ use crate::{
     },
     executor::{
         counterfactual::{
-            admission::tests::{fork_of, installed_for, record_factual},
+            admission::tests::{ensemble_of, fork_of, installed_for, record_factual},
+            claim_records::RESULT_EVENT_TYPE,
+            host::{scan_requests, REQUEST_EVENT_TYPE},
             plan_rebuild::tests::installed_bindings,
-            records::{ParentCutV1, RoomRevisionRefV1},
+            quota::{CounterfactualQuotaV1, QuotaLimitsV1},
+            records::{ConditionV1, ParentCutV1, RoomRevisionRefV1},
+            timelines::actor_results_root,
         },
         decision_preview::tests::{actor, PRINCIPAL},
     },
@@ -317,7 +329,7 @@ async fn a_revoked_consent_refuses_reads_and_listings() -> TestResult {
         .await??;
     let child = started(&forking.gateway, receipt.claim_event_id).await?;
     let actor = actor()?;
-    assert_eq!(forking.gateway.listed_fork(actor, child).await, Some(child));
+    assert_eq!(listed(&forking, actor, child).await?, Ok(Some(child)));
     let (status, _) = send(
         &forking.served.app,
         "POST",
@@ -332,7 +344,14 @@ async fn a_revoked_consent_refuses_reads_and_listings() -> TestResult {
         RecordedAuthorityDenial::recorded_for_test(GatewayAuthorityDenial::Revoked),
     ));
     assert_eq!(refused, Some(failed(revoked)));
-    assert_eq!(forking.gateway.listed_fork(actor, child).await, None);
+    let denied = GatewayError::AuthorizationDenied(RecordedAuthorityDenial::recorded_for_test(
+        GatewayAuthorityDenial::Revoked,
+    ));
+    assert_eq!(listed(&forking, actor, child).await?, Err(failed(denied)));
+    let events = format!("/v1/timelines/{child}/events");
+    let (status, problem) = send(&forking.served.app, "GET", &events, None, None).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(problem["code"], json!("revoked"));
     forking.served.gateway.shutdown().await?;
     drop(forking);
     Ok(())
@@ -356,10 +375,19 @@ pub(super) async fn started(gateway: &Gateway, claim_event_id: Ulid) -> TestResu
         commands.append(child, &[draft]).map(drop).map_err(failed)
     })
     .await?;
-    gateway.counterfactual.commit_with(|state| {
-        state.timelines.insert_member(claim_event_id, 0, child);
-    });
+    hold_member(gateway, claim_event_id, child);
     Ok(child)
+}
+
+/// Hold `child` in the set as the first member of the claim `claim_event_id`.
+fn hold_member(gateway: &Gateway, claim_event_id: Ulid, child: TimelineId) {
+    gateway.counterfactual.commit_with(|state| {
+        let mut timelines = state
+            .timelines
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        timelines.insert_member(claim_event_id, 0, child);
+    });
 }
 
 #[tokio::test]
@@ -371,22 +399,18 @@ async fn only_the_requesters_fork_is_listed() -> TestResult {
         .await??;
     let actor = actor()?;
     let orphan = started(&forking.gateway, Ulid::from(9_u128)).await?;
-    assert_eq!(forking.gateway.listed_fork(actor, orphan).await, None);
+    assert_eq!(listed(&forking, actor, orphan).await?, Ok(None));
     let child = started(&forking.gateway, receipt.claim_event_id).await?;
-    assert_eq!(forking.gateway.listed_fork(actor, child).await, Some(child));
+    assert_eq!(listed(&forking, actor, child).await?, Ok(Some(child)));
     let stranger = EntityId::new();
-    assert_eq!(forking.gateway.listed_fork(stranger, child).await, None);
-    assert_eq!(
-        forking.gateway.listed_fork(actor, TimelineId::new()).await,
-        None
-    );
+    assert_eq!(listed(&forking, stranger, child).await?, Ok(None));
+    let unknown = listed(&forking, actor, TimelineId::new()).await?;
+    assert_eq!(unknown, Ok(None));
     let open = Gateway::new(Box::new(MemoryStore::default()));
-    open.counterfactual.commit_with(|state| {
-        state
-            .timelines
-            .insert_member(receipt.claim_event_id, 0, child);
-    });
-    assert_eq!(open.listed_fork(actor, child).await, None);
+    hold_member(&open, receipt.claim_event_id, child);
+    let decision = read_decision(&forking.gateway).await?;
+    let unprotected = open.listed_fork(&decision, actor, child).await;
+    assert_eq!(unprotected.map_err(failed), Ok(None));
     let events = |timeline: TimelineId| format!("/v1/timelines/{timeline}/events");
     let (status, page) = send(&forking.served.app, "GET", &events(child), None, None).await?;
     assert_eq!(status, StatusCode::OK);
@@ -409,6 +433,259 @@ async fn only_the_requesters_fork_is_listed() -> TestResult {
     );
     forking.served.gateway.shutdown().await?;
     drop((forking, open));
+    Ok(())
+}
+
+/// The decision of a `fork.read` of the fixture actor, its fence released.
+async fn read_decision(gateway: &Gateway) -> TestResult<GatewayAuthorizationDecision> {
+    let permit = permit_of(gateway, GatewayOperationV1::READ_FORK).await?;
+    Ok(permit.decision().ok_or("no decision")?.clone())
+}
+
+/// What a listing of `timeline` by `actor` answers.
+async fn listed(
+    forking: &Forking,
+    actor: EntityId,
+    timeline: TimelineId,
+) -> TestResult<Result<Option<TimelineId>, String>> {
+    let decision = read_decision(&forking.gateway).await?;
+    let listed = forking
+        .gateway
+        .listed_fork(&decision, actor, timeline)
+        .await;
+    Ok(listed.map_err(failed))
+}
+
+/// Append one Event of `event_type` on `entity` to `timeline`, answering its ID.
+async fn appended(
+    gateway: &Gateway,
+    timeline: TimelineId,
+    (entity, event_type, payload): (EntityId, &'static str, Vec<u8>),
+) -> TestResult<Ulid> {
+    on_host(gateway, move |host| {
+        let draft = EventDraft::new(
+            entity,
+            Kind::new(event_type),
+            CanonicalBytes::from_vec(payload),
+        );
+        let mut commands = host.command_sender().map_err(failed)?;
+        let events = commands.append(timeline, &[draft]).map_err(failed)?;
+        events
+            .first()
+            .map(|event| event.id.inner())
+            .ok_or_else(|| "nothing appended".to_owned())
+    })
+    .await
+}
+
+/// The stored claim of `claim_event_id` with its claim-key entity.
+async fn stored_claim(
+    gateway: &Gateway,
+    claim_event_id: Ulid,
+) -> TestResult<(EntityId, ClaimRecordV1)> {
+    on_host(gateway, move |host| {
+        let scan = scan_requests(host).map_err(failed)?;
+        let event = scan
+            .events
+            .iter()
+            .find(|event| event.id.inner() == claim_event_id)
+            .ok_or("no claim")?;
+        ClaimRecordV1::from_payload(event.payload.as_slice())
+            .map(|record| (event.entity, record))
+            .map_err(failed)
+    })
+    .await
+}
+
+/// Create an ensemble of an ordinary and an adversarial condition under `key`.
+async fn ensemble_created(forking: &Forking, key: &str) -> TestResult<Ulid> {
+    let pair = [ConditionV1::Ordinary, ConditionV1::Adversarial];
+    let request = ensemble_of(forking.preview_id, forking.parent, pair);
+    let pending = permit_of(&forking.gateway, GatewayOperationV1::CREATE_ENSEMBLE)
+        .await
+        .map(|permit| forking.gateway.create_counterfactual(permit, key, request))?;
+    let created = pending.await;
+    Ok(created.map_err(failed)?.claim_event_id)
+}
+
+#[tokio::test]
+async fn a_listing_answers_why_the_claim_of_a_fork_is_refused() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let forking = forking(&directory).await?;
+    let actor = actor()?;
+    let requests = counterfactual_requests_timeline();
+
+    // A Fork of an ensemble member is listed too.
+    let ensemble = Box::pin(ensemble_created(&forking, "e")).await?;
+    let child = started(&forking.gateway, ensemble).await?;
+    assert_eq!(listed(&forking, actor, child).await?, Ok(Some(child)));
+
+    // A claim that names a consent the Principal does not hold.
+    let (_, mut record) = stored_claim(&forking.gateway, ensemble).await?;
+    record.consent_refs.room = Ulid::from(1_u128);
+    let payload = record.to_payload().map_err(failed)?;
+    let claim = (EntityId::new(), REQUEST_EVENT_TYPE, payload);
+    let unheld = appended(&forking.gateway, requests, claim).await?;
+    let unheld_child = started(&forking.gateway, unheld).await?;
+    let invalid = GatewayError::AuthorizationDenied(RecordedAuthorityDenial::recorded_for_test(
+        GatewayAuthorityDenial::ConsentInvalid,
+    ));
+    let answered = listed(&forking, actor, unheld_child).await?;
+    assert_eq!(answered, Err(failed(invalid)));
+
+    // A claim that does not decode leaves its owner unknown.
+    let damaged = (EntityId::new(), REQUEST_EVENT_TYPE, vec![0xff]);
+    let damaged = appended(&forking.gateway, requests, damaged).await?;
+    let damaged_child = started(&forking.gateway, damaged).await?;
+    let answered = listed(&forking, actor, damaged_child).await?;
+    assert_eq!(answered, Err("StoreExecutorUnhealthy".to_owned()));
+
+    // Nor is it known when the store no longer answers.
+    let decision = read_decision(&forking.gateway).await?;
+    forking.served.gateway.shutdown().await?;
+    let answered = forking.gateway.listed_fork(&decision, actor, child).await;
+    assert_eq!(
+        answered.map_err(failed),
+        Err("StoreExecutorClosed".to_owned())
+    );
+    drop(forking);
+    Ok(())
+}
+
+/// Whether a wake of the worker was pending, taking it.
+async fn woken(signal: &Notify) -> bool {
+    tokio::time::timeout(Duration::ZERO, signal.notified())
+        .await
+        .is_ok()
+}
+
+/// Replace the ledger with an empty one of `limits`.
+fn reset_ledger(gateway: &Gateway, limits: QuotaLimitsV1) {
+    gateway.counterfactual.commit_with(|state| {
+        let mut ledger = state.quota.lock().unwrap_or_else(PoisonError::into_inner);
+        *ledger = CounterfactualQuotaV1::new(limits);
+    });
+}
+
+/// Whether the fixture Principal may still start sixteen members, which any
+/// member the ledger counts prevents.
+fn sixteen_more(gateway: &Gateway) -> TestResult<Result<(), QuotaRefusalV1>> {
+    let actor = actor()?.inner();
+    Ok(gateway.counterfactual.commit_with(|state| {
+        let ledger = state.quota.lock().unwrap_or_else(PoisonError::into_inner);
+        let principal = Ulid::from_bytes(PRINCIPAL);
+        ledger.check_commit(principal, actor, 16, u64::MAX, Instant::now(), || true)
+    }))
+}
+
+#[tokio::test]
+async fn a_commit_and_an_exact_retry_wake_the_worker_and_count_the_claim() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let forking = forking(&directory).await?;
+    let signal = forking.gateway.counterfactual.wake_signal_for_test();
+    let request = forking.request();
+    let receipt = forking
+        .create(&forking.gateway, "k", request.clone())
+        .await??;
+    assert!(woken(&signal).await);
+
+    // A claim the ledger misses is counted by its exact retry.
+    reset_ledger(&forking.gateway, QuotaLimitsV1::SERVED);
+    assert_eq!(sixteen_more(&forking.gateway)?, Ok(()));
+    let retried = forking
+        .create(&forking.gateway, "k", request.clone())
+        .await?;
+    assert_eq!(retried, Ok(receipt));
+    assert_eq!(
+        sixteen_more(&forking.gateway)?,
+        Err(QuotaRefusalV1::Running)
+    );
+    assert!(woken(&signal).await);
+
+    // A commit that fails wakes it too: it may have stored the claim.
+    let closed = QuotaLimitsV1 {
+        running: 0,
+        ..QuotaLimitsV1::SERVED
+    };
+    reset_ledger(&forking.gateway, closed);
+    let refused = forking.create(&forking.gateway, "other", request).await?;
+    assert_eq!(refused, Err("Quota(Running)".to_owned()));
+    assert!(woken(&signal).await);
+    forking.served.gateway.shutdown().await?;
+    drop(forking);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_read_that_fails_after_its_consents_hold_keeps_its_cause() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let forking = forking(&directory).await?;
+    let actor = actor()?;
+    let fork = forking
+        .create(&forking.gateway, "k", forking.request())
+        .await??
+        .claim_event_id;
+    let ensemble = Box::pin(ensemble_created(&forking, "e")).await?;
+    // A member result that does not decode, on the actor root.
+    for claim in [fork, ensemble] {
+        let (entity, _) = stored_claim(&forking.gateway, claim).await?;
+        let root = actor_results_root(actor.inner());
+        appended(
+            &forking.gateway,
+            root,
+            (entity, RESULT_EVENT_TYPE, vec![0xff]),
+        )
+        .await?;
+    }
+    let read = forking.read_fork(fork).await?.map(|_| ());
+    assert_eq!(read, Err("Internal".to_owned()));
+    let permit = permit_of(&forking.gateway, GatewayOperationV1::READ_ENSEMBLE);
+    let read = forking
+        .gateway
+        .read_counterfactual_ensemble(permit.await?, ensemble)
+        .await;
+    assert_eq!(read.map(|_| ()).map_err(failed), Err("Internal".to_owned()));
+    forking.served.gateway.shutdown().await?;
+    drop(forking);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_preview_that_no_longer_reads_fails_the_retry() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let forking = forking(&directory).await?;
+    let request = forking.request();
+    forking
+        .create(&forking.gateway, "k", request.clone())
+        .await??;
+    // An Event type longer than any the preview read allows.
+    let unreadable = (EntityId::new(), "preview.request.v1.unreadable", vec![1]);
+    appended(&forking.gateway, decision_previews_timeline(), unreadable).await?;
+    let (actor, preview_id) = (actor()?, forking.preview_id);
+    let cause = on_host(&forking.gateway, move |host| {
+        preview_digest(host, preview_id, PRINCIPAL, actor)
+            .err()
+            .map(|error| failed(CounterfactualErrorV1::from(error)))
+            .ok_or_else(|| "the preview read".to_owned())
+    })
+    .await?;
+    let retried = forking.create(&forking.gateway, "k", request).await?;
+    assert_eq!(retried, Err(cause));
+    forking.served.gateway.shutdown().await?;
+    drop(forking);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_executor_that_does_not_run_a_step_is_reported() -> TestResult {
+    let gateway = Gateway::new(Box::new(MemoryStore::default()));
+    let ran = gateway.counterfactual_command(|_| Ok(())).await;
+    assert_eq!(ran.map_err(failed), Err("Unavailable".to_owned()));
+    gateway.shutdown().await?;
+    let ran = gateway.counterfactual_command(|_| Ok(())).await;
+    let closed = CounterfactualErrorV1::Gateway(GatewayError::StoreExecutorClosed);
+    assert_eq!(ran.map_err(failed), Err(failed(closed)));
+    drop(gateway);
     Ok(())
 }
 
@@ -752,9 +1029,7 @@ async fn observed_fork(
         Ok(child)
     })
     .await?;
-    gateway.counterfactual.commit_with(|state| {
-        state.timelines.insert_member(claim_event_id, 0, child);
-    });
+    hold_member(gateway, claim_event_id, child);
     Ok(child)
 }
 
@@ -818,8 +1093,9 @@ async fn a_fork_is_projected_over_its_own_lineage() -> TestResult {
     )
     .await?;
     assert_eq!(status, StatusCode::CREATED);
-    let (status, _) = send(app, "GET", &path, None, None).await?;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, problem) = send(app, "GET", &path, None, None).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(problem["code"], json!("revoked"));
     forking.served.gateway.shutdown().await?;
     drop(forking);
     Ok(())

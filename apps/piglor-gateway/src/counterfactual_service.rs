@@ -60,6 +60,8 @@ const LONGEST_REPEAT_DELAY: Duration = Duration::from_mins(5);
 pub(crate) struct CounterfactualStateV1 {
     timelines: Arc<RwLock<CounterfactualTimelinesV1>>,
     quota: Arc<Mutex<CounterfactualQuotaV1>>,
+    /// Held for the whole of a commit, so two never pass one quota slot.
+    commits: Arc<Mutex<()>>,
     wake: Arc<Notify>,
     /// Whether a Local erasure composition runs, so a new claim can be worked.
     composed: Arc<AtomicBool>,
@@ -73,6 +75,7 @@ impl Default for CounterfactualStateV1 {
         Self {
             timelines: Arc::default(),
             quota: Arc::new(Mutex::new(quota)),
+            commits: Arc::default(),
             wake: Arc::default(),
             composed: Arc::default(),
             installed: Arc::new(NoAdmissionInputsV1),
@@ -154,16 +157,22 @@ impl CounterfactualStateV1 {
     }
 
     /// Run one commit on the ledger and the set.
-    pub(crate) fn commit_with<T>(&self, operation: impl FnOnce(&mut CommitStateV1<'_>) -> T) -> T {
-        let mut quota = self.quota.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut timelines = self
-            .timelines
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
-        operation(&mut CommitStateV1 {
-            quota: &mut quota,
-            timelines: &mut timelines,
+    ///
+    /// Commits run one at a time. Client routes wait for neither: the commit
+    /// locks the ledger or the set for one step at a time.
+    pub(crate) fn commit_with<T>(&self, operation: impl FnOnce(&CommitStateV1<'_>) -> T) -> T {
+        let _commit = self.commits.lock().unwrap_or_else(PoisonError::into_inner);
+        operation(&CommitStateV1 {
+            quota: &self.quota,
+            timelines: &self.timelines,
         })
+    }
+
+    /// The signal that wakes the worker.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn wake_signal_for_test(&self) -> Arc<Notify> {
+        Arc::clone(&self.wake)
     }
 
     /// Wake the worker for a new claim.

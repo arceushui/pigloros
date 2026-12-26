@@ -356,6 +356,18 @@ async fn an_ensemble_is_admitted_and_read_over_the_handlers() -> TestResult {
     });
     let expected = joined(resource(&forking, "ensemble", &id, provenance), own);
     assert_eq!(ensemble_json(&ensemble), expected);
+    // One condition is refused by admission, after the claim of its key.
+    let mut alone = request.clone();
+    alone["conditions"] = json!([request["conditions"][1].clone()]);
+    let conflict = send(&app, "POST", &create, Some("k"), Some(&alone)).await?;
+    assert_eq!(
+        summary(conflict),
+        refused(StatusCode::CONFLICT, "idempotency-conflict")
+    );
+    let (status, problem) = send(&app, "POST", &create, Some("one"), Some(&alone)).await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(problem["code"], json!("admission-rejected"));
+    assert_eq!(problem["detail"], json!("an ensemble needs two conditions"));
     let read = format!("/v1/ensembles/{id}");
     let answered = send(&app, "GET", &read, None, None).await?;
     assert_eq!(answered, (StatusCode::OK, expected));

@@ -3779,19 +3779,18 @@ impl Gateway {
             WallTime::now(),
         );
         let fence = self.current_fence(authorization).await;
-        if let Err(error) = fence.authorize(authorization, request) {
-            drop(fence);
-            return Err(self.authorization_failure(authorization, error).await);
-        }
-        #[cfg(target_os = "linux")]
-        let admitted = self.listed_fork(actor, target_timeline).await;
-        // No counterfactual Timeline exists without the executor.
-        #[cfg(not(target_os = "linux"))]
-        let admitted = None;
+        let decision = match fence.authorize(authorization, request) {
+            Ok(decision) => decision,
+            Err(error) => {
+                drop(fence);
+                return Err(self.authorization_failure(authorization, error).await);
+            }
+        };
         let asked = (timeline_id, from_seq, limit);
+        let caller = (&decision, actor, target_timeline);
         let page = normalize_protected_read_error(
             match self
-                .read_events_page_unchecked(asked, expected_generation, admitted)
+                .read_callers_page(caller, asked, expected_generation)
                 .await
             {
                 Err(GatewayError::Store(CoreError::TimelineNotFound(_))) => {
@@ -3802,6 +3801,26 @@ impl Gateway {
         );
         drop(fence);
         page
+    }
+
+    /// One page of the Timeline `asked` for, which may be the counterfactual
+    /// Fork of the caller's own claim.
+    async fn read_callers_page(
+        &self,
+        (decision, actor, timeline): (&GatewayAuthorizationDecision, EntityId, TimelineId),
+        asked: (&str, u64, usize),
+        expected_generation: Option<ErasureReferenceV1>,
+    ) -> Result<GenerationBoundEventPage, GatewayError> {
+        #[cfg(target_os = "linux")]
+        let admitted = self.listed_fork(decision, actor, timeline).await?;
+        // No counterfactual Timeline exists without the executor.
+        #[cfg(not(target_os = "linux"))]
+        let admitted = {
+            let _ = (decision, actor, timeline);
+            None
+        };
+        self.read_events_page_unchecked(asked, expected_generation, admitted)
+            .await
     }
 
     /// Compatibility shim for Timelines that fit in one bounded page.

@@ -8,7 +8,7 @@
 //! The routes, the problem mapping and the JSON rendering are [`route`];
 //! nothing else here names an HTTP type.
 
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 use pos_core::{
     AuthorityErrorV1, AuthorizationOutcomeV1, ConsentEvidenceV1, EntityId, ErasureHostErrorV1,
@@ -18,7 +18,7 @@ use pos_runtime::ErasureExecutionHostV1;
 use ulid::Ulid;
 
 use crate::{
-    authorization::GatewayConsentsV1,
+    authorization::{GatewayAuthorizationDecision, GatewayConsentsV1, PendingAuthorityDenial},
     counterfactual_service::CounterfactualStateV1,
     decision_preview::DecisionPreviewErrorV1,
     executor::counterfactual::{
@@ -328,6 +328,42 @@ fn locate(
     state.read_timelines(|timelines| locate_claim(host, timelines, kind, query))
 }
 
+/// The caller's claim of either kind; `None` when it has none or an input of it
+/// was erased.
+fn own_claim(
+    host: &mut ErasureExecutionHostV1,
+    state: &CounterfactualStateV1,
+    query: CounterfactualReadQueryV1,
+) -> Result<Option<ClaimRecordV1>, CounterfactualErrorV1> {
+    let found = match locate(host, state, CounterfactualKindV1::Fork, query) {
+        Err(CounterfactualReadErrorV1::NotFound) => {
+            locate(host, state, CounterfactualKindV1::Ensemble, query)
+        }
+        found => found,
+    };
+    match found {
+        Ok(record) => Ok(Some(record)),
+        Err(CounterfactualReadErrorV1::NotFound | CounterfactualReadErrorV1::Deleted) => Ok(None),
+        Err(_) => Err(CounterfactualErrorV1::Unavailable),
+    }
+}
+
+/// A listing that could not decide ownership is a retryable `503`.
+fn listing_failure(error: CounterfactualErrorV1) -> GatewayError {
+    match error {
+        CounterfactualErrorV1::Gateway(error) => error,
+        _ => GatewayError::StoreExecutorUnhealthy,
+    }
+}
+
+/// What a stored claim whose consents `stop` it is refused as.
+const fn refusal_of(stop: ConsentStopV1) -> ConsentRefusalV1 {
+    match stop {
+        ConsentStopV1::Revoked => ConsentRefusalV1::Revoked,
+        _ => ConsentRefusalV1::Invalid,
+    }
+}
+
 impl Gateway {
     /// Admit one `createFork` or `createEnsemble` request under its decision's
     /// `permit`.
@@ -442,21 +478,33 @@ impl Gateway {
             .map_or_else(|refusal| refusal, |_| CounterfactualErrorV1::NotFound)
     }
 
-    /// The Fork Timeline `timeline` when `actor` may list its Events: a
-    /// counterfactual Fork of the Principal's and actor's own claim whose
-    /// inputs are not erased and whose consents both hold.
+    /// The Fork Timeline `timeline` when the decision's caller may list its
+    /// Events: a counterfactual Fork of its Principal's and `actor`'s own
+    /// claim whose inputs are not erased and whose consents both hold. `None`
+    /// for every other Timeline.
+    ///
+    /// # Errors
+    /// The recorded refusal when a consent of the caller's own claim is revoked
+    /// or not held, and a retryable failure when the store does not answer.
     pub(crate) async fn listed_fork(
         &self,
+        decision: &GatewayAuthorizationDecision,
         actor: EntityId,
         timeline: TimelineId,
-    ) -> Option<TimelineId> {
-        let (claim_event_id, _) = self
+    ) -> Result<Option<TimelineId>, GatewayError> {
+        let Some((claim_event_id, _)) = self
             .counterfactual
-            .read_timelines(|timelines| timelines.claim_of(timeline))?;
-        let (consents, principal_id) = self
+            .read_timelines(|timelines| timelines.claim_of(timeline))
+        else {
+            return Ok(None);
+        };
+        let Some((consents, principal_id)) = self
             .authorization
             .as_deref()
-            .and_then(GatewayAuthorization::principal_consents)?;
+            .and_then(GatewayAuthorization::principal_consents)
+        else {
+            return Ok(None);
+        };
         let query = CounterfactualReadQueryV1 {
             claim_event_id,
             principal_id: Ulid::from_bytes(principal_id),
@@ -464,30 +512,40 @@ impl Gateway {
         };
         let state = self.counterfactual.clone();
         let record = self
-            .counterfactual_command(move |host| {
-                [CounterfactualKindV1::Fork, CounterfactualKindV1::Ensemble]
-                    .into_iter()
-                    .find_map(|kind| locate(host, &state, kind, query).ok())
-                    .ok_or(CounterfactualErrorV1::NotFound)
-            })
+            .counterfactual_command(move |host| own_claim(host, &state, query))
             .await
-            .ok()?;
-        stop_of(&consents, &record).is_none().then_some(timeline)
+            .map_err(listing_failure)?;
+        let Some(stop) = record
+            .as_ref()
+            .and_then(|record| stop_of(&consents, record))
+        else {
+            return Ok(record.map(|_| timeline));
+        };
+        let denial = self.pending_denial(Some(decision), refusal_of(stop));
+        Err(self.record_refusal(denial).await)
     }
 
     /// Whether the permit's caller may project the counterfactual Fork
-    /// `timeline`: it may list its Events and its grant shows World values, so
-    /// no digest of a withheld value is served.
+    /// `timeline`: [`Self::listed_fork`] admits it and the caller's grant shows
+    /// World values, so no digest of a withheld value is served.
+    ///
+    /// # Errors
+    /// Those of [`Self::listed_fork`].
     pub(crate) async fn projects_fork(
         &self,
         permit: &GatewayOperationPermitV1,
         timeline: TimelineId,
-    ) -> bool {
-        let covered = permit.covers_world_actions(self.authorization.as_deref(), timeline);
-        let Some(acting) = acting(permit).ok().filter(|_| covered) else {
-            return false;
+    ) -> Result<bool, GatewayError> {
+        let Some(decision) = permit.decision() else {
+            return Ok(false);
         };
-        self.listed_fork(acting.actor, timeline).await.is_some()
+        let listed = self
+            .listed_fork(decision, decision.actor_entity_id(), timeline)
+            .await?;
+        Ok(
+            listed.is_some()
+                && permit.covers_world_actions(self.authorization.as_deref(), timeline),
+        )
     }
 
     /// The claim of the key once its exact retry is checked, or else the claim
@@ -506,9 +564,14 @@ impl Gateway {
             idempotency_key.as_bytes(),
         );
         let looked_up = request.clone();
+        let state = self.counterfactual.clone();
         let found = self
             .counterfactual_command(move |host| {
-                lookup_claim(host, entity, &looked_up).map_err(CounterfactualErrorV1::from)
+                state
+                    .commit_with(|ledger| {
+                        lookup_claim(host, ledger, entity, &looked_up, Instant::now())
+                    })
+                    .map_err(CounterfactualErrorV1::from)
             })
             .await?;
         let Some(committed) = found else {
@@ -516,11 +579,13 @@ impl Gateway {
                 .admit_counterfactual(permit, acting, entity, idempotency_key, request)
                 .await;
         };
+        // A command that failed may have stored the claim and woken nobody.
+        self.counterfactual.wake_worker();
         let permit = self.claim_consents(permit, &committed.claim).await?;
         Ok((permit, committed))
     }
 
-    /// Steps 7 to 12 of a fresh request.
+    /// Check a fresh request, decide its consents and commit it.
     async fn admit_counterfactual(
         &self,
         permit: GatewayOperationPermitV1,
@@ -572,18 +637,20 @@ impl Gateway {
             request,
             now: Instant::now(),
         };
-        let committed = self.commit_counterfactual(admission, command).await?;
+        let committed = self.commit_counterfactual(admission, command).await;
+        // The claim may be stored even when the command failed.
+        self.counterfactual.wake_worker();
+        let committed = committed?;
         // A claim another request committed first is an exact retry.
         let permit = if committed.retried {
             self.claim_consents(permit, &committed.claim).await?
         } else {
             permit
         };
-        self.counterfactual.wake_worker();
         Ok((permit, committed))
     }
 
-    /// The commit command of step 12.
+    /// Commit the request on the store worker, under the host's ceilings.
     async fn commit_counterfactual(
         &self,
         admission: AdmissionV1,
@@ -642,12 +709,10 @@ impl Gateway {
             .map_or(Some(ConsentStopV1::NotFound), |(consents, _)| {
                 stop_of(&consents, record)
             });
-        let refusal = match stop {
-            None => return Ok(permit),
-            Some(ConsentStopV1::Revoked) => ConsentRefusalV1::Revoked,
-            Some(_) => ConsentRefusalV1::Invalid,
+        let Some(stop) = stop else {
+            return Ok(permit);
         };
-        Err(self.refuse_consent(permit, refusal).await)
+        Err(self.refuse_consent(permit, refusal_of(stop)).await)
     }
 
     /// Release `permit`, record the refusal as denial evidence and answer it.
@@ -656,19 +721,36 @@ impl Gateway {
         permit: GatewayOperationPermitV1,
         refusal: ConsentRefusalV1,
     ) -> CounterfactualErrorV1 {
-        let (outcome, error) = refusal.evidence();
-        let denial = self
-            .authorization
-            .clone()
-            .zip(permit.decision().and_then(|decision| {
-                GatewayAuthorization::deny_at_commit_fence(decision, outcome, Some(error))
-            }));
+        let denial = self.pending_denial(permit.decision(), refusal);
         drop(permit);
+        refused_answer(refusal, self.record_refusal(denial).await)
+    }
+
+    /// The denial evidence of `refusal` under `decision`, ready to record.
+    fn pending_denial(
+        &self,
+        decision: Option<&GatewayAuthorizationDecision>,
+        refusal: ConsentRefusalV1,
+    ) -> Option<(Arc<GatewayAuthorization>, PendingAuthorityDenial)> {
+        let (outcome, error) = refusal.evidence();
+        self.authorization
+            .clone()
+            .zip(decision.and_then(|decision| {
+                GatewayAuthorization::deny_at_commit_fence(decision, outcome, Some(error))
+            }))
+    }
+
+    /// Record `denial` and answer what it was recorded as.
+    async fn record_refusal(
+        &self,
+        denial: Option<(Arc<GatewayAuthorization>, PendingAuthorityDenial)>,
+    ) -> GatewayError {
         let Some((authorization, pending)) = denial else {
-            return GatewayError::AuthorizationEvidenceUnavailable.into();
+            return GatewayError::AuthorizationEvidenceUnavailable;
         };
         let recorded = self.recorded_denial(&authorization, pending).await;
-        refused_answer(refusal, recorded)
+        drop(authorization);
+        recorded
     }
 
     /// Whether the EPF1 the claim committed under is still installed.
