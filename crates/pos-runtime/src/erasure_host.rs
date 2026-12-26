@@ -213,8 +213,20 @@ impl ErasureVerifiedInventoryQueryV1 for SingleUseVerifiedInventoryQueryV1 {
     }
 }
 
+/// The resident key rows of a host store.
+trait ResidentKeyStoreAccessV1 {
+    fn resident_key_store(&mut self) -> &mut dyn pos_core::ResidentKeyStorePortV1;
+}
+
+impl<T: pos_core::ResidentKeyStorePortV1> ResidentKeyStoreAccessV1 for T {
+    fn resident_key_store(&mut self) -> &mut dyn pos_core::ResidentKeyStorePortV1 {
+        self
+    }
+}
+
 trait ErasureHostStore:
     crate::ScheduledAdmissionStoreV1
+    + ResidentKeyStoreAccessV1
     + pos_core::GatewayModeBindingPortV1
     + pos_core::GatewayRevisionPortV1
     + pos_core::ResidentPersonErasurePortV1
@@ -246,6 +258,7 @@ trait ErasureHostStore:
 impl<T> ErasureHostStore for T
 where
     T: crate::ScheduledAdmissionStoreV1
+        + ResidentKeyStoreAccessV1
         + pos_core::GatewayModeBindingPortV1
         + pos_core::GatewayRevisionPortV1
         + pos_core::ResidentPersonErasurePortV1
@@ -8205,6 +8218,12 @@ mod tests {
                         expected_registry,
                     )
             }
+        }
+    }
+
+    impl ResidentKeyStoreAccessV1 for FaultStoreV1 {
+        fn resident_key_store(&mut self) -> &mut dyn pos_core::ResidentKeyStorePortV1 {
+            &mut self.inner
         }
     }
 

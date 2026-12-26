@@ -12,7 +12,7 @@ use super::*;
 use pos_core::{
     ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyFilePortV1, ResidentKeyRemovalErrorV1,
     ResidentKeyStorePortV1, ResidentPersonDestructionV1, ResidentPersonKeyRemovalV1,
-    ResidentPersonRecordStateV1, ResidentStartFactsV1, ResidentStartQueryV1,
+    ResidentPersonRecordStateV1, ResidentStartFactsV1, ResidentStartQueryV1, WallTime,
 };
 use ResidentKeyRemovalErrorV1::{DoesNotFit, Unavailable};
 use ResidentPersonRecordStateV1::{Active, Destroyed, DestructionPending};
@@ -751,5 +751,31 @@ fn a_store_that_refuses_the_key_step_stops_the_pass() -> TestResult {
         (0, Some(ErasureHostErrorV1::AdapterFailure))
     );
     assert_eq!(file.removed(), []);
+    Ok(())
+}
+
+/// The resident key rows of a host's store are reached through its command
+/// sender, and not in a store that records no erasure store identity.
+#[test]
+fn the_host_reaches_its_resident_key_rows() -> TestResult {
+    let time = WallTime::from_micros(7);
+    for adapter in ADAPTERS {
+        let (mut fixture, ()) =
+            Fixture::local(adapter, &GrantShape::standard(), 4_096, |_| Ok(()))?;
+        let mut sender = fixture.host.command_sender()?;
+        sender.with_resident_key_store(|store| store.raise_resident_highest_time(time))??;
+        assert_eq!(
+            sender.with_resident_key_store(|store| store.resident_highest_time())??,
+            time
+        );
+    }
+    let mut bare = ErasureExecutionHostV1::open_verified_empty(
+        StoreConfig::Memory,
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    )?;
+    assert!(bare
+        .command_sender()?
+        .with_resident_key_store(|_| ())
+        .is_err());
     Ok(())
 }

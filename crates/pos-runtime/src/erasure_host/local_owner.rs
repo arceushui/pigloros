@@ -260,6 +260,29 @@ impl ErasureCommandSenderV1<'_> {
             .and_then(|result| result.ok_or(ErasureHostErrorV1::AdapterFailure))
     }
 
+    /// Give `use_store` the resident key rows of the host's store, inside the
+    /// Erasure Host Timeline fence. It must not call the host.
+    ///
+    /// # Errors
+    /// Returns a payload-free host error for a stale sender, a store without
+    /// an erasure store identity or a refused fence.
+    pub fn with_resident_key_store<T>(
+        &mut self,
+        mut use_store: impl FnMut(&mut dyn pos_core::ResidentKeyStorePortV1) -> T,
+    ) -> Result<T, ErasureHostErrorV1> {
+        self.host
+            .ensure_generation(self.generation)
+            .and_then(|()| self.local_erasure_host_timeline())
+            .and_then(|host_timeline| {
+                self.host.with_store_fence(
+                    self.generation,
+                    host_timeline,
+                    ErasureProtectedOperationV1::Append,
+                    |store| Ok(use_store(store.resident_key_store())),
+                )
+            })
+    }
+
     /// [`Self::destroy_key_for_erasure`], which is `None` when the key file
     /// refused the key step.
     fn key_destruction(
