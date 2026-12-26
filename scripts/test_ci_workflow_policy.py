@@ -4101,6 +4101,9 @@ def simulate_jobs(jobs: dict, *, event: str, tested: str) -> dict[str, str]:
     return results
 
 
+MUTATION_SHARD_MATRIX = "${{ fromJSON(needs.mutation-plan.outputs.matrix) }}"
+
+
 def run_job_names(job_id: str, job: dict) -> list[str]:
     """The names GitHub gives this job's entries in a run."""
     name = job.get("name", job_id)
@@ -4119,6 +4122,11 @@ def run_job_names(job_id: str, job: dict) -> list[str]:
     names = [name]
     for key, values in matrix.items():
         placeholder = "${{ matrix." + key + " }}"
+        # The mutation plan decides this matrix, so there are no names to
+        # expand. The unexpanded name is no left-out job, so the exact-list
+        # test fails if such a job is ever left out.
+        if len(matrix) == 1 and values == MUTATION_SHARD_MATRIX and placeholder in name:
+            return [name]
         if not isinstance(values, list) or key in ("include", "exclude") or placeholder not in name:
             raise AssertionError(f"cannot expand the matrix of {job_id}")
         names = [item.replace(placeholder, str(value)) for item in names for value in values]
@@ -4243,6 +4251,23 @@ class TestedPushTests(unittest.TestCase):
         native = run_job_names("owner-bridge-windows", self.jobs["owner-bridge-windows"])
         self.assertIn(main_run_scope.SOAK_JOB, native)
         self.assertEqual(main_run_scope.SOAK_JOB.split(" / ")[1], "readiness-soak")
+
+    def test_only_the_mutation_shard_matrix_keeps_its_name_unexpanded(self) -> None:
+        name = "shard (${{ matrix.shard }})"
+
+        def names(matrix: dict, label: str = name) -> list[str]:
+            return run_job_names("job", {"name": label, "strategy": {"matrix": matrix}})
+
+        self.assertEqual(names({"shard": MUTATION_SHARD_MATRIX}), [name])
+        for case, matrix, label in (
+            ("another job's output",
+             {"shard": "${{ fromJSON(needs.plan.outputs.matrix) }}"}, name),
+            ("a second key", {"shard": MUTATION_SHARD_MATRIX, "os": ["linux"]}, name),
+            ("no placeholder", {"shard": MUTATION_SHARD_MATRIX}, "shard"),
+        ):
+            with self.subTest(case=case):
+                with self.assertRaisesRegex(AssertionError, "cannot expand"):
+                    names(matrix, label)
 
     def test_no_left_out_job_depends_on_the_event_or_ref(self) -> None:
         checked = []

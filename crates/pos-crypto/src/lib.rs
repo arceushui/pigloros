@@ -19,6 +19,7 @@ pub mod plugin_trust;
 pub mod preference_weights;
 pub mod recipient_export;
 pub mod recipient_key;
+pub mod resident;
 pub mod signing;
 // The strict CBOR reader shared by PTR1, PRV1 and PMF1 is also the reader of
 // the community Plugin worker IPC envelopes (`pos-plugin-supervisor`). It is

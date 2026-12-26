@@ -6,6 +6,7 @@ use super::*;
 use crate::executor::counterfactual::{
     claim_consents::current_pin,
     claim_run::WriteRefusalV1,
+    member_run::GuardFailureV1,
     records::{
         ClaimRecordV1, ConsentRefsV1, CounterfactualKindV1, EventRefV1, ParentCutV1,
         RoomRevisionRefV1,
@@ -138,6 +139,76 @@ async fn the_check_waits_for_an_exclusive_authority_fence() {
         assert_eq!(check.await, Ok(None));
     }
     must(world.gateway.shutdown().await);
+    drop(world);
+}
+
+/// The refusal of a member guard, or nothing for a guard that was taken.
+async fn guard_answer(world: &Consented, record: &ClaimRecordV1) -> Result<(), GuardFailureV1> {
+    world.gateway.guard_member_step(record).await.map(drop)
+}
+
+#[tokio::test]
+async fn a_member_guard_holds_the_fence_until_it_is_dropped() {
+    let world = consented_world();
+    let actor = must(actor());
+    let refs = consent_refs(&world.app, actor).await;
+    let named = claim(actor, [&refs[0], &refs[1]]);
+    let guard = must(world.gateway.guard_member_step(&named).await);
+    let authorization = must(
+        world
+            .gateway
+            .authorization
+            .as_deref()
+            .ok_or("an authorizer"),
+    );
+    {
+        let mut revocation = pin!(authorization.exclusive_fence());
+        let blocked = tokio::time::timeout(Duration::from_millis(500), &mut revocation)
+            .await
+            .is_err();
+        assert!(blocked);
+        drop(guard);
+        drop(revocation.await);
+    }
+    must(world.gateway.shutdown().await);
+    drop(world);
+}
+
+#[tokio::test]
+async fn a_member_guard_is_refused_with_the_stop_and_keeps_no_fence() {
+    let world = consented_world();
+    let actor = must(actor());
+    let refs = consent_refs(&world.app, actor).await;
+    let named = claim(actor, [&refs[0], &refs[1]]);
+    let mut unknown = named.clone();
+    unknown.consent_refs.grant = Ulid::from(99_u128);
+    assert_eq!(
+        guard_answer(&world, &unknown).await,
+        Err(GuardFailureV1::Consent(ConsentStopV1::NotFound))
+    );
+    let revoked = revoke_with(&world.app, actor, &refs[1], "revoke-signals").await;
+    assert_eq!(must(revoked).0, StatusCode::CREATED);
+    assert_eq!(
+        guard_answer(&world, &named).await,
+        Err(GuardFailureV1::Consent(ConsentStopV1::Revoked))
+    );
+    let authorization = must(
+        world
+            .gateway
+            .authorization
+            .as_deref()
+            .ok_or("an authorizer"),
+    );
+    let released = tokio::time::timeout(Duration::from_secs(5), authorization.exclusive_fence())
+        .await
+        .is_ok();
+    assert!(released);
+    // A store that no longer reads cannot prove the pin current.
+    must(world.gateway.shutdown().await);
+    assert_eq!(
+        guard_answer(&world, &named).await,
+        Err(GuardFailureV1::StalePin)
+    );
     drop(world);
 }
 

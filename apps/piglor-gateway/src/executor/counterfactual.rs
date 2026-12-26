@@ -5,6 +5,7 @@ pub mod commit;
 pub mod held_member;
 pub mod host;
 pub mod host_inputs;
+pub mod member_fork;
 pub mod member_run;
 pub mod plan_rebuild;
 pub mod quota;
