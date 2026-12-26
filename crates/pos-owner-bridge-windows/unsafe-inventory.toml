@@ -765,7 +765,7 @@ hosted_test = "native_resource_denial_callback_failure_does_not_contact_listener
 
 [[block]]
 file = "src/ffi/pump.rs"
-line = 24
+line = 26
 function = "new"
 operation = "CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)"
 invariant = "initialize this dedicated surface thread as a COM STA. Both S_OK and S_FALSE require one matching CoUninitialize on this thread; an existing incompatible apartment is refused."
@@ -773,7 +773,7 @@ hosted_test = "native_window_environment_and_buffers_lifecycle"
 
 [[block]]
 file = "src/ffi/pump.rs"
-line = 35
+line = 37
 function = "drop"
 operation = "CoUninitialize()"
 invariant = "!Send affinity and stack/field order keep this on the thread initialized above, after every WebView COM owner has been released."
@@ -781,7 +781,7 @@ hosted_test = "native_window_environment_and_buffers_lifecycle"
 
 [[block]]
 file = "src/ffi/pump.rs"
-line = 74
+line = 76
 function = "new"
 operation = "SetTimer(None, 0, 10, None)"
 invariant = "create a thread timer without any callback pointer or HWND. Its WM_TIMER messages survive ceremony-window loss, so every release and browser-exit timeout can still advance the portable driver."
@@ -789,31 +789,39 @@ hosted_test = "native_window_environment_and_buffers_lifecycle"
 
 [[block]]
 file = "src/ffi/pump.rs"
-line = 99
-function = "next"
+line = 135
+function = "receive"
 operation = "GetMessageW(&raw mut message, None, 0, 0)"
 invariant = "initialized writable MSG; this dedicated STA owns this queue; no HWND restriction, so thread timers and COM callbacks are serviced."
 hosted_test = "native_window_environment_and_buffers_lifecycle"
 
 [[block]]
 file = "src/ffi/pump.rs"
-line = 115
-function = "next"
-operation = "TranslateMessage(&raw const message)"
+line = 148
+function = "dispatch"
+operation = "TranslateMessage(message)"
 invariant = "only a successful GetMessage result is translated. Its BOOL reports whether translation occurred, not success/failure."
 hosted_test = "native_window_environment_and_buffers_lifecycle"
 
 [[block]]
 file = "src/ffi/pump.rs"
-line = 118
-function = "next"
-operation = "DispatchMessageW(&raw const message)"
+line = 151
+function = "dispatch"
+operation = "DispatchMessageW(message)"
 invariant = "the same valid initialized message is dispatched on its owning STA. The LRESULT is the procedure's message-specific result."
 hosted_test = "native_window_environment_and_buffers_lifecycle"
 
 [[block]]
 file = "src/ffi/pump.rs"
-line = 126
+line = 159
+function = "repost_quit"
+operation = "PostQuitMessage(code)"
+invariant = "marks only the calling thread's own queue; no pointers are passed."
+hosted_test = "native_wait_leaves_quit_for_the_pump"
+
+[[block]]
+file = "src/ffi/pump.rs"
+line = 114
 function = "stop_timer"
 operation = "KillTimer(None, self.timer)"
 invariant = "this thread owns the still-live timer identifier."
@@ -821,7 +829,7 @@ hosted_test = "native_window_environment_and_buffers_lifecycle"
 
 [[block]]
 file = "src/ffi/session.rs"
-line = 404
+line = 437
 function = "fit_controller"
 operation = "controller.SetBounds(bounds)"
 invariant = "retained creating-STA controller and copied initialized client RECT."
@@ -829,7 +837,7 @@ hosted_test = "native_window_environment_and_buffers_lifecycle"
 
 [[block]]
 file = "src/ffi/session.rs"
-line = 409
+line = 442
 function = "focus_controller"
 operation = "controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)"
 invariant = "retained creating-STA controller; fixed programmatic focus reason."
@@ -837,7 +845,7 @@ hosted_test = "native_window_environment_and_buffers_lifecycle"
 
 [[block]]
 file = "src/ffi/session.rs"
-line = 469
+line = 502
 function = "controller_completion"
 operation = "controller.CoreWebView2()"
 invariant = "successfully completed retained controller on its creating STA."
@@ -845,7 +853,7 @@ hosted_test = "native_window_environment_and_buffers_lifecycle"
 
 [[block]]
 file = "src/ffi/session.rs"
-line = 481
+line = 514
 function = "browser_pid"
 operation = "view.BrowserProcessId(&raw mut pid)"
 invariant = "retained creating-STA view and initialized unique PID output."
@@ -853,7 +861,7 @@ hosted_test = "native_window_environment_and_buffers_lifecycle"
 
 [[block]]
 file = "src/ffi/session.rs"
-line = 510
+line = 543
 function = "navigate_owner"
 operation = "view.Navigate(w!( ))"
 invariant = "retained creating-STA view and the fixed packaged owner document URL."
@@ -861,7 +869,7 @@ hosted_test = "native_window_environment_and_buffers_lifecycle"
 
 [[block]]
 file = "src/ffi/session.rs"
-line = 571
+line = 604
 function = "close_controller"
 operation = "controller.Close()"
 invariant = "retained creating-STA controller; all buffer borrows ended. Failure retains the COM owner so the safe policy can quarantine/retry."
@@ -1733,7 +1741,7 @@ hosted_test = "windows_nonce_ledger_storage_native"
 
 [[block]]
 file = "src/ffi/process_fault.rs"
-line = 125
+line = 132
 function = "drop"
 operation = "CloseHandle"
 invariant = "Single close of the retained process object on every exit path."
@@ -1741,7 +1749,7 @@ hosted_test = "native_verified_owned_process_faults_retire"
 
 [[block]]
 file = "src/ffi/process_fault.rs"
-line = 137
+line = 144
 function = "exit_code"
 operation = "GetExitCodeProcess"
 invariant = "Immediate query on the live retained process handle with a writable output."
@@ -1749,7 +1757,7 @@ hosted_test = "native_verified_owned_process_faults_retire"
 
 [[block]]
 file = "src/ffi/process_fault.rs"
-line = 148
+line = 155
 function = "candidates"
 operation = "GetProcessInfos"
 invariant = "Current retained environment on its creating STA; no other source."
@@ -1757,7 +1765,7 @@ hosted_test = "native_verified_owned_process_faults_retire"
 
 [[block]]
 file = "src/ffi/process_fault.rs"
-line = 151
+line = 158
 function = "candidates"
 operation = "Count"
 invariant = "Live collection and initialized count; reject more than 64."
@@ -1765,7 +1773,7 @@ hosted_test = "native_verified_owned_process_faults_retire"
 
 [[block]]
 file = "src/ffi/process_fault.rs"
-line = 158
+line = 165
 function = "candidates"
 operation = "GetValueAtIndex"
 invariant = "Index stays within the checked bounded collection."
@@ -1773,23 +1781,79 @@ hosted_test = "native_verified_owned_process_faults_retire"
 
 [[block]]
 file = "src/ffi/process_fault.rs"
-line = 162
-function = "candidates"
+line = 179
+function = "push_process"
 operation = "ProcessId"
 invariant = "Live collection item and initialized unique output."
 hosted_test = "native_verified_owned_process_faults_retire"
 
 [[block]]
 file = "src/ffi/process_fault.rs"
-line = 164
-function = "candidates"
+line = 181
+function = "push_process"
 operation = "Kind"
 invariant = "Live collection item and initialized unique output."
 hosted_test = "native_verified_owned_process_faults_retire"
 
 [[block]]
 file = "src/ffi/process_fault.rs"
-line = 223
+line = 197
+function = "frame_hosting_processes"
+operation = "Count"
+invariant = "Completed live collection and initialized count; reject more than 64."
+hosted_test = "native_verified_owned_process_faults_retire"
+
+[[block]]
+file = "src/ffi/process_fault.rs"
+line = 205
+function = "frame_hosting_processes"
+operation = "GetValueAtIndex"
+invariant = "Index stays within the checked bounded collection."
+hosted_test = "native_verified_owned_process_faults_retire"
+
+[[block]]
+file = "src/ffi/process_fault.rs"
+line = 207
+function = "frame_hosting_processes"
+operation = "ProcessInfo"
+invariant = "Live completed item on its creating STA."
+hosted_test = "native_verified_owned_process_faults_retire"
+
+[[block]]
+file = "src/ffi/process_fault.rs"
+line = 210
+function = "frame_hosting_processes"
+operation = "AssociatedFrameInfos"
+invariant = "Live completed item on its creating STA."
+hosted_test = "native_verified_owned_process_faults_retire"
+
+[[block]]
+file = "src/ffi/process_fault.rs"
+line = 212
+function = "frame_hosting_processes"
+operation = "GetIterator"
+invariant = "Live frame collection on its creating STA."
+hosted_test = "native_verified_owned_process_faults_retire"
+
+[[block]]
+file = "src/ffi/process_fault.rs"
+line = 215
+function = "frame_hosting_processes"
+operation = "HasCurrent"
+invariant = "Live iterator and initialized unique output."
+hosted_test = "native_verified_owned_process_faults_retire"
+
+[[block]]
+file = "src/ffi/process_fault.rs"
+line = 244
+function = "query_hosting_processes"
+operation = "GetProcessExtendedInfos"
+invariant = "Retained environment and live callback on its creating STA; read-only query."
+hosted_test = "native_verified_owned_process_faults_retire"
+
+[[block]]
+file = "src/ffi/process_fault.rs"
+line = 341
 function = "open_owned_process"
 operation = "OpenProcess"
 invariant = "Only an environment-discovered unique candidate, fixed query and terminate rights, no inheritance."
@@ -1797,7 +1861,7 @@ hosted_test = "native_verified_owned_process_faults_retire"
 
 [[block]]
 file = "src/ffi/process_fault.rs"
-line = 236
+line = 354
 function = "terminate_owned_process"
 operation = "TerminateProcess"
 invariant = "One declared fault after retained-handle identity, class, topology and membership revalidation; fixed exit code 0x535."

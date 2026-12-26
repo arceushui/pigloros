@@ -11,10 +11,17 @@ fn fault_diagnostic(message: &'static str) {
     let _logged_or_unavailable = writeln!(std::io::stderr(), "{message}");
 }
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use pos_owner_bridge::ProcessIdentity;
+use pos_owner_bridge_codec::ControlState;
+use webview2_com::GetProcessExtendedInfosCompletedHandler;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    ICoreWebView2Environment, ICoreWebView2Environment8, COREWEBVIEW2_PROCESS_KIND,
-    COREWEBVIEW2_PROCESS_KIND_BROWSER, COREWEBVIEW2_PROCESS_KIND_RENDERER,
+    ICoreWebView2Environment, ICoreWebView2Environment13, ICoreWebView2Environment8,
+    ICoreWebView2ProcessExtendedInfoCollection, ICoreWebView2ProcessInfo,
+    COREWEBVIEW2_PROCESS_KIND, COREWEBVIEW2_PROCESS_KIND_BROWSER,
+    COREWEBVIEW2_PROCESS_KIND_RENDERER,
 };
 use windows::core::Interface;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -156,19 +163,130 @@ fn candidates(
     for index in 0..count {
         // SAFETY: index is within the checked collection count on the creating STA.
         let info = unsafe { collection.GetValueAtIndex(index) }.map_err(|_| ())?;
-        let mut pid = 0;
-        let mut kind = COREWEBVIEW2_PROCESS_KIND::default();
-        // SAFETY: live item and distinct initialized output pointers.
-        unsafe { info.ProcessId(&raw mut pid) }.map_err(|_| ())?;
-        // SAFETY: live item and initialized unique kind output.
-        unsafe { info.Kind(&raw mut kind) }.map_err(|_| ())?;
-        let pid = u32::try_from(pid).ok().filter(|pid| *pid != 0).ok_or(())?;
-        if entries.iter().any(|(existing, _)| *existing == pid) {
-            return Err(());
-        }
-        entries.push((pid, kind));
+        push_process(&mut entries, &info)?;
     }
     Ok(entries)
+}
+
+/// Append one process, refusing a zero or repeated PID, and return its PID.
+fn push_process(
+    entries: &mut Vec<(u32, COREWEBVIEW2_PROCESS_KIND)>,
+    info: &ICoreWebView2ProcessInfo,
+) -> Result<u32, ()> {
+    let mut pid = 0;
+    let mut kind = COREWEBVIEW2_PROCESS_KIND::default();
+    // SAFETY: live item and distinct initialized output pointers.
+    unsafe { info.ProcessId(&raw mut pid) }.map_err(|_| ())?;
+    // SAFETY: live item and initialized unique kind output.
+    unsafe { info.Kind(&raw mut kind) }.map_err(|_| ())?;
+    let pid = u32::try_from(pid).ok().filter(|pid| *pid != 0).ok_or(())?;
+    if entries.iter().any(|(existing, _)| *existing == pid) {
+        return Err(());
+    }
+    entries.push((pid, kind));
+    Ok(pid)
+}
+
+/// Every process of one completed collection, without the renderers that host
+/// no frame.
+fn frame_hosting_processes(
+    collection: &ICoreWebView2ProcessExtendedInfoCollection,
+) -> Result<Vec<(u32, COREWEBVIEW2_PROCESS_KIND)>, ()> {
+    let mut count = 0;
+    // SAFETY: the completed collection is live and count is a unique output.
+    unsafe { collection.Count(&raw mut count) }.map_err(|_| ())?;
+    if count > 64 {
+        return Err(());
+    }
+    let mut entries = Vec::new();
+    let mut frameless = Vec::new();
+    for index in 0..count {
+        // SAFETY: index is within the checked collection count on the creating STA.
+        let extended = unsafe { collection.GetValueAtIndex(index) }.map_err(|_| ())?;
+        // SAFETY: live completed item on its creating STA.
+        let info = unsafe { extended.ProcessInfo() }.map_err(|_| ())?;
+        let pid = push_process(&mut entries, &info)?;
+        // SAFETY: live completed item on its creating STA.
+        let frames = unsafe { extended.AssociatedFrameInfos() }.map_err(|_| ())?;
+        // SAFETY: live frame collection on its creating STA.
+        let iterator = unsafe { frames.GetIterator() }.map_err(|_| ())?;
+        let mut current = windows::core::BOOL::default();
+        // SAFETY: live iterator and initialized unique output.
+        unsafe { iterator.HasCurrent(&raw mut current) }.map_err(|_| ())?;
+        if !current.as_bool() {
+            frameless.push(pid);
+        }
+    }
+    Ok(without_frameless_renderers(entries, &frameless))
+}
+
+/// One snapshot of the processes and the frames they host, read while `valid`
+/// holds. It dispatches this STA's messages while waiting.
+fn query_hosting_processes(
+    environment: &ICoreWebView2Environment,
+    token: &super::pump::StaToken,
+    valid: &dyn Fn() -> bool,
+) -> Result<Vec<(u32, COREWEBVIEW2_PROCESS_KIND)>, ()> {
+    let environment: ICoreWebView2Environment13 = environment.cast().map_err(|_| ())?;
+    let result = Rc::new(RefCell::new(None));
+    let completed = Rc::clone(&result);
+    let handler =
+        GetProcessExtendedInfosCompletedHandler::create(Box::new(move |status, collection| {
+            *completed.borrow_mut() = Some(
+                status
+                    .map_err(|_| ())
+                    .and_then(|()| collection.ok_or(()))
+                    .and_then(|collection| frame_hosting_processes(&collection)),
+            );
+            Ok(())
+        }));
+    // SAFETY: retained environment and live callback on the creating STA.
+    unsafe { environment.GetProcessExtendedInfos(&handler) }.map_err(|_| ())?;
+    super::pump::dispatch_until(token, || result.borrow().is_some() || !valid())?;
+    result.take().ok_or(())?
+}
+
+/// Lifecycles reached only after the fixture page loaded. The frame-hosting
+/// snapshot is read for these alone: reading it dispatches messages, which could
+/// let a page that is still loading pass its fault point. What was admitted
+/// before is checked again afterwards.
+const fn page_loaded(lifecycle: crate::ProcessFaultLifecycle) -> bool {
+    use crate::ProcessFaultLifecycle as Lifecycle;
+    matches!(
+        lifecycle,
+        Lifecycle::Quarantined
+            | Lifecycle::PostedReceipt
+            | Lifecycle::PostedEmpty
+            | Lifecycle::PostedWriting
+            | Lifecycle::PostedReady
+            | Lifecycle::PostedConsuming
+            | Lifecycle::PostedRetry(_)
+            | Lifecycle::ReleasingSuccess
+    )
+}
+
+/// Drop the renderers listed as hosting no frame; every other process stays.
+fn without_frameless_renderers(
+    mut entries: Vec<(u32, COREWEBVIEW2_PROCESS_KIND)>,
+    frameless: &[u32],
+) -> Vec<(u32, COREWEBVIEW2_PROCESS_KIND)> {
+    entries.retain(|(pid, kind)| {
+        *kind != COREWEBVIEW2_PROCESS_KIND_RENDERER || !frameless.contains(pid)
+    });
+    entries
+}
+
+/// The processes eligible for the declared fault, from one snapshot.
+fn fault_snapshot(
+    environment: &ICoreWebView2Environment,
+    authority: &crate::FaultAuthority,
+    token: &super::pump::StaToken,
+) -> Result<Vec<(u32, COREWEBVIEW2_PROCESS_KIND)>, ()> {
+    if authority.target() == ProcessFaultTarget::Renderer && page_loaded(authority.lifecycle()) {
+        query_hosting_processes(environment, token, &|| authority.valid())
+    } else {
+        candidates(environment)
+    }
 }
 
 fn select_optional(
@@ -333,6 +451,27 @@ fn renderer_presence_from_observations(
         }
         _ => Err(()),
     }
+}
+
+/// Whether `deadline` is still ahead, asked anew on every call.
+fn open_until(deadline: std::time::Instant) -> impl Fn() -> bool {
+    move || std::time::Instant::now() < deadline
+}
+
+/// `renderer_presence` for a loaded page, counting only renderers that host a frame.
+pub(super) fn loaded_renderer_presence(
+    environment: &ICoreWebView2Environment,
+    expected: ProcessIdentity,
+    token: &super::pump::StaToken,
+    deadline: std::time::Instant,
+) -> Result<crate::RendererPresence, ()> {
+    // Neither query waits past the caller's deadline.
+    let valid = open_until(deadline);
+    renderer_presence_from_observations(
+        expected,
+        || query_hosting_processes(environment, token, &valid),
+        super::process::inspect,
+    )
 }
 
 /// Discovery has no caller-provided PID and confers no termination authority.
@@ -521,8 +660,9 @@ struct FaultSelection {
 fn select_fault_target(
     environment: &ICoreWebView2Environment,
     authority: &crate::FaultAuthority,
+    token: &super::pump::StaToken,
 ) -> Result<FaultSelection, ()> {
-    let first = candidates(environment)?;
+    let first = fault_snapshot(environment, authority, token)?;
     let browser_pid = select(&first, COREWEBVIEW2_PROCESS_KIND_BROWSER)?;
     let expected = authority.browser();
     if browser_pid != expected.browser_pid {
@@ -570,11 +710,13 @@ fn retain_fault_target(
 
 fn fault_target_changed(
     environment: &ICoreWebView2Environment,
+    authority: &crate::FaultAuthority,
+    token: &super::pump::StaToken,
     selection: &FaultSelection,
     handle: HANDLE,
     target: &(ProcessIdentity, std::path::PathBuf),
 ) -> Result<bool, ()> {
-    let second = candidates(environment)?;
+    let second = fault_snapshot(environment, authority, token)?;
     Ok(
         select(&second, COREWEBVIEW2_PROCESS_KIND_BROWSER)? != selection.browser_pid
             || super::process::inspect(selection.browser_pid)?.ok_or(())? != selection.browser
@@ -583,29 +725,33 @@ fn fault_target_changed(
     )
 }
 
+/// The shared-buffer state a fault at this lifecycle was admitted in.
+const fn required_state(lifecycle: crate::ProcessFaultLifecycle) -> Option<ControlState> {
+    use crate::ProcessFaultLifecycle as Lifecycle;
+    match lifecycle {
+        Lifecycle::PostedReceipt => Some(ControlState::Received),
+        Lifecycle::PostedEmpty | Lifecycle::PostedRetry(_) => Some(ControlState::Empty),
+        Lifecycle::PostedWriting => Some(ControlState::Writing),
+        Lifecycle::PostedReady => Some(ControlState::Ready),
+        Lifecycle::PostedConsuming => Some(ControlState::Consuming),
+        Lifecycle::ReleasingSuccess => Some(ControlState::ReleaseRequested),
+        Lifecycle::Quarantined
+        | Lifecycle::BeforeRecord
+        | Lifecycle::AwaitingLoad
+        | Lifecycle::Navigating
+        | Lifecycle::AwaitingExitSuccess
+        | Lifecycle::RecordlessOpening
+        | Lifecycle::PendingOpening => None,
+    }
+}
+
 fn posted_state_differs(
     authority: &crate::FaultAuthority,
     buffers: Option<&super::buffers::Pair>,
 ) -> Result<bool, ()> {
-    Ok(match authority.lifecycle() {
-        crate::ProcessFaultLifecycle::PostedEmpty
-        | crate::ProcessFaultLifecycle::PostedRetry(_) => {
-            buffers.ok_or(())?.load_state().map_err(|_| ())?
-                != pos_owner_bridge_codec::ControlState::Empty as u32
-        }
-        crate::ProcessFaultLifecycle::PostedWriting => {
-            buffers.ok_or(())?.load_state().map_err(|_| ())?
-                != pos_owner_bridge_codec::ControlState::Writing as u32
-        }
-        crate::ProcessFaultLifecycle::PostedReady => {
-            buffers.ok_or(())?.load_state().map_err(|_| ())?
-                != pos_owner_bridge_codec::ControlState::Ready as u32
-        }
-        crate::ProcessFaultLifecycle::PostedConsuming => {
-            buffers.ok_or(())?.load_state().map_err(|_| ())?
-                != pos_owner_bridge_codec::ControlState::Consuming as u32
-        }
-        _ => false,
+    Ok(match required_state(authority.lifecycle()) {
+        Some(state) => buffers.ok_or(())?.load_state().map_err(|_| ())? != state as u32,
+        None => false,
     })
 }
 
@@ -624,14 +770,25 @@ pub(super) fn inject(
     authority: &crate::FaultAuthority,
     buffers: Option<&super::buffers::Pair>,
     pending_controller: Option<&super::creation::ControllerCreation>,
+    token: &super::pump::StaToken,
+    still_admitted: &dyn Fn() -> bool,
 ) -> Result<Box<dyn ProcessFaultHandle>, ()> {
     if !authority.valid() {
         return Err(());
     }
-    let selection = select_fault_target(environment, authority)?;
+    let selection = select_fault_target(environment, authority, token)?;
     let (retained, target) = retain_fault_target(&selection, authority.browser())?;
-    if fault_target_changed(environment, &selection, retained.handle, &target)?
+    let changed = fault_target_changed(
+        environment,
+        authority,
+        token,
+        &selection,
+        retained.handle,
+        &target,
+    )?;
+    if changed
         || !authority.valid()
+        || (page_loaded(authority.lifecycle()) && !still_admitted())
         || posted_state_differs(authority, buffers)?
         || pending_controller_succeeded(authority, pending_controller)?
         || retained.exit_code()?.is_some()

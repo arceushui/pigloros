@@ -14,6 +14,7 @@ use pos_core::{
     Hash, KnowledgeSnapshotV1, ObservationSnapshotV1, State,
 };
 use std::borrow::Cow;
+use std::sync::Arc;
 
 /// One host-validated Timeline interval in recovery evidence.
 ///
@@ -205,14 +206,14 @@ pub struct InterventionTargetV1 {
 }
 
 impl InterventionTargetV1 {
-    pub(crate) fn matches(&self, intervention: &InterventionInputV1) -> bool {
-        self.target_schema_id == intervention.target_schema_id
-            && self.target_field == intervention.target_field
+    pub(crate) fn matches(&self, target_schema_id: u32, target_field: &str) -> bool {
+        self.target_schema_id == target_schema_id && self.target_field == target_field
     }
 }
 
-/// An Intervention as a Driver sees it: its target, effective Tick and value
-/// digest, and the root digest that names it as an input.
+/// An Intervention as a Driver sees it: its target, effective Tick, value
+/// digest and checked value bytes, and the root digest that names it as an
+/// input.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InterventionInputV1 {
     pub(crate) root: Hash,
@@ -220,6 +221,7 @@ pub struct InterventionInputV1 {
     pub(crate) target_entity_id: String,
     pub(crate) target_field: String,
     pub(crate) value_digest: Hash,
+    pub(crate) value: Arc<[u8]>,
     pub(crate) effective_tick: u64,
 }
 
@@ -253,6 +255,12 @@ impl InterventionInputV1 {
     #[must_use]
     pub const fn value_digest(&self) -> Hash {
         self.value_digest
+    }
+
+    /// The assigned value bytes, whose digest is [`Self::value_digest`].
+    #[must_use]
+    pub fn value(&self) -> &[u8] {
+        &self.value
     }
 
     /// Tick from which the assignment is effective.
@@ -642,8 +650,9 @@ impl ObservationView<'_> {
     /// The Interventions effective at or before this step that target a field
     /// this Driver declared, in plan order.
     ///
-    /// Only the target, the effective Tick and the value digest are visible. A
-    /// Driver that reads one names it with [`DirectInputRefV1::NodeDigest`]
+    /// The target, the effective Tick, the value digest and the value bytes are
+    /// visible. A Driver that reads one names it with
+    /// [`DirectInputRefV1::NodeDigest`]
     /// over [`InterventionInputV1::root`].
     #[must_use]
     pub fn interventions(&self) -> &[InterventionInputV1] {

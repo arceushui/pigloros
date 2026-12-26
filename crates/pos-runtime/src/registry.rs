@@ -44,9 +44,9 @@ use crate::{
         AdmittedCompositionV1, AdmittedManifestPolicySourceV1, DomainImplementationKindV1,
         ManifestRegistrationErrorV1, ManifestSlotErrorV1, ManifestSlotV1, PluginAvailabilityV1,
         PluginComposition, PluginCompositionErrorV1, PluginExecutionModeV1, PluginIsolationV1,
-        PluginPinFieldV1, PluginRegistrationV1, RegisteredEventSchema, RegisteredPlugin,
-        RequiredPluginCompositionV1, RequiredPluginV1, ResolvedPluginCompositionV1,
-        ResolvedPluginV1,
+        PluginPinFieldV1, PluginPinV1, PluginRegistrationV1, RegisteredEventSchema,
+        RegisteredPlugin, RequiredPluginCompositionV1, RequiredPluginV1,
+        ResolvedPluginCompositionV1, ResolvedPluginV1,
     },
     counterfactual::declared_observation::DeclaredDriverObservationV1,
     driver::{
@@ -760,7 +760,7 @@ mod coverage_entrypoints {
                 cpu_reservations_us: [10; 3],
             }],
             accounting_semantics: 0,
-            execution_profile_hash: Hash::from_bytes([0x41; 32]),
+            worldcut_meter: pos_core::WorldCutMeterIdentityV1::NotInstalled,
             max_pass_wall_duration_us: 1_000,
         })
         .unwrap_or_else(|error| {
@@ -1439,9 +1439,9 @@ impl DriverEventObservation {
         interventions
             .iter()
             .filter(|intervention| {
-                self.intervention_targets
-                    .iter()
-                    .any(|target| target.matches(intervention))
+                self.intervention_targets.iter().any(|target| {
+                    target.matches(intervention.target_schema_id(), intervention.target_field())
+                })
             })
             .cloned()
             .collect()
@@ -1529,6 +1529,39 @@ enum ReducerSlotV1 {
 
 const fn plugin_name(entry: &PluginEntry) -> &str {
     entry.name.as_str()
+}
+
+// The BLAKE3 digest of the `EPF1` a closure retains. `None` without a closure or with an empty
+// (Generated) member.
+fn retained_execution_profile_digest(entry: &PluginEntry) -> Option<Hash> {
+    let closure = entry.output_admission.as_ref();
+    let closure = closure.and_then(OutputAdmissionV1::closure);
+    let profile = closure.map(OutputPolicyClosureV1::execution_profile_artifact);
+    let profile = profile.filter(|bytes| !bytes.is_empty());
+    profile.map(|bytes| Hash::from_bytes(*blake3::hash(bytes).as_bytes()))
+}
+
+// The first field in which a registration differs from a required Plugin.
+fn mismatched_pin_field(
+    entry: &PluginEntry,
+    pin: &PluginPinV1,
+    expected: &RequiredPluginV1,
+) -> Option<PluginPinFieldV1> {
+    if entry.version != expected.version() {
+        Some(PluginPinFieldV1::Version)
+    } else if pin.configuration_digest() != expected.pin().configuration_digest() {
+        Some(PluginPinFieldV1::ConfigurationDigest)
+    } else if pin.implementation_kind() != expected.pin().implementation_kind() {
+        Some(PluginPinFieldV1::ImplementationKind)
+    } else if pin.isolation() != expected.pin().isolation() {
+        Some(PluginPinFieldV1::Isolation)
+    } else if pin.roles() != expected.pin().roles() {
+        Some(PluginPinFieldV1::Roles)
+    } else if retained_execution_profile_digest(entry) != expected.execution_profile_digest() {
+        Some(PluginPinFieldV1::ExecutionProfile)
+    } else {
+        None
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -2188,14 +2221,26 @@ impl PluginRegistry {
         PluginComposition { plugins, schemas }
     }
 
+    /// The `EPF1` digest of each Plugin, in Plugin order.
+    ///
+    /// Pins do not cover `EPF1`, so a caller that must refuse a registry under
+    /// another execution profile compares these beside [`Self::composition`].
+    #[must_use]
+    pub fn execution_profile_digests(&self) -> Vec<(PluginId, Option<Hash>)> {
+        self.plugins
+            .iter()
+            .map(|(id, entry)| (*id, retained_execution_profile_digest(entry)))
+            .collect()
+    }
+
     /// Resolve a complete ordered set of required domain implementations.
     ///
     /// Resolution is exact: it never substitutes another implementation that
     /// claims the same role, and it returns no partial evidence.
     ///
     /// # Errors
-    /// Returns a closed composition error when mode, identity, order, pin, or
-    /// availability differs from the host registration snapshot.
+    /// Returns a closed composition error when mode, identity, order, pin,
+    /// `EPF1`, or availability differs from the host registration snapshot.
     pub fn resolve_required_composition(
         &self,
         required: &RequiredPluginCompositionV1,
@@ -2228,23 +2273,7 @@ impl PluginRegistry {
                     plugin_id: expected.plugin_id(),
                 });
             };
-            let field = if entry.version != expected.version() {
-                Some(PluginPinFieldV1::Version)
-            } else if registration.pin().configuration_digest()
-                != expected.pin().configuration_digest()
-            {
-                Some(PluginPinFieldV1::ConfigurationDigest)
-            } else if registration.pin().implementation_kind()
-                != expected.pin().implementation_kind()
-            {
-                Some(PluginPinFieldV1::ImplementationKind)
-            } else if registration.pin().isolation() != expected.pin().isolation() {
-                Some(PluginPinFieldV1::Isolation)
-            } else if registration.pin().roles() != expected.pin().roles() {
-                Some(PluginPinFieldV1::Roles)
-            } else {
-                None
-            };
+            let field = mismatched_pin_field(entry, registration.pin(), expected);
             if let Some(field) = field {
                 return Err(PluginCompositionErrorV1::IncompatibleImplementation {
                     plugin_id: expected.plugin_id(),
@@ -3628,7 +3657,7 @@ impl PluginRegistry {
                 cpu_reservations_us: [10; 3],
             }],
             accounting_semantics: 0,
-            execution_profile_hash: Hash::zero(),
+            worldcut_meter: pos_core::WorldCutMeterIdentityV1::NotInstalled,
             max_pass_wall_duration_us: 1_000,
         }
     }
@@ -3656,7 +3685,7 @@ impl PluginRegistry {
     fn generated_output_binding_with_budget_input_and_details(
         plugin: &dyn Plugin,
         plugin_version: &str,
-        mut budget_input: pos_core::ExecutableBudgetPolicyInputV1,
+        budget_input: pos_core::ExecutableBudgetPolicyInputV1,
         configuration_details: &[u8],
     ) -> Result<
         (
@@ -3665,7 +3694,6 @@ impl PluginRegistry {
         ),
         RuntimeError,
     > {
-        budget_input.execution_profile_hash = crate::execution_profile_artifact_hash_v1(&[]);
         let budget = pos_core::ExecutableBudgetPolicyV1::new(budget_input).map_err(|error| {
             RuntimeError::CapabilityMismatch {
                 name: plugin.name().to_owned(),
@@ -4981,7 +5009,7 @@ mod tests {
                 cpu_reservations_us: [10; 3],
             }],
             accounting_semantics: 0,
-            execution_profile_hash: Hash::from_bytes([0x41; 32]),
+            worldcut_meter: pos_core::WorldCutMeterIdentityV1::NotInstalled,
             max_pass_wall_duration_us: 1_000,
         })
         .test_ok();
@@ -5091,52 +5119,16 @@ mod tests {
     }
 
     #[test]
-    fn generated_binding_does_not_claim_a_named_execution_profile() {
+    fn generated_producers_name_no_worldcut_meter() {
         let plugin = simple_plugin("profile-fixture", &["profile.output"]);
-        let result = PluginRegistry::generated_output_binding_with_budget_input(
-            &plugin,
-            plugin.version(),
-            ExecutableBudgetPolicyInputV1 {
-                revision: 1,
-                workload_profile: WorkloadProfileV1::Interactive,
-                cut_budget_family: 0,
-                max_event_bytes: 4_096,
-                fidelity_budgets: [
-                    FidelityBudgetV1 {
-                        level: 0,
-                        max_events: 10,
-                        max_bytes: 10_000,
-                        max_cpu_us: 10_000,
-                        shared_host_cpu_reservation_us: 0,
-                    },
-                    FidelityBudgetV1 {
-                        level: 1,
-                        max_events: 10,
-                        max_bytes: 10_000,
-                        max_cpu_us: 10_000,
-                        shared_host_cpu_reservation_us: 0,
-                    },
-                    FidelityBudgetV1 {
-                        level: 2,
-                        max_events: 10,
-                        max_bytes: 10_000,
-                        max_cpu_us: 10_000,
-                        shared_host_cpu_reservation_us: 0,
-                    },
-                ],
-                plugin_cpu_reservations: vec![PluginCpuReservationV1 {
-                    plugin_id: plugin.id,
-                    cpu_reservations_us: [10, 20, 30],
-                }],
-                accounting_semantics: 0,
-                execution_profile_hash: Hash::zero(),
-                max_pass_wall_duration_us: 1_000,
-            },
-        );
-        let (_, budget) = result.test_ok();
         assert_eq!(
-            budget.fields().execution_profile_hash,
-            crate::execution_profile_artifact_hash_v1(&[])
+            PluginRegistry::generated_budget_input(&plugin).worldcut_meter,
+            pos_core::WorldCutMeterIdentityV1::NotInstalled
+        );
+        let binding = PluginRegistry::generated_output_binding(&plugin).test_ok();
+        assert_eq!(
+            binding.budget().fields().worldcut_meter,
+            pos_core::WorldCutMeterIdentityV1::NotInstalled
         );
     }
 
@@ -5365,6 +5357,86 @@ mod tests {
             ))
         ));
         assert!(!registry.contains(&plugin.id()));
+    }
+
+    /// Rebuild one retained closure around another `EPF1`, leaving its pin unchanged.
+    #[cfg(target_os = "linux")]
+    fn replace_execution_profile(registry: &mut PluginRegistry, id: PluginId, profile: &[u8]) {
+        let entry = registry.plugins.get_mut(&id).test_ok();
+        let admission = entry.output_admission.as_ref().test_ok();
+        let closure = admission.closure().test_ok();
+        let mut bytes = b"OPC1".to_vec();
+        for member in [
+            closure.output_policy_bytes(),
+            closure.executable_budget_bytes(),
+            closure.implementation_artifact(),
+            closure.configuration_artifact(),
+            profile,
+            closure.retention_policy_artifact(),
+        ] {
+            bytes.extend_from_slice(&u64::try_from(member.len()).test_ok().to_be_bytes());
+            bytes.extend_from_slice(member);
+        }
+        let eop1 = closure.output_policy_bytes();
+        let changed =
+            OutputPolicyClosureV1::from_manifest_canonical_bytes_v1(&bytes, eop1).test_ok();
+        let resealed = admission.resealed(changed);
+        entry.output_admission = Some(resealed);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_requirement_refuses_the_same_pin_under_another_execution_profile() {
+        let plugin = simple_plugin("profiled", &["profiled.output"]);
+        let pin = crate::composition::PluginPinV1::try_new(
+            crate::composition::DomainImplementationKindV1::Plugin,
+            crate::composition::PluginIsolationV1::OperatorTrustedNative,
+            Hash::from_bytes([1; 32]),
+            vec!["profiled-role".to_owned()],
+        )
+        .test_ok();
+        let mut registry = gated_registry();
+        let registration = PluginRegistrationV1::new(pin.clone(), PluginAvailabilityV1::Available);
+        registry
+            .register_pinned_generated(&plugin, registration, None, None)
+            .test_ok();
+        let profile = |id| pos_conformance::draft_execution_profile_bytes_v1(id).test_ok();
+        let local = profile("deterministic-local-v1");
+        let air_gapped = profile("deterministic-air-gapped-v1");
+        let digest = |bytes: &[u8]| Hash::from_bytes(*blake3::hash(bytes).as_bytes());
+        let resolve = |registry: &PluginRegistry, named: Option<Hash>| {
+            let required =
+                RequiredPluginV1::try_new(plugin.id(), plugin.version(), pin.clone()).test_ok();
+            let required = named
+                .into_iter()
+                .fold(required, RequiredPluginV1::with_execution_profile_digest);
+            let composition =
+                RequiredPluginCompositionV1::try_new(PluginExecutionModeV1::Local, vec![required])
+                    .test_ok();
+            registry
+                .resolve_required_composition(&composition)
+                .map(drop)
+        };
+        let refused = Err(PluginCompositionErrorV1::IncompatibleImplementation {
+            plugin_id: plugin.id(),
+            field: PluginPinFieldV1::ExecutionProfile,
+        });
+
+        // A Generated closure retains no `EPF1`.
+        assert_eq!(registry.execution_profile_digests(), [(plugin.id(), None)]);
+        assert_eq!(resolve(&registry, None), Ok(()));
+        assert_eq!(resolve(&registry, Some(digest(&local))), refused);
+
+        let composition = registry.composition();
+        replace_execution_profile(&mut registry, plugin.id(), &local);
+        assert_eq!(registry.composition(), composition);
+        assert_eq!(
+            registry.execution_profile_digests(),
+            [(plugin.id(), Some(digest(&local)))]
+        );
+        assert_eq!(resolve(&registry, Some(digest(&local))), Ok(()));
+        assert_eq!(resolve(&registry, Some(digest(&air_gapped))), refused);
+        assert_eq!(resolve(&registry, None), refused);
     }
 
     #[test]
@@ -6686,14 +6758,6 @@ mod tests {
             }
             .validate(),
             Err(crate::OutputAdmissionErrorV1::PolicyIdentityMismatch)
-        );
-        assert_eq!(
-            CatalogueLinksV1 {
-                execution_profile: b"EPF1-corrupt",
-                ..links
-            }
-            .validate(),
-            identity("EPF1")
         );
         assert_eq!(
             CatalogueLinksV1 {
@@ -9685,7 +9749,7 @@ mod tests {
                     cpu_reservations_us: [10; 3],
                 }],
                 accounting_semantics: 0,
-                execution_profile_hash: Hash::from_bytes([0x41; 32]),
+                worldcut_meter: pos_core::WorldCutMeterIdentityV1::NotInstalled,
                 max_pass_wall_duration_us: 1_000,
             },
         )
@@ -10034,7 +10098,7 @@ mod erasure_gate_coverage {
                 }; 3],
                 plugin_cpu_reservations: vec![],
                 accounting_semantics: 0,
-                execution_profile_hash: Hash::zero(),
+                worldcut_meter: pos_core::WorldCutMeterIdentityV1::NotInstalled,
                 max_pass_wall_duration_us: 0,
             },
         );
