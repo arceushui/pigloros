@@ -82,12 +82,13 @@ impl ResidentKeyHolder {
     ///
     /// `store` is what the store knows for a start of this holder, and
     /// `unknown_agreed` the number of handed-out keys without a row there that
-    /// the operator has agreed to lose. They aren't in the new file.
+    /// the operator has agreed to lose. They aren't in the new file. Fewer
+    /// than agreed are taken too, so an interrupted run can be run again.
     ///
     /// # Errors
     /// Returns [`ResidentKeyErrorV1::Start`] for a damaged store, while the
-    /// database is too old to know what to delete, or if the number of keys
-    /// without a row isn't the one agreed to. Also returns
+    /// database is too old to know what to delete, or if more keys are without
+    /// a row than were agreed to. Also returns
     /// [`ResidentKeyErrorV1::Closed`], [`ResidentKeyErrorV1::Entropy`],
     /// [`ResidentKeyErrorV1::DeletionDoesNotFit`] for a log that no key file
     /// can hold and the errors of a write.
@@ -103,7 +104,7 @@ impl ResidentKeyHolder {
         }
         self.new_enough(store)?;
         let unknown = self.unknown_to(store).len();
-        if unknown != unknown_agreed {
+        if unknown > unknown_agreed {
             return Err(ResidentStartRefusalV1::UnknownHandedOutKeys(unknown).into());
         }
         new_content(self.config.holder, None, self.fill).and_then(|mut next| {

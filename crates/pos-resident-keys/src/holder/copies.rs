@@ -15,6 +15,7 @@ use pos_crypto::resident::keys::ResidentCheckingKeyV1;
 use pos_crypto::resident::text::ResidentReceiptTextV1;
 
 use super::jobs::Token;
+use super::leave::Leave;
 use super::place::Place;
 use super::{
     files, random, unsealable, Names, ResidentCopiedV1, ResidentCopyJobV1, ResidentCopyOutcomeV1,
@@ -310,7 +311,7 @@ impl ResidentKeyHolder {
         now: WallTime,
     ) -> Result<Option<ResidentCopyJobV1>> {
         self.take_look(look)?;
-        self.usable()?;
+        let leave = self.started()?;
         let Some(place) = look.writable.clone() else {
             self.copies.failed(now);
             return Err(ResidentKeyErrorV1::NotWritable);
@@ -327,7 +328,7 @@ impl ResidentKeyHolder {
             return Ok(None);
         }
         let token = self.copies.take_job(now)?;
-        self.note_copy(place, look.seen, token)
+        self.note_copy(place, look.seen, token, leave)
             .map(Some)
             .inspect_err(|_| self.copies.failed(now))
     }
@@ -339,6 +340,7 @@ impl ResidentKeyHolder {
         place: Place,
         seen: Option<[u8; 32]>,
         token: Token,
+        leave: Leave,
     ) -> Result<ResidentCopyJobV1> {
         let number = self.content.shared.number;
         let mut sealed = match self.copies.sealed.take() {
@@ -353,7 +355,7 @@ impl ResidentKeyHolder {
         if confirmed != Some(sealed.note) && !begun.contains(&sealed.note) {
             begun.push(sealed.note);
         }
-        let committed = self.commit(next);
+        let committed = self.commit(next, leave);
         if committed.is_ok() {
             let open = sealed.jobs.get_or_insert_with(Vec::new);
             open.push(Arc::downgrade(&token));
@@ -385,7 +387,7 @@ impl ResidentKeyHolder {
         copied: &ResidentCopiedV1,
         now: WallTime,
     ) -> Result<ResidentFileNoteV1> {
-        self.usable()?;
+        let leave = self.started()?;
         let note = copied.note;
         if copied.outcome != ResidentCopyOutcomeV1::InPlace {
             if copied.outcome == ResidentCopyOutcomeV1::NotInPlace {
@@ -433,7 +435,7 @@ impl ResidentKeyHolder {
                 .into_iter()
                 .map(|number| ResidentFirstHeldV1 { number, time: now }),
         );
-        self.commit(next)
+        self.commit(next, leave)
             .map(|()| {
                 self.copies.succeeded(now);
                 // A change since this copy was sealed still waits for one.
@@ -473,7 +475,7 @@ impl ResidentKeyHolder {
     /// [`ResidentKeyErrorV1::PlaceRefused`] if the setting up failed,
     /// [`ResidentKeyErrorV1::Entropy`] and the errors of a write.
     pub fn add_second_place(&mut self, set_up: &ResidentPlaceSetUpV1) -> Result<()> {
-        self.usable()?;
+        let leave = self.started()?;
         if !set_up.done {
             return Err(ResidentKeyErrorV1::PlaceRefused);
         }
@@ -482,7 +484,7 @@ impl ResidentKeyHolder {
             .and_then(|code| {
                 next.shared.check_code = Some(*code);
                 next.host.check_code_entered = false;
-                self.commit(next)
+                self.commit(next, leave)
             })
             .map(|()| {
                 self.copies.answer = None;

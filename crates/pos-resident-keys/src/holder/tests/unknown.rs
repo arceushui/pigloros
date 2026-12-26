@@ -1,5 +1,6 @@
 //! Confirming a database: what is destroyed, and when nothing is.
 
+use super::again::stored;
 use super::copy::{copy, place, with_place};
 use super::*;
 
@@ -103,6 +104,25 @@ fn a_write_that_fails_destroys_nothing() -> TestResult {
     assert_eq!(
         holder.destroy_unknown(&store_with(Vec::new())),
         Err(ResidentKeyErrorV1::NotWritten)
+    );
+    assert_eq!(holder.facts(), facts);
+    Ok(())
+}
+
+#[test]
+fn a_damaged_store_stops_confirming() -> TestResult {
+    let state = state()?;
+    let mut holder = created(&state, false)?;
+    handed_out(&mut holder, ROOM)?;
+    let facts = holder.facts();
+    let mut untimed = stored(1, now())?;
+    untimed.time = None;
+    let mut store = store_with(Vec::new());
+    store.erasures = vec![untimed];
+    let damaged = ResidentStartRefusalV1::ResidentStoreDamaged;
+    assert_eq!(
+        holder.destroy_unknown(&store),
+        Err(ResidentKeyErrorV1::Start(damaged))
     );
     assert_eq!(holder.facts(), facts);
     Ok(())
