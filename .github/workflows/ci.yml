@@ -937,6 +937,17 @@ jobs:
         with:
           toolchain: 1.97.1
           targets: i686-pc-windows-msvc
+      - name: Build and run the owner signing tool without the Draft fixtures
+        shell: bash
+        run: |
+          tool=(cargo run -p pos-conformance --no-default-features --bin sign-conformance-report --locked --)
+          # The checkout gives the seed CRLF line endings, which the tool refuses.
+          seed="${RUNNER_TEMP}/operator.seed"
+          tr -d '\r' < fixtures/conformance/trust/operator.seed > "${seed}"
+          "${tool[@]}" public-key --key "${seed}"
+          "${tool[@]}" trust-snapshot --operator-key "${seed}" \
+            --policy-id windows-smoke --epoch 1 --valid-through 2030-01-01T00:00:00Z \
+            --out "${RUNNER_TEMP}/windows-smoke.tps1"
       - name: Exercise the unsupported owned-key signing boundary
         run: cargo test -p piglor-ledger --all-features --test non_unix_store_owner --locked -- --include-ignored
       - name: Exercise the unsupported non-Linux EPF1 boundary
