@@ -43,6 +43,12 @@
 # A push to main runs every job unless scripts/main_run_scope.py shows that a
 # merge-queue test already passed on the same tree. Such a run keeps coverage,
 # the two owner lanes, cargo-crap (the trusted baseline), CodeQL and ci-gate.
+#
+# A draft pull request runs only the quick checks: coverage, CodeQL and the two
+# owner lanes skip, and every job that waits for coverage skips with them. The
+# gate and the two reporters run under draft-* names, so ci-gate, diff mutation
+# testing and CodeQL (Rust) stay pending on that commit; marking it ready starts
+# the full run. Trunk's trunk-merge/* drafts and every other event run in full.
 
 name: ci
 
@@ -50,6 +56,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   # A main push whose tree a merge-queue test already passed runs only the jobs
   # that publish for later runs, so the whole set also runs on main every day.
   schedule:
@@ -964,7 +971,9 @@ jobs:
       (needs.ledger-windows.result == 'success' ||
       (needs.ci_change_scope.outputs.tested == 'true' && needs.ledger-windows.result == 'skipped')) &&
       needs.ci_change_scope.outputs.rust == 'true' &&
-      needs.ci_change_scope.outputs.owner_windows == 'true' }}
+      needs.ci_change_scope.outputs.owner_windows == 'true' &&
+      !(github.event_name == 'pull_request' && github.event.pull_request.draft &&
+      !startsWith(github.head_ref, 'trunk-merge/')) }}
     uses: ./.github/workflows/owner-bridge-windows.yml
     with:
       publish_only: ${{ needs.ci_change_scope.outputs.soak_proven == 'true' }}
@@ -974,7 +983,11 @@ jobs:
   owner-ctap-uhid:
     name: owner-ctap-uhid
     needs: [ci_change_scope]
-    if: ${{ needs.ci_change_scope.outputs.rust == 'true' && needs.ci_change_scope.outputs.owner_uhid == 'true' }}
+    if: >-
+      ${{ needs.ci_change_scope.outputs.rust == 'true' &&
+      needs.ci_change_scope.outputs.owner_uhid == 'true' &&
+      !(github.event_name == 'pull_request' && github.event.pull_request.draft &&
+      !startsWith(github.head_ref, 'trunk-merge/')) }}
     uses: ./.github/workflows/owner-ctap-uhid.yml
     permissions:
       contents: read
@@ -1130,6 +1143,8 @@ jobs:
     needs: *preflight-stage-needs
     if: >-
       ${{ !cancelled() && needs.ci_change_scope.result == 'success' &&
+      !(github.event_name == 'pull_request' && github.event.pull_request.draft &&
+      !startsWith(github.head_ref, 'trunk-merge/')) &&
       (needs.ci_change_scope.outputs.tested == 'true' ||
       (needs.conformance-fixtures.result == 'success' &&
       needs.conformance-non-linux.result == 'success' &&
@@ -1522,10 +1537,12 @@ jobs:
   # wait for the core pass rule; documentation-only PRs run it even if
   # preflight fails.
   codeql:
-    name: CodeQL (Rust)
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && !startsWith(github.head_ref, 'trunk-merge/') && 'draft-codeql-lane' || 'CodeQL (Rust)' }}
     needs: *core-stage-needs
     if: >-
       ${{ !cancelled() && needs.ci_change_scope.result == 'success' &&
+      !(github.event_name == 'pull_request' && github.event.pull_request.draft &&
+      !startsWith(github.head_ref, 'trunk-merge/')) &&
       (needs.ci_change_scope.outputs.tested == 'true' ||
       ((needs.ci_change_scope.result == 'success' &&
       needs.conformance-fixtures.result == 'success' &&
@@ -1563,7 +1580,7 @@ jobs:
   # Reusable-workflow checks are reported as "caller / callee". Preserve the
   # stable status context required by the main-branch ruleset.
   codeql-required:
-    name: CodeQL (Rust)
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && !startsWith(github.head_ref, 'trunk-merge/') && 'draft-codeql' || 'CodeQL (Rust)' }}
     if: ${{ always() }}
     needs:
       - codeql
@@ -1573,7 +1590,13 @@ jobs:
       - name: Report the required CodeQL status
         env:
           CODEQL_RESULT: ${{ needs.codeql.result }}
-        run: test "${CODEQL_RESULT}" = success
+          QUICK: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && !startsWith(github.head_ref, 'trunk-merge/') }}
+        run: |
+          expected=success
+          if [[ "${QUICK}" = true ]]; then
+            expected=skipped
+          fi
+          test "${CODEQL_RESULT}" = "${expected}"
 
 # ── Platform verification ────────────────────────────────────────────────────
 
@@ -2058,7 +2081,7 @@ jobs:
         run: bash scripts/check-world-client-wasm.sh browser
 
   mutation-checks:
-    name: diff mutation testing
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && !startsWith(github.head_ref, 'trunk-merge/') && 'draft-mutation-lane' || 'diff mutation testing' }}
     needs: *standard-stage-needs
     if: >-
       ${{ !cancelled() && needs.ci_change_scope.result == 'success' &&
@@ -2112,7 +2135,7 @@ jobs:
   # See codeql-required: retain the pre-existing ruleset context while the
   # implementation runs as a staged reusable workflow.
   mutation-required:
-    name: diff mutation testing
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && !startsWith(github.head_ref, 'trunk-merge/') && 'draft-mutation' || 'diff mutation testing' }}
     if: ${{ always() }}
     needs:
       - ci_change_scope
@@ -2125,9 +2148,10 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           RUST_SCOPE: ${{ needs.ci_change_scope.outputs.rust }}
           MUTATION_RESULT: ${{ needs.mutation-checks.result }}
+          QUICK: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && !startsWith(github.head_ref, 'trunk-merge/') }}
         run: |
           expected=skipped
-          if [[ "${EVENT_NAME}" = pull_request && "${RUST_SCOPE}" = true ]]; then
+          if [[ "${EVENT_NAME}" = pull_request && "${RUST_SCOPE}" = true && "${QUICK}" != true ]]; then
             expected=success
           fi
           test "${MUTATION_RESULT}" = "${expected}"
@@ -2468,7 +2492,7 @@ jobs:
   # job in needs must succeed unless the rule below names it as skipped for
   # this scope and event, so a job added to needs is required by default.
   ci-gate:
-    name: ci-gate
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && !startsWith(github.head_ref, 'trunk-merge/') && 'draft-gate' || 'ci-gate' }}
     if: ${{ always() }}
     needs:
       - ci_change_scope
@@ -2511,6 +2535,7 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
           EVENT_NAME: ${{ github.event_name }}
+          QUICK: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && !startsWith(github.head_ref, 'trunk-merge/') }}
         run: |
           set -euo pipefail
           # An empty scope output is neither 'true' nor 'false', so it skips
@@ -2520,6 +2545,7 @@ jobs:
             | $needs.ci_change_scope.outputs as $scope
             | ($ENV.EVENT_NAME == "pull_request") as $pr
             | ($ENV.EVENT_NAME == "push" and $scope.tested == "true") as $tested
+            | ($pr and $ENV.QUICK == "true") as $quick
             | ( (if $pr then [] else ["trunk-pr"] end)
               + (if $scope.rust == "true" then [] else [
                   "pinned-dependencies", "source-policies", "owner-bridge-policies",
@@ -2548,6 +2574,13 @@ jobs:
                  then ["owner-bridge-windows"] else [] end)
               + (if $pr and ($scope.rust != "true" or $scope.owner_uhid == "false")
                  then ["owner-ctap-uhid"] else [] end)
+              + (if $quick then [
+                  "coverage", "rustdoc", "reference-evaluator-release",
+                  "materialize-conformance-bundles", "audit", "docker-build",
+                  "world-client-wasm", "world-client-browser-parity",
+                  "asan-build", "asan", "cargo-crap", "codeql", "mutation-checks",
+                  "owner-bridge-windows", "owner-ctap-uhid"
+                ] else [] end)
               ) as $skipped
             | [ $needs | to_entries[]
                 | (if IN(.key; $skipped[]) then "skipped" else "success" end) as $expected

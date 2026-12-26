@@ -14,6 +14,7 @@ from unittest import mock
 
 import yaml
 
+import ci_stage_policy as stages
 import qemu_accelerator as accel
 import test_qemu_guest_sources as guest_sources
 
@@ -221,7 +222,9 @@ class Lanes(unittest.TestCase):
                 self.assertEqual(workflow["permissions"], {"contents": "read"})
                 self.assertIn("github.event_name", workflow["concurrency"]["group"])
                 job = workflow["jobs"]["evidence"]
-                self.assertNotIn("if", job)
+                # Only a draft pull request leaves the evidence out.
+                self.assertEqual(
+                    " ".join(job["if"].split()), "${{ " + stages.NOT_QUICK + " }}")
                 self.assertNotIn("permissions", job)
                 self.assertEqual(job["env"]["EVIDENCE_EVENT"], "${{ github.event_name }}")
                 self.assertEqual(

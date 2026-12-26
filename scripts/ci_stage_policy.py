@@ -11,6 +11,10 @@ and its real script is executed here to judge a job's result.
 A push to main whose tree a merge-queue test passed (``tested``) starts only
 coverage and CodeQL from these stages; the jobs that publish nothing skip.
 
+A draft pull request (``QUICK``) runs only the quick checks: coverage, CodeQL
+and the owner lanes skip, every later stage follows because coverage did not
+succeed, and the jobs that report required checks take other names.
+
 Every stage condition starts with ``!cancelled()`` so a skipped dependency is
 judged by the explicit result checks below rather than by implicit success().
 """
@@ -28,6 +32,33 @@ TESTED_SCOPE = "needs.ci_change_scope.outputs.tested"
 TESTED = f"{TESTED_SCOPE} == 'true'"
 NOT_TESTED = f"{TESTED_SCOPE} != 'true'"
 SCOPE_SUCCEEDED = "needs.ci_change_scope.result == 'success'"
+# True only for a draft pull request. Trunk's merge-queue test pull requests
+# (trunk-merge/*) are drafts too and run everything, as does every other event.
+QUICK = (
+    "github.event_name == 'pull_request' && github.event.pull_request.draft && "
+    "!startsWith(github.head_ref, 'trunk-merge/')"
+)
+NOT_QUICK = f"!({QUICK})"
+# ready_for_review starts the full run on the commit the draft already has.
+QUICK_TRIGGER_TYPES = ["opened", "synchronize", "reopened", "ready_for_review"]
+QUICK_ENV = "${{ " + QUICK + " }}"
+
+
+def quick_name(quick: str, full: str) -> str:
+    """A job name that is ``full`` on a full run and ``quick`` on a quick one."""
+    return "${{ " + f"{QUICK} && '{quick}' || '{full}'" + " }}"
+
+
+# Job -> (quick name, full name). A skipped job reports as passing, so no job
+# may carry a required check name on a quick run. GitHub does not evaluate the
+# name of a job its own condition skips, so a skipped caller shows this text.
+DRAFT_NAMES = {
+    "codeql": ("draft-codeql-lane", "CodeQL (Rust)"),
+    "codeql-required": ("draft-codeql", "CodeQL (Rust)"),
+    "mutation-checks": ("draft-mutation-lane", "diff mutation testing"),
+    "mutation-required": ("draft-mutation", "diff mutation testing"),
+    "ci-gate": ("draft-gate", "ci-gate"),
+}
 # The conditions of the jobs the preflight stage waits for.
 PREFLIGHT_SCOPED_IF = "${{ " + f"{IN_RUST_SCOPE} && {NOT_TESTED}" + " }}"
 PREFLIGHT_ALWAYS_IF = "${{ " + NOT_TESTED + " }}"
@@ -116,7 +147,9 @@ PREFLIGHT_STAGE_IF = _condition(SCOPE_SUCCEEDED, NOT_TESTED, _PREFLIGHT_CHECKS, 
 # Coverage feeds the trusted cargo-crap baseline, so a tested push runs it
 # although the jobs it otherwise waits for are skipped.
 COVERAGE_IF = _condition(
-    SCOPE_SUCCEEDED, f"({TESTED} || ({_PREFLIGHT_CHECKS} && {IN_RUST_SCOPE}))"
+    SCOPE_SUCCEEDED,
+    NOT_QUICK,
+    f"({TESTED} || ({_PREFLIGHT_CHECKS} && {IN_RUST_SCOPE}))",
 )
 CORE_STAGE_IF = _condition(CORE_PASSED, IN_RUST_SCOPE)
 DOCKER_BUILD_IF = _condition(
@@ -129,10 +162,12 @@ MATERIALIZE_IF = _condition(
     f"({TESTED} || ({CORE_PASSED.removeprefix(f'{SCOPE_SUCCEEDED} && ')} && {IN_RUST_SCOPE}))",
 )
 # The ruleset's code_scanning rule needs an analysis for every pull-request
-# head, so documentation-only pull requests run CodeQL whatever core reports.
+# head that can merge, so documentation-only pull requests run CodeQL whatever
+# core reports; a draft cannot merge and gets its analysis once marked ready.
 # A tested push still publishes main's code scanning result.
 CODEQL_IF = _condition(
     SCOPE_SUCCEEDED,
+    NOT_QUICK,
     f"({TESTED} || (({CORE_PASSED}) || {RUST_SCOPE} == 'false'))",
 )
 MUTATION_IF = _condition(
@@ -183,6 +218,7 @@ STAGE_CONSUMERS = {
 CI_GATE_ENV = {
     "NEEDS": "${{ toJSON(needs) }}",
     "EVENT_NAME": "${{ github.event_name }}",
+    "QUICK": QUICK_ENV,
 }
 
 
@@ -203,11 +239,12 @@ def ci_gate_script(jobs: dict) -> str:
 
 
 @functools.lru_cache(maxsize=None)
-def _run_gate(script: str, needs: str, event: str) -> bool:
+def _run_gate(script: str, needs: str, event: str, quick: str = "false") -> bool:
     environment = {
         "PATH": os.environ.get("PATH", os.defpath),
         "NEEDS": needs,
         "EVENT_NAME": event,
+        "QUICK": quick,
     }
     completed = subprocess.run(
         ["bash", "-c", script], env=environment, capture_output=True, check=False
@@ -216,13 +253,14 @@ def _run_gate(script: str, needs: str, event: str) -> bool:
 
 
 def ci_gate_passes(
-    script: str, results: dict[str, str], *, event: str, **outputs: str
+    script: str, results: dict[str, str], *, event: str, quick: str = "false",
+    **outputs: str,
 ) -> bool:
     """Run ci-gate's script over these needed job results and scope outputs."""
     needs = {name: {"result": result, "outputs": {}} for name, result in results.items()}
     if "ci_change_scope" in needs:
         needs["ci_change_scope"]["outputs"] = outputs
-    return _run_gate(script, json.dumps(needs, sort_keys=True), event)
+    return _run_gate(script, json.dumps(needs, sort_keys=True), event, quick)
 
 
 def ci_gate_requires(jobs: dict, name: str) -> bool:

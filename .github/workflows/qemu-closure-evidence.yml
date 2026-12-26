@@ -9,6 +9,7 @@ name: qemu-closure-evidence
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - .github/workflows/qemu-closure-evidence.yml
       - deploy/nixos/**
@@ -85,8 +86,12 @@ jobs:
   evidence:
     name: evidence (${{ matrix.architecture }})
     needs: policy
-    # The evidence binds the pull request's merge commit and head.
-    if: ${{ github.event_name == 'pull_request' }}
+    # The evidence binds the pull request's merge commit and head. A draft pull
+    # request runs only the policy and self-test jobs.
+    if: >-
+      ${{ github.event_name == 'pull_request' &&
+      !(github.event_name == 'pull_request' && github.event.pull_request.draft &&
+      !startsWith(github.head_ref, 'trunk-merge/')) }}
     strategy:
       fail-fast: false
       matrix:

@@ -21,6 +21,7 @@ import yaml
 from check_asan_ci_policy import EXPECTED_SDK_HEADROOM_STEP
 from check_owner_runtime_custody_policy import PolicyError as CustodyPolicyError
 from check_owner_runtime_custody_policy import UniqueKeys, same_graph
+from ci_stage_policy import NOT_QUICK, QUICK_TRIGGER_TYPES
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -40,7 +41,7 @@ ARTIFACT_SUFFIX = "${{ matrix.architecture }}-${{ github.sha }}-${{ github.run_a
 PRODUCER_SHA256 = {
     "scripts/qemu_timeout_proof.py": "503e70fda573694d2188b8acb3fb37f7ab086bcdc215d5589d15fd9426323def",
     "scripts/check_asan_ci_policy.py": "1d24cc8b66b0ba85a44baf95cb2d0dab80021b8507d9d5669070616598f56d15",
-    "scripts/ci_stage_policy.py": "951ae211602f45d6b8956684e72b1ad090d75cc3d2cc8e6fbdc807aa8f0deb53",
+    "scripts/ci_stage_policy.py": "1fcdb0f05b2d23c9089941dee8d9bc3efe3280de5856a340cabeb647343e220c",
     "scripts/check_owner_runtime_custody_policy.py": "197909dece41e34e1f7c04cfc4eccbc69c4648a8b47e5d7b791c268a0814cd90",
     "scripts/install-pinned-nix.sh": "f8935b411c586d0fdebf1c24aca650459bd166593ab3025ed0df05e4e2012a72",
     "scripts/qemu_qmp_query_kvm.py": "e146d1aa17af33d65b530a663b9ee2396cd45323df169502dda058c56ef73fc6",
@@ -77,7 +78,7 @@ ARCHITECTURES = {"fail-fast": False, "matrix": {"include": [
 EXPECTED = {
     "name": "qemu-closure-evidence",
     True: {
-        "pull_request": {"paths": [
+        "pull_request": {"types": QUICK_TRIGGER_TYPES, "paths": [
             WORKFLOW,
             "deploy/nixos/**",
             "deploy/sysctl.d/**",
@@ -137,7 +138,7 @@ EXPECTED = {
         "evidence": {
             "name": "evidence (${{ matrix.architecture }})",
             "needs": "policy",
-            "if": "${{ github.event_name == 'pull_request' }}",
+            "if": "${{ github.event_name == 'pull_request' && " + NOT_QUICK + " }}",
             "strategy": ARCHITECTURES,
             "runs-on": "${{ matrix.runner }}",
             "timeout-minutes": 345,

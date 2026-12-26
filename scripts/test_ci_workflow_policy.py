@@ -201,6 +201,7 @@ CLIPPY_WORKSPACE_STEP = {
 }
 RUSTDOC_JOB_IF = stages.CORE_STAGE_IF
 MAIN_PUSH_TRIGGER = {"branches": ["main"]}
+PULL_REQUEST_TRIGGER = {"types": stages.QUICK_TRIGGER_TYPES}
 # Every other job must be in ci-gate's needs. The two reporters publish the
 # required check names for codeql and mutation-checks, which ci-gate needs.
 NON_BLOCKING_JOBS = frozenset({
@@ -233,6 +234,13 @@ MAIN_RUN_DECISION_STEPS = [
 TESTED_PUSH_JOBS = frozenset({
     "ci_change_scope", "coverage", "owner-bridge-windows", "owner-ctap-uhid",
     "cargo-crap", "codeql", "codeql-required", "mutation-required", "modules-structure", "depgraph", "materialize-conformance-bundles", "ci-gate",
+})
+# Every job a draft pull request leaves out although a ready one runs it.
+QUICK_SKIPPED_JOBS = frozenset({
+    "coverage", "rustdoc", "reference-evaluator-release", "materialize-conformance-bundles",
+    "audit", "docker-build", "world-client-wasm", "world-client-browser-parity",
+    "asan-build", "asan", "cargo-crap", "codeql", "mutation-checks",
+    "owner-bridge-windows", "owner-ctap-uhid",
 })
 # One group per main push, and the daily run apart from a manual one.
 CONCURRENCY_KEY = (
@@ -557,7 +565,8 @@ OWNER_WINDOWS_LANE_IF = (
     "(needs.ci_change_scope.outputs.tested == 'true' && "
     "needs.ledger-windows.result == 'skipped')) && "
     "needs.ci_change_scope.outputs.rust == 'true' && "
-    "needs.ci_change_scope.outputs.owner_windows == 'true' }}"
+    "needs.ci_change_scope.outputs.owner_windows == 'true' && "
+    + stages.NOT_QUICK + " }}"
 )
 OWNER_WINDOWS_SCOPE_STEP = {
     "name": "Resolve the Windows-owner scope",
@@ -873,7 +882,7 @@ def _rust_cache_steps(job: dict) -> list[dict]:
 def assert_core_rust_cache_contract(workflow: dict) -> None:
     """Require the trusted writer and PR restore paths for core Rust caches."""
     triggers = workflow_triggers(workflow)
-    if "pull_request" not in triggers or triggers["pull_request"] is not None:
+    if triggers.get("pull_request") != PULL_REQUEST_TRIGGER:
         raise AssertionError("ci.yml must retain an unfiltered pull_request trigger for cache restores")
 
     push = triggers.get("push")
@@ -1151,12 +1160,14 @@ STAGE_REFERENCE = {
     "coverage": (
         ["ci_change_scope", "preflight-stage"],
         "${{ !cancelled() && needs.ci_change_scope.result == 'success' && "
+        + stages.NOT_QUICK + " && "
         "(needs.ci_change_scope.outputs.tested == 'true' || "
         "(needs.preflight-stage.result == 'success' && " + IN_SCOPE + ")) }}",
     ),
     "codeql": (
         ["ci_change_scope", "core-stage"],
         "${{ !cancelled() && needs.ci_change_scope.result == 'success' && "
+        + stages.NOT_QUICK + " && "
         "(needs.ci_change_scope.outputs.tested == 'true' || "
         "needs.core-stage.result == 'success' || "
         "needs.ci_change_scope.outputs.rust == 'false') }}",
@@ -1187,8 +1198,9 @@ STAGE_REFERENCE = {
 JOB_RESULTS = ("success", "failure", "cancelled", "skipped")
 STATUS_FUNCTIONS = frozenset({"always", "cancelled", "success", "failure"})
 EXPRESSION_TOKEN = re.compile(
-    r"\s*(?:(?P<op>&&|\|\||==|!=|!|\(|\))|(?P<string>'(?:[^']|'')*')"
-    r"|(?P<call>[A-Za-z_]+)\(\)|(?P<ref>[A-Za-z_][A-Za-z0-9_.-]*))"
+    r"\s*(?:(?P<op>&&|\|\||==|!=|!|\(|\)|,)|(?P<string>'(?:[^']|'')*')"
+    r"|(?P<call>[A-Za-z_]+)\(\)|(?P<prefix>startsWith)\("
+    r"|(?P<ref>[A-Za-z_][A-Za-z0-9_.-]*))"
 )
 
 
@@ -1255,6 +1267,14 @@ def parse_condition(text: str) -> tuple:
             return ("string", value[1:-1].replace("''", "'"))
         if kind == "call" and value in STATUS_FUNCTIONS:
             return ("call", value)
+        if kind == "prefix":
+            text_node = disjunction()
+            if take() != ("op", ","):
+                raise AssertionError("startsWith takes two arguments")
+            node = ("startswith", text_node, disjunction())
+            if take() != ("op", ")"):
+                raise AssertionError("unbalanced job condition")
+            return node
         if kind == "ref" and value in ("true", "false"):
             return ("literal", value == "true")
         if kind == "ref":
@@ -1279,8 +1299,10 @@ class Scenario:
 
     def __init__(self, results: dict[str, str], *, rust: str, event: str,
                  cancelled: bool = False, change: str = "every job passes",
-                 tested: str = "") -> None:
+                 tested: str = "", draft: bool = False, head_ref: str = "topic") -> None:
         self.tested = tested
+        self.draft = draft
+        self.head_ref = head_ref
         self.results = results
         self.rust = rust
         self.event = event
@@ -1289,7 +1311,8 @@ class Scenario:
 
     def __str__(self) -> str:
         state = ", workflow cancelled" if self.cancelled else ""
-        return f"{self.change} ({self.event}, rust={self.rust!r}, tested={self.tested!r}{state})"
+        return (f"{self.change} ({self.event}, rust={self.rust!r}, tested={self.tested!r}, "
+                f"draft={self.draft}, head={self.head_ref}{state})")
 
 
 def evaluate_condition(text: str, needs: list[str], scenario: Scenario,
@@ -1312,6 +1335,9 @@ def evaluate_condition(text: str, needs: list[str], scenario: Scenario,
             return (left.casefold() == right.casefold()) == (kind == "eq")
         if kind in ("string", "literal"):
             return node[1]
+        if kind == "startswith":
+            # Actions compares strings case-insensitively.
+            return str(value(node[1])).casefold().startswith(str(value(node[2])).casefold())
         if kind == "call":
             return {
                 "always": True,
@@ -1325,6 +1351,10 @@ def evaluate_condition(text: str, needs: list[str], scenario: Scenario,
             return scenario.event
         if reference == "github.ref":
             return "refs/heads/main"
+        if reference == "github.head_ref":
+            return scenario.head_ref
+        if reference == "github.event.pull_request.draft":
+            return scenario.draft
         parts = reference.split(".")
         if len(parts) < 3 or parts[0] != "needs":
             raise AssertionError(f"unsupported job condition reference: {reference}")
@@ -1361,8 +1391,11 @@ def stage_results(jobs: dict, scenario: Scenario) -> dict[str, str]:
     return results
 
 
-def baseline_result(job: str, *, rust: str, event: str, tested: str = "") -> str:
+def baseline_result(job: str, *, rust: str, event: str, tested: str = "",
+                    quick: bool = False) -> str:
     """The result each job reports in an all-green run of this scope."""
+    if quick and job in QUICK_SKIPPED_JOBS:
+        return "skipped"
     if event == "push" and tested == "true" and job not in TESTED_PUSH_JOBS:
         return "skipped"
     if job == "mutation-checks":
@@ -1382,14 +1415,20 @@ def baseline_result(job: str, *, rust: str, event: str, tested: str = "") -> str
 
 def stage_scenarios(needs: list[str]):
     """Every all-green run plus each single dependency changed to another result."""
-    for event, rust, tested in (
-        ("pull_request", "true", ""), ("pull_request", "false", ""),
-        ("push", "true", ""), ("push", "false", ""), ("push", "true", "true"),
+    for event, rust, tested, draft, head_ref in (
+        ("pull_request", "true", "", False, "topic"), ("pull_request", "false", "", False, "topic"),
+        ("push", "true", "", False, ""), ("push", "false", "", False, ""),
+        ("push", "true", "true", False, ""),
+        ("pull_request", "true", "", True, "topic"), ("pull_request", "false", "", True, "topic"),
+        ("pull_request", "true", "", True, "trunk-merge/pr-1/uuid"),
     ):
+            quick = draft and not head_ref.startswith("trunk-merge/")
             baseline = {
-                job: baseline_result(job, rust=rust, event=event, tested=tested) for job in needs
+                job: baseline_result(job, rust=rust, event=event, tested=tested, quick=quick)
+                for job in needs
             }
-            scenario = functools.partial(Scenario, rust=rust, event=event, tested=tested)
+            scenario = functools.partial(
+                Scenario, rust=rust, event=event, tested=tested, draft=draft, head_ref=head_ref)
             yield scenario(dict(baseline))
             yield scenario(dict(baseline), cancelled=True)
             for job in needs:
@@ -1401,7 +1440,8 @@ def stage_scenarios(needs: list[str]):
                     yield scenario(changed, change=change)
                     if job == "ci_change_scope":
                         # A scope job that did not succeed publishes no outputs.
-                        yield Scenario(changed, rust="", event=event, change=change)
+                        yield Scenario(changed, rust="", event=event, change=change,
+                                       draft=draft, head_ref=head_ref)
 
 
 def assert_stage_consumer(jobs: dict, name: str) -> None:
@@ -1450,9 +1490,12 @@ GATE_SCENARIOS = tuple(
 
 
 def gate_baseline(needs: list[str], event: str, rust: str | None,
-                  owner: str, tested: str = "") -> dict[str, str]:
+                  owner: str, tested: str = "", quick: bool = False) -> dict[str, str]:
     """The result each needed job reports in an all-green run."""
-    results = {job: baseline_result(job, rust=rust, event=event, tested=tested) for job in needs}
+    results = {
+        job: baseline_result(job, rust=rust, event=event, tested=tested, quick=quick)
+        for job in needs
+    }
     if event == "pull_request" and owner == "false":
         for job in ("owner-bridge-windows", "owner-ctap-uhid"):
             if job in results:
@@ -1461,12 +1504,12 @@ def gate_baseline(needs: list[str], event: str, rust: str | None,
 
 
 def run_ci_gate(jobs: dict, results: dict[str, str], *, event: str, rust: str | None,
-                owner: str = "true", tested: str | None = None) -> bool:
+                owner: str = "true", tested: str | None = None, quick: str = "false") -> bool:
     published = {} if rust is None else {"rust": rust}
     if tested is not None:
         published["tested"] = tested
     return stages.ci_gate_passes(
-        stages.ci_gate_script(jobs), results, event=event,
+        stages.ci_gate_script(jobs), results, event=event, quick=quick,
         owner_windows=owner, owner_uhid=owner, **published,
     )
 
@@ -2651,11 +2694,12 @@ class CiWorkflowPolicyTests(unittest.TestCase):
         self.assertEqual(condition, stages.CODEQL_IF)
         self.assertTrue(condition.endswith(
             "|| needs.ci_change_scope.outputs.rust == 'false')) }}"))
+        self.assertIn(stages.NOT_QUICK, condition)
         self.assertNotIn("cargo-crap", condition)
         required = jobs["codeql-required"]
-        self.assertEqual(required["name"], "CodeQL (Rust)")
+        self.assertEqual(required["name"], stages.quick_name(*stages.DRAFT_NAMES["codeql-required"]))
         self.assertEqual(required["needs"], ["codeql"])
-        self.assertIn('test "${CODEQL_RESULT}" = success', required["steps"][0]["run"])
+        self.assertIn('test "${CODEQL_RESULT}" = "${expected}"', required["steps"][0]["run"])
         for rust in ("true", "false"):
             baseline = gate_baseline(jobs["ci-gate"]["needs"], "pull_request", rust, "true")
             self.assertFalse(run_ci_gate(jobs, {**baseline, "codeql": "skipped"},
@@ -2935,7 +2979,8 @@ class CiWorkflowPolicyTests(unittest.TestCase):
             "name": "owner-ctap-uhid",
             "needs": ["ci_change_scope"],
             "if": "${{ needs.ci_change_scope.outputs.rust == 'true' && "
-                  "needs.ci_change_scope.outputs.owner_uhid == 'true' }}",
+                  "needs.ci_change_scope.outputs.owner_uhid == 'true' && "
+                  + stages.NOT_QUICK + " }}",
             "uses": "./.github/workflows/owner-ctap-uhid.yml",
             "permissions": {"contents": "read"},
         })
@@ -4064,7 +4109,8 @@ def assert_static_launcher_contract(workflow: dict) -> None:
         raise AssertionError("static-launcher must execute on main pushes")
     if workflow_triggers(workflow).get("schedule") != SCHEDULE_TRIGGER:
         raise AssertionError("static-launcher requires the daily full run")
-    if any(workflow_triggers(workflow)[trigger] is not None for trigger in ("pull_request", "workflow_dispatch")):
+    if (workflow_triggers(workflow)["pull_request"] != PULL_REQUEST_TRIGGER
+            or workflow_triggers(workflow)["workflow_dispatch"] is not None):
         raise AssertionError("static-launcher requires unfiltered pull-request and manual triggers")
     if workflow.get("permissions") != {"actions": "read", "contents": "read"}:
         raise AssertionError("static-launcher requires read-only workflow permissions")
@@ -4078,7 +4124,8 @@ def assert_static_launcher_contract(workflow: dict) -> None:
     assert_ci_gate_contract(workflow)
 
 
-def simulate_jobs(jobs: dict, *, event: str, tested: str) -> dict[str, str]:
+def simulate_jobs(jobs: dict, *, event: str, tested: str, rust: str = "true",
+                  draft: bool = False, head_ref: str = "topic") -> dict[str, str]:
     """Each job's result when every job that starts passes."""
     results: dict[str, str] = {}
     pending = [name for name in jobs if name != "dynamic-ci"]
@@ -4094,7 +4141,8 @@ def simulate_jobs(jobs: dict, *, event: str, tested: str) -> dict[str, str]:
                 text = str(condition)
                 if not text.startswith("${{"):
                     text = "${{ " + text + " }}"
-                scenario = Scenario(results, rust="true", event=event, tested=tested)
+                scenario = Scenario(results, rust=rust, event=event, tested=tested,
+                                    draft=draft, head_ref=head_ref)
                 starts = evaluate_condition(text, needs, scenario, results)
             results[name] = "success" if starts else "skipped"
             pending.remove(name)
@@ -4105,8 +4153,10 @@ MUTATION_SHARD_MATRIX = "${{ fromJSON(needs.mutation-plan.outputs.matrix) }}"
 
 
 def run_job_names(job_id: str, job: dict) -> list[str]:
-    """The names GitHub gives this job's entries in a run."""
+    """The names GitHub gives this job's entries in a full run."""
     name = job.get("name", job_id)
+    if job_id in stages.DRAFT_NAMES and name == stages.quick_name(*stages.DRAFT_NAMES[job_id]):
+        name = stages.DRAFT_NAMES[job_id][1]
     if "uses" in job:
         callee = load_workflow(ROOT / job["uses"].removeprefix("./"))
         return [
@@ -4314,6 +4364,290 @@ class TestedPushTests(unittest.TestCase):
         })
         self.assertEqual(native["jobs"]["readiness-soak"]["if"], "${{ !inputs.publish_only }}")
         self.assertNotIn("if", native["jobs"]["owner-bridge-windows"])
+
+
+# The check names the main ruleset requires from ci.yml, other than the
+# pull-request diff check, which every pull request runs.
+REQUIRED_CHECKS = frozenset({"ci-gate", "diff mutation testing", "CodeQL (Rust)"})
+# The jobs whose own condition reads the draft state; the rest follow coverage.
+QUICK_RULE_JOBS = {
+    "ci.yml": {"coverage", "codeql", "owner-bridge-windows", "owner-ctap-uhid"},
+    "plugin-conformance-qemu.yml": {"evidence"},
+    "non-interference-qemu.yml": {"evidence"},
+    "qemu-closure-evidence.yml": {"evidence"},
+    "fuzz.yml": {"fuzz"},
+}
+# Run name -> event, head branch, draft state and whether it is a quick run.
+DRAFT_RUNS = {
+    "draft": ("pull_request", "topic", True, True),
+    "draft with the queue prefix inside its name": ("pull_request", "x/trunk-merge/y", True, True),
+    "ready": ("pull_request", "topic", False, False),
+    "unknown draft state": ("pull_request", "topic", None, False),
+    "merge-queue test draft": ("pull_request", "trunk-merge/pr-1/uuid", True, False),
+    "main push": ("push", "", True, False),
+    "daily run": ("schedule", "", True, False),
+    "manual run": ("workflow_dispatch", "", True, False),
+}
+
+
+def expression_value(expression: str, *, event: str, head_ref: str, draft) -> bool:
+    scenario = Scenario({}, rust="true", event=event, draft=draft, head_ref=head_ref)
+    return evaluate_condition("${{ " + expression + " }}", [], scenario, {})
+
+
+def check_names(jobs: dict, results: dict[str, str], *, quick: bool) -> list[str]:
+    """Every check name a run of ci.yml reports, skipped jobs included."""
+    names = []
+    for job_id, result in results.items():
+        job = jobs[job_id]
+        name = job.get("name", job_id)
+        if "${{" in name and job_id in stages.DRAFT_NAMES:
+            if name != stages.quick_name(*stages.DRAFT_NAMES[job_id]):
+                raise AssertionError(f"{job_id} must use its reviewed name expression")
+            quick_name, full_name = stages.DRAFT_NAMES[job_id]
+            # GitHub leaves the expression of a skipped job unevaluated.
+            if result != "skipped":
+                name = quick_name if quick else full_name
+        if "uses" in job and result != "skipped":
+            callee = load_workflow(ROOT / job["uses"].removeprefix("./"))
+            names.extend(
+                f"{name} / {inner.get('name', inner_id)}"
+                for inner_id, inner in callee["jobs"].items())
+        else:
+            names.append(name)
+    return names
+
+
+def assert_quick_rule_placement(workflows: dict[str, dict]) -> None:
+    """Exactly the reviewed lanes read the draft state, and their triggers see it."""
+    for file_name, workflow in workflows.items():
+        triggers = workflow_triggers(workflow)
+        if triggers["pull_request"].get("types") != stages.QUICK_TRIGGER_TYPES:
+            raise AssertionError(f"{file_name} must start a full run on ready_for_review")
+        ruled = {
+            job_id for job_id, job in workflow["jobs"].items()
+            if "pull_request.draft" in str(job.get("if", ""))
+        }
+        if ruled != QUICK_RULE_JOBS[file_name]:
+            raise AssertionError(f"{file_name} draft rule is on {sorted(ruled)}")
+        for job_id in ruled:
+            condition = " ".join(workflow["jobs"][job_id]["if"].split())
+            if stages.NOT_QUICK not in condition:
+                raise AssertionError(f"{file_name} {job_id} must use the canonical draft rule")
+            if file_name != "ci.yml" and condition not in (
+                "${{ " + stages.NOT_QUICK + " }}",
+                "${{ github.event_name == 'pull_request' && " + stages.NOT_QUICK + " }}",
+            ):
+                raise AssertionError(f"{file_name} {job_id} condition changed")
+
+
+def assert_quick_runs(jobs: dict) -> None:
+    """A draft runs the quick jobs only and can satisfy no required check."""
+    needs = job_needs(jobs["ci-gate"])
+    for label, (event, head_ref, draft, quick) in DRAFT_RUNS.items():
+        for rust in ("true", "false") if event == "pull_request" else ("true",):
+            run = {"event": event, "head_ref": head_ref, "draft": draft, "rust": rust,
+                   "tested": ""}
+            results = simulate_jobs(jobs, **run)
+            ready = simulate_jobs(jobs, **{**run, "draft": False, "head_ref": "topic"})
+            expected = {
+                job: "skipped" if quick and job in QUICK_SKIPPED_JOBS else result
+                for job, result in ready.items()
+            }
+            if results != expected:
+                changed = sorted(job for job in results if results[job] != expected[job])
+                raise AssertionError(f"{label} (rust={rust}) runs the wrong jobs: {changed}")
+            gate_env = "true" if expression_value(
+                stages.QUICK, event=event, head_ref=head_ref, draft=draft) else "false"
+            if not run_ci_gate(jobs, {job: results[job] for job in needs},
+                               event=event, rust=rust, quick=gate_env):
+                raise AssertionError(f"ci-gate must pass a green {label} (rust={rust}) run")
+            if not quick:
+                # A full run leaves out only what its event and change scope do.
+                left_out = {job for job in QUICK_SKIPPED_JOBS if results[job] == "skipped"}
+                allowed = set() if event == "pull_request" else {"mutation-checks"}
+                if rust == "false":
+                    allowed = QUICK_SKIPPED_JOBS - {"codeql"}
+                if left_out != allowed:
+                    raise AssertionError(f"{label} (rust={rust}) leaves out {sorted(left_out)}")
+            names = check_names(jobs, results, quick=gate_env == "true")
+            reported = REQUIRED_CHECKS.intersection(names)
+            if quick and reported:
+                raise AssertionError(f"{label} (rust={rust}) reports {sorted(reported)}")
+            if not quick and reported != REQUIRED_CHECKS:
+                raise AssertionError(f"{label} (rust={rust}) must report every required check")
+
+
+class DraftQuickRunTests(unittest.TestCase):
+    """A draft pull request runs the quick checks; everything else runs in full."""
+
+    def setUp(self) -> None:
+        self.jobs = load_workflow(CI_WORKFLOW_PATH)["jobs"]
+        self.workflows = {
+            name: load_workflow(ROOT / ".github/workflows" / name) for name in QUICK_RULE_JOBS
+        }
+
+    def test_only_a_draft_outside_the_merge_queue_is_quick(self) -> None:
+        self.assertIn(f"'{main_run_scope.QUEUE_BRANCH_PREFIX}'", stages.QUICK)
+        for label, (event, head_ref, draft, quick) in DRAFT_RUNS.items():
+            with self.subTest(label):
+                self.assertEqual(
+                    expression_value(stages.QUICK, event=event, head_ref=head_ref, draft=draft),
+                    quick)
+                self.assertEqual(
+                    expression_value(stages.NOT_QUICK, event=event, head_ref=head_ref,
+                                     draft=draft),
+                    not quick)
+
+    def test_marking_ready_starts_a_run_in_every_workflow_with_the_rule(self) -> None:
+        self.assertIn("ready_for_review", stages.QUICK_TRIGGER_TYPES)
+        self.assertEqual(
+            stages.QUICK_TRIGGER_TYPES,
+            ["opened", "synchronize", "reopened", "ready_for_review"])
+        assert_quick_rule_placement(self.workflows)
+        others = sorted(
+            path.name for path in (ROOT / ".github/workflows").glob("*.yml")
+            if path.name not in QUICK_RULE_JOBS
+            and "pull_request.draft" in path.read_text(encoding="utf-8"))
+        self.assertEqual(others, [])
+
+    def test_no_other_pull_request_workflow_reports_a_required_name(self) -> None:
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            workflow = load_workflow(path)
+            triggers = workflow.get("on", workflow.get(True))
+            if path.name == "ci.yml" or "pull_request" not in triggers:
+                continue
+            with self.subTest(path.name):
+                names = {job.get("name", job_id) for job_id, job in workflow["jobs"].items()}
+                self.assertEqual(names & REQUIRED_CHECKS, set())
+
+    def test_a_draft_runs_the_quick_jobs_and_reports_no_required_check(self) -> None:
+        assert_quick_runs(self.jobs)
+        quick = simulate_jobs(self.jobs, event="pull_request", tested="", draft=True)
+        self.assertEqual(
+            {name for name, result in quick.items() if result == "success"},
+            {
+                "ci_change_scope", "trunk-pr", "pinned-dependencies", "source-policies",
+                "owner-bridge-policies", "conformance-fixtures", "conformance-non-linux",
+                "plugin-component-fixtures", "third-party-notices", "fmt", "feature-matrix",
+                "test", "test-shard", "test-shards", "clippy", "ledger-windows",
+                "static-launcher", "credential-custody",
+                "codeql-required", "mutation-required", "ci-gate",
+            })
+
+    def test_the_draft_gate_accepts_only_the_quick_results(self) -> None:
+        needs = job_needs(self.jobs["ci-gate"])
+        for rust in ("true", "false"):
+            baseline = gate_baseline(needs, "pull_request", rust, "true", quick=True)
+            run = functools.partial(
+                run_ci_gate, self.jobs, event="pull_request", rust=rust, quick="true")
+            self.assertTrue(run(baseline))
+            for job in needs:
+                for result in (*JOB_RESULTS, ""):
+                    if result != baseline[job]:
+                        with self.subTest(rust=rust, job=job, result=result):
+                            self.assertFalse(run({**baseline, job: result}))
+        quick_results = gate_baseline(needs, "pull_request", "true", "true", quick=True)
+        for event, quick in (
+            ("pull_request", "false"), ("pull_request", ""), ("push", "true"),
+            ("schedule", "true"), ("workflow_dispatch", "true"),
+        ):
+            results = dict(quick_results)
+            if event != "pull_request":
+                results["trunk-pr"] = "skipped"
+            with self.subTest(event=event, quick=quick):
+                self.assertFalse(run_ci_gate(
+                    self.jobs, results, event=event, rust="true", quick=quick))
+
+    def test_the_reporters_accept_a_skipped_lane_only_on_a_draft(self) -> None:
+        def passes(job: str, env: dict) -> bool:
+            (step,) = self.jobs[job]["steps"]
+            self.assertEqual(set(step["env"]), set(env))
+            self.assertEqual(step["env"]["QUICK"], stages.QUICK_ENV)
+            return subprocess.run(
+                ["bash", "-e", "-c", step["run"]], capture_output=True, check=False,
+                env={"PATH": os.environ.get("PATH", os.defpath), **env},
+            ).returncode == 0
+
+        for quick in ("true", "false", ""):
+            for result in JOB_RESULTS:
+                with self.subTest(quick=quick, result=result):
+                    expected = "skipped" if quick == "true" else "success"
+                    self.assertEqual(
+                        passes("codeql-required", {"CODEQL_RESULT": result, "QUICK": quick}),
+                        result == expected)
+                    for event, rust in (
+                        ("pull_request", "true"), ("pull_request", "false"), ("push", "true"),
+                    ):
+                        ran = event == "pull_request" and rust == "true" and quick != "true"
+                        self.assertEqual(
+                            passes("mutation-required", {
+                                "EVENT_NAME": event, "RUST_SCOPE": rust,
+                                "MUTATION_RESULT": result, "QUICK": quick,
+                            }),
+                            result == ("success" if ran else "skipped"))
+
+    def test_the_reporting_jobs_keep_their_full_run_names(self) -> None:
+        self.assertEqual(
+            {job_id: full for job_id, (_, full) in stages.DRAFT_NAMES.items()},
+            {
+                "codeql": "CodeQL (Rust)", "codeql-required": "CodeQL (Rust)",
+                "mutation-checks": "diff mutation testing",
+                "mutation-required": "diff mutation testing", "ci-gate": "ci-gate",
+            })
+        for job_id, names in stages.DRAFT_NAMES.items():
+            with self.subTest(job=job_id):
+                self.assertNotIn(names[0], REQUIRED_CHECKS)
+                self.assertEqual(self.jobs[job_id]["name"], stages.quick_name(*names))
+
+    def test_weakened_draft_rules_are_rejected(self) -> None:
+        def jobs_with(mutate) -> dict:
+            jobs = copy.deepcopy(self.jobs)
+            mutate(jobs)
+            return jobs
+
+        def drop_rule(job_id: str):
+            def mutate(jobs: dict) -> None:
+                condition = " ".join(jobs[job_id]["if"].split())
+                jobs[job_id]["if"] = condition.replace(
+                    " && " + stages.NOT_QUICK, "").replace(stages.NOT_QUICK + " && ", "")
+                assert jobs[job_id]["if"] != condition
+            return mutate
+
+        def rename(job_id: str, name: str):
+            return lambda jobs: jobs[job_id].update(name=name)
+
+        for label, mutate in (
+            *((f"{job_id} runs on a draft", drop_rule(job_id))
+              for job_id in sorted(QUICK_RULE_JOBS["ci.yml"])),
+            ("a quick job gains the rule", lambda jobs: jobs["ledger-windows"].update(
+                {"if": jobs["ledger-windows"]["if"].replace(
+                    " }}", " && " + stages.NOT_QUICK + " }}")})),
+            *((f"{job_id} keeps its required name on a draft",
+               rename(job_id, stages.DRAFT_NAMES[job_id][1]))
+              for job_id in sorted(stages.DRAFT_NAMES)),
+        ):
+            with self.subTest(label), self.assertRaises(AssertionError):
+                assert_quick_runs(jobs_with(mutate))
+
+        for label, file_name, mutate in (
+            ("no ready_for_review", "fuzz.yml",
+             lambda workflow: workflow_triggers(workflow)["pull_request"]["types"].pop()),
+            ("default trigger types", "ci.yml",
+             lambda workflow: workflow_triggers(workflow)["pull_request"].pop("types")),
+            ("heavy lane without the rule", "non-interference-qemu.yml",
+             lambda workflow: workflow["jobs"]["evidence"].pop("if")),
+            ("policy job gains the rule", "plugin-conformance-qemu.yml",
+             lambda workflow: workflow["jobs"]["policy"].update(
+                 {"if": "${{ " + stages.NOT_QUICK + " }}"})),
+            ("queue drafts skipped", "fuzz.yml",
+             lambda workflow: workflow["jobs"]["fuzz"].update(
+                 {"if": "${{ !github.event.pull_request.draft }}"})),
+        ):
+            workflows = copy.deepcopy(self.workflows)
+            mutate(workflows[file_name])
+            with self.subTest(label), self.assertRaises(AssertionError):
+                assert_quick_rule_placement(workflows)
 
 
 class StaticLauncherPolicyTests(unittest.TestCase):

@@ -10,6 +10,7 @@ Shared reference for humans and agents.
 4. Do not use rustdoc ` ```ignore ` fences — use ` ```text ` or a real doctest.
 5. Pull requests recognized as documentation-only by `.github/rust-scope.yml` skip Rust test, coverage, and cargo-crap jobs; Rust-affecting changes retain those gates.
 6. On a Rust-affecting pull request whose changes all lie inside workspace member directories, `test-shard`, doctests, `feature-matrix`, `clippy`, `rustdoc` and the ASan archive and shards run only the members the change can affect (`scripts/affected_packages.py`; see [How CI chooses its scope](../CONTRIBUTING.md#affected-package-scope-phase-1)). Coverage, cargo-crap and mutation keep the whole workspace, and pushes to `main`, scheduled and manual runs and Trunk merge-queue test pull requests run the whole workspace in every job they run (a push whose tree the merge queue already tested runs [only the publishing jobs](../CONTRIBUTING.md#pushes-to-main-that-the-merge-queue-already-tested)). Every selected test still runs exactly once across the shards; only a scoped selection lets a shard or ASan partition run no test.
+7. A push to a draft pull request runs only the [quick checks](../CONTRIBUTING.md#draft-pull-requests-run-the-quick-checks): coverage, cargo-crap, mutation, ASan, CodeQL, the owner lanes, the QEMU evidence lanes and the fuzz targets wait until the pull request is marked ready. No gate changes for a ready pull request, and no required check is reported for a draft.
 
 ## Enforcement
 
