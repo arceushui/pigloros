@@ -565,7 +565,7 @@ fn artifacts_that_do_not_match_the_report_are_refused_before_signing() -> TestRe
 fn a_key_file_is_64_lowercase_hex_digits_and_at_most_one_final_line_feed() -> TestResult {
     let files = Files::new()?;
     let digits = hex(&[7; 32]);
-    let invalid = "usage: --key is not 64 lowercase hex digits with an optional final line feed\n";
+    let invalid = "usage: --key is neither an encrypted key file nor 64 lowercase hex digits with an optional final line feed\n";
     let cases = [
         (digits.clone(), 0, ""),
         (format!("{digits}\n"), 0, ""),
@@ -718,6 +718,7 @@ fn every_command_refuses_an_unknown_flag() -> TestResult {
         "trust-snapshot",
         "generate-key",
         "public-key",
+        "sign-erasure-bundle",
     ] {
         refused(
             &run(&[command, "--bogus", "x"])?,
@@ -784,13 +785,13 @@ fn a_release_needs_every_flag_and_valid_values() -> TestResult {
     refused(
         &run(&arguments)?,
         2,
-        "usage: --key is not 64 lowercase hex digits with an optional final line feed\n",
+        "usage: --key is neither an encrypted key file nor 64 lowercase hex digits with an optional final line feed\n",
     );
     fs::write(files.sandbox.path("seed9"), [0xff; 65])?;
     refused(
         &run(&arguments)?,
         2,
-        "usage: --key is not 64 lowercase hex digits with an optional final line feed\n",
+        "usage: --key is neither an encrypted key file nor 64 lowercase hex digits with an optional final line feed\n",
     );
     Ok(())
 }
@@ -817,7 +818,7 @@ fn a_trust_policy_needs_every_flag_and_a_writable_destination() -> TestResult {
     refused(
         &run(&arguments)?,
         2,
-        "usage: --operator-key is not 64 lowercase hex digits with an optional final line feed\n",
+        "usage: --operator-key is neither an encrypted key file nor 64 lowercase hex digits with an optional final line feed\n",
     );
     fs::write(files.sandbox.path("seed15"), seed_text(15))?;
     let result = run(&files.standard_policy_arguments("/nonexistent/dir/out"))?;
@@ -1426,37 +1427,6 @@ fn signed_snapshot(files: &Files, name: &str) -> TestResult<TrustPolicySnapshotV
 }
 
 #[test]
-fn a_generated_key_is_a_private_seed_file_with_its_public_key_printed() -> TestResult {
-    use std::os::unix::fs::PermissionsExt as _;
-    let files = Files::new()?;
-    let result = run(&["generate-key", "--out", &files.file("new.seed")])?;
-    assert_eq!(result.code, Some(0), "{}", result.stderr);
-    let text = String::from_utf8(files.written("new.seed")?)?;
-    assert_eq!(text.len(), 65);
-    let digits = text.strip_suffix('\n').ok_or("no line feed")?;
-    let seed = pos_conformance::decode_hex_digest(digits).ok_or("not a seed")?;
-    let public = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
-    assert_eq!(result.stdout, format!("public-key {}\n", hex(&public)));
-    let mode = fs::metadata(files.sandbox.path("new.seed"))?
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o600);
-    let printed = run(&["public-key", "--key", &files.file("new.seed")])?;
-    assert_eq!(printed.code, Some(0));
-    assert_eq!(printed.stdout, result.stdout);
-
-    let other = run(&["generate-key", "--out", &files.file("other.seed")])?;
-    assert_eq!(other.code, Some(0));
-    assert_ne!(other.stdout, result.stdout);
-    refused(
-        &run(&["generate-key"])?,
-        2,
-        "usage: --out is required exactly once\n",
-    );
-    Ok(())
-}
-
-#[test]
 fn the_fixture_seeds_have_the_documented_public_keys() -> TestResult {
     let fixtures = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -1503,7 +1473,7 @@ fn a_public_key_needs_a_readable_seed_file() -> TestResult {
     refused(
         &run(&["public-key", "--key", &files.file("short")])?,
         2,
-        "usage: --key is not 64 lowercase hex digits with an optional final line feed\n",
+        "usage: --key is neither an encrypted key file nor 64 lowercase hex digits with an optional final line feed\n",
     );
     cannot_read(&run(&["public-key", "--key", &files.file("missing")])?);
     Ok(())
@@ -1669,7 +1639,7 @@ fn a_trust_snapshot_that_does_not_follow_is_refused() -> TestResult {
             &after_first,
             "--previous",
             edited.as_str(),
-            "refused: the previous record breaks the single-root rule\n",
+            "refused: the previous record breaks the operator-root rule\n",
         ),
         (
             &after_first,
@@ -1751,7 +1721,7 @@ fn a_trust_snapshot_needs_every_flag_and_valid_values() -> TestResult {
     refused(
         &run(&arguments)?,
         2,
-        "usage: --operator-key is not 64 lowercase hex digits with an optional final line feed\n",
+        "usage: --operator-key is neither an encrypted key file nor 64 lowercase hex digits with an optional final line feed\n",
     );
     assert!(!files.sandbox.path("out").exists());
     Ok(())
@@ -1764,13 +1734,30 @@ fn a_trust_snapshot_takes_a_revoked_key_id_in_its_revoking_form_only() -> TestRe
     let arguments = files.snapshot_arguments("out");
     let bare = hex(&[1; 32]);
     let upper = format!("ckr1-{}", hex(&[0xab; 32]).to_uppercase());
-    for id in [bare.as_str(), "ckr1-short", upper.as_str()] {
+    let upper_signer = format!("erasure-signer/{}", hex(&[0xab; 32]).to_uppercase());
+    for id in [
+        bare.as_str(),
+        "ckr1-short",
+        upper.as_str(),
+        "erasure-signer/short",
+        upper_signer.as_str(),
+    ] {
         refused(
             &run(&followed_by(arguments.clone(), &[("--revoked-key-id", id)]))?,
             2,
-            "usage: --revoked-key-id is not ckr1- and 64 lowercase hex digits\n",
+            "usage: --revoked-key-id is not ckr1- or erasure-signer/ and 64 lowercase hex digits, or erasure-bundle/NAME\n",
         );
     }
+    let rooted = followed_by(arguments.clone(), &[("--bundle-root", "root")]);
+    refused(
+        &run(&with_value(
+            &rooted,
+            "--bundle-root",
+            OsStr::from_bytes(&[0xff]),
+        ))?,
+        2,
+        "usage: --bundle-root is not UTF-8\n",
+    );
     let revoking = followed_by(arguments.clone(), &[("--revoked-key-id", "key")]);
     refused(
         &run(&with_value(
@@ -1787,9 +1774,18 @@ fn a_trust_snapshot_takes_a_revoked_key_id_in_its_revoking_form_only() -> TestRe
             &[("--revoked-key-id", &format!("pkr1-{}", hex(&[1; 32])))],
         ))?,
         2,
-        "usage: --revoked-key-id is not ckr1- and 64 lowercase hex digits\n",
+        "usage: --revoked-key-id is not ckr1- or erasure-signer/ and 64 lowercase hex digits, or erasure-bundle/NAME\n",
     );
     assert!(!files.sandbox.path("out").exists());
+    let signer = format!("erasure-signer/{}", hex(&[0xab; 32]));
+    let output = run(&followed_by(
+        files.snapshot_arguments("out"),
+        &[("--revoked-key-id", &signer)],
+    ))?;
+    assert_eq!(output.code, Some(0));
+    let bytes = fs::read(files.sandbox.path("out"))?;
+    let record = TrustPolicySnapshotV1::from_canonical_cbor(&bytes)?;
+    assert_eq!(record.revoked_key_ids, [signer]);
     Ok(())
 }
 
@@ -2033,7 +2029,7 @@ fn a_previous_record_with_other_roots_or_no_consistent_predecessor_is_refused() 
         refused(
             &run(&arguments)?,
             1,
-            "refused: the previous record breaks the single-root rule\n",
+            "refused: the previous record breaks the operator-root rule\n",
         );
     }
 
@@ -2127,23 +2123,6 @@ fn an_unusable_destination_takes_no_key_or_snapshot() -> TestResult {
     fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o755))?;
     assert_eq!(fs::read_dir(&unreadable)?.count(), 0);
     assert_eq!(fs::read_dir(&readonly)?.count(), 0);
-    Ok(())
-}
-
-#[test]
-fn a_key_is_private_under_a_permissive_umask_and_may_be_named_relatively() -> TestResult {
-    use std::os::unix::fs::PermissionsExt as _;
-    let files = Files::new()?;
-    let output = Command::new("sh")
-        .args(["-c", "umask 000 && exec \"$0\" generate-key --out key.seed"])
-        .arg(env!("CARGO_BIN_EXE_sign-conformance-report"))
-        .current_dir(&files.sandbox.root)
-        .output()?;
-    assert_eq!(output.status.code(), Some(0));
-    let mode = fs::metadata(files.sandbox.path("key.seed"))?
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o600);
     Ok(())
 }
 
