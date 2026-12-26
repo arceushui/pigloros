@@ -618,23 +618,22 @@ fn an_ended_fork_is_at_generation_two_with_its_result_in_the_digest() {
 
 #[test]
 fn a_fork_keeps_its_generation_and_digest_across_a_restart() {
-    let directory = must(tempfile::tempdir());
-    let path = directory.path().join("restart.db");
-    let text = must(path.to_str().ok_or("temporary path is not UTF-8")).to_owned();
-    let config = StoreConfig::Sqlite { path: text.clone() };
-    let mut fixture = Fixture::over(config, &fork_of(RequestedClaimV1::Exact));
-    let child = fixture.start(0);
-    let forking = fixture.read_fork();
-    fixture.restart(&text, child);
-    assert_eq!(fixture.read_fork(), forking);
-    assert_eq!(forking.map(|fork| fork.resource.generation), Ok(1));
-
-    let result = fixture.complete(0, child);
-    fixture.write(&result);
-    let complete = fixture.read_fork();
-    fixture.restart(&text, child);
-    assert_eq!(fixture.read_fork(), complete);
-    assert_eq!(complete.map(|fork| fork.resource.generation), Ok(2));
+    for (ended, generation) in [(false, 1), (true, 2)] {
+        let directory = must(tempfile::tempdir());
+        let path = directory.path().join("restart.db");
+        let text = must(path.to_str().ok_or("temporary path is not UTF-8")).to_owned();
+        let config = StoreConfig::Sqlite { path: text.clone() };
+        let mut fixture = Fixture::over(config, &fork_of(RequestedClaimV1::Exact));
+        let child = fixture.start(0);
+        if ended {
+            let result = fixture.complete(0, child);
+            fixture.write(&result);
+        }
+        let before = fixture.read_fork();
+        fixture.restart(&text, child);
+        assert_eq!(fixture.read_fork(), before);
+        assert_eq!(before.map(|fork| fork.resource.generation), Ok(generation));
+    }
 }
 
 fn assert_ensemble_stages(config: StoreConfig) {
