@@ -8,7 +8,7 @@
 //! counterfactual Forks whose plans differ only in the value assigned to area
 //! A. The variant's name is in no plan, record or wire value.
 
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroU8};
 use std::sync::Arc;
 
 use pos_conformance::counterfactual::plan::{
@@ -94,12 +94,12 @@ pub struct SocietyForkPointV1 {
 /// An assignment to area A's Intervention target at `effective_tick`.
 #[must_use]
 pub fn society_intervention_v1(
-    id: u8,
+    id: NonZeroU8,
     effective_tick: u64,
     value_digest: [u8; 32],
 ) -> InterventionV1 {
     InterventionV1 {
-        intervention_id: [id; 16],
+        intervention_id: [id.get(); 16],
         target_schema_id: AREA_A_INTERVENTION_SCHEMA_ID,
         target_entity_id: "area-a".to_owned(),
         target_field: AREA_A_INTERVENTION_FIELD.to_owned(),
@@ -116,44 +116,62 @@ pub fn society_intervention_v1(
     }
 }
 
-/// Seal the scenario's `CFP1` plan over `interventions`.
+/// The Tick `ticks` after the cut, when there is one.
+fn tick_after_cut(cut_tick: u64, ticks: u64) -> Result<u64, CounterfactualPlanContractErrorV1> {
+    cut_tick
+        .checked_add(ticks)
+        .ok_or(CounterfactualPlanContractErrorV1::FieldOutOfBounds)
+}
+
+/// Seal and validate the scenario's `CFP1` plan over `interventions`.
 ///
 /// # Errors
-/// Returns the plan contract error when an Intervention cannot be encoded.
+/// Returns the plan contract error when the plan breaks a `CFP1` rule, and
+/// [`CounterfactualPlanContractErrorV1::FieldOutOfBounds`] when its horizon is
+/// past the last Tick.
 pub fn society_plan_v1(
     point: &SocietyForkPointV1,
     interventions: Vec<InterventionV1>,
 ) -> Result<CounterfactualPlanV1, CounterfactualPlanContractErrorV1> {
-    let mut plan = CounterfactualPlanV1 {
-        plan_id: [1; 16],
-        room_id: SOCIETY_ROOM_ID_V1.to_owned(),
-        room_digest: SOCIETY_ROOM_DIGEST_V1,
-        parent_timeline_id: point.parent.inner().to_bytes(),
-        parent_cut_seq: point.cut.last_seq.as_u64(),
-        parent_cut_tick: point.cut.tick,
-        parent_cut_digest: point.parent_cut_digest,
-        first_tick: point.cut.tick.saturating_add(1),
-        horizon_tick: point.cut.tick.saturating_add(point.ticks.get()),
-        interventions,
-        exogenous_descriptors: Vec::new(),
-        fixed_policy_descriptors: Vec::new(),
-        classification_bundle_digest: *factual_classification_bundle_digest().as_bytes(),
-        unknown_edge_policy: UnknownEdgePolicyV1::Reject,
-        execution_profile: point.execution_profile.clone(),
-        trust_policy: point.trust_policy.clone(),
-        plugin_composition_digest: SOCIETY_COMPOSITION_DIGEST_V1,
-        scheduler_digest: [7; 32],
-        numeric_profile_digest: [8; 32],
-        budget_digest: [9; 32],
-        failure_policy_digest: [10; 32],
-        replay_claim: ReplayClaimV1::Exact,
-        previous_plan_digest: None,
-        plan_digest: [0; 32],
-    };
-    plan.digest().map(|plan_digest| {
-        plan.plan_digest = plan_digest;
-        plan
-    })
+    tick_after_cut(point.cut.tick, 1)
+        .and_then(|first_tick| {
+            tick_after_cut(point.cut.tick, point.ticks.get())
+                .map(|horizon_tick| (first_tick, horizon_tick))
+        })
+        .and_then(|(first_tick, horizon_tick)| {
+            let mut plan = CounterfactualPlanV1 {
+                plan_id: [1; 16],
+                room_id: SOCIETY_ROOM_ID_V1.to_owned(),
+                room_digest: SOCIETY_ROOM_DIGEST_V1,
+                parent_timeline_id: point.parent.inner().to_bytes(),
+                parent_cut_seq: point.cut.last_seq.as_u64(),
+                parent_cut_tick: point.cut.tick,
+                parent_cut_digest: point.parent_cut_digest,
+                first_tick,
+                horizon_tick,
+                interventions,
+                exogenous_descriptors: Vec::new(),
+                fixed_policy_descriptors: Vec::new(),
+                classification_bundle_digest: *factual_classification_bundle_digest().as_bytes(),
+                unknown_edge_policy: UnknownEdgePolicyV1::Reject,
+                execution_profile: point.execution_profile.clone(),
+                trust_policy: point.trust_policy.clone(),
+                plugin_composition_digest: SOCIETY_COMPOSITION_DIGEST_V1,
+                scheduler_digest: [7; 32],
+                numeric_profile_digest: [8; 32],
+                budget_digest: [9; 32],
+                failure_policy_digest: [10; 32],
+                replay_claim: ReplayClaimV1::Exact,
+                previous_plan_digest: None,
+                plan_digest: [0; 32],
+            };
+            plan.digest()
+                .and_then(|digest| {
+                    plan.plan_digest = digest;
+                    plan.validate()
+                })
+                .map(|()| plan)
+        })
 }
 
 /// Which counterfactual plan of the scenario to build.
@@ -178,14 +196,16 @@ impl SocietyPlanVariantV1 {
     /// The variant's plan: one assignment to area A from the first Tick.
     ///
     /// # Errors
-    /// Returns the plan contract error when the plan cannot be sealed.
+    /// Returns the errors of [`society_plan_v1`].
     pub fn plan(
         self,
         point: &SocietyForkPointV1,
     ) -> Result<CounterfactualPlanV1, CounterfactualPlanContractErrorV1> {
-        let first_tick = point.cut.tick.saturating_add(1);
         let digest = intervention_value_digest_v1(self.value_micro());
-        society_plan_v1(point, vec![society_intervention_v1(1, first_tick, digest)])
+        tick_after_cut(point.cut.tick, 1).and_then(|first_tick| {
+            let assigned = society_intervention_v1(NonZeroU8::MIN, first_tick, digest);
+            society_plan_v1(point, vec![assigned])
+        })
     }
 }
 

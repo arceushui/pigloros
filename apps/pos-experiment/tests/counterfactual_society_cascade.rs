@@ -17,18 +17,18 @@
 use std::error::Error;
 use std::fs;
 use std::net::{SocketAddr, TcpStream};
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroU8};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
 use pos_conformance::counterfactual::plan::{
-    CounterfactualPlanV1, FrozenArtifactDescriptorV1, PlanExecutionProfileRefV1,
-    PlanTrustPolicyRefV1,
+    CounterfactualPlanContractErrorV1, CounterfactualPlanV1, FrozenArtifactDescriptorV1,
+    PlanExecutionProfileRefV1, PlanTrustPolicyRefV1,
 };
 use pos_conformance::counterfactual::result::CounterfactualResultV1;
-use pos_conformance::counterfactual::InterventionV1;
+use pos_conformance::counterfactual::{InterventionContractErrorV1, InterventionV1};
 use pos_conformance::{
     draft_execution_profile_bytes_v1, draft_trust_policy_snapshot_bytes_v1, ExecutionProfileV1,
     TrustPolicySnapshotV1,
@@ -62,6 +62,7 @@ use pos_runtime::counterfactual::coordinator::{
     InterventionDecisionV1,
 };
 use pos_runtime::counterfactual::declared_generation::declare_generation;
+use pos_runtime::counterfactual::intervention_value::intervention_value_cbor_v1;
 use pos_runtime::counterfactual::registry_stager::RegistryBackedStagerV1;
 use pos_runtime::counterfactual::request_plan::{
     intervention_value_digest_of_bytes_v1, intervention_value_digest_v1,
@@ -70,8 +71,8 @@ use pos_runtime::counterfactual::suffix::{
     CounterfactualSuffixRequestV1, CounterfactualSuffixRunV1,
 };
 use pos_runtime::{
-    LocalScheduledAdmissionHostV1, PluginRegistry, ScheduledAdmissionStoreV1,
-    ScheduledPassAdmissionV1, TimelineHistorySegment,
+    CounterfactualInterventionValueReadPortV1, LocalScheduledAdmissionHostV1, PluginRegistry,
+    ScheduledAdmissionStoreV1, ScheduledPassAdmissionV1, TimelineHistorySegment,
 };
 use pos_store::memory::MemoryStore;
 use pos_store::sqlite::SqliteStore;
@@ -101,6 +102,8 @@ const EVALUATOR: [u8; 32] = [0xa2; 32];
 const CUT_PASSES: usize = 2;
 /// Recomputation Ticks, and factual Ticks after the cut.
 const TICKS: usize = 4;
+const FIRST_ID: NonZeroU8 = NonZeroU8::MIN;
+const SECOND_ID: NonZeroU8 = NonZeroU8::MIN.saturating_add(1);
 
 /// The signal values of areas A, B and C in one Tick.
 type TickValues = [f64; 3];
@@ -720,13 +723,105 @@ fn a_variant_plan_assigns_area_a_from_the_first_tick_after_the_cut() -> TestResu
     Ok(())
 }
 
+/// A factual head at `tick`.
+const fn cut_at(tick: u64) -> FactualHeadV1 {
+    FactualHeadV1 {
+        tick,
+        last_seq: Seq::from_u64(7),
+    }
+}
+
+#[test]
+fn a_horizon_past_the_last_tick_is_out_of_bounds() -> TestResult {
+    let variant = SocietyPlanVariantV1::Ordinary;
+    let last = variant.plan(&fork_point(cut_at(u64::MAX - 4))?)?;
+    assert_eq!(
+        (last.first_tick, last.horizon_tick),
+        (u64::MAX - 3, u64::MAX)
+    );
+    let out_of_bounds = Err(CounterfactualPlanContractErrorV1::FieldOutOfBounds);
+    for tick in [u64::MAX - 3, u64::MAX] {
+        assert_eq!(variant.plan(&fork_point(cut_at(tick))?), out_of_bounds);
+        let point = fork_point(cut_at(tick))?;
+        assert_eq!(society_plan_v1(&point, Vec::new()), out_of_bounds);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_plan_that_breaks_a_cfp1_rule_is_refused() -> TestResult {
+    use CounterfactualPlanContractErrorV1 as Plan;
+    use InterventionContractErrorV1 as Int1;
+
+    // The window of this point is Ticks 3 to 6.
+    let point = fork_point(cut_at(2))?;
+    let digest = intervention_value_digest_v1(250_000);
+    let at = |id, tick| society_intervention_v1(id, tick, digest);
+    let mut unencodable = at(FIRST_ID, 3);
+    unencodable.rationale = "x".repeat(4_097);
+    let cases = [
+        (Vec::new(), Plan::Intervention(Int1::FieldOutOfBounds)),
+        (
+            vec![at(FIRST_ID, 3); 1_025],
+            Plan::Intervention(Int1::FieldOutOfBounds),
+        ),
+        (
+            vec![unencodable],
+            Plan::Intervention(Int1::FieldOutOfBounds),
+        ),
+        (
+            vec![at(SECOND_ID, 4), at(FIRST_ID, 3)],
+            Plan::Intervention(Int1::NonCanonicalOrder),
+        ),
+        (
+            vec![at(FIRST_ID, 3), at(FIRST_ID, 4)],
+            Plan::Intervention(Int1::DuplicateIdentity),
+        ),
+        (vec![at(FIRST_ID, 2)], Plan::InterventionBeforeCut),
+        (vec![at(FIRST_ID, 7)], Plan::FieldOutOfBounds),
+    ];
+    for (interventions, expected) in cases {
+        assert_eq!(society_plan_v1(&point, interventions), Err(expected));
+    }
+
+    let no_parent = SocietyForkPointV1 {
+        parent: TimelineId::from_ulid(Ulid(0)),
+        ..point.clone()
+    };
+    let no_cut_digest = SocietyForkPointV1 {
+        parent_cut_digest: [0; 32],
+        ..point
+    };
+    for broken in [no_parent, no_cut_digest] {
+        let refused = SocietyPlanVariantV1::Ordinary.plan(&broken);
+        assert_eq!(refused, Err(Plan::FieldOutOfBounds));
+    }
+    Ok(())
+}
+
+#[test]
+fn the_value_port_holds_no_bytes_for_an_unknown_digest() -> TestResult {
+    let values = SocietyInterventionValuesV1::of_variants();
+    assert_eq!(
+        values.value_bytes(&intervention_value_digest_v1(250_000))?,
+        Some(intervention_value_cbor_v1(250_000))
+    );
+    assert_eq!(
+        values.value_bytes(&intervention_value_digest_v1(500_000))?,
+        None
+    );
+    Ok(())
+}
+
 /// 250,000 micro-units from the first Tick, then 750,000 from the second:
 /// area A follows the later value and names both Interventions.
 fn a_later_intervention_replaces_the_value<B: Backend>() -> TestResult {
     let mut fork = fork::<B>(&scenario())?;
     let cut = fork.history.cut;
-    let first = society_intervention_v1(1, cut.tick + 1, intervention_value_digest_v1(250_000));
-    let second = society_intervention_v1(2, cut.tick + 2, intervention_value_digest_v1(750_000));
+    let moderate = intervention_value_digest_v1(250_000);
+    let adversarial = intervention_value_digest_v1(750_000);
+    let first = society_intervention_v1(FIRST_ID, cut.tick + 1, moderate);
+    let second = society_intervention_v1(SECOND_ID, cut.tick + 2, adversarial);
     let roots = [first.digest()?, second.digest()?];
     let interventions = vec![first, second];
     let host = host_for(society_plan_v1(&fork_point(cut)?, interventions)?)?;
@@ -764,7 +859,7 @@ fn a_value_that_is_not_an_integer_fails_the_tick<B: Backend>() -> TestResult {
     let cut = fork.history.cut;
     let bytes = vec![0x40];
     let digest = intervention_value_digest_of_bytes_v1(&bytes);
-    let interventions = vec![society_intervention_v1(1, cut.tick + 1, digest)];
+    let interventions = vec![society_intervention_v1(FIRST_ID, cut.tick + 1, digest)];
     let plan = society_plan_v1(&fork_point(cut)?, interventions)?;
     let History { store, .. } = &fork.history;
     let mut stager = RegistryBackedStagerV1::new(
