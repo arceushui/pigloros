@@ -1,5 +1,5 @@
-//! The host-built plan, INT1 Interventions and Fork provenance of one
-//! counterfactual Fork request.
+//! The host-built plan and INT1 Interventions of one counterfactual Fork
+//! request.
 //!
 //! Every function is pure: it reads no store, clock or randomness, so the
 //! admission that builds a plan and the worker that rebuilds it from the stored
@@ -16,12 +16,11 @@ use pos_conformance::counterfactual::plan::{
 };
 use pos_conformance::counterfactual::{InterventionOperationV1, InterventionV1};
 use pos_conformance::{ReplayClaimV1, UnknownEdgePolicyV1};
-use pos_core::{EntityId, EventId};
+use pos_core::EntityId;
 use ulid::Ulid;
 
 use crate::community_plugin_host::cbor;
 use crate::counterfactual::intervention_value::intervention_value_cbor_v1;
-use crate::scenario_room::hex;
 
 /// The rationale recorded for an Intervention that carries none.
 pub const DEFAULT_RATIONALE_V1: &str = "gateway-intervention";
@@ -33,7 +32,6 @@ pub const POLICY_RESERVED_BITS_V1: u8 = 0b1111_1110;
 const INTERVENTION_ID_CONTEXT: &str = "PiglorOS Gateway InterventionId v1";
 const VALUE_DOMAIN: &[u8] = b"PiglorOS.GatewayInterventionValue.v1\0";
 const INTERVENTION_PROVENANCE_DOMAIN: &[u8] = b"PiglorOS.GatewayInterventionProvenance.v1\0";
-const FORK_PROVENANCE_DOMAIN: &[u8] = b"PiglorOS.GatewayForkProvenance.v1\0";
 
 /// Why a request plan cannot be derived.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -141,72 +139,6 @@ pub struct PlanBindingsV1 {
     pub exogenous_descriptors: Vec<FrozenArtifactDescriptorV1>,
     /// Strictly ordered `FixedPolicy` descriptors.
     pub fixed_policy_descriptors: Vec<FrozenArtifactDescriptorV1>,
-}
-
-/// The five values of the Fork provenance record.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ForkProvenanceRecordV1 {
-    /// The room revision's descriptor hash.
-    pub descriptor_hash: [u8; 32],
-    /// Sequence number of the parent logical head at the post-fold cut.
-    pub parent_logical_head_seq: u64,
-    /// Digest of the parent logical head at the post-fold cut.
-    pub parent_logical_head_digest: [u8; 32],
-    /// Sequence number of the Tick boundary.
-    pub tick_boundary_seq: u64,
-    /// The room revision's scheduler seed.
-    pub scheduler_seed: [u8; 32],
-    /// The room revision's Plugin composition hash.
-    pub plugin_composition_hash: [u8; 32],
-}
-
-impl ForkProvenanceRecordV1 {
-    /// The record of a plan, from the plan's cut and room digests and the room's own values.
-    #[must_use]
-    pub const fn derive(
-        plan: &CounterfactualPlanV1,
-        scheduler_seed: [u8; 32],
-        plugin_composition_hash: [u8; 32],
-    ) -> Self {
-        Self {
-            descriptor_hash: plan.room_digest,
-            parent_logical_head_seq: plan.parent_cut_seq,
-            parent_logical_head_digest: plan.parent_cut_digest,
-            tick_boundary_seq: plan.parent_cut_seq,
-            scheduler_seed,
-            plugin_composition_hash,
-        }
-    }
-
-    /// The digest a Fork reports as its provenance.
-    ///
-    /// The hashed bytes are the domain, then one flat canonical CBOR array of nine
-    /// items in this order: the descriptor hash, the parent logical head sequence,
-    /// the parent logical head digest, the Tick boundary sequence, the scheduler
-    /// seed, the Plugin composition hash, the correlation ID, the plan digest and
-    /// the claim Event ID. Sequences are unsigned integers, digests, the seed and
-    /// the correlation ID are lowercase hex text, and the claim Event ID is its
-    /// ULID text.
-    #[must_use]
-    pub fn digest(
-        &self,
-        correlation_id: &[u8; 16],
-        plan_digest: &[u8; 32],
-        claim_event_id: EventId,
-    ) -> [u8; 32] {
-        let mut out = FORK_PROVENANCE_DOMAIN.to_vec();
-        cbor::array(&mut out, 9);
-        cbor::text(&mut out, &hex(&self.descriptor_hash));
-        cbor::unsigned(&mut out, self.parent_logical_head_seq);
-        cbor::text(&mut out, &hex(&self.parent_logical_head_digest));
-        cbor::unsigned(&mut out, self.tick_boundary_seq);
-        cbor::text(&mut out, &hex(&self.scheduler_seed));
-        cbor::text(&mut out, &hex(&self.plugin_composition_hash));
-        cbor::text(&mut out, &hex(correlation_id));
-        cbor::text(&mut out, &hex(plan_digest));
-        cbor::text(&mut out, &claim_event_id.to_string());
-        *blake3::hash(&out).as_bytes()
-    }
 }
 
 /// The digest INT1 records for an Intervention value.
