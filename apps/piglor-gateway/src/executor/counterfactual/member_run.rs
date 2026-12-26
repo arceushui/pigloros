@@ -555,8 +555,8 @@ pub async fn run_member<P: MemberPortsV1, B: BackoffV1>(
 /// generation commits nothing and seals its result again. A consent stop, or a
 /// failed pre-Fork check or step, leaves the member incomplete. A read of the
 /// rebuild or receipt that keeps failing gives no result, and neither does a
-/// lost or corrupt record, which ends the claim. A stale stop and a poisoned
-/// stop give no result.
+/// lost, erased or corrupt record, which ends the claim. A stale stop and a
+/// poisoned stop give no result.
 pub async fn resume_member<P: MemberPortsV1, B: BackoffV1>(
     ports: &mut P,
     backoff: &mut B,
