@@ -48,37 +48,7 @@ pub type Change = fn(&mut AdmittedInputsV1);
 #[must_use]
 pub fn installed(sources: &Sources) -> AdmittedInputsV1 {
     AdmittedInputsV1 {
-        bindings: PlanBindingsV1 {
-            plan_id: [0; 16],
-            room_id: "another-room".to_owned(),
-            room_digest: [0x99; 32],
-            room_max_ticks: 5,
-            intervention_policy: 0,
-            parent_timeline_id: [0x99; 16],
-            parent_cut_seq: 99,
-            parent_cut_tick: 4,
-            parent_cut_digest: [0x99; 32],
-            classification_bundle_digest: [0x43; 32],
-            unknown_edge_policy: UnknownEdgePolicyV1::Reject,
-            execution_profile: PlanExecutionProfileRefV1 {
-                profile_id: "deterministic-local-v1".to_owned(),
-                semantic_version: "1.0.0".to_owned(),
-                profile_digest: [0x44; 32],
-            },
-            trust_policy: PlanTrustPolicyRefV1 {
-                policy_id: "tps-1".to_owned(),
-                epoch: 3,
-                snapshot_digest: [0x45; 32],
-            },
-            plugin_composition_digest: sources.composition_hash,
-            scheduler_digest: [0x47; 32],
-            numeric_profile_digest: [0x48; 32],
-            budget_digest: [0x49; 32],
-            failure_policy_digest: [0x4a; 32],
-            replay_claim: ReplayClaimV1::Exact,
-            exogenous_descriptors: value_descriptors(&[([0x99; 32], [0x99; 32])], [0x99; 32]),
-            fixed_policy_descriptors: Vec::new(),
-        },
+        bindings: installed_bindings(sources.composition_hash),
         room: RoomRevisionRefV1 {
             room_id: Ulid::from(1_u128),
             revision: 2,
@@ -86,6 +56,43 @@ pub fn installed(sources: &Sources) -> AdmittedInputsV1 {
         },
         mode_profile_digest: [0x4c; 32],
         schema_ids: vec![vec![7], vec![7]],
+    }
+}
+
+/// The host bindings of a room with the composition `composition`, with every
+/// value the claim fixes deliberately wrong.
+#[must_use]
+pub fn installed_bindings(composition: [u8; 32]) -> PlanBindingsV1 {
+    PlanBindingsV1 {
+        plan_id: [0; 16],
+        room_id: "another-room".to_owned(),
+        room_digest: [0x99; 32],
+        room_max_ticks: 5,
+        intervention_policy: 0,
+        parent_timeline_id: [0x99; 16],
+        parent_cut_seq: 99,
+        parent_cut_tick: 4,
+        parent_cut_digest: [0x99; 32],
+        classification_bundle_digest: [0x43; 32],
+        unknown_edge_policy: UnknownEdgePolicyV1::Reject,
+        execution_profile: PlanExecutionProfileRefV1 {
+            profile_id: "deterministic-local-v1".to_owned(),
+            semantic_version: "1.0.0".to_owned(),
+            profile_digest: [0x44; 32],
+        },
+        trust_policy: PlanTrustPolicyRefV1 {
+            policy_id: "tps-1".to_owned(),
+            epoch: 3,
+            snapshot_digest: [0x45; 32],
+        },
+        plugin_composition_digest: composition,
+        scheduler_digest: [0x47; 32],
+        numeric_profile_digest: [0x48; 32],
+        budget_digest: [0x49; 32],
+        failure_policy_digest: [0x4a; 32],
+        replay_claim: ReplayClaimV1::Exact,
+        exogenous_descriptors: value_descriptors(&[([0x99; 32], [0x99; 32])], [0x99; 32]),
+        fixed_policy_descriptors: Vec::new(),
     }
 }
 
@@ -171,8 +178,13 @@ pub fn while_closed(
 
 /// Record the factual Tick `tick` in the `SQLite` file at `path`.
 pub fn seed_tick(path: &str, tick: u64) {
+    seed_tick_on(path, parent(), tick);
+}
+
+/// [`seed_tick`] on the Timeline `timeline`.
+pub fn seed_tick_on(path: &str, timeline: TimelineId, tick: u64) {
     let mut file = must(SqliteStore::open(path));
-    must(file.seed_factual_prefix(parent(), &[factual_tick(tick)]));
+    must(file.seed_factual_prefix(timeline, &[factual_tick(tick)]));
 }
 
 /// A temporary directory and the path of a store file in it.

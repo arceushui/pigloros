@@ -133,7 +133,7 @@ impl CreateRequestBodyV1 {
 /// That is a versioned lower-case slug of at most 64 bytes,
 /// `^[a-z][a-z0-9]*(-[a-z0-9]+)*-v[1-9][0-9]*$`, outside the `gateway-mode-`
 /// namespace.
-fn is_execution_profile_id(text: &str) -> bool {
+pub(crate) fn is_execution_profile_id(text: &str) -> bool {
     text.len() <= MAX_PROFILE_ID_BYTES
         && !text.starts_with(MODE_PROFILE_NAMESPACE)
         && text.rsplit_once("-v").is_some_and(|(slug, version)| {
