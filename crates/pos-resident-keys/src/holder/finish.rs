@@ -10,17 +10,18 @@ use zeroize::Zeroizing;
 use super::copies::second_place;
 use super::place::Place;
 use super::restore::{mark_place, read_copy};
+use super::restore_record;
 use super::standing::{standing, Standing};
 use super::{enter, files, Hook, Names, ResidentKeyConfigV1, ResidentKeyHolder, Result};
-#[cfg(doc)]
 use crate::ResidentKeyErrorV1;
 
 /// The key file that an earlier run wrote.
 pub struct ResidentFinishedV1 {
     pub file_id: [u8; 16],
     pub number: u64,
-    /// When the file had been written, read before this run wrote it again;
-    /// none if that can't be told.
+    /// When the restore ran, as its record says. Without one, when the file
+    /// had been written, read before this run wrote it again; none if that
+    /// can't be told.
     pub time: Option<WallTime>,
     /// The file's checking key, to be shown to the operator; none without a
     /// backup.
@@ -43,10 +44,10 @@ pub struct ResidentFinishedRestoreV1 {
 
 impl ResidentKeyHolder {
     /// Finishes an earlier run if the key file opens with `new_file_key`:
-    /// writes it once more, so that it is on disk, and after a restore writes
-    /// the mark at the second place if it is missing there and the copy there
-    /// is the restored one. Returns `None` if no such file is there. Run this
-    /// first with every new file key.
+    /// writes it once more, so that it is on disk, and after a restore gives
+    /// its record its name and writes the mark at the second place if it is
+    /// missing there and the copy there is the restored one. Returns `None`
+    /// if no such file is there. Run this first with every new file key.
     ///
     /// # Errors
     /// Returns [`ResidentKeyErrorV1::KeyFileNotRead`],
@@ -54,18 +55,20 @@ impl ResidentKeyHolder {
     /// [`ResidentKeyErrorV1::KeyFileTooLarge`] for a key file that can't be
     /// checked, [`ResidentKeyErrorV1::Busy`],
     /// [`ResidentKeyErrorV1::Unreadable`] for a state directory or lock file
-    /// that can't be used, and the errors of a write.
+    /// that can't be used, [`ResidentKeyErrorV1::RestoreNotFinished`] if the
+    /// restore record can't get its name, and the errors of a write.
     pub fn finish_earlier_run(
         config: ResidentKeyConfigV1,
         new_file_key: &[u8; 32],
     ) -> Result<Option<ResidentFinishedV1>> {
-        Self::finish_with(config, new_file_key, [files::no_hook(), files::no_hook()])
+        let hooks = [files::no_hook(), files::no_hook(), files::no_hook()];
+        Self::finish_with(config, new_file_key, hooks)
     }
 
     pub(super) fn finish_with(
         config: ResidentKeyConfigV1,
         new_file_key: &[u8; 32],
-        [hook, mark_hook]: [Hook; 2],
+        [hook, mut record_hook, mark_hook]: [Hook; 3],
     ) -> Result<Option<ResidentFinishedV1>> {
         let (state, lock) = enter(&config)?;
         let Standing::New(file) = standing(&state, config.holder, new_file_key, None)? else {
@@ -76,22 +79,31 @@ impl ResidentKeyHolder {
         let file_key = Zeroizing::new(*new_file_key);
         let mut holder = Self::held(config, state, lock, file_key, *file.clone());
         holder.hook = hook;
-        holder.persist(*file).map(|()| {
-            let (shared, host) = (&holder.content.shared, &holder.content.host);
-            let restore = host
-                .just_restored
-                .then(|| finish_restore(place, host.confirmed_copy, mark_hook));
-            Some(ResidentFinishedV1 {
-                file_id: shared.file_id,
-                number: shared.number,
-                time,
-                checking_key: host
-                    .backup
-                    .as_ref()
-                    .map(|backup| backup.signing_seed.checking_key()),
-                restore,
+        let record = holder.names.record;
+        holder
+            .persist(*file)
+            .and_then(|()| {
+                let (directory, content) = (&holder.directory, &holder.content);
+                restore_record::finish(directory, record, content, &mut record_hook)
+                    .map_err(|_| ResidentKeyErrorV1::RestoreNotFinished)
             })
-        })
+            .map(|()| {
+                let (shared, host) = (&holder.content.shared, &holder.content.host);
+                let ran = restore_record::restored_at(&holder.directory, record, &holder.content);
+                let restore = host
+                    .just_restored
+                    .then(|| finish_restore(place, host.confirmed_copy, mark_hook));
+                Some(ResidentFinishedV1 {
+                    file_id: shared.file_id,
+                    number: shared.number,
+                    time: ran.or(time),
+                    checking_key: host
+                        .backup
+                        .as_ref()
+                        .map(|backup| backup.signing_seed.checking_key()),
+                    restore,
+                })
+            })
     }
 }
 

@@ -9,6 +9,7 @@ mod log;
 mod place;
 mod recovery;
 mod restore;
+mod restore_record;
 mod text;
 mod unknown;
 

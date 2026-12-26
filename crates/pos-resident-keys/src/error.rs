@@ -78,4 +78,6 @@ pub enum ResidentKeyErrorV1 {
     KeyFileTooLarge,
     #[error("what would be lost isn't what was agreed to")]
     LossNotAgreed,
+    #[error("the resident key file is restored, but its restore record isn't finished")]
+    RestoreNotFinished,
 }

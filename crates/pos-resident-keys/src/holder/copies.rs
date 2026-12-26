@@ -16,6 +16,7 @@ use pos_crypto::resident::text::ResidentReceiptTextV1;
 
 use super::jobs::Token;
 use super::place::Place;
+use super::restore_record::{self, ResidentRestoreNoteV1};
 use super::{
     files, random, unsealable, Names, ResidentCopiedV1, ResidentCopyJobV1, ResidentCopyOutcomeV1,
     ResidentKeyConfigV1, ResidentKeyHolder, ResidentLookJobV1, ResidentLookV1, ResidentPlaceJobV1,
@@ -175,6 +176,8 @@ pub struct ResidentStatusV1 {
     pub next_copy_try: Option<WallTime>,
     /// Since when a job is out.
     pub job_out_since: Option<WallTime>,
+    /// The record of the last restore of this key file, if there is one.
+    pub restore: Option<ResidentRestoreNoteV1>,
 }
 
 impl fmt::Debug for ResidentStatusV1 {
@@ -491,7 +494,8 @@ impl ResidentKeyHolder {
             })
     }
 
-    /// Where the holder stands.
+    /// Where the holder stands. The restore record is read from disk each
+    /// time.
     #[must_use]
     pub fn status(&self) -> ResidentStatusV1 {
         let shared = &self.content.shared;
@@ -530,6 +534,7 @@ impl ResidentKeyHolder {
                 .as_ref()
                 .map(|_| WallTime::from_micros(self.copies.due)),
             job_out_since: self.copies.out_since(),
+            restore: restore_record::note(&self.directory, self.names.record, &self.content),
         }
     }
 }

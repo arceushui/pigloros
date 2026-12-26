@@ -225,12 +225,21 @@ impl<'a> Unfinished<'a> {
     /// Renames the file over `target` and syncs the directory. After a
     /// failure here the content of `target` is unknown.
     pub(super) fn rename(&self, target: &str, hook: &mut Hook) -> io::Result<()> {
-        fs::renameat(self.directory, &self.name, self.directory, target)
-            .map_err(io::Error::from)
-            .and_then(|()| hook(Step::Renamed))
-            .and_then(|()| fs::fsync(self.directory).map_err(io::Error::from))
-            .and_then(|()| hook(Step::DirectorySynced))
+        rename_over(self.directory, &self.name, target, hook)
     }
+}
+
+/// Renames the unfinished form of `target` over it and syncs the directory.
+pub(super) fn keep(directory: &OwnedFd, target: &str, hook: &mut Hook) -> io::Result<()> {
+    rename_over(directory, &unfinished(target), target, hook)
+}
+
+fn rename_over(directory: &OwnedFd, name: &str, target: &str, hook: &mut Hook) -> io::Result<()> {
+    fs::renameat(directory, name, directory, target)
+        .map_err(io::Error::from)
+        .and_then(|()| hook(Step::Renamed))
+        .and_then(|()| fs::fsync(directory).map_err(io::Error::from))
+        .and_then(|()| hook(Step::DirectorySynced))
 }
 
 const fn same_file(open: &Stat, named: &Stat) -> bool {

@@ -74,7 +74,8 @@ impl ResidentNewFileV1<'_> {
 }
 
 impl ResidentKeyHolder {
-    /// Replaces this key file by one with a new file id and number 1. It keeps
+    /// Replaces this key file by one with a new file id and number 1, and
+    /// removes the record of a restore. It keeps
     /// the keys that an active row assigns and the new log doesn't name, the
     /// file key, and the backup with its check code. With a backup the first
     /// copy is noted as begun, so no deletion is final before one is
@@ -213,6 +214,8 @@ impl ResidentKeyHolder {
         };
         first.and_then(|first| {
             self.persist(next).map(|()| {
+                // It tells of the old file, and counts as none if it stays.
+                drop(files::remove(&self.directory, self.names.record));
                 self.copies.new_file(first);
                 self.reserved.clear();
                 self.phase = Phase::Opened;

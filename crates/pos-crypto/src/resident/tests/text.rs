@@ -4,8 +4,8 @@ use pos_core::{ResidentHolderV1, WallTime};
 
 use super::{checking_key, recovery_key, TestResult, T};
 use crate::resident::keys::{
-    ResidentCheckingKeyV1, ResidentRecoveryKeyV1, ResidentRecoveryPublicKeyV1,
-    ResidentSigningSeedV1,
+    ResidentCheckingKeyV1, ResidentRecoveryKeyV1, ResidentRecoveryPairV1,
+    ResidentRecoveryPublicKeyV1, ResidentSigningSeedV1,
 };
 use crate::resident::text::{
     ResidentCheckCodeTextV1, ResidentNotedTextV1, ResidentNotedV1, ResidentReceiptTextV1,
@@ -376,5 +376,30 @@ fn the_private_recovery_key_is_taken_only_in_clamped_form() -> TestResult {
     assert_eq!(format!("{seed:?}"), "ResidentSigningSeedV1(<redacted>)");
     assert_eq!(ResidentHolderV1::Gateway.code(), 0);
     assert_eq!(ResidentHolderV1::Inference.code(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_new_recovery_pair_gives_its_private_text_and_public_half() -> TestResult {
+    // The randomness of the published vectors, which clamping makes their key.
+    let counting = ResidentRecoveryPairV1::generate_with(|bytes| {
+        bytes.copy_from_slice(&super::counting_bytes());
+        Ok(())
+    })?;
+    assert_eq!(counting.private_text.as_str(), RECOVERY);
+    assert_eq!(counting.public_key.to_text(), PUBLIC);
+    assert_eq!(
+        format!("{counting:?}"),
+        "ResidentRecoveryPairV1(<redacted>)"
+    );
+
+    let first = ResidentRecoveryPairV1::generate()?;
+    let second = ResidentRecoveryPairV1::generate()?;
+    assert_ne!(first.public_key, second.public_key);
+    let typed = ResidentRecoveryKeyV1::from_text(&first.private_text)?;
+    assert_eq!(typed.public_key(), first.public_key);
+
+    let none = ResidentRecoveryPairV1::generate_with(|_| Err(getrandom::Error::UNSUPPORTED));
+    assert_eq!(none.map(|_| ()), Err(ResidentErrorV1::EntropyUnavailable));
     Ok(())
 }

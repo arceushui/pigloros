@@ -10,11 +10,12 @@ use pos_crypto::resident::copy::{
 };
 use pos_crypto::resident::key_file::{
     ResidentBackupV1, ResidentCopyNoteV1, ResidentFirstHeldV1, ResidentHostPartV1,
-    ResidentKeyFileV1, ResidentSharedPartV1,
+    ResidentKeyFileV1, ResidentReceiptNoteV1, ResidentSharedPartV1,
 };
 use pos_crypto::resident::keys::{
     ResidentCheckingKeyV1, ResidentRecoveryKeyV1, ResidentSigningSeedV1,
 };
+use pos_crypto::resident::restore_record::ResidentRestoreRecordV1;
 use pos_crypto::resident::text::ResidentReceiptTextV1;
 use rustix::fd::OwnedFd;
 use rustix::fs;
@@ -25,7 +26,8 @@ use super::files::{self, Found};
 use super::place::Place;
 use super::standing::{standing, Standing};
 use super::{
-    enter, random, Fill, Hook, ResidentKeyConfigV1, ResidentKeyHolder, ResidentPlaceJobV1, Result,
+    enter, random, restore_record, Fill, Hook, ResidentKeyConfigV1, ResidentKeyHolder,
+    ResidentPlaceJobV1, Result,
 };
 use crate::{noted_number, ResidentKeyErrorV1};
 
@@ -163,8 +165,10 @@ impl ResidentKeyHolder {
     /// Writes the key file from the copy at the second place, under the new
     /// file key and with a new signing seed. Every key is marked as handed out, the
     /// copy is the last confirmed one, the check code isn't entered, there is
-    /// no receipt and the file is marked as just restored. Then writes the
-    /// mark at the second place if it is missing there.
+    /// no receipt and the file is marked as just restored. The record of the
+    /// restore is written beside it, unfinished before the key file and under
+    /// its name after it. Then writes the mark at the second place if it is
+    /// missing there.
     ///
     /// Run [`Self::finish_earlier_run`] first. After a crash before the file
     /// was written, run the restore again. Keys of rooms without a backup are
@@ -188,8 +192,11 @@ impl ResidentKeyHolder {
     /// was agreed to,
     /// [`ResidentKeyErrorV1::Busy`], [`ResidentKeyErrorV1::Unreadable`] for a
     /// state directory or lock file that can't be used,
-    /// [`ResidentKeyErrorV1::Entropy`] and the errors of a write. The key file
-    /// is as it was after each but a failed write.
+    /// [`ResidentKeyErrorV1::Entropy`], [`ResidentKeyErrorV1::Refused`] for a
+    /// receipt with the number zero, and the errors of a write. The key file
+    /// is as it was after each but a failed write and
+    /// [`ResidentKeyErrorV1::RestoreNotFinished`], which says that it was
+    /// written and its record wasn't finished.
     pub fn restore(
         config: ResidentKeyConfigV1,
         recovery_key: &ResidentRecoveryKeyV1,
@@ -198,7 +205,7 @@ impl ResidentKeyHolder {
         now: WallTime,
     ) -> Result<ResidentRestoredV1> {
         let fill = getrandom::fill;
-        let hooks = [files::no_hook(), files::no_hook()];
+        let hooks = [files::no_hook(), files::no_hook(), files::no_hook()];
         Self::restore_with(config, recovery_key, given, agreed, now, fill, hooks)
     }
 
@@ -209,7 +216,7 @@ impl ResidentKeyHolder {
         agreed: ResidentRestoreCheckV1,
         now: WallTime,
         fill: Fill,
-        [hook, mark_hook]: [Hook; 2],
+        [hook, record_hook, mark_hook]: [Hook; 3],
     ) -> Result<ResidentRestoredV1> {
         let (state, lock) = enter(&config)?;
         let admitted = given.admit(&state, &config)?;
@@ -230,15 +237,60 @@ impl ResidentKeyHolder {
             };
             let checking_key = backup.signing_seed.checking_key();
             let content = restored(shared, copy, backup, now);
-            let file_key = Zeroizing::new(*given.new_file_key);
-            let mut holder = Self::held(config, state, lock, file_key, content.clone());
-            holder.hook = hook;
-            holder.persist(content).map(|()| ResidentRestoredV1 {
-                checking_key,
-                place_marked: mark_place(admitted.place, &admitted.directory, mark_hook),
-            })
+            let key_id = recovery_key.public_key().id();
+            record_of(&content.shared, key_id, given.receipt, now)
+                .and_then(|record| {
+                    let file_key = Zeroizing::new(*given.new_file_key);
+                    let mut holder = Self::held(config, state, lock, file_key, content.clone());
+                    holder.hook = hook;
+                    holder.write_restored(content, &record, record_hook)
+                })
+                .map(|()| ResidentRestoredV1 {
+                    checking_key,
+                    place_marked: mark_place(admitted.place, &admitted.directory, mark_hook),
+                })
         })
     }
+
+    /// Writes the record of a restore unfinished, then the key file, then
+    /// gives the record its name.
+    fn write_restored(
+        &mut self,
+        content: ResidentKeyFileV1,
+        record: &[u8],
+        mut hook: Hook,
+    ) -> Result<()> {
+        let name = self.names.record;
+        restore_record::begin(&self.directory, name, record, &mut hook)
+            .map_err(|_| ResidentKeyErrorV1::NotWritten)
+            .and_then(|()| self.persist(content))
+            .and_then(|()| {
+                files::keep(&self.directory, name, &mut hook)
+                    .map_err(|_| ResidentKeyErrorV1::RestoreNotFinished)
+            })
+    }
+}
+
+/// The bytes of the record of a restore.
+fn record_of(
+    shared: &ResidentSharedPartV1,
+    recovery_key_id: [u8; 32],
+    receipt: Option<ResidentReceiptTextV1>,
+    now: WallTime,
+) -> Result<Vec<u8>> {
+    ResidentRestoreRecordV1 {
+        holder: shared.holder,
+        file_id: shared.file_id,
+        number: shared.number,
+        time: now,
+        recovery_key_id,
+        receipt: receipt.map(|receipt| ResidentReceiptNoteV1 {
+            number: receipt.number,
+            time: receipt.time,
+        }),
+    }
+    .to_bytes()
+    .map_err(|_| ResidentKeyErrorV1::Refused)
 }
 
 /// The copy at a second place, and the open directory.

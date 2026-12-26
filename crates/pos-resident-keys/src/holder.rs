@@ -8,6 +8,7 @@ mod jobs;
 mod place;
 mod recovery;
 mod restore;
+mod restore_record;
 mod standing;
 mod unknown;
 
@@ -50,6 +51,7 @@ pub use jobs::{
     ResidentPlaceJobV1, ResidentPlaceSetUpV1,
 };
 pub use restore::{ResidentRestoreCheckV1, ResidentRestoreV1, ResidentRestoredV1};
+pub use restore_record::ResidentRestoreNoteV1;
 
 /// The ready keys made at once for one role.
 const BATCH: usize = 32;
@@ -71,6 +73,8 @@ type Fill = fn(&mut [u8]) -> std::result::Result<(), getrandom::Error>;
 struct Names {
     file: &'static str,
     lock: &'static str,
+    /// The record of the last restore.
+    record: &'static str,
     /// The copy and the mark, at the second place.
     copy: &'static str,
     mark: &'static str,
@@ -82,12 +86,14 @@ impl Names {
             ResidentHolderV1::Gateway => &Self {
                 file: "resident-keys.v1",
                 lock: "resident-keys.v1.lock",
+                record: "resident-keys.v1.restored",
                 copy: "resident-keys.v1.copy",
                 mark: "resident-keys.v1.place",
             },
             ResidentHolderV1::Inference => &Self {
                 file: "provenance-keys.v1",
                 lock: "provenance-keys.v1.lock",
+                record: "provenance-keys.v1.restored",
                 copy: "provenance-keys.v1.copy",
                 mark: "provenance-keys.v1.place",
             },
@@ -365,7 +371,8 @@ impl ResidentKeyHolder {
 
     /// The last file step of a start: the mark *just restored* goes. Only
     /// now is the holder started. Call it when all store changes of the start
-    /// have committed.
+    /// have committed. Before the mark goes, an unfinished restore record
+    /// that belongs to the file gets its name, and any other is removed.
     ///
     /// # Errors
     /// Returns [`ResidentKeyErrorV1::NotStarted`] before [`Self::begin_start`],
@@ -375,6 +382,8 @@ impl ResidentKeyHolder {
         if self.phase != Phase::Starting {
             return Err(ResidentKeyErrorV1::NotStarted);
         }
+        let record = self.names.record;
+        restore_record::settle(&self.directory, record, &self.content, &mut self.hook);
         let mut next = self.content.clone();
         next.host.just_restored = false;
         self.commit(next).map(|()| {
