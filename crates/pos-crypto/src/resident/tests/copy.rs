@@ -1,6 +1,7 @@
 use std::convert::Infallible;
 
 use ciborium::Value;
+use pos_core::ResidentHolderV1;
 use rand::rand_core::{TryCryptoRng, TryRng};
 use zeroize::Zeroizing;
 
@@ -15,7 +16,7 @@ use crate::resident::copy::{
 };
 use crate::resident::key_file::{encode_shared, ResidentSharedPartV1};
 use crate::resident::keys::{ResidentRecoveryKeyV1, ResidentSigningSeedV1};
-use crate::resident::{ResidentErrorV1, ResidentHolderV1};
+use crate::resident::ResidentErrorV1;
 
 const PUBLIC_RECOVERY_KEY: &str =
     "8f40c5adb68f25624ae5b214ea767a6ec94d829d3d7b5e1ad1ba6f3e2138285f";

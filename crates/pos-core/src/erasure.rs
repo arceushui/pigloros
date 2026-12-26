@@ -1723,7 +1723,9 @@ impl std::fmt::Display for ErasureErrorV1 {
 impl std::error::Error for ErasureErrorV1 {}
 
 /// A minimized digest reference; it never carries erased payload bytes.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Deserialize, serde::Serialize,
+)]
 pub struct ErasureReferenceV1([u8; 32]);
 
 impl ErasureReferenceV1 {
