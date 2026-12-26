@@ -64,6 +64,19 @@ fn the_mount_table_names_the_source_of_a_mount_id() {
 }
 
 #[test]
+fn the_names_of_a_mount_are_told_without_the_tables_escapes() {
+    let table = r"36 22 8:1 / /mnt/my\040disk\011a\012b rw - ext4 LABEL=my\040disk\134040 rw";
+    assert_eq!(
+        named_mount(table, 36),
+        Some(ResidentPlaceMountV1 {
+            source: "LABEL=my disk\\040".to_owned(),
+            mount_point: "/mnt/my disk\ta\nb".to_owned(),
+        })
+    );
+    assert_eq!(named_mount(table, 22), None);
+}
+
+#[test]
 fn a_directory_has_the_source_of_its_mount() -> TestResult {
     let directory = tempfile::tempdir()?;
     let open = files::open_directory(directory.path())?;

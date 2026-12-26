@@ -199,6 +199,7 @@ pub(super) fn switch_on(
     if let Err(busy @ ResidentKeyErrorV1::Busy) = &opened {
         return Err((*busy).into());
     }
+    let no_file = matches!(opened, Err(ResidentKeyErrorV1::Missing));
     let there = opened.ok().map(|holder| holder.facts());
     if there.as_ref().is_some_and(|facts| facts.just_restored) {
         return Err(ResidentCommandErrorV1::RestoreUnfinished);
@@ -211,7 +212,8 @@ pub(super) fn switch_on(
         let switched_on = !facts.assigns && there.as_ref().is_some_and(is_switched_on);
         return Ok(finished(&run, switched_on));
     }
-    if facts.noted {
+    // A file that is there is refused by the writing of a new one instead.
+    if facts.noted && no_file {
         return Err(ResidentCommandErrorV1::KeyFileNoted);
     }
     if !facts.identity {

@@ -74,6 +74,24 @@ fn mount_line(table: &str, mount_id: u64) -> Option<(&str, &str)> {
         .and_then(|(before, after)| before.split(' ').nth(4).zip(after.split(' ').nth(1)))
 }
 
+/// A field of the mount table, with its escapes of a space, a tab, a line
+/// end and a backslash undone. The backslash comes last.
+fn unescaped(field: &str) -> String {
+    field
+        .replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+}
+
+/// What a mount table says of a mount id, with the names as they are.
+fn named_mount(table: &str, mount_id: u64) -> Option<ResidentPlaceMountV1> {
+    mount_line(table, mount_id).map(|(mount_point, source)| ResidentPlaceMountV1 {
+        source: unescaped(source),
+        mount_point: unescaped(mount_point),
+    })
+}
+
 /// The mount id of an open directory and the mount table of the process.
 fn mount_table_of(directory: &OwnedFd) -> Option<(u64, String)> {
     let mask = StatxFlags::MNT_ID;
@@ -86,12 +104,7 @@ fn mount_table_of(directory: &OwnedFd) -> Option<(u64, String)> {
 
 /// What the mount table says of the file system of a directory.
 fn mount_of(directory: &OwnedFd) -> Option<ResidentPlaceMountV1> {
-    mount_table_of(directory).and_then(|(mount_id, table)| {
-        mount_line(&table, mount_id).map(|(mount_point, source)| ResidentPlaceMountV1 {
-            source: source.to_owned(),
-            mount_point: mount_point.to_owned(),
-        })
-    })
+    mount_table_of(directory).and_then(|(mount_id, table)| named_mount(&table, mount_id))
 }
 
 /// The source that the mount table names for the file system of a directory.
