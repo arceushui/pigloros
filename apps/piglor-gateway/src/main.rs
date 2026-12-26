@@ -141,7 +141,11 @@ fn main_with_args(args: &[String]) -> std::process::ExitCode {
         let credentials = std::env::var_os("CREDENTIALS_DIRECTORY");
         return resident_keys_command(&args[2..], credentials);
     }
-    match run_main(args) {
+    run_exit_code(run_main(args))
+}
+
+fn run_exit_code(result: Result<(), RunError>) -> std::process::ExitCode {
+    match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             handle_run_error(error.as_ref());
@@ -1420,6 +1424,17 @@ mod coverage_tests {
             .ok_or("an installation without credentials was accepted")?;
         assert_eq!(unavailable.to_string(), "credential unavailable");
         Ok(())
+    }
+
+    #[test]
+    fn a_run_ends_with_success_or_failure() {
+        let code = |result| format!("{:?}", super::run_exit_code(result));
+        let expected = |code: std::process::ExitCode| format!("{code:?}");
+        assert_eq!(code(Ok(())), expected(std::process::ExitCode::SUCCESS));
+        assert_eq!(
+            code(Err("refused".into())),
+            expected(std::process::ExitCode::FAILURE)
+        );
     }
 
     #[test]

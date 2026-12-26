@@ -439,12 +439,16 @@ fn gmp1_and_epf1_never_cross_decode() -> TestResult {
         assert!(
             pos_conformance::ExecutionProfileV1::from_canonical_cbor(compiled_bytes(id)).is_err()
         );
-        assert!(pos_conformance::host_verified_execution_profile_bytes_v1(id.as_str()).is_err());
+        for scope in [
+            pos_conformance::DeploymentScopeV1::Local,
+            pos_conformance::DeploymentScopeV1::AirGapped,
+        ] {
+            assert!(
+                pos_conformance::host_verified_execution_profile_bytes_v1(id.as_str(), scope)
+                    .is_err()
+            );
+        }
     }
-    assert!(
-        pos_conformance::host_verified_execution_profile_bytes_v1("deterministic-local-v1")
-            .is_err()
-    );
     Ok(())
 }
 
