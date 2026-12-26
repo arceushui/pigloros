@@ -209,17 +209,18 @@ impl ResidentKeyHolder {
     ) -> Result<ResidentStartedAgainV1> {
         next.shared.log = log_for_new_file(self.config.holder, old, store);
         let started = keep_assigned(&mut next, &store.keys);
-        let first = if next.host.backup.is_some() {
+        let backup = next.host.backup.is_some();
+        // Before the copy is sealed, which takes long for a file that long.
+        if backup && !first_copy_fits(next.encoded_len(), next.shared.keys.len()) {
+            return Err(ResidentKeyErrorV1::DeletionDoesNotFit);
+        }
+        let first = if backup {
             begin_first_copy(&mut next).map(Some)
         } else {
             stand_in(&mut next, now);
             Ok(None)
         };
         first.and_then(|first| {
-            let backup = next.host.backup.is_some();
-            if backup && !first_copy_fits(next.encoded_len(), next.shared.keys.len()) {
-                return Err(ResidentKeyErrorV1::DeletionDoesNotFit);
-            }
             self.persist(next).map(|()| {
                 // It tells of the old file, and counts as none if it stays.
                 drop(files::remove(&self.directory, self.names.record));
