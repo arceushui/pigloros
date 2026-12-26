@@ -1,17 +1,19 @@
 //! Writing and reading of the arrays of a key file.
 
-use pos_core::{EntityId, ErasureReferenceV1, EventId, Hash, TimelineId, WallTime};
+use pos_core::{
+    EntityId, ErasureReferenceV1, EventId, Hash, ResidentEndCauseV1, ResidentErasureClassV1,
+    TimelineId, WallTime,
+};
 use ulid::Ulid;
 
 use super::{
-    ResidentBackupV1, ResidentCopyNoteV1, ResidentDeletionV1, ResidentEndCauseV1,
-    ResidentErasureClassV1, ResidentFirstHeldV1, ResidentHostPartV1, ResidentKeyEntryV1,
-    ResidentLogEntryV1, ResidentReceiptNoteV1, ResidentSharedPartV1,
+    ResidentBackupV1, ResidentCopyNoteV1, ResidentDeletionV1, ResidentFirstHeldV1,
+    ResidentHostPartV1, ResidentKeyEntryV1, ResidentLogEntryV1, ResidentReceiptNoteV1,
+    ResidentSharedPartV1,
 };
 use crate::resident::keys::{ResidentKeyV1, ResidentRecoveryPublicKeyV1, ResidentSigningSeedV1};
 use crate::resident::{
-    encoded, read_id, read_list, read_magic, Cbor, Out, ResidentErrorV1, ResidentHolderV1,
-    ResidentRoleV1,
+    encoded, holder_of, read_id, read_list, read_magic, role_of, Cbor, Out, ResidentErrorV1,
 };
 
 const SHARED_MAGIC: [u8; 4] = *b"RKS1";
@@ -40,7 +42,7 @@ pub(super) fn write_shared(out: &mut Out, shared: &ResidentSharedPartV1) {
 pub(super) fn read_shared(reader: &mut Cbor<'_>) -> Result<ResidentSharedPartV1, ResidentErrorV1> {
     read_magic(reader, 9, SHARED_MAGIC)?;
     Ok(ResidentSharedPartV1 {
-        holder: ResidentHolderV1::from_code(reader.unsigned()?)?,
+        holder: holder_of(reader.unsigned()?)?,
         file_id: read_id(reader)?,
         number: reader.unsigned()?,
         keys: read_keys(reader)?,
@@ -150,7 +152,7 @@ fn read_keys(reader: &mut Cbor<'_>) -> Result<Vec<ResidentKeyEntryV1>, ResidentE
     read_list(reader, usize::MAX, |reader| {
         reader.fixed_array(3)?;
         let id = reader.bytes()?;
-        let role = ResidentRoleV1::from_code(reader.unsigned()?)?;
+        let role = role_of(reader.unsigned()?)?;
         ResidentKeyV1::new(id, reader.bytes()?).map(|key| ResidentKeyEntryV1 { role, key })
     })
 }
@@ -221,10 +223,7 @@ fn write_entry(out: &mut Out, entry: &ResidentLogEntryV1) {
             out.byte_string(&grant_timeline.inner().to_bytes());
             out.byte_string(&grant_event.inner().to_bytes());
             out.byte_string(grant_digest.as_bytes());
-            out.unsigned(match cause {
-                ResidentEndCauseV1::Revoked => 0,
-                ResidentEndCauseV1::RanOut => 1,
-            });
+            out.unsigned(u64::from(cause.code()));
         }
         ResidentDeletionV1::RetentionEnded { room, key_ids } => {
             head(out, 5, RETENTION_ENDED);
@@ -243,10 +242,7 @@ fn write_entry(out: &mut Out, entry: &ResidentLogEntryV1) {
             write_ids(out, key_ids);
             out.byte_string(&erasure_id.to_bytes());
             out.byte_string(&request_digest.digest());
-            out.unsigned(match class {
-                ResidentErasureClassV1::PrivateSubjectData => 0,
-                ResidentErasureClassV1::ConsentedSharedData => 1,
-            });
+            out.unsigned(u64::from(class.code()));
         }
     }
 }
@@ -280,11 +276,8 @@ fn read_permission_ended(reader: &mut Cbor<'_>) -> Result<ResidentDeletionV1, Re
     let grant_timeline = TimelineId::from_ulid(read_ulid(reader)?);
     let grant_event = EventId::from_ulid(read_ulid(reader)?);
     let grant_digest = Hash::from_bytes(reader.bytes()?);
-    let cause = match reader.unsigned()? {
-        0 => Ok(ResidentEndCauseV1::Revoked),
-        1 => Ok(ResidentEndCauseV1::RanOut),
-        _ => Err(ResidentErrorV1::InvalidField),
-    }?;
+    let cause =
+        ResidentEndCauseV1::from_code(reader.unsigned()?).ok_or(ResidentErrorV1::InvalidField)?;
     Ok(ResidentDeletionV1::PermissionEnded {
         room,
         person,
@@ -306,11 +299,8 @@ fn read_erasure(reader: &mut Cbor<'_>) -> Result<ResidentDeletionV1, ResidentErr
     let key_ids = read_ids(reader)?;
     let erasure_id = read_ulid(reader)?;
     let request_digest = ErasureReferenceV1::from_digest(reader.bytes()?);
-    let class = match reader.unsigned()? {
-        0 => Ok(ResidentErasureClassV1::PrivateSubjectData),
-        1 => Ok(ResidentErasureClassV1::ConsentedSharedData),
-        _ => Err(ResidentErrorV1::InvalidField),
-    }?;
+    let class = ResidentErasureClassV1::from_code(reader.unsigned()?)
+        .ok_or(ResidentErrorV1::InvalidField)?;
     Ok(ResidentDeletionV1::Erasure {
         person,
         key_ids,
