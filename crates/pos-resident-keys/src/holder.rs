@@ -64,6 +64,10 @@ const LOW: usize = 16;
 const MAX_BYTES_WITH_NEW_KEY: usize = 16_777_216;
 /// No log entry is written past this size, unless the file doesn't get longer.
 const MAX_BYTES_WITH_NEW_ENTRY: usize = 58_720_256;
+/// What the first confirmed copy of a new file with a backup adds to it at
+/// most, besides the id of each key that the copy holds: its own notes, and a
+/// note of a copy begun for each of many restarts before it is confirmed.
+const FIRST_COPY_BYTES: usize = 4_096;
 /// How long an entry stays after a confirmed copy first held it: 365 days.
 const KEPT_MICROS: u64 = 31_536_000_000_000;
 
@@ -951,6 +955,13 @@ const fn key_count(content: &ResidentKeyFileV1) -> usize {
 
 const fn key_fits(keys: usize, bytes: usize) -> bool {
     keys <= MAX_RESIDENT_KEYS && bytes <= MAX_BYTES_WITH_NEW_KEY
+}
+
+/// Whether a new file with a backup, of this length and with this many keys
+/// for the copy, can still note its first confirmed copy. Without that no
+/// deletion would ever be final.
+const fn first_copy_fits(bytes: usize, keys: usize) -> bool {
+    bytes + 17 * keys + FIRST_COPY_BYTES <= MAX_RESIDENT_KEY_FILE_BYTES
 }
 
 const fn entry_fits(before: usize, after: usize) -> bool {

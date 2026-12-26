@@ -1,0 +1,98 @@
+//! The largest key file that starting again writes with a backup, and that its
+//! first copy can still be confirmed and restored.
+
+use super::copy::{copy, look, place, placed, with_place};
+use super::*;
+use crate::{ResidentRestoreCheckV1, ResidentRestoreV1};
+
+/// The longest file for two keys in the copy: 64 MiB, less 17 bytes for each
+/// key and 4,096.
+const LARGEST: u64 = 67_108_864 - 2 * 17 - 4_096;
+/// The key ids of the file that the lengths are measured with: enough that
+/// every length before them is written as it is for millions.
+const MEASURED: u32 = 70_000;
+/// Times whose encodings are this many bytes longer than that of the time 1.
+const LONGER: [(u64, u64); 5] = [(8, 1 << 32), (4, 1 << 16), (2, 1 << 8), (1, 24), (0, 1)];
+
+/// An entry that names `keys` key ids, and four small ones whose times make
+/// the log `extra` bytes longer, at most 16.
+fn long_log(keys: u32, mut extra: u64) -> Vec<ResidentLogEntryV1> {
+    let entry = |time: u64, key_ids| ResidentLogEntryV1 {
+        number: 1,
+        time: WallTime::from_micros(time),
+        deletion: retention(key_ids),
+    };
+    let mut log = vec![entry(1, countless(keys))];
+    for small in 0..4 {
+        let (bytes, time) = LONGER
+            .into_iter()
+            .find(|(bytes, _)| *bytes <= extra)
+            .unwrap_or((0, 1));
+        extra -= bytes;
+        log.push(entry(time, vec![[0xf0 + small; 16]]));
+    }
+    log
+}
+
+#[test]
+fn the_largest_new_file_takes_its_first_copy_and_a_longer_one_is_refused() -> TestResult {
+    let state = state()?;
+    let place = place()?;
+    let mut holder = with_place(&state, &place)?;
+    let kept = [
+        handed_out(&mut holder, ROOM)?,
+        handed_out(&mut holder, MEMORY)?,
+    ];
+    let store = store_with(kept.map(active).to_vec());
+    let length = || fs::metadata(key_path(&state)).map(|found| found.len());
+
+    // A small file gives the length of everything but the key ids.
+    holder.content.shared.log = long_log(MEASURED, 0);
+    holder.start_again(&store, 0, now())?;
+    let measured = length()?;
+    let log_of = |wanted: u64| -> std::result::Result<_, std::num::TryFromIntError> {
+        let more = wanted - measured;
+        u32::try_from(more / 17).map(|ids| long_log(MEASURED + ids, more % 17))
+    };
+
+    let before = fs::read(key_path(&state))?;
+    holder.content.shared.log = log_of(LARGEST + 1)?;
+    assert_eq!(
+        holder.start_again(&store, 0, now()),
+        Err(ResidentKeyErrorV1::DeletionDoesNotFit)
+    );
+    assert_eq!(fs::read(key_path(&state))?, before);
+
+    holder.content.shared.log = log_of(LARGEST)?;
+    holder.start_again(&store, 0, now())?;
+    assert_eq!(length()?, LARGEST);
+    assert_eq!(holder.content.shared.log.len(), 5);
+
+    // Each time the holder is opened again it has lost the sealed copy, and
+    // the next one adds another note of a copy that was begun.
+    holder.phase = Phase::Started;
+    for _ in 0..3 {
+        holder.copies = Copies::default();
+        let looked = look(&mut holder, now())?;
+        holder.prepare_copy(&looked, now())?.ok_or("no job")?;
+    }
+    assert_eq!(holder.content.host.begun_copies.len(), 4);
+    copy(&mut holder, now())?.ok_or("not confirmed")?;
+    assert!(holder.content.host.begun_copies.is_empty());
+    assert_eq!(holder.status().deletions_not_final, 0);
+    let checking_key = holder.status().checking_key.ok_or("no checking key")?;
+    drop(holder);
+
+    fs::remove_file(key_path(&state))?;
+    let given = ResidentRestoreV1 {
+        new_file_key: &[0xd2; 32],
+        checking_key,
+        receipt: None,
+        noted: &[],
+        present_file_key: None,
+    };
+    let settings = placed(&state, place.path());
+    let agreed = ResidentRestoreCheckV1::default();
+    ResidentKeyHolder::restore(settings, &recovery_key(7)?, &given, agreed, now())?;
+    Ok(())
+}

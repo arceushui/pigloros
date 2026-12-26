@@ -702,18 +702,6 @@ fn add_long_entry(holder: &mut ResidentKeyHolder, key_ids: Vec<[u8; 16]>) {
 }
 
 #[test]
-fn starting_again_keeps_every_entry_up_to_the_largest_key_file() -> TestResult {
-    let state = state()?;
-    let mut holder = created(&state, false)?;
-    // Just past the bound for a new entry, and within that of the file.
-    add_long_entry(&mut holder, countless(3_460_000));
-    holder.start_again(&store_with(Vec::new()), 0, now())?;
-    assert_eq!(holder.content.shared.log.len(), 1);
-    assert!(fs::metadata(key_path(&state))?.len() > 58_720_256);
-    Ok(())
-}
-
-#[test]
 fn a_log_that_no_key_file_can_hold_refuses_starting_again() -> TestResult {
     // The file is refused by its length before its key ids are read, so
     // they need not differ.

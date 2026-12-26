@@ -2,6 +2,7 @@
 //! crashes.
 
 mod again;
+mod bound;
 mod copy;
 mod file;
 mod keys;
