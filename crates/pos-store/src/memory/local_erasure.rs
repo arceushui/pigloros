@@ -235,8 +235,11 @@ impl MemoryStore {
             })
             .ok_or(ErasureErrorV1::KeyDestructionFailed)
             .and_then(|registry| {
-                self.save_key_registry(&registry)
+                // A person key's row changes with its record.
+                self.resident_person_row_completed(request.identity)
                     .ok()
+                    .and_then(|records| self.save_key_registry(&registry).ok().map(|()| records))
+                    .map(|records| self.resident_records = records)
                     .ok_or(ErasureErrorV1::KeyDestructionFailed)
             })
     }
