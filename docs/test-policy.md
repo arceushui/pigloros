@@ -268,10 +268,10 @@ Hosted measurements of the thread cap and the archive split, on the 4-vCPU,
 | 3 | 741 s | 806 s |
 | 4 | 694 s, 694 s | 777 s, 824 s |
 
-No test failed at any count, peak memory plus swap stayed under 3 GB, and the
-LSan report check passed. Two vCPUs share a core, so four threads gain 14% to
-25% rather than halving the time. Runs on different runners vary by more than
-that, so compare thread counts only within one runner.
+No test failed at any count, and the LSan report check passed. Two vCPUs share
+a core, so four threads gain 14% to 25% rather than halving the time. Runs on
+different runners vary by more than that, so compare thread counts only within
+one runner.
 
 Unpacking is bounded by disk writes: the 7.7 GB archive expands to 40.6 GB,
 `zstd` alone decompresses it in 36 s, and extraction took between 2 and 4.5
@@ -281,6 +281,12 @@ level 9 but takes 242 s instead of 99 s to compress on the build runner.
 Compressed debug sections halve the unpacked size without changing the
 compressed one; they would need a linker flag and a new proof that the
 sanitizer's reports still resolve.
+
+With the split by package the `remainder-1` archive is 1.0 GB and unpacks in 11
+to 24 s; the `remainder-2` archive is 6.6 GB and unpacks in 169 to 217 s. Four
+hosted runs of each shard at four threads passed all 9,922 and 6,873 tests,
+with test times of 812 to 1,360 s and 745 to 940 s depending on the runner.
+Peak memory plus swap stayed under 4.6 GB in the three of each that recorded it.
 
 The ASan nextest commands pin cargo-nextest 0.9.146, disable user
 configuration, and ignore any profile default filter. Repository
