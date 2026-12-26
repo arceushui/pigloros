@@ -24,7 +24,7 @@ The other conditions in ADR-097 and ADR-110 are tracked on #1619 and #1438.
 ## 2. Builds
 
 ```bash
-cargo build --locked -p piglor-gateway --features test-support
+cargo build --locked -p piglor-gateway --features test-support,pos-local-erasure-loader/hand-built-credentials
 cargo build --locked -p piglor-owner --features test-support
 ```
 
