@@ -418,18 +418,25 @@ Run this once on a new host, before `provision-local-erasure`:
 1. Install the release trust credential as
    `/etc/credstore.encrypted/pigloros.release-trust.cred`. Its `genesis_digest` is the BLAKE3
    digest of the genesis TPS1.
-2. Copy the genesis TPS1 (epoch 1, no predecessor, signed by the release operator key) to
+2. Create the state directory, which systemd otherwise creates only when a unit first starts:
+   `install -d -o pigloros -g pigloros -m 0700 /var/lib/pigloros`.
+3. Copy the genesis TPS1 (epoch 1, no predecessor, signed by the release operator key) to
    `/var/lib/pigloros/trust-policy-genesis.tps1`, readable by the `pigloros` service user.
-3. Run `systemctl start piglor-gateway-trust-state-provision.service` and check that it succeeded.
+4. Run `systemctl start piglor-gateway-trust-state-provision.service` and check that it succeeded.
 
 The command creates `/var/lib/pigloros/trust-state.db` with mode `0600`, and on an Air-Gapped
 deployment records the current time as the UTC high-water mark. A genesis TPS1 that is expired, or
 within the Air-Gapped drift margin of its expiry, is refused; sign one with a later expiry and pin
-its digest in the credential. An existing store is refused and never changed, as is a leftover
-`trust-state.db-wal` or `trust-state.db-journal` of an earlier store, which `SQLite` would replay
-into the new one; move the whole earlier store away only if you mean to discard its revocations.
-A refused or failed run leaves no store, so it needs no cleanup before the next one. A run killed
-outright can leave a hidden `.trust-state-*` directory in `/var/lib/pigloros`; it is safe to delete.
+its digest in the credential. An existing store is refused and never changed. A leftover
+`trust-state.db-wal` or `trust-state.db-journal` without a store is refused too, because `SQLite`
+would replay it into the new one; move the whole earlier store away only if you mean to discard its
+revocations.
+
+A refused run creates no store, and a failed or killed run normally leaves none, so it can simply be
+run again. The complete store can nevertheless exist when the final directory sync or the success
+report write failed, or the run was killed after the store was put in place. A rerun then answers
+`deployment trust state is already provisioned`, which means the store is there. A killed run can
+also leave a hidden `.trust-state-*` directory in `/var/lib/pigloros`; it is safe to delete.
 
 #### Serving with the Local erasure authority
 
@@ -447,9 +454,11 @@ three Fork-admission credentials when `--require-local-fork-authority` is also g
 
 Both serve modes read the installed TPS1 from the trust state store at
 `/var/lib/pigloros/trust-state.db` through the same loader as `provision-local-erasure`; an
-Air-Gapped deployment seeds that store with its bundled TPS1 through `provision-trust-state`. Under the store lock and before the
-erasure host opens, the Gateway checks the bundle against the TPS1, this binary's policy and
-executor, the store's Local Principal and erasure identity and the key registry. Any credential,
+Air-Gapped deployment seeds that store with its bundled genesis TPS1 through
+`provision-trust-state`, then installs any successor with `advance-trust-policy`. Under the store
+lock and before the erasure host opens, the Gateway checks the bundle against the TPS1, this
+binary's policy and executor, the store's Local Principal and erasure identity and the key
+registry. Any credential,
 trust, store or bundle error refuses startup with a payload-free reason; the Gateway never falls
 back to the closed erasure authority when the flag is given. Without the flag (and on a Memory
 store, which the flag refuses, or a non-Linux build) the Gateway composes the closed erasure

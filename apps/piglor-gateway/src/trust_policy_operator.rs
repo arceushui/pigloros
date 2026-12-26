@@ -67,7 +67,7 @@ pub enum TrustPolicyOperatorErrorV1 {
          the release trust credential and run the command again"
     )]
     GenesisExpired,
-    #[error("the trust state store is not confirmed as created: {0}")]
+    #[error("{0}. This run did not confirm that it created the trust state store")]
     NotProvisioned(TrustPolicyRegistryErrorV1),
     #[error("the trust clock reset is not confirmed: {0}")]
     NotReset(TrustPolicyRegistryErrorV1),

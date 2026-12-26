@@ -219,6 +219,9 @@ pub enum TrustPolicyRegistryErrorV1 {
     MissingState,
     #[error("deployment trust state is already provisioned")]
     AlreadyProvisioned,
+    /// A journal of a store that is no longer there is beside the new path.
+    #[error("a leftover -wal or -journal file of an earlier deployment trust state store exists")]
+    LeftoverJournal,
     #[error("deployment trust state is corrupt")]
     CorruptState,
     #[error("TPS1 epoch or predecessor is stale")]
@@ -291,8 +294,9 @@ impl DeploymentTrustPolicyRegistryV1 {
     /// # Errors
     /// Rejects a non-genesis or incorrectly signed record, wrong release
     /// anchor, nonzero global position, an unreadable or passed expiry, a
-    /// clock before the Unix epoch, an existing file at `path` or a leftover
-    /// `SQLite` journal beside it, and a failed write. A refusal or failure
+    /// clock before the Unix epoch, an existing entry at `path` or a leftover
+    /// `SQLite` journal beside it, and a failed write. The existing entry and
+    /// the journal are refused before the expiry is checked. A refusal or failure
     /// leaves no store and changes no existing file. The one exception is a
     /// failed sync of the directory after the complete store is in place,
     /// which is reported as unavailable storage.
@@ -319,7 +323,8 @@ impl DeploymentTrustPolicyRegistryV1 {
         {
             return Err(TrustPolicyRegistryErrorV1::InvalidGenesis);
         }
-        require_global_position(&snapshot)?;
+        // An existing store is reported as such, whatever the new TPS1's expiry.
+        require_global_position(&snapshot).and_then(|()| refuse_existing_state(path))?;
         let expiry = readable_expiry(&snapshot)?;
         // A new store has no mark to compare; it keeps the one a successful
         // advance would store now.
@@ -751,7 +756,6 @@ fn publish_new_state(
     let staging = directory.join(format!(".trust-state-{}", ulid::Ulid::generate()));
     crate::protected_sqlite_namespace::refuse_reserved_database_path(path)
         .map_err(storage_unavailable)
-        .and_then(|()| refuse_leftover_journals(path))
         .and_then(|()| {
             std::fs::DirBuilder::new()
                 .mode(0o700)
@@ -770,16 +774,21 @@ fn publish_new_state(
         })
 }
 
-/// `SQLite` would replay a journal left beside `path` into the new store.
-fn refuse_leftover_journals(path: &Path) -> Result<(), TrustPolicyRegistryErrorV1> {
-    let leftover = ["-wal", "-journal"].into_iter().any(|suffix| {
+/// Refuse an entry at `path`, a dangling link included, or a journal beside
+/// it, which `SQLite` would replay into a new store.
+fn refuse_existing_state(path: &Path) -> Result<(), TrustPolicyRegistryErrorV1> {
+    let exists = |suffix: &str| {
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);
         std::fs::symlink_metadata(name).is_ok()
-    });
-    (!leftover)
-        .then_some(())
-        .ok_or(TrustPolicyRegistryErrorV1::AlreadyProvisioned)
+    };
+    if exists("") {
+        Err(TrustPolicyRegistryErrorV1::AlreadyProvisioned)
+    } else if exists("-wal") || exists("-journal") {
+        Err(TrustPolicyRegistryErrorV1::LeftoverJournal)
+    } else {
+        Ok(())
+    }
 }
 
 /// Link the complete `staged` file to `path`, which must not exist, and sync
@@ -1093,6 +1102,10 @@ mod tests {
             (
                 TrustPolicyRegistryErrorV1::AlreadyProvisioned,
                 "deployment trust state is already provisioned",
+            ),
+            (
+                TrustPolicyRegistryErrorV1::LeftoverJournal,
+                "a leftover -wal or -journal file of an earlier deployment trust state store exists",
             ),
             (
                 TrustPolicyRegistryErrorV1::CorruptState,
@@ -2282,11 +2295,18 @@ mod tests {
     }
 
     #[test]
-    fn an_existing_store_or_leftover_journal_is_refused_unchanged(
+    fn an_existing_entry_or_leftover_journal_is_refused_unchanged(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let snapshot = fixture_snapshot()?;
         let genesis = signed(snapshot.clone())?;
-        for name in ["trust.db", "trust.db-wal", "trust.db-journal"] {
+        for (name, expected) in [
+            ("trust.db", TrustPolicyRegistryErrorV1::AlreadyProvisioned),
+            ("trust.db-wal", TrustPolicyRegistryErrorV1::LeftoverJournal),
+            (
+                "trust.db-journal",
+                TrustPolicyRegistryErrorV1::LeftoverJournal,
+            ),
+        ] {
             let directory = tempfile::tempdir()?;
             std::fs::write(directory.path().join(name), b"kept")?;
             assert_eq!(
@@ -2295,12 +2315,43 @@ mod tests {
                     &release(&snapshot, &genesis),
                     &genesis
                 ),
-                Err(TrustPolicyRegistryErrorV1::AlreadyProvisioned),
+                Err(expected),
                 "{name}"
             );
             assert_eq!(std::fs::read(directory.path().join(name))?, b"kept");
             assert_eq!(entries(directory.path())?, [name]);
         }
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("trust.db");
+        std::os::unix::fs::symlink(directory.path().join("absent"), &path)?;
+        assert_eq!(
+            DeploymentTrustPolicyRegistryV1::provision_explicit(
+                &path,
+                &release(&snapshot, &genesis),
+                &genesis
+            ),
+            Err(TrustPolicyRegistryErrorV1::AlreadyProvisioned)
+        );
+        assert_eq!(entries(directory.path())?, ["trust.db"]);
+        Ok(())
+    }
+
+    #[test]
+    fn an_existing_store_is_reported_before_a_passed_genesis(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, path, snapshot, genesis, _) = provisioned()?;
+        let original = std::fs::read(&path)?;
+        let passed = readable_expiry(&snapshot)? + 1;
+        assert_eq!(
+            DeploymentTrustPolicyRegistryV1::provision_at(
+                &path,
+                &release(&snapshot, &genesis),
+                &genesis,
+                passed
+            ),
+            Err(TrustPolicyRegistryErrorV1::AlreadyProvisioned)
+        );
+        assert_eq!(std::fs::read(&path)?, original);
         Ok(())
     }
 

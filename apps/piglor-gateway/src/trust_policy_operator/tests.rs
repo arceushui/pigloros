@@ -116,8 +116,8 @@ fn provisioning_creates_the_store_once_from_the_genesis() -> TestResult {
     );
     let before = std::fs::read(&state)?;
     let refused = refusal(run(&command, &fixture.credentials, &state))?;
-    assert!(refused.contains("not confirmed as created"));
     assert!(refused.contains("already provisioned"));
+    assert!(refused.contains("did not confirm"));
     assert_eq!(std::fs::read(&state)?, before);
     Ok(())
 }
