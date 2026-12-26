@@ -513,11 +513,24 @@ fn the_parent_cut_digest_comes_from_the_frontier() {
     assert_eq!(other.resume(), Err(UNEXPLAINED));
 }
 
+/// Run `statements` on the file of a committed `SQLite` member, then resume
+/// generation `generation` of it.
+fn resumed_after(statements: &str, generation: u64) -> Result<ForkedMemberV1, ResumeRefusalV1> {
+    let (_directory, path) = store_file();
+    let sources = Sources::on(fork_host(StoreConfig::Sqlite { path: path.clone() }));
+    let mut resumable = Resumable::on(committed(sources, fork_request()), |_| {}, 14);
+    while_closed(&mut resumable.fixture.sources, &path, fork_host, |file| {
+        let connection = must(rusqlite::Connection::open(file));
+        must(connection.execute_batch(statements));
+    });
+    resumable.at.generation = generation;
+    resumable.resume()
+}
+
 #[test]
 fn a_generation_without_a_receipt_is_corrupt() {
-    let mut resumable = Resumable::changed(|_| {});
-    resumable.at.generation = 2;
-    assert_eq!(resumable.resume(), Err(CORRUPT));
+    let statements = "UPDATE counterfactual_forks SET generation = 2";
+    assert_eq!(resumed_after(statements, 2), Err(CORRUPT));
 }
 
 #[test]
@@ -582,16 +595,9 @@ fn a_resumed_member_still_has_its_pre_fork_check() {
 
 #[test]
 fn a_failed_read_that_may_pass_writes_nothing() {
-    let (_directory, path) = store_file();
-    let sources = Sources::on(fork_host(StoreConfig::Sqlite { path: path.clone() }));
-    let mut resumable = Resumable::on(committed(sources, fork_request()), |_| {}, 14);
-    while_closed(&mut resumable.fixture.sources, &path, fork_host, |file| {
-        let statements = "DROP TRIGGER counterfactual_artifacts_immutable;
-             UPDATE counterfactual_artifacts SET artifact_bytes = 7;";
-        let connection = must(rusqlite::Connection::open(file));
-        must(connection.execute_batch(statements));
-    });
-    assert_eq!(resumable.resume(), Err(ResumeRefusalV1::Unread));
+    let statements = "DROP TRIGGER counterfactual_artifacts_immutable;
+         UPDATE counterfactual_artifacts SET artifact_bytes = 7;";
+    assert_eq!(resumed_after(statements, 1), Err(ResumeRefusalV1::Unread));
 }
 
 #[test]
