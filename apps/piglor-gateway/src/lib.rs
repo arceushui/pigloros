@@ -566,7 +566,8 @@ mod coverage_tests {
             pos_conformance::draft_execution_profile_bytes_v1("deterministic-air-gapped-v1")
                 .test_ok();
         pos_runtime::install_test_host_execution_profile_v1(
-            "deterministic-local-v1",
+            "live-local-v1",
+            pos_conformance::DeploymentScopeV1::Local,
             table_bytes.clone(),
         );
         let configuration = CountedGatewayConfiguration::new(vec![EntityId::new()]);
@@ -575,7 +576,7 @@ mod coverage_tests {
             .register_from_host_catalogue_entry(
                 &HostCatalogueEntryV1::<CountedGatewayConfiguration>::gateway(),
                 &configuration,
-                "deterministic-local-v1",
+                "live-local-v1",
             )
             .test_ok();
         assert!(registry.composition().plugins[0].pin.is_some());
