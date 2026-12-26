@@ -6187,6 +6187,20 @@ impl ErasureReadSenderV1<'_> {
             .map_store_error()
     }
 
+    /// Return where `seq` cuts one Timeline's factual Ticks.
+    ///
+    /// # Errors
+    /// Returns only payload-free host errors.
+    pub fn cut_tick_at(
+        &mut self,
+        timeline: TimelineId,
+        seq: Seq,
+    ) -> Result<pos_core::FactualCutV1, ErasureHostErrorV1> {
+        self.host.ensure_generation(self.generation)?;
+        let store = self.host.store.host_store_ref();
+        pos_core::FactualPrefixReadPortV1::cut_tick_at(store, timeline, seq).map_store_error()
+    }
+
     /// Load the durable signing registry under the installed inventory
     /// generation.
     ///
@@ -13133,6 +13147,10 @@ mod tests {
         );
         assert_eq!(
             reader.key_registry(),
+            Err(ErasureHostErrorV1::StaleGeneration)
+        );
+        assert_eq!(
+            reader.cut_tick_at(root.id(), Seq::ZERO),
             Err(ErasureHostErrorV1::StaleGeneration)
         );
     }

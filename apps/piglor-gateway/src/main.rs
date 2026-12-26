@@ -48,6 +48,8 @@ use piglor_gateway::profile_serve::{
     start_owner_store_gateway, ProfileServeInputsV1, ProfileServedV1,
 };
 use piglor_gateway::receipt_maintenance::{hold_action_admission, spawn_receipt_maintenance};
+#[cfg(target_os = "linux")]
+use piglor_gateway::startup::bind_with_counterfactual_worker;
 use piglor_gateway::startup::{
     announce_listening, bound_router, open_recovered_erasure_host, shutdown_or_stale,
     stale_binding_exit, stop_after_bind_failure, GatewayHostStoreV1,
@@ -1166,8 +1168,15 @@ async fn serve_gateway(
         ),
         mode,
     );
-    let listener = match tokio::net::TcpListener::bind(addr).await {
-        Ok(listener) => listener,
+    #[cfg(target_os = "linux")]
+    let bound = bind_with_counterfactual_worker(&gateway, &erasure, mode).await;
+    // A build without the counterfactual executor has no worker to start.
+    #[cfg(not(target_os = "linux"))]
+    let bound = tokio::net::TcpListener::bind(addr)
+        .await
+        .map(|listener| (listener, ()));
+    let (listener, worker) = match bound {
+        Ok(started) => started,
         Err(error) => return stop_after_bind_failure(&gateway, error).await,
     };
     // The Local erasure driver and the receipt maintenance run once the
@@ -1178,6 +1187,10 @@ async fn serve_gateway(
     let serve_result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_or_stale(shutdown, mode))
         .await;
+    #[cfg(target_os = "linux")]
+    worker.stop().await;
+    #[cfg(not(target_os = "linux"))]
+    let () = worker;
     driver.stop().await;
     maintenance.stop().await;
     let shutdown_result = gateway.shutdown().await;
