@@ -227,6 +227,13 @@ fn a_destruction_takes_both_through_both_states_and_a_replay_changes_nothing() -
         assigned(&mut *store)?;
         let early = store.finish_resident_person_key_destruction(KEY);
         assert_eq!(early, Err(NoDestructionReason), "{name}");
+        // An erasure that the store doesn't hold covers no key.
+        let erasure = ResidentPersonDestructionV1::Erasure {
+            request: ErasureReferenceV1::from_digest([6; 32]),
+            authorization: hash(9),
+        };
+        let unknown = store.begin_resident_person_key_destruction(KEY, erasure);
+        assert_eq!(unknown, Err(NoDestructionReason), "{name}");
 
         store.begin_resident_person_key_destruction(KEY, logged(hash(9)))?;
         let reason = Some(ResidentDestructionReasonV1::LogEntry(hash(9)));
@@ -241,6 +248,9 @@ fn a_destruction_takes_both_through_both_states_and_a_replay_changes_nothing() -
         store.begin_resident_person_key_destruction(KEY, logged(hash(9)))?;
         assert_eq!(snapshot(&*store)?, before, "{name}");
         let other = store.begin_resident_person_key_destruction(KEY, logged(hash(8)));
+        assert_eq!(other, Err(Conflict), "{name}");
+        // The same authorization under another reason.
+        let other = store.begin_resident_person_key_destruction(KEY, erasure);
         assert_eq!(other, Err(Conflict), "{name}");
 
         store.finish_resident_person_key_destruction(KEY)?;

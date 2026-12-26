@@ -492,6 +492,7 @@ fn what_is_noted_as_logged_is_not_written_again() -> TestResult {
     let (mut facts, mut store) = unfinished()?;
     facts.keys.clear();
     store.keys = vec![row(2, memory(0x66, 1), ResidentKeyStateV1::Destroyed)];
+    store.person_records.clear();
     store.erasures[0].logged = true;
     store.ended_grants[0].logged = true;
     let plan = plan(facts, &store)?;
