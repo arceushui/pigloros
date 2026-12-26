@@ -8,24 +8,33 @@
 //! piglor-gateway resident-keys add-second-place <database> <second-place>
 //! piglor-gateway resident-keys enter-check-code <database> <check-code>
 //! piglor-gateway resident-keys change-recovery-key <database> <recovery-public-key>
+//! piglor-gateway resident-keys make-recovery-key <public-key-file>
+//! piglor-gateway resident-keys open-copy <copy-file> <checking-key>
 //! ```
 //!
-//! Each runs on the host, under its own systemd unit, whose credential
-//! directory holds the file key; `switch-on` may also find the old file key
-//! there. They take the key file's lock, so all but `status` need the Gateway
-//! stopped. No command shows a resident key.
+//! The last two run on an offline machine, on a terminal. The others run on
+//! the host, each under its own systemd unit, whose credential directory
+//! holds the file key; `switch-on` may also find the old file key there.
+//! They take the key file's lock, so all but `status` need the Gateway
+//! stopped. No command shows a resident key, and the private recovery key is
+//! only shown when it is made and only typed with the echo off.
 
 mod credentials;
+mod offline;
 pub mod status_file;
 mod stopped;
+pub mod terminal;
 
 use std::path::{Path, PathBuf};
 
 use pos_core::{ResidentHolderV1, WallTime};
 use pos_crypto::resident::keys::ResidentRecoveryPublicKeyV1;
-use pos_crypto::resident::text::ResidentCheckCodeTextV1;
+use pos_crypto::resident::text::{ResidentCheckCodeTextV1, ResidentSignerTextV1};
+use pos_crypto::resident::ResidentErrorV1;
 use pos_resident_keys::{ResidentKeyErrorV1, ResidentStartRefusalV1};
 use thiserror::Error;
+
+use crate::resident_keys::terminal::ResidentTerminalV1;
 
 /// Where the Gateway keeps its key file.
 pub const RESIDENT_STATE_DIRECTORY: &str = "/var/lib/pigloros";
@@ -42,7 +51,9 @@ const USAGE: &str = "Usage: piglor-gateway resident-keys <command>. Paths are ab
   set-up-backup <database> <recovery-public-key> <second-place>
   add-second-place <database> <second-place>
   enter-check-code <database> <check-code>
-  change-recovery-key <database> <recovery-public-key>";
+  change-recovery-key <database> <recovery-public-key>
+  make-recovery-key <public-key-file>   (on an offline machine)
+  open-copy <copy-file> <checking-key>  (on an offline machine)";
 
 /// A refused or failed command. Each message says what to do next, and none
 /// holds a key, a check code, a path or an id.
@@ -58,6 +69,8 @@ pub enum ResidentCommandErrorV1 {
     PublicKeyText,
     #[error("That isn't a check code of the Gateway. Type the pgcheck1 text that open-copy showed for the Gateway's copy.")]
     CheckCodeText,
+    #[error("That isn't a checking key. Give the pgsigner1 text that was shown when the backup was set up.")]
+    CheckingKeyText,
     #[error("There is no resident key credential, so the key file can't be opened. If keys were never switched on, switch them on first. If the credential is lost, restore the key file or start again.")]
     NoCredential,
     #[error("The resident key credential is refused. It has to be the private 32-byte credential of this command's unit. Run the command through its script.")]
@@ -86,6 +99,28 @@ pub enum ResidentCommandErrorV1 {
     NoStatus,
     #[error("The key file is in use and the status file can't be read. Try again.")]
     StatusDamaged,
+    #[error("This command needs a terminal for its input and output. Run it in a terminal on the offline machine.")]
+    NoTerminal,
+    #[error("The terminal can't be used ({0}). Run the command again.")]
+    Terminal(#[from] std::io::Error),
+    #[error(
+        "The public key file can't be written. Name a new file in a directory you can write to."
+    )]
+    PublicKeyFile,
+    #[error("The recovery key wasn't typed back, so nothing was saved. Discard what you wrote down and run the command again; it makes a new key.")]
+    NotTypedBack,
+    #[error("The copy file can't be read. Give the path of the copy at the second place, resident-keys.v1.copy.")]
+    CopyFile,
+    #[error("That file isn't a copy signed with that checking key. Give the copy at the second place and the checking key that was shown for it.")]
+    NotThatCopy,
+    #[error("That isn't the recovery key of this copy. Nothing was shown. Find the right key and run the command again.")]
+    WrongRecoveryKey,
+    #[error(
+        "The copy can't be opened ({0}). Let the Gateway write a new copy, then open that one."
+    )]
+    CopyNotOpened(ResidentErrorV1),
+    #[error("The system gave no random bytes. Run the command again.")]
+    Entropy,
 }
 
 impl ResidentCommandErrorV1 {
@@ -264,6 +299,71 @@ impl ResidentStoppedCommandV1 {
             Self::ChangeRecoveryKey { database, recovery } => {
                 stopped::change_recovery_key(host, database, *recovery)
             }
+        }
+    }
+}
+
+/// A command of an offline machine.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ResidentOfflineCommandV1 {
+    MakeRecoveryKey {
+        public_key_file: PathBuf,
+    },
+    OpenCopy {
+        copy: PathBuf,
+        signer: ResidentSignerTextV1,
+    },
+}
+
+impl ResidentOfflineCommandV1 {
+    /// Runs the command on `terminal`, or refuses without one.
+    ///
+    /// # Errors
+    /// Returns a [`ResidentCommandErrorV1`] refusal.
+    pub fn execute(
+        &self,
+        terminal: Option<&mut dyn ResidentTerminalV1>,
+    ) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
+        let terminal = terminal.ok_or(ResidentCommandErrorV1::NoTerminal)?;
+        match self {
+            Self::MakeRecoveryKey { public_key_file } => {
+                offline::make_recovery_key(public_key_file, terminal)
+            }
+            Self::OpenCopy { copy, signer } => offline::open_copy(copy, *signer, terminal),
+        }
+    }
+}
+
+/// One parsed command.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ResidentKeyCommandV1 {
+    Stopped(ResidentStoppedCommandV1),
+    Offline(ResidentOfflineCommandV1),
+}
+
+impl ResidentKeyCommandV1 {
+    /// Parses the arguments that follow `resident-keys`.
+    ///
+    /// # Errors
+    /// Returns the errors of [`ResidentStoppedCommandV1::parse`], which also
+    /// refuses a command of an offline machine with a wrong argument count.
+    pub fn parse(arguments: &[String]) -> Result<Self, ResidentCommandErrorV1> {
+        let words: Vec<&str> = arguments.iter().map(String::as_str).collect();
+        match *words.as_slice() {
+            ["make-recovery-key", file] => {
+                let public_key_file = absolute(file)?.into();
+                Ok(Self::Offline(ResidentOfflineCommandV1::MakeRecoveryKey {
+                    public_key_file,
+                }))
+            }
+            ["open-copy", copy, checking_key] => {
+                Ok(Self::Offline(ResidentOfflineCommandV1::OpenCopy {
+                    copy: absolute(copy)?.into(),
+                    signer: ResidentSignerTextV1::from_text(checking_key)
+                        .map_err(|_| ResidentCommandErrorV1::CheckingKeyText)?,
+                }))
+            }
+            _ => ResidentStoppedCommandV1::parse(arguments).map(Self::Stopped),
         }
     }
 }
