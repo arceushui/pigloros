@@ -122,9 +122,9 @@ fn on_fork<T>(
         .map_err(refusal_of)
 }
 
-/// Refuse an erased parent. The store reads that follow do not tell an erasure
+/// Refuse an erased Timeline. The store reads that follow do not tell an erasure
 /// from a failure, so it is asked first; every other answer is ignored.
-fn check_erasure(
+pub(super) fn check_erasure(
     host: &mut ErasureExecutionHostV1,
     timeline: TimelineId,
 ) -> Result<(), WriteRefusalV1> {
