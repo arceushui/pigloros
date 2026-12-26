@@ -382,6 +382,7 @@ fn binding_the_sources_replaces_every_value_the_room_and_cut_fix() {
             descriptor_hash: [0x32; 32],
             scheduler_seed: [0x36; 32],
             plugin_composition_hash: [0x37; 32],
+            scope: RoomScopeV1::default(),
         },
         parent_cut_digest: [0x33; 32],
     };
@@ -788,11 +789,11 @@ fn each_refusal_maps_to_the_pre_fork_step() {
         ),
         (
             PlanRebuildErrorV1::Authority(ConsentAuthorityErrorV1::LeaseFenced),
-            ForkRefusalV1::Held,
+            ForkRefusalV1::Guard(GuardFailureV1::Held),
         ),
         (
             PlanRebuildErrorV1::Authority(ConsentAuthorityErrorV1::Quarantined),
-            ForkRefusalV1::Held,
+            ForkRefusalV1::Guard(GuardFailureV1::Held),
         ),
     ];
     for (error, expected) in cases {
