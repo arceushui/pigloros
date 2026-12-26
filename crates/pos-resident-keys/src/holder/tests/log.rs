@@ -2,7 +2,7 @@
 
 use pos_crypto::resident::key_file::ResidentLogEntryV1;
 
-use super::copy::{look, place, with_place};
+use super::copy::{copy, look, place, with_place};
 use super::*;
 
 fn numbers(holder: &ResidentKeyHolder) -> Vec<u64> {
@@ -308,29 +308,31 @@ fn a_full_file_notes_a_copy_and_takes_no_longer_one() -> TestResult {
     let place = place()?;
     let mut holder = with_place(&state, &place)?;
     holder.make_keys()?;
-    // The copy is made while the file is short, so that the long file is
-    // written only once: with the notes of that copy.
-    let looked = look(&mut holder, now())?;
-    let job = holder.prepare_copy(&looked, now())?.ok_or("no job")?;
-    // One long entry: the file is written far faster than with many.
+    // One long entry: the file is written far faster than with many. It is set
+    // and not written, as preparing the copy writes the whole file.
     let filling = ResidentLogEntryV1 {
-        number: holder.content.shared.number,
+        number: holder.content.shared.number + 1,
         time: now(),
         deletion: leaving(&holder.content, 100),
     };
+    holder.content.shared.number = filling.number;
     holder.content.shared.log = vec![filling];
     let counted = holder.content.counted_len();
     assert!(counted <= MAX_BYTES_WITH_NEW_ENTRY && counted > MAX_BYTES_WITH_NEW_ENTRY - 400);
 
     // The notes of a confirmed copy take the file past the limit all the same.
-    holder.confirm(&job.run(), now())?;
+    copy(&mut holder, now())?.ok_or("not confirmed")?;
     assert_eq!(holder.status().deletions_not_final, 0);
     assert!(holder.content.counted_len() > MAX_BYTES_WITH_NEW_ENTRY);
 
-    // Past it an entry is refused.
+    // Past it an entry is refused, unless the file gets no longer by it.
     assert_eq!(
         holder.destroy(erasure(1, Vec::new())?, now(), now()),
         Err(ResidentKeyErrorV1::DeletionDoesNotFit)
     );
+    let mut keys: Vec<[u8; 16]> = holder.facts().keys.iter().map(|k| k.key_id).collect();
+    keys.sort_unstable();
+    holder.destroy(retention(keys), now(), now())?;
+    assert!(holder.facts().keys.is_empty());
     Ok(())
 }
