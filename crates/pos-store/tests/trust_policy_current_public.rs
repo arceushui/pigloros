@@ -56,7 +56,7 @@ fn provisioned(path: &Path, expiry: &str) -> TestResult<(TrustPolicySnapshotV1, 
 fn current_trust_policy_returns_the_exact_authenticated_genesis() -> TestResult {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("trust.db");
-    let (snapshot, genesis) = provisioned(&path, "2026-11-15T12:30:45Z")?;
+    let (snapshot, genesis) = provisioned(&path, "9999-11-15T12:30:45Z")?;
     let registry =
         DeploymentTrustPolicyRegistryV1::open_current(&path, release(&snapshot, &genesis))?;
     let current = registry.current_trust_policy()?;
@@ -67,8 +67,8 @@ fn current_trust_policy_returns_the_exact_authenticated_genesis() -> TestResult 
         TrustPolicySnapshotV1::from_canonical_cbor(&genesis)?.to_canonical_cbor()?
     );
     assert_eq!(current.snapshot().epoch, 1);
-    // 2026-11-15T12:30:45Z.
-    assert_eq!(current.expiry(), 1_794_745_845);
+    // 9999-11-15T12:30:45Z.
+    assert_eq!(current.expiry(), 253_398_285_045);
     Ok(())
 }
 

@@ -137,7 +137,7 @@ fn ascending<T: Ord>(items: impl IntoIterator<Item = T>) -> bool {
 
 /// Appends `LP(part)`: a 4-byte big-endian length, then the part. Every caller
 /// passes a short constant or a bounded document.
-fn length_prefixed(output: &mut Vec<u8>, part: &[u8]) {
+pub(crate) fn length_prefixed(output: &mut Vec<u8>, part: &[u8]) {
     let length = u32::try_from(part.len()).unwrap_or(u32::MAX);
     output.extend_from_slice(&length.to_be_bytes());
     output.extend_from_slice(part);
@@ -151,7 +151,7 @@ fn domain_hash(domain: &str, bytes: &[u8]) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
-fn entropy<const N: usize>(
+pub(crate) fn entropy<const N: usize>(
     fill: fn(&mut [u8]) -> Result<(), getrandom::Error>,
 ) -> Result<[u8; N], ResidentErrorV1> {
     let mut bytes = [0; N];
