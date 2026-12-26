@@ -369,14 +369,17 @@ fn no_debug_form_and_no_file_holds_an_id_in_clear() -> TestResult {
     );
     let person = person().inner().to_string();
     let room = room().inner().to_string();
-    for secret in [
+    for (index, secret) in [
         format!("{marked:?}"),
         format!("{:?}", facts.file_id),
         person,
         room,
         directory.path().display().to_string(),
-    ] {
-        assert!(!text.contains(&secret), "{secret} in {text}");
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(!text.contains(secret), "secret {index} is said");
     }
     assert_eq!(
         format!("{holder:?} {lent}"),
