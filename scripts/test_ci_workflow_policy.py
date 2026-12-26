@@ -4366,8 +4366,6 @@ class TestedPushTests(unittest.TestCase):
         self.assertNotIn("if", native["jobs"]["owner-bridge-windows"])
 
 
-# The check names the main ruleset requires from ci.yml, other than the
-# pull-request diff check, which every pull request runs.
 # The required checks a draft withholds. Trunk Code Quality is required too, and
 # really runs on a draft.
 WITHHELD_CHECKS = frozenset({"ci-gate", "diff mutation testing", "CodeQL (Rust)"})
