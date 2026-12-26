@@ -45,7 +45,8 @@ fn must<T, E: Debug>(result: Result<T, E>) -> T {
     })
 }
 
-fn parent() -> TimelineId {
+#[must_use]
+pub fn parent() -> TimelineId {
     TimelineId::from_ulid(Ulid::from(PARENT))
 }
 
@@ -53,7 +54,8 @@ fn entity() -> EntityId {
     EntityId::from_ulid(Ulid::from(ENTITY))
 }
 
-fn root() -> TimelineId {
+#[must_use]
+pub fn root() -> TimelineId {
     actor_results_root(Ulid::from(ACTOR))
 }
 
@@ -115,7 +117,7 @@ fn record(content_event: EventId) -> ClaimRecordV1 {
     }
 }
 
-fn append_event(
+pub fn append_event(
     host: &mut ErasureExecutionHostV1,
     timeline: TimelineId,
     event_type: &str,
@@ -132,7 +134,7 @@ fn append_event(
 }
 
 /// Write the parent, the host Timelines and one claim with its content.
-fn seed(host: &mut ErasureExecutionHostV1) -> StoredClaimV1 {
+pub fn seed(host: &mut ErasureExecutionHostV1) -> StoredClaimV1 {
     must(open_requests_timeline(host));
     {
         let mut commands = must(host.command_sender());
@@ -156,7 +158,8 @@ fn seed(host: &mut ErasureExecutionHostV1) -> StoredClaimV1 {
     }
 }
 
-fn open_host(config: StoreConfig) -> ErasureExecutionHostV1 {
+#[must_use]
+pub fn open_host(config: StoreConfig) -> ErasureExecutionHostV1 {
     must(ErasureExecutionHostV1::open_verified_empty(
         config,
         ErasureRecoveryLimitsV1::compiled_maximum(),
@@ -168,7 +171,8 @@ fn gateway_with_claim(mut host: ErasureExecutionHostV1) -> (Gateway, Arc<StoredC
     (must(Gateway::unprotected_for_harness(host)), claim)
 }
 
-fn failed(claim: &StoredClaimV1) -> MemberResultV1 {
+#[must_use]
+pub fn failed(claim: &StoredClaimV1) -> MemberResultV1 {
     MemberResultV1 {
         claim_event_id: claim.claim_event_id,
         member: 0,
@@ -186,7 +190,8 @@ fn failed(claim: &StoredClaimV1) -> MemberResultV1 {
     }
 }
 
-fn marker(claim: &StoredClaimV1) -> TerminalMarkerV1 {
+#[must_use]
+pub fn marker(claim: &StoredClaimV1) -> TerminalMarkerV1 {
     TerminalMarkerV1 {
         claim_event_id: claim.claim_event_id,
         state: MemberStateV1::Complete,
@@ -283,7 +288,8 @@ async fn an_erased_timeline_refuses_as_erased() {
     drop(gateway);
 }
 
-fn loopback() -> GatewayServeCompositionV1 {
+#[must_use]
+pub fn loopback() -> GatewayServeCompositionV1 {
     GatewayServeCompositionV1 {
         tcp_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080),
         owntracks_owner_key: None,

@@ -3420,6 +3420,7 @@ osf_link = \"https://osf.io/example\"\n";
                     simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
                     action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(
                     ),
+                    counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
                 },
                 ledger_view: LedgerView::default(),
                 ledger_write: LedgerWriteMode::Disabled,

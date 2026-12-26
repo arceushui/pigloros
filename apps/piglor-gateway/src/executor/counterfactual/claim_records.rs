@@ -62,7 +62,9 @@ pub(super) const fn read_refusal(
     }
 }
 
-const fn marker_refusal(error: RequestsErrorV1) -> WriteRefusalV1 {
+/// How a refused command on the host requests Timeline is answered.
+#[must_use]
+pub const fn marker_refusal(error: RequestsErrorV1) -> WriteRefusalV1 {
     match error {
         RequestsErrorV1::Host(error) => refusal_of(error),
         RequestsErrorV1::Read(error) => read_refusal(error),

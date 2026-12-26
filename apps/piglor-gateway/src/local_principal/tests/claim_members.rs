@@ -28,6 +28,10 @@ use pos_runtime::{
 use pos_time::counterfactual::dependency_graph::DependencyGraphBoundsV1;
 
 use super::*;
+use crate::counterfactual_service::{
+    start,
+    tests::{results_of, until_marked},
+};
 use crate::executor::counterfactual::{
     claim_consents::{tests::pinned_consented, ClaimRoomV1, RoomParticipantsV1},
     claim_ports::{
@@ -574,6 +578,35 @@ async fn resume(lab: &Lab) -> [u8; 32] {
         _ => None,
     };
     must(digest.ok_or("the suffix did not complete"))
+}
+
+/// The rebuild finds the member's Fork by its receipt and hides it, and the
+/// worker runs the claim to its marker.
+async fn assert_worker_marks(lab: Lab) -> TestResult {
+    {
+        let mut member = lab.member(Script::default());
+        must(member.fork_step().await);
+        drop(member);
+    }
+    let child = lab.child().ok_or("a forked member")?;
+    let worker = start(&lab.gateway, true, Arc::default()).await?;
+    assert!(lab.gateway.hidden_from_clients(child));
+    let marked = until_marked(&lab.gateway, 1).await;
+    worker.stop().await;
+    assert_eq!(marked, [lab.claim.claim_event_id]);
+    let results = results_of(&lab.gateway, &lab.claim).await;
+    let [result] = results.as_slice() else {
+        return Err("one result".into());
+    };
+    assert_eq!(result.state, MemberStateV1::Failed);
+    assert_eq!(result.timeline_id, Some(child.inner()));
+    lab.close().await
+}
+
+#[tokio::test]
+async fn the_worker_runs_a_committed_claim_to_its_marker() -> TestResult {
+    assert_worker_marks(lab().await?).await?;
+    assert_worker_marks(memory_lab()?).await
 }
 
 #[tokio::test]

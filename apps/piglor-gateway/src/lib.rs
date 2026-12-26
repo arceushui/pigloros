@@ -21,6 +21,11 @@ pub mod consent_read;
 #[cfg(all(test, target_os = "linux"))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod consent_snapshot_tests;
+#[cfg(target_os = "linux")]
+pub mod counterfactual_service;
+#[cfg(not(target_os = "linux"))]
+#[path = "counterfactual_service_closed.rs"]
+pub mod counterfactual_service;
 // Public so its crate-only items satisfy `unreachable_pub` and
 // `clippy::redundant_pub_crate`, as `host_timelines` below.
 pub mod decision_preview;
@@ -1466,6 +1471,8 @@ pub struct Gateway {
     /// Whether receipt maintenance lets action admission proceed (ADR-141
     /// P38).
     action_readiness: simulated_action::ActionAdmissionReadinessV1,
+    /// The counterfactual Timelines, quota and worker wake.
+    counterfactual: counterfactual_service::CounterfactualStateV1,
 }
 
 enum GatewayProtection {
@@ -2655,6 +2662,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
         .schedule_startup_consent_cleanup())
     }
@@ -2689,6 +2697,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -2915,6 +2924,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -2962,6 +2972,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -2999,6 +3010,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -3037,6 +3049,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -3074,6 +3087,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
         .schedule_startup_consent_cleanup())
     }
@@ -3111,6 +3125,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -3310,11 +3325,19 @@ impl Gateway {
     }
 
     fn client_timeline(&self, timeline: TimelineId) -> Result<TimelineId, GatewayError> {
-        if self.host_timelines().contains(timeline) {
+        if self.hidden_from_clients(timeline) {
             Err(GatewayError::ResourceUnavailable)
         } else {
             Ok(timeline)
         }
+    }
+
+    /// Whether no client route may name `timeline`.
+    fn hidden_from_clients(&self, timeline: TimelineId) -> bool {
+        self.host_timelines().contains(timeline)
+            || self
+                .counterfactual
+                .hides(timeline, self.authorization.as_deref())
     }
 
     /// Append one Gateway-owned consent revocation at its durable fence.
@@ -4150,6 +4173,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
     }
 
@@ -4171,6 +4195,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
     }
 
@@ -4201,6 +4226,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
     }
 }
@@ -8328,6 +8354,7 @@ mod tests {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         };
         assert!(matches!(
             fail_create.create_timeline("x", None).await,
@@ -8352,6 +8379,7 @@ mod tests {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         };
         assert!(matches!(
             fail_list.create_timeline("x", None).await,
@@ -8402,6 +8430,7 @@ mod tests {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         };
         assert!(matches!(
             missing
@@ -8449,6 +8478,7 @@ mod tests {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
     }
 

@@ -1,0 +1,480 @@
+//! The Gateway's counterfactual state, its startup rebuild and its worker.
+//!
+//! One set holds every counterfactual Timeline and one ledger counts the open
+//! claims. Both are rebuilt from the store before the worker starts. The
+//! worker then runs each claim of the host requests Timeline that has no
+//! marker, one at a time, and waits for a wake or, while a claim is unsettled,
+//! for a doubling delay.
+
+use std::{
+    convert::Infallible,
+    future::Future,
+    io::{self, Write as _},
+    num::NonZeroU64,
+    sync::{Arc, Mutex, PoisonError, RwLock},
+    time::Duration,
+};
+
+use pos_core::{EntityId, ErasureHostErrorV1, Event, TimelineId};
+use pos_runtime::ErasureExecutionHostV1;
+use thiserror::Error;
+use tokio::{sync::Notify, task::JoinHandle};
+use ulid::Ulid;
+
+use crate::{
+    executor::counterfactual::{
+        claim_ports::{
+            member::{MemberRunSetupV1, UninstalledMemberPortsV1},
+            store::GatewayClaimStoreV1,
+            GatewayClaimRunV1, StoredClaimV1,
+        },
+        claim_records::{marker_refusal, read_member_results, ClaimRefV1, ParentCheckV1},
+        claim_run::{
+            ClaimDispatcherV1, ClaimOutcomeV1, HostWorkV1, ReplayHandlerV1, WriteRefusalV1,
+        },
+        host::{scan_requests, RequestsErrorV1, REQUEST_EVENT_TYPE},
+        member_run::BackoffV1,
+        quota::{CounterfactualQuotaV1, QuotaLimitsV1},
+        rebuild::{ClassifiedClaimV1, HostClaimV1, HostClassificationV1},
+        timelines::CounterfactualTimelinesV1,
+    },
+    local_erasure_composition::LocalErasureStartV1,
+    mode_profile::{GatewayModeBindingV1, GatewayModeStaleSignalV1},
+    Gateway, GatewayAuthorization,
+};
+
+/// The most Ticks one suffix step commits, kept well inside the shutdown deadline.
+const SUFFIX_TICK_BUDGET: NonZeroU64 = NonZeroU64::MIN.saturating_add(15);
+
+/// The longest wait between two repeats.
+const LONGEST_REPEAT_DELAY: Duration = Duration::from_mins(5);
+
+/// What the Gateway keeps about counterfactual claims.
+#[derive(Clone)]
+pub(crate) struct CounterfactualStateV1 {
+    timelines: Arc<RwLock<CounterfactualTimelinesV1>>,
+    quota: Arc<Mutex<CounterfactualQuotaV1>>,
+    wake: Arc<Notify>,
+}
+
+impl Default for CounterfactualStateV1 {
+    fn default() -> Self {
+        let quota = CounterfactualQuotaV1::new(QuotaLimitsV1::SERVED);
+        Self {
+            timelines: Arc::default(),
+            quota: Arc::new(Mutex::new(quota)),
+            wake: Arc::default(),
+        }
+    }
+}
+
+impl CounterfactualStateV1 {
+    /// Whether `timeline` is a counterfactual Timeline, or the results root of
+    /// an actor the session may act as.
+    pub(crate) fn hides(
+        &self,
+        timeline: TimelineId,
+        authorization: Option<&GatewayAuthorization>,
+    ) -> bool {
+        let timelines = self
+            .timelines
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let hidden = timelines.contains(timeline)
+            || authorization
+                .into_iter()
+                .flat_map(GatewayAuthorization::granted_actors)
+                .any(|actor| timelines.contains_for_actor(timeline, actor.inner()));
+        drop(timelines);
+        hidden
+    }
+
+    /// Stop counting one member of a claim as running.
+    pub(crate) fn member_ended(&self, claim_event_id: Ulid, member: u8) {
+        self.quota
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .member_ended(claim_event_id, member);
+    }
+
+    /// Stop counting every member of a claim as running.
+    pub(crate) fn claim_ended(&self, claim_event_id: Ulid) {
+        self.quota
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .claim_ended(claim_event_id);
+    }
+}
+
+/// Why the startup rebuild refused the process.
+#[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
+pub enum CounterfactualStartErrorV1 {
+    /// The store executor did not run the rebuild.
+    #[error("the store did not run the counterfactual rebuild")]
+    Store,
+    /// The host requests Timeline did not read.
+    #[error("the counterfactual requests Timeline did not read: {0:?}")]
+    Requests(RequestsErrorV1),
+    /// A Fork admission receipt lookup failed.
+    #[error("a Fork admission receipt did not read: {0:?}")]
+    Lookup(ErasureHostErrorV1),
+}
+
+fn claim_events(events: &[Event]) -> impl Iterator<Item = &Event> {
+    events
+        .iter()
+        .filter(|event| event.event_type.as_str() == REQUEST_EVENT_TYPE)
+}
+
+/// The members of a claim that wrote a result; none when the results do not
+/// read, so that every member counts until the worker has judged the claim.
+fn ended_members(host: &mut ErasureExecutionHostV1, claim: ClaimRefV1<'_>) -> Vec<u8> {
+    read_member_results(host, claim)
+        .map(|results| results.iter().map(|result| result.member).collect())
+        .unwrap_or_default()
+}
+
+fn restore_quota(
+    host: &mut ErasureExecutionHostV1,
+    quota: &mut CounterfactualQuotaV1,
+    classified: &HostClassificationV1,
+    events: &[Event],
+) {
+    let Ok(()) = classified.restore(quota, |claim_event_id, record| {
+        let claim = claim_events(events).find(|event| event.id.inner() == claim_event_id);
+        let ended = claim.map(|event| {
+            let claim = ClaimRefV1 {
+                claim_event_id,
+                entity: event.entity,
+                record,
+            };
+            ended_members(host, claim)
+        });
+        Ok::<_, Infallible>(ended.unwrap_or_default())
+    });
+}
+
+fn restore_claims(
+    host: &mut ErasureExecutionHostV1,
+    state: &CounterfactualStateV1,
+    actors: &[EntityId],
+    events: &[Event],
+) -> Result<(), CounterfactualStartErrorV1> {
+    let classified = HostClassificationV1::of(events);
+    CounterfactualTimelinesV1::rebuild(classified.rebuild_claims(), |operation| {
+        host.command_sender()
+            .and_then(|mut commands| commands.fork_admission_child(operation))
+    })
+    .map_err(CounterfactualStartErrorV1::Lookup)
+    .map(|mut timelines| {
+        for actor in actors {
+            timelines.insert_actor(actor.inner());
+        }
+        restore_quota(
+            host,
+            &mut state.quota.lock().unwrap_or_else(PoisonError::into_inner),
+            &classified,
+            events,
+        );
+        *state
+            .timelines
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = timelines;
+    })
+}
+
+/// Rebuild the set and the ledger from the store, as one command, so no client
+/// can name a counterfactual Timeline the set lacks.
+async fn rebuild(gateway: &Gateway) -> Result<(), CounterfactualStartErrorV1> {
+    let state = gateway.counterfactual.clone();
+    let authorization = gateway.authorization.as_deref();
+    let actors = authorization
+        .map(GatewayAuthorization::granted_actors)
+        .unwrap_or_default();
+    let command = move |host: &mut ErasureExecutionHostV1| {
+        scan_requests(host)
+            .map_err(CounterfactualStartErrorV1::Requests)
+            .and_then(|scan| restore_claims(host, &state, &actors, &scan.events))
+    };
+    let ran = gateway.store.run_on_host(command).await;
+    ran.ok()
+        .flatten()
+        .unwrap_or(Err(CounterfactualStartErrorV1::Store))
+}
+
+/// The wait before the `repeats`-th repeat: 1 s, doubling to 300 s.
+fn repeat_delay(repeats: u32) -> Duration {
+    let doubled = 1_u64 << repeats.saturating_sub(1).min(9);
+    Duration::from_secs(doubled).min(LONGEST_REPEAT_DELAY)
+}
+
+/// The production wait between the repeats of one claim's run.
+struct DoublingBackoffV1;
+
+impl BackoffV1 for DoublingBackoffV1 {
+    async fn pause(&mut self, repeats: u32) {
+        tokio::time::sleep(repeat_delay(repeats)).await;
+    }
+}
+
+/// Leaves a Replay claim as it is: no handler is installed.
+struct UnhandledReplayV1;
+
+impl ReplayHandlerV1 for UnhandledReplayV1 {
+    async fn handle(&mut self, _: Ulid, _: &[u8]) -> ClaimOutcomeV1 {
+        ClaimOutcomeV1::Unhandled
+    }
+}
+
+/// One claim of the host requests Timeline that has no marker.
+enum OpenClaimV1 {
+    Counterfactual(Arc<StoredClaimV1>),
+    Corrupt(Ulid),
+    Replay(Ulid, Vec<u8>),
+}
+
+fn open_claim(claim: ClassifiedClaimV1, event: &Event) -> OpenClaimV1 {
+    let claim_event_id = claim.claim_event_id;
+    match claim.claim {
+        HostClaimV1::Readable(record) => OpenClaimV1::Counterfactual(Arc::new(StoredClaimV1 {
+            claim_event_id,
+            entity: event.entity,
+            record: *record,
+        })),
+        HostClaimV1::Corrupt => OpenClaimV1::Corrupt(claim_event_id),
+        HostClaimV1::Replay => {
+            OpenClaimV1::Replay(claim_event_id, event.payload.as_slice().to_vec())
+        }
+    }
+}
+
+fn open_claims(events: &[Event]) -> Vec<OpenClaimV1> {
+    HostClassificationV1::of(events)
+        .claims
+        .into_iter()
+        .zip(claim_events(events))
+        .filter(|(claim, _)| claim.marker.is_none())
+        .map(|(claim, event)| open_claim(claim, event))
+        .collect()
+}
+
+/// How one pass over the open claims ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PassV1 {
+    /// No claim waits for a repeat.
+    Settled,
+    /// A claim waits for a repeat.
+    Pending,
+    /// The worker must write nothing more.
+    Stopped,
+}
+
+/// How the pass stands after one more claim ended as `outcome`.
+fn after(outcome: ClaimOutcomeV1, stale: &GatewayModeStaleSignalV1, pass: PassV1) -> PassV1 {
+    match outcome {
+        ClaimOutcomeV1::Marked | ClaimOutcomeV1::Unhandled => pass,
+        ClaimOutcomeV1::Unread | ClaimOutcomeV1::Unwritten => PassV1::Pending,
+        ClaimOutcomeV1::StaleStopped => {
+            stale.fire();
+            PassV1::Stopped
+        }
+        ClaimOutcomeV1::PoisonedStopped => PassV1::Stopped,
+    }
+}
+
+/// What the worker loop repeats.
+trait PassesV1: Send {
+    fn pass(&mut self) -> impl Future<Output = PassV1> + Send;
+}
+
+/// Run passes until one stops the worker. A wake starts the next, and while a
+/// claim is unsettled so does a doubling delay.
+async fn drive(mut passes: impl PassesV1, wake: Arc<Notify>) {
+    let mut unsettled = 0;
+    loop {
+        let answer = passes.pass().await;
+        match answer {
+            PassV1::Settled => {
+                unsettled = 0;
+                wake.notified().await;
+            }
+            PassV1::Pending => {
+                unsettled += 1;
+                let delay = repeat_delay(unsettled);
+                tokio::time::timeout(delay, wake.notified()).await.ok();
+            }
+            PassV1::Stopped => break,
+        }
+    }
+}
+
+struct WorkerV1 {
+    gateway: Gateway,
+    /// Whether a Local erasure composition runs, so members can run.
+    local: bool,
+    stale: Arc<GatewayModeStaleSignalV1>,
+    setup: Arc<MemberRunSetupV1>,
+    dispatcher: ClaimDispatcherV1<UnhandledReplayV1>,
+    backoff: DoublingBackoffV1,
+}
+
+impl WorkerV1 {
+    fn new(gateway: &Gateway, local: bool, stale: Arc<GatewayModeStaleSignalV1>) -> Self {
+        let setup = MemberRunSetupV1 {
+            registries: Box::new(UninstalledMemberPortsV1),
+            inputs: Box::new(UninstalledMemberPortsV1),
+            timelines: Arc::clone(&gateway.counterfactual.timelines),
+            tick_budget: SUFFIX_TICK_BUDGET,
+        };
+        Self {
+            gateway: gateway.clone(),
+            local,
+            stale,
+            setup: Arc::new(setup),
+            dispatcher: ClaimDispatcherV1::new(Some(UnhandledReplayV1)),
+            backoff: DoublingBackoffV1,
+        }
+    }
+
+    async fn run_claim(&mut self, claim: OpenClaimV1) -> ClaimOutcomeV1 {
+        match claim {
+            OpenClaimV1::Counterfactual(claim) => self.run_members(claim).await,
+            OpenClaimV1::Corrupt(claim_event_id) => {
+                self.end_unrun(HostWorkV1::Corrupt { claim_event_id }).await
+            }
+            OpenClaimV1::Replay(claim_event_id, payload) => {
+                let work = HostWorkV1::Replay {
+                    claim_event_id,
+                    payload: &payload,
+                };
+                self.end_unrun(work).await
+            }
+        }
+    }
+
+    /// Run the open claims in order until one stops the worker.
+    async fn run_claims(&mut self, claims: Vec<OpenClaimV1>) -> PassV1 {
+        let mut claims = claims.into_iter();
+        let mut pass = PassV1::Settled;
+        while let Some(claim) = claims.next().filter(|_| pass != PassV1::Stopped) {
+            let outcome = self.run_claim(claim).await;
+            pass = after(outcome, &self.stale, pass);
+        }
+        pass
+    }
+
+    /// Work on a claim that has no member to read or run.
+    async fn end_unrun(&mut self, work: HostWorkV1<'_>) -> ClaimOutcomeV1 {
+        let mut ports = GatewayClaimStoreV1::corrupt(&self.gateway);
+        let outcome = self
+            .dispatcher
+            .end_closed(work, &mut ports, &mut self.backoff)
+            .await;
+        drop(ports);
+        outcome
+    }
+
+    /// Run a claim's members, or without a Local erasure composition end them
+    /// on what the store holds.
+    async fn run_members(&mut self, claim: Arc<StoredClaimV1>) -> ClaimOutcomeV1 {
+        let work = HostWorkV1::Counterfactual {
+            claim_event_id: claim.claim_event_id,
+            members: claim.record.member_count,
+        };
+        if self.local {
+            let setup = Arc::clone(&self.setup);
+            let mut ports =
+                GatewayClaimRunV1::new(&self.gateway, claim, ParentCheckV1::Skip, setup);
+            let outcome = self
+                .dispatcher
+                .run(work, &mut ports, &mut self.backoff)
+                .await;
+            drop(ports);
+            outcome
+        } else {
+            let mut ports = GatewayClaimStoreV1::new(&self.gateway, claim, ParentCheckV1::Read);
+            let outcome = self
+                .dispatcher
+                .end_closed(work, &mut ports, &mut self.backoff)
+                .await;
+            drop(ports);
+            outcome
+        }
+    }
+}
+
+impl PassesV1 for WorkerV1 {
+    async fn pass(&mut self) -> PassV1 {
+        if !self.gateway.store.is_ready() {
+            return PassV1::Stopped;
+        }
+        let command = |host: &mut ErasureExecutionHostV1| {
+            scan_requests(host)
+                .map(|scan| open_claims(&scan.events))
+                .map_err(marker_refusal)
+        };
+        let ran = self.gateway.store.run_on_host(command).await;
+        let scanned = ran.ok().flatten().unwrap_or(Err(WriteRefusalV1::Refused));
+        match scanned {
+            Ok(claims) => self.run_claims(claims).await,
+            Err(WriteRefusalV1::Stale) => {
+                after(ClaimOutcomeV1::StaleStopped, &self.stale, PassV1::Settled)
+            }
+            Err(WriteRefusalV1::Erased | WriteRefusalV1::Refused) => PassV1::Pending,
+        }
+    }
+}
+
+/// The running counterfactual worker.
+pub struct CounterfactualWorkerTaskV1 {
+    task: JoinHandle<()>,
+}
+
+impl CounterfactualWorkerTaskV1 {
+    /// Stop the worker before the executor drains, and report on standard
+    /// error whether it had panicked. A store command already running ends on
+    /// its own.
+    pub async fn stop(self) {
+        self.task.abort();
+        let panicked = self.task.await.is_err_and(|error| error.is_panic());
+        drop(writeln!(
+            io::stderr().lock(),
+            "piglor-gateway counterfactual worker stopped (panicked: {panicked})"
+        ));
+    }
+}
+
+/// Rebuild the counterfactual state of `gateway`, then spawn its worker.
+///
+/// A serve path awaits this before it listens. `erasure` says whether members
+/// can run, and a stale write of the worker stops the process through `mode`.
+///
+/// # Errors
+/// A [`CounterfactualStartErrorV1`] when the state cannot be rebuilt.
+pub async fn start_counterfactual_worker(
+    gateway: &Gateway,
+    erasure: &LocalErasureStartV1,
+    mode: &GatewayModeBindingV1,
+) -> Result<CounterfactualWorkerTaskV1, CounterfactualStartErrorV1> {
+    let local = erasure.sweep().is_some();
+    start(gateway, local, mode.stale_signal()).await
+}
+
+/// [`start_counterfactual_worker`] with its two inputs already read.
+pub(crate) async fn start(
+    gateway: &Gateway,
+    local: bool,
+    stale: Arc<GatewayModeStaleSignalV1>,
+) -> Result<CounterfactualWorkerTaskV1, CounterfactualStartErrorV1> {
+    rebuild(gateway).await.map(|()| {
+        let worker = WorkerV1::new(gateway, local, stale);
+        let wake = Arc::clone(&gateway.counterfactual.wake);
+        CounterfactualWorkerTaskV1 {
+            task: tokio::spawn(drive(worker, wake)),
+        }
+    })
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub mod tests;
