@@ -981,9 +981,9 @@ const fn key_fits(keys: usize, bytes: usize) -> bool {
     keys <= MAX_RESIDENT_KEYS && bytes <= MAX_BYTES_WITH_NEW_KEY
 }
 
-/// Whether a new file with a backup, of this length and with this many keys
-/// for the copy, can still note its first confirmed copy. Without that no
-/// deletion would ever be final.
+/// Whether a new file with a backup, of this length before it notes the copy
+/// that it begins and with this many keys for the copy, can still note its
+/// first confirmed copy. Without that no deletion would ever be final.
 const fn first_copy_fits(bytes: usize, keys: usize) -> bool {
     bytes + 17 * keys + FIRST_COPY_BYTES <= MAX_RESIDENT_KEY_FILE_BYTES
 }

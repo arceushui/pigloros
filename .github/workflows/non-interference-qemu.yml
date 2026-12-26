@@ -30,6 +30,7 @@ on:
       - crates/pos-plugin-release/**
       - crates/pos-plugin-supervisor/**
       - crates/pos-reference/**
+      - crates/pos-resident-keys/**
       - crates/pos-runtime/**
       - crates/pos-state/**
       - crates/pos-store/**

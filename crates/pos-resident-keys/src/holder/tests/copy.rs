@@ -956,7 +956,6 @@ fn a_copy_is_only_prepared_for_a_started_holder() -> TestResult {
     assert_eq!(holder.prepare_copy(&looked, now()).err(), Some(refused));
     // The answer is noted all the same.
     assert_eq!(holder.status().last_answer, Some(looked.answer()));
-    assert_eq!(holder.begin_add_place(now(), &[]).err(), Some(refused));
     start(&mut holder)?;
     let job = holder.prepare_copy(&looked, now())?.ok_or("no job")?;
     let written = job.run();

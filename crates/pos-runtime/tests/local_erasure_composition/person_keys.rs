@@ -279,22 +279,16 @@ fn a_failed_first_transaction_leaves_the_key_file_alone() -> TestResult {
 fn a_crash_after_the_key_file_step_is_finished_by_a_repeat() -> TestResult {
     let attempted = executor_attempted(person_store()?, Vec::new())?;
     let path = attempted.store.path.clone();
-    let file = {
-        let path = path.clone();
-        key_file(move |call| {
-            if call == 1 {
-                rusqlite::Connection::open(&path)
-                    .and_then(|database| {
-                        database.execute_batch(
-                            "CREATE TRIGGER deny_row BEFORE UPDATE ON resident_records
-                             BEGIN SELECT RAISE(ABORT, 'denied'); END",
-                        )
-                    })
-                    .map_err(|_| Unavailable)?;
-            }
-            Ok(())
-        })
-    };
+    let database = rusqlite::Connection::open(&path)?;
+    // Refuses only the row as destroyed, which the second transaction writes.
+    // It is added before the host opens: a change that another connection
+    // makes later would make the host refuse its own write first.
+    database.execute_batch(
+        "CREATE TRIGGER deny_row BEFORE UPDATE ON resident_records
+         WHEN instr(NEW.record, CAST('Destroyed' AS BLOB)) > 0
+         BEGIN SELECT RAISE(ABORT, 'denied'); END",
+    )?;
+    let file = key_file(|_| Ok(()));
     let (mut host, key) = dispatched_with(&attempted, &file)?;
     let before = retained(&path)?;
     // The second transaction fails: neither it nor the owner result is kept.
@@ -302,10 +296,11 @@ fn a_crash_after_the_key_file_step_is_finished_by_a_repeat() -> TestResult {
         executor().execute(&key, &mut host),
         Err(ErasureErrorV1::ProvenanceMissing)
     );
+    assert_eq!(file.removed().len(), 1);
     assert_eq!(states(&path)?, [(1, pending_under(&key))]);
     assert_eq!(retained(&path)?, before);
     drop(host);
-    rusqlite::Connection::open(&path)?.execute_batch("DROP TRIGGER deny_row")?;
+    database.execute_batch("DROP TRIGGER deny_row")?;
     let (mut host, key) = dispatched_with(&attempted, &file)?;
     let destroyed = executor().execute(&key, &mut host).map_err(fail)?;
     assert_eq!(destroyed.error(), None);
