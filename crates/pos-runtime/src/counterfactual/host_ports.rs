@@ -58,6 +58,19 @@ pub trait CounterfactualInterventionValueReadPortV1 {
     fn value_bytes(&self, value_digest: &[u8; 32]) -> Result<Option<Vec<u8>>, CoreError>;
 }
 
+/// The value port of a host that holds no Intervention value.
+///
+/// A Tick that delivers an Intervention through it is refused, so it serves a
+/// caller whose stager declares no Intervention target.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NoInterventionValuesV1;
+
+impl CounterfactualInterventionValueReadPortV1 for NoInterventionValuesV1 {
+    fn value_bytes(&self, _value_digest: &[u8; 32]) -> Result<Option<Vec<u8>>, CoreError> {
+        Ok(None)
+    }
+}
+
 /// Return one Timeline's Fork ancestry over the read port, nearest first.
 ///
 /// It follows [`TimelineMeta::fork_point`] parents from `timeline` to a root,
