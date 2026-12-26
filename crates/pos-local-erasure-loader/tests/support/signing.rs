@@ -8,7 +8,8 @@ use pos_core::{
 };
 use pos_crypto::key_roles::SigningKeyMaterial;
 use pos_store::trust_policy_registry::{
-    CurrentTrustPolicyV1, DeploymentTrustPolicyRegistryV1, OperatorReleaseTrustV1,
+    CurrentTrustPolicyV1, DeploymentClockV1, DeploymentTrustPolicyRegistryV1,
+    OperatorReleaseTrustV1,
 };
 
 pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -94,7 +95,7 @@ impl Deployment {
         let directory = tempfile::tempdir()?;
         let deployment = Self {
             release: format!(
-                "policy_id = \"{}\"\noperator_public_key = \"{}\"\ngenesis_digest = \"{}\"\n",
+                "policy_id = \"{}\"\noperator_public_key = \"{}\"\ngenesis_digest = \"{}\"\ndeployment_scope = \"local\"\n",
                 snapshot.policy_id,
                 hex(&operator_key),
                 hex(&genesis_digest)
@@ -118,6 +119,7 @@ impl Deployment {
             self.policy_id.clone(),
             operator().verifying_key().to_bytes(),
             self.genesis_digest,
+            DeploymentClockV1::Local,
         )
     }
 
