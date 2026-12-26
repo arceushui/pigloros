@@ -101,17 +101,28 @@ pub fn encrypted_key_file_v1(
         // PKCS#8 version 1: OpenSSL 3.0 reads no Ed25519 version 2 key.
         public_key: None,
     };
-    let mut salt = [0; 16];
-    let mut iv = [0; 16];
-    getrandom::fill(&mut salt)
-        .and_then(|()| getrandom::fill(&mut iv))
-        .ok()
-        .and_then(|()| sealed_pem(&keypair, passphrase, &salt, iv))
+    random_block()
+        .zip(random_block())
+        .and_then(|(salt, iv)| sealed_pem(&keypair, passphrase, &salt, iv))
         .map(|pem| {
             let public_key = hex_digest(&key.verifying_key().to_bytes());
             Zeroizing::new(format!("{PUBLIC_KEY_LINE}{public_key}\n{}", pem.as_str()))
         })
         .ok_or(OwnerKeyErrorV1::Unsealable)
+}
+
+/// 16 bytes from the operating system's random source.
+fn random_block() -> Option<[u8; 16]> {
+    getrandom::u64()
+        .ok()
+        .zip(getrandom::u64().ok())
+        .and_then(|words| {
+            <[u64; 2]>::from(words)
+                .map(u64::to_ne_bytes)
+                .as_flattened()
+                .try_into()
+                .ok()
+        })
 }
 
 fn sealed_pem(
