@@ -6,8 +6,9 @@
 //! member's cut Tick and admission provenance digest come from the frontier too.
 
 use pos_core::{
-    CounterfactualStoreErrorV1, ErasureHostErrorV1, ErasureReferenceV1, ForkGenerationV1,
-    FrontierSuffixBindingV1, RecomputationFrontierBytesV1, TimelineId,
+    CounterfactualGenerationReceiptV1, CounterfactualStoreErrorV1, ErasureHostErrorV1,
+    ErasureReferenceV1, ForkGenerationV1, FrontierSuffixBindingV1, RecomputationFrontierBytesV1,
+    TimelineId,
 };
 use pos_runtime::{CounterfactualHostPortsV1, ErasureExecutionHostV1};
 use ulid::Ulid;
@@ -246,6 +247,25 @@ pub(super) fn committed_record(
             })
         })
         .and_then(|held| held.map_err(store_refusal))
+}
+
+/// The receipt of the committed generation `at`, read as
+/// [`committed_record`] reads; `None` when it is lost.
+pub(super) fn committed_receipt(
+    host: &mut ErasureExecutionHostV1,
+    claim: ClaimRefV1<'_>,
+    at: ForkGenerationV1,
+) -> Result<Option<CounterfactualGenerationReceiptV1>, WriteRefusalV1> {
+    let parent = TimelineId::from_ulid(claim.record.parent_cut.timeline_id);
+    check_erasure(host, parent)
+        .and_then(|()| {
+            on_fork(host, at.fork, |ports| {
+                ports
+                    .committed_generation_receipt(at)
+                    .or_else(|error| lost_for_good(error).map(|_| None))
+            })
+        })
+        .and_then(|read| read.map_err(store_refusal))
 }
 
 /// Read what the store holds of member `member` of the claim.

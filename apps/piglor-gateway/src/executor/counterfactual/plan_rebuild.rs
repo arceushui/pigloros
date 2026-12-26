@@ -11,11 +11,11 @@
 
 use pos_conformance::counterfactual::plan::CounterfactualPlanV1;
 use pos_core::{
-    ConsentAuthorityErrorV1, ErasureHostErrorV1, FactualCutV1, ForkGenerationV1,
-    FrontierSuffixBindingV1, Seq, TimelineId,
+    ConsentAuthorityErrorV1, CounterfactualGenerationReceiptV1, ErasureHostErrorV1, FactualCutV1,
+    ForkGenerationV1, FrontierSuffixBindingV1, Seq, TimelineId,
 };
 use pos_runtime::counterfactual::request_plan::PlanBindingsV1;
-use pos_runtime::{ConsentSnapshotReadErrorV1, ErasureExecutionHostV1};
+use pos_runtime::{ConsentSnapshotReadErrorV1, ErasureExecutionHostV1, RoomParticipantV1};
 
 use super::{
     claim_records::{refusal_of, ClaimRefV1},
@@ -25,7 +25,7 @@ use super::{
         replay_claim_of, AdmittedInputsV1, CommitSourcesErrorV1, CommitSourcesV1,
         InterventionValuesErrorV1, MemberPlanner, RoomSourcesErrorV1, StoredContentV1,
     },
-    held_member::{committed_record, CommittedV1, ForkHeldV1},
+    held_member::{committed_receipt, committed_record, CommittedV1, ForkHeldV1},
     host_inputs::authority::{PinnedAuthorityV1, RoomScopeV1},
     member_fork::host_poisoned,
     member_run::{ForkRefusalV1, GuardFailureV1},
@@ -87,6 +87,8 @@ pub struct RebuiltMemberV1 {
     pub authority: PinnedAuthorityV1,
     /// The room's scope for them.
     pub scope: RoomScopeV1,
+    /// Every participant of the room revision with its kind.
+    pub participants: Vec<RoomParticipantV1>,
 }
 
 /// What the content record stored for one member.
@@ -218,6 +220,7 @@ fn checked_member(
     .map(|(plan, authority)| RebuiltMemberV1 {
         authority,
         scope: sources.room.scope,
+        participants: sources.room.participants,
         provenance: ForkProvenanceV1 {
             descriptor_hash: plan.room_digest,
             parent_logical_head_seq: plan.parent_cut_seq,
@@ -415,6 +418,30 @@ fn committed_frontier(
         })
 }
 
+/// A failed read on a poisoned host holds the member.
+fn unless_poisoned(host: &mut ErasureExecutionHostV1, refusal: ResumeRefusalV1) -> ResumeRefusalV1 {
+    match refusal {
+        ResumeRefusalV1::Unread if host_poisoned(host) => ResumeRefusalV1::Held,
+        other => other,
+    }
+}
+
+/// The receipt of the committed generation `at`.
+///
+/// # Errors
+/// As [`rebuild_committed_member_plan`] answers its receipt read: an erased
+/// Fork, a receipt that is lost, then a failed read.
+pub fn reload_receipt(
+    host: &mut ErasureExecutionHostV1,
+    claim: ClaimRefV1<'_>,
+    at: ForkGenerationV1,
+) -> Result<CounterfactualGenerationReceiptV1, ResumeRefusalV1> {
+    committed_receipt(host, claim, at)
+        .map_err(read_answer)
+        .and_then(|receipt| receipt.ok_or(CORRUPT))
+        .map_err(|refusal| unless_poisoned(host, refusal))
+}
+
 /// Rebuild the plan of member `member`, which committed generation `at`,
 /// without reading the parent.
 ///
@@ -434,12 +461,8 @@ pub fn rebuild_committed_member_plan(
     installed: AdmittedInputsV1,
     composition_unchanged: bool,
 ) -> Result<RebuiltMemberV1, ResumeRefusalV1> {
-    committed_rebuild(host, claim, member, at, installed, composition_unchanged).map_err(
-        |refusal| match refusal {
-            ResumeRefusalV1::Unread if host_poisoned(host) => ResumeRefusalV1::Held,
-            other => other,
-        },
-    )
+    committed_rebuild(host, claim, member, at, installed, composition_unchanged)
+        .map_err(|refusal| unless_poisoned(host, refusal))
 }
 
 /// [`rebuild_committed_member_plan`] before the poisoned host probe.

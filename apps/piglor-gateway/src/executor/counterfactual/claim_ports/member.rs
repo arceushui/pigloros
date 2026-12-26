@@ -1,0 +1,527 @@
+//! The production guarded steps of one member's run.
+//!
+//! Each step brings the authority current, takes the shared authority commit
+//! fence, checks both claimed consents, runs one store command and releases the
+//! fence. The guard moves into that command, so a dropped step cannot release
+//! the fence while the command runs. Only the dry run holds no fence.
+
+use std::num::NonZeroU64;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+
+use pos_core::{CounterfactualGenerationReceiptV1, EntityId, ForkGenerationV1, TimelineId};
+use pos_runtime::counterfactual::coordinator::CounterfactualPendingCommitV1;
+use pos_runtime::counterfactual::host_ports::{fork_ancestry_over, CounterfactualHostPortsV1};
+use pos_runtime::{
+    ErasureExecutionHostV1, PluginComposition, PluginRegistry, RoomParticipantKindV1,
+    RoomParticipantV1, TimelineHistorySegment,
+};
+use ulid::Ulid;
+
+use super::StoredClaimV1;
+use crate::executor::counterfactual::{
+    claim_consents::MemberGuardV1,
+    claim_records::ClaimRefV1,
+    commit::AdmittedInputsV1,
+    member_fork::{
+        fork_member, host_poisoned, member_input_erased, resume_fork, ForkedMemberV1,
+        PreForkInputsV1,
+    },
+    member_run::{
+        AdmittedV1, ForkRefusalV1, GuardFailureV1, GuardedReadV1, MemberPortsV1,
+        ResumeStepRefusalV1, SuffixOutcomeV1,
+    },
+    member_steps::{
+        snapshot::DryRunSnapshotV1, AdmittedMemberV1, MemberHostInputsV1, MemberStepsV1,
+    },
+    plan_rebuild::{reload_receipt, ResumeRefusalV1},
+    records::ClaimRecordV1,
+    run::{
+        read_prefix, DeclaredGenerationV1, FailureAnswerV1, FailureCodeV1, ForkConsentGateV1,
+        StepFailureV1, PREFIX_READ_BOUNDS,
+    },
+    timelines::CounterfactualTimelinesV1,
+    worker::stale_pin,
+};
+use crate::Gateway;
+
+const INTERNAL_ANSWER: FailureAnswerV1 = FailureAnswerV1::Code {
+    code: FailureCodeV1::InternalSafeFailure,
+    retryable: false,
+};
+const INTERNAL: StepFailureV1 = StepFailureV1::Terminal(INTERNAL_ANSWER);
+/// What is not installed is not the profile the claim was committed under.
+const NOT_INSTALLED: FailureAnswerV1 = FailureAnswerV1::Code {
+    code: FailureCodeV1::IncompatibleProfile,
+    retryable: false,
+};
+const REFUSED_HISTORY: StepFailureV1 = StepFailureV1::Terminal(FailureAnswerV1::Code {
+    code: FailureCodeV1::CounterfactualIncomplete,
+    retryable: false,
+});
+
+/// The registry of one Fork run and the composition it is compared with.
+pub struct ForkRegistryV1 {
+    /// The composition of the installed registry.
+    pub installed: PluginComposition,
+    /// A new registry built for the Fork.
+    pub registry: PluginRegistry,
+}
+
+/// Builds the registry of one Fork run.
+pub trait ForkRegistryPortV1: Send + Sync {
+    /// A new registry for a Fork of `claim`, or `None` when none is installed.
+    fn fork_registry(&self, claim: ClaimRefV1<'_>) -> Option<ForkRegistryV1>;
+}
+
+/// What the host supplies for one member.
+#[derive(Debug)]
+pub struct MemberInputsV1 {
+    /// What the host binds for the member's plan.
+    pub admitted: AdmittedInputsV1,
+    /// What its steps run under.
+    pub host: MemberHostInputsV1,
+}
+
+/// Supplies the host inputs of a member.
+pub trait MemberInputsPortV1: Send + Sync {
+    /// The inputs of member `member`, or `None` when none are installed.
+    ///
+    /// It is read before the step takes the fence.
+    fn member_inputs(&self, claim: ClaimRefV1<'_>, member: u8) -> Option<MemberInputsV1>;
+}
+
+/// The ports of a build that installs neither a registry nor host inputs.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UninstalledMemberPortsV1;
+
+impl ForkRegistryPortV1 for UninstalledMemberPortsV1 {
+    fn fork_registry(&self, _: ClaimRefV1<'_>) -> Option<ForkRegistryV1> {
+        None
+    }
+}
+
+impl MemberInputsPortV1 for UninstalledMemberPortsV1 {
+    fn member_inputs(&self, _: ClaimRefV1<'_>, _: u8) -> Option<MemberInputsV1> {
+        None
+    }
+}
+
+/// What the members of every claim run under.
+pub struct MemberRunSetupV1 {
+    /// Builds each Fork's registry.
+    pub registries: Box<dyn ForkRegistryPortV1>,
+    /// Supplies each member's host inputs.
+    pub inputs: Box<dyn MemberInputsPortV1>,
+    /// The Gateway's counterfactual Timelines, which gain each member's Fork.
+    pub timelines: Arc<RwLock<CounterfactualTimelinesV1>>,
+    /// The most Ticks one suffix step commits.
+    pub tick_budget: NonZeroU64,
+}
+
+/// What one member keeps between its steps once its Fork is open.
+struct LiveMemberV1 {
+    forked: ForkedMemberV1,
+    inputs: MemberHostInputsV1,
+    registry: PluginRegistry,
+    gate: Arc<ForkConsentGateV1>,
+    receipt: Option<CounterfactualGenerationReceiptV1>,
+}
+
+/// The value of `slot`; a poisoned lock still holds it.
+fn locked<T>(slot: &Mutex<T>) -> MutexGuard<'_, T> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The entities a Fork's Drivers may draft about: the acting entity and every
+/// participant that is not a persona.
+fn permitted(
+    actor: EntityId,
+    participants: &[RoomParticipantV1],
+) -> impl Iterator<Item = EntityId> + '_ {
+    let others = participants
+        .iter()
+        .filter(|participant| participant.kind != RoomParticipantKindV1::Persona)
+        .map(|participant| participant.entity_id);
+    std::iter::once(actor).chain(others)
+}
+
+/// Restore the Drivers over the parent prefix of the Fork.
+fn restore_over(
+    ports: &dyn CounterfactualHostPortsV1,
+    forked: &ForkedMemberV1,
+    registry: &mut PluginRegistry,
+) -> Result<(), StepFailureV1> {
+    let events = read_prefix(ports, &forked.rebuilt.plan, PREFIX_READ_BOUNDS)?;
+    let ancestry = fork_ancestry_over(ports, forked.timeline_id)?;
+    let segments: Vec<TimelineHistorySegment> = ancestry
+        .iter()
+        .rev()
+        .filter_map(|meta| meta.fork_point)
+        .map(|(timeline, through)| TimelineHistorySegment::new(timeline, through))
+        .collect();
+    registry
+        .restore_driver_state(&segments, &events)
+        .or(Err(REFUSED_HISTORY))
+}
+
+/// Bind the consent gate to `registry` and restore it over the parent prefix.
+fn open_live(
+    host: &mut ErasureExecutionHostV1,
+    record: &ClaimRecordV1,
+    forked: ForkedMemberV1,
+    registry: PluginRegistry,
+    inputs: MemberHostInputsV1,
+) -> Result<LiveMemberV1, GuardFailureV1> {
+    let actor = EntityId::from_ulid(record.actor_entity_id);
+    let participants = &forked.rebuilt.participants;
+    let gate = Arc::new(ForkConsentGateV1::new(permitted(actor, participants)));
+    let mut registry = registry.with_consent_gate(Arc::<ForkConsentGateV1>::clone(&gate));
+    let fork = forked.timeline_id;
+    host.command_sender()
+        .and_then(|mut commands| {
+            commands.with_counterfactual_store(fork, |ports| {
+                restore_over(ports, &forked, &mut registry)
+            })
+        })
+        .map_err(GuardFailureV1::Lending)
+        .and_then(|restored| restored.map_err(GuardFailureV1::Step))
+        .map(|()| LiveMemberV1 {
+            forked,
+            inputs,
+            registry,
+            gate,
+            receipt: None,
+        })
+}
+
+/// Keep the receipt of an admission for the suffix steps.
+fn keep(
+    slot: &mut Option<CounterfactualGenerationReceiptV1>,
+    admitted: Result<AdmittedMemberV1, GuardFailureV1>,
+) -> Result<AdmittedV1, GuardFailureV1> {
+    admitted.map(|admitted| {
+        *slot = Some(admitted.receipt);
+        admitted.admitted
+    })
+}
+
+/// The guarded steps of one member of a claim.
+pub struct GatewayMemberPortsV1<'a> {
+    gateway: &'a Gateway,
+    claim: Arc<StoredClaimV1>,
+    member: u8,
+    committed: Option<ForkGenerationV1>,
+    setup: Arc<MemberRunSetupV1>,
+    live: Arc<Mutex<Option<LiveMemberV1>>>,
+}
+
+impl<'a> GatewayMemberPortsV1<'a> {
+    /// The ports of member `member` of `claim`.
+    ///
+    /// `committed` is the generation the member committed before, which
+    /// [`MemberPortsV1::rebuild_step`] needs.
+    #[must_use]
+    pub fn new(
+        gateway: &'a Gateway,
+        claim: Arc<StoredClaimV1>,
+        member: u8,
+        committed: Option<ForkGenerationV1>,
+        setup: Arc<MemberRunSetupV1>,
+    ) -> Self {
+        Self {
+            gateway,
+            claim,
+            member,
+            committed,
+            setup,
+            live: Arc::default(),
+        }
+    }
+
+    /// The registry and inputs a Fork is opened with, when both are installed.
+    fn installed(&self) -> Option<(ForkRegistryV1, MemberInputsV1)> {
+        let claim = self.claim.claim_ref();
+        let inputs = self.setup.inputs.member_inputs(claim, self.member);
+        self.setup.registries.fork_registry(claim).zip(inputs)
+    }
+
+    /// Take the fence of one step; the consent gate follows what its check
+    /// read.
+    async fn guard(&self) -> Result<MemberGuardV1, GuardFailureV1> {
+        let guarded = self.gateway.guard_member_step(&self.claim.record).await;
+        let standing = guarded.is_ok();
+        locked(&self.live)
+            .iter()
+            .for_each(|live| live.gate.set_standing(standing));
+        guarded
+    }
+
+    /// Open the member's Fork with `create` in one guarded step.
+    async fn open<E: Send + 'static>(
+        &self,
+        (registry, inputs): (ForkRegistryV1, MemberInputsV1),
+        guarded: fn(GuardFailureV1) -> E,
+        create: impl FnOnce(
+                &mut ErasureExecutionHostV1,
+                &mut CounterfactualTimelinesV1,
+                ClaimRefV1<'_>,
+                u8,
+                PreForkInputsV1,
+            ) -> Result<ForkedMemberV1, E>
+            + Send
+            + 'static,
+    ) -> Result<Ulid, E> {
+        let guard = self.guard().await.map_err(guarded)?;
+        let claim = Arc::clone(&self.claim);
+        let setup = Arc::clone(&self.setup);
+        let live = Arc::clone(&self.live);
+        let member = self.member;
+        let ran = self
+            .gateway
+            .store
+            .run_on_host(move |host| {
+                let pre_fork = PreForkInputsV1 {
+                    admitted: inputs.admitted,
+                    installed: registry.installed,
+                    built: registry.registry.composition(),
+                };
+                let created = create(
+                    host,
+                    &mut setup
+                        .timelines
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner),
+                    claim.claim_ref(),
+                    member,
+                    pre_fork,
+                );
+                let opened = created.and_then(|forked| {
+                    open_live(host, &claim.record, forked, registry.registry, inputs.host)
+                        .map_err(guarded)
+                });
+                drop(guard);
+                opened.map(|opened| {
+                    let child = opened.forked.timeline_id.inner();
+                    *locked(&live) = Some(opened);
+                    child
+                })
+            })
+            .await;
+        ran.ok()
+            .flatten()
+            .unwrap_or(Err(guarded(GuardFailureV1::Step(stale_pin()))))
+    }
+
+    /// Run one guarded step over the open Fork.
+    async fn step<T: Send + 'static>(
+        &self,
+        command: impl FnOnce(
+                &mut ErasureExecutionHostV1,
+                &MemberStepsV1<'_>,
+                &mut PluginRegistry,
+                &mut Option<CounterfactualGenerationReceiptV1>,
+                &MemberGuardV1,
+            ) -> Result<T, GuardFailureV1>
+            + Send
+            + 'static,
+    ) -> Result<T, GuardFailureV1> {
+        let guard = self.guard().await?;
+        let claim = Arc::clone(&self.claim);
+        let live = Arc::clone(&self.live);
+        let member = self.member;
+        let ran = self
+            .gateway
+            .store
+            .run_on_host(move |host| {
+                let answer =
+                    locked(&live)
+                        .as_mut()
+                        .map_or(Err(GuardFailureV1::Step(INTERNAL)), |live| {
+                            let steps = MemberStepsV1 {
+                                claim: claim.claim_ref(),
+                                member,
+                                forked: &live.forked,
+                                inputs: &live.inputs,
+                            };
+                            command(host, &steps, &mut live.registry, &mut live.receipt, &guard)
+                        });
+                drop(guard);
+                answer
+            })
+            .await;
+        ran.ok()
+            .flatten()
+            .unwrap_or(Err(GuardFailureV1::Step(stale_pin())))
+    }
+}
+
+impl MemberPortsV1 for GatewayMemberPortsV1<'_> {
+    type Snapshot = Arc<DryRunSnapshotV1>;
+    type Declared = Arc<DeclaredGenerationV1>;
+
+    async fn fork_step(&mut self) -> Result<Ulid, ForkRefusalV1> {
+        let installed = self
+            .installed()
+            .ok_or(ForkRefusalV1::Check(NOT_INSTALLED))?;
+        self.open(installed, ForkRefusalV1::Guard, fork_member)
+            .await
+    }
+
+    async fn host_poisoned(&mut self) -> bool {
+        let probed = self.gateway.store.run_on_host(host_poisoned).await;
+        probed.ok().flatten().unwrap_or(false)
+    }
+
+    async fn input_erased(&mut self) -> bool {
+        let claim = Arc::clone(&self.claim);
+        let committed = self.committed.map(|at| at.fork);
+        let child: Option<TimelineId> = locked(&self.live)
+            .as_ref()
+            .map(|live| live.forked.timeline_id)
+            .or(committed);
+        let probed = self
+            .gateway
+            .store
+            .run_on_host(move |host| member_input_erased(host, claim.claim_ref(), child))
+            .await;
+        probed.ok().flatten().unwrap_or(false)
+    }
+
+    async fn guarded_read(
+        &mut self,
+        restarted: bool,
+    ) -> Result<GuardedReadV1<Self::Snapshot>, GuardFailureV1> {
+        let read = self
+            .step(move |host, steps, _, _, guard| {
+                guard
+                    .revocation_epoch()
+                    .and_then(|epoch| steps.guarded_read(host, restarted, epoch))
+            })
+            .await;
+        read.map(|read| GuardedReadV1 {
+            snapshot: Arc::new(read.snapshot),
+            revocation_epoch: read.revocation_epoch,
+            generation: read.generation,
+        })
+    }
+
+    async fn declare(
+        &mut self,
+        snapshot: &Self::Snapshot,
+    ) -> Result<Self::Declared, StepFailureV1> {
+        let snapshot = Arc::clone(snapshot);
+        let claim = Arc::clone(&self.claim);
+        let live = Arc::clone(&self.live);
+        let member = self.member;
+        let ran = tokio::task::spawn_blocking(move || {
+            let mut slot = locked(&live);
+            slot.as_mut().map_or(Err(INTERNAL), |live| {
+                let steps = MemberStepsV1 {
+                    claim: claim.claim_ref(),
+                    member,
+                    forked: &live.forked,
+                    inputs: &live.inputs,
+                };
+                steps.declare(&snapshot, &mut live.registry).map(Arc::new)
+            })
+        })
+        .await;
+        ran.unwrap_or(Err(INTERNAL))
+    }
+
+    async fn publish(
+        &mut self,
+        declared: &Self::Declared,
+        read_epoch: u64,
+    ) -> Result<(), GuardFailureV1> {
+        let declared = Arc::clone(declared);
+        self.step(move |host, steps, _, _, guard| {
+            guard
+                .revocation_epoch()
+                .and_then(|epoch| steps.publish(host, &declared, read_epoch, epoch))
+        })
+        .await
+    }
+
+    async fn admit(
+        &mut self,
+        declared: &Self::Declared,
+        read_epoch: u64,
+    ) -> Result<AdmittedV1, GuardFailureV1> {
+        let declared = Arc::clone(declared);
+        self.step(move |host, steps, registry, receipt, guard| {
+            let admitted = guard
+                .revocation_epoch()
+                .and_then(|epoch| steps.admit(host, registry, &declared, read_epoch, epoch));
+            keep(receipt, admitted)
+        })
+        .await
+    }
+
+    async fn resolve_pending(
+        &mut self,
+        pending: CounterfactualPendingCommitV1,
+    ) -> Result<AdmittedV1, GuardFailureV1> {
+        self.step(move |host, steps, _, receipt, _| {
+            keep(receipt, steps.resolve_pending(host, pending))
+        })
+        .await
+    }
+
+    async fn rebuild_step(&mut self) -> Result<(), ResumeStepRefusalV1> {
+        let installed =
+            self.installed()
+                .ok_or(ResumeStepRefusalV1::Read(ResumeRefusalV1::Member(
+                    NOT_INSTALLED,
+                )))?;
+        let at = self
+            .committed
+            .ok_or(ResumeStepRefusalV1::Read(ResumeRefusalV1::Member(
+                INTERNAL_ANSWER,
+            )))?;
+        self.open(
+            installed,
+            ResumeStepRefusalV1::Guard,
+            move |host, timelines, claim, member, inputs| {
+                resume_fork(host, timelines, claim, member, at, inputs)
+                    .map_err(ResumeStepRefusalV1::Read)
+            },
+        )
+        .await
+        .map(drop)
+    }
+
+    async fn load_receipt(&mut self, generation: u64) -> Result<(), ResumeStepRefusalV1> {
+        let loaded = self
+            .step(move |host, steps, _, receipt, _| {
+                let at = ForkGenerationV1 {
+                    fork: steps.forked.timeline_id,
+                    generation,
+                };
+                Ok(reload_receipt(host, steps.claim, at).map(|found| *receipt = Some(found)))
+            })
+            .await;
+        loaded
+            .map_err(ResumeStepRefusalV1::Guard)
+            .and_then(|read| read.map_err(ResumeStepRefusalV1::Read))
+    }
+
+    async fn suffix_step(&mut self) -> Result<SuffixOutcomeV1, GuardFailureV1> {
+        let tick_budget = self.setup.tick_budget;
+        self.step(move |host, steps, registry, receipt, _| {
+            (*receipt)
+                .ok_or(GuardFailureV1::Step(INTERNAL))
+                .and_then(|receipt| steps.suffix_step(host, registry, receipt, tick_budget))
+        })
+        .await
+    }
+
+    async fn verify_recorded_graph(&mut self) -> Result<(), GuardFailureV1> {
+        self.step(|host, steps, _, _, _| steps.verify_recorded_graph(host))
+            .await
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests;

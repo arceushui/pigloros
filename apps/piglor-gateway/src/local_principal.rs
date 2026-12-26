@@ -1925,6 +1925,8 @@ mod tests {
     use axum::response::IntoResponse;
 
     mod claim_consents;
+    #[cfg(target_os = "linux")]
+    mod claim_members;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 

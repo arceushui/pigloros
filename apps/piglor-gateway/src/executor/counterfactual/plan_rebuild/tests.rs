@@ -22,6 +22,7 @@ use crate::executor::counterfactual::{
         CommitCommandV1, CommitErrorV1, CommitInputsV1, CommitLimitsV1, CommitRequestV1,
         CommitStateV1, CommittedClaimV1, RequesterV1, CONTENT_EVENT_TYPE,
     },
+    member_fork::tests::{fork_host, poison},
     quota::{CounterfactualQuotaV1, QuotaLimitsV1},
     records::{
         value_descriptors, ConditionV1, ConsentRefsV1, CounterfactualKindV1, EnsembleForkRequestV1,
@@ -452,6 +453,7 @@ fn binding_the_sources_replaces_every_value_the_room_and_cut_fix() {
             scheduler_seed: [0x36; 32],
             plugin_composition_hash: [0x37; 32],
             scope: RoomScopeV1::default(),
+            participants: Vec::new(),
         },
         parent_cut_digest: [0x33; 32],
     };
@@ -521,6 +523,28 @@ fn a_cut_that_ends_no_tick_or_cannot_be_read_is_refused() {
         fixture.refused(0, &[]),
         PlanRebuildErrorV1::Host(ErasureHostErrorV1::AdapterFailure)
     );
+}
+
+#[test]
+fn a_receipt_read_on_a_poisoned_host_holds_the_member() {
+    let mut fixture = Fixture::on(
+        Sources::on(fork_host(StoreConfig::Memory)),
+        fork_request(),
+        ReplayClaimV1::StructuralOnly,
+        &[],
+    );
+    poison(&mut fixture.sources.host, parent());
+    let claim = ClaimRefV1 {
+        claim_event_id: fixture.committed.claim_event_id,
+        entity: fixture.entity,
+        record: &fixture.committed.claim,
+    };
+    let at = ForkGenerationV1 {
+        fork: parent(),
+        generation: 1,
+    };
+    let read = reload_receipt(&mut fixture.sources.host, claim, at);
+    assert_eq!(read, Err(ResumeRefusalV1::Held));
 }
 
 #[test]
