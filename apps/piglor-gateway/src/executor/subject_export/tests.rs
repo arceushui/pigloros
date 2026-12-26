@@ -9,7 +9,15 @@ use pos_core::{
     ErasureContainmentGateV1, ErasureRecoveryLimitsV1, ErasureReferenceV1, ErasureReplayClaimV1,
     EventStore, GatewayModeBindingHostV1, GatewayModeProfileRefV1, GatewayRevisionKindV1,
     GatewayRevisionStateV1, GatewayRevisionTombstoneV1, GeoLocationAdmissionFenceV1, Hash,
-    OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore,
+    KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, OwnTracksEnrollmentRequestV1,
+    OwnTracksEnrollmentStore, PublicKey, Signature, TimelineEventEnvelopeInputV1,
+    TimelineEventEnvelopeV1, WallTime,
+};
+use pos_crypto::{
+    key_roles::{
+        sign_timeline_event_for_registered_role, verify_timeline_event_for_role, SigningKeyMaterial,
+    },
+    signing::verifying_key_from_public_key,
 };
 use pos_runtime::{
     decode_export_events_member_v1, decode_export_manifest_v1, decode_export_revision_member_v1,
@@ -3038,4 +3046,171 @@ fn geographic_evidence_after_the_cut_keeps_a_sqlite_export_readable() {
     let actor = EntityId::new();
     let (host, root) = sqlite_geographic_host(&directory, actor);
     check_geographic_evidence(host, actor, root, true);
+}
+
+fn sqlite_export_host(directory: &tempfile::TempDir) -> ErasureExecutionHostV1 {
+    let path = directory
+        .path()
+        .join("signed.db")
+        .to_str()
+        .ok_or("temporary path is not UTF-8")
+        .must()
+        .to_owned();
+    let mut store = SqliteStore::open(&path).must();
+    store
+        .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
+        .must();
+    bind_test_store(&mut store, GatewayModeProfileIdV1::Local).must();
+    drop(store);
+    let host = ErasureExecutionHostV1::open_gateway_verified_empty(
+        StoreConfig::Sqlite { path },
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    )
+    .must();
+    test_attach_host(host, &test_binding(GatewayModeProfileIdV1::Local, []))
+}
+
+/// The bytes of the `events` member of `timeline` in `export_id`.
+fn timeline_member_bytes(
+    host: &mut ErasureExecutionHostV1,
+    actor: EntityId,
+    export_id: EventId,
+    timeline: TimelineId,
+) -> Vec<u8> {
+    let page = export_ok(read_export_page(host, actor, export_id, None)).must();
+    let member_ref = export_member_ref_v1(ExportDataSourceV1::Timeline(timeline));
+    let item = page
+        .members
+        .into_iter()
+        .find(|item| item.member_ref == member_ref)
+        .ok_or("the Timeline is a member")
+        .must();
+    export_ok(member_bytes_of(host, actor, export_id, item.index)).must()
+}
+
+/// The payloads of the signed rows of one exported `events` member, each
+/// verified under `public_key` from the exported bytes alone.
+fn verified_signed_payloads(
+    member_bytes: &[u8],
+    actor: EntityId,
+    public_key: &PublicKey,
+) -> Vec<Vec<u8>> {
+    let member = decode_export_events_member_v1(member_bytes, actor).must();
+    let key = verifying_key_from_public_key(public_key).must();
+    member
+        .rows
+        .into_iter()
+        .filter_map(|row| match row {
+            ExportEventRowV1::Kept(kept) => Some(kept),
+            ExportEventRowV1::Withheld(_) => None,
+        })
+        .map(|kept| {
+            let signed = kept.signed.ok_or("a signed row").must();
+            let payload = CanonicalBytes::from_vec(kept.payload.clone());
+            let envelope = TimelineEventEnvelopeV1::new(
+                TimelineEventEnvelopeInputV1 {
+                    identity: signed.identity,
+                    origin_timeline_id: signed.origin_timeline_id,
+                    event_id: kept.event_id,
+                    origin_logical_seq: Seq::from_u64(signed.origin_logical_seq),
+                    entity_id: kept.entity,
+                    event_type: kept.event_type,
+                    schema_version: 1,
+                    wall_time: WallTime::from_micros(signed.wall_time_micros),
+                    causation_id: kept.causation_id,
+                    correlation_id: kept.correlation_id,
+                },
+                &payload,
+            )
+            .must();
+            verify_timeline_event_for_role(
+                &key,
+                signed.identity,
+                &envelope,
+                &payload,
+                &Signature::from_bytes(signed.signature),
+            )
+            .must();
+            kept.payload
+        })
+        .collect()
+}
+
+/// Sign one Event on a root and one on its Fork, export both and verify the
+/// signatures from the exported members.
+fn check_exported_signatures(mut host: ErasureExecutionHostV1) {
+    let actor = EntityId::new();
+    let material = SigningKeyMaterial::from_seed(&[3; 32]);
+    let identity = KeyIdentityV1::new("export-owner", KeyRoleV1::TimelineIntegritySigning, 1);
+    let mut registry = KeyRegistryStateV1::new();
+    registry
+        .register_key(KeyRegistrationV1::new(
+            identity,
+            material.material_digest(),
+            Some(material.public_verification_key()),
+        ))
+        .must();
+    let root = owned_root(&mut host, actor, 0);
+    host.command_sender()
+        .must()
+        .save_key_registry(root, &registry)
+        .must();
+    let mut sign = |authorized: &mut KeyRegistryStateV1,
+                    envelope: &TimelineEventEnvelopeV1,
+                    payload: &CanonicalBytes| {
+        sign_timeline_event_for_registered_role(authorized, &material, envelope, payload)
+            .map_err(|error| pos_core::CoreError::Storage(error.to_string()))
+    };
+    let mut append = |host: &mut ErasureExecutionHostV1, timeline: TimelineId, byte: u8| {
+        let draft = EventDraft::new(
+            actor,
+            Kind::new("note"),
+            CanonicalBytes::from_vec(vec![byte]),
+        );
+        host.command_sender()
+            .must()
+            .append_timeline_signed_authorized(
+                timeline,
+                &registry,
+                &draft,
+                identity,
+                material.material_digest(),
+                material.public_verification_key(),
+                &mut sign,
+            )
+            .must()
+    };
+    append(&mut host, root, 1);
+    let fork = host
+        .command_sender()
+        .must()
+        .fork_timeline(root, Seq::from_u64(1), "f")
+        .must()
+        .id();
+    append(&mut host, fork, 2);
+    let export_id = export_ok(admit_export(
+        &mut host,
+        &fresh_export_commit(actor, "k-1", EVENTS),
+        &export_admission_of(ExportLimitsV1::SERVED),
+    ))
+    .must()
+    .export_id;
+    for (timeline, payload) in [(root, vec![1]), (fork, vec![2])] {
+        let member = timeline_member_bytes(&mut host, actor, export_id, timeline);
+        assert_eq!(
+            verified_signed_payloads(&member, actor, &material.public_verification_key()),
+            [payload]
+        );
+    }
+}
+
+#[test]
+fn exported_signed_rows_of_a_memory_store_verify() {
+    check_exported_signatures(export_host());
+}
+
+#[test]
+fn exported_signed_rows_of_a_sqlite_store_verify() {
+    let directory = tempfile::tempdir().must();
+    check_exported_signatures(sqlite_export_host(&directory));
 }
