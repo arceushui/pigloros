@@ -2,7 +2,7 @@
 
 use pos_crypto::resident::key_file::ResidentLogEntryV1;
 
-use super::copy::{copy, look, place, with_place};
+use super::copy::{look, place, with_place};
 use super::*;
 
 fn numbers(holder: &ResidentKeyHolder) -> Vec<u64> {
@@ -190,6 +190,17 @@ fn a_deletion_that_does_not_fit_leaves_the_keys() -> TestResult {
     noted.host.handed_out.push([9; 16]);
     assert!(!entry_fits(full.counted_len(), noted.counted_len()));
     assert!(fits(&full, &noted));
+    // So does a new entry that leaves the file no longer than it was.
+    let mut shorter = full.clone();
+    shorter.shared.keys.clear();
+    shorter.host.handed_out.clear();
+    shorter.shared.log.push(ResidentLogEntryV1 {
+        number: full.shared.number,
+        time: now(),
+        deletion: retention(vec![[9; 16]]),
+    });
+    assert!(shorter.counted_len() > MAX_BYTES_WITH_NEW_ENTRY);
+    assert!(fits(&full, &shorter));
     Ok(())
 }
 
@@ -248,7 +259,8 @@ fn with_entry(content: &ResidentKeyFileV1, deletion: ResidentDeletionV1) -> usiz
 /// An ended retention of so many keys that its entry leaves a file less than
 /// `margin` and at most `margin + 17` bytes below the limit for a new entry.
 fn leaving(content: &ResidentKeyFileV1, margin: usize) -> ResidentDeletionV1 {
-    const SOME: u32 = 3_000_000;
+    // A list this long has the array head of every longer one.
+    const SOME: u32 = 65_536;
     let length = with_entry(content, retention(countless(SOME)));
     // Each further key id takes 17 bytes.
     let more = (MAX_BYTES_WITH_NEW_ENTRY - margin - length) / 17;
@@ -296,31 +308,29 @@ fn a_full_file_notes_a_copy_and_takes_no_longer_one() -> TestResult {
     let place = place()?;
     let mut holder = with_place(&state, &place)?;
     holder.make_keys()?;
-    let mut full = holder.content.clone();
-    // One long entry: the file is written and read far faster than with many.
+    // The copy is made while the file is short, so that the long file is
+    // written only once: with the notes of that copy.
+    let looked = look(&mut holder, now())?;
+    let job = holder.prepare_copy(&looked, now())?.ok_or("no job")?;
+    // One long entry: the file is written far faster than with many.
     let filling = ResidentLogEntryV1 {
-        number: full.shared.number + 1,
+        number: holder.content.shared.number,
         time: now(),
-        deletion: leaving(&full, 100),
+        deletion: leaving(&holder.content, 100),
     };
-    full.shared.log = vec![filling];
-    holder.commit(full)?;
+    holder.content.shared.log = vec![filling];
     let counted = holder.content.counted_len();
     assert!(counted <= MAX_BYTES_WITH_NEW_ENTRY && counted > MAX_BYTES_WITH_NEW_ENTRY - 400);
 
     // The notes of a confirmed copy take the file past the limit all the same.
-    copy(&mut holder, now())?.ok_or("not confirmed")?;
+    holder.confirm(&job.run(), now())?;
     assert_eq!(holder.status().deletions_not_final, 0);
     assert!(holder.content.counted_len() > MAX_BYTES_WITH_NEW_ENTRY);
 
-    // Past it an entry is refused, unless the file gets no longer by it.
+    // Past it an entry is refused.
     assert_eq!(
         holder.destroy(erasure(1, Vec::new())?, now(), now()),
         Err(ResidentKeyErrorV1::DeletionDoesNotFit)
     );
-    let mut keys: Vec<[u8; 16]> = holder.facts().keys.iter().map(|k| k.key_id).collect();
-    keys.sort_unstable();
-    holder.destroy(retention(keys), now(), now())?;
-    assert!(holder.facts().keys.is_empty());
     Ok(())
 }

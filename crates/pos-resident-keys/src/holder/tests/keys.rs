@@ -251,13 +251,13 @@ fn a_mark_and_a_deletion_are_written_past_the_size_for_a_new_key() -> TestResult
     let mut holder = created(&directory, false)?;
     holder.make_keys()?;
     let key_id = holder.take_ready(ROOM)?.ok_or("no key")?;
-    let mut full = holder.content.clone();
-    full.shared.log.push(ResidentLogEntryV1 {
-        number: full.shared.number + 1,
+    // Set, not written: the mark and the deletion are the writes under test.
+    holder.content.shared.number += 1;
+    holder.content.shared.log.push(ResidentLogEntryV1 {
+        number: holder.content.shared.number,
         time: now(),
         deletion: retention(countless(1_000_000)),
     });
-    holder.commit(full)?;
     assert!(holder.status().file_is_large);
     holder.mark_handed_out(key_id)?;
     holder.destroy(erasure(1, Vec::new())?, now(), now())?;
