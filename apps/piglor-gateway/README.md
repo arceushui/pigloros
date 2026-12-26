@@ -509,9 +509,11 @@ A command runs only under its own systemd unit,
 `pigloros.resident-keys`; `switch-on` may also find `pigloros.resident-keys.old`. All of them but
 `status` need the Gateway stopped. These units are not installed yet.
 
-`switch-on` exits with 80 when it refuses without having changed anything (the database has no
-erasure identity, or there is a key file already), with 81 when it finished an earlier starting
-again instead, and with 1 for every other failure. After 81 or 1, keep both credentials.
+`switch-on` exits with 0 when it is done, with 80 when it refuses without having changed
+anything (the database has no erasure identity, or there is a key file already), with 81 when it
+finished an earlier starting again instead, and with 1 for every other failure. After 0 or 81 the
+new credential has to be put in place, after 80 it is thrown away, and after 1 both credentials
+are kept.
 
 ## Owner store deployment
 

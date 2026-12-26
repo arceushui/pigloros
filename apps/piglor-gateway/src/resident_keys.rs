@@ -66,7 +66,7 @@ pub enum ResidentCommandErrorV1 {
     NoDatabase,
     #[error("The database can't be used ({0}). Check that it is the Gateway's database and that the Gateway is stopped, then run this again.")]
     Database(String),
-    #[error("Refused, nothing was changed: the database has no erasure identity. Set up Local erasure first with provision-local-erasure, then switch keys on.")]
+    #[error("Refused, nothing was changed: the database has no erasure identity. Set up Local erasure first: run provision-local-erasure and have its bundle signed and installed. Then switch keys on.")]
     NoErasureIdentity,
     #[error("Refused, nothing was changed: there is a key file already, so keys are switched on. `resident-keys status` shows what it holds. If it can't be read, restore it or start again.")]
     KeyFileThere,
