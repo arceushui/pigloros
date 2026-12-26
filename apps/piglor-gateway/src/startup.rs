@@ -10,6 +10,9 @@ use std::{
     net::SocketAddr,
 };
 
+#[cfg(target_os = "linux")]
+use std::pin::Pin;
+
 use axum::Router;
 use pos_runtime::{ErasureCoordinatorCompositionV1, ErasureExecutionHostV1};
 use pos_store::StoreConfig;
@@ -147,7 +150,10 @@ pub async fn bind_with_counterfactual_worker(
     mode: &GatewayModeBindingV1,
 ) -> io::Result<(TcpListener, CounterfactualWorkerTaskV1)> {
     let listener = TcpListener::bind(mode.tcp_addr()).await?;
-    let started = start_counterfactual_worker(gateway, erasure, mode).await;
+    // Boxed as a trait object so that the serve futures do not nest its type.
+    let starting: Pin<Box<dyn Future<Output = _> + Send + '_>> =
+        Box::pin(start_counterfactual_worker(gateway, erasure, mode));
+    let started = starting.await;
     started
         .map(|worker| (listener, worker))
         .map_err(io::Error::other)
