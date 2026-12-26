@@ -167,21 +167,22 @@ fn classifications_and_registry_roles_keep_their_exact_wire_codes() -> TestResul
         ArtifactTransitionRuleV1::Remove,
     ];
     let roles = [
-        KeyRoleV1::SubjectDataEncryption,
-        KeyRoleV1::SubjectAttributionSigning,
-        KeyRoleV1::TimelineIntegritySigning,
-        KeyRoleV1::PluginReleaseSigning,
-        KeyRoleV1::ExportRecipientEncryption,
-        KeyRoleV1::ConformanceEvaluatorSigning,
-        KeyRoleV1::ConformanceReportSigning,
-        KeyRoleV1::CommunityArtifactEncryption,
-        KeyRoleV1::ConformanceHistorySigning,
-        KeyRoleV1::ConformanceTrapReproductionSigning,
+        (0_u64, KeyRoleV1::SubjectDataEncryption),
+        (1_u64, KeyRoleV1::SubjectAttributionSigning),
+        (2_u64, KeyRoleV1::TimelineIntegritySigning),
+        (3_u64, KeyRoleV1::PluginReleaseSigning),
+        (4_u64, KeyRoleV1::ExportRecipientEncryption),
+        (5_u64, KeyRoleV1::ConformanceEvaluatorSigning),
+        (6_u64, KeyRoleV1::ConformanceReportSigning),
+        (7_u64, KeyRoleV1::CommunityArtifactEncryption),
+        (8_u64, KeyRoleV1::ConformanceHistorySigning),
+        (9_u64, KeyRoleV1::ConformanceTrapReproductionSigning),
+        (11_u64, KeyRoleV1::ExportManifestSigning),
     ];
     for (class_code, data_class) in classes.into_iter().enumerate() {
         for (option_code, optionality) in optionalities.into_iter().enumerate() {
             for (transition_code, transition) in transitions.into_iter().enumerate() {
-                for (role_code, role) in roles.into_iter().enumerate() {
+                for (role_code, role) in roles {
                     let mut fields = input();
                     fields.data_class = data_class;
                     fields.optionality = optionality;
@@ -194,7 +195,7 @@ fn classifications_and_registry_roles_keep_their_exact_wire_codes() -> TestResul
                     expected[8] = Value::Integer(u64::try_from(option_code)?.into());
                     expected[9] = Value::Integer(u64::try_from(transition_code)?.into());
                     expected[11] = Value::Array(vec![Value::Array(vec![
-                        Value::Integer(u64::try_from(role_code)?.into()),
+                        Value::Integer(role_code.into()),
                         Value::Bytes(ordered_hash(1).as_bytes().to_vec()),
                         Value::Bytes(vec![9; 32]),
                     ])]);
@@ -412,6 +413,7 @@ fn nested_key_rows_and_counts_are_bounded_before_allocation() -> TestResult {
     }
     for (role, error) in [
         (10, WorldArtifactErrorV1::UnsupportedValue),
+        (12, WorldArtifactErrorV1::UnsupportedValue),
         (256, WorldArtifactErrorV1::FieldOutOfBounds),
     ] {
         let mut row = good_key.clone();

@@ -53,6 +53,8 @@ pub enum KeyRoleV1 {
     ConformanceHistorySigning = 8,
     /// Signs trap-reproduction attestations (DSSE envelopes only).
     ConformanceTrapReproductionSigning = 9,
+    /// Signs Subject Export manifests (role-bound signatures only).
+    ExportManifestSigning = 11,
 }
 
 impl KeyRoleV1 {
@@ -81,10 +83,10 @@ impl KeyRoleV1 {
     ///
     /// Returns [`KeyRegistryErrorV1::InvalidRoleCode`] for an unknown code.
     pub const fn from_code(code: u8) -> Result<Self, KeyRegistryErrorV1> {
-        if code <= Self::ConformanceTrapReproductionSigning as u8 {
-            Ok(Self::ROLES_BY_CODE[code as usize])
-        } else {
-            Err(KeyRegistryErrorV1::InvalidRoleCode)
+        match code {
+            0..=9 => Ok(Self::ROLES_BY_CODE[code as usize]),
+            11 => Ok(Self::ExportManifestSigning),
+            _ => Err(KeyRegistryErrorV1::InvalidRoleCode),
         }
     }
 
@@ -99,7 +101,8 @@ impl KeyRoleV1 {
         match self {
             Self::SubjectAttributionSigning
             | Self::TimelineIntegritySigning
-            | Self::PluginReleaseSigning => Ok(()),
+            | Self::PluginReleaseSigning
+            | Self::ExportManifestSigning => Ok(()),
             Self::ConformanceEvaluatorSigning
             | Self::ConformanceReportSigning
             | Self::ConformanceHistorySigning
@@ -125,6 +128,7 @@ impl KeyRoleV1 {
                 | Self::ConformanceReportSigning
                 | Self::ConformanceHistorySigning
                 | Self::ConformanceTrapReproductionSigning
+                | Self::ExportManifestSigning
         )
     }
 
@@ -290,7 +294,8 @@ impl KeyIdentityV1 {
             | KeyRoleV1::ConformanceEvaluatorSigning
             | KeyRoleV1::ConformanceReportSigning
             | KeyRoleV1::ConformanceHistorySigning
-            | KeyRoleV1::ConformanceTrapReproductionSigning => {
+            | KeyRoleV1::ConformanceTrapReproductionSigning
+            | KeyRoleV1::ExportManifestSigning => {
                 Err(KeyRegistryErrorV1::HistoricalDecryptionRoleRequired)
             }
         }
@@ -1742,13 +1747,16 @@ mod tests {
             KeyRoleV1::CommunityArtifactEncryption,
             KeyRoleV1::ConformanceHistorySigning,
             KeyRoleV1::ConformanceTrapReproductionSigning,
+            KeyRoleV1::ExportManifestSigning,
         ] {
             assert_eq!(KeyRoleV1::from_code(role.code()), Ok(role));
         }
-        assert_eq!(
-            KeyRoleV1::from_code(10),
-            Err(KeyRegistryErrorV1::InvalidRoleCode)
-        );
+        for code in [10, 12] {
+            assert_eq!(
+                KeyRoleV1::from_code(code),
+                Err(KeyRegistryErrorV1::InvalidRoleCode)
+            );
+        }
     }
 
     #[test]

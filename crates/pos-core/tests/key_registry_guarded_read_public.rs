@@ -167,7 +167,7 @@ fn lifecycle(owner: &str, role: KeyRoleV1) -> Fallible<Vec<(KeyRegistryStateV1, 
     ])
 }
 
-const ROLES: [KeyRoleV1; 10] = [
+const ROLES: [KeyRoleV1; 11] = [
     KeyRoleV1::SubjectDataEncryption,
     KeyRoleV1::SubjectAttributionSigning,
     KeyRoleV1::TimelineIntegritySigning,
@@ -178,6 +178,7 @@ const ROLES: [KeyRoleV1; 10] = [
     KeyRoleV1::CommunityArtifactEncryption,
     KeyRoleV1::ConformanceHistorySigning,
     KeyRoleV1::ConformanceTrapReproductionSigning,
+    KeyRoleV1::ExportManifestSigning,
 ];
 
 #[test]
