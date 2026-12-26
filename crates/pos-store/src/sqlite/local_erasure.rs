@@ -311,6 +311,8 @@ impl SqliteStore {
                     .map(|_| registry)
             })
             .and_then(|registry| self.save_key_registry_in_transaction(&registry).ok())
+            // A person key's row changes with its record.
+            .and_then(|()| self.complete_resident_person_row(request.identity).ok())
             .ok_or(ErasureErrorV1::KeyDestructionFailed)
     }
 }

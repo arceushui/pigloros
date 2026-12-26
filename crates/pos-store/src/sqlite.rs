@@ -6536,6 +6536,7 @@ impl EventStore for SqliteStore {
                 let mut registry = self.load_key_registry()?.ok_or_else(|| {
                     CoreError::Storage("durable key registry is unavailable".to_owned())
                 })?;
+                self.ensure_no_resident_person_row(request.identity)?;
                 let outcome = registry.begin_key_destruction(request).map_err(|error| {
                     CoreError::Storage(format!("ledger key destruction: {error}"))
                 })?;
@@ -6559,6 +6560,7 @@ impl EventStore for SqliteStore {
                     let mut registry = self.load_key_registry()?.ok_or_else(|| {
                         CoreError::Storage("durable key registry is unavailable".to_owned())
                     })?;
+                    self.ensure_no_resident_person_row(request.identity)?;
                     let outcome = registry
                         .complete_key_destruction(request, deletion_receipt)
                         .map_err(|error| {

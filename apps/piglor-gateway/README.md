@@ -499,8 +499,9 @@ non-loopback listener is spectator-only.
 |---|---|
 | `switch-on <database>` | writes the first key file, or finishes an earlier run |
 | `status` | reads the key file, or the running Gateway's status file |
-| `set-up-backup <database> <recovery-public-key> <second-place>` | adds a backup and sets up its second place |
-| `add-second-place <database> <second-place>` | sets up another directory, or a new disk |
+| `show-second-place <database> <second-place>` | checks a directory without writing and prints the source and mount point found there |
+| `set-up-backup <database> <recovery-public-key> <second-place> <source> <mount-point>` | adds a backup and sets up its second place |
+| `add-second-place <database> <second-place> <source> <mount-point>` | sets up another directory, or a new disk |
 | `enter-check-code <database> <check-code>` | proves the copy |
 | `change-recovery-key <database> <recovery-public-key>` | seals later copies to another key |
 | `make-recovery-key <public-key-file>` | on an offline machine: makes a key pair and shows the private key once |
@@ -512,11 +513,17 @@ A command of a host runs only under its own systemd unit,
 `status` need the Gateway stopped. These units are not installed yet. The offline commands need a
 terminal for their input and output, and read the private recovery key with the echo off.
 
+`set-up-backup` and `add-second-place` refuse, before anything is written, unless the source and
+mount point that they find are the ones given, so give them what `show-second-place` printed and
+you recognised. All three units need the same sandbox settings, or they may see another mount.
+The running Gateway doesn't take the second place yet. It will take it from a `serve` option in a
+drop-in of its unit, which also has to name the directory in `ReadWritePaths`.
+
 `switch-on` exits with 0 when it is done, with 80 when it refuses without having changed
-anything (the database has no erasure identity, or there is a key file already), with 81 when it
-finished an earlier starting again instead, and with 1 for every other failure. After 0 or 81 the
-new credential has to be put in place, after 80 it is thrown away, and after 1 both credentials
-are kept.
+anything (the database has no erasure identity or had a key file before, or there is a key file
+already), with 81 when it finished an earlier run that wasn't a switching on, and with 1 for every
+other failure. After 0 or 81 the new credential has to be put in place, and after 80 it is thrown
+away. After 1, and after any other end, such as a panic or a signal, both credentials are kept.
 
 ## Owner store deployment
 

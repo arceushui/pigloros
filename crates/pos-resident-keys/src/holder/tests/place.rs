@@ -338,3 +338,39 @@ fn state_directory_root_and_place_on_three_file_systems() -> TestResult {
     }
     Ok(())
 }
+
+/// The source that the mount table names for what is mounted at a path.
+fn mounted_at(mount_point: &str) -> Option<String> {
+    let table = fs::read_to_string("/proc/self/mountinfo").ok()?;
+    table
+        .lines()
+        .rev()
+        .filter_map(|line| line.split_once(" - "))
+        .find(|(before, _)| before.split(' ').nth(4) == Some(mount_point))
+        .and_then(|(_, after)| after.split(' ').nth(1).map(str::to_owned))
+}
+
+#[test]
+fn the_mount_of_a_second_place_is_told_without_writing() -> TestResult {
+    let state = state()?;
+    let second = place()?;
+    let settings = placed(&state, second.path());
+    let mount = settings.second_place_mount()?;
+    assert_eq!(mount.mount_point, "/dev/shm");
+    assert_eq!(Some(mount.source), mounted_at("/dev/shm"));
+    assert!(!mark_path(second.path()).exists());
+    put_mark(second.path())?;
+    fs::set_permissions(mark_path(second.path()), Permissions::from_mode(0o644))?;
+    let refused = Some(ResidentKeyErrorV1::PlaceRefused);
+    assert_eq!(settings.second_place_mount().err(), refused);
+    // A directory on the file system of the state directory, and none at all.
+    let same_disk = private_directory_in(state.path(), "second")?;
+    let settings = placed(&state, &same_disk);
+    assert_eq!(settings.second_place_mount().err(), refused);
+    let settings = ResidentKeyConfigV1 {
+        second_place: None,
+        ..settings
+    };
+    assert_eq!(settings.second_place_mount().err(), refused);
+    Ok(())
+}

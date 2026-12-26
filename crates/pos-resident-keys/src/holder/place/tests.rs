@@ -52,12 +52,15 @@ fn a_pool_without_a_known_source_is_unknown() {
 
 #[test]
 fn the_mount_table_names_the_source_of_a_mount_id() {
+    let mount_source = |table, mount_id| mount_line(table, mount_id).map(|(_, source)| source);
     let table = "22 1 8:1 / / rw shared:1 - ext4 /dev/sda1 rw\n\
                  36 22 0:31 /@ /data rw,noatime - btrfs /dev/sdb rw\n\
                  a line without the separator";
     assert_eq!(mount_source(table, 36), Some("/dev/sdb"));
     assert_eq!(mount_source(table, 22), Some("/dev/sda1"));
     assert_eq!(mount_source(table, 3), None);
+    assert_eq!(mount_line(table, 36), Some(("/data", "/dev/sdb")));
+    assert_eq!(mount_line(table, 22), Some(("/", "/dev/sda1")));
 }
 
 #[test]

@@ -34,22 +34,27 @@ fn read(
     directory: &CredentialDirectoryV1,
     old_allowed: bool,
 ) -> Result<Option<FileKey>, CredentialErrorV1> {
-    let names = directory.names()?;
-    if names.is_empty() {
-        return Ok(None);
-    }
-    let expected =
-        names == [FILE_KEY_NAME] || (old_allowed && names == [FILE_KEY_NAME, OLD_FILE_KEY_NAME]);
-    if !expected {
-        return Err(CredentialErrorV1::Invalid);
-    }
+    directory.names().and_then(|names| {
+        let expected = names == [FILE_KEY_NAME]
+            || (old_allowed && names == [FILE_KEY_NAME, OLD_FILE_KEY_NAME]);
+        if names.is_empty() {
+            Ok(None)
+        } else if expected {
+            read_key(directory).map(Some)
+        } else {
+            Err(CredentialErrorV1::Invalid)
+        }
+    })
+}
+
+fn read_key(directory: &CredentialDirectoryV1) -> Result<FileKey, CredentialErrorV1> {
     directory
         .read(FILE_KEY_NAME, FILE_KEY_BYTES)
         .and_then(|bytes| {
             let mut key = Zeroizing::new([0; FILE_KEY_BYTES]);
             (bytes.len() == FILE_KEY_BYTES)
                 .then(|| key.copy_from_slice(&bytes))
-                .map(|()| Some(key))
+                .map(|()| key)
                 .ok_or(CredentialErrorV1::Invalid)
         })
 }

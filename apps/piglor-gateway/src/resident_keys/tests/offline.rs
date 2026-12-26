@@ -27,6 +27,7 @@ enum Typed {
     /// The private key that was shown, as it was shown.
     Shown,
     Ends,
+    Interrupts,
 }
 
 /// A terminal that keeps what it shows and types what a test says.
@@ -34,6 +35,8 @@ struct Script {
     shown: Vec<String>,
     typed: VecDeque<Typed>,
     broken: bool,
+    /// How many texts are shown before the terminal is gone.
+    shows: usize,
 }
 
 impl Script {
@@ -42,6 +45,7 @@ impl Script {
             shown: Vec::new(),
             typed: typed.into_iter().collect(),
             broken: false,
+            shows: usize::MAX,
         }
     }
 
@@ -52,7 +56,7 @@ impl Script {
 
 impl ResidentTerminalV1 for Script {
     fn show(&mut self, text: &str) -> io::Result<()> {
-        if self.broken {
+        if self.broken || self.shown.len() >= self.shows {
             return Err(io::Error::other("gone"));
         }
         self.shown.push(text.to_owned());
@@ -65,6 +69,7 @@ impl ResidentTerminalV1 for Script {
             Some(Typed::Line(line)) => Ok(Zeroizing::new(line)),
             Some(Typed::Shown) => Ok(Zeroizing::new(self.private_key().to_owned())),
             Some(Typed::Ends) | None => Err(io::ErrorKind::UnexpectedEof.into()),
+            Some(Typed::Interrupts) => Err(io::ErrorKind::Interrupted.into()),
         }
     }
 }
@@ -94,7 +99,7 @@ fn a_key_pair_is_made_shown_once_and_typed_back() -> TestResult {
 
     let private = terminal.private_key().to_owned();
     let groups: Vec<&str> = private.split(' ').collect();
-    assert!(private.starts_with("pgrec overy 1"), "{private}");
+    assert!(private.starts_with("pgrec overy 1"));
     assert!(groups[..groups.len() - 1]
         .iter()
         .all(|group| group.len() == 5));
@@ -113,11 +118,16 @@ fn a_key_pair_is_made_shown_once_and_typed_back() -> TestResult {
         key.public_key()
     );
     assert!(!outcome.report.contains("pgrecovery"));
+    let around_the_key: Vec<&str> = terminal
+        .shown
+        .iter()
+        .map(|text| if *text == private { "the key" } else { text })
+        .collect();
     assert_eq!(
-        terminal.shown,
+        around_the_key,
         [
             "This is the private recovery key. It opens the backup copies and it is shown only this once. Write it down, and keep it where no host and no database backup can reach it.",
-            private.as_str(),
+            "the key",
             PRESS_ENTER,
             "\u{1b}[H\u{1b}[2J\u{1b}[3J",
             TYPE_IT,
@@ -154,21 +164,27 @@ fn nothing_is_saved_without_the_key_typed_back() -> TestResult {
             TYPE_IT,
         ]
     );
-    for typed in [vec![Typed::Ends], vec![line(""), Typed::Ends]] {
+    let discard = "No key was saved: discard anything you wrote down.";
+    let ended = "The input ended (Ctrl-D). Run the command again.";
+    let interrupted = "Interrupted (Ctrl-C). Run the command again.";
+    for (typed, words_of_it) in [
+        (vec![Typed::Ends], ended),
+        (vec![line(""), Typed::Ends], ended),
+        (vec![Typed::Interrupts], interrupted),
+        (vec![line(""), Typed::Interrupts], interrupted),
+    ] {
         let refused = words(make(&file, &mut Script::new(typed)))?;
-        assert!(
-            refused.starts_with("The terminal can't be used ("),
-            "{refused}"
-        );
+        assert_eq!(refused, format!("{words_of_it} {discard}"));
         assert!(!file.exists());
     }
+    // The terminal goes at once, and after the first wrong key.
+    let gone = format!("The terminal can't be used (gone). Run the command again. {discard}");
     let mut broken = Script::new([]);
     broken.broken = true;
-    let refused = words(make(&file, &mut broken))?;
-    assert_eq!(
-        refused,
-        "The terminal can't be used (gone). Run the command again."
-    );
+    assert_eq!(words(make(&file, &mut broken))?, gone);
+    let mut breaks = Script::new([line(""), line("nonsense")]);
+    breaks.shows = 5;
+    assert_eq!(words(make(&file, &mut breaks))?, gone);
     assert!(!file.exists());
     Ok(())
 }
@@ -232,10 +248,54 @@ fn a_copy_shows_its_check_code_and_no_key() -> TestResult {
         words(command.execute(Some(&mut terminal)))?,
         "That isn't the recovery key of this copy. Nothing was shown. Find the right key and run the command again."
     );
-    let refused = words(command.execute(Some(&mut Script::new([Typed::Ends]))))?;
-    assert!(
-        refused.starts_with("The terminal can't be used ("),
-        "{refused}"
+    assert_eq!(
+        words(command.execute(Some(&mut Script::new([Typed::Ends]))))?,
+        "The input ended (Ctrl-D). Run the command again."
+    );
+    let mut breaks = Script::new([line("nonsense")]);
+    breaks.shows = 1;
+    assert_eq!(
+        words(command.execute(Some(&mut breaks)))?,
+        "The terminal can't be used (gone). Run the command again."
+    );
+    Ok(())
+}
+
+/// The inference service's copy is opened with the same command, and says
+/// where its code goes.
+#[test]
+fn a_copy_of_the_inference_service_names_it() -> TestResult {
+    let place = place()?;
+    let (fixture, pair) = Fixture::backed_up(&place)?;
+    let mut file = fixture.file()?;
+    file.shared.holder = ResidentHolderV1::Inference;
+    let backup = file.host.backup.clone().ok_or("no backup")?;
+    let code = file.shared.check_code.ok_or("no check code")?;
+    let copy = fixture.other.path().join("provenance-keys.v1.copy");
+    fs::write(&copy, seal_resident_copy_v1(&file)?)?;
+    let command = ResidentOfflineCommandV1::OpenCopy {
+        copy: copy.clone(),
+        signer: ResidentSignerTextV1 {
+            holder: ResidentHolderV1::Inference,
+            checking_key: backup.signing_seed.checking_key(),
+        },
+    };
+    let outcome = command.execute(Some(&mut Script::new([line(&pair.private_text)])))?;
+    let code = ResidentCheckCodeTextV1 {
+        holder: ResidentHolderV1::Inference,
+        check_code: code,
+    }
+    .to_text();
+    assert_eq!(
+        outcome.report,
+        format!(
+            "Check code of this copy: {code}\nEnter it on the host with the inference service's command. Only the newest copy holds the present code. No key was shown."
+        )
+    );
+    fs::remove_file(&copy)?;
+    assert_eq!(
+        words(command.execute(Some(&mut Script::new([]))))?,
+        "The copy file can't be read. Give the path of the copy at the second place, provenance-keys.v1.copy."
     );
     Ok(())
 }
@@ -325,7 +385,7 @@ fn an_offline_command_needs_a_terminal() -> TestResult {
         },
     ] {
         let refused = command
-            .execute(None)
+            .execute(None::<&mut Script>)
             .err()
             .ok_or("ran without a terminal")?;
         assert_eq!(

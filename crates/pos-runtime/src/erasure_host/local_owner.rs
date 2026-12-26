@@ -47,7 +47,7 @@ use pos_core::{
     LocalErasureAuthorizationV1, LocalErasureCacheGenerationV1, LocalErasureGatewayRevisionsV1,
     LocalErasureNegativeResultV1, LocalErasureOwnerResultV1, LocalErasureRedactionV1,
     LocalErasureReplicaPurgeV1, LocalOwnerEffectV1, LocalOwnerResultBindingV1,
-    PreparedLocalOwnerEffectV1, TimelineId, GATEWAY_REVISION_ERASURE_MAX_V1,
+    PreparedLocalOwnerEffectV1, ResidentKeyFilePortV1, TimelineId, GATEWAY_REVISION_ERASURE_MAX_V1,
 };
 
 use super::{map_erasure_error, ErasureCommandSenderV1, ErasureHostStore};
@@ -219,14 +219,23 @@ impl ErasureCommandSenderV1<'_> {
     /// and the tombstone's deletion receipt is the key registry's
     /// request-bound `deletion_receipt`, which the ELO1 binds as its effect.
     ///
+    /// A key with a person key row is a person key. Its row and its registry
+    /// record change together in both transactions, and between them the key
+    /// file step of [`ErasureExecutionHostV1::bind_resident_key_file`] takes
+    /// it out of its key file. Without that step the command is refused
+    /// before it writes anything, and a step that did not succeed leaves the
+    /// key pending.
+    ///
     /// A crash between the transactions leaves the pending destruction; the
-    /// next run of the same command finds it and completes it. A key the
+    /// next run of the same command finds it and completes it. A person key
+    /// that is pending under another command or a start is finished too,
+    /// under the authorization that its record has. A key the
     /// registry already tombstoned, under any authorization, yields a
     /// positive ELO1 bound to that tombstone's existing receipt, committed
     /// only while the registry still holds it, so a repeat is idempotent. A
-    /// key without registered private material, or one whose pending phase
-    /// the registry refuses (another authorization is pending), is the
-    /// permanent negative `KeyDestructionFailed`.
+    /// key without registered private material, or one without a person key
+    /// row whose pending phase the registry refuses (another authorization is
+    /// pending), is the permanent negative `KeyDestructionFailed`.
     ///
     /// # Errors
     /// [`ErasureHostErrorV1::Conflict`] unless `command` is a dispatched
@@ -234,13 +243,15 @@ impl ErasureCommandSenderV1<'_> {
     /// is `identity`'s key; the payload-free error of a store identity that
     /// cannot be read, or the fence error when the Erasure Host Timeline is
     /// unavailable; [`ErasureHostErrorV1::AdapterFailure`]
-    /// or another payload-free error when the registry cannot be read or
-    /// written, which commits no owner result.
+    /// or another payload-free error when the registry or a person key row
+    /// cannot be read or written, or when the key file step is missing or did
+    /// not succeed, which commits no owner result.
     pub fn destroy_key_for_erasure(
         &mut self,
         command: &ErasureOwnerCommandV1,
         identity: KeyIdentityV1,
     ) -> Result<ErasureOwnerResultV1, ErasureHostErrorV1> {
+        let key_file = self.host.resident_key_file.clone();
         self.host
             .ensure_generation(self.generation)
             .and_then(|()| self.local_erasure_host_timeline())
@@ -249,7 +260,7 @@ impl ErasureCommandSenderV1<'_> {
                     self.generation,
                     host_timeline,
                     ErasureProtectedOperationV1::Append,
-                    |store| Ok(destroyed_key(store, command, identity)),
+                    |store| Ok(destroyed_key(store, key_file.as_deref(), command, identity)),
                 )
             })
             .and_then(std::convert::identity)
@@ -777,6 +788,7 @@ fn key_identity(
 /// payload-free error of a registry or commit that failed.
 fn destroyed_key(
     store: &mut dyn ErasureHostStore,
+    key_file: Option<&dyn ResidentKeyFilePortV1>,
     command: &ErasureOwnerCommandV1,
     identity: KeyIdentityV1,
 ) -> Result<ErasureOwnerResultV1, ErasureHostErrorV1> {
@@ -794,7 +806,14 @@ fn destroyed_key(
                 .as_ref()
                 .and_then(|registry| registry.tombstone(identity))
             else {
-                return key_phases(store, command, identity, registry);
+                return store
+                    .resident_person_key(identity)
+                    .ok()
+                    .ok_or(ErasureHostErrorV1::AdapterFailure)
+                    .and_then(|row| match row {
+                        Some(_) => person_key_phases(store, key_file, command, identity),
+                        None => key_phases(store, command, identity, registry),
+                    });
             };
             committed(
                 store,
@@ -802,6 +821,43 @@ fn destroyed_key(
                 None,
                 LocalOwnerEffectV1::ExistingTombstone(Box::new(tombstone)),
             )
+        })
+}
+
+/// The destruction of a person key: its row and record pending, the key out
+/// of its key file, then both destroyed together with the ELO1.
+///
+/// Every failure is a host error that commits no owner result, so that a
+/// repeat of the command finishes the key.
+fn person_key_phases(
+    store: &mut dyn ErasureHostStore,
+    key_file: Option<&dyn ResidentKeyFilePortV1>,
+    command: &ErasureOwnerCommandV1,
+    identity: KeyIdentityV1,
+) -> Result<ErasureOwnerResultV1, ErasureHostErrorV1> {
+    let authorization = Hash::from_bytes(command.destruction.command.digest());
+    // Without the key file step nothing is written.
+    key_file
+        .ok_or(ErasureHostErrorV1::AdapterFailure)
+        .and_then(|key_file| {
+            store
+                .begin_resident_person_erasure(identity, command.request, authorization)
+                .ok()
+                .ok_or(ErasureHostErrorV1::AdapterFailure)
+                .and_then(|step| {
+                    key_file
+                        .remove_person_key(&step.removal)
+                        .ok()
+                        .ok_or(ErasureHostErrorV1::AdapterFailure)
+                        .map(|()| step.destruction)
+                })
+        })
+        .and_then(|destruction| {
+            let effect = LocalOwnerEffectV1::KeyTombstone {
+                request: Box::new(destruction),
+                deletion_receipt: deletion_receipt(&destruction),
+            };
+            committed(store, command, None, effect)
         })
 }
 

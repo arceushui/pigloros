@@ -5,14 +5,15 @@ use std::num::NonZeroU64;
 
 use pos_core::{
     ensure_resident_id_v1, ensure_standalone_resident_role_v1, EntityId, ErasureReferenceV1,
-    EventId, Hash, ResidentDestructionReasonV1, ResidentEndCauseV1, ResidentEndedGrantV1,
-    ResidentErasureClassV1, ResidentErasureIdentityV1, ResidentFileNoteV1, ResidentGrantRefV1,
-    ResidentGrantStandingV1, ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyRowV1,
-    ResidentKeyStateV1, ResidentKeyStoreErrorV1, ResidentLogGrantV1, ResidentLoggedErasureV1,
-    ResidentNotedFileV1, ResidentPersonDestructionV1, ResidentPersonRecordStateV1,
-    ResidentPersonRecordV1, ResidentRepeatNoteV1, ResidentRepeatV1, ResidentRetentionEndV1,
-    ResidentRoleV1, ResidentStartActionsV1, ResidentStartFactsV1, ResidentStartQueryV1,
-    ResidentStoredErasureV1, ResidentWithdrawnV1, TimelineId, WallTime,
+    EventId, Hash, KeyDestructionRequestV1, KeyIdentityV1, KeyRoleV1, ResidentDestructionReasonV1,
+    ResidentEndCauseV1, ResidentEndedGrantV1, ResidentErasureClassV1, ResidentErasureIdentityV1,
+    ResidentFileNoteV1, ResidentGrantRefV1, ResidentGrantStandingV1, ResidentHolderV1,
+    ResidentKeyAssignmentV1, ResidentKeyRemovalErrorV1, ResidentKeyRowV1, ResidentKeyStateV1,
+    ResidentKeyStoreErrorV1, ResidentLogGrantV1, ResidentLoggedErasureV1, ResidentNotedFileV1,
+    ResidentPersonDestructionV1, ResidentPersonErasureStepV1, ResidentPersonKeyRemovalV1,
+    ResidentPersonRecordStateV1, ResidentPersonRecordV1, ResidentRepeatNoteV1, ResidentRepeatV1,
+    ResidentRetentionEndV1, ResidentRoleV1, ResidentStartActionsV1, ResidentStartFactsV1,
+    ResidentStartQueryV1, ResidentStoredErasureV1, ResidentWithdrawnV1, TimelineId, WallTime,
 };
 use ulid::Ulid;
 
@@ -469,5 +470,34 @@ fn the_debug_forms_of_start_facts_and_actions_count_their_lists() {
             "ResidentStartActionsV1 {{ holder: Gateway, destroyed: 1, lost: 2, \
              withdrawn: 3, repeats: 4, file: {FILE_FORM}, .. }}"
         )
+    );
+}
+
+#[test]
+fn the_key_file_step_names_no_key_person_or_erasure_in_debug_text() {
+    let removal = ResidentPersonKeyRemovalV1 {
+        key_id: [5; 16],
+        person: entity(2),
+        erasure: None,
+    };
+    assert_eq!(format!("{removal:?}"), "ResidentPersonKeyRemovalV1 { .. }");
+    let identity = KeyIdentityV1::new("subject:x", KeyRoleV1::SubjectDataEncryption, 1);
+    let material = Hash::from_bytes([1; 32]);
+    let step = ResidentPersonErasureStepV1 {
+        removal,
+        destruction: KeyDestructionRequestV1::new(identity, material, material),
+    };
+    assert_eq!(format!("{step:?}"), "ResidentPersonErasureStepV1 { .. }");
+}
+
+#[test]
+fn a_refused_key_file_step_says_which_kind_it_is() {
+    assert_eq!(
+        ResidentKeyRemovalErrorV1::DoesNotFit.to_string(),
+        "the deletion log entry does not fit the key file"
+    );
+    assert_eq!(
+        ResidentKeyRemovalErrorV1::Unavailable.to_string(),
+        "the key file is unavailable"
     );
 }

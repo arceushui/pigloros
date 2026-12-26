@@ -4,8 +4,9 @@
 //! ```text
 //! piglor-gateway resident-keys switch-on <database>
 //! piglor-gateway resident-keys status
-//! piglor-gateway resident-keys set-up-backup <database> <recovery-public-key> <second-place>
-//! piglor-gateway resident-keys add-second-place <database> <second-place>
+//! piglor-gateway resident-keys show-second-place <database> <second-place>
+//! piglor-gateway resident-keys set-up-backup <database> <recovery-public-key> <second-place> <source> <mount-point>
+//! piglor-gateway resident-keys add-second-place <database> <second-place> <source> <mount-point>
 //! piglor-gateway resident-keys enter-check-code <database> <check-code>
 //! piglor-gateway resident-keys change-recovery-key <database> <recovery-public-key>
 //! piglor-gateway resident-keys make-recovery-key <public-key-file>
@@ -31,7 +32,7 @@ use pos_core::{ResidentHolderV1, WallTime};
 use pos_crypto::resident::keys::ResidentRecoveryPublicKeyV1;
 use pos_crypto::resident::text::{ResidentCheckCodeTextV1, ResidentSignerTextV1};
 use pos_crypto::resident::ResidentErrorV1;
-use pos_resident_keys::{ResidentKeyErrorV1, ResidentStartRefusalV1};
+use pos_resident_keys::{ResidentKeyErrorV1, ResidentPlaceMountV1, ResidentStartRefusalV1};
 use thiserror::Error;
 
 use crate::resident_keys::terminal::ResidentTerminalV1;
@@ -48,15 +49,18 @@ pub const RESIDENT_EARLIER_RUN_EXIT_CODE: u8 = 81;
 const USAGE: &str = "Usage: piglor-gateway resident-keys <command>. Paths are absolute.
   switch-on <database>
   status
-  set-up-backup <database> <recovery-public-key> <second-place>
-  add-second-place <database> <second-place>
+  show-second-place <database> <second-place>
+  set-up-backup <database> <recovery-public-key> <second-place> <source> <mount-point>
+  add-second-place <database> <second-place> <source> <mount-point>
   enter-check-code <database> <check-code>
   change-recovery-key <database> <recovery-public-key>
   make-recovery-key <public-key-file>   (on an offline machine)
   open-copy <copy-file> <checking-key>  (on an offline machine)";
 
-/// A refused or failed command. Each message says what to do next, and none
-/// holds a key, a check code, a path or an id.
+/// A refused or failed command, whose message says what to do next.
+///
+/// No message holds a key, a check code or an id. Only the refusal of a second
+/// place that isn't the confirmed one names the disk and the mount point.
 #[derive(Debug, Error)]
 pub enum ResidentCommandErrorV1 {
     #[error("{}", USAGE)]
@@ -73,12 +77,21 @@ pub enum ResidentCommandErrorV1 {
     CheckingKeyText,
     #[error("There is no resident key credential, so the key file can't be opened. If keys were never switched on, switch them on first. If the credential is lost, restore the key file or start again.")]
     NoCredential,
+    #[error("The unit has no new resident key credential. Run switch-on through its script, which makes one.")]
+    NoNewCredential,
     #[error("The resident key credential is refused. It has to be the private 32-byte credential of this command's unit. Run the command through its script.")]
     CredentialRefused,
     #[error("There is no database at that path. Give the path of the Gateway's database.")]
     NoDatabase,
-    #[error("The database can't be used ({0}). Check that it is the Gateway's database and that the Gateway is stopped, then run this again.")]
-    Database(String),
+    #[error("The database can't be used. Check that it is the Gateway's database, that it isn't damaged and that the Gateway is stopped, then run this again.")]
+    Database,
+    #[error("Refused, nothing was changed: the second place is {source_found}, mounted at {mount_point_found}, which isn't what you gave. Check that the right disk is mounted, then run this again with what show-second-place prints.")]
+    PlaceDiffers {
+        source_found: String,
+        mount_point_found: String,
+    },
+    #[error("Refused, nothing was changed: this database had a key file, so keys were switched on before. Restore that key file or start again. If the state directory is on a disk of its own, check that it is mounted.")]
+    KeyFileNoted,
     #[error("Refused, nothing was changed: the database has no erasure identity. Set up Local erasure first: run provision-local-erasure and have its bundle signed and installed. Then switch keys on.")]
     NoErasureIdentity,
     #[error("Refused, nothing was changed: there is a key file already, so keys are switched on. `resident-keys status` shows what it holds. If it can't be read, restore it or start again.")]
@@ -88,8 +101,8 @@ pub enum ResidentCommandErrorV1 {
     #[error("{}", advice(*.0))]
     KeyFile(#[from] ResidentKeyErrorV1),
     #[error(
-        "The backup is set up, but the second place isn't. {}\nChecking key: {checking_key}\nPut that right, then run add-second-place.",
-        advice(*.cause)
+        "The backup is set up, but the second place isn't. {}\nChecking key: {checking_key}\nPut that right, then run show-second-place and add-second-place.",
+        place_advice(*.cause)
     )]
     SetUpWithoutPlace {
         checking_key: String,
@@ -101,22 +114,24 @@ pub enum ResidentCommandErrorV1 {
     StatusDamaged,
     #[error("This command needs a terminal for its input and output. Run it in a terminal on the offline machine.")]
     NoTerminal,
-    #[error("The terminal can't be used ({0}). Run the command again.")]
+    #[error("{}", terminal_advice(.0))]
     Terminal(#[from] std::io::Error),
+    #[error("{0} No key was saved: discard anything you wrote down.")]
+    KeyDiscarded(Box<Self>),
     #[error(
         "The public key file can't be written. Name a new file in a directory you can write to."
     )]
     PublicKeyFile,
     #[error("The recovery key wasn't typed back, so nothing was saved. Discard what you wrote down and run the command again; it makes a new key.")]
     NotTypedBack,
-    #[error("The copy file can't be read. Give the path of the copy at the second place, resident-keys.v1.copy.")]
-    CopyFile,
+    #[error("The copy file can't be read. Give the path of the copy at the second place, {0}.")]
+    CopyFile(&'static str),
     #[error("That file isn't a copy signed with that checking key. Give the copy at the second place and the checking key that was shown for it.")]
     NotThatCopy,
     #[error("That isn't the recovery key of this copy. Nothing was shown. Find the right key and run the command again.")]
     WrongRecoveryKey,
     #[error(
-        "The copy can't be opened ({0}). Let the Gateway write a new copy, then open that one."
+        "The copy can't be opened ({0}). Let the service that keeps these keys write a new copy, then open that one."
     )]
     CopyNotOpened(ResidentErrorV1),
     #[error("The system gave no random bytes. Run the command again.")]
@@ -128,7 +143,9 @@ impl ResidentCommandErrorV1 {
     #[must_use]
     pub const fn exit_code(&self) -> u8 {
         match self {
-            Self::NoErasureIdentity | Self::KeyFileThere => RESIDENT_REFUSED_EXIT_CODE,
+            Self::NoErasureIdentity | Self::KeyFileNoted | Self::KeyFileThere => {
+                RESIDENT_REFUSED_EXIT_CODE
+            }
             _ => 1,
         }
     }
@@ -138,7 +155,7 @@ impl ResidentCommandErrorV1 {
 fn advice(error: ResidentKeyErrorV1) -> String {
     let text = match error {
         ResidentKeyErrorV1::Missing => "There is no key file. If keys were never switched on, switch them on first. If the key file is lost, restore it or start again.",
-        ResidentKeyErrorV1::Unreadable => "The key file can't be read. It has to be a private file of the service user that opens with this host's credential. If a restore was begun, run it again. Otherwise put the file right, restore it or start again.",
+        ResidentKeyErrorV1::Unreadable => "The key file can't be read. The state directory has to belong to the service user with mode 0700, the key file and its lock file with mode 0600, and the key file has to open with this host's credential. If a restore was begun, run it again. Otherwise put them right, restore the key file or start again.",
         ResidentKeyErrorV1::Busy => "The key file is in use. Stop the Gateway and any other key command, then run this again.",
         ResidentKeyErrorV1::KeyFileNotRead => "The key file that is there couldn't be read. Nothing was changed. Check the disk, then run this again.",
         ResidentKeyErrorV1::KeyFileNotPrivate => "The key file that is there isn't a private file with mode 0600 and one link. Nothing was changed. Put it right, then run this again.",
@@ -155,6 +172,33 @@ fn advice(error: ResidentKeyErrorV1) -> String {
         other => return format!("The key file operation was refused: {other}."),
     };
     text.to_owned()
+}
+
+/// Why the second place of a new backup isn't set up. The key file was
+/// written before, so this can't say that it wasn't.
+fn place_advice(cause: ResidentKeyErrorV1) -> String {
+    match cause {
+        ResidentKeyErrorV1::NotWritten => {
+            "The key file couldn't be written again. Check the disk and its free space.".to_owned()
+        }
+        ResidentKeyErrorV1::Closed => {
+            "A later write of the key file failed. Check the disk.".to_owned()
+        }
+        other => advice(other),
+    }
+}
+
+/// What went wrong at the terminal, and what to do next.
+fn terminal_advice(error: &std::io::Error) -> String {
+    match error.kind() {
+        std::io::ErrorKind::UnexpectedEof => {
+            "The input ended (Ctrl-D). Run the command again.".to_owned()
+        }
+        std::io::ErrorKind::Interrupted => {
+            "Interrupted (Ctrl-C). Run the command again.".to_owned()
+        }
+        _ => format!("The terminal can't be used ({error}). Run the command again."),
+    }
 }
 
 /// What a command that was not refused says, and its exit code.
@@ -180,14 +224,21 @@ pub enum ResidentStoppedCommandV1 {
         database: String,
     },
     Status,
+    ShowSecondPlace {
+        database: String,
+        second_place: PathBuf,
+    },
     SetUpBackup {
         database: String,
         recovery: ResidentRecoveryPublicKeyV1,
         second_place: PathBuf,
+        /// What the operator confirmed is mounted there.
+        mount: ResidentPlaceMountV1,
     },
     AddSecondPlace {
         database: String,
         second_place: PathBuf,
+        mount: ResidentPlaceMountV1,
     },
     EnterCheckCode {
         database: String,
@@ -227,15 +278,25 @@ impl ResidentStoppedCommandV1 {
                 Ok(Self::SwitchOn { database })
             }
             ["status"] => Ok(Self::Status),
-            ["set-up-backup", database, recovery, second_place] => Ok(Self::SetUpBackup {
-                database: absolute(database)?,
-                recovery: public_key(recovery)?,
-                second_place: absolute(second_place)?.into(),
-            }),
-            ["add-second-place", database, second_place] => Ok(Self::AddSecondPlace {
+            ["show-second-place", database, second_place] => Ok(Self::ShowSecondPlace {
                 database: absolute(database)?,
                 second_place: absolute(second_place)?.into(),
             }),
+            ["set-up-backup", database, recovery, second_place, source, mount_point] => {
+                Ok(Self::SetUpBackup {
+                    database: absolute(database)?,
+                    recovery: public_key(recovery)?,
+                    second_place: absolute(second_place)?.into(),
+                    mount: place_mount(source, mount_point)?,
+                })
+            }
+            ["add-second-place", database, second_place, source, mount_point] => {
+                Ok(Self::AddSecondPlace {
+                    database: absolute(database)?,
+                    second_place: absolute(second_place)?.into(),
+                    mount: place_mount(source, mount_point)?,
+                })
+            }
             ["enter-check-code", database, code] => Ok(Self::EnterCheckCode {
                 database: absolute(database)?,
                 check_code: check_code(code)?,
@@ -256,6 +317,9 @@ impl ResidentStoppedCommandV1 {
                 "/run/credentials/piglor-gateway-resident-keys-switch-on.service"
             }
             Self::Status => "/run/credentials/piglor-gateway-resident-keys-status.service",
+            Self::ShowSecondPlace { .. } => {
+                "/run/credentials/piglor-gateway-resident-keys-show-second-place.service"
+            }
             Self::SetUpBackup { .. } => {
                 "/run/credentials/piglor-gateway-resident-keys-set-up-backup.service"
             }
@@ -283,15 +347,21 @@ impl ResidentStoppedCommandV1 {
         match self {
             Self::SwitchOn { database } => stopped::switch_on(host, database),
             Self::Status => stopped::status(host),
+            Self::ShowSecondPlace {
+                database,
+                second_place,
+            } => stopped::show_second_place(host, database, second_place),
             Self::SetUpBackup {
                 database,
                 recovery,
                 second_place,
-            } => stopped::set_up_backup(host, database, *recovery, second_place, now),
+                mount,
+            } => stopped::set_up_backup(host, database, *recovery, second_place, mount, now),
             Self::AddSecondPlace {
                 database,
                 second_place,
-            } => stopped::add_second_place(host, database, second_place, now),
+                mount,
+            } => stopped::add_second_place(host, database, second_place, mount, now),
             Self::EnterCheckCode {
                 database,
                 check_code,
@@ -322,9 +392,10 @@ impl ResidentOfflineCommandV1 {
     /// Returns a [`ResidentCommandErrorV1`] refusal.
     pub fn execute(
         &self,
-        terminal: Option<&mut dyn ResidentTerminalV1>,
+        terminal: Option<&mut impl ResidentTerminalV1>,
     ) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
-        let terminal = terminal.ok_or(ResidentCommandErrorV1::NoTerminal)?;
+        let terminal: &mut dyn ResidentTerminalV1 =
+            terminal.ok_or(ResidentCommandErrorV1::NoTerminal)?;
         match self {
             Self::MakeRecoveryKey { public_key_file } => {
                 offline::make_recovery_key(public_key_file, terminal)
@@ -373,6 +444,16 @@ fn absolute(path: &str) -> Result<String, ResidentCommandErrorV1> {
         .is_absolute()
         .then(|| path.to_owned())
         .ok_or(ResidentCommandErrorV1::Usage)
+}
+
+fn place_mount(
+    source: &str,
+    mount_point: &str,
+) -> Result<ResidentPlaceMountV1, ResidentCommandErrorV1> {
+    Ok(ResidentPlaceMountV1 {
+        source: source.to_owned(),
+        mount_point: absolute(mount_point)?,
+    })
 }
 
 fn public_key(text: &str) -> Result<ResidentRecoveryPublicKeyV1, ResidentCommandErrorV1> {

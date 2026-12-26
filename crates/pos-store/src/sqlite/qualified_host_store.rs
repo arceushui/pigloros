@@ -636,6 +636,7 @@ refused_alike! {
     pos_core::ForkAdmissionErrorV1 => pos_core::ForkAdmissionErrorV1::StorageIndeterminate;
     pos_core::GatewayModeBindingErrorV1 => pos_core::GatewayModeBindingErrorV1::Unavailable;
     pos_core::GatewayRevisionErrorV1 => pos_core::GatewayRevisionErrorV1::Unavailable;
+    pos_core::ResidentKeyStoreErrorV1 => pos_core::ResidentKeyStoreErrorV1::Unavailable;
     pos_core::AuthorityPersistenceErrorV1 => pos_core::AuthorityPersistenceErrorV1::Unavailable;
     pos_core::AdapterRecordingStoreErrorV1 => pos_core::AdapterRecordingStoreErrorV1::StorageFailure;
     pos_core::ArtifactRegistrationPersistenceErrorV1 => pos_core::ArtifactRegistrationPersistenceErrorV1::StorageFailure;

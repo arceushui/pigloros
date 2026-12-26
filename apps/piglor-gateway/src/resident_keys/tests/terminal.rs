@@ -49,8 +49,11 @@ fn until(master: &mut File, end: &str) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&shown).into_owned())
 }
 
+/// Whether the terminal echoes and makes signals of what is typed, as it
+/// does when a shell hands it over.
 fn echoes(terminal: &File) -> TestResult<bool> {
-    Ok(tcgetattr(terminal)?.local_modes.contains(LocalModes::ECHO))
+    let modes = tcgetattr(terminal)?.local_modes;
+    Ok(modes.contains(LocalModes::ECHO) && modes.contains(LocalModes::ISIG))
 }
 
 /// Has `typed` typed at a prompt; gives what was read and all that was shown.
@@ -103,6 +106,36 @@ fn an_input_that_ends_is_an_error() -> TestResult {
         line.err().map(|error| error.kind()),
         Some(io::ErrorKind::UnexpectedEof)
     );
+    Ok(())
+}
+
+#[test]
+fn ctrl_c_ends_the_line_and_leaves_the_echo_on() -> TestResult {
+    // No line end follows, and `read` checks the terminal's modes after.
+    let (line, _) = read(b"half\x03")?;
+    assert_eq!(
+        line.err().map(|error| error.kind()),
+        Some(io::ErrorKind::Interrupted)
+    );
+    Ok(())
+}
+
+#[test]
+fn an_output_that_cannot_be_written_is_an_error() -> TestResult {
+    let (master, slave) = pseudo_terminal()?;
+    let name = ptsname(&master, Vec::new())?;
+    let read_only = OpenOptions::new()
+        .read(true)
+        .custom_flags(OFlags::NOCTTY.bits().cast_signed())
+        .open(std::ffi::OsStr::from_bytes(name.as_bytes()))?;
+    let mut terminal =
+        ResidentTtyV1::new(slave.as_fd(), read_only.as_fd()).ok_or("not a terminal")?;
+    assert!(terminal.show("text").is_err());
+    assert!(terminal.read_hidden("Key: ").is_err());
+    assert!(echoes(&slave)?);
+    // A terminal whose other end is gone takes no settings.
+    drop(master);
+    assert!(terminal.read_hidden("Key: ").is_err());
     Ok(())
 }
 

@@ -1,17 +1,16 @@
 //! The commands of a host. Each takes the key file's lock.
 
-use std::fmt::Display;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use pos_core::{
-    ErasureInventoryPersistencePortV1 as _, ResidentHolderV1, ResidentKeyStorePortV1 as _,
-    ResidentNotedFileV1, ResidentRoleV1, WallTime,
+    ErasureInventoryPersistencePortV1 as _, ResidentHolderV1, ResidentKeyStateV1,
+    ResidentKeyStorePortV1 as _, ResidentNotedFileV1, ResidentRoleV1, WallTime,
 };
 use pos_crypto::resident::keys::{ResidentCheckingKeyV1, ResidentRecoveryPublicKeyV1};
 use pos_crypto::resident::text::ResidentSignerTextV1;
 use pos_resident_keys::{
     ResidentFileFactsV1, ResidentFinishedV1, ResidentKeyConfigV1, ResidentKeyErrorV1,
-    ResidentKeyHolder,
+    ResidentKeyHolder, ResidentPlaceMountV1,
 };
 use pos_store::sqlite::SqliteStore;
 
@@ -45,16 +44,9 @@ fn config(
         state_directory: host.state_directory.to_path_buf(),
         roles: ROLES.to_vec(),
         second_place: second_place.map(Path::to_path_buf),
-        other_directories: database
-            .and_then(|database| Path::new(database).parent())
-            .map(Path::to_path_buf)
-            .into_iter()
-            .collect(),
+        // The database itself, and so the file system of what a link names.
+        other_directories: database.map(PathBuf::from).into_iter().collect(),
     }
-}
-
-fn database_error(error: impl Display) -> ResidentCommandErrorV1 {
-    ResidentCommandErrorV1::Database(error.to_string())
 }
 
 /// Opens the Gateway's database as an offline writer. The lock lives as long
@@ -62,13 +54,36 @@ fn database_error(error: impl Display) -> ResidentCommandErrorV1 {
 fn open_database(
     database: &str,
 ) -> Result<(GatewayModeStoreLockV1, SqliteStore), ResidentCommandErrorV1> {
-    if !Path::new(database).is_file() {
-        return Err(ResidentCommandErrorV1::NoDatabase);
-    }
-    let lock = GatewayModeStoreLockV1::shared(database).map_err(database_error)?;
-    let mut store = SqliteStore::open(database).map_err(database_error)?;
-    attach_offline_writer_v1(&mut store).map_err(database_error)?;
-    Ok((lock, store))
+    existing_database(database)?;
+    GatewayModeStoreLockV1::shared(database)
+        .ok()
+        .zip(SqliteStore::open(database).ok())
+        .and_then(|(lock, mut store)| {
+            let attached = attach_offline_writer_v1(&mut store).ok();
+            attached.map(|_| (lock, store))
+        })
+        .ok_or(ResidentCommandErrorV1::Database)
+}
+
+fn existing_database(database: &str) -> Result<(), ResidentCommandErrorV1> {
+    Path::new(database)
+        .is_file()
+        .then_some(())
+        .ok_or(ResidentCommandErrorV1::NoDatabase)
+}
+
+/// Refuses a second place that isn't mounted as the operator confirmed.
+fn confirm_mount(
+    config: &ResidentKeyConfigV1,
+    confirmed: &ResidentPlaceMountV1,
+) -> Result<(), ResidentCommandErrorV1> {
+    let found = config.second_place_mount()?;
+    (found == *confirmed)
+        .then_some(())
+        .ok_or(ResidentCommandErrorV1::PlaceDiffers {
+            source_found: found.source,
+            mount_point_found: found.mount_point,
+        })
 }
 
 /// Opens the key file and gives `change` what the database notes of the
@@ -86,7 +101,7 @@ fn change<T>(
     let (_lock, store) = open_database(database)?;
     let noted = store
         .resident_key_files(ResidentHolderV1::Gateway)
-        .map_err(database_error)?;
+        .or(Err(ResidentCommandErrorV1::Database))?;
     let mut holder = ResidentKeyHolder::open(config(host, Some(database), second_place), key)?;
     act(&mut holder, &noted)
 }
@@ -117,8 +132,10 @@ fn checking_key_text(checking_key: ResidentCheckingKeyV1) -> String {
 }
 
 /// What switching on says of an earlier run that it finished.
-fn finished(run: &ResidentFinishedV1, switched_on: bool) -> ResidentOutcomeV1 {
-    let (what, exit_code) = if switched_on {
+pub(super) fn finished(run: &ResidentFinishedV1, switched_on: bool) -> ResidentOutcomeV1 {
+    let (what, exit_code) = if run.restore.is_some() {
+        ("An earlier restore", RESIDENT_EARLIER_RUN_EXIT_CODE)
+    } else if switched_on {
         ("An earlier run", 0)
     } else {
         ("An earlier starting again", RESIDENT_EARLIER_RUN_EXIT_CODE)
@@ -129,10 +146,10 @@ fn finished(run: &ResidentFinishedV1, switched_on: bool) -> ResidentOutcomeV1 {
     let checking_key = run.checking_key.map_or_else(String::new, |checking_key| {
         format!("Checking key: {}\n", checking_key_text(checking_key))
     });
-    let lost_keys = if switched_on {
-        ""
-    } else {
+    let lost_keys = if run.restore.is_none() && !switched_on {
         "If the next start is refused for lost keys, start again once more, which records them.\n"
+    } else {
+        ""
     };
     let report = format!(
         "{what} had written the key file under the new file key. It is on disk now.\nKey file: id {}, number {}, written {written}.\n{checking_key}{lost_keys}{PUT_CREDENTIAL_IN_PLACE}",
@@ -142,29 +159,62 @@ fn finished(run: &ResidentFinishedV1, switched_on: bool) -> ResidentOutcomeV1 {
     ResidentOutcomeV1 { report, exit_code }
 }
 
+/// What switching on needs to know of the database.
+struct SwitchOnFacts {
+    /// Whether the database notes a key file of the Gateway.
+    noted: bool,
+    /// Whether it assigns a key that is in use.
+    assigns: bool,
+    identity: bool,
+}
+
+fn switch_on_facts(database: &str) -> Result<SwitchOnFacts, ResidentCommandErrorV1> {
+    let (_lock, mut store) = open_database(database)?;
+    let holder = ResidentHolderV1::Gateway;
+    let noted = store.resident_key_files(holder).ok();
+    let active = store.resident_keys(holder, ResidentKeyStateV1::Active).ok();
+    let identity = store.erasure_store_identity().ok();
+    noted
+        .zip(active)
+        .zip(identity)
+        .map(|((noted, active), identity)| SwitchOnFacts {
+            noted: !noted.is_empty(),
+            assigns: !active.is_empty(),
+            identity: identity.is_some(),
+        })
+        .ok_or(ResidentCommandErrorV1::Database)
+}
+
 /// The program's step of switching resident keys on: finishes an earlier run,
 /// or writes the first key file under the new file key.
 pub(super) fn switch_on(
     host: &ResidentHostV1<'_>,
     database: &str,
 ) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
-    let key = required_key(host, true)?;
+    let key = file_key(host.credential_directory, true)?
+        .ok_or(ResidentCommandErrorV1::NoNewCredential)?;
     let config = || config(host, Some(database), None);
-    let there = ResidentKeyHolder::open(config(), key.clone())
-        .ok()
-        .map(|holder| holder.facts());
+    let opened = ResidentKeyHolder::open(config(), key.clone());
+    // A file that can't be looked at now isn't finished unseen.
+    if let Err(busy @ ResidentKeyErrorV1::Busy) = &opened {
+        return Err((*busy).into());
+    }
+    let there = opened.ok().map(|holder| holder.facts());
     if there.as_ref().is_some_and(|facts| facts.just_restored) {
         return Err(ResidentCommandErrorV1::RestoreUnfinished);
     }
-    if let Some(run) = ResidentKeyHolder::finish_earlier_run(config(), &key)? {
-        return Ok(finished(&run, there.as_ref().is_some_and(is_switched_on)));
+    let run = ResidentKeyHolder::finish_earlier_run(config(), &key)?;
+    let facts = switch_on_facts(database)?;
+    if let Some(run) = run {
+        // A starting again may leave a file like a new one, but not a
+        // database that assigns no key.
+        let switched_on = !facts.assigns && there.as_ref().is_some_and(is_switched_on);
+        return Ok(finished(&run, switched_on));
     }
-    let (_lock, mut store) = open_database(database)?;
-    if store
-        .erasure_store_identity()
-        .map_err(database_error)?
-        .is_none()
-    {
+    if facts.noted {
+        return Err(ResidentCommandErrorV1::KeyFileNoted);
+    }
+    if !facts.identity {
         return Err(ResidentCommandErrorV1::NoErasureIdentity);
     }
     let holder = ResidentKeyHolder::create(config(), key, None).map_err(|error| match error {
@@ -218,18 +268,34 @@ fn add_place(
         .and_then(|job| holder.add_second_place(&job.run(), noted))
 }
 
+/// Prints what is mounted at a second place, for the operator to confirm.
+pub(super) fn show_second_place(
+    host: &ResidentHostV1<'_>,
+    database: &str,
+    second_place: &Path,
+) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
+    existing_database(database)?;
+    let mount = config(host, Some(database), Some(second_place)).second_place_mount()?;
+    Ok(ResidentOutcomeV1::done(format!(
+        "The second place passes the checks that write nothing.\nSource: {}\nMounted at: {}\nIf that is the disk you mean, give set-up-backup or add-second-place this source and this mount point after the directory.",
+        mount.source, mount.mount_point,
+    )))
+}
+
 pub(super) fn set_up_backup(
     host: &ResidentHostV1<'_>,
     database: &str,
     recovery: ResidentRecoveryPublicKeyV1,
     second_place: &Path,
+    mount: &ResidentPlaceMountV1,
     now: WallTime,
 ) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
     change(host, database, Some(second_place), |holder, noted| {
+        confirm_mount(&config(host, Some(database), Some(second_place)), mount)?;
         let checking_key = checking_key_text(holder.set_up_backup(recovery, noted)?);
         match add_place(holder, noted, now) {
             Ok(()) => Ok(ResidentOutcomeV1::done(format!(
-                "The backup is set up and the second place is ready.\nChecking key: {checking_key}\nKeep the checking key with the recovery key, away from the database backup.\nNext: start the Gateway, which writes the copy to the second place. Then stop it, open the copy on the offline machine with open-copy, and enter its check code with enter-check-code."
+                "The backup is set up and the second place is ready.\nChecking key: {checking_key}\nKeep the checking key with the recovery key, away from the database backup.\nNext: name this directory to the Gateway in a drop-in of piglor-gateway.service, with its serve option and in ReadWritePaths. Then start the Gateway, which writes the copy there. Then stop it, open the copy on the offline machine with open-copy, and enter its check code with enter-check-code."
             ))),
             Err(cause) => Err(ResidentCommandErrorV1::SetUpWithoutPlace {
                 checking_key,
@@ -243,11 +309,13 @@ pub(super) fn add_second_place(
     host: &ResidentHostV1<'_>,
     database: &str,
     second_place: &Path,
+    mount: &ResidentPlaceMountV1,
     now: WallTime,
 ) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
     change(host, database, Some(second_place), |holder, noted| {
+        confirm_mount(&config(host, Some(database), Some(second_place)), mount)?;
         add_place(holder, noted, now)?;
-        Ok(ResidentOutcomeV1::done("The second place is ready. Copies hold a new check code, which isn't entered yet.\nNext: start the Gateway, which writes a copy there. Then stop it, open that copy on the offline machine with open-copy, and enter its check code with enter-check-code.".to_owned()))
+        Ok(ResidentOutcomeV1::done("The second place is ready. Copies hold a new check code, which isn't entered yet.\nNext: name this directory to the Gateway in a drop-in of piglor-gateway.service, with its serve option and in ReadWritePaths. Then start the Gateway, which writes a copy there. Then stop it, open that copy on the offline machine with open-copy, and enter its check code with enter-check-code.".to_owned()))
     })
 }
 

@@ -51,7 +51,7 @@ use piglor_gateway::receipt_maintenance::{hold_action_admission, spawn_receipt_m
 #[cfg(target_os = "linux")]
 use piglor_gateway::resident_keys::status_file::{RESIDENT_BINDING_NOTE, RESIDENT_STATUS_FILE};
 #[cfg(target_os = "linux")]
-use piglor_gateway::resident_keys::terminal::{ResidentTerminalV1, ResidentTtyV1};
+use piglor_gateway::resident_keys::terminal::ResidentTtyV1;
 #[cfg(target_os = "linux")]
 use piglor_gateway::resident_keys::{
     ResidentCommandErrorV1, ResidentHostV1, ResidentKeyCommandV1, ResidentOutcomeV1,
@@ -332,11 +332,7 @@ fn run_resident_keys(
         ResidentKeyCommandV1::Offline(command) => {
             let mut terminal =
                 ResidentTtyV1::new(std::io::stdin().as_fd(), std::io::stdout().as_fd());
-            command.execute(
-                terminal
-                    .as_mut()
-                    .map(|terminal| terminal as &mut dyn ResidentTerminalV1),
-            )
+            command.execute(terminal.as_mut())
         }
     }
 }
@@ -2039,6 +2035,11 @@ mod tests {
         assert!(
             offline == words(ResidentCommandErrorV1::NoTerminal)
                 || offline == words(ResidentCommandErrorV1::PublicKeyFile)
+        );
+        // A test has no terminal.
+        assert_eq!(
+            run(&["make-recovery-key", "/nowhere/key"], None),
+            words(ResidentCommandErrorV1::NoTerminal)
         );
         let process = arguments(&["piglor-gateway", "resident-keys"]);
         assert_eq!(
