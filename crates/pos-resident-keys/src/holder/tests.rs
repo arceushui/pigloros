@@ -1,0 +1,214 @@
+//! The holder of one key file: its operations, its limits, failed writes and
+//! crashes.
+
+mod copy;
+mod file;
+mod keys;
+mod log;
+mod place;
+mod text;
+
+use std::fs::{self, Permissions};
+use std::os::unix::fs::PermissionsExt as _;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+
+use pos_core::{
+    EntityId, EventId, Hash, ResidentEndCauseV1, ResidentErasureClassV1, ResidentGrantRefV1,
+    ResidentStartActionsV1, TimelineId,
+};
+use pos_crypto::resident::keys::ResidentRecoveryKeyV1;
+use tempfile::TempDir;
+use ulid::Ulid;
+
+use super::*;
+use crate::ResidentFileActionsV1;
+
+type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+const FILE_KEY: [u8; 32] = [0xc1; 32];
+const NOW: u64 = 1_800_000_000_000_000;
+const DAY_MICROS: u64 = 86_400_000_000;
+const ROOM: ResidentRoleV1 = ResidentRoleV1::RoomSpeech;
+const MEMORY: ResidentRoleV1 = ResidentRoleV1::Memory;
+
+fn now() -> WallTime {
+    WallTime::from_micros(NOW)
+}
+
+fn days(count: u64) -> WallTime {
+    WallTime::from_micros(NOW + count * DAY_MICROS)
+}
+
+fn state() -> std::io::Result<TempDir> {
+    let directory = tempfile::tempdir()?;
+    fs::set_permissions(directory.path(), Permissions::from_mode(0o700))?;
+    Ok(directory)
+}
+
+fn config(directory: &TempDir) -> ResidentKeyConfigV1 {
+    ResidentKeyConfigV1 {
+        holder: ResidentHolderV1::Gateway,
+        state_directory: directory.path().to_path_buf(),
+        roles: vec![ROOM, MEMORY],
+        second_place: None,
+        other_directories: Vec::new(),
+    }
+}
+
+fn file_key() -> Zeroizing<[u8; 32]> {
+    Zeroizing::new(FILE_KEY)
+}
+
+fn recovery() -> std::result::Result<ResidentRecoveryPublicKeyV1, ResidentErrorV1> {
+    let mut bytes = [7; 32];
+    bytes[0] = 8;
+    bytes[31] = 0x40;
+    ResidentRecoveryKeyV1::from_bytes(bytes).map(|key| key.public_key())
+}
+
+fn key_path(directory: &TempDir) -> PathBuf {
+    directory.path().join("resident-keys.v1")
+}
+
+/// A plan that writes these into the key file and asks nothing of the store.
+fn plan_of(file: ResidentFileActionsV1) -> ResidentStartPlanV1 {
+    let noted = ResidentNotedFileV1 {
+        file_id: [0; 16],
+        number: None,
+    };
+    ResidentStartPlanV1 {
+        file,
+        store: ResidentStartActionsV1 {
+            holder: ResidentHolderV1::Gateway,
+            highest_time: WallTime::from_micros(0),
+            destroyed: Vec::new(),
+            lost: Vec::new(),
+            withdrawn: Vec::new(),
+            repeats: Vec::new(),
+            file: ResidentFileNoteV1 {
+                file: noted,
+                logged_erasures: Vec::new(),
+                logged_grants: Vec::new(),
+            },
+        },
+        with_registry: Vec::new(),
+        revoke: Vec::new(),
+        askable: Vec::new(),
+        repeated: Vec::new(),
+    }
+}
+
+fn start(holder: &mut ResidentKeyHolder) -> Result<()> {
+    holder.begin_start(plan_of(ResidentFileActionsV1::default()), now())?;
+    holder.finish_start()
+}
+
+fn created(
+    directory: &TempDir,
+    backup: bool,
+) -> std::result::Result<ResidentKeyHolder, Box<dyn std::error::Error>> {
+    let recovery = if backup { Some(recovery()?) } else { None };
+    let mut holder = ResidentKeyHolder::create(config(directory), file_key(), recovery)?;
+    start(&mut holder)?;
+    Ok(holder)
+}
+
+fn reopened(directory: &TempDir) -> Result<ResidentKeyHolder> {
+    let mut holder = ResidentKeyHolder::open(config(directory), file_key())?;
+    start(&mut holder)?;
+    Ok(holder)
+}
+
+/// Makes keys, then takes one of a role and marks it as handed out.
+fn handed_out(holder: &mut ResidentKeyHolder, role: ResidentRoleV1) -> Result<[u8; 16]> {
+    holder.make_keys()?;
+    let key_id = holder
+        .take_ready(role)?
+        .ok_or(ResidentKeyErrorV1::UnknownKey)?;
+    holder.mark_handed_out(key_id)?;
+    Ok(key_id)
+}
+
+fn room() -> EntityId {
+    EntityId::from_ulid(Ulid::from_bytes([0x55; 16]))
+}
+
+fn person() -> EntityId {
+    EntityId::from_ulid(Ulid::from_bytes([0x66; 16]))
+}
+
+fn retention(key_ids: Vec<[u8; 16]>) -> ResidentDeletionV1 {
+    ResidentDeletionV1::RetentionEnded {
+        room: room(),
+        key_ids,
+    }
+}
+
+fn permission(grant: u8, key_id: Option<[u8; 16]>) -> ResidentDeletionV1 {
+    ResidentDeletionV1::PermissionEnded {
+        room: room(),
+        person: person(),
+        key_id,
+        grant_timeline: TimelineId::from_ulid(Ulid::from_bytes([0x88; 16])),
+        grant_event: EventId::from_ulid(Ulid::from_bytes([grant; 16])),
+        grant_digest: Hash::from_bytes([0xaa; 32]),
+        cause: ResidentEndCauseV1::Revoked,
+    }
+}
+
+fn erasure_of(
+    request: u8,
+    key_ids: Vec<[u8; 16]>,
+    class: ResidentErasureClassV1,
+) -> std::result::Result<ResidentDeletionV1, pos_core::ErasureErrorV1> {
+    let erasure_id = Ulid::from_bytes([request; 16]);
+    pos_core::local_erasure_request_v1(erasure_id).map(|request_digest| {
+        ResidentDeletionV1::Erasure {
+            person: person(),
+            key_ids,
+            erasure_id,
+            request_digest,
+            class,
+        }
+    })
+}
+
+fn erasure(
+    request: u8,
+    key_ids: Vec<[u8; 16]>,
+) -> std::result::Result<ResidentDeletionV1, pos_core::ErasureErrorV1> {
+    erasure_of(request, key_ids, ResidentErasureClassV1::PrivateSubjectData)
+}
+
+/// The facts with their keys and entries in one order, whatever the file's.
+fn ordered(mut facts: ResidentFileFactsV1) -> ResidentFileFactsV1 {
+    facts.keys.sort_by_key(|key| key.key_id);
+    facts.log.sort_by_key(|fact| fact.entry.number);
+    facts
+}
+
+/// So many key ids that an entry naming them passes every size bound.
+fn countless(count: u32) -> Vec<[u8; 16]> {
+    (1..=count)
+        .map(|index| u128::from(index).to_be_bytes())
+        .collect()
+}
+
+fn fail_at(wanted: Step, mut times: usize) -> Hook {
+    Box::new(move |step| {
+        if step == wanted && times > 0 {
+            times -= 1;
+            return Err(std::io::Error::other("injected"));
+        }
+        Ok(())
+    })
+}
+
+fn crash_at(wanted: Step) -> Hook {
+    Box::new(move |step| {
+        if step == wanted {
+            resume_unwind(Box::new("crash"));
+        }
+        Ok(())
+    })
+}
