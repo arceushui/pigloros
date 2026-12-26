@@ -890,6 +890,9 @@ const fn bounded_read_error(
 }
 
 /// The `evidence-missing` member of a frozen Timeline: no bytes, never read.
+///
+/// The build at creation uses it for a hidden Timeline too, because it keeps
+/// only that the member has no bytes; every read derives the reason again.
 const fn frozen_export_member(timeline: TimelineId) -> BuiltExportMemberV1 {
     unread_export_member(timeline, SubjectExportMemberFactV1::TimelineFrozen)
 }
