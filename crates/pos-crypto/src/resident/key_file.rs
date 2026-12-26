@@ -315,6 +315,11 @@ fn write_sealed_prefix(
     out.raw(nonce);
 }
 
+/// The bytes of a log entry without its number, which starting again changes.
+pub(super) fn unnumbered_entry(entry: &ResidentLogEntryV1) -> Zeroizing<Vec<u8>> {
+    encoded(|out| codec::write_unnumbered_entry(out, entry))
+}
+
 /// The `RKS1` bytes of a shared part that has already been checked.
 pub(crate) fn encode_shared(shared: &ResidentSharedPartV1) -> Zeroizing<Vec<u8>> {
     encoded(|out| codec::write_shared(out, shared))

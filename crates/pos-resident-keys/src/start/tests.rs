@@ -3,13 +3,15 @@
 
 use pos_core::{
     local_erasure_request_v1, ErasureErrorV1, EventId, ResidentDestructionReasonV1,
-    ResidentEndedGrantV1, ResidentErasureClassV1, ResidentErasureIdentityV1, ResidentRepeatV1,
-    ResidentRetentionEndV1, ResidentRoleV1, TimelineId,
+    ResidentEndedGrantV1, ResidentErasureClassV1, ResidentErasureIdentityV1,
+    ResidentPersonRecordV1, ResidentRepeatV1, ResidentRetentionEndV1, ResidentRoleV1, TimelineId,
 };
 use ulid::Ulid;
 
 use super::*;
 use crate::{ResidentKeyFactV1, ResidentLogFactV1};
+
+mod person;
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 type Refusal = ResidentStartRefusalV1;
@@ -155,6 +157,7 @@ fn noted(file_id: [u8; 16], number: u64) -> ResidentNotedFileV1 {
 fn store() -> ResidentStartFactsV1 {
     ResidentStartFactsV1 {
         keys: Vec::new(),
+        person_records: Vec::new(),
         files: vec![noted(FILE, 4)],
         erasures: Vec::new(),
         ended_grants: Vec::new(),
@@ -164,6 +167,18 @@ fn store() -> ResidentStartFactsV1 {
         repeats: Vec::new(),
         highest_time: at(0),
         principal_actors: Vec::new(),
+    }
+}
+
+const fn person_data(person: EntityId, epoch: u64) -> ResidentKeyAssignmentV1 {
+    ResidentKeyAssignmentV1::PersonData { person, epoch }
+}
+
+fn record(person: u8, epoch: u64, state: ResidentPersonRecordStateV1) -> ResidentPersonRecordV1 {
+    ResidentPersonRecordV1 {
+        person: Some(entity(person)),
+        epoch,
+        state,
     }
 }
 
@@ -406,9 +421,8 @@ fn unfinished() -> Result<(ResidentFileFactsV1, ResidentStartFactsV1), ErasureEr
         ..file()
     };
     let mut store = store();
-    let person_data = ResidentKeyAssignmentV1::PersonData {
-        person: entity(0x66),
-    };
+    let pending_record = ResidentPersonRecordStateV1::DestructionPending(digest());
+    store.person_records = vec![record(0x66, 1, pending_record)];
     let person_speech = ResidentKeyAssignmentV1::PersonSpeech {
         room: entity(0x55),
         person: entity(0x66),
@@ -420,7 +434,7 @@ fn unfinished() -> Result<(ResidentFileFactsV1, ResidentStartFactsV1), ErasureEr
         for_retention(pending(4, speech(0x77)), 0x77),
         row(5, speech(0x55), ResidentKeyStateV1::Destroyed),
         active(6),
-        for_erasure(pending(7, person_data), 1, 0x66)?,
+        for_erasure(pending(7, person_data(entity(0x66), 1)), 1, 0x66)?,
     ];
     store.erasures = vec![frozen(1, 0x66, Some(100))?];
     store.ended_grants = vec![ending(1, 0x66, 90, false)];
@@ -478,6 +492,7 @@ fn what_is_noted_as_logged_is_not_written_again() -> TestResult {
     let (mut facts, mut store) = unfinished()?;
     facts.keys.clear();
     store.keys = vec![row(2, memory(0x66, 1), ResidentKeyStateV1::Destroyed)];
+    store.person_records.clear();
     store.erasures[0].logged = true;
     store.ended_grants[0].logged = true;
     let plan = plan(facts, &store)?;
@@ -503,9 +518,7 @@ fn the_inference_service_logs_only_ended_retentions() -> TestResult {
 #[test]
 fn missing_keys_of_rooms_without_a_backup_are_lost_after_a_restore() -> TestResult {
     let mut store = store();
-    let person_data = ResidentKeyAssignmentV1::PersonData {
-        person: entity(0x66),
-    };
+    store.person_records = vec![record(0x66, 1, ResidentPersonRecordStateV1::Active)];
     store.keys = vec![
         ResidentKeyRowV1 {
             kept_out_of_copy: true,
@@ -513,7 +526,7 @@ fn missing_keys_of_rooms_without_a_backup_are_lost_after_a_restore() -> TestResu
         },
         ResidentKeyRowV1 {
             kept_out_of_copy: true,
-            ..row(2, person_data, ResidentKeyStateV1::Active)
+            ..row(2, person_data(entity(0x66), 1), ResidentKeyStateV1::Active)
         },
     ];
     let restored = ResidentFileFactsV1 {

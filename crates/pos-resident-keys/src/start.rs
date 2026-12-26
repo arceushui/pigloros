@@ -11,9 +11,11 @@ use pos_core::{
     ResidentEndedGrantV1, ResidentErasureClassV1, ResidentErasureIdentityV1, ResidentFileNoteV1,
     ResidentGrantRefV1, ResidentGrantStandingV1, ResidentHolderV1, ResidentKeyAssignmentV1,
     ResidentKeyRowV1, ResidentKeyStateV1, ResidentLogGrantV1, ResidentLoggedErasureV1,
-    ResidentNotedFileV1, ResidentRepeatNoteV1, ResidentStartActionsV1, ResidentStartFactsV1,
-    ResidentStartQueryV1, ResidentStoredErasureV1, ResidentWithdrawnV1, WallTime,
+    ResidentNotedFileV1, ResidentPersonRecordStateV1, ResidentRepeatNoteV1, ResidentStartActionsV1,
+    ResidentStartFactsV1, ResidentStartQueryV1, ResidentStoredErasureV1, ResidentWithdrawnV1,
+    WallTime,
 };
+use pos_crypto::resident::authorization::resident_log_entry_authorization;
 use pos_crypto::resident::key_file::{ResidentDeletionV1, ResidentLogEntryV1};
 use thiserror::Error;
 
@@ -42,7 +44,10 @@ impl ResidentFileStateV1 {
 /// Why a start is refused. Nothing is changed then.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum ResidentStartRefusalV1 {
-    #[error("the store lacks an erasure's time or the reason of a destruction")]
+    #[error(
+        "the store lacks an erasure's time or the reason of a destruction, \
+         or a person key's row doesn't fit the key registry or the deletion log"
+    )]
     ResidentStoreDamaged,
     #[error("the resident key file is lost or old")]
     KeyFileLostOrOld,
@@ -67,11 +72,17 @@ pub struct ResidentRevocationV1 {
 }
 
 /// A person key's row, which the Gateway changes with its key registry.
+///
+/// A lost key is recorded as lost. Another one with a
+/// [`Self::log_entry`] begins its destruction with that digest, and every
+/// other one is already pending. Its destruction is then finished.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct ResidentRegistryActionV1 {
     pub key_id: [u8; 16],
     /// Recorded as lost, not only as destroyed.
     pub lost: bool,
+    /// The digest of the log entry that names a key whose row is active.
+    pub log_entry: Option<Hash>,
 }
 
 /// What a start does, in three steps.
@@ -107,6 +118,7 @@ impl fmt::Debug for ResidentRegistryActionV1 {
         formatter
             .debug_struct("ResidentRegistryActionV1")
             .field("lost", &self.lost)
+            .field("logged", &self.log_entry.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -218,8 +230,10 @@ impl ResidentFileFactsV1 {
     }
 }
 
-/// Whether a frozen erasure has no time in the store and in the log, or a key
-/// that waits to be destroyed has no valid reason and the log doesn't name it.
+/// Whether the person key rows differ from the key registry, the log names an
+/// active person key in no erasure's entry, a frozen erasure has no time in
+/// the store and in the log, or a key that waits to be destroyed has no valid
+/// reason and the log doesn't name it.
 fn damaged(facts: Option<&ResidentFileFactsV1>, store: &ResidentStartFactsV1) -> bool {
     let log = || facts.into_iter().flat_map(|facts| &facts.log);
     let logged: BTreeSet<ErasureReferenceV1> = log()
@@ -233,13 +247,46 @@ fn damaged(facts: Option<&ResidentFileFactsV1>, store: &ResidentStartFactsV1) ->
         .erasures
         .iter()
         .any(|erasure| erasure.time.is_none() && !logged.contains(&erasure.identity.request));
+    // Only an erasure's entry names a person key.
+    let misnamed = store.keys.iter().any(|row| {
+        row.state == ResidentKeyStateV1::Active
+            && matches!(row.assignment, ResidentKeyAssignmentV1::PersonData { .. })
+            && named.contains(&row.key_id)
+            && naming_digest(log().map(|fact| &fact.entry), row.key_id).is_none()
+    });
     let reasons = Reasons::of(store);
     let unexplained = store.keys.iter().any(|row| {
         row.state == ResidentKeyStateV1::DestructionPending
             && !reasons.holds(row)
             && !named.contains(&row.key_id)
     });
-    untimed || unexplained
+    unregistered(store) || misnamed || untimed || unexplained
+}
+
+/// A person, an epoch and the state that a row or a registry record has.
+type PersonKeyState = (Option<EntityId>, u64, ResidentKeyStateV1);
+
+/// Whether a person key row has no registry record in its state, or a record
+/// has no such row.
+fn unregistered(store: &ResidentStartFactsV1) -> bool {
+    let mut rows: Vec<PersonKeyState> = store
+        .keys
+        .iter()
+        .filter_map(|row| match row.assignment {
+            ResidentKeyAssignmentV1::PersonData { person, epoch } => {
+                Some((Some(person), epoch, row.state))
+            }
+            _ => None,
+        })
+        .collect();
+    let mut records: Vec<PersonKeyState> = store
+        .person_records
+        .iter()
+        .map(|record| (record.person, record.epoch, record.state.key_state()))
+        .collect();
+    rows.sort_unstable();
+    records.sort_unstable();
+    rows != records
 }
 
 /// The reasons that a store holds, to look one up by.
@@ -247,6 +294,8 @@ struct Reasons<'a> {
     erasures: BTreeMap<ErasureReferenceV1, &'a ResidentStoredErasureV1>,
     ended: BTreeSet<(ResidentGrantRefV1, Hash)>,
     retired: BTreeSet<EntityId>,
+    /// The person keys whose registry records are pending, and under what.
+    pending: BTreeSet<(EntityId, u64, Hash)>,
 }
 
 impl<'a> Reasons<'a> {
@@ -261,13 +310,25 @@ impl<'a> Reasons<'a> {
                 .map(|ended| (ended.grant, ended.grant_digest))
                 .collect(),
             retired: store.retentions.iter().map(|ending| ending.room).collect(),
+            pending: store
+                .person_records
+                .iter()
+                .filter_map(|record| match record.state {
+                    ResidentPersonRecordStateV1::DestructionPending(authorization) => record
+                        .person
+                        .map(|person| (person, record.epoch, authorization)),
+                    ResidentPersonRecordStateV1::Active
+                    | ResidentPersonRecordStateV1::Destroyed => None,
+                })
+                .collect(),
         }
     }
 
     /// Whether the store holds the reason that a row records and it fits the
     /// key: an erasure of the person's private data that froze after the key
     /// was asked for, the end of the grant that the key serves or of its
-    /// room's retention.
+    /// room's retention, or a log entry whose digest the key's pending
+    /// registry record has.
     fn holds(&self, row: &ResidentKeyRowV1) -> bool {
         row.reason.is_some_and(|reason| match reason {
             ResidentDestructionReasonV1::Erasure(request) => {
@@ -284,6 +345,11 @@ impl<'a> Reasons<'a> {
             ResidentDestructionReasonV1::RetentionEnding(room) => {
                 row.assignment.room() == Some(room) && self.retired.contains(&room)
             }
+            ResidentDestructionReasonV1::LogEntry(digest) => matches!(
+                row.assignment,
+                ResidentKeyAssignmentV1::PersonData { person, epoch }
+                    if self.pending.contains(&(person, epoch, digest))
+            ),
         })
     }
 }
@@ -315,6 +381,16 @@ fn receipted(erasures: &[ResidentStoredErasureV1]) -> BTreeMap<(EntityId, u8), R
         done.requests.push(identity.request);
     }
     receipted
+}
+
+/// The digest of the first entry that names a key.
+fn naming_digest<'a>(
+    log: impl IntoIterator<Item = &'a ResidentLogEntryV1>,
+    key_id: [u8; 16],
+) -> Option<Hash> {
+    log.into_iter()
+        .filter(|entry| named_keys(&entry.deletion).contains(&key_id))
+        .find_map(resident_log_entry_authorization)
 }
 
 /// A key file and the store's facts, side by side.
@@ -410,7 +486,11 @@ impl<'a> Check<'a> {
                 Some(ResidentDestructionReasonV1::RetentionEnding(room)) => {
                     retiring.entry(room).or_default().push(row.key_id);
                 }
-                Some(ResidentDestructionReasonV1::GrantEnding(_)) | None => {}
+                Some(
+                    ResidentDestructionReasonV1::GrantEnding(_)
+                    | ResidentDestructionReasonV1::LogEntry(_),
+                )
+                | None => {}
             }
         }
         if holder == ResidentHolderV1::Gateway {
@@ -442,7 +522,7 @@ impl<'a> Check<'a> {
             .flat_map(|entry| named_keys(&entry.deletion))
             .copied()
             .collect();
-        let rows = self.row_actions(&named);
+        let rows = self.row_actions(&log, &named);
         let (repeats, repeated, askable) = if holder == ResidentHolderV1::Gateway {
             let repeats = self.repeats();
             let repeated = self.ended_repeats();
@@ -455,7 +535,7 @@ impl<'a> Check<'a> {
         let times = self.facts.log.iter().map(|fact| fact.entry.time);
         ResidentStartPlanV1 {
             accepted: (self.facts.file_id, self.facts.number),
-            file: self.file_actions(&log, &named),
+            file: self.file_actions(&log, &named, &rows.with_registry),
             store: ResidentStartActionsV1 {
                 holder,
                 highest_time: times.max().unwrap_or(WallTime::from_micros(0)),
@@ -473,12 +553,16 @@ impl<'a> Check<'a> {
     }
 
     /// The entries to write, the keys to destroy and those to mark. `log` is
-    /// the completed one and `named` the keys that it names.
+    /// the completed one, `named` the keys that it names and `registered` the
+    /// person keys that the Gateway destroys with its key registry.
     fn file_actions(
         &self,
         log: &[ResidentLogEntryV1],
         named: &BTreeSet<[u8; 16]>,
+        registered: &[ResidentRegistryActionV1],
     ) -> ResidentFileActionsV1 {
+        let registered: BTreeSet<[u8; 16]> =
+            registered.iter().map(|action| action.key_id).collect();
         let state = |id: &[u8; 16]| self.rows.get(id).map(|row| row.state);
         let added = log.iter().skip(self.facts.log.len());
         ResidentFileActionsV1 {
@@ -490,7 +574,11 @@ impl<'a> Check<'a> {
                 .keys
                 .iter()
                 .map(|key| key.key_id)
-                .filter(|id| named.contains(id) || state(id) == Some(ResidentKeyStateV1::Destroyed))
+                .filter(|id| {
+                    named.contains(id)
+                        || registered.contains(id)
+                        || state(id) == Some(ResidentKeyStateV1::Destroyed)
+                })
                 .collect(),
             mark: self
                 .facts
@@ -504,9 +592,16 @@ impl<'a> Check<'a> {
     }
 
     /// Finishes the rows of named keys and records the missing ones as lost.
-    fn row_actions(&self, named: &BTreeSet<[u8; 16]>) -> RowActions {
-        let finished = self.store.keys.iter().filter(|row| {
-            row.state != ResidentKeyStateV1::Destroyed && named.contains(&row.key_id)
+    /// A person key that is already pending is finished without being named.
+    /// `log` is the completed one and `named` the keys that it names.
+    fn row_actions(&self, log: &[ResidentLogEntryV1], named: &BTreeSet<[u8; 16]>) -> RowActions {
+        let finished = self.store.keys.iter().filter(|row| match row.state {
+            ResidentKeyStateV1::Active => named.contains(&row.key_id),
+            ResidentKeyStateV1::DestructionPending => {
+                named.contains(&row.key_id)
+                    || matches!(row.assignment, ResidentKeyAssignmentV1::PersonData { .. })
+            }
+            ResidentKeyStateV1::Destroyed => false,
         });
         let missing = self
             .store
@@ -519,9 +614,13 @@ impl<'a> Check<'a> {
             .chain(missing.map(|row| (row, true)))
         {
             if matches!(row.assignment, ResidentKeyAssignmentV1::PersonData { .. }) {
+                let active = row.state == ResidentKeyStateV1::Active;
                 actions.with_registry.push(ResidentRegistryActionV1 {
                     key_id: row.key_id,
                     lost,
+                    log_entry: (active && !lost)
+                        .then(|| naming_digest(log, row.key_id))
+                        .flatten(),
                 });
             } else if lost {
                 actions.lost.push(row.key_id);

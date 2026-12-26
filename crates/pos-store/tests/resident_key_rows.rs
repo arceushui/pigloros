@@ -447,7 +447,10 @@ fn a_taken_or_zero_id_is_refused_and_changes_nothing() -> TestResult {
 
 #[test]
 fn a_person_key_row_is_not_assigned_alone() -> TestResult {
-    let person_key = ResidentKeyAssignmentV1::PersonData { person: entity(15) };
+    let person_key = ResidentKeyAssignmentV1::PersonData {
+        person: entity(15),
+        epoch: 1,
+    };
     for (name, mut store) in stores()? {
         assert_eq!(
             store.assign_resident_key([5; 16], person_key, false, UNREAD),
@@ -894,6 +897,7 @@ fn the_facts_of_a_start_are_those_of_one_holder() -> TestResult {
             answered,
             ResidentStartFactsV1 {
                 keys: vec![provenance],
+                person_records: Vec::new(),
                 files: vec![noted(2, None)],
                 erasures: Vec::new(),
                 ended_grants: Vec::new(),

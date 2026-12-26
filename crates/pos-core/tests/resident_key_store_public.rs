@@ -2,9 +2,11 @@
 //! and roles, and which ids and roles are refused.
 
 use pos_core::{
-    ensure_resident_id_v1, ensure_standalone_resident_role_v1, EntityId, EventId, Hash,
-    ResidentEndCauseV1, ResidentErasureClassV1, ResidentGrantRefV1, ResidentHolderV1,
-    ResidentKeyAssignmentV1, ResidentKeyStoreErrorV1, ResidentRoleV1, TimelineId,
+    ensure_resident_id_v1, ensure_standalone_resident_role_v1, EntityId, ErasureReferenceV1,
+    EventId, Hash, ResidentDestructionReasonV1, ResidentEndCauseV1, ResidentErasureClassV1,
+    ResidentGrantRefV1, ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyStateV1,
+    ResidentKeyStoreErrorV1, ResidentPersonDestructionV1, ResidentPersonRecordStateV1,
+    ResidentPersonRecordV1, ResidentRoleV1, TimelineId,
 };
 use ulid::Ulid;
 
@@ -51,7 +53,7 @@ fn each_assignment_names_its_role_holder_room_person_and_grant() {
             (gateway, Some(room), Some(person), Some((grant(), digest))),
         ),
         (
-            ResidentKeyAssignmentV1::PersonData { person },
+            ResidentKeyAssignmentV1::PersonData { person, epoch: 1 },
             ResidentRoleV1::PersonData,
             (gateway, None, Some(person), None),
         ),
@@ -138,5 +140,98 @@ fn only_a_person_key_needs_the_key_registry() {
         ResidentRoleV1::Memory,
     ] {
         assert_eq!(ensure_standalone_resident_role_v1(role), Ok(()));
+    }
+}
+
+#[test]
+fn a_person_destruction_names_its_reason_and_its_authorization() {
+    let request = ErasureReferenceV1::from_digest([6; 32]);
+    let digest = Hash::from_bytes([7; 32]);
+    let erased = ResidentPersonDestructionV1::Erasure {
+        request,
+        authorization: digest,
+    };
+    assert_eq!(
+        erased.reason(),
+        ResidentDestructionReasonV1::Erasure(request)
+    );
+    assert_eq!(erased.authorization(), digest);
+    let logged = ResidentPersonDestructionV1::LogEntry(digest);
+    assert_eq!(
+        logged.reason(),
+        ResidentDestructionReasonV1::LogEntry(digest)
+    );
+    assert_eq!(logged.authorization(), digest);
+}
+
+#[test]
+fn a_person_record_gives_its_rows_state_and_names_no_person_in_debug_text() {
+    let digest = Hash::from_bytes([7; 32]);
+    let states = [
+        (
+            ResidentPersonRecordStateV1::Active,
+            ResidentKeyStateV1::Active,
+        ),
+        (
+            ResidentPersonRecordStateV1::DestructionPending(digest),
+            ResidentKeyStateV1::DestructionPending,
+        ),
+        (
+            ResidentPersonRecordStateV1::Destroyed,
+            ResidentKeyStateV1::Destroyed,
+        ),
+    ];
+    for (state, expected) in states {
+        assert_eq!(state.key_state(), expected);
+    }
+    let person = entity(2);
+    let record = ResidentPersonRecordV1 {
+        person: Some(person),
+        epoch: 3,
+        state: ResidentPersonRecordStateV1::Active,
+    };
+    assert_eq!(
+        format!("{record:?}"),
+        "ResidentPersonRecordV1 { epoch: 3, state: Active, .. }"
+    );
+}
+
+#[test]
+fn the_debug_forms_that_carry_an_authorization_digest_leave_it_out() {
+    let digest = Hash::from_bytes([7; 32]);
+    let request = ErasureReferenceV1::from_digest([6; 32]);
+    let erasure = ResidentPersonDestructionV1::Erasure {
+        request,
+        authorization: digest,
+    };
+    let states = [
+        ResidentPersonRecordStateV1::Active,
+        ResidentPersonRecordStateV1::DestructionPending(digest),
+        ResidentPersonRecordStateV1::Destroyed,
+    ];
+    assert_eq!(
+        format!("{states:?}"),
+        "[Active, DestructionPending(..), Destroyed]"
+    );
+    assert_eq!(
+        format!("{erasure:?}"),
+        format!("Erasure {{ request: {request:?}, .. }}")
+    );
+    let logged = ResidentPersonDestructionV1::LogEntry(digest);
+    assert_eq!(format!("{logged:?}"), "LogEntry(..)");
+    assert_eq!(format!("{:?}", logged.reason()), "LogEntry(..)");
+    let reasons = [
+        (erasure.reason(), format!("Erasure({request:?})")),
+        (
+            ResidentDestructionReasonV1::GrantEnding(grant()),
+            format!("GrantEnding({:?})", grant()),
+        ),
+        (
+            ResidentDestructionReasonV1::RetentionEnding(entity(1)),
+            format!("RetentionEnding({:?})", entity(1)),
+        ),
+    ];
+    for (reason, expected) in reasons {
+        assert_eq!(format!("{reason:?}"), expected);
     }
 }

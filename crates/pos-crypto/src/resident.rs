@@ -2,6 +2,7 @@
 //! record, the key file, its sealed recovery copy and the texts an operator
 //! types by hand.
 
+pub mod authorization;
 pub mod copy;
 pub mod key_file;
 pub mod keys;

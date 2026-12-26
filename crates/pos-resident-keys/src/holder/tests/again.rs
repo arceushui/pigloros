@@ -2,7 +2,8 @@
 
 use pos_core::{
     ResidentDestructionReasonV1, ResidentEndedGrantV1, ResidentErasureIdentityV1,
-    ResidentGrantStandingV1, ResidentStoredErasureV1,
+    ResidentGrantStandingV1, ResidentPersonRecordStateV1, ResidentPersonRecordV1,
+    ResidentStoredErasureV1,
 };
 
 use super::copy::{copy, copy_path, look, place, placed, put, set_up, with_place};
@@ -86,6 +87,12 @@ fn record_lost(store: &mut ResidentStartFactsV1, started: &ResidentStartedAgainV
             row.lost = true;
         }
     }
+    // The one person key's registry record follows its row.
+    if !started.with_registry.is_empty() {
+        for record in &mut store.person_records {
+            record.state = ResidentPersonRecordStateV1::Destroyed;
+        }
+    }
 }
 
 /// Each log entry's number and time, in the order of the times.
@@ -130,7 +137,10 @@ fn it_keeps_the_keys_that_an_active_row_assigns_and_no_others() -> TestResult {
     outside_row.kept_out_of_copy = true;
     let person_row = row(
         person_gone,
-        ResidentKeyAssignmentV1::PersonData { person: person() },
+        ResidentKeyAssignmentV1::PersonData {
+            person: person(),
+            epoch: 1,
+        },
         ResidentKeyStateV1::Active,
     );
     let mut store = store_with(vec![
@@ -141,12 +151,18 @@ fn it_keeps_the_keys_that_an_active_row_assigns_and_no_others() -> TestResult {
         person_row,
     ]);
     store.erasures = vec![stored(1, now())?];
+    store.person_records = vec![ResidentPersonRecordV1 {
+        person: Some(person()),
+        epoch: 1,
+        state: ResidentPersonRecordStateV1::Active,
+    }];
 
     let started = holder.start_again(&store, 0, days(1))?;
     assert_eq!(started.lost, [gone]);
     let expected = ResidentRegistryActionV1 {
         key_id: person_gone,
         lost: true,
+        log_entry: None,
     };
     assert_eq!(started.with_registry, [expected]);
     let debug = format!("{started:?}");
