@@ -252,6 +252,20 @@ fn an_array_in_place_of_an_object_is_malformed() {
     }
 }
 
+#[test]
+fn a_name_written_as_an_object_is_malformed() {
+    let operation = json!({"set": null});
+    let fork = with(fork_body(), "/interventions/0/operation", operation.clone());
+    assert_eq!(fork_request(PREVIEW, &fork), Err(malformed()));
+    for (path, value) in [
+        ("/conditions/1/condition", json!({"adversarial": null})),
+        ("/conditions/1/interventions/0/operation", operation),
+    ] {
+        let body = with(ensemble_body(), path, value);
+        assert_eq!(ensemble_request(PREVIEW, &body), Err(malformed()), "{body}");
+    }
+}
+
 /// An ensemble body of two members of 1,024 Interventions each, the first
 /// `explained` of which carry a rationale.
 fn large(explained: usize) -> Value {

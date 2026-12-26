@@ -6,7 +6,7 @@
 //! lookup.
 
 use axum::http::StatusCode;
-use serde::{Deserialize, Deserializer};
+use serde::{de::IntoDeserializer as _, Deserialize, Deserializer};
 use serde_json::Value;
 use ulid::Ulid;
 
@@ -60,6 +60,7 @@ struct CutBodyV1 {
 #[serde(deny_unknown_fields)]
 struct ConditionBodyV1 {
     label: String,
+    #[serde(deserialize_with = "named")]
     condition: ConditionNameV1,
     interventions: Vec<InterventionBodyV1>,
     #[serde(default, deserialize_with = "present")]
@@ -90,7 +91,7 @@ struct InterventionBodyV1 {
     effective_tick: u64,
     target_entity_id: String,
     field: String,
-    #[serde(rename = "operation")]
+    #[serde(rename = "operation", deserialize_with = "named")]
     _operation: OperationNameV1,
     value_micro: i64,
     #[serde(default, deserialize_with = "present")]
@@ -105,6 +106,16 @@ where
     T: Deserialize<'de>,
 {
     T::deserialize(deserializer).map(Some)
+}
+
+/// A name written as a string: the derived reader of a unit variant also takes
+/// `{name: null}`.
+fn named<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    String::deserialize(deserializer).and_then(|name| T::deserialize(name.into_deserializer()))
 }
 
 fn malformed() -> ProblemV1 {

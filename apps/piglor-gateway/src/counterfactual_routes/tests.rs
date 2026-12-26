@@ -409,8 +409,8 @@ async fn only_the_requesters_fork_is_listed() -> TestResult {
     let open = Gateway::new(Box::new(MemoryStore::default()));
     hold_member(&open, receipt.claim_event_id, child);
     let decision = read_decision(&forking.gateway).await?;
-    let unprotected = open.listed_fork(&decision, actor, child).await;
-    assert_eq!(unprotected.map_err(failed), Ok(None));
+    let unprotected = listed_by(&open, &decision, actor, child).await;
+    assert_eq!(unprotected, Ok(None));
     let events = |timeline: TimelineId| format!("/v1/timelines/{timeline}/events");
     let (status, page) = send(&forking.served.app, "GET", &events(child), None, None).await?;
     assert_eq!(status, StatusCode::OK);
@@ -449,11 +449,20 @@ async fn listed(
     timeline: TimelineId,
 ) -> TestResult<Result<Option<TimelineId>, String>> {
     let decision = read_decision(&forking.gateway).await?;
-    let listed = forking
-        .gateway
-        .listed_fork(&decision, actor, timeline)
-        .await;
-    Ok(listed.map_err(failed))
+    Ok(listed_by(&forking.gateway, &decision, actor, timeline).await)
+}
+
+/// What a listing of `timeline` under `decision` answers, its refusal recorded.
+async fn listed_by(
+    gateway: &Gateway,
+    decision: &GatewayAuthorizationDecision,
+    actor: EntityId,
+    timeline: TimelineId,
+) -> Result<Option<TimelineId>, String> {
+    match gateway.listed_fork(decision, actor, timeline).await {
+        Ok(listed) => Ok(listed),
+        Err(refusal) => Err(failed(gateway.answer_fork_refusal(refusal).await)),
+    }
 }
 
 /// Append one Event of `event_type` on `entity` to `timeline`, answering its ID.
@@ -543,11 +552,8 @@ async fn a_listing_answers_why_the_claim_of_a_fork_is_refused() -> TestResult {
     // Nor is it known when the store no longer answers.
     let decision = read_decision(&forking.gateway).await?;
     forking.served.gateway.shutdown().await?;
-    let answered = forking.gateway.listed_fork(&decision, actor, child).await;
-    assert_eq!(
-        answered.map_err(failed),
-        Err("StoreExecutorClosed".to_owned())
-    );
+    let answered = listed_by(&forking.gateway, &decision, actor, child).await;
+    assert_eq!(answered, Err("StoreExecutorClosed".to_owned()));
     drop(forking);
     Ok(())
 }
@@ -711,6 +717,11 @@ async fn an_unprotected_gateway_has_no_decision_to_act_on() -> TestResult {
         .await
         .map_err(failed);
     assert_eq!(refused.err(), Some(unavailable));
+    // No decision names a caller, so no Fork is its own.
+    let projected = gateway
+        .projects_fork(&open().await?, TimelineId::new())
+        .await;
+    assert_eq!(projected.ok(), Some(false));
     // A claim whose consents cannot be proven is refused, and a permit with no
     // decision leaves no denial to record.
     let record = claim_record();

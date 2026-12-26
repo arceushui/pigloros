@@ -314,8 +314,8 @@ impl Gateway {
         budgets: ProjectionBudgetsV1,
     ) -> Result<ProjectionV1, GatewayError> {
         let started = Instant::now();
-        let (timeline, fork) = self
-            .projectable_timeline(&permit, request.timeline_id)
+        let (permit, timeline, fork) = self
+            .projectable_timeline(permit, request.timeline_id)
             .await?;
         let mode = self.projection_mode(budgets.time).await?;
         let (at_seq, generation) = self
@@ -339,22 +339,26 @@ impl Gateway {
     }
 
     /// The Timeline a Projection may read for `asked`, and whether it is the
-    /// caller's own counterfactual Fork.
+    /// caller's own counterfactual Fork. A refused Fork releases `permit`
+    /// before the refusal is recorded.
     async fn projectable_timeline(
         &self,
-        permit: &GatewayOperationPermitV1,
+        permit: GatewayOperationPermitV1,
         asked: TimelineId,
-    ) -> Result<(TimelineId, bool), GatewayError> {
+    ) -> Result<(GatewayOperationPermitV1, TimelineId, bool), GatewayError> {
         #[cfg(target_os = "linux")]
-        let fork = self.projects_fork(permit, asked).await?;
+        let fork = match self.projects_fork(&permit, asked).await {
+            Ok(fork) => fork,
+            Err(refusal) => {
+                drop(permit);
+                return Err(self.answer_fork_refusal(refusal).await);
+            }
+        };
         // No counterfactual Timeline exists without the executor.
         #[cfg(not(target_os = "linux"))]
-        let fork = {
-            let _ = permit;
-            false
-        };
+        let fork = false;
         self.listable_timeline(asked, fork.then_some(asked))
-            .map(|timeline| (timeline, fork))
+            .map(|timeline| (permit, timeline, fork))
     }
 
     /// The cut of a read of `timeline` and the generation it is at, classified

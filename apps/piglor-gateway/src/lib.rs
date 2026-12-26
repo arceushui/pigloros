@@ -3788,9 +3788,36 @@ impl Gateway {
         };
         let asked = (timeline_id, from_seq, limit);
         let caller = (&decision, actor, target_timeline);
+        self.read_callers_page(fence, caller, asked, expected_generation)
+            .await
+    }
+
+    /// One page of the Timeline `asked` for, which may be the counterfactual
+    /// Fork of the caller's own claim, read under `fence`.
+    async fn read_callers_page(
+        &self,
+        fence: operation::AuthorityFence,
+        (decision, actor, timeline): (&GatewayAuthorizationDecision, EntityId, TimelineId),
+        asked: (&str, u64, usize),
+        expected_generation: Option<ErasureReferenceV1>,
+    ) -> Result<GenerationBoundEventPage, GatewayError> {
+        #[cfg(target_os = "linux")]
+        let admitted = match self.listed_fork(decision, actor, timeline).await {
+            Ok(admitted) => admitted,
+            Err(refusal) => {
+                drop(fence);
+                return Err(self.answer_fork_refusal(refusal).await);
+            }
+        };
+        // No counterfactual Timeline exists without the executor.
+        #[cfg(not(target_os = "linux"))]
+        let admitted = {
+            let _ = (decision, actor, timeline);
+            None
+        };
         let page = normalize_protected_read_error(
             match self
-                .read_callers_page(caller, asked, expected_generation)
+                .read_events_page_unchecked(asked, expected_generation, admitted)
                 .await
             {
                 Err(GatewayError::Store(CoreError::TimelineNotFound(_))) => {
@@ -3801,26 +3828,6 @@ impl Gateway {
         );
         drop(fence);
         page
-    }
-
-    /// One page of the Timeline `asked` for, which may be the counterfactual
-    /// Fork of the caller's own claim.
-    async fn read_callers_page(
-        &self,
-        (decision, actor, timeline): (&GatewayAuthorizationDecision, EntityId, TimelineId),
-        asked: (&str, u64, usize),
-        expected_generation: Option<ErasureReferenceV1>,
-    ) -> Result<GenerationBoundEventPage, GatewayError> {
-        #[cfg(target_os = "linux")]
-        let admitted = self.listed_fork(decision, actor, timeline).await?;
-        // No counterfactual Timeline exists without the executor.
-        #[cfg(not(target_os = "linux"))]
-        let admitted = {
-            let _ = (decision, actor, timeline);
-            None
-        };
-        self.read_events_page_unchecked(asked, expected_generation, admitted)
-            .await
     }
 
     /// Compatibility shim for Timelines that fit in one bounded page.
