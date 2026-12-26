@@ -9,13 +9,13 @@ fn only_handed_out_keys_without_a_row_are_destroyed_and_not_logged() -> TestResu
     let state = state()?;
     let place = place()?;
     let mut holder = with_place(&state, &place)?;
+    holder.make_keys()?;
     copy(&mut holder, now())?;
     let known = handed_out(&mut holder, ROOM)?;
     let done = handed_out(&mut holder, ROOM)?;
     let unknown = handed_out(&mut holder, MEMORY)?;
     let outside = holder.make_kept_out_key(ROOM)?;
     holder.mark_handed_out(outside)?;
-    copy(&mut holder, now())?;
     let store = store_with(vec![
         active(known),
         row(done, speech(), ResidentKeyStateV1::Destroyed),

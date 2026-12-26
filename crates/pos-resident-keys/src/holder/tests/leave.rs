@@ -10,7 +10,8 @@ fn no_change_is_written_to_a_file_older_than_the_store_says() -> TestResult {
     let other = recovery_key(9)?.public_key();
     for backup in [false, true] {
         let state = state()?;
-        let mut holder = created(&state, backup)?;
+        drop(created(&state, backup)?);
+        let mut holder = ResidentKeyHolder::open(config(&state), file_key())?;
         let facts = holder.facts();
         let newer = [noted(facts.file_id, facts.number + 1)];
         let mut store = store_with(Vec::new());
@@ -22,6 +23,7 @@ fn no_change_is_written_to_a_file_older_than_the_store_says() -> TestResult {
         assert_eq!(holder.enter_check_code([0; 5], &newer), Err(older));
         assert_eq!(holder.change_recovery_key(other, &newer), Err(older));
         assert_eq!(holder.destroy_unknown(&store), Err(older));
+        assert_eq!(holder.begin_add_place(now(), &newer).err(), Some(older));
         // A start doesn't accept it either.
         let file = ResidentFileStateV1::Read(holder.facts());
         let refused = check_start(ResidentHolderV1::Gateway, &file, None, &store);
