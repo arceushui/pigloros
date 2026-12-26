@@ -51,9 +51,11 @@ use piglor_gateway::receipt_maintenance::{hold_action_admission, spawn_receipt_m
 #[cfg(target_os = "linux")]
 use piglor_gateway::resident_keys::status_file::{RESIDENT_BINDING_NOTE, RESIDENT_STATUS_FILE};
 #[cfg(target_os = "linux")]
+use piglor_gateway::resident_keys::terminal::ResidentTtyV1;
+#[cfg(target_os = "linux")]
 use piglor_gateway::resident_keys::{
-    ResidentCommandErrorV1, ResidentHostV1, ResidentOutcomeV1, ResidentStoppedCommandV1,
-    RESIDENT_STATE_DIRECTORY,
+    ResidentCommandErrorV1, ResidentHostV1, ResidentKeyCommandV1, ResidentOutcomeV1,
+    ResidentStoppedCommandV1, RESIDENT_STATE_DIRECTORY,
 };
 use piglor_gateway::startup::{
     announce_listening, bound_router, open_recovered_erasure_host, shutdown_or_stale,
@@ -72,6 +74,8 @@ use piglor_ledger::LedgerView;
 use pos_core::WallTime;
 use pos_local_erasure_loader::deployment_trust::DEPLOYMENT_TRUST_STATE_PATH;
 use pos_store::StoreConfig;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsFd as _;
 use std::{
     collections::BTreeSet,
     ffi::OsString,
@@ -314,13 +318,30 @@ fn print_resident_keys(result: Result<ResidentOutcomeV1, ResidentCommandErrorV1>
     }
 }
 
-/// A command runs under its own systemd unit, against the fixed paths.
+/// A command of a host runs under its own systemd unit, against the fixed
+/// paths; a command of an offline machine runs on the terminal.
 #[cfg(target_os = "linux")]
 fn run_resident_keys(
     arguments: &[String],
     credential_directory: Option<OsString>,
 ) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
-    let command = ResidentStoppedCommandV1::parse(arguments)?;
+    match ResidentKeyCommandV1::parse(arguments)? {
+        ResidentKeyCommandV1::Stopped(command) => {
+            run_resident_keys_on_host(&command, credential_directory)
+        }
+        ResidentKeyCommandV1::Offline(command) => {
+            let mut terminal =
+                ResidentTtyV1::new(std::io::stdin().as_fd(), std::io::stdout().as_fd());
+            command.execute(terminal.as_mut())
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_resident_keys_on_host(
+    command: &ResidentStoppedCommandV1,
+    credential_directory: Option<OsString>,
+) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
     let credentials =
         credential_directory_from(credential_directory, command.credential_directory())
             .or(Err(ResidentCommandErrorV1::WrongUnit))?;
@@ -2008,6 +2029,12 @@ mod tests {
         assert_eq!(
             run(&["status"], Some(status)),
             words(ResidentCommandErrorV1::NoCredential)
+        );
+        // Refused for want of a terminal or, run on one, for its path.
+        let offline = run(&["make-recovery-key", "/absent/key"], None);
+        assert!(
+            offline == words(ResidentCommandErrorV1::NoTerminal)
+                || offline == words(ResidentCommandErrorV1::PublicKeyFile)
         );
         let process = arguments(&["piglor-gateway", "resident-keys"]);
         assert_eq!(

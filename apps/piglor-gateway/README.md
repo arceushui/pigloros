@@ -504,11 +504,14 @@ non-loopback listener is spectator-only.
 | `add-second-place <database> <second-place> <source> <mount-point>` | sets up another directory, or a new disk |
 | `enter-check-code <database> <check-code>` | proves the copy |
 | `change-recovery-key <database> <recovery-public-key>` | seals later copies to another key |
+| `make-recovery-key <public-key-file>` | on an offline machine: makes a key pair and shows the private key once |
+| `open-copy <copy-file> <checking-key>` | on an offline machine: shows a copy's check code and no key |
 
-A command runs only under its own systemd unit,
+A command of a host runs only under its own systemd unit,
 `piglor-gateway-resident-keys-<command>.service`, which gives it the file key as the credential
 `pigloros.resident-keys`; `switch-on` may also find `pigloros.resident-keys.old`. All of them but
-`status` need the Gateway stopped. These units are not installed yet.
+`status` need the Gateway stopped. These units are not installed yet. The offline commands need a
+terminal for their input and output, and read the private recovery key with the echo off.
 
 `set-up-backup` and `add-second-place` refuse, before anything is written, unless the source and
 mount point that they find are the ones given, so give them what `show-second-place` printed and
