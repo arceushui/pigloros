@@ -7,22 +7,25 @@ use std::{
     time::{Duration, Instant},
 };
 
-use axum::http::StatusCode;
+use axum::{body::Body, http::Request, http::StatusCode, Router};
 use pos_core::{
-    counterfactual_requests_timeline, decision_previews_timeline, CanonicalBytes, EventDraft, Kind,
-    Seq,
+    counterfactual_requests_timeline, decision_previews_timeline, AuthorityPersistencePortV1,
+    AuthorizationDenialEvidenceV1, CanonicalBytes, EventDraft, Kind, Seq,
+    MAX_AUTHORIZATION_DENIALS_PER_READ,
 };
 use pos_runtime::{PreviewRequestV1, RoomParticipantKindV1, RoomParticipantV1};
 use pos_state::projection_withheld_provenance_digest_v1;
-use pos_store::memory::MemoryStore;
+use pos_store::{memory::MemoryStore, sqlite::SqliteStore};
 use serde_json::{json, Value};
 use tokio::sync::Notify;
+use tower::ServiceExt;
 
 use super::*;
 use crate::{
     authorization::{GatewayAuthorityDenial, RecordedAuthorityDenial},
     decision_preview::tests::{
-        on_host, permit as preview_permit, seam, seed, send, served_granting, Served,
+        on_host, permit as preview_permit, seam, seed, send, served_granting, store_path, Served,
+        OTHER_ACTOR,
     },
     executor::{
         counterfactual::{
@@ -37,6 +40,7 @@ use crate::{
         decision_preview::tests::{actor, PRINCIPAL},
     },
     local_principal::LocalConsentGrantDraftV1,
+    operation::ACTOR_ENTITY_HEADER,
     projection::tests::{entity_root_of, observation},
     simulated_action::NoInstalledActionCatalogueV1,
     GatewayOperationV1,
@@ -355,6 +359,101 @@ async fn a_revoked_consent_refuses_reads_and_listings() -> TestResult {
     assert_eq!(problem["code"], json!("revoked"));
     forking.served.gateway.shutdown().await?;
     drop(forking);
+    Ok(())
+}
+
+/// The status and problem code of a `GET` of `uri` by `actor`.
+async fn got(app: &Router, actor: &str, uri: &str) -> TestResult<(StatusCode, Value)> {
+    let request = Request::builder()
+        .header("host", "localhost")
+        .header(ACTOR_ENTITY_HEADER, actor)
+        .uri(uri)
+        .body(Body::empty())?;
+    let response = app.clone().oneshot(request).await?;
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await?;
+    let body: Value = serde_json::from_slice(&bytes)?;
+    Ok((status, body["code"].clone()))
+}
+
+/// The ADN1 denial outcomes the store at `directory` recorded.
+fn denial_outcomes(directory: &tempfile::TempDir) -> TestResult<Vec<AuthorizationOutcomeV1>> {
+    let records = SqliteStore::open(&store_path(directory)?)?
+        .load_authorization_denials(0, MAX_AUTHORIZATION_DENIALS_PER_READ)?;
+    Ok(records
+        .into_iter()
+        .filter_map(|(_, evidence)| match evidence {
+            AuthorizationDenialEvidenceV1::Denial(record) => Some(record.outcome()),
+            AuthorizationDenialEvidenceV1::Suppressed(_) => None,
+        })
+        .collect())
+}
+
+#[tokio::test]
+async fn an_erased_fork_answers_only_its_owner_deleted() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let reads = [
+        GatewayOperationV1::READ_EVENTS,
+        GatewayOperationV1::READ_PROJECTION,
+        GatewayOperationV1::SUBMIT_WORLD_ACTION,
+    ];
+    let forking = forking_granting(&directory, &reads).await?;
+    let receipt = forking
+        .create(&forking.gateway, "k", forking.request())
+        .await??;
+    let kept = forking
+        .create(&forking.gateway, "kept", forking.request())
+        .await??;
+    let bodies = std::array::from_fn(|_| EntityId::new());
+    let child = observed_fork(&forking.gateway, receipt.claim_event_id, bodies).await?;
+    let kept = started(&forking.gateway, kept.claim_event_id).await?;
+    let app = &forking.served.app;
+    let owner = actor()?.to_string();
+    let paths = [
+        format!("/v1/timelines/{child}/events"),
+        format!("/v1/timelines/{child}/projection"),
+    ];
+    let served = (StatusCode::OK, Value::Null);
+    let hidden = (StatusCode::NOT_FOUND, json!("not-found-or-unavailable"));
+    let deleted = (StatusCode::FORBIDDEN, json!("deleted"));
+    for path in &paths {
+        assert_eq!(got(app, &owner, path).await?, served);
+        assert_eq!(got(app, OTHER_ACTOR, path).await?, hidden);
+    }
+    on_host(&forking.gateway, move |host| {
+        host.freeze_timeline_for_test(child);
+        Ok(())
+    })
+    .await?;
+    for path in &paths {
+        assert_eq!(got(app, &owner, path).await?, deleted);
+        assert_eq!(got(app, OTHER_ACTOR, path).await?, hidden);
+    }
+    let (status, _) = send(
+        app,
+        "POST",
+        "/v1/me/consent-revocations",
+        Some("revoke"),
+        Some(&json!({"consent_ref": forking.served.consent.to_string()})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    // Erasure answers before the revoked consent does.
+    for path in &paths {
+        assert_eq!(got(app, &owner, path).await?, deleted);
+        assert_eq!(got(app, OTHER_ACTOR, path).await?, hidden);
+    }
+    // A Fork no erasure reached is refused for its consent.
+    let kept = format!("/v1/timelines/{kept}/events");
+    let revoked = (StatusCode::FORBIDDEN, json!("revoked"));
+    assert_eq!(got(app, &owner, &kept).await?, revoked);
+    forking.served.gateway.shutdown().await?;
+    drop(forking);
+    // Only that refusal left evidence.
+    assert_eq!(
+        denial_outcomes(&directory)?,
+        [AuthorizationOutcomeV1::RevokedAtFence]
+    );
     Ok(())
 }
 

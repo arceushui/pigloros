@@ -11,8 +11,8 @@
 use std::{sync::Arc, time::Instant};
 
 use pos_core::{
-    AuthorityErrorV1, AuthorizationOutcomeV1, ConsentEvidenceV1, EntityId, ErasureHostErrorV1,
-    EventId, Seq, TimelineId,
+    AuthorityErrorV1, AuthorizationOutcomeV1, ConsentEvidenceV1, CoreError, EntityId,
+    ErasureHostErrorV1, EventId, Seq, TimelineId,
 };
 use pos_runtime::ErasureExecutionHostV1;
 use ulid::Ulid;
@@ -328,8 +328,8 @@ fn locate(
     state.read_timelines(|timelines| locate_claim(host, timelines, kind, query))
 }
 
-/// The caller's claim of either kind; `None` when it has none or an input of it
-/// was erased.
+/// The caller's claim of either kind; `None` when it has none, and `Deleted`
+/// when an erasure reached the claim it owns.
 fn own_claim(
     host: &mut ErasureExecutionHostV1,
     state: &CounterfactualStateV1,
@@ -343,7 +343,8 @@ fn own_claim(
     };
     match found {
         Ok(record) => Ok(Some(record)),
-        Err(CounterfactualReadErrorV1::NotFound | CounterfactualReadErrorV1::Deleted) => Ok(None),
+        Err(CounterfactualReadErrorV1::NotFound) => Ok(None),
+        Err(CounterfactualReadErrorV1::Deleted) => Err(CounterfactualErrorV1::Deleted),
         Err(_) => Err(CounterfactualErrorV1::Unavailable),
     }
 }
@@ -357,14 +358,17 @@ pub(crate) enum ForkRefusalV1 {
     /// A consent of the claim refuses it; recorded once the caller holds no
     /// authority fence.
     Consent(PendingRefusalV1),
-    /// Ownership could not be decided now.
+    /// An erasure froze the caller's Fork, or ownership could not be decided
+    /// now; no evidence is recorded.
     Failed(GatewayError),
 }
 
-/// A listing that could not decide ownership is a retryable `503`.
+/// An erased claim is `403 deleted`, and a listing that could not decide
+/// ownership is a retryable `503`.
 fn listing_failure(error: CounterfactualErrorV1) -> ForkRefusalV1 {
     ForkRefusalV1::Failed(match error {
         CounterfactualErrorV1::Gateway(error) => error,
+        CounterfactualErrorV1::Deleted => GatewayError::Store(CoreError::ErasureAccessFrozen),
         _ => GatewayError::StoreExecutorUnhealthy,
     })
 }
@@ -493,13 +497,14 @@ impl Gateway {
 
     /// The Fork Timeline `timeline` when the decision's caller may list its
     /// Events: a counterfactual Fork of its Principal's and `actor`'s own
-    /// claim whose inputs are not erased and whose consents both hold. `None`
-    /// for every other Timeline.
+    /// claim that no erasure reached and whose consents both hold. `None` for
+    /// every other Timeline.
     ///
     /// # Errors
-    /// [`ForkRefusalV1::Consent`] when a consent of the caller's own claim is
-    /// revoked or not held, and [`ForkRefusalV1::Failed`] when the store does
-    /// not answer.
+    /// For the caller's own claim only: [`ForkRefusalV1::Failed`] with
+    /// `ErasureAccessFrozen` once an erasure reached it, else
+    /// [`ForkRefusalV1::Consent`] when a consent is revoked or not held.
+    /// [`ForkRefusalV1::Failed`] also when the store does not answer.
     pub(crate) async fn listed_fork(
         &self,
         decision: &GatewayAuthorizationDecision,
