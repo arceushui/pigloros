@@ -87,7 +87,9 @@ A key file may instead hold one Ed25519 seed as 64 lowercase hex digits, as the 
 
 `trust-snapshot` signs a TPS1 whose trust roots are the operator key (`deployment-operator`) and
 one `erasure-bundle/` root for each `--bundle-root`, given as `erasure-bundle/NAME=` and the public
-key that `public-key` prints. The first record of the Local VM:
+key that `public-key` prints. A record with a bundle root is for a deployment host. A CTP1 binds only
+a record with a single trust root, so `trust-policy --snapshot` refuses it. The first record of the
+Local VM:
 
 ```text
 sign-conformance-report trust-snapshot --operator-key local-operator.pem \
@@ -103,7 +105,8 @@ own keys, root name, policy id and output.
 
 A later record adds `--previous` with the record before it and an `--epoch` greater than that
 record's. It keeps every bundle root of that record; `--bundle-root` adds another one and cannot
-give an existing name another key. This command cannot remove a bundle root or revoke one.
+give an existing name another key. A bundle root cannot be removed, only
+[revoked](#revoking-a-bundle-key).
 
 ```text
 sign-conformance-report trust-snapshot --operator-key local-operator.pem \
@@ -114,14 +117,38 @@ sign-conformance-report trust-snapshot --operator-key local-operator.pem \
 A first record takes the minimum versions of the Draft list. A later one keeps every minimum
 version and revocation of the previous record, raises a version to the Draft list's where that is
 higher, adds the kinds only the Draft list has, never lowers or drops one, and adds any
-`--revoked-key-id` (`ckr1-` and the 64 lowercase hex digits of the key id) or `--revoked-artifact`.
+`--revoked-key-id` (`ckr1-` and the 64 lowercase hex digits of the key id, or
+`erasure-bundle/NAME`) or `--revoked-artifact`.
 
-The operator root of a record is its trust root outside `erasure-bundle/`. The previous record must
-have exactly one, which signs it, and that root is the operator key; after an operator key change,
+The operator root of a record is its trust root outside `erasure-bundle/`. The record that
+`trust-snapshot --previous` names must have exactly one, which signs it, and that root is the operator key; after an operator key change,
 name the old public key with `--previous-operator-key`. That flag is the operator's own statement;
 only the CTP1 chain authenticates the change. The snapshot bound by the policy epoch that hands the
 key over still has the old key as its root, so the flag is first used for the snapshot bound by the
 epoch after it.
+
+### Revoking a bundle key
+
+`--revoked-key-id erasure-bundle/NAME` revokes that bundle root in the new record, and every later
+record keeps the revocation. Once the record is installed, the Local erasure loader refuses every
+bundle the root signed. The root stays in the record, so its key cannot come back under another
+name, and `--bundle-root` cannot name the revoked key id. To replace the key, make a new one and add
+its root under a new name, in the same record:
+
+```text
+sign-conformance-report generate-key --out local-bundle-2.pem
+sign-conformance-report trust-snapshot --operator-key local-operator.pem \
+  --previous local-e2.tps1 --revoked-key-id erasure-bundle/local \
+  --bundle-root erasure-bundle/local-2=<public key of local-bundle-2.pem> \
+  --policy-id pigloros-local --epoch 3 --valid-through 2029-01-01T00:00:00Z \
+  --out local-e3.tps1
+```
+
+Then run `provision-local-erasure` with `--issued-by erasure-bundle/local-2` and sign the new ELB1
+with the new key, following the
+[Gateway's procedure](../../../apps/piglor-gateway/README.md#local-erasure-authority). This command
+cannot revoke an `erasure-signer/` key id, which that procedure needs when the signer key is
+compromised.
 
 ### Erasure bundles
 

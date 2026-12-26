@@ -368,7 +368,9 @@ nothing more, not even for a request pinned to its bundle. A routine rotation (t
 `--rotation routine`) is therefore refused, before any write, while any erasure request pins a
 bundle: one frozen before its first attempt, or with an active attempt. Let the driver close those
 attempts first, then rotate. After a key compromise, revoke the old signer key
-`erasure-signer/<64 hex>` (and the bundle root, if it is compromised too) in the installed TPS1, then
+`erasure-signer/<64 hex>` (and the
+[bundle root](../../fixtures/conformance/trust/README.md#revoking-a-bundle-key), if it is compromised
+too) in the installed TPS1, then
 re-run with `--rotation compromise`: the command registers the new key only once the TPS1 revokes the
 old signer key and the root or signer of every pinned bundle. Requests pinned to the revoked bundle
 stay contained. A re-run with the registered key changes nothing. The pin check and the key registration are

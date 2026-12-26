@@ -40,18 +40,23 @@
 //! `trust-snapshot` builds a TPS1 record whose trust roots are the operator key and the
 //! `erasure-bundle/` roots, one for each `--bundle-root` and each the previous record holds. No
 //! two roots hold one key, and a root of the previous record keeps its key. Its
-//! `--revoked-key-id` is `ckr1-` and the 64 lowercase hex digits of the key id. Without
-//! `--previous` its epoch is 1 and its minimum versions are those of the Draft snapshot.
+//! `--revoked-key-id` is `ckr1-` and the 64 lowercase hex digits of the key id, or
+//! `erasure-bundle/NAME`, which revokes that bundle root: the Local erasure loader then refuses
+//! every bundle the root signed. The root itself stays in the record, and no `--bundle-root` may
+//! name a revoked key id. Without `--previous` its epoch is 1 and its minimum versions are those
+//! of the Draft snapshot.
 //!
-//! The operator root of a TPS1 record is its trust root outside `erasure-bundle/`.
-//! `trust-snapshot --previous` names the TPS1 record before. That record must have one operator
-//! root, whose key signs it, be epoch 1 exactly when it names no predecessor, and its operator
-//! root must be the operator key, or `--previous-operator-key` after a key change. The new record
-//! has the same policy id, a later epoch and every revocation of the previous one. Minimum
-//! versions are matched by artifact kind and compared by semantic version
-//! precedence: the new record keeps every one of the previous record, takes the Draft snapshot's
-//! where that has higher precedence (at equal precedence the previous string stays) and adds the
-//! kinds only the Draft snapshot has.
+//! A record with an `erasure-bundle/` root is for a deployment host. A CTP1 binds only a record
+//! with a single trust root, so `trust-policy --snapshot` refuses it.
+//!
+//! `trust-snapshot --previous` names the TPS1 record before. That record must have one trust root
+//! outside `erasure-bundle/`, its operator root, whose key signs it, be epoch 1 exactly when it
+//! names no predecessor, and its operator root must be the operator key, or
+//! `--previous-operator-key` after a key change. The new record has the same policy id, a later
+//! epoch and every revocation of the previous one. Minimum versions are matched by artifact kind
+//! and compared by semantic version precedence: the new record keeps every one of the previous
+//! record, takes the Draft snapshot's where that has higher precedence (at equal precedence the
+//! previous string stays) and adds the kinds only the Draft snapshot has.
 //!
 //! `--previous-operator-key` is the operator's own statement: only the CTP1 chain authenticates a
 //! key change. The snapshot bound by the policy epoch that hands the key over still has the old key
@@ -69,8 +74,8 @@
 //! `trust-policy` names the CTP1 record of the epoch before: the new record follows it and keeps
 //! its revocations. It needs `--previous-snapshot`, the TPS1 record that CTP1 record binds:
 //! `--snapshot` is that record or a successor of it, and `--minimum-protocol-version` is not
-//! lower than that of the previous record. `--snapshot` must have one operator root, whose key
-//! signs it, and be epoch 1 exactly when it names no predecessor.
+//! lower than that of the previous record. `--snapshot` must have one trust root, whose key signs
+//! it, and be epoch 1 exactly when it names no predecessor.
 //! `--revocations-dir` holds one `<node digest>.csn1` file per revocation-set node, and the new
 //! nodes are written into it. The operator key must be the one the previous record hands over to,
 //! or else the one that signed it. The keys in the
@@ -86,12 +91,13 @@ use pos_conformance::{
     check_minimum_protocol_v1, check_trust_snapshot_successor_v1, conformance_revocation_key_v1,
     conformance_revoked_key_id_v1, decode_hex_digest, encrypted_key_file_v1, hex_digest,
     new_passphrase_v1, open_key_file_v1, parse_offline_valid_through_v1, sign_erasure_bundle_v1,
-    sign_report_attestation_v1, trust_snapshot_operator_root_v1, ConformanceManifestKindV1,
-    ConformanceManifestTrieV1, ConformanceProfileV1, ConformanceReportV1,
-    ConformanceRevocationKindV1, ConformanceTrustPolicyV1, ManifestNodeSourceV1,
-    MinimumArtifactVersionV1, ReportAttestationArtifactsV1, ReportAttestationErrorV1,
-    TrustPolicyRootV1, TrustPolicySnapshotV1, MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1,
-    MAX_KEY_FILE_BYTES_V1, MAX_STORE_MANIFEST_NODE_BYTES_V1, MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
+    sign_report_attestation_v1, trust_snapshot_host_operator_root_v1,
+    trust_snapshot_single_root_v1, ConformanceManifestKindV1, ConformanceManifestTrieV1,
+    ConformanceProfileV1, ConformanceReportV1, ConformanceRevocationKindV1,
+    ConformanceTrustPolicyV1, ManifestNodeSourceV1, MinimumArtifactVersionV1,
+    ReportAttestationArtifactsV1, ReportAttestationErrorV1, TrustPolicyRootV1,
+    TrustPolicySnapshotV1, MAX_CONFORMANCE_TRUST_POLICY_BYTES_V1, MAX_KEY_FILE_BYTES_V1,
+    MAX_STORE_MANIFEST_NODE_BYTES_V1, MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
 };
 use pos_core::{
     KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, LocalErasureBundleV1,
@@ -551,7 +557,8 @@ impl SnapshotRequest {
         }
         let draft = MinimumArtifactVersionV1::draft_floor_v1();
         let record = previous.map(|(record, _)| record);
-        snapshot_roots(operator, record, &self.bundle_roots).map(|roots| match previous {
+        let added = (&self.bundle_roots, &self.revoked_key_ids);
+        snapshot_roots(operator, record, added).map(|roots| match previous {
             Some((record, digest)) => {
                 self.revoked_key_ids
                     .extend(record.revoked_key_ids.iter().cloned());
@@ -630,12 +637,21 @@ fn previous_operator_key(flags: &Flags) -> Result<Option<[u8; 32]>, Failure> {
 }
 
 /// The trust roots of a snapshot in key id order: the operator key, the `erasure-bundle/` roots
-/// of `previous` and the `added` ones.
+/// of `previous` and the `added` ones, none of which `revoked` or `previous` may revoke.
 fn snapshot_roots(
     operator: [u8; 32],
     previous: Option<&TrustPolicySnapshotV1>,
-    added: &BundleRoots,
+    (added, revoked): (&BundleRoots, &BTreeSet<String>),
 ) -> Result<Vec<TrustPolicyRootV1>, Failure> {
+    let carried = previous.map_or(&[][..], |record| &record.revoked_key_ids);
+    if let Some(key_id) = added
+        .keys()
+        .find(|key_id| revoked.contains(*key_id) || carried.contains(key_id))
+    {
+        return Err(Failure::Refused(format!(
+            "--bundle-root {key_id} is revoked"
+        )));
+    }
     let mut roots: BTreeMap<String, TrustPolicyRootV1> = previous
         .into_iter()
         .flat_map(|record| &record.trust_roots)
@@ -689,28 +705,36 @@ fn bundle_roots(flags: &Flags) -> Result<BundleRoots, Failure> {
 /// The key id and public key of one `erasure-bundle/NAME=HEX` value.
 fn bundle_root(value: &str) -> Option<(String, [u8; 32])> {
     value.split_once('=').and_then(|(key_id, digits)| {
-        let named = key_id
-            .strip_prefix(ERASURE_BUNDLE_ROOT_PREFIX_V1)
-            .is_some_and(|name| !name.is_empty());
         decode_hex_digest(digits)
-            .filter(|key| named && VerifyingKey::from_bytes(key).is_ok())
+            .filter(|key| is_bundle_root_id(key_id) && VerifyingKey::from_bytes(key).is_ok())
             .map(|key| (key_id.to_owned(), key))
     })
 }
 
-/// The `--revoked-key-id` values, each in the only form that revokes a conformance key.
+/// Whether `key_id` is a name under `erasure-bundle/`.
+fn is_bundle_root_id(key_id: &str) -> bool {
+    key_id
+        .strip_prefix(ERASURE_BUNDLE_ROOT_PREFIX_V1)
+        .is_some_and(|name| !name.is_empty())
+}
+
+/// Whether `id` is the only form that revokes a conformance key, or names a bundle root.
+fn revokes_a_key(id: &str) -> bool {
+    is_bundle_root_id(id)
+        || id
+            .strip_prefix("ckr1-")
+            .and_then(decode_hex_digest)
+            .is_some_and(|key_id| conformance_revoked_key_id_v1(&key_id) == id)
+}
+
+/// The `--revoked-key-id` values, each a conformance key id or a bundle root key id.
 fn revoked_key_ids(flags: &Flags) -> Result<BTreeSet<String>, Failure> {
     let ids = flags.texts("revoked-key-id")?;
-    let revokes = |id: &String| {
-        id.strip_prefix("ckr1-")
-            .and_then(decode_hex_digest)
-            .is_some_and(|key_id| conformance_revoked_key_id_v1(&key_id) == *id)
-    };
-    if ids.iter().all(revokes) {
+    if ids.iter().all(|id| revokes_a_key(id)) {
         Ok(ids.into_iter().collect())
     } else {
         Err(usage(
-            "--revoked-key-id is not ckr1- and 64 lowercase hex digits",
+            "--revoked-key-id is not ckr1- and 64 lowercase hex digits, or erasure-bundle/NAME",
         ))
     }
 }
@@ -745,7 +769,7 @@ fn previous_snapshot(
 /// Refuse a previous record that breaks the operator-root rule, or whose operator root is not
 /// `signer`.
 fn check_previous(record: &TrustPolicySnapshotV1, signer: &[u8; 32]) -> Result<(), Failure> {
-    let problem = match trust_snapshot_operator_root_v1(record) {
+    let problem = match trust_snapshot_host_operator_root_v1(record) {
         None => "the previous record breaks the operator-root rule",
         Some(root) if root != *signer => {
             "the previous record's trust root is not the expected operator key"
@@ -828,7 +852,7 @@ fn previous_policy(flags: &Flags) -> Result<Option<(ConformanceTrustPolicyV1, [u
 }
 
 /// The `--snapshot` record. It has a readable bound that `valid_through` is not later than, and
-/// it can be continued by the operator-root rule.
+/// it can be continued by the single-root rule.
 fn bound_snapshot(snapshot: &[u8], valid_through: &str) -> Result<TrustPolicySnapshotV1, Failure> {
     let record = TrustPolicySnapshotV1::from_canonical_cbor(snapshot).map_err(refuse)?;
     let instant = |text| pos_conformance::parse_offline_valid_through_v1(text).ok();
@@ -837,8 +861,8 @@ fn bound_snapshot(snapshot: &[u8], valid_through: &str) -> Result<TrustPolicySna
     if instant(valid_through).is_some_and(|end| end > bound) {
         return Err(refuse("the trust policy outlives its snapshot"));
     }
-    if trust_snapshot_operator_root_v1(&record).is_none() {
-        return Err(refuse("--snapshot breaks the operator-root rule"));
+    if trust_snapshot_single_root_v1(&record).is_none() {
+        return Err(refuse("--snapshot breaks the single-root rule"));
     }
     Ok(record)
 }

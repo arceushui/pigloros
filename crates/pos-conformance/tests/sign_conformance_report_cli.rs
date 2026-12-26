@@ -1738,7 +1738,7 @@ fn a_trust_snapshot_takes_a_revoked_key_id_in_its_revoking_form_only() -> TestRe
         refused(
             &run(&followed_by(arguments.clone(), &[("--revoked-key-id", id)]))?,
             2,
-            "usage: --revoked-key-id is not ckr1- and 64 lowercase hex digits\n",
+            "usage: --revoked-key-id is not ckr1- and 64 lowercase hex digits, or erasure-bundle/NAME\n",
         );
     }
     let revoking = followed_by(arguments.clone(), &[("--revoked-key-id", "key")]);
@@ -1757,7 +1757,7 @@ fn a_trust_snapshot_takes_a_revoked_key_id_in_its_revoking_form_only() -> TestRe
             &[("--revoked-key-id", &format!("pkr1-{}", hex(&[1; 32])))],
         ))?,
         2,
-        "usage: --revoked-key-id is not ckr1- and 64 lowercase hex digits\n",
+        "usage: --revoked-key-id is not ckr1- and 64 lowercase hex digits, or erasure-bundle/NAME\n",
     );
     assert!(!files.sandbox.path("out").exists());
     Ok(())
@@ -2206,12 +2206,12 @@ fn a_later_trust_policy_that_readers_would_refuse_is_not_signed() -> TestResult 
     })?;
     fs::write(files.sandbox.path("junk.tps1"), b"not TPS1")?;
     let unbound = "refused: the previous record does not bind --previous-snapshot\n";
-    let operator_root = "refused: --snapshot breaks the operator-root rule\n";
+    let single_root = "refused: --snapshot breaks the single-root rule\n";
     for (snapshot, bound, minimum, stderr) in [
         ("first.tps1", "second.tps1", "2.0.0", unbound),
         ("first.tps1", "junk.tps1", "2.0.0", unbound),
-        ("roots.tps1", "first.tps1", "2.0.0", operator_root),
-        ("foreign.tps1", "first.tps1", "2.0.0", operator_root),
+        ("roots.tps1", "first.tps1", "2.0.0", single_root),
+        ("foreign.tps1", "first.tps1", "2.0.0", single_root),
         (
             "snapshot.tps1",
             "first.tps1",

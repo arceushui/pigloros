@@ -813,6 +813,129 @@ fn a_bundle_root_that_cannot_be_held_is_refused() -> TestResult {
     Ok(())
 }
 
+/// The `trust-policy` arguments that bind the record `snapshot`.
+fn policy_arguments<'a>(snapshot: &'a str, report_key: &'a str, out: &'a str) -> Vec<&'a str> {
+    vec![
+        "trust-policy",
+        "--snapshot",
+        snapshot,
+        "--operator-key",
+        "operator.seed",
+        "--report-key",
+        report_key,
+        "--policy-id",
+        "owner-trust",
+        "--minimum-protocol-version",
+        "1.0.0",
+        "--valid-through",
+        VALID_THROUGH,
+        "--out",
+        out,
+    ]
+}
+
+#[test]
+fn a_trust_policy_does_not_bind_a_record_with_a_bundle_root() -> TestResult {
+    let sandbox = operator_sandbox()?;
+    written(&sandbox, &snapshot_arguments("1", "single.tps1"))?;
+    let vm1 = bundle_root("vm1", BUNDLE_SEED);
+    let mut arguments = snapshot_arguments("1", "host.tps1");
+    arguments.extend(["--bundle-root", &vm1]);
+    written(&sandbox, &arguments)?;
+
+    let report_key = public_hex(24);
+    written(
+        &sandbox,
+        &policy_arguments("single.tps1", &report_key, "single.ctp1"),
+    )?;
+    refused(
+        &without_terminal(
+            &sandbox,
+            &policy_arguments("host.tps1", &report_key, "host.ctp1"),
+            "",
+        )?,
+        "refused: --snapshot breaks the single-root rule\n",
+    );
+    assert!(!sandbox.path("host.ctp1").exists());
+    Ok(())
+}
+
+#[test]
+fn a_revoked_bundle_root_stays_revoked_and_cannot_be_added() -> TestResult {
+    let sandbox = operator_sandbox()?;
+    let vm1 = bundle_root("vm1", BUNDLE_SEED);
+    let vm2 = bundle_root("vm2", SECOND_BUNDLE_SEED);
+    let revoked = "erasure-bundle/vm1";
+    let mut arguments = snapshot_arguments("1", "e1.tps1");
+    arguments.extend(["--bundle-root", &vm1]);
+    written(&sandbox, &arguments)?;
+    let mut arguments = snapshot_arguments("2", "e2.tps1");
+    arguments.extend([
+        "--previous",
+        "e1.tps1",
+        "--revoked-key-id",
+        revoked,
+        "--bundle-root",
+        &vm2,
+    ]);
+    written(&sandbox, &arguments)?;
+    let mut arguments = snapshot_arguments("3", "e3.tps1");
+    arguments.extend(["--previous", "e2.tps1"]);
+    written(&sandbox, &arguments)?;
+    let roots = vec![
+        root("deployment-operator", OPERATOR_SEED),
+        root(revoked, BUNDLE_SEED),
+        root("erasure-bundle/vm2", SECOND_BUNDLE_SEED),
+    ];
+    for name in ["e2.tps1", "e3.tps1"] {
+        let record = snapshot(&sandbox, name)?;
+        assert_eq!(record.revoked_key_ids, [revoked]);
+        assert_eq!(record.trust_roots, roots);
+    }
+
+    let is_revoked = "refused: --bundle-root erasure-bundle/vm1 is revoked\n";
+    let renamed = bundle_root("vm3", BUNDLE_SEED);
+    for (epoch, extra, stderr) in [
+        (
+            "1",
+            vec!["--revoked-key-id", revoked, "--bundle-root", &vm1],
+            is_revoked,
+        ),
+        (
+            "4",
+            vec!["--previous", "e3.tps1", "--bundle-root", &vm1],
+            is_revoked,
+        ),
+        (
+            "4",
+            vec!["--previous", "e3.tps1", "--bundle-root", &renamed],
+            "refused: two trust roots hold the same key\n",
+        ),
+    ] {
+        let mut arguments = snapshot_arguments(epoch, "out");
+        arguments.extend(extra);
+        refused(&without_terminal(&sandbox, &arguments, "")?, stderr);
+    }
+    for id in ["erasure-bundle/", "erasure-signer/vm1", "erasure-bundle"] {
+        let mut arguments = snapshot_arguments("1", "out");
+        arguments.extend(["--revoked-key-id", id]);
+        let run = without_terminal(&sandbox, &arguments, "")?;
+        assert_eq!(run.code, Some(2), "{id}");
+        assert_eq!(
+            run.stderr,
+            "usage: --revoked-key-id is not ckr1- and 64 lowercase hex digits, or \
+             erasure-bundle/NAME\n"
+        );
+    }
+    // The record's own rules still bound the name.
+    let mut arguments = snapshot_arguments("1", "out");
+    arguments.extend(["--revoked-key-id", "erasure-bundle/VM"]);
+    let run = without_terminal(&sandbox, &arguments, "")?;
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert!(!sandbox.path("out").exists());
+    Ok(())
+}
+
 #[test]
 fn a_record_signed_with_an_encrypted_operator_key_is_the_one_its_seed_signs() -> TestResult {
     let sandbox = operator_sandbox()?;

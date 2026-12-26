@@ -138,7 +138,8 @@ pub use conformance_store_manifest::{
 };
 pub use conformance_trust_admission::{
     check_conformance_trust_pins_v1, check_minimum_protocol_v1, check_trust_snapshot_successor_v1,
-    conformance_revocation_key_v1, conformance_revoked_key_id_v1, trust_snapshot_operator_root_v1,
+    conformance_revocation_key_v1, conformance_revoked_key_id_v1,
+    trust_snapshot_host_operator_root_v1, trust_snapshot_single_root_v1,
     ConformanceArtifactRefusalV1, ConformanceKeyRefusalV1, ConformanceRevocationKindV1,
     ConformanceTrustAdmissionErrorV1, ConformanceTrustAdmissionPortV1, ConformanceTrustAdmissionV1,
     ConformanceTrustAnchorV1, ConformanceTrustPinErrorV1, ConformanceTrustRoleV1,
