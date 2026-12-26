@@ -8,6 +8,7 @@ pub mod keys;
 pub mod record;
 pub mod text;
 
+use pos_core::{ResidentHolderV1, ResidentRoleV1};
 use thiserror::Error;
 use zeroize::Zeroizing;
 
@@ -46,63 +47,14 @@ impl StrictCborError for ResidentErrorV1 {
     }
 }
 
-/// The service that holds a key file.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ResidentHolderV1 {
-    Gateway,
-    Inference,
+/// The holder of a wire code.
+fn holder_of(code: u64) -> Result<ResidentHolderV1, ResidentErrorV1> {
+    ResidentHolderV1::from_code(code).ok_or(ResidentErrorV1::InvalidField)
 }
 
-impl ResidentHolderV1 {
-    #[must_use]
-    pub const fn code(self) -> u8 {
-        match self {
-            Self::Gateway => 0,
-            Self::Inference => 1,
-        }
-    }
-
-    const fn from_code(code: u64) -> Result<Self, ResidentErrorV1> {
-        match code {
-            0 => Ok(Self::Gateway),
-            1 => Ok(Self::Inference),
-            _ => Err(ResidentErrorV1::InvalidField),
-        }
-    }
-}
-
-/// What a resident key is for. These codes are not those of `KeyRoleV1`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ResidentRoleV1 {
-    Provenance,
-    RoomSpeech,
-    PersonSpeech,
-    Memory,
-    PersonData,
-}
-
-impl ResidentRoleV1 {
-    #[must_use]
-    pub const fn code(self) -> u8 {
-        match self {
-            Self::Provenance => 0,
-            Self::RoomSpeech => 1,
-            Self::PersonSpeech => 2,
-            Self::Memory => 3,
-            Self::PersonData => 4,
-        }
-    }
-
-    const fn from_code(code: u64) -> Result<Self, ResidentErrorV1> {
-        match code {
-            0 => Ok(Self::Provenance),
-            1 => Ok(Self::RoomSpeech),
-            2 => Ok(Self::PersonSpeech),
-            3 => Ok(Self::Memory),
-            4 => Ok(Self::PersonData),
-            _ => Err(ResidentErrorV1::InvalidField),
-        }
-    }
+/// The role of a wire code.
+fn role_of(code: u64) -> Result<ResidentRoleV1, ResidentErrorV1> {
+    ResidentRoleV1::from_code(code).ok_or(ResidentErrorV1::InvalidField)
 }
 
 const VERSION: u64 = 1;
