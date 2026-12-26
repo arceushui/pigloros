@@ -475,6 +475,21 @@ impl Gateway {
         stop_of(&consents, &record).is_none().then_some(timeline)
     }
 
+    /// Whether the permit's caller may project the counterfactual Fork
+    /// `timeline`: it may list its Events and its grant shows World values, so
+    /// no digest of a withheld value is served.
+    pub(crate) async fn projects_fork(
+        &self,
+        permit: &GatewayOperationPermitV1,
+        timeline: TimelineId,
+    ) -> bool {
+        let covered = permit.covers_world_actions(self.authorization.as_deref(), timeline);
+        let Some(acting) = acting(permit).ok().filter(|_| covered) else {
+            return false;
+        };
+        self.listed_fork(acting.actor, timeline).await.is_some()
+    }
+
     /// The claim of the key once its exact retry is checked, or else the claim
     /// a fresh request commits.
     async fn claimed_or_admitted(

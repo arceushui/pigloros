@@ -5120,12 +5120,12 @@ mod tests {
         gateway: &Gateway,
         timeline: pos_core::TimelineId,
     ) -> (bool, bool) {
-        let served = gateway.store.projection_head(timeline).await.is_ok();
+        let served = gateway.store.projection_head(timeline, false).await.is_ok();
         gateway
             .consent_authority
             .quarantine(pos_core::ConsentQuarantineCauseV1::Unknown);
         let refused = matches!(
-            gateway.store.projection_head(timeline).await,
+            gateway.store.projection_head(timeline, false).await,
             Err(executor::StoreExecutorError::Store(
                 CoreError::ConsentAuthority(_)
             ))
