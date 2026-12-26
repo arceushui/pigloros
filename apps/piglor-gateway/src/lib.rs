@@ -143,7 +143,8 @@ use pos_plugin_world::{
     EVENT_TYPE_ACTION_V1 as EVENT_TYPE_ACTION,
 };
 use pos_runtime::{
-    ActionRejectionOriginV1, ActionSubmissionError, ErasureExecutionHostV1, ErasureHostStatusV1,
+    counterfactual::COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1, ActionRejectionOriginV1,
+    ActionSubmissionError, ErasureExecutionHostV1, ErasureHostStatusV1,
     HumanActionAdmissionErrorV1, PluginRegistry,
 };
 use serde::{Deserialize, Serialize};
@@ -3650,7 +3651,7 @@ impl Gateway {
             visible.extend(
                 page.events
                     .into_iter()
-                    .filter(|event| !is_subject_controlled_event_type(&event.event_type)),
+                    .filter(|event| !is_withheld_event_type(&event.event_type)),
             );
             if visible.len() > limit || raw_count < chunk_size {
                 break;
@@ -4639,7 +4640,7 @@ impl TryFrom<&Event> for EventView {
     type Error = GatewayError;
 
     fn try_from(event: &Event) -> Result<Self, Self::Error> {
-        if is_subject_controlled_event_type(&event.event_type) {
+        if is_withheld_event_type(&event.event_type) {
             return Err(GatewayError::ResourceUnavailable);
         }
         let bytes = event.payload.as_slice();
@@ -4652,6 +4653,14 @@ impl TryFrom<&Event> for EventView {
             payload_hex: hex_encode(bytes),
         })
     }
+}
+
+/// Whether no client is shown an Event of this type.
+///
+/// A counterfactual checkpoint holds digests of Events that may be withheld.
+fn is_withheld_event_type(kind: &Kind) -> bool {
+    is_subject_controlled_event_type(kind)
+        || kind.as_str() == COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1
 }
 
 fn map_event_page_read_error(error: executor::StoreExecutorError) -> GatewayError {
@@ -8686,6 +8695,84 @@ mod tests {
             Err(GatewayError::ResourceUnavailable)
         ));
         drop(gw);
+    }
+
+    /// A Gateway over a store holding one Timeline of these Event types.
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn gateway_listing(config: StoreConfig, kinds: &[&str]) -> (Gateway, String) {
+        let mut store = open_store(config).test_ok();
+        let timeline = store.create_timeline("listed").test_ok().id();
+        let entity = EntityId::new();
+        let drafts: Vec<_> = kinds
+            .iter()
+            .map(|kind| {
+                EventDraft::new(
+                    entity,
+                    Kind::new(*kind),
+                    json_to_cbor(&serde_json::json!({})),
+                )
+            })
+            .collect();
+        store.append(timeline, &drafts).test_ok();
+        (Gateway::new(store), timeline.to_string())
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn listed_seqs(page: &EventPage) -> Vec<u64> {
+        page.events.iter().map(event_seq).collect()
+    }
+
+    #[tokio::test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    async fn listed_events_leave_out_counterfactual_checkpoints() {
+        const CHECKPOINT: &str = "counterfactual.checkpoint";
+        for config in [StoreConfig::Memory, StoreConfig::SqliteInMemory] {
+            let kinds = [EVENT_TYPE_ACTION, CHECKPOINT, CHECKPOINT, EVENT_TYPE_ACTION];
+            let (gateway, timeline) = gateway_listing(config, &kinds);
+            let whole = gateway.read_events_page(&timeline, 0, 10).await.test_ok();
+            assert_eq!(listed_seqs(&whole), vec![1, 4]);
+            assert_eq!(whole.next_from_seq, None);
+
+            let first = gateway.read_events_page(&timeline, 0, 1).await.test_ok();
+            assert_eq!(listed_seqs(&first), vec![1]);
+            assert_eq!(first.next_from_seq, Some(Seq::from_u64(4)));
+
+            let checkpoints_first = gateway.read_events_page(&timeline, 2, 1).await.test_ok();
+            assert_eq!(listed_seqs(&checkpoints_first), vec![4]);
+            assert_eq!(checkpoints_first.next_from_seq, None);
+            gateway.shutdown().await.test_ok();
+            drop(gateway);
+        }
+
+        let (gateway, timeline) = gateway_listing(StoreConfig::Memory, &[CHECKPOINT]);
+        let only = gateway.read_events_page(&timeline, 0, 10).await.test_ok();
+        assert_eq!(listed_seqs(&only), Vec::<u64>::new());
+        assert_eq!(only.next_from_seq, None);
+        gateway.shutdown().await.test_ok();
+        drop(gateway);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    async fn event_view_refuses_a_counterfactual_checkpoint() {
+        let gateway = memory_gw();
+        let timeline = gateway.create_timeline("x", None).await.test_ok();
+        let mut event = gateway
+            .append_action(
+                &timeline.id().to_string(),
+                &EntityId::new().to_string(),
+                EVENT_TYPE_ACTION,
+                &serde_json::json!({}),
+            )
+            .await
+            .test_ok();
+        event.event_type = Kind::new("counterfactual.checkpoint");
+        assert!(matches!(
+            EventView::try_from(&event),
+            Err(GatewayError::ResourceUnavailable)
+        ));
+        gateway.shutdown().await.test_ok();
+        drop(gateway);
     }
 
     #[test]
