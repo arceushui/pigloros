@@ -50,6 +50,7 @@ use pos_runtime::counterfactual::declared_generation::{
 };
 use pos_runtime::counterfactual::declared_observation::DeclaredObservationV1;
 use pos_runtime::counterfactual::suffix::CounterfactualSuffixRequestV1;
+use pos_runtime::NoInterventionValuesV1;
 use pos_store::memory::MemoryStore;
 use pos_store::sqlite::SqliteStore;
 use pos_store::{
@@ -1462,6 +1463,7 @@ fn admits_the_next_generation_from_the_recorded_graph<B: Backend>() -> TestResul
         &Authority,
         &mut graph,
         &mut stager,
+        &NoInterventionValuesV1,
         &mut GenericForksOnlyV1,
     )?;
     assert_eq!(first.generation(), generation(1));
@@ -1473,6 +1475,7 @@ fn admits_the_next_generation_from_the_recorded_graph<B: Backend>() -> TestResul
     let run = coordinator.recompute_suffix(
         &suffix_request(plan, first),
         &mut stager,
+        &NoInterventionValuesV1,
         &mut GenericForksOnlyV1,
     )?;
     assert_eq!(run.failure, None);
@@ -1489,6 +1492,7 @@ fn admits_the_next_generation_from_the_recorded_graph<B: Backend>() -> TestResul
         &Authority,
         &mut complete,
         &mut again,
+        &NoInterventionValuesV1,
         &mut GenericForksOnlyV1,
     )?;
     assert_eq!(second.generation(), generation(2));
@@ -1496,6 +1500,7 @@ fn admits_the_next_generation_from_the_recorded_graph<B: Backend>() -> TestResul
     let run = coordinator.recompute_suffix(
         &suffix_request(plan, second),
         &mut again,
+        &NoInterventionValuesV1,
         &mut GenericForksOnlyV1,
     )?;
     assert_eq!(run.failure, None);
@@ -1758,12 +1763,14 @@ fn admits_the_first_generation_through_the_composite_source<B: Backend>() -> Tes
         &Authority,
         &mut composite,
         &mut stager,
+        &NoInterventionValuesV1,
         &mut GenericForksOnlyV1,
     )?;
     assert_eq!(first.generation(), generation(1));
     let run = coordinator.recompute_suffix(
         &suffix_request(plan, first),
         &mut stager,
+        &NoInterventionValuesV1,
         &mut GenericForksOnlyV1,
     )?;
     assert_eq!(run.failure, None);
@@ -1775,6 +1782,7 @@ fn admits_the_first_generation_through_the_composite_source<B: Backend>() -> Tes
         &Authority,
         &mut complete,
         &mut again,
+        &NoInterventionValuesV1,
         &mut GenericForksOnlyV1,
     )?;
     assert_eq!(second.generation(), generation(2));
@@ -1839,6 +1847,7 @@ fn declares_then_derives_the_digest_the_recorded_source_reads<B: Backend>() -> T
     let mut stager = DeclaringStager::new(&fork)?;
     let dry_run = declare_generation(
         &mut stager,
+        &NoInterventionValuesV1,
         &store,
         plan,
         generation(1),
@@ -1863,12 +1872,14 @@ fn declares_then_derives_the_digest_the_recorded_source_reads<B: Backend>() -> T
         &Authority,
         &mut source,
         &mut stager,
+        &NoInterventionValuesV1,
         &mut GenericForksOnlyV1,
     )?;
     assert_eq!(first.generation(), generation(1));
     let run = coordinator.recompute_suffix(
         &suffix_request(plan, first),
         &mut stager,
+        &NoInterventionValuesV1,
         &mut GenericForksOnlyV1,
     )?;
     assert_eq!(run.failure, None);

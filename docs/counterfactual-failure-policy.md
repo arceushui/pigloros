@@ -19,6 +19,9 @@ admission, `suffix.rs` for the suffix) and the Gateway member step in
 `apps/piglor-gateway/src/executor/counterfactual/records.rs` (`CMR1`,
 `CTM1`).
 
+No WorldCut meter is installed. PiglorOS does not measure or limit the CPU use
+of in-process Plugin calls in this release. WorldCuts are refused.
+
 ## 1 Stages of one member
 
 One member of a Fork or Ensemble claim is one Fork run. It passes through

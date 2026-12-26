@@ -14,6 +14,7 @@ pub mod coordinator;
 pub mod declared_generation;
 pub mod declared_observation;
 pub mod host_ports;
+pub mod intervention_value;
 #[cfg(target_os = "linux")]
 pub mod registry_stager;
 #[cfg(target_os = "linux")]

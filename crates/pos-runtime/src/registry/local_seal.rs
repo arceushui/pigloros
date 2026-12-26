@@ -111,6 +111,55 @@ impl PluginRegistry {
             }
         }
     }
+
+    /// Name a test `WorldCut` meter in every registered output budget that names
+    /// none, rebinding each pin that bound the old policy.
+    ///
+    /// Test support only: no production registration names a meter. Call it
+    /// before local admission.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn name_test_worldcut_meter(&mut self, profile: Hash) {
+        let metered = self
+            .plugins
+            .iter()
+            .filter_map(|(plugin_id, entry)| metered_entry(*plugin_id, entry, profile))
+            .collect();
+        self.install_sealed_entries(metered);
+    }
+}
+
+/// One entry re-derived around a budget that names `profile`.
+///
+/// `None` for an entry without a retained closure or one that already names a
+/// meter, and for a zero `profile`.
+#[cfg(any(test, feature = "test-support"))]
+fn metered_entry(
+    plugin_id: PluginId,
+    entry: &PluginEntry,
+    profile: Hash,
+) -> Option<SealedLocalEntry> {
+    entry.output_admission.as_ref().and_then(|admission| {
+        let unmetered = admission.closure().filter(|closure| {
+            closure.executable_budget().fields().worldcut_meter
+                == pos_core::WorldCutMeterIdentityV1::NotInstalled
+        });
+        unmetered.and_then(|closure| {
+            let mut fields = closure.executable_budget().fields().clone();
+            fields.worldcut_meter = pos_core::WorldCutMeterIdentityV1::MeterProfile(profile);
+            ExecutableBudgetPolicyV1::new(fields).ok().map(|budget| {
+                let sealed = admission.resealed(closure.with_budget(budget));
+                let generated = admission.policy_digest();
+                let digest = sealed.policy_digest();
+                let rebind = |old| resealed_registration(old, generated, digest);
+                SealedLocalEntry {
+                    plugin_id,
+                    registration: entry.registration.as_ref().and_then(rebind),
+                    admission: sealed,
+                }
+            })
+        })
+    })
 }
 
 /// The generated closure rebuilt around the composition table, admitted for the same Plugin.
@@ -133,7 +182,7 @@ fn resealed_admission(
         max_event_bytes: fields.max_event_bytes,
         fidelity_budgets: fields.fidelity_budgets,
         accounting_semantics: fields.accounting_semantics,
-        execution_profile_hash: fields.execution_profile_hash,
+        worldcut_meter: fields.worldcut_meter,
         max_pass_wall_duration_us: fields.max_pass_wall_duration_us,
     })?;
     let sealed = closure.with_budget(budget);

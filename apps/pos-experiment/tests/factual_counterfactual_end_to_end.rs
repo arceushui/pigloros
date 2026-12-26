@@ -67,11 +67,13 @@ use pos_runtime::counterfactual::coordinator::{
 };
 use pos_runtime::counterfactual::declared_observation::DeclaredObservationV1;
 use pos_runtime::counterfactual::registry_stager::RegistryBackedStagerV1;
+use pos_runtime::counterfactual::request_plan::intervention_value_digest_of_bytes_v1;
 use pos_runtime::counterfactual::suffix::CounterfactualSuffixRequestV1;
 use pos_runtime::driver::InterventionTargetV1;
 use pos_runtime::{
-    DeclaredOutputV1, DirectInputRefV1, Driver, LocalScheduledAdmissionHostV1, ObservationView,
-    PluginRegistry, RuntimeError, ScheduledAdmissionStoreV1, StepOutput, TimelineHistorySegment,
+    CounterfactualInterventionValueReadPortV1, DeclaredOutputV1, DirectInputRefV1, Driver,
+    LocalScheduledAdmissionHostV1, NoInterventionValuesV1, ObservationView, PluginRegistry,
+    RuntimeError, ScheduledAdmissionStoreV1, StepOutput, TimelineHistorySegment,
 };
 use pos_store::memory::MemoryStore;
 use pos_store::sqlite::SqliteStore;
@@ -1255,6 +1257,18 @@ impl CounterfactualDeclaringTickStagerV1 for ProvisionalTickStager {
     }
 }
 
+/// The value bytes the Intervention assigns: the integer zero.
+const VALUE: [u8; 1] = [0x00];
+
+/// The value port of a host that holds [`VALUE`].
+struct HeldValue;
+
+impl CounterfactualInterventionValueReadPortV1 for HeldValue {
+    fn value_bytes(&self, _: &[u8; 32]) -> Result<Option<Vec<u8>>, CoreError> {
+        Ok(Some(VALUE.to_vec()))
+    }
+}
+
 /// The Intervention that assigns the output of the first Driver at `tick`.
 fn intervention(tick: u64) -> InterventionV1 {
     InterventionV1 {
@@ -1263,7 +1277,7 @@ fn intervention(tick: u64) -> InterventionV1 {
         target_entity_id: "body".to_owned(),
         target_field: TARGET_FIELD.to_owned(),
         operation: InterventionOperationV1::AssignValue,
-        value_digest: [2; 32],
+        value_digest: intervention_value_digest_of_bytes_v1(&VALUE),
         effective_tick: tick,
         ordinal: 0,
         principal_id: "principal:operator".to_owned(),
@@ -1693,12 +1707,14 @@ fn admit_generations<B: Backend>(
         &Authority,
         &mut composite,
         &mut stager,
+        &NoInterventionValuesV1,
         &mut GenericForksOnlyV1,
     )?;
     assert_eq!(first.generation(), generation(fork, 1));
     let run = coordinator.recompute_suffix(
         &suffix_request(plan, first),
         &mut stager,
+        &NoInterventionValuesV1,
         &mut GenericForksOnlyV1,
     )?;
     assert_eq!(run.failure, None);
@@ -1712,6 +1728,7 @@ fn admit_generations<B: Backend>(
         &Authority,
         &mut complete,
         &mut stager,
+        &NoInterventionValuesV1,
         &mut GenericForksOnlyV1,
     )?;
     assert_eq!(second.generation(), generation(fork, 2));
@@ -1719,6 +1736,7 @@ fn admit_generations<B: Backend>(
     let run = coordinator.recompute_suffix(
         &suffix_request(plan, second),
         &mut stager,
+        &NoInterventionValuesV1,
         &mut GenericForksOnlyV1,
     )?;
     assert_eq!(run.failure, None);
@@ -1886,7 +1904,14 @@ fn try_admit<B: Backend>(
         fork_append_authority: append,
         ..admission_request(&prepared.host, prepared.fork)
     };
-    Ok(coordinator.admit(&request, &Authority, &mut source, &mut stager, resolver))
+    Ok(coordinator.admit(
+        &request,
+        &Authority,
+        &mut source,
+        &mut stager,
+        &HeldValue,
+        resolver,
+    ))
 }
 
 /// Admit generation 1 over the graph the Drivers declare.
@@ -1920,7 +1945,7 @@ fn run_suffix<B: Backend>(
         fork_append_authority: append,
         ..suffix_request(&prepared.host.plan, receipt)
     };
-    let run = coordinator.recompute_suffix(&request, &mut stager, resolver)?;
+    let run = coordinator.recompute_suffix(&request, &mut stager, &HeldValue, resolver)?;
     assert_eq!(run.failure, None);
     Ok(())
 }

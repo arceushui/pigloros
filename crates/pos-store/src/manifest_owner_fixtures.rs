@@ -27,7 +27,7 @@ use pos_core::{
     ManifestSlotAdmissionReceiptDraftV1, ManifestSlotAdmissionReceiptV1, PluginCpuReservationV1,
     PluginId, SignedManifestSlotAdmissionReceiptV1, TimelineId, WorkloadProfileV1,
     WorldArtifactKindV1, WorldClosureReadLimitsV1, WorldConsumerSetInputV1, WorldConsumerSetV1,
-    WorldConsumerV1, WorldProducerV1,
+    WorldConsumerV1, WorldCutMeterIdentityV1, WorldProducerV1,
 };
 
 pub(crate) type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
@@ -180,7 +180,8 @@ const fn fidelity(level: u8, max_cpu_us: u32) -> FidelityBudgetV1 {
     }
 }
 
-fn budget(plugin_id: PluginId, profile: &[u8]) -> Fallible<ExecutableBudgetPolicyV1> {
+/// Every fixture budget names the meter profile that the fixture cut seals.
+fn budget(plugin_id: PluginId) -> Fallible<ExecutableBudgetPolicyV1> {
     Ok(ExecutableBudgetPolicyV1::new(
         ExecutableBudgetPolicyInputV1 {
             revision: 1,
@@ -197,7 +198,7 @@ fn budget(plugin_id: PluginId, profile: &[u8]) -> Fallible<ExecutableBudgetPolic
                 cpu_reservations_us: [100, 100, 100],
             }],
             accounting_semantics: 0,
-            execution_profile_hash: Hash::from_bytes(*blake3::hash(profile).as_bytes()),
+            worldcut_meter: WorldCutMeterIdentityV1::MeterProfile(hash(99)),
             max_pass_wall_duration_us: 1_000,
         },
     )?)
@@ -224,7 +225,7 @@ fn policy_members(plugin_id: PluginId, seed: u8) -> Fallible<(OutputPolicyV1, [V
     let implementation = format!("implementation-{seed}").into_bytes();
     let configuration = format!("CFG1-{seed}").into_bytes();
     let profile = fixture_profile(seed);
-    let budget = budget(plugin_id, &profile)?;
+    let budget = budget(plugin_id)?;
     let policy = OutputPolicyV1::new(OutputPolicyInputV1 {
         plugin_id,
         plugin_version: "1.0.0".to_owned(),
