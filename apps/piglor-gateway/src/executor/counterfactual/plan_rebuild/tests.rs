@@ -1,4 +1,7 @@
-use std::time::Instant;
+use std::{
+    sync::{Mutex, RwLock},
+    time::Instant,
+};
 
 use pos_conformance::counterfactual::plan::{PlanExecutionProfileRefV1, PlanTrustPolicyRefV1};
 use pos_conformance::{ReplayClaimV1, UnknownEdgePolicyV1};
@@ -28,7 +31,7 @@ use crate::executor::counterfactual::{
         value_descriptors, ConditionV1, ConsentRefsV1, CounterfactualKindV1, EnsembleForkRequestV1,
         EnsembleRequestV1, ForkRequestV1, ParentCutV1, RoomRevisionRefV1,
     },
-    timelines::{actor_results_root, CounterfactualTimelinesV1},
+    timelines::actor_results_root,
 };
 use crate::mode_profile::{test_attach_host, test_binding, GatewayModeProfileIdV1};
 
@@ -312,11 +315,11 @@ impl Fixture {
             actor_root_events: 100,
             requests_events: 100,
         };
-        let mut quota = CounterfactualQuotaV1::new(QuotaLimitsV1::SERVED);
-        let mut timelines = CounterfactualTimelinesV1::default();
-        let mut state = CommitStateV1 {
-            quota: &mut quota,
-            timelines: &mut timelines,
+        let quota = Mutex::new(CounterfactualQuotaV1::new(QuotaLimitsV1::SERVED));
+        let timelines = RwLock::default();
+        let state = CommitStateV1 {
+            quota: &quota,
+            timelines: &timelines,
         };
         let mut inputs = Inputs {
             admitted,
@@ -326,7 +329,7 @@ impl Fixture {
         let committed = must(commit_request(
             &mut sources.host,
             &mut inputs,
-            &mut state,
+            &state,
             &limits,
             &command,
         ));
@@ -482,6 +485,7 @@ fn binding_the_sources_replaces_every_value_the_room_and_cut_fix() {
             descriptor_hash: [0x32; 32],
             scheduler_seed: [0x36; 32],
             plugin_composition_hash: [0x37; 32],
+            plugins: Vec::new(),
             scope: RoomScopeV1::default(),
             participants: Vec::new(),
         },

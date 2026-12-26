@@ -264,6 +264,16 @@ async fn an_unreadable_claim_refuses_the_start_of_a_closed_composition() {
     drop(gateway);
 }
 
+#[test]
+fn a_running_commit_holds_no_lock_a_client_route_takes() {
+    let state = CounterfactualStateV1::default();
+    // Both would deadlock here if the commit held their locks.
+    state.commit_with(|_| {
+        assert!(!state.hides(TimelineId::new(), None));
+        assert!(state.take_slot(Ulid::from(1_u128)).is_ok());
+    });
+}
+
 #[tokio::test]
 async fn a_poisoned_set_hides_every_timeline() {
     let gateway = harness(open_host(StoreConfig::Memory));

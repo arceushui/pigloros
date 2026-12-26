@@ -184,19 +184,70 @@ impl ConditionBodyV1 {
     }
 }
 
+/// The entries of the list member `name` of `value`, or none.
+fn entries<'a>(value: &'a Value, name: &'static str) -> impl Iterator<Item = &'a Value> {
+    value
+        .get(name)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+}
+
+/// Whether the body, its parent cut, its conditions and its Interventions are
+/// objects: the derived readers also take an array of the members in order.
+fn all_objects(body: &Value) -> bool {
+    let interventions = entries(body, "conditions")
+        .chain([body])
+        .flat_map(|holder| entries(holder, "interventions"));
+    [Some(body), body.get("parent_cut")]
+        .into_iter()
+        .flatten()
+        .chain(entries(body, "conditions"))
+        .chain(interventions)
+        .all(Value::is_object)
+}
+
+/// `body` read as a `T`, when every struct in it is an object.
+fn read<'de, T: Deserialize<'de>>(body: &'de Value) -> Option<T> {
+    T::deserialize(body).ok().filter(|_| all_objects(body))
+}
+
 /// The preview of the path and the profile of the body, when both are well
 /// formed.
 fn preview_of(preview_id: &str, profile_id: &str) -> Option<Ulid> {
     canonical_ulid(preview_id).filter(|_| is_execution_profile_id(profile_id))
 }
 
+/// Whether a Fork request encodes and fits one content Event.
+fn fork_fits(fork: &ForkRequestV1) -> Result<bool, RecordErrorV1> {
+    fork.to_bytes().map(|bytes| fork_request_fits(bytes.len()))
+}
+
+/// Whether an ensemble request encodes and fits one content Event.
+///
+/// An ensemble of one member has no canonical form and admission refuses it, so
+/// it is bounded as the Fork of that member.
+fn ensemble_fits(ensemble: &EnsembleRequestV1) -> Result<bool, RecordErrorV1> {
+    match ensemble.forks.as_slice() {
+        [only] => fork_fits(&ForkRequestV1 {
+            preview_id: ensemble.preview_id,
+            parent_cut: ensemble.parent_cut.clone(),
+            horizon_ticks: ensemble.horizon_ticks,
+            profile_id: ensemble.profile_id.clone(),
+            label: only.label.clone(),
+            interventions: only.interventions.clone(),
+        }),
+        forks => ensemble
+            .to_bytes()
+            .map(|bytes| ensemble_request_fits(bytes.len(), forks.len())),
+    }
+}
+
 /// `request` when its canonical form encodes and fits one content Event.
 fn bounded(request: CommitRequestV1) -> Result<CommitRequestV1, ProblemV1> {
     let fits = match &request {
-        CommitRequestV1::Fork(fork) => fork.to_bytes().map(|bytes| fork_request_fits(bytes.len())),
-        CommitRequestV1::Ensemble(ensemble) => ensemble
-            .to_bytes()
-            .map(|bytes| ensemble_request_fits(bytes.len(), ensemble.forks.len())),
+        CommitRequestV1::Fork(fork) => fork_fits(fork),
+        CommitRequestV1::Ensemble(ensemble) => ensemble_fits(ensemble),
     };
     match fits {
         Ok(true) => Ok(request),
@@ -211,7 +262,7 @@ fn bounded(request: CommitRequestV1) -> Result<CommitRequestV1, ProblemV1> {
 /// `400` for a body or path outside the contract, and `413` for a request too
 /// large to store.
 pub(super) fn fork_request(preview_id: &str, body: &Value) -> Result<CommitRequestV1, ProblemV1> {
-    let body = ForkBodyV1::deserialize(body).map_err(|_| malformed())?;
+    let body: ForkBodyV1 = read(body).ok_or_else(malformed)?;
     let preview_id = preview_of(preview_id, &body.profile_id).ok_or_else(malformed)?;
     let (parent_cut, interventions) = body
         .parent_cut
@@ -240,14 +291,10 @@ fn interim_refusal(body: &EnsembleBodyV1) -> Option<ProblemV1> {
     {
         return Some(not_run_yet("replicates are not run yet"));
     }
-    if body
-        .conditions
+    body.conditions
         .iter()
         .any(|condition| condition.interventions.is_empty())
-    {
-        return Some(not_run_yet("a condition needs an Intervention"));
-    }
-    (body.conditions.len() < 2).then(|| not_run_yet("an ensemble needs two conditions"))
+        .then(|| not_run_yet("a condition needs an Intervention"))
 }
 
 /// Whether the arrays of an ensemble body are within the contract's counts.
@@ -260,16 +307,13 @@ fn counted(body: &EnsembleBodyV1) -> bool {
 ///
 /// # Errors
 /// `400` for a body or path outside the contract, `422` for measures,
-/// replicates, a condition without an Intervention or a single condition, and
-/// `413` for a request too large to store.
+/// replicates or a condition without an Intervention, and `413` for a request
+/// too large to store.
 pub(super) fn ensemble_request(
     preview_id: &str,
     body: &Value,
 ) -> Result<CommitRequestV1, ProblemV1> {
-    let body = EnsembleBodyV1::deserialize(body)
-        .ok()
-        .filter(counted)
-        .ok_or_else(malformed)?;
+    let body: EnsembleBodyV1 = read(body).filter(counted).ok_or_else(malformed)?;
     let preview_id = preview_of(preview_id, &body.profile_id).ok_or_else(malformed)?;
     if let Some(refusal) = interim_refusal(&body) {
         return Err(refusal);

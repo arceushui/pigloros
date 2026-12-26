@@ -187,14 +187,6 @@ fn what_no_run_does_yet_is_rejected() {
             with(ensemble_body(), "/conditions/0/interventions", json!([])),
             "a condition needs an Intervention",
         ),
-        (
-            with(
-                ensemble_body(),
-                "/conditions",
-                json!([condition("adversarial")]),
-            ),
-            "an ensemble needs two conditions",
-        ),
     ];
     for (body, detail) in replicated.into_iter().chain(others) {
         assert_eq!(
@@ -205,6 +197,59 @@ fn what_no_run_does_yet_is_rejected() {
     }
     let status = not_run_yet("x").status();
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[test]
+fn one_condition_is_read_for_admission_to_refuse() {
+    let body = with(
+        ensemble_body(),
+        "/conditions",
+        json!([condition("adversarial")]),
+    );
+    let expected = CommitRequestV1::Ensemble(EnsembleRequestV1 {
+        preview_id: id(PREVIEW),
+        parent_cut: cut(),
+        horizon_ticks: 10,
+        profile_id: "deterministic-local-v1".to_owned(),
+        forks: vec![EnsembleForkRequestV1 {
+            label: "member".to_owned(),
+            condition: ConditionV1::Adversarial,
+            interventions: vec![intervention(None)],
+        }],
+    });
+    assert_eq!(ensemble_request(PREVIEW, &body), Ok(expected));
+    // Its one member is still bounded.
+    let unlabelled = with(body.clone(), "/conditions/0/label", json!(""));
+    assert_eq!(ensemble_request(PREVIEW, &unlabelled), Err(malformed()));
+    let endless = with(body, "/horizon_ticks", json!(0));
+    assert_eq!(ensemble_request(PREVIEW, &endless), Err(malformed()));
+}
+
+#[test]
+fn an_array_in_place_of_an_object_is_malformed() {
+    let item_array = json!([0, 5, TARGET, "price", "set", 7]);
+    let cut_array = json!([PARENT, 2]);
+    let fork = [
+        json!([cut_array, 10, "deterministic-local-v1", "first", [item()]]),
+        with(fork_body(), "/parent_cut", cut_array.clone()),
+        with(fork_body(), "/interventions/0", item_array.clone()),
+    ];
+    for body in fork {
+        assert_eq!(fork_request(PREVIEW, &body), Err(malformed()), "{body}");
+    }
+    let ensemble = [
+        json!([cut_array, 10, "deterministic-local-v1", [], []]),
+        with(ensemble_body(), "/parent_cut", cut_array),
+        with(
+            ensemble_body(),
+            "/conditions/1",
+            json!(["member", "adversarial", [item()]]),
+        ),
+        with(ensemble_body(), "/conditions/1/interventions/0", item_array),
+    ];
+    for body in ensemble {
+        assert_eq!(ensemble_request(PREVIEW, &body), Err(malformed()), "{body}");
+    }
 }
 
 /// An ensemble body of two members of 1,024 Interventions each, the first

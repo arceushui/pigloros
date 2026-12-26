@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{Arc, Mutex, RwLock},
+    time::Instant,
+};
 
 use pos_core::{CanonicalBytes, ErasureHostErrorV1, EventDraft, EventId, Kind, TimelineId};
 use pos_runtime::{
@@ -20,7 +23,6 @@ use crate::{
             plan_rebuild::tests::{installed_bindings, seed_tick_on, store_file},
             quota::{CounterfactualQuotaV1, QuotaLimitsV1},
             records::{EnsembleForkRequestV1, EnsembleRequestV1, ForkRequestV1},
-            timelines::CounterfactualTimelinesV1,
         },
         decision_preview::{
             admit_inputs, commit_preview, read_preview,
@@ -32,6 +34,7 @@ use crate::{
 };
 
 const EPF1: [u8; 32] = [1; 32];
+const NO_AREAS: &str = "the room does not name the three society areas at 0.1.0";
 const OTHER_ACTOR: &str = "01JC0GATEWAYQ0CA1ACT0R0000";
 
 fn consent() -> EntityId {
@@ -403,7 +406,8 @@ fn assert_shape_refusals(config: StoreConfig) {
         .installed
         .bindings
         .plugin_composition_digest = [9; 32];
-    assert_eq!(fixture.refused(&fork), "IncompatibleProfile");
+    // The fixture room names no society area, so it can never be forked.
+    assert_eq!(fixture.refused(&fork), rejected(NO_AREAS));
     let undeclared = rejected("a field is not declared by exactly one Driver");
     fixture.admission.installed = installed.clone();
     let colour = fixture.changed(|request| request.interventions[0].field = "colour".to_owned());
@@ -428,6 +432,49 @@ fn assert_shape_refusals(config: StoreConfig) {
             rejected("the Interventions are not admissible in this room and horizon")
         );
     }
+}
+
+/// A room's Plugin list of `named` pairs of name and version.
+fn room_plugins(named: &[(&str, &str)]) -> Vec<RoomPluginRefV1> {
+    named
+        .iter()
+        .map(|(plugin_id, version)| RoomPluginRefV1 {
+            plugin_id: (*plugin_id).to_owned(),
+            version: (*version).to_owned(),
+        })
+        .collect()
+}
+
+#[test]
+fn a_composition_mismatch_names_the_rooms_fault() {
+    let areas = [
+        ("gateway-world-actions", "0.1.0"),
+        ("society-area-a", "0.1.0"),
+        ("society-area-b", "0.1.0"),
+        ("society-area-c", "0.1.0"),
+    ];
+    let refused = |named: &[(&str, &str)]| composition_refusal(&room_plugins(named));
+    let incompatible = format!("{:?}", AdmissionErrorV1::IncompatibleProfile);
+    assert_eq!(format!("{:?}", refused(&areas)), incompatible);
+    let rejected = format!("{:?}", AdmissionErrorV1::Rejected(NO_AREAS.to_owned()));
+    assert_eq!(format!("{:?}", refused(&areas[..3])), rejected);
+    let mut other_version = areas;
+    other_version[1].1 = "0.2.0";
+    assert_eq!(format!("{:?}", refused(&other_version)), rejected);
+}
+
+#[test]
+fn an_ensemble_of_one_condition_is_rejected() {
+    let mut fixture = Forkable::over(StoreConfig::Memory);
+    let pair = [ConditionV1::Ordinary, ConditionV1::Adversarial];
+    let mut alone = ensemble_of(fixture.preview_id, fixture.parent, pair);
+    if let CommitRequestV1::Ensemble(ensemble) = &mut alone {
+        ensemble.forks.remove(0);
+    }
+    assert_eq!(
+        fixture.refused(&alone),
+        rejected("an ensemble needs two conditions")
+    );
 }
 
 #[test]
@@ -493,17 +540,17 @@ fn commit(
         actor_root_events: 100,
         requests_events: 100,
     };
-    let mut quota = CounterfactualQuotaV1::new(QuotaLimitsV1::SERVED);
-    let mut timelines = CounterfactualTimelinesV1::default();
-    let mut state = CommitStateV1 {
-        quota: &mut quota,
-        timelines: &mut timelines,
+    let quota = Mutex::new(CounterfactualQuotaV1::new(QuotaLimitsV1::SERVED));
+    let timelines = RwLock::default();
+    let state = CommitStateV1 {
+        quota: &quota,
+        timelines: &timelines,
     };
     let command = command(request);
     commit_admitted(
         &mut fixture.host,
         &fixture.admission,
-        &mut state,
+        &state,
         &limits,
         &command,
     )
@@ -521,7 +568,7 @@ fn assert_commit(config: StoreConfig) {
     let refused = commit(&mut fixture, fork.clone()).err();
     assert_eq!(
         format!("{refused:?}"),
-        "Some(Admission(IncompatibleProfile))"
+        format!("Some(Admission(Rejected({NO_AREAS:?})))")
     );
     fixture.admission.installed = installed;
     let committed = commit(&mut fixture, fork);

@@ -293,7 +293,8 @@ impl Gateway {
     /// # Errors
     /// [`GatewayError::ResourceUnavailable`] for a host Timeline, an unknown
     /// Timeline, a Fork the caller may not project and a cut above the head;
-    /// a frozen Timeline is
+    /// [`GatewayError::AuthorizationDenied`] for the caller's own Fork with a
+    /// revoked or missing consent; a frozen Timeline is
     /// `ErasureAccessFrozen`; [`GatewayError::ProjectionFoldTooLarge`] and
     /// [`GatewayError::EventReadTimeExceeded`] for a fold over its budgets.
     pub(crate) async fn read_projection(
@@ -313,13 +314,9 @@ impl Gateway {
         budgets: ProjectionBudgetsV1,
     ) -> Result<ProjectionV1, GatewayError> {
         let started = Instant::now();
-        #[cfg(target_os = "linux")]
-        let fork = self.projects_fork(&permit, request.timeline_id).await;
-        // No counterfactual Timeline exists without the executor.
-        #[cfg(not(target_os = "linux"))]
-        let fork = false;
-        let admitted = fork.then_some(request.timeline_id);
-        let timeline = self.listable_timeline(request.timeline_id, admitted)?;
+        let (timeline, fork) = self
+            .projectable_timeline(&permit, request.timeline_id)
+            .await?;
         let mode = self.projection_mode(budgets.time).await?;
         let (at_seq, generation) = self
             .projection_cut(timeline, fork, request.at_seq, budgets.time)
@@ -339,6 +336,25 @@ impl Gateway {
             values_shown,
             mode,
         })
+    }
+
+    /// The Timeline a Projection may read for `asked`, and whether it is the
+    /// caller's own counterfactual Fork.
+    async fn projectable_timeline(
+        &self,
+        permit: &GatewayOperationPermitV1,
+        asked: TimelineId,
+    ) -> Result<(TimelineId, bool), GatewayError> {
+        #[cfg(target_os = "linux")]
+        let fork = self.projects_fork(permit, asked).await?;
+        // No counterfactual Timeline exists without the executor.
+        #[cfg(not(target_os = "linux"))]
+        let fork = {
+            let _ = permit;
+            false
+        };
+        self.listable_timeline(asked, fork.then_some(asked))
+            .map(|timeline| (timeline, fork))
     }
 
     /// The cut of a read of `timeline` and the generation it is at, classified

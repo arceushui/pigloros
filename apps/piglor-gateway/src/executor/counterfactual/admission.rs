@@ -7,7 +7,9 @@
 
 use pos_core::{EntityId, ErasureHostErrorV1, EventId, FactualCutV1, Seq, TimelineId};
 use pos_runtime::counterfactual::request_plan::PlanBindingsV1;
-use pos_runtime::{ErasureExecutionHostV1, PreviewRevisionRefV1, RoomParticipantV1};
+use pos_runtime::{
+    ErasureExecutionHostV1, PreviewRevisionRefV1, RoomParticipantV1, RoomPluginRefV1,
+};
 use ulid::Ulid;
 
 use super::{
@@ -213,16 +215,19 @@ fn member_interventions(request: &CommitRequestV1) -> Vec<&[InterventionRequestV
     }
 }
 
-/// Whether an ensemble declares the adversarial member it needs; a Fork needs
-/// none.
-fn declares_adversarial(request: &CommitRequestV1) -> bool {
-    match request {
-        CommitRequestV1::Fork(_) => true,
-        CommitRequestV1::Ensemble(ensemble) => ensemble
-            .forks
-            .iter()
-            .any(|fork| fork.condition == ConditionV1::Adversarial),
+/// Why the members do not make an ensemble; a Fork has no members to count.
+fn ensemble_refusal(request: &CommitRequestV1) -> Option<&'static str> {
+    let CommitRequestV1::Ensemble(ensemble) = request else {
+        return None;
+    };
+    if ensemble.forks.len() < 2 {
+        return Some("an ensemble needs two conditions");
     }
+    (!ensemble
+        .forks
+        .iter()
+        .any(|fork| fork.condition == ConditionV1::Adversarial))
+    .then_some("an ensemble needs an adversarial condition")
 }
 
 /// The checks that need no store read: the Tick size and the ensemble shape.
@@ -232,8 +237,8 @@ fn check_shape(request: &CommitRequestV1, tick_events: u64) -> Result<(), Admiss
             "one Tick needs {tick_events} Events and a Fork Tick holds at most {MAX_TICK_EVENTS}"
         )));
     }
-    declares_adversarial(request).then_some(()).ok_or_else(|| {
-        AdmissionErrorV1::Rejected("an ensemble needs an adversarial condition".to_owned())
+    ensemble_refusal(request).map_or(Ok(()), |detail| {
+        Err(AdmissionErrorV1::Rejected(detail.to_owned()))
     })
 }
 
@@ -323,6 +328,27 @@ struct BoundCutV1 {
     parent_cut_tick: u64,
 }
 
+/// The society area Plugins a room that can be forked names, and their version.
+const SOCIETY_AREAS: [&str; 3] = ["society-area-a", "society-area-b", "society-area-c"];
+const AREA_VERSION: &str = "0.1.0";
+
+/// Why a room whose composition is not the installed one is refused: a room
+/// without the three society areas can never be forked.
+fn composition_refusal(plugins: &[RoomPluginRefV1]) -> AdmissionErrorV1 {
+    let named = |area: &str| {
+        plugins
+            .iter()
+            .any(|plugin| plugin.plugin_id == area && plugin.version == AREA_VERSION)
+    };
+    if SOCIETY_AREAS.into_iter().all(named) {
+        AdmissionErrorV1::IncompatibleProfile
+    } else {
+        AdmissionErrorV1::Rejected(
+            "the room does not name the three society areas at 0.1.0".to_owned(),
+        )
+    }
+}
+
 /// Check the composition, the declared fields and every plan, and answer what
 /// the plans are derived from.
 fn bound_inputs(
@@ -334,7 +360,7 @@ fn bound_inputs(
     check_shape(request, admission.installed.tick_events)?;
     let composition = admission.installed.bindings.plugin_composition_digest;
     if composition != sources.room.plugin_composition_hash {
-        return Err(AdmissionErrorV1::IncompatibleProfile);
+        return Err(composition_refusal(&sources.room.plugins));
     }
     let schema_ids = member_schemas(&member_interventions(request), &admission.installed.targets)?;
     let inputs = AdmittedInputsV1 {
@@ -420,7 +446,7 @@ pub enum CommitRefusalV1 {
 pub fn commit_admitted(
     host: &mut ErasureExecutionHostV1,
     admission: &AdmissionV1,
-    state: &mut CommitStateV1<'_>,
+    state: &CommitStateV1<'_>,
     limits: &CommitLimitsV1,
     command: &CommitCommandV1,
 ) -> Result<CommittedClaimV1, CommitRefusalV1> {

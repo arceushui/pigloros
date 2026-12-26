@@ -22,7 +22,10 @@ pub use sources::{
 pub(super) use values::load_claim_content;
 pub use values::{GatewayInterventionValuesV1, InterventionValuesErrorV1};
 
-use std::time::Instant;
+use std::{
+    sync::{Mutex, MutexGuard, PoisonError, RwLock},
+    time::Instant,
+};
 
 use pos_core::{
     counterfactual_requests_timeline,
@@ -160,12 +163,22 @@ pub struct CommitLimitsV1 {
 }
 
 /// The in-memory state a commit updates.
+///
+/// A commit locks each for one step only, never across a store call: client
+/// routes take the same locks while it runs.
 #[derive(Debug)]
 pub struct CommitStateV1<'a> {
     /// The quota ledger.
-    pub quota: &'a mut CounterfactualQuotaV1,
+    pub quota: &'a Mutex<CounterfactualQuotaV1>,
     /// The set of counterfactual Timelines.
-    pub timelines: &'a mut CounterfactualTimelinesV1,
+    pub timelines: &'a RwLock<CounterfactualTimelinesV1>,
+}
+
+impl CommitStateV1<'_> {
+    /// The ledger, locked until the guard is dropped.
+    fn quota(&self) -> MutexGuard<'_, CounterfactualQuotaV1> {
+        self.quota.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// The claim a commit answers with.
@@ -189,7 +202,7 @@ pub struct CommittedClaimV1 {
 pub fn commit_request(
     host: &mut ErasureExecutionHostV1,
     inputs: &mut impl CommitInputsV1,
-    state: &mut CommitStateV1<'_>,
+    state: &CommitStateV1<'_>,
     limits: &CommitLimitsV1,
     command: &CommitCommandV1,
 ) -> Result<CommittedClaimV1, CommitErrorV1> {
@@ -200,11 +213,10 @@ pub fn commit_request(
         requester.actor,
         &requester.idempotency_key,
     );
-    let scan = scan_requests(host)?;
-    if let Some(claim) = claim_of(&scan.events, entity) {
-        return existing_claim(host, state.quota, &scan.events, claim, command);
-    }
-    commit_fresh(host, inputs, state, limits, command, entity)
+    lookup_claim(host, state, entity, &command.request, command.now)?.map_or_else(
+        || commit_fresh(host, inputs, state, limits, command, entity),
+        Ok,
+    )
 }
 
 fn internal<E>(_: E) -> CommitErrorV1 {
@@ -248,24 +260,21 @@ fn count_stored(
     }
 }
 
-fn existing_claim(
-    host: &mut ErasureExecutionHostV1,
-    quota: &mut CounterfactualQuotaV1,
-    events: &[Event],
-    event: &Event,
-    command: &CommitCommandV1,
-) -> Result<CommittedClaimV1, CommitErrorV1> {
-    let claim_event_id = event.id.inner();
-    let claim = ClaimRecordV1::from_payload(event.payload.as_slice()).map_err(internal)?;
-    count_stored(quota, events, claim_event_id, &claim, command.now);
-    matched_claim(host, event, claim, &command.request)
-}
-
 /// The claim Event of a claim key.
 fn claim_of(events: &[Event], entity: EntityId) -> Option<&Event> {
     events
         .iter()
         .find(|event| event.event_type.as_str() == REQUEST_EVENT_TYPE && event.entity == entity)
+}
+
+/// The digest a stored claim of `request` holds.
+///
+/// An ensemble of one member has no canonical form, so no claim is for it.
+fn retried_digest(request: &CommitRequestV1) -> Result<[u8; 32], CommitErrorV1> {
+    if matches!(request, CommitRequestV1::Ensemble(ensemble) if ensemble.forks.len() < 2) {
+        return Err(CommitErrorV1::IdempotencyConflict);
+    }
+    request.request_digest().map_err(CommitErrorV1::Record)
 }
 
 /// The stored claim of `event` with its content, when it is for `request`.
@@ -276,7 +285,7 @@ fn matched_claim(
     request: &CommitRequestV1,
 ) -> Result<CommittedClaimV1, CommitErrorV1> {
     let content = stored_content(host, event.entity, &claim)?;
-    let digest = request.request_digest().map_err(CommitErrorV1::Record)?;
+    let digest = retried_digest(request)?;
     if content.request_digest() != digest {
         return Err(CommitErrorV1::IdempotencyConflict);
     }
@@ -289,7 +298,7 @@ fn matched_claim(
 }
 
 /// The claim the claim key `entity` already has, if any, when it is for
-/// `request`.
+/// `request`. A stored claim the ledger misses is counted.
 ///
 /// # Errors
 /// [`CommitErrorV1::Deleted`] when its content is erased,
@@ -297,15 +306,21 @@ fn matched_claim(
 /// the causes of a failed read.
 pub fn lookup_claim(
     host: &mut ErasureExecutionHostV1,
+    state: &CommitStateV1<'_>,
     entity: EntityId,
     request: &CommitRequestV1,
+    now: Instant,
 ) -> Result<Option<CommittedClaimV1>, CommitErrorV1> {
     let scan = scan_requests(host)?;
     claim_of(&scan.events, entity)
         .map(|event| {
             ClaimRecordV1::from_payload(event.payload.as_slice())
                 .map_err(internal)
-                .and_then(|claim| matched_claim(host, event, claim, request))
+                .and_then(|claim| {
+                    let id = event.id.inner();
+                    count_stored(&mut state.quota(), &scan.events, id, &claim, now);
+                    matched_claim(host, event, claim, request)
+                })
         })
         .transpose()
 }
@@ -563,15 +578,23 @@ fn derive_request(
 /// Check the quotas, then open the Timelines the appends go to.
 fn reserve(
     host: &mut ErasureExecutionHostV1,
-    state: &mut CommitStateV1<'_>,
+    state: &CommitStateV1<'_>,
     limits: &CommitLimitsV1,
     command: &CommitCommandV1,
 ) -> Result<ActorRoot, CommitErrorV1> {
     let actor = command.requester.actor;
     let root = actor_root(host, actor)?;
-    check_quota(host, state.quota, &root, limits, command)?;
+    // A copy, so the ledger is not held across the root count. Commits run one
+    // at a time and nothing else adds to the ledger, so it is never too lax.
+    let ledger = state.quota().clone();
+    check_quota(host, &ledger, &root, limits, command)?;
     open_timelines(host, &root, actor)?;
-    state.timelines.insert_actor(actor);
+    // A session actor's root is hidden by its ID, so no lock spans its creation.
+    state
+        .timelines
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert_actor(actor);
     Ok(root)
 }
 
@@ -608,7 +631,7 @@ fn record(
 fn commit_fresh(
     host: &mut ErasureExecutionHostV1,
     inputs: &mut impl CommitInputsV1,
-    state: &mut CommitStateV1<'_>,
+    state: &CommitStateV1<'_>,
     limits: &CommitLimitsV1,
     command: &CommitCommandV1,
     entity: EntityId,
@@ -616,7 +639,7 @@ fn commit_fresh(
     let derived = derive_request(host, inputs, command, entity)?;
     let root = reserve(host, state, limits, command)?;
     let committed = record(host, &root, limits, derived)?;
-    state.quota.admit_claim(
+    state.quota().admit_claim(
         committed.claim_event_id,
         committed.claim.principal_id,
         committed.claim.actor_entity_id,

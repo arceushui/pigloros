@@ -119,7 +119,6 @@
           "reached_tick": 123,
           "failure": null,
           "stop_reason": null,
-          "result_digest": "1414141414141414141414141414141414141414141414141414141414141414",
           "served_models": [],
           "horizon_bound_ticks": null
         },
@@ -133,7 +132,6 @@
           "reached_tick": 123,
           "failure": null,
           "stop_reason": null,
-          "result_digest": "1414141414141414141414141414141414141414141414141414141414141414",
           "served_models": [],
           "horizon_bound_ticks": null
         },
@@ -147,7 +145,6 @@
           "reached_tick": 123,
           "failure": null,
           "stop_reason": null,
-          "result_digest": "1414141414141414141414141414141414141414141414141414141414141414",
           "served_models": [],
           "horizon_bound_ticks": null
         },
@@ -161,7 +158,6 @@
           "reached_tick": 123,
           "failure": null,
           "stop_reason": null,
-          "result_digest": "1414141414141414141414141414141414141414141414141414141414141414",
           "served_models": [],
           "horizon_bound_ticks": null
         },
@@ -175,7 +171,6 @@
           "reached_tick": 123,
           "failure": null,
           "stop_reason": null,
-          "result_digest": "1414141414141414141414141414141414141414141414141414141414141414",
           "served_models": [],
           "horizon_bound_ticks": null
         },
@@ -189,7 +184,6 @@
           "reached_tick": 123,
           "failure": null,
           "stop_reason": null,
-          "result_digest": "1414141414141414141414141414141414141414141414141414141414141414",
           "served_models": [],
           "horizon_bound_ticks": null
         }
