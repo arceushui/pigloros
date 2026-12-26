@@ -781,6 +781,24 @@ fn recorded_member(
     Ok(ended_member(requested, content, stored))
 }
 
+/// The kind as the provenance digest names it.
+const fn provenance_kind(kind: CounterfactualKindV1) -> &'static str {
+    match kind {
+        CounterfactualKindV1::Fork => "fork",
+        CounterfactualKindV1::Ensemble => "ensemble",
+    }
+}
+
+/// Append the `[plan digest, result payload digest | null]` pair of each member.
+fn put_member_digests(out: &mut Vec<u8>, members: &[MemberV1]) {
+    cbor::array(out, members.len());
+    for member in members {
+        cbor::array(out, 2);
+        put_digest(out, &member.plan_digest);
+        put_opt(out, member.result_digest.as_ref(), put_digest);
+    }
+}
+
 /// The digest a Fork or an Ensemble reports as its provenance.
 ///
 /// The hashed bytes are the domain, then one canonical CBOR array of ten items:
@@ -795,24 +813,15 @@ fn provenance_digest(
     members: &[MemberV1],
     mode: ClaimModeProfileV1,
 ) -> [u8; 32] {
-    let kind = match claim.kind {
-        CounterfactualKindV1::Fork => "fork",
-        CounterfactualKindV1::Ensemble => "ensemble",
-    };
     let mut out = PROVENANCE_DOMAIN.to_vec();
     cbor::array(&mut out, PROVENANCE_FIELDS);
     cbor::text(&mut out, PROVENANCE_ORIGIN);
-    cbor::text(&mut out, kind);
+    cbor::text(&mut out, provenance_kind(claim.kind));
     put_ulid(&mut out, &claim.principal_id);
     put_ulid(&mut out, &claim.actor_entity_id);
     put_ulid(&mut out, &claim_event_id);
     put_digest(&mut out, claim_digest);
-    cbor::array(&mut out, members.len());
-    for member in members {
-        cbor::array(&mut out, 2);
-        put_digest(&mut out, &member.plan_digest);
-        put_opt(&mut out, member.result_digest.as_ref(), put_digest);
-    }
+    put_member_digests(&mut out, members);
     cbor::text(&mut out, mode.profile.as_str());
     put_digest(&mut out, &mode.digest);
     cbor::unsigned(&mut out, mode.binding_epoch.get());
