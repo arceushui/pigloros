@@ -341,7 +341,11 @@ authenticates the installed TPS1 of the trust state store at `/var/lib/pigloros/
 policy_id = "pigloros-local"
 operator_public_key = "<64 lowercase hex characters>"
 genesis_digest = "<64 lowercase hex characters>"
+deployment_scope = "local"
 ```
+
+An Air-Gapped deployment sets `deployment_scope = "air-gapped"` and also
+`drift_margin_seconds = <seconds>`, the largest clock error it allows.
 
 The command first claims `--out`, an absolute path, as a new file with mode `0600`: an existing
 file is refused before the store is touched, and the claimed file is removed again if a later step
@@ -383,6 +387,26 @@ away once it is signed, and override `ExecStart` in a drop-in to name another ro
 > TPS1 revokes its root or signer key. Pass `--expiry <unix-seconds>` for a bundle that lapses on
 > its own. The unit's fixed `--out` also makes every re-run fail with `--out must name a new file`
 > until the previous bundle is moved away.
+
+#### Trust policy operations
+
+Two one-shot units work on the trust state store. Each reads only the `pigloros.release-trust`
+credential and leaves an audit record on success:
+
+- [`piglor-gateway-trust-policy-advance.service`](../../deploy/systemd/piglor-gateway-trust-policy-advance.service)
+  runs `advance-trust-policy /var/lib/pigloros/trust-policy-successor.tps1` and installs that signed
+  successor TPS1. It must have a higher epoch and name the digest of the installed TPS1. The
+  `pigloros` service user must be able to read the file.
+- [`piglor-gateway-trust-clock-reset.service`](../../deploy/systemd/piglor-gateway-trust-clock-reset.service)
+  runs `reset-trust-clock`. Use it only after correcting an Air-Gapped host clock that was set too
+  far ahead. It never changes the TPS1.
+
+> **Warning:** a TPS1 that is expired, or within the Air-Gapped drift margin of its expiry, is
+> refused and nothing is saved. Unless that exact TPS1 was already installed, its revocations are not
+> active until you sign and install a TPS1 with a later expiry.
+
+The Local erasure authority reads the TPS1 when `serve` starts, so restart the Gateway after
+installing a successor.
 
 #### Serving with the Local erasure authority
 
