@@ -18,8 +18,9 @@
 //!
 //! The command first claims `--out`, an absolute path, as a new file with
 //! mode `0600`; an existing file is refused before anything else happens,
-//! and a claimed file is removed again when a later step fails or panics (a
-//! run killed outright can leave an empty file, which is safe to delete).
+//! and a claimed file is removed again when a step fails or panics before the
+//! bundle is written and synced (a run killed outright can leave an empty
+//! file, which is safe to delete).
 //! The checks that need no store write run next, in order: the installed
 //! TPS1 must not be past its `offline_valid_through`, the `--issued-by` key
 //! id must be a current, unrevoked TPS1 root, the installed TPS1 must not

@@ -2,6 +2,8 @@
 # only credential directory `serve` accepts; a host installs one of the two.
 [Unit]
 Description=Piglor Gateway in Air-Gapped mode
+# A path that does not exist yet is not hidden, so start after its daemon.
+After=nscd.service docker.service containerd.service crio.service k3s.service
 
 [Service]
 Type=exec
@@ -18,7 +20,8 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 InaccessiblePaths=-/run/systemd/resolve -/run/avahi-daemon -/run/nscd -/run/dbus
-InaccessiblePaths=-/run/docker.sock -/run/docker -/run/containerd -/run/podman -/run/crio
+InaccessiblePaths=-/run/docker.sock -/run/docker -/run/cri-dockerd.sock -/run/containerd -/run/buildkit -/run/podman -/run/crio -/run/k3s
+InaccessiblePaths=-/run/lxd-installer.socket -/var/snap/lxd -/var/lib/lxd -/run/incus -/var/lib/incus -/run/snapd.socket -/run/snapd-snap.socket
 PrivateTmp=yes
 ProtectHome=yes
 ProtectSystem=strict

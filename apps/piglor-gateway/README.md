@@ -353,8 +353,8 @@ An Air-Gapped deployment sets `deployment_scope = "air-gapped"` and also
 `drift_margin_seconds = <seconds>`, the largest clock error it allows.
 
 The command first claims `--out`, an absolute path, as a new file with mode `0600`: an existing
-file is refused before the store is touched, and the claimed file is removed again if a later step
-fails or panics. A run killed outright can leave an empty `--out` behind; it holds no bundle and
+file is refused before the store is touched, and the claimed file is removed again if a step fails
+or panics before the bundle is written and synced. A run killed outright can leave an empty `--out` behind; it holds no bundle and
 is safe to delete before the next run. The installed TPS1 must not be past its
 `offline_valid_through`, `--issued-by` must name a current, unrevoked TPS1 root with the
 `erasure-bundle/` key id prefix, and the TPS1 must not revoke the signer key
@@ -464,8 +464,8 @@ also leave a hidden `.trust-state-*` directory in `/var/lib/pigloros`; it is saf
 
 `serve --require-local-erasure` composes the Local erasure authority over the `SQLite` store; it
 needs the store path and runs only under the serve unit, whose credential directory
-`/run/credentials/piglor-gateway.service` then holds exactly four more credentials (beside the
-three Fork-admission credentials when `--require-local-fork-authority` is also given):
+`/run/credentials/piglor-gateway.service` then holds exactly these four credentials (and the three
+Fork-admission credentials when `--require-local-fork-authority` is also given):
 
 | Credential | Content |
 |---|---|
@@ -574,8 +574,9 @@ You also need a computer of your own for the signing keys. They never go to the 
 [build `sign-conformance-report`](../../fixtures/conformance/trust/README.md#production-keys-and-records)
 and make the operator key and the erasure bundle key.
 
-On the host, work in a directory that holds a copy of [`deploy/systemd`](../../deploy/systemd) and
-the `piglor-gateway` binary. An Air-Gapped host gets them as in
+On the host, copy the files and folders inside [`deploy/systemd`](../../deploy/systemd) and the
+`piglor-gateway` binary into one directory, for example `/root/import`, and run every command below
+there. An Air-Gapped host gets them as in
 [Moving files to an Air-Gapped host](#moving-files-to-an-air-gapped-host).
 
 ### Install the binary and the units
@@ -760,7 +761,7 @@ holds the answer.
 ### Moving files to an Air-Gapped host
 
 Use a small virtual disk with a file system both sides read, and carry only public files on it: the
-binary, `deploy/systemd`, the TPS1, the TOML documents and the ELB1 and ELB1S records. Never carry a
+binary, the files and folders inside `deploy/systemd`, the TPS1, the TOML documents and the ELB1 and ELB1S records. Never carry a
 private key or a seed. On the computer the files come from, copy them to the disk, note their
 SHA-256 values (`sha256sum`, or `Get-FileHash` in PowerShell) and detach the disk. Attach it to the
 host, then:

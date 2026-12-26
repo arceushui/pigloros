@@ -80,13 +80,15 @@ mod tests {
                 "PrivateNetwork=yes",
                 "CapabilityBoundingSet=",
                 "AmbientCapabilities=",
+                "After=nscd.service docker.service containerd.service crio.service k3s.service",
             ],
         );
         assert_eq!(
             starting_with(AIR_GAPPED, "InaccessiblePaths"),
             [
                 "InaccessiblePaths=-/run/systemd/resolve -/run/avahi-daemon -/run/nscd -/run/dbus",
-                "InaccessiblePaths=-/run/docker.sock -/run/docker -/run/containerd -/run/podman -/run/crio",
+                "InaccessiblePaths=-/run/docker.sock -/run/docker -/run/cri-dockerd.sock -/run/containerd -/run/buildkit -/run/podman -/run/crio -/run/k3s",
+                "InaccessiblePaths=-/run/lxd-installer.socket -/var/snap/lxd -/var/lib/lxd -/run/incus -/var/lib/incus -/run/snapd.socket -/run/snapd-snap.socket",
             ]
         );
         assert!(starting_with(LOCAL, "PrivateNetwork").is_empty());
