@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import itertools
 import json
 import subprocess
 import sys
@@ -799,6 +800,30 @@ class CheckGatewayContractTest(unittest.TestCase):
         self.assertTrue(subject.schema_errors(forking, schema))
         forking["forks"][1]["failure"] = None
         self.assertEqual(subject.schema_errors({**forking, "state": "forking"}, schema), [])
+
+    def test_a_generation_is_one_more_than_the_ended_members(self) -> None:
+        names = (
+            "draft-fork-read-admitted.json",
+            "draft-fork-complete.json",
+            "draft-ensemble-failed.json",
+            "draft-ensemble-result-measures.json",
+        )
+        for name, offset in itertools.product(names, (-1, 1)):
+            with self.subTest(name=name, offset=offset):
+                examples = checker.load_examples()
+                dict(examples)[name]["response"]["body"]["generation"] += offset
+                with self.assertRaisesRegex(checker.ContractError, f"{name}.*generation"):
+                    checker.check_examples(contract(), examples)
+
+    def test_a_running_member_does_not_count_in_a_generation(self) -> None:
+        examples = checker.load_examples()
+        body = dict(examples)["draft-ensemble-incomplete.json"]["response"]["body"]
+        body["state"] = "forking"
+        body["forks"][1].update(state="forking", failure=None)
+        with self.assertRaisesRegex(checker.ContractError, "1 plus the 1 ended"):
+            checker.check_examples(contract(), examples)
+        body["generation"] = 2
+        checker.check_examples(contract(), examples)
 
     def test_fork_ordinals_are_contiguous_in_examples(self) -> None:
         examples = checker.load_examples()

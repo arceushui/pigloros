@@ -681,7 +681,7 @@ async fn a_held_suffix_step_writes_nothing_even_after_admission() {
     let mut double = Double::happy();
     double.suffixes = queue([Ok(paused(4)), Err(GuardFailureV1::Held)]);
     let (outcome, pauses) = run(&mut double).await;
-    assert_eq!(outcome, MemberOutcomeV1::PoisonedStopped);
+    assert_eq!(outcome, MemberOutcomeV1::NoResult(NoResultV1::Poisoned));
     assert!(pauses.is_empty());
 }
 
@@ -745,7 +745,7 @@ async fn a_stale_binding_stops_the_process_without_a_result() {
     let mut double = Double::happy();
     double.declares = queue([Err(StepFailureV1::StaleStop)]);
     let (outcome, pauses) = run(&mut double).await;
-    assert_eq!(outcome, MemberOutcomeV1::StaleStopped);
+    assert_eq!(outcome, MemberOutcomeV1::NoResult(NoResultV1::Stale));
     assert!(pauses.is_empty());
     assert_eq!(count(&double, "publish:5"), 0);
 }
@@ -758,7 +758,7 @@ async fn a_poisoned_host_stops_every_member() {
         ErasureHostErrorV1::RecoveryUnavailable,
     ))]);
     let (outcome, pauses) = run(&mut double).await;
-    assert_eq!(outcome, MemberOutcomeV1::PoisonedStopped);
+    assert_eq!(outcome, MemberOutcomeV1::NoResult(NoResultV1::Poisoned));
     assert!(pauses.is_empty());
     assert_eq!(double.calls, ["fork", "poisoned"]);
 }
@@ -768,7 +768,7 @@ async fn a_fenced_authority_stops_with_nothing_written() {
     let mut double = Double::happy();
     double.forks = queue([Err(ForkRefusalV1::Guard(GuardFailureV1::Held))]);
     let (outcome, pauses) = run(&mut double).await;
-    assert_eq!(outcome, MemberOutcomeV1::PoisonedStopped);
+    assert_eq!(outcome, MemberOutcomeV1::NoResult(NoResultV1::Poisoned));
     assert!(pauses.is_empty());
     assert_eq!(double.calls, ["fork"]);
 }
@@ -1004,6 +1004,7 @@ async fn a_restart_or_resolve_reaching_the_conclusion_ends_internal() {
             ctl: Ctl {
                 backoff: &mut pauses,
                 ledger: AttemptLedgerV1::default(),
+                reads: AttemptLedgerV1::default(),
                 repeats: 0,
                 attempts: 0,
                 claim: claim(),
@@ -1239,8 +1240,19 @@ async fn a_failed_read_of_a_resume_repeats_and_then_writes_nothing() {
         let repeated = refused_resume(at_receipt, [unread]).await;
         assert_eq!(repeated, (ended(complete()), vec![1], 2));
         let kept = refused_resume(at_receipt, [unread; 4]).await;
-        assert_eq!(kept, (MemberOutcomeV1::Unread, vec![1, 2, 3], 4));
+        let given_up = MemberOutcomeV1::NoResult(NoResultV1::Unread);
+        assert_eq!(kept, (given_up, vec![1, 2, 3], 4));
     }
+}
+
+#[tokio::test]
+async fn failed_reads_of_a_resume_leave_the_suffix_its_retries() {
+    let mut double = Double::happy();
+    let unread = Err(read_refusal(ResumeRefusalV1::Unread));
+    double.rebuilds = queue([unread, unread, unread, Ok(())]);
+    let completed = SuffixOutcomeV1::Completed(sealed(Some(9)));
+    double.suffixes = queue([Err(step(retry())), Ok(completed)]);
+    assert_eq!(resume(&mut double, 4).await, ended(complete()));
 }
 
 #[tokio::test]
@@ -1250,19 +1262,19 @@ async fn a_read_of_a_resume_that_cannot_pass_is_not_repeated() {
     let cases = [
         (
             ResumeRefusalV1::Claim(deleted),
-            MemberOutcomeV1::ClaimEnds(deleted),
+            NoResultV1::ClaimEnds(deleted),
         ),
         (
             ResumeRefusalV1::Claim(corrupt),
-            MemberOutcomeV1::ClaimEnds(corrupt),
+            NoResultV1::ClaimEnds(corrupt),
         ),
-        (ResumeRefusalV1::Stale, MemberOutcomeV1::StaleStopped),
-        (ResumeRefusalV1::Held, MemberOutcomeV1::PoisonedStopped),
+        (ResumeRefusalV1::Stale, NoResultV1::Stale),
+        (ResumeRefusalV1::Held, NoResultV1::Poisoned),
     ];
     for at_receipt in [false, true] {
-        for (refusal, outcome) in cases.clone() {
+        for (refusal, none) in cases {
             let answered = refused_resume(at_receipt, [read_refusal(refusal)]).await;
-            assert_eq!(answered, (outcome, Vec::new(), 1));
+            assert_eq!(answered, (MemberOutcomeV1::NoResult(none), Vec::new(), 1));
         }
     }
 }
@@ -1321,7 +1333,10 @@ async fn a_resume_must_advance_past_the_held_tick() {
 async fn interrupted() -> Vec<u64> {
     let mut double = Double::happy();
     double.chain = Some(Chain::after_admission(Some(5)));
-    assert_eq!(run(&mut double).await.0, MemberOutcomeV1::StaleStopped);
+    assert_eq!(
+        run(&mut double).await.0,
+        MemberOutcomeV1::NoResult(NoResultV1::Stale)
+    );
     double.chain.map(|chain| chain.ticks).unwrap_or_default()
 }
 

@@ -7,8 +7,10 @@ import copy
 import importlib.util
 import os
 import pathlib
+import re
 import subprocess
 import tempfile
+import tomllib
 import unittest
 
 import yaml
@@ -365,7 +367,8 @@ class AsanCiPolicyTests(unittest.TestCase):
     def test_requires_bounded_test_concurrency(self) -> None:
         def remove_test_threads(workflow: dict) -> None:
             step = self.asan_step(workflow)
-            step["run"] = step["run"].replace("  --test-threads 2\n", "")
+            self.assertIn("  --test-threads 4\n", step["run"])
+            step["run"] = step["run"].replace("  --test-threads 4\n", "")
 
         self.assert_rejected(remove_test_threads)
 
@@ -576,7 +579,7 @@ class AsanCiPolicyTests(unittest.TestCase):
         def ignore_missing_archive(workflow: dict) -> None:
             upload = next(
                 step for step in workflow["jobs"]["asan-build"]["steps"]
-                if step.get("name") == "Upload ASan test archive"
+                if step.get("name") == "Upload ASan remainder-1 archive"
             )
             upload["with"]["if-no-files-found"] = "ignore"
 
@@ -586,7 +589,7 @@ class AsanCiPolicyTests(unittest.TestCase):
         def shorten_retention(workflow: dict) -> None:
             upload = next(
                 step for step in workflow["jobs"]["asan-build"]["steps"]
-                if step.get("name") == "Upload ASan test archive"
+                if step.get("name") == "Upload ASan remainder-1 archive"
             )
             upload["with"]["retention-days"] = 1
 
@@ -596,7 +599,7 @@ class AsanCiPolicyTests(unittest.TestCase):
         def keep_stale_archive(workflow: dict) -> None:
             upload = next(
                 step for step in workflow["jobs"]["asan-build"]["steps"]
-                if step.get("name") == "Upload ASan test archive"
+                if step.get("name") == "Upload ASan remainder-1 archive"
             )
             upload["with"]["overwrite"] = False
 
@@ -627,7 +630,9 @@ class AsanCiPolicyTests(unittest.TestCase):
 
     def test_requires_exact_shard_filtersets(self) -> None:
         for old, new in (
-            ("not package(pos-conformance)", "all()"),
+            ("    run_asan_partition\n", "    run_asan_partition -E 'test(=none)'\n"),
+            ("    run_asan_partition\n", "    run_asan_partition --partition slice:1/2\n"),
+            ("asan-${ASAN_SHARD}-tests", "asan-remainder-1-tests"),
             (
                 "binary_id(pos-conformance::moat_proof_public)",
                 "binary_id(pos-conformance::moat_proof_public) & test(=none)",
@@ -745,10 +750,9 @@ class AsanCiPolicyTests(unittest.TestCase):
     def test_rejects_newline_between_rustflags_and_cargo(self) -> None:
         def insert_newline(workflow: dict) -> None:
             step = self.build_step(workflow)
-            step["run"] = step["run"].replace(
-                'RUSTFLAGS="-Z sanitizer=address" \\\n  cargo',
-                'RUSTFLAGS="-Z sanitizer=address"\n  cargo',
-            )
+            joined = 'RUSTFLAGS="-Z sanitizer=address" \\\n    cargo'
+            self.assertIn(joined, step["run"])
+            step["run"] = step["run"].replace(joined, joined.replace(" \\\n", "\n"))
 
         self.assert_rejected(insert_newline)
 
@@ -1002,8 +1006,7 @@ class AsanCiPolicyTests(unittest.TestCase):
              "if true; then\n  nextest_args+="),
             ('if [[ "${conformance}" == true ]]; then', "if false; then"),
             ('conformance="${ASAN_CONFORMANCE}"\n', 'conformance="false"\n'),
-            ("    run_asan_partition -E 'not package(pos-conformance)' \\\n      --partition slice:2/2",
-             "    run_conformance_partition -E 'not package(pos-conformance)' \\\n      --partition slice:2/2"),
+            ("    run_asan_partition\n", "    run_conformance_partition\n"),
         ):
             with self.subTest(old=old):
                 def change(workflow: dict, before: str = old, after: str = new) -> None:
@@ -1056,6 +1059,114 @@ class AsanCiPolicyTests(unittest.TestCase):
             ]
             return recorded, completed.stdout
 
+    def build_archives(self, packages: str) -> list[tuple[str, str]]:
+        """Run the exact build command with a recording cargo stub."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            tools = root / "bin"
+            tools.mkdir()
+            calls = root / "calls"
+            (tools / "cargo").write_text(
+                "#!/usr/bin/env bash\n"
+                'printf \'%s\\n\' "$@" --end-- >> "${CALLS}"\n',
+                encoding="utf-8",
+            )
+            (tools / "cargo").chmod(0o755)
+            (root / "asan-link.lock").touch()
+            subprocess.run(
+                ["bash", "-e", "-c", self.build_step(self.workflow)["run"]],
+                env=dict(
+                    os.environ,
+                    PATH=f"{tools}:{os.environ['PATH']}",
+                    CALLS=str(calls),
+                    RUNNER_TEMP=str(root),
+                    CARGO_PACKAGES=packages,
+                ),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            recorded = [
+                call.strip("\n").split("\n")
+                for call in calls.read_text(encoding="utf-8").split("--end--\n")
+                if call.strip("\n")
+            ]
+        return [
+            (
+                pathlib.Path(call[call.index("--archive-file") + 1]).name,
+                call[call.index("-E") + 1],
+            )
+            for call in recorded
+        ]
+
+    @staticmethod
+    def selects(filterset: str, package: str) -> bool:
+        """Evaluate a filterset made only of package(), not, & and |."""
+        expression = re.sub(
+            r"package\(([\w-]+)\)",
+            lambda match: str(match[1] == package),
+            filterset,
+        ).replace("&", " and ").replace("|", " or ")
+        if re.sub(r"True|False|not|and|or|[() ]", "", expression):
+            raise AssertionError(f"unsupported filterset: {filterset}")
+        return eval(expression, {"__builtins__": {}})
+
+    def test_every_package_runs_in_exactly_one_shard_archive(self) -> None:
+        archives = self.build_archives("--workspace")
+        self.assertEqual(
+            [name for name, _ in archives],
+            [f"asan-{shard}-tests.tar.zst" for shard in CHECKER.REMAINDER_SHARDS],
+        )
+        manifests = [*ROOT.glob("apps/*/Cargo.toml"), *ROOT.glob("crates/*/Cargo.toml"),
+                     *ROOT.glob("plugins/*/Cargo.toml")]
+        packages = {
+            tomllib.loads(path.read_text(encoding="utf-8"))["package"]["name"]
+            for path in manifests
+        }
+        self.assertIn("pos-conformance", packages)
+        for package in sorted(packages | {"a-package-added-later"}):
+            with self.subTest(package=package):
+                hits = [self.selects(filterset, package) for _, filterset in archives]
+                expected = 0 if package == "pos-conformance" else 1
+                self.assertEqual(sum(hits), expected)
+        for shard, (_, filterset) in zip(CHECKER.REMAINDER_SHARDS, archives):
+            with self.subTest(shard=shard):
+                self.assertTrue(any(self.selects(filterset, name) for name in packages))
+        for name in re.findall(r"package\(([\w-]+)\)", archives[0][1]):
+            self.assertIn(name, packages)
+
+    def test_rejects_overlapping_or_partial_remainder_archives(self) -> None:
+        for old, new in (
+            ("not (${first}) & not", "not"),
+            ('"not (${first}) & not package(pos-conformance)"', '"${first}"'),
+            (" | package(pos-store)'", "'"),
+            ('archive_remainder remainder-2 "not', ': "not'),
+        ):
+            with self.subTest(old=old):
+                def change(workflow: dict, before: str = old, after: str = new) -> None:
+                    step = self.build_step(workflow)
+                    self.assertIn(before, step["run"])
+                    step["run"] = step["run"].replace(before, after, 1)
+
+                self.assert_rejected(change)
+
+    def test_rejects_both_shards_downloading_one_archive(self) -> None:
+        def share_archive(workflow: dict) -> None:
+            for step in self.archive_download_steps(workflow):
+                step["with"] = {**step["with"], "name": "asan-nextest-archive-remainder-1"}
+
+        self.assert_rejected(share_archive)
+
+    def test_each_remainder_shard_runs_its_own_whole_archive(self) -> None:
+        for shard in CHECKER.REMAINDER_SHARDS:
+            with self.subTest(shard=shard):
+                calls, _ = self.run_shard(shard, "--workspace", conformance=True)
+                run = next(call for call in calls if call[0] == "cargo")
+                archive = run[run.index("--archive-file") + 1]
+                self.assertTrue(archive.endswith(f"/asan-{shard}-tests.tar.zst"))
+                self.assertNotIn("-E", run)
+                self.assertNotIn("--partition", run)
+
     def test_shard_partitions_follow_the_package_scope(self) -> None:
         conformance_only = (
             "bundle-coverage", "bundle-public-1", "bundle-public-2", "moat-proof",
@@ -1087,7 +1198,6 @@ class AsanCiPolicyTests(unittest.TestCase):
                     self.assertIn("pos-conformance is not in the affected packages", output)
                 else:
                     self.assertEqual(len(cargo), 1)
-                    self.assertIn("not package(pos-conformance)", cargo[0])
                     self.assertIn("--no-tests=pass", cargo[0])
                 self.assertEqual(calls[-1][0], "python")
 

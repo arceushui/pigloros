@@ -262,6 +262,18 @@ const fn source_refusal(error: CommitSourcesErrorV1) -> PlanRebuildErrorV1 {
     }
 }
 
+/// The room and parent sources of the claim and the Tick its parent cut ends.
+fn load_cut_sources(
+    host: &mut ErasureExecutionHostV1,
+    record: &ClaimRecordV1,
+) -> Result<(CommitSourcesV1, u64), PlanRebuildErrorV1> {
+    load_commit_sources(host, &record.scenario_room, &record.parent_cut)
+        .map_err(source_refusal)
+        .and_then(|sources| {
+            parent_cut_tick(host, &record.parent_cut).map(|cut_tick| (sources, cut_tick))
+        })
+}
+
 /// The Tick the claim's parent cut ends.
 fn parent_cut_tick(
     host: &mut ErasureExecutionHostV1,
@@ -273,7 +285,7 @@ fn parent_cut_tick(
         .map_err(|error| source_refusal(CommitSourcesErrorV1::Parent(error)))
         .and_then(|found| match found {
             FactualCutV1::Boundary { cut_tick } => Ok(cut_tick),
-            // The commit admits no cut inside a Tick.
+            // The engine's admission refuses a cut inside a Tick.
             FactualCutV1::MidTick { .. } => Err(PlanRebuildErrorV1::Answer(INTERNAL)),
         })
 }
@@ -316,9 +328,7 @@ pub fn rebuild_member_plan(
 ) -> Result<RebuiltMemberV1, PlanRebuildErrorV1> {
     let record = claim.record;
     let content = load_claim_content(host, claim.entity, record).map_err(content_refusal)?;
-    let sources = load_commit_sources(host, &record.scenario_room, &record.parent_cut)
-        .map_err(source_refusal)?;
-    let cut_tick = parent_cut_tick(host, &record.parent_cut)?;
+    let (sources, cut_tick) = load_cut_sources(host, record)?;
     checked_member(
         claim,
         member,
@@ -368,8 +378,8 @@ const fn authority_answer(error: ConsentAuthorityErrorV1) -> ResumeRefusalV1 {
     }
 }
 
-/// A lost room ends the claim; only the Fork and parent reads say that an
-/// input is erased.
+/// A lost room ends the claim; only the Fork, parent and content reads say
+/// that an input is erased.
 const fn room_resume(error: RoomSourcesErrorV1) -> ResumeRefusalV1 {
     match error {
         RoomSourcesErrorV1::NotFound | RoomSourcesErrorV1::Unreadable => CORRUPT,
@@ -379,9 +389,13 @@ const fn room_resume(error: RoomSourcesErrorV1) -> ResumeRefusalV1 {
     }
 }
 
-/// A content record that reads keeps the answer of an ordinary rebuild.
-const fn content_resume(error: PlanRebuildErrorV1) -> ResumeRefusalV1 {
-    match error {
+/// An erased content record ends the claim, so that no result is written; any
+/// other refusal is answered as in an ordinary rebuild.
+const fn content_resume(error: InterventionValuesErrorV1) -> ResumeRefusalV1 {
+    if matches!(error, InterventionValuesErrorV1::Erased) {
+        return ResumeRefusalV1::Claim(ClaimEndV1::InputDeleted);
+    }
+    match content_refusal(error) {
         PlanRebuildErrorV1::Answer(answer) => ResumeRefusalV1::Member(answer),
         PlanRebuildErrorV1::Host(error) => read_answer(refusal_of(error)),
         PlanRebuildErrorV1::Authority(error) => authority_answer(error),
@@ -450,8 +464,8 @@ pub fn reload_receipt(
 ///
 /// # Errors
 /// In read order: an erased Fork or parent, a generation record that is lost or
-/// does not fit the claim, a lost room, the content record, then the pre-Fork
-/// check of [`rebuild_member_plan`]. A read that failed on a poisoned host is
+/// does not fit the claim, a lost room, the content record, which ends the
+/// claim when erased, then the pre-Fork check of [`rebuild_member_plan`]. A read that failed on a poisoned host is
 /// [`ResumeRefusalV1::Held`].
 pub fn rebuild_committed_member_plan(
     host: &mut ErasureExecutionHostV1,
@@ -478,8 +492,7 @@ fn committed_rebuild(
     let committed = committed_frontier(host, claim, at)?;
     let cut_tick = committed_cut_tick(claim, member, committed.suffix_binding).ok_or(CORRUPT)?;
     let room = load_room_sources(host, &record.scenario_room).map_err(room_resume)?;
-    let content = load_claim_content(host, claim.entity, record)
-        .map_err(|error| content_resume(content_refusal(error)))?;
+    let content = load_claim_content(host, claim.entity, record).map_err(content_resume)?;
     if stored_member(&content, member).map(|stored| stored.plan_digest)
         != Some(committed.plan_digest)
     {

@@ -197,26 +197,29 @@ pub enum MemberOutcomeV1 {
         /// The current member's result record.
         result: MemberResultV1,
     },
-    /// A read of a committed member kept failing: nothing is written, and a
-    /// later start resumes it.
+    /// The run has no result, and writes nothing itself.
+    NoResult(NoResultV1),
+}
+
+/// Why a member run has no result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NoResultV1 {
+    /// A read of a committed member kept failing: a later start resumes it.
     Unread,
     /// The claim ends with its host terminal marker only.
     ClaimEnds(ClaimEndV1),
-    /// The store's mode binding is stale: write nothing and stop the process.
-    StaleStopped,
-    /// The host is poisoned or the consent read authority is fenced: write
-    /// nothing and stop every member.
-    PoisonedStopped,
+    /// The store's mode binding is stale: stop the process.
+    Stale,
+    /// The host is poisoned or the consent read authority is fenced: stop
+    /// every member.
+    Poisoned,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Exit {
     End(FailureAnswerV1),
     Consent(ConsentStopV1),
-    Claim(ClaimEndV1),
-    Unread,
-    Stale,
-    Poisoned,
+    NoResult(NoResultV1),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -235,11 +238,14 @@ enum Decision {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Failure {
     Step(StepFailureV1),
-    Consent(ConsentStopV1),
-    Poisoned,
-    End(FailureAnswerV1),
-    Claim(ClaimEndV1),
     Unread,
+    Exit(Exit),
+}
+
+const POISONED: Failure = Failure::Exit(Exit::NoResult(NoResultV1::Poisoned));
+
+const fn ends(answer: FailureAnswerV1) -> Failure {
+    Failure::Exit(Exit::End(answer))
 }
 
 #[derive(Clone, Copy)]
@@ -283,7 +289,7 @@ const fn confine(step: StepFailureV1, scope: Scope) -> Failure {
     if scope.allows(step) {
         Failure::Step(step)
     } else {
-        Failure::End(INTERNAL)
+        ends(INTERNAL)
     }
 }
 
@@ -326,8 +332,8 @@ fn guard_step(
     pending: Option<CounterfactualPendingCommitV1>,
 ) -> Result<StepFailureV1, Failure> {
     match failure {
-        GuardFailureV1::Consent(cause) => Err(Failure::Consent(cause)),
-        GuardFailureV1::Held => Err(Failure::Poisoned),
+        GuardFailureV1::Consent(cause) => Err(Failure::Exit(Exit::Consent(cause))),
+        GuardFailureV1::Held => Err(POISONED),
         GuardFailureV1::Step(step) => Ok(step),
         refused => Ok(refused_step(refused, pending)),
     }
@@ -350,11 +356,11 @@ fn plain(failure: GuardFailureV1) -> Failure {
 
 const fn read_failure(refusal: ResumeRefusalV1) -> Failure {
     match refusal {
-        ResumeRefusalV1::Member(answer) => Failure::End(answer),
-        ResumeRefusalV1::Claim(end) => Failure::Claim(end),
+        ResumeRefusalV1::Member(answer) => ends(answer),
+        ResumeRefusalV1::Claim(end) => Failure::Exit(Exit::NoResult(NoResultV1::ClaimEnds(end))),
         ResumeRefusalV1::Unread => Failure::Unread,
         ResumeRefusalV1::Stale => Failure::Step(StepFailureV1::StaleStop),
-        ResumeRefusalV1::Held => Failure::Poisoned,
+        ResumeRefusalV1::Held => POISONED,
     }
 }
 
@@ -389,6 +395,8 @@ fn checked<S>(read: GuardedReadV1<S>, restarted: bool) -> Result<GuardedReadV1<S
 struct Ctl<'a, B> {
     backoff: &'a mut B,
     ledger: AttemptLedgerV1,
+    /// The repeats of failed resume reads, which the steps do not share.
+    reads: AttemptLedgerV1,
     repeats: u32,
     attempts: u32,
     claim: Ulid,
@@ -411,7 +419,7 @@ impl<B: BackoffV1> Ctl<'_, B> {
             NextStepV1::ResolveAgain(pending) => {
                 self.pause(Decision::Flow(Flow::Resolve(pending))).await
             }
-            NextStepV1::Stop => Decision::Flow(Flow::Exit(Exit::Stale)),
+            NextStepV1::Stop => Decision::Flow(Flow::Exit(Exit::NoResult(NoResultV1::Stale))),
             NextStepV1::End(answer) => Decision::Flow(Flow::Exit(Exit::End(answer))),
         }
     }
@@ -419,10 +427,10 @@ impl<B: BackoffV1> Ctl<'_, B> {
     /// Repeat a failed read within the bound, then write nothing.
     async fn read_again(&mut self) -> Decision {
         let retry = StepFailureV1::Retry { then: INTERNAL };
-        if next_step(retry, &mut self.ledger) == NextStepV1::RepeatStep {
+        if next_step(retry, &mut self.reads) == NextStepV1::RepeatStep {
             self.pause(Decision::Again).await
         } else {
-            Decision::Flow(Flow::Exit(Exit::Unread))
+            Decision::Flow(Flow::Exit(Exit::NoResult(NoResultV1::Unread)))
         }
     }
 
@@ -430,10 +438,7 @@ impl<B: BackoffV1> Ctl<'_, B> {
         match failure {
             Failure::Step(step) => self.decide(step).await,
             Failure::Unread => self.read_again().await,
-            Failure::Consent(cause) => Decision::Flow(Flow::Exit(Exit::Consent(cause))),
-            Failure::Poisoned => Decision::Flow(Flow::Exit(Exit::Poisoned)),
-            Failure::End(answer) => Decision::Flow(Flow::Exit(Exit::End(answer))),
-            Failure::Claim(end) => Decision::Flow(Flow::Exit(Exit::Claim(end))),
+            Failure::Exit(exit) => Decision::Flow(Flow::Exit(exit)),
         }
     }
 
@@ -503,7 +508,7 @@ async fn creation_failure_of<P: MemberPortsV1>(
     let poisoned = error == ErasureHostErrorV1::RecoveryUnavailable && ports.host_poisoned().await;
     match creation_failure(error, || poisoned) {
         WorkerFailureV1::Step(step) => confine(step, PLAIN),
-        WorkerFailureV1::PoisonedStop => Failure::Poisoned,
+        WorkerFailureV1::PoisonedStop => POISONED,
     }
 }
 
@@ -518,7 +523,7 @@ async fn fork_call<P: MemberPortsV1>(ports: &mut P) -> Result<Ulid, Failure> {
 async fn refusal_failure<P: MemberPortsV1>(ports: &mut P, refusal: ForkRefusalV1) -> Failure {
     match refusal {
         ForkRefusalV1::Guard(failure) => plain(failure),
-        ForkRefusalV1::Check(answer) => Failure::End(answer),
+        ForkRefusalV1::Check(answer) => ends(answer),
         ForkRefusalV1::Create(error) => creation_failure_of(ports, error).await,
     }
 }
@@ -572,6 +577,7 @@ impl<'a, P: MemberPortsV1, B: BackoffV1> Run<'a, P, B> {
             ctl: Ctl {
                 backoff,
                 ledger: AttemptLedgerV1::default(),
+                reads: AttemptLedgerV1::default(),
                 repeats: 0,
                 attempts: 0,
                 claim,
@@ -628,10 +634,7 @@ impl<'a, P: MemberPortsV1, B: BackoffV1> Run<'a, P, B> {
                 cause,
                 result: self.ctl.failure_result(cause.failure()),
             },
-            Exit::Claim(end) => MemberOutcomeV1::ClaimEnds(end),
-            Exit::Unread => MemberOutcomeV1::Unread,
-            Exit::Stale => MemberOutcomeV1::StaleStopped,
-            Exit::Poisoned => MemberOutcomeV1::PoisonedStopped,
+            Exit::NoResult(none) => MemberOutcomeV1::NoResult(none),
         }
     }
 

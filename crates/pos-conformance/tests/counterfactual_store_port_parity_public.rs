@@ -10,7 +10,7 @@ use pos_conformance::{
     SuffixInvalidationReasonV1, SuffixInvalidationV1, UnknownEdgePolicyV1,
 };
 use pos_core::{
-    Hash, RecomputationFrontierBytesV1, SuffixInvalidationBytesV1,
+    FrontierSuffixBindingV1, Hash, RecomputationFrontierBytesV1, SuffixInvalidationBytesV1,
     MAX_COUNTERFACTUAL_FRONTIER_BYTES_V1, MAX_COUNTERFACTUAL_INVALIDATION_BYTES_V1,
 };
 
@@ -151,6 +151,11 @@ fn port_reads_conformance_frontier_bytes() -> TestResult {
         port.dependency_graph_digest(),
         Hash::from_bytes(frontier.dependency_graph_digest)
     );
+    let suffix = FrontierSuffixBindingV1 {
+        endogenous_suffix_end_tick: frontier.endogenous_suffix_end_tick,
+        provenance_digest: Hash::from_bytes(frontier.provenance_digest),
+    };
+    assert_eq!(port.suffix_binding(), Some(suffix));
     Ok(())
 }
 

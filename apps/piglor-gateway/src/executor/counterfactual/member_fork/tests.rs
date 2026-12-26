@@ -1,12 +1,10 @@
 use std::sync::Arc;
 
 use pos_conformance::ReplayClaimV1;
-use pos_core::counterfactual_store::test_fixtures::{
-    facts, frontier_frame, hash, hash_field, id_field, uint,
-};
+use pos_core::counterfactual_store::test_fixtures::{facts, frontier_frame};
 use pos_core::{
-    CounterfactualFactsV1, CounterfactualInvalidationOutcomeV1, ErasureRecoveryLimitsV1, Hash,
-    RecomputationFrontierBytesV1, Timeline,
+    CanonicalBytes, CounterfactualFactsV1, CounterfactualInvalidationOutcomeV1, EntityId,
+    ErasureRecoveryLimitsV1, EventDraft, EventId, Kind, RecomputationFrontierBytesV1, Timeline,
 };
 use pos_runtime::{
     ErasureCoordinatorAuthorityV1, ErasureCoordinatorCompositionV1, RegisteredEventSchema,
@@ -20,7 +18,7 @@ use crate::executor::counterfactual::{
         sources::tests::{must, parent, Sources},
         CommitRequestV1,
     },
-    held_member::tests::invalidation_of,
+    held_member::tests::{admission_provenance, invalidation_of, rcf1_fields, Admitted},
     plan_rebuild::tests::{
         ensemble_request, fork_request, installed, seed_tick, store_file, while_closed, Fixture,
     },
@@ -306,41 +304,6 @@ fn an_erased_parent_is_an_erased_input() {
     assert!(erased(&mut fixture, None));
 }
 
-/// The `RCF1` values a resumed rebuild reads.
-struct Admitted {
-    plan: [u8; 32],
-    cut: [u8; 32],
-    suffix_end_tick: u64,
-    provenance: [u8; 32],
-}
-
-/// The admission provenance digest of a claim member, built by hand.
-fn admission_provenance(claim_event_id: Ulid, member: u8) -> [u8; 32] {
-    let material = [claim_event_id.to_bytes().as_slice(), &[member]].concat();
-    let domain = "PiglorOS Gateway CounterfactualAdmissionProvenance v1";
-    blake3::derive_key(domain, &material)
-}
-
-/// The fields of the `RCF1` that binds `admitted`, with empty lists.
-fn rcf1_fields(admitted: &Admitted) -> Vec<Vec<u8>> {
-    vec![
-        id_field([1; 16]),
-        hash_field(Hash::from_bytes(admitted.plan)),
-        hash_field(Hash::from_bytes(admitted.cut)),
-        hash_field(hash(3)),
-        vec![0x80],
-        vec![0x80],
-        vec![0x80],
-        uint(0),
-        uint(0),
-        uint(0),
-        vec![0x80],
-        uint(admitted.suffix_end_tick),
-        hash_field(hash(8)),
-        hash_field(Hash::from_bytes(admitted.provenance)),
-    ]
-}
-
 /// Commit the first generation of `child` under the `RCF1` of `fields`.
 fn commit_generation(
     fixture: &mut Fixture,
@@ -467,9 +430,9 @@ fn a_committed_member_is_resumed_over_sqlite() {
 fn a_resumed_member_does_not_read_its_parents_cut_tick() {
     let (_directory, path) = store_file();
     let mut sources = Sources::on(fork_host(StoreConfig::Sqlite { path: path.clone() }));
-    while_closed(&mut sources, &path, fork_host, |file| seed_tick(file, 7));
+    while_closed(&mut sources, &path, fork_host, |file| seed_tick(file, 3));
     let mut resumable = Resumable::on(committed(sources, fork_request()), |_| {}, 14);
-    assert_eq!(resumable.forked.rebuilt.plan.parent_cut_tick, 7);
+    assert_eq!(resumable.forked.rebuilt.plan.parent_cut_tick, 3);
     while_closed(&mut resumable.fixture.sources, &path, fork_host, |file| {
         let statements = "PRAGMA ignore_check_constraints = ON;
              DROP TRIGGER counterfactual_dependency_commit_ranges_immutable;
@@ -513,11 +476,35 @@ fn the_parent_cut_digest_comes_from_the_frontier() {
     assert_eq!(other.resume(), Err(UNEXPLAINED));
 }
 
+/// Run the statements on the file of a committed `SQLite` member, then resume
+/// generation `generation` of it.
+fn resumed_after(
+    statements: impl FnOnce(&Fixture) -> String,
+    generation: u64,
+) -> Result<ForkedMemberV1, ResumeRefusalV1> {
+    let (_directory, path) = store_file();
+    let sources = Sources::on(fork_host(StoreConfig::Sqlite { path: path.clone() }));
+    let mut resumable = Resumable::on(committed(sources, fork_request()), |_| {}, 14);
+    let statements = statements(&resumable.fixture);
+    while_closed(&mut resumable.fixture.sources, &path, fork_host, |file| {
+        let connection = must(rusqlite::Connection::open(file));
+        must(connection.execute_batch(&statements));
+    });
+    resumable.at.generation = generation;
+    resumable.resume()
+}
+
 #[test]
 fn a_generation_without_a_receipt_is_corrupt() {
+    let statements = |_: &Fixture| "UPDATE counterfactual_forks SET generation = 2".to_owned();
+    assert_eq!(resumed_after(statements, 2), Err(CORRUPT));
+}
+
+#[test]
+fn a_generation_the_fork_does_not_hold_is_unread() {
     let mut resumable = Resumable::changed(|_| {});
     resumable.at.generation = 2;
-    assert_eq!(resumable.resume(), Err(CORRUPT));
+    assert_eq!(resumable.resume(), Err(ResumeRefusalV1::Unread));
 }
 
 #[test]
@@ -538,11 +525,7 @@ fn a_resumed_member_without_its_content_ends() {
     let mut erased = Resumable::changed(|_| {});
     let root = actor_results_root(Ulid::from(0x52_u128));
     erased.fixture.sources.host.freeze_timeline_for_test(root);
-    let deleted = ResumeRefusalV1::Member(FailureAnswerV1::Code {
-        code: FailureCodeV1::InputDeleted,
-        retryable: false,
-    });
-    assert_eq!(erased.resume(), Err(deleted));
+    assert_eq!(erased.resume(), Err(DELETED));
 }
 
 #[test]
@@ -581,17 +564,46 @@ fn a_resumed_member_still_has_its_pre_fork_check() {
 }
 
 #[test]
-fn a_failed_read_that_may_pass_writes_nothing() {
-    let (_directory, path) = store_file();
-    let sources = Sources::on(fork_host(StoreConfig::Sqlite { path: path.clone() }));
-    let mut resumable = Resumable::on(committed(sources, fork_request()), |_| {}, 14);
-    while_closed(&mut resumable.fixture.sources, &path, fork_host, |file| {
-        let statements = "DROP TRIGGER counterfactual_artifacts_immutable;
-             UPDATE counterfactual_artifacts SET artifact_bytes = 7;";
-        let connection = must(rusqlite::Connection::open(file));
-        must(connection.execute_batch(statements));
-    });
-    assert_eq!(resumable.resume(), Err(ResumeRefusalV1::Unread));
+fn a_failed_frontier_or_receipt_read_that_may_pass_writes_nothing() {
+    for statements in [
+        "DROP TRIGGER counterfactual_artifacts_immutable;
+         UPDATE counterfactual_artifacts SET artifact_bytes = 7",
+        "DROP TRIGGER counterfactual_generations_immutable;
+         UPDATE counterfactual_generations SET first_tick = 'x'",
+    ] {
+        let answer = resumed_after(|_| statements.to_owned(), 1);
+        assert_eq!(answer, Err(ResumeRefusalV1::Unread), "{statements}");
+    }
+}
+
+#[test]
+fn a_failed_content_read_that_may_pass_writes_nothing() {
+    let statements = |fixture: &Fixture| {
+        let claim = &fixture.committed.claim;
+        let content = EventId::from_ulid(claim.request_content_ref.event_id);
+        format!("UPDATE events SET wall_time = 'x' WHERE event_id = '{content}'")
+    };
+    assert_eq!(resumed_after(statements, 1), Err(ResumeRefusalV1::Unread));
+}
+
+// The room read is bounded to the room Event type, so an Event of a longer type
+// makes the read itself fail.
+#[test]
+fn a_failed_room_read_that_may_pass_writes_nothing() {
+    for config in [StoreConfig::Memory, StoreConfig::SqliteInMemory] {
+        let mut resumable = Resumable::on(claim_of(config, fork_request()), |_| {}, 14);
+        let draft = EventDraft::new(
+            EntityId::from_ulid(Ulid::from(0x0e_u128)),
+            Kind::new("room.revision.v1.oversized"),
+            CanonicalBytes::from_vec(vec![1]),
+        );
+        let sources = &mut resumable.fixture.sources;
+        {
+            let mut commands = must(sources.host.command_sender());
+            must(commands.append(sources.room_timeline, &[draft]));
+        }
+        assert_eq!(resumable.resume(), Err(ResumeRefusalV1::Unread));
+    }
 }
 
 #[test]
