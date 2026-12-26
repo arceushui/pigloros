@@ -122,7 +122,7 @@ use pos_runtime::counterfactual::coordinator::{
 use pos_runtime::counterfactual::suffix::{
     CounterfactualSuffixErrorV1, CounterfactualSuffixRequestV1, CounterfactualSuffixRunV1,
 };
-use pos_runtime::LocalScheduledAdmissionHostV1;
+use pos_runtime::{LocalScheduledAdmissionHostV1, NoInterventionValuesV1};
 use pos_store::memory::MemoryStore;
 use pos_time::counterfactual::dependency_graph::DependencyGraphBoundsV1;
 use pos_time::counterfactual::prefix_seeded_source::PrefixSeededFrontierSourceV1;
@@ -389,7 +389,12 @@ pub fn replay_recorded_fork_v1(
             };
             let mut coordinator = CounterfactualCoordinatorV1::new(&mut recorded.store);
             coordinator
-                .recompute_suffix(&suffix, &mut stager, &mut GenericForksOnlyV1)
+                .recompute_suffix(
+                    &suffix,
+                    &mut stager,
+                    &NoInterventionValuesV1,
+                    &mut GenericForksOnlyV1,
+                )
                 .map_err(ForkRunErrorV1::Suffix)
                 .and_then(|run| export(coordinator.store(), &recorded.plan, receipt, run))
         })
@@ -619,6 +624,7 @@ fn admit(
                     &HostAuthorityV1,
                     &mut AdmittedFrontierV1(derivation),
                     stager,
+                    &NoInterventionValuesV1,
                     &mut GenericForksOnlyV1,
                 )
                 .map_err(Box::new)
@@ -633,7 +639,12 @@ fn admit(
                 evaluator_identity_digest: fixture.evaluator_identity_digest,
             };
             coordinator
-                .recompute_suffix(&suffix, stager, &mut GenericForksOnlyV1)
+                .recompute_suffix(
+                    &suffix,
+                    stager,
+                    &NoInterventionValuesV1,
+                    &mut GenericForksOnlyV1,
+                )
                 .map_err(ForkRunErrorV1::Suffix)
                 .and_then(|run| export(coordinator.store(), plan, receipt, run))
         })
