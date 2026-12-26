@@ -2,7 +2,10 @@
 //! change together in both transactions, and between them the key file step
 //! takes the key out of its key file.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex, PoisonError,
+};
 
 use super::*;
 
@@ -393,10 +396,15 @@ fn a_driven_erasure_destroys_every_epoch_once_its_key_file_answers() -> TestResu
 fn a_new_erasure_finishes_a_key_that_an_earlier_one_left_pending() -> TestResult {
     let attempted = executor_attempted(person_store()?, Vec::new())?;
     let path = attempted.store.path.clone();
-    let file = key_file(|call| match call {
-        1 => Err(DoesNotFit),
-        _ => Ok(()),
-    });
+    let refusing = Arc::new(AtomicBool::new(true));
+    let file = {
+        let refusing = refusing.clone();
+        key_file(move |_| {
+            (!refusing.load(Ordering::SeqCst))
+                .then_some(())
+                .ok_or(DoesNotFit)
+        })
+    };
     let (mut host, key) = dispatched_with(&attempted, &file)?;
     assert_eq!(
         executor().execute(&key, &mut host),
@@ -410,8 +418,18 @@ fn a_new_erasure_finishes_a_key_that_an_earlier_one_left_pending() -> TestResult
     let case = Case::signed(&rotated, &other_root(), &[revoked.as_str()])?;
     let mut host = attempted.store.host(&case, 4_096)?;
     host.bind_resident_key_file(file.clone());
-    submitted(&mut host, 2, ErasureScopeV1::PrivateSubjectData)?;
     let driver = LocalErasureDriverV1::new(signer_of(rotated_signer(), 2));
+    // The pinned attempt makes no progress while the key file step refuses.
+    let before = retained(&path)?;
+    assert!(matches!(
+        driver.drive(&mut host, attempted.request),
+        Err(_) | Ok(LocalErasureStepV1::Idle)
+    ));
+    assert_eq!(states(&path)?, [(1, pending_under(&key))]);
+    assert_eq!(retained(&path)?, before);
+    let asked = file.removed().len();
+    refusing.store(false, Ordering::SeqCst);
+    submitted(&mut host, 2, ErasureScopeV1::PrivateSubjectData)?;
     let receipt = finalized(driver.drive(&mut host, request_of(2)?)?)?;
     let mut keys = Vec::new();
     for acknowledgement in receipt.acknowledgements() {
@@ -422,10 +440,10 @@ fn a_new_erasure_finishes_a_key_that_an_earlier_one_left_pending() -> TestResult
     assert_eq!(keys, [ErasureAcknowledgementOutcomeV1::Acknowledged]);
     assert_eq!(states(&path)?, [(1, Destroyed)]);
     let removed = file.removed();
-    assert_eq!(removed.len(), 2);
-    assert_eq!(removed[1], removed[0]);
+    assert_eq!(removed.len(), asked + 1);
+    assert_eq!(removed[asked], removed[0]);
     assert_eq!(
-        removed[1].erasure.map(|(identity, _)| identity.request),
+        removed[asked].erasure.map(|(identity, _)| identity.request),
         Some(attempted.request)
     );
     // The key is destroyed under the first command's authorization.
@@ -476,5 +494,32 @@ fn a_key_that_a_start_made_pending_is_finished_by_the_command() -> TestResult {
         attempted.store.elo1(&destroyed)?.effect_digest,
         ErasureReferenceV1::from_digest(*receipt.as_bytes())
     );
+    Ok(())
+}
+
+#[test]
+fn the_host_changes_no_person_record_alone() -> TestResult {
+    let attempted = executor_attempted(person_store()?, Vec::new())?;
+    let path = attempted.store.path.clone();
+    let mut host = attempted.dispatched()?;
+    let timeline = erasure_host_timeline()?;
+    let destruction = subject_key_destruction(Hash::from_bytes([0x77; 32]))?;
+    assert_eq!(
+        host.command_sender()?
+            .begin_key_registry_destruction(timeline, destruction)
+            .map(drop),
+        Err(ErasureHostErrorV1::AdapterFailure)
+    );
+    assert_eq!(
+        host.command_sender()?
+            .complete_key_registry_destruction(
+                timeline,
+                destruction,
+                deletion_receipt(&destruction)
+            )
+            .map(drop),
+        Err(ErasureHostErrorV1::AdapterFailure)
+    );
+    assert_eq!(states(&path)?, [(1, Active)]);
     Ok(())
 }

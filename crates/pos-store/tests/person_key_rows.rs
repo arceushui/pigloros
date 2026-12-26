@@ -447,9 +447,12 @@ fn a_record_in_another_state_than_its_row_is_damage() -> TestResult {
     for (name, mut store) in stores()? {
         assigned(&mut *store)?;
         let request = KeyDestructionRequestV1::new(identity(PERSON, 1)?, hash(1), hash(5));
-        store.begin_key_registry_destruction(request)?;
+        let mut behind = registry(&*store)?;
+        behind.begin_key_destruction(request)?;
+        store.save_key_registry(&behind)?;
         assert_damaged(&mut *store, name)?;
-        store.complete_key_registry_destruction(request, deletion_receipt(&request))?;
+        behind.complete_key_destruction(request, deletion_receipt(&request))?;
+        store.save_key_registry(&behind)?;
         assert_damaged(&mut *store, name)?;
     }
     Ok(())

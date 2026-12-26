@@ -16,7 +16,7 @@ use super::{
     immediate_begin_sql, SqliteSchemaColumn, SqliteSchemaTable, SqliteStore,
 };
 use crate::resident_keys::person::{
-    complete_row, registry_failure, stored_registry, ResidentRegistryV1,
+    complete_row, ensure_no_row, registry_failure, stored_registry, ResidentRegistryV1,
 };
 use crate::resident_keys::{ResidentHostV1, ResidentRecordsV1};
 
@@ -246,6 +246,14 @@ impl SqliteStore {
 
     fn resident_reading(&mut self) -> Option<WallTime> {
         self.clock.now().ok()
+    }
+
+    /// Refuses a change of the record alone for a person key that has a row.
+    pub(super) fn ensure_no_resident_person_row(
+        &self,
+        identity: KeyIdentityV1,
+    ) -> Result<(), CoreError> {
+        ensure_no_row(&SqliteResidentRecords(&self.conn), identity)
     }
 
     /// Record a person key's row as destroyed in the caller's transaction.

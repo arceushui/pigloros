@@ -289,6 +289,19 @@ pub(crate) fn row_of(
     })
 }
 
+/// Refuses a change of the record alone for a person key that has a row.
+pub(crate) fn ensure_no_row(
+    records: &impl ResidentRecordsV1,
+    identity: KeyIdentityV1,
+) -> Result<(), CoreError> {
+    match row_of(records, identity) {
+        Ok(None) => Ok(()),
+        _ => Err(CoreError::Storage(
+            "a person key is destroyed only together with its row".to_owned(),
+        )),
+    }
+}
+
 /// The erasure that a person key's reason names, with the time of its freeze.
 fn reason_erasure(
     records: &impl ResidentRecordsV1,
@@ -328,7 +341,9 @@ pub(crate) fn begin_erasure(
     if row.state == ResidentKeyStateV1::Active {
         begin_destruction(records, host, registry, row.key_id, destruction)?;
     }
-    let key = person_key(records, &registry.registry()?, row.key_id)?;
+    let key = registry
+        .registry()
+        .and_then(|next| person_key(records, &next, row.key_id))?;
     let ResidentPersonRecordStateV1::DestructionPending(held) = key.state else {
         return Err(ResidentKeyStoreErrorV1::BackwardState);
     };

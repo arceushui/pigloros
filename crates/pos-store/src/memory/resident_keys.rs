@@ -10,7 +10,9 @@ use pos_core::{
 };
 
 use super::MemoryStore;
-use crate::resident_keys::person::{complete_row, stored_registry, ResidentRegistryV1};
+use crate::resident_keys::person::{
+    complete_row, ensure_no_row, stored_registry, ResidentRegistryV1,
+};
 use crate::resident_keys::{ResidentHostV1, ResidentRecordsV1};
 
 /// Every resident key record of one adapter instance, by kind and key.
@@ -186,6 +188,14 @@ impl MemoryStore {
 }
 
 impl MemoryStore {
+    /// Refuses a change of the record alone for a person key that has a row.
+    pub(super) fn ensure_no_resident_person_row(
+        &self,
+        identity: KeyIdentityV1,
+    ) -> Result<(), CoreError> {
+        ensure_no_row(&self.resident_records, identity)
+    }
+
     /// The resident records with a person key's row recorded as destroyed.
     pub(super) fn resident_person_row_completed(
         &self,

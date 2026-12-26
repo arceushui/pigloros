@@ -5521,7 +5521,8 @@ impl ErasureCommandSenderV1<'_> {
     /// ledger Timeline's protected-effect fence.
     ///
     /// # Errors
-    /// Returns only payload-free host errors.
+    /// Returns only payload-free host errors. A person key that has a resident
+    /// key row is refused: it changes only together with that row.
     pub fn begin_key_registry_destruction(
         &mut self,
         timeline: TimelineId,
@@ -5539,7 +5540,8 @@ impl ErasureCommandSenderV1<'_> {
     /// protected-effect fence.
     ///
     /// # Errors
-    /// Returns only payload-free host errors.
+    /// Returns only payload-free host errors. A person key that has a resident
+    /// key row is refused.
     pub fn complete_key_registry_destruction(
         &mut self,
         timeline: TimelineId,

@@ -964,7 +964,9 @@ pub struct ResidentPersonKeyRemovalV1 {
     pub key_id: [u8; 16],
     pub person: EntityId,
     /// The erasure that the row's reason names, with the time of its freeze.
-    /// None if the reason is a log entry, which already names the key.
+    /// None if the reason is a log entry, which named the key before. A step
+    /// that succeeds then promises only that the key is out of the file and
+    /// out of memory.
     pub erasure: Option<(ResidentErasureIdentityV1, WallTime)>,
 }
 
@@ -1043,10 +1045,16 @@ pub trait ResidentKeyFilePortV1: Send + Sync {
     /// Write the key file without the key and with its log entry, and wipe
     /// the key from memory.
     ///
-    /// Success promises that the key is out of the key file, that the entry
-    /// is in the log, that both are durable and that the key is wiped from
-    /// memory. It does not promise that the copy is confirmed. A repeat
-    /// succeeds the same way, also for a key that the file no longer holds.
+    /// Success promises that the key is durably out of the key file and wiped
+    /// from memory. For a removal that names an erasure it also promises that
+    /// the erasure's entry is durably in the log. It never promises that the
+    /// copy is confirmed. A repeat succeeds the same way, also for a key that
+    /// the file no longer holds.
+    ///
+    /// The host calls this inside one store command, with the erasure fence
+    /// held. An implementation must not call the store or the erasure gate,
+    /// or wait for anyone who does, and nobody may hold the key file holder's
+    /// lock across a store command.
     ///
     /// # Errors
     /// Returns [`ResidentKeyRemovalErrorV1`].

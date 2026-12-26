@@ -336,3 +336,89 @@ fn a_damaged_freeze_time_begins_no_person_key() -> TestResult {
     assert_eq!(registry.pending_destruction_requests().count(), 0);
     Ok(())
 }
+
+fn refused<T>(answered: &Result<T, pos_core::CoreError>) -> bool {
+    matches!(
+        answered,
+        Err(pos_core::CoreError::Storage(message))
+            if message == "a person key is destroyed only together with its row"
+    )
+}
+
+/// The registry port changes no record of a person key that has a row, and
+/// destroys another key as before.
+fn check_the_record_never_changes_alone<S: PersonStore>(store: S, clock: &SetClock) -> TestResult {
+    let store = assigned(store)?;
+    let person = identity(PERSON, 1)?;
+    let destruction = KeyDestructionRequestV1::new(person, MATERIAL, AUTHORIZATION);
+    let receipt = deletion_receipt(&destruction);
+    let change_alone = || {
+        let mut store = store.borrow_mut();
+        let begun = store.begin_key_registry_destruction(destruction);
+        let completed = store.complete_key_registry_destruction(destruction, receipt);
+        refused(&begun) && refused(&completed)
+    };
+    assert!(change_alone());
+    let active = (
+        ResidentKeyStateV1::Active,
+        ResidentPersonRecordStateV1::Active,
+    );
+    assert_eq!(states(&store)?, active);
+    let local = private(PERSON, 1)?;
+    clock.set(10);
+    frozen(&store, &local)?;
+    begin(&store, person, &local, AUTHORIZATION)?;
+    assert!(change_alone());
+    let pending = (
+        ResidentKeyStateV1::DestructionPending,
+        ResidentPersonRecordStateV1::DestructionPending(AUTHORIZATION),
+    );
+    assert_eq!(states(&store)?, pending);
+    let other = identity(0x44, 1)?;
+    let material = Hash::from_bytes([2; 32]);
+    let destruction = KeyDestructionRequestV1::new(other, material, AUTHORIZATION);
+    let mut registry = store.borrow().load_key_registry()?.ok_or("no registry")?;
+    registry.register_key(KeyRegistrationV1::new(other, material, None))?;
+    let mut store = store.borrow_mut();
+    store.save_key_registry(&registry)?;
+    store.begin_key_registry_destruction(destruction)?;
+    let receipt = deletion_receipt(&destruction);
+    let (_, registry) = store.complete_key_registry_destruction(destruction, receipt)?;
+    assert!(registry.tombstone(other).is_some());
+    Ok(())
+}
+
+#[test]
+fn the_registry_port_changes_no_person_record_alone() -> TestResult {
+    on_both!(check_the_record_never_changes_alone)
+}
+
+/// A damaged row, and a pending key whose registry record is gone, begin
+/// nothing.
+#[test]
+fn a_damaged_row_or_a_missing_record_begins_no_erasure() -> TestResult {
+    let damages = [
+        // Kind 0 holds the key rows.
+        "UPDATE resident_records SET record = X'ff' WHERE kind = 0",
+        "DELETE FROM key_registry",
+    ];
+    for (position, damage) in damages.into_iter().enumerate() {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("store.db");
+        let path = path.to_str().ok_or("non-UTF-8 path")?;
+        let clock = SetClock::default();
+        let store = assigned(SqliteStore::open_with_clock(path, Box::new(clock.clone()))?)?;
+        let identity = identity(PERSON, 1)?;
+        let local = private(PERSON, 1)?;
+        clock.set(10);
+        frozen(&store, &local)?;
+        begin(&store, identity, &local, AUTHORIZATION)?;
+        rusqlite::Connection::open(path)?.execute_batch(damage)?;
+        assert_eq!(
+            begin(&store, identity, &local, AUTHORIZATION),
+            Err(ResidentKeyStoreErrorV1::Damaged),
+            "damage {position}"
+        );
+    }
+    Ok(())
+}
