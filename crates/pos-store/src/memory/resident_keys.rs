@@ -143,12 +143,65 @@ crate::resident_keys::resident_key_store_port!(MemoryStore);
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use pos_core::{
-        ResidentDestructionReasonV1, ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyRowV1,
-        ResidentKeyStateV1, ResidentKeyStorePortV1,
+        EventId, Hash, ResidentDestructionReasonV1, ResidentGrantRefV1, ResidentHolderV1,
+        ResidentKeyAssignmentV1, ResidentKeyRowV1, ResidentKeyStateV1, ResidentKeyStorePortV1,
     };
 
     use super::*;
-    use crate::resident_keys::KEY;
+    use crate::resident_keys::{GRANT_KEY, KEY};
+
+    fn memory_key() -> ResidentKeyAssignmentV1 {
+        ResidentKeyAssignmentV1::Memory {
+            room: EntityId::new(),
+            person: EntityId::new(),
+            grant: ResidentGrantRefV1 {
+                timeline: TimelineId::new(),
+                event: EventId::new(),
+            },
+            grant_digest: Hash::from_bytes([5; 32]),
+        }
+    }
+
+    #[test]
+    fn a_grant_record_answers_for_its_key_alone_and_goes_with_its_row() {
+        let mut store = MemoryStore::new();
+        let memory = memory_key();
+        let read = WallTime::from_micros(0);
+        // A damaged row of another key is not read.
+        assert_eq!(store.resident_records.put(KEY, &[9; 16], &[0xff]), Ok(()));
+        assert_eq!(
+            store.assign_resident_key([1; 16], memory, false, read),
+            Ok(())
+        );
+        let records = |store: &MemoryStore| {
+            store
+                .resident_records
+                .entries(GRANT_KEY)
+                .map(|entries| entries.len())
+        };
+        assert_eq!(records(&store), Ok(1));
+        assert_eq!(store.record_resident_key_lost([1; 16]), Ok(()));
+        assert_eq!(store.erase_resident_key([1; 16]), Ok(()));
+        assert_eq!(records(&store), Ok(0));
+        // A record that names no key id is damage.
+        assert_eq!(
+            store.assign_resident_key([2; 16], memory, false, read),
+            Ok(())
+        );
+        assert_eq!(records(&store), Ok(1));
+        let found = store
+            .resident_records
+            .entries(GRANT_KEY)
+            .unwrap_or_default();
+        for (of_grant, _) in found {
+            let short = store.resident_records.put(GRANT_KEY, &of_grant, &[2; 15]);
+            assert_eq!(short, Ok(()));
+        }
+        assert_eq!(
+            store.assign_resident_key([3; 16], memory, false, read),
+            Err(ResidentKeyStoreErrorV1::Damaged)
+        );
+    }
 
     #[test]
     fn a_person_key_row_does_not_change_alone() {

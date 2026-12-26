@@ -276,6 +276,34 @@ fn a_grant_has_at_most_one_memory_key_that_is_not_destroyed() -> TestResult {
 }
 
 #[test]
+fn an_erased_key_row_leaves_its_grant_free_and_a_later_key_stays() -> TestResult {
+    for (name, mut store) in stores()? {
+        let memory = memory_of(21, 24, 25);
+        let refused = Err(ResidentKeyStoreErrorV1::GrantHasKey);
+        // A refused assignment leaves nothing that takes the grant.
+        assert_eq!(
+            store.assign_resident_key([1; 16], memory, false, WallTime::from_micros(9)),
+            Err(ResidentKeyStoreErrorV1::TimeNotRead),
+            "{name}"
+        );
+        store.assign_resident_key([2; 16], memory, false, UNREAD)?;
+        store.record_resident_key_lost([2; 16])?;
+        store.erase_resident_key([2; 16])?;
+        store.assign_resident_key([3; 16], memory, false, UNREAD)?;
+        // Erasing an older row of the grant keeps the newer key's claim.
+        store.record_resident_key_lost([3; 16])?;
+        store.assign_resident_key([4; 16], memory, false, UNREAD)?;
+        store.erase_resident_key([3; 16])?;
+        assert_eq!(
+            store.assign_resident_key([5; 16], memory, false, UNREAD),
+            refused,
+            "{name}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn a_reason_that_is_not_noted_for_the_key_is_refused() -> TestResult {
     for (name, mut store) in stores()? {
         assign_all(&mut *store)?;
