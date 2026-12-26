@@ -484,6 +484,12 @@ fn the_debug_forms_of_a_start_name_no_key_or_person() -> TestResult {
     let text = format!("{state} {plan:?} {:?}", plan.with_registry);
     assert!(!text.contains(&format!("{:?}", key(2))), "{text}");
     assert!(!text.contains("EntityId"), "{text}");
+    assert_eq!(
+        format!("{plan:?} {:?}", plan.with_registry),
+        "ResidentStartPlanV1 { file: ResidentFileActionsV1 { log: 3, destroy: 4, mark: 1 }, \
+         destroyed: 3, lost: 0, with_registry: 1, revoke: 0, .. } \
+         [ResidentRegistryActionV1 { lost: false, .. }]"
+    );
     Ok(())
 }
 
@@ -613,6 +619,7 @@ fn permissions_of_the_log_are_revoked_again_or_noted_as_withdrawn() -> TestResul
     assert_eq!(revoked_again, [grant(2)]);
     let text = format!("{:?}", plan.revoke);
     assert!(!text.contains("EntityId"), "{text}");
+    assert_eq!(text, "[ResidentRevocationV1 { cause: Revoked, .. }]");
     let withdrawn: Vec<_> = plan
         .store
         .withdrawn
@@ -754,6 +761,32 @@ fn a_start_on_a_new_log_notes_no_permission_of_an_erased_person() -> TestResult 
     let noted: Vec<_> = plan.store.withdrawn.iter().map(|note| note.grant).collect();
     // Grant 3 was withdrawn before the erasure of its person, grant 1 after.
     assert_eq!(noted, [grant(1), grant(2)]);
+    Ok(())
+}
+
+#[test]
+fn a_grant_that_the_log_names_twice_is_asked_about_once_with_its_first_time() -> TestResult {
+    let ran_out = ended(1, 0x66, None, ResidentEndCauseV1::RanOut);
+    let facts = ResidentFileFactsV1 {
+        log: vec![
+            logged(10, revoked(1, 0x66), true),
+            logged(11, ran_out, true),
+        ],
+        ..file()
+    };
+    let read = ResidentFileStateV1::Read(facts.clone());
+    let query = resident_start_query(GATEWAY, &read, None);
+    assert_eq!(query.log_grants.len(), 1);
+    let mut store = store();
+    store.log_grants = vec![ResidentGrantStandingV1::NotHeld];
+    let plan = plan(facts, &store)?;
+    let withdrawn: Vec<_> = plan
+        .store
+        .withdrawn
+        .iter()
+        .map(|note| (note.grant, note.time))
+        .collect();
+    assert_eq!(withdrawn, [(grant(1), at(10))]);
     Ok(())
 }
 

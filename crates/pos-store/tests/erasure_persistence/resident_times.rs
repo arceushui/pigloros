@@ -895,3 +895,75 @@ fn memory_does_not_write_a_freeze_without_its_time() -> TestResult {
     assert_eq!(state.freeze_position(), None);
     Ok(())
 }
+
+/// Store `value`, a `SQLite` literal, as the record of `kind` about `request`.
+fn put_record(
+    raw: &rusqlite::Connection,
+    kind: u8,
+    request: ErasureReferenceV1,
+    value: &str,
+) -> rusqlite::Result<usize> {
+    let insert = format!(
+        "INSERT OR REPLACE INTO resident_records (kind, record_key, record)
+         VALUES (?1, ?2, {value})"
+    );
+    raw.execute(&insert, rusqlite::params![kind, request.digest()])
+}
+
+#[test]
+fn a_freeze_whose_noted_time_cannot_be_read_is_refused() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("resident.sqlite3");
+    let location = path.to_str().ok_or("non-UTF-8 path")?;
+    let store = Rc::new(RefCell::new(SqliteStore::open(location)?));
+    let local = private(40, 41)?;
+    let mut coordinator = submitted(&store, &local)?;
+    let request = local.record.reference();
+    // The record kind of the freeze times is 3.
+    put_record(&rusqlite::Connection::open(&path)?, 3, request, "'text'")?;
+    assert!(coordinator
+        .freeze_inventory(request, &transition())
+        .is_err());
+    assert_eq!(facts(&store)?.erasures, []);
+    Ok(())
+}
+
+#[test]
+fn a_frozen_erasure_with_a_damaged_note_is_damage() -> TestResult {
+    // The record kinds of the freeze times and the logged erasures.
+    for (kind, value) in [(3, "x'ff'"), (6, "'text'")] {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("resident.sqlite3");
+        let location = path.to_str().ok_or("non-UTF-8 path")?;
+        let store = Rc::new(RefCell::new(SqliteStore::open(location)?));
+        let local = private(40, 41)?;
+        frozen(&store, &local)?;
+        let raw = rusqlite::Connection::open(&path)?;
+        put_record(&raw, kind, local.record.reference(), value)?;
+        assert_eq!(
+            facts(&store),
+            Err(ResidentKeyStoreErrorV1::Damaged),
+            "{kind}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_frozen_erasure_without_its_idempotency_record_is_damage() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("resident.sqlite3");
+    let location = path.to_str().ok_or("non-UTF-8 path")?;
+    let store = Rc::new(RefCell::new(SqliteStore::open(location)?));
+    let local = private(40, 41)?;
+    frozen(&store, &local)?;
+    let raw = rusqlite::Connection::open(&path)?;
+    raw.execute_batch("PRAGMA foreign_keys = OFF")?;
+    let removed = raw.execute(
+        "DELETE FROM erasure_evidence WHERE reference_digest = ?1",
+        [local.record.provenance().digest()],
+    )?;
+    assert_eq!(removed, 1);
+    assert_eq!(facts(&store), Err(ResidentKeyStoreErrorV1::Damaged));
+    Ok(())
+}

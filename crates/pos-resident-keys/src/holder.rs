@@ -556,6 +556,11 @@ impl ResidentKeyHolder {
         key_ids: &[[u8; 16]],
         use_keys: impl FnOnce(&ResidentLentKeys) -> T,
     ) -> Result<T> {
+        self.lend(key_ids).map(|lent| use_keys(&lent))
+    }
+
+    /// The keys of [`Self::with_keys`], if they may be lent together.
+    fn lend(&self, key_ids: &[[u8; 16]]) -> Result<ResidentLentKeys> {
         self.usable()?;
         let found: Vec<&ResidentKeyEntryV1> = key_ids
             .iter()
@@ -564,10 +569,10 @@ impl ResidentKeyHolder {
             .collect();
         match found.first().map(|entry| entry.role) {
             Some(role) if found.len() == key_ids.len() && found.iter().all(|e| e.role == role) => {
-                Ok(use_keys(&ResidentLentKeys {
+                Ok(ResidentLentKeys {
                     role,
                     keys: found.iter().map(|entry| entry.key.clone()).collect(),
-                }))
+                })
             }
             _ => Err(ResidentKeyErrorV1::UnknownKey),
         }
