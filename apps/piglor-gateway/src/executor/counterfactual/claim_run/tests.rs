@@ -113,6 +113,10 @@ impl MemberPortsV1 for MemberDouble {
         self.0.fork
     }
 
+    fn fork_child(&self) -> Option<Ulid> {
+        None
+    }
+
     async fn host_poisoned(&mut self) -> bool {
         true
     }

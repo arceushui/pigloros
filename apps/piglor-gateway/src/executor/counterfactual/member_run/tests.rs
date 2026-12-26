@@ -204,6 +204,8 @@ struct Double {
     chain: Option<Chain>,
     poisoned: bool,
     erased: bool,
+    /// The Fork Timeline a step created before it was refused.
+    child: Option<Ulid>,
     calls: Vec<String>,
 }
 
@@ -234,6 +236,7 @@ impl Double {
             chain: None,
             poisoned: false,
             erased: false,
+            child: None,
             calls: Vec::new(),
         }
     }
@@ -252,6 +255,10 @@ impl MemberPortsV1 for Double {
         self.forks
             .pop_front()
             .unwrap_or(Err(ForkRefusalV1::Check(INCOMPLETE)))
+    }
+
+    fn fork_child(&self) -> Option<Ulid> {
+        self.child
     }
 
     async fn host_poisoned(&mut self) -> bool {
@@ -824,6 +831,27 @@ async fn a_consent_stop_before_the_fork_has_no_timeline() {
             result: failed(None, "revoked", false),
         }
     );
+}
+
+#[tokio::test]
+async fn a_fork_step_refused_after_it_created_the_fork_keeps_the_timeline() {
+    let cause = ConsentStopV1::Revoked;
+    let mut double = Double::happy();
+    double.forks = queue([Err(ForkRefusalV1::Guard(GuardFailureV1::Consent(cause)))]);
+    double.child = Some(timeline());
+    let (outcome, _) = run(&mut double).await;
+    let stopped = MemberOutcomeV1::ConsentStopped {
+        cause,
+        result: failed(Some(timeline()), "revoked", false),
+    };
+    assert_eq!(outcome, stopped);
+
+    let mut double = Double::happy();
+    double.forks = queue([Err(ForkRefusalV1::Check(INCOMPLETE))]);
+    double.child = Some(timeline());
+    let (outcome, _) = run(&mut double).await;
+    let kept = failed(Some(timeline()), "counterfactual-incomplete", false);
+    assert_eq!(outcome, ended(kept));
 }
 
 #[tokio::test]

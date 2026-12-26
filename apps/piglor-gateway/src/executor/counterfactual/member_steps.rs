@@ -130,7 +130,7 @@ fn unless_poisoned(host: &mut ErasureExecutionHostV1, answer: GuardFailureV1) ->
 }
 
 /// Run `step` in one lending of the Fork's counterfactual store.
-fn lend<T>(
+pub(super) fn lend<T>(
     host: &mut ErasureExecutionHostV1,
     fork: TimelineId,
     step: impl FnOnce(&mut dyn CounterfactualHostPortsV1) -> Result<T, StepFailureV1>,

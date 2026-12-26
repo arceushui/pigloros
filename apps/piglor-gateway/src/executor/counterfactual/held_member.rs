@@ -249,6 +249,13 @@ pub(super) fn committed_record(
         .and_then(|held| held.map_err(store_refusal))
 }
 
+/// A receipt read whose lost records answer `None`.
+fn kept_receipt(
+    read: Result<Option<CounterfactualGenerationReceiptV1>, CounterfactualStoreErrorV1>,
+) -> Result<Option<CounterfactualGenerationReceiptV1>, CounterfactualStoreErrorV1> {
+    read.or_else(|error| lost_for_good(error).map(|_| None))
+}
+
 /// The receipt of the committed generation `at`, read as
 /// [`committed_record`] reads; `None` when it is lost.
 pub(super) fn committed_receipt(
@@ -260,9 +267,7 @@ pub(super) fn committed_receipt(
     check_erasure(host, parent)
         .and_then(|()| {
             on_fork(host, at.fork, |ports| {
-                ports
-                    .committed_generation_receipt(at)
-                    .or_else(|error| lost_for_good(error).map(|_| None))
+                kept_receipt(ports.committed_generation_receipt(at))
             })
         })
         .and_then(|read| read.map_err(store_refusal))

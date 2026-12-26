@@ -33,7 +33,7 @@ use crate::executor::counterfactual::{
         ResumeStepRefusalV1, SuffixOutcomeV1,
     },
     member_steps::{
-        snapshot::DryRunSnapshotV1, AdmittedMemberV1, MemberHostInputsV1, MemberStepsV1,
+        lend, snapshot::DryRunSnapshotV1, AdmittedMemberV1, MemberHostInputsV1, MemberStepsV1,
     },
     plan_rebuild::{reload_receipt, ResumeRefusalV1},
     records::ClaimRecordV1,
@@ -162,17 +162,23 @@ fn restore_over(
     forked: &ForkedMemberV1,
     registry: &mut PluginRegistry,
 ) -> Result<(), StepFailureV1> {
-    let events = read_prefix(ports, &forked.rebuilt.plan, PREFIX_READ_BOUNDS)?;
-    let ancestry = fork_ancestry_over(ports, forked.timeline_id)?;
-    let segments: Vec<TimelineHistorySegment> = ancestry
-        .iter()
-        .rev()
-        .filter_map(|meta| meta.fork_point)
-        .map(|(timeline, through)| TimelineHistorySegment::new(timeline, through))
-        .collect();
-    registry
-        .restore_driver_state(&segments, &events)
-        .or(Err(REFUSED_HISTORY))
+    read_prefix(ports, &forked.rebuilt.plan, PREFIX_READ_BOUNDS)
+        .and_then(|events| {
+            fork_ancestry_over(ports, forked.timeline_id)
+                .map_err(StepFailureV1::from)
+                .map(|ancestry| (events, ancestry))
+        })
+        .and_then(|(events, ancestry)| {
+            let segments: Vec<TimelineHistorySegment> = ancestry
+                .iter()
+                .rev()
+                .filter_map(|meta| meta.fork_point)
+                .map(|(timeline, through)| TimelineHistorySegment::new(timeline, through))
+                .collect();
+            registry
+                .restore_driver_state(&segments, &events)
+                .or(Err(REFUSED_HISTORY))
+        })
 }
 
 /// Bind the consent gate to `registry` and restore it over the parent prefix.
@@ -188,21 +194,16 @@ fn open_live(
     let gate = Arc::new(ForkConsentGateV1::new(permitted(actor, participants)));
     let mut registry = registry.with_consent_gate(Arc::<ForkConsentGateV1>::clone(&gate));
     let fork = forked.timeline_id;
-    host.command_sender()
-        .and_then(|mut commands| {
-            commands.with_counterfactual_store(fork, |ports| {
-                restore_over(ports, &forked, &mut registry)
-            })
-        })
-        .map_err(GuardFailureV1::Lending)
-        .and_then(|restored| restored.map_err(GuardFailureV1::Step))
-        .map(|()| LiveMemberV1 {
-            forked,
-            inputs,
-            registry,
-            gate,
-            receipt: None,
-        })
+    lend(host, fork, |ports| {
+        restore_over(ports, &forked, &mut registry)
+    })
+    .map(|()| LiveMemberV1 {
+        forked,
+        inputs,
+        registry,
+        gate,
+        receipt: None,
+    })
 }
 
 /// Keep the receipt of an admission for the suffix steps.
@@ -222,6 +223,7 @@ pub struct GatewayMemberPortsV1<'a> {
     claim: Arc<StoredClaimV1>,
     member: u8,
     committed: Option<ForkGenerationV1>,
+    child: Arc<Mutex<Option<TimelineId>>>,
     room: ClaimRoomV1,
     setup: Arc<MemberRunSetupV1>,
     live: Arc<Mutex<Option<LiveMemberV1>>>,
@@ -231,14 +233,16 @@ impl<'a> GatewayMemberPortsV1<'a> {
     /// The ports of member `member` of `claim`.
     ///
     /// `committed` is the generation the member committed before, which
-    /// [`MemberPortsV1::rebuild_step`] needs, and `room` holds the claim's
-    /// participants once read.
+    /// [`MemberPortsV1::rebuild_step`] needs, `child` is its Fork Timeline
+    /// when nothing is committed, and `room` holds the claim's participants
+    /// once read.
     #[must_use]
     pub fn new(
         gateway: &'a Gateway,
         claim: Arc<StoredClaimV1>,
         member: u8,
         committed: Option<ForkGenerationV1>,
+        child: Option<TimelineId>,
         room: ClaimRoomV1,
         setup: Arc<MemberRunSetupV1>,
     ) -> Self {
@@ -247,6 +251,7 @@ impl<'a> GatewayMemberPortsV1<'a> {
             claim,
             member,
             committed,
+            child: Arc::new(Mutex::new(committed.map(|at| at.fork).or(child))),
             room,
             setup,
             live: Arc::default(),
@@ -287,7 +292,7 @@ impl<'a> GatewayMemberPortsV1<'a> {
         guarded: fn(GuardFailureV1) -> E,
         create: impl FnOnce(
                 &mut ErasureExecutionHostV1,
-                &mut CounterfactualTimelinesV1,
+                &RwLock<CounterfactualTimelinesV1>,
                 ClaimRefV1<'_>,
                 u8,
                 PreForkInputsV1,
@@ -299,6 +304,7 @@ impl<'a> GatewayMemberPortsV1<'a> {
         let claim = Arc::clone(&self.claim);
         let setup = Arc::clone(&self.setup);
         let live = Arc::clone(&self.live);
+        let child = Arc::clone(&self.child);
         let member = self.member;
         let ran = self
             .gateway
@@ -309,16 +315,8 @@ impl<'a> GatewayMemberPortsV1<'a> {
                     installed: registry.installed,
                     built: registry.registry.composition(),
                 };
-                let created = create(
-                    host,
-                    &mut setup
-                        .timelines
-                        .write()
-                        .unwrap_or_else(PoisonError::into_inner),
-                    claim.claim_ref(),
-                    member,
-                    pre_fork,
-                );
+                let created = create(host, &setup.timelines, claim.claim_ref(), member, pre_fork)
+                    .inspect(|forked| *locked(&child) = Some(forked.timeline_id));
                 let opened = created.and_then(|forked| {
                     open_live(host, &claim.record, forked, registry.registry, inputs.host)
                         .map_err(guarded)
@@ -391,6 +389,10 @@ impl MemberPortsV1 for GatewayMemberPortsV1<'_> {
             .await
     }
 
+    fn fork_child(&self) -> Option<Ulid> {
+        locked(&self.child).map(|child| child.inner())
+    }
+
     async fn host_poisoned(&mut self) -> bool {
         let probed = self.gateway.store.run_on_host(host_poisoned).await;
         probed.ok().flatten().unwrap_or(false)
@@ -398,11 +400,7 @@ impl MemberPortsV1 for GatewayMemberPortsV1<'_> {
 
     async fn input_erased(&mut self) -> bool {
         let claim = Arc::clone(&self.claim);
-        let committed = self.committed.map(|at| at.fork);
-        let child: Option<TimelineId> = locked(&self.live)
-            .as_ref()
-            .map(|live| live.forked.timeline_id)
-            .or(committed);
+        let child = *locked(&self.child);
         let probed = self
             .gateway
             .store

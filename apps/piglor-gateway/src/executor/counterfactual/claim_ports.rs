@@ -48,6 +48,7 @@ pub struct GatewayClaimRunV1<'a> {
     store: GatewayClaimStoreV1<'a>,
     setup: Arc<MemberRunSetupV1>,
     committed: Option<(u8, ForkGenerationV1)>,
+    uncommitted: Option<(u8, TimelineId)>,
 }
 
 impl<'a> GatewayClaimRunV1<'a> {
@@ -67,6 +68,7 @@ impl<'a> GatewayClaimRunV1<'a> {
             store,
             setup,
             committed: None,
+            uncommitted: None,
         }
     }
 }
@@ -93,6 +95,9 @@ impl ClaimStorePortsV1 for GatewayClaimRunV1<'_> {
             };
             self.committed = Some((member, at));
         }
+        if let Ok(HeldMemberV1::Uncommitted { timeline_id }) = &held {
+            self.uncommitted = Some((member, TimelineId::from_ulid(*timeline_id)));
+        }
         held
     }
 
@@ -113,11 +118,16 @@ impl<'a> ClaimRunPortsV1 for GatewayClaimRunV1<'a> {
             .committed
             .filter(|(held, _)| *held == member)
             .map(|(_, at)| at);
+        let uncommitted = self
+            .uncommitted
+            .filter(|(held, _)| *held == member)
+            .map(|(_, child)| child);
         GatewayMemberPortsV1::new(
             self.gateway,
             Arc::clone(&self.claim),
             member,
             committed,
+            uncommitted,
             self.store.room(),
             Arc::clone(&self.setup),
         )

@@ -29,7 +29,7 @@ use pos_time::counterfactual::dependency_graph::DependencyGraphBoundsV1;
 
 use super::*;
 use crate::executor::counterfactual::{
-    claim_consents::{ClaimRoomV1, RoomParticipantsV1},
+    claim_consents::{tests::pinned_consented, ClaimRoomV1, RoomParticipantsV1},
     claim_ports::{
         member::{
             ForkRegistryPortV1, ForkRegistryV1, GatewayMemberPortsV1, MemberInputsPortV1,
@@ -46,17 +46,20 @@ use crate::executor::counterfactual::{
         sources::tests::{must, parent, Sources},
         AdmittedInputsV1, CommitRequestV1,
     },
-    member_fork::tests::fork_host,
+    member_fork::tests::{fork_host, poison},
     member_run::{
-        AdmittedV1, BackoffV1, ForkRefusalV1, GuardFailureV1, MemberPortsV1, ResumeStepRefusalV1,
-        SuffixOutcomeV1,
+        run_member, AdmittedV1, BackoffV1, ForkRefusalV1, GuardFailureV1, MemberOutcomeV1,
+        MemberPortsV1, ResumeStepRefusalV1, SuffixOutcomeV1,
     },
     member_steps::{snapshot::DryRunSnapshotV1, MemberHostInputsV1},
     plan_rebuild::{
         tests::{installed, store_file, Fixture},
         ResumeRefusalV1,
     },
-    records::{ConsentRefsV1, ForkRequestV1, InterventionRequestV1, MemberStateV1, ParentCutV1},
+    records::{
+        ConsentRefsV1, ForkRequestV1, InterventionRequestV1, MemberResultV1, MemberStateV1,
+        ParentCutV1,
+    },
     run::{DeclaredGenerationV1, FailureAnswerV1, FailureCodeV1, StepFailureV1},
     timelines::{actor_results_root, CounterfactualTimelinesV1},
     worker::{ClaimEndV1, ConsentStopV1},
@@ -291,7 +294,8 @@ struct Lab {
     admitted: AdmittedInputsV1,
     consent_ref: Value,
     timelines: Arc<RwLock<CounterfactualTimelinesV1>>,
-    _directory: tempfile::TempDir,
+    /// The `SQLite` store and its directory; a `Memory` lab has none.
+    store: Option<(tempfile::TempDir, String)>,
 }
 
 /// A lab whose room has one participant, the acting entity as a persona.
@@ -306,19 +310,25 @@ fn participant(id: u128, kind: RoomParticipantKindV1) -> RoomParticipantV1 {
     }
 }
 
-async fn lab_of(participants: Vec<RoomParticipantV1>) -> TestResult<Lab> {
-    let (directory, path) = store_file();
-    let store = StoreConfig::Sqlite { path: path.clone() };
-    let sources = Sources::of(fork_host(store.clone()), participants);
+/// One claim of `request` committed over a new host on `store`, with the
+/// inputs its member is admitted under.
+fn committed_claim(
+    store: StoreConfig,
+    participants: Vec<RoomParticipantV1>,
+) -> (Fixture, AdmittedInputsV1) {
+    let sources = Sources::of(fork_host(store), participants);
     let mut admitted = installed(&sources);
     real_bindings(&mut admitted);
-    let Fixture {
-        sources,
-        committed,
-        entity: claim_entity,
-    } = Fixture::on(sources, request(), ReplayClaimV1::Exact, &[real_bindings]);
-    drop(sources);
-    provision_consented(&path, &actor_provision()?)?;
+    let fixture = Fixture::on(sources, request(), ReplayClaimV1::Exact, &[real_bindings]);
+    (fixture, admitted)
+}
+
+/// A Gateway over the provisioned Local store at `path`, its router and the
+/// actor's session.
+async fn served(path: &str) -> TestResult<(Gateway, Router, Value)> {
+    let store = StoreConfig::Sqlite {
+        path: path.to_owned(),
+    };
     let mode =
         crate::mode_profile::test_binding(crate::mode_profile::GatewayModeProfileIdV1::Local, []);
     let mut host = crate::mode_profile::test_attach_host(fork_host(store), &mode);
@@ -328,6 +338,21 @@ async fn lab_of(participants: Vec<RoomParticipantV1>) -> TestResult<Lab> {
         crate::gateway_with_erasure_host_and_authorization(host, [entity()], authorization)?;
     let app = app_of(gateway.clone());
     let session = session_of(&app, entity()).await?;
+    Ok((gateway, app, session))
+}
+
+async fn lab_of(participants: Vec<RoomParticipantV1>) -> TestResult<Lab> {
+    let (directory, path) = store_file();
+    let store = StoreConfig::Sqlite { path: path.clone() };
+    let (fixture, admitted) = committed_claim(store, participants);
+    let Fixture {
+        sources,
+        committed,
+        entity: claim_entity,
+    } = fixture;
+    drop(sources);
+    provision_consented(&path, &actor_provision()?)?;
+    let (gateway, app, session) = served(&path).await?;
     let consent_ref = |index: usize| session["consents"][index]["consent_ref"].clone();
     let consent = |index: usize| -> TestResult<Ulid> {
         let text = consent_ref(index);
@@ -349,28 +374,93 @@ async fn lab_of(participants: Vec<RoomParticipantV1>) -> TestResult<Lab> {
         app,
         admitted,
         timelines: Arc::default(),
-        _directory: directory,
+        store: Some((directory, path)),
+    })
+}
+
+/// A [`lab`] over a `Memory` store, which cannot be provisioned: its consents
+/// are pinned in the Gateway, so it serves no session to revoke them in.
+fn memory_lab() -> TestResult<Lab> {
+    let participants = vec![participant(ENTITY, RoomParticipantKindV1::Persona)];
+    let (fixture, admitted) = committed_claim(StoreConfig::Memory, participants);
+    let Fixture {
+        sources,
+        committed,
+        entity: claim_entity,
+    } = fixture;
+    let mut gateway = Gateway::unprotected_for_harness(sources.host)?;
+    gateway.authorization = Some(Arc::new(pinned_consented()));
+    Ok(Lab {
+        claim: Arc::new(StoredClaimV1 {
+            claim_event_id: committed.claim_event_id,
+            entity: claim_entity,
+            record: committed.claim,
+        }),
+        consent_ref: Value::Null,
+        app: app_of(gateway.clone()),
+        gateway,
+        admitted,
+        timelines: Arc::default(),
+        store: None,
     })
 }
 
 impl Lab {
-    fn ports(&self, script: Script) -> GatewayClaimRunV1<'_> {
-        let setup = MemberRunSetupV1 {
+    fn setup(&self, script: Script) -> Arc<MemberRunSetupV1> {
+        Arc::new(MemberRunSetupV1 {
             registries: Box::new(TestRegistries(Arc::new(script))),
             inputs: Box::new(TestInputs(self.admitted.clone())),
             timelines: Arc::clone(&self.timelines),
             tick_budget: NonZeroU64::MIN,
-        };
+        })
+    }
+
+    fn ports(&self, script: Script) -> GatewayClaimRunV1<'_> {
         GatewayClaimRunV1::new(
             &self.gateway,
             Arc::clone(&self.claim),
             ParentCheckV1::Skip,
-            Arc::new(setup),
+            self.setup(script),
         )
     }
 
     fn member(&self, script: Script) -> GatewayMemberPortsV1<'_> {
         self.ports(script).member_ports(0)
+    }
+
+    /// Create the member's Fork, close the store, then serve it and a copy of
+    /// it, so both derive the same identities and digests from what it holds.
+    async fn forked_twins(self) -> TestResult<[Self; 2]> {
+        {
+            let mut member = self.member(Script::default());
+            must(member.fork_step().await);
+            drop(member);
+        }
+        must(self.gateway.shutdown().await);
+        drop(self.gateway);
+        drop(self.app);
+        let (directory, path) = self.store.ok_or("a SQLite lab")?;
+        let (copy_directory, copy) = store_file();
+        for suffix in ["", "-wal"] {
+            let from = format!("{path}{suffix}");
+            if std::path::Path::new(&from).exists() {
+                std::fs::copy(from, format!("{copy}{suffix}"))?;
+            }
+        }
+        let mut twins = Vec::new();
+        for store in [(directory, path), (copy_directory, copy)] {
+            let (gateway, app, _) = served(&store.1).await?;
+            twins.push(Self {
+                gateway,
+                app,
+                claim: Arc::clone(&self.claim),
+                admitted: self.admitted.clone(),
+                consent_ref: self.consent_ref.clone(),
+                timelines: Arc::default(),
+                store: Some(store),
+            });
+        }
+        twins.try_into().map_err(|_| "two twins".into())
     }
 
     fn child(&self) -> Option<TimelineId> {
@@ -417,8 +507,8 @@ impl ReplayHandlerV1 for NoReplay {
     }
 }
 
-/// Run the whole claim over `ports` and check its one member completed.
-async fn assert_marked_complete(mut ports: GatewayClaimRunV1<'_>, claim: Ulid) {
+/// Run the whole claim over `ports` and give the result of its one member.
+async fn marked_result(mut ports: GatewayClaimRunV1<'_>, claim: Ulid) -> MemberResultV1 {
     let work = HostWorkV1::Counterfactual {
         claim_event_id: claim,
         members: 1,
@@ -428,11 +518,17 @@ async fn assert_marked_complete(mut ports: GatewayClaimRunV1<'_>, claim: Ulid) {
         .await;
     assert_eq!(outcome, ClaimOutcomeV1::Marked);
     let written = must(ports.written_results().await);
-    let states: Vec<_> = written
-        .iter()
-        .map(|result| (result.state, result.fork_generation))
-        .collect();
-    assert_eq!(states, vec![(MemberStateV1::Complete, Some(1))]);
+    assert_eq!(written.len(), 1);
+    must(written.into_iter().next().ok_or("no result"))
+}
+
+/// Run the whole claim over `ports` and check its one member completed.
+async fn assert_marked_complete(ports: GatewayClaimRunV1<'_>, claim: Ulid) -> MemberResultV1 {
+    let result = marked_result(ports, claim).await;
+    let state = (result.state, result.fork_generation);
+    assert_eq!(state, (MemberStateV1::Complete, Some(1)));
+    assert!(result.suffix_digest.is_some());
+    result
 }
 
 /// The dry run's inputs and facts, and the admission of them.
@@ -482,16 +578,36 @@ async fn resume(lab: &Lab) -> [u8; 32] {
 
 #[tokio::test]
 async fn a_claim_runs_its_member_to_completion() -> TestResult {
-    let lab = lab().await?;
+    assert_runs_to_completion(lab().await?).await?;
+    assert_runs_to_completion(memory_lab()?).await
+}
+
+async fn assert_runs_to_completion(lab: Lab) -> TestResult {
     assert_eq!(lab.child(), None);
     assert_marked_complete(lab.ports(Script::default()), lab.claim.claim_event_id).await;
     assert!(lab.child().is_some());
     lab.close().await
 }
 
+/// The Drivers of a Fork draft about the acting entity and an unrelated agent.
+#[tokio::test]
+async fn a_room_with_an_unrelated_agent_runs_its_member_to_completion() -> TestResult {
+    let lab = lab_of(vec![
+        participant(ENTITY, RoomParticipantKindV1::Persona),
+        participant(ENTITY + 1, RoomParticipantKindV1::Agent),
+    ])
+    .await?;
+    assert_marked_complete(lab.ports(Script::default()), lab.claim.claim_event_id).await;
+    lab.close().await
+}
+
 #[tokio::test]
 async fn a_member_restarted_mid_suffix_seals_one_result() -> TestResult {
-    let lab = lab().await?;
+    assert_one_result_after_restarts(lab().await?).await?;
+    assert_one_result_after_restarts(memory_lab()?).await
+}
+
+async fn assert_one_result_after_restarts(lab: Lab) -> TestResult {
     {
         let mut first = lab.member(Script::default());
         let admitted = admit(&mut first).await;
@@ -526,6 +642,85 @@ async fn a_member_restarted_mid_suffix_seals_one_result() -> TestResult {
 }
 
 #[tokio::test]
+async fn a_restart_mid_suffix_seals_what_an_uninterrupted_run_seals() -> TestResult {
+    let [straight, restarted] = lab().await?.forked_twins().await?;
+    let claim = straight.claim.claim_event_id;
+    let uninterrupted = assert_marked_complete(straight.ports(Script::default()), claim).await;
+    {
+        let mut first = restarted.member(Script::default());
+        admit(&mut first).await;
+        let paused = SuffixOutcomeV1::Paused {
+            committed_through_tick: 2,
+        };
+        assert_eq!(first.suffix_step().await, Ok(paused));
+        drop(first);
+    }
+    let resumed = assert_marked_complete(restarted.ports(Script::default()), claim).await;
+    assert_eq!(resumed.suffix_digest, uninterrupted.suffix_digest);
+    straight.close().await?;
+    restarted.close().await
+}
+
+/// The result of a member whose Fork exists keeps it, whether the process
+/// stopped before writing it or not.
+#[tokio::test]
+async fn a_fork_that_cannot_open_is_kept_across_a_crash() -> TestResult {
+    assert_fork_kept_across_a_crash(lab().await?).await?;
+    assert_fork_kept_across_a_crash(memory_lab()?).await
+}
+
+async fn assert_fork_kept_across_a_crash(lab: Lab) -> TestResult {
+    let refusing = || Script {
+        refuse_history: true,
+        ..Script::default()
+    };
+    let claim = lab.claim.claim_event_id;
+    {
+        // The run ends and the process stops before its result is written.
+        let mut member = lab.member(refusing());
+        let unwritten = run_member(&mut member, &mut NoPause, claim, 0, None).await;
+        drop(member);
+        let written = marked_result(lab.ports(refusing()), claim).await;
+        let child = must(lab.child().ok_or("no Fork"));
+        assert_eq!(written.timeline_id, Some(child.inner()));
+        assert_eq!(unwritten, MemberOutcomeV1::Ended(written));
+        // A restarted member that only holds the Fork checks it too.
+        let mut ports = lab.ports(Script::default());
+        must(ports.held_member(0).await);
+        let mut member = ports.member_ports(0);
+        drop(ports);
+        assert_eq!(member.fork_child(), Some(child.inner()));
+        assert!(!member.input_erased().await);
+        lab.freeze(child).await?;
+        assert!(member.input_erased().await);
+        drop(member);
+    }
+    lab.close().await
+}
+
+#[tokio::test]
+async fn a_poisoned_host_is_seen_by_the_members_probe() -> TestResult {
+    let lab = lab().await?;
+    {
+        let mut member = lab.member(Script::default());
+        must(member.fork_step().await);
+        let child = must(lab.child().ok_or("no Fork"));
+        let poisoned = lab
+            .gateway
+            .store
+            .run_on_host(move |host| poison(host, child))
+            .await;
+        assert!(matches!(poisoned, Ok(Some(()))));
+        assert!(member.host_poisoned().await);
+        drop(member);
+    }
+    // A poisoned host does not close cleanly.
+    drop(lab.gateway.shutdown().await);
+    drop(lab);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_committed_member_is_resumed_by_the_claim_run() -> TestResult {
     let lab = lab().await?;
     {
@@ -550,7 +745,12 @@ async fn a_revocation_between_two_steps_stops_the_member_and_closes_its_gate() -
         let published = member.publish(&declared, read.revocation_epoch).await;
         assert_eq!(published, Err(revoked));
         // The gate now refuses every draft of the dry run.
-        assert!(member.declare(&read.snapshot).await.is_err());
+        let incomplete = StepFailureV1::Terminal(FailureAnswerV1::Code {
+            code: FailureCodeV1::CounterfactualIncomplete,
+            retryable: false,
+        });
+        let declared_again = member.declare(&read.snapshot).await.map(drop);
+        assert_eq!(declared_again, Err(incomplete));
         assert_eq!(member.suffix_step().await, Err(revoked));
         drop(member);
     }
@@ -724,4 +924,67 @@ async fn a_participant_who_is_the_acting_person_stops_the_claim() -> TestResult 
     let revoked = lab.ports(Script::default()).consent_stop().await;
     assert_eq!(revoked, Ok(Some(ConsentStopV1::Revoked)));
     lab.close().await
+}
+
+/// The declared facts and read epoch of a member that may run, which the
+/// steps after the dry run take.
+async fn declared_facts() -> TestResult<(Arc<DeclaredGenerationV1>, u64)> {
+    let lab = lab().await?;
+    let facts = {
+        let mut member = lab.member(Script::default());
+        must(member.fork_step().await);
+        let read = must(member.guarded_read(false).await);
+        let declared = must(member.declare(&read.snapshot).await);
+        drop(member);
+        (declared, read.revocation_epoch)
+    };
+    lab.close().await.map(|()| facts)
+}
+
+#[tokio::test]
+async fn every_guarded_step_checks_that_no_participant_is_a_person() -> TestResult {
+    let (declared, epoch) = declared_facts().await?;
+    let person = lab_of(vec![
+        participant(ENTITY, RoomParticipantKindV1::Agent),
+        participant(ENTITY + 1, RoomParticipantKindV1::Persona),
+    ])
+    .await?;
+    {
+        let known = GuardFailureV1::Consent(ConsentStopV1::ParticipantIsPerson);
+        let at = pos_core::ForkGenerationV1 {
+            fork: TimelineId::new(),
+            generation: 1,
+        };
+        let mut member = GatewayMemberPortsV1::new(
+            &person.gateway,
+            Arc::clone(&person.claim),
+            0,
+            Some(at),
+            None,
+            ClaimRoomV1::default(),
+            person.setup(Script::default()),
+        );
+        assert_eq!(member.guarded_read(false).await.map(drop), Err(known));
+        assert_eq!(member.publish(&declared, epoch).await, Err(known));
+        let admitted = member.admit(&declared, epoch).await;
+        assert_eq!(admitted.map(drop), Err(known));
+        let pending = CounterfactualPendingCommitV1 {
+            generation: at,
+            invalidation_digest: Hash::from_bytes([1; 32]),
+        };
+        let resolved = member.resolve_pending(pending).await;
+        assert_eq!(resolved.map(drop), Err(known));
+        assert_eq!(
+            member.rebuild_step().await,
+            Err(ResumeStepRefusalV1::Guard(known))
+        );
+        assert_eq!(
+            member.load_receipt(1).await,
+            Err(ResumeStepRefusalV1::Guard(known))
+        );
+        assert_eq!(member.suffix_step().await.map(drop), Err(known));
+        assert_eq!(member.verify_recorded_graph().await, Err(known));
+        drop(member);
+    }
+    person.close().await
 }

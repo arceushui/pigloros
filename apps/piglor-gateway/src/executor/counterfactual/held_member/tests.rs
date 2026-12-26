@@ -326,6 +326,14 @@ fn a_member_is_read_at_each_stage() {
 }
 
 #[test]
+fn a_lost_receipt_record_answers_none_and_a_failed_read_does_not() {
+    let lost = kept_receipt(Err(CounterfactualStoreErrorV1::CorruptState));
+    assert_eq!(lost, Ok(None));
+    let failed = CounterfactualStoreErrorV1::StorageFailure;
+    assert_eq!(kept_receipt(Err(failed)), Err(failed));
+}
+
+#[test]
 fn a_member_is_read_at_each_stage_over_sqlite() {
     assert_each_stage(Fixture::over(StoreConfig::SqliteInMemory));
 }

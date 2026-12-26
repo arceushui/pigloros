@@ -290,9 +290,9 @@ impl GatewayAuthenticationAdapter for NoAuthentication {
     }
 }
 
-/// The epoch a guard answers on a pin whose consent-bound chains are `chains`
-/// and whose root chain is at revocation epoch 5.
-async fn guarded_epoch(chains: Vec<AuthorityViewV1>) -> Result<u64, GuardFailureV1> {
+/// A pinned authority of the acting entity, whose room and grant consents
+/// stand, with `chains` under them and a root chain at revocation epoch 5.
+fn pinned(chains: Vec<AuthorityViewV1>) -> GatewayAuthorization {
     let consents = GatewayConsentsV1::new(
         TimelineId::from_ulid(Ulid::from(90_u128)),
         Seq::from_u64(30),
@@ -307,11 +307,21 @@ async fn guarded_epoch(chains: Vec<AuthorityViewV1>) -> Result<u64, GuardFailure
     let consented = GatewayConsentedAuthorityV1::new(chains, timeline, Some(consents));
     let root = chain(9, None, 5);
     let pinned = GatewayPinnedAuthorityV1::new(root, registry(&[]), Some(consented));
+    GatewayAuthorization::new_pinned(Arc::new(NoAuthentication), pinned)
+}
+
+/// [`pinned`] with one chain under each claimed consent, which needs no store
+/// to hold them.
+#[must_use]
+pub fn pinned_consented() -> GatewayAuthorization {
+    let [chains, _] = both_orders(2, 3);
+    pinned(chains)
+}
+
+/// The epoch a guard answers on [`pinned`] over `chains`.
+async fn guarded_epoch(chains: Vec<AuthorityViewV1>) -> Result<u64, GuardFailureV1> {
     let mut gateway = Gateway::new(Box::new(MemoryStore::default()));
-    gateway.authorization = Some(Arc::new(GatewayAuthorization::new_pinned(
-        Arc::new(NoAuthentication),
-        pinned,
-    )));
+    gateway.authorization = Some(Arc::new(pinned(chains)));
     let absent = RoomParticipantsV1::Unavailable;
     let guard = must(
         gateway

@@ -15,6 +15,7 @@ use ulid::Ulid;
 use super::*;
 use crate::{
     executor::counterfactual::{
+        claim_consents::RoomParticipantsV1,
         commit::{ACTOR_ROOT_NAME, CONTENT_EVENT_TYPE},
         host::{open_requests_timeline, REQUEST_EVENT_TYPE},
         records::{
@@ -295,6 +296,10 @@ fn loopback() -> GatewayServeCompositionV1 {
 
 async fn assert_stale(mut ports: GatewayClaimStoreV1<'_>, claim: &StoredClaimV1) {
     let stale = WriteRefusalV1::Stale;
+    assert_eq!(ports.consent_stop().await, Err(stale));
+    // The child is looked up without a fence, so a member with no Fork reads
+    // as such; its first write is refused.
+    assert_eq!(ports.held_member(0).await, Ok(HeldMemberV1::NoChild));
     assert_eq!(ports.input_state().await, Err(stale));
     assert_eq!(ports.written_results().await, Err(stale));
     assert_appends(&mut ports, claim, stale).await;
@@ -312,6 +317,26 @@ async fn a_migrated_store_answers_stale() {
     must(migrate_gateway_mode_v1(&path, local, air_gapped));
     assert_stale(ports(&gateway, &claim, ParentCheckV1::Skip), &claim).await;
     must(gateway.shutdown().await);
+    drop(gateway);
+}
+
+#[tokio::test]
+async fn the_member_ports_share_the_room_the_store_read() {
+    let (gateway, claim) = gateway_with_claim(open_host(StoreConfig::Memory));
+    let mut ports = ports(&gateway, &claim, ParentCheckV1::Skip);
+    // This Gateway has no authorizer; the room is read and kept before that.
+    let refused = Err(WriteRefusalV1::Refused);
+    assert_eq!(ports.consent_stop().await, refused);
+    // The kept room answers over a Gateway that could not read it.
+    let unread = Gateway::new(Box::new(MemoryStore::default()));
+    let shared = ports.room();
+    drop(ports);
+    let read = shared.participants(&unread, &claim.record).await;
+    assert_eq!(read, Ok(&RoomParticipantsV1::Unavailable));
+    must(unread.shutdown().await);
+    must(gateway.shutdown().await);
+    drop(shared);
+    drop(unread);
     drop(gateway);
 }
 

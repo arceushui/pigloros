@@ -95,6 +95,7 @@ async fn a_build_with_nothing_installed_is_an_incompatible_profile() {
         claim(),
         0,
         Some(committed()),
+        None,
         ClaimRoomV1::default(),
         setup(Box::new(UninstalledMemberPortsV1)),
     );
@@ -123,6 +124,7 @@ async fn a_step_without_the_fence_runs_no_store_command() {
         &gateway,
         claim(),
         0,
+        None,
         None,
         ClaimRoomV1::default(),
         setup(Box::new(UninstalledMemberPortsV1)),
@@ -154,6 +156,7 @@ async fn a_step_whose_room_does_not_read_takes_no_fence() {
         claim(),
         0,
         None,
+        None,
         ClaimRoomV1::default(),
         setup(Box::new(UninstalledMemberPortsV1)),
     );
@@ -163,6 +166,19 @@ async fn a_step_whose_room_does_not_read_takes_no_fence() {
     );
     drop(member);
     drop(gateway);
+}
+
+#[test]
+fn drivers_draft_about_the_actor_and_every_participant_but_personas() {
+    use RoomParticipantKindV1::{Agent, Persona, Society, WorldBody};
+    let entity = |id: u128| EntityId::from_ulid(Ulid::from(id));
+    let participant = |(id, kind): (u128, RoomParticipantKindV1)| RoomParticipantV1 {
+        entity_id: entity(id),
+        kind,
+    };
+    let room = [(2, Persona), (3, Agent), (4, Society), (5, WorldBody)].map(participant);
+    let allowed: Vec<EntityId> = permitted(entity(1), &room).collect();
+    assert_eq!(allowed, [1, 3, 4, 5].map(entity));
 }
 
 #[test]
