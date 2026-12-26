@@ -1,24 +1,28 @@
-use pos_core::counterfactual_store::test_fixtures::{facts, hash};
+use pos_core::counterfactual_store::test_fixtures::{facts, frontier_frame, hash};
 use pos_core::{
-    CanonicalBytes, ErasureReferenceV1, EventDraft, EventId, GatewayModeBindingHostV1,
-    GatewayModeProfileRefV1, Kind,
+    CanonicalBytes, ErasureReferenceV1, EventDraft, EventId, ForkGenerationV1,
+    GatewayModeBindingHostV1, GatewayModeProfileRefV1, Kind,
 };
 use pos_store::StoreConfig;
 
 use super::*;
 use crate::executor::counterfactual::{
-    claim_records::RESULT_EVENT_TYPE,
+    claim_records::{ClaimRefV1, RESULT_EVENT_TYPE},
     commit::{
         sources::tests::{must, parent, Sources},
         ACTOR_ROOT_NAME, CONTENT_EVENT_TYPE,
     },
-    held_member::tests::{fork_host, invalidation},
+    held_member::tests::{
+        admission_provenance, fork_host, invalidation, invalidation_of, rcf1_fields, Admitted,
+    },
     host::open_requests_timeline,
+    plan_rebuild::{rebuild_committed_member_plan, tests::installed, ResumeRefusalV1},
     records::{
         fork_operation, ConsentRefsV1, EnsembleContentV1, EnsembleForkRequestV1, EnsembleRequestV1,
         EventRefV1, ForkContentV1, ForkProvenanceV1, ForkRequestV1, InterventionRequestV1,
         ParentCutV1,
     },
+    worker::ClaimEndV1,
 };
 
 const ACTOR: u128 = 0x52;
@@ -1598,4 +1602,48 @@ fn a_room_read_keeps_the_cause_that_may_pass() {
         room_error(RoomStoreErrorV1::NotFound),
         CounterfactualReadErrorV1::Corrupt
     );
+}
+
+/// Member 0 committed under an `RCF1` whose field 15 is what `provenance`
+/// answers, then rebuilt as a resumed member.
+fn rebuilt_over(provenance: impl FnOnce(&mut Fixture) -> [u8; 32]) -> Option<ResumeRefusalV1> {
+    let mut fixture = Fixture::fork();
+    let child = fixture.start(0);
+    let admitted = Admitted {
+        plan: plan(),
+        cut: [0x42; 32],
+        suffix_end_tick: u64::from(fixture.record.horizon_ticks),
+        provenance: provenance(&mut fixture),
+    };
+    fixture.publish(child);
+    let bytes = frontier_frame(&rcf1_fields(&admitted).concat(), 0);
+    let command = invalidation_of(child, bytes);
+    {
+        let mut commands = must(fixture.sources.host.command_sender());
+        let outcome = must(commands.with_counterfactual_store(child, |ports| {
+            ports.commit_counterfactual_invalidation(&command)
+        }));
+        assert!(outcome.is_ok(), "{outcome:?}");
+    }
+    let claim = ClaimRefV1 {
+        claim_event_id: fixture.claim,
+        entity: entity(),
+        record: &fixture.record,
+    };
+    let bindings = installed(&fixture.sources);
+    let at = ForkGenerationV1 {
+        fork: child,
+        generation: 1,
+    };
+    let host = &mut fixture.sources.host;
+    rebuild_committed_member_plan(host, claim, 0, at, bindings, true).err()
+}
+
+// The `Fork.provenance` digest the reads serve is not the admission digest.
+#[test]
+fn a_frontier_with_the_served_provenance_digest_ends_a_resume() {
+    let served = rebuilt_over(|fixture| must(fixture.read_fork()).resource.provenance_digest);
+    assert_eq!(served, Some(ResumeRefusalV1::Claim(ClaimEndV1::Corrupt)));
+    let admitted = rebuilt_over(|fixture| admission_provenance(fixture.claim, 0));
+    assert!(matches!(admitted, Some(ResumeRefusalV1::Member(_))));
 }

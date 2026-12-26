@@ -14,7 +14,9 @@ use std::future::Future;
 use ulid::Ulid;
 
 use super::{
-    member_run::{resume_member, run_member, BackoffV1, MemberOutcomeV1, MemberPortsV1},
+    member_run::{
+        resume_member, run_member, BackoffV1, MemberOutcomeV1, MemberPortsV1, NoResultV1,
+    },
     records::{FailureV1, MemberResultV1, MemberStateV1, TerminalMarkerV1},
     run::{FailureAnswerV1, FailureCodeV1, StepFailureV1},
     worker::{
@@ -368,6 +370,24 @@ const fn unless_lost(held: HeldMemberV1) -> Result<HeldMemberV1, Halt> {
     }
 }
 
+/// The Fork Timeline of a member that has one and committed nothing.
+const fn uncommitted_child(held: &HeldMemberV1) -> Option<Ulid> {
+    match held {
+        HeldMemberV1::Uncommitted { timeline_id } => Some(*timeline_id),
+        _ => None,
+    }
+}
+
+/// How the claim goes on after a member run without a result.
+const fn halt_without_result(none: NoResultV1) -> Halt {
+    match none {
+        NoResultV1::ClaimEnds(end) => Halt::Mark(end),
+        NoResultV1::Unread => Halt::Stop(ClaimOutcomeV1::Unread),
+        NoResultV1::Stale => Halt::Stop(ClaimOutcomeV1::StaleStopped),
+        NoResultV1::Poisoned => Halt::Stop(ClaimOutcomeV1::PoisonedStopped),
+    }
+}
+
 fn carries_stop(result: &MemberResultV1) -> bool {
     result.failure.as_ref().is_some_and(|failure| {
         [ConsentStopV1::Revoked, ConsentStopV1::NotFound]
@@ -516,20 +536,18 @@ impl<P: ClaimRunPortsV1, B: BackoffV1> Claim<'_, P, B> {
 
     async fn drive(&mut self, member: u8, held: HeldMemberV1) -> Result<MemberResultV1, Halt> {
         let mut ports = self.ports.member_ports(member);
-        let backoff = &mut *self.backoff;
         let outcome = match held {
             HeldMemberV1::Committed {
                 generation,
                 committed_through_tick,
             } => {
+                let backoff = &mut *self.backoff;
                 let tick = committed_through_tick;
                 resume_member(&mut ports, backoff, self.id, member, &generation, tick).await
             }
-            HeldMemberV1::Uncommitted { timeline_id } => {
-                run_member(&mut ports, backoff, self.id, member, Some(timeline_id)).await
-            }
-            HeldMemberV1::NoChild | HeldMemberV1::Lost => {
-                run_member(&mut ports, backoff, self.id, member, None).await
+            unfinished => {
+                let child = uncommitted_child(&unfinished);
+                run_member(&mut ports, &mut *self.backoff, self.id, member, child).await
             }
         };
         self.absorb(outcome)
@@ -542,10 +560,7 @@ impl<P: ClaimRunPortsV1, B: BackoffV1> Claim<'_, P, B> {
                 self.stop = Some(cause);
                 Ok(result)
             }
-            MemberOutcomeV1::ClaimEnds(end) => Err(Halt::Mark(end)),
-            MemberOutcomeV1::Unread => Err(Halt::Stop(ClaimOutcomeV1::Unread)),
-            MemberOutcomeV1::StaleStopped => Err(Halt::Stop(ClaimOutcomeV1::StaleStopped)),
-            MemberOutcomeV1::PoisonedStopped => Err(Halt::Stop(ClaimOutcomeV1::PoisonedStopped)),
+            MemberOutcomeV1::NoResult(none) => Err(halt_without_result(none)),
         }
     }
 }

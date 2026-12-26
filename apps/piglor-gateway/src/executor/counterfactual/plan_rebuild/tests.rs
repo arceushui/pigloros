@@ -559,11 +559,22 @@ fn each_refused_read_of_a_committed_member_has_its_answer() {
 
     let contents = [
         (
-            PlanRebuildErrorV1::Answer(INTERNAL),
+            InterventionValuesErrorV1::Missing,
             ResumeRefusalV1::Member(INTERNAL),
         ),
-        (PlanRebuildErrorV1::Host(stale), ResumeRefusalV1::Stale),
-        (PlanRebuildErrorV1::Authority(busy), ResumeRefusalV1::Unread),
+        (
+            InterventionValuesErrorV1::Corrupt,
+            ResumeRefusalV1::Member(INTERNAL),
+        ),
+        (InterventionValuesErrorV1::Erased, deleted),
+        (
+            InterventionValuesErrorV1::Host(ErasureHostErrorV1::ModeBindingStale),
+            ResumeRefusalV1::Stale,
+        ),
+        (
+            InterventionValuesErrorV1::Authority(busy),
+            ResumeRefusalV1::Unread,
+        ),
     ];
     for (error, expected) in contents {
         assert_eq!(content_resume(error), expected);
