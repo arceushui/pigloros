@@ -10,8 +10,9 @@ use pos_core::{
 use pos_plugin_society::{
     decode_signal, draft_signal, SocietyArea, SocietyAreaDriver, SocietyAreaPlugin,
     SocietyDimension, SocietySignal, AREA_A_INTERVENTION_FIELD, AREA_A_INTERVENTION_SCHEMA_ID,
-    AREA_B_REACTION_VALUE, AREA_C_REACTION_VALUE, EVENT_TYPE_SIGNAL_AREA_A,
-    EVENT_TYPE_SIGNAL_AREA_B, EVENT_TYPE_SIGNAL_AREA_C,
+    AREA_B_INTERVENTION_FIELD, AREA_B_INTERVENTION_SCHEMA_ID, AREA_B_REACTION_VALUE,
+    AREA_C_INTERVENTION_FIELD, AREA_C_INTERVENTION_SCHEMA_ID, AREA_C_REACTION_VALUE,
+    EVENT_TYPE_SIGNAL_AREA_A, EVENT_TYPE_SIGNAL_AREA_B, EVENT_TYPE_SIGNAL_AREA_C,
 };
 use pos_runtime::{
     driver::InterventionTargetV1, DeclaredOutputV1, DirectInputRefV1, Driver, ObservationView,
@@ -149,21 +150,27 @@ fn each_driver_subscribes_to_the_other_two_areas() {
 }
 
 #[test]
-fn only_area_a_declares_an_intervention_target() {
-    let a = SocietyAreaDriver::new(SocietyArea::A, entity());
-    assert_eq!(
-        a.intervention_targets(),
-        vec![InterventionTargetV1 {
-            target_schema_id: 7001,
-            target_field: "signal".to_owned(),
-        }]
-    );
-    assert_eq!(AREA_A_INTERVENTION_SCHEMA_ID, 7001);
-    assert_eq!(AREA_A_INTERVENTION_FIELD, "signal");
-    for area in [SocietyArea::B, SocietyArea::C] {
+fn each_area_declares_its_own_intervention_target() {
+    for (area, schema) in [
+        (SocietyArea::A, 7001),
+        (SocietyArea::B, 7002),
+        (SocietyArea::C, 7003),
+    ] {
         let driver = SocietyAreaDriver::new(area, entity());
-        assert_eq!(driver.intervention_targets(), Vec::new());
+        assert_eq!(
+            driver.intervention_targets(),
+            vec![InterventionTargetV1 {
+                target_schema_id: schema,
+                target_field: "signal".to_owned(),
+            }]
+        );
     }
+    assert_eq!(AREA_A_INTERVENTION_SCHEMA_ID, 7001);
+    assert_eq!(AREA_B_INTERVENTION_SCHEMA_ID, 7002);
+    assert_eq!(AREA_C_INTERVENTION_SCHEMA_ID, 7003);
+    assert_eq!(AREA_A_INTERVENTION_FIELD, "signal");
+    assert_eq!(AREA_B_INTERVENTION_FIELD, "signal");
+    assert_eq!(AREA_C_INTERVENTION_FIELD, "signal");
 }
 
 #[test]
@@ -469,42 +476,80 @@ mod registry {
         Ok((cut, events))
     }
 
-    fn fork_and_step(
-        registry: &mut PluginRegistry,
-        store: &mut MemoryStore,
-        root: TimelineId,
-        interventions: &[Valued],
-    ) -> TestResult<Vec<StepOutput>> {
-        let (cut, events) = restore_at_head(registry, store, root)?;
+    /// Each Driver's output in `ticks` Fork Ticks under `interventions`; every
+    /// Tick observes the signals of the earlier ones.
+    fn fork_ticks(interventions: &[Valued], ticks: usize) -> TestResult<Vec<Vec<StepOutput>>> {
+        let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+        let (mut store, root) = seeded_store(&gate)?;
+        let mut registry = area_registry(&gate)?;
+        let (cut, events) = restore_at_head(&mut registry, &store, root)?;
         let fork = registry
-            .fork_restored_timeline(store, root, cut, "fork")?
+            .fork_restored_timeline(&mut store, root, cut, "fork")?
             .id();
-        let ancestry = fork_ancestry(&*store, fork)?;
+        let ancestry = fork_ancestry(&store, fork)?;
         let delivered = interventions
             .iter()
             .map(|(intervention, value)| {
                 DeliveredInterventionV1::checked(intervention, value.as_slice().into())
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let steps =
-            registry.step_fork_drivers(fork, &ancestry, cut, cut, &events, &[], &delivered)?;
-        Ok(steps.into_iter().map(|step| step.output).collect())
+        let mut head = cut.as_u64();
+        let mut window = Vec::new();
+        let mut outputs = Vec::new();
+        for _ in 0..ticks {
+            let through = Seq::from_u64(head);
+            let steps = registry
+                .step_fork_drivers(fork, &ancestry, cut, through, &events, &window, &delivered)?;
+            let tick: Vec<StepOutput> = steps.into_iter().map(|step| step.output).collect();
+            for output in &tick {
+                head += 1;
+                window.push(emitted_event(output, head));
+            }
+            outputs.push(tick);
+        }
+        Ok(outputs)
     }
 
     fn fork_step(interventions: &[Valued]) -> TestResult<Vec<StepOutput>> {
-        let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
-        let (mut store, root) = seeded_store(&gate)?;
-        let mut registry = area_registry(&gate)?;
-        fork_and_step(&mut registry, &mut store, root, interventions)
+        Ok(fork_ticks(interventions, 1)?.concat())
     }
 
-    fn area_a_signal(interventions: &[Valued]) -> TestResult<(u64, Vec<DirectInputRefV1>)> {
-        let outputs = fork_step(interventions)?;
+    /// The Intervention schema, Event type and dimension of areas A, B and C.
+    const AREAS: [(u32, &str, SocietyDimension); 3] = [
+        (7001, "society.signal.area_a", SocietyDimension::Trust),
+        (7002, "society.signal.area_b", SocietyDimension::Opinion),
+        (7003, "society.signal.area_c", SocietyDimension::Economy),
+    ];
+
+    /// One area's signal value bits and inputs.
+    type Signal = (u64, Vec<DirectInputRefV1>);
+
+    /// The signals of areas A, B and C in one Tick.
+    fn signals(outputs: &[StepOutput]) -> TestResult<Vec<Signal>> {
         assert_eq!(outputs.len(), 3);
-        let only = only_output(&outputs[0]);
-        let signal = signal_of(&only.draft)?;
-        assert_eq!(signal.dimension, SocietyDimension::Trust);
-        Ok((signal.value.to_bits(), only.direct_inputs.clone()))
+        outputs
+            .iter()
+            .zip(AREAS)
+            .map(|(output, (_, event_type, dimension))| {
+                let only = only_output(output);
+                assert_eq!(only.draft.event_type.as_str(), event_type);
+                let signal = signal_of(&only.draft)?;
+                assert_eq!(signal.dimension, dimension);
+                Ok((signal.value.to_bits(), only.direct_inputs.clone()))
+            })
+            .collect()
+    }
+
+    const fn signal(value: f64, inputs: Vec<DirectInputRefV1>) -> Signal {
+        (value.to_bits(), inputs)
+    }
+
+    /// The signals of areas A, B and C in each of `ticks` Fork Ticks.
+    fn tick_signals(interventions: &[Valued], ticks: usize) -> TestResult<Vec<Vec<Signal>>> {
+        fork_ticks(interventions, ticks)?
+            .iter()
+            .map(|tick| signals(tick))
+            .collect()
     }
 
     fn node((intervention, _): &Valued) -> TestResult<DirectInputRefV1> {
@@ -516,24 +561,16 @@ mod registry {
     #[test]
     fn registered_in_order_the_areas_stage_one_zero_signal_each_without_interventions() -> TestResult
     {
-        let outputs = fork_step(&[])?;
-        let expected = [
-            ("society.signal.area_a", SocietyDimension::Trust),
-            ("society.signal.area_b", SocietyDimension::Opinion),
-            ("society.signal.area_c", SocietyDimension::Economy),
-        ];
-        assert_eq!(outputs.len(), 3);
-        for (output, (event_type, dimension)) in outputs.iter().zip(expected) {
-            let only = only_output(output);
-            assert_eq!(only.draft.event_type.as_str(), event_type);
-            assert_signal(&only.draft, dimension, 0.0)?;
-            assert_eq!(only.direct_inputs, Vec::new());
-        }
+        let quiet = signal(0.0, Vec::new());
+        assert_eq!(
+            signals(&fork_step(&[])?)?,
+            vec![quiet.clone(), quiet.clone(), quiet]
+        );
         Ok(())
     }
 
     #[test]
-    fn area_a_emits_the_delivered_value_in_units() -> TestResult {
+    fn each_area_emits_its_delivered_value_in_units() -> TestResult {
         let rows = [
             (0_i64, 0.0_f64),
             (250_000, 0.25),
@@ -542,53 +579,124 @@ mod registry {
             (5_000_000_000, 5_000.0),
             (-5_000_000_000, -5_000.0),
         ];
-        for (value_micro, expected) in rows {
-            let assigned = valued(1, value_micro, 7001, "signal");
-            assert_eq!(
-                area_a_signal(std::slice::from_ref(&assigned))?,
-                (expected.to_bits(), vec![node(&assigned)?]),
-                "{value_micro} micro-units"
-            );
+        for (index, (schema, _, _)) in AREAS.into_iter().enumerate() {
+            for (value_micro, expected) in rows {
+                let assigned = valued(1, value_micro, schema, "signal");
+                let mut areas = vec![signal(0.0, Vec::new()); 3];
+                areas[index] = signal(expected, vec![node(&assigned)?]);
+                assert_eq!(
+                    signals(&fork_step(std::slice::from_ref(&assigned))?)?,
+                    areas,
+                    "{value_micro} micro-units on schema {schema}"
+                );
+            }
         }
         Ok(())
     }
 
     #[test]
-    fn area_a_refuses_a_value_that_is_not_a_canonical_integer() -> TestResult {
-        for bytes in [vec![0x40], vec![0x18, 0x05]] {
-            let undecodable = with_bytes(3, bytes, 7001, "signal");
-            let Err(error) = fork_step(&[undecodable]) else {
-                return Err("the step must fail".into());
-            };
-            let failure = error.downcast_ref::<RuntimeError>();
-            assert!(matches!(
-                failure,
-                Some(RuntimeError::InvalidPayload { event_type, reason })
-                    if event_type == "society.signal.area_a"
-                        && reason == "an Intervention value is not a canonical integer"
-            ));
+    fn each_area_refuses_a_value_that_is_not_a_canonical_integer() -> TestResult {
+        for (schema, expected_type, _) in AREAS {
+            for bytes in [vec![0x40], vec![0x18, 0x05]] {
+                let undecodable = with_bytes(3, bytes, schema, "signal");
+                let Err(error) = fork_step(&[undecodable]) else {
+                    return Err("the step must fail".into());
+                };
+                let failure = error.downcast_ref::<RuntimeError>();
+                assert!(matches!(
+                    failure,
+                    Some(RuntimeError::InvalidPayload { event_type, reason })
+                        if event_type == expected_type
+                            && reason == "an Intervention value is not a canonical integer"
+                ));
+            }
         }
         Ok(())
     }
 
     #[test]
-    fn area_a_does_not_see_an_intervention_on_another_target() -> TestResult {
-        let other_field = valued(4, 250_000, 7001, "other");
-        let other_schema = valued(5, 250_000, 7002, "signal");
+    fn no_area_sees_an_intervention_on_another_target() -> TestResult {
+        let interventions = [
+            valued(4, 250_000, 7001, "other"),
+            valued(5, 250_000, 7002, "other"),
+            valued(6, 250_000, 7003, "other"),
+            valued(7, 250_000, 7004, "signal"),
+        ];
+        let quiet = signal(0.0, Vec::new());
         assert_eq!(
-            area_a_signal(&[other_field, other_schema])?,
-            (0.0_f64.to_bits(), Vec::new())
+            signals(&fork_step(&interventions)?)?,
+            vec![quiet.clone(), quiet.clone(), quiet]
         );
         Ok(())
     }
 
     #[test]
-    fn the_last_intervention_sets_the_value_and_all_are_inputs() -> TestResult {
-        let first = valued(6, 750_000, 7001, "signal");
-        let last = valued(8, 250_000, 7001, "signal");
+    fn the_last_intervention_of_an_area_sets_its_value_and_all_are_inputs() -> TestResult {
+        for (index, (schema, _, _)) in AREAS.into_iter().enumerate() {
+            let first = valued(6, 750_000, schema, "signal");
+            let last = valued(8, 250_000, schema, "signal");
+            let mut areas = vec![signal(0.0, Vec::new()); 3];
+            areas[index] = signal(0.25, vec![node(&first)?, node(&last)?]);
+            assert_eq!(signals(&fork_step(&[first, last])?)?, areas);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_value_set_on_area_a_cascades_to_b_then_c_one_tick_apart() -> TestResult {
+        let a = valued(1, 750_000, 7001, "signal");
+        let set_a = signal(0.75, vec![node(&a)?]);
         assert_eq!(
-            area_a_signal(&[first.clone(), last.clone()])?,
-            (0.25_f64.to_bits(), vec![node(&first)?, node(&last)?])
+            tick_signals(std::slice::from_ref(&a), 3)?,
+            vec![
+                vec![
+                    set_a.clone(),
+                    signal(0.0, Vec::new()),
+                    signal(0.0, Vec::new()),
+                ],
+                vec![
+                    set_a.clone(),
+                    signal(0.375, committed(&[3])),
+                    signal(0.0, committed(&[4])),
+                ],
+                vec![
+                    set_a,
+                    signal(0.375, committed(&[3, 6])),
+                    signal(0.28125, committed(&[4, 7])),
+                ],
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_value_set_on_area_b_replaces_its_reaction_and_cuts_area_a_off_from_c() -> TestResult {
+        let a = valued(1, 750_000, 7001, "signal");
+        let b = valued(2, 250_000, 7002, "signal");
+        let set_a = signal(0.75, vec![node(&a)?]);
+        let set_b = signal(0.25, vec![node(&b)?]);
+        assert_eq!(
+            tick_signals(&[a, b], 2)?,
+            vec![
+                vec![set_a.clone(), set_b.clone(), signal(0.0, Vec::new())],
+                vec![set_a, set_b, signal(0.1875, committed(&[4]))],
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_value_set_on_area_c_replaces_its_reaction_to_b() -> TestResult {
+        let a = valued(1, 750_000, 7001, "signal");
+        let c = valued(3, -250_000, 7003, "signal");
+        let set_a = signal(0.75, vec![node(&a)?]);
+        let set_c = signal(-0.25, vec![node(&c)?]);
+        assert_eq!(
+            tick_signals(&[a, c], 2)?,
+            vec![
+                vec![set_a.clone(), signal(0.0, Vec::new()), set_c.clone()],
+                vec![set_a, signal(0.375, committed(&[3])), set_c],
+            ]
         );
         Ok(())
     }

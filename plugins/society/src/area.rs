@@ -27,6 +27,18 @@ pub const AREA_A_INTERVENTION_SCHEMA_ID: u32 = 7001;
 /// Field of the Intervention target that area A declares.
 pub const AREA_A_INTERVENTION_FIELD: &str = "signal";
 
+/// Schema ID of the Intervention target that area B declares.
+pub const AREA_B_INTERVENTION_SCHEMA_ID: u32 = 7002;
+
+/// Field of the Intervention target that area B declares.
+pub const AREA_B_INTERVENTION_FIELD: &str = "signal";
+
+/// Schema ID of the Intervention target that area C declares.
+pub const AREA_C_INTERVENTION_SCHEMA_ID: u32 = 7003;
+
+/// Field of the Intervention target that area C declares.
+pub const AREA_C_INTERVENTION_FIELD: &str = "signal";
+
 /// Factor area B applies to the value of the last area A Event it observes.
 pub const AREA_B_REACTION_VALUE: f64 = 0.5;
 
@@ -36,7 +48,7 @@ pub const AREA_C_REACTION_VALUE: f64 = 0.75;
 /// One of the three areas of the society scenario.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SocietyArea {
-    /// The area that reacts to an Intervention.
+    /// The area that reacts to no other area.
     A,
     /// The area that reacts to area A.
     B,
@@ -147,6 +159,10 @@ impl Plugin for SocietyAreaPlugin {
 }
 
 /// Driver of one society area: emits one signal of its area per step.
+///
+/// Once it sees an Intervention on its own target, it emits the last assigned
+/// value instead of reacting to its neighbour, and names the Interventions, not
+/// the neighbour's Events, as its inputs.
 pub struct SocietyAreaDriver {
     area: SocietyArea,
     entity: EntityId,
@@ -213,6 +229,7 @@ fn micro_signal(value_micro: i64) -> f64 {
 
 /// The signal of the last assigned value, naming every Intervention read.
 fn intervention_reaction(
+    area: SocietyArea,
     interventions: &[InterventionInputV1],
 ) -> Result<(f64, Vec<DirectInputRefV1>), RuntimeError> {
     interventions
@@ -221,7 +238,7 @@ fn intervention_reaction(
             intervention_value_micro_from_cbor_v1(input.value())
                 .map(|value_micro| (value_micro, input.root()))
                 .ok_or_else(|| RuntimeError::InvalidPayload {
-                    event_type: EVENT_TYPE_SIGNAL_AREA_A.to_owned(),
+                    event_type: area.event_type().to_owned(),
                     reason: "an Intervention value is not a canonical integer".to_owned(),
                 })
         })
@@ -248,9 +265,12 @@ impl Driver for SocietyAreaDriver {
         _timeline: TimelineId,
         observations: ObservationView<'_>,
     ) -> Result<StepOutput, RuntimeError> {
+        let interventions = observations.interventions();
         let reaction = match self.area.reaction() {
-            Some((trigger, factor)) => Ok(event_reaction(trigger, factor, observations.events())),
-            None => intervention_reaction(observations.interventions()),
+            Some((trigger, factor)) if interventions.is_empty() => {
+                Ok(event_reaction(trigger, factor, observations.events()))
+            }
+            _ => intervention_reaction(self.area, interventions),
         };
         reaction.map(|(value, direct_inputs)| {
             let signal = SocietySignal {
@@ -275,12 +295,14 @@ impl Driver for SocietyAreaDriver {
     }
 
     fn intervention_targets(&self) -> Vec<InterventionTargetV1> {
-        match self.area {
-            SocietyArea::A => vec![InterventionTargetV1 {
-                target_schema_id: AREA_A_INTERVENTION_SCHEMA_ID,
-                target_field: AREA_A_INTERVENTION_FIELD.to_owned(),
-            }],
-            SocietyArea::B | SocietyArea::C => Vec::new(),
-        }
+        let (target_schema_id, field) = match self.area {
+            SocietyArea::A => (AREA_A_INTERVENTION_SCHEMA_ID, AREA_A_INTERVENTION_FIELD),
+            SocietyArea::B => (AREA_B_INTERVENTION_SCHEMA_ID, AREA_B_INTERVENTION_FIELD),
+            SocietyArea::C => (AREA_C_INTERVENTION_SCHEMA_ID, AREA_C_INTERVENTION_FIELD),
+        };
+        vec![InterventionTargetV1 {
+            target_schema_id,
+            target_field: field.to_owned(),
+        }]
     }
 }
