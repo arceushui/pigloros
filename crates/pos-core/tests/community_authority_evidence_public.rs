@@ -831,7 +831,7 @@ fn cav1_round_trips_both_frontiers_and_every_state() -> TestResult {
         })?;
     }
     // Every closed key role; empty optional row sets; wide heads; latched.
-    for code in 0..10 {
+    for code in (0..10).chain([11]) {
         assert_view_round_trip(ViewInput {
             key_rows: vec![KeyRow {
                 role: KeyRoleV1::from_code(code)?,
