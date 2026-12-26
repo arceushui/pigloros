@@ -3,10 +3,12 @@
 
 use pos_core::{
     ensure_resident_id_v1, ensure_standalone_resident_role_v1, EntityId, ErasureReferenceV1,
-    EventId, Hash, ResidentDestructionReasonV1, ResidentEndCauseV1, ResidentErasureClassV1,
-    ResidentGrantRefV1, ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyStateV1,
-    ResidentKeyStoreErrorV1, ResidentPersonDestructionV1, ResidentPersonRecordStateV1,
-    ResidentPersonRecordV1, ResidentRoleV1, TimelineId,
+    EventId, Hash, KeyDestructionRequestV1, KeyIdentityV1, KeyRoleV1, ResidentDestructionReasonV1,
+    ResidentEndCauseV1, ResidentErasureClassV1, ResidentGrantRefV1, ResidentHolderV1,
+    ResidentKeyAssignmentV1, ResidentKeyRemovalErrorV1, ResidentKeyStateV1,
+    ResidentKeyStoreErrorV1, ResidentPersonDestructionV1, ResidentPersonErasureStepV1,
+    ResidentPersonKeyRemovalV1, ResidentPersonRecordStateV1, ResidentPersonRecordV1,
+    ResidentRoleV1, TimelineId,
 };
 use ulid::Ulid;
 
@@ -234,4 +236,33 @@ fn the_debug_forms_that_carry_an_authorization_digest_leave_it_out() {
     for (reason, expected) in reasons {
         assert_eq!(format!("{reason:?}"), expected);
     }
+}
+
+#[test]
+fn the_key_file_step_names_no_key_person_or_erasure_in_debug_text() {
+    let removal = ResidentPersonKeyRemovalV1 {
+        key_id: [5; 16],
+        person: entity(2),
+        erasure: None,
+    };
+    assert_eq!(format!("{removal:?}"), "ResidentPersonKeyRemovalV1 { .. }");
+    let identity = KeyIdentityV1::new("subject:x", KeyRoleV1::SubjectDataEncryption, 1);
+    let material = Hash::from_bytes([1; 32]);
+    let step = ResidentPersonErasureStepV1 {
+        removal,
+        destruction: KeyDestructionRequestV1::new(identity, material, material),
+    };
+    assert_eq!(format!("{step:?}"), "ResidentPersonErasureStepV1 { .. }");
+}
+
+#[test]
+fn a_refused_key_file_step_says_which_kind_it_is() {
+    assert_eq!(
+        ResidentKeyRemovalErrorV1::DoesNotFit.to_string(),
+        "the deletion log entry does not fit the key file"
+    );
+    assert_eq!(
+        ResidentKeyRemovalErrorV1::Unavailable.to_string(),
+        "the key file is unavailable"
+    );
 }

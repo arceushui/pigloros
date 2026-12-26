@@ -5,18 +5,20 @@
 //! A row and its record have to be in the same state, or the store is damaged.
 
 use pos_core::{
-    deletion_receipt, ensure_resident_id_v1, CoreError, EntityId, EventStore, Hash,
-    KeyDestructionBeginOutcomeV1, KeyDestructionRequestV1, KeyIdentityV1, KeyRegistrationV1,
-    KeyRegistryStateV1, KeyRoleV1, OwnerIdV1, ResidentHolderV1, ResidentKeyAssignmentV1,
-    ResidentKeyRowV1, ResidentKeyStateV1, ResidentKeyStoreErrorV1, ResidentPersonDestructionV1,
-    ResidentPersonRecordStateV1, ResidentPersonRecordV1, WallTime,
+    deletion_receipt, ensure_resident_id_v1, CoreError, EntityId, ErasureReferenceV1, EventStore,
+    Hash, KeyDestructionBeginOutcomeV1, KeyDestructionRequestV1, KeyIdentityV1, KeyRegistrationV1,
+    KeyRegistryStateV1, KeyRoleV1, OwnerIdV1, ResidentDestructionReasonV1,
+    ResidentErasureIdentityV1, ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyRowV1,
+    ResidentKeyStateV1, ResidentKeyStoreErrorV1, ResidentPersonDestructionV1,
+    ResidentPersonErasureStepV1, ResidentPersonKeyRemovalV1, ResidentPersonRecordStateV1,
+    ResidentPersonRecordV1, WallTime,
 };
 use pos_crypto::resident::authorization::resident_lost_key_authorization;
 use pos_crypto::subject_key::{parse_subject_owner_id, subject_owner_id};
 
 use super::{
-    covers, ensure_not_erased_since, ensure_unused_id, key_row, save, Outcome, ResidentHostV1,
-    ResidentRecordsV1, KEY,
+    covers, ensure_not_erased_since, ensure_unused_id, key_row, key_rows, save, stored_erasure,
+    Outcome, ResidentHostV1, ResidentRecordsV1, KEY,
 };
 
 const ROLE: KeyRoleV1 = KeyRoleV1::SubjectDataEncryption;
@@ -265,6 +267,91 @@ pub(crate) fn record_lost(
         ..key.row_in(ResidentKeyStateV1::Destroyed)
     };
     complete(records, registry, next, key.request(authorization), row)
+}
+
+/// The row of the person key that is registered as `identity`.
+pub(crate) fn row_of(
+    records: &impl ResidentRecordsV1,
+    identity: KeyIdentityV1,
+) -> Outcome<Option<ResidentKeyRowV1>> {
+    if identity.role != ROLE {
+        return Ok(None);
+    }
+    let subject = parse_subject_owner_id(identity.owner_id.as_str()).ok();
+    key_rows(records).map(|rows| {
+        rows.into_iter().find(|row| {
+            matches!(
+                row.assignment,
+                ResidentKeyAssignmentV1::PersonData { person, epoch }
+                    if Some(person) == subject && epoch == identity.epoch
+            )
+        })
+    })
+}
+
+/// The erasure that a person key's reason names, with the time of its freeze.
+fn reason_erasure(
+    records: &impl ResidentRecordsV1,
+    host: &impl ResidentHostV1,
+    reason: Option<ResidentDestructionReasonV1>,
+) -> Outcome<Option<(ResidentErasureIdentityV1, WallTime)>> {
+    match reason {
+        Some(ResidentDestructionReasonV1::Erasure(request)) => {
+            stored_erasure(records, host, request)
+                .and_then(|stored| {
+                    stored
+                        .and_then(|stored| stored.time.map(|time| (stored.identity, time)))
+                        .ok_or(ResidentKeyStoreErrorV1::Damaged)
+                })
+                .map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+pub(crate) fn begin_erasure(
+    records: &mut impl ResidentRecordsV1,
+    host: &impl ResidentHostV1,
+    registry: &mut impl ResidentRegistryV1,
+    identity: KeyIdentityV1,
+    request: ErasureReferenceV1,
+    authorization: Hash,
+) -> Outcome<ResidentPersonErasureStepV1> {
+    let row = row_of(records, identity)?.ok_or(ResidentKeyStoreErrorV1::NotFound)?;
+    let destruction = ResidentPersonDestructionV1::Erasure {
+        request,
+        authorization,
+    };
+    begin_destruction(records, host, registry, row.key_id, destruction)?;
+    let key = person_key(records, &registry.registry()?, row.key_id)?;
+    let ResidentPersonRecordStateV1::DestructionPending(held) = key.state else {
+        return Err(ResidentKeyStoreErrorV1::BackwardState);
+    };
+    reason_erasure(records, host, key.row.reason).map(|erasure| ResidentPersonErasureStepV1 {
+        removal: ResidentPersonKeyRemovalV1 {
+            key_id: row.key_id,
+            person: key.person,
+            erasure,
+        },
+        destruction: key.request(held),
+    })
+}
+
+/// Record the row of the person key that is registered as `identity`, if the
+/// store has one, as destroyed, beside the tombstone of its record.
+pub(crate) fn complete_row(
+    records: &mut impl ResidentRecordsV1,
+    identity: KeyIdentityV1,
+) -> Outcome<()> {
+    row_of(records, identity).and_then(|row| {
+        row.map_or(Ok(()), |row| {
+            let destroyed = ResidentKeyRowV1 {
+                state: ResidentKeyStateV1::Destroyed,
+                ..row
+            };
+            save(records, KEY, &destroyed.key_id, &destroyed)
+        })
+    })
 }
 
 /// The registry record of each person key, which only the Gateway's holder

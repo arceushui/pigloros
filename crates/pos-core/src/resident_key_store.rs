@@ -11,7 +11,7 @@ use ulid::Ulid;
 
 use crate::{
     AppendDedupScope, ConsentAppendPermit, CoreError, EntityId, ErasureReferenceV1, Event,
-    EventDraft, EventId, Hash, TimelineId, WallTime,
+    EventDraft, EventId, Hash, KeyDestructionRequestV1, KeyIdentityV1, TimelineId, WallTime,
 };
 
 /// Why a read or write of the resident key records was refused.
@@ -956,4 +956,100 @@ pub trait ResidentKeyStorePortV1 {
         &mut self,
         actions: &ResidentStartActionsV1,
     ) -> Result<(), ResidentKeyStoreErrorV1>;
+}
+
+/// What the key file step of a person key's destruction needs.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct ResidentPersonKeyRemovalV1 {
+    pub key_id: [u8; 16],
+    pub person: EntityId,
+    /// The erasure that the row's reason names, with the time of its freeze.
+    /// None if the reason is a log entry, which already names the key.
+    pub erasure: Option<(ResidentErasureIdentityV1, WallTime)>,
+}
+
+/// The debug form names no key, person or erasure.
+impl fmt::Debug for ResidentPersonKeyRemovalV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResidentPersonKeyRemovalV1")
+            .finish_non_exhaustive()
+    }
+}
+
+/// A person key whose destruction has begun for an erasure's step.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct ResidentPersonErasureStepV1 {
+    pub removal: ResidentPersonKeyRemovalV1,
+    /// The destruction that the key's registry record is pending under.
+    pub destruction: KeyDestructionRequestV1,
+}
+
+/// The debug form names no key or person.
+impl fmt::Debug for ResidentPersonErasureStepV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResidentPersonErasureStepV1")
+            .finish_non_exhaustive()
+    }
+}
+
+/// The person key rows as the erasure step of the key registry uses them.
+pub trait ResidentPersonErasurePortV1 {
+    /// The row of the person key that is registered as `identity`; none if
+    /// the store has no such row.
+    ///
+    /// # Errors
+    /// Returns the errors of any read.
+    fn resident_person_key(
+        &self,
+        identity: KeyIdentityV1,
+    ) -> Result<Option<ResidentKeyRowV1>, ResidentKeyStoreErrorV1>;
+
+    /// Make the row and the registry record of that key
+    /// `destruction-pending` for the frozen erasure `request` under
+    /// `authorization`, in one transaction. Repeating it changes nothing.
+    ///
+    /// # Errors
+    /// Returns [`ResidentKeyStoreErrorV1::NotFound`] without a row, and the
+    /// errors of
+    /// [`ResidentKeyStorePortV1::begin_resident_person_key_destruction`];
+    /// [`ResidentKeyStoreErrorV1::BackwardState`] for a destroyed key.
+    fn begin_resident_person_erasure(
+        &mut self,
+        identity: KeyIdentityV1,
+        request: ErasureReferenceV1,
+        authorization: Hash,
+    ) -> Result<ResidentPersonErasureStepV1, ResidentKeyStoreErrorV1>;
+}
+
+/// Why the key file step of a person key's destruction did not succeed. The
+/// key stays `destruction-pending`, and the step can be run again.
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+pub enum ResidentKeyRemovalErrorV1 {
+    /// The deletion is not final, and only dropped log entries help.
+    #[error("the deletion log entry does not fit the key file")]
+    DoesNotFit,
+    /// The write failed or its outcome is unknown. Try again.
+    #[error("the key file is unavailable")]
+    Unavailable,
+}
+
+/// The key file step of a person key's destruction, done by the holder of
+/// the key file.
+pub trait ResidentKeyFilePortV1: Send + Sync {
+    /// Write the key file without the key and with its log entry, and wipe
+    /// the key from memory.
+    ///
+    /// Success promises that the key is out of the key file, that the entry
+    /// is in the log, that both are durable and that the key is wiped from
+    /// memory. It does not promise that the copy is confirmed. A repeat
+    /// succeeds the same way, also for a key that the file no longer holds.
+    ///
+    /// # Errors
+    /// Returns [`ResidentKeyRemovalErrorV1`].
+    fn remove_person_key(
+        &self,
+        removal: &ResidentPersonKeyRemovalV1,
+    ) -> Result<(), ResidentKeyRemovalErrorV1>;
 }

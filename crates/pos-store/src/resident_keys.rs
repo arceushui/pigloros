@@ -1067,6 +1067,36 @@ macro_rules! resident_key_store_port {
                 })
             }
         }
+
+        impl pos_core::ResidentPersonErasurePortV1 for $store {
+            fn resident_person_key(
+                &self,
+                identity: pos_core::KeyIdentityV1,
+            ) -> Result<Option<pos_core::ResidentKeyRowV1>, pos_core::ResidentKeyStoreErrorV1> {
+                self.resident_read(|records, _| {
+                    crate::resident_keys::person::row_of(records, identity)
+                })
+            }
+
+            fn begin_resident_person_erasure(
+                &mut self,
+                identity: pos_core::KeyIdentityV1,
+                request: pos_core::ErasureReferenceV1,
+                authorization: pos_core::Hash,
+            ) -> Result<pos_core::ResidentPersonErasureStepV1, pos_core::ResidentKeyStoreErrorV1>
+            {
+                self.resident_person_write(|records, registry, store| {
+                    crate::resident_keys::person::begin_erasure(
+                        records,
+                        store,
+                        registry,
+                        identity,
+                        request,
+                        authorization,
+                    )
+                })
+            }
+        }
     };
 }
 

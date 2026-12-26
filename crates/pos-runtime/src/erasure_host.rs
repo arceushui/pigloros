@@ -217,6 +217,7 @@ trait ErasureHostStore:
     crate::ScheduledAdmissionStoreV1
     + pos_core::GatewayModeBindingPortV1
     + pos_core::GatewayRevisionPortV1
+    + pos_core::ResidentPersonErasurePortV1
     + ErasureInventoryPersistencePortV1
     + ErasureForkPersistencePortV1
     + ErasurePersistencePortV1
@@ -247,6 +248,7 @@ where
     T: crate::ScheduledAdmissionStoreV1
         + pos_core::GatewayModeBindingPortV1
         + pos_core::GatewayRevisionPortV1
+        + pos_core::ResidentPersonErasurePortV1
         + ErasureInventoryPersistencePortV1
         + ErasureForkPersistencePortV1
         + ErasurePersistencePortV1
@@ -2119,6 +2121,8 @@ pub struct ErasureExecutionHostV1 {
     fence_readiness: Option<pos_store::sqlite::erasure_fence_ready::ErasureFenceReadyV1>,
     consent_read_authority: Option<ConsentAuthority>,
     consent_read_required: bool,
+    /// The key file step of a person key's destruction, if the host has one.
+    resident_key_file: Option<Arc<dyn pos_core::ResidentKeyFilePortV1>>,
     #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
     consent_revocation_signer: Option<GatewayRevocationSignerV1>,
     #[cfg(test)]
@@ -2214,6 +2218,7 @@ impl ErasureExecutionHostV1 {
             fence_readiness: None,
             consent_read_authority: None,
             consent_read_required: false,
+            resident_key_file: None,
             #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
             consent_revocation_signer: None,
             #[cfg(test)]
@@ -2916,6 +2921,12 @@ impl ErasureExecutionHostV1 {
             self.poison();
         }
         finished
+    }
+
+    /// Give the host the key file step that an erasure of a person key needs.
+    /// Without it such a key command is refused before it writes anything.
+    pub fn bind_resident_key_file(&mut self, key_file: Arc<dyn pos_core::ResidentKeyFilePortV1>) {
+        self.resident_key_file = Some(key_file);
     }
 
     /// Bind the independently owned consent authority before Gateway commands
@@ -8192,6 +8203,30 @@ mod tests {
                         expected_registry,
                     )
             }
+        }
+    }
+
+    impl pos_core::ResidentPersonErasurePortV1 for FaultStoreV1 {
+        fn resident_person_key(
+            &self,
+            identity: pos_core::KeyIdentityV1,
+        ) -> Result<Option<pos_core::ResidentKeyRowV1>, pos_core::ResidentKeyStoreErrorV1> {
+            pos_core::ResidentPersonErasurePortV1::resident_person_key(&self.inner, identity)
+        }
+
+        fn begin_resident_person_erasure(
+            &mut self,
+            identity: pos_core::KeyIdentityV1,
+            request: ErasureReferenceV1,
+            authorization: Hash,
+        ) -> Result<pos_core::ResidentPersonErasureStepV1, pos_core::ResidentKeyStoreErrorV1>
+        {
+            pos_core::ResidentPersonErasurePortV1::begin_resident_person_erasure(
+                &mut self.inner,
+                identity,
+                request,
+                authorization,
+            )
         }
     }
 

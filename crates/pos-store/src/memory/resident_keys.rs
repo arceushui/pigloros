@@ -4,12 +4,13 @@ use std::collections::BTreeMap;
 
 use pos_core::{
     AppendDedupScope, ConsentAppendPermit, CoreError, EntityId, ErasureErrorV1, ErasureReferenceV1,
-    Event, EventDraft, EventStore, KeyRegistryStateV1, PreparedErasureCasV1, ResidentEndCauseV1,
-    ResidentKeyStoreErrorV1, SeqRange, StoredErasureManifestV1, TimelineId, WallTime,
+    Event, EventDraft, EventStore, KeyIdentityV1, KeyRegistryStateV1, PreparedErasureCasV1,
+    ResidentEndCauseV1, ResidentKeyStoreErrorV1, SeqRange, StoredErasureManifestV1, TimelineId,
+    WallTime,
 };
 
 use super::MemoryStore;
-use crate::resident_keys::person::{stored_registry, ResidentRegistryV1};
+use crate::resident_keys::person::{complete_row, stored_registry, ResidentRegistryV1};
 use crate::resident_keys::{ResidentHostV1, ResidentRecordsV1};
 
 /// Every resident key record of one adapter instance, by kind and key.
@@ -181,6 +182,17 @@ impl MemoryStore {
         )?;
         self.resident_records = records;
         Ok(events)
+    }
+}
+
+impl MemoryStore {
+    /// The resident records with a person key's row recorded as destroyed.
+    pub(super) fn resident_person_row_completed(
+        &self,
+        identity: KeyIdentityV1,
+    ) -> Result<MemoryResidentRecordsV1, ResidentKeyStoreErrorV1> {
+        let mut records = self.resident_records.clone();
+        complete_row(&mut records, identity).map(|()| records)
     }
 }
 

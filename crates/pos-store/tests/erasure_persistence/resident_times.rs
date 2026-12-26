@@ -852,3 +852,6 @@ fn memory_does_not_write_a_freeze_without_its_time() -> TestResult {
     assert_eq!(state.freeze_position(), None);
     Ok(())
 }
+
+#[path = "resident_times/person_erasure.rs"]
+mod person_erasure;
