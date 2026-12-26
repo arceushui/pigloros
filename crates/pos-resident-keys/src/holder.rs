@@ -594,7 +594,8 @@ impl ResidentKeyHolder {
     /// # Errors
     /// Returns [`ResidentKeyErrorV1::DeletionDoesNotFit`] past the size bound,
     /// which leaves the keys in place, [`ResidentKeyErrorV1::Refused`] for an
-    /// entry that the file can't hold, [`ResidentKeyErrorV1::NotStarted`],
+    /// entry that the file can't hold or that names a person's data key and
+    /// isn't an erasure's, [`ResidentKeyErrorV1::NotStarted`],
     /// [`ResidentKeyErrorV1::Closed`] and the errors of a write.
     pub fn destroy(
         &mut self,
@@ -604,6 +605,10 @@ impl ResidentKeyHolder {
     ) -> Result<Option<ResidentFileNoteV1>> {
         let leave = self.started()?;
         let keys = named_keys(&deletion).to_vec();
+        let erasure = matches!(deletion, ResidentDeletionV1::Erasure { .. });
+        if !erasure && self.names_person_data(&keys) {
+            return Err(ResidentKeyErrorV1::Refused);
+        }
         let mut next = self.content.clone();
         let number = next.shared.number + 1;
         let told = record(&mut next.shared.log, deletion, time, number);
@@ -614,6 +619,15 @@ impl ResidentKeyHolder {
         self.reserved.retain(|id| !keys.contains(id));
         let held = self.first_held().contains_key(&told);
         Ok(held.then(|| self.store_note()))
+    }
+
+    /// Whether one of these keys is in the file as a person's data key, which
+    /// has no room and no permission.
+    fn names_person_data(&self, key_ids: &[[u8; 16]]) -> bool {
+        key_ids
+            .iter()
+            .filter_map(|id| find(&self.content, *id))
+            .any(|entry| entry.role == ResidentRoleV1::PersonData)
     }
 
     /// Drops the log entries whose 365 days are over and whose number the

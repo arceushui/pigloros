@@ -324,3 +324,28 @@ fn a_full_file_notes_a_copy_and_takes_no_longer_one() -> TestResult {
     assert!(holder.facts().keys.is_empty());
     Ok(())
 }
+
+#[test]
+fn only_an_erasure_takes_a_persons_data_key() -> TestResult {
+    let state = state()?;
+    let settings = ResidentKeyConfigV1 {
+        roles: vec![ResidentRoleV1::PersonData, ROOM],
+        ..config(&state)
+    };
+    let mut holder = ResidentKeyHolder::create(settings, file_key(), None)?;
+    start(&mut holder)?;
+    let person_key = handed_out(&mut holder, ResidentRoleV1::PersonData)?;
+    let room_key = handed_out(&mut holder, ROOM)?;
+    let before = fs::read(key_path(&state))?;
+    for deletion in [
+        retention(vec![room_key, person_key]),
+        permission(2, Some(person_key)),
+    ] {
+        let refused = holder.destroy(deletion, now(), now());
+        assert_eq!(refused.err(), Some(ResidentKeyErrorV1::Refused));
+    }
+    assert_eq!(fs::read(key_path(&state))?, before);
+    holder.destroy(erasure(1, vec![person_key])?, now(), now())?;
+    assert!(!ids(&holder.facts()).contains(&person_key));
+    Ok(())
+}
