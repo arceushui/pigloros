@@ -6,7 +6,8 @@
 //! area A one Tick later, and area C to area B one Tick after that, each from
 //! the provisional Events of the earlier Ticks of the same generation. Area A
 //! emits the assigned value, whose bytes the host's value port resolves by the
-//! digest the plan binds.
+//! digest the plan binds. A value set on area B or C later in the run replaces
+//! that area's reaction from then on.
 //!
 //! The same sealed plans also run in the Air-Gapped test shape of
 //! `scripts/air-gapped-namespace.sh`: the test binary re-executes itself in a
@@ -51,8 +52,8 @@ use pos_experiment::society_scenario::{
     SOCIETY_ROOM_ID_V1,
 };
 use pos_plugin_society::{
-    decode_signal, AREA_A_INTERVENTION_FIELD, AREA_A_INTERVENTION_SCHEMA_ID, AREA_B_REACTION_VALUE,
-    AREA_C_REACTION_VALUE,
+    decode_signal, SocietyArea, AREA_A_INTERVENTION_FIELD, AREA_A_INTERVENTION_SCHEMA_ID,
+    AREA_B_REACTION_VALUE, AREA_C_REACTION_VALUE,
 };
 use pos_runtime::counterfactual::coordinator::{
     CounterfactualAdmissionErrorV1, CounterfactualAdmissionRequestV1, CounterfactualCoordinatorV1,
@@ -759,7 +760,7 @@ fn a_plan_that_breaks_a_cfp1_rule_is_refused() -> TestResult {
     // The window of this point is Ticks 3 to 6.
     let point = fork_point(cut_at(2))?;
     let digest = intervention_value_digest_v1(250_000);
-    let at = |id, tick| society_intervention_v1(id, tick, digest);
+    let at = |id, tick| society_intervention_v1(SocietyArea::A, id, tick, digest);
     let mut unencodable = at(FIRST_ID, 3);
     unencodable.rationale = "x".repeat(4_097);
     let cases = [
@@ -827,8 +828,8 @@ fn a_later_intervention_replaces_the_value<B: Backend>() -> TestResult {
     let cut = fork.history.cut;
     let moderate = intervention_value_digest_v1(250_000);
     let larger = intervention_value_digest_v1(750_000);
-    let first = society_intervention_v1(FIRST_ID, cut.tick + 1, moderate);
-    let second = society_intervention_v1(SECOND_ID, cut.tick + 2, larger);
+    let first = society_intervention_v1(SocietyArea::A, FIRST_ID, cut.tick + 1, moderate);
+    let second = society_intervention_v1(SocietyArea::A, SECOND_ID, cut.tick + 2, larger);
     let roots = [first.digest()?, second.digest()?];
     let interventions = vec![first, second];
     let mut host = host_for(society_plan_v1(&fork_point(cut)?, interventions)?)?;
@@ -868,7 +869,8 @@ fn a_value_that_is_not_an_integer_fails_the_tick<B: Backend>() -> TestResult {
     let cut = fork.history.cut;
     let bytes = vec![0x40];
     let digest = intervention_value_digest_of_bytes_v1(&bytes);
-    let interventions = vec![society_intervention_v1(FIRST_ID, cut.tick + 1, digest)];
+    let assigned = society_intervention_v1(SocietyArea::A, FIRST_ID, cut.tick + 1, digest);
+    let interventions = vec![assigned];
     let plan = society_plan_v1(&fork_point(cut)?, interventions)?;
     let History { store, .. } = &fork.history;
     let mut stager = RegistryBackedStagerV1::new(
@@ -900,6 +902,134 @@ fn sqlite_a_value_that_is_not_an_integer_fails_the_tick() -> TestResult {
     a_value_that_is_not_an_integer_fails_the_tick::<SqliteStore>()
 }
 
+#[test]
+fn an_intervention_names_the_target_of_its_area() {
+    let cases = [
+        (SocietyArea::A, 7001, "area-a", "signal_a"),
+        (SocietyArea::B, 7002, "area-b", "signal_b"),
+        (SocietyArea::C, 7003, "area-c", "signal_c"),
+    ];
+    for (area, schema, entity_id, field) in cases {
+        let assigned = society_intervention_v1(area, FIRST_ID, 3, [5; 32]);
+        assert_eq!(assigned.target_schema_id, schema);
+        assert_eq!(assigned.target_entity_id, entity_id);
+        assert_eq!(assigned.target_field, field);
+        assert_eq!(assigned.effective_tick, 3);
+        assert_eq!(assigned.value_digest, [5; 32]);
+    }
+}
+
+/// What the area at `position` names as the inputs of its output in `tick`,
+/// besides its own step node.
+fn named_inputs(
+    graph: &ValidatedDependencyGraphV1,
+    registry: &PluginRegistry,
+    (tick, position): (u64, usize),
+) -> TestResult<Vec<[u8; 32]>> {
+    let output = output_node(graph, registry, (tick, position))?;
+    let step = graph
+        .nodes()
+        .iter()
+        .find(|node| {
+            let at = &node.node;
+            (at.tick, at.owner_id.as_str(), at.output_ordinal)
+                == (tick, output.node.owner_id.as_str(), 0)
+        })
+        .ok_or("the step is not recorded")?;
+    Ok(output
+        .input_digests
+        .iter()
+        .copied()
+        .filter(|digest| *digest != step.node.artifact_digest)
+        .collect())
+}
+
+/// The five-Tick plan that sets area A to 250,000 micro-units from the first
+/// Tick and `area` to -750,000 from the fourth, with the digest of the latter
+/// Intervention.
+fn later_set_plan(
+    cut: FactualHeadV1,
+    area: SocietyArea,
+) -> TestResult<(CounterfactualPlanV1, [u8; 32])> {
+    let first_tick = cut.tick + 1;
+    let moderate = intervention_value_digest_v1(250_000);
+    let opposite = intervention_value_digest_v1(-750_000);
+    let on_a = society_intervention_v1(SocietyArea::A, FIRST_ID, first_tick, moderate);
+    let later = society_intervention_v1(area, SECOND_ID, first_tick + 3, opposite);
+    let root = later.digest()?;
+    let point = SocietyForkPointV1 {
+        ticks: NonZeroU64::new(5).ok_or("no Ticks")?,
+        ..fork_point(cut)?
+    };
+    Ok((society_plan_v1(&point, vec![on_a, later])?, root))
+}
+
+/// Area A set to 250,000 micro-units from the first Tick, and `area`, at
+/// `position`, set to -750,000 from the fourth, over five Ticks. Before the
+/// fourth Tick `area` names its neighbour's outputs; from then on it names
+/// only its Intervention.
+fn a_value_set_later<B: Backend>(
+    (area, position): (SocietyArea, usize),
+    expected: [TickValues; 5],
+) -> TestResult<Recomputed> {
+    let mut fork = fork::<B>(&scenario())?;
+    let cut = fork.history.cut;
+    let first_tick = cut.tick + 1;
+    let (plan, root) = later_set_plan(cut, area)?;
+    let host = host_for(plan)?;
+    let (recomputed, graph) = recompute(&mut fork, &host)?;
+    assert_eq!(recomputed.run.failure, None);
+    assert_eq!(recomputed.run.checkpoints.len(), 5);
+    assert_eq!(recomputed.values, expected);
+    assert_eq!(recomputed.recorded_graph, recomputed.published_graph);
+    let named = |tick, position| named_inputs(&graph, &fork.registry, (tick, position));
+    let neighbour = |tick| {
+        output_node(&graph, &fork.registry, (tick, position - 1))
+            .map(|output| output.node.artifact_digest)
+    };
+    let mut reacted_to = vec![neighbour(first_tick)?, neighbour(first_tick + 1)?];
+    reacted_to.sort_unstable();
+    assert_eq!(named(first_tick + 2, position)?, reacted_to);
+    for tick in [first_tick + 3, first_tick + 4] {
+        assert_eq!(named(tick, position)?, vec![root]);
+    }
+    Ok(recomputed)
+}
+
+/// A value set on area B replaces its reaction, and C follows it one Tick
+/// later; a value set on area C changes no other area.
+fn a_value_set_on_b_or_c_replaces_its_reaction<B: Backend>() -> TestResult<[Recomputed; 2]> {
+    let on_b = a_value_set_later::<B>(
+        (SocietyArea::B, 1),
+        [
+            [0.25, 0.0, 0.0],
+            [0.25, 0.125, 0.0],
+            [0.25, 0.125, 0.09375],
+            [0.25, -0.75, 0.09375],
+            [0.25, -0.75, -0.5625],
+        ],
+    )?;
+    let on_c = a_value_set_later::<B>(
+        (SocietyArea::C, 2),
+        [
+            [0.25, 0.0, 0.0],
+            [0.25, 0.125, 0.0],
+            [0.25, 0.125, 0.09375],
+            [0.25, 0.125, -0.75],
+            [0.25, 0.125, -0.75],
+        ],
+    )?;
+    Ok([on_b, on_c])
+}
+
+#[test]
+fn both_stores_reach_identical_digests_when_b_or_c_is_set() -> TestResult {
+    let memory = a_value_set_on_b_or_c_replaces_its_reaction::<MemoryStore>()?;
+    let sqlite = a_value_set_on_b_or_c_replaces_its_reaction::<SqliteStore>()?;
+    assert_eq!(memory, sqlite);
+    Ok(())
+}
+
 /// Two independent hosts, with their own stores, Event IDs and wall times,
 /// that hold the same factual history reach the same checkpoints, result and
 /// graph digests.
@@ -912,30 +1042,37 @@ fn independent_hosts_reach_identical_authoritative_digests() -> TestResult {
     Ok(())
 }
 
-/// The sealed `CFP1` bytes of the ordinary and the adversarial Fork.
+/// The sealed `CFP1` bytes of the ordinary and the adversarial Fork, and of
+/// the runs that set area B or C later.
 fn sealed_plans() -> TestResult<Vec<Vec<u8>>> {
     let cut = factual_history::<SqliteStore>(&scenario())?.cut;
-    [
+    let variants = [
         SocietyPlanVariantV1::Ordinary,
         SocietyPlanVariantV1::Adversarial,
-    ]
-    .into_iter()
-    .map(|variant| Ok(host(cut, variant)?.plan.to_canonical_cbor()?))
-    .collect()
+    ];
+    let mut plans = Vec::new();
+    for variant in variants {
+        plans.push(host(cut, variant)?.plan.to_canonical_cbor()?);
+    }
+    for area in [SocietyArea::B, SocietyArea::C] {
+        plans.push(later_set_plan(cut, area)?.0.to_canonical_cbor()?);
+    }
+    Ok(plans)
 }
 
 /// Recompute one sealed plan on this host, with its own store and registry.
 fn recompute_sealed(plan: &[u8]) -> TestResult<Recomputed> {
     let mut fork = fork::<SqliteStore>(&scenario())?;
     let host = host_for(CounterfactualPlanV1::from_canonical_cbor(plan)?)?;
+    let ticks = host.plan.horizon_tick - host.plan.first_tick + 1;
     let (recomputed, _) = recompute(&mut fork, &host)?;
+    assert_eq!(u64::try_from(recomputed.run.checkpoints.len())?, ticks);
     Ok(recomputed)
 }
 
 fn run_sealed(plan: &[u8]) -> TestResult<Authoritative> {
     let recomputed = recompute_sealed(plan)?;
     assert_eq!(recomputed.run.failure, None);
-    assert_eq!(recomputed.run.checkpoints.len(), TICKS);
     assert_eq!(recomputed.recorded_graph, recomputed.published_graph);
     let result = CounterfactualResultV1::from_canonical_cbor(&recomputed.run.result)?;
     Ok((
@@ -1015,7 +1152,9 @@ fn run_in_air_gapped_namespace(plans: &[Vec<u8>]) -> TestResult<Vec<Authoritativ
 fn compare_local_with_air_gapped() -> TestResult {
     let plans = sealed_plans()?;
     let local = run_all_sealed(&plans)?;
-    assert_ne!(local[0], local[1]);
+    for (index, run) in local.iter().enumerate() {
+        assert!(!local[index + 1..].contains(run));
+    }
     assert_eq!(run_in_air_gapped_namespace(&plans)?, local);
     Ok(())
 }
