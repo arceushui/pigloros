@@ -137,8 +137,8 @@ fn save<T: ResidentRecordV1>(
     let mut bytes = Vec::new();
     ciborium::into_writer(record, &mut bytes)
         .ok()
-        .ok_or(ResidentKeyStoreErrorV1::Unavailable)?;
-    records.put(kind, key, &bytes)
+        .ok_or(ResidentKeyStoreErrorV1::Unavailable)
+        .and_then(|()| records.put(kind, key, &bytes))
 }
 
 fn has(records: &impl ResidentRecordsV1, kind: u8, key: &[u8]) -> Outcome<bool> {
@@ -167,10 +167,13 @@ fn has_live_key(records: &impl ResidentRecordsV1, grant: ResidentGrantRefV1) -> 
 
 /// A key id is accepted once, also after its row is erased.
 fn ensure_unused_id(records: &impl ResidentRecordsV1, key_id: [u8; 16]) -> Outcome<()> {
-    if has(records, KEY, &key_id)? || has(records, ERASED_KEY, &key_id)? {
-        return Err(ResidentKeyStoreErrorV1::Conflict);
-    }
-    Ok(())
+    has(records, KEY, &key_id)
+        .and_then(|used| has(records, ERASED_KEY, &key_id).map(|erased| used || erased))
+        .and_then(|used| {
+            (!used)
+                .then_some(())
+                .ok_or(ResidentKeyStoreErrorV1::Conflict)
+        })
 }
 
 /// Refuses a time that the store has not reached, and a person erased after it.
@@ -199,10 +202,11 @@ pub(crate) fn assign(
     ensure_resident_id_v1(key_id)?;
     ensure_standalone_resident_role_v1(assignment.role())?;
     ensure_unused_id(records, key_id)?;
-    if let Some(room) = assignment.room() {
-        if has(records, RETENTION_ENDING, &room.inner().to_bytes())? {
-            return Err(ResidentKeyStoreErrorV1::RetentionEnded);
-        }
+    let room_ended = assignment.room().map_or(Ok(false), |room| {
+        has(records, RETENTION_ENDING, &room.inner().to_bytes())
+    })?;
+    if room_ended {
+        return Err(ResidentKeyStoreErrorV1::RetentionEnded);
     }
     if let Some((grant, _)) = assignment.grant() {
         if has(records, GRANT_ENDING, &grant_key(grant))? {
@@ -295,6 +299,17 @@ fn covers(
                     erases_after(&erasure, row.assignment.person(), row.highest_time_read)
                 })
             }),
+        ending => ending_covers(records, row, ending),
+    }
+}
+
+/// Whether the store has noted the ending that `reason` names for the key of `row`.
+fn ending_covers(
+    records: &impl ResidentRecordsV1,
+    row: &ResidentKeyRowV1,
+    reason: ResidentDestructionReasonV1,
+) -> Outcome<bool> {
+    match reason {
         ResidentDestructionReasonV1::GrantEnding(grant) => {
             load(records, GRANT_ENDING, &grant_key(grant)).map(|ended| {
                 ended.is_some_and(|ended: ResidentEndedGrantV1| {
@@ -306,8 +321,10 @@ fn covers(
             has(records, RETENTION_ENDING, &room.inner().to_bytes())
                 .map(|noted| noted && row.assignment.room() == Some(room))
         }
-        // Only a person key has this reason, and the store can't read the log.
-        ResidentDestructionReasonV1::LogEntry(_) => Ok(false),
+        // No ending: only a person key has a log entry, which the store can't read.
+        ResidentDestructionReasonV1::Erasure(_) | ResidentDestructionReasonV1::LogEntry(_) => {
+            Ok(false)
+        }
     }
 }
 
@@ -754,7 +771,6 @@ fn ended_grants(records: &impl ResidentRecordsV1) -> Outcome<Vec<ResidentEndedGr
 }
 
 fn standing(
-    records: &impl ResidentRecordsV1,
     host: &impl ResidentHostV1,
     named: &ResidentLogGrantV1,
 ) -> Outcome<ResidentGrantStandingV1> {
@@ -775,7 +791,8 @@ fn standing(
             && ConsentRevokedV1::decode(&event.payload)
                 .is_ok_and(|revocation| revocation.grant_seq == given.seq.as_u64())
     });
-    if revoked || has(records, GRANT_ENDING, &grant_key(named.grant))? {
+    // A noted ending is appended with its revocation Event.
+    if revoked {
         Ok(ResidentGrantStandingV1::Ended)
     } else {
         Ok(ResidentGrantStandingV1::Given)
@@ -809,9 +826,12 @@ pub(crate) fn start_facts(
     host: &impl ResidentHostV1,
     query: &ResidentStartQueryV1,
 ) -> Outcome<ResidentStartFactsV1> {
+    let (keys, person_records) = holder_rows(records, query.holder).and_then(|keys| {
+        person::records(host, query.holder).map(|person_records| (keys, person_records))
+    })?;
     Ok(ResidentStartFactsV1 {
-        keys: holder_rows(records, query.holder)?,
-        person_records: person::records(host, query.holder)?,
+        keys,
+        person_records,
         files: files(records, query.holder)?,
         erasures: frozen_erasures(records, host)?,
         ended_grants: ended_grants(records)?,
@@ -819,7 +839,7 @@ pub(crate) fn start_facts(
         log_grants: query
             .log_grants
             .iter()
-            .map(|named| standing(records, host, named))
+            .map(|named| standing(host, named))
             .collect::<Outcome<_>>()?,
         withdrawn: load_all(records, WITHDRAWN)?,
         repeats: load_all(records, REPEAT)?,

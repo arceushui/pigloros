@@ -260,7 +260,7 @@ fn damaged(facts: Option<&ResidentFileFactsV1>, store: &ResidentStartFactsV1) ->
             && !reasons.holds(row)
             && !named.contains(&row.key_id)
     });
-    unregistered(store) || misnamed || untimed || unexplained
+    [misnamed, untimed, unexplained].contains(&true) || unregistered(store)
 }
 
 /// A person, an epoch and the state that a row or a registry record has.
@@ -391,6 +391,17 @@ fn naming_digest<'a>(
     log.into_iter()
         .filter(|entry| named_keys(&entry.deletion).contains(&key_id))
         .find_map(resident_log_entry_authorization)
+}
+
+/// The digest that an active person key, unless lost, begins its destruction with.
+fn beginning_digest(
+    log: &[ResidentLogEntryV1],
+    row: &ResidentKeyRowV1,
+    lost: bool,
+) -> Option<Hash> {
+    (row.state == ResidentKeyStateV1::Active && !lost)
+        .then(|| naming_digest(log, row.key_id))
+        .flatten()
 }
 
 /// A key file and the store's facts, side by side.
@@ -614,13 +625,10 @@ impl<'a> Check<'a> {
             .chain(missing.map(|row| (row, true)))
         {
             if matches!(row.assignment, ResidentKeyAssignmentV1::PersonData { .. }) {
-                let active = row.state == ResidentKeyStateV1::Active;
                 actions.with_registry.push(ResidentRegistryActionV1 {
                     key_id: row.key_id,
                     lost,
-                    log_entry: (active && !lost)
-                        .then(|| naming_digest(log, row.key_id))
-                        .flatten(),
+                    log_entry: beginning_digest(log, row, lost),
                 });
             } else if lost {
                 actions.lost.push(row.key_id);

@@ -247,7 +247,7 @@ fn a_refused_restore_leaves_both_records_as_they_are() -> TestResult {
     let before = kept()?;
     let not_older = Some(ResidentKeyErrorV1::KeyFileNotOlder);
     assert_eq!(town.restore(&town.given())?.err(), not_older);
-    assert!(kept()? == before, "the files differs");
+    assert!(kept()? == before, "the files differ");
 
     town.lose_the_file()?;
     let records = || -> std::io::Result<(Vec<u8>, Vec<u8>)> {
