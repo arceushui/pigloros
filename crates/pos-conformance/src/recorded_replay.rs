@@ -163,13 +163,13 @@ pub fn execute_recorded_replay_v1(
         )
         .map(|snapshot| (claim, export, snapshot))
     });
-    match rebuilt {
-        Ok((claim, export, snapshot)) => {
+    rebuilt.map_or_else(
+        |refusal| header.refuse(refusal),
+        |(claim, export, snapshot)| {
             history_stream(export.timeline.id(), &export.events, &snapshot)
                 .and_then(|actual| header.compare(claim, expected, &actual))
-        }
-        Err(refusal) => header.refuse(refusal),
-    }
+        },
+    )
 }
 
 /// The result header of one run and, when its closure is admitted, the claim
