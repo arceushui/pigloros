@@ -15,12 +15,14 @@ mod unknown;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::fs;
+use std::io::ErrorKind;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
 use pos_core::{
-    ResidentFileNoteV1, ResidentHolderV1, ResidentLoggedErasureV1, ResidentNotedFileV1,
+    Hash, ResidentFileNoteV1, ResidentHolderV1, ResidentLoggedErasureV1, ResidentNotedFileV1,
     ResidentRoleV1, WallTime,
 };
 use pos_crypto::resident::key_file::{
@@ -123,6 +125,16 @@ pub struct ResidentKeyConfigV1 {
     /// Other directories whose file system the second place may not share,
     /// such as the store's.
     pub other_directories: Vec<PathBuf>,
+}
+
+impl ResidentKeyConfigV1 {
+    /// Whether anything stands under the key file's name, readable or not.
+    /// Takes no lock and opens nothing.
+    #[must_use]
+    pub fn key_file_there(&self) -> bool {
+        let path = self.state_directory.join(Names::of(self.holder).file);
+        !fs::symlink_metadata(path).is_err_and(|error| error.kind() == ErrorKind::NotFound)
+    }
 }
 
 /// How far a holder has come.
@@ -552,6 +564,21 @@ impl ResidentKeyHolder {
     /// or shows no row with its id.
     pub fn give_back(&mut self, key_id: [u8; 16]) {
         self.reserved.remove(&key_id);
+    }
+
+    /// The fingerprint of a reserved key, with which the store assigns it.
+    ///
+    /// # Errors
+    /// Returns [`ResidentKeyErrorV1::UnknownKey`] for a key that isn't
+    /// reserved, [`ResidentKeyErrorV1::NotStarted`] and
+    /// [`ResidentKeyErrorV1::Closed`].
+    pub fn reserved_material_digest(&self, key_id: [u8; 16]) -> Result<Hash> {
+        self.usable()?;
+        self.reserved
+            .get(&key_id)
+            .and_then(|id| find(&self.content, *id))
+            .map(|entry| entry.key.material_digest())
+            .ok_or(ResidentKeyErrorV1::UnknownKey)
     }
 
     /// Marks a reserved key as handed out, after its assignment has committed
