@@ -419,6 +419,10 @@ impl ResidentKeyHolder {
         self.commit(next)
             .map(|()| {
                 self.copies.succeeded(now);
+                // A change since this copy was sealed still waits for one.
+                if note.number < self.content.shared.number {
+                    self.copies.due_now();
+                }
                 self.store_note()
             })
             .inspect_err(|_| self.copies.failed(now))
