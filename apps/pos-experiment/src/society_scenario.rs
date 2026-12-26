@@ -177,9 +177,9 @@ pub fn society_plan_v1(
 /// Which counterfactual plan of the scenario to build.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SocietyPlanVariantV1 {
-    /// Area A is assigned a moderate value.
+    /// Area A is assigned a moderate positive value.
     Ordinary,
-    /// Area A is assigned the adversarial value.
+    /// Area A is assigned a negative value, so the areas move the other way.
     Adversarial,
 }
 
@@ -189,7 +189,7 @@ impl SocietyPlanVariantV1 {
     pub const fn value_micro(self) -> i64 {
         match self {
             Self::Ordinary => 250_000,
-            Self::Adversarial => 750_000,
+            Self::Adversarial => -750_000,
         }
     }
 

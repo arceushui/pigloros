@@ -328,6 +328,7 @@ struct Host {
     profile: ExecutionProfileV1,
     snapshot: TrustPolicySnapshotV1,
     claim: ReplayClaimEvaluationV1,
+    values: SocietyInterventionValuesV1,
 }
 
 fn execution_profile() -> TestResult<ExecutionProfileV1> {
@@ -367,6 +368,7 @@ fn host_for(plan: CounterfactualPlanV1) -> TestResult<Host> {
         profile,
         snapshot,
         claim: exact_evaluation()?,
+        values: SocietyInterventionValuesV1::of_variants(),
     })
 }
 
@@ -437,9 +439,8 @@ fn recompute<B: Backend>(
         cut.last_seq,
         fork.prefix.clone(),
     );
-    let values = SocietyInterventionValuesV1::of_variants();
-    let derivation = published(&mut stager, &values, store, &host.plan)?;
-    let admitted = admit_and_recompute(store, host, (&mut stager, &values), derivation)?;
+    let derivation = published(&mut stager, &host.values, store, &host.plan)?;
+    let admitted = admit_and_recompute(store, host, &mut stager, derivation)?;
     read_back(&*store, &host.plan, cut.last_seq, admitted)
 }
 
@@ -453,10 +454,7 @@ struct Admitted {
 fn admit_and_recompute<B: Backend>(
     store: &mut B,
     host: &Host,
-    (stager, values): (
-        &mut RegistryBackedStagerV1<'_>,
-        &SocietyInterventionValuesV1,
-    ),
+    stager: &mut RegistryBackedStagerV1<'_>,
     derivation: CounterfactualFrontierDerivationV1,
 ) -> TestResult<Admitted> {
     let published_graph = derivation.frontier.dependency_graph_digest;
@@ -466,7 +464,7 @@ fn admit_and_recompute<B: Backend>(
         &Authority,
         &mut Precomputed(derivation),
         stager,
-        values,
+        &host.values,
         &mut GenericForksOnlyV1,
     )?;
     let request = CounterfactualSuffixRequestV1 {
@@ -477,7 +475,12 @@ fn admit_and_recompute<B: Backend>(
         evaluator_identity_digest: EVALUATOR,
     };
     Ok(Admitted {
-        run: coordinator.recompute_suffix(&request, stager, values, &mut GenericForksOnlyV1)?,
+        run: coordinator.recompute_suffix(
+            &request,
+            stager,
+            &host.values,
+            &mut GenericForksOnlyV1,
+        )?,
         published_graph,
         observation: receipt.declared_observation_digest(),
     })
@@ -643,7 +646,7 @@ fn assert_cascade_edges(
 const fn area_a_value(variant: SocietyPlanVariantV1) -> f64 {
     match variant {
         SocietyPlanVariantV1::Ordinary => 0.25,
-        SocietyPlanVariantV1::Adversarial => 0.75,
+        SocietyPlanVariantV1::Adversarial => -0.75,
     }
 }
 
@@ -719,7 +722,7 @@ fn a_variant_plan_assigns_area_a_from_the_first_tick_after_the_cut() -> TestResu
     assert_eq!(assigned.effective_tick, 3);
     assert_eq!(assigned.value_digest, intervention_value_digest_v1(250_000));
     assert_eq!(SocietyPlanVariantV1::Ordinary.value_micro(), 250_000);
-    assert_eq!(SocietyPlanVariantV1::Adversarial.value_micro(), 750_000);
+    assert_eq!(SocietyPlanVariantV1::Adversarial.value_micro(), -750_000);
     Ok(())
 }
 
@@ -807,7 +810,11 @@ fn the_value_port_holds_no_bytes_for_an_unknown_digest() -> TestResult {
         Some(intervention_value_cbor_v1(250_000))
     );
     assert_eq!(
-        values.value_bytes(&intervention_value_digest_v1(500_000))?,
+        values.value_bytes(&intervention_value_digest_v1(-750_000))?,
+        Some(intervention_value_cbor_v1(-750_000))
+    );
+    assert_eq!(
+        values.value_bytes(&intervention_value_digest_v1(750_000))?,
         None
     );
     Ok(())
@@ -819,12 +826,14 @@ fn a_later_intervention_replaces_the_value<B: Backend>() -> TestResult {
     let mut fork = fork::<B>(&scenario())?;
     let cut = fork.history.cut;
     let moderate = intervention_value_digest_v1(250_000);
-    let adversarial = intervention_value_digest_v1(750_000);
+    let larger = intervention_value_digest_v1(750_000);
     let first = society_intervention_v1(FIRST_ID, cut.tick + 1, moderate);
-    let second = society_intervention_v1(SECOND_ID, cut.tick + 2, adversarial);
+    let second = society_intervention_v1(SECOND_ID, cut.tick + 2, larger);
     let roots = [first.digest()?, second.digest()?];
     let interventions = vec![first, second];
-    let host = host_for(society_plan_v1(&fork_point(cut)?, interventions)?)?;
+    let mut host = host_for(society_plan_v1(&fork_point(cut)?, interventions)?)?;
+    let held = [250_000, 750_000].map(intervention_value_cbor_v1);
+    host.values = SocietyInterventionValuesV1::new(held.into());
     let (recomputed, graph) = recompute(&mut fork, &host)?;
     assert_eq!(recomputed.run.failure, None);
     assert_eq!(
