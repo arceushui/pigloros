@@ -5,11 +5,11 @@ use std::fmt;
 use bech32::primitives::decode::CheckedHrpstring;
 use bech32::primitives::iter::{ByteIterExt, Fe32IterExt};
 use bech32::{Bech32m, Hrp};
-use pos_core::WallTime;
+use pos_core::{ResidentHolderV1, WallTime};
 use zeroize::Zeroizing;
 
 use super::keys::{ResidentCheckingKeyV1, ResidentRecoveryKeyV1, ResidentRecoveryPublicKeyV1};
-use super::{non_zero, require, ResidentErrorV1, ResidentHolderV1};
+use super::{holder_of, non_zero, require, ResidentErrorV1};
 
 const RECEIPT: Hrp = Hrp::parse_unchecked("pgreceipt");
 const RECOVERY: Hrp = Hrp::parse_unchecked("pgrecovery");
@@ -63,7 +63,7 @@ fn take<const N: usize>(fields: &mut impl Iterator<Item = u8>) -> [u8; N] {
 
 fn take_holder(fields: &mut impl Iterator<Item = u8>) -> Result<ResidentHolderV1, ResidentErrorV1> {
     let [code] = take(fields);
-    ResidentHolderV1::from_code(u64::from(code))
+    holder_of(u64::from(code))
 }
 
 /// `pgreceipt`: which copy a holder last confirmed.
