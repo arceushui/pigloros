@@ -139,11 +139,13 @@ fn check_code_report(holder: ResidentHolderV1, check_code: [u8; 5]) -> ResidentO
 }
 
 fn read_copy(path: &Path) -> Result<Vec<u8>, ResidentCommandErrorV1> {
-    // One byte more than a copy has, so that a larger file is not one.
-    let limit = MAX_RESIDENT_COPY_BYTES as u64 + 1;
+    // No more is read than the largest copy has.
     let mut bytes = Vec::new();
     File::open(path)
-        .and_then(|file| file.take(limit).read_to_end(&mut bytes))
+        .and_then(|file| {
+            file.take(MAX_RESIDENT_COPY_BYTES as u64)
+                .read_to_end(&mut bytes)
+        })
         .map(|_| bytes)
         .or(Err(ResidentCommandErrorV1::CopyFile))
 }

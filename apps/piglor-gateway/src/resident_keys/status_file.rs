@@ -339,7 +339,7 @@ pub fn write_resident_status_file(
 /// Returns an error for a file that can't be read, that isn't a private file
 /// of this user, or that isn't of the form this module writes.
 pub fn read_resident_status_file(path: &Path) -> io::Result<Option<ResidentStatusFileV1>> {
-    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+    let flags = rustix::fs::OFlags::NOFOLLOW.union(rustix::fs::OFlags::NONBLOCK);
     let mut file = match OpenOptions::new()
         .read(true)
         .custom_flags(flags.bits().cast_signed())

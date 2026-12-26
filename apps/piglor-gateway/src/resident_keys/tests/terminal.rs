@@ -6,7 +6,9 @@ use std::os::fd::AsFd as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::thread;
+use std::time::{Duration, Instant};
 
+use rustix::fs::{fcntl_setfl, OFlags};
 use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
 use rustix::termios::{tcgetattr, LocalModes};
 
@@ -22,18 +24,27 @@ fn pseudo_terminal() -> TestResult<(File, File)> {
     let slave = OpenOptions::new()
         .read(true)
         .write(true)
-        .custom_flags(rustix::fs::OFlags::NOCTTY.bits().cast_signed())
+        .custom_flags(OFlags::NOCTTY.bits().cast_signed())
         .open(std::ffi::OsStr::from_bytes(name.as_bytes()))?;
     Ok((File::from(master), slave))
 }
 
-/// Reads what the terminal shows until it ends with `end`.
+/// Reads what the terminal shows until it ends with `end`. The master doesn't
+/// block, so that a terminal that shows nothing fails the test.
 fn until(master: &mut File, end: &str) -> io::Result<String> {
+    let deadline = Instant::now() + Duration::from_secs(10);
     let mut shown = Vec::new();
     let mut byte = [0];
     while !shown.ends_with(end.as_bytes()) {
-        master.read_exact(&mut byte)?;
-        shown.push(byte[0]);
+        match master.read_exact(&mut byte) {
+            Ok(()) => shown.push(byte[0]),
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => return Err(error),
+        }
     }
     Ok(String::from_utf8_lossy(&shown).into_owned())
 }
@@ -46,13 +57,14 @@ fn echoes(terminal: &File) -> TestResult<bool> {
 fn read(typed: &[u8]) -> TestResult<(io::Result<String>, String)> {
     let (mut master, slave) = pseudo_terminal()?;
     assert!(echoes(&slave)?);
+    fcntl_setfl(&master, OFlags::NONBLOCK)?;
     let mut terminal = ResidentTtyV1::new(slave.as_fd(), slave.as_fd()).ok_or("not a terminal")?;
     let typed = typed.to_vec();
     let operator = thread::spawn(move || -> io::Result<String> {
-        let mut shown = until(&mut master, "Key: ")?;
+        let prompted = until(&mut master, "Key: ");
+        // Typed even without a prompt, so that the reader isn't left waiting.
         master.write_all(&typed)?;
-        shown.push_str(&until(&mut master, "END\r\n")?);
-        Ok(shown)
+        Ok(prompted? + &until(&mut master, "END\r\n")?)
     });
     let line = terminal.read_hidden("Key: ").map(|line| line.to_string());
     assert!(echoes(&slave)?, "the echo is on again");

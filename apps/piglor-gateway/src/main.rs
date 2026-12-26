@@ -139,7 +139,7 @@ fn main_with_args(args: &[String]) -> std::process::ExitCode {
     if args.get(1).map(String::as_str) == Some("resident-keys") {
         // Its refusals have exit codes of their own.
         let credentials = std::env::var_os("CREDENTIALS_DIRECTORY");
-        return resident_keys_command(&args[2..], credentials).into();
+        return resident_keys_command(&args[2..], credentials);
     }
     match run_main(args) {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -288,16 +288,19 @@ fn run_with_args_and_shutdown_with_environment_and_credentials(
 
 /// `resident-keys <command>`: prints what the command says and returns its
 /// exit code.
-fn resident_keys_command(arguments: &[String], credential_directory: Option<OsString>) -> u8 {
+fn resident_keys_command(
+    arguments: &[String],
+    credential_directory: Option<OsString>,
+) -> std::process::ExitCode {
     #[cfg(target_os = "linux")]
     {
-        print_resident_keys(run_resident_keys(arguments, credential_directory))
+        print_resident_keys(run_resident_keys(arguments, credential_directory)).into()
     }
     #[cfg(not(target_os = "linux"))]
     {
         drop((arguments, credential_directory));
         output_stderr!("Error: resident-keys requires Linux");
-        1
+        std::process::ExitCode::FAILURE
     }
 }
 
@@ -2038,8 +2041,10 @@ mod tests {
                 || offline == words(ResidentCommandErrorV1::PublicKeyFile)
         );
         let process = arguments(&["piglor-gateway", "resident-keys"]);
-        let _exit_code = main_with_args(&process);
-        assert_eq!(resident_keys_command(&[], None), 1);
+        assert_eq!(
+            format!("{:?}", main_with_args(&process)),
+            format!("{:?}", std::process::ExitCode::FAILURE)
+        );
     }
 
     #[cfg(target_os = "linux")]
