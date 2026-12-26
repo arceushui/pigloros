@@ -639,6 +639,7 @@ fn item(
         content,
         state,
         replay_claim,
+        hidden: false,
     }
 }
 
@@ -701,6 +702,19 @@ fn degraded_page() -> SubjectExportPageV1 {
             next_index: 6,
         }),
     }
+}
+
+/// A member of a hidden Timeline is withheld as `unavailable`, not as
+/// `deleted`.
+#[test]
+fn a_hidden_member_is_withheld_as_unavailable() {
+    let mut page = degraded_page();
+    page.members[0].hidden = true;
+    let resource = export_resource(&page).ok_or("the page renders").must();
+    assert_eq!(
+        resource["availability"]["withheld"],
+        json!([{"member": "/members/0/digest", "reason": "unavailable"}])
+    );
 }
 
 /// A page renders as the `Export` resource: its withheld members by page

@@ -124,10 +124,11 @@ pub const EXPORT_ARTIFACT_STATES_V1: [ArtifactStateV1; 12] = [
     ArtifactStateV1::Invalidated,
 ];
 /// Every store fact a data member can have, in mapping order.
-pub const EXPORT_MEMBER_FACTS_V1: [SubjectExportMemberFactV1; 5] = [
+pub const EXPORT_MEMBER_FACTS_V1: [SubjectExportMemberFactV1; 6] = [
     SubjectExportMemberFactV1::TimelineReadable,
     SubjectExportMemberFactV1::TimelineWithheld,
     SubjectExportMemberFactV1::TimelineFrozen,
+    SubjectExportMemberFactV1::TimelineHidden,
     SubjectExportMemberFactV1::RevisionPresent,
     SubjectExportMemberFactV1::RevisionErased,
 ];
@@ -232,6 +233,8 @@ pub enum SubjectExportMemberFactV1 {
     TimelineWithheld,
     /// The Timeline's `Export` fence answers `AccessFrozen`.
     TimelineFrozen,
+    /// The store hides the whole Timeline for geographic evidence.
+    TimelineHidden,
     /// The revision is stored with its content.
     RevisionPresent,
     /// The revision was erased; only its tombstone remains.
@@ -269,7 +272,7 @@ pub struct ExportClaimTimelineV1 {
     pub timeline_id: TimelineId,
     /// Its segment-local head at creation.
     pub local_head: u64,
-    /// Whether it was readable, that is not frozen, at creation.
+    /// Whether it was readable, neither frozen nor hidden, at creation.
     pub available_at_creation: bool,
 }
 
@@ -572,6 +575,10 @@ pub const fn export_member_state_v1(fact: SubjectExportMemberFactV1) -> ExportEv
         SubjectExportMemberFactV1::TimelineFrozen => {
             (TIMELINE_REGISTRATION, ArtifactStateV1::Invalidated)
         }
+        SubjectExportMemberFactV1::TimelineHidden => (
+            TIMELINE_REGISTRATION,
+            ArtifactStateV1::MissingRequiredOutput,
+        ),
         SubjectExportMemberFactV1::RevisionPresent => {
             (REVISION_REGISTRATION, ArtifactStateV1::Retained)
         }
@@ -986,7 +993,7 @@ pub fn decode_export_manifest_v1(
 /// The lifecycle of an export from each member's creation bit and fact (ADR-142 P19).
 ///
 /// It is `Degraded` exactly when a member available at creation is now a
-/// frozen Timeline or an erased revision.
+/// frozen or hidden Timeline or an erased revision.
 #[must_use]
 pub fn export_lifecycle_v1(
     members: &[(bool, SubjectExportMemberFactV1)],
@@ -996,6 +1003,7 @@ pub fn export_lifecycle_v1(
             && matches!(
                 fact,
                 SubjectExportMemberFactV1::TimelineFrozen
+                    | SubjectExportMemberFactV1::TimelineHidden
                     | SubjectExportMemberFactV1::RevisionErased
             )
     });
@@ -1032,6 +1040,7 @@ const fn export_fact_is_timeline(fact: SubjectExportMemberFactV1) -> bool {
         SubjectExportMemberFactV1::TimelineReadable
             | SubjectExportMemberFactV1::TimelineWithheld
             | SubjectExportMemberFactV1::TimelineFrozen
+            | SubjectExportMemberFactV1::TimelineHidden
     )
 }
 
@@ -1105,10 +1114,13 @@ fn export_row_is_valid(row: &ExportManifestRowV1, include: ExportIncludeV1) -> b
     } else {
         include.revisions
     };
-    let frozen = matches!(row.fact, SubjectExportMemberFactV1::TimelineFrozen);
+    let without_bytes = matches!(
+        row.fact,
+        SubjectExportMemberFactV1::TimelineFrozen | SubjectExportMemberFactV1::TimelineHidden
+    );
     [
         export_fact_is_timeline(row.fact) == timeline,
-        row.content.is_none() == frozen,
+        row.content.is_none() == without_bytes,
         row.content.is_none_or(|content| {
             usize::try_from(content.byte_size).is_ok_and(|size| size <= MAX_EXPORT_MEMBER_BYTES_V1)
         }),

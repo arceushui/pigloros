@@ -5,9 +5,11 @@
 use std::{cell::Cell, fmt::Debug, io::Write};
 
 use pos_core::{
+    geo_admission::{GeoLocationAdmissionInputV1, GeoLocationAdmissionRequestV1},
     ErasureContainmentGateV1, ErasureRecoveryLimitsV1, ErasureReferenceV1, ErasureReplayClaimV1,
     EventStore, GatewayModeBindingHostV1, GatewayModeProfileRefV1, GatewayRevisionKindV1,
-    GatewayRevisionStateV1, GatewayRevisionTombstoneV1, Hash,
+    GatewayRevisionStateV1, GatewayRevisionTombstoneV1, GeoLocationAdmissionFenceV1, Hash,
+    OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore,
 };
 use pos_runtime::{
     decode_export_events_member_v1, decode_export_manifest_v1, decode_export_revision_member_v1,
@@ -15,7 +17,7 @@ use pos_runtime::{
     ExportWithheldReasonV1, PreviewRevisionRefV1, SubjectExportLifecycleV1,
     EXPORT_READ_CHUNK_EVENTS_V1, MAX_EXPORT_MEMBER_BYTES_V1,
 };
-use pos_store::{sqlite::SqliteStore, StoreConfig};
+use pos_store::{memory::MemoryStore, sqlite::SqliteStore, StoreConfig};
 use serde::Serialize;
 use ulid::Ulid;
 
@@ -875,6 +877,7 @@ fn a_frozen_member_contributes_no_commit_epoch() {
         id: root,
         local_head: 1,
         meta: None,
+        hidden: false,
     }];
     let limits = ExportLimitsV1::SERVED;
     let budget = export_budget(&limits, Instant::now());
@@ -2003,7 +2006,7 @@ fn a_page_stops_at_100_members_or_before_its_65th_withheld_entry() {
     let mut host = export_host();
     let actor = EntityId::new();
     let mut frozen: Vec<ExportClaimTimelineV1> = (0..70)
-        .map(|_| pinned_export_timeline(TimelineId::new(), 1, false))
+        .map(|_| pinned_export_timeline(owned_root(&mut host, actor, 0), 1, false))
         .collect();
     frozen.sort_by_key(|timeline| timeline.timeline_id);
     let erased = |count: u64| -> Vec<ExportClaimRevisionV1> {
@@ -2482,6 +2485,7 @@ fn the_epoch_lookups_check_the_deadline_after_every_chunk() {
             id: meta.id,
             meta: Some(meta.clone()),
             local_head,
+            hidden: false,
         };
         let mut epochs = BTreeSet::new();
         let looked_up = export_timeline_epochs(binding, &timeline, &mut epochs, (deadline, &clock));
@@ -2494,6 +2498,7 @@ fn the_epoch_lookups_check_the_deadline_after_every_chunk() {
         id: meta.id,
         meta: Some(meta),
         local_head: 257,
+        hidden: false,
     };
     let late = || deadline;
     let mut epochs = BTreeSet::new();
@@ -2615,6 +2620,7 @@ fn a_failing_binding_port_is_a_store_failure() {
         id: meta.id,
         meta: Some(meta),
         local_head: 1,
+        hidden: false,
     };
     let deadline = Instant::now() + Duration::from_secs(1);
     for (error, expected) in [
@@ -2701,6 +2707,7 @@ fn every_local_sequence_is_looked_up_exactly_once() {
         id: meta.id,
         meta: Some(meta),
         local_head: 600,
+        hidden: false,
     };
     let port = ScriptedBindingV1::recording_binding_port();
     let mut epochs = BTreeSet::new();
@@ -2827,4 +2834,208 @@ fn a_consent_read_error_is_the_consent_build_error() {
         subject_export_read_error(ExportReadErrorV1::Consent(refusal), &ExportLimitsV1::SERVED),
         ExportBuildErrorV1::Consent(refusal)
     );
+}
+
+/// The consent an `OwnTracks` enrollment is fenced by.
+const GEOGRAPHY_CONSENT: ([u8; 32], u64, [u8; 32]) = ([1; 32], 1, [2; 32]);
+
+/// Seed `store` with the Local binding, a root of `actor` and the `OwnTracks`
+/// enrollment that lets geographic evidence reach that root.
+fn seed_geographic_root<S>(store: &mut S, actor: EntityId) -> TimelineId
+where
+    S: EventStore + GatewayModeBindingPortV1 + OwnTracksEnrollmentStore,
+{
+    bind_test_store(store, GatewayModeProfileIdV1::Local).must();
+    let root = store
+        .create_timeline_with_meta(TimelineMeta::root_owned("r", actor))
+        .must()
+        .id();
+    let fence = GeoLocationAdmissionFenceV1::new(1, GEOGRAPHY_CONSENT, (1, false, 1));
+    store
+        .pair_owntracks_enrollment(OwnTracksEnrollmentRequestV1::new(
+            root, actor, fence, [3; 32],
+        ))
+        .must();
+    root
+}
+
+/// Admit one geographic observation of `actor` into the enrolled `root`.
+fn admit_geography(host: &mut ErasureExecutionHostV1, root: TimelineId, actor: EntityId) {
+    let request = GeoLocationAdmissionRequestV1::from_input(GeoLocationAdmissionInputV1::new(
+        root,
+        actor,
+        CanonicalBytes::from_static(b"payload"),
+        1,
+        GEOGRAPHY_CONSENT,
+        (1, false, 2),
+        ([4; 32], [5; 32]),
+    ));
+    let outcome = host
+        .command_sender()
+        .must()
+        .admit_geo_location(request)
+        .must();
+    assert!(outcome.is_accepted());
+}
+
+fn memory_geographic_host(actor: EntityId) -> (ErasureExecutionHostV1, TimelineId) {
+    let mut store = MemoryStore::new();
+    store
+        .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
+        .must();
+    let root = seed_geographic_root(&mut store, actor);
+    let host = ErasureExecutionHostV1::recover_memory_gateway_fixture(
+        store,
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    )
+    .must();
+    let host = test_attach_host(host, &test_binding(GatewayModeProfileIdV1::Local, []));
+    (host, root)
+}
+
+fn sqlite_geographic_host(
+    directory: &tempfile::TempDir,
+    actor: EntityId,
+) -> (ErasureExecutionHostV1, TimelineId) {
+    let path = directory
+        .path()
+        .join("geographic.db")
+        .to_str()
+        .ok_or("temporary path is not UTF-8")
+        .must()
+        .to_owned();
+    let mut store = SqliteStore::open(&path).must();
+    store
+        .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
+        .must();
+    let root = seed_geographic_root(&mut store, actor);
+    drop(store);
+    let host = ErasureExecutionHostV1::open_gateway_verified_empty(
+        StoreConfig::Sqlite { path },
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    )
+    .must();
+    let host = test_attach_host(host, &test_binding(GatewayModeProfileIdV1::Local, []));
+    (host, root)
+}
+
+/// Of the `events` member of `timeline` in `export_id`: whether it is
+/// hidden, whether it has bytes, and the refusal of a read of them.
+fn hidden_state(
+    host: &mut ErasureExecutionHostV1,
+    actor: EntityId,
+    export_id: EventId,
+    timeline: TimelineId,
+) -> (bool, bool, String) {
+    let page = export_ok(read_export_page(host, actor, export_id, None)).must();
+    let member_ref = export_member_ref_v1(ExportDataSourceV1::Timeline(timeline));
+    let item = page
+        .members
+        .into_iter()
+        .find(|item| item.member_ref == member_ref)
+        .ok_or("the Timeline is a member")
+        .must();
+    let answer = refusal_text(member_bytes_of(host, actor, export_id, item.index));
+    (item.hidden, item.content.is_some(), answer)
+}
+
+/// Geographic evidence that reaches a pinned root, the parent of a pinned
+/// Fork, leaves the export readable; a later export pins the hidden members
+/// unavailable, and a freeze takes precedence over the evidence. `SQLite`
+/// hides the Fork by lineage, Memory only the root.
+fn check_geographic_evidence(
+    mut host: ErasureExecutionHostV1,
+    actor: EntityId,
+    root: TimelineId,
+    fork_is_hidden: bool,
+) {
+    append_export_event(&mut host, root, actor, "note", vec![1]);
+    let fork = host
+        .command_sender()
+        .must()
+        .fork_timeline(root, Seq::from_u64(1), "f")
+        .must()
+        .id();
+    append_export_event(&mut host, fork, actor, "note", vec![2]);
+    let admission = export_admission_of(ExportLimitsV1::SERVED);
+    let before = export_ok(admit_export(
+        &mut host,
+        &fresh_export_commit(actor, "k-1", EVENTS),
+        &admission,
+    ))
+    .must();
+    admit_geography(&mut host, root, actor);
+
+    let hidden = (true, false, "NotFound".to_owned());
+    let served = (false, true, String::new());
+    let fork_state = if fork_is_hidden {
+        hidden.clone()
+    } else {
+        served
+    };
+    assert_eq!(
+        hidden_state(&mut host, actor, before.export_id, root),
+        hidden
+    );
+    assert_eq!(
+        hidden_state(&mut host, actor, before.export_id, fork),
+        fork_state
+    );
+    let read = export_ok(read_export_page(&mut host, actor, before.export_id, None)).must();
+    assert_eq!(read.lifecycle, SubjectExportLifecycleV1::Degraded);
+    assert_eq!(
+        read.replay_claim,
+        ErasureReplayClaimV1::UnverifiableArtifactsMissing
+    );
+    drop(export_ok(member_bytes_of(&mut host, actor, before.export_id, 0)).must());
+
+    let after = export_ok(admit_export(
+        &mut host,
+        &fresh_export_commit(actor, "k-2", EVENTS),
+        &admission,
+    ))
+    .must();
+    let available = |timeline| {
+        after
+            .claim
+            .timelines
+            .iter()
+            .find(|pinned| pinned.timeline_id == timeline)
+            .map(|pinned| pinned.available_at_creation)
+    };
+    assert_eq!(available(root), Some(false));
+    assert_eq!(available(fork), Some(!fork_is_hidden));
+    assert_eq!(
+        hidden_state(&mut host, actor, after.export_id, root),
+        hidden
+    );
+    let read = export_ok(read_export_page(&mut host, actor, after.export_id, None)).must();
+    assert_eq!(read.lifecycle, SubjectExportLifecycleV1::Exported);
+
+    host.freeze_timeline_for_test(root);
+    let frozen = export_ok(admit_export(
+        &mut host,
+        &fresh_export_commit(actor, "k-3", EVENTS),
+        &admission,
+    ))
+    .must();
+    let erased = (false, false, "MemberDeleted".to_owned());
+    for export_id in [before.export_id, after.export_id, frozen.export_id] {
+        assert_eq!(hidden_state(&mut host, actor, export_id, root), erased);
+    }
+}
+
+#[test]
+fn geographic_evidence_after_the_cut_keeps_a_memory_export_readable() {
+    let actor = EntityId::new();
+    let (host, root) = memory_geographic_host(actor);
+    check_geographic_evidence(host, actor, root, false);
+}
+
+#[test]
+fn geographic_evidence_after_the_cut_keeps_a_sqlite_export_readable() {
+    let directory = tempfile::tempdir().must();
+    let actor = EntityId::new();
+    let (host, root) = sqlite_geographic_host(&directory, actor);
+    check_geographic_evidence(host, actor, root, true);
 }

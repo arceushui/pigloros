@@ -40,7 +40,7 @@ use pos_core::{
     CoreError, EntityId, ErasureHostErrorV1, Event, EventDraft, EventId, GatewayModeBindingErrorV1,
     GatewayModeBindingHistoryEntryV1, GatewayModeBindingPortV1, GatewayModeBindingRecordV1,
     GatewayRevisionErrorV1, GatewayRevisionKeyV1, GatewayRevisionPortV1, HostTimelineScopeRowV1,
-    Kind, Seq, TimelineId, TimelineMeta,
+    Kind, Seq, Timeline, TimelineId, TimelineMeta,
 };
 use pos_runtime::{
     decode_export_claim_v1, encode_export_claim_v1, encode_export_events_member_v1,
@@ -240,6 +240,8 @@ struct ExportCutTimelineV1 {
     local_head: u64,
     /// The metadata of a readable Timeline; `None` for one pinned unavailable.
     meta: Option<TimelineMeta>,
+    /// Whether an unavailable Timeline is hidden rather than frozen.
+    hidden: bool,
 }
 
 /// One stored claim, as a read finds it.
@@ -734,6 +736,7 @@ fn export_cut_timeline(
             id: row.id,
             local_head: 0,
             meta: None,
+            hidden: !row.frozen,
         });
     }
     host.read_fenced(|reads| reads.timeline(row.id))
@@ -743,6 +746,7 @@ fn export_cut_timeline(
             id: row.id,
             local_head: timeline.head.as_u64(),
             meta: Some(timeline.meta),
+            hidden: false,
         })
 }
 
@@ -801,9 +805,19 @@ fn build_cut_member(
     limits: &ExportLimitsV1,
 ) -> BuildResult<BuiltExportMemberV1> {
     timeline.meta.as_ref().map_or_else(
-        || Ok(frozen_export_member(timeline.id)),
+        || Ok(unread_cut_member(timeline)),
         |meta| build_timeline_member(host, actor, meta, timeline.local_head, budget, limits),
     )
+}
+
+/// The member of a Timeline the cut pins without a read; a freeze takes
+/// precedence over geographic evidence.
+const fn unread_cut_member(timeline: &ExportCutTimelineV1) -> BuiltExportMemberV1 {
+    if timeline.hidden {
+        hidden_export_member(timeline.id)
+    } else {
+        frozen_export_member(timeline.id)
+    }
 }
 
 /// Add `member`'s bytes to the build's running total, then check the total
@@ -891,10 +905,24 @@ const fn bounded_read_error(
 
 /// The `evidence-missing` member of a frozen Timeline: no bytes, never read.
 const fn frozen_export_member(timeline: TimelineId) -> BuiltExportMemberV1 {
+    unread_export_member(timeline, SubjectExportMemberFactV1::TimelineFrozen)
+}
+
+/// The `evidence-missing` member of a Timeline the store hides for
+/// geographic evidence: no bytes, never read.
+const fn hidden_export_member(timeline: TimelineId) -> BuiltExportMemberV1 {
+    unread_export_member(timeline, SubjectExportMemberFactV1::TimelineHidden)
+}
+
+/// A Timeline member without bytes, for the reason `fact` names.
+const fn unread_export_member(
+    timeline: TimelineId,
+    fact: SubjectExportMemberFactV1,
+) -> BuiltExportMemberV1 {
     BuiltExportMemberV1 {
         row: ExportManifestRowV1 {
             source: ExportDataSourceV1::Timeline(timeline),
-            fact: SubjectExportMemberFactV1::TimelineFrozen,
+            fact,
             content: None,
         },
         bytes: None,
@@ -978,7 +1006,7 @@ fn export_built_member(
 /// Each Event of each `events` member readable at creation counts, kept or
 /// withheld, up to its pinned head; each stored revision its own commit. A
 /// commit with no epoch record (written while the store was unbound) and a
-/// frozen member contribute nothing (C20).
+/// frozen or hidden member contribute nothing (C20).
 fn export_produced_under_epochs(
     host: &mut ErasureExecutionHostV1,
     cut: &[ExportCutTimelineV1],
@@ -990,7 +1018,7 @@ fn export_produced_under_epochs(
     let binding: &dyn GatewayModeBindingPortV1 = host.gateway_mode_binding();
     cut.iter()
         .zip(built)
-        .filter(|(_, member)| member.row.fact != SubjectExportMemberFactV1::TimelineFrozen)
+        .filter(|(_, member)| member.row.content.is_some())
         .try_for_each(|(timeline, _)| {
             export_timeline_epochs(
                 binding,
@@ -1077,7 +1105,7 @@ fn export_claim_timelines(
         .map(|(timeline, member)| ExportClaimTimelineV1 {
             timeline_id: timeline.id,
             local_head: timeline.local_head,
-            available_at_creation: member.row.fact != SubjectExportMemberFactV1::TimelineFrozen,
+            available_at_creation: member.row.content.is_some(),
         })
         .collect()
 }
@@ -1358,8 +1386,8 @@ fn rebuild_export_members(
     Ok(members)
 }
 
-/// One pinned Timeline: never read again once it was unavailable at
-/// creation (P19); otherwise built from its recorded metadata.
+/// One pinned Timeline, from what the store answers for it now: a freeze
+/// refuses it, and any other answer is [`recorded_timeline_member`].
 fn pinned_timeline_member(
     host: &mut ErasureExecutionHostV1,
     actor: EntityId,
@@ -1367,26 +1395,39 @@ fn pinned_timeline_member(
     budget: &mut ExportReadBudgetV1,
     limits: &ExportLimitsV1,
 ) -> BuildResult<BuiltExportMemberV1> {
-    if !pinned.available_at_creation {
-        return Ok(frozen_export_member(pinned.timeline_id));
-    }
     let recorded = host.read_fenced(|reads| reads.timeline(pinned.timeline_id));
     if is_frozen(&recorded) {
         return Ok(frozen_export_member(pinned.timeline_id));
     }
     recorded
         .map_err(export_build_read_error)
-        .and_then(|timeline| timeline.ok_or(ExportBuildErrorV1::Internal))
-        .and_then(|timeline| {
-            build_timeline_member(
-                host,
-                actor,
-                &timeline.meta,
-                pinned.local_head,
-                budget,
-                limits,
-            )
-        })
+        .and_then(|found| recorded_timeline_member(host, actor, (pinned, found), budget, limits))
+}
+
+/// The member of a pinned Timeline the fence does not refuse.
+///
+/// A pinned Timeline is never deleted, so one the store no longer finds is
+/// hidden for geographic evidence. A member unavailable at creation is never
+/// read again (P19); any other is built from its recorded metadata.
+fn recorded_timeline_member(
+    host: &mut ErasureExecutionHostV1,
+    actor: EntityId,
+    (pinned, found): (&ExportClaimTimelineV1, Option<Timeline>),
+    budget: &mut ExportReadBudgetV1,
+    limits: &ExportLimitsV1,
+) -> BuildResult<BuiltExportMemberV1> {
+    match found {
+        None => Ok(hidden_export_member(pinned.timeline_id)),
+        Some(_) if !pinned.available_at_creation => Ok(frozen_export_member(pinned.timeline_id)),
+        Some(timeline) => build_timeline_member(
+            host,
+            actor,
+            &timeline.meta,
+            pinned.local_head,
+            budget,
+            limits,
+        ),
+    }
 }
 
 /// One pinned revision (P11, P17): a revision unavailable at creation is
@@ -1517,7 +1558,22 @@ fn export_data_member_bytes(
     built
         .and_then(|member| charge_export_member(&mut total, member, &budget, limits))
         .map_err(|error| export_rebuild_failure(error, limits))
-        .and_then(|member| member.bytes.ok_or(SubjectExportFailureV1::MemberDeleted))
+        .and_then(export_served_bytes)
+}
+
+/// The bytes of a built member; one without bytes is refused by why.
+fn export_served_bytes(member: BuiltExportMemberV1) -> ExportResult<Vec<u8>> {
+    let refusal = export_no_bytes_refusal(member.row.fact);
+    member.bytes.ok_or(refusal)
+}
+
+/// A hidden Timeline answers as the served reads answer it; any other member
+/// without bytes is erased or frozen.
+const fn export_no_bytes_refusal(fact: SubjectExportMemberFactV1) -> SubjectExportFailureV1 {
+    match fact {
+        SubjectExportMemberFactV1::TimelineHidden => SubjectExportFailureV1::NotFound,
+        _ => SubjectExportFailureV1::MemberDeleted,
+    }
 }
 
 /// Resolve each stored epoch through the binding history (section 6).
@@ -1590,6 +1646,7 @@ fn export_member_items(
         content: Some(export_manifest_content(&rebuilt.manifest_bytes)),
         state: ArtifactRedactionStateV1::None,
         replay_claim: rebuilt.evaluation.replay_claim,
+        hidden: false,
     };
     let data = (1..)
         .zip(rebuilt.members.iter().zip(&rebuilt.evaluation.members))
@@ -1600,6 +1657,7 @@ fn export_member_items(
             content: member.row.content,
             state: evaluated.state,
             replay_claim: evaluated.replay_claim,
+            hidden: member.row.fact == SubjectExportMemberFactV1::TimelineHidden,
         });
     std::iter::once(manifest).chain(data).collect()
 }

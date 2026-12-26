@@ -63,7 +63,8 @@ pub enum SubjectExportFailureV1 {
     Gateway(GatewayError),
     /// Another export build holds the store-wide build slot (P33).
     BuildBusy,
-    /// No such export or member, or one the caller may not read (`404`).
+    /// No such export or member, one the caller may not read, or a member
+    /// whose Timeline the store hides for geographic evidence (`404`).
     NotFound,
     /// The `Idempotency-Key` was used for a different request.
     IdempotencyConflict,
@@ -78,7 +79,8 @@ pub enum SubjectExportFailureV1 {
     StaleCursor,
     /// The cursor's index is at or beyond the export's member count (P36).
     CursorOutOfRange,
-    /// The member's evidence is missing, so it has no bytes (P39 step 7).
+    /// The member's evidence is erased or frozen, so it has no bytes (P39
+    /// step 7).
     MemberDeleted,
     /// The store is inconsistent: the closed internal-failure arm (P32).
     Internal,
@@ -135,6 +137,9 @@ pub struct SubjectExportMemberItemV1 {
     pub state: ArtifactRedactionStateV1,
     /// The member's claim; the export's claim for the manifest.
     pub replay_claim: ErasureReplayClaimV1,
+    /// Whether the store hides the member's Timeline for geographic
+    /// evidence, so that it has no evidence without an erasure.
+    pub hidden: bool,
 }
 
 /// One page of one Subject Export as `getExport` reads it (ADR-142 P35).

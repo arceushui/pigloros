@@ -2286,6 +2286,24 @@ impl ErasureExecutionHostV1 {
             .and_then(|store| Self::recover_with_composition(Box::new(store), composition, limits))
     }
 
+    /// Recover a prepopulated nonproduction Memory fixture with the Gateway
+    /// capability set, so that geographic admission reaches it.
+    ///
+    /// # Errors
+    /// Fails closed unless the fixture's erasure inventory is verified empty.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn recover_memory_gateway_fixture(
+        store: pos_store::memory::MemoryStore,
+        limits: ErasureRecoveryLimitsV1,
+    ) -> Result<Self, ErasureHostErrorV1> {
+        store
+            .detach_fixture_gate_for_host()
+            .map_err(|_| ErasureHostErrorV1::AdapterFailure)
+            .and_then(|store| {
+                Self::recover_verified_empty_gateway_with_limits(Box::new(store), limits)
+            })
+    }
+
     /// Recover a nonproduction `SQLite` fixture with native fault observers.
     ///
     /// # Errors
