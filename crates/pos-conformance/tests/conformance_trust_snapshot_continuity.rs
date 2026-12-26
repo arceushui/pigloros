@@ -6,7 +6,8 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use pos_conformance::{
     check_conformance_trust_pins_v1, check_minimum_protocol_v1, check_trust_snapshot_successor_v1,
     conformance_revoked_key_id_v1, draft_trust_policy_snapshot_bytes_v1,
-    trust_snapshot_single_root_v1, ConformanceArtifactRefusalV1, ConformanceKeyRefusalV1,
+    trust_snapshot_host_operator_root_v1, trust_snapshot_single_root_v1,
+    ConformanceArtifactRefusalV1, ConformanceKeyRefusalV1,
     ConformanceTrustAdmissionErrorV1 as AdmissionError, ConformanceTrustAdmissionPortV1,
     ConformanceTrustAdmissionV1, ConformanceTrustAnchorV1, ConformanceTrustPinErrorV1 as PinError,
     ConformanceTrustPolicyV1, ConformanceTrustRoleV1,
@@ -479,6 +480,47 @@ fn the_pin_check_needs_every_snapshot_to_be_continuable() -> TestResult {
         trust_snapshot_single_root_v1(&record),
         Some(public(OPERATOR))
     );
+    Ok(())
+}
+
+/// A deployment host's record, with an `erasure-bundle/` root beside the operator root, is not
+/// one a CTP1 may bind, though its operator root is found.
+#[test]
+fn a_record_with_a_bundle_root_has_a_host_operator_root_and_no_single_root() -> TestResult {
+    let mut record = first_record();
+    let mut bundle_root = record.trust_roots[0].clone();
+    bundle_root.key_id = "erasure-bundle/vm1".to_owned();
+    bundle_root.public_key = public(NEW_OPERATOR);
+    record.trust_roots.push(bundle_root);
+    let snapshot = sealed(record.clone(), OPERATOR)?;
+    let signed = TrustPolicySnapshotV1::from_canonical_cbor(&snapshot)?;
+    assert_eq!(trust_snapshot_single_root_v1(&signed), None);
+    assert_eq!(
+        trust_snapshot_host_operator_root_v1(&signed),
+        Some(public(OPERATOR))
+    );
+    let chain = chain(&[&snapshot])?;
+    assert_eq!(
+        pins(&chain, &[&snapshot], &chain[0], None)?,
+        Err(PinError::SnapshotRoot)
+    );
+
+    // The bundle root's signature is not the operator root's.
+    let foreign = sealed(record.clone(), NEW_OPERATOR)?;
+    let foreign = TrustPolicySnapshotV1::from_canonical_cbor(&foreign)?;
+    assert_eq!(trust_snapshot_host_operator_root_v1(&foreign), None);
+
+    let mut unlinked = record.clone();
+    unlinked.epoch = 2;
+    let unlinked = sealed(unlinked, OPERATOR)?;
+    let unlinked = TrustPolicySnapshotV1::from_canonical_cbor(&unlinked)?;
+    assert_eq!(trust_snapshot_host_operator_root_v1(&unlinked), None);
+
+    let mut two_operators = record.clone();
+    two_operators.trust_roots[1].key_id = "plugin-root".to_owned();
+    assert_eq!(trust_snapshot_host_operator_root_v1(&two_operators), None);
+    record.trust_roots.remove(0);
+    assert_eq!(trust_snapshot_host_operator_root_v1(&record), None);
     Ok(())
 }
 
