@@ -169,10 +169,11 @@ PLACEHOLDERS = {
     "<message>": "message",
     "<correlation>": "5f" * 16,
     "<hash>": "ab" * 32,
-    # A captured consent, room or erasure echoed by a later response.
+    # A captured consent, room, erasure or export echoed by a later response.
     "{consent}": SAMPLE_ULID,
     "{room}": SAMPLE_ULID,
     "{erasure}": SAMPLE_ULID,
+    "{export}": SAMPLE_ULID,
 }
 
 
@@ -1596,6 +1597,7 @@ def check_fixtures(
                     .replace("{timeline}", SAMPLE_ULID)
                     .replace("{room}", SAMPLE_ULID)
                     .replace("{erasure}", SAMPLE_ULID)
+                    .replace("{export}", SAMPLE_ULID)
                 )
                 template, operation = contract.operation_for(exchange["method"], concrete)
                 body = restore(expect["body"]["json"])

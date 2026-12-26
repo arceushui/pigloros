@@ -31,13 +31,16 @@ Air-Gapped modes; any other claim layer or mode is `Unavailable`.
   capability, is provisioned into it, and the production `local_gateway` composition serves it
 and requires it for every protected operation. No production authority is sourced from the
 fixture document. The `authorized-consented` composition also grants
-  `consent.revoke` and binds one consent, provisioned through the production `provision_on_host`
-  path, that governs Timeline creation; an exchange that captures `consent` fills the `{consent}`
+  `consent.revoke` and `export.create` and binds one consent, provisioned through the production
+  `provision_on_host` path, that governs Timeline creation and export creation and permits no
+  export; an exchange that captures `consent` fills the `{consent}`
   slot of later request bodies with the first `consent_ref` its Session lists. The
   `authorized-rooms` composition may create, derive and read Scenario Rooms, create and
   read Decision Previews and revoke its consent, records the
   fixture governance record and binds one export-permitted consent; an exchange that captures
-  `room` fills the `{room}` slot of later paths with the room `id`.
+  `room` fills the `{room}` slot of later paths with the room `id`. It also holds the three
+  export operations; an exchange that captures `export` fills the `{export}` slot of later
+  paths with the receipt's `request_id`.
 - The `authorized-erasure` compositions grant only `erasure.request` and
   `erasure.read`. Three of them serve the Local erasure authority: a fixture deployment trust
   state, a bundle the production `provision_local_erasure` builds and a fixture
@@ -47,14 +50,14 @@ fixture document. The `authorized-consented` composition also grants
   `authorized-erasure-expired` signs a bundle that expired at Unix second 1, and
   `authorized-erasure-closed` serves the closed authority. An exchange that captures `erasure`
   fills the `{erasure}` slot of later paths with the receipt's `request_id`.
-- No composition grants an export capability: the subject export routes are exercised on
-  `authorized` only through their refusals (`401`, `403` and the `400`s that precede the
-  authority decision).
+- No subject export member read is a `200` case: its CBOR body is not JSON.
 - Observations are normalized as the profile text states: a value equal to the captured
-  consent, room or erasure becomes `{consent}`, `{room}` or `{erasure}`, and ULID `id`,
+  consent, room, erasure or export becomes `{consent}`, `{room}`, `{erasure}` or `{export}`, and
+  ULID `id`,
   `consent_ref`, `timeline_id`, `event_id`, `request_id`, `operation_id` and `operation_url`
   members, cursors, error messages, a room's correlation ID and descriptor hash, a room
-  revision's or an erasure's provenance digest and an admission receipt's `trust` input become
+  revision's, an erasure's or an export's provenance digest, an export's manifest and member
+  digests and references and an admission receipt's `trust`, `cut` and `consent` inputs become
   placeholders.
 - Usage: one execution step per sent exchange, the response bytes as output bytes, one Event per
   `201` signal, action or consent revocation response and two per `201` room creation or

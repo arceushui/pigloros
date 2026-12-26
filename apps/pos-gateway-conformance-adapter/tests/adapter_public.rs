@@ -443,6 +443,9 @@ fn grammar_violations() -> Vec<Rewrite> {
         case("erasure before capture", |p| {
             first_exchange(p)["path"] = json!("/v1/me/erasures/{erasure}");
         }),
+        case("export before capture", |p| {
+            first_exchange(p)["path"] = json!("/v1/me/exports/{export}");
+        }),
         case("room before capture", |p| {
             first_exchange(p)["path"] = json!("/v1/scenario-rooms/{room}/revisions");
         }),
@@ -701,6 +704,57 @@ fn normalization_pins_captured_echoes_and_replaces_only_well_formed_room_hashes(
         substitute_captured_v1(json!([room_id, {"a": consent_id}, ulid, null]), &captured),
         json!(["{room}", {"a": "{consent}"}, ulid, null])
     );
+}
+
+#[test]
+fn normalization_masks_an_export_and_its_receipt() {
+    let ulid = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    let export = "urn:pigloros:gateway:v1:schema:export";
+    let receipt = "urn:pigloros:gateway:v1:schema:admission-receipt";
+    let hash = "ab".repeat(32);
+    assert_eq!(
+        normalize_response_v1(json!({
+            "schema_id": export,
+            "repro_manifest": {"digest": hash, "byte_size": 72},
+            "provenance": {"digest": hash},
+            "members": [
+                {"ref": hash, "digest": hash, "index": 0},
+                {"ref": hash, "digest": null, "index": 1},
+            ],
+            "next_cursor": format!("e1.{ulid}.0.1"),
+        })),
+        json!({
+            "schema_id": export,
+            "repro_manifest": {"digest": "<hash>", "byte_size": 72},
+            "provenance": {"digest": "<hash>"},
+            "members": [
+                {"ref": "<hash>", "digest": "<hash>", "index": 0},
+                {"ref": "<hash>", "digest": null, "index": 1},
+            ],
+            "next_cursor": "<cursor>",
+        })
+    );
+    assert_eq!(
+        normalize_response_v1(json!({
+            "schema_id": receipt,
+            "bound_inputs": {"cut": hash, "consent": hash, "mode_profile": hash},
+        })),
+        json!({
+            "schema_id": receipt,
+            "bound_inputs": {"cut": "<hash>", "consent": "<hash>", "mode_profile": hash},
+        })
+    );
+    // A cursor of another shape and a member list outside an export stay as they are.
+    for kept in [
+        json!({"next_cursor": format!("e2.{ulid}.0.1")}),
+        json!({"next_cursor": "e1.not-a-ulid.0.1"}),
+        json!({"next_cursor": format!("e1.{ulid}.01.1")}),
+        json!({"next_cursor": format!("e1.{ulid}.0.0")}),
+        json!({"next_cursor": format!("e1.{ulid}.0")}),
+        json!({"schema_id": "urn:other", "members": [{"ref": hash, "digest": hash}]}),
+    ] {
+        assert_eq!(normalize_response_v1(kept.clone()), kept, "{kept}");
+    }
 }
 
 #[test]
