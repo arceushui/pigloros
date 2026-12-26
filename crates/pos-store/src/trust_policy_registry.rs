@@ -424,8 +424,9 @@ impl DeploymentTrustPolicyRegistryV1 {
     ///
     /// # Errors
     /// Fails as [`Self::current_trust_policy`] does, when `now` is before the
-    /// Unix epoch, and when the release's [`DeploymentClockV1`] refuses `now`. A refusal of one EPF1 is its own
-    /// verdict and leaves the others unaffected.
+    /// Unix epoch, and when the release's [`DeploymentClockV1`] refuses `now`.
+    /// A refusal of one EPF1 is its own verdict and leaves the others
+    /// unaffected.
     pub fn verify_current_epf1s(
         &self,
         requests: &[GatewayEpf1TrustRequestV1<'_>],
