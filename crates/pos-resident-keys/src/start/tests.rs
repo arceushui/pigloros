@@ -488,7 +488,7 @@ fn the_debug_forms_of_a_start_name_no_key_or_person() -> TestResult {
         format!("{plan:?} {:?}", plan.with_registry),
         "ResidentStartPlanV1 { file: ResidentFileActionsV1 { log: 3, destroy: 4, mark: 1 }, \
          destroyed: 3, lost: 0, with_registry: 1, revoke: 0, .. } \
-         [ResidentRegistryActionV1 { lost: false, .. }]"
+         [ResidentRegistryActionV1 { lost: false, logged: false, .. }]"
     );
     Ok(())
 }
