@@ -220,7 +220,7 @@ fn the_largest_new_file_with_a_backup_can_be_started() -> TestResult {
 }
 
 #[test]
-fn the_first_copy_of_the_largest_new_file_is_sealed_and_written() -> TestResult {
+fn the_first_copy_of_the_largest_new_file_is_written_and_confirmed() -> TestResult {
     let state = state()?;
     let place = place()?;
     let mut holder = with_place(&state, &place)?;
@@ -228,32 +228,20 @@ fn the_first_copy_of_the_largest_new_file_is_sealed_and_written() -> TestResult 
     holder.content.shared.log = long_log(1, 0);
     holder.start_again(&store, 0, now())?;
     start(&mut holder)?;
+    // A deletion gives the file a new number, so that the copy which starting
+    // again sealed of the short file isn't used again.
+    holder.destroy(erasure(1, Vec::new())?, now(), now())?;
 
     fill_to(&mut holder, LARGEST)?;
     let looked = look(&mut holder, now())?;
     let job = holder.prepare_copy(&looked, now())?.ok_or("no job")?;
     assert_eq!(length(&state)?, LARGEST + BEGUN_NOTE);
     // The job reads back what it wrote before it says that it is in place.
-    assert_eq!(job.run().outcome(), ResidentCopyOutcomeV1::InPlace);
-    assert!(fs::metadata(copy_path(&place))?.len() > LARGEST - 4_096);
-    Ok(())
-}
-
-#[test]
-fn confirming_a_copy_of_the_largest_new_file_fits_and_makes_deletions_final() -> TestResult {
-    let state = state()?;
-    let place = place()?;
-    let mut holder = with_place(&state, &place)?;
-    let store = two_keys(&mut holder)?;
-    holder.content.shared.log = long_log(1, 0);
-    holder.start_again(&store, 0, now())?;
-    start(&mut holder)?;
-
-    // The copy is made of the short file: the test above writes a long one.
-    let looked = look(&mut holder, now())?;
-    let job = holder.prepare_copy(&looked, now())?.ok_or("no job")?;
     let copied = job.run();
-    fill_to(&mut holder, LARGEST)?;
+    assert_eq!(copied.outcome(), ResidentCopyOutcomeV1::InPlace);
+    assert!(fs::metadata(copy_path(&place))?.len() > LARGEST - 4_096);
+
+    assert_eq!(holder.status().deletions_not_final, 5);
     holder.confirm(&copied, now())?;
     assert_eq!(holder.status().deletions_not_final, 0);
     assert!(length(&state)? > LARGEST);
