@@ -62,7 +62,7 @@ impl Town {
         holder.mark_handed_out(outside)?;
         let sealed = holder.with_keys(&[kept], |keys| keys.seal(1, b"record", b"words"))??;
         let code = holder.content.shared.check_code.ok_or("no code")?;
-        holder.enter_check_code(code)?;
+        holder.enter_check_code(code, &[])?;
         copy(&mut holder, now())?;
         let stray = fs::read(copy_path(&place))?;
         holder.destroy(erasure(1, vec![gone])?, now(), now())?;
@@ -517,8 +517,18 @@ fn a_finished_restore_is_reported_and_never_written_over() -> TestResult {
     assert_eq!(finished.restore, Some(AS_NAMED));
     assert!(town.open(NEW_KEY)?.facts().just_restored);
 
-    // Another copy stands there now.
+    // Running it again reports the same time.
+    let again = town.finish()?.ok_or("not finished")?;
+    assert_eq!(again.time, finished.time);
+
+    // Another copy stands there now. The mark that is there is reported.
     put(&copy_path(&town.place), &town.stray)?;
+    let marked = ResidentFinishedRestoreV1 {
+        named_copy: Some(false),
+        place_marked: true,
+    };
+    let finished = town.finish()?.ok_or("not finished")?;
+    assert_eq!(finished.restore, Some(marked));
     fs::remove_file(mark_path(&town.place))?;
     let finished = town.finish()?.ok_or("not finished")?;
     let another = ResidentFinishedRestoreV1 {
@@ -539,6 +549,13 @@ fn a_finished_restore_is_reported_and_never_written_over() -> TestResult {
     assert_eq!(finished.restore, Some(none));
     let unnamed = ResidentKeyHolder::finish_earlier_run(config(&town.state), &NEW_KEY)?;
     assert_eq!(unnamed.and_then(|finished| finished.restore), Some(none));
+    put(&mark_path(&town.place), MARK)?;
+    let marked = ResidentFinishedRestoreV1 {
+        named_copy: None,
+        place_marked: true,
+    };
+    let finished = town.finish()?.ok_or("not finished")?;
+    assert_eq!(finished.restore, Some(marked));
 
     // Nothing asks for the copy before this refusal.
     let refused = ResidentKeyErrorV1::KeyFileUnderNewKey;
@@ -658,7 +675,7 @@ fn only_the_current_recovery_key_restores_after_a_change() -> TestResult {
     let town = Town::new()?;
     let mut holder = town.open(FILE_KEY)?;
     start(&mut holder)?;
-    holder.change_recovery_key(recovery_key(9)?.public_key())?;
+    holder.change_recovery_key(recovery_key(9)?.public_key(), &[])?;
     copy(&mut holder, days(1))?.ok_or("not confirmed")?;
     drop(holder);
     town.lose_the_file()?;
@@ -916,6 +933,7 @@ fn finishing_can_be_run_again_after_a_crash_at_any_step() -> TestResult {
             .map(drop)
         }));
         assert!(crashed.is_err());
+        date(&key_path(&town.state), FILE_TIME)?;
         // Without its mark the place is written to by finishing.
         fs::remove_file(mark_path(&town.place))?;
         let crashed = catch_unwind(AssertUnwindSafe(|| {
@@ -926,6 +944,10 @@ fn finishing_can_be_run_again_after_a_crash_at_any_step() -> TestResult {
         let finished = town.finish()?.ok_or("not finished")?;
         assert_eq!(finished.restore, Some(AS_NAMED), "{write} {step:?}");
         assert_eq!(finished.time, Some(now()), "{write} {step:?}");
+        // Finishing keeps the file's time, however often it runs.
+        let written = fs::metadata(key_path(&town.state))?.modified()?;
+        let first = UNIX_EPOCH + Duration::from_secs(FILE_TIME);
+        assert_eq!(written, first, "{write} {step:?}");
         assert_eq!(fs::read(mark_path(&town.place))?, MARK);
         assert!(record_path(&town).exists());
         assert!(finished_writing(&town), "{write} {step:?}");

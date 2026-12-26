@@ -29,20 +29,20 @@ fn later_copies_are_sealed_to_the_new_key_and_hold_a_new_code() -> TestResult {
     let mut holder = with_place(&state, &place)?;
     holder.make_keys()?;
     let code = holder.content.shared.check_code.ok_or("no code")?;
-    holder.enter_check_code(code)?;
+    holder.enter_check_code(code, &[])?;
     holder.destroy(erasure(1, Vec::new())?, now(), now())?;
     copy(&mut holder, now())?.ok_or("not confirmed")?;
     let status = holder.status();
     assert_eq!(opens(&holder, &place, 7)?, Ok(()));
 
     // The present key changes nothing.
-    assert_eq!(holder.change_recovery_key(recovery()?), Ok(false));
+    assert_eq!(holder.change_recovery_key(recovery()?, &[]), Ok(false));
     assert_eq!(holder.content.shared.check_code, Some(code));
     assert!(holder.status().check_code_entered);
     assert_eq!(holder.status().file_number, status.file_number);
     assert_eq!(holder.status().next_copy_try, Some(days(1)));
 
-    assert_eq!(holder.change_recovery_key(other()?), Ok(true));
+    assert_eq!(holder.change_recovery_key(other()?, &[]), Ok(true));
     let changed = holder.status();
     assert_ne!(holder.content.shared.check_code, Some(code));
     assert!(!changed.check_code_entered);
@@ -64,26 +64,26 @@ fn it_is_refused_without_a_backup_and_reports_what_it_cant_write() -> TestResult
     let state = state()?;
     let mut holder = created(&state, false)?;
     assert_eq!(
-        holder.change_recovery_key(other()?),
+        holder.change_recovery_key(other()?, &[]),
         Err(ResidentKeyErrorV1::NoBackup)
     );
-    holder.set_up_backup(recovery()?)?;
+    holder.set_up_backup(recovery()?, &[])?;
     let facts = holder.facts();
     holder.fill = |_| Err(getrandom::Error::UNSUPPORTED);
     assert_eq!(
-        holder.change_recovery_key(other()?),
+        holder.change_recovery_key(other()?, &[]),
         Err(ResidentKeyErrorV1::Entropy)
     );
     holder.fill = getrandom::fill;
     holder.hook = fail_at(Step::Written, 1);
     assert_eq!(
-        holder.change_recovery_key(other()?),
+        holder.change_recovery_key(other()?, &[]),
         Err(ResidentKeyErrorV1::NotWritten)
     );
     assert_eq!(holder.facts(), facts);
     holder.phase = Phase::Closed;
     assert_eq!(
-        holder.change_recovery_key(other()?),
+        holder.change_recovery_key(other()?, &[]),
         Err(ResidentKeyErrorV1::Closed)
     );
     Ok(())
@@ -99,11 +99,11 @@ fn a_change_can_be_run_again_after_a_crash_at_any_step() -> TestResult {
         let code = holder.content.shared.check_code;
         holder.hook = crash_at(step);
         let next = other()?;
-        let crashed = catch_unwind(AssertUnwindSafe(|| holder.change_recovery_key(next)));
+        let crashed = catch_unwind(AssertUnwindSafe(|| holder.change_recovery_key(next, &[])));
         assert!(crashed.is_err(), "{step:?}");
         drop(holder);
         let mut holder = again(&state, &place)?;
-        holder.change_recovery_key(next)?;
+        holder.change_recovery_key(next, &[])?;
         assert_ne!(holder.content.shared.check_code, code, "{step:?}");
         assert!(finished(&state), "{step:?}");
         copy(&mut holder, days(1))?.ok_or("not confirmed")?;

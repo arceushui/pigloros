@@ -5,6 +5,7 @@ mod again;
 mod copy;
 mod file;
 mod keys;
+mod leave;
 mod log;
 mod place;
 mod recovery;

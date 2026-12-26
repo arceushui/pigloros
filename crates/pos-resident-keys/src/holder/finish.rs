@@ -1,6 +1,8 @@
 //! Finishing an earlier run that wrote the key file under the new file key
 //! before the new credential was put in place.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use pos_core::WallTime;
 use pos_crypto::resident::copy::resident_copy_digest_v1;
 use pos_crypto::resident::key_file::ResidentCopyNoteV1;
@@ -20,8 +22,8 @@ pub struct ResidentFinishedV1 {
     pub file_id: [u8; 16],
     pub number: u64,
     /// When the restore ran, as its record says. Without one, when the file
-    /// had been written, read before this run wrote it again; none if that
-    /// can't be told.
+    /// was written by the run that made its content: finishing keeps that
+    /// time. None if that can't be told.
     pub time: Option<WallTime>,
     /// The file's checking key, to be shown to the operator; none without a
     /// backup.
@@ -37,8 +39,9 @@ pub struct ResidentFinishedRestoreV1 {
     /// Whether the file was restored from the copy that is at the second place
     /// now; none if no copy can be read there.
     pub named_copy: Option<bool>,
-    /// Whether that place has its mark. False without the copy that the file
-    /// was restored from: such a place has to be set up again.
+    /// Whether that place has its mark now. This run writes it only if the copy
+    /// there is the one that the file was restored from; a place without the
+    /// mark has to be set up again.
     pub place_marked: bool,
 }
 
@@ -74,11 +77,12 @@ impl ResidentKeyHolder {
         let Standing::New(file) = standing(&state, config.holder, new_file_key, None)? else {
             return Ok(None);
         };
-        let time = files::written_at(&state, Names::of(config.holder).file);
+        let written = files::written_at(&state, Names::of(config.holder).file);
         let place = second_place(&config);
         let file_key = Zeroizing::new(*new_file_key);
         let mut holder = Self::held(config, state, lock, file_key, *file.clone());
         holder.hook = hook;
+        holder.written = written;
         let record = holder.names.record;
         holder
             .persist(*file)
@@ -96,7 +100,7 @@ impl ResidentKeyHolder {
                 Some(ResidentFinishedV1 {
                     file_id: shared.file_id,
                     number: shared.number,
-                    time: ran.or(time),
+                    time: ran.or_else(|| written.and_then(wall_time)),
                     checking_key: host
                         .backup
                         .as_ref()
@@ -107,21 +111,35 @@ impl ResidentKeyHolder {
     }
 }
 
+fn wall_time(time: SystemTime) -> Option<WallTime> {
+    let since = time.duration_since(UNIX_EPOCH).ok()?;
+    u64::try_from(since.as_micros())
+        .ok()
+        .map(WallTime::from_micros)
+}
+
 /// Compares the copy at the second place with the one that the restored file
-/// confirmed, and writes the mark there if it is that one.
+/// confirmed, writes the mark there if it is that one, and says whether the
+/// place has its mark.
 fn finish_restore(
     place: Option<Place>,
     confirmed: Option<ResidentCopyNoteV1>,
     hook: Hook,
 ) -> ResidentFinishedRestoreV1 {
-    let copy = place.and_then(|place| read_copy(&place).ok().map(|read| (place, read)));
-    let named_copy = copy.as_ref().map(|(_, (_, bytes))| {
-        let digest = resident_copy_digest_v1(bytes);
+    let copy = place.as_ref().and_then(|place| read_copy(place).ok());
+    let named_copy = copy.map(|(_, bytes)| {
+        let digest = resident_copy_digest_v1(&bytes);
         confirmed.is_some_and(|note| note.digest == digest)
     });
-    let place_marked = copy
-        .filter(|_| named_copy == Some(true))
-        .is_some_and(|(place, (directory, _))| mark_place(place, &directory, hook));
+    let place_marked = place.is_some_and(|place| {
+        place.open().is_ok_and(|directory| {
+            if named_copy == Some(true) {
+                mark_place(place, &directory, hook)
+            } else {
+                place.marked(&directory)
+            }
+        })
+    });
     ResidentFinishedRestoreV1 {
         named_copy,
         place_marked,

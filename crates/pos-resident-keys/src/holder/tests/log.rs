@@ -304,7 +304,7 @@ fn a_full_file_notes_a_copy_and_takes_no_longer_one() -> TestResult {
         deletion: leaving(&full, 100),
     };
     full.shared.log = vec![filling];
-    holder.commit(full)?;
+    holder.commit(full, holder.not_older_than(&[])?)?;
     let counted = holder.content.counted_len();
     assert!(counted <= MAX_BYTES_WITH_NEW_ENTRY && counted > MAX_BYTES_WITH_NEW_ENTRY - 400);
 

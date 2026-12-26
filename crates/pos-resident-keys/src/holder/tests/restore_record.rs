@@ -97,7 +97,7 @@ fn a_restore_leaves_a_record_that_the_status_shows() -> TestResult {
         assert!(!status.check_code_entered);
         // Until the recovery key is another one.
         assert_eq!(
-            holder.change_recovery_key(recovery_key(9)?.public_key()),
+            holder.change_recovery_key(recovery_key(9)?.public_key(), &[]),
             Ok(true)
         );
         let changed = Some(shown(&town, without_receipt, false));
@@ -138,9 +138,9 @@ fn finishing_names_the_record_and_says_when_the_restore_ran() -> TestResult {
     let finished = town.finish()?.ok_or("not finished")?;
     assert_eq!(finished.time, Some(days(3)));
     assert!(record_path(&town).exists() && !unfinished_record_path(&town).exists());
-    // Without the record the file's time is all there is.
+    // Without the record the file's time, which finishing kept, is all
+    // there is.
     fs::remove_file(record_path(&town))?;
-    date(&key_path(&town.state), FILE_TIME)?;
     let finished = town.finish()?.ok_or("not finished")?;
     let file_time = WallTime::from_micros(FILE_TIME * 1_000_000);
     assert_eq!(finished.time, Some(file_time));
