@@ -6,6 +6,7 @@ mod authorization;
 mod copy;
 mod key_file;
 mod record;
+mod restore_record;
 mod text;
 
 use ciborium::Value;

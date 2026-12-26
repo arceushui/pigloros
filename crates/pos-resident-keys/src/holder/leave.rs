@@ -34,9 +34,17 @@ impl ResidentKeyHolder {
     }
 
     /// For the first change of a start. Its plan is from
-    /// [`crate::check_start`], which has accepted the file.
-    pub(super) fn accepted(&self, _plan: &ResidentStartPlanV1) -> Result<Leave> {
-        self.not_closed().map(|()| Leave(()))
+    /// [`crate::check_start`], which has accepted the file under the id and
+    /// number that the plan holds.
+    pub(super) fn accepted(&self, plan: &ResidentStartPlanV1) -> Result<Leave> {
+        self.not_closed().and_then(|()| {
+            let shared = &self.content.shared;
+            if plan.accepted == (shared.file_id, shared.number) {
+                Ok(Leave(()))
+            } else {
+                Err(ResidentKeyErrorV1::StalePlan)
+            }
+        })
     }
 
     /// For the last change of a start.

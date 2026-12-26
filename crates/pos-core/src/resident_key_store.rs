@@ -195,14 +195,23 @@ impl ResidentErasureClassV1 {
 }
 
 /// The Event reference of a grant.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct ResidentGrantRefV1 {
     pub timeline: TimelineId,
     pub event: EventId,
 }
 
+/// The debug form names no Timeline and no Event.
+impl fmt::Debug for ResidentGrantRefV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResidentGrantRefV1")
+            .finish_non_exhaustive()
+    }
+}
+
 /// What a key is assigned to.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
 pub enum ResidentKeyAssignmentV1 {
     Provenance {
         room: EntityId,
@@ -284,6 +293,16 @@ impl ResidentKeyAssignmentV1 {
     }
 }
 
+/// The debug form shows the role and no id.
+impl fmt::Debug for ResidentKeyAssignmentV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResidentKeyAssignmentV1")
+            .field("role", &self.role())
+            .finish_non_exhaustive()
+    }
+}
+
 /// The state of a key row. It only moves towards `Destroyed`.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub enum ResidentKeyStateV1 {
@@ -306,18 +325,15 @@ pub enum ResidentDestructionReasonV1 {
     LogEntry(Hash),
 }
 
-/// The debug form holds no authorization digest.
+/// The debug form names the kind of reason and no id.
 impl fmt::Debug for ResidentDestructionReasonV1 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Erasure(request) => formatter.debug_tuple("Erasure").field(request).finish(),
-            Self::GrantEnding(grant) => formatter.debug_tuple("GrantEnding").field(grant).finish(),
-            Self::RetentionEnding(room) => formatter
-                .debug_tuple("RetentionEnding")
-                .field(room)
-                .finish(),
-            Self::LogEntry(_) => formatter.write_str("LogEntry(..)"),
-        }
+        formatter.write_str(match self {
+            Self::Erasure(_) => "Erasure(..)",
+            Self::GrantEnding(_) => "GrantEnding(..)",
+            Self::RetentionEnding(_) => "RetentionEnding(..)",
+            Self::LogEntry(_) => "LogEntry(..)",
+        })
     }
 }
 
@@ -335,16 +351,13 @@ pub enum ResidentPersonDestructionV1 {
     LogEntry(Hash),
 }
 
-/// The debug form holds no authorization digest.
+/// The debug form names the kind of reason and no id or digest.
 impl fmt::Debug for ResidentPersonDestructionV1 {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Erasure { request, .. } => formatter
-                .debug_struct("Erasure")
-                .field("request", request)
-                .finish_non_exhaustive(),
-            Self::LogEntry(_) => formatter.write_str("LogEntry(..)"),
-        }
+        formatter.write_str(match self {
+            Self::Erasure { .. } => "Erasure(..)",
+            Self::LogEntry(_) => "LogEntry(..)",
+        })
     }
 }
 
@@ -421,7 +434,7 @@ impl fmt::Debug for ResidentPersonRecordV1 {
 }
 
 /// The one row of one key.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ResidentKeyRowV1 {
     pub key_id: [u8; 16],
     pub assignment: ResidentKeyAssignmentV1,
@@ -438,21 +451,51 @@ pub struct ResidentKeyRowV1 {
     pub highest_time_read: WallTime,
 }
 
+/// The debug form shows the role and the state and no id.
+impl fmt::Debug for ResidentKeyRowV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResidentKeyRowV1")
+            .field("role", &self.assignment.role())
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A key file id that the store has noted for a holder.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ResidentNotedFileV1 {
     pub file_id: [u8; 16],
     /// The highest number noted under this file id, if any was.
     pub number: Option<NonZeroU64>,
 }
 
+/// The debug form shows the number and no id.
+impl fmt::Debug for ResidentNotedFileV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResidentNotedFileV1")
+            .field("number", &self.number)
+            .finish_non_exhaustive()
+    }
+}
+
 /// An erasure whose log entry a confirmed copy holds.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ResidentLoggedErasureV1 {
     pub request: ErasureReferenceV1,
     pub person: EntityId,
     /// The time of the erasure's entry in the log.
     pub time: WallTime,
+}
+
+/// The debug form names no one.
+impl fmt::Debug for ResidentLoggedErasureV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResidentLoggedErasureV1")
+            .finish_non_exhaustive()
+    }
 }
 
 /// A holder's key file as noted, with what its confirmed copy holds.
@@ -478,7 +521,7 @@ impl fmt::Debug for ResidentFileNoteV1 {
 }
 
 /// A permission that the log ends and whose grant the store does not hold.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ResidentWithdrawnV1 {
     pub room: EntityId,
     pub person: EntityId,
@@ -488,13 +531,32 @@ pub struct ResidentWithdrawnV1 {
     pub time: WallTime,
 }
 
+/// The debug form names no one.
+impl fmt::Debug for ResidentWithdrawnV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResidentWithdrawnV1")
+            .finish_non_exhaustive()
+    }
+}
+
 /// What names one erasure request.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ResidentErasureIdentityV1 {
     pub request: ErasureReferenceV1,
     pub erasure_id: Ulid,
     pub person: EntityId,
     pub class: ResidentErasureClassV1,
+}
+
+/// The debug form shows the class and no id.
+impl fmt::Debug for ResidentErasureIdentityV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResidentErasureIdentityV1")
+            .field("class", &self.class)
+            .finish_non_exhaustive()
+    }
 }
 
 /// An erasure that the store holds as frozen.
@@ -518,15 +580,26 @@ pub struct ResidentRepeatNoteV1 {
 }
 
 /// A noted erasure to be repeated, as the store keeps it.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ResidentRepeatV1 {
     pub note: ResidentRepeatNoteV1,
     /// The erasures of that person and class that were frozen at the note.
     pub frozen_then: Vec<ErasureReferenceV1>,
 }
 
+/// The debug form counts the earlier erasures and shows no id.
+impl fmt::Debug for ResidentRepeatV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResidentRepeatV1")
+            .field("note", &self.note)
+            .field("frozen_then", &self.frozen_then.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// A `remember` grant whose end the store noted.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ResidentEndedGrantV1 {
     pub grant: ResidentGrantRefV1,
     pub room: EntityId,
@@ -538,8 +611,19 @@ pub struct ResidentEndedGrantV1 {
     pub logged: bool,
 }
 
+/// The debug form shows the cause and no id.
+impl fmt::Debug for ResidentEndedGrantV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResidentEndedGrantV1")
+            .field("cause", &self.cause)
+            .field("logged", &self.logged)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The end of a room's retention.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ResidentRetentionEndV1 {
     pub room: EntityId,
     pub time: WallTime,
@@ -549,11 +633,30 @@ pub struct ResidentRetentionEndV1 {
     pub keys: Vec<[u8; 16]>,
 }
 
+/// The debug form counts the keys and shows no id.
+impl fmt::Debug for ResidentRetentionEndV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResidentRetentionEndV1")
+            .field("keys", &self.keys.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// A grant that the deletion log names.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct ResidentLogGrantV1 {
     pub grant: ResidentGrantRefV1,
     pub digest: Hash,
+}
+
+/// The debug form names no grant and no digest.
+impl fmt::Debug for ResidentLogGrantV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResidentLogGrantV1")
+            .finish_non_exhaustive()
+    }
 }
 
 /// How the store holds a grant that the log names.
@@ -567,7 +670,7 @@ pub enum ResidentGrantStandingV1 {
 }
 
 /// What a start check asks the store.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct ResidentStartQueryV1 {
     pub holder: ResidentHolderV1,
     pub log_grants: Vec<ResidentLogGrantV1>,
@@ -575,8 +678,20 @@ pub struct ResidentStartQueryV1 {
     pub principal_grant: Option<Hash>,
 }
 
+/// The debug form counts the grants and shows no id or digest.
+impl fmt::Debug for ResidentStartQueryV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResidentStartQueryV1")
+            .field("holder", &self.holder)
+            .field("log_grants", &self.log_grants.len())
+            .field("principal_grant", &self.principal_grant.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 /// What the store knows for the start check of one holder's key file.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct ResidentStartFactsV1 {
     /// The rows of the holder's keys in every state, ascending by key id.
     pub keys: Vec<ResidentKeyRowV1>,
@@ -598,8 +713,27 @@ pub struct ResidentStartFactsV1 {
     pub principal_actors: Vec<EntityId>,
 }
 
+/// The debug form counts each list and shows no id.
+impl fmt::Debug for ResidentStartFactsV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResidentStartFactsV1")
+            .field("keys", &self.keys.len())
+            .field("person_records", &self.person_records.len())
+            .field("files", &self.files.len())
+            .field("erasures", &self.erasures.len())
+            .field("ended_grants", &self.ended_grants.len())
+            .field("retentions", &self.retentions.len())
+            .field("log_grants", &self.log_grants.len())
+            .field("withdrawn", &self.withdrawn.len())
+            .field("repeats", &self.repeats.len())
+            .field("principal_actors", &self.principal_actors.len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// The store actions of one start check.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct ResidentStartActionsV1 {
     pub holder: ResidentHolderV1,
     /// The greatest time in the key file's log, or zero.
@@ -612,6 +746,21 @@ pub struct ResidentStartActionsV1 {
     pub withdrawn: Vec<ResidentWithdrawnV1>,
     pub repeats: Vec<ResidentRepeatNoteV1>,
     pub file: ResidentFileNoteV1,
+}
+
+/// The debug form counts each list and shows no id.
+impl fmt::Debug for ResidentStartActionsV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResidentStartActionsV1")
+            .field("holder", &self.holder)
+            .field("destroyed", &self.destroyed.len())
+            .field("lost", &self.lost.len())
+            .field("withdrawn", &self.withdrawn.len())
+            .field("repeats", &self.repeats.len())
+            .field("file", &self.file)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A record that a store adapter keeps as CBOR.

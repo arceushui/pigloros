@@ -37,19 +37,28 @@ fn later_copies_are_sealed_to_the_new_key_and_hold_a_new_code() -> TestResult {
 
     // The present key changes nothing.
     assert_eq!(holder.change_recovery_key(recovery()?, &[]), Ok(false));
-    assert_eq!(holder.content.shared.check_code, Some(code));
+    assert!(
+        holder.content.shared.check_code == Some(code),
+        "the check code differs"
+    );
     assert!(holder.status().check_code_entered);
     assert_eq!(holder.status().file_number, status.file_number);
     assert_eq!(holder.status().next_copy_try, Some(days(1)));
 
     assert_eq!(holder.change_recovery_key(other()?, &[]), Ok(true));
     let changed = holder.status();
-    assert_ne!(holder.content.shared.check_code, Some(code));
+    assert!(
+        holder.content.shared.check_code != Some(code),
+        "the check code is the same"
+    );
     assert!(!changed.check_code_entered);
     assert_eq!(changed.file_number, status.file_number + 1);
     assert_eq!(changed.next_copy_try, Some(WallTime::from_micros(0)));
     assert!(changed.receipt == status.receipt);
-    assert_eq!(changed.checking_key, status.checking_key);
+    assert!(
+        changed.checking_key == status.checking_key,
+        "the checking key differs"
+    );
     copy(&mut holder, now())?.ok_or("not confirmed")?;
     assert_eq!(opens(&holder, &place, 9)?, Ok(()));
     assert_eq!(
@@ -104,7 +113,7 @@ fn a_change_can_be_run_again_after_a_crash_at_any_step() -> TestResult {
         drop(holder);
         let mut holder = again(&state, &place)?;
         holder.change_recovery_key(next, &[])?;
-        assert_ne!(holder.content.shared.check_code, code, "{step:?}");
+        assert!(holder.content.shared.check_code != code, "{step:?}");
         assert!(finished(&state), "{step:?}");
         copy(&mut holder, days(1))?.ok_or("not confirmed")?;
         assert_eq!(opens(&holder, &place, 9)?, Ok(()), "{step:?}");

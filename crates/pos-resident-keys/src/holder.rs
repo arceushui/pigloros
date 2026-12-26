@@ -9,6 +9,7 @@ mod leave;
 mod place;
 mod recovery;
 mod restore;
+mod restore_record;
 mod standing;
 mod unknown;
 
@@ -53,6 +54,7 @@ pub use jobs::{
 };
 use leave::Leave;
 pub use restore::{ResidentRestoreCheckV1, ResidentRestoreV1, ResidentRestoredV1};
+pub use restore_record::ResidentRestoreNoteV1;
 
 /// The ready keys made at once for one role.
 const BATCH: usize = 32;
@@ -62,6 +64,10 @@ const LOW: usize = 16;
 const MAX_BYTES_WITH_NEW_KEY: usize = 16_777_216;
 /// No log entry is written past this size, unless the file doesn't get longer.
 const MAX_BYTES_WITH_NEW_ENTRY: usize = 58_720_256;
+/// What the first confirmed copy of a new file with a backup adds to it at
+/// most, besides the id of each key that the copy holds: its own notes, and a
+/// note of a copy begun for each of many restarts before it is confirmed.
+const FIRST_COPY_BYTES: usize = 4_096;
 /// How long an entry stays after a confirmed copy first held it: 365 days.
 const KEPT_MICROS: u64 = 31_536_000_000_000;
 
@@ -74,6 +80,8 @@ type Fill = fn(&mut [u8]) -> std::result::Result<(), getrandom::Error>;
 struct Names {
     file: &'static str,
     lock: &'static str,
+    /// The record of the last restore.
+    record: &'static str,
     /// The copy and the mark, at the second place.
     copy: &'static str,
     mark: &'static str,
@@ -85,12 +93,14 @@ impl Names {
             ResidentHolderV1::Gateway => &Self {
                 file: "resident-keys.v1",
                 lock: "resident-keys.v1.lock",
+                record: "resident-keys.v1.restored",
                 copy: "resident-keys.v1.copy",
                 mark: "resident-keys.v1.place",
             },
             ResidentHolderV1::Inference => &Self {
                 file: "provenance-keys.v1",
                 lock: "provenance-keys.v1.lock",
+                record: "provenance-keys.v1.restored",
                 copy: "provenance-keys.v1.copy",
                 mark: "provenance-keys.v1.place",
             },
@@ -157,6 +167,15 @@ impl fmt::Debug for ResidentKeyHolder {
             .field("holder", &self.config.holder)
             .finish_non_exhaustive()
     }
+}
+
+/// What there is to say about a start that is finished.
+#[must_use = "what a start has to say is lost unless the host says it"]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResidentStartDoneV1 {
+    /// Set to [`ResidentKeyErrorV1::RestoreNotFinished`] if the record of a
+    /// restore couldn't get its name. The holder is started all the same.
+    pub record: Option<ResidentKeyErrorV1>,
 }
 
 /// Keys that are marked as handed out, lent to seal and open records. They
@@ -338,7 +357,9 @@ impl ResidentKeyHolder {
     /// `destruction-pending`.
     ///
     /// # Errors
-    /// Returns [`ResidentKeyErrorV1::Closed`] and the errors of a write.
+    /// Returns [`ResidentKeyErrorV1::StalePlan`] if the file has another id or
+    /// number than the plan was checked for, [`ResidentKeyErrorV1::Closed`] and
+    /// the errors of a write.
     pub fn begin_start(
         &mut self,
         mut plan: ResidentStartPlanV1,
@@ -371,18 +392,24 @@ impl ResidentKeyHolder {
 
     /// The last file step of a start: the mark *just restored* goes. Only
     /// now is the holder started. Call it when all store changes of the start
-    /// have committed.
+    /// have committed. Before the mark goes, an unfinished restore record
+    /// that belongs to the file gets its name, and any other is removed.
+    /// Returns what there is to say about that.
     ///
     /// # Errors
     /// Returns [`ResidentKeyErrorV1::NotStarted`] before [`Self::begin_start`],
     /// [`ResidentKeyErrorV1::Closed`] and the errors of a write.
-    pub fn finish_start(&mut self) -> Result<()> {
+    pub fn finish_start(&mut self) -> Result<ResidentStartDoneV1> {
         let leave = self.starting()?;
+        let record = self.names.record;
+        let named = restore_record::settle(&self.directory, record, &self.content, &mut self.hook);
         let mut next = self.content.clone();
         next.host.just_restored = false;
         self.commit(next, leave).map(|()| {
             self.phase = Phase::Started;
             self.copies.due_now();
+            let record = named.err().map(|_| ResidentKeyErrorV1::RestoreNotFinished);
+            ResidentStartDoneV1 { record }
         })
     }
 
@@ -556,6 +583,11 @@ impl ResidentKeyHolder {
         key_ids: &[[u8; 16]],
         use_keys: impl FnOnce(&ResidentLentKeys) -> T,
     ) -> Result<T> {
+        self.lend(key_ids).map(|lent| use_keys(&lent))
+    }
+
+    /// The keys of [`Self::with_keys`], if they may be lent together.
+    fn lend(&self, key_ids: &[[u8; 16]]) -> Result<ResidentLentKeys> {
         self.usable()?;
         let found: Vec<&ResidentKeyEntryV1> = key_ids
             .iter()
@@ -564,10 +596,10 @@ impl ResidentKeyHolder {
             .collect();
         match found.first().map(|entry| entry.role) {
             Some(role) if found.len() == key_ids.len() && found.iter().all(|e| e.role == role) => {
-                Ok(use_keys(&ResidentLentKeys {
+                Ok(ResidentLentKeys {
                     role,
                     keys: found.iter().map(|entry| entry.key.clone()).collect(),
-                }))
+                })
             }
             _ => Err(ResidentKeyErrorV1::UnknownKey),
         }
@@ -583,7 +615,8 @@ impl ResidentKeyHolder {
     /// # Errors
     /// Returns [`ResidentKeyErrorV1::DeletionDoesNotFit`] past the size bound,
     /// which leaves the keys in place, [`ResidentKeyErrorV1::Refused`] for an
-    /// entry that the file can't hold, [`ResidentKeyErrorV1::NotStarted`],
+    /// entry that the file can't hold or that names a person's data key and
+    /// isn't an erasure's, [`ResidentKeyErrorV1::NotStarted`],
     /// [`ResidentKeyErrorV1::Closed`] and the errors of a write.
     pub fn destroy(
         &mut self,
@@ -593,6 +626,10 @@ impl ResidentKeyHolder {
     ) -> Result<Option<ResidentFileNoteV1>> {
         let leave = self.started()?;
         let keys = named_keys(&deletion).to_vec();
+        let erasure = matches!(deletion, ResidentDeletionV1::Erasure { .. });
+        if !erasure && self.names_person_data(&keys) {
+            return Err(ResidentKeyErrorV1::Refused);
+        }
         let mut next = self.content.clone();
         let number = next.shared.number + 1;
         let told = record(&mut next.shared.log, deletion, time, number);
@@ -603,6 +640,15 @@ impl ResidentKeyHolder {
         self.reserved.retain(|id| !keys.contains(id));
         let held = self.first_held().contains_key(&told);
         Ok(held.then(|| self.store_note()))
+    }
+
+    /// Whether one of these keys is in the file as a person's data key, which
+    /// has no room and no permission.
+    fn names_person_data(&self, key_ids: &[[u8; 16]]) -> bool {
+        key_ids
+            .iter()
+            .filter_map(|id| find(&self.content, *id))
+            .any(|entry| entry.role == ResidentRoleV1::PersonData)
     }
 
     /// Drops the log entries whose 365 days are over and whose number the
@@ -756,14 +802,20 @@ impl ResidentKeyHolder {
     /// change of the file goes through [`Self::commit`]; only a whole file, a
     /// new one or the one that is there, is written with this directly.
     fn persist(&mut self, next: ResidentKeyFileV1) -> Result<()> {
-        let bytes = next.seal(&self.file_key).map_err(unsealable)?;
-        match self.store(&bytes) {
+        next.seal(&self.file_key)
+            .map_err(unsealable)
+            .and_then(|bytes| self.replace(next, &bytes))
+    }
+
+    /// The write of [`Self::persist`], for a content that is sealed already.
+    fn replace(&mut self, next: ResidentKeyFileV1, bytes: &[u8]) -> Result<()> {
+        match self.store(bytes) {
             Ok(()) => {
                 self.content = next;
                 Ok(())
             }
             Err(Failed::BeforeRename) => Err(ResidentKeyErrorV1::NotWritten),
-            Err(Failed::Unknown) => self.settle(&bytes),
+            Err(Failed::Unknown) => self.settle(bytes),
         }
     }
 
@@ -926,6 +978,13 @@ const fn key_count(content: &ResidentKeyFileV1) -> usize {
 
 const fn key_fits(keys: usize, bytes: usize) -> bool {
     keys <= MAX_RESIDENT_KEYS && bytes <= MAX_BYTES_WITH_NEW_KEY
+}
+
+/// Whether a new file with a backup, of this length and with this many keys
+/// for the copy, can still note its first confirmed copy. Without that no
+/// deletion would ever be final.
+const fn first_copy_fits(bytes: usize, keys: usize) -> bool {
+    bytes + 17 * keys + FIRST_COPY_BYTES <= MAX_RESIDENT_KEY_FILE_BYTES
 }
 
 const fn entry_fits(before: usize, after: usize) -> bool {

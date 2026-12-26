@@ -269,7 +269,7 @@ fn an_entry_is_measured_with_the_marks_of_the_start() -> TestResult {
         destroy: Vec::new(),
         mark,
     };
-    let (_, left) = holder.begin_start(plan_of(actions), now())?;
+    let (_, left) = holder.begin_start(plan_of(&holder, actions), now())?;
     assert_eq!(left.entries, [large]);
     assert!(holder.facts().keys.iter().all(|key| key.handed_out));
     assert!(holder.facts().log.is_empty());
@@ -283,7 +283,7 @@ fn an_entry_is_measured_with_the_marks_of_the_start() -> TestResult {
         ],
         ..ResidentFileActionsV1::default()
     };
-    let (_, left) = holder.begin_start(plan_of(actions), now())?;
+    let (_, left) = holder.begin_start(plan_of(&holder, actions), now())?;
     assert_eq!(left.entries, [keyless]);
     assert!(left.keys.is_empty());
     assert_eq!(holder.facts().log.len(), 1);
@@ -322,5 +322,33 @@ fn a_full_file_notes_a_copy_and_takes_no_longer_one() -> TestResult {
     keys.sort_unstable();
     holder.destroy(retention(keys), now(), now())?;
     assert!(holder.facts().keys.is_empty());
+    Ok(())
+}
+
+#[test]
+fn only_an_erasure_takes_a_persons_data_key() -> TestResult {
+    let state = state()?;
+    let settings = ResidentKeyConfigV1 {
+        roles: vec![ResidentRoleV1::PersonData, ROOM],
+        ..config(&state)
+    };
+    let mut holder = ResidentKeyHolder::create(settings, file_key(), None)?;
+    start(&mut holder)?;
+    let person_key = handed_out(&mut holder, ResidentRoleV1::PersonData)?;
+    let room_key = handed_out(&mut holder, ROOM)?;
+    let before = fs::read(key_path(&state))?;
+    for deletion in [
+        retention(vec![room_key, person_key]),
+        permission(2, Some(person_key)),
+    ] {
+        let refused = holder.destroy(deletion, now(), now());
+        assert_eq!(refused.err(), Some(ResidentKeyErrorV1::Refused));
+    }
+    assert!(
+        fs::read(key_path(&state))? == before,
+        "the key file differs"
+    );
+    holder.destroy(erasure(1, vec![person_key])?, now(), now())?;
+    assert!(!ids(&holder.facts()).contains(&person_key));
     Ok(())
 }

@@ -268,7 +268,10 @@ fn the_debug_forms_of_person_facts_name_no_key_or_person() -> TestResult {
     let mut waiting = store;
     waiting.keys = vec![because(person_row(7, 0x66, 1, PENDING), reason)];
     waiting.person_records = vec![record(0x66, 1, pending_under(digest()))];
-    let text = format!("{waiting:?}");
+    let text = format!(
+        "{reason:?} {:?} {:?} {waiting:?}",
+        waiting.keys, waiting.person_records
+    );
     assert!(text.contains("LogEntry(..)"), "the reason is named");
     assert!(
         text.contains("DestructionPending(..)"),

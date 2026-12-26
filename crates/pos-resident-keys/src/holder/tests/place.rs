@@ -69,7 +69,7 @@ fn setting_up_needs_a_backup_and_a_named_place() -> TestResult {
     let state = state()?;
     let mut holder = created(&state, false)?;
     assert_eq!(
-        holder.begin_add_place(now()).err(),
+        holder.begin_add_place(now(), &[]).err(),
         Some(ResidentKeyErrorV1::NoBackup)
     );
     assert_eq!(
@@ -79,7 +79,7 @@ fn setting_up_needs_a_backup_and_a_named_place() -> TestResult {
     assert_eq!(holder.status().next_copy_try, None);
     holder.set_up_backup(recovery()?, &[])?;
     assert_eq!(
-        holder.begin_add_place(now()).err(),
+        holder.begin_add_place(now(), &[]).err(),
         Some(ResidentKeyErrorV1::PlaceRefused)
     );
     Ok(())
@@ -153,14 +153,14 @@ fn setting_up_refuses_what_is_not_private_and_a_failed_write() -> TestResult {
     assert_eq!(set_up(&mut holder), refused);
     fs::set_permissions(place.path(), Permissions::from_mode(0o700))?;
     for step in [Step::Synced, Step::DirectorySynced] {
-        let mut job = holder.begin_add_place(now())?;
+        let mut job = holder.begin_add_place(now(), &[])?;
         job.hook = fail_at(step, 1);
-        assert_eq!(holder.add_second_place(&job.run()), refused);
+        assert_eq!(holder.add_second_place(&job.run(), &[]), refused);
     }
     // A directory that isn't there is refused.
-    let mut job = holder.begin_add_place(now())?;
+    let mut job = holder.begin_add_place(now(), &[])?;
     job.place.path = place.path().join("missing");
-    assert_eq!(holder.add_second_place(&job.run()), refused);
+    assert_eq!(holder.add_second_place(&job.run(), &[]), refused);
     set_up(&mut holder)?;
     Ok(())
 }
@@ -171,23 +171,23 @@ fn a_check_code_that_cant_be_drawn_or_written_keeps_the_old_one() -> TestResult 
     let place = place()?;
     let mut holder = with_place(&state, &place)?;
     let code = holder.content.shared.check_code;
-    let done = holder.begin_add_place(now())?.run();
+    let done = holder.begin_add_place(now(), &[])?.run();
     holder.fill = |_| Err(getrandom::Error::UNSUPPORTED);
     assert_eq!(
-        holder.add_second_place(&done),
+        holder.add_second_place(&done, &[]),
         Err(ResidentKeyErrorV1::Entropy)
     );
     holder.fill = getrandom::fill;
     holder.hook = fail_at(Step::Written, 1);
     assert_eq!(
-        holder.add_second_place(&done),
+        holder.add_second_place(&done, &[]),
         Err(ResidentKeyErrorV1::NotWritten)
     );
     assert_eq!(holder.content.shared.check_code, code);
-    holder.phase = Phase::Opened;
+    holder.phase = Phase::Closed;
     assert_eq!(
-        holder.add_second_place(&done),
-        Err(ResidentKeyErrorV1::NotStarted)
+        holder.add_second_place(&done, &[]),
+        Err(ResidentKeyErrorV1::Closed)
     );
     Ok(())
 }

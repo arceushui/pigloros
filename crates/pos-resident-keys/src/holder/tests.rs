@@ -2,6 +2,7 @@
 //! crashes.
 
 mod again;
+mod bound;
 mod copy;
 mod file;
 mod keys;
@@ -10,6 +11,7 @@ mod log;
 mod place;
 mod recovery;
 mod restore;
+mod restore_record;
 mod text;
 mod unknown;
 
@@ -35,6 +37,8 @@ use crate::{
 type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
 const FILE_KEY: [u8; 32] = [0xc1; 32];
+/// A finished start with nothing to say.
+const SAID_NOTHING: ResidentStartDoneV1 = ResidentStartDoneV1 { record: None };
 const STEPS: [Step; 6] = [
     Step::Created,
     Step::Written,
@@ -93,12 +97,13 @@ fn key_path(directory: &TempDir) -> PathBuf {
 }
 
 /// A plan that writes these into the key file and asks nothing of the store.
-fn plan_of(file: ResidentFileActionsV1) -> ResidentStartPlanV1 {
+fn plan_of(holder: &ResidentKeyHolder, file: ResidentFileActionsV1) -> ResidentStartPlanV1 {
     let noted = ResidentNotedFileV1 {
         file_id: [0; 16],
         number: None,
     };
     ResidentStartPlanV1 {
+        accepted: (holder.content.shared.file_id, holder.content.shared.number),
         file,
         store: ResidentStartActionsV1 {
             holder: ResidentHolderV1::Gateway,
@@ -121,8 +126,10 @@ fn plan_of(file: ResidentFileActionsV1) -> ResidentStartPlanV1 {
 }
 
 fn start(holder: &mut ResidentKeyHolder) -> Result<()> {
-    holder.begin_start(plan_of(ResidentFileActionsV1::default()), now())?;
-    holder.finish_start()
+    holder.begin_start(plan_of(holder, ResidentFileActionsV1::default()), now())?;
+    holder
+        .finish_start()
+        .map(|done| assert_eq!(done, SAID_NOTHING))
 }
 
 fn created(
@@ -294,7 +301,7 @@ fn host_starts(
         .ok_or("nothing to start")?;
     let (plan, left) = holder.begin_start(plan, now())?;
     assert_eq!(left, ResidentStartLeftV1::default());
-    holder.finish_start()?;
+    assert_eq!(holder.finish_start()?, SAID_NOTHING);
     Ok(plan)
 }
 

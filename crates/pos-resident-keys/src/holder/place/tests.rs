@@ -69,6 +69,9 @@ fn a_directory_has_the_source_of_its_mount() -> TestResult {
     let plain = typed(&open).ok_or("unknown")?;
     assert!(plain.same(&pooled));
     assert!(file_system_at(&directory.path().join("missing")).is_none());
+    // The mount table names the source of the process file system.
+    let processes = files::open_directory(Path::new("/proc"))?;
+    assert_eq!(source_of(&processes).as_deref(), Some("proc"));
     Ok(())
 }
 

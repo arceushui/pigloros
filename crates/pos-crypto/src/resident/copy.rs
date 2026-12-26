@@ -105,7 +105,7 @@ pub(crate) fn seal_with_rng(
         holder: file.shared.holder,
         file_id: file.shared.file_id,
         number: file.shared.number,
-        recovery_key_id: recovery_key_id(backup.recovery_public_key),
+        recovery_key_id: backup.recovery_public_key.id(),
     };
     let padded = pad(&encode_shared(&file.shared));
     hpke_seal(header, backup.recovery_public_key, &padded, rng).map(|(enc, ciphertext)| {
@@ -195,10 +195,7 @@ pub fn open_resident_copy_v1(
 ) -> Result<ResidentSharedPartV1, ResidentErrorV1> {
     let parts = verify(bytes, holder, checking_key)?;
     let header = parts.header;
-    expected(
-        &header.recovery_key_id,
-        &recovery_key_id(recovery_key.public_key()),
-    )?;
+    expected(&header.recovery_key_id, &recovery_key.public_key().id())?;
     // The associated data is the header as its own array.
     let mut associated_data = bytes[..parts.header_end].to_vec();
     associated_data[0] = 0x87;
@@ -231,8 +228,12 @@ pub fn resident_copy_digest_v1(bytes: &[u8]) -> [u8; 32] {
     domain_hash(DIGEST_DOMAIN, bytes)
 }
 
-fn recovery_key_id(public_key: ResidentRecoveryPublicKeyV1) -> [u8; 32] {
-    domain_hash(RECOVERY_KEY_ID_DOMAIN, &public_key.to_bytes())
+impl ResidentRecoveryPublicKeyV1 {
+    /// The id by which a copy and a restore record name this key.
+    #[must_use]
+    pub fn id(self) -> [u8; 32] {
+        domain_hash(RECOVERY_KEY_ID_DOMAIN, &self.to_bytes())
+    }
 }
 
 fn write_header(out: &mut Out, members: usize, header: ResidentCopyHeaderV1) {

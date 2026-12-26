@@ -141,8 +141,22 @@ impl MemoryStore {
         self.clock.now().ok()
     }
 
+    /// Run `apply` and, if `mutation` freezes its request, note the time with it.
+    pub(super) fn with_freeze_time<T>(
+        &mut self,
+        mutation: &PreparedErasureCasV1,
+        apply: impl FnOnce(&mut Self) -> Result<T, ErasureErrorV1>,
+    ) -> Result<T, ErasureErrorV1> {
+        let records = self.records_with_freeze_time(mutation)?;
+        apply(self).inspect(|_| {
+            if let Some(records) = records {
+                self.resident_records = records;
+            }
+        })
+    }
+
     /// The records as they are after `mutation`, if it freezes its request.
-    pub(super) fn records_with_freeze_time(
+    fn records_with_freeze_time(
         &mut self,
         mutation: &PreparedErasureCasV1,
     ) -> Result<Option<MemoryResidentRecordsV1>, ErasureErrorV1> {

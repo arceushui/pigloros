@@ -1,14 +1,19 @@
 //! The resident key types: what each assignment names, the codes of holders
 //! and roles, and which ids and roles are refused.
 
+use std::num::NonZeroU64;
+
 use pos_core::{
     ensure_resident_id_v1, ensure_standalone_resident_role_v1, EntityId, ErasureReferenceV1,
     EventId, Hash, KeyDestructionRequestV1, KeyIdentityV1, KeyRoleV1, ResidentDestructionReasonV1,
-    ResidentEndCauseV1, ResidentErasureClassV1, ResidentGrantRefV1, ResidentHolderV1,
-    ResidentKeyAssignmentV1, ResidentKeyRemovalErrorV1, ResidentKeyStateV1,
-    ResidentKeyStoreErrorV1, ResidentPersonDestructionV1, ResidentPersonErasureStepV1,
-    ResidentPersonKeyRemovalV1, ResidentPersonRecordStateV1, ResidentPersonRecordV1,
-    ResidentRoleV1, TimelineId,
+    ResidentEndCauseV1, ResidentEndedGrantV1, ResidentErasureClassV1, ResidentErasureIdentityV1,
+    ResidentFileNoteV1, ResidentGrantRefV1, ResidentGrantStandingV1, ResidentHolderV1,
+    ResidentKeyAssignmentV1, ResidentKeyRemovalErrorV1, ResidentKeyRowV1, ResidentKeyStateV1,
+    ResidentKeyStoreErrorV1, ResidentLogGrantV1, ResidentLoggedErasureV1, ResidentNotedFileV1,
+    ResidentPersonDestructionV1, ResidentPersonErasureStepV1, ResidentPersonKeyRemovalV1,
+    ResidentPersonRecordStateV1, ResidentPersonRecordV1, ResidentRepeatNoteV1, ResidentRepeatV1,
+    ResidentRetentionEndV1, ResidentRoleV1, ResidentStartActionsV1, ResidentStartFactsV1,
+    ResidentStartQueryV1, ResidentStoredErasureV1, ResidentWithdrawnV1, TimelineId, WallTime,
 };
 use ulid::Ulid;
 
@@ -215,27 +220,257 @@ fn the_debug_forms_that_carry_an_authorization_digest_leave_it_out() {
         format!("{states:?}"),
         "[Active, DestructionPending(..), Destroyed]"
     );
-    assert_eq!(
-        format!("{erasure:?}"),
-        format!("Erasure {{ request: {request:?}, .. }}")
-    );
+    assert_eq!(format!("{erasure:?}"), "Erasure(..)");
     let logged = ResidentPersonDestructionV1::LogEntry(digest);
     assert_eq!(format!("{logged:?}"), "LogEntry(..)");
-    assert_eq!(format!("{:?}", logged.reason()), "LogEntry(..)");
-    let reasons = [
-        (erasure.reason(), format!("Erasure({request:?})")),
+}
+
+// Every record below holds these ids, so no form may show one.
+const ROOM: EntityId = entity(1);
+const PERSON: EntityId = entity(2);
+const KEY_ID: [u8; 16] = [6; 16];
+const TIME: WallTime = WallTime::from_micros(7);
+const REQUEST: ErasureReferenceV1 = ErasureReferenceV1::from_digest([8; 32]);
+const DIGEST: Hash = Hash::from_bytes([5; 32]);
+
+const fn assignment() -> ResidentKeyAssignmentV1 {
+    ResidentKeyAssignmentV1::Memory {
+        room: ROOM,
+        person: PERSON,
+        grant: grant(),
+        grant_digest: DIGEST,
+    }
+}
+
+const fn row() -> ResidentKeyRowV1 {
+    ResidentKeyRowV1 {
+        key_id: KEY_ID,
+        assignment: assignment(),
+        kept_out_of_copy: true,
+        state: ResidentKeyStateV1::DestructionPending,
+        lost: false,
+        reason: Some(ResidentDestructionReasonV1::RetentionEnding(ROOM)),
+        highest_time_read: TIME,
+    }
+}
+
+const fn noted() -> ResidentNotedFileV1 {
+    ResidentNotedFileV1 {
+        file_id: [9; 16],
+        number: NonZeroU64::new(3),
+    }
+}
+
+const fn logged() -> ResidentLoggedErasureV1 {
+    ResidentLoggedErasureV1 {
+        request: REQUEST,
+        person: PERSON,
+        time: TIME,
+    }
+}
+
+const fn withdrawn() -> ResidentWithdrawnV1 {
+    ResidentWithdrawnV1 {
+        room: ROOM,
+        person: PERSON,
+        grant: grant(),
+        grant_digest: DIGEST,
+        time: TIME,
+    }
+}
+
+const fn identity() -> ResidentErasureIdentityV1 {
+    ResidentErasureIdentityV1 {
+        request: REQUEST,
+        erasure_id: Ulid::from_bytes([10; 16]),
+        person: PERSON,
+        class: ResidentErasureClassV1::PrivateSubjectData,
+    }
+}
+
+const fn repeat_note() -> ResidentRepeatNoteV1 {
+    ResidentRepeatNoteV1 {
+        identity: identity(),
+        time: TIME,
+    }
+}
+
+fn repeat() -> ResidentRepeatV1 {
+    ResidentRepeatV1 {
+        note: repeat_note(),
+        frozen_then: vec![REQUEST],
+    }
+}
+
+const fn ended() -> ResidentEndedGrantV1 {
+    ResidentEndedGrantV1 {
+        grant: grant(),
+        room: ROOM,
+        person: PERSON,
+        grant_digest: DIGEST,
+        cause: ResidentEndCauseV1::RanOut,
+        time: TIME,
+        logged: true,
+    }
+}
+
+fn retention() -> ResidentRetentionEndV1 {
+    ResidentRetentionEndV1 {
+        room: ROOM,
+        time: TIME,
+        keys: vec![KEY_ID, [11; 16]],
+    }
+}
+
+fn file_note() -> ResidentFileNoteV1 {
+    ResidentFileNoteV1 {
+        file: noted(),
+        logged_erasures: vec![logged()],
+        logged_grants: vec![grant()],
+    }
+}
+
+const fn log_grant() -> ResidentLogGrantV1 {
+    ResidentLogGrantV1 {
+        grant: grant(),
+        digest: DIGEST,
+    }
+}
+
+const FILE_FORM: &str =
+    "ResidentFileNoteV1 { number: Some(3), logged_erasures: 1, logged_grants: 1, .. }";
+
+const IDENTITY_FORM: &str = "ResidentErasureIdentityV1 { class: PrivateSubjectData, .. }";
+
+#[test]
+fn the_debug_form_of_a_record_shows_no_key_id_person_or_room() {
+    for (shown, expected) in [
+        (
+            format!("{:?}", assignment()),
+            "ResidentKeyAssignmentV1 { role: Memory, .. }",
+        ),
+        (
+            format!("{:?}", row()),
+            "ResidentKeyRowV1 { role: Memory, state: DestructionPending, .. }",
+        ),
+        (
+            format!("{:?}", noted()),
+            "ResidentNotedFileV1 { number: Some(3), .. }",
+        ),
+        (format!("{:?}", logged()), "ResidentLoggedErasureV1 { .. }"),
+        (format!("{:?}", withdrawn()), "ResidentWithdrawnV1 { .. }"),
+        (format!("{:?}", identity()), IDENTITY_FORM),
+        (
+            format!("{:?}", ended()),
+            "ResidentEndedGrantV1 { cause: RanOut, logged: true, .. }",
+        ),
+        (
+            format!("{:?}", retention()),
+            "ResidentRetentionEndV1 { keys: 2, .. }",
+        ),
+        (format!("{:?}", file_note()), FILE_FORM),
+        (format!("{:?}", grant()), "ResidentGrantRefV1 { .. }"),
+        (format!("{:?}", log_grant()), "ResidentLogGrantV1 { .. }"),
+    ] {
+        assert_eq!(shown, expected);
+    }
+    assert_eq!(
+        format!("{:?}", repeat()),
+        format!(
+            "ResidentRepeatV1 {{ note: ResidentRepeatNoteV1 {{ identity: {IDENTITY_FORM}, \
+             time: {TIME:?} }}, frozen_then: 1, .. }}"
+        )
+    );
+}
+
+#[test]
+fn the_debug_form_of_a_destruction_reason_names_only_its_kind() {
+    for (reason, expected) in [
+        (ResidentDestructionReasonV1::Erasure(REQUEST), "Erasure(..)"),
         (
             ResidentDestructionReasonV1::GrantEnding(grant()),
-            format!("GrantEnding({:?})", grant()),
+            "GrantEnding(..)",
         ),
         (
-            ResidentDestructionReasonV1::RetentionEnding(entity(1)),
-            format!("RetentionEnding({:?})", entity(1)),
+            ResidentDestructionReasonV1::RetentionEnding(ROOM),
+            "RetentionEnding(..)",
         ),
-    ];
-    for (reason, expected) in reasons {
+        (
+            ResidentDestructionReasonV1::LogEntry(DIGEST),
+            "LogEntry(..)",
+        ),
+    ] {
         assert_eq!(format!("{reason:?}"), expected);
     }
+}
+
+#[test]
+fn the_debug_form_of_a_start_query_shows_no_id_or_digest() {
+    for (principal_grant, named) in [(Some(DIGEST), "true"), (None, "false")] {
+        let query = ResidentStartQueryV1 {
+            holder: ResidentHolderV1::Gateway,
+            log_grants: vec![log_grant(); 2],
+            principal_grant,
+        };
+        assert_eq!(
+            format!("{query:?}"),
+            format!(
+                "ResidentStartQueryV1 {{ holder: Gateway, log_grants: 2, \
+                 principal_grant: {named}, .. }}"
+            )
+        );
+    }
+}
+
+#[test]
+fn the_debug_forms_of_start_facts_and_actions_count_their_lists() {
+    let facts = ResidentStartFactsV1 {
+        keys: vec![row()],
+        person_records: vec![
+            ResidentPersonRecordV1 {
+                person: Some(PERSON),
+                epoch: 1,
+                state: ResidentPersonRecordStateV1::Active,
+            };
+            5
+        ],
+        files: vec![noted(); 2],
+        erasures: vec![ResidentStoredErasureV1 {
+            identity: identity(),
+            time: None,
+            receipt: true,
+            logged: false,
+        }],
+        ended_grants: vec![ended()],
+        retentions: vec![retention()],
+        log_grants: vec![ResidentGrantStandingV1::Given; 3],
+        withdrawn: vec![withdrawn()],
+        repeats: vec![repeat()],
+        highest_time: TIME,
+        principal_actors: vec![PERSON; 4],
+    };
+    assert_eq!(
+        format!("{facts:?}"),
+        "ResidentStartFactsV1 { keys: 1, person_records: 5, files: 2, erasures: 1, \
+         ended_grants: 1, retentions: 1, log_grants: 3, withdrawn: 1, repeats: 1, \
+         principal_actors: 4, .. }"
+    );
+    let actions = ResidentStartActionsV1 {
+        holder: ResidentHolderV1::Gateway,
+        highest_time: TIME,
+        destroyed: vec![KEY_ID],
+        lost: vec![KEY_ID; 2],
+        withdrawn: vec![withdrawn(); 3],
+        repeats: vec![repeat_note(); 4],
+        file: file_note(),
+    };
+    assert_eq!(
+        format!("{actions:?}"),
+        format!(
+            "ResidentStartActionsV1 {{ holder: Gateway, destroyed: 1, lost: 2, \
+             withdrawn: 3, repeats: 4, file: {FILE_FORM}, .. }}"
+        )
+    );
 }
 
 #[test]
