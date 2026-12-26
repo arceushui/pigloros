@@ -212,11 +212,11 @@ fn a_row_and_a_registry_record_that_differ_are_a_damaged_store() {
         (&[first, second], &[record(0x66, 3, GONE), records[1]]),
         (&[first, second], &[nameless, records[1]]),
     ];
-    for (keys, records) in differing {
+    for (position, (keys, records)) in differing.into_iter().enumerate() {
         assert_eq!(
             compared(keys, records),
             Some(Refusal::ResidentStoreDamaged),
-            "{records:?}"
+            "case {position}"
         );
     }
 }
@@ -259,9 +259,9 @@ fn the_debug_forms_of_person_facts_name_no_key_or_person() -> TestResult {
     let (facts, store) = named()?;
     let plan = plan(facts, &store)?;
     let text = format!("{:?} {:?}", plan.with_registry, store.person_records);
-    assert!(text.contains("logged: true"), "{text}");
-    assert!(!text.contains(&format!("{:?}", key(7))), "{text}");
-    assert!(!text.contains("EntityId"), "{text}");
+    assert!(text.contains("logged: true"), "an action says it is logged");
+    assert!(!text.contains(&format!("{:?}", key(7))), "a key id shows");
+    assert!(!text.contains("EntityId"), "a person shows");
 
     // No form of a pending key shows the authorization it is pending under.
     let reason = ResidentDestructionReasonV1::LogEntry(digest());
@@ -269,8 +269,11 @@ fn the_debug_forms_of_person_facts_name_no_key_or_person() -> TestResult {
     waiting.keys = vec![because(person_row(7, 0x66, 1, PENDING), reason)];
     waiting.person_records = vec![record(0x66, 1, pending_under(digest()))];
     let text = format!("{waiting:?}");
-    assert!(text.contains("LogEntry(..)"), "{text}");
-    assert!(text.contains("DestructionPending(..)"), "{text}");
-    assert!(!text.contains(&format!("{:?}", digest())), "{text}");
+    assert!(text.contains("LogEntry(..)"), "the reason is named");
+    assert!(
+        text.contains("DestructionPending(..)"),
+        "the state is named"
+    );
+    assert!(!text.contains(&format!("{:?}", digest())), "a digest shows");
     Ok(())
 }

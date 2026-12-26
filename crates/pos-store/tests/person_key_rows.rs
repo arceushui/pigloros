@@ -544,11 +544,12 @@ fn a_failure_at_each_statement_leaves_neither_the_row_nor_the_record() -> TestRe
         }
         let database = Connection::open(&path)?;
         let before = snapshot(&store)?;
-        for fault in faults(&database, name)? {
+        // A fault's text holds the stored row, so only its position is said.
+        for (position, fault) in faults(&database, name)?.into_iter().enumerate() {
             database.execute_batch(&fault)?;
-            assert_eq!(act(&mut store), Err(Unavailable), "{name}: {fault}");
+            assert_eq!(act(&mut store), Err(Unavailable), "{name}: {position}");
             database.execute_batch("DROP TRIGGER deny_INSERT; DROP TRIGGER deny_UPDATE;")?;
-            assert_eq!(snapshot(&store)?, before, "{name}: {fault}");
+            assert_eq!(snapshot(&store)?, before, "{name}: {position}");
         }
         assert_eq!(act(&mut store), Ok(()), "{name}");
         assert_ne!(snapshot(&store)?, before, "{name}");
