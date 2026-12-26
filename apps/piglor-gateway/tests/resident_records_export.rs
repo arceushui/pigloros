@@ -167,6 +167,7 @@ fn host(path: &str) -> TestResult<(ErasureExecutionHostV1, GatewayModeBindingV1)
             fork_admission_socket: None,
             ledger_source: None,
             network_grants: BTreeSet::new(),
+            listed_hosts: BTreeSet::new(),
         },
         &mut host,
     )?;
@@ -183,6 +184,7 @@ async fn answer(
     let request = Request::builder()
         .method(method)
         .uri(uri)
+        .header("host", "localhost")
         .header("content-type", "application/json")
         .header("idempotency-key", "resident")
         .header(ACTOR_ENTITY_HEADER, entity(0x32).to_string())

@@ -58,6 +58,7 @@ use std::{
     },
 };
 
+use crate::origin_check::ListedHostV1;
 use ciborium::Value;
 use pos_core::{
     AuthorityPersistencePortV1, GatewayModeBindingHostV1, GatewayModeBindingPortV1,
@@ -250,6 +251,8 @@ pub struct GatewayServeCompositionV1 {
     pub ledger_source: Option<OsString>,
     /// The sorted, duplicate-free `--network-grant` set.
     pub network_grants: BTreeSet<GatewayNetworkGrantV1>,
+    /// The `--allowed-host` names the loopback listener also answers to.
+    pub listed_hosts: BTreeSet<ListedHostV1>,
 }
 
 /// A GMP1 digest. It has no conversion to `pos_core::Hash`, `[u8; 32]` or any
@@ -759,6 +762,12 @@ impl GatewayModeBindingV1 {
         self.composition.tcp_addr
     }
 
+    /// The names the operator listed for the loopback listener.
+    #[must_use]
+    pub const fn listed_hosts(&self) -> &BTreeSet<ListedHostV1> {
+        &self.composition.listed_hosts
+    }
+
     /// The verified `OwnTracks` owner-key path, when ingress is composed.
     #[must_use]
     pub fn owntracks_owner_key(&self) -> Option<&Path> {
@@ -1263,6 +1272,7 @@ pub(crate) fn test_binding(
             fork_admission_socket: None,
             ledger_source: None,
             network_grants: grants.into_iter().collect(),
+            listed_hosts: BTreeSet::new(),
         },
     )
 }

@@ -14,12 +14,15 @@ use pos_core::{
 };
 use pos_runtime::counterfactual::coordinator::{
     CounterfactualDeclaredStepV1, CounterfactualDeclaringTickStagerV1, CounterfactualStagedTickV1,
-    CounterfactualTickFailureV1, CounterfactualTickInputsV1,
+    CounterfactualTickFailureV1, CounterfactualTickInputsV1, DeliveredInterventionV1,
+    InterventionValueRejectionV1, MAX_INTERVENTION_VALUE_BYTES_V1,
 };
 use pos_runtime::counterfactual::declared_observation::{
     declared_observation_digest_v1, DeclaredDriverObservationV1, DeclaredObservationV1,
 };
+use pos_runtime::counterfactual::intervention_value::intervention_value_cbor_v1;
 use pos_runtime::counterfactual::registry_stager::RegistryBackedStagerV1;
+use pos_runtime::counterfactual::request_plan::intervention_value_digest_of_bytes_v1;
 use pos_runtime::driver::{
     InterventionInputV1, InterventionTargetV1, MAX_INTERVENTION_TARGETS_V1,
     MAX_INTERVENTION_TARGET_FIELD_BYTES_V1,
@@ -306,7 +309,7 @@ impl World {
 
     fn step_with(
         &mut self,
-        interventions: &[InterventionV1],
+        interventions: &[DeliveredInterventionV1<'_>],
     ) -> Result<Vec<CounterfactualDeclaredStepV1>, RuntimeError> {
         self.registry.step_fork_drivers(
             self.fork,
@@ -465,8 +468,17 @@ fn stage_with(
         fork: world.fork,
         generation: 1,
     };
-    let inputs =
-        CounterfactualTickInputsV1::new(generation, 5, interventions, &[], &[], world.cut, &[]);
+    let delivered = delivered(interventions).or(Err(CounterfactualTickFailureV1))?;
+    let inputs = CounterfactualTickInputsV1::new(
+        generation,
+        5,
+        interventions,
+        &delivered,
+        &[],
+        &[],
+        world.cut,
+        &[],
+    );
     world.stager().stage_tick_with_dependencies(&inputs)
 }
 
@@ -502,6 +514,24 @@ fn target(target_schema_id: u32, field: &str) -> InterventionTargetV1 {
     }
 }
 
+/// The value bytes of the Intervention `id`: the integer `id`.
+fn value_of(id: u8) -> Vec<u8> {
+    intervention_value_cbor_v1(i64::from(id))
+}
+
+/// Each Intervention with its value bytes.
+fn delivered(
+    interventions: &[InterventionV1],
+) -> Result<Vec<DeliveredInterventionV1<'_>>, InterventionValueRejectionV1> {
+    interventions
+        .iter()
+        .map(|intervention| {
+            let value = value_of(intervention.intervention_id[0]);
+            DeliveredInterventionV1::checked(intervention, value.into())
+        })
+        .collect()
+}
+
 fn intervention(target_schema_id: u32, field: &str, effective_tick: u64, id: u8) -> InterventionV1 {
     InterventionV1 {
         intervention_id: [id; 16],
@@ -509,7 +539,7 @@ fn intervention(target_schema_id: u32, field: &str, effective_tick: u64, id: u8)
         target_entity_id: format!("body-{id}"),
         target_field: field.to_owned(),
         operation: InterventionOperationV1::AssignValue,
-        value_digest: [id.wrapping_add(100); 32],
+        value_digest: intervention_value_digest_of_bytes_v1(&value_of(id)),
         effective_tick,
         ordinal: 0,
         principal_id: "principal:operator".to_owned(),
@@ -522,7 +552,7 @@ fn intervention(target_schema_id: u32, field: &str, effective_tick: u64, id: u8)
 }
 
 /// Everything a Driver can read of one delivered Intervention.
-type Delivered = (Hash, u32, String, String, Hash, u64);
+type Delivered = (Hash, u32, String, String, Hash, u64, Vec<u8>);
 
 fn visible(delivered: &[InterventionInputV1]) -> Vec<Delivered> {
     delivered
@@ -535,6 +565,7 @@ fn visible(delivered: &[InterventionInputV1]) -> Vec<Delivered> {
                 input.target_field().to_owned(),
                 input.value_digest(),
                 input.effective_tick(),
+                input.value().to_vec(),
             )
         })
         .collect()
@@ -548,6 +579,7 @@ fn expected(intervention: &InterventionV1) -> TestResult<Delivered> {
         intervention.target_field.clone(),
         Hash::from_bytes(intervention.value_digest),
         intervention.effective_tick,
+        value_of(intervention.intervention_id[0]),
     ))
 }
 
@@ -567,7 +599,8 @@ fn a_driver_sees_only_the_interventions_that_match_its_declared_targets() -> Tes
     let mass = intervention(7, MASS, 4, 2);
     let other_schema = intervention(9, VELOCITY, 4, 3);
     let other_field = intervention(7, "heading", 4, 4);
-    world.step_with(&[velocity.clone(), mass.clone(), other_schema, other_field])?;
+    let all = [velocity.clone(), mass.clone(), other_schema, other_field];
+    world.step_with(&delivered(&all)?)?;
     assert_eq!(last_delivered(&world.lead), vec![expected(&velocity)?]);
     assert_eq!(last_delivered(&world.tail), vec![expected(&mass)?]);
     Ok(())
@@ -576,7 +609,7 @@ fn a_driver_sees_only_the_interventions_that_match_its_declared_targets() -> Tes
 #[test]
 fn a_driver_that_declares_no_target_sees_no_intervention() -> TestResult {
     let mut world = world_targeting(vec![target(7, VELOCITY)], Vec::new())?;
-    world.step_with(&[intervention(7, VELOCITY, 3, 1)])?;
+    world.step_with(&delivered(&[intervention(7, VELOCITY, 3, 1)])?)?;
     assert_eq!(world.tail.lock().delivered, vec![Vec::new()]);
     Ok(())
 }
@@ -586,7 +619,7 @@ fn two_drivers_on_one_target_both_see_it_in_plan_order() -> TestResult {
     let mut world = world_targeting(vec![target(7, VELOCITY)], vec![target(7, VELOCITY)])?;
     let first = intervention(7, VELOCITY, 3, 1);
     let second = intervention(7, VELOCITY, 5, 2);
-    world.step_with(&[first.clone(), second.clone()])?;
+    world.step_with(&delivered(&[first.clone(), second.clone()])?)?;
     let both = vec![expected(&first)?, expected(&second)?];
     assert_eq!(last_delivered(&world.lead), both);
     assert_eq!(last_delivered(&world.tail), both);
@@ -599,7 +632,7 @@ fn an_intervention_without_a_valid_digest_is_not_delivered() -> TestResult {
     let mut invalid = intervention(7, VELOCITY, 3, 1);
     invalid.rationale = "x".repeat(5_000);
     let valid = intervention(7, VELOCITY, 4, 2);
-    world.step_with(&[invalid, valid.clone()])?;
+    world.step_with(&delivered(&[invalid, valid.clone()])?)?;
     assert_eq!(last_delivered(&world.lead), vec![expected(&valid)?]);
     Ok(())
 }
@@ -621,7 +654,7 @@ fn the_stager_delivers_every_effective_intervention_on_a_later_tick() -> TestRes
 #[test]
 fn the_delivered_view_holds_nothing_personal() -> TestResult {
     let mut world = world_targeting(vec![target(7, VELOCITY)], Vec::new())?;
-    world.step_with(&[intervention(7, VELOCITY, 3, 1)])?;
+    world.step_with(&delivered(&[intervention(7, VELOCITY, 3, 1)])?)?;
     let shown = format!("{:?}", world.lead.lock().delivered);
     for personal in ["principal:operator", "what if", "intervene"] {
         assert!(
@@ -721,7 +754,8 @@ fn a_driver_with_two_targets_sees_exactly_the_matching_interventions_in_plan_ord
     let velocity = intervention(7, VELOCITY, 3, 1);
     let other = intervention(9, VELOCITY, 3, 2);
     let mass = intervention(7, MASS, 4, 3);
-    world.step_with(&[velocity.clone(), other, mass.clone()])?;
+    let all = [velocity.clone(), other, mass.clone()];
+    world.step_with(&delivered(&all)?)?;
     assert_eq!(
         last_delivered(&world.lead),
         vec![expected(&velocity)?, expected(&mass)?]
@@ -744,7 +778,7 @@ fn target_fields_are_bounded_in_bytes_not_characters() -> TestResult {
 #[test]
 fn a_view_with_a_delivered_intervention_is_not_empty() -> TestResult {
     let mut world = world_targeting(vec![target(7, VELOCITY)], Vec::new())?;
-    world.step_with(&[intervention(7, VELOCITY, 3, 1)])?;
+    world.step_with(&delivered(&[intervention(7, VELOCITY, 3, 1)])?)?;
     assert_eq!(world.lead.lock().empty, vec![false]);
     assert_eq!(world.tail.lock().empty, vec![true]);
     Ok(())
@@ -962,5 +996,92 @@ fn a_late_driver_without_subscriptions_stages_normally() -> TestResult {
     let mut world = world()?;
     add_late(&mut world, Box::new(SilentDriver))?;
     assert_eq!(world.step()?.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn a_delivered_intervention_exists_only_with_bytes_its_digest_binds() -> TestResult {
+    let mut assigned = intervention(7, VELOCITY, 3, 0);
+    let checked = DeliveredInterventionV1::checked(&assigned, vec![0x00].into())?;
+    assert_eq!(checked.intervention(), &assigned);
+    assert_eq!(checked.value(), [0x00]);
+    assert_eq!(
+        DeliveredInterventionV1::checked(&assigned, vec![0x20].into()),
+        Err(InterventionValueRejectionV1::DigestMismatch)
+    );
+    // The bound is 64 KiB, so the boundary sizes are written out.
+    assert_eq!(MAX_INTERVENTION_VALUE_BYTES_V1, 65_536);
+    let largest = vec![0x5a; 65_536];
+    assigned.value_digest = intervention_value_digest_of_bytes_v1(&largest);
+    let checked = DeliveredInterventionV1::checked(&assigned, largest.clone().into())?;
+    assert_eq!(checked.value(), largest);
+    let oversize = vec![0x5a; 65_537];
+    assigned.value_digest = intervention_value_digest_of_bytes_v1(&oversize);
+    assert_eq!(
+        DeliveredInterventionV1::checked(&assigned, oversize.into()),
+        Err(InterventionValueRejectionV1::OutOfBounds)
+    );
+    assigned.operation = InterventionOperationV1::AssignArtifact;
+    // The operation is refused first: for bytes the digest binds, for too
+    // many bytes, and for bytes the digest does not bind.
+    let oversize = vec![0x5a; MAX_INTERVENTION_VALUE_BYTES_V1 + 1];
+    for (bound, bytes) in [
+        (vec![0x00], vec![0x00]),
+        (oversize.clone(), oversize),
+        (vec![0x00], vec![0x20]),
+    ] {
+        assigned.value_digest = intervention_value_digest_of_bytes_v1(&bound);
+        assert_eq!(
+            DeliveredInterventionV1::checked(&assigned, bytes.into()),
+            Err(InterventionValueRejectionV1::UnsupportedOperation)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn each_value_rejection_says_why() {
+    let messages = [
+        InterventionValueRejectionV1::UnsupportedOperation,
+        InterventionValueRejectionV1::Missing,
+        InterventionValueRejectionV1::OutOfBounds,
+        InterventionValueRejectionV1::DigestMismatch,
+    ]
+    .map(|rejection| rejection.to_string());
+    assert_eq!(
+        messages,
+        [
+            "the Intervention operation has no value bytes",
+            "the Intervention value is missing",
+            "the Intervention value is too large",
+            "the Intervention value does not match its digest",
+        ]
+    );
+}
+
+#[test]
+fn delivering_a_value_does_not_change_the_declared_observation() -> TestResult {
+    // The digest of one `velocity` target and two Drivers with no
+    // subscriptions, computed outside the code under test.
+    const PINNED: [u8; 32] = [
+        0x58, 0xdc, 0xd8, 0xfb, 0xf2, 0xbc, 0x55, 0x86, 0x7d, 0xac, 0xde, 0x49, 0xa1, 0x95, 0x6b,
+        0xc7, 0x24, 0xec, 0x02, 0xa2, 0xcd, 0x4c, 0xd0, 0x87, 0x84, 0x2d, 0x22, 0x70, 0xa3, 0xcc,
+        0x48, 0xb9,
+    ];
+    let digest = |registry: &PluginRegistry| {
+        declared_observation_digest_v1(
+            &registry.declared_intervention_targets(),
+            &registry.declared_driver_observations(),
+        )
+    };
+    let mut world = world_targeting(vec![target(7, VELOCITY)], Vec::new())?;
+    assert_eq!(digest(&world.registry), Hash::from_bytes(PINNED));
+    world.step_with(&delivered(&[intervention(7, VELOCITY, 3, 1)])?)?;
+    let received: Vec<Vec<u8>> = world.lead.lock().delivered[0]
+        .iter()
+        .map(|input| input.value().to_vec())
+        .collect();
+    assert_eq!(received, vec![value_of(1)]);
+    assert_eq!(digest(&world.registry), Hash::from_bytes(PINNED));
     Ok(())
 }

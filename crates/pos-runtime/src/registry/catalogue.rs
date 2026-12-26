@@ -188,7 +188,6 @@ impl<P: Plugin> InstalledPluginBundleV1<P> {
             budget: self.binding.budget(),
             implementation: self.binding.implementation_artifact(),
             bound_configuration: self.binding.configuration_artifact(),
-            execution_profile: self.binding.execution_profile_artifact(),
             retention_policy: self.binding.retention_policy_artifact(),
             pin: &self.pin,
         }
@@ -205,14 +204,13 @@ pub(super) struct CatalogueLinksV1<'a> {
     pub(super) budget: &'a pos_core::ExecutableBudgetPolicyV1,
     pub(super) implementation: &'a [u8],
     pub(super) bound_configuration: &'a [u8],
-    pub(super) execution_profile: &'a [u8],
     pub(super) retention_policy: &'a [u8],
     pub(super) pin: &'a crate::composition::PluginPinV1,
 }
 
 impl CatalogueLinksV1<'_> {
-    /// Check the `PluginId`, version, declaration, EBP1, EPF1, RTP1, CFG1,
-    /// source and candidate pin links.
+    /// Check the `PluginId`, version, declaration, EBP1, RTP1, CFG1, source and
+    /// candidate pin links.
     ///
     /// Every link is computed up front; the error reported is that of the
     /// first failing link in the order listed above.
@@ -256,11 +254,6 @@ impl CatalogueLinksV1<'_> {
                         .iter()
                         .any(|row| row.plugin_id == plugin_id),
                 crate::OutputAdmissionErrorV1::PolicyIdentityMismatch,
-            ),
-            (
-                budget.execution_profile_hash
-                    == crate::execution_profile_artifact_hash_v1(self.execution_profile),
-                crate::OutputAdmissionErrorV1::ArtifactIdentityMismatch { kind: "EPF1" },
             ),
             (
                 policy.retention_policy_hash

@@ -1101,7 +1101,8 @@ class WorkflowContractTests(unittest.TestCase):
     def assert_scope_contract(self, workflow: dict) -> None:
         # PyYAML 1.1 reads the bare `on` key as True.
         trigger_key = "on" if "on" in workflow else True
-        self.assertEqual(set(workflow), {"name", trigger_key, "permissions", "jobs"})
+        self.assertEqual(set(workflow), {"name", trigger_key, "permissions", "env", "jobs"})
+        self.assertEqual(workflow["env"], {"RUSTUP_AUTO_INSTALL": "0"})
         self.assertEqual(workflow[trigger_key], {"workflow_call": {"inputs": {"scope": {
             "description": "workspace or gateway notice bundle", "type": "string",
             "required": False, "default": "workspace",

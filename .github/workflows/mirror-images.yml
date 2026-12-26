@@ -20,6 +20,9 @@ concurrency:
   group: mirror-images-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  RUSTUP_AUTO_INSTALL: "0"
+
 jobs:
   mirror:
     name: mirror

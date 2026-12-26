@@ -6,6 +6,9 @@ on:
 
 permissions: {}
 
+env:
+  RUSTUP_AUTO_INSTALL: "0"
+
 jobs:
   verdict:
     name: Submit AI review verdict

@@ -231,6 +231,16 @@ fn hosted_open_error(error: LocalErasureOpenErrorV1) -> ExperimentError {
     }
 }
 
+// Pins do not cover `EPF1`, so a fork compares the execution profiles too.
+fn fork_composition(
+    registry: &PluginRegistry,
+) -> (
+    pos_runtime::PluginComposition,
+    Vec<(pos_core::ids::PluginId, Option<Hash>)>,
+) {
+    (registry.composition(), registry.execution_profile_digests())
+}
+
 fn bind_fork_registry_erasure_gate(
     registry: &mut PluginRegistry,
     parent: &PluginRegistry,
@@ -2850,7 +2860,8 @@ impl ExperimentSession {
     /// This is an ordinary Fork: its cut is the parent's head. The fresh
     /// registry comes from the factory, which receives the session's effective
     /// composition at the cut and must register exactly that composition,
-    /// including each entry's current implementation.
+    /// including each entry's current implementation, under the same execution
+    /// profile.
     ///
     /// The live registry's composition is the session's effective composition
     /// and its sole source of truth: no copy is kept, and every entry swap
@@ -2910,7 +2921,7 @@ impl ExperimentSession {
         if let Some(gate) = self.registry.clone_consent_gate() {
             registry = registry.with_consent_gate(gate);
         }
-        if registry.composition() != composition {
+        if fork_composition(&registry) != fork_composition(&self.registry) {
             return Err(ExperimentError::IncompatibleForkRegistry);
         }
         let (events, ancestry) = lock_store(&self.store).and_then(|store| {
@@ -6582,6 +6593,112 @@ pub mod tests {
         assert_eq!(child.registry.composition(), parent);
         let at_start = move |_: &pos_runtime::PluginComposition| pinned_registry(&[primary]);
         assert_incompatible_fork(swapped_session(primary, candidate, at_start));
+    }
+
+    /// Bind `world` to `EPF1` bytes from the host lookup.
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn world_binding_under(
+        world: &pos_plugin_world::WorldPlugin,
+        profile_bytes: Vec<u8>,
+    ) -> pos_runtime::OutputPolicyBindingV1 {
+        pos_runtime::install_test_host_execution_profile_v1(
+            "deterministic-local-v1",
+            profile_bytes,
+        );
+        pos_runtime::OutputPolicyBindingV1::from_source(
+            world,
+            pos_runtime::OutputPolicySourceV1::World,
+            b"fork-profile",
+            "deterministic-local-v1",
+        )
+        .test_ok()
+    }
+
+    /// Register `world` in `registry` with `EPF1` bytes from the host lookup.
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn register_world_under(
+        registry: &mut PluginRegistry,
+        world: &pos_plugin_world::WorldPlugin,
+        profile_bytes: Vec<u8>,
+    ) {
+        let binding = world_binding_under(world, profile_bytes);
+        let driver = pos_plugin_world::WorldDriver::new_live(
+            Vec::new(),
+            pos_runtime::HostWorldProfileV1::moat_proof(),
+        )
+        .test_ok();
+        let reducer = Box::new(pos_plugin_world::WorldReducer);
+        registry
+            .register_with_verified_output_policy(
+                world,
+                binding,
+                Some(reducer),
+                Some(Box::new(driver)),
+            )
+            .test_ok();
+    }
+
+    /// Pins do not cover `EPF1`: a factory that registers the same composition
+    /// under another execution profile is refused by the profile bytes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn ordinary_fork_refuses_a_registry_under_another_execution_profile() {
+        let profile = |id| pos_conformance::draft_execution_profile_bytes_v1(id).test_ok();
+        let world = Arc::new(pos_plugin_world::WorldPlugin::new());
+        let session_forking_under = |child_profile: Vec<u8>| {
+            let factory_world = Arc::clone(&world);
+            let mut experiment = Experiment::new(ExperimentConfig {
+                name: "execution-profile".to_owned(),
+                stop: StopCondition::MaxTicks(1),
+                store_config: StoreConfig::Memory,
+            })
+            .with_fork_registry_factory(move |_| {
+                let mut registry = PluginRegistry::new();
+                register_world_under(&mut registry, &factory_world, child_profile.clone());
+                Ok(registry)
+            });
+            let parent_profile = profile("deterministic-local-v1");
+            register_world_under(&mut experiment.registry, &world, parent_profile);
+            experiment.start().test_ok()
+        };
+
+        // EOP1 and EBP1 are the same under either profile; the closure hash is not.
+        let local_binding = world_binding_under(&world, profile("deterministic-local-v1"));
+        let air_gapped_binding =
+            world_binding_under(&world, profile("deterministic-air-gapped-v1"));
+        assert_eq!(local_binding.policy(), air_gapped_binding.policy());
+        assert_eq!(local_binding.budget(), air_gapped_binding.budget());
+        assert_ne!(
+            local_binding.manifest_closure_hash().test_ok(),
+            air_gapped_binding.manifest_closure_hash().test_ok()
+        );
+
+        // Only the profile bytes tell the two apart: the pins are the same.
+        let registry_under = |child_profile: Vec<u8>| {
+            let mut registry = PluginRegistry::new();
+            register_world_under(&mut registry, &world, child_profile);
+            registry
+        };
+        let local = registry_under(profile("deterministic-local-v1"));
+        let air_gapped = registry_under(profile("deterministic-air-gapped-v1"));
+        assert_eq!(local.composition(), air_gapped.composition());
+        assert_ne!(
+            local.execution_profile_digests(),
+            air_gapped.execution_profile_digests()
+        );
+
+        let mut matching = session_forking_under(profile("deterministic-local-v1"));
+        let child = matching.fork("same-profile").test_ok();
+        assert_eq!(
+            child.registry.execution_profile_digests(),
+            matching.registry.execution_profile_digests()
+        );
+        assert_incompatible_fork(session_forking_under(profile(
+            "deterministic-air-gapped-v1",
+        )));
     }
 
     #[test]

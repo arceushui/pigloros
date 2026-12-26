@@ -807,6 +807,7 @@ impl PublicClientV1<'_> {
         body: Option<serde_json::Value>,
     ) -> Option<(u16, Vec<u8>)> {
         Request::builder()
+            .header("host", "localhost")
             .method(method)
             .uri(uri)
             .header(CONTENT_TYPE, "application/json")
