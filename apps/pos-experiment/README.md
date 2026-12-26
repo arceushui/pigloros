@@ -49,9 +49,9 @@ The source is `src/replay_conformance.rs`. The fixtures, oracles, and status rec
 
 With `test-support`, and on Linux only, `src/society_scenario.rs` builds the fixture for the three
 society areas. It registers the area Plugins and Drivers in area order, and seals and validates the
-`CFP1` plan of an ordinary or an adversarial Fork. The two plans differ only in the value assigned to area A, which
-is the only area that declares an Intervention target. It does not run a Timeline or a Fork; the
-caller does.
+`CFP1` plan of an ordinary or an adversarial Fork. The two plans differ only in the value assigned to
+area A. Each of the three areas declares its own Intervention target, and a caller can build a plan
+that sets any of them. The builder does not run a Timeline or a Fork; the caller does.
 
 ## Non-interference harness
 

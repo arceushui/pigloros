@@ -25,19 +25,19 @@ pub const EVENT_TYPE_SIGNAL_AREA_C: &str = "society.signal.area_c";
 pub const AREA_A_INTERVENTION_SCHEMA_ID: u32 = 7001;
 
 /// Field of the Intervention target that area A declares.
-pub const AREA_A_INTERVENTION_FIELD: &str = "signal";
+pub const AREA_A_INTERVENTION_FIELD: &str = "signal_a";
 
 /// Schema ID of the Intervention target that area B declares.
 pub const AREA_B_INTERVENTION_SCHEMA_ID: u32 = 7002;
 
 /// Field of the Intervention target that area B declares.
-pub const AREA_B_INTERVENTION_FIELD: &str = "signal";
+pub const AREA_B_INTERVENTION_FIELD: &str = "signal_b";
 
 /// Schema ID of the Intervention target that area C declares.
 pub const AREA_C_INTERVENTION_SCHEMA_ID: u32 = 7003;
 
 /// Field of the Intervention target that area C declares.
-pub const AREA_C_INTERVENTION_FIELD: &str = "signal";
+pub const AREA_C_INTERVENTION_FIELD: &str = "signal_c";
 
 /// Factor area B applies to the value of the last area A Event it observes.
 pub const AREA_B_REACTION_VALUE: f64 = 0.5;
@@ -100,6 +100,26 @@ impl SocietyArea {
             Self::A => SocietyDimension::Trust,
             Self::B => SocietyDimension::Opinion,
             Self::C => SocietyDimension::Economy,
+        }
+    }
+
+    /// Schema ID of the Intervention target the area declares.
+    #[must_use]
+    pub const fn intervention_schema_id(self) -> u32 {
+        match self {
+            Self::A => AREA_A_INTERVENTION_SCHEMA_ID,
+            Self::B => AREA_B_INTERVENTION_SCHEMA_ID,
+            Self::C => AREA_C_INTERVENTION_SCHEMA_ID,
+        }
+    }
+
+    /// Field of the Intervention target the area declares.
+    #[must_use]
+    pub const fn intervention_field(self) -> &'static str {
+        match self {
+            Self::A => AREA_A_INTERVENTION_FIELD,
+            Self::B => AREA_B_INTERVENTION_FIELD,
+            Self::C => AREA_C_INTERVENTION_FIELD,
         }
     }
 
@@ -295,14 +315,9 @@ impl Driver for SocietyAreaDriver {
     }
 
     fn intervention_targets(&self) -> Vec<InterventionTargetV1> {
-        let (target_schema_id, field) = match self.area {
-            SocietyArea::A => (AREA_A_INTERVENTION_SCHEMA_ID, AREA_A_INTERVENTION_FIELD),
-            SocietyArea::B => (AREA_B_INTERVENTION_SCHEMA_ID, AREA_B_INTERVENTION_FIELD),
-            SocietyArea::C => (AREA_C_INTERVENTION_SCHEMA_ID, AREA_C_INTERVENTION_FIELD),
-        };
         vec![InterventionTargetV1 {
-            target_schema_id,
-            target_field: field.to_owned(),
+            target_schema_id: self.area.intervention_schema_id(),
+            target_field: self.area.intervention_field().to_owned(),
         }]
     }
 }

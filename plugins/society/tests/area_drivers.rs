@@ -151,26 +151,28 @@ fn each_driver_subscribes_to_the_other_two_areas() {
 
 #[test]
 fn each_area_declares_its_own_intervention_target() {
-    for (area, schema) in [
-        (SocietyArea::A, 7001),
-        (SocietyArea::B, 7002),
-        (SocietyArea::C, 7003),
+    for (area, schema, field) in [
+        (SocietyArea::A, 7001, "signal_a"),
+        (SocietyArea::B, 7002, "signal_b"),
+        (SocietyArea::C, 7003, "signal_c"),
     ] {
         let driver = SocietyAreaDriver::new(area, entity());
         assert_eq!(
             driver.intervention_targets(),
             vec![InterventionTargetV1 {
                 target_schema_id: schema,
-                target_field: "signal".to_owned(),
+                target_field: field.to_owned(),
             }]
         );
+        assert_eq!(area.intervention_schema_id(), schema);
+        assert_eq!(area.intervention_field(), field);
     }
     assert_eq!(AREA_A_INTERVENTION_SCHEMA_ID, 7001);
     assert_eq!(AREA_B_INTERVENTION_SCHEMA_ID, 7002);
     assert_eq!(AREA_C_INTERVENTION_SCHEMA_ID, 7003);
-    assert_eq!(AREA_A_INTERVENTION_FIELD, "signal");
-    assert_eq!(AREA_B_INTERVENTION_FIELD, "signal");
-    assert_eq!(AREA_C_INTERVENTION_FIELD, "signal");
+    assert_eq!(AREA_A_INTERVENTION_FIELD, "signal_a");
+    assert_eq!(AREA_B_INTERVENTION_FIELD, "signal_b");
+    assert_eq!(AREA_C_INTERVENTION_FIELD, "signal_c");
 }
 
 #[test]
@@ -514,11 +516,26 @@ mod registry {
         Ok(fork_ticks(interventions, 1)?.concat())
     }
 
-    /// The Intervention schema, Event type and dimension of areas A, B and C.
-    const AREAS: [(u32, &str, SocietyDimension); 3] = [
-        (7001, "society.signal.area_a", SocietyDimension::Trust),
-        (7002, "society.signal.area_b", SocietyDimension::Opinion),
-        (7003, "society.signal.area_c", SocietyDimension::Economy),
+    /// The Intervention target, Event type and dimension of areas A, B and C.
+    const AREAS: [(u32, &str, &str, SocietyDimension); 3] = [
+        (
+            7001,
+            "signal_a",
+            "society.signal.area_a",
+            SocietyDimension::Trust,
+        ),
+        (
+            7002,
+            "signal_b",
+            "society.signal.area_b",
+            SocietyDimension::Opinion,
+        ),
+        (
+            7003,
+            "signal_c",
+            "society.signal.area_c",
+            SocietyDimension::Economy,
+        ),
     ];
 
     /// One area's signal value bits and inputs.
@@ -530,7 +547,7 @@ mod registry {
         outputs
             .iter()
             .zip(AREAS)
-            .map(|(output, (_, event_type, dimension))| {
+            .map(|(output, (_, _, event_type, dimension))| {
                 let only = only_output(output);
                 assert_eq!(only.draft.event_type.as_str(), event_type);
                 let signal = signal_of(&only.draft)?;
@@ -579,9 +596,9 @@ mod registry {
             (5_000_000_000, 5_000.0),
             (-5_000_000_000, -5_000.0),
         ];
-        for (index, (schema, _, _)) in AREAS.into_iter().enumerate() {
+        for (index, (schema, field, _, _)) in AREAS.into_iter().enumerate() {
             for (value_micro, expected) in rows {
-                let assigned = valued(1, value_micro, schema, "signal");
+                let assigned = valued(1, value_micro, schema, field);
                 let mut areas = vec![signal(0.0, Vec::new()); 3];
                 areas[index] = signal(expected, vec![node(&assigned)?]);
                 assert_eq!(
@@ -596,9 +613,9 @@ mod registry {
 
     #[test]
     fn each_area_refuses_a_value_that_is_not_a_canonical_integer() -> TestResult {
-        for (schema, expected_type, _) in AREAS {
+        for (schema, field, expected_type, _) in AREAS {
             for bytes in [vec![0x40], vec![0x18, 0x05]] {
-                let undecodable = with_bytes(3, bytes, schema, "signal");
+                let undecodable = with_bytes(3, bytes, schema, field);
                 let Err(error) = fork_step(&[undecodable]) else {
                     return Err("the step must fail".into());
                 };
@@ -616,11 +633,15 @@ mod registry {
 
     #[test]
     fn no_area_sees_an_intervention_on_another_target() -> TestResult {
+        // The first three have only a declared schema, the last three only a
+        // declared field.
         let interventions = [
-            valued(4, 250_000, 7001, "other"),
-            valued(5, 250_000, 7002, "other"),
-            valued(6, 250_000, 7003, "other"),
-            valued(7, 250_000, 7004, "signal"),
+            valued(1, 250_000, 7001, "other"),
+            valued(2, 250_000, 7002, "other"),
+            valued(3, 250_000, 7003, "other"),
+            valued(4, 250_000, 7002, "signal_a"),
+            valued(5, 250_000, 7003, "signal_b"),
+            valued(6, 250_000, 7001, "signal_c"),
         ];
         let quiet = signal(0.0, Vec::new());
         assert_eq!(
@@ -632,9 +653,9 @@ mod registry {
 
     #[test]
     fn the_last_intervention_of_an_area_sets_its_value_and_all_are_inputs() -> TestResult {
-        for (index, (schema, _, _)) in AREAS.into_iter().enumerate() {
-            let first = valued(6, 750_000, schema, "signal");
-            let last = valued(8, 250_000, schema, "signal");
+        for (index, (schema, field, _, _)) in AREAS.into_iter().enumerate() {
+            let first = valued(6, 750_000, schema, field);
+            let last = valued(8, 250_000, schema, field);
             let mut areas = vec![signal(0.0, Vec::new()); 3];
             areas[index] = signal(0.25, vec![node(&first)?, node(&last)?]);
             assert_eq!(signals(&fork_step(&[first, last])?)?, areas);
@@ -644,7 +665,7 @@ mod registry {
 
     #[test]
     fn a_value_set_on_area_a_cascades_to_b_then_c_one_tick_apart() -> TestResult {
-        let a = valued(1, 750_000, 7001, "signal");
+        let a = valued(1, 750_000, 7001, "signal_a");
         let set_a = signal(0.75, vec![node(&a)?]);
         assert_eq!(
             tick_signals(std::slice::from_ref(&a), 3)?,
@@ -671,8 +692,8 @@ mod registry {
 
     #[test]
     fn a_value_set_on_area_b_replaces_its_reaction_and_cuts_area_a_off_from_c() -> TestResult {
-        let a = valued(1, 750_000, 7001, "signal");
-        let b = valued(2, 250_000, 7002, "signal");
+        let a = valued(1, 750_000, 7001, "signal_a");
+        let b = valued(2, 250_000, 7002, "signal_b");
         let set_a = signal(0.75, vec![node(&a)?]);
         let set_b = signal(0.25, vec![node(&b)?]);
         assert_eq!(
@@ -687,8 +708,8 @@ mod registry {
 
     #[test]
     fn a_value_set_on_area_c_replaces_its_reaction_to_b() -> TestResult {
-        let a = valued(1, 750_000, 7001, "signal");
-        let c = valued(3, -250_000, 7003, "signal");
+        let a = valued(1, 750_000, 7001, "signal_a");
+        let c = valued(3, -250_000, 7003, "signal_c");
         let set_a = signal(0.75, vec![node(&a)?]);
         let set_c = signal(-0.25, vec![node(&c)?]);
         assert_eq!(

@@ -21,10 +21,7 @@ use pos_core::{
     factual_classification_bundle_digest, CoreError, EntityId, ErasureGate, FactualHeadV1,
     TimelineId,
 };
-use pos_plugin_society::{
-    SocietyArea, SocietyAreaDriver, SocietyAreaPlugin, AREA_A_INTERVENTION_FIELD,
-    AREA_A_INTERVENTION_SCHEMA_ID,
-};
+use pos_plugin_society::{SocietyArea, SocietyAreaDriver, SocietyAreaPlugin};
 use pos_runtime::counterfactual::intervention_value::intervention_value_cbor_v1;
 use pos_runtime::counterfactual::request_plan::{
     intervention_value_digest_of_bytes_v1, intervention_value_digest_v1,
@@ -91,18 +88,24 @@ pub struct SocietyForkPointV1 {
     pub trust_policy: PlanTrustPolicyRefV1,
 }
 
-/// An assignment to area A's Intervention target at `effective_tick`.
+/// An assignment to the Intervention target of `area` at `effective_tick`.
 #[must_use]
 pub fn society_intervention_v1(
+    area: SocietyArea,
     id: NonZeroU8,
     effective_tick: u64,
     value_digest: [u8; 32],
 ) -> InterventionV1 {
+    let target_entity_id = match area {
+        SocietyArea::A => "area-a",
+        SocietyArea::B => "area-b",
+        SocietyArea::C => "area-c",
+    };
     InterventionV1 {
         intervention_id: [id.get(); 16],
-        target_schema_id: AREA_A_INTERVENTION_SCHEMA_ID,
-        target_entity_id: "area-a".to_owned(),
-        target_field: AREA_A_INTERVENTION_FIELD.to_owned(),
+        target_schema_id: area.intervention_schema_id(),
+        target_entity_id: target_entity_id.to_owned(),
+        target_field: area.intervention_field().to_owned(),
         operation: InterventionOperationV1::AssignValue,
         value_digest,
         effective_tick,
@@ -203,7 +206,8 @@ impl SocietyPlanVariantV1 {
     ) -> Result<CounterfactualPlanV1, CounterfactualPlanContractErrorV1> {
         let digest = intervention_value_digest_v1(self.value_micro());
         tick_after_cut(point.cut.tick, 1).and_then(|first_tick| {
-            let assigned = society_intervention_v1(NonZeroU8::MIN, first_tick, digest);
+            let assigned =
+                society_intervention_v1(SocietyArea::A, NonZeroU8::MIN, first_tick, digest);
             society_plan_v1(point, vec![assigned])
         })
     }
