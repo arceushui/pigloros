@@ -32,7 +32,8 @@ use pos_runtime::{
 use pos_store::memory::MemoryStore;
 use pos_store::sqlite::{SqliteStore, SqliteStoreOpenOptionsV1};
 use pos_store::trust_policy_registry::{
-    CurrentTrustPolicyV1, DeploymentTrustPolicyRegistryV1, OperatorReleaseTrustV1,
+    CurrentTrustPolicyV1, DeploymentClockV1, DeploymentTrustPolicyRegistryV1,
+    OperatorReleaseTrustV1,
 };
 use pos_store::StoreConfig;
 
@@ -107,6 +108,7 @@ fn trust_under(operator: &SigningKey, revoked: &[&str]) -> TestResult<CurrentTru
             snapshot.policy_id.clone(),
             operator.verifying_key().to_bytes(),
             *blake3::hash(&genesis).as_bytes(),
+            DeploymentClockV1::Local,
         )
     };
     let directory = tempfile::tempdir()?;
