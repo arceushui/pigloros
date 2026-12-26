@@ -1,0 +1,302 @@
+#!/usr/bin/env bash
+# Runs a resident key command of this host under its own systemd unit. For
+# switching on, restoring and starting again without the old key file it also
+# makes the new file key and puts its credential in place. Run it as root.
+set -euo pipefail
+umask 077
+
+readonly binary=/usr/bin/piglor-gateway
+readonly state_directory=/var/lib/pigloros
+readonly name=pigloros.resident-keys
+readonly credentials=/etc/credstore.encrypted
+readonly final_credential="${credentials}/${name}.cred"
+readonly new_credential="${credentials}/${name}.new.cred"
+readonly old_credential="${credentials}/${name}.old.cred"
+readonly note_directory=/etc/pigloros
+readonly note="${note_directory}/resident-keys.credential"
+readonly run_directory=/run/piglor-gateway-resident-keys
+readonly unit_prefix=piglor-gateway-resident-keys
+readonly host_commands=(status switch-on show-second-place set-up-backup add-second-place
+  enter-check-code change-recovery-key confirm-database start-again
+  start-again-without-old-file restore)
+
+say() {
+  printf '%s\n' "$*" >&2
+}
+
+die() {
+  say "$@"
+  exit 1
+}
+
+usage() {
+  die "Usage: piglor-gateway-resident-keys.sh [--credential-is-lost] [--new-credential-is-lost] <command>
+The commands are those of 'piglor-gateway resident-keys' that run on the host:
+${host_commands[*]}"
+}
+
+# opens <file> <name>: whether systemd can decrypt the credential.
+opens() {
+  systemd-creds decrypt --name="$2" "$1" - >/dev/null
+}
+
+active() {
+  case "$(systemctl show --property=ActiveState --value "$1.service")" in
+    inactive | failed) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+# A directory that a unit can reach, as given to it.
+check_path() {
+  case "$1" in
+    /home/* | /root/* | /tmp/* | /var/tmp/* | /run/user/*)
+      die "The units can't reach $1: put it outside the home and temporary directories."
+      ;;
+    /*) ;;
+    *) die "The path $1 isn't absolute." ;;
+  esac
+  case "$1" in
+    *[\"\\]*) die "The path $1 has a quote or a backslash, which the units can't take." ;;
+    *) ;;
+  esac
+}
+
+# encrypt <name> <file>: makes a credential of what comes on standard input. The
+# file is replaced whole or not at all.
+encrypt() {
+  systemd-creds encrypt --name="$1" "${key_options[@]}" - "$2.tmp"
+  sync "$2.tmp"
+  mv -f "$2.tmp" "$2"
+  sync "${credentials}"
+}
+
+# Step 1: the new credential and, beside it, the present one under its old name.
+make_credentials() {
+  local binding
+  [[ -d "${credentials}" ]] || install -d -m 0700 "${credentials}"
+  [[ -d "${note_directory}" ]] || install -d -m 0755 "${note_directory}"
+  rm -f "${new_credential}.tmp" "${old_credential}.tmp"
+  if systemd-creds has-tpm2 >/dev/null 2>&1; then
+    binding=host+tpm2
+    # Bound to the chip and not to the state of Secure Boot.
+    key_options=(--with-key=host+tpm2 --tpm2-pcrs=)
+  else
+    binding=host
+    key_options=(--with-key=host)
+    say "Warning: this host has no usable TPM. A copy of its disk holds everything."
+  fi
+
+  if [[ -e "${new_credential}" ]] && ! opens "${new_credential}" "${name}"; then
+    [[ "${new_credential_is_lost}" == true ]] || die \
+      "The new credential of an earlier run doesn't open. A key file may depend on it, and a TPM" \
+      "can fail for a moment: try again. Only if it is lost, run this with --new-credential-is-lost."
+    rm -f "${new_credential}" "${note}.new"
+  fi
+  if [[ ! -e "${new_credential}" ]]; then
+    printf '%s\n' "${binding}" >"${note}.new"
+    chmod 0644 "${note}.new"
+    head -c 32 /dev/urandom | encrypt "${name}" "${new_credential}"
+  fi
+
+  load_old=false
+  if [[ -e "${final_credential}" ]]; then
+    if opens "${final_credential}" "${name}"; then
+      systemd-creds decrypt --name="${name}" "${final_credential}" - |
+        encrypt "${name}.old" "${old_credential}"
+      load_old=true
+    else
+      [[ "${credential_is_lost}" == true ]] || die \
+        "The credential ${final_credential} doesn't open. A key file may depend on it, and a TPM" \
+        "can fail for a moment: try again. Only if it is lost, run this with --credential-is-lost."
+    fi
+  elif [[ -e "${old_credential}" ]] && opens "${old_credential}" "${name}.old"; then
+    load_old=true
+  fi
+}
+
+# Step 3: the new credential becomes the one in use.
+put_in_place() {
+  rm -f "${old_credential}" "${note}"
+  mv -f "${new_credential}" "${final_credential}"
+  sync "${credentials}"
+  if [[ -e "${note}.new" ]]; then
+    sync "${note}.new"
+    mv -f "${note}.new" "${note}"
+    sync "${note_directory}"
+  fi
+}
+
+# run_unit <--pipe|--pty> <argument>...: runs the program under the unit of the
+# command and sets "ended" to how it ended, such as "exited 0".
+run_unit() {
+  local stdio="$1"
+  shift
+  local unit="${unit_prefix}-${command}"
+  local result="${run_directory}/${unit}.result"
+  local properties=(
+    User=pigloros
+    Group=pigloros
+    UMask=0077
+    StateDirectory=pigloros
+    StateDirectoryMode=0700
+    NoNewPrivileges=yes
+    PrivateMounts=yes
+    PrivateNetwork=yes
+    PrivateTmp=yes
+    ProtectHome=yes
+    ProtectSystem=strict
+    "ReadWritePaths=${state_directory}"
+    CapabilityBoundingSet=
+    AmbientCapabilities=
+    SystemCallFilter=@system-service
+    SystemCallErrorNumber=EPERM
+    SystemCallArchitectures=native
+    ProtectKernelTunables=yes
+    ProtectKernelModules=yes
+    ProtectKernelLogs=yes
+    ProtectControlGroups=yes
+    ProtectClock=yes
+    ProtectHostname=yes
+    RestrictNamespaces=yes
+    RestrictAddressFamilies=AF_UNIX
+    LockPersonality=yes
+    MemoryDenyWriteExecute=yes
+    RestrictRealtime=yes
+    RestrictSUIDSGID=yes
+  )
+  if [[ -n "${database}" ]]; then
+    properties+=("ReadWritePaths=\"$(dirname "${database}")\"")
+  fi
+  if [[ -n "${place}" ]]; then
+    properties+=("ReadWritePaths=\"${place}\"")
+  fi
+  properties+=("${loads[@]}")
+  # systemd-run reports a program that a signal stopped as a success, so the
+  # unit writes down how it ended.
+  properties+=("ExecStopPost=+/bin/sh -c 'echo \$\$EXIT_CODE \$\$EXIT_STATUS >${result}'")
+
+  local options=()
+  local property
+  for property in "${properties[@]}"; do
+    options+=(-p "${property}")
+  done
+  rm -f "${result}"
+  systemd-run --unit="${unit}" --collect --wait --quiet "${stdio}" --expand-environment=no \
+    "${options[@]}" -- "${binary}" resident-keys "${command}" "$@" || true
+  while active "${unit}"; do
+    sleep 1
+  done
+  ended=unknown
+  if [[ -s "${result}" ]]; then
+    ended="$(<"${result}")"
+  fi
+}
+
+credential_is_lost=false
+new_credential_is_lost=false
+while [[ "${1:-}" == --* ]]; do
+  case "$1" in
+    --credential-is-lost) credential_is_lost=true ;;
+    --new-credential-is-lost) new_credential_is_lost=true ;;
+    *) usage ;;
+  esac
+  shift
+done
+[[ $# -gt 0 ]] || usage
+command="$1"
+shift
+
+database=''
+place=''
+makes_key=false
+case "${command}:$#" in
+  status:0) ;;
+  switch-on:1) database="$1" makes_key=true ;;
+  show-second-place:2) database="$1" place="$2" ;;
+  set-up-backup:5) database="$1" place="$3" ;;
+  add-second-place:4) database="$1" place="$2" ;;
+  enter-check-code:2 | change-recovery-key:2) database="$1" ;;
+  confirm-database:[12] | start-again:[12]) database="$1" ;;
+  start-again-without-old-file:[123]) database="$1" makes_key=true ;;
+  restore:[45]) database="$1" place="$2" makes_key=true ;;
+  *) usage ;;
+esac
+
+[[ "${EUID}" == 0 ]] || die "Run this as root."
+if [[ -n "${database}" ]]; then
+  check_path "${database}"
+  [[ -d "$(dirname "${database}")" ]] || die "There is no directory for the database ${database}."
+fi
+if [[ -n "${place}" ]]; then
+  check_path "${place}"
+  [[ -d "${place}" ]] || die "There is no directory ${place}."
+fi
+stdio=--pipe
+if [[ "${command}" == restore ]]; then
+  [[ -t 0 && -t 1 ]] || die "A restore asks for the recovery key: run it at a terminal."
+  stdio=--pty
+fi
+install -d -m 0700 "${run_directory}"
+
+# The status is read while the town runs and while another command does.
+if [[ "${command}" == status ]]; then
+  if active "${unit_prefix}-status"; then
+    die "The unit ${unit_prefix}-status.service is still running."
+  fi
+else
+  exec 9>"${run_directory}/lock"
+  flock --nonblock 9 || die "Another resident key command is running."
+  for other in "${host_commands[@]}"; do
+    if [[ "${other}" != status ]] && active "${unit_prefix}-${other}"; then
+      die "The unit ${unit_prefix}-${other}.service is still running."
+    fi
+  done
+fi
+
+if [[ "${makes_key}" == true ]]; then
+  if active piglor-gateway; then
+    die "Stop the Gateway first: systemctl stop piglor-gateway"
+  fi
+  make_credentials
+  loads=("LoadCredentialEncrypted=${name}:${new_credential}")
+  if [[ "${load_old}" == true ]]; then
+    loads+=("LoadCredentialEncrypted=${name}.old:${old_credential}")
+  fi
+else
+  [[ -e "${final_credential}" ]] || die \
+    "There is no credential for resident keys: they aren't switched on on this host, or a" \
+    "command that makes the credential was interrupted and has to be run again."
+  opens "${final_credential}" "${name}" || die \
+    "The credential ${final_credential} doesn't open. If a restore was begun, run it again." \
+    "A TPM can fail for a moment: try again. If the credential is lost, restore, or start again" \
+    "without the old file, with --credential-is-lost."
+  loads=("LoadCredentialEncrypted=${name}:${final_credential}")
+fi
+
+run_unit "${stdio}" "$@"
+
+if [[ "${makes_key}" == false ]]; then
+  case "${ended}" in
+    'exited '*) exit "${ended#exited }" ;;
+    *) die "The command didn't run to its end (${ended}). Its outcome is unknown." ;;
+  esac
+fi
+case "${ended}" in
+  'exited 0')
+    put_in_place
+    ;;
+  'exited 80')
+    rm -f "${new_credential}" "${old_credential}" "${note}.new"
+    exit 80
+    ;;
+  'exited 81')
+    put_in_place
+    say "An earlier run was finished and its credential is in place, but what you asked for" \
+      "wasn't done. Run the command again if it is still needed."
+    exit 81
+    ;;
+  *)
+    die "The outcome is unknown (${ended}), so both credentials are kept. Run the same command again."
+    ;;
+esac

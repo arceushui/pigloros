@@ -359,7 +359,8 @@ created for it. Provisioning then registers the signer key in the key registry u
 `(--signer-owner, role 2, --signer-epoch)`, writes the store's erasure identity once from 32 random
 bytes, opens the Erasure Host Timeline `pigloros.local-erasure.host` (the ULID prefix of
 `CA("ELHT1", [store_identity])`), and writes the unsigned ELB1 to the claimed file. The holder of
-the `erasure-bundle/` root signs it into ELB1S, on another machine if the key lives there.
+the `erasure-bundle/` root signs it into ELB1S, on another machine if the key lives there, with
+[`sign-conformance-report`](../../fixtures/conformance/trust/README.md#erasure-bundles).
 
 An exact re-run emits the same bundle. A routine signer rotation re-runs it with a new signer
 credential, a higher `--signer-epoch` and a new `--out`. A re-run on a store that already has its
@@ -371,7 +372,9 @@ nothing more, not even for a request pinned to its bundle. A routine rotation (t
 `--rotation routine`) is therefore refused, before any write, while any erasure request pins a
 bundle: one frozen before its first attempt, or with an active attempt. Let the driver close those
 attempts first, then rotate. After a key compromise, revoke the old signer key
-`erasure-signer/<64 hex>` (and the bundle root, if it is compromised too) in the installed TPS1, then
+`erasure-signer/<64 hex>` (and the
+[bundle root](../../fixtures/conformance/trust/README.md#revoking-a-bundle-key), if it is compromised
+too) in the installed TPS1, then
 re-run with `--rotation compromise`: the command registers the new key only once the TPS1 revokes the
 old signer key and the root or signer of every pinned bundle. Requests pinned to the revoked bundle
 stay contained. A re-run with the registered key changes nothing. The pin check and the key registration are
@@ -390,9 +393,12 @@ away once it is signed, and override `ExecStart` in a drop-in to name another ro
 
 #### Trust policy operations
 
-Two one-shot units work on the trust state store. Each reads only the `pigloros.release-trust`
+Three one-shot units work on the trust state store. Each reads only the `pigloros.release-trust`
 credential and leaves an audit record on success:
 
+- [`piglor-gateway-trust-state-provision.service`](../../deploy/systemd/piglor-gateway-trust-state-provision.service)
+  runs `provision-trust-state /var/lib/pigloros/trust-policy-genesis.tps1` and creates the store
+  from that signed genesis TPS1. See [First provisioning](#first-provisioning).
 - [`piglor-gateway-trust-policy-advance.service`](../../deploy/systemd/piglor-gateway-trust-policy-advance.service)
   runs `advance-trust-policy /var/lib/pigloros/trust-policy-successor.tps1` and installs that signed
   successor TPS1. It must have a higher epoch and name the digest of the installed TPS1. The
@@ -401,12 +407,39 @@ credential and leaves an audit record on success:
   runs `reset-trust-clock`. Use it only after correcting an Air-Gapped host clock that was set too
   far ahead. It never changes the TPS1.
 
-> **Warning:** a TPS1 that is expired, or within the Air-Gapped drift margin of its expiry, is
+> **Warning:** a successor TPS1 that is expired, or within the Air-Gapped drift margin of its expiry, is
 > refused and nothing is saved. Unless that exact TPS1 was already installed, its revocations are not
 > active until you sign and install a TPS1 with a later expiry.
 
 The Local erasure authority reads the TPS1 when `serve` starts, so restart the Gateway after
 installing a successor.
+
+#### First provisioning
+
+Run this once on a new host, before `provision-local-erasure`:
+
+1. Install the release trust credential as
+   `/etc/credstore.encrypted/pigloros.release-trust.cred`. Its `genesis_digest` is the BLAKE3
+   digest of the genesis TPS1.
+2. Create the state directory, which systemd otherwise creates only when a unit first starts:
+   `install -d -o pigloros -g pigloros -m 0700 /var/lib/pigloros`.
+3. Copy the genesis TPS1 (epoch 1, no predecessor, signed by the release operator key) to
+   `/var/lib/pigloros/trust-policy-genesis.tps1`, readable by the `pigloros` service user.
+4. Run `systemctl start piglor-gateway-trust-state-provision.service` and check that it succeeded.
+
+The command creates `/var/lib/pigloros/trust-state.db` with mode `0600`, and on an Air-Gapped
+deployment records the current time as the UTC high-water mark. A genesis TPS1 that is expired, or
+within the Air-Gapped drift margin of its expiry, is refused; sign one with a later expiry and pin
+its digest in the credential. An existing store is refused and never changed. A leftover
+`trust-state.db-wal` or `trust-state.db-journal` without a store is refused too, because `SQLite`
+would replay it into the new one; move the whole earlier store away only if you mean to discard its
+revocations.
+
+A refused run creates no store, and a failed or killed run normally leaves none, so it can simply be
+run again. The complete store can nevertheless exist when the final directory sync or the success
+report write failed, or the run was killed after the store was put in place. A rerun then answers
+`deployment trust state is already provisioned`, which means the store is there. A killed run can
+also leave a hidden `.trust-state-*` directory in `/var/lib/pigloros`; it is safe to delete.
 
 #### Serving with the Local erasure authority
 
@@ -424,9 +457,11 @@ three Fork-admission credentials when `--require-local-fork-authority` is also g
 
 Both serve modes read the installed TPS1 from the trust state store at
 `/var/lib/pigloros/trust-state.db` through the same loader as `provision-local-erasure`; an
-Air-Gapped deployment seeds that store with its bundled TPS1. Under the store lock and before the
-erasure host opens, the Gateway checks the bundle against the TPS1, this binary's policy and
-executor, the store's Local Principal and erasure identity and the key registry. Any credential,
+Air-Gapped deployment seeds that store with its bundled genesis TPS1 through
+`provision-trust-state`, then installs any successor with `advance-trust-policy`. Under the store
+lock and before the erasure host opens, the Gateway checks the bundle against the TPS1, this
+binary's policy and executor, the store's Local Principal and erasure identity and the key
+registry. Any credential,
 trust, store or bundle error refuses startup with a payload-free reason; the Gateway never falls
 back to the closed erasure authority when the flag is given. Without the flag (and on a Memory
 store, which the flag refuses, or a non-Linux build) the Gateway composes the closed erasure
@@ -460,9 +495,11 @@ cannot be read refuses fresh requests as a retryable `503 temporarily-unavailabl
 
 1. `provision-local-principal` (the Local Principal);
 2. `provision-local-fork-authority`, when the deployment admits Local Forks;
-3. `provision-local-erasure`, then sign the emitted ELB1 into ELB1S with the `erasure-bundle/`
+3. `provision-trust-state`, when the host has no trust state store yet (see
+   [First provisioning](#first-provisioning));
+4. `provision-local-erasure`, then sign the emitted ELB1 into ELB1S with the `erasure-bundle/`
    root, offline;
-4. install the four credentials above as encrypted credentials of the serve unit and add
+5. install the four credentials above as encrypted credentials of the serve unit and add
    `--require-local-erasure` to its `ExecStart` with a drop-in.
 
 The provisioning commands keep the closed erasure authority, so they must all run before the first
@@ -493,7 +530,8 @@ non-loopback listener is spectator-only.
 ## Resident key commands
 
 `piglor-gateway resident-keys <command>` works on the resident key file
-`/var/lib/pigloros/resident-keys.v1`; run without a command it lists them. Paths are absolute.
+`/var/lib/pigloros/resident-keys.v1`; run without a command it lists them. Paths are absolute. How
+to use them is in [the operator's guide](../../docs/resident-keys-operator-guide.md).
 
 | Command | What it does |
 |---|---|
@@ -504,28 +542,32 @@ non-loopback listener is spectator-only.
 | `add-second-place <database> <second-place> <source> <mount-point>` | sets up another directory, or a new disk |
 | `enter-check-code <database> <check-code>` | proves the copy |
 | `change-recovery-key <database> <recovery-public-key>` | seals later copies to another key |
+| `confirm-database <database> [<unknown-keys>]` | destroys the handed-out keys that the database doesn't know |
+| `start-again <database> [<unknown-keys>]` | writes a new key file that keeps the assigned keys of the present one |
+| `start-again-without-old-file <database> [<recovery-public-key>] [unreadable]` | writes a new key file under a new file key |
+| `restore <database> <second-place> <checking-key> <receipt\|none> [<kept-out-keys>\|unreadable]` | writes the key file from the copy at the second place |
 | `make-recovery-key <public-key-file>` | on an offline machine: makes a key pair and shows the private key once |
 | `open-copy <copy-file> <checking-key>` | on an offline machine: shows a copy's check code and no key |
 
 A command of a host runs only under its own systemd unit,
 `piglor-gateway-resident-keys-<command>.service`, which gives it the file key as the credential
-`pigloros.resident-keys`; `switch-on` may also find `pigloros.resident-keys.old`. All of them but
-`status` need the Gateway stopped. These units are not installed yet. The offline commands need a
-terminal for their input and output, and read the private recovery key with the echo off.
+`pigloros.resident-keys`; `switch-on`, `restore` and `start-again-without-old-file` take a new one
+and may also find `pigloros.resident-keys.old`. The shipped script
+[piglor-gateway-resident-keys.sh](../../deploy/systemd/piglor-gateway-resident-keys.sh) starts these
+units with `systemd-run`, with the same sandbox for each, and makes and installs the credential. All
+commands but `status` need the Gateway stopped. The offline commands need a terminal for their input
+and output, and read the private recovery key with the echo off, as `restore` does.
 
 `set-up-backup` and `add-second-place` refuse, before anything is written, unless the source and
 mount point that they find are the ones given, so give them what `show-second-place` printed and
-you recognised. All three units need the same sandbox settings, or they may see another mount.
-Under `ReadWritePaths=` a unit may show the directory itself as the mount point, so it is the
-source that identifies the disk.
-The running Gateway doesn't take the second place yet. It will take it from a `serve` option in a
-drop-in of its unit, which also has to name the directory in `ReadWritePaths`.
+you recognised. Under `ReadWritePaths=` a unit may show the directory itself as the mount point, so
+it is the source that identifies the disk. The running Gateway doesn't take the second place or the
+credential yet.
 
-`switch-on` exits with 0 when it is done, with 80 when it refuses without having changed
-anything (the database has no erasure identity or had a key file before, or there is a key file
-already), with 81 when it finished an earlier run that wasn't a switching on, and with 1 for every
-other failure. After 0 or 81 the new credential has to be put in place, and after 80 it is thrown
-away. After 1, and after any other end, such as a panic or a signal, both credentials are kept.
+A command exits with 0 when it is done, with 80 when it refuses without having changed anything,
+with 81 when it finished an earlier, interrupted run and did not do what was asked, and with 1 for
+every other failure. After 0 or 81 the script puts a new credential in place, after 80 it throws it
+away, and after any other end, such as a panic or a signal, it keeps both.
 
 ## Owner store deployment
 

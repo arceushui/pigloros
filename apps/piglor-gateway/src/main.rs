@@ -55,7 +55,7 @@ use piglor_gateway::resident_keys::terminal::ResidentTtyV1;
 #[cfg(target_os = "linux")]
 use piglor_gateway::resident_keys::{
     ResidentCommandErrorV1, ResidentHostV1, ResidentKeyCommandV1, ResidentOutcomeV1,
-    ResidentStoppedCommandV1, RESIDENT_STATE_DIRECTORY,
+    ResidentRestoreCommandV1, RESIDENT_STATE_DIRECTORY,
 };
 use piglor_gateway::startup::{
     announce_listening, bound_router, open_recovered_erasure_host, shutdown_or_stale,
@@ -97,6 +97,8 @@ const LOCAL_ERASURE_CREDENTIAL_DIRECTORY: &str =
     "/run/credentials/piglor-gateway-local-erasure-provision.service";
 const ADVANCE_TRUST_POLICY_CREDENTIAL_DIRECTORY: &str =
     "/run/credentials/piglor-gateway-trust-policy-advance.service";
+const PROVISION_TRUST_STATE_CREDENTIAL_DIRECTORY: &str =
+    "/run/credentials/piglor-gateway-trust-state-provision.service";
 const RESET_TRUST_CLOCK_CREDENTIAL_DIRECTORY: &str =
     "/run/credentials/piglor-gateway-trust-clock-reset.service";
 const WORLD_BODIES_CREDENTIAL_DIRECTORY: &str =
@@ -123,7 +125,7 @@ macro_rules! migrate_mode_synopsis {
 const USAGE_SYNOPSIS: &str = concat!(
     "Usage: piglor-gateway <owntracks|erasure-admissions|serve --profile <profile> [addr] [sqlite-path] [--network-grant <owntracks|public-read-only>]... [--allowed-host <name>]... [--owntracks-owner-key <path>] [--require-local-fork-authority] [--require-local-erasure]|",
     migrate_mode_synopsis!(),
-    "|provision-local-fork-authority <sqlite-path>|provision-local-principal <sqlite-path>|provision-world-bodies <sqlite-path>|provision-local-erasure <sqlite-path> --issued-by <key-id> --signer-owner <owner-id> --out <absolute-path> [--expiry <unix-seconds>] [--signer-epoch <epoch>] [--rotation routine|compromise]|advance-trust-policy <absolute-tps1-path>|reset-trust-clock|resident-keys <command>|version>"
+    "|provision-local-fork-authority <sqlite-path>|provision-local-principal <sqlite-path>|provision-world-bodies <sqlite-path>|provision-local-erasure <sqlite-path> --issued-by <key-id> --signer-owner <owner-id> --out <absolute-path> [--expiry <unix-seconds>] [--signer-epoch <epoch>] [--rotation routine|compromise]|advance-trust-policy <absolute-tps1-path>|provision-trust-state <absolute-tps1-path>|reset-trust-clock|resident-keys <command>|version>"
 );
 const MIGRATE_MODE_USAGE: &str = concat!("Usage: piglor-gateway ", migrate_mode_synopsis!());
 
@@ -280,7 +282,10 @@ fn run_with_args_and_shutdown_with_environment_and_credentials(
             | "provision-world-bodies"),
         ) => provision_command(command, args, credential_directory),
         Some(
-            command @ ("provision-local-erasure" | "advance-trust-policy" | "reset-trust-clock"),
+            command @ ("provision-local-erasure"
+            | "advance-trust-policy"
+            | "provision-trust-state"
+            | "reset-trust-clock"),
         ) => trust_state_command(command, &args[2..], credential_directory),
         Some("version") => {
             output_stdout!("piglor-gateway {}", env!("CARGO_PKG_VERSION"));
@@ -330,9 +335,20 @@ fn run_resident_keys(
     credential_directory: Option<OsString>,
 ) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
     match ResidentKeyCommandV1::parse(arguments)? {
-        ResidentKeyCommandV1::Stopped(command) => {
-            run_resident_keys_on_host(&command, credential_directory)
-        }
+        ResidentKeyCommandV1::Stopped(command) => on_resident_host(
+            command.credential_directory(),
+            credential_directory,
+            |host| command.execute(host, WallTime::now()),
+        ),
+        ResidentKeyCommandV1::Restore(command) => on_resident_host(
+            ResidentRestoreCommandV1::CREDENTIAL_DIRECTORY,
+            credential_directory,
+            |host| {
+                let mut terminal =
+                    ResidentTtyV1::new(std::io::stdin().as_fd(), std::io::stdout().as_fd());
+                command.execute(host, terminal.as_mut(), WallTime::now())
+            },
+        ),
         ResidentKeyCommandV1::Offline(command) => {
             let mut terminal =
                 ResidentTtyV1::new(std::io::stdin().as_fd(), std::io::stdout().as_fd());
@@ -341,23 +357,22 @@ fn run_resident_keys(
     }
 }
 
+/// Runs a command against the host's fixed paths, if its credential directory
+/// is that of its own unit.
 #[cfg(target_os = "linux")]
-fn run_resident_keys_on_host(
-    command: &ResidentStoppedCommandV1,
+fn on_resident_host(
+    unit_directory: &'static str,
     credential_directory: Option<OsString>,
+    run: impl FnOnce(&ResidentHostV1<'_>) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1>,
 ) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
-    let credentials =
-        credential_directory_from(credential_directory, command.credential_directory())
-            .or(Err(ResidentCommandErrorV1::WrongUnit))?;
-    command.execute(
-        &ResidentHostV1 {
-            credential_directory: &credentials,
-            state_directory: Path::new(RESIDENT_STATE_DIRECTORY),
-            status_file: Path::new(RESIDENT_STATUS_FILE),
-            binding_note: Path::new(RESIDENT_BINDING_NOTE),
-        },
-        WallTime::now(),
-    )
+    let credentials = credential_directory_from(credential_directory, unit_directory)
+        .or(Err(ResidentCommandErrorV1::WrongUnit))?;
+    run(&ResidentHostV1 {
+        credential_directory: &credentials,
+        state_directory: Path::new(RESIDENT_STATE_DIRECTORY),
+        status_file: Path::new(RESIDENT_STATUS_FILE),
+        binding_note: Path::new(RESIDENT_BINDING_NOTE),
+    })
 }
 
 /// Run an offline operator-record command, `owntracks` or
@@ -401,6 +416,7 @@ fn usage(command: Option<&str>) -> Result<(), RunError> {
     output_stderr!("  provision-world-bodies is available only to its installed systemd unit");
     output_stderr!("  provision-local-erasure is available only to its installed systemd unit");
     output_stderr!("  advance-trust-policy is available only to its installed systemd unit");
+    output_stderr!("  provision-trust-state is available only to its installed systemd unit");
     output_stderr!("  reset-trust-clock is available only to its installed systemd unit");
     output_stderr!("  resident-keys lists its commands when it is given none");
     Ok(())
@@ -419,7 +435,8 @@ fn trust_state_command(
     }
 }
 
-/// `advance-trust-policy <absolute-tps1-path>` and `reset-trust-clock`:
+/// `advance-trust-policy <absolute-tps1-path>`,
+/// `provision-trust-state <absolute-tps1-path>` and `reset-trust-clock`:
 /// one-shot, each only under its own systemd unit, against the deployment
 /// trust state store at its fixed path.
 fn trust_policy_command(
@@ -427,11 +444,7 @@ fn trust_policy_command(
     args: &[String],
     credential_directory: Option<OsString>,
 ) -> Result<(), RunError> {
-    let unit_directory = if command == "reset-trust-clock" {
-        RESET_TRUST_CLOCK_CREDENTIAL_DIRECTORY
-    } else {
-        ADVANCE_TRUST_POLICY_CREDENTIAL_DIRECTORY
-    };
+    let unit_directory = trust_policy_unit_directory(command);
     #[cfg(target_os = "linux")]
     {
         let request = TrustPolicyOperatorCommandV1::parse(command, args)?;
@@ -448,6 +461,15 @@ fn trust_policy_command(
     {
         drop((args, credential_directory, unit_directory));
         Err("trust policy commands require Linux systemd credentials".into())
+    }
+}
+
+/// The credential directory of the unit that runs `command`.
+fn trust_policy_unit_directory(command: &str) -> &'static str {
+    match command {
+        "reset-trust-clock" => RESET_TRUST_CLOCK_CREDENTIAL_DIRECTORY,
+        "provision-trust-state" => PROVISION_TRUST_STATE_CREDENTIAL_DIRECTORY,
+        _ => ADVANCE_TRUST_POLICY_CREDENTIAL_DIRECTORY,
     }
 }
 
@@ -2012,6 +2034,7 @@ mod tests {
             "provision-world-bodies <sqlite-path>",
             "provision-local-erasure <sqlite-path>",
             "advance-trust-policy <absolute-tps1-path>",
+            "provision-trust-state <absolute-tps1-path>",
             "reset-trust-clock",
             "resident-keys <command>",
         ] {
@@ -2044,6 +2067,22 @@ mod tests {
         assert_eq!(
             run(&["status"], Some(status)),
             words(ResidentCommandErrorV1::NoCredential)
+        );
+        let restore_unit = ResidentRestoreCommandV1::CREDENTIAL_DIRECTORY;
+        let checking_key = pos_crypto::resident::text::ResidentSignerTextV1 {
+            holder: pos_core::ResidentHolderV1::Gateway,
+            checking_key: pos_crypto::resident::keys::ResidentSigningSeedV1::from_bytes([3; 32])
+                .checking_key(),
+        }
+        .to_text();
+        let restore = ["restore", "/db", "/place", &checking_key, "none"];
+        assert_eq!(
+            run(&restore, Some(status)),
+            words(ResidentCommandErrorV1::WrongUnit)
+        );
+        assert_eq!(
+            run(&restore, Some(restore_unit)),
+            words(ResidentCommandErrorV1::NoNewCredential)
         );
         // Refused for want of a terminal or, run on one, for its path.
         let offline = run(&["make-recovery-key", "/absent/key"], None);
@@ -2125,16 +2164,25 @@ mod tests {
     fn trust_policy_commands_run_only_under_their_own_systemd_unit(
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let advance = ["advance-trust-policy", "/absent.tps1"].as_slice();
+        let provision = ["provision-trust-state", "/absent.tps1"].as_slice();
         let reset = ["reset-trust-clock"].as_slice();
         let advance_unit = "/run/credentials/piglor-gateway-trust-policy-advance.service";
+        let provision_unit = "/run/credentials/piglor-gateway-trust-state-provision.service";
         let reset_unit = "/run/credentials/piglor-gateway-trust-clock-reset.service";
         for (command, credentials, expected) in [
             (["advance-trust-policy"].as_slice(), None, "Usage:"),
+            (["provision-trust-state"].as_slice(), None, "Usage:"),
             (advance, None, "CREDENTIALS_DIRECTORY"),
+            (provision, None, "CREDENTIALS_DIRECTORY"),
             (reset, None, "CREDENTIALS_DIRECTORY"),
             (advance, Some(reset_unit), "does not match"),
             (reset, Some(advance_unit), "does not match"),
+            (advance, Some(provision_unit), "does not match"),
+            (provision, Some(advance_unit), "does not match"),
+            (reset, Some(provision_unit), "does not match"),
+            (provision, Some(reset_unit), "does not match"),
             (advance, Some(advance_unit), "credential is unavailable"),
+            (provision, Some(provision_unit), "credential is unavailable"),
             (reset, Some(reset_unit), "credential is unavailable"),
         ] {
             let args: Vec<String> = std::iter::once("piglor-gateway")

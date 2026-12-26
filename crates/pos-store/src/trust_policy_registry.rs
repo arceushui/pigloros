@@ -10,7 +10,7 @@ use pos_conformance::{
 };
 use rusqlite::{params, Connection, ErrorCode, OpenFlags, TransactionBehavior};
 use std::io::ErrorKind;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -219,6 +219,9 @@ pub enum TrustPolicyRegistryErrorV1 {
     MissingState,
     #[error("deployment trust state is already provisioned")]
     AlreadyProvisioned,
+    /// A journal of a store that is no longer there is beside the new path.
+    #[error("a leftover -wal or -journal file of an earlier deployment trust state store exists")]
+    LeftoverJournal,
     #[error("deployment trust state is corrupt")]
     CorruptState,
     #[error("TPS1 epoch or predecessor is stale")]
@@ -280,18 +283,37 @@ pub struct DeploymentTrustPolicyRegistryV1 {
 }
 
 impl DeploymentTrustPolicyRegistryV1 {
-    /// Explicit operator genesis provisioning. Gateway startup never calls it.
+    /// Create the first trust state store from the genesis TPS1 the release
+    /// anchor pins. Gateway startup never calls it.
+    ///
+    /// The release's [`DeploymentClockV1`] checks the expiry first, as for a
+    /// successor, and an Air-Gapped store starts with the current time as its
+    /// UTC high-water mark. The state file has owner-only permissions and
+    /// appears at `path` only when it is complete.
     ///
     /// # Errors
     /// Rejects a non-genesis or incorrectly signed record, wrong release
-    /// anchor, nonzero global position, unreadable expiry, any existing file
-    /// at `path`, or a failed transaction. The state file is created with
-    /// owner-only permissions. A transaction that fails after the file is
-    /// created leaves it in place; the operator must remove it to retry.
+    /// anchor, nonzero global position, an unreadable or passed expiry, a
+    /// clock before the Unix epoch, an existing entry at `path` or a leftover
+    /// `SQLite` journal beside it, and a failed write. The existing entry and
+    /// the journal are refused before the expiry is checked. A refusal or failure
+    /// leaves no store and changes no existing file. The one exception is a
+    /// failed sync of the directory after the complete store is in place,
+    /// which is reported as unavailable storage.
     pub fn provision_explicit(
         path: &Path,
         release: &OperatorReleaseTrustV1,
         exact_tps1: &[u8],
+    ) -> Result<(), TrustPolicyRegistryErrorV1> {
+        utc_seconds(SystemTime::now())
+            .and_then(|now| Self::provision_at(path, release, exact_tps1, now))
+    }
+
+    fn provision_at(
+        path: &Path,
+        release: &OperatorReleaseTrustV1,
+        exact_tps1: &[u8],
+        now: u64,
     ) -> Result<(), TrustPolicyRegistryErrorV1> {
         let snapshot = authenticate(exact_tps1, release)?;
         let digest = raw_digest(exact_tps1);
@@ -301,37 +323,14 @@ impl DeploymentTrustPolicyRegistryV1 {
         {
             return Err(TrustPolicyRegistryErrorV1::InvalidGenesis);
         }
-        require_global_position(&snapshot)?;
-        readable_expiry(&snapshot)?;
-        create_state_file(path)?;
-        open_connection(path).and_then(|mut connection| {
-            connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .and_then(|transaction| {
-                    transaction
-                        .execute_batch(
-                            "CREATE TABLE IF NOT EXISTS deployment_trust_state (
-                                singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
-                                policy_id TEXT NOT NULL, epoch INTEGER NOT NULL,
-                                full_digest BLOB NOT NULL, exact_bytes BLOB NOT NULL,
-                                genesis_digest BLOB NOT NULL,
-                                utc_high_water INTEGER NOT NULL
-                            );
-                            CREATE TABLE IF NOT EXISTS deployment_trust_audit (
-                                sequence INTEGER PRIMARY KEY, action TEXT NOT NULL,
-                                epoch INTEGER NOT NULL, full_digest BLOB NOT NULL
-                            );",
-                        )
-                        .and_then(|()| {
-                            transaction.execute(
-                                "INSERT INTO deployment_trust_state VALUES (1, ?1, 1, ?2, ?3, ?2, 0)",
-                                params![&release.policy_id, digest.as_slice(), exact_tps1],
-                            )
-                        })
-                        .and_then(|_| audit(&transaction, "operator-genesis", 1, &digest))
-                        .and_then(|()| transaction.commit())
-                })
-                .map_err(storage_unavailable)
+        // An existing store is reported as such, whatever the new TPS1's expiry.
+        require_global_position(&snapshot).and_then(|()| refuse_existing_state(path))?;
+        let expiry = readable_expiry(&snapshot)?;
+        // A new store has no mark to compare; it keeps the one a successful
+        // advance would store now.
+        let mark = release.clock.check(now, expiry, 0)?.unwrap_or_default();
+        publish_new_state(path, |staged| {
+            write_genesis(staged, release, exact_tps1, &digest, mark)
         })
     }
 
@@ -652,7 +651,7 @@ fn read_trusted_state(
     }
 }
 
-fn storage_unavailable(_: rusqlite::Error) -> TrustPolicyRegistryErrorV1 {
+fn storage_unavailable<E>(_: E) -> TrustPolicyRegistryErrorV1 {
     TrustPolicyRegistryErrorV1::StorageUnavailable
 }
 
@@ -745,18 +744,110 @@ fn raw_digest(bytes: &[u8]) -> [u8; 32] {
     *blake3::hash(bytes).as_bytes()
 }
 
-/// Atomically create the private state file; an existing path is never reused.
-fn create_state_file(path: &Path) -> Result<(), TrustPolicyRegistryErrorV1> {
-    use crate::sqlite::DatabasePathError;
+/// Build a state file with `fill` in a new private directory beside `path`,
+/// then link it to `path`. A partial file is never at `path`, an existing one
+/// is never replaced, and only the new directory is removed.
+fn publish_new_state(
+    path: &Path,
+    fill: impl FnOnce(&Path) -> Result<(), TrustPolicyRegistryErrorV1>,
+) -> Result<(), TrustPolicyRegistryErrorV1> {
+    // The directory of `path`, also when `path` is a bare file name.
+    let directory = path.with_file_name(".");
+    let staging = directory.join(format!(".trust-state-{}", ulid::Ulid::generate()));
+    crate::protected_sqlite_namespace::refuse_reserved_database_path(path)
+        .map_err(storage_unavailable)
+        .and_then(|()| {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&staging)
+                .map_err(storage_unavailable)
+        })
+        .and_then(|()| {
+            let staged = staging.join("trust-state.db");
+            let published = crate::sqlite::create_private_database_file(&staged)
+                .map_err(storage_unavailable)
+                .and_then(|()| fill(&staged))
+                .and_then(|()| link_new_file(&staged, path, &directory));
+            // A directory that cannot be removed holds no store at `path`.
+            drop(std::fs::remove_dir_all(&staging));
+            published
+        })
+}
 
-    crate::sqlite::create_private_database_file(path).map_err(|error| match error {
-        DatabasePathError::Operation(error) if error.kind() == ErrorKind::AlreadyExists => {
-            TrustPolicyRegistryErrorV1::AlreadyProvisioned
-        }
-        DatabasePathError::NamespaceRefused | DatabasePathError::Operation(_) => {
-            TrustPolicyRegistryErrorV1::StorageUnavailable
-        }
-    })
+/// Refuse an entry at `path`, a dangling link included, or a journal beside
+/// it, which `SQLite` would replay into a new store.
+fn refuse_existing_state(path: &Path) -> Result<(), TrustPolicyRegistryErrorV1> {
+    let exists = |suffix: &str| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        std::fs::symlink_metadata(name).is_ok()
+    };
+    if exists("") {
+        Err(TrustPolicyRegistryErrorV1::AlreadyProvisioned)
+    } else if exists("-wal") || exists("-journal") {
+        Err(TrustPolicyRegistryErrorV1::LeftoverJournal)
+    } else {
+        Ok(())
+    }
+}
+
+/// Link the complete `staged` file to `path`, which must not exist, and sync
+/// `directory` so that the new name is durable.
+fn link_new_file(
+    staged: &Path,
+    path: &Path,
+    directory: &Path,
+) -> Result<(), TrustPolicyRegistryErrorV1> {
+    std::fs::File::open(directory)
+        .and_then(|parent| std::fs::hard_link(staged, path).and_then(|()| parent.sync_all()))
+        .map_err(|error| match error.kind() {
+            ErrorKind::AlreadyExists => TrustPolicyRegistryErrorV1::AlreadyProvisioned,
+            _ => TrustPolicyRegistryErrorV1::StorageUnavailable,
+        })
+}
+
+/// Write the genesis state into the empty file at `staged`, then switch it to
+/// `WAL` mode, which leaves no side file behind.
+fn write_genesis(
+    staged: &Path,
+    release: &OperatorReleaseTrustV1,
+    exact_tps1: &[u8],
+    digest: &[u8; 32],
+    mark: u64,
+) -> Result<(), TrustPolicyRegistryErrorV1> {
+    crate::sqlite::open_database_path(staged, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(storage_unavailable)
+        .and_then(|mut connection| {
+            connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .and_then(|transaction| {
+                    transaction
+                        .execute_batch(
+                            "CREATE TABLE IF NOT EXISTS deployment_trust_state (
+                                singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                                policy_id TEXT NOT NULL, epoch INTEGER NOT NULL,
+                                full_digest BLOB NOT NULL, exact_bytes BLOB NOT NULL,
+                                genesis_digest BLOB NOT NULL,
+                                utc_high_water INTEGER NOT NULL
+                            );
+                            CREATE TABLE IF NOT EXISTS deployment_trust_audit (
+                                sequence INTEGER PRIMARY KEY, action TEXT NOT NULL,
+                                epoch INTEGER NOT NULL, full_digest BLOB NOT NULL
+                            );",
+                        )
+                        .and_then(|()| {
+                            transaction.execute(
+                                "INSERT INTO deployment_trust_state VALUES (1, ?1, 1, ?2, ?3, ?2, 0)",
+                                params![&release.policy_id, digest.as_slice(), exact_tps1],
+                            )
+                        })
+                        .and_then(|_| store_mark(&transaction, mark))
+                        .and_then(|()| audit(&transaction, "operator-genesis", 1, digest))
+                        .and_then(|()| transaction.commit())
+                })
+                .map_err(storage_unavailable)
+        })
+        .and_then(|()| open_connection(staged).map(drop))
 }
 
 /// Open an existing state file. Callers establish that the path exists, so an
@@ -954,9 +1045,13 @@ mod tests {
         Ok(snapshot.to_canonical_cbor()?)
     }
 
+    /// The draft TPS1, valid through 9999 so provisioning under the wall clock
+    /// never expires it.
     fn fixture_snapshot() -> Result<TrustPolicySnapshotV1, Box<dyn std::error::Error>> {
         let bytes = pos_conformance::draft_trust_policy_snapshot_bytes_v1()?;
-        Ok(TrustPolicySnapshotV1::from_canonical_cbor(&bytes)?)
+        let mut snapshot = TrustPolicySnapshotV1::from_canonical_cbor(&bytes)?;
+        "9999-12-31T23:59:59Z".clone_into(&mut snapshot.offline_valid_through);
+        Ok(snapshot)
     }
 
     fn fixture_profile() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -1007,6 +1102,10 @@ mod tests {
             (
                 TrustPolicyRegistryErrorV1::AlreadyProvisioned,
                 "deployment trust state is already provisioned",
+            ),
+            (
+                TrustPolicyRegistryErrorV1::LeftoverJournal,
+                "a leftover -wal or -journal file of an earlier deployment trust state store exists",
             ),
             (
                 TrustPolicyRegistryErrorV1::CorruptState,
@@ -1062,8 +1161,7 @@ mod tests {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("trust.db");
-        let mut snapshot = fixture_snapshot()?;
-        snapshot.offline_valid_through = "9999-12-31T23:59:59Z".to_owned();
+        let snapshot = fixture_snapshot()?;
         let genesis = signed(snapshot.clone())?;
         let anchor = release(&snapshot, &genesis);
         DeploymentTrustPolicyRegistryV1::provision_explicit(&path, &anchor, &genesis)?;
@@ -2139,6 +2237,174 @@ mod tests {
             );
             assert_eq!(stored_row(&path)?, (1, 0));
         }
+        Ok(())
+    }
+
+    fn entries(directory: &Path) -> std::io::Result<Vec<std::ffi::OsString>> {
+        std::fs::read_dir(directory)?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .collect()
+    }
+
+    #[test]
+    fn genesis_follows_the_clock_rule_and_starts_the_air_gapped_mark(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = fixture_snapshot()?;
+        let genesis = signed(snapshot.clone())?;
+        let expiry = readable_expiry(&snapshot)?;
+        for (anchor, last, mark) in [
+            (release(&snapshot, &genesis), expiry, 0),
+            (
+                air_gapped(&snapshot, &genesis),
+                expiry - MARGIN,
+                i64::try_from(expiry - MARGIN)?,
+            ),
+        ] {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("trust.db");
+            assert_eq!(
+                DeploymentTrustPolicyRegistryV1::provision_at(&path, &anchor, &genesis, last + 1),
+                Err(TrustPolicyRegistryErrorV1::Expired)
+            );
+            assert!(entries(directory.path())?.is_empty());
+            DeploymentTrustPolicyRegistryV1::provision_at(&path, &anchor, &genesis, last)?;
+            assert_eq!(entries(directory.path())?, ["trust.db"]);
+            // The file format versions of a `WAL` database.
+            assert_eq!(std::fs::read(&path)?[18..20], [2, 2]);
+            assert_eq!(stored_row(&path)?, (1, mark));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_genesis_the_wall_clock_has_passed_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+        let mut snapshot = fixture_snapshot()?;
+        "2000-01-01T00:00:00Z".clone_into(&mut snapshot.offline_valid_through);
+        let genesis = signed(snapshot.clone())?;
+        let directory = tempfile::tempdir()?;
+        assert_eq!(
+            DeploymentTrustPolicyRegistryV1::provision_explicit(
+                &directory.path().join("trust.db"),
+                &release(&snapshot, &genesis),
+                &genesis
+            ),
+            Err(TrustPolicyRegistryErrorV1::Expired)
+        );
+        assert!(entries(directory.path())?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn an_existing_entry_or_leftover_journal_is_refused_unchanged(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = fixture_snapshot()?;
+        let genesis = signed(snapshot.clone())?;
+        for (name, expected) in [
+            ("trust.db", TrustPolicyRegistryErrorV1::AlreadyProvisioned),
+            ("trust.db-wal", TrustPolicyRegistryErrorV1::LeftoverJournal),
+            (
+                "trust.db-journal",
+                TrustPolicyRegistryErrorV1::LeftoverJournal,
+            ),
+        ] {
+            let directory = tempfile::tempdir()?;
+            std::fs::write(directory.path().join(name), b"kept")?;
+            assert_eq!(
+                DeploymentTrustPolicyRegistryV1::provision_explicit(
+                    &directory.path().join("trust.db"),
+                    &release(&snapshot, &genesis),
+                    &genesis
+                ),
+                Err(expected),
+                "{name}"
+            );
+            assert_eq!(std::fs::read(directory.path().join(name))?, b"kept");
+            assert_eq!(entries(directory.path())?, [name]);
+        }
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("trust.db");
+        std::os::unix::fs::symlink(directory.path().join("absent"), &path)?;
+        assert_eq!(
+            DeploymentTrustPolicyRegistryV1::provision_explicit(
+                &path,
+                &release(&snapshot, &genesis),
+                &genesis
+            ),
+            Err(TrustPolicyRegistryErrorV1::AlreadyProvisioned)
+        );
+        assert_eq!(entries(directory.path())?, ["trust.db"]);
+        Ok(())
+    }
+
+    #[test]
+    fn an_existing_store_is_reported_before_a_passed_genesis(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let (_directory, path, snapshot, genesis, _) = provisioned()?;
+        let original = std::fs::read(&path)?;
+        let passed = readable_expiry(&snapshot)? + 1;
+        assert_eq!(
+            DeploymentTrustPolicyRegistryV1::provision_at(
+                &path,
+                &release(&snapshot, &genesis),
+                &genesis,
+                passed
+            ),
+            Err(TrustPolicyRegistryErrorV1::AlreadyProvisioned)
+        );
+        assert_eq!(std::fs::read(&path)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_write_leaves_no_store() -> Result<(), Box<dyn std::error::Error>> {
+        let snapshot = fixture_snapshot()?;
+        let genesis = signed(snapshot.clone())?;
+        let anchor = release(&snapshot, &genesis);
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("trust.db");
+        // The transaction fails on its audit record, after the state row.
+        let failed = publish_new_state(&path, |staged| {
+            Connection::open(staged)
+                .and_then(|connection| {
+                    connection.execute_batch("CREATE TABLE deployment_trust_audit (other INTEGER)")
+                })
+                .map_err(storage_unavailable)?;
+            write_genesis(staged, &anchor, &genesis, &raw_digest(&genesis), 0)
+        });
+        assert_eq!(failed, Err(TrustPolicyRegistryErrorV1::StorageUnavailable));
+        assert!(entries(directory.path())?.is_empty());
+        // Side files of the unfinished store go with it.
+        let failed = publish_new_state(&path, |staged| {
+            for suffix in ["-wal", "-shm"] {
+                let mut name = staged.as_os_str().to_owned();
+                name.push(suffix);
+                std::fs::write(name, b"partial").map_err(storage_unavailable)?;
+            }
+            Err(TrustPolicyRegistryErrorV1::CorruptState)
+        });
+        assert_eq!(failed, Err(TrustPolicyRegistryErrorV1::CorruptState));
+        assert!(entries(directory.path())?.is_empty());
+        let unlinkable = publish_new_state(&path, |staged| {
+            std::fs::remove_file(staged).map_err(storage_unavailable)
+        });
+        assert_eq!(
+            unlinkable,
+            Err(TrustPolicyRegistryErrorV1::StorageUnavailable)
+        );
+        assert!(entries(directory.path())?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_that_appears_while_provisioning_is_kept() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("trust.db");
+        let raced = publish_new_state(&path, |_| {
+            std::fs::write(&path, b"other").map_err(storage_unavailable)
+        });
+        assert_eq!(raced, Err(TrustPolicyRegistryErrorV1::AlreadyProvisioned));
+        assert_eq!(std::fs::read(&path)?, b"other");
+        assert_eq!(entries(directory.path())?, ["trust.db"]);
         Ok(())
     }
 }

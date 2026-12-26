@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""Run the shipped resident key script and its units under real systemd.
+
+Usage: check_resident_keys_systemd.py <piglor-gateway> <resident_drill_copy>
+
+It installs the program and creates users, mounts and credentials, so it runs
+only on a throwaway CI runner with passwordless sudo.
+"""
+
+import os
+import pathlib
+import pty
+import select
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+BINARY = "/usr/bin/piglor-gateway"
+SCRIPT = "/usr/local/sbin/piglor-gateway-resident-keys"
+STATE = "/var/lib/pigloros"
+DATABASE = f"{STATE}/gateway.db"
+KEY_FILE = f"{STATE}/resident-keys.v1"
+CREDENTIALS = "/etc/credstore.encrypted"
+FINAL = f"{CREDENTIALS}/pigloros.resident-keys.cred"
+NEW = f"{CREDENTIALS}/pigloros.resident-keys.new.cred"
+OLD = f"{CREDENTIALS}/pigloros.resident-keys.old.cred"
+NOTE = "/etc/pigloros/resident-keys.credential"
+PLACE = "/mnt/drill-keys"
+SOURCE = "drill-place"
+UNIT = "piglor-gateway-resident-keys"
+TYPE_IT = "Type the private recovery key (spaces don't matter): "
+TIMEOUT = 300
+
+
+def check(condition: bool, what: str) -> None:
+    if not condition:
+        raise AssertionError(what)
+
+
+def run(*command: str, **options) -> subprocess.CompletedProcess:
+    return subprocess.run(command, check=True, timeout=TIMEOUT, **options)
+
+
+def root(*command: str, **options) -> subprocess.CompletedProcess:
+    return run("sudo", *command, **options)
+
+
+def exists(path: str) -> bool:
+    return subprocess.run(["sudo", "test", "-e", path], timeout=TIMEOUT).returncode == 0
+
+
+def digest(path: str) -> str:
+    return root("sha256sum", path, capture_output=True, text=True).stdout.split()[0]
+
+
+def keys(*arguments: str, code: int = 0) -> str:
+    """The output of the shipped script, run without a terminal."""
+    done = subprocess.run(
+        ["sudo", SCRIPT, *arguments],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT,
+    )
+    output = done.stdout + done.stderr
+    print(f"$ {' '.join(arguments)}\n{output}[exit {done.returncode}]", flush=True)
+    check(done.returncode == code, f"{arguments} exited {done.returncode}, not {code}")
+    return output
+
+
+def at_terminal(command: list[str], answers: list) -> tuple[int, str]:
+    """Runs a command on a pseudo-terminal and answers its prompts in turn.
+
+    An answer is the prompt to wait for and a function of the output so far
+    that returns what to type.
+    """
+    child, terminal = pty.fork()
+    if child == 0:
+        os.execvp(command[0], command)
+    output = b""
+    seen = 0
+    waiting = list(answers)
+    deadline = time.monotonic() + TIMEOUT
+    while True:
+        check(time.monotonic() < deadline, f"{command[-1]}: the terminal stayed open")
+        if not select.select([terminal], [], [], 1)[0]:
+            continue
+        try:
+            chunk = os.read(terminal, 4096)
+        except OSError:
+            chunk = b""
+        if not chunk:
+            break
+        output += chunk
+        while waiting and waiting[0][0].encode() in output[seen:]:
+            prompt, reply = waiting.pop(0)
+            seen = output.index(prompt.encode(), seen) + len(prompt)
+            os.write(terminal, reply(output.decode(errors="replace")))
+    _, status = os.waitpid(child, 0)
+    os.close(terminal)
+    check(not waiting, f"{command[-1]}: a prompt never came")
+    return os.waitstatus_to_exitcode(status), output.decode(errors="replace").replace("\r\n", "\n")
+
+
+def typed(line: str):
+    return lambda _output: f"{line}\n".encode()
+
+
+def line_after(output: str, label: str) -> str:
+    found = [line for line in output.splitlines() if line.startswith(label)]
+    check(len(found) == 1, f"expected one line starting with {label!r}")
+    return found[0].removeprefix(label)
+
+
+def install(gateway: str) -> None:
+    check(os.environ.get("CI") == "true", "this drill runs only on a CI runner")
+    for path in (BINARY, SCRIPT, STATE, FINAL):
+        check(not exists(path), f"{path} is there already: this isn't a fresh runner")
+    root("useradd", "--system", "--user-group", "--no-create-home", "pigloros")
+    root("install", "-m", "0755", gateway, BINARY)
+    root("install", "-m", "0755", str(ROOT / "deploy/systemd/piglor-gateway-resident-keys.sh"), SCRIPT)
+    root("mkdir", "-p", PLACE)
+    root("mount", "-t", "tmpfs", "-o", "mode=0700,uid=pigloros,gid=pigloros", SOURCE, PLACE)
+
+
+def start_gateway() -> None:
+    """The Gateway as its unit runs it, with the runtime directory."""
+    root(
+        "systemd-run",
+        "--unit=piglor-gateway",
+        "--collect",
+        "--service-type=exec",
+        "-pUser=pigloros",
+        "-pStateDirectory=pigloros",
+        "-pStateDirectoryMode=0700",
+        "-pRuntimeDirectory=pigloros",
+        "-pRuntimeDirectoryMode=0750",
+        "-pKillSignal=SIGINT",
+        "--",
+        BINARY,
+        "serve",
+        "--profile",
+        "gateway-mode-local-v1",
+        "127.0.0.1:18480",
+        DATABASE,
+    )
+    probe = "exec 3<>/dev/tcp/127.0.0.1/18480"
+    for _ in range(120):
+        if subprocess.run(["bash", "-c", probe], capture_output=True).returncode == 0:
+            return
+        time.sleep(0.5)
+    raise AssertionError("the Gateway didn't listen")
+
+
+def stop_gateway() -> None:
+    root("systemctl", "stop", "piglor-gateway.service")
+
+
+def give_an_erasure_identity() -> None:
+    """What provision-local-erasure writes, without its trust state."""
+    insert = (
+        "import os, sqlite3; store = sqlite3.connect('" + DATABASE + "'); "
+        "store.execute('INSERT INTO erasure_store_identity (singleton, identity) VALUES (1, ?)', "
+        "(os.urandom(32),)); store.commit()"
+    )
+    root("-u", "pigloros", "python3", "-I", "-c", insert)
+
+
+def seal_copy(sealer: str) -> None:
+    """Puts a copy of the key file at the second place, as the Gateway will."""
+    copy = f"{PLACE}/resident-keys.v1.copy"
+    root(
+        "bash",
+        "-c",
+        'set -o pipefail; systemd-creds decrypt --name=pigloros.resident-keys "$1" - | "$2" "$3" "$4"',
+        "seal",
+        FINAL,
+        sealer,
+        KEY_FILE,
+        copy,
+    )
+    root("chown", "pigloros:pigloros", copy)
+    root("chmod", "0600", copy)
+
+
+def make_recovery_key(gateway: str, work: str) -> tuple[str, str]:
+    """The public key and, as shown in groups, the private key."""
+    public_file = f"{work}/recovery.pub"
+    shown = {}
+
+    def written_down(output: str) -> bytes:
+        text = output.replace("\r\n", "\n")
+        start = text.index("reach it.\n") + len("reach it.\n")
+        shown["key"] = text[start : text.index("Press Enter")].strip()
+        return b"\n"
+
+    code, _ = at_terminal(
+        [gateway, "resident-keys", "make-recovery-key", public_file],
+        [
+            ("Press Enter when you have written it down. ", written_down),
+            (TYPE_IT, lambda _output: f"{shown['key']}\n".encode()),
+        ],
+    )
+    # The output holds the private key, so it isn't printed.
+    check(code == 0, "make-recovery-key failed")
+    return pathlib.Path(public_file).read_text().strip(), shown["key"]
+
+
+def restore(checking_key: str, answers: list, code: int) -> str:
+    command = ["sudo", SCRIPT, "restore", DATABASE, PLACE, checking_key, "none"]
+    status, output = at_terminal(command, answers)
+    print(f"$ restore\n{output}[exit {status}]", flush=True)
+    check(status == code, f"restore exited {status}, not {code}")
+    return output
+
+
+def switching_on() -> None:
+    start_gateway()
+    stop_gateway()
+    refused = keys("switch-on", DATABASE, code=80)
+    check("the database has no erasure identity" in refused, "no reason for the refusal")
+    check(not any(map(exists, (KEY_FILE, FINAL, NEW, OLD, NOTE))), "a refusal left something")
+
+    give_an_erasure_identity()
+    keys("switch-on", DATABASE)
+    check(exists(KEY_FILE) and exists(FINAL), "no key file or credential")
+    check(not exists(NEW) and not exists(OLD), "a temporary credential is left")
+    # The runner has no TPM.
+    check(root("cat", NOTE, capture_output=True, text=True).stdout == "host\n", "wrong note")
+    owner = root("stat", "-c", "%U %a", KEY_FILE, capture_output=True, text=True).stdout
+    check(owner == "pigloros 600\n", f"the key file is {owner}")
+
+    before = (digest(KEY_FILE), digest(FINAL))
+    keys("switch-on", DATABASE, code=80)
+    check(before == (digest(KEY_FILE), digest(FINAL)), "a second switch-on changed something")
+    check(not exists(NEW) and not exists(OLD), "a temporary credential is left")
+
+
+def while_the_town_runs() -> None:
+    start_gateway()
+    status = keys("status")
+    check("The key file was read." in status, "status didn't read the key file")
+    check("Credential binding: not bound" in status, "status lacks the binding")
+    refused = keys("start-again-without-old-file", DATABASE, code=1)
+    check("Stop the Gateway first" in refused, "a running Gateway wasn't refused")
+    check(not exists(NEW), "a credential was made while the Gateway ran")
+    active = subprocess.run(["systemctl", "is-active", "--quiet", "piglor-gateway.service"])
+    check(active.returncode == 0 and exists("/run/pigloros"), "status disturbed the Gateway")
+    stop_gateway()
+
+
+def backing_up(gateway: str, sealer: str, work: str) -> str:
+    """Sets up the backup and proves a copy; returns the private key."""
+    public_key, private_key = make_recovery_key(gateway, work)
+    found = keys("show-second-place", DATABASE, PLACE)
+    check(f"Source: {SOURCE}\nMounted at: {PLACE}\n" in found, "the units see another mount")
+    set_up = keys("set-up-backup", DATABASE, public_key, PLACE, SOURCE, PLACE)
+    checking_key = line_after(set_up, "Checking key: ")
+
+    seal_copy(sealer)
+    copy = f"{work}/resident-keys.v1.copy"
+    root("install", "-m", "0600", "-o", str(os.getuid()), f"{PLACE}/resident-keys.v1.copy", copy)
+    code, opened = at_terminal(
+        [gateway, "resident-keys", "open-copy", copy, checking_key],
+        [(TYPE_IT, typed(private_key))],
+    )
+    check(code == 0, "open-copy failed")
+    keys("enter-check-code", DATABASE, line_after(opened, "Check code of this copy: "))
+    check("Check code: entered" in keys("status"), "the code wasn't noted")
+
+    same = keys("change-recovery-key", DATABASE, public_key)
+    check("That is the present recovery key." in same, "the same key changed something")
+    confirmed = keys("confirm-database", DATABASE)
+    check("confirmed: 0 handed-out keys" in confirmed, "unexpected unknown keys")
+    started = keys("start-again", DATABASE)
+    check("a new key file under the same file key." in started, "not started again")
+    check(line_after(started, "Checking key: ") == checking_key, "the checking key changed")
+    return private_key
+
+
+def restoring(sealer: str, private_key: str) -> None:
+    status = keys("status")
+    checking_key = line_after(status, "Checking key: ")
+    seal_copy(sealer)
+    # The key file is lost.
+    root("rm", KEY_FILE)
+    final = digest(FINAL)
+
+    refused = subprocess.run(
+        ["sudo", SCRIPT, "restore", DATABASE, PLACE, checking_key, "none"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=TIMEOUT,
+    )
+    check(refused.returncode == 1 and not exists(NEW), "a restore ran without a terminal")
+
+    restore(checking_key, [(TYPE_IT, typed("wrong"))] * 3, 80)
+    check(not any(map(exists, (KEY_FILE, NEW, OLD))), "a refused restore left something")
+    check(digest(FINAL) == final, "a refused restore changed the credential")
+
+    # A signal stops the program while the key is being typed. systemd calls
+    # that a success; the script must not.
+    def stop_the_unit(_output: str) -> bytes:
+        time.sleep(1)
+        root("systemctl", "kill", "--signal=HUP", f"{UNIT}-restore.service")
+        return b""
+
+    half = private_key[: len(private_key) // 2]
+    answers = [(TYPE_IT, lambda _output: half.encode()), ("", stop_the_unit)]
+    stopped = restore(checking_key, answers, 1)
+    check(half not in stopped, "the recovery key was echoed")
+    check(exists(NEW) and exists(OLD), "an unknown outcome dropped a credential")
+    check(digest(FINAL) == final and not exists(KEY_FILE), "an unknown outcome changed the host")
+
+    done = restore(checking_key, [(TYPE_IT, typed(private_key))], 0)
+    check(half not in done, "the recovery key was echoed")
+    check("The key file is restored from the copy at the second place" in done, "not restored")
+    check(exists(KEY_FILE) and not exists(NEW) and not exists(OLD), "step 3 didn't run")
+    check(digest(FINAL) != final, "the new credential isn't in place")
+    check("without a receipt" in keys("status"), "the restore isn't recorded")
+
+    # A stop before step 3: the new credential still has its temporary name.
+    root("mv", FINAL, NEW)
+    again = restore(checking_key, [], 0)
+    check("so your restore is done." in again, "the earlier restore wasn't finished")
+    check(exists(FINAL) and not exists(NEW), "step 3 didn't run")
+
+
+def starting_again_without_a_credential(public_file: str) -> None:
+    public_key = pathlib.Path(public_file).read_text().strip()
+    root("bash", "-c", 'echo garbage >"$1"', "break", FINAL)
+    check("doesn't open" in keys("status", code=1), "a broken credential wasn't named")
+    key_file = digest(KEY_FILE)
+    command = ("start-again-without-old-file", DATABASE, public_key)
+    check("--credential-is-lost" in keys(*command, code=1), "the script went on")
+    keys("--credential-is-lost", *command, code=80)
+    check(digest(KEY_FILE) == key_file and not exists(NEW), "a refusal changed something")
+    started = keys("--credential-is-lost", *command, "unreadable")
+    check("a new key file under the new file key." in started, "not started again")
+    check(exists(FINAL) and not exists(NEW) and not exists(OLD), "step 3 didn't run")
+    keys("status")
+
+
+def main() -> None:
+    gateway, sealer = (str(pathlib.Path(argument).resolve()) for argument in sys.argv[1:3])
+    install(gateway)
+    with tempfile.TemporaryDirectory() as work:
+        private_key = ""
+        try:
+            switching_on()
+            while_the_town_runs()
+            private_key = backing_up(gateway, sealer, work)
+            restoring(sealer, private_key)
+            starting_again_without_a_credential(f"{work}/recovery.pub")
+        finally:
+            journal = root(
+                "journalctl", "--no-pager", "--boot", capture_output=True, text=True
+            ).stdout
+            half = private_key[: len(private_key) // 2]
+            for form in (half, private_key.replace(" ", "")):
+                check(not form or form not in journal, "the recovery key is in the journal")
+            units = root(
+                "journalctl", "--no-pager", "--boot", "--unit=piglor-gateway*",
+                capture_output=True, text=True,
+            ).stdout
+            print(units, flush=True)
+    print("resident key drill passed")
+
+
+if __name__ == "__main__":
+    main()

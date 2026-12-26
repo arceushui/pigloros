@@ -343,6 +343,8 @@ pub mod non_interference_harness;
 pub mod profile_recomputation;
 #[cfg(feature = "test-support")]
 pub mod replay_conformance;
+#[cfg(all(feature = "test-support", target_os = "linux"))]
+pub mod society_scenario;
 
 /// Stop condition for an experiment run.
 #[derive(Clone, Debug)]
