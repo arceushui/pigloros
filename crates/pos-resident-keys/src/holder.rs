@@ -785,14 +785,20 @@ impl ResidentKeyHolder {
     /// change of the file goes through [`Self::commit`]; only a whole file, a
     /// new one or the one that is there, is written with this directly.
     fn persist(&mut self, next: ResidentKeyFileV1) -> Result<()> {
-        let bytes = next.seal(&self.file_key).map_err(unsealable)?;
-        match self.store(&bytes) {
+        next.seal(&self.file_key)
+            .map_err(unsealable)
+            .and_then(|bytes| self.replace(next, &bytes))
+    }
+
+    /// The write of [`Self::persist`], for a content that is sealed already.
+    fn replace(&mut self, next: ResidentKeyFileV1, bytes: &[u8]) -> Result<()> {
+        match self.store(bytes) {
             Ok(()) => {
                 self.content = next;
                 Ok(())
             }
             Err(Failed::BeforeRename) => Err(ResidentKeyErrorV1::NotWritten),
-            Err(Failed::Unknown) => self.settle(&bytes),
+            Err(Failed::Unknown) => self.settle(bytes),
         }
     }
 

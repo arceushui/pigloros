@@ -26,7 +26,7 @@ use super::files::{self, Found};
 use super::place::Place;
 use super::standing::{standing, Standing};
 use super::{
-    enter, random, restore_record, Fill, Hook, ResidentKeyConfigV1, ResidentKeyHolder,
+    enter, random, restore_record, unsealable, Fill, Hook, ResidentKeyConfigV1, ResidentKeyHolder,
     ResidentPlaceJobV1, Result,
 };
 use crate::{noted_number, ResidentKeyErrorV1};
@@ -253,7 +253,8 @@ impl ResidentKeyHolder {
     }
 
     /// Writes the record of a restore unfinished, then the key file, then
-    /// gives the record its name.
+    /// gives the record its name. A content that no key file can hold writes
+    /// neither.
     fn write_restored(
         &mut self,
         content: ResidentKeyFileV1,
@@ -261,9 +262,14 @@ impl ResidentKeyHolder {
         mut hook: Hook,
     ) -> Result<()> {
         let name = self.names.record;
-        restore_record::begin(&self.directory, name, record, &mut hook)
-            .map_err(|_| ResidentKeyErrorV1::NotWritten)
-            .and_then(|()| self.persist(content))
+        content
+            .seal(&self.file_key)
+            .map_err(unsealable)
+            .and_then(|bytes| {
+                restore_record::begin(&self.directory, name, record, &mut hook)
+                    .map_err(|_| ResidentKeyErrorV1::NotWritten)
+                    .and_then(|()| self.replace(content, &bytes))
+            })
             .and_then(|()| {
                 files::keep(&self.directory, name, &mut hook)
                     .map_err(|_| ResidentKeyErrorV1::RestoreNotFinished)

@@ -646,25 +646,62 @@ fn a_damaged_store_stops_starting_again_before_anything_is_written() -> TestResu
     let mut store = store_with(Vec::new());
     store.erasures = vec![untimed];
 
+    let waiting = row([3; 16], speech(), ResidentKeyStateV1::DestructionPending);
+    for kind in [store.clone(), store_with(vec![waiting])] {
+        let directory = state()?;
+        let mut holder = created(&directory, false)?;
+        let before = fs::read(key_path(&directory))?;
+        assert_eq!(holder.start_again(&kind, 0, now()), Err(damaged));
+        assert_eq!(holder.destroy_unknown(&kind), Err(damaged));
+        assert_eq!(fs::read(key_path(&directory))?, before);
+        let other = state()?;
+        let again = ResidentKeyHolder::start_again_without_old_file(
+            config(&other),
+            &new_file(None),
+            false,
+            &kind,
+            now(),
+        );
+        assert_eq!(again.err(), Some(damaged));
+        assert!(!key_path(&other).exists());
+    }
+
     let directory = state()?;
     let mut holder = created(&directory, false)?;
-    let before = fs::read(key_path(&directory))?;
-    assert_eq!(holder.start_again(&store, 0, now()), Err(damaged));
-    assert_eq!(fs::read(key_path(&directory))?, before);
     // With the erasure in the old log, its time is there.
     holder.destroy(erasure(1, Vec::new())?, time(100), now())?;
     holder.start_again(&store, 0, now())?;
+    Ok(())
+}
 
-    let directory = state()?;
-    let again = ResidentKeyHolder::start_again_without_old_file(
-        config(&directory),
-        &new_file(None),
-        false,
-        &store,
-        now(),
-    );
-    assert_eq!(again.err(), Some(damaged));
-    assert!(!key_path(&directory).exists());
+#[test]
+fn starting_again_keeps_a_check_code_that_wasnt_entered() -> TestResult {
+    let state = state()?;
+    let mut holder = created(&state, true)?;
+    let code = holder.content.shared.check_code;
+    holder.start_again(&store_with(Vec::new()), 0, now())?;
+    assert_eq!(holder.content.shared.check_code, code);
+    assert!(!holder.status().check_code_entered);
+    Ok(())
+}
+
+#[test]
+fn until_the_lost_rows_are_recorded_a_start_is_refused_and_they_are_named_again() -> TestResult {
+    let state = state()?;
+    let mut holder = created(&state, false)?;
+    let mut store = store_with(vec![active([3; 16])]);
+    let first = holder.start_again(&store, 0, now())?;
+    drop(holder);
+
+    // It stopped before the store had recorded them.
+    let mut holder = ResidentKeyHolder::open(config(&state), file_key())?;
+    let file = ResidentFileStateV1::Read(holder.facts());
+    let refused = check_start(ResidentHolderV1::Gateway, &file, None, &store);
+    assert_eq!(refused.err(), Some(ResidentStartRefusalV1::KeysLost(1)));
+    let second = holder.start_again(&store, 0, now())?;
+    assert_eq!(second, first);
+    record_lost(&mut store, &second);
+    host_starts(&mut holder, &store, None)?;
     Ok(())
 }
 

@@ -61,7 +61,8 @@ fn a_copy_is_not_prepared_before_a_start() -> TestResult {
 #[test]
 fn a_file_as_new_as_the_store_says_is_changed_before_a_start() -> TestResult {
     let state = state()?;
-    let mut holder = created(&state, false)?;
+    drop(created(&state, false)?);
+    let mut holder = ResidentKeyHolder::open(config(&state), file_key())?;
     let facts = holder.facts();
     let noted_at = |number| {
         [
@@ -79,6 +80,9 @@ fn a_file_as_new_as_the_store_says_is_changed_before_a_start() -> TestResult {
     let other = recovery_key(9)?.public_key();
     let changed = holder.change_recovery_key(other, &noted_at(number));
     assert_eq!(changed, Ok(true));
+    let mut store = store_with(Vec::new());
+    store.files = noted_at(holder.facts().number).to_vec();
+    assert_eq!(holder.destroy_unknown(&store), Ok(0));
     Ok(())
 }
 
