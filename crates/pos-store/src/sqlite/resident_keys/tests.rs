@@ -334,6 +334,65 @@ fn an_erase_that_cannot_keep_the_key_id_keeps_the_row() -> TestResult {
     Ok(())
 }
 
+const MEMORY: ResidentKeyAssignmentV1 = ResidentKeyAssignmentV1::Memory {
+    room: EntityId::from_ulid(Ulid::from_bytes([2; 16])),
+    person: EntityId::from_ulid(Ulid::from_bytes([3; 16])),
+    grant: ResidentGrantRefV1 {
+        timeline: TimelineId::from_ulid(Ulid::from_bytes([4; 16])),
+        event: EventId::from_ulid(Ulid::from_bytes([5; 16])),
+    },
+    grant_digest: Hash::from_bytes([6; 32]),
+};
+
+/// How many records of `kind` the store holds; key rows are 0, grants' keys 11.
+fn count(store: &SqliteStore, kind: u8) -> rusqlite::Result<i64> {
+    store.conn.query_row(
+        "SELECT COUNT(*) FROM resident_records WHERE kind = ?1",
+        [kind],
+        |row| row.get(0),
+    )
+}
+
+#[test]
+fn a_grant_record_that_cannot_be_written_takes_its_row_with_it() -> TestResult {
+    let mut store = SqliteStore::open_in_memory()?;
+    store.conn.execute_batch(
+        "CREATE TRIGGER deny_grant BEFORE INSERT ON resident_records
+         WHEN NEW.kind = 11 BEGIN SELECT RAISE(ABORT, 'denied'); END",
+    )?;
+    let read = WallTime::from_micros(0);
+    assert_eq!(
+        store.assign_resident_key([1; 16], MEMORY, false, read),
+        Err(ResidentKeyStoreErrorV1::Unavailable)
+    );
+    assert_eq!((count(&store, 0)?, count(&store, 11)?), (0, 0));
+    store.conn.execute_batch("DROP TRIGGER deny_grant")?;
+    store.assign_resident_key([1; 16], MEMORY, false, read)?;
+    assert_eq!((count(&store, 0)?, count(&store, 11)?), (1, 1));
+    Ok(())
+}
+
+#[test]
+fn a_grant_record_answers_for_its_key_alone_and_goes_with_its_row() -> TestResult {
+    let mut store = SqliteStore::open_in_memory()?;
+    let read = WallTime::from_micros(0);
+    store.assign_resident_key([9; 16], ASSIGNMENT, false, read)?;
+    store
+        .conn
+        .execute_batch("UPDATE resident_records SET record = x'ff'")?;
+    // The damaged row of another key is not read.
+    store.assign_resident_key([1; 16], MEMORY, false, read)?;
+    store.record_resident_key_lost([1; 16])?;
+    store.erase_resident_key([1; 16])?;
+    assert_eq!(count(&store, 11)?, 0);
+    store.assign_resident_key([2; 16], MEMORY, false, read)?;
+    assert_eq!(
+        store.assign_resident_key([3; 16], MEMORY, false, read),
+        Err(ResidentKeyStoreErrorV1::GrantHasKey)
+    );
+    Ok(())
+}
+
 /// The facts of a store that was damaged, for the given names.
 fn damaged_facts(
     damage: &str,

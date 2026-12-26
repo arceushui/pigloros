@@ -35,7 +35,7 @@ pub(super) const RESIDENT_KEY_SCHEMA_TABLES: &[SqliteSchemaTable] = &[SqliteSche
         column("record_key", "BLOB", true),
         column("record", "BLOB", false),
     ],
-    constraints: &["CHECK (kind BETWEEN 0 AND 10)"],
+    constraints: &["CHECK (kind BETWEEN 0 AND 11)"],
 }];
 
 /// A column of the wrong type or length is damage, anything else
