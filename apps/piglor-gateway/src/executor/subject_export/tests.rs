@@ -676,8 +676,8 @@ fn fork_member_over_hidden_event(hidden: u8) -> (Hash, Vec<u8>) {
     (hash, bytes)
 }
 
-/// Two parents that differ only in one hidden Event give the same Fork
-/// member bytes, so the member cannot test a guess about that Event.
+/// Two parents whose hidden Event and generated Event IDs differ give the
+/// same Fork member bytes, so the member cannot test a guess about them.
 #[test]
 fn the_fork_member_does_not_depend_on_hidden_parent_events() {
     let (first_hash, first) = fork_member_over_hidden_event(1);
