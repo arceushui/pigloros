@@ -132,8 +132,8 @@ fn save<T: ResidentRecordV1>(
     let mut bytes = Vec::new();
     ciborium::into_writer(record, &mut bytes)
         .ok()
-        .ok_or(ResidentKeyStoreErrorV1::Unavailable)?;
-    records.put(kind, key, &bytes)
+        .ok_or(ResidentKeyStoreErrorV1::Unavailable)
+        .and_then(|()| records.put(kind, key, &bytes))
 }
 
 fn has(records: &impl ResidentRecordsV1, kind: u8, key: &[u8]) -> Outcome<bool> {
@@ -172,10 +172,11 @@ pub(crate) fn assign(
     if has(records, KEY, &key_id)? || has(records, ERASED_KEY, &key_id)? {
         return Err(ResidentKeyStoreErrorV1::Conflict);
     }
-    if let Some(room) = assignment.room() {
-        if has(records, RETENTION_ENDING, &room.inner().to_bytes())? {
-            return Err(ResidentKeyStoreErrorV1::RetentionEnded);
-        }
+    let room_ended = assignment.room().map_or(Ok(false), |room| {
+        has(records, RETENTION_ENDING, &room.inner().to_bytes())
+    })?;
+    if room_ended {
+        return Err(ResidentKeyStoreErrorV1::RetentionEnded);
     }
     if let Some((grant, _)) = assignment.grant() {
         if has(records, GRANT_ENDING, &grant_key(grant))? {
@@ -730,7 +731,6 @@ fn ended_grants(records: &impl ResidentRecordsV1) -> Outcome<Vec<ResidentEndedGr
 }
 
 fn standing(
-    records: &impl ResidentRecordsV1,
     host: &impl ResidentHostV1,
     named: &ResidentLogGrantV1,
 ) -> Outcome<ResidentGrantStandingV1> {
@@ -751,7 +751,8 @@ fn standing(
             && ConsentRevokedV1::decode(&event.payload)
                 .is_ok_and(|revocation| revocation.grant_seq == given.seq.as_u64())
     });
-    if revoked || has(records, GRANT_ENDING, &grant_key(named.grant))? {
+    // A noted ending is appended with its revocation Event.
+    if revoked {
         Ok(ResidentGrantStandingV1::Ended)
     } else {
         Ok(ResidentGrantStandingV1::Given)
@@ -794,7 +795,7 @@ pub(crate) fn start_facts(
         log_grants: query
             .log_grants
             .iter()
-            .map(|named| standing(records, host, named))
+            .map(|named| standing(host, named))
             .collect::<Outcome<_>>()?,
         withdrawn: load_all(records, WITHDRAWN)?,
         repeats: load_all(records, REPEAT)?,

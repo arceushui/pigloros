@@ -17,23 +17,29 @@ use super::{
 };
 use crate::resident_keys::{ResidentHostV1, ResidentRecordsV1};
 
-const fn column(name: &'static str, kind: &'static str, primary_key: bool) -> SqliteSchemaColumn {
-    SqliteSchemaColumn {
-        name,
-        kind,
-        not_null: true,
-        primary_key,
-    }
-}
-
 /// The resident key record table, created and validated exactly.
 pub(super) const RESIDENT_KEY_SCHEMA_TABLES: &[SqliteSchemaTable] = &[SqliteSchemaTable {
     name: "resident_records",
     columns_query: "PRAGMA table_info(resident_records)",
     columns: &[
-        column("kind", "INTEGER", true),
-        column("record_key", "BLOB", true),
-        column("record", "BLOB", false),
+        SqliteSchemaColumn {
+            name: "kind",
+            kind: "INTEGER",
+            not_null: true,
+            primary_key: true,
+        },
+        SqliteSchemaColumn {
+            name: "record_key",
+            kind: "BLOB",
+            not_null: true,
+            primary_key: true,
+        },
+        SqliteSchemaColumn {
+            name: "record",
+            kind: "BLOB",
+            not_null: true,
+            primary_key: false,
+        },
     ],
     constraints: &["CHECK (kind BETWEEN 0 AND 11)"],
 }];
