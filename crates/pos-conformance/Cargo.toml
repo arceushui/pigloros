@@ -7,18 +7,38 @@ license.workspace = true
 publish.workspace = true
 autotests = false
 
+[features]
+default = ["draft-fixtures"]
+# The Draft conformance bundles and authority, generated from the repository fixtures. Only
+# Linux can generate them; without this feature the library and `sign-conformance-report`
+# also build elsewhere.
+draft-fixtures = []
+
+[[bin]]
+name = "materialize-conformance-bundles"
+required-features = ["draft-fixtures"]
+
+[[bin]]
+name = "verify-conformance-bundle"
+required-features = ["draft-fixtures"]
+
 [dependencies]
 base64 = { workspace = true, features = ["alloc"] }
 blake3 = { workspace = true }
 ciborium = { workspace = true }
-ed25519-dalek = { workspace = true }
+ed25519 = { workspace = true, features = ["pem", "zeroize"] }
+ed25519-dalek = { workspace = true, features = ["pkcs8"] }
+getrandom = { workspace = true }
+pkcs8 = { workspace = true }
 pos-core = { path = "../pos-core" }
 pos-crypto = { path = "../pos-crypto" }
 pos-state = { path = "../pos-state" }
+rpassword = { workspace = true }
 sha2 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+zeroize = { workspace = true }
 
 [build-dependencies]
 blake3 = { workspace = true }
@@ -37,6 +57,13 @@ pos-store = { path = "../pos-store" }
 # This widens the ADR's dependency statement: no existing dependency builds a verified closure.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 pos-plugin-release = { path = "../pos-plugin-release" }
+# The key file tests run the binary on a terminal of their own.
+rustix = { version = "1.1.4", default-features = false, features = [
+  "std",
+  "fs",
+  "pty",
+  "termios",
+] }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
