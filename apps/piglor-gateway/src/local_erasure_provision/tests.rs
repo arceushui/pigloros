@@ -2,6 +2,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::PathBuf;
 
 use ed25519_dalek::{Signer as _, SigningKey};
+use pos_conformance::TrustPolicySnapshotV1;
 use pos_core::{
     local_erasure_bundle_signing_message_v1, local_erasure_host_timeline_v1,
     local_erasure_signer_key_id_v1, ErasureInventoryPersistencePortV1, ErasureRecoveryLimitsV1,
@@ -526,12 +527,37 @@ fn an_expired_tps1_is_refused_before_any_write() -> TestResult {
     Ok(())
 }
 
+/// Rewrite the trust state store as one whose installed TPS1 has passed since
+/// it was installed; no operator command accepts a passed TPS1.
+fn let_the_installed_tps1_pass(deployment: &Deployment) -> TestResult {
+    let current = deployment.trust()?;
+    let mut snapshot = TrustPolicySnapshotV1::from_canonical_cbor(current.bytes())?;
+    snapshot.epoch += 1;
+    snapshot.previous_snapshot_digest = Some(current.digest());
+    "2000-01-01T00:00:00Z".clone_into(&mut snapshot.offline_valid_through);
+    let message = snapshot.operator_signature_message_v1()?;
+    snapshot.operator_signature = operator().sign(&message).to_bytes();
+    let bytes = snapshot.to_canonical_cbor()?;
+    let digest = blake3::hash(&bytes);
+    let store = rusqlite::Connection::open(&deployment.state)?;
+    store.execute(
+        "UPDATE deployment_trust_state SET epoch = 2, full_digest = ?1, exact_bytes = ?2",
+        rusqlite::params![digest.as_bytes(), bytes],
+    )?;
+    store.execute(
+        "UPDATE deployment_trust_audit SET epoch = 2, full_digest = ?1",
+        rusqlite::params![digest.as_bytes()],
+    )?;
+    Ok(())
+}
+
 /// The credentialed command checks the installed TPS1 against the wall
 /// clock: one whose `offline_valid_through` has passed is refused before
 /// any write, and the claimed `--out` is removed.
 #[test]
 fn the_unit_refuses_a_tps1_the_clock_has_passed() -> TestResult {
-    let deployment = Deployment::valid_through(&[], "2000-01-01T00:00:00Z")?;
+    let deployment = Deployment::new(&[])?;
+    let_the_installed_tps1_pass(&deployment)?;
     let fixture = Fixture::new(true)?;
     let credentials = fixture.credentials(
         "credentials",
