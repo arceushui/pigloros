@@ -67,8 +67,9 @@
 //! # One stored result
 //!
 //! [`execute_export_replay_v1`](crate::execute_export_replay_v1) takes the
-//! same steps over the full logical history of an exported Timeline and
-//! compares the published form of the result with one stored value.
+//! same steps over the full logical history of an exported Timeline, compares
+//! the published form of the result with one stored value and, when they are
+//! equal, the digest of the history with another. Its host can stop it.
 //!
 //! [`preflight_verification_v1`]: crate::preflight_verification_v1
 
@@ -78,7 +79,7 @@ use crate::{
 };
 use pos_core::{
     CoreError, ErasureArtifactClassV1, ErasureReferenceV1, Event, ReplayClaimEvaluationV1,
-    StateRegistry, TimelineExport, TimelineId, TimelineMeta,
+    StateRegistry, TimelineExport, TimelineId,
 };
 use pos_state::ProjectionRegistry;
 use std::collections::HashMap;
@@ -150,34 +151,41 @@ pub fn execute_recorded_replay_v1(
         expected,
         fixture_digest,
     } = input;
-    run_recorded_replay(
-        preflight,
-        closure,
-        replay_claim_evaluation,
-        None,
-        fixture_digest,
-        projections,
-        |header, claim, _, actual| header.compare(claim, expected, actual),
-    )
+    let (header, admitted) =
+        admit_recorded_replay(preflight, closure, replay_claim_evaluation, fixture_digest);
+    let rebuilt = admitted.and_then(|(claim, export)| {
+        rebuild_projections(
+            projections,
+            claim,
+            export.timeline.id(),
+            None,
+            &export.events,
+        )
+        .map(|snapshot| (claim, export, snapshot))
+    });
+    match rebuilt {
+        Ok((claim, export, snapshot)) => {
+            history_stream(export.timeline.id(), &export.events, &snapshot)
+                .and_then(|actual| header.compare(claim, expected, &actual))
+        }
+        Err(refusal) => header.refuse(refusal),
+    }
 }
 
-/// Admit and rebuild one `RecordedReplay` closure and let `compare` judge the
-/// rebuilt stream of its export; a refusal is sealed without a comparison.
-/// The rebuilt State is also fenced by `ancestry`, when one is given.
-pub(crate) fn run_recorded_replay(
+/// The result header of one run and, when its closure is admitted, the claim
+/// and the export to fold.
+///
+/// These are the steps before the fold; nothing is read from the export's
+/// Events but their number and their order.
+pub(crate) fn admit_recorded_replay<'a>(
     preflight: VerificationPreflightInputV1<'_>,
-    closure: RecordedReplayClosureV1<'_>,
+    closure: RecordedReplayClosureV1<'a>,
     replay_claim_evaluation: &ReplayClaimEvaluationV1,
-    ancestry: Option<&[TimelineMeta]>,
     fixture_digest: Option<[u8; 32]>,
-    projections: &mut ProjectionRegistry,
-    compare: impl FnOnce(
-        &ResultHeader,
-        ReplayClaimV1,
-        &TimelineExport,
-        &AuthoritativeStreamV1,
-    ) -> Result<VerificationExecutionOutcomeV1, CoreError>,
-) -> Result<VerificationExecutionOutcomeV1, CoreError> {
+) -> (
+    ResultHeader,
+    Result<(ReplayClaimV1, &'a TimelineExport), Refusal>,
+) {
     let header = ResultHeader::new(
         &preflight,
         closure
@@ -187,7 +195,7 @@ pub(crate) fn run_recorded_replay(
         fixture_digest,
     );
     let resource_limit = preflight.manifest.resource_limit;
-    let rebuilt = match (closure.timeline_export, closure.licence) {
+    let admitted = match (closure.timeline_export, closure.licence) {
         (Some(export), Some(licence)) if !licence.is_empty() => {
             let closure_digest =
                 recorded_replay_closure_digest_v1(export.artifact_digest.digest(), licence);
@@ -200,26 +208,11 @@ pub(crate) fn run_recorded_replay(
                 })
                 .and_then(|claim| admit_budget(claim, export.export, resource_limit))
                 .and_then(|claim| admit_order(claim, export.export))
-                .and_then(|claim| {
-                    rebuild_projections(
-                        projections,
-                        claim,
-                        export.export.timeline.id(),
-                        ancestry,
-                        &export.export.events,
-                    )
-                    .map(|snapshot| (claim, export.export, snapshot))
-                })
+                .map(|claim| (claim, export.export))
         }
         _ => Err(refuse_incomplete_closure(preflight)),
     };
-    match rebuilt {
-        Ok((claim, export, snapshot)) => {
-            history_stream(export.timeline.id(), &export.events, &snapshot)
-                .and_then(|actual| compare(&header, claim, export, &actual))
-        }
-        Err(refusal) => header.refuse(refusal),
-    }
+    (header, admitted)
 }
 
 /// The authoritative stream of one Timeline's recorded history.

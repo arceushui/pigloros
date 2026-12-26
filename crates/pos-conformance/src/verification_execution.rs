@@ -339,7 +339,7 @@ pub fn rebuild_projections(
     ancestry: Option<&[TimelineMeta]>,
     events: &[Event],
 ) -> Result<HashMap<String, StateRegistry>, Refusal> {
-    fold_history(projections, timeline, events, || true);
+    fold_history(projections, timeline, events, |_| true);
     fenced_snapshot(projections, timeline, ancestry).map_err(|_| missing(claim))
 }
 
@@ -360,16 +360,17 @@ pub(crate) fn fenced_snapshot(
 }
 
 /// Clear `projections` and fold `events` into it, asking `may_continue`
-/// before each Event; `false` when it said no and the fold stopped there.
+/// about each Event before it is folded; `false` when it said no and the fold
+/// stopped there.
 pub(crate) fn fold_history(
     projections: &mut ProjectionRegistry,
     timeline: TimelineId,
     events: &[Event],
-    mut may_continue: impl FnMut() -> bool,
+    mut may_continue: impl FnMut(&Event) -> bool,
 ) -> bool {
     projections.clear_state();
     for event in events {
-        if !may_continue() {
+        if !may_continue(event) {
             return false;
         }
         projections.fold_events(timeline, std::slice::from_ref(event));
