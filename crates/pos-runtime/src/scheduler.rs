@@ -123,7 +123,7 @@ mod tests {
                 cpu_reservations_us: [10; 3],
             }],
             accounting_semantics: 0,
-            execution_profile_hash: Hash::from_bytes([0x41; 32]),
+            worldcut_meter: pos_core::WorldCutMeterIdentityV1::NotInstalled,
             max_pass_wall_duration_us: 1_000,
         })
         .test_ok();

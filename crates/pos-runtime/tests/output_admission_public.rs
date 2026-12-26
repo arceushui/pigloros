@@ -342,18 +342,32 @@ fn assert_artifact_identity_rejections(source: &FixtureBinding) -> TestResult {
             kind: "configuration"
         })
     ));
+    // The closure bytes bind EPF1; the EBP1 no longer refers to it.
     let alternate_profile =
         pos_conformance::draft_execution_profile_bytes_v1("deterministic-air-gapped-v1")?;
+    assert!(validate_output_policy_artifacts_v1(
+        &source.output_policy_bytes,
+        &source.executable_budget_bytes,
+        &source.implementation_artifact,
+        &source.configuration_artifact,
+        &alternate_profile,
+        &source.retention_artifact,
+    )
+    .is_ok());
+    let mut metered = source.binding.budget().fields().clone();
+    metered.worldcut_meter =
+        pos_core::WorldCutMeterIdentityV1::MeterProfile(pos_core::Hash::from_bytes([7; 32]));
+    let metered = pos_core::ExecutableBudgetPolicyV1::new(metered)?.to_canonical_cbor();
     assert!(matches!(
         validate_output_policy_artifacts_v1(
             &source.output_policy_bytes,
-            &source.executable_budget_bytes,
+            &metered,
             &source.implementation_artifact,
             &source.configuration_artifact,
-            &alternate_profile,
+            &source.profile_artifact,
             &source.retention_artifact,
         ),
-        Err(OutputAdmissionErrorV1::ArtifactIdentityMismatch { kind: "EPF1" })
+        Err(OutputAdmissionErrorV1::ArtifactIdentityMismatch { kind: "EBP1" })
     ));
     let mut retention = source.retention_artifact.clone();
     let hash_start = retention

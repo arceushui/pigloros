@@ -20,9 +20,10 @@
 //!    the decoded retention policy, the executable-budget scalar fields and
 //!    the three fidelity budgets;
 //! 4. the CPU reservation tables (`ReservationMismatch`): every reservation
-//!    owner resolves to exactly one slot of its own roster, closures that share
-//!    an `execution_profile_hash` agree on every non-ID budget field and on
-//!    their reservation table, and the slot-keyed tables are equal across runs.
+//!    owner resolves to exactly one slot of its own roster, closures with the
+//!    same execution-profile artifact bytes agree on every non-ID budget field
+//!    and on their reservation table, and the slot-keyed tables are equal
+//!    across runs.
 //!
 //! # What is not compared
 //!
@@ -68,7 +69,7 @@ use crate::executable_budget::{ExecutableBudgetPolicyInputV1, ExecutableBudgetPo
 use crate::manifest_owner_admission::OutputPolicyClosureEnvelopeV1;
 use crate::output_policy::{OutputDeclarationV1, OutputPolicyV1};
 use crate::retention::WorldRetentionPolicyV1;
-use crate::{Hash, ManifestPluginEntryV1, ManifestPluginRosterV1, PluginId};
+use crate::{ManifestPluginEntryV1, ManifestPluginRosterV1, PluginId};
 
 /// The run a diagnostic refers to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -411,7 +412,7 @@ fn same_budget_scalars(left: &Closure<'_>, right: &Closure<'_>) -> bool {
         && left.cut_budget_family == right.cut_budget_family
         && left.max_event_bytes == right.max_event_bytes
         && left.accounting_semantics == right.accounting_semantics
-        && left.execution_profile_hash == right.execution_profile_hash
+        && left.worldcut_meter == right.worldcut_meter
         && left.max_pass_wall_duration_us == right.max_pass_wall_duration_us
 }
 
@@ -522,8 +523,8 @@ fn normalize<'a>(
     Some(table)
 }
 
-const fn profile_hash(pair: &Pair<'_>, side: ComparisonSideV1) -> Hash {
-    pair.closure(side).budget.fields().execution_profile_hash
+const fn profile_artifact<'p>(pair: &'p Pair<'_>, side: ComparisonSideV1) -> &'p [u8] {
+    pair.closure(side).members.execution_profile_artifact()
 }
 
 // Whether two closures of one execution profile agree on every non-ID budget
@@ -547,9 +548,11 @@ fn check_profile_groups(
     tables: &[Table<'_>],
 ) -> Result<(), RosterComparisonErrorV1> {
     for (index, pair) in pairs.iter().enumerate() {
-        let hash = profile_hash(pair, side);
+        let profile = profile_artifact(pair, side);
         let earlier = &pairs[..index];
-        let first = earlier.iter().position(|p| profile_hash(p, side) == hash);
+        let first = earlier
+            .iter()
+            .position(|p| profile_artifact(p, side) == profile);
         if first.is_some_and(|at| !agrees(side, pairs, tables, (at, index))) {
             let kind = ReservationMismatchKindV1::ConflictingProfile;
             return Err(reservation_error(pair.slot, Some(side), kind));
