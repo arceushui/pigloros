@@ -944,16 +944,13 @@ fn named_inputs(
         .collect())
 }
 
-/// Area A set to 250,000 micro-units from the first Tick, and `area`, at
-/// `position`, set to -750,000 from the fourth, over five Ticks. Before the
-/// fourth Tick `area` names its neighbour's outputs; from then on it names
-/// only its Intervention.
-fn a_value_set_later<B: Backend>(
-    (area, position): (SocietyArea, usize),
-    expected: [TickValues; 5],
-) -> TestResult {
-    let mut fork = fork::<B>(&scenario())?;
-    let cut = fork.history.cut;
+/// The five-Tick plan that sets area A to 250,000 micro-units from the first
+/// Tick and `area` to -750,000 from the fourth, with the digest of the latter
+/// Intervention.
+fn later_set_plan(
+    cut: FactualHeadV1,
+    area: SocietyArea,
+) -> TestResult<(CounterfactualPlanV1, [u8; 32])> {
     let first_tick = cut.tick + 1;
     let moderate = intervention_value_digest_v1(250_000);
     let opposite = intervention_value_digest_v1(-750_000);
@@ -964,7 +961,22 @@ fn a_value_set_later<B: Backend>(
         ticks: NonZeroU64::new(5).ok_or("no Ticks")?,
         ..fork_point(cut)?
     };
-    let host = host_for(society_plan_v1(&point, vec![on_a, later])?)?;
+    Ok((society_plan_v1(&point, vec![on_a, later])?, root))
+}
+
+/// Area A set to 250,000 micro-units from the first Tick, and `area`, at
+/// `position`, set to -750,000 from the fourth, over five Ticks. Before the
+/// fourth Tick `area` names its neighbour's outputs; from then on it names
+/// only its Intervention.
+fn a_value_set_later<B: Backend>(
+    (area, position): (SocietyArea, usize),
+    expected: [TickValues; 5],
+) -> TestResult<Recomputed> {
+    let mut fork = fork::<B>(&scenario())?;
+    let cut = fork.history.cut;
+    let first_tick = cut.tick + 1;
+    let (plan, root) = later_set_plan(cut, area)?;
+    let host = host_for(plan)?;
     let (recomputed, graph) = recompute(&mut fork, &host)?;
     assert_eq!(recomputed.run.failure, None);
     assert_eq!(recomputed.run.checkpoints.len(), 5);
@@ -981,13 +993,13 @@ fn a_value_set_later<B: Backend>(
     for tick in [first_tick + 3, first_tick + 4] {
         assert_eq!(named(tick, position)?, vec![root]);
     }
-    Ok(())
+    Ok(recomputed)
 }
 
 /// A value set on area B replaces its reaction, and C follows it one Tick
 /// later; a value set on area C changes no other area.
-fn a_value_set_on_b_or_c_replaces_its_reaction<B: Backend>() -> TestResult {
-    a_value_set_later::<B>(
+fn a_value_set_on_b_or_c_replaces_its_reaction<B: Backend>() -> TestResult<[Recomputed; 2]> {
+    let on_b = a_value_set_later::<B>(
         (SocietyArea::B, 1),
         [
             [0.25, 0.0, 0.0],
@@ -997,7 +1009,7 @@ fn a_value_set_on_b_or_c_replaces_its_reaction<B: Backend>() -> TestResult {
             [0.25, -0.75, -0.5625],
         ],
     )?;
-    a_value_set_later::<B>(
+    let on_c = a_value_set_later::<B>(
         (SocietyArea::C, 2),
         [
             [0.25, 0.0, 0.0],
@@ -1006,17 +1018,16 @@ fn a_value_set_on_b_or_c_replaces_its_reaction<B: Backend>() -> TestResult {
             [0.25, 0.125, -0.75],
             [0.25, 0.125, -0.75],
         ],
-    )
+    )?;
+    Ok([on_b, on_c])
 }
 
 #[test]
-fn memory_a_value_set_on_b_or_c_replaces_its_reaction() -> TestResult {
-    a_value_set_on_b_or_c_replaces_its_reaction::<MemoryStore>()
-}
-
-#[test]
-fn sqlite_a_value_set_on_b_or_c_replaces_its_reaction() -> TestResult {
-    a_value_set_on_b_or_c_replaces_its_reaction::<SqliteStore>()
+fn both_stores_reach_identical_digests_when_b_or_c_is_set() -> TestResult {
+    let memory = a_value_set_on_b_or_c_replaces_its_reaction::<MemoryStore>()?;
+    let sqlite = a_value_set_on_b_or_c_replaces_its_reaction::<SqliteStore>()?;
+    assert_eq!(memory, sqlite);
+    Ok(())
 }
 
 /// Two independent hosts, with their own stores, Event IDs and wall times,
@@ -1031,30 +1042,37 @@ fn independent_hosts_reach_identical_authoritative_digests() -> TestResult {
     Ok(())
 }
 
-/// The sealed `CFP1` bytes of the ordinary and the adversarial Fork.
+/// The sealed `CFP1` bytes of the ordinary and the adversarial Fork, and of
+/// the runs that set area B or C later.
 fn sealed_plans() -> TestResult<Vec<Vec<u8>>> {
     let cut = factual_history::<SqliteStore>(&scenario())?.cut;
-    [
+    let variants = [
         SocietyPlanVariantV1::Ordinary,
         SocietyPlanVariantV1::Adversarial,
-    ]
-    .into_iter()
-    .map(|variant| Ok(host(cut, variant)?.plan.to_canonical_cbor()?))
-    .collect()
+    ];
+    let mut plans = Vec::new();
+    for variant in variants {
+        plans.push(host(cut, variant)?.plan.to_canonical_cbor()?);
+    }
+    for area in [SocietyArea::B, SocietyArea::C] {
+        plans.push(later_set_plan(cut, area)?.0.to_canonical_cbor()?);
+    }
+    Ok(plans)
 }
 
 /// Recompute one sealed plan on this host, with its own store and registry.
 fn recompute_sealed(plan: &[u8]) -> TestResult<Recomputed> {
     let mut fork = fork::<SqliteStore>(&scenario())?;
     let host = host_for(CounterfactualPlanV1::from_canonical_cbor(plan)?)?;
+    let ticks = host.plan.horizon_tick - host.plan.first_tick + 1;
     let (recomputed, _) = recompute(&mut fork, &host)?;
+    assert_eq!(u64::try_from(recomputed.run.checkpoints.len())?, ticks);
     Ok(recomputed)
 }
 
 fn run_sealed(plan: &[u8]) -> TestResult<Authoritative> {
     let recomputed = recompute_sealed(plan)?;
     assert_eq!(recomputed.run.failure, None);
-    assert_eq!(recomputed.run.checkpoints.len(), TICKS);
     assert_eq!(recomputed.recorded_graph, recomputed.published_graph);
     let result = CounterfactualResultV1::from_canonical_cbor(&recomputed.run.result)?;
     Ok((
@@ -1134,7 +1152,9 @@ fn run_in_air_gapped_namespace(plans: &[Vec<u8>]) -> TestResult<Vec<Authoritativ
 fn compare_local_with_air_gapped() -> TestResult {
     let plans = sealed_plans()?;
     let local = run_all_sealed(&plans)?;
-    assert_ne!(local[0], local[1]);
+    for (index, run) in local.iter().enumerate() {
+        assert!(!local[index + 1..].contains(run));
+    }
     assert_eq!(run_in_air_gapped_namespace(&plans)?, local);
     Ok(())
 }
