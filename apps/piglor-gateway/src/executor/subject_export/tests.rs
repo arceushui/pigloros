@@ -2947,16 +2947,10 @@ fn hidden_state(
     (item.hidden, item.content.is_some(), answer)
 }
 
-/// Geographic evidence that reaches a pinned root, the parent of a pinned
-/// Fork, leaves the export readable; a later export pins the hidden members
-/// unavailable, and a freeze takes precedence over the evidence. `SQLite`
-/// hides the Fork by lineage, Memory only the root.
-fn check_geographic_evidence(
-    mut host: ErasureExecutionHostV1,
-    actor: EntityId,
-    root: TimelineId,
-    fork_is_hidden: bool,
-) {
+/// Geographic evidence that reaches a pinned root hides it, its pinned Fork
+/// and that Fork's own Fork, and leaves the export readable; a later export
+/// pins the three unavailable, and a freeze takes precedence over the evidence.
+fn check_geographic_evidence(mut host: ErasureExecutionHostV1, actor: EntityId, root: TimelineId) {
     append_export_event(&mut host, root, actor, "note", vec![1]);
     let fork = host
         .command_sender()
@@ -2965,6 +2959,13 @@ fn check_geographic_evidence(
         .must()
         .id();
     append_export_event(&mut host, fork, actor, "note", vec![2]);
+    let nested = host
+        .command_sender()
+        .must()
+        .fork_timeline(fork, Seq::from_u64(2), "n")
+        .must()
+        .id();
+    let timelines = [root, fork, nested];
     let admission = export_admission_of(ExportLimitsV1::SERVED);
     let before = export_ok(admit_export(
         &mut host,
@@ -2975,20 +2976,12 @@ fn check_geographic_evidence(
     admit_geography(&mut host, root, actor);
 
     let hidden = (true, false, "NotFound".to_owned());
-    let served = (false, true, String::new());
-    let fork_state = if fork_is_hidden {
-        hidden.clone()
-    } else {
-        served
-    };
-    assert_eq!(
-        hidden_state(&mut host, actor, before.export_id, root),
-        hidden
-    );
-    assert_eq!(
-        hidden_state(&mut host, actor, before.export_id, fork),
-        fork_state
-    );
+    for timeline in timelines {
+        assert_eq!(
+            hidden_state(&mut host, actor, before.export_id, timeline),
+            hidden
+        );
+    }
     let read = export_ok(read_export_page(&mut host, actor, before.export_id, None)).must();
     assert_eq!(read.lifecycle, SubjectExportLifecycleV1::Degraded);
     assert_eq!(
@@ -3003,20 +2996,21 @@ fn check_geographic_evidence(
         &admission,
     ))
     .must();
-    let available = |timeline| {
-        after
+    for timeline in timelines {
+        let pinned = after
             .claim
             .timelines
             .iter()
-            .find(|pinned| pinned.timeline_id == timeline)
-            .map(|pinned| pinned.available_at_creation)
-    };
-    assert_eq!(available(root), Some(false));
-    assert_eq!(available(fork), Some(!fork_is_hidden));
-    assert_eq!(
-        hidden_state(&mut host, actor, after.export_id, root),
-        hidden
-    );
+            .find(|pinned| pinned.timeline_id == timeline);
+        assert_eq!(
+            pinned.map(|pinned| pinned.available_at_creation),
+            Some(false)
+        );
+        assert_eq!(
+            hidden_state(&mut host, actor, after.export_id, timeline),
+            hidden
+        );
+    }
     let read = export_ok(read_export_page(&mut host, actor, after.export_id, None)).must();
     assert_eq!(read.lifecycle, SubjectExportLifecycleV1::Exported);
 
@@ -3037,7 +3031,7 @@ fn check_geographic_evidence(
 fn geographic_evidence_after_the_cut_keeps_a_memory_export_readable() {
     let actor = EntityId::new();
     let (host, root) = memory_geographic_host(actor);
-    check_geographic_evidence(host, actor, root, false);
+    check_geographic_evidence(host, actor, root);
 }
 
 #[test]
@@ -3045,7 +3039,7 @@ fn geographic_evidence_after_the_cut_keeps_a_sqlite_export_readable() {
     let directory = tempfile::tempdir().must();
     let actor = EntityId::new();
     let (host, root) = sqlite_geographic_host(&directory, actor);
-    check_geographic_evidence(host, actor, root, true);
+    check_geographic_evidence(host, actor, root);
 }
 
 fn sqlite_export_host(directory: &tempfile::TempDir) -> ErasureExecutionHostV1 {
