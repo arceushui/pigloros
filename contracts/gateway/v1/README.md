@@ -563,6 +563,18 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   `temporarily-unavailable` and `internal-safe-failure`. `retryable` says whether a new request
   with a new key may succeed; a terminal resource is never resumed. Failures after the claim
   are written to the resource and are never HTTP problems.
+- **Generation and provenance.** A `Fork`, an `Ensemble` and an `EnsembleResult` carry
+  `generation` and `provenance` in every state. `generation` is 1 plus the number of the claim's
+  members that have ended, each `complete`, `incomplete` or `failed`: a Fork goes from 1 to 2,
+  and an ensemble of `n` members from 1 to `n + 1`, one step per ended member. It never goes
+  down; after an erasure the read answers `410`. The move from `admitted` to `forking`, a
+  committed Tick, the sealing of the ensemble result and the host terminal marker do not change
+  it, so a client follows progress through `state` and `recomputed_through_tick`. An
+  `EnsembleResult` exists only once every member has ended, so its `generation` is always the
+  member count plus 1. `generation` is not `fork_generation`, the committed generation of one
+  member's Fork Timeline. `provenance` is `{digest, origin}` with `origin` `host-derived`; its
+  digest changes only when a member ends, and an `EnsembleResult` reports the digest of its
+  ensemble.
 - **Claims.** A complete Fork claims its result's `replay_claim`, "deterministic only under the
   named model, artifacts and ExecutionProfile". An `incomplete` Fork's claim is weakened by the
   engine, a `degraded` resource never claims `exact`, and an ensemble's claim is

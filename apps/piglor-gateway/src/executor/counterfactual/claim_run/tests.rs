@@ -8,8 +8,9 @@ use pos_core::{CounterfactualStoreErrorV1, ErasureHostErrorV1, ForkGenerationV1}
 use pos_runtime::counterfactual::coordinator::CounterfactualPendingCommitV1;
 
 use super::super::member_run::{
-    AdmittedV1, ForkRefusalV1, GuardFailureV1, GuardedReadV1, SuffixOutcomeV1,
+    AdmittedV1, ForkRefusalV1, GuardFailureV1, GuardedReadV1, ResumeStepRefusalV1, SuffixOutcomeV1,
 };
+use super::super::plan_rebuild::ResumeRefusalV1;
 use super::super::records::{FailureV1, ForkProvenanceV1};
 use super::*;
 
@@ -64,16 +65,18 @@ fn sealed() -> CounterfactualResultV1 {
     }
 }
 
-/// How a member double answers the two steps that decide its run.
+/// How a member double answers the steps that decide its run.
 #[derive(Clone)]
 struct Script {
     fork: Result<Ulid, ForkRefusalV1>,
+    rebuild: Result<(), ResumeStepRefusalV1>,
     suffix: Result<SuffixOutcomeV1, GuardFailureV1>,
 }
 
 fn completes() -> Script {
     Script {
         fork: Ok(timeline()),
+        rebuild: Ok(()),
         suffix: Ok(SuffixOutcomeV1::Completed(sealed())),
     }
 }
@@ -108,6 +111,10 @@ impl MemberPortsV1 for MemberDouble {
 
     async fn fork_step(&mut self) -> Result<Ulid, ForkRefusalV1> {
         self.0.fork
+    }
+
+    fn fork_child(&self) -> Option<Ulid> {
+        None
     }
 
     async fn host_poisoned(&mut self) -> bool {
@@ -149,7 +156,11 @@ impl MemberPortsV1 for MemberDouble {
         Err(GuardFailureV1::StalePin)
     }
 
-    async fn load_receipt(&mut self, _: u64) -> Result<(), GuardFailureV1> {
+    async fn rebuild_step(&mut self) -> Result<(), ResumeStepRefusalV1> {
+        self.0.rebuild
+    }
+
+    async fn load_receipt(&mut self, _: u64) -> Result<(), ResumeStepRefusalV1> {
         Ok(())
     }
 
@@ -299,8 +310,8 @@ fn failed(member: u8, timeline_id: Option<Ulid>, code: &str) -> Summary {
     )
 }
 
-fn unstarted(member: u8) -> Summary {
-    failed(member, None, "revoked")
+fn unstarted(member: u8, code: &str) -> Summary {
+    failed(member, None, code)
 }
 
 fn written(member: u8, code: &str) -> MemberResultV1 {
@@ -367,7 +378,7 @@ async fn a_revocation_ends_every_later_member_unstarted() {
                 Some(timeline()),
                 Some("revoked".to_owned())
             ),
-            unstarted(2)
+            unstarted(2, "revoked")
         ]
     );
     let expected = marker(MemberStateV1::Incomplete, Some("revoked"));
@@ -381,7 +392,10 @@ async fn a_missing_consent_before_any_commit_marks_the_claim_failed() {
     assert_eq!(store.ran, [0]);
     assert_eq!(
         summaries(&store),
-        [failed(0, None, "consent-invalid"), unstarted(1)]
+        [
+            failed(0, None, "consent-invalid"),
+            unstarted(1, "consent-invalid")
+        ]
     );
     let expected = marker(MemberStateV1::Failed, Some("consent-invalid"));
     assert_eq!(store.markers, [expected]);
@@ -429,12 +443,15 @@ async fn resumed_stop(mut store: Store, cause: ConsentStopV1, members: u8) -> St
 #[tokio::test]
 async fn a_stopped_claim_runs_no_further_member() {
     let revoked = resumed_stop(Store::default(), ConsentStopV1::Revoked, 2).await;
-    assert_eq!(summaries(&revoked), [unstarted(0), unstarted(1)]);
+    assert_eq!(
+        summaries(&revoked),
+        [unstarted(0, "revoked"), unstarted(1, "revoked")]
+    );
     let expected = marker(MemberStateV1::Failed, Some("revoked"));
     assert_eq!(revoked.markers, [expected]);
     let written = holding([written_complete(0)]);
     let missing = resumed_stop(written, ConsentStopV1::NotFound, 2).await;
-    assert_eq!(summaries(&missing), [unstarted(1)]);
+    assert_eq!(summaries(&missing), [unstarted(1, "consent-invalid")]);
     let expected = marker(MemberStateV1::Incomplete, Some("consent-invalid"));
     assert_eq!(missing.markers, [expected]);
 }
@@ -476,7 +493,7 @@ async fn a_stop_keeps_the_fork_and_generation_a_member_holds() {
         ..closed_failed(1, Some(Ulid::from(HELD)))
     };
     let never_started = MemberResultV1 {
-        failure: Some(ConsentStopV1::Revoked.failure()),
+        failure: Some(ConsentStopV1::NotFound.failure()),
         ..closed_failed(2, None)
     };
     let kept = stopped_incomplete(0, ConsentStopV1::NotFound);
@@ -517,6 +534,58 @@ async fn a_revocation_during_a_resume_keeps_the_committed_generation() {
     assert_eq!(store.results, [kept, later]);
     let expected = marker(MemberStateV1::Incomplete, Some("revoked"));
     assert_eq!(store.markers, [expected]);
+}
+
+#[tokio::test]
+async fn a_known_person_ends_every_member_as_consent_invalid() {
+    let cause = ConsentStopV1::ParticipantIsPerson;
+    let mut unstarted_claim = scripted([(0, stops_before_commit(cause))]);
+    run(&mut unstarted_claim, 2).await;
+    assert_eq!(
+        summaries(&unstarted_claim),
+        [
+            failed(0, None, "consent-invalid"),
+            unstarted(1, "consent-invalid")
+        ]
+    );
+    let expected = marker(MemberStateV1::Failed, Some("consent-invalid"));
+    assert_eq!(unstarted_claim.markers, [expected]);
+
+    let mut held = resumed_stop(holding_children(), cause, 3).await;
+    let kept = summaries(&held);
+    assert_eq!(
+        kept,
+        [
+            (
+                0,
+                MemberStateV1::Incomplete,
+                Some(timeline()),
+                Some("consent-invalid".to_owned())
+            ),
+            failed(1, Some(Ulid::from(HELD)), "consent-invalid"),
+            unstarted(2, "consent-invalid"),
+        ]
+    );
+    let expected = marker(MemberStateV1::Incomplete, Some("consent-invalid"));
+    assert_eq!(held.markers.pop(), Some(expected));
+}
+
+/// Every member of the claim ended for a known person and no marker was
+/// written.
+#[tokio::test]
+async fn a_known_person_stop_survives_a_room_read_that_fails_for_now() {
+    let refused = (0..4).map(|_| Err(WriteRefusalV1::Refused)).collect();
+    let mut waiting = Store {
+        stops: refused,
+        ..holding([written(0, "consent-invalid")])
+    };
+    assert_eq!(run(&mut waiting, 1).await.0, ClaimOutcomeV1::Unread);
+    assert!(waiting.markers.is_empty());
+
+    let ended = holding([written(0, "consent-invalid")]);
+    let ended = resumed_stop(ended, ConsentStopV1::ParticipantIsPerson, 1).await;
+    let expected = marker(MemberStateV1::Failed, Some("consent-invalid"));
+    assert_eq!(ended.markers, [expected]);
 }
 
 fn losing_a_record(stop: Option<ConsentStopV1>) -> Store {
@@ -746,6 +815,54 @@ async fn a_stale_poisoned_or_held_member_writes_nothing() {
         stopped(refused_fork(ForkRefusalV1::Guard(GuardFailureV1::Held))).await,
         ClaimOutcomeV1::PoisonedStopped
     );
+}
+
+/// Run a claim whose committed member 0 answers its rebuild with `refusal`.
+async fn resumed_refusal(refusal: ResumeRefusalV1) -> (ClaimOutcomeV1, Store) {
+    let script = Script {
+        rebuild: Err(ResumeStepRefusalV1::Read(refusal)),
+        ..completes()
+    };
+    let mut store = Store {
+        held: BTreeMap::from([(0, committed(3))]),
+        ..scripted([(0, script)])
+    };
+    let (outcome, _) = run(&mut store, 2).await;
+    assert_eq!(store.ran, [0]);
+    assert!(store.results.is_empty());
+    (outcome, store)
+}
+
+#[tokio::test]
+async fn a_resumed_member_that_ends_the_claim_leaves_the_marker_only() {
+    let cases = [
+        (ClaimEndV1::InputDeleted, "input-deleted"),
+        (ClaimEndV1::Corrupt, "internal-safe-failure"),
+    ];
+    for (end, code) in cases {
+        let (outcome, store) = resumed_refusal(ResumeRefusalV1::Claim(end)).await;
+        assert_eq!(outcome, ClaimOutcomeV1::Marked);
+        assert_eq!(store.markers, [marker(MemberStateV1::Failed, Some(code))]);
+    }
+}
+
+#[tokio::test]
+async fn a_resumed_member_that_cannot_be_read_leaves_the_claim_unread() {
+    let (outcome, store) = resumed_refusal(ResumeRefusalV1::Unread).await;
+    assert_eq!(outcome, ClaimOutcomeV1::Unread);
+    assert!(store.markers.is_empty());
+}
+
+#[tokio::test]
+async fn an_uncommitted_member_keeps_its_fork_timeline_when_it_stops_early() {
+    let timeline_id = Ulid::from(HELD);
+    let mut store = Store {
+        held: BTreeMap::from([(0, HeldMemberV1::Uncommitted { timeline_id })]),
+        ..scripted([(0, fails())])
+    };
+    run(&mut store, 1).await;
+    let expected = failed(0, Some(timeline_id), "counterfactual-incomplete");
+    assert_eq!(summaries(&store), [expected]);
 }
 
 fn committed(tick: u64) -> HeldMemberV1 {

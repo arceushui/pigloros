@@ -115,8 +115,8 @@ pub use adapter::{
 };
 pub use authorized_pass::{AuthorizedDriverViewV1, AuthorizedViewAuthorityV1};
 pub use catalogue::{
-    HostCatalogueEntryV1, InstalledPluginFactoryV1, InstalledPluginProductV1, NoActionApproverV1,
-    EMPTY_CONFIGURATION_DETAILS_V1,
+    CatalogueDriverV1, HostCatalogueEntryV1, InstalledPluginFactoryV1, InstalledPluginProductV1,
+    NoActionApproverV1, PluginRunInputsV1, EMPTY_CONFIGURATION_DETAILS_V1,
 };
 pub use fallback_swap::FallbackSwapRefusalV1;
 pub use human_admission::{
@@ -6458,7 +6458,16 @@ mod tests {
         details: Vec<u8>,
         declares_reducer: bool,
         supplies_reducer: bool,
+        /// Whether the Plugin declares a Driver, and whether one is supplied.
+        driver: (bool, bool),
         builds: std::cell::Cell<usize>,
+    }
+
+    fn run_inputs(configuration: &CatalogueFixtureConfiguration) -> PluginRunInputsV1 {
+        PluginRunInputsV1 {
+            plugin_id: configuration.plugin_id,
+            ..PluginRunInputsV1::unstepped()
+        }
     }
 
     fn catalogue_configuration(
@@ -6470,6 +6479,7 @@ mod tests {
             details: details.to_vec(),
             declares_reducer: false,
             supplies_reducer: false,
+            driver: (false, false),
             builds: std::cell::Cell::new(0),
         }
     }
@@ -6498,6 +6508,7 @@ mod tests {
 
         fn build(
             configuration: &CatalogueFixtureConfiguration,
+            inputs: &PluginRunInputsV1,
         ) -> InstalledPluginProductV1<Self, MockActionApprover> {
             configuration.builds.set(configuration.builds.get() + 1);
             let reducer: Option<Box<dyn Reducer>> = if configuration.supplies_reducer {
@@ -6507,16 +6518,21 @@ mod tests {
             };
             InstalledPluginProductV1 {
                 plugin: Self {
-                    id: configuration.plugin_id,
+                    id: inputs.plugin_id,
                     name: "catalogue-fixture",
                     cap: Capability {
                         owned_event_types: vec![Kind::new("world.action.v1")],
+                        has_driver: configuration.driver.0,
                         has_reducer: configuration.declares_reducer,
                         ..Capability::default()
                     },
                 },
                 reducer,
-                approver: MockActionApprover,
+                driver: configuration
+                    .driver
+                    .1
+                    .then(|| CatalogueDriverV1::new(NoopDriver)),
+                approver: Some(MockActionApprover),
             }
         }
     }
@@ -6599,7 +6615,12 @@ mod tests {
         let configuration = catalogue_configuration(PluginId::new(), &[]);
         let mut registry = gated_registry();
         assert!(matches!(
-            registry.register_from_host_catalogue_entry(&selected, &configuration, "live-local-v1"),
+            registry.register_from_host_catalogue_entry(
+                &selected,
+                &configuration,
+                &run_inputs(&configuration),
+                "live-local-v1"
+            ),
             Err(RuntimeError::OutputAdmission(
                 crate::OutputAdmissionErrorV1::PluginMismatch
             ))
@@ -6608,6 +6629,7 @@ mod tests {
             registry.register_host_catalogue_fixture(
                 &selected,
                 &configuration,
+                &run_inputs(&configuration),
                 "deterministic-local-v1"
             ),
             Err(RuntimeError::OutputAdmission(
@@ -6628,6 +6650,7 @@ mod tests {
             .register_host_catalogue_fixture(
                 &fixture_catalogue_entry(),
                 &configuration,
+                &run_inputs(&configuration),
                 "deterministic-local-v1",
             )
             .test_ok();
@@ -6661,6 +6684,7 @@ mod tests {
             registry.register_host_catalogue_fixture(
                 &fixture_catalogue_entry(),
                 &configuration,
+                &run_inputs(&configuration),
                 "deterministic-local-v1"
             ),
             Err(RuntimeError::OutputAdmission(
@@ -6702,7 +6726,7 @@ mod tests {
         let bundle = seal_catalogue_bundle(
             "deterministic-local-v1",
             &fixture_catalogue_entry(),
-            &configuration,
+            (&configuration, &run_inputs(&configuration)),
             CatalogueEvidenceV1::Generated,
         )
         .test_ok();
@@ -6710,7 +6734,7 @@ mod tests {
         let foreign = seal_catalogue_bundle(
             "deterministic-local-v1",
             &fixture_catalogue_entry(),
-            &foreign_configuration,
+            (&foreign_configuration, &run_inputs(&foreign_configuration)),
             CatalogueEvidenceV1::Generated,
         )
         .test_ok();
@@ -6745,11 +6769,19 @@ mod tests {
         let undeclared = Kind::new("world.undeclared.v1");
         assert_eq!(
             CatalogueLinksV1 {
-                route: &undeclared,
+                route: Some(&undeclared),
                 ..links
             }
             .validate(),
             identity("declaration")
+        );
+        assert_eq!(
+            CatalogueLinksV1 {
+                route: None,
+                ..links
+            }
+            .validate(),
+            Ok(())
         );
         assert_eq!(
             CatalogueLinksV1 {
@@ -6822,6 +6854,7 @@ mod tests {
             .register_host_catalogue_fixture(
                 &fixture_catalogue_entry(),
                 &configuration,
+                &run_inputs(&configuration),
                 "deterministic-local-v1",
             )
             .test_ok();
@@ -6868,6 +6901,7 @@ mod tests {
                 registry.register_host_catalogue_fixture(
                     &fixture_catalogue_entry(),
                     &reducer_catalogue_configuration(declares_reducer, supplies_reducer),
+                    &PluginRunInputsV1::unstepped(),
                     "deterministic-local-v1",
                 ),
                 Err(RuntimeError::CapabilityMismatch { .. })
@@ -6890,6 +6924,40 @@ mod tests {
         assert_eq!(registry.schemas.len(), schemas_before);
         assert!(registry.approver_map.is_empty());
         assert_eq!(owned_policy_digests(&registry), policies_before);
+    }
+
+    #[test]
+    fn catalogue_wires_a_driver_exactly_when_the_plugin_declares_one() {
+        let mut registry = gated_registry();
+        for driver in [(true, false), (false, true)] {
+            let configuration = CatalogueFixtureConfiguration {
+                driver,
+                ..catalogue_configuration(PluginId::new(), &[])
+            };
+            assert!(matches!(
+                registry.register_host_catalogue_fixture(
+                    &fixture_catalogue_entry(),
+                    &configuration,
+                    &run_inputs(&configuration),
+                    "deterministic-local-v1",
+                ),
+                Err(RuntimeError::CapabilityMismatch { .. })
+            ));
+            assert!(registry.is_empty());
+        }
+        let configuration = CatalogueFixtureConfiguration {
+            driver: (true, true),
+            ..catalogue_configuration(PluginId::new(), &[])
+        };
+        registry
+            .register_host_catalogue_fixture(
+                &fixture_catalogue_entry(),
+                &configuration,
+                &run_inputs(&configuration),
+                "deterministic-local-v1",
+            )
+            .test_ok();
+        assert_eq!(registry.driver_count(), 1);
     }
 
     #[test]
@@ -6918,6 +6986,7 @@ mod tests {
             .register_host_catalogue_fixture(
                 &fixture_catalogue_entry(),
                 &configuration,
+                &run_inputs(&configuration),
                 "deterministic-local-v1",
             )
             .test_ok();
@@ -6938,6 +7007,7 @@ mod tests {
             registry.register_host_catalogue_fixture(
                 &fixture_catalogue_entry(),
                 &configuration,
+                &run_inputs(&configuration),
                 "deterministic-local-v1"
             ),
             Err(RuntimeError::DuplicatePlugin { .. })
@@ -6971,6 +7041,7 @@ mod tests {
             .register_host_catalogue_fixture(
                 &fixture_catalogue_entry(),
                 &configuration,
+                &run_inputs(&configuration),
                 "deterministic-local-v1",
             )
             .test_ok();
@@ -6987,6 +7058,7 @@ mod tests {
             registry.register_host_catalogue_fixture(
                 &fixture_catalogue_entry(),
                 &configuration,
+                &run_inputs(&configuration),
                 "deterministic-local-v1"
             ),
             Err(RuntimeError::DuplicatePlugin { .. })
@@ -7015,6 +7087,7 @@ mod tests {
                 .register_host_catalogue_fixture(
                     &fixture_catalogue_entry(),
                     &catalogue_configuration(PluginId::new(), details),
+                    &PluginRunInputsV1::unstepped(),
                     "deterministic-local-v1",
                 )
                 .test_ok();
