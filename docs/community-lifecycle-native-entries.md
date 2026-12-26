@@ -12,7 +12,7 @@ every production path is protected.
 | `crates/pos-store/src/sqlite.rs`, `SqliteStore::open_connections` | Crate-internal `sqlite::open_ordinary_filename`; `open`, `open_read_only`, `open_with_hasher`, `open_with_clock`, Memory SQLite wrappers | The shared factory checks the filename before each connection; callers configure/schema-initialize only afterward |
 | Same file, `open_writer_reservation_connection` | A second read-write connection for a read-only store | Independent filename check before this native edge; forbidden entirely in the qualified one-connection factory |
 | `crates/pos-store/src/trusted_clock/sqlite.rs`, `connect` | Separate trusted-clock reservation/guard connections, including reopen and maintenance | Check filename before native open; the protected composition must use its own same-context clock operations |
-| `crates/pos-store/src/trust_policy_registry.rs`, `open_connection` | Independent deployment TPS1 policy database for `open_current` and explicit provisioning | Check literal path before native open; `create_state_file` also checks before creating a provisioning file |
+| `crates/pos-store/src/trust_policy_registry.rs`, `open_connection` and `write_genesis` | Independent deployment TPS1 policy database: `open_connection` for `open_current` and to switch a new store to WAL; `write_genesis` writes the staged provisioning file | Both open through `sqlite::open_database_path`, which checks the path before the native open; `publish_new_state` checks the target path before creating its private staging directory, and `sqlite::create_private_database_file` checks the staged file before creating it |
 | `apps/piglor-ledger/src/key_output.rs`, `bind_owned_secret_key` | `OwnedKeyBindingPaths::open_database`, independent ledger signing-key binding database | Shared path construction checks the database before resolving/reading the key; database opening follows key identity verification |
 | Same file, `require_owned_secret_key_binding` | The same private path pair and opener before managed signing-key deletion | The same database check precedes key-path resolution and native open |
 
@@ -24,7 +24,8 @@ The crate-internal factories in `crates/pos-store/src/sqlite.rs` own the store's
 ordinary native opening and private provisioning-file creation effects. The filename factory is
 shared by the main store, the secondary writer-reservation connection and the
 trusted-clock adapter. The deployment policy registry uses its literal/native
-path factory and create-new, mode-`0600` provisioning operation. Every factory
+path factory. It provisions a create-new, mode-`0600` file in a private staging
+directory and then hard-links it to the target. Every factory
 performs its own namespace refusal before its effect; the secondary connection
 does not reuse a stale outer check. Error classification stays with the adapter.
 These factories live with the existing `sqlite` adapter and have crate-only
