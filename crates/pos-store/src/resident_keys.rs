@@ -43,6 +43,8 @@ const WITHDRAWN: u8 = 8;
 const REPEAT: u8 = 9;
 /// Key ids whose rows are erased, so none is accepted again.
 const ERASED_KEY: u8 = 10;
+/// The key id last assigned for a grant, by grant.
+pub(crate) const GRANT_KEY: u8 = 11;
 
 /// The last time that a clock reading counts: the end of the year 9999.
 const LAST_READING: WallTime = WallTime::from_micros(253_402_300_799_999_999);
@@ -146,13 +148,16 @@ fn grant_key(grant: ResidentGrantRefV1) -> Vec<u8> {
     .concat()
 }
 
-/// Whether `row` is a memory key of `grant` that is not destroyed.
-fn serves(row: &ResidentKeyRowV1, grant: ResidentGrantRefV1) -> bool {
-    row.state != ResidentKeyStateV1::Destroyed
-        && row
-            .assignment
-            .grant()
-            .is_some_and(|(served, _)| served == grant)
+/// Whether the key last assigned for `grant` has a row that is not destroyed.
+fn has_live_key(records: &impl ResidentRecordsV1, grant: ResidentGrantRefV1) -> Outcome<bool> {
+    let Some(latest) = records.value(GRANT_KEY, &grant_key(grant))? else {
+        return Ok(false);
+    };
+    let key_id = <[u8; 16]>::try_from(latest)
+        .ok()
+        .ok_or(ResidentKeyStoreErrorV1::Damaged)?;
+    key_row(records, key_id)
+        .map(|row| row.is_some_and(|row| row.state != ResidentKeyStateV1::Destroyed))
 }
 
 pub(crate) fn assign(
@@ -176,7 +181,7 @@ pub(crate) fn assign(
         if has(records, GRANT_ENDING, &grant_key(grant))? {
             return Err(ResidentKeyStoreErrorV1::GrantEnded);
         }
-        if key_rows(records)?.iter().any(|row| serves(row, grant)) {
+        if has_live_key(records, grant)? {
             return Err(ResidentKeyStoreErrorV1::GrantHasKey);
         }
     }
@@ -195,7 +200,10 @@ pub(crate) fn assign(
         reason: None,
         highest_time_read,
     };
-    save(records, KEY, &key_id, &row)
+    save(records, KEY, &key_id, &row)?;
+    assignment.grant().map_or(Ok(()), |(grant, _)| {
+        records.put(GRANT_KEY, &grant_key(grant), &key_id)
+    })
 }
 
 /// The row of a key that the port may change on its own.
@@ -347,6 +355,13 @@ pub(crate) fn erase(records: &mut impl ResidentRecordsV1, key_id: [u8; 16]) -> O
         return Err(ResidentKeyStoreErrorV1::NotDestroyed);
     }
     records.remove(KEY, &key_id)?;
+    if let Some((grant, _)) = row.assignment.grant() {
+        let of_grant = grant_key(grant);
+        // A later key of the grant keeps its record.
+        if records.value(GRANT_KEY, &of_grant)?.as_deref() == Some(key_id.as_slice()) {
+            records.remove(GRANT_KEY, &of_grant)?;
+        }
+    }
     records.put(ERASED_KEY, &key_id, &key_id)
 }
 
