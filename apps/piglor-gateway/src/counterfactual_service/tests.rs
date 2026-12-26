@@ -438,3 +438,24 @@ async fn the_worker_ends_once_the_store_is_closed() {
     assert!(matches!(ended, Ok(Ok(()))));
     drop(gateway);
 }
+
+#[tokio::test]
+async fn waking_the_worker_leaves_it_a_permit() {
+    let state = CounterfactualStateV1::default();
+    state.wake_worker();
+    let woken = tokio::time::timeout(WAIT, state.wake.notified()).await;
+    assert!(woken.is_ok());
+}
+
+#[tokio::test]
+async fn the_start_records_whether_a_claim_can_be_worked() {
+    for local in [false, true] {
+        let gateway = harness(open_host(StoreConfig::Memory));
+        assert!(!gateway.counterfactual.composed());
+        let worker = must(start(&gateway, local, Arc::default()).await);
+        assert_eq!(gateway.counterfactual.composed(), local);
+        worker.stop().await;
+        must(gateway.shutdown().await);
+        drop(gateway);
+    }
+}

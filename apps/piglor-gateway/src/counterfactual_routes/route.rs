@@ -79,51 +79,64 @@ fn quota_problem(refusal: QuotaRefusalV1) -> Response {
 
 /// The problem of one refused counterfactual operation.
 fn counterfactual_problem(error: CounterfactualErrorV1) -> Response {
-    use ProblemCodeV1 as Code;
     match error {
         CounterfactualErrorV1::Gateway(error) => error.into_response(),
         CounterfactualErrorV1::Preview(error) => preview_problem(error),
         CounterfactualErrorV1::Quota(refusal) => quota_problem(refusal),
-        CounterfactualErrorV1::Internal => preview_internal_failure(),
+        CounterfactualErrorV1::Rejected(detail) => problem(
+            ProblemCodeV1::AdmissionRejected,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            detail,
+        ),
         CounterfactualErrorV1::NotFound => GatewayError::ResourceUnavailable.into_response(),
-        CounterfactualErrorV1::NotComposed => problem(
+        CounterfactualErrorV1::Unavailable => unavailable(),
+        other => fixed_problem(&other),
+    }
+}
+
+/// The retryable `503` of a store that cannot answer now.
+fn unavailable() -> Response {
+    ProblemV1::new(
+        ProblemCodeV1::TemporarilyUnavailable,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the counterfactual store cannot answer now",
+    )
+    .retryable()
+    .into_response()
+}
+
+/// The problem of a refusal with a fixed text; any other failure is internal.
+fn fixed_problem(error: &CounterfactualErrorV1) -> Response {
+    use ProblemCodeV1 as Code;
+    let (code, status, detail) = match error {
+        CounterfactualErrorV1::NotComposed => (
             Code::TemporarilyUnavailable,
             StatusCode::SERVICE_UNAVAILABLE,
             "the Gateway runs no counterfactual composition",
         ),
-        CounterfactualErrorV1::Unavailable => ProblemV1::new(
-            Code::TemporarilyUnavailable,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "the counterfactual store cannot answer now",
-        )
-        .retryable()
-        .into_response(),
-        CounterfactualErrorV1::Deleted => problem(
+        CounterfactualErrorV1::Deleted => (
             Code::Deleted,
             StatusCode::GONE,
             "an input of the resource was erased",
         ),
-        CounterfactualErrorV1::Revoked => problem(
+        CounterfactualErrorV1::Revoked => (
             Code::Revoked,
             StatusCode::FORBIDDEN,
             "a consent of the resource was revoked",
         ),
-        CounterfactualErrorV1::IdempotencyConflict => problem(
+        CounterfactualErrorV1::IdempotencyConflict => (
             Code::IdempotencyConflict,
             StatusCode::CONFLICT,
             "the Idempotency-Key was used for a different request",
         ),
-        CounterfactualErrorV1::IncompatibleProfile => problem(
+        CounterfactualErrorV1::IncompatibleProfile => (
             Code::IncompatibleProfile,
             StatusCode::CONFLICT,
             "the profile is not installed for this room",
         ),
-        CounterfactualErrorV1::Rejected(detail) => problem(
-            Code::AdmissionRejected,
-            StatusCode::UNPROCESSABLE_ENTITY,
-            detail,
-        ),
-    }
+        _ => return preview_internal_failure(),
+    };
+    problem(code, status, detail)
 }
 
 /// Admit on a task that owns the permit, so a dropped request never releases

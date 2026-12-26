@@ -14,7 +14,7 @@ use super::{
     commit::{
         commit_request, horizon_of, load_commit_sources, pinned_authority, AdmittedInputsV1,
         CommitCommandV1, CommitErrorV1, CommitInputsV1, CommitLimitsV1, CommitRequestV1,
-        CommitSourcesErrorV1, CommitStateV1, CommittedClaimV1, MemberPlanner,
+        CommitSourcesErrorV1, CommitSourcesV1, CommitStateV1, CommittedClaimV1, MemberPlanner,
     },
     host_inputs::authority::{target_is_intervenable, DeclaredTargetsV1, RoomScopeV1},
     records::{ConditionV1, ConsentRefsV1, InterventionRequestV1, ParentCutV1, RoomRevisionRefV1},
@@ -316,6 +316,40 @@ const fn room_ref(reference: &PreviewRevisionRefV1) -> RoomRevisionRefV1 {
     }
 }
 
+/// What the preview and its factual cut bind.
+struct BoundCutV1 {
+    room: RoomRevisionRefV1,
+    mode_profile_digest: [u8; 32],
+    parent_cut_tick: u64,
+}
+
+/// Check the composition, the declared fields and every plan, and answer what
+/// the plans are derived from.
+fn bound_inputs(
+    admission: &AdmissionV1,
+    request: &CommitRequestV1,
+    sources: &CommitSourcesV1,
+    bound: BoundCutV1,
+) -> Result<AdmittedInputsV1, AdmissionErrorV1> {
+    check_shape(request, admission.installed.tick_events)?;
+    let composition = admission.installed.bindings.plugin_composition_digest;
+    if composition != sources.room.plugin_composition_hash {
+        return Err(AdmissionErrorV1::IncompatibleProfile);
+    }
+    let schema_ids = member_schemas(&member_interventions(request), &admission.installed.targets)?;
+    let inputs = AdmittedInputsV1 {
+        bindings: PlanBindingsV1 {
+            parent_cut_tick: bound.parent_cut_tick,
+            ..sources.bind(request.parent_cut(), admission.installed.bindings.clone())
+        },
+        room: bound.room,
+        mode_profile_digest: bound.mode_profile_digest,
+        schema_ids,
+    };
+    check_plans(admission, request, &inputs, &sources.room.scope)?;
+    Ok(inputs)
+}
+
 /// Check a new request against the profile gate, its preview and parent cut,
 /// and its Interventions.
 ///
@@ -334,22 +368,12 @@ pub fn admit_request(
     let room = room_ref(&claimed.claim.request.scenario_room);
     let sources =
         load_commit_sources(host, &room, request.parent_cut()).map_err(sources_refusal)?;
-    check_shape(request, admission.installed.tick_events)?;
-    let composition = admission.installed.bindings.plugin_composition_digest;
-    if composition != sources.room.plugin_composition_hash {
-        return Err(AdmissionErrorV1::IncompatibleProfile);
-    }
-    let schema_ids = member_schemas(&member_interventions(request), &admission.installed.targets)?;
-    let inputs = AdmittedInputsV1 {
-        bindings: PlanBindingsV1 {
-            parent_cut_tick,
-            ..sources.bind(request.parent_cut(), admission.installed.bindings.clone())
-        },
+    let bound = BoundCutV1 {
         room,
         mode_profile_digest,
-        schema_ids,
+        parent_cut_tick,
     };
-    check_plans(admission, request, &inputs, &sources.room.scope)?;
+    let inputs = bound_inputs(admission, request, &sources, bound)?;
     Ok(AdmittedRequestV1 {
         inputs,
         room_consent,
