@@ -39,8 +39,8 @@ use pos_core::{
     subject_exports_timeline, ArtifactRedactionStateV1, CanonicalBytes, ConsentAuthorityErrorV1,
     CoreError, EntityId, ErasureHostErrorV1, Event, EventDraft, EventId, GatewayModeBindingErrorV1,
     GatewayModeBindingHistoryEntryV1, GatewayModeBindingPortV1, GatewayModeBindingRecordV1,
-    GatewayRevisionErrorV1, GatewayRevisionKeyV1, GatewayRevisionPortV1, Hash,
-    HostTimelineScopeRowV1, Kind, Seq, TimelineId, TimelineMeta,
+    GatewayRevisionErrorV1, GatewayRevisionKeyV1, GatewayRevisionPortV1, HostTimelineScopeRowV1,
+    Kind, Seq, TimelineId, TimelineMeta,
 };
 use pos_runtime::{
     decode_export_claim_v1, encode_export_claim_v1, encode_export_events_member_v1,
@@ -904,7 +904,7 @@ const fn frozen_export_member(timeline: TimelineId) -> BuiltExportMemberV1 {
 
 /// The member of `meta` from the Events `read` found.
 ///
-/// An encoder refusal is the member's size: `EXE1` refuses only a member
+/// An encoder refusal is the member's size: `EXE2` refuses only a member
 /// over 8 MiB, because the rows the export computes are always disclosable.
 fn export_events_member(
     meta: &TimelineMeta,
@@ -916,14 +916,13 @@ fn export_events_member(
     export_event_rows_v1(&read.events, local_head, actor)
         .ok()
         .ok_or(ExportBuildErrorV1::Internal)
-        .and_then(|rows| export_rows_member(meta, actor, read.parent_fork_hash, rows, limits))
+        .and_then(|rows| export_rows_member(meta, actor, rows, limits))
 }
 
-/// The member of `meta` holding `rows`, with the chain hash of its Fork point.
+/// The member of `meta` holding `rows`, with its Fork point.
 fn export_rows_member(
     meta: &TimelineMeta,
     actor: EntityId,
-    parent_fork_hash: Option<Hash>,
     rows: Vec<ExportEventRowV1>,
     limits: &ExportLimitsV1,
 ) -> BuildResult<BuiltExportMemberV1> {
@@ -933,14 +932,10 @@ fn export_rows_member(
     let member = ExportEventsMemberV1 {
         timeline_id: meta.id,
         actor_owned: meta.owner == Some(actor),
-        fork: meta
-            .fork_point
-            .zip(parent_fork_hash)
-            .map(|((parent, fork_seq), hash)| ExportForkPointV1 {
-                parent,
-                fork_seq: fork_seq.as_u64(),
-                parent_fork_hash: *hash.as_bytes(),
-            }),
+        fork: meta.fork_point.map(|(parent, fork_seq)| ExportForkPointV1 {
+            parent,
+            fork_seq: fork_seq.as_u64(),
+        }),
         rows,
     };
     let fact = if withheld {

@@ -1,8 +1,8 @@
 //! The ADR-142 S1 host export reads, on a real host over a Memory store.
 //!
 //! The expected costs, sequences and payloads are literal values of the
-//! fixtures below; the parent chain hash is read straight from the owned
-//! store, never through the read under test.
+//! fixtures below; a chain hash is read straight from the owned store, never
+//! through the read under test.
 
 use std::time::{Duration, Instant};
 
@@ -110,7 +110,6 @@ fn a_root_member_reads_its_own_events_and_charges_each_one() {
     let member = ok(read(&mut host, &meta, 3, &mut budget));
     assert_eq!(sequences(&member.events), [1, 2, 3]);
     assert_eq!(payloads(&member.events), [1, 2, 3]);
-    assert_eq!(member.parent_fork_hash, None);
     assert_eq!(budget.remaining_read_bytes, 1_000 - 3 * FIXTURE_COST);
 }
 
@@ -123,12 +122,6 @@ fn a_fork_member_reads_only_its_own_segment_renumbered_from_one() {
     let member = ok(read(&mut host, &child, 2, &mut budget));
     assert_eq!(sequences(&member.events), [1, 2]);
     assert_eq!(payloads(&member.events), [7, 8]);
-    let expected = stored_chain_hash(&mut host, parent.id, 2);
-    assert_eq!(member.parent_fork_hash, Some(expected));
-    assert_ne!(
-        Some(stored_chain_hash(&mut host, parent.id, 3)),
-        Some(expected)
-    );
     assert_eq!(budget.remaining_read_bytes, 1_000 - 2 * FIXTURE_COST);
 }
 
@@ -148,15 +141,13 @@ fn a_member_of_257_events_reads_in_two_chunks() {
 }
 
 #[test]
-fn a_member_with_head_zero_reads_no_event_but_its_parent_hash() {
+fn a_fork_member_with_head_zero_reads_no_event() {
     let mut host = host();
     let parent = root(&mut host, &drafts(1, 2));
     let child = fork(&mut host, parent.id, 1, &[]);
     let mut budget = budget(5);
     let member = ok(read(&mut host, &child, 0, &mut budget));
     assert!(member.events.is_empty());
-    let expected = stored_chain_hash(&mut host, parent.id, 1);
-    assert_eq!(member.parent_fork_hash, Some(expected));
     assert_eq!(budget.remaining_read_bytes, 5);
 }
 
@@ -192,8 +183,8 @@ fn expired_budget(remaining_read_bytes: u64) -> ExportReadBudgetV1 {
     }
 }
 
-/// A root reads no parent hash, so only the chunk's own check can stop it:
-/// the chunk is charged before its deadline check.
+/// Only the chunk's own check can stop a member read: the chunk is charged
+/// before its deadline check.
 #[test]
 fn a_passed_deadline_stops_a_root_after_its_first_chunk() {
     let mut host = host();
@@ -208,17 +199,14 @@ fn a_passed_deadline_stops_a_root_after_its_first_chunk() {
     assert_eq!(read(&mut host, &meta, 0, &mut empty).map(|_| ()), Ok(()));
 }
 
-/// A Fork of head 0 reads no chunk, so only the parent-hash check stops it.
+/// A Fork of head 0 reads no chunk and no parent hash, so it checks nothing.
 #[test]
-fn a_passed_deadline_stops_a_fork_after_its_parent_hash() {
+fn a_fork_of_head_zero_checks_no_deadline() {
     let mut host = host();
     let parent = root(&mut host, &drafts(1, 2));
     let child = fork(&mut host, parent.id, 1, &[]);
     let mut budget = expired_budget(1_000);
-    assert_eq!(
-        read(&mut host, &child, 0, &mut budget),
-        Err(ExportReadErrorV1::DeadlineExceeded)
-    );
+    assert_eq!(read(&mut host, &child, 0, &mut budget).map(|_| ()), Ok(()));
     assert_eq!(budget.remaining_read_bytes, 1_000);
 }
 
@@ -244,23 +232,15 @@ fn a_frozen_member_or_parent_answers_access_frozen() {
     let child = fork(&mut host, parent.id, 1, &drafts(5, 1));
     host.freeze_timeline_for_test(parent.id);
     assert_eq!(read(&mut host, &child, 1, &mut budget(1_000)), frozen);
+    assert_eq!(read(&mut host, &child, 0, &mut budget(1_000)), frozen);
 }
 
 #[test]
-fn a_store_read_error_and_a_missing_parent_are_host_errors() {
+fn a_store_read_error_is_a_host_error() {
     let mut host = host();
     let meta = root(&mut host, &[draft(vec![0; 262_145])]);
     let failed = Err(ExportReadErrorV1::Host(ErasureHostErrorV1::AdapterFailure));
     assert_eq!(read(&mut host, &meta, 1, &mut budget(u64::MAX)), failed);
-    let orphan = TimelineMeta {
-        fork_point: Some((TimelineId::new(), Seq::from_u64(1))),
-        ..meta
-    };
-    let missing = read(&mut host, &orphan, 0, &mut budget(1));
-    assert!(
-        matches!(missing, Err(ExportReadErrorV1::Host(_))),
-        "{missing:?}"
-    );
 }
 
 #[test]
