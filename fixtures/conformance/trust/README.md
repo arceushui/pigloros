@@ -133,8 +133,9 @@ epoch after it.
 
 `--revoked-key-id erasure-bundle/NAME` revokes that bundle root in the new record, and every later
 record keeps the revocation. `NAME` must be a bundle root of the `--previous` record; any other
-name is refused. Once the record is installed, the Local erasure loader refuses every
-bundle the root signed. The root stays in the record, so its key cannot come back under another
+name is refused. The revocation takes effect only after you
+[install the record](../../../apps/piglor-gateway/README.md#trust-policy-operations) and restart the
+Gateway; the Local erasure loader then refuses every bundle the root signed. The root stays in the record, so its key cannot come back under another
 name, and `--bundle-root` cannot name the revoked key id. To replace the key, make a new one and add
 its root under a new name, in the same record:
 
