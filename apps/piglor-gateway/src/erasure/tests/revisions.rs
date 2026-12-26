@@ -880,6 +880,29 @@ async fn assert_changed_commitments(
     assert_unavailable_manifest(&manifest)
 }
 
+/// The index of the frozen Timeline member answers `403 deleted`.
+async fn assert_timeline_member_deleted(served: &Served, actor: EntityId, id: &str) -> TestResult {
+    let uri = format!("/v1/me/exports/{id}/members/1");
+    let answer = served.send("GET", &uri, actor, None, None).await?;
+    assert_eq!(
+        answer.problem()?,
+        (StatusCode::FORBIDDEN, "deleted".to_owned(), false)
+    );
+    Ok(())
+}
+
+/// The erasure `projection` names classes and none of them is an export
+/// class.
+fn assert_no_export_class(projection: &Value) -> TestResult {
+    let names = class_names(projection)?;
+    assert!(!names.is_empty(), "{projection}");
+    assert!(
+        names.iter().all(|name| !name.contains("export")),
+        "{projection}"
+    );
+    Ok(())
+}
+
 /// Erase the actor's private subject, then the same export reads degraded
 /// with the Timeline withheld, both revisions structural-only and every
 /// commitment changed.
@@ -887,6 +910,8 @@ async fn erase_and_reread(served: &Served, actor: EntityId, before: &ExportSnaps
     let last = erase_privately(served, actor, "private-subject-data").await?;
     assert_eq!(last["state"], "partial-failure");
     assert_eq!(last["replay_claim"], "structural-only");
+    assert_no_export_class(&last)?;
+    assert_timeline_member_deleted(served, actor, &before.id).await?;
     let page = export_page(served, actor, &before.id).await?;
     let unavailable = "unverifiable-artifacts-missing";
     assert_full_export(
