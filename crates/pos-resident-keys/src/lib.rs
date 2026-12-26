@@ -15,8 +15,9 @@ mod holder;
 mod start;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU64;
 
-use pos_core::{EntityId, ErasureReferenceV1, ResidentGrantRefV1, WallTime};
+use pos_core::{EntityId, ErasureReferenceV1, ResidentGrantRefV1, ResidentNotedFileV1, WallTime};
 use pos_crypto::resident::key_file::{ResidentDeletionV1, ResidentLogEntryV1};
 
 pub use error::ResidentKeyErrorV1;
@@ -28,12 +29,23 @@ pub use facts::{
 pub use holder::{
     ResidentCopiedV1, ResidentCopyJobV1, ResidentCopyOutcomeV1, ResidentKeyConfigV1,
     ResidentKeyHolder, ResidentLentKeys, ResidentLookJobV1, ResidentLookV1, ResidentNotOursHoldV1,
-    ResidentPlaceJobV1, ResidentPlaceSetUpV1, ResidentReceiptStateV1, ResidentStatusV1,
+    ResidentPlaceJobV1, ResidentPlaceSetUpV1, ResidentReceiptStateV1, ResidentRestoreCheckV1,
+    ResidentRestoreV1, ResidentRestoredV1, ResidentStartedAgainV1, ResidentStatusV1,
 };
 pub use start::{
     check_start, log_for_new_file, resident_start_query, ResidentFileStateV1,
     ResidentRegistryActionV1, ResidentRevocationV1, ResidentStartPlanV1, ResidentStartRefusalV1,
 };
+
+/// The highest number noted under a file id, if any was.
+fn noted_number(files: &[ResidentNotedFileV1], file_id: [u8; 16]) -> Option<u64> {
+    files
+        .iter()
+        .filter(|file| file.file_id == file_id)
+        .filter_map(|file| file.number)
+        .map(NonZeroU64::get)
+        .max()
+}
 
 /// The keys that a deletion names.
 fn named_keys(deletion: &ResidentDeletionV1) -> &[[u8; 16]] {

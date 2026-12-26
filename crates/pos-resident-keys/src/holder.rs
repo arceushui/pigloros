@@ -1,9 +1,13 @@
 //! One holder's key file: its lock, its one way to change and its keys.
 
+mod again;
 mod copies;
 mod files;
 mod jobs;
 mod place;
+mod recovery;
+mod restore;
+mod unknown;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -34,6 +38,7 @@ use crate::{
     grant_of, named_keys, GrowingLog, ResidentFileFactsV1, ResidentKeyErrorV1, ResidentKeyFactV1,
     ResidentLogFactV1, ResidentStartLeftV1, ResidentStartPlanV1,
 };
+pub use again::ResidentStartedAgainV1;
 use copies::Copies;
 pub use copies::{ResidentNotOursHoldV1, ResidentReceiptStateV1, ResidentStatusV1};
 use files::{Found, Hook, Step, Unfinished};
@@ -41,6 +46,7 @@ pub use jobs::{
     ResidentCopiedV1, ResidentCopyJobV1, ResidentCopyOutcomeV1, ResidentLookJobV1, ResidentLookV1,
     ResidentPlaceJobV1, ResidentPlaceSetUpV1,
 };
+pub use restore::{ResidentRestoreCheckV1, ResidentRestoreV1, ResidentRestoredV1};
 
 /// The ready keys made at once for one role.
 const BATCH: usize = 32;

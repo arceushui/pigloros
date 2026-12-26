@@ -1,6 +1,9 @@
 //! The one error of the holder. No message names a key, id, path or person.
 
+use pos_crypto::resident::ResidentErrorV1;
 use thiserror::Error;
+
+use crate::ResidentStartRefusalV1;
 
 /// Why an operation on a resident key file or its copy was refused.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
@@ -47,4 +50,20 @@ pub enum ResidentKeyErrorV1 {
     PlaceRefused,
     #[error("the second place holds a copy that isn't ours to replace")]
     CopyNotOurs,
+    /// What would refuse a start refuses starting again, or confirming a
+    /// database, too.
+    #[error(transparent)]
+    Start(#[from] ResidentStartRefusalV1),
+    #[error("no private copy can be read at the second place")]
+    NoCopy,
+    #[error("the copy can't be opened: {0}")]
+    CopyNotOpened(ResidentErrorV1),
+    #[error("the receipt names another key file or a later copy")]
+    ReceiptDiffers,
+    #[error("the store notes a later copy of this key file")]
+    StoreNotesLater,
+    #[error("the store noted another key file last and there is no receipt")]
+    StoreNotesAnotherFile,
+    #[error("there is a readable key file that isn't older than the copy")]
+    KeyFileNotOlder,
 }

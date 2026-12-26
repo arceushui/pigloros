@@ -18,8 +18,8 @@ use pos_crypto::resident::key_file::{ResidentDeletionV1, ResidentLogEntryV1};
 use thiserror::Error;
 
 use crate::{
-    erasure_request, grant_of, named_keys, subject, GrowingLog, ResidentFileActionsV1,
-    ResidentFileFactsV1, ResidentPlaceAnswerV1, Subject,
+    erasure_request, grant_of, named_keys, noted_number, subject, GrowingLog,
+    ResidentFileActionsV1, ResidentFileFactsV1, ResidentPlaceAnswerV1, Subject,
 };
 
 /// What there is of a holder's key file.
@@ -348,15 +348,10 @@ impl<'a> Check<'a> {
     ) -> Option<ResidentStartRefusalV1> {
         let facts = self.facts;
         let files = &self.store.files;
-        let under_this_id = |file: &&ResidentNotedFileV1| file.file_id == facts.file_id;
-        let noted = files
-            .iter()
-            .filter(under_this_id)
-            .filter_map(|file| file.number)
-            .map(NonZeroU64::get)
-            .max();
-        let another_noted_last = files.iter().any(|file| under_this_id(&file))
-            && files.first().is_some_and(|last| !under_this_id(&last))
+        let under_this_id = |file: &ResidentNotedFileV1| file.file_id == facts.file_id;
+        let noted = noted_number(files, facts.file_id);
+        let another_noted_last = files.iter().any(under_this_id)
+            && files.first().is_some_and(|last| !under_this_id(last))
             && !facts.just_restored;
         if noted.is_some_and(|number| number > facts.number) || another_noted_last {
             return Some(ResidentStartRefusalV1::KeyFileLostOrOld);
