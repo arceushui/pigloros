@@ -29,7 +29,8 @@ const INTERNAL: ForkRefusalV1 = ForkRefusalV1::Check(FailureAnswerV1::Code {
 });
 
 /// A host whose authority admits Forks, which the closed composition refuses.
-fn fork_host(config: StoreConfig) -> ErasureExecutionHostV1 {
+#[must_use]
+pub fn fork_host(config: StoreConfig) -> ErasureExecutionHostV1 {
     let authority: Arc<dyn ErasureCoordinatorAuthorityV1> = Arc::new(ForkTestAuthority::default());
     let coordinator = ErasureReferenceV1::from_digest([30; 32]);
     let composition = must(ErasureCoordinatorCompositionV1::new(authority, coordinator));
@@ -53,7 +54,8 @@ fn fork_claim() -> Fixture {
     claim_of(StoreConfig::Memory, fork_request())
 }
 
-fn composition(schema: Option<&str>) -> PluginComposition {
+#[must_use]
+pub fn composition(schema: Option<&str>) -> PluginComposition {
     let registered = |event_type: &str| RegisteredEventSchema {
         event_type: event_type.to_owned(),
         json_schema: None,
@@ -245,7 +247,10 @@ fn an_erased_parent_is_refused_as_a_host_answer() {
 }
 
 /// Poison the host by a lending that unwinds.
-fn poison(host: &mut ErasureExecutionHostV1, timeline: TimelineId) {
+///
+/// # Panics
+/// When the lending does not unwind.
+pub fn poison(host: &mut ErasureExecutionHostV1, timeline: TimelineId) {
     let mut commands = must(host.command_sender());
     let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         commands.with_counterfactual_store::<()>(timeline, |_| {
