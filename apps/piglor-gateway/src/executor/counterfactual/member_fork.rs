@@ -115,4 +115,4 @@ pub fn member_input_erased(
 #[cfg(test)]
 #[cfg(target_os = "linux")]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod tests;
+pub mod tests;
