@@ -42,24 +42,38 @@ baseline. It creates a temporary crate with the repository's stable toolchain
 pin, weakens a test assertion, and requires cargo-mutants to report the
 expected survivor as `MISSED`. This is a recurring regression guard for the
 mutation evidence path. The initial hosted run (46118791975) used 22 runner
-seconds and completed 17m 02s before the shared baseline, adding no shard wait
-on that run. Runner time is incurred once per mutation-relevant run.
+seconds. Runner time is incurred once per mutation-relevant run.
 
-Before any diff-mutation shard starts, `mutation-baseline` must pass the full
+`mutation-baseline` runs beside the diff-mutation shards and must pass the full
 unmutated workspace with all features, the locked dependency graph, and the
-same pinned nightly and libtest arguments as the shards. The workflow sets
+same pinned nightly and libtest arguments as the shards. It runs in two parts,
+because one job came too close to its limit: `apps` names the packages with the
+application, Wasm and game dependencies, and `rest` is the workspace without
+them, so a new package is tested without an edit. Cargo's nightly workspace
+feature unification gives each part the features a whole-workspace build
+resolves. The policy test runs the job's script and requires every workspace
+package, with all its targets, in exactly one part. The workflow sets
 `RUSTUP_TOOLCHAIN` explicitly: installing nightly alone does not override
 `rust-toolchain.toml`. A successful stable core test run cannot prove that
 nightly-only harness arguments work.
 
-After that successful same-run baseline, every shard must use `--baseline run`
+`mutation-plan` lists the diff's mutants without building, with the shards' own
+selection arguments, cuts each package's mutants into equal slices and spreads
+them over at most sixteen shards, counting each run's build and baseline as six
+mutants. It cuts the largest slice further while that lightens the heaviest
+shard, but never a slice of ten mutants or fewer. It plans none only when cargo-mutants reports that
+the diff selects no mutant; any other unexpected output fails the job. Each
+shard lists the mutants again, and each of its packages alone, and rejects a
+plan it cannot reproduce. Every run mutates one package: its baseline shares the
+240-second test limit with each mutant, so it must test no more than they do.
+Every run must use `--baseline run`
 to prove its own unmutated scratch copy before testing mutations. A fixture
 missing only from the copied tree must fail the baseline rather than count as
-a caught mutant. The aggregate gate requires the shared baseline, the canary,
-and every shard. Manual workflow dispatch has the same requirement. The
-separate baseline has the normal test job's 30-minute limit. Mutant test limits
+a caught mutant. The aggregate gate requires the plan, the shared baseline, the
+canary, and every planned shard. Manual workflow dispatch has the same requirement. The
+baseline parts each have the normal test job's 30-minute limit. Mutant test limits
 are 240 seconds, build limits are 600 seconds, and the shard watchdog is 60
-minutes. The test limit also bounds each shard's unmutated baseline, and
+minutes. The test limit also bounds each run's unmutated baseline, and
 pos-store's suite takes about 120
 seconds or more (mutation run 44010869119 timed out its baseline at the former
 120-second limit). `scripts/test_mutation_workflow_policy.py`
@@ -222,21 +236,32 @@ device creation itself is not portable on GitHub's hosted GPU-less runners.
 
 The complete workspace ASan gate retains all features and test targets. The
 standard-stage `asan-build` job compiles the selected test targets once with
-`cargo nextest archive`, then uploads a full archive and a filtered
-`pos-conformance` archive. The two remainder shards download the full archive;
-five conformance shards download the filtered archive and run without
-compiling. The `bundle-coverage` and two `bundle-public` shards run the
-`pos-conformance` bundle integration targets independently. The `moat-proof`
-shard runs the slow moat integration target independently. `remainder-1` and
-`remainder-2` use cargo-nextest's disjoint `slice:1/2` and `slice:2/2`
-partitions over `not package(pos-conformance)`. The separate
-`conformance-remainder` shard runs every other `pos-conformance` target by
-excluding only the three targets assigned to the dedicated bundle and moat
-shards. Newly added conformance targets therefore join the remainder
-automatically rather than requiring an allowlist update. Each shard bounds test threads at two through the explicit
-cargo-nextest `--test-threads 2` cap. The two long remainder shards are
-scheduled first under the five-runner cap, so both begin together while the
-short moat shard waits. The required `ci-gate` aggregate runs with `always()`
+`cargo nextest archive`, then uploads three archives. Two split the tests
+outside `pos-conformance` between `remainder-1` and `remainder-2`, and the third
+holds the filtered `pos-conformance` binaries; five conformance shards download
+it. Every shard runs without compiling. The `bundle-coverage` and two
+`bundle-public` shards run the `pos-conformance` bundle integration targets
+independently. The `moat-proof` shard runs the slow moat integration target
+independently. The separate `conformance-remainder` shard runs every other
+`pos-conformance` target by excluding only the three targets assigned to the
+dedicated bundle and moat shards. Newly added conformance targets therefore
+join the remainder automatically rather than requiring an allowlist update.
+
+`remainder-1` holds `pos-core`, `pos-runtime`, `pos-sandboxd` and `pos-store`.
+The `remainder-2` filterset is written as the complement of that list minus
+`pos-conformance`, so each test is in exactly one archive and a new package
+joins `remainder-2` without any edit. Each shard downloads and unpacks only the
+archive it runs, and passes no filterset or partition of its own. A package
+selection that leaves one side empty produces an archive without test binaries,
+which `--no-tests=pass` accepts. The list balances transfer against test time:
+the four packages took about half of the remainder's test time and a small part
+of its archive bytes.
+
+Each shard runs four tests at once through the explicit cargo-nextest
+`--test-threads 4` cap, one per vCPU of the hosted runner. The two long
+remainder shards are scheduled first under the five-runner cap, so both begin
+together while the short moat shard waits. The required `ci-gate` aggregate
+runs with `always()`
 and succeeds only when the archive build and every shard succeed. Partitioning reduces wall-clock time; it does not remove a package,
 feature, test target, sanitizer, or coverage requirement. ASan plus
 `build-std` produces unusually large test-binary links; concurrent lld workers
@@ -246,6 +271,36 @@ test executes. The archive build therefore compiles crates four at a time
 around every link, so at most one link runs at once. A hosted probe on the
 4-core, 16 GB ubuntu-24.04 runner measured 1937 s fully serialized versus 861 s
 with serialized links, peaking at 5.5 GB memory with about 54 GB disk free.
+
+Hosted measurements of the thread cap and the archive split, on the 4-vCPU,
+16 GB ubuntu-24.04 runner, with one archive of all tests outside
+`pos-conformance` (8,370 tests in each of two count partitions):
+
+| Test threads, partition 2 of 2, same runner | Test time, Xeon 6975P-C | Test time, EPYC 9V45 |
+| --- | --- | --- |
+| 2 | 934 s, 901 s | 954 s, 958 s |
+| 3 | 741 s | 806 s |
+| 4 | 694 s, 694 s | 777 s, 824 s |
+
+No test failed at any count, and the LSan report check passed. Two vCPUs share
+a core, so four threads gain 14% to 25% rather than halving the time. Runs on
+different runners vary by more than that, so compare thread counts only within
+one runner.
+
+Unpacking is bounded by disk writes: the 7.7 GB archive expands to 40.6 GB,
+`zstd` alone decompresses it in 36 s, and extraction took between 2 and 4.5
+minutes. Splitting the archive is what shortens it. Two alternatives were
+measured and left out. A higher `zstd` level makes the archive 13% smaller at
+level 9 but takes 242 s instead of 99 s to compress on the build runner.
+Compressed debug sections halve the unpacked size without changing the
+compressed one; they would need a linker flag and a new proof that the
+sanitizer's reports still resolve.
+
+With the split by package the `remainder-1` archive is 1.0 GB and unpacks in 11
+to 24 s; the `remainder-2` archive is 6.6 GB and unpacks in 169 to 217 s. Four
+hosted runs of each shard at four threads passed all 9,922 and 6,873 tests,
+with test times of 812 to 1,360 s and 745 to 940 s depending on the runner.
+Peak memory plus swap stayed under 4.6 GB in the three of each that recorded it.
 
 The ASan nextest commands pin cargo-nextest 0.9.146, disable user
 configuration, and ignore any profile default filter. Repository

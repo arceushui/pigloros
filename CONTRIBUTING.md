@@ -217,7 +217,7 @@ flowchart TD
     P --> C["Core: at most eight runners"]
     C --> R["cargo-crap"]
     R --> N["Normal checks: at most eight runners"]
-    N --> M["Mutation: sixteen shards, at most eight runners"]
+    N --> M["Mutation: up to sixteen shards on at most eight shard runners, plus the baseline"]
     M --> A["ASan: seven shards"]
     A --> G["ci-gate"]
     P -. "failure" .-> X["Stop downstream work"]
@@ -368,33 +368,44 @@ successful normal stage and `cargo-crap` on `main`, not on pull requests.
 
 Mutation and the ASan shards begin once the complete standard set passes (the
 standard pass rule) and run beside each other; `ci-gate` requires both.
-Mutation is changed-line scoped and uses sixteen shards on at most eight
-concurrent runners. Each runner uses one mutation worker with one compiler job
+Mutation is changed-line scoped. A `mutation-plan` job lists the diff's mutants
+without building, cuts each package's mutants into equal slices and spreads
+them over at most sixteen shards, counting each run's build and baseline as six
+mutants; a shard may run slices of several packages. At most eight shards run at
+once; a diff with no mutants takes no shard runner. Each cargo-mutants run takes
+a slice of one package, so its unmutated baseline tests only that package, as
+each of its mutants does. Each shard lists the mutants again and rejects a
+mutant set, total or shard count that differs from the plan. Each runner uses
+one mutation worker with one compiler job
 and four libtest harness threads. These four configured harness
-slots are not a hard CPU or process limit. The smaller shards retain the full
-selection and the existing 60-minute watchdog, 120-second Test limit and
+slots are not a hard CPU or process limit. The shards retain the full
+selection and the existing 60-minute watchdog, 240-second Test limit and
 600-second Build limit; they do not omit slow tests or extend their deadlines.
-A separate `mutation-baseline` first runs the full unmutated workspace with all features,
+A separate `mutation-baseline` runs the full unmutated workspace with all features,
 the locked dependency graph, and the same pinned nightly and libtest arguments
-as the shards. Stable core tests cannot prove the nightly-only harness. After
-that same-run baseline succeeds, every shard uses `--baseline run` to prove its
+as the shards, split by package into two parts so each has room under its limit.
+Stable core tests cannot prove the nightly-only harness. It runs beside the
+shards, and the fan-in rejects their results unless every part passes. Every
+shard uses `--baseline run` to prove its
 own unmutated scratch copy before testing mutations. This prevents missing
 scratch-copy fixtures from counting as caught mutants. The aggregate requires
-the shared baseline, the passing weakened-test canary, and every shard. The
-canary runs beside the baseline and is limited to mutation-relevant changes; it
+the plan, the shared baseline, the passing weakened-test canary, and every
+planned shard; skipped shards pass only when the plan has none. The canary runs
+on every mutation-relevant change, whatever the plan says; it
 requires the named deliberately missed mutant in the uploaded report. This is
 an ongoing regression guard and used 22 runner seconds in a measured hosted
-run, with no added shard wait because it completed before the 17-minute shared
-baseline.
+run.
 
 ```mermaid
 flowchart TD
     G["standard pass rule"] --> R{"Mutation-relevant PR?"}
     R -->|"no"| S["Successful skip"]
-    R -->|"yes"| B["Full same-nightly mutation baseline"]
+    R -->|"yes"| B["Full same-nightly mutation baseline, two parts"]
     R -->|"yes"| C["Deliberately weakened-test canary"]
-    B --> M["Sixteen changed-line shards, at most eight runners"]
+    R -->|"yes"| P["Shard plan from the diff"]
+    P --> M["Planned changed-line shards, at most eight runners"]
     C --> M
+    P --> MG["diff mutation testing"]
     B --> MG["diff mutation testing"]
     C --> MG["diff mutation testing"]
     M --> MG["diff mutation testing"]
@@ -404,18 +415,19 @@ flowchart TD
 
 ASan tests run beside mutation. Their instrumented build runs on one of the eight
 normal-stage runners: `asan-build` compiles the selected test targets once
-with `cargo nextest archive` and uploads a full archive plus a filtered
-`pos-conformance` archive. The standard pass rule and `ci-gate` both require
-it. It compiles crates four at a time while
-`scripts/asan/serial-link.sh` admits one link at a time. The two remainder
-shards download the full archive; five conformance shards download the
-filtered archive. Each runs tests without compiling. The archive is extracted
-into the workspace, so `target/` sits at the path compiled into
+with `cargo nextest archive` and uploads three archives: two that split the
+tests outside `pos-conformance` by package, one for each remainder shard, and
+a filtered `pos-conformance` archive. The standard pass rule and `ci-gate` both
+require it. It compiles crates four at a time while
+`scripts/asan/serial-link.sh` admits one link at a time. Each remainder shard
+downloads its own archive; five conformance shards download the filtered
+archive. Each runs tests without compiling. The archive is extracted into the
+workspace, so `target/` sits at the path compiled into
 `CARGO_BIN_EXE_*`.
 
 The previously dominant `bundle_contract_public` target is split through
 nextest's native `slice:1/2` partitioning. The non-conformance workspace
-remainder uses the same disjoint slices, while `conformance-remainder` runs
+remainder is split by two complementary package filtersets, while `conformance-remainder` runs
 the conformance library, binaries, and profile/provider targets. Shards select
 their tests with nextest filtersets. The selected packages, features, test
 targets, ignored-test handling, and sanitizer scope are unchanged.
