@@ -44,6 +44,8 @@ pub enum ResidentKeyErrorV1 {
     NotWritable,
     #[error("the notes on copies have changed since the look")]
     StaleLook,
+    #[error("the key file has changed since the start was checked")]
+    StalePlan,
     #[error("the copy isn't in place")]
     NotInPlace,
     #[error("the second place is refused")]

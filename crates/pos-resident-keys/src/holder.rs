@@ -344,7 +344,9 @@ impl ResidentKeyHolder {
     /// `destruction-pending`.
     ///
     /// # Errors
-    /// Returns [`ResidentKeyErrorV1::Closed`] and the errors of a write.
+    /// Returns [`ResidentKeyErrorV1::StalePlan`] if the file has another id or
+    /// number than the plan was checked for, [`ResidentKeyErrorV1::Closed`] and
+    /// the errors of a write.
     pub fn begin_start(
         &mut self,
         mut plan: ResidentStartPlanV1,

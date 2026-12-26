@@ -269,7 +269,7 @@ fn an_entry_is_measured_with_the_marks_of_the_start() -> TestResult {
         destroy: Vec::new(),
         mark,
     };
-    let (_, left) = holder.begin_start(plan_of(actions), now())?;
+    let (_, left) = holder.begin_start(plan_of(&holder, actions), now())?;
     assert_eq!(left.entries, [large]);
     assert!(holder.facts().keys.iter().all(|key| key.handed_out));
     assert!(holder.facts().log.is_empty());
@@ -283,7 +283,7 @@ fn an_entry_is_measured_with_the_marks_of_the_start() -> TestResult {
         ],
         ..ResidentFileActionsV1::default()
     };
-    let (_, left) = holder.begin_start(plan_of(actions), now())?;
+    let (_, left) = holder.begin_start(plan_of(&holder, actions), now())?;
     assert_eq!(left.entries, [keyless]);
     assert!(left.keys.is_empty());
     assert_eq!(holder.facts().log.len(), 1);

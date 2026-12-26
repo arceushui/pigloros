@@ -198,7 +198,7 @@ fn a_failed_write_names_no_key_id_path_or_person() -> TestResult {
     refused(&mut said, Error::NotWritten, destroyed)?;
     let entered = holder.enter_check_code(code, &[]);
     refused(&mut said, Error::NotWritten, entered)?;
-    let actions = plan_of(ResidentFileActionsV1::default());
+    let actions = plan_of(&holder, ResidentFileActionsV1::default());
     let started = holder.begin_start(actions, now());
     refused(&mut said, Error::NotWritten, started)?;
     holder.phase = Phase::Starting;

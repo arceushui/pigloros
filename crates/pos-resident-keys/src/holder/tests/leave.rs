@@ -74,9 +74,34 @@ fn a_file_as_new_as_the_store_says_is_changed_before_a_start() -> TestResult {
     let number = holder.facts().number;
     assert!(number > facts.number);
     let code = holder.content.shared.check_code.ok_or("no code")?;
+    // A store that noted less than the file has is behind it.
+    holder.enter_check_code(code, &noted_at(number - 1))?;
     holder.enter_check_code(code, &noted_at(number))?;
     let other = recovery_key(9)?.public_key();
     let changed = holder.change_recovery_key(other, &noted_at(number));
     assert_eq!(changed, Ok(true));
+    Ok(())
+}
+
+#[test]
+fn a_start_takes_only_the_file_that_was_checked() -> TestResult {
+    for again in [false, true] {
+        let state = state()?;
+        let mut holder = created(&state, false)?;
+        let store = store_with(Vec::new());
+        let file = ResidentFileStateV1::Read(holder.facts());
+        let plan = check_start(ResidentHolderV1::Gateway, &file, None, &store)?
+            .ok_or("nothing to start")?;
+        // The file gets another id, or the same id and another number.
+        if again {
+            holder.start_again(&store, 0, now())?;
+        } else {
+            holder.set_up_backup(recovery()?, &[])?;
+        }
+        let before = fs::read(key_path(&state))?;
+        let started = holder.begin_start(plan, now());
+        assert_eq!(started.err(), Some(ResidentKeyErrorV1::StalePlan));
+        assert_eq!(fs::read(key_path(&state))?, before, "{again}");
+    }
     Ok(())
 }

@@ -94,12 +94,13 @@ fn key_path(directory: &TempDir) -> PathBuf {
 }
 
 /// A plan that writes these into the key file and asks nothing of the store.
-fn plan_of(file: ResidentFileActionsV1) -> ResidentStartPlanV1 {
+fn plan_of(holder: &ResidentKeyHolder, file: ResidentFileActionsV1) -> ResidentStartPlanV1 {
     let noted = ResidentNotedFileV1 {
         file_id: [0; 16],
         number: None,
     };
     ResidentStartPlanV1 {
+        accepted: (holder.content.shared.file_id, holder.content.shared.number),
         file,
         store: ResidentStartActionsV1 {
             holder: ResidentHolderV1::Gateway,
@@ -122,7 +123,7 @@ fn plan_of(file: ResidentFileActionsV1) -> ResidentStartPlanV1 {
 }
 
 fn start(holder: &mut ResidentKeyHolder) -> Result<()> {
-    holder.begin_start(plan_of(ResidentFileActionsV1::default()), now())?;
+    holder.begin_start(plan_of(holder, ResidentFileActionsV1::default()), now())?;
     holder.finish_start()
 }
 
