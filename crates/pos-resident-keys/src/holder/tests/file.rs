@@ -145,7 +145,7 @@ fn missing_entropy_is_reported_by_each_draw() -> TestResult {
     for fill in [refuse::<5> as Fill, refuse::<32>] {
         holder.fill = fill;
         assert_eq!(
-            holder.set_up_backup(recovery()?),
+            holder.set_up_backup(recovery()?, &[]),
             Err(ResidentKeyErrorV1::Entropy)
         );
     }
@@ -161,7 +161,7 @@ fn a_start_has_two_file_steps_in_their_order() -> TestResult {
     let doomed = holder.take_ready(MEMORY)?.ok_or("no key")?;
     let mut restored = holder.content.clone();
     restored.host.just_restored = true;
-    holder.commit(restored)?;
+    holder.commit(restored, holder.not_older_than(&[])?)?;
     drop(holder);
     let mut holder = reopened_unstarted(&directory)?;
     assert_eq!(holder.finish_start(), Err(ResidentKeyErrorV1::NotStarted));
@@ -297,14 +297,14 @@ fn a_holder_that_cant_settle_a_write_stays_closed() -> TestResult {
     assert_eq!(holder.make_keys(), Err(ResidentKeyErrorV1::Closed));
     assert_eq!(holder.with_keys(&[marked], |_| ()), closed);
     assert_eq!(holder.finish_start(), closed);
-    assert_eq!(holder.enter_check_code([0; 5]), closed);
+    assert_eq!(holder.enter_check_code([0; 5], &[]), closed);
     let actions = plan_of(ResidentFileActionsV1::default());
     assert_eq!(
         holder.begin_start(actions, now()).err(),
         Some(ResidentKeyErrorV1::Closed)
     );
     assert_eq!(
-        holder.set_up_backup(recovery()?),
+        holder.set_up_backup(recovery()?, &[]),
         Err(ResidentKeyErrorV1::Closed)
     );
     drop(holder);

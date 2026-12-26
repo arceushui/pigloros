@@ -44,7 +44,7 @@ fn identity(
     })
 }
 
-fn stored(
+pub(super) fn stored(
     request: u8,
     time: WallTime,
 ) -> std::result::Result<ResidentStoredErasureV1, pos_core::ErasureErrorV1> {
@@ -233,7 +233,7 @@ fn with_a_backup_no_deletion_is_final_until_a_new_copy_is_confirmed() -> TestRes
         let mut holder = with_place(&state, &place)?;
         let kept = handed_out(&mut holder, ROOM)?;
         let code = holder.content.shared.check_code.ok_or("no code")?;
-        holder.enter_check_code(code)?;
+        holder.enter_check_code(code, &[])?;
         holder.destroy(erasure(1, Vec::new())?, now(), now())?;
         copy(&mut holder, now())?.ok_or("not confirmed")?;
         let checking_key = holder.status().checking_key;
@@ -290,7 +290,7 @@ fn it_is_refused_for_an_old_database_and_then_for_unknown_keys() -> TestResult {
     handed_out(&mut holder, MEMORY)?;
     let mut next = holder.content.clone();
     next.shared.dropped_through = holder.content.shared.number;
-    holder.commit(next)?;
+    holder.commit(next, holder.not_older_than(&[])?)?;
     let facts = holder.facts();
     let dropped = facts.dropped_through;
     let too_old = ResidentKeyErrorV1::Start(ResidentStartRefusalV1::DatabaseTooOld);
@@ -618,13 +618,39 @@ fn an_older_file_is_started_again_with_the_unknown_keys_agreed_to() -> TestResul
     assert_eq!(holder.destroy_unknown(&store), Err(older));
     assert_eq!(holder.facts(), facts);
     let unknown = ResidentKeyErrorV1::Start(ResidentStartRefusalV1::UnknownHandedOutKeys(1));
-    for agreed in [0, 2] {
-        assert_eq!(holder.start_again(&store, agreed, now()), Err(unknown));
-        assert_eq!(holder.facts(), facts);
-    }
-    holder.start_again(&store, 1, now())?;
+    assert_eq!(holder.start_again(&store, 0, now()), Err(unknown));
+    assert_eq!(holder.facts(), facts);
+    // More than are there may be agreed to.
+    holder.start_again(&store, 2, now())?;
     assert_ne!(holder.facts().file_id, facts.file_id);
     assert_eq!(ids(&holder.facts()), [known]);
+    Ok(())
+}
+
+#[test]
+fn the_same_agreement_runs_again_after_a_crash_at_any_step() -> TestResult {
+    for step in STEPS {
+        let state = state()?;
+        let mut holder = created(&state, false)?;
+        let known = handed_out(&mut holder, ROOM)?;
+        handed_out(&mut holder, MEMORY)?;
+        let facts = holder.facts();
+        let mut store = store_with(vec![active(known)]);
+        store.files = vec![noted(facts.file_id, facts.number + 1)];
+        holder.hook = crash_at(step);
+        let crashed = catch_unwind(AssertUnwindSafe(|| {
+            holder.start_again(&store, 1, now()).map(drop)
+        }));
+        assert!(crashed.is_err(), "{step:?}");
+        drop(holder);
+
+        // From the rename on there is no key without a row any more.
+        let mut holder = ResidentKeyHolder::open(config(&state), file_key())?;
+        holder.start_again(&store, 1, now())?;
+        assert!(finished(&state), "{step:?}");
+        assert_eq!(ids(&holder.facts()), [known], "{step:?}");
+        host_starts(&mut holder, &store, None)?;
+    }
     Ok(())
 }
 
@@ -681,13 +707,13 @@ fn starting_again_needs_the_loss_that_was_agreed_to() -> TestResult {
     Ok(())
 }
 
-/// Puts an entry that names this many keys into the log that is held.
-fn add_long_entry(holder: &mut ResidentKeyHolder, keys: u32) {
+/// Puts an entry that names these keys into the log that is held.
+fn add_long_entry(holder: &mut ResidentKeyHolder, key_ids: Vec<[u8; 16]>) {
     let number = holder.content.shared.number;
     holder.content.shared.log.push(ResidentLogEntryV1 {
         number,
         time: now(),
-        deletion: retention(countless(keys)),
+        deletion: retention(key_ids),
     });
 }
 
@@ -695,21 +721,23 @@ fn add_long_entry(holder: &mut ResidentKeyHolder, keys: u32) {
 fn starting_again_keeps_every_entry_up_to_the_largest_key_file() -> TestResult {
     let state = state()?;
     let mut holder = created(&state, false)?;
-    // Past the bound for a new entry, and within that of the file.
-    add_long_entry(&mut holder, 3_500_000);
+    // Just past the bound for a new entry, and within that of the file.
+    add_long_entry(&mut holder, countless(3_460_000));
     holder.start_again(&store_with(Vec::new()), 0, now())?;
-    assert_eq!(holder.facts().log.len(), 1);
+    assert_eq!(holder.content.shared.log.len(), 1);
     assert!(fs::metadata(key_path(&state))?.len() > 58_720_256);
     Ok(())
 }
 
 #[test]
 fn a_log_that_no_key_file_can_hold_refuses_starting_again() -> TestResult {
+    // The file is refused by its length before its key ids are read, so
+    // they need not differ.
     for backup in [false, true] {
         let state = state()?;
         let mut holder = created(&state, backup)?;
         let before = fs::read(key_path(&state))?;
-        add_long_entry(&mut holder, 4_000_000);
+        add_long_entry(&mut holder, vec![[7; 16]; 4_000_000]);
         assert_eq!(
             holder.start_again(&store_with(Vec::new()), 0, now()).err(),
             Some(ResidentKeyErrorV1::DeletionDoesNotFit)

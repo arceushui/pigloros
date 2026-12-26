@@ -406,7 +406,7 @@ fn a_file_as_a_restore_leaves_it_takes_the_old_copy_as_confirmed() -> TestResult
     backup.signing_seed = ResidentSigningSeedV1::from_bytes([3; 32]);
     restored.host.receipt = None;
     restored.host.just_restored = true;
-    holder.commit(restored)?;
+    holder.commit(restored, holder.not_older_than(&[])?)?;
     drop(holder);
 
     let mut holder = again(&state, &place)?;
