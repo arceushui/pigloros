@@ -1,11 +1,13 @@
-use std::{fmt::Debug, io::Write as _, pin::pin, time::Duration};
+use std::{fmt::Debug, io::Write as _, pin::pin, sync::Arc, time::Duration};
 
 use pos_core::Seq;
 
 use super::*;
 use crate::executor::counterfactual::{
     claim_consents::current_pin,
-    claim_run::WriteRefusalV1,
+    claim_ports::{store::GatewayClaimStoreV1, StoredClaimV1},
+    claim_records::ParentCheckV1,
+    claim_run::{ClaimStorePortsV1, WriteRefusalV1},
     member_run::GuardFailureV1,
     records::{
         ClaimRecordV1, ConsentRefsV1, CounterfactualKindV1, EventRefV1, ParentCutV1,
@@ -110,6 +112,42 @@ async fn a_revocation_stops_only_the_claims_that_name_the_consent() {
         world.gateway.claimed_consent_stop(&named).await,
         Err(WriteRefusalV1::Refused)
     );
+    drop(world);
+}
+
+/// The consent check of the ports of one claim, before and after `consent` is
+/// revoked.
+async fn assert_port_stops(
+    mut ports: GatewayClaimStoreV1<'_>,
+    app: &Router,
+    actor: EntityId,
+    consent: &Value,
+) {
+    assert_eq!(ports.consent_stop().await, Ok(None));
+    let revoked = revoke_with(app, actor, consent, "revoke-signals").await;
+    assert_eq!(must(revoked).0, StatusCode::CREATED);
+    let stopped = Ok(Some(ConsentStopV1::Revoked));
+    assert_eq!(ports.consent_stop().await, stopped);
+}
+
+#[tokio::test]
+async fn the_claim_store_ports_answer_from_the_claimed_consents() {
+    let world = consented_world();
+    let actor = must(actor());
+    let refs = consent_refs(&world.app, actor).await;
+    let stored = Arc::new(StoredClaimV1 {
+        claim_event_id: Ulid::from(12_u128),
+        entity: actor,
+        record: claim(actor, [&refs[0], &refs[1]]),
+    });
+    assert_port_stops(
+        GatewayClaimStoreV1::new(&world.gateway, stored, ParentCheckV1::Skip),
+        &world.app,
+        actor,
+        &refs[1],
+    )
+    .await;
+    must(world.gateway.shutdown().await);
     drop(world);
 }
 
