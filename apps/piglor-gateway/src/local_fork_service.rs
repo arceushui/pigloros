@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, RwLock,
+        Arc,
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -20,7 +20,7 @@ use pos_store::{
 };
 
 use crate::{
-    executor::{counterfactual::timelines::CounterfactualTimelinesV1, ForkAdmissionSlotV1},
+    executor::ForkAdmissionSlotV1,
     local_erasure_composition::{
         LocalErasureDriverTaskV1, LocalErasureServeInputsV1, LocalErasureServeV1,
         LocalErasureStartV1, LOCAL_ERASURE_SERVE_CREDENTIAL_NAMES,
@@ -31,7 +31,6 @@ use crate::{
     local_fork_classifier_profile::ForkClassifierProfileV1,
     local_fork_coordinator::{
         open_fork_admission_session, reconcile_startup, LocalForkAdmissionCoordinatorV1,
-        SharedCounterfactualTimelinesV1,
     },
     local_fork_listener::bind_pathname_listener,
     mode_profile::{
@@ -41,10 +40,11 @@ use crate::{
     receipt_maintenance::{hold_action_admission, spawn_receipt_maintenance},
     router_for_addr,
     startup::{
-        announce_listening, bound_router, open_recovered_erasure_host, shutdown_or_stale,
-        stale_binding_exit, stop_after_bind_failure, GatewayHostStoreV1,
+        announce_listening, bind_with_counterfactual_worker, bound_router,
+        open_recovered_erasure_host, shutdown_or_stale, stale_binding_exit,
+        stop_after_bind_failure, GatewayHostStoreV1,
     },
-    AppState, Gateway, GatewayAuthorization, LedgerConfig, LedgerWriteMode, OwnTracksOwnerKey,
+    AppState, Gateway, LedgerConfig, LedgerWriteMode, OwnTracksOwnerKey,
 };
 
 type ServeError = Box<dyn std::error::Error + Send + Sync>;
@@ -307,11 +307,12 @@ fn provision_with_credentials(
 /// function runs the read-only FCP1 preflight and then the FAO1
 /// open proof on the host's own adapter, reconciles the journal there, moves
 /// the host and the Fork-admission slot, which alone holds the session's
-/// permit issuer and the profile, into one `StoreExecutor`, and binds TCP
-/// and, last, the Unix pathname socket. Fork admission
-/// therefore never runs unbound. Shutdown stops TCP, then the listener, then
-/// drains the executor; a stale-binding refusal stops it the same way and
-/// the call then fails.
+/// permit issuer and the profile, into one `StoreExecutor`, binds TCP,
+/// rebuilds the counterfactual state and, last, binds the Unix pathname
+/// socket. Fork admission therefore never runs unbound or over a partial
+/// counterfactual set. Shutdown stops TCP, then the counterfactual worker,
+/// then the listener, then drains the executor; a stale-binding refusal stops
+/// it the same way and the call then fails.
 ///
 /// # Errors
 /// Returns the first startup, serve, listener, executor shutdown or stale
@@ -360,20 +361,16 @@ fn open_with_credentials(
         credentials.policy().clone(),
         profile.into_sources(),
     );
-    let (counterfactual_timelines, (gateway, submitter)) =
-        crate::local_principal::load_host_local_principal(&mut host, mode).and_then(
-            |authorization| {
-                let timelines = seeded_counterfactual_timelines(authorization.as_ref());
-                Gateway::new_with_fork_admission_erasure_host(
-                    host,
-                    owntracks_owner_key,
-                    slot,
-                    authorization,
-                )
-                .map(|gateway| (timelines, gateway))
-                .map_err(io::Error::other)
-            },
-        )?;
+    let (gateway, submitter) = crate::local_principal::load_host_local_principal(&mut host, mode)
+        .and_then(|authorization| {
+        Gateway::new_with_fork_admission_erasure_host(
+            host,
+            owntracks_owner_key,
+            slot,
+            authorization,
+        )
+        .map_err(io::Error::other)
+    })?;
     let coordinator = LocalForkAdmissionCoordinatorV1::new(
         credentials,
         record,
@@ -381,24 +378,9 @@ fn open_with_credentials(
         Box::new(submitter),
         mode.stale_signal(),
         gateway.host_timelines(),
-        counterfactual_timelines,
+        gateway.counterfactual_timelines(),
     );
     Ok((gateway, coordinator))
-}
-
-/// The counterfactual set holding the results root of every granted actor,
-/// which may exist before any claim records it.
-fn seeded_counterfactual_timelines(
-    authorization: Option<&GatewayAuthorization>,
-) -> SharedCounterfactualTimelinesV1 {
-    let mut timelines = CounterfactualTimelinesV1::default();
-    for actor in authorization
-        .into_iter()
-        .flat_map(GatewayAuthorization::granted_actors)
-    {
-        timelines.insert_actor(actor.inner());
-    }
-    Arc::new(RwLock::new(timelines))
 }
 
 /// Run the read-only FCP1 preflight on the host adapter before the FAO1 open
@@ -458,8 +440,10 @@ async fn serve_started(
         ),
         mode,
     );
-    let tcp = match tokio::net::TcpListener::bind(addr).await {
-        Ok(tcp) => tcp,
+    // The counterfactual rebuild ends before either listener serves.
+    let bound = bind_with_counterfactual_worker(&gateway, &erasure, mode).await;
+    let (tcp, worker) = match bound {
+        Ok(started) => started,
         Err(error) => return stop_after_bind_failure(&gateway, error).await,
     };
     let socket_path = mode
@@ -467,7 +451,10 @@ async fn serve_started(
         .ok_or_else(|| io::Error::other("the bound composition has no Fork-admission socket"));
     let listener = match socket_path.and_then(|path| start_listener(coordinator, path)) {
         Ok(listener) => listener,
-        Err(error) => return stop_after_bind_failure(&gateway, error).await,
+        Err(error) => {
+            worker.stop().await;
+            return stop_after_bind_failure(&gateway, error).await;
+        }
     };
     let driver = LocalErasureDriverTaskV1::spawn(&gateway, erasure);
     let maintenance = spawn_receipt_maintenance(&gateway, held);
@@ -475,6 +462,7 @@ async fn serve_started(
     let serve_result = axum::serve(tcp, app)
         .with_graceful_shutdown(shutdown_or_stale(shutdown, mode))
         .await;
+    worker.stop().await;
     driver.stop().await;
     maintenance.stop().await;
     let stop_result = listener.stop().await;
@@ -542,7 +530,14 @@ fn managed_credentials(
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub mod tests {
     use super::*;
-    use crate::executor::counterfactual::timelines::actor_results_root;
+    use crate::counterfactual_service::{self, tests::until_marked};
+    use crate::executor::counterfactual::{
+        claim_ports::{
+            store::tests::{root as results_root, seed},
+            StoredClaimV1,
+        },
+        timelines::actor_results_root,
+    };
     use pos_runtime::ErasureCoordinatorCompositionV1;
     use std::net::SocketAddr;
 
@@ -1737,13 +1732,112 @@ pub mod tests {
         Ok(())
     }
 
-    fn serving_world_with_results_roots(
+    /// A listener over a Gateway that has run its counterfactual rebuild, as
+    /// a serve path does before it binds the socket.
+    async fn serving_world_with_results_roots(
         roots: [TimelineId; 2],
     ) -> TestResult<(World, Gateway, LocalForkAdmissionListenerV1)> {
         let (world, _) = provisioned_world(&[])?;
         create_results_roots(&world, roots)?;
-        let (gateway, listener) = start(&world, &ErasureCoordinatorCompositionV1::closed())?;
+        let closed = ErasureCoordinatorCompositionV1::closed();
+        let (gateway, coordinator) =
+            open_at(world.path()?, current_peer_managed()?, None, &closed)?;
+        counterfactual_service::start(&gateway, false, Arc::default())
+            .await?
+            .stop()
+            .await;
+        let listener = start_listener(coordinator, &world.socket)?;
         Ok((world, gateway, listener))
+    }
+
+    /// Commit one claim to the world's store and leave it without a result.
+    fn leave_a_claim_open(world: &World) -> TestResult<StoredClaimV1> {
+        let host = open_closed_host(world)?;
+        let mut host = crate::mode_profile::test_attach_host(host, &test_mode());
+        Ok(seed(&mut host))
+    }
+
+    #[tokio::test]
+    async fn a_failed_counterfactual_rebuild_refuses_the_start() -> TestResult {
+        let (world, _) = provisioned_world(&[])?;
+        leave_a_claim_open(&world)?;
+        let started = open_at(
+            world.path()?,
+            current_peer_managed()?,
+            None,
+            &ErasureCoordinatorCompositionV1::closed(),
+        )?;
+        // The receipt lookup of the claim's member now fails.
+        rusqlite::Connection::open(&world.database)?
+            .execute_batch("DROP TABLE erasure_fork_admissions")?;
+        let gateway = started.0.clone();
+        let mode = crate::mode_profile::test_binding_of(
+            GatewayModeProfileIdV1::Local,
+            fork_composition(&world.socket),
+        );
+        let serve = serve_started(
+            started,
+            &mode,
+            std::future::pending(),
+            (LedgerView::default(), LedgerWriteMode::Disabled),
+            LocalErasureStartV1::default(),
+        );
+        let served = tokio::time::timeout(Duration::from_secs(30), serve).await?;
+        assert!(served.is_err());
+        assert!(!gateway.is_ready());
+        drop(gateway);
+        assert!(!world.socket.exists());
+        Ok(())
+    }
+
+    /// The claim left open is ended after the restart, the rebuilt set the
+    /// listener reads refuses its results root, and the serve stops in time.
+    #[tokio::test]
+    async fn a_restart_ends_an_open_claim_and_refuses_its_root_as_a_fork_parent() -> TestResult {
+        let (world, _) = provisioned_world(&[])?;
+        let claim = leave_a_claim_open(&world)?;
+        let started = open_at(
+            world.path()?,
+            current_peer_managed()?,
+            None,
+            &ErasureCoordinatorCompositionV1::closed(),
+        )?;
+        let gateway = started.0.clone();
+        let mode = crate::mode_profile::test_binding_of(
+            GatewayModeProfileIdV1::Local,
+            fork_composition(&world.socket),
+        );
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let serve = serve_started(
+            started,
+            &mode,
+            async move { drop(stopped.await) },
+            (LedgerView::default(), LedgerWriteMode::Disabled),
+            LocalErasureStartV1::default(),
+        );
+        tokio::pin!(serve);
+        let socket = world.socket.clone();
+        let client = async {
+            let marked = until_marked(&gateway, 1).await;
+            let payload = fork_payload(91, results_root())?;
+            let response =
+                tokio::task::spawn_blocking(move || request(&socket, &payload, false)).await??;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((marked, response))
+        };
+        let (marked, response) = tokio::select! {
+            served = &mut serve => {
+                return Err(format!("the serve ended before the client: {served:?}").into());
+            }
+            answered = tokio::time::timeout(Duration::from_secs(30), client) => answered??
+        };
+        assert_eq!(marked, [claim.claim_event_id]);
+        assert_eq!(response, rejected(4));
+        assert!(stop.send(()).is_ok());
+        tokio::time::timeout(Duration::from_secs(5), serve).await??;
+        assert!(!gateway.is_ready());
+        drop(gateway);
+        assert!(!world.socket.exists());
+        Ok(())
     }
 
     fn open_closed_host(world: &World) -> TestResult<ErasureExecutionHostV1> {
@@ -1785,43 +1879,12 @@ pub mod tests {
     async fn listener_refuses_a_granted_actors_results_root_as_a_fork_parent() -> TestResult {
         let granted = actor_results_root(fork_test_actor().inner());
         let ungranted = actor_results_root(ulid::Ulid::from_bytes([9; 16]));
-        let (world, gateway, listener) = serving_world_with_results_roots([granted, ungranted])?;
+        let (world, gateway, listener) =
+            serving_world_with_results_roots([granted, ungranted]).await?;
         let [refused, admitted] = bind_and_fork(&world, [granted, ungranted])?;
         assert_eq!(refused, rejected(4));
         assert_ne!(fork_result(&admitted)?.0, ungranted);
         stop(&world, gateway, listener).await?;
-        Ok(())
-    }
-
-    fn provisioned_actors_store(
-        actors: [pos_core::EntityId; 2],
-    ) -> TestResult<pos_store::memory::MemoryStore> {
-        let mut store = pos_store::memory::MemoryStore::new();
-        crate::local_principal::provision_local_principal(
-            &mut store,
-            &crate::local_principal::LocalPrincipalProvisionV1::try_new(
-                &pos_core::PrincipalRefV1::try_new([7; 16], "local")?,
-                actors,
-                [crate::GatewayOperationV1::READ_EVENTS],
-            )?,
-        )?;
-        Ok(store)
-    }
-
-    #[test]
-    fn every_granted_actors_results_root_is_seeded() -> TestResult {
-        let actors = [fork_test_actor(), pos_core::EntityId::new()];
-        let store = provisioned_actors_store(actors)?;
-        let authorization = crate::local_principal::load_local_principal(&store)?;
-        let seeded = seeded_counterfactual_timelines(authorization.as_ref());
-        let mut expected = CounterfactualTimelinesV1::default();
-        for actor in actors {
-            expected.insert_actor(actor.inner());
-        }
-        assert_eq!(
-            *seeded.read().map_err(|_| "poisoned counterfactual set")?,
-            expected
-        );
         Ok(())
     }
 

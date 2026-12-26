@@ -47,9 +47,6 @@ use crate::{
     },
 };
 
-/// The counterfactual Timelines the listener thread reads while they are filled.
-pub(super) type SharedCounterfactualTimelinesV1 = Arc<RwLock<CounterfactualTimelinesV1>>;
-
 /// The private commands the listener thread submits to the executor that
 /// owns the host: the five journal commands of ADR-109 revision 9, Decision 1
 /// item 4, and the classifier registration of revision 12.
@@ -185,7 +182,7 @@ pub(super) struct LocalForkAdmissionCoordinatorV1 {
     /// parent (ADR-136 §4a).
     host_timelines: HostTimelinesV1,
     /// The counterfactual Timelines, which no Fork may name as its parent.
-    counterfactual_timelines: SharedCounterfactualTimelinesV1,
+    counterfactual_timelines: Arc<RwLock<CounterfactualTimelinesV1>>,
 }
 
 impl LocalForkAdmissionCoordinatorV1 {
@@ -199,7 +196,7 @@ impl LocalForkAdmissionCoordinatorV1 {
         journal: Box<dyn LocalForkDeliveryJournalV1>,
         stale: std::sync::Arc<crate::mode_profile::GatewayModeStaleSignalV1>,
         host_timelines: HostTimelinesV1,
-        counterfactual_timelines: SharedCounterfactualTimelinesV1,
+        counterfactual_timelines: Arc<RwLock<CounterfactualTimelinesV1>>,
     ) -> Self {
         Self {
             credentials,
@@ -944,7 +941,7 @@ mod tests {
         session: Arc<ForkAdmissionAuthoritySessionV1>,
         classifier: Arc<Mutex<ClassifierAuthority>>,
         fault: Arc<Mutex<JournalFault>>,
-        counterfactual: SharedCounterfactualTimelinesV1,
+        counterfactual: Arc<RwLock<CounterfactualTimelinesV1>>,
     }
 
     fn fixture_over(store: MemoryStore, fault: JournalFault) -> TestResult<Fixture> {
@@ -986,7 +983,7 @@ mod tests {
             classifier: Arc::clone(&classifier),
             fault: Arc::clone(&fault),
         };
-        let counterfactual = SharedCounterfactualTimelinesV1::default();
+        let counterfactual = Arc::<RwLock<CounterfactualTimelinesV1>>::default();
         Ok(Fixture {
             coordinator: LocalForkAdmissionCoordinatorV1::new(
                 credentials,

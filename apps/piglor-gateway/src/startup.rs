@@ -13,8 +13,11 @@ use std::{
 use axum::Router;
 use pos_runtime::{ErasureCoordinatorCompositionV1, ErasureExecutionHostV1};
 use pos_store::StoreConfig;
+use tokio::net::TcpListener;
 
 use crate::{
+    counterfactual_service::{start_counterfactual_worker, CounterfactualWorkerTaskV1},
+    local_erasure_composition::LocalErasureStartV1,
     mode_profile::{GatewayModeBindingV1, GatewayModeErrorV1},
     Gateway,
 };
@@ -126,10 +129,90 @@ pub async fn stop_after_bind_failure(
     Err(Box::new(error))
 }
 
+/// Bind TCP for `mode`, then rebuild the counterfactual state and start its worker.
+///
+/// A serve path awaits this before it serves anything. `erasure` says whether
+/// claim members can run.
+///
+/// # Errors
+/// A bind failure, or a failed rebuild, which refuses startup.
+pub async fn bind_with_counterfactual_worker(
+    gateway: &Gateway,
+    erasure: &LocalErasureStartV1,
+    mode: &GatewayModeBindingV1,
+) -> io::Result<(TcpListener, CounterfactualWorkerTaskV1)> {
+    let listener = TcpListener::bind(mode.tcp_addr()).await?;
+    let started = start_counterfactual_worker(gateway, erasure, mode).await;
+    started
+        .map(|worker| (listener, worker))
+        .map_err(io::Error::other)
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    fn harness() -> Gateway {
+        let host = ErasureExecutionHostV1::open_verified_empty(
+            StoreConfig::Memory,
+            pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
+        );
+        let gateway = host.map(Gateway::unprotected_for_harness);
+        match gateway {
+            Ok(Ok(gateway)) => gateway,
+            _ => std::panic::resume_unwind(Box::new("no harness Gateway")),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listener_is_given_out_only_with_a_rebuilt_worker() -> io::Result<()> {
+        let mode = crate::mode_profile::test_binding(
+            crate::mode_profile::GatewayModeProfileIdV1::Local,
+            [],
+        );
+        let erasure = LocalErasureStartV1::default();
+        let gateway = harness();
+        let (listener, worker) = bind_with_counterfactual_worker(&gateway, &erasure, &mode).await?;
+        assert_ne!(listener.local_addr()?.port(), 0);
+        worker.stop().await;
+
+        // A rebuild that does not run refuses startup.
+        drop(gateway.shutdown().await);
+        let refused = bind_with_counterfactual_worker(&gateway, &erasure, &mode).await;
+        assert_eq!(
+            refused.err().map(|error| error.to_string()).as_deref(),
+            Some("the store did not run the counterfactual rebuild")
+        );
+        drop(gateway);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_taken_address_fails_before_the_rebuild() -> io::Result<()> {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let composition = crate::mode_profile::GatewayServeCompositionV1 {
+            tcp_addr: taken.local_addr()?,
+            owntracks_owner_key: None,
+            fork_admission_socket: None,
+            ledger_source: None,
+            network_grants: std::collections::BTreeSet::new(),
+            listed_hosts: std::collections::BTreeSet::new(),
+        };
+        let mode = crate::mode_profile::test_binding_of(
+            crate::mode_profile::GatewayModeProfileIdV1::Local,
+            composition,
+        );
+        let gateway = harness();
+        let refused =
+            bind_with_counterfactual_worker(&gateway, &LocalErasureStartV1::default(), &mode).await;
+        assert_eq!(
+            refused.err().map(|error| error.kind()),
+            Some(io::ErrorKind::AddrInUse)
+        );
+        drop(gateway);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn a_stale_binding_ends_the_serve_loop_and_exits_nonzero() {

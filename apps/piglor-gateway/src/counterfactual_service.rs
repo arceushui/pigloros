@@ -106,6 +106,13 @@ impl CounterfactualStateV1 {
     }
 }
 
+impl Gateway {
+    /// The one set of counterfactual Timelines, which the Fork listener reads.
+    pub(crate) fn counterfactual_timelines(&self) -> Arc<RwLock<CounterfactualTimelinesV1>> {
+        Arc::clone(&self.counterfactual.timelines)
+    }
+}
+
 /// Why the startup rebuild refused the process.
 #[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
 pub enum CounterfactualStartErrorV1 {
