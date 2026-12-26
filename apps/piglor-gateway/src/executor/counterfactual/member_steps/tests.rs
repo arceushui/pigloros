@@ -199,7 +199,7 @@ fn request() -> CommitRequestV1 {
             ordinal: 0,
             target_entity_id: Ulid::from(PARTICIPANT),
             field: FIELD.to_owned(),
-            value_micro: 1,
+            value_micro: 7,
             rationale: None,
         }],
     })
