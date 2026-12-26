@@ -5,6 +5,7 @@ use std::{sync::Arc, time::Duration};
 use axum::{
     extract::{Path, State},
     http::{header, HeaderMap},
+    middleware::from_fn,
     routing::{get, post},
     Router,
 };
@@ -26,6 +27,7 @@ use crate::{
         decision_preview::tests::{actor, ACTOR},
     },
     operation::ACTOR_ENTITY_HEADER,
+    problem::problem_instance,
     GatewayOperationV1,
 };
 
@@ -95,6 +97,8 @@ fn app(gateway: Gateway) -> Router {
         .route("/v1/forks/{fork_id}", get(get_fork))
         .route("/v1/ensembles/{ensemble_id}", get(get_ensemble))
         .route("/v1/ensembles/{ensemble_id}/result", get(get_result))
+        // Every Gateway router renders its problems with this layer.
+        .layer(from_fn(problem_instance))
         .with_state(gateway)
 }
 
@@ -430,15 +434,16 @@ async fn the_authority_decision_refuses_before_the_claim_is_read() -> TestResult
     Ok(())
 }
 
-async fn problem_of(response: Response) -> TestResult<(u16, Value, Value, Option<String>)> {
+/// The status, code, retry hint and `Retry-After` a handler answered with.
+fn problem_of(response: &Response) -> TestResult<(u16, Value, Value, Option<String>)> {
     let status = response.status().as_u16();
     let retry_after = response
         .headers()
         .get(header::RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    let bytes = axum::body::to_bytes(response.into_body(), 1 << 16).await?;
-    let body: Value = serde_json::from_slice(&bytes)?;
+    let problem = response.extensions().get::<ProblemV1>();
+    let body = problem.ok_or("no problem")?.body("/v1/forks/{fork_id}");
     Ok((
         status,
         body["code"].clone(),
@@ -447,8 +452,8 @@ async fn problem_of(response: Response) -> TestResult<(u16, Value, Value, Option
     ))
 }
 
-#[tokio::test]
-async fn every_failure_has_its_problem() -> TestResult {
+#[test]
+fn every_failure_has_its_problem() -> TestResult {
     use CounterfactualErrorV1 as Error;
     let quota = |refusal| Error::Quota(refusal);
     let minute = QuotaRefusalV1::PerMinute {
@@ -501,14 +506,14 @@ async fn every_failure_has_its_problem() -> TestResult {
     ];
     for (error, status, code, retryable) in cases {
         let given = format!("{error:?}");
-        let answered = problem_of(counterfactual_problem(error)).await?;
+        let answered = problem_of(&counterfactual_problem(error))?;
         assert_eq!(
             answered,
             (status, json!(code), json!(retryable), None),
             "{given}"
         );
     }
-    let answered = problem_of(counterfactual_problem(quota(minute))).await?;
+    let answered = problem_of(&counterfactual_problem(quota(minute)))?;
     let retry = Some("7".to_owned());
     assert_eq!(answered, (429, json!(limit), json!(true), retry));
     Ok(())

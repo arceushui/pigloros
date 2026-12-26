@@ -8750,6 +8750,7 @@ mod tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn gateway_listing(config: StoreConfig, kinds: &[&str]) -> (Gateway, String) {
         let mut store = open_store(config).test_ok();
+        Gateway::bind_test_erasure_gate(store.as_mut());
         let timeline = store.create_timeline("listed").test_ok().id();
         let entity = EntityId::new();
         let drafts: Vec<_> = kinds
