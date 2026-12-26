@@ -1,11 +1,18 @@
 use std::sync::Arc;
 
 use pos_conformance::ReplayClaimV1;
-use pos_core::{ErasureRecoveryLimitsV1, Timeline};
+use pos_core::counterfactual_store::test_fixtures::{
+    facts, frontier_frame, hash, hash_field, id_field, uint,
+};
+use pos_core::{
+    CounterfactualFactsV1, CounterfactualInvalidationOutcomeV1, ErasureRecoveryLimitsV1, Hash,
+    RecomputationFrontierBytesV1, Timeline,
+};
 use pos_runtime::{
     ErasureCoordinatorAuthorityV1, ErasureCoordinatorCompositionV1, RegisteredEventSchema,
 };
 use pos_store::StoreConfig;
+use ulid::Ulid;
 
 use super::*;
 use crate::executor::counterfactual::{
@@ -13,8 +20,13 @@ use crate::executor::counterfactual::{
         sources::tests::{must, parent, Sources},
         CommitRequestV1,
     },
-    plan_rebuild::tests::{ensemble_request, fork_request, installed, Fixture},
+    held_member::tests::invalidation_of,
+    plan_rebuild::tests::{
+        ensemble_request, fork_request, installed, seed_tick, store_file, while_closed, Fixture,
+    },
     run::{FailureAnswerV1, FailureCodeV1},
+    timelines::actor_results_root,
+    worker::ClaimEndV1,
 };
 use crate::local_fork_service::tests::ForkTestAuthority;
 
@@ -292,4 +304,300 @@ fn an_erased_parent_is_an_erased_input() {
     let mut fixture = fork_claim();
     fixture.sources.host.freeze_timeline_for_test(parent());
     assert!(erased(&mut fixture, None));
+}
+
+/// The `RCF1` values a resumed rebuild reads.
+struct Admitted {
+    plan: [u8; 32],
+    cut: [u8; 32],
+    suffix_end_tick: u64,
+    provenance: [u8; 32],
+}
+
+/// The admission provenance digest of a claim member, built by hand.
+fn admission_provenance(claim_event_id: Ulid, member: u8) -> [u8; 32] {
+    let material = [claim_event_id.to_bytes().as_slice(), &[member]].concat();
+    let domain = "PiglorOS Gateway CounterfactualAdmissionProvenance v1";
+    blake3::derive_key(domain, &material)
+}
+
+/// The fields of the `RCF1` that binds `admitted`, with empty lists.
+fn rcf1_fields(admitted: &Admitted) -> Vec<Vec<u8>> {
+    vec![
+        id_field([1; 16]),
+        hash_field(Hash::from_bytes(admitted.plan)),
+        hash_field(Hash::from_bytes(admitted.cut)),
+        hash_field(hash(3)),
+        vec![0x80],
+        vec![0x80],
+        vec![0x80],
+        uint(0),
+        uint(0),
+        uint(0),
+        vec![0x80],
+        uint(admitted.suffix_end_tick),
+        hash_field(hash(8)),
+        hash_field(Hash::from_bytes(admitted.provenance)),
+    ]
+}
+
+/// Commit the first generation of `child` under the `RCF1` of `fields`.
+fn commit_generation(
+    fixture: &mut Fixture,
+    child: TimelineId,
+    fields: &[Vec<u8>],
+) -> ForkGenerationV1 {
+    let bytes = frontier_frame(&fields.concat(), 0);
+    let frontier = must(RecomputationFrontierBytesV1::try_from_canonical(
+        bytes.clone(),
+    ));
+    let published = CounterfactualFactsV1 {
+        plan_digest: frontier.plan_digest(),
+        ..facts()
+    };
+    let command = invalidation_of(child, bytes);
+    let mut commands = must(fixture.sources.host.command_sender());
+    let outcome = must(commands.with_counterfactual_store(child, |ports| {
+        must(ports.publish_counterfactual_facts(child, published));
+        ports.commit_counterfactual_invalidation(&command)
+    }));
+    assert!(matches!(
+        outcome,
+        Ok(CounterfactualInvalidationOutcomeV1::Committed(_))
+    ));
+    ForkGenerationV1 {
+        fork: child,
+        generation: 1,
+    }
+}
+
+/// Member 0 of a claim with a committed generation.
+struct Resumable {
+    fixture: Fixture,
+    forked: ForkedMemberV1,
+    at: ForkGenerationV1,
+}
+
+impl Resumable {
+    /// Fork member 0 and commit the first `fields` fields of its admitted
+    /// `RCF1`, changed by `change`.
+    fn on(mut fixture: Fixture, change: impl FnOnce(&mut Admitted), fields: usize) -> Self {
+        let mut timelines = CounterfactualTimelinesV1::default();
+        let given = inputs(&fixture);
+        let forked = must(fork(&mut fixture, &mut timelines, 0, given));
+        let plan = &forked.rebuilt.plan;
+        let mut admitted = Admitted {
+            plan: plan.plan_digest,
+            cut: plan.parent_cut_digest,
+            suffix_end_tick: plan.horizon_tick,
+            provenance: admission_provenance(fixture.committed.claim_event_id, 0),
+        };
+        change(&mut admitted);
+        let whole = rcf1_fields(&admitted);
+        let at = commit_generation(&mut fixture, forked.timeline_id, &whole[..fields]);
+        Self {
+            fixture,
+            forked,
+            at,
+        }
+    }
+
+    fn changed(change: impl FnOnce(&mut Admitted)) -> Self {
+        Self::on(fork_claim(), change, 14)
+    }
+
+    fn resume_with(
+        &mut self,
+        timelines: &mut CounterfactualTimelinesV1,
+        inputs: PreForkInputsV1,
+    ) -> Result<ForkedMemberV1, ResumeRefusalV1> {
+        let claim = ClaimRefV1 {
+            claim_event_id: self.fixture.committed.claim_event_id,
+            entity: self.fixture.entity,
+            record: &self.fixture.committed.claim,
+        };
+        let host = &mut self.fixture.sources.host;
+        resume_fork(host, timelines, claim, 0, self.at, inputs)
+    }
+
+    /// Resume over a set that does not hold the child yet, which it then does.
+    fn resume(&mut self) -> Result<ForkedMemberV1, ResumeRefusalV1> {
+        let given = inputs(&self.fixture);
+        let mut timelines = CounterfactualTimelinesV1::default();
+        let answer = self.resume_with(&mut timelines, given);
+        let claim_event_id = self.fixture.committed.claim_event_id;
+        let child = Some(self.forked.timeline_id);
+        assert_eq!(timelines.member(claim_event_id, 0), child);
+        answer
+    }
+}
+
+const DELETED: ResumeRefusalV1 = ResumeRefusalV1::Claim(ClaimEndV1::InputDeleted);
+const CORRUPT: ResumeRefusalV1 = ResumeRefusalV1::Claim(ClaimEndV1::Corrupt);
+const UNEXPLAINED: ResumeRefusalV1 = ResumeRefusalV1::Member(FailureAnswerV1::Code {
+    code: FailureCodeV1::InternalSafeFailure,
+    retryable: false,
+});
+const PROFILE_CHANGED: ResumeRefusalV1 = ResumeRefusalV1::Member(FailureAnswerV1::Code {
+    code: FailureCodeV1::IncompatibleProfile,
+    retryable: false,
+});
+
+/// A resumed member gets the plan and Fork Timeline of its first run, with no
+/// Fork Timeline call.
+fn assert_resumed(config: StoreConfig) {
+    let fixture = claim_of(config, fork_request());
+    let mut committed = Resumable::on(fixture, |_| {}, 14);
+    let written = timelines_of(&mut committed.fixture);
+    assert_eq!(committed.resume(), Ok(committed.forked.clone()));
+    assert_eq!(timelines_of(&mut committed.fixture), written);
+}
+
+#[test]
+fn a_committed_member_is_resumed() {
+    assert_resumed(StoreConfig::Memory);
+}
+
+#[test]
+fn a_committed_member_is_resumed_over_sqlite() {
+    assert_resumed(StoreConfig::SqliteInMemory);
+}
+
+#[test]
+fn a_resumed_member_does_not_read_its_parents_cut_tick() {
+    let (_directory, path) = store_file();
+    let mut sources = Sources::on(fork_host(StoreConfig::Sqlite { path: path.clone() }));
+    while_closed(&mut sources, &path, fork_host, |file| seed_tick(file, 7));
+    let mut resumable = Resumable::on(committed(sources, fork_request()), |_| {}, 14);
+    assert_eq!(resumable.forked.rebuilt.plan.parent_cut_tick, 7);
+    while_closed(&mut resumable.fixture.sources, &path, fork_host, |file| {
+        let statements = "PRAGMA ignore_check_constraints = ON;
+             DROP TRIGGER counterfactual_dependency_commit_ranges_immutable;
+             UPDATE counterfactual_dependency_commit_ranges SET tick = -1;";
+        let connection = must(rusqlite::Connection::open(file));
+        must(connection.execute_batch(statements));
+    });
+    assert_eq!(resumable.resume(), Ok(resumable.forked.clone()));
+}
+
+#[test]
+fn the_cut_tick_is_field_13_less_the_horizon() {
+    // The horizon is 10 and the parent records no factual Tick.
+    let mut below = Resumable::changed(|admitted| admitted.suffix_end_tick = 9);
+    assert_eq!(below.resume(), Err(CORRUPT));
+    let mut equal = Resumable::changed(|admitted| admitted.suffix_end_tick = 10);
+    assert_eq!(equal.resume(), Ok(equal.forked.clone()));
+    let mut above = Resumable::changed(|admitted| admitted.suffix_end_tick = 11);
+    assert_eq!(above.resume(), Err(UNEXPLAINED));
+}
+
+#[test]
+fn a_frontier_that_does_not_fit_is_corrupt() {
+    let changes: [fn(&mut Admitted); 3] = [
+        |admitted| admitted.provenance = [0x5a; 32],
+        // Another member's admission digest.
+        |admitted| admitted.provenance = admission_provenance(Ulid::from(1_u128), 0),
+        |admitted| admitted.plan = [8; 32],
+    ];
+    for change in changes {
+        assert_eq!(Resumable::changed(change).resume(), Err(CORRUPT));
+    }
+    // A frame that stops at its header has neither field.
+    let mut short = Resumable::on(fork_claim(), |_| {}, 4);
+    assert_eq!(short.resume(), Err(CORRUPT));
+}
+
+#[test]
+fn the_parent_cut_digest_comes_from_the_frontier() {
+    let mut other = Resumable::changed(|admitted| admitted.cut = [0x42; 32]);
+    assert_eq!(other.resume(), Err(UNEXPLAINED));
+}
+
+#[test]
+fn a_generation_without_a_receipt_is_corrupt() {
+    let mut resumable = Resumable::changed(|_| {});
+    resumable.at.generation = 2;
+    assert_eq!(resumable.resume(), Err(CORRUPT));
+}
+
+#[test]
+fn a_lost_room_ends_the_resumed_claim() {
+    let mut resumable = Resumable::changed(|_| {});
+    let room = &mut resumable.fixture.committed.claim.scenario_room;
+    room.provenance_digest = [9; 32];
+    assert_eq!(resumable.resume(), Err(CORRUPT));
+}
+
+#[test]
+fn a_resumed_member_without_its_content_ends() {
+    let mut missing = Resumable::changed(|_| {});
+    let content = &mut missing.fixture.committed.claim.request_content_ref;
+    content.event_id = Ulid::from(1_u128);
+    assert_eq!(missing.resume(), Err(UNEXPLAINED));
+
+    let mut erased = Resumable::changed(|_| {});
+    let root = actor_results_root(Ulid::from(0x52_u128));
+    erased.fixture.sources.host.freeze_timeline_for_test(root);
+    let deleted = ResumeRefusalV1::Member(FailureAnswerV1::Code {
+        code: FailureCodeV1::InputDeleted,
+        retryable: false,
+    });
+    assert_eq!(erased.resume(), Err(deleted));
+}
+
+#[test]
+fn an_erased_fork_or_parent_ends_the_resumed_claim() {
+    let mut fork_erased = Resumable::changed(|_| {});
+    let child = fork_erased.forked.timeline_id;
+    fork_erased
+        .fixture
+        .sources
+        .host
+        .freeze_timeline_for_test(child);
+    assert_eq!(fork_erased.resume(), Err(DELETED));
+
+    let mut parent_erased = Resumable::changed(|_| {});
+    let host = &parent_erased.fixture.sources.host;
+    host.freeze_timeline_for_test(parent());
+    assert_eq!(parent_erased.resume(), Err(DELETED));
+}
+
+#[test]
+fn a_resumed_member_still_has_its_pre_fork_check() {
+    let mut structural = Resumable::changed(|_| {});
+    let given = PreForkInputsV1 {
+        built: composition(Some("world.observed")),
+        ..inputs(&structural.fixture)
+    };
+    let mut timelines = CounterfactualTimelinesV1::default();
+    let answer = structural.resume_with(&mut timelines, given);
+    assert_eq!(answer, Err(PROFILE_CHANGED));
+
+    let mut differing = Resumable::changed(|_| {});
+    let mut given = inputs(&differing.fixture);
+    given.admitted.bindings.scheduler_digest = [0x99; 32];
+    let answer = differing.resume_with(&mut timelines, given);
+    assert_eq!(answer, Err(UNEXPLAINED));
+}
+
+#[test]
+fn a_failed_read_that_may_pass_writes_nothing() {
+    let (_directory, path) = store_file();
+    let sources = Sources::on(fork_host(StoreConfig::Sqlite { path: path.clone() }));
+    let mut resumable = Resumable::on(committed(sources, fork_request()), |_| {}, 14);
+    while_closed(&mut resumable.fixture.sources, &path, fork_host, |file| {
+        let statements = "DROP TRIGGER counterfactual_artifacts_immutable;
+             UPDATE counterfactual_artifacts SET artifact_bytes = 7;";
+        let connection = must(rusqlite::Connection::open(file));
+        must(connection.execute_batch(statements));
+    });
+    assert_eq!(resumable.resume(), Err(ResumeRefusalV1::Unread));
+}
+
+#[test]
+fn a_poisoned_host_holds_a_resumed_member() {
+    let mut resumable = Resumable::changed(|_| {});
+    let child = resumable.forked.timeline_id;
+    poison(&mut resumable.fixture.sources.host, child);
+    assert_eq!(resumable.resume(), Err(ResumeRefusalV1::Held));
 }
