@@ -253,10 +253,26 @@ impl Fixture {
     /// Commit over the host of `sources`.
     #[must_use]
     pub fn on(
+        sources: Sources,
+        request: CommitRequestV1,
+        claim: ReplayClaimV1,
+        changes: &[Change],
+    ) -> Self {
+        let consent_refs = ConsentRefsV1 {
+            room: Ulid::from(21_u128),
+            grant: Ulid::from(22_u128),
+        };
+        Self::consenting(sources, request, claim, changes, consent_refs)
+    }
+
+    /// [`Self::on`] for a claim that names `consent_refs`.
+    #[must_use]
+    pub fn consenting(
         mut sources: Sources,
         request: CommitRequestV1,
         claim: ReplayClaimV1,
         changes: &[Change],
+        consent_refs: ConsentRefsV1,
     ) -> Self {
         let mut admitted = installed(&sources);
         admitted.bindings.replay_claim = claim;
@@ -267,10 +283,7 @@ impl Fixture {
                 actor: Ulid::from(ACTOR),
                 consent_epoch: 42,
                 consent_decision_digest: DECISION,
-                consent_refs: ConsentRefsV1 {
-                    room: Ulid::from(21_u128),
-                    grant: Ulid::from(22_u128),
-                },
+                consent_refs,
                 idempotency_key: b"key".to_vec(),
             },
             request,
