@@ -1808,6 +1808,15 @@ impl StoreExecutor {
             ProducedUnderCommand { commit, reply }
         )))
     }
+    /// Read the store-wide redaction generation and `world-bodies` Logical
+    /// Head and identifiers for `GET /v1/authoring-context`.
+    pub(crate) async fn authoring_context_snapshot(
+        &self,
+    ) -> Result<AuthoringContextStoreSnapshotV1, StoreExecutorError> {
+        submit!(self, |reply| Command::Action(Box::new(
+            AuthoringContextSnapshotCommand { reply }
+        )))
+    }
     pub(crate) async fn remove_append_identities_bounded(
         &self,
         scope: AppendDedupScope,
@@ -2677,6 +2686,60 @@ impl WorkerCommandV1 for ProducedUnderCommand {
     fn expire_unrun(self: Box<Self>) {
         drop(self.reply.send(Err(StoreExecutorError::DeadlineExceeded)));
     }
+}
+
+/// Store-owned fields read for `GET /v1/authoring-context`.
+pub(crate) struct AuthoringContextStoreSnapshotV1 {
+    pub(crate) redaction_generation: u64,
+    pub(crate) world_bodies_head: u64,
+    pub(crate) world_bodies: Vec<EntityId>,
+}
+
+struct AuthoringContextSnapshotCommand {
+    reply: oneshot::Sender<Result<AuthoringContextStoreSnapshotV1, StoreExecutorError>>,
+}
+
+impl WorkerCommandV1 for AuthoringContextSnapshotCommand {
+    fn run_on_worker(self: Box<Self>, state: &mut ExecutorState) {
+        let result = match &mut state.store {
+            ExecutorStore::Host(host, _) => read_host_authoring_context_snapshot(host),
+            #[cfg(test)]
+            ExecutorStore::Generic(_) | ExecutorStore::Gateway(_) => {
+                Ok(AuthoringContextStoreSnapshotV1 {
+                    redaction_generation: 0,
+                    world_bodies_head: 0,
+                    world_bodies: Vec::new(),
+                })
+            }
+        };
+        drop(self.reply.send(result));
+    }
+
+    fn expire_unrun(self: Box<Self>) {
+        drop(self.reply.send(Err(StoreExecutorError::DeadlineExceeded)));
+    }
+}
+
+fn sender_redaction_generation(
+    reads: &mut ErasureReadSenderV1<'_>,
+) -> Result<u64, ErasureHostErrorV1> {
+    reads.export_redaction_generation()
+}
+
+fn read_host_authoring_context_snapshot(
+    host: &mut ErasureExecutionHostV1,
+) -> Result<AuthoringContextStoreSnapshotV1, StoreExecutorError> {
+    let redaction_generation = host
+        .read_fenced(sender_redaction_generation)
+        .map_err(consent_read::executor_error)?;
+    let (world_bodies_head, world_bodies) =
+        crate::world_bodies::recorded_world_bodies_with_head(host)
+            .map_err(|error| StoreExecutorError::Store(CoreError::Storage(error.to_string())))?;
+    Ok(AuthoringContextStoreSnapshotV1 {
+        redaction_generation,
+        world_bodies_head,
+        world_bodies,
+    })
 }
 
 /// The result of one Gateway revision operation on the host store (#304).

@@ -137,11 +137,14 @@ mod tests {
             plugin_id: plugin_id.to_owned(),
             version: "0.1.0".to_owned(),
         };
+        let expected_digest = capability_set_hash_v1([Kind::new("described.action.v1")].iter());
         assert_eq!(
             catalogue.resolve(&reference("described-actions")),
-            Ok(capability_set_hash_v1(
-                [Kind::new("described.action.v1")].iter()
-            ))
+            Ok(expected_digest)
+        );
+        assert_eq!(
+            catalogue.plugins().collect::<Vec<_>>(),
+            vec![("described-actions", "0.1.0", expected_digest)]
         );
         assert!(catalogue.resolve(&reference("other")).is_err());
         Ok(())

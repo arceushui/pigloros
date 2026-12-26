@@ -1267,6 +1267,113 @@
         }
       }
     },
+    "/v1/authoring-context": {
+      "get": {
+        "operationId": "getAuthoringContext",
+        "x-pigloros-status": "served",
+        "x-pigloros-listeners": [
+          "loopback"
+        ],
+        "description": "Read the host's read-only authoring discovery context for the authenticated Principal: the configured governance record identifier, bundled Plugins admitted by the host catalogue, recorded world body identifiers, and the store's monotonic subject-erasure redaction generation. Protected by `session.read` for the acting entity like `GET /v1/session`.",
+        "parameters": [
+          {
+            "name": "x-piglor-actor-entity",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Ulid"
+            },
+            "description": "The acting entity; the Local Principal's grant must cover `session.read` for it. Without it the read is `401 unauthenticated`."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The host's authoring discovery context.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthoringContext"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "`unauthenticated`: the host has no Local Principal, or the request names no actor.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`unauthorized` (no grant covers the actor and `session.read`) or `revoked` (the session authority was revoked or expired). Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`resource-limit-exceeded` (retryable): the caller or the host reached its denial-record bound for the current window. The denial is not recorded individually and not answered as a denial; the bound's suppressed denials are counted in a durable per-window marker.",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`temporarily-unavailable`: a host that cannot vouch for its revocation state, read its authoring context snapshot or record denial evidence.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Problem"
+          }
+        }
+      }
+    },
     "/v1/scenario-rooms": {
       "post": {
         "operationId": "createScenarioRoom",
@@ -7361,6 +7468,88 @@
             "description": "The store binding epoch: 1 at bind, incremented on every rotation and migration."
           }
         }
+      },
+      "AuthoringContext": {
+        "$id": "urn:pigloros:gateway:v1:schema:authoring-context",
+        "type": "object",
+        "description": "Read-only host discovery context for scenario authoring and multi-request read bracketing. `id` is the authenticated Principal's ULID. `generation` is monotonic over Session authority/consent generation, store-wide `redaction_generation`, and the host `world-bodies` Timeline Logical Head. `provenance.digest` is BLAKE3(UTF-8 `PiglorOS.GatewayAuthoringContext.v1` || 0x00 || canonical RFC 8949 §4.2 CBOR encoding of the 8-element definite-length array `[id, generation, redaction_generation, mode_profile.mode_profile_digest, mode_profile.binding_epoch, governance_record_id, admitted_plugins_rows, world_bodies]`, where each `admitted_plugins_rows` item is `[plugin_id, version, release_digest]`), and its origin is `host-derived`.",
+        "allOf": [
+          {
+            "$ref": "urn:pigloros:gateway:v1:schema:resource-envelope"
+          }
+        ],
+        "required": [
+          "schema_id",
+          "id",
+          "generation",
+          "redaction_generation",
+          "provenance",
+          "mode_profile",
+          "execution_profile",
+          "availability",
+          "governance_record_id",
+          "admitted_plugins",
+          "world_bodies"
+        ],
+        "properties": {
+          "schema_id": {
+            "const": "urn:pigloros:gateway:v1:schema:authoring-context"
+          },
+          "redaction_generation": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991,
+            "description": "The store's current monotonic subject-erasure redaction generation."
+          },
+          "governance_record_id": {
+            "oneOf": [
+              {
+                "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The host's configured governance record ULID, or null when unconfigured."
+          },
+          "admitted_plugins": {
+            "type": "array",
+            "maxItems": 32,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "plugin_id",
+                "version",
+                "release_digest"
+              ],
+              "properties": {
+                "plugin_id": {
+                  "$ref": "urn:pigloros:gateway:v1:schema:domain-key"
+                },
+                "version": {
+                  "type": "string",
+                  "maxLength": 64,
+                  "pattern": "^(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})$"
+                },
+                "release_digest": {
+                  "$ref": "urn:pigloros:gateway:v1:schema:digest"
+                }
+              }
+            },
+            "description": "Bundled Plugins admitted by the host catalogue, sorted strictly ascending by `(plugin_id UTF-8 bytes, numeric SemVer core tuple)` with unique `(plugin_id, version)` pairs."
+          },
+          "world_bodies": {
+            "type": "array",
+            "maxItems": 256,
+            "uniqueItems": true,
+            "items": {
+              "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+            },
+            "description": "World body ULIDs recorded on the host `world-bodies` Timeline, sorted strictly ascending by canonical uppercase ULID text."
+          }
+        },
+        "unevaluatedProperties": false
       }
     },
     "parameters": {
@@ -8281,6 +8470,34 @@
           "code": "resource-limit-exceeded",
           "status": 429
         }
+      }
+    },
+    "authoring_context_admitted_plugins": {
+      "value": 32,
+      "unit": "items",
+      "scope": "structural",
+      "origin": "code",
+      "source": "pos-runtime MAX_REQUIRED_PLUGINS_V1",
+      "surface": "served",
+      "direction": "response",
+      "enforced_by": {
+        "schema": [
+          "/components/schemas/AuthoringContext/properties/admitted_plugins/maxItems"
+        ]
+      }
+    },
+    "authoring_context_world_bodies": {
+      "value": 256,
+      "unit": "items",
+      "scope": "structural",
+      "origin": "code",
+      "source": "apps/piglor-gateway MAX_WORLD_BODIES",
+      "surface": "served",
+      "direction": "response",
+      "enforced_by": {
+        "schema": [
+          "/components/schemas/AuthoringContext/properties/world_bodies/maxItems"
+        ]
       }
     }
   },

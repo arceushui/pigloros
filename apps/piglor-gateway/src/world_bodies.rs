@@ -173,15 +173,30 @@ fn recorded_events(host: &mut ErasureExecutionHostV1) -> Result<Vec<Event>, Eras
     }
 }
 
-/// The bodies of the last of `events`, none when there is no Event.
-fn latest_bodies(events: &[Event]) -> Result<Vec<EntityId>, WorldBodiesErrorV1> {
+/// The Logical Head sequence and bodies of the last of `events`, `(0, [])`
+/// when there is no Event.
+fn latest_bodies_with_head(events: &[Event]) -> Result<(u64, Vec<EntityId>), WorldBodiesErrorV1> {
     match events.last() {
-        None => Ok(Vec::new()),
+        None => Ok((0, Vec::new())),
         Some(event) if event.event_type.as_str() == WORLD_BODIES_EVENT_TYPE_V1 => {
-            decode_world_bodies(event.payload.as_slice())
+            decode_world_bodies(event.payload.as_slice()).map(|bodies| (event.seq.as_u64(), bodies))
         }
         Some(_) => Err(WorldBodiesErrorV1::Record),
     }
+}
+
+/// The Logical Head sequence and world bodies the store of `host` records:
+/// `(0, [])` when the store records no `world-bodies` Timeline.
+///
+/// # Errors
+/// Returns an error when the host cannot read the Timeline, or the latest
+/// record is not a canonical `WBD1` record.
+pub(crate) fn recorded_world_bodies_with_head(
+    host: &mut ErasureExecutionHostV1,
+) -> io::Result<(u64, Vec<EntityId>)> {
+    recorded_events(host)
+        .map_err(erasure_host_failure)
+        .and_then(|events| latest_bodies_with_head(&events).map_err(io::Error::other))
 }
 
 /// The world bodies the store of `host` records: those of the latest record,
@@ -193,9 +208,7 @@ fn latest_bodies(events: &[Event]) -> Result<Vec<EntityId>, WorldBodiesErrorV1> 
 pub(crate) fn recorded_world_bodies(
     host: &mut ErasureExecutionHostV1,
 ) -> io::Result<Vec<EntityId>> {
-    recorded_events(host)
-        .map_err(erasure_host_failure)
-        .and_then(|events| latest_bodies(&events).map_err(io::Error::other))
+    recorded_world_bodies_with_head(host).map(|(_, bodies)| bodies)
 }
 
 /// Open the `world-bodies` Timeline and append the record of `bodies` to it

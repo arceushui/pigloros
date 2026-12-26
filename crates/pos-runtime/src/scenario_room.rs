@@ -274,6 +274,18 @@ impl ScenarioRoomCatalogueV1 {
             _ => Err(ScenarioRoomErrorV1::PluginNotBundled),
         }
     }
+
+    /// Iterate `(plugin_id, version, release_digest)` entries bundled in this
+    /// catalogue.
+    pub fn plugins(&self) -> impl Iterator<Item = (&str, &str, Hash)> {
+        self.plugins.iter().map(|plugin| {
+            (
+                plugin.name.as_str(),
+                plugin.version.as_str(),
+                plugin.capability_set_hash,
+            )
+        })
+    }
 }
 
 /// The `capability_set_hash` of one registered Plugin (amendment A3): the

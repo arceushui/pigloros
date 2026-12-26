@@ -135,6 +135,36 @@ impl GatewaySessionV1 {
 }
 
 impl GatewayAuthorization {
+    /// The pinned authority snapshot needed by `GET /v1/authoring-context`
+    /// under the held read permit: Principal, Session authority+consent
+    /// generation, bound execution mode, and optional governance record ID.
+    pub(crate) fn authoring_context_authority(
+        &self,
+        decision: &GatewayAuthorizationDecision,
+    ) -> Option<(PrincipalRefV1, u64, GatewaySessionModeV1, Option<EntityId>)> {
+        let pinned = self.pinned();
+        let authority = pinned.view.authority();
+        let consented = pinned.consented.as_ref();
+        let consent_chain_head = consented.map_or(0, GatewayConsentedAuthorityV1::head_position);
+        let consent_head = consented
+            .and_then(GatewayConsentedAuthorityV1::consents)
+            .map_or(0, |consents| consents.head().as_u64());
+        let session_generation = authority
+            .head_position()
+            .as_u64()
+            .saturating_add(consent_chain_head)
+            .saturating_add(consent_head);
+        let governance = self.governance_record();
+        self.session_mode.clone().map(|mode| {
+            (
+                decision.principal().clone(),
+                session_generation,
+                mode,
+                governance,
+            )
+        })
+    }
+
     /// The `Session` of the Principal `decision` admitted to read it, or
     /// `None` for an authorizer bound to no execution mode.
     ///

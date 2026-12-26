@@ -42,6 +42,14 @@ Every operation has an `operationId` and an `x-pigloros-status`:
 - `GET /v1/session` is served: the acting Principal's own Session, derived by the host
   from its recorded grant, the bound execution mode and the authority evaluator, never from the
   request. It requires the `session.read` grant like any protected operation.
+- `GET /v1/authoring-context` is served: read-only host discovery context for the acting
+  Principal under `session.read`, exposing `governance_record_id`, bundled `admitted_plugins`
+  sorted by `(plugin_id UTF-8 bytes, numeric SemVer core tuple)`, recorded `world_bodies`
+  sorted by canonical uppercase ULID text, and the store's monotonic `redaction_generation`.
+  Its `provenance.digest` is BLAKE3(UTF-8 `PiglorOS.GatewayAuthoringContext.v1` || 0x00 ||
+  canonical RFC 8949 §4.2 CBOR of the 8-element array `[id, generation, redaction_generation,
+  mode_profile.mode_profile_digest, mode_profile.binding_epoch, governance_record_id,
+  admitted_plugins_rows, world_bodies]`), and its origin is `host-derived`.
 - The server currently returns `contract.contract_version: 1.0.0-draft`; the schema also accepts
   `1.0.0`.
 - `POST /v1/me/consent-revocations` is served: the acting Principal revokes one of the

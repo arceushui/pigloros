@@ -1,0 +1,50 @@
+{
+  "name": "authoring-context-local",
+  "operation_id": "getAuthoringContext",
+  "request": {
+    "headers": {
+      "x-piglor-actor-entity": "01JC0GATEWAYF1XTVREACT0R00"
+    }
+  },
+  "request_valid": true,
+  "response": {
+    "status": 200,
+    "body": {
+      "schema_id": "urn:pigloros:gateway:v1:schema:authoring-context",
+      "id": "01JC0GATEWAYW90PR1NC1PA1A1",
+      "generation": 2,
+      "redaction_generation": 0,
+      "provenance": {
+        "digest": "e7b3b8300e5525e87e7ff09092489deb8e94048bbb98883557e4d13943319585",
+        "origin": "host-derived"
+      },
+      "mode_profile": {
+        "profile_kind": "gateway-mode-v1",
+        "mode_profile_id": "gateway-mode-local-v1",
+        "mode": "local",
+        "mode_profile_digest": "26d6c7e75b11df673a1ef2d3210733b4ca431648eab0b9ae93bf4a6f6e69da3f",
+        "binding_epoch": 1
+      },
+      "execution_profile": {
+        "profile_kind": "epf1",
+        "state": "unavailable",
+        "reason": "not-installed"
+      },
+      "availability": {
+        "state": "available",
+        "withheld": []
+      },
+      "governance_record_id": "01JC0GATEWAYW90G0VERNANCE1",
+      "admitted_plugins": [
+        {
+          "plugin_id": "gateway-world-actions",
+          "version": "0.1.0",
+          "release_digest": "988699bb5d887cb637e7c64990b000b08d285236b106681756225da87394e403"
+        }
+      ],
+      "world_bodies": [
+        "01JC0GATEWAYF1XTVREB0DY000"
+      ]
+    }
+  }
+}
