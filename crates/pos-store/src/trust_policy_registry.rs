@@ -206,8 +206,8 @@ impl CurrentTrustPolicyV1 {
     }
 }
 
-/// Whether the current TPS1 trusts one EPF1: its raw digest and signing root,
-/// or why not.
+/// Whether the current TPS1 permits one EPF1 and its claimed signing root: the
+/// raw digest and that root, or why not. The EPF1 signature is not verified.
 pub type Epf1TrustVerdictV1 = Result<([u8; 32], TrustPolicyRootV1), TrustPolicyRegistryErrorV1>;
 
 /// Safe, closed TPS1 deployment admission errors.
@@ -423,8 +423,8 @@ impl DeploymentTrustPolicyRegistryV1 {
     /// compared, never advanced.
     ///
     /// # Errors
-    /// Fails as [`Self::current_trust_policy`] does, and when the release's
-    /// [`DeploymentClockV1`] refuses `now`. A refusal of one EPF1 is its own
+    /// Fails as [`Self::current_trust_policy`] does, when `now` is before the
+    /// Unix epoch, and when the release's [`DeploymentClockV1`] refuses `now`. A refusal of one EPF1 is its own
     /// verdict and leaves the others unaffected.
     pub fn verify_current_epf1s(
         &self,
@@ -2290,6 +2290,35 @@ mod tests {
             assert_eq!(current.bytes(), successor);
             assert_eq!(verdicts, [Err(refusal)]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_read_during_an_advance_sees_one_whole_policy() -> Result<(), Box<dyn std::error::Error>> {
+        const LAST_EPOCH: u64 = 40;
+        let (_directory, path, snapshot, genesis, _) = provisioned()?;
+        let open =
+            || DeploymentTrustPolicyRegistryV1::open_current(&path, release(&snapshot, &genesis));
+        let (reader, mut operator) = (open()?, open()?);
+        let mut successors = Vec::new();
+        let mut previous = genesis.clone();
+        for epoch in 2..=LAST_EPOCH {
+            let mut successor = successor_of(&snapshot, &previous);
+            successor.epoch = epoch;
+            previous = signed(successor)?;
+            successors.push(previous.clone());
+        }
+        let advances = std::thread::spawn(move || {
+            successors
+                .iter()
+                .try_for_each(|tps1| operator.advance_at(tps1, TEST_NOW).map(|_| ()))
+        });
+        while !advances.is_finished() {
+            reader.verify_current_epf1s(&[], at(TEST_NOW))?;
+        }
+        assert_eq!(advances.join().ok(), Some(Ok(())));
+        let (current, _) = reader.verify_current_epf1s(&[], at(TEST_NOW))?;
+        assert_eq!(current.snapshot().epoch, LAST_EPOCH);
         Ok(())
     }
 
