@@ -348,12 +348,25 @@ fn own_claim(
     }
 }
 
+/// The evidence of a consent refusal, ready to record; `None` when its
+/// decision cannot name one.
+type PendingRefusalV1 = Option<(Arc<GatewayAuthorization>, PendingAuthorityDenial)>;
+
+/// Why the caller's own counterfactual Fork is not listed.
+pub(crate) enum ForkRefusalV1 {
+    /// A consent of the claim refuses it; recorded once the caller holds no
+    /// authority fence.
+    Consent(PendingRefusalV1),
+    /// Ownership could not be decided now.
+    Failed(GatewayError),
+}
+
 /// A listing that could not decide ownership is a retryable `503`.
-fn listing_failure(error: CounterfactualErrorV1) -> GatewayError {
-    match error {
+fn listing_failure(error: CounterfactualErrorV1) -> ForkRefusalV1 {
+    ForkRefusalV1::Failed(match error {
         CounterfactualErrorV1::Gateway(error) => error,
         _ => GatewayError::StoreExecutorUnhealthy,
-    }
+    })
 }
 
 /// What a stored claim whose consents `stop` it is refused as.
@@ -484,14 +497,15 @@ impl Gateway {
     /// for every other Timeline.
     ///
     /// # Errors
-    /// The recorded refusal when a consent of the caller's own claim is revoked
-    /// or not held, and a retryable failure when the store does not answer.
+    /// [`ForkRefusalV1::Consent`] when a consent of the caller's own claim is
+    /// revoked or not held, and [`ForkRefusalV1::Failed`] when the store does
+    /// not answer.
     pub(crate) async fn listed_fork(
         &self,
         decision: &GatewayAuthorizationDecision,
         actor: EntityId,
         timeline: TimelineId,
-    ) -> Result<Option<TimelineId>, GatewayError> {
+    ) -> Result<Option<TimelineId>, ForkRefusalV1> {
         let Some((claim_event_id, _)) = self
             .counterfactual
             .read_timelines(|timelines| timelines.claim_of(timeline))
@@ -522,7 +536,16 @@ impl Gateway {
             return Ok(record.map(|_| timeline));
         };
         let denial = self.pending_denial(Some(decision), refusal_of(stop));
-        Err(self.record_refusal(denial).await)
+        Err(ForkRefusalV1::Consent(denial))
+    }
+
+    /// Record and answer why a Fork is not listed; call it with no authority
+    /// fence held.
+    pub(crate) async fn answer_fork_refusal(&self, refusal: ForkRefusalV1) -> GatewayError {
+        match refusal {
+            ForkRefusalV1::Consent(denial) => self.record_refusal(denial).await,
+            ForkRefusalV1::Failed(error) => error,
+        }
     }
 
     /// Whether the permit's caller may project the counterfactual Fork
@@ -535,7 +558,7 @@ impl Gateway {
         &self,
         permit: &GatewayOperationPermitV1,
         timeline: TimelineId,
-    ) -> Result<bool, GatewayError> {
+    ) -> Result<bool, ForkRefusalV1> {
         let Some(decision) = permit.decision() else {
             return Ok(false);
         };
@@ -731,7 +754,7 @@ impl Gateway {
         &self,
         decision: Option<&GatewayAuthorizationDecision>,
         refusal: ConsentRefusalV1,
-    ) -> Option<(Arc<GatewayAuthorization>, PendingAuthorityDenial)> {
+    ) -> PendingRefusalV1 {
         let (outcome, error) = refusal.evidence();
         self.authorization
             .clone()
@@ -741,10 +764,7 @@ impl Gateway {
     }
 
     /// Record `denial` and answer what it was recorded as.
-    async fn record_refusal(
-        &self,
-        denial: Option<(Arc<GatewayAuthorization>, PendingAuthorityDenial)>,
-    ) -> GatewayError {
+    async fn record_refusal(&self, denial: PendingRefusalV1) -> GatewayError {
         let Some((authorization, pending)) = denial else {
             return GatewayError::AuthorizationEvidenceUnavailable;
         };
