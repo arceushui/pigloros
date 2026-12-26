@@ -421,13 +421,14 @@ fn a_new_erasure_finishes_a_key_that_an_earlier_one_left_pending() -> TestResult
     let driver = LocalErasureDriverV1::new(signer_of(rotated_signer(), 2));
     // The pinned attempt makes no progress while the key file step refuses.
     let before = retained(&path)?;
-    assert!(matches!(
-        driver.drive(&mut host, attempted.request),
-        Err(_) | Ok(LocalErasureStepV1::Idle)
-    ));
+    assert_eq!(
+        driver.drive(&mut host, attempted.request).map(drop),
+        Err(ErasureHostErrorV1::AdapterFailure)
+    );
     assert_eq!(states(&path)?, [(1, pending_under(&key))]);
     assert_eq!(retained(&path)?, before);
-    let asked = file.removed().len();
+    // The execution and the drive each asked the key file step once.
+    assert_eq!(file.removed().len(), 2);
     refusing.store(false, Ordering::SeqCst);
     submitted(&mut host, 2, ErasureScopeV1::PrivateSubjectData)?;
     let receipt = finalized(driver.drive(&mut host, request_of(2)?)?)?;
@@ -440,10 +441,10 @@ fn a_new_erasure_finishes_a_key_that_an_earlier_one_left_pending() -> TestResult
     assert_eq!(keys, [ErasureAcknowledgementOutcomeV1::Acknowledged]);
     assert_eq!(states(&path)?, [(1, Destroyed)]);
     let removed = file.removed();
-    assert_eq!(removed.len(), asked + 1);
-    assert_eq!(removed[asked], removed[0]);
+    assert_eq!(removed.len(), 3);
+    assert_eq!(removed[2], removed[0]);
     assert_eq!(
-        removed[asked].erasure.map(|(identity, _)| identity.request),
+        removed[2].erasure.map(|(identity, _)| identity.request),
         Some(attempted.request)
     );
     // The key is destroyed under the first command's authorization.

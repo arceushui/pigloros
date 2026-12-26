@@ -172,12 +172,11 @@ impl LocalErasureDriverV1 {
     ///
     /// A request whose step fails is passed over and counted in
     /// [`LocalErasureAdvanceV1::deferred`], and it resumes on a later call.
-    /// Its step committed nothing, except that a refused key file step leaves
-    /// a person key's row and record committed as pending. A serving host
-    /// calls this
-    /// once per store command, so every other command of the host
-    /// interleaves between two transitions (ADR-136 §5; owner decision D7
-    /// of 2026-11-18 on #1413).
+    /// Its step committed nothing, except that a key command that failed
+    /// after its first transaction leaves the destruction pending. A serving
+    /// host calls this once per store command, so every other command of the
+    /// host interleaves between two transitions (ADR-136 §5; owner decision
+    /// D7 of 2026-11-18 on #1413).
     ///
     /// # Errors
     /// The payload-free error of a host whose requests cannot be listed.
@@ -249,8 +248,8 @@ impl LocalErasureDriverV1 {
     /// The payload-free error of the step: a signer refusal, an admission
     /// refusal such as a retry refused while another request of the subject
     /// holds it, an expired TPS1 or bundle, or a store or key file failure.
-    /// The step commits nothing more then, except that a refused key file
-    /// step leaves a person key's row and record committed as pending.
+    /// The step commits nothing more then, except that a key command that
+    /// failed after its first transaction leaves the destruction pending.
     pub fn step(
         &self,
         host: &mut ErasureExecutionHostV1,
