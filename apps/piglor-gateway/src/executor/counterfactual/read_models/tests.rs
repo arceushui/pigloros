@@ -1,5 +1,8 @@
 use pos_core::counterfactual_store::test_fixtures::{facts, hash};
-use pos_core::{CanonicalBytes, ErasureReferenceV1, EventDraft, Kind};
+use pos_core::{
+    CanonicalBytes, ErasureReferenceV1, EventDraft, EventId, GatewayModeBindingHostV1,
+    GatewayModeProfileRefV1, Kind,
+};
 use pos_store::StoreConfig;
 
 use super::*;
@@ -13,7 +16,8 @@ use crate::executor::counterfactual::{
     host::open_requests_timeline,
     records::{
         fork_operation, ConsentRefsV1, EnsembleContentV1, EnsembleForkRequestV1, EnsembleRequestV1,
-        EventRefV1, ForkContentV1, ForkRequestV1, InterventionRequestV1, ParentCutV1,
+        EventRefV1, ForkContentV1, ForkProvenanceV1, ForkRequestV1, InterventionRequestV1,
+        ParentCutV1,
     },
 };
 
@@ -211,12 +215,89 @@ fn running(label: &str, child: TimelineId) -> ForkMemberViewV1 {
     }
 }
 
+/// The mode binding a fixture's claim commits under.
+#[derive(Clone, Copy)]
+struct BoundMode {
+    profile: GatewayModeProfileIdV1,
+    /// The profile's served text.
+    id: &'static str,
+    epoch: u8,
+}
+
+/// The binding a fixture's host starts with.
+const FIRST_BINDING: BoundMode = BoundMode {
+    profile: GatewayModeProfileIdV1::Local,
+    id: "gateway-mode-local-v1",
+    epoch: 1,
+};
+
+/// The binding after one migration.
+const MIGRATED_BINDING: BoundMode = BoundMode {
+    profile: GatewayModeProfileIdV1::AirGapped,
+    id: "gateway-mode-air-gapped-v1",
+    epoch: 2,
+};
+
+/// One deterministic CBOR text item of at most 255 bytes.
+fn text_item(text: &str) -> Vec<u8> {
+    let length = must(u8::try_from(text.len()));
+    let mut item = if length < 24 {
+        vec![0x60 + length]
+    } else {
+        vec![0x78, length]
+    };
+    item.extend_from_slice(text.as_bytes());
+    item
+}
+
+/// The text item of a digest in lowercase hex.
+fn hex_item(digest: &[u8; 32]) -> Vec<u8> {
+    text_item(blake3::Hash::from_bytes(*digest).to_hex().as_str())
+}
+
+/// The provenance digest built byte by byte, from the stored claim payload, the
+/// result payload digests by member and the claim's mode binding.
+fn hand_built_digest(
+    record: &ClaimRecordV1,
+    claim: Ulid,
+    results: &BTreeMap<u8, [u8; 32]>,
+    mode: BoundMode,
+) -> [u8; 32] {
+    let (kind, plans) = match record.kind {
+        CounterfactualKindV1::Fork => ("fork", vec![plan()]),
+        CounterfactualKindV1::Ensemble => ("ensemble", vec![plan(), [0x13; 32]]),
+    };
+    let claim_digest = blake3::hash(&must(record.to_payload()));
+    let mut bytes = b"PiglorOS.GatewayForkProvenance.v1\0".to_vec();
+    bytes.push(0x8a);
+    bytes.extend(text_item("host-derived"));
+    bytes.extend(text_item(kind));
+    bytes.extend(text_item(&record.principal_id.to_string()));
+    bytes.extend(text_item(&record.actor_entity_id.to_string()));
+    bytes.extend(text_item(&claim.to_string()));
+    bytes.extend(hex_item(claim_digest.as_bytes()));
+    bytes.push(0x80 + must(u8::try_from(plans.len())));
+    for (member, digest) in (0..).zip(&plans) {
+        bytes.push(0x82);
+        bytes.extend(hex_item(digest));
+        let result = results.get(&member);
+        bytes.extend(result.map_or_else(|| vec![0xf6], hex_item));
+    }
+    bytes.extend(text_item(mode.id));
+    bytes.extend(hex_item(&record.mode_profile_digest));
+    bytes.push(mode.epoch);
+    *blake3::hash(&bytes).as_bytes()
+}
+
 /// A host holding one claim, its content, its room and its parent.
 struct Fixture {
     sources: Sources,
     timelines: CounterfactualTimelinesV1,
     record: ClaimRecordV1,
     claim: Ulid,
+    /// The payload digest of each member's written result.
+    results: BTreeMap<u8, [u8; 32]>,
+    mode: BoundMode,
 }
 
 impl Fixture {
@@ -225,7 +306,31 @@ impl Fixture {
         content: &StoredContentV1,
         edit: impl FnOnce(&mut ClaimRecordV1),
     ) -> Self {
+        let sources = Sources::on(fork_host(config));
+        Self::on(sources, FIRST_BINDING, content, edit)
+    }
+
+    /// A claim committed after the store migrated to the air-gapped profile.
+    fn migrated(config: StoreConfig, content: &StoredContentV1) -> Self {
         let mut sources = Sources::on(fork_host(config));
+        let binding = sources.host.gateway_mode_binding();
+        let current = must(binding.load_mode_binding());
+        let from = must(current.ok_or("unbound host")).profile().clone();
+        let to = must(GatewayModeProfileRefV1::try_new(
+            MIGRATED_BINDING.id,
+            [0x7a; 32],
+        ));
+        let permit = must(GatewayModeBindingHostV1::new().authorize_migration(from, to));
+        must(binding.migrate_mode(permit));
+        Self::on(sources, MIGRATED_BINDING, content, |_| {})
+    }
+
+    fn on(
+        mut sources: Sources,
+        mode: BoundMode,
+        content: &StoredContentV1,
+        edit: impl FnOnce(&mut ClaimRecordV1),
+    ) -> Self {
         must(open_requests_timeline(&mut sources.host));
         {
             let mut commands = must(sources.host.command_sender());
@@ -252,6 +357,8 @@ impl Fixture {
             timelines: CounterfactualTimelinesV1::default(),
             record,
             claim: claim.inner(),
+            results: BTreeMap::new(),
+            mode,
         }
     }
 
@@ -369,6 +476,14 @@ impl Fixture {
         }
     }
 
+    fn ended(&self, member: u8, child: TimelineId, state: MemberStateV1) -> MemberResultV1 {
+        match state {
+            MemberStateV1::Complete => self.complete(member, child),
+            MemberStateV1::Incomplete => self.incomplete(member, child, "append-conflict"),
+            MemberStateV1::Failed => self.failed(member, "append-conflict"),
+        }
+    }
+
     fn plant_result(&mut self, entity: EntityId, payload: Vec<u8>, cause: Option<EventId>) {
         let event = (entity, RESULT_EVENT_TYPE, payload);
         append(&mut self.sources.host, root(), event, cause);
@@ -376,7 +491,32 @@ impl Fixture {
 
     fn write(&mut self, result: &MemberResultV1) {
         let cause = Some(self.cause());
-        self.plant_result(entity(), must(result.to_payload()), cause);
+        let payload = must(result.to_payload());
+        let digest = *blake3::hash(&payload).as_bytes();
+        self.results.insert(result.member, digest);
+        self.plant_result(entity(), payload, cause);
+    }
+
+    fn hand_built(&self) -> [u8; 32] {
+        hand_built_digest(&self.record, self.claim, &self.results, self.mode)
+    }
+
+    /// The generation and digest of the Ensemble read, whose digest is the
+    /// hand-built one.
+    fn ensemble_progress(&mut self) -> (u64, [u8; 32]) {
+        let resource = must(self.read_ensemble()).resource;
+        assert_eq!(resource.provenance_digest, self.hand_built());
+        (resource.generation, resource.provenance_digest)
+    }
+
+    /// Drop the file store and open it again, rebuilding the member's Fork.
+    fn restart(&mut self, path: &str, child: TimelineId) {
+        self.sources.host = fork_host(StoreConfig::Memory);
+        self.sources.host = fork_host(StoreConfig::Sqlite {
+            path: path.to_owned(),
+        });
+        self.timelines = CounterfactualTimelinesV1::default();
+        self.timelines.insert_member(self.claim, 0, child);
     }
 
     fn plant_marker(&mut self, entity: EntityId, payload: Vec<u8>, cause: EventId) {
@@ -404,13 +544,15 @@ impl Fixture {
             claim_event_id: self.claim,
             claim: self.record.clone(),
             mode_profile: ClaimModeProfileV1 {
-                profile: GatewayModeProfileIdV1::Local,
+                profile: self.mode.profile,
                 digest: self.record.mode_profile_digest,
-                binding_epoch: NonZeroU64::MIN,
+                binding_epoch: must(NonZeroU64::try_from(u64::from(self.mode.epoch))),
             },
             replay_claim,
             tier: "strict",
             people_after_cut: "absent",
+            generation: 1 + must(u64::try_from(self.results.len())),
+            provenance_digest: self.hand_built(),
         }
     }
 
@@ -430,7 +572,6 @@ impl Fixture {
             resource: self.resource(RequestedClaimV1::Exact),
             member,
             correlation_id: self.room_correlation_id(),
-            provenance_digest: None,
         }
     }
 
@@ -467,10 +608,11 @@ impl Fixture {
 fn assert_fork_stages(config: StoreConfig) {
     let mut fixture = Fixture::over(config, &fork_of(RequestedClaimV1::Exact));
     let admitted = fixture.fork_view(view("first", LifecycleV1::Admitted));
-    assert_eq!(fixture.read_fork(), Ok(admitted));
+    assert_eq!(fixture.read_fork(), Ok(admitted.clone()));
     let child = fixture.start(0);
     let started = fixture.fork_view(running("first", child));
     assert_eq!(fixture.read_fork(), Ok(started.clone()));
+    assert_eq!(started.resource, admitted.resource);
     fixture.publish(child);
     assert_eq!(fixture.read_fork(), Ok(started));
     fixture.commit(child);
@@ -479,26 +621,17 @@ fn assert_fork_stages(config: StoreConfig) {
         recomputed_through_tick: Some(TICK),
         ..running("first", child)
     });
+    assert_eq!(committed.resource.generation, 1);
     assert_eq!(fixture.read_fork(), Ok(committed));
     let result = fixture.complete(0, child);
     fixture.write(&result);
-    let mut complete = fixture.fork_view(ForkMemberViewV1 {
+    let complete = fixture.fork_view(ForkMemberViewV1 {
         fork_generation: Some(1),
         suffix_digest: Some([0x5a; 32]),
         recomputed_through_tick: Some(TICK),
         state: LifecycleV1::Complete,
         ..running("first", child)
     });
-    let record = ForkProvenanceRecordV1 {
-        descriptor_hash: [0x61; 32],
-        parent_logical_head_seq: CUT,
-        parent_logical_head_digest: [0x62; 32],
-        tick_boundary_seq: CUT,
-        scheduler_seed: [4; 32],
-        plugin_composition_hash: [0x63; 32],
-    };
-    complete.provenance_digest =
-        Some(record.digest(&complete.correlation_id, &plan(), fixture.cause()));
     assert_eq!(fixture.read_fork(), Ok(complete));
 }
 
@@ -510,6 +643,59 @@ fn a_fork_is_read_at_each_stage() {
 #[test]
 fn a_fork_is_read_at_each_stage_over_sqlite() {
     assert_fork_stages(StoreConfig::SqliteInMemory);
+}
+
+#[test]
+fn an_ended_fork_is_at_generation_two_with_its_result_in_the_digest() {
+    for state in [
+        MemberStateV1::Complete,
+        MemberStateV1::Incomplete,
+        MemberStateV1::Failed,
+    ] {
+        let mut fixture = Fixture::fork();
+        let admitted = must(fixture.read_fork()).resource;
+        let child = fixture.start(0);
+        let forking = must(fixture.read_fork()).resource;
+        assert_eq!((admitted.generation, forking.generation), (1, 1));
+        assert_eq!(admitted.provenance_digest, fixture.hand_built());
+        assert_eq!(forking.provenance_digest, admitted.provenance_digest);
+
+        let result = fixture.ended(0, child, state);
+        fixture.write(&result);
+        let ended = must(fixture.read_fork()).resource;
+        assert_eq!(ended.generation, 2);
+        assert_eq!(ended.provenance_digest, fixture.hand_built());
+        assert_ne!(ended.provenance_digest, admitted.provenance_digest);
+    }
+}
+
+#[test]
+fn a_claim_under_a_later_binding_hashes_that_profile_and_epoch() {
+    for config in [StoreConfig::Memory, StoreConfig::SqliteInMemory] {
+        let mut fixture = Fixture::migrated(config, &fork_of(RequestedClaimV1::Exact));
+        let expected = fixture.fork_view(view("first", LifecycleV1::Admitted));
+        assert_eq!(fixture.read_fork(), Ok(expected));
+    }
+}
+
+#[test]
+fn a_fork_keeps_its_generation_and_digest_across_a_restart() {
+    for (ended, generation) in [(false, 1), (true, 2)] {
+        let directory = must(tempfile::tempdir());
+        let path = directory.path().join("restart.db");
+        let text = must(path.to_str().ok_or("temporary path is not UTF-8")).to_owned();
+        let config = StoreConfig::Sqlite { path: text.clone() };
+        let mut fixture = Fixture::over(config, &fork_of(RequestedClaimV1::Exact));
+        let child = fixture.start(0);
+        if ended {
+            let result = fixture.complete(0, child);
+            fixture.write(&result);
+        }
+        let before = fixture.read_fork();
+        fixture.restart(&text, child);
+        assert_eq!(fixture.read_fork(), before);
+        assert_eq!(before.map(|fork| fork.resource.generation), Ok(generation));
+    }
 }
 
 fn assert_ensemble_stages(config: StoreConfig) {
@@ -569,6 +755,39 @@ fn an_ensemble_is_read_at_each_stage() {
 #[test]
 fn an_ensemble_is_read_at_each_stage_over_sqlite() {
     assert_ensemble_stages(StoreConfig::SqliteInMemory);
+}
+
+#[test]
+fn an_ensemble_gains_one_generation_for_each_ended_member_in_any_order() {
+    let states = [
+        MemberStateV1::Complete,
+        MemberStateV1::Incomplete,
+        MemberStateV1::Failed,
+    ];
+    let pairs = states
+        .into_iter()
+        .flat_map(|first| states.map(|second| [first, second]));
+    for pair in pairs {
+        for order in [[0_u8, 1], [1, 0]] {
+            let mut fixture = Fixture::ensemble();
+            let children = [fixture.start(0), fixture.start(1)];
+            let before = fixture.ensemble_progress();
+            let [between, after] = [0, 1].map(|at| {
+                let member = order[at];
+                let child = children[usize::from(member)];
+                let result = fixture.ended(member, child, pair[at]);
+                fixture.write(&result);
+                fixture.ensemble_progress()
+            });
+            assert_eq!((before.0, between.0, after.0), (1, 2, 3));
+            assert_ne!(before.1, between.1);
+            assert_ne!(between.1, after.1);
+            assert_ne!(before.1, after.1);
+
+            fixture.mark(ensemble_state(&pair), None);
+            assert_eq!(fixture.ensemble_progress(), after);
+        }
+    }
 }
 
 #[test]

@@ -20,7 +20,6 @@ const SAFE_MAX: i64 = 9_007_199_254_740_991;
 const HORIZON_TEN: NonZeroU16 = NonZeroU16::MIN.saturating_add(9);
 
 const PLAN_DIGEST: &str = "33692d23472404e652ea23b4f37ec6eb76e3e2d27d8ebc257f9c614764e6a69f";
-const FORK_PROVENANCE: &str = "ff7425f4f199b2d078882eb0f50f1a3c83b5214c5d6606f6466389412baac170";
 const INT1_0: &str = concat!(
     "9064494e543101500b6de278e96ac2042dcb5be4a8b90ae107781a3031485a5a",
     "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a426570726963650058208f71",
@@ -48,10 +47,6 @@ const INT1_2: &str = concat!(
     "61792d696e74657276656e74696f6e5820ada65e7557d6d2c4e66d4e5f6bfc33",
     "28d0ea847e22b60b0cd2fee2af47c19a9f",
 );
-
-const fn claim_event_id() -> EventId {
-    EventId::from_ulid(Ulid::from_bytes([0x11; 16]))
-}
 
 const fn request_entity() -> EntityId {
     EntityId::from_ulid(Ulid::from_bytes([0x11; 16]))
@@ -484,24 +479,6 @@ fn an_invalid_intervention_is_refused() {
             )
         ))
     );
-}
-
-#[test]
-fn the_fork_provenance_matches_the_reference_digest() -> TestResult {
-    let plan = plan_of(bindings(), &requested())?;
-    let record = ForkProvenanceRecordV1::derive(&plan, [0x51; 32], [0x46; 32]);
-    let expected = ForkProvenanceRecordV1 {
-        descriptor_hash: [0x41; 32],
-        parent_logical_head_seq: 9,
-        parent_logical_head_digest: [0x42; 32],
-        tick_boundary_seq: 9,
-        scheduler_seed: [0x51; 32],
-        plugin_composition_hash: [0x46; 32],
-    };
-    assert_eq!(record, expected);
-    let digest = record.digest(&[0x61; 16], &plan.plan_digest, claim_event_id());
-    assert_eq!(hex(&digest), FORK_PROVENANCE);
-    Ok(())
 }
 
 #[test]
