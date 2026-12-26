@@ -14,14 +14,14 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use thiserror::Error;
 
 use crate::{
-    ArtifactDescriptorV1, ConformanceContractError, ConformanceProfileV1, ExecutionModeV1,
-    FixtureFamilyV1, FixtureProviderKeyV1, FixtureProviderPackageV1, FixtureProviderRegistryV1,
-    ProfileLifecycleV1, TrustPolicySnapshotV1, DRAFT_AUTHORITY_EFFECTIVE_TIMELINE_POSITION,
-    DRAFT_AUTHORITY_KEY_ID, DRAFT_AUTHORITY_MINIMUM_VERSIONS,
-    DRAFT_AUTHORITY_OFFLINE_VALID_THROUGH, DRAFT_AUTHORITY_ROOT_ALGORITHM,
-    DRAFT_AUTHORITY_ROOT_VERSION, DRAFT_AUTHORITY_TRUST_POLICY_EPOCH,
-    DRAFT_AUTHORITY_TRUST_POLICY_ID, DRAFT_EXECUTION_PROFILES, DRAFT_REPLAY_EXECUTION_PROFILES,
-    FIXTURE_PROVIDER_REGISTRY_MEMBER_PATH_V1,
+    ArtifactDescriptorV1, ConformanceContractError, ConformanceProfileV1, DeploymentScopeV1,
+    ExecutionModeV1, FixtureFamilyV1, FixtureProviderKeyV1, FixtureProviderPackageV1,
+    FixtureProviderRegistryV1, ProfileLifecycleV1, TrustPolicySnapshotV1,
+    DRAFT_AUTHORITY_EFFECTIVE_TIMELINE_POSITION, DRAFT_AUTHORITY_KEY_ID,
+    DRAFT_AUTHORITY_MINIMUM_VERSIONS, DRAFT_AUTHORITY_OFFLINE_VALID_THROUGH,
+    DRAFT_AUTHORITY_ROOT_ALGORITHM, DRAFT_AUTHORITY_ROOT_VERSION,
+    DRAFT_AUTHORITY_TRUST_POLICY_EPOCH, DRAFT_AUTHORITY_TRUST_POLICY_ID, DRAFT_EXECUTION_PROFILES,
+    DRAFT_REPLAY_EXECUTION_PROFILES, FIXTURE_PROVIDER_REGISTRY_MEMBER_PATH_V1,
 };
 
 pub const CONFORMANCE_BUNDLE_MAGIC_V1: &str = "CFB1";
@@ -130,13 +130,15 @@ pub fn draft_execution_profile_bytes_v1(
 
 /// Reject EPF1 activation until an installed authority member exists.
 ///
-/// The installed execution-profile table is currently empty. Draft authority
-/// bytes cannot be promoted to a host-verified profile by this boundary.
+/// A table row is selected by profile ID and deployment scope. The table is
+/// currently empty. Draft authority bytes cannot be promoted to a host-verified
+/// profile by this boundary.
 ///
 /// # Errors
 /// Always returns [`BundleContractErrorV1::ProfileInvalid`] until a profile is installed.
 pub const fn host_verified_execution_profile_bytes_v1(
     _profile_id: &str,
+    _scope: DeploymentScopeV1,
 ) -> Result<Vec<u8>, BundleContractErrorV1> {
     Err(BundleContractErrorV1::ProfileInvalid)
 }
@@ -148,7 +150,7 @@ mod tests {
         draft_execution_profile_bytes_v1, host_verified_execution_profile_bytes_v1,
         prohibited_text_material, VerifiedBytes, TOKEN_PREFIXES,
     };
-    use crate::BundleContractErrorV1;
+    use crate::{BundleContractErrorV1, DeploymentScopeV1};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn token(prefix: &[u8], length: usize) -> Vec<u8> {
@@ -244,10 +246,12 @@ mod tests {
             "replay-v1",
         ] {
             assert!(draft_execution_profile_bytes_v1(profile_id).is_ok());
-            assert_eq!(
-                host_verified_execution_profile_bytes_v1(profile_id),
-                Err(BundleContractErrorV1::ProfileInvalid)
-            );
+            for scope in [DeploymentScopeV1::Local, DeploymentScopeV1::AirGapped] {
+                assert_eq!(
+                    host_verified_execution_profile_bytes_v1(profile_id, scope),
+                    Err(BundleContractErrorV1::ProfileInvalid)
+                );
+            }
         }
     }
 }
