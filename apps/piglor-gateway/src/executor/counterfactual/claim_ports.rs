@@ -118,6 +118,7 @@ impl<'a> ClaimRunPortsV1 for GatewayClaimRunV1<'a> {
             Arc::clone(&self.claim),
             member,
             committed,
+            self.store.room(),
             Arc::clone(&self.setup),
         )
     }

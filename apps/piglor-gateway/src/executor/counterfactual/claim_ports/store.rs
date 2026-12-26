@@ -3,8 +3,8 @@
 //! Each read or write is one store command, so it is linearized with every
 //! other store write. A command that did not run, because the executor is
 //! closed or past its deadline, is refused and may be repeated. The consent
-//! check reads the pinned authority under the shared authority commit fence
-//! instead of running a store command of its own.
+//! check reads the claim's room once, then the pinned authority under the
+//! shared authority commit fence.
 
 use std::sync::Arc;
 
@@ -13,6 +13,7 @@ use pos_runtime::ErasureExecutionHostV1;
 use super::StoredClaimV1;
 use crate::{
     executor::counterfactual::{
+        claim_consents::ClaimRoomV1,
         claim_records::{
             append_claim_marker, append_member_result, read_claim_inputs, read_member_results,
             ClaimRefV1, ParentCheckV1,
@@ -33,32 +34,36 @@ pub struct GatewayClaimStoreV1<'a> {
     gateway: &'a Gateway,
     claim: Option<Arc<StoredClaimV1>>,
     parent: ParentCheckV1,
+    room: ClaimRoomV1,
 }
 
 impl<'a> GatewayClaimStoreV1<'a> {
     /// The ports of a claim that decoded; `parent` says whether its input
     /// check also reads the parent Timeline.
     #[must_use]
-    pub const fn new(
-        gateway: &'a Gateway,
-        claim: Arc<StoredClaimV1>,
-        parent: ParentCheckV1,
-    ) -> Self {
+    pub fn new(gateway: &'a Gateway, claim: Arc<StoredClaimV1>, parent: ParentCheckV1) -> Self {
         Self {
             gateway,
             claim: Some(claim),
             parent,
+            room: ClaimRoomV1::default(),
         }
     }
 
     /// The ports of a claim that did not decode.
     #[must_use]
-    pub const fn corrupt(gateway: &'a Gateway) -> Self {
+    pub fn corrupt(gateway: &'a Gateway) -> Self {
         Self {
             gateway,
             claim: None,
             parent: ParentCheckV1::Skip,
+            room: ClaimRoomV1::default(),
         }
+    }
+
+    /// The claim's room, which the member ports share.
+    pub(super) fn room(&self) -> ClaimRoomV1 {
+        self.room.clone()
     }
 
     fn claim(&self) -> Result<Arc<StoredClaimV1>, WriteRefusalV1> {
@@ -100,7 +105,10 @@ impl ClaimStorePortsV1 for GatewayClaimStoreV1<'_> {
 
     async fn consent_stop(&mut self) -> Result<Option<ConsentStopV1>, WriteRefusalV1> {
         let claim = self.claim()?;
-        self.gateway.claimed_consent_stop(&claim.record).await
+        match self.room.participants(self.gateway, &claim.record).await {
+            Ok(room) => self.gateway.claimed_consent_stop(&claim.record, room).await,
+            Err(refusal) => Err(refusal),
+        }
     }
 
     async fn held_member(&mut self, member: u8) -> Result<HeldMemberV1, WriteRefusalV1> {

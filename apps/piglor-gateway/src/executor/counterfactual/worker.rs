@@ -146,13 +146,15 @@ pub enum ConsentStopV1 {
     Revoked,
     /// A claimed consent is no longer found.
     NotFound,
+    /// A room participant that is not a persona is a known person.
+    ParticipantIsPerson,
 }
 
 impl ConsentStopV1 {
     const fn code(self) -> &'static str {
         match self {
             Self::Revoked => "revoked",
-            Self::NotFound => "consent-invalid",
+            Self::NotFound | Self::ParticipantIsPerson => "consent-invalid",
         }
     }
 

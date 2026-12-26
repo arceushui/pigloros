@@ -22,13 +22,14 @@ use pos_core::{
 use pos_runtime::counterfactual::coordinator::CounterfactualPendingCommitV1;
 use pos_runtime::driver::{DriverRecoveryEvidence, InterventionTargetV1};
 use pos_runtime::{
-    DeclaredOutputV1, DirectInputRefV1, Driver, ObservationView, PluginRegistry, RuntimeError,
-    StepOutput,
+    DeclaredOutputV1, DirectInputRefV1, Driver, ObservationView, PluginRegistry,
+    RoomParticipantKindV1, RoomParticipantV1, RuntimeError, StepOutput,
 };
 use pos_time::counterfactual::dependency_graph::DependencyGraphBoundsV1;
 
 use super::*;
 use crate::executor::counterfactual::{
+    claim_consents::{ClaimRoomV1, RoomParticipantsV1},
     claim_ports::{
         member::{
             ForkRegistryPortV1, ForkRegistryV1, GatewayMemberPortsV1, MemberInputsPortV1,
@@ -39,7 +40,7 @@ use crate::executor::counterfactual::{
     claim_records::{ClaimRefV1, ParentCheckV1},
     claim_run::{
         ClaimDispatcherV1, ClaimOutcomeV1, ClaimRunPortsV1, ClaimStorePortsV1, HostWorkV1,
-        ReplayHandlerV1,
+        ReplayHandlerV1, WriteRefusalV1,
     },
     commit::{
         sources::tests::{must, parent, Sources},
@@ -293,10 +294,22 @@ struct Lab {
     _directory: tempfile::TempDir,
 }
 
+/// A lab whose room has one participant, the acting entity as a persona.
 async fn lab() -> TestResult<Lab> {
+    lab_of(vec![participant(ENTITY, RoomParticipantKindV1::Persona)]).await
+}
+
+fn participant(id: u128, kind: RoomParticipantKindV1) -> RoomParticipantV1 {
+    RoomParticipantV1 {
+        entity_id: EntityId::from_ulid(Ulid::from(id)),
+        kind,
+    }
+}
+
+async fn lab_of(participants: Vec<RoomParticipantV1>) -> TestResult<Lab> {
     let (directory, path) = store_file();
     let store = StoreConfig::Sqlite { path: path.clone() };
-    let sources = Sources::on(fork_host(store.clone()));
+    let sources = Sources::of(fork_host(store.clone()), participants);
     let mut admitted = installed(&sources);
     real_bindings(&mut admitted);
     let Fixture {
@@ -506,6 +519,8 @@ async fn a_member_restarted_mid_suffix_seals_one_result() -> TestResult {
         lab.freeze(child).await?;
         assert!(member.input_erased().await);
         drop(member);
+        let held = lab.ports(Script::default()).held_member(0).await;
+        assert_eq!(held, Err(WriteRefusalV1::Erased));
     }
     lab.close().await
 }
@@ -681,5 +696,32 @@ async fn a_dropped_step_keeps_the_fence_until_its_command_ends() -> TestResult {
         drop(tokio::time::timeout(WAIT, revocation).await?);
         drop(member);
     }
+    lab.close().await
+}
+
+#[tokio::test]
+async fn a_participant_who_is_the_acting_person_stops_the_claim() -> TestResult {
+    let participants = vec![
+        participant(ENTITY, RoomParticipantKindV1::Agent),
+        participant(ENTITY + 1, RoomParticipantKindV1::Persona),
+    ];
+    let lab = lab_of(participants.clone()).await?;
+    // The check is given every participant with its kind.
+    let room = ClaimRoomV1::default();
+    let read = room.participants(&lab.gateway, &lab.claim.record).await;
+    assert_eq!(read, Ok(&RoomParticipantsV1::Listed(participants)));
+    drop(room);
+    let known = ConsentStopV1::ParticipantIsPerson;
+    let loaded = lab.ports(Script::default()).consent_stop().await;
+    assert_eq!(loaded, Ok(Some(known)));
+    {
+        let mut member = lab.member(Script::default());
+        let refused = ForkRefusalV1::Guard(GuardFailureV1::Consent(known));
+        assert_eq!(member.fork_step().await, Err(refused));
+        drop(member);
+    }
+    lab.revoke().await?;
+    let revoked = lab.ports(Script::default()).consent_stop().await;
+    assert_eq!(revoked, Ok(Some(ConsentStopV1::Revoked)));
     lab.close().await
 }

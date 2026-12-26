@@ -4,7 +4,7 @@ use pos_core::Seq;
 
 use super::*;
 use crate::executor::counterfactual::{
-    claim_consents::current_pin,
+    claim_consents::{current_pin, RoomParticipantsV1},
     claim_ports::{store::GatewayClaimStoreV1, StoredClaimV1},
     claim_records::ParentCheckV1,
     claim_run::{ClaimStorePortsV1, WriteRefusalV1},
@@ -15,6 +15,9 @@ use crate::executor::counterfactual::{
     },
     worker::ConsentStopV1,
 };
+
+/// A room that is not there, so only the consents are checked.
+const UNLISTED: RoomParticipantsV1 = RoomParticipantsV1::Unavailable;
 
 fn must<T, E: Debug>(result: Result<T, E>) -> T {
     result.unwrap_or_else(|error| {
@@ -98,18 +101,24 @@ async fn a_revocation_stops_only_the_claims_that_name_the_consent() {
     let refs = consent_refs(&world.app, actor).await;
     let named = claim(actor, [&refs[0], &refs[1]]);
     let other = claim(actor, [&refs[0], &refs[2]]);
-    assert_eq!(world.gateway.claimed_consent_stop(&named).await, Ok(None));
+    assert_eq!(
+        world.gateway.claimed_consent_stop(&named, &UNLISTED).await,
+        Ok(None)
+    );
     let revoked = revoke_with(&world.app, actor, &refs[1], "revoke-signals").await;
     assert_eq!(must(revoked).0, StatusCode::CREATED);
     assert_eq!(
-        world.gateway.claimed_consent_stop(&named).await,
+        world.gateway.claimed_consent_stop(&named, &UNLISTED).await,
         Ok(Some(ConsentStopV1::Revoked))
     );
-    assert_eq!(world.gateway.claimed_consent_stop(&other).await, Ok(None));
+    assert_eq!(
+        world.gateway.claimed_consent_stop(&other, &UNLISTED).await,
+        Ok(None)
+    );
     // A store that no longer reads cannot prove the pin current.
     must(world.gateway.shutdown().await);
     assert_eq!(
-        world.gateway.claimed_consent_stop(&named).await,
+        world.gateway.claimed_consent_stop(&named, &UNLISTED).await,
         Err(WriteRefusalV1::Refused)
     );
     drop(world);
@@ -159,7 +168,10 @@ async fn the_check_waits_for_an_exclusive_authority_fence() {
     let refs = consent_refs(&world.app, actor).await;
     let named = claim(actor, [&refs[0], &refs[1]]);
     // Bring the pin current first, so that only the read needs the fence.
-    assert_eq!(world.gateway.claimed_consent_stop(&named).await, Ok(None));
+    assert_eq!(
+        world.gateway.claimed_consent_stop(&named, &UNLISTED).await,
+        Ok(None)
+    );
     let authorization = must(
         world
             .gateway
@@ -170,7 +182,7 @@ async fn the_check_waits_for_an_exclusive_authority_fence() {
     let fence = authorization.exclusive_fence().await;
     // The check borrows the Gateway, so it ends before the shutdown.
     {
-        let mut check = pin!(world.gateway.claimed_consent_stop(&named));
+        let mut check = pin!(world.gateway.claimed_consent_stop(&named, &UNLISTED));
         let early = tokio::time::timeout(Duration::from_millis(500), &mut check).await;
         assert!(early.is_err());
         drop(fence);
@@ -182,7 +194,11 @@ async fn the_check_waits_for_an_exclusive_authority_fence() {
 
 /// The refusal of a member guard, or nothing for a guard that was taken.
 async fn guard_answer(world: &Consented, record: &ClaimRecordV1) -> Result<(), GuardFailureV1> {
-    world.gateway.guard_member_step(record).await.map(drop)
+    world
+        .gateway
+        .guard_member_step(record, &UNLISTED)
+        .await
+        .map(drop)
 }
 
 #[tokio::test]
@@ -191,7 +207,7 @@ async fn a_member_guard_holds_the_fence_until_it_is_dropped() {
     let actor = must(actor());
     let refs = consent_refs(&world.app, actor).await;
     let named = claim(actor, [&refs[0], &refs[1]]);
-    let guard = must(world.gateway.guard_member_step(&named).await);
+    let guard = must(world.gateway.guard_member_step(&named, &UNLISTED).await);
     let authorization = must(
         world
             .gateway

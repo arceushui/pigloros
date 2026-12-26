@@ -5,10 +5,11 @@ use pos_core::{
     AuthorityPersistenceStateV1, AuthorityRegistrySnapshotV1, AuthorityRoleV1,
     AuthorityTrustRootSealV1, AuthorityViewV1, CapabilityGrantDraftV1, CapabilityGrantV1,
     CapabilityRevocationDraftV1, CapabilityRevocationV1, CapabilityScopeDraftV1, CapabilityScopeV1,
-    ConsentGrantRefDraftV1, ConsentGrantRefV1, ConsentGrantStatusV1, Hash, PrincipalRefV1, Seq,
-    TimelineId, WallTime,
+    ConsentAuthorityErrorV1, ConsentGrantRefDraftV1, ConsentGrantRefV1, ConsentGrantStatusV1,
+    ErasureHostErrorV1, Hash, PrincipalRefV1, Seq, TimelineId, WallTime,
 };
-use pos_store::memory::MemoryStore;
+use pos_runtime::{RoomParticipantKindV1, RoomParticipantV1};
+use pos_store::{memory::MemoryStore, StoreConfig};
 use ulid::Ulid;
 
 use super::*;
@@ -19,7 +20,10 @@ use crate::{
         GatewayConsentV1, GatewayConsentedAuthorityV1, GatewayPinnedAuthorityV1,
     },
     executor::counterfactual::{
-        commit::sources::tests::must,
+        commit::{
+            sources::tests::{must, Sources},
+            RoomSourcesErrorV1,
+        },
         records::{
             ConsentRefsV1, CounterfactualKindV1, EventRefV1, ParentCutV1, RoomRevisionRefV1,
         },
@@ -131,7 +135,10 @@ async fn refusal(
 ) -> Result<Option<ConsentStopV1>, WriteRefusalV1> {
     let mut gateway = Gateway::new(Box::new(MemoryStore::default()));
     gateway.authorization = authorization.map(Arc::new);
-    let answer = gateway.claimed_consent_stop(&record(ROOM, GRANT)).await;
+    let room = RoomParticipantsV1::Unavailable;
+    let answer = gateway
+        .claimed_consent_stop(&record(ROOM, GRANT), &room)
+        .await;
     drop(gateway);
     answer
 }
@@ -305,7 +312,12 @@ async fn guarded_epoch(chains: Vec<AuthorityViewV1>) -> Result<u64, GuardFailure
         Arc::new(NoAuthentication),
         pinned,
     )));
-    let guard = must(gateway.guard_member_step(&record(ROOM, GRANT)).await);
+    let absent = RoomParticipantsV1::Unavailable;
+    let guard = must(
+        gateway
+            .guard_member_step(&record(ROOM, GRANT), &absent)
+            .await,
+    );
     let epoch = guard.revocation_epoch();
     drop(guard);
     drop(gateway);
@@ -336,4 +348,107 @@ async fn a_pin_without_a_chain_for_the_grant_consent_gives_no_epoch() {
     for chains in [Vec::new(), vec![room, unrelated]] {
         assert_eq!(guarded_epoch(chains).await, Err(GuardFailureV1::StalePin));
     }
+}
+
+fn participant(id: u128, kind: RoomParticipantKindV1) -> RoomParticipantV1 {
+    RoomParticipantV1 {
+        entity_id: EntityId::from_ulid(Ulid::from(id)),
+        kind,
+    }
+}
+
+fn person(id: u128) -> EntityId {
+    EntityId::from_ulid(Ulid::from(id))
+}
+
+#[test]
+fn a_participant_that_is_not_a_persona_must_not_be_a_known_person() {
+    use RoomParticipantKindV1::{Agent, Persona, Society, WorldBody};
+    let subjects = [person(1), person(2)];
+    let is_person = |participants: &[RoomParticipantV1]| {
+        participant_is_person(participants, person(ACTOR), &subjects)
+    };
+    assert!(!is_person(&[]));
+    assert!(!is_person(&[
+        participant(ACTOR, Persona),
+        participant(1, Persona),
+        participant(7, Agent),
+    ]));
+    for kind in [Agent, Society, WorldBody] {
+        // The acting entity, a listed persona and each consent subject.
+        assert!(is_person(&[participant(ACTOR, kind)]));
+        assert!(is_person(&[participant(7, Persona), participant(7, kind)]));
+        assert!(is_person(&[participant(1, kind)]));
+        assert!(is_person(&[participant(9, kind), participant(2, kind)]));
+    }
+}
+
+/// The consents of `subject`, the only one claimed revoked.
+fn only_revoked(subject: u128) -> GatewayConsentsV1 {
+    GatewayConsentsV1::new(
+        TimelineId::new(),
+        Seq::from_u64(4),
+        person(subject),
+        Vec::new(),
+        vec![consent(ROOM, true)],
+    )
+}
+
+#[test]
+fn a_subject_whose_only_consent_is_revoked_is_still_a_known_person() {
+    let consents = only_revoked(ACTOR);
+    assert_eq!(consent_subjects(&consents), [person(ACTOR)]);
+}
+
+#[test]
+fn a_consent_stop_outranks_a_known_person() {
+    let agent = RoomParticipantsV1::Listed(vec![participant(ACTOR, RoomParticipantKindV1::Agent)]);
+    let claim = record(ROOM, ROOM);
+    let revoked = claim_stop_of(&only_revoked(ACTOR), &claim, &agent);
+    assert_eq!(revoked, Some(ConsentStopV1::Revoked));
+    let standing = GatewayConsentsV1::new(
+        TimelineId::new(),
+        Seq::from_u64(4),
+        person(ACTOR),
+        Vec::new(),
+        vec![consent(ROOM, false)],
+    );
+    let known = claim_stop_of(&standing, &claim, &agent);
+    assert_eq!(known, Some(ConsentStopV1::ParticipantIsPerson));
+    let absent = RoomParticipantsV1::Unavailable;
+    assert_eq!(claim_stop_of(&standing, &claim, &absent), None);
+}
+
+#[test]
+fn every_room_failure_of_the_check_has_its_answer() {
+    let gone = Ok(RoomParticipantsV1::Unavailable);
+    assert_eq!(room_unread(RoomSourcesErrorV1::NotFound), gone);
+    assert_eq!(room_unread(RoomSourcesErrorV1::Unreadable), gone);
+    let stale = RoomSourcesErrorV1::Host(ErasureHostErrorV1::ModeBindingStale);
+    assert_eq!(room_unread(stale), Err(WriteRefusalV1::Stale));
+    let frozen = RoomSourcesErrorV1::Host(ErasureHostErrorV1::AccessFrozen);
+    assert_eq!(room_unread(frozen), Err(WriteRefusalV1::Refused));
+    let authority = RoomSourcesErrorV1::Authority(ConsentAuthorityErrorV1::Busy);
+    assert_eq!(room_unread(authority), Err(WriteRefusalV1::Refused));
+}
+
+#[tokio::test]
+async fn a_room_is_read_once_and_a_refused_read_is_not_kept() {
+    let sources = Sources::over(StoreConfig::Memory);
+    let mut claim = record(ROOM, GRANT);
+    claim.scenario_room = sources.room.clone();
+    let room = ClaimRoomV1::default();
+    // A Gateway with no host runs no read.
+    let idle = Gateway::new(Box::new(MemoryStore::default()));
+    let refused = room.participants(&idle, &claim).await;
+    assert_eq!(refused, Err(WriteRefusalV1::Refused));
+    let gateway = must(Gateway::unprotected_for_harness(sources.host));
+    let persona = participant(ACTOR, RoomParticipantKindV1::Persona);
+    let listed = RoomParticipantsV1::Listed(vec![persona]);
+    assert_eq!(room.participants(&gateway, &claim).await, Ok(&listed));
+    must(gateway.shutdown().await);
+    drop(gateway);
+    // What was read is kept.
+    assert_eq!(room.participants(&idle, &claim).await, Ok(&listed));
+    drop(idle);
 }

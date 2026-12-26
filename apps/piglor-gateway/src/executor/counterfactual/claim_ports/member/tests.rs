@@ -95,6 +95,7 @@ async fn a_build_with_nothing_installed_is_an_incompatible_profile() {
         claim(),
         0,
         Some(committed()),
+        ClaimRoomV1::default(),
         setup(Box::new(UninstalledMemberPortsV1)),
     );
     assert!(UninstalledMemberPortsV1
@@ -123,6 +124,7 @@ async fn a_step_without_the_fence_runs_no_store_command() {
         claim(),
         0,
         None,
+        ClaimRoomV1::default(),
         setup(Box::new(UninstalledMemberPortsV1)),
     );
     assert_eq!(

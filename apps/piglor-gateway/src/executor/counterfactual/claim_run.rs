@@ -500,18 +500,9 @@ impl<P: ClaimRunPortsV1, B: BackoffV1> Claim<'_, P, B> {
     async fn result_of(&mut self, member: u8) -> Result<MemberResultV1, Halt> {
         let held = persist!(self, Unread, self.ports.held_member(member)).and_then(unless_lost)?;
         match self.stop {
-            Some(cause) => Ok(self.stopped(member, held, cause)),
+            Some(cause) => Ok(held_result(self.id, member, held, cause.failure())),
             None => self.drive(member, held).await,
         }
-    }
-
-    /// The result of a member a consent stop keeps from running.
-    fn stopped(&self, member: u8, held: HeldMemberV1, cause: ConsentStopV1) -> MemberResultV1 {
-        let failure = match held {
-            HeldMemberV1::NoChild => ConsentStopV1::Revoked.failure(),
-            _ => cause.failure(),
-        };
-        held_result(self.id, member, held, failure)
     }
 
     async fn drive(&mut self, member: u8, held: HeldMemberV1) -> Result<MemberResultV1, Halt> {

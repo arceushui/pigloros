@@ -1,14 +1,23 @@
-//! The check of a claim's two consents against the pinned authority.
+//! The check of a claim's two consents and its room's participants against
+//! the pinned authority.
 //!
 //! Unlike the claim records, the consents are read from the Gateway's pinned
 //! authority under the shared authority commit fence, so no revocation commits
 //! while they are read. A guarded member step keeps that fence until the step
-//! has ended.
+//! has ended. The participants are read from the store before the fence is
+//! taken.
 
-use pos_core::{EntityId, EventId};
+use std::sync::Arc;
+
+use pos_core::{EntityId, ErasureHostErrorV1, EventId};
+use pos_runtime::{ErasureExecutionHostV1, RoomParticipantKindV1, RoomParticipantV1};
+use tokio::sync::OnceCell;
 
 use super::{
-    claim_run::WriteRefusalV1, member_run::GuardFailureV1, records::ClaimRecordV1,
+    claim_run::WriteRefusalV1,
+    commit::{load_room_sources, RoomSourcesErrorV1},
+    member_run::GuardFailureV1,
+    records::{ClaimRecordV1, RoomRevisionRefV1},
     worker::ConsentStopV1,
 };
 use crate::{
@@ -53,6 +62,125 @@ fn stop_of(consents: &GatewayConsentsV1, record: &ClaimRecordV1) -> Option<Conse
     }
 }
 
+/// What the claim's room says about who takes part.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RoomParticipantsV1 {
+    /// Every participant of the bound revision with its kind.
+    Listed(Vec<RoomParticipantV1>),
+    /// The revision is not found or does not decode, so its own error ends
+    /// the run.
+    Unavailable,
+}
+
+/// A room lost for good is an answer; a stale mode binding stops the process
+/// and every other failure may pass.
+const fn room_unread(error: RoomSourcesErrorV1) -> Result<RoomParticipantsV1, WriteRefusalV1> {
+    match error {
+        RoomSourcesErrorV1::NotFound | RoomSourcesErrorV1::Unreadable => {
+            Ok(RoomParticipantsV1::Unavailable)
+        }
+        RoomSourcesErrorV1::Host(ErasureHostErrorV1::ModeBindingStale) => {
+            Err(WriteRefusalV1::Stale)
+        }
+        RoomSourcesErrorV1::Host(_) | RoomSourcesErrorV1::Authority(_) => {
+            Err(WriteRefusalV1::Refused)
+        }
+    }
+}
+
+fn read_participants(
+    host: &mut ErasureExecutionHostV1,
+    room: &RoomRevisionRefV1,
+) -> Result<RoomParticipantsV1, WriteRefusalV1> {
+    load_room_sources(host, room).map_or_else(room_unread, |room| {
+        Ok(RoomParticipantsV1::Listed(room.participants))
+    })
+}
+
+/// The participants of one claim's room, read once and kept for the claim.
+#[derive(Clone, Debug, Default)]
+pub struct ClaimRoomV1(Arc<OnceCell<RoomParticipantsV1>>);
+
+impl ClaimRoomV1 {
+    /// The participants, read from the store unless an earlier call read them.
+    ///
+    /// It must not be called while the caller holds the authority fence.
+    ///
+    /// # Errors
+    /// [`WriteRefusalV1::Stale`] for a stale mode binding and
+    /// [`WriteRefusalV1::Refused`] for a read that may pass. Neither is kept.
+    pub async fn participants(
+        &self,
+        gateway: &Gateway,
+        record: &ClaimRecordV1,
+    ) -> Result<&RoomParticipantsV1, WriteRefusalV1> {
+        let room = record.scenario_room.clone();
+        self.0
+            .get_or_try_init(|| async move {
+                let ran = gateway
+                    .store
+                    .run_on_host(move |host| read_participants(host, &room))
+                    .await;
+                ran.ok().flatten().unwrap_or(Err(WriteRefusalV1::Refused))
+            })
+            .await
+    }
+}
+
+/// Whether a participant that is not a persona is a known person: the acting
+/// entity, a persona participant or a consent subject.
+fn participant_is_person(
+    participants: &[RoomParticipantV1],
+    actor: EntityId,
+    subjects: &[EntityId],
+) -> bool {
+    let is_persona =
+        |participant: &&RoomParticipantV1| participant.kind == RoomParticipantKindV1::Persona;
+    let known = |entity: EntityId| {
+        entity == actor
+            || subjects.contains(&entity)
+            || participants
+                .iter()
+                .filter(is_persona)
+                .any(|persona| persona.entity_id == entity)
+    };
+    participants
+        .iter()
+        .filter(|participant| !is_persona(participant))
+        .any(|participant| known(participant.entity_id))
+}
+
+/// The subjects of the consents in the pin, revoked and erased ones included.
+const fn consent_subjects(consents: &GatewayConsentsV1) -> [EntityId; 1] {
+    [consents.subject()]
+}
+
+/// The stop for a participant of `room` who is a known person.
+fn person_stop(
+    consents: &GatewayConsentsV1,
+    record: &ClaimRecordV1,
+    room: &RoomParticipantsV1,
+) -> Option<ConsentStopV1> {
+    let actor = EntityId::from_ulid(record.actor_entity_id);
+    match room {
+        RoomParticipantsV1::Listed(participants) => {
+            participant_is_person(participants, actor, &consent_subjects(consents))
+                .then_some(ConsentStopV1::ParticipantIsPerson)
+        }
+        RoomParticipantsV1::Unavailable => None,
+    }
+}
+
+/// How the consents of `record` and the participants of its room stop it, if
+/// they do; a consent stop outranks a participant one.
+fn claim_stop_of(
+    consents: &GatewayConsentsV1,
+    record: &ClaimRecordV1,
+    room: &RoomParticipantsV1,
+) -> Option<ConsentStopV1> {
+    stop_of(consents, record).or_else(|| person_stop(consents, record, room))
+}
+
 /// The pinned consents, unless the store's record read under the fence is
 /// ahead of the pin or did not read.
 pub(crate) fn current_pin(
@@ -71,12 +199,13 @@ pub(crate) fn current_pin(
 }
 
 impl Gateway {
-    /// The guard, its fence still held, and how the consents read under it stop
-    /// the claim of `record`; `None` when the pin cannot be brought or proven
+    /// The guard, its fence still held, and how the claim of `record` is
+    /// stopped under it; `None` when the pin cannot be brought or proven
     /// current.
     async fn fenced_consent_stop(
         &self,
         record: &ClaimRecordV1,
+        room: &RoomParticipantsV1,
     ) -> Option<(MemberGuardV1, Option<ConsentStopV1>)> {
         let authorization = self.authorization.as_deref()?;
         self.bring_current(authorization).await.ok()?;
@@ -88,11 +217,12 @@ impl Gateway {
                 _fence: fence,
                 revocation_epoch: authorization.consent_revocation_epoch(grant),
             };
-            (guard, stop_of(&consents, record))
+            (guard, claim_stop_of(&consents, record, room))
         })
     }
 
-    /// Check both consents of a claim and answer how they stop it.
+    /// Check both consents of a claim, then that no participant of `room` who
+    /// is not a persona is a known person, and answer how they stop it.
     ///
     /// The pinned authority is brought current, then read under the shared
     /// authority commit fence, which is released before this returns. It must
@@ -105,27 +235,29 @@ impl Gateway {
     pub async fn claimed_consent_stop(
         &self,
         record: &ClaimRecordV1,
+        room: &RoomParticipantsV1,
     ) -> Result<Option<ConsentStopV1>, WriteRefusalV1> {
-        let fenced = self.fenced_consent_stop(record).await;
+        let fenced = self.fenced_consent_stop(record, room).await;
         fenced.map(|(_, stop)| stop).ok_or(WriteRefusalV1::Refused)
     }
 
     /// Take the fence one guarded member step of a claim runs under.
     ///
-    /// Both consents are checked as [`Self::claimed_consent_stop`] checks them,
+    /// The claim is checked as [`Self::claimed_consent_stop`] checks it,
     /// and the fence stays held until the guard is dropped, so no revocation
     /// commits during the step. It must be taken before the step's store command
     /// and not while the caller holds the fence.
     ///
     /// # Errors
-    /// [`GuardFailureV1::Consent`] when a consent stops the claim, and
+    /// [`GuardFailureV1::Consent`] when the check stops the claim, and
     /// [`GuardFailureV1::StalePin`] when the pin cannot be brought or proven
     /// current. The fence is released in both cases.
     pub async fn guard_member_step(
         &self,
         record: &ClaimRecordV1,
+        room: &RoomParticipantsV1,
     ) -> Result<MemberGuardV1, GuardFailureV1> {
-        let fenced = self.fenced_consent_stop(record).await;
+        let fenced = self.fenced_consent_stop(record, room).await;
         match fenced {
             Some((guard, None)) => Ok(guard),
             Some((_, Some(cause))) => Err(GuardFailureV1::Consent(cause)),

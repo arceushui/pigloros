@@ -1,8 +1,8 @@
 //! The production guarded steps of one member's run.
 //!
 //! Each step brings the authority current, takes the shared authority commit
-//! fence, checks both claimed consents, runs one store command and releases the
-//! fence. The guard moves into that command, so a dropped step cannot release
+//! fence, checks both claimed consents and the room's participants, runs one
+//! store command and releases the fence. The guard moves into that command, so a dropped step cannot release
 //! the fence while the command runs. Only the dry run holds no fence.
 
 use std::num::NonZeroU64;
@@ -19,8 +19,9 @@ use ulid::Ulid;
 
 use super::StoredClaimV1;
 use crate::executor::counterfactual::{
-    claim_consents::MemberGuardV1,
+    claim_consents::{ClaimRoomV1, MemberGuardV1},
     claim_records::ClaimRefV1,
+    claim_run::WriteRefusalV1,
     commit::AdmittedInputsV1,
     member_fork::{
         fork_member, host_poisoned, member_input_erased, resume_fork, ForkedMemberV1,
@@ -132,6 +133,15 @@ fn locked<T>(slot: &Mutex<T>) -> MutexGuard<'_, T> {
     slot.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// A step whose room did not read writes nothing; a stale mode binding stops
+/// the process.
+const fn room_refused(refusal: WriteRefusalV1) -> GuardFailureV1 {
+    match refusal {
+        WriteRefusalV1::Stale => GuardFailureV1::Step(StepFailureV1::StaleStop),
+        WriteRefusalV1::Erased | WriteRefusalV1::Refused => GuardFailureV1::StalePin,
+    }
+}
+
 /// The entities a Fork's Drivers may draft about: the acting entity and every
 /// participant that is not a persona.
 fn permitted(
@@ -211,6 +221,7 @@ pub struct GatewayMemberPortsV1<'a> {
     claim: Arc<StoredClaimV1>,
     member: u8,
     committed: Option<ForkGenerationV1>,
+    room: ClaimRoomV1,
     setup: Arc<MemberRunSetupV1>,
     live: Arc<Mutex<Option<LiveMemberV1>>>,
 }
@@ -219,13 +230,15 @@ impl<'a> GatewayMemberPortsV1<'a> {
     /// The ports of member `member` of `claim`.
     ///
     /// `committed` is the generation the member committed before, which
-    /// [`MemberPortsV1::rebuild_step`] needs.
+    /// [`MemberPortsV1::rebuild_step`] needs, and `room` holds the claim's
+    /// participants once read.
     #[must_use]
     pub fn new(
         gateway: &'a Gateway,
         claim: Arc<StoredClaimV1>,
         member: u8,
         committed: Option<ForkGenerationV1>,
+        room: ClaimRoomV1,
         setup: Arc<MemberRunSetupV1>,
     ) -> Self {
         Self {
@@ -233,6 +246,7 @@ impl<'a> GatewayMemberPortsV1<'a> {
             claim,
             member,
             committed,
+            room,
             setup,
             live: Arc::default(),
         }
@@ -245,10 +259,19 @@ impl<'a> GatewayMemberPortsV1<'a> {
         self.setup.registries.fork_registry(claim).zip(inputs)
     }
 
+    /// Read the room unless the claim has, then take the fence and check.
+    async fn checked_guard(&self) -> Result<MemberGuardV1, GuardFailureV1> {
+        let record = &self.claim.record;
+        match self.room.participants(self.gateway, record).await {
+            Ok(room) => self.gateway.guard_member_step(record, room).await,
+            Err(refusal) => Err(room_refused(refusal)),
+        }
+    }
+
     /// Take the fence of one step; the consent gate follows what its check
     /// read.
     async fn guard(&self) -> Result<MemberGuardV1, GuardFailureV1> {
-        let guarded = self.gateway.guard_member_step(&self.claim.record).await;
+        let guarded = self.checked_guard().await;
         let standing = guarded.is_ok();
         locked(&self.live)
             .iter()
