@@ -2,8 +2,9 @@
 //!
 //! Each step brings the authority current, takes the shared authority commit
 //! fence, checks both claimed consents and the room's participants, runs one
-//! store command and releases the fence. The guard moves into that command, so a dropped step cannot release
-//! the fence while the command runs. Only the dry run holds no fence.
+//! store command and releases the fence. The guard moves into that command, so
+//! a dropped step cannot release the fence while the command runs. Only the dry
+//! run holds no fence.
 
 use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};

@@ -144,3 +144,31 @@ async fn a_step_without_the_fence_runs_no_store_command() {
     drop(member);
     drop(gateway);
 }
+
+#[tokio::test]
+async fn a_step_whose_room_does_not_read_takes_no_fence() {
+    let gateway = gateway();
+    must(gateway.shutdown().await);
+    let mut member = GatewayMemberPortsV1::new(
+        &gateway,
+        claim(),
+        0,
+        None,
+        ClaimRoomV1::default(),
+        setup(Box::new(UninstalledMemberPortsV1)),
+    );
+    assert_eq!(
+        member.verify_recorded_graph().await,
+        Err(GuardFailureV1::StalePin)
+    );
+    drop(member);
+    drop(gateway);
+}
+
+#[test]
+fn a_stale_room_read_stops_the_process() {
+    let stale = GuardFailureV1::Step(StepFailureV1::StaleStop);
+    assert_eq!(room_refused(WriteRefusalV1::Stale), stale);
+    let refused = room_refused(WriteRefusalV1::Refused);
+    assert_eq!(refused, GuardFailureV1::StalePin);
+}
