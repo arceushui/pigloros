@@ -97,7 +97,8 @@ fn typed(directory: &OwnedFd) -> Option<FileSystem> {
 
 /// The file system of a directory that the second place may not share.
 fn file_system_at(path: &Path) -> Option<FileSystem> {
-    fs::openat(CWD, path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())
+    let flags = OFlags::PATH.union(OFlags::CLOEXEC);
+    fs::openat(CWD, path, flags, Mode::empty())
         .ok()
         .and_then(|directory| typed(&directory))
 }

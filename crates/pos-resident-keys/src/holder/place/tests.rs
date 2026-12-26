@@ -76,6 +76,18 @@ fn a_directory_has_the_source_of_its_mount() -> TestResult {
 }
 
 #[test]
+fn a_directory_that_cant_be_read_has_a_file_system() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let set_mode = |mode| std_fs::set_permissions(directory.path(), Permissions::from_mode(mode));
+    let readable = file_system_at(directory.path());
+    set_mode(0o000)?;
+    let unreadable = file_system_at(directory.path());
+    set_mode(0o700)?;
+    assert_eq!(same(readable, unreadable), Some(true));
+    Ok(())
+}
+
+#[test]
 fn space_is_enough_from_the_wanted_bytes_on() {
     assert!(has_space(2, 4096, 8192));
     assert!(!has_space(2, 4096, 8193));
