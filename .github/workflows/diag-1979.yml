@@ -14,19 +14,23 @@ jobs:
         with:
           toolchain: 1.97.1
           components: rustfmt
-      - name: Measure
+      - name: Format the patch and measure
         run: |
           set -euo pipefail
-          nproc
-          /usr/bin/time -f 'RESULT whole %e s wall, %U s cpu, %M KB' cargo fmt --all -- --check
+          base64 -d diag/patch.b64 | gunzip | git apply
+          cargo fmt --all
+          git diff -- '*.rs' > "$RUNNER_TEMP/formatted.patch"
+          /usr/bin/time -f 'RESULT whole %e s wall, %U s cpu' cargo fmt --all -- --check
           cat > "$RUNNER_TEMP/one.sh" <<'S'
           s=$(date +%s%N)
           if rustfmt --edition 2021 --check < "$1" >/dev/null 2>&1; then r=ok; else r=diff; fi
           echo "$(( ($(date +%s%N) - s) / 1000000 )) ms $(wc -l < "$1") lines $r $1"
           S
           git ls-files '*.rs' | xargs -P4 -n1 bash "$RUNNER_TEMP/one.sh" | sort -rn > "$RUNNER_TEMP/files.txt"
-          awk '{s+=$1; l+=$3} END {print "RESULT files " NR ", total " s/1000 " s, lines " l}' "$RUNNER_TEMP/files.txt"
-          head -40 "$RUNNER_TEMP/files.txt" | sed 's/^/RESULT file /'
-          awk '{split($6,p,"/"); k=p[1]"/"p[2]; t[k]+=$1} END {for (k in t) print t[k]" ms "k}' "$RUNNER_TEMP/files.txt" | sort -rn | head -12 | sed 's/^/RESULT package /'
-          /usr/bin/time -f 'RESULT per package, 4 processes %e s wall, %U s cpu' bash -c \
-            "cargo metadata --no-deps --locked --format-version 1 | jq -r '.packages[].name' | xargs -P4 -I{} cargo fmt -p {} -- --check"
+          awk '{s+=$1} END {print "RESULT files " NR ", total " s/1000 " s"}' "$RUNNER_TEMP/files.txt"
+          head -30 "$RUNNER_TEMP/files.txt" | sed 's/^/RESULT file /'
+          git diff --name-only -- '*.rs' | xargs -n1 bash "$RUNNER_TEMP/one.sh" | sed 's/^/RESULT changed /'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: formatted
+          path: ${{ runner.temp }}/formatted.patch
