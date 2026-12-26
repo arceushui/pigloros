@@ -169,6 +169,15 @@ impl fmt::Debug for ResidentKeyHolder {
     }
 }
 
+/// What there is to say about a start that is finished.
+#[must_use = "what a start has to say is lost unless the host says it"]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResidentStartDoneV1 {
+    /// Set to [`ResidentKeyErrorV1::RestoreNotFinished`] if the record of a
+    /// restore couldn't get its name. The holder is started all the same.
+    pub record: Option<ResidentKeyErrorV1>,
+}
+
 /// Keys that are marked as handed out, lent to seal and open records. They
 /// can't be taken out.
 pub struct ResidentLentKeys {
@@ -385,19 +394,22 @@ impl ResidentKeyHolder {
     /// now is the holder started. Call it when all store changes of the start
     /// have committed. Before the mark goes, an unfinished restore record
     /// that belongs to the file gets its name, and any other is removed.
+    /// Returns what there is to say about that.
     ///
     /// # Errors
     /// Returns [`ResidentKeyErrorV1::NotStarted`] before [`Self::begin_start`],
     /// [`ResidentKeyErrorV1::Closed`] and the errors of a write.
-    pub fn finish_start(&mut self) -> Result<()> {
+    pub fn finish_start(&mut self) -> Result<ResidentStartDoneV1> {
         let leave = self.starting()?;
         let record = self.names.record;
-        restore_record::settle(&self.directory, record, &self.content, &mut self.hook);
+        let named = restore_record::settle(&self.directory, record, &self.content, &mut self.hook);
         let mut next = self.content.clone();
         next.host.just_restored = false;
         self.commit(next, leave).map(|()| {
             self.phase = Phase::Started;
             self.copies.due_now();
+            let record = named.err().map(|_| ResidentKeyErrorV1::RestoreNotFinished);
+            ResidentStartDoneV1 { record }
         })
     }
 
@@ -571,6 +583,11 @@ impl ResidentKeyHolder {
         key_ids: &[[u8; 16]],
         use_keys: impl FnOnce(&ResidentLentKeys) -> T,
     ) -> Result<T> {
+        self.lend(key_ids).map(|lent| use_keys(&lent))
+    }
+
+    /// The keys of [`Self::with_keys`], if they may be lent together.
+    fn lend(&self, key_ids: &[[u8; 16]]) -> Result<ResidentLentKeys> {
         self.usable()?;
         let found: Vec<&ResidentKeyEntryV1> = key_ids
             .iter()
@@ -579,10 +596,10 @@ impl ResidentKeyHolder {
             .collect();
         match found.first().map(|entry| entry.role) {
             Some(role) if found.len() == key_ids.len() && found.iter().all(|e| e.role == role) => {
-                Ok(use_keys(&ResidentLentKeys {
+                Ok(ResidentLentKeys {
                     role,
                     keys: found.iter().map(|entry| entry.key.clone()).collect(),
-                }))
+                })
             }
             _ => Err(ResidentKeyErrorV1::UnknownKey),
         }

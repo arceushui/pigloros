@@ -100,14 +100,22 @@ pub(super) fn finish(
 
 /// What a start does before the mark *just restored* goes: an unfinished
 /// record that belongs to the key file gets its name, and any other is
-/// removed. A failure of either doesn't stop the start.
-pub(super) fn settle(directory: &OwnedFd, name: &str, file: &ResidentKeyFileV1, hook: &mut Hook) {
+/// removed. Fails only if the one that belongs can't get its name, which
+/// doesn't stop the start.
+pub(super) fn settle(
+    directory: &OwnedFd,
+    name: &str,
+    file: &ResidentKeyFileV1,
+    hook: &mut Hook,
+) -> io::Result<()> {
     let unfinished = files::unfinished(name);
-    drop(if belonging(directory, &unfinished, file).is_some() {
+    if belonging(directory, &unfinished, file).is_some() {
         files::keep(directory, name, hook)
     } else {
-        files::remove(directory, &unfinished)
-    });
+        // One that stays does no harm: it belongs to no later file.
+        drop(files::remove(directory, &unfinished));
+        Ok(())
+    }
 }
 
 /// When the restore that wrote the key file ran, if its record says.

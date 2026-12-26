@@ -386,18 +386,37 @@ fn a_new_recovery_pair_gives_its_private_text_and_public_half() -> TestResult {
         bytes.copy_from_slice(&super::counting_bytes());
         Ok(())
     })?;
-    assert_eq!(counting.private_text.as_str(), RECOVERY);
-    assert_eq!(counting.public_key.to_text(), PUBLIC);
+    assert!(
+        counting.private_text.as_str() == RECOVERY,
+        "the recovery text differs"
+    );
+    assert!(
+        counting.public_key.to_text() == PUBLIC,
+        "the public key differs"
+    );
     assert_eq!(
         format!("{counting:?}"),
         "ResidentRecoveryPairV1(<redacted>)"
     );
 
+    // All bits set: clamping has to clear some and keep one.
+    let full = ResidentRecoveryPairV1::generate_with(|bytes| {
+        bytes.fill(0xff);
+        Ok(())
+    })?;
+    assert!(ResidentRecoveryKeyV1::from_text(&full.private_text).is_ok());
+
     let first = ResidentRecoveryPairV1::generate()?;
     let second = ResidentRecoveryPairV1::generate()?;
-    assert_ne!(first.public_key, second.public_key);
+    assert!(
+        first.public_key != second.public_key,
+        "the public key is the same"
+    );
     let typed = ResidentRecoveryKeyV1::from_text(&first.private_text)?;
-    assert_eq!(typed.public_key(), first.public_key);
+    assert!(
+        typed.public_key() == first.public_key,
+        "the public key differs"
+    );
 
     let none = ResidentRecoveryPairV1::generate_with(|_| Err(getrandom::Error::UNSUPPORTED));
     assert_eq!(none.map(|_| ()), Err(ResidentErrorV1::EntropyUnavailable));

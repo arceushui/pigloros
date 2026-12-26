@@ -129,8 +129,8 @@ fn town() -> std::result::Result<Town, Box<dyn std::error::Error>> {
 }
 
 fn silent(said: &str, secrets: &[String]) {
-    for secret in secrets {
-        assert!(!said.contains(secret), "{secret} in {said}");
+    for (index, secret) in secrets.iter().enumerate() {
+        assert!(!said.contains(secret), "secret {index} is said");
     }
 }
 

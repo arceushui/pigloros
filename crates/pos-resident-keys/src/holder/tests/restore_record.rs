@@ -119,11 +119,17 @@ fn between_the_renames_only_a_start_that_opened_the_file_names_the_record() -> T
     );
     assert!(town.check(&town.given()).is_err());
     assert_eq!(town.open(NEW_KEY)?.status().restore, None);
-    assert_eq!(fs::read(unfinished_record_path(&town))?, unfinished);
+    assert!(
+        fs::read(unfinished_record_path(&town))? == unfinished,
+        "the record differs"
+    );
     assert!(!record_path(&town).exists());
 
     let holder = started(&town)?;
-    assert_eq!(fs::read(record_path(&town))?, unfinished);
+    assert!(
+        fs::read(record_path(&town))? == unfinished,
+        "the record differs"
+    );
     assert!(!unfinished_record_path(&town).exists());
     assert_eq!(holder.status().restore, Some(shown(&town, false, true)));
     Ok(())
@@ -163,7 +169,10 @@ fn an_unfinished_record_that_doesnt_belong_is_left_until_a_start() -> TestResult
         let other = record.to_bytes()?;
         put(&unfinished_record_path(&town), &other)?;
         town.finish()?.ok_or("not finished")?;
-        assert_eq!(fs::read(unfinished_record_path(&town))?, other);
+        assert!(
+            fs::read(unfinished_record_path(&town))? == other,
+            "the record differs"
+        );
         assert!(!record_path(&town).exists());
         started(&town)?;
         assert!(!unfinished_record_path(&town).exists());
@@ -179,7 +188,10 @@ fn a_start_removes_an_abandoned_restores_record() -> TestResult {
     for bytes in [crafted(&town).to_bytes()?, b"damaged".to_vec()] {
         put(&unfinished_record_path(&town), &bytes)?;
         let mut holder = town.open(FILE_KEY)?;
-        assert_eq!(fs::read(unfinished_record_path(&town))?, bytes);
+        assert!(
+            fs::read(unfinished_record_path(&town))? == bytes,
+            "the record differs"
+        );
         start(&mut holder)?;
         assert!(!unfinished_record_path(&town).exists());
         assert!(!record_path(&town).exists());
@@ -235,7 +247,7 @@ fn a_refused_restore_leaves_both_records_as_they_are() -> TestResult {
     let before = kept()?;
     let not_older = Some(ResidentKeyErrorV1::KeyFileNotOlder);
     assert_eq!(town.restore(&town.given())?.err(), not_older);
-    assert_eq!(kept()?, before);
+    assert!(kept()? == before, "the files differ");
 
     town.lose_the_file()?;
     let records = || -> std::io::Result<(Vec<u8>, Vec<u8>)> {
@@ -283,10 +295,45 @@ fn a_record_that_cant_be_written_or_named_is_reported() -> TestResult {
     let not_finished = ResidentKeyErrorV1::RestoreNotFinished;
     assert_eq!(town.restore(&town.given())?.err(), Some(not_finished));
     assert_eq!(town.finish().err(), Some(not_finished));
-    // A start doesn't depend on the record.
-    let holder = started(&town)?;
+    // A start doesn't depend on the record, and says that it has no name.
+    let mut holder = town.open(NEW_KEY)?;
+    let actions = plan_of(&holder, ResidentFileActionsV1::default());
+    holder.begin_start(actions, now())?;
+    let unnamed = ResidentStartDoneV1 {
+        record: Some(not_finished),
+    };
+    assert_eq!(holder.finish_start(), Ok(unnamed));
     assert!(!holder.facts().just_restored);
+    holder.make_keys()?;
     assert!(unfinished_record_path(&town).exists());
+    // The mark is gone, so the next start removes it.
+    drop(holder);
+    let mut holder = town.open(NEW_KEY)?;
+    let actions = plan_of(&holder, ResidentFileActionsV1::default());
+    holder.begin_start(actions, now())?;
+    assert_eq!(holder.finish_start(), Ok(SAID_NOTHING));
+    assert!(!unfinished_record_path(&town).exists());
+    Ok(())
+}
+
+#[test]
+fn a_content_that_no_key_file_can_hold_writes_neither_file() -> TestResult {
+    let state = state()?;
+    let mut holder = created(&state, false)?;
+    fs::remove_file(key_path(&state))?;
+    let mut content = holder.content.clone();
+    content.shared.log.push(ResidentLogEntryV1 {
+        number: content.shared.number,
+        time: now(),
+        deletion: retention(vec![[7; 16]; 4_000_000]),
+    });
+    assert_eq!(
+        holder.write_restored(content, b"record", files::no_hook()),
+        Err(ResidentKeyErrorV1::DeletionDoesNotFit)
+    );
+    assert!(!key_path(&state).exists());
+    let unfinished = state.path().join("resident-keys.v1.restored.new");
+    assert!(!unfinished.exists());
     Ok(())
 }
 
