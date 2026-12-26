@@ -66,7 +66,8 @@ fn a_copy_is_not_prepared_before_a_start() -> TestResult {
 #[test]
 fn a_file_as_new_as_the_store_says_is_changed_before_a_start() -> TestResult {
     let state = state()?;
-    let mut holder = created(&state, false)?;
+    drop(created(&state, false)?);
+    let mut holder = ResidentKeyHolder::open(config(&state), file_key())?;
     let facts = holder.facts();
     let noted_at = |number| {
         [
