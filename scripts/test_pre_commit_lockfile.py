@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Test the lockfile check of ``.githooks/pre-commit`` with a real Cargo.
+"""Test the lockfile check and Clippy settings of ``.githooks/pre-commit``.
 
 Each case builds a temporary git repository with a workspace, a fuzz workspace
 and a vendored directory source, so no network is used. ``cargo fmt``,
-``cargo clippy`` and ``trunk`` are stubbed: only the lockfile check is under
-test.
+``cargo clippy`` and ``trunk`` are stubbed; the Clippy stub prints the
+incremental setting it receives.
 
 This test starts a real Cargo, so it runs in hosted CI only. Do not run it
 where local Cargo is not allowed.
@@ -51,7 +51,8 @@ class LockfileCheck(unittest.TestCase):
         self.assertIsNotNone(real_cargo, "this test needs cargo")
         self.write(
             stubs / "cargo",
-            '#!/bin/sh\ncase "$1" in fmt | clippy) exit 0 ;; esac\n'
+            '#!/bin/sh\ncase "$1" in\nfmt) exit 0 ;;\n'
+            'clippy) echo "clippy incremental=$CARGO_INCREMENTAL"; exit 0 ;;\nesac\n'
             f'exec "{real_cargo}" "$@"\n',
         )
         self.write(stubs / "trunk", "#!/bin/sh\nexit 0\n")
@@ -188,6 +189,15 @@ class LockfileCheck(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("verify staged Cargo.lock ", result.stdout)
         self.assertIn("verify staged fuzz/Cargo.lock ", result.stdout)
+
+    def test_clippy_runs_without_the_incremental_cache(self) -> None:
+        self.environment["CARGO_INCREMENTAL"] = "1"
+        for relative in ("app/src/lib.rs", "fuzz/src/lib.rs"):
+            self.write_repo(relative, "// changed\n")
+        result = self.hook()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count("clippy incremental=0"), 2)
+        self.assertEqual(result.stdout.count("clippy incremental="), 2)
 
     def test_workspace_missing_entry_fails(self) -> None:
         self.edit("app/Cargo.toml", 'dep = "1"\n', 'dep = "1"\nmore = "1"\n')
