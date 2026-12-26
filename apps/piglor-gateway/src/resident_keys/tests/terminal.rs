@@ -134,8 +134,9 @@ fn an_output_that_cannot_be_written_is_an_error() -> TestResult {
     assert!(terminal.read_hidden("Key: ").is_err());
     assert!(echoes(&slave)?);
     // A terminal whose other end is gone takes no settings.
+    let mut hung = ResidentTtyV1::new(slave.as_fd(), slave.as_fd()).ok_or("not a terminal")?;
     drop(master);
-    assert!(terminal.read_hidden("Key: ").is_err());
+    assert!(hung.read_hidden("Key: ").is_err());
     Ok(())
 }
 

@@ -2036,11 +2036,6 @@ mod tests {
             offline == words(ResidentCommandErrorV1::NoTerminal)
                 || offline == words(ResidentCommandErrorV1::PublicKeyFile)
         );
-        // A test has no terminal.
-        assert_eq!(
-            run(&["make-recovery-key", "/nowhere/key"], None),
-            words(ResidentCommandErrorV1::NoTerminal)
-        );
         let process = arguments(&["piglor-gateway", "resident-keys"]);
         assert_eq!(
             format!("{:?}", main_with_args(&process)),

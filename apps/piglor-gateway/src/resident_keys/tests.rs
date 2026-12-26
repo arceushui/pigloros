@@ -155,6 +155,22 @@ impl Fixture {
         ]))
     }
 
+    /// Notes in the database that it had a key file.
+    fn note_a_key_file(&self) -> TestResult {
+        self.store()?.note_resident_key_file(
+            ResidentHolderV1::Gateway,
+            &ResidentFileNoteV1 {
+                file: ResidentNotedFileV1 {
+                    file_id: [6; 16],
+                    number: None,
+                },
+                logged_erasures: Vec::new(),
+                logged_grants: Vec::new(),
+            },
+        )?;
+        Ok(())
+    }
+
     /// Stores a note of the Gateway's key files that can't be read.
     fn damage_the_noted_files(&self) -> TestResult {
         let database = rusqlite::Connection::open(self.database()?)?;
@@ -372,17 +388,7 @@ fn a_finished_restore_is_never_reported_as_switching_on() {
 #[test]
 fn a_database_that_had_a_key_file_refuses_switching_on() -> TestResult {
     let fixture = Fixture::new()?;
-    fixture.store()?.note_resident_key_file(
-        ResidentHolderV1::Gateway,
-        &ResidentFileNoteV1 {
-            file: ResidentNotedFileV1 {
-                file_id: [6; 16],
-                number: None,
-            },
-            logged_erasures: Vec::new(),
-            logged_grants: Vec::new(),
-        },
-    )?;
+    fixture.note_a_key_file()?;
     assert_eq!(
         fixture.refused(&["switch-on", &fixture.database()?])?,
         (
@@ -506,6 +512,24 @@ fn switching_on_needs_an_erasure_identity() -> TestResult {
         )
     );
     assert!(!fixture.key_path().exists());
+    Ok(())
+}
+
+/// A healthy host's file is noted too. It is there, so it isn't called lost.
+#[test]
+fn a_noted_key_file_that_is_there_is_not_called_lost() -> TestResult {
+    let fixture = Fixture::switched_on()?;
+    fixture.note_a_key_file()?;
+    let before = fs::read(fixture.key_path())?;
+    fixture.credential(CREDENTIAL, &[2; 32])?;
+    assert_eq!(
+        fixture.refused(&["switch-on", &fixture.database()?])?,
+        (
+            80,
+            "Refused, nothing was changed: there is a key file already, so keys are switched on. `resident-keys status` shows what it holds. If it can't be read, restore it or start again.".to_owned()
+        )
+    );
+    assert_eq!(fs::read(fixture.key_path())?, before);
     Ok(())
 }
 
@@ -745,6 +769,33 @@ fn a_refused_second_place_is_refused_before_anything_is_written() -> TestResult 
     }
     assert_eq!(fs::read(fixture.key_path())?, before);
     assert_eq!(fs::read_dir(place.path())?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn another_disk_than_the_confirmed_one_is_not_added() -> TestResult {
+    let first = place()?;
+    let (fixture, _) = Fixture::backed_up(&first)?;
+    let second = place()?;
+    let before = fs::read(fixture.key_path())?;
+    let [source, mount_point] = shared_memory()?;
+    assert_eq!(
+        fixture.refused(&[
+            "add-second-place",
+            &fixture.database()?,
+            &text(second.path())?,
+            "other",
+            &mount_point,
+        ])?,
+        (
+            1,
+            format!(
+                "Refused, nothing was changed: the second place is {source}, mounted at {mount_point}, which isn't what you gave. Check that the right disk is mounted, then run this again with what show-second-place prints."
+            )
+        )
+    );
+    assert_eq!(fs::read(fixture.key_path())?, before);
+    assert_eq!(fs::read_dir(second.path())?.count(), 0);
     Ok(())
 }
 

@@ -516,6 +516,8 @@ terminal for their input and output, and read the private recovery key with the 
 `set-up-backup` and `add-second-place` refuse, before anything is written, unless the source and
 mount point that they find are the ones given, so give them what `show-second-place` printed and
 you recognised. All three units need the same sandbox settings, or they may see another mount.
+Under `ReadWritePaths=` a unit may show the directory itself as the mount point, so it is the
+source that identifies the disk.
 The running Gateway doesn't take the second place yet. It will take it from a `serve` option in a
 drop-in of its unit, which also has to name the directory in `ReadWritePaths`.
 
