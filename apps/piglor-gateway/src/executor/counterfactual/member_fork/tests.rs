@@ -467,9 +467,9 @@ fn a_committed_member_is_resumed_over_sqlite() {
 fn a_resumed_member_does_not_read_its_parents_cut_tick() {
     let (_directory, path) = store_file();
     let mut sources = Sources::on(fork_host(StoreConfig::Sqlite { path: path.clone() }));
-    while_closed(&mut sources, &path, fork_host, |file| seed_tick(file, 7));
+    while_closed(&mut sources, &path, fork_host, |file| seed_tick(file, 3));
     let mut resumable = Resumable::on(committed(sources, fork_request()), |_| {}, 14);
-    assert_eq!(resumable.forked.rebuilt.plan.parent_cut_tick, 7);
+    assert_eq!(resumable.forked.rebuilt.plan.parent_cut_tick, 3);
     while_closed(&mut resumable.fixture.sources, &path, fork_host, |file| {
         let statements = "PRAGMA ignore_check_constraints = ON;
              DROP TRIGGER counterfactual_dependency_commit_ranges_immutable;

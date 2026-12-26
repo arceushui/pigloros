@@ -488,8 +488,8 @@ fn a_fork_rebuilds_the_plan_the_commit_stored_over_sqlite() {
 fn the_cut_tick_is_read_from_the_parent() {
     let (_directory, path) = store_file();
     let mut sources = Sources::over(StoreConfig::Sqlite { path: path.clone() });
-    while_closed(&mut sources, &path, open_host, |file| seed_tick(file, 7));
-    assert_fork_rebuild(sources, 7);
+    while_closed(&mut sources, &path, open_host, |file| seed_tick(file, 3));
+    assert_fork_rebuild(sources, 3);
 }
 
 #[test]
@@ -503,7 +503,7 @@ fn a_cut_that_ends_no_tick_or_cannot_be_read_is_refused() {
     let claim = ReplayClaimV1::StructuralOnly;
     let mut fixture = Fixture::on(sources, request, claim, &[]);
     while_closed(&mut fixture.sources, &path, open_host, |file| {
-        seed_tick(file, 7);
+        seed_tick(file, 3);
     });
     assert_eq!(
         fixture.refused(0, &[]),
