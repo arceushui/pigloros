@@ -86,6 +86,8 @@ pub(crate) struct ProjectionV1 {
     pub(crate) timeline_id: TimelineId,
     /// The cut.
     pub(crate) at_seq: Seq,
+    /// The committed generation of a counterfactual Fork, 0 for a root.
+    pub(crate) generation: u64,
     /// The page, with the digest of the whole cut.
     pub(crate) page: ProjectionPageV1,
     /// Whether the actor may see the values of the entries.
@@ -290,7 +292,8 @@ impl Gateway {
     ///
     /// # Errors
     /// [`GatewayError::ResourceUnavailable`] for a host Timeline, an unknown
-    /// Timeline, a Fork and a cut above the head; a frozen Timeline is
+    /// Timeline, a Fork the caller may not project and a cut above the head;
+    /// a frozen Timeline is
     /// `ErasureAccessFrozen`; [`GatewayError::ProjectionFoldTooLarge`] and
     /// [`GatewayError::EventReadTimeExceeded`] for a fold over its budgets.
     pub(crate) async fn read_projection(
@@ -310,10 +313,16 @@ impl Gateway {
         budgets: ProjectionBudgetsV1,
     ) -> Result<ProjectionV1, GatewayError> {
         let started = Instant::now();
-        let timeline = self.client_timeline(request.timeline_id)?;
+        #[cfg(target_os = "linux")]
+        let fork = self.projects_fork(&permit, request.timeline_id).await;
+        // No counterfactual Timeline exists without the executor.
+        #[cfg(not(target_os = "linux"))]
+        let fork = false;
+        let admitted = fork.then_some(request.timeline_id);
+        let timeline = self.listable_timeline(request.timeline_id, admitted)?;
         let mode = self.projection_mode(budgets.time).await?;
-        let at_seq = self
-            .projection_cut(timeline, request.at_seq, budgets.time)
+        let (at_seq, generation) = self
+            .projection_cut(timeline, fork, request.at_seq, budgets.time)
             .await?;
         let fold = fold_chunks(at_seq, budgets, started, |range, bounds| {
             self.projection_chunk(timeline, range, bounds, budgets.time)
@@ -325,26 +334,29 @@ impl Gateway {
         Ok(ProjectionV1 {
             timeline_id: timeline,
             at_seq,
+            generation,
             page: fold.projection_page_v1(request.after, request.limit),
             values_shown,
             mode,
         })
     }
 
-    /// The cut of a read of `timeline`, classified in one store command.
+    /// The cut of a read of `timeline` and the generation it is at, classified
+    /// in one store command.
     async fn projection_cut(
         &self,
         timeline: TimelineId,
+        fork: bool,
         requested: Option<Seq>,
         time: Duration,
-    ) -> Result<Seq, GatewayError> {
-        let head = self
+    ) -> Result<(Seq, u64), GatewayError> {
+        let (head, generation) = self
             .store
-            .projection_head(timeline)
+            .projection_head(timeline, fork)
             .await
             .map_err(|error| projection_read_error(error, time))?
             .ok_or(GatewayError::ResourceUnavailable)?;
-        cut_of(head, requested)
+        cut_of(head, requested).map(|at_seq| (at_seq, generation))
     }
 
     /// The Events of one chunk, read through the Timeline's erasure fence.

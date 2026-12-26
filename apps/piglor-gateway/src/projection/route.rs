@@ -293,7 +293,7 @@ fn projection_json(view: &ProjectionV1, budget: usize) -> Value {
     json!({
         "schema_id": PROJECTION_SCHEMA_ID,
         "id": view.timeline_id.to_string(),
-        "generation": 0,
+        "generation": view.generation,
         "provenance": {"digest": hash_hex(&digest), "origin": "host-derived"},
         "mode_profile": view.mode.disclosure(),
         "execution_profile": {

@@ -27,6 +27,7 @@ use crate::executor::counterfactual::{
     },
     timelines::actor_results_root,
 };
+use crate::executor::projection::fork_head;
 use crate::local_fork_service::tests::ForkTestAuthority;
 
 const CLAIM: u128 = 0x0c;
@@ -308,6 +309,8 @@ impl Fixture {
 fn assert_each_stage(mut fixture: Fixture) {
     assert_eq!(fixture.held(0), Ok(HeldMemberV1::NoChild));
     let child = fixture.fork(0);
+    let cut = Seq::from_u64(CUT);
+    assert_eq!(fork_head(&mut fixture.sources.host, child), Ok((cut, 0)));
     let uncommitted = HeldMemberV1::Uncommitted {
         timeline_id: child.inner(),
     };
@@ -317,6 +320,9 @@ fn assert_each_stage(mut fixture: Fixture) {
     fixture.commit(child);
     let committed = fixture.committed(child);
     assert_eq!(fixture.held(0), Ok(committed));
+    let head = must(must(fixture.sources.host.command_sender()).logical_head(child));
+    assert!(head > cut);
+    assert_eq!(fork_head(&mut fixture.sources.host, child), Ok((head, 1)));
     assert_eq!(fixture.held(1), Ok(HeldMemberV1::NoChild));
 }
 

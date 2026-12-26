@@ -4,10 +4,10 @@
 use std::{fmt::Debug, sync::Arc};
 
 use axum::http::StatusCode;
-use pos_core::{CanonicalBytes, EventDraft, Kind};
+use pos_core::{CanonicalBytes, EventDraft, Kind, Seq};
 use pos_runtime::{PreviewRequestV1, RoomParticipantKindV1, RoomParticipantV1};
 use pos_store::memory::MemoryStore;
-use serde_json::json;
+use serde_json::{json, Value};
 
 use super::*;
 use crate::{
@@ -24,6 +24,7 @@ use crate::{
         decision_preview::tests::{actor, PRINCIPAL},
     },
     local_principal::LocalConsentGrantDraftV1,
+    projection::tests::observation,
     simulated_action::NoInstalledActionCatalogueV1,
     GatewayOperationV1,
 };
@@ -55,20 +56,28 @@ fn failed<E: Debug>(error: E) -> String {
 }
 
 pub(super) async fn forking(directory: &tempfile::TempDir) -> TestResult<Forking> {
+    forking_granting(directory, &[GatewayOperationV1::READ_EVENTS]).await
+}
+
+/// [`forking`] whose Principal also holds `reads`.
+async fn forking_granting(
+    directory: &tempfile::TempDir,
+    reads: &[GatewayOperationV1],
+) -> TestResult<Forking> {
     let grant = LocalConsentGrantDraftV1 {
         purpose: "operation".to_owned(),
         data_categories: vec!["fork".to_owned(), "ensemble".to_owned()],
         export_permitted: true,
         fork_permitted: true,
     };
-    let extra = [
+    let mut extra = vec![
         GatewayOperationV1::CREATE_FORK,
         GatewayOperationV1::READ_FORK,
         GatewayOperationV1::CREATE_ENSEMBLE,
         GatewayOperationV1::READ_ENSEMBLE,
         GatewayOperationV1::READ_ENSEMBLE_RESULT,
-        GatewayOperationV1::READ_EVENTS,
     ];
+    extra.extend_from_slice(reads);
     let catalogue = (
         &NoInstalledActionCatalogueV1 as &dyn crate::simulated_action::InstalledActionCatalogueV1,
         &[] as &[EntityId],
@@ -710,4 +719,138 @@ fn every_failure_has_its_answer() {
     assert_eq!(answered(admission.into()), "NotFound");
     let commit = CommitRefusalV1::Commit(Commit::Internal);
     assert_eq!(answered(commit.into()), "Internal");
+}
+
+/// A Fork, cut after the first of two observations of a Timeline of the
+/// fixture actor, with one observation on each side of the cut since. The set
+/// holds it as the member of `claim_event_id`.
+async fn observed_fork(
+    gateway: &Gateway,
+    claim_event_id: Ulid,
+    bodies: [EntityId; 4],
+) -> TestResult<TimelineId> {
+    let parent = TimelineId::new();
+    let actor = actor()?;
+    let [inherited, after_cut, later, own] = bodies;
+    let child = on_host(gateway, move |host| {
+        let mut commands = host.command_sender().map_err(failed)?;
+        commands
+            .create_owned_root_with_id(parent, "observed", actor)
+            .map_err(failed)?;
+        let prefix = [observation(inherited, 1), observation(after_cut, 2)];
+        commands.append(parent, &prefix).map_err(failed)?;
+        let child = commands
+            .fork_timeline(parent, Seq::from_u64(1), "member")
+            .map_err(failed)?
+            .id();
+        commands
+            .append(parent, &[observation(later, 3)])
+            .map_err(failed)?;
+        commands
+            .append(child, &[observation(own, 4)])
+            .map_err(failed)?;
+        Ok(child)
+    })
+    .await?;
+    gateway.counterfactual.commit_with(|state| {
+        state.timelines.insert_member(claim_event_id, 0, child);
+    });
+    Ok(child)
+}
+
+/// The entity, Tick and sequence of each entry of a Projection page.
+fn observed(page: &Value) -> Vec<(Value, Value, Value)> {
+    page["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|entry| {
+            (
+                entry["entity_id"].clone(),
+                entry["value"]["tick"].clone(),
+                entry["value"]["observation_seq"].clone(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_fork_is_projected_over_its_own_lineage() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let reads = [
+        GatewayOperationV1::READ_PROJECTION,
+        GatewayOperationV1::SUBMIT_WORLD_ACTION,
+    ];
+    let forking = forking_granting(&directory, &reads).await?;
+    let receipt = forking
+        .create(&forking.gateway, "k", forking.request())
+        .await??;
+    let mut bodies = [
+        EntityId::new(),
+        EntityId::new(),
+        EntityId::new(),
+        EntityId::new(),
+    ];
+    bodies.sort_unstable();
+    let child = observed_fork(&forking.gateway, receipt.claim_event_id, bodies).await?;
+    let app = &forking.served.app;
+    let path = format!("/v1/timelines/{child}/projection");
+    let (status, page) = send(app, "GET", &path, None, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        [&page["generation"], &page["at_seq"], &page["next_cursor"]],
+        [&json!(0), &json!(2), &Value::Null]
+    );
+    let inherited = (json!(bodies[0].to_string()), json!(1), json!(1));
+    let own = (json!(bodies[3].to_string()), json!(4), json!(2));
+    assert_eq!(observed(&page), [inherited.clone(), own]);
+    let (status, page) = send(app, "GET", &format!("{path}?at_seq=1"), None, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(observed(&page), [inherited]);
+    let (status, _) = send(app, "GET", &format!("{path}?at_seq=3"), None, None).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = send(
+        app,
+        "POST",
+        "/v1/me/consent-revocations",
+        Some("revoke"),
+        Some(&json!({"consent_ref": forking.served.consent.to_string()})),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = send(app, "GET", &path, None, None).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    forking.served.gateway.shutdown().await?;
+    drop(forking);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_fork_whose_values_would_be_withheld_is_not_projected() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let reads = [
+        GatewayOperationV1::READ_EVENTS,
+        GatewayOperationV1::READ_PROJECTION,
+    ];
+    let forking = forking_granting(&directory, &reads).await?;
+    let receipt = forking
+        .create(&forking.gateway, "k", forking.request())
+        .await??;
+    let bodies = [
+        EntityId::new(),
+        EntityId::new(),
+        EntityId::new(),
+        EntityId::new(),
+    ];
+    let child = observed_fork(&forking.gateway, receipt.claim_event_id, bodies).await?;
+    let app = &forking.served.app;
+    let events = format!("/v1/timelines/{child}/events");
+    let (status, _) = send(app, "GET", &events, None, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let projection = format!("/v1/timelines/{child}/projection");
+    let (status, _) = send(app, "GET", &projection, None, None).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    forking.served.gateway.shutdown().await?;
+    drop(forking);
+    Ok(())
 }
