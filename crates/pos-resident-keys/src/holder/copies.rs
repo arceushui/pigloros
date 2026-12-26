@@ -9,7 +9,7 @@ use std::sync::{Arc, Weak};
 use pos_core::{ResidentFileNoteV1, ResidentRoleV1, WallTime};
 use pos_crypto::resident::copy::{resident_copy_digest_v1, seal_resident_copy_v1};
 use pos_crypto::resident::key_file::{
-    ResidentCopyNoteV1, ResidentFirstHeldV1, ResidentReceiptNoteV1,
+    ResidentCopyNoteV1, ResidentFirstHeldV1, ResidentKeyFileV1, ResidentReceiptNoteV1,
 };
 use pos_crypto::resident::keys::ResidentCheckingKeyV1;
 use pos_crypto::resident::text::ResidentReceiptTextV1;
@@ -17,9 +17,9 @@ use pos_crypto::resident::text::ResidentReceiptTextV1;
 use super::jobs::Token;
 use super::place::Place;
 use super::{
-    files, random, ResidentCopiedV1, ResidentCopyJobV1, ResidentCopyOutcomeV1, ResidentKeyHolder,
-    ResidentLookJobV1, ResidentLookV1, ResidentPlaceJobV1, ResidentPlaceSetUpV1, Result,
-    MAX_BYTES_WITH_NEW_KEY,
+    files, random, unsealable, Names, ResidentCopiedV1, ResidentCopyJobV1, ResidentCopyOutcomeV1,
+    ResidentKeyConfigV1, ResidentKeyHolder, ResidentLookJobV1, ResidentLookV1, ResidentPlaceJobV1,
+    ResidentPlaceSetUpV1, Result, MAX_BYTES_WITH_NEW_KEY,
 };
 use crate::{ResidentKeyErrorV1, ResidentPlaceAnswerV1};
 
@@ -33,13 +33,13 @@ const DAY_MICROS: u64 = 86_400_000_000;
 const COPY_OVERHEAD_BYTES: u64 = 65_792;
 
 /// A sealed copy that is kept while the number stays.
-struct Sealed {
+pub(super) struct Sealed {
     note: ResidentCopyNoteV1,
     bytes: Arc<[u8]>,
     /// The keys that the copy holds.
     keys: Vec<[u8; 16]>,
     /// The jobs for these bytes that haven't said that they failed before the
-    /// rename; none at all while no job was made.
+    /// rename; none at all while no job was made and the note isn't written.
     jobs: Option<Vec<Weak<()>>>,
     /// The note of an earlier copy that never got to the second place.
     replaces: Option<ResidentCopyNoteV1>,
@@ -93,6 +93,13 @@ impl Copies {
     /// Makes a copy due now.
     pub(super) const fn due_now(&mut self) {
         self.due = 0;
+    }
+
+    /// Drops what was sealed of an earlier key file, keeps what was sealed of
+    /// the new one and makes a copy of it due.
+    pub(super) fn new_file(&mut self, first: Option<Sealed>) {
+        self.sealed = first;
+        self.due_now();
     }
 
     fn failed(&mut self, now: WallTime) {
@@ -183,18 +190,49 @@ impl fmt::Debug for ResidentStatusV1 {
     }
 }
 
-impl ResidentKeyHolder {
-    fn second_place(&self) -> Option<Place> {
-        self.config.second_place.as_ref().map(|path| Place {
-            path: path.clone(),
-            elsewhere: [PathBuf::from("/"), self.config.state_directory.clone()]
-                .into_iter()
-                .chain(self.config.other_directories.iter().cloned())
-                .collect(),
-            names: self.names,
-        })
-    }
+/// The second place that a holder is told of, if one is named.
+pub(super) fn second_place(config: &ResidentKeyConfigV1) -> Option<Place> {
+    config.second_place.as_ref().map(|path| Place {
+        path: path.clone(),
+        elsewhere: [PathBuf::from("/"), config.state_directory.clone()]
+            .into_iter()
+            .chain(config.other_directories.iter().cloned())
+            .collect(),
+        names: Names::of(config.holder),
+    })
+}
 
+/// Seals the first copy of a new file and notes it there as begun. No job has
+/// written it, so the note of a later number takes its place.
+pub(super) fn begin_first_copy(content: &mut ResidentKeyFileV1) -> Result<Sealed> {
+    seal_copy(content, None).map(|mut sealed| {
+        sealed.jobs = Some(Vec::new());
+        content.host.begun_copies.push(sealed.note);
+        sealed
+    })
+}
+
+fn seal_copy(content: &ResidentKeyFileV1, replaces: Option<ResidentCopyNoteV1>) -> Result<Sealed> {
+    seal_resident_copy_v1(content)
+        .map_err(unsealable)
+        .map(|bytes| Sealed {
+            note: ResidentCopyNoteV1 {
+                number: content.shared.number,
+                digest: resident_copy_digest_v1(&bytes),
+            },
+            bytes: bytes.into(),
+            keys: content
+                .shared
+                .keys
+                .iter()
+                .map(|entry| entry.key.id())
+                .collect(),
+            jobs: None,
+            replaces,
+        })
+}
+
+impl ResidentKeyHolder {
     fn receipt(&self) -> ResidentReceiptStateV1 {
         let shared = &self.content.shared;
         let host = &self.content.host;
@@ -234,7 +272,7 @@ impl ResidentKeyHolder {
         let needed = (self.content.encoded_len() as u64).saturating_add(COPY_OVERHEAD_BYTES);
         let token = self.copies.take_job(now)?;
         Ok(ResidentLookJobV1 {
-            place: self.second_place(),
+            place: second_place(&self.config),
             holder: self.config.holder,
             file_id: self.content.shared.file_id,
             checking_key,
@@ -305,7 +343,7 @@ impl ResidentKeyHolder {
         let number = self.content.shared.number;
         let mut sealed = match self.copies.sealed.take() {
             Some(sealed) if sealed.note.number == number => sealed,
-            old => self.seal_copy(old)?,
+            old => seal_copy(&self.content, old.and_then(|old| old.stale_note()))?,
         };
         let mut next = self.content.clone();
         let confirmed = next.host.confirmed_copy;
@@ -331,27 +369,6 @@ impl ResidentKeyHolder {
         };
         self.copies.sealed = Some(sealed);
         committed.map(|()| job)
-    }
-
-    fn seal_copy(&self, old: Option<Sealed>) -> Result<Sealed> {
-        seal_resident_copy_v1(&self.content)
-            .map_err(|_| ResidentKeyErrorV1::Refused)
-            .map(|bytes| Sealed {
-                note: ResidentCopyNoteV1 {
-                    number: self.content.shared.number,
-                    digest: resident_copy_digest_v1(&bytes),
-                },
-                bytes: bytes.into(),
-                keys: self
-                    .content
-                    .shared
-                    .keys
-                    .iter()
-                    .map(|entry| entry.key.id())
-                    .collect(),
-                jobs: None,
-                replaces: old.and_then(|old| old.stale_note()),
-            })
     }
 
     /// Notes a copy that is in place as confirmed, with what it holds, and
@@ -440,9 +457,7 @@ impl ResidentKeyHolder {
         if self.content.host.backup.is_none() {
             return Err(ResidentKeyErrorV1::NoBackup);
         }
-        let place = self
-            .second_place()
-            .ok_or(ResidentKeyErrorV1::PlaceRefused)?;
+        let place = second_place(&self.config).ok_or(ResidentKeyErrorV1::PlaceRefused)?;
         self.copies.take_job(now).map(|token| ResidentPlaceJobV1 {
             place,
             token,

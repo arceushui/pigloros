@@ -1,9 +1,15 @@
 //! One holder's key file: its lock, its one way to change and its keys.
 
+mod again;
 mod copies;
 mod files;
+mod finish;
 mod jobs;
 mod place;
+mod recovery;
+mod restore;
+mod standing;
+mod unknown;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -34,13 +40,16 @@ use crate::{
     grant_of, named_keys, GrowingLog, ResidentFileFactsV1, ResidentKeyErrorV1, ResidentKeyFactV1,
     ResidentLogFactV1, ResidentStartLeftV1, ResidentStartPlanV1,
 };
+pub use again::{ResidentNewFileV1, ResidentStartedAgainV1};
 use copies::Copies;
 pub use copies::{ResidentNotOursHoldV1, ResidentReceiptStateV1, ResidentStatusV1};
 use files::{Found, Hook, Step, Unfinished};
+pub use finish::{ResidentFinishedRestoreV1, ResidentFinishedV1};
 pub use jobs::{
     ResidentCopiedV1, ResidentCopyJobV1, ResidentCopyOutcomeV1, ResidentLookJobV1, ResidentLookV1,
     ResidentPlaceJobV1, ResidentPlaceSetUpV1,
 };
+pub use restore::{ResidentRestoreCheckV1, ResidentRestoreV1, ResidentRestoredV1};
 
 /// The ready keys made at once for one role.
 const BATCH: usize = 32;
@@ -737,9 +746,7 @@ impl ResidentKeyHolder {
 
     /// Writes a content and takes it over once the directory is synced.
     fn persist(&mut self, next: ResidentKeyFileV1) -> Result<()> {
-        let bytes = next
-            .seal(&self.file_key)
-            .map_err(|_| ResidentKeyErrorV1::Refused)?;
+        let bytes = next.seal(&self.file_key).map_err(unsealable)?;
         match self.store(&bytes) {
             Ok(()) => {
                 self.content = next;
@@ -950,6 +957,16 @@ fn mark(content: &mut ResidentKeyFileV1, key_ids: &[[u8; 16]]) {
         .copied()
         .filter(|id| there.contains(id) && marked.insert(*id));
     content.host.handed_out.extend(unmarked);
+}
+
+/// The error for a content that can't be sealed. Only a log too long for any
+/// key file passes the size bound of a reader.
+fn unsealable(error: ResidentErrorV1) -> ResidentKeyErrorV1 {
+    if error == ResidentErrorV1::BoundsExceeded {
+        ResidentKeyErrorV1::DeletionDoesNotFit
+    } else {
+        ResidentKeyErrorV1::Refused
+    }
 }
 
 /// Adds the entry of a deletion to a log, and returns the highest number under

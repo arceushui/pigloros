@@ -609,7 +609,10 @@ impl<D: Database> Data<D> {
 
     /// The Gateway's step for one person key row of a start.
     fn change_registry(&self, action: &ResidentRegistryActionV1) -> TestResult {
-        assert!(!action.lost, "no person key is kept out of the copy");
+        if action.lost {
+            self.port().record_resident_person_key_lost(action.key_id)?;
+            return Ok(());
+        }
         if let Some(digest) = action.log_entry {
             let destruction = ResidentPersonDestructionV1::LogEntry(digest);
             self.port()
