@@ -571,6 +571,56 @@ mod coverage_tests {
         assert_eq!(registry.composition().schemas.len(), schemas_before);
     }
 
+    struct MissingApproverConfiguration;
+
+    impl InstalledPluginFactoryV1 for MissingApproverConfiguration {
+        type Configuration = Self;
+        type Plugin = GatewayActionPlugin;
+        type Approver = super::GatewayWorldActionApprover;
+
+        fn configuration_details(_configuration: &Self) -> Vec<u8> {
+            Vec::new()
+        }
+
+        fn build(
+            _configuration: &Self,
+            inputs: &PluginRunInputsV1,
+        ) -> InstalledPluginProductV1<GatewayActionPlugin, super::GatewayWorldActionApprover>
+        {
+            let product = GatewayActionPlugin::build(
+                &super::FrozenGatewayActionConfiguration::resolve(Vec::new()).test_ok(),
+                inputs,
+            );
+            InstalledPluginProductV1 {
+                approver: None,
+                ..product
+            }
+        }
+    }
+
+    #[test]
+    fn a_gateway_product_without_its_approver_is_refused() {
+        let entry = HostCatalogueEntryV1::<MissingApproverConfiguration>::gateway();
+        let missing = Err(
+            RuntimeError::from(OutputAdmissionErrorV1::CallbackMismatch { kind: "approver" })
+                .to_string(),
+        );
+        let mut registry = PluginRegistry::new().without_erasure_gate();
+        let registered = registry.register_host_catalogue_fixture(
+            &entry,
+            &MissingApproverConfiguration,
+            &PluginRunInputsV1::unstepped(),
+            "deterministic-local-v1",
+        );
+        assert_eq!(registered.map_err(|error| error.to_string()), missing);
+        assert!(registry.is_empty());
+        let described = entry.scenario_room_catalogue_v1(&MissingApproverConfiguration);
+        assert_eq!(
+            described.map(drop).map_err(|error| error.to_string()),
+            missing
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn production_registration_takes_epf1_only_from_the_host_table() {

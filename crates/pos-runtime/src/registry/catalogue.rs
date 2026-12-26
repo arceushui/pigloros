@@ -392,7 +392,11 @@ pub(super) fn seal_catalogue_bundle<F: InstalledPluginFactoryV1>(
     });
     let resolved = first_broken_link([
         (
-            entry.spec.accepts_plugin(&*plugin) && plugin.id() == inputs.plugin_id,
+            entry.spec.accepts_plugin(&*plugin),
+            crate::OutputAdmissionErrorV1::PluginMismatch,
+        ),
+        (
+            plugin.id() == inputs.plugin_id,
             crate::OutputAdmissionErrorV1::PluginMismatch,
         ),
         (
@@ -400,7 +404,9 @@ pub(super) fn seal_catalogue_bundle<F: InstalledPluginFactoryV1>(
             crate::OutputAdmissionErrorV1::CallbackMismatch { kind: "driver" },
         ),
         (
-            product.approver.is_none() || entry.spec.accepts_approver::<F::Approver>(),
+            entry
+                .spec
+                .accepts_product_approver(product.approver.as_ref()),
             crate::OutputAdmissionErrorV1::CallbackMismatch { kind: "approver" },
         ),
     ])

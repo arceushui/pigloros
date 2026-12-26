@@ -155,7 +155,7 @@ async fn wakes_do_not_lengthen_the_delay() {
     let woken = (PassV1::Pending, true);
     let waited = (PassV1::Pending, false);
     let answers = [woken, woken, woken, waited, waited, waited];
-    assert_eq!(gaps(answers).await, [0, 0, 0, 1, 2]);
+    assert_eq!(gaps(answers).await, [0, 0, 0, 1, 2, 4]);
 }
 
 #[tokio::test(start_paused = true)]

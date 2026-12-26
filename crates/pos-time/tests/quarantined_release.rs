@@ -90,7 +90,6 @@ impl InstalledPluginFactoryV1 for BlockingPlugin {
     }
     fn build(
         configuration: &Self::Configuration,
-
         _inputs: &PluginRunInputsV1,
     ) -> InstalledPluginProductV1<Self, NoActionApproverV1> {
         InstalledPluginProductV1 {

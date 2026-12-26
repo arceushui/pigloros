@@ -548,6 +548,17 @@ impl OutputPolicySourceV1 {
             .is_some_and(|installed| installed.driver_type == Some(driver_type))
     }
 
+    /// Whether a product's approver, or its absence, is what the source names.
+    pub(crate) fn accepts_product_approver<A: ActionApprover + 'static>(
+        self,
+        approver: Option<&A>,
+    ) -> bool {
+        approver.map_or_else(
+            || self.descriptor().approver_type.is_none(),
+            |_| self.accepts_approver::<A>(),
+        )
+    }
+
     pub(crate) fn accepts_approver<A: ActionApprover + 'static>(self) -> bool {
         if matches!(self, Self::Generated) {
             return true;
@@ -1896,6 +1907,22 @@ mod tests {
             OutputPolicySourceV1::Experiment,
         ] {
             assert!(!source.accepts_approver::<BindingTestApprover>());
+        }
+    }
+
+    #[test]
+    fn a_product_has_an_approver_exactly_as_its_source_names_one() {
+        let approver = BindingTestApprover;
+        for (source, without, with) in [
+            (OutputPolicySourceV1::Generated, true, true),
+            (OutputPolicySourceV1::Gateway, false, false),
+            (OutputPolicySourceV1::SocietyAreas, true, false),
+        ] {
+            assert_eq!(
+                source.accepts_product_approver::<BindingTestApprover>(None),
+                without
+            );
+            assert_eq!(source.accepts_product_approver(Some(&approver)), with);
         }
     }
 

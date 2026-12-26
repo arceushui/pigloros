@@ -838,7 +838,6 @@ impl crate::InstalledPluginFactoryV1 for RoomTestFactory {
     }
     fn build(
         _configuration: &(),
-
         _inputs: &crate::PluginRunInputsV1,
     ) -> crate::InstalledPluginProductV1<TestPlugin, crate::NoActionApproverV1> {
         crate::InstalledPluginProductV1 {

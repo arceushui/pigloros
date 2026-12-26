@@ -139,7 +139,6 @@ impl InstalledPluginFactoryV1 for CountingPlugin {
     }
     fn build(
         configuration: &FixtureConfiguration,
-
         _inputs: &PluginRunInputsV1,
     ) -> InstalledPluginProductV1<Self, NoActionApproverV1> {
         let previous = configuration.builds.fetch_add(1, Ordering::SeqCst);
@@ -196,7 +195,6 @@ impl InstalledPluginFactoryV1 for EntityStatePlugin {
     }
     fn build(
         _configuration: &(),
-
         _inputs: &PluginRunInputsV1,
     ) -> InstalledPluginProductV1<Self, NoActionApproverV1> {
         InstalledPluginProductV1 {

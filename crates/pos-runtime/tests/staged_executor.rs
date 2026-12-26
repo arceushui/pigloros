@@ -303,7 +303,6 @@ impl InstalledPluginFactoryV1 for FixturePlugin {
     }
     fn build(
         configuration: &FixtureConfiguration,
-
         _inputs: &PluginRunInputsV1,
     ) -> InstalledPluginProductV1<Self, NoActionApproverV1> {
         let build = configuration.builds.fetch_add(1, Ordering::SeqCst);

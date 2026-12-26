@@ -415,7 +415,6 @@ pub mod test_support {
         }
         fn build(
             configuration: &FixtureConfiguration,
-
             _inputs: &PluginRunInputsV1,
         ) -> InstalledPluginProductV1<Self, NoActionApproverV1> {
             InstalledPluginProductV1 {

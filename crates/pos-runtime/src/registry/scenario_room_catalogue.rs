@@ -40,8 +40,8 @@ impl PluginRegistry {
 
 impl<F: InstalledPluginFactoryV1> HostCatalogueEntryV1<F> {
     /// Build a Scenario Room catalogue from the reviewed factory's Plugin
-    /// product. This checks the Plugin link, and the approver link when there
-    /// is an approver, before reading its
+    /// product. This checks the Plugin link and the approver link, including
+    /// that an approver is present when the entry names one, before reading its
     /// name, version, and capability-set hash. It does not register, admit, or
     /// run the product.
     ///
@@ -61,7 +61,8 @@ impl<F: InstalledPluginFactoryV1> HostCatalogueEntryV1<F> {
                 crate::OutputAdmissionErrorV1::PluginMismatch,
             ),
             (
-                product.approver.is_none() || self.spec.accepts_approver::<F::Approver>(),
+                self.spec
+                    .accepts_product_approver(product.approver.as_ref()),
                 crate::OutputAdmissionErrorV1::CallbackMismatch { kind: "approver" },
             ),
         ])
@@ -127,6 +128,39 @@ mod tests {
                 approver: None,
             }
         }
+    }
+
+    struct ApprovedFactory;
+
+    impl InstalledPluginFactoryV1 for ApprovedFactory {
+        type Configuration = ();
+        type Plugin = DescribedPlugin;
+        type Approver = NoActionApproverV1;
+
+        fn configuration_details(_configuration: &()) -> Vec<u8> {
+            Vec::new()
+        }
+
+        fn build(
+            _configuration: &(),
+            inputs: &PluginRunInputsV1,
+        ) -> InstalledPluginProductV1<DescribedPlugin, NoActionApproverV1> {
+            InstalledPluginProductV1 {
+                plugin: DescribedPlugin(inputs.plugin_id),
+                reducer: None,
+                driver: None,
+                approver: Some(NoActionApproverV1),
+            }
+        }
+    }
+
+    #[test]
+    fn a_generated_entry_accepts_a_product_with_an_approver() {
+        let entry = HostCatalogueEntryV1::<ApprovedFactory> {
+            spec: crate::output_admission::OutputPolicySourceV1::Generated,
+            factory: std::marker::PhantomData,
+        };
+        assert!(entry.scenario_room_catalogue_v1(&()).is_ok());
     }
 
     /// An entry whose reviewed source accepts its product describes that
