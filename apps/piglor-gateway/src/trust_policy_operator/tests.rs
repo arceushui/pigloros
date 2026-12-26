@@ -98,6 +98,63 @@ fn a_refused_advance_says_that_its_revocations_are_not_active() -> TestResult {
     Ok(())
 }
 
+/// The fixture's installed genesis TPS1 as a command that provisions it.
+fn genesis(fixture: &Fixture) -> TestResult<Command> {
+    let path = fixture.directory.path().join("genesis.tps1");
+    std::fs::write(&path, fixture.deployment.trust()?.bytes())?;
+    Ok(Command::Provision(path))
+}
+
+#[test]
+fn provisioning_creates_the_store_once_from_the_genesis() -> TestResult {
+    let fixture = Fixture::new()?;
+    let command = genesis(&fixture)?;
+    let state = fixture.directory.path().join("fresh.db");
+    assert_eq!(
+        run(&command, &fixture.credentials, &state)?,
+        "the trust state store is created with the genesis TPS1\n"
+    );
+    let before = std::fs::read(&state)?;
+    let refused = refusal(run(&command, &fixture.credentials, &state))?;
+    assert!(refused.contains("already provisioned"));
+    assert!(refused.contains("did not confirm"));
+    assert_eq!(std::fs::read(&state)?, before);
+    Ok(())
+}
+
+#[test]
+fn a_refused_provisioning_says_why_and_creates_no_store() -> TestResult {
+    let fixture = Fixture::new()?;
+    let installed = fixture.deployment.trust()?;
+    let mut snapshot = TrustPolicySnapshotV1::from_canonical_cbor(installed.bytes())?;
+    "2020-01-01T00:00:00Z".clone_into(&mut snapshot.offline_valid_through);
+    let message = snapshot.operator_signature_message_v1()?;
+    snapshot.operator_signature = operator().sign(&message).to_bytes();
+    let passed = snapshot.to_canonical_cbor()?;
+    // A release anchor that pins the passed genesis.
+    let release = fixture.deployment.release.replace(
+        blake3::hash(installed.bytes()).to_hex().as_str(),
+        blake3::hash(&passed).to_hex().as_str(),
+    );
+    let credentials = credential_directory(
+        &fixture.directory.path().join("passed"),
+        &[(RELEASE_TRUST_CREDENTIAL_NAME, release.as_bytes())],
+    )?;
+    let path = fixture.directory.path().join("passed.tps1");
+    std::fs::write(&path, &passed)?;
+    let state = fixture.directory.path().join("fresh.db");
+    let expired = refusal(run(&Command::Provision(path), &credentials, &state))?;
+    assert!(expired.contains("No trust state store was created"));
+    assert!(expired.contains("later expiry"));
+    assert!(expired.contains("genesis_digest"));
+    let unpinned = refusal(run(&genesis(&fixture)?, &credentials, &state))?;
+    assert!(unpinned.contains("genesis does not match"));
+    let absent = Command::Provision(fixture.directory.path().join("absent.tps1"));
+    assert!(refusal(run(&absent, &fixture.credentials, &state))?.contains("cannot be read"));
+    assert!(!state.exists());
+    Ok(())
+}
+
 #[test]
 fn a_clock_reset_keeps_the_installed_policy() -> TestResult {
     let fixture = Fixture::new()?;
@@ -169,11 +226,18 @@ fn only_the_documented_command_lines_parse() -> TestResult {
         parse("advance-trust-policy", &["/policy.tps1"])?,
         Command::Advance(PathBuf::from("/policy.tps1"))
     );
+    assert_eq!(
+        parse("provision-trust-state", &["/policy.tps1"])?,
+        Command::Provision(PathBuf::from("/policy.tps1"))
+    );
     assert_eq!(parse("reset-trust-clock", &[])?, Command::ResetClock);
     for (command, arguments) in [
         ("advance-trust-policy", [].as_slice()),
         ("advance-trust-policy", ["policy.tps1"].as_slice()),
         ("advance-trust-policy", ["/a", "/b"].as_slice()),
+        ("provision-trust-state", [].as_slice()),
+        ("provision-trust-state", ["policy.tps1"].as_slice()),
+        ("other", ["/a"].as_slice()),
         ("reset-trust-clock", ["/a"].as_slice()),
         ("other", [].as_slice()),
     ] {
@@ -190,6 +254,10 @@ fn each_unit_runs_a_command_that_parses() -> TestResult {
             Command::Advance(PathBuf::from(
                 "/var/lib/pigloros/trust-policy-successor.tps1",
             )),
+        ),
+        (
+            include_str!("../../../../deploy/systemd/piglor-gateway-trust-state-provision.service"),
+            Command::Provision(PathBuf::from("/var/lib/pigloros/trust-policy-genesis.tps1")),
         ),
         (
             include_str!("../../../../deploy/systemd/piglor-gateway-trust-clock-reset.service"),
