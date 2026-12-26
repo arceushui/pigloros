@@ -100,10 +100,9 @@ impl ResidentKeyHolder {
 }
 
 fn wall_time(time: SystemTime) -> Option<WallTime> {
-    let since = time.duration_since(UNIX_EPOCH).ok()?;
-    u64::try_from(since.as_micros())
-        .ok()
-        .map(WallTime::from_micros)
+    let since = time.duration_since(UNIX_EPOCH).ok();
+    let micros = since.and_then(|since| u64::try_from(since.as_micros()).ok());
+    micros.map(WallTime::from_micros)
 }
 
 /// Compares the copy at the second place with the one that the restored file
