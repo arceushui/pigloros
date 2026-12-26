@@ -58,6 +58,20 @@ pub(super) struct ManifestV1 {
     dispatch_provenance: Option<ErasureReferenceV1>,
 }
 
+impl StoredErasureManifestV1 {
+    /// The current state's digest and whether the request has a receipt.
+    ///
+    /// # Errors
+    /// Returns a closed error for bytes that are not an authentic manifest.
+    pub fn head_v1(&self) -> Result<(ErasureReferenceV1, bool), ErasureErrorV1> {
+        self.content_address_matches()
+            .then_some(())
+            .ok_or(ErasureErrorV1::ProvenanceMissing)
+            .and_then(|()| ManifestV1::decode(&self.canonical_cbor))
+            .map(|manifest| (manifest.state, manifest.latest_receipt.is_some()))
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ActiveAttemptRefV1 {
     ordinal: u64,
@@ -3106,6 +3120,25 @@ mod tests {
         fields.push(uint(0));
         fields.extend((0..4).map(|_| Value::Null));
         Value::Array(fields)
+    }
+
+    #[test]
+    fn a_manifest_head_names_the_state_and_the_receipt() -> Result<(), ErasureErrorV1> {
+        for (receipt, expected) in [(Value::Null, false), (digest(reference(9)), true)] {
+            let mut manifest = manifest_value(Value::Null);
+            if let Value::Array(fields) = &mut manifest {
+                fields[17] = receipt;
+            }
+            let bytes = encode_limited(&manifest, ERASURE_COORDINATOR_RECORD_MAX_BYTES)?;
+            let address = ErasureReferenceV1::from_digest(domain_digest(ERCRP1, &bytes));
+            let stored = StoredErasureManifestV1::new(address, bytes.clone())?;
+            assert_eq!(stored.head_v1()?, (reference(2), expected));
+            assert_eq!(
+                StoredErasureManifestV1::from_stored(reference(1), bytes).head_v1(),
+                Err(ErasureErrorV1::ProvenanceMissing)
+            );
+        }
+        Ok(())
     }
 
     #[test]
