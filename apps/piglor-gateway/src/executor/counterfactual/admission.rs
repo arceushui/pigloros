@@ -272,6 +272,10 @@ fn member_schemas(
         })
 }
 
+/// Stands for the consent decision that is not made yet: a plan holds no zero
+/// digest.
+const UNDECIDED_CONSENT: [u8; 32] = [0xff; 32];
+
 /// Derive every member plan and check every target.
 ///
 /// The consent values are not decided yet, so the plans carry placeholders and
@@ -288,7 +292,7 @@ fn check_plans(
     };
     let planner = MemberPlanner {
         consent_refs: &consent_refs,
-        pinned: pinned_authority(request.kind(), admission.principal_id, 0, [0; 32]),
+        pinned: pinned_authority(request.kind(), admission.principal_id, 0, UNDECIDED_CONSENT),
         inputs,
         entity: admission.entity,
         request_digest: request.request_digest().unwrap_or_default(),
