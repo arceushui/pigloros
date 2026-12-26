@@ -8,6 +8,7 @@ use hpke::{
 };
 use std::convert::Infallible;
 
+use pos_core::ResidentHolderV1;
 use rand::rand_core::{TryCryptoRng, TryRng};
 use rand::CryptoRng;
 use zeroize::Zeroizing;
@@ -15,8 +16,8 @@ use zeroize::Zeroizing;
 use super::key_file::{decode_shared, encode_shared, ResidentKeyFileV1, ResidentSharedPartV1};
 use super::keys::{ResidentCheckingKeyV1, ResidentRecoveryKeyV1, ResidentRecoveryPublicKeyV1};
 use super::{
-    domain_hash, encoded, expected, length_prefixed, read_id, read_magic, require, Cbor, Out,
-    ResidentErrorV1, ResidentHolderV1,
+    domain_hash, encoded, expected, holder_of, length_prefixed, read_id, read_magic, require, Cbor,
+    Out, ResidentErrorV1,
 };
 
 /// The longest copy that a reader accepts.
@@ -299,7 +300,7 @@ fn parse(bytes: &[u8]) -> Result<Parts<'_>, ResidentErrorV1> {
         require(reader.unsigned()? == id)?;
     }
     let header = ResidentCopyHeaderV1 {
-        holder: ResidentHolderV1::from_code(reader.unsigned()?)?,
+        holder: holder_of(reader.unsigned()?)?,
         file_id: read_id(&mut reader)?,
         number: reader.unsigned()?,
         recovery_key_id: reader.bytes()?,
