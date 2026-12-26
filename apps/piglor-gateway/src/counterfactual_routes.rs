@@ -354,28 +354,9 @@ impl Gateway {
         if !self.counterfactual.composed() {
             return Err(CounterfactualErrorV1::NotComposed);
         }
-        let entity = request_entity(
-            request.kind(),
-            acting.principal_id,
-            acting.actor.inner(),
-            idempotency_key.as_bytes(),
-        );
-        let looked_up = request.clone();
-        let found = self
-            .counterfactual_command(move |host| {
-                lookup_claim(host, entity, &looked_up).map_err(CounterfactualErrorV1::from)
-            })
+        let (permit, committed) = self
+            .claimed_or_admitted(permit, &acting, idempotency_key, request)
             .await?;
-        let (permit, committed) = match found {
-            Some(committed) => {
-                let permit = self.claim_consents(permit, &committed.claim).await?;
-                (permit, committed)
-            }
-            None => {
-                self.admit_counterfactual(permit, &acting, entity, idempotency_key, request)
-                    .await?
-            }
-        };
         let preview_id = committed.claim.preview_id;
         let (principal_id, actor) = (acting.principal_id, acting.actor);
         let preview_digest = self
@@ -492,6 +473,36 @@ impl Gateway {
             .await
             .ok()?;
         stop_of(&consents, &record).is_none().then_some(timeline)
+    }
+
+    /// The claim of the key once its exact retry is checked, or else the claim
+    /// a fresh request commits.
+    async fn claimed_or_admitted(
+        &self,
+        permit: GatewayOperationPermitV1,
+        acting: &ActingV1,
+        idempotency_key: &str,
+        request: CommitRequestV1,
+    ) -> Result<(GatewayOperationPermitV1, CommittedClaimV1), CounterfactualErrorV1> {
+        let entity = request_entity(
+            request.kind(),
+            acting.principal_id,
+            acting.actor.inner(),
+            idempotency_key.as_bytes(),
+        );
+        let looked_up = request.clone();
+        let found = self
+            .counterfactual_command(move |host| {
+                lookup_claim(host, entity, &looked_up).map_err(CounterfactualErrorV1::from)
+            })
+            .await?;
+        let Some(committed) = found else {
+            return self
+                .admit_counterfactual(permit, acting, entity, idempotency_key, request)
+                .await;
+        };
+        let permit = self.claim_consents(permit, &committed.claim).await?;
+        Ok((permit, committed))
     }
 
     /// Steps 7 to 12 of a fresh request.
