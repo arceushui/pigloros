@@ -76,7 +76,7 @@ fn withdraw_and_set_back<D: Database>(
     let ended = town.data.facts()?.ended_grants;
     let ended = ended.first().ok_or("no ended grant")?.time;
     town.destroy(grant.ending(None), ended)?;
-    town.put_data(older);
+    town.put_data(older)?;
     town.data.clock.set(reading);
     Ok(())
 }
@@ -126,7 +126,7 @@ fn a_rejected_old_request_leaves_the_note_until_the_person_asks_again<D: Databas
     } = erased::<D>()?;
     // The older database holds the request as submitted.
     older.submit(&erasure)?;
-    town.put_data(older);
+    town.put_data(older)?;
     town.start()?;
     assert_eq!(town.data.noted_repeats()?, [erasure.request()]);
     town.data.reject(&erasure)?;
@@ -169,7 +169,7 @@ fn returned<D: Database>() -> TestResult<Returned<D>> {
 
     let older = Data::<D>::new()?;
     older.note_file(id, 1)?;
-    let away = town.put_data(older);
+    let away = town.put_data(older)?;
     town.crash()?;
     town.start()?;
     let first = Erasure::private(PERSON, 1)?;
@@ -186,7 +186,7 @@ fn returned<D: Database>() -> TestResult<Returned<D>> {
     let time = town.data.frozen_time(&third)?;
     town.destroy(third.deletion(&[]), time)?;
 
-    town.put_data(away);
+    town.put_data(away)?;
     town.data.finish(&third)?;
     town.crash()?;
     Ok(Returned {
@@ -237,7 +237,7 @@ fn only_a_later_receipted_erasure_of_the_person_and_class_repeats<D: Database>()
     older.clock.set(100);
     older.freeze(&earlier)?;
     older.finish(&earlier)?;
-    town.put_data(older);
+    town.put_data(older)?;
     town.start()?;
     assert_eq!(town.data.noted_repeats()?, [logged.request()]);
 
@@ -286,7 +286,7 @@ fn an_erasure_without_a_time_repeats_nothing<D: Database>() -> TestResult {
     older.clock.set(600);
     older.freeze(&later)?;
     older.finish(&later)?;
-    town.put_data(older);
+    town.put_data(older)?;
 
     let file = ResidentFileStateV1::Read(town.holder()?.facts());
     let query = resident_start_query(GATEWAY, &file, None);
@@ -314,7 +314,7 @@ fn a_note_left_by_a_crash_after_the_receipt_is_taken_away<D: Database>() -> Test
         erasure,
         ..
     } = erased::<D>()?;
-    town.put_data(older);
+    town.put_data(older)?;
     town.start()?;
     let asked = Erasure::private(PERSON, 2)?;
     town.data.freeze(&asked)?;
@@ -343,7 +343,7 @@ fn an_erasure_frozen_before_the_note_repeats_once_it_has_its_receipt<D: Database
     let asked = Erasure::private(PERSON, 2)?;
     older.clock.set(900);
     older.freeze(&asked)?;
-    town.put_data(older);
+    town.put_data(older)?;
     town.start()?;
     assert_eq!(town.data.noted_repeats()?, [erasure.request()]);
     town.data.finish(&asked)?;
@@ -370,7 +370,7 @@ fn an_erasure_that_the_confirmed_copy_holds_is_noted_as_logged<D: Database>() ->
     town.copy()?;
 
     older.freeze(&erasure)?;
-    town.put_data(older);
+    town.put_data(older)?;
     let copy = town.copy_file();
     let plan = town.start()?;
     assert!(plan.file.log.is_empty());

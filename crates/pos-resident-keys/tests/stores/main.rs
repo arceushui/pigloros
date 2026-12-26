@@ -1150,9 +1150,11 @@ impl<D: Database> Town<D> {
     }
 
     /// Puts another database in the place of the one in use, and returns that
-    /// one.
-    const fn put_data(&mut self, data: Data<D>) -> Data<D> {
-        std::mem::replace(&mut self.data, data)
+    /// one. The host is stopped for this: the holder opens again and names the
+    /// database in use.
+    fn put_data(&mut self, data: Data<D>) -> TestResult<Data<D>> {
+        let before = std::mem::replace(&mut self.data, data);
+        self.open().map(|()| before)
     }
 
     fn take(&mut self, role: ResidentRoleV1) -> TestResult<[u8; 16]> {

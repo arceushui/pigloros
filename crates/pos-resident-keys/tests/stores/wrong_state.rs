@@ -49,9 +49,9 @@ fn an_older_empty_or_unrelated_database_is_refused<D: Database>() -> TestResult 
     let room_key = town.assign(room_speech(ROOM))?;
     let wrong = [(Data::new()?, 2), (older, 1), (unrelated()?, 2)];
     for (database, unknown) in wrong {
-        let right = town.put_data(database);
+        let right = town.put_data(database)?;
         town.assert_refused(ResidentStartRefusalV1::UnknownHandedOutKeys(unknown))?;
-        town.put_data(right);
+        town.put_data(right)?;
     }
     town.crash()?;
     town.start()?;
@@ -63,9 +63,9 @@ fn a_restored_key_file_refuses_a_database_without_its_keys<D: Database>() -> Tes
     let person_key = town.assign(speech(entity(1)))?;
     let room_key = town.assign(room_speech(ROOM))?;
     town.restore()?;
-    let right = town.put_data(Data::new()?);
+    let right = town.put_data(Data::new()?)?;
     town.assert_refused(ResidentStartRefusalV1::UnknownHandedOutKeys(2))?;
-    town.put_data(right);
+    town.put_data(right)?;
     town.start()?;
     assert_in_use(&mut town, &[person_key, room_key])
 }
@@ -99,22 +99,39 @@ fn an_old_key_file_is_refused_with_the_second_place_answering_and_away<D: Databa
     town.assert_refused(ResidentStartRefusalV1::KeyFileLostOrOld)
 }
 
+/// What the place says to the newest key file, which shows the state that it is
+/// in, and then that the old key file is refused there.
+fn assert_not_ours<D: Database>(
+    town: &mut Town<D>,
+    newest: &[u8],
+    old_file: &[u8],
+    state: ResidentPlaceAnswerV1,
+) -> TestResult {
+    town.put_key_file(newest)?;
+    assert_eq!(town.look()?.answer(), state);
+    town.put_key_file(old_file)?;
+    town.assert_refused(ResidentStartRefusalV1::CopyNotOurs)
+}
+
 fn both_set_back_are_refused_while_the_newer_copy_is_there<D: Database>() -> TestResult {
     let (mut town, old_file, older) = two_copies::<D>()?;
-    town.put_key_file(&old_file)?;
-    town.put_data(older);
-    town.assert_refused(ResidentStartRefusalV1::CopyNotOurs)?;
+    let newest = town.key_file()?;
+    town.put_data(older)?;
+    let answering = ResidentPlaceAnswerV1::Confirmed { writable: true };
+    assert_not_ours(&mut town, &newest, &old_file, answering)?;
     // No new copy can be made there: its unfinished name is taken.
     let unfinished = town.place().join("resident-keys.v1.copy.new");
     fs::create_dir(&unfinished)?;
-    town.assert_refused(ResidentStartRefusalV1::CopyNotOurs)?;
+    let full = ResidentPlaceAnswerV1::Confirmed { writable: false };
+    assert_not_ours(&mut town, &newest, &old_file, full)?;
     fs::remove_dir(&unfinished)?;
-    // The place can only be read.
+    // A place that can only be read fails its check, as one without its mark.
+    let away = ResidentPlaceAnswerV1::Away;
     fs::set_permissions(town.place(), Permissions::from_mode(0o500))?;
-    town.assert_refused(ResidentStartRefusalV1::CopyNotOurs)?;
+    assert_not_ours(&mut town, &newest, &old_file, away)?;
     fs::set_permissions(town.place(), Permissions::from_mode(0o700))?;
     fs::remove_file(town.place().join("resident-keys.v1.place"))?;
-    town.assert_refused(ResidentStartRefusalV1::CopyNotOurs)
+    assert_not_ours(&mut town, &newest, &old_file, away)
 }
 
 fn both_set_back_are_refused_for_a_second_place_set_up_since<D: Database>() -> TestResult {
@@ -129,15 +146,17 @@ fn both_set_back_are_refused_for_a_second_place_set_up_since<D: Database>() -> T
     older.note_file(id, 1)?;
     town.add_place()?;
     town.copy()?;
-    town.put_key_file(&old_file)?;
-    town.put_data(older);
-    town.assert_refused(ResidentStartRefusalV1::CopyNotOurs)
+    let newest = town.key_file()?;
+    town.put_data(older)?;
+    let answering = ResidentPlaceAnswerV1::Confirmed { writable: true };
+    assert_not_ours(&mut town, &newest, &old_file, answering)
 }
 
 fn both_set_back_with_the_second_place_away_overwrite_nothing<D: Database>() -> TestResult {
     let (mut town, old_file, older) = two_copies::<D>()?;
+    let newest = town.key_file()?;
     town.put_key_file(&old_file)?;
-    town.put_data(older);
+    town.put_data(older)?;
     town.pull_disk()?;
     town.start()?;
     town.return_disk()?;
@@ -153,7 +172,12 @@ fn both_set_back_with_the_second_place_away_overwrite_nothing<D: Database>() -> 
     assert_eq!(made, Err(ResidentKeyErrorV1::CopyNotOurs));
     assert_eq!(town.copy_file(), newer);
     town.crash()?;
-    town.assert_refused(ResidentStartRefusalV1::CopyNotOurs)
+    town.assert_refused(ResidentStartRefusalV1::CopyNotOurs)?;
+    // The place that came back could have been written.
+    town.put_key_file(&newest)?;
+    let answering = ResidentPlaceAnswerV1::Confirmed { writable: true };
+    assert_eq!(town.look()?.answer(), answering);
+    Ok(())
 }
 
 fn a_database_older_than_the_log_reaches_is_refused_at_an_ordinary_start<D: Database>() -> TestResult
@@ -174,9 +198,9 @@ fn a_database_older_than_the_log_reaches_is_refused_at_an_ordinary_start<D: Data
     town.holder()?.drop_due_entries(now, noted)?;
     town.assert_logged(&[])?;
     for database in [older, Data::new()?] {
-        let right = town.put_data(database);
+        let right = town.put_data(database)?;
         town.assert_refused(ResidentStartRefusalV1::DatabaseTooOld)?;
-        town.put_data(right);
+        town.put_data(right)?;
     }
     town.crash()?;
     town.start()?;

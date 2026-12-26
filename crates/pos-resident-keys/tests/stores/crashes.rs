@@ -142,6 +142,9 @@ fn a_start_stopped_after_any_action_is_finished_by_the_next<D: Database>() -> Te
         let mut town = Town::<D>::new()?;
         let scene = scene(&mut town)?;
         town.start_until(stop)?;
+        // What a process that dies during a write leaves behind.
+        let unfinished = town.state.path().join("resident-keys.v1.new");
+        fs::write(unfinished, b"unfinished")?;
         town.crash()?;
         town.start()?;
         check_keys(&mut town, &scene, stop)?;

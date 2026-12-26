@@ -68,7 +68,7 @@ fn notes_after<D: Database>(ending_first: bool, second_reading: u64) -> TestResu
 
     let older = Data::<D>::new()?;
     older.note_file(id, 1)?;
-    town.put_data(older);
+    town.put_data(older)?;
     town.start()?;
     town.start()?;
     Ok(town.data.withdrawn_persons()?.len())
