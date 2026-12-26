@@ -22,6 +22,8 @@ pub mod consent_read;
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod consent_snapshot_tests;
 #[cfg(target_os = "linux")]
+pub mod counterfactual_routes;
+#[cfg(target_os = "linux")]
 pub mod counterfactual_service;
 #[cfg(not(target_os = "linux"))]
 #[path = "counterfactual_service_closed.rs"]
@@ -3399,6 +3401,20 @@ impl Gateway {
         }
     }
 
+    /// `timeline` when a listing may name it: any Timeline a client route may
+    /// name, and the one counterfactual Fork `admitted` for the caller.
+    fn listable_timeline(
+        &self,
+        timeline: TimelineId,
+        admitted: Option<TimelineId>,
+    ) -> Result<TimelineId, GatewayError> {
+        if admitted == Some(timeline) {
+            Ok(timeline)
+        } else {
+            self.client_timeline(timeline)
+        }
+    }
+
     /// Whether no client route may name `timeline`.
     fn hidden_from_clients(&self, timeline: TimelineId) -> bool {
         #[cfg(target_os = "linux")]
@@ -3597,16 +3613,16 @@ impl Gateway {
         if self.has_authorization() {
             return Err(GatewayError::AuthorizationUnavailable);
         }
-        self.read_events_page_unchecked(timeline_id, from_seq, limit, expected_generation)
+        let asked = (timeline_id, from_seq, limit);
+        self.read_events_page_unchecked(asked, expected_generation, None)
             .await
     }
 
     async fn read_events_page_unchecked(
         &self,
-        timeline_id: &str,
-        from_seq: u64,
-        limit: usize,
+        (timeline_id, from_seq, limit): (&str, u64, usize),
         expected_generation: Option<ErasureReferenceV1>,
+        admitted: Option<TimelineId>,
     ) -> Result<GenerationBoundEventPage, GatewayError> {
         const MAX_FILTER_SCAN_EVENTS: usize = 1_000;
         if limit == 0 || limit > MAX_EVENTS_PER_POLL {
@@ -3614,8 +3630,8 @@ impl Gateway {
                 maximum: MAX_EVENTS_PER_POLL,
             });
         }
-        let id =
-            parse_timeline_id(timeline_id).and_then(|timeline| self.client_timeline(timeline))?;
+        let id = parse_timeline_id(timeline_id)
+            .and_then(|timeline| self.listable_timeline(timeline, admitted))?;
         let mut next_seq = from_seq.max(1);
         let mut scanned = 0usize;
         let mut visible = Vec::with_capacity(limit + 1);
@@ -3754,8 +3770,9 @@ impl Gateway {
         if !request.targets_read(target_timeline, from_seq, limit) {
             return Err(GatewayError::InvalidAuthorizationRequest);
         }
+        let actor = request.actor_entity_id;
         let request = GatewayAuthorizationRequest::read(
-            request.actor_entity_id,
+            actor,
             target_timeline,
             from_seq,
             limit,
@@ -3766,9 +3783,15 @@ impl Gateway {
             drop(fence);
             return Err(self.authorization_failure(authorization, error).await);
         }
+        #[cfg(target_os = "linux")]
+        let admitted = self.listed_fork(actor, target_timeline).await;
+        // No counterfactual Timeline exists without the executor.
+        #[cfg(not(target_os = "linux"))]
+        let admitted = None;
+        let asked = (timeline_id, from_seq, limit);
         let page = normalize_protected_read_error(
             match self
-                .read_events_page_unchecked(timeline_id, from_seq, limit, expected_generation)
+                .read_events_page_unchecked(asked, expected_generation, admitted)
                 .await
             {
                 Err(GatewayError::Store(CoreError::TimelineNotFound(_))) => {

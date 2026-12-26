@@ -201,11 +201,7 @@ pub fn commit_request(
         &requester.idempotency_key,
     );
     let scan = scan_requests(host)?;
-    let found = scan
-        .events
-        .iter()
-        .find(|event| event.event_type.as_str() == REQUEST_EVENT_TYPE && event.entity == entity);
-    if let Some(claim) = found {
+    if let Some(claim) = claim_of(&scan.events, entity) {
         return existing_claim(host, state.quota, &scan.events, claim, command);
     }
     commit_fresh(host, inputs, state, limits, command, entity)
@@ -262,20 +258,56 @@ fn existing_claim(
     let claim_event_id = event.id.inner();
     let claim = ClaimRecordV1::from_payload(event.payload.as_slice()).map_err(internal)?;
     count_stored(quota, events, claim_event_id, &claim, command.now);
+    matched_claim(host, event, claim, &command.request)
+}
+
+/// The claim Event of a claim key.
+fn claim_of(events: &[Event], entity: EntityId) -> Option<&Event> {
+    events
+        .iter()
+        .find(|event| event.event_type.as_str() == REQUEST_EVENT_TYPE && event.entity == entity)
+}
+
+/// The stored claim of `event` with its content, when it is for `request`.
+fn matched_claim(
+    host: &mut ErasureExecutionHostV1,
+    event: &Event,
+    claim: ClaimRecordV1,
+    request: &CommitRequestV1,
+) -> Result<CommittedClaimV1, CommitErrorV1> {
     let content = stored_content(host, event.entity, &claim)?;
-    let digest = command
-        .request
-        .request_digest()
-        .map_err(CommitErrorV1::Record)?;
+    let digest = request.request_digest().map_err(CommitErrorV1::Record)?;
     if content.request_digest() != digest {
         return Err(CommitErrorV1::IdempotencyConflict);
     }
     Ok(CommittedClaimV1 {
-        claim_event_id,
+        claim_event_id: event.id.inner(),
         claim,
         content,
         retried: true,
     })
+}
+
+/// The claim the claim key `entity` already has, if any, when it is for
+/// `request`.
+///
+/// # Errors
+/// [`CommitErrorV1::Deleted`] when its content is erased,
+/// [`CommitErrorV1::IdempotencyConflict`] when it is for another request, and
+/// the causes of a failed read.
+pub fn lookup_claim(
+    host: &mut ErasureExecutionHostV1,
+    entity: EntityId,
+    request: &CommitRequestV1,
+) -> Result<Option<CommittedClaimV1>, CommitErrorV1> {
+    let scan = scan_requests(host)?;
+    claim_of(&scan.events, entity)
+        .map(|event| {
+            ClaimRecordV1::from_payload(event.payload.as_slice())
+                .map_err(internal)
+                .and_then(|claim| matched_claim(host, event, claim, request))
+        })
+        .transpose()
 }
 
 /// A claim names a content Event of its own actor's results root only.

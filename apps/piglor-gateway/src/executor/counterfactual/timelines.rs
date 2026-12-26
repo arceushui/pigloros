@@ -111,6 +111,15 @@ impl CounterfactualTimelinesV1 {
         self.members.get(&(claim_event_id, member)).copied()
     }
 
+    /// The claim member whose Fork Timeline `child` is.
+    #[must_use]
+    pub fn claim_of(&self, child: TimelineId) -> Option<(Ulid, u8)> {
+        self.members
+            .iter()
+            .find(|(_, member)| **member == child)
+            .map(|(claim_member, _)| *claim_member)
+    }
+
     /// Whether `timeline` is a recorded results root or Fork Timeline.
     #[must_use]
     pub fn contains(&self, timeline: TimelineId) -> bool {
