@@ -38,10 +38,11 @@ const INCOMPATIBLE: FailureAnswerV1 = FailureAnswerV1::Code {
     retryable: false,
 };
 
-type Change = fn(&mut AdmittedInputsV1);
+pub type Change = fn(&mut AdmittedInputsV1);
 
 /// What the host binds, with every value the claim fixes deliberately wrong.
-fn installed(sources: &Sources) -> AdmittedInputsV1 {
+#[must_use]
+pub fn installed(sources: &Sources) -> AdmittedInputsV1 {
     AdmittedInputsV1 {
         bindings: PlanBindingsV1 {
             plan_id: [0; 16],
@@ -128,7 +129,8 @@ fn cut() -> ParentCutV1 {
     }
 }
 
-fn fork_request() -> CommitRequestV1 {
+#[must_use]
+pub fn fork_request() -> CommitRequestV1 {
     CommitRequestV1::Fork(ForkRequestV1 {
         preview_id: Ulid::from(6_u128),
         parent_cut: cut(),
@@ -139,7 +141,8 @@ fn fork_request() -> CommitRequestV1 {
     })
 }
 
-fn ensemble_request() -> CommitRequestV1 {
+#[must_use]
+pub fn ensemble_request() -> CommitRequestV1 {
     let member = |condition, value_micro| EnsembleForkRequestV1 {
         label: "member".to_owned(),
         condition,
@@ -158,10 +161,10 @@ fn ensemble_request() -> CommitRequestV1 {
 }
 
 /// One claim committed through the commit command.
-struct Fixture {
-    sources: Sources,
-    committed: CommittedClaimV1,
-    entity: EntityId,
+pub struct Fixture {
+    pub sources: Sources,
+    pub committed: CommittedClaimV1,
+    pub entity: EntityId,
 }
 
 impl Fixture {
@@ -176,7 +179,17 @@ impl Fixture {
         claim: ReplayClaimV1,
         changes: &[Change],
     ) -> Self {
-        let mut sources = Sources::over(config);
+        Self::on(Sources::over(config), request, claim, changes)
+    }
+
+    /// Commit over the host of `sources`.
+    #[must_use]
+    pub fn on(
+        mut sources: Sources,
+        request: CommitRequestV1,
+        claim: ReplayClaimV1,
+        changes: &[Change],
+    ) -> Self {
         let mut admitted = installed(&sources);
         admitted.bindings.replay_claim = claim;
         let kind = request.kind();
@@ -262,7 +275,11 @@ impl Fixture {
         }
     }
 
-    fn rebuild(
+    /// Rebuild the plan of member `member` over `installed`.
+    ///
+    /// # Errors
+    /// The refusal of the rebuild.
+    pub fn rebuild(
         &mut self,
         member: u8,
         installed: AdmittedInputsV1,
@@ -272,7 +289,7 @@ impl Fixture {
             entity: self.entity,
             record: &self.committed.claim,
         };
-        rebuild_member_plan(&mut self.sources.host, claim, member, installed)
+        rebuild_member_plan(&mut self.sources.host, claim, member, installed, true)
     }
 
     fn rebuild_changed(
@@ -479,6 +496,21 @@ fn a_changed_composition_profile_or_trust_policy_is_incompatible() {
             PlanRebuildErrorV1::Answer(INCOMPATIBLE)
         );
     }
+}
+
+#[test]
+fn a_changed_structural_composition_is_incompatible() {
+    let mut fixture = Fixture::fork();
+    let now = installed(&fixture.sources);
+    let claim = ClaimRefV1 {
+        claim_event_id: fixture.committed.claim_event_id,
+        entity: fixture.entity,
+        record: &fixture.committed.claim,
+    };
+    assert_eq!(
+        rebuild_member_plan(&mut fixture.sources.host, claim, 0, now, false).err(),
+        Some(PlanRebuildErrorV1::Answer(INCOMPATIBLE))
+    );
 }
 
 #[test]
