@@ -1,0 +1,521 @@
+//! The key-registry command of a person key: its row and registry record
+//! change together in both transactions, and between them the key file step
+//! takes the key out of its key file.
+
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex, PoisonError,
+};
+
+use super::*;
+
+use pos_core::{
+    ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyFilePortV1, ResidentKeyRemovalErrorV1,
+    ResidentKeyStorePortV1, ResidentPersonDestructionV1, ResidentPersonKeyRemovalV1,
+    ResidentPersonRecordStateV1, ResidentStartFactsV1, ResidentStartQueryV1,
+};
+use ResidentKeyRemovalErrorV1::{DoesNotFit, Unavailable};
+use ResidentPersonRecordStateV1::{Active, Destroyed, DestructionPending};
+
+const PERSON_KEY: [u8; 16] = [0x7a; 16];
+const EARLIER_KEY: [u8; 16] = [0x7b; 16];
+const MATERIAL: Hash = Hash::from_bytes([0x81; 32]);
+
+type Answer = Result<(), ResidentKeyRemovalErrorV1>;
+
+/// A key file step that records each removal it is asked for and answers
+/// what `answer` says for that call, counted from one.
+struct KeyFile {
+    removed: Mutex<Vec<ResidentPersonKeyRemovalV1>>,
+    answer: Box<dyn Fn(usize) -> Answer + Send + Sync>,
+}
+
+impl ResidentKeyFilePortV1 for KeyFile {
+    fn remove_person_key(&self, removal: &ResidentPersonKeyRemovalV1) -> Answer {
+        let call = {
+            let mut removed = self.removed.lock().unwrap_or_else(PoisonError::into_inner);
+            removed.push(*removal);
+            removed.len()
+        };
+        (self.answer)(call)
+    }
+}
+
+impl KeyFile {
+    fn removed(&self) -> Vec<ResidentPersonKeyRemovalV1> {
+        self.removed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+fn key_file(answer: impl Fn(usize) -> Answer + Send + Sync + 'static) -> Arc<KeyFile> {
+    Arc::new(KeyFile {
+        removed: Mutex::default(),
+        answer: Box::new(answer),
+    })
+}
+
+/// [`OwnedStore`], with the actor's subject key as a person key.
+fn person_store() -> TestResult<OwnedStore> {
+    let store = LocalStore::new(&GrantShape::standard())?;
+    let owned = store.owned_roots(actor(), 1)?[0];
+    let other = store.owned_roots(other_actor(), 1)?[0];
+    let mut sqlite = store.sqlite()?;
+    let read = sqlite.resident_highest_time()?;
+    sqlite.assign_resident_person_key(PERSON_KEY, actor(), MATERIAL, read)?;
+    Ok(OwnedStore {
+        store,
+        owned,
+        other,
+    })
+}
+
+/// What the start check reads of the store at `path`, which this leaves
+/// unwritten.
+fn facts(path: &str) -> TestResult<ResidentStartFactsV1> {
+    let store = SqliteStore::open_read_only(path)?;
+    Ok(store.resident_start_facts(&ResidentStartQueryV1 {
+        holder: ResidentHolderV1::Gateway,
+        log_grants: Vec::new(),
+        principal_grant: None,
+    })?)
+}
+
+/// The record state of each epoch, after checking that each record has its
+/// row in the same state and each row its record.
+fn states(path: &str) -> TestResult<Vec<(u64, ResidentPersonRecordStateV1)>> {
+    let facts = facts(path)?;
+    assert_eq!(facts.keys.len(), facts.person_records.len());
+    let mut states = Vec::new();
+    for record in &facts.person_records {
+        let row = facts
+            .keys
+            .iter()
+            .find(|row| {
+                matches!(
+                    row.assignment,
+                    ResidentKeyAssignmentV1::PersonData { epoch, .. } if epoch == record.epoch
+                )
+            })
+            .ok_or("a record without its row")?;
+        assert_eq!(row.state, record.state.key_state());
+        states.push((record.epoch, record.state));
+    }
+    states.sort_unstable_by_key(|(epoch, _)| *epoch);
+    Ok(states)
+}
+
+/// How many objects the store retains: an owner result adds to them.
+fn retained(path: &str) -> TestResult<i64> {
+    Ok(rusqlite::Connection::open(path)?.query_row(
+        "SELECT COUNT(*) FROM erasure_evidence",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
+const fn pending_under(command: &ErasureOwnerCommandV1) -> ResidentPersonRecordStateV1 {
+    DestructionPending(Hash::from_bytes(command.destruction.command.digest()))
+}
+
+/// The dispatched host of `attempted` with `file` as its key file step, and
+/// its key command.
+fn dispatched_with(
+    attempted: &Attempted,
+    file: &Arc<KeyFile>,
+) -> TestResult<(ErasureExecutionHostV1, ErasureOwnerCommandV1)> {
+    let mut host = attempted.dispatched()?;
+    host.bind_resident_key_file(file.clone());
+    let key = command_of(
+        &mut host,
+        attempted.request,
+        ErasureInventoryCategoryV1::Key,
+    )?;
+    Ok((host, key))
+}
+
+#[test]
+fn a_person_key_leaves_its_key_file_between_the_two_transactions() -> TestResult {
+    let attempted = executor_attempted(person_store()?, Vec::new())?;
+    let path = attempted.store.path.clone();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let file = {
+        let (path, seen) = (path.clone(), seen.clone());
+        key_file(move |_| {
+            let at_the_call = states(&path).map_err(|_| Unavailable)?;
+            seen.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(at_the_call);
+            Ok(())
+        })
+    };
+    let (mut host, key) = dispatched_with(&attempted, &file)?;
+    let destroyed = executor().execute(&key, &mut host).map_err(fail)?;
+    assert_eq!(destroyed.error(), None);
+    // The first transaction was committed when the key file was asked.
+    assert_eq!(
+        *seen.lock().unwrap_or_else(PoisonError::into_inner),
+        [vec![(1, pending_under(&key))]]
+    );
+    let erasure = facts(&path)?
+        .erasures
+        .first()
+        .copied()
+        .ok_or("not frozen")?;
+    assert_eq!(erasure.identity.request, attempted.request);
+    assert_eq!(erasure.identity.person, actor());
+    assert_eq!(
+        file.removed(),
+        [ResidentPersonKeyRemovalV1 {
+            key_id: PERSON_KEY,
+            person: actor(),
+            erasure: Some((erasure.identity, erasure.time.ok_or("no freeze time")?)),
+        }]
+    );
+    assert_eq!(states(&path)?, [(1, Destroyed)]);
+    // A repeat of a destroyed key asks nothing of the key file.
+    assert_eq!(
+        executor().execute(&key, &mut host).map_err(fail)?,
+        destroyed
+    );
+    assert_eq!(file.removed().len(), 1);
+    drop(host);
+    attempted.assert_effect(&destroyed)
+}
+
+#[test]
+fn without_a_key_file_step_a_person_key_command_writes_nothing() -> TestResult {
+    let attempted = executor_attempted(person_store()?, Vec::new())?;
+    let path = attempted.store.path.clone();
+    let mut host = attempted.dispatched()?;
+    let key = command_of(
+        &mut host,
+        attempted.request,
+        ErasureInventoryCategoryV1::Key,
+    )?;
+    let before = retained(&path)?;
+    assert_eq!(
+        executor().execute(&key, &mut host),
+        Err(ErasureErrorV1::ProvenanceMissing)
+    );
+    assert_eq!(
+        host.command_sender()?
+            .destroy_key_for_erasure(&key, subject_key(1)?)
+            .map(drop),
+        Err(ErasureHostErrorV1::AdapterFailure)
+    );
+    assert_eq!(states(&path)?, [(1, Active)]);
+    assert_eq!(retained(&path)?, before);
+    host.bind_resident_key_file(key_file(|_| Ok(())));
+    assert_eq!(
+        executor().execute(&key, &mut host).map_err(fail)?.error(),
+        None
+    );
+    assert_eq!(states(&path)?, [(1, Destroyed)]);
+    Ok(())
+}
+
+#[test]
+fn a_refused_key_file_step_keeps_the_key_pending_and_a_repeat_finishes_it() -> TestResult {
+    let attempted = executor_attempted(person_store()?, Vec::new())?;
+    let path = attempted.store.path.clone();
+    let file = key_file(|call| match call {
+        1 => Err(DoesNotFit),
+        2 => Err(Unavailable),
+        _ => Ok(()),
+    });
+    let (mut host, key) = dispatched_with(&attempted, &file)?;
+    let before = retained(&path)?;
+    for _ in 0..2 {
+        assert_eq!(
+            executor().execute(&key, &mut host),
+            Err(ErasureErrorV1::ProvenanceMissing)
+        );
+        assert_eq!(states(&path)?, [(1, pending_under(&key))]);
+        // No tombstone and no owner result, negative or positive.
+        assert_eq!(retained(&path)?, before);
+    }
+    let destroyed = executor().execute(&key, &mut host).map_err(fail)?;
+    assert_eq!(destroyed.error(), None);
+    assert_eq!(states(&path)?, [(1, Destroyed)]);
+    let removed = file.removed();
+    assert_eq!(removed.len(), 3);
+    assert!(removed.iter().all(|removal| *removal == removed[0]));
+    drop(host);
+    attempted.assert_effect(&destroyed)
+}
+
+#[test]
+fn a_failed_first_transaction_leaves_the_key_file_alone() -> TestResult {
+    let attempted = executor_attempted(person_store()?, Vec::new())?;
+    let path = attempted.store.path.clone();
+    let database = rusqlite::Connection::open(&path)?;
+    database.execute_batch(
+        "CREATE TRIGGER deny_row BEFORE UPDATE ON resident_records
+         BEGIN SELECT RAISE(ABORT, 'denied'); END",
+    )?;
+    let file = key_file(|_| Ok(()));
+    let (mut host, key) = dispatched_with(&attempted, &file)?;
+    let before = retained(&path)?;
+    assert_eq!(
+        executor().execute(&key, &mut host),
+        Err(ErasureErrorV1::ProvenanceMissing)
+    );
+    assert_eq!(file.removed(), []);
+    assert_eq!(states(&path)?, [(1, Active)]);
+    assert_eq!(retained(&path)?, before);
+    drop(host);
+    database.execute_batch("DROP TRIGGER deny_row")?;
+    let (mut host, key) = dispatched_with(&attempted, &file)?;
+    let destroyed = executor().execute(&key, &mut host).map_err(fail)?;
+    assert_eq!(destroyed.error(), None);
+    assert_eq!(states(&path)?, [(1, Destroyed)]);
+    Ok(())
+}
+
+#[test]
+fn a_crash_after_the_key_file_step_is_finished_by_a_repeat() -> TestResult {
+    let attempted = executor_attempted(person_store()?, Vec::new())?;
+    let path = attempted.store.path.clone();
+    let database = rusqlite::Connection::open(&path)?;
+    // Refuses only the row as destroyed, which the second transaction writes.
+    // It is added before the host opens: a change that another connection
+    // makes later would make the host refuse its own write first.
+    database.execute_batch(
+        "CREATE TRIGGER deny_row BEFORE UPDATE ON resident_records
+         WHEN instr(NEW.record, CAST('Destroyed' AS BLOB)) > 0
+         BEGIN SELECT RAISE(ABORT, 'denied'); END",
+    )?;
+    let file = key_file(|_| Ok(()));
+    let (mut host, key) = dispatched_with(&attempted, &file)?;
+    let before = retained(&path)?;
+    // The second transaction fails: neither it nor the owner result is kept.
+    assert_eq!(
+        executor().execute(&key, &mut host),
+        Err(ErasureErrorV1::ProvenanceMissing)
+    );
+    assert_eq!(file.removed().len(), 1);
+    assert_eq!(states(&path)?, [(1, pending_under(&key))]);
+    assert_eq!(retained(&path)?, before);
+    drop(host);
+    database.execute_batch("DROP TRIGGER deny_row")?;
+    let (mut host, key) = dispatched_with(&attempted, &file)?;
+    let destroyed = executor().execute(&key, &mut host).map_err(fail)?;
+    assert_eq!(destroyed.error(), None);
+    assert_eq!(states(&path)?, [(1, Destroyed)]);
+    assert_eq!(file.removed().len(), 2);
+    drop(host);
+    attempted.assert_effect(&destroyed)
+}
+
+#[test]
+fn a_key_without_a_person_key_row_never_asks_the_key_file() -> TestResult {
+    let attempted = executor_attempted(OwnedStore::new()?, Vec::new())?;
+    let file = key_file(|_| Err(Unavailable));
+    let (mut host, key) = dispatched_with(&attempted, &file)?;
+    let destroyed = executor().execute(&key, &mut host).map_err(fail)?;
+    assert_eq!(destroyed.error(), None);
+    assert_eq!(file.removed(), []);
+    drop(host);
+    attempted.assert_effect(&destroyed)
+}
+
+/// An earlier person key of the actor that was lost, and the live one.
+fn two_epochs(store: &mut dyn SeedStore) -> TestResult {
+    let read = store.resident_highest_time()?;
+    store.assign_resident_person_key(EARLIER_KEY, actor(), Hash::from_bytes([0x80; 32]), read)?;
+    store.record_resident_person_key_lost(EARLIER_KEY)?;
+    store.assign_resident_person_key(PERSON_KEY, actor(), MATERIAL, read)?;
+    Ok(())
+}
+
+#[test]
+fn a_driven_erasure_destroys_every_epoch_once_its_key_file_answers() -> TestResult {
+    let request = request_of(1)?;
+    for adapter in ADAPTERS {
+        let (mut fixture, ()) = Fixture::open(
+            adapter,
+            &GrantShape::standard(),
+            (driver_case()?, 4_096),
+            |store| {
+                driver_timelines(&mut *store)?;
+                two_epochs(store)
+            },
+        )?;
+        let file = key_file(|call| match call {
+            1 => Err(Unavailable),
+            2 => Err(DoesNotFit),
+            _ => Ok(()),
+        });
+        submitted(&mut fixture.host, 1, ErasureScopeV1::PrivateSubjectData)?;
+        for _ in 0..2 {
+            fixture.host.bind_resident_key_file(file.clone());
+            assert_eq!(
+                driver().drive(&mut fixture.host, request).map(drop),
+                Err(ErasureHostErrorV1::AdapterFailure),
+                "{adapter:?}"
+            );
+            fixture = fixture.restarted()?;
+        }
+        fixture.host.bind_resident_key_file(file.clone());
+        let receipt = finalized(driver().drive(&mut fixture.host, request)?)?;
+        assert_eq!(receipt.lifecycle(), ErasureLifecycleV1::PartialFailure);
+        let mut keys = Vec::new();
+        for acknowledgement in receipt.acknowledgements() {
+            if class_of(acknowledgement.owner)? == "key-registry" {
+                keys.push(acknowledgement.outcome);
+            }
+        }
+        assert_eq!(
+            keys,
+            [ErasureAcknowledgementOutcomeV1::Acknowledged; 2],
+            "{adapter:?}"
+        );
+        // Only the live key was in the key file.
+        let removed = file.removed();
+        assert_eq!(removed.len(), 3, "{adapter:?}");
+        assert!(removed.iter().all(|removal| removal.key_id == PERSON_KEY));
+        if let Some(store) = &fixture.sqlite {
+            assert_eq!(states(&store.path)?, [(1, Destroyed), (2, Destroyed)]);
+        }
+    }
+    Ok(())
+}
+
+/// An erasure pinned to a revoked bundle leaves the key pending. The next
+/// erasure finishes it under the authorization it has, and names the first
+/// erasure to the key file, without any start check in between.
+#[test]
+fn a_new_erasure_finishes_a_key_that_an_earlier_one_left_pending() -> TestResult {
+    let attempted = executor_attempted(person_store()?, Vec::new())?;
+    let path = attempted.store.path.clone();
+    let refusing = Arc::new(AtomicBool::new(true));
+    let file = {
+        let refusing = refusing.clone();
+        key_file(move |_| {
+            (!refusing.load(Ordering::SeqCst))
+                .then_some(())
+                .ok_or(DoesNotFit)
+        })
+    };
+    let (mut host, key) = dispatched_with(&attempted, &file)?;
+    assert_eq!(
+        executor().execute(&key, &mut host),
+        Err(ErasureErrorV1::ProvenanceMissing)
+    );
+    drop(host);
+    let revoked = attempted.bundle.signer_key_id.clone();
+    let mut rotated = rotated_bundle(&attempted.store)?;
+    rotated.host_timelines = required_host_timelines();
+    rotated.issued_by = OTHER_ROOT.to_owned();
+    let case = Case::signed(&rotated, &other_root(), &[revoked.as_str()])?;
+    let mut host = attempted.store.host(&case, 4_096)?;
+    host.bind_resident_key_file(file.clone());
+    let driver = LocalErasureDriverV1::new(signer_of(rotated_signer(), 2));
+    // The pinned attempt makes no progress while the key file step refuses.
+    let before = retained(&path)?;
+    assert_eq!(
+        driver.drive(&mut host, attempted.request).map(drop),
+        Err(ErasureHostErrorV1::AdapterFailure)
+    );
+    assert_eq!(states(&path)?, [(1, pending_under(&key))]);
+    assert_eq!(retained(&path)?, before);
+    // The execution and the drive each asked the key file step once.
+    assert_eq!(file.removed().len(), 2);
+    refusing.store(false, Ordering::SeqCst);
+    submitted(&mut host, 2, ErasureScopeV1::PrivateSubjectData)?;
+    let receipt = finalized(driver.drive(&mut host, request_of(2)?)?)?;
+    let mut keys = Vec::new();
+    for acknowledgement in receipt.acknowledgements() {
+        if class_of(acknowledgement.owner)? == "key-registry" {
+            keys.push(acknowledgement.outcome);
+        }
+    }
+    assert_eq!(keys, [ErasureAcknowledgementOutcomeV1::Acknowledged]);
+    assert_eq!(states(&path)?, [(1, Destroyed)]);
+    let removed = file.removed();
+    assert_eq!(removed.len(), 3);
+    assert_eq!(removed[2], removed[0]);
+    assert_eq!(
+        removed[2].erasure.map(|(identity, _)| identity.request),
+        Some(attempted.request)
+    );
+    // The key is destroyed under the first command's authorization.
+    let first = subject_key_destruction(Hash::from_bytes(key.destruction.command.digest()))?;
+    let registry = attempted
+        .store
+        .sqlite()?
+        .load_key_registry()?
+        .ok_or("no key registry")?;
+    assert_eq!(
+        registry
+            .tombstone(subject_key(1)?)
+            .map(|tombstone| tombstone.deletion_receipt),
+        Some(deletion_receipt(&first))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_key_that_a_start_made_pending_is_finished_by_the_command() -> TestResult {
+    let attempted = executor_attempted(person_store()?, Vec::new())?;
+    let path = attempted.store.path.clone();
+    let entry = Hash::from_bytes([0x55; 32]);
+    attempted
+        .store
+        .sqlite()?
+        .begin_resident_person_key_destruction(
+            PERSON_KEY,
+            ResidentPersonDestructionV1::LogEntry(entry),
+        )?;
+    let file = key_file(|_| Ok(()));
+    let (mut host, key) = dispatched_with(&attempted, &file)?;
+    let destroyed = executor().execute(&key, &mut host).map_err(fail)?;
+    assert_eq!(destroyed.error(), None);
+    assert_eq!(states(&path)?, [(1, Destroyed)]);
+    // The log entry already names the key, so no erasure is handed on.
+    assert_eq!(
+        file.removed(),
+        [ResidentPersonKeyRemovalV1 {
+            key_id: PERSON_KEY,
+            person: actor(),
+            erasure: None,
+        }]
+    );
+    drop(host);
+    let receipt = deletion_receipt(&subject_key_destruction(entry)?);
+    assert_eq!(
+        attempted.store.elo1(&destroyed)?.effect_digest,
+        ErasureReferenceV1::from_digest(*receipt.as_bytes())
+    );
+    Ok(())
+}
+
+#[test]
+fn the_host_changes_no_person_record_alone() -> TestResult {
+    let attempted = executor_attempted(person_store()?, Vec::new())?;
+    let path = attempted.store.path.clone();
+    let mut host = attempted.dispatched()?;
+    let timeline = erasure_host_timeline()?;
+    let destruction = subject_key_destruction(Hash::from_bytes([0x77; 32]))?;
+    assert_eq!(
+        host.command_sender()?
+            .begin_key_registry_destruction(timeline, destruction)
+            .map(drop),
+        Err(ErasureHostErrorV1::AdapterFailure)
+    );
+    assert_eq!(
+        host.command_sender()?
+            .complete_key_registry_destruction(
+                timeline,
+                destruction,
+                deletion_receipt(&destruction)
+            )
+            .map(drop),
+        Err(ErasureHostErrorV1::AdapterFailure)
+    );
+    assert_eq!(states(&path)?, [(1, Active)]);
+    Ok(())
+}
