@@ -60,7 +60,7 @@ use crate::{
     VerificationPreflightErrorV1, VerificationPreflightEvidenceV1, VerificationPreflightInputV1,
     VerificationPreflightResultV1, VerificationResultV1, PLUGIN_OPERATOR_ROLE_V1,
 };
-use pos_core::{CoreError, Event, StateRegistry, TimelineId};
+use pos_core::{AuthorityErrorV1, CoreError, Event, StateRegistry, TimelineId, TimelineMeta};
 use pos_state::ProjectionRegistry;
 
 use crate::authoritative_comparison::{
@@ -337,10 +337,36 @@ pub fn rebuild_projections(
     timeline: TimelineId,
     events: &[Event],
 ) -> Result<HashMap<String, StateRegistry>, Refusal> {
+    rebuild_in_ancestry(projections, claim, timeline, None, events)
+}
+
+/// [`rebuild_projections`] whose Snapshot read is also fenced by every
+/// Timeline of `ancestry`, when one is given.
+pub(crate) fn rebuild_in_ancestry(
+    projections: &mut ProjectionRegistry,
+    claim: ReplayClaimV1,
+    timeline: TimelineId,
+    ancestry: Option<&[TimelineMeta]>,
+    events: &[Event],
+) -> Result<HashMap<String, StateRegistry>, Refusal> {
     fold_history(projections, timeline, events, || true);
-    projections
-        .state_snapshot(timeline)
-        .map_err(|_| missing(claim))
+    fenced_snapshot(projections, timeline, ancestry).map_err(|_| missing(claim))
+}
+
+/// Read the Snapshot of the folded `timeline` under its erasure fence and
+/// that of every Timeline of `ancestry`, when one is given.
+///
+/// The ancestry is bound here because clearing the State drops it.
+pub(crate) fn fenced_snapshot(
+    projections: &mut ProjectionRegistry,
+    timeline: TimelineId,
+    ancestry: Option<&[TimelineMeta]>,
+) -> Result<HashMap<String, StateRegistry>, AuthorityErrorV1> {
+    ancestry
+        .map_or(Ok(()), |ancestry| {
+            projections.bind_fork_ancestry(timeline, ancestry)
+        })
+        .and_then(|()| projections.state_snapshot(timeline))
 }
 
 /// Clear `projections` and fold `events` into it, asking `may_continue`

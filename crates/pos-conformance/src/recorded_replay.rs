@@ -78,7 +78,7 @@ use crate::{
 };
 use pos_core::{
     CoreError, ErasureArtifactClassV1, ErasureReferenceV1, Event, ReplayClaimEvaluationV1,
-    StateRegistry, TimelineExport, TimelineId,
+    StateRegistry, TimelineExport, TimelineId, TimelineMeta,
 };
 use pos_state::ProjectionRegistry;
 use std::collections::HashMap;
@@ -86,7 +86,7 @@ use std::collections::HashMap;
 use crate::authoritative_comparison::AuthoritativeStreamV1;
 use crate::verification_execution::{
     admit_class, authoritative_stream, event_count, incompatible, missing, preflight_bound_closure,
-    rebuild_projections, recorded_replay_closure_digest_v1, refuse_incomplete_closure,
+    rebuild_in_ancestry, recorded_replay_closure_digest_v1, refuse_incomplete_closure,
     resource_limit_exceeded, Refusal, ResultHeader, VerificationExecutionOutcomeV1,
 };
 
@@ -154,6 +154,7 @@ pub fn execute_recorded_replay_v1(
         preflight,
         closure,
         replay_claim_evaluation,
+        None,
         fixture_digest,
         projections,
         |header, claim, _, actual| header.compare(claim, expected, actual),
@@ -162,10 +163,12 @@ pub fn execute_recorded_replay_v1(
 
 /// Admit and rebuild one `RecordedReplay` closure and let `compare` judge the
 /// rebuilt stream of its export; a refusal is sealed without a comparison.
+/// The rebuilt State is also fenced by `ancestry`, when one is given.
 pub(crate) fn run_recorded_replay(
     preflight: VerificationPreflightInputV1<'_>,
     closure: RecordedReplayClosureV1<'_>,
     replay_claim_evaluation: &ReplayClaimEvaluationV1,
+    ancestry: Option<&[TimelineMeta]>,
     fixture_digest: Option<[u8; 32]>,
     projections: &mut ProjectionRegistry,
     compare: impl FnOnce(
@@ -198,10 +201,11 @@ pub(crate) fn run_recorded_replay(
                 .and_then(|claim| admit_budget(claim, export.export, resource_limit))
                 .and_then(|claim| admit_order(claim, export.export))
                 .and_then(|claim| {
-                    rebuild_projections(
+                    rebuild_in_ancestry(
                         projections,
                         claim,
                         export.export.timeline.id(),
+                        ancestry,
                         &export.export.events,
                     )
                     .map(|snapshot| (claim, export.export, snapshot))
@@ -262,12 +266,13 @@ fn admit_budget(
     }
 }
 
+/// Whether the sequences of `events` are strictly increasing.
+pub(crate) fn in_timeline_order(events: &[Event]) -> bool {
+    events.windows(2).all(|pair| pair[0].seq < pair[1].seq)
+}
+
 fn admit_order(claim: ReplayClaimV1, export: &TimelineExport) -> Result<ReplayClaimV1, Refusal> {
-    if export
-        .events
-        .windows(2)
-        .all(|pair| pair[0].seq < pair[1].seq)
-    {
+    if in_timeline_order(&export.events) {
         Ok(claim)
     } else {
         Err(Refusal {

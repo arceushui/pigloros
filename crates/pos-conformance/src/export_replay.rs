@@ -4,7 +4,8 @@
 //! [`export_timeline_result_v1`] computes a Timeline's result at creation and
 //! [`execute_export_replay_v1`] computes it again. Both fold the full logical
 //! history, inherited Events included, the same way and take the same result
-//! digest.
+//! digest. Both take the Timeline's Fork ancestry, so that the erasure of an
+//! ancestor denies the result too.
 //!
 //! # Published result
 //!
@@ -16,13 +17,15 @@
 //! Events would let someone test guesses, so a Replay of a committed result
 //! seals and reports commitments only.
 
-use pos_core::{CoreError, Event, ReplayClaimEvaluationV1, TimelineId};
+use pos_core::{CoreError, Event, ReplayClaimEvaluationV1, TimelineId, TimelineMeta};
 use pos_state::ProjectionRegistry;
 
-use crate::recorded_replay::{history_stream, run_recorded_replay, RecordedReplayClosureV1};
+use crate::recorded_replay::{
+    history_stream, in_timeline_order, run_recorded_replay, RecordedReplayClosureV1,
+};
 use crate::verification_execution::{
-    authoritative_result_digest, checkpoint_coordinate, event_count, fold_history, Refusal,
-    VerificationExecutionOutcomeV1,
+    authoritative_result_digest, checkpoint_coordinate, event_count, fenced_snapshot, fold_history,
+    Refusal, VerificationExecutionOutcomeV1,
 };
 use crate::{ReplayClaimV1, SafeErrorCodeV1, VerificationOutcomeV1, VerificationPreflightInputV1};
 
@@ -57,6 +60,9 @@ pub struct ExportTimelineResultV1 {
 /// Why [`export_timeline_result_v1`] has no result.
 #[derive(Debug, thiserror::Error)]
 pub enum ExportTimelineResultErrorV1 {
+    /// The history's sequences are not strictly increasing.
+    #[error("the history is not in Timeline Order")]
+    NonCanonicalOrder,
     /// The host stopped the computation.
     #[error("the host stopped the result computation")]
     Stopped,
@@ -104,26 +110,33 @@ impl ExportResultDisclosureV1<'_> {
 
 /// Compute the result of `timeline` over its full logical history `events`.
 ///
-/// `events` are in Timeline Order with the inherited Events of a Fork.
-/// `projections` must hold the Reducers the export names and a host-bound
+/// `events` are in Timeline Order with the inherited Events of a Fork, and
+/// `ancestry` is the chain [`pos_core::fork_ancestry()`] gives for
+/// `timeline`. `projections` must hold the Reducers the export names and a
+/// host-bound
 /// erasure gate; its State is cleared and rebuilt. `may_continue` is asked
 /// before each Event is folded and before and after the final digest.
 ///
 /// # Errors
-/// Returns `Stopped` once `may_continue` says no, `Unavailable` when the
-/// erasure fence denies the Snapshot, and `Encoding` when the Snapshot cannot
-/// be encoded as canonical CBOR.
+/// Returns `NonCanonicalOrder` for a history a Replay would refuse, `Stopped`
+/// once `may_continue` says no, `Unavailable` when the ancestry is not the
+/// Timeline's or the erasure fence of the Timeline or of an ancestor denies the
+/// Snapshot, and `Encoding` when the Snapshot cannot be encoded as canonical
+/// CBOR.
 pub fn export_timeline_result_v1(
     projections: &mut ProjectionRegistry,
     timeline: TimelineId,
+    ancestry: &[TimelineMeta],
     events: &[Event],
     mut may_continue: impl FnMut() -> bool,
 ) -> Result<ExportTimelineResultV1, ExportTimelineResultErrorV1> {
+    if !in_timeline_order(events) {
+        return Err(ExportTimelineResultErrorV1::NonCanonicalOrder);
+    }
     if !fold_history(projections, timeline, events, &mut may_continue) || !may_continue() {
         return Err(ExportTimelineResultErrorV1::Stopped);
     }
-    projections
-        .state_snapshot(timeline)
+    fenced_snapshot(projections, timeline, Some(ancestry))
         .map_err(|_| ExportTimelineResultErrorV1::Unavailable)
         .and_then(|snapshot| {
             history_stream(timeline, events, &snapshot)
@@ -145,11 +158,14 @@ pub struct ExportReplayInputV1<'a> {
     /// The preflight input of the Timeline's record.
     pub preflight: VerificationPreflightInputV1<'a>,
     /// The licence, and as `timeline_export` the full logical history,
-    /// inherited Events included, under the ADR-060 identity of the
-    /// Timeline's exported member. `None` when the history cannot be read.
+    /// inherited Events included, under the identity the claim evaluation
+    /// knows the Timeline's exported member by. `None` when the history cannot
+    /// be read.
     pub closure: RecordedReplayClosureV1<'a>,
-    /// The host-owned ADR-060 evaluation of the closure artifacts.
+    /// The host-owned claim evaluation of the closure artifacts.
     pub replay_claim_evaluation: &'a ReplayClaimEvaluationV1,
+    /// The chain [`pos_core::fork_ancestry()`] gives for the Timeline.
+    pub ancestry: &'a [TimelineMeta],
     /// How the stored value was published.
     pub disclosure: ExportResultDisclosureV1<'a>,
     /// The result as the export's record holds it.
@@ -160,6 +176,9 @@ pub struct ExportReplayInputV1<'a> {
 ///
 /// The steps and refusals are those of
 /// [`execute_recorded_replay_v1`](crate::recorded_replay::execute_recorded_replay_v1).
+/// The rebuilt State is also fenced by the Timeline's ancestry, so a denied
+/// ancestor, like an ancestry that is not the Timeline's, is
+/// `UnverifiableArtifactsMissing`.
 /// The result holds the published form of the computed digest, and a
 /// divergence report is at the Timeline's checkpoint with mismatch kind
 /// `Artifact`.
@@ -176,6 +195,7 @@ pub fn execute_export_replay_v1(
         preflight,
         closure,
         replay_claim_evaluation,
+        ancestry,
         disclosure,
         expected,
     } = input;
@@ -183,6 +203,7 @@ pub fn execute_export_replay_v1(
         preflight,
         closure,
         replay_claim_evaluation,
+        Some(ancestry),
         None,
         projections,
         |header, claim, export, actual| {

@@ -18,8 +18,8 @@ use pos_conformance::{
 use pos_core::{
     clock::Seq,
     store::{EventStore, SeqRange},
-    CanonicalBytes, EntityId, ErasureContainmentGateV1, Event, EventDraft, Kind, Reducer, State,
-    TimelineExport, TimelineId,
+    CanonicalBytes, EntityId, ErasureContainmentGateV1, Event, EventDraft, EventId, Kind, Reducer,
+    State, TimelineExport, TimelineId, TimelineMeta,
 };
 use pos_state::ProjectionRegistry;
 use pos_store::memory::MemoryStore;
@@ -70,20 +70,37 @@ fn append(
     Ok(())
 }
 
-/// The full logical history of `id`, inherited Events included.
+/// The full logical history of one Timeline, inherited Events included, and
+/// its Fork ancestry.
+#[derive(Clone)]
+struct History {
+    export: TimelineExport,
+    ancestry: Vec<TimelineMeta>,
+}
+
+impl History {
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    const fn id(&self) -> TimelineId {
+        self.export.timeline.id()
+    }
+}
+
 #[cfg_attr(coverage_nightly, coverage(off))]
-fn history(store: &MemoryStore, id: TimelineId) -> TestResult<TimelineExport> {
-    Ok(TimelineExport {
-        timeline: store.get_timeline(id)?.ok_or("missing Timeline")?,
-        events: store.read(id, SeqRange::all())?,
-        parent_fork_hash: None,
+fn history(store: &MemoryStore, id: TimelineId) -> TestResult<History> {
+    Ok(History {
+        export: TimelineExport {
+            timeline: store.get_timeline(id)?.ok_or("missing Timeline")?,
+            events: store.read(id, SeqRange::all())?,
+            parent_fork_hash: None,
+        },
+        ancestry: pos_core::fork_ancestry(store, id)?,
     })
 }
 
 /// A root with two Events, a Fork with one more and a Fork of that Fork with
 /// one more.
 #[cfg_attr(coverage_nightly, coverage(off))]
-fn lineage() -> TestResult<[TimelineExport; 3]> {
+fn lineage() -> TestResult<[History; 3]> {
     let mut store = open_store()?;
     let entity = EntityId::new();
     let root = store.create_timeline("export-root")?.id();
@@ -101,32 +118,42 @@ fn lineage() -> TestResult<[TimelineExport; 3]> {
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
+fn compute(
+    history: &History,
+    projections: &mut ProjectionRegistry,
+    may_continue: impl FnMut() -> bool,
+) -> Result<ExportTimelineResultV1, ExportTimelineResultErrorV1> {
+    export_timeline_result_v1(
+        projections,
+        history.id(),
+        &history.ancestry,
+        &history.export.events,
+        may_continue,
+    )
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn created(
-    history: &TimelineExport,
+    history: &History,
     projections: &mut ProjectionRegistry,
 ) -> TestResult<ExportTimelineResultV1> {
-    Ok(export_timeline_result_v1(
-        projections,
-        history.timeline.id(),
-        &history.events,
-        || true,
-    )?)
+    Ok(compute(history, projections, || true)?)
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn published(
     disclosure: ExportResultDisclosureV1<'_>,
-    history: &TimelineExport,
+    history: &History,
     result: ExportTimelineResultV1,
 ) -> [u8; 32] {
-    disclosure.publish(history.timeline.id().inner().to_bytes(), result)
+    disclosure.publish(history.id().inner().to_bytes(), result)
 }
 
 /// The record of `history` as an export holds it.
 #[cfg_attr(coverage_nightly, coverage(off))]
-fn record(history: &TimelineExport, claim: ReplayClaimV1) -> TestResult<Fixture> {
+fn record(history: &History, claim: ReplayClaimV1) -> TestResult<Fixture> {
     let mut fixture = Fixture::recorded()?;
-    fixture.manifest.resource_limit = u64::try_from(history.events.len())?.max(1);
+    fixture.manifest.resource_limit = u64::try_from(history.export.events.len())?.max(1);
     fixture.manifest.replay_claim = claim;
     fixture.manifest.scenario_room_digest = NO_SCENARIO_ROOM_DIGEST_V1;
     fixture.manifest.scheduler_digest = NO_SCHEDULER_DIGEST_V1;
@@ -135,10 +162,10 @@ fn record(history: &TimelineExport, claim: ReplayClaimV1) -> TestResult<Fixture>
 }
 
 #[cfg_attr(coverage_nightly, coverage(off))]
-const fn closure(history: &TimelineExport) -> RecordedReplayClosureV1<'_> {
+const fn closure(history: &History) -> RecordedReplayClosureV1<'_> {
     RecordedReplayClosureV1 {
         timeline_export: Some(ExportedTimelineMemberV1 {
-            export: history,
+            export: &history.export,
             artifact_digest: EXPORT_DIGEST,
         }),
         licence: Some(LICENCE),
@@ -149,6 +176,7 @@ const fn closure(history: &TimelineExport) -> RecordedReplayClosureV1<'_> {
 fn replay(
     fixture: &Fixture,
     closure: RecordedReplayClosureV1<'_>,
+    ancestry: &[TimelineMeta],
     disclosure: ExportResultDisclosureV1<'_>,
     expected: [u8; 32],
     projections: &mut ProjectionRegistry,
@@ -158,6 +186,7 @@ fn replay(
             preflight: fixture.preflight(),
             closure,
             replay_claim_evaluation: &evaluation_exact()?,
+            ancestry,
             disclosure,
             expected,
         },
@@ -231,6 +260,7 @@ fn the_result_at_creation_is_the_recorded_replay_digest() -> TestResult {
     let result = export_timeline_result_v1(
         &mut projections(),
         recording.timeline,
+        &pos_core::fork_ancestry(&recording.store, recording.timeline)?,
         &recording.export.events,
         || true,
     )?;
@@ -261,6 +291,7 @@ fn a_root_and_its_forks_are_verified_exact_in_both_published_forms() -> TestResu
             let outcome = replay(
                 &record(history, claim)?,
                 closure(history),
+                &history.ancestry,
                 disclosure,
                 expected,
                 &mut projections(),
@@ -295,6 +326,7 @@ fn an_empty_history_is_verified_exact() -> TestResult {
     let outcome = replay(
         &record(&empty, ReplayClaimV1::Exact)?,
         closure(&empty),
+        &empty.ancestry,
         ExportResultDisclosureV1::Plain,
         result.result_digest,
         &mut projections(),
@@ -309,7 +341,7 @@ fn an_empty_history_is_verified_exact() -> TestResult {
 /// Replay `history` against `expected` and check the one divergence report.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn assert_diverged(
-    history: &TimelineExport,
+    history: &History,
     disclosure: ExportResultDisclosureV1<'_>,
     expected: [u8; 32],
     projections: &mut ProjectionRegistry,
@@ -319,6 +351,7 @@ fn assert_diverged(
     let outcome = replay(
         &fixture,
         closure(history),
+        &history.ancestry,
         disclosure,
         expected,
         projections,
@@ -341,11 +374,11 @@ fn assert_diverged(
     assert_eq!(report.location_kind, DivergenceLocationKindV1::TickBoundary);
     assert_eq!(
         report.timeline_or_worldcut_id,
-        history.timeline.id().inner().to_bytes()
+        history.id().inner().to_bytes()
     );
     assert_eq!(
         report.timeline_seq_or_cut_ordinal,
-        u64::try_from(history.events.len())?
+        u64::try_from(history.export.events.len())?
     );
     assert_eq!(report.tick, 0);
     assert_eq!(report.scheduler_position, None);
@@ -387,7 +420,7 @@ fn a_changed_stored_result_event_or_reducer_is_diverged() -> TestResult {
     let [root, _, _] = lineage()?;
     let stored = created(&root, &mut projections())?;
     let mut changed = root.clone();
-    changed.events[0].payload = CanonicalBytes::from_vec(vec![9]);
+    changed.export.events[0].payload = CanonicalBytes::from_vec(vec![9]);
     let changed_result = created(&changed, &mut projections())?;
     let mut reducers = ProjectionRegistry::new()
         .with_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()));
@@ -411,12 +444,13 @@ fn a_changed_stored_result_event_or_reducer_is_diverged() -> TestResult {
 #[test]
 fn a_divergence_coordinate_outside_the_report_shape_is_an_error() -> TestResult {
     let [mut root, _, _] = lineage()?;
-    root.events[1].seq = Seq::from_u64(u64::MAX);
+    root.export.events[1].seq = Seq::from_u64(u64::MAX);
     let outcome = execute_export_replay_v1(
         ExportReplayInputV1 {
             preflight: record(&root, ReplayClaimV1::Exact)?.preflight(),
             closure: closure(&root),
             replay_claim_evaluation: &evaluation_exact()?,
+            ancestry: &root.ancestry,
             disclosure: ExportResultDisclosureV1::Plain,
             expected: [0xee; 32],
         },
@@ -429,28 +463,27 @@ fn a_divergence_coordinate_outside_the_report_shape_is_an_error() -> TestResult 
 #[test]
 fn the_host_can_stop_the_computation_before_each_step() -> TestResult {
     let [root, _, _] = lineage()?;
-    let entity = root.events[0].entity;
+    let entity = root.export.events[0].entity;
     // One question before each of the two Events, then one before and one
     // after the final digest.
     for (stop_at, folded) in [(1, None), (2, Some(1)), (3, Some(2)), (4, Some(2))] {
         let mut registry = projections();
         let mut asked = 0;
-        let outcome =
-            export_timeline_result_v1(&mut registry, root.timeline.id(), &root.events, || {
-                asked += 1;
-                asked != stop_at
-            });
+        let outcome = compute(&root, &mut registry, || {
+            asked += 1;
+            asked != stop_at
+        });
         assert!(matches!(outcome, Err(ExportTimelineResultErrorV1::Stopped)));
         assert_eq!(asked, stop_at);
         assert_eq!(
             registry
-                .state_for(root.timeline.id(), &entity)?
+                .state_for(root.id(), &entity)?
                 .and_then(|state| state.fields.get("count").cloned()),
             folded.map(|count| serde_json::json!(count))
         );
     }
     let mut asked = 0;
-    export_timeline_result_v1(&mut projections(), root.timeline.id(), &root.events, || {
+    compute(&root, &mut projections(), || {
         asked += 1;
         true
     })?;
@@ -459,25 +492,146 @@ fn the_host_can_stop_the_computation_before_each_step() -> TestResult {
 }
 
 #[test]
-fn a_denied_snapshot_has_no_result() -> TestResult {
+fn a_history_a_replay_would_refuse_has_no_result() -> TestResult {
     let [root, _, _] = lineage()?;
-    let outcome = export_timeline_result_v1(
-        &mut ProjectionRegistry::new(),
-        root.timeline.id(),
-        &root.events,
-        || true,
-    );
+    let entity = root.export.events[0].entity;
+    let mut duplicated = root.clone();
+    duplicated.export.events[1].seq = duplicated.export.events[0].seq;
+    let mut reordered = root.clone();
+    reordered.export.events.swap(0, 1);
+    for history in [duplicated, reordered] {
+        let mut registry = projections();
+        let mut asked = 0;
+        let outcome = compute(&history, &mut registry, || {
+            asked += 1;
+            true
+        });
+        assert!(matches!(
+            outcome,
+            Err(ExportTimelineResultErrorV1::NonCanonicalOrder)
+        ));
+        assert_eq!(asked, 0);
+        assert_eq!(registry.state_for(root.id(), &entity)?, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_denied_snapshot_has_no_result() -> TestResult {
+    let [root, fork, _] = lineage()?;
+    let without_gate = compute(&root, &mut ProjectionRegistry::new(), || true);
+    let mut foreign = fork;
+    foreign.ancestry = root.ancestry;
+    let wrong_ancestry = compute(&foreign, &mut projections(), || true);
+    for outcome in [without_gate, wrong_ancestry] {
+        assert!(matches!(
+            outcome,
+            Err(ExportTimelineResultErrorV1::Unavailable)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_frozen_ancestor_denies_a_fork_at_creation_and_at_replay() -> TestResult {
+    let [root, _, nested] = lineage()?;
+    let stored = created(&nested, &mut projections())?.result_digest;
+    let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+    let mut registry = ProjectionRegistry::new().with_erasure_gate(gate.clone());
+    registry.register(REDUCER, Box::new(super::CountReducer));
+    gate.freeze_timeline_for_test(root.id());
+
     assert!(matches!(
-        outcome,
+        compute(&nested, &mut registry, || true),
         Err(ExportTimelineResultErrorV1::Unavailable)
     ));
+    let outcome = replay(
+        &record(&nested, ReplayClaimV1::Exact)?,
+        closure(&nested),
+        &nested.ancestry,
+        ExportResultDisclosureV1::Plain,
+        stored,
+        &mut registry,
+    )?;
+    assert_refused(
+        &outcome,
+        (
+            VerificationOutcomeV1::UnverifiableArtifactsMissing,
+            ReplayClaimV1::UnverifiableArtifactsMissing,
+            SafeErrorCodeV1::ProvenanceMissing,
+        ),
+        Some("replay_claim"),
+    );
+    Ok(())
+}
+
+#[test]
+fn a_changed_history_is_never_verified_exact() -> TestResult {
+    let [root, _, _] = lineage()?;
+    let stored = created(&root, &mut projections())?.result_digest;
+    let fixture = record(&root, ReplayClaimV1::Exact)?;
+    let run = |history: &History| {
+        replay(
+            &fixture,
+            closure(history),
+            &history.ancestry,
+            ExportResultDisclosureV1::Plain,
+            stored,
+            &mut projections(),
+        )
+    };
+
+    let mut removed = root.clone();
+    removed.export.events.truncate(1);
+    let mut entity = root.clone();
+    entity.export.events[0].entity = EntityId::new();
+    let mut event_type = root.clone();
+    event_type.export.events[0].event_type = Kind::new("replay.other");
+    let mut event_id = root.clone();
+    event_id.export.events[0].id = EventId::new();
+    for changed in [removed, entity, event_type, event_id] {
+        let outcome = run(&changed)?;
+        assert_eq!(
+            outcome.result.verification_outcome,
+            VerificationOutcomeV1::Diverged
+        );
+        assert_ne!(outcome.result.authoritative_result_digest, Some(stored));
+        assert!(outcome.divergence.is_some());
+    }
+
+    let mut added = root.clone();
+    let mut extra = added.export.events[1].clone();
+    extra.id = EventId::new();
+    extra.seq = Seq::from_u64(3);
+    added.export.events.push(extra);
+    assert_refused(
+        &run(&added)?,
+        (
+            VerificationOutcomeV1::ResourceLimitExceeded,
+            ReplayClaimV1::Exact,
+            SafeErrorCodeV1::ResourceLimitExceeded,
+        ),
+        None,
+    );
+
+    let mut reordered = root;
+    reordered.export.events.swap(0, 1);
+    assert_refused(
+        &run(&reordered)?,
+        (
+            VerificationOutcomeV1::InvalidManifest,
+            ReplayClaimV1::Exact,
+            SafeErrorCodeV1::NonCanonicalOrder,
+        ),
+        Some("artifact_closure"),
+    );
     Ok(())
 }
 
 #[test]
 fn refusals_compare_nothing_and_fold_nothing() -> TestResult {
     let [root, _, _] = lineage()?;
-    let entity = root.events[0].entity;
+    let entity = root.export.events[0].entity;
     let stored = created(&root, &mut projections())?.result_digest;
     let plain = ExportResultDisclosureV1::Plain;
     let mut untouched = projections();
@@ -488,6 +642,7 @@ fn refusals_compare_nothing_and_fold_nothing() -> TestResult {
             timeline_export: None,
             licence: Some(LICENCE),
         },
+        &root.ancestry,
         plain,
         stored,
         &mut untouched,
@@ -504,7 +659,14 @@ fn refusals_compare_nothing_and_fold_nothing() -> TestResult {
 
     let mut updated = record(&root, ReplayClaimV1::Exact)?;
     updated.evidence.profile_support = ProfileSupportStatusV1::Unsupported;
-    let other_release = replay(&updated, closure(&root), plain, stored, &mut untouched)?;
+    let other_release = replay(
+        &updated,
+        closure(&root),
+        &root.ancestry,
+        plain,
+        stored,
+        &mut untouched,
+    )?;
     assert_refused(
         &other_release,
         (
@@ -517,7 +679,14 @@ fn refusals_compare_nothing_and_fold_nothing() -> TestResult {
 
     let mut revoked = record(&root, ReplayClaimV1::Exact)?;
     revoked.evidence.artifact_revocation = ArtifactRevocationStatusV1::Revoked;
-    let refused = replay(&revoked, closure(&root), plain, stored, &mut untouched)?;
+    let refused = replay(
+        &revoked,
+        closure(&root),
+        &root.ancestry,
+        plain,
+        stored,
+        &mut untouched,
+    )?;
     assert_eq!(
         refused.result.verification_outcome,
         VerificationOutcomeV1::InvalidManifest
@@ -526,7 +695,7 @@ fn refusals_compare_nothing_and_fold_nothing() -> TestResult {
         refused.result.first_error.map(|error| error.code),
         Some(SafeErrorCodeV1::ArtifactRevoked)
     );
-    assert_eq!(untouched.state_for(root.timeline.id(), &entity)?, None);
+    assert_eq!(untouched.state_for(root.id(), &entity)?, None);
     Ok(())
 }
 
