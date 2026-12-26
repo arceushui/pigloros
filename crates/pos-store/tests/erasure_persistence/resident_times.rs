@@ -9,9 +9,9 @@ use pos_core::{
     ResidentDestructionReasonV1, ResidentErasureClassV1, ResidentErasureIdentityV1,
     ResidentFileNoteV1, ResidentGrantRefV1, ResidentHolderV1, ResidentKeyAssignmentV1,
     ResidentKeyStateV1, ResidentKeyStoreErrorV1, ResidentKeyStorePortV1, ResidentLoggedErasureV1,
-    ResidentNotedFileV1, ResidentPersonDestructionV1, ResidentRepeatNoteV1, ResidentRepeatV1,
-    ResidentStartFactsV1, ResidentStartQueryV1, ResidentStoredErasureV1, ResidentWithdrawnV1,
-    WallTime,
+    ResidentNotedFileV1, ResidentPersonDestructionV1, ResidentPersonRecordStateV1,
+    ResidentRepeatNoteV1, ResidentRepeatV1, ResidentStartFactsV1, ResidentStartQueryV1,
+    ResidentStoredErasureV1, ResidentWithdrawnV1, WallTime,
 };
 
 use super::*;
@@ -526,6 +526,13 @@ fn check_a_person_key_keeps_its_authorization<S: Store>(store: S, clock: &SetClo
     let row = store.borrow().resident_key(key_id)?.ok_or("no row")?;
     assert_eq!(row.state, ResidentKeyStateV1::DestructionPending);
     assert_eq!(row.reason, Some(erasure(&local)));
+    let records = facts(&store)?.person_records;
+    let states: Vec<_> = records.iter().map(|record| record.state).collect();
+    let first = Hash::from_bytes([9; 32]);
+    assert_eq!(
+        states,
+        [ResidentPersonRecordStateV1::DestructionPending(first)]
+    );
     Ok(())
 }
 
