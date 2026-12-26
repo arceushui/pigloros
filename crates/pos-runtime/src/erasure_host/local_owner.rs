@@ -221,7 +221,7 @@ impl ErasureCommandSenderV1<'_> {
     ///
     /// A key with a person key row is a person key. Its row and its registry
     /// record change together in both transactions, and between them the key
-    /// file step of [`ErasureExecutionHostV1::bind_resident_key_file`] takes
+    /// file step of [`super::ErasureExecutionHostV1::bind_resident_key_file`] takes
     /// it out of its key file. Without that step the command is refused
     /// before it writes anything, and a step that did not succeed leaves the
     /// key pending.
