@@ -184,7 +184,10 @@ fn a_restore_writes_the_key_file_from_the_copy() -> TestResult {
     assert!(!key_path(&town.state).exists());
     let restored = town.restore(&given)??;
     assert!(restored.place_marked);
-    assert_ne!(restored.checking_key, town.checking_key);
+    assert!(
+        restored.checking_key != town.checking_key,
+        "the checking key is the same"
+    );
 
     let holder = town.open(NEW_KEY)?;
     let facts = holder.facts();
@@ -207,18 +210,30 @@ fn a_restore_writes_the_key_file_from_the_copy() -> TestResult {
     assert!(facts.log[0].held);
     let host = &holder.content.host;
     let confirmed = host.confirmed_copy.ok_or("not confirmed")?;
-    assert_eq!(confirmed.digest, resident_copy_digest_v1(&bytes));
+    assert!(
+        confirmed.digest == resident_copy_digest_v1(&bytes),
+        "the digest differs"
+    );
     assert_eq!(sorted(host.held_keys.clone()), ids(&facts));
     assert!(host.begun_copies.is_empty());
     assert_eq!(host.first_held.len(), 1);
     assert_eq!(host.first_held[0].time, days(3));
-    assert_eq!(holder.content.shared.check_code, Some(town.code));
+    assert!(
+        holder.content.shared.check_code == Some(town.code),
+        "the check code differs"
+    );
     let status = holder.status();
     assert!(!status.check_code_entered);
     assert!(status.receipt == ResidentReceiptStateV1::AfterNextDeletion);
-    assert_eq!(status.checking_key, Some(restored.checking_key));
+    assert!(
+        status.checking_key == Some(restored.checking_key),
+        "the checking key differs"
+    );
     let backup = holder.content.host.backup.as_ref().ok_or("no backup")?;
-    assert_eq!(backup.recovery_public_key, recovery()?);
+    assert!(
+        backup.recovery_public_key == recovery()?,
+        "the public key differs"
+    );
     drop(holder);
     assert_eq!(
         town.open(FILE_KEY).err(),
@@ -331,7 +346,10 @@ fn a_readable_file_that_isnt_older_is_not_written_over() -> TestResult {
         let before = fs::read(key_path(&town.state))?;
         assert_eq!(town.check(&town.given()), Err(refused), "{newer}");
         assert_eq!(town.restore(&town.given())?.err(), Some(refused));
-        assert_eq!(fs::read(key_path(&town.state))?, before);
+        assert!(
+            fs::read(key_path(&town.state))? == before,
+            "the key file differs"
+        );
     }
     Ok(())
 }
@@ -346,7 +364,10 @@ fn an_older_file_is_replaced_and_says_what_is_lost_with_it() -> TestResult {
     given.receipt = None;
     // The room without a backup has its key only in that file.
     assert_eq!(town.check(&given), Ok(1));
-    assert_eq!(fs::read(key_path(&town.state))?, older);
+    assert!(
+        fs::read(key_path(&town.state))? == older,
+        "the key file differs"
+    );
     town.restore(&given)??;
     assert!(!ids(&town.open(NEW_KEY)?.facts()).contains(&town.outside));
     Ok(())
@@ -368,7 +389,10 @@ fn a_readable_file_of_another_id_is_not_written_over() -> TestResult {
         assert_eq!(town.check(&given), Err(refused));
         assert_eq!(town.restore(&given)?.err(), Some(refused));
     }
-    assert_eq!(fs::read(key_path(&town.state))?, before);
+    assert!(
+        fs::read(key_path(&town.state))? == before,
+        "the key file differs"
+    );
     // Moved away by hand, it no longer refuses.
     town.lose_the_file()?;
     town.restore(&town.given())??;
@@ -478,7 +502,7 @@ fn a_file_that_isnt_a_whole_private_one_stops_every_new_file() -> TestResult {
         let after = fs::symlink_metadata(&path)?;
         assert_eq!(after.len(), before.len(), "{amiss:?}");
         assert_eq!(after.file_type(), before.file_type());
-        assert_eq!(content(), held, "{amiss:?}");
+        assert!(content() == held, "{amiss:?}");
     }
     Ok(())
 }
@@ -503,7 +527,10 @@ fn a_finished_restore_is_reported_and_never_written_over() -> TestResult {
         (town.file_id, town.number)
     );
     assert_eq!(finished.time, Some(WallTime::from_micros(1_000_000_000)));
-    assert_eq!(finished.checking_key, Some(restored.checking_key));
+    assert!(
+        finished.checking_key == Some(restored.checking_key),
+        "the checking key differs"
+    );
     assert_eq!(finished.restore, Some(AS_NAMED));
     assert!(town.open(NEW_KEY)?.facts().just_restored);
 
@@ -840,7 +867,7 @@ fn a_refused_receipt_or_store_note_leaves_an_older_file_and_the_mark() -> TestRe
         given.noted = noted;
         assert_eq!(town.check(&given), Err(refusal));
         assert_eq!(town.restore(&given)?.err(), Some(refusal));
-        assert_eq!(fs::read(key_path(&town.state))?, older, "{refusal:?}");
+        assert!(fs::read(key_path(&town.state))? == older, "{refusal:?}");
         assert_eq!(fs::read(mark_path(&town.place))?, mark, "{refusal:?}");
     }
     let mut given = town.given();
@@ -867,7 +894,10 @@ fn nothing_is_written_if_the_loss_isnt_the_one_agreed_to() -> TestResult {
         let restored =
             ResidentKeyHolder::restore(town.config(), &key, &town.given(), agreed, now());
         assert_eq!(restored.err(), Some(ResidentKeyErrorV1::LossNotAgreed));
-        assert_eq!(fs::read(key_path(&town.state))?, older);
+        assert!(
+            fs::read(key_path(&town.state))? == older,
+            "the key file differs"
+        );
     }
     Ok(())
 }

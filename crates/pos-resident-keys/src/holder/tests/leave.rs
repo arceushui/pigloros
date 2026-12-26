@@ -40,7 +40,7 @@ fn no_change_is_written_to_a_file_older_than_the_store_says() -> TestResult {
         assert_eq!(destroyed.err(), Some(not_started));
         assert_eq!(holder.drop_due_entries(now(), None), Err(not_started));
         assert_eq!(holder.begin_add_place(now()).err(), Some(not_started));
-        assert_eq!(fs::read(key_path(&state))?, before, "{backup}");
+        assert!(fs::read(key_path(&state))? == before, "{backup}");
     }
     Ok(())
 }
@@ -55,7 +55,10 @@ fn a_copy_is_not_prepared_before_a_start() -> TestResult {
     let looked = look(&mut holder, now())?;
     let prepared = holder.prepare_copy(&looked, now());
     assert_eq!(prepared.err(), Some(ResidentKeyErrorV1::NotStarted));
-    assert_eq!(fs::read(key_path(&state))?, before);
+    assert!(
+        fs::read(key_path(&state))? == before,
+        "the key file differs"
+    );
     Ok(())
 }
 
