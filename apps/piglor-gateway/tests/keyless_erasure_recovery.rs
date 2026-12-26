@@ -12,7 +12,8 @@ pub mod signing;
 pub mod keyless_store;
 
 use keyless_store::KeylessStore;
-use pos_core::ErasureRecoveryLimitsV1;
+use pos_conformance::{encrypted_key_file_v1, open_key_file_v1, sign_erasure_bundle_v1};
+use pos_core::{ErasureRecoveryLimitsV1, LocalErasureBundleV1};
 use pos_local_erasure_loader::{
     LocalErasureLoadErrorV1, LocalErasureOpenErrorV1, LocalErasureRecoveryV1,
 };
@@ -50,6 +51,22 @@ fn valid_credentials_recover_the_store_and_its_request() -> TestResult {
     assert!(reads_request(&mut host, &store)?);
     drop(host);
     let mut host = LocalErasureRecoveryV1::open_read_only_host(&store.path, &source)?;
+    assert!(reads_request(&mut host, &store)?);
+    Ok(())
+}
+
+/// The loader accepts a bundle that the owner signing tool's library signs with the bundle root
+/// key read from its encrypted key file.
+#[test]
+fn a_bundle_signed_from_an_encrypted_key_file_recovers_the_store() -> TestResult {
+    let store = KeylessStore::new()?;
+    let passphrase = "fixed test passphrase, not a secret";
+    let file = encrypted_key_file_v1(&signing::bundle_root(), passphrase)?;
+    let key = open_key_file_v1(file.as_bytes(), &mut |_| Ok(passphrase.to_owned().into()))?;
+    let bundle = LocalErasureBundleV1::from_canonical_cbor(&store.bundle)?;
+    let signature = sign_erasure_bundle_v1(&bundle, &key)?;
+    let source = store.source_with("owner-signed", &store.bundle, &signature)?;
+    let mut host = LocalErasureRecoveryV1::open_host(store.config(), &source)?;
     assert!(reads_request(&mut host, &store)?);
     Ok(())
 }

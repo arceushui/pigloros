@@ -6,7 +6,7 @@ use ed25519_dalek::{Signer as _, SigningKey};
 use pos_conformance::{
     check_conformance_trust_pins_v1, check_minimum_protocol_v1, check_trust_snapshot_successor_v1,
     conformance_revoked_key_id_v1, draft_trust_policy_snapshot_bytes_v1,
-    trust_snapshot_single_root_v1, ConformanceArtifactRefusalV1, ConformanceKeyRefusalV1,
+    trust_snapshot_operator_root_v1, ConformanceArtifactRefusalV1, ConformanceKeyRefusalV1,
     ConformanceTrustAdmissionErrorV1 as AdmissionError, ConformanceTrustAdmissionPortV1,
     ConformanceTrustAdmissionV1, ConformanceTrustAnchorV1, ConformanceTrustPinErrorV1 as PinError,
     ConformanceTrustPolicyV1, ConformanceTrustRoleV1,
@@ -463,7 +463,7 @@ fn the_pin_check_needs_every_snapshot_to_be_continuable() -> TestResult {
         (linked_first, OPERATOR),
         (unlinked_later, OPERATOR),
     ] {
-        assert_eq!(trust_snapshot_single_root_v1(&record), None);
+        assert_eq!(trust_snapshot_operator_root_v1(&record), None);
         let snapshot = sealed(record, seed)?;
         let chain = chain(&[&snapshot])?;
         assert_eq!(
@@ -476,9 +476,30 @@ fn the_pin_check_needs_every_snapshot_to_be_continuable() -> TestResult {
     assert_eq!(pins(&drafted, &[&draft], &drafted[0], None)?, Ok(()));
     let record = TrustPolicySnapshotV1::from_canonical_cbor(&first()?)?;
     assert_eq!(
-        trust_snapshot_single_root_v1(&record),
+        trust_snapshot_operator_root_v1(&record),
         Some(public(OPERATOR))
     );
+    Ok(())
+}
+
+#[test]
+fn roots_under_the_erasure_bundle_prefix_are_not_operator_roots() -> TestResult {
+    let mut record = first_record();
+    let mut bundle_root = record.trust_roots[0].clone();
+    bundle_root.key_id = "erasure-bundle/vm1".to_owned();
+    bundle_root.public_key = public(NEW_OPERATOR);
+    record.trust_roots.push(bundle_root);
+    let snapshot = sealed(record.clone(), OPERATOR)?;
+    let signed = TrustPolicySnapshotV1::from_canonical_cbor(&snapshot)?;
+    assert_eq!(
+        trust_snapshot_operator_root_v1(&signed),
+        Some(public(OPERATOR))
+    );
+    let chain = chain(&[&snapshot])?;
+    assert_eq!(pins(&chain, &[&snapshot], &chain[0], None)?, Ok(()));
+
+    record.trust_roots.remove(0);
+    assert_eq!(trust_snapshot_operator_root_v1(&record), None);
     Ok(())
 }
 

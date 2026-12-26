@@ -69,6 +69,14 @@ serde_bytes = "0.11"
 # Crypto
 blake3 = { version = "1", features = ["zeroize"] }
 ed25519-dalek = { version = "3", features = ["serde", "rand_core", "zeroize"] }
+# Passphrase-encrypted PKCS#8 key files of the conformance signing tool, and its no-echo
+# passphrase prompt.
+ed25519 = { version = "3", default-features = false }
+pkcs8 = { version = "0.11", default-features = false, features = [
+  "encryption",
+  "pem",
+] }
+rpassword = "7.5"
 hpke = { version = "=0.15.3", default-features = false, features = [
   "alloc",
   "getrandom",
@@ -258,6 +266,16 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.ciborium-io]
+opt-level = 3
+
+# The scrypt key derivation of the encrypted key files.
+[profile.dev.package.scrypt]
+opt-level = 3
+
+[profile.dev.package.salsa20]
+opt-level = 3
+
+[profile.dev.package.pbkdf2]
 opt-level = 3
 
 # P-256 (WebAuthn) and its arithmetic stack.

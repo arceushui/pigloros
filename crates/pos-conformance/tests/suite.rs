@@ -49,6 +49,7 @@ mod sandbox_provider_provenance_public;
 mod sandbox_provider_validation_public;
 mod sandbox_reconciliation_evidence_public;
 mod sign_conformance_report_cli;
+mod sign_conformance_report_keys_cli;
 mod systemd_scs1_production_public;
 mod trust_policy_snapshot_public;
 mod verification_preflight_public;

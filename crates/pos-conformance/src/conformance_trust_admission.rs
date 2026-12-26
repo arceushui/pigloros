@@ -24,6 +24,7 @@ use crate::trust_policy_snapshot::{
     MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
 };
 use ed25519_dalek::VerifyingKey;
+use pos_core::ERASURE_BUNDLE_ROOT_PREFIX_V1;
 use pos_crypto::dsse::key_id_v1;
 use std::borrow::Cow;
 use std::collections::btree_map::Entry;
@@ -748,8 +749,8 @@ pub enum ConformanceTrustPinErrorV1 {
     /// policy outlives its TPS1.
     #[error("the committed CTP1 chain cannot be continued by readers: {0}")]
     Continuity(ConformanceTrustAdmissionErrorV1),
-    /// A bound TPS1 breaks the rule of [`trust_snapshot_single_root_v1`].
-    #[error("a committed TPS1 snapshot breaks the single-root rule")]
+    /// A bound TPS1 breaks the rule of [`trust_snapshot_operator_root_v1`].
+    #[error("a committed TPS1 snapshot breaks the operator-root rule")]
     SnapshotRoot,
 }
 
@@ -763,7 +764,7 @@ pub enum ConformanceTrustPinErrorV1 {
 /// [`ConformanceTrustAdmissionV1::from_chain_v1`], and no record may list an operator key as a
 /// root. The whole chain must meet that function's TPS1 continuity and minimum protocol rules,
 /// its newest policy must not outlive its TPS1, and every bound TPS1 must meet the rule of
-/// [`trust_snapshot_single_root_v1`].
+/// [`trust_snapshot_operator_root_v1`].
 ///
 /// # Errors
 /// Returns the closed [`ConformanceTrustPinErrorV1`] of the first failing check.
@@ -802,7 +803,7 @@ pub fn check_conformance_trust_pins_v1(
         .map_err(ConformanceTrustPinErrorV1::Continuity)?;
     if snapshots
         .values()
-        .all(|snapshot| trust_snapshot_single_root_v1(snapshot).is_some())
+        .all(|snapshot| trust_snapshot_operator_root_v1(snapshot).is_some())
     {
         Ok(())
     } else {
@@ -829,13 +830,18 @@ fn anchor_position(
         .ok_or(ConformanceTrustPinErrorV1::AnchorNotOnChain)
 }
 
-/// The key of the single trust root of `snapshot`, when the record can be continued.
+/// The key of the operator root of `snapshot`, when the record can be continued.
 ///
-/// `None` when it is not epoch 1 exactly when it names no predecessor, it has another number of
-/// roots, or its operator signature does not verify under that root.
+/// The operator root is the trust root whose key id does not start with `erasure-bundle/`.
+/// `None` when the record is not epoch 1 exactly when it names no predecessor, it has another
+/// number of operator roots, or its operator signature does not verify under that root.
 #[must_use]
-pub fn trust_snapshot_single_root_v1(snapshot: &TrustPolicySnapshotV1) -> Option<[u8; 32]> {
-    let [root] = snapshot.trust_roots.as_slice() else {
+pub fn trust_snapshot_operator_root_v1(snapshot: &TrustPolicySnapshotV1) -> Option<[u8; 32]> {
+    let mut operators = snapshot
+        .trust_roots
+        .iter()
+        .filter(|root| !root.key_id.starts_with(ERASURE_BUNDLE_ROOT_PREFIX_V1));
+    let (Some(root), None) = (operators.next(), operators.next()) else {
         return None;
     };
     ((snapshot.epoch == 1) == snapshot.previous_snapshot_digest.is_none()

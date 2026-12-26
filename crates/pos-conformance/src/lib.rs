@@ -22,6 +22,7 @@ pub(crate) const TPS1_MAX_REVOKED_ARTIFACTS: usize = 4_096;
 
 pub mod atomic_tree_publication;
 pub mod authoritative_comparison;
+#[cfg(feature = "draft-fixtures")]
 mod bundle_contract;
 #[cfg(test)]
 pub mod catalog_auxiliary;
@@ -44,6 +45,7 @@ mod execution_profile;
 mod execution_profile_rules;
 mod non_interference;
 mod non_interference_report;
+mod owner_key;
 mod plugin_trust_bridge;
 mod profile_contract;
 mod provider_adapter_plan;
@@ -60,6 +62,7 @@ mod verification_preflight;
 mod verification_request;
 include!("wire_syntax.rs");
 include!("governance_codec.rs");
+#[cfg(feature = "draft-fixtures")]
 include!(concat!(env!("OUT_DIR"), "/draft_authority.rs"));
 
 /// The release-pinned deployment-operator public key of the Draft authority
@@ -71,6 +74,7 @@ include!(concat!(env!("OUT_DIR"), "/draft_authority.rs"));
 /// is repository-test-fixture-only: this key proves Draft trust, never a
 /// production release. A host pins it as its own input; it is never read from
 /// the TPS1's `trust_roots`.
+#[cfg(feature = "draft-fixtures")]
 pub const DRAFT_TRUST_POLICY_OPERATOR_KEY_V1: [u8; 32] = DRAFT_AUTHORITY_PUBLIC_KEY_BYTES;
 
 pub(crate) const MAX_PROVIDER_ENTRIES: usize = 4096;
@@ -87,6 +91,7 @@ pub(crate) fn domain_digest(domain: &[u8], value: &[u8]) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
+#[cfg(feature = "draft-fixtures")]
 pub use bundle_contract::{
     archive_release_filename, draft_execution_profile_bytes_v1, draft_release_admission_bytes_v1,
     draft_trust_policy_snapshot_bytes_v1, expected_result_member_path, fixture_input_member_path,
@@ -133,7 +138,7 @@ pub use conformance_store_manifest::{
 };
 pub use conformance_trust_admission::{
     check_conformance_trust_pins_v1, check_minimum_protocol_v1, check_trust_snapshot_successor_v1,
-    conformance_revocation_key_v1, conformance_revoked_key_id_v1, trust_snapshot_single_root_v1,
+    conformance_revocation_key_v1, conformance_revoked_key_id_v1, trust_snapshot_operator_root_v1,
     ConformanceArtifactRefusalV1, ConformanceKeyRefusalV1, ConformanceRevocationKindV1,
     ConformanceTrustAdmissionErrorV1, ConformanceTrustAdmissionPortV1, ConformanceTrustAdmissionV1,
     ConformanceTrustAnchorV1, ConformanceTrustPinErrorV1, ConformanceTrustRoleV1,
@@ -183,6 +188,10 @@ pub use non_interference_report::{
     MAX_NON_INTERFERENCE_EXECUTION_ARTIFACT_BYTES_V1, MAX_NON_INTERFERENCE_REPORT_BYTES_V1,
     NON_INTERFERENCE_EXECUTION_ARTIFACT_MAGIC_V1, NON_INTERFERENCE_REPORT_MAGIC_V1,
     NON_INTERFERENCE_REPORT_OUTCOME_COUNT_V1,
+};
+pub use owner_key::{
+    encrypted_key_file_v1, new_passphrase_v1, open_key_file_v1, sign_erasure_bundle_v1,
+    OwnerKeyErrorV1, PassphrasePromptV1, MAX_KEY_FILE_BYTES_V1,
 };
 pub use plugin_trust_bridge::{
     authenticate_plugin_tps1_v1, check_plugin_tps1_artifact_denial_v1,

@@ -718,6 +718,7 @@ fn every_command_refuses_an_unknown_flag() -> TestResult {
         "trust-snapshot",
         "generate-key",
         "public-key",
+        "sign-erasure-bundle",
     ] {
         refused(
             &run(&[command, "--bogus", "x"])?,
@@ -1426,37 +1427,6 @@ fn signed_snapshot(files: &Files, name: &str) -> TestResult<TrustPolicySnapshotV
 }
 
 #[test]
-fn a_generated_key_is_a_private_seed_file_with_its_public_key_printed() -> TestResult {
-    use std::os::unix::fs::PermissionsExt as _;
-    let files = Files::new()?;
-    let result = run(&["generate-key", "--out", &files.file("new.seed")])?;
-    assert_eq!(result.code, Some(0), "{}", result.stderr);
-    let text = String::from_utf8(files.written("new.seed")?)?;
-    assert_eq!(text.len(), 65);
-    let digits = text.strip_suffix('\n').ok_or("no line feed")?;
-    let seed = pos_conformance::decode_hex_digest(digits).ok_or("not a seed")?;
-    let public = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
-    assert_eq!(result.stdout, format!("public-key {}\n", hex(&public)));
-    let mode = fs::metadata(files.sandbox.path("new.seed"))?
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o600);
-    let printed = run(&["public-key", "--key", &files.file("new.seed")])?;
-    assert_eq!(printed.code, Some(0));
-    assert_eq!(printed.stdout, result.stdout);
-
-    let other = run(&["generate-key", "--out", &files.file("other.seed")])?;
-    assert_eq!(other.code, Some(0));
-    assert_ne!(other.stdout, result.stdout);
-    refused(
-        &run(&["generate-key"])?,
-        2,
-        "usage: --out is required exactly once\n",
-    );
-    Ok(())
-}
-
-#[test]
 fn the_fixture_seeds_have_the_documented_public_keys() -> TestResult {
     let fixtures = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -1669,7 +1639,7 @@ fn a_trust_snapshot_that_does_not_follow_is_refused() -> TestResult {
             &after_first,
             "--previous",
             edited.as_str(),
-            "refused: the previous record breaks the single-root rule\n",
+            "refused: the previous record breaks the operator-root rule\n",
         ),
         (
             &after_first,
@@ -2033,7 +2003,7 @@ fn a_previous_record_with_other_roots_or_no_consistent_predecessor_is_refused() 
         refused(
             &run(&arguments)?,
             1,
-            "refused: the previous record breaks the single-root rule\n",
+            "refused: the previous record breaks the operator-root rule\n",
         );
     }
 
@@ -2127,23 +2097,6 @@ fn an_unusable_destination_takes_no_key_or_snapshot() -> TestResult {
     fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o755))?;
     assert_eq!(fs::read_dir(&unreadable)?.count(), 0);
     assert_eq!(fs::read_dir(&readonly)?.count(), 0);
-    Ok(())
-}
-
-#[test]
-fn a_key_is_private_under_a_permissive_umask_and_may_be_named_relatively() -> TestResult {
-    use std::os::unix::fs::PermissionsExt as _;
-    let files = Files::new()?;
-    let output = Command::new("sh")
-        .args(["-c", "umask 000 && exec \"$0\" generate-key --out key.seed"])
-        .arg(env!("CARGO_BIN_EXE_sign-conformance-report"))
-        .current_dir(&files.sandbox.root)
-        .output()?;
-    assert_eq!(output.status.code(), Some(0));
-    let mode = fs::metadata(files.sandbox.path("key.seed"))?
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o600);
     Ok(())
 }
 
@@ -2253,12 +2206,12 @@ fn a_later_trust_policy_that_readers_would_refuse_is_not_signed() -> TestResult 
     })?;
     fs::write(files.sandbox.path("junk.tps1"), b"not TPS1")?;
     let unbound = "refused: the previous record does not bind --previous-snapshot\n";
-    let single_root = "refused: --snapshot breaks the single-root rule\n";
+    let operator_root = "refused: --snapshot breaks the operator-root rule\n";
     for (snapshot, bound, minimum, stderr) in [
         ("first.tps1", "second.tps1", "2.0.0", unbound),
         ("first.tps1", "junk.tps1", "2.0.0", unbound),
-        ("roots.tps1", "first.tps1", "2.0.0", single_root),
-        ("foreign.tps1", "first.tps1", "2.0.0", single_root),
+        ("roots.tps1", "first.tps1", "2.0.0", operator_root),
+        ("foreign.tps1", "first.tps1", "2.0.0", operator_root),
         (
             "snapshot.tps1",
             "first.tps1",

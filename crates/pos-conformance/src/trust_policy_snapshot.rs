@@ -93,6 +93,18 @@ pub struct MinimumArtifactVersionV1 {
 }
 
 impl MinimumArtifactVersionV1 {
+    /// The minimum versions of the Draft snapshot, for a build that has no Draft fixtures.
+    #[must_use]
+    pub fn draft_floor_v1() -> Vec<Self> {
+        ["execution-profile", "fixture-provider-package"]
+            .into_iter()
+            .map(|artifact_kind| Self {
+                artifact_kind: artifact_kind.to_owned(),
+                semantic_version: "1.0.0".to_owned(),
+            })
+            .collect()
+    }
+
     /// Every artifact kind of `kept` and `floor`, each at the higher of its versions.
     ///
     /// Both lists hold valid semantic versions, as a validated snapshot does. The result is in

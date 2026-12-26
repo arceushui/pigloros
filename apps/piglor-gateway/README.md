@@ -355,7 +355,8 @@ created for it. Provisioning then registers the signer key in the key registry u
 `(--signer-owner, role 2, --signer-epoch)`, writes the store's erasure identity once from 32 random
 bytes, opens the Erasure Host Timeline `pigloros.local-erasure.host` (the ULID prefix of
 `CA("ELHT1", [store_identity])`), and writes the unsigned ELB1 to the claimed file. The holder of
-the `erasure-bundle/` root signs it into ELB1S, on another machine if the key lives there.
+the `erasure-bundle/` root signs it into ELB1S, on another machine if the key lives there, with
+[`sign-conformance-report`](../../fixtures/conformance/trust/README.md#erasure-bundles).
 
 An exact re-run emits the same bundle. A routine signer rotation re-runs it with a new signer
 credential, a higher `--signer-epoch` and a new `--out`. A re-run on a store that already has its
