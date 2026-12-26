@@ -357,7 +357,7 @@ fn switching_on_needs_an_erasure_identity() -> TestResult {
         fixture.refused(&["switch-on", &fixture.database()?])?,
         (
             80,
-            "Refused, nothing was changed: the database has no erasure identity. Set up Local erasure first with provision-local-erasure, then switch keys on.".to_owned()
+            "Refused, nothing was changed: the database has no erasure identity. Set up Local erasure first: run provision-local-erasure and have its bundle signed and installed. Then switch keys on.".to_owned()
         )
     );
     assert!(!fixture.key_path().exists());
