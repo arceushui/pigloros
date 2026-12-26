@@ -186,9 +186,16 @@ fn an_erasure_destroys_a_person_key_and_the_next_epoch_follows<D: Database>() ->
         .assign_resident_person_key(spare, PERSON, material(spare), before);
     assert_eq!(early, Err(ResidentKeyStoreErrorV1::ErasedSince));
 
-    // The start writes the entry that is missing and finishes both.
+    // The start writes the entry that is missing and finishes both under the
+    // stored authorization.
     town.crash()?;
-    town.start()?;
+    assert!(!town.logged()?.contains(&erasure.deletion(&[key_id])));
+    let action = ResidentRegistryActionV1 {
+        key_id,
+        lost: false,
+        log_entry: None,
+    };
+    assert_eq!(town.start()?.with_registry, [action]);
     assert!(town.logged()?.contains(&erasure.deletion(&[key_id])));
     assert!(!town.holds(key_id)?);
     assert!(destroyed_under(&town, (key_id, epoch), STEP)?);
@@ -246,8 +253,10 @@ fn starting_again_records_a_lost_person_key_and_never_a_destroyed_one<D: Databas
     };
     let now = town.tick();
     let facts = town.data.facts()?;
+    let mut config = town.config();
+    config.roles.push(ResidentRoleV1::PersonData);
     let (holder, started) =
-        ResidentKeyHolder::start_again_without_old_file(town.config(), &given, false, &facts, now)?;
+        ResidentKeyHolder::start_again_without_old_file(config, &given, false, &facts, now)?;
     town.holder = Some(holder);
     let action = ResidentRegistryActionV1 {
         key_id: lost,
@@ -273,12 +282,20 @@ fn starting_again_records_a_lost_person_key_and_never_a_destroyed_one<D: Databas
     assert_eq!(plan.with_registry, [waiting]);
     assert_eq!(town.data.state(pending)?, ResidentKeyStateV1::Destroyed);
 
-    // Every person key row is destroyed now, so none is listed again.
+    // The destroyed rows aren't listed again, and an active person key that
+    // is in the file stays.
+    town.holder()?.make_keys()?;
+    let (kept, _) = assign_to(&mut town, entity(4))?;
     let facts = town.data.facts()?;
     let now = town.tick();
     let again = town.holder()?.start_again(&facts, 0, now)?;
     assert_eq!(again.with_registry, []);
     assert!(again.lost.is_empty());
-    assert_eq!(town.start()?.with_registry, []);
+    let plan = town.start()?;
+    assert_eq!(plan.with_registry, []);
+    assert!(plan.file.destroy.is_empty() && plan.store.destroyed.is_empty());
+    assert!(plan.store.lost.is_empty());
+    assert!(town.holds(kept)?);
+    assert_eq!(town.data.state(kept)?, ResidentKeyStateV1::Active);
     Ok(())
 }

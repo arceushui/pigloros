@@ -608,6 +608,23 @@ fn a_row_without_a_record_or_an_unreadable_registry_is_refused() -> TestResult {
 }
 
 #[test]
+fn a_time_that_cannot_be_read_takes_no_new_key() -> TestResult {
+    // The record kinds of the highest time and of the freeze times are 2 and 3.
+    for damaged in [
+        "INSERT INTO resident_records (kind, record_key, record) VALUES (2, X'', X'ff')",
+        "INSERT INTO resident_records (kind, record_key, record) VALUES (3, zeroblob(32), X'ff')",
+    ] {
+        let directory = tempdir()?;
+        let path = directory.path().join("store.sqlite");
+        let mut store = open(&path)?;
+        Connection::open(&path)?.execute_batch(damaged)?;
+        assert_eq!(assigned(&mut store), Err(Damaged), "{damaged}");
+        assert_eq!(snapshot(&store)?, (None, None), "{damaged}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_person_key_row_that_cannot_be_read_is_damage() -> TestResult {
     let directory = tempdir()?;
     let path = directory.path().join("store.sqlite");

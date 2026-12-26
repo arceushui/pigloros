@@ -177,10 +177,12 @@ pub(crate) fn begin_destruction(
         }
         // The store can't read the deletion log, so only an erasure is checked.
         None => {
-            if matches!(destruction, ResidentPersonDestructionV1::Erasure { .. })
-                && !covers(records, host, &key.row, reason)?
-            {
-                return Err(ResidentKeyStoreErrorV1::NoDestructionReason);
+            if matches!(destruction, ResidentPersonDestructionV1::Erasure { .. }) {
+                covers(records, host, &key.row, reason).and_then(|covered| {
+                    covered
+                        .then_some(())
+                        .ok_or(ResidentKeyStoreErrorV1::NoDestructionReason)
+                })?;
             }
         }
     }

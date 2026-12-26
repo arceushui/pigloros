@@ -80,13 +80,15 @@ impl ResidentRegistryV1 for MemoryResidentRegistryV1<'_> {
         self.store
             .ensure_key_registry_write_allowed()
             .ok()
-            .ok_or(ResidentKeyStoreErrorV1::Unavailable)?;
-        self.registry()?
-            .validate_replacement(next)
-            .ok()
-            .ok_or(ResidentKeyStoreErrorV1::Damaged)?;
-        self.next = Some(next.clone());
-        Ok(())
+            .ok_or(ResidentKeyStoreErrorV1::Unavailable)
+            .and_then(|()| self.registry())
+            .and_then(|current| {
+                current
+                    .validate_replacement(next)
+                    .ok()
+                    .ok_or(ResidentKeyStoreErrorV1::Damaged)
+            })
+            .map(|()| self.next = Some(next.clone()))
     }
 }
 
