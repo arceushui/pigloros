@@ -15,10 +15,10 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use pos_core::{EntityId, Seq, TimelineId};
+use pos_core::{EntityId, Hash, Seq, TimelineId};
 use pos_state::{
-    projection_provenance_digest_v1, ProjectionEntryV1, ProjectionPageLimitV1,
-    MAX_PROJECTION_PAGE_ENTRIES_V1,
+    projection_provenance_digest_v1, projection_withheld_provenance_digest_v1, ProjectionEntryV1,
+    ProjectionPageLimitV1, MAX_PROJECTION_PAGE_ENTRIES_V1,
 };
 use serde_json::{json, Value};
 
@@ -195,7 +195,7 @@ fn parse_projection_request(
 }
 
 /// `digest` in lower-case hex.
-fn hash_hex(digest: &pos_core::Hash) -> String {
+fn hash_hex(digest: &Hash) -> String {
     blake3::Hash::from_bytes(*digest.as_bytes())
         .to_hex()
         .to_string()
@@ -210,15 +210,15 @@ fn value_json(entry: &ProjectionEntryV1) -> Value {
         .collect::<BTreeMap<&String, &Value>>())
 }
 
-/// One entry of a page, without its value when the value is withheld.
+/// One entry of a page; a withheld entry has no value and no digest of it.
 fn entry_json(entry: &ProjectionEntryV1, show_value: bool) -> Value {
     let mut member = json!({
         "owner": PROJECTION_OWNER,
         "entity_id": entry.entity_id.to_string(),
         "state_schema_id": PROJECTION_STATE_SCHEMA_ID,
-        "state_digest": hash_hex(&entry.state_digest),
     });
     if show_value {
+        member["state_digest"] = json!(hash_hex(&entry.state_digest));
         member["value"] = value_json(entry);
     }
     member
@@ -279,22 +279,35 @@ fn next_cursor(timeline: TimelineId, at_seq: Seq, last: EntityId) -> String {
     format!("{CURSOR_VERSION}.{timeline}.{}.{last}", at_seq.as_u64())
 }
 
+/// The `provenance.digest` of `view`, over only what its caller is shown.
+fn provenance_digest(view: &ProjectionV1) -> Hash {
+    if view.values_shown {
+        projection_provenance_digest_v1(
+            view.timeline_id,
+            view.at_seq,
+            PROJECTION_OWNER,
+            &view.page.state_root,
+        )
+    } else {
+        projection_withheld_provenance_digest_v1(
+            view.timeline_id,
+            view.at_seq,
+            PROJECTION_OWNER,
+            &view.page.entity_root,
+        )
+    }
+}
+
 /// The `ProjectionView` resource of `view` (budget: the entry bytes of one
 /// page).
 fn projection_json(view: &ProjectionV1, budget: usize) -> Value {
     let shown = shown_page(&view.page.entries, view.values_shown, budget);
     let more = view.page.more_remain || shown.stopped;
-    let digest = projection_provenance_digest_v1(
-        view.timeline_id,
-        view.at_seq,
-        PROJECTION_OWNER,
-        &view.page.state_root,
-    );
     json!({
         "schema_id": PROJECTION_SCHEMA_ID,
         "id": view.timeline_id.to_string(),
         "generation": view.generation,
-        "provenance": {"digest": hash_hex(&digest), "origin": "host-derived"},
+        "provenance": {"digest": hash_hex(&provenance_digest(view)), "origin": "host-derived"},
         "mode_profile": view.mode.disclosure(),
         "execution_profile": {
             "profile_kind": "epf1",

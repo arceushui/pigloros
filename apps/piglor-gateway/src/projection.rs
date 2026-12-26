@@ -88,7 +88,7 @@ pub(crate) struct ProjectionV1 {
     pub(crate) at_seq: Seq,
     /// The committed generation of a counterfactual Fork, 0 for a root.
     pub(crate) generation: u64,
-    /// The page, with the digest of the whole cut.
+    /// The page, with the roots of the whole cut.
     pub(crate) page: ProjectionPageV1,
     /// Whether the actor may see the values of the entries.
     pub(crate) values_shown: bool,

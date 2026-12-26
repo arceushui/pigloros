@@ -13,6 +13,7 @@ use pos_core::{
     Seq,
 };
 use pos_runtime::{PreviewRequestV1, RoomParticipantKindV1, RoomParticipantV1};
+use pos_state::projection_withheld_provenance_digest_v1;
 use pos_store::memory::MemoryStore;
 use serde_json::{json, Value};
 use tokio::sync::Notify;
@@ -36,7 +37,7 @@ use crate::{
         decision_preview::tests::{actor, PRINCIPAL},
     },
     local_principal::LocalConsentGrantDraftV1,
-    projection::tests::observation,
+    projection::tests::{entity_root_of, observation},
     simulated_action::NoInstalledActionCatalogueV1,
     GatewayOperationV1,
 };
@@ -1113,7 +1114,7 @@ async fn a_fork_is_projected_over_its_own_lineage() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_fork_whose_values_would_be_withheld_is_not_projected() -> TestResult {
+async fn a_fork_owner_without_the_submit_grant_sees_withheld_values() -> TestResult {
     let directory = tempfile::tempdir()?;
     let reads = [
         GatewayOperationV1::READ_EVENTS,
@@ -1123,20 +1124,44 @@ async fn a_fork_whose_values_would_be_withheld_is_not_projected() -> TestResult 
     let receipt = forking
         .create(&forking.gateway, "k", forking.request())
         .await??;
-    let bodies = [
+    let mut bodies = [
         EntityId::new(),
         EntityId::new(),
         EntityId::new(),
         EntityId::new(),
     ];
+    bodies.sort_unstable();
     let child = observed_fork(&forking.gateway, receipt.claim_event_id, bodies).await?;
     let app = &forking.served.app;
     let events = format!("/v1/timelines/{child}/events");
     let (status, _) = send(app, "GET", &events, None, None).await?;
     assert_eq!(status, StatusCode::OK);
     let projection = format!("/v1/timelines/{child}/projection");
-    let (status, _) = send(app, "GET", &projection, None, None).await?;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, page) = send(app, "GET", &projection, None, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let entry = |body: EntityId| {
+        json!({
+            "owner": "world",
+            "entity_id": body.to_string(),
+            "state_schema_id": "world.body.v1",
+        })
+    };
+    assert_eq!(page["entries"], json!([entry(bodies[0]), entry(bodies[3])]));
+    assert_eq!(
+        page["availability"],
+        json!({"state": "partial", "withheld": [
+            {"member": "/entries/0/value", "reason": "unauthorized"},
+            {"member": "/entries/1/value", "reason": "unauthorized"},
+        ]})
+    );
+    let digest = projection_withheld_provenance_digest_v1(
+        child,
+        Seq::from_u64(2),
+        "world",
+        &entity_root_of(&[bodies[0], bodies[3]]),
+    );
+    let digest = blake3::Hash::from_bytes(*digest.as_bytes()).to_hex();
+    assert_eq!(page["provenance"]["digest"], json!(digest.as_str()));
     forking.served.gateway.shutdown().await?;
     drop(forking);
     Ok(())

@@ -549,8 +549,7 @@ impl Gateway {
     }
 
     /// Whether the permit's caller may project the counterfactual Fork
-    /// `timeline`: [`Self::listed_fork`] admits it and the caller's grant shows
-    /// World values, so no digest of a withheld value is served.
+    /// `timeline`: [`Self::listed_fork`] admits it.
     ///
     /// # Errors
     /// Those of [`Self::listed_fork`].
@@ -565,10 +564,7 @@ impl Gateway {
         let listed = self
             .listed_fork(decision, decision.actor_entity_id(), timeline)
             .await?;
-        Ok(
-            listed.is_some()
-                && permit.covers_world_actions(self.authorization.as_deref(), timeline),
-        )
+        Ok(listed.is_some())
     }
 
     /// The claim of the key once its exact retry is checked, or else the claim

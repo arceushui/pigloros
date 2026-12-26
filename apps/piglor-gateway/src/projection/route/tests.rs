@@ -7,17 +7,25 @@ use axum::{
     http::{header, HeaderMap, Request},
     Router,
 };
-use pos_core::{decision_previews_timeline, CanonicalBytes, EventId, Hash, Seq, State};
+use pos_core::{
+    decision_previews_timeline, CanonicalBytes, ErasureRecoveryLimitsV1, EventId, Hash, Seq, State,
+};
+use pos_runtime::ErasureExecutionHostV1;
 use pos_state::ProjectedEventV1;
+use pos_store::StoreConfig;
 use tower::ServiceExt;
 
 use super::*;
 use crate::{
     decision_preview::tests::Served,
     executor::decision_preview::tests::ACTOR,
+    mode_profile::{test_bound_host, GatewayModeProfileIdV1},
     operation::ACTOR_ENTITY_HEADER,
     projection::{
-        tests::{bodies, freeze, must, root_with, served_granting},
+        tests::{
+            bodies, entity_root_of, freeze, must, observation_at, root_holding, root_with,
+            served_granting,
+        },
         ProjectionV1,
     },
     GatewayError, GatewayOperationV1,
@@ -99,6 +107,16 @@ fn entity_ids(page: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// How many entries of `page` carry a `value` or a `state_digest`.
+fn digest_or_value(page: &Value) -> usize {
+    page["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry.get("value").is_some() || entry.get("state_digest").is_some())
+        .count()
+}
+
 /// `bodies` as sorted ULID text.
 fn sorted_text(bodies: &[pos_core::EntityId]) -> Vec<String> {
     let mut text = bodies.iter().map(ToString::to_string).collect::<Vec<_>>();
@@ -158,6 +176,7 @@ async fn world_entries_page_by_cursor_and_survive_another_root() {
     assert_eq!(entry["owner"], PROJECTION_OWNER);
     assert_eq!(entry["state_schema_id"], PROJECTION_STATE_SCHEMA_ID);
     assert!(entry["value"]["tick"].is_u64());
+    assert_eq!(entry["state_digest"].as_str().map(str::len), Some(64));
     let cursor = first["next_cursor"].as_str().unwrap_or_default().to_owned();
     let last = first["entries"][1]["entity_id"]
         .as_str()
@@ -195,10 +214,18 @@ async fn a_cut_below_the_head_folds_its_prefix() {
 async fn a_principal_without_the_submit_grant_sees_withheld_values() {
     let directory = must(tempfile::tempdir());
     let served = reading(&directory).await;
-    let timeline = root_with(&served.gateway, &bodies(2)).await;
+    let bodies = bodies(2);
+    let timeline = root_with(&served.gateway, &bodies).await;
     let page = page_of(&served, timeline, "").await;
-    assert_eq!(page["entries"][0].get("value"), None);
-    assert_eq!(page["entries"][1].get("value"), None);
+    assert_eq!(entity_ids(&page), sorted_text(&bodies));
+    assert_eq!(digest_or_value(&page), 0);
+    let digest = projection_withheld_provenance_digest_v1(
+        timeline,
+        Seq::from_u64(2),
+        PROJECTION_OWNER,
+        &entity_root_of(&bodies),
+    );
+    assert_eq!(page["provenance"]["digest"], hash_hex(&digest));
     let withheld = json!([
         {"member": "/entries/0/value", "reason": "unauthorized"},
         {"member": "/entries/1/value", "reason": "unauthorized"},
@@ -224,6 +251,8 @@ async fn a_page_stops_before_the_sixty_fifth_withheld_member() {
     );
     let cursor = first["next_cursor"].as_str().unwrap_or_default();
     let second = page_of(&served, timeline, &format!("?cursor={cursor}")).await;
+    assert_eq!(second["provenance"], first["provenance"]);
+    assert_eq!(digest_or_value(&first) + digest_or_value(&second), 0);
     assert_eq!(entity_ids(&second).len(), 1);
     assert_eq!(second["next_cursor"], Value::Null);
     stop(&served).await;
@@ -505,7 +534,7 @@ fn the_cursor_names_the_cut_and_the_last_entity() {
 }
 
 #[tokio::test]
-async fn the_provenance_digest_does_not_depend_on_the_filter() {
+async fn the_provenance_digest_covers_only_what_is_shown() {
     let directory = must(tempfile::tempdir());
     let served = seeing(&directory).await;
     let mode = must(
@@ -518,9 +547,10 @@ async fn the_provenance_digest_does_not_depend_on_the_filter() {
         entries: entries_of(1),
         more_remain: false,
         state_root: Hash::from_bytes([3; 32]),
+        entity_root: Hash::from_bytes([4; 32]),
     };
     let timeline = TimelineId::new();
-    let digests = [true, false].map(|values_shown| {
+    let [shown, withheld] = [true, false].map(|values_shown| {
         let view = ProjectionV1 {
             timeline_id: timeline,
             at_seq: Seq::from_u64(1),
@@ -529,16 +559,145 @@ async fn the_provenance_digest_does_not_depend_on_the_filter() {
             values_shown,
             mode: mode.clone(),
         };
-        projection_json(&view, MAX_ENTRY_BYTES)["provenance"]["digest"].clone()
+        projection_json(&view, MAX_ENTRY_BYTES)
     });
-    assert_eq!(digests[0], digests[1]);
-    let expected = projection_provenance_digest_v1(
+    let of_states = projection_provenance_digest_v1(
         timeline,
         Seq::from_u64(1),
         PROJECTION_OWNER,
         &page.state_root,
     );
-    assert_eq!(digests[0], hash_hex(&expected));
+    assert_eq!(shown["provenance"]["digest"], hash_hex(&of_states));
+    let of_entities = projection_withheld_provenance_digest_v1(
+        timeline,
+        Seq::from_u64(1),
+        PROJECTION_OWNER,
+        &page.entity_root,
+    );
+    assert_eq!(withheld["provenance"]["digest"], hash_hex(&of_entities));
+    assert_eq!(
+        shown["entries"][0]["state_digest"],
+        hash_hex(&page.entries[0].state_digest)
+    );
+    assert_eq!(digest_or_value(&withheld), 0);
     stop(&served).await;
     drop(served);
+}
+
+/// Two fresh stores of each kind, the `SQLite` ones under `directory`.
+fn store_pairs(directory: &tempfile::TempDir) -> [[StoreConfig; 2]; 2] {
+    let sqlite = |name: &str| StoreConfig::Sqlite {
+        path: directory.path().join(name).to_string_lossy().into_owned(),
+    };
+    [
+        [StoreConfig::Memory, StoreConfig::Memory],
+        [sqlite("one.db"), sqlite("two.db")],
+    ]
+}
+
+/// A harness Gateway over `config` whose root `timeline` holds one
+/// observation of each of `bodies`, at `pos_x`.
+async fn observing(
+    config: StoreConfig,
+    timeline: TimelineId,
+    bodies: &[pos_core::EntityId],
+    pos_x: f32,
+) -> Gateway {
+    let mut host = must(ErasureExecutionHostV1::open_verified_empty(
+        config,
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    ));
+    drop(test_bound_host(&mut host, GatewayModeProfileIdV1::Local));
+    let gateway = must(Gateway::unprotected_for_harness(host));
+    let drafts = (1..)
+        .zip(bodies)
+        .map(|(tick, body)| observation_at(*body, tick, pos_x))
+        .collect();
+    root_holding(&gateway, timeline, drafts).await;
+    gateway
+}
+
+/// The head cut of `timeline`, at most `limit` entries after `after`.
+async fn head_page(
+    gateway: &Gateway,
+    timeline: TimelineId,
+    after: Option<pos_core::EntityId>,
+    limit: usize,
+) -> ProjectionV1 {
+    let permit = must(
+        gateway
+            .authorize_operation(
+                GatewayOperationV1::READ_PROJECTION,
+                None,
+                Some(timeline),
+                None,
+            )
+            .await,
+    );
+    let request = ProjectionRequestV1 {
+        timeline_id: timeline,
+        at_seq: None,
+        after,
+        limit: must(ProjectionPageLimitV1::from_entry_count_v1(limit).ok_or("limit")),
+    };
+    must(gateway.read_projection(permit, request).await)
+}
+
+/// The resource of the whole head cut, with its values shown or withheld.
+async fn whole_json(gateway: &Gateway, timeline: TimelineId, values_shown: bool) -> Value {
+    let mut view = head_page(gateway, timeline, None, 100).await;
+    view.values_shown = values_shown;
+    projection_json(&view, MAX_ENTRY_BYTES)
+}
+
+#[tokio::test]
+async fn a_hidden_value_never_changes_a_withheld_answer_on_either_store() {
+    let directory = must(tempfile::tempdir());
+    let (timeline, bodies) = (TimelineId::new(), bodies(3));
+    for [one, two] in store_pairs(&directory) {
+        let first = observing(one, timeline, &bodies, 1.0).await;
+        let second = observing(two, timeline, &bodies, 2.0).await;
+        let shown = [
+            whole_json(&first, timeline, true).await,
+            whole_json(&second, timeline, true).await,
+        ];
+        assert_ne!(
+            shown[0]["entries"][0]["value"]["pos_x"],
+            shown[1]["entries"][0]["value"]["pos_x"]
+        );
+        assert_ne!(shown[0]["provenance"], shown[1]["provenance"]);
+        let withheld = whole_json(&first, timeline, false).await;
+        assert_eq!(withheld, whole_json(&second, timeline, false).await);
+        assert_eq!(entity_ids(&withheld), sorted_text(&bodies));
+        assert_eq!(digest_or_value(&withheld), 0);
+        must(first.shutdown().await);
+        must(second.shutdown().await);
+        drop((first, second));
+    }
+}
+
+#[tokio::test]
+async fn every_page_and_limit_agrees_with_the_whole_cut_on_either_store() {
+    let directory = must(tempfile::tempdir());
+    let (timeline, bodies) = (TimelineId::new(), bodies(3));
+    for [config, _] in store_pairs(&directory) {
+        let gateway = observing(config, timeline, &bodies, 1.0).await;
+        for values_shown in [true, false] {
+            let whole = whole_json(&gateway, timeline, values_shown).await;
+            for limit in [1, 2] {
+                let (mut after, mut entries) = (None, Vec::new());
+                for _ in 0..bodies.len().div_ceil(limit) {
+                    let mut view = head_page(&gateway, timeline, after, limit).await;
+                    after = view.page.entries.last().map(|entry| entry.entity_id);
+                    view.values_shown = values_shown;
+                    let page = projection_json(&view, MAX_ENTRY_BYTES);
+                    assert_eq!(page["provenance"], whole["provenance"]);
+                    entries.extend(page["entries"].as_array().cloned().unwrap_or_default());
+                }
+                assert_eq!(whole["entries"], Value::Array(entries));
+            }
+        }
+        must(gateway.shutdown().await);
+        drop(gateway);
+    }
 }
