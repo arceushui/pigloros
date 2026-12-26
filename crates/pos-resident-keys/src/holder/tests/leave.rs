@@ -10,7 +10,8 @@ fn no_change_is_written_to_a_file_older_than_the_store_says() -> TestResult {
     let other = recovery_key(9)?.public_key();
     for backup in [false, true] {
         let state = state()?;
-        let mut holder = created(&state, backup)?;
+        drop(created(&state, backup)?);
+        let mut holder = ResidentKeyHolder::open(config(&state), file_key())?;
         let facts = holder.facts();
         let newer = [noted(facts.file_id, facts.number + 1)];
         let mut store = store_with(Vec::new());
