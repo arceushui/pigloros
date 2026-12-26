@@ -506,17 +506,18 @@ static EXPERIMENT_SOURCE: OutputPolicySourceDescriptorV1 = OutputPolicySourceDes
 impl OutputPolicySourceV1 {
     /// Return the complete native data compiled into this source.
     fn descriptor(self) -> &'static OutputPolicySourceDescriptorV1 {
-        match self {
-            Self::Generated => &GENERATED_SOURCE,
-            Self::Gateway => &GATEWAY_SOURCE,
-            Self::World => &WORLD_SOURCE,
-            Self::RuleAgent => &RULE_AGENT_SOURCE,
-            Self::Agent => &AGENT_SOURCE,
-            Self::SyntheticObservation => &SYNTHETIC_OBSERVATION_SOURCE,
-            Self::Society => &SOCIETY_SOURCE,
-            Self::SocietyAreas => &SOCIETY_AREAS_SOURCE,
-            Self::Experiment => &EXPERIMENT_SOURCE,
-        }
+        // In the declaration order of the enum.
+        [
+            &GENERATED_SOURCE,
+            &GATEWAY_SOURCE,
+            &WORLD_SOURCE,
+            &RULE_AGENT_SOURCE,
+            &AGENT_SOURCE,
+            &SYNTHETIC_OBSERVATION_SOURCE,
+            &SOCIETY_SOURCE,
+            &SOCIETY_AREAS_SOURCE,
+            &EXPERIMENT_SOURCE,
+        ][self as usize]
     }
 
     fn installed_plugin(self, plugin_name: &str) -> Option<&'static InstalledPluginV1> {
