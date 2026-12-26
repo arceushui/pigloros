@@ -8,10 +8,10 @@ use pos_core::{
     EventId, Hash, ResidentDestructionReasonV1, ResidentEndCauseV1, ResidentEndedGrantV1,
     ResidentErasureClassV1, ResidentErasureIdentityV1, ResidentFileNoteV1, ResidentGrantRefV1,
     ResidentGrantStandingV1, ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyRowV1,
-    ResidentKeyStateV1, ResidentKeyStoreErrorV1, ResidentLoggedErasureV1, ResidentNotedFileV1,
-    ResidentRepeatNoteV1, ResidentRepeatV1, ResidentRetentionEndV1, ResidentRoleV1,
-    ResidentStartActionsV1, ResidentStartFactsV1, ResidentStoredErasureV1, ResidentWithdrawnV1,
-    TimelineId, WallTime,
+    ResidentKeyStateV1, ResidentKeyStoreErrorV1, ResidentLogGrantV1, ResidentLoggedErasureV1,
+    ResidentNotedFileV1, ResidentRepeatNoteV1, ResidentRepeatV1, ResidentRetentionEndV1,
+    ResidentRoleV1, ResidentStartActionsV1, ResidentStartFactsV1, ResidentStartQueryV1,
+    ResidentStoredErasureV1, ResidentWithdrawnV1, TimelineId, WallTime,
 };
 use ulid::Ulid;
 
@@ -253,6 +253,13 @@ fn file_note() -> ResidentFileNoteV1 {
     }
 }
 
+const fn log_grant() -> ResidentLogGrantV1 {
+    ResidentLogGrantV1 {
+        grant: grant(),
+        digest: DIGEST,
+    }
+}
+
 const FILE_FORM: &str =
     "ResidentFileNoteV1 { number: Some(3), logged_erasures: 1, logged_grants: 1, .. }";
 
@@ -285,6 +292,8 @@ fn the_debug_form_of_a_record_shows_no_key_id_person_or_room() {
             "ResidentRetentionEndV1 { keys: 2, .. }",
         ),
         (format!("{:?}", file_note()), FILE_FORM),
+        (format!("{:?}", grant()), "ResidentGrantRefV1 { .. }"),
+        (format!("{:?}", log_grant()), "ResidentLogGrantV1 { .. }"),
     ] {
         assert_eq!(shown, expected);
     }
@@ -311,6 +320,24 @@ fn the_debug_form_of_a_destruction_reason_names_only_its_kind() {
         ),
     ] {
         assert_eq!(format!("{reason:?}"), expected);
+    }
+}
+
+#[test]
+fn the_debug_form_of_a_start_query_shows_no_id_or_digest() {
+    for (principal_grant, named) in [(Some(DIGEST), "true"), (None, "false")] {
+        let query = ResidentStartQueryV1 {
+            holder: ResidentHolderV1::Gateway,
+            log_grants: vec![log_grant(); 2],
+            principal_grant,
+        };
+        assert_eq!(
+            format!("{query:?}"),
+            format!(
+                "ResidentStartQueryV1 {{ holder: Gateway, log_grants: 2, \
+                 principal_grant: {named}, .. }}"
+            )
+        );
     }
 }
 

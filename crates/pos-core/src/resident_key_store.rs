@@ -191,10 +191,19 @@ impl ResidentErasureClassV1 {
 }
 
 /// The Event reference of a grant.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct ResidentGrantRefV1 {
     pub timeline: TimelineId,
     pub event: EventId,
+}
+
+/// The debug form names no Timeline and no Event.
+impl fmt::Debug for ResidentGrantRefV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResidentGrantRefV1")
+            .finish_non_exhaustive()
+    }
 }
 
 /// What a key is assigned to.
@@ -528,10 +537,19 @@ impl fmt::Debug for ResidentRetentionEndV1 {
 }
 
 /// A grant that the deletion log names.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct ResidentLogGrantV1 {
     pub grant: ResidentGrantRefV1,
     pub digest: Hash,
+}
+
+/// The debug form names no grant and no digest.
+impl fmt::Debug for ResidentLogGrantV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResidentLogGrantV1")
+            .finish_non_exhaustive()
+    }
 }
 
 /// How the store holds a grant that the log names.
@@ -545,12 +563,24 @@ pub enum ResidentGrantStandingV1 {
 }
 
 /// What a start check asks the store.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct ResidentStartQueryV1 {
     pub holder: ResidentHolderV1,
     pub log_grants: Vec<ResidentLogGrantV1>,
     /// The Local Principal's root grant, if the host has one.
     pub principal_grant: Option<Hash>,
+}
+
+/// The debug form counts the grants and shows no id or digest.
+impl fmt::Debug for ResidentStartQueryV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResidentStartQueryV1")
+            .field("holder", &self.holder)
+            .field("log_grants", &self.log_grants.len())
+            .field("principal_grant", &self.principal_grant.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// What the store knows for the start check of one holder's key file.

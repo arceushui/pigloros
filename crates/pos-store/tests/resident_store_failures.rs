@@ -234,6 +234,13 @@ fn a_change_of_a_row_is_all_or_nothing() -> TestResult {
             end_retention,
             Unavailable,
         ),
+        // The rows and the highest time are written before this one.
+        (
+            as_assigned,
+            Damage::NoWrite(RETENTION_ENDING),
+            end_retention,
+            Unavailable,
+        ),
     ])
 }
 
