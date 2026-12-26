@@ -565,7 +565,11 @@ mod coverage_tests {
         let table_bytes =
             pos_conformance::draft_execution_profile_bytes_v1("deterministic-air-gapped-v1")
                 .test_ok();
-        pos_runtime::install_test_host_execution_profile_v1("live-local-v1", table_bytes.clone());
+        pos_runtime::install_test_host_execution_profile_v1(
+            "live-local-v1",
+            pos_conformance::DeploymentScopeV1::Local,
+            table_bytes.clone(),
+        );
         let configuration = CountedGatewayConfiguration::new(vec![EntityId::new()]);
         let mut registry = PluginRegistry::new().without_erasure_gate();
         registry

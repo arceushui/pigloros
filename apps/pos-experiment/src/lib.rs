@@ -6602,7 +6602,11 @@ pub mod tests {
         world: &pos_plugin_world::WorldPlugin,
         profile_bytes: Vec<u8>,
     ) -> pos_runtime::OutputPolicyBindingV1 {
-        pos_runtime::install_test_host_execution_profile_v1("live-local-v1", profile_bytes);
+        pos_runtime::install_test_host_execution_profile_v1(
+            "live-local-v1",
+            pos_conformance::DeploymentScopeV1::Local,
+            profile_bytes,
+        );
         pos_runtime::OutputPolicyBindingV1::from_source(
             world,
             pos_runtime::OutputPolicySourceV1::World,
