@@ -57,7 +57,7 @@ use crate::executor::counterfactual::{
     },
     member_steps::{snapshot::DryRunSnapshotV1, MemberHostInputsV1},
     plan_rebuild::{
-        tests::{installed, store_file, Fixture},
+        tests::{installed, store_file, Change, Fixture},
         ResumeRefusalV1,
     },
     records::{
@@ -314,16 +314,14 @@ fn participant(id: u128, kind: RoomParticipantKindV1) -> RoomParticipantV1 {
     }
 }
 
-/// One claim of `request` committed over a new host on `store`, with the
-/// inputs its member is admitted under.
-fn committed_claim(
-    store: StoreConfig,
-    participants: Vec<RoomParticipantV1>,
-) -> (Fixture, AdmittedInputsV1) {
-    let sources = Sources::of(fork_host(store), participants);
+/// One claim of `request` naming `consent_refs`, committed over `sources`,
+/// with the inputs its member is admitted under.
+fn committed_claim(sources: Sources, consent_refs: ConsentRefsV1) -> (Fixture, AdmittedInputsV1) {
     let mut admitted = installed(&sources);
     real_bindings(&mut admitted);
-    let fixture = Fixture::on(sources, request(), ReplayClaimV1::Exact, &[real_bindings]);
+    let claim = ReplayClaimV1::Exact;
+    let changes: &[Change] = &[real_bindings];
+    let fixture = Fixture::consenting(sources, request(), claim, changes, consent_refs);
     (fixture, admitted)
 }
 
@@ -345,35 +343,52 @@ async fn served(path: &str) -> TestResult<(Gateway, Router, Value)> {
     Ok((gateway, app, session))
 }
 
+/// The room and grant consents a session of the store at `path` lists, and the
+/// reference its grant consent is revoked with.
+async fn session_consents(path: &str) -> TestResult<(ConsentRefsV1, Value)> {
+    let (gateway, app, session) = served(path).await?;
+    drop(app);
+    must(gateway.shutdown().await);
+    drop(gateway);
+    let consent_ref = |index: usize| session["consents"][index]["consent_ref"].clone();
+    let consent = |index: usize| -> TestResult<Ulid> {
+        let text = consent_ref(index);
+        Ok(Ulid::from_string(text.as_str().ok_or("no consent")?)?)
+    };
+    let consent_refs = ConsentRefsV1 {
+        room: consent(0)?,
+        grant: consent(1)?,
+    };
+    Ok((consent_refs, consent_ref(1)))
+}
+
 async fn lab_of(participants: Vec<RoomParticipantV1>) -> TestResult<Lab> {
     let (directory, path) = store_file();
     let store = StoreConfig::Sqlite { path: path.clone() };
-    let (fixture, admitted) = committed_claim(store, participants);
+    let mut sources = Sources::of(fork_host(store.clone()), participants);
+    // The claim names the consents of the store's own session, so the store is
+    // provisioned and served before the claim is committed.
+    sources.host = fork_host(StoreConfig::Memory);
+    provision_consented(&path, &actor_provision()?)?;
+    let (consent_refs, consent_ref) = session_consents(&path).await?;
+    let mode =
+        crate::mode_profile::test_binding(crate::mode_profile::GatewayModeProfileIdV1::Local, []);
+    sources.host = crate::mode_profile::test_attach_host(fork_host(store), &mode);
+    let (fixture, admitted) = committed_claim(sources, consent_refs);
     let Fixture {
         sources,
         committed,
         entity: claim_entity,
     } = fixture;
     drop(sources);
-    provision_consented(&path, &actor_provision()?)?;
-    let (gateway, app, session) = served(&path).await?;
-    let consent_ref = |index: usize| session["consents"][index]["consent_ref"].clone();
-    let consent = |index: usize| -> TestResult<Ulid> {
-        let text = consent_ref(index);
-        Ok(Ulid::from_string(text.as_str().ok_or("no consent")?)?)
-    };
-    let mut record = committed.claim;
-    record.consent_refs = ConsentRefsV1 {
-        room: consent(0)?,
-        grant: consent(1)?,
-    };
+    let (gateway, app, _) = served(&path).await?;
     Ok(Lab {
         claim: Arc::new(StoredClaimV1 {
             claim_event_id: committed.claim_event_id,
             entity: claim_entity,
-            record,
+            record: committed.claim,
         }),
-        consent_ref: consent_ref(1),
+        consent_ref,
         gateway,
         app,
         admitted,
@@ -386,7 +401,13 @@ async fn lab_of(participants: Vec<RoomParticipantV1>) -> TestResult<Lab> {
 /// are pinned in the Gateway, so it serves no session to revoke them in.
 fn memory_lab() -> TestResult<Lab> {
     let participants = vec![participant(ENTITY, RoomParticipantKindV1::Persona)];
-    let (fixture, admitted) = committed_claim(StoreConfig::Memory, participants);
+    let sources = Sources::of(fork_host(StoreConfig::Memory), participants);
+    // The consents `pinned_consented` holds.
+    let consent_refs = ConsentRefsV1 {
+        room: Ulid::from(21_u128),
+        grant: Ulid::from(22_u128),
+    };
+    let (fixture, admitted) = committed_claim(sources, consent_refs);
     let Fixture {
         sources,
         committed,
