@@ -2,11 +2,13 @@ use std::time::Instant;
 
 use pos_conformance::counterfactual::plan::{PlanExecutionProfileRefV1, PlanTrustPolicyRefV1};
 use pos_conformance::{ReplayClaimV1, UnknownEdgePolicyV1};
+use pos_core::counterfactual_store::test_fixtures::{hash, SeededFactualTickV1};
 use pos_core::{
-    counterfactual_requests_timeline, CanonicalBytes, EntityId, Event, EventDraft, EventReadBounds,
-    Kind, SeqRange,
+    counterfactual_requests_timeline, CanonicalBytes, DependencyNodeCoordinateV1,
+    DependencyNodeRecordV1, EntityId, Event, EventDraft, EventReadBounds, Kind,
+    RecordedDependencyClassV1, RecordedNodeOriginV1, SeqRange, TickDependencyRecordV1,
 };
-use pos_store::StoreConfig;
+use pos_store::{sqlite::SqliteStore, StoreConfig};
 use ulid::Ulid;
 
 use super::*;
@@ -14,7 +16,7 @@ use crate::executor::counterfactual::{
     commit::{
         commit_request, request_entity,
         sources::{
-            tests::{must, parent, Sources},
+            tests::{must, open_host, parent, Sources},
             RoomSourcesV1,
         },
         CommitCommandV1, CommitErrorV1, CommitInputsV1, CommitLimitsV1, CommitRequestV1,
@@ -103,12 +105,77 @@ impl CommitInputsV1 for Inputs<'_> {
         let sources = must(load_commit_sources(host, &self.room, cut));
         let mut admitted = self.admitted.clone();
         admitted.bindings = sources.bind(cut, admitted.bindings);
+        admitted.bindings.parent_cut_tick = host_cut_tick(host, cut);
         admitted.room = self.room.clone();
         for change in self.changes {
             change(&mut admitted);
         }
         Ok(admitted)
     }
+}
+
+/// The Tick the parent cut `cut` ends.
+fn host_cut_tick(host: &mut ErasureExecutionHostV1, cut: &ParentCutV1) -> u64 {
+    let timeline = TimelineId::from_ulid(cut.timeline_id);
+    let seq = Seq::from_u64(cut.seq);
+    match must(host.read_fenced(|reads| reads.cut_tick_at(timeline, seq))) {
+        FactualCutV1::Boundary { cut_tick } | FactualCutV1::MidTick { cut_tick, .. } => cut_tick,
+    }
+}
+
+/// A committed factual Tick of one step node over the parent's two Events.
+fn factual_tick(tick: u64) -> SeededFactualTickV1 {
+    let owner = "factual".to_owned();
+    let coordinate = DependencyNodeCoordinateV1::try_new(tick, 0, owner, 0, 40, hash(1));
+    let step = must(DependencyNodeRecordV1::try_new(
+        must(coordinate),
+        RecordedDependencyClassV1::EndogenousRecomputed,
+        RecordedNodeOriginV1::Committed,
+        Vec::new(),
+        hash(2),
+    ));
+    let origin = RecordedNodeOriginV1::Committed;
+    SeededFactualTickV1 {
+        record: must(TickDependencyRecordV1::try_new(
+            tick,
+            origin,
+            vec![step],
+            Vec::new(),
+        )),
+        first_seq: Seq::from_u64(1),
+        last_seq: Seq::from_u64(2),
+        event_nodes: Vec::new(),
+    }
+}
+
+/// Run `work` on the `SQLite` file at `path` while the host of `sources` is
+/// closed, then open it again with `open`.
+pub fn while_closed(
+    sources: &mut Sources,
+    path: &str,
+    open: fn(StoreConfig) -> ErasureExecutionHostV1,
+    work: impl FnOnce(&str),
+) {
+    sources.host = open(StoreConfig::Memory);
+    work(path);
+    sources.host = open(StoreConfig::Sqlite {
+        path: path.to_owned(),
+    });
+}
+
+/// Record the factual Tick `tick` in the `SQLite` file at `path`.
+pub fn seed_tick(path: &str, tick: u64) {
+    let mut file = must(SqliteStore::open(path));
+    must(file.seed_factual_prefix(parent(), &[factual_tick(tick)]));
+}
+
+/// A temporary directory and the path of a store file in it.
+#[must_use]
+pub fn store_file() -> (tempfile::TempDir, String) {
+    let directory = must(tempfile::tempdir());
+    let path = directory.path().join("rebuild.db");
+    let text = must(path.to_str().ok_or("temporary path is not UTF-8")).to_owned();
+    (directory, text)
 }
 
 fn intervention(value_micro: i64) -> InterventionRequestV1 {
@@ -342,8 +409,10 @@ fn chain(events: &[Event]) -> [u8; 32] {
     })
 }
 
-fn assert_fork_rebuild(config: StoreConfig) {
-    let mut fixture = Fixture::over(config, fork_request(), ReplayClaimV1::StructuralOnly);
+/// The plan rebuilds over `sources`, whose parent cut ends the Tick `cut_tick`.
+fn assert_fork_rebuild(sources: Sources, cut_tick: u64) {
+    let claim = ReplayClaimV1::StructuralOnly;
+    let mut fixture = Fixture::on(sources, fork_request(), claim, &[]);
     let events = advance_parent(&mut fixture.sources.host);
     assert_eq!(events.len(), 3);
     let cut_digest = chain(&events[..2]);
@@ -355,8 +424,8 @@ fn assert_fork_rebuild(config: StoreConfig) {
         fixture.sources.room.room_id.to_string()
     );
     assert_eq!(rebuilt.plan.room_digest, fixture.sources.descriptor_hash);
-    // Ticks 5 to 14 follow the cut Tick 4 over the horizon of 10.
-    assert_eq!(rebuilt.plan.horizon_tick, 14);
+    assert_eq!(rebuilt.plan.parent_cut_tick, cut_tick);
+    assert_eq!(rebuilt.plan.horizon_tick, cut_tick + 10);
     assert_eq!(rebuilt.plan.parent_cut_digest, cut_digest);
     assert_eq!(
         rebuilt.provenance,
@@ -407,12 +476,98 @@ fn binding_the_sources_replaces_every_value_the_room_and_cut_fix() {
 
 #[test]
 fn a_fork_rebuilds_the_plan_the_commit_stored() {
-    assert_fork_rebuild(StoreConfig::Memory);
+    assert_fork_rebuild(Sources::over(StoreConfig::Memory), 0);
 }
 
 #[test]
 fn a_fork_rebuilds_the_plan_the_commit_stored_over_sqlite() {
-    assert_fork_rebuild(StoreConfig::SqliteInMemory);
+    assert_fork_rebuild(Sources::over(StoreConfig::SqliteInMemory), 0);
+}
+
+#[test]
+fn the_cut_tick_is_read_from_the_parent() {
+    let (_directory, path) = store_file();
+    let mut sources = Sources::over(StoreConfig::Sqlite { path: path.clone() });
+    while_closed(&mut sources, &path, open_host, |file| seed_tick(file, 7));
+    assert_fork_rebuild(sources, 7);
+}
+
+#[test]
+fn a_cut_that_ends_no_tick_or_cannot_be_read_is_refused() {
+    let (_directory, path) = store_file();
+    let sources = Sources::over(StoreConfig::Sqlite { path: path.clone() });
+    let mut request = fork_request();
+    if let CommitRequestV1::Fork(fork) = &mut request {
+        fork.parent_cut.seq = 1;
+    }
+    let claim = ReplayClaimV1::StructuralOnly;
+    let mut fixture = Fixture::on(sources, request, claim, &[]);
+    while_closed(&mut fixture.sources, &path, open_host, |file| {
+        seed_tick(file, 7);
+    });
+    assert_eq!(
+        fixture.refused(0, &[]),
+        PlanRebuildErrorV1::Answer(INTERNAL)
+    );
+
+    while_closed(&mut fixture.sources, &path, open_host, |file| {
+        let statements = "PRAGMA ignore_check_constraints = ON;
+             DROP TRIGGER counterfactual_dependency_commit_ranges_immutable;
+             UPDATE counterfactual_dependency_commit_ranges SET tick = -1;";
+        let connection = must(rusqlite::Connection::open(file));
+        must(connection.execute_batch(statements));
+    });
+    assert_eq!(
+        fixture.refused(0, &[]),
+        PlanRebuildErrorV1::Host(ErasureHostErrorV1::AdapterFailure)
+    );
+}
+
+#[test]
+fn each_refused_read_of_a_committed_member_has_its_answer() {
+    let deleted = ResumeRefusalV1::Claim(ClaimEndV1::InputDeleted);
+    assert_eq!(read_answer(WriteRefusalV1::Erased), deleted);
+    assert_eq!(read_answer(WriteRefusalV1::Stale), ResumeRefusalV1::Stale);
+    assert_eq!(
+        read_answer(WriteRefusalV1::Refused),
+        ResumeRefusalV1::Unread
+    );
+
+    let busy = ConsentAuthorityErrorV1::Busy;
+    assert_eq!(authority_answer(busy), ResumeRefusalV1::Unread);
+    for fenced in [
+        ConsentAuthorityErrorV1::LeaseFenced,
+        ConsentAuthorityErrorV1::Quarantined,
+    ] {
+        assert_eq!(authority_answer(fenced), ResumeRefusalV1::Held);
+    }
+
+    let stale = ErasureHostErrorV1::ModeBindingStale;
+    let rooms = [
+        (RoomSourcesErrorV1::NotFound, CORRUPT),
+        (RoomSourcesErrorV1::Unreadable, CORRUPT),
+        (
+            RoomSourcesErrorV1::Host(ErasureHostErrorV1::AccessFrozen),
+            ResumeRefusalV1::Unread,
+        ),
+        (RoomSourcesErrorV1::Host(stale), ResumeRefusalV1::Stale),
+        (RoomSourcesErrorV1::Authority(busy), ResumeRefusalV1::Unread),
+    ];
+    for (error, expected) in rooms {
+        assert_eq!(room_resume(error), expected);
+    }
+
+    let contents = [
+        (
+            PlanRebuildErrorV1::Answer(INTERNAL),
+            ResumeRefusalV1::Member(INTERNAL),
+        ),
+        (PlanRebuildErrorV1::Host(stale), ResumeRefusalV1::Stale),
+        (PlanRebuildErrorV1::Authority(busy), ResumeRefusalV1::Unread),
+    ];
+    for (error, expected) in contents {
+        assert_eq!(content_resume(error), expected);
+    }
 }
 
 #[test]

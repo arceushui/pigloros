@@ -386,6 +386,16 @@ pub struct RecomputationFrontierBytesV1 {
     plan_digest: Hash,
     parent_cut_digest: Hash,
     dependency_graph_digest: Hash,
+    suffix_binding: Option<FrontierSuffixBindingV1>,
+}
+
+/// The `RCF1` fields past the node lists that a resumed Fork reads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FrontierSuffixBindingV1 {
+    /// Field 13: the last Tick of the endogenous suffix.
+    pub endogenous_suffix_end_tick: u64,
+    /// Field 15: the provenance digest the generation was admitted with.
+    pub provenance_digest: Hash,
 }
 
 impl RecomputationFrontierBytesV1 {
@@ -399,14 +409,17 @@ impl RecomputationFrontierBytesV1 {
     /// `DigestMismatch` when the trailing frontier digest is wrong.
     pub fn try_from_canonical(bytes: Vec<u8>) -> Result<Self, CounterfactualStoreErrorV1> {
         let (fields, digest) = FRONTIER_FRAMING.verify(&bytes)?;
+        let mut cursor = CborCursor::new(fields);
         let [plan_digest, parent_cut_digest, dependency_graph_digest] =
-            frontier_header(fields).or(Err(CounterfactualStoreErrorV1::InvalidEncoding))?;
+            frontier_header(&mut cursor).or(Err(CounterfactualStoreErrorV1::InvalidEncoding))?;
+        let suffix_binding = read_suffix_binding(&mut cursor).ok();
         Ok(Self {
             bytes,
             digest,
             plan_digest,
             parent_cut_digest,
             dependency_graph_digest,
+            suffix_binding,
         })
     }
 
@@ -439,14 +452,56 @@ impl RecomputationFrontierBytesV1 {
     pub const fn dependency_graph_digest(&self) -> Hash {
         self.dependency_graph_digest
     }
+
+    /// Return the suffix end Tick (field 13) and provenance digest (field 15),
+    /// or `None` when a field up to field 15 does not decode.
+    #[must_use]
+    pub const fn suffix_binding(&self) -> Option<FrontierSuffixBindingV1> {
+        self.suffix_binding
+    }
 }
 
-fn frontier_header(fields: &[u8]) -> Result<[Hash; 3], CborReadError> {
-    let mut cursor = CborCursor::new(fields);
-    read_id(&mut cursor)?;
-    let plan_digest = read_hash(&mut cursor)?;
-    let parent_cut_digest = read_hash(&mut cursor)?;
-    read_hash(&mut cursor).map(|graph| [plan_digest, parent_cut_digest, graph])
+fn frontier_header(cursor: &mut CborCursor<'_>) -> Result<[Hash; 3], CborReadError> {
+    read_id(cursor)?;
+    let plan_digest = read_hash(cursor)?;
+    let parent_cut_digest = read_hash(cursor)?;
+    read_hash(cursor).map(|graph| [plan_digest, parent_cut_digest, graph])
+}
+
+/// Read fields 13 and 15, which follow the header.
+fn read_suffix_binding(
+    cursor: &mut CborCursor<'_>,
+) -> Result<FrontierSuffixBindingV1, CborReadError> {
+    // Fields 6 and 7 are lists of nodes, and field 8 the owner frontiers,
+    // each of which holds a list of digests.
+    for depth in [2, 2, 3] {
+        skip_item(cursor, depth)?;
+    }
+    // Fields 9 to 11 are integers.
+    for _ in 9..=11 {
+        skip_item(cursor, 0)?;
+    }
+    skip_unknown_edges(cursor)?;
+    let endogenous_suffix_end_tick = read_unsigned(cursor)?;
+    read_hash(cursor)?;
+    read_hash(cursor).map(|provenance_digest| FrontierSuffixBindingV1 {
+        endogenous_suffix_end_tick,
+        provenance_digest,
+    })
+}
+
+/// Skip field 12, a list of pairs of a node and a digest or null.
+fn skip_unknown_edges(cursor: &mut CborCursor<'_>) -> Result<(), CborReadError> {
+    let pairs = cursor.head(4)?;
+    (0..pairs).try_for_each(|_| {
+        cursor.fixed(&[0x82])?;
+        skip_item(cursor, 1)?;
+        if cursor.consume_if(0xf6) {
+            Ok(())
+        } else {
+            skip_item(cursor, 0)
+        }
+    })
 }
 
 /// Exact `SIV1` bytes whose framing, size, self-digest, header fields, and

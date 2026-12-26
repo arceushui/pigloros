@@ -145,12 +145,16 @@ fn frontier_of(cut: [u8; 32]) -> Vec<u8> {
 /// The invalidation that commits generation 1 of `child`.
 #[must_use]
 pub fn invalidation(child: TimelineId) -> CounterfactualInvalidationCommandV1 {
-    let frontier = must(RecomputationFrontierBytesV1::try_from_canonical(
-        frontier_bytes(),
-    ));
+    invalidation_of(child, frontier_bytes())
+}
+
+/// The first generation of `child` under the `RCF1` frame `bytes`.
+#[must_use]
+pub fn invalidation_of(child: TimelineId, bytes: Vec<u8>) -> CounterfactualInvalidationCommandV1 {
+    let frontier = must(RecomputationFrontierBytesV1::try_from_canonical(bytes));
     let fields = [
         id_field([1; 16]),
-        hash_field(hash(5)),
+        hash_field(frontier.plan_digest()),
         id_field(child.inner().to_bytes()),
         uint(0),
         uint(1),

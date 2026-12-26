@@ -6,16 +6,16 @@ use std::collections::BTreeMap;
 
 use pos_core::counterfactual_store::test_fixtures::{
     frame, frontier_frame, hash_field, id_field, invalidation_frame, invalidation_middle,
-    node_field, uint, DIGEST_FIELD_BYTES, FRONTIER_DOMAIN, FRONTIER_PREFIX, INVALIDATION_DOMAIN,
-    INVALIDATION_PREFIX,
+    node_field, text_field, uint, DIGEST_FIELD_BYTES, FRONTIER_DOMAIN, FRONTIER_PREFIX,
+    INVALIDATION_DOMAIN, INVALIDATION_PREFIX,
 };
 use pos_core::{
     CanonicalBytes, CounterfactualAdapterSealV1, CounterfactualBasisV1, CounterfactualFactsV1,
     CounterfactualGenerationReceiptV1, CounterfactualGenerationRecordV1,
     CounterfactualInvalidationCommandV1, CounterfactualInvalidationInputV1,
     CounterfactualInvalidationOutcomeV1, CounterfactualStoreErrorV1, CounterfactualStorePortV1,
-    CounterfactualTickOutcomeV1, EntityId, EventDraft, ForkGenerationV1, Hash,
-    InvalidationConflictV1, Kind, PipelineDraftBatchV1, RecomputationFrontierBytesV1, Seq,
+    CounterfactualTickOutcomeV1, EntityId, EventDraft, ForkGenerationV1, FrontierSuffixBindingV1,
+    Hash, InvalidationConflictV1, Kind, PipelineDraftBatchV1, RecomputationFrontierBytesV1, Seq,
     StoredCounterfactualArtifactV1, SuffixInvalidationBytesV1, TimelineId,
     MAX_COUNTERFACTUAL_EVICTIONS_V1, MAX_COUNTERFACTUAL_FRONTIER_BYTES_V1,
     MAX_COUNTERFACTUAL_INVALIDATION_BYTES_V1, MAX_COUNTERFACTUAL_INVALID_ARTIFACTS_V1,
@@ -321,6 +321,66 @@ fn frontier_header_truncation_and_field_heads_are_rejected() {
             err(RecomputationFrontierBytesV1::try_from_canonical(bytes)),
             StoreError::InvalidEncoding
         );
+    }
+}
+
+/// Every `RCF1` field after the version and before the frontier digest, with
+/// non-empty node lists and one unknown edge of each kind.
+fn whole_frontier_fields() -> Vec<u8> {
+    let owner = [
+        vec![0x85],
+        text_field("agent-a"),
+        uint(5),
+        uint(0),
+        uint(0),
+        vec![0x81],
+        hash_field(hash(4)),
+    ]
+    .concat();
+    [
+        id_field([1; 16]),
+        hash_field(hash(5)),
+        hash_field(hash(2)),
+        hash_field(hash(6)),
+        vec![0x81],
+        node_field(5, "agent-a"),
+        vec![0x82],
+        node_field(5, "agent-a"),
+        node_field(6, "agent-b"),
+        vec![0x81],
+        owner,
+        uint(5),
+        uint(0),
+        uint(1),
+        vec![0x82, 0x82],
+        node_field(5, "agent-a"),
+        vec![0xf6, 0x82],
+        node_field(6, "agent-b"),
+        hash_field(hash(7)),
+        uint(300),
+        hash_field(hash(8)),
+        hash_field(hash(9)),
+    ]
+    .concat()
+}
+
+#[test]
+fn frontier_suffix_binding_lies_past_the_lists() {
+    let fields = whole_frontier_fields();
+    let whole = ok(RecomputationFrontierBytesV1::try_from_canonical(
+        frontier_frame(&fields, 0),
+    ));
+    let expected = FrontierSuffixBindingV1 {
+        endogenous_suffix_end_tick: 300,
+        provenance_digest: hash(9),
+    };
+    assert_eq!(whole.suffix_binding(), Some(expected));
+    // A record whose later fields do not decode still has its header.
+    for length in FRONTIER_HEADER_BYTES..fields.len() {
+        let cut = ok(RecomputationFrontierBytesV1::try_from_canonical(
+            frontier_frame(&fields[..length], 0),
+        ));
+        assert_eq!(cut.suffix_binding(), None, "truncated at {length}");
     }
 }
 

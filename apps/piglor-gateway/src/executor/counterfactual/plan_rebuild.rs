@@ -2,28 +2,39 @@
 //!
 //! The claim and its content record give the request, the consent values, the
 //! requested claim and the parent cut. The room revision and the parent
-//! Timeline give their digests. The host gives the other plan bindings. The
-//! rebuilt digest must equal the one the content record stored.
+//! Timeline give their digests, and the parent its cut Tick. The host gives the
+//! other plan bindings. The rebuilt digest must equal the one the content record
+//! stored.
+//!
+//! A member that already committed a generation takes the parent's values from
+//! that generation's frontier instead, so its parent is not read.
 
 use pos_conformance::counterfactual::plan::CounterfactualPlanV1;
-use pos_core::{ConsentAuthorityErrorV1, ErasureHostErrorV1};
+use pos_core::{
+    ConsentAuthorityErrorV1, ErasureHostErrorV1, FactualCutV1, ForkGenerationV1,
+    FrontierSuffixBindingV1, Seq, TimelineId,
+};
 use pos_runtime::counterfactual::request_plan::PlanBindingsV1;
 use pos_runtime::{ConsentSnapshotReadErrorV1, ErasureExecutionHostV1};
 
 use super::{
-    claim_records::ClaimRefV1,
+    claim_records::{refusal_of, ClaimRefV1},
+    claim_run::WriteRefusalV1,
     commit::{
-        horizon_of, load_claim_content, load_commit_sources, pinned_authority, replay_claim_of,
-        AdmittedInputsV1, CommitSourcesErrorV1, CommitSourcesV1, InterventionValuesErrorV1,
-        MemberPlanner, RoomSourcesErrorV1, StoredContentV1,
+        horizon_of, load_claim_content, load_commit_sources, load_room_sources, pinned_authority,
+        replay_claim_of, AdmittedInputsV1, CommitSourcesErrorV1, CommitSourcesV1,
+        InterventionValuesErrorV1, MemberPlanner, RoomSourcesErrorV1, StoredContentV1,
     },
+    held_member::{committed_record, CommittedV1, ForkHeldV1},
     host_inputs::authority::{PinnedAuthorityV1, RoomScopeV1},
+    member_fork::host_poisoned,
     member_run::{ForkRefusalV1, GuardFailureV1},
     records::{
-        ClaimRecordV1, ConditionV1, ForkProvenanceV1, InterventionRequestV1, RequestedClaimV1,
+        worker_identities, ClaimRecordV1, ConditionV1, ForkProvenanceV1, InterventionRequestV1,
+        ParentCutV1, RequestedClaimV1,
     },
     run::{FailureAnswerV1, FailureCodeV1},
-    worker::{pre_fork_check, stale_pin, PlanComparisonV1},
+    worker::{pre_fork_check, stale_pin, ClaimEndV1, PlanComparisonV1},
 };
 
 const INTERNAL: FailureAnswerV1 = FailureAnswerV1::Code {
@@ -248,14 +259,41 @@ const fn source_refusal(error: CommitSourcesErrorV1) -> PlanRebuildErrorV1 {
     }
 }
 
+/// The Tick the claim's parent cut ends.
+fn parent_cut_tick(
+    host: &mut ErasureExecutionHostV1,
+    cut: &ParentCutV1,
+) -> Result<u64, PlanRebuildErrorV1> {
+    let parent = TimelineId::from_ulid(cut.timeline_id);
+    let seq = Seq::from_u64(cut.seq);
+    host.read_fenced(|reads| reads.cut_tick_at(parent, seq))
+        .map_err(|error| source_refusal(CommitSourcesErrorV1::Parent(error)))
+        .and_then(|found| match found {
+            FactualCutV1::Boundary { cut_tick } => Ok(cut_tick),
+            // The commit admits no cut inside a Tick.
+            FactualCutV1::MidTick { .. } => Err(PlanRebuildErrorV1::Answer(INTERNAL)),
+        })
+}
+
+/// `installed` with the cut Tick `cut_tick`.
+fn at_cut(installed: AdmittedInputsV1, cut_tick: u64) -> AdmittedInputsV1 {
+    AdmittedInputsV1 {
+        bindings: PlanBindingsV1 {
+            parent_cut_tick: cut_tick,
+            ..installed.bindings
+        },
+        ..installed
+    }
+}
+
 /// Rebuild the plan of member `member` of the claim and check it before its
 /// Fork Timeline is created.
 ///
 /// `installed` holds what the host binds now. Of its bindings, the room values,
-/// parent Timeline, cut sequence, cut digest and requested claim are replaced
-/// by the values the claim fixes, and `plan_id` and `exogenous_descriptors` are
-/// derived for the member. Its `room` and `mode_profile_digest` are not read.
-/// The caller must take `parent_cut_tick` from the claim's cut.
+/// parent Timeline, cut sequence, cut digest, cut Tick and requested claim are
+/// replaced by the values the claim fixes, and `plan_id` and
+/// `exogenous_descriptors` are derived for the member. Its `room` and
+/// `mode_profile_digest` are not read.
 ///
 /// `composition_unchanged` says whether the installed registry's structural
 /// `composition()` equals that of the registry built for the Fork.
@@ -263,8 +301,9 @@ const fn source_refusal(error: CommitSourcesErrorV1) -> PlanRebuildErrorV1 {
 /// # Errors
 /// The refusal of the content, room or parent read, then
 /// `incompatible-profile` when the composition, profile or trust policy
-/// changed, and `internal-safe-failure` when an ensemble declares no
-/// adversarial member or the plan otherwise differs from the stored one.
+/// changed, and `internal-safe-failure` when the cut ends no Tick, an ensemble
+/// declares no adversarial member or the plan otherwise differs from the stored
+/// one.
 pub fn rebuild_member_plan(
     host: &mut ErasureExecutionHostV1,
     claim: ClaimRefV1<'_>,
@@ -276,15 +315,166 @@ pub fn rebuild_member_plan(
     let content = load_claim_content(host, claim.entity, record).map_err(content_refusal)?;
     let sources = load_commit_sources(host, &record.scenario_room, &record.parent_cut)
         .map_err(source_refusal)?;
+    let cut_tick = parent_cut_tick(host, &record.parent_cut)?;
     checked_member(
         claim,
         member,
         &content,
         sources,
-        installed,
+        at_cut(installed, cut_tick),
         composition_unchanged,
     )
     .map_err(PlanRebuildErrorV1::Answer)
+}
+
+/// Why a resumed committed member was not rebuilt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResumeRefusalV1 {
+    /// The member ends with this answer.
+    Member(FailureAnswerV1),
+    /// The claim ends with its host terminal marker only.
+    Claim(ClaimEndV1),
+    /// A read failed that may succeed later: nothing is written.
+    Unread,
+    /// The store's mode binding is stale: stop the process.
+    Stale,
+    /// The host is poisoned or the consent read authority is fenced: nothing
+    /// may be written until an operator restarts the process.
+    Held,
+}
+
+/// A lost room or a record that does not fit ends the claim.
+const CORRUPT: ResumeRefusalV1 = ResumeRefusalV1::Claim(ClaimEndV1::Corrupt);
+
+/// How a refused read of a committed member is answered.
+const fn read_answer(refusal: WriteRefusalV1) -> ResumeRefusalV1 {
+    match refusal {
+        WriteRefusalV1::Erased => ResumeRefusalV1::Claim(ClaimEndV1::InputDeleted),
+        WriteRefusalV1::Stale => ResumeRefusalV1::Stale,
+        WriteRefusalV1::Refused => ResumeRefusalV1::Unread,
+    }
+}
+
+/// How a consent read authority's refusal is answered.
+const fn authority_answer(error: ConsentAuthorityErrorV1) -> ResumeRefusalV1 {
+    match error {
+        ConsentAuthorityErrorV1::Busy => ResumeRefusalV1::Unread,
+        ConsentAuthorityErrorV1::LeaseFenced | ConsentAuthorityErrorV1::Quarantined => {
+            ResumeRefusalV1::Held
+        }
+    }
+}
+
+/// A lost room ends the claim; only the Fork and parent reads say that an
+/// input is erased.
+const fn room_resume(error: RoomSourcesErrorV1) -> ResumeRefusalV1 {
+    match error {
+        RoomSourcesErrorV1::NotFound | RoomSourcesErrorV1::Unreadable => CORRUPT,
+        RoomSourcesErrorV1::Host(ErasureHostErrorV1::AccessFrozen) => ResumeRefusalV1::Unread,
+        RoomSourcesErrorV1::Host(error) => read_answer(refusal_of(error)),
+        RoomSourcesErrorV1::Authority(error) => authority_answer(error),
+    }
+}
+
+/// A content record that reads keeps the answer of an ordinary rebuild.
+const fn content_resume(error: PlanRebuildErrorV1) -> ResumeRefusalV1 {
+    match error {
+        PlanRebuildErrorV1::Answer(answer) => ResumeRefusalV1::Member(answer),
+        PlanRebuildErrorV1::Host(error) => read_answer(refusal_of(error)),
+        PlanRebuildErrorV1::Authority(error) => authority_answer(error),
+    }
+}
+
+/// The cut Tick the frontier fixes, unless its field 13 or 15 does not fit
+/// member `member` of the claim.
+fn committed_cut_tick(
+    claim: ClaimRefV1<'_>,
+    member: u8,
+    binding: Option<FrontierSuffixBindingV1>,
+) -> Option<u64> {
+    let admitted = worker_identities(claim.claim_event_id, member).provenance_digest;
+    binding
+        .filter(|binding| *binding.provenance_digest.as_bytes() == admitted)
+        .and_then(|binding| {
+            let horizon = u64::from(claim.record.horizon_ticks);
+            binding.endogenous_suffix_end_tick.checked_sub(horizon)
+        })
+}
+
+/// The records of the committed generation `at`, unless one is lost.
+fn committed_frontier(
+    host: &mut ErasureExecutionHostV1,
+    claim: ClaimRefV1<'_>,
+    at: ForkGenerationV1,
+) -> Result<CommittedV1, ResumeRefusalV1> {
+    committed_record(host, claim, at.fork, Ok(at))
+        .map_err(read_answer)
+        .and_then(|held| match held {
+            ForkHeldV1::Committed(committed) => Ok(committed),
+            ForkHeldV1::Lost => Err(CORRUPT),
+        })
+}
+
+/// Rebuild the plan of member `member`, which committed generation `at`,
+/// without reading the parent.
+///
+/// The parent cut digest and the cut Tick come from the generation's frontier,
+/// and the other values as [`rebuild_member_plan`] takes them.
+///
+/// # Errors
+/// In read order: an erased Fork or parent, a generation record that is lost or
+/// does not fit the claim, a lost room, the content record, then the pre-Fork
+/// check of [`rebuild_member_plan`]. A read that failed on a poisoned host is
+/// [`ResumeRefusalV1::Held`].
+pub fn rebuild_committed_member_plan(
+    host: &mut ErasureExecutionHostV1,
+    claim: ClaimRefV1<'_>,
+    member: u8,
+    at: ForkGenerationV1,
+    installed: AdmittedInputsV1,
+    composition_unchanged: bool,
+) -> Result<RebuiltMemberV1, ResumeRefusalV1> {
+    committed_rebuild(host, claim, member, at, installed, composition_unchanged).map_err(
+        |refusal| match refusal {
+            ResumeRefusalV1::Unread if host_poisoned(host) => ResumeRefusalV1::Held,
+            other => other,
+        },
+    )
+}
+
+/// [`rebuild_committed_member_plan`] before the poisoned host probe.
+fn committed_rebuild(
+    host: &mut ErasureExecutionHostV1,
+    claim: ClaimRefV1<'_>,
+    member: u8,
+    at: ForkGenerationV1,
+    installed: AdmittedInputsV1,
+    composition_unchanged: bool,
+) -> Result<RebuiltMemberV1, ResumeRefusalV1> {
+    let record = claim.record;
+    let committed = committed_frontier(host, claim, at)?;
+    let cut_tick = committed_cut_tick(claim, member, committed.suffix_binding).ok_or(CORRUPT)?;
+    let room = load_room_sources(host, &record.scenario_room).map_err(room_resume)?;
+    let content = load_claim_content(host, claim.entity, record)
+        .map_err(|error| content_resume(content_refusal(error)))?;
+    if stored_member(&content, member).map(|stored| stored.plan_digest)
+        != Some(committed.plan_digest)
+    {
+        return Err(CORRUPT);
+    }
+    let sources = CommitSourcesV1 {
+        room,
+        parent_cut_digest: committed.parent_cut_digest,
+    };
+    checked_member(
+        claim,
+        member,
+        &content,
+        sources,
+        at_cut(installed, cut_tick),
+        composition_unchanged,
+    )
+    .map_err(ResumeRefusalV1::Member)
 }
 
 #[cfg(test)]

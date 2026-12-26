@@ -1,11 +1,12 @@
 //! The host side of a member's worker steps before its generation.
 //!
 //! [`fork_member`] rebuilds the member's plan, compares the structural
-//! composition and creates the Fork Timeline, all in one store command. Its
-//! caller holds the member guard across that command. The two probes answer
-//! what the run asks about a failed step.
+//! composition and creates the Fork Timeline, all in one store command.
+//! [`resume_fork`] does the same for a member that committed a generation,
+//! whose Fork Timeline exists. The caller holds the member guard across either
+//! command. The two probes answer what the run asks about a failed step.
 
-use pos_core::{ErasureHostErrorV1, ErasureReferenceV1, Seq, TimelineId};
+use pos_core::{ErasureHostErrorV1, ErasureReferenceV1, ForkGenerationV1, Seq, TimelineId};
 use pos_runtime::{ErasureExecutionHostV1, PluginComposition};
 
 use super::{
@@ -14,7 +15,10 @@ use super::{
     commit::AdmittedInputsV1,
     held_member::check_erasure,
     member_run::ForkRefusalV1,
-    plan_rebuild::{rebuild_member_plan, PlanRebuildErrorV1, RebuiltMemberV1},
+    plan_rebuild::{
+        rebuild_committed_member_plan, rebuild_member_plan, PlanRebuildErrorV1, RebuiltMemberV1,
+        ResumeRefusalV1,
+    },
     records::fork_operation,
     timelines::CounterfactualTimelinesV1,
 };
@@ -86,6 +90,37 @@ pub fn fork_member(
     Ok(ForkedMemberV1 {
         timeline_id,
         rebuilt,
+    })
+}
+
+/// Rebuild the plan of member `member`, which committed generation `at`, and
+/// add its Fork Timeline to `timelines`.
+///
+/// No Fork Timeline call is made, and the parent is not read.
+///
+/// # Errors
+/// The refusal of [`rebuild_committed_member_plan`]. The Timeline is added
+/// whether or not the rebuild is refused.
+pub fn resume_fork(
+    host: &mut ErasureExecutionHostV1,
+    timelines: &mut CounterfactualTimelinesV1,
+    claim: ClaimRefV1<'_>,
+    member: u8,
+    at: ForkGenerationV1,
+    inputs: PreForkInputsV1,
+) -> Result<ForkedMemberV1, ResumeRefusalV1> {
+    let PreForkInputsV1 {
+        admitted,
+        installed,
+        built,
+    } = inputs;
+    timelines.insert_member(claim.claim_event_id, member, at.fork);
+    let unchanged = installed == built;
+    rebuild_committed_member_plan(host, claim, member, at, admitted, unchanged).map(|rebuilt| {
+        ForkedMemberV1 {
+            timeline_id: at.fork,
+            rebuilt,
+        }
     })
 }
 

@@ -430,7 +430,7 @@ pub use counterfactual_store::{
     CounterfactualGenerationReceiptV1, CounterfactualGenerationRecordV1,
     CounterfactualInvalidationCommandV1, CounterfactualInvalidationInputV1,
     CounterfactualInvalidationOutcomeV1, CounterfactualStoreErrorV1, CounterfactualStorePortV1,
-    CounterfactualTickOutcomeV1, ForkGenerationV1, InvalidationConflictV1,
+    CounterfactualTickOutcomeV1, ForkGenerationV1, FrontierSuffixBindingV1, InvalidationConflictV1,
     RecomputationFrontierBytesV1, StoredCounterfactualArtifactV1, SuffixInvalidationBytesV1,
     MAX_COUNTERFACTUAL_EVICTIONS_V1, MAX_COUNTERFACTUAL_FRONTIER_BYTES_V1,
     MAX_COUNTERFACTUAL_INVALIDATION_BYTES_V1, MAX_COUNTERFACTUAL_INVALID_ARTIFACTS_V1,
