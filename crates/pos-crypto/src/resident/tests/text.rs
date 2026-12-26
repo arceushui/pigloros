@@ -393,6 +393,13 @@ fn a_new_recovery_pair_gives_its_private_text_and_public_half() -> TestResult {
         "ResidentRecoveryPairV1(<redacted>)"
     );
 
+    // All bits set: clamping has to clear some and keep one.
+    let full = ResidentRecoveryPairV1::generate_with(|bytes| {
+        bytes.fill(0xff);
+        Ok(())
+    })?;
+    assert!(ResidentRecoveryKeyV1::from_text(&full.private_text).is_ok());
+
     let first = ResidentRecoveryPairV1::generate()?;
     let second = ResidentRecoveryPairV1::generate()?;
     assert_ne!(first.public_key, second.public_key);

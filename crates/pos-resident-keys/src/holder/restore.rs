@@ -193,7 +193,9 @@ impl ResidentKeyHolder {
     /// [`ResidentKeyErrorV1::Busy`], [`ResidentKeyErrorV1::Unreadable`] for a
     /// state directory or lock file that can't be used,
     /// [`ResidentKeyErrorV1::Entropy`], [`ResidentKeyErrorV1::Refused`] for a
-    /// receipt with the number zero, and the errors of a write. The key file
+    /// receipt with the number zero,
+    /// [`ResidentKeyErrorV1::DeletionDoesNotFit`] for a copy whose content no
+    /// key file can hold, and the errors of a write. The key file
     /// is as it was after each but a failed write and
     /// [`ResidentKeyErrorV1::RestoreNotFinished`], which says that it was
     /// written and its record wasn't finished.
@@ -255,7 +257,7 @@ impl ResidentKeyHolder {
     /// Writes the record of a restore unfinished, then the key file, then
     /// gives the record its name. A content that no key file can hold writes
     /// neither.
-    fn write_restored(
+    pub(super) fn write_restored(
         &mut self,
         content: ResidentKeyFileV1,
         record: &[u8],

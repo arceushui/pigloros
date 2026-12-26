@@ -296,7 +296,7 @@ fn a_holder_that_cant_settle_a_write_stays_closed() -> TestResult {
     let closed = Err(ResidentKeyErrorV1::Closed);
     assert_eq!(holder.make_keys(), Err(ResidentKeyErrorV1::Closed));
     assert_eq!(holder.with_keys(&[marked], |_| ()), closed);
-    assert_eq!(holder.finish_start(), closed);
+    assert_eq!(holder.finish_start(), Err(ResidentKeyErrorV1::Closed));
     assert_eq!(holder.enter_check_code([0; 5], &[]), closed);
     let actions = plan_of(&holder, ResidentFileActionsV1::default());
     assert_eq!(

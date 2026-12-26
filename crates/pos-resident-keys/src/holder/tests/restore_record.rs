@@ -283,10 +283,42 @@ fn a_record_that_cant_be_written_or_named_is_reported() -> TestResult {
     let not_finished = ResidentKeyErrorV1::RestoreNotFinished;
     assert_eq!(town.restore(&town.given())?.err(), Some(not_finished));
     assert_eq!(town.finish().err(), Some(not_finished));
-    // A start doesn't depend on the record.
-    let holder = started(&town)?;
+    // A start doesn't depend on the record, and says that it has no name.
+    let mut holder = town.open(NEW_KEY)?;
+    let actions = plan_of(&holder, ResidentFileActionsV1::default());
+    holder.begin_start(actions, now())?;
+    assert_eq!(holder.finish_start(), Ok(Some(not_finished)));
     assert!(!holder.facts().just_restored);
+    holder.make_keys()?;
     assert!(unfinished_record_path(&town).exists());
+    // The mark is gone, so the next start removes it.
+    drop(holder);
+    let mut holder = town.open(NEW_KEY)?;
+    let actions = plan_of(&holder, ResidentFileActionsV1::default());
+    holder.begin_start(actions, now())?;
+    assert_eq!(holder.finish_start(), Ok(None));
+    assert!(!unfinished_record_path(&town).exists());
+    Ok(())
+}
+
+#[test]
+fn a_content_that_no_key_file_can_hold_writes_neither_file() -> TestResult {
+    let state = state()?;
+    let mut holder = created(&state, false)?;
+    fs::remove_file(key_path(&state))?;
+    let mut content = holder.content.clone();
+    content.shared.log.push(ResidentLogEntryV1 {
+        number: content.shared.number,
+        time: now(),
+        deletion: retention(vec![[7; 16]; 4_000_000]),
+    });
+    assert_eq!(
+        holder.write_restored(content, b"record", files::no_hook()),
+        Err(ResidentKeyErrorV1::DeletionDoesNotFit)
+    );
+    assert!(!key_path(&state).exists());
+    let unfinished = state.path().join("resident-keys.v1.restored.new");
+    assert!(!unfinished.exists());
     Ok(())
 }
 

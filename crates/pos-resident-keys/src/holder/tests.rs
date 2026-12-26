@@ -125,7 +125,7 @@ fn plan_of(holder: &ResidentKeyHolder, file: ResidentFileActionsV1) -> ResidentS
 
 fn start(holder: &mut ResidentKeyHolder) -> Result<()> {
     holder.begin_start(plan_of(holder, ResidentFileActionsV1::default()), now())?;
-    holder.finish_start()
+    holder.finish_start().map(drop)
 }
 
 fn created(
