@@ -146,6 +146,15 @@ fn grant_key(grant: ResidentGrantRefV1) -> Vec<u8> {
     .concat()
 }
 
+/// Whether `row` is a memory key of `grant` that is not destroyed.
+fn serves(row: &ResidentKeyRowV1, grant: ResidentGrantRefV1) -> bool {
+    row.state != ResidentKeyStateV1::Destroyed
+        && row
+            .assignment
+            .grant()
+            .is_some_and(|(served, _)| served == grant)
+}
+
 pub(crate) fn assign(
     records: &mut impl ResidentRecordsV1,
     host: &impl ResidentHostV1,
@@ -166,6 +175,9 @@ pub(crate) fn assign(
     if let Some((grant, _)) = assignment.grant() {
         if has(records, GRANT_ENDING, &grant_key(grant))? {
             return Err(ResidentKeyStoreErrorV1::GrantEnded);
+        }
+        if key_rows(records)?.iter().any(|row| serves(row, grant)) {
+            return Err(ResidentKeyStoreErrorV1::GrantHasKey);
         }
     }
     if highest_time_read > highest_time(records)? {
