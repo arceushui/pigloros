@@ -4,6 +4,7 @@
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
 use std::path::Path;
+use std::time::SystemTime;
 
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{self, AtFlags, FileType, FlockOperation, Mode, OFlags, Stat, CWD};
@@ -166,6 +167,15 @@ pub(super) fn remove(directory: &OwnedFd, name: &str) -> io::Result<()> {
     })
 }
 
+/// When the file under a name was last written, if that can be read.
+pub(super) fn written_at(directory: &OwnedFd, name: &str) -> Option<SystemTime> {
+    fs::openat(directory, name, READ_FLAGS, Mode::empty())
+        .map_err(io::Error::from)
+        .and_then(|file| File::from(file).metadata())
+        .and_then(|metadata| metadata.modified())
+        .ok()
+}
+
 /// A new file beside the one that it will replace.
 pub(super) struct Unfinished<'a> {
     directory: &'a OwnedFd,
@@ -201,6 +211,13 @@ impl<'a> Unfinished<'a> {
             .and_then(|()| hook(Step::Written))
             .and_then(|()| fs::fsync(&self.file).map_err(io::Error::from))
             .and_then(|()| hook(Step::Synced))
+    }
+
+    /// Gives the file the time at which its content was first written.
+    pub(super) fn date(&self, time: SystemTime) -> io::Result<()> {
+        self.file
+            .set_modified(time)
+            .and_then(|()| self.file.sync_all())
     }
 
     /// Fails if the unfinished name no longer means the open file.

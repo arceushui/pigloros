@@ -1,12 +1,17 @@
 //! The holder of one key file: its operations, its limits, failed writes and
 //! crashes.
 
+mod again;
 mod copy;
 mod file;
 mod keys;
+mod leave;
 mod log;
 mod place;
+mod recovery;
+mod restore;
 mod text;
+mod unknown;
 
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt as _;
@@ -14,18 +19,30 @@ use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 
 use pos_core::{
     EntityId, EventId, Hash, ResidentEndCauseV1, ResidentErasureClassV1, ResidentGrantRefV1,
-    ResidentStartActionsV1, TimelineId,
+    ResidentKeyAssignmentV1, ResidentKeyRowV1, ResidentKeyStateV1, ResidentStartActionsV1,
+    ResidentStartFactsV1, TimelineId,
 };
 use pos_crypto::resident::keys::ResidentRecoveryKeyV1;
 use tempfile::TempDir;
 use ulid::Ulid;
 
 use super::*;
-use crate::ResidentFileActionsV1;
+use crate::{
+    check_start, ResidentFileActionsV1, ResidentFileStateV1, ResidentPlaceAnswerV1,
+    ResidentStartRefusalV1,
+};
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
 const FILE_KEY: [u8; 32] = [0xc1; 32];
+const STEPS: [Step; 6] = [
+    Step::Created,
+    Step::Written,
+    Step::Synced,
+    Step::Rechecked,
+    Step::Renamed,
+    Step::DirectorySynced,
+];
 const NOW: u64 = 1_800_000_000_000_000;
 const DAY_MICROS: u64 = 86_400_000_000;
 const ROOM: ResidentRoleV1 = ResidentRoleV1::RoomSpeech;
@@ -59,11 +76,16 @@ fn file_key() -> Zeroizing<[u8; 32]> {
     Zeroizing::new(FILE_KEY)
 }
 
-fn recovery() -> std::result::Result<ResidentRecoveryPublicKeyV1, ResidentErrorV1> {
-    let mut bytes = [7; 32];
+/// The recovery key whose bytes are `fill` in X25519's clamped form.
+fn recovery_key(fill: u8) -> std::result::Result<ResidentRecoveryKeyV1, ResidentErrorV1> {
+    let mut bytes = [fill; 32];
     bytes[0] = 8;
     bytes[31] = 0x40;
-    ResidentRecoveryKeyV1::from_bytes(bytes).map(|key| key.public_key())
+    ResidentRecoveryKeyV1::from_bytes(bytes)
+}
+
+fn recovery() -> std::result::Result<ResidentRecoveryPublicKeyV1, ResidentErrorV1> {
+    recovery_key(7).map(|key| key.public_key())
 }
 
 fn key_path(directory: &TempDir) -> PathBuf {
@@ -211,4 +233,80 @@ fn crash_at(wanted: Step) -> Hook {
         }
         Ok(())
     })
+}
+
+/// What a store with these rows knows.
+fn store_with(keys: Vec<ResidentKeyRowV1>) -> ResidentStartFactsV1 {
+    ResidentStartFactsV1 {
+        keys,
+        files: Vec::new(),
+        erasures: Vec::new(),
+        ended_grants: Vec::new(),
+        retentions: Vec::new(),
+        log_grants: Vec::new(),
+        withdrawn: Vec::new(),
+        repeats: Vec::new(),
+        highest_time: WallTime::from_micros(0),
+        principal_actors: Vec::new(),
+    }
+}
+
+fn row(
+    key_id: [u8; 16],
+    assignment: ResidentKeyAssignmentV1,
+    state: ResidentKeyStateV1,
+) -> ResidentKeyRowV1 {
+    ResidentKeyRowV1 {
+        key_id,
+        assignment,
+        kept_out_of_copy: false,
+        state,
+        lost: false,
+        reason: None,
+        highest_time_read: WallTime::from_micros(0),
+    }
+}
+
+fn speech() -> ResidentKeyAssignmentV1 {
+    ResidentKeyAssignmentV1::RoomSpeech { room: room() }
+}
+
+fn active(key_id: [u8; 16]) -> ResidentKeyRowV1 {
+    row(key_id, speech(), ResidentKeyStateV1::Active)
+}
+
+fn noted(file_id: [u8; 16], number: u64) -> ResidentNotedFileV1 {
+    ResidentNotedFileV1 {
+        file_id,
+        number: NonZeroU64::new(number),
+    }
+}
+
+/// The start of a host: the check against the store, then both file steps.
+fn host_starts(
+    holder: &mut ResidentKeyHolder,
+    store: &ResidentStartFactsV1,
+    second_place: Option<ResidentPlaceAnswerV1>,
+) -> std::result::Result<ResidentStartPlanV1, Box<dyn std::error::Error>> {
+    let file = ResidentFileStateV1::Read(holder.facts());
+    let plan = check_start(ResidentHolderV1::Gateway, &file, second_place, store)?
+        .ok_or("nothing to start")?;
+    let (plan, left) = holder.begin_start(plan, now())?;
+    assert_eq!(left, ResidentStartLeftV1::default());
+    holder.finish_start()?;
+    Ok(plan)
+}
+
+fn ids(facts: &ResidentFileFactsV1) -> Vec<[u8; 16]> {
+    sorted(facts.keys.iter().map(|key| key.key_id).collect())
+}
+
+fn sorted(mut ids: Vec<[u8; 16]>) -> Vec<[u8; 16]> {
+    ids.sort_unstable();
+    ids
+}
+
+/// Whether the key file has no unfinished one beside it.
+fn finished(directory: &TempDir) -> bool {
+    !directory.path().join("resident-keys.v1.new").exists()
 }

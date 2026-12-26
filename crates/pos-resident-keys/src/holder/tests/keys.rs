@@ -185,28 +185,28 @@ fn a_backup_is_set_up_once_and_its_check_code_entered() -> TestResult {
     let directory = state()?;
     let mut holder = created(&directory, false)?;
     assert_eq!(
-        holder.enter_check_code([0; 5]),
+        holder.enter_check_code([0; 5], &[]),
         Err(ResidentKeyErrorV1::NoBackup)
     );
-    let checking_key = holder.set_up_backup(recovery()?)?;
+    let checking_key = holder.set_up_backup(recovery()?, &[])?;
     let backup = holder.content.host.backup.clone().ok_or("no backup")?;
     assert_eq!(backup.signing_seed.checking_key(), checking_key);
     assert_eq!(backup.recovery_public_key, recovery()?);
     assert!(holder.facts().backup);
     assert_eq!(holder.facts().number, 2);
     assert_eq!(
-        holder.set_up_backup(recovery()?),
+        holder.set_up_backup(recovery()?, &[]),
         Err(ResidentKeyErrorV1::BackupExists)
     );
     let code = holder.content.shared.check_code.ok_or("no code")?;
     let mut wrong = code;
     wrong[4] ^= 1;
     assert_eq!(
-        holder.enter_check_code(wrong),
+        holder.enter_check_code(wrong, &[]),
         Err(ResidentKeyErrorV1::WrongCheckCode)
     );
     assert!(!holder.content.host.check_code_entered);
-    holder.enter_check_code(code)?;
+    holder.enter_check_code(code, &[])?;
     drop(holder);
     let holder = reopened(&directory)?;
     assert!(holder.content.host.check_code_entered);

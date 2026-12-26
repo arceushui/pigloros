@@ -85,7 +85,7 @@ pub(super) fn again(state: &TempDir, place: &TempDir) -> Result<ResidentKeyHolde
     Ok(holder)
 }
 
-fn copy_path(place: &TempDir) -> PathBuf {
+pub(super) fn copy_path(place: &TempDir) -> PathBuf {
     place.path().join("resident-keys.v1.copy")
 }
 
@@ -94,7 +94,7 @@ fn unfinished_path(place: &TempDir) -> PathBuf {
 }
 
 /// Puts a private file under a name, as another host would.
-fn put(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(super) fn put(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     fs::write(path, bytes)?;
     fs::set_permissions(path, Permissions::from_mode(0o600))
 }
@@ -415,7 +415,7 @@ fn a_file_as_a_restore_leaves_it_takes_the_old_copy_as_confirmed() -> TestResult
     backup.signing_seed = ResidentSigningSeedV1::from_bytes([3; 32]);
     restored.host.receipt = None;
     restored.host.just_restored = true;
-    holder.commit(restored)?;
+    holder.commit(restored, holder.not_older_than(&[])?)?;
     drop(holder);
 
     let mut holder = again(&state, &place)?;

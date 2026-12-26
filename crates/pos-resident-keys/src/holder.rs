@@ -1,14 +1,22 @@
 //! One holder's key file: its lock, its one way to change and its keys.
 
+mod again;
 mod copies;
 mod files;
+mod finish;
 mod jobs;
+mod leave;
 mod place;
+mod recovery;
+mod restore;
+mod standing;
+mod unknown;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 use pos_core::{
     ResidentFileNoteV1, ResidentHolderV1, ResidentLoggedErasureV1, ResidentNotedFileV1,
@@ -34,13 +42,17 @@ use crate::{
     grant_of, named_keys, GrowingLog, ResidentFileFactsV1, ResidentKeyErrorV1, ResidentKeyFactV1,
     ResidentLogFactV1, ResidentStartLeftV1, ResidentStartPlanV1,
 };
+pub use again::{ResidentNewFileV1, ResidentStartedAgainV1};
 use copies::Copies;
 pub use copies::{ResidentNotOursHoldV1, ResidentReceiptStateV1, ResidentStatusV1};
 use files::{Found, Hook, Step, Unfinished};
+pub use finish::{ResidentFinishedRestoreV1, ResidentFinishedV1};
 pub use jobs::{
     ResidentCopiedV1, ResidentCopyJobV1, ResidentCopyOutcomeV1, ResidentLookJobV1, ResidentLookV1,
     ResidentPlaceJobV1, ResidentPlaceSetUpV1,
 };
+use leave::Leave;
+pub use restore::{ResidentRestoreCheckV1, ResidentRestoreV1, ResidentRestoredV1};
 
 /// The ready keys made at once for one role.
 const BATCH: usize = 32;
@@ -134,6 +146,8 @@ pub struct ResidentKeyHolder {
     copies: Copies,
     fill: Fill,
     hook: Hook,
+    /// Set while a content is written again, which keeps its time.
+    written: Option<SystemTime>,
 }
 
 impl fmt::Debug for ResidentKeyHolder {
@@ -269,6 +283,7 @@ impl ResidentKeyHolder {
             copies: Copies::default(),
             fill: getrandom::fill,
             hook: files::no_hook(),
+            written: None,
         }
     }
 
@@ -329,7 +344,7 @@ impl ResidentKeyHolder {
         mut plan: ResidentStartPlanV1,
         now: WallTime,
     ) -> Result<(ResidentStartPlanV1, ResidentStartLeftV1)> {
-        self.not_closed()?;
+        let leave = self.accepted(&plan)?;
         let number = self.content.shared.number + 1;
         let mut next = self.content.clone();
         // The marks come first, so that an entry is measured with them.
@@ -345,7 +360,7 @@ impl ResidentKeyHolder {
             .collect();
         forget(&mut next, &destroyed);
         self.hold_as_stand_in(&mut next, now);
-        self.commit(next).map(|()| {
+        self.commit(next, leave).map(|()| {
             self.phase = Phase::Starting;
             plan.store.destroyed.retain(|id| !kept.contains(id));
             plan.with_registry
@@ -362,30 +377,30 @@ impl ResidentKeyHolder {
     /// Returns [`ResidentKeyErrorV1::NotStarted`] before [`Self::begin_start`],
     /// [`ResidentKeyErrorV1::Closed`] and the errors of a write.
     pub fn finish_start(&mut self) -> Result<()> {
-        self.not_closed()?;
-        if self.phase != Phase::Starting {
-            return Err(ResidentKeyErrorV1::NotStarted);
-        }
+        let leave = self.starting()?;
         let mut next = self.content.clone();
         next.host.just_restored = false;
-        self.commit(next).map(|()| {
+        self.commit(next, leave).map(|()| {
             self.phase = Phase::Started;
             self.copies.due_now();
         })
     }
 
     /// Takes the public recovery key, makes the signing seed and the check
-    /// code, and returns the checking key.
+    /// code, and returns the checking key. `noted` is what the store has noted
+    /// of this holder's key files.
     ///
     /// # Errors
-    /// Returns [`ResidentKeyErrorV1::BackupExists`] if there is a backup,
+    /// Returns [`ResidentKeyErrorV1::Start`] while the key file is older than
+    /// `noted` says, [`ResidentKeyErrorV1::BackupExists`] if there is a backup,
     /// [`ResidentKeyErrorV1::Closed`], [`ResidentKeyErrorV1::Entropy`] and the
     /// errors of a write.
     pub fn set_up_backup(
         &mut self,
         recovery: ResidentRecoveryPublicKeyV1,
+        noted: &[ResidentNotedFileV1],
     ) -> Result<ResidentCheckingKeyV1> {
-        self.not_closed()?;
+        let leave = self.not_older_than(noted)?;
         if self.content.host.backup.is_some() {
             return Err(ResidentKeyErrorV1::BackupExists);
         }
@@ -394,7 +409,7 @@ impl ResidentKeyHolder {
             let mut next = self.content.clone();
             next.shared.check_code = Some(code);
             next.host.backup = Some(backup);
-            self.commit(next).map(|()| {
+            self.commit(next, leave).map(|()| {
                 self.copies.due_now();
                 checking_key
             })
@@ -402,21 +417,23 @@ impl ResidentKeyHolder {
     }
 
     /// Compares the check code that the operator read from a copy, and notes
-    /// that it was entered.
+    /// that it was entered. `noted` is what the store has noted of this
+    /// holder's key files.
     ///
     /// # Errors
-    /// Returns [`ResidentKeyErrorV1::NoBackup`] without a backup,
+    /// Returns [`ResidentKeyErrorV1::Start`] while the key file is older than
+    /// `noted` says, [`ResidentKeyErrorV1::NoBackup`] without a backup,
     /// [`ResidentKeyErrorV1::WrongCheckCode`] for another code,
     /// [`ResidentKeyErrorV1::Closed`] and the errors of a write.
-    pub fn enter_check_code(&mut self, code: [u8; 5]) -> Result<()> {
-        self.not_closed()?;
+    pub fn enter_check_code(&mut self, code: [u8; 5], noted: &[ResidentNotedFileV1]) -> Result<()> {
+        let leave = self.not_older_than(noted)?;
         match self.content.shared.check_code {
             None => Err(ResidentKeyErrorV1::NoBackup),
             Some(own) if own != code => Err(ResidentKeyErrorV1::WrongCheckCode),
             Some(_) => {
                 let mut next = self.content.clone();
                 next.host.check_code_entered = true;
-                self.commit(next)
+                self.commit(next, leave)
             }
         }
     }
@@ -430,7 +447,7 @@ impl ResidentKeyHolder {
     /// [`ResidentKeyErrorV1::Full`] if no new key fits,
     /// [`ResidentKeyErrorV1::Entropy`] and the errors of a write.
     pub fn make_keys(&mut self) -> Result<usize> {
-        self.usable()?;
+        let leave = self.started()?;
         let mut next = self.content.clone();
         let roles = if self.copies.foreign() {
             &[][..]
@@ -448,7 +465,7 @@ impl ResidentKeyHolder {
         if made == 0 {
             return Ok(0);
         }
-        self.commit(next).map(|()| {
+        self.commit(next, leave).map(|()| {
             self.copies.due_now();
             made
         })
@@ -461,7 +478,7 @@ impl ResidentKeyHolder {
     /// Returns [`ResidentKeyErrorV1::CopyNotOurs`] after a look that found a
     /// copy that isn't ours, and the errors of [`Self::make_keys`].
     pub fn make_kept_out_key(&mut self, role: ResidentRoleV1) -> Result<[u8; 16]> {
-        self.usable()?;
+        let leave = self.started()?;
         if self.copies.foreign() {
             return Err(ResidentKeyErrorV1::CopyNotOurs);
         }
@@ -476,18 +493,18 @@ impl ResidentKeyHolder {
             .find(|id| !handed_out.contains(id) && !self.reserved.contains(id));
         let id = match spare {
             Some(id) => id,
-            None => self.add_kept_out_key(role)?,
+            None => self.add_kept_out_key(role, leave)?,
         };
         self.reserved.insert(id);
         Ok(id)
     }
 
-    fn add_kept_out_key(&mut self, role: ResidentRoleV1) -> Result<[u8; 16]> {
+    fn add_kept_out_key(&mut self, role: ResidentRoleV1, leave: Leave) -> Result<[u8; 16]> {
         new_key(role, self.fill).and_then(|entry| {
             let id = entry.key.id();
             let mut next = self.content.clone();
             next.host.kept_out_keys.push(entry);
-            self.commit(next).map(|()| id)
+            self.commit(next, leave).map(|()| id)
         })
     }
 
@@ -517,13 +534,13 @@ impl ResidentKeyHolder {
     /// reserved, [`ResidentKeyErrorV1::NotStarted`],
     /// [`ResidentKeyErrorV1::Closed`] and the errors of a write.
     pub fn mark_handed_out(&mut self, key_id: [u8; 16]) -> Result<()> {
-        self.usable()?;
+        let leave = self.started()?;
         if !self.reserved.contains(&key_id) {
             return Err(ResidentKeyErrorV1::UnknownKey);
         }
         let mut next = self.content.clone();
         next.host.handed_out.push(key_id);
-        self.commit(next).map(|()| {
+        self.commit(next, leave).map(|()| {
             self.reserved.remove(&key_id);
         })
     }
@@ -579,14 +596,14 @@ impl ResidentKeyHolder {
         time: WallTime,
         now: WallTime,
     ) -> Result<Option<ResidentFileNoteV1>> {
-        self.usable()?;
+        let leave = self.started()?;
         let keys = named_keys(&deletion).to_vec();
         let mut next = self.content.clone();
         let number = next.shared.number + 1;
         let told = record(&mut next.shared.log, deletion, time, number);
         forget(&mut next, &keys);
         self.hold_as_stand_in(&mut next, now);
-        self.commit(next)?;
+        self.commit(next, leave)?;
         self.copies.due_now();
         self.reserved.retain(|id| !keys.contains(id));
         let held = self.first_held().contains_key(&told);
@@ -600,7 +617,7 @@ impl ResidentKeyHolder {
     /// Returns [`ResidentKeyErrorV1::NotStarted`], [`ResidentKeyErrorV1::Closed`]
     /// and the errors of a write.
     pub fn drop_due_entries(&mut self, now: WallTime, noted: Option<NonZeroU64>) -> Result<()> {
-        self.usable()?;
+        let leave = self.started()?;
         let noted = noted.map_or(0, NonZeroU64::get);
         let numbers: BTreeSet<u64> = self.content.shared.log.iter().map(|e| e.number).collect();
         let held = self.first_held();
@@ -617,7 +634,7 @@ impl ResidentKeyHolder {
         next.shared.log.retain(|entry| entry.number > through);
         next.host.first_held.retain(|note| note.number > through);
         next.shared.dropped_through = through;
-        self.commit(next)
+        self.commit(next, leave)
     }
 
     const fn not_closed(&self) -> Result<()> {
@@ -726,7 +743,7 @@ impl ResidentKeyHolder {
     /// The one way to change the file: the number goes up by one if the part
     /// that the copy holds differs, the size bounds are checked and the whole
     /// content is written.
-    fn commit(&mut self, mut next: ResidentKeyFileV1) -> Result<()> {
+    fn commit(&mut self, mut next: ResidentKeyFileV1, _leave: Leave) -> Result<()> {
         if differs(&self.content.shared, &next.shared) {
             next.shared.number = self.content.shared.number + 1;
         }
@@ -740,11 +757,11 @@ impl ResidentKeyHolder {
         self.persist(next)
     }
 
-    /// Writes a content and takes it over once the directory is synced.
+    /// Writes a content and takes it over once the directory is synced. A
+    /// change of the file goes through [`Self::commit`]; only a whole file, a
+    /// new one or the one that is there, is written with this directly.
     fn persist(&mut self, next: ResidentKeyFileV1) -> Result<()> {
-        let bytes = next
-            .seal(&self.file_key)
-            .map_err(|_| ResidentKeyErrorV1::Refused)?;
+        let bytes = next.seal(&self.file_key).map_err(unsealable)?;
         match self.store(&bytes) {
             Ok(()) => {
                 self.content = next;
@@ -778,10 +795,12 @@ impl ResidentKeyHolder {
 
     fn store(&mut self, bytes: &[u8]) -> std::result::Result<(), Failed> {
         let name = self.names.file;
+        let written = self.written;
         let hook = &mut self.hook;
         Unfinished::create(&self.directory, name, hook)
             .and_then(|mut file| {
                 file.fill(bytes, hook)
+                    .and_then(|()| written.map_or(Ok(()), |time| file.date(time)))
                     .and_then(|()| file.check_name())
                     .and_then(|()| hook(Step::Rechecked))
                     .map(|()| file)
@@ -955,6 +974,16 @@ fn mark(content: &mut ResidentKeyFileV1, key_ids: &[[u8; 16]]) {
         .copied()
         .filter(|id| there.contains(id) && marked.insert(*id));
     content.host.handed_out.extend(unmarked);
+}
+
+/// The error for a content that can't be sealed. Only a log too long for any
+/// key file passes the size bound of a reader.
+fn unsealable(error: ResidentErrorV1) -> ResidentKeyErrorV1 {
+    if error == ResidentErrorV1::BoundsExceeded {
+        ResidentKeyErrorV1::DeletionDoesNotFit
+    } else {
+        ResidentKeyErrorV1::Refused
+    }
 }
 
 /// Adds the entry of a deletion to a log, and returns the highest number under
