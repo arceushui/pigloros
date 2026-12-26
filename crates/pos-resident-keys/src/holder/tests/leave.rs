@@ -39,7 +39,6 @@ fn no_change_is_written_to_a_file_older_than_the_store_says() -> TestResult {
         let destroyed = holder.destroy(erasure(1, Vec::new())?, now(), now());
         assert_eq!(destroyed.err(), Some(not_started));
         assert_eq!(holder.drop_due_entries(now(), None), Err(not_started));
-        assert_eq!(holder.begin_add_place(now()).err(), Some(not_started));
         assert_eq!(fs::read(key_path(&state))?, before, "{backup}");
     }
     Ok(())
@@ -103,5 +102,27 @@ fn a_start_takes_only_the_file_that_was_checked() -> TestResult {
         assert_eq!(started.err(), Some(ResidentKeyErrorV1::StalePlan));
         assert_eq!(fs::read(key_path(&state))?, before, "{again}");
     }
+    Ok(())
+}
+
+#[test]
+fn a_second_place_is_set_up_before_a_start_unless_the_file_is_old() -> TestResult {
+    let state = state()?;
+    let place = place()?;
+    let settings = placed(&state, place.path());
+    let created = ResidentKeyHolder::create(settings, file_key(), Some(recovery()?));
+    drop(created?);
+    let mut holder = ResidentKeyHolder::open(placed(&state, place.path()), file_key())?;
+    let facts = holder.facts();
+    let older = ResidentKeyErrorV1::Start(ResidentStartRefusalV1::KeyFileLostOrOld);
+    let newer = [noted(facts.file_id, facts.number + 1)];
+    let before = fs::read(key_path(&state))?;
+    assert_eq!(holder.begin_add_place(now(), &newer).err(), Some(older));
+    let current = [noted(facts.file_id, facts.number)];
+    let done = holder.begin_add_place(now(), &current)?.run();
+    assert_eq!(holder.add_second_place(&done, &newer), Err(older));
+    assert_eq!(fs::read(key_path(&state))?, before);
+    holder.add_second_place(&done, &current)?;
+    assert!(holder.facts().number > facts.number);
     Ok(())
 }

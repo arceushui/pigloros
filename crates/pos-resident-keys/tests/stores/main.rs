@@ -1010,9 +1010,10 @@ impl<D: Database> Town<D> {
 
     fn add_place(&mut self) -> TestResult {
         let now = self.tick();
+        let noted = self.data.facts()?.files;
         let holder = self.holder()?;
-        let set_up = holder.begin_add_place(now)?.run();
-        holder.add_second_place(&set_up)?;
+        let set_up = holder.begin_add_place(now, &noted)?.run();
+        holder.add_second_place(&set_up, &noted)?;
         Ok(())
     }
 

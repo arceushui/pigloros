@@ -238,7 +238,7 @@ fn a_failed_copy_or_set_up_names_no_key_id_path_or_person() -> TestResult {
     holder.hook = files::no_hook();
     let job = holder.prepare_copy(&looked, now())?.ok_or("no job")?;
     refused(&mut said, Error::JobOut, holder.begin_look(now()))?;
-    refused(&mut said, Error::JobOut, holder.begin_add_place(now()))?;
+    refused(&mut said, Error::JobOut, holder.begin_add_place(now(), &[]))?;
     let written = job.run();
     write!(said, "{:?} {:?}", written.outcome(), looked.answer())?;
     holder.hook = telling(&secrets);
@@ -251,12 +251,12 @@ fn a_failed_copy_or_set_up_names_no_key_id_path_or_person() -> TestResult {
     let dropped = holder.drop_due_entries(days(400), number);
     refused(&mut said, Error::NotWritten, dropped)?;
 
-    let mut job = holder.begin_add_place(now())?;
+    let mut job = holder.begin_add_place(now(), &[])?;
     job.hook = telling(&secrets);
-    let failed = holder.add_second_place(&job.run());
+    let failed = holder.add_second_place(&job.run(), &[]);
     refused(&mut said, Error::PlaceRefused, failed)?;
-    let done = holder.begin_add_place(now())?.run();
-    let added = holder.add_second_place(&done);
+    let done = holder.begin_add_place(now(), &[])?.run();
+    let added = holder.add_second_place(&done, &[]);
     refused(&mut said, Error::NotWritten, added)?;
     silent(&said, &secrets);
     Ok(())

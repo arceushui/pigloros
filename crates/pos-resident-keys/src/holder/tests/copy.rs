@@ -38,8 +38,8 @@ pub(super) fn placed(state: &TempDir, place: &Path) -> ResidentKeyConfigV1 {
 }
 
 pub(super) fn set_up(holder: &mut ResidentKeyHolder) -> Result<()> {
-    let done = holder.begin_add_place(now())?.run();
-    holder.add_second_place(&done)
+    let done = holder.begin_add_place(now(), &[])?.run();
+    holder.add_second_place(&done, &[])
 }
 
 pub(super) fn look(holder: &mut ResidentKeyHolder, time: WallTime) -> Result<ResidentLookV1> {
@@ -659,7 +659,7 @@ fn one_job_is_out_at_a_time_and_holds_up_nothing_else() -> TestResult {
     let hanging = holder.begin_look(days(1))?;
     let refused = ResidentKeyErrorV1::JobOut;
     assert_eq!(holder.begin_look(days(2)).err(), Some(refused));
-    assert_eq!(holder.begin_add_place(days(2)).err(), Some(refused));
+    assert_eq!(holder.begin_add_place(days(2), &[]).err(), Some(refused));
     assert_eq!(holder.status().job_out_since, Some(days(1)));
     holder.make_keys()?;
     assert!(holder.with_keys(&[marked], |_| ()).is_ok());
@@ -947,7 +947,7 @@ fn a_copy_is_only_prepared_for_a_started_holder() -> TestResult {
     assert_eq!(holder.prepare_copy(&looked, now()).err(), Some(refused));
     // The answer is noted all the same.
     assert_eq!(holder.status().last_answer, Some(looked.answer()));
-    assert_eq!(holder.begin_add_place(now()).err(), Some(refused));
+    assert_eq!(holder.begin_add_place(now(), &[]).err(), Some(refused));
     start(&mut holder)?;
     let job = holder.prepare_copy(&looked, now())?.ok_or("no job")?;
     let written = job.run();

@@ -6,7 +6,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
-use pos_core::{ResidentFileNoteV1, ResidentRoleV1, WallTime};
+use pos_core::{ResidentFileNoteV1, ResidentNotedFileV1, ResidentRoleV1, WallTime};
 use pos_crypto::resident::copy::{resident_copy_digest_v1, seal_resident_copy_v1};
 use pos_crypto::resident::key_file::{
     ResidentCopyNoteV1, ResidentFirstHeldV1, ResidentKeyFileV1, ResidentReceiptNoteV1,
@@ -450,15 +450,21 @@ impl ResidentKeyHolder {
             .inspect_err(|_| self.copies.failed(now))
     }
 
-    /// A job that checks the second place and writes its mark there.
+    /// A job that checks the second place and writes its mark there. It and
+    /// [`Self::add_second_place`] can be used before the holder is started.
+    /// `noted` is what the store has noted of this holder's key files.
     ///
     /// # Errors
-    /// Returns [`ResidentKeyErrorV1::NotStarted`],
-    /// [`ResidentKeyErrorV1::Closed`], [`ResidentKeyErrorV1::NoBackup`],
-    /// [`ResidentKeyErrorV1::PlaceRefused`] if no second place is named and
-    /// [`ResidentKeyErrorV1::JobOut`].
-    pub fn begin_add_place(&mut self, now: WallTime) -> Result<ResidentPlaceJobV1> {
-        self.usable()?;
+    /// Returns [`ResidentKeyErrorV1::Start`] while the key file is older than
+    /// `noted` says, [`ResidentKeyErrorV1::Closed`],
+    /// [`ResidentKeyErrorV1::NoBackup`], [`ResidentKeyErrorV1::PlaceRefused`]
+    /// if no second place is named and [`ResidentKeyErrorV1::JobOut`].
+    pub fn begin_add_place(
+        &mut self,
+        now: WallTime,
+        noted: &[ResidentNotedFileV1],
+    ) -> Result<ResidentPlaceJobV1> {
+        self.not_older_than(noted)?;
         if self.content.host.backup.is_none() {
             return Err(ResidentKeyErrorV1::NoBackup);
         }
@@ -473,12 +479,16 @@ impl ResidentKeyHolder {
     /// Makes a new check code for a second place that has been set up.
     ///
     /// # Errors
-    /// Returns [`ResidentKeyErrorV1::NotStarted`],
-    /// [`ResidentKeyErrorV1::Closed`],
+    /// Returns [`ResidentKeyErrorV1::Start`] while the key file is older than
+    /// `noted` says, [`ResidentKeyErrorV1::Closed`],
     /// [`ResidentKeyErrorV1::PlaceRefused`] if the setting up failed,
     /// [`ResidentKeyErrorV1::Entropy`] and the errors of a write.
-    pub fn add_second_place(&mut self, set_up: &ResidentPlaceSetUpV1) -> Result<()> {
-        let leave = self.started()?;
+    pub fn add_second_place(
+        &mut self,
+        set_up: &ResidentPlaceSetUpV1,
+        noted: &[ResidentNotedFileV1],
+    ) -> Result<()> {
+        let leave = self.not_older_than(noted)?;
         if !set_up.done {
             return Err(ResidentKeyErrorV1::PlaceRefused);
         }
