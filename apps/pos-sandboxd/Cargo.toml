@@ -72,7 +72,7 @@ tokio = { version = "1", default-features = false, features = [
   "sync",
   "time",
 ] }
-zbus = { version = "=6.6.0", default-features = false, features = [
+zbus = { version = "=6.8.0", default-features = false, features = [
   "proxy",
   "tokio",
 ] }
@@ -83,7 +83,7 @@ zbus_systemd = { version = "=0.26201.0", default-features = false, features = [
 # ADR-087 MountImage transport. The facade needs its `tokio` runtime feature
 # for descriptor support; production code supplies its own atomic
 # close-on-exec socket instead of zlink's Tokio Unix stream.
-zlink = { version = "=0.10.0", default-features = false, features = [
+zlink = { version = "=0.10.2", default-features = false, features = [
   "tokio",
   "tracing",
 ] }
@@ -106,12 +106,12 @@ pos-reference = { path = "../../crates/pos-reference", features = [
 ] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
-zlink = { version = "=0.10.0", default-features = false, features = [
+zlink = { version = "=0.10.2", default-features = false, features = [
   "proxy",
   "tokio",
   "tracing",
 ] }
-zbus = { version = "=6.6.0", default-features = false, features = [
+zbus = { version = "=6.8.0", default-features = false, features = [
   "p2p",
   "service",
   "tokio",
