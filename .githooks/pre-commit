@@ -3,6 +3,10 @@
 # Install: git config core.hooksPath .githooks
 set -euo pipefail
 
+# The incremental cache fills most of each worktree's target directory. It only
+# speeds up the next Clippy run, so the hook does without it.
+export CARGO_INCREMENTAL=0
+
 echo "pre-commit: cargo fmt --check"
 cargo fmt --all -- --check
 
