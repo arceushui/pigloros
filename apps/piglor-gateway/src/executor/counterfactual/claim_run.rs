@@ -516,16 +516,21 @@ impl<P: ClaimRunPortsV1, B: BackoffV1> Claim<'_, P, B> {
 
     async fn drive(&mut self, member: u8, held: HeldMemberV1) -> Result<MemberResultV1, Halt> {
         let mut ports = self.ports.member_ports(member);
+        let backoff = &mut *self.backoff;
         let outcome = match held {
             HeldMemberV1::Committed {
                 generation,
                 committed_through_tick,
             } => {
-                let backoff = &mut *self.backoff;
                 let tick = committed_through_tick;
                 resume_member(&mut ports, backoff, self.id, member, &generation, tick).await
             }
-            _ => run_member(&mut ports, &mut *self.backoff, self.id, member).await,
+            HeldMemberV1::Uncommitted { timeline_id } => {
+                run_member(&mut ports, backoff, self.id, member, Some(timeline_id)).await
+            }
+            HeldMemberV1::NoChild | HeldMemberV1::Lost => {
+                run_member(&mut ports, backoff, self.id, member, None).await
+            }
         };
         self.absorb(outcome)
     }
@@ -537,6 +542,8 @@ impl<P: ClaimRunPortsV1, B: BackoffV1> Claim<'_, P, B> {
                 self.stop = Some(cause);
                 Ok(result)
             }
+            MemberOutcomeV1::ClaimEnds(end) => Err(Halt::Mark(end)),
+            MemberOutcomeV1::Unread => Err(Halt::Stop(ClaimOutcomeV1::Unread)),
             MemberOutcomeV1::StaleStopped => Err(Halt::Stop(ClaimOutcomeV1::StaleStopped)),
             MemberOutcomeV1::PoisonedStopped => Err(Halt::Stop(ClaimOutcomeV1::PoisonedStopped)),
         }
