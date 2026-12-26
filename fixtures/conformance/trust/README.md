@@ -117,8 +117,8 @@ sign-conformance-report trust-snapshot --operator-key local-operator.pem \
 A first record takes the minimum versions of the Draft list. A later one keeps every minimum
 version and revocation of the previous record, raises a version to the Draft list's where that is
 higher, adds the kinds only the Draft list has, never lowers or drops one, and adds any
-`--revoked-key-id` (`ckr1-` and the 64 lowercase hex digits of the key id, or
-`erasure-bundle/NAME`) or `--revoked-artifact`.
+`--revoked-key-id` (`ckr1-` and the 64 lowercase hex digits of the key id,
+`erasure-signer/` and those of an ELB1 signer's public key, or `erasure-bundle/NAME`) or `--revoked-artifact`.
 
 The operator root of a record is its trust root outside `erasure-bundle/`. The record that
 `trust-snapshot --previous` names must have exactly one, which signs it, and that root is the operator key; after an operator key change,
@@ -146,9 +146,9 @@ sign-conformance-report trust-snapshot --operator-key local-operator.pem \
 
 Then run `provision-local-erasure` with `--issued-by erasure-bundle/local-2` and sign the new ELB1
 with the new key, following the
-[Gateway's procedure](../../../apps/piglor-gateway/README.md#local-erasure-authority). This command
-cannot revoke an `erasure-signer/` key id, which that procedure needs when the signer key is
-compromised.
+[Gateway's procedure](../../../apps/piglor-gateway/README.md#local-erasure-authority). When the
+signer key is compromised, that procedure needs `--revoked-key-id erasure-signer/<64 hex>` in the
+same way.
 
 ### Erasure bundles
 

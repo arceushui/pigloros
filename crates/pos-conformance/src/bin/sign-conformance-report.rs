@@ -40,9 +40,10 @@
 //! `trust-snapshot` builds a TPS1 record whose trust roots are the operator key and the
 //! `erasure-bundle/` roots, one for each `--bundle-root` and each the previous record holds. No
 //! two roots hold one key, and a root of the previous record keeps its key. Its
-//! `--revoked-key-id` is `ckr1-` and the 64 lowercase hex digits of the key id, or
-//! `erasure-bundle/NAME`, which revokes that bundle root: the Local erasure loader then refuses
-//! every bundle the root signed. The root itself stays in the record, and no `--bundle-root` may
+//! `--revoked-key-id` is `ckr1-` and the 64 lowercase hex digits of the key id,
+//! `erasure-signer/` and those of the public key of an ELB1 signer, or `erasure-bundle/NAME`,
+//! which revokes that bundle root: the Local erasure loader then refuses every bundle the root
+//! signed. The root itself stays in the record, and no `--bundle-root` may
 //! name a revoked key id. Without `--previous` its epoch is 1 and its minimum versions are those
 //! of the Draft snapshot.
 //!
@@ -100,8 +101,8 @@ use pos_conformance::{
     MAX_STORE_MANIFEST_NODE_BYTES_V1, MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
 };
 use pos_core::{
-    KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, LocalErasureBundleV1,
-    ERASURE_BUNDLE_ROOT_PREFIX_V1,
+    local_erasure_signer_key_id_v1, KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1,
+    KeyRoleV1, LocalErasureBundleV1, ERASURE_BUNDLE_ROOT_PREFIX_V1, ERASURE_SIGNER_KEY_PREFIX_V1,
 };
 use pos_crypto::dsse::key_id_v1;
 use pos_crypto::key_roles::SigningKeyMaterial;
@@ -718,23 +719,28 @@ fn is_bundle_root_id(key_id: &str) -> bool {
         .is_some_and(|name| !name.is_empty())
 }
 
-/// Whether `id` is the only form that revokes a conformance key, or names a bundle root.
+/// Whether `id` is the only form that revokes a conformance or ELB1 signer key, or names a bundle
+/// root.
 fn revokes_a_key(id: &str) -> bool {
     is_bundle_root_id(id)
+        || id
+            .strip_prefix(ERASURE_SIGNER_KEY_PREFIX_V1)
+            .and_then(decode_hex_digest)
+            .is_some_and(|public_key| local_erasure_signer_key_id_v1(&public_key) == id)
         || id
             .strip_prefix("ckr1-")
             .and_then(decode_hex_digest)
             .is_some_and(|key_id| conformance_revoked_key_id_v1(&key_id) == id)
 }
 
-/// The `--revoked-key-id` values, each a conformance key id or a bundle root key id.
+/// The `--revoked-key-id` values, each a conformance, ELB1 signer or bundle root key id.
 fn revoked_key_ids(flags: &Flags) -> Result<BTreeSet<String>, Failure> {
     let ids = flags.texts("revoked-key-id")?;
     if ids.iter().all(|id| revokes_a_key(id)) {
         Ok(ids.into_iter().collect())
     } else {
         Err(usage(
-            "--revoked-key-id is not ckr1- and 64 lowercase hex digits, or erasure-bundle/NAME",
+            "--revoked-key-id is not ckr1- or erasure-signer/ and 64 lowercase hex digits, or erasure-bundle/NAME",
         ))
     }
 }

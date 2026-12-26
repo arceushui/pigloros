@@ -1734,11 +1734,18 @@ fn a_trust_snapshot_takes_a_revoked_key_id_in_its_revoking_form_only() -> TestRe
     let arguments = files.snapshot_arguments("out");
     let bare = hex(&[1; 32]);
     let upper = format!("ckr1-{}", hex(&[0xab; 32]).to_uppercase());
-    for id in [bare.as_str(), "ckr1-short", upper.as_str()] {
+    let upper_signer = format!("erasure-signer/{}", hex(&[0xab; 32]).to_uppercase());
+    for id in [
+        bare.as_str(),
+        "ckr1-short",
+        upper.as_str(),
+        "erasure-signer/short",
+        upper_signer.as_str(),
+    ] {
         refused(
             &run(&followed_by(arguments.clone(), &[("--revoked-key-id", id)]))?,
             2,
-            "usage: --revoked-key-id is not ckr1- and 64 lowercase hex digits, or erasure-bundle/NAME\n",
+            "usage: --revoked-key-id is not ckr1- or erasure-signer/ and 64 lowercase hex digits, or erasure-bundle/NAME\n",
         );
     }
     let revoking = followed_by(arguments.clone(), &[("--revoked-key-id", "key")]);
@@ -1757,9 +1764,18 @@ fn a_trust_snapshot_takes_a_revoked_key_id_in_its_revoking_form_only() -> TestRe
             &[("--revoked-key-id", &format!("pkr1-{}", hex(&[1; 32])))],
         ))?,
         2,
-        "usage: --revoked-key-id is not ckr1- and 64 lowercase hex digits, or erasure-bundle/NAME\n",
+        "usage: --revoked-key-id is not ckr1- or erasure-signer/ and 64 lowercase hex digits, or erasure-bundle/NAME\n",
     );
     assert!(!files.sandbox.path("out").exists());
+    let signer = format!("erasure-signer/{}", hex(&[0xab; 32]));
+    let output = run(&followed_by(
+        files.snapshot_arguments("out"),
+        &[("--revoked-key-id", &signer)],
+    ))?;
+    assert_eq!(output.code, Some(0));
+    let bytes = fs::read(files.sandbox.path("out"))?;
+    let record = TrustPolicySnapshotV1::from_canonical_cbor(&bytes)?;
+    assert_eq!(record.revoked_key_ids, [signer]);
     Ok(())
 }
 
