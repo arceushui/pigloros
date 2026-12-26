@@ -438,8 +438,8 @@ fn committed_frontier(
 /// # Errors
 /// In read order: an erased Fork or parent, a generation record that is lost or
 /// does not fit the claim, a lost room, the content record, which ends the
-/// claim when erased, then the pre-Fork check of [`rebuild_member_plan`]. A read that failed on a poisoned host is
-/// [`ResumeRefusalV1::Held`].
+/// claim when erased, then the pre-Fork check of [`rebuild_member_plan`]. A
+/// read that failed on a poisoned host is [`ResumeRefusalV1::Held`].
 pub fn rebuild_committed_member_plan(
     host: &mut ErasureExecutionHostV1,
     claim: ClaimRefV1<'_>,
