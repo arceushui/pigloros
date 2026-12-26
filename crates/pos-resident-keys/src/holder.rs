@@ -3,10 +3,12 @@
 mod again;
 mod copies;
 mod files;
+mod finish;
 mod jobs;
 mod place;
 mod recovery;
 mod restore;
+mod standing;
 mod unknown;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,10 +40,11 @@ use crate::{
     grant_of, named_keys, GrowingLog, ResidentFileFactsV1, ResidentKeyErrorV1, ResidentKeyFactV1,
     ResidentLogFactV1, ResidentStartLeftV1, ResidentStartPlanV1,
 };
-pub use again::ResidentStartedAgainV1;
+pub use again::{ResidentNewFileV1, ResidentStartedAgainV1};
 use copies::Copies;
 pub use copies::{ResidentNotOursHoldV1, ResidentReceiptStateV1, ResidentStatusV1};
 use files::{Found, Hook, Step, Unfinished};
+pub use finish::{ResidentFinishedRestoreV1, ResidentFinishedV1};
 pub use jobs::{
     ResidentCopiedV1, ResidentCopyJobV1, ResidentCopyOutcomeV1, ResidentLookJobV1, ResidentLookV1,
     ResidentPlaceJobV1, ResidentPlaceSetUpV1,

@@ -66,4 +66,14 @@ pub enum ResidentKeyErrorV1 {
     StoreNotesAnotherFile,
     #[error("there is a readable key file that isn't older than the copy")]
     KeyFileNotOlder,
+    #[error("there is a readable key file of another file id than the copy")]
+    KeyFileOfAnotherId,
+    #[error("the key file that is there opens with the new file key")]
+    KeyFileUnderNewKey,
+    #[error("the key file that is there couldn't be read")]
+    KeyFileNotRead,
+    #[error("the key file that is there isn't a private file with mode 0600 and one link")]
+    KeyFileNotPrivate,
+    #[error("the key file that is there is larger than a key file can be")]
+    KeyFileTooLarge,
 }

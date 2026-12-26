@@ -23,9 +23,9 @@ use zeroize::Zeroizing;
 use super::copies::second_place;
 use super::files::{self, Found};
 use super::place::Place;
+use super::standing::{standing, Standing};
 use super::{
-    enter, random, read_file, Fill, Hook, Names, ResidentKeyConfigV1, ResidentKeyHolder,
-    ResidentPlaceJobV1, Result,
+    enter, random, Fill, Hook, ResidentKeyConfigV1, ResidentKeyHolder, ResidentPlaceJobV1, Result,
 };
 use crate::{noted_number, ResidentKeyErrorV1};
 
@@ -33,14 +33,16 @@ use crate::{noted_number, ResidentKeyErrorV1};
 /// recovery key.
 #[derive(Clone, Copy)]
 pub struct ResidentRestoreV1<'a> {
+    /// The new file key, under which the key file is written.
+    pub new_file_key: &'a [u8; 32],
     /// The checking key that the holder showed.
     pub checking_key: ResidentCheckingKeyV1,
     /// The holder's latest receipt, or none if the operator says there is none.
     pub receipt: Option<ResidentReceiptTextV1>,
     /// What the store notes for this holder, the last noted file id first.
     pub noted: &'a [ResidentNotedFileV1],
-    /// The file key that the host has now, if it has one, with which a key
-    /// file that is there is read.
+    /// The file key that the host has now, if it has one that decrypts, with
+    /// which a key file that is there is read.
     pub present_file_key: Option<&'a [u8; 32]>,
 }
 
@@ -50,6 +52,9 @@ pub struct ResidentRestoreCheckV1 {
     /// The keys of rooms without a backup that are lost with the key file
     /// that is there.
     pub kept_out_lost: usize,
+    /// A key file that neither file key opens is replaced. Any keys kept out
+    /// of the copy are lost with it, and their number isn't known.
+    pub replaces_unreadable: bool,
 }
 
 /// What a restore did.
@@ -70,31 +75,6 @@ struct Admitted {
 }
 
 impl ResidentRestoreV1<'_> {
-    /// Fails for a readable key file that isn't older than the copy, and
-    /// says what is lost with one that may be replaced.
-    fn replaces(
-        &self,
-        state: &OwnedFd,
-        copy: ResidentCopyHeaderV1,
-    ) -> Result<ResidentRestoreCheckV1> {
-        let name = Names::of(copy.holder).file;
-        let present = self
-            .present_file_key
-            .and_then(|key| read_file(state, name, key, copy.holder).ok());
-        present.map_or_else(
-            || Ok(ResidentRestoreCheckV1::default()),
-            |(_, file)| {
-                if file.shared.file_id == copy.file_id && file.shared.number >= copy.number {
-                    Err(ResidentKeyErrorV1::KeyFileNotOlder)
-                } else {
-                    Ok(ResidentRestoreCheckV1 {
-                        kept_out_lost: file.host.kept_out_keys.len(),
-                    })
-                }
-            },
-        )
-    }
-
     /// Fails if the receipt or the store tells of a later copy or of another
     /// file than the copy.
     fn allows(&self, copy: ResidentCopyHeaderV1) -> Result<()> {
@@ -119,19 +99,48 @@ impl ResidentRestoreV1<'_> {
         }
     }
 
-    /// Reads the copy and makes every check that needs no recovery key.
+    /// Looks at the key file that is there, reads the copy and makes every
+    /// check that needs no recovery key.
     fn admit(&self, state: &OwnedFd, config: &ResidentKeyConfigV1) -> Result<Admitted> {
+        let there = standing(
+            state,
+            config.holder,
+            self.new_file_key,
+            self.present_file_key,
+        )?;
+        let (present, replaces_unreadable) = match there {
+            Standing::Nothing => (None, false),
+            Standing::Unreadable => (None, true),
+            Standing::New(_) => return Err(ResidentKeyErrorV1::KeyFileUnderNewKey),
+            Standing::Present(file) => (Some(file), false),
+        };
         let place = second_place(config).ok_or(ResidentKeyErrorV1::PlaceRefused)?;
         let (directory, bytes) = read_copy(&place)?;
         let header = verify_resident_copy_v1(&bytes, config.holder, self.checking_key)
             .map_err(ResidentKeyErrorV1::CopyNotOpened)?;
-        let check = self.replaces(state, header)?;
+        let kept_out_lost = present.map_or(Ok(0), |file| lost_with(&file, header))?;
+        let check = ResidentRestoreCheckV1 {
+            kept_out_lost,
+            replaces_unreadable,
+        };
         self.allows(header).map(|()| Admitted {
             place,
             directory,
             bytes,
             check,
         })
+    }
+}
+
+/// Fails for a readable key file that the copy may not replace, and counts
+/// the keys kept out of the copy that are lost with one that it may.
+fn lost_with(file: &ResidentKeyFileV1, copy: ResidentCopyHeaderV1) -> Result<usize> {
+    if file.shared.file_id != copy.file_id {
+        Err(ResidentKeyErrorV1::KeyFileOfAnotherId)
+    } else if file.shared.number >= copy.number {
+        Err(ResidentKeyErrorV1::KeyFileNotOlder)
+    } else {
+        Ok(file.host.kept_out_keys.len())
     }
 }
 
@@ -151,19 +160,26 @@ impl ResidentKeyHolder {
             .and_then(|(state, _lock)| given.admit(&state, config).map(|admitted| admitted.check))
     }
 
-    /// Writes the key file from the copy at the second place, under a new file
-    /// key and with a new signing seed. Every key is marked as handed out, the
+    /// Writes the key file from the copy at the second place, under the new
+    /// file key and with a new signing seed. Every key is marked as handed out, the
     /// copy is the last confirmed one, the check code isn't entered, there is
     /// no receipt and the file is marked as just restored. Then writes the
     /// mark at the second place if it is missing there.
     ///
-    /// Run it again after a crash. Keys of rooms without a backup are gone.
+    /// Run [`Self::finish_earlier_run`] first. After a crash before the file
+    /// was written, run the restore again. Keys of rooms without a backup are
+    /// gone.
     ///
     /// # Errors
     /// Returns [`ResidentKeyErrorV1::PlaceRefused`] for a second place that
     /// isn't named or isn't a private directory,
     /// [`ResidentKeyErrorV1::NoCopy`], [`ResidentKeyErrorV1::CopyNotOpened`],
     /// [`ResidentKeyErrorV1::KeyFileNotOlder`],
+    /// [`ResidentKeyErrorV1::KeyFileOfAnotherId`],
+    /// [`ResidentKeyErrorV1::KeyFileUnderNewKey`] for a file that an earlier
+    /// run wrote, [`ResidentKeyErrorV1::KeyFileNotRead`],
+    /// [`ResidentKeyErrorV1::KeyFileNotPrivate`],
+    /// [`ResidentKeyErrorV1::KeyFileTooLarge`],
     /// [`ResidentKeyErrorV1::ReceiptDiffers`],
     /// [`ResidentKeyErrorV1::StoreNotesLater`],
     /// [`ResidentKeyErrorV1::StoreNotesAnotherFile`],
@@ -173,26 +189,16 @@ impl ResidentKeyHolder {
     /// is as it was after each but a failed write.
     pub fn restore(
         config: ResidentKeyConfigV1,
-        file_key: Zeroizing<[u8; 32]>,
         recovery_key: &ResidentRecoveryKeyV1,
         given: &ResidentRestoreV1<'_>,
         now: WallTime,
     ) -> Result<ResidentRestoredV1> {
         let hooks = [files::no_hook(), files::no_hook()];
-        Self::restore_with(
-            config,
-            file_key,
-            recovery_key,
-            given,
-            now,
-            getrandom::fill,
-            hooks,
-        )
+        Self::restore_with(config, recovery_key, given, now, getrandom::fill, hooks)
     }
 
     pub(super) fn restore_with(
         config: ResidentKeyConfigV1,
-        file_key: Zeroizing<[u8; 32]>,
         recovery_key: &ResidentRecoveryKeyV1,
         given: &ResidentRestoreV1<'_>,
         now: WallTime,
@@ -215,6 +221,7 @@ impl ResidentKeyHolder {
             };
             let checking_key = backup.signing_seed.checking_key();
             let content = restored(shared, copy, backup, now);
+            let file_key = Zeroizing::new(*given.new_file_key);
             let mut holder = Self::held(config, state, lock, file_key, content.clone());
             holder.hook = hook;
             holder.persist(content).map(|()| ResidentRestoredV1 {
@@ -226,7 +233,7 @@ impl ResidentKeyHolder {
 }
 
 /// The copy at a second place, and the open directory.
-fn read_copy(place: &Place) -> Result<(OwnedFd, Vec<u8>)> {
+pub(super) fn read_copy(place: &Place) -> Result<(OwnedFd, Vec<u8>)> {
     let private = |directory: &OwnedFd| {
         fs::fstat(directory).is_ok_and(|stat| files::private_directory(&stat))
     };
@@ -274,7 +281,7 @@ fn restored(
 
 /// Writes the mark at the place, if it is missing and the place passes the
 /// checks of setting one up, and says whether it is there.
-fn mark_place(place: Place, directory: &OwnedFd, hook: Hook) -> bool {
+pub(super) fn mark_place(place: Place, directory: &OwnedFd, hook: Hook) -> bool {
     place.marked(directory) || {
         let token = Arc::new(());
         ResidentPlaceJobV1 { place, token, hook }.run().done

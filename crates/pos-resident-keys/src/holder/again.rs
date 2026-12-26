@@ -5,18 +5,20 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use pos_core::{
-    ResidentKeyAssignmentV1, ResidentKeyRowV1, ResidentKeyStateV1, ResidentStartFactsV1, WallTime,
+    ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyRowV1, ResidentKeyStateV1,
+    ResidentStartFactsV1, WallTime,
 };
 use pos_crypto::resident::key_file::{
     ResidentFirstHeldV1, ResidentKeyEntryV1, ResidentKeyFileV1, ResidentLogEntryV1,
 };
 use pos_crypto::resident::keys::ResidentRecoveryPublicKeyV1;
+use rustix::fd::OwnedFd;
 use zeroize::Zeroizing;
 
 use super::copies::begin_first_copy;
+use super::standing::{standing, Standing};
 use super::{
-    enter, files, new_content, read_file, Fill, Hook, Names, Phase, ResidentKeyConfigV1,
-    ResidentKeyHolder, Result,
+    enter, files, new_content, Fill, Hook, Phase, ResidentKeyConfigV1, ResidentKeyHolder, Result,
 };
 use crate::{
     log_for_new_file, named_keys, ResidentKeyErrorV1, ResidentRegistryActionV1,
@@ -43,6 +45,31 @@ impl fmt::Debug for ResidentStartedAgainV1 {
             .field("lost", &self.lost.len())
             .field("with_registry", &self.with_registry.len())
             .finish()
+    }
+}
+
+/// What a new key file is made from when the old one is missing or can't be
+/// read.
+#[derive(Clone, Copy)]
+pub struct ResidentNewFileV1<'a> {
+    /// The new file key, under which the key file is written.
+    pub new_file_key: &'a [u8; 32],
+    /// The file key that the host has now, if it has one that decrypts.
+    pub present_file_key: Option<&'a [u8; 32]>,
+    /// The public recovery key of a new backup.
+    pub recovery: Option<ResidentRecoveryPublicKeyV1>,
+}
+
+impl ResidentNewFileV1<'_> {
+    /// Fails for a key file that may not be replaced, and says whether one is
+    /// there that neither file key opens.
+    fn replaces_unreadable(&self, state: &OwnedFd, holder: ResidentHolderV1) -> Result<bool> {
+        match standing(state, holder, self.new_file_key, self.present_file_key)? {
+            Standing::Nothing => Ok(false),
+            Standing::Unreadable => Ok(true),
+            Standing::New(_) => Err(ResidentKeyErrorV1::KeyFileUnderNewKey),
+            Standing::Present(_) => Err(ResidentKeyErrorV1::Exists),
+        }
     }
 }
 
@@ -84,50 +111,59 @@ impl ResidentKeyHolder {
         })
     }
 
-    /// Starts again when the old key file is missing or can't be read: writes
-    /// a new one under `file_key`, with a new backup if a public recovery key
-    /// is given. It has no key, and the log has what the store holds.
+    /// Makes the checks of [`Self::start_again_without_old_file`], changes no
+    /// file that holds anything, and says whether a key file that neither file
+    /// key opens would be replaced. Ask this first, so that the operator can
+    /// agree to losing any keys kept out of a copy, whose number isn't known.
     ///
     /// # Errors
-    /// Returns [`ResidentKeyErrorV1::Exists`] for a file that `file_key`
-    /// reads, which [`Self::start_again`] takes, [`ResidentKeyErrorV1::Busy`]
-    /// while another process holds the lock,
+    /// Returns the errors of [`Self::start_again_without_old_file`] other than
+    /// those of entropy and of a write.
+    pub fn check_start_again_without_old_file(
+        config: &ResidentKeyConfigV1,
+        given: &ResidentNewFileV1<'_>,
+    ) -> Result<bool> {
+        enter(config).and_then(|(state, _lock)| given.replaces_unreadable(&state, config.holder))
+    }
+
+    /// Starts again when the old key file is missing or can't be read: writes
+    /// a new one under the new file key, with a new backup if a public
+    /// recovery key is given. It has no key, and the log has what the store
+    /// holds. Run [`Self::finish_earlier_run`] first.
+    ///
+    /// # Errors
+    /// Returns [`ResidentKeyErrorV1::Exists`] for a file that the present file
+    /// key opens, which [`Self::start_again`] takes,
+    /// [`ResidentKeyErrorV1::KeyFileUnderNewKey`] for one that an earlier run
+    /// wrote, [`ResidentKeyErrorV1::KeyFileNotRead`],
+    /// [`ResidentKeyErrorV1::KeyFileNotPrivate`] or
+    /// [`ResidentKeyErrorV1::KeyFileTooLarge`] for one that may be healthy,
+    /// [`ResidentKeyErrorV1::Busy`] while another process holds the lock,
     /// [`ResidentKeyErrorV1::Unreadable`] for a state directory or lock file
     /// that can't be used, [`ResidentKeyErrorV1::Entropy`] and the errors of a
     /// write.
     pub fn start_again_without_old_file(
         config: ResidentKeyConfigV1,
-        file_key: Zeroizing<[u8; 32]>,
-        recovery: Option<ResidentRecoveryPublicKeyV1>,
+        given: &ResidentNewFileV1<'_>,
         store: &ResidentStartFactsV1,
         now: WallTime,
     ) -> Result<(Self, ResidentStartedAgainV1)> {
-        Self::without_old_file_with(
-            config,
-            file_key,
-            recovery,
-            store,
-            now,
-            getrandom::fill,
-            files::no_hook(),
-        )
+        let hook = files::no_hook();
+        Self::without_old_file_with(config, given, store, now, getrandom::fill, hook)
     }
 
     pub(super) fn without_old_file_with(
         config: ResidentKeyConfigV1,
-        file_key: Zeroizing<[u8; 32]>,
-        recovery: Option<ResidentRecoveryPublicKeyV1>,
+        given: &ResidentNewFileV1<'_>,
         store: &ResidentStartFactsV1,
         now: WallTime,
         fill: Fill,
         hook: Hook,
     ) -> Result<(Self, ResidentStartedAgainV1)> {
         let (directory, lock) = enter(&config)?;
-        let name = Names::of(config.holder).file;
-        if read_file(&directory, name, &file_key, config.holder).is_ok() {
-            return Err(ResidentKeyErrorV1::Exists);
-        }
-        new_content(config.holder, recovery, fill).and_then(|next| {
+        given.replaces_unreadable(&directory, config.holder)?;
+        new_content(config.holder, given.recovery, fill).and_then(|next| {
+            let file_key = Zeroizing::new(*given.new_file_key);
             let mut holder = Self::held(config, directory, lock, file_key, next.clone());
             holder.fill = fill;
             holder.hook = hook;

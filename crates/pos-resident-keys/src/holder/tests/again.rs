@@ -5,14 +5,23 @@ use pos_core::{
     ResidentGrantStandingV1, ResidentStoredErasureV1,
 };
 
-use super::copy::{copy, copy_path, look, place, placed, set_up, with_place};
+use super::copy::{copy, copy_path, look, place, placed, put, set_up, with_place};
 use super::*;
-use crate::{ResidentRegistryActionV1, ResidentStartedAgainV1};
+use crate::{ResidentNewFileV1, ResidentRegistryActionV1, ResidentStartedAgainV1};
 
 const NEW_KEY: [u8; 32] = [0xd2; 32];
 
 fn new_key_file() -> Zeroizing<[u8; 32]> {
     Zeroizing::new(NEW_KEY)
+}
+
+/// A new file for a host that has the usual file key.
+const fn new_file(recovery: Option<ResidentRecoveryPublicKeyV1>) -> ResidentNewFileV1<'static> {
+    ResidentNewFileV1 {
+        new_file_key: &NEW_KEY,
+        present_file_key: Some(&FILE_KEY),
+        recovery,
+    }
 }
 
 fn grant(number: u8) -> ResidentGrantRefV1 {
@@ -351,19 +360,18 @@ fn without_the_old_file_the_new_one_has_the_store_and_no_keys() -> TestResult {
     for there in [false, true] {
         let state = state()?;
         if there {
-            drop(created(&state, true)?);
+            put(&key_path(&state), b"damaged")?;
         }
         let mut outside = active([2; 16]);
         outside.kept_out_of_copy = true;
         let mut store = store_with(vec![active([1; 16]), outside]);
         store.erasures = vec![stored(1, now())?];
-        let (holder, started) = ResidentKeyHolder::start_again_without_old_file(
-            config(&state),
-            new_key_file(),
-            Some(recovery()?),
-            &store,
-            now(),
-        )?;
+        let given = new_file(Some(recovery()?));
+        let checked =
+            ResidentKeyHolder::check_start_again_without_old_file(&config(&state), &given);
+        assert_eq!(checked, Ok(there));
+        let (holder, started) =
+            ResidentKeyHolder::start_again_without_old_file(config(&state), &given, &store, now())?;
         assert_eq!(started.lost, [[1; 16], [2; 16]]);
         let facts = holder.facts();
         assert!(facts.keys.is_empty() && facts.backup && !facts.stands_in);
@@ -390,8 +398,7 @@ fn without_a_backup_the_new_file_stands_in() -> TestResult {
     store.erasures = vec![stored(1, now())?];
     let (mut holder, started) = ResidentKeyHolder::start_again_without_old_file(
         config(&state),
-        new_key_file(),
-        None,
+        &new_file(None),
         &store,
         days(1),
     )?;
@@ -409,32 +416,25 @@ fn a_file_that_can_be_read_isnt_written_over_without_it() -> TestResult {
     let holder = created(&state, false)?;
     let facts = holder.facts();
     let store = store_with(Vec::new());
+    let given = new_file(None);
     let without = |fill: Fill, hook: Hook| {
-        ResidentKeyHolder::without_old_file_with(
-            config(&state),
-            file_key(),
-            None,
-            &store,
-            now(),
-            fill,
-            hook,
-        )
-        .map(drop)
+        ResidentKeyHolder::without_old_file_with(config(&state), &given, &store, now(), fill, hook)
+            .map(drop)
     };
-    assert_eq!(
-        without(getrandom::fill, files::no_hook()),
-        Err(ResidentKeyErrorV1::Busy)
-    );
+    let check = || ResidentKeyHolder::check_start_again_without_old_file(&config(&state), &given);
+    let busy = Err(ResidentKeyErrorV1::Busy);
+    assert_eq!(without(getrandom::fill, files::no_hook()), busy);
+    assert_eq!(check(), Err(ResidentKeyErrorV1::Busy));
     drop(holder);
-    assert_eq!(
-        without(getrandom::fill, files::no_hook()),
-        Err(ResidentKeyErrorV1::Exists)
-    );
+    let exists = Err(ResidentKeyErrorV1::Exists);
+    assert_eq!(without(getrandom::fill, files::no_hook()), exists);
+    assert_eq!(check(), Err(ResidentKeyErrorV1::Exists));
     assert_eq!(
         ResidentKeyHolder::open(config(&state), file_key())?.facts(),
         facts
     );
     fs::remove_file(key_path(&state))?;
+    assert_eq!(check(), Ok(false));
     assert_eq!(
         without(|_| Err(getrandom::Error::UNSUPPORTED), files::no_hook()),
         Err(ResidentKeyErrorV1::Entropy)
@@ -510,14 +510,14 @@ fn starting_again_can_be_run_again_after_a_crash_at_any_step() -> TestResult {
 fn a_crash_without_the_old_file_leaves_one_that_can_be_started_again() -> TestResult {
     for step in STEPS {
         let state = state()?;
-        fs::write(key_path(&state), b"damaged")?;
+        put(&key_path(&state), b"damaged")?;
         let mut store = store_with(vec![active([3; 16])]);
         store.erasures = vec![stored(1, now())?];
+        let given = new_file(None);
         let again = |hook: Hook| {
             ResidentKeyHolder::without_old_file_with(
                 config(&state),
-                new_key_file(),
-                None,
+                &given,
                 &store,
                 now(),
                 getrandom::fill,
@@ -531,8 +531,11 @@ fn a_crash_without_the_old_file_leaves_one_that_can_be_started_again() -> TestRe
         let (mut holder, started) = if renamed {
             assert_eq!(
                 again(files::no_hook()).err(),
-                Some(ResidentKeyErrorV1::Exists)
+                Some(ResidentKeyErrorV1::KeyFileUnderNewKey)
             );
+            let finished = ResidentKeyHolder::finish_earlier_run(config(&state), &NEW_KEY)?
+                .ok_or("not finished")?;
+            assert!(finished.restore.is_none());
             let mut holder = ResidentKeyHolder::open(config(&state), new_key_file())?;
             let started = holder.start_again(&store, now())?;
             (holder, started)
@@ -555,8 +558,7 @@ fn a_new_file_is_sealed_to_the_second_place_it_is_told_of() -> TestResult {
     let store = store_with(Vec::new());
     let (mut holder, _) = ResidentKeyHolder::start_again_without_old_file(
         placed(&state, place.path()),
-        new_key_file(),
-        Some(recovery()?),
+        &new_file(Some(recovery()?)),
         &store,
         now(),
     )?;

@@ -27,8 +27,9 @@ pub use facts::{
 };
 #[cfg(target_os = "linux")]
 pub use holder::{
-    ResidentCopiedV1, ResidentCopyJobV1, ResidentCopyOutcomeV1, ResidentKeyConfigV1,
-    ResidentKeyHolder, ResidentLentKeys, ResidentLookJobV1, ResidentLookV1, ResidentNotOursHoldV1,
+    ResidentCopiedV1, ResidentCopyJobV1, ResidentCopyOutcomeV1, ResidentFinishedRestoreV1,
+    ResidentFinishedV1, ResidentKeyConfigV1, ResidentKeyHolder, ResidentLentKeys,
+    ResidentLookJobV1, ResidentLookV1, ResidentNewFileV1, ResidentNotOursHoldV1,
     ResidentPlaceJobV1, ResidentPlaceSetUpV1, ResidentReceiptStateV1, ResidentRestoreCheckV1,
     ResidentRestoreV1, ResidentRestoredV1, ResidentStartedAgainV1, ResidentStatusV1,
 };
