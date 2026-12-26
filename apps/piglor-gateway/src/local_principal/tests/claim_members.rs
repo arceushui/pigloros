@@ -798,6 +798,9 @@ async fn a_step_without_what_an_earlier_one_keeps_is_an_internal_failure() -> Te
         let mut opened = lab.member(Script::default());
         must(opened.fork_step().await);
         assert_eq!(opened.suffix_step().await, Err(failed));
+        let read = must(opened.guarded_read(false).await);
+        let declared = must(opened.declare(&read.snapshot).await);
+        must(opened.publish(&declared, read.revocation_epoch).await);
         let fork = must(lab.child().ok_or("no Fork"));
         let pending = CounterfactualPendingCommitV1 {
             generation: pos_core::ForkGenerationV1 {
@@ -811,7 +814,6 @@ async fn a_step_without_what_an_earlier_one_keeps_is_an_internal_failure() -> Te
             unresolved,
             Err(GuardFailureV1::Step(StepFailureV1::Restart { .. }))
         ));
-        let read = must(opened.guarded_read(false).await);
         drop(opened);
         assert_eq!(
             unopened.declare(&read.snapshot).await.map(drop),
