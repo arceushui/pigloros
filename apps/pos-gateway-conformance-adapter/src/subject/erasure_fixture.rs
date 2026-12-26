@@ -32,7 +32,9 @@ use pos_local_erasure_loader::{
     LOCAL_ERASURE_BUNDLE_CREDENTIAL_NAME, LOCAL_ERASURE_BUNDLE_SIGNATURE_CREDENTIAL_NAME,
 };
 use pos_runtime::{ErasureExecutionHostV1, LocalErasureSignerRotationV1, LocalErasureSubmissionV1};
-use pos_store::trust_policy_registry::{DeploymentTrustPolicyRegistryV1, OperatorReleaseTrustV1};
+use pos_store::trust_policy_registry::{
+    DeploymentClockV1, DeploymentTrustPolicyRegistryV1, OperatorReleaseTrustV1,
+};
 
 /// The seed of the fixture release operator key.
 const OPERATOR_SEED: [u8; 32] = [0x71; 32];
@@ -96,13 +98,14 @@ impl DeploymentV1 {
             self.policy_id.clone(),
             key(OPERATOR_SEED).verifying_key().to_bytes(),
             self.genesis_digest,
+            DeploymentClockV1::Local,
         )
     }
 
     /// The release anchor as its systemd credential document.
     fn credential(&self) -> String {
         format!(
-            "policy_id = \"{}\"\noperator_public_key = \"{}\"\ngenesis_digest = \"{}\"\n",
+            "policy_id = \"{}\"\noperator_public_key = \"{}\"\ngenesis_digest = \"{}\"\ndeployment_scope = \"local\"\n",
             self.policy_id,
             hex(key(OPERATOR_SEED).verifying_key().to_bytes()),
             hex(self.genesis_digest)
