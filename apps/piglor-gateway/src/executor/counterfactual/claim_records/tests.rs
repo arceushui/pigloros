@@ -190,7 +190,7 @@ impl Fixture {
         read_member_results(&mut self.host, claim)
     }
 
-    fn append(&mut self, result: &MemberResultV1, max: u64) -> Result<(), WriteRefusalV1> {
+    fn append(&mut self, result: &MemberResultV1, max: u64) -> Result<bool, WriteRefusalV1> {
         let claim = ClaimRefV1 {
             claim_event_id: self.claim,
             entity: entity(),
@@ -238,7 +238,7 @@ impl Fixture {
 fn assert_round_trip(mut fixture: Fixture) {
     assert_eq!(fixture.results(), Ok(Vec::new()));
     let result = fixture.result(0);
-    assert_eq!(fixture.append(&result, ROOMY), Ok(()));
+    assert_eq!(fixture.append(&result, ROOMY), Ok(true));
     assert_eq!(fixture.results(), Ok(vec![result.clone()]));
     let events = fixture.root_events();
     let written = must(events.last().ok_or("no result Event"));
@@ -279,7 +279,7 @@ fn a_member_with_a_result_gets_no_second_one() {
         timeline_id: Some(Ulid::from(4_u128)),
         ..first.clone()
     };
-    assert_eq!(fixture.append(&other, 2), Ok(()));
+    assert_eq!(fixture.append(&other, 2), Ok(false));
     assert_eq!(fixture.results(), Ok(vec![first]));
 }
 
@@ -307,7 +307,7 @@ fn an_actor_root_holding_every_reserved_type_still_reads_and_writes() {
         append_event(&mut fixture.host, root(), event, None);
     }
     let result = fixture.result(0);
-    assert_eq!(fixture.append(&result, ROOMY), Ok(()));
+    assert_eq!(fixture.append(&result, ROOMY), Ok(true));
     assert_eq!(fixture.results(), Ok(vec![result]));
     assert_eq!(
         fixture.inputs(ParentCheckV1::Skip),
@@ -464,11 +464,11 @@ fn a_claim_gets_one_marker() {
     );
     assert_eq!(
         append_claim_marker(&mut fixture.host, &marker, ROOMY),
-        Ok(())
+        Ok(true)
     );
     assert_eq!(
         append_claim_marker(&mut fixture.host, &marker, ROOMY),
-        Ok(())
+        Ok(false)
     );
     assert_eq!(terminal_count(&mut fixture.host), 1);
 }

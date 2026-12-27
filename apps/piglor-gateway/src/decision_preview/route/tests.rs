@@ -31,6 +31,7 @@ use crate::{
     operation::ACTOR_ENTITY_HEADER,
     router,
     startup::{open_recovered_erasure_host, GatewayHostStoreV1},
+    telemetry::tests::{assert_commits, commits},
     AppState, LedgerWriteMode,
 };
 
@@ -720,19 +721,23 @@ async fn the_room_consent_is_checked_on_create_retry_and_read() -> TestResult {
     );
     let request = seed(&served).await?;
     let body = body_of(&request);
+    let before = commits(&served.gateway);
     let admitted = post_preview(&app, "k-1", &body).await?;
+    assert_commits(&served.gateway, "/v1/decision-previews", before);
     let id = text(&admitted.body, "/request_id")?.to_owned();
     let consent = served.consent;
     on_host(&served.gateway, move |host| {
         interrupted(host, &request, "k-2", consent, None)
     })
     .await?;
+    let before = commits(&served.gateway);
     let revocation = exchange(
         &served.app,
         acting("POST", "/v1/me/consent-revocations", ACTOR).header("idempotency-key", "r"),
         Body::from(json!({"consent_ref": served.consent.to_string()}).to_string()),
     )
     .await?;
+    assert_commits(&served.gateway, "/v1/me/consent-revocations", before);
     assert_eq!(
         revocation.status,
         StatusCode::CREATED,

@@ -810,10 +810,10 @@ async fn commit_holding(
     draft: GatewayRevisionDraftV1,
 ) -> Result<Result<GatewayRevisionCommitV1, GatewayRevisionErrorV1>, StoreExecutorError> {
     tokio::spawn(async move {
-        let outcome = gateway
+        let committing = gateway
             .store
-            .gateway_revision(move |port| port.commit_gateway_revision(draft))
-            .await;
+            .gateway_revision(move |port| port.commit_gateway_revision(draft));
+        let outcome = gateway.telemetry.commit(committing).await;
         drop(permit);
         outcome
     })

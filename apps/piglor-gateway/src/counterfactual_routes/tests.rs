@@ -49,7 +49,7 @@ use crate::{
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 /// An installed composition of one execution profile.
-pub(super) struct Installed(pub(super) InstalledAdmissionV1);
+pub(crate) struct Installed(pub(crate) InstalledAdmissionV1);
 
 impl AdmissionInputsPortV1 for Installed {
     fn installed(&self, profile_id: &str) -> Option<InstalledAdmissionV1> {
