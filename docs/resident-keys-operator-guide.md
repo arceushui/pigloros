@@ -72,6 +72,12 @@ install -d -o pigloros -g pigloros -m 0700 /mnt/keys/gateway
 
 ## Switching keys on
 
+**Before you start**, set up Local erasure completely, with its bundle signed and installed: the
+Gateway must already run with `--require-local-erasure` and with the credentials that
+[Local erasure](../apps/piglor-gateway/README.md#serving-with-the-local-erasure-authority) needs,
+both given in a drop-in of `piglor-gateway.service`. Once keys are on, the Gateway doesn't start
+without them, so the town would stay down until that setup is finished.
+
 1. Stop the Gateway: `systemctl stop piglor-gateway`.
 2. `piglor-gateway-resident-keys switch-on /var/lib/pigloros/gateway.db`
 
@@ -79,10 +85,7 @@ The script makes the file key as the credential
 `/etc/credstore.encrypted/pigloros.resident-keys.cred`, bound to this host's TPM chip if it has a
 usable one. Without one it warns: a copy of the disk then holds everything.
 
-3. Start the Gateway again. It must now serve with `--require-local-erasure`, with the credentials
-   that [Local erasure](../apps/piglor-gateway/README.md#serving-with-the-local-erasure-authority)
-   needs, or the start is refused. The shipped unit has neither, so give them in a drop-in of
-   `piglor-gateway.service`.
+3. Start the Gateway again.
 
 ## Setting up the backup and proving it
 
