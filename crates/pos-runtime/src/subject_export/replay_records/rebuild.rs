@@ -20,6 +20,8 @@ use super::{
 };
 
 const INPUT_DOMAIN: &[u8] = b"PiglorOS.GatewayExportReplayInput.v1\0";
+/// The one profile an export can be replayed under.
+const REPLAY_PROFILE_ID: &str = "replay-v1";
 
 /// One Timeline of the export whose `events` member has bytes now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,8 +41,9 @@ pub struct ExportReplayMemberV1 {
 /// is not named as skipped.
 ///
 /// # Errors
-/// [`SubjectExportErrorV1::Corrupt`] when the seal's EPF1 does not decode, and
-/// [`SubjectExportErrorV1::Invalid`] when a record cannot be encoded.
+/// [`SubjectExportErrorV1::Corrupt`] when the seal's EPF1 does not decode or is
+/// not the `replay-v1` profile, and [`SubjectExportErrorV1::Invalid`] when a
+/// record cannot be encoded.
 pub fn export_replay_records_v1(
     export_id: EventId,
     seal: Option<&ExportSealV1>,
@@ -64,8 +67,7 @@ fn export_sealed_records(
     seal: &ExportSealV1,
     members: &[ExportReplayMemberV1],
 ) -> Result<ExportReplayRecordsV1, SubjectExportErrorV1> {
-    let profile = ExecutionProfileV1::from_canonical_cbor(&seal.shared.epf1)
-        .or(Err(SubjectExportErrorV1::Corrupt))?;
+    let profile = export_replay_profile(&seal.shared.epf1)?;
     let members: BTreeMap<TimelineId, &ExportReplayMemberV1> = members
         .iter()
         .map(|member| (member.timeline_id, member))
@@ -91,6 +93,14 @@ fn export_sealed_records(
         entries,
         skipped,
     })
+}
+
+/// The sealed EPF1, which must be the Replay profile.
+fn export_replay_profile(epf1: &[u8]) -> Result<ExecutionProfileV1, SubjectExportErrorV1> {
+    ExecutionProfileV1::from_canonical_cbor(epf1)
+        .ok()
+        .filter(|profile| profile.profile_id == REPLAY_PROFILE_ID)
+        .ok_or(SubjectExportErrorV1::Corrupt)
 }
 
 /// The entry of one Timeline that has a result and a member.

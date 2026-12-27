@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use ed25519_dalek::SigningKey;
 use pos_core::{KeyRegistrationV1, KeyRegistryStateV1};
-use pos_crypto::key_roles::{sign_for_registered_role, SigningKeyMaterial};
+use pos_crypto::key_roles::{sign_for_registered_role, verify_for_role, SigningKeyMaterial};
 use pos_crypto::signing::public_key_from_verifying_key;
 use pos_state::ProjectionRegistry;
 
@@ -221,7 +221,19 @@ pub(super) fn check_ensemble_manifest(record: &Record) {
     check_manifest_v2(record, &ensemble_manifest_v2());
 }
 
-pub(super) fn check_signature_digests(digests: &Digests) {
+/// `BLAKE3` of the input domain and the CBOR of the three inputs.
+fn input_digest(seed: u8, event_count: u64, member_digest: u8) -> [u8; 32] {
+    let items = serialized(vec![
+        Cbor::Bytes([seed; 16].to_vec()),
+        Cbor::Integer(event_count.into()),
+        Cbor::Bytes(vec![member_digest; 32]),
+    ]);
+    let domain = b"PiglorOS.GatewayExportReplayInput.v1\0";
+    *blake3::hash(&[&domain[..], &items].concat()).as_bytes()
+}
+
+pub(super) fn check_replay_digests(digests: &Digests) {
+    assert_eq!(hex(&input_digest(0x21, 4, 0x61)), digests.replay_input);
     assert_eq!(
         hex(&export_record_digest_v1(b"record-one")),
         digests.record_digest
@@ -246,6 +258,20 @@ pub(super) fn check_signature_digests(digests: &Digests) {
         &payload,
     ));
     assert_eq!(hex(signature.as_bytes()), digests.manifest_signature);
+
+    let stated = ok(<[u8; 64]>::try_from(unhex(&digests.manifest_signature)));
+    let verified = |payload: &CanonicalBytes, signature: [u8; 64]| {
+        let signature = Signature::from_bytes(signature);
+        verify_for_role(&verifying_key, identity, payload, &signature).is_ok()
+    };
+    assert!(verified(&payload, stated));
+    let mut changed = stated;
+    changed[0] ^= 1;
+    assert!(!verified(&payload, changed));
+    let mut other_digest = manifest_digest;
+    other_digest[0] ^= 1;
+    let other_payload = export_manifest_signature_payload_v1(other_digest);
+    assert!(!verified(&other_payload, stated));
 }
 
 #[test]
@@ -746,17 +772,6 @@ mod rebuild {
         }
     }
 
-    /// `BLAKE3` of the input domain and the CBOR of the three inputs.
-    fn input_digest(seed: u8, event_count: u64, member_digest: u8) -> [u8; 32] {
-        let items = serialized(vec![
-            Cbor::Bytes([seed; 16].to_vec()),
-            Cbor::Integer(event_count.into()),
-            Cbor::Bytes(vec![member_digest; 32]),
-        ]);
-        let domain = b"PiglorOS.GatewayExportReplayInput.v1\0";
-        *blake3::hash(&[&domain[..], &items].concat()).as_bytes()
-    }
-
     fn record_of(manifest: &ReproManifestV1) -> Vec<u8> {
         ok(pos_crypto::canonical::encode(manifest))
             .as_slice()
@@ -774,10 +789,6 @@ mod rebuild {
         let export_id = event_id(0x51);
         let records = ok(export_replay_records_v1(export_id, Some(&seal), &members));
 
-        assert_eq!(
-            hex(&input_digest(0x21, 4, 0x61)),
-            "49312c41c323f3a1f2db0e7f9f65e1b28900418a663d22360f5a387eedc9b17e"
-        );
         let profile = ok(ExecutionProfileV1::from_canonical_cbor(&seal.shared.epf1));
         let root = ReproManifestV1 {
             format_version: 1,
@@ -847,6 +858,14 @@ mod rebuild {
     #[test]
     fn a_seal_whose_profile_does_not_decode_is_corrupt() {
         let records = export_replay_records_v1(event_id(0x51), Some(&seal()), &[]);
+        assert_eq!(records.map(|_| ()), CORRUPT);
+    }
+
+    #[test]
+    fn a_seal_of_another_profile_is_corrupt() {
+        let mut seal = drafted_seal();
+        seal.shared.epf1 = ok(draft_execution_profile_bytes_v1("deterministic-local-v1"));
+        let records = export_replay_records_v1(event_id(0x51), Some(&seal), &[]);
         assert_eq!(records.map(|_| ()), CORRUPT);
     }
 }

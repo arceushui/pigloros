@@ -100,6 +100,7 @@ struct Digests {
     request_digest_ensemble: String,
     owner_ensemble: String,
     record_digest: String,
+    replay_input: String,
     manifest_signature_payload: String,
     manifest_signature: String,
 }
@@ -657,7 +658,7 @@ fn subject_export_v2_vectors_are_frozen() {
     check_request_digests(&corpus.digests);
     check_ensemble_request_digest(&corpus.digests);
     check_receipt_digests(&corpus.digests);
-    replay::check_signature_digests(&corpus.digests);
+    replay::check_replay_digests(&corpus.digests);
 }
 
 /// The ADR-142 P13 class, state and claim codes, as literal pairs.
