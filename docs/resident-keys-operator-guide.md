@@ -31,8 +31,9 @@ set up, but it can't be proven or restored until the Gateway does.
 
 Every command of this host runs through the script, as root. It runs the program as `pigloros`
 under the unit `piglor-gateway-resident-keys-<command>.service`, which alone is given the file key.
-Paths are absolute, and none may lie under a home or temporary directory, which the units can't
-reach. **Every command but `status` needs the Gateway stopped.**
+Paths are absolute. None may lie under a home or temporary directory, which the units can't reach,
+and the database and the second place need a directory of their own, not `/`. **Every command but
+`status` needs the Gateway stopped.**
 
 | Exit code | Meaning |
 |---|---|
@@ -88,8 +89,11 @@ usable one. Without one it warns: a copy of the disk then holds everything.
    disk.
 3. `piglor-gateway-resident-keys set-up-backup <database> <recovery-public-key> <second-place>
    <source> <mount-point>`, with the source and mount point as printed. It refuses anything else.
-4. Name the directory to the Gateway, in a drop-in of `piglor-gateway.service`, with its serve
-   option and in `ReadWritePaths`, and start it. It writes the copy there. Then stop it.
+
+**Steps 4 to 6 can't be done yet:** the Gateway doesn't take a second place, so no copy is
+written there.
+
+4. Start the Gateway with the second place. It writes the copy there. Then stop it.
 5. On the offline machine: `piglor-gateway resident-keys open-copy <copy-file> <checking-key>` with
    the file `resident-keys.v1.copy` from the second place. It asks for the recovery key and shows a
    check code and no key.
@@ -184,10 +188,16 @@ Give the public recovery key if the host has a backup, and `unreadable` if a key
 can't be opened and you accept that its keys are lost.
 
 **Right after starting again, start the Gateway, note the new receipt and back up the database.** If
-the next start is refused for lost keys, start again once more, which records them. Remove the old
-copy at the second place, which isn't overwritten. If the old key file couldn't be read, or wasn't
-the newest, the new log holds only the deletions that the database knows: destroy every older
-database backup, which could bring a deleted person back.
+the next start is refused for lost keys, start again once more, which records them.
+
+With a backup, the copy at the second place is of the old key file and isn't overwritten: remove it.
+**No deletion is final until a new copy is confirmed.** After `start-again-without-old-file`, first
+set the place up again with `add-second-place`, then start the Gateway and prove the new copy with
+`open-copy` and `enter-check-code`. A copy can't be written yet, as said above.
+
+If the old key file couldn't be read, or wasn't the newest, the new log holds only the deletions
+that the database knows: destroy every older database backup, which could bring a deleted person
+back.
 
 ## A credential that doesn't open
 
@@ -196,5 +206,5 @@ removes nothing. Try again first. Only if the credential is lost for good:
 
 - `--credential-is-lost` before the command goes on without the present credential, for a restore or
   for starting again without the old file;
-- `--new-credential-is-lost` removes the credential that an interrupted run made. A key file that
-  this run wrote can't be opened afterwards.
+- `--new-credential-is-lost` removes the new credential of an interrupted run, and only if it
+  doesn't open. A key file that that run wrote can't be opened afterwards.

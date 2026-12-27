@@ -47,19 +47,29 @@ active() {
   esac
 }
 
-# A directory that a unit can reach, as given to it.
-check_path() {
-  case "$1" in
-    /home/* | /root/* | /tmp/* | /var/tmp/* | /run/user/*)
-      die "The units can't reach $1: put it outside the home and temporary directories."
-      ;;
-    /*) ;;
-    *) die "The path $1 isn't absolute." ;;
-  esac
-  case "$1" in
-    *[\"\\]*) die "The path $1 has a quote or a backslash, which the units can't take." ;;
-    *) ;;
-  esac
+check_absolute() {
+  [[ "$1" == /* ]] || die "The path $1 isn't absolute."
+}
+
+# check_directory <directory>: a unit is given this directory to write in. It
+# has to reach it, by the path given and by the resolved one, and / is too much.
+check_directory() {
+  check_absolute "$1"
+  local resolved path
+  resolved="$(realpath -- "$1")"
+  [[ "${resolved}" != / ]] || die "The units can't be given all of /: use a directory of its own."
+  for path in "$1" "${resolved}"; do
+    case "${path}/" in
+      /home/* | /root/* | /tmp/* | /var/tmp/* | /run/user/*)
+        die "The units can't reach $1: put it outside the home and temporary directories."
+        ;;
+      *) ;;
+    esac
+    case "${path}" in
+      *[\"\\]*) die "The path $1 has a quote or a backslash, which the units can't take." ;;
+      *) ;;
+    esac
+  done
 }
 
 # encrypt <name> <file>: makes a credential of what comes on standard input. The
@@ -100,17 +110,22 @@ make_credentials() {
   fi
 
   load_old=false
+  made_old=false
   if [[ -e "${final_credential}" ]]; then
     if opens "${final_credential}" "${name}"; then
       systemd-creds decrypt --name="${name}" "${final_credential}" - |
         encrypt "${name}.old" "${old_credential}"
       load_old=true
+      made_old=true
     else
       [[ "${credential_is_lost}" == true ]] || die \
         "The credential ${final_credential} doesn't open. A key file may depend on it, and a TPM" \
         "can fail for a moment: try again. Only if it is lost, run this with --credential-is-lost."
     fi
-  elif [[ -e "${old_credential}" ]] && opens "${old_credential}" "${name}.old"; then
+  fi
+  # The old copy of an interrupted run may be all that opens the key file.
+  if [[ "${load_old}" == false && -e "${old_credential}" ]] &&
+    opens "${old_credential}" "${name}.old"; then
     load_old=true
   fi
 }
@@ -166,10 +181,10 @@ run_unit() {
     RestrictSUIDSGID=yes
   )
   if [[ -n "${database}" ]]; then
-    properties+=("ReadWritePaths=\"$(dirname "${database}")\"")
+    properties+=("ReadWritePaths=\"${database_directory}\"")
   fi
   if [[ -n "${place}" ]]; then
-    properties+=("ReadWritePaths=\"${place}\"")
+    properties+=("ReadWritePaths=\"$(realpath -- "${place}")\"")
   fi
   properties+=("${loads[@]}")
   # systemd-run reports a program that a signal stopped as a success, so the
@@ -225,12 +240,16 @@ esac
 
 [[ "${EUID}" == 0 ]] || die "Run this as root."
 if [[ -n "${database}" ]]; then
-  check_path "${database}"
-  [[ -d "$(dirname "${database}")" ]] || die "There is no directory for the database ${database}."
+  check_absolute "${database}"
+  [[ -f "${database}" ]] || die "There is no database ${database}."
+  database_directory="$(dirname "$(realpath -- "${database}")")"
+  check_directory "$(dirname "${database}")"
+  check_directory "${database_directory}"
 fi
 if [[ -n "${place}" ]]; then
-  check_path "${place}"
+  check_absolute "${place}"
   [[ -d "${place}" ]] || die "There is no directory ${place}."
+  check_directory "${place}"
 fi
 stdio=--pipe
 if [[ "${command}" == restore ]]; then
@@ -252,12 +271,12 @@ else
       die "The unit ${unit_prefix}-${other}.service is still running."
     fi
   done
-fi
-
-if [[ "${makes_key}" == true ]]; then
   if active piglor-gateway; then
     die "Stop the Gateway first: systemctl stop piglor-gateway"
   fi
+fi
+
+if [[ "${makes_key}" == true ]]; then
   make_credentials
   loads=("LoadCredentialEncrypted=${name}:${new_credential}")
   if [[ "${load_old}" == true ]]; then
@@ -287,7 +306,10 @@ case "${ended}" in
     put_in_place
     ;;
   'exited 80')
-    rm -f "${new_credential}" "${old_credential}" "${note}.new"
+    rm -f "${new_credential}" "${note}.new"
+    if [[ "${made_old}" == true ]]; then
+      rm -f "${old_credential}"
+    fi
     exit 80
     ;;
   'exited 81')
