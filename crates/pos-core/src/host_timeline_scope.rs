@@ -70,6 +70,8 @@ pub fn select_subject_timeline_scope(
     excluded: &[TimelineId],
     maximum: usize,
 ) -> Vec<HostTimelineScopeRowV1> {
+    // Indexed once: the excluded list can be as long as the store's Timelines.
+    let excluded = excluded.iter().copied().collect::<BTreeSet<_>>();
     let kept = rows
         .into_iter()
         .filter(|row| !excluded.contains(&row.id))
@@ -202,8 +204,23 @@ mod tests {
             hts_row(3, Some(8), Some(2), false),
             hts_row(4, Some(7), Some(2), false),
         ];
-        let scope = hts_selected(rows, &[2], 10);
+        let scope = hts_selected(rows.clone(), &[2], 10);
         assert_eq!(hts_row_ids(&scope), hts_timeline_ids(&[1, 4]));
+        let owned = hts_selected(rows, &[4], 10);
+        assert_eq!(hts_row_ids(&owned), hts_timeline_ids(&[1, 2, 3]));
+    }
+
+    /// The set of a full store: every row is excluded, and the selection
+    /// stays well inside the two seconds an export build has.
+    #[test]
+    fn eighty_thousand_excluded_rows_are_selected_within_the_build_budget() {
+        let rows = (1..=80_000)
+            .map(|number| hts_row(number, Some(7), None, false))
+            .collect::<Vec<_>>();
+        let excluded = (1..=80_000).rev().collect::<Vec<_>>();
+        let started = std::time::Instant::now();
+        assert!(hts_selected(rows, &excluded, 10).is_empty());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[test]

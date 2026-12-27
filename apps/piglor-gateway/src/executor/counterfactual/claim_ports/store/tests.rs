@@ -59,7 +59,8 @@ pub fn root() -> TimelineId {
     actor_results_root(Ulid::from(ACTOR))
 }
 
-fn content() -> ForkContentV1 {
+#[must_use]
+pub fn content() -> ForkContentV1 {
     let request = ForkRequestV1 {
         preview_id: Ulid::from(6_u128),
         parent_cut: ParentCutV1 {
@@ -88,7 +89,8 @@ fn content() -> ForkContentV1 {
     }
 }
 
-fn record(content_event: EventId) -> ClaimRecordV1 {
+#[must_use]
+pub fn record(content_event: EventId) -> ClaimRecordV1 {
     ClaimRecordV1 {
         kind: CounterfactualKindV1::Fork,
         principal_id: Ulid::from(3_u128),

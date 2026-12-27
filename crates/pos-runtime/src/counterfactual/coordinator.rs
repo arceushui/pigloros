@@ -212,9 +212,7 @@ impl<'a> DeliveredInterventionV1<'a> {
 /// `SIV1` artifact class of every invalidated endogenous output.
 pub const ENDOGENOUS_ARTIFACT_CLASS_V1: &str = "EndogenousRecomputed";
 
-/// Event type reserved for the coordinator-owned checkpoint Event that
-/// carries one recomputation Tick's `RCP1`; no stager may draft it.
-pub const COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1: &str = "counterfactual.checkpoint";
+pub use super::COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1;
 
 /// Closed safe errors of counterfactual admission.
 ///

@@ -49,7 +49,10 @@ impl MemberGuardV1 {
 /// How `consents` stop the claim of `record`, if they do.
 ///
 /// A consent that is not found outranks a revoked one.
-fn stop_of(consents: &GatewayConsentsV1, record: &ClaimRecordV1) -> Option<ConsentStopV1> {
+pub(crate) fn stop_of(
+    consents: &GatewayConsentsV1,
+    record: &ClaimRecordV1,
+) -> Option<ConsentStopV1> {
     let actor = EntityId::from_ulid(record.actor_entity_id);
     let claimed = [record.consent_refs.room, record.consent_refs.grant]
         .map(|consent| consents.named_for(actor, EventId::from_ulid(consent)));
@@ -129,7 +132,7 @@ impl ClaimRoomV1 {
 
 /// Whether a participant that is not a persona is a known person: the acting
 /// entity, a persona participant or a consent subject.
-fn participant_is_person(
+pub(crate) fn participant_is_person(
     participants: &[RoomParticipantV1],
     actor: EntityId,
     subjects: &[EntityId],
@@ -151,7 +154,7 @@ fn participant_is_person(
 }
 
 /// The subjects of the consents in the pin, revoked and erased ones included.
-const fn consent_subjects(consents: &GatewayConsentsV1) -> [EntityId; 1] {
+pub(crate) const fn consent_subjects(consents: &GatewayConsentsV1) -> [EntityId; 1] {
     [consents.subject()]
 }
 

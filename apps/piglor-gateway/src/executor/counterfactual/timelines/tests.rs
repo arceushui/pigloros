@@ -85,6 +85,18 @@ fn actor_root_is_the_first_sixteen_bytes_of_the_derived_key() {
 }
 
 #[test]
+fn the_set_lists_every_results_root_and_fork_timeline() {
+    let mut set = CounterfactualTimelinesV1::default();
+    set.insert_actor(ulid(ACTOR));
+    let fork = TimelineId::from_ulid(ulid(OTHER_ACTOR));
+    set.insert_member(ulid(ACTOR), 0, fork);
+    assert_eq!(
+        set.timelines().collect::<Vec<_>>(),
+        [actor_results_root(ulid(ACTOR)), fork]
+    );
+}
+
+#[test]
 fn actor_roots_differ_per_actor() {
     assert_ne!(
         actor_results_root(ulid(ACTOR)),
