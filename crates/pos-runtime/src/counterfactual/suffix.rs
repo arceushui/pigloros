@@ -1412,7 +1412,7 @@ pub(super) fn read_event_page(
     from: u64,
     to: u64,
 ) -> Result<Vec<Event>, CounterfactualSuffixErrorV1> {
-    // Each retry halves the span, so 64 reads reach `from` from any `to`.
+    // Each retry halves the span, so 64 reads reach `from` over any span below 2^63.
     let span = to.saturating_sub(from);
     (0..u64::BITS)
         .find_map(|halvings| {
