@@ -8371,6 +8371,10 @@ mod tests {
             self.fault == FaultModeV1::StoreBusy || self.currency.busy.load(Ordering::SeqCst)
         }
 
+        fn is_owner_store(&self) -> bool {
+            false
+        }
+
         fn close_store(self: Box<Self>) -> Result<(), super::ErasureHostCloseErrorV1> {
             if self.fault == FaultModeV1::CloseRetained {
                 Err(super::ErasureHostCloseErrorV1::Retained)
@@ -13536,6 +13540,9 @@ mod tests {
             .unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))));
         let mut host = ErasureExecutionHostV1::open_verified_empty(StoreConfig::Memory, limits)
             .unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))));
+        assert!(host
+            .read_sender()
+            .is_ok_and(|sender| !sender.reads_owner_store()));
         let timeline = host
             .command_sender()
             .and_then(|mut sender| {

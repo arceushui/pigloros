@@ -1759,8 +1759,8 @@ pub(crate) fn provision_erasure_host_timeline(
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub mod owner_seed {
-    //! The owner's signed grants of a provisioned consent document, recorded
-    //! between the two provisioning phases.
+    //! The signed grants of a provisioned consent document, recorded between
+    //! the two provisioning phases.
 
     use super::*;
     use pos_core::{
@@ -1768,7 +1768,9 @@ pub mod owner_seed {
     };
     use pos_store::sqlite::SqliteStore;
 
-    use crate::consent_read::fixtures::{grant_payload, signer, Ledger, Signer, OWNER};
+    use crate::consent_read::fixtures::{
+        grant_payload_by, signer, Ledger, Signer, GATEWAY_WRITER, OWNER,
+    };
 
     pub(crate) type SeedResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -1823,9 +1825,9 @@ pub mod owner_seed {
         Ok(store)
     }
 
-    fn ledger_over(mut store: SqliteStore, owner: &Signer) -> SeedResult<Ledger<SqliteStore>> {
+    fn ledger_over(mut store: SqliteStore, writer: &Signer) -> SeedResult<Ledger<SqliteStore>> {
         let mut registry = store.load_key_registry()?.unwrap_or_default();
-        registry.register_key_for_fixture(owner.registration())?;
+        registry.register_key_for_fixture(writer.registration())?;
         store.save_key_registry(&registry)?;
         Ok(Ledger {
             store,
@@ -1834,18 +1836,18 @@ pub mod owner_seed {
         })
     }
 
-    /// The owner's signing key of the store at `path` as a ledger of the
+    /// The signing key of `writer` in the store at `path` as a ledger of the
     /// consent Timeline.
-    pub(crate) fn consent_ledger(path: &str, owner: &Signer) -> SeedResult<Ledger<SqliteStore>> {
-        ledger_over(offline_store(path)?, owner)
+    pub(crate) fn consent_ledger(path: &str, writer: &Signer) -> SeedResult<Ledger<SqliteStore>> {
+        ledger_over(offline_store(path)?, writer)
     }
 
-    /// Record `policies` as owner-signed grants on the consent Timeline of
-    /// the store at `path`, once: a store whose Timeline holds grants is left
-    /// alone.
+    /// Record `policies` as grants signed by `writer` on the consent Timeline
+    /// of the store at `path`, once: a store whose Timeline holds grants is
+    /// left alone.
     pub(crate) fn seed_grants(
         path: &str,
-        owner: &Signer,
+        writer: &Signer,
         policies: &[ConsentGrantPolicyV1],
     ) -> SeedResult {
         let store = offline_store(path)?;
@@ -1855,11 +1857,11 @@ pub mod owner_seed {
         {
             return Ok(());
         }
-        let mut ledger = ledger_over(store, owner)?;
+        let mut ledger = ledger_over(store, writer)?;
         for policy in policies {
-            let payload = flat(grant_payload(*policy))?;
+            let payload = flat(grant_payload_by(writer, *policy))?;
             flat(ledger.append(
-                owner,
+                writer,
                 policy.subject_id,
                 EVENT_TYPE_CONSENT_GRANTED_V1,
                 payload,
@@ -1876,18 +1878,36 @@ pub mod owner_seed {
         consented_chains(store).map(|chains| chains.len())
     }
 
-    /// Record the documented grants of `provision`, signed by the owner; a
+    /// Record the documented grants of `provision` as `writer` signs them; a
     /// document without consents records none.
-    pub(crate) fn seed_owner_grants(
+    fn seed_documented(
         path: &str,
         provision: &LocalPrincipalProvisionV1,
+        writer: &'static str,
     ) -> io::Result<()> {
         if provision.consent.is_none() {
             return Ok(());
         }
         documented_grants(provision)
-            .and_then(|policies| seed_grants(path, &signer(OWNER, 1), &policies))
+            .and_then(|policies| seed_grants(path, &signer(writer, 1), &policies))
             .map_err(|error| io::Error::other(error.to_string()))
+    }
+
+    /// The documented grants as the owner of an installed owner store signs
+    /// them.
+    pub(crate) fn seed_owner_grants(
+        path: &str,
+        provision: &LocalPrincipalProvisionV1,
+    ) -> io::Result<()> {
+        seed_documented(path, provision, OWNER)
+    }
+
+    /// The documented grants as the Gateway of an ordinary store signs them.
+    pub(crate) fn seed_gateway_grants(
+        path: &str,
+        provision: &LocalPrincipalProvisionV1,
+    ) -> io::Result<()> {
+        seed_documented(path, provision, GATEWAY_WRITER)
     }
 }
 
@@ -1913,9 +1933,9 @@ mod tests {
     use tower::ServiceExt;
 
     use crate::{
-        consent_read::fixtures::{grant_payload, signer, Signer, OWNER},
+        consent_read::fixtures::{grant_payload, signer, Signer, GATEWAY_WRITER},
         local_principal::owner_seed::{
-            consent_ledger, documented_grants, flat, seed_grants, seed_owner_grants,
+            consent_ledger, documented_grants, flat, seed_gateway_grants, seed_grants,
         },
         operation::{CreateTimelineOperation, OperationAuthority, ACTOR_ENTITY_HEADER},
         router,
@@ -3754,7 +3774,7 @@ mod tests {
     /// phases, with the owner's grants recorded between them.
     fn provision_consented(path: &str, provision: &LocalPrincipalProvisionV1) -> TestResult {
         provision_on_host(&mut sqlite_host(path)?, provision)?;
-        seed_owner_grants(path, provision)?;
+        seed_gateway_grants(path, provision)?;
         provision_on_host(&mut sqlite_host(path)?, provision)?;
         Ok(())
     }
@@ -4806,7 +4826,7 @@ mod tests {
             Err(crate::GatewayAuthorizationError::Denied(_))
         ));
 
-        seed_owner_grants(&path, &provision)?;
+        seed_gateway_grants(&path, &provision)?;
         for _ in 0..2 {
             provision_on_host(&mut sqlite_host(&path)?, &provision)?;
         }
@@ -4829,12 +4849,12 @@ mod tests {
         expected.map_or(Ok(()), |error| Err(error.to_string()))
     }
 
-    /// Append one owner-signed Event of the actor to the consent Timeline of
-    /// the store at `path`.
+    /// Append one Gateway-signed Event of the actor to the consent Timeline
+    /// of the store at `path`.
     fn append_consent_event(path: &str, kind: &str, body: Vec<u8>) -> TestResult {
-        let owner = signer(OWNER, 1);
-        let mut ledger = consent_ledger(path, &owner)?;
-        flat(ledger.append(&owner, actor()?, kind, body))?;
+        let writer = signer(GATEWAY_WRITER, 1);
+        let mut ledger = consent_ledger(path, &writer)?;
+        flat(ledger.append(&writer, actor()?, kind, body))?;
         Ok(())
     }
 
@@ -4886,7 +4906,7 @@ mod tests {
     fn the_second_phase_refuses_grants_that_are_not_the_documents() -> TestResult {
         let provision = consented_provision()?;
         let documented = documented_grants(&provision)?;
-        let owner = || signer(OWNER, 1);
+        let owner = || signer(GATEWAY_WRITER, 1);
         let with = |change: &dyn Fn(&mut Vec<ConsentGrantPolicyV1>)| {
             let mut policies = documented.clone();
             change(&mut policies);
@@ -4972,7 +4992,7 @@ mod tests {
             change(&mut policies);
             policies
         };
-        let owner = || signer(OWNER, 1);
+        let owner = || signer(GATEWAY_WRITER, 1);
         let conflict = Some(LocalPrincipalErrorV1::Conflict);
         for (label, author, policies, expected) in [
             ("the documented grants", owner(), documented.clone(), None),
@@ -5062,7 +5082,7 @@ mod tests {
             bind_local(&path)?;
             provision_on_host(&mut sqlite_host(&path)?, &provision)?;
             if seeded {
-                seed_owner_grants(&path, &provision)?;
+                seed_gateway_grants(&path, &provision)?;
             }
             if let Some((kind, body)) = extra {
                 append_consent_event(&path, kind, body)?;
@@ -5091,7 +5111,7 @@ mod tests {
             bind_local(&path)?;
             open_consent_timeline(&mut sqlite_host(&path)?)?;
             if grants {
-                seed_owner_grants(&path, &consented_provision()?)?;
+                seed_gateway_grants(&path, &consented_provision()?)?;
             }
             let committed = provision_next_phase(&mut sqlite_host(&path)?, &provision);
             assert_eq!(refusal(committed), refusal_of(expected), "{label}");
@@ -5122,7 +5142,7 @@ mod tests {
             let path = sqlite_path(&directory)?;
             bind_local(&path)?;
             provision_on_host(&mut sqlite_host(&path)?, &provision)?;
-            seed_owner_grants(&path, &provision)?;
+            seed_gateway_grants(&path, &provision)?;
             if undecodable {
                 let body = b"not a grant".to_vec();
                 append_consent_event(&path, EVENT_TYPE_CONSENT_GRANTED_V1, body)?;
@@ -5371,8 +5391,14 @@ mod tests {
         let decodable = items[0].event().clone();
         let mut undecodable = decodable.clone();
         undecodable.payload = CanonicalBytes::from_static(b"not a grant");
-        let history =
-            |event| crate::consent_read::verified_history(vec![event], None, verifier_that_fails);
+        let history = |event| {
+            crate::consent_read::verified_history(
+                vec![event],
+                None,
+                crate::consent_read::GrantSignerV1::Gateway,
+                verifier_that_fails,
+            )
+        };
         assert!(matches!(
             history(decodable),
             Err(pos_core::CoreError::Storage(message)) if message == "verifier ran"
@@ -5565,7 +5591,7 @@ mod tests {
         // Each phase binds its own authority persistence to the host it
         // writes through, so every phase and the Gateway open a fresh host.
         provision_next_phase(&mut unbound_host()?, &provision)?;
-        seed_owner_grants(&path, &provision)?;
+        seed_gateway_grants(&path, &provision)?;
         provision_next_phase(&mut unbound_host()?, &provision)?;
         let mut host = unbound_host()?;
         let authorization = host

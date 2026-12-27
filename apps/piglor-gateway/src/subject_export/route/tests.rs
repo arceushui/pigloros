@@ -28,7 +28,7 @@ use crate::{
     executor::decision_preview::tests::{actor, PRINCIPAL},
     executor::subject_export::{tests::MustV1, ExportLimitsV1},
     local_principal::{
-        local_gateway, owner_seed::seed_owner_grants, provision_on_host, LocalConsentDraftV1,
+        local_gateway, owner_seed::seed_gateway_grants, provision_on_host, LocalConsentDraftV1,
         LocalConsentGrantDraftV1, LocalPrincipalProvisionV1,
     },
     mode_profile::{bind_test_store, test_attach_host, test_binding, GatewayModeProfileIdV1},
@@ -194,7 +194,7 @@ async fn served_with(
     };
     let provision = provision(categories, export_permitted, grants);
     provision_on_host(&mut host().must(), &provision).must();
-    seed_owner_grants(&path, &provision).must();
+    seed_gateway_grants(&path, &provision).must();
     provision_on_host(&mut host().must(), &provision).must();
     let binding = test_binding(GatewayModeProfileIdV1::Local, []);
     let gateway = local_gateway(test_attach_host(host().must(), &binding), None, &binding).must();

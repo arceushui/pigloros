@@ -1,13 +1,15 @@
-//! The fixture owner of the `authorized-consented` and `authorized-rooms` compositions.
+//! The fixture consent grants of the `authorized-consented` and `authorized-rooms`
+//! compositions.
 //!
-//! A Local Principal document with consents provisions in two phases, and the owner process
-//! records the document's consents between them. This module does what that process does for a
-//! fixture store: it registers a fixture owner signing key and records one signed, encrypted
+//! A Local Principal document with consents provisions in two phases, and its consent grants
+//! are recorded between them. This module records them for a fixture store: it registers a
+//! fixture key under the Gateway's signing identity and records one signed, encrypted
 //! `consent.granted.v1` Event per consent on the Principal's consent Timeline. Only the key, the
-//! subject key and the purpose ciphertext are fixture data.
+//! person key and the purpose ciphertext are fixture data.
 
 use std::sync::Arc;
 
+use piglor_gateway::gateway_signer::gateway_revocation_signer_identity_v1;
 use piglor_gateway::local_principal::{LocalConsentDraftV1, LocalConsentGrantDraftV1};
 use piglor_gateway::mode_profile::attach_offline_writer_v1;
 use pos_core::{
@@ -21,32 +23,29 @@ use pos_crypto::consent_grant::{
     ConsentGrantPayloadV1, ConsentPurposeCiphertextV1,
 };
 use pos_crypto::key_roles::{sign_timeline_event_for_registered_role, SigningKeyMaterial};
+use pos_crypto::person_record::PersonKeyV1;
+use pos_crypto::resident::keys::ResidentKeyV1;
 use pos_crypto::signing::generate_keypair;
-use pos_crypto::subject_ciphertext::SubjectCiphertextV1;
-use pos_crypto::subject_key::{
-    SubjectKeyUseV1, SubjectKeyWrapParamsV1, SubjectKeyWrapV1, SubjectPrfOutputV1, SubjectRootKeyV1,
-};
+use pos_crypto::subject_ciphertext::SubjectCiphertextV2;
+use pos_crypto::subject_key::SubjectKeyUseV1;
 use pos_local_erasure_loader::local_principal::local_principal_consent_timeline;
 use pos_store::consent_seed::ConsentSeedingStoreV1;
 use pos_store::sqlite::SqliteStore;
 
-/// The owner id the Gateway accepts timeline-integrity signatures from.
-const OWNER_ID: &str = "piglor-owner";
-
-/// Record the owner's signed grants of `consent` on the consent Timeline of the `SQLite` store at
+/// Record the signed grants of `consent` on the consent Timeline of the `SQLite` store at
 /// `path`, in document order.
-pub(super) fn record_owner_grants(path: &str, consent: &LocalConsentDraftV1) -> Option<()> {
+pub(super) fn record_consent_grants(path: &str, consent: &LocalConsentDraftV1) -> Option<()> {
     let (secret, _) = generate_keypair();
     let material = SigningKeyMaterial::new(secret);
-    let identity = KeyIdentityV1::new(OWNER_ID, KeyRoleV1::TimelineIntegritySigning, 1);
-    owner_registry(identity, &material)
+    let identity = gateway_revocation_signer_identity_v1(1);
+    signer_registry(identity, &material)
         .and_then(|registry| seeded_store(path, &registry).map(|store| (registry, store)))
         .and_then(|(registry, mut store)| {
             record_all(&mut store, &registry, (&material, identity), consent)
         })
 }
 
-fn owner_registry(
+fn signer_registry(
     identity: KeyIdentityV1,
     material: &SigningKeyMaterial,
 ) -> Option<KeyRegistryStateV1> {
@@ -142,7 +141,7 @@ fn grant_event(
         })
 }
 
-/// The canonical grant payload of `policy` with `purpose` sealed under the fixture subject key.
+/// The canonical grant payload of `policy` with `purpose` sealed under the fixture person key.
 fn grant_payload(
     policy: ConsentGrantPolicyV1,
     purpose: &[u8],
@@ -156,46 +155,40 @@ fn grant_payload(
             .finalize()
             .as_bytes()
     };
-    let root = SubjectRootKeyV1::from_bytes(seed("root"));
-    let prf = SubjectPrfOutputV1::from_bytes(seed("prf-output"));
-    SubjectKeyWrapV1::seal(
-        SubjectKeyWrapParamsV1 {
-            subject_id: policy.subject_id,
-            epoch: 1,
-            rp_id: "localhost".to_owned(),
-            credential_id: vec![9; 16],
-            prf_input: seed("prf-input"),
-            wrap_salt: seed("wrap-salt"),
-            subkey_salt: seed("subkey-salt"),
-            wrap_nonce: std::array::from_fn(|i| seed("wrap-nonce")[i]),
-        },
-        &root,
-        &prf,
-    )
-    .ok()
-    .and_then(|wrap| wrap.derive_subkey(&root, SubjectKeyUseV1::Bootstrap).ok())
-    .and_then(|subkey| {
-        let context = TimelineEventEnvelopeInputV1 {
-            identity: KeyIdentityV1::new(OWNER_ID, KeyRoleV1::TimelineIntegritySigning, 1),
-            origin_timeline_id: timeline,
-            event_id: EventId::new(),
-            origin_logical_seq: Seq::from_u64(policy.grant_seq),
-            entity_id: policy.subject_id,
-            event_type: Kind::new(EVENT_TYPE_CONSENT_GRANTED_V1),
-            schema_version: 1,
-            wall_time: WallTime::from_micros(1),
-            causation_id: None,
-            correlation_id: None,
-        };
-        consent_policy_public_header(&policy)
-            .ok()
-            .and_then(|header| {
-                SubjectCiphertextV1::encrypt(&subkey, 1, &context, &header, "purpose", purpose).ok()
-            })
-            .and_then(|ciphertext| {
-                let purpose = ConsentPurposeCiphertextV1::Owner(ciphertext);
-                ConsentGrantPayloadV1::new(policy, purpose).ok()
-            })
-            .map(|grant| grant.as_bytes().to_vec())
-    })
+    let key_id = seed("person-key-id");
+    let context = TimelineEventEnvelopeInputV1 {
+        identity: gateway_revocation_signer_identity_v1(1),
+        origin_timeline_id: timeline,
+        event_id: EventId::new(),
+        origin_logical_seq: Seq::from_u64(policy.grant_seq),
+        entity_id: subject,
+        event_type: Kind::new(EVENT_TYPE_CONSENT_GRANTED_V1),
+        schema_version: 1,
+        wall_time: WallTime::from_micros(1),
+        causation_id: None,
+        correlation_id: None,
+    };
+    ResidentKeyV1::new(std::array::from_fn(|i| key_id[i]), seed("person-key"))
+        .ok()
+        .and_then(|key| {
+            consent_policy_public_header(&policy)
+                .ok()
+                .and_then(|header| {
+                    let person = PersonKeyV1 {
+                        key: &key,
+                        person: subject,
+                        epoch: 1,
+                    };
+                    let key_use = SubjectKeyUseV1::Bootstrap;
+                    SubjectCiphertextV2::encrypt(
+                        person, key_use, &context, &header, "purpose", purpose,
+                    )
+                    .ok()
+                })
+        })
+        .and_then(|sealed| {
+            let purpose = ConsentPurposeCiphertextV1::Person(sealed);
+            ConsentGrantPayloadV1::new(policy, purpose).ok()
+        })
+        .map(|grant| grant.as_bytes().to_vec())
 }
