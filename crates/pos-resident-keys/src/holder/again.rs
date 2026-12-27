@@ -15,10 +15,11 @@ use pos_crypto::resident::keys::ResidentRecoveryPublicKeyV1;
 use rustix::fd::OwnedFd;
 use zeroize::Zeroizing;
 
-use super::copies::begin_first_copy;
+use super::copies::{begin_first_copy, Sealed};
 use super::standing::{standing, Standing};
 use super::{
-    enter, files, new_content, Fill, Hook, Phase, ResidentKeyConfigV1, ResidentKeyHolder, Result,
+    enter, files, first_copy_fits, new_content, Fill, Hook, Phase, ResidentKeyConfigV1,
+    ResidentKeyHolder, Result,
 };
 use crate::{
     log_for_new_file, named_keys, ResidentFileFactsV1, ResidentKeyErrorV1,
@@ -74,7 +75,8 @@ impl ResidentNewFileV1<'_> {
 }
 
 impl ResidentKeyHolder {
-    /// Replaces this key file by one with a new file id and number 1. It keeps
+    /// Replaces this key file by one with a new file id and number 1, and
+    /// removes the record of a restore. It keeps
     /// the keys that an active row assigns and the new log doesn't name, the
     /// file key, and the backup with its check code. With a backup the first
     /// copy is noted as begun, so no deletion is final before one is
@@ -91,7 +93,8 @@ impl ResidentKeyHolder {
     /// a row than were agreed to. Also returns
     /// [`ResidentKeyErrorV1::Closed`], [`ResidentKeyErrorV1::Entropy`],
     /// [`ResidentKeyErrorV1::DeletionDoesNotFit`] for a log that no key file
-    /// can hold and the errors of a write.
+    /// can hold, with a backup one that leaves no room for the first confirmed
+    /// copy, and the errors of a write.
     pub fn start_again(
         &mut self,
         store: &ResidentStartFactsV1,
@@ -155,8 +158,8 @@ impl ResidentKeyHolder {
     /// store, [`ResidentKeyErrorV1::Busy`] while another process holds the
     /// lock, [`ResidentKeyErrorV1::Unreadable`] for a state directory or lock
     /// file that can't be used, [`ResidentKeyErrorV1::Entropy`],
-    /// [`ResidentKeyErrorV1::DeletionDoesNotFit`] for a log that no key file
-    /// can hold and the errors of a write.
+    /// [`ResidentKeyErrorV1::DeletionDoesNotFit`] as [`Self::start_again`]
+    /// answers it and the errors of a write.
     pub fn start_again_without_old_file(
         config: ResidentKeyConfigV1,
         given: &ResidentNewFileV1<'_>,
@@ -206,14 +209,10 @@ impl ResidentKeyHolder {
     ) -> Result<ResidentStartedAgainV1> {
         next.shared.log = log_for_new_file(self.config.holder, old, store);
         let started = keep_assigned(&mut next, &store.keys);
-        let first = if next.host.backup.is_some() {
-            begin_first_copy(&mut next).map(Some)
-        } else {
-            stand_in(&mut next, now);
-            Ok(None)
-        };
-        first.and_then(|first| {
+        first_copy(&mut next, now).and_then(|first| {
             self.persist(next).map(|()| {
+                // It tells of the old file, and counts as none if it stays.
+                drop(files::remove(&self.directory, self.names.record));
                 self.copies.new_file(first);
                 self.reserved.clear();
                 self.phase = Phase::Opened;
@@ -268,6 +267,20 @@ fn keep_assigned(
         }
     }
     started
+}
+
+/// Seals the first copy of a new file with a backup, or lets one without a
+/// backup stand in.
+fn first_copy(next: &mut ResidentKeyFileV1, now: WallTime) -> Result<Option<Sealed>> {
+    if next.host.backup.is_none() {
+        stand_in(next, now);
+        return Ok(None);
+    }
+    // Before the copy is sealed, which takes long for a file that long.
+    if !first_copy_fits(next.encoded_len(), next.shared.keys.len()) {
+        return Err(ResidentKeyErrorV1::DeletionDoesNotFit);
+    }
+    begin_first_copy(next).map(Some)
 }
 
 /// Without a backup the file stands in for a confirmed copy, so its entries

@@ -100,6 +100,8 @@ pub struct ResidentStartPlanV1 {
     pub askable: Vec<ErasureReferenceV1>,
     /// The noted erasures that have been repeated: the store ends their notes.
     pub repeated: Vec<ErasureReferenceV1>,
+    /// The file id and number that the check accepted.
+    pub(crate) accepted: ([u8; 16], u64),
 }
 
 impl fmt::Debug for ResidentRevocationV1 {
@@ -543,6 +545,7 @@ impl<'a> Check<'a> {
         let (revoke, withdrawn) = self.permissions(&log);
         let times = self.facts.log.iter().map(|fact| fact.entry.time);
         ResidentStartPlanV1 {
+            accepted: (self.facts.file_id, self.facts.number),
             file: self.file_actions(&log, &named, &rows.with_registry),
             store: ResidentStartActionsV1 {
                 holder,

@@ -7,6 +7,7 @@ pub mod copy;
 pub mod key_file;
 pub mod keys;
 pub mod record;
+pub mod restore_record;
 pub mod text;
 
 use pos_core::{ResidentHolderV1, ResidentRoleV1};
