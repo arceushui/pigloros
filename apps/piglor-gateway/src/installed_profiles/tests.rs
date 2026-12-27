@@ -379,11 +379,13 @@ async fn the_release_composition_installs_no_profile_in_either_mode() -> TestRes
         GatewayModeProfileIdV1::Local,
         GatewayModeProfileIdV1::AirGapped,
     ] {
-        let gateway = served
+        assert!(served
             .gateway
             .clone()
-            .with_release_profiles(&test_binding(mode, []));
-        assert!(gateway.decision_previews.installed.is_none());
+            .with_release_profiles(&test_binding(mode, []))
+            .decision_previews
+            .installed
+            .is_none());
     }
     served.gateway.shutdown().await?;
     drop(served);
@@ -671,13 +673,12 @@ async fn a_trust_state_that_does_not_open_leaves_the_gateway_serving() -> TestRe
 
 /// The receipt of one `createDecisionPreview`, or its refusal.
 async fn outcome(gateway: &Gateway, key: &str, request: PreviewRequestV1) -> TestResult<String> {
-    Ok(gateway
-        .create_decision_preview(permit(gateway).await?, key, request)
-        .await
-        .map_or_else(
-            |error| format!("{error:?}"),
-            |receipt| format!("{receipt:?}"),
-        ))
+    let permit = permit(gateway).await?;
+    let answered = gateway.create_decision_preview(permit, key, request).await;
+    Ok(answered.map_or_else(
+        |error| format!("{error:?}"),
+        |receipt| format!("{receipt:?}"),
+    ))
 }
 
 /// A port whose live tuple the trust policy refused.
@@ -842,10 +843,15 @@ async fn installed_deterministic_rows_compose_no_fork_or_ensemble() -> TestResul
         fork_of(preview_id, parent),
         ensemble_of(preview_id, parent, conditions),
     ]) {
-        let permit = gateway
-            .authorize_operation(operation, Some(actor()?), None, None)
-            .await?;
-        let refused = gateway.create_counterfactual(permit, "k", request).await;
+        let refused = gateway
+            .create_counterfactual(
+                gateway
+                    .authorize_operation(operation, Some(actor()?), None, None)
+                    .await?,
+                "k",
+                request,
+            )
+            .await;
         assert!(matches!(
             refused,
             Err(CounterfactualErrorV1::IncompatibleProfile)
