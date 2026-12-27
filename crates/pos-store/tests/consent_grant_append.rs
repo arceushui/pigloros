@@ -379,8 +379,9 @@ fn grants_append_until_a_gate_of_the_stored_state_closes() -> TestResult {
     Ok(())
 }
 
-/// A `SQLite` world in a file, and what `damage` leaves of it.
-fn damaged(damage: &str) -> TestResult {
+/// The append to a `SQLite` store that stays open while another connection
+/// runs `damage` on its file.
+fn damaged(damage: &str) -> TestResult<Result<Event, CoreError>> {
     let directory = tempdir()?;
     let path = directory.path().join("grants.db");
     let store = SqliteStore::open(path.to_str().ok_or("non-UTF-8 path")?)?;
@@ -388,24 +389,61 @@ fn damaged(damage: &str) -> TestResult {
     let request = faithful(&world);
     let registry = world.store.load_key_registry()?.ok_or("registry")?;
     Connection::open(&path)?.execute_batch(damage)?;
-    assert!(append_against(&mut world, request, &registry, ANSWERS).is_err());
-    Ok(())
+    Ok(append_against(&mut world, request, &registry, ANSWERS))
+}
+
+/// The append to a `SQLite` store that is closed while `damage` runs on its
+/// file, and opened again.
+fn reopened(damage: &str) -> TestResult<Result<Event, CoreError>> {
+    let directory = tempdir()?;
+    let path = directory.path().join("grants.db");
+    let file = path.to_str().ok_or("non-UTF-8 path")?;
+    let mut world = world(SqliteStore::open(file)?)?;
+    let request = faithful(&world);
+    drop(world.store);
+    Connection::open(&path)?.execute_batch(damage)?;
+    world.store = SqliteStore::open(file)?;
+    world
+        .store
+        .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    append(&mut world, request, ANSWERS)
+}
+
+fn refusal(appended: Result<Event, CoreError>) -> TestResult<String> {
+    appended
+        .err()
+        .map(|error| error.to_string())
+        .ok_or_else(|| "the append was not refused".into())
 }
 
 #[test]
 fn a_store_that_cannot_be_read_or_written_appends_nothing() -> TestResult {
-    for damage in [
-        "DROP TABLE key_registry",
-        "DROP TABLE resident_records",
-        // A registry entry whose person key has no row.
-        "DELETE FROM resident_records WHERE kind = 0",
-        "DROP TABLE timelines",
-        "DROP TABLE events",
-        "CREATE TRIGGER refuse BEFORE INSERT ON events \
-         BEGIN SELECT RAISE(ABORT, 'refused'); END",
-    ] {
-        damaged(damage)?;
+    // Both tables are read before any Timeline, so the missing one refuses.
+    let why = refusal(damaged("DROP TABLE key_registry")?)?;
+    assert!(why.contains("no such table: key_registry"), "{why}");
+    assert_eq!(
+        refusal(damaged("DROP TABLE resident_records")?)?,
+        "storage error: resident key records are unavailable"
+    );
+    // The store doesn't open without these tables, and an open one refuses to
+    // read a Timeline from a file that another connection changed.
+    for damage in ["DROP TABLE timelines", "DROP TABLE events"] {
+        assert!(damaged(damage)?.is_err(), "{damage}");
     }
+    // Opened again without damage, the store appends.
+    reopened("")??;
+    // A registry entry whose person key has no row.
+    assert_eq!(
+        refusal(reopened("DELETE FROM resident_records WHERE kind = 0")?)?,
+        "storage error: the consent grant append is refused"
+    );
+    assert_eq!(
+        refusal(reopened(
+            "CREATE TRIGGER stop BEFORE INSERT ON events \
+             BEGIN SELECT RAISE(ABORT, 'stopped by the trigger'); END",
+        )?)?,
+        "storage error: stopped by the trigger"
+    );
     Ok(())
 }
 
