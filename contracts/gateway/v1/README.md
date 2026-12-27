@@ -710,7 +710,9 @@ to the TRX1 `export_id`.
   subject-controlled type and reason 2 for any other. A disclosed row is a form of the stored
   Event, not its exact bytes: it leaves out every digest over data that stays on the host. It is
   kept whatever the Event's entity, and it holds what the subject wrote, any Intervention target
-  text included. The member counts against the same bounds as the other data members, so an
+  text included. It also holds the request digest and the provenance items of a result
+  (descriptor hash, parent head and Tick boundary sequences, scheduler seed and Plugin composition
+  hash), which no served read shows. The member counts against the same bounds as the other data members, so an
   export of `ensemble` can pass `export_read_bytes` while an export of `events` succeeds. No
   complete access copy is promised: the computed suffixes are not exported.
 - **Admission.** A malformed body, an `external_copy_acknowledged` that is not `true`, an

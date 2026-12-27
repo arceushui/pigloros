@@ -6,6 +6,7 @@ use std::{cell::Cell, fmt::Debug, io::Write};
 
 use pos_core::{
     geo_admission::{GeoLocationAdmissionInputV1, GeoLocationAdmissionRequestV1},
+    store::{import_timeline_with_id, TimelineExport},
     ErasureContainmentGateV1, ErasureRecoveryLimitsV1, ErasureReferenceV1, ErasureReplayClaimV1,
     EventStore, GatewayModeBindingHostV1, GatewayModeProfileRefV1, GatewayRevisionKindV1,
     GatewayRevisionStateV1, GatewayRevisionTombstoneV1, GeoLocationAdmissionFenceV1, Hash,
@@ -33,8 +34,8 @@ use ulid::Ulid;
 use super::*;
 use crate::{
     executor::counterfactual::records::{
-        ConditionV1, EnsembleForkRequestV1, EnsembleRequestV1, FailureV1, ForkRequestV1,
-        InterventionRequestV1, MemberStateV1, ParentCutV1, RequestedClaimV1,
+        ConditionV1, EnsembleForkRequestV1, EnsembleRequestV1, FailureV1, ForkProvenanceV1,
+        ForkRequestV1, InterventionRequestV1, MemberStateV1, ParentCutV1, RequestedClaimV1,
     },
     executor::decision_preview::tests::{erase, raw_revision},
     host_timelines::HostTimelinesV1,
@@ -3637,31 +3638,32 @@ fn check_a_hundred_ensembles(
     );
 }
 
-#[test]
-fn a_hundred_ensembles_reach_no_member_bound_in_memory() {
-    let actor = EntityId::new();
+/// A Memory host over a store bound to the Local mode that `seed` wrote, and
+/// what `seed` returned.
+fn seeded_memory_host<T>(seed: impl FnOnce(&mut MemoryStore) -> T) -> (ErasureExecutionHostV1, T) {
     let mut store = MemoryStore::new();
     store
         .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
         .must();
     bind_test_store(&mut store, GatewayModeProfileIdV1::Local).must();
-    let seeded = seed_a_hundred_ensembles(&mut store, actor);
+    let seeded = seed(&mut store);
     let host = ErasureExecutionHostV1::recover_memory_gateway_fixture(
         store,
         ErasureRecoveryLimitsV1::compiled_maximum(),
     )
     .must();
     let host = test_attach_host(host, &test_binding(GatewayModeProfileIdV1::Local, []));
-    check_a_hundred_ensembles(host, actor, seeded);
+    (host, seeded)
 }
 
-#[test]
-fn a_hundred_ensembles_reach_no_member_bound_in_sqlite() {
-    let directory = tempfile::tempdir().must();
-    let actor = EntityId::new();
+/// [`seeded_memory_host`] on a `SQLite` store in `directory`.
+fn seeded_sqlite_host<T>(
+    directory: &tempfile::TempDir,
+    seed: impl FnOnce(&mut SqliteStore) -> T,
+) -> (ErasureExecutionHostV1, T) {
     let path = directory
         .path()
-        .join("ensembles.db")
+        .join("seeded.db")
         .to_str()
         .ok_or("temporary path is not UTF-8")
         .must()
@@ -3671,7 +3673,7 @@ fn a_hundred_ensembles_reach_no_member_bound_in_sqlite() {
         .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
         .must();
     bind_test_store(&mut store, GatewayModeProfileIdV1::Local).must();
-    let seeded = seed_a_hundred_ensembles(&mut store, actor);
+    let seeded = seed(&mut store);
     drop(store);
     let host = ErasureExecutionHostV1::open_gateway_verified_empty(
         StoreConfig::Sqlite { path },
@@ -3679,7 +3681,207 @@ fn a_hundred_ensembles_reach_no_member_bound_in_sqlite() {
     )
     .must();
     let host = test_attach_host(host, &test_binding(GatewayModeProfileIdV1::Local, []));
+    (host, seeded)
+}
+
+#[test]
+fn a_hundred_ensembles_reach_no_member_bound_in_memory() {
+    let actor = EntityId::new();
+    let (host, seeded) = seeded_memory_host(|store| seed_a_hundred_ensembles(store, actor));
     check_a_hundred_ensembles(host, actor, seeded);
+}
+
+#[test]
+fn a_hundred_ensembles_reach_no_member_bound_in_sqlite() {
+    let directory = tempfile::tempdir().must();
+    let actor = EntityId::new();
+    let (host, seeded) =
+        seeded_sqlite_host(&directory, |store| seed_a_hundred_ensembles(store, actor));
+    check_a_hundred_ensembles(host, actor, seeded);
+}
+
+/// The actor of a fixed history.
+fn history_actor() -> EntityId {
+    EntityId::from_ulid(Ulid(0x42))
+}
+
+/// Import into `store` a root `id` of the history's actor holding `events`,
+/// under the Event IDs from `first`.
+fn import_root<S: EventStore>(
+    store: &mut S,
+    (id, name, first): (TimelineId, &str, u128),
+    events: Vec<(EntityId, &str, Vec<u8>)>,
+) -> Vec<Event> {
+    let mut scratch = MemoryStore::new();
+    scratch
+        .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
+        .must();
+    let meta = TimelineMeta {
+        id,
+        ..TimelineMeta::root_owned(name, history_actor())
+    };
+    scratch.create_timeline_with_meta(meta).must();
+    let drafts: Vec<_> = events
+        .into_iter()
+        .map(|(entity, kind, payload)| EventDraft {
+            wall_time: Some(WallTime::from_micros(1_000_000)),
+            ..EventDraft::new(entity, Kind::new(kind), CanonicalBytes::from_vec(payload))
+        })
+        .collect();
+    let mut appended = scratch.append(id, &drafts).must();
+    for (event, number) in appended.iter_mut().zip(first..) {
+        event.id = EventId::from_ulid(Ulid(number));
+    }
+    let timeline = scratch
+        .get_timeline(id)
+        .must()
+        .ok_or("the scratch Timeline exists")
+        .must();
+    let export = TimelineExport {
+        timeline,
+        events: appended.clone(),
+        parent_fork_hash: None,
+    };
+    import_timeline_with_id(store, export).must();
+    appended
+}
+
+/// Import into `store` a factual root holding the one Event `withheld` and the
+/// results root with the records of a run over it. Every ID is fixed, so two
+/// histories differ only as their withheld Events do. Returns the digests the
+/// records hold, the parent cut digest among them, and their payload hashes.
+fn import_history<S: EventStore>(
+    store: &mut S,
+    withheld: (EntityId, &str, Vec<u8>),
+) -> Vec<[u8; 32]> {
+    let factual = TimelineId::from_ulid(Ulid(0x41));
+    import_root(store, (factual, "factual", 0x50), vec![withheld]);
+    let cut = *store
+        .chain_hash_at(factual, Seq::from_u64(1))
+        .must()
+        .as_bytes();
+    let digest = |name: &str| blake3::derive_key(name, &cut);
+    let (plan, member_plan) = (digest("plan"), digest("member plan"));
+    let (ensemble_plan, consent) = (digest("ensemble plan"), digest("consent"));
+    let (suffix, cfr1) = (digest("suffix"), digest("cfr1"));
+    let fork = ForkContentV1 {
+        plan_digest: plan,
+        consent_decision_digest: consent,
+        ..fork_record()
+    };
+    let ensemble = EnsembleContentV1 {
+        ensemble_plan_digest: ensemble_plan,
+        plan_digests: vec![plan, member_plan],
+        consent_decision_digest: consent,
+        ..ensemble_record()
+    };
+    let completed = MemberResultV1 {
+        state: MemberStateV1::Complete,
+        timeline_id: Some(Ulid(0x44)),
+        fork_generation: Some(1),
+        committed_through_tick: Some(10),
+        suffix_digest: Some(suffix),
+        cfr1_digest: Some(cfr1),
+        failure: None,
+        fork_provenance: Some(ForkProvenanceV1 {
+            descriptor_hash: [0x66; 32],
+            parent_logical_head_seq: 1,
+            parent_logical_head_digest: cut,
+            tick_boundary_seq: 1,
+            scheduler_seed: [0x77; 32],
+            plugin_composition_hash: [0x88; 32],
+        }),
+        ..result_record()
+    };
+    let claim_key = EntityId::from_ulid(Ulid(0x43));
+    let records = import_root(
+        store,
+        (
+            export_results_root(history_actor()),
+            "counterfactual-results",
+            0x60,
+        ),
+        vec![
+            (claim_key, CONTENT_EVENT_TYPE, fork.to_payload().must()),
+            (claim_key, CONTENT_EVENT_TYPE, ensemble.to_payload().must()),
+            (claim_key, RESULT_EVENT_TYPE, completed.to_payload().must()),
+        ],
+    );
+    [cut, plan, member_plan, ensemble_plan, consent, suffix, cfr1]
+        .into_iter()
+        .chain(records.iter().map(|event| *event.payload_hash.as_bytes()))
+        .collect()
+}
+
+/// The manifest, `events` and `ensemble` member bytes of an export of the
+/// history `host` holds. The history has no revisions.
+fn history_members(host: &mut ErasureExecutionHostV1) -> Vec<Vec<u8>> {
+    let admission = export_admission_of(ExportLimitsV1::SERVED);
+    let actor = history_actor();
+    let admitted = admitted_export(host, actor, "k-1", EVERY_CLASS, &admission);
+    (0..3)
+        .map(|index| export_ok(member_bytes_of(host, actor, admitted.export_id, index)).must())
+        .collect()
+}
+
+fn holds(bytes: &[u8], part: &[u8]) -> bool {
+    bytes.windows(part.len()).any(|window| window == part)
+}
+
+/// Whether `bytes` hold `digest`, raw or as the lowercase hex the records use.
+fn holds_digest(bytes: &[u8], digest: [u8; 32]) -> bool {
+    let hex = blake3::Hash::from_bytes(digest).to_hex();
+    holds(bytes, &digest) || holds(bytes, hex.as_bytes())
+}
+
+/// Two histories that differ in one withheld Event store different digests and
+/// export the same `ensemble` member, and no member holds a stored digest.
+fn check_withheld_histories(
+    (mut one, first): (ErasureExecutionHostV1, Vec<[u8; 32]>),
+    (mut two, second): (ErasureExecutionHostV1, Vec<[u8; 32]>),
+) {
+    // Every stored digest follows the parent cut digest.
+    assert!(first.iter().zip(&second).all(|(left, right)| left != right));
+    let (left, right) = (history_members(&mut one), history_members(&mut two));
+    assert_eq!(left[2], right[2]);
+    for (members, digests) in [(&left, &first), (&right, &second)] {
+        for digest in digests {
+            assert!(!members.iter().any(|member| holds_digest(member, *digest)));
+        }
+        // The request digest is disclosed, so the search does find a digest.
+        assert!(holds_digest(&members[2], fork_record().request_digest));
+    }
+}
+
+/// A withheld Event of a subject-controlled type, and one of another entity.
+fn withheld_events() -> [(EntityId, &'static str); 2] {
+    [
+        (history_actor(), "retention.marker.v1"),
+        (EntityId::from_ulid(Ulid(0x45)), "note"),
+    ]
+}
+
+#[test]
+fn a_withheld_event_changes_no_exported_byte_in_memory() {
+    for (entity, kind) in withheld_events() {
+        let history = |payload: u8| {
+            seeded_memory_host(|store| import_history(store, (entity, kind, vec![payload])))
+        };
+        check_withheld_histories(history(1), history(2));
+    }
+}
+
+#[test]
+fn a_withheld_event_changes_no_exported_byte_in_sqlite() {
+    for (entity, kind) in withheld_events() {
+        let (first, second) = (tempfile::tempdir().must(), tempfile::tempdir().must());
+        let history = |directory: &tempfile::TempDir, payload: u8| {
+            seeded_sqlite_host(directory, |store| {
+                import_history(store, (entity, kind, vec![payload]))
+            })
+        };
+        check_withheld_histories(history(&first, 1), history(&second, 2));
+    }
 }
 
 #[test]
