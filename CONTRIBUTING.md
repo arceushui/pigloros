@@ -14,8 +14,8 @@ flowchart LR
     C --> D["Make a focused change"]
     D --> E["Run the applicable existing checks"]
     E --> F["Commit and push"]
-    F --> G["Open or update the pull request"]
-    G --> H["Resolve required CI gates"]
+    F --> G["Open or update the draft pull request"]
+    G --> H["Mark ready and resolve required CI gates"]
 ```
 
 ## Start with the repository guidance
@@ -139,6 +139,33 @@ stateDiagram-v2
     ScopeGate --> [*]
     RustGates --> [*]: "ci-gate and required checks pass"
 ```
+
+### Draft pull requests run the quick checks
+
+Each push to a draft pull request runs scope, Trunk, the policy and conformance
+jobs, `fmt`, `feature-matrix`, `test`, the test shards, `clippy`,
+`static-launcher`, `credential-custody` and `ledger-windows`, within the usual
+change and package scope. Coverage, CodeQL and the two owner lanes skip, and so
+does every job that waits for coverage: the other core and normal checks,
+cargo-crap, mutation and ASan. The QEMU evidence lanes and the fuzz targets skip
+too; their contract and policy jobs still run.
+
+The gate and the two reporters run as `draft-gate`, `draft-mutation` and
+`draft-codeql`, so the required `ci-gate`, `diff mutation testing` and
+`CodeQL (Rust)` stay pending. `draft-gate` is red unless every quick job
+succeeds and every other job is skipped. A skipped caller job shows its
+unevaluated name expression in the checks list.
+
+The order for a pull request:
+
+1. Push while it is a draft until the quick checks and the independent review
+   are clean.
+2. Mark it ready. The full run starts on the same commit.
+3. Wait for the full run to be green, then add `ready for review`.
+4. To fix anything, convert it back to draft, push, then mark it ready again.
+
+Trunk's merge-queue test pull requests (`trunk-merge/*`) are drafts and always
+run in full, as do pushes to `main`, scheduled and manual runs.
 
 ### Affected-package scope (phase 1)
 
@@ -334,8 +361,8 @@ replaces the completed WASM packaging job rather than adding another concurrent
 runner. CodeQL is called from this stage instead of starting independently on
 every PR. Rust pull requests start CodeQL once the core set passes;
 documentation-only pull requests start it after the scope job even if preflight
-fails. It is never skipped, because the `main` ruleset's code-scanning rule
-needs an analysis for every PR head.
+fails. Only a draft skips it: the `main` ruleset's code-scanning rule needs an
+analysis for every head that can merge.
 
 ```mermaid
 flowchart TD
@@ -512,7 +539,9 @@ sequenceDiagram
     participant A as GitHub Actions
     participant V as Reviewer
 
-    C->>R: Push focused branch
+    C->>R: Push focused branch as a draft
+    R->>A: Start the quick checks
+    C->>R: Mark ready once they and the review are clean
     R->>A: Start scoped workflows
     A-->>C: Report gate results and artifacts
     C->>R: Push fixes if a gate fails

@@ -25,7 +25,7 @@ use super::*;
 use crate::{
     decision_preview::{
         route::{availability_json, withheld_last_action},
-        tests::{send, served_on, served_with, Served, StoreClock},
+        tests::{restarted_on, send, served_on, served_with, Served, StoreClock},
     },
     executor::{
         decision_preview::tests::{entity, ACTOR},
@@ -37,8 +37,8 @@ use crate::{
         factual_timeline_id,
         test_seam::SeamActionCatalogueV1,
         tests::{
-            acting_must, count_attempts, preview_must, revoke_consent, stop_served, take_all_slots,
-            ACTING, BODY,
+            acting_must, count_attempts, factual_events, preview_must, revoke_consent, stop_served,
+            take_all_slots, ACTING, BODY,
         },
         LastSimulatedActionV1, NoInstalledActionCatalogueV1, MAX_FACTUAL_TIMELINES_PER_PRINCIPAL,
         MAX_SIMULATED_ACTIONS_IN_FLIGHT, MAX_SIMULATED_ACTIONS_PER_MINUTE,
@@ -193,6 +193,37 @@ async fn a_committed_action_is_a_201_and_its_retry_a_200() {
     assert_eq!(retry.body["seq"], first.body["seq"]);
     stop_served(&served).await;
     drop(served);
+}
+
+/// The process stops before the client reads the committed answer; the
+/// retry on the restarted Gateway returns the original receipt.
+#[tokio::test]
+async fn a_lost_answer_is_recovered_as_the_original_receipt_after_a_restart() {
+    let directory = directory();
+    let (served, preview_id) = seam_served(&directory).await;
+    let body = body_of(1, 1, 0);
+    let lost = act(&served.app, preview_id, "a-1", &body).await;
+    assert_eq!(lost.status, StatusCode::CREATED);
+    stop_served(&served).await;
+    drop(served);
+
+    let bodies = [ok(entity(BODY))];
+    let restarted = ok(restarted_on(&directory, (&SeamActionCatalogueV1, &bodies)).await);
+    let recovered = act(&restarted.app, preview_id, "a-1", &body).await;
+    assert_eq!(recovered.status, StatusCode::OK);
+    for member in [
+        "schema_id",
+        "event_id",
+        "event_schema_id",
+        "timeline_id",
+        "seq",
+    ] {
+        assert_eq!(recovered.body[member], lost.body[member], "{member}");
+    }
+    let committed = factual_events(&restarted.gateway, preview_id).await;
+    assert_eq!(committed.len(), 1);
+    stop_served(&restarted).await;
+    drop(restarted);
 }
 
 #[tokio::test]
