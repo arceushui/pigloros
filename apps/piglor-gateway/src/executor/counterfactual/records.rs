@@ -17,6 +17,8 @@ use ulid::Ulid;
 
 use super::host_inputs::frozen::INTERVENTION_VALUE_SCHEMA_ID;
 
+mod disclosed;
+
 /// The largest payload of a claim, member result or terminal marker record.
 pub const MAX_RECORD_BYTES: usize = 1_024;
 /// The largest payload of a request content record.

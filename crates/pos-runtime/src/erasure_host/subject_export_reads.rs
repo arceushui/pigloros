@@ -5,7 +5,9 @@
 //! `fork_seq + 1 ..= fork_seq + local_head`, inside the member's
 //! `with_protected_ancestry_fence(timeline, Export, …)`, and each Event is
 //! renumbered back to its local sequence (ADR-142 P10). Only the own segment
-//! falls in that range: the parent's prefix ends at `fork_seq`.
+//! falls in that range: the parent's prefix ends at `fork_seq`. A Replay
+//! result folds the inherited prefix too, read the same way under its own
+//! budget.
 //!
 //! The read never relies on a store bound error. It asks for at most 256
 //! Events per call with the `listEvents` per-call bounds, so the call's own
@@ -77,7 +79,7 @@ impl ErasureReadSenderV1<'_> {
     ///
     /// The scope is every Timeline `owner` owns and every Fork descendant of
     /// one by `fork_point` lineage, whatever its owner, as the ADR-136
-    /// erasure closure selects them, without the host Timelines `host_roots`.
+    /// erasure closure selects them, without the Timelines `excluded` names.
     /// A descendant of another owner is part of the scope because ADR-142 D9
     /// puts it in the export; its row carries that owner and the export
     /// closes the field. The rows are in ascending Timeline order. Each says
@@ -105,7 +107,7 @@ impl ErasureReadSenderV1<'_> {
     pub fn export_subject_timeline_scope(
         &mut self,
         owner: EntityId,
-        host_roots: &[TimelineId],
+        excluded: &[TimelineId],
         maximum: usize,
     ) -> Result<Vec<HostTimelineScopeRowV1>, ErasureHostErrorV1> {
         self.host.ensure_generation(self.generation)?;
@@ -113,7 +115,7 @@ impl ErasureReadSenderV1<'_> {
         self.host
             .store
             .host_store()
-            .list_subject_timeline_scope_for_host(&permit, owner, host_roots, maximum)
+            .list_subject_timeline_scope_for_host(&permit, owner, excluded, maximum)
             .map_store_error()
     }
 
@@ -161,36 +163,77 @@ impl ErasureReadSenderV1<'_> {
         local_head: u64,
         budget: &mut ExportReadBudgetV1,
     ) -> Result<ExportTimelineReadV1, ExportReadErrorV1> {
+        let offset = export_fork_seq(meta);
+        self.export_fenced_events(meta.id, offset, local_head, budget)
+            .map(|events| ExportTimelineReadV1 { events })
+    }
+
+    /// Read the full logical history of one Timeline from its own segment.
+    ///
+    /// A Fork's inherited Events, up to its Fork point, are read inside the
+    /// same `Export` ancestry fence as a member and charged to `budget`, which
+    /// is not the budget of the members. A root inherits none. `own` is the
+    /// Timeline's member read; its Events follow with their logical sequences,
+    /// so the whole answer is in Timeline Order.
+    ///
+    /// # Errors
+    /// The refusals of [`Self::read_export_timeline_member`], for the
+    /// inherited Events.
+    pub fn read_export_logical_history(
+        &mut self,
+        meta: &TimelineMeta,
+        own: ExportTimelineReadV1,
+        budget: &mut ExportReadBudgetV1,
+    ) -> Result<Vec<Event>, ExportReadErrorV1> {
+        let fork_seq = export_fork_seq(meta);
+        let mut history = self.export_fenced_events(meta.id, 0, fork_seq, budget)?;
+        history.extend(
+            own.events
+                .into_iter()
+                .map(|event| export_logical_event(event, fork_seq)),
+        );
+        Ok(history)
+    }
+
+    /// The `count` Events after logical sequence `offset`, fenced for export
+    /// and renumbered from 1.
+    fn export_fenced_events(
+        &mut self,
+        timeline: TimelineId,
+        offset: u64,
+        count: u64,
+        budget: &mut ExportReadBudgetV1,
+    ) -> Result<Vec<Event>, ExportReadErrorV1> {
         let mut read = Err(ExportReadErrorV1::Incomplete);
         let fenced = self.with_protected_ancestry_fence(
-            meta.id,
+            timeline,
             ErasureProtectedOperationV1::Export,
             &mut |sender| {
                 read = sender
                     .require_consent_in_interval()
                     .map_err(ExportReadErrorV1::Consent)
-                    .and_then(|()| sender.export_member_events(meta, local_head, budget));
+                    .and_then(|()| sender.export_range_events(timeline, offset, count, budget));
             },
         );
         fenced.map_err(ExportReadErrorV1::Host).and(read)
     }
 
-    fn export_member_events(
+    fn export_range_events(
         &mut self,
-        meta: &TimelineMeta,
-        local_head: u64,
+        timeline: TimelineId,
+        offset: u64,
+        count: u64,
         budget: &mut ExportReadBudgetV1,
-    ) -> Result<ExportTimelineReadV1, ExportReadErrorV1> {
-        let offset = meta.fork_point.map_or(0, |(_, fork_seq)| fork_seq.as_u64());
+    ) -> Result<Vec<Event>, ExportReadErrorV1> {
         let mut events = Vec::new();
-        for first in (1..=local_head).step_by(EXPORT_READ_CHUNK_EVENTS_V1) {
-            let last = local_head.min(first.saturating_add(CHUNK_SPAN));
+        for first in (1..=count).step_by(EXPORT_READ_CHUNK_EVENTS_V1) {
+            let last = count.min(first.saturating_add(CHUNK_SPAN));
             let range = SeqRange {
                 from: Seq::from_u64(offset.saturating_add(first)),
                 to: Some(Seq::from_u64(offset.saturating_add(last))),
             };
             let chunk = self
-                .read_bounded(meta.id, range, CHUNK_BOUNDS)
+                .read_bounded(timeline, range, CHUNK_BOUNDS)
                 .map_err(ExportReadErrorV1::Host)?;
             charge_export_chunk(budget, &chunk, last - first + 1)?;
             events.extend(
@@ -199,8 +242,13 @@ impl ErasureReadSenderV1<'_> {
                     .map(|event| export_local_event(event, offset)),
             );
         }
-        Ok(ExportTimelineReadV1 { events })
+        Ok(events)
     }
+}
+
+/// The parent sequence a Fork was cut at, 0 for a root.
+fn export_fork_seq(meta: &TimelineMeta) -> u64 {
+    meta.fork_point.map_or(0, |(_, fork_seq)| fork_seq.as_u64())
 }
 
 /// Charge one chunk that spans `expected` sequences to the build's budget.
@@ -246,6 +294,11 @@ fn check_export_deadline_at(
 
 const fn export_local_event(mut event: Event, offset: u64) -> Event {
     event.seq = Seq::from_u64(event.seq.as_u64().saturating_sub(offset));
+    event
+}
+
+const fn export_logical_event(mut event: Event, offset: u64) -> Event {
+    event.seq = Seq::from_u64(event.seq.as_u64().saturating_add(offset));
     event
 }
 

@@ -205,6 +205,7 @@ fn assert_values(mut sources: Sources) {
             descriptor_hash: sources.descriptor_hash,
             scheduler_seed: [4; 32],
             plugin_composition_hash: sources.composition_hash,
+            plugins: input().plugins,
             scope: participant_scope(true),
             participants: input().participants,
         },
