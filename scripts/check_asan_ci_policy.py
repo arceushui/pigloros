@@ -43,7 +43,7 @@ SCOPED_CONFORMANCE = (
 )
 EXPECTED_COMMAND = """set -euo pipefail
 test -x "/usr/bin/llvm-symbolizer-18"
-archive_file="${RUNNER_TEMP}/asan-archive/asan-tests.tar.zst"
+archive_file="${RUNNER_TEMP}/asan-archive/asan-${ASAN_SHARD}-tests.tar.zst"
 if [[ "${ASAN_SHARD}" != remainder-1 && "${ASAN_SHARD}" != remainder-2 ]]; then
   archive_file="${RUNNER_TEMP}/asan-archive/asan-conformance-tests.tar.zst"
 fi
@@ -57,7 +57,7 @@ nextest_args=(
   --ignore-default-filter
   --success-output final
   --no-output-indent
-  --test-threads 2
+  --test-threads 4
 )
 conformance="${ASAN_CONFORMANCE}"
 if [[ "${CARGO_PACKAGES}" != --workspace ]]; then
@@ -93,13 +93,8 @@ case "${ASAN_SHARD}" in
     run_conformance_partition \\
       -E 'binary_id(pos-conformance::moat_proof_public)'
     ;;
-  remainder-1)
-    run_asan_partition -E 'not package(pos-conformance)' \\
-      --partition slice:1/2
-    ;;
-  remainder-2)
-    run_asan_partition -E 'not package(pos-conformance)' \\
-      --partition slice:2/2
+  remainder-1 | remainder-2)
+    run_asan_partition
     ;;
   conformance-remainder)
     run_conformance_partition \\
@@ -112,14 +107,23 @@ case "${ASAN_SHARD}" in
 esac 2>&1 | tee "${RUNNER_TEMP}/asan.log"
 python scripts/check_lsan_suppression_report.py "${RUNNER_TEMP}/asan.log"
 """
-ARCHIVE_ARTIFACT = "asan-nextest-archive"
+# Each remainder shard downloads the archive named after it.
+ARCHIVE_ARTIFACT = "asan-nextest-archive-${{ matrix.shard }}"
+REMAINDER_SHARDS = ("remainder-1", "remainder-2")
 CONFORMANCE_ARCHIVE_ARTIFACT = "asan-conformance-nextest-archive"
 EXPECTED_BUILD_COMMAND = """set -euo pipefail
 read -ra packages <<<"${CARGO_PACKAGES}"
-RUSTFLAGS="-Z sanitizer=address" \\
-  cargo +nightly-2026-07-01 nextest archive "${packages[@]}" --all-features \\
-  --locked -Z build-std --target x86_64-unknown-linux-gnu --tests \\
-  --archive-file "${RUNNER_TEMP}/asan-tests.tar.zst"
+archive_remainder() {
+  RUSTFLAGS="-Z sanitizer=address" \\
+    cargo +nightly-2026-07-01 nextest archive "${packages[@]}" --all-features \\
+    --locked -Z build-std --target x86_64-unknown-linux-gnu --tests \\
+    -E "$2" --archive-file "${RUNNER_TEMP}/asan-$1-tests.tar.zst"
+}
+# The second filter is the complement of the first, so every test
+# outside pos-conformance is in exactly one of the two archives.
+first='package(pos-core) | package(pos-runtime) | package(pos-sandboxd) | package(pos-store)'
+archive_remainder remainder-1 "${first}"
+archive_remainder remainder-2 "not (${first}) & not package(pos-conformance)"
 test -f "${RUNNER_TEMP}/asan-link.lock"
 """
 EXPECTED_BUILD_ENV = {
@@ -206,18 +210,21 @@ RUSTFLAGS="-Z sanitizer=address" \\
   --archive-file "${RUNNER_TEMP}/asan-conformance-tests.tar.zst"
 """,
         },
-        {
-            "name": "Upload ASan test archive",
-            "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
-            "with": {
-                "name": ARCHIVE_ARTIFACT,
-                "path": "${{ runner.temp }}/asan-tests.tar.zst",
-                "retention-days": 3,
-                "if-no-files-found": "error",
-                "overwrite": True,
-                "compression-level": 0,
-            },
-        },
+        *(
+            {
+                "name": f"Upload ASan {shard} archive",
+                "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+                "with": {
+                    "name": f"asan-nextest-archive-{shard}",
+                    "path": f"${{{{ runner.temp }}}}/asan-{shard}-tests.tar.zst",
+                    "retention-days": 3,
+                    "if-no-files-found": "error",
+                    "overwrite": True,
+                    "compression-level": 0,
+                },
+            }
+            for shard in REMAINDER_SHARDS
+        ),
         {
             "name": "Upload conformance ASan test archive",
             "if": "${{ steps.conformance-archive.outcome == 'success' }}",

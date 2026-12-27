@@ -403,11 +403,11 @@ macro_rules! payload_methods {
     };
 }
 
-fn put_ulid(out: &mut Vec<u8>, ulid: &Ulid) {
+pub(super) fn put_ulid(out: &mut Vec<u8>, ulid: &Ulid) {
     cbor::text(out, &ulid.to_string());
 }
 
-fn put_digest(out: &mut Vec<u8>, digest: &[u8; 32]) {
+pub(super) fn put_digest(out: &mut Vec<u8>, digest: &[u8; 32]) {
     cbor::text(out, &hex(digest));
 }
 
@@ -415,7 +415,11 @@ fn put_null(out: &mut Vec<u8>) {
     out.push(NULL);
 }
 
-fn put_opt<T>(out: &mut Vec<u8>, value: Option<&T>, write: impl FnOnce(&mut Vec<u8>, &T)) {
+pub(super) fn put_opt<T>(
+    out: &mut Vec<u8>,
+    value: Option<&T>,
+    write: impl FnOnce(&mut Vec<u8>, &T),
+) {
     match value {
         Some(inner) => write(out, inner),
         None => put_null(out),
