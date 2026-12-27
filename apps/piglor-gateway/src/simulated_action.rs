@@ -584,7 +584,7 @@ impl Gateway {
             ActionCommandError::Authorization(error) => {
                 self.authorization_failure(authorization, error).await
             }
-            other => other.into_gateway_error(self.limits.max_events_per_timeline),
+            other => crate::action_command_error(other, self.limits.max_events_per_timeline),
         }
     }
 
