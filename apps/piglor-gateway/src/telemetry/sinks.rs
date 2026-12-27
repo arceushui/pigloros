@@ -94,15 +94,12 @@ impl SinkSetupV1 {
 /// another writer of standard error needs.
 fn stderr_copy() -> io::Result<Box<dyn Write + Send>> {
     #[cfg(unix)]
-    {
-        use std::os::fd::AsFd as _;
-        let copy = io::stderr().as_fd().try_clone_to_owned();
-        copy.map(|copy| -> Box<dyn Write + Send> { Box::new(fs::File::from(copy)) })
-    }
+    let copy = std::os::fd::AsFd::as_fd(&io::stderr())
+        .try_clone_to_owned()
+        .map(fs::File::from);
     #[cfg(not(unix))]
-    {
-        Ok(Box::new(io::stderr()))
-    }
+    let copy = io::Result::Ok(io::stderr());
+    copy.map(|copy| -> Box<dyn Write + Send> { Box::new(copy) })
 }
 
 pub(super) fn spawn_thread(work: Box<dyn FnOnce() + Send>) -> io::Result<()> {
