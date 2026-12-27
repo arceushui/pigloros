@@ -36,7 +36,7 @@ use pos_core::{
 };
 use pos_runtime::{
     ErasureExecutionHostV1, ErasureHostStatusV1, ErasureReadSenderV1, HumanActionAdmissionErrorV1,
-    HumanActionReceiptV1, PluginRegistry,
+    HumanActionReceiptV1, LocationRefusalV1, PluginRegistry,
 };
 use pos_store::{
     ForkAdmissionAuthoritySessionV1, ForkDeliveryClaimOutcomeV1, ForkDeliveryClaimV1,
@@ -819,10 +819,10 @@ impl ExecutorStore {
         input: OwnTracksIngressInputV1,
     ) -> Result<PreparedOwnTracksIngressV1, CoreError> {
         match self {
-            Self::Host(host, _) => host
-                .command_sender()
-                .and_then(|mut sender| sender.prepare_owntracks_ingress(input))
-                .map_err(host_error_to_core),
+            Self::Host(host, _) => location_result(
+                host.command_sender()
+                    .and_then(|mut sender| sender.prepare_owntracks_ingress(input)),
+            ),
             #[cfg(test)]
             Self::Generic(_) => Err(CoreError::GeographicAdmissionUnavailable),
             #[cfg(test)]
@@ -835,10 +835,10 @@ impl ExecutorStore {
         request: GeoLocationAdmissionRequestV1,
     ) -> Result<GeoLocationAdmissionOutcome, CoreError> {
         match self {
-            Self::Host(host, _) => host
-                .command_sender()
-                .and_then(|mut sender| sender.admit_geo_location(request))
-                .map_err(location_error_to_core),
+            Self::Host(host, _) => location_result(
+                host.command_sender()
+                    .and_then(|mut sender| sender.admit_geo_location(request)),
+            ),
             #[cfg(test)]
             Self::Generic(_) => Err(CoreError::GeographicAdmissionUnavailable),
             #[cfg(test)]
@@ -872,12 +872,20 @@ fn host_error_to_core(error: ErasureHostErrorV1) -> CoreError {
         .unwrap_or(host_containment_unavailable)()
 }
 
-/// [`host_error_to_core`] for a location admission, whose denial is the
-/// store's refusal.
-fn location_error_to_core(error: ErasureHostErrorV1) -> CoreError {
-    match error {
-        ErasureHostErrorV1::AuthorizationDenied => CoreError::GeographicAdmissionValidationFailed,
-        other => host_error_to_core(other),
+/// The store result of a host location command: a refusal keeps the store's
+/// own error, apart from every host failure.
+fn location_result<T>(
+    answer: Result<Result<T, LocationRefusalV1>, ErasureHostErrorV1>,
+) -> Result<T, CoreError> {
+    match answer {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(LocationRefusalV1::Unauthenticated)) => {
+            Err(CoreError::GeographicAdmissionAuthenticationFailed)
+        }
+        Ok(Err(LocationRefusalV1::NotPermitted)) => {
+            Err(CoreError::GeographicAdmissionValidationFailed)
+        }
+        Err(error) => Err(host_error_to_core(error)),
     }
 }
 
@@ -7820,15 +7828,21 @@ mod tests {
     }
 
     #[test]
-    fn only_a_denied_location_admission_is_a_refusal() {
+    fn a_host_failure_is_never_a_location_refusal() {
+        for failure in [
+            ErasureHostErrorV1::AuthorizationDenied,
+            ErasureHostErrorV1::AdapterFailure,
+        ] {
+            assert!(matches!(
+                super::location_result::<()>(Err(failure)),
+                Err(CoreError::Storage(_))
+            ));
+        }
         assert!(matches!(
-            super::location_error_to_core(ErasureHostErrorV1::AuthorizationDenied),
-            CoreError::GeographicAdmissionValidationFailed
+            super::location_result::<()>(Err(ErasureHostErrorV1::AccessFrozen)),
+            Err(CoreError::ErasureAccessFrozen)
         ));
-        assert!(matches!(
-            super::location_error_to_core(ErasureHostErrorV1::AccessFrozen),
-            CoreError::ErasureAccessFrozen
-        ));
+        assert!(matches!(super::location_result(Ok(Ok(()))), Ok(())));
     }
 
     async fn owntracks_executor_dispatches_geo_admission_commands_impl(
@@ -7847,7 +7861,9 @@ mod tests {
             .await;
         assert!(matches!(
             preparation,
-            Err(super::StoreExecutorError::Store(CoreError::Storage(_)))
+            Err(super::StoreExecutorError::Store(
+                CoreError::GeographicAdmissionAuthenticationFailed
+            ))
         ));
         drop(executor.protected_logical_head(TimelineId::new()).await);
         let request = GeoLocationAdmissionRequestV1::from_input(GeoLocationAdmissionInputV1::new(

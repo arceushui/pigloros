@@ -85,20 +85,13 @@ fn owntracks_response(result: &Result<OwnTracksIngressResult, GatewayError>) -> 
             (StatusCode::OK, "[]").into_response()
         }
         Ok(OwnTracksIngressResult::Conflict)
-        | Err(
-            GatewayError::Store(CoreError::GeographicAdmissionValidationFailed)
-            | GatewayError::Consent(
-                ConsentError::NoConsent
-                | ConsentError::Revoked
-                | ConsentError::Expired
-                | ConsentError::ModalityNotGranted
-                | ConsentError::GeoResolutionNotPermitted,
-            ),
-        ) => error(ProblemV1::new(
-            ProblemCodeV1::Unauthorized,
-            StatusCode::FORBIDDEN,
-            "forbidden",
-        )),
+        | Err(GatewayError::Store(CoreError::GeographicAdmissionValidationFailed)) => {
+            error(ProblemV1::new(
+                ProblemCodeV1::Unauthorized,
+                StatusCode::FORBIDDEN,
+                "forbidden",
+            ))
+        }
         Err(GatewayError::Store(CoreError::GeographicAdmissionAuthenticationFailed)) => {
             error(ProblemV1::new(
                 ProblemCodeV1::Unauthenticated,
@@ -106,14 +99,36 @@ fn owntracks_response(result: &Result<OwnTracksIngressResult, GatewayError>) -> 
                 "unauthorized",
             ))
         }
-        Ok(OwnTracksIngressResult::Unavailable) | Err(_) => error(
-            ProblemV1::new(
-                ProblemCodeV1::TemporarilyUnavailable,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-            )
-            .retryable(),
+        Ok(OwnTracksIngressResult::Unavailable) | Err(_) => {
+            error(unserved_problem(result.as_ref().err()))
+        }
+    }
+}
+
+/// The problem of a location that was not served: a consent or erasure refusal
+/// is final, anything else is worth retrying.
+fn unserved_problem(failure: Option<&GatewayError>) -> ProblemV1 {
+    match failure {
+        Some(GatewayError::Consent(
+            ConsentError::NoConsent
+            | ConsentError::Revoked
+            | ConsentError::Expired
+            | ConsentError::ModalityNotGranted
+            | ConsentError::GeoResolutionNotPermitted,
+        )) => ProblemV1::new(
+            ProblemCodeV1::Unauthorized,
+            StatusCode::FORBIDDEN,
+            "forbidden",
         ),
+        Some(GatewayError::Store(CoreError::ErasureAccessFrozen)) => {
+            ProblemV1::new(ProblemCodeV1::Deleted, StatusCode::FORBIDDEN, "deleted")
+        }
+        _ => ProblemV1::new(
+            ProblemCodeV1::TemporarilyUnavailable,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+        )
+        .retryable(),
     }
 }
 
@@ -508,6 +523,10 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(
+            owntracks_response(&Err(GatewayError::Store(CoreError::ErasureAccessFrozen))).status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
             owntracks_response(&Err(GatewayError::Store(
                 CoreError::GeographicAdmissionAuthenticationFailed,
             )))
@@ -775,6 +794,34 @@ mod tests {
         Ok(())
     }
 
+    /// What is wrong with one location sent to the production host.
+    #[derive(Clone, Copy)]
+    enum Condition {
+        Sound,
+        WrongCredential,
+        FrozenTimeline,
+        FailingEventWrite,
+    }
+
+    /// What the sender, the Timeline and a subscriber get from one location.
+    #[derive(Debug, Eq, PartialEq)]
+    struct HostAnswer {
+        status: StatusCode,
+        problem: Option<ProblemV1>,
+        head: Seq,
+        notified: bool,
+    }
+
+    /// An answer that carries `problem`, writes nothing and notifies no one.
+    const fn unwritten(problem: ProblemV1) -> HostAnswer {
+        HostAnswer {
+            status: problem.status(),
+            problem: Some(problem),
+            head: Seq::ZERO,
+            notified: false,
+        }
+    }
+
     #[tokio::test]
     async fn the_production_host_admits_only_the_consenting_timeline_owner() {
         let result = the_production_host_admits_only_the_consenting_timeline_owner_impl().await;
@@ -794,8 +841,16 @@ mod tests {
             "forbidden",
         );
 
-        let accepted = host_answer(own(), person, person).await?;
-        assert_eq!(accepted, (StatusCode::OK, None, Seq::from_u64(1)));
+        let accepted = host_answer(own(), person, person, Condition::Sound).await?;
+        assert_eq!(
+            accepted,
+            HostAnswer {
+                status: StatusCode::OK,
+                problem: None,
+                head: Seq::from_u64(1),
+                notified: true,
+            }
+        );
 
         for (meta, consenting) in [
             (
@@ -805,24 +860,47 @@ mod tests {
             (TimelineMeta::root("ownerless"), person),
             (own(), EntityId::new()),
         ] {
-            let answer = host_answer(meta, person, consenting).await?;
-            assert_eq!(
-                answer,
-                (StatusCode::FORBIDDEN, Some(refused.clone()), Seq::ZERO)
-            );
+            let answer = host_answer(meta, person, consenting, Condition::Sound).await?;
+            assert_eq!(answer, unwritten(refused.clone()));
+        }
+
+        for (condition, problem) in [
+            (
+                Condition::WrongCredential,
+                ProblemV1::new(
+                    ProblemCodeV1::Unauthenticated,
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                ),
+            ),
+            (
+                Condition::FrozenTimeline,
+                ProblemV1::new(ProblemCodeV1::Deleted, StatusCode::FORBIDDEN, "deleted"),
+            ),
+            (
+                Condition::FailingEventWrite,
+                ProblemV1::new(
+                    ProblemCodeV1::TemporarilyUnavailable,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "unavailable",
+                )
+                .retryable(),
+            ),
+        ] {
+            let answer = host_answer(own(), person, person, condition).await?;
+            assert_eq!(answer, unwritten(problem));
         }
         Ok(())
     }
 
-    /// The status, problem and Timeline head after the production host serves a
-    /// location of `person`, paired on a Timeline made from `meta`, while only
-    /// `consenting` has consented on it.
+    /// The answer of the production host to a location of `person`, paired on a
+    /// Timeline made from `meta`, while only `consenting` has consented on it.
     async fn host_answer(
         meta: TimelineMeta,
         person: EntityId,
         consenting: EntityId,
-    ) -> Result<(StatusCode, Option<ProblemV1>, Seq), Box<dyn std::error::Error + Send + Sync>>
-    {
+        condition: Condition,
+    ) -> Result<HostAnswer, Box<dyn std::error::Error + Send + Sync>> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("owntracks.db");
         let path = path.to_str().ok_or("fixture path is not UTF-8")?;
@@ -833,6 +911,15 @@ mod tests {
         let timeline = store.create_timeline_with_meta(meta).test_ok()?.id();
         pair(&mut store, timeline, person)?;
         drop(store);
+        if matches!(condition, Condition::FailingEventWrite) {
+            rusqlite::Connection::open(path)
+                .test_ok()?
+                .execute_batch(
+                    "CREATE TRIGGER deny_event BEFORE INSERT ON events
+                     BEGIN SELECT RAISE(ABORT, 'deny'); END;",
+                )
+                .test_ok()?;
+        }
 
         let host = ErasureExecutionHostV1::open_gateway_verified_empty(
             StoreConfig::Sqlite {
@@ -841,28 +928,38 @@ mod tests {
             ErasureRecoveryLimitsV1::compiled_maximum(),
         )
         .test_ok()?;
+        if matches!(condition, Condition::FrozenTimeline) {
+            host.freeze_timeline_for_test(timeline);
+        }
         let gateway =
             Gateway::new_with_owntracks_erasure_host(host, &OwnTracksOwnerKey([7; 32]), None)
                 .test_ok()?;
         let _token = gateway.record_grant_for_test(timeline, &consent_grant(consenting));
-        let response = post_owntracks(
-            gateway.clone(),
-            authenticated_headers("application/json")?,
-            location_body(),
-        )
-        .await;
+        let mut notices = gateway.subscribe();
+        let mut headers = authenticated_headers("application/json")?;
+        if matches!(condition, Condition::WrongCredential) {
+            let credential = format!("{}:{}", "0".repeat(64), "2".repeat(64));
+            headers.insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("Basic {}", base64_encode(&credential)))
+                    .test_ok()?,
+            );
+        }
+        let response = post_owntracks(gateway.clone(), headers, location_body()).await;
         let head = gateway
             .store
             .protected_logical_head(timeline)
             .await
             .test_ok()?;
+        let notified = notices.try_recv().is_ok();
         gateway.shutdown().await.test_ok()?;
         drop(gateway);
-        Ok((
-            response.status(),
-            response.extensions().get::<ProblemV1>().cloned(),
+        Ok(HostAnswer {
+            status: response.status(),
+            problem: response.extensions().get::<ProblemV1>().cloned(),
             head,
-        ))
+            notified,
+        })
     }
 
     #[tokio::test]
