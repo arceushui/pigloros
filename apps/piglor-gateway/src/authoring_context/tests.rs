@@ -6,7 +6,7 @@ use axum::{
     response::IntoResponse,
 };
 use piglor_ledger::LedgerView;
-use pos_core::{world_bodies_timeline, CanonicalBytes, EntityId, EventDraft, Kind, PrincipalRefV1};
+use pos_core::{EntityId, PrincipalRefV1};
 use pos_runtime::{ErasureCoordinatorCompositionV1, ErasureExecutionHostV1};
 use pos_store::{sqlite::SqliteStore, StoreConfig};
 use serde_json::Value;
@@ -23,9 +23,7 @@ use crate::{
     operation::ACTOR_ENTITY_HEADER,
     router, spectator_router,
     startup::{open_recovered_erasure_host, GatewayHostStoreV1},
-    world_bodies::{
-        provision_world_bodies_on_host, WORLD_BODIES_EVENT_TYPE_V1, WORLD_BODIES_TIMELINE_NAME,
-    },
+    world_bodies::provision_world_bodies_on_host,
     AppState, GatewayOperationV1, LedgerWriteMode,
 };
 
@@ -551,8 +549,12 @@ async fn a_gateway_protecting_nothing_has_no_authoring_context() -> TestResult {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
-async fn corrupt_world_bodies_and_stale_mode_binding_fail_closed() -> TestResult {
+async fn corrupt_world_bodies_fails_closed_over_http() -> TestResult {
+    use crate::world_bodies::WORLD_BODIES_EVENT_TYPE_V1;
+    use pos_core::{world_bodies_timeline, CanonicalBytes, EventDraft, Kind};
+
     let directory = tempfile::tempdir()?;
     let path = store_path(&directory)?;
     let body_doc = format!("schema_version = 1\nbodies = [\"{BODY_ONE}\"]\n");
@@ -564,30 +566,50 @@ async fn corrupt_world_bodies_and_stale_mode_binding_fail_closed() -> TestResult
         Some(&body_doc),
     )?;
 
-    // Append a corrupt WBD1 record after startup: authorization still succeeds,
-    // so GET /v1/authoring-context exercises the post-authorization record error
-    // path over HTTP.
-    let binding = test_binding(GatewayModeProfileIdV1::Local, []);
-    let mut writer = test_attach_host(open_sqlite_host(&path)?, &binding);
+    // Append a corrupt WBD1 record on the live host's own connection so
+    // authorization still succeeds and GET /v1/authoring-context exercises the
+    // post-authorization record error path over HTTP.
     let timeline = world_bodies_timeline();
     let corrupt_draft = EventDraft::new(
         EntityId::from_ulid(timeline.inner()),
         Kind::new(WORLD_BODIES_EVENT_TYPE_V1),
         CanonicalBytes::from_vec(vec![0xff]),
     );
-    writer
-        .command_sender()?
-        .open_root_timeline(timeline, WORLD_BODIES_TIMELINE_NAME)?;
-    writer
-        .command_sender()?
-        .append_bounded(timeline, &[corrupt_draft], u64::MAX)?;
-    drop(writer);
+    let appended = gateway
+        .store
+        .run_on_host(move |host| {
+            host.command_sender()?
+                .append_bounded(timeline, &[corrupt_draft], u64::MAX)
+                .map(drop)
+        })
+        .await
+        .map_err(GatewayError::from)?
+        .ok_or("expected host store")?;
+    appended?;
 
     let (corrupt_status, corrupt_cache, corrupt_body) =
         send_get(&app, "/v1/authoring-context", Some(ACTOR), None).await?;
     assert_eq!(corrupt_status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(corrupt_cache.as_deref(), Some("no-store"));
     assert_eq!(corrupt_body["code"], "internal-safe-failure");
+    drop(app);
+    gateway.shutdown().await?;
+    drop(gateway);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_mode_binding_fails_closed_with_stale_response() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = store_path(&directory)?;
+    let body_doc = format!("schema_version = 1\nbodies = [\"{BODY_ONE}\"]\n");
+    let (gateway, app) = provisioned_gateway(
+        &path,
+        GatewayModeProfileIdV1::Local,
+        GatewayOperationV1::READ_SESSION,
+        None,
+        Some(&body_doc),
+    )?;
     drop(app);
 
     // Migrating the store's mode binding makes the live host's fenced snapshot

@@ -180,11 +180,12 @@ pub(crate) fn recorded_events_on_sender(
     reads: &mut pos_runtime::ErasureReadSenderV1<'_>,
 ) -> Result<Vec<Event>, ErasureHostErrorV1> {
     let timeline = world_bodies_timeline();
-    reads.timeline(timeline).and_then(|present| {
-        present.map_or_else(
-            || Ok(Vec::new()),
-            |_| reads.read_bounded(timeline, SeqRange::all(), read_bounds()),
-        )
+    reads.timelines().and_then(|timelines| {
+        if timelines.iter().any(|recorded| recorded.id() == timeline) {
+            reads.read_bounded(timeline, SeqRange::all(), read_bounds())
+        } else {
+            Ok(Vec::new())
+        }
     })
 }
 
