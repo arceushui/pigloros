@@ -55,7 +55,7 @@ use piglor_gateway::resident_keys::terminal::ResidentTtyV1;
 #[cfg(target_os = "linux")]
 use piglor_gateway::resident_keys::{
     ResidentCommandErrorV1, ResidentHostV1, ResidentKeyCommandV1, ResidentOutcomeV1,
-    ResidentStoppedCommandV1, RESIDENT_STATE_DIRECTORY,
+    RESIDENT_STATE_DIRECTORY,
 };
 #[cfg(target_os = "linux")]
 use piglor_gateway::startup::bind_with_counterfactual_worker;
@@ -347,9 +347,11 @@ fn run_resident_key_command(
     credential_directory: Option<OsString>,
 ) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
     match command {
-        ResidentKeyCommandV1::Host(command) => {
-            run_resident_keys_on_host(command, credential_directory)
-        }
+        ResidentKeyCommandV1::Host(command) => on_resident_host(
+            command.credential_directory(),
+            credential_directory,
+            |host| command.execute(host, WallTime::now()),
+        ),
         ResidentKeyCommandV1::Offline(command) => {
             let mut terminal =
                 ResidentTtyV1::new(std::io::stdin().as_fd(), std::io::stdout().as_fd());
@@ -358,23 +360,22 @@ fn run_resident_key_command(
     }
 }
 
+/// Runs a command against the host's fixed paths, if its credential directory
+/// is that of its own unit.
 #[cfg(target_os = "linux")]
-fn run_resident_keys_on_host(
-    command: &ResidentStoppedCommandV1,
+fn on_resident_host(
+    unit_directory: &'static str,
     credential_directory: Option<OsString>,
+    run: impl FnOnce(&ResidentHostV1<'_>) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1>,
 ) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
-    let credentials =
-        credential_directory_from(credential_directory, command.credential_directory())
-            .or(Err(ResidentCommandErrorV1::WrongUnit))?;
-    command.execute(
-        &ResidentHostV1 {
-            credential_directory: &credentials,
-            state_directory: Path::new(RESIDENT_STATE_DIRECTORY),
-            status_file: Path::new(RESIDENT_STATUS_FILE),
-            binding_note: Path::new(RESIDENT_BINDING_NOTE),
-        },
-        WallTime::now(),
-    )
+    let credentials = credential_directory_from(credential_directory, unit_directory)
+        .or(Err(ResidentCommandErrorV1::WrongUnit))?;
+    run(&ResidentHostV1 {
+        credential_directory: &credentials,
+        state_directory: Path::new(RESIDENT_STATE_DIRECTORY),
+        status_file: Path::new(RESIDENT_STATUS_FILE),
+        binding_note: Path::new(RESIDENT_BINDING_NOTE),
+    })
 }
 
 /// Run an offline operator-record command, `owntracks` or
