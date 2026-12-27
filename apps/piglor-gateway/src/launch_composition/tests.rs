@@ -950,10 +950,12 @@ async fn forked(
         CommitRequestV1::Fork(_) => GatewayOperationV1::CREATE_FORK,
         CommitRequestV1::Ensemble(_) => GatewayOperationV1::CREATE_ENSEMBLE,
     };
-    let permit = permit_of(gateway, operation).await?;
-    let answered = gateway
-        .create_counterfactual(permit, key, request.clone())
-        .await;
+    let answered = {
+        let permit = permit_of(gateway, operation).await?;
+        gateway
+            .create_counterfactual(permit, key, request.clone())
+            .await
+    };
     Ok(answered.map_err(|error| format!("{error:?}")))
 }
 

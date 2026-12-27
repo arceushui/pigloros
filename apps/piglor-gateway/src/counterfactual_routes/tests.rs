@@ -280,19 +280,24 @@ impl Forking {
             profile_id.clone_into(&mut request.profile_id);
         }
         let forked = Box::pin(self.create(gateway, &format!("{key}-fork"), fork)).await?;
-        let permit = permit_of(gateway, GatewayOperationV1::CREATE_ENSEMBLE).await?;
         let ensemble_key = format!("{key}-ensemble");
-        let assembled =
-            Box::pin(gateway.create_counterfactual(permit, &ensemble_key, ensemble)).await;
+        let assembled = {
+            let permit = permit_of(gateway, GatewayOperationV1::CREATE_ENSEMBLE).await?;
+            gateway
+                .create_counterfactual(permit, &ensemble_key, ensemble)
+                .await
+        };
         let request = PreviewRequestV1 {
             profile_id: profile_id.to_owned(),
             ..self.preview.clone()
         };
-        let permit = preview_permit(gateway).await?;
         let preview_key = format!("{key}-preview");
-        let previewed = gateway
-            .create_decision_preview(permit, &preview_key, request)
-            .await;
+        let previewed = {
+            let permit = preview_permit(gateway).await?;
+            gateway
+                .create_decision_preview(permit, &preview_key, request)
+                .await
+        };
         Ok([
             forked.err(),
             assembled.err().map(failed),
