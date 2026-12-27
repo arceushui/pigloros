@@ -225,16 +225,19 @@ With keys on, one run does all of it. A new host runs the command twice, with th
    Timeline, says that the consent grants are still to be recorded and exits with 0.
 3. Run `provision-trust-state` and `provision-local-erasure`, and sign the erasure bundle, as
    [Local erasure authority](#local-erasure-authority) says.
-4. Switch resident keys on (see [Resident key commands](#resident-key-commands)).
-5. Make the Gateway's signing key, an Ed25519 seed, as an encrypted credential:
+4. Serve with `--require-local-erasure`, which shows that this setup is complete, and stop the
+   Gateway.
+5. Switch resident keys on (see [Resident key commands](#resident-key-commands)).
+6. Make the Gateway's signing key, an Ed25519 seed, as an encrypted credential:
 
    ```bash
    head -c 32 /dev/urandom | systemd-creds encrypt --name=pigloros.gateway-revocation-signer \
      --with-key=host+tpm2 - /etc/credstore.encrypted/pigloros.gateway-revocation-signer.cred
    ```
 
-6. Start `piglor-gateway-local-principal-provision.service` again.
-7. Serve with `--require-local-erasure`.
+7. Start `piglor-gateway-local-principal-provision.service` again, and then the Gateway.
+
+[Installing on a host](#installing-on-a-host) has the commands.
 
 The unit loads the document by its path, and by name from the credential store
 `pigloros.gateway-revocation-signer`, `pigloros.resident-keys`, `pigloros.local-erasure-bundle`,
@@ -607,7 +610,8 @@ cannot be read refuses fresh requests as a retryable `503 temporarily-unavailabl
 
 **Rollout.** On a store bound by a first `serve`:
 
-1. `provision-local-principal` (the Local Principal);
+1. `provision-local-principal` (the Local Principal); with [consents](#consents), it runs again
+   once resident keys are on;
 2. `provision-local-fork-authority`, when the deployment admits Local Forks;
 3. `provision-trust-state`, when the host has no trust state store yet (see
    [First provisioning](#first-provisioning));
@@ -616,11 +620,12 @@ cannot be read refuses fresh requests as a retryable `503 temporarily-unavailabl
 5. install the four credentials above as encrypted credentials of the serve unit and the erasure
    drop-in.
 
-[Installing on a host](#installing-on-a-host) has the commands. The provisioning commands keep the
-closed erasure authority, so they must all run before the first erasure request: a store that holds
-one refuses them. A serve that requires the Local erasure authority refuses to start without the
-trust state store and the four credentials. A store that holds erasure requests also refuses the
-closed composition if the flag is removed.
+[Installing on a host](#installing-on-a-host) has the commands. `provision-local-principal` opens
+a store with an erasure identity through the Local erasure recovery, so it also runs after erasure
+requests. The other provisioning commands keep the closed erasure authority, so they must run
+before the first erasure request: a store that holds one refuses them. A serve that requires the
+Local erasure authority refuses to start without the trust state store and the four credentials. A
+store that holds erasure requests also refuses the closed composition if the flag is removed.
 
 ### Separate deterministic experiment host
 
@@ -718,7 +723,9 @@ command fails; the unit's journal holds the reason. Run `umask 077` in this shel
 
 1. **Local Principal.** Write `local-principal.toml` as in [Local Principal](#local-principal).
    List every operation you need: a store's Principal cannot be changed later. Without a
-   `[consent]` table one run provisions it. An Air-Gapped document must not hold
+   `[consent]` table one run provisions it. With one, this run says that the consent grants are
+   still to be recorded; a second run records them once
+   [resident keys are on](#switch-on-resident-keys). An Air-Gapped document must not hold
    `gateway.network.v1`.
 
    ```bash
@@ -816,14 +823,28 @@ Check `/health` as after the [first start](#first-start). Later changes of the T
 ### Switch on resident keys
 
 Do this once the Gateway serves under Local erasure: from then on a start without
-`--require-local-erasure` is refused. Stop the Gateway, switch the keys on with the shipped script,
-which runs `switch-on`, one of the [resident key commands](#resident-key-commands), and start it
-again:
+`--require-local-erasure` is refused. Stop the Gateway and switch the keys on with the shipped
+script, which runs `switch-on`, one of the [resident key commands](#resident-key-commands):
 
 ```bash
 systemctl stop piglor-gateway.service
 install -m 0755 piglor-gateway-resident-keys.sh /usr/local/sbin/piglor-gateway-resident-keys
 piglor-gateway-resident-keys switch-on /var/lib/pigloros/gateway.db
+```
+
+If the Local Principal document has a `[consent]` table, record its [consents](#consents) now,
+while the Gateway is still stopped. Make the Gateway's signing key, which goes straight into the
+encrypted credential, and start the principal provisioning unit again:
+
+```bash
+head -c 32 /dev/urandom | systemd-creds encrypt --name=pigloros.gateway-revocation-signer \
+  --with-key=host+tpm2 - /etc/credstore.encrypted/pigloros.gateway-revocation-signer.cred
+systemctl start piglor-gateway-local-principal-provision.service
+```
+
+Then start the Gateway:
+
+```bash
 systemctl start piglor-gateway.service
 ```
 
