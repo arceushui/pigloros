@@ -15,6 +15,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
+pub mod epf1_rows;
 pub mod plugin_composite;
 #[cfg(unix)]
 pub mod publication_fixture;
