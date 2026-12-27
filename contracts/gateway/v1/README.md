@@ -432,7 +432,7 @@ of the evidence; it is read from the preview, Preference and OptionSpec routes.
   |---|---|
   | Missing, another Principal's or actor's preview, or an ensemble of another preview | the same `404 not-found-or-unavailable` |
   | No `preview-evidence.read`, or no `ensemble.read` with `ensemble_id` | `403 unauthorized` |
-  | No Event-read grant | `200`; `reactions` and `knowledge` empty and listed once each in `availability` as `unauthorized` |
+  | With `ensemble_id`, no Event-read grant | `200`; `reactions` and `knowledge` empty and listed once each in `availability` as `unauthorized` |
   | A consent revoked or invalid: the preview's, with `ensemble_id` also both of the ensemble's | `403 revoked` or `403 consent-invalid` |
   | Preview not committed, or failed | `409 preview-not-ready`, retryable only while it may still commit |
   | With `ensemble_id`, the parent Timeline, a Fork Timeline or the request content erased | `410 deleted`, before consent is checked |
@@ -443,8 +443,8 @@ of the evidence; it is read from the preview, Preference and OptionSpec routes.
   | Every Fork ended and some complete | `200` with the complete ones; the others have `included: false` |
   | A Fork with more declared inputs than `evidence_declared_inputs` | `409 resource-limit-exceeded`, not retryable |
   | The read passes five seconds | `504 temporarily-unavailable`, retryable |
-  | The store cannot be read now | `503 temporarily-unavailable`, retryable |
-  | A stored record is damaged | `500 internal-safe-failure`, not retryable |
+  | The store is busy or closed to this read for now | `503 temporarily-unavailable`, retryable |
+  | A stored record is damaged, or the store reports a fault that can't be told from damage | `500 internal-safe-failure`, not retryable. Damage to a stored value that only the plan digest covers reads as the row on other plan bindings |
 
   A degraded answer never says `exact`. `claims.replay_claim` is the weakest of three: the
   ensemble's claim, which covers every Fork, shown or not; the preview's, which is `exact`, or
