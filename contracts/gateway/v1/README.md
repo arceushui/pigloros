@@ -448,7 +448,7 @@ of the evidence; it is read from the preview, Preference and OptionSpec routes.
 
   A degraded answer never says `exact`. `claims.replay_claim` is the weakest of three: the
   ensemble's claim, which covers every Fork, shown or not; the preview's, which is `exact`, or
-  `unverifiable-artifacts-missing` when one of its inputs is erased; and `incompatible-profile`
+  `unverifiable-artifacts-missing` when one of its inputs or its factual Timeline is erased; and `incompatible-profile`
   when this server cannot check it. Without an ensemble only the last two count. When two rows
   above apply, `replay_claim` follows this rule, and `availability` gives `unauthorized` or
   `deleted` before `unavailable`. Before it answers, the read checks the grants, consent, the Fork

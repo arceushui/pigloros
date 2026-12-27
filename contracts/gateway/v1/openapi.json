@@ -4700,7 +4700,7 @@
             }
           },
           "500": {
-            "description": "`internal-safe-failure`: a stored record is damaged, also when a recomputed node digest differs from the recorded one.",
+            "description": "`internal-safe-failure`: a stored record is damaged, also when a recomputed node digest differs from the recorded one, or the store reports a fault that can't be told from damage. Damage to a stored value that only the plan digest covers is instead a `200` whose `replay_claim` is `incompatible-profile`.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -4715,7 +4715,7 @@
             }
           },
           "503": {
-            "description": "`temporarily-unavailable`: the store cannot be read now; retryable.",
+            "description": "`temporarily-unavailable`: the store is busy or closed to this read for now; retryable.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
