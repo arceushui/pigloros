@@ -75,7 +75,7 @@ impl ProvisionalWindowV1 {
 
 /// Whether a public pass may show `event` to a Driver, checkpoint Events
 /// excluded.
-fn publicly_visible(event: &Event) -> bool {
+pub(super) fn publicly_visible(event: &Event) -> bool {
     event.event_type.as_str() != COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1
         && driver_visible_event(event)
         && consent_visible_event(&OperationContext::Public, event)

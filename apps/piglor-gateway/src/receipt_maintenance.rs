@@ -14,12 +14,7 @@
 //! store, ten minutes of batches and ten minutes of retry backoff. Reads and
 //! every other route stay available while admission is held.
 
-use std::{
-    future::Future,
-    io::{self, Write},
-    num::NonZeroUsize,
-    time::Duration,
-};
+use std::{future::Future, num::NonZeroUsize, time::Duration};
 
 use pos_core::PurgeOutcome;
 use tokio::{
@@ -30,6 +25,7 @@ use tokio::{
 use crate::{
     executor::{StoreExecutor, StoreExecutorError},
     simulated_action::ActionAdmissionReadinessV1,
+    telemetry::{TaskV1, TelemetryV1},
     Gateway,
 };
 
@@ -69,7 +65,8 @@ impl PassBudgetsV1 {
     };
 }
 
-/// The bounded class of a pass that did not finish well.
+/// The bounded class of a pass that did not finish well, as the metrics name
+/// it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PassFailureV1 {
     /// The pass started later than its jitter budget.
@@ -80,18 +77,6 @@ pub(crate) enum PassFailureV1 {
     Drain,
     /// The failed batches used the retry budget up.
     Retry,
-}
-
-impl PassFailureV1 {
-    /// The label of the class in a status line.
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Jitter => "jitter",
-            Self::LockWait => "lock-wait",
-            Self::Drain => "drain",
-            Self::Retry => "retry",
-        }
-    }
 }
 
 /// What one pass did.
@@ -236,26 +221,26 @@ pub(crate) async fn run_pass<P: ReceiptPurgeV1>(
     }
 }
 
-/// The worker's place in its life, as a status line names it.
+/// The worker's place in its life, as the metrics name it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WorkerStateV1 {
+pub(crate) enum WorkerStateV1 {
     /// The startup pass has not succeeded yet.
     StartupCatchUp,
     /// The last pass succeeded.
     Ready,
     /// The last pass failed and the next one is due.
     Retrying,
+    /// The worker is being stopped.
+    Stopping,
+    /// The worker ended.
+    Stopped,
 }
 
-impl WorkerStateV1 {
-    /// The label of the state in a status line.
-    const fn state_label(self) -> &'static str {
-        match self {
-            Self::StartupCatchUp => "startup_catch_up",
-            Self::Ready => "ready",
-            Self::Retrying => "retrying",
-        }
-    }
+/// Whether a pass is one of the startup catch-up or a periodic one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PassPhaseV1 {
+    Startup,
+    Periodic,
 }
 
 /// What the supervisor knows between two passes.
@@ -264,7 +249,6 @@ struct SupervisorStatusV1 {
     state: WorkerStateV1,
     /// Whether the worker has not completed a pass yet.
     startup: bool,
-    last_success: Option<Instant>,
 }
 
 impl SupervisorStatusV1 {
@@ -272,32 +256,30 @@ impl SupervisorStatusV1 {
         Self {
             state: WorkerStateV1::StartupCatchUp,
             startup: true,
-            last_success: None,
         }
     }
 
-    /// The label of the phase the next pass runs in.
-    const fn phase(&self) -> &'static str {
+    /// The phase the next pass runs in.
+    const fn phase(self) -> PassPhaseV1 {
         if self.startup {
-            "startup"
+            PassPhaseV1::Startup
         } else {
-            "periodic"
+            PassPhaseV1::Periodic
         }
     }
 
-    /// The status after `report`, finished at `now`.
-    const fn after(self, report: &PassReportV1, now: Instant) -> Self {
+    /// The status after `report`.
+    const fn after(self, report: &PassReportV1) -> Self {
         let ready = report.failure.is_none();
         Self {
             state: self.next_state(ready),
             startup: self.startup && !ready,
-            last_success: if ready { Some(now) } else { self.last_success },
         }
     }
 
     /// The state after a pass that was `ready` or not: a worker that has
     /// not yet succeeded is still catching up.
-    const fn next_state(&self, ready: bool) -> WorkerStateV1 {
+    const fn next_state(self, ready: bool) -> WorkerStateV1 {
         if ready {
             WorkerStateV1::Ready
         } else if self.startup {
@@ -306,61 +288,34 @@ impl SupervisorStatusV1 {
             WorkerStateV1::Retrying
         }
     }
-
-    /// The seconds since the last successful pass, or `never`.
-    fn age_label(&self, now: Instant) -> String {
-        self.last_success.map_or_else(
-            || "never".to_owned(),
-            |at| now.saturating_duration_since(at).as_secs().to_string(),
-        )
-    }
-
-    /// The one-line status of a pass of `phase` that ended in this status.
-    /// It names only the enumerated low-cardinality fields: no key,
-    /// Principal or Timeline.
-    fn line(&self, report: &PassReportV1, phase: &str, now: Instant) -> String {
-        let age = self.age_label(now);
-        let readiness = if report.failure.is_none() {
-            "ready"
-        } else {
-            "unready"
-        };
-        let error = report.failure.map_or("none", PassFailureV1::label);
-        format!(
-            "piglor-gateway receipt maintenance: state={} phase={phase} error={error} \
-             attempts={} batches={} removed={} more_may_remain={} \
-             last_success_age_secs={age} readiness={readiness}",
-            self.state.state_label(),
-            report.attempts,
-            report.batches,
-            report.removed,
-            report.more_may_remain,
-        )
-    }
 }
 
 /// The supervisor loop: one pass per tick over the port `source` hands out,
-/// ending when it hands out none. Each pass writes its status line to `out`.
+/// ending when it hands out none. Each pass is counted in the metrics.
 pub(crate) async fn supervise<P: ReceiptPurgeV1>(
     mut source: impl FnMut() -> Option<P> + Send,
     readiness: ActionAdmissionReadinessV1,
     (every, budgets): (Duration, PassBudgetsV1),
-    mut out: impl Write + Send,
+    telemetry: TelemetryV1,
 ) {
     let mut ticks = interval(every);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut status = SupervisorStatusV1::new();
+    telemetry.receipt_status(status.phase(), status.state);
     loop {
         let scheduled_at = ticks.tick().await;
         let Some(port) = source() else {
             readiness.set_ready(false);
+            telemetry.receipt_unready();
+            telemetry.receipt_state(WorkerStateV1::Stopped);
             break;
         };
         let report = run_pass(&port, scheduled_at, budgets).await;
         readiness.set_ready(report.failure.is_none());
-        let (phase, now) = (status.phase(), Instant::now());
-        status = status.after(&report, now);
-        drop(writeln!(out, "{}", status.line(&report, phase, now)));
+        let phase = status.phase();
+        status = status.after(&report);
+        telemetry.receipt_status(phase, status.state);
+        telemetry.receipt_pass(&report);
     }
 }
 
@@ -402,16 +357,18 @@ pub fn spawn_receipt_maintenance(
         source,
         readiness.clone(),
         (RECEIPT_PURGE_INTERVAL, PassBudgetsV1::RELEASE),
-        io::stderr(),
+        gateway.telemetry.clone(),
     );
     ReceiptMaintenanceTaskV1 {
         task: admitted.then(|| tokio::spawn(supervisor)),
+        telemetry: gateway.telemetry.clone(),
     }
 }
 
 /// The running worker of the receipt maintenance, if one was admitted.
 pub struct ReceiptMaintenanceTaskV1 {
     task: Option<JoinHandle<()>>,
+    telemetry: TelemetryV1,
 }
 
 impl Drop for ReceiptMaintenanceTaskV1 {
@@ -423,23 +380,22 @@ impl Drop for ReceiptMaintenanceTaskV1 {
 }
 
 impl ReceiptMaintenanceTaskV1 {
-    /// Stop the worker before the executor drains, and report on standard
-    /// error whether it had panicked.
+    /// Stop the worker before the executor drains, and log whether it had
+    /// panicked.
     pub async fn stop(self) {
-        self.stop_to(&mut io::stderr()).await;
+        self.stop_and_log().await;
     }
 
-    /// [`Self::stop`], reporting to `out`.
-    async fn stop_to(mut self, out: &mut (impl Write + Send)) {
+    async fn stop_and_log(mut self) {
         let Some(task) = self.task.take() else {
             return;
         };
+        self.telemetry.receipt_state(WorkerStateV1::Stopping);
         task.abort();
-        let panicked = task.await.is_err_and(|error| error.is_panic());
-        drop(writeln!(
-            out,
-            "piglor-gateway receipt maintenance: state=stopped panicked={panicked}"
-        ));
+        let ended = task.await;
+        self.telemetry.receipt_state(WorkerStateV1::Stopped);
+        self.telemetry
+            .task_ended(TaskV1::ReceiptMaintenance, &ended);
     }
 }
 

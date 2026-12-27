@@ -65,6 +65,7 @@ use piglor_gateway::startup::{
     announce_listening, bound_router, open_recovered_erasure_host, shutdown_or_stale,
     stale_binding_exit, stop_after_bind_failure, GatewayHostStoreV1,
 };
+use piglor_gateway::telemetry::start_sinks;
 #[cfg(target_os = "linux")]
 use piglor_gateway::trust_policy_operator::TrustPolicyOperatorCommandV1;
 #[cfg(target_os = "linux")]
@@ -138,7 +139,16 @@ fn handle_run_error(e: &dyn std::error::Error) {
 }
 
 fn main() -> std::process::ExitCode {
-    main_with_args(&std::env::args().collect::<Vec<_>>())
+    let args = std::env::args().collect::<Vec<_>>();
+    install_for_serve(&args, piglor_gateway::telemetry::install_panic_hook);
+    main_with_args(&args)
+}
+
+/// Run `install` when the command of `args` is `serve`.
+fn install_for_serve(args: &[String], install: fn()) {
+    if args.get(1).is_some_and(|command| command == "serve") {
+        install();
+    }
 }
 
 fn main_with_args(args: &[String]) -> std::process::ExitCode {
@@ -1375,7 +1385,9 @@ async fn serve_gateway(
         Err(error) => return stop_after_bind_failure(&gateway, error).await,
     };
     // The Local erasure driver and the receipt maintenance run once the
-    // listener is bound and stop before the executor drains.
+    // listener is bound and stop before the executor drains. The log and
+    // metrics writers outlive the drain.
+    let sinks = start_sinks(&gateway);
     let driver = LocalErasureDriverTaskV1::spawn(&gateway, erasure);
     let maintenance = spawn_receipt_maintenance(&gateway, held);
     announce_listening(listener.local_addr().unwrap_or(addr));
@@ -1390,28 +1402,26 @@ async fn serve_gateway(
     maintenance.stop().await;
     let shutdown_result = gateway.shutdown().await;
     drop(gateway);
+    drop(sinks);
     finish_run(serve_result, shutdown_result)
         .and_then(|()| stale_binding_exit(mode).map_err(Into::into))
 }
 
+/// The end of a serve that listened. A failure is named by a fixed text,
+/// never by the text of its error.
 fn finish_run<E>(
     serve_result: Result<(), std::io::Error>,
     shutdown_result: Result<(), E>,
-) -> Result<(), RunError>
-where
-    E: std::error::Error + Send + Sync + 'static,
-{
-    match (serve_result, shutdown_result) {
-        (Err(error), _) => Err(Box::new(error)),
-        (Ok(()), Err(error)) => Err(Box::new(error)),
-        (Ok(()), Ok(())) => Ok(()),
-    }
+) -> Result<(), RunError> {
+    let served = serve_result.map_err(|_| "serve-failed");
+    let stopped = shutdown_result.map_err(|_| "shutdown-failed");
+    served.and(stopped).map_err(Into::into)
 }
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod coverage_tests {
-    use super::{finish_run, handle_run_error};
+    use super::{finish_run, handle_run_error, install_for_serve};
     use std::fmt;
 
     trait TestResultExt<T, E> {
@@ -1442,17 +1452,30 @@ mod coverage_tests {
 
     #[test]
     fn finish_run_reports_serve_and_shutdown_failures() {
-        assert!(finish_run(
-            Err(std::io::Error::other("serve")),
-            Ok::<(), std::io::Error>(()),
-        )
-        .is_err());
-        assert!(finish_run(
-            Ok::<(), std::io::Error>(()),
-            Err(std::io::Error::other("shutdown")),
-        )
-        .is_err());
-        assert!(finish_run(Ok::<(), std::io::Error>(()), Ok::<(), std::io::Error>(()),).is_ok());
+        let named = |serve: Result<(), std::io::Error>, shutdown: Result<(), std::io::Error>| {
+            finish_run(serve, shutdown)
+                .err()
+                .map(|error| error.to_string())
+        };
+        let failed = || Err(std::io::Error::other("error text"));
+        assert_eq!(named(failed(), failed()).as_deref(), Some("serve-failed"));
+        assert_eq!(named(Ok(()), failed()).as_deref(), Some("shutdown-failed"));
+        assert_eq!(named(Ok(()), Ok(())), None);
+    }
+
+    #[test]
+    fn only_serve_gets_the_panic_hook() {
+        static INSTALLED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn install() {
+            INSTALLED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        for command in [&["piglor-gateway"][..], &["piglor-gateway", "provision"]] {
+            let args: Vec<String> = command.iter().map(|arg| (*arg).to_owned()).collect();
+            install_for_serve(&args, install);
+        }
+        assert_eq!(INSTALLED.load(std::sync::atomic::Ordering::SeqCst), 0);
+        install_for_serve(&["piglor-gateway".to_owned(), "serve".to_owned()], install);
+        assert_eq!(INSTALLED.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[cfg(all(target_os = "linux", feature = "test-support"))]

@@ -30,8 +30,8 @@ use pos_store::StoreConfig;
 use ulid::Ulid;
 
 use super::{
-    deferred_report, resident_source, wake_once, LocalErasureDriverTaskV1,
-    LocalErasureServeErrorV1, LocalErasureServeInputsV1, LocalErasureServeV1, LocalErasureStartV1,
+    log_wake, resident_source, wake_once, LocalErasureDriverTaskV1, LocalErasureServeErrorV1,
+    LocalErasureServeInputsV1, LocalErasureServeV1, LocalErasureStartV1,
 };
 use crate::authorization::GatewayOperationV1;
 use crate::local_erasure_provision::tests::Fixture;
@@ -47,6 +47,7 @@ use crate::local_principal::{
 };
 use crate::mode_profile::{test_attach_host, test_binding, GatewayModeProfileIdV1};
 use crate::startup::{open_recovered_erasure_host, GatewayHostStoreV1};
+use crate::telemetry::{tests::capture, TelemetryV1};
 use crate::world_bodies::{provision_world_bodies_on_host, recorded_world_bodies};
 use crate::Gateway;
 
@@ -632,19 +633,22 @@ const fn unreceipted(lifecycle: Option<ErasureLifecycleV1>) -> bool {
     lifecycle.is_some() && !receipted(lifecycle)
 }
 
-/// The payload-free report names only the deferred count, and only when it
-/// differs from the previous wake's.
+/// The driver's task line names only the deferred count, and only when its
+/// state changes.
 #[test]
-fn a_wake_reports_only_a_changed_deferred_count() {
-    assert_eq!(deferred_report(0, 0), None);
-    assert_eq!(deferred_report(2, 2), None);
+fn a_wake_logs_only_a_changed_driver_state() {
+    let telemetry = TelemetryV1::default();
+    let mut lines = capture(&telemetry);
+    for deferred in [0, 2, 1, 0] {
+        log_wake(&telemetry, deferred);
+    }
+    let task_line = "piglor-gateway v=1 event=task task=erasure-driver state=";
     assert_eq!(
-        deferred_report(2, 1).as_deref(),
-        Some("piglor-gateway local erasure driver deferred 2 requests")
-    );
-    assert_eq!(
-        deferred_report(0, 2).as_deref(),
-        Some("piglor-gateway local erasure driver deferred 0 requests")
+        lines.take(),
+        [
+            format!("{task_line}deferred count=2\n"),
+            format!("{task_line}ok count=0\n"),
+        ]
     );
 }
 
@@ -666,13 +670,13 @@ async fn a_wake_counts_each_deferred_request_once() -> TestResult {
         OwnerIdV1::from_static("foreign-signer"),
         1,
     )));
-    assert_eq!(wake_once(&gateway.store, &foreign, 0).await, 2);
+    assert_eq!(wake_once(&gateway.store, &foreign).await, 2);
     assert_eq!(
         lifecycle(&gateway, request).await?,
         Some(ErasureLifecycleV1::Authorized)
     );
     let (driver, _) = started.started.ok_or("a Local start has a driver")?;
-    assert_eq!(wake_once(&gateway.store, &Arc::new(driver), 2).await, 0);
+    assert_eq!(wake_once(&gateway.store, &Arc::new(driver)).await, 0);
     assert!(receipted(lifecycle(&gateway, request).await?));
     assert!(gateway.shutdown().await.is_ok());
     Ok(())
@@ -792,7 +796,7 @@ async fn finish_requests(
     let started = erasure.start(&mut host);
     let gateway = Gateway::new_with_erasure_host(host, None)?;
     let (driver, _) = started.started.ok_or("a Local start has a driver")?;
-    assert_eq!(wake_once(&gateway.store, &Arc::new(driver), 0).await, 0);
+    assert_eq!(wake_once(&gateway.store, &Arc::new(driver)).await, 0);
     let finished = lifecycle(&gateway, request).await?;
     gateway.shutdown().await?;
     drop(gateway);

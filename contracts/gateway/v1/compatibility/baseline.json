@@ -5559,6 +5559,7 @@
               "erasure-quota-exhausted",
               "erasure-admissions-closed",
               "origin-refused",
+              "preview-not-ready",
               "erasure-repeat-required"
             ]
           },
@@ -11585,6 +11586,14 @@
       "title": "Origin refused",
       "statuses": [
         403
+      ]
+    },
+    {
+      "code": "preview-not-ready",
+      "type": "urn:pigloros:gateway:v1:problem:preview-not-ready",
+      "title": "Preview not ready",
+      "statuses": [
+        409
       ]
     },
     {

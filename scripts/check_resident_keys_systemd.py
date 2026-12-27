@@ -568,14 +568,17 @@ def main() -> None:
             restoring(sealer, private_key)
             starting_again_without_a_credential(f"{work}/recovery.pub")
         finally:
+            # The Gateway writes to a journal namespace of its own.
+            every_journal = "--namespace=*"
             journal = root(
-                "journalctl", "--no-pager", "--boot", capture_output=True, text=True
+                "journalctl", "--no-pager", "--boot", every_journal,
+                capture_output=True, text=True,
             ).stdout
             half = private_key[: len(private_key) // 2]
             for form in (half, private_key.replace(" ", "")):
                 check(not form or form not in journal, "the recovery key is in the journal")
             units = root(
-                "journalctl", "--no-pager", "--boot", "--unit=piglor-gateway*",
+                "journalctl", "--no-pager", "--boot", every_journal, "--unit=piglor-gateway*",
                 capture_output=True, text=True,
             ).stdout
             print(units, flush=True)
