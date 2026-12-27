@@ -58,14 +58,16 @@ The folder in [`deploy/web/client`](../../deploy/web/client) is a test page, not
 
 ## Installing on a hardened host
 
-`scripts/package_web.py` assembles the package from a release build: `bin/pos`, the unit, the
+The web server is added to a host set up as in
+[Installing on a host](../piglor-gateway/README.md#installing-on-a-host).
+`scripts/package_web.py` assembles its package from a release build: `bin/pos`, the unit, the
 client folder, an SBOM, the licence notices and `SHA256SUMS`. It goes beside the Gateway bundle.
 
 1. Check the package with `sha256sum --check SHA256SUMS`.
 2. As root, install `bin/pos` to `/usr/bin/pos`, `client/` to `/usr/share/pigloros-web/client`
    and `systemd/piglor-web.service` to `/etc/systemd/system/`. On an Air-Gapped host also install
-   `systemd/piglor-web.service.d/air-gapped.conf`; its Gateway unit must set
-   `PrivateNetwork=yes`.
+   `systemd/piglor-web.service.d/air-gapped.conf`, so that the web server joins the
+   [Air-Gapped Gateway](../piglor-gateway/README.md#reaching-an-air-gapped-gateway).
 3. Run `pos web setup-files /usr/share/pigloros-web/client --out <new directory>` and give its two
    documents to the Gateway's [provisioning](../piglor-gateway/README.md#local-principal) units.
 4. `systemctl enable --now piglor-web.service`. It starts whenever the Gateway starts.

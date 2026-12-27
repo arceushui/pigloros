@@ -175,13 +175,34 @@ class WebUnitTest(unittest.TestCase):
         self.assertNotIn("PrivateNetwork", service)
 
     def test_the_air_gapped_drop_in_joins_the_gateway_network_and_stops_with_it(self) -> None:
-        drop_in = unit("piglor-web.service.d/air-gapped.conf")
-        self.assertEqual(drop_in["Unit"]["BindsTo"], "piglor-gateway.service")
-        self.assertEqual(drop_in["Unit"]["JoinsNamespaceOf"], "piglor-gateway.service")
-        self.assertEqual(drop_in["Service"]["PrivateNetwork"], "yes")
-        for hidden in ("-/run/systemd/resolve", "-/run/nscd", "-/run/dbus"):
-            self.assertIn(hidden, drop_in["Service"]["InaccessiblePaths"].split())
+        drop_in = (package_web.UNITS / "piglor-web.service.d/air-gapped.conf").read_text(
+            encoding="utf-8"
+        )
+        lines = drop_in.splitlines()
+        for required in (
+            "BindsTo=piglor-gateway.service",
+            "JoinsNamespaceOf=piglor-gateway.service",
+            "PrivateNetwork=yes",
+        ):
+            self.assertIn(required, lines)
 
+    def test_the_air_gapped_web_server_is_limited_as_the_gateway_is(self) -> None:
+        gateway = (package_web.ROOT / "deploy/systemd/air-gapped/piglor-gateway.service").read_text(
+            encoding="utf-8"
+        )
+        base = (package_web.UNITS / "piglor-web.service").read_text(encoding="utf-8")
+        drop_in = (package_web.UNITS / "piglor-web.service.d/air-gapped.conf").read_text(
+            encoding="utf-8"
+        )
+        web = set((base + drop_in).splitlines())
+        limits = [
+            line
+            for line in gateway.splitlines()
+            if line.startswith(("RestrictAddressFamilies=", "InaccessiblePaths=", "After="))
+        ]
+        self.assertEqual(len(limits), 5)
+        for line in limits:
+            self.assertIn(line, web)
 
 if __name__ == "__main__":
     unittest.main()
