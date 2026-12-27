@@ -303,7 +303,9 @@ fn resident_keys_command(
 ) -> std::process::ExitCode {
     #[cfg(target_os = "linux")]
     {
-        print_resident_keys(run_resident_keys(arguments, credential_directory)).into()
+        let result = ResidentKeyCommandV1::parse(arguments)
+            .and_then(|command| run_resident_keys(command, credential_directory));
+        print_resident_keys(result).into()
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -331,10 +333,10 @@ fn print_resident_keys(result: Result<ResidentOutcomeV1, ResidentCommandErrorV1>
 /// paths; a command of an offline machine runs on the terminal.
 #[cfg(target_os = "linux")]
 fn run_resident_keys(
-    arguments: &[String],
+    command: ResidentKeyCommandV1,
     credential_directory: Option<OsString>,
 ) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
-    match ResidentKeyCommandV1::parse(arguments)? {
+    match command {
         ResidentKeyCommandV1::Stopped(command) => on_resident_host(
             command.credential_directory(),
             credential_directory,
@@ -2049,7 +2051,8 @@ mod tests {
             arguments.iter().map(ToString::to_string).collect()
         };
         let run = |command: &[&str], credentials: Option<&str>| {
-            run_resident_keys(&arguments(command), credentials.map(OsString::from))
+            ResidentKeyCommandV1::parse(&arguments(command))
+                .and_then(|command| run_resident_keys(command, credentials.map(OsString::from)))
                 .err()
                 .map(|error| error.to_string())
         };

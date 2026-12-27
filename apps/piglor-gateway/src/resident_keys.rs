@@ -132,11 +132,11 @@ pub enum ResidentCommandErrorV1 {
     StatusDamaged,
     #[error("That isn't a receipt. Give the pgreceipt1 text that the status showed, or none if there is none.")]
     ReceiptText,
-    #[error("The key file is missing, or this host's credential doesn't open it. Run start-again-without-old-file, which makes a new file key.")]
+    #[error("The key file is missing or can't be read. The state directory has to belong to the service user with mode 0700, and the key file and its lock file with mode 0600. If they do, this host's credential doesn't open the key file: run start-again-without-old-file, which makes a new file key.")]
     NeedsNewKey,
     #[error("{}", loss_advice(*.0))]
     LossDiffers(ResidentRestoreCheckV1),
-    #[error("The new key file is written, but the database couldn't record the keys that it lacks, so the next start is refused for lost keys. Check the database, then run start-again, which records them.")]
+    #[error("The new key file is written, but the database couldn't record the keys that it lacks, so the next start is refused for lost keys. Check the database, then run this command again. If the next start is still refused for lost keys, run start-again, which records them.")]
     LostNotRecorded,
     #[error("{0}\nNothing was changed.")]
     Refused(Box<Self>),
@@ -338,7 +338,16 @@ pub enum ResidentStoppedCommandV1 {
         database: String,
         second_place: PathBuf,
     },
-    SetUpBackup {
+    /// A command of the backup or its proof.
+    Backup(ResidentBackupCommandV1),
+    /// A command for a lost or old key file or database.
+    Recovery(ResidentRecoveryCommandV1),
+}
+
+/// A command of the backup or its proof.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ResidentBackupCommandV1 {
+    SetUp {
         database: String,
         recovery: ResidentRecoveryPublicKeyV1,
         second_place: PathBuf,
@@ -358,6 +367,11 @@ pub enum ResidentStoppedCommandV1 {
         database: String,
         recovery: ResidentRecoveryPublicKeyV1,
     },
+}
+
+/// A command for a lost or old key file or database.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ResidentRecoveryCommandV1 {
     ConfirmDatabase {
         database: String,
         /// How many handed-out keys without a row the operator agreed to
@@ -411,29 +425,33 @@ impl ResidentStoppedCommandV1 {
                 second_place: absolute(second_place)?.into(),
             }),
             ["set-up-backup", database, recovery, second_place, source, mount_point] => {
-                Ok(Self::SetUpBackup {
+                Ok(Self::Backup(ResidentBackupCommandV1::SetUp {
                     database: absolute(database)?,
                     recovery: public_key(recovery)?,
                     second_place: absolute(second_place)?.into(),
                     mount: place_mount(source, mount_point)?,
-                })
+                }))
             }
             ["add-second-place", database, second_place, source, mount_point] => {
-                Ok(Self::AddSecondPlace {
+                Ok(Self::Backup(ResidentBackupCommandV1::AddSecondPlace {
                     database: absolute(database)?,
                     second_place: absolute(second_place)?.into(),
                     mount: place_mount(source, mount_point)?,
-                })
+                }))
             }
-            ["enter-check-code", database, code] => Ok(Self::EnterCheckCode {
-                database: absolute(database)?,
-                check_code: check_code(code)?,
-            }),
-            ["change-recovery-key", database, recovery] => Ok(Self::ChangeRecoveryKey {
-                database: absolute(database)?,
-                recovery: public_key(recovery)?,
-            }),
-            _ => recovery_command(&arguments),
+            ["enter-check-code", database, code] => {
+                Ok(Self::Backup(ResidentBackupCommandV1::EnterCheckCode {
+                    database: absolute(database)?,
+                    check_code: check_code(code)?,
+                }))
+            }
+            ["change-recovery-key", database, recovery] => {
+                Ok(Self::Backup(ResidentBackupCommandV1::ChangeRecoveryKey {
+                    database: absolute(database)?,
+                    recovery: public_key(recovery)?,
+                }))
+            }
+            _ => recovery_command(&arguments).map(Self::Recovery),
         }
     }
 
@@ -448,27 +466,8 @@ impl ResidentStoppedCommandV1 {
             Self::ShowSecondPlace { .. } => {
                 "/run/credentials/piglor-gateway-resident-keys-show-second-place.service"
             }
-            Self::SetUpBackup { .. } => {
-                "/run/credentials/piglor-gateway-resident-keys-set-up-backup.service"
-            }
-            Self::AddSecondPlace { .. } => {
-                "/run/credentials/piglor-gateway-resident-keys-add-second-place.service"
-            }
-            Self::EnterCheckCode { .. } => {
-                "/run/credentials/piglor-gateway-resident-keys-enter-check-code.service"
-            }
-            Self::ChangeRecoveryKey { .. } => {
-                "/run/credentials/piglor-gateway-resident-keys-change-recovery-key.service"
-            }
-            Self::ConfirmDatabase { .. } => {
-                "/run/credentials/piglor-gateway-resident-keys-confirm-database.service"
-            }
-            Self::StartAgain { .. } => {
-                "/run/credentials/piglor-gateway-resident-keys-start-again.service"
-            }
-            Self::StartAgainWithoutOldFile { .. } => {
-                "/run/credentials/piglor-gateway-resident-keys-start-again-without-old-file.service"
-            }
+            Self::Backup(command) => command.credential_directory(),
+            Self::Recovery(command) => command.credential_directory(),
         }
     }
 
@@ -488,7 +487,37 @@ impl ResidentStoppedCommandV1 {
                 database,
                 second_place,
             } => stopped::show_second_place(host, database, second_place),
-            Self::SetUpBackup {
+            Self::Backup(command) => command.execute(host, now),
+            Self::Recovery(command) => command.execute(host, now),
+        }
+    }
+}
+
+impl ResidentBackupCommandV1 {
+    const fn credential_directory(&self) -> &'static str {
+        match self {
+            Self::SetUp { .. } => {
+                "/run/credentials/piglor-gateway-resident-keys-set-up-backup.service"
+            }
+            Self::AddSecondPlace { .. } => {
+                "/run/credentials/piglor-gateway-resident-keys-add-second-place.service"
+            }
+            Self::EnterCheckCode { .. } => {
+                "/run/credentials/piglor-gateway-resident-keys-enter-check-code.service"
+            }
+            Self::ChangeRecoveryKey { .. } => {
+                "/run/credentials/piglor-gateway-resident-keys-change-recovery-key.service"
+            }
+        }
+    }
+
+    fn execute(
+        &self,
+        host: &ResidentHostV1<'_>,
+        now: WallTime,
+    ) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
+        match self {
+            Self::SetUp {
                 database,
                 recovery,
                 second_place,
@@ -506,6 +535,31 @@ impl ResidentStoppedCommandV1 {
             Self::ChangeRecoveryKey { database, recovery } => {
                 stopped::change_recovery_key(host, database, *recovery)
             }
+        }
+    }
+}
+
+impl ResidentRecoveryCommandV1 {
+    const fn credential_directory(&self) -> &'static str {
+        match self {
+            Self::ConfirmDatabase { .. } => {
+                "/run/credentials/piglor-gateway-resident-keys-confirm-database.service"
+            }
+            Self::StartAgain { .. } => {
+                "/run/credentials/piglor-gateway-resident-keys-start-again.service"
+            }
+            Self::StartAgainWithoutOldFile { .. } => {
+                "/run/credentials/piglor-gateway-resident-keys-start-again-without-old-file.service"
+            }
+        }
+    }
+
+    fn execute(
+        &self,
+        host: &ResidentHostV1<'_>,
+        now: WallTime,
+    ) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
+        match self {
             Self::ConfirmDatabase {
                 database,
                 unknown_agreed,
@@ -530,8 +584,8 @@ impl ResidentStoppedCommandV1 {
 }
 
 /// The commands that recover from a lost or old key file or database.
-fn recovery_command(words: &[&str]) -> Result<ResidentStoppedCommandV1, ResidentCommandErrorV1> {
-    use ResidentStoppedCommandV1 as Command;
+fn recovery_command(words: &[&str]) -> Result<ResidentRecoveryCommandV1, ResidentCommandErrorV1> {
+    use ResidentRecoveryCommandV1 as Command;
     match *words {
         ["confirm-database", database] => Ok(Command::ConfirmDatabase {
             database: absolute(database)?,
@@ -567,8 +621,8 @@ fn without_old_file(
     database: &str,
     recovery: Option<&str>,
     replace_unreadable: bool,
-) -> Result<ResidentStoppedCommandV1, ResidentCommandErrorV1> {
-    Ok(ResidentStoppedCommandV1::StartAgainWithoutOldFile {
+) -> Result<ResidentRecoveryCommandV1, ResidentCommandErrorV1> {
+    Ok(ResidentRecoveryCommandV1::StartAgainWithoutOldFile {
         database: absolute(database)?,
         recovery: recovery.map(public_key).transpose()?,
         replace_unreadable,
@@ -746,9 +800,20 @@ impl ResidentKeyCommandV1 {
                         .map_err(|_| ResidentCommandErrorV1::CheckingKeyText)?,
                 }))
             }
-            ["restore", ..] => ResidentRestoreCommandV1::parse(&words).map(Self::Restore),
-            _ => ResidentStoppedCommandV1::parse(arguments).map(Self::Stopped),
+            _ => host_command(arguments, &words),
         }
+    }
+}
+
+fn host_command(
+    arguments: &[String],
+    words: &[&str],
+) -> Result<ResidentKeyCommandV1, ResidentCommandErrorV1> {
+    match *words {
+        ["restore", ..] => {
+            ResidentRestoreCommandV1::parse(words).map(ResidentKeyCommandV1::Restore)
+        }
+        _ => ResidentStoppedCommandV1::parse(arguments).map(ResidentKeyCommandV1::Stopped),
     }
 }
 
