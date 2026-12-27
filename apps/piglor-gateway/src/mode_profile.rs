@@ -840,6 +840,12 @@ impl GatewayModeBindingV1 {
         }
     }
 
+    /// The bound execution mode.
+    #[cfg(target_os = "linux")]
+    pub(crate) const fn mode_id(&self) -> GatewayModeProfileIdV1 {
+        self.profile.id
+    }
+
     /// The ADR-058 profile this mode's own Plugin registration selects
     /// (field 9); it never authorizes.
     pub(crate) fn registration_profile_id(&self) -> &str {

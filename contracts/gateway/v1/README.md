@@ -224,7 +224,8 @@ inert, and nothing reaches the real world.
   a fifth concurrent request, an exact retry included, is a retryable `429` without
   `Retry-After`. The claim of the key is then looked up: the same key with another request is
   `409 idempotency-conflict`. A fresh request passes, in order, the profile gate (a `profile_id`
-  outside the bound mode's servable set of rule 3, or without an installed EPF1, is
+  outside the bound mode's servable set of rule 3, without an installed EPF1 or without an active
+  live registration, and `replay-v1`, which only folds committed history, are
   `409 incompatible-profile`; the current release composition has no installed EPF1, so every
   fresh request stops here),
   the room (the revision must exist and its `provenance.digest` must be `scenario_room.digest`),

@@ -400,7 +400,7 @@ async fn a_preview_is_admitted_retried_and_read_through_the_seam() -> TestResult
     Ok(())
 }
 
-/// ADR-140 D1: the release port installs no EPF1, so a fresh request is
+/// The release composition installs no EPF1, so a fresh request is
 /// `409 incompatible-profile` and nothing is recorded.
 #[tokio::test]
 async fn the_release_port_refuses_every_fresh_request() -> TestResult {
@@ -730,19 +730,6 @@ async fn a_preview_fails_closed_without_a_decision_a_host_or_an_executor() -> Te
     assert_eq!(outcome, "Gateway(StoreExecutorClosed)");
     drop(served);
     Ok(())
-}
-
-/// ADR-140 D1: the release port installs no EPF1 for any profile.
-#[test]
-fn the_release_port_installs_no_epf1() {
-    for profile_id in [
-        "deterministic-local-v1",
-        "live-local-v1",
-        "live-air-gapped-v1",
-        "",
-    ] {
-        assert_eq!(NoInstalledProfilesV1.installed_epf1(profile_id), None);
-    }
 }
 
 #[test]

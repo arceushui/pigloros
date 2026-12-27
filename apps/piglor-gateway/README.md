@@ -413,7 +413,28 @@ credential and leaves an audit record on success:
 > active until you sign and install a TPS1 with a later expiry.
 
 The Local erasure authority reads the TPS1 when `serve` starts, so restart the Gateway after
-installing a successor.
+installing a successor. The profile gate of [installed execution profiles](#installed-execution-profiles)
+reads it on every fresh request and needs no restart.
+
+#### Installed execution profiles
+
+At start, `serve` installs the `replay-v1` and `deterministic-*` EPF1 of its mode's deployment scope
+from the release table, against the TPS1 of `/var/lib/pigloros/trust-state.db` under the table's
+anchor for that scope. It opens the store once and writes no successor TPS1; an Air-Gapped
+installation may advance the UTC high-water mark. **The release table is empty**, so this build
+installs nothing and does not open the store for profiles.
+
+A tuple that fails installation is left uninstalled and named on standard error, and the other
+tuples stay installed. A trust state that does not open, or a table without one anchor for the
+scope, leaves every tuple uninstalled. Neither stops `serve`. An Air-Gapped tuple also needs the
+bundle closure verified at startup, and no startup check verifies one yet.
+
+Each fresh `createDecisionPreview` checks the requested tuple and the scope's live tuple against one
+read of the current TPS1, without writing to the store. A revocation, an expired TPS1, a clock
+behind the Air-Gapped mark or an unreadable store therefore answers `409 incompatible-profile` from
+the next request on; exact retries never run the check. No Decision Preview is served under
+`replay-v1`, and a `deterministic-*` profile stays `409 incompatible-profile` while no composition
+registers the live Gateway action entry, which none does yet.
 
 #### First provisioning
 

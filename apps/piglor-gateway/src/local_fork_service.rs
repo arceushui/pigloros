@@ -371,6 +371,7 @@ fn open_with_credentials(
         )
         .map_err(io::Error::other)
     })?;
+    let gateway = gateway.with_release_profiles(mode);
     let coordinator = LocalForkAdmissionCoordinatorV1::new(
         credentials,
         record,

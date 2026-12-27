@@ -49,6 +49,13 @@ mod http;
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod installed_store_refusal_tests;
+// Public so its crate-only items satisfy `unreachable_pub` and
+// `clippy::redundant_pub_crate`, as `host_timelines` above.
+#[cfg(target_os = "linux")]
+pub mod installed_profiles;
+#[cfg(not(target_os = "linux"))]
+#[path = "installed_profiles_closed.rs"]
+pub mod installed_profiles;
 pub mod ledger_config;
 #[cfg(target_os = "linux")]
 pub mod local_erasure_composition;

@@ -1173,6 +1173,7 @@ pub(crate) fn local_gateway_with_catalogue(
         .and_then(|gateway| {
             gateway.with_simulated_actions(catalogue, mode.registration_profile_id(), bodies, gate)
         })
+        .map(|gateway| gateway.with_release_profiles(mode))
         .map_err(io::Error::other)
     })
 }
