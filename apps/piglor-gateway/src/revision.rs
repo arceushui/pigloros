@@ -1066,9 +1066,8 @@ async fn create_under<F: GatewayRevisionFamilyV1>(
         Ok(admitted) => admitted,
         Err(problem) => return problem.into_response(),
     };
-    submit_holding(gateway.clone(), permit, admitted)
-        .await
-        .map_or_else(RevisionFailureV1::into_response, committed::<F>)
+    let settled = submit_holding(gateway.clone(), permit, admitted).await;
+    settled.map_or_else(RevisionFailureV1::into_response, committed::<F>)
 }
 
 /// The answer to a read of one revision state, as it was loaded for its
