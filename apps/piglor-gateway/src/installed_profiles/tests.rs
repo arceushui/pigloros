@@ -8,7 +8,7 @@ use std::{
 
 use ed25519_dalek::{Signer, SigningKey};
 use pos_conformance::{
-    evaluator_identity_digest_v1, hex_digest, DeploymentAnchorV1, ExecutionProfileCapabilitiesV1,
+    evaluator_identity_digest_v1, hex_digest, ExecutionProfileCapabilitiesV1,
     ExecutionProfileCompatibilityV1, ExecutionProfileV1, ReproducibilityClassV1,
     TrustPolicySnapshotV1, AIR_GAPPED_CLOSURE_PREFIX_V1, CLASSIFICATION_BUNDLE_PREFIX_V1,
     EVALUATOR_IDENTITY_PREFIX_V1, FAILURE_POLICY_PREFIX_V1, UNKNOWN_EDGE_POLICY_PREFIX_V1,
@@ -31,7 +31,6 @@ type Row = ExecutionProfileRowV1;
 const TREE: [u8; 20] = [7; 20];
 const CLOSURE: [u8; 32] = [0xcc; 32];
 const FAILURE_DOCUMENT: [u8; 32] = [0xfd; 32];
-const MARGIN: u64 = 60;
 const KEY_ID: &str = "pigloros.fixture.conformance-authority";
 /// `9999-12-31T23:59:59Z`, the expiry of the genesis trust policy.
 const EXPIRY: u64 = 253_402_300_799;
@@ -155,7 +154,7 @@ impl Deployment {
         let clock = match self.scope {
             DeploymentScopeV1::Local => DeploymentClockV1::Local,
             DeploymentScopeV1::AirGapped => DeploymentClockV1::AirGapped {
-                drift_margin_seconds: MARGIN,
+                drift_margin_seconds: AIR_GAPPED_DRIFT_MARGIN_SECONDS,
             },
         };
         OperatorReleaseTrustV1::new(
@@ -180,24 +179,22 @@ impl Deployment {
     /// The tuples of `rows`, those of the other scope under another anchor.
     fn tuples(&self, rows: &[Row]) -> Vec<ReleaseTupleV1<'_>> {
         rows.iter()
-            .map(|&row| {
-                let genesis_tps1_digest = if row.scope() == self.scope {
+            .map(|&row| ReleaseTupleV1 {
+                scope: row.scope(),
+                profile_id: row.profile_id().into(),
+                epf1: self.bytes(row).into(),
+                epf1_digest: self.digest(row),
+                source_tree_id: TREE,
+                dossier_digest: [0xd0; 32],
+                anchor_policy_id: self.snapshot.policy_id.as_str().into(),
+                operator_public_key: self.operator_key,
+                genesis_tps1_digest: if row.scope() == self.scope {
                     self.genesis_digest
                 } else {
                     [9; 32]
-                };
-                let tuple = DeploymentTupleV1 {
-                    profile_id: row.profile_id(),
-                    scope: row.scope(),
-                    epf1: self.bytes(row),
-                    source_tree_id: &TREE,
-                    anchor: DeploymentAnchorV1 {
-                        policy_id: &self.snapshot.policy_id,
-                        operator_key: self.operator_key,
-                        genesis_tps1_digest,
-                    },
-                };
-                (tuple, KEY_ID, 1)
+                },
+                signing_key_id: KEY_ID,
+                signing_root_version: 1,
             })
             .collect()
     }
@@ -208,7 +205,7 @@ impl Deployment {
         closure: Option<VerifiedClosureV1<'_>>,
     ) -> (Option<DeploymentProfilesV1>, Vec<String>) {
         let (profiles, refused) =
-            DeploymentProfilesV1::compose(table(tuples), &self.path(), self.scope, closure);
+            DeploymentProfilesV1::compose(tuples, &self.path(), self.scope, closure);
         (profiles, texts(&refused))
     }
 
@@ -243,13 +240,6 @@ impl Deployment {
     }
 }
 
-const fn table<'a>(tuples: &'a [ReleaseTupleV1<'a>]) -> ReleaseTableV1<'a> {
-    ReleaseTableV1 {
-        tuples,
-        air_gapped_drift_margin_seconds: MARGIN,
-    }
-}
-
 fn texts(refused: &[InstallErrorV1]) -> Vec<String> {
     refused.iter().map(ToString::to_string).collect()
 }
@@ -269,11 +259,11 @@ fn at(seconds: u64) -> SystemTime {
 }
 
 #[test]
-fn the_release_table_installs_nothing_and_holds_no_draft_profile() -> TestResult {
+fn a_build_without_a_release_input_installs_nothing_and_opens_nothing() -> TestResult {
     for scope in [LOCAL, AIR_GAPPED] {
         let missing = PathBuf::from("/nonexistent/trust-state.db");
         let (profiles, refused) =
-            DeploymentProfilesV1::compose(RELEASE_TABLE, &missing, scope, None);
+            DeploymentProfilesV1::compose(COMPILED_RELEASE_TABLE_V1, &missing, scope, None);
         assert!(profiles.is_none() && refused.is_empty());
     }
     for profile_id in [
@@ -282,10 +272,9 @@ fn the_release_table_installs_nothing_and_holds_no_draft_profile() -> TestResult
         "replay-v1",
     ] {
         let draft = pos_conformance::draft_execution_profile_bytes_v1(profile_id)?;
-        assert!(RELEASE_TABLE
-            .tuples
+        assert!(COMPILED_RELEASE_TABLE_V1
             .iter()
-            .all(|(tuple, _, _)| tuple.epf1 != draft));
+            .all(|tuple| tuple.epf1.as_ref() != draft.as_slice()));
     }
     Ok(())
 }
@@ -421,8 +410,20 @@ fn the_deployment_clock_rule_applies_to_every_request_without_a_write() -> TestR
     let air_gapped = Deployment::provisioned(AIR_GAPPED)?;
     let port = air_gapped.installed()?;
     let installed = air_gapped.state()?;
-    assert!(answer(&port, "replay-v1", at(EXPIRY - MARGIN)).is_some());
-    assert_eq!(answer(&port, "replay-v1", at(EXPIRY - MARGIN + 1)), None);
+    assert!(answer(
+        &port,
+        "replay-v1",
+        at(EXPIRY - AIR_GAPPED_DRIFT_MARGIN_SECONDS)
+    )
+    .is_some());
+    assert_eq!(
+        answer(
+            &port,
+            "replay-v1",
+            at(EXPIRY - AIR_GAPPED_DRIFT_MARGIN_SECONDS + 1)
+        ),
+        None
+    );
     // Before the stored UTC high-water mark.
     assert_eq!(answer(&port, "replay-v1", at(1)), None);
     assert_eq!(air_gapped.state()?, installed);
@@ -444,15 +445,15 @@ fn a_tuple_that_fails_installation_leaves_the_others_installed() -> TestResult {
     let deployment = Deployment::provisioned(LOCAL)?;
     let rows = [Row::LiveLocal, Row::ReplayLocal, Row::DeterministicLocal];
     let mut wrong_bytes = deployment.tuples(&rows);
-    for (tuple, _, _) in &mut wrong_bytes {
+    for tuple in &mut wrong_bytes {
         if tuple.profile_id == "deterministic-local-v1" {
-            tuple.epf1 = deployment.bytes(Row::ReplayLocal);
+            tuple.epf1 = deployment.bytes(Row::ReplayLocal).into();
         }
     }
     let mut wrong_key = deployment.tuples(&rows);
-    for (tuple, signing_key_id, _) in &mut wrong_key {
+    for tuple in &mut wrong_key {
         if tuple.profile_id == "deterministic-local-v1" {
-            *signing_key_id = "unknown-key";
+            tuple.signing_key_id = "unknown-key";
         }
     }
     let row = "deterministic-local-v1";
@@ -518,9 +519,9 @@ fn air_gapped_rows_need_the_verified_bundle_closure() -> TestResult {
 fn a_tuple_under_another_anchor_installs_nothing_in_its_scope() -> TestResult {
     let deployment = Deployment::provisioned(LOCAL)?;
     let mut tuples = deployment.tuples(&[Row::ReplayLocal, Row::DeterministicLocal]);
-    for (tuple, _, _) in &mut tuples {
+    for tuple in &mut tuples {
         if tuple.profile_id == "replay-v1" {
-            tuple.anchor.genesis_tps1_digest = [3; 32];
+            tuple.genesis_tps1_digest = [3; 32];
         }
     }
     let (port, refused) = deployment.compose(&tuples, None);
@@ -533,11 +534,11 @@ fn a_tuple_under_another_anchor_installs_nothing_in_its_scope() -> TestResult {
 fn a_successor_committed_during_composition_installs_nothing() -> TestResult {
     let deployment = Deployment::provisioned(LOCAL)?;
     let tuples = deployment.tuples(&Row::ALL);
-    let (registry, current) = open_trust_state(table(&tuples), &deployment.path(), LOCAL)?;
+    let (registry, current) = open_trust_state(&tuples, &deployment.path(), LOCAL)?;
     assert_eq!(current, deployment.genesis);
     deployment.advance(|_| {})?;
     let (port, refused) =
-        DeploymentProfilesV1::install_all(registry, &current, table(&tuples), LOCAL, None);
+        DeploymentProfilesV1::install_all(registry, &current, &tuples, LOCAL, None);
     assert!(port.installed.is_empty());
     let mut log = Vec::new();
     report(&mut log, &refused);
@@ -552,7 +553,7 @@ async fn a_trust_state_that_does_not_open_leaves_the_gateway_serving() -> TestRe
     let deployment = Deployment::provisioned(LOCAL)?;
     let tuples = deployment.tuples(&Row::ALL);
     let missing = deployment.directory.path().join("missing.db");
-    let (port, refused) = DeploymentProfilesV1::compose(table(&tuples), &missing, LOCAL, None);
+    let (port, refused) = DeploymentProfilesV1::compose(&tuples, &missing, LOCAL, None);
     assert!(port.is_none());
     assert!(matches!(
         refused.as_slice(),
@@ -564,7 +565,7 @@ async fn a_trust_state_that_does_not_open_leaves_the_gateway_serving() -> TestRe
     let gateway = served
         .gateway
         .clone()
-        .with_table_profiles(table(&tuples), &missing, LOCAL, None);
+        .with_table_profiles(&tuples, &missing, LOCAL, None);
     assert!(gateway.decision_previews.installed.is_none());
     assert_eq!(
         outcome(&gateway, "k-1", request).await?,
@@ -612,7 +613,7 @@ async fn an_installed_profile_serves_no_preview_without_an_active_registration()
         served
             .gateway
             .clone()
-            .with_table_profiles(table(&tuples), &deployment.path(), LOCAL, None);
+            .with_table_profiles(&tuples, &deployment.path(), LOCAL, None);
     for profile_id in ["deterministic-local-v1", "replay-v1"] {
         let port = installed
             .decision_previews
@@ -668,7 +669,7 @@ async fn a_preview_reads_the_same_whatever_is_installed_afterwards() -> TestResu
         served
             .gateway
             .clone()
-            .with_table_profiles(table(&tuples), &deployment.path(), LOCAL, None);
+            .with_table_profiles(&tuples, &deployment.path(), LOCAL, None);
     let digest = deployment.digest(Row::DeterministicLocal);
     deployment.advance(|successor| revoke_digest(successor, digest))?;
     for gateway in [&served.gateway, &installed] {

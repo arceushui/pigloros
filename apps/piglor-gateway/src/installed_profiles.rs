@@ -15,7 +15,7 @@ use std::{
 
 use pos_conformance::{
     check_execution_profile_v1, DeploymentScopeV1, DeploymentTupleV1, ExecutionProfileRowV1,
-    ExecutionProfileRuleErrorV1,
+    ExecutionProfileRuleErrorV1, ReleaseTupleV1, COMPILED_RELEASE_TABLE_V1,
 };
 use pos_local_erasure_loader::deployment_trust::DEPLOYMENT_TRUST_STATE_PATH;
 use pos_store::trust_policy_registry::{
@@ -29,24 +29,9 @@ use crate::{
     Gateway,
 };
 
-/// One tuple of the release table, with the signing key id and root version
-/// its dossier names.
-pub(crate) type ReleaseTupleV1<'a> = (DeploymentTupleV1<'a>, &'a str, u64);
-
-/// The release table of one build.
-#[derive(Clone, Copy)]
-pub(crate) struct ReleaseTableV1<'a> {
-    /// Its tuples.
-    pub(crate) tuples: &'a [ReleaseTupleV1<'a>],
-    /// The maximum clock drift its Air-Gapped dossiers allow.
-    pub(crate) air_gapped_drift_margin_seconds: u64,
-}
-
-/// The table compiled into this build. No release has qualified a tuple.
-const RELEASE_TABLE: ReleaseTableV1<'static> = ReleaseTableV1 {
-    tuples: &[],
-    air_gapped_drift_margin_seconds: 0,
-};
+/// The largest clock error an Air-Gapped deployment allows, in seconds. The
+/// release trust credential carries the same value.
+pub(crate) const AIR_GAPPED_DRIFT_MARGIN_SECONDS: u64 = 86_400;
 
 /// The Air-Gapped bundle closure verified at this startup: its manifest digest
 /// and its member digests.
@@ -80,11 +65,11 @@ struct ClaimV1 {
 }
 
 impl ClaimV1 {
-    fn of((tuple, signing_key_id, signing_root_version): ReleaseTupleV1<'_>) -> Self {
+    fn of(tuple: &ReleaseTupleV1<'_>) -> Self {
         Self {
             epf1: tuple.epf1.to_vec(),
-            signing_key_id: signing_key_id.to_owned(),
-            signing_root_version,
+            signing_key_id: tuple.signing_key_id.to_owned(),
+            signing_root_version: tuple.signing_root_version,
         }
     }
 
@@ -106,10 +91,13 @@ const fn live_row(scope: DeploymentScopeV1) -> ExecutionProfileRowV1 {
 }
 
 /// The first tuple of `table` keyed by `row`.
-fn tuple_of(table: ReleaseTableV1<'_>, row: ExecutionProfileRowV1) -> Option<ReleaseTupleV1<'_>> {
-    table.tuples.iter().copied().find(|(tuple, _, _)| {
-        ExecutionProfileRowV1::from_key(tuple.profile_id, tuple.scope) == Some(row)
-    })
+fn tuple_of<'t, 'a>(
+    table: &'t [ReleaseTupleV1<'a>],
+    row: ExecutionProfileRowV1,
+) -> Option<&'t ReleaseTupleV1<'a>> {
+    table
+        .iter()
+        .find(|tuple| ExecutionProfileRowV1::from_key(&tuple.profile_id, tuple.scope) == Some(row))
 }
 
 /// Whether the verified closure is the one `row` needs.
@@ -118,14 +106,14 @@ fn tuple_of(table: ReleaseTableV1<'_>, row: ExecutionProfileRowV1) -> Option<Rel
 /// deterministic record, whose failure-policy document is a member of it.
 fn closure_holds(
     row: ExecutionProfileRowV1,
-    table: ReleaseTableV1<'_>,
+    table: &[ReleaseTupleV1<'_>],
     closure: Option<VerifiedClosureV1<'_>>,
 ) -> bool {
     let deterministic = ExecutionProfileRowV1::DeterministicAirGapped;
     row.scope() == DeploymentScopeV1::Local
         || closure.zip(tuple_of(table, deterministic)).is_some_and(
-            |((manifest, members), (tuple, _, _))| {
-                check_execution_profile_v1(deterministic, tuple.epf1, tuple.source_tree_id)
+            |((manifest, members), tuple)| {
+                check_execution_profile_v1(deterministic, &tuple.epf1, &tuple.source_tree_id)
                     .is_ok_and(|checked| {
                         checked.values.air_gapped_closure == Some(manifest)
                             && (row != deterministic
@@ -143,16 +131,16 @@ fn closure_holds(
 fn install(
     registry: &mut DeploymentTrustPolicyRegistryV1,
     current_tps1: &[u8],
-    (table, closure): (ReleaseTableV1<'_>, Option<VerifiedClosureV1<'_>>),
+    (table, closure): (&[ReleaseTupleV1<'_>], Option<VerifiedClosureV1<'_>>),
     row: ExecutionProfileRowV1,
-    entry: ReleaseTupleV1<'_>,
+    tuple: &ReleaseTupleV1<'_>,
 ) -> Result<(ExecutionProfileRowV1, ClaimV1), InstallErrorV1> {
     let profile_id = row.profile_id();
-    check_execution_profile_v1(row, entry.0.epf1, entry.0.source_tree_id)
+    check_execution_profile_v1(row, &tuple.epf1, &tuple.source_tree_id)
         .map_err(|error| InstallErrorV1::Rules(profile_id, error))
         .and_then(|_| {
             closure_holds(row, table, closure)
-                .then(|| ClaimV1::of(entry))
+                .then(|| ClaimV1::of(tuple))
                 .ok_or(InstallErrorV1::Closure(profile_id))
         })
         .and_then(|claim| {
@@ -166,16 +154,16 @@ fn install(
 /// Open the trust state at `trust_state` under the anchor `table` gives
 /// `scope`, and read its current TPS1 bytes.
 fn open_trust_state(
-    table: ReleaseTableV1<'_>,
+    table: &[ReleaseTupleV1<'_>],
     trust_state: &Path,
     scope: DeploymentScopeV1,
 ) -> Result<(DeploymentTrustPolicyRegistryV1, Vec<u8>), InstallErrorV1> {
     let tuples: Vec<DeploymentTupleV1<'_>> =
-        table.tuples.iter().map(|(tuple, _, _)| *tuple).collect();
+        table.iter().map(ReleaseTupleV1::deployment_tuple).collect();
     let clock = match scope {
         DeploymentScopeV1::Local => DeploymentClockV1::Local,
         DeploymentScopeV1::AirGapped => DeploymentClockV1::AirGapped {
-            drift_margin_seconds: table.air_gapped_drift_margin_seconds,
+            drift_margin_seconds: AIR_GAPPED_DRIFT_MARGIN_SECONDS,
         },
     };
     tuples
@@ -208,16 +196,12 @@ impl DeploymentProfilesV1 {
     /// Nothing is opened for a scope without a tuple. Each refusal is returned
     /// beside what did install.
     pub(crate) fn compose(
-        table: ReleaseTableV1<'_>,
+        table: &[ReleaseTupleV1<'_>],
         trust_state: &Path,
         scope: DeploymentScopeV1,
         closure: Option<VerifiedClosureV1<'_>>,
     ) -> (Option<Self>, Vec<InstallErrorV1>) {
-        if table
-            .tuples
-            .iter()
-            .all(|(tuple, _, _)| tuple.scope != scope)
-        {
+        if table.iter().all(|tuple| tuple.scope != scope) {
             return (None, Vec::new());
         }
         open_trust_state(table, trust_state, scope).map_or_else(
@@ -234,7 +218,7 @@ impl DeploymentProfilesV1 {
     fn install_all(
         mut registry: DeploymentTrustPolicyRegistryV1,
         current_tps1: &[u8],
-        table: ReleaseTableV1<'_>,
+        table: &[ReleaseTupleV1<'_>],
         scope: DeploymentScopeV1,
         closure: Option<VerifiedClosureV1<'_>>,
     ) -> (Self, Vec<InstallErrorV1>) {
@@ -242,8 +226,8 @@ impl DeploymentProfilesV1 {
         let (passed, failed): (Vec<_>, Vec<_>) = ExecutionProfileRowV1::ALL
             .into_iter()
             .filter(|row| row.scope() == scope && *row != live)
-            .filter_map(|row| tuple_of(table, row).map(|entry| (row, entry)))
-            .map(|(row, entry)| install(&mut registry, current_tps1, (table, closure), row, entry))
+            .filter_map(|row| tuple_of(table, row).map(|tuple| (row, tuple)))
+            .map(|(row, tuple)| install(&mut registry, current_tps1, (table, closure), row, tuple))
             .partition(Result::is_ok);
         let profiles = Self {
             registry: Mutex::new(registry),
@@ -313,7 +297,7 @@ impl Gateway {
         };
         // No startup check verifies an Air-Gapped bundle closure.
         self.with_table_profiles(
-            RELEASE_TABLE,
+            COMPILED_RELEASE_TABLE_V1,
             Path::new(DEPLOYMENT_TRUST_STATE_PATH),
             scope,
             None,
@@ -323,7 +307,7 @@ impl Gateway {
     /// This Gateway with the profiles of `scope` installed from `table`.
     fn with_table_profiles(
         mut self,
-        table: ReleaseTableV1<'_>,
+        table: &[ReleaseTupleV1<'_>],
         trust_state: &Path,
         scope: DeploymentScopeV1,
         closure: Option<VerifiedClosureV1<'_>>,

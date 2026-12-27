@@ -351,7 +351,10 @@ deployment_scope = "local"
 ```
 
 An Air-Gapped deployment sets `deployment_scope = "air-gapped"` and also
-`drift_margin_seconds = <seconds>`, the largest clock error it allows.
+`drift_margin_seconds = 86400`, the largest clock error it allows. The Gateway checks
+[installed execution profiles](#installed-execution-profiles) with its constant
+`AIR_GAPPED_DRIFT_MARGIN_SECONDS`, which is 86400; the credential's margin and this constant are the
+same value, and nothing compares them.
 
 The command first claims `--out`, an absolute path, as a new file with mode `0600`: an existing
 file is refused before the store is touched, and the claimed file is removed again if a step fails
@@ -440,8 +443,9 @@ reads it on every fresh request and needs no restart.
 At start, `serve` installs the `replay-v1` and `deterministic-*` EPF1 of its mode's deployment scope
 from the release table, against the TPS1 of `/var/lib/pigloros/trust-state.db` under the table's
 anchor for that scope. It opens the store once and writes no successor TPS1; an Air-Gapped
-installation may advance the UTC high-water mark. **The release table is empty**, so this build
-installs nothing and does not open the store for profiles.
+installation may advance the UTC high-water mark. A build without a
+[release table input](#release-execution-profile-table) has an empty table, installs nothing and
+does not open the store for profiles.
 
 A tuple that fails installation is left uninstalled and named on standard error, and the other
 tuples stay installed. A trust state that does not open, or a table without one anchor for the
@@ -946,7 +950,8 @@ A release build can compile the six EPF1 release rows into the binary. Set
 `PIGLOROS_RELEASE_TABLE_DIR` to an absolute directory outside the source tree. It holds
 `release-table.json`, six EPF1 files, six dossiers and a copy of the failure-policy document.
 Without the variable the table is empty. With it, the build checks the input and stops at the
-first broken rule. Nothing installs or serves a row yet.
+first broken rule. `serve` [installs](#installed-execution-profiles) the `replay-v1` and
+`deterministic-*` rows of its scope; no route serves a resource under them yet.
 
 The manifest refuses unknown fields. All hexadecimal values are lower case.
 
