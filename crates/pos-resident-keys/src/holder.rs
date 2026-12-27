@@ -841,7 +841,11 @@ impl ResidentKeyHolder {
     }
 
     /// What the store must note about this file and its held entries.
-    fn store_note(&self) -> ResidentFileNoteV1 {
+    ///
+    /// A host asks again once a start is finished, since the plan of a start
+    /// is made before the entries that the start itself adds.
+    #[must_use]
+    pub fn store_note(&self) -> ResidentFileNoteV1 {
         let shared = &self.content.shared;
         let host = &self.content.host;
         let held = self.first_held();

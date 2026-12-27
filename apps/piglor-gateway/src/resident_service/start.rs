@@ -322,8 +322,8 @@ fn apply_plan(
         .collect();
     let running = RunningV1 {
         file_id: holder.facts().file_id,
+        notes: vec![holder.store_note()],
         holder,
-        notes: Vec::new(),
         refused: BTreeMap::new(),
         repeats: repeats.into_iter().collect(),
         askable: plan.askable,
