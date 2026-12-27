@@ -18,8 +18,9 @@
 //!
 //! The command first claims `--out`, an absolute path, as a new file with
 //! mode `0600`; an existing file is refused before anything else happens,
-//! and a claimed file is removed again when a later step fails or panics (a
-//! run killed outright can leave an empty file, which is safe to delete).
+//! and a claimed file is removed again when a step fails or panics before the
+//! bundle is written and synced (a run killed outright can leave an empty
+//! file, which is safe to delete).
 //! The checks that need no store write run next, in order: the installed
 //! TPS1 must not be past its `offline_valid_through`, the `--issued-by` key
 //! id must be a current, unrevoked TPS1 root, the installed TPS1 must not
@@ -32,6 +33,13 @@
 //! Timeline if it is absent, and write the unsigned ELB1 to the claimed
 //! file, syncing it and its directory. The holder of the `erasure-bundle/`
 //! root signs it into ELB1S offline.
+//!
+//! **Output.** Once the file is synced, the command writes one line,
+//! `signer_key_id erasure-signer/<64 hex>`, the label and value
+//! `sign-erasure-bundle` shows for that ELB1. A refused run writes nothing.
+//! When the line cannot be written, the command fails with
+//! [`LocalErasureProvisionErrorV1::Report`] and the synced file stays: the
+//! store is provisioned and `sign-erasure-bundle` shows the same id.
 //!
 //! **Shared lock.** Like every offline writer, the command holds the mode
 //! lock shared, so the lock alone does not exclude a serving Gateway. The
@@ -183,6 +191,13 @@ pub enum LocalErasureProvisionErrorV1 {
     /// signer cannot be read.
     #[error("refused to register a new local erasure signer key: {0}")]
     Rotation(LocalErasureRotationRefusalV1),
+    /// The bundle is written and synced, but the `signer_key_id` line
+    /// cannot be written.
+    #[error(
+        "the bundle is written to --out, but the signer_key_id line cannot be written; \
+         sign-erasure-bundle shows the same id"
+    )]
+    Report,
 }
 
 /// One parsed `provision-local-erasure` command line.
@@ -289,8 +304,9 @@ fn number(
 ///
 /// It claims `request.out`, authenticates the installed TPS1 of the trust
 /// state store at `trust_state` against the release anchor in
-/// `credential_directory`, provisions the store of `request` and writes the
-/// unsigned ELB1 to the claimed file. The directory must hold exactly
+/// `credential_directory`, provisions the store of `request`, writes the
+/// unsigned ELB1 to the claimed file and then writes its `signer_key_id`
+/// line to `output`. The directory must hold exactly
 /// [`LOCAL_ERASURE_SIGNER_CREDENTIAL_NAME`] and
 /// [`RELEASE_TRUST_CREDENTIAL_NAME`], with the custody checks of the
 /// Fork-authority credentials.
@@ -299,16 +315,31 @@ fn number(
 /// Returns an error when `request.out` exists or cannot be created, when a
 /// credential or the deployment trust is unavailable or invalid, when
 /// [`provision_local_erasure`] refuses, or when the file cannot be written.
-/// After a claim, every error or panic removes the claimed file again.
+/// After a claim, every such error or panic removes the claimed file again.
+/// Returns [`LocalErasureProvisionErrorV1::Report`] when `output` refuses
+/// the line, which keeps the written file.
 pub fn provision_local_erasure_from_credentials(
     request: &LocalErasureProvisionRequestV1,
     credential_directory: &Path,
     trust_state: &Path,
+    output: &mut dyn io::Write,
 ) -> io::Result<()> {
-    claim_bundle_file(&request.out).and_then(|claimed| {
-        credentialed_bundle(request, credential_directory, trust_state)
-            .and_then(|bundle| claimed.write(&bundle))
-    })
+    claim_bundle_file(&request.out)
+        .and_then(|claimed| {
+            credentialed_bundle(request, credential_directory, trust_state)
+                .and_then(|bundle| claimed.write(&bundle).map(|()| bundle))
+        })
+        .and_then(|bundle| report_signer(&bundle, output))
+}
+
+/// Write the `signer_key_id` line of the written ELB1 `bundle`.
+fn report_signer(bundle: &[u8], output: &mut dyn io::Write) -> io::Result<()> {
+    LocalErasureBundleV1::from_canonical_cbor(bundle)
+        .map_err(io::Error::other)
+        .and_then(|bundle| {
+            writeln!(output, "signer_key_id {}", bundle.signer_key_id)
+                .map_err(|error| io::Error::new(error.kind(), LocalErasureProvisionErrorV1::Report))
+        })
 }
 
 /// Read the unit's two credentials and the deployment trust, then

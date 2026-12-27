@@ -1,0 +1,31 @@
+# The Air-Gapped serve unit. It keeps the name of the Local serve unit, the
+# only credential directory `serve` accepts; a host installs one of the two.
+[Unit]
+Description=Piglor Gateway in Air-Gapped mode
+# A path that does not exist yet is not hidden, so start after its daemon.
+After=nscd.service docker.service containerd.service crio.service k3s.service
+
+[Service]
+Type=exec
+User=pigloros
+Group=pigloros
+UMask=0007
+StateDirectory=pigloros
+StateDirectoryMode=0700
+ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-air-gapped-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db
+NoNewPrivileges=yes
+PrivateMounts=yes
+PrivateNetwork=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+InaccessiblePaths=-/run/systemd/resolve -/run/avahi-daemon -/run/nscd -/run/dbus
+InaccessiblePaths=-/run/docker.sock -/run/docker -/run/cri-dockerd.sock -/run/containerd -/run/buildkit -/run/podman -/run/crio -/run/k3s
+InaccessiblePaths=-/run/lxd-installer.socket -/var/snap/lxd -/var/lib/lxd -/run/incus -/var/lib/incus -/run/snapd.socket -/run/snapd-snap.socket
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/pigloros
+
+[Install]
+WantedBy=multi-user.target

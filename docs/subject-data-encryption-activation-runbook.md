@@ -24,7 +24,7 @@ The other conditions in ADR-097 and ADR-110 are tracked on #1619 and #1438.
 ## 2. Builds
 
 ```bash
-cargo build --locked -p piglor-gateway --features test-support
+cargo build --locked -p piglor-gateway --features test-support,pos-local-erasure-loader/hand-built-credentials
 cargo build --locked -p piglor-owner --features test-support
 ```
 
@@ -76,10 +76,9 @@ services, in the order the Gateway README gives under
 not work yet**, so the test in this runbook runs every command by hand:
 
 - A deployable build has neither `install-owner-store` nor `serve --owner-store`.
-- A unit that loads a credential is refused: the checks above require a directory of mode
-  `0700` owned by the service user, which systemd does not create. Pull request #2262 changes
-  which directories are accepted. It is not merged; when it is, the hand-made directories in
-  sections 5 and 6 must be checked against it again.
+- An ordinary build now accepts only the credential directories that systemd creates. It
+  refuses the hand-made directories of sections 5 and 6, which only a build with the
+  `hand-built-credentials` test feature accepts.
 
 The hand-made directories use the unit paths, so do this on a host where none of these units
 is installed or running.
