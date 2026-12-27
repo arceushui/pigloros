@@ -72,6 +72,7 @@ require-sigs = true
 sandbox = true
 accept-flake-config = false
 # Most builds are one-file downloads, which wait on the network and not the CPU.
+# A guest has at most two Rust builds, so heavy builds do not pile up.
 max-jobs = 16
 cores = 0
 EOF

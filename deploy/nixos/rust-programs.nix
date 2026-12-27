@@ -12,11 +12,6 @@
   source,
   cargoLockFile,
 }:
-{
-  name,
-  rustflags ? null,
-  programs,
-}:
 let
   # One derivation unpacks every locked crate. Upstream's importCargoLock makes
   # two derivations per crate, and starting those takes minutes on a CI runner.
@@ -24,7 +19,8 @@ let
   lockPackages = lib.filter (package: package ? source) (fromTOML (builtins.readFile cargoLockFile)).package;
   crate =
     package:
-    assert package.source == "registry+https://github.com/rust-lang/crates.io-index";
+    assert lib.assertMsg (package.source == "registry+https://github.com/rust-lang/crates.io-index")
+      "${package.name}-${package.version} is not from crates.io: ${package.source}";
     {
       directory = "${package.name}-${package.version}";
       inherit (package) checksum;
@@ -34,6 +30,7 @@ let
         sha256 = package.checksum;
       };
     };
+  # cargoSetupHook replaces the directory name cargo-vendor-dir with the real path.
   cargoDeps =
     pkgs.runCommand "cargo-vendor-dir"
       {
@@ -48,15 +45,22 @@ let
       }
       ''
         mkdir -p "$out/.cargo"
-        cp ${cargoLockFile} "$out/Cargo.lock"
+        cp "${cargoLockFile}" "$out/Cargo.lock"
         printf '%s\n' '[source.crates-io]' 'replace-with = "vendored-sources"' "" \
           '[source.vendored-sources]' 'directory = "cargo-vendor-dir"' >"$out/.cargo/config.toml"
-        while read -r directory checksum tarball; do
+        while read -r directory checksum tarball <&3; do
           mkdir "$out/$directory"
           tar xf "$tarball" -C "$out/$directory" --strip-components=1
           printf '{"files":{},"package":"%s"}' "$checksum" >"$out/$directory/.cargo-checksum.json"
-        done <"$cratesPath"
+        done 3<"$cratesPath"
       '';
+in
+{
+  name,
+  rustflags ? null,
+  programs,
+}:
+let
   releaseDirectory = "target/${pkgs.stdenv.hostPlatform.rust.cargoShortTarget}/release";
   binsOf = program: program.bins or [ program.pname ];
   bins = lib.concatMap binsOf (lib.attrValues programs);
