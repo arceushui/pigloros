@@ -3467,7 +3467,7 @@ mod tests {
             |source: &'static str| source.split("\nmod tests {").next().unwrap_or(source);
         for source in [
             include_str!("main.rs"),
-            include_str!("startup.rs"),
+            production(include_str!("startup.rs")),
             production(include_str!("local_principal.rs")),
             production(include_str!("local_fork_service.rs")),
         ] {

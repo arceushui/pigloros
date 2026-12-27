@@ -188,3 +188,12 @@ fn a_stale_room_read_stops_the_process() {
     let refused = room_refused(WriteRefusalV1::Refused);
     assert_eq!(refused, GuardFailureV1::StalePin);
 }
+
+#[test]
+fn a_dropped_step_abandons_its_blocking_work() {
+    let step = AbandonOnDrop::default();
+    let abandoned = Arc::clone(&step.0);
+    assert!(!abandoned.load(Ordering::SeqCst));
+    drop(step);
+    assert!(abandoned.load(Ordering::SeqCst));
+}

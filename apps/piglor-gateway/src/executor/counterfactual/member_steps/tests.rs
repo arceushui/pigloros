@@ -1,4 +1,4 @@
-use std::sync::{Arc, RwLock};
+use std::sync::{atomic::AtomicBool, Arc, RwLock};
 
 use pos_conformance::counterfactual::plan::{PlanExecutionProfileRefV1, PlanTrustPolicyRefV1};
 use pos_conformance::counterfactual::result::CounterfactualTerminalStateV1;
@@ -291,7 +291,8 @@ impl Lab {
 
     fn declared(&mut self) -> DeclaredGenerationV1 {
         let read = must(self.run(|steps, host, _| steps.guarded_read(host, false, EPOCH)));
-        must(self.run(|steps, _, registry| steps.declare(&read.snapshot, registry)))
+        let abandoned = AtomicBool::new(false);
+        must(self.run(|steps, _, registry| steps.declare(&read.snapshot, registry, &abandoned)))
     }
 
     fn publish(
