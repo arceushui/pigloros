@@ -958,6 +958,21 @@
                 }
               }
             }
+          },
+          "401": {
+            "description": "`unauthenticated`: no Basic credential, or one that matches no active pairing.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
           }
         }
       }

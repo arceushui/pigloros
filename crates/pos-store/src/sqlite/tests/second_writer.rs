@@ -32,6 +32,12 @@ impl World {
         })
     }
 
+    /// Geographic evidence about a person goes only to their own Timeline.
+    fn owned_timeline(&mut self, owner: EntityId) -> Result<TimelineId, CoreError> {
+        let meta = TimelineMeta::root_owned("owned", owner);
+        Ok(self.store.create_timeline_with_meta(meta)?.id())
+    }
+
     fn commit_at_next_write(&mut self, change: &str) -> rusqlite::Result<()> {
         commit_at_next_write(&mut self.store, &self.path, change)
     }
@@ -100,17 +106,31 @@ fn a_registry_save_is_refused_after_a_second_writers_commit() -> TestResult {
 fn a_location_admission_is_refused_after_a_second_writers_commit() -> TestResult {
     let mut world = World::new()?;
     let entity = EntityId::new();
+    let timeline = world.owned_timeline(entity)?;
     world
         .store
-        .set_geo_location_admission_fence(world.timeline, entity, geographic_fence())?;
+        .set_geo_location_admission_fence(timeline, entity, geographic_fence())?;
     world.commit_at_next_write(UNRELATED_CHANGE)?;
 
     assert!(refused(
         world
             .store
-            .admit_geo_location(geographic_request(world.timeline, entity))
+            .admit_geo_location(geographic_request(timeline, entity))
     ));
     assert_eq!(world.event_count()?, 0);
+    Ok(())
+}
+
+#[test]
+fn a_location_head_is_refused_after_a_second_writers_commit() -> TestResult {
+    let mut world = World::new()?;
+    let timeline = world.owned_timeline(EntityId::new())?;
+    Connection::open(&world.path)?.execute_batch(UNRELATED_CHANGE)?;
+
+    // Asked about someone else: the stale handle is refused before the owner.
+    assert!(refused(
+        world.store.location_writer_head(timeline, EntityId::new())
+    ));
     Ok(())
 }
 
@@ -118,11 +138,12 @@ fn a_location_admission_is_refused_after_a_second_writers_commit() -> TestResult
 fn a_cell_admission_is_refused_after_a_second_writers_commit() -> TestResult {
     let mut world = World::new()?;
     let entity = EntityId::new();
-    let (consent, fence, request) = geo_cell_request(world.timeline, entity);
+    let timeline = world.owned_timeline(entity)?;
+    let (consent, fence, request) = geo_cell_request(timeline, entity);
     world.store.set_geo_cell_admission_consent_record(consent)?;
     world
         .store
-        .set_geo_cell_admission_fence(world.timeline, entity, fence)?;
+        .set_geo_cell_admission_fence(timeline, entity, fence)?;
     world.commit_at_next_write(UNRELATED_CHANGE)?;
 
     assert!(refused(world.store.admit(request)));
