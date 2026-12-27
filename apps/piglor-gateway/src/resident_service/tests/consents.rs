@@ -582,7 +582,7 @@ fn a_run_that_stopped_is_finished_by_the_next() -> TestResult {
 fn a_store_failure_names_its_step() -> TestResult {
     let host = keyed()?;
     let connection = rusqlite::Connection::open(&host.world.fixture.path)?;
-    let stop = |condition: &str| -> TestResult<String> {
+    let why_at = |condition: &str| -> TestResult<String> {
         connection.execute_batch(&format!(
             "CREATE TRIGGER stop BEFORE INSERT ON {condition} \
              BEGIN SELECT RAISE(ABORT, 'stopped'); END;"
@@ -591,9 +591,9 @@ fn a_store_failure_names_its_step() -> TestResult {
         connection.execute_batch("DROP TRIGGER stop")?;
         Ok(why)
     };
-    let why = stop("events WHEN NEW.event_type = 'consent.granted.v1'")?;
+    let why = why_at("events WHEN NEW.event_type = 'consent.granted.v1'")?;
     assert!(why.starts_with("appending a consent grant: "), "{why}");
-    let why = stop(&format!("authority_state WHEN {GRANTS_HELD} = 2"))?;
+    let why = why_at(&format!("authority_state WHEN {GRANTS_HELD} = 2"))?;
     let unavailable = LocalPrincipalErrorV1::Unavailable;
     assert_eq!(why, format!("committing the consent grants: {unavailable}"));
     assert_eq!(run(&host)?, Ok(ProvisionOutcomeV1::Done));
