@@ -306,10 +306,20 @@ fn a_provisioned_bundle_signed_by_its_root_composes() -> TestResult {
         ],
     )?;
     let request = fixture.request("bundle.elb1");
-    provision_local_erasure_from_credentials(&request, &credentials, &deployment.state)?;
+    let mut output = Vec::new();
+    provision_local_erasure_from_credentials(
+        &request,
+        &credentials,
+        &deployment.state,
+        &mut output,
+    )?;
     assert_eq!(std::fs::metadata(&request.out)?.mode() & 0o777, 0o600);
     let bytes = std::fs::read(&request.out)?;
     let bundle = LocalErasureBundleV1::from_canonical_cbor(&bytes)?;
+    assert_eq!(
+        String::from_utf8(output)?,
+        format!("signer_key_id {}\n", bundle.signer_key_id)
+    );
 
     let identity = fixture.store_identity()?.ok_or("no store identity")?;
     let store_identity = ErasureReferenceV1::from_digest(*identity.as_bytes());
@@ -365,14 +375,58 @@ fn a_provisioned_bundle_signed_by_its_root_composes() -> TestResult {
     // An exact re-run reuses the identity and the Erasure Host Timeline and
     // emits the same bundle; it never overwrites an existing file.
     let rerun = fixture.request("rerun.elb1");
-    provision_local_erasure_from_credentials(&rerun, &credentials, &deployment.state)?;
+    provision_local_erasure_from_credentials(
+        &rerun,
+        &credentials,
+        &deployment.state,
+        &mut std::io::sink(),
+    )?;
     assert_eq!(std::fs::read(&rerun.out)?, bytes);
     assert_eq!(fixture.store_identity()?, Some(identity));
-    let exists = provision_local_erasure_from_credentials(&rerun, &credentials, &deployment.state)
-        .err()
-        .ok_or("an existing --out file is refused")?;
+    let mut output = Vec::new();
+    let exists = provision_local_erasure_from_credentials(
+        &rerun,
+        &credentials,
+        &deployment.state,
+        &mut output,
+    )
+    .err()
+    .ok_or("an existing --out file is refused")?;
     assert_eq!(exists.kind(), std::io::ErrorKind::AlreadyExists);
+    assert!(output.is_empty());
     assert_eq!(std::fs::read(&rerun.out)?, bytes);
+    Ok(())
+}
+
+#[test]
+fn an_unwritable_signer_line_fails_and_keeps_the_bundle() -> TestResult {
+    let deployment = Deployment::new(&[])?;
+    let fixture = Fixture::new(true)?;
+    let credentials = fixture.credentials(
+        "credentials",
+        &[
+            (LOCAL_ERASURE_SIGNER_CREDENTIAL_NAME, SIGNER_SEED.as_slice()),
+            (RELEASE_TRUST_CREDENTIAL_NAME, deployment.release.as_bytes()),
+        ],
+    )?;
+    let request = fixture.request("bundle.elb1");
+    // An empty slice accepts no byte.
+    let mut full: &mut [u8] = &mut [];
+    let error = provision_local_erasure_from_credentials(
+        &request,
+        &credentials,
+        &deployment.state,
+        &mut full,
+    )
+    .err()
+    .ok_or("an unwritable report is an error")?;
+    assert_eq!(error.kind(), std::io::ErrorKind::WriteZero);
+    assert_eq!(
+        error.to_string(),
+        LocalErasureProvisionErrorV1::Report.to_string()
+    );
+    let bundle = LocalErasureBundleV1::from_canonical_cbor(&std::fs::read(&request.out)?)?;
+    assert_eq!(bundle.signer_key_id, signer_key_id(SIGNER_SEED));
     Ok(())
 }
 
@@ -567,9 +621,16 @@ fn the_unit_refuses_a_tps1_the_clock_has_passed() -> TestResult {
         ],
     )?;
     let request = fixture.request("o");
-    let error = provision_local_erasure_from_credentials(&request, &credentials, &deployment.state)
-        .err()
-        .ok_or("a TPS1 the clock has passed is refused")?;
+    let mut output = Vec::new();
+    let error = provision_local_erasure_from_credentials(
+        &request,
+        &credentials,
+        &deployment.state,
+        &mut output,
+    )
+    .err()
+    .ok_or("a TPS1 the clock has passed is refused")?;
+    assert!(output.is_empty());
     assert_eq!(
         error.to_string(),
         LocalErasureProvisionErrorV1::TrustExpired.to_string()
@@ -650,9 +711,16 @@ fn the_unit_reads_exactly_its_two_credentials() -> TestResult {
             (RELEASE_TRUST_CREDENTIAL_NAME, release),
         ],
     )?;
-    let error = provision_local_erasure_from_credentials(&request, &short_seed, &deployment.state)
-        .err()
-        .ok_or("a 31-byte seed is refused")?;
+    let mut output = Vec::new();
+    let error = provision_local_erasure_from_credentials(
+        &request,
+        &short_seed,
+        &deployment.state,
+        &mut output,
+    )
+    .err()
+    .ok_or("a 31-byte seed is refused")?;
+    assert!(output.is_empty());
     assert_eq!(
         error.to_string(),
         LocalErasureProvisionErrorV1::SignerCredentialInvalid.to_string()
@@ -677,10 +745,13 @@ fn the_unit_reads_exactly_its_two_credentials() -> TestResult {
         ],
     )?;
     for directory in [&only_signer, &extra, &bad_release] {
-        assert!(
-            provision_local_erasure_from_credentials(&request, directory, &deployment.state)
-                .is_err()
-        );
+        assert!(provision_local_erasure_from_credentials(
+            &request,
+            directory,
+            &deployment.state,
+            &mut std::io::sink()
+        )
+        .is_err());
     }
     let valid = fixture.credentials(
         "valid",
@@ -690,7 +761,13 @@ fn the_unit_reads_exactly_its_two_credentials() -> TestResult {
         ],
     )?;
     let absent_state = fixture.directory.path().join("absent-trust-state.db");
-    assert!(provision_local_erasure_from_credentials(&request, &valid, &absent_state).is_err());
+    assert!(provision_local_erasure_from_credentials(
+        &request,
+        &valid,
+        &absent_state,
+        &mut std::io::sink()
+    )
+    .is_err());
     assert_eq!(fixture.store_identity()?, None);
     assert!(!request.out.exists());
     Ok(())
@@ -718,6 +795,7 @@ fn refusals_have_stable_operator_messages() {
             LocalErasureProvisionErrorV1::PrincipalMissing,
             "provision-local-principal",
         ),
+        (LocalErasureProvisionErrorV1::Report, "written to --out"),
         (
             LocalErasureProvisionErrorV1::BundleInvalid,
             "erasure-bundle/",
@@ -1072,9 +1150,14 @@ fn an_existing_out_file_is_refused_before_any_store_write() -> TestResult {
     )?;
     let request = fixture.request("existing.elb1");
     std::fs::write(&request.out, b"operator file")?;
-    let error = provision_local_erasure_from_credentials(&request, &credentials, &deployment.state)
-        .err()
-        .ok_or("an existing --out file is refused")?;
+    let error = provision_local_erasure_from_credentials(
+        &request,
+        &credentials,
+        &deployment.state,
+        &mut std::io::sink(),
+    )
+    .err()
+    .ok_or("an existing --out file is refused")?;
     assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
     assert_eq!(
         error.to_string(),
@@ -1087,9 +1170,14 @@ fn an_existing_out_file_is_refused_before_any_store_write() -> TestResult {
     // A missing directory is the same refusal, with its own error kind.
     let mut orphan = fixture.request("missing");
     orphan.out = orphan.out.join("bundle.elb1");
-    let error = provision_local_erasure_from_credentials(&orphan, &credentials, &deployment.state)
-        .err()
-        .ok_or("an --out in a missing directory is refused")?;
+    let error = provision_local_erasure_from_credentials(
+        &orphan,
+        &credentials,
+        &deployment.state,
+        &mut std::io::sink(),
+    )
+    .err()
+    .ok_or("an --out in a missing directory is refused")?;
     assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
     assert_eq!(
         error.to_string(),

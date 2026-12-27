@@ -30,6 +30,8 @@ import owner_bridge_windows_workflow_policy as native_policy
 from check_owner_runtime_custody_policy import UniqueKeys
 from check_asan_ci_policy import EXPECTED_DISK_REPORT_STEP
 from check_asan_ci_policy import EXPECTED_SDK_HEADROOM_STEP
+from check_asan_ci_policy import EXPECTED_SDK_HEADROOM_WHEN_SHORT_STEP
+from check_asan_ci_policy import SDK_KEEP_FREE_CHECK, SDK_KEEP_FREE_GIB
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -199,6 +201,14 @@ CLIPPY_WORKSPACE_STEP = {
     + 'cargo clippy "${packages[@]}" --all-features --all-targets --locked -- \\\n'
     "  -D warnings -W clippy::pedantic\n",
 }
+# The fuzz workspace is linted whatever the package scope, as the pre-commit
+# hook lints it: a change to a crate it depends on can break it.
+CLIPPY_FUZZ_STEP = {
+    "name": "cargo clippy (fuzz workspace, pedantic, deny warnings)",
+    "env": {"CARGO_TARGET_DIR": "target"},
+    "run": "cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked "
+    "--no-deps -- -D warnings -W clippy::pedantic\n",
+}
 RUSTDOC_JOB_IF = stages.CORE_STAGE_IF
 MAIN_PUSH_TRIGGER = {"branches": ["main"]}
 PULL_REQUEST_TRIGGER = {"types": stages.QUICK_TRIGGER_TYPES}
@@ -334,6 +344,14 @@ PREFLIGHT_POLICY_STEPS = {
         {
             "name": "Test the pre-commit lockfile check",
             "run": "python scripts/test_pre_commit_lockfile.py",
+        },
+        {
+            "name": "Check that Cargo would change neither lockfile",
+            "run": 'bash scripts/check_staged_lockfiles.sh "" fuzz/',
+        },
+        {
+            "name": "Test the release table tree check",
+            "run": "python scripts/test_check_release_table_tree.py",
         },
         {
             "name": "Test that no workflow lets rustup install on its own",
@@ -486,6 +504,13 @@ PREFLIGHT_POLICY_STEPS = {
             "run": (
                 "python scripts/check_hand_built_credentials_feature.py\n"
                 "python scripts/test_check_hand_built_credentials_feature.py\n"
+            ),
+        },
+        {
+            "name": "Check resident key crate dependency policy",
+            "run": (
+                "python scripts/check_resident_keys_dependencies.py\n"
+                "python scripts/test_check_resident_keys_dependencies.py\n"
             ),
         },
         {
@@ -665,28 +690,10 @@ CORE_JOB_NEEDS = stages.PREFLIGHT_STAGE_NEEDS
 CORE_JOB_IF = stages.PREFLIGHT_STAGE_IF
 
 
-# A test shard needs less space than the runner starts with, so it deletes the
-# SDKs only below this; the other heavy jobs always delete them.
-SDK_KEEP_FREE_GIB = 70
-SDK_KEEP_FREE_CHECK = f"""ci_sdk_keep_free_bytes=$(({SDK_KEEP_FREE_GIB} * 1024 * 1024 * 1024))
-ci_root_free_bytes="$(df -B1 --output=avail -- / | tail -n 1 | tr -dc '0-9')"
-if (( ci_root_free_bytes >= ci_sdk_keep_free_bytes )); then
-  printf 'CI SDKs kept: %s bytes free on /\\n' "${{ci_root_free_bytes}}"
-  exit 0
-fi
-"""
-EXPECTED_TEST_SHARD_SDK_HEADROOM_STEP = {
-    **EXPECTED_SDK_HEADROOM_STEP,
-    "run": EXPECTED_SDK_HEADROOM_STEP["run"].replace(
-        "ci_root_device=", SDK_KEEP_FREE_CHECK + "ci_root_device=", 1
-    ),
-}
-
-
 def assert_core_sdk_headroom(workflow: dict) -> None:
     """Protect the two workers observed exhausting disk during compilation."""
     for job_name, expected in (
-        ("test-shard", EXPECTED_TEST_SHARD_SDK_HEADROOM_STEP),
+        ("test-shard", EXPECTED_SDK_HEADROOM_WHEN_SHORT_STEP),
         ("coverage", EXPECTED_SDK_HEADROOM_STEP),
     ):
         steps = workflow["jobs"][job_name]["steps"]
@@ -1076,6 +1083,8 @@ STANDARD_STAGE_JOBS = frozenset(
         "asan-build",
     }
 )
+# These follow the core set too, but their shards have their own max-parallel limits.
+SHARDED_JOBS = frozenset({"mutation-checks", "asan"})
 
 
 def job_needs(job: dict) -> list[str]:
@@ -1096,6 +1105,7 @@ def assert_standard_stage_runner_cap(workflow: dict) -> None:
         for name, job in jobs.items()
         if released_by(job, "core")
         and not released_by(job, "standard")
+        and name not in SHARDED_JOBS
     }
     crap = jobs.get("cargo-crap", {})
     if (
@@ -1174,13 +1184,13 @@ STAGE_REFERENCE = {
     ),
     # No status function: GitHub adds an implicit success() of every need.
     "mutation-checks": (
-        ["ci_change_scope", "standard-stage"],
+        ["ci_change_scope", "core-stage"],
         "${{ " + NOT_TESTED + " && github.event_name == 'pull_request' && "
         "needs.ci_change_scope.outputs.rust == 'true' }}",
     ),
     "asan": (
-        ["ci_change_scope", "standard-stage", "asan-build"],
-        "${{ !cancelled() && " + NOT_TESTED + " && needs.standard-stage.result == 'success' && "
+        ["ci_change_scope", "core-stage", "asan-build"],
+        "${{ !cancelled() && " + NOT_TESTED + " && needs.core-stage.result == 'success' && "
         "needs.asan-build.result == 'success' && " + IN_SCOPE + " }}",
     ),
     **dict.fromkeys(
@@ -1605,6 +1615,7 @@ def assert_parallel_validation_contract(workflow: dict) -> None:
         ("feature-matrix", FEATURE_MATRIX_STEPS),
         ("test", (WORKSPACE_DOCTEST_STEP,)),
         ("rustdoc", (WORKSPACE_RUSTDOC_STEP,)),
+        ("clippy", (CLIPPY_FUZZ_STEP,)),
     ):
         job = jobs[owner]
         if job.get("timeout-minutes") != 30 or "continue-on-error" in job:
@@ -3001,11 +3012,11 @@ class CiWorkflowPolicyTests(unittest.TestCase):
     def test_asan_runs_beside_mutation_and_ci_gate_still_requires_both(self) -> None:
         jobs = load_workflow(CI_WORKFLOW_PATH)["jobs"]
         asan = jobs["asan"]
-        self.assertEqual(asan["needs"], stages.STANDARD_STAGE_NEEDS)
+        self.assertEqual(asan["needs"], stages.ASAN_NEEDS)
         self.assertNotIn("mutation", asan["if"])
         self.assertEqual(asan["if"], stages.ASAN_IF)
         self.assertIn("needs.asan-build.result == 'success'", asan["if"])
-        self.assertEqual(jobs["mutation-checks"]["needs"], stages.STANDARD_STAGE_NEEDS)
+        self.assertEqual(jobs["mutation-checks"]["needs"], stages.CORE_STAGE_NEEDS)
         for name in ("mutation-checks", "asan-build", "asan"):
             self.assertIn(name, jobs["ci-gate"]["needs"])
 
@@ -3154,6 +3165,7 @@ class CiWorkflowPolicyTests(unittest.TestCase):
             ("feature-matrix", FEATURE_MATRIX_STEPS),
             ("test", (WORKSPACE_DOCTEST_STEP,)),
             ("rustdoc", (WORKSPACE_RUSTDOC_STEP,)),
+            ("clippy", (CLIPPY_FUZZ_STEP,)),
         ):
             for expected in required:
                 for change in ("remove", "if", "continue-on-error", "run"):
@@ -3208,11 +3220,13 @@ class CiWorkflowPolicyTests(unittest.TestCase):
     def test_core_workers_reclaim_sdk_headroom_before_cache_and_build(self) -> None:
         workflow = load_workflow(CI_WORKFLOW_PATH)
         assert_core_sdk_headroom(workflow)
-        program = workflow["jobs"]["test-shard"]["steps"][1]["run"]
-        result = subprocess.run(
-            ["bash", "-n"], input=program, text=True, capture_output=True, check=False
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
+        for job_name in ("test-shard", "coverage"):
+            with self.subTest(job=job_name):
+                program = workflow["jobs"][job_name]["steps"][1]["run"]
+                result = subprocess.run(
+                    ["bash", "-n"], input=program, text=True, capture_output=True, check=False
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_core_headroom_rejects_missing_duplicate_or_late_setup(self) -> None:
         for job_name in ("test-shard", "coverage"):
@@ -3810,20 +3824,33 @@ class CiWorkflowPolicyTests(unittest.TestCase):
     def test_stage_graph_rejects_a_stage_started_early(self) -> None:
         workflow = load_workflow(CI_WORKFLOW_PATH)
         mutations = {
-            "mutation-checks must wait for every standard-stage job": lambda jobs: jobs[
+            "mutation-checks must wait for every core-stage job": lambda jobs: jobs[
                 "mutation-checks"
-            ].update(needs=list(stages.CORE_STAGE_NEEDS)),
-            "asan must wait for every standard-stage job": lambda jobs: jobs["asan"].update(
-                needs=[*stages.CORE_STAGE_NEEDS, "asan-build"]
+            ].update(needs=list(stages.PREFLIGHT_STAGE_NEEDS)),
+            "asan must wait for every core-stage job": lambda jobs: jobs["asan"].update(
+                needs=list(stages.CORE_STAGE_NEEDS)
+            ),
+            "mutation-checks direct dependencies changed": lambda jobs: jobs[
+                "mutation-checks"
+            ].update(needs=list(stages.STANDARD_STAGE_NEEDS)),
+            "modules-structure must wait for every standard-stage job": lambda jobs: jobs[
+                "modules-structure"
+            ].update(needs=[*stages.CORE_STAGE_NEEDS, "cargo-crap"]),
+            "depgraph starts although codeql is": lambda jobs: jobs["depgraph"].update(
+                {"if": stages.MAIN_REPORT_IF.replace(
+                    " && needs.codeql.result == 'success'", "")}
+            ),
+            "asan direct dependencies changed": lambda jobs: jobs["asan"].update(
+                needs=[*stages.ASAN_NEEDS, "codeql"]
             ),
             "rustdoc must wait for every core-stage job": lambda jobs: jobs["rustdoc"].update(
                 needs=list(stages.PREFLIGHT_STAGE_NEEDS), **{"if": stages.PREFLIGHT_STAGE_IF}
             ),
-            "asan starts although codeql is failure": lambda jobs: jobs["asan"].update(
+            "asan starts although .*asan-build is failure": lambda jobs: jobs["asan"].update(
                 {"if": stages.CORE_STAGE_IF}
             ),
             "mutation-checks starts although": lambda jobs: jobs["mutation-checks"].update(
-                {"if": stages.MUTATION_IF.replace(stages.STANDARD_PASSED, stages.CORE_PASSED)}
+                {"if": stages.MUTATION_IF.replace(stages.CORE_PASSED, stages.PREFLIGHT_PASSED)}
             ),
             "depgraph starts although cargo-crap is": lambda jobs: jobs["depgraph"].update(
                 {"if": stages.MAIN_REPORT_IF.replace(

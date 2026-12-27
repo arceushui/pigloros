@@ -6872,15 +6872,21 @@ fn memory_store(retained: &[Vec<u8>]) -> TestResult<(MemoryStore, u64)> {
     Ok((store, head))
 }
 
-/// The content of the driver fixture, at fixed identities: the actor's
-/// owned root Timeline, the Erasure Host Timeline and the actor's role-0
-/// subject key.
-fn driver_content(store: &mut (impl EventStore + ?Sized)) -> TestResult {
+/// The Timelines of the driver fixture, at fixed identities: the actor's
+/// owned root and the Erasure Host Timeline.
+fn driver_timelines(store: &mut (impl EventStore + ?Sized)) -> TestResult {
     store.create_timeline_with_meta(TimelineMeta {
         id: memory_owned_timeline(),
         ..TimelineMeta::root_owned("owned-0", actor())
     })?;
     store.create_timeline_with_meta(host_timeline_meta()?)?;
+    Ok(())
+}
+
+/// The content of the driver fixture: its Timelines and the actor's role-0
+/// subject key.
+fn driver_content(store: &mut (impl EventStore + ?Sized)) -> TestResult {
+    driver_timelines(store)?;
     let mut registry = store.load_key_registry()?.ok_or("no key registry")?;
     registry
         .register_key(KeyRegistrationV1::new(
@@ -7531,9 +7537,21 @@ fn driver_memory_host(case: &Case) -> TestResult<ErasureExecutionHostV1> {
 }
 
 /// A store a fixture seeds before its host opens over it.
-trait SeedStore: EventStore + ErasureInventoryPersistencePortV1 + ErasureAdmissionsPortV1 {}
+trait SeedStore:
+    EventStore
+    + ErasureInventoryPersistencePortV1
+    + ErasureAdmissionsPortV1
+    + pos_core::ResidentKeyStorePortV1
+{
+}
 
-impl<T: EventStore + ErasureInventoryPersistencePortV1 + ErasureAdmissionsPortV1> SeedStore for T {}
+impl<T> SeedStore for T where
+    T: EventStore
+        + ErasureInventoryPersistencePortV1
+        + ErasureAdmissionsPortV1
+        + pos_core::ResidentKeyStorePortV1
+{
+}
 
 /// The store adapter a test runs over.
 #[derive(Clone, Copy, Debug)]
@@ -9790,6 +9808,8 @@ mod acceptance;
 mod community_budget;
 #[path = "local_erasure_composition/owned_root_with_id.rs"]
 mod owned_root_with_id;
+#[path = "local_erasure_composition/person_keys.rs"]
+mod person_keys;
 
 use pos_core::{ErasureAdmissionsPortV1, ErasureAdmissionsStateV1};
 
