@@ -220,7 +220,7 @@ fn first_violation(rules: &[(bool, &'static str)]) -> Result<(), ProblemV1> {
 }
 
 /// A canonical lower-case key: `^[a-z][a-z0-9_.-]*$`, 1 to 128 bytes.
-fn domain_key(value: &str) -> bool {
+pub(crate) fn domain_key(value: &str) -> bool {
     value.len() <= MAX_TEXT_BYTES
         && value
             .bytes()

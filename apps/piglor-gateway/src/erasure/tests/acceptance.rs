@@ -276,7 +276,7 @@ impl Served {
 }
 
 /// The `timeline-payload` class row of a projection.
-fn payload_class(projection: &Value) -> TestResult<Value> {
+pub(super) fn payload_class(projection: &Value) -> TestResult<Value> {
     Ok(projection["acknowledgements"]["classes"]
         .as_array()
         .ok_or("no classes")?

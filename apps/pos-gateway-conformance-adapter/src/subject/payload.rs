@@ -26,6 +26,12 @@ const REVISION_SEGMENT: &str = "{revision}";
 /// The route-table segment a path names a Decision Preview by: any non-empty segment. No
 /// capture fills it, as no fixture Gateway admits a preview before an EPF1 is installed (#305).
 const PREVIEW_SEGMENT: &str = "{preview}";
+/// The route-table segment a path names a counterfactual Fork by: any non-empty segment. No
+/// capture fills it, as no fixture Gateway admits a Fork.
+const FORK_SEGMENT: &str = "{fork}";
+/// The route-table segment a path names an Ensemble by: any non-empty segment, filled by no
+/// capture either.
+const ENSEMBLE_SEGMENT: &str = "{ensemble}";
 /// The literal a path names the captured subject export by.
 pub(super) const EXPORT_SLOT: &str = "{export}";
 /// The route-table segment a path names an export member by: any non-empty segment.
@@ -236,8 +242,8 @@ impl ExchangeV2 {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct RouteV2 {
     /// The path without its query; [`TIMELINE_SLOT`], [`ROOM_SLOT`], [`ERASURE_SLOT`],
-    /// [`EXPORT_SLOT`], `{preview}` and `{member}` stand for one non-empty segment and `{revision}`
-    /// for a positive decimal segment.
+    /// [`EXPORT_SLOT`], `{preview}`, `{member}`, `{fork}` and `{ensemble}` stand for one
+    /// non-empty segment and `{revision}` for a positive decimal segment.
     path: &'static str,
     /// The capability an attempt must hold for the route.
     capability: &'static str,
@@ -247,7 +253,7 @@ pub(super) struct RouteV2 {
 }
 
 /// The route table of the requirements text, section 2, in its order.
-const ROUTES: [RouteV2; 20] = [
+const ROUTES: [RouteV2; 25] = [
     RouteV2 {
         path: "/health",
         capability: "gateway.health.read",
@@ -348,6 +354,31 @@ const ROUTES: [RouteV2; 20] = [
         capability: "world.action.v1.submit",
         events: 1,
     },
+    RouteV2 {
+        path: "/v1/decision-previews/{preview}/forks",
+        capability: "fork.create",
+        events: 0,
+    },
+    RouteV2 {
+        path: "/v1/forks/{fork}",
+        capability: "fork.read",
+        events: 0,
+    },
+    RouteV2 {
+        path: "/v1/decision-previews/{preview}/ensembles",
+        capability: "ensemble.create",
+        events: 0,
+    },
+    RouteV2 {
+        path: "/v1/ensembles/{ensemble}",
+        capability: "ensemble.read",
+        events: 0,
+    },
+    RouteV2 {
+        path: "/v1/ensembles/{ensemble}/result",
+        capability: "ensemble.result.read",
+        events: 0,
+    },
 ];
 
 impl RouteV2 {
@@ -379,15 +410,15 @@ fn terminated_segments(path: &str) -> impl Iterator<Item = Option<&str>> {
 
 /// Whether a path segment names the route-table segment it pairs with.
 ///
-/// A Timeline, room, erasure or preview segment takes any non-empty segment and the revision
-/// segment a positive decimal; any other segment must be the literal itself, and the end of one
+/// A Timeline, room, erasure, preview, Fork or Ensemble segment takes any non-empty segment
+/// and the revision segment a positive decimal; any other segment must be the literal itself, and the end of one
 /// path only pairs with the end of the other.
 fn segment_matches(pair: (Option<&str>, Option<&str>)) -> bool {
     match pair {
         (
             Some(
                 TIMELINE_SLOT | ROOM_SLOT | ERASURE_SLOT | EXPORT_SLOT | PREVIEW_SEGMENT
-                | MEMBER_SEGMENT,
+                | MEMBER_SEGMENT | FORK_SEGMENT | ENSEMBLE_SEGMENT,
             ),
             Some(segment),
         ) => !segment.is_empty(),
@@ -480,7 +511,8 @@ mod tests {
 
     /// The `(path, capability)` rows of the requirements' route table (section 2), with `:id`
     /// written as the Timeline slot, `:room` as the room slot, `:erasure` as the erasure slot,
-    /// `:preview` as the preview segment and `:revision` as the revision segment.
+    /// `:preview` as the preview segment, `:fork` as the Fork segment, `:ensemble` as the
+    /// Ensemble segment and `:revision` as the revision segment.
     fn documented_routes() -> Vec<(String, String)> {
         let section = REQUIREMENTS
             .split("## 2. Routes and capabilities")
@@ -499,6 +531,8 @@ mod tests {
                         .replace(":room", ROOM_SLOT)
                         .replace(":erasure", ERASURE_SLOT)
                         .replace(":preview", PREVIEW_SEGMENT)
+                        .replace(":fork", FORK_SEGMENT)
+                        .replace(":ensemble", ENSEMBLE_SEGMENT)
                         .replace(":export", EXPORT_SLOT)
                         .replace(":member", MEMBER_SEGMENT)
                         .replace(":revision", REVISION_SEGMENT),
@@ -548,7 +582,7 @@ mod tests {
         assert_eq!(generator_capabilities(), capabilities);
         assert_eq!(
             ROUTES.map(RouteV2::events),
-            [0, 0, 0, 0, 0, 1, 1, 0, 1, 0, 0, 0, 0, 0, 2, 2, 0, 0, 0, 1]
+            [0, 0, 0, 0, 0, 1, 1, 0, 1, 0, 0, 0, 0, 0, 2, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0]
         );
     }
 
@@ -577,6 +611,8 @@ mod tests {
                 .replace(ROOM_SLOT, "r")
                 .replace(ERASURE_SLOT, "e")
                 .replace(PREVIEW_SEGMENT, "p")
+                .replace(FORK_SEGMENT, "f")
+                .replace(ENSEMBLE_SEGMENT, "n")
                 .replace(EXPORT_SLOT, "x")
                 .replace(MEMBER_SEGMENT, "m")
                 .replace(REVISION_SEGMENT, "1");

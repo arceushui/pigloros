@@ -1,0 +1,137 @@
+{
+  "name": "scenario-room-society",
+  "operation_id": "createScenarioRoom",
+  "request": {
+    "headers": {
+      "Idempotency-Key": "client-1-70",
+      "content-type": "application/json",
+      "x-piglor-actor-entity": "01JC0GATEWAYF1XTVREACT0R00"
+    },
+    "body": {
+      "descriptor": {
+        "schema_version": 1,
+        "tick_duration_ms": 100,
+        "max_ticks": 600,
+        "scheduler_seed": "0404040404040404040404040404040404040404040404040404040404040404",
+        "scheduler_policy": 0,
+        "intervention_policy": 1,
+        "plugins": [
+          {
+            "plugin_id": "gateway-world-actions",
+            "version": "0.1.0"
+          },
+          {
+            "plugin_id": "society-area-a",
+            "version": "0.1.0"
+          },
+          {
+            "plugin_id": "society-area-b",
+            "version": "0.1.0"
+          },
+          {
+            "plugin_id": "society-area-c",
+            "version": "0.1.0"
+          }
+        ],
+        "rules": [],
+        "participants": [
+          {
+            "entity_id": "01JC0GATEWAYF1XTVREACT0R00",
+            "kind": "persona"
+          },
+          {
+            "entity_id": "01JC0GATEWAYW90S0C1ETY0001",
+            "kind": "society"
+          }
+        ],
+        "initial_conditions": [],
+        "governance_ref": "01JC0GATEWAYW90G0VERN00001",
+        "privacy_export_ref": "01JC0GATEWAYW90PR1VACY0001"
+      }
+    }
+  },
+  "request_valid": true,
+  "response": {
+    "status": 201,
+    "body": {
+      "schema_id": "urn:pigloros:gateway:v1:schema:scenario-room-revision",
+      "id": "01JC0GATEWAYW9R00M00000002",
+      "revision": 1,
+      "provenance": {
+        "digest": "29b7524c48b0fbd7a3c52db2aa93111d5b5b37898092a3d8d253aad23488cc05",
+        "origin": "principal-authored"
+      },
+      "mode_profile": {
+        "profile_kind": "gateway-mode-v1",
+        "mode_profile_id": "gateway-mode-local-v1",
+        "mode": "local",
+        "mode_profile_digest": "26d6c7e75b11df673a1ef2d3210733b4ca431648eab0b9ae93bf4a6f6e69da3f",
+        "binding_epoch": 1
+      },
+      "execution_profile": {
+        "profile_kind": "epf1",
+        "state": "unavailable",
+        "reason": "not-installed"
+      },
+      "availability": {
+        "state": "available",
+        "withheld": []
+      },
+      "descriptor": {
+        "room_id": "01JC0GATEWAYW9R00M00000002",
+        "revision": 1,
+        "schema_version": 1,
+        "tick_duration_ms": 100,
+        "max_ticks": 600,
+        "scheduler_seed": "0404040404040404040404040404040404040404040404040404040404040404",
+        "scheduler_policy": 0,
+        "intervention_policy": 1,
+        "plugins": [
+          {
+            "plugin_id": "gateway-world-actions",
+            "version": "0.1.0"
+          },
+          {
+            "plugin_id": "society-area-a",
+            "version": "0.1.0"
+          },
+          {
+            "plugin_id": "society-area-b",
+            "version": "0.1.0"
+          },
+          {
+            "plugin_id": "society-area-c",
+            "version": "0.1.0"
+          }
+        ],
+        "rules": [],
+        "participants": [
+          {
+            "entity_id": "01JC0GATEWAYF1XTVREACT0R00",
+            "kind": "persona"
+          },
+          {
+            "entity_id": "01JC0GATEWAYW90S0C1ETY0001",
+            "kind": "society"
+          }
+        ],
+        "initial_conditions": [],
+        "governance_ref": "01JC0GATEWAYW90G0VERN00001",
+        "privacy_export_ref": "01JC0GATEWAYW90PR1VACY0001",
+        "correlation_id": "0a0b0c0d0e0f10111213141516171819",
+        "plugin_composition_hash": "6bbaebd97a220fd2f8f3f4b424783fd34b65967041bc31bff59eddd0f477b809",
+        "rule_set_hash": "d53d18c23212ea7b6300594bb89bce60218f6eff2b9d628b8cc42d3e79bbd5ab",
+        "descriptor_hash": "e11a95e9573ff3f41a8631f3f8a3a67f605d116eae63d743d9bd334e4a75b3f1"
+      },
+      "parent_revision": null,
+      "commit": {
+        "schema_id": "urn:pigloros:gateway:v1:schema:committed-event-receipt",
+        "timeline_id": "01JC0GATEWAYW90T1ME11NE002",
+        "event_id": "01JC0GATEWAYW9EVENT0000002",
+        "seq": 1,
+        "event_schema_id": "room.revision.v1",
+        "next_cursor": "v1.0505050505050505050505050505050505050505050505050505050505050505.01JC0GATEWAYW90T1ME11NE002.2"
+      }
+    }
+  }
+}

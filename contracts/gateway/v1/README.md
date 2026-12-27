@@ -33,12 +33,12 @@ Every operation has an `operationId` and an `x-pigloros-status`:
 ## Schemas and media types
 
 - Every component schema has a stable `$id` of the form `urn:pigloros:gateway:v1:schema:<name>`.
-  Draft schemas carry `x-pigloros-maturity: draft`. `Session` and every Draft resource read
-  compose the resource envelope (schema ID, resource ID, revision or generation, provenance,
+  Draft schemas carry `x-pigloros-maturity: draft`. `Session` and every Fork, ensemble and Replay
+  resource read compose the resource envelope (schema ID, resource ID, revision or generation, provenance,
   `mode_profile`, `execution_profile` and capability-filtered availability, whose withheld
   reasons are `unknown`, `unauthorized`, `revoked`, `deleted` and `unavailable`). The envelope and
-  the schemas it reaches are frozen with `GET /v1/session`, so every Draft resource
-  composes the frozen envelope.
+  the schemas it reaches are frozen with `GET /v1/session`, so each of them composes the
+  frozen envelope.
 - `GET /v1/session` is served: the acting Principal's own Session, derived by the host
   from its recorded grant, the bound execution mode and the authority evaluator, never from the
   request. It requires the `session.read` grant like any protected operation.
@@ -86,7 +86,10 @@ Every operation has an `operationId` and an `x-pigloros-status`:
   `.read`). Every `persona` participant must be an actor the Principal's grant covers, and
   `governance_ref` must be the host's governance record: the optional `governance_record_id` of
   the Local Principal provisioning document. A room may name only the Plugin of the reviewed host
-  catalogue entry the Gateway ships (`gateway-world-actions` `0.1.0`). Each room is one Timeline,
+  catalogue entry the Gateway ships (`gateway-world-actions` `0.1.0`). The
+  `scenario-room-society` example shows the room a Fork needs, which also names
+  `society-area-a`, `society-area-b` and `society-area-c` `0.1.0`; the Gateway does not ship
+  those Plugins yet and refuses such a room. Each room is one Timeline,
   and the revision's `commit` is its `room.revision.v1` Event. `privacy_export_ref` must name a consent the
   acting Principal holds (the `consent_ref` of its `consent.granted.v1` Event): one it does not
   hold is `403 consent-invalid` and a revoked one `403 revoked`, checked under the operation's
@@ -380,8 +383,9 @@ no route creates an Actuation.
 ## Projection
 
 `GET /v1/timelines/{timeline_id}/projection` (`getProjection`) is served. It folds the committed
-prefix of a root Timeline up to the Projection Cut `at_seq` with a fresh World reducer, on
-demand, and answers one page of the entities of that cut.
+prefix of a root Timeline, or of the caller's own counterfactual Fork, up to the Projection Cut
+`at_seq` with a fresh World reducer, on demand, and answers one page of the entities of that
+cut.
 
 - **Grant and filter.** The operation needs the grant `timeline.projection.read`. A World value
   is shown only when the actor's grant also covers `world.action.v1.submit`; otherwise each
@@ -391,8 +395,10 @@ demand, and answers one page of the entities of that cut.
   (`400 invalid-request` for a malformed `timeline_id`, `at_seq`, `limit` or `cursor`, an unknown
   or repeated query parameter, a cursor of another Timeline, or a cursor whose cut differs from
   `at_seq`); then the authority decision (`401`, `403 unauthorized`, `403 revoked`, `429`,
-  `503`); then one `404 not-found-or-unavailable` for a host Timeline, an unknown Timeline, a Fork
-  and a cut above the Logical Head; `403 deleted` for an erased Timeline; `409
+  `503`); then one `404 not-found-or-unavailable` for a host Timeline, an unknown Timeline, any
+  Fork except the caller's own counterfactual Fork and a cut above the Logical Head; `403
+  deleted` for an erased Timeline; `403 revoked` or `consent-invalid` for a consent of the
+  caller's own counterfactual Fork that no longer holds; `409
   resource-limit-exceeded` for a prefix above `projection_fold_bytes` (not retryable: every later
   cut of that Timeline is refused too); `504` for a fold that exceeds five seconds (retryable);
   then the page. No partial page is ever answered.
@@ -401,27 +407,33 @@ demand, and answers one page of the entities of that cut.
   withheld member and before it would exceed `response_body_bytes`, and its first entry is always
   shown. `next_cursor` is null on the last page; otherwise pass it back as `?cursor=` (with the
   same `at_seq`, if given), which continues the same cut. `state_digest` is the BLAKE3 digest of
-  the last World observation projected for the entity, and `provenance.digest` binds the Timeline,
-  the cut and every entity of the cut, so it equals on every page and under every filter.
-  `generation` is `0`, `execution_profile` is `epf1` `unavailable` (`not-installed`), and
+  the last World observation projected for the entity or, when its value is withheld, of the
+  entity ID alone, and `provenance.digest` binds the Timeline, the cut and every entity of the cut
+  with the `state_digest` served for it, so it equals on every page while the
+  caller's grant is unchanged. `generation` is `0` for a root Timeline and the committed
+  generation for a counterfactual Fork, `execution_profile` is `epf1` `unavailable` (`not-installed`), and
   `mode_profile` is the binding current when the page is computed.
 - **No appender.** Every Timeline the Gateway can write folds to an empty page today, because no
   route appends a World observation.
 
-## Forks, ensembles and Replays (Draft)
+## Forks, ensembles and Replays
 
 `POST /v1/decision-previews/{preview_id}/forks` (`createFork`), `GET /v1/forks/{fork_id}`
 (`getFork`), `POST /v1/decision-previews/{preview_id}/ensembles` (`createEnsemble`),
-`GET /v1/ensembles/{ensemble_id}` (`getEnsemble`), `GET /v1/ensembles/{ensemble_id}/result`
-(`getEnsembleResult`), `POST /v1/replays` (`createReplay`) and `GET /v1/replays/{replay_id}`
-(`getReplay`) are Draft: no router registers them, their schemas are
-`x-pigloros-maturity: draft` and may still change by direct replacement, and no grant of theirs
-authorizes anything yet. Each has its own grant, `fork.create` and `fork.read`,
+`GET /v1/ensembles/{ensemble_id}` (`getEnsemble`) and `GET /v1/ensembles/{ensemble_id}/result`
+(`getEnsembleResult`) are served. `POST /v1/replays` (`createReplay`) and
+`GET /v1/replays/{replay_id}` (`getReplay`) are Draft: no router registers them, their schemas
+are `x-pigloros-maturity: draft` and may still change by direct replacement, and no grant of
+theirs authorizes anything yet. Each operation has its own grant, `fork.create` and `fork.read`,
 `ensemble.create`, `ensemble.read` and `ensemble.result.read`, `replay.create` and
 `replay.read`, with its own resource (`fork`, `fork.status`, ...), so a grant of one operation
 never authorizes another. Every operation is loopback-only. The acting entity is named in
 `x-piglor-actor-entity`, as for a Decision Preview.
 
+- **The release composition.** The current release composition installs no EPF1 and no World
+  composition, so every authorized, well-formed, fresh Fork or ensemble request to a Gateway
+  with a Local erasure composition is `409 incompatible-profile`, and nothing is claimed. Every
+  answer that precedes that step in the admission order is unchanged.
 - **Resources.** A Fork, an ensemble and a Replay are named by their claim Event ID, which the
   `202` receipt returns in `operation_url`. A Fork is a generation-isolated Fork Timeline of the
   preview's factual Timeline at a Tick boundary; the parent is always that Timeline. An ensemble
@@ -513,7 +525,8 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   `complete` are listed and excluded from the statistics. Statistics labelled strict use only
   strict-claim members; the recorded control's replicate 0 of a strict ensemble contributes its
   paired difference under the recorded label only. It reads in the order of the other
-  reads; an ensemble with no result yet is `404`. A reader whose grant no longer covers a World
+  reads; an ensemble with no result yet is `404`, and nothing produces a result yet. A reader
+  whose grant no longer covers a World
   action on the parent Timeline gets no per-member values or per-measure statistics; each
   withheld `measures` member is named in `availability` as `unauthorized`.
 - **Admission.** The request records its claim and answers `202`; a worker creates each Fork
@@ -526,7 +539,9 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   (one `404 not-found-or-unavailable`), the Intervention checks (`422 admission-rejected`), the
   consents (`403 consent-invalid` or `revoked`) and the commit under the quotas (`429`). An exact
   retry re-checks both stored consents and answers `202` with the same bytes. `createReplay` has
-  no erasure-composition check and no Intervention check.
+  no erasure-composition check and no Intervention check. The `bound_inputs` of a Fork or
+  ensemble receipt are `preview`, the preview's `provenance.digest`, `request`, the digest of the
+  stored request, and `execution_profile`.
 - **Profiles.** A Fork or ensemble accepts only the bound mode's `deterministic-*` profile with
   an installed EPF1 (strict tier) and, once installed, the mode's recording profile (recorded
   tier); `replay-v1` folds committed history only and every `live-*` profile is refused, both
@@ -554,7 +569,6 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   `complete` (a verification record was sealed, whatever its `verification_outcome`), `failed` or
   `degraded`. `timeline_id` and `fork_generation` are null until the Fork Timeline and a
   generation exist, and a member stopped after its Fork Timeline exists keeps `timeline_id`.
-  `suffix_digest` is non-null only when `complete`, so no partial suffix is authoritative.
   `failure` is `{code, retryable}` exactly when a member is `failed` or `incomplete`, and a
   Replay's exactly when it is `failed`. `code` is open within v1; the emitted codes are
   `counterfactual-incomplete`, `dependency-graph-incomplete`, `incompatible-profile`,
@@ -585,6 +599,10 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   `input-deleted`, and if the manifest changed for another reason, `input-changed`. A Replay of an
   unsigned human-subject manifest completes with `verification_outcome: invalid-manifest` and
   executes nothing.
+- **The Fork Timeline.** `listEvents` and `getProjection` also serve the caller's own
+  counterfactual Fork Timeline, after the authority decision, the ownership of the claim
+  (`404`), erasure (`403 deleted`) and both stored consents (`403 revoked` or
+  `consent-invalid`). No client can append to it.
 - **Reads.** The order is: a malformed ID (`400`), the authority decision (`401`, `403`, `429`,
   `503`), the claim (`404`, identical for a missing resource and one of another Principal or
   actor), erasure (`410 deleted`, answered only to the subject and before the consent check),
@@ -597,7 +615,10 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   Replay counts one); beyond it the answer is a retryable `429`. The store keeps at most
   `counterfactual_requests_per_store` requests, and a Principal's results root holds at most
   `counterfactual_results_per_actor` Events (one per request plus one per member); each is a
-  permanent `429 resource-limit-exceeded`.
+  permanent `429 resource-limit-exceeded`. A Principal's `counterfactual-results` root Timeline
+  counts against `root_timelines`; a request that cannot open it is a permanent `429`.
+  `events_per_timeline` bounds the Events that clients and the host append. A counterfactual Fork
+  Timeline is bounded by `horizon_ticks` and the EPF1 budgets instead.
 
 ## Erasure
 
@@ -704,20 +725,36 @@ to the TRX1 `export_id`.
   are never retracted.
 - **Subject scope.** The data of the subject is the Timelines an erasure would freeze: every
   Timeline, root or Fork, owned by the acting entity, and every Fork descendant of one of them
-  whatever its owner, and every Preference and OptionSpec revision of the subject. Scenario Rooms,
-  Decision Previews, host Timelines, the actor's Events in other Timelines and Events by others
+  whatever its owner, and every Preference and OptionSpec revision of the subject. Counterfactual
+  Timelines are no `events` member: the actor's `counterfactual-results` root and every
+  counterfactual Fork Timeline. Scenario Rooms, Decision Previews, host Timelines, the computed
+  suffixes of counterfactual Forks, the actor's Events in other Timelines and Events by others
   about the actor are out of scope. An export never discloses a payload byte the served reads
   would not disclose to the same actor: an Event of a subject-controlled type or of another entity
   is a withheld row that keeps only its position, and a Fork descendant of another owner has its
-  owner field closed. The wall time of an unsigned Event is not exported; a signed Event carries
+  owner field closed. The two exceptions are in the `ensemble` member below. The wall time of an
+  unsigned Event is not exported; a signed Event carries
   the signing context its signature covers. A withheld row has no hash, so the store's chain
   cannot be re-verified across it. An `include` of `revisions` pins every Preference and
   `OptionSpec` revision of the acting subject, erased ones included, in key order: a stored
   revision is an `EXR1` member with its content, an erased one a member that keeps only the
   revision's identity and subject and is `structural-only`, so an export that lists an erased
   revision never claims `exact`. No other subject's revision is listed.
+- **Counterfactual requests and results.** An `include` of `ensemble` adds at most one member,
+  after the revisions, when the actor's `counterfactual-results` root exists: an `EXC1` record of
+  that root up to its pinned head. A request content or result record is a disclosed row, also for
+  Forks that never ran; every other Event is a withheld row, with reason 1 for a
+  subject-controlled type and reason 2 for any other. A disclosed row is a form of the stored
+  Event, not its exact bytes: it leaves out every digest over data that stays on the host. It is
+  kept whatever the Event's entity, and it holds what the subject wrote, any Intervention target
+  text included. It also holds the request digest and the provenance items of a result
+  (descriptor hash, parent head and Tick boundary sequences, scheduler seed and Plugin composition
+  hash), which the Fork and ensemble reads do not show. The member counts against the same bounds
+  as the other data members, so an export of `ensemble` can pass `export_read_bytes` while an
+  export of `events` succeeds. No complete access copy is promised: the computed suffixes are not
+  exported.
 - **Admission.** A malformed body, an `external_copy_acknowledged` that is not `true`, an
-  `include` outside `events` and `revisions` and a missing or malformed `Idempotency-Key` are
+  `include` outside `events`, `revisions` and `ensemble` and a missing or malformed `Idempotency-Key` are
   `400 invalid-request` before the decision; any `schema_version` number but the integer 1 is
   `400 unsupported-version`. After the decision and the consent check, the same key with another
   request is `409 idempotency-conflict` and an exact retry answers the original `202` bytes, also
@@ -745,8 +782,8 @@ to the TRX1 `export_id`.
   identity), `media_type`, `digest` and `byte_size` (both null exactly when `state` is
   `evidence-missing`), `state`, `replay_claim` and `optionality`. A member without evidence is
   withheld as `/members/<i>/digest`, `<i>` being its position in the page, and a page stops
-  before a 65th withheld entry. The reason is `deleted`, or `unavailable` for the `events`
-  member of a Timeline the store hides for geographic evidence and does not refuse as frozen,
+  before a 65th withheld entry. The reason is `deleted`, or `unavailable` for the `events` or
+  `ensemble` member of a Timeline the store hides for geographic evidence and does not refuse as frozen,
   also when that evidence arrives after the export was created. The export's `replay_claim` is
   the weakest required member's; `state` is `exported`, or `degraded` once a member available at creation is
   `evidence-missing` or `structural-only`. `generation` is the store's redaction generation. An
@@ -772,7 +809,7 @@ to the TRX1 `export_id`.
 - **Mode profiles.** An exported commit written while the store was unbound, and a revision
   erased before the export, contribute no `produced_under_mode_profiles` entry.
 - **Erasure.** An erasure changes no stored record of an export. The next read sees each affected
-  member weaker (a frozen Timeline's `events` member is `evidence-missing`, an erased revision
+  member weaker (a frozen Timeline's `events` or `ensemble` member is `evidence-missing`, an erased revision
   `structural-only`), so the export becomes `degraded`, its claim weakens and its manifest and
   `provenance.digest` change. The export's claim and `getErasure`'s describe different artifacts:
   the erasure's is derived over its own closure, the export's over its members. Member bytes a
@@ -888,8 +925,10 @@ a denial is `503 temporarily-unavailable` instead.
 A mutation that is retry-safe carries an `Idempotency-Key` header of 1 to 128 visible ASCII
 characters (schema `idempotency-key`); every Draft mutation requires one, and of the served
 routes `POST /v1/timelines/{timeline_id}/actions`, `POST /v1/me/consent-revocations`,
-`POST /v1/me/erasures`, `POST /v1/me/exports`, `POST /v1/decision-previews` and
-`POST /v1/decision-previews/{preview_id}/actions` do. A
+`POST /v1/me/erasures`, `POST /v1/me/exports`, `POST /v1/decision-previews`,
+`POST /v1/decision-previews/{preview_id}/actions`,
+`POST /v1/decision-previews/{preview_id}/forks` and
+`POST /v1/decision-previews/{preview_id}/ensembles` do. A
 consent revocation is monotonic: revoking a revoked consent returns its original revocation
 (`200`) whatever its key, and the revocation Event records the key (with the Principal and the
 acting entity), so reusing it for another consent is `409 idempotency-conflict`, also after a
@@ -918,6 +957,8 @@ Only an Event with a Timeline sequence is a commit receipt.
   generation, with its own rules (see *Subject exports*).
 - A page is at most 1 MiB and may hold fewer than `limit` Events. Continue until
   `next_from_seq` is null.
+- Some Events are never listed, so a page may skip sequence numbers: among them are the
+  checkpoint Events (`counterfactual.checkpoint`) of a counterfactual Fork.
 
 `GET /v1/timelines/{timeline_id}/projection` pages by entity: its `next_cursor` (schema
 `PageCursor`, `p1.<timeline_id>.<at_seq>.<last_entity_id>`) is null only on the last page, is
@@ -948,7 +989,8 @@ window is enforced by the Gateway contract checks in CI.
    identifier open so a later family stays within v1. A profile in the set is served only once
    its EPF1 is installed. The current release composition has no installed EPF1, so fresh
    Decision Preview requests return `409 incompatible-profile` in both modes, as does every
-   authorized, well-formed simulated action, because no World composition is installed.
+   authorized, well-formed simulated action, because no World composition is installed. A fresh
+   Fork or ensemble request is `409 incompatible-profile` too.
 4. **Unknown members are handled as each schema declares.** An open request object (no
    `additionalProperties: false`) ignores unknown members; a closed one rejects them. A
    schema-less value such as `EventView.payload` is preserved verbatim. Response schemas are

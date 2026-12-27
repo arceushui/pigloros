@@ -399,6 +399,10 @@ impl GatewayOperationV1 {
     /// resource, so a grant of either ensemble operation never authorizes the
     /// other.
     pub const READ_ENSEMBLE: Self = Self::new("ensemble.read", "ensemble.status", "read", "read");
+    /// `GET /v1/ensembles/{ensemble_id}/result`: read one ensemble's result.
+    /// Its own resource, so observing an ensemble never authorizes its result.
+    pub const READ_ENSEMBLE_RESULT: Self =
+        Self::new("ensemble.result.read", "ensemble.result", "read", "read");
     /// `POST /v1/replays`: admit one Replay of an own Subject Export.
     pub const CREATE_REPLAY: Self = Self::new("replay.create", "replay", "create", "operation");
     /// `GET /v1/replays/{replay_id}`: observe one Replay. Its own resource,
@@ -412,6 +416,7 @@ impl GatewayOperationV1 {
         Self::READ_DECISION_PREVIEW,
         Self::CREATE_ENSEMBLE,
         Self::READ_ENSEMBLE,
+        Self::READ_ENSEMBLE_RESULT,
         Self::READ_ERASURE,
         Self::REQUEST_ERASURE,
         Self::CREATE_EXPORT,
@@ -2758,6 +2763,11 @@ mod tests {
                 GatewayOperationV1::READ_ENSEMBLE,
                 "ensemble.read",
                 "ensemble.status",
+            ),
+            (
+                GatewayOperationV1::READ_ENSEMBLE_RESULT,
+                "ensemble.result.read",
+                "ensemble.result",
             ),
             (GatewayOperationV1::CREATE_REPLAY, "replay.create", "replay"),
             (
