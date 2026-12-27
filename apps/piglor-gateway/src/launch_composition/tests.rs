@@ -718,7 +718,7 @@ impl Accepted {
     /// A latched Gateway answers nothing, and neither an erased factual
     /// Timeline nor a revoked preview consent answers a retry.
     async fn assert_retries_withheld(&self) -> TestResult {
-        let gateway = &self.gateway;
+        let Self { gateway, .. } = self;
         gateway.action_readiness.set_ready(false);
         for (key, attempt) in [("s-1", (1, 0)), ("s-2", (2, 1))] {
             assert_eq!(
