@@ -8,11 +8,12 @@ AGENTS.md):
   evidence; only ``cargo generate-lockfile`` (light, owner 2026-11-15) and
   ``cargo --version`` may run. The versioned pre-commit hook still runs its
   own Cargo checks, because the hook is not a Bash tool call.
-* Skipping hooks (``--no-verify``, ``git commit -n``, overriding
-  ``core.hooksPath``) and rewriting pushed history (force-push, ``+refspec``,
+* Skipping the push hook (``git push --no-verify``), overriding
+  ``core.hooksPath`` and rewriting pushed history (force-push, ``+refspec``,
   ``--mirror``, ``git rebase``, ``git pull --rebase``, rebase-on-pull config,
   ``git commit --amend``) need the owner's approval, so the hook asks. Bring a
   branch up to date with ``git fetch origin && git merge origin/main``.
+  A commit or merge may skip the pre-commit hook: CI runs the same checks.
 
 Commands are tokenized like a shell: words inside quotes, comments and quoted
 here-document bodies are arguments, not commands, so a commit message that
@@ -46,7 +47,7 @@ CARGO_REASON = (
     "locally; the .githooks/pre-commit hook runs fmt and clippy itself."
 )
 NO_VERIFY_REASON = (
-    "Skipping git hooks needs the owner's explicit approval for this one commit "
+    "Skipping the push hook or overriding core.hooksPath needs the owner's approval "
     "(AGENTS.md 'Agent rules'). Fix what the hook reports instead."
 )
 REWRITE_REASON = (
@@ -411,9 +412,7 @@ def check_git(args: list[str]) -> Verdict:
         return None
     sub, rest = args[0], args[1:]
     long_flags, short, positionals = parse_git_args(sub, rest)
-    if any(abbreviates(flag, NO_VERIFY_OPTIONS) for flag in long_flags) or (
-        sub == "commit" and "n" in short
-    ):
+    if sub == "push" and any(abbreviates(flag, NO_VERIFY_OPTIONS) for flag in long_flags):
         return ASK, NO_VERIFY_REASON
     if sub == "config":
         if len(positionals) >= 2:

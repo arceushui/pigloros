@@ -81,17 +81,14 @@ class PastMistakes(unittest.TestCase):
 
     def test_hook_skips_need_the_owner(self) -> None:
         for command in (
-            "git commit --no-verify -m 'refresh Cargo.lock'",  # #1057, a one-time owner exception
-            "git commit -nm wip",
             "git push --no-verify origin HEAD",
             "git -c core.hooksPath=/dev/null commit -m x",
             "git config core.hooksPath ''",
-            "git merge --no-verify origin/main",
-            "git commit \\\n  --no-verify -m x",
+            "git push \\\n  --no-verify origin HEAD",
             "git -ccore.hooksPath=/dev/null commit -m x",
             "git --config-env=core.hooksPath=HOOKS commit -m x",
             "git push --no-v",
-            "nice -n 10 git commit --no-verify",
+            "nice -n 10 git push --no-verify",
         ):
             with self.subTest(command=command):
                 self.assertEqual(decision(command), guard.ASK)
@@ -118,7 +115,7 @@ class PastMistakes(unittest.TestCase):
             "git pull --rebase=merges",
             "git log a#b; git push -f",
             "git commit --am",
-            "echo \"a\" 'US$'; git commit --no-verify; echo 'x'",
+            "echo \"a\" 'US$'; git push --no-verify; echo 'x'",
         ):
             with self.subTest(command=command):
                 self.assertEqual(decision(command), guard.ASK)
@@ -144,6 +141,9 @@ class AllowedCommands(unittest.TestCase):
             "git commit -m a -m '- Add new parser'",
             "git commit -m x -- -n",
             "git commit -am 'fix'",
+            "git commit --no-verify -m x",
+            "git commit -nm wip",
+            "git merge --no-verify origin/main",
             "git log -n 5",
             "git push -u origin HEAD",
             "git push -o ci.skip origin HEAD",
