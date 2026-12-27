@@ -2311,17 +2311,22 @@ impl From<executor::StoreExecutorError> for GatewayError {
     }
 }
 
-impl executor::ActionCommandError {
-    /// The Gateway error of this failed action command, where a Timeline
-    /// holds at most `maximum` Events.
-    fn into_gateway_error(self, maximum: u64) -> GatewayError {
+fn action_command_error(error: executor::ActionCommandError, maximum: u64) -> GatewayError {
+    match error {
+        executor::ActionCommandError::Executor(error) => error.into(),
+        executor::ActionCommandError::Authorization(error) => map_authorization_error(&error),
+        executor::ActionCommandError::Admission(error) => human_admission_failure(error, maximum),
+        executor::ActionCommandError::Unadmitted(reason) => reason.gateway_error(),
+    }
+}
+
+impl executor::UnadmittedActionV1 {
+    /// The Gateway error that answers the refused command.
+    const fn gateway_error(self) -> GatewayError {
         match self {
-            Self::Executor(error) => error.into(),
-            Self::Authorization(error) => map_authorization_error(&error),
-            Self::Admission(error) => human_admission_failure(error, maximum),
             Self::LiveRowRefused => GatewayError::IncompatibleProfile,
             #[cfg(test)]
-            Self::AdmissionUnavailable => GatewayError::ActionAuthorizationUnavailable,
+            Self::NoAdmissionPort => GatewayError::ActionAuthorizationUnavailable,
         }
     }
 }
@@ -4048,7 +4053,7 @@ impl Gateway {
             Err(executor::ActionCommandError::Authorization(error)) => {
                 Err(self.authorization_failure(authorization, error).await)
             }
-            Err(error) => Err(error.into_gateway_error(maximum)),
+            Err(error) => Err(action_command_error(error, maximum)),
         }
     }
 

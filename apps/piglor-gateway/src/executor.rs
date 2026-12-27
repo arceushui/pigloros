@@ -1037,13 +1037,19 @@ pub(crate) enum ActionCommandError {
     Executor(StoreExecutorError),
     Authorization(GatewayAuthorizationError),
     Admission(HumanActionAdmissionErrorV1),
+    Unadmitted(UnadmittedActionV1),
+}
+
+/// Why a command is refused before any admission.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum UnadmittedActionV1 {
     /// The current trust policy refuses the route's live row and the request
     /// is no exact retry.
     LiveRowRefused,
     /// A test store has no host-owned admission port, so no human action can
     /// commit through it.
     #[cfg(test)]
-    AdmissionUnavailable,
+    NoAdmissionPort,
 }
 
 impl ActionCommandError {
@@ -3860,7 +3866,9 @@ fn execute_admit_action_command(
         // instead of offering an append path outside host admission.
         #[cfg(test)]
         ExecutorStore::Generic(_) | ExecutorStore::Gateway(_) => {
-            drop(reply.send(Err(ActionCommandError::AdmissionUnavailable)));
+            drop(reply.send(Err(ActionCommandError::Unadmitted(
+                UnadmittedActionV1::NoAdmissionPort,
+            ))));
         }
     }
 }
@@ -3971,8 +3979,11 @@ fn refused_row_action(
     decision: &GatewayAuthorizationDecision,
 ) -> Result<AdmittedAction, ActionCommandError> {
     let request = (context.timeline, context.proposal, context.attempt);
-    simulated_action::retained_retry(sender, decision, request)
-        .and_then(|retained| retained.ok_or(ActionCommandError::LiveRowRefused))
+    simulated_action::retained_retry(sender, decision, request).and_then(|retained| {
+        retained.ok_or(ActionCommandError::Unadmitted(
+            UnadmittedActionV1::LiveRowRefused,
+        ))
+    })
 }
 
 /// Prove the Timeline's erasure fence admits the action before the authority
@@ -4407,7 +4418,9 @@ mod tests {
             execute_admit_action_command(&mut state, &context, reply);
             assert!(matches!(
                 result.blocking_recv().test_ok()?,
-                Err(ActionCommandError::AdmissionUnavailable)
+                Err(ActionCommandError::Unadmitted(
+                    UnadmittedActionV1::NoAdmissionPort
+                ))
             ));
         }
         Ok(())

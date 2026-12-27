@@ -56,6 +56,7 @@ use super::{
     decision_preview::{is_claim, owned_claim, preview_is_committed, scan, PreviewQuotaV1},
     host_action_error, reauthorize_action, with_host_action_fence, ActionAttemptRequest,
     ActionCommandContext, ActionCommandError, AuthorizedActionContext, StoreExecutorError,
+    UnadmittedActionV1,
 };
 
 /// The most Events one backwards chunk of the last-action scan reads.
@@ -507,7 +508,7 @@ fn fresh_action(
 const fn require_live_row(refused: bool) -> CommitResult<()> {
     if refused {
         Err(SimulatedCommitErrorV1::Action(
-            ActionCommandError::LiveRowRefused,
+            ActionCommandError::Unadmitted(UnadmittedActionV1::LiveRowRefused),
         ))
     } else {
         Ok(())

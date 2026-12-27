@@ -869,26 +869,32 @@ fn every_not_admitted_outcome_maps_to_a_stable_gateway_error() {
         ),
     ];
     for (outcome, expected) in cases {
-        let error = executor::ActionCommandError::Admission(
-            pos_runtime::HumanActionAdmissionErrorV1::NotAdmitted(Box::new(outcome)),
-        )
-        .into_gateway_error(7);
+        let error = crate::action_command_error(
+            executor::ActionCommandError::Admission(
+                pos_runtime::HumanActionAdmissionErrorV1::NotAdmitted(Box::new(outcome)),
+            ),
+            7,
+        );
         assert!(error.to_string().contains(expected), "{error}");
     }
     assert!(matches!(
-        executor::ActionCommandError::Admission(
-            pos_runtime::HumanActionAdmissionErrorV1::IdempotencyConflict
-        )
-        .into_gateway_error(7),
+        crate::action_command_error(
+            executor::ActionCommandError::Admission(
+                pos_runtime::HumanActionAdmissionErrorV1::IdempotencyConflict
+            ),
+            7
+        ),
         GatewayError::IngressConflict
     ));
     assert!(matches!(
-        executor::ActionCommandError::Admission(
-            pos_runtime::HumanActionAdmissionErrorV1::Contract(
-                pos_core::PipelineContractErrorV1::EmptyBatch
-            )
-        )
-        .into_gateway_error(7),
+        crate::action_command_error(
+            executor::ActionCommandError::Admission(
+                pos_runtime::HumanActionAdmissionErrorV1::Contract(
+                    pos_core::PipelineContractErrorV1::EmptyBatch
+                )
+            ),
+            7
+        ),
         GatewayError::ActionRejected(_)
     ));
     // A host derivation fault is unavailable, never a domain rejection.
@@ -897,14 +903,18 @@ fn every_not_admitted_outcome_maps_to_a_stable_gateway_error() {
     );
     assert!(host_fault.to_string().contains("host admission inputs"));
     assert!(matches!(
-        executor::ActionCommandError::Admission(host_fault).into_gateway_error(7),
+        crate::action_command_error(executor::ActionCommandError::Admission(host_fault), 7),
         GatewayError::ActionAdmissionUnavailable
     ));
     assert!(matches!(
-        executor::ActionCommandError::Admission(pos_runtime::HumanActionAdmissionErrorV1::Store(
-            pos_core::CoreError::StorageOutcomeUnknown("lost".to_owned())
-        ))
-        .into_gateway_error(7),
+        crate::action_command_error(
+            executor::ActionCommandError::Admission(
+                pos_runtime::HumanActionAdmissionErrorV1::Store(
+                    pos_core::CoreError::StorageOutcomeUnknown("lost".to_owned())
+                )
+            ),
+            7
+        ),
         GatewayError::Store(pos_core::CoreError::StorageOutcomeUnknown(_))
     ));
 }
@@ -916,7 +926,7 @@ fn an_exhausted_dependency_set_is_a_permanent_limit() {
     );
     assert!(error.to_string().contains("exhausted"), "{error}");
     assert!(matches!(
-        executor::ActionCommandError::Admission(error).into_gateway_error(7),
+        crate::action_command_error(executor::ActionCommandError::Admission(error), 7),
         GatewayError::DependencySetExhausted
     ));
 }
@@ -927,7 +937,7 @@ fn any_other_dependency_declaration_fault_is_unavailable() {
         pos_core::FactualDependencyErrorV1::UnresolvedInput,
     );
     assert!(matches!(
-        executor::ActionCommandError::Admission(error).into_gateway_error(7),
+        crate::action_command_error(executor::ActionCommandError::Admission(error), 7),
         GatewayError::ActionAdmissionUnavailable
     ));
 }
@@ -935,8 +945,9 @@ fn any_other_dependency_declaration_fault_is_unavailable() {
 #[test]
 fn every_authorization_failure_maps_to_a_stable_gateway_error() {
     use crate::GatewayAuthorizationError as Failure;
-    let mapped =
-        |failure| executor::ActionCommandError::Authorization(failure).into_gateway_error(7);
+    let mapped = |failure| {
+        crate::action_command_error(executor::ActionCommandError::Authorization(failure), 7)
+    };
     assert!(matches!(
         mapped(Failure::AuthenticationUnavailable),
         GatewayError::AuthorizationUnavailable
