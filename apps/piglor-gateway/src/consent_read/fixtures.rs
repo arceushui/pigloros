@@ -11,6 +11,7 @@ use pos_core::{
 use pos_crypto::{
     consent_grant::{
         consent_policy_public_header, consent_purpose_plaintext, ConsentGrantPayloadV1,
+        ConsentPurposeCiphertextV1,
     },
     key_roles::{sign_timeline_event_for_registered_role, SigningKeyMaterial},
     subject_ciphertext::SubjectCiphertextV1,
@@ -237,7 +238,8 @@ fn grant_ciphertext(
 pub(crate) fn grant_payload(policy: ConsentGrantPolicyV1) -> TestResult<Vec<u8>> {
     let subkey = grant_subkey(policy.subject_id)?;
     let ciphertext = grant_ciphertext(&subkey, &policy)?;
-    let grant = ConsentGrantPayloadV1::new(policy, ciphertext)?;
+    let purpose = ConsentPurposeCiphertextV1::Owner(ciphertext);
+    let grant = ConsentGrantPayloadV1::new(policy, purpose)?;
     Ok(grant.as_bytes().to_vec())
 }
 

@@ -18,7 +18,7 @@ use pos_core::{
 };
 use pos_crypto::consent_grant::{
     consent_policy_public_header, consent_purpose_digest, consent_purpose_plaintext,
-    ConsentGrantPayloadV1,
+    ConsentGrantPayloadV1, ConsentPurposeCiphertextV1,
 };
 use pos_crypto::key_roles::{sign_timeline_event_for_registered_role, SigningKeyMaterial};
 use pos_crypto::signing::generate_keypair;
@@ -192,7 +192,10 @@ fn grant_payload(
             .and_then(|header| {
                 SubjectCiphertextV1::encrypt(&subkey, 1, &context, &header, "purpose", purpose).ok()
             })
-            .and_then(|ciphertext| ConsentGrantPayloadV1::new(policy, ciphertext).ok())
+            .and_then(|ciphertext| {
+                let purpose = ConsentPurposeCiphertextV1::Owner(ciphertext);
+                ConsentGrantPayloadV1::new(policy, purpose).ok()
+            })
             .map(|grant| grant.as_bytes().to_vec())
     })
 }
