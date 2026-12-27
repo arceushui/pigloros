@@ -369,7 +369,7 @@ async fn submit_unlogged(
     request: LocalErasureRequestV1,
 ) -> Result<Result<LocalErasureAdmittedV1, LocalErasureSubmitErrorV1>, StoreExecutorError> {
     #[cfg(target_os = "linux")]
-    if gateway.logged_with_another_class(&request) {
+    if gateway.logged_with_another_class(&request).await {
         let conflict = pos_core::ErasureHostErrorV1::Conflict;
         return Ok(Err(LocalErasureSubmitErrorV1::Host(conflict)));
     }

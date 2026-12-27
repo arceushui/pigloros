@@ -6,7 +6,8 @@ use std::fs::{self, Permissions};
 use std::num::NonZeroU64;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::{
@@ -16,10 +17,12 @@ use axum::{
 };
 use piglor_ledger::LedgerView;
 use pos_core::{
-    EntityId, ErasureInventoryPersistencePortV1 as _, EventId, Hash, ResidentDestructionReasonV1,
-    ResidentEndCauseV1, ResidentHolderV1, ResidentKeyFilePortV1 as _, ResidentKeyRemovalErrorV1,
-    ResidentKeyStateV1, ResidentKeyStorePortV1 as _, ResidentNotedFileV1,
-    ResidentPersonDestructionV1, ResidentPersonKeyRemovalV1, ResidentRoleV1, TimelineId, WallTime,
+    EntityId, ErasureInventoryPersistencePortV1 as _, ErasureReferenceV1, EventId, Hash,
+    ResidentDestructionReasonV1, ResidentEndCauseV1, ResidentErasureClassV1,
+    ResidentErasureIdentityV1, ResidentFileNoteV1, ResidentHolderV1, ResidentKeyFilePortV1 as _,
+    ResidentKeyRemovalErrorV1, ResidentKeyStateV1, ResidentKeyStorePortV1 as _,
+    ResidentNotedFileV1, ResidentPersonDestructionV1, ResidentPersonKeyRemovalV1, ResidentRoleV1,
+    TimelineId, WallTime,
 };
 use pos_crypto::resident::key_file::{ResidentDeletionV1, ResidentKeyFileV1, ResidentLogEntryV1};
 use pos_crypto::resident::keys::ResidentRecoveryPairV1;
@@ -40,10 +43,13 @@ use zeroize::Zeroizing;
 
 use super::gate::open_while_repeating;
 use super::start::{
-    announce, change_person_row, key_config, left_line, open_waiting, read_key_file, record_line,
-    refuse_permission_ends,
+    announce, change_person_row, in_host_store, key_config, left_line, open_waiting, read_key_file,
+    record_line, refuse_permission_ends,
 };
-use super::task::{in_executor, keep_resident_keys, number_noted_for, refusal_of};
+use super::task::{
+    detached, in_executor, keep_resident_keys, number_noted_for, refusal_of, PlaceJobV1,
+    ResidentPlaceRunnerV1,
+};
 use super::{
     prepare_resident_serve, refused_keys, removal_error, RefusedKeyV1, ResidentKeysV1,
     ResidentPathsV1, ResidentPersonKeyErrorV1, ResidentServeErrorV1,
@@ -52,7 +58,7 @@ use crate::authorization::GatewayOperationV1;
 use crate::http::{router, spectator_router, AppState};
 use crate::local_erasure_composition::tests::{actor, erasure_world_granting, other_actor, World};
 use crate::local_erasure_composition::{
-    LocalErasureDriverTaskV1, LocalErasureServeV1, LocalErasureTriggerV1,
+    LocalErasureDriverTaskV1, LocalErasureServeV1, LocalErasureStartV1, LocalErasureTriggerV1,
 };
 use crate::local_erasure_signing_fixture::{TestResult, SIGNER_SEED};
 use crate::local_fork_service::tests::{
@@ -236,6 +242,33 @@ impl Host {
             .any(|entry| entry.key.id() == key_id))
     }
 
+    /// Append `deletion` to the key file's log, under the file's number.
+    fn log(&self, deletion: ResidentDeletionV1) -> TestResult {
+        let mut file = self.key_file()?;
+        file.shared.log.push(ResidentLogEntryV1 {
+            number: file.shared.number,
+            time: WallTime::now(),
+            deletion,
+        });
+        fs::write(self.key_file_path(), file.seal(&KEY)?)?;
+        Ok(())
+    }
+
+    /// Every row the database holds for the resident keys.
+    fn resident_rows(&self) -> TestResult<Vec<String>> {
+        let database = rusqlite::Connection::open(&self.world.fixture.path)?;
+        let mut statement = database.prepare("SELECT * FROM resident_records ORDER BY 1, 2")?;
+        let columns = statement.column_count();
+        let rows = statement.query_map([], |row| {
+            (0..columns)
+                .map(|column| row.get_ref(column).map(|value| format!("{value:?}")))
+                .collect::<Result<Vec<_>, _>>()
+                .map(|values| values.join(","))
+        })?;
+        let read = rows.collect::<Result<Vec<_>, _>>()?;
+        Ok(read)
+    }
+
     /// A new unit directory with the erasure credentials, the file key and
     /// `extra`.
     fn credentials(&self, extra: &[(&str, &[u8])]) -> TestResult<std::path::PathBuf> {
@@ -248,15 +281,21 @@ impl Host {
 
     /// Serve this host as `serve --require-local-erasure` does.
     fn serve(&self) -> TestResult<Serving> {
+        self.serve_with(ResidentPlaceRunnerV1::default())
+    }
+
+    /// [`Self::serve`], with the jobs on the second place run by `place`.
+    fn serve_with(&self, place: ResidentPlaceRunnerV1) -> TestResult<Serving> {
         let credentials = self.credentials(&[])?;
         let mut erasure = LocalErasureServeV1::for_serve(Some(self.world.inputs(&credentials)))?
             .naming_second_place(Some(self.place.path()));
         if let Some(source) = erasure.resident.as_mut() {
             source.paths = self.paths();
+            source.place = place;
         }
         let binding = test_binding(GatewayModeProfileIdV1::Local, []);
         let mut host = self.world.host(erasure.composition())?;
-        let started = erasure.start(&mut host).hold_resident_keys(&mut host)?;
+        let started = erasure.hold_resident_keys(&mut host)?.start(&mut host);
         let gateway = local_gateway(host, None, &binding)?;
         let driver = LocalErasureDriverTaskV1::spawn_every(&gateway, started, TICK);
         Ok(Serving {
@@ -353,7 +392,7 @@ struct Serving {
 }
 
 impl Serving {
-    fn keys(&self) -> TestResult<&ResidentKeysV1> {
+    fn keys(&self) -> TestResult<&Arc<ResidentKeysV1>> {
         self.gateway
             .local_erasure_wake
             .get()
@@ -497,6 +536,10 @@ async fn a_refused_key_deletion_stays_pending_until_the_file_is_written() -> Tes
         keys.remove_person_key(&removal),
         Err(ResidentKeyRemovalErrorV1::Unavailable)
     );
+    // The status counts it, as every key that stays.
+    assert!(host
+        .status()
+        .contains("Keys that an erasure can't delete: 1, since"));
     // Neither the file nor the log has this one.
     let unknown = ResidentPersonKeyRemovalV1 {
         key_id: [0x5a; 16],
@@ -600,6 +643,42 @@ async fn an_older_database_closes_the_routes_until_the_erasure_is_repeated() -> 
     serving.stop().await
 }
 
+/// An erasure of a person whom the Local Principal record doesn't name can't
+/// be asked for here. The status shows it, and the routes stay open.
+#[tokio::test]
+async fn a_repeat_that_nobody_here_can_ask_for_keeps_the_routes_open() -> TestResult {
+    let host = Host::new()?;
+    let backup = host.back_up_database()?;
+    let serving = host.serve()?;
+    let receipt = serving.erase("private-subject-data").await?;
+    serving.receipted(&receipt).await?;
+    serving.stop().await?;
+    // The next start logs the erasure, which destroyed no key.
+    host.serve()?.stop().await?;
+    host.put_back(&backup)?;
+    let mut file = host.key_file()?;
+    for logged in &mut file.shared.log {
+        if let ResidentDeletionV1::Erasure { person, .. } = &mut logged.deletion {
+            *person = EntityId::from_ulid(Ulid::from_bytes([0x5e; 16]));
+        }
+    }
+    fs::write(host.key_file_path(), file.seal(&KEY)?)?;
+
+    let serving = host.serve()?;
+    assert_eq!(serving.status_of("/v1/ledger").await?, StatusCode::OK);
+    assert!(host.status().contains("Erasures still to be repeated: 1"));
+    assert!(host
+        .status()
+        .contains("Of those, nobody here can ask for: 1"));
+    // Upkeep, which writes the status after it has looked at the notes,
+    // leaves the routes open too.
+    let status_file = host.paths().status_file;
+    fs::remove_file(&status_file)?;
+    eventually!("the upkeep didn't run", status_file.exists());
+    assert_eq!(serving.status_of("/v1/ledger").await?, StatusCode::OK);
+    serving.stop().await
+}
+
 /// The log names the erasure but not the person's key, as when the key's
 /// entry didn't fit. While the repeated erasure can't delete the key, the
 /// routes stay closed and the status says why.
@@ -692,6 +771,47 @@ async fn the_fork_socket_is_closed_while_an_erasure_has_to_be_repeated() -> Test
     serving.stop().await
 }
 
+/// An erasure that was asked for holds its subject before any key is touched:
+/// the person gets no key, and the key that was taken for them stays ready.
+#[tokio::test]
+async fn a_held_subject_gets_no_person_key() -> TestResult {
+    let host = Host::new()?;
+    let serving = host.serve()?;
+    let keys = serving.keys()?;
+    eventually!("no key was ready", keys.reserve().is_some());
+    let Serving {
+        gateway,
+        driver,
+        app,
+    } = serving;
+    driver.stop().await;
+    // Nothing drives the request now, so it stays open.
+    let serving = Serving {
+        driver: LocalErasureDriverTaskV1::spawn(&gateway, LocalErasureStartV1::default()),
+        gateway,
+        app,
+    };
+    let keys = serving.keys()?;
+    let ready = keys.reserve().ok_or("no key was ready")?;
+    keys.give_back_unless_stored(&serving.gateway.store, ready.0)
+        .await;
+
+    serving.erase("private-subject-data").await?;
+    assert_eq!(
+        serving.gateway.resident_person_key(actor()?).await,
+        Err(ResidentPersonKeyErrorV1::Unavailable)
+    );
+    assert_eq!(keys.reserve(), Some(ready));
+    keys.give_back_unless_stored(&serving.gateway.store, ready.0)
+        .await;
+    // Another subject is free.
+    assert_eq!(
+        serving.gateway.resident_person_key(other_actor()?).await,
+        Ok(ready.0)
+    );
+    serving.stop().await
+}
+
 /// A key is given back only if the store surely holds no row for it.
 #[tokio::test]
 async fn a_reserved_key_is_given_back_only_without_a_row() -> TestResult {
@@ -705,8 +825,12 @@ async fn a_reserved_key_is_given_back_only_without_a_row() -> TestResult {
         .await;
     assert_eq!(keys.reserve(), Some((key_id, digest)));
     // The status goes away before a step on the key file is told.
+    assert_eq!(format!("{keys:?}"), "ResidentKeysV1 { .. }");
+    // The lock keeps the upkeep from writing it again meanwhile.
+    let running = keys.lock();
     keys.remove_status();
     assert!(!host.paths().status_file.exists());
+    drop(running);
 
     let person = actor()?;
     in_executor(&serving.gateway.store, move |rows| {
@@ -718,6 +842,253 @@ async fn a_reserved_key_is_given_back_only_without_a_row() -> TestResult {
     keys.give_back_unless_stored(&serving.gateway.store, key_id)
         .await;
     assert_ne!(keys.reserve().map(|(next, _)| next), Some(key_id));
+    serving.stop().await
+}
+
+/// A start whose deletion log is full keeps what it can't log: the key stays
+/// pending, and the Gateway serves. A key that found no room isn't tried again
+/// before the key file is written.
+#[tokio::test]
+async fn a_start_with_a_full_log_leaves_the_key_pending() -> TestResult {
+    let host = Host::new()?;
+    let serving = host.serve()?;
+    let key_id = serving.person_key(actor()?).await?;
+    // The erasure can't delete the key, so no entry names it.
+    fs::set_permissions(host.state.path(), Permissions::from_mode(0o500))?;
+    serving.erase("private-subject-data").await?;
+    eventually!(
+        "the refused key wasn't reported",
+        host.status()
+            .contains("Keys that an erasure can't delete: 1, since")
+    );
+    serving.stop().await?;
+    fs::set_permissions(host.state.path(), Permissions::from_mode(0o700))?;
+    // One entry so large that no other fits beside it, so the start can't log
+    // the erasure.
+    host.log(ResidentDeletionV1::RetentionEnded {
+        room: actor()?,
+        key_ids: (1..=3_500_000_u32)
+            .map(|index| u128::from(index).to_be_bytes())
+            .collect(),
+    })?;
+
+    // The start check alone: a serving host tries the key again and again.
+    let credentials = host.credentials(&[])?;
+    let mut composed = LocalErasureServeV1::for_serve(Some(host.world.inputs(&credentials)))?;
+    let mut source = composed.resident.take().ok_or("no resident keys")?;
+    source.paths = host.paths();
+    let mut bound = host.world.host(composed.composition())?;
+    let keys = source.hold(&mut bound)?.ok_or("no resident keys")?;
+
+    assert!(!keys.repeating.load(Ordering::Acquire));
+    assert!(host.holds(key_id)?);
+    let row = in_host_store(&mut bound, |store| store.resident_key(key_id))?;
+    assert_eq!(
+        row.map(|row| row.state),
+        Some(ResidentKeyStateV1::DestructionPending)
+    );
+
+    let person = actor()?;
+    let identity = ResidentErasureIdentityV1 {
+        request: ErasureReferenceV1::from_digest([7; 32]),
+        erasure_id: Ulid::from_bytes([7; 16]),
+        person,
+        class: ResidentErasureClassV1::PrivateSubjectData,
+    };
+    let removal = |erasure| ResidentPersonKeyRemovalV1 {
+        key_id,
+        person,
+        erasure,
+    };
+    assert_eq!(
+        keys.remove_person_key(&removal(Some((identity, WallTime::now())))),
+        Err(ResidentKeyRemovalErrorV1::DoesNotFit)
+    );
+    // Until the file is written again, the key is not tried: neither the
+    // status is written nor the log asked.
+    fs::remove_file(host.paths().status_file)?;
+    assert_eq!(
+        keys.remove_person_key(&removal(None)),
+        Err(ResidentKeyRemovalErrorV1::DoesNotFit)
+    );
+    assert!(!host.paths().status_file.exists());
+    Ok(())
+}
+
+/// A log that ends a permission refuses the start before anything is written.
+#[tokio::test]
+async fn a_start_refused_for_an_ended_permission_writes_nothing() -> TestResult {
+    let host = Host::new()?;
+    host.serve()?.stop().await?;
+    host.log(ResidentDeletionV1::PermissionEnded {
+        room: actor()?,
+        person: other_actor()?,
+        key_id: None,
+        grant_timeline: TimelineId::from_ulid(Ulid::from_bytes([3; 16])),
+        grant_event: EventId::from_ulid(Ulid::from_bytes([4; 16])),
+        grant_digest: Hash::from_bytes([5; 32]),
+        cause: ResidentEndCauseV1::Revoked,
+    })?;
+    let sealed = fs::read(host.key_file_path())?;
+    let rows = host.resident_rows()?;
+    assert!(!rows.is_empty());
+
+    let refused = host.serve().err().ok_or("the start was not refused")?;
+    assert_eq!(
+        refused.downcast_ref::<ResidentServeErrorV1>(),
+        Some(&ResidentServeErrorV1::PermissionEnded)
+    );
+    assert_eq!(fs::read(host.key_file_path())?, sealed);
+    assert_eq!(host.resident_rows()?, rows);
+    Ok(())
+}
+
+/// A job that is kept and never run, so it never answers: a disk that hangs.
+fn hang(job: PlaceJobV1) {
+    static HUNG: Mutex<Vec<PlaceJobV1>> = Mutex::new(Vec::new());
+    HUNG.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(job);
+}
+
+/// A second place that hangs at the start is away: the Gateway serves, gives
+/// keys and destroys them all the same.
+#[tokio::test]
+async fn a_start_does_not_wait_for_a_hung_second_place() -> TestResult {
+    let host = Host::new()?;
+    host.back_up()?;
+    let serving = host.serve_with(ResidentPlaceRunnerV1 {
+        run: hang,
+        start_limit: TICK,
+    })?;
+    let key_id = serving.person_key(actor()?).await?;
+    let receipt = serving.erase("private-subject-data").await?;
+    serving.receipted(&receipt).await?;
+    assert!(!host.holds(key_id)?);
+    assert!(host.status().contains("Copy job: out since"));
+    serving.stop().await
+}
+
+/// A copy that hangs while the Gateway serves holds up nothing else: the
+/// repeat is noted as done and the routes open.
+#[tokio::test]
+async fn a_hung_copy_does_not_keep_the_town_closed() -> TestResult {
+    static JOBS: AtomicUsize = AtomicUsize::new(0);
+    // The start's look answers, and every later job hangs.
+    fn hang_after_the_start(job: PlaceJobV1) {
+        if JOBS.fetch_add(1, Ordering::SeqCst) == 0 {
+            detached(job);
+        } else {
+            hang(job);
+        }
+    }
+    let host = Host::new()?;
+    host.back_up()?;
+    host.put_back_before_an_erasure().await?;
+    let serving = host.serve_with(ResidentPlaceRunnerV1 {
+        run: hang_after_the_start,
+        start_limit: Duration::from_mins(1),
+    })?;
+    eventually!("no copy was tried", JOBS.load(Ordering::SeqCst) > 1);
+    let again = serving.erase("private-subject-data").await?;
+    serving.receipted(&again).await?;
+    eventually!(
+        "the routes stayed closed",
+        serving.status_of("/v1/ledger").await? == StatusCode::OK
+    );
+    assert!(host.status().contains("Copy job: out since"));
+    serving.stop().await
+}
+
+/// A job on the second place that is lost, as when its thread can't be made,
+/// answers nothing: no copy is written, and it is tried again after a pause.
+#[tokio::test]
+async fn a_lost_copy_job_writes_no_copy() -> TestResult {
+    static JOBS: AtomicUsize = AtomicUsize::new(0);
+    // The two looks answer, and every later job is lost.
+    fn lose_the_later_jobs(job: PlaceJobV1) {
+        if JOBS.fetch_add(1, Ordering::SeqCst) < 2 {
+            detached(job);
+        } else {
+            drop(job);
+        }
+    }
+    let host = Host::new()?;
+    host.back_up()?;
+    let serving = host.serve_with(ResidentPlaceRunnerV1 {
+        run: lose_the_later_jobs,
+        start_limit: Duration::from_mins(1),
+    })?;
+    let keys = Arc::clone(serving.keys()?);
+    eventually!(
+        "the lost copy wasn't counted as failed",
+        keys.lock().holder.status().next_copy_try > Some(WallTime::now())
+    );
+    // A begun copy holds unconfirmed keys back.
+    assert_eq!(
+        serving.gateway.resident_person_key(actor()?).await,
+        Err(ResidentPersonKeyErrorV1::Unavailable)
+    );
+    assert!(!host.place.path().join("resident-keys.v1.copy").exists());
+    serving.stop().await
+}
+
+/// What a store doesn't take is kept for the next wake, and what it doesn't
+/// answer leaves what the status says.
+#[tokio::test]
+async fn a_store_that_answers_nothing_loses_no_note() -> TestResult {
+    let host = Host::new()?;
+    let serving = host.serve()?;
+    let keys = Arc::clone(serving.keys()?);
+    let Serving {
+        gateway,
+        driver,
+        app,
+    } = serving;
+    // Without the upkeep, only this test takes and gives notes.
+    driver.stop().await;
+    // A store without an erasure host runs no step.
+    let bare = Gateway::new(Box::new(MemoryStore::default()));
+    let file_id = keys.lock().file_id;
+    keys.lock().notes = vec![ResidentFileNoteV1 {
+        file: ResidentNotedFileV1 {
+            file_id,
+            number: None,
+        },
+        logged_erasures: Vec::new(),
+        logged_grants: Vec::new(),
+    }];
+    keys.note_files(&bare.store).await;
+    assert_eq!(keys.lock().notes.len(), 1);
+    keys.note_files(&gateway.store).await;
+    assert!(keys.lock().notes.is_empty());
+
+    keys.lock().erasures_refused = Some(ResidentErasureRefusalV1::OperatorClosed);
+    keys.read_admissions(&bare.store).await;
+    assert_eq!(
+        keys.lock().erasures_refused,
+        Some(ResidentErasureRefusalV1::OperatorClosed)
+    );
+    keys.read_admissions(&gateway.store).await;
+    assert_eq!(keys.lock().erasures_refused, None);
+    drop(app);
+    gateway.shutdown().await?;
+    Ok(())
+}
+
+/// A start waits for another holder of the key file, such as the status
+/// command.
+#[tokio::test]
+async fn a_start_waits_for_a_held_key_file() -> TestResult {
+    let host = Host::new()?;
+    let config = || key_config(host.state.path().to_path_buf(), Vec::new(), None);
+    let held = ResidentKeyHolder::open(config(), Zeroizing::new(KEY))?;
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        drop(held);
+    });
+    let serving = host.serve()?;
+    release.join().map_err(|_| "the holding thread panicked")?;
     serving.stop().await
 }
 
@@ -764,6 +1135,48 @@ async fn a_lost_key_file_refuses_the_start() -> TestResult {
     Ok(())
 }
 
+/// A copy at the second place that isn't ours to replace refuses the start,
+/// and stays as it is.
+#[tokio::test]
+async fn a_foreign_copy_refuses_the_start() -> TestResult {
+    let host = Host::new()?;
+    host.back_up()?;
+    let copy = host.place.path().join("resident-keys.v1.copy");
+    fs::write(&copy, b"another")?;
+    fs::set_permissions(&copy, Permissions::from_mode(0o600))?;
+    let refused = host.serve().err().ok_or("the start was not refused")?;
+    assert_eq!(
+        refused.downcast_ref::<ResidentServeErrorV1>(),
+        Some(&ResidentServeErrorV1::Refused(
+            ResidentStartRefusalV1::CopyNotOurs
+        ))
+    );
+    assert_eq!(fs::read(&copy)?, b"another");
+    Ok(())
+}
+
+/// Every refusal of the start check says what the operator can do.
+#[test]
+fn every_refused_start_says_the_next_step() {
+    use ResidentStartRefusalV1 as Refusal;
+
+    for (refusal, next) in [
+        (Refusal::ResidentStoreDamaged, "use another database."),
+        (
+            Refusal::KeyFileLostOrOld,
+            "If a restore was begun, run it again",
+        ),
+        (Refusal::CopyNotOurs, "restore from that copy, or remove it"),
+        (Refusal::DatabaseTooOld, "use a newer database"),
+        (Refusal::UnknownHandedOutKeys(2), "confirm-database"),
+        (Refusal::KeysLost(2), "restore, or start again"),
+    ] {
+        let said = ResidentServeErrorV1::Refused(refusal).to_string();
+        assert!(said.starts_with(&refusal.to_string()), "{said}");
+        assert!(said.contains(next), "{said}");
+    }
+}
+
 #[tokio::test]
 async fn without_local_erasure_a_host_with_resident_keys_refuses_to_serve() -> TestResult {
     let host = Host::new()?;
@@ -793,7 +1206,7 @@ async fn without_local_erasure_a_host_with_resident_keys_refuses_to_serve() -> T
     assert_eq!(prepare_resident_serve(&paths, database, false), required);
 
     rusqlite::Connection::open(&host.world.fixture.path)?.execute(
-        "INSERT INTO resident_records (kind, record_key, record) VALUES (1, x'00', x'ff')",
+        "UPDATE resident_records SET record = x'ff' WHERE kind = 1 AND record_key = x'00'",
         [],
     )?;
     assert_eq!(
@@ -812,7 +1225,10 @@ fn the_key_file_is_read_only_with_its_file_key() -> TestResult {
         let (holder, state) = read_key_file(config, directory)?;
         Ok(holder.is_none() && matches!(state, ResidentFileStateV1::Unreadable))
     };
-    assert!(unreadable(units.path())?);
+    assert_eq!(
+        read_key_file(config, units.path()).err(),
+        Some(ResidentServeErrorV1::NoCredential)
+    );
     credential(units.path(), &[1; 32])?;
     assert!(unreadable(units.path())?);
     let short = private(None)?;
@@ -1000,7 +1416,7 @@ fn the_refused_keys_of_the_status_are_counted_from_the_first() {
             key_id,
             RefusedKeyV1 {
                 since: WallTime::from_micros(since),
-                log_full,
+                no_room_at: log_full.then_some(1),
             },
         );
     }

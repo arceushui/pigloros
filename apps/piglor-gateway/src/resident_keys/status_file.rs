@@ -249,17 +249,23 @@ fn refused_keys_line(refused: Option<ResidentRefusedKeysV1>) -> String {
     let Some(refused) = refused else {
         return "Keys that an erasure can't delete: none".to_owned();
     };
-    let why = if refused.log_full {
-        "the key file's deletion log is full"
+    let (why, remedy) = if refused.log_full {
+        (
+            "the key file's deletion log is full",
+            "They are deleted once old entries are dropped.",
+        )
     } else {
-        "the key file can't be written"
+        (
+            "the key file can't be written",
+            "Make it writable, and they are deleted; restart the Gateway if they stay.",
+        )
     };
     let holds = refused.bundle_until.map_or_else(
         || "has no expiry".to_owned(),
         |until| format!("holds until {}", resident_utc_text(until)),
     );
     format!(
-        "Keys that an erasure can't delete: {}, since {}, because {why}. The erasure bundle can't be replaced meanwhile; the present one {holds}. Revoking the old signer key is the way out.",
+        "Keys that an erasure can't delete: {}, since {}, because {why}. {remedy} The erasure bundle can't be replaced meanwhile; the present one {holds}. Revoking the old signer key unblocks the bundle, but abandons these erasure requests: they never get a receipt.",
         refused.count,
         resident_utc_text(refused.since)
     )

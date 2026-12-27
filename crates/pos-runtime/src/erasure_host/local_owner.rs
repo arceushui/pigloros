@@ -55,8 +55,10 @@ use pos_core::{
     PreparedLocalOwnerEffectV1, ResidentKeyFilePortV1, TimelineId, GATEWAY_REVISION_ERASURE_MAX_V1,
 };
 
-use super::{map_erasure_error, ErasureCommandSenderV1, ErasureHostStore};
-use crate::erasure_authority_view::VIEW_LIST_MAX;
+use super::{
+    map_erasure_error, ErasureCommandSenderV1, ErasureHostStore, LocalErasurePreparationV1,
+};
+use crate::erasure_authority_view::{ErasureAuthorityReadViewV1, VIEW_LIST_MAX};
 
 mod recipient_export;
 
@@ -281,6 +283,55 @@ impl ErasureCommandSenderV1<'_> {
                     |store| Ok(use_store(store.resident_key_store())),
                 )
             })
+    }
+
+    /// Assign `actor` the person key `key_id`, unless an erasure holds the actor's subject.
+    ///
+    /// One command reads the store's highest time, asks the erasure authority
+    /// about the subject and assigns, so no erasure freezes in between.
+    ///
+    /// # Errors
+    /// [`ErasureHostErrorV1::Conflict`] while an erasure holds the subject,
+    /// [`ErasureHostErrorV1::AdapterFailure`] when the store can't be read or
+    /// refuses the assignment, the payload-free error of an authority view
+    /// that cannot be built, and the errors of
+    /// [`Self::with_resident_key_store`].
+    pub fn assign_resident_person_key(
+        &mut self,
+        key_id: [u8; 16],
+        actor: EntityId,
+        material_digest: Hash,
+    ) -> Result<(), ErasureHostErrorV1> {
+        self.with_resident_key_store(|store| store.resident_highest_time())
+            .and_then(|read| read.map_err(|_| ErasureHostErrorV1::AdapterFailure))
+            .and_then(|highest| self.refuse_held_subject(actor).map(|()| highest))
+            .and_then(|highest| {
+                self.with_resident_key_store(|store| {
+                    store.assign_resident_person_key(key_id, actor, material_digest, highest)
+                })
+            })
+            .and_then(|assigned| {
+                assigned
+                    .map(drop)
+                    .map_err(|_| ErasureHostErrorV1::AdapterFailure)
+            })
+    }
+
+    /// `Conflict` while an erasure holds `actor`'s subject. Only a Local
+    /// composition admits an erasure of a Gateway subject.
+    fn refuse_held_subject(&mut self, actor: EntityId) -> Result<(), ErasureHostErrorV1> {
+        self.host
+            .local_submission
+            .as_ref()
+            .map(|binding| binding.preparation.clone())
+            .map_or(Ok(false), |preparation| {
+                self.host.ready_state().and_then(|(_, _, installed)| {
+                    self.with_local_view(installed, |view| {
+                        subject_held(preparation.as_ref(), view, actor)
+                    })
+                })
+            })
+            .and_then(|held| (!held).then_some(()).ok_or(ErasureHostErrorV1::Conflict))
     }
 
     /// [`Self::destroy_key_for_erasure`], which is `None` when the key file
@@ -552,6 +603,19 @@ impl ErasureCommandSenderV1<'_> {
                 self.key_destruction(command, identity)
             })
     }
+}
+
+/// Whether a request of `actor`'s subject holds it on `view`.
+fn subject_held(
+    preparation: &dyn LocalErasurePreparationV1,
+    view: &dyn ErasureAuthorityReadViewV1,
+    actor: EntityId,
+) -> Result<bool, ErasureErrorV1> {
+    preparation.actor_subject(view, actor).map(|subject| {
+        view.verified_requests().into_iter().any(|state| {
+            state.request().subject() == subject && preparation.holds_subject(view, state)
+        })
+    })
 }
 
 /// The commands of the active attempt in `progress` that have no

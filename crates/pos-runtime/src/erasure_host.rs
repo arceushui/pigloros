@@ -215,10 +215,12 @@ impl ErasureVerifiedInventoryQueryV1 for SingleUseVerifiedInventoryQueryV1 {
 
 /// The resident key rows of a host store.
 trait ResidentKeyStoreAccessV1 {
+    #[cfg(target_os = "linux")]
     fn resident_key_store(&mut self) -> &mut dyn pos_core::ResidentKeyStorePortV1;
 }
 
 impl<T: pos_core::ResidentKeyStorePortV1> ResidentKeyStoreAccessV1 for T {
+    #[cfg(target_os = "linux")]
     fn resident_key_store(&mut self) -> &mut dyn pos_core::ResidentKeyStorePortV1 {
         self
     }
@@ -8252,6 +8254,7 @@ mod tests {
     }
 
     impl ResidentKeyStoreAccessV1 for FaultStoreV1 {
+        #[cfg(target_os = "linux")]
         fn resident_key_store(&mut self) -> &mut dyn pos_core::ResidentKeyStorePortV1 {
             &mut self.inner
         }

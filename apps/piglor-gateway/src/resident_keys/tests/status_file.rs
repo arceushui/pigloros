@@ -118,7 +118,7 @@ fn a_status_with_everything_in_it() -> TestResult {
     assert_eq!(
         resident_status_text(&status, ResidentTpmBindingV1::Bound, Some(&running)),
         format!(
-            "Key file number: 9\nConfirmed copy: number 8\nDeletions not yet final: 2\nReceipt, to keep: {receipt}\nIt replaces your earlier ones. If the one you hold is later, keep yours: this key file is old.\nChecking key: {signer}\nCheck code: entered\nReady keys: provenance 1, person data 3\nKey file size: 16 MiB reached, so no key is made\nLast restore: {NOW_TEXT}, of copy number 7, without a receipt. Change the recovery key with change-recovery-key.\nCredential binding: bound to a TPM when it was made\nSecond place: named; last look: it holds the last confirmed copy\nCopy that isn't ours: deletions and new keys held back\nNext copy try: 2027-01-15 08:01:00 UTC\nCopy job: out since {NOW_TEXT}\nErasures still to be repeated: 5\nOf those, nobody here can ask for: 4\nNew erasure requests: refused, because the operator closed admissions. `erasure-admissions open` reopens them.\nKeys that an erasure can't delete: 6, since {NOW_TEXT}, because the key file's deletion log is full. The erasure bundle can't be replaced meanwhile; the present one holds until 2027-01-15 08:01:00 UTC. Revoking the old signer key is the way out."
+            "Key file number: 9\nConfirmed copy: number 8\nDeletions not yet final: 2\nReceipt, to keep: {receipt}\nIt replaces your earlier ones. If the one you hold is later, keep yours: this key file is old.\nChecking key: {signer}\nCheck code: entered\nReady keys: provenance 1, person data 3\nKey file size: 16 MiB reached, so no key is made\nLast restore: {NOW_TEXT}, of copy number 7, without a receipt. Change the recovery key with change-recovery-key.\nCredential binding: bound to a TPM when it was made\nSecond place: named; last look: it holds the last confirmed copy\nCopy that isn't ours: deletions and new keys held back\nNext copy try: 2027-01-15 08:01:00 UTC\nCopy job: out since {NOW_TEXT}\nErasures still to be repeated: 5\nOf those, nobody here can ask for: 4\nNew erasure requests: refused, because the operator closed admissions. `erasure-admissions open` reopens them.\nKeys that an erasure can't delete: 6, since {NOW_TEXT}, because the key file's deletion log is full. They are deleted once old entries are dropped. The erasure bundle can't be replaced meanwhile; the present one holds until 2027-01-15 08:01:00 UTC. Revoking the old signer key unblocks the bundle, but abandons these erasure requests: they never get a receipt."
         )
     );
     Ok(())
@@ -186,7 +186,7 @@ fn each_state_has_its_words() -> TestResult {
     };
     assert_eq!(
         line(&bare(), &stuck, "Keys that")?,
-        format!("Keys that an erasure can't delete: 1, since {NOW_TEXT}, because the key file can't be written. The erasure bundle can't be replaced meanwhile; the present one has no expiry. Revoking the old signer key is the way out.")
+        format!("Keys that an erasure can't delete: 1, since {NOW_TEXT}, because the key file can't be written. Make it writable, and they are deleted; restart the Gateway if they stay. The erasure bundle can't be replaced meanwhile; the present one has no expiry. Revoking the old signer key unblocks the bundle, but abandons these erasure requests: they never get a receipt.")
     );
     let expired = ResidentRunningStatusV1 {
         erasures_refused: Some(ResidentErasureRefusalV1::TrustExpired),

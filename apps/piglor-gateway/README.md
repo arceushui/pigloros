@@ -485,8 +485,9 @@ An erasure destroys the person key first. If the key file refuses, because its d
 or the file can't be written, the rest of the person's data is erased at once and the key deletion is
 tried again until it works. Until then access stays frozen, the request has no receipt, the subject
 can't ask for another erasure or agree to be remembered, and the erasure bundle stays pinned. The
-status says how many keys are stuck, since when, why and until when the bundle holds; revoking the
-old signer key is the way out.
+status says how many keys are stuck, since when, why and until when the bundle holds. If the file
+can't be written, make it writable first, and restart the Gateway if the keys stay. Revoking the old
+signer key only unblocks the bundle: it abandons the stuck request, which never gets a receipt.
 
 After an older database is put back, an erasure that the deletion log names but the database lacks
 has to be run again: until the subject has requested it and the driver has run it, every route but

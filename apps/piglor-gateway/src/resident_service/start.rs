@@ -24,7 +24,7 @@ use pos_store::sqlite::SqliteStore;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-use super::{ResidentKeysV1, ResidentPathsV1, RunningV1};
+use super::{ResidentKeysV1, ResidentPathsV1, ResidentPlaceRunnerV1, RunningV1};
 use crate::resident_keys::{served_file_key, ROLES};
 
 /// How often, and after how long, a key file that another process holds is
@@ -39,16 +39,48 @@ const BUSY_PAUSE: Duration = Duration::from_millis(100);
 pub enum ResidentServeErrorV1 {
     #[error("a host with resident keys serves only with --require-local-erasure")]
     ErasureRequired,
-    #[error("the resident key credential is refused")]
+    #[error("the resident key credential is refused; the key script finds the cause")]
     Credential,
-    #[error(transparent)]
+    #[error(
+        "there is a resident key file, but the unit has no credential for it: check \
+         LoadCredentialEncrypted and the credential file; if a restore was begun, run it again"
+    )]
+    NoCredential,
+    #[error("{0}; {next}", next = next_step(.0))]
     Refused(ResidentStartRefusalV1),
-    #[error("the key file's log ends a permission, which this Gateway can't apply yet")]
+    #[error(
+        "the key file's log ends a permission, which this Gateway can't apply yet; \
+         serve with the newer software that wrote it"
+    )]
     PermissionEnded,
     #[error(transparent)]
     KeyFile(#[from] ResidentKeyErrorV1),
     #[error("the database step of the resident keys failed")]
     Store,
+}
+
+/// What the operator can do about a start that the check refuses.
+const fn next_step(refusal: &ResidentStartRefusalV1) -> &'static str {
+    match refusal {
+        ResidentStartRefusalV1::ResidentStoreDamaged => {
+            "use another database. If the deletion log names a person key wrongly, a restore, \
+             or starting again after moving the key file away, can also help"
+        }
+        ResidentStartRefusalV1::KeyFileLostOrOld => {
+            "restore it, or start again. If a restore was begun, run it again; if one is \
+             refused over this file, move the file away first"
+        }
+        ResidentStartRefusalV1::CopyNotOurs => {
+            "restore from that copy, or remove it from the second place"
+        }
+        ResidentStartRefusalV1::DatabaseTooOld => "use a newer database; nothing else clears this",
+        ResidentStartRefusalV1::UnknownHandedOutKeys(_) => {
+            "put the right database back, or confirm this one with confirm-database"
+        }
+        ResidentStartRefusalV1::KeysLost(_) => {
+            "put the right key file or database back, restore, or start again"
+        }
+    }
 }
 
 /// Get a serve ready for resident keys, before anything is changed.
@@ -124,17 +156,16 @@ pub(super) fn in_host_store<T>(
 pub(super) fn open_waiting(
     config: impl Fn() -> ResidentKeyConfigV1,
     file_key: &Zeroizing<[u8; 32]>,
-    mut tries: u32,
+    tries: u32,
 ) -> Result<ResidentKeyHolder, ResidentKeyErrorV1> {
-    loop {
-        match ResidentKeyHolder::open(config(), file_key.clone()) {
-            Err(ResidentKeyErrorV1::Busy) if tries > 0 => {
-                tries -= 1;
-                std::thread::sleep(BUSY_PAUSE);
-            }
+    let open = || ResidentKeyHolder::open(config(), file_key.clone());
+    for _ in 0..tries {
+        match open() {
+            Err(ResidentKeyErrorV1::Busy) => std::thread::sleep(BUSY_PAUSE),
             opened => return opened,
         }
     }
+    open()
 }
 
 /// What there is of the key file, with its holder if it can be read.
@@ -145,23 +176,33 @@ pub(super) fn read_key_file(
     if !config().key_file_there() {
         return Ok((None, ResidentFileStateV1::Missing));
     }
-    let file_key =
-        served_file_key(credential_directory).map_err(|_| ResidentServeErrorV1::Credential)?;
-    match file_key.map(|file_key| open_waiting(&config, &file_key, BUSY_TRIES)) {
-        Some(Ok(holder)) => {
+    let file_key = served_file_key(credential_directory)
+        .map_err(|_| ResidentServeErrorV1::Credential)?
+        .ok_or(ResidentServeErrorV1::NoCredential)?;
+    match open_waiting(&config, &file_key, BUSY_TRIES) {
+        Ok(holder) => {
             let state = ResidentFileStateV1::Read(holder.facts());
             Ok((Some(holder), state))
         }
-        Some(Err(ResidentKeyErrorV1::Busy)) => Err(ResidentKeyErrorV1::Busy.into()),
-        // Without a credential, or with another, the file can't be read.
-        Some(Err(_)) | None => Ok((None, ResidentFileStateV1::Unreadable)),
+        Err(ResidentKeyErrorV1::Busy) => Err(ResidentKeyErrorV1::Busy.into()),
+        // With another file key, or damaged, the file can't be read.
+        Err(_) => Ok((None, ResidentFileStateV1::Unreadable)),
     }
 }
 
-/// What the second place holds, for a key file with a backup.
-fn look(holder: &mut ResidentKeyHolder) -> Result<ResidentPlaceAnswerV1, ResidentKeyErrorV1> {
-    let look = holder.begin_look(WallTime::now())?.run();
-    holder.take_look(&look).map(|()| look.answer())
+/// What the second place holds, for a key file with a backup. A place that
+/// doesn't answer in time is away.
+fn look(
+    holder: &mut ResidentKeyHolder,
+    place: ResidentPlaceRunnerV1,
+) -> Result<ResidentPlaceAnswerV1, ResidentKeyErrorV1> {
+    holder.begin_look(WallTime::now()).and_then(|job| {
+        place
+            .waited(move || job.run())
+            .map_or(Ok(ResidentPlaceAnswerV1::Away), |look| {
+                holder.take_look(&look).map(|()| look.answer())
+            })
+    })
 }
 
 /// Refuse a log that ends a permission, which can't be revoked again yet.
@@ -203,6 +244,7 @@ pub(crate) struct ResidentSourceV1 {
     pub(crate) credential_directory: PathBuf,
     pub(crate) second_place: Option<PathBuf>,
     pub(crate) bundle_expiry: u64,
+    pub(crate) place: ResidentPlaceRunnerV1,
 }
 
 impl ResidentSourceV1 {
@@ -222,7 +264,11 @@ impl ResidentSourceV1 {
         };
         let (mut holder, file) = read_key_file(config, &self.credential_directory)?;
         let backup = matches!(&file, ResidentFileStateV1::Read(facts) if facts.backup);
-        let answer = holder.as_mut().filter(|_| backup).map(look).transpose()?;
+        let answer = holder
+            .as_mut()
+            .filter(|_| backup)
+            .map(|holder| look(holder, self.place))
+            .transpose()?;
         let query = resident_start_query(
             ResidentHolderV1::Gateway,
             &file,
@@ -237,7 +283,12 @@ impl ResidentSourceV1 {
         refuse_permission_ends(&file)?;
         let (running, record) = apply_plan(host, holder, plan, &facts.repeats)?;
         announce(&mut io::stderr().lock(), record.map(record_line));
-        let keys = Arc::new(ResidentKeysV1::new(running, self.paths, self.bundle_expiry));
+        let keys = Arc::new(ResidentKeysV1::new(
+            running,
+            self.paths,
+            self.bundle_expiry,
+            self.place,
+        ));
         host.bind_resident_key_file(keys.clone());
         keys.write_status(&keys.lock());
         Ok(Some(keys))

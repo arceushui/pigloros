@@ -47,7 +47,7 @@
 //! command and holds every other Gateway command for its duration.
 //!
 //! A host with resident keys starts them on the bound host
-//! ([`LocalErasureStartV1::hold_resident_keys`]), and their upkeep runs beside
+//! ([`LocalErasureServeV1::hold_resident_keys`]), and their upkeep runs beside
 //! the driver.
 
 use std::{
@@ -80,7 +80,8 @@ use tokio::{sync::Notify, task::JoinHandle, time::MissedTickBehavior};
 use crate::executor::{StoreExecutor, WeakStoreExecutor};
 use crate::local_erasure_provision::{signer_material, LOCAL_ERASURE_SIGNER_CREDENTIAL_NAME};
 use crate::resident_service::{
-    keep_resident_keys, ResidentKeysV1, ResidentPathsV1, ResidentServeErrorV1, ResidentSourceV1,
+    keep_resident_keys, ResidentKeysV1, ResidentPathsV1, ResidentPlaceRunnerV1,
+    ResidentServeErrorV1, ResidentSourceV1,
 };
 use crate::Gateway;
 
@@ -197,6 +198,7 @@ fn resident_source(inputs: &LocalErasureServeInputsV1<'_>, bundle: &[u8]) -> Res
         second_place: None,
         bundle_expiry: LocalErasureBundleV1::from_canonical_cbor(bundle)
             .map_or(0, |bundle| bundle.expiry),
+        place: ResidentPlaceRunnerV1::default(),
     }
 }
 
@@ -257,6 +259,7 @@ pub struct LocalErasureServeV1 {
     composition: ErasureCoordinatorCompositionV1,
     driver: Option<LocalErasureDriverV1>,
     pub(crate) resident: Option<ResidentSourceV1>,
+    keys: Option<Arc<ResidentKeysV1>>,
 }
 
 impl LocalErasureServeV1 {
@@ -268,6 +271,7 @@ impl LocalErasureServeV1 {
             composition: ErasureCoordinatorCompositionV1::closed(),
             driver: None,
             resident: None,
+            keys: None,
         }
     }
 
@@ -306,6 +310,7 @@ impl LocalErasureServeV1 {
                         composition,
                         driver: Some(LocalErasureDriverV1::new(signer)),
                         resident: Some(resident_source(&inputs, &trust.bundle)),
+                        keys: None,
                     })
                 })
         })
@@ -326,34 +331,9 @@ impl LocalErasureServeV1 {
         &self.composition
     }
 
-    /// After the host is recovered and bound, run the Local startup sweep
-    /// once and announce its count on standard error; a closed composition
-    /// runs none.
-    #[must_use]
-    pub fn start(self, host: &mut ErasureExecutionHostV1) -> LocalErasureStartV1 {
-        LocalErasureStartV1 {
-            started: self.driver.map(|driver| {
-                let sweep = LocalErasureDriverV1::sweep(host);
-                announce!("piglor-gateway local erasure startup sweep: {sweep:?}");
-                (driver, sweep)
-            }),
-            source: self.resident,
-            keys: None,
-        }
-    }
-}
-
-/// A started erasure authority: the driver and the startup sweep outcome
-/// of a Local composition, nothing for a closed one.
-#[derive(Default)]
-pub struct LocalErasureStartV1 {
-    started: Option<(LocalErasureDriverV1, LocalErasureSweepV1)>,
-    source: Option<ResidentSourceV1>,
-    keys: Option<Arc<ResidentKeysV1>>,
-}
-
-impl LocalErasureStartV1 {
-    /// Run the start check of the host's resident keys.
+    /// Run the start check of the host's resident keys, once the host is
+    /// recovered and bound and before anything sweeps its store: a refused
+    /// start changes nothing more.
     ///
     /// The host is then given its key file step. A closed composition and a
     /// host without resident keys hold none.
@@ -364,11 +344,36 @@ impl LocalErasureStartV1 {
         mut self,
         host: &mut ErasureExecutionHostV1,
     ) -> Result<Self, ResidentServeErrorV1> {
-        let held = self.source.take().map(|source| source.hold(host));
+        let held = self.resident.take().map(|source| source.hold(host));
         self.keys = held.transpose()?.flatten();
         Ok(self)
     }
 
+    /// After the host is recovered, bound and holds its resident keys, run the
+    /// Local startup sweep once and announce its count on standard error; a
+    /// closed composition runs none.
+    #[must_use]
+    pub fn start(self, host: &mut ErasureExecutionHostV1) -> LocalErasureStartV1 {
+        LocalErasureStartV1 {
+            started: self.driver.map(|driver| {
+                let sweep = LocalErasureDriverV1::sweep(host);
+                announce!("piglor-gateway local erasure startup sweep: {sweep:?}");
+                (driver, sweep)
+            }),
+            keys: self.keys,
+        }
+    }
+}
+
+/// A started erasure authority: the driver and the startup sweep outcome
+/// of a Local composition, nothing for a closed one.
+#[derive(Default)]
+pub struct LocalErasureStartV1 {
+    started: Option<(LocalErasureDriverV1, LocalErasureSweepV1)>,
+    keys: Option<Arc<ResidentKeysV1>>,
+}
+
+impl LocalErasureStartV1 {
     /// The startup sweep outcome, `None` for a closed composition.
     #[must_use]
     pub fn sweep(&self) -> Option<LocalErasureSweepV1> {
@@ -388,8 +393,8 @@ impl LocalErasureTriggerV1 {
     }
 
     /// The resident keys of the Gateway this trigger is bound to.
-    pub(crate) fn resident_keys(&self) -> Option<&ResidentKeysV1> {
-        self.1.as_deref()
+    pub(crate) const fn resident_keys(&self) -> Option<&Arc<ResidentKeysV1>> {
+        self.1.as_ref()
     }
 }
 

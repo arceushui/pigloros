@@ -164,6 +164,8 @@ pub struct ResidentKeyHolder {
     _lock: OwnedFd,
     file_key: Zeroizing<[u8; 32]>,
     content: ResidentKeyFileV1,
+    /// How often the file has been written since it was opened.
+    writes: u64,
     phase: Phase,
     reserved: BTreeSet<[u8; 16]>,
     copies: Copies,
@@ -310,6 +312,7 @@ impl ResidentKeyHolder {
             _lock: lock,
             file_key,
             content,
+            writes: 0,
             phase: Phase::Opened,
             reserved: BTreeSet::new(),
             copies: Copies::default(),
@@ -317,6 +320,21 @@ impl ResidentKeyHolder {
             hook: files::no_hook(),
             written: None,
         }
+    }
+
+    /// The entries of the deletion log, in their order.
+    #[must_use]
+    pub const fn log(&self) -> &[ResidentLogEntryV1] {
+        self.content.shared.log.as_slice()
+    }
+
+    /// How often the file has been written since it was opened.
+    ///
+    /// A change that was refused for its size has room only after another
+    /// write.
+    #[must_use]
+    pub const fn writes(&self) -> u64 {
+        self.writes
     }
 
     /// What the file says, without any key.
@@ -488,23 +506,27 @@ impl ResidentKeyHolder {
     /// [`ResidentKeyErrorV1::Entropy`] and the errors of a write.
     pub fn make_keys(&mut self) -> Result<usize> {
         let leave = self.started()?;
-        let mut next = self.content.clone();
         let roles = if self.copies.foreign() {
             &[][..]
         } else {
             &self.config.roles[..]
         };
-        for &role in roles {
-            if self.unassigned(&next, role).len() <= LOW {
-                for _ in 0..BATCH {
-                    next.shared.keys.push(new_key(role, self.fill)?);
-                }
+        let low: Vec<ResidentRoleV1> = roles
+            .iter()
+            .copied()
+            .filter(|role| self.unassigned(&self.content, *role).len() <= LOW)
+            .collect();
+        // The content is copied only when there is something to add to it.
+        if low.is_empty() {
+            return Ok(0);
+        }
+        let mut next = self.content.clone();
+        for role in low {
+            for _ in 0..BATCH {
+                next.shared.keys.push(new_key(role, self.fill)?);
             }
         }
         let made = next.shared.keys.len() - self.content.shared.keys.len();
-        if made == 0 {
-            return Ok(0);
-        }
         self.commit(next, leave).map(|()| {
             self.copies.due_now();
             made
@@ -839,12 +861,18 @@ impl ResidentKeyHolder {
     fn replace(&mut self, next: ResidentKeyFileV1, bytes: &[u8]) -> Result<()> {
         match self.store(bytes) {
             Ok(()) => {
-                self.content = next;
+                self.take_over(next);
                 Ok(())
             }
             Err(Failed::BeforeRename) => Err(ResidentKeyErrorV1::NotWritten),
             Err(Failed::Unknown) => self.settle(bytes),
         }
+    }
+
+    /// Takes over a content that has just been written.
+    fn take_over(&mut self, content: ResidentKeyFileV1) {
+        self.content = content;
+        self.writes += 1;
     }
 
     /// Settles a write whose outcome is unknown: reads the file, which is the
@@ -858,7 +886,7 @@ impl ResidentKeyHolder {
         );
         let rewritten = read.ok().filter(|(bytes, _)| self.store(bytes).is_ok());
         if let Some((bytes, content)) = rewritten {
-            self.content = content;
+            self.take_over(content);
             (bytes == wanted)
                 .then_some(())
                 .ok_or(ResidentKeyErrorV1::NotWritten)

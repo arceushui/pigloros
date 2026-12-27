@@ -167,9 +167,9 @@ pub async fn serve_managed_local_fork_admission(
     )?;
     let mode = bind_gateway_mode_v1(deployment.profile, deployment.composition, &mut host)?;
     let (erasure, ledger) = erasure
-        .start(&mut host)
         .hold_resident_keys(&mut host)
         .map_err(ServeError::from)
+        .map(|erasure| erasure.start(&mut host))
         .and_then(|erasure| {
             deployment
                 .ledger
@@ -484,11 +484,16 @@ async fn serve_started(
     let socket_path = mode
         .fork_admission_socket()
         .ok_or_else(|| io::Error::other("the bound composition has no Fork-admission socket"));
+    // The driver binds what the listener's repeat gate reads, so it starts
+    // first.
+    let driver = LocalErasureDriverTaskV1::spawn(&gateway, erasure);
     let listener = match socket_path.and_then(|path| start_listener(coordinator, path)) {
         Ok(listener) => listener,
-        Err(error) => return stop_after_bind_failure(&gateway, error).await,
+        Err(error) => {
+            driver.stop().await;
+            return stop_after_bind_failure(&gateway, error).await;
+        }
     };
-    let driver = LocalErasureDriverTaskV1::spawn(&gateway, erasure);
     let maintenance = spawn_receipt_maintenance(&gateway, held);
     announce_listening(tcp.local_addr().unwrap_or(addr));
     let serve_result = axum::serve(tcp, app)
@@ -970,12 +975,12 @@ pub mod tests {
         .map_err(crate::startup::erasure_host_failure)?;
         let mode = bind_gateway_mode_v1(deployment.profile, deployment.composition, &mut host)
             .map_err(io::Error::other)?;
-        let mut erasure = erasure.start(&mut host);
         if held {
             erasure = erasure
                 .hold_resident_keys(&mut host)
                 .map_err(io::Error::other)?;
         }
+        let erasure = erasure.start(&mut host);
         let (gateway, coordinator) =
             open_with_credentials(host, (current_peer_credentials()?, profile), None, &mode)?;
         let listener = start_listener(coordinator, socket)?;

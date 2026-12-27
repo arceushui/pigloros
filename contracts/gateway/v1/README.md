@@ -609,10 +609,13 @@ Each needs its own grant, `erasure.request` (resource `erasure`) or `erasure.rea
 - **What an erasure leaves.** It does not reach the actor's Events in Timelines the actor did not
   create, the actor's Forks of other subjects' Timelines, imported Timelines, Events by others
   about the actor, or the host's consent and authority records. On a host with resident keys the
-  erased person's id also stays in the key file's deletion log, so that putting back an older
-  database does not bring the data back: until 365 days after a confirmed copy of the key file
-  first held the entry, longer while the database has not noted that copy, and counted anew after
-  a restore or when the host starts again with a new key file.
+  erased person's id also goes into the key file's deletion log, so that putting back an older
+  database does not bring the data back. An erasure that deletes a key of the person is written
+  to the log with that deletion. Any other is written at the next start of the Gateway that finds
+  room for it, and until then putting back an older database does not ask for it again. The id
+  stays in the log until 365 days after a confirmed copy of the key file first held the entry,
+  longer while the database has not noted that copy, and counted anew after a restore or when the
+  host starts again with a new key file.
 - **Repeating after an older database.** If the deletion log names an erasure that the database
   put back does not have, every route but `/health` and the two erasure routes answers
   `503 erasure-repeat-required`, after the `Host` and `Origin` check and before the Local

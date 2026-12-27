@@ -129,9 +129,16 @@ again until it works. A full log can keep refusing for a year or more. Until the
 - the erasure bundle can't be replaced by a routine rotation. If the present bundle expires
   meanwhile, new erasures are refused for everyone.
 
-`status` says how many keys are stuck, since when, why and until when the bundle holds. The way out
-is to revoke the old signer key and rotate after a compromise, as
-[the Gateway README](../apps/piglor-gateway/README.md#local-erasure-authority) says.
+`status` says how many keys are stuck, since when, why and until when the bundle holds.
+
+**First mend the cause.** If the file can't be written, make it writable: the Gateway then deletes
+the key and the request gets its receipt. If the key stays, restart the Gateway. A full log takes
+the key once old entries are dropped.
+
+Only if the bundle has to be replaced before that: revoke the old signer key and rotate after a
+compromise, as [the Gateway README](../apps/piglor-gateway/README.md#local-erasure-authority) says.
+**This abandons the stuck request.** It can never be signed again and never gets a receipt. The
+person can then ask for another erasure.
 
 ## The recovery key
 

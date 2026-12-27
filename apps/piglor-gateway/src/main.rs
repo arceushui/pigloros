@@ -1233,14 +1233,16 @@ fn open_bound_host(
         erasure.composition(),
     )?;
     let mode = bind_gateway_mode_v1(request.profile, composition, &mut host)?;
-    let erasure = erasure.start(&mut host);
     #[cfg(target_os = "linux")]
     let held = erasure
         .hold_resident_keys(&mut host)
         .map_err(RunError::from);
     #[cfg(not(target_os = "linux"))]
     let held = Ok::<_, RunError>(erasure);
-    held.map(|erasure| (host, mode, erasure))
+    held.map(|erasure| {
+        let erasure = erasure.start(&mut host);
+        (host, mode, erasure)
+    })
 }
 
 /// ADR-136 §4a: the erasure authority is composed under the store lock and
@@ -2353,7 +2355,7 @@ mod tests {
     fn the_second_place_option_needs_a_path_local_erasure_and_is_given_once(
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let arguments = |rest: &[&str]| -> Vec<String> {
-            ["--require-local-erasure", "gateway.db"]
+            ["--require-local-erasure", "127.0.0.1:0", "gateway.db"]
                 .iter()
                 .chain(rest)
                 .map(ToString::to_string)
@@ -2387,6 +2389,7 @@ mod tests {
             assert_eq!(refused.to_string(), said);
         }
         let without = parse_serve_args(&[
+            "127.0.0.1:0".to_owned(),
             "gateway.db".to_owned(),
             "--resident-second-place".to_owned(),
             "/a".to_owned(),

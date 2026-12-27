@@ -3,7 +3,8 @@
 
 use std::num::NonZeroU64;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
+use std::thread;
 use std::time::Duration;
 
 use pos_core::{
@@ -12,6 +13,8 @@ use pos_core::{
 };
 use pos_resident_keys::{ResidentCopiedV1, ResidentCopyJobV1, ResidentLookJobV1, ResidentLookV1};
 use pos_runtime::LocalErasureSubmitErrorV1;
+use tokio::sync::oneshot;
+use tokio::task::JoinSet;
 use tokio::time::MissedTickBehavior;
 
 use super::start::in_host_store;
@@ -46,9 +49,60 @@ pub(super) fn number_noted_for(
         .and_then(|file| file.number)
 }
 
-/// Run a job away from the async threads and from every lock.
-async fn aside<T: Send + 'static>(job: Option<impl FnOnce() -> T + Send + 'static>) -> Option<T> {
-    tokio::task::spawn_blocking(job?).await.ok()
+/// How long a start waits for the second place.
+const START_LOOK_LIMIT: Duration = Duration::from_secs(30);
+
+/// A job on the second place.
+pub(crate) type PlaceJobV1 = Box<dyn FnOnce() + Send>;
+
+/// How the jobs on the second place run, away from the async threads and from
+/// every lock. Its disk can hang, so nothing waits for a job at shutdown, and
+/// a start waits only so long.
+#[derive(Clone, Copy)]
+pub(crate) struct ResidentPlaceRunnerV1 {
+    pub(crate) run: fn(PlaceJobV1),
+    pub(crate) start_limit: Duration,
+}
+
+impl Default for ResidentPlaceRunnerV1 {
+    fn default() -> Self {
+        Self {
+            run: detached,
+            start_limit: START_LOOK_LIMIT,
+        }
+    }
+}
+
+/// Run `job` on a thread of its own. A thread that can't be made drops it,
+/// which its caller reads as no answer.
+pub(super) fn detached(job: PlaceJobV1) {
+    thread::Builder::new()
+        .name("piglor-resident-place".to_owned())
+        .spawn(job)
+        .ok();
+}
+
+impl ResidentPlaceRunnerV1 {
+    /// What `job` answers within the start's limit.
+    pub(super) fn waited<T: Send + 'static>(
+        self,
+        job: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let (sender, answer) = mpsc::channel();
+        (self.run)(Box::new(move || {
+            sender.send(job()).ok();
+        }));
+        answer.recv_timeout(self.start_limit).ok()
+    }
+
+    /// What `job` answers, however long it takes.
+    async fn aside<T: Send + 'static>(self, job: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        let (sender, answer) = oneshot::channel();
+        (self.run)(Box::new(move || {
+            sender.send(job()).ok();
+        }));
+        answer.await.ok()
+    }
 }
 
 /// Look after the key file at once, on every tick and on every wake, until the
@@ -64,6 +118,7 @@ pub(crate) async fn keep_resident_keys(
     };
     let mut tick = tokio::time::interval(every);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut copying = JoinSet::new();
     loop {
         tokio::select! {
             _instant = tick.tick() => {}
@@ -72,6 +127,12 @@ pub(crate) async fn keep_resident_keys(
         let Some(store) = executor.upgrade().filter(StoreExecutor::is_ready) else {
             break;
         };
+        // A copy has a task of its own, so a second place that hangs stops
+        // nothing else.
+        copying.try_join_next();
+        if copying.is_empty() {
+            copying.spawn(Arc::clone(&keys).copy());
+        }
         keys.look_after(&store).await;
     }
 }
@@ -92,40 +153,57 @@ pub(super) const fn refusal_of(
 }
 
 impl ResidentKeysV1 {
-    async fn look_after(&self, store: &StoreExecutor) {
+    async fn look_after(self: &Arc<Self>, store: &StoreExecutor) {
         self.tidy(store).await;
-        self.copy().await;
         self.note_files(store).await;
         self.end_repeats(store).await;
         self.read_admissions(store).await;
-        self.write_status(&self.lock());
+        self.on_file(|keys| keys.write_status(&keys.lock())).await;
     }
 
     /// Drop the log entries that are due and make the keys that are low.
-    async fn tidy(&self, store: &StoreExecutor) {
+    async fn tidy(self: &Arc<Self>, store: &StoreExecutor) {
         let noted = in_executor(store, |rows| {
             rows.resident_key_files(ResidentHolderV1::Gateway)
         })
         .await
         .unwrap_or_default();
-        let mut running = self.lock();
-        let number = number_noted_for(&noted, running.file_id);
-        // What fails here is tried again at the next wake.
-        running
-            .holder
-            .drop_due_entries(WallTime::now(), number)
-            .ok();
-        running.holder.make_keys().ok();
+        self.on_file(move |keys| {
+            let mut running = keys.lock();
+            let number = number_noted_for(&noted, running.file_id);
+            // What fails here is tried again at the next wake.
+            running
+                .holder
+                .drop_due_entries(WallTime::now(), number)
+                .ok();
+            running.holder.make_keys().ok();
+        })
+        .await;
     }
 
     /// Write and confirm a copy, if one is due.
-    async fn copy(&self) {
-        let look = aside(self.due_look().map(|job| move || job.run())).await;
-        let job = look.and_then(|look| self.take_look(&look));
-        let copied = aside(job.map(|job| move || job.run())).await;
-        if let Some(copied) = copied {
-            self.confirm(&copied);
+    async fn copy(self: Arc<Self>) -> Option<()> {
+        let job = self.due_look()?;
+        let look = self.away(move || job.run()).await?;
+        let job = self.on_file(move |keys| keys.take_look(&look)).await??;
+        let copied = self.away(move || job.run()).await?;
+        self.on_file(move |keys| keys.confirm(&copied)).await
+    }
+
+    /// What a job of a copy answers on the second place.
+    ///
+    /// One that never answers counts as a failed copy, so it is tried again
+    /// after a pause.
+    async fn away<T: Send + 'static>(
+        self: &Arc<Self>,
+        job: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let answer = self.place.aside(job).await;
+        if answer.is_none() {
+            self.on_file(|keys| keys.lock().holder.copy_lost(WallTime::now()))
+                .await;
         }
+        answer
     }
 
     fn due_look(&self) -> Option<ResidentLookJobV1> {
@@ -148,12 +226,15 @@ impl ResidentKeysV1 {
     }
 
     fn confirm(&self, copied: &ResidentCopiedV1) {
-        let mut running = self.lock();
-        let note = running.holder.confirm(copied, WallTime::now()).ok();
-        running.notes.extend(note);
+        let note = self.lock().holder.confirm(copied, WallTime::now()).ok();
+        if let Some(note) = note {
+            self.lock().notes.push(note);
+            // The store notes it at once.
+            self.wake.notify_one();
+        }
     }
 
-    async fn note_files(&self, store: &StoreExecutor) {
+    pub(super) async fn note_files(&self, store: &StoreExecutor) {
         let notes = std::mem::take(&mut self.lock().notes);
         for note in notes {
             let given = note.clone();
@@ -168,7 +249,7 @@ impl ResidentKeysV1 {
     }
 
     /// End the notes of the erasures that have been repeated, and open the
-    /// Gateway once none is left.
+    /// Gateway once none is left that someone here can ask for.
     async fn end_repeats(&self, store: &StoreExecutor) {
         let repeats = self.lock().repeats.clone();
         for request in repeats {
@@ -180,11 +261,11 @@ impl ResidentKeysV1 {
                 self.lock().repeats.retain(|other| *other != request);
             }
         }
-        let repeating = !self.lock().repeats.is_empty();
+        let repeating = self.lock().awaits_repeat();
         self.repeating.store(repeating, Ordering::Release);
     }
 
-    async fn read_admissions(&self, store: &StoreExecutor) {
+    pub(super) async fn read_admissions(&self, store: &StoreExecutor) {
         let admission = store
             .run_on_host(|host| {
                 host.command_sender()

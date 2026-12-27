@@ -197,6 +197,87 @@ fn a_person_key_leaves_its_key_file_between_the_two_transactions() -> TestResult
     attempted.assert_effect(&destroyed)
 }
 
+/// What the host answers when `person` is assigned the person key `key_id`.
+fn assigned(
+    host: &mut ErasureExecutionHostV1,
+    key_id: u8,
+    person: EntityId,
+) -> TestResult<Result<(), ErasureHostErrorV1>> {
+    Ok(host.command_sender()?.assign_resident_person_key(
+        [key_id; 16],
+        person,
+        Hash::from_bytes([key_id; 32]),
+    ))
+}
+
+/// A frozen erasure holds its subject until its receipt, also once the key is
+/// destroyed. Another subject is free.
+#[test]
+fn a_held_subject_is_assigned_no_person_key() -> TestResult {
+    let attempted = executor_attempted(person_store()?, Vec::new())?;
+    let path = attempted.store.path.clone();
+    let (mut host, key) = dispatched_with(&attempted, &key_file(|_| Ok(())))?;
+    executor().execute(&key, &mut host).map_err(fail)?;
+    assert_eq!(states(&path)?, [(1, Destroyed)]);
+    assert_eq!(
+        assigned(&mut host, 0x7c, actor())?,
+        Err(ErasureHostErrorV1::Conflict)
+    );
+    assert_eq!(states(&path)?, [(1, Destroyed)]);
+    assert_eq!(assigned(&mut host, 0x7d, other_actor())?, Ok(()));
+    // The store refuses a second key of a person, and the host says so.
+    assert_eq!(
+        assigned(&mut host, 0x7e, other_actor())?,
+        Err(ErasureHostErrorV1::AdapterFailure)
+    );
+    Ok(())
+}
+
+/// A store that can't say its highest time assigns no person key.
+#[test]
+fn an_unreadable_highest_time_assigns_no_person_key() -> TestResult {
+    let attempted = executor_attempted(person_store()?, Vec::new())?;
+    rusqlite::Connection::open(&attempted.store.path)?.execute(
+        "INSERT OR REPLACE INTO resident_records (kind, record_key, record)
+         VALUES (2, x'', x'ff')",
+        [],
+    )?;
+    assert_eq!(
+        assigned(&mut attempted.host()?, 0x7d, other_actor())?,
+        Err(ErasureHostErrorV1::AdapterFailure)
+    );
+    Ok(())
+}
+
+/// A partial failure holds its subject while a retry is active, and no more
+/// once that retry has its receipt.
+#[test]
+fn an_active_retry_holds_its_subject_from_a_new_person_key() -> TestResult {
+    let attempted = executor_attempted(OwnedStore::new()?, Vec::new())?;
+    let (receipt, unresolved) = attempted.partially_failed()?;
+    let retry = ErasureRetryAdmissionV1::new(Attempted::attempt_input(
+        attempted.store.head,
+        attempted.bundle.reference()?,
+        &unresolved,
+        Some(&receipt),
+    )?)?;
+    attempted
+        .host()?
+        .command_sender()?
+        .dispatch_erasure_destruction(attempted.request, &retry)?;
+    assert_eq!(
+        assigned(&mut attempted.host()?, 0x7c, actor())?,
+        Err(ErasureHostErrorV1::Conflict)
+    );
+    attempted.complete_retry(&retry, &unresolved)?;
+    // The subject is no longer held: the store refuses, because the actor has a key.
+    assert_eq!(
+        assigned(&mut attempted.host()?, 0x7c, actor())?,
+        Err(ErasureHostErrorV1::AdapterFailure)
+    );
+    Ok(())
+}
+
 #[test]
 fn without_a_key_file_step_a_person_key_command_writes_nothing() -> TestResult {
     let attempted = executor_attempted(person_store()?, Vec::new())?;
@@ -760,8 +841,10 @@ fn a_store_that_refuses_the_key_step_stops_the_pass() -> TestResult {
 fn the_host_reaches_its_resident_key_rows() -> TestResult {
     let time = WallTime::from_micros(7);
     for adapter in ADAPTERS {
-        let (mut fixture, ()) =
-            Fixture::local(adapter, &GrantShape::standard(), 4_096, |_| Ok(()))?;
+        let (mut fixture, ()) = Fixture::local(adapter, &GrantShape::standard(), 4_096, |store| {
+            store.create_timeline_with_meta(host_timeline_meta()?)?;
+            Ok(())
+        })?;
         let mut sender = fixture.host.command_sender()?;
         sender.with_resident_key_store(|store| store.raise_resident_highest_time(time))??;
         assert_eq!(

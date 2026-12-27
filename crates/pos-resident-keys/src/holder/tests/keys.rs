@@ -283,6 +283,19 @@ fn no_new_key_passes_the_size_bounds() -> TestResult {
 }
 
 #[test]
+fn every_write_of_the_file_is_counted() -> TestResult {
+    let directory = state()?;
+    let mut holder = created(&directory, false)?;
+    let before = holder.writes();
+    assert!(holder.make_keys()? > 0);
+    assert_eq!(holder.writes(), before + 1);
+    // No role is low now, so nothing is written.
+    assert_eq!(holder.make_keys()?, 0);
+    assert_eq!(holder.writes(), before + 1);
+    Ok(())
+}
+
+#[test]
 fn a_mark_and_a_deletion_are_written_past_the_size_for_a_new_key() -> TestResult {
     let directory = state()?;
     let mut holder = created(&directory, false)?;

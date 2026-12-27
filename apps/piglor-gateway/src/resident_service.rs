@@ -41,7 +41,7 @@ pub(crate) use gate::{close_while_repeating, RepeatGateV1};
 pub use keys::ResidentPersonKeyErrorV1;
 pub(crate) use start::ResidentSourceV1;
 pub use start::{prepare_resident_serve, ResidentServeErrorV1};
-pub(crate) use task::keep_resident_keys;
+pub(crate) use task::{keep_resident_keys, ResidentPlaceRunnerV1};
 
 /// Where a serving Gateway finds its key file and says how it stands.
 #[derive(Clone, Debug)]
@@ -66,7 +66,9 @@ impl Default for ResidentPathsV1 {
 struct RefusedKeyV1 {
     /// The time of the erasure.
     since: WallTime,
-    log_full: bool,
+    /// How often the key file had been written when its log had no room for
+    /// the key. None if it couldn't be written.
+    no_room_at: Option<u64>,
 }
 
 /// What the lock guards.
@@ -86,11 +88,12 @@ struct RunningV1 {
 /// The resident keys of one serving Gateway.
 pub(crate) struct ResidentKeysV1 {
     running: Mutex<RunningV1>,
-    /// Set while an erasure has to be repeated.
+    /// Set while an erasure that someone here can ask for has to be repeated.
     repeating: AtomicBool,
     paths: ResidentPathsV1,
     /// The erasure bundle's last moment in Unix seconds, or zero.
     bundle_expiry: u64,
+    place: ResidentPlaceRunnerV1,
     wake: Notify,
 }
 
@@ -103,12 +106,18 @@ impl fmt::Debug for ResidentKeysV1 {
 }
 
 impl ResidentKeysV1 {
-    fn new(running: RunningV1, paths: ResidentPathsV1, bundle_expiry: u64) -> Self {
+    fn new(
+        running: RunningV1,
+        paths: ResidentPathsV1,
+        bundle_expiry: u64,
+        place: ResidentPlaceRunnerV1,
+    ) -> Self {
         Self {
-            repeating: AtomicBool::new(!running.repeats.is_empty()),
+            repeating: AtomicBool::new(running.awaits_repeat()),
             running: Mutex::new(running),
             paths,
             bundle_expiry,
+            place,
             wake: Notify::new(),
         }
     }
@@ -159,7 +168,7 @@ fn refused_keys(
         .map(|since| ResidentRefusedKeysV1 {
             count: refused.len(),
             since,
-            log_full: refused.values().any(|key| key.log_full),
+            log_full: refused.values().any(|key| key.no_room_at.is_some()),
             bundle_until: (bundle_expiry != 0)
                 .then(|| WallTime::from_micros(bundle_expiry.saturating_mul(1_000_000))),
         })
@@ -207,14 +216,28 @@ const fn removal_error(error: ResidentKeyErrorV1) -> ResidentKeyRemovalErrorV1 {
 }
 
 impl RunningV1 {
+    /// Whether an erasure that someone here can ask for has to be repeated.
+    /// The town never waits for one that nobody here can ask for.
+    fn awaits_repeat(&self) -> bool {
+        self.repeats
+            .iter()
+            .any(|request| self.askable.contains(request))
+    }
+
     fn remove(
         &mut self,
         removal: ResidentPersonKeyRemovalV1,
     ) -> Result<(), ResidentKeyRemovalErrorV1> {
-        let Some((deletion, time)) = deletion_of(&self.holder, removal)? else {
-            return Ok(());
+        let now = WallTime::now();
+        let (deletion, time) = match deletion_of(&self.holder, removal) {
+            Ok(Some(found)) => found,
+            Ok(None) => return Ok(()),
+            Err(why) => {
+                self.refuse(removal.key_id, now, why);
+                return Err(why);
+            }
         };
-        match self.holder.destroy(deletion, time, WallTime::now()) {
+        match self.holder.destroy(deletion, time, now) {
             Ok(note) => {
                 self.refused.remove(&removal.key_id);
                 self.notes.extend(note);
@@ -222,18 +245,26 @@ impl RunningV1 {
             }
             Err(error) => {
                 let why = removal_error(error);
-                let log_full = why == ResidentKeyRemovalErrorV1::DoesNotFit;
-                let refused = RefusedKeyV1 {
-                    since: time,
-                    log_full,
-                };
-                self.refused
-                    .entry(removal.key_id)
-                    .or_insert(refused)
-                    .log_full = log_full;
+                self.refuse(removal.key_id, time, why);
                 Err(why)
             }
         }
+    }
+
+    /// Keep a refused key for the status, from the first refusal on.
+    fn refuse(&mut self, key_id: [u8; 16], since: WallTime, why: ResidentKeyRemovalErrorV1) {
+        let writes = self.holder.writes();
+        let no_room_at = (why == ResidentKeyRemovalErrorV1::DoesNotFit).then_some(writes);
+        self.refused
+            .entry(key_id)
+            .or_insert(RefusedKeyV1 { since, no_room_at })
+            .no_room_at = no_room_at;
+    }
+
+    /// Whether the log had no room for this key in the key file as it still is.
+    fn has_no_room(&self, key_id: [u8; 16]) -> bool {
+        let at = self.refused.get(&key_id).and_then(|key| key.no_room_at);
+        at == Some(self.holder.writes())
     }
 }
 
@@ -243,6 +274,10 @@ impl ResidentKeyFilePortV1 for ResidentKeysV1 {
         removal: &ResidentPersonKeyRemovalV1,
     ) -> Result<(), ResidentKeyRemovalErrorV1> {
         let mut running = self.lock();
+        // Only a write can make room, and a try copies and measures the file.
+        if running.has_no_room(removal.key_id) {
+            return Err(ResidentKeyRemovalErrorV1::DoesNotFit);
+        }
         self.remove_status();
         let removed = running.remove(*removal);
         self.write_status(&running);
