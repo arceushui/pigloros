@@ -17,7 +17,7 @@ const OTHER: [u8; 32] = [0x77; 32];
 const UNCHANGED: &str = "\nNothing was changed.";
 const TYPE_IT: &str = "Type the private recovery key (spaces don't matter): ";
 const AFTER: &str = "After starting the Gateway, note the new receipt and back up the database.";
-const NEEDS_NEW_KEY: &str = "The key file is missing or can't be read. The state directory has to belong to the service user with mode 0700, and the key file and its lock file with mode 0600. If they do, this host's credential doesn't open the key file: run start-again-without-old-file, which makes a new file key.";
+const NEEDS_NEW_KEY: &str = "The key file is missing or can't be read. The state directory has to belong to the service user with mode 0700, and the key file and its lock file with mode 0600. If they do, or there is no key file, run start-again-without-old-file, which makes a new file key.";
 const NOTHING_TO_AGREE: &str =
     "There is nothing to agree to: run this again without an agreement at the end.";
 const UNREADABLE_LOSS: &str = "The key file that is there can't be opened. If it is replaced, any keys of rooms without a backup that are only in it are lost, and their number isn't known. To accept that, run this again with unreadable at the end.";

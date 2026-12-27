@@ -72,21 +72,32 @@ check_directory() {
   done
 }
 
-# encrypt <name> <file>: makes a credential of what comes on standard input. The
-# file is replaced whole or not at all.
+# encrypt <name> <file>: makes a credential of what comes on standard input, for
+# put_credential to put in place.
 encrypt() {
   systemd-creds encrypt --name="$1" "${key_options[@]}" - "$2.tmp"
-  sync "$2.tmp"
-  mv -f "$2.tmp" "$2"
+}
+
+# put_credential <file>: replaces the file whole. Only after a pipeline into
+# encrypt has succeeded, so what couldn't be read never replaces anything.
+put_credential() {
+  sync "$1.tmp"
+  mv -f "$1.tmp" "$1"
   sync "${credentials}"
+}
+
+# write_note <file>: what the credential made now is bound to.
+write_note() {
+  printf '%s\n' "${binding}" >"$1"
+  chmod 0644 "$1"
 }
 
 # Step 1: the new credential and, beside it, the present one under its old name.
 make_credentials() {
-  local binding
+  local binding final_opens
   [[ -d "${credentials}" ]] || install -d -m 0700 "${credentials}"
   [[ -d "${note_directory}" ]] || install -d -m 0755 "${note_directory}"
-  rm -f "${new_credential}.tmp" "${old_credential}.tmp"
+  rm -f "${new_credential}.tmp" "${old_credential}.tmp" "${final_credential}.tmp"
   if systemd-creds has-tpm2 >/dev/null 2>&1; then
     binding=host+tpm2
     # Bound to the chip and not to the state of Secure Boot.
@@ -104,35 +115,54 @@ make_credentials() {
     rm -f "${new_credential}" "${note}.new"
   fi
   if [[ ! -e "${new_credential}" ]]; then
-    printf '%s\n' "${binding}" >"${note}.new"
-    chmod 0644 "${note}.new"
+    write_note "${note}.new"
     head -c 32 /dev/urandom | encrypt "${name}" "${new_credential}"
+    put_credential "${new_credential}"
   fi
 
-  load_old=false
-  made_old=false
+  final_opens=false
   if [[ -e "${final_credential}" ]]; then
     if opens "${final_credential}" "${name}"; then
-      systemd-creds decrypt --name="${name}" "${final_credential}" - |
-        encrypt "${name}.old" "${old_credential}"
-      load_old=true
-      made_old=true
+      final_opens=true
     else
       [[ "${credential_is_lost}" == true ]] || die \
         "The credential ${final_credential} doesn't open. A key file may depend on it, and a TPM" \
         "can fail for a moment: try again. Only if it is lost, run this with --credential-is-lost."
     fi
   fi
-  # The old copy of an interrupted run may be all that opens the key file.
-  if [[ "${load_old}" == false && -e "${old_credential}" ]] &&
-    opens "${old_credential}" "${name}.old"; then
-    load_old=true
+  # The old copy of an interrupted run holds the key that was in use: it
+  # becomes the present credential again.
+  if [[ "${final_opens}" == false && -e "${old_credential}" ]]; then
+    if opens "${old_credential}" "${name}.old"; then
+      rm -f "${note}"
+      sync "${note_directory}"
+      systemd-creds decrypt --name="${name}.old" "${old_credential}" - |
+        encrypt "${name}" "${final_credential}"
+      put_credential "${final_credential}"
+      write_note "${note}"
+      final_opens=true
+    else
+      # Going on could replace a key file that it opens later.
+      [[ "${credential_is_lost}" == true ]] || die \
+        "The credential ${old_credential} doesn't open. A key file may depend on it, and a TPM" \
+        "can fail for a moment: try again. Only if it is lost, run this with --credential-is-lost."
+    fi
+  fi
+
+  load_old="${final_opens}"
+  if [[ "${load_old}" == true ]]; then
+    systemd-creds decrypt --name="${name}" "${final_credential}" - |
+      encrypt "${name}.old" "${old_credential}"
+    put_credential "${old_credential}"
   fi
 }
 
 # Step 3: the new credential becomes the one in use.
 put_in_place() {
   rm -f "${old_credential}" "${note}"
+  # Neither may come back once the present credential has changed.
+  sync "${credentials}"
+  sync "${note_directory}"
   mv -f "${new_credential}" "${final_credential}"
   sync "${credentials}"
   if [[ -e "${note}.new" ]]; then
@@ -307,7 +337,9 @@ case "${ended}" in
     ;;
   'exited 80')
     rm -f "${new_credential}" "${note}.new"
-    if [[ "${made_old}" == true ]]; then
+    # An old copy that wasn't made from the present credential may be all that
+    # opens the key file.
+    if [[ "${load_old}" == true ]]; then
       rm -f "${old_credential}"
     fi
     exit 80

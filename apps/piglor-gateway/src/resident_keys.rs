@@ -164,7 +164,7 @@ pub enum ResidentCommandErrorV1 {
     StatusDamaged,
     #[error("That isn't a receipt. Give the pgreceipt1 text that the status showed, or none if there is none.")]
     ReceiptText,
-    #[error("The key file is missing or can't be read. The state directory has to belong to the service user with mode 0700, and the key file and its lock file with mode 0600. If they do, this host's credential doesn't open the key file: run start-again-without-old-file, which makes a new file key.")]
+    #[error("The key file is missing or can't be read. The state directory has to belong to the service user with mode 0700, and the key file and its lock file with mode 0600. If they do, or there is no key file, run start-again-without-old-file, which makes a new file key.")]
     NeedsNewKey,
     #[error("{}", loss_advice(*.0))]
     LossDiffers(ResidentRestoreCheckV1),

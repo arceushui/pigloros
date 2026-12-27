@@ -208,13 +208,16 @@ piglor-gateway-resident-keys start-again-without-old-file <database> [<recovery-
 Give the public recovery key if the host has a backup, and `unreadable` if a key file is there that
 can't be opened and you accept that its keys are lost.
 
-**Right after starting again, start the Gateway, note the new receipt and back up the database.** If
-the next start is refused for lost keys, start again once more, which records them.
-
 With a backup, the copy at the second place is of the old key file and isn't overwritten: remove it.
-**No deletion is final until a new copy is confirmed.** After `start-again-without-old-file`, first
-set the place up again with `add-second-place`, then start the Gateway and prove the new copy with
-`open-copy` and `enter-check-code`. A copy can't be written yet, as said above.
+After `start-again-without-old-file`, also set the place up again with `add-second-place`, while the
+Gateway is still stopped.
+
+**Then, right away, start the Gateway, note the new receipt and back up the database.** If the next
+start is refused for lost keys, start again once more, which records them.
+
+With a backup, **no deletion is final until a new copy is confirmed.** After
+`start-again-without-old-file`, prove that copy with `open-copy` and `enter-check-code`. A copy
+can't be written yet, as said above.
 
 If the old key file couldn't be read, or wasn't the newest, the new log holds only the deletions
 that the database knows: destroy every older database backup, which could bring a deleted person
@@ -229,3 +232,10 @@ removes nothing. Try again first. Only if the credential is lost for good:
   for starting again without the old file;
 - `--new-credential-is-lost` removes the new credential of an interrupted run, and only if it
   doesn't open. A key file that that run wrote can't be opened afterwards.
+
+An interrupted run can leave a copy of the present credential, `pigloros.resident-keys.old.cred`.
+If it opens while the present one is missing or doesn't open, `switch-on`, `restore` and
+`start-again-without-old-file` first make it the present credential again, so nothing is lost. No
+other command does that. A present credential that is there but doesn't open needs
+`--credential-is-lost` even then. So does an old one that doesn't open while there is no present
+one.
