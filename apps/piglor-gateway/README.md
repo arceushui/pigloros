@@ -17,7 +17,7 @@ operation `401 unauthenticated`. Scenario Rooms, Preferences, OptionSpecs, Decis
 consent revocation, and erasure are served. Fresh creation needs an installed execution profile
 with an active live registration, which `serve` attempts only with
 [`--allow-positive-registration`](#positive-registration); the shipped units do not pass it. Without
-it a fresh `createDecisionPreview` and an authorized, well-formed `submitSimulatedAction` return
+it a fresh `createDecisionPreview` and a `submitSimulatedAction` that finds no preview or no receipt return
 `409 incompatible-profile`, while exact retries and reads of existing previews remain available.
 When configured, the loopback router also registers
 the OwnTracks ingress route, which uses its paired enrollment credential instead of the Local
