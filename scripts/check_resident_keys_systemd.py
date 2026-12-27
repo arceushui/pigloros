@@ -216,6 +216,11 @@ def restore(checking_key: str, answers: list, code: int) -> str:
     return output
 
 
+def check_note() -> None:
+    # The runner has no TPM.
+    check(root("cat", NOTE, capture_output=True, text=True).stdout == "host\n", "wrong note")
+
+
 def switching_on() -> None:
     start_gateway()
     stop_gateway()
@@ -231,8 +236,7 @@ def switching_on() -> None:
     keys("switch-on", DATABASE)
     check(exists(KEY_FILE) and exists(FINAL), "no key file or credential")
     check(not exists(NEW) and not exists(OLD), "a temporary credential is left")
-    # The runner has no TPM.
-    check(root("cat", NOTE, capture_output=True, text=True).stdout == "host\n", "wrong note")
+    check_note()
     owner = root("stat", "-c", "%U %a", KEY_FILE, capture_output=True, text=True).stdout
     check(owner == "pigloros 600\n", f"the key file is {owner}")
 
@@ -261,7 +265,7 @@ def stopped_before_step_3() -> None:
     check("An earlier run was finished" in finished, "the earlier run wasn't named")
     check(exists(FINAL) and not exists(NEW) and not exists(OLD), "step 3 didn't run")
     check(exists(KEY_FILE) and digest(FINAL) == final, "finishing lost the key or its file")
-    check(root("cat", NOTE, capture_output=True, text=True).stdout == "host\n", "wrong note")
+    check_note()
     check("The key file was read." in keys("status"), "status didn't read the key file")
 
     # With the present credential in place, a lost new one is made again.
@@ -330,6 +334,52 @@ def backing_up(gateway: str, sealer: str, work: str) -> str:
     return private_key
 
 
+def key_digest() -> str:
+    """Of the key that the present credential holds, which isn't printed."""
+    command = 'set -o pipefail; systemd-creds decrypt --name=pigloros.resident-keys "$1" - | sha256sum'
+    return root("bash", "-c", command, "digest", FINAL, capture_output=True, text=True).stdout
+
+
+def an_old_credential_of_an_earlier_run() -> None:
+    """It becomes the present one again, whether that is broken or absent. One
+    that doesn't open is kept until the operator says that it is lost.
+    """
+    refused = ("start-again-without-old-file", DATABASE, "unreadable")
+    present = key_digest()
+    saved = f"{FINAL}.saved"
+    root("cp", "-p", FINAL, saved)
+    check(exists(OLD), "no old credential to start from")
+
+    root("bash", "-c", 'echo garbage >"$1"', "break", FINAL)
+    keys("--credential-is-lost", *refused, code=80)
+    check(key_digest() == present, "the old credential didn't become the present one")
+    check_note()
+    check(not exists(NEW) and not exists(OLD), "a refusal left a credential")
+
+    # The same with no present credential, which needs no word of the operator.
+    command = (
+        'set -o pipefail; systemd-creds decrypt --name=pigloros.resident-keys "$1" - | '
+        'systemd-creds encrypt --name=pigloros.resident-keys.old --with-key=host - "$2"'
+    )
+    root("bash", "-c", command, "copy", FINAL, OLD)
+    root("rm", FINAL)
+    keys(*refused, code=80)
+    check(key_digest() == present, "the old credential didn't become the present one")
+    check_note()
+    check(not exists(NEW) and not exists(OLD), "a refusal left a credential")
+
+    root("rm", FINAL)
+    root("bash", "-c", 'echo garbage >"$1"', "break", OLD)
+    old = digest(OLD)
+    check("--credential-is-lost" in keys(*refused, code=1), "the script went on")
+    keys("--credential-is-lost", *refused, code=80)
+    check(digest(OLD) == old, "a refusal lost the old credential")
+    check(not exists(FINAL) and not exists(NEW), "a refusal left a credential")
+    check(not exists(KEY_FILE), "a refusal wrote a key file")
+    root("rm", OLD)
+    root("mv", saved, FINAL)
+
+
 def restoring(sealer: str, private_key: str) -> None:
     status = keys("status")
     checking_key = line_after(status, "Checking key: ")
@@ -363,6 +413,7 @@ def restoring(sealer: str, private_key: str) -> None:
     check(half not in stopped, "the recovery key was echoed")
     check(exists(NEW) and exists(OLD), "an unknown outcome dropped a credential")
     check(digest(FINAL) == final and not exists(KEY_FILE), "an unknown outcome changed the host")
+    an_old_credential_of_an_earlier_run()
 
     done = restore(checking_key, [(TYPE_IT, typed(private_key))], 0)
     check(half not in done, "the recovery key was echoed")
