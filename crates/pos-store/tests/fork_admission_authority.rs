@@ -5539,8 +5539,9 @@ fn admission_label(result: &AdmissionResult) -> String {
 
 /// A Timeline that holds accepted geographic evidence.
 fn geographic_parent<S: AdmittedForkStore>(store: &mut S) -> Result<TimelineId, Box<dyn Error>> {
-    let timeline = store.create_timeline("r3-geographic-parent")?;
     let entity = EntityId::new();
+    let timeline = store
+        .create_timeline_with_meta(TimelineMeta::root_owned("r3-geographic-parent", entity))?;
     let consent = ([1; 32], 8, [2; 32]);
     store.pair_owntracks_enrollment(pos_core::OwnTracksEnrollmentRequestV1::new(
         timeline.id(),

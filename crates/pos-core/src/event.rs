@@ -65,7 +65,7 @@ impl CanonicalBytes {
         if self.0.is_empty() {
             return true;
         }
-        let bytes = std::mem::replace(&mut self.0, Bytes::new());
+        let bytes = std::mem::take(&mut self.0);
         match bytes.try_into_mut() {
             Ok(mut bytes) => {
                 bytes.as_mut().zeroize();
