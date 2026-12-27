@@ -371,7 +371,9 @@ new signer epoch becomes the key registry's only active role-2 key, so the old s
 nothing more, not even for a request pinned to its bundle. A routine rotation (the default
 `--rotation routine`) is therefore refused, before any write, while any erasure request pins a
 bundle: one frozen before its first attempt, or with an active attempt. Let the driver close those
-attempts first, then rotate. After a key compromise, revoke the old signer key
+attempts first, then rotate. On a host with resident keys an attempt whose person key the key file
+refuses to delete stays open until the key is gone (see [Resident keys](#resident-keys)), so a
+routine rotation can be refused for a year or more. After a key compromise, revoke the old signer key
 `erasure-signer/<64 hex>` (and the
 [bundle root](../../fixtures/conformance/trust/README.md#revoking-a-bundle-key), if it is compromised
 too) in the installed TPS1, then
@@ -467,6 +469,30 @@ back to the closed erasure authority when the flag is given. Without the flag (a
 store, which the flag refuses, or a non-Linux build) the Gateway composes the closed erasure
 authority, which admits no Local erasure and refuses a store that holds erasure requests.
 
+##### Resident keys
+
+On a host with a [resident key file](#resident-key-commands), `serve` reads it under
+`--require-local-erasure`: the unit then also holds the credential `pigloros.resident-keys`, and
+`--resident-second-place <directory>` names the second place, which `ReadWritePaths=` must allow.
+Without `--require-local-erasure` such a host, or one that has noted a key file, refuses to start.
+
+Before it opens its routes the Gateway runs the start check of the key file against the database
+and finishes what an interrupted run left. A start that the check refuses changes nothing and says
+what to do. While it serves, it keeps ready keys, writes and confirms the backup copy, drops old
+entries of the deletion log and writes the status that `resident-keys status` prints.
+
+An erasure destroys the person key first. If the key file refuses, because its deletion log is full
+or the file can't be written, the rest of the person's data is erased at once and the key deletion is
+tried again until it works. Until then access stays frozen, the request has no receipt, the subject
+can't ask for another erasure or agree to be remembered, and the erasure bundle stays pinned. The
+status says how many keys are stuck, since when, why and until when the bundle holds; revoking the
+old signer key is the way out.
+
+After an older database is put back, an erasure that the deletion log names but the database lacks
+has to be run again: until the subject has requested it and the driver has run it, every route but
+health and the erasure routes is `503 erasure-repeat-required`, and the Fork-admission socket
+answers `authority-unavailable`.
+
 Once the host is recovered, a startup sweep deletes unreferenced erasure evidence objects once and
 logs only its count (`Swept(n)` or `Skipped`); a skipped sweep never fails startup. The erasure
 driver then runs once at startup and every 10 seconds (the compiled `LOCAL_ERASURE_DRIVER_TICK`).
@@ -561,8 +587,8 @@ and output, and read the private recovery key with the echo off, as `restore` do
 `set-up-backup` and `add-second-place` refuse, before anything is written, unless the source and
 mount point that they find are the ones given, so give them what `show-second-place` printed and
 you recognised. Under `ReadWritePaths=` a unit may show the directory itself as the mount point, so
-it is the source that identifies the disk. The running Gateway doesn't take the second place or the
-credential yet.
+it is the source that identifies the disk. A serving Gateway is given the second place and the
+credential as [Resident keys](#resident-keys) says.
 
 A command exits with 0 when it is done, with 80 when it refuses without having changed anything,
 with 81 when it finished an earlier, interrupted run and did not do what was asked, and with 1 for

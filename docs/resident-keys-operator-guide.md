@@ -9,9 +9,10 @@ and in every database backup. That only works while no old copy of the key file 
   **recovery key** opens;
 - the recovery key is kept off the host.
 
-**Not yet:** the running Gateway doesn't read the key file. So nothing is stored under these keys,
-no start is refused because of them, and no copy is written to the second place: a backup can be
-set up, but it can't be proven or restored until the Gateway does.
+The running Gateway reads the key file when `serve` is given `--require-local-erasure`. Once a host
+has a key file, a `serve` without that option is refused.
+
+**Not yet:** nothing that people say or that residents remember is stored under these keys.
 
 ## Before you start
 
@@ -89,7 +90,15 @@ usable one. Without one it warns: a copy of the disk then holds everything.
 3. `piglor-gateway-resident-keys set-up-backup <database> <recovery-public-key> <second-place>
    <source> <mount-point>`, with the source and mount point as printed. It refuses anything else.
 4. Name the directory to the Gateway, in a drop-in of `piglor-gateway.service`, with its serve
-   option and in `ReadWritePaths`, and start it. It writes the copy there. Then stop it.
+   option and in `ReadWritePaths`, and start it. It writes the copy there. Then stop it. The drop-in
+   repeats the unit's `ExecStart` and adds the two options:
+
+   ```ini
+   [Service]
+   ExecStart=
+   ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db --require-local-fork-authority --require-local-erasure --resident-second-place /mnt/keys/gateway
+   ReadWritePaths=/mnt/keys/gateway
+   ```
 5. On the offline machine: `piglor-gateway resident-keys open-copy <copy-file> <checking-key>` with
    the file `resident-keys.v1.copy` from the second place. It asks for the recovery key and shows a
    check code and no key.
@@ -107,6 +116,21 @@ file and there is no status of a running Gateway, it says so; try again.
 
 **A deletion is final** only once the copy that holds it is confirmed. If the key file is lost
 before that, a restore can bring the key back.
+
+## A key that can't be deleted
+
+An erasure destroys the person's key first. If the key file refuses, because its deletion log is full
+or the file can't be written, the rest of their data is erased at once and the Gateway tries the key
+again until it works. A full log can keep refusing for a year or more. Until then:
+
+- their request stays open without a receipt;
+- they can't ask for another erasure or agree to be remembered;
+- the erasure bundle can't be replaced by a routine rotation. If the present bundle expires
+  meanwhile, new erasures are refused for everyone.
+
+`status` says how many keys are stuck, since when, why and until when the bundle holds. The way out
+is to revoke the old signer key and rotate after a compromise, as
+[the Gateway README](../apps/piglor-gateway/README.md#local-erasure-authority) says.
 
 ## The recovery key
 
