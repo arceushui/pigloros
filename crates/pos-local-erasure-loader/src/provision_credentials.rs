@@ -1,5 +1,6 @@
-//! The credential set of the command that records the Local Principal, which
-//! grows while a host is set up: the Principal document always, and the
+//! The credential set of the command that records the Local Principal.
+//!
+//! It grows while a host is set up: the Principal document always, and the
 //! others once the command needs them. It holds no other name.
 
 use pos_core::ErasureInventoryPersistencePortV1;
