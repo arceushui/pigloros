@@ -204,8 +204,10 @@ mod tests {
             hts_row(3, Some(8), Some(2), false),
             hts_row(4, Some(7), Some(2), false),
         ];
-        let scope = hts_selected(rows, &[2], 10);
+        let scope = hts_selected(rows.clone(), &[2], 10);
         assert_eq!(hts_row_ids(&scope), hts_timeline_ids(&[1, 4]));
+        let owned = hts_selected(rows, &[4], 10);
+        assert_eq!(hts_row_ids(&owned), hts_timeline_ids(&[1, 2, 3]));
     }
 
     /// The set of a full store: every row is excluded, and the selection
