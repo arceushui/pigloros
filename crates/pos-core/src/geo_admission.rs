@@ -13,6 +13,23 @@ use serde::{Deserialize, Serialize};
 /// profiles must introduce a new versioned request before they can vary it.
 pub const GEO_LOCATION_V1_RESOLUTION: u8 = 1;
 
+/// Refuse location evidence unless the recorded subject owns its Timeline.
+///
+/// Storage adapters call this with the owner read inside the write boundary
+/// that commits the evidence.
+///
+/// # Errors
+/// Returns [`CoreError::GeographicAdmissionValidationFailed`], which names no
+/// owner, when the Timeline is unowned or another subject owns it.
+pub fn require_subject_owns_timeline(
+    owner: Option<EntityId>,
+    subject: EntityId,
+) -> Result<(), CoreError> {
+    (owner == Some(subject))
+        .then_some(())
+        .ok_or(CoreError::GeographicAdmissionValidationFailed)
+}
+
 /// Already-minimized gateway input for one V1 geographic admission attempt.
 ///
 /// Its fields are deliberately private: callers can create it, but cannot
@@ -432,6 +449,21 @@ pub trait GeoLocationAdmissionStore {
     /// Returns a bounded storage error when the Timeline head is unavailable.
     fn protected_logical_head(&self, timeline: TimelineId) -> Result<Seq, CoreError>;
 
+    /// Return the logical head a location of `subject` would be written after.
+    ///
+    /// The owner is decided before erasure, so only a Timeline's owner learns
+    /// that it is frozen. Callers ask this before consent, which cannot be
+    /// read on a frozen Timeline.
+    ///
+    /// # Errors
+    /// Refuses anyone but the Timeline's owner, then a Timeline the bound
+    /// erasure gate does not open for appends.
+    fn location_writer_head(
+        &mut self,
+        timeline: TimelineId,
+        subject: EntityId,
+    ) -> Result<Seq, CoreError>;
+
     /// Admit one already-minimized V1 location request atomically.
     ///
     /// # Errors
@@ -677,11 +709,32 @@ mod tests {
             Err(CoreError::GeographicAdmissionUnavailable)
         }
 
+        fn location_writer_head(
+            &mut self,
+            _timeline: TimelineId,
+            _subject: EntityId,
+        ) -> Result<Seq, CoreError> {
+            Err(CoreError::GeographicAdmissionUnavailable)
+        }
+
         fn admit_geo_location(
             &mut self,
             _request: GeoLocationAdmissionRequestV1,
         ) -> Result<GeoLocationAdmissionOutcome, CoreError> {
             Err(CoreError::GeographicAdmissionUnavailable)
+        }
+    }
+
+    #[test]
+    fn only_the_owner_of_a_timeline_passes_the_subject_check() {
+        let subject = EntityId::new();
+
+        assert!(require_subject_owns_timeline(Some(subject), subject).is_ok());
+        for owner in [None, Some(EntityId::new())] {
+            assert!(matches!(
+                require_subject_owns_timeline(owner, subject),
+                Err(CoreError::GeographicAdmissionValidationFailed)
+            ));
         }
     }
 
