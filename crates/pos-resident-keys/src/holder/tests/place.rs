@@ -41,7 +41,7 @@ fn setting_up_writes_the_mark_and_a_new_check_code() -> TestResult {
     let mut holder = holding(&state, place.path())?;
     assert_eq!(look(&mut holder, now())?.answer(), AWAY);
     let code = holder.content.shared.check_code.ok_or("no code")?;
-    holder.enter_check_code(code)?;
+    holder.enter_check_code(code, &[])?;
     set_up(&mut holder)?;
     let mark = mark_path(place.path());
     assert_eq!(fs::read(&mark)?, b"PiglorOS.ResidentCopyPlace.v1");
@@ -77,7 +77,7 @@ fn setting_up_needs_a_backup_and_a_named_place() -> TestResult {
         Some(ResidentKeyErrorV1::NoBackup)
     );
     assert_eq!(holder.status().next_copy_try, None);
-    holder.set_up_backup(recovery()?)?;
+    holder.set_up_backup(recovery()?, &[])?;
     assert_eq!(
         holder.begin_add_place(now()).err(),
         Some(ResidentKeyErrorV1::PlaceRefused)

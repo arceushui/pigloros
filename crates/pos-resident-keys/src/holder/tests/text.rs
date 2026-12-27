@@ -164,9 +164,9 @@ fn debug_forms_and_refusals_name_no_key_id_path_or_person() -> TestResult {
     let empty = holder.destroy(retention(Vec::new()), now(), now());
     refused(&mut said, Error::Refused, empty)?;
     let code = holder.content.shared.check_code.ok_or("no code")?;
-    let other_code = holder.enter_check_code([code[0] ^ 1; 5]);
+    let other_code = holder.enter_check_code([code[0] ^ 1; 5], &[]);
     refused(&mut said, Error::WrongCheckCode, other_code)?;
-    let second_backup = holder.set_up_backup(recovery()?);
+    let second_backup = holder.set_up_backup(recovery()?, &[]);
     refused(&mut said, Error::BackupExists, second_backup)?;
     drop(holder);
     let exists = ResidentKeyHolder::create(settings(), file_key(), None);
@@ -196,7 +196,7 @@ fn a_failed_write_names_no_key_id_path_or_person() -> TestResult {
     refused(&mut said, Error::NotWritten, kept_out)?;
     let destroyed = holder.destroy(erasure(2, vec![marked])?, now(), now());
     refused(&mut said, Error::NotWritten, destroyed)?;
-    let entered = holder.enter_check_code(code);
+    let entered = holder.enter_check_code(code, &[]);
     refused(&mut said, Error::NotWritten, entered)?;
     let actions = plan_of(ResidentFileActionsV1::default());
     let started = holder.begin_start(actions, now());
