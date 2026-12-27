@@ -149,6 +149,7 @@ struct ProbePlugin {
     id: PluginId,
     name: &'static str,
     owned: Vec<String>,
+    has_driver: bool,
 }
 
 impl ProbePlugin {
@@ -157,6 +158,15 @@ impl ProbePlugin {
             id: PluginId::new(),
             name,
             owned: owned.iter().map(|kind| (*kind).to_owned()).collect(),
+            has_driver: false,
+        }
+    }
+
+    /// A Plugin that is registered with a Driver.
+    fn driven(name: &'static str, owned: &[&str]) -> Self {
+        Self {
+            has_driver: true,
+            ..Self::new(name, owned)
         }
     }
 }
@@ -173,14 +183,15 @@ impl Plugin for ProbePlugin {
     fn capability(&self) -> Capability {
         Capability {
             owned_event_types: self.owned.iter().map(Kind::new).collect(),
-            has_driver: true,
+            has_driver: self.has_driver,
             ..Capability::default()
         }
     }
 }
 
-/// Emits `outputs` drafts, each naming every Intervention and Event it sees,
-/// and the `extra` nodes once it sees an Event.
+/// Emits `outputs` drafts, each naming every Event it sees, and the `extra`
+/// nodes once it sees an Event. It names every Intervention it sees in each
+/// draft if `names_interventions`, and in its step only otherwise.
 struct ProbeDriver {
     name: &'static str,
     event_type: Option<&'static str>,
@@ -192,15 +203,23 @@ struct ProbeDriver {
 }
 
 impl ProbeDriver {
-    fn inputs(&self, observations: &ObservationView<'_>) -> Vec<DirectInputRefV1> {
+    /// The inputs of the step, then those of each draft.
+    fn inputs(
+        &self,
+        observations: &ObservationView<'_>,
+    ) -> (Vec<DirectInputRefV1>, Vec<DirectInputRefV1>) {
         let node = |digest| DirectInputRefV1::NodeDigest { digest };
         let events = observations.events();
-        let mut inputs: Vec<DirectInputRefV1> = observations
+        let roots: Vec<DirectInputRefV1> = observations
             .interventions()
             .iter()
-            .filter(|_| self.names_interventions)
             .map(|intervention| node(intervention.root()))
             .collect();
+        let (step_inputs, mut inputs) = if self.names_interventions {
+            (Vec::new(), roots)
+        } else {
+            (roots, Vec::new())
+        };
         inputs.extend(
             events
                 .iter()
@@ -208,7 +227,7 @@ impl ProbeDriver {
         );
         let extra = self.extra.get().filter(|_| !events.is_empty());
         inputs.extend(extra.into_iter().flatten().copied().map(node));
-        inputs
+        (step_inputs, inputs)
     }
 }
 
@@ -222,7 +241,7 @@ impl Driver for ProbeDriver {
         _: TimelineId,
         observations: ObservationView<'_>,
     ) -> Result<StepOutput, RuntimeError> {
-        let direct_inputs = self.inputs(&observations);
+        let (step_inputs, direct_inputs) = self.inputs(&observations);
         let outputs = self
             .event_type
             .into_iter()
@@ -236,7 +255,7 @@ impl Driver for ProbeDriver {
                 direct_inputs: direct_inputs.clone(),
             })
             .collect();
-        Ok(StepOutput::declared(Vec::new(), outputs))
+        Ok(StepOutput::declared(step_inputs, outputs))
     }
 
     fn event_subscriptions(&self) -> &[Kind] {
@@ -324,8 +343,8 @@ fn world_registry(
         names_interventions: false,
         extra: Arc::default(),
     };
-    let signal_plugin = ProbePlugin::new("probe-signal", &[SIGNAL_TYPE]);
-    let echo_plugin = ProbePlugin::new("probe-echo", &[echo_type]);
+    let signal_plugin = ProbePlugin::driven("probe-signal", &[SIGNAL_TYPE]);
+    let echo_plugin = ProbePlugin::driven("probe-echo", &[echo_type]);
     registry.register_generated(&signal_plugin, None, Some(Box::new(signal)))?;
     registry.register_generated(&echo_plugin, None, Some(Box::new(echo)))?;
     registry.register_driver(Box::new(observer))?;
@@ -381,7 +400,7 @@ fn intervention(index: u8, tick: u64, ordinal: u32, field: &str) -> Intervention
 }
 
 /// Twelve values on `signal` and `bias` at the first Tick, one more at the
-/// second, and one on `echo-bias`, which `echo` sees but never names.
+/// second, and one on `echo-bias`, which `echo` names in its step only.
 fn many_interventions() -> Vec<InterventionV1> {
     let mut interventions: Vec<InterventionV1> = (0..12_u8)
         .map(|index| {
@@ -1558,6 +1577,7 @@ fn room_registry(zeta: &ProbePlugin, count: usize) -> TestResult<PluginRegistry>
         id: PluginId::new(),
         name: "wide",
         owned: room_types("wide", count),
+        has_driver: false,
     };
     registry.register_generated(&wide, None, None)?;
     Ok(registry)
