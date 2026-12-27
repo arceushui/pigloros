@@ -91,10 +91,14 @@ pub(super) fn confirm_database(
             let refusal = ResidentStartRefusalV1::UnknownHandedOutKeys(unknown);
             return Err(ResidentKeyErrorV1::from(refusal).into());
         }
-        let destroyed = holder.destroy_unknown(facts)?;
-        Ok(ResidentOutcomeV1::done(format!(
-            "The database is confirmed: {destroyed} handed-out keys that it doesn't know are destroyed.\nNext: start the Gateway."
-        )))
+        holder
+            .destroy_unknown(facts)
+            .map(|destroyed| {
+                ResidentOutcomeV1::done(format!(
+                    "The database is confirmed: {destroyed} handed-out keys that it doesn't know are destroyed.\nNext: start the Gateway."
+                ))
+            })
+            .map_err(ResidentCommandErrorV1::from)
     })
 }
 

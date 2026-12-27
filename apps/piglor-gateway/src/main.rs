@@ -303,9 +303,7 @@ fn resident_keys_command(
 ) -> std::process::ExitCode {
     #[cfg(target_os = "linux")]
     {
-        let result = ResidentKeyCommandV1::parse(arguments)
-            .and_then(|command| run_resident_keys(command, credential_directory));
-        print_resident_keys(result).into()
+        print_resident_keys(resident_keys_result(arguments, credential_directory)).into()
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -327,6 +325,16 @@ fn print_resident_keys(result: Result<ResidentOutcomeV1, ResidentCommandErrorV1>
             error.exit_code()
         }
     }
+}
+
+/// Parses a command and runs it.
+#[cfg(target_os = "linux")]
+fn resident_keys_result(
+    arguments: &[String],
+    credential_directory: Option<OsString>,
+) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
+    ResidentKeyCommandV1::parse(arguments)
+        .and_then(|command| run_resident_keys(command, credential_directory))
 }
 
 /// A command of a host runs under its own systemd unit, against the fixed
@@ -2051,8 +2059,7 @@ mod tests {
             arguments.iter().map(ToString::to_string).collect()
         };
         let run = |command: &[&str], credentials: Option<&str>| {
-            ResidentKeyCommandV1::parse(&arguments(command))
-                .and_then(|command| run_resident_keys(command, credentials.map(OsString::from)))
+            resident_keys_result(&arguments(command), credentials.map(OsString::from))
                 .err()
                 .map(|error| error.to_string())
         };
