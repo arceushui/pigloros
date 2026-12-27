@@ -46,8 +46,8 @@ use pos_core::{
     close_adapter_recording_v1, completed_adapter_call_v1,
     event::{CanonicalBytes, Event, EventDraft, EventOriginV1, Kind, SchemaVersion},
     geo_admission::{
-        GeoLocationAdmissionOutcome, GeoLocationAdmissionRequestV1, GeoLocationAdmissionStore,
-        GeoLocationReplayEvidenceV1, GeoLocationReplayVerifier,
+        require_subject_owns_timeline, GeoLocationAdmissionOutcome, GeoLocationAdmissionRequestV1,
+        GeoLocationAdmissionStore, GeoLocationReplayEvidenceV1, GeoLocationReplayVerifier,
     },
     geo_cell_admission::{
         hash_admission_snapshot_bytes, AdmissionConsentRecordV1, AdmissionEntitlementSnapshotV1,
@@ -2037,6 +2037,15 @@ impl SqliteStore {
     pub fn without_erasure_gate(mut self) -> Self {
         self.erasure_gate = None;
         self.erasure_topology_store_binding = None;
+        self
+    }
+
+    /// Open the containment gate without binding it, so that a fixture handle
+    /// keeps working after another connection writes the file.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn with_unbound_open_gate_for_test(mut self) -> Self {
+        self.erasure_gate = Some(Arc::new(ErasureContainmentGateV1::new_test_open()));
         self
     }
 
@@ -4675,9 +4684,12 @@ impl SqliteStore {
         else {
             return Err(CoreError::GeographicAdmissionValidationFailed);
         };
-        if !fence.permits(request) {
-            return Err(CoreError::GeographicAdmissionValidationFailed);
-        }
+        Self::require_permitted_owner(
+            tx,
+            fence.permits(request),
+            request.timeline(),
+            request.entity(),
+        )?;
         let consent_record = Self::geo_cell_consent_in_transaction(
             tx,
             request.fence().draft().consent_record_id(),
@@ -4689,15 +4701,30 @@ impl SqliteStore {
         self.validate_erasure_inventory_data_version()
     }
 
-    /// The fence, integrity and inventory a location admission writes under.
+    /// Refuse evidence the fence does not permit, or about anyone but the
+    /// Timeline's owner.
+    fn require_permitted_owner(
+        tx: &rusqlite::Transaction<'_>,
+        fence_permits: bool,
+        timeline: TimelineId,
+        subject: EntityId,
+    ) -> Result<(), CoreError> {
+        fence_permits
+            .then_some(())
+            .ok_or(CoreError::GeographicAdmissionValidationFailed)
+            .and_then(|()| Self::timeline_owner_in_transaction(tx, timeline))
+            .and_then(|owner| require_subject_owns_timeline(owner, subject))
+    }
+
+    /// The fence, owner, integrity and inventory a location admission writes under.
     fn require_geographic_write(
         &self,
         tx: &rusqlite::Transaction<'_>,
         request: &GeoLocationAdmissionRequestV1,
     ) -> Result<(), CoreError> {
-        if !Self::geographic_fence_permits_in_transaction(tx, request)? {
-            return Err(CoreError::GeographicAdmissionValidationFailed);
-        }
+        Self::geographic_fence_permits_in_transaction(tx, request).and_then(|permits| {
+            Self::require_permitted_owner(tx, permits, request.timeline(), request.entity())
+        })?;
         if !Self::geographic_admission_integrity_is_intact(tx, request.timeline())? {
             return Err(CoreError::GeographicAdmissionValidationFailed);
         }
@@ -5121,11 +5148,11 @@ impl GeographicAdmissionConsentResolver for SqliteStore {
     }
 }
 
-impl GeographicAdmissionStore for SqliteStore {
+impl SqliteStore {
     #[allow(clippy::too_many_lines)]
-    fn admit(
+    fn write_geo_cell(
         &mut self,
-        request: ValidatedGeographicAdmissionV1,
+        request: &ValidatedGeographicAdmissionV1,
     ) -> Result<GeographicAdmissionOutcome, CoreError> {
         let Ok(admitted_at) = self.clock.now() else {
             return Ok(GeographicAdmissionOutcome::Unavailable);
@@ -5136,7 +5163,7 @@ impl GeographicAdmissionStore for SqliteStore {
         let Ok(tx) = self.begin_immediate_transaction() else {
             return Ok(GeographicAdmissionOutcome::Unavailable);
         };
-        self.require_geo_cell_write(&tx, &request)?;
+        self.require_geo_cell_write(&tx, request)?;
         tx.execute(
             "DELETE FROM geographic_cell_admission_dedup WHERE expires_at <= ?1",
             params![i64::try_from(admitted_at.as_micros()).unwrap_or(i64::MAX)],
@@ -5147,7 +5174,7 @@ impl GeographicAdmissionStore for SqliteStore {
                 return Ok(GeographicAdmissionOutcome::Conflict);
             }
             let verified =
-                Self::verify_geo_cell_dedup_row(&tx, self.hasher.as_ref(), &row, &request)?;
+                Self::verify_geo_cell_dedup_row(&tx, self.hasher.as_ref(), &row, request)?;
             return if verified {
                 if tx.commit().is_err() {
                     return Ok(GeographicAdmissionOutcome::OutcomeUnknown);
@@ -5174,7 +5201,7 @@ impl GeographicAdmissionStore for SqliteStore {
             .map(|head| Seq::from_u64(u64::try_from(head).unwrap_or(0)).next())?;
         let snapshot_id = AdmissionSnapshotId::new();
         let snapshot =
-            AdmissionEntitlementSnapshotV1::new(snapshot_id.clone(), &request, event_id, event_seq);
+            AdmissionEntitlementSnapshotV1::new(snapshot_id.clone(), request, event_id, event_seq);
         let snapshot_cbor = snapshot.canonical_bytes();
         let snapshot_hash = snapshot.hash();
         let payload = request.payload(snapshot_id.clone(), snapshot_hash).encode();
@@ -5250,7 +5277,7 @@ impl GeographicAdmissionStore for SqliteStore {
             snapshot_id: snapshot_id.clone(),
             snapshot_hash,
         };
-        if !Self::verify_geo_cell_dedup_row(&tx, self.hasher.as_ref(), &row, &request)? {
+        if !Self::verify_geo_cell_dedup_row(&tx, self.hasher.as_ref(), &row, request)? {
             return Ok(GeographicAdmissionOutcome::OutcomeUnknown);
         }
         if tx.commit().is_err() {
@@ -5263,6 +5290,15 @@ impl GeographicAdmissionStore for SqliteStore {
             snapshot_id,
             snapshot_hash,
         })
+    }
+}
+
+impl GeographicAdmissionStore for SqliteStore {
+    fn admit(
+        &mut self,
+        request: ValidatedGeographicAdmissionV1,
+    ) -> Result<GeographicAdmissionOutcome, CoreError> {
+        self.with_geographic_fence(request.timeline(), |store| store.write_geo_cell(&request))
     }
 }
 
@@ -5384,16 +5420,22 @@ impl GeographicReplayVerifier for SqliteStore {
     }
 }
 
-impl GeoLocationAdmissionStore for SqliteStore {
-    fn protected_logical_head(&self, timeline: TimelineId) -> Result<Seq, CoreError> {
-        self.logical_head_unchecked(timeline)
+impl SqliteStore {
+    /// Run a geographic write, or its preflight, inside the erasure gate's
+    /// append fence. A store no host has bound keeps a gate that refuses.
+    fn with_geographic_fence<T>(
+        &mut self,
+        timeline: TimelineId,
+        effect: impl FnMut(&mut Self) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        self.with_erasure_fence(timeline, ErasureProtectedOperationV1::Append, effect)
     }
 
-    fn admit_geo_location(
+    fn write_geo_location(
         &mut self,
-        request: GeoLocationAdmissionRequestV1,
+        request: &GeoLocationAdmissionRequestV1,
     ) -> Result<GeoLocationAdmissionOutcome, CoreError> {
-        if !self.geographic_fence_permits(&request)? {
+        if !self.geographic_fence_permits(request)? {
             return Err(CoreError::GeographicAdmissionValidationFailed);
         }
         let admitted_at = self.clock.now()?;
@@ -5401,9 +5443,9 @@ impl GeoLocationAdmissionStore for SqliteStore {
         let tx = self
             .begin_immediate_transaction()
             .map_err(|error| CoreError::Storage(error.to_string()))?;
-        self.require_geographic_write(&tx, &request)?;
+        self.require_geographic_write(&tx, request)?;
 
-        if let Some(outcome) = Self::geographic_dedup_outcome(&tx, &request, admitted_at)? {
+        if let Some(outcome) = Self::geographic_dedup_outcome(&tx, request, admitted_at)? {
             return match tx.commit() {
                 Ok(()) => Ok(outcome),
                 Err(_) => Ok(GeoLocationAdmissionOutcome::outcome_unknown()),
@@ -5468,6 +5510,34 @@ impl GeoLocationAdmissionStore for SqliteStore {
             Ok(()) => Ok(GeoLocationAdmissionOutcome::accepted(event.id, event.seq)),
             Err(_) => Ok(GeoLocationAdmissionOutcome::outcome_unknown()),
         }
+    }
+}
+
+impl GeoLocationAdmissionStore for SqliteStore {
+    fn protected_logical_head(&self, timeline: TimelineId) -> Result<Seq, CoreError> {
+        self.logical_head_unchecked(timeline)
+    }
+
+    fn location_writer_head(
+        &mut self,
+        timeline: TimelineId,
+        subject: EntityId,
+    ) -> Result<Seq, CoreError> {
+        // A handle another writer has passed may hold a stale binding, so it
+        // says nothing about the owner.
+        self.validate_erasure_inventory_data_version()?;
+        self.timeline_owner(timeline)
+            .and_then(|owner| require_subject_owns_timeline(owner, subject))?;
+        self.with_geographic_fence(timeline, |store| store.logical_head_unchecked(timeline))
+    }
+
+    fn admit_geo_location(
+        &mut self,
+        request: GeoLocationAdmissionRequestV1,
+    ) -> Result<GeoLocationAdmissionOutcome, CoreError> {
+        self.with_geographic_fence(request.timeline(), |store| {
+            store.write_geo_location(&request)
+        })
     }
 }
 
@@ -17868,6 +17938,13 @@ mod tests {
         fixture_store(SqliteStore::open_in_memory().test_ok())
     }
 
+    /// Geographic evidence about a person goes only to their own Timeline.
+    pub(super) fn owned_timeline(store: &mut SqliteStore, name: &str, owner: EntityId) -> Timeline {
+        store
+            .create_timeline_with_meta(TimelineMeta::root_owned(name, owner))
+            .test_ok()
+    }
+
     #[test]
     fn generic_append_paths_reject_an_admitted_fork_inside_the_writer_transaction() {
         let mut store = new_store();
@@ -19115,10 +19192,8 @@ mod tests {
     #[test]
     fn geo_cell_commit_uncertainty_returns_recoverable_outcomes() {
         let mut store = new_store();
-        let timeline = store
-            .create_timeline("geo-cell-commit-uncertainty")
-            .test_ok();
         let entity = EntityId::new();
+        let timeline = owned_timeline(&mut store, "geo-cell-commit-uncertainty", entity);
         let (consent, fence, request) = geo_cell_request(timeline.id(), entity);
         store
             .set_geo_cell_admission_consent_record(consent)
@@ -19424,8 +19499,8 @@ mod tests {
     #[test]
     fn geographic_replay_verifier_reads_the_durable_event_snapshot_link() {
         let mut store = new_store();
-        let timeline = store.create_timeline("replay-row").test_ok();
         let entity = EntityId::new();
+        let timeline = owned_timeline(&mut store, "replay-row", entity);
         let missing_fence_error = store
             .admit_geo_location(geographic_request(timeline.id(), entity))
             .test_err();
@@ -19489,8 +19564,8 @@ mod tests {
             )
             .test_ok(),
         );
-        let timeline = store.create_timeline("revoked-fence").test_ok();
         let entity = EntityId::new();
+        let timeline = owned_timeline(&mut store, "revoked-fence", entity);
         store
             .set_geo_location_admission_fence(timeline.id(), entity, geographic_fence())
             .test_ok();
@@ -19522,8 +19597,8 @@ mod tests {
             ),
         ] {
             let mut store = new_store();
-            let timeline = store.create_timeline(name).test_ok();
             let entity = EntityId::new();
+            let timeline = owned_timeline(&mut store, name, entity);
             let request = geographic_request(timeline.id(), entity);
             store
                 .set_geo_location_admission_fence(timeline.id(), entity, geographic_fence())
@@ -23343,8 +23418,8 @@ mod tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn geographic_admission_reports_an_unknown_outcome_when_commit_aborts() {
         let mut store = new_store();
-        let timeline = store.create_timeline("geographic-commit-failure").test_ok();
         let entity = EntityId::new();
+        let timeline = owned_timeline(&mut store, "geographic-commit-failure", entity);
         store
             .set_geo_location_admission_fence(timeline.id(), entity, geographic_fence())
             .test_ok();
@@ -23361,10 +23436,8 @@ mod tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn retained_geographic_admission_reports_an_unknown_outcome_when_commit_aborts() {
         let mut store = new_store();
-        let timeline = store
-            .create_timeline("geographic-retained-commit-failure")
-            .test_ok();
         let entity = EntityId::new();
+        let timeline = owned_timeline(&mut store, "geographic-retained-commit-failure", entity);
         let request = geographic_request(timeline.id(), entity);
         store
             .set_geo_location_admission_fence(timeline.id(), entity, geographic_fence())
@@ -23400,8 +23473,8 @@ mod tests {
         );
 
         let mut store = new_store();
-        let timeline = store.create_timeline("missing-link-table").test_ok();
         let entity = EntityId::new();
+        let timeline = owned_timeline(&mut store, "missing-link-table", entity);
         store
             .set_geo_location_admission_fence(timeline.id(), entity, geographic_fence())
             .test_ok();
@@ -23435,8 +23508,8 @@ mod tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn geographic_admission_maps_durable_dedup_and_fence_failures() {
         let mut store = new_store();
-        let timeline = store.create_timeline("malformed-dedup-event").test_ok();
         let entity = EntityId::new();
+        let timeline = owned_timeline(&mut store, "malformed-dedup-event", entity);
         let request = geographic_request(timeline.id(), entity);
         store
             .set_geo_location_admission_fence(timeline.id(), entity, geographic_fence())
@@ -23458,8 +23531,8 @@ mod tests {
         ));
 
         let mut store = new_store();
-        let timeline = store.create_timeline("expired-dedup-delete").test_ok();
         let entity = EntityId::new();
+        let timeline = owned_timeline(&mut store, "expired-dedup-delete", entity);
         let request = geographic_request(timeline.id(), entity);
         store
             .set_geo_location_admission_fence(timeline.id(), entity, geographic_fence())
@@ -23519,8 +23592,8 @@ mod tests {
             ("dedup", "geographic_admission_dedup"),
         ] {
             let mut store = new_store();
-            let timeline = store.create_timeline(name).test_ok();
             let entity = EntityId::new();
+            let timeline = owned_timeline(&mut store, name, entity);
             store
                 .set_geo_location_admission_fence(timeline.id(), entity, geographic_fence())
                 .test_ok();
@@ -28021,8 +28094,8 @@ mod coverage_entrypoints {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn geographic_cell_dedup_verification_rejects_tampered_sidecars() {
         let mut store = tests::new_store();
-        let timeline = ok(store.create_timeline("geo-cell-consent-tamper"));
         let entity = EntityId::new();
+        let timeline = tests::owned_timeline(&mut store, "geo-cell-consent-tamper", entity);
         let (consent, fence, request) = tests::geo_cell_request(timeline.id(), entity);
         ok(store.set_geo_cell_admission_consent_record(consent));
         ok(store.set_geo_cell_admission_fence(timeline.id(), entity, fence));
@@ -28040,8 +28113,8 @@ mod coverage_entrypoints {
         );
 
         let mut store = tests::new_store();
-        let timeline = ok(store.create_timeline("geo-cell-link-tamper"));
         let entity = EntityId::new();
+        let timeline = tests::owned_timeline(&mut store, "geo-cell-link-tamper", entity);
         let (consent, fence, request) = tests::geo_cell_request(timeline.id(), entity);
         ok(store.set_geo_cell_admission_consent_record(consent));
         ok(store.set_geo_cell_admission_fence(timeline.id(), entity, fence));
@@ -28059,8 +28132,8 @@ mod coverage_entrypoints {
         );
 
         let mut store = tests::new_store();
-        let timeline = ok(store.create_timeline("geo-cell-consent-linkage-tamper"));
         let entity = EntityId::new();
+        let timeline = tests::owned_timeline(&mut store, "geo-cell-consent-linkage-tamper", entity);
         let (consent, fence, request) = tests::geo_cell_request(timeline.id(), entity);
         ok(store.set_geo_cell_admission_consent_record(consent));
         ok(store.set_geo_cell_admission_fence(timeline.id(), entity, fence));
