@@ -230,11 +230,11 @@ impl RunningV1 {
 impl ResidentKeyFilePortV1 for ResidentKeysV1 {
     fn remove_person_key(
         &self,
-        removal: ResidentPersonKeyRemovalV1,
+        removal: &ResidentPersonKeyRemovalV1,
     ) -> Result<(), ResidentKeyRemovalErrorV1> {
         let mut running = self.lock();
         self.remove_status();
-        let removed = running.remove(removal);
+        let removed = running.remove(*removal);
         self.write_status(&running);
         drop(running);
         self.wake.notify_one();

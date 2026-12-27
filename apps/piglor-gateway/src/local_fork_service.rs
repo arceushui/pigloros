@@ -2357,6 +2357,7 @@ pub mod tests {
                 owntracks_owner_key: None,
                 ledger: LedgerConfig::new(None, false),
                 local_erasure_trust_state: None,
+                resident_second_place: None,
             },
             shutdown,
         )
@@ -2886,6 +2887,7 @@ pub mod tests {
                 owntracks_owner_key: None,
                 ledger: LedgerConfig::new(None, false),
                 local_erasure_trust_state: Some(trust_state),
+                resident_second_place: None,
             },
             async {},
         )

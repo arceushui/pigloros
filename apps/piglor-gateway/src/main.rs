@@ -125,7 +125,7 @@ macro_rules! migrate_mode_synopsis {
     };
 }
 const USAGE_SYNOPSIS: &str = concat!(
-    "Usage: piglor-gateway <owntracks|erasure-admissions|serve --profile <profile> [addr] [sqlite-path] [--network-grant <owntracks|public-read-only>]... [--allowed-host <name>]... [--owntracks-owner-key <path>] [--require-local-fork-authority] [--require-local-erasure]|",
+    "Usage: piglor-gateway <owntracks|erasure-admissions|serve --profile <profile> [addr] [sqlite-path] [--network-grant <owntracks|public-read-only>]... [--allowed-host <name>]... [--owntracks-owner-key <path>] [--require-local-fork-authority] [--require-local-erasure] [--resident-second-place <directory>]|",
     migrate_mode_synopsis!(),
     "|provision-local-fork-authority <sqlite-path>|provision-local-principal <sqlite-path>|provision-world-bodies <sqlite-path>|provision-local-erasure <sqlite-path> --issued-by <key-id> --signer-owner <owner-id> --out <absolute-path> [--expiry <unix-seconds>] [--signer-epoch <epoch>] [--rotation routine|compromise]|advance-trust-policy <absolute-tps1-path>|provision-trust-state <absolute-tps1-path>|reset-trust-clock|resident-keys <command>|version>"
 );
@@ -1594,6 +1594,7 @@ mod tests {
             require_local_fork_authority: false,
             require_local_erasure: false,
             owner_store: true,
+            resident_second_place: None,
         };
         assert_eq!(
             owner_store_refusal(&flags, true, false),

@@ -72,11 +72,11 @@ pub fn prepare_resident_serve(
     refuse_noted_files(database)
 }
 
-/// A database that can't be opened is left for the host to refuse.
+/// A database that can't be read is left for the host to refuse.
 fn refuse_noted_files(database: Option<&str>) -> Result<(), ResidentServeErrorV1> {
     let store = database
         .filter(|path| Path::new(path).is_file())
-        .and_then(|path| SqliteStore::open(path).ok());
+        .and_then(|path| SqliteStore::open_read_only(path).ok());
     let Some(store) = store else {
         return Ok(());
     };
