@@ -437,6 +437,10 @@ PREFLIGHT_POLICY_STEPS = {
                 "python scripts/test_third_party_notices.py\n"
             ),
         },
+        {
+            "name": "Test the web package script and units",
+            "run": "python scripts/test_package_web.py",
+        },
     ),
     "source-policies": (
         {

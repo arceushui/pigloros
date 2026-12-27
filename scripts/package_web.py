@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""Assemble the web package a hardened host is given, beside the Gateway bundle.
+
+The package holds the `pos` program, the web unit, the client folder and its manifest, a
+CycloneDX SBOM, the licence notices and one digest list (`sha256sum --check SHA256SUMS`).
+
+It packages files that are already built:
+
+    cargo build --locked --release --bin pos
+    cargo metadata --format-version 1 --locked \\
+        --filter-platform x86_64-unknown-linux-gnu >metadata.json
+    package_web.py --pos target/release/pos --metadata metadata.json \\
+        --notices <third-party-notices artifact> OUTPUT_DIRECTORY
+
+The packaged `pos` checks the client folder, so a folder it would refuse to serve is never
+shipped.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CLIENT = ROOT / "deploy" / "web" / "client"
+UNITS = ROOT / "deploy" / "systemd" / "web"
+UNIT_FILES = ("piglor-web.service", "piglor-web.service.d/air-gapped.conf")
+NOTICE_FILES = ("THIRD-PARTY-NOTICES.txt", "third-party-notices.json")
+DIGEST_LIST = "SHA256SUMS"
+PACKAGE = "pos-cli"
+
+
+class PackageError(Exception):
+    """The package cannot be assembled."""
+
+
+def sbom(metadata: dict) -> dict:
+    """A CycloneDX list of `pos` and every crate its non-development graph links."""
+    packages = {package["id"]: package for package in metadata["packages"]}
+    edges = {
+        node["id"]: [
+            dependency["pkg"]
+            for dependency in node["deps"]
+            if any(kind["kind"] != "dev" for kind in dependency["dep_kinds"])
+        ]
+        for node in metadata["resolve"]["nodes"]
+    }
+    roots = [key for key, package in packages.items() if package["name"] == PACKAGE]
+    if len(roots) != 1:
+        raise PackageError(f"the metadata does not name one {PACKAGE} package")
+    linked: set[str] = set()
+    pending = list(roots)
+    while pending:
+        key = pending.pop()
+        if key not in linked:
+            linked.add(key)
+            pending.extend(edges[key])
+
+    def component(key: str) -> dict:
+        package = packages[key]
+        licence = package.get("license")
+        return {
+            "type": "application" if key == roots[0] else "library",
+            "name": package["name"],
+            "version": package["version"],
+            "licenses": [{"expression": licence}] if licence else [],
+        }
+
+    components = sorted(
+        (component(key) for key in linked if key != roots[0]),
+        key=lambda each: (each["name"], each["version"]),
+    )
+    return {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "version": 1,
+        "metadata": {"component": component(roots[0])},
+        "components": components,
+    }
+
+
+def copy(source: Path, target: Path, mode: int) -> None:
+    """Copy one plain file, with `mode`."""
+    if source.is_symlink() or not source.is_file():
+        raise PackageError(f"{source} is not a plain file")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, target)
+    target.chmod(mode)
+
+
+def check_client(pos: Path, client: Path) -> None:
+    """Let the packaged program check the packaged client folder."""
+    with tempfile.TemporaryDirectory() as scratch:
+        outcome = subprocess.run(
+            [pos, "web", "setup-files", client, "--out", scratch],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    if outcome.returncode != 0:
+        raise PackageError(f"pos refuses the client folder: {outcome.stderr.strip()}")
+
+
+def assemble(pos: Path, notices: Path, metadata: Path, client: Path, output: Path) -> None:
+    """Write the package into the new directory `output`."""
+    if output.exists() or output.is_symlink():
+        raise PackageError(f"{output} already exists")
+    bill = sbom(json.loads(metadata.read_text(encoding="utf-8")))
+    with tempfile.TemporaryDirectory(dir=output.parent) as scratch:
+        package = Path(scratch) / "package"
+        package.mkdir()
+        package.chmod(0o755)
+        copy(pos, package / "bin" / "pos", 0o755)
+        for name in UNIT_FILES:
+            copy(UNITS / name, package / "systemd" / name, 0o644)
+        for name in NOTICE_FILES:
+            copy(notices / name, package / "notices" / name, 0o644)
+        manifest = json.loads((client / "manifest.json").read_text(encoding="utf-8"))
+        for name in ["manifest.json", *(file["path"] for file in manifest["files"])]:
+            copy(client / name, package / "client" / name, 0o644)
+        check_client(package / "bin" / "pos", package / "client")
+        (package / "sbom.cdx.json").write_text(
+            json.dumps(bill, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        digests = "".join(
+            f"{hashlib.sha256(path.read_bytes()).hexdigest()}  "
+            f"{path.relative_to(package).as_posix()}\n"
+            for path in sorted(package.rglob("*"))
+            if path.is_file()
+        )
+        (package / DIGEST_LIST).write_text(digests, encoding="utf-8")
+        package.rename(output)
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--pos", type=Path, required=True)
+    parser.add_argument("--notices", type=Path, required=True)
+    parser.add_argument("--metadata", type=Path, required=True)
+    parser.add_argument("--client", type=Path, default=CLIENT)
+    parser.add_argument("output", type=Path)
+    arguments = parser.parse_args(argv)
+    try:
+        assemble(
+            arguments.pos,
+            arguments.notices,
+            arguments.metadata,
+            arguments.client,
+            arguments.output,
+        )
+    except (PackageError, OSError) as error:
+        print(f"package_web.py: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

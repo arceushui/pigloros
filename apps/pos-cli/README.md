@@ -1,0 +1,72 @@
+# pos-cli
+
+The `pos` program: command-line access to stores, Timelines and experiments, and the loopback
+server of the web client.
+
+## The web client server
+
+```bash
+pos web <client-folder> [--port 8081] [--gateway 127.0.0.1:8080]
+pos web check <client-folder> --setup <local-principal.toml>
+pos web setup-files <client-folder> --out <directory>
+```
+
+`pos web` serves the client folder on `127.0.0.1` and `::1` and passes `/v1/*` and `/health` to
+the Gateway, which must be on a loopback address. Open `http://localhost:8081/`; a page asked for
+at a loopback address is sent on to that name.
+
+A call passes with its method, target, headers and body unchanged apart from the headers of one
+connection, and the answer is streamed back. No call is sent twice. The server answers for itself
+only when:
+
+| Status | Meaning |
+| --- | --- |
+| `400`, `413` | The request has a repeated or forwarding header, a `Transfer-Encoding`, a path that is not plain, or a body over 1 MiB |
+| `403` | `Host`, `Origin` or `Sec-Fetch-Site` does not name this server's own page |
+| `502` `urn:pigloros:web:v1:problem:gateway-not-reached` | The Gateway was not reached; nothing was sent |
+| `504` `urn:pigloros:web:v1:problem:gateway-outcome-unknown` | Sent, no answer within 60 seconds or the connection broke; the outcome is unknown |
+
+A request with an `Idempotency-Key` can be repeated after either.
+
+### Client folder
+
+`manifest.json` lists every file of the client. All of them are read and checked at start and
+served from memory; a missing, extra, changed or linked file, or no `index.html`, stops the start.
+The folder holds at most 256 files and 32 MiB, and no path under `v1/`, `health` or `authoring/`.
+The server logs the manifest's BLAKE3 digest, to be compared with the published one.
+
+```json
+{
+  "format_version": 1,
+  "client_version": "1.0.0",
+  "gateway_release": "0.1.0",
+  "operations": ["session.read", "scenario-room.create"],
+  "consents": [{ "purpose": "operation", "data_categories": ["scenario-room"] }],
+  "files": [{ "path": "index.html", "size": 350, "blake3": "<64 hex digits>" }]
+}
+```
+
+`pos web check` makes the same checks without serving, prints the Gateway release the client was
+tested with and every permission or consent the client needs that the setup document does not
+grant, and fails if there is one.
+
+`pos web setup-files` writes, for a new host and with new ids, `local-principal.toml` (granting
+what the manifest needs), `world-bodies.toml` and `person-id.txt`, readable by their owner only.
+It replaces no file.
+
+The folder in [`deploy/web/client`](../../deploy/web/client) is a test page, not the web client.
+
+## Installing on a hardened host
+
+`scripts/package_web.py` assembles the package from a release build: `bin/pos`, the unit, the
+client folder, an SBOM, the licence notices and `SHA256SUMS`. It goes beside the Gateway bundle.
+
+1. Check the package with `sha256sum --check SHA256SUMS`.
+2. As root, install `bin/pos` to `/usr/bin/pos`, `client/` to `/usr/share/pigloros-web/client`
+   and `systemd/piglor-web.service` to `/etc/systemd/system/`. On an Air-Gapped host also install
+   `systemd/piglor-web.service.d/air-gapped.conf`; its Gateway unit must set
+   `PrivateNetwork=yes`.
+3. Run `pos web setup-files /usr/share/pigloros-web/client --out <new directory>` and give its two
+   documents to the Gateway's [provisioning](../piglor-gateway/README.md#local-principal) units.
+4. `systemctl enable --now piglor-web.service`. It starts whenever the Gateway starts.
+5. Compare the manifest digest in the unit's log with the published one.
