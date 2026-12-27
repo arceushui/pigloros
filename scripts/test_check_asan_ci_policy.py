@@ -473,8 +473,8 @@ class AsanCiPolicyTests(unittest.TestCase):
             with self.subTest(check=check):
                 self.assert_rejected(drop_core_condition)
 
-    def test_shards_must_wait_for_the_complete_standard_set(self) -> None:
-        for dropped in ("codeql", "static-launcher", "coverage"):
+    def test_shards_must_wait_for_the_core_set_and_archive_build(self) -> None:
+        for dropped in ("clippy", "asan-build", "coverage"):
             with self.subTest(dropped=dropped):
                 self.assert_rejected(
                     lambda workflow, dropped=dropped: workflow["jobs"]["asan"].update(
@@ -490,7 +490,7 @@ class AsanCiPolicyTests(unittest.TestCase):
         self.assert_rejected(
             lambda workflow: workflow["jobs"]["asan"].update(
                 {"if": workflow["jobs"]["asan"]["if"].replace(
-                    "needs.codeql.result == 'success' && ", "")}
+                    "needs.asan-build.result == 'success' && ", "")}
             )
         )
 

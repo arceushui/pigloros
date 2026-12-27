@@ -6,7 +6,9 @@
 #   test         — cargo nextest --all-features in 3 shards + doctests (no ignored
 #                  or unrun test)
 #   clippy       — pedantic + -D warnings; also the all-features, all-targets
-#                  type check
+#                  type check, and the separate fuzz workspace
+#   lockfiles    — Cargo would change neither Cargo.lock nor fuzz/Cargo.lock
+#                  (pinned-dependencies job)
 #   coverage     — lines ≥99%, regions ≥99%
 #   cargo-crap   — no CRAP regressions; new functions score ≤30
 #   audit        — cargo-audit (CVE advisories)
@@ -86,11 +88,12 @@ env:
 # releases at most eight heavy standard jobs. The lightweight cargo-crap
 # analysis starts as soon as hosted coverage (and the native lane, when in
 # scope) succeeds, so main publishes its trusted baseline without waiting for
-# the other core jobs. Mutation and the ASan shards follow the complete
-# standard set as the final expensive stage and run beside each other. The
-# native Windows owner lane starts after the ledger Windows runner and runs
-# beside every other stage: only cargo-crap (native LCOV) waits for it, and
-# ci-gate requires both results directly.
+# the other core jobs. Mutation also starts from the core set, and the ASan
+# shards start from it and the ASan archive build: neither uses another
+# standard job's output, so neither waits for one. The native Windows owner
+# lane starts after the ledger Windows runner and runs beside every other
+# stage: only cargo-crap (native LCOV) waits for it. ci-gate requires every
+# one of these results directly.
 #
 # Each later stage needs the earlier stages' jobs directly and repeats their
 # pass rule as its condition (the *-stage-needs and *-stage-if anchors), so no
@@ -1031,6 +1034,15 @@ jobs:
           read -ra packages <<<"${CARGO_PACKAGES}"
           cargo clippy "${packages[@]}" --all-features --all-targets --locked -- \
             -D warnings -W clippy::pedantic
+      # The fuzz workspace is separate and depends on workspace crates, so every
+      # Rust change lints it, whatever the package scope. It shares the
+      # workspace target directory to reuse the cached dependencies.
+      - name: cargo clippy (fuzz workspace, pedantic, deny warnings)
+        env:
+          CARGO_TARGET_DIR: target
+        run: >
+          cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked --no-deps
+          -- -D warnings -W clippy::pedantic
       # Library and binary targets only: the shim's test targets depend on
       # pos-crypto, whose C build cannot target MSVC from this Linux runner.
       # The native owner-bridge-windows job lints every target with these flags.
@@ -1712,7 +1724,7 @@ jobs:
   # rust-src is intentionally absent.
   asan:
     name: asan shard (${{ matrix.shard }})
-    needs: &standard-stage-needs
+    needs:
       - ci_change_scope
       - trunk-pr
       - pinned-dependencies
@@ -1728,17 +1740,7 @@ jobs:
       - test-shards
       - clippy
       - coverage
-      - codeql
-      - rustdoc
-      - reference-evaluator-release
-      - materialize-conformance-bundles
-      - audit
-      - ledger-windows
-      - docker-build
-      - world-client-wasm
-      - world-client-browser-parity
       - asan-build
-      - static-launcher
     # The shards run beside diff mutation testing; ci-gate requires both.
     if: >-
       ${{ !cancelled() && needs.ci_change_scope.result == 'success' &&
@@ -1765,25 +1767,8 @@ jobs:
       (needs.ci_change_scope.outputs.rust == 'false' && needs.fmt.result == 'skipped' &&
       needs.feature-matrix.result == 'skipped' && needs.test.result == 'skipped' &&
       needs.test-shards.result == 'skipped' && needs.clippy.result == 'skipped' &&
-      needs.coverage.result == 'skipped')) && needs.codeql.result == 'success' &&
-      ((needs.ci_change_scope.outputs.rust != 'false' && needs.rustdoc.result == 'success'
-      && needs.reference-evaluator-release.result == 'success' &&
-      needs.materialize-conformance-bundles.result == 'success' &&
-      needs.audit.result == 'success' && needs.ledger-windows.result == 'success' &&
-      needs.docker-build.result == 'success' &&
-      needs.world-client-wasm.result == 'success' &&
-      needs.world-client-browser-parity.result == 'success' &&
-      needs.asan-build.result == 'success' && needs.static-launcher.result == 'success')
-      || (needs.ci_change_scope.outputs.rust == 'false' &&
-      needs.rustdoc.result == 'skipped' &&
-      needs.reference-evaluator-release.result == 'skipped' &&
-      needs.materialize-conformance-bundles.result == 'skipped' &&
-      needs.audit.result == 'skipped' && needs.ledger-windows.result == 'skipped' &&
-      needs.docker-build.result == 'skipped' &&
-      needs.world-client-wasm.result == 'skipped' &&
-      needs.world-client-browser-parity.result == 'skipped' &&
-      needs.asan-build.result == 'skipped' && needs.static-launcher.result == 'skipped'))
-      && needs.asan-build.result == 'success' &&
+      needs.coverage.result == 'skipped')) &&
+      needs.asan-build.result == 'success' &&
       (needs.ci_change_scope.outputs.rust == 'true' ||
       github.event_name != 'pull_request') }}
     runs-on: ubuntu-24.04
@@ -2093,7 +2078,7 @@ jobs:
 
   mutation-checks:
     name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && !startsWith(github.head_ref, 'trunk-merge/') && 'draft-mutation-lane' || 'diff mutation testing' }}
-    needs: *standard-stage-needs
+    needs: *core-stage-needs
     if: >-
       ${{ !cancelled() && needs.ci_change_scope.result == 'success' &&
       needs.conformance-fixtures.result == 'success' &&
@@ -2119,25 +2104,8 @@ jobs:
       (needs.ci_change_scope.outputs.rust == 'false' && needs.fmt.result == 'skipped' &&
       needs.feature-matrix.result == 'skipped' && needs.test.result == 'skipped' &&
       needs.test-shards.result == 'skipped' && needs.clippy.result == 'skipped' &&
-      needs.coverage.result == 'skipped')) && needs.codeql.result == 'success' &&
-      ((needs.ci_change_scope.outputs.rust != 'false' && needs.rustdoc.result == 'success'
-      && needs.reference-evaluator-release.result == 'success' &&
-      needs.materialize-conformance-bundles.result == 'success' &&
-      needs.audit.result == 'success' && needs.ledger-windows.result == 'success' &&
-      needs.docker-build.result == 'success' &&
-      needs.world-client-wasm.result == 'success' &&
-      needs.world-client-browser-parity.result == 'success' &&
-      needs.asan-build.result == 'success' && needs.static-launcher.result == 'success')
-      || (needs.ci_change_scope.outputs.rust == 'false' &&
-      needs.rustdoc.result == 'skipped' &&
-      needs.reference-evaluator-release.result == 'skipped' &&
-      needs.materialize-conformance-bundles.result == 'skipped' &&
-      needs.audit.result == 'skipped' && needs.ledger-windows.result == 'skipped' &&
-      needs.docker-build.result == 'skipped' &&
-      needs.world-client-wasm.result == 'skipped' &&
-      needs.world-client-browser-parity.result == 'skipped' &&
-      needs.asan-build.result == 'skipped' && needs.static-launcher.result == 'skipped'))
-      && github.event_name == 'pull_request' &&
+      needs.coverage.result == 'skipped')) &&
+      github.event_name == 'pull_request' &&
       needs.ci_change_scope.outputs.rust == 'true' }}
     permissions:
       contents: read
@@ -2216,6 +2184,9 @@ jobs:
         run: python scripts/test_agent_edit_guard.py
       - name: Test the pre-commit lockfile check
         run: python scripts/test_pre_commit_lockfile.py
+      # A commit may skip the pre-commit hook, so its check runs here too.
+      - name: Check that Cargo would change neither lockfile
+        run: bash scripts/check_staged_lockfiles.sh "" fuzz/
       - name: Test that no workflow lets rustup install on its own
         run: python scripts/test_rustup_auto_install_policy.py
       - name: Test provider conformance judge
@@ -2320,6 +2291,10 @@ jobs:
         run: |
           python scripts/check_hand_built_credentials_feature.py
           python scripts/test_check_hand_built_credentials_feature.py
+      - name: Check resident key crate dependency policy
+        run: |
+          python scripts/check_resident_keys_dependencies.py
+          python scripts/test_check_resident_keys_dependencies.py
       - name: Check Gateway host-call confinement policy
         run: |
           python scripts/check_gateway_host_calls.py

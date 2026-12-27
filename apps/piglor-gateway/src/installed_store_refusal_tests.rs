@@ -195,7 +195,12 @@ impl Fixture {
             ],
         )?;
         let request = self.erasure_request()?;
-        provision_local_erasure_from_credentials(&request, &credentials, &self.deployment.state)?;
+        provision_local_erasure_from_credentials(
+            &request,
+            &credentials,
+            &self.deployment.state,
+            &mut std::io::sink(),
+        )?;
         Ok(())
     }
 
