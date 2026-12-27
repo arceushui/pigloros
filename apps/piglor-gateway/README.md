@@ -495,8 +495,9 @@ exports and `appendSignal` are unchanged. A later TPS1 that accepts the row agai
 through without a restart.
 
 A `serve` that starts while the row is refused registers nothing until it is restarted.
-`submitAction` then still answers exact retries and is otherwise `400 unsupported-version`, and
-every authorized, well-formed simulated action is `409 incompatible-profile`.
+`submitAction` then still answers exact retries and is otherwise `400 unsupported-version`, and a
+simulated action that finds no preview or no receipt is `409 incompatible-profile`, while an exact
+retry of an accepted one still answers its stored result.
 
 #### First provisioning
 

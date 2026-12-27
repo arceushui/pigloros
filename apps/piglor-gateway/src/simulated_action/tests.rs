@@ -322,11 +322,11 @@ async fn an_unbound_catalogue_leaves_the_gateway_serving() {
     drop(served);
 }
 
-/// ADR-141 D4: without an installed catalogue an authorized action is
-/// `409 incompatible-profile` and opens nothing, and the gate comes before
-/// the readiness latch.
+/// Without an installed catalogue an authorized action that finds no preview
+/// or no receipt is `409 incompatible-profile` and opens nothing; every other
+/// refusal keeps its own answer, and the readiness latch comes first.
 #[tokio::test]
-async fn the_release_catalogue_refuses_every_authorized_action() {
+async fn the_release_catalogue_admits_no_fresh_action() {
     let directory = must(tempfile::tempdir());
     let served = must(
         served_with(
@@ -337,10 +337,30 @@ async fn the_release_catalogue_refuses_every_authorized_action() {
         .await,
     );
     let preview_id = preview_must(&served, "p-1").await;
+    // An unknown preview, an absent factual Timeline and a stale observation
+    // of it.
+    for (preview, attempt) in [
+        (EventId::new(), (1, 0)),
+        (preview_id, (1, 0)),
+        (preview_id, (1, 5)),
+    ] {
+        let refusal = refusal_on(&served.gateway, preview, "a-1", attempt).await;
+        assert_eq!(refusal, "Refused(IncompatibleProfile)");
+    }
+    assert!(factual_must(&served.gateway, preview_id).await.is_none());
+
+    let slots = take_all_slots(&served);
+    let refusal = refusal_on(&served.gateway, preview_id, "a-1", (1, 0)).await;
+    assert_eq!(refusal, "Refused(InFlightLimit)");
+    drop(slots);
+
+    misshapen_factual(&served.gateway, preview_id, "other", must(actor())).await;
+    let refusal = refusal_on(&served.gateway, preview_id, "a-1", (1, 0)).await;
+    assert_eq!(refusal, "Preview(Internal)");
+
     served.gateway.action_readiness.set_ready(false);
     let refusal = refusal_on(&served.gateway, preview_id, "a-1", (1, 0)).await;
-    assert_eq!(refusal, "Refused(IncompatibleProfile)");
-    assert!(factual_must(&served.gateway, preview_id).await.is_none());
+    assert_eq!(refusal, "Refused(AdmissionUnready)");
     stop_served(&served).await;
     drop(served);
 }
