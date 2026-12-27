@@ -2,7 +2,7 @@
 //! every refusal, the rendering of a page and the three routes on the
 //! production composition.
 
-use std::{num::NonZeroU64, time::Duration};
+use std::{num::NonZeroU64, sync::Arc, time::Duration};
 
 use axum::{
     body::Body,
@@ -11,13 +11,14 @@ use axum::{
 };
 use piglor_ledger::LedgerView;
 use pos_core::{
-    CoreError, EntityId, ErasureReferenceV1, ErasureReplayClaimV1, GatewayModeProfileRefV1,
-    PrincipalRefV1, ResidentFileNoteV1, ResidentHolderV1, ResidentKeyAssignmentV1,
-    ResidentKeyStorePortV1, ResidentLoggedErasureV1, ResidentNotedFileV1, WallTime,
+    CoreError, EntityId, ErasureContainmentGateV1, ErasureReferenceV1, ErasureReplayClaimV1,
+    EventStore as _, GatewayModeProfileRefV1, PrincipalRefV1, ResidentFileNoteV1, ResidentHolderV1,
+    ResidentKeyAssignmentV1, ResidentKeyStorePortV1, ResidentLoggedErasureV1, ResidentNotedFileV1,
+    TimelineId, WallTime,
 };
 use pos_runtime::{
-    export_manifest_digest_v1, export_member_digest_v1, ErasureCoordinatorCompositionV1,
-    ExportClaimV1, ExportMemberContentV1,
+    decode_export_ensemble_member_v1, export_manifest_digest_v1, export_member_digest_v1,
+    ErasureCoordinatorCompositionV1, ExportClaimV1, ExportMemberContentV1,
 };
 use pos_store::{sqlite::SqliteStore, StoreConfig};
 use tower::ServiceExt;
@@ -26,12 +27,21 @@ use super::*;
 use crate::{
     decision_preview::tests::store_path,
     executor::decision_preview::tests::{actor, PRINCIPAL},
-    executor::subject_export::{tests::MustV1, ExportLimitsV1},
+    executor::subject_export::{
+        export_results_root,
+        tests::{
+            admit_geography, enroll_results_root, recorded_results_root, seed_records, MustV1,
+        },
+        ExportLimitsV1,
+    },
     local_principal::{
         local_gateway, owner_seed::seed_owner_grants, provision_on_host, LocalConsentDraftV1,
         LocalConsentGrantDraftV1, LocalPrincipalProvisionV1,
     },
-    mode_profile::{bind_test_store, test_attach_host, test_binding, GatewayModeProfileIdV1},
+    mode_profile::{
+        attach_offline_writer_v1, bind_test_store, test_attach_host, test_binding,
+        GatewayModeProfileIdV1,
+    },
     operation::ACTOR_ENTITY_HEADER,
     router,
     scenario_room::digest_bytes,
@@ -179,25 +189,42 @@ async fn served_with(
     export_permitted: bool,
     grants: &[GatewayOperationV1],
 ) -> ServedRoutes {
+    served_over(
+        directory,
+        &provision(categories, export_permitted, grants),
+        (GatewayHostStoreV1::Standard, |_| ()),
+    )
+    .await
+}
+
+/// A served Gateway of `provision` over a host of kind `kind`, opened after
+/// `prepare` ran on the store's path.
+async fn served_over(
+    directory: &tempfile::TempDir,
+    provision: &LocalPrincipalProvisionV1,
+    (kind, prepare): (GatewayHostStoreV1, fn(&str)),
+) -> ServedRoutes {
     let path = store_path(directory).must();
     bind_test_store(
         &mut SqliteStore::open(&path).must(),
         GatewayModeProfileIdV1::Local,
     )
     .must();
-    let host = || {
+    let host = |kind| {
         open_recovered_erasure_host(
             StoreConfig::Sqlite { path: path.clone() },
-            GatewayHostStoreV1::Standard,
+            kind,
             &ErasureCoordinatorCompositionV1::closed(),
         )
     };
-    let provision = provision(categories, export_permitted, grants);
-    provision_on_host(&mut host().must(), &provision).must();
-    seed_owner_grants(&path, &provision).must();
-    provision_on_host(&mut host().must(), &provision).must();
+    let standard = || host(GatewayHostStoreV1::Standard);
+    provision_on_host(&mut standard().must(), provision).must();
+    seed_owner_grants(&path, provision).must();
+    provision_on_host(&mut standard().must(), provision).must();
+    prepare(&path);
     let binding = test_binding(GatewayModeProfileIdV1::Local, []);
-    let gateway = local_gateway(test_attach_host(host().must(), &binding), None, &binding).must();
+    let host = test_attach_host(host(kind).must(), &binding);
+    let gateway = local_gateway(host, None, &binding).must();
     let app = router(AppState {
         gateway: gateway.clone(),
         ledger_view: LedgerView::default(),
@@ -1478,4 +1505,196 @@ fn the_export_grants_are_keyed_and_only_the_status_is_exempt() {
     assert!(!GatewayOperationV1::CREATE_EXPORT.consent_exempt());
     assert!(GatewayOperationV1::READ_EXPORT.consent_exempt());
     assert!(!GatewayOperationV1::READ_EXPORT_MEMBER.consent_exempt());
+}
+
+/// Record the fixture actor's results root with its counterfactual records.
+async fn counterfactual_root(gateway: &Gateway) -> TimelineId {
+    let actor = actor().must();
+    gateway
+        .store
+        .subject_export_command(move |host| {
+            let root = recorded_results_root(host, actor);
+            seed_records(host, root);
+            Ok(root)
+        })
+        .await
+        .must()
+        .must()
+}
+
+/// Create an export of `include` under `key` and read its first page.
+async fn exported(app: &Router, key: &str, include: &Value) -> (String, Value) {
+    let created = create(app, key, &request_of(include)).await;
+    assert_eq!(created.status, StatusCode::ACCEPTED);
+    let id = export_id_of(&created);
+    let page = get(app, &format!("/v1/me/exports/{id}")).await;
+    assert_eq!(page.status, StatusCode::OK);
+    (id, page.json())
+}
+
+fn classes_of(page: &Value) -> Vec<Value> {
+    page["members"]
+        .as_array()
+        .ok_or("members")
+        .must()
+        .iter()
+        .map(|member| member["class"].clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn an_ensemble_export_is_admitted_retried_read_and_delivered() {
+    let directory = tempfile::tempdir().must();
+    let served = served(&directory).await;
+    owned_root(&served.gateway).await;
+    let root = counterfactual_root(&served.gateway).await;
+    let include = json!(["events", "ensemble"]);
+    let created = create(&served.app, "k-1", &request_of(&include)).await;
+    assert_eq!(created.status, StatusCode::ACCEPTED);
+    let retried = create(&served.app, "k-1", &request_of(&include)).await;
+    assert_eq!(retried.status, StatusCode::ACCEPTED);
+    assert_eq!(retried.body, created.body);
+
+    let id = export_id_of(&created);
+    let page = get(&served.app, &format!("/v1/me/exports/{id}"))
+        .await
+        .json();
+    assert_eq!(page["include"], include);
+    assert_eq!(page["state"], "exported");
+    assert_eq!(page["replay_claim"], "exact");
+    assert_eq!(page["member_count"], 3);
+    assert_eq!(
+        classes_of(&page),
+        [json!("repro-manifest"), json!("events"), json!("ensemble")]
+    );
+    let delivered = get(&served.app, &format!("/v1/me/exports/{id}/members/2")).await;
+    assert_eq!(delivered.status, StatusCode::OK);
+    assert_eq!(delivered.headers[header::CONTENT_TYPE], "application/cbor");
+    let member = &page["members"][2];
+    assert_eq!(member["state"], "none");
+    assert_eq!(
+        member["digest"],
+        hex_of(export_member_digest_v1(&delivered.body))
+    );
+    assert_eq!(member["byte_size"], delivered.body.len());
+    let decoded = decode_export_ensemble_member_v1(&delivered.body, actor().must())
+        .map_err(|error| error.to_string())
+        .must();
+    assert_eq!((decoded.timeline_id, decoded.rows.len()), (root, 3));
+    finish(&served).await;
+    drop(served);
+}
+
+#[tokio::test]
+async fn an_ensemble_export_without_a_results_root_is_only_the_manifest() {
+    let directory = tempfile::tempdir().must();
+    let served = served(&directory).await;
+    owned_root(&served.gateway).await;
+    let (_, page) = exported(&served.app, "k-1", &json!(["ensemble"])).await;
+    assert_eq!(page["include"], json!(["ensemble"]));
+    assert_eq!(page["state"], "exported");
+    assert_eq!(page["replay_claim"], "exact");
+    assert_eq!(classes_of(&page), [json!("repro-manifest")]);
+    finish(&served).await;
+    drop(served);
+}
+
+#[tokio::test]
+async fn a_frozen_results_root_degrades_the_ensemble_member_over_http() {
+    let directory = tempfile::tempdir().must();
+    let served = served(&directory).await;
+    let root = counterfactual_root(&served.gateway).await;
+    let (id, _) = exported(&served.app, "k-1", &json!(["ensemble"])).await;
+    let frozen = served
+        .gateway
+        .store
+        .run_on_host(move |host| host.freeze_timeline_for_test(root))
+        .await;
+    assert!(matches!(frozen, Ok(Some(()))));
+
+    let page = get(&served.app, &format!("/v1/me/exports/{id}"))
+        .await
+        .json();
+    let (later, pinned) = exported(&served.app, "k-2", &json!(["ensemble"])).await;
+    assert_eq!(page["state"], "degraded");
+    for (export, read) in [(id, page), (later, pinned)] {
+        assert_eq!(read["members"][1]["state"], "evidence-missing");
+        assert_eq!(
+            read["availability"]["withheld"],
+            json!([{"member": "/members/1/digest", "reason": "deleted"}])
+        );
+        let member = get(&served.app, &format!("/v1/me/exports/{export}/members/1")).await;
+        assert_eq!(
+            (member.status, member.code()),
+            (StatusCode::FORBIDDEN, json!("deleted"))
+        );
+    }
+    finish(&served).await;
+    drop(served);
+}
+
+/// Enroll the fixture actor's results root in the store at `path`, as the
+/// offline writer.
+fn enrolled_results_root(path: &str) {
+    let mut store = SqliteStore::open(path).must();
+    attach_offline_writer_v1(&mut store)
+        .map_err(|error| format!("{error:?}"))
+        .must();
+    store
+        .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
+        .must();
+    enroll_results_root(&mut store, actor().must());
+}
+
+#[tokio::test]
+async fn a_hidden_results_root_is_withheld_as_unavailable_over_http() {
+    let directory = tempfile::tempdir().must();
+    let served = served_over(
+        &directory,
+        &provision(&["export"], true, &EXPORT_GRANTS),
+        (GatewayHostStoreV1::OwnTracks, enrolled_results_root),
+    )
+    .await;
+    let acting = actor().must();
+    let root = export_results_root(acting);
+    served
+        .gateway
+        .store
+        .subject_export_command(move |host| {
+            seed_records(host, root);
+            Ok(())
+        })
+        .await
+        .must()
+        .must();
+    let (id, _) = exported(&served.app, "k-1", &json!(["ensemble"])).await;
+    served
+        .gateway
+        .store
+        .subject_export_command(move |host| {
+            admit_geography(host, root, acting);
+            Ok(())
+        })
+        .await
+        .must()
+        .must();
+
+    let page = get(&served.app, &format!("/v1/me/exports/{id}"))
+        .await
+        .json();
+    let (later, pinned) = exported(&served.app, "k-2", &json!(["ensemble"])).await;
+    assert_eq!(page["state"], "degraded");
+    for (export, read) in [(id, page), (later, pinned)] {
+        assert_eq!(
+            read["availability"]["withheld"],
+            json!([{"member": "/members/1/digest", "reason": "unavailable"}])
+        );
+        let member = get(&served.app, &format!("/v1/me/exports/{export}/members/1")).await;
+        assert_eq!(
+            (member.status, member.code()),
+            (StatusCode::NOT_FOUND, json!("not-found-or-unavailable"))
+        );
+    }
+    finish(&served).await;
+    drop(served);
 }
