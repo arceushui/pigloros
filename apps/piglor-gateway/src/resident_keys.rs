@@ -168,7 +168,7 @@ pub enum ResidentCommandErrorV1 {
     NeedsNewKey,
     #[error("{}", loss_advice(*.0))]
     LossDiffers(ResidentRestoreCheckV1),
-    #[error("The new key file is written, but the database couldn't record the keys that it lacks, so the next start is refused for lost keys. Check the database, then run this command again. If the next start is still refused for lost keys, run start-again, which records them.")]
+    #[error("The new key file is written, but the database couldn't record the keys that it lacks. Don't start the Gateway: check the database, then run start-again, which records them and erases their revisions. After start-again-without-old-file, run that once more first, which puts the new credential in place.")]
     LostNotRecorded,
     #[error("{0}\nNothing was changed.")]
     Refused(Box<Self>),
