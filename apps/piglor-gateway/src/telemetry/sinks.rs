@@ -90,8 +90,10 @@ impl SinkSetupV1 {
     }
 }
 
-/// A duplicate of standard error, so a stuck write holds no lock that
-/// another writer of standard error needs.
+/// The writer of standard error.
+///
+/// On Unix it is a duplicate, so a stuck write holds no lock that another
+/// writer of standard error needs.
 fn stderr_copy() -> io::Result<Box<dyn Write + Send>> {
     #[cfg(unix)]
     let copy = std::os::fd::AsFd::as_fd(&io::stderr())
