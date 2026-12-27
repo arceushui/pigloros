@@ -123,8 +123,8 @@ fn validate_purpose(
     policy: &ConsentGrantPolicyV1,
     purpose: &BoundPurposeV1<'_>,
 ) -> Result<(), ConsentGrantErrorV1> {
-    if purpose.subject_id != policy.subject_id
-        || purpose.origin_logical_seq != policy.grant_seq
+    let grant = (policy.subject_id, policy.grant_seq);
+    if (purpose.subject_id, purpose.origin_logical_seq) != grant
         || purpose.key_use != SubjectKeyUseV1::Bootstrap
         || purpose.event_type != CONSENT_GRANTED_V1_EVENT_TYPE
         || purpose.schema_version != 1
