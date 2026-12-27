@@ -721,7 +721,7 @@ class ListTests(unittest.TestCase):
                     self.assertIn("--require-local-erasure", paths[0].read_text())
 
     def test_hard_caps_match_the_source(self) -> None:
-        source = (ROOT / "crates/pos-conformance/src/profile_contract.rs").read_text()
+        source = (ROOT / "crates/pos-conformance/src/shared_primitives.rs").read_text()
         block = source.split("DETERMINISTIC_BUDGET_HARD_CAPS_V1: DeterministicBudgetV1")[1]
         block = block.split("};")[0]
         declared = {}
