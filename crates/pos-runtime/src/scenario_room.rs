@@ -301,7 +301,7 @@ fn hash_count(hasher: &mut blake3::Hasher, count: usize) {
 }
 
 /// The most Event types one room Plugin's `may_write` lists.
-pub const MAX_ROOM_PLUGIN_MAY_WRITE_V1: usize = 32;
+pub(crate) const MAX_ROOM_PLUGIN_MAY_WRITE_V1: usize = 32;
 
 /// What the installed registry says about a Plugin a room names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -323,7 +323,7 @@ pub struct RoomPluginEvidenceV1 {
     /// composition hash.
     pub capability_set_hash: Option<Hash>,
     /// The owned Event types, sorted; `None` as `capability_set_hash`, or for
-    /// more than [`MAX_ROOM_PLUGIN_MAY_WRITE_V1`] types, which are never cut.
+    /// more than 32 types, which are never cut.
     pub may_write: Option<Vec<String>>,
     /// `None` for a Plugin that is not installed, or whose registration is
     /// neither available nor revoked.

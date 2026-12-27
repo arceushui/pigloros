@@ -3,7 +3,8 @@
 //!
 //! Three Drivers run a Fork of a factual root that holds one recorded Tick.
 //! `signal` reacts to assigned values and to `echo`, `echo` reacts to
-//! `signal`, and an observer that owns no Event type steps with them.
+//! `signal`, and an observer that owns no Event type steps with them. In one
+//! world `echo` writes a type the public may not read.
 
 use std::error::Error;
 use std::sync::{Arc, OnceLock};
@@ -19,19 +20,20 @@ use pos_conformance::{
 };
 use pos_core::counterfactual_store::test_fixtures::SeededFactualTickV1;
 use pos_core::{
-    factual_classification_bundle_digest, fork_ancestry, ArtifactClaimInputV1, ArtifactDataClassV1,
-    ArtifactOptionalityV1, ArtifactStateV1, ArtifactTransitionRuleV1, CanonicalBytes, Capability,
-    CoreError, CounterfactualDependencyReadPortV1, CounterfactualDependencyRecordingPortV1,
-    CounterfactualFactsV1, CounterfactualStoreErrorV1, CounterfactualStorePortV1,
-    DependencyEdgeRecordV1, DependencyNodeCoordinateV1, DependencyNodeRecordV1,
-    DependencyPageRequestV1, DependencyPageV1, DependencyReadScopeV1, EntityId,
-    ErasureArtifactClassV1, ErasureContainmentGateV1, ErasureReferenceV1, ErasureReplayClaimV1,
-    Event, EventDraft, EventReadBounds, EventStore, FactualCutV1, FactualFoldCursorV1,
-    FactualFoldWindowV1, FactualHeadV1, FactualOwnerIdV1, FactualPrefixReadPortV1,
-    ForkGenerationV1, Hash, Kind, Plugin, PluginId, RecordedDependencyClassV1,
-    RecordedNodeOriginV1, RecordedSetCountsV1, RegisteredArtifactV1, ReplayClaimEvaluationV1,
-    ReplayClaimEvaluatorV1, Seq, SeqRange, TickDependencyRecordV1, Timeline, TimelineId,
-    TimelineMeta, MAX_DEPENDENCY_PAGE_ROWS_V1,
+    factual_classification_bundle_digest, factual_event_schema_id, fork_ancestry,
+    ArtifactClaimInputV1, ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactStateV1,
+    ArtifactTransitionRuleV1, CanonicalBytes, Capability, ConsentCapabilityToken, ConsentError,
+    ConsentGate, CoreError, CounterfactualDependencyReadPortV1,
+    CounterfactualDependencyRecordingPortV1, CounterfactualFactsV1, CounterfactualStoreErrorV1,
+    CounterfactualStorePortV1, DependencyEdgeRecordV1, DependencyNodeCoordinateV1,
+    DependencyNodeRecordV1, DependencyPageRequestV1, DependencyPageV1, DependencyReadScopeV1,
+    EntityId, ErasureArtifactClassV1, ErasureContainmentGateV1, ErasureReferenceV1,
+    ErasureReplayClaimV1, Event, EventDraft, EventReadBounds, EventStore, FactualCutV1,
+    FactualFoldCursorV1, FactualFoldWindowV1, FactualHeadV1, FactualOwnerIdV1,
+    FactualPrefixReadPortV1, ForkGenerationV1, Hash, Kind, Plugin, PluginId,
+    RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1, RegisteredArtifactV1,
+    ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, Seq, SeqRange, TickDependencyRecordV1,
+    Timeline, TimelineId, TimelineMeta, FACTUAL_STEP_SCHEMA_ID_V1, MAX_DEPENDENCY_PAGE_ROWS_V1,
 };
 use pos_runtime::counterfactual::coordinator::{
     CounterfactualAdmissionErrorV1, CounterfactualAdmissionRequestV1, CounterfactualCoordinatorV1,
@@ -72,6 +74,8 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 const SIGNAL_TYPE: &str = "agent.probe.signal";
 const ECHO_TYPE: &str = "agent.probe.echo";
+/// A consent-sensitive type, which the public may not read.
+const HIDDEN_TYPE: &str = "persona.probe.echo";
 const TARGET_SCHEMA: u32 = 9001;
 const COMPOSITION: [u8; 32] = [6; 32];
 const ROOM_ID: &str = "room.probe";
@@ -248,9 +252,38 @@ impl Driver for ProbeDriver {
     }
 }
 
-/// The `signal` and `echo` Plugins and the observer Driver, in that order.
+/// A host policy that lets a Driver draft a type the public may not read.
+struct AllowsEveryDraft;
+
+impl ConsentGate for AllowsEveryDraft {
+    fn check_consent(
+        &self,
+        _: TimelineId,
+        _: EntityId,
+        _: &Kind,
+        _: u64,
+        _: u64,
+    ) -> Result<ConsentCapabilityToken, ConsentError> {
+        Err(ConsentError::NoConsent)
+    }
+
+    fn authorize_event(
+        &self,
+        _: TimelineId,
+        _: EntityId,
+        _: &Kind,
+        _: u64,
+        _: u64,
+    ) -> Result<(), ConsentError> {
+        Ok(())
+    }
+}
+
+/// The `signal` and `echo` Plugins and the observer Driver, in that order;
+/// `echo` writes `echo_type`.
 fn world_registry(
     signal_outputs: u64,
+    echo_type: &'static str,
     extra: &Arc<OnceLock<Vec<Hash>>>,
 ) -> TestResult<PluginRegistry> {
     let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
@@ -266,7 +299,7 @@ fn world_registry(
     };
     let echo = ProbeDriver {
         name: "echo-driver",
-        event_type: Some(ECHO_TYPE),
+        event_type: Some(echo_type),
         outputs: 1,
         subscriptions: vec![Kind::new(SIGNAL_TYPE)],
         targets: vec!["echo-bias"],
@@ -283,7 +316,7 @@ fn world_registry(
         extra: Arc::default(),
     };
     let signal_plugin = ProbePlugin::new("probe-signal", &[SIGNAL_TYPE]);
-    let echo_plugin = ProbePlugin::new("probe-echo", &[ECHO_TYPE]);
+    let echo_plugin = ProbePlugin::new("probe-echo", &[echo_type]);
     registry.register_generated(&signal_plugin, None, Some(Box::new(signal)))?;
     registry.register_generated(&echo_plugin, None, Some(Box::new(echo)))?;
     registry.register_driver(Box::new(observer))?;
@@ -531,7 +564,23 @@ fn forked<B: Backend>(registry: &mut PluginRegistry) -> TestResult<(B, Vec<Event
 /// and the step node `echo` had in the first Tick.
 fn recomputed<B: Backend>(signal_outputs: u64, plan: CounterfactualPlanV1) -> TestResult<World<B>> {
     let extra = Arc::default();
-    let mut registry = world_registry(signal_outputs, &extra)?;
+    let registry = world_registry(signal_outputs, ECHO_TYPE, &extra)?;
+    recomputed_in(registry, &extra, plan)
+}
+
+/// [`recomputed`] with an `echo` whose Events the public may not read.
+fn recomputed_hidden<B: Backend>(plan: CounterfactualPlanV1) -> TestResult<World<B>> {
+    let extra = Arc::default();
+    let registry =
+        world_registry(2, HIDDEN_TYPE, &extra)?.with_consent_gate(Arc::new(AllowsEveryDraft));
+    recomputed_in(registry, &extra, plan)
+}
+
+fn recomputed_in<B: Backend>(
+    mut registry: PluginRegistry,
+    extra: &Arc<OnceLock<Vec<Hash>>>,
+    plan: CounterfactualPlanV1,
+) -> TestResult<World<B>> {
     let (mut store, prefix) = forked::<B>(&mut registry)?;
     let values = Values::of(0..14);
     let mut stager = RegistryBackedStagerV1::new(
@@ -724,8 +773,8 @@ fn change_inputs(interventions: &[InterventionV1], count: u8) -> Vec<EvidenceInp
         .collect()
 }
 
-const fn other(class: RecordedDependencyClassV1, node_digest: Hash) -> EvidenceInputV1 {
-    EvidenceInputV1::Other { class, node_digest }
+const fn other(class: RecordedDependencyClassV1) -> EvidenceInputV1 {
+    EvidenceInputV1::Other { class }
 }
 
 /// Three Ticks of nine `signal` outputs and one `echo` output.
@@ -767,26 +816,8 @@ fn assert_reactions<B: Backend>(world: &World<B>, evidence: &ForkEvidenceV1) -> 
     );
     assert_eq!(reactions[19].inputs, event_inputs(&seqs[..9]));
 
-    let echo_step = nodes
-        .iter()
-        .map(DependencyNodeRecordV1::coordinate)
-        .find(|node| {
-            (
-                node.tick(),
-                node.scheduler_position(),
-                node.output_ordinal(),
-            ) == (FIRST_TICK, 2, 0)
-        })
-        .ok_or("echo recorded no step node")?
-        .artifact_digest();
-    let prefix = Hash::from_bytes(PREFIX_NODE);
-    let mut others = vec![
-        other(RecordedDependencyClassV1::EndogenousRecomputed, prefix),
-        other(RecordedDependencyClassV1::EndogenousRecomputed, echo_step),
-    ];
-    if echo_step < prefix {
-        others.reverse();
-    }
+    // The recorded Tick's node and `echo`'s first step node.
+    let others = vec![other(RecordedDependencyClassV1::EndogenousRecomputed); 2];
     let second = [
         others.clone(),
         change_inputs(interventions, 13),
@@ -899,6 +930,15 @@ fn a_fork_longer_than_one_page_is_read_whole<B: Backend>() -> TestResult {
     let echoed = &evidence.reactions[1_201];
     assert_eq!(echoed.inputs_total, 600);
     assert_eq!(echoed.inputs, event_inputs(&suffix[584..600]));
+
+    let knowledge = evidence.knowledge.ok_or("no knowledge")?;
+    let ranges: Vec<_> = knowledge
+        .iter()
+        .map(|entry| (entry.from_seq, entry.through_seq, entry.changes_total))
+        .collect();
+    let signal = (Some(suffix[600]), Some(suffix[600]), 1);
+    let echo = (Some(suffix[0]), Some(suffix[599]), 0);
+    assert_eq!(ranges, vec![signal, echo]);
     Ok(())
 }
 
@@ -912,6 +952,69 @@ fn sqlite_a_fork_longer_than_one_page_is_read_whole() -> TestResult {
     a_fork_longer_than_one_page_is_read_whole::<SqliteStore>()
 }
 
+fn a_withheld_event_is_neither_listed_nor_named<B: Backend>() -> TestResult {
+    let interventions = vec![intervention(0, FIRST_TICK, 0, "signal")];
+    let world = recomputed_hidden::<B>(sealed_plan(2, interventions)?)?;
+    let hidden = world
+        .nodes()?
+        .iter()
+        .filter(|node| is_of_type(node, HIDDEN_TYPE))
+        .count();
+    assert_eq!(hidden, 2);
+
+    let evidence = world.evidence()?;
+    let listed: Vec<(Seq, Kind)> = evidence
+        .reactions
+        .iter()
+        .map(|reaction| (reaction.seq, reaction.event_type.clone()))
+        .collect();
+    assert_eq!(listed.len(), 4);
+    assert_eq!(listed, world.suffix()?);
+
+    // A node that names a withheld reaction reads as if it did not.
+    let named = Faulty {
+        store: &world.store,
+        fault: Fault::NamesHidden,
+    };
+    let read = world.stepped(&named)?.finish(&world.host(&world.values))?;
+    assert_eq!(read, evidence);
+    Ok(())
+}
+
+#[test]
+fn memory_a_withheld_event_is_neither_listed_nor_named() -> TestResult {
+    a_withheld_event_is_neither_listed_nor_named::<MemoryStore>()
+}
+
+#[test]
+fn sqlite_a_withheld_event_is_neither_listed_nor_named() -> TestResult {
+    a_withheld_event_is_neither_listed_nor_named::<SqliteStore>()
+}
+
+/// An Event appended after the last checkpoint belongs to no committed Tick.
+fn an_event_after_the_last_tick_is_refused<B: Backend>() -> TestResult {
+    let mut world = recomputed::<B>(9, sealed_plan(3, many_interventions())?)?;
+    let late = EventDraft::new(
+        entity(),
+        Kind::new(SIGNAL_TYPE),
+        CanonicalBytes::from_static(b"late"),
+    );
+    world.store.append(fork_id(), &[late])?;
+    let mut read = world.begin(MAX_EVIDENCE_DECLARED_INPUTS_V1)?;
+    assert_eq!(read.step(&world.store), Err(EvidenceError::Mismatch));
+    Ok(())
+}
+
+#[test]
+fn memory_an_event_after_the_last_tick_is_refused() -> TestResult {
+    an_event_after_the_last_tick_is_refused::<MemoryStore>()
+}
+
+#[test]
+fn sqlite_an_event_after_the_last_tick_is_refused() -> TestResult {
+    an_event_after_the_last_tick_is_refused::<SqliteStore>()
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Fault {
     AlteredPayload,
@@ -922,6 +1025,10 @@ enum Fault {
     FailedNodeRead,
     FailedPrefixRead,
     ForgottenPrefix,
+    ForeignStepOwner,
+    UnnamedStep,
+    ForeignSchema,
+    NamesHidden,
 }
 
 /// The reads of a store, with one fault.
@@ -969,6 +1076,77 @@ const fn is_step(node: &DependencyNodeRecordV1) -> bool {
     node.coordinate().scheduler_position() != 0 && node.coordinate().output_ordinal() == 0
 }
 
+const fn is_output(node: &DependencyNodeRecordV1) -> bool {
+    node.coordinate().scheduler_position() != 0 && node.coordinate().output_ordinal() != 0
+}
+
+fn is_of_type(node: &DependencyNodeRecordV1, event_type: &str) -> bool {
+    node.coordinate().schema_id() == factual_event_schema_id(event_type)
+}
+
+/// `node` as a faulty store would return it.
+fn rebuilt(
+    node: &DependencyNodeRecordV1,
+    owner: &str,
+    schema_id: u32,
+    mut inputs: Vec<Hash>,
+) -> Result<DependencyNodeRecordV1, CounterfactualStoreErrorV1> {
+    inputs.sort_unstable();
+    inputs.dedup();
+    let at = node.coordinate();
+    DependencyNodeCoordinateV1::try_new(
+        at.tick(),
+        at.scheduler_position(),
+        owner.to_owned(),
+        at.output_ordinal(),
+        schema_id,
+        at.artifact_digest(),
+    )
+    .and_then(|coordinate| {
+        DependencyNodeRecordV1::try_new(
+            coordinate,
+            node.class(),
+            node.origin(),
+            inputs,
+            node.provenance_digest(),
+        )
+    })
+    .or(Err(CounterfactualStoreErrorV1::CorruptState))
+}
+
+/// Alter the nodes of one page for the faults that change what they record.
+fn alter(
+    items: &mut [DependencyNodeRecordV1],
+    fault: Fault,
+) -> Result<(), CounterfactualStoreErrorV1> {
+    let steps: Vec<Hash> = items
+        .iter()
+        .filter(|node| is_step(node))
+        .map(|node| node.coordinate().artifact_digest())
+        .collect();
+    let mut hidden = Vec::new();
+    for node in items {
+        let at = node.coordinate();
+        let mut owner = at.owner_id().to_owned();
+        let mut schema_id = at.schema_id();
+        let mut inputs = node.input_digests().to_vec();
+        match fault {
+            // Sorts before every Driver's owner, so the page stays ordered.
+            Fault::ForeignStepOwner if is_step(node) => "0".clone_into(&mut owner),
+            Fault::UnnamedStep => inputs.retain(|input| !steps.contains(input)),
+            Fault::ForeignSchema if is_output(node) => schema_id = FACTUAL_STEP_SCHEMA_ID_V1,
+            Fault::NamesHidden if is_of_type(node, HIDDEN_TYPE) => {
+                hidden.push(at.artifact_digest());
+            }
+            // Only earlier nodes: a node cannot name a later one.
+            Fault::NamesHidden if is_output(node) => inputs.extend_from_slice(&hidden),
+            _ => {}
+        }
+        *node = rebuilt(node, &owner, schema_id, inputs)?;
+    }
+    Ok(())
+}
+
 impl<B: Backend> CounterfactualDependencyReadPortV1 for Faulty<'_, B> {
     fn read_dependency_nodes(
         &self,
@@ -987,7 +1165,7 @@ impl<B: Backend> CounterfactualDependencyReadPortV1 for Faulty<'_, B> {
                     items.remove(at);
                 }
             }
-            _ => {}
+            _ => alter(&mut items, self.fault)?,
         }
         DependencyPageV1::try_new(request, items, page.next().cloned())
             .or(Err(CounterfactualStoreErrorV1::CorruptState))
@@ -1028,7 +1206,7 @@ impl<B: Backend> FactualPrefixReadPortV1 for Faulty<'_, B> {
     ) -> Result<Vec<Option<(DependencyNodeRecordV1, Option<Seq>)>>, CoreError> {
         match self.fault {
             Fault::FailedPrefixRead => Err(injected()),
-            Fault::ForgottenPrefix => Ok(Vec::new()),
+            Fault::ForgottenPrefix => Ok(vec![None; digests.len()]),
             _ => self.store.nodes_by_digest(timeline, digests),
         }
     }
@@ -1085,6 +1263,9 @@ fn a_disagreement_is_an_error<B: Backend>() -> TestResult {
         (Fault::FailedNodeRead, storage),
         (Fault::FailedPrefixRead, storage),
         (Fault::ForgottenPrefix, EvidenceError::Mismatch),
+        (Fault::ForeignStepOwner, EvidenceError::Mismatch),
+        (Fault::UnnamedStep, EvidenceError::Mismatch),
+        (Fault::ForeignSchema, EvidenceError::Mismatch),
     ];
     for (fault, expected) in cases {
         assert_eq!(faulty_read(&world, fault), Some(expected), "{fault:?}");
@@ -1158,7 +1339,7 @@ fn knowledge_is_withheld_unless_the_fork_ran_as_admitted() -> TestResult {
         plugin_composition_digest: [5; 32],
         ..world.host(&world.values)
     };
-    let mut observed_more = world_registry(9, &Arc::default())?;
+    let mut observed_more = world_registry(9, ECHO_TYPE, &Arc::default())?;
     observed_more.register_driver(Box::new(ProbeDriver {
         name: "late-driver",
         event_type: None,

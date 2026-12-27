@@ -9,7 +9,8 @@
 //! output node of the generation is the n-th non-checkpoint Event of the
 //! suffix. The node digest is recomputed from that Event and must be the
 //! recorded one; any disagreement is [`CounterfactualEvidenceErrorV1::Mismatch`],
-//! never a guess.
+//! never a guess. An Event the public may not read is checked the same way, but
+//! it gives no reaction and no later reaction names or counts it.
 
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet, HashMap};
 
@@ -40,15 +41,15 @@ use super::COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1;
 use crate::registry::PluginRegistry;
 
 /// The most inputs one reaction lists: the last ones in order.
-pub const MAX_EVIDENCE_REACTION_INPUTS_V1: usize = 16;
+const MAX_EVIDENCE_REACTION_INPUTS_V1: usize = 16;
 
 /// The most delivered Interventions one knowledge entry lists: the last ones.
-pub const MAX_EVIDENCE_KNOWLEDGE_CHANGES_V1: usize = 8;
+const MAX_EVIDENCE_KNOWLEDGE_CHANGES_V1: usize = 8;
 
 /// The most inputs one Fork may declare for its evidence to be read.
 ///
-/// It covers a Fork of 1,279 Ticks with 1,024 Interventions on one society
-/// area, about 2.95 million inputs.
+/// It covers a Fork of 1,280 Ticks with 1,024 Interventions on one society
+/// area, about 2.96 million inputs.
 pub const MAX_EVIDENCE_DECLARED_INPUTS_V1: usize = 3_000_000;
 
 /// Why the evidence of one Fork generation could not be read.
@@ -112,8 +113,6 @@ pub enum EvidenceInputV1 {
     Other {
         /// The dependency class of the node.
         class: RecordedDependencyClassV1,
-        /// The artifact digest of the node.
-        node_digest: Hash,
     },
 }
 
@@ -132,10 +131,11 @@ pub struct EvidenceReactionV1 {
     pub event_type: Kind,
     /// The artifact digest of its dependency node.
     pub node_digest: Hash,
-    /// How many inputs the node declares, the Driver's step node excluded.
+    /// How many inputs the node declares, the Driver's step node and the
+    /// Events the public may not read excluded.
     pub inputs_total: usize,
-    /// The last [`MAX_EVIDENCE_REACTION_INPUTS_V1`] inputs: other nodes by
-    /// digest, then Interventions in plan order, then reactions by `Seq`.
+    /// The last 16 of those inputs: other nodes, then Interventions in plan
+    /// order, then reactions by `Seq`.
     pub inputs: Vec<EvidenceInputV1>,
 }
 
@@ -154,14 +154,14 @@ pub struct EvidenceKnowledgeV1 {
     pub through_seq: Option<Seq>,
     /// How many Interventions the Driver was delivered.
     pub changes_total: usize,
-    /// The last [`MAX_EVIDENCE_KNOWLEDGE_CHANGES_V1`] of them, in plan order.
+    /// The last 8 of them, in plan order.
     pub changes: Vec<EvidenceChangeV1>,
 }
 
 /// The evidence of one Fork generation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ForkEvidenceV1 {
-    /// Every reaction of the Fork, in `Seq` order.
+    /// Every reaction of the Fork that the public may read, in `Seq` order.
     pub reactions: Vec<EvidenceReactionV1>,
     /// One entry per Plugin Driver in registration order, or `None` when the
     /// registry or the Plugin composition is not the one the generation ran.
@@ -194,6 +194,8 @@ struct EventRowV1 {
 #[derive(Clone, Copy)]
 enum NodeV1 {
     Output(Seq),
+    /// An output whose Event the public may not read.
+    Withheld,
     Other(RecordedDependencyClassV1),
 }
 
@@ -339,6 +341,7 @@ impl<'a> ForkEvidenceReadV1<'a> {
             .outputs
             .iter()
             .zip(&self.events)
+            .filter(|(_, event)| event.visible)
             .map(|(output, event)| self.reaction(output, event, &mut changes))
             .collect::<Result<_, _>>()?;
         let knowledge = self
@@ -372,11 +375,26 @@ impl<'a> ForkEvidenceReadV1<'a> {
         for event in page {
             self.absorb_event(event);
         }
-        Ok(if (self.next_seq..=self.head).is_empty() {
-            PhaseV1::Nodes(None)
+        if (self.next_seq..=self.head).is_empty() {
+            self.after_events()
         } else {
-            PhaseV1::Events
-        })
+            Ok(PhaseV1::Events)
+        }
+    }
+
+    /// Require every Event to belong to a committed Tick: the first Tick, or
+    /// one that its checkpoint ends.
+    fn after_events(&self) -> Result<PhaseV1, CounterfactualEvidenceErrorV1> {
+        let last_tick = self.last_tick();
+        if self
+            .events
+            .last()
+            .is_some_and(|event| event.tick > last_tick)
+        {
+            Err(CounterfactualEvidenceErrorV1::Mismatch)
+        } else {
+            Ok(PhaseV1::Nodes(None))
+        }
     }
 
     /// Keep `event`, or count the Tick that its checkpoint ends.
@@ -420,11 +438,9 @@ impl<'a> ForkEvidenceReadV1<'a> {
         )
     }
 
-    /// Require an output node for every Event of the committed Ticks.
+    /// Require an output node for every Event.
     fn all_events_matched(&self) -> Result<PhaseV1, CounterfactualEvidenceErrorV1> {
-        let last_tick = self.last_tick();
-        let unmatched = self.events.get(self.outputs.len());
-        if unmatched.is_none_or(|event| event.tick > last_tick) {
+        if self.outputs.len() == self.events.len() {
             Ok(self.after_nodes())
         } else {
             Err(CounterfactualEvidenceErrorV1::Mismatch)
@@ -469,10 +485,13 @@ impl<'a> ForkEvidenceReadV1<'a> {
     ) -> Result<(), CounterfactualEvidenceErrorV1> {
         let coordinate = node.coordinate();
         let digest = coordinate.artifact_digest();
-        let (seq, matched) = self
+        let (seq, visible, matched) = self
             .events
             .get(self.outputs.len())
-            .map(|event| (event.seq, self.node_digest_of(coordinate, event)))
+            .map(|event| {
+                let matched = self.node_digest_of(coordinate, event);
+                (event.seq, event.visible, matched)
+            })
             .ok_or(CounterfactualEvidenceErrorV1::Mismatch)?;
         let owner = (
             coordinate.tick(),
@@ -484,11 +503,14 @@ impl<'a> ForkEvidenceReadV1<'a> {
             .as_ref()
             .filter(|step| (step.tick(), step.scheduler_position(), step.owner_id()) == owner)
             .map(DependencyNodeCoordinateV1::artifact_digest)
-            .filter(|step| matched == digest && node.input_digests().contains(step))
+            .filter(|step| matched == Some(digest) && node.input_digests().contains(step))
             .ok_or(CounterfactualEvidenceErrorV1::Mismatch)?;
         let mut kept = Vec::new();
-        for input in node.input_digests().iter().filter(|input| **input != step) {
-            keep_last(&mut kept, self.input_ref(*input));
+        let mut total: usize = 0;
+        let declared = node.input_digests().iter().filter(|input| **input != step);
+        for input in declared.filter_map(|input| self.input_ref(*input)) {
+            total = total.saturating_add(1);
+            keep_last(&mut kept, input);
         }
         let unknown = kept.iter().filter_map(|input| match input {
             InputRefV1::Other(digest) => Some(*digest),
@@ -499,33 +521,47 @@ impl<'a> ForkEvidenceReadV1<'a> {
             .extend(unknown.filter(|digest| !nodes.contains_key(digest)));
         self.outputs.push(OutputV1 {
             digest,
-            total: node.input_digests().len().saturating_sub(1),
+            total,
             kept,
         });
-        self.nodes.insert(digest, NodeV1::Output(seq));
+        let output = if visible {
+            NodeV1::Output(seq)
+        } else {
+            NodeV1::Withheld
+        };
+        self.nodes.insert(digest, output);
         Ok(())
     }
 
-    /// The digest the output node of `event` at `coordinate` must have.
-    fn node_digest_of(&self, coordinate: &DependencyNodeCoordinateV1, event: &EventRowV1) -> Hash {
+    /// The digest the output node of `event` at `coordinate` must have, or
+    /// `None` when the coordinate names another schema.
+    fn node_digest_of(
+        &self,
+        coordinate: &DependencyNodeCoordinateV1,
+        event: &EventRowV1,
+    ) -> Option<Hash> {
+        let schema_id = factual_event_schema_id(event.event_type.as_str());
         let key = FactualNodeKeyV1 {
             tick: event.tick,
             scheduler_position: coordinate.scheduler_position(),
             owner: coordinate.owner_id(),
             output_ordinal: coordinate.output_ordinal(),
-            schema_id: factual_event_schema_id(event.event_type.as_str()),
+            schema_id,
         };
-        factual_artifact_digest(self.generation.fork, key, event.content)
+        (coordinate.schema_id() == schema_id)
+            .then(|| factual_artifact_digest(self.generation.fork, key, event.content))
     }
 
-    fn input_ref(&self, input: Hash) -> InputRefV1 {
-        self.roots.get(&input).map_or_else(
-            || match self.nodes.get(&input) {
-                Some(NodeV1::Output(seq)) => InputRefV1::Event(*seq),
-                _ => InputRefV1::Other(input),
-            },
-            |index| InputRefV1::Change(*index),
-        )
+    /// How a reaction names `input`, or `None` when it must not.
+    fn input_ref(&self, input: Hash) -> Option<InputRefV1> {
+        if let Some(index) = self.roots.get(&input) {
+            return Some(InputRefV1::Change(*index));
+        }
+        match self.nodes.get(&input) {
+            Some(NodeV1::Output(seq)) => Some(InputRefV1::Event(*seq)),
+            Some(NodeV1::Withheld) => None,
+            _ => Some(InputRefV1::Other(input)),
+        }
     }
 
     fn read_prefix<P: ?Sized + FactualPrefixReadPortV1>(
@@ -586,10 +622,7 @@ impl<'a> ForkEvidenceReadV1<'a> {
                 EvidenceInputV1::Intervention { change, rationale }
             }),
             InputRefV1::Other(node_digest) => match self.nodes.get(&node_digest) {
-                Some(NodeV1::Other(class)) => Ok(EvidenceInputV1::Other {
-                    class: *class,
-                    node_digest,
-                }),
+                Some(NodeV1::Other(class)) => Ok(EvidenceInputV1::Other { class: *class }),
                 _ => Err(CounterfactualEvidenceErrorV1::Mismatch),
             },
         }
@@ -668,7 +701,7 @@ impl<'a> ForkEvidenceReadV1<'a> {
     }
 }
 
-/// Keep the last [`MAX_EVIDENCE_REACTION_INPUTS_V1`] of the offered inputs.
+/// Keep the last 16 of the offered inputs.
 fn keep_last(kept: &mut Vec<InputRefV1>, input: InputRefV1) {
     let at = kept.binary_search(&input).unwrap_or_else(|at| at);
     kept.insert(at, input);

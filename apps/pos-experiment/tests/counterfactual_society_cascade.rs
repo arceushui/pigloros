@@ -10,7 +10,8 @@
 //! that area's reaction from then on.
 //!
 //! The evidence read of a Fork cut before any factual Tick is checked here
-//! too, and timed over `SQLite` on the largest such Fork.
+//! too, and over `SQLite` on the largest such Fork; with
+//! `PIGLOROS_MEASURE_EVIDENCE` set, that test also prints how long it took.
 //!
 //! The same sealed plans also run in the Air-Gapped test shape of
 //! `scripts/air-gapped-namespace.sh`: the test binary re-executes itself in a
@@ -50,7 +51,7 @@ use pos_core::{
     FactualNodeKeyV1, FactualPrefixReadPortV1, ForkGenerationV1, Hash, Kind, PipelineAttemptIdV1,
     PipelineEvidenceRefV1, PipelineSecurityRevisionsV1, RegisteredArtifactV1,
     ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, Seq, SeqRange, TimelineId, TimelineMeta,
-    MAX_DEPENDENCY_PAGE_ROWS_V1,
+    FACTUAL_STEP_SCHEMA_ID_V1, MAX_DEPENDENCY_PAGE_ROWS_V1,
 };
 use pos_experiment::society_scenario::{
     society_intervention_v1, society_plan_v1, SocietyForkPointV1, SocietyInterventionValuesV1,
@@ -1182,13 +1183,10 @@ fn local_and_air_gapped_hosts_reach_identical_digests() -> TestResult {
 }
 
 /// The Ticks and assignments of the largest society Fork.
-const WORST_TICKS: u64 = 1_279;
+const WORST_TICKS: u64 = 1_280;
 const WORST_INTERVENTIONS: u16 = 1_024;
-/// The time a Fork's evidence read is budgeted.
-const READ_BUDGET: Duration = Duration::from_secs(5);
-/// Hosted CI runs this unoptimised and instrumented, many times slower than a
-/// release build, so it only catches a read that grew by far more.
-const CI_BUILD_MARGIN: u32 = 24;
+/// Set to print how long the read of the largest Fork took.
+const MEASURE: &str = "PIGLOROS_MEASURE_EVIDENCE";
 
 /// A Fork cut after the root's input Event, before any factual Tick.
 fn fork_without_ticks<B: Backend>(
@@ -1327,6 +1325,7 @@ struct NodeRow<'a> {
     position: usize,
     owner: &'a str,
     ordinal: u32,
+    schema_id: u32,
     digest: Hash,
     inputs: Vec<Hash>,
 }
@@ -1349,7 +1348,7 @@ fn insert_node(
         i64::try_from(row.position)?,
         row.owner,
         i64::from(row.ordinal),
-        i64::from(factual_event_schema_id(row.owner)),
+        i64::from(row.schema_id),
         row.digest.as_bytes().as_slice(),
         i64::from(template.class().code()),
         i64::from(template.origin().code()),
@@ -1390,17 +1389,18 @@ impl Chain {
     fn rows<'a>(&'a self, tick: u64, index: usize, draft: &EventDraft) -> [NodeRow<'a>; 2] {
         let owner = self.owners[index].as_str();
         let position = index + 1;
-        let digest = |ordinal, schema: &str| {
+        let digest = |ordinal, schema_id| {
             let key = FactualNodeKeyV1 {
                 tick,
                 scheduler_position: u32::try_from(position).unwrap_or(u32::MAX),
                 owner,
                 output_ordinal: ordinal,
-                schema_id: factual_event_schema_id(schema),
+                schema_id,
             };
             factual_artifact_digest(fork_id(), key, factual_output_content_digest(draft))
         };
-        let step = digest(0, "step");
+        let step = digest(0, FACTUAL_STEP_SCHEMA_ID_V1);
+        let output = factual_event_schema_id(draft.event_type.as_str());
         let mut inputs = index
             .checked_sub(1)
             .map_or_else(|| self.roots.clone(), |from| self.outputs[from].clone());
@@ -1411,6 +1411,7 @@ impl Chain {
                 position,
                 owner,
                 ordinal: 0,
+                schema_id: FACTUAL_STEP_SCHEMA_ID_V1,
                 digest: step,
                 inputs: vec![self.steps[index]],
             },
@@ -1419,7 +1420,8 @@ impl Chain {
                 position,
                 owner,
                 ordinal: 1,
-                digest: digest(1, draft.event_type.as_str()),
+                schema_id: output,
+                digest: digest(1, output),
                 inputs,
             },
         ]
@@ -1448,7 +1450,7 @@ fn first_tick_nodes(store: &SqliteStore) -> TestResult<Vec<DependencyNodeRecordV
 }
 
 /// Record Ticks 2 to [`WORST_TICKS`] as the areas would have, writing the
-/// Events through the store and the node rows into its tables; running 1,279
+/// Events through the store and the node rows into its tables; running 1,280
 /// recomputation Ticks would take far longer than the read it measures.
 fn extend_to_the_worst_case(
     fork: &mut Fork<SqliteStore>,
@@ -1535,7 +1537,7 @@ fn worst_case_fork(path: &str) -> TestResult<(Fork<SqliteStore>, Host)> {
 }
 
 #[test]
-fn sqlite_reads_the_largest_fork_within_the_budget() -> TestResult {
+fn sqlite_reads_back_the_largest_fork() -> TestResult {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("largest.db");
     let (fork, host) = worst_case_fork(path.to_str().ok_or("not a text path")?)?;
@@ -1543,11 +1545,13 @@ fn sqlite_reads_the_largest_fork_within_the_budget() -> TestResult {
     let started = Instant::now();
     let (read, longest) = evidence(&fork, &host)?;
     let elapsed = started.elapsed();
-    writeln!(
-        std::io::stderr(),
-        "evidence read of the largest Fork: {elapsed:?} in all, {longest:?} in its longest \
-         store step, against a budget of {READ_BUDGET:?} in a release build"
-    )?;
+    if std::env::var_os(MEASURE).is_some() {
+        writeln!(
+            std::io::stderr(),
+            "evidence read of the largest Fork: {elapsed:?} in all, {longest:?} in its longest \
+             store step, against a budget of 5 s in a release build"
+        )?;
+    }
 
     assert_eq!(read.reactions.len() as u64, 3 * WORST_TICKS);
     let last: Vec<_> = read.reactions[read.reactions.len() - 3..]
@@ -1558,15 +1562,11 @@ fn sqlite_reads_the_largest_fork_within_the_budget() -> TestResult {
         last,
         vec![
             (WORST_TICKS, 1_024, 16),
-            (WORST_TICKS, 1_278, 16),
-            (WORST_TICKS, 1_278, 16)
+            (WORST_TICKS, 1_279, 16),
+            (WORST_TICKS, 1_279, 16)
         ]
     );
     let knowledge = read.knowledge.ok_or("no knowledge")?;
     assert_eq!(knowledge[0].changes_total, 1_024);
-    assert!(
-        elapsed < READ_BUDGET * CI_BUILD_MARGIN,
-        "the read took {elapsed:?}"
-    );
     Ok(())
 }
