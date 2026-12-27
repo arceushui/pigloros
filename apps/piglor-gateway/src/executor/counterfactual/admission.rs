@@ -254,7 +254,7 @@ fn schema_of(targets: &[(u32, String)], field: &str) -> Option<u32> {
 }
 
 /// The declared schema of every Intervention, per member.
-pub(super) fn member_schemas(
+fn member_schemas(
     members: &[&[InterventionRequestV1]],
     targets: &[(u32, String)],
 ) -> Result<Vec<Vec<u32>>, AdmissionErrorV1> {

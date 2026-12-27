@@ -1,6 +1,6 @@
 //! Each refusal of the route.
 
-use std::{sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use axum::{body::Body, http::Request, http::StatusCode, Router};
 use pos_core::{
@@ -18,6 +18,7 @@ use super::{
         app_of, fork_timeline, lab, list, on_host, read_on, refusal_on, refused, without, LabV1,
         PlanV1, TestResult,
     },
+    paging::redact,
 };
 use crate::{
     decision_preview::tests::{permit, send, OTHER_ACTOR},
@@ -356,29 +357,68 @@ async fn a_revoked_ensemble_consent_refuses_only_the_ensemble_read() -> TestResu
     Ok(())
 }
 
-/// Revoke the lab's consent while a read waits after its first chunk at
-/// `gate`, and then let it go on. The revocation commits there only because
-/// the read holds no authority fence.
-async fn revoke_at_chunk(lab: &LabV1, gate: &ChunkGateV1) -> TestResult<StatusCode> {
-    gate.read.acquire().await?.forget();
-    let status = revoke(lab, &json!(lab.consent.to_string())).await;
-    gate.open.add_permits(1);
-    status
-}
-
-#[tokio::test]
-async fn a_consent_revoked_between_two_chunks_refuses_the_read() -> TestResult {
-    let lab = lab(PlanV1::default()).await?;
+/// The lab's router, whose reads wait at the gate after every chunk.
+fn gated(lab: &LabV1) -> (Arc<ChunkGateV1>, Router) {
     let gate = Arc::new(ChunkGateV1::default());
     let held = Arc::clone(&gate);
     let app = lab.changed(|gateway| {
         gateway.counterfactual.evidence.gate = Some(held);
         gateway.counterfactual.evidence.budget = Duration::from_mins(1);
     });
+    (gate, app)
+}
+
+/// What `read` answers when `change` runs while it waits after its first chunk
+/// at `gate`. A read that ends before then fails the test.
+async fn changed_between_chunks<T>(
+    gate: &ChunkGateV1,
+    read: impl Future<Output = TestResult<T>>,
+    change: impl Future<Output = TestResult>,
+) -> TestResult<T> {
+    tokio::pin!(read);
+    let changing = async {
+        gate.read.acquire().await?.forget();
+        change.await?;
+        gate.open.add_permits(1);
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    tokio::select! {
+        changed = changing => changed?,
+        _ = &mut read => return Err("the read ended before the change".into()),
+    }
+    read.await
+}
+
+/// The revocation commits between the chunks only because the read holds no
+/// authority fence.
+#[tokio::test]
+async fn a_consent_revoked_between_two_chunks_refuses_the_read() -> TestResult {
+    let lab = lab(PlanV1::default()).await?;
+    let (gate, app) = gated(&lab);
     let uri = lab.uri();
-    let (read, revoked) = tokio::join!(refusal_on(&app, &uri), revoke_at_chunk(&lab, &gate));
-    assert_eq!(revoked?, StatusCode::CREATED);
-    assert_eq!(read?, consent_refused("revoked"));
+    let revocation = async {
+        let consent = json!(lab.consent.to_string());
+        assert_eq!(revoke(&lab, &consent).await?, StatusCode::CREATED);
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let read = changed_between_chunks(&gate, refusal_on(&app, &uri), revocation).await?;
+    assert_eq!(read, consent_refused("revoked"));
+    drop(lab);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_redaction_between_two_chunks_refuses_the_read() -> TestResult {
+    let lab = lab(PlanV1::default()).await?;
+    let (gate, app) = gated(&lab);
+    let uri = lab.uri();
+    let path = lab.path()?;
+    let redaction = async move { redact(&path) };
+    let read = changed_between_chunks(&gate, refusal_on(&app, &uri), redaction).await?;
+    assert_eq!(
+        read,
+        refused(StatusCode::CONFLICT, "append-conflict", false)
+    );
     drop(lab);
     Ok(())
 }
@@ -418,9 +458,6 @@ async fn erased_request_content_is_gone_before_any_consent_answer() -> TestResul
 
 /// A Local Gateway over a new in-memory store whose Principal holds no
 /// consent.
-///
-/// A Gateway that holds consents can't be built over one: the owner's grants
-/// are written to the store by its path, and only a file store has one.
 fn memory_gateway() -> TestResult<Gateway> {
     let mut host = ErasureExecutionHostV1::open_verified_empty(
         StoreConfig::Memory,

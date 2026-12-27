@@ -3,11 +3,12 @@
 use std::sync::Arc;
 
 use axum::{body::Body, http::Request, http::StatusCode, Router};
-use pos_core::{Capability, EntityId, Hash, Kind, Plugin, PluginId};
+use pos_core::{Capability, EntityId, Hash, Kind, Plugin, PluginId, TimelineId};
 use pos_plugin_society::{SocietyArea, SocietyAreaDriver, SocietyAreaPlugin};
 use pos_runtime::{
-    DomainImplementationKindV1, PluginAvailabilityV1, PluginIsolationV1, PluginPinV1,
-    PluginRegistrationV1, PluginRegistry,
+    driver::InterventionTargetV1, DomainImplementationKindV1, Driver, ObservationView,
+    PluginAvailabilityV1, PluginIsolationV1, PluginPinV1, PluginRegistrationV1, PluginRegistry,
+    RuntimeError, StepOutput,
 };
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -214,24 +215,33 @@ fn identifies(text: &str) -> bool {
     digest || text.starts_with("er1.") || Ulid::from_string(text).is_ok()
 }
 
-/// The whole evidence of a new lab of `mode`, with `profile_id` removed.
-async fn whole(mode: GatewayModeProfileIdV1) -> TestResult<Vec<Value>> {
+/// The whole evidence of a new lab of `mode` over a `memory` or `SQLite`
+/// store, masked.
+async fn whole(mode: GatewayModeProfileIdV1, memory: bool) -> TestResult<Value> {
     let lab = lab(PlanV1 {
         mode,
+        memory,
         ..PlanV1::default()
     })
     .await?;
     let mut answer = lab.read(&lab.uri()).await?;
     answer["reactions"] = json!(reactions(&lab.app, &lab.uri()).await?);
     drop(lab);
-    Ok(vec![masked(&answer)])
+    Ok(masked(&answer))
 }
 
 #[tokio::test]
-async fn the_same_ensemble_answers_alike_under_local_and_air_gapped() -> TestResult {
-    let local = whole(GatewayModeProfileIdV1::Local).await?;
-    let air_gapped = whole(GatewayModeProfileIdV1::AirGapped).await?;
-    assert_eq!(local, air_gapped);
+async fn the_same_ensemble_answers_alike_over_every_store_and_mode() -> TestResult {
+    let local = whole(GatewayModeProfileIdV1::Local, false).await?;
+    assert_eq!(list(&local["reactions"]).len(), 120);
+    for (mode, memory) in [
+        (GatewayModeProfileIdV1::AirGapped, false),
+        (GatewayModeProfileIdV1::Local, true),
+        (GatewayModeProfileIdV1::AirGapped, true),
+    ] {
+        let other = whole(mode, memory).await?;
+        assert_eq!(other, local, "{mode:?}, memory: {memory}");
+    }
     Ok(())
 }
 
@@ -276,8 +286,9 @@ async fn a_signal_posted_by_a_client_never_appears_as_a_reaction() -> TestResult
     let fork = fork_timeline(&lab, 0)?.to_string();
     let refused = post_signal(&lab.app, &fork).await?;
     assert!(!refused.is_success(), "{refused}");
-    // The factual Timeline may take the signal; it is in no Fork.
-    post_signal(&lab.app, &lab.parent.to_string()).await?;
+    // The factual Timeline takes the signal; it is in no Fork.
+    let posted = post_signal(&lab.app, &lab.parent.to_string()).await?;
+    assert_eq!(posted, StatusCode::CREATED);
     assert_eq!(reactions(&lab.app, &lab.uri()).await?, before);
     drop(lab);
     Ok(())
@@ -350,11 +361,56 @@ impl Plugin for Widened {
     }
 }
 
-/// The three areas, all admitted, area C writing more than the room admitted.
-fn widened_registry(society: EntityId) -> TestResult<PluginRegistry> {
+/// Area C's Driver asking to see one Intervention field more.
+struct Retargeted(SocietyAreaDriver);
+
+impl Driver for Retargeted {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+
+    fn step(
+        &mut self,
+        timeline: TimelineId,
+        observations: ObservationView<'_>,
+    ) -> Result<StepOutput, RuntimeError> {
+        self.0.step(timeline, observations)
+    }
+
+    fn event_subscriptions(&self) -> &[Kind] {
+        self.0.event_subscriptions()
+    }
+
+    fn intervention_targets(&self) -> Vec<InterventionTargetV1> {
+        let mut targets = self.0.intervention_targets();
+        targets.push(InterventionTargetV1 {
+            target_schema_id: SocietyArea::C.intervention_schema_id(),
+            target_field: "signal_c_added".to_owned(),
+        });
+        targets
+    }
+}
+
+/// The three areas as the room admitted them, but for what area C's Driver
+/// asks to see.
+fn retargeted_registry(society: EntityId) -> TestResult<PluginRegistry> {
     let others = [SocietyArea::A, SocietyArea::B];
     let mut registry = pinned_registry(society, &others, SocietyArea::C)?;
-    let plugin = Widened(SocietyAreaPlugin::new(SocietyArea::C));
+    let driver = Retargeted(SocietyAreaDriver::new(SocietyArea::C, society));
+    register_area_c(
+        &mut registry,
+        &SocietyAreaPlugin::new(SocietyArea::C),
+        driver,
+    )?;
+    Ok(registry)
+}
+
+/// Register `plugin`, which stands for area C, with `driver`.
+fn register_area_c(
+    registry: &mut PluginRegistry,
+    plugin: &dyn Plugin,
+    driver: impl Driver + 'static,
+) -> TestResult {
     let pin = PluginPinV1::try_new(
         DomainImplementationKindV1::Plugin,
         PluginIsolationV1::GovernedCommunity,
@@ -362,9 +418,32 @@ fn widened_registry(society: EntityId) -> TestResult<PluginRegistry> {
         vec!["role.probe".to_owned()],
     )?;
     let registration = PluginRegistrationV1::new(pin, PluginAvailabilityV1::Available);
+    registry.register_pinned_generated(plugin, registration, None, Some(Box::new(driver)))?;
+    Ok(())
+}
+
+/// The three areas, all admitted, area C writing more than the room admitted.
+fn widened_registry(society: EntityId) -> TestResult<PluginRegistry> {
+    let others = [SocietyArea::A, SocietyArea::B];
+    let mut registry = pinned_registry(society, &others, SocietyArea::C)?;
+    let plugin = Widened(SocietyAreaPlugin::new(SocietyArea::C));
     let driver = SocietyAreaDriver::new(SocietyArea::C, society);
-    registry.register_pinned_generated(&plugin, registration, None, Some(Box::new(driver)))?;
+    register_area_c(&mut registry, &plugin, driver)?;
     Ok(registry)
+}
+
+/// The reactions of `answer` can't be listed, so no knowledge is either.
+fn assert_unlisted(answer: &Value) {
+    assert_eq!(
+        answer["availability"]["withheld"],
+        json!([
+            {"member": "/reactions", "reason": "unavailable"},
+            {"member": "/knowledge", "reason": "unavailable"},
+        ])
+    );
+    assert_eq!(answer["reactions"], json!([]));
+    assert_eq!(answer["knowledge"], json!([]));
+    assert_eq!(answer["next_cursor"], Value::Null);
 }
 
 /// The `member` of every Plugin of `answer`.
@@ -392,6 +471,8 @@ async fn the_plugins_are_read_from_the_registry_installed_now() -> TestResult {
     // A pinned or revoked Plugin is still the one the room admitted.
     let hashes = plugin_members(&answer, "capability_set_hash");
     assert!(hashes.iter().all(Value::is_string), "{hashes:?}");
+    assert_eq!(answer["availability"]["withheld"], json!([]));
+    assert_eq!(list(&answer["reactions"]).len(), 60);
 
     let two = [SocietyArea::A, SocietyArea::B];
     let without_c = pinned_registry(lab.society, &two, SocietyArea::A)?;
@@ -405,12 +486,8 @@ async fn the_plugins_are_read_from_the_registry_installed_now() -> TestResult {
     );
     assert_eq!(plugin_members(&answer, "capability_set_hash"), nulls);
     assert_eq!(plugin_members(&answer, "may_write"), nulls);
-    assert_eq!(
-        answer["availability"]["withheld"],
-        json!([{"member": "/knowledge", "reason": "unavailable"}])
-    );
-    assert_eq!(answer["knowledge"], json!([]));
-    assert_eq!(list(&answer["reactions"]).len(), 60);
+    // No installed Plugin names what recorded area C's reactions.
+    assert_unlisted(&answer);
 
     // The Gateway's own registry holds none of the three.
     let app = lab.changed(|gateway| gateway.counterfactual.evidence.registry = None);
@@ -418,6 +495,7 @@ async fn the_plugins_are_read_from_the_registry_installed_now() -> TestResult {
     for member in ["trust_state", "capability_set_hash", "may_write"] {
         assert_eq!(plugin_members(&answer, member), nulls, "{member}");
     }
+    assert_unlisted(&answer);
     drop(lab);
     Ok(())
 }
@@ -438,6 +516,12 @@ async fn another_composition_of_the_installed_plugins_hides_what_they_may_write(
         let nulls = vec![Value::Null; 3];
         assert_eq!(plugin_members(&answer, member), nulls, "{member}");
     }
+    // Area C's Driver is no longer the one that recorded its reactions.
+    assert_eq!(
+        answer["availability"]["withheld"],
+        json!([{"member": "/reactions", "reason": "unavailable"}])
+    );
+    assert_eq!(answer["reactions"], json!([]));
     drop(lab);
     Ok(())
 }
@@ -497,35 +581,85 @@ async fn a_preview_whose_profile_is_not_installed_is_an_incompatible_profile() -
     Ok(())
 }
 
+/// A Driver that asks to see other Interventions than in the run changes what
+/// it could have known, not what was recorded.
 #[tokio::test]
-async fn an_installed_profile_other_than_the_forks_withholds_them() -> TestResult {
+async fn other_intervention_targets_withhold_only_the_knowledge() -> TestResult {
+    let lab = lab(PlanV1::default()).await?;
+    let retargeted = retargeted_registry(lab.society)?;
+    let app = lab.changed(|gateway| {
+        gateway.counterfactual.evidence.registry = Some(Arc::new(retargeted));
+    });
+    let answer = read_on(&app, &lab.uri()).await?;
+    assert_eq!(
+        answer["availability"]["withheld"],
+        json!([{"member": "/knowledge", "reason": "unavailable"}])
+    );
+    assert_eq!(answer["knowledge"], json!([]));
+    assert_eq!(list(&answer["reactions"]).len(), 60);
+    assert_eq!(answer["claims"]["replay_claim"], "exact");
+    drop(lab);
+    Ok(())
+}
+
+/// Nothing of the Forks can be checked, so none of it is listed.
+fn assert_unchecked(answer: &Value) {
+    assert_unlisted(answer);
+    assert_eq!(answer["claims"]["replay_claim"], "incompatible-profile");
+    for fork in list(&answer["forks"]) {
+        assert_eq!(fork["replay_claim"], "incompatible-profile");
+    }
+}
+
+#[tokio::test]
+async fn an_epf1_other_than_the_forks_is_not_installed() -> TestResult {
     let lab = lab(PlanV1::default()).await?;
     let mut changed_digest = lab.installed.clone();
     changed_digest.bindings.execution_profile.profile_digest = [0x55; 32];
-    let mut not_installed = lab.installed.clone();
-    not_installed.bindings.execution_profile.profile_id = "live-local-v1".to_owned();
-    let mut changed_policy = lab.installed.clone();
-    changed_policy.bindings.trust_policy.snapshot_digest = [0x55; 32];
-    let mut no_targets = lab.installed.clone();
-    no_targets.targets = Vec::new();
-    for installed in [changed_digest, not_installed, changed_policy, no_targets] {
+    let mut other_id = lab.installed.clone();
+    other_id.bindings.execution_profile.profile_id = "live-local-v1".to_owned();
+    for installed in [changed_digest, other_id] {
         let app = installed_app(&lab, installed);
         let answer = read_on(&app, &lab.uri()).await?;
+        assert_unchecked(&answer);
         assert_eq!(
-            answer["availability"]["withheld"],
-            json!([
-                {"member": "/reactions", "reason": "unavailable"},
-                {"member": "/knowledge", "reason": "unavailable"},
-            ])
+            answer["execution_profile"],
+            json!({"profile_kind": "epf1", "state": "unavailable", "reason": "not-installed"})
         );
-        assert_eq!(answer["execution_profile"]["state"], "unavailable");
-        assert_eq!(answer["reactions"], json!([]));
-        assert_eq!(answer["next_cursor"], Value::Null);
-        assert_eq!(answer["claims"]["replay_claim"], "incompatible-profile");
-        for fork in list(&answer["forks"]) {
-            assert_eq!(fork["replay_claim"], "incompatible-profile");
-        }
     }
+    drop(lab);
+    Ok(())
+}
+
+#[tokio::test]
+async fn another_trust_policy_or_classification_bundle_withholds_the_forks() -> TestResult {
+    let lab = lab(PlanV1::default()).await?;
+    let mut changed_policy = lab.installed.clone();
+    changed_policy.bindings.trust_policy.snapshot_digest = [0x55; 32];
+    let mut changed_bundle = lab.installed.clone();
+    changed_bundle.bindings.classification_bundle_digest = [0x55; 32];
+    for installed in [changed_policy, changed_bundle] {
+        let app = installed_app(&lab, installed);
+        let answer = read_on(&app, &lab.uri()).await?;
+        assert_unchecked(&answer);
+        // The EPF1 itself is still installed.
+        assert_eq!(answer["execution_profile"]["state"], "installed");
+    }
+    drop(lab);
+    Ok(())
+}
+
+/// The schema an installed composition now gives a target changes nothing the
+/// generation recorded.
+#[tokio::test]
+async fn other_installed_target_schemas_still_read_the_recorded_forks() -> TestResult {
+    let lab = lab(PlanV1::default()).await?;
+    let mut installed = lab.installed.clone();
+    installed.targets = Vec::new();
+    let app = installed_app(&lab, installed);
+    let answer = read_on(&app, &lab.uri()).await?;
+    assert_eq!(answer["availability"]["withheld"], json!([]));
+    assert_eq!(list(&answer["reactions"]).len(), 60);
     drop(lab);
     Ok(())
 }

@@ -128,7 +128,8 @@ Every operation has an `operationId` and an `x-pigloros-status`:
 - `execution_profile` is EPF1-only: `state: installed` with a `profile_id` and
   its raw EPF1 `profile_digest`, or `state: unavailable` with `reason: not-installed`. Every
   Gateway resource reports `unavailable`, except a Decision Preview, which reports the EPF1 it was
-  admitted under. The current release composition has no installed EPF1, so fresh preview requests
+  admitted under, and its preview evidence, which reports that of the preview or ensemble while it
+  is installed. The current release composition has no installed EPF1, so fresh preview requests
   fail with `409 incompatible-profile`.
 - A request body is `application/json` (`content-type: application/json`; any other type is
   `415 invalid-request`).
@@ -401,19 +402,20 @@ of the evidence; it is read from the preview, Preference and OptionSpec routes.
   `[ordinal, state, fork_generation, result digest]`. IDs are ULID text, digests lower-case hex
   text and ordinals and generations unsigned integers.
 - **Reactions.** A reaction is an Event that a simulation rule wrote; a signal a client posted is
-  never one. `kind` is that of the Driver that recorded it, not of the Event type name: a society
-  area's is `society-signal`, another's `agent-reaction`. No agent Driver runs at launch, so a
-  Driver the installed registry no longer names counts as a society area. An Event the reader may not read is no reaction, and no other reaction names it or
-  counts it. An input from before the cut is listed or counted only when it stands for an Event the
-  reader may read. So a record from before the cut that isn't bound to such an Event (a step,
-  snapshot or fold) is left out and not counted, and `inputs_total` can be 0, unlike such a record
-  made inside the Fork, which shows as `other`. `inputs` holds the last 16 of the `inputs_total`
-  inputs: `other` inputs by class, then Fork changes in plan order, then Events by `seq`. So the
-  change a rule took its value from is kept. A Driver's own step is not an input. Declared inputs of
-  that step, when a Driver declares any, arrive later as a separate optional member, so
-  `inputs_total` keeps its meaning. `inputs` say what a rule read; they are not a claim that one
-  thing causes another. An `other` input carries its dependency class and no digest, and a reaction
-  carries no node digest.
+  never one. `kind` is that of the Plugin whose Driver recorded it, not of the Event type name: a
+  society area's is `society-signal`, another's `agent-reaction`. When the installed registry names
+  no Plugin for the Driver of a reaction that a page's Fork has still to list, the page lists none
+  and `availability` lists `reactions` as `unavailable`. An Event the reader may not read is no
+  reaction, and no other reaction names it or counts it. An input from before the cut is listed or
+  counted only when it stands for an Event the reader may read. So a record from before the cut that
+  isn't bound to such an Event (a step, snapshot or fold) is left out and not counted, and
+  `inputs_total` can be 0, unlike such a record made inside the Fork, which shows as `other`.
+  `inputs` holds the last 16 of the `inputs_total` inputs: `other` inputs by class, then Fork
+  changes in plan order, then Events by `seq`. So the change a rule took its value from is kept. A
+  Driver's own step is not an input. Declared inputs of that step, when a Driver declares any,
+  arrive later as a separate optional member, so `inputs_total` keeps its meaning. `inputs` say what
+  a rule read; they are not a claim that one thing causes another. An `other` input carries its
+  dependency class and no digest, and a reaction carries no node digest.
 - **Knowledge.** One entry per area of every included Fork: the Event types it may write and
   reads, the range `from_seq` to `through_seq` of the Events it was given before the last committed
   Tick, and the last 8 of its `changes_total` changes, without `rationale`. Only `basis: derived`
@@ -434,7 +436,8 @@ of the evidence; it is read from the preview, Preference and OptionSpec routes.
   | Preview not committed, or failed | `409 preview-not-ready`, retryable only while it may still commit |
   | With `ensemble_id`, the parent Timeline, a Fork Timeline or the request content erased | `410 deleted`, before consent is checked |
   | A Preference or OptionSpec revision erased, or without `ensemble_id` the factual Timeline | `200` with `replay_claim: unverifiable-artifacts-missing`; without `ensemble_id`, `reactions` listed in `availability` as `deleted` |
-  | The installed profile can't check the Forks: another execution profile or trust policy, or an Intervention without a target; without `ensemble_id`, the preview's execution profile is not installed | `200`; `replay_claim: incompatible-profile`, with `ensemble_id` for every Fork too; `execution_profile.state: unavailable`; with `ensemble_id`, `reactions` and `knowledge` empty and `unavailable` |
+  | The EPF1 is not installed: the ensemble's, or without `ensemble_id` the preview's | `200`; `replay_claim: incompatible-profile`, with `ensemble_id` for every Fork too; `execution_profile.state: unavailable` with `reason: not-installed`; with `ensemble_id`, `reactions` and `knowledge` empty and `unavailable` |
+  | With `ensemble_id`, the EPF1 installed but another trust policy or classification bundle than the Forks' | `200`; `replay_claim: incompatible-profile` for the claim and every Fork; `execution_profile.state: installed`; `reactions` and `knowledge` empty and `unavailable` |
   | A Fork still running; or every Fork ended and none complete | `409 counterfactual-incomplete`, retryable only while one runs |
   | Every Fork ended and some complete | `200` with the complete ones; the others have `included: false` |
   | A Fork with more declared inputs than `evidence_declared_inputs` | `409 resource-limit-exceeded`, not retryable |

@@ -1,4 +1,4 @@
-//! A Local Gateway over `SQLite` with one preview of a society room, an
+//! A Local or Air-Gapped Gateway with one preview of a society room, an
 //! ensemble of two Forks of it and their run.
 
 use std::{
@@ -16,9 +16,9 @@ use pos_conformance::{
 use pos_core::{
     factual_classification_bundle_digest, ArtifactClaimInputV1, ArtifactDataClassV1,
     ArtifactOptionalityV1, ArtifactStateV1, ArtifactTransitionRuleV1, EntityId,
-    ErasureArtifactClassV1, ErasureContainmentGateV1, ErasureReferenceV1, ErasureReplayClaimV1,
-    EventId, PrincipalRefV1, RegisteredArtifactV1, ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1,
-    TimelineId,
+    ErasureArtifactClassV1, ErasureContainmentGateV1, ErasureRecoveryLimitsV1, ErasureReferenceV1,
+    ErasureReplayClaimV1, EventId, PrincipalRefV1, RegisteredArtifactV1, ReplayClaimEvaluationV1,
+    ReplayClaimEvaluatorV1, TimelineId,
 };
 use pos_experiment::society_scenario::SocietyScenarioV1;
 use pos_plugin_society::{SocietyArea, AREA_A_INTERVENTION_FIELD, AREA_A_INTERVENTION_SCHEMA_ID};
@@ -27,7 +27,7 @@ use pos_runtime::{
     ErasureCoordinatorCompositionV1, ErasureExecutionHostV1, PluginRegistry, PreviewRequestV1,
     RoomParticipantKindV1, RoomParticipantV1, RoomPluginRefV1, ScenarioRoomInputV1,
 };
-use pos_store::{sqlite::SqliteStore, StoreConfig};
+use pos_store::{memory::MemoryStore, sqlite::SqliteStore, StoreConfig};
 use pos_time::counterfactual::dependency_graph::DependencyGraphBoundsV1;
 use serde_json::{json, Value};
 use ulid::Ulid;
@@ -58,7 +58,7 @@ use crate::{
             },
             commit::{sources::tests::must, AdmittedInputsV1, CommitRequestV1},
             host::scan_requests,
-            member_fork::tests::fork_host,
+            member_fork::tests::{fork_composition, fork_host},
             member_run::BackoffV1,
             member_steps::MemberHostInputsV1,
             read_models::{locate_claim, CounterfactualReadQueryV1},
@@ -74,8 +74,10 @@ use crate::{
         decision_preview::tests::{actor, committed_room, entity, seeded, PRINCIPAL},
     },
     local_principal::{
-        local_gateway_with_catalogue, owner_seed::seed_owner_grants, provision_on_host,
-        LocalConsentDraftV1, LocalConsentGrantDraftV1, LocalPrincipalProvisionV1,
+        local_gateway_with_catalogue,
+        owner_seed::{memory_owner_grants, seed_owner_grants},
+        provision_on_host, LocalConsentDraftV1, LocalConsentGrantDraftV1,
+        LocalPrincipalProvisionV1,
     },
     mode_profile::{bind_test_store, test_attach_host, test_binding, GatewayModeProfileIdV1},
     router,
@@ -126,6 +128,8 @@ pub(super) struct PlanV1 {
     pub(super) split_consent: bool,
     /// The member whose result says it stopped after its generation committed.
     pub(super) cut_short: Option<u8>,
+    /// Whether the store is in memory rather than a `SQLite` file.
+    pub(super) memory: bool,
 }
 
 impl Default for PlanV1 {
@@ -138,6 +142,7 @@ impl Default for PlanV1 {
             assignments: 1,
             split_consent: false,
             cut_short: None,
+            memory: false,
         }
     }
 }
@@ -327,10 +332,36 @@ fn forking_gateway(
     open_gateway(path, mode)
 }
 
+/// [`forking_gateway`] over a new in-memory store.
+fn memory_forking_gateway(
+    mode: GatewayModeProfileIdV1,
+    operations: &[GatewayOperationV1],
+    split_consent: bool,
+) -> TestResult<Gateway> {
+    let mut store = MemoryStore::new().with_unbound_open_gate_for_test();
+    bind_test_store(&mut store, mode)?;
+    let provisioned = provision(operations, split_consent)?;
+    let store = memory_owner_grants(store, &provisioned).map_err(|error| error.to_string())?;
+    let mut host = ErasureExecutionHostV1::recover_memory_fixture_with_authority(
+        store,
+        &fork_composition(),
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    )?;
+    provision_on_host(&mut host, &provisioned)?;
+    gateway_on(host, mode)
+}
+
 /// A Gateway that may run Forks over the provisioned store at `path`.
 fn open_gateway(path: String, mode: GatewayModeProfileIdV1) -> TestResult<Gateway> {
+    gateway_on(fork_host(StoreConfig::Sqlite { path }), mode)
+}
+
+/// A Gateway over the provisioned store `forking` owns.
+fn gateway_on(
+    forking: ErasureExecutionHostV1,
+    mode: GatewayModeProfileIdV1,
+) -> TestResult<Gateway> {
     let binding = test_binding(mode, []);
-    let forking = fork_host(StoreConfig::Sqlite { path });
     let catalogue: (&dyn InstalledActionCatalogueV1, &[EntityId]) =
         (&NoInstalledActionCatalogueV1, &[]);
     Ok(local_gateway_with_catalogue(
@@ -341,14 +372,20 @@ fn open_gateway(path: String, mode: GatewayModeProfileIdV1) -> TestResult<Gatewa
     )?)
 }
 
-/// A room of the actor and `society` that runs the three areas.
-fn society_room(
-    host: &mut ErasureExecutionHostV1,
-    society: EntityId,
+/// The input of a room of the actor and `societies` that runs the three
+/// areas, under the consent `consent`.
+pub(super) fn room_input(
+    societies: &[EntityId],
     consent: EntityId,
-) -> Result<pos_runtime::PreviewRevisionRefV1, String> {
+) -> Result<ScenarioRoomInputV1, String> {
     let participant = |entity_id, kind| RoomParticipantV1 { entity_id, kind };
-    let input = ScenarioRoomInputV1 {
+    let mut participants = vec![participant(actor()?, RoomParticipantKindV1::Persona)];
+    participants.extend(
+        societies
+            .iter()
+            .map(|&society| participant(society, RoomParticipantKindV1::Society)),
+    );
+    Ok(ScenarioRoomInputV1 {
         schema_version: 1,
         tick_duration_ms: 100,
         max_ticks: 600,
@@ -362,14 +399,20 @@ fn society_room(
             })
             .to_vec(),
         rules: Vec::new(),
-        participants: vec![
-            participant(actor()?, RoomParticipantKindV1::Persona),
-            participant(society, RoomParticipantKindV1::Society),
-        ],
+        participants,
         initial_conditions: Vec::new(),
         governance_ref: EntityId::new(),
         privacy_export_ref: consent,
-    };
+    })
+}
+
+/// A room of the actor and `society` that runs the three areas.
+fn society_room(
+    host: &mut ErasureExecutionHostV1,
+    society: EntityId,
+    consent: EntityId,
+) -> Result<pos_runtime::PreviewRevisionRefV1, String> {
+    let input = room_input(&[society], consent)?;
     let catalogue = society_registry(society).scenario_room_catalogue_v1();
     committed_room(host, input, catalogue)
 }
@@ -641,9 +684,14 @@ async fn built(plan: PlanV1) -> TestResult<LabV1> {
         assignments,
         split_consent,
         cut_short,
+        memory,
     } = plan;
     let directory = tempfile::tempdir()?;
-    let gateway = forking_gateway(&directory, mode, &operations, split_consent)?;
+    let gateway = if memory {
+        memory_forking_gateway(mode, &operations, split_consent)?
+    } else {
+        forking_gateway(&directory, mode, &operations, split_consent)?
+    };
     let profile = profile_of(mode);
     let society = EntityId::new();
     let (consent, request) = society_request(&gateway, society, profile).await?;

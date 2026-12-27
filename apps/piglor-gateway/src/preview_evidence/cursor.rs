@@ -7,9 +7,11 @@
 //! it within the page cursor's length and characters.
 
 use pos_core::EventId;
+use pos_runtime::MAX_ROOM_PARTICIPANTS_V1;
 use ulid::Ulid;
 
 use super::EvidenceErrorV1;
+use crate::executor::counterfactual::records::MAX_MEMBERS;
 
 /// The kind field of a reaction cursor.
 const REACTIONS: &str = "er1";
@@ -17,8 +19,8 @@ const REACTIONS: &str = "er1";
 const KNOWLEDGE: &str = "ek1";
 /// The largest integer a number of the resource holds.
 const MAXIMUM_INTEGER: u64 = 9_007_199_254_740_991;
-/// The most Forks of one ensemble.
-const MAXIMUM_FORKS: u8 = 16;
+/// The most knowledge entries of one ensemble: one per Fork and participant.
+const MAXIMUM_ENTRIES: usize = MAX_MEMBERS as usize * MAX_ROOM_PARTICIPANTS_V1;
 
 /// The preview and ensemble a cursor belongs to.
 #[derive(Clone, Copy, Debug)]
@@ -117,9 +119,7 @@ pub(super) fn reaction_cursor(text: &str, bound: BoundV1) -> Option<CursorV1<Rea
     let [fork, seq] = numbers[..] else {
         return None;
     };
-    let fork = u8::try_from(fork)
-        .ok()
-        .filter(|fork| *fork < MAXIMUM_FORKS)?;
+    let fork = u8::try_from(fork).ok().filter(|fork| *fork < MAX_MEMBERS)?;
     let seq = counted(seq)?;
     Some(CursorV1 {
         pins,
@@ -133,7 +133,9 @@ pub(super) fn knowledge_cursor(text: &str, bound: BoundV1) -> Option<CursorV1<us
     let [start] = numbers[..] else {
         return None;
     };
-    let start = usize::try_from(counted(start)?).ok()?;
+    let start = usize::try_from(counted(start)?)
+        .ok()
+        .filter(|start| *start < MAXIMUM_ENTRIES)?;
     Some(CursorV1 { pins, start })
 }
 

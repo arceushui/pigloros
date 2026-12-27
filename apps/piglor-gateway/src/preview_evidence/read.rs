@@ -9,9 +9,11 @@
 
 use std::sync::Arc;
 
+use pos_conformance::RecomputationFrontierV1;
 use pos_core::{EntityId, ErasureHostErrorV1, EventId, ForkGenerationV1, TimelineId};
 use pos_runtime::counterfactual::evidence::{
-    CounterfactualEvidenceErrorV1, EvidenceKnowledgeV1, ForkEvidenceHostV1, ForkEvidenceReadV1,
+    CounterfactualEvidenceErrorV1, EvidenceKnowledgeV1, EvidenceReactionV1, ForkEvidenceHostV1,
+    ForkEvidenceReadV1,
 };
 use pos_runtime::counterfactual::suffix::CounterfactualSuffixErrorV1;
 use pos_runtime::{
@@ -37,7 +39,7 @@ use crate::{
             admission::InstalledAdmissionV1,
             claim_records::ClaimRefV1,
             commit::{CommitErrorV1, GatewayInterventionValuesV1},
-            plan_rebuild::evidence_plan::{evidence_member_plan, evidence_schema_ids},
+            plan_rebuild::evidence_plan::{evidence_frontier, evidence_member_plan},
             read_models::{
                 ensemble_preview, locate_claim, read_ensemble_evidence, room_error, weakest,
                 CounterfactualReadErrorV1, CounterfactualReadQueryV1, CounterfactualResourceV1,
@@ -85,7 +87,8 @@ impl ReaderV1 {
                 principal_id: *decision.principal().principal_id(),
                 actor: decision.actor_entity_id(),
             })
-            .ok_or_else(|| GatewayError::AuthorizationUnavailable.into())
+            .ok_or(GatewayError::AuthorizationUnavailable)
+            .map_err(EvidenceErrorV1::from)
     }
 
     const fn query(self, claim_event_id: Ulid) -> CounterfactualReadQueryV1 {
@@ -117,16 +120,29 @@ impl ForkAtV1 {
 /// What one ensemble's Forks are read with, once this server can check them.
 struct CheckedV1 {
     installed: InstalledAdmissionV1,
-    /// The schema of every Intervention, member by member.
-    schema_ids: Vec<Vec<u32>>,
+    /// Every complete Fork with the frontier of its generation.
+    forks: Vec<(ForkAtV1, RecomputationFrontierV1)>,
 }
+
+/// What this server's installation says of what one read lists.
+#[derive(Clone, Copy)]
+struct ProfileCheckV1 {
+    /// Whether the EPF1 the resource names is installed.
+    installed: bool,
+    /// Whether this server can check what the resource lists.
+    checkable: bool,
+}
+
+/// What the Forks of an ensemble give one read, and `None` in place of the
+/// page when the reader may not read their Events.
+type ForksPartV1 = (ProfileCheckV1, Option<ForksReadV1>);
 
 /// What the reads of one ensemble's Forks share.
 struct ForkRunV1 {
     claim_event_id: Ulid,
     entity: EntityId,
     record: ClaimRecordV1,
-    checked: CheckedV1,
+    installed: InstalledAdmissionV1,
     values: GatewayInterventionValuesV1,
     registry: Arc<PluginRegistry>,
     settings: EvidenceSettingsV1,
@@ -313,12 +329,13 @@ fn forks_json(read: &EnsembleEvidenceReadV1, checkable: bool) -> Vec<Value> {
         .collect()
 }
 
-/// The complete Forks, in ordinal order.
-fn included_forks(view: &EnsembleViewV1) -> Result<Vec<ForkAtV1>, EvidenceErrorV1> {
+/// The complete Forks, in ordinal order. A result that says complete names its
+/// Fork and generation, or is not read at all.
+fn included_forks(view: &EnsembleViewV1) -> Vec<ForkAtV1> {
     view.forks
         .iter()
         .filter(|fork| fork.member.state == LifecycleV1::Complete)
-        .map(|fork| {
+        .filter_map(|fork| {
             fork.member
                 .timeline_id
                 .zip(fork.member.fork_generation)
@@ -327,13 +344,29 @@ fn included_forks(view: &EnsembleViewV1) -> Result<Vec<ForkAtV1>, EvidenceErrorV
                     timeline: TimelineId::from_ulid(timeline),
                     generation,
                 })
-                .ok_or_else(|| CounterfactualErrorV1::Internal.into())
+        })
+        .collect()
+}
+
+/// The reactions of `fork` after `start`, or `None` when the installed
+/// registry names no Plugin for the Driver that recorded one of them.
+fn listed(
+    fork: ForkAtV1,
+    start: ReactionPositionV1,
+    reactions: &[EvidenceReactionV1],
+) -> Option<Vec<(ReactionPositionV1, Value)>> {
+    reactions
+        .iter()
+        .map(|reaction| (fork.position(reaction.seq.as_u64()), reaction))
+        .filter(|(position, _)| *position > start)
+        .map(|(position, reaction)| {
+            reaction_json(fork.ordinal, fork.timeline, reaction).map(|json| (position, json))
         })
         .collect()
 }
 
 /// The room's one society participant, if it has exactly one.
-fn society_of(room: &ScenarioRoomDescriptorV1) -> Option<EntityId> {
+pub(super) fn society_of(room: &ScenarioRoomDescriptorV1) -> Option<EntityId> {
     let mut societies = room
         .input()
         .participants
@@ -384,8 +417,7 @@ struct AnswerV1<'a> {
     ensemble: Option<&'a EnsembleEvidenceReadV1>,
     bound: Option<BoundV1>,
     pins: &'a PinsV1,
-    /// Whether this server's installed profile can check what it lists.
-    checkable: bool,
+    profile: ProfileCheckV1,
 }
 
 /// The permit of an admitted read, its preview and its ensemble query.
@@ -441,27 +473,12 @@ impl Gateway {
         let covered = self.covers_forks(&permit, ensemble.as_ref());
         // Nothing is fenced from here until the checks are made again.
         drop(permit);
-        let room = self.bound_room(&view).await?;
-        let checked = self.checked_forks(ensemble.as_ref()).await?;
-        let checkable = ensemble.as_ref().map_or_else(
-            || {
-                let claim = &view.claim;
-                let profile = &claim.request.profile_id;
-                self.decision_previews
-                    .is_installed(profile, claim.profile_digest)
-            },
-            |_| checked.is_some(),
-        );
-        let read = match &ensemble {
-            None => Some(ForksReadV1::preview_only(&view)),
-            Some(ensemble) if covered => {
-                let after = request.after.as_ref();
-                let start = after.map(|cursor| cursor.start).unwrap_or_default();
-                let society = society_of(&room);
-                let read = self.forks_read(ensemble, checked, &settings, start, society);
-                Some(read.await?)
+        let part = match &ensemble {
+            Some(ensemble) => {
+                let part = self.forks_part(&view, ensemble, covered, request, &settings);
+                Some(Box::pin(part).await?)
             }
-            Some(_) => None,
+            None => None,
         };
 
         let operation = GatewayOperationV1::READ_PREVIEW_EVIDENCE;
@@ -476,9 +493,19 @@ impl Gateway {
             ensemble,
         } = self.admitted(permit, request).await?;
         pins.still(&now)?;
-        let read = read
-            .filter(|_| self.covers_forks(&permit, ensemble.as_ref()))
-            .unwrap_or_else(|| ForksReadV1::withholding("unauthorized"));
+        let room = self.bound_room(&view).await?;
+        let covered = self.covers_forks(&permit, ensemble.as_ref());
+        let (profile, read) = part.map_or_else(
+            || {
+                let profile = self.preview_profile(&view);
+                (profile, ForksReadV1::preview_only(&view))
+            },
+            |(profile, read)| {
+                let read = read.filter(|_| covered);
+                let read = read.unwrap_or_else(|| ForksReadV1::withholding("unauthorized"));
+                (profile, read)
+            },
+        );
         let answer = AnswerV1 {
             preview: &view,
             consent_ref,
@@ -488,13 +515,48 @@ impl Gateway {
                 ensemble_id,
             }),
             pins: &now,
-            checkable,
+            profile,
         };
         let start = request.from.as_ref().map_or(0, |cursor| cursor.start);
         let body = self.repeated_json(&answer, &room);
         let answered = paged(body, &answer, read, start, &settings);
         drop(permit);
         Ok(answered)
+    }
+
+    /// What the installed profiles say of a read without an ensemble, which
+    /// lists nothing to check beyond the preview's EPF1.
+    fn preview_profile(&self, preview: &DecisionPreviewV1) -> ProfileCheckV1 {
+        let claim = &preview.claim;
+        let profile = &claim.request.profile_id;
+        let installed = self
+            .decision_previews
+            .is_installed(profile, claim.profile_digest);
+        ProfileCheckV1 {
+            installed,
+            checkable: installed,
+        }
+    }
+
+    /// What the Forks of `ensemble` give one read: what the installation says
+    /// of its claim and, when `covered`, the page after the cursor.
+    async fn forks_part(
+        &self,
+        preview: &DecisionPreviewV1,
+        ensemble: &EnsembleEvidenceReadV1,
+        covered: bool,
+        request: &EvidenceRequestV1,
+        settings: &EvidenceSettingsV1,
+    ) -> Result<ForksPartV1, EvidenceErrorV1> {
+        let (profile, checked) = self.checked_claim(ensemble).await?;
+        if !covered {
+            return Ok((profile, None));
+        }
+        let after = request.after.as_ref();
+        let start = after.map(|cursor| cursor.start).unwrap_or_default();
+        let society = society_of(&self.bound_room(preview).await?);
+        let read = self.forks_read(ensemble, checked, settings, start, society);
+        Ok((profile, Some(read.await?)))
     }
 
     /// Make every check of `request` under `permit`: grants, ownership,
@@ -697,37 +759,72 @@ impl Gateway {
             .unwrap_or_else(|| Arc::clone(&self.action_registry))
     }
 
-    /// What the Forks of `ensemble` are read with, or `None` without an
-    /// ensemble and when the installed profile cannot check them.
+    /// What the installation says of the claim of `ensemble`, and what its
+    /// Forks are read with when the EPF1, the trust policy and the
+    /// classification bundle are all still those of the claim.
+    async fn checked_claim(
+        &self,
+        ensemble: &EnsembleEvidenceReadV1,
+    ) -> Result<(ProfileCheckV1, Option<CheckedV1>), EvidenceErrorV1> {
+        let claim = &ensemble.view.resource.claim;
+        let installed = self
+            .counterfactual
+            .installed(&claim.profile_id)
+            .filter(|installed| {
+                installed.bindings.execution_profile.profile_digest == claim.profile_digest
+            });
+        let epf1 = installed.is_some();
+        let trusted = installed.filter(|installed| {
+            installed.bindings.trust_policy.snapshot_digest == claim.trust_policy_digest
+        });
+        let checked = match trusted {
+            Some(installed) => self.checked_forks(ensemble, installed).await?,
+            None => None,
+        };
+        let profile = ProfileCheckV1 {
+            installed: epf1,
+            checkable: checked.is_some(),
+        };
+        Ok((profile, checked))
+    }
+
+    /// The complete Forks of `ensemble` with their frontiers, unless one was
+    /// classified by another bundle than the installed one.
     async fn checked_forks(
         &self,
-        ensemble: Option<&EnsembleEvidenceReadV1>,
+        ensemble: &EnsembleEvidenceReadV1,
+        installed: InstalledAdmissionV1,
     ) -> Result<Option<CheckedV1>, EvidenceErrorV1> {
-        let installed = ensemble.and_then(|read| {
-            let profile = &read.view.resource.claim.profile_id;
-            let installed = self.counterfactual.installed(profile);
-            installed.map(|installed| (read, installed))
-        });
-        let Some((read, installed)) = installed else {
-            return Ok(None);
-        };
-        let claim_event_id = read.view.resource.claim_event_id;
-        let entity = read.entity;
-        let record = read.view.resource.claim.clone();
-        self.evidence_command(move |host| {
-            let claim = ClaimRefV1 {
-                claim_event_id,
-                entity,
-                record: &record,
-            };
-            let schema_ids =
-                evidence_schema_ids(host, claim, &installed).map_err(rebuild_failure)?;
-            Ok(schema_ids.map(|schema_ids| CheckedV1 {
-                installed,
-                schema_ids,
-            }))
-        })
-        .await
+        let claim_event_id = ensemble.view.resource.claim_event_id;
+        let entity = ensemble.entity;
+        let record = ensemble.view.resource.claim.clone();
+        let forks = included_forks(&ensemble.view);
+        let forks = self
+            .evidence_command(move |host| {
+                let claim = ClaimRefV1 {
+                    claim_event_id,
+                    entity,
+                    record: &record,
+                };
+                forks
+                    .into_iter()
+                    .map(|fork| {
+                        let at = ForkGenerationV1 {
+                            fork: fork.timeline,
+                            generation: fork.generation,
+                        };
+                        evidence_frontier(host, claim, at)
+                            .map(|frontier| (fork, frontier))
+                            .map_err(rebuild_failure)
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .await?;
+        let bundle = installed.bindings.classification_bundle_digest;
+        let same = forks
+            .iter()
+            .all(|(_, frontier)| frontier.classification_bundle_digest == bundle);
+        Ok(same.then_some(CheckedV1 { installed, forks }))
     }
 
     /// What the complete Forks of `ensemble` give the page after `start`.
@@ -739,10 +836,9 @@ impl Gateway {
         start: ReactionPositionV1,
         society: Option<EntityId>,
     ) -> Result<ForksReadV1, EvidenceErrorV1> {
-        let Some(checked) = checked else {
+        let Some(CheckedV1 { installed, forks }) = checked else {
             return Ok(ForksReadV1::withholding("unavailable"));
         };
-        let forks = included_forks(&ensemble.view)?;
         let entity = ensemble.entity;
         let record = ensemble.view.resource.claim.clone();
         let of_claim = record.clone();
@@ -755,7 +851,7 @@ impl Gateway {
             claim_event_id: ensemble.view.resource.claim_event_id,
             entity,
             record,
-            checked,
+            installed,
             values,
             registry: self.installed_registry(),
             settings: settings.clone(),
@@ -769,31 +865,25 @@ impl Gateway {
     async fn read_forks(
         &self,
         run: &Arc<ForkRunV1>,
-        forks: Vec<ForkAtV1>,
+        forks: Vec<(ForkAtV1, RecomputationFrontierV1)>,
         start: ReactionPositionV1,
         society: Option<EntityId>,
     ) -> Result<ForksReadV1, EvidenceErrorV1> {
         let mut read = ForksReadV1::default();
+        // Each is `None` once a Fork has something that cannot be listed.
+        let mut reactions = Some(Vec::new());
         let mut knowledge = Some(Vec::new());
-        for fork in forks {
-            let reader = self.begin_fork(run, fork).await?;
+        for (fork, frontier) in forks {
+            let reader = self.begin_fork(run, fork, frontier).await?;
             let reader = self.stepped(fork.timeline, reader, event_step).await?;
             let open = reader
                 .reaction_seqs()
                 .any(|seq| fork.position(seq.as_u64()) > start);
-            let entries: Option<Vec<EvidenceKnowledgeV1>> = if open && read.reactions.is_empty() {
+            let unread = reactions.as_ref().is_some_and(Vec::is_empty);
+            let entries: Option<Vec<EvidenceKnowledgeV1>> = if open && unread {
                 let reader = self.stepped(fork.timeline, reader, node_step).await?;
                 let evidence = finished(run, reader, ForkEvidenceReadV1::finish)?;
-                read.reactions = evidence
-                    .reactions
-                    .iter()
-                    .map(|reaction| (fork.position(reaction.seq.as_u64()), reaction))
-                    .filter(|(position, _)| *position > start)
-                    .map(|(position, reaction)| {
-                        let json = reaction_json(fork.ordinal, fork.timeline, reaction);
-                        (position, json)
-                    })
-                    .collect();
+                reactions = listed(fork, start, &evidence.reactions);
                 evidence.knowledge
             } else {
                 read.more |= open;
@@ -808,16 +898,21 @@ impl Gateway {
             });
         }
         read.withheld
+            .extend(reactions.is_none().then_some(("/reactions", "unavailable")));
+        read.withheld
             .extend(knowledge.is_none().then_some(("/knowledge", "unavailable")));
+        read.reactions = reactions.unwrap_or_default();
         read.knowledge = knowledge.unwrap_or_default();
         Ok(read)
     }
 
-    /// The reader of `fork`, whose plan is rebuilt from its claim.
+    /// The reader of `fork`, whose plan is rebuilt from its claim and the
+    /// `frontier` of its generation.
     async fn begin_fork(
         &self,
         run: &Arc<ForkRunV1>,
         fork: ForkAtV1,
+        frontier: RecomputationFrontierV1,
     ) -> Result<ReaderStateV1, EvidenceErrorV1> {
         let of_run = Arc::clone(run);
         self.evidence_command(move |host| {
@@ -826,20 +921,13 @@ impl Gateway {
                 entity: of_run.entity,
                 record: &of_run.record,
             };
+            let installed = &of_run.installed;
+            let plan = evidence_member_plan(host, claim, fork.ordinal, &frontier, installed)
+                .map_err(rebuild_failure)?;
             let at = ForkGenerationV1 {
                 fork: fork.timeline,
                 generation: fork.generation,
             };
-            let checked = &of_run.checked;
-            let plan = evidence_member_plan(
-                host,
-                claim,
-                fork.ordinal,
-                at,
-                &checked.installed,
-                checked.schema_ids.clone(),
-            )
-            .map_err(rebuild_failure)?;
             let limit = of_run.settings.declared_input_limit;
             lent(host, fork.timeline, |ports| {
                 ForkEvidenceReadV1::begin_owned(ports, plan, at, limit)
@@ -876,8 +964,11 @@ impl Gateway {
         let preview = answer.preview;
         let resource = answer.ensemble.map(|ensemble| &ensemble.view.resource);
         let lines = answer.ensemble.map(fork_lines).unwrap_or_default();
-        let checkable = answer.checkable;
-        let (mode_profile, execution_profile) = profiles_json(preview, resource, checkable);
+        let ProfileCheckV1 {
+            installed,
+            checkable,
+        } = answer.profile;
+        let (mode_profile, execution_profile) = profiles_json(preview, resource, installed);
         let ensemble_id = answer.bound.map(|bound| bound.ensemble_id);
         let plugins = self
             .installed_registry()
@@ -936,19 +1027,18 @@ fn finished<T>(
 ) -> Result<T, EvidenceErrorV1> {
     let host = ForkEvidenceHostV1 {
         registry: &run.registry,
-        plugin_composition_digest: run.checked.installed.bindings.plugin_composition_digest,
+        plugin_composition_digest: run.installed.bindings.plugin_composition_digest,
         values: &run.values,
     };
     finish(reader, &host).map_err(fork_failure)
 }
 
 /// The `mode_profile` and `execution_profile` members: the ensemble's
-/// binding, else the preview's, installed only while this server can check
-/// what it lists.
+/// binding, else the preview's. The EPF1 is reported while it is `installed`.
 fn profiles_json(
     preview: &DecisionPreviewV1,
     resource: Option<&CounterfactualResourceV1>,
-    checkable: bool,
+    installed: bool,
 ) -> (Value, Value) {
     let (mode, profile_id, digest) = resource.map_or_else(
         || {
@@ -968,7 +1058,7 @@ fn profiles_json(
             )
         },
     );
-    let execution = if checkable {
+    let execution = if installed {
         installed_json(profile_id, digest)
     } else {
         json!({"profile_kind": "epf1", "state": "unavailable", "reason": "not-installed"})

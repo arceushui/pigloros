@@ -1764,9 +1764,12 @@ pub mod owner_seed {
 
     use super::*;
     use pos_core::{
-        store::EventStore, ErasureContainmentGateV1, SeqRange, EVENT_TYPE_CONSENT_GRANTED_V1,
+        store::EventStore, ErasureContainmentGateV1, SeqRange, TimelineMeta, TimelineMode,
+        EVENT_TYPE_CONSENT_GRANTED_V1,
     };
-    use pos_store::sqlite::SqliteStore;
+    use pos_store::{
+        consent_seed::ConsentSeedingStoreV1, memory::MemoryStore, sqlite::SqliteStore,
+    };
 
     use crate::consent_read::fixtures::{grant_payload, signer, Ledger, Signer, OWNER};
 
@@ -1823,7 +1826,10 @@ pub mod owner_seed {
         Ok(store)
     }
 
-    fn ledger_over(mut store: SqliteStore, owner: &Signer) -> SeedResult<Ledger<SqliteStore>> {
+    fn ledger_over<S: ConsentSeedingStoreV1>(
+        mut store: S,
+        owner: &Signer,
+    ) -> SeedResult<Ledger<S>> {
         let mut registry = store.load_key_registry()?.unwrap_or_default();
         registry.register_key_for_fixture(owner.registration())?;
         store.save_key_registry(&registry)?;
@@ -1855,6 +1861,15 @@ pub mod owner_seed {
         {
             return Ok(());
         }
+        record_grants(store, owner, policies).map(drop)
+    }
+
+    /// `store` with `policies` recorded as grants `owner` signed.
+    fn record_grants<S: ConsentSeedingStoreV1>(
+        store: S,
+        owner: &Signer,
+        policies: &[ConsentGrantPolicyV1],
+    ) -> SeedResult<S> {
         let mut ledger = ledger_over(store, owner)?;
         for policy in policies {
             let payload = flat(grant_payload(*policy))?;
@@ -1865,7 +1880,24 @@ pub mod owner_seed {
                 payload,
             ))?;
         }
-        Ok(())
+        Ok(ledger.store)
+    }
+
+    /// `store` holding the consent Timeline of a first provisioning and the
+    /// documented grants of `provision`, signed by the owner. No path names a
+    /// Memory store, so they are recorded before a host takes it.
+    pub(crate) fn memory_owner_grants(
+        mut store: MemoryStore,
+        provision: &LocalPrincipalProvisionV1,
+    ) -> SeedResult<MemoryStore> {
+        store.create_timeline_with_meta(TimelineMeta {
+            id: local_principal_consent_timeline(),
+            mode: TimelineMode::Live,
+            name: Some(CONSENT_TIMELINE_NAME.to_owned()),
+            owner: None,
+            fork_point: None,
+        })?;
+        record_grants(store, &signer(OWNER, 1), &documented_grants(provision)?)
     }
 
     /// How many consent-bound chains `store` records.

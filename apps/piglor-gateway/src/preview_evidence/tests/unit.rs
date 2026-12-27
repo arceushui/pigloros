@@ -9,6 +9,7 @@ use pos_runtime::counterfactual::{
     evidence::{CounterfactualEvidenceErrorV1, EvidenceKnowledgeV1, EvidenceReactionV1},
     suffix::CounterfactualSuffixErrorV1,
 };
+use pos_runtime::{RoomCorrelationIdV1, ScenarioRoomDescriptorV1};
 use serde_json::json;
 use ulid::Ulid;
 
@@ -19,10 +20,12 @@ use super::super::{
     },
     fork_failure, lending_failure,
     provenance::{evidence_digest, generations_digest, ForkLineV1},
+    read::society_of,
     rebuild_failure,
     render::{hex, knowledge_json, page_of, reaction_json},
     values_failure, EvidenceErrorV1,
 };
+use super::lab::{room_input, society_registry, TestResult};
 use crate::{
     counterfactual_routes::CounterfactualErrorV1,
     executor::counterfactual::{
@@ -193,9 +196,10 @@ fn a_cursor_out_of_its_bounds_is_not_one() {
     let head = format!("ek1.{}.{}", bound.preview_id, bound.ensemble_id);
     let pinned = format!("{head}.{}.3", digest());
     let knowledge = |tail: &str| knowledge_cursor(&format!("{pinned}{tail}"), bound).is_some();
+    // Sixteen Forks of 64 participants hold 1,024 entries.
     assert!(knowledge(".1"));
-    assert!(knowledge(".9007199254740991"));
-    for tail in ["", ".x", ".0", ".01", ".9007199254740992", ".1.1"] {
+    assert!(knowledge(".1023"));
+    for tail in ["", ".x", ".0", ".01", ".1024", ".9007199254740992", ".1.1"] {
         assert!(!knowledge(tail), "{tail}");
     }
 }
@@ -213,14 +217,37 @@ fn reaction(producer: Option<&str>) -> EvidenceReactionV1 {
     }
 }
 
-/// The kind follows the recording Driver, whatever the Event type is.
+/// The kind follows the recording Driver, whatever the Event type is, and a
+/// reaction whose Driver no installed Plugin names is not listed.
 #[test]
-fn a_reaction_is_a_society_signal_unless_another_driver_recorded_it() {
+fn a_reaction_is_a_society_signal_only_when_a_society_area_recorded_it() {
     let timeline = TimelineId::from_ulid(Ulid::generate());
-    let kind = |producer| reaction_json(0, timeline, &reaction(producer))["kind"].clone();
-    assert_eq!(kind(Some(SocietyArea::A.plugin_name())), "society-signal");
-    assert_eq!(kind(None), "society-signal");
-    assert_eq!(kind(Some("another-plugin")), "agent-reaction");
+    let kind = |producer| {
+        let json = reaction_json(0, timeline, &reaction(producer));
+        json.map(|json| json["kind"].clone())
+    };
+    let area = Some(SocietyArea::A.plugin_name());
+    assert_eq!(kind(area), Some(json!("society-signal")));
+    assert_eq!(kind(Some("another-plugin")), Some(json!("agent-reaction")));
+    assert_eq!(kind(None), None);
+}
+
+/// A room has a society only when exactly one participant is one.
+#[test]
+fn the_society_of_a_room_is_its_only_society_participant() -> TestResult {
+    let societies = [EntityId::new(), EntityId::new()];
+    let society = |count: usize| -> TestResult<Option<EntityId>> {
+        let input = room_input(&societies[..count], EntityId::new())?;
+        let catalogue = society_registry(societies[0]).scenario_room_catalogue_v1();
+        let correlation = RoomCorrelationIdV1::generate()?;
+        let room =
+            ScenarioRoomDescriptorV1::admit_first(EntityId::new(), correlation, input, &catalogue)?;
+        Ok(society_of(&room))
+    };
+    assert_eq!(society(0)?, None);
+    assert_eq!(society(1)?, Some(societies[0]));
+    assert_eq!(society(2)?, None);
+    Ok(())
 }
 
 fn knowing(writes: usize, reads: usize) -> EvidenceKnowledgeV1 {

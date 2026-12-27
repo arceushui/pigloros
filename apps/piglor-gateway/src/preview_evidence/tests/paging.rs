@@ -90,17 +90,22 @@ fn write(path: &str, statement: &str, parameters: &[&str]) -> TestResult {
     Ok(())
 }
 
+/// Raise the redaction generation of the lab's store at `path`.
+pub(super) fn redact(path: &str) -> TestResult {
+    write(
+        path,
+        "INSERT INTO erasure_redaction_generation (singleton, generation) VALUES (1, 1)
+         ON CONFLICT (singleton) DO UPDATE SET generation = generation + 1",
+        &[],
+    )
+}
+
 #[tokio::test]
 async fn a_cursor_is_stale_once_the_store_is_redacted() -> TestResult {
     let lab = lab(PlanV1::default()).await?;
     let first = lab.read(&lab.uri()).await?;
     let next = first["next_cursor"].as_str().ok_or("a reaction cursor")?;
-    write(
-        &lab.path()?,
-        "INSERT INTO erasure_redaction_generation (singleton, generation) VALUES (1, 1)
-         ON CONFLICT (singleton) DO UPDATE SET generation = generation + 1",
-        &[],
-    )?;
+    redact(&lab.path()?)?;
     assert_eq!(
         refusal_on(&lab.app, &format!("{}&cursor={next}", lab.uri())).await?,
         refused(StatusCode::CONFLICT, "append-conflict", false)

@@ -1,11 +1,13 @@
-//! The evidence of the largest society Fork, over the served route: 1,280
-//! Ticks under 1,024 assignments to area A.
+//! The evidence of a long society Fork, over the served route.
 //!
 //! The Gateway runs the first Tick. The later Ticks are written into the store
 //! as the areas would have recorded them, because running them would take far
-//! longer than the read this measures. With `PIGLOROS_MEASURE_EVIDENCE` set,
-//! the read keeps its served budget and prints how long it took; a budget is
-//! met or missed by a release build, so an unmeasured run lifts it.
+//! longer than the read. With `PIGLOROS_MEASURE_EVIDENCE` set, the Fork is the
+//! largest one, 1,280 Ticks under 1,024 assignments to area A, and the read
+//! keeps its served budget and prints how long it took. Otherwise the Fork is
+//! only long enough to pass 1,024 Events, node rows and reactions, where a
+//! chunk and a page end, and the budget, which a release build meets or
+//! misses, is lifted.
 
 use std::{
     io::Write as _,
@@ -13,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use axum::http::StatusCode;
 use pos_core::{
     factual_artifact_digest, factual_event_schema_id, factual_output_content_digest,
     CanonicalBytes, EntityId, ErasureContainmentGateV1, EventDraft, EventStore, FactualNodeKeyV1,
@@ -23,14 +26,29 @@ use pos_store::sqlite::SqliteStore;
 use rusqlite::{Connection, Transaction};
 use serde_json::json;
 
-use super::lab::{app_of, fork_timeline, lab, list, read_on, PlanV1, TestResult};
-use crate::Gateway;
+use super::lab::{app_of, fork_timeline, lab, list, reactions, PlanV1, TestResult};
+use crate::{decision_preview::tests::send, Gateway};
 
-/// The Ticks of the largest Fork.
-const WORST_TICKS: u64 = 1_280;
-/// The assignments to area A of the largest Fork.
-const WORST_ASSIGNMENTS: u16 = 1_024;
-/// Set to hold the read to its served budget and print how long it took.
+/// The size of the Fork one run reads.
+#[derive(Clone, Copy)]
+struct SizeV1 {
+    ticks: u64,
+    /// The assignments to area A.
+    assignments: u16,
+}
+
+/// The largest Fork, which is measured.
+const LARGEST: SizeV1 = SizeV1 {
+    ticks: 1_280,
+    assignments: 1_024,
+};
+/// Three reactions a Tick: 1,029 of them.
+const PAST_ONE_PAGE: SizeV1 = SizeV1 {
+    ticks: 343,
+    assignments: 1,
+};
+/// Set to read the largest Fork within the served budget and print how long it
+/// took.
 const MEASURE: &str = "PIGLOROS_MEASURE_EVIDENCE";
 
 /// The columns every later node row copies from the first Tick's outputs.
@@ -61,7 +79,7 @@ struct Chain {
 
 /// The first Tick of `fork` as `store` recorded it. Area A's first output
 /// names every assignment and its own step.
-fn first_tick(store: &Connection, fork: TimelineId) -> TestResult<Chain> {
+fn first_tick(store: &Connection, fork: TimelineId, size: SizeV1) -> TestResult<Chain> {
     let mut template = None;
     let mut areas = <[Area; 3]>::default();
     let mut roots = Vec::new();
@@ -97,7 +115,7 @@ fn first_tick(store: &Connection, fork: TimelineId) -> TestResult<Chain> {
         });
     }
     roots.retain(|root| *root != areas[0].step);
-    assert_eq!(roots.len(), usize::from(WORST_ASSIGNMENTS));
+    assert_eq!(roots.len(), usize::from(size.assignments));
     Ok(Chain {
         fork,
         template: template.ok_or("the first Tick recorded no output")?,
@@ -196,9 +214,9 @@ fn write_area(
     Ok(())
 }
 
-/// Record Ticks 2 to [`WORST_TICKS`] of `fork` in the store at `path`.
-fn extend_to_the_worst_case(path: &str, fork: TimelineId, society: EntityId) -> TestResult {
-    let drafts: Vec<EventDraft> = (2..=WORST_TICKS)
+/// Record Ticks 2 to the last of `size` of `fork` in the store at `path`.
+fn extend(path: &str, fork: TimelineId, society: EntityId, size: SizeV1) -> TestResult {
+    let drafts: Vec<EventDraft> = (2..=size.ticks)
         .flat_map(|tick| tick_drafts(society, tick))
         .collect();
     let mut events = SqliteStore::open(path)?;
@@ -207,9 +225,9 @@ fn extend_to_the_worst_case(path: &str, fork: TimelineId, society: EntityId) -> 
     drop(events);
 
     let mut store = Connection::open(path)?;
-    let mut chain = first_tick(&store, fork)?;
+    let mut chain = first_tick(&store, fork, size)?;
     let write = store.transaction()?;
-    for (tick, drafts) in (2..=WORST_TICKS).zip(drafts.chunks_exact(4)) {
+    for (tick, drafts) in (2..=size.ticks).zip(drafts.chunks_exact(4)) {
         // C first, so B's outputs are still those of earlier Ticks, and
         // likewise B before A.
         for index in [2, 1, 0] {
@@ -220,33 +238,34 @@ fn extend_to_the_worst_case(path: &str, fork: TimelineId, society: EntityId) -> 
     Ok(())
 }
 
-/// The evidence path of a lab whose first Fork is the largest one, and a
-/// Gateway opened on its store.
-async fn largest_fork() -> TestResult<(String, (tempfile::TempDir, Gateway))> {
+/// The evidence path of a lab whose first Fork is of `size`, and a Gateway
+/// opened on its store.
+async fn long_fork(size: SizeV1) -> TestResult<(String, (tempfile::TempDir, Gateway))> {
     let lab = lab(PlanV1 {
         run: Some(1),
         horizon: 1,
-        assignments: WORST_ASSIGNMENTS,
+        assignments: size.assignments,
         ..PlanV1::default()
     })
     .await?;
     let fork = fork_timeline(&lab, 0)?;
-    extend_to_the_worst_case(&lab.path()?, fork, lab.society)?;
+    extend(&lab.path()?, fork, lab.society, size)?;
     let uri = lab.uri();
     Ok((uri, lab.reopened().await?))
 }
 
 #[tokio::test]
-async fn the_largest_fork_is_read_over_the_route() -> TestResult {
-    let (uri, (_directory, mut gateway)) = largest_fork().await?;
+async fn a_long_fork_is_read_over_the_route() -> TestResult {
     let measuring = std::env::var_os(MEASURE).is_some();
+    let size = if measuring { LARGEST } else { PAST_ONE_PAGE };
+    let (uri, (_directory, mut gateway)) = long_fork(size).await?;
     if !measuring {
         gateway.counterfactual.evidence.budget = Duration::from_mins(2);
     }
     let app = app_of(gateway);
 
     let started = Instant::now();
-    let answer = read_on(&app, &uri).await?;
+    let (status, answer) = send(&app, "GET", &uri, None, None).await?;
     let elapsed = started.elapsed();
     if measuring {
         writeln!(
@@ -255,14 +274,22 @@ async fn the_largest_fork_is_read_over_the_route() -> TestResult {
         )?;
     }
 
+    assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["claims"]["replay_claim"], "exact");
     assert_eq!(answer["availability"]["withheld"], json!([]));
+    assert!(answer["next_cursor"].is_string());
+    // The largest Fork's page ends at its bytes, the shorter one's at 1,024.
+    if !measuring {
+        assert_eq!(list(&answer["reactions"]).len(), 1_024);
+    }
     let first = &list(&answer["reactions"])[0];
     assert_eq!(first["tick"], 1);
-    assert_eq!(first["inputs_total"], WORST_ASSIGNMENTS);
-    assert_eq!(list(&first["inputs"]).len(), 16);
-    assert!(answer["next_cursor"].is_string());
+    assert_eq!(first["inputs_total"], size.assignments);
+    let listed = usize::from(size.assignments).min(16);
+    assert_eq!(list(&first["inputs"]).len(), listed);
     let knowledge = list(&answer["knowledge"]);
-    assert_eq!(knowledge[0]["changes_total"], WORST_ASSIGNMENTS);
+    assert_eq!(knowledge[0]["changes_total"], size.assignments);
+    let all = reactions(&app, &uri).await?;
+    assert_eq!(u64::try_from(all.len())?, 3 * size.ticks);
     Ok(())
 }

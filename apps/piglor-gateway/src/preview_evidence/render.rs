@@ -80,37 +80,38 @@ fn input_json(input: &EvidenceInputV1) -> Value {
     }
 }
 
-/// The `kind` of a reaction `producer` recorded: a society area's Driver
-/// writes society signals, and another Driver is an agent's. A producer the
-/// installed registry no longer names is a society area, as no agent Driver
-/// runs in a Fork.
-fn kind_name(producer: Option<&str>) -> &'static str {
-    producer
-        .filter(|name| {
-            SocietyArea::all()
-                .iter()
-                .all(|area| area.plugin_name() != *name)
-        })
-        .map_or("society-signal", |_| "agent-reaction")
+/// The `kind` of a reaction the Plugin `producer` recorded: a society area's
+/// Driver writes society signals, and another Driver is an agent's.
+fn kind_name(producer: &str) -> &'static str {
+    let areas = SocietyArea::all();
+    if areas.iter().any(|area| area.plugin_name() == producer) {
+        "society-signal"
+    } else {
+        "agent-reaction"
+    }
 }
 
-/// One reaction of the Fork `timeline`, which has the ordinal `fork_ordinal`.
+/// One reaction of the Fork `timeline`, which has the ordinal `fork_ordinal`,
+/// or `None` when the installed registry names no Plugin for the Driver that
+/// recorded it, so its kind is not known.
 pub(super) fn reaction_json(
     fork_ordinal: u8,
     timeline: TimelineId,
     reaction: &EvidenceReactionV1,
-) -> Value {
-    json!({
-        "fork_ordinal": fork_ordinal,
-        "timeline_id": timeline.to_string(),
-        "seq": reaction.seq.as_u64(),
-        "event_id": reaction.event_id.to_string(),
-        "entity_id": reaction.entity_id.to_string(),
-        "kind": kind_name(reaction.producer.as_deref()),
-        "event_schema_id": reaction.event_type.as_str(),
-        "tick": reaction.tick,
-        "inputs_total": reaction.inputs_total,
-        "inputs": reaction.inputs.iter().map(input_json).collect::<Vec<_>>(),
+) -> Option<Value> {
+    reaction.producer.as_deref().map(|producer| {
+        json!({
+            "fork_ordinal": fork_ordinal,
+            "timeline_id": timeline.to_string(),
+            "seq": reaction.seq.as_u64(),
+            "event_id": reaction.event_id.to_string(),
+            "entity_id": reaction.entity_id.to_string(),
+            "kind": kind_name(producer),
+            "event_schema_id": reaction.event_type.as_str(),
+            "tick": reaction.tick,
+            "inputs_total": reaction.inputs_total,
+            "inputs": reaction.inputs.iter().map(input_json).collect::<Vec<_>>(),
+        })
     })
 }
 
