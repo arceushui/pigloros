@@ -55,11 +55,12 @@ pub fn cache_control_v1<'a>(values: impl IntoIterator<Item = &'a [u8]>) -> Optio
 }
 
 /// The `(schema_id, member, field)` rows of the digests a placeholder replaces in an object of
-/// that schema: a Scenario Room revision's provenance covers its run-local descriptor hash and
-/// Event ID, and an erasure's ERS1 state digest and an admission receipt's bundle digest cover
-/// the store's own erasure identity (#1449), and a Projection's provenance covers its run-local
-/// Timeline ID.
-const MASKED_DIGESTS: [(&str, &str, &str); 4] = [
+/// that schema, or in each item of an array member: a Scenario Room revision's provenance covers
+/// its run-local descriptor hash and Event ID, an erasure's ERS1 state digest and an admission
+/// receipt's bundle digest cover the store's own erasure identity, a Projection's provenance
+/// covers its run-local Timeline ID, and an export's digests and references, and its receipt's
+/// cut and consent digests, cover run-local export, Timeline and consent IDs.
+const MASKED_DIGESTS: [(&str, &str, &str); 10] = [
     (
         "urn:pigloros:gateway:v1:schema:scenario-room-revision",
         "provenance",
@@ -80,6 +81,28 @@ const MASKED_DIGESTS: [(&str, &str, &str); 4] = [
         "bound_inputs",
         "trust",
     ),
+    (
+        "urn:pigloros:gateway:v1:schema:admission-receipt",
+        "bound_inputs",
+        "cut",
+    ),
+    (
+        "urn:pigloros:gateway:v1:schema:admission-receipt",
+        "bound_inputs",
+        "consent",
+    ),
+    (
+        "urn:pigloros:gateway:v1:schema:export",
+        "repro_manifest",
+        "digest",
+    ),
+    (
+        "urn:pigloros:gateway:v1:schema:export",
+        "provenance",
+        "digest",
+    ),
+    ("urn:pigloros:gateway:v1:schema:export", "members", "digest"),
+    ("urn:pigloros:gateway:v1:schema:export", "members", "ref"),
 ];
 
 /// Normalize one parsed JSON response value.
@@ -154,8 +177,9 @@ fn normalize(value: Value, key: Option<&str>) -> Value {
 type TextMask = (&'static str, fn(&str) -> bool, &'static str);
 
 /// The rows of the operational text members that a placeholder replaces whole.
-const TEXT_MASKS: [TextMask; 4] = [
+const TEXT_MASKS: [TextMask; 5] = [
     ("next_cursor", is_cursor, "<cursor>"),
+    ("next_cursor", is_export_cursor, "<cursor>"),
     ("correlation_id", is_correlation, "<correlation>"),
     ("descriptor_hash", is_hash, "<hash>"),
     ("detail", is_text, "<message>"),
@@ -215,7 +239,24 @@ fn is_cursor(text: &str) -> bool {
     }
 }
 
-/// The `field` of a masked member becomes `<hash>` when it is a hash.
+/// An export page cursor: `e1.<export ID>.<generation>.<next member index>`.
+fn is_export_cursor(text: &str) -> bool {
+    let parts: Vec<&str> = text.split('.').collect();
+    match parts.as_slice() {
+        ["e1", export, generation, index] => {
+            is_ulid(export) && is_generation(generation) && is_position(index)
+        }
+        _ => false,
+    }
+}
+
+/// A redaction generation: `0` or a positive decimal integer.
+fn is_generation(text: &str) -> bool {
+    text == "0" || is_position(text)
+}
+
+/// The `field` of a masked member, or of each item of a masked array member, becomes `<hash>`
+/// when it is a hash.
 fn mask_digest(member: &mut Value, field: &str) {
     if let Some(digest) = member
         .get_mut(field)
@@ -223,6 +264,11 @@ fn mask_digest(member: &mut Value, field: &str) {
     {
         *digest = Value::from("<hash>");
     }
+    member
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .for_each(|item| mask_digest(item, field));
 }
 
 /// `length` lowercase hex digits that are not all zero, as the contract's hash and

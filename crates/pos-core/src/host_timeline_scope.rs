@@ -25,11 +25,9 @@ pub struct HostTimelineScopeRowV1 {
     /// Whether the erasure fence refuses a read of it with `AccessFrozen`.
     /// Any other refusal fails the whole read instead of producing a row.
     pub frozen: bool,
-    /// Whether the generic store reads hide the Timeline as a whole, per the
-    /// store's geographic-evidence visibility rule. Each store applies its own
-    /// rule (`SQLite` follows lineage; Memory refuses Forks of a geographic
-    /// parent, so only the Fork-then-evidence order differs), and it is
-    /// independent of `frozen`.
+    /// Whether the generic store reads hide the Timeline as a whole, because it
+    /// or a Fork ancestor of it holds geographic evidence. It is independent of
+    /// `frozen`.
     pub withheld: bool,
 }
 
