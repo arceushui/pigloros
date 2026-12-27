@@ -160,11 +160,11 @@ fn one_command_reads_two_peoples_revisions_under_their_own_keys() -> TestResult 
     commit(&mut host, salted_draft(first, 1)?)??;
     commit(&mut host, salted_draft(second, 2)?)??;
     let loaded = host.command_sender()?.with_gateway_revisions(|port| {
-        [1, 2, 1].map(|salt| port.load_gateway_revision(salted_key(salt)))
+        [1, 1, 2, 1].map(|salt| port.load_gateway_revision(salted_key(salt)))
     })?;
     assert_eq!(
         loaded.each_ref().map(content),
-        [[1; 4], [2; 4], [1; 4]]
+        [[1; 4], [1; 4], [2; 4], [1; 4]]
             .each_ref()
             .map(|bytes| Some(bytes.as_slice()))
     );

@@ -1193,7 +1193,7 @@ async fn a_create_without_a_key_file_is_refused_and_stores_nothing() -> TestResu
     let (status, problem) = get(&served, &unknown, SUBJECT).await?;
     assert_eq!(
         (status, code(&problem)),
-        (StatusCode::NOT_FOUND, "not-found")
+        (StatusCode::NOT_FOUND, "not-found-or-unavailable")
     );
     let connection = rusqlite::Connection::open(store_path(&served.directory)?)?;
     let rows: i64 = connection.query_row("SELECT COUNT(*) FROM gateway_revisions", [], |row| {

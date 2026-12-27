@@ -15,8 +15,9 @@
 //! protected value. Erasure needs an opaque permit that only the trusted host
 //! composition mints through [`GatewayRevisionErasureHostV1`].
 
-use std::num::NonZeroU64;
+use std::{fmt, num::NonZeroU64};
 
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::{commit_epoch_for_append_v1, EntityId, GatewayModeBindingRecordV1};
