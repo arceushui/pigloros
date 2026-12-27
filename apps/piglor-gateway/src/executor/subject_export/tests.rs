@@ -1742,6 +1742,13 @@ impl GatewayRevisionPortV1 for StubRevisionsV1 {
         Err(GatewayRevisionErrorV1::Unavailable)
     }
 
+    fn gateway_revision_of_request(
+        &mut self,
+        _draft: &pos_core::GatewayRevisionDraftV1,
+    ) -> Result<Option<GatewayRevisionStateV1>, GatewayRevisionErrorV1> {
+        Err(GatewayRevisionErrorV1::Unavailable)
+    }
+
     fn load_gateway_revision(
         &self,
         _key: GatewayRevisionKeyV1,

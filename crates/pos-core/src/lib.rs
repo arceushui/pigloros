@@ -354,9 +354,10 @@ pub use resident_key_store::{
     ResidentKeyStateV1, ResidentKeyStoreErrorV1, ResidentKeyStorePortV1, ResidentLogGrantV1,
     ResidentLoggedErasureV1, ResidentNotedFileV1, ResidentPersonDestructionV1,
     ResidentPersonErasurePortV1, ResidentPersonErasureStepV1, ResidentPersonKeyRemovalV1,
-    ResidentPersonRecordStateV1, ResidentPersonRecordV1, ResidentRecordV1, ResidentRepeatNoteV1,
-    ResidentRepeatV1, ResidentRetentionEndV1, ResidentRoleV1, ResidentStartActionsV1,
-    ResidentStartFactsV1, ResidentStartQueryV1, ResidentStoredErasureV1, ResidentWithdrawnV1,
+    ResidentPersonRecordStateV1, ResidentPersonRecordV1, ResidentPersonRowErrorV1,
+    ResidentPersonRowKeyV1, ResidentRecordV1, ResidentRepeatNoteV1, ResidentRepeatV1,
+    ResidentRetentionEndV1, ResidentRoleV1, ResidentStartActionsV1, ResidentStartFactsV1,
+    ResidentStartQueryV1, ResidentStoredErasureV1, ResidentWithdrawnV1,
 };
 pub use world_artifact::{
     WorldArtifactErrorV1, WorldArtifactKeyDependencyV1, WorldArtifactKindV1,

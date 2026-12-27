@@ -277,7 +277,7 @@ fn starting_again_keeps_the_assigned_keys_and_records_the_lost_ones() -> TestRes
     assert_eq!(
         report,
         format!(
-            "Started again: a new key file under the same file key.\nKey file: id {}, number 1.\nRecorded in the database as gone: 1 keys and 1 person keys.\n{AFTER}",
+            "Started again: a new key file under the same file key.\nKey file: id {}, number 1.\nRecorded in the database as gone: 1 keys and 1 person keys.\nPreference and option revisions that no key opens now, which read as gone: 0.\n{AFTER}",
             fixture.file_id()?
         )
     );
@@ -302,7 +302,7 @@ fn starting_again_keeps_the_backup() -> TestResult {
     assert_eq!(
         report,
         format!(
-            "Started again: a new key file under the same file key.\nKey file: id {}, number 1.\nRecorded in the database as gone: 0 keys and 0 person keys.\nChecking key: {signer}\nThe copy at the second place is of the old key file and isn't overwritten: remove it. No deletion is final until a new copy is confirmed.\n{AFTER}",
+            "Started again: a new key file under the same file key.\nKey file: id {}, number 1.\nRecorded in the database as gone: 0 keys and 0 person keys.\nPreference and option revisions that no key opens now, which read as gone: 0.\nChecking key: {signer}\nThe copy at the second place is of the old key file and isn't overwritten: remove it. No deletion is final until a new copy is confirmed.\n{AFTER}",
             fixture.file_id()?
         )
     );
@@ -368,7 +368,7 @@ fn starting_again_without_the_old_file_writes_one_under_the_new_key() -> TestRes
     assert_eq!(
         report,
         format!(
-            "Started again: a new key file under the new file key.\nKey file: id {id}, number 1.\nRecorded in the database as gone: 1 keys and 0 person keys.\nIt has no backup. Set one up with set-up-backup if you want one.\n{AFTER}\n{SWITCHED_ON_TAIL}"
+            "Started again: a new key file under the new file key.\nKey file: id {id}, number 1.\nRecorded in the database as gone: 1 keys and 0 person keys.\nPreference and option revisions that no key opens now, which read as gone: 0.\nIt has no backup. Set one up with set-up-backup if you want one.\n{AFTER}\n{SWITCHED_ON_TAIL}"
         )
     );
     assert!(file.host.backup.is_none());

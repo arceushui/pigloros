@@ -225,7 +225,9 @@ pub(super) fn change_person_row(
     action: &ResidentRegistryActionV1,
 ) -> Result<(), ResidentKeyStoreErrorV1> {
     if action.lost {
-        return rows.record_resident_person_key_lost(action.key_id);
+        return rows
+            .record_resident_person_key_lost(action.key_id)
+            .map(drop);
     }
     action
         .log_entry

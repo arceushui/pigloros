@@ -12,8 +12,10 @@ use super::*;
 use pos_core::{
     ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyFilePortV1, ResidentKeyRemovalErrorV1,
     ResidentKeyStorePortV1, ResidentPersonDestructionV1, ResidentPersonKeyRemovalV1,
-    ResidentPersonRecordStateV1, ResidentStartFactsV1, ResidentStartQueryV1, WallTime,
+    ResidentPersonRecordStateV1, ResidentPersonRowErrorV1, ResidentPersonRowKeyV1,
+    ResidentStartFactsV1, ResidentStartQueryV1, WallTime,
 };
+use zeroize::Zeroizing;
 use ResidentKeyRemovalErrorV1::{DoesNotFit, Unavailable};
 use ResidentPersonRecordStateV1::{Active, Destroyed, DestructionPending};
 
@@ -38,6 +40,22 @@ impl ResidentKeyFilePortV1 for KeyFile {
             removed.len()
         };
         (self.answer)(call)
+    }
+
+    fn seal_person_row(
+        &self,
+        _row: &ResidentPersonRowKeyV1,
+        _content: &[u8],
+    ) -> Result<Vec<u8>, ResidentPersonRowErrorV1> {
+        Err(ResidentPersonRowErrorV1::Unavailable)
+    }
+
+    fn open_person_row(
+        &self,
+        _row: &ResidentPersonRowKeyV1,
+        _sealed: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, ResidentPersonRowErrorV1> {
+        Err(ResidentPersonRowErrorV1::Unavailable)
     }
 }
 

@@ -25,11 +25,12 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use pos_core::{
     ErasureReferenceV1, ResidentFileNoteV1, ResidentKeyFilePortV1, ResidentKeyRemovalErrorV1,
-    ResidentPersonKeyRemovalV1, WallTime,
+    ResidentPersonKeyRemovalV1, ResidentPersonRowErrorV1, ResidentPersonRowKeyV1, WallTime,
 };
 use pos_crypto::resident::key_file::ResidentDeletionV1;
 use pos_resident_keys::{ResidentKeyErrorV1, ResidentKeyHolder};
 use tokio::sync::Notify;
+use zeroize::Zeroizing;
 
 use crate::resident_keys::status_file::{
     write_resident_status_file, ResidentErasureRefusalV1, ResidentRefusedKeysV1,
@@ -284,5 +285,33 @@ impl ResidentKeyFilePortV1 for ResidentKeysV1 {
         drop(running);
         self.wake.notify_one();
         removed
+    }
+
+    fn seal_person_row(
+        &self,
+        row: &ResidentPersonRowKeyV1,
+        content: &[u8],
+    ) -> Result<Vec<u8>, ResidentPersonRowErrorV1> {
+        let sealed = self.lock().holder.with_keys(&[row.key_id], |keys| {
+            keys.seal_person_row(row.person, row.epoch, row.revision, content)
+        });
+        sealed
+            .ok()
+            .and_then(Result::ok)
+            .map(|sealed| sealed.as_bytes().to_vec())
+            .ok_or(ResidentPersonRowErrorV1::Unavailable)
+    }
+
+    fn open_person_row(
+        &self,
+        row: &ResidentPersonRowKeyV1,
+        sealed: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, ResidentPersonRowErrorV1> {
+        let opened = self.lock().holder.with_keys(&[row.key_id], |keys| {
+            keys.open_person_row(row.person, row.epoch, row.revision, sealed)
+        });
+        opened
+            .or(Err(ResidentPersonRowErrorV1::Unavailable))
+            .and_then(|content| content.or(Err(ResidentPersonRowErrorV1::Refused)))
     }
 }

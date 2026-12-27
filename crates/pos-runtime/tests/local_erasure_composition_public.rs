@@ -9972,6 +9972,12 @@ fn assert_revision_fence(host: &mut ErasureExecutionHostV1, fenced: bool, round:
     } else {
         Ok(())
     };
+    // Repeated calls find the keys that the first one assigned, and a fenced
+    // actor gets no key, since its commit ends before one is needed.
+    if !fenced {
+        host.assign_test_person_key(actor()).ok();
+    }
+    host.assign_test_person_key(other_actor()).ok();
     assert_eq!(commit_revision(host, actor(), 2 * round + 1)?, actor_result);
     assert_eq!(commit_revision(host, other_actor(), 2 * round + 2)?, Ok(()));
     Ok(())

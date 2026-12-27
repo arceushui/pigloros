@@ -496,7 +496,7 @@ type Step = fn(&mut dyn Store) -> Result<(), ResidentKeyStoreErrorV1>;
 const ASSIGN: Step = |store| assigned(store).map(drop);
 const BEGIN: Step = |store| store.begin_resident_person_key_destruction(KEY, logged(hash(9)));
 const FINISH: Step = |store| store.finish_resident_person_key_destruction(KEY);
-const LOST: Step = |store| store.record_resident_person_key_lost(KEY);
+const LOST: Step = |store| store.record_resident_person_key_lost(KEY).map(drop);
 
 const METHODS: [(&str, &[Step], Step); 4] = [
     ("assign", &[], ASSIGN),

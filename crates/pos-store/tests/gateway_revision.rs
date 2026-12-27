@@ -10,15 +10,24 @@ use pos_core::{
     GatewayModeBindingPortV1, GatewayModeBindingRecordV1, GatewayModeProfileRefV1,
     GatewayRevisionCommitV1, GatewayRevisionDraftV1, GatewayRevisionErasureHostV1,
     GatewayRevisionErrorV1, GatewayRevisionIdempotencyV1, GatewayRevisionKeyV1,
-    GatewayRevisionKindV1, GatewayRevisionPortV1, GatewayRevisionStateV1,
+    GatewayRevisionKindV1, GatewayRevisionPortV1, GatewayRevisionStateV1, Hash,
+    ResidentKeyStoreErrorV1, ResidentKeyStorePortV1, ResidentPersonDestructionV1,
     ERASED_GATEWAY_REVISION_REQUEST_DIGEST, GATEWAY_REVISION_ERASURE_MAX_V1,
 };
+use pos_crypto::person_record::{PersonKeyV1, PersonRowV1};
+use pos_crypto::resident::keys::ResidentKeyV1;
 use pos_store::{memory::MemoryStore, sqlite::SqliteStore};
 use tempfile::tempdir;
 
-trait Store: EventStore + GatewayModeBindingPortV1 + GatewayRevisionPortV1 {}
+trait Store:
+    EventStore + GatewayModeBindingPortV1 + GatewayRevisionPortV1 + ResidentKeyStorePortV1
+{
+}
 
-impl<T: EventStore + GatewayModeBindingPortV1 + GatewayRevisionPortV1> Store for T {}
+impl<T> Store for T where
+    T: EventStore + GatewayModeBindingPortV1 + GatewayRevisionPortV1 + ResidentKeyStorePortV1
+{
+}
 
 const LOCAL: &str = "gateway-mode-local-v1";
 const KIND: GatewayRevisionKindV1 = GatewayRevisionKindV1::Preference;
@@ -63,6 +72,41 @@ fn stores() -> Vec<(&'static str, Box<dyn Store>)> {
     vec![("memory", memory), ("sqlite", sqlite)]
 }
 
+/// Assign `subject` the person key `key_id`.
+fn assign(store: &mut dyn Store, subject: EntityId, key_id: [u8; 16]) {
+    let mut digest = [0; 32];
+    digest[..16].copy_from_slice(&key_id);
+    let highest = ok(store.resident_highest_time());
+    ok(store.assign_resident_person_key(key_id, subject, Hash::from_bytes(digest), highest));
+}
+
+/// Assign each of `subjects` its first person key.
+fn give_keys(store: &mut dyn Store, subjects: &[EntityId]) {
+    for subject in subjects {
+        assign(store, *subject, subject.inner().to_bytes());
+    }
+}
+
+/// `content` as a row of `subject` at `revision` under the person key of
+/// `epoch`. A store checks what a row names and opens none, so any key serves.
+fn row(subject: EntityId, epoch: u64, revision: GatewayRevisionKeyV1, content: &[u8]) -> Vec<u8> {
+    let key = ok(ResidentKeyV1::new([1; 16], [2; 32]));
+    let key = PersonKeyV1 {
+        key: &key,
+        person: subject,
+        epoch,
+    };
+    ok(PersonRowV1::encrypt(key, revision, content))
+        .as_bytes()
+        .to_vec()
+}
+
+/// `draft` with its content as a row under its subject's first person key.
+fn sealed(draft: GatewayRevisionDraftV1) -> GatewayRevisionDraftV1 {
+    let content = row(draft.subject(), 1, draft.key(), draft.content());
+    ok(draft.with_content(content))
+}
+
 /// A draft of `subject` for `resource` after `parent`, keyed by `key` with
 /// request digest `request`.
 fn draft(
@@ -88,14 +132,14 @@ fn draft_of(
     subject: EntityId,
 ) -> GatewayRevisionDraftV1 {
     let request = idempotency.request_digest()[0];
-    ok(GatewayRevisionDraftV1::try_new(
+    sealed(ok(GatewayRevisionDraftV1::try_new(
         idempotency,
         [resource; 16],
         parent.map(revision),
         subject,
         [resource ^ request; 32],
         vec![resource, request],
-    ))
+    )))
 }
 
 fn key(resource: u8, value: u64) -> GatewayRevisionKeyV1 {
@@ -122,15 +166,16 @@ fn erase(
 fn a_revision_commits_once_with_its_binding_and_replays_exactly() {
     let subject = EntityId::new();
     for (name, mut store) in stores() {
-        let first = committed(ok(
-            store.commit_gateway_revision(draft(1, None, subject, 1, 1))
-        ));
+        give_keys(store.as_mut(), &[subject]);
+        let drafted = draft(1, None, subject, 1, 1);
+        let content = drafted.content().to_vec();
+        let first = committed(ok(store.commit_gateway_revision(drafted)));
         assert_eq!(first.tombstone().key(), key(1, 1), "{name}");
         assert_eq!(first.tombstone().subject(), subject, "{name}");
         assert_eq!(first.tombstone().digest(), [0; 32], "{name}");
         assert_eq!(first.principal_id(), PRINCIPAL, "{name}");
         assert_eq!(first.mode(), &binding(), "{name}");
-        assert_eq!(first.content(), [1, 1], "{name}");
+        assert_eq!(first.content(), content, "{name}");
         let present = GatewayRevisionStateV1::Present(first.clone());
         assert_eq!(
             ok(store.load_gateway_revision(key(1, 1))),
@@ -156,6 +201,7 @@ fn a_revision_commits_once_with_its_binding_and_replays_exactly() {
 fn a_next_revision_names_the_available_head_of_its_subject() {
     let subject = EntityId::new();
     for (name, mut store) in stores() {
+        give_keys(store.as_mut(), &[subject]);
         committed(ok(
             store.commit_gateway_revision(draft(1, None, subject, 1, 1))
         ));
@@ -317,6 +363,7 @@ fn an_unbound_or_unattached_writer_commits_nothing() {
     let path = directory.path().join("bound.db");
     let mut writer = open_file(&path);
     bind(&mut writer);
+    give_keys(&mut writer, &[subject]);
     let mut unattached = open_file(&path);
     assert_eq!(
         unattached.commit_gateway_revision(draft(1, None, subject, 1, 1)),
@@ -345,6 +392,7 @@ fn sqlite_revisions_survive_a_reopen_and_their_erasure_destroys_the_row() {
     let first = {
         let mut store = open_file(&path);
         bind(&mut store);
+        give_keys(&mut store, &[subject]);
         committed(ok(
             store.commit_gateway_revision(draft(1, None, subject, 1, 1))
         ))
@@ -409,6 +457,7 @@ fn sqlite_a_failed_commit_rolls_the_revision_back_and_closes_the_transaction() {
     let subject = EntityId::new();
     let mut store = open_file(&path);
     bind(&mut store);
+    give_keys(&mut store, &[subject]);
     fail_commit_after_insert(&path, "gateway_revision_requests");
     assert_eq!(
         store.commit_gateway_revision(draft(1, None, subject, 1, 1)),
@@ -447,6 +496,7 @@ fn sqlite_an_untrustworthy_or_unreadable_revision_fails_closed() {
     let subject = EntityId::new();
     let mut store = open_file(&path);
     bind(&mut store);
+    give_keys(&mut store, &[subject]);
     committed(ok(
         store.commit_gateway_revision(draft(1, None, subject, 1, 1))
     ));
@@ -455,7 +505,7 @@ fn sqlite_an_untrustworthy_or_unreadable_revision_fails_closed() {
     ));
     execute(
         &path,
-        "UPDATE gateway_revisions SET mode_profile_id = 'Not Canonical' WHERE content = x'0101'",
+        "UPDATE gateway_revisions SET mode_profile_id = 'Not Canonical' WHERE resource_id = x'01010101010101010101010101010101'",
     );
     assert_eq!(
         store.load_gateway_revision(key(1, 1)),
@@ -464,10 +514,14 @@ fn sqlite_an_untrustworthy_or_unreadable_revision_fails_closed() {
     // An idempotency record whose revision vanished is invalid as well.
     execute(
         &path,
-        "DELETE FROM gateway_revisions WHERE content = x'0202'",
+        "DELETE FROM gateway_revisions WHERE resource_id = x'02020202020202020202020202020202'",
     );
     assert_eq!(
         store.commit_gateway_revision(draft(2, None, subject, 2, 2)),
+        Err(GatewayRevisionErrorV1::InvalidRecord)
+    );
+    assert_eq!(
+        store.gateway_revision_of_request(&draft(2, None, subject, 2, 2)),
         Err(GatewayRevisionErrorV1::InvalidRecord)
     );
     // A store that refuses the tombstone rolls the erasure back.
@@ -567,14 +621,14 @@ fn nth_draft(index: u32, subject: EntityId) -> GatewayRevisionDraftV1 {
     resource[..4].copy_from_slice(&index.to_le_bytes());
     let mut caller = [0; 32];
     caller[..4].copy_from_slice(&index.to_le_bytes());
-    ok(GatewayRevisionDraftV1::try_new(
+    sealed(ok(GatewayRevisionDraftV1::try_new(
         GatewayRevisionIdempotencyV1::new(PRINCIPAL, KIND, caller, [7; 32]),
         resource,
         None,
         subject,
         [8; 32],
         vec![9],
-    ))
+    )))
 }
 
 fn nth_key(index: u32) -> GatewayRevisionKeyV1 {
@@ -632,8 +686,10 @@ fn assert_erased_keys_still_count(name: &str, store: &mut dyn Store, subject: En
         Err(GatewayRevisionErrorV1::SubjectRevisionLimit),
         "{name}"
     );
+    let other = EntityId::new();
+    give_keys(store, &[other]);
     committed(ok(
-        store.commit_gateway_revision(nth_draft(limit() + 2, EntityId::new()))
+        store.commit_gateway_revision(nth_draft(limit() + 2, other))
     ));
 }
 
@@ -642,6 +698,7 @@ fn a_subject_holds_at_most_the_maximum_number_of_revision_keys() {
     assert_eq!(limit(), 4_096);
     let subject = EntityId::new();
     for (name, mut store) in stores() {
+        give_keys(store.as_mut(), &[subject]);
         fill(store.as_mut(), subject, limit());
         assert_refused_at_the_limit(name, store.as_mut(), subject);
         assert_erased_keys_still_count(name, store.as_mut(), subject);
@@ -651,6 +708,8 @@ fn a_subject_holds_at_most_the_maximum_number_of_revision_keys() {
 /// Revisions of `subject` out of key order: Preference resource 2, then 1
 /// with a second revision, then an `OptionSpec`, then a foreign subject.
 fn seed_listing(store: &mut dyn Store, subject: EntityId) {
+    let foreign = EntityId::new();
+    give_keys(store, &[subject, foreign]);
     committed(ok(
         store.commit_gateway_revision(draft(2, None, subject, 1, 1))
     ));
@@ -675,13 +734,9 @@ fn seed_listing(store: &mut dyn Store, subject: EntityId) {
         None,
         subject,
     ))));
-    committed(ok(store.commit_gateway_revision(draft(
-        9,
-        None,
-        EntityId::new(),
-        5,
-        5,
-    ))));
+    committed(ok(
+        store.commit_gateway_revision(draft(9, None, foreign, 5, 5))
+    ));
 }
 
 #[test]
@@ -712,6 +767,7 @@ fn a_subjects_keys_are_listed_in_key_order_erased_ones_included_and_bounded() {
 fn a_batch_erasure_answers_each_permit_like_a_single_erasure() {
     let subject = EntityId::new();
     for (name, mut store) in stores() {
+        give_keys(store.as_mut(), &[subject]);
         let first = tombstone_of(store.as_mut(), subject, 1, 1);
         let second = tombstone_of(store.as_mut(), subject, 2, 2);
         assert_eq!(erase(store.as_mut(), key(1, 1)), Ok(Some(first)), "{name}");
@@ -761,11 +817,12 @@ fn sqlite_a_batch_erasure_is_all_or_nothing() {
     let subject = EntityId::new();
     let mut store = open_file(&path);
     bind(&mut store);
+    give_keys(&mut store, &[subject]);
     tombstone_of(&mut store, subject, 1, 1);
     tombstone_of(&mut store, subject, 2, 2);
     execute(
         &path,
-        "UPDATE gateway_revisions SET mode_profile_id = 'Not Canonical' WHERE content = x'0202'",
+        "UPDATE gateway_revisions SET mode_profile_id = 'Not Canonical' WHERE resource_id = x'02020202020202020202020202020202'",
     );
     assert_eq!(
         store.erase_gateway_revisions(vec![permit(key(1, 1)), permit(key(2, 1))]),
@@ -865,4 +922,188 @@ fn sqlite_a_read_only_open_refuses_a_store_without_the_subject_indexes_until_a_w
     drop(open_file(&path));
     assert_eq!(index_count(&path), 2);
     assert!(SqliteStore::open_read_only(path.to_str().unwrap_or_default()).is_ok());
+}
+
+/// The `Store` answer for a draft that no active person key covers.
+const NOT_ACTIVE: Result<GatewayRevisionCommitV1, GatewayRevisionErrorV1> =
+    Err(GatewayRevisionErrorV1::PersonKeyNotActive);
+
+#[test]
+fn a_new_revision_needs_content_sealed_for_it_under_an_active_person_key() {
+    let subject = EntityId::new();
+    let invalid = Err(GatewayRevisionErrorV1::InvalidRecord);
+    for (name, mut store) in stores() {
+        let drafted = draft(1, None, subject, 1, 1);
+        assert_eq!(
+            store.commit_gateway_revision(drafted.clone()),
+            NOT_ACTIVE,
+            "{name}"
+        );
+        give_keys(store.as_mut(), &[subject]);
+        let revision = drafted.key();
+        for content in [
+            // Clear content.
+            vec![1, 1],
+            // A row of another person.
+            row(EntityId::new(), 1, revision, &[1]),
+            // A row of another revision.
+            row(subject, 1, key(1, 2), &[1]),
+        ] {
+            let refused = ok(drafted.clone().with_content(content));
+            assert_eq!(store.commit_gateway_revision(refused), invalid, "{name}");
+        }
+        ok(store.begin_resident_person_key_destruction(
+            subject.inner().to_bytes(),
+            ResidentPersonDestructionV1::LogEntry(Hash::from_bytes([3; 32])),
+        ));
+        assert_eq!(store.commit_gateway_revision(drafted), NOT_ACTIVE, "{name}");
+        assert_eq!(ok(store.load_gateway_revision(key(1, 1))), None, "{name}");
+    }
+}
+
+#[test]
+fn a_parent_under_an_earlier_person_key_is_unavailable() {
+    let subject = EntityId::new();
+    for (name, mut store) in stores() {
+        give_keys(store.as_mut(), &[subject]);
+        committed(ok(
+            store.commit_gateway_revision(draft(1, None, subject, 1, 1))
+        ));
+        let first_key = subject.inner().to_bytes();
+        ok(store.begin_resident_person_key_destruction(
+            first_key,
+            ResidentPersonDestructionV1::LogEntry(Hash::from_bytes([3; 32])),
+        ));
+        ok(store.finish_resident_person_key_destruction(first_key));
+        assign(store.as_mut(), subject, [0x2a; 16]);
+        let next = draft(1, Some(1), subject, 2, 2);
+        assert_eq!(
+            store.commit_gateway_revision(next.clone()),
+            NOT_ACTIVE,
+            "{name}"
+        );
+        let content = row(subject, 2, next.key(), &[2]);
+        assert_eq!(
+            store.commit_gateway_revision(ok(next.with_content(content))),
+            Err(GatewayRevisionErrorV1::ParentUnavailable),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_recorded_request_answers_the_state_of_its_revision() {
+    let subject = EntityId::new();
+    for (name, mut store) in stores() {
+        give_keys(store.as_mut(), &[subject]);
+        let drafted = draft(1, None, subject, 1, 1);
+        assert_eq!(
+            store.gateway_revision_of_request(&drafted),
+            Ok(None),
+            "{name}"
+        );
+        let first = committed(ok(store.commit_gateway_revision(drafted.clone())));
+        assert_eq!(
+            store.gateway_revision_of_request(&drafted),
+            Ok(Some(GatewayRevisionStateV1::Present(first.clone()))),
+            "{name}"
+        );
+        assert!(erase(store.as_mut(), key(1, 1)).is_ok(), "{name}");
+        assert_eq!(
+            store.gateway_revision_of_request(&drafted),
+            Ok(Some(GatewayRevisionStateV1::Erased(*first.tombstone()))),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_lost_person_key_turns_its_persons_rows_into_tombstones() {
+    let (subject, other) = (EntityId::new(), EntityId::new());
+    for (name, mut store) in stores() {
+        give_keys(store.as_mut(), &[subject, other]);
+        let drafted = draft(1, None, subject, 1, 1);
+        let first = committed(ok(store.commit_gateway_revision(drafted.clone())));
+        committed(ok(store.commit_gateway_revision(draft(
+            1,
+            Some(1),
+            subject,
+            2,
+            2,
+        ))));
+        let kept = committed(ok(
+            store.commit_gateway_revision(draft(2, None, other, 3, 3))
+        ));
+        let lost = subject.inner().to_bytes();
+        assert_eq!(store.record_resident_person_key_lost(lost), Ok(2), "{name}");
+        let erased = GatewayRevisionStateV1::Erased(*first.tombstone());
+        assert_eq!(
+            ok(store.load_gateway_revision(key(1, 1))),
+            Some(erased.clone()),
+            "{name}"
+        );
+        assert_eq!(
+            store.commit_gateway_revision(drafted),
+            Ok(GatewayRevisionCommitV1::Replayed(erased)),
+            "{name}"
+        );
+        assert_eq!(
+            ok(store.load_gateway_revision(key(2, 1))),
+            Some(GatewayRevisionStateV1::Present(kept)),
+            "{name}"
+        );
+        assert_eq!(
+            ok(store.gateway_revisions_of_subject(subject, 8)),
+            [key(1, 1), key(1, 2)],
+            "{name}"
+        );
+        assert_eq!(store.record_resident_person_key_lost(lost), Ok(0), "{name}");
+    }
+}
+
+/// Whether the database file or its write-ahead log holds `bytes`.
+fn files_hold(path: &Path, bytes: &[u8]) -> bool {
+    ["", "-wal"].iter().any(|suffix| {
+        let mut file = path.as_os_str().to_owned();
+        file.push(suffix);
+        std::fs::read(file)
+            .is_ok_and(|content| content.windows(bytes.len()).any(|window| window == bytes))
+    })
+}
+
+#[test]
+fn sqlite_a_lost_person_key_leaves_no_row_behind_and_is_all_or_nothing() {
+    let directory = ok(tempdir());
+    let path = directory.path().join("lost.db");
+    let subject = EntityId::new();
+    let mut store = open_file(&path);
+    bind(&mut store);
+    give_keys(&mut store, &[subject]);
+    let drafted = draft(1, None, subject, 1, 1);
+    let content = drafted.content().to_vec();
+    committed(ok(store.commit_gateway_revision(drafted)));
+    let lost = subject.inner().to_bytes();
+    execute(
+        &path,
+        "CREATE TRIGGER deny_tombstone BEFORE INSERT ON gateway_revision_tombstones
+         BEGIN SELECT RAISE(ABORT, 'denied'); END;",
+    );
+    assert_eq!(
+        store.record_resident_person_key_lost(lost),
+        Err(ResidentKeyStoreErrorV1::Unavailable)
+    );
+    assert!(files_hold(&path, &content));
+    // Neither the key nor the row changed.
+    committed(ok(
+        store.commit_gateway_revision(draft(2, None, subject, 2, 2))
+    ));
+    execute(&path, "DROP TRIGGER deny_tombstone");
+    assert_eq!(store.record_resident_person_key_lost(lost), Ok(2));
+    assert!(!files_hold(&path, &content));
+    let kept: i64 = ok(ok(rusqlite::Connection::open(&path)).query_row(
+        "SELECT count(*) FROM gateway_revision_requests WHERE request_digest = ?1",
+        [ERASED_GATEWAY_REVISION_REQUEST_DIGEST],
+        |row| row.get(0),
+    ));
+    assert_eq!(kept, 2);
 }

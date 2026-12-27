@@ -16,7 +16,7 @@ use super::{
     immediate_begin_sql, SqliteSchemaColumn, SqliteSchemaTable, SqliteStore,
 };
 use crate::resident_keys::person::{
-    complete_row, ensure_no_row, registry_failure, stored_registry, ResidentRegistryV1,
+    self, complete_row, ensure_no_row, registry_failure, stored_registry, ResidentRegistryV1,
 };
 use crate::resident_keys::{ResidentHostV1, ResidentRecordsV1};
 
@@ -247,6 +247,31 @@ impl SqliteStore {
     ) -> Result<T, ResidentKeyStoreErrorV1> {
         self.resident_write(|records, store| {
             write(records, &mut SqliteResidentRegistry(store), store)
+        })
+    }
+
+    /// Record a person key as lost and turn its person's revisions into
+    /// tombstones in one transaction, answering how many.
+    fn lose_resident_person_key(
+        &mut self,
+        key_id: [u8; 16],
+    ) -> Result<usize, ResidentKeyStoreErrorV1> {
+        self.erasing_securely(|store| {
+            store
+                .conn
+                .execute_batch("PRAGMA secure_delete=ON")
+                .or(Err(ResidentKeyStoreErrorV1::Unavailable))
+                .and_then(|()| {
+                    store.resident_person_write(|records, registry, store| {
+                        person::record_lost(records, registry, key_id).and_then(|person| {
+                            person.map_or(Ok(0), |person| {
+                                store
+                                    .tombstone_subject_revisions(person)
+                                    .map_err(|error| storage_error(&error))
+                            })
+                        })
+                    })
+                })
         })
     }
 

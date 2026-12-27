@@ -8,10 +8,12 @@ use std::{fmt, num::NonZeroU64};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use thiserror::Error;
 use ulid::Ulid;
+use zeroize::Zeroizing;
 
 use crate::{
     AppendDedupScope, ConsentAppendPermit, CoreError, EntityId, ErasureReferenceV1, Event,
-    EventDraft, EventId, Hash, KeyDestructionRequestV1, KeyIdentityV1, TimelineId, WallTime,
+    EventDraft, EventId, GatewayRevisionKeyV1, Hash, KeyDestructionRequestV1, KeyIdentityV1,
+    TimelineId, WallTime,
 };
 
 /// Why a read or write of the resident key records was refused.
@@ -938,7 +940,9 @@ pub trait ResidentKeyStorePortV1 {
     ///
     /// The record goes through both steps of a destruction, under the digest
     /// of the lost key, or under the authorization that a pending record
-    /// already has. Recording it again changes nothing.
+    /// already has. In the same transaction the person's revision rows become
+    /// tombstones, because no key opens them; the answer is how many did.
+    /// Recording it again changes nothing.
     ///
     /// # Errors
     /// Returns [`ResidentKeyStoreErrorV1::NotFound`] without a row,
@@ -949,7 +953,7 @@ pub trait ResidentKeyStorePortV1 {
     fn record_resident_person_key_lost(
         &mut self,
         key_id: [u8; 16],
-    ) -> Result<(), ResidentKeyStoreErrorV1>;
+    ) -> Result<usize, ResidentKeyStoreErrorV1>;
 
     /// The row of one key.
     ///
@@ -1087,6 +1091,16 @@ pub trait ResidentKeyStorePortV1 {
         cleanup_scope: AppendDedupScope,
     ) -> Result<Vec<Event>, CoreError>;
 
+    /// The frozen erasure of the ERQ1 request `request`; `None` for a
+    /// request that the store doesn't hold as frozen.
+    ///
+    /// # Errors
+    /// Returns the errors of any read.
+    fn resident_stored_erasure(
+        &self,
+        request: ErasureReferenceV1,
+    ) -> Result<Option<ResidentStoredErasureV1>, ResidentKeyStoreErrorV1>;
+
     /// What the store knows for one holder's start check.
     ///
     /// # Errors
@@ -1188,8 +1202,42 @@ pub enum ResidentKeyRemovalErrorV1 {
     Unavailable,
 }
 
-/// The key file step of a person key's destruction, done by the holder of
-/// the key file.
+/// The person key of one stored revision row and the revision it holds.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct ResidentPersonRowKeyV1 {
+    pub key_id: [u8; 16],
+    pub person: EntityId,
+    pub epoch: u64,
+    pub revision: GatewayRevisionKeyV1,
+}
+
+/// The debug form shows the epoch and no id.
+impl fmt::Debug for ResidentPersonRowKeyV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ResidentPersonRowKeyV1")
+            .field("epoch", &self.epoch)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why the holder of the key file did not seal or open a person row.
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+pub enum ResidentPersonRowErrorV1 {
+    /// The row or its content doesn't fit its key and revision.
+    #[error("the person row is refused under its key")]
+    Refused,
+    /// The holder can't use the key now.
+    #[error("the key file is unavailable")]
+    Unavailable,
+}
+
+/// The work of the key file's holder with person keys: the key file step of a
+/// destruction, and the rows that are encrypted under them.
+///
+/// The host calls each method inside one store command. An implementation
+/// must not call the store or the erasure gate, or wait for anyone who does,
+/// and nobody may hold the key file holder's lock across a store command.
 pub trait ResidentKeyFilePortV1: Send + Sync {
     /// Write the key file without the key and with its log entry, and wipe
     /// the key from memory.
@@ -1200,10 +1248,7 @@ pub trait ResidentKeyFilePortV1: Send + Sync {
     /// copy is confirmed. A repeat succeeds the same way, also for a key that
     /// the file no longer holds.
     ///
-    /// The host calls this inside one store command, with the erasure fence
-    /// held. An implementation must not call the store or the erasure gate,
-    /// or wait for anyone who does, and nobody may hold the key file holder's
-    /// lock across a store command.
+    /// The host calls this with the erasure fence held.
     ///
     /// # Errors
     /// Returns [`ResidentKeyRemovalErrorV1`].
@@ -1211,4 +1256,24 @@ pub trait ResidentKeyFilePortV1: Send + Sync {
         &self,
         removal: &ResidentPersonKeyRemovalV1,
     ) -> Result<(), ResidentKeyRemovalErrorV1>;
+
+    /// Encrypt `content` as the `PersonRowV1` of `row`.
+    ///
+    /// # Errors
+    /// Returns [`ResidentPersonRowErrorV1`].
+    fn seal_person_row(
+        &self,
+        row: &ResidentPersonRowKeyV1,
+        content: &[u8],
+    ) -> Result<Vec<u8>, ResidentPersonRowErrorV1>;
+
+    /// Decrypt the stored `PersonRowV1` bytes `sealed` of `row`.
+    ///
+    /// # Errors
+    /// Returns [`ResidentPersonRowErrorV1`]; no plaintext is released then.
+    fn open_person_row(
+        &self,
+        row: &ResidentPersonRowKeyV1,
+        sealed: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, ResidentPersonRowErrorV1>;
 }

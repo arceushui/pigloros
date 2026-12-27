@@ -11,7 +11,7 @@ use pos_core::{
 
 use super::MemoryStore;
 use crate::resident_keys::person::{
-    complete_row, ensure_no_row, stored_registry, ResidentRegistryV1,
+    self, complete_row, ensure_no_row, stored_registry, ResidentRegistryV1,
 };
 use crate::resident_keys::{ResidentHostV1, ResidentRecordsV1};
 
@@ -135,6 +135,18 @@ impl MemoryStore {
         }
         self.resident_records = records;
         Ok(written)
+    }
+
+    /// Record a person key as lost and turn its person's revisions into
+    /// tombstones, answering how many.
+    fn lose_resident_person_key(
+        &mut self,
+        key_id: [u8; 16],
+    ) -> Result<usize, ResidentKeyStoreErrorV1> {
+        self.resident_person_write(|records, registry, _| {
+            person::record_lost(records, registry, key_id)
+        })
+        .map(|person| person.map_or(0, |person| self.gateway_revisions.erase_subject(person)))
     }
 
     fn resident_reading(&mut self) -> Option<WallTime> {
@@ -347,7 +359,10 @@ mod tests {
             store.finish_resident_person_key_destruction([1; 16]),
             damaged
         );
-        assert_eq!(store.record_resident_person_key_lost([1; 16]), damaged);
+        assert_eq!(
+            store.record_resident_person_key_lost([1; 16]),
+            Err(ResidentKeyStoreErrorV1::Damaged)
+        );
     }
 
     #[test]

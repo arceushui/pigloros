@@ -607,7 +607,7 @@ fn frozen_erasure(
 }
 
 /// The erasure of one request, if the store holds it as frozen.
-fn stored_erasure(
+pub(crate) fn stored_erasure(
     records: &impl ResidentRecordsV1,
     host: &impl ResidentHostV1,
     request: ErasureReferenceV1,
@@ -874,7 +874,8 @@ pub(crate) fn apply_start(
 }
 
 /// Implement the port for a store that has `resident_read`, `resident_write`,
-/// `resident_person_write`, `resident_reading` and `append_resident_ending`.
+/// `resident_person_write`, `resident_reading`, `append_resident_ending` and
+/// `lose_resident_person_key`.
 macro_rules! resident_key_store_port {
     ($store:ty) => {
         impl pos_core::ResidentKeyStorePortV1 for $store {
@@ -967,10 +968,8 @@ macro_rules! resident_key_store_port {
             fn record_resident_person_key_lost(
                 &mut self,
                 key_id: [u8; 16],
-            ) -> Result<(), pos_core::ResidentKeyStoreErrorV1> {
-                self.resident_person_write(|records, registry, _| {
-                    crate::resident_keys::person::record_lost(records, registry, key_id)
-                })
+            ) -> Result<usize, pos_core::ResidentKeyStoreErrorV1> {
+                self.lose_resident_person_key(key_id)
             }
 
             fn resident_key(
@@ -1067,6 +1066,18 @@ macro_rules! resident_key_store_port {
                 cleanup_scope: pos_core::AppendDedupScope,
             ) -> Result<Vec<pos_core::Event>, pos_core::CoreError> {
                 self.append_resident_ending(timeline, draft, room, cause, permit, cleanup_scope)
+            }
+
+            fn resident_stored_erasure(
+                &self,
+                request: pos_core::ErasureReferenceV1,
+            ) -> Result<
+                Option<pos_core::ResidentStoredErasureV1>,
+                pos_core::ResidentKeyStoreErrorV1,
+            > {
+                self.resident_read(|records, store| {
+                    crate::resident_keys::stored_erasure(records, store, request)
+                })
             }
 
             fn resident_start_facts(
