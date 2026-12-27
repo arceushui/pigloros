@@ -3,7 +3,8 @@ use pos_core::{
         GeoLocationAdmissionFenceV1, GeoLocationAdmissionInputV1, GeoLocationAdmissionRequestV1,
         GeoLocationAdmissionStore, GeoLocationReplayEvidenceV1, GeoLocationReplayVerifier,
     },
-    CanonicalBytes, EntityId, EventStore, OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore,
+    CanonicalBytes, EntityId, ErasureContainmentGateV1, EventStore, OwnTracksEnrollmentRequestV1,
+    OwnTracksEnrollmentStore, Timeline, TimelineMeta,
 };
 use pos_store::sqlite::SqliteStore;
 
@@ -40,6 +41,20 @@ impl<T: std::fmt::Debug, E> TestErrorExt<T, E> for Result<T, E> {
             Err(error) => error,
         }
     }
+}
+
+/// Writes a Timeline that `owner` owns through its own gated handle, so that
+/// the handle under test stays unbound while another connection changes it.
+fn owned_timeline_at(path: &str, name: &str, owner: EntityId) -> Timeline {
+    let mut setup = SqliteStore::open(path).test_ok();
+    setup
+        .bind_erasure_gate(std::sync::Arc::new(
+            ErasureContainmentGateV1::new_test_open(),
+        ))
+        .test_ok();
+    setup
+        .create_timeline_with_meta(TimelineMeta::root_owned(name, owner))
+        .test_ok()
 }
 
 fn request(
@@ -133,9 +148,11 @@ fn assert_replay_verifier_rejects_durable_corruption(
 fn sqlite_replay_verifier_accepts_only_the_exact_durable_snapshot_link() {
     let database = tempfile::NamedTempFile::new().test_ok();
     let path = database.path().to_str().test_ok();
-    let mut store = SqliteStore::open(path).test_ok();
-    let timeline = store.create_timeline("replay-verifier").test_ok();
     let entity = EntityId::new();
+    let timeline = owned_timeline_at(path, "replay-verifier", entity);
+    let mut store = SqliteStore::open(path)
+        .test_ok()
+        .with_unbound_open_gate_for_test();
     pair(&mut store, timeline.id(), entity);
     let accepted = store
         .admit_geo_location(request(timeline.id(), entity, ([4; 32], [5; 32])))
