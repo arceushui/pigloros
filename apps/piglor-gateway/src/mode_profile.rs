@@ -580,31 +580,61 @@ pub(crate) struct GatewaySessionModeV1 {
     network_grants: Vec<&'static str>,
 }
 
+fn mode_profile_fields(
+    id: GatewayModeProfileIdV1,
+    digest_hex: &str,
+    binding_epoch: NonZeroU64,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut fields = serde_json::Map::with_capacity(7);
+    fields.insert(
+        "profile_kind".to_owned(),
+        serde_json::Value::String("gateway-mode-v1".to_owned()),
+    );
+    fields.insert(
+        "mode_profile_id".to_owned(),
+        serde_json::Value::String(id.as_str().to_owned()),
+    );
+    fields.insert(
+        "mode".to_owned(),
+        serde_json::Value::String(id.mode().to_owned()),
+    );
+    fields.insert(
+        "mode_profile_digest".to_owned(),
+        serde_json::Value::String(digest_hex.to_owned()),
+    );
+    fields.insert(
+        "binding_epoch".to_owned(),
+        serde_json::Value::from(binding_epoch.get()),
+    );
+    fields
+}
+
 impl GatewaySessionModeV1 {
     /// The `SessionModeProfile` of a Principal that does or does not hold
     /// [`GATEWAY_NETWORK_CAPABILITY_V1`].
     pub(crate) fn disclosure(&self, network_capability: bool) -> serde_json::Value {
-        serde_json::json!({
-            "profile_kind": "gateway-mode-v1",
-            "mode_profile_id": self.id.as_str(),
-            "mode": self.id.mode(),
-            "mode_profile_digest": self.digest_hex,
-            "binding_epoch": self.binding_epoch.get(),
-            "network_grants": self.network_grants,
-            "network": network_posture(self.network_allowed, network_capability),
-        })
+        let mut fields = mode_profile_fields(self.id, &self.digest_hex, self.binding_epoch);
+        fields.insert(
+            "network_grants".to_owned(),
+            serde_json::json!(self.network_grants),
+        );
+        fields.insert(
+            "network".to_owned(),
+            serde_json::Value::String(
+                network_posture(self.network_allowed, network_capability).to_owned(),
+            ),
+        );
+        serde_json::Value::Object(fields)
     }
 
     /// The `ModeProfile` disclosure of this binding without Session-only
     /// network fields.
     pub(crate) fn mode_profile_disclosure(&self) -> serde_json::Value {
-        serde_json::json!({
-            "profile_kind": "gateway-mode-v1",
-            "mode_profile_id": self.id.as_str(),
-            "mode": self.id.mode(),
-            "mode_profile_digest": self.digest_hex,
-            "binding_epoch": self.binding_epoch.get(),
-        })
+        serde_json::Value::Object(mode_profile_fields(
+            self.id,
+            &self.digest_hex,
+            self.binding_epoch,
+        ))
     }
 
     /// Whether the bound profile allows network (ADR-134 §2 field 5).
@@ -630,13 +660,11 @@ pub(crate) struct GatewayProducedUnderV1 {
 impl GatewayProducedUnderV1 {
     /// The `ModeProfile` disclosure of the binding.
     pub(crate) fn disclosure(&self) -> serde_json::Value {
-        serde_json::json!({
-            "profile_kind": "gateway-mode-v1",
-            "mode_profile_id": self.id.as_str(),
-            "mode": self.id.mode(),
-            "mode_profile_digest": self.digest_hex,
-            "binding_epoch": self.binding_epoch.get(),
-        })
+        serde_json::Value::Object(mode_profile_fields(
+            self.id,
+            &self.digest_hex,
+            self.binding_epoch,
+        ))
     }
 
     /// The `ProducedUnderModeProfile` entry of the binding.

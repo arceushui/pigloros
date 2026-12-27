@@ -11366,7 +11366,7 @@
       "AuthoringContext": {
         "$id": "urn:pigloros:gateway:v1:schema:authoring-context",
         "type": "object",
-        "description": "Read-only host discovery context for scenario authoring and multi-request read bracketing. `id` is the authenticated Principal's ULID. `generation` is monotonic over Session authority/consent generation, store-wide `redaction_generation`, and the host `world-bodies` Timeline Logical Head. `provenance.digest` is BLAKE3(UTF-8 `PiglorOS.GatewayAuthoringContext.v1` || 0x00 || canonical RFC 8949 §4.2 CBOR encoding of the 8-element definite-length array `[id, generation, redaction_generation, mode_profile.mode_profile_digest, mode_profile.binding_epoch, governance_record_id, admitted_plugins_rows, world_bodies]`, where each `admitted_plugins_rows` item is `[plugin_id, version, release_digest]`), and its origin is `host-derived`.",
+        "description": "Read-only host discovery context for scenario authoring and multi-request read bracketing. `id` is the authenticated Principal's ULID. `generation` is monotonic over Session authority/consent generation, store-wide `redaction_generation`, the host `world-bodies` Timeline Logical Head, and the host `admitted_plugins` catalogue generation. `provenance.digest` is BLAKE3(UTF-8 `PiglorOS.GatewayAuthoringContext.v1` || 0x00 || canonical RFC 8949 §4.2 CBOR encoding of the 8-element definite-length array `[id, generation, redaction_generation, mode_profile.mode_profile_digest, mode_profile.binding_epoch, governance_record_id, admitted_plugins_rows, world_bodies]`, where each `admitted_plugins_rows` item is `[plugin_id, version, release_digest]`), and its origin is `host-derived`.",
         "allOf": [
           {
             "$ref": "urn:pigloros:gateway:v1:schema:resource-envelope"
@@ -11404,7 +11404,7 @@
                 "type": "null"
               }
             ],
-            "description": "The host's configured governance record ULID, or null when unconfigured."
+            "description": "The governance record ULID bound to the authenticated Principal's pinned authority, or null when none is bound."
           },
           "admitted_plugins": {
             "type": "array",

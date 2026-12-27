@@ -1,14 +1,14 @@
 //! The served `GET /v1/authoring-context` discovery resource.
 //!
 //! Exposes read-only host discovery context for the authenticated Principal
-//! under `session.read`: the host's configured governance record identifier,
+//! under `session.read`: the Principal's bound governance record identifier,
 //! bundled Plugins admitted by the host catalogue, recorded world body
 //! identifiers, and the store's monotonic subject-erasure
 //! `redaction_generation`.
 
 use ciborium::Value as CborValue;
 use pos_core::{CoreError, EntityId, PrincipalRefV1};
-use pos_runtime::ScenarioRoomCatalogueV1;
+use pos_runtime::{ScenarioRoomCatalogueV1, MAX_REQUIRED_PLUGINS_V1};
 use serde_json::{json, Value};
 
 use crate::{
@@ -22,23 +22,44 @@ const AUTHORING_CONTEXT_SCHEMA_ID: &str = "urn:pigloros:gateway:v1:schema:author
 const PROVENANCE_DOMAIN: &[u8] = b"PiglorOS.GatewayAuthoringContext.v1\0";
 /// I-JSON safe integer ceiling (`2^53 - 1`).
 const MAX_SAFE_JSON_INTEGER: u64 = 9_007_199_254_740_991;
-/// Maximum admitted plugins disclosed in `admitted_plugins`.
-const MAX_ADMITTED_PLUGINS: usize = 32;
 /// Maximum byte length of a plugin domain-key identifier.
 const MAX_PLUGIN_ID_BYTES: usize = 128;
+/// Monotonic generation of the host's compiled `admitted_plugins` catalogue;
+/// increment whenever the shipped catalogue membership or digests change.
+const ADMITTED_PLUGINS_CATALOGUE_GENERATION: u64 = 0;
+
+/// Strict `SemVer` 2.0.0 core triple used for numeric version ordering.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct SemVerCoreV1 {
+    major: u32,
+    minor: u32,
+    patch: u32,
+}
+
+/// One raw catalogue entry before validation and canonical sorting.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct AdmittedPluginEntryV1 {
+    plugin_id: String,
+    version: String,
+    release_digest: [u8; 32],
+}
 
 /// One admitted bundled Plugin sorted for `AuthoringContext.admitted_plugins`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct AdmittedPluginV1 {
     plugin_id: String,
     version: String,
-    semver: (u32, u32, u32),
+    semver: SemVerCoreV1,
     release_digest: String,
 }
 
-/// One catalogue entry as `(plugin_id, version, release_digest)`, validated
-/// when the context is built.
-type PluginEntryV1 = (String, String, [u8; 32]);
+/// Pinned authority fields disclosed by `GET /v1/authoring-context`.
+pub(crate) struct AuthoringContextAuthorityV1 {
+    pub(crate) principal: PrincipalRefV1,
+    pub(crate) session_generation: u64,
+    pub(crate) mode: GatewaySessionModeV1,
+    pub(crate) governance_record_id: Option<EntityId>,
+}
 
 /// Inputs collected under the read permit and store snapshot before validation.
 struct AuthoringContextInputV1 {
@@ -46,9 +67,10 @@ struct AuthoringContextInputV1 {
     session_generation: u64,
     redaction_generation: u64,
     world_bodies_head: u64,
+    catalogue_generation: u64,
     mode: GatewaySessionModeV1,
     governance_record_id: Option<EntityId>,
-    admitted_plugins: Vec<PluginEntryV1>,
+    admitted_plugins: Vec<AdmittedPluginEntryV1>,
     world_bodies: Vec<EntityId>,
 }
 
@@ -69,6 +91,7 @@ impl GatewayAuthoringContextV1 {
             input.session_generation,
             input.redaction_generation,
             input.world_bodies_head,
+            input.catalogue_generation,
         )
         .ok_or_else(|| {
             GatewayError::Store(CoreError::Storage(
@@ -76,12 +99,7 @@ impl GatewayAuthoringContextV1 {
             ))
         })?;
         let world_bodies = canonical_world_bodies(&input.world_bodies)?;
-        let admitted_plugins = canonical_admitted_plugins(
-            input
-                .admitted_plugins
-                .iter()
-                .map(|(id, version, digest)| (id.as_str(), version.as_str(), *digest)),
-        )?;
+        let admitted_plugins = canonical_admitted_plugins(&input.admitted_plugins)?;
         Ok(Self {
             principal: input.principal,
             generation,
@@ -185,18 +203,25 @@ fn parse_semver_component(part: &str) -> Option<u32> {
     Some(value)
 }
 
-fn parse_strict_semver_core(version: &str) -> Option<(u32, u32, u32)> {
+fn parse_strict_semver_core(version: &str) -> Option<SemVerCoreV1> {
     let mut parts = version.split('.');
     let major = parse_semver_component(parts.next()?)?;
     let minor = parse_semver_component(parts.next()?)?;
     let patch = parse_semver_component(parts.next()?)?;
-    parts.next().is_none().then_some((major, minor, patch))
+    parts.next().is_none().then_some(SemVerCoreV1 {
+        major,
+        minor,
+        patch,
+    })
 }
 
+/// Sum the four monotonic inputs of `AuthoringContext.generation` and enforce
+/// the I-JSON safe integer bound on both `redaction_generation` and the sum.
 fn checked_generation(
     session_generation: u64,
     redaction_generation: u64,
     world_bodies_head: u64,
+    catalogue_generation: u64,
 ) -> Option<u64> {
     if redaction_generation > MAX_SAFE_JSON_INTEGER {
         return None;
@@ -204,41 +229,49 @@ fn checked_generation(
     session_generation
         .checked_add(redaction_generation)
         .and_then(|total| total.checked_add(world_bodies_head))
+        .and_then(|total| total.checked_add(catalogue_generation))
         .filter(|total| *total <= MAX_SAFE_JSON_INTEGER)
 }
 
-fn hex_bytes(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    bytes
-        .iter()
-        .flat_map(|byte| [byte >> 4, byte & 0x0f])
-        .map(|digit| char::from(DIGITS[usize::from(digit)]))
-        .collect()
+/// Whether `value` satisfies the Gateway v1 `domain-key` schema pattern
+/// (`^[a-z][a-z0-9_.-]*$`, 1..=128 bytes).
+fn is_domain_key(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let Some((&first, rest)) = bytes.split_first() else {
+        return false;
+    };
+    bytes.len() <= MAX_PLUGIN_ID_BYTES
+        && first.is_ascii_lowercase()
+        && rest.iter().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'.' | b'-')
+        })
 }
 
-fn canonical_admitted_plugins<'a>(
-    entries: impl IntoIterator<Item = (&'a str, &'a str, [u8; 32])>,
+fn canonical_admitted_plugins(
+    entries: &[AdmittedPluginEntryV1],
 ) -> Result<Vec<AdmittedPluginV1>, GatewayError> {
-    let mut plugins = Vec::new();
-    for (plugin_id, version, release_digest) in entries {
-        if plugin_id.is_empty() || plugin_id.len() > MAX_PLUGIN_ID_BYTES {
+    let mut plugins = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if !is_domain_key(&entry.plugin_id) {
             return Err(GatewayError::Store(CoreError::Storage(
-                "admitted plugin identifier is out of bounds".to_owned(),
+                "admitted plugin identifier is not a valid domain key".to_owned(),
             )));
         }
-        let semver = parse_strict_semver_core(version).ok_or_else(|| {
+        let semver = parse_strict_semver_core(&entry.version).ok_or_else(|| {
             GatewayError::Store(CoreError::Storage(
                 "admitted plugin version is not strict SemVer core".to_owned(),
             ))
         })?;
         plugins.push(AdmittedPluginV1 {
-            plugin_id: plugin_id.to_owned(),
-            version: version.to_owned(),
+            plugin_id: entry.plugin_id.clone(),
+            version: entry.version.clone(),
             semver,
-            release_digest: hex_bytes(&release_digest),
+            release_digest: blake3::Hash::from_bytes(entry.release_digest)
+                .to_hex()
+                .to_string(),
         });
     }
-    if plugins.len() > MAX_ADMITTED_PLUGINS {
+    if plugins.len() > MAX_REQUIRED_PLUGINS_V1 {
         return Err(GatewayError::Store(CoreError::Storage(
             "admitted plugin count exceeds contract bound".to_owned(),
         )));
@@ -260,11 +293,13 @@ fn canonical_admitted_plugins<'a>(
     Ok(plugins)
 }
 
-fn catalogue_plugins(catalogue: &ScenarioRoomCatalogueV1) -> Vec<PluginEntryV1> {
+fn catalogue_plugins(catalogue: &ScenarioRoomCatalogueV1) -> Vec<AdmittedPluginEntryV1> {
     catalogue
         .plugins()
-        .map(|(plugin_id, version, digest)| {
-            (plugin_id.to_owned(), version.to_owned(), *digest.as_bytes())
+        .map(|(plugin_id, version, digest)| AdmittedPluginEntryV1 {
+            plugin_id: plugin_id.to_owned(),
+            version: version.to_owned(),
+            release_digest: *digest.as_bytes(),
         })
         .collect()
 }
@@ -272,7 +307,11 @@ fn catalogue_plugins(catalogue: &ScenarioRoomCatalogueV1) -> Vec<PluginEntryV1> 
 fn canonical_world_bodies(bodies: &[EntityId]) -> Result<Vec<String>, GatewayError> {
     let mut sorted = bodies.iter().map(ToString::to_string).collect::<Vec<_>>();
     sorted.sort_unstable();
-    sorted.dedup();
+    if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(GatewayError::Store(CoreError::Storage(
+            "world bodies contain duplicate identifiers".to_owned(),
+        )));
+    }
     if sorted.len() > MAX_WORLD_BODIES {
         return Err(GatewayError::Store(CoreError::Storage(
             "world bodies count exceeds contract bound".to_owned(),
@@ -293,7 +332,7 @@ impl Gateway {
         &self,
         permit: &GatewayOperationPermitV1,
     ) -> Result<Value, GatewayError> {
-        let (principal, session_generation, mode, governance_record_id) = permit
+        let authority = permit
             .decision()
             .zip(self.authorization.as_deref())
             .and_then(|(decision, authorization)| {
@@ -304,12 +343,13 @@ impl Gateway {
         let catalogue = crate::scenario_room::room_catalogue();
         let admitted_plugins = catalogue_plugins(&catalogue);
         GatewayAuthoringContextV1::build(AuthoringContextInputV1 {
-            principal,
-            session_generation,
+            principal: authority.principal,
+            session_generation: authority.session_generation,
             redaction_generation: snapshot.redaction_generation,
             world_bodies_head: snapshot.world_bodies_head,
-            mode,
-            governance_record_id,
+            catalogue_generation: ADMITTED_PLUGINS_CATALOGUE_GENERATION,
+            mode: authority.mode,
+            governance_record_id: authority.governance_record_id,
             admitted_plugins,
             world_bodies: snapshot.world_bodies,
         })

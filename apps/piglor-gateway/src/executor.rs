@@ -1808,6 +1808,7 @@ impl StoreExecutor {
             ProducedUnderCommand { commit, reply }
         )))
     }
+
     /// Read the store-wide redaction generation and `world-bodies` Logical
     /// Head and identifiers for `GET /v1/authoring-context`.
     pub(crate) async fn authoring_context_snapshot(
@@ -2704,13 +2705,9 @@ impl WorkerCommandV1 for AuthoringContextSnapshotCommand {
         let result = match &mut state.store {
             ExecutorStore::Host(host, _) => read_host_authoring_context_snapshot(host),
             #[cfg(test)]
-            ExecutorStore::Generic(_) | ExecutorStore::Gateway(_) => {
-                Ok(AuthoringContextStoreSnapshotV1 {
-                    redaction_generation: 0,
-                    world_bodies_head: 0,
-                    world_bodies: Vec::new(),
-                })
-            }
+            ExecutorStore::Generic(_) | ExecutorStore::Gateway(_) => Err(
+                StoreExecutorError::Store(CoreError::ErasureContainmentUnavailable),
+            ),
         };
         drop(self.reply.send(result));
     }

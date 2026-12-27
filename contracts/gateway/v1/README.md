@@ -45,7 +45,9 @@ Every operation has an `operationId` and an `x-pigloros-status`:
 - `GET /v1/authoring-context` is served: read-only host discovery context for the acting
   Principal under `session.read`, exposing `governance_record_id`, bundled `admitted_plugins`
   sorted by `(plugin_id UTF-8 bytes, numeric SemVer core tuple)`, recorded `world_bodies`
-  sorted by canonical uppercase ULID text, and the store's monotonic `redaction_generation`.
+  sorted by canonical uppercase ULID text, and the store's monotonic `redaction_generation`;
+  `generation` is monotonic over Session generation, `redaction_generation`, the host
+  `world-bodies` Logical Head, and the host `admitted_plugins` catalogue generation.
   Its `provenance.digest` is BLAKE3(UTF-8 `PiglorOS.GatewayAuthoringContext.v1` || 0x00 ||
   canonical RFC 8949 §4.2 CBOR of the 8-element array `[id, generation, redaction_generation,
   mode_profile.mode_profile_digest, mode_profile.binding_epoch, governance_record_id,

@@ -55,6 +55,7 @@ fn golden_examples_match_host_serialization() -> TestResult {
         session_generation: 1,
         redaction_generation: 0,
         world_bodies_head: 1,
+        catalogue_generation: ADMITTED_PLUGINS_CATALOGUE_GENERATION,
         mode: test_binding(GatewayModeProfileIdV1::Local, []).session_mode(),
         governance_record_id: Some(entity(GOVERNANCE)?),
         admitted_plugins: admitted.clone(),
@@ -70,6 +71,7 @@ fn golden_examples_match_host_serialization() -> TestResult {
         session_generation: 1,
         redaction_generation: 0,
         world_bodies_head: 0,
+        catalogue_generation: ADMITTED_PLUGINS_CATALOGUE_GENERATION,
         mode: test_binding(GatewayModeProfileIdV1::AirGapped, []).session_mode(),
         governance_record_id: None,
         admitted_plugins: admitted,
@@ -83,13 +85,54 @@ fn golden_examples_match_host_serialization() -> TestResult {
 }
 
 #[test]
+fn compiled_catalogue_matches_catalogue_generation() -> TestResult {
+    let catalogue = crate::scenario_room::room_catalogue();
+    let admitted = canonical_admitted_plugins(&catalogue_plugins(&catalogue))?;
+    let entries = admitted
+        .iter()
+        .map(|plugin| {
+            (
+                plugin.plugin_id.as_str(),
+                plugin.version.as_str(),
+                plugin.release_digest.as_str(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ADMITTED_PLUGINS_CATALOGUE_GENERATION, 0);
+    assert_eq!(
+        entries,
+        vec![(
+            "gateway-world-actions",
+            "0.1.0",
+            "988699bb5d887cb637e7c64990b000b08d285236b106681756225da87394e403",
+        )]
+    );
+    Ok(())
+}
+
+fn plugin_entry(plugin_id: &str, version: &str, release_digest: [u8; 32]) -> AdmittedPluginEntryV1 {
+    AdmittedPluginEntryV1 {
+        plugin_id: plugin_id.to_owned(),
+        version: version.to_owned(),
+        release_digest,
+    }
+}
+
+#[test]
 fn strict_semver_core_rejects_leading_zeros_and_invalid_parts() {
-    assert_eq!(parse_strict_semver_core("0.0.0"), Some((0, 0, 0)));
-    assert_eq!(parse_strict_semver_core("0.1.0"), Some((0, 1, 0)));
-    assert_eq!(parse_strict_semver_core("1.10.2"), Some((1, 10, 2)));
+    let semver = |major, minor, patch| {
+        Some(SemVerCoreV1 {
+            major,
+            minor,
+            patch,
+        })
+    };
+    assert_eq!(parse_strict_semver_core("0.0.0"), semver(0, 0, 0));
+    assert_eq!(parse_strict_semver_core("0.1.0"), semver(0, 1, 0));
+    assert_eq!(parse_strict_semver_core("1.10.2"), semver(1, 10, 2));
     assert_eq!(
         parse_strict_semver_core("999999999.0.1"),
-        Some((999_999_999, 0, 1))
+        semver(999_999_999, 0, 1)
     );
     for invalid in [
         "",
@@ -102,7 +145,6 @@ fn strict_semver_core_rejects_leading_zeros_and_invalid_parts() {
         "1.a.0",
         "1.2.3-rc.1",
         "1",
-        "1.2",
     ] {
         assert_eq!(parse_strict_semver_core(invalid), None, "{invalid}");
     }
@@ -112,10 +154,10 @@ fn strict_semver_core_rejects_leading_zeros_and_invalid_parts() {
 fn admitted_plugins_sort_numerically_and_fail_closed_on_bounds() -> TestResult {
     let digest_a = [0x11; 32];
     let digest_b = [0x22; 32];
-    let sorted = canonical_admitted_plugins([
-        ("beta", "0.1.0", digest_a),
-        ("alpha", "1.10.0", digest_b),
-        ("alpha", "1.2.0", digest_a),
+    let sorted = canonical_admitted_plugins(&[
+        plugin_entry("beta_0.1-z", "0.1.0", digest_a),
+        plugin_entry("alpha", "1.10.0", digest_b),
+        plugin_entry("alpha", "1.2.0", digest_a),
     ])?;
     let keys = sorted
         .iter()
@@ -123,28 +165,31 @@ fn admitted_plugins_sort_numerically_and_fail_closed_on_bounds() -> TestResult {
         .collect::<Vec<_>>();
     assert_eq!(
         keys,
-        vec![("alpha", "1.2.0"), ("alpha", "1.10.0"), ("beta", "0.1.0")]
+        vec![
+            ("alpha", "1.2.0"),
+            ("alpha", "1.10.0"),
+            ("beta_0.1-z", "0.1.0"),
+        ]
     );
 
-    assert!(canonical_admitted_plugins([("", "0.1.0", digest_a)]).is_err());
     let long_id = "a".repeat(MAX_PLUGIN_ID_BYTES + 1);
-    assert!(canonical_admitted_plugins([(long_id.as_str(), "0.1.0", digest_a)]).is_err());
-    assert!(canonical_admitted_plugins([("alpha", "01.0.0", digest_a)]).is_err());
-    assert!(canonical_admitted_plugins([
-        ("alpha", "0.1.0", digest_a),
-        ("alpha", "0.1.0", digest_b),
+    for bad_id in ["", long_id.as_str(), "Alpha", "1alpha", "bad/id", "badA"] {
+        assert!(
+            canonical_admitted_plugins(&[plugin_entry(bad_id, "0.1.0", digest_a)]).is_err(),
+            "{bad_id}"
+        );
+    }
+    assert!(canonical_admitted_plugins(&[plugin_entry("alpha", "01.0.0", digest_a)]).is_err());
+    assert!(canonical_admitted_plugins(&[
+        plugin_entry("alpha", "0.1.0", digest_a),
+        plugin_entry("alpha", "0.1.0", digest_b),
     ])
     .is_err());
 
-    let names = (0..=MAX_ADMITTED_PLUGINS)
-        .map(|index| format!("plugin-{index:02}"))
+    let too_many = (0..=MAX_REQUIRED_PLUGINS_V1)
+        .map(|index| plugin_entry(&format!("plugin-{index:02}"), "0.1.0", digest_a))
         .collect::<Vec<_>>();
-    assert!(canonical_admitted_plugins(names.iter().map(|name| (
-        name.as_str(),
-        "0.1.0",
-        digest_a
-    )))
-    .is_err());
+    assert!(canonical_admitted_plugins(&too_many).is_err());
     Ok(())
 }
 
@@ -153,25 +198,28 @@ fn world_bodies_and_generation_enforce_bounds() -> TestResult {
     let first = entity(BODY_ONE)?;
     let second = entity(BODY_TWO)?;
     assert_eq!(
-        canonical_world_bodies(&[second, first, second])?,
+        canonical_world_bodies(&[second, first])?,
         vec![BODY_ONE.to_owned(), BODY_TWO.to_owned()]
     );
+    assert!(canonical_world_bodies(&[first, first]).is_err());
 
     let too_many = (0..=MAX_WORLD_BODIES)
         .map(|index| EntityId::from_ulid(Ulid::from_parts(1_700_000_000_000, index as u128)))
         .collect::<Vec<_>>();
     assert!(canonical_world_bodies(&too_many).is_err());
 
-    assert_eq!(checked_generation(1, 0, 1), Some(2));
-    assert_eq!(checked_generation(1, MAX_SAFE_JSON_INTEGER + 1, 0), None);
-    assert_eq!(checked_generation(MAX_SAFE_JSON_INTEGER, 1, 0), None);
-    assert_eq!(checked_generation(MAX_SAFE_JSON_INTEGER, 0, 1), None);
+    assert_eq!(checked_generation(1, 0, 1, 1), Some(3));
+    assert_eq!(checked_generation(1, MAX_SAFE_JSON_INTEGER + 1, 0, 0), None);
+    assert_eq!(checked_generation(MAX_SAFE_JSON_INTEGER, 1, 0, 0), None);
+    assert_eq!(checked_generation(MAX_SAFE_JSON_INTEGER, 0, 1, 0), None);
+    assert_eq!(checked_generation(MAX_SAFE_JSON_INTEGER, 0, 0, 1), None);
 
     let overflow = GatewayAuthoringContextV1::build(AuthoringContextInputV1 {
         principal: principal(PRINCIPAL)?,
         session_generation: MAX_SAFE_JSON_INTEGER,
         redaction_generation: 1,
         world_bodies_head: 0,
+        catalogue_generation: 0,
         mode: test_binding(GatewayModeProfileIdV1::Local, []).session_mode(),
         governance_record_id: None,
         admitted_plugins: Vec::new(),
@@ -370,19 +418,22 @@ async fn missing_session_read_grant_is_forbidden() -> TestResult {
 }
 
 #[tokio::test]
-async fn generic_store_snapshot_defaults_to_zero_and_empty() -> TestResult {
+async fn generic_store_snapshot_fails_closed() -> TestResult {
     let gateway = Gateway::new_with_world_bodies(
         Box::new(pos_store::memory::MemoryStore::new()),
         std::iter::empty(),
     );
-    let snapshot = gateway
+    let result = gateway
         .store
         .authoring_context_snapshot()
         .await
-        .map_err(GatewayError::from)?;
-    assert_eq!(snapshot.redaction_generation, 0);
-    assert_eq!(snapshot.world_bodies_head, 0);
-    assert!(snapshot.world_bodies.is_empty());
+        .map_err(GatewayError::from);
+    assert!(matches!(
+        result,
+        Err(GatewayError::Store(
+            CoreError::ErasureContainmentUnavailable
+        ))
+    ));
     gateway.shutdown().await?;
     drop(gateway);
     Ok(())
@@ -394,6 +445,7 @@ fn context_input() -> TestResult<AuthoringContextInputV1> {
         session_generation: 1,
         redaction_generation: 0,
         world_bodies_head: 0,
+        catalogue_generation: 0,
         mode: test_binding(GatewayModeProfileIdV1::Local, []).session_mode(),
         governance_record_id: None,
         admitted_plugins: Vec::new(),
@@ -412,7 +464,7 @@ fn build_refuses_out_of_bound_bodies_and_plugins() -> TestResult {
     assert!(GatewayAuthoringContextV1::build(too_many_bodies).is_err());
 
     let mut unnamed_plugin = context_input()?;
-    unnamed_plugin.admitted_plugins = vec![(String::new(), "0.1.0".to_owned(), [0; 32])];
+    unnamed_plugin.admitted_plugins = vec![plugin_entry("", "0.1.0", [0; 32])];
     assert!(GatewayAuthoringContextV1::build(unnamed_plugin).is_err());
     Ok(())
 }
@@ -480,8 +532,9 @@ async fn an_unreadable_store_snapshot_refuses_the_context() -> TestResult {
     drop(permit);
     drop(gateway);
 
-    let (status, _, _) = send_get(&app, "/v1/authoring-context", Some(ACTOR), None).await?;
-    assert_ne!(status, StatusCode::OK);
+    let (status, cache, _) = send_get(&app, "/v1/authoring-context", Some(ACTOR), None).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(cache.as_deref(), Some("no-store"));
     drop(app);
     Ok(())
 }

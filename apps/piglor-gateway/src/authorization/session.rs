@@ -32,6 +32,7 @@ use super::{
     GatewayConsentedAuthorityV1, GatewayConsentsV1, GatewayOperationV1,
 };
 use crate::{
+    authoring_context::AuthoringContextAuthorityV1,
     mode_profile::{GatewaySessionModeV1, GATEWAY_NETWORK_CAPABILITY_V1},
     Gateway, GatewayError, GatewayOperationPermitV1,
 };
@@ -134,36 +135,44 @@ impl GatewaySessionV1 {
     }
 }
 
+fn session_authority_heads(
+    authority_head: Seq,
+    consented: Option<&GatewayConsentedAuthorityV1>,
+) -> (Seq, Seq) {
+    let consent_chain_head = consented.map_or(0, GatewayConsentedAuthorityV1::head_position);
+    let consent_head = consented
+        .and_then(GatewayConsentedAuthorityV1::consents)
+        .map_or(Seq::ZERO, GatewayConsentsV1::head);
+    (
+        Seq::from_u64(authority_head.as_u64().saturating_add(consent_chain_head)),
+        consent_head,
+    )
+}
+
 impl GatewayAuthorization {
     /// The pinned authority snapshot needed by `GET /v1/authoring-context`
-    /// under the held read permit: Principal, Session authority+consent
-    /// generation, bound execution mode, and optional governance record ID.
+    /// under the held read permit.
     pub(crate) fn authoring_context_authority(
         &self,
         decision: &GatewayAuthorizationDecision,
-    ) -> Option<(PrincipalRefV1, u64, GatewaySessionModeV1, Option<EntityId>)> {
+    ) -> Option<AuthoringContextAuthorityV1> {
         let pinned = self.pinned();
-        let authority = pinned.view.authority();
-        let consented = pinned.consented.as_ref();
-        let consent_chain_head = consented.map_or(0, GatewayConsentedAuthorityV1::head_position);
-        let consent_head = consented
-            .and_then(GatewayConsentedAuthorityV1::consents)
-            .map_or(Seq::ZERO, GatewayConsentsV1::head)
-            .as_u64();
-        let session_generation = authority
-            .head_position()
+        let (authority_head, consent_head) = session_authority_heads(
+            pinned.view.authority().head_position(),
+            pinned.consented.as_ref(),
+        );
+        let session_generation = authority_head
             .as_u64()
-            .saturating_add(consent_chain_head)
-            .saturating_add(consent_head);
-        let governance = self.governance_record();
-        self.session_mode.clone().map(|mode| {
-            (
-                decision.principal().clone(),
+            .saturating_add(consent_head.as_u64());
+        let governance_record_id = self.governance_record();
+        self.session_mode
+            .clone()
+            .map(|mode| AuthoringContextAuthorityV1 {
+                principal: decision.principal().clone(),
                 session_generation,
                 mode,
-                governance,
-            )
-        })
+                governance_record_id,
+            })
     }
 
     /// The `Session` of the Principal `decision` admitted to read it, or
@@ -183,7 +192,8 @@ impl GatewayAuthorization {
         let pinned = self.pinned();
         let authority = pinned.view.authority();
         let consented = pinned.consented.as_ref();
-        let consent_chain_head = consented.map_or(0, GatewayConsentedAuthorityV1::head_position);
+        let (authority_head, consent_head) =
+            session_authority_heads(authority.head_position(), consented);
         let consents = consented.and_then(GatewayConsentedAuthorityV1::consents);
         let entity_ids = authority
             .chain()
@@ -214,13 +224,8 @@ impl GatewayAuthorization {
                         })
                         .map(GatewayOperationV1::name)
                         .collect(),
-                    authority_head: Seq::from_u64(
-                        authority
-                            .head_position()
-                            .as_u64()
-                            .saturating_add(consent_chain_head),
-                    ),
-                    consent_head: consents.map_or(Seq::ZERO, GatewayConsentsV1::head),
+                    authority_head,
+                    consent_head,
                     consents: consents.map_or_else(Vec::new, |consents| {
                         consents
                             .of_party(actor)
