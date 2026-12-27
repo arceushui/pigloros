@@ -899,8 +899,8 @@ receipt or projection, an export page or member body, a Timeline Projection, and
    Decision Preview withholds `/recommendation` with reason `deleted` and state `partial`, and
    a Decision Preview whose factual Timeline is erased withholds `/last_action` the same way;
    an export withholds each erased or frozen member as `/members/<i>/digest` the same way, and
-   the `events` member of a Timeline that is hidden for geographic evidence and not frozen at
-   the same place with reason `unavailable`;
+   the `events` or `ensemble` member of a Timeline that is hidden for geographic evidence and
+   not frozen at the same place with reason `unavailable`;
    every other erased resource is wholly refused as in rule 3, so its `availability` withholds
    nothing.
    A Projection page withholds a value the actor may not act on as `unauthorized`, with the
