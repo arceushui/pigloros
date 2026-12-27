@@ -1,0 +1,735 @@
+#!/usr/bin/env python3
+"""Measure the EPF1 budgets of the Gateway release rows, and judge a set of runs.
+
+`run` is one run of one row on its release VM, as root: it restores the prepared
+store, starts the shipped serve unit, sends the workload list, stops the unit and
+writes one JSON record. `summarize` takes records: without `--ceilings` it chooses
+the ceilings from a preliminary set, with it it judges a final set against them.
+
+A value that cannot be read is recorded as null and fails the run; it is never 0.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import http.client
+import json
+import os
+import re
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SERVICE = "piglor-gateway.service"
+SHIPPED_UNIT = ROOT / "deploy/systemd" / SERVICE
+STORE_DIRECTORY = Path("/var/lib/pigloros")
+# The trust state store is provisioned once per build and never restored.
+TRUST_FILES = frozenset(f"trust-state.db{suffix}" for suffix in ("", "-wal", "-shm", "-journal"))
+DATABASE = "gateway.db"
+ADDRESS = ("127.0.0.1", 8080)
+CLONE_NEWNET = 0x40000000  # linux/sched.h
+RECORD_FORMAT = 1
+
+BUDGETS = (
+    "memory_bytes",
+    "cpu_fuel",
+    "host_calls",
+    "event_count",
+    "output_bytes",
+    "storage_bytes",
+    "execution_steps",
+    "simulation_time_ns",
+)
+MEASURED = tuple(name for name in BUDGETS if name != "cpu_fuel")
+# `DETERMINISTIC_BUDGET_HARD_CAPS_V1` of crates/pos-conformance.
+HARD_CAPS = dict(
+    zip(
+        BUDGETS,
+        (1 << 30, 1_000_000_000, 1_000_000, 1_000_000, 64 << 20, 1 << 30, 1_000_000_000,
+         86_400_000_000_000),
+    )
+)
+MIB = 1 << 20
+ROWS = range(1, 7)
+PAIRS = ((3, 4), (5, 6))
+PRELIMINARY_RUNS = 5
+FINAL_RUNS = 10
+# The slots that every run of both paired rows must agree on.
+PAIR_EQUAL = ("host_calls", "event_count", "execution_steps", "simulation_time_ns")
+
+
+class Refused(Exception):
+    """The run did not start, and nothing was changed."""
+
+
+class RunFailed(Exception):
+    """A started run failed, or a set of records does not pass."""
+
+
+class Host:
+    """The machine under measurement."""
+
+    def __init__(
+        self,
+        store: Path = STORE_DIRECTORY,
+        proc: Path = Path("/proc"),
+        cgroups: Path = Path("/sys/fs/cgroup"),
+    ) -> None:
+        self.store = store
+        self.proc = proc
+        self.cgroups = cgroups
+        self.sleep = time.sleep
+        self.monotonic = time.monotonic
+
+    def systemctl(self, *arguments: str) -> str:
+        return subprocess.run(
+            ["systemctl", *arguments], check=True, capture_output=True, text=True
+        ).stdout
+
+    def properties(self, *names: str) -> dict[str, str]:
+        output = self.systemctl("show", SERVICE, f"--property={','.join(names)}")
+        found = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+        missing = [name for name in names if name not in found]
+        if missing:
+            raise RunFailed(f"systemctl show answered no {', '.join(missing)}")
+        return found
+
+    @contextlib.contextmanager
+    def network_namespace(self, pid: int):
+        """Make sockets in the network namespace of `pid`."""
+        own = os.open(self.proc / "self/ns/net", os.O_RDONLY)
+        try:
+            other = os.open(self.proc / str(pid) / "ns/net", os.O_RDONLY)
+            try:
+                os.setns(other, CLONE_NEWNET)
+                try:
+                    yield
+                finally:
+                    os.setns(own, CLONE_NEWNET)
+            finally:
+                os.close(other)
+        finally:
+            os.close(own)
+
+    def request(
+        self,
+        namespace_pid: int | None,
+        method: str,
+        path: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: float,
+    ) -> tuple[int, bytes]:
+        namespace = (
+            contextlib.nullcontext()
+            if namespace_pid is None
+            else self.network_namespace(namespace_pid)
+        )
+        with namespace:
+            connection = http.client.HTTPConnection(*ADDRESS, timeout=timeout)
+            try:
+                connection.request(method, path, body, headers)
+                response = connection.getresponse()
+                return response.status, response.read()
+            finally:
+                connection.close()
+
+
+def digest(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def regular_files(directory: Path) -> list[Path]:
+    """Every regular file under `directory`; anything else but a directory is refused."""
+
+    def unreadable(error: OSError) -> None:
+        raise error
+
+    found = []
+    for parent, directories, names in os.walk(directory, onerror=unreadable):
+        for name in [*directories, *names]:
+            path = Path(parent, name)
+            mode = path.lstat().st_mode
+            if stat.S_ISREG(mode):
+                found.append(path)
+            elif not stat.S_ISDIR(mode):
+                raise RunFailed(f"{path} is neither a file nor a directory")
+    return sorted(found)
+
+
+def tree_size(directory: Path) -> int:
+    """The total length of the regular files, the trust state store included."""
+    return sum(path.lstat().st_size for path in regular_files(directory))
+
+
+def tree_digest(directory: Path) -> str:
+    """One digest of a store's names and contents, without the trust state store."""
+    total = hashlib.sha256()
+    for path in regular_files(directory):
+        if path.name not in TRUST_FILES:
+            total.update(f"{path.relative_to(directory)}\0{digest(path)}\n".encode())
+    return total.hexdigest()
+
+
+def database_counts(directory: Path) -> tuple[int, int]:
+    """The Event rows of a stopped store, and the Events of its longest Timeline.
+
+    The database is opened read-only on a copy that includes the `-wal` file. A
+    Timeline's length counts the Events it inherits.
+    """
+    with tempfile.TemporaryDirectory() as scratch:
+        for name in (DATABASE, f"{DATABASE}-wal"):
+            if name == DATABASE or (directory / name).exists():
+                shutil.copyfile(directory / name, Path(scratch, name))
+        uri = f"{Path(scratch, DATABASE).as_uri()}?mode=ro"
+        with contextlib.closing(sqlite3.connect(uri, uri=True)) as database:
+            events = database.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+            longest = database.execute(
+                "SELECT MAX(COALESCE(fork_seq, 0) + head_seq) FROM timelines"
+            ).fetchone()[0]
+    if longest is None:
+        raise RunFailed("the store holds no Timeline")
+    return events, longest
+
+
+def check_swap_off(host: Host) -> None:
+    lines = (host.proc / "swaps").read_text(encoding="utf-8").split("\n")
+    if any(line.strip() for line in lines[1:]):
+        raise RunFailed("swap is on")
+
+
+def check_restore(host: Host, prepared: Path, replace_store: bool) -> None:
+    """Refuse anything but replacing the stopped Gateway's own store directory."""
+    if not replace_store:
+        raise Refused(f"restoring replaces {host.store}: pass --replace-store")
+    state = host.properties("ActiveState")["ActiveState"]
+    if state not in ("inactive", "failed"):
+        raise Refused(f"{SERVICE} is {state}: stop it first")
+    store = host.store
+    if store.is_symlink() or not store.is_dir() or Path(os.path.realpath(store)) != store:
+        raise Refused(f"{store} is not a plain directory")
+    source = Path(os.path.realpath(prepared))
+    if source.is_relative_to(store) or store.is_relative_to(source):
+        raise Refused(f"the prepared store must lie outside {store}")
+    files = regular_files(source)
+    if source / DATABASE not in files:
+        raise Refused(f"{prepared} holds no {DATABASE}")
+    if any(path.name in TRUST_FILES for path in files):
+        raise Refused(f"{prepared} holds the trust state store, which is never restored")
+
+
+def restore(host: Host, prepared: Path) -> None:
+    """Replace the store's contents, keeping the trust state store and the owner."""
+    owner = host.store.stat()
+    for entry in host.store.iterdir():
+        if entry.name in TRUST_FILES:
+            continue
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
+    for source in sorted(prepared.rglob("*")):
+        target = host.store / source.relative_to(prepared)
+        if source.is_dir():
+            target.mkdir()
+        else:
+            shutil.copyfile(source, target)
+        shutil.copymode(source, target)
+        os.chown(target, owner.st_uid, owner.st_gid)
+
+
+def check_unit(host: Host, drop_ins: list[Path]) -> dict:
+    """Require the shipped serve unit with exactly the workload's drop-ins.
+
+    Drop-ins of other directories (distribution defaults) are only recorded.
+    """
+    properties = host.properties("FragmentPath", "DropInPaths")
+    installed = [Path(path) for path in properties["DropInPaths"].split()]
+    own = sorted(digest(path) for path in installed if path.parent.name == f"{SERVICE}.d")
+    if digest(Path(properties["FragmentPath"])) != digest(SHIPPED_UNIT):
+        raise Refused(f"the installed {SERVICE} is not the shipped unit")
+    if own != sorted(digest(path) for path in drop_ins):
+        names = ", ".join(str(path) for path in drop_ins)
+        raise Refused(f"the drop-ins of {SERVICE} are not exactly: {names}")
+    return {
+        "unit_sha256": digest(Path(properties["FragmentPath"])),
+        "drop_in_sha256": {str(path): digest(path) for path in installed},
+    }
+
+
+class Service:
+    """The running Gateway, checked against restarts and extra processes."""
+
+    def __init__(self, host: Host, namespaced: bool) -> None:
+        self.host = host
+        self.namespaced = namespaced
+        properties = host.properties("MainPID", "ControlGroup")
+        self.pid = int(properties["MainPID"])
+        if not self.pid:
+            raise RunFailed(f"{SERVICE} has no main process")
+        self.cgroup = host.cgroups / properties["ControlGroup"].lstrip("/")
+
+    def check(self) -> None:
+        """The same main process, never restarted and alone in its cgroup."""
+        properties = self.host.properties("ActiveState", "MainPID", "NRestarts")
+        if properties != {"ActiveState": "active", "MainPID": str(self.pid), "NRestarts": "0"}:
+            raise RunFailed(f"{SERVICE} restarted or stopped during the run: {properties}")
+        processes = (self.cgroup / "cgroup.procs").read_text(encoding="utf-8").split()
+        if processes != [str(self.pid)]:
+            raise RunFailed(f"the service cgroup holds {processes}, not only the main process")
+
+    def request(
+        self, method: str, path: str, headers: dict, body: bytes | None, timeout: float
+    ) -> tuple[int, bytes]:
+        namespace_pid = self.pid if self.namespaced else None
+        return self.host.request(namespace_pid, method, path, headers, body, timeout)
+
+    def await_health(self, timeout: float, interval: float) -> None:
+        deadline = self.host.monotonic() + timeout
+        while True:
+            try:
+                if self.request("GET", "/health", {}, None, timeout)[0] == 200:
+                    return
+            except OSError:
+                pass
+            if self.host.monotonic() >= deadline:
+                raise RunFailed(f"{SERVICE} did not answer /health in {timeout} s")
+            self.host.sleep(interval)
+
+    def peak_memory(self) -> int:
+        status = (self.host.proc / str(self.pid) / "status").read_text(encoding="utf-8")
+        found = re.search(r"^VmHWM:\s+([1-9]\d*) kB$", status, re.MULTILINE)
+        if not found:
+            raise RunFailed("VmHWM is missing from the process status")
+        return int(found.group(1)) * 1024
+
+
+def stop(host: Host) -> None:
+    """Stop the service and require an exit with status 0."""
+    host.systemctl("stop", SERVICE)
+    properties = host.properties("ActiveState", "Result", "ExecMainCode", "ExecMainStatus")
+    clean = {"ActiveState": "inactive", "Result": "success"}
+    # ExecMainCode 1 is CLD_EXITED; a forgotten unit state reads 0 and fails.
+    if properties != {**clean, "ExecMainCode": "1", "ExecMainStatus": "0"}:
+        raise RunFailed(f"{SERVICE} did not stop cleanly: {properties}")
+
+
+def substitute(template, variables: dict):
+    """Fill `${name}`; a string that is only a placeholder keeps the value's type."""
+    if isinstance(template, dict):
+        return {key: substitute(value, variables) for key, value in template.items()}
+    if isinstance(template, list):
+        return [substitute(item, variables) for item in template]
+    if not isinstance(template, str):
+        return template
+    try:
+        whole = re.fullmatch(r"\$\{(\w+)\}", template)
+        if whole:
+            return variables[whole.group(1)]
+        return re.sub(r"\$\{(\w+)\}", lambda match: str(variables[match.group(1)]), template)
+    except KeyError as error:
+        raise RunFailed(f"the workload names no variable {error}") from error
+
+
+def resolve(document, pointer: str):
+    """The value at an RFC 6901 pointer (without `~` escapes)."""
+    value = document
+    try:
+        for part in pointer.split("/")[1:]:
+            value = value[int(part)] if isinstance(value, list) else value[part]
+    except (KeyError, IndexError, ValueError, TypeError) as error:
+        raise RunFailed(f"the response has no {pointer}") from error
+    return value
+
+
+def cbor_item(data: bytes, at: int = 0):
+    """Decode the CBOR item at `at`: the subset an `EXP1` member uses."""
+    major, info = data[at] >> 5, data[at] & 31
+    at += 1
+    if info >= 28:
+        raise RunFailed("unsupported CBOR in the EXP1 member")
+    size = 0 if info < 24 else 1 << (info - 24)
+    argument = int.from_bytes(data[at : at + size], "big") if size else info
+    at += size
+    if major == 0:
+        return argument, at
+    if major in (2, 3):
+        chunk = data[at : at + argument]
+        return (chunk if major == 2 else chunk.decode()), at + argument
+    if major == 4:
+        items = []
+        for _ in range(argument):
+            item, at = cbor_item(data, at)
+            items.append(item)
+        return items, at
+    if major == 7 and argument in (20, 21, 22):
+        return (False, True, None)[argument - 20], at
+    raise RunFailed("unsupported CBOR in the EXP1 member")
+
+
+def ulid_text(identifier: bytes) -> str:
+    number = int.from_bytes(identifier, "big")
+    alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+    return "".join(alphabet[number >> shift & 31] for shift in range(125, -1, -5))
+
+
+def replay_records(member: bytes) -> dict[str, int]:
+    """The `event_count` of each Timeline, if `member` is an `EXP1` member."""
+    if not member.startswith(b"\x86\x64EXP1"):
+        return {}
+    record, _ = cbor_item(member)
+    return {ulid_text(entry[0]): entry[1] for entry in record[4]}
+
+
+def complete_ticks(kind: str, document: dict) -> int:
+    """The Ticks of a finished Fork or ensemble; every member must be complete."""
+    members = [document] if kind == "fork" else resolve(document, "/forks")
+    states = [resolve(member, "/state") for member in members]
+    if not states or set(states) != {"complete"}:
+        raise RunFailed(f"the {kind} members are {states}, not all complete")
+    return resolve(document, "/horizon_ticks") * len(members)
+
+
+class Workload:
+    """One row's requests against a running Gateway, and what they counted."""
+
+    def __init__(self, plan: dict, row: int, service: Service) -> None:
+        self.plan = plan
+        self.service = service
+        self.variables = {**plan.get("variables", {}), **plan["rows"][str(row)]["variables"]}
+        self.interval = plan["poll_interval_ms"] / 1000
+        self.timeout = plan["timeout_ms"] / 1000
+        self.requests = 0
+        self.output_bytes = 0
+        self.ticks = 0
+        self.folded = 0
+        self.replay_entries: dict[str, int] = {}
+
+    def run(self) -> None:
+        for step in self.plan["steps"]:
+            count = step.get("for_each_index")
+            if count is None:
+                self.step(step, self.variables)
+                continue
+            for index in range(self.variables[count]):
+                member = self.step(step, {**self.variables, "index": index})
+                self.replay_entries.update(replay_records(member))
+
+    def send(self, step: dict, variables: dict) -> bytes:
+        headers = substitute(step.get("headers", {}), variables)
+        body = None
+        if "body" in step:
+            headers["content-type"] = "application/json"
+            body = json.dumps(substitute(step["body"], variables)).encode()
+        status, data = self.service.request(
+            step["method"], substitute(step["path"], variables), headers, body, self.timeout
+        )
+        self.service.check()
+        if status != step["status"]:
+            expected = step["status"]
+            raise RunFailed(f"{step['id']}: status {status}, expected {expected}: {data[:500]!r}")
+        return data
+
+    def step(self, step: dict, variables: dict) -> bytes:
+        """Send one request, polling it to its terminal state, and count it once."""
+        data = self.send(step, variables)
+        if "until" in step:
+            deadline = self.service.host.monotonic() + self.timeout
+            terminal = step["until"]["terminal"]
+            while resolve(json.loads(data), step["until"]["pointer"]) not in terminal:
+                if self.service.host.monotonic() >= deadline:
+                    raise RunFailed(f"{step['id']}: no terminal state in {self.timeout} s")
+                self.service.host.sleep(self.interval)
+                data = self.send(step, variables)
+        self.requests += 1
+        self.output_bytes += len(data)
+        if any(key in step for key in ("expect", "capture", "ticks", "replayed_timeline")):
+            self.read(step, json.loads(data))
+        return data
+
+    def read(self, step: dict, document: dict) -> None:
+        for pointer, expected in substitute(step.get("expect", {}), self.variables).items():
+            actual = resolve(document, pointer)
+            if actual != expected:
+                raise RunFailed(f"{step['id']}: {pointer} is {actual!r}, expected {expected!r}")
+        for name, pointer in step.get("capture", {}).items():
+            self.variables[name] = resolve(document, pointer)
+        if "ticks" in step:
+            self.ticks += complete_ticks(step["ticks"], document)
+        if "replayed_timeline" in step:
+            outcome = (resolve(document, "/state"), resolve(document, "/verification_outcome"))
+            if outcome != ("complete", "verified-exact"):
+                raise RunFailed(f"{step['id']}: the Replay ended {outcome}")
+            timeline = substitute(step["replayed_timeline"], self.variables)
+            if timeline not in self.replay_entries:
+                raise RunFailed(f"{step['id']}: the EXP1 member has no Timeline {timeline}")
+            self.folded += self.replay_entries[timeline]
+
+    def values(self, row: int) -> dict[str, int]:
+        """The values the client counts (slots 4, 6 and 7)."""
+        steps = self.requests if row <= 2 else self.folded if row <= 4 else self.ticks
+        nanoseconds = 0
+        if row >= 5:
+            tick_ms = self.variables.get("tick_duration_ms")
+            if tick_ms is None:
+                raise RunFailed("the workload captured no tick_duration_ms")
+            nanoseconds = self.ticks * tick_ms * 1_000_000
+        return {
+            "output_bytes": self.output_bytes,
+            "execution_steps": steps,
+            "simulation_time_ns": nanoseconds,
+        }
+
+
+def measure(host: Host, plan: dict, row: int, prepared: Path, record: dict) -> None:
+    """Restore, start, run the workload, stop and read every value into `record`."""
+    values = record["values"]
+    restore(host, prepared)
+    record["identity"]["store_sha256"] = tree_digest(host.store)
+    if record["identity"]["store_sha256"] != tree_digest(prepared):
+        raise RunFailed("the restored store differs from the prepared store")
+    host.systemctl("start", SERVICE)
+    service = Service(host, namespaced=row % 2 == 0)
+    record["identity"]["binary_sha256"] = digest(host.proc / str(service.pid) / "exe")
+    workload = Workload(plan, row, service)
+    service.await_health(workload.timeout, workload.interval)
+    service.check()
+    workload.run()
+    values.update(workload.values(row))
+    check_swap_off(host)
+    values["memory_bytes"] = service.peak_memory()
+    service.check()
+    stop(host)
+    values["storage_bytes"] = tree_size(host.store)
+    after, values["largest_timeline_events"] = database_counts(host.store)
+    events = after - database_counts(prepared)[0]
+    if events < 0:
+        raise RunFailed("the store lost Events during the run")
+    values["event_count"] = events
+    # Every cgroup check passed and no community Plugin host is linked.
+    values["host_calls"] = 0
+
+
+def write_record(out, record: dict) -> None:
+    out.seek(0)
+    out.truncate()
+    json.dump(record, out, indent=2)
+    out.write("\n")
+    out.flush()
+
+
+def run(
+    host: Host, list_path: Path, row: int, prepared: Path, records: Path, replace_store: bool
+) -> dict:
+    """One run. Refusals raise before anything changes; a started run is recorded."""
+    plan = json.loads(list_path.read_text(encoding="utf-8"))
+    if str(row) not in plan["rows"]:
+        raise Refused(f"{list_path} holds no row {row}")
+    drop_ins = [list_path.parent / name for name in plan["rows"][str(row)]["drop_ins"]]
+    try:
+        check_swap_off(host)
+        identity = check_unit(host, drop_ins)
+        check_restore(host, prepared, replace_store)
+    except RunFailed as error:
+        raise Refused(str(error)) from error
+    if Path(os.path.realpath(records)).is_relative_to(host.store):
+        raise Refused(f"the records directory must lie outside {host.store}")
+    identity["workload_sha256"] = digest(list_path)
+    identity["setup_script_sha256"] = digest(list_path.parent / plan["setup_script"])
+    records.mkdir(parents=True, exist_ok=True)
+    started = datetime.now(timezone.utc)
+    record = {
+        "format": RECORD_FORMAT,
+        "row": row,
+        "started_at": started.isoformat(),
+        "status": "failed",
+        "failure": "interrupted",
+        "identity": identity,
+        "claimed_maxima": plan.get("claimed_maxima", {}),
+        "values": dict.fromkeys((*MEASURED, "largest_timeline_events")),
+    }
+    target = records / f"row{row}-{started:%Y%m%dT%H%M%S.%fZ}.json"
+    with target.open("x", encoding="utf-8") as out:
+        # Written before the run too, so a killed tool still leaves a failed record.
+        write_record(out, record)
+        try:
+            measure(host, plan, row, prepared, record)
+            record["status"], record["failure"] = "passed", None
+        except Exception as error:  # every failure of a started run is recorded
+            record["failure"] = f"{type(error).__name__}: {error}"
+        finally:
+            if record["status"] != "passed":
+                try:
+                    host.systemctl("stop", SERVICE)
+                except (OSError, subprocess.CalledProcessError) as error:
+                    record["failure"] += f"; the service was not stopped: {error}"
+            write_record(out, record)
+    return record
+
+
+def round_up_mib(value: int) -> int:
+    return -(-value // MIB) * MIB
+
+
+def ceiling(budget: str, row: int, records: list[dict]) -> int:
+    """The ceiling of one budget from the runs of one row or pair."""
+    if budget == "cpu_fuel":
+        return HARD_CAPS[budget]
+    highest = max(record["values"][budget] for record in records)
+    if budget in ("memory_bytes", "output_bytes", "storage_bytes"):
+        highest = round_up_mib(2 * highest)
+    elif budget in ("event_count", "execution_steps") and row <= 2:
+        highest *= 2
+    elif budget == "event_count" and row >= 5:
+        longest = max(record["values"]["largest_timeline_events"] for record in records)
+        highest = max(highest, longest)
+    # A measured host_calls of 0 and every other 0 become 1: the format refuses 0.
+    return max(highest, 1)
+
+
+def same(records: list[dict], read, what: str) -> list[str]:
+    found = {json.dumps(read(record), sort_keys=True) for record in records}
+    return [f"{what} differs between runs: {sorted(found)}"] if len(found) > 1 else []
+
+
+def set_problems(records: list[dict], runs: int) -> list[str]:
+    """Why a set of records does not pass, apart from its ceilings."""
+    problems = []
+    for record in records:
+        name = f"row {record['row']} run of {record['started_at']}"
+        if record["format"] != RECORD_FORMAT or record["row"] not in ROWS:
+            problems.append(f"{name}: unknown record format or row")
+        if record["status"] != "passed":
+            problems.append(f"{name}: failed: {record['failure']}")
+        needed = (*MEASURED, "largest_timeline_events")
+        unread = [key for key in needed if not isinstance(record["values"].get(key), int)]
+        if unread:
+            problems.append(f"{name}: unread values: {', '.join(unread)}")
+        elif record["values"]["host_calls"] != 0:
+            problems.append(f"{name}: host_calls is not 0")
+    if problems:
+        return problems
+    problems += same(records, lambda r: r["identity"]["binary_sha256"], "binary_sha256")
+    by_row = {row: [r for r in records if r["row"] == row] for row in ROWS}
+    for row, group in by_row.items():
+        if group and len(group) != runs:
+            problems.append(f"row {row} has {len(group)} runs, not {runs}")
+        for key in ("workload_sha256", "unit_sha256", "drop_in_sha256", "store_sha256"):
+            problems += same(group, lambda r, key=key: r["identity"][key], f"row {row} {key}")
+    for first, second in PAIRS:
+        both = by_row[first] + by_row[second]
+        if not both:
+            continue
+        pair = f"rows {first} and {second}"
+        if not (by_row[first] and by_row[second]):
+            problems.append(f"{pair} are a pair: both are needed")
+        for key in ("workload_sha256", "setup_script_sha256"):
+            problems += same(both, lambda r, key=key: r["identity"][key], f"{pair} {key}")
+        for key in PAIR_EQUAL:
+            problems += same(both, lambda r, key=key: r["values"][key], f"{pair} {key}")
+    return problems
+
+
+def summarize(records: list[dict], ceilings: dict | None = None) -> dict:
+    """Choose the ceilings of a preliminary set, or judge a final set against them."""
+    if not records:
+        raise RunFailed("no records")
+    problems = set_problems(records, PRELIMINARY_RUNS if ceilings is None else FINAL_RUNS)
+    if problems:
+        raise RunFailed("\n".join(problems))
+    chosen = ceilings
+    if ceilings is None:
+        chosen = {"ceilings": {}}
+        for row in sorted({record["row"] for record in records}):
+            group_rows = next((pair for pair in PAIRS if row in pair), (row,))
+            group = [record for record in records if record["row"] in group_rows]
+            chosen["ceilings"][str(row)] = {name: ceiling(name, row, group) for name in BUDGETS}
+    for first, second in PAIRS:
+        pair = [chosen["ceilings"].get(str(row)) for row in (first, second)]
+        if None not in pair and pair[0] != pair[1]:
+            problems.append(f"rows {first} and {second} must have equal ceilings")
+    for row in sorted({record["row"] for record in records}):
+        limits = chosen["ceilings"].get(str(row))
+        if limits is None:
+            problems.append(f"no ceilings for row {row}")
+            continue
+        for name in BUDGETS:
+            if not 1 <= limits[name] <= HARD_CAPS[name]:
+                problems.append(
+                    f"row {row} {name} ceiling {limits[name]} is outside 1..{HARD_CAPS[name]}:"
+                    " reduce the workload and the claim"
+                )
+        if limits["cpu_fuel"] != HARD_CAPS["cpu_fuel"]:
+            problems.append(f"row {row} cpu_fuel must be {HARD_CAPS['cpu_fuel']}")
+        for record in records:
+            if record["row"] != row:
+                continue
+            problems.extend(
+                f"row {row} run of {record['started_at']}: {name} {record['values'][name]}"
+                f" is above the ceiling {limits[name]}"
+                for name in MEASURED
+                if record["values"][name] > limits[name]
+            )
+    if problems:
+        raise RunFailed("\n".join(problems))
+    return chosen
+
+
+def parse_arguments(arguments: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    commands = parser.add_subparsers(dest="command", required=True)
+    one = commands.add_parser("run", help="one run of one row, as root on its VM")
+    one.add_argument("--list", type=Path, required=True, help="the workload list")
+    one.add_argument("--row", type=int, required=True, choices=ROWS)
+    one.add_argument("--prepared", type=Path, required=True, help="the prepared store")
+    one.add_argument("--records", type=Path, required=True, help="where the record goes")
+    one.add_argument(
+        "--replace-store", action="store_true", help=f"allow replacing {STORE_DIRECTORY}"
+    )
+    summary = commands.add_parser("summarize", help="choose ceilings, or judge a final set")
+    summary.add_argument("--ceilings", type=Path, help="judge 10 runs per row against these")
+    summary.add_argument("records", type=Path, nargs="+")
+    return parser.parse_args(arguments)
+
+
+def load(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def main(arguments: list[str], host: Host | None = None) -> int:
+    options = parse_arguments(arguments)
+    try:
+        if options.command == "run":
+            record = run(
+                host or Host(),
+                options.list,
+                options.row,
+                options.prepared,
+                options.records,
+                options.replace_store,
+            )
+            print(f"row {record['row']}: {record['status']} {record['failure'] or ''}".rstrip())
+            return 0 if record["status"] == "passed" else 1
+        ceilings = load(options.ceilings) if options.ceilings else None
+        print(json.dumps(summarize([load(path) for path in options.records], ceilings), indent=2))
+        return 0
+    except Refused as error:
+        print(f"refused: {error}", file=sys.stderr)
+        return 2
+    except RunFailed as error:
+        print(error, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

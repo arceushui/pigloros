@@ -405,6 +405,10 @@ PREFLIGHT_POLICY_STEPS = {
             "run": "python scripts/test_air_gapped_seccomp_exec.py",
         },
         {
+            "name": "Test the EPF1 budget measurement tool",
+            "run": "python scripts/test_epf1_budget_tool.py",
+        },
+        {
             "name": "Check current community Plugin adapter documentation",
             "run": (
                 "python scripts/check_plugin_adapter_docs.py\n"
@@ -486,6 +490,13 @@ PREFLIGHT_POLICY_STEPS = {
             "run": (
                 "python scripts/check_hand_built_credentials_feature.py\n"
                 "python scripts/test_check_hand_built_credentials_feature.py\n"
+            ),
+        },
+        {
+            "name": "Check Gateway host-call confinement policy",
+            "run": (
+                "python scripts/check_gateway_host_calls.py\n"
+                "python scripts/test_check_gateway_host_calls.py\n"
             ),
         },
         {

@@ -1,0 +1,476 @@
+{
+  "name": "live",
+  "setup_script": "setup-store.sh",
+  "poll_interval_ms": 100,
+  "timeout_ms": 30000,
+  "claimed_maxima": {
+    "timeline_events": 4
+  },
+  "rows": {
+    "1": {
+      "drop_ins": [
+        "drop-ins/local.conf"
+      ],
+      "variables": {
+        "profile": "live-local-v1"
+      }
+    },
+    "2": {
+      "drop_ins": [
+        "drop-ins/air-gapped.conf"
+      ],
+      "variables": {
+        "profile": "live-air-gapped-v1"
+      }
+    }
+  },
+  "variables": {
+    "actor": "01JC0GATEWAYF1XTVREACT0R00",
+    "society": "01JC0GATEWAYW90S0C1ETY0001",
+    "body": "01JC0GATEWAYF1XTVREB0DY000",
+    "governance": "01JC0GATEWAYW90G0VERN00001"
+  },
+  "steps": [
+    {
+      "id": "session",
+      "method": "GET",
+      "path": "/v1/session",
+      "headers": {
+        "x-piglor-actor-entity": "${actor}"
+      },
+      "status": 200,
+      "expect": {
+        "/consents/0/state": "granted"
+      },
+      "capture": {
+        "consent": "/consents/0/consent_ref"
+      }
+    },
+    {
+      "id": "timeline",
+      "method": "POST",
+      "path": "/v1/timelines",
+      "headers": {
+        "x-piglor-actor-entity": "${actor}"
+      },
+      "body": {
+        "name": "epf1-live"
+      },
+      "status": 201,
+      "capture": {
+        "timeline": "/id"
+      }
+    },
+    {
+      "id": "action-1",
+      "method": "POST",
+      "path": "/v1/timelines/${timeline}/actions",
+      "headers": {
+        "Idempotency-Key": "epf1-action-1"
+      },
+      "body": {
+        "entity_id": "${actor}",
+        "capability": "world.action.v1.submit",
+        "payload": {
+          "actor_entity_id": "${actor}",
+          "body_entity_id": "${body}",
+          "action_kind": "impulse",
+          "params": [
+            0.5,
+            0.25
+          ],
+          "action_scope": 0,
+          "catalogue_version": 1,
+          "tick": 1
+        }
+      },
+      "status": 201
+    },
+    {
+      "id": "action-2",
+      "method": "POST",
+      "path": "/v1/timelines/${timeline}/actions",
+      "headers": {
+        "Idempotency-Key": "epf1-action-2"
+      },
+      "body": {
+        "entity_id": "${actor}",
+        "capability": "world.action.v1.submit",
+        "payload": {
+          "actor_entity_id": "${actor}",
+          "body_entity_id": "${body}",
+          "action_kind": "target_velocity",
+          "params": [
+            0.25,
+            0.5
+          ],
+          "action_scope": 0,
+          "catalogue_version": 1,
+          "tick": 2
+        }
+      },
+      "status": 201
+    },
+    {
+      "id": "signal-1",
+      "method": "POST",
+      "path": "/v1/timelines/${timeline}/signals",
+      "headers": {
+        "x-piglor-actor-entity": "${actor}"
+      },
+      "body": {
+        "entity_id": "${actor}",
+        "dimension": "trust",
+        "value": 0.5
+      },
+      "status": 201
+    },
+    {
+      "id": "signal-2",
+      "method": "POST",
+      "path": "/v1/timelines/${timeline}/signals",
+      "headers": {
+        "x-piglor-actor-entity": "${actor}"
+      },
+      "body": {
+        "entity_id": "${actor}",
+        "dimension": "opinion",
+        "value": -0.25
+      },
+      "status": 201
+    },
+    {
+      "id": "events",
+      "method": "GET",
+      "path": "/v1/timelines/${timeline}/events",
+      "headers": {
+        "x-piglor-actor-entity": "${actor}"
+      },
+      "status": 200,
+      "expect": {
+        "/next_from_seq": null
+      }
+    },
+    {
+      "id": "projection",
+      "method": "GET",
+      "path": "/v1/timelines/${timeline}/projection",
+      "headers": {
+        "x-piglor-actor-entity": "${actor}"
+      },
+      "status": 200
+    },
+    {
+      "id": "preference",
+      "method": "POST",
+      "path": "/v1/preferences",
+      "headers": {
+        "x-piglor-actor-entity": "${actor}",
+        "Idempotency-Key": "epf1-preference"
+      },
+      "body": {
+        "schema_version": 1,
+        "weights": [
+          {
+            "dimension": "nature",
+            "weight_micro": 800000
+          },
+          {
+            "dimension": "cost",
+            "weight_micro": -400000
+          }
+        ]
+      },
+      "status": 201,
+      "capture": {
+        "preference": "/id",
+        "preference_digest": "/digest"
+      }
+    },
+    {
+      "id": "option-spec",
+      "method": "POST",
+      "path": "/v1/option-specs",
+      "headers": {
+        "x-piglor-actor-entity": "${actor}",
+        "Idempotency-Key": "epf1-option-spec"
+      },
+      "body": {
+        "schema_version": 1,
+        "options": [
+          {
+            "key": "coast",
+            "label": "Move to the coast",
+            "tags": [
+              "nature",
+              "quiet"
+            ],
+            "lean_hint_micro": 200000
+          },
+          {
+            "key": "city",
+            "label": "Stay in the city",
+            "tags": [
+              "cost",
+              "culture"
+            ],
+            "coordinates": {
+              "x_micro": 1500000,
+              "z_micro": -2000000
+            }
+          }
+        ]
+      },
+      "status": 201,
+      "capture": {
+        "option_spec": "/id",
+        "option_spec_digest": "/digest"
+      }
+    },
+    {
+      "id": "room",
+      "method": "POST",
+      "path": "/v1/scenario-rooms",
+      "headers": {
+        "x-piglor-actor-entity": "${actor}",
+        "Idempotency-Key": "epf1-room"
+      },
+      "body": {
+        "descriptor": {
+          "schema_version": 1,
+          "tick_duration_ms": 100,
+          "max_ticks": 600,
+          "scheduler_seed": "0404040404040404040404040404040404040404040404040404040404040404",
+          "scheduler_policy": 0,
+          "intervention_policy": 1,
+          "plugins": [
+            {
+              "plugin_id": "gateway-world-actions",
+              "version": "0.1.0"
+            },
+            {
+              "plugin_id": "society-area-a",
+              "version": "0.1.0"
+            },
+            {
+              "plugin_id": "society-area-b",
+              "version": "0.1.0"
+            },
+            {
+              "plugin_id": "society-area-c",
+              "version": "0.1.0"
+            }
+          ],
+          "rules": [],
+          "participants": [
+            {
+              "entity_id": "${actor}",
+              "kind": "persona"
+            },
+            {
+              "entity_id": "${society}",
+              "kind": "society"
+            }
+          ],
+          "initial_conditions": [],
+          "governance_ref": "${governance}",
+          "privacy_export_ref": "${consent}"
+        }
+      },
+      "status": 201,
+      "capture": {
+        "room": "/id",
+        "room_revision": "/revision",
+        "room_digest": "/provenance/digest",
+        "tick_duration_ms": "/descriptor/tick_duration_ms"
+      }
+    },
+    {
+      "id": "room-revision",
+      "method": "POST",
+      "path": "/v1/scenario-rooms/${room}/revisions",
+      "headers": {
+        "x-piglor-actor-entity": "${actor}",
+        "Idempotency-Key": "epf1-room-revision"
+      },
+      "body": {
+        "parent_revision": 1,
+        "descriptor": {
+          "schema_version": 1,
+          "tick_duration_ms": 100,
+          "max_ticks": 600,
+          "scheduler_seed": "0505050505050505050505050505050505050505050505050505050505050505",
+          "scheduler_policy": 0,
+          "intervention_policy": 1,
+          "plugins": [
+            {
+              "plugin_id": "gateway-world-actions",
+              "version": "0.1.0"
+            },
+            {
+              "plugin_id": "society-area-a",
+              "version": "0.1.0"
+            },
+            {
+              "plugin_id": "society-area-b",
+              "version": "0.1.0"
+            },
+            {
+              "plugin_id": "society-area-c",
+              "version": "0.1.0"
+            }
+          ],
+          "rules": [],
+          "participants": [
+            {
+              "entity_id": "${actor}",
+              "kind": "persona"
+            },
+            {
+              "entity_id": "${society}",
+              "kind": "society"
+            }
+          ],
+          "initial_conditions": [],
+          "governance_ref": "${governance}",
+          "privacy_export_ref": "${consent}"
+        }
+      },
+      "status": 201,
+      "capture": {
+        "room_revision": "/revision",
+        "room_digest": "/provenance/digest"
+      }
+    },
+    {
+      "id": "preview",
+      "method": "POST",
+      "path": "/v1/decision-previews",
+      "headers": {
+        "x-piglor-actor-entity": "${actor}",
+        "Idempotency-Key": "epf1-preview"
+      },
+      "body": {
+        "schema_version": 1,
+        "scenario_room": {
+          "id": "${room}",
+          "revision": "${room_revision}",
+          "digest": "${room_digest}"
+        },
+        "preference": {
+          "id": "${preference}",
+          "revision": 1,
+          "digest": "${preference_digest}"
+        },
+        "option_spec": {
+          "id": "${option_spec}",
+          "revision": 1,
+          "digest": "${option_spec_digest}"
+        },
+        "profile_id": "${profile}"
+      },
+      "status": 202,
+      "capture": {
+        "preview": "/operation_id"
+      }
+    },
+    {
+      "id": "preview-committed",
+      "method": "GET",
+      "path": "/v1/decision-previews/${preview}",
+      "headers": {
+        "x-piglor-actor-entity": "${actor}"
+      },
+      "status": 200,
+      "until": {
+        "pointer": "/state",
+        "terminal": [
+          "committed",
+          "failed",
+          "degraded"
+        ]
+      },
+      "expect": {
+        "/state": "committed"
+      }
+    },
+    {
+      "id": "simulated-action",
+      "method": "POST",
+      "path": "/v1/decision-previews/${preview}/actions",
+      "headers": {
+        "Idempotency-Key": "epf1-simulated-action"
+      },
+      "body": {
+        "entity_id": "${actor}",
+        "event_type": "world.action.v1",
+        "capability": "world.action.v1.submit",
+        "payload": {
+          "actor_entity_id": "${actor}",
+          "body_entity_id": "${body}",
+          "action_kind": "impulse",
+          "params": [
+            0.5,
+            0.25
+          ],
+          "action_scope": 0,
+          "catalogue_version": 1,
+          "tick": 1
+        },
+        "observed_seq": 0
+      },
+      "status": 201,
+      "capture": {
+        "factual_timeline": "/timeline_id",
+        "factual_seq": "/seq"
+      }
+    },
+    {
+      "id": "export",
+      "method": "POST",
+      "path": "/v1/me/exports",
+      "headers": {
+        "x-piglor-actor-entity": "${actor}",
+        "Idempotency-Key": "epf1-export"
+      },
+      "body": {
+        "schema_version": 1,
+        "include": [
+          "events",
+          "revisions"
+        ],
+        "external_copy_acknowledged": true
+      },
+      "status": 202,
+      "capture": {
+        "export": "/operation_id"
+      }
+    },
+    {
+      "id": "export-page",
+      "method": "GET",
+      "path": "/v1/me/exports/${export}",
+      "headers": {
+        "x-piglor-actor-entity": "${actor}"
+      },
+      "status": 200,
+      "expect": {
+        "/state": "exported",
+        "/next_cursor": null
+      },
+      "capture": {
+        "member_count": "/member_count"
+      }
+    },
+    {
+      "id": "export-member",
+      "method": "GET",
+      "path": "/v1/me/exports/${export}/members/${index}",
+      "headers": {
+        "x-piglor-actor-entity": "${actor}"
+      },
+      "status": 200,
+      "for_each_index": "member_count"
+    }
+  ]
+}
