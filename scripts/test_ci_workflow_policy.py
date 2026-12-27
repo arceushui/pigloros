@@ -3216,11 +3216,13 @@ class CiWorkflowPolicyTests(unittest.TestCase):
     def test_core_workers_reclaim_sdk_headroom_before_cache_and_build(self) -> None:
         workflow = load_workflow(CI_WORKFLOW_PATH)
         assert_core_sdk_headroom(workflow)
-        program = workflow["jobs"]["test-shard"]["steps"][1]["run"]
-        result = subprocess.run(
-            ["bash", "-n"], input=program, text=True, capture_output=True, check=False
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
+        for job_name in ("test-shard", "coverage"):
+            with self.subTest(job=job_name):
+                program = workflow["jobs"][job_name]["steps"][1]["run"]
+                result = subprocess.run(
+                    ["bash", "-n"], input=program, text=True, capture_output=True, check=False
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_core_headroom_rejects_missing_duplicate_or_late_setup(self) -> None:
         for job_name in ("test-shard", "coverage"):
