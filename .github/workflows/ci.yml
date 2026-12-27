@@ -6,7 +6,9 @@
 #   test         — cargo nextest --all-features in 3 shards + doctests (no ignored
 #                  or unrun test)
 #   clippy       — pedantic + -D warnings; also the all-features, all-targets
-#                  type check
+#                  type check, and the separate fuzz workspace
+#   lockfiles    — Cargo would change neither Cargo.lock nor fuzz/Cargo.lock
+#                  (pinned-dependencies job)
 #   coverage     — lines ≥99%, regions ≥99%
 #   cargo-crap   — no CRAP regressions; new functions score ≤30
 #   audit        — cargo-audit (CVE advisories)
@@ -1040,6 +1042,15 @@ jobs:
           read -ra packages <<<"${CARGO_PACKAGES}"
           cargo clippy "${packages[@]}" --all-features --all-targets --locked -- \
             -D warnings -W clippy::pedantic
+      # The fuzz workspace is separate and depends on workspace crates, so every
+      # Rust change lints it, whatever the package scope. It shares the
+      # workspace target directory to reuse the cached dependencies.
+      - name: cargo clippy (fuzz workspace, pedantic, deny warnings)
+        env:
+          CARGO_TARGET_DIR: target
+        run: >
+          cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked --no-deps
+          -- -D warnings -W clippy::pedantic
       # Library and binary targets only: the shim's test targets depend on
       # pos-crypto, whose C build cannot target MSVC from this Linux runner.
       # The native owner-bridge-windows job lints every target with these flags.
@@ -2245,6 +2256,9 @@ jobs:
         run: python scripts/test_agent_edit_guard.py
       - name: Test the pre-commit lockfile check
         run: python scripts/test_pre_commit_lockfile.py
+      # A commit may skip the pre-commit hook, so its check runs here too.
+      - name: Check that Cargo would change neither lockfile
+        run: bash scripts/check_staged_lockfiles.sh "" fuzz/
       - name: Test that no workflow lets rustup install on its own
         run: python scripts/test_rustup_auto_install_policy.py
       - name: Test provider conformance judge
