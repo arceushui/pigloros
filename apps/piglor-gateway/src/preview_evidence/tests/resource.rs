@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use axum::{body::Body, http::Request, http::StatusCode, Router};
-use pos_conformance::{counterfactual::plan::FrozenArtifactDescriptorV1, UnknownEdgePolicyV1};
+use pos_conformance::{
+    counterfactual::plan::FrozenArtifactDescriptorV1, ReplayClaimV1, UnknownEdgePolicyV1,
+};
 use pos_core::{Capability, EntityId, Hash, Kind, Plugin, PluginId, TimelineId};
 use pos_plugin_society::{SocietyArea, SocietyAreaDriver, SocietyAreaPlugin};
 use pos_runtime::{
@@ -554,7 +556,7 @@ async fn another_composition_of_the_installed_plugins_hides_what_they_may_write(
 }
 
 /// The `lab` reading with the installed composition `installed`.
-fn installed_app(lab: &LabV1, installed: InstalledAdmissionV1) -> Router {
+pub(super) fn installed_app(lab: &LabV1, installed: InstalledAdmissionV1) -> Router {
     lab.changed(|gateway| {
         let port = Arc::new(Installed(installed));
         *gateway = gateway.clone().with_admission_inputs_for_test(port, true);
@@ -693,6 +695,23 @@ async fn another_installed_unknown_edge_policy_still_reads_the_forks() -> TestRe
     let lab = lab(PlanV1::default()).await?;
     let mut installed = lab.installed.clone();
     installed.bindings.unknown_edge_policy = UnknownEdgePolicyV1::Reject;
+    let app = installed_app(&lab, installed);
+    let answer = read_on(&app, &lab.uri()).await?;
+    assert_eq!(answer["availability"]["withheld"], json!([]));
+    assert_eq!(list(&answer["reactions"]).len(), 60);
+    assert_eq!(answer["claims"]["replay_claim"], "exact");
+    drop(lab);
+    Ok(())
+}
+
+/// The read takes the Tick of the parent cut and the Replay claim from the
+/// Fork's records.
+#[tokio::test]
+async fn another_installed_cut_tick_and_replay_claim_still_read_the_forks() -> TestResult {
+    let lab = lab(PlanV1::default()).await?;
+    let mut installed = lab.installed.clone();
+    installed.bindings.parent_cut_tick = u64::MAX;
+    installed.bindings.replay_claim = ReplayClaimV1::StructuralOnly;
     let app = installed_app(&lab, installed);
     let answer = read_on(&app, &lab.uri()).await?;
     assert_eq!(answer["availability"]["withheld"], json!([]));

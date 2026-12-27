@@ -1,5 +1,7 @@
 //! The pages of one read, and the cursors of a read that no longer holds.
 
+use std::sync::atomic::Ordering;
+
 use axum::{http::StatusCode, Router};
 use pos_core::{
     counterfactual_store::test_fixtures::{
@@ -12,9 +14,13 @@ use pos_core::{
 use pos_runtime::CounterfactualHostPortsV1;
 use serde_json::Value;
 
-use super::lab::{
-    fork_timeline, knowledge, lab, list, on_host, reactions, read_on, refusal_on, refused, LabV1,
-    PlanV1, TestResult,
+use super::{
+    lab::{
+        fork_timeline, knowledge, lab, list, on_host, reactions, read_on, refusal_on, refused,
+        LabV1, PlanV1, TestResult,
+    },
+    refusals::{changed_between_commands, gated_after},
+    resource::installed_app,
 };
 
 #[tokio::test]
@@ -168,18 +174,21 @@ async fn a_cursor_is_stale_once_the_store_is_redacted() -> TestResult {
     Ok(())
 }
 
-/// The second Fork's nodes are on no first page, so only the check of the
-/// Fork generations sees the change.
-#[tokio::test]
-async fn a_fork_that_has_a_later_generation_is_a_mixed_generation() -> TestResult {
-    let lab = lab(PlanV1::default()).await?;
-    let first = lab.read(&lab.uri()).await?;
-    let next = first["next_cursor"].as_str().ok_or("a reaction cursor")?;
+/// What a read refuses once the store holds a Fork at another generation
+/// than its result records.
+fn mixed_generation() -> (StatusCode, Value, Value) {
+    refused(StatusCode::CONFLICT, "mixed-fork-generation", false)
+}
+
+/// Commit a later generation on the Fork of `member`, which `answer` lists.
+/// Nothing in this server commits again on a Fork that has its result, so this
+/// stands for an outside change of its store.
+async fn commit_again(lab: &LabV1, answer: &Value, member: u8) -> TestResult {
     let at = ForkGenerationV1 {
-        fork: fork_timeline(&lab, 1)?,
-        generation: first["forks"][1]["fork_generation"]
+        fork: fork_timeline(lab, member)?,
+        generation: answer["forks"][usize::from(member)]["fork_generation"]
             .as_u64()
-            .ok_or("the second Fork has a generation")?,
+            .ok_or("the Fork has a generation")?,
     };
     on_host(&lab.gateway, move |host| {
         host.command_sender()
@@ -188,11 +197,57 @@ async fn a_fork_that_has_a_later_generation_is_a_mixed_generation() -> TestResul
             })
             .map_err(|error| format!("{error:?}"))?
     })
-    .await?;
-    let stale = refused(StatusCode::CONFLICT, "mixed-fork-generation", false);
+    .await
+}
+
+#[tokio::test]
+async fn a_fork_that_has_a_later_generation_is_a_mixed_generation() -> TestResult {
+    let lab = lab(PlanV1::default()).await?;
+    let first = lab.read(&lab.uri()).await?;
+    let next = first["next_cursor"].as_str().ok_or("a reaction cursor")?;
+    commit_again(&lab, &first, 1).await?;
     for uri in [format!("{}&cursor={next}", lab.uri()), lab.uri()] {
-        assert_eq!(refusal_on(&lab.app, &uri).await?, stale, "{uri}");
+        let answer = refusal_on(&lab.app, &uri).await?;
+        assert_eq!(answer, mixed_generation(), "{uri}");
     }
+    drop(lab);
+    Ok(())
+}
+
+/// No Fork is read when its profile is not installed, so only the check of the
+/// recorded generations can refuse the first page.
+#[tokio::test]
+async fn an_unchecked_fork_that_has_a_later_generation_is_a_mixed_generation() -> TestResult {
+    let lab = lab(PlanV1::default()).await?;
+    let mut other = lab.installed.clone();
+    other.bindings.execution_profile.profile_digest = [0x55; 32];
+    let app = installed_app(&lab, other);
+    let first = read_on(&app, &lab.uri()).await?;
+    commit_again(&lab, &first, 1).await?;
+    let answer = refusal_on(&app, &lab.uri()).await?;
+    assert_eq!(answer, mixed_generation());
+    drop(lab);
+    Ok(())
+}
+
+/// The store commands of the second round of checks: the preview, the claim
+/// and the pins.
+const SECOND_ROUND: usize = 3;
+
+/// Every Fork read has passed when the generation changes, so only the last
+/// check of the recorded generations can refuse the page.
+#[tokio::test]
+async fn a_generation_committed_after_the_forks_were_read_is_a_mixed_generation() -> TestResult {
+    let lab = lab(PlanV1::default()).await?;
+    let uri = lab.uri();
+    // A gate that holds nothing counts the store commands of one read.
+    let (gate, app) = gated_after(&lab, usize::MAX);
+    let first = read_on(&app, &uri).await?;
+    let commands = (usize::MAX - 1).saturating_sub(gate.pass.load(Ordering::SeqCst));
+    let (gate, app) = gated_after(&lab, commands.saturating_sub(SECOND_ROUND));
+    let change = commit_again(&lab, &first, 0);
+    let answer = changed_between_commands(&gate, refusal_on(&app, &uri), change).await?;
+    assert_eq!(answer, mixed_generation());
     drop(lab);
     Ok(())
 }
