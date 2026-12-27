@@ -1,6 +1,7 @@
 //! The evidence of a preview whose room runs the three society areas, over the
 //! served route. The mapping functions are tested in [`unit`].
 
+mod failures;
 mod lab;
 mod paging;
 mod plan;

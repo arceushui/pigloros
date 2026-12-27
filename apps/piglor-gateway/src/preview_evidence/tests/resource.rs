@@ -15,8 +15,12 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 use ulid::Ulid;
 
-use super::lab::{
-    fork_timeline, knowledge, lab, list, profile_of, reactions, read_on, LabV1, PlanV1, TestResult,
+use super::{
+    super::provenance::{generations_digest, ForkLineV1},
+    lab::{
+        fork_timeline, knowledge, lab, list, profile_of, reactions, read_on, LabV1, PlanV1,
+        TestResult,
+    },
 };
 use crate::{
     counterfactual_routes::tests::Installed,
@@ -163,6 +167,19 @@ fn assert_knowledge(lab: &LabV1, entries: &[Value]) {
     assert_eq!(entries[1]["changes_total"], 0);
 }
 
+/// The digest of the Fork generations `answer` lists.
+fn generations_of(answer: &Value) -> String {
+    let lines: Vec<_> = list(&answer["forks"])
+        .iter()
+        .map(|fork| ForkLineV1 {
+            state: "complete",
+            fork_generation: fork["fork_generation"].as_u64(),
+            result: None,
+        })
+        .collect();
+    generations_digest(&lines)
+}
+
 #[tokio::test]
 async fn the_ensemble_evidence_lists_reactions_knowledge_and_plugins() -> TestResult {
     let lab = lab(PlanV1::default()).await?;
@@ -170,9 +187,17 @@ async fn the_ensemble_evidence_lists_reactions_knowledge_and_plugins() -> TestRe
     assert_members(&lab, &answer);
     assert_forks(&answer, [("complete", true), ("complete", true)]);
     assert_plugins(&answer);
-    // A page ends with its Fork.
+    // A page ends with its Fork, and the second Fork's page is the last.
     assert_eq!(list(&answer["reactions"]).len(), 60);
-    assert!(answer["next_cursor"].is_string());
+    let next = answer["next_cursor"].as_str().ok_or("a reaction cursor")?;
+    let second = lab.read(&format!("{}&cursor={next}", lab.uri())).await?;
+    assert_eq!(list(&second["reactions"]).len(), 60);
+    assert_eq!(second["next_cursor"], Value::Null);
+    // The cursor pins the generation of every Fork.
+    assert_eq!(
+        next.split('.').nth(3),
+        Some(generations_of(&answer).as_str())
+    );
     assert_eq!(answer["knowledge_next_cursor"], Value::Null);
     let all = reactions(&lab.app, &lab.uri()).await?;
     assert_reactions(&lab, &all)?;

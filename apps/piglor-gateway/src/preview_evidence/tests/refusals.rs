@@ -1,6 +1,10 @@
 //! Each refusal of the route.
 
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
+};
 
 use axum::{body::Body, http::Request, http::StatusCode, Router};
 use pos_core::{EntityId, EventId, GatewayRevisionKindV1, TimelineId};
@@ -10,7 +14,7 @@ use tower::ServiceExt;
 use ulid::Ulid;
 
 use super::{
-    super::ChunkGateV1,
+    super::CommandGateV1,
     lab::{
         fork_timeline, lab, list, on_host, read_on, refusal_on, refused, without, LabV1, PlanV1,
         TestResult,
@@ -356,9 +360,14 @@ async fn a_revoked_ensemble_consent_refuses_only_the_ensemble_read() -> TestResu
     Ok(())
 }
 
-/// The lab's router, whose reads wait at the gate after every chunk.
-fn gated(lab: &LabV1) -> (Arc<ChunkGateV1>, Router) {
-    let gate = Arc::new(ChunkGateV1::default());
+/// Which store command of an ensemble read reads the first chunk of a Fork.
+const FIRST_CHUNK: usize = 8;
+
+/// The lab's router, whose reads wait at the gate after their store command
+/// number `command`, counted from 1, and after each one that follows it.
+pub(super) fn gated_after(lab: &LabV1, command: usize) -> (Arc<CommandGateV1>, Router) {
+    let gate = Arc::new(CommandGateV1::default());
+    gate.pass.store(command.saturating_sub(1), Ordering::SeqCst);
     let held = Arc::clone(&gate);
     let app = lab.changed(|gateway| {
         gateway.counterfactual.evidence.gate = Some(held);
@@ -367,10 +376,14 @@ fn gated(lab: &LabV1) -> (Arc<ChunkGateV1>, Router) {
     (gate, app)
 }
 
-/// What `read` answers when `change` runs while it waits after its first chunk
-/// at `gate`. A read that ends before then fails the test.
-async fn changed_between_chunks<T>(
-    gate: &ChunkGateV1,
+/// [`gated_after`] the first chunk of a Fork.
+fn gated(lab: &LabV1) -> (Arc<CommandGateV1>, Router) {
+    gated_after(lab, FIRST_CHUNK)
+}
+
+/// What `read` answers when `change` runs while the gate holds it.
+pub(super) async fn changed_between_commands<T>(
+    gate: &CommandGateV1,
     read: impl Future<Output = TestResult<T>>,
     change: impl Future<Output = TestResult>,
 ) -> TestResult<T> {
@@ -400,7 +413,7 @@ async fn a_consent_revoked_between_two_chunks_refuses_the_read() -> TestResult {
         assert_eq!(revoke(&lab, &consent).await?, StatusCode::CREATED);
         Ok::<_, Box<dyn std::error::Error>>(())
     };
-    let read = changed_between_chunks(&gate, refusal_on(&app, &uri), revocation).await?;
+    let read = changed_between_commands(&gate, refusal_on(&app, &uri), revocation).await?;
     assert_eq!(read, consent_refused("revoked"));
     drop(lab);
     Ok(())
@@ -411,7 +424,7 @@ async fn a_redaction_between_two_chunks_refuses_the_read() -> TestResult {
     let lab = lab(PlanV1::default()).await?;
     let (gate, app) = gated(&lab);
     let uri = lab.uri();
-    let read = changed_between_chunks(&gate, refusal_on(&app, &uri), redact(&lab)).await?;
+    let read = changed_between_commands(&gate, refusal_on(&app, &uri), redact(&lab)).await?;
     assert_eq!(
         read,
         refused(StatusCode::CONFLICT, "append-conflict", false)
@@ -486,7 +499,7 @@ async fn over_a_memory_store_the_read_checks_the_consent() -> TestResult {
     Ok(())
 }
 
-async fn freeze(lab: &LabV1, timeline: TimelineId) -> TestResult {
+pub(super) async fn freeze(lab: &LabV1, timeline: TimelineId) -> TestResult {
     on_host(&lab.gateway, move |host| {
         host.freeze_timeline_for_test(timeline);
         Ok(())

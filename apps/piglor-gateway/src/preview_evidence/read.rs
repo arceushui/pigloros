@@ -165,6 +165,14 @@ fn node_step(
     reader.step(ports)
 }
 
+/// One Fork whose reader has read what its page needs.
+struct SteppedForkV1 {
+    fork: ForkAtV1,
+    reader: ReaderStateV1,
+    /// Whether the page lists its reactions, so its dependency nodes were read.
+    listing: bool,
+}
+
 /// What the Forks give one answer.
 #[derive(Default)]
 struct ForksReadV1 {
@@ -350,17 +358,19 @@ struct ForkPartV1 {
     knowledge: Option<Vec<Value>>,
 }
 
-/// What the stepped `reader` of `fork` gives: its knowledge entries for the
-/// `society` and, when `listing`, so its dependency nodes were read too, its
-/// reactions after `start`.
+/// What one stepped Fork gives: its knowledge entries for the `society` and,
+/// when it is listed, its reactions after `start`.
 fn fork_part(
     run: &ForkRunV1,
-    reader: ReaderStateV1,
-    listing: bool,
-    fork: ForkAtV1,
+    stepped: SteppedForkV1,
     start: ReactionPositionV1,
     society: Option<EntityId>,
 ) -> Result<ForkPartV1, EvidenceErrorV1> {
+    let SteppedForkV1 {
+        fork,
+        reader,
+        listing,
+    } = stepped;
     let read = if listing {
         finished(run, reader, ForkEvidenceReadV1::finish)
             .map(|evidence| (evidence.reactions, evidence.knowledge))
@@ -377,6 +387,39 @@ fn fork_part(
         knowledge: society.zip(entries).and_then(|(entity, mut entries)| {
             knowledge_json(fork.ordinal, &entity.to_string(), &mut entries)
         }),
+    })
+}
+
+/// What the stepped `forks` give the page after `start`, with `more` when a
+/// Fork after the listed one has reactions.
+fn gathered(
+    run: &ForkRunV1,
+    forks: Vec<SteppedForkV1>,
+    more: bool,
+    start: ReactionPositionV1,
+    society: Option<EntityId>,
+) -> Result<ForksReadV1, EvidenceErrorV1> {
+    let parts = forks
+        .into_iter()
+        .map(|stepped| fork_part(run, stepped, start, society))
+        .collect::<Result<Vec<_>, _>>();
+    parts.map(|parts| {
+        let (reactions, knowledge): (Vec<_>, Vec<_>) = parts
+            .into_iter()
+            .map(|part| (part.reactions, part.knowledge))
+            .unzip();
+        // `None` once a Fork has knowledge that cannot be listed.
+        let knowledge = knowledge.into_iter().collect::<Option<Vec<_>>>();
+        ForksReadV1 {
+            reactions: reactions.into_iter().flatten().collect(),
+            more,
+            withheld: knowledge
+                .is_none()
+                .then_some(("/knowledge", "unavailable"))
+                .into_iter()
+                .collect(),
+            knowledge: knowledge.into_iter().flatten().flatten().collect(),
+        }
     })
 }
 
@@ -449,9 +492,10 @@ struct AnswerV1 {
     registry: Arc<PluginRegistry>,
 }
 
-/// The permit of an admitted read, its preview and its ensemble query.
+/// The permit of an admitted read, its reader, preview and ensemble query.
 type AdmittedReadV1 = (
     GatewayOperationPermitV1,
+    ReaderV1,
     PreviewReadV1,
     Option<CounterfactualReadQueryV1>,
 );
@@ -459,6 +503,7 @@ type AdmittedReadV1 = (
 /// What one round of checks found, with the permit it was made under.
 struct AdmittedV1 {
     permit: GatewayOperationPermitV1,
+    reader: ReaderV1,
     consent_ref: EntityId,
     view: DecisionPreviewV1,
     pins: PinsV1,
@@ -490,9 +535,9 @@ impl Gateway {
         request: &EvidenceRequestV1,
     ) -> Result<Value, EvidenceErrorV1> {
         let settings = self.counterfactual.evidence.clone();
-        let reader = ReaderV1::of(&permit)?;
         let AdmittedV1 {
             permit,
+            reader,
             view,
             pins,
             ensemble,
@@ -522,6 +567,7 @@ impl Gateway {
             view,
             pins: now,
             ensemble,
+            ..
         } = self.admitted(permit, request).await?;
         pins.still(&now)?;
         let covered = self.covers_forks(&permit, ensemble.as_ref());
@@ -599,13 +645,14 @@ impl Gateway {
         permit: GatewayOperationPermitV1,
         request: &EvidenceRequestV1,
     ) -> Result<AdmittedV1, EvidenceErrorV1> {
-        let (permit, preview, query) = self.admitted_read(permit, request).await?;
+        let (permit, reader, preview, query) = self.admitted_read(permit, request).await?;
         let view = preview.view?;
         committed(&view.state)?;
         let (pins, ensemble) = self.pinned(query).await?;
         ensemble.as_ref().map_or(Ok(()), |read| ended(&read.view))?;
         Ok(AdmittedV1 {
             permit,
+            reader,
             consent_ref: preview.consent_ref,
             view,
             pins,
@@ -662,7 +709,7 @@ impl Gateway {
             }
             None => self.preview_consent(permit, consent_ref).await?,
         };
-        Ok((permit, preview, query))
+        Ok((permit, reader, preview, query))
     }
 
     /// `permit` once its actor may also read the ensemble the request names.
@@ -686,10 +733,10 @@ impl Gateway {
             + Send
             + 'static,
     ) -> Result<T, EvidenceErrorV1> {
-        self.store
-            .run_on_host(operation)
-            .await
-            .map_err(|error| EvidenceErrorV1::from(GatewayError::from(error)))
+        let ran = self.store.run_on_host(operation).await;
+        #[cfg(test)]
+        self.counterfactual.evidence.between_commands().await;
+        ran.map_err(|error| EvidenceErrorV1::from(GatewayError::from(error)))
             .and_then(|ran| {
                 ran.unwrap_or(Err(EvidenceErrorV1::Refused(
                     CounterfactualErrorV1::Unavailable,
@@ -707,12 +754,10 @@ impl Gateway {
             principal_id,
             actor,
         } = reader;
-        let read = self
-            .store
-            .decision_preview(move |host| read_preview(host, preview_id, principal_id, actor))
-            .await
-            .map_err(GatewayError::from)?;
-        Ok(read?)
+        self.evidence_command(move |host| {
+            read_preview(host, preview_id, principal_id, actor).map_err(EvidenceErrorV1::from)
+        })
+        .await
     }
 
     /// The claim of the ensemble the request names, when it is the reader's
@@ -880,56 +925,50 @@ impl Gateway {
                 GatewayInterventionValuesV1::load(host, entity, &record).map_err(values_failure)
             })
             .await?;
-        let run = Arc::new(ForkRunV1 {
+        let run = ForkRunV1 {
             composition,
             values,
             registry: self.installed_registry(),
-        });
+        };
         let limit = settings.declared_input_limit;
-        let read = self.read_forks(&run, forks, limit, start, society).await;
+        let read = self.read_forks(run, forks, limit, start, society).await;
         read
     }
 
     /// Read every Fork's Events, and the dependency nodes of the first one that
-    /// has a reaction after `start`.
+    /// has a reaction after `start`, then assemble what they give.
     async fn read_forks(
         &self,
-        run: &Arc<ForkRunV1>,
+        run: ForkRunV1,
         forks: Vec<(ForkAtV1, CounterfactualPlanV1)>,
         limit: usize,
         start: ReactionPositionV1,
         society: Option<EntityId>,
     ) -> Result<ForksReadV1, EvidenceErrorV1> {
-        let mut read = ForksReadV1::default();
-        // `None` once a Fork has knowledge that cannot be listed.
-        let mut knowledge = Some(Vec::new());
+        let mut stepped = Vec::new();
+        // Whether a Fork is already listed, and whether a later one has more.
+        let (mut listed, mut more) = (false, false);
         for (fork, plan) in forks {
             let reader = self.begin_fork(fork, plan, limit).await?;
             let reader = self.stepped(fork.timeline, reader, event_step).await?;
             let open = reader
                 .reaction_seqs()
                 .any(|seq| fork.position(seq.as_u64()) > start);
-            let listing = open && read.reactions.is_empty();
+            let listing = open && !listed;
             let reader = if listing {
                 self.stepped(fork.timeline, reader, node_step).await?
             } else {
-                read.more |= open;
                 reader
             };
-            let of_run = Arc::clone(run);
-            let part =
-                off_runtime(move || fork_part(&of_run, reader, listing, fork, start, society));
-            let part = part.await?;
-            read.reactions.extend(part.reactions);
-            knowledge = knowledge.zip(part.knowledge).map(|(mut all, added)| {
-                all.extend(added);
-                all
+            more = more || (open && !listing);
+            listed = listed || open;
+            stepped.push(SteppedForkV1 {
+                fork,
+                reader,
+                listing,
             });
         }
-        read.withheld
-            .extend(knowledge.is_none().then_some(("/knowledge", "unavailable")));
-        read.knowledge = knowledge.unwrap_or_default();
-        Ok(read)
+        off_runtime(move || gathered(&run, stepped, more, start, society)).await
     }
 
     /// The reader of `fork`, which committed under `plan`.
@@ -966,8 +1005,6 @@ impl Gateway {
                 })
                 .await?;
             reader = next;
-            #[cfg(test)]
-            self.counterfactual.evidence.between_chunks().await;
             if done {
                 return Ok(reader);
             }

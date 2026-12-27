@@ -53,25 +53,28 @@ pub(crate) struct EvidenceSettingsV1 {
     pub(crate) knowledge_entries: usize,
     /// The bytes of one page of more than one knowledge entry.
     pub(crate) knowledge_bytes: usize,
-    /// Where a test holds a read between two chunks.
+    /// Where a test holds a read between two store commands.
     #[cfg(test)]
-    pub(crate) gate: Option<Arc<ChunkGateV1>>,
+    pub(crate) gate: Option<Arc<CommandGateV1>>,
 }
 
-/// A read waits at the end of each chunk until the gate is opened.
+/// A read waits after a store command until the gate is opened.
 #[cfg(test)]
 #[derive(Debug)]
-pub(crate) struct ChunkGateV1 {
-    /// One permit for every chunk read.
+pub(crate) struct CommandGateV1 {
+    /// How many store commands pass before the gate holds the read.
+    pub(crate) pass: std::sync::atomic::AtomicUsize,
+    /// One permit for every command the gate holds the read after.
     pub(crate) read: tokio::sync::Semaphore,
     /// The read goes on while this has a permit.
     pub(crate) open: tokio::sync::Semaphore,
 }
 
 #[cfg(test)]
-impl Default for ChunkGateV1 {
+impl Default for CommandGateV1 {
     fn default() -> Self {
         Self {
+            pass: std::sync::atomic::AtomicUsize::new(0),
             read: tokio::sync::Semaphore::new(0),
             open: tokio::sync::Semaphore::new(0),
         }
@@ -80,9 +83,16 @@ impl Default for ChunkGateV1 {
 
 #[cfg(test)]
 impl EvidenceSettingsV1 {
-    /// Report a read chunk to the gate and wait until it is open.
-    async fn between_chunks(&self) {
-        if let Some(gate) = &self.gate {
+    /// Once the gate lets no more commands pass, report one to it and wait
+    /// until it is open.
+    async fn between_commands(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let Some(gate) = &self.gate else { return };
+        // One read is held at a time, so nothing else changes the count.
+        let pass = gate.pass.load(SeqCst);
+        gate.pass.store(pass.saturating_sub(1), SeqCst);
+        if pass == 0 {
             gate.read.add_permits(1);
             drop(gate.open.acquire().await);
         }
