@@ -203,13 +203,39 @@ pub(crate) async fn served_on(
     provision_on_host(&mut host()?, &provisioned)?;
     seed_owner_grants(&path, &provisioned)?;
     provision_on_host(&mut host()?, &provisioned)?;
-    let binding = test_binding(GatewayModeProfileIdV1::Local, []);
-    let gateway = local_gateway_with_catalogue(
-        test_attach_host(host()?, &binding),
-        None,
-        &binding,
-        catalogue,
+    composed_on(host()?, catalogue).await
+}
+
+/// The served Gateway of the already provisioned `SQLite` store at
+/// `directory`, as after a restart.
+pub(crate) async fn restarted_on(
+    directory: &tempfile::TempDir,
+    catalogue: (
+        &dyn crate::simulated_action::InstalledActionCatalogueV1,
+        &[EntityId],
+    ),
+) -> TestResult<Served> {
+    let host = open_recovered_erasure_host(
+        StoreConfig::Sqlite {
+            path: store_path(directory)?,
+        },
+        GatewayHostStoreV1::Standard,
+        &ErasureCoordinatorCompositionV1::closed(),
     )?;
+    composed_on(host, catalogue).await
+}
+
+/// The served Gateway over the provisioned `host`.
+async fn composed_on(
+    host: ErasureExecutionHostV1,
+    catalogue: (
+        &dyn crate::simulated_action::InstalledActionCatalogueV1,
+        &[EntityId],
+    ),
+) -> TestResult<Served> {
+    let binding = test_binding(GatewayModeProfileIdV1::Local, []);
+    let gateway =
+        local_gateway_with_catalogue(test_attach_host(host, &binding), None, &binding, catalogue)?;
     let app = router(AppState {
         gateway: gateway.clone(),
         ledger_view: LedgerView::default(),

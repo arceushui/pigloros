@@ -5,9 +5,19 @@
 use std::{cell::Cell, fmt::Debug, io::Write};
 
 use pos_core::{
+    geo_admission::{GeoLocationAdmissionInputV1, GeoLocationAdmissionRequestV1},
     ErasureContainmentGateV1, ErasureRecoveryLimitsV1, ErasureReferenceV1, ErasureReplayClaimV1,
     EventStore, GatewayModeBindingHostV1, GatewayModeProfileRefV1, GatewayRevisionKindV1,
-    GatewayRevisionStateV1, GatewayRevisionTombstoneV1, Hash,
+    GatewayRevisionStateV1, GatewayRevisionTombstoneV1, GeoLocationAdmissionFenceV1, Hash,
+    KeyIdentityV1, KeyRegistrationV1, KeyRegistryStateV1, KeyRoleV1, OwnTracksEnrollmentRequestV1,
+    OwnTracksEnrollmentStore, PublicKey, Signature, TimelineEventEnvelopeInputV1,
+    TimelineEventEnvelopeV1, WallTime,
+};
+use pos_crypto::{
+    key_roles::{
+        sign_timeline_event_for_registered_role, verify_timeline_event_for_role, SigningKeyMaterial,
+    },
+    signing::verifying_key_from_public_key,
 };
 use pos_runtime::{
     decode_export_events_member_v1, decode_export_manifest_v1, decode_export_revision_member_v1,
@@ -15,7 +25,7 @@ use pos_runtime::{
     ExportWithheldReasonV1, PreviewRevisionRefV1, SubjectExportLifecycleV1,
     EXPORT_READ_CHUNK_EVENTS_V1, MAX_EXPORT_MEMBER_BYTES_V1,
 };
-use pos_store::{sqlite::SqliteStore, StoreConfig};
+use pos_store::{memory::MemoryStore, sqlite::SqliteStore, StoreConfig};
 use serde::Serialize;
 use ulid::Ulid;
 
@@ -2003,7 +2013,7 @@ fn a_page_stops_at_100_members_or_before_its_65th_withheld_entry() {
     let mut host = export_host();
     let actor = EntityId::new();
     let mut frozen: Vec<ExportClaimTimelineV1> = (0..70)
-        .map(|_| pinned_export_timeline(TimelineId::new(), 1, false))
+        .map(|_| pinned_export_timeline(owned_root(&mut host, actor, 0), 1, false))
         .collect();
     frozen.sort_by_key(|timeline| timeline.timeline_id);
     let erased = |count: u64| -> Vec<ExportClaimRevisionV1> {
@@ -2827,4 +2837,370 @@ fn a_consent_read_error_is_the_consent_build_error() {
         subject_export_read_error(ExportReadErrorV1::Consent(refusal), &ExportLimitsV1::SERVED),
         ExportBuildErrorV1::Consent(refusal)
     );
+}
+
+/// The consent an `OwnTracks` enrollment is fenced by.
+const GEOGRAPHY_CONSENT: ([u8; 32], u64, [u8; 32]) = ([1; 32], 1, [2; 32]);
+
+/// Seed `store` with the Local binding, a root of `actor` and the `OwnTracks`
+/// enrollment that lets geographic evidence reach that root.
+fn seed_geographic_root<S>(store: &mut S, actor: EntityId) -> TimelineId
+where
+    S: EventStore + GatewayModeBindingPortV1 + OwnTracksEnrollmentStore,
+{
+    bind_test_store(store, GatewayModeProfileIdV1::Local).must();
+    let root = store
+        .create_timeline_with_meta(TimelineMeta::root_owned("r", actor))
+        .must()
+        .id();
+    let fence = GeoLocationAdmissionFenceV1::new(1, GEOGRAPHY_CONSENT, (1, false, 1));
+    store
+        .pair_owntracks_enrollment(OwnTracksEnrollmentRequestV1::new(
+            root, actor, fence, [3; 32],
+        ))
+        .must();
+    root
+}
+
+/// Admit one geographic observation of `actor` into the enrolled `root`.
+fn admit_geography(host: &mut ErasureExecutionHostV1, root: TimelineId, actor: EntityId) {
+    let request = GeoLocationAdmissionRequestV1::from_input(GeoLocationAdmissionInputV1::new(
+        root,
+        actor,
+        CanonicalBytes::from_static(b"payload"),
+        1,
+        GEOGRAPHY_CONSENT,
+        (1, false, 2),
+        ([4; 32], [5; 32]),
+    ));
+    let outcome = host
+        .command_sender()
+        .must()
+        .admit_geo_location(request)
+        .must()
+        .must();
+    assert!(outcome.is_accepted());
+}
+
+fn memory_geographic_host(actor: EntityId) -> (ErasureExecutionHostV1, TimelineId) {
+    let mut store = MemoryStore::new();
+    store
+        .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
+        .must();
+    let root = seed_geographic_root(&mut store, actor);
+    let host = ErasureExecutionHostV1::recover_memory_gateway_fixture(
+        store,
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    )
+    .must();
+    let host = test_attach_host(host, &test_binding(GatewayModeProfileIdV1::Local, []));
+    (host, root)
+}
+
+fn sqlite_geographic_host(
+    directory: &tempfile::TempDir,
+    actor: EntityId,
+) -> (ErasureExecutionHostV1, TimelineId) {
+    let path = directory
+        .path()
+        .join("geographic.db")
+        .to_str()
+        .ok_or("temporary path is not UTF-8")
+        .must()
+        .to_owned();
+    let mut store = SqliteStore::open(&path).must();
+    store
+        .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
+        .must();
+    let root = seed_geographic_root(&mut store, actor);
+    drop(store);
+    let host = ErasureExecutionHostV1::open_gateway_verified_empty(
+        StoreConfig::Sqlite { path },
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    )
+    .must();
+    let host = test_attach_host(host, &test_binding(GatewayModeProfileIdV1::Local, []));
+    (host, root)
+}
+
+/// Of the `events` member of `timeline` in `export_id`: whether it is
+/// hidden, whether it has bytes, and the refusal of a read of them.
+fn hidden_state(
+    host: &mut ErasureExecutionHostV1,
+    actor: EntityId,
+    export_id: EventId,
+    timeline: TimelineId,
+) -> (bool, bool, String) {
+    let page = export_ok(read_export_page(host, actor, export_id, None)).must();
+    let member_ref = export_member_ref_v1(ExportDataSourceV1::Timeline(timeline));
+    let item = page
+        .members
+        .into_iter()
+        .find(|item| item.member_ref == member_ref)
+        .ok_or("the Timeline is a member")
+        .must();
+    let answer = refusal_text(member_bytes_of(host, actor, export_id, item.index));
+    (item.hidden, item.content.is_some(), answer)
+}
+
+/// Geographic evidence that reaches a pinned root hides it, its pinned Fork
+/// and that Fork's own Fork, and leaves the export readable; a later export
+/// pins the three unavailable, and a freeze takes precedence over the evidence.
+fn check_geographic_evidence(mut host: ErasureExecutionHostV1, actor: EntityId, root: TimelineId) {
+    append_export_event(&mut host, root, actor, "note", vec![1]);
+    let fork = host
+        .command_sender()
+        .must()
+        .fork_timeline(root, Seq::from_u64(1), "f")
+        .must()
+        .id();
+    append_export_event(&mut host, fork, actor, "note", vec![2]);
+    let nested = host
+        .command_sender()
+        .must()
+        .fork_timeline(fork, Seq::from_u64(2), "n")
+        .must()
+        .id();
+    let timelines = [root, fork, nested];
+    let admission = export_admission_of(ExportLimitsV1::SERVED);
+    let before = export_ok(admit_export(
+        &mut host,
+        &fresh_export_commit(actor, "k-1", EVENTS),
+        &admission,
+    ))
+    .must();
+    admit_geography(&mut host, root, actor);
+
+    let hidden = (true, false, "NotFound".to_owned());
+    for timeline in timelines {
+        assert_eq!(
+            hidden_state(&mut host, actor, before.export_id, timeline),
+            hidden
+        );
+    }
+    let read = export_ok(read_export_page(&mut host, actor, before.export_id, None)).must();
+    assert_eq!(read.lifecycle, SubjectExportLifecycleV1::Degraded);
+    assert_eq!(
+        read.replay_claim,
+        ErasureReplayClaimV1::UnverifiableArtifactsMissing
+    );
+    drop(export_ok(member_bytes_of(&mut host, actor, before.export_id, 0)).must());
+
+    let after = export_ok(admit_export(
+        &mut host,
+        &fresh_export_commit(actor, "k-2", EVENTS),
+        &admission,
+    ))
+    .must();
+    for timeline in timelines {
+        let pinned = after
+            .claim
+            .timelines
+            .iter()
+            .find(|pinned| pinned.timeline_id == timeline);
+        assert_eq!(
+            pinned.map(|pinned| pinned.available_at_creation),
+            Some(false)
+        );
+        assert_eq!(
+            hidden_state(&mut host, actor, after.export_id, timeline),
+            hidden
+        );
+    }
+    let read = export_ok(read_export_page(&mut host, actor, after.export_id, None)).must();
+    assert_eq!(read.lifecycle, SubjectExportLifecycleV1::Exported);
+
+    host.freeze_timeline_for_test(root);
+    let frozen = export_ok(admit_export(
+        &mut host,
+        &fresh_export_commit(actor, "k-3", EVENTS),
+        &admission,
+    ))
+    .must();
+    let erased = (false, false, "MemberDeleted".to_owned());
+    for export_id in [before.export_id, after.export_id, frozen.export_id] {
+        assert_eq!(hidden_state(&mut host, actor, export_id, root), erased);
+    }
+}
+
+#[test]
+fn geographic_evidence_after_the_cut_keeps_a_memory_export_readable() {
+    let actor = EntityId::new();
+    let (host, root) = memory_geographic_host(actor);
+    check_geographic_evidence(host, actor, root);
+}
+
+#[test]
+fn geographic_evidence_after_the_cut_keeps_a_sqlite_export_readable() {
+    let directory = tempfile::tempdir().must();
+    let actor = EntityId::new();
+    let (host, root) = sqlite_geographic_host(&directory, actor);
+    check_geographic_evidence(host, actor, root);
+}
+
+fn sqlite_export_host(directory: &tempfile::TempDir) -> ErasureExecutionHostV1 {
+    let path = directory
+        .path()
+        .join("signed.db")
+        .to_str()
+        .ok_or("temporary path is not UTF-8")
+        .must()
+        .to_owned();
+    let mut store = SqliteStore::open(&path).must();
+    store
+        .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
+        .must();
+    bind_test_store(&mut store, GatewayModeProfileIdV1::Local).must();
+    drop(store);
+    let host = ErasureExecutionHostV1::open_gateway_verified_empty(
+        StoreConfig::Sqlite { path },
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    )
+    .must();
+    test_attach_host(host, &test_binding(GatewayModeProfileIdV1::Local, []))
+}
+
+/// The bytes of the `events` member of `timeline` in `export_id`.
+fn timeline_member_bytes(
+    host: &mut ErasureExecutionHostV1,
+    actor: EntityId,
+    export_id: EventId,
+    timeline: TimelineId,
+) -> Vec<u8> {
+    let page = export_ok(read_export_page(host, actor, export_id, None)).must();
+    let member_ref = export_member_ref_v1(ExportDataSourceV1::Timeline(timeline));
+    let item = page
+        .members
+        .into_iter()
+        .find(|item| item.member_ref == member_ref)
+        .ok_or("the Timeline is a member")
+        .must();
+    export_ok(member_bytes_of(host, actor, export_id, item.index)).must()
+}
+
+/// The payloads of the signed rows of one exported `events` member, each
+/// verified under `public_key` from the exported bytes alone.
+fn verified_signed_payloads(
+    member_bytes: &[u8],
+    actor: EntityId,
+    public_key: &PublicKey,
+) -> Vec<Vec<u8>> {
+    let member = decode_export_events_member_v1(member_bytes, actor).must();
+    let key = verifying_key_from_public_key(public_key).must();
+    member
+        .rows
+        .into_iter()
+        .filter_map(|row| match row {
+            ExportEventRowV1::Kept(kept) => Some(kept),
+            ExportEventRowV1::Withheld(_) => None,
+        })
+        .map(|kept| {
+            let signed = kept.signed.ok_or("a signed row").must();
+            let payload = CanonicalBytes::from_vec(kept.payload.clone());
+            let envelope = TimelineEventEnvelopeV1::new(
+                TimelineEventEnvelopeInputV1 {
+                    identity: signed.identity,
+                    origin_timeline_id: signed.origin_timeline_id,
+                    event_id: kept.event_id,
+                    origin_logical_seq: Seq::from_u64(signed.origin_logical_seq),
+                    entity_id: kept.entity,
+                    event_type: kept.event_type,
+                    schema_version: 1,
+                    wall_time: WallTime::from_micros(signed.wall_time_micros),
+                    causation_id: kept.causation_id,
+                    correlation_id: kept.correlation_id,
+                },
+                &payload,
+            )
+            .must();
+            verify_timeline_event_for_role(
+                &key,
+                signed.identity,
+                &envelope,
+                &payload,
+                &Signature::from_bytes(signed.signature),
+            )
+            .must();
+            kept.payload
+        })
+        .collect()
+}
+
+/// Sign one Event on a root and one on its Fork, export both and verify the
+/// signatures from the exported members.
+fn check_exported_signatures(mut host: ErasureExecutionHostV1) {
+    let actor = EntityId::new();
+    let material = SigningKeyMaterial::from_seed(&[3; 32]);
+    let identity = KeyIdentityV1::new("export-owner", KeyRoleV1::TimelineIntegritySigning, 1);
+    let mut registry = KeyRegistryStateV1::new();
+    registry
+        .register_key(KeyRegistrationV1::new(
+            identity,
+            material.material_digest(),
+            Some(material.public_verification_key()),
+        ))
+        .must();
+    let root = owned_root(&mut host, actor, 0);
+    host.command_sender()
+        .must()
+        .save_key_registry(root, &registry)
+        .must();
+    let mut sign = |authorized: &mut KeyRegistryStateV1,
+                    envelope: &TimelineEventEnvelopeV1,
+                    payload: &CanonicalBytes| {
+        sign_timeline_event_for_registered_role(authorized, &material, envelope, payload)
+            .map_err(|error| pos_core::CoreError::Storage(error.to_string()))
+    };
+    let mut append = |host: &mut ErasureExecutionHostV1, timeline: TimelineId, byte: u8| {
+        let draft = EventDraft::new(
+            actor,
+            Kind::new("note"),
+            CanonicalBytes::from_vec(vec![byte]),
+        );
+        host.command_sender()
+            .must()
+            .append_timeline_signed_authorized(
+                timeline,
+                &registry,
+                &draft,
+                identity,
+                material.material_digest(),
+                material.public_verification_key(),
+                &mut sign,
+            )
+            .must()
+    };
+    append(&mut host, root, 1);
+    let fork = host
+        .command_sender()
+        .must()
+        .fork_timeline(root, Seq::from_u64(1), "f")
+        .must()
+        .id();
+    append(&mut host, fork, 2);
+    let export_id = export_ok(admit_export(
+        &mut host,
+        &fresh_export_commit(actor, "k-1", EVENTS),
+        &export_admission_of(ExportLimitsV1::SERVED),
+    ))
+    .must()
+    .export_id;
+    for (timeline, payload) in [(root, vec![1]), (fork, vec![2])] {
+        let member = timeline_member_bytes(&mut host, actor, export_id, timeline);
+        assert_eq!(
+            verified_signed_payloads(&member, actor, &material.public_verification_key()),
+            [payload]
+        );
+    }
+}
+
+#[test]
+fn exported_signed_rows_of_a_memory_store_verify() {
+    check_exported_signatures(export_host());
+}
+
+#[test]
+fn exported_signed_rows_of_a_sqlite_store_verify() {
+    let directory = tempfile::tempdir().must();
+    check_exported_signatures(sqlite_export_host(&directory));
 }

@@ -216,16 +216,27 @@ fn export_member_json(member: &SubjectExportMemberItemV1) -> Value {
 }
 
 /// The withheld `/members/<i>/digest` entries of `members`: one for each
-/// member without evidence, by its position in the page.
+/// member without evidence, by its position in the page, `unavailable` for a
+/// hidden Timeline and `deleted` otherwise.
 fn export_withheld(members: &[SubjectExportMemberItemV1]) -> Vec<Value> {
     members
         .iter()
         .enumerate()
         .filter(|(_, member)| member.content.is_none())
-        .map(|(position, _)| {
-            json!({"member": format!("/members/{position}/digest"), "reason": "deleted"})
+        .map(|(position, member)| {
+            let reason = export_withheld_reason(member.hidden);
+            json!({"member": format!("/members/{position}/digest"), "reason": reason})
         })
         .collect()
+}
+
+/// The availability reason of a member without evidence.
+const fn export_withheld_reason(hidden: bool) -> &'static str {
+    if hidden {
+        "unavailable"
+    } else {
+        "deleted"
+    }
 }
 
 /// The classes the claim includes, by name.

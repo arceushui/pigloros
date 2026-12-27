@@ -2,7 +2,8 @@
 //!
 //! The payload decodes into these exact records (no unknown member), then [`parse`] checks the
 //! schema string, the family, the counts and texts, every route, and that each `{timeline}`,
-//! each `{room}`, each `{erasure}` and each `{consent}` follows its capture. A payload outside
+//! each `{room}`, each `{erasure}`, each `{export}` and each `{consent}` follows its capture. A
+//! payload outside
 //! the grammar is `None`, which is `payload-invalid`.
 
 use piglor_gateway::mode_profile::GatewayModeProfileIdV1;
@@ -25,8 +26,8 @@ const REVISION_SEGMENT: &str = "{revision}";
 /// The route-table segment a path names a Decision Preview by: any non-empty segment. No
 /// capture fills it, as no fixture Gateway admits a preview before an EPF1 is installed (#305).
 const PREVIEW_SEGMENT: &str = "{preview}";
-/// The route-table segment a path names a subject export by: any non-empty segment.
-const EXPORT_SEGMENT: &str = "{export}";
+/// The literal a path names the captured subject export by.
+pub(super) const EXPORT_SLOT: &str = "{export}";
 /// The route-table segment a path names an export member by: any non-empty segment.
 const MEMBER_SEGMENT: &str = "{member}";
 
@@ -148,6 +149,39 @@ pub(super) enum CaptureV2 {
     Room,
     /// The `request_id` of the response fills [`ERASURE_SLOT`].
     Erasure,
+    /// The `request_id` of the response fills [`EXPORT_SLOT`].
+    Export,
+}
+
+impl CaptureV2 {
+    /// Every capture, at the index of its discriminant.
+    pub(super) const ALL: [Self; 5] = [
+        Self::Timeline,
+        Self::Consent,
+        Self::Room,
+        Self::Erasure,
+        Self::Export,
+    ];
+
+    /// The slot literal the capture fills.
+    pub(super) const fn slot(self) -> &'static str {
+        match self {
+            Self::Timeline => TIMELINE_SLOT,
+            Self::Consent => CONSENT_SLOT,
+            Self::Room => ROOM_SLOT,
+            Self::Erasure => ERASURE_SLOT,
+            Self::Export => EXPORT_SLOT,
+        }
+    }
+
+    /// The JSON pointer of the captured value in the response.
+    pub(super) const fn pointer(self) -> &'static str {
+        match self {
+            Self::Timeline | Self::Room => "/id",
+            Self::Consent => "/consents/0/consent_ref",
+            Self::Erasure | Self::Export => "/request_id",
+        }
+    }
 }
 
 /// One HTTP exchange and its expected observation.
@@ -180,11 +214,16 @@ impl ExchangeV2 {
         self.capture
     }
 
-    /// Whether the request body names the captured consent.
-    fn uses_consent(&self) -> bool {
-        self.body
-            .as_ref()
-            .is_some_and(|body| body.to_string().contains(CONSENT_SLOT))
+    /// Whether the exchange names `slot`: the consent in its request body, any other in its
+    /// path.
+    fn uses(&self, slot: &str) -> bool {
+        let body = self.body.as_ref().map(Value::to_string).unwrap_or_default();
+        let text = if slot == CONSENT_SLOT {
+            body.as_str()
+        } else {
+            self.path.as_str()
+        };
+        text.contains(slot)
     }
 
     /// The route [`parse`] matched the path to; every parsed exchange has one.
@@ -196,8 +235,8 @@ impl ExchangeV2 {
 /// One route of the documented Gateway route table (requirements section 2).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct RouteV2 {
-    /// The path without its query; [`TIMELINE_SLOT`], [`ROOM_SLOT`], [`ERASURE_SLOT`] and
-    /// `{preview}`, `{export}` and `{member}` stand for one non-empty segment and `{revision}`
+    /// The path without its query; [`TIMELINE_SLOT`], [`ROOM_SLOT`], [`ERASURE_SLOT`],
+    /// [`EXPORT_SLOT`], `{preview}` and `{member}` stand for one non-empty segment and `{revision}`
     /// for a positive decimal segment.
     path: &'static str,
     /// The capability an attempt must hold for the route.
@@ -347,7 +386,7 @@ fn segment_matches(pair: (Option<&str>, Option<&str>)) -> bool {
     match pair {
         (
             Some(
-                TIMELINE_SLOT | ROOM_SLOT | ERASURE_SLOT | PREVIEW_SEGMENT | EXPORT_SEGMENT
+                TIMELINE_SLOT | ROOM_SLOT | ERASURE_SLOT | EXPORT_SLOT | PREVIEW_SEGMENT
                 | MEMBER_SEGMENT,
             ),
             Some(segment),
@@ -385,10 +424,7 @@ fn subcase_id_is_valid(id: &str, prefix: &str) -> bool {
 
 /// Whether every exchange is in the grammar; each one's route is recorded as it is matched.
 fn exchanges_are_valid(exchanges: &mut [ExchangeV2]) -> bool {
-    let mut timeline = false;
-    let mut consent = false;
-    let mut room = false;
-    let mut erasure = false;
+    let mut captured = Vec::new();
     (1..=128).contains(&exchanges.len())
         && exchanges.iter_mut().all(|exchange| {
             exchange.route = route_of(&exchange.path);
@@ -396,14 +432,11 @@ fn exchanges_are_valid(exchanges: &mut [ExchangeV2]) -> bool {
                 && printable(&exchange.path, 1, 256, false)
                 && exchange.route.is_some()
                 && exchange.actor != Some(false)
-                && (timeline || !exchange.path.contains(TIMELINE_SLOT))
-                && (room || !exchange.path.contains(ROOM_SLOT))
-                && (erasure || !exchange.path.contains(ERASURE_SLOT))
-                && (consent || !exchange.uses_consent());
-            timeline |= matches!(exchange.capture, Some(CaptureV2::Timeline));
-            consent |= matches!(exchange.capture, Some(CaptureV2::Consent));
-            room |= matches!(exchange.capture, Some(CaptureV2::Room));
-            erasure |= matches!(exchange.capture, Some(CaptureV2::Erasure));
+                && CaptureV2::ALL
+                    .into_iter()
+                    .map(CaptureV2::slot)
+                    .all(|slot| captured.contains(&slot) || !exchange.uses(slot));
+            captured.extend(exchange.capture.map(CaptureV2::slot));
             valid
         })
 }
@@ -466,7 +499,7 @@ mod tests {
                         .replace(":room", ROOM_SLOT)
                         .replace(":erasure", ERASURE_SLOT)
                         .replace(":preview", PREVIEW_SEGMENT)
-                        .replace(":export", EXPORT_SEGMENT)
+                        .replace(":export", EXPORT_SLOT)
                         .replace(":member", MEMBER_SEGMENT)
                         .replace(":revision", REVISION_SEGMENT),
                     capability.to_owned(),
@@ -544,7 +577,7 @@ mod tests {
                 .replace(ROOM_SLOT, "r")
                 .replace(ERASURE_SLOT, "e")
                 .replace(PREVIEW_SEGMENT, "p")
-                .replace(EXPORT_SEGMENT, "x")
+                .replace(EXPORT_SLOT, "x")
                 .replace(MEMBER_SEGMENT, "m")
                 .replace(REVISION_SEGMENT, "1");
             // A path ending in a slot names that route for any segment, so

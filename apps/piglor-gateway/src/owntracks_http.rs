@@ -949,10 +949,13 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let (host, timeline) = match backend {
             Backend::Memory => {
-                let mut store = MemoryStore::new();
+                let mut store = MemoryStore::new().with_unbound_open_gate_for_test();
                 let timeline = store.create_timeline_with_meta(meta).test_ok()?.id();
                 pair(&mut store, timeline, person)?;
-                let host = ErasureExecutionHostV1::recover_memory_gateway_fixture(store);
+                let host = ErasureExecutionHostV1::recover_memory_gateway_fixture(
+                    store,
+                    ErasureRecoveryLimitsV1::compiled_maximum(),
+                );
                 (host.test_ok()?, timeline)
             }
             Backend::Sqlite => sqlite_host(&directory, meta, person, condition)?,
