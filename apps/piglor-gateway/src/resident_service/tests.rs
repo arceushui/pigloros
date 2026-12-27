@@ -180,7 +180,7 @@ impl Host {
         Self::over(world)
     }
 
-    /// Switch resident keys on over `world`.
+    /// A host over `world` whose resident keys are still switched off.
     fn over(world: World) -> TestResult<Self> {
         let host = Self {
             world,

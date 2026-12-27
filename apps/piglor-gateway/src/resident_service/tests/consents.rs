@@ -122,7 +122,9 @@ fn waiting() -> TestResult<Fixture> {
 
 /// [`waiting`], with Local erasure provisioned and resident keys switched on.
 fn keyed() -> TestResult<Host> {
-    Host::over(World::over(waiting()?)?)
+    let host = Host::over(World::over(waiting()?)?)?;
+    host.command(&["switch-on", &host.world.fixture.path])?;
+    Ok(host)
 }
 
 /// A run on `host` of `document`, with the trust credentials and `extra`.
@@ -793,7 +795,8 @@ fn a_run_that_cannot_open_its_inputs_is_refused() -> TestResult {
     assert_eq!(written(&database)?, rows);
     // A store that can't say whether it notes a key file.
     rusqlite::Connection::open(&database)?.execute(
-        "UPDATE resident_records SET record = x'ff' WHERE kind = 1 AND record_key = x'00'",
+        "INSERT OR REPLACE INTO resident_records (kind, record_key, record)
+         VALUES (1, x'00', x'ff')",
         [],
     )?;
     assert_eq!(run(&host)?, refused(&ResidentServeErrorV1::Store));
