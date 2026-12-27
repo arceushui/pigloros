@@ -7,6 +7,7 @@
 //! world `echo` writes a type the public may not read, which `signal`
 //! subscribes to as a verified-prefix Driver.
 
+use std::cell::RefCell;
 use std::error::Error;
 use std::sync::{Arc, OnceLock};
 
@@ -760,7 +761,7 @@ impl<B: Backend> World<B> {
             + FactualPrefixReadPortV1,
     {
         let mut read = self.begin(MAX_EVIDENCE_DECLARED_INPUTS_V1)?;
-        while !read.step(ports)? {}
+        drive(&mut read, ports)?;
         Ok(read)
     }
 
@@ -797,6 +798,20 @@ impl<B: Backend> World<B> {
             }
         }
     }
+}
+
+/// Step `read` until it finishes or fails, at most 100 times; whether it
+/// finished.
+fn drive<P>(read: &mut ForkEvidenceReadV1<'_>, ports: &P) -> Result<bool, EvidenceError>
+where
+    P: CounterfactualEventReadPortV1 + CounterfactualDependencyReadPortV1 + FactualPrefixReadPortV1,
+{
+    for _ in 0..100 {
+        if read.step(ports)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn event_inputs(seqs: &[Seq]) -> Vec<EvidenceInputV1> {
@@ -993,6 +1008,33 @@ fn sqlite_a_fork_longer_than_one_page_is_read_whole() -> TestResult {
     a_fork_longer_than_one_page_is_read_whole::<SqliteStore>()
 }
 
+/// A later page names nodes the read already holds: each node outside the
+/// generation is looked up once, and no other node at all, whether the public
+/// may read its Event or not.
+fn only_unknown_outside_nodes_are_looked_up<B: Backend>() -> TestResult {
+    let interventions = vec![intervention(0, FIRST_TICK, 0, "signal")];
+    let world = recomputed::<B>(600, sealed_plan(2, interventions)?)?;
+    for (fault, inputs) in [(Fault::Nothing, 4), (Fault::HiddenPrefixEvent, 3)] {
+        let ports = Faulty::new(&world.store, fault);
+        let evidence = world.stepped(&ports)?.finish(&world.host(&world.values))?;
+        // The last `signal` output of the second Tick, on the second page.
+        assert_eq!(evidence.reactions[1_200].inputs_total, inputs, "{fault:?}");
+        let looked_up = ports.looked_up.into_inner();
+        assert_eq!(looked_up, vec![Hash::from_bytes(PREFIX_NODE)], "{fault:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn memory_only_unknown_outside_nodes_are_looked_up() -> TestResult {
+    only_unknown_outside_nodes_are_looked_up::<MemoryStore>()
+}
+
+#[test]
+fn sqlite_only_unknown_outside_nodes_are_looked_up() -> TestResult {
+    only_unknown_outside_nodes_are_looked_up::<SqliteStore>()
+}
+
 fn a_withheld_event_is_neither_listed_nor_named<B: Backend>() -> TestResult {
     let interventions = vec![intervention(0, FIRST_TICK, 0, "signal")];
     let world = recomputed_hidden::<B>(sealed_plan(2, interventions)?)?;
@@ -1024,10 +1066,7 @@ fn a_withheld_event_is_neither_listed_nor_named<B: Backend>() -> TestResult {
     assert_eq!(ranges, vec![(None, None), echo]);
 
     // A node that names a withheld reaction reads as if it did not.
-    let named = Faulty {
-        store: &world.store,
-        fault: Fault::NamesHidden,
-    };
+    let named = Faulty::new(&world.store, Fault::NamesHidden);
     let read = world.stepped(&named)?.finish(&world.host(&world.values))?;
     assert_eq!(read, evidence);
     Ok(())
@@ -1051,10 +1090,7 @@ fn a_prefix_node_is_listed_only_for_a_readable_event<B: Backend>() -> TestResult
     let listed = &read.reactions[10];
     assert_eq!(listed.inputs_total, 16);
     for fault in [Fault::UnboundPrefix, Fault::HiddenPrefixEvent] {
-        let ports = Faulty {
-            store: &world.store,
-            fault,
-        };
+        let ports = Faulty::new(&world.store, fault);
         let evidence = world.stepped(&ports)?.finish(&world.host(&world.values))?;
         let reaction = &evidence.reactions[10];
         assert_eq!(reaction.inputs_total, 15, "{fault:?}");
@@ -1156,12 +1192,26 @@ enum Fault {
     UnnamedStep,
     ForeignSchema,
     NamesHidden,
+    EmptyEventRead,
+    Nothing,
 }
 
 /// The reads of a store, with one fault.
 struct Faulty<'a, B> {
     store: &'a B,
     fault: Fault,
+    /// Every prefix node digest that was looked up.
+    looked_up: RefCell<Vec<Hash>>,
+}
+
+impl<'a, B> Faulty<'a, B> {
+    const fn new(store: &'a B, fault: Fault) -> Self {
+        Self {
+            store,
+            fault,
+            looked_up: RefCell::new(Vec::new()),
+        }
+    }
 }
 
 fn injected() -> CoreError {
@@ -1182,6 +1232,7 @@ impl<B: Backend> CounterfactualEventReadPortV1 for Faulty<'_, B> {
         let mut events = EventStore::read_bounded(self.store, timeline, range, bounds)?;
         match self.fault {
             Fault::FailedEventRead => return Err(injected()),
+            Fault::EmptyEventRead => events.clear(),
             // Only the read of the prefix Event starts at the root's Event.
             Fault::FailedPrefixEventRead if range.from == Seq::from_u64(1) => {
                 return Err(injected())
@@ -1342,6 +1393,7 @@ impl<B: Backend> FactualPrefixReadPortV1 for Faulty<'_, B> {
         timeline: TimelineId,
         digests: &[Hash],
     ) -> Result<Vec<Option<(DependencyNodeRecordV1, Option<Seq>)>>, CoreError> {
+        self.looked_up.borrow_mut().extend_from_slice(digests);
         let mut found = self.store.nodes_by_digest(timeline, digests)?;
         match self.fault {
             Fault::FailedPrefixRead => return Err(injected()),
@@ -1384,10 +1436,7 @@ impl<B: Backend> FactualPrefixReadPortV1 for Faulty<'_, B> {
 
 /// The error of a read of `world` through a faulty store.
 fn faulty_read<B: Backend>(world: &World<B>, fault: Fault) -> Option<EvidenceError> {
-    let ports = Faulty {
-        store: &world.store,
-        fault,
-    };
+    let ports = Faulty::new(&world.store, fault);
     world
         .stepped(&ports)
         .and_then(|read| read.finish(&world.host(&world.values)))
@@ -1403,6 +1452,10 @@ fn a_disagreement_is_an_error<B: Backend>() -> TestResult {
         (Fault::AlteredPayload, EvidenceError::Mismatch),
         (Fault::OutputTurnedIntoCheckpoint, EvidenceError::Mismatch),
         (Fault::FailedEventRead, storage),
+        (
+            Fault::EmptyEventRead,
+            EvidenceError::Read(CounterfactualSuffixErrorV1::RecoveryMismatch),
+        ),
         (Fault::HiddenStepNodes, EvidenceError::Mismatch),
         (Fault::HiddenLastOutput, EvidenceError::Mismatch),
         (Fault::FailedNodeRead, storage),
@@ -1438,15 +1491,10 @@ fn a_fork_over_the_declared_input_limit_is_refused() -> TestResult {
         .map(|node| node.input_digests().len())
         .sum();
     let mut within = world.begin(declared)?;
-    while !within.step(&world.store)? {}
+    assert!(drive(&mut within, &world.store)?);
     let mut over = world.begin(declared - 1)?;
-    let refused = loop {
-        match over.step(&world.store) {
-            Ok(done) => assert!(!done, "the read finished over its limit"),
-            Err(error) => break error,
-        }
-    };
-    assert_eq!(refused, EvidenceError::DeclaredInputLimit);
+    let refused = drive(&mut over, &world.store);
+    assert_eq!(refused, Err(EvidenceError::DeclaredInputLimit));
     assert_eq!(over.step(&world.store), Err(EvidenceError::Incomplete));
     let finished = over.finish(&world.host(&world.values));
     assert_eq!(finished.err(), Some(EvidenceError::Incomplete));
