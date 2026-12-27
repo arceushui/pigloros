@@ -40,6 +40,9 @@ pub enum GuardFailureV1 {
     Lending(ErasureHostErrorV1),
     /// The authority could not be brought current.
     StalePin,
+    /// The host is poisoned or the consent read authority is fenced: nothing
+    /// may be written until an operator restarts the process.
+    Held,
 }
 
 /// Why the pre-Fork check and Fork Timeline creation did not finish.
@@ -51,9 +54,6 @@ pub enum ForkRefusalV1 {
     Check(FailureAnswerV1),
     /// The host refused the Fork Timeline.
     Create(ErasureHostErrorV1),
-    /// The consent read authority is fenced: nothing may be written until an
-    /// operator restarts the process.
-    Held,
 }
 
 /// What one guarded read returns.
@@ -283,15 +283,27 @@ fn lending_step(
     )
 }
 
+/// The step failure of a refused lending, or else of a stale pin.
+fn refused_step(
+    failure: GuardFailureV1,
+    pending: Option<CounterfactualPendingCommitV1>,
+) -> StepFailureV1 {
+    match failure {
+        GuardFailureV1::Lending(error) => lending_step(error, pending),
+        _ => stale_pin(),
+    }
+}
+
+/// The step failure of a guarded step, or the end it puts the member to.
 fn guard_step(
     failure: GuardFailureV1,
     pending: Option<CounterfactualPendingCommitV1>,
-) -> Result<StepFailureV1, ConsentStopV1> {
+) -> Result<StepFailureV1, Failure> {
     match failure {
-        GuardFailureV1::Consent(cause) => Err(cause),
+        GuardFailureV1::Consent(cause) => Err(Failure::Consent(cause)),
+        GuardFailureV1::Held => Err(Failure::Poisoned),
         GuardFailureV1::Step(step) => Ok(step),
-        GuardFailureV1::StalePin => Ok(stale_pin()),
-        GuardFailureV1::Lending(error) => Ok(lending_step(error, pending)),
+        refused => Ok(refused_step(refused, pending)),
     }
 }
 
@@ -302,7 +314,7 @@ fn guard_failure(
 ) -> Failure {
     match guard_step(failure, pending) {
         Ok(step) => confine(resolution(step, pending), scope),
-        Err(cause) => Failure::Consent(cause),
+        Err(ended) => ended,
     }
 }
 
@@ -453,7 +465,6 @@ async fn refusal_failure<P: MemberPortsV1>(ports: &mut P, refusal: ForkRefusalV1
         ForkRefusalV1::Guard(failure) => plain(failure),
         ForkRefusalV1::Check(answer) => Failure::End(answer),
         ForkRefusalV1::Create(error) => creation_failure_of(ports, error).await,
-        ForkRefusalV1::Held => Failure::Poisoned,
     }
 }
 

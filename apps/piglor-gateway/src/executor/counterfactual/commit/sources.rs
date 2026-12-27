@@ -5,16 +5,21 @@
 
 use pos_core::{ConsentAuthorityErrorV1, EntityId, ErasureHostErrorV1, Seq, TimelineId};
 use pos_runtime::counterfactual::request_plan::PlanBindingsV1;
-use pos_runtime::{ConsentSnapshotReadErrorV1, ErasureExecutionHostV1};
+use pos_runtime::{ConsentSnapshotReadErrorV1, ErasureExecutionHostV1, ScenarioRoomInputV1};
 
 use crate::executor::{
     consent_read::FencedReadErrorV1,
-    counterfactual::records::{ParentCutV1, RoomRevisionRefV1},
+    counterfactual::{
+        host_inputs::authority::RoomScopeV1,
+        records::{ParentCutV1, RoomRevisionRefV1},
+    },
     scenario_room::{bound_revision, RoomStoreErrorV1},
 };
 
+const SET_PERMITTED_BIT: u8 = 1;
+
 /// The values of one room revision and parent cut.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommitSourcesV1 {
     /// The values of the room revision.
     pub room: RoomSourcesV1,
@@ -40,7 +45,7 @@ impl CommitSourcesV1 {
 }
 
 /// The values of one room revision.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoomSourcesV1 {
     /// The Scenario Room.
     pub room_id: EntityId,
@@ -54,6 +59,8 @@ pub struct RoomSourcesV1 {
     pub scheduler_seed: [u8; 32],
     /// The Plugin composition hash.
     pub plugin_composition_hash: [u8; 32],
+    /// The scope an Intervention must fall inside.
+    pub scope: RoomScopeV1,
 }
 
 /// Why the values of a room revision were not read.
@@ -121,7 +128,19 @@ pub fn load_room_sources(
         descriptor_hash: *descriptor.descriptor_hash().as_bytes(),
         scheduler_seed: descriptor.input().scheduler_seed,
         plugin_composition_hash: *descriptor.plugin_composition_hash().as_bytes(),
+        scope: room_scope(descriptor.input()),
     })
+}
+
+/// The participants of a room, and whether its policy permits `set`.
+fn room_scope(input: &ScenarioRoomInputV1) -> RoomScopeV1 {
+    RoomScopeV1::new(
+        input
+            .participants
+            .iter()
+            .map(|participant| participant.entity_id.to_string()),
+        input.intervention_policy & SET_PERMITTED_BIT != 0,
+    )
 }
 
 /// Read the values of the referenced room revision and parent cut.

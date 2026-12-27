@@ -47,6 +47,13 @@
 //!
 //! The prior matching checkpoint is the last checkpoint of the longest equal
 //! checkpoint prefix whose tick is before the reported tick.
+//!
+//! # One stored result
+//!
+//! A run that holds only one stored value of the expected result cannot name
+//! the first differing Event. Its report is at the Projection checkpoint of
+//! the run with mismatch kind `Artifact`, the two values without a size, no
+//! prior matching checkpoint and no follow-on count.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -239,6 +246,31 @@ pub fn first_divergence_v1(
     findings.compare_driver_outputs(&expected.driver_outputs, &actual.driver_outputs);
     findings
         .into_report(context, (&expected.checkpoints, &actual.checkpoints))
+        .transpose()
+}
+
+/// Compare a result with its one stored value and report a difference at
+/// `checkpoint`.
+pub(crate) fn result_divergence_v1(
+    context: &DivergenceContextV1,
+    checkpoint: TickBoundaryCoordinateV1,
+    expected: [u8; 32],
+    actual: [u8; 32],
+) -> Result<Option<DivergenceReportV1>, CoreError> {
+    let mut findings = Findings::default();
+    findings.compare_whole(
+        DivergenceLocationKindV1::TickBoundary,
+        DivergenceMismatchKindV1::Artifact,
+        (
+            &BTreeMap::from([(checkpoint, expected)]),
+            &BTreeMap::from([(checkpoint, actual)]),
+        ),
+        |key, _| key.coordinate(),
+        |value| identity_digest(*value),
+    );
+    let no_checkpoints = BTreeMap::new();
+    findings
+        .into_report(context, (&no_checkpoints, &no_checkpoints))
         .transpose()
 }
 

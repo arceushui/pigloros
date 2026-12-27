@@ -8,7 +8,7 @@
 use ciborium::value::Value as Cbor;
 use pos_core::{
     CanonicalBytes, ErasureErrorV1, EventOriginV1, GatewayRevisionRecordV1,
-    GatewayRevisionTombstoneV1, SchemaVersion, Seq, Signature, WallTime,
+    GatewayRevisionTombstoneV1, Hash, SchemaVersion, Seq, Signature, WallTime,
 };
 use serde::Deserialize;
 
@@ -32,9 +32,9 @@ type Check = (&'static str, fn(&Record));
 /// The corpus checks, in corpus order.
 const CHECKS: [Check; 8] = [
     ("exq1-claim", check_claim),
-    ("exe1-root", check_root),
-    ("exe1-fork", check_fork),
-    ("exe1-foreign-descendant", check_descendant),
+    ("exe2-root", check_root),
+    ("exe2-fork", check_fork),
+    ("exe2-foreign-descendant", check_descendant),
     ("exr1-present", check_present),
     ("exr1-erased", check_erased),
     ("exm1-members", check_full_manifest),
@@ -244,7 +244,6 @@ fn fork_member() -> ExportEventsMemberV1 {
         fork: Some(ExportForkPointV1 {
             parent: timeline(0x21),
             fork_seq: 300,
-            parent_fork_hash: [0x73; 32],
         }),
         rows: vec![ExportEventRowV1::Kept(Box::new(kept(
             0x35,
@@ -262,7 +261,6 @@ fn descendant_member() -> ExportEventsMemberV1 {
         fork: Some(ExportForkPointV1 {
             parent: timeline(0x22),
             fork_seq: 1,
-            parent_fork_hash: [0x75; 32],
         }),
         rows: vec![
             ExportEventRowV1::Withheld(ExportWithheldReasonV1::OtherEntity),
@@ -324,12 +322,12 @@ fn full_manifest() -> ExportManifestV1 {
             row(
                 ExportDataSourceV1::Timeline(timeline(0x21)),
                 Fact::TimelineWithheld,
-                Some(content_of("exe1-root")),
+                Some(content_of("exe2-root")),
             ),
             row(
                 ExportDataSourceV1::Timeline(timeline(0x22)),
                 Fact::TimelineReadable,
-                Some(content_of("exe1-fork")),
+                Some(content_of("exe2-fork")),
             ),
             row(
                 ExportDataSourceV1::Timeline(timeline(0x23)),
@@ -835,7 +833,7 @@ fn every_record_is_closed() {
         &|bytes| decode_export_claim_v1(bytes).map(|_| ()),
     );
     assert_closed(
-        &bytes_of("exe1-root"),
+        &bytes_of("exe2-root"),
         MAX_EXPORT_MEMBER_BYTES_V1,
         &|bytes| decode_export_events_member_v1(bytes, actor()).map(|_| ()),
     );
@@ -1090,21 +1088,36 @@ fn an_events_member_names_only_its_actor_and_whole_fork_coordinates() {
     let decode = |bytes: &[u8], actor| decode_export_events_member_v1(bytes, actor).map(|_| ());
     assert_eq!(decode(&bytes, actor()), Ok(()));
     assert_eq!(decode(&bytes, other()), CORRUPT);
-    let partial = with_field(&bytes_of("exe1-fork"), 5, Cbor::Null);
+    let partial = with_field(&bytes_of("exe2-fork"), 5, Cbor::Null);
     assert_eq!(decode(&partial, actor()), CORRUPT);
+}
+
+/// The former Fork record, with the parent's chain hash, is refused.
+#[test]
+fn a_member_that_holds_a_parent_chain_hash_is_corrupt() {
+    let former = unhex(
+        "896445584531015022222222222222222222222222222222500a0a0a0a0a0a0a\
+     0a0a0a0a0a0a0a0a0a502121212121212121212121212121212119012c015820\
+     7373737373737373737373737373737373737373737373737373737373737373\
+     818d005035353535353535353535353535353535500a0a0a0a0a0a0a0a0a0a0a\
+     0a0a0a0a0a6b6e6f74652e666f726b6564405820838383838383838383838383\
+     838383838383838383838383838383838383838301f6f601f6f6f6",
+    );
+    let decoded = decode_export_events_member_v1(&former, actor());
+    assert_eq!(decoded.map(|_| ()), CORRUPT);
 }
 
 #[test]
 fn a_kept_row_with_an_invalid_identity_is_corrupt() {
-    let original = bytes_of("exe1-root");
+    let original = bytes_of("exe2-root");
     let record: Cbor = ok(ciborium::de::from_reader(original.as_slice()));
-    let mut rows = cbor_array(&cbor_array(&record)[8]).to_vec();
+    let mut rows = cbor_array(&cbor_array(&record)[7]).to_vec();
     let mut signed = cbor_array(&rows[1]).to_vec();
     let mut identity = cbor_array(&signed[11]).to_vec();
     identity[0] = Cbor::Text(String::new());
     signed[11] = Cbor::Array(identity.clone());
     rows[1] = Cbor::Array(signed.clone());
-    let empty_owner = with_field(&original, 8, Cbor::Array(rows.clone()));
+    let empty_owner = with_field(&original, 7, Cbor::Array(rows.clone()));
     let decode = |bytes: &[u8]| decode_export_events_member_v1(bytes, actor()).map(|_| ());
     assert_eq!(decode(&empty_owner), CORRUPT);
     identity[0] = Cbor::Text("owner-a".to_owned());
@@ -1112,7 +1125,7 @@ fn a_kept_row_with_an_invalid_identity_is_corrupt() {
     signed[11] = Cbor::Array(identity);
     rows[1] = Cbor::Array(signed);
     assert_eq!(
-        decode(&with_field(&original, 8, Cbor::Array(rows))),
+        decode(&with_field(&original, 7, Cbor::Array(rows))),
         CORRUPT
     );
 }
@@ -1164,7 +1177,7 @@ fn a_revision_member_is_bounded_and_keeps_its_content_fields_together() {
     assert_eq!(decode(with_field(&present, 8, bad_mode)), CORRUPT);
 }
 
-/// An `EXR1` never carries another subject's revision, as `EXE1` never
+/// An `EXR1` never carries another subject's revision, as `EXE2` never
 /// keeps another subject's row.
 #[test]
 fn a_revision_member_never_names_another_subject() {
@@ -1236,7 +1249,7 @@ fn a_manifest_row_must_match_its_class_and_content() {
         manifest_with(|manifest| manifest.members[3].fact = Fact::TimelineReadable),
         INVALID
     );
-    let content = Some(content_of("exe1-fork"));
+    let content = Some(content_of("exe2-fork"));
     assert_eq!(
         manifest_with(|manifest| manifest.members[2].content = content),
         INVALID
@@ -1386,15 +1399,15 @@ fn a_degraded_export_never_claims_exact() {
     assert_eq!(export_lifecycle_v1(&[]), SubjectExportLifecycleV1::Exported);
 }
 
-/// An `EXE1` header of an actor-owned root with no head, then `rows_head`.
+/// An `EXE2` header of an actor-owned root with no head, then `rows_head`.
 fn events_header(rows_head: &[u8]) -> Vec<u8> {
-    let mut bytes = vec![0x89, 0x64];
-    bytes.extend_from_slice(b"EXE1");
+    let mut bytes = vec![0x88, 0x64];
+    bytes.extend_from_slice(b"EXE2");
     bytes.extend_from_slice(&[0x01, 0x50]);
     bytes.extend_from_slice(&[0x23; 16]);
     bytes.push(0x50);
     bytes.extend_from_slice(&[0x0a; 16]);
-    bytes.extend_from_slice(&[0xf6, 0xf6, 0x00, 0xf6]);
+    bytes.extend_from_slice(&[0xf6, 0xf6, 0x00]);
     bytes.extend_from_slice(rows_head);
     bytes
 }

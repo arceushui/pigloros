@@ -1366,6 +1366,8 @@ const fn validate_optional_execution_profile_artifact_v1(
     }
 }
 
+/// The EPF1 bytes a Plugin registers under: none for the Generated source, and
+/// a live row of the host table for every other source.
 fn execution_profile_artifact_v1(
     profile_id: &str,
     source: OutputPolicySourceV1,
@@ -1376,8 +1378,14 @@ fn execution_profile_artifact_v1(
     }
     #[cfg(target_os = "linux")]
     {
-        host_execution_profile_bytes_v1(profile_id)
-            .map_err(|_| OutputAdmissionErrorV1::ArtifactInvalid { kind: "EPF1" })
+        [
+            pos_conformance::ExecutionProfileRowV1::LiveLocal,
+            pos_conformance::ExecutionProfileRowV1::LiveAirGapped,
+        ]
+        .into_iter()
+        .find(|row| row.profile_id() == profile_id)
+        .and_then(|row| host_execution_profile_bytes_v1(profile_id, row.scope()).ok())
+        .ok_or(OutputAdmissionErrorV1::ArtifactInvalid { kind: "EPF1" })
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1390,8 +1398,11 @@ fn execution_profile_artifact_v1(
 use pos_conformance::host_verified_execution_profile_bytes_v1 as host_execution_profile_bytes_v1;
 
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+type TestHostProfile = (String, pos_conformance::DeploymentScopeV1, Vec<u8>);
+
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 thread_local! {
-    static TEST_HOST_PROFILE: std::cell::RefCell<Option<(String, Vec<u8>)>> =
+    static TEST_HOST_PROFILE: std::cell::RefCell<Option<TestHostProfile>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -1401,23 +1412,28 @@ thread_local! {
 /// test reaches production registration with a host profile.
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 #[doc(hidden)]
-pub fn install_test_host_execution_profile_v1(profile_id: &str, bytes: Vec<u8>) {
-    TEST_HOST_PROFILE.set(Some((profile_id.to_owned(), bytes)));
+pub fn install_test_host_execution_profile_v1(
+    profile_id: &str,
+    scope: pos_conformance::DeploymentScopeV1,
+    bytes: Vec<u8>,
+) {
+    TEST_HOST_PROFILE.set(Some((profile_id.to_owned(), scope, bytes)));
 }
 
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 fn host_execution_profile_bytes_v1(
     profile_id: &str,
+    scope: pos_conformance::DeploymentScopeV1,
 ) -> Result<Vec<u8>, pos_conformance::BundleContractErrorV1> {
     TEST_HOST_PROFILE
         .with_borrow(|profile| {
             profile
                 .as_ref()
-                .filter(|(id, _)| *id == profile_id)
-                .map(|(_, bytes)| bytes.clone())
+                .filter(|(id, row_scope, _)| *id == profile_id && *row_scope == scope)
+                .map(|(_, _, bytes)| bytes.clone())
         })
         .map_or_else(
-            || pos_conformance::host_verified_execution_profile_bytes_v1(profile_id),
+            || pos_conformance::host_verified_execution_profile_bytes_v1(profile_id, scope),
             Ok,
         )
 }
@@ -1764,16 +1780,38 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn installed_sources_take_epf1_from_the_host_lookup_of_the_selected_profile() {
+        use pos_conformance::DeploymentScopeV1::{AirGapped, Local};
         let bytes = b"host profile".to_vec();
-        install_test_host_execution_profile_v1("deterministic-local-v1", bytes.clone());
-        assert_eq!(
-            execution_profile_artifact_v1("deterministic-local-v1", OutputPolicySourceV1::Gateway),
-            Ok(bytes)
-        );
-        assert_eq!(
-            execution_profile_artifact_v1("live-local-v1", OutputPolicySourceV1::Gateway),
-            Err(OutputAdmissionErrorV1::ArtifactInvalid { kind: "EPF1" })
-        );
+        let refused = Err(OutputAdmissionErrorV1::ArtifactInvalid { kind: "EPF1" });
+        for (installed, scope, other, other_scope) in [
+            ("live-local-v1", Local, "live-air-gapped-v1", AirGapped),
+            ("live-air-gapped-v1", AirGapped, "live-local-v1", Local),
+        ] {
+            let artifact = |id| execution_profile_artifact_v1(id, OutputPolicySourceV1::Gateway);
+            install_test_host_execution_profile_v1(installed, scope, bytes.clone());
+            assert_eq!(artifact(installed), Ok(bytes.clone()));
+            assert_eq!(artifact(other), refused);
+            install_test_host_execution_profile_v1(installed, other_scope, bytes.clone());
+            assert_eq!(artifact(installed), refused);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_live_profile_registers_whatever_the_host_table_holds() {
+        use pos_conformance::DeploymentScopeV1::{AirGapped, Local};
+        for (profile_id, scope) in [
+            ("replay-v1", Local),
+            ("replay-v1", AirGapped),
+            ("deterministic-local-v1", Local),
+            ("deterministic-air-gapped-v1", AirGapped),
+        ] {
+            install_test_host_execution_profile_v1(profile_id, scope, b"host profile".to_vec());
+            assert_eq!(
+                execution_profile_artifact_v1(profile_id, OutputPolicySourceV1::Gateway),
+                Err(OutputAdmissionErrorV1::ArtifactInvalid { kind: "EPF1" })
+            );
+        }
     }
 
     #[test]

@@ -1,0 +1,36 @@
+[Unit]
+Description=Create the Piglor Gateway trust state store
+
+[Service]
+Type=oneshot
+User=pigloros
+Group=pigloros
+UMask=0077
+StateDirectory=pigloros
+StateDirectoryMode=0700
+LoadCredentialEncrypted=pigloros.release-trust:/etc/credstore.encrypted/pigloros.release-trust.cred
+ExecStart=/usr/bin/piglor-gateway provision-trust-state /var/lib/pigloros/trust-policy-genesis.tps1
+NoNewPrivileges=yes
+PrivateMounts=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/pigloros
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
