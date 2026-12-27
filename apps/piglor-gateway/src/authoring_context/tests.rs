@@ -151,6 +151,7 @@ fn strict_semver_core_rejects_leading_zeros_and_invalid_parts() {
         "1.a.0",
         "1.2.3-rc.1",
         "1",
+        "1..0",
     ] {
         assert_eq!(parse_strict_semver_core(invalid), None, "{invalid}");
     }
@@ -178,6 +179,11 @@ fn admitted_plugins_sort_numerically_and_fail_closed_on_bounds() -> TestResult {
         ]
     );
 
+    let exact_len_id = "a".repeat(MAX_PLUGIN_ID_BYTES);
+    assert!(
+        canonical_admitted_plugins(&[plugin_entry(exact_len_id.as_str(), "0.1.0", digest_a)])
+            .is_ok()
+    );
     let long_id = "a".repeat(MAX_PLUGIN_ID_BYTES + 1);
     for bad_id in ["", long_id.as_str(), "Alpha", "1alpha", "bad/id", "badA"] {
         assert!(
@@ -192,6 +198,13 @@ fn admitted_plugins_sort_numerically_and_fail_closed_on_bounds() -> TestResult {
     ])
     .is_err());
 
+    let exact_max_plugins = (0..MAX_REQUIRED_PLUGINS_V1)
+        .map(|index| plugin_entry(&format!("plugin-{index:02}"), "0.1.0", digest_a))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        canonical_admitted_plugins(&exact_max_plugins)?.len(),
+        MAX_REQUIRED_PLUGINS_V1
+    );
     let too_many = (0..=MAX_REQUIRED_PLUGINS_V1)
         .map(|index| plugin_entry(&format!("plugin-{index:02}"), "0.1.0", digest_a))
         .collect::<Vec<_>>();
@@ -209,12 +222,23 @@ fn world_bodies_and_generation_enforce_bounds() -> TestResult {
     );
     assert!(canonical_world_bodies(&[first, first]).is_err());
 
+    let exact_max_bodies = (0..MAX_WORLD_BODIES)
+        .map(|index| EntityId::from_ulid(Ulid::from_parts(1_700_000_000_000, index as u128)))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        canonical_world_bodies(&exact_max_bodies)?.len(),
+        MAX_WORLD_BODIES
+    );
     let too_many = (0..=MAX_WORLD_BODIES)
         .map(|index| EntityId::from_ulid(Ulid::from_parts(1_700_000_000_000, index as u128)))
         .collect::<Vec<_>>();
     assert!(canonical_world_bodies(&too_many).is_err());
 
     assert_eq!(checked_generation(1, 0, 1, 1), Some(3));
+    assert_eq!(
+        checked_generation(MAX_SAFE_JSON_INTEGER, 0, 0, 0),
+        Some(MAX_SAFE_JSON_INTEGER)
+    );
     assert_eq!(checked_generation(1, MAX_SAFE_JSON_INTEGER + 1, 0, 0), None);
     assert_eq!(checked_generation(MAX_SAFE_JSON_INTEGER, 1, 0, 0), None);
     assert_eq!(checked_generation(MAX_SAFE_JSON_INTEGER, 0, 1, 0), None);
