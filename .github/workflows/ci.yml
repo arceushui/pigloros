@@ -1061,10 +1061,14 @@ jobs:
       # The example seals the copy that the running Gateway will write.
       - name: Build the drill's sealer of key file copies
         run: cargo build -p pos-resident-keys --locked --example resident_drill_copy
+      # The drill signs the erasure bundle that the running Gateway needs.
+      - name: Build the drill's signer of trust records
+        run: cargo build -p pos-conformance --locked --bin sign-conformance-report
       - name: Run the resident key script and its units under systemd
         run: >
           scripts/check_resident_keys_systemd.py target/debug/piglor-gateway
           target/debug/examples/resident_drill_copy
+          target/debug/sign-conformance-report
       - name: Refuse a release build of the hand-built credential feature
         run: |
           set -euo pipefail

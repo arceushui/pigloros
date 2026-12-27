@@ -328,8 +328,11 @@ impl Host {
     /// An active person key, an older database without the erasure that
     /// then destroys it, and that database put back.
     async fn put_back_before_an_erasure(&self) -> TestResult<([u8; 16], Value)> {
+        // No `?` shares a statement with an await, so no error is held across
+        // one (`future_not_send`).
+        let person = actor()?;
         let serving = self.serve()?;
-        let key_id = serving.person_key(actor()?).await?;
+        let key_id = serving.person_key(person).await?;
         serving.stop().await?;
         let backup = self.back_up_database()?;
         let serving = self.serve()?;
@@ -404,11 +407,13 @@ impl Serving {
     async fn person_key(&self, person: EntityId) -> TestResult<[u8; 16]> {
         let deadline = Instant::now() + Duration::from_mins(1);
         loop {
-            match self.gateway.resident_person_key(person).await {
+            let asked = self.gateway.resident_person_key(person).await;
+            match asked {
                 Ok(key_id) => return Ok(key_id),
                 Err(error) if Instant::now() > deadline => return Err(error.into()),
-                Err(_) => tokio::time::sleep(TICK).await,
+                Err(_) => {}
             }
+            tokio::time::sleep(TICK).await;
         }
     }
 
@@ -511,7 +516,8 @@ async fn a_served_host_assigns_copies_and_destroys_person_keys() -> TestResult {
         Some(ResidentKeyStateV1::Destroyed)
     );
     assert_ne!(serving.person_key(actor()?).await?, key_id);
-    serving.stop().await
+    serving.stop().await?;
+    Ok(())
 }
 
 /// While the key file can't be written, an erasure's key step is refused: the
@@ -578,7 +584,8 @@ async fn a_refused_key_deletion_stays_pending_until_the_file_is_written() -> Tes
     );
     // The log names the key now, so it can be removed once more.
     assert_eq!(serving.keys()?.remove_person_key(&removal), Ok(()));
-    serving.stop().await
+    serving.stop().await?;
+    Ok(())
 }
 
 /// After an older database is put back, every route but health and the
@@ -640,7 +647,8 @@ async fn an_older_database_closes_the_routes_until_the_erasure_is_repeated() -> 
     );
     assert!(host.status().contains("Erasures still to be repeated: 0"));
     assert_ne!(serving.person_key(actor()?).await?, key_id);
-    serving.stop().await
+    serving.stop().await?;
+    Ok(())
 }
 
 /// An erasure of a person whom the Local Principal record doesn't name can't
@@ -676,7 +684,8 @@ async fn a_repeat_that_nobody_here_can_ask_for_keeps_the_routes_open() -> TestRe
     fs::remove_file(&status_file)?;
     eventually!("the upkeep didn't run", status_file.exists());
     assert_eq!(serving.status_of("/v1/ledger").await?, StatusCode::OK);
-    serving.stop().await
+    serving.stop().await?;
+    Ok(())
 }
 
 /// The log names the erasure but not the person's key, as when the key's
@@ -723,7 +732,8 @@ async fn a_refused_key_keeps_the_routes_closed_after_an_older_database() -> Test
         serving.status_of("/v1/ledger").await? == StatusCode::OK
     );
     assert!(!host.holds(key_id)?);
-    serving.stop().await
+    serving.stop().await?;
+    Ok(())
 }
 
 /// The Fork-admission socket of a closed Gateway answers
@@ -768,7 +778,8 @@ async fn the_fork_socket_is_closed_while_an_erasure_has_to_be_repeated() -> Test
         request(&socket, &bind_payload(6), false)?.starts_with(&BIND_OK)
     );
     listener.stop().await?;
-    serving.stop().await
+    serving.stop().await?;
+    Ok(())
 }
 
 /// An erasure that was asked for holds its subject before any key is touched:
@@ -809,7 +820,8 @@ async fn a_held_subject_gets_no_person_key() -> TestResult {
         serving.gateway.resident_person_key(other_actor()?).await,
         Ok(ready.0)
     );
-    serving.stop().await
+    serving.stop().await?;
+    Ok(())
 }
 
 /// A key is given back only if the store surely holds no row for it.
@@ -842,7 +854,8 @@ async fn a_reserved_key_is_given_back_only_without_a_row() -> TestResult {
     keys.give_back_unless_stored(&serving.gateway.store, key_id)
         .await;
     assert_ne!(keys.reserve().map(|(next, _)| next), Some(key_id));
-    serving.stop().await
+    serving.stop().await?;
+    Ok(())
 }
 
 /// A start whose deletion log is full keeps what it can't log: the key stays
@@ -966,7 +979,8 @@ async fn a_start_does_not_wait_for_a_hung_second_place() -> TestResult {
     serving.receipted(&receipt).await?;
     assert!(!host.holds(key_id)?);
     assert!(host.status().contains("Copy job: out since"));
-    serving.stop().await
+    serving.stop().await?;
+    Ok(())
 }
 
 /// A copy that hangs while the Gateway serves holds up nothing else: the
@@ -997,7 +1011,8 @@ async fn a_hung_copy_does_not_keep_the_town_closed() -> TestResult {
         serving.status_of("/v1/ledger").await? == StatusCode::OK
     );
     assert!(host.status().contains("Copy job: out since"));
-    serving.stop().await
+    serving.stop().await?;
+    Ok(())
 }
 
 /// A job on the second place that is lost, as when its thread can't be made,
@@ -1030,7 +1045,8 @@ async fn a_lost_copy_job_writes_no_copy() -> TestResult {
         Err(ResidentPersonKeyErrorV1::Unavailable)
     );
     assert!(!host.place.path().join("resident-keys.v1.copy").exists());
-    serving.stop().await
+    serving.stop().await?;
+    Ok(())
 }
 
 /// What a store doesn't take is kept for the next wake, and what it doesn't
@@ -1089,7 +1105,8 @@ async fn a_start_waits_for_a_held_key_file() -> TestResult {
     });
     let serving = host.serve()?;
     release.join().map_err(|_| "the holding thread panicked")?;
-    serving.stop().await
+    serving.stop().await?;
+    Ok(())
 }
 
 /// The status says that the operator closed erasure admissions.
@@ -1103,7 +1120,8 @@ async fn the_status_says_why_erasure_requests_are_refused() -> TestResult {
         host.status()
             .contains("New erasure requests: refused, because the operator closed admissions")
     );
-    serving.stop().await
+    serving.stop().await?;
+    Ok(())
 }
 
 /// A Gateway without resident keys has no person key and nothing to look

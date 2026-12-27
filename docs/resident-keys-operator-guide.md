@@ -79,6 +79,11 @@ The script makes the file key as the credential
 `/etc/credstore.encrypted/pigloros.resident-keys.cred`, bound to this host's TPM chip if it has a
 usable one. Without one it warns: a copy of the disk then holds everything.
 
+3. Start the Gateway again. It must now serve with `--require-local-erasure`, with the credentials
+   that [Local erasure](../apps/piglor-gateway/README.md#serving-with-the-local-erasure-authority)
+   needs, or the start is refused. The shipped unit has neither, so give them in a drop-in of
+   `piglor-gateway.service`.
+
 ## Setting up the backup and proving it
 
 1. On a machine that is offline: `piglor-gateway resident-keys make-recovery-key <public-key-file>`.
