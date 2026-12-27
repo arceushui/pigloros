@@ -42,30 +42,30 @@ impl ResidentKeyFilePortV1 for RefusingKeyFileV1 {
     }
 }
 
-/// A draft of `subject` for the resource and idempotency key of `salt`.
-fn salted_draft(
+/// A draft of `subject` for the resource and idempotency key `number`.
+fn numbered_draft(
     subject: EntityId,
-    salt: u8,
+    number: u8,
 ) -> Result<GatewayRevisionDraftV1, GatewayRevisionErrorV1> {
     GatewayRevisionDraftV1::try_new(
         GatewayRevisionIdempotencyV1::new(
             [9; 16],
             GatewayRevisionKindV1::Preference,
-            [salt; 32],
+            [number; 32],
             [3; 32],
         ),
-        [salt; 16],
+        [number; 16],
         None,
         subject,
         [5; 32],
-        vec![salt; 4],
+        vec![number; 4],
     )
 }
 
-fn salted_key(salt: u8) -> GatewayRevisionKeyV1 {
+fn numbered_key(number: u8) -> GatewayRevisionKeyV1 {
     GatewayRevisionKeyV1::new(
         GatewayRevisionKindV1::Preference,
-        [salt; 16],
+        [number; 16],
         std::num::NonZeroU64::MIN,
     )
 }
@@ -81,10 +81,10 @@ fn commit(
 
 type Loaded = Result<Option<GatewayRevisionStateV1>, GatewayRevisionErrorV1>;
 
-fn load(host: &mut ErasureExecutionHostV1, salt: u8) -> Result<Loaded, Box<dyn Error>> {
+fn load(host: &mut ErasureExecutionHostV1, number: u8) -> Result<Loaded, Box<dyn Error>> {
     Ok(host
         .command_sender()?
-        .with_gateway_revisions(|port| port.load_gateway_revision(salted_key(salt)))?)
+        .with_gateway_revisions(|port| port.load_gateway_revision(numbered_key(number)))?)
 }
 
 fn looked_up(
@@ -108,11 +108,11 @@ const fn is_erased(loaded: &Loaded) -> bool {
     matches!(loaded, Ok(Some(GatewayRevisionStateV1::Erased(_))))
 }
 
-/// What the store itself holds at the revision of `salt`.
-fn stored(host: &ErasureExecutionHostV1, salt: u8) -> Loaded {
+/// What the store itself holds at the revision of resource `number`.
+fn stored(host: &ErasureExecutionHostV1, number: u8) -> Loaded {
     host.store
         .host_store_ref()
-        .load_gateway_revision(salted_key(salt))
+        .load_gateway_revision(numbered_key(number))
 }
 
 /// A host with a mode-bound store in which `subject` holds a person key.
@@ -126,7 +126,7 @@ fn keyed_host(subject: EntityId) -> Result<ErasureExecutionHostV1, Box<dyn Error
 fn the_store_holds_a_person_row_and_the_port_answers_its_content() -> TestResult {
     let subject = EntityId::new();
     let mut host = keyed_host(subject)?;
-    let committed = commit(&mut host, salted_draft(subject, 1)?)?;
+    let committed = commit(&mut host, numbered_draft(subject, 1)?)?;
     let Ok(GatewayRevisionCommitV1::Committed(record)) = committed else {
         return Err("the draft was not committed".into());
     };
@@ -137,11 +137,11 @@ fn the_store_holds_a_person_row_and_the_port_answers_its_content() -> TestResult
     let parsed = PersonRowV1::from_bytes(sealed)?;
     assert_eq!(
         (parsed.person_id(), parsed.revision(), parsed.epoch()),
-        (subject, salted_key(1), 1)
+        (subject, numbered_key(1), 1)
     );
     assert_eq!(content(&load(&mut host, 1)?), Some([1; 4].as_slice()));
 
-    let replayed = commit(&mut host, salted_draft(subject, 1)?)?;
+    let replayed = commit(&mut host, numbered_draft(subject, 1)?)?;
     assert!(matches!(
         replayed,
         Ok(GatewayRevisionCommitV1::Replayed(GatewayRevisionStateV1::Present(record)))
@@ -156,10 +156,10 @@ fn one_command_reads_two_peoples_revisions_under_their_own_keys() -> TestResult 
     let (first, second) = (EntityId::new(), EntityId::new());
     let mut host = keyed_host(first)?;
     host.assign_test_person_key(second)?;
-    commit(&mut host, salted_draft(first, 1)?)??;
-    commit(&mut host, salted_draft(second, 2)?)??;
+    commit(&mut host, numbered_draft(first, 1)?)??;
+    commit(&mut host, numbered_draft(second, 2)?)??;
     let loaded = host.command_sender()?.with_gateway_revisions(|port| {
-        [1, 1, 2, 1].map(|salt| port.load_gateway_revision(salted_key(salt)))
+        [1, 1, 2, 1].map(|number| port.load_gateway_revision(numbered_key(number)))
     })?;
     assert_eq!(
         loaded.each_ref().map(content),
@@ -174,11 +174,11 @@ fn one_command_reads_two_peoples_revisions_under_their_own_keys() -> TestResult 
 fn the_port_opens_a_revision_for_its_own_subject_only() -> TestResult {
     let subject = EntityId::new();
     let mut host = keyed_host(subject)?;
-    commit(&mut host, salted_draft(subject, 1)?)??;
+    commit(&mut host, numbered_draft(subject, 1)?)??;
     let (own, other) = host.command_sender()?.with_gateway_revisions(|port| {
         (
-            port.load_gateway_revision_of(salted_key(1), subject),
-            port.load_gateway_revision_of(salted_key(1), EntityId::new()),
+            port.load_gateway_revision_of(numbered_key(1), subject),
+            port.load_gateway_revision_of(numbered_key(1), EntityId::new()),
         )
     })?;
     assert_eq!(content(&own), Some([1; 4].as_slice()));
@@ -189,7 +189,7 @@ fn the_port_opens_a_revision_for_its_own_subject_only() -> TestResult {
 #[test]
 fn a_new_revision_needs_an_active_person_key() -> TestResult {
     let mut host = mode_bound_gateway_host()?;
-    let refused = commit(&mut host, salted_draft(EntityId::new(), 1)?)?;
+    let refused = commit(&mut host, numbered_draft(EntityId::new(), 1)?)?;
     assert_eq!(refused, Err(GatewayRevisionErrorV1::PersonKeyNotActive));
     assert_eq!(stored(&host, 1), Ok(None));
     Ok(())
@@ -199,10 +199,10 @@ fn a_new_revision_needs_an_active_person_key() -> TestResult {
 fn a_row_is_neither_written_nor_read_without_the_key_file() -> TestResult {
     let subject = EntityId::new();
     let mut host = keyed_host(subject)?;
-    commit(&mut host, salted_draft(subject, 1)?)??;
+    commit(&mut host, numbered_draft(subject, 1)?)??;
     host.resident_key_file = None;
     assert_eq!(
-        commit(&mut host, salted_draft(subject, 2)?)?,
+        commit(&mut host, numbered_draft(subject, 2)?)?,
         Err(GatewayRevisionErrorV1::PersonKeyNotActive)
     );
     assert_eq!(stored(&host, 2), Ok(None));
@@ -211,7 +211,7 @@ fn a_row_is_neither_written_nor_read_without_the_key_file() -> TestResult {
         Err(GatewayRevisionErrorV1::Unavailable)
     );
     assert_eq!(
-        commit(&mut host, salted_draft(subject, 1)?)?,
+        commit(&mut host, numbered_draft(subject, 1)?)?,
         Err(GatewayRevisionErrorV1::Unavailable)
     );
     Ok(())
@@ -221,10 +221,10 @@ fn a_row_is_neither_written_nor_read_without_the_key_file() -> TestResult {
 fn a_key_file_refusal_fails_the_write_and_the_read() -> TestResult {
     let subject = EntityId::new();
     let mut host = keyed_host(subject)?;
-    commit(&mut host, salted_draft(subject, 1)?)??;
+    commit(&mut host, numbered_draft(subject, 1)?)??;
     host.bind_resident_key_file(Arc::new(RefusingKeyFileV1));
     assert_eq!(
-        commit(&mut host, salted_draft(subject, 2)?)?,
+        commit(&mut host, numbered_draft(subject, 2)?)?,
         Err(GatewayRevisionErrorV1::Unavailable)
     );
     assert_eq!(
@@ -238,27 +238,27 @@ fn a_key_file_refusal_fails_the_write_and_the_read() -> TestResult {
 fn a_row_under_a_key_that_is_not_active_reads_as_erased_and_is_still_erasable() -> TestResult {
     let subject = EntityId::new();
     let mut host = keyed_host(subject)?;
-    commit(&mut host, salted_draft(subject, 1)?)??;
+    commit(&mut host, numbered_draft(subject, 1)?)??;
     host.pend_test_person_key(subject)?;
 
     assert!(is_erased(&load(&mut host, 1)?));
     assert!(is_erased(&looked_up(
         &mut host,
-        &salted_draft(subject, 1)?
+        &numbered_draft(subject, 1)?
     )?));
     assert!(matches!(
-        commit(&mut host, salted_draft(subject, 1)?)?,
+        commit(&mut host, numbered_draft(subject, 1)?)?,
         Ok(GatewayRevisionCommitV1::Replayed(
             GatewayRevisionStateV1::Erased(_)
         ))
     ));
     assert_eq!(
-        commit(&mut host, salted_draft(subject, 2)?)?,
+        commit(&mut host, numbered_draft(subject, 2)?)?,
         Err(GatewayRevisionErrorV1::PersonKeyNotActive)
     );
     assert!(content(&stored(&host, 1)).is_some());
 
-    let permit = pos_core::GatewayRevisionErasureHostV1::new().authorize_erasure(salted_key(1));
+    let permit = pos_core::GatewayRevisionErasureHostV1::new().authorize_erasure(numbered_key(1));
     let erased = host
         .command_sender()?
         .with_gateway_revisions(|port| port.erase_gateway_revision(permit))?;
@@ -275,15 +275,18 @@ fn a_row_under_a_key_that_is_not_active_reads_as_erased_and_is_still_erasable() 
 fn a_recorded_request_is_looked_up_for_its_own_subject_only() -> TestResult {
     let subject = EntityId::new();
     let mut host = keyed_host(subject)?;
-    assert_eq!(looked_up(&mut host, &salted_draft(subject, 1)?)?, Ok(None));
-    commit(&mut host, salted_draft(subject, 1)?)??;
     assert_eq!(
-        content(&looked_up(&mut host, &salted_draft(subject, 1)?)?),
+        looked_up(&mut host, &numbered_draft(subject, 1)?)?,
+        Ok(None)
+    );
+    commit(&mut host, numbered_draft(subject, 1)?)??;
+    assert_eq!(
+        content(&looked_up(&mut host, &numbered_draft(subject, 1)?)?),
         Some([1; 4].as_slice())
     );
     assert!(is_erased(&looked_up(
         &mut host,
-        &salted_draft(EntityId::new(), 1)?
+        &numbered_draft(EntityId::new(), 1)?
     )?));
     Ok(())
 }
