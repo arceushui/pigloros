@@ -622,7 +622,8 @@ cannot be read refuses fresh requests as a retryable `503 temporarily-unavailabl
 
 [Installing on a host](#installing-on-a-host) has the commands. `provision-local-principal` opens
 a store with an erasure identity through the Local erasure recovery, so it also runs after erasure
-requests. The other provisioning commands keep the closed erasure authority, so they must run
+requests. So does a re-run of `provision-local-erasure` on a store that already has its Erasure
+Host Timeline. The other provisioning commands keep the closed erasure authority, so they must run
 before the first erasure request: a store that holds one refuses them. A serve that requires the
 Local erasure authority refuses to start without the trust state store and the four credentials. A
 store that holds erasure requests also refuses the closed composition if the flag is removed.
