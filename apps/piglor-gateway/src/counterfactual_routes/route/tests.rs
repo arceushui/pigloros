@@ -203,17 +203,16 @@ async fn a_fork_is_admitted_and_read_over_the_routes() -> TestResult {
         )
         .await
         .map_err(|error| format!("{error:?}"))?;
-    let correlation = format!("{:032x}", u128::from_be_bytes(fork.view.correlation_id));
+    let correlation = format!("{:032x}", u128::from_be_bytes(fork.correlation_id));
     let own = json!({"correlation_id": correlation, "label": "first"});
-    let shared = resource(&forking, "fork", &id, fork.view.resource.provenance_digest);
+    let shared = resource(&forking, "fork", &id, fork.resource.provenance_digest);
     let expected = joined(joined(shared, member()), own);
     let read = format!("/v1/forks/{id}");
     let answered = send(&app, "GET", &read, None, None).await?;
     assert_eq!(answered, (StatusCode::OK, expected));
 
-    // A failed member of an uninstalled profile.
-    fork.installed = false;
-    fork.view.member.failure = Some(FailureV1 {
+    // A failed member.
+    fork.member.failure = Some(FailureV1 {
         code: "counterfactual-incomplete".to_owned(),
         retryable: false,
     });
@@ -221,10 +220,6 @@ async fn a_fork_is_admitted_and_read_over_the_routes() -> TestResult {
     assert_eq!(
         rendered["failure"],
         json!({"code": "counterfactual-incomplete", "retryable": false})
-    );
-    assert_eq!(
-        rendered["execution_profile"],
-        json!({"profile_kind": "epf1", "state": "unavailable", "reason": "not-installed"})
     );
 
     let not_found = refused(StatusCode::NOT_FOUND, "not-found-or-unavailable");
@@ -287,7 +282,7 @@ async fn an_ensemble_is_admitted_and_read_over_the_routes() -> TestResult {
         )
         .await
         .map_err(|error| format!("{error:?}"))?;
-    let provenance = ensemble.view.resource.provenance_digest;
+    let provenance = ensemble.resource.provenance_digest;
     let fork = |ordinal: u8, condition: &str| {
         joined(
             member(),

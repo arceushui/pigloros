@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use axum::{http::StatusCode, Router};
 use piglor_ledger::LedgerView;
+use pos_conformance::hex_digest;
 use pos_core::{world_bodies_timeline, EventId, ProposedAction, TimelineId};
 use pos_runtime::{ErasureCoordinatorCompositionV1, ErasureExecutionHostV1, PreviewRequestV1};
 use pos_store::StoreConfig;
@@ -981,7 +982,9 @@ impl Forkable {
         };
         let operations = [
             GatewayOperationV1::CREATE_FORK,
+            GatewayOperationV1::READ_FORK,
             GatewayOperationV1::CREATE_ENSEMBLE,
+            GatewayOperationV1::READ_ENSEMBLE,
         ];
         let directory = tempfile::tempdir()?;
         let served = served_granting(
@@ -1081,5 +1084,69 @@ async fn every_refusal_of_the_live_row_stops_fresh_forks_ensembles_and_strict_pr
         gateway.shutdown().await?;
         drop((gateway, directory));
     }
+    Ok(())
+}
+
+/// The `200` body of the counterfactual resource at `uri`.
+async fn resource_of(gateway: &Gateway, uri: &str) -> TestResult<Value> {
+    let (status, body) = send(&app_of(gateway), "GET", uri, None, None).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    Ok(body)
+}
+
+#[tokio::test]
+async fn a_revoked_strict_row_stops_fresh_forks_and_keeps_every_read() -> TestResult {
+    let Forkable {
+        deployment,
+        directory,
+        gateway,
+        preview,
+        fork,
+        ensemble,
+    } = Forkable::compose().await?;
+    let digest = deployment.digest(Row::DeterministicLocal);
+    let forked_id = Box::pin(forked(&gateway, "f-1", &fork))
+        .await??
+        .claim_event_id;
+    let ensemble_id = Box::pin(forked(&gateway, "e-1", &ensemble))
+        .await??
+        .claim_event_id;
+    let installed = json!({
+        "profile_kind": "epf1",
+        "state": "installed",
+        "profile_id": STRICT,
+        "profile_digest": hex_digest(&digest),
+    });
+    let mut admitted = Vec::new();
+    for uri in [
+        format!("/v1/forks/{forked_id}"),
+        format!("/v1/ensembles/{ensemble_id}"),
+    ] {
+        let body = resource_of(&gateway, &uri).await?;
+        assert_eq!(body["execution_profile"], installed, "{uri}");
+        admitted.push((uri, body));
+    }
+
+    // Only the row a fresh Fork asks for is revoked.
+    deployment.advance(|successor| revoke_digest(successor, digest))?;
+    assert_eq!(
+        Box::pin(forked(&gateway, "f-2", &fork)).await?,
+        Err("IncompatibleProfile".to_owned())
+    );
+    assert_eq!(
+        live_preview(&gateway, "p-live", &preview).await?,
+        Ok(deployment.digest(Row::LiveLocal))
+    );
+    // The same Gateway with no strict row installed.
+    let tuples = deployment.tuples(&[Row::LiveLocal]);
+    let uninstalled = gateway
+        .clone()
+        .with_table_profiles(&tuples, &deployment.path(), LOCAL, None);
+    for (uri, body) in &admitted {
+        assert_eq!(resource_of(&gateway, uri).await?, *body, "{uri}");
+        assert_eq!(resource_of(&uninstalled, uri).await?, *body, "{uri}");
+    }
+    gateway.shutdown().await?;
+    drop((gateway, uninstalled, directory));
     Ok(())
 }

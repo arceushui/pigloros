@@ -218,24 +218,6 @@ pub struct CounterfactualReceiptV1 {
     pub profile_digest: [u8; 32],
 }
 
-/// One Fork as `getFork` answers it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ForkResourceV1 {
-    /// The read model.
-    pub view: ForkViewV1,
-    /// Whether the claim's EPF1 is still installed.
-    pub installed: bool,
-}
-
-/// One Ensemble as `getEnsemble` answers it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EnsembleResourceV1 {
-    /// The read model.
-    pub view: EnsembleViewV1,
-    /// Whether the claim's EPF1 is still installed.
-    pub installed: bool,
-}
-
 /// The decision's values a counterfactual operation uses.
 struct ActingV1 {
     principal_id: [u8; 16],
@@ -474,7 +456,7 @@ impl Gateway {
         &self,
         permit: GatewayOperationPermitV1,
         claim_event_id: Ulid,
-    ) -> Result<ForkResourceV1, CounterfactualErrorV1> {
+    ) -> Result<ForkViewV1, CounterfactualErrorV1> {
         let (permit, query) = self
             .readable_claim(permit, CounterfactualKindV1::Fork, claim_event_id)
             .await?;
@@ -487,8 +469,7 @@ impl Gateway {
             })
             .await?;
         drop(permit);
-        let installed = self.still_installed(&view.resource.claim).await;
-        Ok(ForkResourceV1 { view, installed })
+        Ok(view)
     }
 
     /// Read one Ensemble under its decision's `permit`, as
@@ -500,7 +481,7 @@ impl Gateway {
         &self,
         permit: GatewayOperationPermitV1,
         claim_event_id: Ulid,
-    ) -> Result<EnsembleResourceV1, CounterfactualErrorV1> {
+    ) -> Result<EnsembleViewV1, CounterfactualErrorV1> {
         let (permit, query) = self
             .readable_claim(permit, CounterfactualKindV1::Ensemble, claim_event_id)
             .await?;
@@ -513,8 +494,7 @@ impl Gateway {
             })
             .await?;
         drop(permit);
-        let installed = self.still_installed(&view.resource.claim).await;
-        Ok(EnsembleResourceV1 { view, installed })
+        Ok(view)
     }
 
     /// The refusal of `getEnsembleResult`: no Ensemble has a result yet, so
@@ -819,13 +799,6 @@ impl Gateway {
         let recorded = self.recorded_denial(&authorization, pending).await;
         drop(authorization);
         recorded
-    }
-
-    /// Whether the EPF1 the claim committed under is still installed.
-    async fn still_installed(&self, claim: &ClaimRecordV1) -> bool {
-        self.installed_profile(claim.profile_id.clone())
-            .await
-            .is_some_and(|(_, digest, ..)| digest == claim.profile_digest)
     }
 
     /// Run one counterfactual store operation on the store worker.

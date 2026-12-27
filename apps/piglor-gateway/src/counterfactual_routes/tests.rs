@@ -237,7 +237,7 @@ impl Forking {
             .map_err(failed))
     }
 
-    async fn read_fork(&self, id: Ulid) -> TestResult<Result<ForkResourceV1, String>> {
+    async fn read_fork(&self, id: Ulid) -> TestResult<Result<ForkViewV1, String>> {
         read_fork_on(&self.gateway, id).await
     }
 
@@ -307,7 +307,7 @@ impl Forking {
 }
 
 /// The Fork of the claim `id` as `gateway` reads it for the fixture actor.
-async fn read_fork_on(gateway: &Gateway, id: Ulid) -> TestResult<Result<ForkResourceV1, String>> {
+async fn read_fork_on(gateway: &Gateway, id: Ulid) -> TestResult<Result<ForkViewV1, String>> {
     let permit = permit_of(gateway, GatewayOperationV1::READ_FORK).await?;
     Ok(gateway
         .read_counterfactual_fork(permit, id)
@@ -341,26 +341,14 @@ async fn a_fork_is_admitted_retried_and_read() -> TestResult {
     assert_eq!(gate.reads(), 0);
 
     let fork = forking.read_fork(receipt.claim_event_id).await??;
-    assert!(fork.installed);
-    assert_eq!(fork.view.resource.claim_event_id, receipt.claim_event_id);
-    assert_eq!(fork.view.member.label, "first");
-    assert_eq!(fork.view.member.state.as_str(), "admitted");
-    assert_eq!(fork.view.member.timeline_id, None);
+    assert_eq!(fork.resource.claim_event_id, receipt.claim_event_id);
+    assert_eq!(fork.member.label, "first");
+    assert_eq!(fork.member.state.as_str(), "admitted");
+    assert_eq!(fork.member.timeline_id, None);
+    // A read asks neither the trust policy nor the installed state.
     let read = read_fork_on(&uninstalled, receipt.claim_event_id).await??;
-    assert!(!read.installed);
-    assert_eq!(gate.reads(), 1);
-    let (replaced, _) = forking.reading(STRICT, |answer| answer.1 = [9; 32])?;
-    let read = read_fork_on(&replaced, receipt.claim_event_id).await??;
-    assert!(!read.installed);
-    // The live row says nothing about the EPF1 a claim was admitted under.
-    let (stopped, _) = forking.reading(STRICT, |answer| answer.2 = false)?;
-    let read = read_fork_on(&stopped, receipt.claim_event_id).await??;
-    assert!(read.installed);
-    // A Gateway that opened no trust state store has nothing installed.
-    let mut portless = forking.gateway.clone();
-    portless.decision_previews.installed = None;
-    let read = read_fork_on(&portless, receipt.claim_event_id).await??;
-    assert!(!read.installed);
+    assert_eq!(read, fork);
+    assert_eq!(gate.reads(), 0);
 
     // A Fork is neither an Ensemble nor an Ensemble's result.
     let ensemble = forking
@@ -381,7 +369,7 @@ async fn a_fork_is_admitted_retried_and_read() -> TestResult {
         .await;
     assert_eq!(failed(result), "NotFound");
     forking.served.gateway.shutdown().await?;
-    drop((forking, uninstalled, replaced, stopped, portless));
+    drop((forking, uninstalled));
     Ok(())
 }
 
