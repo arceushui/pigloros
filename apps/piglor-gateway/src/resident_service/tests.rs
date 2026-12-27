@@ -1160,16 +1160,17 @@ async fn a_store_that_answers_nothing_loses_no_note() -> TestResult {
     // A store without an erasure host runs no step.
     let bare = Gateway::new(Box::new(MemoryStore::default()));
     let file_id = keys.lock().file_id;
-    keys.lock().notes = vec![ResidentFileNoteV1 {
+    let note = ResidentFileNoteV1 {
         file: ResidentNotedFileV1 {
             file_id,
             number: None,
         },
         logged_erasures: Vec::new(),
         logged_grants: Vec::new(),
-    }];
+    };
+    keys.lock().notes = vec![note.clone(), note];
     keys.note_files(&bare.store).await;
-    assert_eq!(keys.lock().notes.len(), 1);
+    assert_eq!(keys.lock().notes.len(), 2);
     keys.note_files(&gateway.store).await;
     assert!(keys.lock().notes.is_empty());
 
