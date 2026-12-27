@@ -539,7 +539,7 @@ fn gate(
 }
 
 /// The store's persisted binding: its profile and GMP1 digest.
-fn current_binding(
+pub(super) fn current_binding(
     host: &mut ErasureExecutionHostV1,
 ) -> PreviewResult<(GatewayModeProfileIdV1, [u8; 32])> {
     host.gateway_mode_binding()
@@ -591,7 +591,7 @@ fn bound_records(
 /// The bound room revision (step 8, D8): it must exist with `reference`'s
 /// digest as its `provenance.digest` and name `actor` as a `persona`
 /// participant (D7). Its `privacy_export_ref` is the preview's consent.
-fn bound_room(
+pub(super) fn bound_room(
     host: &mut ErasureExecutionHostV1,
     actor: EntityId,
     reference: &PreviewRevisionRefV1,
@@ -886,6 +886,15 @@ fn preview_view(
         state,
         actions,
     })
+}
+
+/// The `provenance.digest` the preview of `claimed` reads with.
+#[cfg(target_os = "linux")]
+pub(super) fn claimed_provenance(
+    host: &mut ErasureExecutionHostV1,
+    claimed: &ClaimedPreviewV1,
+) -> PreviewResult<[u8; 32]> {
+    claim_binding(host, claimed).map(|mode| provenance_digest(claimed, &mode))
 }
 
 /// The state a committed result gives (P17, P25).

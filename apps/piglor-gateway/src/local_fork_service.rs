@@ -2672,12 +2672,12 @@ pub mod tests {
     }
 
     async fn fork_gateway_read_outcomes(gateway: &Gateway, timeline: TimelineId) -> (bool, bool) {
-        let served = gateway.store.projection_head(timeline).await.is_ok();
+        let served = gateway.store.projection_head(timeline, false).await.is_ok();
         gateway
             .consent_authority
             .quarantine(pos_core::ConsentQuarantineCauseV1::Unknown);
         let refused = matches!(
-            gateway.store.projection_head(timeline).await,
+            gateway.store.projection_head(timeline, false).await,
             Err(crate::executor::StoreExecutorError::Store(
                 pos_core::CoreError::ConsentAuthority(_)
             ))

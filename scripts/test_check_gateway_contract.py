@@ -53,6 +53,7 @@ UNROUTED_PATHS = Path(__file__).resolve().parent / "data/gateway_unrouted_paths.
 TIMELINES = "/v1/timelines"
 EVENTS = "/v1/timelines/{timeline_id}/events"
 ENSEMBLES = "/v1/decision-previews/{preview_id}/ensembles"
+REPLAYS = "/v1/replays"
 PREVIEW_EVIDENCE = "/v1/decision-previews/{preview_id}/evidence"
 
 
@@ -66,6 +67,16 @@ def activated(*operation_ids: str) -> dict:
     document = copy.deepcopy(DOCUMENT)
     for item in document["paths"].values():
         promote(item, operation_ids)
+    return document
+
+
+def demoted(*operation_ids: str) -> dict:
+    """The document with these served operations back to Draft."""
+    document = copy.deepcopy(DOCUMENT)
+    for item in document["paths"].values():
+        for operation in item.values():
+            if operation.get("operationId") in operation_ids:
+                operation["x-pigloros-status"] = "draft"
     return document
 
 
@@ -109,6 +120,10 @@ def without_nonsemantic_contract_metadata(value: object) -> object:
     if isinstance(value, list):
         return [without_nonsemantic_contract_metadata(item) for item in value]
     return value
+
+
+# The one request widened since it was frozen (rule 9 lets a request accept more).
+WIDENED_REQUEST = ("CreateExportRequest", ("properties", "include"))
 
 
 LOCAL_MODE = "gateway-mode-local-v1"
@@ -290,17 +305,15 @@ class CheckGatewayContractTest(unittest.TestCase):
         examples = [
             (name, item)
             for name, item in checker.load_examples()
-            if item["operation_id"] not in FORK_FAMILY[2:]
+            if item["operation_id"] not in ("createReplay", "getReplay")
             or item["response"]["status"] < 400
         ]
-        with self.assertRaisesRegex(checker.ContractError, "family ensemble"):
+        with self.assertRaisesRegex(checker.ContractError, "family replay"):
             checker.check_examples(contract(), examples)
 
     def test_a_draft_mutation_without_an_idempotency_key_is_rejected(self) -> None:
         document = copy.deepcopy(DOCUMENT)
-        document["paths"][ENSEMBLES]["post"]["parameters"] = [
-            {"$ref": "#/components/parameters/PreviewId"}
-        ]
+        document["paths"][REPLAYS]["post"]["parameters"] = []
         with self.assertRaisesRegex(checker.ContractError, "requires Idempotency-Key"):
             checker.check_description(contract(document=document))
 
@@ -313,15 +326,15 @@ class CheckGatewayContractTest(unittest.TestCase):
 
     def test_a_draft_operation_must_be_structurally_draft(self) -> None:
         document = copy.deepcopy(DOCUMENT)
-        document["paths"][ENSEMBLES]["post"]["x-pigloros-owner"] = "internal-ticket"
+        document["paths"][REPLAYS]["post"]["x-pigloros-owner"] = "internal-ticket"
         with self.assertRaisesRegex(checker.ContractError, "exposes internal ticket ownership"):
             checker.check_description(contract(document=document))
         document = copy.deepcopy(DOCUMENT)
-        document["paths"][ENSEMBLES]["post"]["description"] = "Admit an ensemble."
+        document["paths"][REPLAYS]["post"]["description"] = "Admit a Replay."
         with self.assertRaisesRegex(checker.ContractError, "does not start with Draft"):
             checker.check_description(contract(document=document))
         document = copy.deepcopy(DOCUMENT)
-        document["paths"][ENSEMBLES]["post"]["tags"] = []
+        document["paths"][REPLAYS]["post"]["tags"] = []
         with self.assertRaisesRegex(checker.ContractError, "one family tag"):
             checker.check_description(contract(document=document))
 
@@ -351,7 +364,7 @@ class CheckGatewayContractTest(unittest.TestCase):
 
     def test_a_draft_operation_reaching_an_unmarked_schema_is_rejected(self) -> None:
         document = copy.deepcopy(DOCUMENT)
-        del document["components"]["schemas"]["CreateEnsembleRequest"]["x-pigloros-maturity"]
+        del document["components"]["schemas"]["CreateReplayRequest"]["x-pigloros-maturity"]
         with self.assertRaisesRegex(checker.ContractError, "neither Draft nor served"):
             checker.check_description(contract(document=document))
 
@@ -388,15 +401,15 @@ class CheckGatewayContractTest(unittest.TestCase):
 
     def test_every_draft_array_bound_is_a_stated_limit(self) -> None:
         document = copy.deepcopy(DOCUMENT)
-        document["x-pigloros-limits"]["ensemble_forks"]["enforced_by"]["schema"].pop(0)
+        del document["x-pigloros-limits"]["reaction_items"]
         with self.assertRaisesRegex(checker.ContractError, "is not a stated limit"):
             checker.check_description(contract(document=document))
 
     def test_every_draft_array_string_and_map_is_bounded(self) -> None:
         document = copy.deepcopy(DOCUMENT)
         schemas = document["components"]["schemas"]
-        del schemas["Ensemble"]["properties"]["forks"]["maxItems"]
-        del document["x-pigloros-limits"]["ensemble_forks"]["enforced_by"]["schema"][1]
+        del schemas["PreviewEvidence"]["properties"]["reactions"]["maxItems"]
+        del document["x-pigloros-limits"]["reaction_items"]
         with self.assertRaisesRegex(checker.ContractError, "unbounded array"):
             checker.check_description(contract(document=document))
         document = copy.deepcopy(DOCUMENT)
@@ -721,15 +734,6 @@ class CheckGatewayContractTest(unittest.TestCase):
         self.assertTrue(subject.schema_errors({**receipt, "state": "committed"}, schema))
         self.assertTrue(subject.schema_errors({**receipt, "seq": 1}, schema))
 
-    def test_an_incomplete_fork_exposes_no_suffix(self) -> None:
-        subject = contract()
-        ensemble = example("draft-ensemble-incomplete")["response"]["body"]
-        schema = {"$ref": "#/components/schemas/Ensemble"}
-        self.assertEqual(subject.schema_errors(ensemble, schema), [])
-        partial = copy.deepcopy(ensemble)
-        partial["forks"][1]["suffix_digest"] = "0" * 64
-        self.assertTrue(subject.schema_errors(partial, schema))
-
     def test_a_preview_names_a_commit_exactly_after_committing(self) -> None:
         subject = contract()
         schema = {"$ref": "#/components/schemas/DecisionPreview"}
@@ -766,7 +770,7 @@ class CheckGatewayContractTest(unittest.TestCase):
     def test_a_degraded_resource_never_claims_exact(self) -> None:
         subject = contract()
         for name, schema_name in (
-            ("draft-ensemble-complete", "Ensemble"),
+            ("ensemble-complete", "Ensemble"),
             ("draft-replay-degraded", "Replay"),
             ("export-exported", "Export"),
         ):
@@ -790,7 +794,7 @@ class CheckGatewayContractTest(unittest.TestCase):
     def test_a_complete_ensemble_has_only_complete_forks(self) -> None:
         subject = contract()
         schema = {"$ref": "#/components/schemas/Ensemble"}
-        incomplete = example("draft-ensemble-incomplete")["response"]["body"]
+        incomplete = example("ensemble-incomplete")["response"]["body"]
         self.assertTrue(subject.schema_errors({**incomplete, "state": "complete"}, schema))
         unnamed = copy.deepcopy(incomplete)
         unnamed["forks"][1]["failure"] = None
@@ -803,10 +807,10 @@ class CheckGatewayContractTest(unittest.TestCase):
 
     def test_a_generation_is_one_more_than_the_ended_members(self) -> None:
         names = (
-            "draft-fork-read-admitted.json",
-            "draft-fork-complete.json",
-            "draft-ensemble-failed.json",
-            "draft-ensemble-result-measures.json",
+            "fork-read-admitted.json",
+            "fork-complete.json",
+            "ensemble-failed.json",
+            "ensemble-result-measures.json",
         )
         for name, offset in itertools.product(names, (-1, 1)):
             with self.subTest(name=name, offset=offset):
@@ -817,13 +821,21 @@ class CheckGatewayContractTest(unittest.TestCase):
 
     def test_a_running_member_does_not_count_in_a_generation(self) -> None:
         examples = checker.load_examples()
-        body = dict(examples)["draft-ensemble-incomplete.json"]["response"]["body"]
+        body = dict(examples)["ensemble-incomplete.json"]["response"]["body"]
         body["state"] = "forking"
         body["forks"][1].update(state="forking", failure=None)
         with self.assertRaisesRegex(checker.ContractError, "1 plus the 1 ended"):
             checker.check_examples(contract(), examples)
         body["generation"] = 2
         checker.check_examples(contract(), examples)
+
+    def test_a_degraded_member_counts_in_a_generation(self) -> None:
+        for name, ended in (("fork-degraded.json", 1), ("ensemble-degraded.json", 2)):
+            with self.subTest(name=name):
+                examples = checker.load_examples()
+                dict(examples)[name]["response"]["body"]["generation"] = ended
+                with self.assertRaisesRegex(checker.ContractError, f"1 plus the {ended} ended"):
+                    checker.check_examples(contract(), examples)
 
     def test_fork_ordinals_are_contiguous_in_examples(self) -> None:
         examples = checker.load_examples()
@@ -866,19 +878,19 @@ class CheckGatewayContractTest(unittest.TestCase):
         self.assert_freeze_refused(document, "Fork lacks the member tier")
 
     def test_an_ensemble_is_frozen_with_its_result_route(self) -> None:
-        document = activated("createEnsemble", "getEnsemble")
+        document = demoted("getEnsembleResult")
         self.assert_freeze_refused(document, "without getEnsembleResult")
 
     def test_a_draft_fork_family_does_not_hold_back_a_freeze(self) -> None:
-        document = copy.deepcopy(DOCUMENT)
+        document = demoted(*FORK_FAMILY)
         del document["components"]["schemas"]["Fork"]["properties"]["tier"]
         checker.check_freeze_members(contract(document=document))
 
     def test_no_request_carries_a_tier(self) -> None:
         subject = contract()
         for name, schema_name in (
-            ("draft-fork-admitted", "CreateForkRequest"),
-            ("draft-ensemble-admitted", "CreateEnsembleRequest"),
+            ("fork-admitted", "CreateForkRequest"),
+            ("ensemble-admitted", "CreateEnsembleRequest"),
         ):
             schema = {"$ref": f"#/components/schemas/{schema_name}"}
             body = example(name)["request"]["body"]
@@ -899,9 +911,9 @@ class CheckGatewayContractTest(unittest.TestCase):
         self.assertEqual(subject.schema_errors(body, schema), [])
 
     def test_no_fork_or_ensemble_label_holds_a_control_character(self) -> None:
-        fork = example("draft-fork-admitted")["request"]["body"]
-        ensemble = example("draft-ensemble-admitted")["request"]["body"]
-        read = example("draft-fork-complete")["response"]["body"]
+        fork = example("fork-admitted")["request"]["body"]
+        ensemble = example("ensemble-admitted")["request"]["body"]
+        read = example("fork-complete")["response"]["body"]
         for name, body, holder, member in (
             ("CreateForkRequest", fork, fork, "label"),
             ("CreateForkRequest", fork, fork["interventions"][0], "rationale"),
@@ -913,7 +925,7 @@ class CheckGatewayContractTest(unittest.TestCase):
     def test_only_a_first_replicate_is_the_control_check(self) -> None:
         subject = contract()
         schema = {"$ref": "#/components/schemas/Ensemble"}
-        body = example("draft-ensemble-complete")["response"]["body"]
+        body = example("ensemble-complete")["response"]["body"]
         body["forks"][0]["control_check"] = True
         self.assertEqual(subject.schema_errors(body, schema), [])
         body["forks"][0]["replicate_index"] = 1
@@ -923,7 +935,7 @@ class CheckGatewayContractTest(unittest.TestCase):
         return contract().schema_errors(body, {"$ref": "#/components/schemas/EnsembleResult"})
 
     def test_a_condition_short_of_members_reports_no_statistics(self) -> None:
-        body = example("draft-ensemble-result-measures")["response"]["body"]
+        body = example("ensemble-result-measures")["response"]["body"]
         measured = body["conditions"][1]["measures"][0]
         measured["status"] = "insufficient-members"
         self.assertTrue(self.result_errors(body))
@@ -931,7 +943,7 @@ class CheckGatewayContractTest(unittest.TestCase):
         self.assertEqual(self.result_errors(body), [])
 
     def test_an_empty_partition_has_no_statistics(self) -> None:
-        body = example("draft-ensemble-result-measures")["response"]["body"]
+        body = example("ensemble-result-measures")["response"]["body"]
         block = body["conditions"][0]["measures"][0]["distributions"][0]
         block["count"] = 0
         self.assertTrue(self.result_errors(body))
@@ -939,15 +951,15 @@ class CheckGatewayContractTest(unittest.TestCase):
         self.assertEqual(self.result_errors(body), [])
 
     def test_only_a_complete_member_has_measures(self) -> None:
-        body = example("draft-ensemble-result-measures")["response"]["body"]
-        body["members"][1].update(state="failed", result_digest=None,
+        body = example("ensemble-result-measures")["response"]["body"]
+        body["members"][1].update(state="failed",
                                   failure={"code": "counterfactual-incomplete", "retryable": False})
         self.assertTrue(self.result_errors(body))
         body["members"][1]["measures"] = []
         self.assertEqual(self.result_errors(body), [])
 
     def test_failed_measures_report_no_values(self) -> None:
-        body = example("draft-ensemble-result-measures")["response"]["body"]
+        body = example("ensemble-result-measures")["response"]["body"]
         body["measures_outcome"] = {"state": "failed", "code": "input-deleted", "retryable": False}
         self.assertTrue(self.result_errors(body))
         for item in body["conditions"] + body["members"]:
@@ -955,13 +967,13 @@ class CheckGatewayContractTest(unittest.TestCase):
         self.assertEqual(self.result_errors(body), [])
 
     def test_measures_are_absent_only_when_withheld(self) -> None:
-        body = example("draft-ensemble-result-withheld")["response"]["body"]
+        body = example("ensemble-result-withheld")["response"]["body"]
         self.assertEqual(self.result_errors(body), [])
         body["availability"] = {"state": "available", "withheld": []}
         self.assertTrue(self.result_errors(body))
 
     def test_a_measured_quantity_names_its_entity(self) -> None:
-        body = example("draft-ensemble-result-measures")["response"]["body"]
+        body = example("ensemble-result-measures")["response"]["body"]
         del body["measures"][0]["entity_id"]
         self.assertTrue(self.result_errors(body))
 
@@ -979,12 +991,28 @@ class CheckGatewayContractTest(unittest.TestCase):
         with self.assertRaisesRegex(checker.ContractError, message):
             checker.check_examples(contract(), examples)
 
+    def test_a_removed_name_refuses_its_example(self) -> None:
+        for name, path, member in (
+            ("fork-complete", [], "suffix_digest"),
+            ("ensemble-complete", ["forks", 0], "suffix_digest"),
+            ("ensemble-result", ["members", 0], "result_digest"),
+            ("fork-admitted", ["bound_inputs"], "fork_plan"),
+            ("ensemble-admitted", ["bound_inputs"], "ensemble_plan"),
+        ):
+            with self.subTest(name=name):
+                changed = example(name)
+                holder = changed["response"]["body"]
+                for step in path:
+                    holder = holder[step]
+                holder[member] = "0" * 64
+                self.assert_example_refused(name, changed, f"{member} is not served")
+
     def test_an_example_measure_is_inside_the_server_invariant(self) -> None:
-        name = "draft-ensemble-measures-admitted"
+        name = "ensemble-measures-admitted"
         changed = example(name)
         changed["request"]["body"]["measures"][0]["field"] = "orient_w"
         self.assert_example_refused(name, changed, "outside the server invariant")
-        name = "draft-ensemble-result-measures"
+        name = "ensemble-result-measures"
         changed = example(name)
         changed["response"]["body"]["measures"][0]["conversion"] = "measure-micro-v2"
         self.assert_example_refused(name, changed, "outside the server invariant")
@@ -994,19 +1022,19 @@ class CheckGatewayContractTest(unittest.TestCase):
         self.assertEqual(len(checker.unsafe_integers({"a": [-checker.MAX_SAFE_INTEGER - 1]})), 1)
 
     def test_an_unsafe_result_integer_refuses_its_example(self) -> None:
-        name = "draft-ensemble-result-measures"
+        name = "ensemble-result-measures"
         changed = example(name)
         measured = changed["response"]["body"]["conditions"][0]["measures"][0]
         measured["distributions"][0]["sum"] = checker.MAX_SAFE_INTEGER + 1
         self.assert_example_refused(name, changed, "is not a JSON-safe integer")
 
     def test_a_paired_block_counts_its_excluded_pairs(self) -> None:
-        body = example("draft-ensemble-result-measures")["response"]["body"]
+        body = example("ensemble-result-measures")["response"]["body"]
         del body["conditions"][1]["measures"][0]["paired_differences"][0]["excluded"]
         self.assertTrue(self.result_errors(body))
 
     def test_people_withheld_follows_people_after_cut(self) -> None:
-        body = example("draft-ensemble-result")["response"]["body"]
+        body = example("ensemble-result")["response"]["body"]
         body["people_after_cut"] = "held-fixed"
         self.assertTrue(self.result_errors(body))
         body["people_withheld"] = {"count": 1, "from_tick": 4}
@@ -1014,25 +1042,20 @@ class CheckGatewayContractTest(unittest.TestCase):
         body["people_after_cut"] = "absent"
         self.assertTrue(self.result_errors(body))
 
-    def test_a_result_member_state_matches_its_digest_and_failure(self) -> None:
+    def test_a_result_member_state_matches_its_failure(self) -> None:
         failure = {"code": "counterfactual-incomplete", "retryable": False}
-        stopped = {"state": "incomplete", "result_digest": None, "failure": failure}
-        for change in (
-            {"result_digest": None},
-            {"failure": failure},
-            {**stopped, "failure": None},
-            {**stopped, "result_digest": "0" * 64},
-        ):
+        stopped = {"state": "incomplete", "failure": failure}
+        for change in ({"failure": failure}, {**stopped, "failure": None}):
             with self.subTest(change=change):
-                body = example("draft-ensemble-result")["response"]["body"]
+                body = example("ensemble-result")["response"]["body"]
                 body["members"][0].update(change)
                 self.assertTrue(self.result_errors(body))
-        body = example("draft-ensemble-result")["response"]["body"]
+        body = example("ensemble-result")["response"]["body"]
         body["members"][0].update(stopped)
         self.assertEqual(self.result_errors(body), [])
 
     def test_a_first_non_hit_may_have_no_section(self) -> None:
-        body = example("draft-ensemble-result")["response"]["body"]
+        body = example("ensemble-result")["response"]["body"]
         body["control_check"] = {
             "through_tick": 4,
             "outcomes": [],
@@ -1166,8 +1189,8 @@ class CheckGatewayContractTest(unittest.TestCase):
         with self.assertRaisesRegex(checker.ContractError, "unbounded integer"):
             checker.check_description(contract(document=document))
         document = copy.deepcopy(DOCUMENT)
-        request = document["components"]["schemas"]["CreateEnsembleRequest"]["properties"]
-        request["horizon_ticks"]["type"] = "number"
+        reactions = document["components"]["schemas"]["PreviewEvidence"]["properties"]["reactions"]
+        reactions["items"]["properties"]["seq"]["type"] = "number"
         with self.assertRaisesRegex(checker.ContractError, "JSON number"):
             checker.check_description(contract(document=document))
         subject = contract()
@@ -1190,7 +1213,7 @@ class CheckGatewayContractTest(unittest.TestCase):
 
     def test_a_draft_creation_answers_a_closed_or_enveloped_body(self) -> None:
         document = copy.deepcopy(DOCUMENT)
-        document["paths"][ENSEMBLES]["post"]["responses"]["201"] = {
+        document["paths"][REPLAYS]["post"]["responses"]["201"] = {
             "description": "A synthetic creation answer: no Draft operation answers 201.",
             "content": {
                 "application/json": {
@@ -1449,8 +1472,58 @@ class CheckGatewayContractTest(unittest.TestCase):
         with self.assertRaisesRegex(checker.ContractError, "does not declare the window"):
             checker.check_compatibility(contract(), baseline=baseline)
 
-    def test_fresh_freeze_matches_without_nonsemantic_contract_metadata(self) -> None:
+    def with_the_frozen_export_include(self, fresh: dict) -> dict:
+        """`fresh`, a new freeze, with the one widened request put back to its frozen form.
+
+        Since it was frozen, `createExport` takes one class more: `include` may also name
+        `ensemble`, and so holds one item more. It must differ in exactly that.
+        """
+        narrowed = copy.deepcopy(fresh)
+        include = document_node(narrowed, *WIDENED_REQUEST)
+        frozen = document_node(checker.load(checker.BASELINE), *WIDENED_REQUEST)
+        self.assertEqual(frozen["maxItems"], 2)
+        self.assertEqual(frozen["items"]["enum"], ["events", "revisions"])
+        widened = copy.deepcopy(frozen)
+        widened["maxItems"] = 3
+        widened["items"]["enum"].append("ensemble")
+        self.assertEqual(
+            without_nonsemantic_contract_metadata(include),
+            without_nonsemantic_contract_metadata(widened),
+        )
+        include.clear()
+        include.update(copy.deepcopy(frozen))
+        return narrowed
+
+    def test_only_the_known_request_widening_is_put_back(self) -> None:
         fresh = checker.freeze(contract(), None)
+        baseline = without_nonsemantic_contract_metadata(checker.load(checker.BASELINE))
+        self.assertNotEqual(without_nonsemantic_contract_metadata(fresh), baseline)
+        for edit in (
+            lambda include: include.update(maxItems=4),
+            lambda include: include.update(maxItems=2),
+            lambda include: include.update(minItems=0),
+            lambda include: include.pop("uniqueItems"),
+            lambda include: include["items"]["enum"].append("trace"),
+            lambda include: include["items"]["enum"].remove("events"),
+            lambda include: include["items"]["enum"].remove("ensemble"),
+            lambda include: include["items"]["enum"].reverse(),
+        ):
+            changed = copy.deepcopy(fresh)
+            edit(document_node(changed, *WIDENED_REQUEST))
+            with self.assertRaises(AssertionError):
+                self.with_the_frozen_export_include(changed)
+        changed = copy.deepcopy(fresh)
+        request = document_node(changed, "CreateExportRequest", ("properties",))
+        request["external_copy_acknowledged"]["const"] = False
+        self.assertNotEqual(
+            without_nonsemantic_contract_metadata(
+                self.with_the_frozen_export_include(changed)
+            ),
+            baseline,
+        )
+
+    def test_fresh_freeze_matches_without_nonsemantic_contract_metadata(self) -> None:
+        fresh = self.with_the_frozen_export_include(checker.freeze(contract(), None))
         baseline = checker.load(checker.BASELINE)
         self.assertEqual(
             without_nonsemantic_contract_metadata(fresh),
@@ -1488,8 +1561,9 @@ class CheckGatewayContractTest(unittest.TestCase):
         checker.check_appended(baseline, frozen)
         self.assertGreater(checker.check_compatibility(current, baseline=frozen), 0)
         self.assertEqual(checker.freeze(current, frozen), frozen)
+        fresh = self.with_the_frozen_export_include(checker.freeze(current, None))
         self.assertEqual(
-            without_nonsemantic_contract_metadata(checker.freeze(current, None)),
+            without_nonsemantic_contract_metadata(fresh),
             without_nonsemantic_contract_metadata(frozen),
         )
         with self.assertRaisesRegex(checker.ContractError, "quota-exhausted was removed"):
@@ -1582,8 +1656,9 @@ class CheckGatewayContractTest(unittest.TestCase):
             self.assertEqual(frozen["paths"][path], baseline["paths"][path])
         checker.check_appended(baseline, frozen)
         self.assertGreater(checker.check_compatibility(promoted, baseline=frozen), 0)
+        fresh = self.with_the_frozen_export_include(checker.freeze(contract(), None))
         self.assertEqual(
-            without_nonsemantic_contract_metadata(checker.freeze(contract(), None)),
+            without_nonsemantic_contract_metadata(fresh),
             without_nonsemantic_contract_metadata(baseline),
         )
         self.assertEqual(checker.freeze(contract(), baseline), baseline)
@@ -1741,8 +1816,9 @@ class CheckGatewayContractTest(unittest.TestCase):
             self.assertEqual(checker.freeze_examples(contract(), checker.EXAMPLES, target), [])
             baseline = Path(directory) / "baseline.json"
             checker.write_baseline(contract(), baseline)
+            written = self.with_the_frozen_export_include(checker.load(baseline))
             self.assertEqual(
-                without_nonsemantic_contract_metadata(checker.load(baseline)),
+                without_nonsemantic_contract_metadata(written),
                 without_nonsemantic_contract_metadata(checker.load(checker.BASELINE)),
             )
 
@@ -1891,7 +1967,7 @@ class CheckGatewayContractTest(unittest.TestCase):
         dropped["page_items"]["enforced_by"]["schema"].remove(served_path)
         with self.assertRaisesRegex(checker.ContractError, "keyword was dropped"):
             checker.check_frozen_limits(frozen, dropped, prefixes)
-        draft_path = "/components/schemas/Ensemble/properties/forks/maxItems"
+        draft_path = "/components/schemas/PreviewEvidence/properties/reactions/maxItems"
         was_draft = copy.deepcopy(frozen)
         was_draft["page_items"]["enforced_by"]["schema"].append(draft_path)
         checker.check_frozen_limits(was_draft, current, prefixes)

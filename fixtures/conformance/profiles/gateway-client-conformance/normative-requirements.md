@@ -54,6 +54,11 @@ The path without its query names one route; any other path is outside the gramma
 | previews | `POST /v1/decision-previews` | `decision-preview.create` |
 | preview | `GET /v1/decision-previews/:preview` | `decision-preview.read` |
 | preview-actions | `POST /v1/decision-previews/:preview/actions` | `world.action.v1.submit` |
+| forks | `POST /v1/decision-previews/:preview/forks` | `fork.create` |
+| fork | `GET /v1/forks/:fork` | `fork.read` |
+| ensembles | `POST /v1/decision-previews/:preview/ensembles` | `ensemble.create` |
+| ensemble | `GET /v1/ensembles/:ensemble` | `ensemble.read` |
+| ensemble-result | `GET /v1/ensembles/:ensemble/result` | `ensemble.result.read` |
 
 The `actions` and `preview-actions` routes need the same grant, `world.action.v1.submit`, so a
 provider that declares it serves both routes.
@@ -68,6 +73,8 @@ The literal `{erasure}` in a path is the `request_id` of the response of the las
 exchange that sets `capture` to `erasure`, and `{export}` likewise of the last one that sets it to
 `export`. `:preview` is any non-empty segment; no capture fills
 it, since no fixture Gateway admits a Decision Preview before an EPF1 is installed (#305).
+`:fork` and `:ensemble` are likewise any non-empty segment that no capture fills, since no
+fixture Gateway admits a Fork or an Ensemble.
 The literal
 `{consent}` in a request body is replaced by the `consent_ref` of the first member of
 `consents` of the response of the last earlier sent exchange that sets `capture` to `consent`;
@@ -123,7 +130,9 @@ in either execution mode, so Local and Air-Gapped executions are the same.
   `decision-preview.create` (resource `decision-preview`, action `create`) and
   `decision-preview.read` (resource `decision-preview.status`, action `read`) (#305) and
   `world.action.v1.submit` (#306), and `export.create`, `export.read` (resource `export.status`,
-  action `read`) and `export.member.read` (resource `export.member`, action `read`), records the
+  action `read`) and `export.member.read` (resource `export.member`, action `read`), and
+  `fork.create`, `fork.read` (resource `fork.status`, action `read`), `ensemble.create`,
+  `ensemble.read` (resource `ensemble.status`, action `read`) and `ensemble.result.read`, records the
   single-participant governance record `01JC0GATEWAYW90G0VERN00001`, and binds one consent of
   the fixture actor to itself, purpose `operation`, data categories `timeline` and `export`,
   export permitted, so it governs `timeline.create` and `export.create` and a room may name it as its `privacy_export_ref`. Its
@@ -255,7 +264,11 @@ are 0.
   grant, a request is the `403` `unauthorized` problem (#305); a simulated action
   (`POST /v1/decision-previews/:preview/actions`) on the `open` Gateway is the `401`
   `unauthenticated` problem and on `authorized`, which holds no `world.action.v1.submit` grant,
-  the `403` `unauthorized` problem (#306); on `authorized`, which holds no export grant, a
+  the `403` `unauthorized` problem (#306); on `authorized`, which holds no Fork or Ensemble
+  grant, both creates and the three reads are each the `403` `unauthorized` problem, and on
+  `authorized-rooms` a read of an unknown Fork, Ensemble or Ensemble result is the `404`
+  `not-found-or-unavailable` problem and a Fork request without the actor header the `401`
+  `unauthenticated` problem; on `authorized`, which holds no export grant, a
   subject export request, a status read and a member read are each the `403` `unauthorized`
   problem and an export request without the actor header is the `401` `unauthenticated` problem.
 - **malformed** (`malformed-payload`): `cursor` with `from_seq` and `limit=101` are the `400`
@@ -275,7 +288,9 @@ are 0.
   On `authorized` a subject export request whose `external_copy_acknowledged` is false is `400`
   `invalid-request`, as are an export ID that is not a ULID and a member index that is not a
   canonical decimal of 0 to 1023, and one of `schema_version` 2 is the `400`
-  `unsupported-version` problem, each before the authority decision.
+  `unsupported-version` problem, each before the authority decision. On `authorized-rooms` a
+  Fork request naming a tier, an Ensemble request naming one measure twice and a Fork ID that is
+  not a ULID are the `400` `invalid-request` problem, each before the authority decision.
 - **resource-exhaustion** (`resource-limit`): 64 root Timelines are created and the 65th is the
   `429` `resource-limit-exceeded` problem; on `authorized-erasure-held` another erasure request
   of the subject is the retryable `429` `resource-limit-exceeded` problem.
@@ -292,7 +307,11 @@ are 0.
   no fallback and nothing recorded (#305); on `authorized-rooms`, which holds
   `world.action.v1.submit`, a simulated action of a host with no installed World catalogue is
   the `409` `incompatible-profile` problem and one of `event_type` `world.action.v2` the `400`
-  `unsupported-version` problem, with no fallback and nothing committed (#306).
+  `unsupported-version` problem, with no fallback and nothing committed (#306); on
+  `authorized-rooms` an Ensemble request naming a measure, and one declaring `replicates`, are
+  each the `422` `admission-rejected` problem, refused before the authority decision. No fixture
+  sends a well-formed Fork or Ensemble create that the Gateway would admit or refuse by profile:
+  the subject runs no counterfactual composition.
 - **independent-evaluation:** the digests of a health exchange and of a created Timeline with
   its empty page.
 

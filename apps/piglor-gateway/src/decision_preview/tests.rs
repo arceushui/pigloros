@@ -95,7 +95,10 @@ pub(crate) async fn send(
 /// ungoverned, so the room's consent is the one the preview checks, and a
 /// consent that governs no operation is not provisionable. `extra` adds
 /// ungoverned operations.
-fn provision(extra: &[GatewayOperationV1]) -> TestResult<LocalPrincipalProvisionV1> {
+fn provision(
+    extra: &[GatewayOperationV1],
+    grant: LocalConsentGrantDraftV1,
+) -> TestResult<LocalPrincipalProvisionV1> {
     let actor = actor()?;
     Ok(LocalPrincipalProvisionV1::try_new_provisioned(
         &PrincipalRefV1::try_new(PRINCIPAL, "local")?,
@@ -112,12 +115,7 @@ fn provision(extra: &[GatewayOperationV1]) -> TestResult<LocalPrincipalProvision
         Some(&LocalConsentDraftV1 {
             subject: actor,
             grantee: actor,
-            grants: vec![LocalConsentGrantDraftV1 {
-                purpose: "operation".to_owned(),
-                data_categories: vec!["timeline".to_owned()],
-                export_permitted: true,
-                fork_permitted: false,
-            }],
+            grants: vec![grant],
         }),
         None,
     )?)
@@ -182,6 +180,26 @@ pub(crate) async fn served_on(
     ),
     clock: Option<StoreClock>,
 ) -> TestResult<Served> {
+    let grant = LocalConsentGrantDraftV1 {
+        purpose: "operation".to_owned(),
+        data_categories: vec!["timeline".to_owned()],
+        export_permitted: true,
+        fork_permitted: false,
+    };
+    served_granting(directory, extra, catalogue, clock, grant).await
+}
+
+/// [`served_on`] whose one consent is `grant`.
+pub(crate) async fn served_granting(
+    directory: &tempfile::TempDir,
+    extra: &[GatewayOperationV1],
+    catalogue: (
+        &dyn crate::simulated_action::InstalledActionCatalogueV1,
+        &[EntityId],
+    ),
+    clock: Option<StoreClock>,
+    grant: LocalConsentGrantDraftV1,
+) -> TestResult<Served> {
     let path = store_path(directory)?;
     bind_test_store(
         &mut SqliteStore::open(&path)?,
@@ -199,7 +217,7 @@ pub(crate) async fn served_on(
             |clock| clocked_host(&path, clock),
         )
     };
-    let provisioned = provision(extra)?;
+    let provisioned = provision(extra, grant)?;
     provision_on_host(&mut host()?, &provisioned)?;
     seed_gateway_grants(&path, &provisioned)?;
     provision_on_host(&mut host()?, &provisioned)?;

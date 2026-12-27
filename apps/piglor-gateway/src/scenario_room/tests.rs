@@ -11,6 +11,7 @@ fn the_golden_examples_carry_the_derived_provenance_digest() -> TestResult {
         include_str!("../../../../contracts/gateway/v1/examples/scenario-room-create.json"),
         include_str!("../../../../contracts/gateway/v1/examples/scenario-room-get.json"),
         include_str!("../../../../contracts/gateway/v1/examples/scenario-room-derive.json"),
+        include_str!("../../../../contracts/gateway/v1/examples/scenario-room-society.json"),
     ] {
         let body = &serde_json::from_str::<serde_json::Value>(example)?["response"]["body"];
         let hex = body["descriptor"]["descriptor_hash"]

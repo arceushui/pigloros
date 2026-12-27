@@ -205,7 +205,6 @@ fn view(label: &str, state: LifecycleV1) -> ForkMemberViewV1 {
         state,
         timeline_id: None,
         fork_generation: None,
-        suffix_digest: None,
         recomputed_through_tick: None,
         failure: None,
         counterfactual_claim: "profile-recomputation",
@@ -260,30 +259,31 @@ fn hex_item(digest: &[u8; 32]) -> Vec<u8> {
 }
 
 /// The provenance digest built byte by byte, from the stored claim payload, the
-/// result payload digests by member and the claim's mode binding.
+/// request digest, the disclosed result digests by member and the claim's mode
+/// binding.
 fn hand_built_digest(
     record: &ClaimRecordV1,
     claim: Ulid,
+    request_digest: [u8; 32],
     results: &BTreeMap<u8, [u8; 32]>,
     mode: BoundMode,
 ) -> [u8; 32] {
-    let (kind, plans) = match record.kind {
-        CounterfactualKindV1::Fork => ("fork", vec![plan()]),
-        CounterfactualKindV1::Ensemble => ("ensemble", vec![plan(), [0x13; 32]]),
+    let kind = match record.kind {
+        CounterfactualKindV1::Fork => "fork",
+        CounterfactualKindV1::Ensemble => "ensemble",
     };
     let claim_digest = blake3::hash(&must(record.to_payload()));
     let mut bytes = b"PiglorOS.GatewayForkProvenance.v1\0".to_vec();
-    bytes.push(0x8a);
+    bytes.push(0x8b);
     bytes.extend(text_item("host-derived"));
     bytes.extend(text_item(kind));
     bytes.extend(text_item(&record.principal_id.to_string()));
     bytes.extend(text_item(&record.actor_entity_id.to_string()));
     bytes.extend(text_item(&claim.to_string()));
     bytes.extend(hex_item(claim_digest.as_bytes()));
-    bytes.push(0x80 + must(u8::try_from(plans.len())));
-    for (member, digest) in (0..).zip(&plans) {
-        bytes.push(0x82);
-        bytes.extend(hex_item(digest));
+    bytes.extend(hex_item(&request_digest));
+    bytes.push(0x80 + record.member_count);
+    for member in 0..record.member_count {
         let result = results.get(&member);
         bytes.extend(result.map_or_else(|| vec![0xf6], hex_item));
     }
@@ -299,7 +299,8 @@ struct Fixture {
     timelines: CounterfactualTimelinesV1,
     record: ClaimRecordV1,
     claim: Ulid,
-    /// The payload digest of each member's written result.
+    request_digest: [u8; 32],
+    /// The disclosed digest of each member's written result.
     results: BTreeMap<u8, [u8; 32]>,
     mode: BoundMode,
 }
@@ -361,6 +362,7 @@ impl Fixture {
             timelines: CounterfactualTimelinesV1::default(),
             record,
             claim: claim.inner(),
+            request_digest: content.request_digest(),
             results: BTreeMap::new(),
             mode,
         }
@@ -496,13 +498,19 @@ impl Fixture {
     fn write(&mut self, result: &MemberResultV1) {
         let cause = Some(self.cause());
         let payload = must(result.to_payload());
-        let digest = *blake3::hash(&payload).as_bytes();
+        let digest = *blake3::hash(&result.disclosed_bytes()).as_bytes();
         self.results.insert(result.member, digest);
         self.plant_result(entity(), payload, cause);
     }
 
     fn hand_built(&self) -> [u8; 32] {
-        hand_built_digest(&self.record, self.claim, &self.results, self.mode)
+        hand_built_digest(
+            &self.record,
+            self.claim,
+            self.request_digest,
+            &self.results,
+            self.mode,
+        )
     }
 
     /// The generation and digest of the Ensemble read, whose digest is the
@@ -631,7 +639,6 @@ fn assert_fork_stages(config: StoreConfig) {
     fixture.write(&result);
     let complete = fixture.fork_view(ForkMemberViewV1 {
         fork_generation: Some(1),
-        suffix_digest: Some([0x5a; 32]),
         recomputed_through_tick: Some(TICK),
         state: LifecycleV1::Complete,
         ..running("first", child)
@@ -726,7 +733,6 @@ fn assert_ensemble_stages(config: StoreConfig) {
     let complete = ForkMemberViewV1 {
         state: LifecycleV1::Complete,
         fork_generation: Some(1),
-        suffix_digest: Some([0x5a; 32]),
         recomputed_through_tick: Some(TICK),
         ..running("calm", first)
     };
@@ -820,7 +826,6 @@ fn an_ensemble_with_a_completed_and_a_failed_fork_is_incomplete() {
     let complete = ForkMemberViewV1 {
         state: LifecycleV1::Complete,
         fork_generation: Some(1),
-        suffix_digest: Some([0x5a; 32]),
         recomputed_through_tick: Some(TICK),
         ..running("calm", first)
     };

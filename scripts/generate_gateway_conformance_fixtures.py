@@ -105,15 +105,20 @@ CONSENTED_GRANTS = [
 # The operations the `authorized-consented` consent governs, gone from its Session once revoked.
 CONSENTED_GOVERNED = ("export.create", "timeline.create")
 # The operations the `authorized-rooms` fixture Principal is granted (#303, the Decision Preview
-# grants of #305 and the export grants), sorted; its one consent, export permitted, governs
+# grants of #305, the export grants and the Fork and Ensemble grants), sorted; its one consent, export permitted, governs
 # `timeline.create` and `export.create`, is named as a room's `privacy_export_ref` and may be revoked.
 ROOM_GRANTS = [
     "consent.revoke",
     "decision-preview.create",
     "decision-preview.read",
+    "ensemble.create",
+    "ensemble.read",
+    "ensemble.result.read",
     "export.create",
     "export.member.read",
     "export.read",
+    "fork.create",
+    "fork.read",
     "scenario-room.create",
     "scenario-room.derive",
     "scenario-room.read",
@@ -150,6 +155,11 @@ ROUTE_CAPABILITY = {
     "previews": "decision-preview.create",
     "preview": "decision-preview.read",
     "preview-actions": "world.action.v1.submit",
+    "forks": "fork.create",
+    "fork": "fork.read",
+    "ensembles": "ensemble.create",
+    "ensemble": "ensemble.read",
+    "ensemble-result": "ensemble.result.read",
 }
 CAPABILITIES = tuple(sorted(set(ROUTE_CAPABILITY.values())))
 # The Events a `201` response of a route commits (requirements section 5): a room create or
@@ -168,6 +178,14 @@ PREVIEWS_PATH = "/v1/decision-previews"
 PREVIEW_INSTANCE = f"{PREVIEWS_PATH}/{{preview_id}}"
 # The problem `instance` of the submitSimulatedAction route: its route template.
 PREVIEW_ACTIONS_INSTANCE = f"{PREVIEW_INSTANCE}/actions"
+FORKS_INSTANCE = f"{PREVIEW_INSTANCE}/forks"
+ENSEMBLES_INSTANCE = f"{PREVIEW_INSTANCE}/ensembles"
+FORK_INSTANCE = "/v1/forks/{fork_id}"
+ENSEMBLE_INSTANCE = "/v1/ensembles/{ensemble_id}"
+RESULT_INSTANCE = f"{ENSEMBLE_INSTANCE}/result"
+# A Fork and an Ensemble ID no fixture Gateway holds.
+UNKNOWN_FORK = "01JC0GATEWAYW90F0RK0000099"
+UNKNOWN_ENSEMBLE = "01JC0GATEWAYW90ENSEMB1E099"
 # A Decision Preview ID no fixture Gateway holds.
 UNKNOWN_PREVIEW = "01JC0GATEWAYW90PREV1EW0099"
 EVENT_LIMIT = 100  # README "Polling": limit defaults to and may not exceed 100
@@ -205,6 +223,16 @@ def route_of(path: str) -> str | None:
         return "preview-actions"
     if re.fullmatch(r"/v1/decision-previews/[^/]+", base):
         return "preview"
+    counterfactual = {
+        r"/v1/decision-previews/[^/]+/forks": "forks",
+        r"/v1/decision-previews/[^/]+/ensembles": "ensembles",
+        r"/v1/forks/[^/]+": "fork",
+        r"/v1/ensembles/[^/]+": "ensemble",
+        r"/v1/ensembles/[^/]+/result": "ensemble-result",
+    }
+    for pattern, route in counterfactual.items():
+        if re.fullmatch(pattern, base):
+            return route
     return "rooms" if base == "/v1/scenario-rooms" else None
 
 
@@ -1065,6 +1093,65 @@ def preview_action(
 # --- Sub-cases, one list per family ---
 
 
+def intervention(value: int) -> dict:
+    return {
+        "ordinal": 0,
+        "effective_tick": 1,
+        "target_entity_id": SOCIETY,
+        "field": "signal_a",
+        "operation": "set",
+        "value_micro": value,
+    }
+
+
+def counterfactual_request(**members) -> dict:
+    """The members a `createFork` and a `createEnsemble` body share, then `members`."""
+    return {
+        "parent_cut": {"timeline_id": "01JC0GATEWAYW90T1ME11NE001", "seq": 1},
+        "horizon_ticks": 10,
+        "profile_id": "deterministic-local-v1",
+        **members,
+    }
+
+
+def create_fork(expect: dict, actor: bool = True, **extra) -> Exchange:
+    """`createFork` on an unknown preview; `extra` adds members to the body."""
+    body = counterfactual_request(
+        label="Ordinary", interventions=[intervention(250000)], **extra
+    )
+    path = f"{PREVIEWS_PATH}/{UNKNOWN_PREVIEW}/forks"
+    return Exchange("loopback", "POST", path, expect, actor=actor, body=body, has_body=True)
+
+
+def create_ensemble(expect: dict, measures: int = 0, replicates: int | None = None) -> Exchange:
+    """`createEnsemble` on an unknown preview, naming the same measure `measures` times."""
+    conditions = [
+        {"label": name, "condition": name, "interventions": [intervention(value)]}
+        for name, value in (("ordinary", 250000), ("adversarial", -750000))
+    ]
+    if replicates is not None:
+        conditions[0]["replicates"] = replicates
+    measure = {"state_schema_id": "world.body.v1", "entity_id": BODY, "field": "pos_x"}
+    body = counterfactual_request(conditions=conditions, measures=[measure] * measures)
+    path = f"{PREVIEWS_PATH}/{UNKNOWN_PREVIEW}/ensembles"
+    return Exchange("loopback", "POST", path, expect, actor=True, body=body, has_body=True)
+
+
+def read_counterfactual(path: str, expect: dict) -> Exchange:
+    return Exchange("loopback", "GET", path, expect, actor=True)
+
+
+def counterfactual_reads(status: int, code: str) -> list[Exchange]:
+    """The three reads of an unknown Fork or Ensemble, each answering one problem."""
+    fork = f"/v1/forks/{UNKNOWN_FORK}"
+    ensemble = f"/v1/ensembles/{UNKNOWN_ENSEMBLE}"
+    return [
+        read_counterfactual(fork, problem(status, code, FORK_INSTANCE)),
+        read_counterfactual(ensemble, problem(status, code, ENSEMBLE_INSTANCE)),
+        read_counterfactual(f"{ensemble}/result", problem(status, code, RESULT_INSTANCE)),
+    ]
+
+
 def positive_subcases() -> list[SubCase]:
     page = {"events": [signal_view("alice", 1)], "next_cursor": None, "next_from_seq": None}
     return [
@@ -1360,6 +1447,25 @@ def denied_subcases() -> list[SubCase]:
                 ),
             ],
         ),
+        SubCase(
+            "den.21",
+            "without the Fork and Ensemble grants every request is unauthorized",
+            "authorized",
+            [
+                create_fork(problem(403, "unauthorized", FORKS_INSTANCE)),
+                create_ensemble(problem(403, "unauthorized", ENSEMBLES_INSTANCE)),
+                *counterfactual_reads(403, "unauthorized"),
+            ],
+        ),
+        SubCase(
+            "den.22",
+            "an unknown Fork or Ensemble is not found and a create needs the actor",
+            "authorized-rooms",
+            [
+                *counterfactual_reads(404, "not-found-or-unavailable"),
+                create_fork(problem(401, "unauthenticated", FORKS_INSTANCE), actor=False),
+            ],
+        ),
     ]
 
 
@@ -1480,6 +1586,20 @@ def malformed_subcases() -> list[SubCase]:
                 ),
             ],
         ),
+        SubCase(
+            "mal.10",
+            "a tier, a duplicated measure and a non-canonical Fork ID are bad requests",
+            "authorized-rooms",
+            [
+                create_fork(problem(400, "invalid-request", FORKS_INSTANCE), tier="recorded"),
+                create_ensemble(
+                    problem(400, "invalid-request", ENSEMBLES_INSTANCE), measures=2
+                ),
+                read_counterfactual(
+                    "/v1/forks/not-a-ulid", problem(400, "invalid-request", FORK_INSTANCE)
+                ),
+            ],
+        ),
     ]
 
 
@@ -1587,6 +1707,19 @@ def downgrade_subcases() -> list[SubCase]:
                     problem(400, "unsupported-version", PREVIEW_ACTIONS_INSTANCE),
                     event_type="world.action.v2",
                 )
+            ],
+        ),
+        SubCase(
+            "dgr.6",
+            "an Ensemble asking for measures or replicates is refused with no fallback",
+            "authorized-rooms",
+            [
+                create_ensemble(
+                    problem(422, "admission-rejected", ENSEMBLES_INSTANCE), measures=1
+                ),
+                create_ensemble(
+                    problem(422, "admission-rejected", ENSEMBLES_INSTANCE), replicates=1
+                ),
             ],
         ),
     ]

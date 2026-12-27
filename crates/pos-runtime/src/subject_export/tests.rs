@@ -1,6 +1,6 @@
 //! The ADR-142 S1 records, digests and member-state mapping.
 //!
-//! Every byte and digest expectation comes from `export_v1_vectors.json`,
+//! Every byte and digest expectation comes from `export_v2_vectors.json`,
 //! which an independent pure-Python encoder (a pure-Python BLAKE3 and a
 //! hand-written deterministic CBOR encoder) produced; the offline-evaluator
 //! test reads the manifest with `ciborium`, not with the decoder under test.
@@ -14,15 +14,25 @@ use serde::Deserialize;
 
 use super::*;
 
+mod replay;
+
 /// The frozen corpus of every ADR-142 record and digest domain (P16).
-const CORPUS: &str = include_str!("export_v1_vectors.json");
+const CORPUS: &str = include_str!("export_v2_vectors.json");
 const PRINCIPAL: [u8; 16] = [0x01; 16];
 const PROFILE: &str = "deterministic-local-v1";
 const KEY: &str = "export-key-0001";
 const BOTH: ExportIncludeV1 = ExportIncludeV1 {
     events: true,
     revisions: true,
+    ensemble: false,
 };
+const ALL: ExportIncludeV1 = ExportIncludeV1 {
+    events: true,
+    revisions: true,
+    ensemble: true,
+};
+/// The results root of the corpus actor.
+const RESULTS_ROOT: TimelineId = timeline(0x30);
 const INVALID: Result<(), SubjectExportErrorV1> = Err(SubjectExportErrorV1::Invalid);
 const CORRUPT: Result<(), SubjectExportErrorV1> = Err(SubjectExportErrorV1::Corrupt);
 
@@ -30,7 +40,7 @@ const CORRUPT: Result<(), SubjectExportErrorV1> = Err(SubjectExportErrorV1::Corr
 type Check = (&'static str, fn(&Record));
 
 /// The corpus checks, in corpus order.
-const CHECKS: [Check; 8] = [
+const CHECKS: [Check; 17] = [
     ("exq1-claim", check_claim),
     ("exe2-root", check_root),
     ("exe2-fork", check_fork),
@@ -39,6 +49,15 @@ const CHECKS: [Check; 8] = [
     ("exr1-erased", check_erased),
     ("exm1-members", check_full_manifest),
     ("exm1-empty", check_empty_manifest),
+    ("exq1-ensemble", check_ensemble_claim),
+    ("exc1-root", check_ensemble_member),
+    ("exm1-ensemble", check_ensemble_manifest),
+    ("exq2-claim", replay::check_claim),
+    ("exv1-seal", replay::check_seal),
+    ("exp1-records", replay::check_records),
+    ("exp1-erased", replay::check_erased_records),
+    ("exm2-members", replay::check_members_manifest),
+    ("exm2-ensemble", replay::check_ensemble_manifest),
 ];
 
 #[derive(Deserialize)]
@@ -78,6 +97,12 @@ struct Digests {
     owner_events: String,
     owner_revisions: String,
     idempotency_key_digest: String,
+    request_digest_ensemble: String,
+    owner_ensemble: String,
+    record_digest: String,
+    replay_input: String,
+    manifest_signature_payload: String,
+    manifest_signature: String,
 }
 
 /// One row of the manifest, read with `ciborium` alone.
@@ -185,6 +210,116 @@ fn claim_fixture() -> ExportClaimV1 {
             },
         ],
     }
+}
+
+const fn results_root(_actor: EntityId) -> TimelineId {
+    RESULTS_ROOT
+}
+
+fn encode_claim(claim: &ExportClaimV1) -> Result<Vec<u8>, SubjectExportErrorV1> {
+    encode_export_claim_v1(claim, &results_root)
+}
+
+fn decode_claim(bytes: &[u8]) -> Result<ExportClaimV1, SubjectExportErrorV1> {
+    decode_export_claim_v1(bytes, &results_root)
+}
+
+/// The claim fixture with the results root pinned and every class included.
+fn ensemble_claim() -> ExportClaimV1 {
+    let mut claim = claim_fixture();
+    claim.include = ALL;
+    claim.timelines.push(ExportClaimTimelineV1 {
+        timeline_id: RESULTS_ROOT,
+        local_head: 4,
+        available_at_creation: true,
+    });
+    claim
+}
+
+fn disclosed(seed: u8, kind: &str, record: &[u8]) -> ExportDisclosedEventV1 {
+    ExportDisclosedEventV1 {
+        event_id: event_id(seed),
+        entity: other(),
+        event_type: Kind::new(kind),
+        record: record.to_vec(),
+        causation_id: None,
+        correlation_id: None,
+    }
+}
+
+fn ensemble_member() -> ExportEnsembleMemberV1 {
+    let request = disclosed(
+        0x3a,
+        "gateway.counterfactual.request-content.v1",
+        b"disclosed request",
+    );
+    let result = ExportDisclosedEventV1 {
+        causation_id: Some(event_id(0x3a)),
+        correlation_id: Some(CorrelationId::from_ulid(id(0x92))),
+        ..disclosed(0x3b, "gateway.counterfactual.result.v1", &[0xc1, 0x02])
+    };
+    ExportEnsembleMemberV1 {
+        timeline_id: RESULTS_ROOT,
+        rows: vec![
+            ExportEnsembleRowV1::Disclosed(Box::new(request)),
+            ExportEnsembleRowV1::Disclosed(Box::new(result)),
+            ExportEnsembleRowV1::Withheld(ExportEnsembleWithheldV1::SubjectControlledType),
+            ExportEnsembleRowV1::Withheld(ExportEnsembleWithheldV1::NotExported),
+        ],
+    }
+}
+
+fn ensemble_manifest() -> ExportManifestV1 {
+    use SubjectExportMemberFactV1 as Fact;
+    ExportManifestV1 {
+        include: ALL,
+        produced_under: vec![mode(0x76, 1)],
+        members: vec![
+            row(
+                ExportDataSourceV1::Timeline(timeline(0x21)),
+                Fact::TimelineWithheld,
+                Some(content_of("exe2-root")),
+            ),
+            row(
+                ExportDataSourceV1::Revision(preference()),
+                Fact::RevisionPresent,
+                Some(content_of("exr1-present")),
+            ),
+            row(
+                ExportDataSourceV1::Ensemble(RESULTS_ROOT),
+                Fact::TimelineWithheld,
+                Some(content_of("exc1-root")),
+            ),
+        ],
+        ..full_manifest()
+    }
+}
+
+fn check_ensemble_claim(record: &Record) {
+    let bytes = unhex(&record.bytes);
+    assert_eq!(ok(encode_claim(&ensemble_claim())), bytes);
+    assert_eq!(ok(decode_claim(&bytes)), ensemble_claim());
+    assert_eq!(hex(&export_member_digest_v1(&bytes)), record.digest);
+}
+
+fn check_ensemble_member(record: &Record) {
+    let bytes = unhex(&record.bytes);
+    let member = ensemble_member();
+    assert_eq!(
+        ok(encode_export_ensemble_member_v1(&member, actor())),
+        bytes
+    );
+    assert_eq!(
+        ok(decode_export_ensemble_member_v1(&bytes, actor())),
+        member
+    );
+    assert_eq!(hex(&export_member_digest_v1(&bytes)), record.digest);
+    let source = ExportDataSourceV1::Ensemble(member.timeline_id);
+    assert_eq!(Some(hex(&export_member_ref_v1(source))), record.member_ref);
+}
+
+fn check_ensemble_manifest(record: &Record) {
+    check_manifest(record, &ensemble_manifest());
 }
 
 fn kept(seed: u8, kind: &str, payload: &[u8], hash: u8) -> ExportKeptEventV1 {
@@ -356,6 +491,7 @@ const fn empty_manifest() -> ExportManifestV1 {
         include: ExportIncludeV1 {
             events: false,
             revisions: true,
+            ensemble: false,
         },
         produced_under: Vec::new(),
         members: Vec::new(),
@@ -364,8 +500,8 @@ const fn empty_manifest() -> ExportManifestV1 {
 
 fn check_claim(record: &Record) {
     let bytes = unhex(&record.bytes);
-    assert_eq!(ok(encode_export_claim_v1(&claim_fixture())), bytes);
-    assert_eq!(ok(decode_export_claim_v1(&bytes)), claim_fixture());
+    assert_eq!(ok(encode_claim(&claim_fixture())), bytes);
+    assert_eq!(ok(decode_claim(&bytes)), claim_fixture());
     assert_eq!(hex(&export_member_digest_v1(&bytes)), record.digest);
 }
 
@@ -440,6 +576,10 @@ fn check_owner_references(digests: &Digests) {
         owner(SubjectExportClassV1::Revisions),
         digests.owner_revisions
     );
+    assert_eq!(
+        owner(SubjectExportClassV1::Ensemble),
+        digests.owner_ensemble
+    );
 }
 
 fn check_request_digests(digests: &Digests) {
@@ -456,6 +596,7 @@ fn check_request_digests(digests: &Digests) {
     let events = ExportIncludeV1 {
         events: true,
         revisions: false,
+        ensemble: false,
     };
     assert_eq!(
         hex(&subject_export_request_digest_v1(events)),
@@ -464,6 +605,18 @@ fn check_request_digests(digests: &Digests) {
     assert_eq!(
         hex(&export_idempotency_key_digest_v1(KEY)),
         digests.idempotency_key_digest
+    );
+}
+
+fn check_ensemble_request_digest(digests: &Digests) {
+    let ensemble = ExportIncludeV1 {
+        events: false,
+        revisions: false,
+        ensemble: true,
+    };
+    assert_eq!(
+        hex(&subject_export_request_digest_v1(ensemble)),
+        digests.request_digest_ensemble
     );
 }
 
@@ -487,9 +640,9 @@ fn check_receipt_digests(digests: &Digests) {
 }
 
 #[test]
-fn subject_export_v1_vectors_are_frozen() {
+fn subject_export_v2_vectors_are_frozen() {
     let corpus = corpus();
-    assert_eq!(corpus.identifier, "pigloros.subject-export.v1");
+    assert_eq!(corpus.identifier, "pigloros.subject-export.v2");
     assert_eq!(corpus.idempotency_key, KEY);
     let names: Vec<&str> = corpus
         .records
@@ -503,7 +656,9 @@ fn subject_export_v1_vectors_are_frozen() {
     }
     check_owner_references(&corpus.digests);
     check_request_digests(&corpus.digests);
+    check_ensemble_request_digest(&corpus.digests);
     check_receipt_digests(&corpus.digests);
+    replay::check_replay_digests(&corpus.digests);
 }
 
 /// The ADR-142 P13 class, state and claim codes, as literal pairs.
@@ -516,6 +671,7 @@ fn the_member_codes_follow_adr_142_p13() {
         (Class::ReproManifest, 0_u64),
         (Class::Events, 1),
         (Class::Revisions, 2),
+        (Class::Ensemble, 6),
     ];
     assert_eq!(
         classes.map(|(class, _)| export_class_code_v1(class)),
@@ -543,8 +699,8 @@ fn the_member_codes_follow_adr_142_p13() {
         claims.map(|(_, code)| code)
     );
     assert_eq!(
-        [Class::ReproManifest, Class::Events, Class::Revisions].map(export_class_name_v1),
-        ["repro-manifest", "events", "revisions"]
+        EXPORT_CLASSES_V1.map(export_class_name_v1),
+        ["repro-manifest", "events", "revisions", "ensemble"]
     );
 }
 
@@ -688,10 +844,11 @@ fn unhex32(text: &str) -> ErasureReferenceV1 {
 fn raw_row(value: &Cbor, digests: &Digests) -> RawRow {
     let fields = cbor_array(value);
     let evaluator = cbor_array(&fields[8]);
-    let owner = if cbor_uint(&fields[0]) == 1 {
-        &digests.owner_events
-    } else {
-        &digests.owner_revisions
+    let owner = match cbor_uint(&fields[0]) {
+        0 => &digests.owner_repro_manifest,
+        1 => &digests.owner_events,
+        2 => &digests.owner_revisions,
+        _ => &digests.owner_ensemble,
     };
     let registration = RegisteredArtifactV1::new(
         EXPORT_ARTIFACT_CLASSES_V1[cbor_index(&evaluator[0])],
@@ -715,10 +872,13 @@ fn raw_row(value: &Cbor, digests: &Digests) -> RawRow {
 
 #[test]
 fn the_offline_evaluator_reproduces_every_stated_claim() {
+    check_stated_claims("exm1-members");
+    check_stated_claims("exm1-ensemble");
+}
+
+fn check_stated_claims(name: &str) {
     let corpus = corpus();
-    let manifest: Cbor = ok(ciborium::de::from_reader(
-        bytes_of("exm1-members").as_slice(),
-    ));
+    let manifest: Cbor = ok(ciborium::de::from_reader(bytes_of(name).as_slice()));
     let fields = cbor_array(&manifest);
     let rows: Vec<RawRow> = cbor_array(&fields[9])
         .iter()
@@ -750,19 +910,19 @@ fn the_offline_evaluator_reproduces_every_stated_claim() {
 
 #[test]
 fn the_manifest_rows_publish_exactly_the_evaluator_input() {
+    check_published_inputs("exm1-members", &full_manifest());
+    check_published_inputs("exm1-ensemble", &ensemble_manifest());
+}
+
+fn check_published_inputs(name: &str, fixture: &ExportManifestV1) {
     let corpus = corpus();
-    let manifest: Cbor = ok(ciborium::de::from_reader(
-        bytes_of("exm1-members").as_slice(),
-    ));
+    let manifest: Cbor = ok(ciborium::de::from_reader(bytes_of(name).as_slice()));
     let raw: Vec<ArtifactClaimInputV1> = cbor_array(&cbor_array(&manifest)[9])
         .iter()
         .map(|value| raw_row(value, &corpus.digests).input)
         .collect();
-    let rebuilt: Vec<ArtifactClaimInputV1> = full_manifest()
-        .members
-        .iter()
-        .map(export_claim_input_v1)
-        .collect();
+    let rebuilt: Vec<ArtifactClaimInputV1> =
+        fixture.members.iter().map(export_claim_input_v1).collect();
     assert_eq!(rebuilt, raw);
 }
 
@@ -831,7 +991,7 @@ fn every_record_is_closed() {
     assert_closed(
         &bytes_of("exq1-claim"),
         MAX_EXPORT_CLAIM_BYTES_V1,
-        &|bytes| decode_export_claim_v1(bytes).map(|_| ()),
+        &|bytes| decode_claim(bytes).map(|_| ()),
     );
     assert_closed(
         &bytes_of("exe2-root"),
@@ -852,7 +1012,7 @@ fn every_record_is_closed() {
 
 #[test]
 fn the_reader_refuses_reserved_heads_bad_text_and_bad_booleans() {
-    let claim = |bytes: &[u8]| decode_export_claim_v1(bytes).map(|_| ());
+    let claim = |bytes: &[u8]| decode_claim(bytes).map(|_| ());
     let mut reserved = bytes_of("exq1-claim");
     reserved[0] = 0x9c;
     assert_eq!(claim(&reserved), CORRUPT);
@@ -874,7 +1034,7 @@ fn the_reader_refuses_reserved_heads_bad_text_and_bad_booleans() {
 fn claim_with(edit: impl FnOnce(&mut ExportClaimV1)) -> Result<(), SubjectExportErrorV1> {
     let mut claim = claim_fixture();
     edit(&mut claim);
-    encode_export_claim_v1(&claim).map(|_| ())
+    encode_claim(&claim).map(|_| ())
 }
 
 #[test]
@@ -882,6 +1042,7 @@ fn a_claim_breaking_a_cut_rule_is_invalid() {
     let none = ExportIncludeV1 {
         events: false,
         revisions: false,
+        ensemble: false,
     };
     assert_eq!(claim_with(|claim| claim.include = none), INVALID);
     let many: Vec<NonZeroU64> = (1..=65).map(nonzero).collect();
@@ -1205,6 +1366,7 @@ fn a_manifest_breaking_a_header_rule_is_invalid() {
     let none = ExportIncludeV1 {
         events: false,
         revisions: false,
+        ensemble: false,
     };
     assert_eq!(manifest_with(|manifest| manifest.include = none), INVALID);
     let many: Vec<GatewayModeBindingRecordV1> = (1..=65).map(|epoch| mode(0x72, epoch)).collect();
@@ -1450,7 +1612,7 @@ fn a_row_list_stops_when_its_input_is_exhausted() {
 #[test]
 fn a_fixed_byte_string_of_the_wrong_length_is_corrupt() {
     let short = with_field(&bytes_of("exq1-claim"), 2, Cbor::Bytes(vec![0x01; 15]));
-    assert_eq!(decode_export_claim_v1(&short).map(|_| ()), CORRUPT);
+    assert_eq!(decode_claim(&short).map(|_| ()), CORRUPT);
 }
 
 fn largest_epochs() -> Vec<NonZeroU64> {
@@ -1480,15 +1642,16 @@ fn the_largest_legal_claim_round_trips() {
         include: ExportIncludeV1 {
             events: false,
             revisions: true,
+            ensemble: false,
         },
         produced_under_epochs: largest_epochs(),
         timelines: Vec::new(),
         revisions,
         ..claim_fixture()
     };
-    let bytes = ok(encode_export_claim_v1(&claim));
+    let bytes = ok(encode_claim(&claim));
     assert!(bytes.len() > 30_000, "{}", bytes.len());
-    assert_eq!(ok(decode_export_claim_v1(&bytes)), claim);
+    assert_eq!(ok(decode_claim(&bytes)), claim);
 }
 
 /// The largest legal `EXM1`, about 122 KB, is not refused by its decoder.
@@ -1571,6 +1734,7 @@ fn the_export_constants_have_their_adr_142_values() {
 const NO_CLASS: ExportIncludeV1 = ExportIncludeV1 {
     events: false,
     revisions: false,
+    ensemble: false,
 };
 
 /// A claim that includes no class is refused even with an empty cut, so
@@ -1587,7 +1751,7 @@ fn a_claim_including_no_class_is_refused() {
     for index in [4, 9, 10] {
         bytes = with_field(&bytes, index, Cbor::Array(Vec::new()));
     }
-    assert_eq!(decode_export_claim_v1(&bytes).map(|_| ()), CORRUPT);
+    assert_eq!(decode_claim(&bytes).map(|_| ()), CORRUPT);
 }
 
 /// A manifest that includes no class is refused even without members.
@@ -1600,4 +1764,140 @@ fn a_manifest_including_no_class_is_refused() {
     assert_eq!(encode_export_manifest_v1(&manifest).map(|_| ()), INVALID);
     let bytes = with_field(&bytes_of("exm1-empty"), 5, Cbor::Array(Vec::new()));
     assert_eq!(decode_export_manifest_v1(&bytes).map(|_| ()), CORRUPT);
+}
+
+#[test]
+fn every_ensemble_record_is_closed() {
+    assert_closed(
+        &bytes_of("exc1-root"),
+        MAX_EXPORT_MEMBER_BYTES_V1,
+        &|bytes| decode_export_ensemble_member_v1(bytes, actor()).map(|_| ()),
+    );
+    let foreign = decode_export_ensemble_member_v1(&bytes_of("exc1-root"), other());
+    assert_eq!(foreign.map(|_| ()), CORRUPT);
+}
+
+/// The rows of one record, as `ciborium` values.
+fn rows_of(name: &str, field: usize) -> Cbor {
+    let record: Cbor = ok(ciborium::de::from_reader(bytes_of(name).as_slice()));
+    cbor_array(&record)[field].clone()
+}
+
+#[test]
+fn an_ensemble_member_has_no_kept_row_and_an_events_member_no_disclosed_row() {
+    let kept_rows = with_field(&bytes_of("exc1-root"), 7, rows_of("exe2-root", 7));
+    let kept_rows = with_field(&kept_rows, 6, rows_of("exe2-root", 6));
+    let decoded = decode_export_ensemble_member_v1(&kept_rows, actor());
+    assert_eq!(decoded.map(|_| ()), CORRUPT);
+    let disclosed_rows = with_field(&bytes_of("exe2-root"), 7, rows_of("exc1-root", 7));
+    let disclosed_rows = with_field(&disclosed_rows, 6, rows_of("exc1-root", 6));
+    let decoded = decode_export_events_member_v1(&disclosed_rows, actor());
+    assert_eq!(decoded.map(|_| ()), CORRUPT);
+}
+
+#[test]
+fn an_ensemble_member_never_discloses_a_subject_controlled_type() {
+    let row = disclosed(0x3a, "consent.granted.v1", b"record");
+    let member = ExportEnsembleMemberV1 {
+        rows: vec![ExportEnsembleRowV1::Disclosed(Box::new(row))],
+        ..ensemble_member()
+    };
+    let encoded = encode_export_ensemble_member_v1(&member, actor());
+    assert_eq!(encoded.map(|_| ()), INVALID);
+}
+
+#[test]
+fn an_ensemble_member_is_at_most_eight_mebibytes() {
+    let row = disclosed(
+        0x3a,
+        "gateway.counterfactual.result.v1",
+        &vec![0; MAX_EXPORT_MEMBER_BYTES_V1],
+    );
+    let member = ExportEnsembleMemberV1 {
+        rows: vec![ExportEnsembleRowV1::Disclosed(Box::new(row))],
+        ..ensemble_member()
+    };
+    let encoded = encode_export_ensemble_member_v1(&member, actor());
+    assert_eq!(encoded.map(|_| ()), INVALID);
+}
+
+/// The record of every Event of type `note.kept`, none for another type, and
+/// a refusal for `note.broken`.
+fn disclose_kept(event: &Event) -> Result<Option<Vec<u8>>, SubjectExportErrorV1> {
+    match event.event_type.as_str() {
+        "note.broken" => Err(SubjectExportErrorV1::Corrupt),
+        kind => Ok((kind == "note.kept").then(|| event.payload.as_slice().to_vec())),
+    }
+}
+
+#[test]
+fn an_ensemble_row_is_withheld_by_type_or_else_disclosed_by_its_record() {
+    let events = [
+        store_event(1, other(), "note.kept"),
+        store_event(2, actor(), "consent.granted.v1"),
+        store_event(3, actor(), "note.other"),
+    ];
+    let rows = ok(export_ensemble_rows_v1(&events, 3, &disclose_kept));
+    let kept = disclosed(1, "note.kept", &[1]);
+    assert_eq!(
+        rows,
+        [
+            ExportEnsembleRowV1::Disclosed(Box::new(kept)),
+            ExportEnsembleRowV1::Withheld(ExportEnsembleWithheldV1::SubjectControlledType),
+            ExportEnsembleRowV1::Withheld(ExportEnsembleWithheldV1::NotExported),
+        ]
+    );
+}
+
+#[test]
+fn ensemble_rows_need_contiguous_sequences_up_to_the_head_and_a_record() {
+    let rows =
+        |events: &[Event], head| export_ensemble_rows_v1(events, head, &disclose_kept).map(|_| ());
+    let first = store_event(1, actor(), "note.kept");
+    let third = store_event(3, actor(), "note.kept");
+    assert_eq!(rows(&[first.clone(), third], 2), INVALID);
+    assert_eq!(rows(std::slice::from_ref(&first), 2), INVALID);
+    let broken = store_event(2, actor(), "note.broken");
+    assert_eq!(rows(&[first, broken], 2), CORRUPT);
+}
+
+#[test]
+fn the_results_root_is_pinned_only_for_the_ensemble_class() {
+    let without = |claim: &mut ExportClaimV1| {
+        *claim = ensemble_claim();
+        claim.include = BOTH;
+    };
+    assert_eq!(claim_with(without), INVALID);
+    let only = |claim: &mut ExportClaimV1| {
+        *claim = ensemble_claim();
+        claim.include.events = false;
+    };
+    assert_eq!(claim_with(only), INVALID);
+    let include = rows_of("exq1-claim", 4);
+    let bytes = with_field(&bytes_of("exq1-ensemble"), 4, include);
+    assert_eq!(decode_claim(&bytes).map(|_| ()), CORRUPT);
+}
+
+#[test]
+fn a_manifest_holds_one_ensemble_row_after_the_revisions() {
+    let with = |edit: fn(&mut ExportManifestV1)| {
+        let mut manifest = ensemble_manifest();
+        edit(&mut manifest);
+        encode_export_manifest_v1(&manifest).map(|_| ())
+    };
+    assert_eq!(with(|_| {}), Ok(()));
+    assert_eq!(with(|manifest| manifest.include.ensemble = false), INVALID);
+    assert_eq!(with(|manifest| manifest.members.swap(1, 2)), INVALID);
+    assert_eq!(
+        with(|manifest| manifest.members.push(row(
+            ExportDataSourceV1::Ensemble(timeline(0x31)),
+            SubjectExportMemberFactV1::TimelineReadable,
+            Some(content_of("exc1-root")),
+        ))),
+        INVALID
+    );
+    assert_eq!(
+        with(|manifest| manifest.members[2].fact = SubjectExportMemberFactV1::RevisionPresent),
+        INVALID
+    );
 }
