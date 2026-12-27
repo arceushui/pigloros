@@ -70,7 +70,7 @@ pub enum ProblemCodeV1 {
 
 impl ProblemCodeV1 {
     /// Every code, in registry order.
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 29] = [
         Self::InvalidRequest,
         Self::UnsupportedVersion,
         Self::IncompatibleProfile,
@@ -115,7 +115,7 @@ impl ProblemCodeV1 {
     }
 
     /// The wire code and `title` of each code, in declaration order.
-    const NAMES: [(&'static str, &'static str); 28] = [
+    const NAMES: [(&'static str, &'static str); 29] = [
         ("invalid-request", "Invalid request"),
         ("unsupported-version", "Unsupported version"),
         ("incompatible-profile", "Incompatible profile"),
