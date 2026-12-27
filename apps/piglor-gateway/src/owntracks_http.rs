@@ -248,6 +248,7 @@ mod tests {
     }
 
     use super::{basic_credentials, minimize_location, owntracks_response, post_owntracks};
+    use crate::telemetry::tests::{assert_commits, commits};
     use crate::{Gateway, GatewayError, OwnTracksIngressResult};
     use axum::{
         body::{to_bytes, Body},
@@ -747,6 +748,7 @@ mod tests {
         let gateway = Gateway::new_with_owntracks_ingress_for_test(store, OWNER_KEY);
         let _token = gateway.record_grant_for_test(timeline, &consent_grant(entity));
         let mut notices = gateway.subscribe();
+        let before = commits(&gateway);
         let response = post_owntracks(
             gateway.clone(),
             authenticated_headers("application/json")?,
@@ -754,6 +756,7 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
+        assert_commits(&gateway, "/v1/bridges/owntracks", before);
         assert_eq!(notices.recv().await.test_ok()?.event_type, "geo.location");
 
         let response = post_owntracks(

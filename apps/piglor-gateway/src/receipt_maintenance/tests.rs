@@ -13,6 +13,7 @@ use std::{
 use pos_runtime::ErasureExecutionHostV1;
 
 use super::*;
+use crate::telemetry::tests::capture;
 
 const MS: Duration = Duration::from_millis(1);
 const BUDGETS: PassBudgetsV1 = PassBudgetsV1::RELEASE;
@@ -217,15 +218,15 @@ fn supervised(
     readiness: &ActionAdmissionReadinessV1,
     passes: u32,
 ) -> JoinHandle<()> {
-    supervised_to(port, readiness, passes, io::sink())
+    supervised_to(port, readiness, passes, TelemetryV1::default())
 }
 
-/// [`supervised`] writing its status lines to `out`.
+/// [`supervised`] logging to `telemetry`.
 fn supervised_to(
     port: &ScriptedPort,
     readiness: &ActionAdmissionReadinessV1,
     passes: u32,
-    out: impl Write + Send + 'static,
+    telemetry: TelemetryV1,
 ) -> JoinHandle<()> {
     let port = port.clone();
     let remaining = AtomicU32::new(passes);
@@ -238,7 +239,7 @@ fn supervised_to(
         source,
         readiness.clone(),
         (RECEIPT_PURGE_INTERVAL, BUDGETS),
-        out,
+        telemetry,
     ))
 }
 
@@ -548,42 +549,45 @@ fn a_hold_before_a_claim_latches_and_one_after_it_does_not() {
     );
 }
 
-/// A writer whose bytes the test reads back.
-#[derive(Clone, Default)]
-struct SharedBuf(Arc<Mutex<Vec<u8>>>);
-
-impl Write for SharedBuf {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if let Ok(mut inner) = self.0.lock() {
-            inner.extend_from_slice(bytes);
-        }
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-/// The text of `bytes`.
-fn text_of(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
-}
-
 #[tokio::test(start_paused = true)]
-async fn each_pass_writes_its_status_line() {
-    let out = SharedBuf::default();
+async fn each_pass_logs_its_status_line() {
+    let telemetry = TelemetryV1::default();
+    let mut lines = capture(&telemetry);
     let readiness = ActionAdmissionReadinessV1::default();
-    let task = supervised_to(&ScriptedPort::of([done(MS)]), &readiness, 1, out.clone());
+    let port = ScriptedPort::of([done(MS)]);
+    let task = supervised_to(&port, &readiness, 1, telemetry);
     assert!(task.await.is_ok());
-    let written = out
-        .0
-        .lock()
-        .map(|bytes| text_of(&bytes))
-        .unwrap_or_default();
-    let line = "piglor-gateway receipt maintenance: state=ready phase=startup error=none";
-    assert!(written.starts_with(line), "{written}");
-    assert!(written.ends_with("readiness=ready\n"), "{written}");
+    let logged = lines.take();
+    let [line] = logged.as_slice() else {
+        std::panic::resume_unwind(Box::new(format!("{logged:?}")));
+    };
+    let start = "piglor-gateway receipt maintenance: state=ready phase=startup error=none";
+    assert!(line.starts_with(start), "{line}");
+    assert!(line.ends_with("readiness=ready\n"), "{line}");
+}
+
+/// A failed pass changes the task state once, and the next good pass again.
+#[tokio::test(start_paused = true)]
+async fn a_changed_pass_outcome_logs_the_task_state() {
+    let telemetry = TelemetryV1::default();
+    let mut lines = capture(&telemetry);
+    let readiness = ActionAdmissionReadinessV1::default();
+    let port = ScriptedPort::of([terminated(), terminated(), done(MS)]);
+    let task = supervised_to(&port, &readiness, 3, telemetry);
+    assert!(task.await.is_ok());
+    let states: Vec<String> = lines
+        .take()
+        .into_iter()
+        .filter(|line| line.contains("event=task"))
+        .collect();
+    let task_line = "piglor-gateway v=1 event=task task=receipt-maintenance state=";
+    assert_eq!(
+        states,
+        [
+            format!("{task_line}failed count=0\n"),
+            format!("{task_line}ok count=1\n"),
+        ]
+    );
 }
 
 /// Raises its flag when dropped.
@@ -595,6 +599,11 @@ impl Drop for DropFlag {
     }
 }
 
+/// The handle of `task`, logging to `telemetry`.
+fn handle(task: Option<JoinHandle<()>>, telemetry: TelemetryV1) -> ReceiptMaintenanceTaskV1 {
+    ReceiptMaintenanceTaskV1 { task, telemetry }
+}
+
 /// A worker that runs until aborted, and the flag its abort raises.
 fn guarded_worker() -> (ReceiptMaintenanceTaskV1, Arc<AtomicBool>) {
     let flag = Arc::new(AtomicBool::new(false));
@@ -603,52 +612,41 @@ fn guarded_worker() -> (ReceiptMaintenanceTaskV1, Arc<AtomicBool>) {
         std::future::pending::<()>().await;
         drop(guard);
     });
-    (ReceiptMaintenanceTaskV1 { task: Some(task) }, flag)
+    (handle(Some(task), TelemetryV1::default()), flag)
 }
 
 #[tokio::test]
-async fn stopping_a_worker_aborts_it_and_reports_it() {
+async fn stopping_a_worker_aborts_it_and_logs_it() {
     let (worker, aborted) = guarded_worker();
-    let mut out = Vec::new();
-    worker.stop_to(&mut out).await;
-    assert!(aborted.load(Ordering::Acquire));
-    let expected = "piglor-gateway receipt maintenance: state=stopped panicked=false\n";
-    assert_eq!(text_of(&out), expected);
-}
-
-#[tokio::test]
-async fn the_public_stop_aborts_the_worker() {
-    let (worker, aborted) = guarded_worker();
+    let mut lines = capture(&worker.telemetry);
     worker.stop().await;
     assert!(aborted.load(Ordering::Acquire));
+    let expected = "piglor-gateway v=1 event=task task=receipt-maintenance state=stopped count=0\n";
+    assert_eq!(lines.take(), [expected]);
 }
 
 #[tokio::test]
-async fn a_panicked_worker_is_reported_as_panicked() {
+async fn a_panicked_worker_is_logged_as_panicked() {
     let task = tokio::spawn(async {
         std::panic::resume_unwind(Box::new("worker failed"));
     });
     while !task.is_finished() {
         tokio::task::yield_now().await;
     }
-    let mut out = Vec::new();
-    ReceiptMaintenanceTaskV1 { task: Some(task) }
-        .stop_to(&mut out)
-        .await;
-    assert!(
-        text_of(&out).ends_with("panicked=true\n"),
-        "{}",
-        text_of(&out)
-    );
+    let telemetry = TelemetryV1::default();
+    let mut lines = capture(&telemetry);
+    handle(Some(task), telemetry).stop().await;
+    let expected =
+        "piglor-gateway v=1 event=task task=receipt-maintenance state=panicked count=0\n";
+    assert_eq!(lines.take(), [expected]);
 }
 
 #[tokio::test]
-async fn stopping_without_a_worker_writes_nothing() {
-    let mut out = Vec::new();
-    ReceiptMaintenanceTaskV1 { task: None }
-        .stop_to(&mut out)
-        .await;
-    assert!(out.is_empty());
+async fn stopping_without_a_worker_logs_nothing() {
+    let telemetry = TelemetryV1::default();
+    let mut lines = capture(&telemetry);
+    handle(None, telemetry).stop().await;
+    assert!(lines.take().is_empty());
 }
 
 #[tokio::test]

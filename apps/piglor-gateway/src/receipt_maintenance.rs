@@ -14,12 +14,7 @@
 //! store, ten minutes of batches and ten minutes of retry backoff. Reads and
 //! every other route stay available while admission is held.
 
-use std::{
-    future::Future,
-    io::{self, Write},
-    num::NonZeroUsize,
-    time::Duration,
-};
+use std::{future::Future, num::NonZeroUsize, time::Duration};
 
 use pos_core::PurgeOutcome;
 use tokio::{
@@ -30,6 +25,7 @@ use tokio::{
 use crate::{
     executor::{StoreExecutor, StoreExecutorError},
     simulated_action::ActionAdmissionReadinessV1,
+    telemetry::{TaskV1, TelemetryV1},
     Gateway,
 };
 
@@ -339,13 +335,41 @@ impl SupervisorStatusV1 {
     }
 }
 
+/// The status line of one pass, as the numbers and states it is written from.
+#[derive(Clone, Copy)]
+pub(crate) struct PassLineV1 {
+    /// The status the pass started in.
+    before: SupervisorStatusV1,
+    report: PassReportV1,
+    /// When the pass ended.
+    now: Instant,
+}
+
+impl PassLineV1 {
+    /// The line without its newline.
+    pub(crate) fn text(&self) -> String {
+        let after = self.before.after(&self.report, self.now);
+        after.line(&self.report, self.before.phase(), self.now)
+    }
+
+    /// Whether the pass failed.
+    pub(crate) const fn failed(&self) -> bool {
+        self.report.failure.is_some()
+    }
+
+    /// The receipts the pass deleted.
+    pub(crate) const fn removed(&self) -> u64 {
+        self.report.removed as u64
+    }
+}
+
 /// The supervisor loop: one pass per tick over the port `source` hands out,
-/// ending when it hands out none. Each pass writes its status line to `out`.
+/// ending when it hands out none. Each pass logs its status line.
 pub(crate) async fn supervise<P: ReceiptPurgeV1>(
     mut source: impl FnMut() -> Option<P> + Send,
     readiness: ActionAdmissionReadinessV1,
     (every, budgets): (Duration, PassBudgetsV1),
-    mut out: impl Write + Send,
+    telemetry: TelemetryV1,
 ) {
     let mut ticks = interval(every);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -358,9 +382,13 @@ pub(crate) async fn supervise<P: ReceiptPurgeV1>(
         };
         let report = run_pass(&port, scheduled_at, budgets).await;
         readiness.set_ready(report.failure.is_none());
-        let (phase, now) = (status.phase(), Instant::now());
-        status = status.after(&report, now);
-        drop(writeln!(out, "{}", status.line(&report, phase, now)));
+        let line = PassLineV1 {
+            before: status,
+            report,
+            now: Instant::now(),
+        };
+        status = status.after(&report, line.now);
+        telemetry.receipt_pass(line);
     }
 }
 
@@ -402,16 +430,18 @@ pub fn spawn_receipt_maintenance(
         source,
         readiness.clone(),
         (RECEIPT_PURGE_INTERVAL, PassBudgetsV1::RELEASE),
-        io::stderr(),
+        gateway.telemetry.clone(),
     );
     ReceiptMaintenanceTaskV1 {
         task: admitted.then(|| tokio::spawn(supervisor)),
+        telemetry: gateway.telemetry.clone(),
     }
 }
 
 /// The running worker of the receipt maintenance, if one was admitted.
 pub struct ReceiptMaintenanceTaskV1 {
     task: Option<JoinHandle<()>>,
+    telemetry: TelemetryV1,
 }
 
 impl Drop for ReceiptMaintenanceTaskV1 {
@@ -423,23 +453,20 @@ impl Drop for ReceiptMaintenanceTaskV1 {
 }
 
 impl ReceiptMaintenanceTaskV1 {
-    /// Stop the worker before the executor drains, and report on standard
-    /// error whether it had panicked.
+    /// Stop the worker before the executor drains, and log whether it had
+    /// panicked.
     pub async fn stop(self) {
-        self.stop_to(&mut io::stderr()).await;
+        self.stop_and_log().await;
     }
 
-    /// [`Self::stop`], reporting to `out`.
-    async fn stop_to(mut self, out: &mut (impl Write + Send)) {
+    async fn stop_and_log(mut self) {
         let Some(task) = self.task.take() else {
             return;
         };
         task.abort();
-        let panicked = task.await.is_err_and(|error| error.is_panic());
-        drop(writeln!(
-            out,
-            "piglor-gateway receipt maintenance: state=stopped panicked={panicked}"
-        ));
+        let ended = task.await;
+        self.telemetry
+            .task_ended(TaskV1::ReceiptMaintenance, &ended);
     }
 }
 

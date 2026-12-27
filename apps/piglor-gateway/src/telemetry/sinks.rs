@@ -10,7 +10,7 @@ use std::{
 };
 
 use super::{layer::RequestLineV1, metrics::add, TaskStateV1, TaskV1, TelemetryV1};
-use crate::Gateway;
+use crate::{receipt_maintenance::PassLineV1, Gateway};
 
 /// The lines that may wait for the log writer.
 const QUEUE_LINES: usize = 1_024;
@@ -41,6 +41,7 @@ pub(super) enum LineV1 {
         state: TaskStateV1,
         count: u64,
     },
+    ReceiptPass(PassLineV1),
 }
 
 impl LineV1 {
@@ -57,6 +58,7 @@ impl LineV1 {
                 task.name(),
                 state.name(),
             ),
+            Self::ReceiptPass(pass) => format!("{}\n", pass.text()),
         }
     }
 }

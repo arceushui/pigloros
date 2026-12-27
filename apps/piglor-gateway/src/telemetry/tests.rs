@@ -6,6 +6,7 @@ use std::{
     io::{self, Write},
     path::Path,
     sync::{
+        atomic::Ordering,
         mpsc::{self, Receiver, Sender},
         Arc, Mutex, PoisonError,
     },
@@ -79,6 +80,45 @@ pub(crate) fn fixed(elapsed: fn(Instant) -> Duration) -> TelemetryV1 {
 /// The series of `telemetry` as written at the Unix epoch.
 pub(crate) fn series(telemetry: &TelemetryV1) -> String {
     telemetry.0.metrics.render(0)
+}
+
+/// The committing writes of `gateway` timed so far.
+pub(crate) fn commits(gateway: &Gateway) -> u64 {
+    let buckets = &gateway.telemetry.0.metrics.commit;
+    buckets
+        .iter()
+        .map(|bucket| bucket.load(Ordering::Relaxed))
+        .sum()
+}
+
+/// The committing writes one new write to each POST route makes.
+pub(crate) const COMMITS_PER_POST: &[(&str, u64)] = &[
+    ("/v1/ledger/predictions", 0),
+    ("/v1/timelines", 1),
+    ("/v1/timelines/{timeline_id}/actions", 1),
+    ("/v1/timelines/{timeline_id}/signals", 1),
+    ("/v1/scenario-rooms", 1),
+    ("/v1/scenario-rooms/{room_id}/revisions", 1),
+    ("/v1/me/consent-revocations", 1),
+    ("/v1/me/erasures", 1),
+    ("/v1/me/exports", 1),
+    ("/v1/preferences", 1),
+    ("/v1/option-specs", 1),
+    ("/v1/decision-previews", 1),
+    ("/v1/decision-previews/{preview_id}/actions", 1),
+    ("/v1/decision-previews/{preview_id}/forks", 1),
+    ("/v1/decision-previews/{preview_id}/ensembles", 1),
+    ("/v1/bridges/owntracks", 1),
+];
+
+/// Check that `gateway` timed, since `before`, the writes a POST to `route`
+/// makes.
+pub(crate) fn assert_commits(gateway: &Gateway, route: &str, before: u64) {
+    let expected = COMMITS_PER_POST
+        .iter()
+        .find(|(name, _)| *name == route)
+        .map(|(_, writes)| *writes);
+    assert_eq!(Some(commits(gateway) - before), expected, "{route}");
 }
 
 fn gateway_with(telemetry: &TelemetryV1) -> TestResult<Gateway> {
@@ -259,6 +299,16 @@ async fn an_admission_is_a_post_answered_with_success() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_commit_is_timed_into_its_bucket() {
+    let telemetry = fixed(|_| Duration::from_millis(60));
+    assert_eq!(telemetry.commit(std::future::ready(3)).await, 3);
+    let text = series(&telemetry);
+    assert!(text.contains("piglor_commit_seconds_bucket{le=\"0.05\"} 0\n"));
+    assert!(text.contains("piglor_commit_seconds_bucket{le=\"0.1\"} 1\n"));
+    assert!(text.contains("piglor_commit_seconds_count 1\n"));
+}
+
 #[test]
 fn a_time_falls_in_the_first_bucket_it_does_not_pass() {
     assert_eq!(time_bucket(Duration::from_millis(5)), 0);
@@ -347,17 +397,86 @@ fn the_series_start_at_zero_and_have_no_sum() {
 }
 
 #[test]
+fn a_projection_lag_falls_in_its_bucket() {
+    let telemetry = TelemetryV1::default();
+    for events in [0, 1, 7, 10_001] {
+        telemetry.projection_lag(events);
+    }
+    let text = series(&telemetry);
+    for (bound, count) in [("0", 1), ("1", 2), ("10", 3), ("10000", 3), ("+Inf", 4)] {
+        let expected = format!("piglor_projection_lag_events_bucket{{le=\"{bound}\"}} {count}\n");
+        assert!(text.contains(&expected), "{expected}{text}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn claims_and_member_results_are_counted_by_state() {
+    let telemetry = TelemetryV1::default();
+    for state in [
+        MemberStateV1::Complete,
+        MemberStateV1::Incomplete,
+        MemberStateV1::Failed,
+    ] {
+        telemetry.fork_claim(state);
+    }
+    for state in [
+        MemberStateV1::Complete,
+        MemberStateV1::Complete,
+        MemberStateV1::Failed,
+    ] {
+        telemetry.evaluator_result(state);
+    }
+    let text = series(&telemetry);
+    for (name, state, count) in [
+        ("fork_claims", "complete", 1),
+        ("fork_claims", "incomplete", 1),
+        ("fork_claims", "failed", 1),
+        ("evaluator_results", "complete", 2),
+        ("evaluator_results", "incomplete", 0),
+        ("evaluator_results", "failed", 1),
+    ] {
+        let expected = format!("piglor_{name}_total{{state=\"{state}\"}} {count}\n");
+        assert!(text.contains(&expected), "{expected}{text}");
+    }
+}
+
+#[test]
+fn a_task_line_is_written_only_when_its_state_changes() {
+    let telemetry = TelemetryV1::default();
+    let mut lines = capture(&telemetry);
+    telemetry.task(TaskV1::Shutdown, TaskStateV1::Ok, 0);
+    telemetry.task(TaskV1::ReceiptMaintenance, TaskStateV1::Failed, 1);
+    telemetry.task(TaskV1::ReceiptMaintenance, TaskStateV1::Failed, 2);
+    telemetry.task(TaskV1::ErasureDriver, TaskStateV1::Deferred, 3);
+    telemetry.task(TaskV1::CounterfactualWorker, TaskStateV1::Stopped, 0);
+    telemetry.task(TaskV1::MetricsFile, TaskStateV1::Panicked, 0);
+    telemetry.task(TaskV1::ReceiptMaintenance, TaskStateV1::Ok, 4);
+    let line = "piglor-gateway v=1 event=task task=";
+    assert_eq!(
+        lines.take(),
+        [
+            format!("{line}receipt-maintenance state=failed count=1\n"),
+            format!("{line}erasure-driver state=deferred count=3\n"),
+            format!("{line}counterfactual-worker state=stopped count=0\n"),
+            format!("{line}metrics-file state=panicked count=0\n"),
+            format!("{line}receipt-maintenance state=ok count=4\n"),
+        ]
+    );
+}
+
+#[test]
 fn a_line_is_dropped_only_by_a_queue_that_cannot_take_it() {
     let telemetry = TelemetryV1::default();
-    telemetry.task(TaskV1::MetricsFile, TaskStateV1::Failed, 0);
+    telemetry.task(TaskV1::Shutdown, TaskStateV1::Failed, 0);
     let dropped = "piglor_log_lines_dropped_total 0\n";
     assert!(series(&telemetry).contains(dropped));
     let (queue, entries) = mpsc::sync_channel(1);
     telemetry.attach(queue);
-    telemetry.task(TaskV1::MetricsFile, TaskStateV1::Ok, 0);
     telemetry.task(TaskV1::MetricsFile, TaskStateV1::Failed, 0);
+    telemetry.task(TaskV1::ErasureDriver, TaskStateV1::Failed, 0);
     drop(entries);
-    telemetry.task(TaskV1::MetricsFile, TaskStateV1::Ok, 0);
+    telemetry.task(TaskV1::CounterfactualWorker, TaskStateV1::Failed, 0);
     assert!(series(&telemetry).contains("piglor_log_lines_dropped_total 2\n"));
 }
 
@@ -549,10 +668,12 @@ fn the_metrics_are_written_each_interval_and_the_queued_lines_at_the_stop() -> T
     assert!(await_file(&file));
     fs::remove_file(&file)?;
     assert!(await_file(&file));
-    telemetry.task(TaskV1::MetricsFile, TaskStateV1::Failed, 0);
+    telemetry.task(TaskV1::Shutdown, TaskStateV1::Failed, 0);
     sinks.stop();
-    let line = "piglor-gateway v=1 event=task task=metrics-file state=failed";
-    assert!(log.text().starts_with(line));
+    assert_eq!(
+        log.text(),
+        "piglor-gateway v=1 event=task task=shutdown state=failed count=0\n"
+    );
     let written = fs::read_to_string(&file)?;
     assert!(!written.contains("piglor_written_timestamp_seconds 0\n"));
     Ok(())

@@ -118,7 +118,7 @@ impl ClaimStorePortsV1 for GatewayClaimStoreV1<'_> {
 
     async fn append_result(&mut self, result: &MemberResultV1) -> Result<(), WriteRefusalV1> {
         let result = result.clone();
-        let (claim_event_id, member) = (result.claim_event_id, result.member);
+        let (claim_event_id, member, state) = (result.claim_event_id, result.member, result.state);
         let ceiling = self.gateway.limits.max_events_per_timeline;
         self.on_claim(move |host, claim| append_member_result(host, claim, &result, ceiling))
             .await
@@ -126,16 +126,20 @@ impl ClaimStorePortsV1 for GatewayClaimStoreV1<'_> {
                 self.gateway
                     .counterfactual
                     .member_ended(claim_event_id, member);
+                self.gateway.telemetry.evaluator_result(state);
             })
     }
 
     async fn append_marker(&mut self, marker: &TerminalMarkerV1) -> Result<(), WriteRefusalV1> {
         let marker = marker.clone();
-        let claim_event_id = marker.claim_event_id;
+        let (claim_event_id, state) = (marker.claim_event_id, marker.state);
         let ceiling = self.gateway.limits.max_events_per_timeline;
         self.on_host(move |host| append_claim_marker(host, &marker, ceiling))
             .await
-            .map(|()| self.gateway.counterfactual.claim_ended(claim_event_id))
+            .map(|()| {
+                self.gateway.counterfactual.claim_ended(claim_event_id);
+                self.gateway.telemetry.fork_claim(state);
+            })
     }
 }
 

@@ -11,9 +11,13 @@ mod sinks;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
+mod canary_tests;
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub mod tests;
 
 use std::{
+    future::Future,
     sync::{
         atomic::{AtomicU8, Ordering},
         mpsc::SyncSender,
@@ -23,28 +27,41 @@ use std::{
 };
 
 use rand::RngExt;
+use tokio::task::JoinError;
 use ulid::Ulid;
 
 use self::{
-    metrics::{add, MetricsV1},
+    metrics::{add, time_bucket, MetricsV1},
     sinks::{EntryV1, LineV1},
 };
+#[cfg(target_os = "linux")]
+use crate::executor::counterfactual::records::MemberStateV1;
+use crate::receipt_maintenance::PassLineV1;
+
 pub use sinks::{install_panic_hook, start_sinks, SinksV1};
 
 /// A background task that reports its state.
 #[derive(Clone, Copy)]
 pub(crate) enum TaskV1 {
+    ReceiptMaintenance,
+    ErasureDriver,
+    CounterfactualWorker,
     MetricsFile,
+    Shutdown,
 }
 
 impl TaskV1 {
     /// The number of tasks.
-    const COUNT: usize = 1;
+    const COUNT: usize = 5;
 
     /// The task as a line names it.
     const fn name(self) -> &'static str {
         match self {
+            Self::ReceiptMaintenance => "receipt-maintenance",
+            Self::ErasureDriver => "erasure-driver",
+            Self::CounterfactualWorker => "counterfactual-worker",
             Self::MetricsFile => "metrics-file",
+            Self::Shutdown => "shutdown",
         }
     }
 }
@@ -54,7 +71,10 @@ impl TaskV1 {
 pub(crate) enum TaskStateV1 {
     /// The state every task starts in, which no line reports as a change.
     Ok,
+    Deferred,
     Failed,
+    Stopped,
+    Panicked,
 }
 
 impl TaskStateV1 {
@@ -62,7 +82,10 @@ impl TaskStateV1 {
     const fn name(self) -> &'static str {
         match self {
             Self::Ok => "ok",
+            Self::Deferred => "deferred",
             Self::Failed => "failed",
+            Self::Stopped => "stopped",
+            Self::Panicked => "panicked",
         }
     }
 }
@@ -98,12 +121,65 @@ impl Default for InnerV1 {
 }
 
 impl TelemetryV1 {
+    /// Time `write`, the one committing write of a request.
+    ///
+    /// The write is boxed, so no future of a caller grows with its size.
+    pub(crate) fn commit<F: Future>(&self, write: F) -> impl Future<Output = F::Output> + use<F> {
+        let (inner, write) = (Arc::clone(&self.0), Box::pin(write));
+        async move {
+            let started = Instant::now();
+            let output = write.await;
+            let elapsed = (inner.elapsed)(started);
+            add(&inner.metrics.commit[time_bucket(elapsed)]);
+            output
+        }
+    }
+
+    /// Count a projection read `events` behind its Timeline head.
+    pub(crate) fn projection_lag(&self, events: u64) {
+        self.0.metrics.projection_lag(events);
+    }
+
+    /// Count a Fork claim that ended in `state`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn fork_claim(&self, state: MemberStateV1) {
+        add(&self.0.metrics.fork_claims[state as usize]);
+    }
+
+    /// Count a member result of `state`.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn evaluator_result(&self, state: MemberStateV1) {
+        add(&self.0.metrics.evaluator_results[state as usize]);
+    }
+
     /// Log the state of `task` when it changes.
     pub(crate) fn task(&self, task: TaskV1, state: TaskStateV1, count: u64) {
         let before = self.0.tasks[task as usize].swap(state as u8, Ordering::Relaxed);
         if before != state as u8 {
             self.send(LineV1::Task { task, state, count });
         }
+    }
+
+    /// Log that `task` ended: stopped, or panicked.
+    pub(crate) fn task_ended(&self, task: TaskV1, ended: &Result<(), JoinError>) {
+        let panicked = ended.as_ref().is_err_and(JoinError::is_panic);
+        let state = if panicked {
+            TaskStateV1::Panicked
+        } else {
+            TaskStateV1::Stopped
+        };
+        self.task(task, state, 0);
+    }
+
+    /// Log one receipt maintenance pass and any change of its state.
+    pub(crate) fn receipt_pass(&self, pass: PassLineV1) {
+        let state = if pass.failed() {
+            TaskStateV1::Failed
+        } else {
+            TaskStateV1::Ok
+        };
+        self.task(TaskV1::ReceiptMaintenance, state, pass.removed());
+        self.send(LineV1::ReceiptPass(pass));
     }
 
     /// Queue `line` without waiting; a line the queue cannot take is counted.

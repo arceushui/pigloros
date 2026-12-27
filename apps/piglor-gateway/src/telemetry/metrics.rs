@@ -18,6 +18,7 @@ const TIME_BOUNDS: [Duration; 7] = [
 ];
 const TIME_LE: [&str; 8] = ["0.005", "0.01", "0.05", "0.1", "0.5", "1", "5", "+Inf"];
 /// The upper bounds of the projection lag buckets, in Events.
+const LAG_BOUNDS: [u64; 6] = [0, 1, 10, 100, 1_000, 10_000];
 const LAG_LE: [&str; 7] = ["0", "1", "10", "100", "1000", "10000", "+Inf"];
 /// The member states, in declaration order.
 const STATES: [&str; 3] = ["complete", "incomplete", "failed"];
@@ -75,6 +76,11 @@ pub(super) struct MetricsV1 {
 }
 
 impl MetricsV1 {
+    /// Count a projection read `events` behind its head.
+    pub(super) fn projection_lag(&self, events: u64) {
+        add(&self.lag[bucket(&LAG_BOUNDS, &events)]);
+    }
+
     /// Every series as Prometheus text, written at `written_at` seconds
     /// since the Unix epoch. Histograms have no sum.
     pub(super) fn render(&self, written_at: u64) -> String {

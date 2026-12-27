@@ -29,6 +29,7 @@ use crate::{
         bind_gateway_mode_v1, migrate_gateway_mode_v1, GatewayModeProfileIdV1,
         GatewayServeCompositionV1,
     },
+    telemetry::tests::series,
 };
 
 const ACTOR: u128 = 0x52;
@@ -237,6 +238,10 @@ async fn assert_reads_and_writes(mut ports: GatewayClaimStoreV1<'_>, claim: &Sto
     assert_eq!(ports.append_result(&result).await, Ok(()));
     assert_eq!(ports.written_results().await, Ok(vec![result]));
     assert_eq!(ports.append_marker(&marker(claim)).await, Ok(()));
+    // Each written result and marker is counted by its state.
+    let text = series(&ports.gateway.telemetry);
+    assert!(text.contains("piglor_evaluator_results_total{state=\"failed\"} 1\n"));
+    assert!(text.contains("piglor_fork_claims_total{state=\"complete\"} 1\n"));
     assert_eq!(ports.append_marker(&marker(claim)).await, Ok(()));
 }
 

@@ -669,6 +669,25 @@ Poll and append responses return:
 - **`payload`:** decoded JSON when the stored CBOR round-trips as JSON. Versioned actions expose the WAC1 array; byte strings become arrays of bytes. The actor/body placeholders above represent 16 bytes each.
 - **`payload_hex`:** canonical stored bytes as lowercase hex — use when you need the exact CBOR blob.
 
+## Logs and metrics
+
+`serve` writes content-free lines to standard error, one per refused or failed
+request and per successful `POST` (but not a successful OwnTracks one), one when
+a background task changes state, the status line of each receipt maintenance
+pass, and the line `event=panic` for a panic. A line holds only fixed names,
+numbers and a keyed digest of the first identifier in the path, under a key
+drawn at each start.
+
+```text
+piglor-gateway v=1 event=request req=17 method=POST route=/v1/preferences status=409 code=incompatible-profile took=le_50ms res=none
+piglor-gateway v=1 event=task task=receipt-maintenance state=failed count=0
+```
+
+Every 60 seconds and at a clean stop it replaces
+`/run/pigloros/gateway.metrics.v1` (mode 0600) with its counters and histograms
+in Prometheus text. A full or failing sink drops and counts; it never delays a
+request.
+
 ## Architecture
 
 ```

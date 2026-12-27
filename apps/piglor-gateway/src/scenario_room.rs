@@ -534,7 +534,7 @@ impl Gateway {
                 self.recorded_denial(&authorization, pending).await,
             ));
         }
-        let outcome = self.room_operation(operation).await;
+        let outcome = self.telemetry.commit(self.room_operation(operation)).await;
         drop(permit);
         outcome
     }
