@@ -43,6 +43,7 @@ use crate::{
         LastSimulatedActionV1, NoInstalledActionCatalogueV1, MAX_FACTUAL_TIMELINES_PER_PRINCIPAL,
         MAX_SIMULATED_ACTIONS_IN_FLIGHT, MAX_SIMULATED_ACTIONS_PER_MINUTE,
     },
+    telemetry::tests::{assert_commits, commits},
     GatewayOperationV1,
 };
 
@@ -175,19 +176,25 @@ fn directory() -> tempfile::TempDir {
 #[tokio::test]
 async fn a_committed_action_is_a_201_and_its_retry_a_200() {
     let directory = directory();
-    let (served, preview_id) = seam_served(&directory).await;
+    let (served, preview) = seam_served(&directory).await;
     let body = body_of(1, 1, 0);
-    let first = act(&served.app, preview_id, "a-1", &body).await;
+    let before = commits(&served.gateway);
+    let first = act(&served.app, preview, "a-1", &body).await;
     assert_eq!(first.status, StatusCode::CREATED);
+    assert_commits(
+        &served.gateway,
+        "/v1/decision-previews/{preview_id}/actions",
+        before,
+    );
     assert_eq!(first.headers[header::CACHE_CONTROL], "no-store");
-    let timeline = factual_timeline_id(preview_id).to_string();
+    let timeline = factual_timeline_id(preview).to_string();
     assert_eq!(first.body["timeline_id"], timeline);
     assert_eq!(first.body["seq"], 1);
     assert_eq!(first.body["event_schema_id"], "world.action.v1");
     assert_eq!(first.body["schema_id"], COMMITTED_RECEIPT_SCHEMA_ID);
     let cursor = first.body["next_cursor"].as_str().unwrap_or_default();
     assert!(cursor.ends_with(&format!(".{timeline}.2")), "{cursor}");
-    let retry = act(&served.app, preview_id, "a-1", &body).await;
+    let retry = act(&served.app, preview, "a-1", &body).await;
     assert_eq!(retry.status, StatusCode::OK);
     assert_eq!(retry.body["event_id"], first.body["event_id"]);
     assert_eq!(retry.body["seq"], first.body["seq"]);

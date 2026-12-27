@@ -674,7 +674,10 @@ useradd --system --user-group --no-create-home --home-dir /var/lib/pigloros \
 install -o root -g root -m 0755 piglor-gateway /usr/bin/piglor-gateway
 install -d -o root -g root -m 0700 /etc/credstore.encrypted
 install -o root -g root -m 0644 piglor-gateway-*.service /etc/systemd/system/
+install -o root -g root -m 0644 journald@pigloros.conf /etc/systemd/
 ```
+
+The last line bounds the Gateway's own [journal](#logs-and-metrics).
 
 Then install one serve unit. A host has the Local or the Air-Gapped one, never both, and never the
 [owner store](#owner-store-deployment) set. For a Local host:
@@ -712,7 +715,8 @@ nsenter --target "$(systemctl show --property=MainPID --value piglor-gateway.ser
   curl --fail --retry 30 --retry-delay 1 --retry-connrefused http://127.0.0.1:8080/health
 ```
 
-If it does not answer, `journalctl -u piglor-gateway.service` says why. Then stop it:
+If it does not answer, `journalctl --namespace=pigloros -u piglor-gateway.service` says why.
+Then stop it:
 
 ```bash
 systemctl stop piglor-gateway.service
@@ -1080,6 +1084,36 @@ Poll and append responses return:
 
 - **`payload`:** decoded JSON when the stored CBOR round-trips as JSON. Versioned actions expose the WAC1 array; byte strings become arrays of bytes. The actor/body placeholders above represent 16 bytes each.
 - **`payload_hex`:** canonical stored bytes as lowercase hex — use when you need the exact CBOR blob.
+
+## Logs and metrics
+
+`serve` writes content-free lines to standard error, one per refused or failed
+request and per successful `POST` (but not a successful OwnTracks one), one when
+a background task changes state, and the line `event=panic` for a panic. A line
+holds only fixed names, numbers and a keyed digest of the first identifier in
+the path, under a key drawn at each start.
+
+```text
+piglor-gateway v=1 event=request req=17 method=POST route=/v1/preferences status=409 code=incompatible-profile took=le_50ms res=none
+piglor-gateway v=1 event=task task=receipt-maintenance state=failed count=0
+```
+
+Every 60 seconds and at a clean stop it replaces
+`/run/pigloros/gateway.metrics.v1` (mode 0600) with its counters and histograms
+in Prometheus text. A full or failing sink drops and counts; it never delays a
+request.
+
+The receipt maintenance is shown by the `piglor_receipt_maintenance_*` series:
+the worker's state, the phase and error class of its last pass, the purge calls,
+batches and receipts of every pass, whether more may remain, whether action
+admission is released, and the age of the last good pass in whole minutes.
+
+The Local and Air-Gapped serve units keep these lines in a journal of the
+Gateway's own, which `journald@pigloros.conf` bounds to about a week and 64 MiB.
+Read it with `journalctl --namespace=pigloros`, and the metrics, as root, with
+`cat /run/pigloros/gateway.metrics.v1`; the file is gone when the service stops.
+Without `/run/pigloros`, as in the owner store or a start by hand, there is one
+`metrics-file` line and no file.
 
 ## Release execution profile table
 

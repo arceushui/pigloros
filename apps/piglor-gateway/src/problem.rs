@@ -64,6 +64,7 @@ pub enum ProblemCodeV1 {
     ErasureQuotaExhausted,
     ErasureAdmissionsClosed,
     OriginRefused,
+    PreviewNotReady,
     ErasureRepeatRequired,
 }
 
@@ -97,6 +98,7 @@ impl ProblemCodeV1 {
         Self::ErasureQuotaExhausted,
         Self::ErasureAdmissionsClosed,
         Self::OriginRefused,
+        Self::PreviewNotReady,
         Self::ErasureRepeatRequired,
     ];
 
@@ -141,6 +143,7 @@ impl ProblemCodeV1 {
         ("erasure-quota-exhausted", "Erasure quota exhausted"),
         ("erasure-admissions-closed", "Erasure admissions closed"),
         ("origin-refused", "Origin refused"),
+        ("preview-not-ready", "Preview not ready"),
         ("erasure-repeat-required", "Erasure repeat required"),
     ];
 }

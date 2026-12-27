@@ -954,22 +954,20 @@ async fn commit_new<F: GatewayRevisionFamilyV1>(
 ) -> Result<GatewayRevisionCommitV1, RevisionFailureV1> {
     let key_file = person_key_file(gateway, admitted.actor).await?;
     let blind = fresh_blind();
-    let outcome = gateway
-        .store
-        .gateway_revision(move |port| {
-            // A concurrent request of the same identity may have committed.
-            recorded(port, &admitted).and_then(|answer| {
-                answer.map_or_else(
-                    || {
-                        admitted
-                            .draft(blind)
-                            .and_then(|draft| port.commit_gateway_revision(draft))
-                    },
-                    Ok,
-                )
-            })
+    let committing = gateway.store.gateway_revision(move |port| {
+        // A concurrent request of the same identity may have committed.
+        recorded(port, &admitted).and_then(|answer| {
+            answer.map_or_else(
+                || {
+                    admitted
+                        .draft(blind)
+                        .and_then(|draft| port.commit_gateway_revision(draft))
+                },
+                Ok,
+            )
         })
-        .await;
+    });
+    let outcome = gateway.telemetry.commit(committing).await;
     // Without resident keys there is no key to wait for.
     let unkeyed = (!key_file).then(no_key_file);
     settled(outcome).map_err(|failure| {

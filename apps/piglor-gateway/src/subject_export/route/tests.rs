@@ -47,6 +47,7 @@ use crate::{
     scenario_room::digest_bytes,
     startup::{open_recovered_erasure_host, GatewayHostStoreV1},
     subject_export::ExportBuildSlotV1,
+    telemetry::tests::{assert_commits, commits},
     AppState, GatewayOperationV1, LedgerWriteMode,
 };
 
@@ -934,8 +935,10 @@ async fn an_export_is_admitted_retried_read_and_delivered() {
     let served = served(&directory).await;
     owned_root(&served.gateway).await;
     let body = request_of(&json!(["events"]));
+    let before = commits(&served.gateway);
     let created = create(&served.app, "k-1", &body).await;
     assert_eq!(created.status, StatusCode::ACCEPTED);
+    assert_commits(&served.gateway, "/v1/me/exports", before);
     assert_eq!(created.headers[header::CACHE_CONTROL], "no-store");
     let id = export_id_of(&created);
     let receipt = created.json();
