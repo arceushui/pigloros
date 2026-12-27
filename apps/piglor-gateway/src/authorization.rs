@@ -355,6 +355,15 @@ impl GatewayOperationV1 {
     /// `GET /v1/preferences/{preference_id}/revisions/{revision}`.
     pub const READ_PREFERENCE: Self =
         Self::new("preference.read", "preference.revision", "read", "read");
+    /// `GET /v1/decision-previews/{preview_id}/evidence`: read the evidence of
+    /// one Decision Preview. Its own resource, so reading a preview never
+    /// authorizes its evidence.
+    pub const READ_PREVIEW_EVIDENCE: Self = Self::new(
+        "preview-evidence.read",
+        "decision-preview.evidence",
+        "read",
+        "read",
+    );
     /// `POST /v1/option-specs`: create an `OptionSpec` or, with `parent`, its
     /// next revision.
     pub const CREATE_OPTION_SPEC: Self =
@@ -430,6 +439,7 @@ impl GatewayOperationV1 {
         Self::READ_OPTION_SPEC,
         Self::CREATE_PREFERENCE,
         Self::READ_PREFERENCE,
+        Self::READ_PREVIEW_EVIDENCE,
         Self::CREATE_REPLAY,
         Self::READ_REPLAY,
         Self::CREATE_SCENARIO_ROOM,
@@ -2770,6 +2780,11 @@ mod tests {
                 "ensemble.result",
             ),
             (GatewayOperationV1::CREATE_REPLAY, "replay.create", "replay"),
+            (
+                GatewayOperationV1::READ_PREVIEW_EVIDENCE,
+                "preview-evidence.read",
+                "decision-preview.evidence",
+            ),
             (
                 GatewayOperationV1::READ_REPLAY,
                 "replay.read",

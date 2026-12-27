@@ -721,7 +721,7 @@ impl Gateway {
 
     /// `permit` again when both consents of the stored claim hold; otherwise
     /// the permit is released and the denial recorded and answered.
-    async fn claim_consents(
+    pub(crate) async fn claim_consents(
         &self,
         permit: GatewayOperationPermitV1,
         record: &ClaimRecordV1,
@@ -775,7 +775,7 @@ impl Gateway {
     }
 
     /// Whether the EPF1 the claim committed under is still installed.
-    fn still_installed(&self, claim: &ClaimRecordV1) -> bool {
+    pub(crate) fn still_installed(&self, claim: &ClaimRecordV1) -> bool {
         self.counterfactual
             .installed(&claim.profile_id)
             .is_some_and(|installed| {

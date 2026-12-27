@@ -13,7 +13,10 @@
 //! it gives no reaction and no later reaction names or counts it. A prefix node
 //! is withheld likewise unless it stands for an Event the public may read.
 
-use std::collections::{btree_map::Entry, BTreeMap, BTreeSet, HashMap, HashSet};
+use std::{
+    borrow::Cow,
+    collections::{btree_map::Entry, BTreeMap, BTreeSet, HashMap, HashSet},
+};
 
 use pos_conformance::counterfactual::{
     plan::{CounterfactualPlanContractErrorV1, CounterfactualPlanV1},
@@ -232,7 +235,7 @@ enum PhaseV1 {
 
 /// The paged read of one committed Fork generation.
 pub struct ForkEvidenceReadV1<'a> {
-    plan: &'a CounterfactualPlanV1,
+    plan: Cow<'a, CounterfactualPlanV1>,
     generation: ForkGenerationV1,
     first_tick: u64,
     first_head: Seq,
@@ -263,6 +266,15 @@ impl<'a> ForkEvidenceReadV1<'a> {
     pub fn begin<P: ?Sized + CounterfactualStorePortV1>(
         ports: &P,
         plan: &'a CounterfactualPlanV1,
+        generation: ForkGenerationV1,
+        declared_input_limit: usize,
+    ) -> Result<Self, CounterfactualEvidenceErrorV1> {
+        Self::start(ports, Cow::Borrowed(plan), generation, declared_input_limit)
+    }
+
+    fn start<P: ?Sized + CounterfactualStorePortV1>(
+        ports: &P,
+        plan: Cow<'a, CounterfactualPlanV1>,
         generation: ForkGenerationV1,
         declared_input_limit: usize,
     ) -> Result<Self, CounterfactualEvidenceErrorV1> {
@@ -356,6 +368,57 @@ impl<'a> ForkEvidenceReadV1<'a> {
             reactions,
             knowledge,
         })
+    }
+
+    /// [`Self::step`] for the Events only; `true` once every Event of the
+    /// Fork has been read. No dependency node is read.
+    ///
+    /// # Errors
+    /// Returns `Read` or `Mismatch`; after either the reader only returns
+    /// `Incomplete`.
+    pub fn step_events<P: ?Sized + CounterfactualEventReadPortV1>(
+        &mut self,
+        ports: &P,
+    ) -> Result<bool, CounterfactualEvidenceErrorV1> {
+        self.phase = match std::mem::replace(&mut self.phase, PhaseV1::Failed) {
+            PhaseV1::Events => self.read_events(ports)?,
+            PhaseV1::Failed => return Err(CounterfactualEvidenceErrorV1::Incomplete),
+            past => past,
+        };
+        Ok(!matches!(self.phase, PhaseV1::Events))
+    }
+
+    /// The `Seq` of every Event read so far that is a reaction of the Fork, in
+    /// order.
+    pub fn reaction_seqs(&self) -> impl Iterator<Item = Seq> + '_ {
+        self.events
+            .iter()
+            .filter(|event| event.visible)
+            .map(|event| event.seq)
+    }
+
+    /// The knowledge [`Self::finish`] reports, for a reader that read only the
+    /// Events.
+    ///
+    /// # Errors
+    /// Returns `Incomplete` before [`Self::step_events`] returned `true` or
+    /// after a failed step, or `InterventionValue` for a value the host cannot
+    /// give.
+    pub fn finish_knowledge(
+        self,
+        host: &ForkEvidenceHostV1<'_>,
+    ) -> Result<Option<Vec<EvidenceKnowledgeV1>>, CounterfactualEvidenceErrorV1> {
+        if matches!(self.phase, PhaseV1::Events | PhaseV1::Failed) {
+            return Err(CounterfactualEvidenceErrorV1::Incomplete);
+        }
+        let mut changes = ChangesV1 {
+            interventions: &self.plan.interventions,
+            values: host.values,
+            decoded: BTreeMap::new(),
+        };
+        self.ran_as_admitted(host)
+            .then(|| self.knowledge(host.registry, &mut changes))
+            .transpose()
     }
 
     /// The last Tick the generation committed.
@@ -790,6 +853,22 @@ impl<'a> ForkEvidenceReadV1<'a> {
                 },
             )
             .collect()
+    }
+}
+
+impl ForkEvidenceReadV1<'static> {
+    /// [`Self::begin`] over a plan the reader keeps, so the reader can move
+    /// between store commands.
+    ///
+    /// # Errors
+    /// Those of [`Self::begin`].
+    pub fn begin_owned<P: ?Sized + CounterfactualStorePortV1>(
+        ports: &P,
+        plan: CounterfactualPlanV1,
+        generation: ForkGenerationV1,
+        declared_input_limit: usize,
+    ) -> Result<Self, CounterfactualEvidenceErrorV1> {
+        Self::start(ports, Cow::Owned(plan), generation, declared_input_limit)
     }
 }
 

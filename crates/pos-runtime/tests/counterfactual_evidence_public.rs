@@ -995,6 +995,12 @@ fn a_fork_longer_than_one_page_is_read_whole<B: Backend>() -> TestResult {
     let signal = (Some(suffix[600]), Some(suffix[600]), 1);
     let echo = (Some(suffix[0]), Some(suffix[599]), 0);
     assert_eq!(ranges, vec![signal, echo]);
+
+    // The Events take more than one step, and partial Events give nothing.
+    let mut read = world.begin(MAX_EVIDENCE_DECLARED_INPUTS_V1)?;
+    assert!(!read.step_events(&world.store)?);
+    let partial = read.finish_knowledge(&world.host(&world.values));
+    assert_eq!(partial.err(), Some(EvidenceError::Incomplete));
     Ok(())
 }
 
@@ -1082,6 +1088,64 @@ fn sqlite_a_withheld_event_is_neither_listed_nor_named() -> TestResult {
     a_withheld_event_is_neither_listed_nor_named::<SqliteStore>()
 }
 
+/// A read of the Events alone gives the same reactions and knowledge, and
+/// goes on to the same evidence.
+fn the_events_alone_give_the_reactions_and_knowledge<B: Backend>() -> TestResult {
+    let interventions = vec![intervention(0, FIRST_TICK, 0, "signal")];
+    let world = recomputed_hidden::<B>(sealed_plan(2, interventions)?)?;
+    let evidence = world.evidence()?;
+    let listed: Vec<Seq> = evidence.reactions.iter().map(|one| one.seq).collect();
+    let begin = || {
+        ForkEvidenceReadV1::begin_owned(
+            &world.store,
+            world.plan.clone(),
+            generation(),
+            MAX_EVIDENCE_DECLARED_INPUTS_V1,
+        )
+    };
+
+    let unread = begin()?.finish_knowledge(&world.host(&world.values));
+    assert_eq!(unread.err(), Some(EvidenceError::Incomplete));
+
+    let mut read = begin()?;
+    assert!(read.step_events(&world.store)?);
+    assert!(read.step_events(&world.store)?);
+    assert_eq!(read.reaction_seqs().collect::<Vec<_>>(), listed);
+    let knowledge = read.finish_knowledge(&world.host(&world.values))?;
+    assert_eq!(knowledge, evidence.knowledge);
+
+    let mut read = begin()?;
+    assert!(read.step_events(&world.store)?);
+    assert!(drive(&mut read, &world.store)?);
+    let knowledge = read.finish_knowledge(&world.host(&world.values))?;
+    assert_eq!(knowledge, evidence.knowledge);
+
+    let mut read = begin()?;
+    assert!(drive(&mut read, &world.store)?);
+    assert_eq!(read.finish(&world.host(&world.values))?, evidence);
+
+    let mut refused =
+        ForkEvidenceReadV1::begin_owned(&world.store, world.plan.clone(), generation(), 0)?;
+    assert!(refused.step_events(&world.store)?);
+    let failed = drive(&mut refused, &world.store);
+    assert_eq!(failed, Err(EvidenceError::DeclaredInputLimit));
+    let stepped = refused.step_events(&world.store);
+    assert_eq!(stepped, Err(EvidenceError::Incomplete));
+    let finished = refused.finish_knowledge(&world.host(&world.values));
+    assert_eq!(finished.err(), Some(EvidenceError::Incomplete));
+    Ok(())
+}
+
+#[test]
+fn memory_the_events_alone_give_the_reactions_and_knowledge() -> TestResult {
+    the_events_alone_give_the_reactions_and_knowledge::<MemoryStore>()
+}
+
+#[test]
+fn sqlite_the_events_alone_give_the_reactions_and_knowledge() -> TestResult {
+    the_events_alone_give_the_reactions_and_knowledge::<SqliteStore>()
+}
+
 /// A node of the inherited prefix is an input only when it stands for an
 /// Event the public may read.
 fn a_prefix_node_is_listed_only_for_a_readable_event<B: Backend>() -> TestResult {
@@ -1162,6 +1226,9 @@ fn an_event_after_the_last_tick_is_refused<B: Backend>() -> TestResult {
     world.store.append(fork_id(), &[late])?;
     let mut read = world.begin(MAX_EVIDENCE_DECLARED_INPUTS_V1)?;
     assert_eq!(read.step(&world.store), Err(EvidenceError::Mismatch));
+    let mut read = world.begin(MAX_EVIDENCE_DECLARED_INPUTS_V1)?;
+    let stepped = read.step_events(&world.store);
+    assert_eq!(stepped, Err(EvidenceError::Mismatch));
     Ok(())
 }
 

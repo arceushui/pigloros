@@ -3,8 +3,9 @@ use crate::{
     counterfactual_routes::route as counterfactual_route,
     operation::{
         CreateEnsembleOperation, CreateForkOperation, ReadEnsembleOperation,
-        ReadEnsembleResultOperation, ReadForkOperation,
+        ReadEnsembleResultOperation, ReadForkOperation, ReadPreviewEvidenceOperation,
     },
+    preview_evidence::route as evidence_route,
 };
 use crate::{
     decision_preview::route,
@@ -258,6 +259,10 @@ fn protected_loopback_routes(state: &AppState) -> Router<AppState> {
 #[cfg(target_os = "linux")]
 fn counterfactual_routes(routes: Router<AppState>) -> Router<AppState> {
     routes
+        .route(
+            "/v1/decision-previews/{preview_id}/evidence",
+            get(get_preview_evidence),
+        )
         .route("/v1/decision-previews/{preview_id}/forks", post(post_fork))
         .route("/v1/forks/{fork_id}", get(get_fork))
         .route(
@@ -328,6 +333,8 @@ const PROTECTED_ROUTES: &[(&str, &str)] = &[
     ("POST", "/v1/decision-previews"),
     ("GET", "/v1/decision-previews/{preview_id}"),
     ("POST", "/v1/decision-previews/{preview_id}/actions"),
+    #[cfg(target_os = "linux")]
+    ("GET", "/v1/decision-previews/{preview_id}/evidence"),
     #[cfg(target_os = "linux")]
     ("POST", "/v1/decision-previews/{preview_id}/forks"),
     #[cfg(target_os = "linux")]
@@ -1036,6 +1043,17 @@ async fn get_ensemble(
     authority: OperationAuthority<ReadEnsembleOperation>,
 ) -> Response {
     counterfactual_route::read_ensemble_route(&state.gateway, authority, &ensemble_id).await
+}
+
+#[cfg(target_os = "linux")]
+async fn get_preview_evidence(
+    State(state): State<AppState>,
+    ContractPath(preview_id): ContractPath<String>,
+    RawQuery(raw_query): RawQuery,
+    authority: OperationAuthority<ReadPreviewEvidenceOperation>,
+) -> Response {
+    let query = raw_query.as_deref();
+    evidence_route::read_evidence_route(&state.gateway, authority, &preview_id, query).await
 }
 
 #[cfg(target_os = "linux")]

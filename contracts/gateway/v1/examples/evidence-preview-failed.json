@@ -1,25 +1,22 @@
 {
-  "name": "draft-evidence-deleted",
+  "name": "evidence-preview-failed",
   "operation_id": "getPreviewEvidence",
   "request": {
     "path": {
       "preview_id": "01JC0GATEWAYW90PREV1EW0001"
     },
-    "headers": {},
-    "query": {
-      "ensemble_id": "01JC0GATEWAYW90ENSEMB1E001"
-    }
+    "headers": {}
   },
   "request_valid": true,
   "response": {
-    "status": 410,
+    "status": 409,
     "body": {
-      "type": "urn:pigloros:gateway:v1:problem:deleted",
-      "title": "Deleted",
-      "status": 410,
-      "detail": "evidence this view depends on was erased",
+      "type": "urn:pigloros:gateway:v1:problem:preview-not-ready",
+      "title": "Preview not ready",
+      "status": 409,
+      "detail": "the preview failed",
       "instance": "/v1/decision-previews/{preview_id}/evidence",
-      "code": "deleted",
+      "code": "preview-not-ready",
       "schema_id": "urn:pigloros:gateway:v1:schema:problem",
       "retryable": false
     }

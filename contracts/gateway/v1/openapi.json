@@ -4544,14 +4544,14 @@
     "/v1/decision-previews/{preview_id}/evidence": {
       "get": {
         "operationId": "getPreviewEvidence",
-        "x-pigloros-status": "draft",
+        "x-pigloros-status": "served",
         "x-pigloros-listeners": [
           "loopback"
         ],
         "tags": [
           "evidence"
         ],
-        "description": "Draft: Read the evidence of one preview: without `ensemble_id` the preview part only, with it also the Forks of that ensemble, their reactions and what each area had been given. It needs `preview-evidence.read`, with `ensemble_id` also `ensemble.read`, and the Event-read grant for reactions and knowledge. It is not registered by the current Gateway router; its golden examples validate the contract shape only.",
+        "description": "Read the evidence of one preview: without `ensemble_id` the preview part only, with it also the Forks of that ensemble, their reactions and what each area had been given. It needs `preview-evidence.read`, with `ensemble_id` also `ensemble.read`, and the Event-read grant for reactions and knowledge.",
         "parameters": [
           {
             "$ref": "#/components/parameters/PreviewId"
@@ -9502,7 +9502,6 @@
       },
       "PreviewEvidence": {
         "$id": "urn:pigloros:gateway:v1:schema:preview-evidence",
-        "x-pigloros-maturity": "draft",
         "type": "object",
         "description": "Forks, reactions, knowledge, authorization, uncertainty, Calibration Report status, provenance and claim strength of one preview. Evidence classes are separate members and never substitute for one another; no member states a causal claim. `id` is the preview ID and `generation` the preview's. `provenance.digest` is a domain-tagged hash over the preview's digest and, with `ensemble_id`, the ensemble claim ID and then, for every Fork in ordinal order whether included or not, its ordinal, state, `fork_generation` and disclosed result digest, each null as CBOR null; it covers no digest of a withheld Event. `mode_profile` and `execution_profile` are the ensemble's binding with `ensemble_id`, else the preview's.",
         "allOf": [
@@ -12397,7 +12396,7 @@
       "scope": "per-phase",
       "origin": "new",
       "source": "Gateway v1 contract limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "response",
       "enforced_by": {
         "schema": [
@@ -12411,7 +12410,7 @@
       "scope": "structural",
       "origin": "new",
       "source": "Gateway v1 contract limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "response",
       "enforced_by": {
         "schema": [
@@ -12425,7 +12424,7 @@
       "scope": "structural",
       "origin": "new",
       "source": "Gateway v1 contract limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "response",
       "enforced_by": {
         "schema": [
@@ -12439,7 +12438,7 @@
       "scope": "per-phase",
       "origin": "new",
       "source": "Gateway v1 contract limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "response",
       "enforced_by": {
         "schema": [
@@ -12453,7 +12452,7 @@
       "scope": "structural",
       "origin": "new",
       "source": "Gateway v1 contract limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "response",
       "enforced_by": {
         "schema": [
@@ -12467,7 +12466,7 @@
       "scope": "structural",
       "origin": "new",
       "source": "Gateway v1 contract limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "response",
       "enforced_by": {
         "schema": [
@@ -12481,7 +12480,7 @@
       "scope": "structural",
       "origin": "new",
       "source": "Gateway v1 contract limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "response",
       "enforced_by": {
         "schema": [
@@ -12495,7 +12494,7 @@
       "scope": "structural",
       "origin": "new",
       "source": "Gateway v1 contract limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "response",
       "enforced_by": {
         "schema": [
@@ -12509,7 +12508,7 @@
       "scope": "structural",
       "origin": "new",
       "source": "Gateway v1 contract limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "response",
       "enforced_by": {
         "schema": [
@@ -12523,7 +12522,7 @@
       "scope": "structural",
       "origin": "new",
       "source": "Gateway v1 contract limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "response",
       "enforced_by": {
         "schema": [
@@ -12537,7 +12536,7 @@
       "scope": "per-phase",
       "origin": "new",
       "source": "Gateway v1 evidence read budget: declared inputs of one Fork generation (pos-runtime MAX_EVIDENCE_DECLARED_INPUTS_V1)",
-      "surface": "draft",
+      "surface": "served",
       "direction": "request",
       "enforced_by": {
         "runtime": {

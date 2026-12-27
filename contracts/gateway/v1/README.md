@@ -380,11 +380,12 @@ no route creates an Actuation.
   (`retryable: true`) before attempting anything: a client retries later. Reads and every other
   route stay available.
 
-## Preview evidence (Draft)
+## Preview evidence
 
-`GET /v1/decision-previews/{preview_id}/evidence` (`getPreviewEvidence`) is not served yet. It
-takes `ensemble_id`, `cursor` and `knowledge_cursor`. Without `ensemble_id` it answers the preview
-part only: `forks`, `reactions` and `knowledge` are empty. It needs the grant
+`GET /v1/decision-previews/{preview_id}/evidence` (`getPreviewEvidence`) is served on the loopback
+router, on Linux. It takes `ensemble_id`, `cursor` and `knowledge_cursor`; an unknown or repeated
+query member, or a cursor without `ensemble_id`, is `400 invalid-request`. Without `ensemble_id`
+it answers the preview part only: `forks`, `reactions` and `knowledge` are empty. It needs the grant
 `preview-evidence.read` (resource `decision-preview.evidence`), with `ensemble_id` also
 `ensemble.read`, and only the preview's acting entity may read it. A score or a weight is not part
 of the evidence; it is read from the preview, Preference and OptionSpec routes.
@@ -394,7 +395,11 @@ of the evidence; it is read from the preview, Preference and OptionSpec routes.
   `provenance.digest` is a domain-tagged hash over the preview's digest and, with `ensemble_id`,
   the ensemble claim ID and, for every Fork in ordinal order whether included or not, its ordinal,
   state, `fork_generation` and disclosed result digest, each null written as CBOR null. It covers
-  no digest of a withheld Event. The exact bytes are fixed with the route.
+  no digest of a withheld Event. The digest is BLAKE3 over
+  `PiglorOS.GatewayPreviewEvidenceProvenance.v1` and one zero byte, then the canonical CBOR array
+  of the preview's digest and either null or the array of the ensemble claim ID and every Fork's
+  `[ordinal, state, fork_generation, result digest]`. IDs are ULID text, digests lower-case hex
+  text and ordinals and generations unsigned integers.
 - **Reactions.** A reaction is an Event that a simulation rule wrote; a signal a client posted is
   never one. An Event the reader may not read is no reaction, and no other reaction names it or
   counts it. An input from before the cut is listed or counted only when it stands for an Event the
@@ -438,8 +443,8 @@ of the evidence; it is read from the preview, Preference and OptionSpec routes.
 - **Pages.** `cursor` pages `reactions` by Fork ordinal, then `seq`; a page ends at 1,024
   reactions, before 1 MiB or at the end of a Fork. `knowledge_cursor` pages `knowledge` by Fork
   ordinal, `entity_id` and `writes`; a page takes at most 512 entries or 512 KiB, and reactions
-  fill the rest of the 1 MiB. The two move separately, and a list asked for without its cursor
-  starts at its first page. A cursor binds the preview, the ensemble, a hash of every Fork
+  fill the rest of the 1 MiB. Each page holds at least one item. The two move separately, and a
+  list asked for without its cursor starts at its first page. A cursor is opaque. A cursor binds the preview, the ensemble, a hash of every Fork
   generation and the redaction generation. A changed Fork generation is
   `409 mixed-fork-generation`, a changed redaction generation `409 append-conflict`, and a cursor
   of another resource, or sent in the other cursor's parameter, `400 invalid-request`.

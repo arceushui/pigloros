@@ -1,5 +1,5 @@
 {
-  "name": "draft-evidence-insufficient-calibration",
+  "name": "evidence-partial-forks",
   "operation_id": "getPreviewEvidence",
   "request": {
     "path": {
@@ -49,10 +49,17 @@
         },
         {
           "fork_ordinal": 1,
-          "fork_generation": 1,
-          "state": "complete",
+          "fork_generation": null,
+          "state": "failed",
           "replay_claim": "exact",
-          "included": true
+          "included": false
+        },
+        {
+          "fork_ordinal": 2,
+          "fork_generation": 1,
+          "state": "incomplete",
+          "replay_claim": "exact",
+          "included": false
         }
       ],
       "reactions": [
@@ -128,79 +135,6 @@
               "seq": 4
             }
           ]
-        },
-        {
-          "fork_ordinal": 1,
-          "timeline_id": "01JC0GATEWAYW9F0RK00000002",
-          "seq": 4,
-          "event_id": "01JC0GATEWAYW9EVENT1000004",
-          "entity_id": "01JC0GATEWAYW90S0C1ETY0001",
-          "kind": "society-signal",
-          "event_schema_id": "society.signal.area_a",
-          "tick": 1,
-          "inputs_total": 1,
-          "inputs": [
-            {
-              "kind": "intervention",
-              "effective_tick": 1,
-              "ordinal": 0,
-              "entity_id": "01JC0GATEWAYW90S0C1ETY0001",
-              "field": "signal_a",
-              "value_micro": 250000,
-              "rationale": "what if"
-            }
-          ]
-        },
-        {
-          "fork_ordinal": 1,
-          "timeline_id": "01JC0GATEWAYW9F0RK00000002",
-          "seq": 5,
-          "event_id": "01JC0GATEWAYW9EVENT1000005",
-          "entity_id": "01JC0GATEWAYW90S0C1ETY0001",
-          "kind": "society-signal",
-          "event_schema_id": "society.signal.area_b",
-          "tick": 1,
-          "inputs_total": 0,
-          "inputs": []
-        },
-        {
-          "fork_ordinal": 1,
-          "timeline_id": "01JC0GATEWAYW9F0RK00000002",
-          "seq": 7,
-          "event_id": "01JC0GATEWAYW9EVENT1000007",
-          "entity_id": "01JC0GATEWAYW90S0C1ETY0001",
-          "kind": "society-signal",
-          "event_schema_id": "society.signal.area_a",
-          "tick": 2,
-          "inputs_total": 1,
-          "inputs": [
-            {
-              "kind": "intervention",
-              "effective_tick": 1,
-              "ordinal": 0,
-              "entity_id": "01JC0GATEWAYW90S0C1ETY0001",
-              "field": "signal_a",
-              "value_micro": 250000,
-              "rationale": "what if"
-            }
-          ]
-        },
-        {
-          "fork_ordinal": 1,
-          "timeline_id": "01JC0GATEWAYW9F0RK00000002",
-          "seq": 8,
-          "event_id": "01JC0GATEWAYW9EVENT1000008",
-          "entity_id": "01JC0GATEWAYW90S0C1ETY0001",
-          "kind": "society-signal",
-          "event_schema_id": "society.signal.area_b",
-          "tick": 2,
-          "inputs_total": 1,
-          "inputs": [
-            {
-              "kind": "event",
-              "seq": 4
-            }
-          ]
         }
       ],
       "next_cursor": null,
@@ -255,57 +189,6 @@
           "changes_total": 0,
           "changes": [],
           "basis": "derived"
-        },
-        {
-          "fork_ordinal": 1,
-          "entity_id": "01JC0GATEWAYW90S0C1ETY0001",
-          "writes": [
-            "society.signal.area_a"
-          ],
-          "reads": [],
-          "from_seq": null,
-          "through_seq": null,
-          "changes_total": 1,
-          "changes": [
-            {
-              "effective_tick": 1,
-              "ordinal": 0,
-              "entity_id": "01JC0GATEWAYW90S0C1ETY0001",
-              "field": "signal_a",
-              "value_micro": 250000
-            }
-          ],
-          "basis": "derived"
-        },
-        {
-          "fork_ordinal": 1,
-          "entity_id": "01JC0GATEWAYW90S0C1ETY0001",
-          "writes": [
-            "society.signal.area_b"
-          ],
-          "reads": [
-            "society.signal.area_a"
-          ],
-          "from_seq": 4,
-          "through_seq": 4,
-          "changes_total": 0,
-          "changes": [],
-          "basis": "derived"
-        },
-        {
-          "fork_ordinal": 1,
-          "entity_id": "01JC0GATEWAYW90S0C1ETY0001",
-          "writes": [
-            "society.signal.area_c"
-          ],
-          "reads": [
-            "society.signal.area_b"
-          ],
-          "from_seq": 5,
-          "through_seq": 5,
-          "changes_total": 0,
-          "changes": [],
-          "basis": "derived"
         }
       ],
       "knowledge_next_cursor": null,
@@ -328,9 +211,8 @@
         "status": "unavailable"
       },
       "calibration": {
-        "status": "insufficient-evidence",
-        "minimum_samples": 30,
-        "observed_samples": 0
+        "status": "unavailable",
+        "reason": "no-resolved-predictions"
       },
       "claims": {
         "replay_claim": "exact",

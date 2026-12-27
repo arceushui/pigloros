@@ -1,0 +1,667 @@
+//! A Local Gateway over `SQLite` with one preview of a society room, an
+//! ensemble of two Forks of it and their run.
+
+use std::{
+    num::NonZeroU64,
+    sync::{Arc, PoisonError},
+};
+
+use axum::{http::StatusCode, Router};
+use piglor_ledger::LedgerView;
+use pos_conformance::counterfactual::plan::{PlanExecutionProfileRefV1, PlanTrustPolicyRefV1};
+use pos_conformance::{
+    draft_execution_profile_bytes_v1, draft_trust_policy_snapshot_bytes_v1, ExecutionProfileV1,
+    TrustPolicySnapshotV1,
+};
+use pos_core::{
+    factual_classification_bundle_digest, ArtifactClaimInputV1, ArtifactDataClassV1,
+    ArtifactOptionalityV1, ArtifactStateV1, ArtifactTransitionRuleV1, EntityId,
+    ErasureArtifactClassV1, ErasureContainmentGateV1, ErasureReferenceV1, ErasureReplayClaimV1,
+    EventId, PrincipalRefV1, RegisteredArtifactV1, ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1,
+    TimelineId,
+};
+use pos_experiment::society_scenario::SocietyScenarioV1;
+use pos_plugin_society::{SocietyArea, AREA_A_INTERVENTION_FIELD, AREA_A_INTERVENTION_SCHEMA_ID};
+use pos_runtime::counterfactual::request_plan::PlanBindingsV1;
+use pos_runtime::{
+    ErasureCoordinatorCompositionV1, ErasureExecutionHostV1, PluginRegistry, PreviewRequestV1,
+    RoomParticipantKindV1, RoomParticipantV1, RoomPluginRefV1, ScenarioRoomInputV1,
+};
+use pos_store::{sqlite::SqliteStore, StoreConfig};
+use pos_time::counterfactual::dependency_graph::DependencyGraphBoundsV1;
+use serde_json::{json, Value};
+use ulid::Ulid;
+
+use crate::{
+    counterfactual_routes::tests::Installed,
+    decision_preview::{
+        tests::{permit, send, store_path, OTHER_ACTOR},
+        InstalledProfilesV1,
+    },
+    executor::{
+        counterfactual::{
+            admission::{
+                tests::{installed_for, record_factual},
+                InstalledAdmissionV1,
+            },
+            claim_ports::{
+                member::{
+                    ForkRegistryPortV1, ForkRegistryV1, MemberInputsPortV1, MemberInputsV1,
+                    MemberRunSetupV1,
+                },
+                GatewayClaimRunV1, StoredClaimV1,
+            },
+            claim_records::{ClaimRefV1, ParentCheckV1},
+            claim_run::{ClaimDispatcherV1, ClaimOutcomeV1, HostWorkV1, ReplayHandlerV1},
+            commit::{sources::tests::must, AdmittedInputsV1, CommitRequestV1},
+            host::scan_requests,
+            member_fork::tests::fork_host,
+            member_run::BackoffV1,
+            member_steps::MemberHostInputsV1,
+            read_models::{locate_claim, CounterfactualReadQueryV1},
+            records::{
+                ConditionV1, CounterfactualKindV1, EnsembleForkRequestV1, EnsembleRequestV1,
+                InterventionRequestV1, ParentCutV1, RoomRevisionRefV1,
+            },
+            timelines::CounterfactualTimelinesV1,
+        },
+        decision_preview::tests::{actor, committed_room, entity, seeded, PRINCIPAL},
+    },
+    local_principal::{
+        local_gateway_with_catalogue, owner_seed::seed_owner_grants, provision_on_host,
+        LocalConsentDraftV1, LocalConsentGrantDraftV1, LocalPrincipalProvisionV1,
+    },
+    mode_profile::{bind_test_store, test_attach_host, test_binding, GatewayModeProfileIdV1},
+    router,
+    simulated_action::{InstalledActionCatalogueV1, NoInstalledActionCatalogueV1},
+    startup::{open_recovered_erasure_host, GatewayHostStoreV1},
+    AppState, Gateway, GatewayOperationV1, LedgerWriteMode,
+};
+
+pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+/// The Ticks each Fork runs.
+const HORIZON: u16 = 20;
+
+/// Every operation a lab may grant.
+pub(super) const OPERATIONS: [GatewayOperationV1; 11] = [
+    GatewayOperationV1::CREATE_DECISION_PREVIEW,
+    GatewayOperationV1::READ_DECISION_PREVIEW,
+    GatewayOperationV1::READ_SESSION,
+    GatewayOperationV1::REVOKE_CONSENT,
+    GatewayOperationV1::CREATE_FORK,
+    GatewayOperationV1::READ_FORK,
+    GatewayOperationV1::CREATE_ENSEMBLE,
+    GatewayOperationV1::READ_ENSEMBLE,
+    GatewayOperationV1::APPEND_SIGNAL,
+    GatewayOperationV1::READ_EVENTS,
+    GatewayOperationV1::READ_PREVIEW_EVIDENCE,
+];
+
+/// [`OPERATIONS`] without `absent`.
+pub(super) fn without(absent: GatewayOperationV1) -> Vec<GatewayOperationV1> {
+    OPERATIONS
+        .into_iter()
+        .filter(|operation| *operation != absent)
+        .collect()
+}
+
+/// What one lab is built with.
+pub(super) struct PlanV1 {
+    pub(super) mode: GatewayModeProfileIdV1,
+    pub(super) operations: Vec<GatewayOperationV1>,
+    /// How many of the two Forks get host inputs; `None` runs neither.
+    pub(super) run: Option<u8>,
+}
+
+impl Default for PlanV1 {
+    fn default() -> Self {
+        Self {
+            mode: GatewayModeProfileIdV1::Local,
+            operations: OPERATIONS.to_vec(),
+            run: Some(2),
+        }
+    }
+}
+
+fn profile_of(mode: GatewayModeProfileIdV1) -> &'static str {
+    match mode {
+        GatewayModeProfileIdV1::Local => "deterministic-local-v1",
+        GatewayModeProfileIdV1::AirGapped => "deterministic-air-gapped-v1",
+    }
+}
+
+/// The preview's installed-profile port of one profile.
+struct Profiles(&'static str);
+
+impl InstalledProfilesV1 for Profiles {
+    fn installed_epf1(&self, profile_id: &str) -> Option<(String, [u8; 32])> {
+        (profile_id == self.0).then(|| (self.0.to_owned(), [1; 32]))
+    }
+}
+
+/// The three area Plugins and Drivers, which emit onto `society`.
+pub(super) fn society_registry(society: EntityId) -> PluginRegistry {
+    let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+    must(SocietyScenarioV1::new(society).registry(gate))
+}
+
+struct SocietyRegistries(EntityId);
+
+impl ForkRegistryPortV1 for SocietyRegistries {
+    fn fork_registry(&self, _: ClaimRefV1<'_>) -> Option<ForkRegistryV1> {
+        let registry = society_registry(self.0);
+        Some(ForkRegistryV1 {
+            installed: registry.composition(),
+            registry,
+        })
+    }
+}
+
+fn execution_profile(profile: &str) -> ExecutionProfileV1 {
+    let bytes = must(draft_execution_profile_bytes_v1(profile));
+    must(ExecutionProfileV1::from_canonical_cbor(&bytes))
+}
+
+fn trust_policy() -> TrustPolicySnapshotV1 {
+    let bytes = must(draft_trust_policy_snapshot_bytes_v1());
+    must(TrustPolicySnapshotV1::from_canonical_cbor(&bytes))
+}
+
+fn exact_evaluation() -> ReplayClaimEvaluationV1 {
+    let claim = ErasureReplayClaimV1::Exact;
+    must(ReplayClaimEvaluatorV1::evaluate(
+        claim,
+        &[ArtifactClaimInputV1 {
+            registration: RegisteredArtifactV1::new(
+                ErasureArtifactClassV1::Export,
+                ErasureReferenceV1::from_digest([201; 32]),
+                ArtifactDataClassV1::StructuralAuditMetadata,
+                None,
+                ErasureReferenceV1::from_digest([202; 32]),
+                ArtifactOptionalityV1::Required,
+                ArtifactTransitionRuleV1::PreserveExact,
+            ),
+            current_claim: claim,
+            state: ArtifactStateV1::Retained,
+        }],
+    ))
+}
+
+/// The host inputs of the first `members` members.
+struct SocietyInputs {
+    installed: InstalledAdmissionV1,
+    profile: &'static str,
+    members: u8,
+}
+
+impl MemberInputsPortV1 for SocietyInputs {
+    fn member_inputs(&self, claim: ClaimRefV1<'_>, member: u8) -> Option<MemberInputsV1> {
+        (member < self.members).then(|| MemberInputsV1 {
+            admitted: AdmittedInputsV1 {
+                bindings: PlanBindingsV1 {
+                    parent_cut_tick: 0,
+                    ..self.installed.bindings.clone()
+                },
+                room: claim.record.scenario_room.clone(),
+                mode_profile_digest: claim.record.mode_profile_digest,
+                schema_ids: vec![vec![AREA_A_INTERVENTION_SCHEMA_ID]; 2],
+            },
+            host: MemberHostInputsV1 {
+                execution_profile: execution_profile(self.profile),
+                trust_policy: trust_policy(),
+                replay_claim: exact_evaluation(),
+                bounds: DependencyGraphBoundsV1 {
+                    max_nodes: 5_000,
+                    max_edges: 5_000,
+                },
+                evaluator_identity_digest: [0xa2; 32],
+            },
+        })
+    }
+}
+
+struct NoPause;
+
+impl BackoffV1 for NoPause {
+    async fn pause(&mut self, _: u32) {}
+}
+
+struct NoReplay;
+
+impl ReplayHandlerV1 for NoReplay {
+    async fn handle(&mut self, _: Ulid, _: &[u8]) -> ClaimOutcomeV1 {
+        ClaimOutcomeV1::Unhandled
+    }
+}
+
+/// Run `operation` on the Gateway's host as one store command.
+pub(super) async fn on_host<T: Send + 'static>(
+    gateway: &Gateway,
+    operation: impl FnOnce(&mut ErasureExecutionHostV1) -> Result<T, String> + Send + 'static,
+) -> TestResult<T> {
+    crate::decision_preview::tests::on_host(gateway, operation).await
+}
+
+pub(super) fn app_of(gateway: Gateway) -> Router {
+    router(AppState {
+        gateway,
+        ledger_view: LedgerView::default(),
+        ledger_write: LedgerWriteMode::Disabled,
+    })
+}
+
+fn provision(operations: &[GatewayOperationV1]) -> TestResult<LocalPrincipalProvisionV1> {
+    let actor = actor()?;
+    let grant = LocalConsentGrantDraftV1 {
+        purpose: "operation".to_owned(),
+        data_categories: ["fork", "ensemble"].map(str::to_owned).to_vec(),
+        export_permitted: true,
+        fork_permitted: true,
+    };
+    Ok(LocalPrincipalProvisionV1::try_new_provisioned(
+        &PrincipalRefV1::try_new(PRINCIPAL, "local")?,
+        [actor, entity(OTHER_ACTOR)?],
+        operations.iter().copied(),
+        Some(&LocalConsentDraftV1 {
+            subject: actor,
+            grantee: actor,
+            grants: vec![grant],
+        }),
+        None,
+    )?)
+}
+
+/// A Gateway that may run Forks over a new store at `directory`, provisioned
+/// and bound to `mode`.
+fn forking_gateway(
+    directory: &tempfile::TempDir,
+    mode: GatewayModeProfileIdV1,
+    operations: &[GatewayOperationV1],
+) -> TestResult<Gateway> {
+    let path = store_path(directory)?;
+    bind_test_store(&mut SqliteStore::open(&path)?, mode)?;
+    let provisioned = provision(operations)?;
+    let host = || {
+        open_recovered_erasure_host(
+            StoreConfig::Sqlite { path: path.clone() },
+            GatewayHostStoreV1::Standard,
+            &ErasureCoordinatorCompositionV1::closed(),
+        )
+    };
+    provision_on_host(&mut host()?, &provisioned)?;
+    seed_owner_grants(&path, &provisioned)?;
+    provision_on_host(&mut host()?, &provisioned)?;
+    let binding = test_binding(mode, []);
+    let forking = fork_host(StoreConfig::Sqlite { path });
+    let catalogue: (&dyn InstalledActionCatalogueV1, &[EntityId]) =
+        (&NoInstalledActionCatalogueV1, &[]);
+    Ok(local_gateway_with_catalogue(
+        test_attach_host(forking, &binding),
+        None,
+        &binding,
+        catalogue,
+    )?)
+}
+
+/// A room of the actor and `society` that runs the three areas.
+fn society_room(
+    host: &mut ErasureExecutionHostV1,
+    society: EntityId,
+    consent: EntityId,
+) -> Result<pos_runtime::PreviewRevisionRefV1, String> {
+    let participant = |entity_id, kind| RoomParticipantV1 { entity_id, kind };
+    let input = ScenarioRoomInputV1 {
+        schema_version: 1,
+        tick_duration_ms: 100,
+        max_ticks: 600,
+        scheduler_seed: [4; 32],
+        scheduler_policy: 0,
+        intervention_policy: 1,
+        plugins: SocietyArea::all()
+            .map(|area| RoomPluginRefV1 {
+                plugin_id: area.plugin_name().to_owned(),
+                version: "0.1.0".to_owned(),
+            })
+            .to_vec(),
+        rules: Vec::new(),
+        participants: vec![
+            participant(actor()?, RoomParticipantKindV1::Persona),
+            participant(society, RoomParticipantKindV1::Society),
+        ],
+        initial_conditions: Vec::new(),
+        governance_ref: EntityId::new(),
+        privacy_export_ref: consent,
+    };
+    let catalogue = society_registry(society).scenario_room_catalogue_v1();
+    committed_room(host, input, catalogue)
+}
+
+/// An installed composition of the three areas for the room `room`.
+fn installed_admission(
+    host: &mut ErasureExecutionHostV1,
+    room: &RoomRevisionRefV1,
+    profile: &str,
+) -> InstalledAdmissionV1 {
+    let mut installed = installed_for(host, room);
+    let bindings = &mut installed.bindings;
+    bindings.execution_profile = must(PlanExecutionProfileRefV1::from_execution_profile_v1(
+        &execution_profile(profile),
+    ));
+    bindings.trust_policy = must(PlanTrustPolicyRefV1::from_trust_policy_snapshot_v1(
+        &trust_policy(),
+    ));
+    bindings.classification_bundle_digest = *factual_classification_bundle_digest().as_bytes();
+    installed.targets = SocietyArea::all()
+        .map(|area| {
+            let field = area.intervention_field().to_owned();
+            (area.intervention_schema_id(), field)
+        })
+        .to_vec();
+    installed
+}
+
+/// An ensemble of two Forks that assign area A another value at Tick 1.
+fn ensemble_request(
+    preview_id: Ulid,
+    parent: TimelineId,
+    society: EntityId,
+    profile: &str,
+) -> CommitRequestV1 {
+    let forks = [
+        (ConditionV1::Ordinary, 500_000),
+        (ConditionV1::Adversarial, -500_000),
+    ]
+    .map(|(condition, value_micro)| EnsembleForkRequestV1 {
+        label: "member".to_owned(),
+        condition,
+        interventions: vec![InterventionRequestV1 {
+            effective_tick: 1,
+            ordinal: 0,
+            target_entity_id: society.inner(),
+            field: AREA_A_INTERVENTION_FIELD.to_owned(),
+            value_micro,
+            rationale: Some("what if".to_owned()),
+        }],
+    })
+    .to_vec();
+    CommitRequestV1::Ensemble(EnsembleRequestV1 {
+        preview_id,
+        parent_cut: ParentCutV1 {
+            timeline_id: parent.inner(),
+            seq: 2,
+        },
+        horizon_ticks: HORIZON,
+        profile_id: profile.to_owned(),
+        forks,
+    })
+}
+
+/// One lab.
+pub(super) struct LabV1 {
+    _directory: tempfile::TempDir,
+    /// The Gateway with the installed composition and area registry.
+    pub(super) gateway: Gateway,
+    /// The Gateway that admits previews.
+    pub(super) seamed: Gateway,
+    pub(super) app: Router,
+    pub(super) consent: EntityId,
+    pub(super) request: PreviewRequestV1,
+    pub(super) preview_id: EventId,
+    /// The factual Timeline of the preview.
+    pub(super) parent: TimelineId,
+    pub(super) ensemble_id: Ulid,
+    pub(super) society: EntityId,
+    pub(super) installed: InstalledAdmissionV1,
+}
+
+/// The claim of the ensemble `claim_event_id` as the store holds it.
+async fn stored_claim(gateway: &Gateway, claim_event_id: Ulid) -> TestResult<StoredClaimV1> {
+    let actor = actor()?;
+    on_host(gateway, move |host| {
+        let events = scan_requests(host)
+            .map_err(|error| format!("{error:?}"))?
+            .events;
+        let entity = events
+            .iter()
+            .find(|event| event.id.inner() == claim_event_id)
+            .ok_or("no claim Event")?
+            .entity;
+        let query = CounterfactualReadQueryV1 {
+            claim_event_id,
+            principal_id: Ulid::from_bytes(PRINCIPAL),
+            actor: actor.inner(),
+        };
+        let kind = CounterfactualKindV1::Ensemble;
+        locate_claim(host, &CounterfactualTimelinesV1::default(), kind, query)
+            .map(|record| StoredClaimV1 {
+                claim_event_id,
+                entity,
+                record,
+            })
+            .map_err(|error| format!("{error:?}"))
+    })
+    .await
+}
+
+/// Run both members of the claim, giving the first `members` their inputs.
+async fn run_claim(lab: &LabV1, profile: &'static str, members: u8) -> TestResult {
+    let claim = Arc::new(stored_claim(&lab.gateway, lab.ensemble_id).await?);
+    let timelines = lab.gateway.counterfactual_timelines();
+    let setup = Arc::new(MemberRunSetupV1 {
+        registries: Box::new(SocietyRegistries(lab.society)),
+        inputs: Box::new(SocietyInputs {
+            installed: lab.installed.clone(),
+            profile,
+            members,
+        }),
+        timelines,
+        tick_budget: NonZeroU64::MIN.saturating_add(63),
+    });
+    let mut ports = GatewayClaimRunV1::new(&lab.gateway, claim, ParentCheckV1::Skip, setup);
+    let work = HostWorkV1::Counterfactual {
+        claim_event_id: lab.ensemble_id,
+        members: 2,
+    };
+    let outcome = ClaimDispatcherV1::<NoReplay>::new(None)
+        .run(work, &mut ports, &mut NoPause)
+        .await;
+    drop(ports);
+    assert_eq!(outcome, ClaimOutcomeV1::Marked);
+    Ok(())
+}
+
+/// The consent the served `gateway` discloses, and a preview request of a new
+/// society room under it.
+async fn society_request(
+    gateway: &Gateway,
+    society: EntityId,
+    profile: &'static str,
+) -> TestResult<(EntityId, PreviewRequestV1)> {
+    let app = app_of(gateway.clone());
+    let (_, session) = send(&app, "GET", "/v1/session", None, None).await?;
+    let consent = session["consents"][0]["consent_ref"].as_str();
+    let consent = entity(consent.ok_or("the Principal discloses its consent")?)?;
+    let request = on_host(gateway, move |host| {
+        let mut request = seeded(host, consent)?;
+        request.scenario_room = society_room(host, society, consent)?;
+        request.profile_id = profile.to_owned();
+        Ok(request)
+    })
+    .await?;
+    Ok((consent, request))
+}
+
+/// Build the lab of `plan`.
+pub(super) async fn lab(plan: PlanV1) -> TestResult<LabV1> {
+    Box::pin(built(plan)).await
+}
+
+/// Admit and commit the preview of `request` under `key`.
+async fn preview_of(
+    gateway: &Gateway,
+    key: &str,
+    request: PreviewRequestV1,
+) -> TestResult<EventId> {
+    let permit = permit(gateway).await?;
+    gateway
+        .create_decision_preview(permit, key, request)
+        .await
+        .map(|read| read.preview_id)
+        .map_err(|error| format!("{error:?}").into())
+}
+
+async fn built(plan: PlanV1) -> TestResult<LabV1> {
+    let PlanV1 {
+        mode,
+        operations,
+        run,
+    } = plan;
+    let directory = tempfile::tempdir()?;
+    let gateway = forking_gateway(&directory, mode, &operations)?;
+    let profile = profile_of(mode);
+    let society = EntityId::new();
+    let (consent, request) = society_request(&gateway, society, profile).await?;
+    let seamed = gateway
+        .clone()
+        .with_installed_profiles_for_test(Arc::new(Profiles(profile)));
+    let preview_id = preview_of(&seamed, "preview", request.clone()).await?;
+    let room = RoomRevisionRefV1 {
+        room_id: request.scenario_room.id,
+        revision: request.scenario_room.revision.get(),
+        provenance_digest: request.scenario_room.digest,
+    };
+    let preview = preview_id.inner();
+    let (parent, installed) = on_host(&gateway, move |host| {
+        let parent = record_factual(host, preview);
+        Ok((parent, installed_admission(host, &room, profile)))
+    })
+    .await?;
+    let port = Arc::new(Installed(installed.clone()));
+    let mut gateway = gateway.with_admission_inputs_for_test(port, true);
+    gateway.counterfactual.evidence.registry = Some(Arc::new(society_registry(society)));
+    let permit = gateway
+        .authorize_operation(
+            GatewayOperationV1::CREATE_ENSEMBLE,
+            Some(actor()?),
+            None,
+            None,
+        )
+        .await?;
+    let ensemble = ensemble_request(preview, parent, society, profile);
+    let ensemble_id = gateway
+        .create_counterfactual(permit, "ensemble", ensemble)
+        .await
+        .map_err(|error| format!("{error:?}"))?
+        .claim_event_id;
+    let lab = LabV1 {
+        _directory: directory,
+        app: app_of(gateway.clone()),
+        gateway,
+        seamed,
+        consent,
+        request,
+        preview_id,
+        parent,
+        ensemble_id,
+        society,
+        installed,
+    };
+    if let Some(members) = run {
+        run_claim(&lab, profile, members).await?;
+    }
+    Ok(lab)
+}
+
+impl LabV1 {
+    /// The evidence of the preview alone.
+    pub(super) fn alone(&self) -> String {
+        format!("/v1/decision-previews/{}/evidence", self.preview_id)
+    }
+
+    /// The evidence of the preview with its ensemble.
+    pub(super) fn uri(&self) -> String {
+        format!("{}?ensemble_id={}", self.alone(), self.ensemble_id)
+    }
+
+    /// The router of the lab's Gateway as `change` leaves it.
+    pub(super) fn changed(&self, change: impl FnOnce(&mut Gateway)) -> Router {
+        let mut gateway = self.gateway.clone();
+        change(&mut gateway);
+        app_of(gateway)
+    }
+
+    /// The answer of `uri`, which must be `200`.
+    pub(super) async fn read(&self, uri: &str) -> TestResult<Value> {
+        read_on(&self.app, uri).await
+    }
+}
+
+/// The answer of `uri` on `app`, which must be `200`.
+pub(super) async fn read_on(app: &Router, uri: &str) -> TestResult<Value> {
+    let (status, answer) = send(app, "GET", uri, None, None).await?;
+    assert_eq!(status, StatusCode::OK, "{uri} {answer}");
+    Ok(answer)
+}
+
+/// The status, problem code and `retryable` of `uri` on `app`.
+pub(super) async fn refusal_on(app: &Router, uri: &str) -> TestResult<(StatusCode, Value, Value)> {
+    let (status, answer) = send(app, "GET", uri, None, None).await?;
+    Ok((status, answer["code"].clone(), answer["retryable"].clone()))
+}
+
+/// The expected [`refusal_on`].
+pub(super) fn refused(
+    status: StatusCode,
+    code: &str,
+    retryable: bool,
+) -> (StatusCode, Value, Value) {
+    (status, json!(code), json!(retryable))
+}
+
+/// The items of the array `value`.
+pub(super) fn list(value: &Value) -> &[Value] {
+    value.as_array().map_or(&[], Vec::as_slice)
+}
+
+/// Every item of the paged member `member` of `uri` on `app`, whose next page
+/// the parameter `parameter` asks for with the cursor `next`.
+pub(super) async fn joined(
+    app: &Router,
+    uri: &str,
+    (member, next, parameter): (&str, &str, &str),
+) -> TestResult<Vec<Value>> {
+    let mut items = Vec::new();
+    let mut page = uri.to_owned();
+    for _ in 0..200 {
+        let answer = read_on(app, &page).await?;
+        items.extend_from_slice(list(&answer[member]));
+        let Some(cursor) = answer[next].as_str() else {
+            return Ok(items);
+        };
+        page = format!("{uri}&{parameter}={cursor}");
+    }
+    Err("the pages do not end".into())
+}
+
+/// Every reaction of `uri` on `app`.
+pub(super) async fn reactions(app: &Router, uri: &str) -> TestResult<Vec<Value>> {
+    joined(app, uri, ("reactions", "next_cursor", "cursor")).await
+}
+
+/// Every knowledge entry of `uri` on `app`.
+pub(super) async fn knowledge(app: &Router, uri: &str) -> TestResult<Vec<Value>> {
+    let members = ("knowledge", "knowledge_next_cursor", "knowledge_cursor");
+    joined(app, uri, members).await
+}
+
+/// The Fork Timeline of the member `member`.
+pub(super) fn fork_timeline(lab: &LabV1, member: u8) -> TestResult<TimelineId> {
+    let child = lab
+        .gateway
+        .counterfactual_timelines()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .member(lab.ensemble_id, member);
+    Ok(child.ok_or("the member has a Fork")?)
+}

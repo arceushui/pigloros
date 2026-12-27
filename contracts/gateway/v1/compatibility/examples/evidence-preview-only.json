@@ -1,14 +1,11 @@
 {
-  "name": "draft-evidence-events-unauthorized",
+  "name": "evidence-preview-only",
   "operation_id": "getPreviewEvidence",
   "request": {
     "path": {
       "preview_id": "01JC0GATEWAYW90PREV1EW0001"
     },
-    "headers": {},
-    "query": {
-      "ensemble_id": "01JC0GATEWAYW90ENSEMB1E001"
-    }
+    "headers": {}
   },
   "request_valid": true,
   "response": {
@@ -34,36 +31,12 @@
         "reason": "not-installed"
       },
       "availability": {
-        "state": "partial",
-        "withheld": [
-          {
-            "member": "/reactions",
-            "reason": "unauthorized"
-          },
-          {
-            "member": "/knowledge",
-            "reason": "unauthorized"
-          }
-        ]
+        "state": "available",
+        "withheld": []
       },
       "preview_id": "01JC0GATEWAYW90PREV1EW0001",
-      "ensemble_id": "01JC0GATEWAYW90ENSEMB1E001",
-      "forks": [
-        {
-          "fork_ordinal": 0,
-          "fork_generation": 1,
-          "state": "complete",
-          "replay_claim": "exact",
-          "included": true
-        },
-        {
-          "fork_ordinal": 1,
-          "fork_generation": 1,
-          "state": "complete",
-          "replay_claim": "exact",
-          "included": true
-        }
-      ],
+      "ensemble_id": null,
+      "forks": [],
       "reactions": [],
       "next_cursor": null,
       "knowledge": [],
@@ -73,13 +46,6 @@
           "subject": "preview",
           "consent_refs": [
             "01JC0GATEWAYW90C0NSENT0001"
-          ]
-        },
-        {
-          "subject": "ensemble",
-          "consent_refs": [
-            "01JC0GATEWAYW90C0NSENT0001",
-            "01JC0GATEWAYW90C0NSENT0002"
           ]
         }
       ],
@@ -92,7 +58,7 @@
       },
       "claims": {
         "replay_claim": "exact",
-        "counterfactual_claim": "profile-recomputation"
+        "counterfactual_claim": null
       },
       "plugins": [
         {

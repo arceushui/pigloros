@@ -206,6 +206,13 @@ impl OperationSpecV1 for ReadPreferenceOperation {
     const OPERATION: GatewayOperationV1 = GatewayOperationV1::READ_PREFERENCE;
 }
 
+/// `GET /v1/decision-previews/{preview_id}/evidence`.
+pub struct ReadPreviewEvidenceOperation;
+
+impl OperationSpecV1 for ReadPreviewEvidenceOperation {
+    const OPERATION: GatewayOperationV1 = GatewayOperationV1::READ_PREVIEW_EVIDENCE;
+}
+
 /// `POST /v1/option-specs`.
 pub struct CreateOptionSpecOperation;
 
@@ -477,6 +484,30 @@ impl GatewayOperationPermitV1 {
         })
     }
 
+    /// Whether the permit's actor may also read the Events of `timeline`,
+    /// decided as [`Self::covers_world_actions`] decides.
+    pub(crate) fn covers_event_reads(
+        &self,
+        authorization: Option<&GatewayAuthorization>,
+        timeline: TimelineId,
+    ) -> bool {
+        authorization.is_none_or(|authorization| {
+            self.fence
+                .as_ref()
+                .zip(self.decision.as_ref())
+                .is_some_and(|(fence, decision)| {
+                    let request = GatewayAuthorizationRequest::read(
+                        decision.actor_entity_id(),
+                        timeline,
+                        0,
+                        1,
+                        decision.request().at_time,
+                    );
+                    fence.authorize(authorization, request).is_ok()
+                })
+        })
+    }
+
     /// A permit with this permit's decision and no fence.
     #[cfg(test)]
     pub(crate) fn without_fence_for_test(&self) -> Self {
@@ -548,6 +579,43 @@ impl Gateway {
                 // released, so an authority replacement never waits on it.
                 drop(fence);
                 Err(self.authorization_failure(authorization, error).await)
+            }
+        }
+    }
+
+    /// `permit` again when its actor may also use `operation`, decided under
+    /// the fence the permit holds.
+    ///
+    /// # Errors
+    /// The recorded [`GatewayError::AuthorizationDenied`] of a denial, after
+    /// the permit is released.
+    pub(crate) async fn also_authorized(
+        &self,
+        permit: GatewayOperationPermitV1,
+        operation: GatewayOperationV1,
+    ) -> Result<GatewayOperationPermitV1, GatewayError> {
+        let refused = permit
+            .fence
+            .as_ref()
+            .zip(self.authorization.as_ref())
+            .zip(permit.decision())
+            .and_then(|((fence, authorization), decision)| {
+                let request = GatewayAuthorizationRequest::operation(
+                    decision.actor_entity_id(),
+                    operation,
+                    None,
+                    decision.request().at_time,
+                );
+                fence
+                    .authorize(authorization, request)
+                    .err()
+                    .map(|error| (Arc::clone(authorization), error))
+            });
+        match refused {
+            None => Ok(permit),
+            Some((authorization, error)) => {
+                drop(permit);
+                Err(self.authorization_failure(&authorization, error).await)
             }
         }
     }
