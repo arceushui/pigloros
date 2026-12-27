@@ -24,7 +24,7 @@ use super::{
 use crate::mode_profile::{attach_offline_writer_v1, GatewayModeStoreLockV1};
 
 /// The roles of the Gateway's keys.
-const ROLES: [ResidentRoleV1; 4] = [
+pub(crate) const ROLES: [ResidentRoleV1; 4] = [
     ResidentRoleV1::PersonData,
     ResidentRoleV1::RoomSpeech,
     ResidentRoleV1::PersonSpeech,

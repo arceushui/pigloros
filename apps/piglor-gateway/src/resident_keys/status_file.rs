@@ -64,6 +64,18 @@ pub enum ResidentErasureRefusalV1 {
     TrustExpired,
 }
 
+/// Person keys that the key file refuses to delete for an erasure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResidentRefusedKeysV1 {
+    pub count: usize,
+    /// The time of the earliest of those erasures.
+    pub since: WallTime,
+    /// Whether the deletion log is full, rather than the file not written.
+    pub log_full: bool,
+    /// The erasure bundle's last moment, if it has one.
+    pub bundle_until: Option<WallTime>,
+}
+
 /// What only the running Gateway knows, and when it says so.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ResidentRunningStatusV1 {
@@ -71,6 +83,7 @@ pub struct ResidentRunningStatusV1 {
     pub erasures_to_repeat: usize,
     pub erasures_nobody_can_ask: usize,
     pub erasures_refused: Option<ResidentErasureRefusalV1>,
+    pub keys_refused: Option<ResidentRefusedKeysV1>,
 }
 
 /// A status file as it was read.
@@ -232,7 +245,27 @@ const fn refusal_text(refusal: Option<ResidentErasureRefusalV1>) -> &'static str
     }
 }
 
-fn running_lines(status: &ResidentStatusV1, running: &ResidentRunningStatusV1) -> [String; 7] {
+fn refused_keys_line(refused: Option<ResidentRefusedKeysV1>) -> String {
+    let Some(refused) = refused else {
+        return "Keys that an erasure can't delete: none".to_owned();
+    };
+    let why = if refused.log_full {
+        "the key file's deletion log is full"
+    } else {
+        "the key file can't be written"
+    };
+    let holds = refused.bundle_until.map_or_else(
+        || "has no expiry".to_owned(),
+        |until| format!("holds until {}", resident_utc_text(until)),
+    );
+    format!(
+        "Keys that an erasure can't delete: {}, since {}, because {why}. The erasure bundle can't be replaced meanwhile; the present one {holds}. Revoking the old signer key is the way out.",
+        refused.count,
+        resident_utc_text(refused.since)
+    )
+}
+
+fn running_lines(status: &ResidentStatusV1, running: &ResidentRunningStatusV1) -> [String; 8] {
     let named = if status.second_place_named {
         "named"
     } else {
@@ -276,6 +309,7 @@ fn running_lines(status: &ResidentStatusV1, running: &ResidentRunningStatusV1) -
             "New erasure requests: {}",
             refusal_text(running.erasures_refused)
         ),
+        refused_keys_line(running.keys_refused),
     ]
 }
 

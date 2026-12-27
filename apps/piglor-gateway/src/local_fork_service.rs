@@ -19,6 +19,7 @@ use pos_store::{
     ForkEventPermitIssuerV1, StoreConfig,
 };
 
+use crate::resident_keys::served_credential_name;
 use crate::{
     executor::{counterfactual::timelines::CounterfactualTimelinesV1, ForkAdmissionSlotV1},
     local_erasure_composition::{
@@ -101,6 +102,8 @@ pub struct ManagedLocalForkAdmissionV1<'a> {
     /// credentials share the validated directory; `None` composes the
     /// closed erasure authority.
     pub local_erasure_trust_state: Option<&'a Path>,
+    /// The directory that the resident keys' copy goes to, if one is named.
+    pub resident_second_place: Option<&'a Path>,
 }
 
 /// Read the managed Fork-admission credentials and select the erasure
@@ -115,8 +118,13 @@ fn managed_credentials_and_erasure(
     } else {
         &[]
     };
+    let alongside: Vec<&str> = alongside
+        .iter()
+        .copied()
+        .chain(served_credential_name(deployment.credential_directory))
+        .collect();
     let credentials =
-        load_local_fork_admission_credentials(deployment.credential_directory, alongside)?;
+        load_local_fork_admission_credentials(deployment.credential_directory, &alongside)?;
     let erasure =
         LocalErasureServeV1::for_serve(deployment.local_erasure_trust_state.map(|trust_state| {
             LocalErasureServeInputsV1 {
@@ -125,7 +133,8 @@ fn managed_credentials_and_erasure(
                 trust_state,
                 with_fork_authority: true,
             }
-        }))?;
+        }))?
+        .naming_second_place(deployment.resident_second_place);
     Ok((credentials, erasure))
 }
 
@@ -157,7 +166,7 @@ pub async fn serve_managed_local_fork_admission(
         erasure.composition(),
     )?;
     let mode = bind_gateway_mode_v1(deployment.profile, deployment.composition, &mut host)?;
-    let erasure = erasure.start(&mut host);
+    let erasure = erasure.start(&mut host).hold_resident_keys(&mut host)?;
     let ledger = deployment.ledger.load(&piglor_ledger::today_utc())?;
     serve_local_fork_admission(
         LocalForkAdmissionStartV1 {
@@ -382,7 +391,8 @@ fn open_with_credentials(
         mode.stale_signal(),
         gateway.host_timelines(),
         counterfactual_timelines,
-    );
+    )
+    .gated_by(gateway.repeat_gate());
     Ok((gateway, coordinator))
 }
 
@@ -931,6 +941,7 @@ pub mod tests {
             owntracks_owner_key: None,
             ledger: LedgerConfig::new(None, false),
             local_erasure_trust_state: Some(trust_state),
+            resident_second_place: None,
         };
         let (LocalForkAdmissionCredentialsV1 { profile, .. }, erasure) =
             managed_credentials_and_erasure(&deployment).map_err(io::Error::other)?;

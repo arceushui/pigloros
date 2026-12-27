@@ -15,7 +15,8 @@ use pos_resident_keys::{
 use super::{private_directory, put, TestResult, NOW};
 use crate::resident_keys::status_file::{
     read_resident_status_file, resident_status_text, resident_utc_text, write_resident_status_file,
-    ResidentErasureRefusalV1, ResidentRunningStatusV1, ResidentStatusFileV1, ResidentTpmBindingV1,
+    ResidentErasureRefusalV1, ResidentRefusedKeysV1, ResidentRunningStatusV1, ResidentStatusFileV1,
+    ResidentTpmBindingV1,
 };
 
 const NOW_TEXT: &str = "2027-01-15 08:00:00 UTC";
@@ -46,6 +47,7 @@ fn running() -> ResidentRunningStatusV1 {
         erasures_to_repeat: 0,
         erasures_nobody_can_ask: 0,
         erasures_refused: None,
+        keys_refused: None,
     }
 }
 
@@ -99,6 +101,12 @@ fn a_status_with_everything_in_it() -> TestResult {
         erasures_to_repeat: 5,
         erasures_nobody_can_ask: 4,
         erasures_refused: Some(ResidentErasureRefusalV1::OperatorClosed),
+        keys_refused: Some(ResidentRefusedKeysV1 {
+            count: 6,
+            since: WallTime::from_micros(NOW),
+            log_full: true,
+            bundle_until: Some(WallTime::from_micros(NOW + 60_000_000)),
+        }),
         ..running()
     };
     let signer = ResidentSignerTextV1 {
@@ -110,7 +118,7 @@ fn a_status_with_everything_in_it() -> TestResult {
     assert_eq!(
         resident_status_text(&status, ResidentTpmBindingV1::Bound, Some(&running)),
         format!(
-            "Key file number: 9\nConfirmed copy: number 8\nDeletions not yet final: 2\nReceipt, to keep: {receipt}\nIt replaces your earlier ones. If the one you hold is later, keep yours: this key file is old.\nChecking key: {signer}\nCheck code: entered\nReady keys: provenance 1, person data 3\nKey file size: 16 MiB reached, so no key is made\nLast restore: {NOW_TEXT}, of copy number 7, without a receipt. Change the recovery key with change-recovery-key.\nCredential binding: bound to a TPM when it was made\nSecond place: named; last look: it holds the last confirmed copy\nCopy that isn't ours: deletions and new keys held back\nNext copy try: 2027-01-15 08:01:00 UTC\nCopy job: out since {NOW_TEXT}\nErasures still to be repeated: 5\nOf those, nobody here can ask for: 4\nNew erasure requests: refused, because the operator closed admissions. `erasure-admissions open` reopens them."
+            "Key file number: 9\nConfirmed copy: number 8\nDeletions not yet final: 2\nReceipt, to keep: {receipt}\nIt replaces your earlier ones. If the one you hold is later, keep yours: this key file is old.\nChecking key: {signer}\nCheck code: entered\nReady keys: provenance 1, person data 3\nKey file size: 16 MiB reached, so no key is made\nLast restore: {NOW_TEXT}, of copy number 7, without a receipt. Change the recovery key with change-recovery-key.\nCredential binding: bound to a TPM when it was made\nSecond place: named; last look: it holds the last confirmed copy\nCopy that isn't ours: deletions and new keys held back\nNext copy try: 2027-01-15 08:01:00 UTC\nCopy job: out since {NOW_TEXT}\nErasures still to be repeated: 5\nOf those, nobody here can ask for: 4\nNew erasure requests: refused, because the operator closed admissions. `erasure-admissions open` reopens them.\nKeys that an erasure can't delete: 6, since {NOW_TEXT}, because the key file's deletion log is full. The erasure bundle can't be replaced meanwhile; the present one holds until 2027-01-15 08:01:00 UTC. Revoking the old signer key is the way out."
         )
     );
     Ok(())
@@ -163,6 +171,23 @@ fn each_state_has_its_words() -> TestResult {
             "Next copy try: due now"
         );
     }
+    assert_eq!(
+        line(&bare(), &running(), "Keys that")?,
+        "Keys that an erasure can't delete: none"
+    );
+    let stuck = ResidentRunningStatusV1 {
+        keys_refused: Some(ResidentRefusedKeysV1 {
+            count: 1,
+            since: WallTime::from_micros(NOW),
+            log_full: false,
+            bundle_until: None,
+        }),
+        ..running()
+    };
+    assert_eq!(
+        line(&bare(), &stuck, "Keys that")?,
+        format!("Keys that an erasure can't delete: 1, since {NOW_TEXT}, because the key file can't be written. The erasure bundle can't be replaced meanwhile; the present one has no expiry. Revoking the old signer key is the way out.")
+    );
     let expired = ResidentRunningStatusV1 {
         erasures_refused: Some(ResidentErasureRefusalV1::TrustExpired),
         ..running()

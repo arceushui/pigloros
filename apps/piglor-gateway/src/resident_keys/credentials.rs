@@ -13,7 +13,7 @@ const FILE_KEY_NAME: &str = "pigloros.resident-keys";
 const OLD_FILE_KEY_NAME: &str = "pigloros.resident-keys.old";
 const FILE_KEY_BYTES: usize = 32;
 
-pub(super) type FileKey = Zeroizing<[u8; FILE_KEY_BYTES]>;
+pub(crate) type FileKey = Zeroizing<[u8; FILE_KEY_BYTES]>;
 
 /// The file keys that a unit holds.
 pub(super) struct FileKeys {
@@ -44,6 +44,24 @@ pub(super) fn file_keys(
             .and_then(|directory| read(&directory, old_allowed))
             .map_err(|_| ResidentCommandErrorV1::CredentialRefused),
     }
+}
+
+/// The name of the file key's credential, if a serving unit's directory holds
+/// it beside its other credentials.
+pub(crate) fn served_credential_name(directory: &Path) -> Option<&'static str> {
+    let held = directory.join(FILE_KEY_NAME).symlink_metadata();
+    held.is_ok().then_some(FILE_KEY_NAME)
+}
+
+/// The file key of a serving unit's directory, which holds other credentials
+/// too.
+pub(crate) fn served_file_key(directory: &Path) -> Result<Option<FileKey>, CredentialErrorV1> {
+    served_credential_name(directory)
+        .map(|name| {
+            CredentialDirectoryV1::open(directory, rustix::process::geteuid().as_raw())
+                .and_then(|opened| read_key(&opened, name))
+        })
+        .transpose()
 }
 
 fn read(

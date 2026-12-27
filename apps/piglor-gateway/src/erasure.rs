@@ -347,7 +347,7 @@ pub(crate) async fn request(
         scope,
         idempotency_key_digest,
     };
-    match submit_holding(gateway.clone(), permit, request).await {
+    match submit_unlogged(gateway, permit, request).await {
         Ok(Ok(admitted)) => {
             gateway.wake_local_erasure();
             (
@@ -359,6 +359,21 @@ pub(crate) async fn request(
         Ok(Err(refusal)) => submit_refusal(refusal).into_response(),
         Err(error) => not_run(error),
     }
+}
+
+/// Submit `request`, unless the resident keys' deletion log has its erasure
+/// with another class, which a database older than the log can't know.
+async fn submit_unlogged(
+    gateway: &Gateway,
+    permit: GatewayOperationPermitV1,
+    request: LocalErasureRequestV1,
+) -> Result<Result<LocalErasureAdmittedV1, LocalErasureSubmitErrorV1>, StoreExecutorError> {
+    #[cfg(target_os = "linux")]
+    if gateway.logged_with_another_class(&request) {
+        let conflict = pos_core::ErasureHostErrorV1::Conflict;
+        return Ok(Err(LocalErasureSubmitErrorV1::Host(conflict)));
+    }
+    submit_holding(gateway.clone(), permit, request).await
 }
 
 /// Submit `request` on its own task, which owns `permit` until the

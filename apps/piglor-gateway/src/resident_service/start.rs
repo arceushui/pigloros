@@ -1,0 +1,289 @@
+//! The start of a serving Gateway's resident keys: the refusals, the start
+//! check and its three steps.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use pos_core::{
+    ErasureReferenceV1, ResidentHolderV1, ResidentKeyStoreErrorV1, ResidentKeyStorePortV1,
+    ResidentPersonDestructionV1, ResidentRepeatV1, WallTime,
+};
+use pos_crypto::resident::key_file::ResidentDeletionV1;
+use pos_local_erasure_loader::local_principal::local_principal_grant_id;
+use pos_resident_keys::{
+    check_start, resident_start_query, ResidentFileStateV1, ResidentKeyConfigV1,
+    ResidentKeyErrorV1, ResidentKeyHolder, ResidentPlaceAnswerV1, ResidentRegistryActionV1,
+    ResidentStartPlanV1, ResidentStartRefusalV1,
+};
+use pos_runtime::ErasureExecutionHostV1;
+use pos_store::sqlite::SqliteStore;
+use thiserror::Error;
+use zeroize::Zeroizing;
+
+use super::{ResidentKeysV1, ResidentPathsV1, RunningV1};
+use crate::resident_keys::{served_file_key, ROLES};
+
+/// How often, and after how long, a key file that another process holds is
+/// tried again: ten seconds in all.
+const BUSY_TRIES: u32 = 100;
+const BUSY_PAUSE: Duration = Duration::from_millis(100);
+
+/// Why a serving Gateway refuses to start. No message names a person, a key or
+/// a path.
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+pub enum ResidentServeErrorV1 {
+    #[error("a host with resident keys serves only with --require-local-erasure")]
+    ErasureRequired,
+    #[error("the resident key credential is refused")]
+    Credential,
+    #[error(transparent)]
+    Refused(ResidentStartRefusalV1),
+    #[error("the key file's log ends a permission, which this Gateway can't apply yet")]
+    PermissionEnded,
+    #[error(transparent)]
+    KeyFile(#[from] ResidentKeyErrorV1),
+    #[error("the database step of the resident keys failed")]
+    Store,
+}
+
+/// Remove the status file of an earlier run and, for a serve without Local
+/// erasure, refuse a host that has resident keys, before anything is changed.
+///
+/// # Errors
+/// Returns [`ResidentServeErrorV1::ErasureRequired`] for a key file or a noted
+/// one without Local erasure, and [`ResidentServeErrorV1::Store`] if the
+/// database can't say whether it notes one.
+pub fn prepare_resident_serve(
+    paths: &ResidentPathsV1,
+    database: Option<&str>,
+    local_erasure: bool,
+) -> Result<(), ResidentServeErrorV1> {
+    fs::remove_file(&paths.status_file).ok();
+    if local_erasure {
+        return Ok(());
+    }
+    if key_config(paths.state_directory.clone(), Vec::new(), None).key_file_there() {
+        return Err(ResidentServeErrorV1::ErasureRequired);
+    }
+    refuse_noted_files(database)
+}
+
+/// A database that can't be opened is left for the host to refuse.
+fn refuse_noted_files(database: Option<&str>) -> Result<(), ResidentServeErrorV1> {
+    let store = database
+        .filter(|path| Path::new(path).is_file())
+        .and_then(|path| SqliteStore::open(path).ok());
+    let Some(store) = store else {
+        return Ok(());
+    };
+    store
+        .resident_key_files(ResidentHolderV1::Gateway)
+        .map_err(|_| ResidentServeErrorV1::Store)
+        .and_then(|files| {
+            files
+                .is_empty()
+                .then_some(())
+                .ok_or(ResidentServeErrorV1::ErasureRequired)
+        })
+}
+
+fn key_config(
+    state_directory: PathBuf,
+    other_directories: Vec<PathBuf>,
+    second_place: Option<PathBuf>,
+) -> ResidentKeyConfigV1 {
+    ResidentKeyConfigV1 {
+        holder: ResidentHolderV1::Gateway,
+        state_directory,
+        roles: ROLES.to_vec(),
+        second_place,
+        other_directories,
+    }
+}
+
+/// One step on the resident key rows of the host's store.
+pub(super) fn in_host_store<T>(
+    host: &mut ErasureExecutionHostV1,
+    mut step: impl FnMut(&mut dyn ResidentKeyStorePortV1) -> Result<T, ResidentKeyStoreErrorV1>,
+) -> Result<T, ResidentServeErrorV1> {
+    host.command_sender()
+        .and_then(|mut sender| sender.with_resident_key_store(&mut step))
+        .ok()
+        .and_then(Result::ok)
+        .ok_or(ResidentServeErrorV1::Store)
+}
+
+/// Open the key file, waiting while another process holds its lock.
+fn open_waiting(
+    config: impl Fn() -> ResidentKeyConfigV1,
+    file_key: &Zeroizing<[u8; 32]>,
+    mut tries: u32,
+) -> Result<ResidentKeyHolder, ResidentKeyErrorV1> {
+    loop {
+        match ResidentKeyHolder::open(config(), file_key.clone()) {
+            Err(ResidentKeyErrorV1::Busy) if tries > 0 => {
+                tries -= 1;
+                std::thread::sleep(BUSY_PAUSE);
+            }
+            opened => return opened,
+        }
+    }
+}
+
+/// What there is of the key file, with its holder if it can be read.
+fn read_key_file(
+    config: impl Fn() -> ResidentKeyConfigV1,
+    credential_directory: &Path,
+) -> Result<(Option<ResidentKeyHolder>, ResidentFileStateV1), ResidentServeErrorV1> {
+    if !config().key_file_there() {
+        return Ok((None, ResidentFileStateV1::Missing));
+    }
+    let file_key =
+        served_file_key(credential_directory).map_err(|_| ResidentServeErrorV1::Credential)?;
+    match file_key.map(|file_key| open_waiting(&config, &file_key, BUSY_TRIES)) {
+        Some(Ok(holder)) => {
+            let state = ResidentFileStateV1::Read(holder.facts());
+            Ok((Some(holder), state))
+        }
+        Some(Err(ResidentKeyErrorV1::Busy)) => Err(ResidentKeyErrorV1::Busy.into()),
+        // Without a credential, or with another, the file can't be read.
+        Some(Err(_)) | None => Ok((None, ResidentFileStateV1::Unreadable)),
+    }
+}
+
+/// What the second place holds, for a key file with a backup.
+fn look(holder: &mut ResidentKeyHolder) -> Result<ResidentPlaceAnswerV1, ResidentKeyErrorV1> {
+    let look = holder.begin_look(WallTime::now())?.run();
+    holder.take_look(&look).map(|()| look.answer())
+}
+
+/// Refuse a log that ends a permission, which can't be revoked again yet.
+fn refuse_permission_ends(file: &ResidentFileStateV1) -> Result<(), ResidentServeErrorV1> {
+    let ends = matches!(file, ResidentFileStateV1::Read(facts) if facts
+        .log
+        .iter()
+        .any(|fact| matches!(fact.entry.deletion, ResidentDeletionV1::PermissionEnded { .. })));
+    (!ends)
+        .then_some(())
+        .ok_or(ResidentServeErrorV1::PermissionEnded)
+}
+
+/// Change the row of a person key and its key registry record.
+fn change_person_row(
+    rows: &mut dyn ResidentKeyStorePortV1,
+    action: &ResidentRegistryActionV1,
+) -> Result<(), ResidentKeyStoreErrorV1> {
+    if action.lost {
+        return rows.record_resident_person_key_lost(action.key_id);
+    }
+    action
+        .log_entry
+        .map_or(Ok(()), |digest| {
+            rows.begin_resident_person_key_destruction(
+                action.key_id,
+                ResidentPersonDestructionV1::LogEntry(digest),
+            )
+        })
+        .and_then(|()| rows.finish_resident_person_key_destruction(action.key_id))
+}
+
+/// Where the resident keys of one serve are.
+pub(crate) struct ResidentSourceV1 {
+    pub(crate) paths: ResidentPathsV1,
+    pub(crate) database: PathBuf,
+    pub(crate) credential_directory: PathBuf,
+    pub(crate) second_place: Option<PathBuf>,
+    pub(crate) bundle_expiry: u64,
+}
+
+impl ResidentSourceV1 {
+    /// Run the start check and its plan on the bound host, then give the host
+    /// its key file step. A host without a key file and with none noted has no
+    /// resident keys.
+    pub(crate) fn hold(
+        self,
+        host: &mut ErasureExecutionHostV1,
+    ) -> Result<Option<Arc<ResidentKeysV1>>, ResidentServeErrorV1> {
+        let config = || {
+            key_config(
+                self.paths.state_directory.clone(),
+                vec![self.database.clone()],
+                self.second_place.clone(),
+            )
+        };
+        let (mut holder, file) = read_key_file(config, &self.credential_directory)?;
+        let backup = matches!(&file, ResidentFileStateV1::Read(facts) if facts.backup);
+        let answer = holder.as_mut().filter(|_| backup).map(look).transpose()?;
+        let query = resident_start_query(
+            ResidentHolderV1::Gateway,
+            &file,
+            Some(local_principal_grant_id()),
+        );
+        let facts = in_host_store(host, |rows| rows.resident_start_facts(&query))?;
+        let checked = check_start(ResidentHolderV1::Gateway, &file, answer, &facts)
+            .map_err(ResidentServeErrorV1::Refused)?;
+        let Some((plan, holder)) = checked.zip(holder) else {
+            return Ok(None);
+        };
+        refuse_permission_ends(&file)?;
+        let (running, record) = apply_plan(host, holder, plan, &facts.repeats)?;
+        if let Some(error) = record {
+            announce(&format!("piglor-gateway resident keys: {error}"));
+        }
+        let keys = Arc::new(ResidentKeysV1::new(running, self.paths, self.bundle_expiry));
+        host.bind_resident_key_file(keys.clone());
+        keys.write_status(&keys.lock());
+        Ok(Some(keys))
+    }
+}
+
+/// The three steps of a start: the key file, the store and the key registry,
+/// and the key file again.
+fn apply_plan(
+    host: &mut ErasureExecutionHostV1,
+    mut holder: ResidentKeyHolder,
+    plan: ResidentStartPlanV1,
+    noted: &[ResidentRepeatV1],
+) -> Result<(RunningV1, Option<ResidentKeyErrorV1>), ResidentServeErrorV1> {
+    let (plan, left) = holder.begin_start(plan, WallTime::now())?;
+    if !left.entries.is_empty() {
+        announce(&format!(
+            "piglor-gateway resident keys: the deletion log is full; {} deletions are not logged and {} keys stay",
+            left.entries.len(),
+            left.keys.len()
+        ));
+    }
+    in_host_store(host, |rows| rows.apply_resident_start(&plan.store))?;
+    plan.with_registry
+        .iter()
+        .try_for_each(|action| in_host_store(host, |rows| change_person_row(rows, action)))?;
+    plan.repeated.iter().try_for_each(|request| {
+        in_host_store(host, |rows| rows.end_resident_erasure_to_repeat(*request))
+    })?;
+    let done = holder.finish_start()?;
+    let repeats: BTreeSet<ErasureReferenceV1> = noted
+        .iter()
+        .map(|repeat| repeat.note.identity.request)
+        .chain(plan.store.repeats.iter().map(|note| note.identity.request))
+        .filter(|request| !plan.repeated.contains(request))
+        .collect();
+    let running = RunningV1 {
+        file_id: holder.facts().file_id,
+        holder,
+        notes: Vec::new(),
+        refused: BTreeMap::new(),
+        repeats: repeats.into_iter().collect(),
+        askable: plan.askable,
+        erasures_refused: None,
+    };
+    Ok((running, done.record))
+}
+
+/// Write one line without a person, key or path to standard error.
+fn announce(line: &str) {
+    drop(writeln!(io::stderr().lock(), "{line}"));
+}

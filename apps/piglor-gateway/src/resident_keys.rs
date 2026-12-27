@@ -33,6 +33,9 @@ pub mod status_file;
 mod stopped;
 pub mod terminal;
 
+pub(crate) use credentials::{served_credential_name, served_file_key};
+pub(crate) use stopped::ROLES;
+
 use std::fmt;
 use std::path::{Path, PathBuf};
 

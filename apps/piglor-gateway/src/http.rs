@@ -154,11 +154,10 @@ pub fn router_for_addr(
 /// Build the spectator surface: GET `/`, `/health`, `/ledger`, and `/v1/ledger`.
 /// Timeline and Ledger mutation routes are available only on a loopback Gateway.
 pub fn spectator_router(state: AppState) -> Router {
-    finish(
-        with_fallbacks(spectator_routes()),
-        state,
-        MAX_HTTP_BODY_BYTES,
-    )
+    let routes = with_fallbacks(spectator_routes());
+    #[cfg(target_os = "linux")]
+    let routes = crate::resident_service::close_while_repeating(routes, &state.gateway);
+    finish(routes, state, MAX_HTTP_BODY_BYTES)
 }
 
 fn build_router(state: AppState, max_body_bytes: usize) -> Router {
@@ -177,7 +176,11 @@ fn loopback_router(
     max_body_bytes: usize,
     listed: &BTreeSet<ListedHostV1>,
 ) -> Router {
-    let checked = with_fallbacks(routes).layer(middleware::from_fn_with_state(
+    let routes = with_fallbacks(routes);
+    // Inside the origin check, which every request passes first.
+    #[cfg(target_os = "linux")]
+    let routes = crate::resident_service::close_while_repeating(routes, &state.gateway);
+    let checked = routes.layer(middleware::from_fn_with_state(
         Arc::new(listed.clone()),
         refuse_foreign_origin,
     ));

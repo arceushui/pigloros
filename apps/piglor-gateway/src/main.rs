@@ -57,6 +57,8 @@ use piglor_gateway::resident_keys::{
     ResidentCommandErrorV1, ResidentHostV1, ResidentKeyCommandV1, ResidentOutcomeV1,
     ResidentRestoreCommandV1, RESIDENT_STATE_DIRECTORY,
 };
+#[cfg(target_os = "linux")]
+use piglor_gateway::resident_service::{prepare_resident_serve, ResidentPathsV1};
 use piglor_gateway::startup::{
     announce_listening, bound_router, open_recovered_erasure_host, shutdown_or_stale,
     stale_binding_exit, stop_after_bind_failure, GatewayHostStoreV1,
@@ -680,6 +682,7 @@ struct ServeArgs {
     require_local_fork_authority: bool,
     require_local_erasure: bool,
     owner_store: bool,
+    resident_second_place: Option<PathBuf>,
 }
 
 impl ServeArgs {
@@ -701,6 +704,7 @@ struct ServeFlags {
     require_local_fork_authority: bool,
     require_local_erasure: bool,
     owner_store: bool,
+    resident_second_place: Option<PathBuf>,
 }
 
 /// The boolean `serve` flag `arg` names in `flags`, with the error of its
@@ -734,6 +738,39 @@ fn owner_store_flag<'a>(
     ))
 }
 
+/// A `serve` option that takes a path, with the errors of its repetition and
+/// of its missing path.
+type PathServeFlag<'a> = (&'a mut Option<PathBuf>, &'static str, &'static str);
+
+/// The `serve` option `arg` names in `flags` that takes a path.
+fn path_serve_flag<'a>(flags: &'a mut ServeFlags, arg: &str) -> Option<PathServeFlag<'a>> {
+    match arg {
+        "--owntracks-owner-key" => Some((
+            &mut flags.owner_key,
+            "OwnTracks owner key option may be specified once",
+            "OwnTracks owner key path is required",
+        )),
+        "--resident-second-place" => Some((
+            &mut flags.resident_second_place,
+            "Resident second place option may be specified once",
+            "Resident second place path is required",
+        )),
+        _ => None,
+    }
+}
+
+/// Set a `serve` option that takes a path and may be given once.
+fn set_serve_path_once(
+    (slot, repeated, missing): PathServeFlag<'_>,
+    path: Option<&String>,
+) -> Result<(), RunError> {
+    if slot.is_some() {
+        return Err(repeated.into());
+    }
+    path.map(|path| *slot = Some(PathBuf::from(path)))
+        .ok_or_else(|| missing.into())
+}
+
 /// Set a boolean `serve` flag that may be given once.
 fn set_serve_flag_once(flag: &mut bool, repeated: &'static str) -> Result<(), RunError> {
     if *flag {
@@ -751,17 +788,12 @@ fn parse_serve_flags(args: &[String]) -> Result<ServeFlags, RunError> {
         require_local_fork_authority: false,
         require_local_erasure: false,
         owner_store: false,
+        resident_second_place: None,
     };
     let mut index = 0;
     while index < args.len() {
-        if args[index] == "--owntracks-owner-key" {
-            if flags.owner_key.is_some() {
-                return Err("OwnTracks owner key option may be specified once".into());
-            }
-            let Some(path) = args.get(index + 1) else {
-                return Err("OwnTracks owner key path is required".into());
-            };
-            flags.owner_key = Some(PathBuf::from(path));
+        if let Some(option) = path_serve_flag(&mut flags, &args[index]) {
+            set_serve_path_once(option, args.get(index + 1))?;
             index += 2;
         } else if let Some((flag, repeated)) = boolean_serve_flag(&mut flags, &args[index]) {
             set_serve_flag_once(flag, repeated)?;
@@ -828,6 +860,14 @@ fn sqlite_refusal(flags: &ServeFlags, has_sqlite_path: bool) -> Option<&'static 
     sqlite_requirement(flags)
         .filter(|_| !has_sqlite_path)
         .or_else(|| owner_store_refusal(flags, has_sqlite_path, OWNER_STORE_COMPILED))
+        .or_else(|| second_place_refusal(flags))
+}
+
+/// The error of a second place named for a serve that can't hold resident
+/// keys.
+fn second_place_refusal(flags: &ServeFlags) -> Option<&'static str> {
+    (flags.resident_second_place.is_some() && !flags.require_local_erasure)
+        .then_some("--resident-second-place requires --require-local-erasure")
 }
 
 fn parse_serve_args(args: &[String]) -> Result<ServeArgs, RunError> {
@@ -850,6 +890,7 @@ fn parse_serve_args(args: &[String]) -> Result<ServeArgs, RunError> {
         require_local_fork_authority: flags.require_local_fork_authority,
         require_local_erasure: flags.require_local_erasure,
         owner_store: flags.owner_store,
+        resident_second_place: flags.resident_second_place,
     })
 }
 
@@ -1032,6 +1073,12 @@ async fn serve_sibling_store(
         .as_deref()
         .map(OwnTracksOwnerKey::load)
         .transpose()?;
+    #[cfg(target_os = "linux")]
+    prepare_resident_serve(
+        &ResidentPathsV1::default(),
+        request.args.sqlite_path.as_deref(),
+        request.args.require_local_erasure,
+    )?;
     let served = serve_locked(
         request,
         composition,
@@ -1179,6 +1226,8 @@ fn open_bound_host(
     )?;
     let mode = bind_gateway_mode_v1(request.profile, composition, &mut host)?;
     let erasure = erasure.start(&mut host);
+    #[cfg(target_os = "linux")]
+    let erasure = erasure.hold_resident_keys(&mut host)?;
     Ok((host, mode, erasure))
 }
 
@@ -1197,7 +1246,12 @@ async fn serve_http(
 ) -> Result<(), RunError> {
     let (host, mode, erasure) = LocalErasureServeV1::for_serve(erasure)
         .map_err(RunError::from)
-        .and_then(|erasure| open_bound_host(request, composition, owner_key, erasure))?;
+        .and_then(|erasure| {
+            #[cfg(target_os = "linux")]
+            let erasure =
+                erasure.naming_second_place(request.args.resident_second_place.as_deref());
+            open_bound_host(request, composition, owner_key, erasure)
+        })?;
     let (ledger_view, ledger_write) = load_ledger_with_environment(environment)?;
     // D1 on #302: every protected route requires the Local Principal the
     // store records; an unprovisioned store answers them `401`.
@@ -1240,6 +1294,7 @@ async fn serve_fork_admission(
                 .args
                 .require_local_erasure
                 .then_some(Path::new(DEPLOYMENT_TRUST_STATE_PATH)),
+            resident_second_place: request.args.resident_second_place.as_deref(),
         },
         shutdown,
     )
@@ -3561,6 +3616,7 @@ fn local_request(
             require_local_fork_authority: false,
             require_local_erasure: false,
             owner_store: false,
+            resident_second_place: None,
         },
         profile: GatewayModeProfileIdV1::Local,
         network_grants,

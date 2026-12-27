@@ -45,11 +45,15 @@
 //! requests had a step fail, whenever that count changes.
 //! A step that purges the local replica runs `VACUUM` inside its one
 //! command and holds every other Gateway command for its duration.
+//!
+//! A host with resident keys starts them on the bound host
+//! ([`LocalErasureStartV1::hold_resident_keys`]), and their upkeep runs beside
+//! the driver.
 
 use std::{
     collections::BTreeSet,
     io::{self, Write as _},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -75,6 +79,9 @@ use tokio::{sync::Notify, task::JoinHandle, time::MissedTickBehavior};
 
 use crate::executor::{StoreExecutor, WeakStoreExecutor};
 use crate::local_erasure_provision::{signer_material, LOCAL_ERASURE_SIGNER_CREDENTIAL_NAME};
+use crate::resident_service::{
+    keep_resident_keys, ResidentKeysV1, ResidentPathsV1, ResidentServeErrorV1, ResidentSourceV1,
+};
 use crate::Gateway;
 
 /// Write one payload-free line to standard error; the stream's lock is
@@ -148,7 +155,7 @@ fn serve_credentials(
 ) -> Result<(LocalErasureTrustCredentialsV1, SigningKeyMaterial), LocalErasureServeErrorV1> {
     open_exact_credentials(
         inputs.credential_directory,
-        &serve_credential_names(inputs.with_fork_authority),
+        &serve_credential_names(inputs.credential_directory, inputs.with_fork_authority),
         rustix::process::geteuid().as_raw(),
     )
     .ok()
@@ -162,8 +169,9 @@ fn serve_credentials(
     })
 }
 
-/// The sorted credential names of the serve unit's directory.
-fn serve_credential_names(with_fork_authority: bool) -> Vec<&'static str> {
+/// The sorted credential names of the serve unit's directory, which may also
+/// hold the resident keys' credential.
+fn serve_credential_names(directory: &Path, with_fork_authority: bool) -> Vec<&'static str> {
     let alongside: &[&str] = if with_fork_authority {
         &crate::local_fork_authentication::MANAGED_CREDENTIAL_NAMES
     } else {
@@ -173,9 +181,23 @@ fn serve_credential_names(with_fork_authority: bool) -> Vec<&'static str> {
         .iter()
         .chain(alongside)
         .copied()
+        .chain(crate::resident_keys::served_credential_name(directory))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
+}
+
+/// Where this serve's resident keys are, with the last moment of its erasure
+/// bundle.
+fn resident_source(inputs: &LocalErasureServeInputsV1<'_>, bundle: &[u8]) -> ResidentSourceV1 {
+    ResidentSourceV1 {
+        paths: ResidentPathsV1::default(),
+        database: PathBuf::from(inputs.sqlite_path),
+        credential_directory: inputs.credential_directory.to_path_buf(),
+        second_place: None,
+        bundle_expiry: LocalErasureBundleV1::from_canonical_cbor(bundle)
+            .map_or(0, |bundle| bundle.expiry),
+    }
 }
 
 /// The role-2 signer's 32-byte Ed25519 seed credential; a longer
@@ -234,6 +256,7 @@ fn open_bound_store(sqlite_path: &str) -> Result<SqliteStore, LocalErasureServeE
 pub struct LocalErasureServeV1 {
     composition: ErasureCoordinatorCompositionV1,
     driver: Option<LocalErasureDriverV1>,
+    pub(crate) resident: Option<ResidentSourceV1>,
 }
 
 impl LocalErasureServeV1 {
@@ -244,6 +267,7 @@ impl LocalErasureServeV1 {
         Self {
             composition: ErasureCoordinatorCompositionV1::closed(),
             driver: None,
+            resident: None,
         }
     }
 
@@ -281,9 +305,19 @@ impl LocalErasureServeV1 {
                     bundle_signer(&trust.bundle, signer).map(|signer| Self {
                         composition,
                         driver: Some(LocalErasureDriverV1::new(signer)),
+                        resident: Some(resident_source(&inputs, &trust.bundle)),
                     })
                 })
         })
+    }
+
+    /// Name the directory that the resident keys' copy goes to.
+    #[must_use]
+    pub fn naming_second_place(mut self, second_place: Option<&Path>) -> Self {
+        if let Some(source) = self.resident.as_mut() {
+            source.second_place = second_place.map(Path::to_path_buf);
+        }
+        self
     }
 
     /// The composition the erasure host opens with.
@@ -303,6 +337,8 @@ impl LocalErasureServeV1 {
                 announce!("piglor-gateway local erasure startup sweep: {sweep:?}");
                 (driver, sweep)
             }),
+            source: self.resident,
+            keys: None,
         }
     }
 }
@@ -312,9 +348,26 @@ impl LocalErasureServeV1 {
 #[derive(Default)]
 pub struct LocalErasureStartV1 {
     started: Option<(LocalErasureDriverV1, LocalErasureSweepV1)>,
+    source: Option<ResidentSourceV1>,
+    keys: Option<Arc<ResidentKeysV1>>,
 }
 
 impl LocalErasureStartV1 {
+    /// Run the start check of the host's resident keys and give the host its
+    /// key file step. A closed composition and a host without resident keys
+    /// hold none.
+    ///
+    /// # Errors
+    /// Returns the [`ResidentServeErrorV1`] that refuses startup.
+    pub fn hold_resident_keys(
+        mut self,
+        host: &mut ErasureExecutionHostV1,
+    ) -> Result<Self, ResidentServeErrorV1> {
+        let held = self.source.take().map(|source| source.hold(host));
+        self.keys = held.transpose()?.flatten();
+        Ok(self)
+    }
+
     /// The startup sweep outcome, `None` for a closed composition.
     #[must_use]
     pub fn sweep(&self) -> Option<LocalErasureSweepV1> {
@@ -325,12 +378,17 @@ impl LocalErasureStartV1 {
 /// The hook a served erasure admission calls so the driver runs at once
 /// instead of at its next tick.
 #[derive(Clone, Debug)]
-pub struct LocalErasureTriggerV1(Arc<Notify>);
+pub struct LocalErasureTriggerV1(Arc<Notify>, Option<Arc<ResidentKeysV1>>);
 
 impl LocalErasureTriggerV1 {
     /// Report a new erasure admission.
     pub fn admitted(&self) {
         self.0.notify_one();
+    }
+
+    /// The resident keys of the Gateway this trigger is bound to.
+    pub(crate) fn resident_keys(&self) -> Option<&ResidentKeysV1> {
+        self.1.as_deref()
     }
 }
 
@@ -357,13 +415,18 @@ impl LocalErasureDriverTaskV1 {
         Self {
             running: started.started.map(|(driver, _)| {
                 let wake = Arc::new(Notify::new());
-                let task = tokio::spawn(drive(
+                let driving = drive(
                     gateway.store.downgrade(),
                     Arc::new(driver),
                     Arc::clone(&wake),
                     every,
-                ));
-                let trigger = LocalErasureTriggerV1(wake);
+                );
+                let keeping =
+                    keep_resident_keys(started.keys.clone(), gateway.store.downgrade(), every);
+                let task = tokio::spawn(async move {
+                    tokio::join!(driving, keeping);
+                });
+                let trigger = LocalErasureTriggerV1(wake, started.keys);
                 gateway.bind_local_erasure_trigger(trigger.clone());
                 (trigger, task)
             }),
