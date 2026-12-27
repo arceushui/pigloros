@@ -219,6 +219,10 @@ def restore(checking_key: str, answers: list, code: int) -> str:
 def switching_on() -> None:
     start_gateway()
     stop_gateway()
+    check("all of /" in keys("show-second-place", DATABASE, "/", code=1), "/ was taken")
+    check("can't reach" in keys("show-second-place", DATABASE, "//home", code=1), "/home was taken")
+    missing = keys("switch-on", f"{STATE}/absent.db", code=1)
+    check("There is no database" in missing and not exists(NEW), "a wrong database path went on")
     refused = keys("switch-on", DATABASE, code=80)
     check("the database has no erasure identity" in refused, "no reason for the refusal")
     check(not any(map(exists, (KEY_FILE, FINAL, NEW, OLD, NOTE))), "a refusal left something")
@@ -238,6 +242,50 @@ def switching_on() -> None:
     check(not exists(NEW) and not exists(OLD), "a temporary credential is left")
 
 
+def stopped_before_step_3() -> None:
+    """The new credential and the note still have their temporary names."""
+    final = digest(FINAL)
+    root("mv", FINAL, NEW)
+    root("mv", NOTE, f"{NOTE}.new")
+
+    # One that doesn't open is removed only on the operator's word. The key
+    # file is healthy, so agreeing that it is unreadable is refused.
+    root("cp", NEW, f"{NEW}.kept")
+    root("bash", "-c", 'echo garbage >"$1"', "break", NEW)
+    command = ("start-again-without-old-file", DATABASE)
+    check("--new-credential-is-lost" in keys(*command, code=1), "the script went on")
+    check(exists(NEW), "a credential was removed unasked")
+    root("mv", f"{NEW}.kept", NEW)
+
+    finished = keys(*command, code=81)
+    check("An earlier run was finished" in finished, "the earlier run wasn't named")
+    check(exists(FINAL) and not exists(NEW) and not exists(OLD), "step 3 didn't run")
+    check(exists(KEY_FILE) and digest(FINAL) == final, "finishing lost the key or its file")
+    check(root("cat", NOTE, capture_output=True, text=True).stdout == "host\n", "wrong note")
+    check("The key file was read." in keys("status"), "status didn't read the key file")
+
+    # With the present credential in place, a lost new one is made again.
+    before = (digest(KEY_FILE), digest(FINAL))
+    root("bash", "-c", 'echo garbage >"$1"', "break", NEW)
+    keys("--new-credential-is-lost", *command, "unreadable", code=80)
+    check(not exists(NEW) and not exists(OLD), "a refusal left a credential")
+    check(before == (digest(KEY_FILE), digest(FINAL)), "a refusal changed something")
+
+
+def one_command_at_a_time() -> None:
+    lock = f"/run/{UNIT}/lock"
+    busy = subprocess.run(
+        ["sudo", "flock", lock, SCRIPT, "confirm-database", DATABASE],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT,
+    )
+    check(busy.returncode == 1, f"a second command exited {busy.returncode}")
+    check("Another resident key command is running." in busy.stderr, "the lock wasn't named")
+    root("flock", lock, SCRIPT, "status")
+
+
 def while_the_town_runs() -> None:
     start_gateway()
     status = keys("status")
@@ -246,6 +294,8 @@ def while_the_town_runs() -> None:
     refused = keys("start-again-without-old-file", DATABASE, code=1)
     check("Stop the Gateway first" in refused, "a running Gateway wasn't refused")
     check(not exists(NEW), "a credential was made while the Gateway ran")
+    refused = keys("confirm-database", DATABASE, code=1)
+    check("Stop the Gateway first" in refused, "a running Gateway wasn't refused")
     active = subprocess.run(["systemctl", "is-active", "--quiet", "piglor-gateway.service"])
     check(active.returncode == 0 and exists("/run/pigloros"), "status disturbed the Gateway")
     stop_gateway()
@@ -350,6 +400,8 @@ def main() -> None:
         private_key = ""
         try:
             switching_on()
+            stopped_before_step_3()
+            one_command_at_a_time()
             while_the_town_runs()
             private_key = backing_up(gateway, sealer, work)
             restoring(sealer, private_key)

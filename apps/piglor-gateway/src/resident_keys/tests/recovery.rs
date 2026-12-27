@@ -17,7 +17,7 @@ const OTHER: [u8; 32] = [0x77; 32];
 const UNCHANGED: &str = "\nNothing was changed.";
 const TYPE_IT: &str = "Type the private recovery key (spaces don't matter): ";
 const AFTER: &str = "After starting the Gateway, note the new receipt and back up the database.";
-const NEEDS_NEW_KEY: &str = "The key file is missing, or this host's credential doesn't open it. Run start-again-without-old-file, which makes a new file key.";
+const NEEDS_NEW_KEY: &str = "The key file is missing or can't be read. The state directory has to belong to the service user with mode 0700, and the key file and its lock file with mode 0600. If they do, this host's credential doesn't open the key file: run start-again-without-old-file, which makes a new file key.";
 const NOTHING_TO_AGREE: &str =
     "There is nothing to agree to: run this again without an agreement at the end.";
 const UNREADABLE_LOSS: &str = "The key file that is there can't be opened. If it is replaced, any keys of rooms without a backup that are only in it are lost, and their number isn't known. To accept that, run this again with unreadable at the end.";
@@ -339,7 +339,7 @@ fn lost_rows_that_cannot_be_recorded_are_recorded_by_another_run() -> TestResult
         fixture.refused(&["start-again", &database])?,
         (
             1,
-            "The new key file is written, but the database couldn't record the keys that it lacks, so the next start is refused for lost keys. Check the database, then run start-again, which records them.".to_owned()
+            "The new key file is written, but the database couldn't record the keys that it lacks, so the next start is refused for lost keys. Check the database, then run this command again. If the next start is still refused for lost keys, run start-again, which records them.".to_owned()
         )
     );
     assert_eq!(
