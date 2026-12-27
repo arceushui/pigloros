@@ -800,6 +800,10 @@ receipt or projection, an export page or member body, a Timeline Projection, and
    mechanism and only a precedent for rule 3: the Gateway never sends it, and a client must not
    wait for it.
 
+As an exception to rules 2 and 3, a client may keep, for each thing the person made, its kind, id,
+revision, time and mark, also after an erasure; it may also keep the person's own unsettled
+requests, which get no exception after an erasure: it drops them with the copies of rule 3.
+
 ## Problems
 
 Every failure body has `type` (`urn:pigloros:gateway:v1:problem:<code>`), `title`, `status`,
