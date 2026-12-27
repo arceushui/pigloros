@@ -92,16 +92,17 @@ impl SinkSetupV1 {
 
 /// A duplicate of standard error, so a stuck write holds no lock that
 /// another writer of standard error needs.
-#[cfg(unix)]
 fn stderr_copy() -> io::Result<Box<dyn Write + Send>> {
-    use std::os::fd::AsFd as _;
-    let copy = io::stderr().as_fd().try_clone_to_owned();
-    copy.map(|copy| -> Box<dyn Write + Send> { Box::new(fs::File::from(copy)) })
-}
-
-#[cfg(not(unix))]
-fn stderr_copy() -> io::Result<Box<dyn Write + Send>> {
-    Ok(Box::new(io::stderr()))
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd as _;
+        let copy = io::stderr().as_fd().try_clone_to_owned();
+        copy.map(|copy| -> Box<dyn Write + Send> { Box::new(fs::File::from(copy)) })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(Box::new(io::stderr()))
+    }
 }
 
 pub(super) fn spawn_thread(work: Box<dyn FnOnce() + Send>) -> io::Result<()> {

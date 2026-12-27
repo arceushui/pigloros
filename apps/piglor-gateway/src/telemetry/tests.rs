@@ -918,24 +918,27 @@ fn a_panic_under_running_sinks_only_queues_its_line() -> TestResult {
 }
 
 #[test]
-fn a_panic_that_ends_the_process_still_writes_its_line() -> TestResult {
+fn a_panic_that_ends_the_process_still_writes_its_lines() -> TestResult {
     let child = std::env::var_os(PANIC_CHILD).is_some();
     if child {
         install_panic_hook();
         let directory = tempfile::tempdir()?;
         let file = directory.path().join("metrics");
         let log = SinkSetupV1::served().log;
-        let _sinks = start(
-            &TelemetryV1::default(),
-            setup(log, &file, (8, spawn_thread)),
-        );
-        // The unwinding drops the sinks, which writes the queued line.
+        let telemetry = TelemetryV1::default();
+        let _sinks = start(&telemetry, setup(log, &file, (8, spawn_thread)));
+        telemetry.task(TaskV1::Shutdown, TaskStateV1::Failed, 0);
+        // The unwinding drops the sinks, which writes the queued lines.
         assert!(!child, "panic-canary");
     }
-    let output = in_child("a_panic_that_ends_the_process_still_writes_its_line")?;
+    let output = in_child("a_panic_that_ends_the_process_still_writes_its_lines")?;
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(stderr, "piglor-gateway v=1 event=panic\n");
+    assert_eq!(
+        stderr,
+        "piglor-gateway v=1 event=task task=shutdown state=failed count=0\n\
+         piglor-gateway v=1 event=panic\n"
+    );
     Ok(())
 }
 
