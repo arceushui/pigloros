@@ -36,8 +36,12 @@ impl Listeners {
     /// # Errors
     /// Fails unless both loopback addresses can be bound.
     pub(crate) async fn bind(port: u16) -> io::Result<Self> {
-        let ipv4 = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
-        let port = ipv4.local_addr()?.port();
+        let (ipv4, port) = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+            .await
+            .and_then(|ipv4| {
+                let local = ipv4.local_addr();
+                local.map(|local| (ipv4, local.port()))
+            })?;
         let ipv6 = TcpListener::bind((Ipv6Addr::LOCALHOST, port)).await?;
         Ok(Self { ipv4, ipv6, port })
     }
@@ -225,7 +229,8 @@ fn plain_target(request: &Request) -> bool {
 fn too_large(headers: &HeaderMap) -> bool {
     headers
         .get(header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok()?.parse::<usize>().ok())
+        .and_then(|value| value.to_str().ok())
+        .and_then(|length| length.parse::<usize>().ok())
         .is_some_and(|length| length > MAX_BODY_BYTES)
 }
 

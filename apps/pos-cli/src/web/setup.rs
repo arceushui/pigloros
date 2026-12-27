@@ -115,11 +115,14 @@ pub(crate) fn write_setup_files(
         operations: &manifest.operations,
         governance_record_id: Ulid::generate().to_string(),
         consent,
-    })?;
+    });
     let bodies = format!("schema_version = 1\nbodies = [\"{}\"]\n", Ulid::generate());
-    write_private(&directory.join("local-principal.toml"), &document)?;
-    write_private(&directory.join("world-bodies.toml"), &bodies)?;
-    write_private(&directory.join("person-id.txt"), &format!("{person}\n"))
+    let person_line = format!("{person}\n");
+    document
+        .map_err(Box::<dyn Error>::from)
+        .and_then(|document| write_private(&directory.join("local-principal.toml"), &document))
+        .and_then(|()| write_private(&directory.join("world-bodies.toml"), &bodies))
+        .and_then(|()| write_private(&directory.join("person-id.txt"), &person_line))
 }
 
 fn write_private(path: &Path, text: &str) -> Result<(), Box<dyn Error>> {

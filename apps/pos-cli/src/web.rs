@@ -101,19 +101,20 @@ fn serve(args: &[String]) -> Result<(), Box<dyn Error>> {
     }
     let client = ClientFolder::load(folder)?;
     describe(&client);
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?;
-    runtime
-        .block_on(async {
-            let listeners = server::Listeners::bind(port).await?;
-            output_stdout!(
-                "listening on http://localhost:{}/ and passing /v1 and /health to {gateway}",
-                listeners.port()
-            );
-            let gateway = proxy::Gateway::new(gateway, ANSWER_TIMEOUT);
-            let app = server::site_router(Router::new(), listeners.port(), client, gateway);
-            listeners.serve(app).await
+        .build()
+        .and_then(|runtime| {
+            runtime.block_on(async {
+                let listeners = server::Listeners::bind(port).await?;
+                output_stdout!(
+                    "listening on http://localhost:{}/ and passing /v1 and /health to {gateway}",
+                    listeners.port()
+                );
+                let gateway = proxy::Gateway::new(gateway, ANSWER_TIMEOUT);
+                let app = server::site_router(Router::new(), listeners.port(), client, gateway);
+                listeners.serve(app).await
+            })
         })
         .map_err(Into::into)
 }

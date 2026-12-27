@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
-    fs,
+    fs, io,
     path::Path,
 };
 
@@ -164,16 +164,27 @@ fn refuse_unlisted(
     prefix: &str,
     listed: &BTreeSet<&str>,
 ) -> Result<(), Box<dyn Error>> {
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
-        let kind = entry.file_type()?;
+    let entries = fs::read_dir(directory)
+        .and_then(|entries| {
+            entries
+                .map(|entry| {
+                    entry.and_then(|entry| {
+                        entry
+                            .file_type()
+                            .map(|kind| (entry.file_name(), entry.path(), kind))
+                    })
+                })
+                .collect::<io::Result<Vec<_>>>()
+        })
+        .map_err(|error| format!("{}: {error}", directory.display()))?;
+    for (file_name, path, kind) in entries {
+        let name = format!("{prefix}{}", file_name.to_string_lossy());
         if kind.is_dir() {
             let below = format!("{name}/");
             if !listed.iter().any(|path| path.starts_with(&below)) {
                 return Err(format!("the folder {name:?} holds no listed file").into());
             }
-            refuse_unlisted(&entry.path(), &below, listed)?;
+            refuse_unlisted(&path, &below, listed)?;
         } else if name != MANIFEST_NAME && !listed.contains(name.as_str()) {
             return Err(format!("{name:?} is not listed in the manifest").into());
         } else if !kind.is_file() {
@@ -202,8 +213,8 @@ pub(crate) fn read_plain_file(path: &Path, limit: u64) -> Result<Vec<u8>, Box<dy
 
 fn read_listed(root: &Path, file: &ListedFile) -> Result<(String, ClientFile), Box<dyn Error>> {
     let bytes = read_plain_file(&root.join(&file.path), file.size)?;
-    let size = u64::try_from(bytes.len())?;
-    if size != file.size || blake3::hash(&bytes).to_hex().as_str() != file.blake3 {
+    let complete = u64::try_from(bytes.len()).ok() == Some(file.size);
+    if !complete || blake3::hash(&bytes).to_hex().as_str() != file.blake3 {
         return Err(format!("{:?} does not match the manifest", file.path).into());
     }
     let client_file = ClientFile {

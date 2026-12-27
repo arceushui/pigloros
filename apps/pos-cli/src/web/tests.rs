@@ -141,7 +141,11 @@ fn each_file_is_served_with_the_type_of_its_extension() -> TestResult {
 #[test]
 fn a_missing_extra_or_changed_file_stops_the_load() -> TestResult {
     type Change = fn(&Path) -> std::io::Result<()>;
-    let cases: [(Change, &str); 5] = [
+    let cases: [(Change, &str); 6] = [
+        (
+            |folder| fs::write(folder.join("assets/extra.css"), b"x"),
+            "\"assets/extra.css\" is not listed",
+        ),
         (|folder| fs::remove_file(folder.join("app.js")), "app.js: "),
         (
             |folder| fs::write(folder.join("extra.txt"), b"x"),
@@ -165,6 +169,23 @@ fn a_missing_extra_or_changed_file_stops_the_load() -> TestResult {
         change(&folder)?;
         let error = refusal(&folder);
         assert!(error.contains(expected), "{expected}: {error}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn what_cannot_be_read_stops_the_load() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mode = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    for (name, restored) in [("app.js", 0o644), ("assets", 0o755)] {
+        let (_directory, folder) = client_folder()?;
+        mode(&folder.join(name), 0o000)?;
+        let error = refusal(&folder);
+        mode(&folder.join(name), restored)?;
+        assert!(error.contains(name), "{name}: {error}");
+        assert!(error.contains("denied"), "{name}: {error}");
     }
     Ok(())
 }
@@ -507,7 +528,7 @@ fn a_command_that_is_not_complete_prints_the_usage() -> TestResult {
 }
 
 #[test]
-fn serving_needs_a_port_a_loopback_gateway_and_a_checked_folder() -> TestResult {
+fn each_command_needs_usable_flags_and_a_checked_folder() -> TestResult {
     let (directory, folder) = client_folder()?;
     let folder = text(&folder)?;
     let absent = directory.path().join("absent");
@@ -519,6 +540,15 @@ fn serving_needs_a_port_a_loopback_gateway_and_a_checked_folder() -> TestResult 
             "takes a loopback address",
         ),
         (&[text(&absent)?], "is not a directory"),
+        (
+            &["check", text(&absent)?, "--setup", "x"],
+            "is not a directory",
+        ),
+        (
+            &["setup-files", text(&absent)?, "--out", "x"],
+            "is not a directory",
+        ),
+        (&["check", folder, "--setup", text(&absent)?], "absent: "),
     ] {
         let error = run(args).err().ok_or("it served")?;
         assert!(error.contains(expected), "{args:?}: {error}");
