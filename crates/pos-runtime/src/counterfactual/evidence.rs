@@ -358,8 +358,8 @@ impl<'a> ForkEvidenceReadV1<'a> {
     /// Make one bounded store read; `true` once nothing is left to read.
     ///
     /// # Errors
-    /// Returns `Read`, `Mismatch`, or `DeclaredInputLimit`; after any of them
-    /// the reader only returns `Incomplete`.
+    /// Returns `Read`, `Mismatch`, `DeclaredInputLimit`, or `Erased`; after
+    /// any of them the reader only returns `Incomplete`.
     pub fn step<P>(&mut self, ports: &P) -> Result<bool, CounterfactualEvidenceErrorV1>
     where
         P: ?Sized
@@ -415,8 +415,8 @@ impl<'a> ForkEvidenceReadV1<'a> {
     /// Fork has been read. No dependency node is read.
     ///
     /// # Errors
-    /// Returns `Read` or `Mismatch`; after either the reader only returns
-    /// `Incomplete`.
+    /// Returns `Read`, `Mismatch`, or `Erased`; after any of them the reader
+    /// only returns `Incomplete`.
     pub fn step_events<P: ?Sized + CounterfactualEventReadPortV1>(
         &mut self,
         ports: &P,

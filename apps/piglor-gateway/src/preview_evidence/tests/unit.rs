@@ -2,10 +2,12 @@
 
 use pos_core::{
     ConsentAuthorityErrorV1, CounterfactualStoreErrorV1, EntityId, ErasureHostErrorV1, EventId,
-    Kind,
+    Kind, RecordedDependencyClassV1, Seq, TimelineId,
 };
 use pos_runtime::counterfactual::{
-    evidence::{CounterfactualEvidenceErrorV1, EvidenceKnowledgeV1},
+    evidence::{
+        CounterfactualEvidenceErrorV1, EvidenceInputV1, EvidenceKnowledgeV1, EvidenceReactionV1,
+    },
     suffix::CounterfactualSuffixErrorV1,
 };
 use pos_runtime::{RoomCorrelationIdV1, ScenarioRoomDescriptorV1};
@@ -21,7 +23,7 @@ use super::super::{
     provenance::{evidence_digest, generations_digest, ForkLineV1},
     read::society_of,
     rebuild_failure,
-    render::{hex, knowledge_json, page_of},
+    render::{hex, knowledge_json, page_of, reaction_json},
     values_failure, EvidenceErrorV1,
 };
 use super::lab::{room_input, society_registry, TestResult};
@@ -50,6 +52,37 @@ fn refusal(error: &EvidenceErrorV1) -> String {
         _ => "other",
     }
     .to_owned()
+}
+
+/// Each dependency class has its name, and an `other` input no digest.
+#[test]
+fn an_other_input_names_its_class() {
+    use RecordedDependencyClassV1 as Class;
+    let classes = [
+        (Class::ExogenousFrozen, "exogenous-frozen"),
+        (Class::InterventionAssigned, "intervention-assigned"),
+        (Class::EndogenousRecomputed, "endogenous-recomputed"),
+        (Class::FixedPolicy, "fixed-policy"),
+        (Class::PresentationOnly, "presentation-only"),
+    ];
+    let reaction = EvidenceReactionV1 {
+        seq: Seq::from_u64(1),
+        tick: 1,
+        event_id: EventId::new(),
+        entity_id: EntityId::new(),
+        event_type: Kind::new("society.signal"),
+        inputs_total: classes.len(),
+        inputs: classes
+            .iter()
+            .map(|(class, _)| EvidenceInputV1::Other { class: *class })
+            .collect(),
+    };
+    let shown = reaction_json(0, TimelineId::new(), &reaction);
+    let expected: Vec<_> = classes
+        .iter()
+        .map(|(_, name)| json!({"kind": "other", "class": name}))
+        .collect();
+    assert_eq!(shown["inputs"], json!(expected));
 }
 
 #[test]

@@ -421,7 +421,8 @@ of the evidence; it is read from the preview, Preference and OptionSpec routes.
   Tick, and the last 8 of its `changes_total` changes, without `rationale`. Only `basis: derived`
   is sent; `recorded` is held for a later design, with its four members null. It is empty, and
   listed in `availability` as `unavailable`, when the installed Drivers are not those of the run,
-  or when an entry would name more than 32 Event types: no list is ever cut.
+  when an entry would name more than 32 Event types in `writes` or `reads`, or when the room does
+  not name exactly one `society` participant: no list is ever cut.
 - **Plugins.** `release_digest` is null for a bundled Plugin. `capability_set_hash` and
   `may_write` say what a Plugin may write, not which code ran; both are null for every Plugin when
   the installed composition is not the room revision's. `trust_state` is today's.
@@ -435,15 +436,24 @@ of the evidence; it is read from the preview, Preference and OptionSpec routes.
   | A consent revoked or invalid: the preview's, with `ensemble_id` also both of the ensemble's | `403 revoked` or `403 consent-invalid` |
   | Preview not committed, or failed | `409 preview-not-ready`, retryable only while it may still commit |
   | With `ensemble_id`, the parent Timeline, a Fork Timeline or the request content erased | `410 deleted`, before consent is checked |
-  | A Preference or OptionSpec revision erased, or without `ensemble_id` the factual Timeline | `200` with `replay_claim: unverifiable-artifacts-missing`; without `ensemble_id`, `reactions` listed in `availability` as `deleted` |
+  | A Preference or OptionSpec revision erased, or without `ensemble_id` the factual Timeline | `200`; `claims.replay_claim` weakens to `unverifiable-artifacts-missing`, unless it is already `incompatible-profile`; with `ensemble_id` each Fork keeps its own `replay_claim`, `reactions` and `knowledge`; without it, `reactions` listed in `availability` as `deleted` |
   | The EPF1 is not installed: the ensemble's, or without `ensemble_id` the preview's | `200`; `replay_claim: incompatible-profile`, with `ensemble_id` for every Fork too; `execution_profile.state: unavailable` with `reason: not-installed`; with `ensemble_id`, `reactions` and `knowledge` empty and `unavailable` |
-  | With `ensemble_id`, the EPF1 installed but the host's other plan bindings (trust policy, classification bundle, failure policy, fixed policies and the like) derive another plan than a Fork's | `200`; `replay_claim: incompatible-profile` for the claim and every Fork; `execution_profile.state: installed`; `reactions` and `knowledge` empty and `unavailable` |
+  | With `ensemble_id`, the EPF1 installed but the host's other plan bindings (trust policy, classification bundle, scheduler, numeric profile, budgets, failure policy, fixed policies) do not derive a complete Fork's stored plan | `200`; `replay_claim: incompatible-profile` for the claim and every Fork; `execution_profile.state: installed`; `reactions` and `knowledge` empty and `unavailable`. A changed Plugin composition, Driver target or subscription is not this case: it withholds `knowledge` only. A changed `unknown_edge_policy` or target-schema map withholds nothing |
   | A Fork still running; or every Fork ended and none complete | `409 counterfactual-incomplete`, retryable only while one runs |
   | Every Fork ended and some complete | `200` with the complete ones; the others have `included: false` |
   | A Fork with more declared inputs than `evidence_declared_inputs` | `409 resource-limit-exceeded`, not retryable |
   | The read passes five seconds | `504 temporarily-unavailable`, retryable |
+  | The store cannot be read now | `503 temporarily-unavailable`, retryable |
+  | A stored record is damaged | `500 internal-safe-failure`, not retryable |
 
-  A degraded answer never says `exact`. `claims.replay_claim` covers every Fork, shown or not.
+  A degraded answer never says `exact`. `claims.replay_claim` is the weakest of three: the
+  ensemble's claim, which covers every Fork, shown or not; the preview's, which is `exact`, or
+  `unverifiable-artifacts-missing` when one of its inputs is erased; and `incompatible-profile`
+  when this server cannot check it. Without an ensemble only the last two count. When two rows
+  above apply, `replay_claim` follows this rule, and `availability` gives `unauthorized` or
+  `deleted` before `unavailable`. Before it answers, the read checks the grants, consent, the Fork
+  generations and the redaction generation again; an Event-read grant that covers the Forks at
+  only one of the two checks counts as none.
   Calibration and uncertainty are `unavailable` until something measures them.
 - **Pages.** `cursor` pages `reactions` by Fork ordinal, then `seq`; a page ends at 1,024
   reactions, before 1 MiB or at the end of a Fork. `knowledge_cursor` pages `knowledge` by Fork
@@ -452,8 +462,10 @@ of the evidence; it is read from the preview, Preference and OptionSpec routes.
   list asked for without its cursor starts at its first page. A cursor is opaque; one this server
   could not have written, or with a number out of range, is `400 invalid-request`. A cursor binds the preview, the ensemble, a hash of every Fork
   generation and the redaction generation. A changed Fork generation is
-  `409 mixed-fork-generation`, a changed redaction generation `409 append-conflict`, and a cursor
-  of another resource, or sent in the other cursor's parameter, `400 invalid-request`.
+  `409 mixed-fork-generation`, a changed redaction generation `409 append-conflict`. Both also
+  hold without a cursor, when the change falls between the two checks, and a Fork whose stored
+  generation is not the one its ensemble recorded is `409 mixed-fork-generation` on any page. A
+  cursor of another resource, or sent in the other cursor's parameter, is `400 invalid-request`.
 - Evidence is built on every read and stored nowhere. A client does not keep it (see
   [Client cache](#client-cache)).
 
