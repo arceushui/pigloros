@@ -932,8 +932,23 @@
               }
             }
           },
+          "401": {
+            "description": "`unauthenticated`: no Basic credential, or one that matches no active pairing.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
           "403": {
-            "description": "`origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
+            "description": "`unauthorized` (the pairing or its consent does not permit the location, or the paired person does not own the Timeline) or `deleted` (the person's own Timeline is frozen for erasure); neither records anything. Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
