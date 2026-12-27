@@ -329,8 +329,12 @@ no route creates an Actuation.
   all answer the same `404 not-found-or-unavailable`. The preview's consent is checked next, and a
   revoked one is `403 revoked`, also for an exact retry. One store command then answers, in
   order, `403 deleted` for an erased factual Timeline, the exact retry (`200`),
-  `409 idempotency-conflict`, `409 append-conflict`, the per-minute quota and the Timeline
-  ceilings (`429`), the ActionApprover (`422 approval-rejected`) and the commit (`201`).
+  `409 idempotency-conflict`, `409 append-conflict`, `409 incompatible-profile` for a live
+  profile the current trust policy refuses, the per-minute quota and the Timeline ceilings
+  (`429`), the ActionApprover (`422 approval-rejected`) and the commit (`201`). A refused live
+  profile records nothing: no factual Timeline, no Event and no quota count. A stale
+  `observed_seq` of a recorded factual Timeline is answered by the commit, so it gets the
+  refusal too.
 - **The release composition.** The release composition installs a World composition only when it
   was started with `--allow-positive-registration` over an installed live profile; otherwise every
   authorized, well-formed request is `409 incompatible-profile` (`retryable: false`). Every answer
@@ -971,7 +975,10 @@ window is enforced by the Gateway contract checks in CI.
    `--allow-positive-registration` over an installed live profile. Otherwise fresh Decision Preview
    requests return `409 incompatible-profile` in both modes, as does every authorized,
    well-formed simulated action. A fresh Fork or ensemble request is `409 incompatible-profile`
-   either way.
+   either way. An action is admitted under the Gateway's live profile, which its request does not
+   name: on a Gateway that registered, a fresh `submitAction` or `submitSimulatedAction` is
+   `409 incompatible-profile` while the current trust policy refuses that profile, and an exact
+   retry of an accepted action still answers its stored result.
 4. **Unknown members are handled as each schema declares.** An open request object (no
    `additionalProperties: false`) ignores unknown members; a closed one rejects them. A
    schema-less value such as `EventView.payload` is preserved verbatim. Response schemas are
@@ -1011,7 +1018,8 @@ URL, and the description's revision label is not part of the wire contract. The 
 `unsupported-version-legacy-event-type`, `scenario-room-unsupported-schema-version`,
 `decision-preview-incompatible-profile`, `decision-preview-profile-not-installed`,
 `draft-replay-incompatible-profile`, `preference-unsupported-schema-version`,
-`simulated-action-incompatible-profile`, `simulated-action-unsupported-version` and
+`simulated-action-incompatible-profile`, `simulated-action-unsupported-version`,
+`action-live-profile-refused`, `simulated-action-live-profile-refused` and
 `compatible-unknown-optional-member-ignored` are the negotiation and unknown-member cases.
 
 ## Changing the contract

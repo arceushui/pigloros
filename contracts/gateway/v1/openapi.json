@@ -688,7 +688,7 @@
             }
           },
           "409": {
-            "description": "`idempotency-conflict` or `append-conflict`.",
+            "description": "`idempotency-conflict`, `append-conflict` or `incompatible-profile`: the Gateway registered the action under its live profile and the current trust policy refuses that profile for a fresh action. An exact retry of an accepted action still answers its stored result.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -2743,7 +2743,7 @@
         "tags": [
           "simulated-action"
         ],
-        "description": "Submit one typed simulated ProposedAction to the preview's factual Timeline under the `world.action.v1.submit` grant: Principal decision, host-owned ActionApprover, then an atomic commit. It mutates simulation state only; no Actuation. It answers synchronously with the committed receipt, not a 202 admission. The answers come in this order: `401` on a host without a Local Principal; the request is decoded (`413`, `415`, `400`, `400 unsupported-version` for another `world.action` version); the payload structure is checked (`422 admission-rejected`); the Principal decision (`401`, `403`, `429` once the denial-record bound is reached, `503`); the host's World composition (`409 incompatible-profile` when none is installed, `503` while receipt maintenance holds action admission); the in-flight quota (`429`); the preview, which must be the acting entity's own and `committed` (`404`); the preview's consent (`403 revoked`); then one store command that answers the factual Timeline's state (`403 deleted`), an exact retry (`200`), `idempotency-conflict` or `append-conflict` (`409`), the per-minute quota and the Timeline ceilings (`429`), the approver (`422 approval-rejected`) and the commit (`201`). An indeterminate commit is a retryable `503` that the same key resolves. The receipt's `next_cursor` continues `listEvents` after the Event; the Projection that contains the Event is read at `at_seq` = `seq`.",
+        "description": "Submit one typed simulated ProposedAction to the preview's factual Timeline under the `world.action.v1.submit` grant: Principal decision, host-owned ActionApprover, then an atomic commit. It mutates simulation state only; no Actuation. It answers synchronously with the committed receipt, not a 202 admission. The answers come in this order: `401` on a host without a Local Principal; the request is decoded (`413`, `415`, `400`, `400 unsupported-version` for another `world.action` version); the payload structure is checked (`422 admission-rejected`); the Principal decision (`401`, `403`, `429` once the denial-record bound is reached, `503`); the host's World composition (`409 incompatible-profile` when none is installed, `503` while receipt maintenance holds action admission); the in-flight quota (`429`); the preview, which must be the acting entity's own and `committed` (`404`); the preview's consent (`403 revoked`); then one store command that answers the factual Timeline's state (`403 deleted`), an exact retry (`200`), `idempotency-conflict` or `append-conflict` (`409`), a live profile the current trust policy refuses (`409 incompatible-profile`), the per-minute quota and the Timeline ceilings (`429`), the approver (`422 approval-rejected`) and the commit (`201`). An indeterminate commit is a retryable `503` that the same key resolves. The receipt's `next_cursor` continues `listEvents` after the Event; the Projection that contains the Event is read at `at_seq` = `seq`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/PreviewId"
@@ -2839,7 +2839,7 @@
             }
           },
           "409": {
-            "description": "`idempotency-conflict`, `append-conflict` or `incompatible-profile`: the host has no World composition installed; the release composition installs one only when it was started with `--allow-positive-registration` over an installed live profile.",
+            "description": "`idempotency-conflict`, `append-conflict` or `incompatible-profile`: the host has no World composition installed (the release composition installs one only when it was started with `--allow-positive-registration` over an installed live profile), or the current trust policy refuses that live profile for a fresh action.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"

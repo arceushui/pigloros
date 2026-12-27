@@ -2012,6 +2012,10 @@ pub enum GatewayError {
     /// current at its admission serialization point.
     #[error("action observation is stale")]
     ActionObservationStale,
+    /// The current trust policy refuses the live execution profile a fresh
+    /// action needs; no approver ran and nothing was committed.
+    #[error("the current trust policy refuses the live execution profile")]
+    IncompatibleProfile,
     /// Requested poll page is outside the Gateway bounds.
     #[error("event poll limit must be between 1 and {maximum}")]
     InvalidPageLimit { maximum: usize },
@@ -2295,6 +2299,7 @@ fn action_command_error(error: executor::ActionCommandError, maximum: u64) -> Ga
         executor::ActionCommandError::Executor(error) => error.into(),
         executor::ActionCommandError::Authorization(error) => map_authorization_error(&error),
         executor::ActionCommandError::Admission(error) => human_admission_failure(error, maximum),
+        executor::ActionCommandError::LiveRowRefused => GatewayError::IncompatibleProfile,
         #[cfg(test)]
         executor::ActionCommandError::AdmissionUnavailable => {
             GatewayError::ActionAuthorizationUnavailable
@@ -3921,12 +3926,14 @@ impl Gateway {
     /// recovers the retained receipt of an exact retry without approval or
     /// approves the action and commits it through the admitted-batch port.
     /// The approval stays tentative until that commit, and only the committed
-    /// receipt is returned. A rejected action is never retried.
+    /// receipt is returned. A rejected action is never retried. While the
+    /// current trust policy refuses the live profile the action is registered
+    /// under, only an exact retry is answered.
     ///
     /// # Errors
     /// Returns a stable, non-enumerating ID, authorization, domain,
-    /// staleness, idempotency-conflict, budget, or store error. No error
-    /// commits an Event.
+    /// staleness, idempotency-conflict, incompatible-profile, budget, or store
+    /// error. No error commits an Event.
     pub async fn submit_human_action(
         &self,
         request: HumanActionRequest<'_>,
@@ -3981,6 +3988,7 @@ impl Gateway {
         if !self.action_readiness.admission_ready() {
             return Err(executor::ActionCommandError::unavailable());
         }
+        let live_refused = self.submit_action_row_refused().await;
         self.store
             .admit_action(
                 timeline,
@@ -3990,7 +3998,8 @@ impl Gateway {
                     Arc::clone(authorization),
                     decision,
                     self.bus.clone(),
-                ),
+                )
+                .with_live_refused(live_refused),
                 executor::ActionAttemptRequest::new(
                     request.idempotency_key,
                     request.observed_through,

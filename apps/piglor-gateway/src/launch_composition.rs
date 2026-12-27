@@ -5,6 +5,9 @@
 //! policy. A refusal never fails the composition: the Gateway holds it,
 //! answers it through [`Gateway::registration_active`] and reports it to the
 //! operator.
+//!
+//! An action route the composition registers admits a fresh action only while
+//! the live profile passes that request's own trust policy read.
 
 use std::{io, sync::Arc};
 
@@ -59,11 +62,59 @@ pub(crate) enum RegistrationInactiveV1 {
 /// The registration result one Gateway holds. A Gateway whose composition
 /// registered nothing was not allowed to.
 #[derive(Clone)]
-pub(crate) struct LaunchRegistrationV1(Arc<Result<(), RegistrationInactiveV1>>);
+pub(crate) struct LaunchRegistrationV1 {
+    result: Arc<Result<(), RegistrationInactiveV1>>,
+    /// The live row a fresh `submitAction` must pass, where the composition
+    /// registered the action entry.
+    action_row: Option<LiveRowV1>,
+    /// The live row a fresh `submitSimulatedAction` must pass, where the
+    /// composition composed the World catalogue.
+    simulated_row: Option<LiveRowV1>,
+}
+
+impl LaunchRegistrationV1 {
+    /// `result` with no route gated.
+    fn holding(result: Result<(), RegistrationInactiveV1>) -> Self {
+        Self {
+            result: Arc::new(result),
+            action_row: None,
+            simulated_row: None,
+        }
+    }
+}
 
 impl Default for LaunchRegistrationV1 {
     fn default() -> Self {
-        Self(Arc::new(Err(RegistrationInactiveV1::NotAllowed)))
+        Self::holding(Err(RegistrationInactiveV1::NotAllowed))
+    }
+}
+
+/// The live profile as the installed-profile port answers it.
+#[derive(Clone)]
+struct LiveRowV1 {
+    installed: Arc<dyn InstalledProfilesV1>,
+    profile_id: Arc<str>,
+}
+
+impl LiveRowV1 {
+    /// Whether the current trust policy refuses the row, in one read on a
+    /// blocking thread; a read that fails refuses.
+    async fn refuses(self) -> bool {
+        !tokio::task::spawn_blocking(move || {
+            self.installed
+                .installed_epf1(&self.profile_id)
+                .is_some_and(|(_, _, live_passed, _)| live_passed)
+        })
+        .await
+        .unwrap_or_default()
+    }
+}
+
+/// Whether `row` refuses a fresh action; a route without one is never refused.
+async fn refused_by(row: Option<LiveRowV1>) -> bool {
+    match row {
+        Some(row) => row.refuses().await,
+        None => false,
     }
 }
 
@@ -122,11 +173,22 @@ impl Gateway {
     /// Whether every entry of the launch composition registered when this
     /// Gateway was composed.
     ///
-    /// A request is served under it only while the live profile also passes
-    /// that request's own trust policy read.
+    /// A fresh request is served under it only while the live profile also
+    /// passes that request's own trust policy read.
     #[must_use]
     pub fn registration_active(&self) -> bool {
-        self.registration.0.is_ok()
+        self.registration.result.is_ok()
+    }
+
+    /// Whether the current trust policy refuses a fresh `submitAction`.
+    pub(crate) async fn submit_action_row_refused(&self) -> bool {
+        refused_by(self.registration.action_row.clone()).await
+    }
+
+    /// Whether the current trust policy refuses a fresh
+    /// `submitSimulatedAction`.
+    pub(crate) async fn simulated_row_refused(&self) -> bool {
+        refused_by(self.registration.simulated_row.clone()).await
     }
 
     /// This Gateway with the launch composition registered as its action
@@ -158,7 +220,7 @@ impl Gateway {
                 self.action_registry = Arc::new(registry);
                 registered
             });
-        self.registration = LaunchRegistrationV1(Arc::new(registered));
+        self.registration = LaunchRegistrationV1::holding(registered);
         self
     }
 
@@ -167,7 +229,8 @@ impl Gateway {
     ///
     /// Where `registration` allows it and the live profile is installed, the
     /// World catalogue and the launch entries register, configured with
-    /// `bodies`. Either way the result is reported to standard error.
+    /// `bodies`, and each route so registered is gated on the live profile.
+    /// Either way the result is reported to standard error.
     pub(crate) fn with_launch_composition(
         self,
         registration: PositiveRegistrationV1,
@@ -175,14 +238,21 @@ impl Gateway {
         profile_id: &str,
         gate: Arc<dyn ErasureGate>,
     ) -> Self {
-        let installed = self.decision_previews.installed.as_deref();
-        let permit = registration_permit(registration, installed, profile_id);
+        let installed = self.decision_previews.installed.clone();
+        let permit = registration_permit(registration, installed.as_deref(), profile_id);
         let catalogue = ReleaseActionCatalogueV1 {
             registers: permit.is_ok(),
         };
-        let gateway = self
+        let mut gateway = self
             .with_simulated_actions(&catalogue, profile_id, bodies, Arc::clone(&gate))
             .with_launch_registration(permit, bodies.iter().copied(), profile_id, gate);
+        let row = installed.map(|installed| LiveRowV1 {
+            installed,
+            profile_id: Arc::from(profile_id),
+        });
+        gateway.registration.action_row =
+            row.clone().filter(|_| !gateway.action_registry.is_empty());
+        gateway.registration.simulated_row = row.filter(|_| gateway.world_composed());
         gateway.report_composition(&mut io::stderr().lock());
         gateway
     }
@@ -190,7 +260,7 @@ impl Gateway {
     /// Write whether registration is active and the World catalogue composed,
     /// with each cause; a failed write changes nothing.
     fn report_composition(&self, log: &mut dyn io::Write) {
-        let registration = self.registration.0.as_ref().as_ref().map_or_else(
+        let registration = self.registration.result.as_ref().as_ref().map_or_else(
             |reason| format!("registration is inactive: {reason}"),
             |()| "registration is active".to_owned(),
         );
@@ -208,11 +278,11 @@ impl Gateway {
     #[cfg_attr(coverage_nightly, coverage(off))]
     #[must_use]
     pub(crate) fn with_registration_for_test(mut self, active: bool) -> Self {
-        self.registration = LaunchRegistrationV1(Arc::new(
+        self.registration = LaunchRegistrationV1::holding(
             active
                 .then_some(())
                 .ok_or(RegistrationInactiveV1::NotAllowed),
-        ));
+        );
         self
     }
 }

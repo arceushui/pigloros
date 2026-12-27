@@ -37,7 +37,7 @@ use crate::{
         decision_preview::PreviewQuotaV1,
         simulated_action::{
             commit_simulated_action, lookup_simulated_preview, SimulatedCommitErrorV1,
-            SimulatedCommitV1, SimulatedLimitsV1,
+            SimulatedCommitV1, SimulatedLimitsV1, SimulatedRequestV1,
         },
         ActionAttemptRequest, ActionCommandError, AuthorizedActionContext,
     },
@@ -202,7 +202,7 @@ pub(crate) struct SimulatedActionsV1 {
     /// The installed World action registry, or why there is none; without one
     /// every request is `409 incompatible-profile`.
     pub(crate) registry: Result<Arc<PluginRegistry>, Arc<WorldCatalogueAbsentV1>>,
-    quota: Arc<Mutex<PreviewQuotaV1>>,
+    pub(crate) quota: Arc<Mutex<PreviewQuotaV1>>,
     in_flight: InFlightV1,
     /// The clock the commit fence re-authorizes at.
     fence_clock: fn() -> WallTime,
@@ -446,21 +446,25 @@ impl Gateway {
             .preview_consent(permit, consent_ref)
             .await
             .map_err(SimulatedActionErrorV1::Gateway)?;
+        let live_refused = self.simulated_row_refused().await;
         let commit = SimulatedCommitV1 {
-            preview_id: request.preview_id,
-            principal_id,
+            request: SimulatedRequestV1 {
+                preview_id: request.preview_id,
+                principal_id,
+                attempt: ActionAttemptRequest::new(
+                    Some(&request.idempotency_key),
+                    Some(request.observed_seq),
+                ),
+                proposal: request.proposal,
+                authorized: AuthorizedActionContext::new(
+                    Arc::clone(authorization),
+                    decision,
+                    self.bus.clone(),
+                )
+                .with_clock(self.simulated_actions.fence_clock)
+                .with_live_refused(live_refused),
+            },
             registry,
-            attempt: ActionAttemptRequest::new(
-                Some(&request.idempotency_key),
-                Some(request.observed_seq),
-            ),
-            proposal: request.proposal,
-            authorized: AuthorizedActionContext::new(
-                Arc::clone(authorization),
-                decision,
-                self.bus.clone(),
-            )
-            .with_clock(self.simulated_actions.fence_clock),
             limits: self.simulated_limits(),
         };
         let committed = self.simulated_commit(commit).await;

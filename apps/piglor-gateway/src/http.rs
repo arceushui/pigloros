@@ -1236,6 +1236,9 @@ const fn request_problem(error: &GatewayError) -> ProblemShape {
             (Code::Unauthenticated, StatusCode::UNAUTHORIZED, false)
         }
         GatewayError::IngressConflict => (Code::IdempotencyConflict, StatusCode::CONFLICT, false),
+        GatewayError::IncompatibleProfile => {
+            (Code::IncompatibleProfile, StatusCode::CONFLICT, false)
+        }
         GatewayError::ActionObservationStale | GatewayError::StaleEventCursor => {
             (Code::AppendConflict, StatusCode::CONFLICT, false)
         }
@@ -2606,7 +2609,7 @@ osf_link = \"https://osf.io/example\"\n";
     }
 
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn problem_cases() -> [(GatewayError, &'static str, bool); 19] {
+    fn problem_cases() -> [(GatewayError, &'static str, bool); 20] {
         [
             (
                 GatewayError::DependencySetExhausted,
@@ -2650,6 +2653,11 @@ osf_link = \"https://osf.io/example\"\n";
                 false,
             ),
             (GatewayError::IngressConflict, "idempotency-conflict", false),
+            (
+                GatewayError::IncompatibleProfile,
+                "incompatible-profile",
+                false,
+            ),
             (GatewayError::StaleEventCursor, "append-conflict", false),
             (
                 GatewayError::ResourceUnavailable,

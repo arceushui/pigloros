@@ -246,6 +246,22 @@ impl Deployment {
         Ok(())
     }
 
+    /// Install the successor of the one [`Self::advance`] stored that
+    /// accepts every row again.
+    pub(crate) fn restore(&self) -> TestResult {
+        let stored: Vec<u8> = rusqlite::Connection::open(self.path())?.query_row(
+            "SELECT exact_bytes FROM deployment_trust_state",
+            [],
+            |row| row.get(0),
+        )?;
+        let mut successor = self.snapshot.clone();
+        successor.epoch = 3;
+        successor.previous_snapshot_digest = Some(*blake3::hash(&stored).as_bytes());
+        DeploymentTrustPolicyRegistryV1::open_current(&self.path(), self.release())?
+            .advance_explicit(&signed(successor)?)?;
+        Ok(())
+    }
+
     /// Store one signed successor valid through `through`, past the check
     /// `advance_explicit` makes of it.
     pub(crate) fn store_successor_valid_through(&self, through: &str) -> TestResult {

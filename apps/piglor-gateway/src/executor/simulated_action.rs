@@ -9,9 +9,9 @@
 //! - `lookup_simulated_preview` finds the actor's `committed` preview and
 //!   its consent reference (P13 steps 7 and 8);
 //! - `commit_simulated_action` re-runs that lookup, finds an exact retry
-//!   inside the factual Timeline's erasure fence, counts a fresh attempt,
-//!   opens the factual Timeline under its two ceilings, and admits the
-//!   action through the #319 host admission (step 10, P14).
+//!   inside the factual Timeline's erasure fence, refuses a fresh attempt
+//!   whose live row is refused, counts it, opens the factual Timeline under
+//!   its two ceilings, and admits the action through the host admission.
 //!
 //! The Decision Preview read derives the preview's factual Timeline and its
 //! last action with `preview_actions` (P20). Its backwards scan follows
@@ -103,20 +103,27 @@ pub(crate) struct SimulatedLimitsV1 {
     pub(crate) quota: Arc<Mutex<PreviewQuotaV1>>,
 }
 
-/// One commit command (ADR-141 P14).
-pub(crate) struct SimulatedCommitV1 {
+/// One attempt as the preview check and the receipt lookup need it; nothing
+/// here depends on an installed action registry.
+pub(crate) struct SimulatedRequestV1 {
     /// The preview the action is admitted against.
     pub(crate) preview_id: EventId,
     /// The acting Principal.
     pub(crate) principal_id: [u8; 16],
-    /// The installed World action registry.
-    pub(crate) registry: Arc<PluginRegistry>,
     /// The encoded proposal; its actor is the acting entity.
     pub(crate) proposal: pos_core::ProposedAction,
     /// The authorizer, the action decision and the Event bus.
     pub(crate) authorized: AuthorizedActionContext,
     /// The caller's key and the bound `observed_seq`.
     pub(crate) attempt: ActionAttemptRequest,
+}
+
+/// One commit command.
+pub(crate) struct SimulatedCommitV1 {
+    /// The attempt.
+    pub(crate) request: SimulatedRequestV1,
+    /// The installed World action registry.
+    pub(crate) registry: Arc<PluginRegistry>,
     /// The ceilings and quota of a fresh attempt.
     pub(crate) limits: SimulatedLimitsV1,
 }
@@ -124,16 +131,18 @@ pub(crate) struct SimulatedCommitV1 {
 impl SimulatedCommitV1 {
     /// The #319 admission context of this command on its factual Timeline.
     fn admission_context(&self) -> ActionCommandContext<'_> {
+        let request = &self.request;
         ActionCommandContext {
-            timeline: factual_timeline_id(self.preview_id),
+            timeline: factual_timeline_id(request.preview_id),
             registry: self.registry.as_ref(),
-            proposal: &self.proposal,
-            authorization: self.authorized.authorization.as_ref(),
-            decision: &self.authorized.decision,
-            bus: &self.authorized.bus,
-            attempt: self.attempt,
+            proposal: &request.proposal,
+            authorization: request.authorized.authorization.as_ref(),
+            decision: &request.authorized.decision,
+            bus: &request.authorized.bus,
+            attempt: request.attempt,
             maximum: self.limits.max_events,
-            clock: self.authorized.clock,
+            clock: request.authorized.clock,
+            live_refused: request.authorized.live_refused,
         }
     }
 }
@@ -175,7 +184,7 @@ pub(crate) fn commit_simulated_action(
     now: Instant,
 ) -> CommitResult<SimulatedActionOutcomeV1> {
     let context = commit.admission_context();
-    let attempt = checked_attempt(host, commit, &context)?;
+    let attempt = checked_attempt(host, &commit.request)?;
     let (action, retried) = admitted_attempt(host, (commit, &context), attempt, now)?;
     Ok(SimulatedActionOutcomeV1 {
         receipt: simulated_receipt(host, context.timeline, action.event()),
@@ -222,11 +231,11 @@ fn committed_preview(
 /// the receipt lookup inside its erasure fence.
 fn checked_attempt(
     host: &mut ErasureExecutionHostV1,
-    commit: &SimulatedCommitV1,
-    context: &ActionCommandContext<'_>,
+    request: &SimulatedRequestV1,
 ) -> CommitResult<SimulatedAttemptV1> {
-    let actor = commit.proposal.actor_entity_id;
-    let preview = (commit.preview_id, commit.principal_id, actor);
+    let actor = request.proposal.actor_entity_id;
+    let preview = (request.preview_id, request.principal_id, actor);
+    let factual = factual_timeline_id(request.preview_id);
     scan(host)
         .and_then(|scan| committed_preview(host, &scan.events, preview).map(|_| scan.events))
         .map_err(SimulatedCommitErrorV1::from)
@@ -234,10 +243,10 @@ fn checked_attempt(
         // the fence; it reveals nothing beyond the preview lookup, which
         // already proved the caller's own committed preview.
         .and_then(|events| {
-            recorded_factual(host, context.timeline, actor).map(|recorded| (events, recorded))
+            recorded_factual(host, factual, actor).map(|recorded| (events, recorded))
         })
         .and_then(|(events, recorded)| {
-            retained_action(host, context, recorded).map(|retained| {
+            retained_action(host, request, recorded).map(|retained| {
                 retained.map_or(SimulatedAttemptV1::Fresh { events, recorded }, |action| {
                     SimulatedAttemptV1::Retained(Box::new(action))
                 })
@@ -315,29 +324,51 @@ fn factual_shape(timeline: Option<&Timeline>, actor: EntityId) -> PreviewResult<
 /// observe sequence 0, else the observation is stale.
 fn retained_action(
     host: &mut ErasureExecutionHostV1,
-    context: &ActionCommandContext<'_>,
+    request: &SimulatedRequestV1,
     recorded: bool,
 ) -> CommitResult<Option<AdmittedAction>> {
     if !recorded {
-        return first_observation(context.attempt);
+        return first_observation(request.attempt);
     }
-    let key = action_attempt_key(context.decision, context.timeline, context.attempt);
+    let timeline = factual_timeline_id(request.preview_id);
+    let authorized = &request.authorized;
+    let looked_up = (timeline, &request.proposal, request.attempt);
+    with_host_action_fence(host, timeline, |sender| {
+        reauthorize_action(
+            &authorized.authorization,
+            &authorized.decision,
+            authorized.clock,
+        )
+        .and_then(|fenced| {
+            retained_retry(sender, &authorized.decision, looked_up)
+                .map(|retained| (retained, fenced))
+        })
+    })
+    .map(|(retained, fenced)| {
+        retained.inspect(|action| {
+            audit_retry(&authorized.authorization, &fenced, action.event().id);
+        })
+    })
+    .map_err(SimulatedCommitErrorV1::Action)
+}
+
+/// The action the store retains for this exact request, if it retries a
+/// committed one. Both action routes answer a retry from it, and it needs no
+/// action registry.
+///
+/// # Errors
+/// An idempotency key another request holds, a store failure, or an attempt
+/// the host cannot identify.
+pub(super) fn retained_retry(
+    sender: &mut ErasureCommandSenderV1<'_>,
+    decision: &GatewayAuthorizationDecision,
+    (timeline, proposal, attempt): (TimelineId, &pos_core::ProposedAction, ActionAttemptRequest),
+) -> Result<Option<AdmittedAction>, ActionCommandError> {
+    let key = action_attempt_key(decision, timeline, attempt);
     let dedup_key = AppendDedupKey::from_keyed_hash(*key.as_bytes());
-    action_attempt_id(key, context.proposal, context.attempt)
+    action_attempt_id(key, proposal, attempt)
         .map_err(host_contract_error)
-        .and_then(|attempt_id| {
-            with_host_action_fence(host, context.timeline, |sender| {
-                reauthorize_action(context).and_then(|fenced| {
-                    lookup_receipt(sender, context.timeline, (dedup_key, attempt_id))
-                        .map(|retained| (retained, fenced))
-                })
-            })
-        })
-        .map(|(retained, fenced)| {
-            retained
-                .inspect(|action| audit_retry(context.authorization, &fenced, action.event().id))
-        })
-        .map_err(SimulatedCommitErrorV1::Action)
+        .and_then(|attempt_id| lookup_receipt(sender, timeline, (dedup_key, attempt_id)))
 }
 
 /// The host-contract failure of an attempt the host cannot identify.
@@ -420,7 +451,12 @@ fn fresh_action(
     context: &ActionCommandContext<'_>,
     fresh: &FreshAttemptV1<'_>,
 ) -> CommitResult<AdmittedAction> {
-    count_attempt(&commit.limits.quota, commit.principal_id, fresh.now)?;
+    if context.live_refused {
+        return Err(SimulatedCommitErrorV1::Action(
+            ActionCommandError::LiveRowRefused,
+        ));
+    }
+    count_attempt(&commit.limits.quota, commit.request.principal_id, fresh.now)?;
     if !fresh.recorded {
         open_factual(host, commit, fresh.events, context.timeline)?;
     }
@@ -455,7 +491,7 @@ fn open_factual(
     events: &[Event],
     factual: TimelineId,
 ) -> CommitResult<()> {
-    let held = factual_timelines_of(host, events, commit.principal_id)?;
+    let held = factual_timelines_of(host, events, commit.request.principal_id)?;
     if held >= MAX_FACTUAL_TIMELINES_PER_PRINCIPAL {
         return Err(SimulatedCommitErrorV1::Refused(
             SimulatedRefusalV1::FactualTimelineLimit.into(),
@@ -467,7 +503,7 @@ fn open_factual(
             commands.create_owned_root_with_id(
                 factual,
                 FACTUAL_TIMELINE_NAME,
-                commit.proposal.actor_entity_id,
+                commit.request.proposal.actor_entity_id,
             )
         })
         .map(drop)

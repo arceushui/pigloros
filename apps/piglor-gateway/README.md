@@ -485,12 +485,17 @@ everything else is served as before, and standard error says whether registratio
 whether a World catalogue is composed, with the cause. An Air-Gapped Gateway registers nothing yet,
 because no startup check verifies the bundle closure its live profile needs.
 
-Each fresh Decision Preview still reads the current TPS1, so any refusal of the live row stops
-previews without a restart.
+Each fresh request under the registration reads the current TPS1, so any refusal of the live row
+stops it without a restart: a revocation, an expired TPS1, a dropped signing root or profile
+minimum, a failed Air-Gapped clock check, or a trust state that cannot be read at that moment. A
+fresh Decision Preview, `submitAction` and `submitSimulatedAction` are then
+`409 incompatible-profile`, no approver runs and nothing is recorded. A retry of an action accepted
+earlier still answers its stored result, and reads, exports and `appendSignal` are unchanged. A
+later TPS1 that accepts the row again lets requests through without a restart.
 
-Neither action route reads it. After any refusal of the live row (a revocation, an expired TPS1, an
-unreadable trust state or another), `submitAction` and `submitSimulatedAction` on already committed
-previews keep serving until the next restart.
+A `serve` that starts while the row is refused registers nothing until it is restarted.
+`submitAction` then still answers exact retries and is otherwise `400 unsupported-version`, and
+every authorized, well-formed simulated action is `409 incompatible-profile`.
 
 #### First provisioning
 
