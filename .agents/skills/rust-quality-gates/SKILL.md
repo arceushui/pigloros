@@ -13,9 +13,10 @@ Follow the evidence mode in the reviewed checkout's [AGENTS.md](../../../AGENTS.
 and [test policy](../../../docs/test-policy.md). PiglorOS uses hosted CI for
 Cargo build, test, lint, coverage, and mutation evidence. Push the authorized
 branch, then inspect the jobs and logs for its exact head. Manual local Cargo
-is limited to `cargo generate-lockfile`; keep the versioned Git hooks, including
-their configured format and Clippy checks. A user restriction that also covers
-hooks must be resolved without bypassing them or claiming unexecuted checks.
+is limited to `cargo generate-lockfile`. Keep `core.hooksPath=.githooks`. A
+commit or merge may skip the pre-commit hook with `--no-verify`, because CI is
+the evidence for its checks; never skip the push hook, and never claim checks
+that did not run.
 
 Keep ignored tests and the 99% line and region floors in scope. Budget retained
 normal, instrumented, and feature build graphs on the authorized runner, including
