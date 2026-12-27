@@ -376,14 +376,16 @@ impl Host {
             let serving = self.serve()?;
             let key_id = serving.person_key(person).await?;
             serving.stop().await.map(|()| key_id)
-        }?;
+        };
+        let key_id = key_id?;
         let backup = self.back_up_database()?;
         let receipt = {
             let serving = self.serve()?;
             let receipt = serving.erase("private-subject-data").await?;
             serving.receipted(&receipt).await?;
             serving.stop().await.map(|()| receipt)
-        }?;
+        };
+        let receipt = receipt?;
         self.put_back(&backup)?;
         Ok((key_id, receipt))
     }
@@ -445,8 +447,9 @@ fn erasure_body(scope: &str) -> Value {
 
 /// A served Gateway with resident keys.
 ///
-/// A test serves it in a block of its own and ends the block with `stop`, so
-/// that no lock or permit of the Gateway outlives the served phase.
+/// A test serves it in a block of its own, ends the block with `stop` and names
+/// the result before its `?`, so that no lock, permit or temporary of the
+/// Gateway outlives the served phase.
 struct Serving {
     gateway: Gateway,
     driver: LocalErasureDriverTaskV1,
@@ -547,7 +550,7 @@ async fn a_served_host_assigns_copies_and_destroys_person_keys() -> TestResult {
     let host = Host::new()?;
     host.back_up()?;
     let copy = host.place.path().join("resident-keys.v1.copy");
-    {
+    let stopped = {
         let serving = host.serve()?;
 
         let key_id = serving.person_key(actor()?).await?;
@@ -576,7 +579,8 @@ async fn a_served_host_assigns_copies_and_destroys_person_keys() -> TestResult {
         );
         assert_ne!(serving.person_key(actor()?).await?, key_id);
         serving.stop().await
-    }?;
+    };
+    stopped?;
     Ok(())
 }
 
@@ -587,7 +591,7 @@ async fn a_served_host_assigns_copies_and_destroys_person_keys() -> TestResult {
 #[tokio::test]
 async fn a_refused_key_deletion_stays_pending_until_the_file_is_written() -> TestResult {
     let host = Host::new()?;
-    {
+    let stopped = {
         let serving = host.serve()?;
         let key_id = serving.person_key(actor()?).await?;
         let other_key = serving.person_key(other_actor()?).await?;
@@ -644,7 +648,8 @@ async fn a_refused_key_deletion_stays_pending_until_the_file_is_written() -> Tes
             .contains("Keys that an erasure can't delete: 1, since"));
         assert!(host.holds(other_key)?);
         serving.stop().await
-    }?;
+    };
+    stopped?;
     Ok(())
 }
 
@@ -656,7 +661,7 @@ async fn an_older_database_closes_the_routes_until_the_erasure_is_repeated() -> 
     let host = Host::new()?;
     let (key_id, first) = host.put_back_before_an_erasure().await?;
 
-    {
+    let stopped = {
         let serving = host.serve()?;
         // Closed from the first request, before any upkeep has run.
         assert_eq!(
@@ -710,7 +715,8 @@ async fn an_older_database_closes_the_routes_until_the_erasure_is_repeated() -> 
         host.status_with("Erasures still to be repeated: 0").await?;
         assert_ne!(serving.person_key(actor()?).await?, key_id);
         serving.stop().await
-    }?;
+    };
+    stopped?;
     Ok(())
 }
 
@@ -720,12 +726,13 @@ async fn an_older_database_closes_the_routes_until_the_erasure_is_repeated() -> 
 async fn a_repeat_that_nobody_here_can_ask_for_keeps_the_routes_open() -> TestResult {
     let host = Host::new()?;
     let backup = host.back_up_database()?;
-    {
+    let stopped = {
         let serving = host.serve()?;
         let receipt = serving.erase("private-subject-data").await?;
         serving.receipted(&receipt).await?;
         serving.stop().await
-    }?;
+    };
+    stopped?;
     // The next start logs the erasure, which destroyed no key.
     host.serve()?.stop().await?;
     host.put_back(&backup)?;
@@ -738,7 +745,7 @@ async fn a_repeat_that_nobody_here_can_ask_for_keeps_the_routes_open() -> TestRe
     fs::write(host.key_file_path(), file.seal(&KEY)?)?;
 
     let status_file = host.paths().status_file;
-    {
+    let stopped = {
         let serving = host.serve()?;
         assert_eq!(serving.status_of("/v1/ledger").await?, StatusCode::OK);
         assert!(host.status().contains("Erasures still to be repeated: 1"));
@@ -751,7 +758,8 @@ async fn a_repeat_that_nobody_here_can_ask_for_keeps_the_routes_open() -> TestRe
         eventually!("the upkeep didn't run", status_file.exists());
         assert_eq!(serving.status_of("/v1/ledger").await?, StatusCode::OK);
         serving.stop().await
-    }?;
+    };
+    stopped?;
     Ok(())
 }
 
@@ -765,19 +773,21 @@ async fn a_refused_key_keeps_the_routes_closed_after_an_older_database() -> Test
         let serving = host.serve()?;
         let key_id = serving.person_key(actor()?).await?;
         serving.stop().await.map(|()| key_id)
-    }?;
+    };
+    let key_id = key_id?;
     let backup = host.back_up_database()?;
     let earlier = host.key_file()?;
-    {
+    let stopped = {
         let serving = host.serve()?;
         let receipt = serving.erase("private-subject-data").await?;
         serving.receipted(&receipt).await?;
         serving.stop().await
-    }?;
+    };
+    stopped?;
     host.put_back(&backup)?;
     host.unname(&earlier, key_id)?;
 
-    {
+    let stopped = {
         let serving = host.serve()?;
         assert_eq!(
             serving.row_state(key_id).await,
@@ -803,7 +813,8 @@ async fn a_refused_key_keeps_the_routes_closed_after_an_older_database() -> Test
         );
         assert!(!host.holds(key_id)?);
         serving.stop().await
-    }?;
+    };
+    stopped?;
     Ok(())
 }
 
@@ -835,7 +846,7 @@ async fn the_fork_socket_is_closed_while_an_erasure_has_to_be_repeated() -> Test
         pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
     )?;
     let driver = LocalErasureDriverTaskV1::spawn_every(&gateway, started, TICK);
-    {
+    let stopped = {
         let serving = Serving {
             app: router(state_of(&gateway)),
             gateway,
@@ -851,7 +862,8 @@ async fn the_fork_socket_is_closed_while_an_erasure_has_to_be_repeated() -> Test
         );
         listener.stop().await?;
         serving.stop().await
-    }?;
+    };
+    stopped?;
     Ok(())
 }
 
@@ -869,7 +881,7 @@ async fn a_held_subject_gets_no_person_key() -> TestResult {
     eventually!("no key was ready", keys.reserve().is_some());
     driver.stop().await;
     // Nothing drives the request now, so it stays open.
-    {
+    let stopped = {
         let serving = Serving {
             driver: LocalErasureDriverTaskV1::spawn(&gateway, LocalErasureStartV1::default()),
             gateway,
@@ -894,7 +906,8 @@ async fn a_held_subject_gets_no_person_key() -> TestResult {
             Ok(ready.0)
         );
         serving.stop().await
-    }?;
+    };
+    stopped?;
     Ok(())
 }
 
@@ -902,7 +915,7 @@ async fn a_held_subject_gets_no_person_key() -> TestResult {
 #[tokio::test]
 async fn a_reserved_key_is_given_back_only_without_a_row() -> TestResult {
     let host = Host::new()?;
-    {
+    let stopped = {
         let serving = host.serve()?;
         // Another person's key shows that keys are ready.
         serving.person_key(other_actor()?).await?;
@@ -930,7 +943,8 @@ async fn a_reserved_key_is_given_back_only_without_a_row() -> TestResult {
             .await;
         assert_ne!(keys.reserve().map(|(next, _)| next), Some(key_id));
         serving.stop().await
-    }?;
+    };
+    stopped?;
     Ok(())
 }
 
@@ -949,7 +963,8 @@ async fn a_start_with_a_full_log_leaves_the_key_pending() -> TestResult {
         host.status_with("Keys that an erasure can't delete: 1, since")
             .await?;
         serving.stop().await.map(|()| key_id)
-    }?;
+    };
+    let key_id = key_id?;
     fs::set_permissions(host.state.path(), Permissions::from_mode(0o700))?;
     // One entry so large that no other fits beside it, so the start can't log
     // the erasure.
@@ -1041,7 +1056,7 @@ fn hang(job: PlaceJobV1) {
 async fn a_start_does_not_wait_for_a_hung_second_place() -> TestResult {
     let host = Host::new()?;
     host.back_up()?;
-    {
+    let stopped = {
         let serving = host.serve_with(ResidentPlaceRunnerV1 {
             run: hang,
             start_limit: TICK,
@@ -1052,7 +1067,8 @@ async fn a_start_does_not_wait_for_a_hung_second_place() -> TestResult {
         assert!(!host.holds(key_id)?);
         host.status_with("Copy job: out since").await?;
         serving.stop().await
-    }?;
+    };
+    stopped?;
     Ok(())
 }
 
@@ -1072,7 +1088,7 @@ async fn a_hung_copy_does_not_keep_the_town_closed() -> TestResult {
     let host = Host::new()?;
     host.back_up()?;
     host.put_back_before_an_erasure().await?;
-    {
+    let stopped = {
         let serving = host.serve_with(ResidentPlaceRunnerV1 {
             run: hang_after_the_start,
             start_limit: Duration::from_mins(1),
@@ -1086,7 +1102,8 @@ async fn a_hung_copy_does_not_keep_the_town_closed() -> TestResult {
         );
         host.status_with("Copy job: out since").await?;
         serving.stop().await
-    }?;
+    };
+    stopped?;
     Ok(())
 }
 
@@ -1105,7 +1122,7 @@ async fn a_lost_copy_job_writes_no_copy() -> TestResult {
     }
     let host = Host::new()?;
     host.back_up()?;
-    {
+    let stopped = {
         let serving = host.serve_with(ResidentPlaceRunnerV1 {
             run: lose_the_later_jobs,
             start_limit: Duration::from_mins(1),
@@ -1122,7 +1139,8 @@ async fn a_lost_copy_job_writes_no_copy() -> TestResult {
         );
         assert!(!host.place.path().join("resident-keys.v1.copy").exists());
         serving.stop().await
-    }?;
+    };
+    stopped?;
     Ok(())
 }
 
@@ -1186,11 +1204,12 @@ async fn a_start_waits_for_a_held_key_file() -> TestResult {
         std::thread::sleep(Duration::from_millis(500));
         drop(held);
     });
-    {
+    let stopped = {
         let serving = host.serve()?;
         release.join().map_err(|_| "the holding thread panicked")?;
         serving.stop().await
-    }?;
+    };
+    stopped?;
     Ok(())
 }
 
@@ -1199,12 +1218,13 @@ async fn a_start_waits_for_a_held_key_file() -> TestResult {
 async fn the_status_says_why_erasure_requests_are_refused() -> TestResult {
     let host = Host::new()?;
     crate::erasure_admissions::execute(&["close".to_owned(), host.world.fixture.path.clone()])?;
-    {
+    let stopped = {
         let serving = host.serve()?;
         host.status_with("New erasure requests: refused, because the operator closed admissions")
             .await?;
         serving.stop().await
-    }?;
+    };
+    stopped?;
     Ok(())
 }
 
@@ -1262,7 +1282,7 @@ async fn a_foreign_copy_refuses_the_start() -> TestResult {
 #[tokio::test]
 async fn a_host_without_a_key_file_serves_without_resident_keys() -> TestResult {
     let host = Host::switched_off()?;
-    {
+    let stopped = {
         let serving = host.serve()?;
         assert_eq!(
             serving.gateway.resident_person_key(actor()?).await,
@@ -1270,7 +1290,8 @@ async fn a_host_without_a_key_file_serves_without_resident_keys() -> TestResult 
         );
         assert!(!host.key_file_path().exists());
         serving.stop().await
-    }?;
+    };
+    stopped?;
     Ok(())
 }
 
@@ -1340,14 +1361,15 @@ async fn a_start_that_cant_change_a_persons_row_is_finished_later() -> TestResul
         host.sql("DROP TRIGGER deny")?;
     }
 
-    {
+    let stopped = {
         let serving = host.serve()?;
         assert_eq!(
             serving.row_state(key_id).await,
             Some(ResidentKeyStateV1::Destroyed)
         );
         serving.stop().await
-    }?;
+    };
+    stopped?;
     Ok(())
 }
 
@@ -1357,7 +1379,7 @@ async fn a_start_that_cant_change_a_persons_row_is_finished_later() -> TestResul
 async fn a_start_ends_the_note_of_a_repeat_that_is_done() -> TestResult {
     let host = Host::new()?;
     host.put_back_before_an_erasure().await?;
-    {
+    let stopped = {
         let serving = host.serve()?;
         // Without its list the upkeep leaves the note in the store, as a stop
         // right after the receipt does.
@@ -1369,7 +1391,8 @@ async fn a_start_ends_the_note_of_a_repeat_that_is_done() -> TestResult {
             Some(1)
         );
         serving.stop().await
-    }?;
+    };
+    stopped?;
     {
         let (mut bound, source) = host.bound_source()?;
         // A note that can't be ended refuses the start.
@@ -1384,7 +1407,7 @@ async fn a_start_ends_the_note_of_a_repeat_that_is_done() -> TestResult {
         host.sql("DROP TRIGGER deny")?;
     }
 
-    {
+    let stopped = {
         let serving = host.serve()?;
         assert!(host.status().contains("Erasures still to be repeated: 0"));
         assert_eq!(
@@ -1393,7 +1416,8 @@ async fn a_start_ends_the_note_of_a_repeat_that_is_done() -> TestResult {
         );
         assert_eq!(serving.status_of("/v1/ledger").await?, StatusCode::OK);
         serving.stop().await
-    }?;
+    };
+    stopped?;
     Ok(())
 }
 
@@ -1481,7 +1505,7 @@ fn a_start_that_cant_end_its_key_file_is_refused() -> TestResult {
 #[tokio::test]
 async fn a_key_is_given_only_once_its_hand_out_is_written() -> TestResult {
     let host = Host::new()?;
-    {
+    let stopped = {
         let serving = host.serve()?;
         let keys = serving.keys()?;
         eventually!(
@@ -1510,7 +1534,8 @@ async fn a_key_is_given_only_once_its_hand_out_is_written() -> TestResult {
         fs::set_permissions(host.state.path(), Permissions::from_mode(0o700))?;
         assert_eq!(serving.gateway.resident_person_key(person).await, Ok(ready));
         serving.stop().await
-    }?;
+    };
+    stopped?;
     Ok(())
 }
 
@@ -1529,7 +1554,7 @@ async fn a_lost_look_writes_no_copy() -> TestResult {
     }
     let host = Host::new()?;
     host.back_up()?;
-    {
+    let stopped = {
         let serving = host.serve_with(ResidentPlaceRunnerV1 {
             run: lose_the_later_jobs,
             start_limit: Duration::from_mins(1),
@@ -1541,7 +1566,8 @@ async fn a_lost_look_writes_no_copy() -> TestResult {
         );
         assert!(!host.place.path().join("resident-keys.v1.copy").exists());
         serving.stop().await
-    }?;
+    };
+    stopped?;
     Ok(())
 }
 
@@ -1560,7 +1586,7 @@ async fn a_copy_that_cant_be_noted_is_not_confirmed() -> TestResult {
     }
     let host = Host::new()?;
     host.back_up()?;
-    {
+    let stopped = {
         let serving = host.serve_with(ResidentPlaceRunnerV1 {
             run: hold_the_write,
             start_limit: Duration::from_mins(1),
@@ -1589,7 +1615,8 @@ async fn a_copy_that_cant_be_noted_is_not_confirmed() -> TestResult {
         assert!(host.place.path().join("resident-keys.v1.copy").exists());
         fs::set_permissions(host.state.path(), Permissions::from_mode(0o700))?;
         serving.stop().await
-    }?;
+    };
+    stopped?;
     Ok(())
 }
 
