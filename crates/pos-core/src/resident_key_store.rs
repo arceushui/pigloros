@@ -325,15 +325,21 @@ pub enum ResidentDestructionReasonV1 {
     LogEntry(Hash),
 }
 
-/// The debug form names the kind of reason and no id.
-impl fmt::Debug for ResidentDestructionReasonV1 {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
+impl ResidentDestructionReasonV1 {
+    const fn kind(self) -> &'static str {
+        match self {
             Self::Erasure(_) => "Erasure(..)",
             Self::GrantEnding(_) => "GrantEnding(..)",
             Self::RetentionEnding(_) => "RetentionEnding(..)",
             Self::LogEntry(_) => "LogEntry(..)",
-        })
+        }
+    }
+}
+
+/// The debug form names the kind of reason and no id.
+impl fmt::Debug for ResidentDestructionReasonV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.kind())
     }
 }
 
