@@ -212,6 +212,9 @@ fn browse(url: &str) -> TestResult<String> {
             "--disable-gpu",
             "--disable-dev-shm-usage",
             "--no-first-run",
+            // Chrome for Testing runs Chromium's experiments. One restores the last session,
+            // which opens the address without `--dump-dom`, and the browser never exits.
+            "--disable-field-trial-config",
             "--disable-background-networking",
             "--disable-component-update",
             "--host-resolver-rules=MAP rebound.example 127.0.0.1",
