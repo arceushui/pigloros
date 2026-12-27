@@ -3,10 +3,7 @@
 //! `OptionSpec` revisions, and the reads, the retries and a Decision
 //! Preview answer as the contract states, in every serve mode.
 
-use pos_core::{
-    ArtifactRedactionStateV1, GatewayRevisionPortV1 as _, GatewayRevisionStateV1, Hash,
-    ResidentKeyStorePortV1 as _, ResidentPersonDestructionV1,
-};
+use pos_core::{ArtifactRedactionStateV1, GatewayRevisionPortV1 as _, GatewayRevisionStateV1};
 use pos_runtime::{
     decode_export_manifest_v1, decode_export_revision_member_v1, evaluate_export_manifest_v1,
     export_manifest_digest_v1, ExportEvaluationV1, ExportMemberEvaluationV1,
@@ -17,7 +14,6 @@ use crate::decision_preview::route::tests::body_of;
 use crate::decision_preview::tests::seam;
 use crate::executor::decision_preview::tests::{entity, seeded, ACTOR as PREVIEW_ACTOR};
 use crate::local_principal::{LocalConsentDraftV1, LocalConsentGrantDraftV1};
-use crate::mode_profile::attach_offline_writer_v1;
 
 const PREFERENCES: &str = "/v1/preferences";
 const OPTION_SPECS: &str = "/v1/option-specs";
@@ -212,7 +208,7 @@ async fn assert_erasure_projection(served: &Served, actor: EntityId) -> TestResu
     // Only a Gateway with resident keys says whether a deletion is final.
     assert!(last.get("deletion_final").is_none());
     assert_eq!(class_counts(&last, "gateway-revision")?, (1, 1));
-    assert_eq!(last["replay_claim"], "structural-only");
+    assert_eq!(last["replay_claim"], "unverifiable-artifacts-missing");
     Ok(())
 }
 
@@ -269,8 +265,8 @@ async fn assert_after_restart(
 /// actor's own Preference stays readable. The retry of each original
 /// create is `410 deleted` from the subject and `409 idempotency-conflict`
 /// from another actor. The class row is positive, the replay claim is
-/// weakened to `structural-only`, and a restarted Gateway still answers
-/// `410`.
+/// weakened to `unverifiable-artifacts-missing` by the destroyed person key,
+/// and a restarted Gateway still answers `410`.
 async fn a_served_erasure_tombstones_preferences_and_optionspecs_and_the_reads_answer_410(
     mode: ServeMode,
 ) -> TestResult {
@@ -451,14 +447,14 @@ async fn computed_preview(served: &Served, subject: EntityId) -> TestResult<Stri
 
 /// Move `person`'s key of the test key file to waiting for its destruction,
 /// as an erasure's key step does. No erasure removes the rows under it here.
-fn pend_person_key(served: &Served, person: EntityId) -> TestResult {
-    let mut store = SqliteStore::open(&served.world.fixture.path)?;
-    attach_offline_writer_v1(&mut store)?;
-    store.begin_resident_person_key_destruction(
-        person.inner().to_bytes(),
-        ResidentPersonDestructionV1::LogEntry(Hash::from_bytes([3; 32])),
-    )?;
-    Ok(())
+/// The Gateway's own connection writes it, since the Gateway refuses its reads
+/// once another one has written the database.
+async fn pend_person_key(served: &Served, person: EntityId) -> TestResult {
+    crate::decision_preview::tests::on_host(&served.gateway, move |host| {
+        host.pend_test_person_key(person)
+            .map_err(|error| format!("{error:?}"))
+    })
+    .await
 }
 
 /// The store still holds `count` revisions of `person`, with their content.
@@ -519,7 +515,7 @@ async fn a_decision_preview_bound_to_erased_revisions_reads_degraded() -> TestRe
 async fn a_decision_preview_reads_degraded_while_the_person_key_is_pending() -> TestResult {
     let (served, driver, subject) = preview_served()?;
     let uri = computed_preview(&served, subject).await?;
-    pend_person_key(&served, subject)?;
+    pend_person_key(&served, subject).await?;
     assert_preview_degraded(&served, subject, &uri).await?;
     assert_rows_still_stored(&served, subject, 2)?;
     served.stop(driver).await?;
@@ -688,7 +684,7 @@ async fn a_revision_under_a_pending_person_key_reads_as_erased() -> TestResult {
     let (served, driver, pair) = serve_exports(ServeMode::Local)?;
     let (own, _) = seed_revisions(&served, pair).await?;
     let before = exported_before_erasure(&served, pair.0).await?;
-    pend_person_key(&served, pair.0)?;
+    pend_person_key(&served, pair.0).await?;
     assert_deleted_to_subject_only(&served, pair, &own).await?;
     assert_export_erased(&served, pair.0, &before).await?;
     assert_original_retries(&served, pair).await?;
@@ -997,7 +993,7 @@ fn assert_no_export_class(projection: &Value) -> TestResult {
 async fn erase_and_reread(served: &Served, actor: EntityId, before: &ExportSnapshot) -> TestResult {
     let last = erase_privately(served, actor, "private-subject-data").await?;
     assert_eq!(last["state"], "partial-failure");
-    assert_eq!(last["replay_claim"], "structural-only");
+    assert_eq!(last["replay_claim"], "unverifiable-artifacts-missing");
     assert_no_export_class(&last)?;
     assert_timeline_member_deleted(served, actor, &before.id).await?;
     let page = export_page(served, actor, &before.id).await?;

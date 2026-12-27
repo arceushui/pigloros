@@ -240,15 +240,19 @@ impl ResidentKeysV1 {
     }
 
     pub(super) async fn note_files(&self, store: &StoreExecutor) {
-        let notes = std::mem::take(&mut self.lock().notes);
-        for note in notes {
+        let mut notes = std::mem::take(&mut self.lock().notes).into_iter();
+        while let Some(note) = notes.next() {
             let given = note.clone();
             let recorded = in_executor(store, move |rows| {
                 rows.note_resident_key_file(ResidentHolderV1::Gateway, &given)
             })
             .await;
             if recorded.is_none() {
-                self.lock().notes.push(note);
+                // The store refuses a lower number after a higher one, so the
+                // kept notes stay in order and before any newer one.
+                let kept = std::iter::once(note).chain(notes);
+                drop(self.lock().notes.splice(..0, kept));
+                return;
             }
         }
     }

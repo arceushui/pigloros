@@ -7,8 +7,7 @@ use pos_core::{
     GatewayRevisionCommitV1, GatewayRevisionDraftV1, GatewayRevisionErrorV1,
     GatewayRevisionIdempotencyV1, GatewayRevisionKeyV1, GatewayRevisionKindV1,
     GatewayRevisionStateV1, ResidentKeyFilePortV1, ResidentKeyRemovalErrorV1,
-    ResidentPersonDestructionV1, ResidentPersonKeyRemovalV1, ResidentPersonRowErrorV1,
-    ResidentPersonRowKeyV1,
+    ResidentPersonKeyRemovalV1, ResidentPersonRowErrorV1, ResidentPersonRowKeyV1,
 };
 use pos_crypto::person_record::PersonRowV1;
 use zeroize::Zeroizing;
@@ -224,13 +223,7 @@ fn a_row_under_a_key_that_is_not_active_reads_as_erased_and_is_still_erasable() 
     let subject = EntityId::new();
     let mut host = keyed_host(subject)?;
     commit(&mut host, salted_draft(subject, 1)?)??;
-    host.store
-        .host_store()
-        .resident_key_store()
-        .begin_resident_person_key_destruction(
-            subject.inner().to_bytes(),
-            ResidentPersonDestructionV1::LogEntry(Hash::from_bytes([8; 32])),
-        )?;
+    host.pend_test_person_key(subject)?;
 
     assert!(is_erased(&load(&mut host, 1)?));
     assert!(is_erased(&looked_up(
