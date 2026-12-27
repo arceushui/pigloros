@@ -526,7 +526,9 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   (one `404 not-found-or-unavailable`), the Intervention checks (`422 admission-rejected`), the
   consents (`403 consent-invalid` or `revoked`) and the commit under the quotas (`429`). An exact
   retry re-checks both stored consents and answers `202` with the same bytes. `createReplay` has
-  no erasure-composition check and no Intervention check.
+  no erasure-composition check and no Intervention check. The `bound_inputs` of a Fork or
+  ensemble receipt are `preview`, the preview's `provenance.digest`, `request`, the digest of the
+  stored request, and `execution_profile`.
 - **Profiles.** A Fork or ensemble accepts only the bound mode's `deterministic-*` profile with
   an installed EPF1 (strict tier) and, once installed, the mode's recording profile (recorded
   tier); `replay-v1` folds committed history only and every `live-*` profile is refused, both
@@ -554,7 +556,6 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   `complete` (a verification record was sealed, whatever its `verification_outcome`), `failed` or
   `degraded`. `timeline_id` and `fork_generation` are null until the Fork Timeline and a
   generation exist, and a member stopped after its Fork Timeline exists keeps `timeline_id`.
-  `suffix_digest` is non-null only when `complete`, so no partial suffix is authoritative.
   `failure` is `{code, retryable}` exactly when a member is `failed` or `incomplete`, and a
   Replay's exactly when it is `failed`. `code` is open within v1; the emitted codes are
   `counterfactual-incomplete`, `dependency-graph-incomplete`, `incompatible-profile`,

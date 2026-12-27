@@ -721,15 +721,6 @@ class CheckGatewayContractTest(unittest.TestCase):
         self.assertTrue(subject.schema_errors({**receipt, "state": "committed"}, schema))
         self.assertTrue(subject.schema_errors({**receipt, "seq": 1}, schema))
 
-    def test_an_incomplete_fork_exposes_no_suffix(self) -> None:
-        subject = contract()
-        ensemble = example("draft-ensemble-incomplete")["response"]["body"]
-        schema = {"$ref": "#/components/schemas/Ensemble"}
-        self.assertEqual(subject.schema_errors(ensemble, schema), [])
-        partial = copy.deepcopy(ensemble)
-        partial["forks"][1]["suffix_digest"] = "0" * 64
-        self.assertTrue(subject.schema_errors(partial, schema))
-
     def test_a_preview_names_a_commit_exactly_after_committing(self) -> None:
         subject = contract()
         schema = {"$ref": "#/components/schemas/DecisionPreview"}
@@ -940,7 +931,7 @@ class CheckGatewayContractTest(unittest.TestCase):
 
     def test_only_a_complete_member_has_measures(self) -> None:
         body = example("draft-ensemble-result-measures")["response"]["body"]
-        body["members"][1].update(state="failed", result_digest=None,
+        body["members"][1].update(state="failed",
                                   failure={"code": "counterfactual-incomplete", "retryable": False})
         self.assertTrue(self.result_errors(body))
         body["members"][1]["measures"] = []
@@ -979,6 +970,22 @@ class CheckGatewayContractTest(unittest.TestCase):
         with self.assertRaisesRegex(checker.ContractError, message):
             checker.check_examples(contract(), examples)
 
+    def test_a_removed_name_refuses_its_example(self) -> None:
+        for name, path, member in (
+            ("draft-fork-complete", [], "suffix_digest"),
+            ("draft-ensemble-complete", ["forks", 0], "suffix_digest"),
+            ("draft-ensemble-result", ["members", 0], "result_digest"),
+            ("draft-fork-admitted", ["bound_inputs"], "fork_plan"),
+            ("draft-ensemble-admitted", ["bound_inputs"], "ensemble_plan"),
+        ):
+            with self.subTest(name=name):
+                changed = example(name)
+                holder = changed["response"]["body"]
+                for step in path:
+                    holder = holder[step]
+                holder[member] = "0" * 64
+                self.assert_example_refused(name, changed, f"{member} is not served")
+
     def test_an_example_measure_is_inside_the_server_invariant(self) -> None:
         name = "draft-ensemble-measures-admitted"
         changed = example(name)
@@ -1014,15 +1021,10 @@ class CheckGatewayContractTest(unittest.TestCase):
         body["people_after_cut"] = "absent"
         self.assertTrue(self.result_errors(body))
 
-    def test_a_result_member_state_matches_its_digest_and_failure(self) -> None:
+    def test_a_result_member_state_matches_its_failure(self) -> None:
         failure = {"code": "counterfactual-incomplete", "retryable": False}
-        stopped = {"state": "incomplete", "result_digest": None, "failure": failure}
-        for change in (
-            {"result_digest": None},
-            {"failure": failure},
-            {**stopped, "failure": None},
-            {**stopped, "result_digest": "0" * 64},
-        ):
+        stopped = {"state": "incomplete", "failure": failure}
+        for change in ({"failure": failure}, {**stopped, "failure": None}):
             with self.subTest(change=change):
                 body = example("draft-ensemble-result")["response"]["body"]
                 body["members"][0].update(change)
