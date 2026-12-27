@@ -179,9 +179,8 @@ STAGED_MAIN_JOBS = {
         "github.event_name != 'pull_request') }}",
     ),
 }
-# Mutation and the ASan shards start from the standard pass rule, never from
-# cargo-crap.
-STANDARD_STAGE_JOBS = ("mutation-checks", "asan")
+# Mutation and the ASan shards never wait for cargo-crap.
+FINAL_CHECK_JOBS = ("mutation-checks", "asan")
 
 
 MAIN_REPORT_JOBS = ("modules-structure", "depgraph")
@@ -716,11 +715,10 @@ def check_workflow(
     )
 
     # cargo-crap waits for the native Windows lane. ci-gate requires it, so
-    # neither mutation nor ASan (which follow the standard pass rule) may wait
-    # for it.
-    for name in STANDARD_STAGE_JOBS:
+    # neither mutation nor ASan may wait for it.
+    for name in FINAL_CHECK_JOBS:
         stage_job = jobs.get(name)
-        require(isinstance(stage_job, dict), f"missing standard-stage job {name!r}")
+        require(isinstance(stage_job, dict), f"missing job {name!r}")
         require("cargo-crap" not in stage_job.get("needs", []),
                 f"{name} must not wait for cargo-crap")
     require(ci_gate_requires(jobs, "cargo-crap"),
