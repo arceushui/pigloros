@@ -30,6 +30,8 @@ import owner_bridge_windows_workflow_policy as native_policy
 from check_owner_runtime_custody_policy import UniqueKeys
 from check_asan_ci_policy import EXPECTED_DISK_REPORT_STEP
 from check_asan_ci_policy import EXPECTED_SDK_HEADROOM_STEP
+from check_asan_ci_policy import EXPECTED_SDK_HEADROOM_WHEN_SHORT_STEP
+from check_asan_ci_policy import SDK_KEEP_FREE_CHECK, SDK_KEEP_FREE_GIB
 
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -688,28 +690,10 @@ CORE_JOB_NEEDS = stages.PREFLIGHT_STAGE_NEEDS
 CORE_JOB_IF = stages.PREFLIGHT_STAGE_IF
 
 
-# A test shard needs less space than the runner starts with, so it deletes the
-# SDKs only below this; the other heavy jobs always delete them.
-SDK_KEEP_FREE_GIB = 70
-SDK_KEEP_FREE_CHECK = f"""ci_sdk_keep_free_bytes=$(({SDK_KEEP_FREE_GIB} * 1024 * 1024 * 1024))
-ci_root_free_bytes="$(df -B1 --output=avail -- / | tail -n 1 | tr -dc '0-9')"
-if (( ci_root_free_bytes >= ci_sdk_keep_free_bytes )); then
-  printf 'CI SDKs kept: %s bytes free on /\\n' "${{ci_root_free_bytes}}"
-  exit 0
-fi
-"""
-EXPECTED_TEST_SHARD_SDK_HEADROOM_STEP = {
-    **EXPECTED_SDK_HEADROOM_STEP,
-    "run": EXPECTED_SDK_HEADROOM_STEP["run"].replace(
-        "ci_root_device=", SDK_KEEP_FREE_CHECK + "ci_root_device=", 1
-    ),
-}
-
-
 def assert_core_sdk_headroom(workflow: dict) -> None:
     """Protect the two workers observed exhausting disk during compilation."""
     for job_name, expected in (
-        ("test-shard", EXPECTED_TEST_SHARD_SDK_HEADROOM_STEP),
+        ("test-shard", EXPECTED_SDK_HEADROOM_WHEN_SHORT_STEP),
         ("coverage", EXPECTED_SDK_HEADROOM_STEP),
     ):
         steps = workflow["jobs"][job_name]["steps"]
@@ -3236,11 +3220,13 @@ class CiWorkflowPolicyTests(unittest.TestCase):
     def test_core_workers_reclaim_sdk_headroom_before_cache_and_build(self) -> None:
         workflow = load_workflow(CI_WORKFLOW_PATH)
         assert_core_sdk_headroom(workflow)
-        program = workflow["jobs"]["test-shard"]["steps"][1]["run"]
-        result = subprocess.run(
-            ["bash", "-n"], input=program, text=True, capture_output=True, check=False
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
+        for job_name in ("test-shard", "coverage"):
+            with self.subTest(job=job_name):
+                program = workflow["jobs"][job_name]["steps"][1]["run"]
+                result = subprocess.run(
+                    ["bash", "-n"], input=program, text=True, capture_output=True, check=False
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_core_headroom_rejects_missing_duplicate_or_late_setup(self) -> None:
         for job_name in ("test-shard", "coverage"):
