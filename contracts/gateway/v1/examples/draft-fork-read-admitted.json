@@ -44,7 +44,6 @@
       "label": "Ordinary alternative",
       "timeline_id": null,
       "fork_generation": null,
-      "suffix_digest": null,
       "recomputed_through_tick": null,
       "failure": null,
       "replay_claim": "exact",

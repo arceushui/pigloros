@@ -1,0 +1,317 @@
+use axum::http::StatusCode;
+use serde_json::{json, Value};
+use ulid::Ulid;
+
+use super::*;
+
+const PREVIEW: &str = "01JC0GATEWAYW90PREV1EW0001";
+const PARENT: &str = "01JC0GATEWAYW90T1ME11NE001";
+const TARGET: &str = "01JC0GATEWAYF1XTVREACT0R00";
+
+fn id(text: &str) -> Ulid {
+    canonical_ulid(text).unwrap_or_default()
+}
+
+fn item() -> Value {
+    json!({
+        "ordinal": 0,
+        "effective_tick": 5,
+        "target_entity_id": TARGET,
+        "field": "price",
+        "operation": "set",
+        "value_micro": 7,
+    })
+}
+
+fn fork_body() -> Value {
+    json!({
+        "parent_cut": {"timeline_id": PARENT, "seq": 2},
+        "horizon_ticks": 10,
+        "profile_id": "deterministic-local-v1",
+        "label": "first",
+        "interventions": [item()],
+    })
+}
+
+fn condition(name: &str) -> Value {
+    json!({"label": "member", "condition": name, "interventions": [item()]})
+}
+
+fn ensemble_body() -> Value {
+    json!({
+        "parent_cut": {"timeline_id": PARENT, "seq": 2},
+        "horizon_ticks": 10,
+        "profile_id": "deterministic-local-v1",
+        "conditions": [condition("ordinary"), condition("adversarial")],
+        "measures": [],
+    })
+}
+
+/// `body` with the member at the JSON pointer `pointer` set to `value`.
+fn with(mut body: Value, pointer: &str, value: Value) -> Value {
+    if let Some(member) = body.pointer_mut(pointer) {
+        *member = value;
+    }
+    body
+}
+
+/// `body` with the object member `name` at the pointer `object` set.
+fn added(mut body: Value, object: &str, name: &str, value: Value) -> Value {
+    if let Some(Value::Object(members)) = body.pointer_mut(object) {
+        members.insert(name.to_owned(), value);
+    }
+    body
+}
+
+fn intervention(rationale: Option<&str>) -> InterventionRequestV1 {
+    InterventionRequestV1 {
+        effective_tick: 5,
+        ordinal: 0,
+        target_entity_id: id(TARGET),
+        field: "price".to_owned(),
+        value_micro: 7,
+        rationale: rationale.map(str::to_owned),
+    }
+}
+
+fn cut() -> ParentCutV1 {
+    ParentCutV1 {
+        timeline_id: id(PARENT),
+        seq: 2,
+    }
+}
+
+#[test]
+fn a_fork_body_is_the_stored_request() {
+    let body = added(fork_body(), "/interventions/0", "rationale", json!("why"));
+    let expected = CommitRequestV1::Fork(ForkRequestV1 {
+        preview_id: id(PREVIEW),
+        parent_cut: cut(),
+        horizon_ticks: 10,
+        profile_id: "deterministic-local-v1".to_owned(),
+        label: "first".to_owned(),
+        interventions: vec![intervention(Some("why"))],
+    });
+    assert_eq!(fork_request(PREVIEW, &body), Ok(expected));
+}
+
+#[test]
+fn an_ensemble_body_is_the_stored_request() {
+    let member = |condition| EnsembleForkRequestV1 {
+        label: "member".to_owned(),
+        condition,
+        interventions: vec![intervention(None)],
+    };
+    let expected = CommitRequestV1::Ensemble(EnsembleRequestV1 {
+        preview_id: id(PREVIEW),
+        parent_cut: cut(),
+        horizon_ticks: 10,
+        profile_id: "deterministic-local-v1".to_owned(),
+        forks: vec![
+            member(ConditionV1::Ordinary),
+            member(ConditionV1::Adversarial),
+        ],
+    });
+    assert_eq!(ensemble_request(PREVIEW, &ensemble_body()), Ok(expected));
+}
+
+#[test]
+fn a_fork_body_outside_the_contract_is_malformed() {
+    let bodies = [
+        json!([]),
+        added(fork_body(), "", "extra", json!(1)),
+        with(fork_body(), "/profile_id", json!("Local")),
+        with(fork_body(), "/parent_cut/timeline_id", json!("no")),
+        with(
+            fork_body(),
+            "/interventions/0/target_entity_id",
+            json!("no"),
+        ),
+        with(fork_body(), "/interventions/0/operation", json!("add")),
+        added(fork_body(), "/interventions/0", "rationale", Value::Null),
+        with(fork_body(), "/label", json!("x".repeat(129))),
+        with(fork_body(), "/horizon_ticks", json!(70_000)),
+        with(fork_body(), "/horizon_ticks", json!(0)),
+        with(fork_body(), "/interventions", json!([])),
+    ];
+    for body in bodies {
+        assert_eq!(fork_request(PREVIEW, &body), Err(malformed()), "{body}");
+    }
+    assert_eq!(fork_request("no", &fork_body()), Err(malformed()));
+    assert_eq!(malformed().status(), StatusCode::BAD_REQUEST);
+}
+
+#[test]
+fn an_ensemble_body_outside_the_contract_is_malformed() {
+    let seventeen: Vec<Value> = (0..17).map(|_| condition("adversarial")).collect();
+    let bodies = [
+        json!([]),
+        added(ensemble_body(), "", "label", json!("x")),
+        with(ensemble_body(), "/conditions", json!([])),
+        with(ensemble_body(), "/conditions", json!(seventeen)),
+        with(ensemble_body(), "/measures", json!(vec![1; 17])),
+        with(ensemble_body(), "/profile_id", json!("Local")),
+        with(ensemble_body(), "/conditions/0/condition", json!("neutral")),
+        with(ensemble_body(), "/parent_cut/timeline_id", json!("no")),
+        with(
+            ensemble_body(),
+            "/conditions/1/interventions/0/target_entity_id",
+            json!("no"),
+        ),
+        with(ensemble_body(), "/conditions/0/label", json!("")),
+    ];
+    for body in bodies {
+        assert_eq!(ensemble_request(PREVIEW, &body), Err(malformed()), "{body}");
+    }
+    assert_eq!(ensemble_request("no", &ensemble_body()), Err(malformed()));
+}
+
+#[test]
+fn what_no_run_does_yet_is_rejected() {
+    let sixteen = json!(vec![1; 16]);
+    let replicated = [
+        ("replicates", json!(3)),
+        ("reissue_content_mode", Value::Null),
+        ("min_complete", json!(1)),
+    ]
+    .map(|(name, value)| {
+        let body = added(ensemble_body(), "/conditions/1", name, value);
+        (body, "replicates are not run yet")
+    });
+    let others = [
+        (
+            with(ensemble_body(), "/measures", sixteen),
+            "measures are not computed yet",
+        ),
+        (
+            with(ensemble_body(), "/conditions/0/interventions", json!([])),
+            "a condition needs an Intervention",
+        ),
+    ];
+    for (body, detail) in replicated.into_iter().chain(others) {
+        assert_eq!(
+            ensemble_request(PREVIEW, &body),
+            Err(not_run_yet(detail)),
+            "{body}"
+        );
+    }
+    let status = not_run_yet("x").status();
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[test]
+fn one_condition_is_read_for_admission_to_refuse() {
+    let body = with(
+        ensemble_body(),
+        "/conditions",
+        json!([condition("adversarial")]),
+    );
+    let expected = CommitRequestV1::Ensemble(EnsembleRequestV1 {
+        preview_id: id(PREVIEW),
+        parent_cut: cut(),
+        horizon_ticks: 10,
+        profile_id: "deterministic-local-v1".to_owned(),
+        forks: vec![EnsembleForkRequestV1 {
+            label: "member".to_owned(),
+            condition: ConditionV1::Adversarial,
+            interventions: vec![intervention(None)],
+        }],
+    });
+    assert_eq!(ensemble_request(PREVIEW, &body), Ok(expected));
+    // Its one member is still bounded.
+    let unlabelled = with(body.clone(), "/conditions/0/label", json!(""));
+    assert_eq!(ensemble_request(PREVIEW, &unlabelled), Err(malformed()));
+    let endless = with(body, "/horizon_ticks", json!(0));
+    assert_eq!(ensemble_request(PREVIEW, &endless), Err(malformed()));
+}
+
+#[test]
+fn an_array_in_place_of_an_object_is_malformed() {
+    let item_array = json!([0, 5, TARGET, "price", "set", 7]);
+    let cut_array = json!([PARENT, 2]);
+    let fork = [
+        json!([cut_array, 10, "deterministic-local-v1", "first", [item()]]),
+        with(fork_body(), "/parent_cut", cut_array.clone()),
+        with(fork_body(), "/interventions/0", item_array.clone()),
+    ];
+    for body in fork {
+        assert_eq!(fork_request(PREVIEW, &body), Err(malformed()), "{body}");
+    }
+    let ensemble = [
+        json!([cut_array, 10, "deterministic-local-v1", [], []]),
+        with(ensemble_body(), "/parent_cut", cut_array),
+        with(
+            ensemble_body(),
+            "/conditions/1",
+            json!(["member", "adversarial", [item()]]),
+        ),
+        with(ensemble_body(), "/conditions/1/interventions/0", item_array),
+    ];
+    for body in ensemble {
+        assert_eq!(ensemble_request(PREVIEW, &body), Err(malformed()), "{body}");
+    }
+}
+
+#[test]
+fn a_name_written_as_an_object_is_malformed() {
+    let operation = json!({"set": null});
+    let fork = with(fork_body(), "/interventions/0/operation", operation.clone());
+    assert_eq!(fork_request(PREVIEW, &fork), Err(malformed()));
+    for (path, value) in [
+        ("/conditions/1/condition", json!({"adversarial": null})),
+        ("/conditions/1/interventions/0/operation", operation),
+    ] {
+        let body = with(ensemble_body(), path, value);
+        assert_eq!(ensemble_request(PREVIEW, &body), Err(malformed()), "{body}");
+    }
+}
+
+/// An ensemble body of two members of 1,024 Interventions each, the first
+/// `explained` of which carry a rationale.
+fn large(explained: usize) -> Value {
+    let rationale = "r".repeat(100);
+    let member = |name: &str, first: usize| {
+        let items: Vec<Value> = (0..1_024)
+            .map(|ordinal| {
+                let mut entry = with(item(), "/ordinal", json!(ordinal));
+                if first + ordinal < explained {
+                    entry = added(entry, "", "rationale", json!(rationale));
+                }
+                entry
+            })
+            .collect();
+        with(condition(name), "/interventions", json!(items))
+    };
+    let conditions = json!([member("ordinary", 0), member("adversarial", 1_024)]);
+    with(ensemble_body(), "/conditions", conditions)
+}
+
+#[test]
+fn a_request_that_does_not_fit_one_record_is_oversized() {
+    let fits = |explained: &usize| ensemble_request(PREVIEW, &large(*explained)).is_ok();
+    let counts: Vec<usize> = (0..=2_048).collect();
+    let first_refused = counts.partition_point(fits);
+    assert!((1..2_048).contains(&first_refused));
+    // The first refusal still encodes: it only leaves no room for the record.
+    let request = ensemble_request(PREVIEW, &large(first_refused - 1));
+    let Ok(CommitRequestV1::Ensemble(mut stored)) = request else {
+        std::panic::resume_unwind(Box::new("expected an ensemble"));
+    };
+    let longer = stored
+        .forks
+        .iter_mut()
+        .flat_map(|fork| &mut fork.interventions);
+    for item in longer.skip(first_refused - 1).take(1) {
+        item.rationale = Some("r".repeat(100));
+    }
+    let length = stored.to_bytes().map(|bytes| bytes.len());
+    assert_eq!(length.map(|len| ensemble_request_fits(len, 2)), Ok(false));
+    for explained in [first_refused, 2_048] {
+        assert_eq!(
+            ensemble_request(PREVIEW, &large(explained)),
+            Err(oversized()),
+            "{explained}"
+        );
+    }
+    assert_eq!(oversized().status(), StatusCode::PAYLOAD_TOO_LARGE);
+}

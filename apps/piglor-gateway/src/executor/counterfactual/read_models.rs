@@ -7,8 +7,10 @@
 //! committed generation of its Fork Timeline.
 //!
 //! Both resources carry a `generation`, 1 plus the number of members that have
-//! a result, and a provenance digest over the claim, each member's plan and
-//! result, and the mode binding. Both change only when a member ends.
+//! a result, and a provenance digest over the claim, the request, each member's
+//! disclosed result and the mode binding. Both change only when a member ends.
+//! No digest here binds an Event that may be withheld: the digest of a plan
+//! or of a suffix is neither served nor hashed.
 //!
 //! No consent is checked here. A caller takes the claim from [`locate_claim`],
 //! checks both of its consents, and only then reads the resource, so a revoked
@@ -25,7 +27,7 @@ use pos_runtime::{community_plugin_host::cbor, CounterfactualHostPortsV1, Erasur
 use ulid::Ulid;
 
 use super::{
-    claim_records::{claim_results, ClaimRefV1, StoredResultV1},
+    claim_records::{claim_results, ClaimRefV1},
     commit::{read_actor_root, stored_content, CommitErrorV1, StoredContentV1},
     held_member::{committed_at, committed_generation, lost_for_good, ForkHeldV1},
     host::{scan_requests, REQUEST_EVENT_TYPE, TERMINAL_EVENT_TYPE},
@@ -60,7 +62,7 @@ const PROVENANCE_DOMAIN: &[u8] = b"PiglorOS.GatewayForkProvenance.v1\0";
 /// The origin the provenance digest names.
 const PROVENANCE_ORIGIN: &str = "host-derived";
 /// The items of the hashed provenance array.
-const PROVENANCE_FIELDS: usize = 10;
+const PROVENANCE_FIELDS: usize = 11;
 
 /// One read of a Fork or an Ensemble by its requester.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,8 +192,6 @@ pub struct ForkMemberViewV1 {
     pub timeline_id: Option<Ulid>,
     /// The committed Fork generation.
     pub fork_generation: Option<u64>,
-    /// The suffix digest of a completed member.
-    pub suffix_digest: Option<[u8; 32]>,
     /// The last committed Tick of the generation.
     pub recomputed_through_tick: Option<u64>,
     /// The failure of an incomplete or failed member.
@@ -266,16 +266,16 @@ struct ContentMemberV1 {
 /// What the content record says of the request.
 struct ContentV1 {
     requested: RequestedClaimV1,
+    request_digest: [u8; 32],
     members: Vec<ContentMemberV1>,
 }
 
 /// One member as derived, with what only its resource kind serves.
 struct MemberV1 {
     condition: ConditionV1,
-    plan_digest: [u8; 32],
     replay_claim: RequestedClaimV1,
-    /// The payload digest of the member's result, once it has one.
-    result_digest: Option<[u8; 32]>,
+    /// The digest of the member's disclosed result, once it has one.
+    disclosed_digest: Option<[u8; 32]>,
     /// The state of the member's result, once it has one.
     ended: Option<MemberStateV1>,
     view: ForkMemberViewV1,
@@ -488,6 +488,7 @@ fn intact_content(
                 intact,
                 ContentV1 {
                     requested: fork.replay_claim,
+                    request_digest: fork.request_digest,
                     members,
                 },
             )
@@ -517,6 +518,7 @@ fn intact_content(
                 intact,
                 ContentV1 {
                     requested: ensemble.replay_claim,
+                    request_digest: ensemble.request_digest,
                     members,
                 },
             )
@@ -531,14 +533,14 @@ fn intact_content(
 fn member_results(
     host: &mut ErasureExecutionHostV1,
     claim: ClaimRefV1<'_>,
-) -> Result<BTreeMap<u8, StoredResultV1>, CounterfactualReadErrorV1> {
+) -> Result<BTreeMap<u8, MemberResultV1>, CounterfactualReadErrorV1> {
     let root = actor_results_root(claim.record.actor_entity_id);
     let events = read_actor_root(host, root).map_err(CommitErrorV1::from)?;
     let results = claim_results(&events, claim).ok_or(CounterfactualReadErrorV1::Corrupt)?;
     let mut members = BTreeMap::new();
-    for stored in results {
-        let member = stored.record.member;
-        if member >= claim.record.member_count || members.insert(member, stored).is_some() {
+    for result in results {
+        let member = result.member;
+        if member >= claim.record.member_count || members.insert(member, result).is_some() {
             return Err(CounterfactualReadErrorV1::Corrupt);
         }
     }
@@ -551,13 +553,13 @@ fn member_results(
 /// is answered before this, and a marker that says revoked is never served.
 fn check_marker(
     marker: &TerminalMarkerV1,
-    results: &BTreeMap<u8, StoredResultV1>,
+    results: &BTreeMap<u8, MemberResultV1>,
     member_count: u8,
 ) -> Result<(), CounterfactualReadErrorV1> {
-    let states: Vec<_> = results.values().map(|stored| stored.record.state).collect();
+    let states: Vec<_> = results.values().map(|result| result.state).collect();
     let stopped = results
         .values()
-        .filter_map(|stored| stored.record.failure.as_ref())
+        .filter_map(|result| result.failure.as_ref())
         .any(|failure| failure.code == CONSENT_INVALID);
     let code = marker.code.as_deref();
     let written = match code {
@@ -676,21 +678,18 @@ fn weakest(claims: impl IntoIterator<Item = RequestedClaimV1>) -> RequestedClaim
 fn ended_member(
     requested: RequestedClaimV1,
     content: ContentMemberV1,
-    stored: StoredResultV1,
+    result: MemberResultV1,
 ) -> MemberV1 {
-    let result = stored.record;
     MemberV1 {
         condition: content.condition,
-        plan_digest: content.plan_digest,
         replay_claim: result_claim(requested, &result),
-        result_digest: Some(stored.payload_digest),
+        disclosed_digest: Some(*blake3::hash(&result.disclosed_bytes()).as_bytes()),
         ended: Some(result.state),
         view: ForkMemberViewV1 {
             label: content.label,
             state: result.state.into(),
             timeline_id: result.timeline_id,
             fork_generation: result.fork_generation,
-            suffix_digest: result.suffix_digest,
             recomputed_through_tick: result.committed_through_tick,
             failure: result.failure,
             counterfactual_claim: COUNTERFACTUAL_CLAIM,
@@ -749,16 +748,14 @@ fn open_member(
         .flatten();
     Ok(MemberV1 {
         condition: content.condition,
-        plan_digest: content.plan_digest,
         replay_claim: requested,
-        result_digest: None,
+        disclosed_digest: None,
         ended: None,
         view: ForkMemberViewV1 {
             label: content.label,
             state: child.map_or(LifecycleV1::Admitted, |_| LifecycleV1::Forking),
             timeline_id: child.map(|child| child.inner()),
             fork_generation: progress.map(|(generation, _)| generation),
-            suffix_digest: None,
             recomputed_through_tick: progress.map(|(_, tick)| tick),
             failure: None,
             counterfactual_claim: COUNTERFACTUAL_CLAIM,
@@ -770,15 +767,15 @@ fn open_member(
 fn recorded_member(
     requested: RequestedClaimV1,
     content: ContentMemberV1,
-    stored: StoredResultV1,
+    result: MemberResultV1,
     child: Option<TimelineId>,
 ) -> Result<MemberV1, CounterfactualReadErrorV1> {
     let known = child.map(|child| child.inner());
-    let named = stored.record.timeline_id;
+    let named = result.timeline_id;
     if named.is_some_and(|named| known != Some(named)) {
         return Err(CounterfactualReadErrorV1::Corrupt);
     }
-    Ok(ended_member(requested, content, stored))
+    Ok(ended_member(requested, content, result))
 }
 
 /// The kind as the provenance digest names it.
@@ -789,27 +786,27 @@ const fn provenance_kind(kind: CounterfactualKindV1) -> &'static str {
     }
 }
 
-/// Append the `[plan digest, result payload digest | null]` pair of each member.
-fn put_member_digests(out: &mut Vec<u8>, members: &[MemberV1]) {
+/// Append each member's disclosed result digest, or null until it has ended.
+fn put_disclosed_digests(out: &mut Vec<u8>, members: &[MemberV1]) {
     cbor::array(out, members.len());
     for member in members {
-        cbor::array(out, 2);
-        put_digest(out, &member.plan_digest);
-        put_opt(out, member.result_digest.as_ref(), put_digest);
+        put_opt(out, member.disclosed_digest.as_ref(), put_digest);
     }
 }
 
 /// The digest a Fork or an Ensemble reports as its provenance.
 ///
-/// The hashed bytes are the domain, then one canonical CBOR array of ten items:
-/// the origin, the resource kind, the Principal, the actor, the claim Event ID,
-/// the claim payload digest, a `[plan digest, result payload digest | null]`
-/// pair per member in ordinal order, and the mode profile's identifier, digest
-/// and binding epoch. IDs are ULID text and digests lowercase hex text.
+/// The hashed bytes are the domain, then one canonical CBOR array of eleven
+/// items: the origin, the resource kind, the Principal, the actor, the claim
+/// Event ID, the claim payload digest, the request digest, a list with each
+/// member's disclosed result digest or null in ordinal order, and the mode
+/// profile's identifier, digest and binding epoch. IDs are ULID text and
+/// digests lowercase hex text.
 fn provenance_digest(
     claim_event_id: Ulid,
     claim: &ClaimRecordV1,
     claim_digest: &[u8; 32],
+    request_digest: &[u8; 32],
     members: &[MemberV1],
     mode: ClaimModeProfileV1,
 ) -> [u8; 32] {
@@ -821,7 +818,8 @@ fn provenance_digest(
     put_ulid(&mut out, &claim.actor_entity_id);
     put_ulid(&mut out, &claim_event_id);
     put_digest(&mut out, claim_digest);
-    put_member_digests(&mut out, members);
+    put_digest(&mut out, request_digest);
+    put_disclosed_digests(&mut out, members);
     cbor::text(&mut out, mode.profile.as_str());
     put_digest(&mut out, &mode.digest);
     cbor::unsigned(&mut out, mode.binding_epoch.get());
@@ -846,7 +844,7 @@ fn read_resource(
     let mut results = member_results(host, claim)?;
     let revoked = results
         .values()
-        .filter_map(|stored| stored.record.failure.as_ref())
+        .filter_map(|result| result.failure.as_ref())
         .any(|failure| failure.code == REVOKED);
     if revoked {
         return Err(CounterfactualReadErrorV1::Revoked);
@@ -867,8 +865,8 @@ fn read_resource(
         .zip(0..)
         .map(|(content, member)| {
             let child = timelines.member(query.claim_event_id, member);
-            if let Some(stored) = results.remove(&member) {
-                recorded_member(requested, content, stored, child)
+            if let Some(result) = results.remove(&member) {
+                recorded_member(requested, content, result, child)
             } else {
                 open_member(host, requested, content, child)
             }
@@ -876,12 +874,13 @@ fn read_resource(
         .collect::<Result<Vec<_>, _>>()?;
     let replay_claim = weakest(members.iter().map(|member| member.replay_claim));
     let generation = members.iter().fold(1, |generation, member| {
-        generation + u64::from(member.result_digest.is_some())
+        generation + u64::from(member.disclosed_digest.is_some())
     });
     let provenance_digest = provenance_digest(
         query.claim_event_id,
         &record,
         &located.claim_digest,
+        &content.request_digest,
         &members,
         mode_profile,
     );

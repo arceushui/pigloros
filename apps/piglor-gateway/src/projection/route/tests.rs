@@ -524,6 +524,7 @@ async fn the_provenance_digest_does_not_depend_on_the_filter() {
         let view = ProjectionV1 {
             timeline_id: timeline,
             at_seq: Seq::from_u64(1),
+            generation: 0,
             page: page.clone(),
             values_shown,
             mode: mode.clone(),
