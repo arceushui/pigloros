@@ -3184,7 +3184,7 @@
         "tags": [
           "fork"
         ],
-        "description": "Draft: Admit one Fork of a committed Decision Preview's factual Timeline under the `fork.create` grant. The request records its claim and answers `202`; a worker creates the Fork Timeline and recomputes the suffix. The order is: a malformed body, a missing or malformed `Idempotency-Key` (`400`), an oversized body (`413`) and another content type (`415`) before the authority decision; then the decision and the Principal's in-flight slot (`429`); then, for a Gateway without a Local erasure composition, `503`; then the claim of the key (`409 idempotency-conflict`, or `410` when its content was erased); an exact retry re-checks both consents and answers `202` with the same bytes; a fresh request passes the profile gate (`409`), the preview, room and parent cut (`404`), the Intervention checks (`422`) and the consent decision (`403`), and is then committed under the quotas (`429`). The preview binds only the Scenario Room revision and the factual Timeline, not the Fork's execution profile. It is not registered by the current Gateway router; its golden examples validate the contract shape only.",
+        "description": "Draft: Admit one Fork of a committed Decision Preview's factual Timeline under the `fork.create` grant. The request records its claim and answers `202`; a worker creates the Fork Timeline and recomputes the suffix. The order is: a malformed body, a missing or malformed `Idempotency-Key` (`400`), an oversized body (`413`) and another content type (`415`) before the authority decision; then the decision and the Principal's in-flight slot (`429`); then, for a Gateway without a Local erasure composition, `503`; then the claim of the key (`409 idempotency-conflict`, or `410` when its content was erased); an exact retry re-checks both consents and answers `202` with the same bytes; a fresh request passes the profile gate (`409`), the preview, room and parent cut (`404`), the Intervention checks (`422`) and the consent decision (`403`), and is then committed under the quotas (`429`). The preview binds only the Scenario Room revision and the factual Timeline, not the Fork's execution profile. It is not registered by the current Gateway router; its golden examples validate the contract shape only. The receipt's `bound_inputs` are `preview`, the preview's `provenance.digest`, `request`, the digest of the stored request, and `execution_profile`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/PreviewId"
@@ -3430,7 +3430,7 @@
         "tags": [
           "ensemble"
         ],
-        "description": "Draft: Admit an ordered ensemble of Forks including an explicitly labelled adversarial condition under the `ensemble.create` grant. Admission follows the order of `createFork`; one `EnsemblePlan` digest binds the ordered Fork plans and conditions, and every Fork shares the parent cut, profile and horizon. A condition that the Gateway cannot run yet (see `CreateEnsembleRequest`) is `422` right after decode, before the authority decision and the claim. It is not registered by the current Gateway router; its golden examples validate the contract shape only.",
+        "description": "Draft: Admit an ordered ensemble of Forks including an explicitly labelled adversarial condition under the `ensemble.create` grant. Admission follows the order of `createFork`; one `EnsemblePlan` digest binds the ordered Fork plans and conditions, and every Fork shares the parent cut, profile and horizon. A condition that the Gateway cannot run yet (see `CreateEnsembleRequest`) is `422` right after decode, before the authority decision and the claim. It is not registered by the current Gateway router; its golden examples validate the contract shape only. The receipt's `bound_inputs` are `preview`, the preview's `provenance.digest`, `request`, the digest of the stored request, and `execution_profile`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/PreviewId"
@@ -8382,13 +8382,12 @@
         "$id": "urn:pigloros:gateway:v1:schema:fork-member",
         "x-pigloros-maturity": "draft",
         "type": "object",
-        "description": "The members shared by a Fork and every ensemble Fork, so the two cannot drift. `state` is `admitted` (the claim committed, no Fork Timeline yet), `forking` (the Fork Timeline exists and the run has not finished), `complete` (a Completed result through the horizon), `incomplete` (a generation committed and the run stopped), `failed` (it stopped before any generation committed) or `degraded` (reserved; nothing produces it yet). `timeline_id` and `fork_generation` are null until the Fork Timeline and a generation exist; a stopped member that has a Fork Timeline keeps its `timeline_id`. `suffix_digest` is non-null only when `state` is `complete`: no partial suffix is authoritative. `recomputed_through_tick` is the committed Tick of the current generation, null before one commits. `failure` is non-null exactly when `state` is `failed` or `incomplete`. `counterfactual_claim` is what this member claims.",
+        "description": "The members shared by a Fork and every ensemble Fork, so the two cannot drift. `state` is `admitted` (the claim committed, no Fork Timeline yet), `forking` (the Fork Timeline exists and the run has not finished), `complete` (a Completed result through the horizon), `incomplete` (a generation committed and the run stopped), `failed` (it stopped before any generation committed) or `degraded` (reserved; nothing produces it yet). `timeline_id` and `fork_generation` are null until the Fork Timeline and a generation exist; a stopped member that has a Fork Timeline keeps its `timeline_id`. `recomputed_through_tick` is the committed Tick of the current generation, null before one commits. `failure` is non-null exactly when `state` is `failed` or `incomplete`. `counterfactual_claim` is what this member claims.",
         "required": [
           "label",
           "timeline_id",
           "fork_generation",
           "state",
-          "suffix_digest",
           "recomputed_through_tick",
           "failure",
           "counterfactual_claim"
@@ -8430,16 +8429,6 @@
               "degraded"
             ]
           },
-          "suffix_digest": {
-            "oneOf": [
-              {
-                "$ref": "urn:pigloros:gateway:v1:schema:digest"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "recomputed_through_tick": {
             "type": [
               "integer",
@@ -8473,9 +8462,6 @@
             },
             "then": {
               "properties": {
-                "suffix_digest": {
-                  "$ref": "urn:pigloros:gateway:v1:schema:digest"
-                },
                 "timeline_id": {
                   "$ref": "urn:pigloros:gateway:v1:schema:ulid"
                 },
@@ -8483,13 +8469,6 @@
                   "type": "integer",
                   "minimum": 0,
                   "maximum": 9007199254740991
-                }
-              }
-            },
-            "else": {
-              "properties": {
-                "suffix_digest": {
-                  "type": "null"
                 }
               }
             }
@@ -8826,7 +8805,7 @@
         "$id": "urn:pigloros:gateway:v1:schema:ensemble",
         "x-pigloros-maturity": "draft",
         "type": "object",
-        "description": "An ordered ensemble of generation-isolated Forks with complete endogenous suffix recomputation. Each Fork carries the shared Fork members plus its `ordinal`, `condition`, `condition_index`, `replicate_index` and `control_check`; `condition: adversarial` is a declared adversarial condition, a label with no engine semantics. A Fork that is not `complete` exposes no suffix digest: no partial suffix is authoritative, and a `failed` or `incomplete` Fork names its failure. `state` is derived from the Forks: `admitted` when every Fork is `admitted`, `forking` while any Fork runs or some Forks have not started after another began, `complete` when every Fork is `complete`, `failed` when no Fork runs and every Fork is `failed`, `incomplete` when no Fork runs, some Fork is not `complete` and at least one committed a generation, and `degraded`, which is reserved. A `complete` ensemble has only complete Forks. `replay_claim` is `incompatible-profile` if any Fork's claim is, and otherwise the weakest Fork claim; it cannot be stronger than `structural-only` when any Fork is `incomplete`. Fork ordinals are unique and contiguous from 0 in array order; JSON Schema cannot express that, so the contract check enforces it on every example. `tier` is derived from the request's `profile_id`. `counterfactual_claim` is the weakest member claim, `profile-recomputation` being stronger than `recorded-counterfactual`, excluding the `control_check` member. A `recorded-counterfactual` ensemble is replayable exactly from its records; not recomputable by another party; deterministic claims do not apply.",
+        "description": "An ordered ensemble of generation-isolated Forks with complete endogenous suffix recomputation. Each Fork carries the shared Fork members plus its `ordinal`, `condition`, `condition_index`, `replicate_index` and `control_check`; `condition: adversarial` is a declared adversarial condition, a label with no engine semantics. A `failed` or `incomplete` Fork names its failure. `state` is derived from the Forks: `admitted` when every Fork is `admitted`, `forking` while any Fork runs or some Forks have not started after another began, `complete` when every Fork is `complete`, `failed` when no Fork runs and every Fork is `failed`, `incomplete` when no Fork runs, some Fork is not `complete` and at least one committed a generation, and `degraded`, which is reserved. A `complete` ensemble has only complete Forks. `replay_claim` is `incompatible-profile` if any Fork's claim is, and otherwise the weakest Fork claim; it cannot be stronger than `structural-only` when any Fork is `incomplete`. Fork ordinals are unique and contiguous from 0 in array order; JSON Schema cannot express that, so the contract check enforces it on every example. `tier` is derived from the request's `profile_id`. `counterfactual_claim` is the weakest member claim, `profile-recomputation` being stronger than `recorded-counterfactual`, excluding the `control_check` member. A `recorded-counterfactual` ensemble is replayable exactly from its records; not recomputable by another party; deterministic claims do not apply.",
         "allOf": [
           {
             "$ref": "urn:pigloros:gateway:v1:schema:resource-envelope"
@@ -10750,7 +10729,6 @@
                 "reached_tick",
                 "failure",
                 "stop_reason",
-                "result_digest",
                 "served_models",
                 "horizon_bound_ticks"
               ],
@@ -10810,16 +10788,6 @@
                     null,
                     "population-member-is-person",
                     "participant-is-person"
-                  ]
-                },
-                "result_digest": {
-                  "oneOf": [
-                    {
-                      "$ref": "urn:pigloros:gateway:v1:schema:digest"
-                    },
-                    {
-                      "type": "null"
-                    }
                   ]
                 },
                 "served_models": {
@@ -10891,29 +10859,6 @@
                 }
               },
               "allOf": [
-                {
-                  "if": {
-                    "properties": {
-                      "state": {
-                        "const": "complete"
-                      }
-                    }
-                  },
-                  "then": {
-                    "properties": {
-                      "result_digest": {
-                        "$ref": "urn:pigloros:gateway:v1:schema:digest"
-                      }
-                    }
-                  },
-                  "else": {
-                    "properties": {
-                      "result_digest": {
-                        "type": "null"
-                      }
-                    }
-                  }
-                },
                 {
                   "if": {
                     "properties": {

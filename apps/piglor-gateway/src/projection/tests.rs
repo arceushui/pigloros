@@ -455,7 +455,10 @@ async fn a_stopped_store_answers_every_step_as_unavailable() {
     assert!(matches!(read, Err(GatewayError::StoreExecutorClosed)));
     let bounds = EventReadBounds::new(MAX_EVENT_PAYLOAD_BYTES, MAX_EVENT_TYPE_BYTES, 0, 1);
     assert!(matches!(
-        served.gateway.projection_cut(timeline, None, FIVE).await,
+        served
+            .gateway
+            .projection_cut(timeline, false, None, FIVE)
+            .await,
         Err(GatewayError::StoreExecutorClosed)
     ));
     assert!(matches!(

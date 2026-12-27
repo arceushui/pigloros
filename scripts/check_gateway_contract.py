@@ -745,6 +745,7 @@ def check_example(
         errors += fork_ordinal_errors(response["body"])
         errors += mode_profile_errors(response["body"], frozen=frozen)
     errors += contract.header_errors(declared, response.get("headers"))
+    errors += removed_name_errors(example)
     errors += result_errors(example)
     errors += generation_errors(example)
     if errors:
@@ -840,6 +841,28 @@ def unsafe_integers(value: object) -> list[str]:
     if nested is None:
         return unsafe_integer(value)
     return [error for item in nested for error in unsafe_integers(item)]
+
+
+# Digests a counterfactual resource does not serve, and the receipt names they had.
+REMOVED_NAMES = {
+    "createFork": {"fork_plan", "ensemble_plan"},
+    "createEnsemble": {"fork_plan", "ensemble_plan"},
+    "getFork": {"suffix_digest"},
+    "getEnsemble": {"suffix_digest"},
+    "getEnsembleResult": {"result_digest"},
+}
+
+
+def member_names(value: object) -> set[str]:
+    """The member names of every object inside `value`."""
+    own = set(value) if isinstance(value, dict) else set()
+    return own.union(*(member_names(item) for item in children(value) or []))
+
+
+def removed_name_errors(example: dict) -> list[str]:
+    removed = REMOVED_NAMES.get(example["operation_id"], set())
+    found = removed & member_names(example["response"].get("body"))
+    return [f"{name} is not served" for name in sorted(found)]
 
 
 def result_errors(example: dict) -> list[str]:
