@@ -2933,6 +2933,7 @@ pub(crate) fn admit_geography(
         .command_sender()
         .must()
         .admit_geo_location(request)
+        .must()
         .must();
     assert!(outcome.is_accepted());
 }
