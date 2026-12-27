@@ -14,6 +14,11 @@ const GOLDEN_PROVENANCE: &str = "b756215f2706ef698adb8ec381bcb4d298b49ffe26bde13
 const EMPTY_ROOT: &str = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262";
 const EMPTY_PROVENANCE: &str = "dabc3b6b2924f8ba93e25eb8de65db9ce6399760245b55c136ee1b9e5945dfb5";
 
+const WITHHELD_DIGEST_A: &str = "6e9eb50eec09181fc4b2dbf317a2a3368138aaa0ba9b7d0e1baa5886220c7844";
+const WITHHELD_ROOT: &str = "2114a5459b796469e9ee4094310dcc208dc915de0f45dd59562e894b014032a4";
+const WITHHELD_PROVENANCE: &str =
+    "606ed80b0ee190856deaa8b54237b7e2f8216e8b4bb09427133460ebf4be38a7";
+
 const ENTITY_A: &str = "01J00000000000000000000001";
 const ENTITY_B: &str = "01J00000000000000000000002";
 const TIMELINE: &str = "01J00000000000000000000301";
@@ -256,7 +261,7 @@ fn entries_come_in_entity_order_and_page_after_an_entity() {
 }
 
 #[test]
-fn every_page_and_limit_of_one_cut_has_the_same_state_root() {
+fn every_page_and_limit_of_one_cut_has_the_same_roots() {
     let events = golden_events();
     let pages = [
         folded_page(&events, 3, None, 1),
@@ -266,7 +271,26 @@ fn every_page_and_limit_of_one_cut_has_the_same_state_root() {
     ];
     for page in pages {
         assert_eq!(hex(&page.state_root), GOLDEN_ROOT);
+        assert_eq!(hex(&page.withheld_state_root), WITHHELD_ROOT);
     }
+}
+
+#[test]
+fn the_withheld_digest_and_root_cover_no_value() {
+    let entity_a = fixed_entity_id(ENTITY_A);
+    let digest = projection_withheld_state_digest_v1(entity_a);
+    assert_eq!(hex(&digest), WITHHELD_DIGEST_A);
+    let events = golden_events();
+    assert_ne!(
+        digest,
+        folded_page(&events, 3, None, 1).entries[0].state_digest
+    );
+    let mut changed = events.clone();
+    changed[2].payload = CanonicalBytes::from_static(b"b-other");
+    changed[2].id = fixed_event_id("01J00000000000000000000104");
+    let pages = [&events, &changed].map(|events| folded_page(events, 3, None, 100));
+    assert_ne!(pages[0].state_root, pages[1].state_root);
+    assert_eq!(pages[0].withheld_state_root, pages[1].withheld_state_root);
 }
 
 #[test]
@@ -330,6 +354,7 @@ fn events_the_reducer_does_not_project_give_an_empty_cut() {
     let page = folded_page(&events, 1, None, 100);
     assert_eq!((page.entries, page.more_remain), (Vec::new(), false));
     assert_eq!(hex(&page.state_root), EMPTY_ROOT);
+    assert_eq!(hex(&page.withheld_state_root), EMPTY_ROOT);
 }
 
 #[test]
@@ -383,6 +408,23 @@ fn the_provenance_digest_matches_its_frozen_vectors() {
     assert_eq!(hex(&empty.state_root), EMPTY_ROOT);
     let empty_digest =
         projection_provenance_digest_v1(timeline, Seq::ZERO, "world", &empty.state_root);
+    assert_eq!(hex(&empty_digest), EMPTY_PROVENANCE);
+}
+
+#[test]
+fn the_provenance_digest_of_a_withheld_cut_matches_its_frozen_vectors() {
+    let timeline = fixed_timeline_id(TIMELINE);
+    let page = folded_page(&golden_events(), 3, None, 1);
+    let digest = projection_provenance_digest_v1(
+        timeline,
+        Seq::from_u64(3),
+        "world",
+        &page.withheld_state_root,
+    );
+    assert_eq!(hex(&digest), WITHHELD_PROVENANCE);
+    let empty = folded_page(&[], 0, None, 1);
+    let empty_digest =
+        projection_provenance_digest_v1(timeline, Seq::ZERO, "world", &empty.withheld_state_root);
     assert_eq!(hex(&empty_digest), EMPTY_PROVENANCE);
 }
 

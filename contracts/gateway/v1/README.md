@@ -401,9 +401,10 @@ demand, and answers one page of the entities of that cut.
   withheld member and before it would exceed `response_body_bytes`, and its first entry is always
   shown. `next_cursor` is null on the last page; otherwise pass it back as `?cursor=` (with the
   same `at_seq`, if given), which continues the same cut. `state_digest` is the BLAKE3 digest of
-  the last World observation projected for the entity, and `provenance.digest` binds the Timeline,
-  the cut and every entity of the cut, so it equals on every page and under every filter.
-  `generation` is `0`, `execution_profile` is `epf1` `unavailable` (`not-installed`), and
+  the last World observation projected for the entity or, when its value is withheld, of the
+  entity ID alone, and `provenance.digest` binds the Timeline, the cut and every entity of the cut
+  with the `state_digest` served for it, so it equals on every page while the
+  caller's grant is unchanged. `generation` is `0`, `execution_profile` is `epf1` `unavailable` (`not-installed`), and
   `mode_profile` is the binding current when the page is computed.
 - **No appender.** Every Timeline the Gateway can write folds to an empty page today, because no
   route appends a World observation.
@@ -526,7 +527,9 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   (one `404 not-found-or-unavailable`), the Intervention checks (`422 admission-rejected`), the
   consents (`403 consent-invalid` or `revoked`) and the commit under the quotas (`429`). An exact
   retry re-checks both stored consents and answers `202` with the same bytes. `createReplay` has
-  no erasure-composition check and no Intervention check.
+  no erasure-composition check and no Intervention check. The `bound_inputs` of a Fork or
+  ensemble receipt are `preview`, the preview's `provenance.digest`, `request`, the digest of the
+  stored request, and `execution_profile`.
 - **Profiles.** A Fork or ensemble accepts only the bound mode's `deterministic-*` profile with
   an installed EPF1 (strict tier) and, once installed, the mode's recording profile (recorded
   tier); `replay-v1` folds committed history only and every `live-*` profile is refused, both
@@ -554,7 +557,6 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   `complete` (a verification record was sealed, whatever its `verification_outcome`), `failed` or
   `degraded`. `timeline_id` and `fork_generation` are null until the Fork Timeline and a
   generation exist, and a member stopped after its Fork Timeline exists keeps `timeline_id`.
-  `suffix_digest` is non-null only when `complete`, so no partial suffix is authoritative.
   `failure` is `{code, retryable}` exactly when a member is `failed` or `incomplete`, and a
   Replay's exactly when it is `failed`. `code` is open within v1; the emitted codes are
   `counterfactual-incomplete`, `dependency-graph-incomplete`, `incompatible-profile`,
@@ -686,20 +688,36 @@ to the TRX1 `export_id`.
   are never retracted.
 - **Subject scope.** The data of the subject is the Timelines an erasure would freeze: every
   Timeline, root or Fork, owned by the acting entity, and every Fork descendant of one of them
-  whatever its owner, and every Preference and OptionSpec revision of the subject. Scenario Rooms,
-  Decision Previews, host Timelines, the actor's Events in other Timelines and Events by others
+  whatever its owner, and every Preference and OptionSpec revision of the subject. Counterfactual
+  Timelines are no `events` member: the actor's `counterfactual-results` root and every
+  counterfactual Fork Timeline. Scenario Rooms, Decision Previews, host Timelines, the computed
+  suffixes of counterfactual Forks, the actor's Events in other Timelines and Events by others
   about the actor are out of scope. An export never discloses a payload byte the served reads
   would not disclose to the same actor: an Event of a subject-controlled type or of another entity
   is a withheld row that keeps only its position, and a Fork descendant of another owner has its
-  owner field closed. The wall time of an unsigned Event is not exported; a signed Event carries
+  owner field closed. The two exceptions are in the `ensemble` member below. The wall time of an
+  unsigned Event is not exported; a signed Event carries
   the signing context its signature covers. A withheld row has no hash, so the store's chain
   cannot be re-verified across it. An `include` of `revisions` pins every Preference and
   `OptionSpec` revision of the acting subject, erased ones included, in key order: a stored
   revision is an `EXR1` member with its content, an erased one a member that keeps only the
   revision's identity and subject and is `structural-only`, so an export that lists an erased
   revision never claims `exact`. No other subject's revision is listed.
+- **Counterfactual requests and results.** An `include` of `ensemble` adds at most one member,
+  after the revisions, when the actor's `counterfactual-results` root exists: an `EXC1` record of
+  that root up to its pinned head. A request content or result record is a disclosed row, also for
+  Forks that never ran; every other Event is a withheld row, with reason 1 for a
+  subject-controlled type and reason 2 for any other. A disclosed row is a form of the stored
+  Event, not its exact bytes: it leaves out every digest over data that stays on the host. It is
+  kept whatever the Event's entity, and it holds what the subject wrote, any Intervention target
+  text included. It also holds the request digest and the provenance items of a result
+  (descriptor hash, parent head and Tick boundary sequences, scheduler seed and Plugin composition
+  hash), which the Fork and ensemble reads do not show. The member counts against the same bounds
+  as the other data members, so an export of `ensemble` can pass `export_read_bytes` while an
+  export of `events` succeeds. No complete access copy is promised: the computed suffixes are not
+  exported.
 - **Admission.** A malformed body, an `external_copy_acknowledged` that is not `true`, an
-  `include` outside `events` and `revisions` and a missing or malformed `Idempotency-Key` are
+  `include` outside `events`, `revisions` and `ensemble` and a missing or malformed `Idempotency-Key` are
   `400 invalid-request` before the decision; any `schema_version` number but the integer 1 is
   `400 unsupported-version`. After the decision and the consent check, the same key with another
   request is `409 idempotency-conflict` and an exact retry answers the original `202` bytes, also
@@ -727,8 +745,8 @@ to the TRX1 `export_id`.
   identity), `media_type`, `digest` and `byte_size` (both null exactly when `state` is
   `evidence-missing`), `state`, `replay_claim` and `optionality`. A member without evidence is
   withheld as `/members/<i>/digest`, `<i>` being its position in the page, and a page stops
-  before a 65th withheld entry. The reason is `deleted`, or `unavailable` for the `events`
-  member of a Timeline the store hides for geographic evidence and does not refuse as frozen,
+  before a 65th withheld entry. The reason is `deleted`, or `unavailable` for the `events` or
+  `ensemble` member of a Timeline the store hides for geographic evidence and does not refuse as frozen,
   also when that evidence arrives after the export was created. The export's `replay_claim` is
   the weakest required member's; `state` is `exported`, or `degraded` once a member available at creation is
   `evidence-missing` or `structural-only`. `generation` is the store's redaction generation. An
@@ -754,7 +772,7 @@ to the TRX1 `export_id`.
 - **Mode profiles.** An exported commit written while the store was unbound, and a revision
   erased before the export, contribute no `produced_under_mode_profiles` entry.
 - **Erasure.** An erasure changes no stored record of an export. The next read sees each affected
-  member weaker (a frozen Timeline's `events` member is `evidence-missing`, an erased revision
+  member weaker (a frozen Timeline's `events` or `ensemble` member is `evidence-missing`, an erased revision
   `structural-only`), so the export becomes `degraded`, its claim weakens and its manifest and
   `provenance.digest` change. The export's claim and `getErasure`'s describe different artifacts:
   the erasure's is derived over its own closure, the export's over its members. Member bytes a

@@ -45,7 +45,6 @@
       "label": "Ordinary alternative",
       "timeline_id": "01JC0GATEWAYW9F0RK00000001",
       "fork_generation": 1,
-      "suffix_digest": "1414141414141414141414141414141414141414141414141414141414141414",
       "recomputed_through_tick": 123,
       "failure": null,
       "replay_claim": "exact",

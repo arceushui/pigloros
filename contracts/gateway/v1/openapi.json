@@ -3169,7 +3169,7 @@
         "tags": [
           "fork"
         ],
-        "description": "Draft: Admit one Fork of a committed Decision Preview's factual Timeline under the `fork.create` grant. The request records its claim and answers `202`; a worker creates the Fork Timeline and recomputes the suffix. The order is: a malformed body, a missing or malformed `Idempotency-Key` (`400`), an oversized body (`413`) and another content type (`415`) before the authority decision; then the decision and the Principal's in-flight slot (`429`); then, for a Gateway without a Local erasure composition, `503`; then the claim of the key (`409 idempotency-conflict`, or `410` when its content was erased); an exact retry re-checks both consents and answers `202` with the same bytes; a fresh request passes the profile gate (`409`), the preview, room and parent cut (`404`), the Intervention checks (`422`) and the consent decision (`403`), and is then committed under the quotas (`429`). The preview binds only the Scenario Room revision and the factual Timeline, not the Fork's execution profile. It is not registered by the current Gateway router; its golden examples validate the contract shape only.",
+        "description": "Draft: Admit one Fork of a committed Decision Preview's factual Timeline under the `fork.create` grant. The request records its claim and answers `202`; a worker creates the Fork Timeline and recomputes the suffix. The order is: a malformed body, a missing or malformed `Idempotency-Key` (`400`), an oversized body (`413`) and another content type (`415`) before the authority decision; then the decision and the Principal's in-flight slot (`429`); then, for a Gateway without a Local erasure composition, `503`; then the claim of the key (`409 idempotency-conflict`, or `410` when its content was erased); an exact retry re-checks both consents and answers `202` with the same bytes; a fresh request passes the profile gate (`409`), the preview, room and parent cut (`404`), the Intervention checks (`422`) and the consent decision (`403`), and is then committed under the quotas (`429`). The preview binds only the Scenario Room revision and the factual Timeline, not the Fork's execution profile. It is not registered by the current Gateway router; its golden examples validate the contract shape only. The receipt's `bound_inputs` are `preview`, the preview's `provenance.digest`, `request`, the digest of the stored request, and `execution_profile`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/PreviewId"
@@ -3415,7 +3415,7 @@
         "tags": [
           "ensemble"
         ],
-        "description": "Draft: Admit an ordered ensemble of Forks including an explicitly labelled adversarial condition under the `ensemble.create` grant. Admission follows the order of `createFork`; one `EnsemblePlan` digest binds the ordered Fork plans and conditions, and every Fork shares the parent cut, profile and horizon. A condition that the Gateway cannot run yet (see `CreateEnsembleRequest`) is `422` right after decode, before the authority decision and the claim. It is not registered by the current Gateway router; its golden examples validate the contract shape only.",
+        "description": "Draft: Admit an ordered ensemble of Forks including an explicitly labelled adversarial condition under the `ensemble.create` grant. Admission follows the order of `createFork`; one `EnsemblePlan` digest binds the ordered Fork plans and conditions, and every Fork shares the parent cut, profile and horizon. A condition that the Gateway cannot run yet (see `CreateEnsembleRequest`) is `422` right after decode, before the authority decision and the claim. It is not registered by the current Gateway router; its golden examples validate the contract shape only. The receipt's `bound_inputs` are `preview`, the preview's `provenance.digest`, `request`, the digest of the stored request, and `execution_profile`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/PreviewId"
@@ -5170,7 +5170,7 @@
         "tags": [
           "export"
         ],
-        "description": "Admit one Subject Export of the acting subject's own data under the `export.create` grant. The subject is the Local Principal acting as `x-piglor-actor-entity`; its data is the Timelines it owns, the Fork descendants of those Timelines whatever their owner, and its revisions. The export is pinned at creation: the claim records the Timelines with their heads and the revisions, and every later read rebuilds the members of exactly that cut. The order is: a malformed body, an `external_copy_acknowledged` that is not `true`, an `include` outside `events` and `revisions`, a missing or malformed `Idempotency-Key` and a `schema_version` that is not the integer 1 (`400`: `unsupported-version` for any other number), an oversized body (`413`) and another content type (`415`) before the authority decision; then the decision; then the consent: the decision must be taken on a consent whose grant lists the data category `export` with purpose `operation`, whose subject is the acting entity and which has `export_permitted` (`403 consent-invalid` otherwise, `403 revoked` for a revoked consent), checked before an exact retry is answered; then the claim lookup: the same key with another request is `409 idempotency-conflict`, and an exact retry answers the original `202` receipt bytes without building anything. A fresh request then takes the store-wide build slot (retryable `429` while another export build runs) and builds and evaluates every member in one store command, under the per-minute quota and the store ceiling (`429`), and commits one `export.request.v1` claim on the host-owned `exports` Timeline. The `202` receipt names the export: `request_id` = `operation_id` = the export ID, the claim Event's ID. It never claims that anything was exported: `getExport` reports the state.",
+        "description": "Admit one Subject Export of the acting subject's own data under the `export.create` grant. The subject is the Local Principal acting as `x-piglor-actor-entity`; its data is the Timelines it owns and the Fork descendants of those Timelines whatever their owner, both without the counterfactual Timelines, its revisions and its counterfactual requests and results. `include` names the classes to export: `events` for the Timelines, `revisions` for the revisions and `ensemble` for the counterfactual requests and results. The export is pinned at creation: the claim records the Timelines with their heads, the actor's `counterfactual-results` root among them for `ensemble`, and the revisions, and every later read rebuilds the members of exactly that cut. The order is: a malformed body, an `external_copy_acknowledged` that is not `true`, an `include` outside `events`, `revisions` and `ensemble`, a missing or malformed `Idempotency-Key` and a `schema_version` that is not the integer 1 (`400`: `unsupported-version` for any other number), an oversized body (`413`) and another content type (`415`) before the authority decision; then the decision; then the consent: the decision must be taken on a consent whose grant lists the data category `export` with purpose `operation`, whose subject is the acting entity and which has `export_permitted` (`403 consent-invalid` otherwise, `403 revoked` for a revoked consent), checked before an exact retry is answered; then the claim lookup: the same key with another request is `409 idempotency-conflict`, and an exact retry answers the original `202` receipt bytes without building anything. A fresh request then takes the store-wide build slot (retryable `429` while another export build runs) and builds and evaluates every member in one store command, under the per-minute quota and the store ceiling (`429`), and commits one `export.request.v1` claim on the host-owned `exports` Timeline. The `202` receipt names the export: `request_id` = `operation_id` = the export ID, the claim Event's ID. It never claims that anything was exported: `getExport` reports the state.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -8117,7 +8117,7 @@
       "ProjectionView": {
         "$id": "urn:pigloros:gateway:v1:schema:projection",
         "type": "object",
-        "description": "One page of the Projection of a root Timeline at a Projection Cut. `id` and `timeline_id` are the Timeline and `generation` is 0: Forks and their generations are not served. `at_seq` and `fold_cursor` are the cut, the last committed sequence folded. `entries` are the World bodies of the cut by entity ID, ascending; `state_digest` is the BLAKE3 of the last observation projected for the entity, and `provenance.digest` binds the Timeline, the cut and every entity of the cut, so it does not depend on the page or the filter. A page stops early, with a `next_cursor`, before a 65th withheld member (`withheld_members`) and before it would exceed `response_body_bytes`. `mode_profile` is the binding current when the page is computed.",
+        "description": "One page of the Projection of a root Timeline at a Projection Cut. `id` and `timeline_id` are the Timeline and `generation` is 0: Forks and their generations are not served. `at_seq` and `fold_cursor` are the cut, the last committed sequence folded. `entries` are the World bodies of the cut by entity ID, ascending; `state_digest` is the BLAKE3 of the last observation projected for the entity or, when its value is withheld, of the entity ID alone, and `provenance.digest` binds the Timeline, the cut and every entity of the cut with the `state_digest` served for it, so it does not depend on the page. A page stops early, with a `next_cursor`, before a 65th withheld member (`withheld_members`) and before it would exceed `response_body_bytes`. `mode_profile` is the binding current when the page is computed.",
         "allOf": [
           {
             "$ref": "urn:pigloros:gateway:v1:schema:resource-envelope"
@@ -8367,13 +8367,12 @@
         "$id": "urn:pigloros:gateway:v1:schema:fork-member",
         "x-pigloros-maturity": "draft",
         "type": "object",
-        "description": "The members shared by a Fork and every ensemble Fork, so the two cannot drift. `state` is `admitted` (the claim committed, no Fork Timeline yet), `forking` (the Fork Timeline exists and the run has not finished), `complete` (a Completed result through the horizon), `incomplete` (a generation committed and the run stopped), `failed` (it stopped before any generation committed) or `degraded` (reserved; nothing produces it yet). `timeline_id` and `fork_generation` are null until the Fork Timeline and a generation exist; a stopped member that has a Fork Timeline keeps its `timeline_id`. `suffix_digest` is non-null only when `state` is `complete`: no partial suffix is authoritative. `recomputed_through_tick` is the committed Tick of the current generation, null before one commits. `failure` is non-null exactly when `state` is `failed` or `incomplete`. `counterfactual_claim` is what this member claims.",
+        "description": "The members shared by a Fork and every ensemble Fork, so the two cannot drift. `state` is `admitted` (the claim committed, no Fork Timeline yet), `forking` (the Fork Timeline exists and the run has not finished), `complete` (a Completed result through the horizon), `incomplete` (a generation committed and the run stopped), `failed` (it stopped before any generation committed) or `degraded` (reserved; nothing produces it yet). `timeline_id` and `fork_generation` are null until the Fork Timeline and a generation exist; a stopped member that has a Fork Timeline keeps its `timeline_id`. `recomputed_through_tick` is the committed Tick of the current generation, null before one commits. `failure` is non-null exactly when `state` is `failed` or `incomplete`. `counterfactual_claim` is what this member claims.",
         "required": [
           "label",
           "timeline_id",
           "fork_generation",
           "state",
-          "suffix_digest",
           "recomputed_through_tick",
           "failure",
           "counterfactual_claim"
@@ -8415,16 +8414,6 @@
               "degraded"
             ]
           },
-          "suffix_digest": {
-            "oneOf": [
-              {
-                "$ref": "urn:pigloros:gateway:v1:schema:digest"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "recomputed_through_tick": {
             "type": [
               "integer",
@@ -8458,9 +8447,6 @@
             },
             "then": {
               "properties": {
-                "suffix_digest": {
-                  "$ref": "urn:pigloros:gateway:v1:schema:digest"
-                },
                 "timeline_id": {
                   "$ref": "urn:pigloros:gateway:v1:schema:ulid"
                 },
@@ -8468,13 +8454,6 @@
                   "type": "integer",
                   "minimum": 0,
                   "maximum": 9007199254740991
-                }
-              }
-            },
-            "else": {
-              "properties": {
-                "suffix_digest": {
-                  "type": "null"
                 }
               }
             }
@@ -8811,7 +8790,7 @@
         "$id": "urn:pigloros:gateway:v1:schema:ensemble",
         "x-pigloros-maturity": "draft",
         "type": "object",
-        "description": "An ordered ensemble of generation-isolated Forks with complete endogenous suffix recomputation. Each Fork carries the shared Fork members plus its `ordinal`, `condition`, `condition_index`, `replicate_index` and `control_check`; `condition: adversarial` is a declared adversarial condition, a label with no engine semantics. A Fork that is not `complete` exposes no suffix digest: no partial suffix is authoritative, and a `failed` or `incomplete` Fork names its failure. `state` is derived from the Forks: `admitted` when every Fork is `admitted`, `forking` while any Fork runs or some Forks have not started after another began, `complete` when every Fork is `complete`, `failed` when no Fork runs and every Fork is `failed`, `incomplete` when no Fork runs, some Fork is not `complete` and at least one committed a generation, and `degraded`, which is reserved. A `complete` ensemble has only complete Forks. `replay_claim` is `incompatible-profile` if any Fork's claim is, and otherwise the weakest Fork claim; it cannot be stronger than `structural-only` when any Fork is `incomplete`. Fork ordinals are unique and contiguous from 0 in array order; JSON Schema cannot express that, so the contract check enforces it on every example. `tier` is derived from the request's `profile_id`. `counterfactual_claim` is the weakest member claim, `profile-recomputation` being stronger than `recorded-counterfactual`, excluding the `control_check` member. A `recorded-counterfactual` ensemble is replayable exactly from its records; not recomputable by another party; deterministic claims do not apply.",
+        "description": "An ordered ensemble of generation-isolated Forks with complete endogenous suffix recomputation. Each Fork carries the shared Fork members plus its `ordinal`, `condition`, `condition_index`, `replicate_index` and `control_check`; `condition: adversarial` is a declared adversarial condition, a label with no engine semantics. A `failed` or `incomplete` Fork names its failure. `state` is derived from the Forks: `admitted` when every Fork is `admitted`, `forking` while any Fork runs or some Forks have not started after another began, `complete` when every Fork is `complete`, `failed` when no Fork runs and every Fork is `failed`, `incomplete` when no Fork runs, some Fork is not `complete` and at least one committed a generation, and `degraded`, which is reserved. A `complete` ensemble has only complete Forks. `replay_claim` is `incompatible-profile` if any Fork's claim is, and otherwise the weakest Fork claim; it cannot be stronger than `structural-only` when any Fork is `incomplete`. Fork ordinals are unique and contiguous from 0 in array order; JSON Schema cannot express that, so the contract check enforces it on every example. `tier` is derived from the request's `profile_id`. `counterfactual_claim` is the weakest member claim, `profile-recomputation` being stronger than `recorded-counterfactual`, excluding the `control_check` member. A `recorded-counterfactual` ensemble is replayable exactly from its records; not recomputable by another party; deterministic claims do not apply.",
         "allOf": [
           {
             "$ref": "urn:pigloros:gateway:v1:schema:resource-envelope"
@@ -9665,12 +9644,13 @@
           "include": {
             "type": "array",
             "minItems": 1,
-            "maxItems": 2,
+            "maxItems": 3,
             "uniqueItems": true,
             "items": {
               "enum": [
                 "events",
-                "revisions"
+                "revisions",
+                "ensemble"
               ]
             }
           },
@@ -9683,7 +9663,7 @@
       "Export": {
         "$id": "urn:pigloros:gateway:v1:schema:export",
         "type": "object",
-        "description": "A pinned, content-addressed export of the acting subject's own data, paged by `next_cursor`. The members are the manifest (index 0, class `repro-manifest`), the `events` member of each Timeline the subject owns (Fork descendants included; another entity's Events and subject-controlled Event types are withheld rows that keep only their sequence) and the `revisions` members of its revisions. Each member has a `state` and a `replay_claim`; the export's `replay_claim` is the weakest required member's, so an erased Timeline or revision weakens it on a later read and a `degraded` export never claims `exact`. The manifest is unsigned. It lists every data member with the published inputs an offline evaluator needs; the evaluator matches its artifacts to rows by `ref`. The `digest` of a member is the BLAKE3 digest of its bytes under the domain the README states, and a member without evidence has none. An export never discloses a payload byte the served reads would not disclose to the same actor, and never another subject's data. `produced_under_mode_profiles` lists the GMP1 binding epochs of the exported commits; a commit written while the store was unbound, and a revision erased before the export, contribute none. It does not claim that external copies vanished.",
+        "description": "A pinned, content-addressed export of the acting subject's own data, paged by `next_cursor`. The members are the manifest (index 0, class `repro-manifest`), the `events` member of each Timeline the subject owns (Fork descendants included, counterfactual Timelines left out; another entity's Events and subject-controlled Event types are withheld rows that keep only their sequence), the `revisions` members of its revisions and at most one `ensemble` member with its counterfactual requests and results. That member's disclosed rows are forms of the stored records, not their exact bytes, and are kept whatever their entity; an Event of another type is a withheld row. The computed suffixes of counterfactual Forks are never exported. Each member has a `state` and a `replay_claim`; the export's `replay_claim` is the weakest required member's, so an erased Timeline or revision weakens it on a later read and a `degraded` export never claims `exact`. The manifest is unsigned. It lists every data member with the published inputs an offline evaluator needs; the evaluator matches its artifacts to rows by `ref`. The `digest` of a member is the BLAKE3 digest of its bytes under the domain the README states, and a member without evidence has none. An export never discloses a payload byte the served reads would not disclose to the same actor, and never another subject's data. The exception is the `ensemble` member: its disclosed rows are kept whatever their entity and carry any Intervention target text the subject wrote, and they hold the request digest and the provenance items of a result, which the Fork and ensemble reads do not show. `produced_under_mode_profiles` lists the GMP1 binding epochs of the exported commits; a commit written while the store was unbound, and a revision erased before the export, contribute none. It does not claim that external copies vanished.",
         "allOf": [
           {
             "$ref": "urn:pigloros:gateway:v1:schema:resource-envelope"
@@ -9851,7 +9831,7 @@
                     "calibration",
                     "ensemble"
                   ],
-                  "description": "The served classes are `repro-manifest`, `events` and `revisions`; the others are reserved."
+                  "description": "The served classes are `repro-manifest`, `events`, `revisions` and `ensemble`; the others are reserved."
                 },
                 "ref": {
                   "$ref": "urn:pigloros:gateway:v1:schema:digest",
@@ -10735,7 +10715,6 @@
                 "reached_tick",
                 "failure",
                 "stop_reason",
-                "result_digest",
                 "served_models",
                 "horizon_bound_ticks"
               ],
@@ -10795,16 +10774,6 @@
                     null,
                     "population-member-is-person",
                     "participant-is-person"
-                  ]
-                },
-                "result_digest": {
-                  "oneOf": [
-                    {
-                      "$ref": "urn:pigloros:gateway:v1:schema:digest"
-                    },
-                    {
-                      "type": "null"
-                    }
                   ]
                 },
                 "served_models": {
@@ -10876,29 +10845,6 @@
                 }
               },
               "allOf": [
-                {
-                  "if": {
-                    "properties": {
-                      "state": {
-                        "const": "complete"
-                      }
-                    }
-                  },
-                  "then": {
-                    "properties": {
-                      "result_digest": {
-                        "$ref": "urn:pigloros:gateway:v1:schema:digest"
-                      }
-                    }
-                  },
-                  "else": {
-                    "properties": {
-                      "result_digest": {
-                        "type": "null"
-                      }
-                    }
-                  }
-                },
                 {
                   "if": {
                     "properties": {

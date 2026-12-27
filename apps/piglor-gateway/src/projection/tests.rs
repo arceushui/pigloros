@@ -69,11 +69,16 @@ async fn seeing(directory: &tempfile::TempDir) -> Served {
 
 /// One World observation of `body` at `tick`, as its draft.
 pub(crate) fn observation(body: EntityId, tick: u64) -> EventDraft {
+    observation_at(body, tick, 1.0)
+}
+
+/// [`observation`] of a body at `pos_x`.
+pub(crate) fn observation_at(body: EntityId, tick: u64, pos_x: f32) -> EventDraft {
     let payload = WorldObservationV1 {
         body_entity_id: body,
         tick,
         step_index: 0,
-        pos_x: 1.0,
+        pos_x,
         pos_y: 2.0,
         pos_z: 3.0,
         orient_w: 1.0,
@@ -97,11 +102,17 @@ pub(crate) fn observation(body: EntityId, tick: u64) -> EventDraft {
 /// observation per body of `bodies`, at the tick of its position.
 pub(crate) async fn root_with(gateway: &Gateway, bodies: &[EntityId]) -> TimelineId {
     let timeline = TimelineId::new();
-    let owner = must(actor());
     let drafts = (1..)
         .zip(bodies)
         .map(|(tick, body)| observation(*body, tick))
-        .collect::<Vec<_>>();
+        .collect();
+    root_holding(gateway, timeline, drafts).await;
+    timeline
+}
+
+/// Create the root `timeline`, owned by the fixture actor, holding `drafts`.
+pub(crate) async fn root_holding(gateway: &Gateway, timeline: TimelineId, drafts: Vec<EventDraft>) {
+    let owner = must(actor());
     must(
         on_host(gateway, move |host| {
             host.command_sender()
@@ -116,12 +127,44 @@ pub(crate) async fn root_with(gateway: &Gateway, bodies: &[EntityId]) -> Timelin
         })
         .await,
     );
-    timeline
 }
 
 /// `count` fresh body entities.
 pub(crate) fn bodies(count: usize) -> Vec<EntityId> {
     (0..count).map(|_| EntityId::new()).collect()
+}
+
+/// The digest a withheld entry of `body` serves, computed from its bytes.
+pub(crate) fn withheld_digest_of(body: EntityId) -> pos_core::Hash {
+    let mut preimage = b"PiglorOS.GatewayProjectionStateWithheld.v1\0".to_vec();
+    preimage.extend_from_slice(&body.inner().to_bytes());
+    pos_core::Hash::from_bytes(*blake3::hash(&preimage).as_bytes())
+}
+
+/// The `state_root` of a withheld cut of `bodies`, computed from their bytes.
+pub(crate) fn withheld_root_of(bodies: &[EntityId]) -> pos_core::Hash {
+    let mut cut = Vec::new();
+    for body in sorted(bodies.to_vec()) {
+        cut.extend_from_slice(&body.inner().to_bytes());
+        cut.extend_from_slice(withheld_digest_of(body).as_bytes());
+    }
+    pos_core::Hash::from_bytes(*blake3::hash(&cut).as_bytes())
+}
+
+/// The entries of a withheld page of `bodies`.
+pub(crate) fn withheld_entries(bodies: &[EntityId]) -> serde_json::Value {
+    sorted(bodies.to_vec())
+        .into_iter()
+        .map(|body| {
+            let digest = blake3::Hash::from_bytes(*withheld_digest_of(body).as_bytes()).to_hex();
+            serde_json::json!({
+                "owner": "world",
+                "entity_id": body.to_string(),
+                "state_schema_id": "world.body.v1",
+                "state_digest": digest.as_str(),
+            })
+        })
+        .collect()
 }
 
 /// The permit of the fixture actor's Projection read decision.
@@ -238,6 +281,7 @@ async fn an_empty_root_folds_to_an_empty_page() {
     assert!(view.page.entries.is_empty() && !view.page.more_remain);
     let empty = pos_core::Hash::from_bytes(*blake3::hash(b"").as_bytes());
     assert_eq!(view.page.state_root, empty);
+    assert_eq!(view.page.withheld_state_root, empty);
     assert_eq!(view.timeline_id, timeline);
     stop(&served).await;
     drop(served);
@@ -305,8 +349,13 @@ async fn a_page_continues_after_its_last_entity() {
     request.after = first.page.entries.last().map(|entry| entry.entity_id);
     let second = must(read_page(&served.gateway, request).await);
     let all = [entities_of(&first), entities_of(&second)].concat();
+    assert_eq!(first.page.withheld_state_root, withheld_root_of(&bodies));
     assert_eq!((all, second.page.more_remain), (sorted(bodies), false));
     assert_eq!(first.page.state_root, second.page.state_root);
+    assert_eq!(
+        first.page.withheld_state_root,
+        second.page.withheld_state_root
+    );
     stop(&served).await;
     drop(served);
 }
@@ -455,7 +504,10 @@ async fn a_stopped_store_answers_every_step_as_unavailable() {
     assert!(matches!(read, Err(GatewayError::StoreExecutorClosed)));
     let bounds = EventReadBounds::new(MAX_EVENT_PAYLOAD_BYTES, MAX_EVENT_TYPE_BYTES, 0, 1);
     assert!(matches!(
-        served.gateway.projection_cut(timeline, None, FIVE).await,
+        served
+            .gateway
+            .projection_cut(timeline, false, None, FIVE)
+            .await,
         Err(GatewayError::StoreExecutorClosed)
     ));
     assert!(matches!(
