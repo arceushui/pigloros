@@ -1035,11 +1035,12 @@ fn status_reads_the_status_file_while_the_lock_is_held() -> TestResult {
             erasures_to_repeat: 2,
             erasures_nobody_can_ask: 1,
             erasures_refused: None,
+            keys_refused: None,
         },
     )?;
     assert_eq!(
         fixture.done(&["status"])?,
-        "The key file is in use. The status that the Gateway wrote at 2027-01-15 08:00:00 UTC:\nKey file number: 1\nConfirmed copy: none\nDeletions not yet final: 0\nReceipt: none, because no copy is confirmed\nBackup: none. Set one up with set-up-backup.\nReady keys: memory 0\nKey file size: under 16 MiB\nLast restore: none\nCredential binding: not bound\nSecond place: not named; last look: none yet\nCopy that isn't ours: nothing held back\nNext copy try: none\nCopy job: none\nErasures still to be repeated: 2\nOf those, nobody here can ask for: 1\nNew erasure requests: accepted"
+        "The key file is in use. The status that the Gateway wrote at 2027-01-15 08:00:00 UTC:\nKey file number: 1\nConfirmed copy: none\nDeletions not yet final: 0\nReceipt: none, because no copy is confirmed\nBackup: none. Set one up with set-up-backup.\nReady keys: memory 0\nKey file size: under 16 MiB\nLast restore: none\nCredential binding: not bound\nSecond place: not named; last look: none yet\nCopy that isn't ours: nothing held back\nNext copy try: none\nCopy job: none\nErasures still to be repeated: 2\nOf those, nobody here can ask for: 1\nNew erasure requests: accepted\nKeys that an erasure can't delete: none"
     );
     fs::write(fixture.status_path(), "half a st")?;
     assert_eq!(
