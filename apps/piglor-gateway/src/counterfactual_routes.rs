@@ -205,9 +205,9 @@ pub struct EnsembleResourceV1 {
 }
 
 /// The decision's values a counterfactual operation uses.
-struct ActingV1 {
-    principal_id: [u8; 16],
-    actor: EntityId,
+pub(crate) struct ActingV1 {
+    pub(crate) principal_id: [u8; 16],
+    pub(crate) actor: EntityId,
     /// The consent Timeline position of the grant consent the decision used.
     grant_seq: Option<Seq>,
     decision_digest: [u8; 32],
@@ -224,7 +224,7 @@ fn covering_grant(consent: &ConsentEvidenceV1, actor: EntityId) -> Option<Seq> {
     }
 }
 
-fn acting(permit: &GatewayOperationPermitV1) -> Result<ActingV1, CounterfactualErrorV1> {
+pub(crate) fn acting(permit: &GatewayOperationPermitV1) -> Result<ActingV1, CounterfactualErrorV1> {
     permit
         .decision()
         .map(|decision| ActingV1 {

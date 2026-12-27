@@ -3,11 +3,8 @@
 use std::{future::Future, sync::Arc, time::Duration};
 
 use axum::{body::Body, http::Request, http::StatusCode, Router};
-use pos_core::{
-    EntityId, ErasureRecoveryLimitsV1, EventId, GatewayRevisionKindV1, PrincipalRefV1, TimelineId,
-};
-use pos_runtime::{ErasureExecutionHostV1, PreviewRevisionRefV1};
-use pos_store::StoreConfig;
+use pos_core::{EntityId, EventId, GatewayRevisionKindV1, TimelineId};
+use pos_runtime::PreviewRevisionRefV1;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 use ulid::Ulid;
@@ -15,19 +12,17 @@ use ulid::Ulid;
 use super::{
     super::ChunkGateV1,
     lab::{
-        app_of, fork_timeline, lab, list, on_host, read_on, refusal_on, refused, without, LabV1,
-        PlanV1, TestResult,
+        fork_timeline, lab, list, on_host, read_on, refusal_on, refused, without, LabV1, PlanV1,
+        TestResult,
     },
     paging::redact,
 };
 use crate::{
     decision_preview::tests::{permit, send, OTHER_ACTOR},
-    executor::decision_preview::tests::{actor, erase, interrupted, seeded, PRINCIPAL},
+    executor::decision_preview::tests::{actor, erase, interrupted},
     host_timelines::actor_results_root,
-    local_principal::{local_gateway, provision_on_host, LocalPrincipalProvisionV1},
-    mode_profile::{test_attach_host, test_bound_host, GatewayModeProfileIdV1},
     operation::ACTOR_ENTITY_HEADER,
-    Gateway, GatewayOperationV1,
+    GatewayOperationV1,
 };
 
 /// A lab whose Forks never run.
@@ -44,14 +39,18 @@ fn not_found() -> (StatusCode, Value, Value) {
     refused(StatusCode::NOT_FOUND, "not-found-or-unavailable", false)
 }
 
-/// The status `uri` answers the other actor of the Principal.
-async fn status_of_other(app: &Router, uri: &str) -> TestResult<StatusCode> {
+/// The status and problem code `uri` answers the other actor of the Principal.
+async fn refusal_of_other(app: &Router, uri: &str) -> TestResult<(StatusCode, Value)> {
     let request = Request::builder()
         .header("host", "localhost")
         .header(ACTOR_ENTITY_HEADER, OTHER_ACTOR)
         .uri(uri)
         .body(Body::empty())?;
-    Ok(app.clone().oneshot(request).await?.status())
+    let response = app.clone().oneshot(request).await?;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 1 << 20).await?;
+    let problem: Value = serde_json::from_slice(&body)?;
+    Ok((status, problem["code"].clone()))
 }
 
 #[tokio::test]
@@ -107,8 +106,9 @@ async fn evidence_that_is_not_the_actors_is_not_found() -> TestResult {
         );
     }
     for request in [lab.alone(), lab.uri()] {
-        let status = status_of_other(&lab.app, &request).await?;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{request}");
+        let refusal = refusal_of_other(&lab.app, &request).await?;
+        let hidden = (StatusCode::NOT_FOUND, json!("not-found-or-unavailable"));
+        assert_eq!(refusal, hidden, "{request}");
     }
     // The Forks have not run yet.
     assert_eq!(
@@ -214,14 +214,13 @@ async fn an_erased_option_spec_weakens_the_claim_with_and_without_an_ensemble() 
 #[tokio::test]
 async fn each_grant_is_required_for_what_it_reads() -> TestResult {
     let lab = unrun(without(GatewayOperationV1::READ_PREVIEW_EVIDENCE)).await?;
-    let (status, _, _) = refusal_on(&lab.app, &lab.alone()).await?;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    let denied = refused(StatusCode::FORBIDDEN, "unauthorized", false);
+    assert_eq!(refusal_on(&lab.app, &lab.alone()).await?, denied);
     drop(lab);
 
     let lab = unrun(without(GatewayOperationV1::READ_ENSEMBLE)).await?;
     lab.read(&lab.alone()).await?;
-    let (status, _, _) = refusal_on(&lab.app, &lab.uri()).await?;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(refusal_on(&lab.app, &lab.uri()).await?, denied);
     drop(lab);
     Ok(())
 }
@@ -456,45 +455,36 @@ async fn erased_request_content_is_gone_before_any_consent_answer() -> TestResul
     Ok(())
 }
 
-/// A Local Gateway over a new in-memory store whose Principal holds no
-/// consent.
-fn memory_gateway() -> TestResult<Gateway> {
-    let mut host = ErasureExecutionHostV1::open_verified_empty(
-        StoreConfig::Memory,
-        ErasureRecoveryLimitsV1::compiled_maximum(),
-    )?;
-    let binding = test_bound_host(&mut host, GatewayModeProfileIdV1::Local);
-    let provisioned = LocalPrincipalProvisionV1::try_new(
-        &PrincipalRefV1::try_new(PRINCIPAL, "local")?,
-        [actor()?],
-        [GatewayOperationV1::READ_PREVIEW_EVIDENCE],
-    )?;
-    provision_on_host(&mut host, &provisioned)?;
-    Ok(local_gateway(
-        test_attach_host(host, &binding),
-        None,
-        &binding,
-    )?)
-}
-
+/// Over a Memory store the read checks the consent too. Provisioning bound the
+/// store's authority records to its own composition, so the Gateway cannot
+/// record the denial and fails closed.
 #[tokio::test]
-async fn over_a_memory_store_the_read_reaches_the_consent_check() -> TestResult {
-    let gateway = memory_gateway()?;
-    let preview = on_host(&gateway, |host| {
-        let consent = EntityId::new();
-        let request = seeded(host, consent)?;
-        interrupted(host, &request, "memory", consent, None)
+async fn over_a_memory_store_the_read_checks_the_consent() -> TestResult {
+    let lab = lab(PlanV1 {
+        run: None,
+        memory: true,
+        ..PlanV1::default()
     })
     .await?;
-    let app = app_of(gateway.clone());
-    drop(gateway);
-    let uri = format!("/v1/decision-previews/{preview}/evidence");
-    assert_eq!(
-        refusal_on(&app, &uri).await?,
-        consent_refused("consent-invalid")
+    let (request, consent) = (lab.request.clone(), lab.consent);
+    let (held, unheld) = on_host(&lab.gateway, move |host| {
+        let held = interrupted(host, &request, "held", consent, None)?;
+        let unheld = interrupted(host, &request, "unheld", EntityId::new(), None)?;
+        Ok((held, unheld))
+    })
+    .await?;
+    let of = |preview| format!("/v1/decision-previews/{preview}/evidence");
+    let not_ready = refused(StatusCode::CONFLICT, "preview-not-ready", true);
+    assert_eq!(refusal_on(&lab.app, &of(held)).await?, not_ready);
+    let closed = refused(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "temporarily-unavailable",
+        true,
     );
-    let unknown = format!("/v1/decision-previews/{}/evidence", EventId::new());
-    assert_eq!(refusal_on(&app, &unknown).await?, not_found());
+    assert_eq!(refusal_on(&lab.app, &of(unheld)).await?, closed);
+    let unknown = of(EventId::new());
+    assert_eq!(refusal_on(&lab.app, &unknown).await?, not_found());
+    drop(lab);
     Ok(())
 }
 

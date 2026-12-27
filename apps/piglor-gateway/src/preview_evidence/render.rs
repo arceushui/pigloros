@@ -1,7 +1,6 @@
 //! The JSON of the evidence resource and the sizing of its pages.
 
 use pos_core::{Kind, RecordedDependencyClassV1, TimelineId};
-use pos_plugin_society::SocietyArea;
 use pos_runtime::counterfactual::evidence::{
     EvidenceChangeV1, EvidenceInputV1, EvidenceKnowledgeV1, EvidenceReactionV1,
 };
@@ -26,24 +25,26 @@ pub(super) fn hex(digest: [u8; 32]) -> String {
     blake3::Hash::from_bytes(digest).to_hex().to_string()
 }
 
-/// The items one page shows of `items`: at most `maximum`, and as many as
-/// stay within `bytes` of JSON, but always the first one.
+/// The items one page shows of `items`, with the bytes of JSON they take: at
+/// most `maximum`, and as many as stay within `bytes`, but always the first
+/// one.
 pub(super) fn page_of(
     items: impl Iterator<Item = Value>,
     maximum: usize,
     bytes: usize,
-) -> Vec<Value> {
+) -> (Vec<Value>, usize) {
     let mut size = 0_usize;
     let mut page = Vec::new();
     for item in items.take(maximum) {
         // Each item is followed by a comma.
-        size = size.saturating_add(item.to_string().len().saturating_add(1));
-        if size > bytes && !page.is_empty() {
+        let with_item = size.saturating_add(item.to_string().len().saturating_add(1));
+        if with_item > bytes && !page.is_empty() {
             break;
         }
+        size = with_item;
         page.push(item);
     }
-    page
+    (page, size)
 }
 
 /// The names of `kinds`.
@@ -80,38 +81,26 @@ fn input_json(input: &EvidenceInputV1) -> Value {
     }
 }
 
-/// The `kind` of a reaction the Plugin `producer` recorded: a society area's
-/// Driver writes society signals, and another Driver is an agent's.
-fn kind_name(producer: &str) -> &'static str {
-    let areas = SocietyArea::all();
-    if areas.iter().any(|area| area.plugin_name() == producer) {
-        "society-signal"
-    } else {
-        "agent-reaction"
-    }
-}
-
-/// One reaction of the Fork `timeline`, which has the ordinal `fork_ordinal`,
-/// or `None` when the installed registry names no Plugin for the Driver that
-/// recorded it, so its kind is not known.
+/// One reaction of the Fork `timeline`, which has the ordinal `fork_ordinal`.
+///
+/// Only the society areas' Drivers can record in a Fork, so each one is a
+/// society signal.
 pub(super) fn reaction_json(
     fork_ordinal: u8,
     timeline: TimelineId,
     reaction: &EvidenceReactionV1,
-) -> Option<Value> {
-    reaction.producer.as_deref().map(|producer| {
-        json!({
-            "fork_ordinal": fork_ordinal,
-            "timeline_id": timeline.to_string(),
-            "seq": reaction.seq.as_u64(),
-            "event_id": reaction.event_id.to_string(),
-            "entity_id": reaction.entity_id.to_string(),
-            "kind": kind_name(producer),
-            "event_schema_id": reaction.event_type.as_str(),
-            "tick": reaction.tick,
-            "inputs_total": reaction.inputs_total,
-            "inputs": reaction.inputs.iter().map(input_json).collect::<Vec<_>>(),
-        })
+) -> Value {
+    json!({
+        "fork_ordinal": fork_ordinal,
+        "timeline_id": timeline.to_string(),
+        "seq": reaction.seq.as_u64(),
+        "event_id": reaction.event_id.to_string(),
+        "entity_id": reaction.entity_id.to_string(),
+        "kind": "society-signal",
+        "event_schema_id": reaction.event_type.as_str(),
+        "tick": reaction.tick,
+        "inputs_total": reaction.inputs_total,
+        "inputs": reaction.inputs.iter().map(input_json).collect::<Vec<_>>(),
     })
 }
 

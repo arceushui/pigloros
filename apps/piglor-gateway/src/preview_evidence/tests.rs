@@ -3,6 +3,7 @@
 
 mod lab;
 mod paging;
+mod plan;
 mod refusals;
 mod resource;
 mod unit;

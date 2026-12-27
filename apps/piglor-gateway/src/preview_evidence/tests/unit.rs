@@ -2,11 +2,10 @@
 
 use pos_core::{
     ConsentAuthorityErrorV1, CounterfactualStoreErrorV1, EntityId, ErasureHostErrorV1, EventId,
-    Kind, Seq, TimelineId,
+    Kind,
 };
-use pos_plugin_society::SocietyArea;
 use pos_runtime::counterfactual::{
-    evidence::{CounterfactualEvidenceErrorV1, EvidenceKnowledgeV1, EvidenceReactionV1},
+    evidence::{CounterfactualEvidenceErrorV1, EvidenceKnowledgeV1},
     suffix::CounterfactualSuffixErrorV1,
 };
 use pos_runtime::{RoomCorrelationIdV1, ScenarioRoomDescriptorV1};
@@ -22,7 +21,7 @@ use super::super::{
     provenance::{evidence_digest, generations_digest, ForkLineV1},
     read::society_of,
     rebuild_failure,
-    render::{hex, knowledge_json, page_of, reaction_json},
+    render::{hex, knowledge_json, page_of},
     values_failure, EvidenceErrorV1,
 };
 use super::lab::{room_input, society_registry, TestResult};
@@ -204,34 +203,6 @@ fn a_cursor_out_of_its_bounds_is_not_one() {
     }
 }
 
-fn reaction(producer: Option<&str>) -> EvidenceReactionV1 {
-    EvidenceReactionV1 {
-        seq: Seq::from_u64(1),
-        tick: 1,
-        event_id: EventId::new(),
-        entity_id: EntityId::new(),
-        event_type: Kind::new("society.signal.area_a"),
-        producer: producer.map(str::to_owned),
-        inputs_total: 0,
-        inputs: Vec::new(),
-    }
-}
-
-/// The kind follows the recording Driver, whatever the Event type is, and a
-/// reaction whose Driver no installed Plugin names is not listed.
-#[test]
-fn a_reaction_is_a_society_signal_only_when_a_society_area_recorded_it() {
-    let timeline = TimelineId::from_ulid(Ulid::generate());
-    let kind = |producer| {
-        let json = reaction_json(0, timeline, &reaction(producer));
-        json.map(|json| json["kind"].clone())
-    };
-    let area = Some(SocietyArea::A.plugin_name());
-    assert_eq!(kind(area), Some(json!("society-signal")));
-    assert_eq!(kind(Some("another-plugin")), Some(json!("agent-reaction")));
-    assert_eq!(kind(None), None);
-}
-
 /// A room has a society only when exactly one participant is one.
 #[test]
 fn the_society_of_a_room_is_its_only_society_participant() -> TestResult {
@@ -319,18 +290,20 @@ fn the_digests_match_their_golden_vectors() {
     );
 }
 
-/// Each item is four bytes of JSON and its comma.
+/// Each item is four bytes of JSON and its comma. The size counts only the
+/// items the page holds.
 #[test]
 fn a_page_holds_its_count_or_bytes_but_at_least_one_item() {
     let page = |maximum, bytes| {
         let items = [json!("aa"), json!("bb"), json!("cc")];
-        page_of(items.into_iter(), maximum, bytes).len()
+        let (page, size) = page_of(items.into_iter(), maximum, bytes);
+        (page.len(), size)
     };
-    assert_eq!(page(3, 15), 3);
-    assert_eq!(page(3, 14), 2);
-    assert_eq!(page(3, 10), 2);
-    assert_eq!(page(3, 9), 1);
-    assert_eq!(page(3, 0), 1);
-    assert_eq!(page(2, 100), 2);
-    assert_eq!(page(0, 100), 0);
+    assert_eq!(page(3, 15), (3, 15));
+    assert_eq!(page(3, 14), (2, 10));
+    assert_eq!(page(3, 10), (2, 10));
+    assert_eq!(page(3, 9), (1, 5));
+    assert_eq!(page(3, 0), (1, 5));
+    assert_eq!(page(2, 100), (2, 10));
+    assert_eq!(page(0, 100), (0, 0));
 }

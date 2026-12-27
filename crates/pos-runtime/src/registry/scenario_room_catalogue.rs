@@ -91,7 +91,6 @@ impl PluginRegistry {
             .filter(|entry| entry.driver.is_some() && !entry.owned_event_types.is_empty())
             .map(|entry| PluginDriverViewV1 {
                 plugin_id: &entry.name,
-                owner: entry.pass_state.owner_id.as_str(),
                 writes: &entry.owned_event_types,
                 reads: &entry.event_observation.event_subscriptions,
                 targets: &entry.event_observation.intervention_targets,

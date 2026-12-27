@@ -11,22 +11,20 @@
 
 use std::{
     io::Write as _,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
 use axum::http::StatusCode;
 use pos_core::{
     factual_artifact_digest, factual_event_schema_id, factual_output_content_digest,
-    CanonicalBytes, EntityId, ErasureContainmentGateV1, EventDraft, EventStore, FactualNodeKeyV1,
-    Hash, Kind, TimelineId, FACTUAL_STEP_SCHEMA_ID_V1,
+    CanonicalBytes, EntityId, EventDraft, FactualNodeKeyV1, Hash, Kind, TimelineId,
+    FACTUAL_STEP_SCHEMA_ID_V1,
 };
 use pos_plugin_society::SocietyArea;
-use pos_store::sqlite::SqliteStore;
 use rusqlite::{Connection, Transaction};
 use serde_json::json;
 
-use super::lab::{app_of, fork_timeline, lab, list, reactions, PlanV1, TestResult};
+use super::lab::{app_of, fork_timeline, lab, list, on_host, reactions, LabV1, PlanV1, TestResult};
 use crate::{decision_preview::tests::send, Gateway};
 
 /// The size of the Fork one run reads.
@@ -214,17 +212,21 @@ fn write_area(
     Ok(())
 }
 
-/// Record Ticks 2 to the last of `size` of `fork` in the store at `path`.
-fn extend(path: &str, fork: TimelineId, society: EntityId, size: SizeV1) -> TestResult {
+/// Record Ticks 2 to the last of `size` of `fork` in the lab's store.
+async fn extend(lab: &LabV1, fork: TimelineId, size: SizeV1) -> TestResult {
     let drafts: Vec<EventDraft> = (2..=size.ticks)
-        .flat_map(|tick| tick_drafts(society, tick))
+        .flat_map(|tick| tick_drafts(lab.society, tick))
         .collect();
-    let mut events = SqliteStore::open(path)?;
-    events.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
-    events.append(fork, &drafts)?;
-    drop(events);
+    let events = drafts.clone();
+    on_host(&lab.gateway, move |host| {
+        host.command_sender()
+            .and_then(|mut commands| commands.append(fork, &events))
+            .map(drop)
+            .map_err(|error| format!("{error:?}"))
+    })
+    .await?;
 
-    let mut store = Connection::open(path)?;
+    let mut store = Connection::open(lab.path()?)?;
     let mut chain = first_tick(&store, fork, size)?;
     let write = store.transaction()?;
     for (tick, drafts) in (2..=size.ticks).zip(drafts.chunks_exact(4)) {
@@ -249,7 +251,7 @@ async fn long_fork(size: SizeV1) -> TestResult<(String, (tempfile::TempDir, Gate
     })
     .await?;
     let fork = fork_timeline(&lab, 0)?;
-    extend(&lab.path()?, fork, lab.society, size)?;
+    extend(&lab, fork, size).await?;
     let uri = lab.uri();
     Ok((uri, lab.reopened().await?))
 }

@@ -2,18 +2,17 @@
 //! are answered, then, with no authority fence held, one store command after
 //! another, then the checks again.
 //!
-//! The answer is built from what the second checks found, under the permit
-//! they were made under, so no revocation commits between them and the answer.
-//! The Fork generations and the redaction generation must still be those the
-//! reading began under. The whole read has one time budget.
+//! The answer is built from what the second checks found. The Fork generations
+//! and the redaction generation must still be those the reading began under.
+//! What only takes the processor runs off the runtime's thread. The whole read
+//! has one time budget.
 
 use std::sync::Arc;
 
-use pos_conformance::RecomputationFrontierV1;
+use pos_conformance::counterfactual::plan::CounterfactualPlanV1;
 use pos_core::{EntityId, ErasureHostErrorV1, EventId, ForkGenerationV1, TimelineId};
 use pos_runtime::counterfactual::evidence::{
-    CounterfactualEvidenceErrorV1, EvidenceKnowledgeV1, EvidenceReactionV1, ForkEvidenceHostV1,
-    ForkEvidenceReadV1,
+    CounterfactualEvidenceErrorV1, EvidenceReactionV1, ForkEvidenceHostV1, ForkEvidenceReadV1,
 };
 use pos_runtime::counterfactual::suffix::CounterfactualSuffixErrorV1;
 use pos_runtime::{
@@ -32,7 +31,7 @@ use super::{
     values_failure, EvidenceErrorV1, EvidenceSettingsV1,
 };
 use crate::{
-    counterfactual_routes::CounterfactualErrorV1,
+    counterfactual_routes::{acting, CounterfactualErrorV1},
     decision_preview::{route::availability_json, DecisionPreviewStateV1, DecisionPreviewV1},
     executor::{
         counterfactual::{
@@ -81,13 +80,11 @@ struct ReaderV1 {
 
 impl ReaderV1 {
     fn of(permit: &GatewayOperationPermitV1) -> Result<Self, EvidenceErrorV1> {
-        permit
-            .decision()
-            .map(|decision| Self {
-                principal_id: *decision.principal().principal_id(),
-                actor: decision.actor_entity_id(),
+        acting(permit)
+            .map(|of| Self {
+                principal_id: of.principal_id,
+                actor: of.actor,
             })
-            .ok_or(GatewayError::AuthorizationUnavailable)
             .map_err(EvidenceErrorV1::from)
     }
 
@@ -119,9 +116,10 @@ impl ForkAtV1 {
 
 /// What one ensemble's Forks are read with, once this server can check them.
 struct CheckedV1 {
-    installed: InstalledAdmissionV1,
-    /// Every complete Fork with the frontier of its generation.
-    forks: Vec<(ForkAtV1, RecomputationFrontierV1)>,
+    /// The installed Plugin composition digest.
+    composition: [u8; 32],
+    /// Every complete Fork with the plan it committed under.
+    forks: Vec<(ForkAtV1, CounterfactualPlanV1)>,
 }
 
 /// What this server's installation says of what one read lists.
@@ -139,13 +137,9 @@ type ForksPartV1 = (ProfileCheckV1, Option<ForksReadV1>);
 
 /// What the reads of one ensemble's Forks share.
 struct ForkRunV1 {
-    claim_event_id: Ulid,
-    entity: EntityId,
-    record: ClaimRecordV1,
-    installed: InstalledAdmissionV1,
+    composition: [u8; 32],
     values: GatewayInterventionValuesV1,
     registry: Arc<PluginRegistry>,
-    settings: EvidenceSettingsV1,
 }
 
 /// The reader of one Fork.
@@ -175,7 +169,7 @@ fn node_step(
 #[derive(Default)]
 struct ForksReadV1 {
     /// Every reaction after the cursor of the one Fork this page reads.
-    reactions: Vec<(ReactionPositionV1, Value)>,
+    reactions: Vec<(ForkAtV1, EvidenceReactionV1)>,
     /// Whether a later Fork has reactions too.
     more: bool,
     /// Every knowledge entry.
@@ -348,21 +342,53 @@ fn included_forks(view: &EnsembleViewV1) -> Vec<ForkAtV1> {
         .collect()
 }
 
-/// The reactions of `fork` after `start`, or `None` when the installed
-/// registry names no Plugin for the Driver that recorded one of them.
-fn listed(
+/// What one stepped Fork gives the page.
+struct ForkPartV1 {
+    /// Its reactions after the cursor, when its dependency nodes were read.
+    reactions: Vec<(ForkAtV1, EvidenceReactionV1)>,
+    /// Its knowledge entries, or `None` when they cannot be listed.
+    knowledge: Option<Vec<Value>>,
+}
+
+/// What the stepped `reader` of `fork` gives: its knowledge entries for the
+/// `society` and, when `listing`, so its dependency nodes were read too, its
+/// reactions after `start`.
+fn fork_part(
+    run: &ForkRunV1,
+    reader: ReaderStateV1,
+    listing: bool,
     fork: ForkAtV1,
     start: ReactionPositionV1,
-    reactions: &[EvidenceReactionV1],
-) -> Option<Vec<(ReactionPositionV1, Value)>> {
-    reactions
-        .iter()
-        .map(|reaction| (fork.position(reaction.seq.as_u64()), reaction))
-        .filter(|(position, _)| *position > start)
-        .map(|(position, reaction)| {
-            reaction_json(fork.ordinal, fork.timeline, reaction).map(|json| (position, json))
-        })
-        .collect()
+    society: Option<EntityId>,
+) -> Result<ForkPartV1, EvidenceErrorV1> {
+    let read = if listing {
+        finished(run, reader, ForkEvidenceReadV1::finish)
+            .map(|evidence| (evidence.reactions, evidence.knowledge))
+    } else {
+        finished(run, reader, ForkEvidenceReadV1::finish_knowledge)
+            .map(|knowledge| (Vec::new(), knowledge))
+    };
+    read.map(|(reactions, entries)| ForkPartV1 {
+        reactions: reactions
+            .into_iter()
+            .filter(|reaction| fork.position(reaction.seq.as_u64()) > start)
+            .map(|reaction| (fork, reaction))
+            .collect(),
+        knowledge: society.zip(entries).and_then(|(entity, mut entries)| {
+            knowledge_json(fork.ordinal, &entity.to_string(), &mut entries)
+        }),
+    })
+}
+
+/// Run `work` of one read, which only takes the processor, off the runtime's
+/// thread.
+async fn off_runtime<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, EvidenceErrorV1> + Send + 'static,
+) -> Result<T, EvidenceErrorV1> {
+    let ran = tokio::task::spawn_blocking(work).await;
+    ran.unwrap_or(Err(EvidenceErrorV1::Refused(
+        CounterfactualErrorV1::Unavailable,
+    )))
 }
 
 /// The room's one society participant, if it has exactly one.
@@ -411,13 +437,16 @@ fn installed_json(profile_id: &str, digest: [u8; 32]) -> Value {
 }
 
 /// The pieces of one answer that are known once every check passed.
-struct AnswerV1<'a> {
-    preview: &'a DecisionPreviewV1,
+struct AnswerV1 {
+    preview: DecisionPreviewV1,
     consent_ref: EntityId,
-    ensemble: Option<&'a EnsembleEvidenceReadV1>,
+    ensemble: Option<EnsembleEvidenceReadV1>,
     bound: Option<BoundV1>,
-    pins: &'a PinsV1,
+    pins: PinsV1,
     profile: ProfileCheckV1,
+    room: ScenarioRoomDescriptorV1,
+    /// The Plugin registry installed now.
+    registry: Arc<PluginRegistry>,
 }
 
 /// The permit of an admitted read, its preview and its ensemble query.
@@ -473,9 +502,11 @@ impl Gateway {
         let covered = self.covers_forks(&permit, ensemble.as_ref());
         // Nothing is fenced from here until the checks are made again.
         drop(permit);
+        let room = self.bound_room(&view).await?;
         let part = match &ensemble {
             Some(ensemble) => {
-                let part = self.forks_part(&view, ensemble, covered, request, &settings);
+                let society = society_of(&room);
+                let part = self.forks_part(ensemble, covered, request, society, &settings);
                 Some(Box::pin(part).await?)
             }
             None => None,
@@ -493,8 +524,8 @@ impl Gateway {
             ensemble,
         } = self.admitted(permit, request).await?;
         pins.still(&now)?;
-        let room = self.bound_room(&view).await?;
         let covered = self.covers_forks(&permit, ensemble.as_ref());
+        drop(permit);
         let (profile, read) = part.map_or_else(
             || {
                 let profile = self.preview_profile(&view);
@@ -507,21 +538,24 @@ impl Gateway {
             },
         );
         let answer = AnswerV1 {
-            preview: &view,
+            preview: view,
             consent_ref,
-            ensemble: ensemble.as_ref(),
+            ensemble,
             bound: request.ensemble_id.map(|ensemble_id| BoundV1 {
                 preview_id: request.preview_id,
                 ensemble_id,
             }),
-            pins: &now,
+            pins: now,
             profile,
+            room,
+            registry: self.installed_registry(),
         };
         let start = request.from.as_ref().map_or(0, |cursor| cursor.start);
-        let body = self.repeated_json(&answer, &room);
-        let answered = paged(body, &answer, read, start, &settings);
-        drop(permit);
-        Ok(answered)
+        off_runtime(move || {
+            let body = repeated_json(&answer);
+            Ok(paged(body, &answer, read, start, &settings))
+        })
+        .await
     }
 
     /// What the installed profiles say of a read without an ensemble, which
@@ -542,10 +576,10 @@ impl Gateway {
     /// of its claim and, when `covered`, the page after the cursor.
     async fn forks_part(
         &self,
-        preview: &DecisionPreviewV1,
         ensemble: &EnsembleEvidenceReadV1,
         covered: bool,
         request: &EvidenceRequestV1,
+        society: Option<EntityId>,
         settings: &EvidenceSettingsV1,
     ) -> Result<ForksPartV1, EvidenceErrorV1> {
         let (profile, checked) = self.checked_claim(ensemble).await?;
@@ -554,7 +588,6 @@ impl Gateway {
         }
         let after = request.after.as_ref();
         let start = after.map(|cursor| cursor.start).unwrap_or_default();
-        let society = society_of(&self.bound_room(preview).await?);
         let read = self.forks_read(ensemble, checked, settings, start, society);
         Ok((profile, Some(read.await?)))
     }
@@ -657,7 +690,11 @@ impl Gateway {
             .run_on_host(operation)
             .await
             .map_err(|error| EvidenceErrorV1::from(GatewayError::from(error)))
-            .and_then(|ran| ran.unwrap_or_else(|| Err(CounterfactualErrorV1::Unavailable.into())))
+            .and_then(|ran| {
+                ran.unwrap_or(Err(EvidenceErrorV1::Refused(
+                    CounterfactualErrorV1::Unavailable,
+                )))
+            })
     }
 
     /// The reader's own preview.
@@ -760,8 +797,8 @@ impl Gateway {
     }
 
     /// What the installation says of the claim of `ensemble`, and what its
-    /// Forks are read with when the EPF1, the trust policy and the
-    /// classification bundle are all still those of the claim.
+    /// Forks are read with when the EPF1 is still the claim's and the host's
+    /// bindings still derive the plan of every complete Fork.
     async fn checked_claim(
         &self,
         ensemble: &EnsembleEvidenceReadV1,
@@ -774,10 +811,7 @@ impl Gateway {
                 installed.bindings.execution_profile.profile_digest == claim.profile_digest
             });
         let epf1 = installed.is_some();
-        let trusted = installed.filter(|installed| {
-            installed.bindings.trust_policy.snapshot_digest == claim.trust_policy_digest
-        });
-        let checked = match trusted {
+        let checked = match installed {
             Some(installed) => self.checked_forks(ensemble, installed).await?,
             None => None,
         };
@@ -788,8 +822,8 @@ impl Gateway {
         Ok((profile, checked))
     }
 
-    /// The complete Forks of `ensemble` with their frontiers, unless one was
-    /// classified by another bundle than the installed one.
+    /// The complete Forks of `ensemble` with their plans, unless `installed`
+    /// derives another plan for one of them.
     async fn checked_forks(
         &self,
         ensemble: &EnsembleEvidenceReadV1,
@@ -799,32 +833,31 @@ impl Gateway {
         let entity = ensemble.entity;
         let record = ensemble.view.resource.claim.clone();
         let forks = included_forks(&ensemble.view);
-        let forks = self
-            .evidence_command(move |host| {
-                let claim = ClaimRefV1 {
-                    claim_event_id,
-                    entity,
-                    record: &record,
-                };
-                forks
-                    .into_iter()
-                    .map(|fork| {
-                        let at = ForkGenerationV1 {
-                            fork: fork.timeline,
-                            generation: fork.generation,
-                        };
-                        evidence_frontier(host, claim, at)
-                            .map(|frontier| (fork, frontier))
-                            .map_err(rebuild_failure)
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .await?;
-        let bundle = installed.bindings.classification_bundle_digest;
-        let same = forks
-            .iter()
-            .all(|(_, frontier)| frontier.classification_bundle_digest == bundle);
-        Ok(same.then_some(CheckedV1 { installed, forks }))
+        self.evidence_command(move |host| {
+            let claim = ClaimRefV1 {
+                claim_event_id,
+                entity,
+                record: &record,
+            };
+            let composition = installed.bindings.plugin_composition_digest;
+            forks
+                .into_iter()
+                .map(|fork| {
+                    let at = ForkGenerationV1 {
+                        fork: fork.timeline,
+                        generation: fork.generation,
+                    };
+                    evidence_frontier(host, claim, at)
+                        .and_then(|frontier| {
+                            evidence_member_plan(host, claim, fork.ordinal, &frontier, &installed)
+                        })
+                        .map(|plan| plan.map(|plan| (fork, plan)))
+                        .map_err(rebuild_failure)
+                })
+                .collect::<Result<Option<Vec<_>>, _>>()
+                .map(|forks| forks.map(|forks| CheckedV1 { composition, forks }))
+        })
+        .await
     }
 
     /// What the complete Forks of `ensemble` give the page after `start`.
@@ -836,28 +869,24 @@ impl Gateway {
         start: ReactionPositionV1,
         society: Option<EntityId>,
     ) -> Result<ForksReadV1, EvidenceErrorV1> {
-        let Some(CheckedV1 { installed, forks }) = checked else {
+        let Some(CheckedV1 { composition, forks }) = checked else {
             return Ok(ForksReadV1::withholding("unavailable"));
         };
         let entity = ensemble.entity;
         let record = ensemble.view.resource.claim.clone();
-        let of_claim = record.clone();
         let values = self
             .evidence_command(move |host| {
-                GatewayInterventionValuesV1::load(host, entity, &of_claim).map_err(values_failure)
+                GatewayInterventionValuesV1::load(host, entity, &record).map_err(values_failure)
             })
             .await?;
         let run = Arc::new(ForkRunV1 {
-            claim_event_id: ensemble.view.resource.claim_event_id,
-            entity,
-            record,
-            installed,
+            composition,
             values,
             registry: self.installed_registry(),
-            settings: settings.clone(),
         });
-        let read = self.read_forks(&run, forks, start, society).await?;
-        Ok(read)
+        let limit = settings.declared_input_limit;
+        let read = self.read_forks(&run, forks, limit, start, society).await;
+        read
     }
 
     /// Read every Fork's Events, and the dependency nodes of the first one that
@@ -865,70 +894,55 @@ impl Gateway {
     async fn read_forks(
         &self,
         run: &Arc<ForkRunV1>,
-        forks: Vec<(ForkAtV1, RecomputationFrontierV1)>,
+        forks: Vec<(ForkAtV1, CounterfactualPlanV1)>,
+        limit: usize,
         start: ReactionPositionV1,
         society: Option<EntityId>,
     ) -> Result<ForksReadV1, EvidenceErrorV1> {
         let mut read = ForksReadV1::default();
-        // Each is `None` once a Fork has something that cannot be listed.
-        let mut reactions = Some(Vec::new());
+        // `None` once a Fork has knowledge that cannot be listed.
         let mut knowledge = Some(Vec::new());
-        for (fork, frontier) in forks {
-            let reader = self.begin_fork(run, fork, frontier).await?;
+        for (fork, plan) in forks {
+            let reader = self.begin_fork(fork, plan, limit).await?;
             let reader = self.stepped(fork.timeline, reader, event_step).await?;
             let open = reader
                 .reaction_seqs()
                 .any(|seq| fork.position(seq.as_u64()) > start);
-            let unread = reactions.as_ref().is_some_and(Vec::is_empty);
-            let entries: Option<Vec<EvidenceKnowledgeV1>> = if open && unread {
-                let reader = self.stepped(fork.timeline, reader, node_step).await?;
-                let evidence = finished(run, reader, ForkEvidenceReadV1::finish)?;
-                reactions = listed(fork, start, &evidence.reactions);
-                evidence.knowledge
+            let listing = open && read.reactions.is_empty();
+            let reader = if listing {
+                self.stepped(fork.timeline, reader, node_step).await?
             } else {
                 read.more |= open;
-                finished(run, reader, ForkEvidenceReadV1::finish_knowledge)?
+                reader
             };
-            let added = society.zip(entries).and_then(|(entity, mut entries)| {
-                knowledge_json(fork.ordinal, &entity.to_string(), &mut entries)
-            });
-            knowledge = knowledge.zip(added).map(|(mut all, added)| {
+            let of_run = Arc::clone(run);
+            let part =
+                off_runtime(move || fork_part(&of_run, reader, listing, fork, start, society));
+            let part = part.await?;
+            read.reactions.extend(part.reactions);
+            knowledge = knowledge.zip(part.knowledge).map(|(mut all, added)| {
                 all.extend(added);
                 all
             });
         }
         read.withheld
-            .extend(reactions.is_none().then_some(("/reactions", "unavailable")));
-        read.withheld
             .extend(knowledge.is_none().then_some(("/knowledge", "unavailable")));
-        read.reactions = reactions.unwrap_or_default();
         read.knowledge = knowledge.unwrap_or_default();
         Ok(read)
     }
 
-    /// The reader of `fork`, whose plan is rebuilt from its claim and the
-    /// `frontier` of its generation.
+    /// The reader of `fork`, which committed under `plan`.
     async fn begin_fork(
         &self,
-        run: &Arc<ForkRunV1>,
         fork: ForkAtV1,
-        frontier: RecomputationFrontierV1,
+        plan: CounterfactualPlanV1,
+        limit: usize,
     ) -> Result<ReaderStateV1, EvidenceErrorV1> {
-        let of_run = Arc::clone(run);
         self.evidence_command(move |host| {
-            let claim = ClaimRefV1 {
-                claim_event_id: of_run.claim_event_id,
-                entity: of_run.entity,
-                record: &of_run.record,
-            };
-            let installed = &of_run.installed;
-            let plan = evidence_member_plan(host, claim, fork.ordinal, &frontier, installed)
-                .map_err(rebuild_failure)?;
             let at = ForkGenerationV1 {
                 fork: fork.timeline,
                 generation: fork.generation,
             };
-            let limit = of_run.settings.declared_input_limit;
             lent(host, fork.timeline, |ports| {
                 ForkEvidenceReadV1::begin_owned(ports, plan, at, limit)
             })
@@ -958,46 +972,51 @@ impl Gateway {
             }
         }
     }
+}
 
-    /// The members of the answer that every page repeats.
-    fn repeated_json(&self, answer: &AnswerV1<'_>, room: &ScenarioRoomDescriptorV1) -> Value {
-        let preview = answer.preview;
-        let resource = answer.ensemble.map(|ensemble| &ensemble.view.resource);
-        let lines = answer.ensemble.map(fork_lines).unwrap_or_default();
-        let ProfileCheckV1 {
-            installed,
-            checkable,
-        } = answer.profile;
-        let (mode_profile, execution_profile) = profiles_json(preview, resource, installed);
-        let ensemble_id = answer.bound.map(|bound| bound.ensemble_id);
-        let plugins = self
-            .installed_registry()
-            .scenario_room_plugin_evidence_v1(room);
-        resource_json(&FixedV1 {
-            preview_id: preview.preview_id.to_string(),
-            generation: preview.state.generation(),
-            provenance: evidence_digest(
-                &preview.provenance_digest,
-                ensemble_id.map(|id| (id, lines.as_slice())),
-            ),
-            mode_profile,
-            execution_profile,
-            ensemble_id: ensemble_id.map(|id| id.to_string()),
-            forks: answer
-                .ensemble
-                .map(|ensemble| forks_json(ensemble, checkable))
-                .unwrap_or_default(),
-            authorization: authorization_json(
-                answer.consent_ref,
-                resource.map(|resource| &resource.claim),
-            ),
-            replay_claim: replay_claim(preview, resource, checkable).as_str(),
-            counterfactual_claim: answer
-                .ensemble
-                .map(|ensemble| ensemble.view.counterfactual_claim),
-            plugins: &plugins,
-        })
-    }
+/// The members of the answer that every page repeats.
+fn repeated_json(answer: &AnswerV1) -> Value {
+    let preview = &answer.preview;
+    let resource = answer
+        .ensemble
+        .as_ref()
+        .map(|ensemble| &ensemble.view.resource);
+    let lines = answer.ensemble.as_ref().map(fork_lines).unwrap_or_default();
+    let ProfileCheckV1 {
+        installed,
+        checkable,
+    } = answer.profile;
+    let (mode_profile, execution_profile) = profiles_json(preview, resource, installed);
+    let ensemble_id = answer.bound.map(|bound| bound.ensemble_id);
+    let plugins = answer
+        .registry
+        .scenario_room_plugin_evidence_v1(&answer.room);
+    resource_json(&FixedV1 {
+        preview_id: preview.preview_id.to_string(),
+        generation: preview.state.generation(),
+        provenance: evidence_digest(
+            &preview.provenance_digest,
+            ensemble_id.map(|id| (id, lines.as_slice())),
+        ),
+        mode_profile,
+        execution_profile,
+        ensemble_id: ensemble_id.map(|id| id.to_string()),
+        forks: answer
+            .ensemble
+            .as_ref()
+            .map(|ensemble| forks_json(ensemble, checkable))
+            .unwrap_or_default(),
+        authorization: authorization_json(
+            answer.consent_ref,
+            resource.map(|resource| &resource.claim),
+        ),
+        replay_claim: replay_claim(preview, resource, checkable).as_str(),
+        counterfactual_claim: answer
+            .ensemble
+            .as_ref()
+            .map(|ensemble| ensemble.view.counterfactual_claim),
+        plugins: &plugins,
+    })
 }
 
 /// The `replay_claim`: the ensemble's, weakened when an input or the factual
@@ -1019,7 +1038,7 @@ fn replay_claim(
     )
 }
 
-/// Assemble what `finish` gives of a read Fork, off the store worker.
+/// Assemble what `finish` gives of a read Fork.
 fn finished<T>(
     run: &ForkRunV1,
     reader: ReaderStateV1,
@@ -1027,7 +1046,7 @@ fn finished<T>(
 ) -> Result<T, EvidenceErrorV1> {
     let host = ForkEvidenceHostV1 {
         registry: &run.registry,
-        plugin_composition_digest: run.installed.bindings.plugin_composition_digest,
+        plugin_composition_digest: run.composition,
         values: &run.values,
     };
     finish(reader, &host).map_err(fork_failure)
@@ -1070,13 +1089,13 @@ fn profiles_json(
 /// as the rest of the answer holds, and the two cursors.
 fn paged(
     mut body: Value,
-    answer: &AnswerV1<'_>,
+    answer: &AnswerV1,
     read: ForksReadV1,
     start: usize,
     settings: &EvidenceSettingsV1,
 ) -> Value {
     let entries = read.knowledge.len();
-    let knowledge = page_of(
+    let (knowledge, knowledge_size) = page_of(
         read.knowledge.into_iter().skip(start),
         settings.knowledge_entries,
         settings.knowledge_bytes,
@@ -1085,19 +1104,28 @@ fn paged(
     let knowledge_next = answer
         .bound
         .filter(|_| next_entry < entries)
-        .map(|bound| from_entry(bound, answer.pins, next_entry));
+        .map(|bound| from_entry(bound, &answer.pins, next_entry));
     let withheld: Vec<Value> = read
         .withheld
         .iter()
         .map(|(member, reason)| json!({"member": member, "reason": reason}))
         .collect();
     body["availability"] = availability_json(&withheld);
-    body["knowledge"] = Value::Array(knowledge);
     body["knowledge_next_cursor"] = json!(knowledge_next);
-    // The reactions fill what the rest of the answer and a cursor leave.
-    let used = body.to_string().len().saturating_add(CURSOR_BYTES);
-    let shown = page_of(
-        read.reactions.iter().map(|(_, reaction)| reaction.clone()),
+    // The reactions fill what the knowledge, the rest of the answer and a
+    // cursor leave. Only the rest is written out here to be measured.
+    let used = body
+        .to_string()
+        .len()
+        .saturating_add(knowledge_size)
+        .saturating_add(CURSOR_BYTES);
+    body["knowledge"] = Value::Array(knowledge);
+    // Only the reactions of the page, and the one that no longer fits, are
+    // turned into JSON.
+    let (shown, _) = page_of(
+        read.reactions
+            .iter()
+            .map(|(fork, reaction)| reaction_json(fork.ordinal, fork.timeline, reaction)),
         settings.reactions,
         settings.answer_bytes.saturating_sub(used),
     );
@@ -1107,12 +1135,12 @@ fn paged(
         .iter()
         .take(shown.len())
         .next_back()
-        .map(|(position, _)| *position);
+        .map(|(fork, reaction)| fork.position(reaction.seq.as_u64()));
     let next = answer
         .bound
         .filter(|_| more)
         .zip(last)
-        .map(|(bound, last)| after_reaction(bound, answer.pins, last));
+        .map(|(bound, last)| after_reaction(bound, &answer.pins, last));
     body["reactions"] = Value::Array(shown);
     body["next_cursor"] = json!(next);
     body

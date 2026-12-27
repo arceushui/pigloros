@@ -11,7 +11,7 @@ use piglor_ledger::LedgerView;
 use pos_conformance::counterfactual::plan::{PlanExecutionProfileRefV1, PlanTrustPolicyRefV1};
 use pos_conformance::{
     draft_execution_profile_bytes_v1, draft_trust_policy_snapshot_bytes_v1, ExecutionProfileV1,
-    TrustPolicySnapshotV1,
+    TrustPolicySnapshotV1, UnknownEdgePolicyV1,
 };
 use pos_core::{
     factual_classification_bundle_digest, ArtifactClaimInputV1, ArtifactDataClassV1,
@@ -147,7 +147,7 @@ impl Default for PlanV1 {
     }
 }
 
-fn profile_of(mode: GatewayModeProfileIdV1) -> &'static str {
+pub(super) fn profile_of(mode: GatewayModeProfileIdV1) -> &'static str {
     match mode {
         GatewayModeProfileIdV1::Local => "deterministic-local-v1",
         GatewayModeProfileIdV1::AirGapped => "deterministic-air-gapped-v1",
@@ -216,6 +216,8 @@ struct SocietyInputs {
     installed: InstalledAdmissionV1,
     profile: &'static str,
     members: u8,
+    /// How many values the first member assigns; the second assigns one.
+    assignments: u16,
 }
 
 impl MemberInputsPortV1 for SocietyInputs {
@@ -228,7 +230,9 @@ impl MemberInputsPortV1 for SocietyInputs {
                 },
                 room: claim.record.scenario_room.clone(),
                 mode_profile_digest: claim.record.mode_profile_digest,
-                schema_ids: vec![vec![AREA_A_INTERVENTION_SCHEMA_ID]; 2],
+                schema_ids: [self.assignments, 1]
+                    .map(|count| vec![AREA_A_INTERVENTION_SCHEMA_ID; usize::from(count)])
+                    .to_vec(),
             },
             host: MemberHostInputsV1 {
                 execution_profile: execution_profile(self.profile),
@@ -432,6 +436,9 @@ fn installed_admission(
         &trust_policy(),
     ));
     bindings.classification_bundle_digest = *factual_classification_bundle_digest().as_bytes();
+    // The factual Timeline records no pass of the areas, so each Fork's first
+    // step nodes have no input, which only this policy admits.
+    bindings.unknown_edge_policy = UnknownEdgePolicyV1::FullSuffixFromCut;
     installed.targets = SocietyArea::all()
         .map(|area| {
             let field = area.intervention_field().to_owned();
@@ -509,7 +516,10 @@ fn read_gateway(gateway: Gateway, installed: &InstalledAdmissionV1, society: Ent
 }
 
 /// The claim of the ensemble `claim_event_id` as the store holds it.
-async fn stored_claim(gateway: &Gateway, claim_event_id: Ulid) -> TestResult<StoredClaimV1> {
+pub(super) async fn stored_claim(
+    gateway: &Gateway,
+    claim_event_id: Ulid,
+) -> TestResult<StoredClaimV1> {
     let actor = actor()?;
     on_host(gateway, move |host| {
         let events = scan_requests(host)
@@ -604,7 +614,7 @@ impl<'a> ClaimRunPortsV1 for CutShort<'a> {
 async fn run_claim(
     lab: &LabV1,
     profile: &'static str,
-    members: u8,
+    (members, assignments): (u8, u16),
     cut_short: Option<u8>,
 ) -> TestResult {
     let claim = Arc::new(stored_claim(&lab.gateway, lab.ensemble_id).await?);
@@ -615,6 +625,7 @@ async fn run_claim(
             installed: lab.installed.clone(),
             profile,
             members,
+            assignments,
         }),
         timelines,
         tick_budget: NonZeroU64::MIN.saturating_add(63),
@@ -740,7 +751,7 @@ async fn built(plan: PlanV1) -> TestResult<LabV1> {
         mode,
     };
     if let Some(members) = run {
-        run_claim(&lab, profile, members, cut_short).await?;
+        run_claim(&lab, profile, (members, assignments), cut_short).await?;
     }
     Ok(lab)
 }

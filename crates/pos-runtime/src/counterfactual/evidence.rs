@@ -133,9 +133,6 @@ pub struct EvidenceReactionV1 {
     pub entity_id: EntityId,
     /// The Event type.
     pub event_type: Kind,
-    /// The Plugin whose Driver recorded it, when the host's registry has that
-    /// Driver.
-    pub producer: Option<String>,
     /// How many inputs the node declares, the Driver's step node and what is
     /// withheld from the public excluded.
     pub inputs_total: usize,
@@ -214,8 +211,6 @@ enum InputRefV1 {
 
 /// One output node matched to its Event.
 struct OutputV1 {
-    /// The owner ID of the Driver that recorded it.
-    owner: String,
     total: usize,
     kept: Vec<InputRefV1>,
 }
@@ -358,20 +353,12 @@ impl<'a> ForkEvidenceReadV1<'a> {
             values: host.values,
             decoded: BTreeMap::new(),
         };
-        let producers: HashMap<&str, &str> = host
-            .registry
-            .plugin_drivers_v1()
-            .map(|driver| (driver.owner, driver.plugin_id))
-            .collect();
         let reactions = self
             .outputs
             .iter()
             .zip(&self.events)
             .filter(|(_, event)| event.visible)
-            .map(|(output, event)| {
-                let producer = producers.get(output.owner.as_str()).copied();
-                self.reaction(output, event, producer, &mut changes)
-            })
+            .map(|(output, event)| self.reaction(output, event, &mut changes))
             .collect::<Result<_, _>>()?;
         let knowledge = self
             .ran_as_admitted(host)
@@ -715,8 +702,7 @@ impl<'a> ForkEvidenceReadV1<'a> {
                 keep_last(&mut kept, input);
             }
         }
-        let owner = coordinate.owner_id().to_owned();
-        self.outputs.push(OutputV1 { owner, total, kept });
+        self.outputs.push(OutputV1 { total, kept });
         let output = if visible {
             NodeV1::Output(seq)
         } else {
@@ -764,7 +750,6 @@ impl<'a> ForkEvidenceReadV1<'a> {
         &self,
         output: &OutputV1,
         event: &EventRowV1,
-        producer: Option<&str>,
         changes: &mut ChangesV1<'_>,
     ) -> Result<EvidenceReactionV1, CounterfactualEvidenceErrorV1> {
         let inputs = output
@@ -778,7 +763,6 @@ impl<'a> ForkEvidenceReadV1<'a> {
             event_id: event.event_id,
             entity_id: event.entity_id,
             event_type: event.event_type.clone(),
-            producer: producer.map(str::to_owned),
             inputs_total: output.total,
             inputs,
         })

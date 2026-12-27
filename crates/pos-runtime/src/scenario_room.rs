@@ -334,8 +334,6 @@ pub struct RoomPluginEvidenceV1 {
 #[cfg(target_os = "linux")]
 pub(crate) struct PluginDriverViewV1<'a> {
     pub(crate) plugin_id: &'a str,
-    /// The owner ID its Driver's recorded nodes carry.
-    pub(crate) owner: &'a str,
     pub(crate) writes: &'a [Kind],
     pub(crate) reads: &'a [Kind],
     pub(crate) targets: &'a [InterventionTargetV1],

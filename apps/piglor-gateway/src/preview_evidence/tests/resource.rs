@@ -3,19 +3,20 @@
 use std::sync::Arc;
 
 use axum::{body::Body, http::Request, http::StatusCode, Router};
+use pos_conformance::{counterfactual::plan::FrozenArtifactDescriptorV1, UnknownEdgePolicyV1};
 use pos_core::{Capability, EntityId, Hash, Kind, Plugin, PluginId, TimelineId};
 use pos_plugin_society::{SocietyArea, SocietyAreaDriver, SocietyAreaPlugin};
 use pos_runtime::{
-    driver::InterventionTargetV1, DomainImplementationKindV1, Driver, ObservationView,
-    PluginAvailabilityV1, PluginIsolationV1, PluginPinV1, PluginRegistrationV1, PluginRegistry,
-    RuntimeError, StepOutput,
+    counterfactual::request_plan::PlanBindingsV1, driver::InterventionTargetV1,
+    DomainImplementationKindV1, Driver, ObservationView, PluginAvailabilityV1, PluginIsolationV1,
+    PluginPinV1, PluginRegistrationV1, PluginRegistry, RuntimeError, StepOutput,
 };
 use serde_json::{json, Value};
 use tower::ServiceExt;
 use ulid::Ulid;
 
 use super::lab::{
-    fork_timeline, knowledge, lab, list, reactions, read_on, LabV1, PlanV1, TestResult,
+    fork_timeline, knowledge, lab, list, profile_of, reactions, read_on, LabV1, PlanV1, TestResult,
 };
 use crate::{
     counterfactual_routes::tests::Installed,
@@ -225,6 +226,10 @@ async fn whole(mode: GatewayModeProfileIdV1, memory: bool) -> TestResult<Value> 
     })
     .await?;
     let mut answer = lab.read(&lab.uri()).await?;
+    // What the comparison masks is the profiles each store is bound to.
+    assert_eq!(answer["mode_profile"]["mode"], mode.mode());
+    assert_eq!(answer["mode_profile"]["mode_profile_id"], mode.as_str());
+    assert_eq!(answer["execution_profile"]["profile_id"], profile_of(mode));
     answer["reactions"] = json!(reactions(&lab.app, &lab.uri()).await?);
     drop(lab);
     Ok(masked(&answer))
@@ -316,6 +321,20 @@ async fn an_incomplete_fork_is_listed_and_gives_no_reaction_or_knowledge() -> Te
     Ok(())
 }
 
+/// `area`'s registration, pinned under a role of its own.
+fn registration(area: SocietyArea) -> TestResult<PluginRegistrationV1> {
+    let pin = PluginPinV1::try_new(
+        DomainImplementationKindV1::Plugin,
+        PluginIsolationV1::GovernedCommunity,
+        Hash::from_bytes([9; 32]),
+        vec![format!("role.{}", area.plugin_name())],
+    )?;
+    Ok(PluginRegistrationV1::new(
+        pin,
+        PluginAvailabilityV1::Available,
+    ))
+}
+
 /// The `areas` registered under a pin, `revoked` among them revoked.
 fn pinned_registry(
     society: EntityId,
@@ -325,13 +344,7 @@ fn pinned_registry(
     let mut registry = PluginRegistry::new();
     for &area in areas {
         let plugin = SocietyAreaPlugin::new(area);
-        let pin = PluginPinV1::try_new(
-            DomainImplementationKindV1::Plugin,
-            PluginIsolationV1::GovernedCommunity,
-            Hash::from_bytes([9; 32]),
-            vec!["role.probe".to_owned()],
-        )?;
-        let registration = PluginRegistrationV1::new(pin, PluginAvailabilityV1::Available);
+        let registration = registration(area)?;
         let driver = SocietyAreaDriver::new(area, society);
         registry.register_pinned_generated(&plugin, registration, None, Some(Box::new(driver)))?;
         if area == revoked {
@@ -411,13 +424,7 @@ fn register_area_c(
     plugin: &dyn Plugin,
     driver: impl Driver + 'static,
 ) -> TestResult {
-    let pin = PluginPinV1::try_new(
-        DomainImplementationKindV1::Plugin,
-        PluginIsolationV1::GovernedCommunity,
-        Hash::from_bytes([9; 32]),
-        vec!["role.probe".to_owned()],
-    )?;
-    let registration = PluginRegistrationV1::new(pin, PluginAvailabilityV1::Available);
+    let registration = registration(SocietyArea::C)?;
     registry.register_pinned_generated(plugin, registration, None, Some(Box::new(driver)))?;
     Ok(())
 }
@@ -432,18 +439,14 @@ fn widened_registry(society: EntityId) -> TestResult<PluginRegistry> {
     Ok(registry)
 }
 
-/// The reactions of `answer` can't be listed, so no knowledge is either.
-fn assert_unlisted(answer: &Value) {
+/// `answer` lists the first Fork's reactions, but not what a Driver could know.
+fn assert_knowledge_withheld(answer: &Value) {
     assert_eq!(
         answer["availability"]["withheld"],
-        json!([
-            {"member": "/reactions", "reason": "unavailable"},
-            {"member": "/knowledge", "reason": "unavailable"},
-        ])
+        json!([{"member": "/knowledge", "reason": "unavailable"}])
     );
-    assert_eq!(answer["reactions"], json!([]));
     assert_eq!(answer["knowledge"], json!([]));
-    assert_eq!(answer["next_cursor"], Value::Null);
+    assert_eq!(list(&answer["reactions"]).len(), 60);
 }
 
 /// The `member` of every Plugin of `answer`.
@@ -486,8 +489,8 @@ async fn the_plugins_are_read_from_the_registry_installed_now() -> TestResult {
     );
     assert_eq!(plugin_members(&answer, "capability_set_hash"), nulls);
     assert_eq!(plugin_members(&answer, "may_write"), nulls);
-    // No installed Plugin names what recorded area C's reactions.
-    assert_unlisted(&answer);
+    // A Plugin update withholds what a Driver could know, not what it wrote.
+    assert_knowledge_withheld(&answer);
 
     // The Gateway's own registry holds none of the three.
     let app = lab.changed(|gateway| gateway.counterfactual.evidence.registry = None);
@@ -495,18 +498,22 @@ async fn the_plugins_are_read_from_the_registry_installed_now() -> TestResult {
     for member in ["trust_state", "capability_set_hash", "may_write"] {
         assert_eq!(plugin_members(&answer, member), nulls, "{member}");
     }
-    assert_unlisted(&answer);
+    assert_knowledge_withheld(&answer);
     drop(lab);
     Ok(())
 }
 
-/// Every Plugin is installed, but what they may write is not what the room
-/// admitted.
+/// Every Plugin is installed, but what they may write, and so the installed
+/// composition, is not what the room admitted.
 #[tokio::test]
 async fn another_composition_of_the_installed_plugins_hides_what_they_may_write() -> TestResult {
     let lab = lab(PlanV1::default()).await?;
     let widened = widened_registry(lab.society)?;
+    let mut installed = lab.installed.clone();
+    installed.bindings.plugin_composition_digest = [0x55; 32];
     let app = lab.changed(|gateway| {
+        let port = Arc::new(Installed(installed));
+        *gateway = gateway.clone().with_admission_inputs_for_test(port, true);
         gateway.counterfactual.evidence.registry = Some(Arc::new(widened));
     });
     let answer = read_on(&app, &lab.uri()).await?;
@@ -516,12 +523,7 @@ async fn another_composition_of_the_installed_plugins_hides_what_they_may_write(
         let nulls = vec![Value::Null; 3];
         assert_eq!(plugin_members(&answer, member), nulls, "{member}");
     }
-    // Area C's Driver is no longer the one that recorded its reactions.
-    assert_eq!(
-        answer["availability"]["withheld"],
-        json!([{"member": "/reactions", "reason": "unavailable"}])
-    );
-    assert_eq!(answer["reactions"], json!([]));
+    assert_knowledge_withheld(&answer);
     drop(lab);
     Ok(())
 }
@@ -543,12 +545,7 @@ async fn another_admitted_composition_withholds_the_knowledge() -> TestResult {
     installed.bindings.plugin_composition_digest = [0x55; 32];
     let app = installed_app(&lab, installed);
     let answer = read_on(&app, &lab.uri()).await?;
-    assert_eq!(
-        answer["availability"]["withheld"],
-        json!([{"member": "/knowledge", "reason": "unavailable"}])
-    );
-    assert_eq!(answer["knowledge"], json!([]));
-    assert_eq!(list(&answer["reactions"]).len(), 60);
+    assert_knowledge_withheld(&answer);
     assert_eq!(answer["claims"]["replay_claim"], "exact");
     drop(lab);
     Ok(())
@@ -591,12 +588,7 @@ async fn other_intervention_targets_withhold_only_the_knowledge() -> TestResult 
         gateway.counterfactual.evidence.registry = Some(Arc::new(retargeted));
     });
     let answer = read_on(&app, &lab.uri()).await?;
-    assert_eq!(
-        answer["availability"]["withheld"],
-        json!([{"member": "/knowledge", "reason": "unavailable"}])
-    );
-    assert_eq!(answer["knowledge"], json!([]));
-    assert_eq!(list(&answer["reactions"]).len(), 60);
+    assert_knowledge_withheld(&answer);
     assert_eq!(answer["claims"]["replay_claim"], "exact");
     drop(lab);
     Ok(())
@@ -604,7 +596,16 @@ async fn other_intervention_targets_withhold_only_the_knowledge() -> TestResult 
 
 /// Nothing of the Forks can be checked, so none of it is listed.
 fn assert_unchecked(answer: &Value) {
-    assert_unlisted(answer);
+    assert_eq!(
+        answer["availability"]["withheld"],
+        json!([
+            {"member": "/reactions", "reason": "unavailable"},
+            {"member": "/knowledge", "reason": "unavailable"},
+        ])
+    );
+    assert_eq!(answer["reactions"], json!([]));
+    assert_eq!(answer["knowledge"], json!([]));
+    assert_eq!(answer["next_cursor"], Value::Null);
     assert_eq!(answer["claims"]["replay_claim"], "incompatible-profile");
     for fork in list(&answer["forks"]) {
         assert_eq!(fork["replay_claim"], "incompatible-profile");
@@ -631,20 +632,47 @@ async fn an_epf1_other_than_the_forks_is_not_installed() -> TestResult {
     Ok(())
 }
 
+/// The plan binds each of these, so the host now derives another one.
 #[tokio::test]
-async fn another_trust_policy_or_classification_bundle_withholds_the_forks() -> TestResult {
+async fn other_plan_bindings_withhold_the_forks() -> TestResult {
     let lab = lab(PlanV1::default()).await?;
-    let mut changed_policy = lab.installed.clone();
-    changed_policy.bindings.trust_policy.snapshot_digest = [0x55; 32];
-    let mut changed_bundle = lab.installed.clone();
-    changed_bundle.bindings.classification_bundle_digest = [0x55; 32];
-    for installed in [changed_policy, changed_bundle] {
+    let changes: [fn(&mut PlanBindingsV1); 4] = [
+        |bindings| bindings.trust_policy.snapshot_digest = [0x55; 32],
+        |bindings| bindings.classification_bundle_digest = [0x55; 32],
+        |bindings| bindings.failure_policy_digest = [0x55; 32],
+        |bindings| {
+            bindings.fixed_policy_descriptors = vec![FrozenArtifactDescriptorV1 {
+                schema_id: 1,
+                artifact_digest: [0x55; 32],
+                authorization_digest: [0x56; 32],
+                provenance_digest: [0x57; 32],
+            }];
+        },
+    ];
+    for change in changes {
+        let mut installed = lab.installed.clone();
+        change(&mut installed.bindings);
         let app = installed_app(&lab, installed);
         let answer = read_on(&app, &lab.uri()).await?;
         assert_unchecked(&answer);
         // The EPF1 itself is still installed.
         assert_eq!(answer["execution_profile"]["state"], "installed");
     }
+    drop(lab);
+    Ok(())
+}
+
+/// The read takes the unknown-edge policy from the Fork's plan digest.
+#[tokio::test]
+async fn another_installed_unknown_edge_policy_still_reads_the_forks() -> TestResult {
+    let lab = lab(PlanV1::default()).await?;
+    let mut installed = lab.installed.clone();
+    installed.bindings.unknown_edge_policy = UnknownEdgePolicyV1::Reject;
+    let app = installed_app(&lab, installed);
+    let answer = read_on(&app, &lab.uri()).await?;
+    assert_eq!(answer["availability"]["withheld"], json!([]));
+    assert_eq!(list(&answer["reactions"]).len(), 60);
+    assert_eq!(answer["claims"]["replay_claim"], "exact");
     drop(lab);
     Ok(())
 }
