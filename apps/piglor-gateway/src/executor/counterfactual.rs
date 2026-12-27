@@ -1,3 +1,4 @@
+pub mod admission;
 pub mod claim_consents;
 pub mod claim_ports;
 pub mod claim_records;
