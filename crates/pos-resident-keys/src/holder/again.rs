@@ -15,7 +15,7 @@ use pos_crypto::resident::keys::ResidentRecoveryPublicKeyV1;
 use rustix::fd::OwnedFd;
 use zeroize::Zeroizing;
 
-use super::copies::begin_first_copy;
+use super::copies::{begin_first_copy, Sealed};
 use super::standing::{standing, Standing};
 use super::{
     enter, files, first_copy_fits, new_content, Fill, Hook, Phase, ResidentKeyConfigV1,
@@ -209,18 +209,7 @@ impl ResidentKeyHolder {
     ) -> Result<ResidentStartedAgainV1> {
         next.shared.log = log_for_new_file(self.config.holder, old, store);
         let started = keep_assigned(&mut next, &store.keys);
-        let backup = next.host.backup.is_some();
-        // Before the copy is sealed, which takes long for a file that long.
-        if backup && !first_copy_fits(next.encoded_len(), next.shared.keys.len()) {
-            return Err(ResidentKeyErrorV1::DeletionDoesNotFit);
-        }
-        let first = if backup {
-            begin_first_copy(&mut next).map(Some)
-        } else {
-            stand_in(&mut next, now);
-            Ok(None)
-        };
-        first.and_then(|first| {
+        first_copy(&mut next, now).and_then(|first| {
             self.persist(next).map(|()| {
                 // It tells of the old file, and counts as none if it stays.
                 drop(files::remove(&self.directory, self.names.record));
@@ -278,6 +267,20 @@ fn keep_assigned(
         }
     }
     started
+}
+
+/// Seals the first copy of a new file with a backup, or lets one without a
+/// backup stand in.
+fn first_copy(next: &mut ResidentKeyFileV1, now: WallTime) -> Result<Option<Sealed>> {
+    if next.host.backup.is_none() {
+        stand_in(next, now);
+        return Ok(None);
+    }
+    // Before the copy is sealed, which takes long for a file that long.
+    if !first_copy_fits(next.encoded_len(), next.shared.keys.len()) {
+        return Err(ResidentKeyErrorV1::DeletionDoesNotFit);
+    }
+    begin_first_copy(next).map(Some)
 }
 
 /// Without a backup the file stands in for a confirmed copy, so its entries
