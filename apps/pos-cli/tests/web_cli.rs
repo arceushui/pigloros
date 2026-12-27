@@ -1,4 +1,4 @@
-//! What `pos web check` and `pos web setup-files` print.
+//! What `pos version`, `pos web check` and `pos web setup-files` print.
 
 #![forbid(unsafe_code)]
 
@@ -6,12 +6,22 @@ use std::{error::Error, fs, path::Path, process::Command};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-fn pos_web(args: &[&str]) -> Result<(bool, String), Box<dyn Error>> {
+fn pos(args: &[&str]) -> Result<(bool, String), Box<dyn Error>> {
     let output = Command::new(env!("CARGO_BIN_EXE_pos"))
-        .arg("web")
         .args(args)
         .output()?;
     Ok((output.status.success(), String::from_utf8(output.stdout)?))
+}
+
+fn pos_web(args: &[&str]) -> Result<(bool, String), Box<dyn Error>> {
+    pos(&[["web"].as_slice(), args].concat())
+}
+
+#[test]
+fn version_names_the_program_and_its_release() -> TestResult {
+    let expected = concat!("pos-cli ", env!("CARGO_PKG_VERSION"), "\n");
+    assert_eq!(pos(&["version"])?, (true, expected.to_owned()));
+    Ok(())
 }
 
 #[test]
