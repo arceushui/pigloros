@@ -386,25 +386,10 @@ fn a_create_body_is_parsed_by_its_schema() {
             ensemble: false,
         })
     );
-    assert_eq!(
-        ok(json!(["ensemble"])),
-        Ok(ExportIncludeV1 {
-            events: false,
-            revisions: false,
-            ensemble: true,
-        })
-    );
-    assert_eq!(
-        ok(json!(["ensemble", "revisions", "events"])),
-        Ok(ExportIncludeV1 {
-            events: true,
-            revisions: true,
-            ensemble: true,
-        })
-    );
     for include in [
         json!([]),
-        json!(["ensemble", "ensemble"]),
+        json!(["ensemble"]),
+        json!(["events", "ensemble"]),
         json!(["events", "events"]),
         json!(["trace"]),
         json!("events"),

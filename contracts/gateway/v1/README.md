@@ -688,8 +688,10 @@ to the TRX1 `export_id`.
   are never retracted.
 - **Subject scope.** The data of the subject is the Timelines an erasure would freeze: every
   Timeline, root or Fork, owned by the acting entity, and every Fork descendant of one of them
-  whatever its owner, and every Preference and OptionSpec revision of the subject. Scenario Rooms,
-  Decision Previews, host Timelines, the actor's Events in other Timelines and Events by others
+  whatever its owner, and every Preference and OptionSpec revision of the subject. Counterfactual
+  Timelines are no `events` member: the actor's `counterfactual-results` root and every
+  counterfactual Fork Timeline. Scenario Rooms, Decision Previews, host Timelines, the computed
+  suffixes of counterfactual Forks, the actor's Events in other Timelines and Events by others
   about the actor are out of scope. An export never discloses a payload byte the served reads
   would not disclose to the same actor: an Event of a subject-controlled type or of another entity
   is a withheld row that keeps only its position, and a Fork descendant of another owner has its
