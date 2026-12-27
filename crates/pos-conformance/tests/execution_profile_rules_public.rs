@@ -1,17 +1,20 @@
 //! Public-interface tests for the EPF1 deployment-table profile rules.
 
+use crate::support::epf1_rows::{
+    classes, classification_digest, closure_entry, entry, owned, profile, rules, sealed,
+    typed_entries, DOCUMENT, DOCUMENT_DIGEST, EVALUATOR_DIGEST, TREE,
+};
 use pos_conformance::{
     budget_digest_v1, check_deterministic_pairing_v1, check_execution_profile_v1,
     check_failure_policy_dossier_item_v1, evaluator_identity_digest_v1, hex_digest,
     numeric_profile_digest_v1, scheduler_digest_v1, validate_artifact_rules_v1,
     validate_release_table_v1, ArtifactRuleValuesV1, DeploymentAnchorV1, DeploymentScopeV1,
-    DeploymentTupleV1, ExecutionProfileCapabilitiesV1, ExecutionProfileCompatibilityV1,
-    ExecutionProfileContractErrorV1, ExecutionProfileRowV1, ExecutionProfileRuleErrorV1,
-    ExecutionProfileV1, FailurePolicyDossierItemV1, ReleaseFailurePolicyV1, ReproducibilityClassV1,
-    ReviewedTreeFileV1, UnknownEdgePolicyV1, AIR_GAPPED_CLOSURE_PREFIX_V1, BUDGET_DIGEST_DOMAIN_V1,
-    CLASSIFICATION_BUNDLE_PREFIX_V1, EVALUATOR_IDENTITY_DOMAIN_V1, EVALUATOR_IDENTITY_PREFIX_V1,
-    FAILURE_POLICY_PREFIX_V1, NUMERIC_DIGEST_DOMAIN_V1, SCHEDULER_DIGEST_DOMAIN_V1,
-    UNKNOWN_EDGE_POLICY_PREFIX_V1,
+    DeploymentTupleV1, ExecutionProfileContractErrorV1, ExecutionProfileRowV1,
+    ExecutionProfileRuleErrorV1, ExecutionProfileV1, FailurePolicyDossierItemV1,
+    ReleaseFailurePolicyV1, ReviewedTreeFileV1, UnknownEdgePolicyV1, AIR_GAPPED_CLOSURE_PREFIX_V1,
+    BUDGET_DIGEST_DOMAIN_V1, CLASSIFICATION_BUNDLE_PREFIX_V1, EVALUATOR_IDENTITY_DOMAIN_V1,
+    EVALUATOR_IDENTITY_PREFIX_V1, FAILURE_POLICY_PREFIX_V1, NUMERIC_DIGEST_DOMAIN_V1,
+    SCHEDULER_DIGEST_DOMAIN_V1, UNKNOWN_EDGE_POLICY_PREFIX_V1,
 };
 
 use ExecutionProfileRowV1 as Row;
@@ -19,99 +22,10 @@ use ExecutionProfileRuleErrorV1 as RuleError;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-const TREE: [u8; 20] = [
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
-];
-const EVALUATOR_DIGEST: &str = "3541283c6fc35837c4cdba4d18d180050c6f0780b3aee82b39cbf207a33d7388";
-const DOCUMENT: &[u8] = b"failure policy v1\n";
-const DOCUMENT_DIGEST: &str = "8b1c5e812acdae3e6e0f0b6eb14ca9e7c96ad63f26747f90beea9c1c41049a82";
 const PATH: &str = "docs/failure-policy.md";
-
-fn owned(values: &[&str]) -> Vec<String> {
-    values.iter().map(|value| (*value).to_owned()).collect()
-}
-
-fn entry(prefix: &str, value: &str) -> String {
-    format!("{prefix}{value}")
-}
-
-fn closure_entry() -> String {
-    entry(AIR_GAPPED_CLOSURE_PREFIX_V1, &"cc".repeat(32))
-}
-
-fn classification_digest() -> [u8; 32] {
-    *pos_core::factual_classification_bundle_digest().as_bytes()
-}
 
 fn document_digest() -> [u8; 32] {
     *blake3::hash(DOCUMENT).as_bytes()
-}
-
-fn deterministic_entries() -> Vec<String> {
-    vec![
-        entry(
-            CLASSIFICATION_BUNDLE_PREFIX_V1,
-            &hex_digest(&classification_digest()),
-        ),
-        entry(EVALUATOR_IDENTITY_PREFIX_V1, EVALUATOR_DIGEST),
-        entry(FAILURE_POLICY_PREFIX_V1, DOCUMENT_DIGEST),
-        entry(UNKNOWN_EDGE_POLICY_PREFIX_V1, "reject"),
-    ]
-}
-
-fn typed_entries(row: Row) -> Vec<String> {
-    match row {
-        Row::LiveAirGapped => vec![closure_entry()],
-        Row::DeterministicLocal => deterministic_entries(),
-        Row::DeterministicAirGapped => [vec![closure_entry()], deterministic_entries()].concat(),
-        _ => Vec::new(),
-    }
-}
-
-fn rules(row: Row) -> Vec<String> {
-    [owned(&["draft-rule"]), typed_entries(row)].concat()
-}
-
-fn classes(row: Row) -> Vec<ReproducibilityClassV1> {
-    match row {
-        Row::LiveLocal | Row::LiveAirGapped => vec![ReproducibilityClassV1::LiveUnverified],
-        Row::ReplayLocal | Row::ReplayAirGapped => vec![ReproducibilityClassV1::RecordedReplay],
-        _ => vec![
-            ReproducibilityClassV1::ProfileRecomputation,
-            ReproducibilityClassV1::CrossProfileConformance,
-        ],
-    }
-}
-
-fn profile(row: Row) -> ExecutionProfileV1 {
-    ExecutionProfileV1 {
-        profile_id: row.profile_id().to_owned(),
-        semantic_version: "1.0.0".to_owned(),
-        reproducibility_classes: classes(row),
-        architecture_rules: owned(&["x86_64-linux"]),
-        numeric_rules: owned(&["ieee754-binary64"]),
-        scheduler_driver_order: owned(&["driver-a", "driver-b"]),
-        tick_policy: "fixed-tick".to_owned(),
-        schemas_and_upcasters: owned(&["schema-v1"]),
-        artifact_rules: rules(row),
-        capabilities_and_network: ExecutionProfileCapabilitiesV1 {
-            network_allowed: false,
-            capability_ids: Vec::new(),
-        },
-        deterministic_budgets: [1, 2, 3, 4, 5, 6, 7, 8],
-        allowed_operational_differences: Vec::new(),
-        compatibility: ExecutionProfileCompatibilityV1 {
-            minimum_evaluator_version: "1.0.0".to_owned(),
-            maximum_evaluator_version: "1.0.0".to_owned(),
-        },
-        previous_profile_digest: None,
-        profile_digest: [0; 32],
-    }
-}
-
-fn sealed(mut profile: ExecutionProfileV1) -> TestResult<Vec<u8>> {
-    profile.profile_digest = profile.digest();
-    profile.to_canonical_cbor().map_err(Into::into)
 }
 
 fn check(row: Row, profile: ExecutionProfileV1) -> TestResult<Result<(), RuleError>> {
@@ -744,6 +658,21 @@ fn one_anchor_in_two_scopes_rejects() -> TestResult {
     let mut tuples = table.tuples();
     for tuple in &mut tuples {
         tuple.anchor = anchor(DeploymentScopeV1::Local);
+    }
+    assert_eq!(validate(&tuples), Err(RuleError::AnchorShared));
+    Ok(())
+}
+
+#[test]
+fn one_operator_key_in_two_scopes_rejects() -> TestResult {
+    let table = Table::new()?;
+    let mut tuples = table.tuples();
+    for tuple in &mut tuples {
+        tuple.anchor.operator_key = [1; 32];
+        if tuple.scope == DeploymentScopeV1::AirGapped {
+            tuple.anchor.policy_id = "other-deployment";
+            tuple.anchor.genesis_tps1_digest = [4; 32];
+        }
     }
     assert_eq!(validate(&tuples), Err(RuleError::AnchorShared));
     Ok(())

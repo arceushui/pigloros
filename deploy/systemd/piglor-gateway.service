@@ -1,5 +1,5 @@
 [Unit]
-Description=Piglor Gateway with private local Fork admission
+Description=Piglor Gateway
 After=network.target
 
 [Service]
@@ -9,19 +9,14 @@ Group=pigloros
 UMask=0007
 StateDirectory=pigloros
 StateDirectoryMode=0700
-RuntimeDirectory=pigloros
-RuntimeDirectoryMode=0750
-LoadCredentialEncrypted=pigloros.fork-admission-auth:/etc/credstore.encrypted/pigloros.fork-admission-auth.cred
-LoadCredentialEncrypted=pigloros.fork-admission-host-signer:/etc/credstore.encrypted/pigloros.fork-admission-host-signer.cred
-LoadCredentialEncrypted=pigloros.fork-classifier-profile:/etc/credstore.encrypted/pigloros.fork-classifier-profile.cred
-ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db --require-local-fork-authority
+ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db
 NoNewPrivileges=yes
 PrivateMounts=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 PrivateTmp=yes
 ProtectHome=yes
 ProtectSystem=strict
-ReadWritePaths=/var/lib/pigloros /run/pigloros
+ReadWritePaths=/var/lib/pigloros
 
 [Install]
 WantedBy=multi-user.target

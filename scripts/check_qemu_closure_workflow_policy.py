@@ -40,10 +40,10 @@ ARTIFACT_SUFFIX = "${{ matrix.architecture }}-${{ github.sha }}-${{ github.run_a
 # (with the CI stage conditions that module imports) and the graph comparison.
 PRODUCER_SHA256 = {
     "scripts/qemu_timeout_proof.py": "503e70fda573694d2188b8acb3fb37f7ab086bcdc215d5589d15fd9426323def",
-    "scripts/check_asan_ci_policy.py": "1d24cc8b66b0ba85a44baf95cb2d0dab80021b8507d9d5669070616598f56d15",
-    "scripts/ci_stage_policy.py": "1fcdb0f05b2d23c9089941dee8d9bc3efe3280de5856a340cabeb647343e220c",
+    "scripts/check_asan_ci_policy.py": "28756bb18308698877e4fd374dfaa13b9b98dcb1eaf99c0b764a949b4712afe6",
+    "scripts/ci_stage_policy.py": "801f2749d7dc51df5555c68666f4adc224027e957031f9561a43a4d7c623b30b",
     "scripts/check_owner_runtime_custody_policy.py": "197909dece41e34e1f7c04cfc4eccbc69c4648a8b47e5d7b791c268a0814cd90",
-    "scripts/install-pinned-nix.sh": "f8935b411c586d0fdebf1c24aca650459bd166593ab3025ed0df05e4e2012a72",
+    "scripts/install-pinned-nix.sh": "7c569d190b58481aa073f4bbe0ad2bb96b0a480dbaed8b1b15d1b41799ac0bf2",
     "scripts/qemu_qmp_query_kvm.py": "e146d1aa17af33d65b530a663b9ee2396cd45323df169502dda058c56ef73fc6",
     "scripts/qemu-kernel-cache.sh": "b68d5f15083e4c270c14fdc7753d136265531ae353bd7616db5d74b63301a151",
     "scripts/qemu-closure-evidence.sh": "d5afadd0884aee02238b1d87e97170d0a2095a2c869e29736480fdf191babe8d",
@@ -56,7 +56,7 @@ PRODUCER_SHA256 = {
     "deploy/nixos/flake.nix": "4604af398e730e5390b9f5ba1f21a3f8463794bca22b7b41d7896efe8ff8903e",
     "deploy/nixos/flake.lock": "a60c3aa0dd11024e8e1beedfb9ff6ddd8198ff93fbb58be15da7d604c32ecc68",
     "deploy/nixos/modules/mountfsd-activation.nix": "5378ffda1f8f15c666091767e7fc346693e0b95f8715474235311dacc1e15c03",
-    "deploy/nixos/rust-programs.nix": "c95392ad72c7b8937fa515307b18f6ce602c5b6b3659680143b878fa7af61719",
+    "deploy/nixos/rust-programs.nix": "7be967176752bff8f7ebd1dda289f7cded69c9bb475cbc28a3c7f6da40b400a4",
     "deploy/nixos/qemu-evidence/guest.nix": "a3d491ff02147bb384f2ac83341e3934566b7dc33629d73f8e810df2b101dbb2",
     "deploy/nixos/qemu-evidence/collect-evidence.sh": "3ba78b461f2781a963c78900b6f6330a44a73fef0be40b7b5e19ec9f78b68637",
     "deploy/nixos/qemu-evidence/build-images.sh": "a0bb61389a80c0fb6518043e558e451a06c5dfb913a72170af1d896f28e21a88",

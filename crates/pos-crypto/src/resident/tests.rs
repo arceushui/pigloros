@@ -2,9 +2,11 @@
 //! expected bytes were computed by a separate Python implementation of the
 //! published layouts, not by this code.
 
+mod authorization;
 mod copy;
 mod key_file;
 mod record;
+mod restore_record;
 mod text;
 
 use ciborium::Value;
