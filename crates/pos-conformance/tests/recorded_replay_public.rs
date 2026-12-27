@@ -42,6 +42,8 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+mod export_replay;
+
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const EXPORT_DIGEST: ErasureReferenceV1 = ErasureReferenceV1::from_digest([0xe1; 32]);

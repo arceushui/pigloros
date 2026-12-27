@@ -17,8 +17,11 @@ use super::{
         AdmittedInputsV1, CommitSourcesErrorV1, CommitSourcesV1, InterventionValuesErrorV1,
         MemberPlanner, RoomSourcesErrorV1, StoredContentV1,
     },
+    host_inputs::authority::{PinnedAuthorityV1, RoomScopeV1},
     member_run::{ForkRefusalV1, GuardFailureV1},
-    records::{ConditionV1, ForkProvenanceV1, InterventionRequestV1, RequestedClaimV1},
+    records::{
+        ClaimRecordV1, ConditionV1, ForkProvenanceV1, InterventionRequestV1, RequestedClaimV1,
+    },
     run::{FailureAnswerV1, FailureCodeV1},
     worker::{pre_fork_check, stale_pin, PlanComparisonV1},
 };
@@ -56,18 +59,23 @@ impl PlanRebuildErrorV1 {
             }
             Self::Authority(
                 ConsentAuthorityErrorV1::LeaseFenced | ConsentAuthorityErrorV1::Quarantined,
-            ) => ForkRefusalV1::Held,
+            ) => ForkRefusalV1::Guard(GuardFailureV1::Held),
         }
     }
 }
 
-/// The plan of a member and the provenance its committed generation records.
+/// The plan of a member, the provenance its committed generation records and
+/// what its Interventions are decided against.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RebuiltMemberV1 {
     /// The sealed plan, with the stored digest.
     pub plan: CounterfactualPlanV1,
     /// The provenance of a generation committed under the plan.
     pub provenance: ForkProvenanceV1,
+    /// The principal, capability and consent the Interventions must carry.
+    pub authority: PinnedAuthorityV1,
+    /// The room's scope for them.
+    pub scope: RoomScopeV1,
 }
 
 /// What the content record stored for one member.
@@ -126,7 +134,8 @@ fn derived_plan(
     claim: ClaimRefV1<'_>,
     member: u8,
     stored: StoredMemberV1<'_>,
-    sources: CommitSourcesV1,
+    pinned: PinnedAuthorityV1,
+    sources: &CommitSourcesV1,
     installed: AdmittedInputsV1,
 ) -> Option<CounterfactualPlanV1> {
     let record = claim.record;
@@ -139,18 +148,26 @@ fn derived_plan(
     };
     let planner = MemberPlanner {
         consent_refs: &record.consent_refs,
-        pinned: pinned_authority(
-            record.kind,
-            record.principal_id.to_bytes(),
-            stored.consent_epoch,
-            stored.consent_decision_digest,
-        ),
+        pinned,
         inputs: &inputs,
         entity: claim.entity,
         request_digest: stored.request_digest,
         horizon: horizon_of(record.horizon_ticks),
     };
     planner.member_plan(member, stored.interventions).ok()
+}
+
+/// Whether the composition, execution profile and trust policy all still match.
+fn profile_unchanged(
+    record: &ClaimRecordV1,
+    bindings: &PlanBindingsV1,
+    room_composition: [u8; 32],
+    composition_unchanged: bool,
+) -> bool {
+    composition_unchanged
+        && bindings.plugin_composition_digest == room_composition
+        && bindings.execution_profile.profile_digest == record.profile_digest
+        && bindings.trust_policy.snapshot_digest == record.trust_policy_digest
 }
 
 /// The rebuilt plan, unless the pre-Fork check ends the member.
@@ -160,24 +177,36 @@ fn checked_member(
     content: &StoredContentV1,
     sources: CommitSourcesV1,
     installed: AdmittedInputsV1,
+    composition_unchanged: bool,
 ) -> Result<RebuiltMemberV1, FailureAnswerV1> {
     let record = claim.record;
-    let bindings = &installed.bindings;
-    let profile = bindings.plugin_composition_digest == sources.room.plugin_composition_hash
-        && bindings.execution_profile.profile_digest == record.profile_digest
-        && bindings.trust_policy.snapshot_digest == record.trust_policy_digest;
+    let profile = profile_unchanged(
+        record,
+        &installed.bindings,
+        sources.room.plugin_composition_hash,
+        composition_unchanged,
+    );
     let rebuilt = stored_member(content, member)
         .filter(|_| declares_adversarial(content))
         .and_then(|stored| {
-            derived_plan(claim, member, stored, sources, installed)
+            let pinned = pinned_authority(
+                record.kind,
+                record.principal_id.to_bytes(),
+                stored.consent_epoch,
+                stored.consent_decision_digest,
+            );
+            derived_plan(claim, member, stored, pinned.clone(), &sources, installed)
                 .filter(|plan| plan.plan_digest == stored.plan_digest)
+                .map(|plan| (plan, pinned))
         });
     pre_fork_check(PlanComparisonV1 {
         plan_digest: rebuilt.is_some(),
         profile,
     })
     .and_then(|()| rebuilt.ok_or(INTERNAL))
-    .map(|plan| RebuiltMemberV1 {
+    .map(|(plan, authority)| RebuiltMemberV1 {
+        authority,
+        scope: sources.room.scope,
         provenance: ForkProvenanceV1 {
             descriptor_hash: plan.room_digest,
             parent_logical_head_seq: plan.parent_cut_seq,
@@ -228,8 +257,8 @@ const fn source_refusal(error: CommitSourcesErrorV1) -> PlanRebuildErrorV1 {
 /// derived for the member. Its `room` and `mode_profile_digest` are not read.
 /// The caller must take `parent_cut_tick` from the claim's cut.
 ///
-/// The structural `composition()` comparison is not made here: the caller must
-/// make it and answer `incompatible-profile`.
+/// `composition_unchanged` says whether the installed registry's structural
+/// `composition()` equals that of the registry built for the Fork.
 ///
 /// # Errors
 /// The refusal of the content, room or parent read, then
@@ -241,14 +270,23 @@ pub fn rebuild_member_plan(
     claim: ClaimRefV1<'_>,
     member: u8,
     installed: AdmittedInputsV1,
+    composition_unchanged: bool,
 ) -> Result<RebuiltMemberV1, PlanRebuildErrorV1> {
     let record = claim.record;
     let content = load_claim_content(host, claim.entity, record).map_err(content_refusal)?;
     let sources = load_commit_sources(host, &record.scenario_room, &record.parent_cut)
         .map_err(source_refusal)?;
-    checked_member(claim, member, &content, sources, installed).map_err(PlanRebuildErrorV1::Answer)
+    checked_member(
+        claim,
+        member,
+        &content,
+        sources,
+        installed,
+        composition_unchanged,
+    )
+    .map_err(PlanRebuildErrorV1::Answer)
 }
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod tests;
+pub mod tests;
