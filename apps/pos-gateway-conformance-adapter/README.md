@@ -40,7 +40,9 @@ fixture document. The `authorized-consented` composition also grants
   fixture governance record and binds one export-permitted consent; an exchange that captures
   `room` fills the `{room}` slot of later paths with the room `id`. It also holds the three
   export operations; an exchange that captures `export` fills the `{export}` slot of later
-  paths with the receipt's `request_id`.
+  paths with the receipt's `request_id`. It also holds the Fork and Ensemble operations, but
+  the subject runs no counterfactual composition, so its fixtures send only requests the
+  Gateway refuses before that composition is consulted, and reads of unknown resources.
 - The `authorized-erasure` compositions grant only `erasure.request` and
   `erasure.read`. Three of them serve the Local erasure authority: a fixture deployment trust
   state, a bundle the production `provision_local_erasure` builds and a fixture

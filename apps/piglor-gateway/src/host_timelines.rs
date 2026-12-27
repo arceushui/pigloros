@@ -21,6 +21,22 @@
 
 use pos_core::{fixed_host_timelines, ErasureHostErrorV1, TimelineId};
 use pos_runtime::ErasureExecutionHostV1;
+use ulid::Ulid;
+
+const ACTOR_ROOT_CONTEXT: &str = "pigloros gateway counterfactual results v1";
+
+/// The `counterfactual-results` root Timeline of one actor.
+///
+/// It is no host Timeline: the actor owns it. Its identity is derived here,
+/// outside the counterfactual executor, because every build leaves it out of
+/// an export's `events` members.
+#[must_use]
+pub fn actor_results_root(actor: Ulid) -> TimelineId {
+    let key = blake3::derive_key(ACTOR_ROOT_CONTEXT, &actor.to_bytes());
+    let mut id = [0; 16];
+    id.copy_from_slice(&key[..16]);
+    TimelineId::from_ulid(Ulid::from_bytes(id))
+}
 
 /// The host Timelines of one store.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

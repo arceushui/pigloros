@@ -1366,6 +1366,7 @@ in_every_serve_mode!(
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod acceptance;
+mod counterfactual_export;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]

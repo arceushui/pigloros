@@ -2,12 +2,15 @@
 
 use std::collections::HashMap;
 
-use pos_core::{ErasureHostErrorV1, Seq, Timeline, TimelineId, TimelineMeta};
+use pos_core::{
+    CounterfactualStoreErrorV1, ErasureHostErrorV1, ForkGenerationV1, Seq, Timeline, TimelineId,
+    TimelineMeta,
+};
 use pos_runtime::ConsentSnapshotReadErrorV1;
 use pos_store::memory::MemoryStore;
 use tokio::sync::oneshot;
 
-use super::{segment_head, ProjectionHeadCommandV1};
+use super::{generation_of, segment_head, ProjectionHeadCommandV1};
 use crate::executor::{
     ExecutorState, ExecutorStore, OwnTracksRateLimiter, StoreExecutorError, WorkerCommandV1,
 };
@@ -38,6 +41,7 @@ fn a_store_without_a_host_answers_as_an_unrecovered_host() {
     };
     let command = Box::new(ProjectionHeadCommandV1 {
         timeline: TimelineId::new(),
+        fork: false,
         reply,
     });
     command.run_on_worker(&mut state);
@@ -54,6 +58,7 @@ fn an_expired_head_command_answers_the_deadline() {
     let (reply, receiver) = oneshot::channel();
     Box::new(ProjectionHeadCommandV1 {
         timeline: TimelineId::new(),
+        fork: false,
         reply,
     })
     .expire_unrun();
@@ -61,4 +66,20 @@ fn an_expired_head_command_answers_the_deadline() {
         receiver.blocking_recv(),
         Ok(Err(StoreExecutorError::DeadlineExceeded))
     ));
+}
+
+#[test]
+fn a_generation_read_names_the_committed_generation() {
+    let fork = TimelineId::new();
+    let at = ForkGenerationV1 {
+        fork,
+        generation: 3,
+    };
+    assert_eq!(generation_of(Ok(at)), Ok(3));
+    let never = CounterfactualStoreErrorV1::ForkNotFound;
+    assert_eq!(generation_of(Err(never)), Ok(0));
+    assert_eq!(
+        generation_of(Err(CounterfactualStoreErrorV1::StorageFailure)),
+        Err(ErasureHostErrorV1::RecoveryUnavailable)
+    );
 }

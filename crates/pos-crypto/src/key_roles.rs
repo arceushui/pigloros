@@ -1,6 +1,5 @@
 use std::fmt;
 
-use ed25519_dalek::ed25519::signature::MultipartVerifier;
 use ed25519_dalek::{Signer, SigningKey, Verifier, VerifyingKey};
 use pos_core::{
     deletion_receipt, CanonicalBytes, Hash, KeyDestructionBeginOutcomeV1, KeyDestructionOutcomeV1,
@@ -417,11 +416,13 @@ where
     registry.with_encryption_authorization(identity, digest, || operation(material))
 }
 
+/// Verify a role-bound signature, strictly.
+///
 /// # Errors
 ///
 /// Returns [`pos_core::CoreError::SignatureVerificationFailed`] if the owner,
-/// role, epoch, payload, or signature does not match, or the role is a
-/// conformance signing role.
+/// role, epoch, payload, or signature does not match, the key or the
+/// signature's `R` has small order, or the role is a conformance signing role.
 pub fn verify_for_role(
     verifying_key: &VerifyingKey,
     identity: KeyIdentityV1,
@@ -431,10 +432,9 @@ pub fn verify_for_role(
     if identity.epoch == 0 || identity.role.require_role_bound_signing().is_err() {
         return Err(pos_core::CoreError::SignatureVerificationFailed);
     }
-    let message = RoleMessageParts::new(&identity, payload);
     let signature = ed25519_dalek::Signature::from_bytes(signature.as_bytes());
     verifying_key
-        .multipart_verify(&message.slices(), &signature)
+        .verify_strict(&role_bound_message(identity, payload), &signature)
         .map_err(|_| pos_core::CoreError::SignatureVerificationFailed)
 }
 
