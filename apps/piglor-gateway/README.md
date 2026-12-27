@@ -1013,6 +1013,81 @@ Poll and append responses return:
 - **`payload`:** decoded JSON when the stored CBOR round-trips as JSON. Versioned actions expose the WAC1 array; byte strings become arrays of bytes. The actor/body placeholders above represent 16 bytes each.
 - **`payload_hex`:** canonical stored bytes as lowercase hex — use when you need the exact CBOR blob.
 
+## Release execution profile table
+
+A release build can compile the six EPF1 release rows into the binary. Set
+`PIGLOROS_RELEASE_TABLE_DIR` to an absolute directory outside the source tree. It holds
+`release-table.json`, six EPF1 files, six dossiers and a copy of the failure-policy document.
+Without the variable the table is empty. With it, the build checks the input and stops at the
+first broken rule. Nothing installs or serves a row yet.
+
+The manifest refuses unknown fields. All hexadecimal values are lower case.
+
+```json
+{
+  "source_tree_id": "<40 hex: Git tree of the reviewed commit>",
+  "local_anchor": {
+    "policy_id": "<trust policy ID>",
+    "operator_public_key": "<64 hex>",
+    "genesis_tps1_digest": "<64 hex>"
+  },
+  "air_gapped_anchor": {
+    "policy_id": "<trust policy ID>",
+    "operator_public_key": "<64 hex, not the Local key>",
+    "genesis_tps1_digest": "<64 hex>"
+  },
+  "failure_policy": {
+    "file": "counterfactual-failure-policy.md",
+    "path": "docs/counterfactual-failure-policy.md",
+    "git_mode": "100644"
+  },
+  "rows": [
+    {
+      "profile_id": "live-local-v1",
+      "scope": "local",
+      "epf1": "live-local.epf1",
+      "dossier": "live-local.md",
+      "epf1_blake3": "<optional 64 hex>",
+      "dossier_blake3": "<optional 64 hex>"
+    }
+  ]
+}
+```
+
+`rows` lists `live-local-v1` (`local`), `live-air-gapped-v1` (`air-gapped`), `replay-v1` once per
+scope, `deterministic-local-v1` (`local`) and `deterministic-air-gapped-v1` (`air-gapped`). The
+two `replay-v1` EPF1 files are byte-identical. Every file name is a plain name of a regular file in
+the directory, not a symlink. The manifest is at most 64 KiB and each other file at most 1 MiB. The
+build computes every digest itself; a digest stated in the manifest must equal it.
+
+A dossier is a UTF-8 document with LF line endings. It holds exactly one block like the one below,
+fences at the start of a line, and names `pigloros-release-row` nowhere else:
+
+````markdown
+```pigloros-release-row
+{
+  "profile_id": "deterministic-local-v1",
+  "scope": "local",
+  "signing_key_id": "deployment-operator",
+  "signing_root_version": 1,
+  "operator_public_key": "<the key of the scope's anchor>",
+  "failure_policy": {
+    "path": "docs/counterfactual-failure-policy.md",
+    "git_blob_id": "<40 hex>",
+    "blake3": "<64 hex>"
+  }
+}
+```
+````
+
+Only the two deterministic dossiers carry `failure_policy`. The build also applies the table rules
+of the profiles and refuses a budget above its compiled hard cap. It does not read Git, so check the
+tree and blob IDs before a release build:
+
+```bash
+python3 scripts/check_release_table_tree.py --input "$PIGLOROS_RELEASE_TABLE_DIR" --commit <reviewed commit>
+```
+
 ## Architecture
 
 ```

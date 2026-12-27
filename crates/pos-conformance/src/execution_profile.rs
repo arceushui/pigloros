@@ -110,11 +110,12 @@ impl ExecutionProfileV1 {
         encode_validated_profile(self)
     }
 
-    /// Encode the EPF1 shape without checking its embedded digest.
+    /// Encode the EPF1 shape without checking its embedded digest, as the bytes
+    /// the digest covers and the whole record.
     pub(crate) fn canonical_bytes_without_digest_validation(
         &self,
-    ) -> Result<Vec<u8>, ExecutionProfileContractErrorV1> {
-        encode_profile_shape(self).map(|(_, encoded)| encoded)
+    ) -> Result<(Vec<u8>, Vec<u8>), ExecutionProfileContractErrorV1> {
+        encode_profile_shape(self)
     }
 
     /// Decode and validate exact canonical EPF1 bytes.
@@ -144,13 +145,15 @@ impl ExecutionProfileV1 {
 fn encode_validated_profile(
     profile: &ExecutionProfileV1,
 ) -> Result<Vec<u8>, ExecutionProfileContractErrorV1> {
-    encode_profile_shape(profile).and_then(|(unsigned, encoded)| {
-        if domain_digest(b"PiglorOS.ExecutionProfile.v1", &unsigned) == profile.profile_digest {
-            Ok(encoded)
-        } else {
-            Err(ExecutionProfileContractErrorV1::DigestMismatch)
-        }
-    })
+    profile
+        .canonical_bytes_without_digest_validation()
+        .and_then(|(unsigned, encoded)| {
+            if domain_digest(b"PiglorOS.ExecutionProfile.v1", &unsigned) == profile.profile_digest {
+                Ok(encoded)
+            } else {
+                Err(ExecutionProfileContractErrorV1::DigestMismatch)
+            }
+        })
 }
 
 fn encode_profile_shape(
