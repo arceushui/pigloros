@@ -199,6 +199,14 @@ CLIPPY_WORKSPACE_STEP = {
     + 'cargo clippy "${packages[@]}" --all-features --all-targets --locked -- \\\n'
     "  -D warnings -W clippy::pedantic\n",
 }
+# The fuzz workspace is linted whatever the package scope, as the pre-commit
+# hook lints it: a change to a crate it depends on can break it.
+CLIPPY_FUZZ_STEP = {
+    "name": "cargo clippy (fuzz workspace, pedantic, deny warnings)",
+    "env": {"CARGO_TARGET_DIR": "target"},
+    "run": "cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked "
+    "--no-deps -- -D warnings -W clippy::pedantic\n",
+}
 RUSTDOC_JOB_IF = stages.CORE_STAGE_IF
 MAIN_PUSH_TRIGGER = {"branches": ["main"]}
 PULL_REQUEST_TRIGGER = {"types": stages.QUICK_TRIGGER_TYPES}
@@ -334,6 +342,14 @@ PREFLIGHT_POLICY_STEPS = {
         {
             "name": "Test the pre-commit lockfile check",
             "run": "python scripts/test_pre_commit_lockfile.py",
+        },
+        {
+            "name": "Check that Cargo would change neither lockfile",
+            "run": 'bash scripts/check_staged_lockfiles.sh "" fuzz/',
+        },
+        {
+            "name": "Test the release table tree check",
+            "run": "python scripts/test_check_release_table_tree.py",
         },
         {
             "name": "Test that no workflow lets rustup install on its own",
@@ -486,6 +502,13 @@ PREFLIGHT_POLICY_STEPS = {
             "run": (
                 "python scripts/check_hand_built_credentials_feature.py\n"
                 "python scripts/test_check_hand_built_credentials_feature.py\n"
+            ),
+        },
+        {
+            "name": "Check resident key crate dependency policy",
+            "run": (
+                "python scripts/check_resident_keys_dependencies.py\n"
+                "python scripts/test_check_resident_keys_dependencies.py\n"
             ),
         },
         {
@@ -1605,6 +1628,7 @@ def assert_parallel_validation_contract(workflow: dict) -> None:
         ("feature-matrix", FEATURE_MATRIX_STEPS),
         ("test", (WORKSPACE_DOCTEST_STEP,)),
         ("rustdoc", (WORKSPACE_RUSTDOC_STEP,)),
+        ("clippy", (CLIPPY_FUZZ_STEP,)),
     ):
         job = jobs[owner]
         if job.get("timeout-minutes") != 30 or "continue-on-error" in job:
@@ -3154,6 +3178,7 @@ class CiWorkflowPolicyTests(unittest.TestCase):
             ("feature-matrix", FEATURE_MATRIX_STEPS),
             ("test", (WORKSPACE_DOCTEST_STEP,)),
             ("rustdoc", (WORKSPACE_RUSTDOC_STEP,)),
+            ("clippy", (CLIPPY_FUZZ_STEP,)),
         ):
             for expected in required:
                 for change in ("remove", "if", "continue-on-error", "run"):
