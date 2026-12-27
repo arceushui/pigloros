@@ -657,14 +657,18 @@ fn set_serve_flag_once(flag: &mut bool, repeated: &'static str) -> Result<(), Ru
     }
 }
 
-/// Apply the `serve` option `arg`, which takes no value, to `flags`: `None`
-/// when `arg` is no such option, and its error when it is given again.
-fn valueless_serve_option(flags: &mut ServeFlags, arg: &str) -> Option<Result<(), RunError>> {
+/// Apply the `serve` option `arg`, which takes no value, to `flags`, and
+/// answer whether `arg` is such an option. It may be given once.
+fn valueless_serve_option(flags: &mut ServeFlags, arg: &str) -> Result<bool, RunError> {
     if arg == "--allow-positive-registration" {
-        Some(allow_registration_once(&mut flags.registration))
-    } else {
-        boolean_serve_flag(flags, arg).map(|(flag, repeated)| set_serve_flag_once(flag, repeated))
+        allow_registration_once(&mut flags.registration)?;
+        return Ok(true);
     }
+    let Some((flag, repeated)) = boolean_serve_flag(flags, arg) else {
+        return Ok(false);
+    };
+    set_serve_flag_once(flag, repeated)?;
+    Ok(true)
 }
 
 /// Allow positive registration, unless its option was already given.
@@ -696,8 +700,7 @@ fn parse_serve_flags(args: &[String]) -> Result<ServeFlags, RunError> {
             };
             flags.owner_key = Some(PathBuf::from(path));
             index += 2;
-        } else if let Some(applied) = valueless_serve_option(&mut flags, &args[index]) {
-            applied?;
+        } else if valueless_serve_option(&mut flags, &args[index])? {
             index += 1;
         } else {
             flags.positional.push(args[index].clone());
