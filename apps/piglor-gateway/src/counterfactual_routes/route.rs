@@ -1,4 +1,4 @@
-//! The Fork and Ensemble route handlers. No router registers them yet.
+//! The Fork and Ensemble route handlers.
 //!
 //! A malformed ID or body is refused before the authority decision, and so are
 //! an oversized request and one this Gateway does not run yet. A decided

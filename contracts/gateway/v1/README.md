@@ -33,12 +33,12 @@ Every operation has an `operationId` and an `x-pigloros-status`:
 ## Schemas and media types
 
 - Every component schema has a stable `$id` of the form `urn:pigloros:gateway:v1:schema:<name>`.
-  Draft schemas carry `x-pigloros-maturity: draft`. `Session` and every Draft resource read
-  compose the resource envelope (schema ID, resource ID, revision or generation, provenance,
+  Draft schemas carry `x-pigloros-maturity: draft`. `Session` and every Fork, ensemble and Replay
+  resource read compose the resource envelope (schema ID, resource ID, revision or generation, provenance,
   `mode_profile`, `execution_profile` and capability-filtered availability, whose withheld
   reasons are `unknown`, `unauthorized`, `revoked`, `deleted` and `unavailable`). The envelope and
-  the schemas it reaches are frozen with `GET /v1/session`, so every Draft resource
-  composes the frozen envelope.
+  the schemas it reaches are frozen with `GET /v1/session`, so each of them composes the
+  frozen envelope.
 - `GET /v1/session` is served: the acting Principal's own Session, derived by the host
   from its recorded grant, the bound execution mode and the authority evaluator, never from the
   request. It requires the `session.read` grant like any protected operation.
@@ -86,7 +86,10 @@ Every operation has an `operationId` and an `x-pigloros-status`:
   `.read`). Every `persona` participant must be an actor the Principal's grant covers, and
   `governance_ref` must be the host's governance record: the optional `governance_record_id` of
   the Local Principal provisioning document. A room may name only the Plugin of the reviewed host
-  catalogue entry the Gateway ships (`gateway-world-actions` `0.1.0`). Each room is one Timeline,
+  catalogue entry the Gateway ships (`gateway-world-actions` `0.1.0`). The
+  `scenario-room-society` example shows the room a Fork needs, which also names
+  `society-area-a`, `society-area-b` and `society-area-c` `0.1.0`; the Gateway does not ship
+  those Plugins yet and refuses such a room. Each room is one Timeline,
   and the revision's `commit` is its `room.revision.v1` Event. `privacy_export_ref` must name a consent the
   acting Principal holds (the `consent_ref` of its `consent.granted.v1` Event): one it does not
   hold is `403 consent-invalid` and a revoked one `403 revoked`, checked under the operation's
@@ -380,8 +383,9 @@ no route creates an Actuation.
 ## Projection
 
 `GET /v1/timelines/{timeline_id}/projection` (`getProjection`) is served. It folds the committed
-prefix of a root Timeline up to the Projection Cut `at_seq` with a fresh World reducer, on
-demand, and answers one page of the entities of that cut.
+prefix of a root Timeline, or of the caller's own counterfactual Fork, up to the Projection Cut
+`at_seq` with a fresh World reducer, on demand, and answers one page of the entities of that
+cut.
 
 - **Grant and filter.** The operation needs the grant `timeline.projection.read`. A World value
   is shown only when the actor's grant also covers `world.action.v1.submit`; otherwise each
@@ -391,8 +395,10 @@ demand, and answers one page of the entities of that cut.
   (`400 invalid-request` for a malformed `timeline_id`, `at_seq`, `limit` or `cursor`, an unknown
   or repeated query parameter, a cursor of another Timeline, or a cursor whose cut differs from
   `at_seq`); then the authority decision (`401`, `403 unauthorized`, `403 revoked`, `429`,
-  `503`); then one `404 not-found-or-unavailable` for a host Timeline, an unknown Timeline, a Fork
-  and a cut above the Logical Head; `403 deleted` for an erased Timeline; `409
+  `503`); then one `404 not-found-or-unavailable` for a host Timeline, an unknown Timeline, any
+  Fork except the caller's own counterfactual Fork and a cut above the Logical Head; `403
+  deleted` for an erased Timeline; `403 revoked` or `consent-invalid` for a consent of the
+  caller's own counterfactual Fork that no longer holds; `409
   resource-limit-exceeded` for a prefix above `projection_fold_bytes` (not retryable: every later
   cut of that Timeline is refused too); `504` for a fold that exceeds five seconds (retryable);
   then the page. No partial page is ever answered.
@@ -404,25 +410,30 @@ demand, and answers one page of the entities of that cut.
   the last World observation projected for the entity or, when its value is withheld, of the
   entity ID alone, and `provenance.digest` binds the Timeline, the cut and every entity of the cut
   with the `state_digest` served for it, so it equals on every page while the
-  caller's grant is unchanged. `generation` is `0`, `execution_profile` is `epf1` `unavailable` (`not-installed`), and
+  caller's grant is unchanged. `generation` is `0` for a root Timeline and the committed
+  generation for a counterfactual Fork, `execution_profile` is `epf1` `unavailable` (`not-installed`), and
   `mode_profile` is the binding current when the page is computed.
 - **No appender.** Every Timeline the Gateway can write folds to an empty page today, because no
   route appends a World observation.
 
-## Forks, ensembles and Replays (Draft)
+## Forks, ensembles and Replays
 
 `POST /v1/decision-previews/{preview_id}/forks` (`createFork`), `GET /v1/forks/{fork_id}`
 (`getFork`), `POST /v1/decision-previews/{preview_id}/ensembles` (`createEnsemble`),
-`GET /v1/ensembles/{ensemble_id}` (`getEnsemble`), `GET /v1/ensembles/{ensemble_id}/result`
-(`getEnsembleResult`), `POST /v1/replays` (`createReplay`) and `GET /v1/replays/{replay_id}`
-(`getReplay`) are Draft: no router registers them, their schemas are
-`x-pigloros-maturity: draft` and may still change by direct replacement, and no grant of theirs
-authorizes anything yet. Each has its own grant, `fork.create` and `fork.read`,
+`GET /v1/ensembles/{ensemble_id}` (`getEnsemble`) and `GET /v1/ensembles/{ensemble_id}/result`
+(`getEnsembleResult`) are served. `POST /v1/replays` (`createReplay`) and
+`GET /v1/replays/{replay_id}` (`getReplay`) are Draft: no router registers them, their schemas
+are `x-pigloros-maturity: draft` and may still change by direct replacement, and no grant of
+theirs authorizes anything yet. Each operation has its own grant, `fork.create` and `fork.read`,
 `ensemble.create`, `ensemble.read` and `ensemble.result.read`, `replay.create` and
 `replay.read`, with its own resource (`fork`, `fork.status`, ...), so a grant of one operation
 never authorizes another. Every operation is loopback-only. The acting entity is named in
 `x-piglor-actor-entity`, as for a Decision Preview.
 
+- **The release composition.** The current release composition installs no EPF1 and no World
+  composition, so every authorized, well-formed, fresh Fork or ensemble request to a Gateway
+  with a Local erasure composition is `409 incompatible-profile`, and nothing is claimed. Every
+  answer that precedes that step in the admission order is unchanged.
 - **Resources.** A Fork, an ensemble and a Replay are named by their claim Event ID, which the
   `202` receipt returns in `operation_url`. A Fork is a generation-isolated Fork Timeline of the
   preview's factual Timeline at a Tick boundary; the parent is always that Timeline. An ensemble
@@ -514,7 +525,8 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   `complete` are listed and excluded from the statistics. Statistics labelled strict use only
   strict-claim members; the recorded control's replicate 0 of a strict ensemble contributes its
   paired difference under the recorded label only. It reads in the order of the other
-  reads; an ensemble with no result yet is `404`. A reader whose grant no longer covers a World
+  reads; an ensemble with no result yet is `404`, and nothing produces a result yet. A reader
+  whose grant no longer covers a World
   action on the parent Timeline gets no per-member values or per-measure statistics; each
   withheld `measures` member is named in `availability` as `unauthorized`.
 - **Admission.** The request records its claim and answers `202`; a worker creates each Fork
@@ -587,6 +599,10 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   `input-deleted`, and if the manifest changed for another reason, `input-changed`. A Replay of an
   unsigned human-subject manifest completes with `verification_outcome: invalid-manifest` and
   executes nothing.
+- **The Fork Timeline.** `listEvents` and `getProjection` also serve the caller's own
+  counterfactual Fork Timeline, after the authority decision, the ownership of the claim
+  (`404`), erasure (`403 deleted`) and both stored consents (`403 revoked` or
+  `consent-invalid`). No client can append to it.
 - **Reads.** The order is: a malformed ID (`400`), the authority decision (`401`, `403`, `429`,
   `503`), the claim (`404`, identical for a missing resource and one of another Principal or
   actor), erasure (`410 deleted`, answered only to the subject and before the consent check),
@@ -599,7 +615,10 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   Replay counts one); beyond it the answer is a retryable `429`. The store keeps at most
   `counterfactual_requests_per_store` requests, and a Principal's results root holds at most
   `counterfactual_results_per_actor` Events (one per request plus one per member); each is a
-  permanent `429 resource-limit-exceeded`.
+  permanent `429 resource-limit-exceeded`. A Principal's `counterfactual-results` root Timeline
+  counts against `root_timelines`; a request that cannot open it is a permanent `429`.
+  `events_per_timeline` bounds the Events that clients and the host append. A counterfactual Fork
+  Timeline is bounded by `horizon_ticks` and the EPF1 budgets instead.
 
 ## Erasure
 
@@ -880,8 +899,10 @@ a denial is `503 temporarily-unavailable` instead.
 A mutation that is retry-safe carries an `Idempotency-Key` header of 1 to 128 visible ASCII
 characters (schema `idempotency-key`); every Draft mutation requires one, and of the served
 routes `POST /v1/timelines/{timeline_id}/actions`, `POST /v1/me/consent-revocations`,
-`POST /v1/me/erasures`, `POST /v1/me/exports`, `POST /v1/decision-previews` and
-`POST /v1/decision-previews/{preview_id}/actions` do. A
+`POST /v1/me/erasures`, `POST /v1/me/exports`, `POST /v1/decision-previews`,
+`POST /v1/decision-previews/{preview_id}/actions`,
+`POST /v1/decision-previews/{preview_id}/forks` and
+`POST /v1/decision-previews/{preview_id}/ensembles` do. A
 consent revocation is monotonic: revoking a revoked consent returns its original revocation
 (`200`) whatever its key, and the revocation Event records the key (with the Principal and the
 acting entity), so reusing it for another consent is `409 idempotency-conflict`, also after a
@@ -910,6 +931,8 @@ Only an Event with a Timeline sequence is a commit receipt.
   generation, with its own rules (see *Subject exports*).
 - A page is at most 1 MiB and may hold fewer than `limit` Events. Continue until
   `next_from_seq` is null.
+- Some Events are never listed, so a page may skip sequence numbers: among them are the
+  checkpoint Events (`counterfactual.checkpoint`) of a counterfactual Fork.
 
 `GET /v1/timelines/{timeline_id}/projection` pages by entity: its `next_cursor` (schema
 `PageCursor`, `p1.<timeline_id>.<at_seq>.<last_entity_id>`) is null only on the last page, is
@@ -940,7 +963,8 @@ window is enforced by the Gateway contract checks in CI.
    identifier open so a later family stays within v1. A profile in the set is served only once
    its EPF1 is installed. The current release composition has no installed EPF1, so fresh
    Decision Preview requests return `409 incompatible-profile` in both modes, as does every
-   authorized, well-formed simulated action, because no World composition is installed.
+   authorized, well-formed simulated action, because no World composition is installed. A fresh
+   Fork or ensemble request is `409 incompatible-profile` too.
 4. **Unknown members are handled as each schema declares.** An open request object (no
    `additionalProperties: false`) ignores unknown members; a closed one rejects them. A
    schema-less value such as `EventView.payload` is preserved verbatim. Response schemas are

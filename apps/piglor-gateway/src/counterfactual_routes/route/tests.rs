@@ -1,14 +1,11 @@
-//! The five handlers behind a test router, and the problem of every failure.
+//! The five routes of the Gateway router, and the problem of every failure.
 
 use std::{sync::Arc, time::Duration};
 
-use axum::{
-    extract::{Path, State},
-    http::{header, HeaderMap},
-    middleware::from_fn,
-    routing::{get, post},
-    Router,
-};
+use axum::{http::header, Router};
+use pos_core::{ErasureRecoveryLimitsV1, PrincipalRefV1};
+use pos_runtime::ErasureExecutionHostV1;
+use pos_store::StoreConfig;
 use serde_json::json;
 
 use super::*;
@@ -18,88 +15,38 @@ use crate::{
         tests::{forking, permit_of, Forking},
         NoAdmissionInputsV1,
     },
+    counterfactual_service::{start, CounterfactualWorkerTaskV1},
     decision_preview::{
-        tests::{send, OTHER_ACTOR},
+        tests::{on_host, send, served, served_granting, OTHER_ACTOR},
         DecisionPreviewErrorV1,
     },
     executor::{
-        counterfactual::records::FailureV1,
-        decision_preview::tests::{actor, ACTOR},
+        counterfactual::{host::scan_requests, records::FailureV1},
+        decision_preview::tests::{actor, ACTOR, PRINCIPAL},
+    },
+    local_principal::{
+        local_gateway, provision_on_host, LocalConsentGrantDraftV1, LocalPrincipalProvisionV1,
+    },
+    mode_profile::{
+        bind_gateway_mode_v1, test_binding, GatewayModeProfileIdV1, GatewayServeCompositionV1,
     },
     operation::ACTOR_ENTITY_HEADER,
-    problem::problem_instance,
-    GatewayOperationV1,
+    router,
+    simulated_action::NoInstalledActionCatalogueV1,
+    AppState, GatewayOperationV1, LedgerWriteMode,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const LOCAL_MODE_DIGEST: &str = "26d6c7e75b11df673a1ef2d3210733b4ca431648eab0b9ae93bf4a6f6e69da3f";
 
-fn key_of(headers: &HeaderMap) -> String {
-    headers
-        .get("idempotency-key")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .to_owned()
-}
-
-async fn post_fork(
-    State(gateway): State<Gateway>,
-    authority: OperationAuthority<CreateForkOperation>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
-    create_fork_route(&gateway, authority, &id, key_of(&headers), &body).await
-}
-
-async fn post_ensemble(
-    State(gateway): State<Gateway>,
-    authority: OperationAuthority<CreateEnsembleOperation>,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
-    create_ensemble_route(&gateway, authority, &id, key_of(&headers), &body).await
-}
-
-async fn get_fork(
-    State(gateway): State<Gateway>,
-    authority: OperationAuthority<ReadForkOperation>,
-    Path(id): Path<String>,
-) -> Response {
-    read_fork_route(&gateway, authority, &id).await
-}
-
-async fn get_ensemble(
-    State(gateway): State<Gateway>,
-    authority: OperationAuthority<ReadEnsembleOperation>,
-    Path(id): Path<String>,
-) -> Response {
-    read_ensemble_route(&gateway, authority, &id).await
-}
-
-async fn get_result(
-    State(gateway): State<Gateway>,
-    authority: OperationAuthority<ReadEnsembleResultOperation>,
-    Path(id): Path<String>,
-) -> Response {
-    read_ensemble_result_route(&gateway, authority, &id).await
-}
-
+/// The production router of `gateway`.
 fn app(gateway: Gateway) -> Router {
-    Router::new()
-        .route("/v1/decision-previews/{preview_id}/forks", post(post_fork))
-        .route(
-            "/v1/decision-previews/{preview_id}/ensembles",
-            post(post_ensemble),
-        )
-        .route("/v1/forks/{fork_id}", get(get_fork))
-        .route("/v1/ensembles/{ensemble_id}", get(get_ensemble))
-        .route("/v1/ensembles/{ensemble_id}/result", get(get_result))
-        // Every Gateway router renders its problems with this layer.
-        .layer(from_fn(problem_instance))
-        .with_state(gateway)
+    router(AppState {
+        gateway,
+        ledger_view: piglor_ledger::LedgerView::default(),
+        ledger_write: LedgerWriteMode::Disabled,
+    })
 }
 
 fn hex(byte: u8) -> String {
@@ -229,7 +176,7 @@ fn refused(status: StatusCode, code: &str) -> (StatusCode, Value, Value) {
 }
 
 #[tokio::test]
-async fn a_fork_is_admitted_and_read_over_the_handlers() -> TestResult {
+async fn a_fork_is_admitted_and_read_over_the_routes() -> TestResult {
     let directory = tempfile::tempdir()?;
     let forking = forking(&directory).await?;
     let app = app(forking.gateway.clone());
@@ -311,7 +258,7 @@ async fn a_fork_is_admitted_and_read_over_the_handlers() -> TestResult {
 }
 
 #[tokio::test]
-async fn an_ensemble_is_admitted_and_read_over_the_handlers() -> TestResult {
+async fn an_ensemble_is_admitted_and_read_over_the_routes() -> TestResult {
     let directory = tempfile::tempdir()?;
     let forking = forking(&directory).await?;
     let app = app(forking.gateway.clone());
@@ -388,6 +335,7 @@ async fn an_ensemble_is_admitted_and_read_over_the_handlers() -> TestResult {
 async fn status_as(app: &Router, actor: &str, path: &str) -> TestResult<StatusCode> {
     use tower::ServiceExt as _;
     let request = axum::http::Request::builder()
+        .header("host", "localhost")
         .header(ACTOR_ENTITY_HEADER, actor)
         .uri(path)
         .body(axum::body::Body::empty())?;
@@ -409,6 +357,7 @@ async fn the_authority_decision_refuses_before_the_claim_is_read() -> TestResult
     let create = format!("/v1/decision-previews/{}/forks", forking.preview_id);
     let request = axum::http::Request::builder()
         .method("POST")
+        .header("host", "localhost")
         .header(ACTOR_ENTITY_HEADER, OTHER_ACTOR)
         .header("content-type", "application/json")
         .header("idempotency-key", "k")
@@ -431,6 +380,175 @@ async fn the_authority_decision_refuses_before_the_claim_is_read() -> TestResult
     );
     forking.served.gateway.shutdown().await?;
     drop((forking, app, closed_app));
+    Ok(())
+}
+
+/// The five operations of the routes, sorted by path.
+const OPERATIONS: [GatewayOperationV1; 5] = [
+    GatewayOperationV1::CREATE_FORK,
+    GatewayOperationV1::READ_FORK,
+    GatewayOperationV1::CREATE_ENSEMBLE,
+    GatewayOperationV1::READ_ENSEMBLE,
+    GatewayOperationV1::READ_ENSEMBLE_RESULT,
+];
+
+/// The two creates and their bodies, naming no committed preview or cut.
+fn creates() -> Result<[(String, Value); 2], String> {
+    let preview = ulid::Ulid::nil();
+    let cut = json!({"timeline_id": preview.to_string(), "seq": 2});
+    let mut fork = json!({
+        "parent_cut": cut,
+        "horizon_ticks": 10,
+        "profile_id": "deterministic-local-v1",
+    });
+    let mut ensemble = fork.clone();
+    fork["label"] = json!("first");
+    fork["interventions"] = json!([item(1)?]);
+    ensemble["conditions"] = json!([
+        {"label": "member", "condition": "ordinary", "interventions": [item(1)?]},
+        {"label": "member", "condition": "adversarial", "interventions": [item(2)?]},
+    ]);
+    ensemble["measures"] = json!([]);
+    Ok([
+        (format!("/v1/decision-previews/{preview}/forks"), fork),
+        (
+            format!("/v1/decision-previews/{preview}/ensembles"),
+            ensemble,
+        ),
+    ])
+}
+
+/// The three reads of a claim no store holds.
+fn reads() -> [String; 3] {
+    let id = ulid::Ulid::nil();
+    [
+        format!("/v1/forks/{id}"),
+        format!("/v1/ensembles/{id}"),
+        format!("/v1/ensembles/{id}/result"),
+    ]
+}
+
+/// A `SQLite` store served with the five operations granted and a consent that
+/// permits them.
+async fn sqlite_gateway(directory: &tempfile::TempDir) -> TestResult<Gateway> {
+    let grant = LocalConsentGrantDraftV1 {
+        purpose: "operation".to_owned(),
+        data_categories: vec!["fork".to_owned(), "ensemble".to_owned()],
+        export_permitted: true,
+        fork_permitted: true,
+    };
+    let catalogue = (
+        &NoInstalledActionCatalogueV1 as &dyn crate::simulated_action::InstalledActionCatalogueV1,
+        &[] as &[pos_core::EntityId],
+    );
+    let served = served_granting(directory, &OPERATIONS, catalogue, None, grant).await?;
+    Ok(served.gateway)
+}
+
+/// A Memory store served with the five operations granted.
+fn memory_gateway() -> TestResult<Gateway> {
+    let mut host = ErasureExecutionHostV1::open_verified_empty(
+        StoreConfig::Memory,
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    )?;
+    let mode = bind_gateway_mode_v1(
+        GatewayModeProfileIdV1::Local,
+        GatewayServeCompositionV1 {
+            tcp_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            owntracks_owner_key: None,
+            fork_admission_socket: None,
+            ledger_source: None,
+            network_grants: std::collections::BTreeSet::new(),
+            listed_hosts: std::collections::BTreeSet::new(),
+        },
+        &mut host,
+    )?;
+    let provision = LocalPrincipalProvisionV1::try_new_provisioned(
+        &PrincipalRefV1::try_new(PRINCIPAL, "local")?,
+        [actor()?],
+        OPERATIONS,
+        None,
+        None,
+    )?;
+    provision_on_host(&mut host, &provision)?;
+    Ok(local_gateway(host, None, &mode)?)
+}
+
+/// Start `gateway` as `serve` does, with or without a Local erasure
+/// composition and with no installed profile.
+async fn serve(gateway: &Gateway, local: bool) -> TestResult<CounterfactualWorkerTaskV1> {
+    let stale = test_binding(GatewayModeProfileIdV1::Local, []).stale_signal();
+    start(gateway, local, stale)
+        .await
+        .map_err(|error| format!("{error:?}").into())
+}
+
+/// Post the two creates to the released routes, expecting `expected`, and
+/// read the three unknown claims.
+async fn released_routes_answer(
+    gateway: Gateway,
+    local: bool,
+    expected: (StatusCode, &str),
+) -> TestResult {
+    let worker = serve(&gateway, local).await?;
+    let app = app(gateway.clone());
+    for (path, body) in creates()? {
+        let answered = send(&app, "POST", &path, Some("k"), Some(&body)).await?;
+        assert_eq!(summary(answered), refused(expected.0, expected.1), "{path}");
+    }
+    let not_found = refused(StatusCode::NOT_FOUND, "not-found-or-unavailable");
+    for path in reads() {
+        let answered = send(&app, "GET", &path, None, None).await?;
+        assert_eq!(summary(answered), not_found, "{path}");
+    }
+    let claims = on_host(&gateway, |host| {
+        scan_requests(host)
+            .map(|scan| scan.events.len())
+            .map_err(|error| format!("{error:?}"))
+    })
+    .await?;
+    assert_eq!(claims, 0);
+    worker.stop().await;
+    gateway.shutdown().await?;
+    drop((gateway, app));
+    Ok(())
+}
+
+/// The release composition installs no profile, so no create is admitted.
+#[tokio::test]
+async fn the_release_composition_refuses_every_create() -> TestResult {
+    let incompatible = (StatusCode::CONFLICT, "incompatible-profile");
+    let directory = tempfile::tempdir()?;
+    released_routes_answer(sqlite_gateway(&directory).await?, true, incompatible).await?;
+    released_routes_answer(memory_gateway()?, true, incompatible).await?;
+    Ok(())
+}
+
+/// Without a Local erasure composition the creates are unavailable.
+#[tokio::test]
+async fn a_closed_composition_has_no_creates() -> TestResult {
+    let unavailable = (StatusCode::SERVICE_UNAVAILABLE, "temporarily-unavailable");
+    let directory = tempfile::tempdir()?;
+    released_routes_answer(sqlite_gateway(&directory).await?, false, unavailable).await?;
+    released_routes_answer(memory_gateway()?, false, unavailable).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_store_without_the_grants_is_refused_on_every_route() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let served = served(&directory).await?;
+    let unauthorized = refused(StatusCode::FORBIDDEN, "unauthorized");
+    for (path, body) in creates()? {
+        let answered = send(&served.app, "POST", &path, Some("k"), Some(&body)).await?;
+        assert_eq!(summary(answered), unauthorized, "{path}");
+    }
+    for path in reads() {
+        let answered = send(&served.app, "GET", &path, None, None).await?;
+        assert_eq!(summary(answered), unauthorized, "{path}");
+    }
+    served.gateway.shutdown().await?;
+    drop(served);
     Ok(())
 }
 

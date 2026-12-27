@@ -166,9 +166,38 @@ fn an_ensemble_body_outside_the_contract_is_malformed() {
     assert_eq!(ensemble_request("no", &ensemble_body()), Err(malformed()));
 }
 
+/// The measure of the field `field` of one entity.
+fn measure(field: &str) -> Value {
+    json!({"state_schema_id": "world.body.v1", "entity_id": TARGET, "field": field})
+}
+
+#[test]
+fn a_measure_list_outside_the_contract_is_malformed() {
+    let outside = [
+        json!(1),
+        json!(["world.body.v1", TARGET, "pos_x"]),
+        json!({"state_schema_id": "world.body.v1", "entity_id": TARGET}),
+        added(measure("pos_x"), "", "unit", json!("micrometre")),
+        with(measure("pos_x"), "/state_schema_id", json!(1)),
+        with(measure("pos_x"), "/field", json!(1)),
+        with(measure("pos_x"), "/entity_id", json!("no")),
+    ];
+    let lists = outside.into_iter().map(|item| json!([item])).chain([json!([
+        measure("pos_x"),
+        measure("pos_y"),
+        measure("pos_x")
+    ])]);
+    for list in lists {
+        let body = with(ensemble_body(), "/measures", list);
+        assert_eq!(ensemble_request(PREVIEW, &body), Err(malformed()), "{body}");
+    }
+}
+
 #[test]
 fn what_no_run_does_yet_is_rejected() {
-    let sixteen = json!(vec![1; 16]);
+    let sixteen: Vec<Value> = (0..16)
+        .map(|index| measure(&format!("field_{index}")))
+        .collect();
     let replicated = [
         ("replicates", json!(3)),
         ("reissue_content_mode", Value::Null),
@@ -180,7 +209,7 @@ fn what_no_run_does_yet_is_rejected() {
     });
     let others = [
         (
-            with(ensemble_body(), "/measures", sixteen),
+            with(ensemble_body(), "/measures", json!(sixteen)),
             "measures are not computed yet",
         ),
         (

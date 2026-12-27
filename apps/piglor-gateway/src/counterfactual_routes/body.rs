@@ -314,6 +314,26 @@ fn counted(body: &EnsembleBodyV1) -> bool {
         && body.measures.len() <= MAX_MEASURES
 }
 
+/// Whether `measure` is an object of the three string members of a measure,
+/// naming its entity by ID.
+fn is_measure(measure: &Value) -> bool {
+    let text = |name: &str| measure.get(name).and_then(Value::as_str);
+    measure
+        .as_object()
+        .is_some_and(|members| members.len() == 3)
+        && text("state_schema_id").is_some()
+        && text("field").is_some()
+        && text("entity_id").and_then(canonical_ulid).is_some()
+}
+
+/// Whether the measures of an ensemble body are distinct measures.
+fn listed(body: &EnsembleBodyV1) -> bool {
+    body.measures
+        .iter()
+        .enumerate()
+        .all(|(index, measure)| is_measure(measure) && !body.measures[..index].contains(measure))
+}
+
 /// The request of a `createEnsemble` body on the preview `preview_id`.
 ///
 /// # Errors
@@ -324,7 +344,10 @@ pub(super) fn ensemble_request(
     preview_id: &str,
     body: &Value,
 ) -> Result<CommitRequestV1, ProblemV1> {
-    let body: EnsembleBodyV1 = read(body).filter(counted).ok_or_else(malformed)?;
+    let body: EnsembleBodyV1 = read(body)
+        .filter(counted)
+        .filter(listed)
+        .ok_or_else(malformed)?;
     let preview_id = preview_of(preview_id, &body.profile_id).ok_or_else(malformed)?;
     if let Some(refusal) = interim_refusal(&body) {
         return Err(refusal);

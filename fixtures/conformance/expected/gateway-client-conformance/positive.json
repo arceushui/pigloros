@@ -2,7 +2,7 @@
   "claim_layer": "gateway-client-conformance",
   "case_id": "gateway-client-conformance-positive",
   "family": "positive",
-  "input_blake3_digest": "471a3c4684226f7da3d147ce3d2e6b3802b58f5f6344ae40824aba024fb67ce4",
+  "input_blake3_digest": "41ee084d503578742a70fc059ddcbf72d3c9d6348ea0871c4928b3244a648f60",
   "status": "executed",
   "execution_result": {
     "evidence": "local-relaxation",
@@ -10,12 +10,12 @@
       {
         "mode": "local",
         "outcome": "pass",
-        "actual_digest": "0b137ad73041d913e4bdf70d665579e53672c9672212f9727a62c2f8677db40f"
+        "actual_digest": "f7145d61dd254464945fff8e1ada527310442cb19c722bb8b07be2d2c7185548"
       },
       {
         "mode": "air-gapped",
         "outcome": "pass",
-        "actual_digest": "0b137ad73041d913e4bdf70d665579e53672c9672212f9727a62c2f8677db40f"
+        "actual_digest": "f7145d61dd254464945fff8e1ada527310442cb19c722bb8b07be2d2c7185548"
       }
     ]
   },
