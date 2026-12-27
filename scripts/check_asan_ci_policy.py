@@ -11,9 +11,9 @@ import yaml
 
 from ci_stage_policy import (
     ASAN_IF,
+    ASAN_NEEDS,
     CORE_STAGE_IF,
     CORE_STAGE_NEEDS,
-    STANDARD_STAGE_NEEDS,
     ci_gate_requires,
 )
 
@@ -256,9 +256,9 @@ EXPECTED_STEP_ENV = {
     "CARGO_PACKAGES": SCOPED_PACKAGES,
     "ASAN_CONFORMANCE": SCOPED_CONFORMANCE,
 }
-# The shards start once the complete standard set (which includes asan-build)
-# passes and run beside diff mutation testing; ci-gate requires both results.
-EXPECTED_SCOPE_JOB = STANDARD_STAGE_NEEDS
+# The shards start once the core set and asan-build pass, whatever the other
+# standard jobs report; ci-gate requires every result.
+EXPECTED_SCOPE_JOB = ASAN_NEEDS
 EXPECTED_SCOPE_IF = ASAN_IF
 EXPECTED_JOB_KEYS = {
     "name",
