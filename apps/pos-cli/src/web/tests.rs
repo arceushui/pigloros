@@ -4,6 +4,7 @@ use std::{
     io::{Read, Write},
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream},
     path::Path,
+    pin::Pin,
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -11,14 +12,19 @@ use std::{
 
 use axum::{
     http::{header, HeaderMap, HeaderValue},
+    serve::Listener as _,
     Router,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+#[cfg(unix)]
+use super::setup::owner_only;
 use super::{
-    client_folder::{ClientFolder, Manifest, MANIFEST_NAME},
+    client_folder::{read_plain_file, resolve_folder, ClientFolder, Manifest, MANIFEST_NAME},
     handle_web, proxy,
+    quiet::{Quiet, QuietListener},
     server::{self, CONTENT_SECURITY_POLICY, REFUSED_PAGE},
     setup::{write_setup_files, SetupDocument},
     USAGE,
@@ -77,6 +83,24 @@ fn refusal(folder: &Path) -> String {
         .err()
         .map(|error| error.to_string())
         .unwrap_or_default()
+}
+
+/// Leave the file at `path` to its owner only, as a setup document has to be.
+fn keep_private(path: &Path) -> std::io::Result<()> {
+    set_mode(path, 0o600)
+}
+
+fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+        Ok(())
+    }
 }
 
 fn text(path: &Path) -> TestResult<&str> {
@@ -176,14 +200,11 @@ fn a_missing_extra_or_changed_file_stops_the_load() -> TestResult {
 #[cfg(unix)]
 #[test]
 fn what_cannot_be_read_stops_the_load() -> TestResult {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let mode = |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
     for (name, restored) in [("app.js", 0o644), ("assets", 0o755)] {
         let (_directory, folder) = client_folder()?;
-        mode(&folder.join(name), 0o000)?;
+        set_mode(&folder.join(name), 0o000)?;
         let error = refusal(&folder);
-        mode(&folder.join(name), restored)?;
+        set_mode(&folder.join(name), restored)?;
         assert!(error.contains(name), "{name}: {error}");
         assert!(error.contains("denied"), "{name}: {error}");
     }
@@ -226,12 +247,56 @@ fn a_link_stops_the_load() -> TestResult {
     let manifest = directory.path().join(MANIFEST_NAME);
     fs::rename(folder.join(MANIFEST_NAME), &manifest)?;
     symlink(&manifest, folder.join(MANIFEST_NAME))?;
-    assert!(refusal(&folder).contains("manifest.json is not a plain file"));
+    assert!(refusal(&folder).contains("manifest.json is a link or lies behind one"));
 
     let (directory, folder) = client_folder()?;
     let link = directory.path().join("link");
     symlink(&folder, &link)?;
     assert!(refusal(&link).contains("link is not a directory"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn only_a_plain_file_reached_by_no_link_is_read() -> TestResult {
+    use std::os::unix::fs::symlink;
+
+    let (directory, folder) = client_folder()?;
+    let folder = fs::canonicalize(folder)?;
+    let refused = |path: &Path| {
+        read_plain_file(path, 100)
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default()
+    };
+    let (bytes, _) = read_plain_file(&folder.join("assets/site.css"), 100)?;
+    assert_eq!(bytes, STYLE);
+    // A folder swapped for a link after it was listed.
+    symlink(folder.join("assets"), folder.join("swapped"))?;
+    assert!(refused(&folder.join("swapped/site.css")).ends_with("is a link or lies behind one"));
+    symlink(folder.join("app.js"), directory.path().join("file-link"))?;
+    assert!(refused(&directory.path().join("file-link")).ends_with("is a link or lies behind one"));
+    assert!(refused(&folder.join("assets")).ends_with("is not a plain file"));
+    // Opening a FIFO that nothing writes to would wait for ever.
+    let fifo = folder.join("fifo");
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()?
+        .success());
+    assert!(refused(&fifo).ends_with("is not a plain file"));
+    Ok(())
+}
+
+#[test]
+fn a_path_is_resolved_up_to_its_last_part() -> TestResult {
+    let here = fs::canonicalize(".")?;
+    assert_eq!(
+        resolve_folder(Path::new("Cargo.toml"))?,
+        here.join("Cargo.toml")
+    );
+    for path in ["/", "..", "absent/setup.toml"] {
+        assert!(resolve_folder(Path::new(path)).is_err(), "{path}");
+    }
     Ok(())
 }
 
@@ -382,6 +447,7 @@ fn missing(setup: &str, operations: &[&str], consents: Value) -> TestResult<Vec<
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("setup.toml");
     fs::write(&path, setup)?;
+    keep_private(&path)?;
     let mut manifest = manifest_of(&FILES);
     manifest["operations"] = json!(operations);
     manifest["consents"] = consents;
@@ -436,7 +502,9 @@ fn a_setup_document_that_cannot_be_read_is_refused_without_quoting_it() -> TestR
             .unwrap_or_default()
     };
     assert!(read(&path).contains("setup.toml: "));
+    assert!(read(&directory.path().join("absent/setup.toml")).contains("setup.toml: "));
     fs::write(&path, "actor_entity_ids = [\"secret\"")?;
+    keep_private(&path)?;
     assert_eq!(read(&path), "the setup document is not valid");
     fs::write(&path, [0xff])?;
     assert!(read(&path).contains("utf-8"));
@@ -448,6 +516,48 @@ fn a_setup_document_that_cannot_be_read_is_refused_without_quoting_it() -> TestR
     fs::write(&path, &text)?;
     assert!(read(&path).contains("larger than 16384 bytes"));
     Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_setup_document_others_can_use_is_refused() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("setup.toml");
+    fs::write(&path, "operations = []")?;
+    for mode in [0o644, 0o640, 0o604, 0o620, 0o601] {
+        set_mode(&path, mode)?;
+        let error = SetupDocument::read(&path)
+            .err()
+            .ok_or("an open document was read")?;
+        assert!(error
+            .to_string()
+            .ends_with("must be yours or root's, with no permission for anyone else"));
+    }
+    for mode in [0o600, 0o400] {
+        set_mode(&path, mode)?;
+        SetupDocument::read(&path)?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_setup_document_belongs_to_its_reader_or_root() {
+    for (mode, owner, user, expected) in [
+        (0o100_600, 1000, Some(1000), true),
+        (0o100_600, 0, Some(1000), true),
+        (0o100_600, 0, None, true),
+        (0o100_600, 1001, Some(1000), false),
+        (0o100_600, 1000, None, false),
+        (0o100_644, 1000, Some(1000), false),
+        (0o100_644, 0, Some(0), false),
+    ] {
+        assert_eq!(
+            owner_only(mode, owner, user),
+            expected,
+            "{mode:o} {owner} {user:?}"
+        );
+    }
 }
 
 #[test]
@@ -570,6 +680,11 @@ fn check_fails_when_the_setup_document_grants_too_little() -> TestResult {
         run(&["check", folder, "--setup", text(&document)?]),
         Err("the setup document does not grant what this client needs".to_owned())
     );
+    set_mode(&document, 0o644)?;
+    let error = run(&["check", folder, "--setup", text(&document)?])
+        .err()
+        .ok_or("an open document was accepted")?;
+    assert!(error.contains("no permission for anyone else"), "{error}");
     Ok(())
 }
 
@@ -577,8 +692,35 @@ fn check_fails_when_the_setup_document_grants_too_little() -> TestResult {
 #[derive(Clone, Copy)]
 enum Behaviour {
     Reply(&'static str),
+    /// Answer and keep the connection; drop it unanswered when a second call comes on it.
+    CloseOnReuse,
     HoldOpen,
     Close,
+}
+
+const KEPT: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+
+fn record(seen: &Mutex<Vec<String>>, request: String) {
+    if let Ok(mut seen) = seen.lock() {
+        seen.push(request);
+    }
+}
+
+fn behave(stream: &mut TcpStream, behaviour: Behaviour, seen: &Mutex<Vec<String>>) {
+    record(seen, read_request(stream));
+    match behaviour {
+        Behaviour::Reply(answer) => drop(stream.write_all(answer.as_bytes())),
+        Behaviour::CloseOnReuse => {
+            drop(stream.write_all(KEPT.as_bytes()));
+            let second = read_request(stream);
+            if !second.is_empty() {
+                record(seen, second);
+            }
+        }
+        // Returns once the web server gives up and closes the connection.
+        Behaviour::HoldOpen => drop(stream.read(&mut [0; 1])),
+        Behaviour::Close => {}
+    }
 }
 
 struct MockGateway {
@@ -594,16 +736,8 @@ impl MockGateway {
         let seen = Arc::clone(&requests);
         thread::spawn(move || {
             for mut stream in listener.incoming().map_while(Result::ok) {
-                let request = read_request(&mut stream);
-                if let Ok(mut seen) = seen.lock() {
-                    seen.push(request);
-                }
-                match behaviour {
-                    Behaviour::Reply(answer) => drop(stream.write_all(answer.as_bytes())),
-                    // Returns once the web server gives up and closes the connection.
-                    Behaviour::HoldOpen => drop(stream.read(&mut [0; 1])),
-                    Behaviour::Close => {}
-                }
+                let seen = Arc::clone(&seen);
+                thread::spawn(move || behave(&mut stream, behaviour, &seen));
             }
         });
         Ok(Self { address, requests })
@@ -649,6 +783,10 @@ struct Site {
 }
 
 fn site(gateway: SocketAddr, answer_timeout: Duration) -> TestResult<Site> {
+    quiet_site(gateway, answer_timeout, DEADLINE * 2)
+}
+
+fn quiet_site(gateway: SocketAddr, answer_timeout: Duration, quiet: Duration) -> TestResult<Site> {
     let (directory, folder) = client_folder()?;
     let client = ClientFolder::load(&folder)?;
     let runtime = tokio::runtime::Runtime::new()?;
@@ -656,7 +794,7 @@ fn site(gateway: SocketAddr, answer_timeout: Duration) -> TestResult<Site> {
     let port = listeners.port();
     let gateway = proxy::Gateway::new(gateway, answer_timeout);
     let app = server::site_router(Router::new(), port, client, gateway);
-    runtime.spawn(listeners.serve(app));
+    runtime.spawn(listeners.serve(app, quiet));
     Ok(Site {
         port,
         _runtime: runtime,
@@ -919,6 +1057,43 @@ fn a_request_two_readers_could_understand_differently_is_refused() -> TestResult
 }
 
 #[test]
+fn a_connection_header_that_names_a_header_is_refused() -> TestResult {
+    let mock = MockGateway::start(Behaviour::Reply(HEALTHY))?;
+    let site = site(mock.address, DEADLINE)?;
+    let port = site.port;
+    let asked = |options: &str| {
+        let request = format!(
+            "GET /v1/x HTTP/1.1\r\n{}\r\nOrigin: http://localhost:{port}\r\n\
+             Connection: {options}\r\n\r\n",
+            host(port)
+        );
+        exchange_on(connect(port)?, &request)
+    };
+    for options in [
+        "close, host",
+        "close, Origin",
+        "close, sec-fetch-site",
+        "close, x-piglor-actor-entity",
+        "close, idempotency-key",
+        "close, upgrade",
+        "close,",
+    ] {
+        let answer = asked(options)?;
+        assert_eq!(answer.status, 400, "{options}");
+        assert!(
+            answer
+                .body
+                .contains("the Connection header may only say close or keep-alive"),
+            "{options}: {}",
+            answer.body
+        );
+    }
+    assert!(mock.requests().is_empty());
+    assert_eq!(asked("Keep-Alive, CLOSE")?.status, 200);
+    Ok(())
+}
+
+#[test]
 fn a_call_and_its_answer_pass_unchanged_but_for_connection_headers() -> TestResult {
     let mock = MockGateway::start(Behaviour::Reply(
         "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7\r\nCache-Control: no-store\r\n\
@@ -930,8 +1105,8 @@ fn a_call_and_its_answer_pass_unchanged_but_for_connection_headers() -> TestResu
     let request = format!(
         "POST /v1/scenario-rooms?a=1%20b HTTP/1.1\r\nHost: localhost:{port}\r\n\
          Origin: http://localhost:{port}\r\nX-Piglor-Actor-Entity: actor\r\n\
-         Idempotency-Key: k1\r\nX-Hop: 1\r\nKeep-Alive: 5\r\nTE: trailers\r\n\
-         Content-Length: 7\r\nConnection: close, x-hop\r\n\r\n{{\"a\":1}}"
+         Idempotency-Key: k1\r\nKeep-Alive: 5\r\nTE: trailers\r\n\
+         Content-Length: 7\r\nConnection: keep-alive, close\r\n\r\n{{\"a\":1}}"
     );
     let answer = exchange_on(connect(port)?, &request)?;
     assert_eq!((answer.status, answer.body.as_str()), (429, "{}"));
@@ -1066,6 +1241,124 @@ fn a_call_without_an_answer_is_504_and_is_sent_once() -> TestResult {
         assert_eq!(mock.requests().len(), 1);
     }
     Ok(())
+}
+
+#[test]
+fn a_second_call_opens_a_new_connection_and_is_sent_once() -> TestResult {
+    let mock = MockGateway::start(Behaviour::CloseOnReuse)?;
+    let site = site(mock.address, DEADLINE)?;
+    for _ in 0..2 {
+        let answer = send(site.port, "GET", "/v1/x", &[host(site.port)])?;
+        assert_eq!((answer.status, answer.body.as_str()), (200, "ok"));
+        // Long enough for a kept connection to be ready for the next call.
+        thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(mock.requests().len(), 2);
+    Ok(())
+}
+
+/// A Gateway that sends `pieces` of a ten byte answer, `pause` apart, and then waits until the
+/// connection is closed.
+fn slow_gateway(
+    pieces: &'static [&'static str],
+    pause: Duration,
+) -> TestResult<(SocketAddr, thread::JoinHandle<std::io::Result<()>>)> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let address = listener.local_addr()?;
+    let gateway = thread::spawn(move || -> std::io::Result<()> {
+        let (mut stream, _) = listener.accept()?;
+        read_request(&mut stream);
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n")?;
+        for piece in pieces {
+            thread::sleep(pause);
+            stream.write_all(piece.as_bytes())?;
+        }
+        stream.set_read_timeout(Some(DEADLINE))?;
+        // A reset says the same as the end: the web server has gone.
+        match stream.read(&mut [0; 1]) {
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Err(error),
+            _ => Ok(()),
+        }
+    });
+    Ok((address, gateway))
+}
+
+#[test]
+fn an_answer_that_keeps_coming_outlasts_the_quiet_limit() -> TestResult {
+    let pieces = &["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
+    let (address, gateway) = slow_gateway(pieces, Duration::from_millis(400))?;
+    let site = quiet_site(address, DEADLINE, Duration::from_secs(2))?;
+    let answer = send(site.port, "GET", "/v1/x", &[host(site.port)])?;
+    assert_eq!((answer.status, answer.body.as_str()), (200, "abcdefghij"));
+    gateway.join().map_err(|_| "the stand-in failed")??;
+    Ok(())
+}
+
+#[test]
+fn a_stalled_answer_ends_after_the_quiet_limit() -> TestResult {
+    let (address, gateway) = slow_gateway(&["first"], Duration::from_millis(100))?;
+    let site = quiet_site(address, DEADLINE, Duration::from_secs(2))?;
+    let started = Instant::now();
+    let answer = send(site.port, "GET", "/v1/x", &[host(site.port)])?;
+    assert_eq!((answer.status, answer.body.as_str()), (200, "first"));
+    assert!(started.elapsed() < DEADLINE / 2, "{:?}", started.elapsed());
+    // The connection to the Gateway is dropped with it.
+    gateway.join().map_err(|_| "the stand-in failed")??;
+    Ok(())
+}
+
+/// Both ends of a loopback connection, the near one ending after `limit`.
+async fn quiet_pair(limit: Duration) -> TestResult<(Quiet, tokio::net::TcpStream)> {
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let mut listener = QuietListener::new(listener, limit);
+    let far = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
+    let (near, _) = listener.accept().await;
+    Ok((near, far))
+}
+
+#[test]
+fn a_quiet_connection_fails_every_read_write_and_flush() -> TestResult {
+    let runtime = tokio::runtime::Runtime::new()?;
+    runtime.block_on(async {
+        let (mut near, _far) = quiet_pair(Duration::from_secs(1)).await?;
+        let written =
+            std::future::poll_fn(|context| Pin::new(&mut near).poll_write(context, b"x")).await?;
+        assert_eq!(written, 1);
+        std::future::poll_fn(|context| Pin::new(&mut near).poll_flush(context)).await?;
+        // Nothing arrives, so the read ends when the limit does.
+        let mut bytes = [0; 1];
+        let mut buffer = ReadBuf::new(&mut bytes);
+        let read = tokio::time::timeout(
+            DEADLINE,
+            std::future::poll_fn(|context| Pin::new(&mut near).poll_read(context, &mut buffer)),
+        )
+        .await?;
+        let written =
+            std::future::poll_fn(|context| Pin::new(&mut near).poll_write(context, b"x")).await;
+        let flushed = std::future::poll_fn(|context| Pin::new(&mut near).poll_flush(context)).await;
+        for kind in [
+            read.err().map(|error| error.kind()),
+            written.err().map(|error| error.kind()),
+            flushed.err().map(|error| error.kind()),
+        ] {
+            assert_eq!(kind, Some(std::io::ErrorKind::TimedOut));
+        }
+        Ok::<_, Box<dyn Error>>(())
+    })
+}
+
+#[test]
+fn a_quiet_connection_still_closes_its_sending_side() -> TestResult {
+    let runtime = tokio::runtime::Runtime::new()?;
+    runtime.block_on(async {
+        let (mut near, far) = quiet_pair(DEADLINE).await?;
+        std::future::poll_fn(|context| Pin::new(&mut near).poll_shutdown(context)).await?;
+        let mut far = far.into_std()?;
+        far.set_nonblocking(false)?;
+        far.set_read_timeout(Some(DEADLINE))?;
+        assert_eq!(far.read(&mut [0; 1])?, 0);
+        Ok::<_, Box<dyn Error>>(())
+    })
 }
 
 #[test]

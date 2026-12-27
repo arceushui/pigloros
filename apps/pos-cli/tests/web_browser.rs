@@ -12,6 +12,7 @@ pub mod owner_fixture;
 use std::{
     collections::BTreeSet,
     error::Error,
+    ffi::OsString,
     fs,
     io::{BufRead as _, BufReader, Read as _, Write as _},
     net::{Ipv4Addr, SocketAddr, TcpListener},
@@ -186,13 +187,25 @@ fn serve_page(html: &str) -> TestResult<u16> {
     Ok(port)
 }
 
+/// The Chrome to drive: the pinned one `CHROME_PATH` names, which CI must give, or else the
+/// installed one.
+fn chrome() -> TestResult<OsString> {
+    match std::env::var_os("CHROME_PATH") {
+        Some(path) => Ok(path),
+        None if std::env::var_os("CI").is_some() => {
+            Err("CI must name its pinned Chrome in CHROME_PATH".into())
+        }
+        None => Ok("google-chrome".into()),
+    }
+}
+
 /// The document a headless browser holds once `url` has loaded and its calls have ended.
 fn browse(url: &str) -> TestResult<String> {
     let profile = tempfile::tempdir()?;
     let output = Command::new("timeout")
+        .arg("180")
+        .arg(chrome()?)
         .args([
-            "180",
-            "google-chrome",
             "--headless=new",
             "--no-sandbox",
             "--disable-gpu",

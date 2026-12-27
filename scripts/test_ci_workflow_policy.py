@@ -3352,6 +3352,37 @@ class CiWorkflowPolicyTests(unittest.TestCase):
                 self.assertNotIn("CI SDKs kept", output)
                 self.assertEqual(removals, expected)
 
+    def test_the_web_client_browser_test_runs_with_the_pinned_chrome(self) -> None:
+        jobs = load_workflow(CI_WORKFLOW_PATH)["jobs"]
+        pinned = next(
+            step for step in jobs["world-client-browser-parity"]["steps"]
+            if step.get("id") == "setup-chrome"
+        )
+        for job, test_step in (
+            ("test-shard", TEST_SHARD_STEP["name"]),
+            ("coverage", COVERAGE_GENERATE_STEP["name"]),
+        ):
+            with self.subTest(job=job):
+                steps = jobs[job]["steps"]
+                names = [step.get("name") for step in steps]
+                named = names.index("Name the pinned Chrome")
+                install, name = steps[named - 1 : named + 1]
+                self.assertEqual(install["id"], "setup-chrome")
+                self.assertEqual(install["uses"], pinned["uses"])
+                self.assertEqual(
+                    install["with"]["chrome-version"], pinned["with"]["chrome-version"]
+                )
+                self.assertNotIn("if", install)
+                self.assertEqual(
+                    name,
+                    {
+                        "name": "Name the pinned Chrome",
+                        "env": {"CHROME_PATH": "${{ steps.setup-chrome.outputs.chrome-path }}"},
+                        "run": "printf 'CHROME_PATH=%s\\n' \"${CHROME_PATH}\" >>\"${GITHUB_ENV}\"",
+                    },
+                )
+                self.assertLess(named, names.index(test_step))
+
     def test_workspace_coverage_floor_uses_exported_json(self) -> None:
         workflow = load_workflow(CI_WORKFLOW_PATH)
         assert_workspace_coverage_floor_contract(workflow)

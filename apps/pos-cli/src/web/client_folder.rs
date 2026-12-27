@@ -3,8 +3,9 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
-    fs, io,
-    path::Path,
+    fs,
+    io::{self, Read as _},
+    path::{Path, PathBuf},
 };
 
 use axum::body::Bytes;
@@ -16,6 +17,9 @@ const FORMAT_VERSION: u32 = 1;
 const MAX_MANIFEST_BYTES: u64 = 262_144;
 pub(crate) const MAX_FILES: usize = 256;
 pub(crate) const MAX_TOTAL_BYTES: u64 = 33_554_432;
+/// Linux's `O_NONBLOCK` on x86-64 and `AArch64`: a FIFO opens without waiting for a writer.
+#[cfg(target_os = "linux")]
+const OPEN_WITHOUT_WAITING: i32 = 0o4000;
 /// First path segments that never come from the client folder.
 const RESERVED_SEGMENTS: [&str; 3] = ["v1", "health", "authoring"];
 
@@ -72,18 +76,20 @@ impl ClientFolder {
     /// Refuses a missing, extra, changed or linked file, a manifest that is not valid and a
     /// folder without `index.html`.
     pub(crate) fn load(root: &Path) -> Result<Self, Box<dyn Error>> {
-        if !fs::symlink_metadata(root).is_ok_and(|metadata| metadata.is_dir()) {
-            return Err(format!("{} is not a directory", root.display()).into());
-        }
-        let text = read_plain_file(&root.join(MANIFEST_NAME), MAX_MANIFEST_BYTES)?;
+        let root = fs::symlink_metadata(root)
+            .is_ok_and(|metadata| metadata.is_dir())
+            .then(|| fs::canonicalize(root))
+            .and_then(Result::ok)
+            .ok_or_else(|| format!("{} is not a directory", root.display()))?;
+        let (text, _) = read_plain_file(&root.join(MANIFEST_NAME), MAX_MANIFEST_BYTES)?;
         let manifest: Manifest = serde_json::from_slice(&text)
             .map_err(|error| format!("{MANIFEST_NAME} is not valid: {error}"))?;
         let listed = check_manifest(&manifest)?;
-        refuse_unlisted(root, "", &listed)?;
+        refuse_unlisted(&root, "", &listed)?;
         let files = manifest
             .files
             .iter()
-            .map(|file| read_listed(root, file))
+            .map(|file| read_listed(&root, file))
             .collect::<Result<_, _>>()?;
         Ok(Self {
             digest: blake3::hash(&text).to_hex().to_string(),
@@ -194,10 +200,37 @@ fn refuse_unlisted(
     Ok(())
 }
 
-/// Read a regular file of at most `limit` bytes that no link leads to.
-pub(crate) fn read_plain_file(path: &Path, limit: u64) -> Result<Vec<u8>, Box<dyn Error>> {
+/// `path` with every folder above its last part resolved, as [`read_plain_file`] takes it.
+///
+/// # Errors
+/// Fails for a path without a last part or in a folder that cannot be resolved.
+pub(crate) fn resolve_folder(path: &Path) -> io::Result<PathBuf> {
+    let here = Path::new(".").join(path);
+    here.parent()
+        .zip(here.file_name())
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))
+        .and_then(|(folder, name)| fs::canonicalize(folder).map(|folder| folder.join(name)))
+}
+
+/// Read the plain file at the resolved `path`, of at most `limit` bytes, with its metadata.
+///
+/// Every check is made on the one open file.
+///
+/// # Errors
+/// Refuses a link at `path` or in a folder above it, a special or hard-linked file and a
+/// larger file.
+pub(crate) fn read_plain_file(
+    path: &Path,
+    limit: u64,
+) -> Result<(Vec<u8>, fs::Metadata), Box<dyn Error>> {
     let shown = path.display();
-    let metadata = fs::symlink_metadata(path).map_err(|error| format!("{shown}: {error}"))?;
+    let failed = |error: io::Error| format!("{shown}: {error}");
+    let (file, metadata) = open_once(path)
+        .and_then(|file| file.metadata().map(|metadata| (file, metadata)))
+        .map_err(failed)?;
+    if !opened_at(&file, path) {
+        return Err(format!("{shown} is a link or lies behind one").into());
+    }
     if !metadata.is_file() {
         return Err(format!("{shown} is not a plain file").into());
     }
@@ -205,14 +238,44 @@ pub(crate) fn read_plain_file(path: &Path, limit: u64) -> Result<Vec<u8>, Box<dy
     if std::os::unix::fs::MetadataExt::nlink(&metadata) > 1 {
         return Err(format!("{shown} is a hard link").into());
     }
-    if metadata.len() > limit {
-        return Err(format!("{shown} is larger than {limit} bytes").into());
+    let mut bytes = Vec::new();
+    let read = file.take(limit.saturating_add(1)).read_to_end(&mut bytes);
+    read.map_err(failed)
+        .and_then(|length| {
+            if u64::try_from(length).unwrap_or(u64::MAX) > limit {
+                Err(format!("{shown} is larger than {limit} bytes"))
+            } else {
+                Ok((bytes, metadata))
+            }
+        })
+        .map_err(Into::into)
+}
+
+/// Open `path` for reading without waiting for anything to write to it.
+fn open_once(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, OPEN_WITHOUT_WAITING);
+    options.open(path)
+}
+
+/// Whether the open `file` is the one at the resolved `path`, so that no link led to it.
+fn opened_at(file: &fs::File, path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let descriptor = std::os::fd::AsRawFd::as_raw_fd(file);
+        fs::read_link(format!("/proc/self/fd/{descriptor}")).is_ok_and(|opened| opened == path)
     }
-    fs::read(path).map_err(|error| format!("{shown}: {error}").into())
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
+    }
 }
 
 fn read_listed(root: &Path, file: &ListedFile) -> Result<(String, ClientFile), Box<dyn Error>> {
-    let bytes = read_plain_file(&root.join(&file.path), file.size)?;
+    let (bytes, _) = read_plain_file(&root.join(&file.path), file.size)?;
     let complete = u64::try_from(bytes.len()).ok() == Some(file.size);
     if !complete || blake3::hash(&bytes).to_hex().as_str() != file.blake3 {
         return Err(format!("{:?} does not match the manifest", file.path).into());

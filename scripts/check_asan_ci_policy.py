@@ -284,6 +284,7 @@ EXPECTED_STRATEGY = {
         ]
     },
 }
+CHROME_ENV = {"CHROME_PATH": "${{ steps.setup-chrome.outputs.chrome-path }}"}
 EXPECTED_SETUP_STEPS = [
     {"uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"},
     EXPECTED_SDK_HEADROOM_STEP,
@@ -345,6 +346,20 @@ grep -Fqx "Ubuntu LLVM version 18.1.3" <<<"${symbolizer_version}"
         "if": "steps.download-conformance-archive.outcome == 'failure'",
         "uses": "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
         "with": {"name": CONFORMANCE_ARCHIVE_ARTIFACT, "path": "${{ runner.temp }}/asan-archive"},
+    },
+    # Only remainder-2 runs the web client browser test, with the pinned Chrome.
+    {
+        "name": "Install the pinned Chrome of the web client browser test",
+        "id": "setup-chrome",
+        "if": "matrix.shard == 'remainder-2'",
+        "uses": "browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4",
+        "with": {"chrome-version": "151.0.7922.47"},
+    },
+    {
+        "name": "Name the pinned Chrome",
+        "if": "matrix.shard == 'remainder-2'",
+        "env": CHROME_ENV,
+        "run": "printf 'CHROME_PATH=%s\\n' \"${CHROME_PATH}\" >>\"${GITHUB_ENV}\"",
     },
 ]
 SETUP_STEP_COUNT = len(EXPECTED_SETUP_STEPS)

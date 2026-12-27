@@ -1,7 +1,7 @@
 //! The loopback web server: both loopback addresses, the request guard, the security headers,
 //! the client files and the calls passed on to the Gateway.
 
-use std::{future::IntoFuture as _, io, net::Ipv4Addr, net::Ipv6Addr, sync::Arc};
+use std::{future::IntoFuture as _, io, net::Ipv4Addr, net::Ipv6Addr, sync::Arc, time::Duration};
 
 use axum::{
     extract::{Request, State},
@@ -15,6 +15,7 @@ use tokio::net::TcpListener;
 use super::{
     client_folder::{plain_segment, ClientFolder},
     proxy::Gateway,
+    quiet::QuietListener,
 };
 
 pub(crate) const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
@@ -50,13 +51,14 @@ impl Listeners {
         self.port
     }
 
-    /// Serve `app` on both addresses until one of them fails.
+    /// Serve `app` on both addresses until one of them fails, ending each connection on which
+    /// nothing moves for `quiet`.
     ///
     /// # Errors
     /// Returns the failure of a listener.
-    pub(crate) async fn serve(self, app: Router) -> io::Result<()> {
-        let ipv4 = axum::serve(self.ipv4, app.clone()).into_future();
-        let ipv6 = axum::serve(self.ipv6, app).into_future();
+    pub(crate) async fn serve(self, app: Router, quiet: Duration) -> io::Result<()> {
+        let ipv4 = axum::serve(QuietListener::new(self.ipv4, quiet), app.clone()).into_future();
+        let ipv6 = axum::serve(QuietListener::new(self.ipv6, quiet), app).into_future();
         tokio::try_join!(ipv4, ipv6).map(drop)
     }
 }
@@ -199,6 +201,8 @@ fn malformed(request: &Request) -> Option<Response> {
         "a forwarding header is not accepted"
     } else if headers.contains_key(header::TRANSFER_ENCODING) {
         "send a body with a Content-Length, not a Transfer-Encoding"
+    } else if names_a_header(headers) {
+        "the Connection header may only say close or keep-alive"
     } else if !plain_target(request) {
         "the request target is not a plain path"
     } else if too_large(headers) {
@@ -217,6 +221,21 @@ fn forwarding(name: &HeaderName) -> bool {
     name.starts_with("x-forwarded-") || ["forwarded", "via", "x-real-ip"].contains(&name)
 }
 
+/// Whether `Connection` says more than how to treat the connection; a header it names would be
+/// removed after the checks and not reach the Gateway.
+fn names_a_header(headers: &HeaderMap) -> bool {
+    headers.get(header::CONNECTION).is_some_and(|value| {
+        !value.to_str().is_ok_and(|options| {
+            options.split(',').all(|option| {
+                let option = option.trim();
+                ["close", "keep-alive"]
+                    .iter()
+                    .any(|own| option.eq_ignore_ascii_case(own))
+            })
+        })
+    })
+}
+
 /// Whether the target is a path, without a host, whose every segment means itself.
 fn plain_target(request: &Request) -> bool {
     let path = request.uri().path();
@@ -230,8 +249,8 @@ fn too_large(headers: &HeaderMap) -> bool {
     headers
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
-        .and_then(|length| length.parse::<usize>().ok())
-        .is_some_and(|length| length > MAX_BODY_BYTES)
+        .and_then(|length| length.parse::<u64>().ok())
+        .is_some_and(|length| usize::try_from(length).unwrap_or(usize::MAX) > MAX_BODY_BYTES)
 }
 
 fn origin_refused(path: &str) -> Response {

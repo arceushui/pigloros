@@ -67,7 +67,7 @@ class PackageWebTest(unittest.TestCase):
         path.chmod(0o755)
         return path
 
-    def run_packager(self) -> tuple[int, str]:
+    def run_packager(self, *flags: str) -> tuple[int, str]:
         errors = io.StringIO()
         with contextlib.redirect_stderr(errors):
             code = package_web.main(
@@ -78,6 +78,7 @@ class PackageWebTest(unittest.TestCase):
                     str(self.notices),
                     "--metadata",
                     str(self.metadata),
+                    *flags,
                     str(self.output),
                 ]
             )
@@ -139,6 +140,21 @@ class PackageWebTest(unittest.TestCase):
         self.assertEqual(self.run_packager()[0], 1)
         self.assertFalse(self.output.exists())
 
+    def test_a_manifest_path_that_is_not_plain_copies_nothing(self) -> None:
+        client = self.scratch / "client"
+        client.mkdir()
+        for path in ("../metadata.json", "/etc/hostname", "a//b", "a/./b", "a\\b", 7):
+            with self.subTest(path=path):
+                manifest = {"files": [{"path": path}]}
+                (client / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+                code, errors = self.run_packager("--client", str(client))
+                self.assertEqual(code, 1)
+                self.assertIn(f"may not list {path!r}", errors)
+                self.assertEqual(
+                    sorted(child.name for child in self.scratch.iterdir()),
+                    ["client", "metadata.json", "notices", "pos"],
+                )
+
     def test_metadata_without_pos_is_refused(self) -> None:
         empty = {"packages": [], "resolve": {"nodes": []}}
         self.metadata.write_text(json.dumps(empty), encoding="utf-8")
@@ -165,7 +181,9 @@ class WebUnitTest(unittest.TestCase):
             "Restart": "on-failure",
             "NoNewPrivileges": "yes",
             "CapabilityBoundingSet": "",
-            "RestrictAddressFamilies": "AF_UNIX AF_INET AF_INET6",
+            "AmbientCapabilities": "",
+            "PrivateMounts": "yes",
+            "RestrictAddressFamilies": "AF_INET AF_INET6",
         }.items():
             self.assertEqual(service[key], value, key)
         for hidden in ("-/tmp", "-/var/lib/pigloros", "-/etc/credstore.encrypted"):
@@ -198,11 +216,17 @@ class WebUnitTest(unittest.TestCase):
         limits = [
             line
             for line in gateway.splitlines()
-            if line.startswith(("RestrictAddressFamilies=", "InaccessiblePaths=", "After="))
+            if line.startswith(("InaccessiblePaths=", "After="))
         ]
-        self.assertEqual(len(limits), 5)
+        self.assertEqual(len(limits), 4)
         for line in limits:
             self.assertIn(line, web)
+
+        def families(lines) -> set[str]:
+            (line,) = [line for line in lines if line.startswith("RestrictAddressFamilies=")]
+            return set(line.partition("=")[2].split())
+
+        self.assertLessEqual(families(web), families(gateway.splitlines()))
 
 if __name__ == "__main__":
     unittest.main()

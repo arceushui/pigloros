@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -34,6 +35,8 @@ UNIT_FILES = ("piglor-web.service", "piglor-web.service.d/air-gapped.conf")
 NOTICE_FILES = ("THIRD-PARTY-NOTICES.txt", "third-party-notices.json")
 DIGEST_LIST = "SHA256SUMS"
 PACKAGE = "pos-cli"
+# The path segments `pos web` accepts, "." and ".." apart.
+SEGMENT = re.compile(r"[A-Za-z0-9._~-]+")
 
 
 class PackageError(Exception):
@@ -94,6 +97,17 @@ def copy(source: Path, target: Path, mode: int) -> None:
     target.chmod(mode)
 
 
+def listed_paths(client: Path) -> list[str]:
+    """The files of the manifest, each a plain path that stays inside the folder."""
+    manifest = json.loads((client / "manifest.json").read_text(encoding="utf-8"))
+    paths = [file["path"] for file in manifest["files"]]
+    for path in paths:
+        segments = path.split("/") if isinstance(path, str) else [""]
+        if not all(SEGMENT.fullmatch(part) and part not in (".", "..") for part in segments):
+            raise PackageError(f"the manifest may not list {path!r}")
+    return paths
+
+
 def check_client(pos: Path, client: Path) -> None:
     """Let the packaged program check the packaged client folder."""
     with tempfile.TemporaryDirectory() as scratch:
@@ -112,6 +126,7 @@ def assemble(pos: Path, notices: Path, metadata: Path, client: Path, output: Pat
     if output.exists() or output.is_symlink():
         raise PackageError(f"{output} already exists")
     bill = sbom(json.loads(metadata.read_text(encoding="utf-8")))
+    paths = listed_paths(client)
     with tempfile.TemporaryDirectory(dir=output.parent) as scratch:
         package = Path(scratch) / "package"
         package.mkdir()
@@ -121,8 +136,7 @@ def assemble(pos: Path, notices: Path, metadata: Path, client: Path, output: Pat
             copy(UNITS / name, package / "systemd" / name, 0o644)
         for name in NOTICE_FILES:
             copy(notices / name, package / "notices" / name, 0o644)
-        manifest = json.loads((client / "manifest.json").read_text(encoding="utf-8"))
-        for name in ["manifest.json", *(file["path"] for file in manifest["files"])]:
+        for name in ["manifest.json", *paths]:
             copy(client / name, package / "client" / name, 0o644)
         check_client(package / "bin" / "pos", package / "client")
         (package / "sbom.cdx.json").write_text(

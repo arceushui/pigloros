@@ -132,6 +132,26 @@ BASELINE_ENV = {
     "CARGO_RESOLVER_FEATURE_UNIFICATION": "workspace",
     "PART": "${{ matrix.part }}",
 }
+CHROME_ENV = {"CHROME_PATH": "${{ steps.setup-chrome.outputs.chrome-path }}"}
+def pinned_chrome_steps(condition: str) -> list[dict]:
+    """The pinned Chrome of the web client browser test, installed and named."""
+    return [
+        {
+            "name": "Install the pinned Chrome of the web client browser test",
+            "id": "setup-chrome",
+            "if": condition,
+            "uses": "browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4",
+            "with": {"chrome-version": "151.0.7922.47"},
+        },
+        {
+            "name": "Name the pinned Chrome",
+            "if": condition,
+            "env": CHROME_ENV,
+            "run": "printf 'CHROME_PATH=%s\\n' \"${CHROME_PATH}\" >>\"${GITHUB_ENV}\"",
+        },
+    ]
+
+
 BASELINE_STEPS = [
     {
         "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
@@ -140,6 +160,7 @@ BASELINE_STEPS = [
         "uses": "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8",
         "with": {"toolchain": "${{ env.RUSTUP_TOOLCHAIN }}"},
     },
+    *pinned_chrome_steps("matrix.part == 'apps'"),
     {
         "name": "Prove the mutation test harness",
         "env": BASELINE_ENV,
@@ -156,6 +177,10 @@ BASELINE_STEPS = [
         },
     },
 ]
+BROWSER_TEST_RUN = """if grep -q '^pos-cli ' "${RUNNER_TEMP}/mutation-assignments"; then
+  echo 'runs=true' >>"${GITHUB_OUTPUT}"
+fi
+"""
 MUTATION_DIFF_RUN = """set -euo pipefail
 git diff --relative --unified=0 \\
   "origin/${BASE_REF}...HEAD" \\
@@ -300,6 +325,8 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
             )
             if name != "mutation-baseline" and step.get("name") == MUTATION_DIFF_STEP["name"]:
                 expected_step_env = MUTATION_DIFF_STEP["env"]
+            if name != "mutation-plan" and step.get("name") == "Name the pinned Chrome":
+                expected_step_env = CHROME_ENV
             if "continue-on-error" in step or step.get("env") != expected_step_env:
                 raise AssertionError(
                     "only harness steps must override build jobs or incremental compilation; "
@@ -321,7 +348,7 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
     ):
         raise AssertionError("baseline must run for every relevant change")
     baseline_runs = [step for step in baseline["steps"] if "run" in step]
-    if baseline_runs != [{
+    if baseline_runs != [pinned_chrome_steps("matrix.part == 'apps'")[1], {
         "name": "Prove the mutation test harness",
         "env": BASELINE_ENV,
         "run": BASELINE_RUN,
@@ -478,6 +505,12 @@ def check_contract(workflow: dict, canary_script: str | None = None) -> None:
         },
         MUTATION_DIFF_STEP,
         {"name": "Confirm the shard plan", "run": VERIFY_RUN},
+        {
+            "name": "Find whether this shard runs the web client browser test",
+            "id": "browser-test",
+            "run": BROWSER_TEST_RUN,
+        },
+        *pinned_chrome_steps("steps.browser-test.outputs.runs == 'true'"),
         {
             "name": "Run mutants in changed lines",
             "env": {"CARGO_INCREMENTAL": "1"},
@@ -1018,7 +1051,8 @@ class MutationWorkflowPolicyTests(unittest.TestCase):
                      "CARGO_RESOLVER_FEATURE_UNIFICATION", "PART"):
             with self.subTest(removed=name):
                 changed = copy.deepcopy(self.workflow)
-                del changed["jobs"]["mutation-baseline"]["steps"][2]["env"][name]
+                del next(step for step in changed["jobs"]["mutation-baseline"]["steps"]
+                             if step.get("name") == "Prove the mutation test harness")["env"][name]
                 with self.assertRaisesRegex(AssertionError, "override build jobs"):
                     check_contract(changed)
 

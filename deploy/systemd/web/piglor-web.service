@@ -10,9 +10,13 @@ ExecStart=/usr/bin/pos web /usr/share/pigloros-web/client
 Restart=on-failure
 NoNewPrivileges=yes
 CapabilityBoundingSet=
+AmbientCapabilities=
 ProtectSystem=strict
 ProtectHome=yes
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+PrivateMounts=yes
+# It resolves no name and its output reaches journald over descriptors it is given, so it
+# opens no Unix socket.
+RestrictAddressFamilies=AF_INET AF_INET6
 InaccessiblePaths=-/tmp -/var/tmp -/var/lib/pigloros -/etc/credstore -/etc/credstore.encrypted -/run/credentials -/run/pigloros
 
 [Install]

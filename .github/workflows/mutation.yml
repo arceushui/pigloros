@@ -112,6 +112,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN }}
+      - name: Install the pinned Chrome of the web client browser test
+        id: setup-chrome
+        if: matrix.part == 'apps'
+        uses: browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4 # v2.2.0
+        with:
+          chrome-version: 151.0.7922.47
+      - name: Name the pinned Chrome
+        if: matrix.part == 'apps'
+        env:
+          CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
+        run: printf 'CHROME_PATH=%s\n' "${CHROME_PATH}" >>"${GITHUB_ENV}"
       # The stable core suite does not prove nightly-only libtest arguments.
       # Prove them once on the full unmutated workspace, beside the shards; the
       # fan-in rejects every shard result unless every part passes.
@@ -213,6 +224,23 @@ jobs:
             --shards "${{ needs.mutation-plan.outputs.shards }}" \
             --shard "${{ matrix.shard }}" \
             --assignments "${RUNNER_TEMP}/mutation-assignments"
+      - name: Find whether this shard runs the web client browser test
+        id: browser-test
+        run: |
+          if grep -q '^pos-cli ' "${RUNNER_TEMP}/mutation-assignments"; then
+            echo 'runs=true' >>"${GITHUB_OUTPUT}"
+          fi
+      - name: Install the pinned Chrome of the web client browser test
+        id: setup-chrome
+        if: steps.browser-test.outputs.runs == 'true'
+        uses: browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4 # v2.2.0
+        with:
+          chrome-version: 151.0.7922.47
+      - name: Name the pinned Chrome
+        if: steps.browser-test.outputs.runs == 'true'
+        env:
+          CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
+        run: printf 'CHROME_PATH=%s\n' "${CHROME_PATH}" >>"${GITHUB_ENV}"
       # The shared baseline proves the workspace harness. Each worker also
       # proves its own unmutated scratch copy before reporting caught mutants.
       # Each mutant retains the owning-package test selection used on main;

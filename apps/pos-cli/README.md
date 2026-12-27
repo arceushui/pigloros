@@ -16,17 +16,20 @@ the Gateway, which must be on a loopback address. Open `http://localhost:8081/`;
 at a loopback address is sent on to that name.
 
 A call passes with its method, target, headers and body unchanged apart from the headers of one
-connection, and the answer is streamed back. No call is sent twice. The server answers for itself
-only when:
+connection, and the answer is streamed back. No call is sent twice. A connection on which nothing
+moves for 65 seconds is closed, so an answer that stalls ends. The server answers for itself only
+when:
 
 | Status | Meaning |
 | --- | --- |
-| `400`, `413` | The request has a repeated or forwarding header, a `Transfer-Encoding`, a path that is not plain, or a body over 1 MiB |
+| `400`, `413` | The request has a repeated or forwarding header, a `Transfer-Encoding`, a `Connection` header naming more than `close` or `keep-alive`, a path that is not plain, or a body over 1 MiB |
 | `403` | `Host`, `Origin` or `Sec-Fetch-Site` does not name this server's own page |
 | `502` `urn:pigloros:web:v1:problem:gateway-not-reached` | The Gateway was not reached; nothing was sent |
 | `504` `urn:pigloros:web:v1:problem:gateway-outcome-unknown` | Sent, no answer within 60 seconds or the connection broke; the outcome is unknown |
 
 A request with an `Idempotency-Key` can be repeated after either.
+
+Every `Transfer-Encoding` is refused, `chunked` included: send a body with a `Content-Length`.
 
 ### Client folder
 
@@ -48,7 +51,8 @@ The server logs the manifest's BLAKE3 digest, to be compared with the published 
 
 `pos web check` makes the same checks without serving, prints the Gateway release the client was
 tested with and every permission or consent the client needs that the setup document does not
-grant, and fails if there is one.
+grant, and fails if there is one. It reads the setup document only if it is yours or root's and
+nobody else has any permission on it (`chmod 600`), as it holds the person's id.
 
 `pos web setup-files` writes, for a new host and with new ids, `local-principal.toml` (granting
 what the manifest needs), `world-bodies.toml` and `person-id.txt`, readable by their owner only.
