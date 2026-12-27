@@ -6,10 +6,12 @@
 //! held across a store command, because the erasure host calls
 //! [`ResidentKeyFilePortV1::remove_person_key`] inside one.
 
-mod gate;
-mod keys;
-mod start;
-mod task;
+// Public so their crate-only items satisfy `unreachable_pub` and
+// `clippy::redundant_pub_crate`, as `host_timelines` in lib.rs.
+pub mod gate;
+pub mod keys;
+pub mod start;
+pub mod task;
 
 use std::collections::BTreeMap;
 use std::fmt;

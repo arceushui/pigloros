@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use pos_core::{
     ErasureInventoryPersistencePortV1 as _, ResidentHolderV1, ResidentKeyStateV1,
-    ResidentKeyStorePortV1 as _, ResidentNotedFileV1, ResidentRoleV1, WallTime,
+    ResidentKeyStorePortV1 as _, ResidentNotedFileV1, WallTime,
 };
 use pos_crypto::resident::keys::{ResidentCheckingKeyV1, ResidentRecoveryPublicKeyV1};
 use pos_crypto::resident::text::ResidentSignerTextV1;
@@ -20,16 +20,9 @@ use super::status_file::{
 };
 use super::{
     ResidentCommandErrorV1, ResidentHostV1, ResidentOutcomeV1, RESIDENT_EARLIER_RUN_EXIT_CODE,
+    ROLES,
 };
 use crate::mode_profile::{attach_offline_writer_v1, GatewayModeStoreLockV1};
-
-/// The roles of the Gateway's keys.
-pub(crate) const ROLES: [ResidentRoleV1; 4] = [
-    ResidentRoleV1::PersonData,
-    ResidentRoleV1::RoomSpeech,
-    ResidentRoleV1::PersonSpeech,
-    ResidentRoleV1::Memory,
-];
 
 pub(super) const PUT_CREDENTIAL_IN_PLACE: &str =
     "The new credential has to be put in place before the Gateway starts; the script does that.";

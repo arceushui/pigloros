@@ -33,10 +33,7 @@ pub(super) async fn in_executor<T: Send + 'static>(
 
 /// Run a job away from the async threads and from every lock.
 async fn aside<T: Send + 'static>(job: Option<impl FnOnce() -> T + Send + 'static>) -> Option<T> {
-    match job {
-        Some(job) => tokio::task::spawn_blocking(job).await.ok(),
-        None => None,
-    }
+    tokio::task::spawn_blocking(job?).await.ok()
 }
 
 /// Look after the key file at once, on every tick and on every wake, until the
@@ -134,6 +131,7 @@ impl ResidentKeysV1 {
         self.remove_status();
         let job = running.holder.prepare_copy(look, WallTime::now());
         self.write_status(&running);
+        drop(running);
         job.ok().flatten()
     }
 

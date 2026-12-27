@@ -27,8 +27,9 @@ pub enum ResidentPersonKeyErrorV1 {
 }
 
 impl Gateway {
-    /// The id of the key of this person's data, assigned now if the person has
-    /// none.
+    /// The id of the key of this person's data.
+    ///
+    /// A person without one is assigned one now.
     ///
     /// # Errors
     /// Returns [`ResidentPersonKeyErrorV1::NoKeyFile`] without resident keys
@@ -69,10 +70,10 @@ impl ResidentKeysV1 {
         let held = active.iter().find(|row| {
             matches!(row.assignment, ResidentKeyAssignmentV1::PersonData { person: of, .. } if of == person)
         });
-        match held {
-            Some(row) => self.hand_out(row.key_id),
-            None => self.assign(store, person).await,
+        if let Some(row) = held {
+            return self.hand_out(row.key_id);
         }
+        self.assign(store, person).await
     }
 
     /// Assign a ready key, and hand it out only once the assignment has
@@ -98,8 +99,11 @@ impl ResidentKeysV1 {
             .take_ready(ResidentRoleV1::PersonData)
             .ok()
             .flatten()?;
-        let digest = running.holder.reserved_material_digest(key_id).ok();
-        digest.map(|digest| (key_id, digest))
+        running
+            .holder
+            .reserved_material_digest(key_id)
+            .ok()
+            .map(|digest| (key_id, digest))
     }
 
     /// Mark a key that has its row as handed out. A key that isn't reserved is

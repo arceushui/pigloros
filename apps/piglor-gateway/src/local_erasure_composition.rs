@@ -353,9 +353,10 @@ pub struct LocalErasureStartV1 {
 }
 
 impl LocalErasureStartV1 {
-    /// Run the start check of the host's resident keys and give the host its
-    /// key file step. A closed composition and a host without resident keys
-    /// hold none.
+    /// Run the start check of the host's resident keys.
+    ///
+    /// The host is then given its key file step. A closed composition and a
+    /// host without resident keys hold none.
     ///
     /// # Errors
     /// Returns the [`ResidentServeErrorV1`] that refuses startup.

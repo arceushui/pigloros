@@ -32,8 +32,9 @@ use crate::resident_keys::{served_file_key, ROLES};
 const BUSY_TRIES: u32 = 100;
 const BUSY_PAUSE: Duration = Duration::from_millis(100);
 
-/// Why a serving Gateway refuses to start. No message names a person, a key or
-/// a path.
+/// Why a serving Gateway refuses to start.
+///
+/// No message names a person, a key or a path.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum ResidentServeErrorV1 {
     #[error("a host with resident keys serves only with --require-local-erasure")]
@@ -50,8 +51,10 @@ pub enum ResidentServeErrorV1 {
     Store,
 }
 
-/// Remove the status file of an earlier run and, for a serve without Local
-/// erasure, refuse a host that has resident keys, before anything is changed.
+/// Get a serve ready for resident keys, before anything is changed.
+///
+/// The status file of an earlier run is removed, and a serve without Local
+/// erasure refuses a host that has resident keys.
 ///
 /// # Errors
 /// Returns [`ResidentServeErrorV1::ErasureRequired`] for a key file or a noted
