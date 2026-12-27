@@ -398,6 +398,7 @@ fn provision_local_erasure_command(
             &request,
             &credential_directory_from(credential_directory, LOCAL_ERASURE_CREDENTIAL_DIRECTORY)?,
             Path::new(DEPLOYMENT_TRUST_STATE_PATH),
+            &mut std::io::stdout(),
         )
         .map_err(Into::into)
     }
