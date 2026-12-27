@@ -240,9 +240,18 @@ fn confirming_destroys_the_unknown_keys_that_were_agreed() -> TestResult {
         (1, unknown(1))
     );
     assert_eq!(fs::read(fixture.key_path())?, before);
+    let confirmed = "The database is confirmed: 1 handed-out keys that it doesn't know are destroyed.\nNext: start the Gateway.";
+    // Exactly as many as agreed.
+    assert_eq!(
+        fixture.done(&["confirm-database", &database, "1"])?,
+        confirmed
+    );
+    assert_eq!(fixture.key_ids()?, [[9; 16]]);
+    // Fewer than agreed.
+    fixture.hand_out([8; 16])?;
     assert_eq!(
         fixture.done(&["confirm-database", &database, "5"])?,
-        "The database is confirmed: 1 handed-out keys that it doesn't know are destroyed.\nNext: start the Gateway."
+        confirmed
     );
     assert_eq!(fixture.key_ids()?, [[9; 16]]);
     Ok(())
