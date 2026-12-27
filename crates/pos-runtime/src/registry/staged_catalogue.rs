@@ -18,7 +18,7 @@ use pos_state::{
     RecordedConsumerV1,
 };
 
-use super::InstalledPluginFactoryV1;
+use super::{InstalledPluginFactoryV1, PluginRunInputsV1};
 
 // The largest per-callback bound a staged Reducer may be admitted with is
 // pos-core's, shared with the store's observation preparer (owner
@@ -433,7 +433,9 @@ impl HostProjectionProviderV1 {
         F::Configuration: Send + Sync + 'static,
     {
         let (admission, factory_id) = evidence.admission::<F>()?;
-        let product = F::build(&frozen_configuration);
+        // A candidate keeps only the Reducer, so no Driver ever steps.
+        let inputs = PluginRunInputsV1::unstepped();
+        let product = F::build(&frozen_configuration, &inputs);
         let details = F::configuration_details(&frozen_configuration);
         let consumer = RecordedConsumerV1::new(
             product.plugin.id(),
@@ -456,7 +458,7 @@ impl HostProjectionProviderV1 {
             admission,
             observation_policy,
             build: Box::new(move || {
-                let product = F::build(&frozen_configuration);
+                let product = F::build(&frozen_configuration, &inputs);
                 BuiltReducerV1 {
                     name: product.plugin.name(),
                     version: product.plugin.version(),

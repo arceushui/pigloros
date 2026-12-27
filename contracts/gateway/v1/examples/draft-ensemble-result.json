@@ -13,7 +13,7 @@
     "body": {
       "schema_id": "urn:pigloros:gateway:v1:schema:ensemble-result",
       "id": "01JC0GATEWAYW90ENSEMB1E001",
-      "generation": 2,
+      "generation": 3,
       "provenance": {
         "digest": "0303030303030303030303030303030303030303030303030303030303030303",
         "origin": "host-derived"

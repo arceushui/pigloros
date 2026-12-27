@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{atomic::AtomicBool, Arc, RwLock};
 
 use pos_conformance::counterfactual::plan::{PlanExecutionProfileRefV1, PlanTrustPolicyRefV1};
 use pos_conformance::counterfactual::result::CounterfactualTerminalStateV1;
@@ -35,7 +35,7 @@ use crate::executor::counterfactual::{
     plan_rebuild::tests::{installed, Change, Fixture},
     records::{ForkRequestV1, InterventionRequestV1, ParentCutV1},
     run::ForkConsentGateV1,
-    timelines::{actor_results_root, CounterfactualTimelinesV1},
+    timelines::actor_results_root,
 };
 
 const EVENT: &str = "agent.run.alpha";
@@ -232,9 +232,9 @@ impl Lab {
             installed: composition(None),
             built: composition(None),
         };
-        let mut timelines = CounterfactualTimelinesV1::default();
+        let timelines = RwLock::default();
         let host = &mut fixture.sources.host;
-        let forked = must(fork_member(host, &mut timelines, claim, 0, pre_fork));
+        let forked = must(fork_member(host, &timelines, claim, 0, pre_fork));
         let gate = consent();
         let registry = registry(&Arc::new(ErasureContainmentGateV1::new_test_open()), &[])
             .with_consent_gate(Arc::<ForkConsentGateV1>::clone(&gate));
@@ -291,7 +291,8 @@ impl Lab {
 
     fn declared(&mut self) -> DeclaredGenerationV1 {
         let read = must(self.run(|steps, host, _| steps.guarded_read(host, false, EPOCH)));
-        must(self.run(|steps, _, registry| steps.declare(&read.snapshot, registry)))
+        let abandoned = AtomicBool::new(false);
+        must(self.run(|steps, _, registry| steps.declare(&read.snapshot, registry, &abandoned)))
     }
 
     fn publish(
