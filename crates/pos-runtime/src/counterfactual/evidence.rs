@@ -2,17 +2,18 @@
 //!
 //! [`ForkEvidenceReadV1`] reads one bounded page per step, so no single store
 //! command holds the whole Fork: the suffix Events first, then the
-//! generation's dependency nodes, then the inherited-prefix nodes that some
-//! listed input names.
+//! generation's dependency nodes. Before a page of nodes is taken in, the
+//! inherited-prefix nodes it names and the Events they stand for are read.
 //!
 //! The output nodes of a Tick are one Event each in draft order, so the n-th
 //! output node of the generation is the n-th non-checkpoint Event of the
 //! suffix. The node digest is recomputed from that Event and must be the
 //! recorded one; any disagreement is [`CounterfactualEvidenceErrorV1::Mismatch`],
 //! never a guess. An Event the public may not read is checked the same way, but
-//! it gives no reaction and no later reaction names or counts it.
+//! it gives no reaction and no later reaction names or counts it. A prefix node
+//! is withheld likewise unless it stands for an Event the public may read.
 
-use std::collections::{btree_map::Entry, BTreeMap, BTreeSet, HashMap};
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet, HashMap, HashSet};
 
 use pos_conformance::counterfactual::{
     plan::{CounterfactualPlanContractErrorV1, CounterfactualPlanV1},
@@ -22,9 +23,9 @@ use pos_core::{
     factual_artifact_digest, factual_event_schema_id, factual_output_content_digest,
     CounterfactualDependencyReadPortV1, CounterfactualStoreErrorV1, CounterfactualStorePortV1,
     DependencyNodeCoordinateV1, DependencyNodeRecordV1, DependencyPageCursorV1,
-    DependencyPageRequestV1, DependencyReadScopeV1, EntityId, Event, EventId, FactualNodeKeyV1,
-    FactualPrefixReadPortV1, ForkGenerationV1, Hash, Kind, RecordedDependencyClassV1, Seq,
-    MAX_DEPENDENCY_PAGE_ROWS_V1,
+    DependencyPageRequestV1, DependencyPageV1, DependencyReadScopeV1, EntityId, Event, EventId,
+    FactualNodeKeyV1, FactualPrefixReadPortV1, ForkGenerationV1, Hash, Kind,
+    RecordedDependencyClassV1, Seq, MAX_DEPENDENCY_PAGE_ROWS_V1,
 };
 
 use super::carry::next_page;
@@ -129,13 +130,11 @@ pub struct EvidenceReactionV1 {
     pub entity_id: EntityId,
     /// The Event type.
     pub event_type: Kind,
-    /// The artifact digest of its dependency node.
-    pub node_digest: Hash,
-    /// How many inputs the node declares, the Driver's step node and the
-    /// Events the public may not read excluded.
+    /// How many inputs the node declares, the Driver's step node and what is
+    /// withheld from the public excluded.
     pub inputs_total: usize,
-    /// The last 16 of those inputs: other nodes, then Interventions in plan
-    /// order, then reactions by `Seq`.
+    /// The last 16 of those inputs: other nodes by class, then Interventions
+    /// in plan order, then reactions by `Seq`.
     pub inputs: Vec<EvidenceInputV1>,
 }
 
@@ -194,7 +193,7 @@ struct EventRowV1 {
 #[derive(Clone, Copy)]
 enum NodeV1 {
     Output(Seq),
-    /// An output whose Event the public may not read.
+    /// A node that no reaction may name or count.
     Withheld,
     Other(RecordedDependencyClassV1),
 }
@@ -202,23 +201,31 @@ enum NodeV1 {
 /// An input of an output node, ordered as a reaction lists them.
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 enum InputRefV1 {
-    Other(Hash),
+    Other(RecordedDependencyClassV1),
     Change(usize),
     Event(Seq),
 }
 
 /// One output node matched to its Event.
 struct OutputV1 {
-    digest: Hash,
     total: usize,
     kept: Vec<InputRefV1>,
+}
+
+/// A node page that waits for the inherited-prefix nodes it names.
+struct PendingPageV1 {
+    page: DependencyPageV1<DependencyNodeRecordV1>,
+    /// The named digests still to be looked up.
+    digests: BTreeSet<Hash>,
+    /// The Events still to be read, each with the prefix node it stands for.
+    events: BTreeMap<Seq, (Hash, RecordedDependencyClassV1)>,
 }
 
 /// What the next step reads.
 enum PhaseV1 {
     Events,
     Nodes(Option<DependencyPageCursorV1>),
-    Prefix,
+    Named(PendingPageV1),
     Done,
     Failed,
 }
@@ -240,7 +247,6 @@ pub struct ForkEvidenceReadV1<'a> {
     nodes: HashMap<Hash, NodeV1>,
     step_node: Option<DependencyNodeCoordinateV1>,
     outputs: Vec<OutputV1>,
-    unresolved: BTreeSet<Hash>,
     phase: PhaseV1,
 }
 
@@ -292,7 +298,6 @@ impl<'a> ForkEvidenceReadV1<'a> {
             nodes: HashMap::new(),
             step_node: None,
             outputs: Vec::new(),
-            unresolved: BTreeSet::new(),
             phase: PhaseV1::Events,
         })
     }
@@ -312,7 +317,10 @@ impl<'a> ForkEvidenceReadV1<'a> {
         self.phase = match std::mem::replace(&mut self.phase, PhaseV1::Failed) {
             PhaseV1::Events => self.read_events(ports)?,
             PhaseV1::Nodes(after) => self.read_nodes(ports, after)?,
-            PhaseV1::Prefix => self.read_prefix(ports)?,
+            PhaseV1::Named(pending) if pending.digests.is_empty() => {
+                self.read_named_events(ports, pending)?
+            }
+            PhaseV1::Named(pending) => self.look_up_named(ports, pending)?,
             PhaseV1::Done => PhaseV1::Done,
             PhaseV1::Failed => return Err(CounterfactualEvidenceErrorV1::Incomplete),
         };
@@ -322,9 +330,8 @@ impl<'a> ForkEvidenceReadV1<'a> {
     /// Assemble the evidence after [`Self::step`] returned `true`.
     ///
     /// # Errors
-    /// Returns `Incomplete` before the last step, `InterventionValue` for a
-    /// value the host cannot give, or `Mismatch` for an input that names no
-    /// recorded node.
+    /// Returns `Incomplete` before the last step, or `InterventionValue` for a
+    /// value the host cannot give.
     pub fn finish(
         self,
         host: &ForkEvidenceHostV1<'_>,
@@ -365,7 +372,7 @@ impl<'a> ForkEvidenceReadV1<'a> {
     ) -> Result<PhaseV1, CounterfactualEvidenceErrorV1> {
         let fork = self.generation.fork;
         let from = self.next_seq;
-        let to = from.saturating_add(PAGE_EVENTS - 1).min(self.head);
+        let to = page_end(from, self.head);
         let page = read_event_page(
             |range| ports.read_bounded(fork, range, PAGE_BOUNDS),
             from,
@@ -429,29 +436,138 @@ impl<'a> ForkEvidenceReadV1<'a> {
         let mut read = |request: &DependencyPageRequestV1| ports.read_dependency_nodes(request);
         let page = next_page(scope, after, MAX_DEPENDENCY_PAGE_ROWS_V1, &mut read)
             .map_err(CounterfactualSuffixErrorV1::Store)?;
-        page.items()
+        self.declare_inputs(page.items())?;
+        let digests = self.named_outside(page.items());
+        self.resolve_or_absorb(PendingPageV1 {
+            page,
+            digests,
+            events: BTreeMap::new(),
+        })
+    }
+
+    /// Count the inputs `nodes` declare against the read limit.
+    fn declare_inputs(
+        &mut self,
+        nodes: &[DependencyNodeRecordV1],
+    ) -> Result<(), CounterfactualEvidenceErrorV1> {
+        self.declared_inputs = nodes.iter().fold(self.declared_inputs, |sum, node| {
+            sum.saturating_add(node.input_digests().len())
+        });
+        if self.declared_inputs > self.declared_input_limit {
+            Err(CounterfactualEvidenceErrorV1::DeclaredInputLimit)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The inputs of the output nodes of a page that name neither an
+    /// Intervention nor a node of this or an earlier page.
+    fn named_outside(&self, nodes: &[DependencyNodeRecordV1]) -> BTreeSet<Hash> {
+        let of_page: HashSet<Hash> = nodes
+            .iter()
+            .map(|node| node.coordinate().artifact_digest())
+            .collect();
+        nodes
+            .iter()
+            .filter(|node| is_output(node.coordinate()))
+            .flat_map(DependencyNodeRecordV1::input_digests)
+            .copied()
+            .filter(|input| {
+                !self.nodes.contains_key(input)
+                    && !self.roots.contains_key(input)
+                    && !of_page.contains(input)
+            })
+            .collect()
+    }
+
+    /// Take the page in once nothing it names is left to read.
+    fn resolve_or_absorb(
+        &mut self,
+        pending: PendingPageV1,
+    ) -> Result<PhaseV1, CounterfactualEvidenceErrorV1> {
+        if !pending.digests.is_empty() || !pending.events.is_empty() {
+            return Ok(PhaseV1::Named(pending));
+        }
+        pending
+            .page
+            .items()
             .iter()
             .try_for_each(|node| self.absorb_node(node))?;
-        page.next().map_or_else(
+        pending.page.next().map_or_else(
             || self.all_events_matched(),
             |cursor| Ok(PhaseV1::Nodes(Some(cursor.clone()))),
         )
     }
 
-    /// Require an output node for every Event.
-    fn all_events_matched(&self) -> Result<PhaseV1, CounterfactualEvidenceErrorV1> {
-        if self.outputs.len() == self.events.len() {
-            Ok(self.after_nodes())
-        } else {
-            Err(CounterfactualEvidenceErrorV1::Mismatch)
+    /// Look up one batch of named digests among the inherited-prefix nodes. A
+    /// node that stands for no Event cannot be shown to be readable, so it is
+    /// withheld.
+    fn look_up_named<P: ?Sized + FactualPrefixReadPortV1>(
+        &mut self,
+        ports: &P,
+        mut pending: PendingPageV1,
+    ) -> Result<PhaseV1, CounterfactualEvidenceErrorV1> {
+        let digests: Vec<Hash> = std::iter::from_fn(|| pending.digests.pop_first())
+            .take(MAX_DEPENDENCY_PAGE_ROWS_V1)
+            .collect();
+        let found = ports
+            .nodes_by_digest(self.generation.fork, &digests)
+            .or(Err(CounterfactualSuffixErrorV1::Store(
+                CounterfactualStoreErrorV1::StorageFailure,
+            )))?;
+        for (digest, bound) in digests.into_iter().zip(found) {
+            match bound {
+                Some((node, Some(seq))) => {
+                    pending.events.insert(seq, (digest, node.class()));
+                }
+                Some((_, None)) => {
+                    self.nodes.insert(digest, NodeV1::Withheld);
+                }
+                None => {}
+            }
         }
+        self.resolve_or_absorb(pending)
     }
 
-    fn after_nodes(&self) -> PhaseV1 {
-        if self.unresolved.is_empty() {
-            PhaseV1::Done
+    /// Read one page of the Events that named prefix nodes stand for, and
+    /// withhold the nodes of those the public may not read.
+    fn read_named_events<P: ?Sized + CounterfactualEventReadPortV1>(
+        &mut self,
+        ports: &P,
+        mut pending: PendingPageV1,
+    ) -> Result<PhaseV1, CounterfactualEvidenceErrorV1> {
+        let fork = self.generation.fork;
+        let first = pending.events.keys().next().copied();
+        let from = first.map_or(0, Seq::as_u64);
+        let last = pending.events.keys().next_back().copied();
+        let last = last.map_or(0, Seq::as_u64);
+        let page = read_event_page(
+            |range| ports.read_bounded(fork, range, PAGE_BOUNDS),
+            from,
+            page_end(from, last),
+        )?;
+        let next = Seq::from_u64(from.saturating_add(page.len() as u64));
+        let later = pending.events.split_off(&next);
+        for event in page {
+            if let Some((digest, class)) = pending.events.remove(&event.seq) {
+                let node = if publicly_visible(&event) {
+                    NodeV1::Other(class)
+                } else {
+                    NodeV1::Withheld
+                };
+                self.nodes.insert(digest, node);
+            }
+        }
+        pending.events = later;
+        self.resolve_or_absorb(pending)
+    }
+
+    /// Require an output node for every Event.
+    const fn all_events_matched(&self) -> Result<PhaseV1, CounterfactualEvidenceErrorV1> {
+        if self.outputs.len() == self.events.len() {
+            Ok(PhaseV1::Done)
         } else {
-            PhaseV1::Prefix
+            Err(CounterfactualEvidenceErrorV1::Mismatch)
         }
     }
 
@@ -459,19 +575,12 @@ impl<'a> ForkEvidenceReadV1<'a> {
         &mut self,
         node: &DependencyNodeRecordV1,
     ) -> Result<(), CounterfactualEvidenceErrorV1> {
-        self.declared_inputs = self
-            .declared_inputs
-            .saturating_add(node.input_digests().len());
-        if self.declared_inputs > self.declared_input_limit {
-            return Err(CounterfactualEvidenceErrorV1::DeclaredInputLimit);
-        }
         let coordinate = node.coordinate();
-        let digest = coordinate.artifact_digest();
-        let driver = coordinate.scheduler_position() != 0;
-        if driver && coordinate.output_ordinal() != 0 {
+        if is_output(coordinate) {
             return self.absorb_output(node);
         }
-        if driver {
+        let digest = coordinate.artifact_digest();
+        if coordinate.scheduler_position() != 0 {
             self.step_node = Some(coordinate.clone());
         }
         self.nodes.insert(digest, NodeV1::Other(node.class()));
@@ -508,22 +617,13 @@ impl<'a> ForkEvidenceReadV1<'a> {
         let mut kept = Vec::new();
         let mut total: usize = 0;
         let declared = node.input_digests().iter().filter(|input| **input != step);
-        for input in declared.filter_map(|input| self.input_ref(*input)) {
-            total = total.saturating_add(1);
-            keep_last(&mut kept, input);
+        for input in declared {
+            if let Some(input) = self.input_ref(*input)? {
+                total = total.saturating_add(1);
+                keep_last(&mut kept, input);
+            }
         }
-        let unknown = kept.iter().filter_map(|input| match input {
-            InputRefV1::Other(digest) => Some(*digest),
-            InputRefV1::Change(_) | InputRefV1::Event(_) => None,
-        });
-        let nodes = &self.nodes;
-        self.unresolved
-            .extend(unknown.filter(|digest| !nodes.contains_key(digest)));
-        self.outputs.push(OutputV1 {
-            digest,
-            total,
-            kept,
-        });
+        self.outputs.push(OutputV1 { total, kept });
         let output = if visible {
             NodeV1::Output(seq)
         } else {
@@ -553,38 +653,18 @@ impl<'a> ForkEvidenceReadV1<'a> {
     }
 
     /// How a reaction names `input`, or `None` when it must not.
-    fn input_ref(&self, input: Hash) -> Option<InputRefV1> {
+    fn input_ref(&self, input: Hash) -> Result<Option<InputRefV1>, CounterfactualEvidenceErrorV1> {
         if let Some(index) = self.roots.get(&input) {
-            return Some(InputRefV1::Change(*index));
+            return Ok(Some(InputRefV1::Change(*index)));
         }
-        match self.nodes.get(&input) {
-            Some(NodeV1::Output(seq)) => Some(InputRefV1::Event(*seq)),
-            Some(NodeV1::Withheld) => None,
-            _ => Some(InputRefV1::Other(input)),
-        }
-    }
-
-    fn read_prefix<P: ?Sized + FactualPrefixReadPortV1>(
-        &mut self,
-        ports: &P,
-    ) -> Result<PhaseV1, CounterfactualEvidenceErrorV1> {
-        let digests: Vec<Hash> = std::iter::from_fn(|| self.unresolved.pop_first())
-            .take(MAX_DEPENDENCY_PAGE_ROWS_V1)
-            .collect();
-        let found = ports
-            .nodes_by_digest(self.generation.fork, &digests)
-            .or(Err(CounterfactualSuffixErrorV1::Store(
-                CounterfactualStoreErrorV1::StorageFailure,
-            )))?;
-        self.nodes.extend(
-            digests
-                .into_iter()
-                .zip(found)
-                .filter_map(|(digest, bound)| {
-                    bound.map(|(node, _)| (digest, NodeV1::Other(node.class())))
-                }),
-        );
-        Ok(self.after_nodes())
+        self.nodes
+            .get(&input)
+            .map(|node| match node {
+                NodeV1::Output(seq) => Some(InputRefV1::Event(*seq)),
+                NodeV1::Withheld => None,
+                NodeV1::Other(class) => Some(InputRefV1::Other(*class)),
+            })
+            .ok_or(CounterfactualEvidenceErrorV1::Mismatch)
     }
 
     fn reaction(
@@ -604,7 +684,6 @@ impl<'a> ForkEvidenceReadV1<'a> {
             event_id: event.event_id,
             entity_id: event.entity_id,
             event_type: event.event_type.clone(),
-            node_digest: output.digest,
             inputs_total: output.total,
             inputs,
         })
@@ -621,10 +700,7 @@ impl<'a> ForkEvidenceReadV1<'a> {
                 let rationale = self.plan.interventions[index].rationale.clone();
                 EvidenceInputV1::Intervention { change, rationale }
             }),
-            InputRefV1::Other(node_digest) => match self.nodes.get(&node_digest) {
-                Some(NodeV1::Other(class)) => Ok(EvidenceInputV1::Other { class: *class }),
-                _ => Err(CounterfactualEvidenceErrorV1::Mismatch),
-            },
+            InputRefV1::Other(class) => Ok(EvidenceInputV1::Other { class }),
         }
     }
 
@@ -699,6 +775,16 @@ impl<'a> ForkEvidenceReadV1<'a> {
             )
             .collect()
     }
+}
+
+/// Whether `coordinate` is that of a Driver's output node.
+const fn is_output(coordinate: &DependencyNodeCoordinateV1) -> bool {
+    coordinate.scheduler_position() != 0 && coordinate.output_ordinal() != 0
+}
+
+/// The last `seq` of the Event page that starts at `from` and ends by `end`.
+fn page_end(from: u64, end: u64) -> u64 {
+    from.saturating_add(PAGE_EVENTS - 1).min(end)
 }
 
 /// Keep the last 16 of the offered inputs.

@@ -4,7 +4,8 @@
 //! Three Drivers run a Fork of a factual root that holds one recorded Tick.
 //! `signal` reacts to assigned values and to `echo`, `echo` reacts to
 //! `signal`, and an observer that owns no Event type steps with them. In one
-//! world `echo` writes a type the public may not read.
+//! world `echo` writes a type the public may not read, which `signal`
+//! subscribes to as a verified-prefix Driver.
 
 use std::error::Error;
 use std::sync::{Arc, OnceLock};
@@ -241,6 +242,13 @@ impl Driver for ProbeDriver {
         &self.subscriptions
     }
 
+    /// Only a verified-prefix Driver may subscribe to a consent-sensitive type.
+    fn requires_verified_event_prefix(&self) -> bool {
+        self.subscriptions
+            .iter()
+            .any(|kind| kind.as_str() == HIDDEN_TYPE)
+    }
+
     fn intervention_targets(&self) -> Vec<InterventionTargetV1> {
         self.targets
             .iter()
@@ -292,7 +300,7 @@ fn world_registry(
         name: "signal-driver",
         event_type: Some(SIGNAL_TYPE),
         outputs: signal_outputs,
-        subscriptions: vec![Kind::new(ECHO_TYPE)],
+        subscriptions: vec![Kind::new(echo_type)],
         targets: vec!["signal", "bias"],
         names_interventions: true,
         extra: Arc::clone(extra),
@@ -430,7 +438,8 @@ fn sealed_plan(ticks: u64, interventions: Vec<InterventionV1>) -> TestResult<Cou
     Ok(plan)
 }
 
-/// A committed factual Tick of one node that owns the root's one Event.
+/// A committed factual Tick of one node that stands for the root's one Event.
+/// Its schema is one `signal` subscribes to, so `signal` may name it.
 fn seeded_tick() -> TestResult<SeededFactualTickV1> {
     let tick = FIRST_TICK - 1;
     let step = DependencyNodeRecordV1::try_new(
@@ -439,7 +448,7 @@ fn seeded_tick() -> TestResult<SeededFactualTickV1> {
             0,
             "factual".to_owned(),
             0,
-            40,
+            factual_event_schema_id(ECHO_TYPE),
             Hash::from_bytes(PREFIX_NODE),
         )?,
         RecordedDependencyClassV1::EndogenousRecomputed,
@@ -456,7 +465,7 @@ fn seeded_tick() -> TestResult<SeededFactualTickV1> {
         )?,
         first_seq: Seq::from_u64(1),
         last_seq: Seq::from_u64(1),
-        event_nodes: Vec::new(),
+        event_nodes: vec![(Seq::from_u64(1), Hash::from_bytes(PREFIX_NODE))],
     })
 }
 
@@ -793,19 +802,6 @@ fn assert_reactions<B: Backend>(world: &World<B>, evidence: &ForkEvidenceV1) -> 
         .iter()
         .all(|reaction| reaction.entity_id == entity()));
 
-    let nodes = world.nodes()?;
-    let outputs: Vec<Hash> = nodes
-        .iter()
-        .map(DependencyNodeRecordV1::coordinate)
-        .filter(|node| node.scheduler_position() != 0 && node.output_ordinal() != 0)
-        .map(DependencyNodeCoordinateV1::artifact_digest)
-        .collect();
-    let digests: Vec<Hash> = reactions
-        .iter()
-        .map(|reaction| reaction.node_digest)
-        .collect();
-    assert_eq!(digests, outputs);
-
     let interventions = &world.plan.interventions;
     let seqs: Vec<Seq> = suffix.iter().map(|(seq, _)| *seq).collect();
     assert_eq!(reactions[0].inputs_total, 12);
@@ -969,7 +965,18 @@ fn a_withheld_event_is_neither_listed_nor_named<B: Backend>() -> TestResult {
         .map(|reaction| (reaction.seq, reaction.event_type.clone()))
         .collect();
     assert_eq!(listed.len(), 4);
-    assert_eq!(listed, world.suffix()?);
+    let suffix = world.suffix()?;
+    assert_eq!(listed, suffix);
+
+    // `signal` reads the hidden type, so its range holds none of those Events.
+    let knowledge = evidence.knowledge.as_deref().ok_or("no knowledge")?;
+    assert_eq!(knowledge[0].reads, vec![Kind::new(HIDDEN_TYPE)]);
+    let ranges: Vec<_> = knowledge
+        .iter()
+        .map(|entry| (entry.from_seq, entry.through_seq))
+        .collect();
+    let echo = (Some(suffix[0].0), Some(suffix[1].0));
+    assert_eq!(ranges, vec![(None, None), echo]);
 
     // A node that names a withheld reaction reads as if it did not.
     let named = Faulty {
@@ -989,6 +996,36 @@ fn memory_a_withheld_event_is_neither_listed_nor_named() -> TestResult {
 #[test]
 fn sqlite_a_withheld_event_is_neither_listed_nor_named() -> TestResult {
     a_withheld_event_is_neither_listed_nor_named::<SqliteStore>()
+}
+
+/// A node of the inherited prefix is an input only when it stands for an
+/// Event the public may read.
+fn a_prefix_node_is_listed_only_for_a_readable_event<B: Backend>() -> TestResult {
+    let world = recomputed::<B>(9, sealed_plan(3, many_interventions())?)?;
+    let read = world.evidence()?;
+    let listed = &read.reactions[10];
+    assert_eq!(listed.inputs_total, 16);
+    for fault in [Fault::UnboundPrefix, Fault::HiddenPrefixEvent] {
+        let ports = Faulty {
+            store: &world.store,
+            fault,
+        };
+        let evidence = world.stepped(&ports)?.finish(&world.host(&world.values))?;
+        let reaction = &evidence.reactions[10];
+        assert_eq!(reaction.inputs_total, 15, "{fault:?}");
+        assert_eq!(reaction.inputs, listed.inputs[1..], "{fault:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn memory_a_prefix_node_is_listed_only_for_a_readable_event() -> TestResult {
+    a_prefix_node_is_listed_only_for_a_readable_event::<MemoryStore>()
+}
+
+#[test]
+fn sqlite_a_prefix_node_is_listed_only_for_a_readable_event() -> TestResult {
+    a_prefix_node_is_listed_only_for_a_readable_event::<SqliteStore>()
 }
 
 /// An Event appended after the last checkpoint belongs to no committed Tick.
@@ -1025,6 +1062,9 @@ enum Fault {
     FailedNodeRead,
     FailedPrefixRead,
     ForgottenPrefix,
+    UnboundPrefix,
+    HiddenPrefixEvent,
+    FailedPrefixEventRead,
     ForeignStepOwner,
     UnnamedStep,
     ForeignSchema,
@@ -1055,6 +1095,17 @@ impl<B: Backend> CounterfactualEventReadPortV1 for Faulty<'_, B> {
         let mut events = EventStore::read_bounded(self.store, timeline, range, bounds)?;
         match self.fault {
             Fault::FailedEventRead => return Err(injected()),
+            // Only the read of the prefix Event starts at the root's Event.
+            Fault::FailedPrefixEventRead if range.from == Seq::from_u64(1) => {
+                return Err(injected())
+            }
+            Fault::HiddenPrefixEvent => {
+                for event in &mut events {
+                    if event.seq == Seq::from_u64(1) {
+                        event.event_type = Kind::new(HIDDEN_TYPE);
+                    }
+                }
+            }
             Fault::AlteredPayload => {
                 if let Some(first) = events.first_mut() {
                     first.payload = CanonicalBytes::from_static(b"altered");
@@ -1204,11 +1255,18 @@ impl<B: Backend> FactualPrefixReadPortV1 for Faulty<'_, B> {
         timeline: TimelineId,
         digests: &[Hash],
     ) -> Result<Vec<Option<(DependencyNodeRecordV1, Option<Seq>)>>, CoreError> {
+        let mut found = self.store.nodes_by_digest(timeline, digests)?;
         match self.fault {
-            Fault::FailedPrefixRead => Err(injected()),
-            Fault::ForgottenPrefix => Ok(vec![None; digests.len()]),
-            _ => self.store.nodes_by_digest(timeline, digests),
+            Fault::FailedPrefixRead => return Err(injected()),
+            Fault::ForgottenPrefix => found.iter_mut().for_each(|node| *node = None),
+            Fault::UnboundPrefix => {
+                for (_, seq) in found.iter_mut().flatten() {
+                    *seq = None;
+                }
+            }
+            _ => {}
         }
+        Ok(found)
     }
 
     fn last_step_node(
@@ -1263,6 +1321,7 @@ fn a_disagreement_is_an_error<B: Backend>() -> TestResult {
         (Fault::FailedNodeRead, storage),
         (Fault::FailedPrefixRead, storage),
         (Fault::ForgottenPrefix, EvidenceError::Mismatch),
+        (Fault::FailedPrefixEventRead, storage),
         (Fault::ForeignStepOwner, EvidenceError::Mismatch),
         (Fault::UnnamedStep, EvidenceError::Mismatch),
         (Fault::ForeignSchema, EvidenceError::Mismatch),
