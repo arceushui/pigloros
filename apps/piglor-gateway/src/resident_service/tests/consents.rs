@@ -441,7 +441,7 @@ async fn without_a_key_file_no_consent_is_recorded() -> TestResult {
         &ErasureCoordinatorCompositionV1::closed(),
     )?;
     let binding = test_binding(GatewayModeProfileIdV1::Local, []);
-    let stopped = {
+    {
         let gateway = local_gateway(test_attach_host(host, &binding), None, &binding)?;
         let app = router(state_of(&gateway));
         let preference = json!({
@@ -469,9 +469,9 @@ async fn without_a_key_file_no_consent_is_recorded() -> TestResult {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(session["consents"].as_array().map(Vec::len), Some(0));
         drop(app);
-        gateway.shutdown().await
-    };
-    stopped?;
+        gateway.shutdown().await?;
+        drop(gateway);
+    }
 
     assert!(grants(&fixture.path)?.is_empty());
     let revisions: i64 = rusqlite::Connection::open(&fixture.path)?.query_row(
