@@ -442,3 +442,68 @@ fn a_stale_sender_reads_no_subject_scope() {
         Err(ErasureHostErrorV1::StaleGeneration)
     );
 }
+
+fn history(
+    host: &mut ErasureExecutionHostV1,
+    meta: &TimelineMeta,
+    local_head: u64,
+    budget: &mut ExportReadBudgetV1,
+) -> Result<Vec<Event>, ExportReadErrorV1> {
+    let own = ok(read(host, meta, local_head, &mut self::budget(u64::MAX)));
+    ok(host.read_sender()).read_export_logical_history(meta, own, budget)
+}
+
+#[test]
+fn a_root_history_is_its_own_segment_and_reads_nothing_more() {
+    let mut host = host();
+    let meta = root(&mut host, &drafts(1, 3));
+    let mut budget = expired_budget(0);
+    let events = ok(history(&mut host, &meta, 3, &mut budget));
+    assert_eq!(sequences(&events), [1, 2, 3]);
+    assert_eq!(payloads(&events), [1, 2, 3]);
+    assert_eq!(budget.remaining_read_bytes, 0);
+}
+
+#[test]
+fn a_fork_of_a_fork_reads_each_ancestor_up_to_its_fork_point() {
+    let mut host = host();
+    let parent = root(&mut host, &drafts(1, 3));
+    let child = fork(&mut host, parent.id, 2, &drafts(7, 2));
+    let grandchild = fork(&mut host, child.id, 3, &drafts(9, 1));
+    let mut budget = budget(3 * FIXTURE_COST);
+    let events = ok(history(&mut host, &grandchild, 1, &mut budget));
+    assert_eq!(sequences(&events), [1, 2, 3, 4]);
+    assert_eq!(payloads(&events), [1, 2, 7, 9]);
+    assert_eq!(budget.remaining_read_bytes, 0);
+}
+
+#[test]
+fn inherited_events_are_bounded_by_their_own_read_bytes_and_deadline() {
+    let mut host = host();
+    let parent = root(&mut host, &drafts(1, 3));
+    let child = fork(&mut host, parent.id, 3, &[]);
+    let mut short = budget(3 * FIXTURE_COST - 1);
+    assert_eq!(
+        history(&mut host, &child, 0, &mut short),
+        Err(ExportReadErrorV1::ReadBytesExceeded)
+    );
+    assert_eq!(
+        history(&mut host, &child, 0, &mut expired_budget(1_000)),
+        Err(ExportReadErrorV1::DeadlineExceeded)
+    );
+}
+
+#[test]
+fn the_history_of_a_fork_of_a_frozen_parent_is_access_frozen() {
+    let mut host = host();
+    let parent = root(&mut host, &drafts(1, 2));
+    let child = fork(&mut host, parent.id, 1, &[]);
+    let own = ok(read(&mut host, &child, 0, &mut budget(1_000)));
+    host.freeze_timeline_for_test(parent.id);
+    let refused =
+        ok(host.read_sender()).read_export_logical_history(&child, own, &mut budget(1_000));
+    assert_eq!(
+        refused,
+        Err(ExportReadErrorV1::Host(ErasureHostErrorV1::AccessFrozen))
+    );
+}
