@@ -199,9 +199,20 @@ fn read_pair(reader: &mut Cbor<'_>) -> Result<(u64, WallTime), ResidentErrorV1> 
 }
 
 fn write_entry(out: &mut Out, entry: &ResidentLogEntryV1) {
-    let head = |out: &mut Out, members, kind| {
-        out.array(members);
-        out.unsigned(entry.number);
+    write_entry_members(out, Some(entry.number), entry);
+}
+
+/// An entry without its number.
+pub(super) fn write_unnumbered_entry(out: &mut Out, entry: &ResidentLogEntryV1) {
+    write_entry_members(out, None, entry);
+}
+
+fn write_entry_members(out: &mut Out, number: Option<u64>, entry: &ResidentLogEntryV1) {
+    let head = |out: &mut Out, members: usize, kind| {
+        out.array(members - usize::from(number.is_none()));
+        if let Some(number) = number {
+            out.unsigned(number);
+        }
         out.unsigned(entry.time.as_micros());
         out.unsigned(kind);
     };

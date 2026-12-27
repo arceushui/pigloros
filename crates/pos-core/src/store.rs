@@ -1263,7 +1263,8 @@ pub trait EventStore: Send {
     ///
     /// # Errors
     /// Returns [`CoreError::Storage`] when the registry is unavailable, the
-    /// request is invalid, or persistence fails.
+    /// request is invalid, the key is a person key with a resident key row,
+    /// which changes only together with its record, or persistence fails.
     fn begin_key_registry_destruction(
         &mut self,
         _request: crate::KeyDestructionRequestV1,
@@ -1284,7 +1285,8 @@ pub trait EventStore: Send {
     ///
     /// # Errors
     /// Returns [`CoreError::Storage`] when the registry is unavailable, the
-    /// request/receipt is invalid, or persistence fails.
+    /// request/receipt is invalid, the key is a person key with a resident key
+    /// row, or persistence fails.
     fn complete_key_registry_destruction(
         &mut self,
         _request: crate::KeyDestructionRequestV1,
