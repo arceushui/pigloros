@@ -22,9 +22,10 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 
 use pos_core::{
-    Hash, ResidentFileNoteV1, ResidentHolderV1, ResidentLoggedErasureV1, ResidentNotedFileV1,
-    ResidentRoleV1, WallTime,
+    EntityId, GatewayRevisionKeyV1, Hash, ResidentFileNoteV1, ResidentHolderV1,
+    ResidentLoggedErasureV1, ResidentNotedFileV1, ResidentRoleV1, WallTime,
 };
+use pos_crypto::person_record::{PersonKeyV1, PersonRecordErrorV1, PersonRowV1};
 use pos_crypto::resident::key_file::{
     ResidentBackupV1, ResidentDeletionV1, ResidentFirstHeldV1, ResidentHostPartV1,
     ResidentKeyEntryV1, ResidentKeyFileV1, ResidentLogEntryV1, ResidentSharedPartV1,
@@ -234,6 +235,51 @@ impl ResidentLentKeys {
         record_id: &[u8],
     ) -> std::result::Result<OpenedResidentRecordV1, ResidentErrorV1> {
         open_resident_record_v1(bytes, self.context(record_type, record_id), &self.keys)
+    }
+
+    /// Encrypts the content of `revision` as the row of `person` at `epoch`.
+    ///
+    /// # Errors
+    /// Returns [`PersonRecordErrorV1::ContextMismatch`] at 3 unless the lent
+    /// keys are one person data key, and the errors of
+    /// [`PersonRowV1::encrypt`].
+    pub fn seal_person_row(
+        &self,
+        person: EntityId,
+        epoch: u64,
+        revision: GatewayRevisionKeyV1,
+        content: &[u8],
+    ) -> std::result::Result<PersonRowV1, PersonRecordErrorV1> {
+        self.person_key(person, epoch)
+            .and_then(|key| PersonRowV1::encrypt(key, revision, content))
+    }
+
+    /// Opens the stored row of `revision` of `person` at `epoch`.
+    ///
+    /// # Errors
+    /// Returns [`PersonRecordErrorV1::ContextMismatch`] at 3 unless the lent
+    /// keys are one person data key, and the errors of
+    /// [`PersonRowV1::from_bytes`] and [`PersonRowV1::decrypt`].
+    pub fn open_person_row(
+        &self,
+        person: EntityId,
+        epoch: u64,
+        revision: GatewayRevisionKeyV1,
+        row: &[u8],
+    ) -> std::result::Result<Zeroizing<Vec<u8>>, PersonRecordErrorV1> {
+        self.person_key(person, epoch)
+            .and_then(|key| PersonRowV1::from_bytes(row).and_then(|row| row.decrypt(key, revision)))
+    }
+
+    fn person_key(
+        &self,
+        person: EntityId,
+        epoch: u64,
+    ) -> std::result::Result<PersonKeyV1<'_>, PersonRecordErrorV1> {
+        match (self.role, self.keys.as_slice()) {
+            (ResidentRoleV1::PersonData, [key]) => Ok(PersonKeyV1 { key, person, epoch }),
+            _ => Err(PersonRecordErrorV1::ContextMismatch { ordinal: 3 }),
+        }
     }
 
     const fn context<'a>(

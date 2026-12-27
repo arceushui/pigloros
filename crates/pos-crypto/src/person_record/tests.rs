@@ -320,6 +320,7 @@ fn rows_match_the_check_values() -> TestResult {
         assert_eq!(read, sealed);
         assert_eq!(read.person_id(), person());
         assert_eq!(read.epoch(), epoch);
+        assert_eq!(read.revision(), revision);
         assert_eq!(read.decrypt(key, revision)?.as_slice(), b"hello");
     }
     Ok(())
