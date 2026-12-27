@@ -1070,17 +1070,23 @@ async fn serve_sibling_store(
         .as_deref()
         .map(GatewayModeStoreLockV1::shared)
         .transpose()?;
-    let owner_key = composition
-        .owntracks_owner_key
-        .as_deref()
-        .map(OwnTracksOwnerKey::load)
-        .transpose()?;
     #[cfg(target_os = "linux")]
-    prepare_resident_serve(
+    let prepared = prepare_resident_serve(
         &ResidentPathsV1::default(),
         request.args.sqlite_path.as_deref(),
         request.args.require_local_erasure,
-    )?;
+    )
+    .map_err(RunError::from);
+    #[cfg(not(target_os = "linux"))]
+    let prepared = Ok::<(), RunError>(());
+    let owner_key = prepared.and_then(|()| {
+        composition
+            .owntracks_owner_key
+            .as_deref()
+            .map(OwnTracksOwnerKey::load)
+            .transpose()
+            .map_err(RunError::from)
+    })?;
     let served = serve_locked(
         request,
         composition,
@@ -1229,8 +1235,12 @@ fn open_bound_host(
     let mode = bind_gateway_mode_v1(request.profile, composition, &mut host)?;
     let erasure = erasure.start(&mut host);
     #[cfg(target_os = "linux")]
-    let erasure = erasure.hold_resident_keys(&mut host)?;
-    Ok((host, mode, erasure))
+    let held = erasure
+        .hold_resident_keys(&mut host)
+        .map_err(RunError::from);
+    #[cfg(not(target_os = "linux"))]
+    let held = Ok::<_, RunError>(erasure);
+    held.map(|erasure| (host, mode, erasure))
 }
 
 /// ADR-136 §4a: the erasure authority is composed under the store lock and

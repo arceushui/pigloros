@@ -166,8 +166,17 @@ pub async fn serve_managed_local_fork_admission(
         erasure.composition(),
     )?;
     let mode = bind_gateway_mode_v1(deployment.profile, deployment.composition, &mut host)?;
-    let erasure = erasure.start(&mut host).hold_resident_keys(&mut host)?;
-    let ledger = deployment.ledger.load(&piglor_ledger::today_utc())?;
+    let (erasure, ledger) = erasure
+        .start(&mut host)
+        .hold_resident_keys(&mut host)
+        .map_err(ServeError::from)
+        .and_then(|erasure| {
+            deployment
+                .ledger
+                .load(&piglor_ledger::today_utc())
+                .map(|ledger| (erasure, ledger))
+                .map_err(ServeError::from)
+        })?;
     serve_local_fork_admission(
         LocalForkAdmissionStartV1 {
             host,

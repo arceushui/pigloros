@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, Write as _};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -236,7 +236,7 @@ impl ResidentSourceV1 {
         };
         refuse_permission_ends(&file)?;
         let (running, record) = apply_plan(host, holder, plan, &facts.repeats)?;
-        announce(record.map(record_line));
+        announce(&mut io::stderr().lock(), record.map(record_line));
         let keys = Arc::new(ResidentKeysV1::new(running, self.paths, self.bundle_expiry));
         host.bind_resident_key_file(keys.clone());
         keys.write_status(&keys.lock());
@@ -253,7 +253,7 @@ fn apply_plan(
     noted: &[ResidentRepeatV1],
 ) -> Result<(RunningV1, Option<ResidentKeyErrorV1>), ResidentServeErrorV1> {
     let (plan, left) = holder.begin_start(plan, WallTime::now())?;
-    announce(left_line(&left));
+    announce(&mut io::stderr().lock(), left_line(&left));
     in_host_store(host, |rows| rows.apply_resident_start(&plan.store))?;
     plan.with_registry
         .iter()
@@ -297,7 +297,7 @@ pub(super) fn record_line(error: ResidentKeyErrorV1) -> String {
 }
 
 /// Write a line without a person, key or path to standard error.
-pub(super) fn announce(line: Option<String>) {
+pub(super) fn announce(out: &mut dyn Write, line: Option<String>) {
     line.into_iter()
-        .for_each(|line| drop(writeln!(io::stderr().lock(), "{line}")));
+        .for_each(|line| drop(writeln!(out, "{line}")));
 }

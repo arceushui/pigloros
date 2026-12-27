@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, Permissions};
+use std::num::NonZeroU64;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,8 +18,8 @@ use piglor_ledger::LedgerView;
 use pos_core::{
     EntityId, ErasureInventoryPersistencePortV1 as _, EventId, Hash, ResidentDestructionReasonV1,
     ResidentEndCauseV1, ResidentHolderV1, ResidentKeyFilePortV1 as _, ResidentKeyRemovalErrorV1,
-    ResidentKeyStateV1, ResidentKeyStorePortV1 as _, ResidentPersonDestructionV1,
-    ResidentPersonKeyRemovalV1, ResidentRoleV1, TimelineId, WallTime,
+    ResidentKeyStateV1, ResidentKeyStorePortV1 as _, ResidentNotedFileV1,
+    ResidentPersonDestructionV1, ResidentPersonKeyRemovalV1, ResidentRoleV1, TimelineId, WallTime,
 };
 use pos_crypto::resident::key_file::{ResidentDeletionV1, ResidentKeyFileV1, ResidentLogEntryV1};
 use pos_crypto::resident::keys::ResidentRecoveryPairV1;
@@ -42,7 +43,7 @@ use super::start::{
     announce, change_person_row, key_config, left_line, open_waiting, read_key_file, record_line,
     refuse_permission_ends,
 };
-use super::task::{in_executor, keep_resident_keys, refusal_of};
+use super::task::{in_executor, keep_resident_keys, number_noted_for, refusal_of};
 use super::{
     prepare_resident_serve, refused_keys, removal_error, RefusedKeyV1, ResidentKeysV1,
     ResidentPathsV1, ResidentPersonKeyErrorV1, ResidentServeErrorV1,
@@ -420,7 +421,7 @@ impl Serving {
         })
         .await
         .and_then(|files| files.first().and_then(|file| file.number))
-        .map(std::num::NonZeroU64::get)
+        .map(NonZeroU64::get)
     }
 
     async fn stop(self) -> TestResult {
@@ -546,6 +547,11 @@ async fn an_older_database_closes_the_routes_until_the_erasure_is_repeated() -> 
     let (key_id, first) = host.put_back_before_an_erasure().await?;
 
     let serving = host.serve()?;
+    // Closed from the first request, before any upkeep has run.
+    assert_eq!(
+        serving.status_of("/v1/ledger").await?,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
     assert_eq!(
         serving.row_state(key_id).await,
         Some(ResidentKeyStateV1::Destroyed)
@@ -698,6 +704,9 @@ async fn a_reserved_key_is_given_back_only_without_a_row() -> TestResult {
     keys.give_back_unless_stored(&serving.gateway.store, key_id)
         .await;
     assert_eq!(keys.reserve(), Some((key_id, digest)));
+    // The status goes away before a step on the key file is told.
+    keys.remove_status();
+    assert!(!host.paths().status_file.exists());
 
     let person = actor()?;
     in_executor(&serving.gateway.store, move |rows| {
@@ -964,7 +973,22 @@ fn a_start_says_what_it_left_behind() {
         record_line(ResidentKeyErrorV1::Busy),
         format!("piglor-gateway resident keys: {}", ResidentKeyErrorV1::Busy)
     );
-    announce(left_line(&left));
+    let mut out = Vec::new();
+    announce(&mut out, None);
+    assert!(out.is_empty());
+    announce(&mut out, Some("left".to_owned()));
+    assert_eq!(out, b"left\n");
+}
+
+#[test]
+fn the_noted_number_is_that_of_the_same_key_file() {
+    let file = |id: u8, number: u64| ResidentNotedFileV1 {
+        file_id: [id; 16],
+        number: NonZeroU64::new(number),
+    };
+    let noted = [file(1, 3), file(2, 7)];
+    assert_eq!(number_noted_for(&noted, [2; 16]), NonZeroU64::new(7));
+    assert_eq!(number_noted_for(&noted, [9; 16]), None);
 }
 
 #[test]

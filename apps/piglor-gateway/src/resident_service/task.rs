@@ -1,11 +1,15 @@
 //! The upkeep of the key file while the Gateway serves: ready keys, copies,
 //! the store's notes, the erasures to repeat and the status file.
 
+use std::num::NonZeroU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use pos_core::{ResidentHolderV1, ResidentKeyStoreErrorV1, ResidentKeyStorePortV1, WallTime};
+use pos_core::{
+    ResidentHolderV1, ResidentKeyStoreErrorV1, ResidentKeyStorePortV1, ResidentNotedFileV1,
+    WallTime,
+};
 use pos_resident_keys::{ResidentCopiedV1, ResidentCopyJobV1, ResidentLookJobV1, ResidentLookV1};
 use pos_runtime::LocalErasureSubmitErrorV1;
 use tokio::time::MissedTickBehavior;
@@ -29,6 +33,17 @@ pub(super) async fn in_executor<T: Send + 'static>(
         .ok()
         .flatten()
         .flatten()
+}
+
+/// The number that the database has noted for the key file `file_id`.
+pub(super) fn number_noted_for(
+    noted: &[ResidentNotedFileV1],
+    file_id: [u8; 16],
+) -> Option<NonZeroU64> {
+    noted
+        .iter()
+        .find(|file| file.file_id == file_id)
+        .and_then(|file| file.number)
 }
 
 /// Run a job away from the async threads and from every lock.
@@ -94,10 +109,7 @@ impl ResidentKeysV1 {
         .await
         .unwrap_or_default();
         let mut running = self.lock();
-        let number = noted
-            .iter()
-            .find(|file| file.file_id == running.file_id)
-            .and_then(|file| file.number);
+        let number = number_noted_for(&noted, running.file_id);
         // What fails here is tried again at the next wake.
         running
             .holder

@@ -1066,10 +1066,10 @@ fn awaits_key(
                 Ok(false)
             } else {
                 other_commands(store, command, active).map(|others| {
-                    others.iter().any(|other| {
-                        other.destruction.category == Key
-                            && pending.contains(&other.destruction.target.key_digest)
-                    })
+                    others
+                        .iter()
+                        .filter(|other| other.destruction.category == Key)
+                        .any(|other| pending.contains(&other.destruction.target.key_digest))
                 })
             }
         })

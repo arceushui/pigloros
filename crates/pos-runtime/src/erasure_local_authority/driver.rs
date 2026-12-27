@@ -16,9 +16,9 @@ use std::time::{Duration, Instant};
 
 use pos_core::{
     ErasureAcknowledgementOutcomeV1, ErasureAcknowledgementV1, ErasureHostErrorV1,
-    ErasureInventoryCategoryV1, ErasureLifecycleV1, ErasureOwnerCommandV1, ErasureOwnerResultV1,
-    ErasureReceiptInputV1, ErasureReceiptV1, ErasureReferenceV1, ErasureReplayClaimV1,
-    ErasureRetryAdmissionV1, ErasureStateTransitionV1,
+    ErasureLifecycleV1, ErasureOwnerCommandV1, ErasureOwnerResultV1, ErasureReceiptInputV1,
+    ErasureReceiptV1, ErasureReferenceV1, ErasureReplayClaimV1, ErasureRetryAdmissionV1,
+    ErasureStateTransitionV1,
 };
 
 use super::freeze::LOCAL_FREEZE_POSITION;
@@ -78,8 +78,8 @@ pub enum LocalErasureSweepV1 {
 /// The single-host erasure driver of one deployment.
 pub struct LocalErasureDriverV1 {
     signer: LocalErasureSignerV1,
-    /// The key commands whose key step was refused in the pass that
-    /// [`Self::advance`] is in the middle of.
+    /// The commands held back in the pass that [`Self::advance`] is in the
+    /// middle of.
     refused: Mutex<RefusedV1>,
     /// The purges tried for requests whose local replica a refused key step
     /// holds back. A restart purges once more.
@@ -99,7 +99,7 @@ enum PurgeV1 {
     Failed { pause: Duration, until: Instant },
 }
 
-/// The key commands of one pass whose key step was refused. Each try copies
+/// The commands of one pass that are held back. Each try of a key step copies
 /// and measures a whole key file, so a pass tries a command once.
 type RefusedV1 = BTreeSet<ErasureReferenceV1>;
 
@@ -298,12 +298,12 @@ impl LocalErasureDriverV1 {
         self.step_in(host, request, &mut RefusedV1::new())
     }
 
-    /// The refused key commands of the pass of [`Self::advance`].
+    /// The held commands of the pass of [`Self::advance`].
     fn refused(&self) -> std::sync::MutexGuard<'_, RefusedV1> {
         self.refused.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// [`Self::step`] in a pass that has refused the commands of `pass`.
+    /// [`Self::step`] in a pass that has held back the commands of `pass`.
     fn step_in(
         &self,
         host: &mut ErasureExecutionHostV1,
@@ -502,20 +502,20 @@ impl LocalErasureDriverV1 {
     }
 }
 
-/// Run `command`, unless it is a key command that `pass` has refused. A key
-/// command that is held back was refused, and `pass` keeps it.
+/// Run `command`, unless `pass` has held it back. A command that is held back
+/// is kept in `pass`: a refused key command, or one that waits for such a key.
 fn run_once(
     sender: &mut ErasureCommandSenderV1<'_>,
     command: &ErasureOwnerCommandV1,
     pass: &mut RefusedV1,
 ) -> Result<Option<ErasureOwnerResultV1>, ErasureHostErrorV1> {
-    let destruction = command.destruction;
-    if pass.contains(&destruction.command) {
+    let id = command.destruction.command;
+    if pass.contains(&id) {
         return Ok(None);
     }
     let outcome = LocalErasureExecutorV1::run(sender, command);
-    if outcome == Ok(None) && destruction.category == ErasureInventoryCategoryV1::Key {
-        pass.insert(destruction.command);
+    if outcome == Ok(None) {
+        pass.insert(id);
     }
     outcome
 }
