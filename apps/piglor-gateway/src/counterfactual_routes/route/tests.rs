@@ -24,11 +24,12 @@ use crate::{
         counterfactual::{host::scan_requests, records::FailureV1},
         decision_preview::tests::{actor, ACTOR, PRINCIPAL},
     },
+    host_timelines::actor_results_root,
     local_principal::{
         local_gateway, provision_on_host, LocalConsentGrantDraftV1, LocalPrincipalProvisionV1,
     },
     mode_profile::{
-        bind_gateway_mode_v1, test_binding, GatewayModeProfileIdV1, GatewayServeCompositionV1,
+        test_bind_vouched, test_binding, GatewayModeProfileIdV1, GatewayServeCompositionV1,
     },
     operation::ACTOR_ENTITY_HEADER,
     router,
@@ -445,14 +446,25 @@ async fn sqlite_gateway(directory: &tempfile::TempDir) -> TestResult<Gateway> {
     Ok(served.gateway)
 }
 
-/// A Memory store served with the five operations granted.
-fn memory_gateway() -> TestResult<Gateway> {
+/// The deterministic, live and replay profiles a Local client may name.
+const LOCAL_PROFILES: [&str; 3] = ["deterministic-local-v1", "live-local-v1", "replay-v1"];
+
+/// The deterministic, live and replay profiles an Air-Gapped client may name.
+const AIR_GAPPED_PROFILES: [&str; 3] = [
+    "deterministic-air-gapped-v1",
+    "live-air-gapped-v1",
+    "replay-v1",
+];
+
+/// A Memory store bound to `mode` and served with the five operations
+/// granted. The host predicates of the mode are vouched for.
+fn memory_gateway(mode: GatewayModeProfileIdV1) -> TestResult<Gateway> {
     let mut host = ErasureExecutionHostV1::open_verified_empty(
         StoreConfig::Memory,
         ErasureRecoveryLimitsV1::compiled_maximum(),
     )?;
-    let mode = bind_gateway_mode_v1(
-        GatewayModeProfileIdV1::Local,
+    let mode = test_bind_vouched(
+        mode,
         GatewayServeCompositionV1 {
             tcp_addr: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
             owntracks_owner_key: None,
@@ -483,18 +495,24 @@ async fn serve(gateway: &Gateway, local: bool) -> TestResult<CounterfactualWorke
         .map_err(|error| format!("{error:?}").into())
 }
 
-/// Post the two creates to the released routes, expecting `expected`, and
-/// read the three unknown claims.
+/// Post the two creates under each of `profiles` to the released routes,
+/// expecting `expected`, read the three unknown claims, and check that
+/// nothing was stored for the actor.
 async fn released_routes_answer(
     gateway: Gateway,
     local: bool,
+    profiles: &[&str],
     expected: (StatusCode, &str),
 ) -> TestResult {
     let worker = serve(&gateway, local).await?;
     let app = app(gateway.clone());
-    for (path, body) in creates()? {
-        let answered = send(&app, "POST", &path, Some("k"), Some(&body)).await?;
-        assert_eq!(summary(answered), refused(expected.0, expected.1), "{path}");
+    for (path, mut body) in creates()? {
+        for &profile in profiles {
+            body["profile_id"] = json!(profile);
+            let answered = send(&app, "POST", &path, Some("k"), Some(&body)).await?;
+            let refusal = refused(expected.0, expected.1);
+            assert_eq!(summary(answered), refusal, "{path} {profile}");
+        }
     }
     let not_found = refused(StatusCode::NOT_FOUND, "not-found-or-unavailable");
     for path in reads() {
@@ -508,6 +526,14 @@ async fn released_routes_answer(
     })
     .await?;
     assert_eq!(claims, 0);
+    let root = actor_results_root(actor()?.inner());
+    let recorded = on_host(&gateway, move |host| {
+        host.command_sender()
+            .and_then(|mut commands| commands.records_timeline(root))
+            .map_err(|error| format!("{error:?}"))
+    })
+    .await?;
+    assert!(!recorded);
     worker.stop().await;
     gateway.shutdown().await?;
     drop((gateway, app));
@@ -517,10 +543,24 @@ async fn released_routes_answer(
 /// The release composition installs no profile, so no create is admitted.
 #[tokio::test]
 async fn the_release_composition_refuses_every_create() -> TestResult {
+    use GatewayModeProfileIdV1::{AirGapped, Local};
     let incompatible = (StatusCode::CONFLICT, "incompatible-profile");
     let directory = tempfile::tempdir()?;
-    released_routes_answer(sqlite_gateway(&directory).await?, true, incompatible).await?;
-    released_routes_answer(memory_gateway()?, true, incompatible).await?;
+    released_routes_answer(
+        sqlite_gateway(&directory).await?,
+        true,
+        &LOCAL_PROFILES,
+        incompatible,
+    )
+    .await?;
+    released_routes_answer(memory_gateway(Local)?, true, &LOCAL_PROFILES, incompatible).await?;
+    released_routes_answer(
+        memory_gateway(AirGapped)?,
+        true,
+        &AIR_GAPPED_PROFILES,
+        incompatible,
+    )
+    .await?;
     Ok(())
 }
 
@@ -529,8 +569,20 @@ async fn the_release_composition_refuses_every_create() -> TestResult {
 async fn a_closed_composition_has_no_creates() -> TestResult {
     let unavailable = (StatusCode::SERVICE_UNAVAILABLE, "temporarily-unavailable");
     let directory = tempfile::tempdir()?;
-    released_routes_answer(sqlite_gateway(&directory).await?, false, unavailable).await?;
-    released_routes_answer(memory_gateway()?, false, unavailable).await?;
+    released_routes_answer(
+        sqlite_gateway(&directory).await?,
+        false,
+        &LOCAL_PROFILES,
+        unavailable,
+    )
+    .await?;
+    released_routes_answer(
+        memory_gateway(GatewayModeProfileIdV1::Local)?,
+        false,
+        &LOCAL_PROFILES,
+        unavailable,
+    )
+    .await?;
     Ok(())
 }
 

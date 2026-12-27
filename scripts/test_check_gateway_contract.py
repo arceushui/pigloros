@@ -829,6 +829,14 @@ class CheckGatewayContractTest(unittest.TestCase):
         body["generation"] = 2
         checker.check_examples(contract(), examples)
 
+    def test_a_degraded_member_counts_in_a_generation(self) -> None:
+        for name, ended in (("fork-degraded.json", 1), ("ensemble-degraded.json", 2)):
+            with self.subTest(name=name):
+                examples = checker.load_examples()
+                dict(examples)[name]["response"]["body"]["generation"] = ended
+                with self.assertRaisesRegex(checker.ContractError, f"1 plus the {ended} ended"):
+                    checker.check_examples(contract(), examples)
+
     def test_fork_ordinals_are_contiguous_in_examples(self) -> None:
         examples = checker.load_examples()
         for _, item in examples:

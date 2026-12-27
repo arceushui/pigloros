@@ -9159,7 +9159,8 @@
                   "enum": [
                     "complete",
                     "incomplete",
-                    "failed"
+                    "failed",
+                    "degraded"
                   ]
                 },
                 "reached_tick": {
@@ -11191,7 +11192,9 @@
           "/components/schemas/Ensemble/properties/forks/maxItems",
           "/components/schemas/EnsembleResult/properties/conditions/maxItems",
           "/components/schemas/EnsembleResult/properties/members/maxItems",
-          "/components/schemas/EnsemblePairedDifferences/properties/differences/maxItems"
+          "/components/schemas/EnsemblePairedDifferences/properties/differences/maxItems",
+          "/components/schemas/CreateEnsembleRequest/properties/conditions/items/properties/replicates/maximum",
+          "/components/schemas/CreateEnsembleRequest/properties/conditions/items/properties/min_complete/maximum"
         ]
       }
     },

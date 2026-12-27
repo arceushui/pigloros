@@ -323,10 +323,15 @@ const PROTECTED_ROUTES: &[(&str, &str)] = &[
     ("POST", "/v1/decision-previews"),
     ("GET", "/v1/decision-previews/{preview_id}"),
     ("POST", "/v1/decision-previews/{preview_id}/actions"),
+    #[cfg(target_os = "linux")]
     ("POST", "/v1/decision-previews/{preview_id}/forks"),
+    #[cfg(target_os = "linux")]
     ("GET", "/v1/forks/{fork_id}"),
+    #[cfg(target_os = "linux")]
     ("POST", "/v1/decision-previews/{preview_id}/ensembles"),
+    #[cfg(target_os = "linux")]
     ("GET", "/v1/ensembles/{ensemble_id}"),
+    #[cfg(target_os = "linux")]
     ("GET", "/v1/ensembles/{ensemble_id}/result"),
 ];
 
@@ -1591,6 +1596,7 @@ mod tests {
         );
         let body = [
             "fn protected_loopback_routes(state: &AppState) -> Router<AppState> {",
+            #[cfg(target_os = "linux")]
             "fn counterfactual_routes(routes: Router<AppState>) -> Router<AppState> {",
         ]
         .map(|signature| {

@@ -130,6 +130,13 @@ fn a_fork_body_outside_the_contract_is_malformed() {
         with(fork_body(), "/interventions/0/operation", json!("add")),
         added(fork_body(), "/interventions/0", "rationale", Value::Null),
         with(fork_body(), "/label", json!("x".repeat(129))),
+        with(fork_body(), "/label", json!("é".repeat(65))),
+        added(
+            fork_body(),
+            "/interventions/0",
+            "rationale",
+            json!("é".repeat(65)),
+        ),
         with(fork_body(), "/horizon_ticks", json!(70_000)),
         with(fork_body(), "/horizon_ticks", json!(0)),
         with(fork_body(), "/interventions", json!([])),
@@ -159,6 +166,11 @@ fn an_ensemble_body_outside_the_contract_is_malformed() {
             json!("no"),
         ),
         with(ensemble_body(), "/conditions/0/label", json!("")),
+        with(
+            ensemble_body(),
+            "/conditions/0/label",
+            json!("é".repeat(65)),
+        ),
     ];
     for body in bodies {
         assert_eq!(ensemble_request(PREVIEW, &body), Err(malformed()), "{body}");
@@ -181,6 +193,14 @@ fn a_measure_list_outside_the_contract_is_malformed() {
         with(measure("pos_x"), "/state_schema_id", json!(1)),
         with(measure("pos_x"), "/field", json!(1)),
         with(measure("pos_x"), "/entity_id", json!("no")),
+        with(measure("pos_x"), "/state_schema_id", json!("")),
+        with(measure("pos_x"), "/state_schema_id", json!("World.body")),
+        with(measure("pos_x"), "/state_schema_id", json!("world body")),
+        with(measure("pos_x"), "/state_schema_id", json!("a".repeat(257))),
+        measure(""),
+        measure("Pos_x"),
+        measure("pos:x"),
+        measure(&"a".repeat(129)),
     ];
     let lists = outside.into_iter().map(|item| json!([item])).chain([json!([
         measure("pos_x"),
@@ -199,9 +219,12 @@ fn what_no_run_does_yet_is_rejected() {
         .map(|index| measure(&format!("field_{index}")))
         .collect();
     let replicated = [
-        ("replicates", json!(3)),
-        ("reissue_content_mode", Value::Null),
+        ("replicates", json!(1)),
+        ("replicates", json!(16)),
+        ("reissue_content_mode", json!("recorded")),
+        ("reissue_content_mode", json!("fresh")),
         ("min_complete", json!(1)),
+        ("min_complete", json!(16)),
     ]
     .map(|(name, value)| {
         let body = added(ensemble_body(), "/conditions/1", name, value);
@@ -216,6 +239,26 @@ fn what_no_run_does_yet_is_rejected() {
             with(ensemble_body(), "/conditions/0/interventions", json!([])),
             "a condition needs an Intervention",
         ),
+        (
+            with(
+                ensemble_body(),
+                "/conditions",
+                json!([with(condition("ordinary"), "/interventions", json!([]))]),
+            ),
+            "a condition needs an Intervention",
+        ),
+        (
+            with(
+                ensemble_body(),
+                "/measures",
+                json!([with(
+                    measure("pos_x"),
+                    "/state_schema_id",
+                    json!(format!("a:b-c_d.{}", "9".repeat(248)))
+                )]),
+            ),
+            "measures are not computed yet",
+        ),
     ];
     for (body, detail) in replicated.into_iter().chain(others) {
         assert_eq!(
@@ -226,6 +269,47 @@ fn what_no_run_does_yet_is_rejected() {
     }
     let status = not_run_yet("x").status();
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[test]
+fn a_replication_member_outside_the_contract_is_malformed() {
+    let outside = [
+        ("replicates", Value::Null),
+        ("replicates", json!(0)),
+        ("replicates", json!(17)),
+        ("replicates", json!("3")),
+        ("min_complete", Value::Null),
+        ("min_complete", json!(0)),
+        ("min_complete", json!(17)),
+        ("reissue_content_mode", Value::Null),
+        ("reissue_content_mode", json!("stale")),
+        ("reissue_content_mode", json!({"fresh": null})),
+    ];
+    for (name, value) in outside {
+        let body = added(ensemble_body(), "/conditions/1", name, value);
+        assert_eq!(ensemble_request(PREVIEW, &body), Err(malformed()), "{body}");
+    }
+}
+
+/// A body that is both outside the contract and more than any run does yet is
+/// outside the contract.
+#[test]
+fn a_malformed_body_is_refused_before_the_interim_rule() {
+    let measured = with(ensemble_body(), "/measures", json!([measure("pos_x")]));
+    let unmoved = with(ensemble_body(), "/conditions/0/interventions", json!([]));
+    let bodies = [
+        added(measured.clone(), "/conditions/1", "replicates", Value::Null),
+        with(measured.clone(), "/conditions/1/label", json!("")),
+        with(measured, "/horizon_ticks", json!(0)),
+        with(unmoved.clone(), "/conditions/0/label", json!("")),
+        with(unmoved.clone(), "/parent_cut/seq", json!(0)),
+        with(unmoved, "/conditions/1/interventions/0/field", json!("A")),
+    ];
+    for body in bodies {
+        assert_eq!(ensemble_request(PREVIEW, &body), Err(malformed()), "{body}");
+    }
+    let huge = with(large(2_048), "/measures", json!([measure("pos_x")]));
+    assert_eq!(ensemble_request(PREVIEW, &huge), Err(oversized()));
 }
 
 #[test]
