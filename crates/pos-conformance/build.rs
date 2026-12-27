@@ -2615,7 +2615,8 @@ fn build() -> Result<(), Box<dyn Error>> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    build()
+    // Without the Draft fixtures nothing includes a generated file, and no target needs openat2.
+    std::env::var_os("CARGO_FEATURE_DRAFT_FIXTURES").map_or(Ok(()), |_| build())
 }
 
 #[path = "src/catalog_auxiliary.rs"]
