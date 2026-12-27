@@ -2040,6 +2040,15 @@ impl SqliteStore {
         self
     }
 
+    /// Open the containment gate without binding it, so that a fixture handle
+    /// keeps working after another connection writes the file.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn with_unbound_open_gate_for_test(mut self) -> Self {
+        self.erasure_gate = Some(Arc::new(ErasureContainmentGateV1::new_test_open()));
+        self
+    }
+
     fn configure_busy_timeout(conn: &Connection, busy_timeout: Duration) -> rusqlite::Result<()> {
         #[cfg(test)]
         if FAIL_BUSY_TIMEOUT.with(std::cell::Cell::get) {
@@ -5412,18 +5421,14 @@ impl GeographicReplayVerifier for SqliteStore {
 }
 
 impl SqliteStore {
-    /// Run a geographic write, or its preflight, inside the append fence of a
-    /// bound erasure gate. A store no host has bound has no gate to enforce.
+    /// Run a geographic write, or its preflight, inside the erasure gate's
+    /// append fence. A store no host has bound keeps a gate that refuses.
     fn with_geographic_fence<T>(
         &mut self,
         timeline: TimelineId,
-        mut effect: impl FnMut(&mut Self) -> Result<T, CoreError>,
+        effect: impl FnMut(&mut Self) -> Result<T, CoreError>,
     ) -> Result<T, CoreError> {
-        if self.erasure_gate_bound {
-            self.with_erasure_fence(timeline, ErasureProtectedOperationV1::Append, effect)
-        } else {
-            effect(self)
-        }
+        self.with_erasure_fence(timeline, ErasureProtectedOperationV1::Append, effect)
     }
 
     fn write_geo_location(

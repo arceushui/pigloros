@@ -500,6 +500,42 @@ fn sqlite_admission_refuses_a_frozen_timeline() {
     assert_a_frozen_timeline_takes_no_location(&mut SqliteStore::open_in_memory().test_ok());
 }
 
+/// A store no host has bound keeps the gate that refuses.
+fn assert_the_default_gate_refuses_a_location<S: GeoLocationAdmissionStore>(
+    store: &mut S,
+    timeline: TimelineId,
+    owner: EntityId,
+) {
+    assert!(matches!(
+        store.location_writer_head(timeline, owner).test_err(),
+        CoreError::ErasureContainmentUnavailable
+    ));
+    assert!(matches!(
+        store
+            .admit_geo_location(request(timeline, owner, ([4; 32], [5; 32])))
+            .test_err(),
+        CoreError::ErasureContainmentUnavailable
+    ));
+}
+
+#[test]
+fn memory_admission_refuses_a_store_with_its_default_gate() {
+    let mut store = MemoryStore::new();
+    let owner = EntityId::new();
+    let timeline = owned_timeline(&mut store, "default-gate", owner);
+    assert_the_default_gate_refuses_a_location(&mut store, timeline.id(), owner);
+}
+
+#[test]
+fn sqlite_admission_refuses_a_store_with_its_default_gate() {
+    let database = tempfile::NamedTempFile::new().test_ok();
+    let path = database.path().to_str().test_ok();
+    let owner = EntityId::new();
+    let timeline = owned_timeline_at(path, "default-gate", owner);
+    let mut store = SqliteStore::open(path).test_ok();
+    assert_the_default_gate_refuses_a_location(&mut store, timeline.id(), owner);
+}
+
 #[test]
 fn memory_admission_refuses_anyone_but_the_owner() {
     let mut store = MemoryStore::default();
@@ -539,7 +575,8 @@ fn sqlite_rejects_a_missing_fence_before_consulting_the_admission_clock() {
         ":memory:",
         Box::new(CountingFixedClock(Arc::clone(&called))),
     )
-    .test_ok();
+    .test_ok()
+    .with_unbound_open_gate_for_test();
     let timeline = store
         .create_timeline("missing-fence-before-clock")
         .test_ok();
@@ -728,7 +765,8 @@ fn memory_expired_geographic_dedup_allows_one_new_admission() {
     let mut store = MemoryStore::with_clock(Box::new(SequenceClock::new([
         WallTime::from_micros(1),
         WallTime::from_micros(APPEND_IDENTITY_RETENTION_MICROS.saturating_add(2)),
-    ])));
+    ])))
+    .with_unbound_open_gate_for_test();
     assert_expired_dedup_allows_one_new_admission(&mut store);
 }
 
@@ -749,7 +787,9 @@ fn sqlite_expired_geographic_dedup_allows_one_new_admission() {
 
 #[test]
 fn memory_replaced_geographic_fence_rejects_stale_epoch() {
-    assert_replaced_fence_rejects_stale_epoch(&mut MemoryStore::default());
+    assert_replaced_fence_rejects_stale_epoch(
+        &mut MemoryStore::default().with_unbound_open_gate_for_test(),
+    );
 }
 
 #[test]
@@ -759,7 +799,9 @@ fn sqlite_replaced_geographic_fence_rejects_stale_epoch() {
 
 #[test]
 fn memory_reconsent_fields_reject_stale_admission() {
-    assert_each_reconsent_field_rejects_stale_admission(&mut MemoryStore::default());
+    assert_each_reconsent_field_rejects_stale_admission(
+        &mut MemoryStore::default().with_unbound_open_gate_for_test(),
+    );
 }
 
 #[test]
@@ -775,7 +817,9 @@ fn sqlite_rejects_invalid_or_unreadable_geographic_dedup_records() {
     let path = database.path().to_str().test_ok();
     let entity = EntityId::new();
     let timeline = owned_timeline_at(path, "dedup-corruption", entity);
-    let mut store = SqliteStore::open(path).test_ok();
+    let mut store = SqliteStore::open(path)
+        .test_ok()
+        .with_unbound_open_gate_for_test();
     let admission = request(timeline.id(), entity, ([4; 32], [5; 32]));
     pair_state(&mut store, timeline.id(), entity, initial_admission_state());
     assert!(store
@@ -867,7 +911,9 @@ fn sqlite_rejects_a_preexisting_unlinked_geographic_marker_before_deduplication(
     let path = database.path().to_str().test_ok();
     let entity = EntityId::new();
     let timeline = owned_timeline_at(path, "unlinked-geographic-state", entity);
-    let mut store = SqliteStore::open(path).test_ok();
+    let mut store = SqliteStore::open(path)
+        .test_ok()
+        .with_unbound_open_gate_for_test();
     pair_state(&mut store, timeline.id(), entity, initial_admission_state());
     rusqlite::Connection::open(path)
         .test_ok()
@@ -892,7 +938,9 @@ fn sqlite_rejects_an_orphaned_geographic_snapshot_before_deduplication() {
     let path = database.path().to_str().test_ok();
     let entity = EntityId::new();
     let timeline = owned_timeline_at(path, "orphaned-geographic-snapshot", entity);
-    let mut store = SqliteStore::open(path).test_ok();
+    let mut store = SqliteStore::open(path)
+        .test_ok()
+        .with_unbound_open_gate_for_test();
     pair_state(&mut store, timeline.id(), entity, initial_admission_state());
     rusqlite::Connection::open(path)
         .test_ok()

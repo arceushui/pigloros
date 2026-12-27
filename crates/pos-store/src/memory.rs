@@ -779,6 +779,15 @@ impl MemoryStore {
         self
     }
 
+    /// Open the containment gate without binding it, for a fixture that
+    /// admits geographic evidence with no host.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn with_unbound_open_gate_for_test(mut self) -> Self {
+        self.erasure_gate = Some(Arc::new(ErasureContainmentGateV1::new_test_open()));
+        self
+    }
+
     /// Transfer a nonproduction fixture from its open test gate to a host.
     ///
     /// # Errors
@@ -4899,18 +4908,14 @@ impl MemoryStore {
             .and_then(|state| state.timeline.meta.owner)
     }
 
-    /// Run a geographic write, or its preflight, inside the append fence of a
-    /// bound erasure gate. A store no host has bound has no gate to enforce.
+    /// Run a geographic write, or its preflight, inside the erasure gate's
+    /// append fence. A store no host has bound keeps a gate that refuses.
     fn with_geographic_fence<T>(
         &mut self,
         timeline: TimelineId,
-        mut effect: impl FnMut(&mut Self) -> Result<T, CoreError>,
+        effect: impl FnMut(&mut Self) -> Result<T, CoreError>,
     ) -> Result<T, CoreError> {
-        if self.erasure_gate_bound {
-            self.with_erasure_fence(timeline, ErasureProtectedOperationV1::Append, effect)
-        } else {
-            effect(self)
-        }
+        self.with_erasure_fence(timeline, ErasureProtectedOperationV1::Append, effect)
     }
 
     fn write_geo_location(
@@ -10089,7 +10094,7 @@ mod tests {
             (1, false, 9),
             ([4; 32], [5; 32]),
         ));
-        let mut store = MemoryStore::default();
+        let mut store = MemoryStore::default().with_unbound_open_gate_for_test();
 
         assert!(store
             .pair_owntracks_enrollment(OwnTracksEnrollmentRequestV1::new(
@@ -10125,7 +10130,7 @@ mod tests {
 
     #[test]
     fn geographic_admission_keeps_private_sidecars_in_lockstep_with_timeline_lifecycle() {
-        let mut store = MemoryStore::default();
+        let mut store = MemoryStore::default().with_unbound_open_gate_for_test();
         let entity = EntityId::new();
         let timeline = timeline_owned_by(&mut store, "protected", entity);
         assert_missing_geo_fence_is_rejected(&mut store, timeline.id());
@@ -10249,7 +10254,7 @@ mod tests {
     }
 
     fn replay_fixture() -> ReplayFixture {
-        let mut store = MemoryStore::default();
+        let mut store = MemoryStore::default().with_unbound_open_gate_for_test();
         let entity = EntityId::new();
         let timeline = timeline_owned_by(&mut store, "replay-verifier", entity);
         pair_geographic_enrollment(

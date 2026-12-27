@@ -150,7 +150,9 @@ fn sqlite_replay_verifier_accepts_only_the_exact_durable_snapshot_link() {
     let path = database.path().to_str().test_ok();
     let entity = EntityId::new();
     let timeline = owned_timeline_at(path, "replay-verifier", entity);
-    let mut store = SqliteStore::open(path).test_ok();
+    let mut store = SqliteStore::open(path)
+        .test_ok()
+        .with_unbound_open_gate_for_test();
     pair(&mut store, timeline.id(), entity);
     let accepted = store
         .admit_geo_location(request(timeline.id(), entity, ([4; 32], [5; 32])))

@@ -673,7 +673,7 @@ fn sqlite_geo_cell_admission_refuses_anyone_but_the_owner() {
 
 #[test]
 fn memory_geo_cell_admission_is_atomic_and_replayable() {
-    run_atomic_contract(&mut MemoryStore::new());
+    run_atomic_contract(&mut MemoryStore::new().with_unbound_open_gate_for_test());
 }
 
 #[cfg(feature = "sqlite")]
@@ -708,7 +708,7 @@ where
 
 #[test]
 fn memory_geo_cell_response_loss_retry_returns_verified_duplicate() {
-    run_response_loss_recovery(&mut MemoryStore::new());
+    run_response_loss_recovery(&mut MemoryStore::new().with_unbound_open_gate_for_test());
 }
 
 #[cfg(feature = "sqlite")]
@@ -719,7 +719,7 @@ fn sqlite_geo_cell_response_loss_retry_returns_verified_duplicate() {
 
 #[test]
 fn memory_geo_cell_exclusive_admission_boundary_has_one_durable_event() {
-    let mut store = MemoryStore::new();
+    let mut store = MemoryStore::new().with_unbound_open_gate_for_test();
     let entity = EntityId::new();
     let timeline = owned_timeline(&mut store, "geo-cell-exclusive-boundary", entity);
     let first = request(timeline.id(), entity);
@@ -757,8 +757,12 @@ fn sqlite_geo_cell_identical_admissions_are_unique_across_store_handles() {
         .test_ok();
     drop(setup);
 
-    let mut left = SqliteStore::open(path).test_ok();
-    let mut right = SqliteStore::open(path).test_ok();
+    let mut left = SqliteStore::open(path)
+        .test_ok()
+        .with_unbound_open_gate_for_test();
+    let mut right = SqliteStore::open(path)
+        .test_ok()
+        .with_unbound_open_gate_for_test();
     let left_request = first.clone();
     let right_request = first;
     let (left_result, right_result) = std::thread::scope(|scope| {
@@ -823,7 +827,7 @@ impl AdmissionClock for ErrorClock {
 
 #[test]
 fn memory_geo_cell_admission_fail_closed_without_fence_or_clock() {
-    let mut store = MemoryStore::new();
+    let mut store = MemoryStore::new().with_unbound_open_gate_for_test();
     let timeline = store.create_timeline("geo-cell-errors").test_ok();
     let entity = EntityId::new();
     let initial_request = request(timeline.id(), entity);
@@ -843,7 +847,8 @@ fn memory_geo_cell_admission_fail_closed_without_fence_or_clock() {
         )
         .is_err());
 
-    let mut clock_error = MemoryStore::with_clock(Box::new(ErrorClock));
+    let mut clock_error =
+        MemoryStore::with_clock(Box::new(ErrorClock)).with_unbound_open_gate_for_test();
     let timeline = clock_error
         .create_timeline("geo-cell-clock-error")
         .test_ok();
@@ -862,7 +867,8 @@ fn memory_geo_cell_admission_fail_closed_without_fence_or_clock() {
 
     let mut overflow = MemoryStore::with_clock(Box::new(pos_core::FixedAdmissionClock(
         WallTime::from_micros(u64::MAX),
-    )));
+    )))
+    .with_unbound_open_gate_for_test();
     let entity = EntityId::new();
     let timeline = owned_timeline(&mut overflow, "geo-cell-expiry-overflow", entity);
     overflow
@@ -880,7 +886,8 @@ fn memory_geo_cell_admission_fail_closed_without_fence_or_clock() {
 
 #[test]
 fn memory_geo_cell_admission_returns_unknown_when_hash_verification_changes() {
-    let mut store = MemoryStore::with_hasher(Box::new(FlappingHasher::default()));
+    let mut store = MemoryStore::with_hasher(Box::new(FlappingHasher::default()))
+        .with_unbound_open_gate_for_test();
     let entity = EntityId::new();
     let timeline = owned_timeline(&mut store, "geo-cell-flapping-hasher", entity);
     store
@@ -903,7 +910,9 @@ fn sqlite_geo_cell_precommit_failure_rolls_back_everything() {
     let path = database.path().to_str().test_ok();
     let entity = EntityId::new();
     let timeline = owned_timeline_at(path, "geo-cell-rollback", entity);
-    let mut store = SqliteStore::open(path).test_ok();
+    let mut store = SqliteStore::open(path)
+        .test_ok()
+        .with_unbound_open_gate_for_test();
     let first = request(timeline.id(), entity);
     store
         .install_geo_cell_admission_fence(
@@ -942,7 +951,9 @@ fn sqlite_geo_cell_precommit_failure_rolls_back_everything() {
 #[cfg(feature = "sqlite")]
 #[test]
 fn sqlite_geo_cell_admission_fail_closed_without_fence_or_clock() {
-    let mut store = SqliteStore::open_in_memory().test_ok();
+    let mut store = SqliteStore::open_in_memory()
+        .test_ok()
+        .with_unbound_open_gate_for_test();
     let timeline = store.create_timeline("geo-cell-sqlite-errors").test_ok();
     let entity = EntityId::new();
     assert!(store.admit(request(timeline.id(), entity)).is_err());
@@ -961,7 +972,9 @@ fn sqlite_geo_cell_admission_fail_closed_without_fence_or_clock() {
         )
         .is_err());
 
-    let mut clock_error = SqliteStore::open_with_clock(":memory:", Box::new(ErrorClock)).test_ok();
+    let mut clock_error = SqliteStore::open_with_clock(":memory:", Box::new(ErrorClock))
+        .test_ok()
+        .with_unbound_open_gate_for_test();
     let timeline = clock_error
         .create_timeline("geo-cell-sqlite-clock-error")
         .test_ok();
@@ -984,7 +997,8 @@ fn sqlite_geo_cell_admission_fail_closed_without_fence_or_clock() {
             u64::MAX,
         ))),
     )
-    .test_ok();
+    .test_ok()
+    .with_unbound_open_gate_for_test();
     let timeline = overflow
         .create_timeline("geo-cell-sqlite-expiry-overflow")
         .test_ok();
@@ -1030,7 +1044,9 @@ fn sqlite_geo_cell_expired_dedup_is_removed_before_a_new_admission() {
     let path = database.path().to_str().test_ok();
     let entity = EntityId::new();
     let timeline = owned_timeline_at(path, "geo-cell-expired-dedup", entity);
-    let mut store = SqliteStore::open(path).test_ok();
+    let mut store = SqliteStore::open(path)
+        .test_ok()
+        .with_unbound_open_gate_for_test();
     let first = request(timeline.id(), entity);
     store
         .install_geo_cell_admission_fence(
@@ -1260,7 +1276,9 @@ fn sqlite_geo_cell_admission_rejects_a_resolved_consent_that_does_not_match_the_
     let path = database.path().to_str().test_ok();
     let entity = EntityId::new();
     let timeline = owned_timeline_at(path, "geo-cell-consent-mismatch", entity);
-    let mut store = SqliteStore::open(path).test_ok();
+    let mut store = SqliteStore::open(path)
+        .test_ok()
+        .with_unbound_open_gate_for_test();
     let fence = admission_fence(timeline.id(), entity, 13);
     store
         .set_geo_cell_admission_consent_record(alternate_consent_record(
@@ -1280,7 +1298,9 @@ fn assert_sqlite_geo_cell_trigger_rolls_back(trigger_name: &str, trigger_body: &
     let path = database.path().to_str().test_ok();
     let entity = EntityId::new();
     let timeline = owned_timeline_at(path, "geo-cell-trigger-rollback", entity);
-    let mut store = SqliteStore::open(path).test_ok();
+    let mut store = SqliteStore::open(path)
+        .test_ok()
+        .with_unbound_open_gate_for_test();
     let first = request(timeline.id(), entity);
     store
         .install_geo_cell_admission_fence(
@@ -1335,7 +1355,9 @@ where
     let path = database.path().to_str().test_ok();
     let entity = EntityId::new();
     let timeline = owned_timeline_at(path, "geo-cell-corruption", entity);
-    let mut store = SqliteStore::open(path).test_ok();
+    let mut store = SqliteStore::open(path)
+        .test_ok()
+        .with_unbound_open_gate_for_test();
     let first = request(timeline.id(), entity);
     store
         .install_geo_cell_admission_fence(
@@ -1838,7 +1860,9 @@ fn sqlite_geo_cell_admin_fails_closed_on_durable_write_errors() {
 fn sqlite_geo_cell_admission_reports_unavailable_when_writer_is_locked() {
     let database = tempfile::NamedTempFile::new().test_ok();
     let path = database.path().to_str().test_ok();
-    let mut store = SqliteStore::open_with_options(path, contended_store_options()).test_ok();
+    let mut store = SqliteStore::open_with_options(path, contended_store_options())
+        .test_ok()
+        .with_unbound_open_gate_for_test();
     let timeline = store.create_timeline("geo-cell-writer-lock").test_ok();
     let entity = EntityId::new();
     store
@@ -1866,7 +1890,9 @@ where
     let path = database.path().to_str().test_ok();
     let entity = EntityId::new();
     let timeline = owned_timeline_at(path, "geo-cell-new-admission-corruption", entity);
-    let mut store = SqliteStore::open(path).test_ok();
+    let mut store = SqliteStore::open(path)
+        .test_ok()
+        .with_unbound_open_gate_for_test();
     store
         .install_geo_cell_admission_fence(
             timeline.id(),
@@ -1935,7 +1961,9 @@ fn assert_sqlite_geo_cell_missing_table_fails_closed(table: &str) {
     let path = database.path().to_str().test_ok();
     let entity = EntityId::new();
     let timeline = owned_timeline_at(path, "geo-cell-missing-table", entity);
-    let mut store = SqliteStore::open(path).test_ok();
+    let mut store = SqliteStore::open(path)
+        .test_ok()
+        .with_unbound_open_gate_for_test();
     store
         .install_geo_cell_admission_fence(
             timeline.id(),
@@ -1973,7 +2001,9 @@ fn assert_sqlite_geo_cell_duplicate_missing_table_fails_closed(table: &str) {
     let path = database.path().to_str().test_ok();
     let entity = EntityId::new();
     let timeline = owned_timeline_at(path, "geo-cell-duplicate-missing-table", entity);
-    let mut store = SqliteStore::open(path).test_ok();
+    let mut store = SqliteStore::open(path)
+        .test_ok()
+        .with_unbound_open_gate_for_test();
     let first = request(timeline.id(), entity);
     store
         .install_geo_cell_admission_fence(
@@ -2016,7 +2046,9 @@ fn sqlite_geo_cell_replay_missing_sidecars_fail_closed() {
         let path = database.path().to_str().test_ok();
         let entity = EntityId::new();
         let timeline = owned_timeline_at(path, "geo-cell-replay-missing-table", entity);
-        let mut store = SqliteStore::open(path).test_ok();
+        let mut store = SqliteStore::open(path)
+            .test_ok()
+            .with_unbound_open_gate_for_test();
         let first = request(timeline.id(), entity);
         store
             .install_geo_cell_admission_fence(
@@ -2064,7 +2096,9 @@ fn sqlite_geo_cell_replay_missing_rows_fail_closed() {
         let path = database.path().to_str().test_ok();
         let entity = EntityId::new();
         let timeline = owned_timeline_at(path, "geo-cell-replay-missing-row", entity);
-        let mut store = SqliteStore::open(path).test_ok();
+        let mut store = SqliteStore::open(path)
+            .test_ok()
+            .with_unbound_open_gate_for_test();
         let first = request(timeline.id(), entity);
         store
             .install_geo_cell_admission_fence(
@@ -2115,7 +2149,9 @@ where
     let path = database.path().to_str().test_ok();
     let entity = EntityId::new();
     let timeline = owned_timeline_at(path, "geo-cell-replay-corruption", entity);
-    let mut store = SqliteStore::open(path).test_ok();
+    let mut store = SqliteStore::open(path)
+        .test_ok()
+        .with_unbound_open_gate_for_test();
     let first = request(timeline.id(), entity);
     store
         .install_geo_cell_admission_fence(
@@ -2403,7 +2439,9 @@ fn sqlite_geo_cell_replay_reaches_payload_and_snapshot_row_decode_errors() {
     let path = database.path().to_str().test_ok();
     let entity = EntityId::new();
     let timeline = owned_timeline_at(path, "geo-cell-replay-row-errors", entity);
-    let mut store = SqliteStore::open(path).test_ok();
+    let mut store = SqliteStore::open(path)
+        .test_ok()
+        .with_unbound_open_gate_for_test();
     store
         .install_geo_cell_admission_fence(
             timeline.id(),
