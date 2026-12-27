@@ -8,11 +8,12 @@ AGENTS.md):
   evidence; only ``cargo generate-lockfile`` (light, owner 2026-11-15) and
   ``cargo --version`` may run. The versioned pre-commit hook still runs its
   own Cargo checks, because the hook is not a Bash tool call.
-* Skipping hooks (``--no-verify``, ``git commit -n``, overriding
-  ``core.hooksPath``) and rewriting pushed history (force-push, ``+refspec``,
+* Skipping a hook (``--no-verify``, such as on ``git push``), overriding or
+  unsetting ``core.hooksPath`` and rewriting pushed history (force-push, ``+refspec``,
   ``--mirror``, ``git rebase``, ``git pull --rebase``, rebase-on-pull config,
   ``git commit --amend``) need the owner's approval, so the hook asks. Bring a
   branch up to date with ``git fetch origin && git merge origin/main``.
+  Only a commit or merge may skip: CI runs the pre-commit hook's checks.
 
 Commands are tokenized like a shell: words inside quotes, comments and quoted
 here-document bodies are arguments, not commands, so a commit message that
@@ -46,8 +47,9 @@ CARGO_REASON = (
     "locally; the .githooks/pre-commit hook runs fmt and clippy itself."
 )
 NO_VERIFY_REASON = (
-    "Skipping git hooks needs the owner's explicit approval for this one commit "
-    "(AGENTS.md 'Agent rules'). Fix what the hook reports instead."
+    "Skipping a hook (except on commit or merge) or overriding or unsetting "
+    "core.hooksPath needs the owner's approval (AGENTS.md 'Agent rules'). "
+    "Fix what the hook reports instead."
 )
 REWRITE_REASON = (
     "Rewriting pushed history needs the owner's approval (AGENTS.md 'Agent rules'). "
@@ -99,8 +101,8 @@ GIT_VALUE_OPTIONS: dict[str, set[str]] = {
                "--reedit-message", "-t", "--template", "--author", "--date",
                "--cleanup", "--fixup", "--squash", "--trailer", "-S", "--gpg-sign",
                "--pathspec-from-file"},
-    "merge": {"-m", "--message", "-F", "--file", "-s", "--strategy", "-X",
-              "--strategy-option", "--into-name", "--cleanup", "-S", "--gpg-sign"},
+    "config": {"-f", "--file", "--blob", "--type", "--default", "--comment",
+               "--value", "--url"},
     "push": {"--repo", "-o", "--push-option", "--receive-pack", "--exec"},
     "pull": {"-s", "--strategy", "-X", "--strategy-option", "--depth", "--upload-pack",
              "-j", "--jobs", "-o", "--server-option"},
@@ -109,6 +111,12 @@ GIT_VALUE_OPTIONS: dict[str, set[str]] = {
 }
 # Long options whose abbreviations git also accepts.
 NO_VERIFY_OPTIONS = {"--no-verify"}
+# Subcommands that may skip the pre-commit hook.
+NO_VERIFY_ALLOWED = {"commit", "merge"}
+CONFIG_REMOVALS = {"unset", "remove-section", "rename-section"}
+CONFIG_ACTIONS = CONFIG_REMOVALS | {"get", "set", "list", "edit"}
+CONFIG_REMOVAL_OPTIONS = {"--unset", "--unset-all", "--remove-section",
+                          "--rename-section"}
 FORCE_OPTIONS = {"--force", "--force-with-lease", "--mirror"}
 REBASE_CONFIG = re.compile(r"^(pull\.rebase|branch\..+\.rebase)$", re.IGNORECASE)
 REBASE_CONTROL = {"--abort", "--quit", "--continue", "--skip", "--edit-todo",
@@ -323,6 +331,8 @@ def check_words(words: list[str], depth: int = 0) -> Verdict:
         elif head in WRAPPERS:
             words = skip_options(words[1:], WRAPPERS[head])
             words = words[POSITIONAL_PREFIX.get(head, 0):]
+            while head == "env" and words and "=" in words[0]:
+                words = words[1:]
         elif head == "rustup" and len(words) > 2 and words[1] == "run":
             words = words[3:]
         else:
@@ -356,9 +366,10 @@ def abbreviates(word: str, options: set[str]) -> bool:
     return len(name) >= 4 and any(option.startswith(name) for option in options)
 
 
-def config_verdict(assignment: str) -> Verdict:
+def config_verdict(assignment: str, literal: bool = True) -> Verdict:
+    """Judge ``key=value``; with ``--config-env`` the value only names a variable."""
     key, _, value = assignment.partition("=")
-    if key.lower() == "core.hookspath":
+    if key.lower() == "core.hookspath" and not (literal and value == ".githooks"):
         return ASK, NO_VERIFY_REASON
     if REBASE_CONFIG.match(key) and value.lower() not in {"false", "0", "no", "off"}:
         return ASK, REWRITE_REASON
@@ -394,6 +405,22 @@ def parse_git_args(sub: str, rest: list[str]) -> tuple[list[str], set[str], list
     return long_flags, short, positionals
 
 
+def check_git_config(long_flags: list[str], positionals: list[str]) -> Verdict:
+    """Handle ``git config`` options and its ``set``/``unset`` subcommands."""
+    action = ""
+    if positionals and positionals[0] in CONFIG_ACTIONS:
+        action, positionals = positionals[0], positionals[1:]
+    if action in CONFIG_REMOVALS or any(
+        abbreviates(flag, CONFIG_REMOVAL_OPTIONS) for flag in long_flags
+    ):
+        if positionals and positionals[0].lower() in {"core", "core.hookspath"}:
+            return ASK, NO_VERIFY_REASON
+        return None
+    if len(positionals) >= 2:
+        return config_verdict(f"{positionals[0]}={positionals[1]}")
+    return None
+
+
 def check_git(args: list[str]) -> Verdict:
     while args and args[0].startswith("-"):
         option = args[0]
@@ -401,24 +428,22 @@ def check_git(args: list[str]) -> Verdict:
             if found := config_verdict(option[2:]):
                 return found
         elif option.startswith("--config-env="):
-            if found := config_verdict(option.split("=", 1)[1]):
+            if found := config_verdict(option.split("=", 1)[1], literal=False):
                 return found
         elif option in {"-c", "--config-env"} and len(args) > 1:
-            if found := config_verdict(args[1]):
+            if found := config_verdict(args[1], literal=option == "-c"):
                 return found
         args = args[2:] if option in GIT_GLOBAL_VALUE_OPTIONS else args[1:]
     if not args:
         return None
     sub, rest = args[0], args[1:]
     long_flags, short, positionals = parse_git_args(sub, rest)
-    if any(abbreviates(flag, NO_VERIFY_OPTIONS) for flag in long_flags) or (
-        sub == "commit" and "n" in short
+    if sub not in NO_VERIFY_ALLOWED and any(
+        abbreviates(flag, NO_VERIFY_OPTIONS) for flag in long_flags
     ):
         return ASK, NO_VERIFY_REASON
     if sub == "config":
-        if len(positionals) >= 2:
-            return config_verdict(f"{positionals[0]}={positionals[1]}")
-        return None
+        return check_git_config(long_flags, positionals)
     if sub == "rebase" and not REBASE_CONTROL & {flag.split("=")[0] for flag in long_flags}:
         return ASK, REWRITE_REASON
     if sub == "pull":

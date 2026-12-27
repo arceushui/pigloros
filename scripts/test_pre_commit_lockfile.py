@@ -23,8 +23,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 HOOK = ROOT / ".githooks" / "pre-commit"
-STALE_WORKSPACE = "pre-commit: Cargo.lock is stale"
-STALE_FUZZ = "pre-commit: fuzz/Cargo.lock is stale"
+STALE_WORKSPACE = "lockfiles: Cargo.lock is stale"
+STALE_FUZZ = "lockfiles: fuzz/Cargo.lock is stale"
 
 
 def manifest(name: str, dependencies: str, extra: str = "") -> str:
