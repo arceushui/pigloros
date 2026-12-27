@@ -189,6 +189,11 @@ impl Deployment {
             .map_or(&[], |(_, bytes)| bytes.as_slice())
     }
 
+    /// The exact bytes of the provisioned trust policy.
+    pub(crate) fn genesis(&self) -> &[u8] {
+        &self.genesis
+    }
+
     pub(crate) fn digest(&self, row: Row) -> [u8; 32] {
         *blake3::hash(self.bytes(row)).as_bytes()
     }
