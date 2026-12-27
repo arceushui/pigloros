@@ -73,12 +73,6 @@ impl Deployment {
     /// # Errors
     /// Returns an error when the fixture cannot be written.
     pub fn new(revoked: &[&str]) -> TestResult<Self> {
-        Self::valid_through(revoked, "9999-12-31T23:59:59Z")
-    }
-
-    /// # Errors
-    /// Returns an error when the fixture cannot be written.
-    pub fn valid_through(revoked: &[&str], valid_through: &str) -> TestResult<Self> {
         let draft = pos_conformance::draft_trust_policy_snapshot_bytes_v1()?;
         let mut snapshot = TrustPolicySnapshotV1::from_canonical_cbor(&draft)?;
         snapshot.trust_roots = vec![
@@ -86,7 +80,7 @@ impl Deployment {
             root(UNPREFIXED_ROOT, &unprefixed_root()),
         ];
         snapshot.revoked_key_ids = revoked.iter().map(|id| (*id).to_owned()).collect();
-        valid_through.clone_into(&mut snapshot.offline_valid_through);
+        "9999-12-31T23:59:59Z".clone_into(&mut snapshot.offline_valid_through);
         let message = snapshot.operator_signature_message_v1()?;
         snapshot.operator_signature = operator().sign(&message).to_bytes();
         let genesis = snapshot.to_canonical_cbor()?;

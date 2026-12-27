@@ -275,6 +275,7 @@ impl Cursor<'_> {
                     b"ConformanceTrapReproductionSigning" => {
                         KeyRoleV1::ConformanceTrapReproductionSigning
                     }
+                    b"ExportManifestSigning" => KeyRoleV1::ExportManifestSigning,
                     _ => return Err(Error::InvalidSnapshot),
                 };
                 context.materialize(1).map(|()| role)

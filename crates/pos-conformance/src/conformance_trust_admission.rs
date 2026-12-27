@@ -20,10 +20,11 @@ use crate::conformance_trust_policy::{
     ConformanceTrustPolicyContractErrorV1, ConformanceTrustPolicyV1,
 };
 use crate::trust_policy_snapshot::{
-    MinimumArtifactVersionV1, TrustPolicySnapshotContractErrorV1, TrustPolicySnapshotV1,
-    MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
+    MinimumArtifactVersionV1, TrustPolicyRootV1, TrustPolicySnapshotContractErrorV1,
+    TrustPolicySnapshotV1, MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
 };
 use ed25519_dalek::VerifyingKey;
+use pos_core::ERASURE_BUNDLE_ROOT_PREFIX_V1;
 use pos_crypto::dsse::key_id_v1;
 use std::borrow::Cow;
 use std::collections::btree_map::Entry;
@@ -838,6 +839,33 @@ pub fn trust_snapshot_single_root_v1(snapshot: &TrustPolicySnapshotV1) -> Option
     let [root] = snapshot.trust_roots.as_slice() else {
         return None;
     };
+    continuable_under(snapshot, root)
+}
+
+/// The key of the operator root of a deployment host's TPS1, when `trust-snapshot --previous` can
+/// continue the record.
+///
+/// Such a record has exactly one trust root outside `erasure-bundle/`, the operator root, beside
+/// any number of `erasure-bundle/` roots. `None` as for [`trust_snapshot_single_root_v1`]
+/// otherwise. A record with an `erasure-bundle/` root does not meet that rule, so no CTP1 binds it.
+#[must_use]
+pub fn trust_snapshot_host_operator_root_v1(snapshot: &TrustPolicySnapshotV1) -> Option<[u8; 32]> {
+    let mut operators = snapshot
+        .trust_roots
+        .iter()
+        .filter(|root| !root.key_id.starts_with(ERASURE_BUNDLE_ROOT_PREFIX_V1));
+    let (Some(root), None) = (operators.next(), operators.next()) else {
+        return None;
+    };
+    continuable_under(snapshot, root)
+}
+
+/// The key of `root`, when `snapshot` is epoch 1 exactly when it names no predecessor and `root`
+/// signs it.
+fn continuable_under(
+    snapshot: &TrustPolicySnapshotV1,
+    root: &TrustPolicyRootV1,
+) -> Option<[u8; 32]> {
     ((snapshot.epoch == 1) == snapshot.previous_snapshot_digest.is_none()
         && snapshot
             .verify_operator_signature_v1(&root.public_key, "deployment-operator")
