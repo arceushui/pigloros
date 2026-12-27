@@ -10,9 +10,12 @@ use crate::{
     FailurePolicyDossierItemV1, ReleaseFailurePolicyV1, ReviewedTreeFileV1,
     DETERMINISTIC_BUDGET_HARD_CAPS_V1,
 };
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{Deserializer, MapAccess, Visitor};
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::io::Read as _;
+use std::marker::PhantomData;
 use std::path::Path;
 
 /// Build environment variable naming the absolute input directory.
@@ -141,21 +144,47 @@ pub fn release_table_epf1_v1<'a>(
         .map(|tuple| tuple.epf1.as_ref())
 }
 
+/// A record that must be a JSON object: a derived record alone also accepts
+/// its fields as an unnamed list.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer
+            .deserialize_map(ObjectVisitor(PhantomData))
+            .map(Self)
+    }
+}
+
+struct ObjectVisitor<T>(PhantomData<T>);
+
+impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+    type Value = T;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+        T::deserialize(MapAccessDeserializer::new(map))
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
     source_tree_id: String,
-    local_anchor: ManifestAnchor,
-    air_gapped_anchor: ManifestAnchor,
-    failure_policy: ManifestDocument,
-    rows: Vec<ManifestRow>,
+    local_anchor: Object<ManifestAnchor>,
+    air_gapped_anchor: Object<ManifestAnchor>,
+    failure_policy: Object<ManifestDocument>,
+    rows: Vec<Object<ManifestRow>>,
 }
 
 impl Manifest {
     const fn anchor(&self, scope: DeploymentScopeV1) -> &ManifestAnchor {
         match scope {
-            DeploymentScopeV1::Local => &self.local_anchor,
-            DeploymentScopeV1::AirGapped => &self.air_gapped_anchor,
+            DeploymentScopeV1::Local => &self.local_anchor.0,
+            DeploymentScopeV1::AirGapped => &self.air_gapped_anchor.0,
         }
     }
 }
@@ -195,7 +224,7 @@ struct DossierBlock {
     signing_key_id: String,
     signing_root_version: u64,
     operator_public_key: String,
-    failure_policy: Option<DossierFailurePolicy>,
+    failure_policy: Option<Object<DossierFailurePolicy>>,
 }
 
 #[derive(Deserialize)]
@@ -284,7 +313,9 @@ fn read_manifest(directory: &Path) -> Result<Manifest, ReleaseTableErrorV1> {
         RELEASE_TABLE_MANIFEST_V1,
         MAX_RELEASE_TABLE_MANIFEST_BYTES_V1,
     )?;
-    serde_json::from_slice(&bytes).map_err(|error| ReleaseTableErrorV1::Manifest(error.to_string()))
+    serde_json::from_slice(&bytes)
+        .map(|Object(manifest)| manifest)
+        .map_err(|error| ReleaseTableErrorV1::Manifest(error.to_string()))
 }
 
 /// Read one row file and compute its digest; a stated digest must equal it.
@@ -343,6 +374,7 @@ fn parse_dossier(name: &str, bytes: &[u8]) -> Result<DossierBlock, ReleaseTableE
         .and_then(dossier_block)
         .ok_or_else(|| ReleaseTableErrorV1::DossierBlock(name.to_owned()))?;
     serde_json::from_str(&block)
+        .map(|Object(block)| block)
         .map_err(|error| ReleaseTableErrorV1::DossierFields(name.to_owned(), error.to_string()))
 }
 
@@ -398,7 +430,10 @@ fn load_row(
         read_hashed(directory, &row.dossier, row.dossier_blake3.as_deref())?;
     let block = parse_dossier(&row.dossier, &dossier)?;
     check_dossier(table_row, operator_public_key, &row.dossier, &block)?;
-    let failure_policy = block.failure_policy.map(parse_failure_item).transpose()?;
+    let failure_policy = block
+        .failure_policy
+        .map(|Object(item)| parse_failure_item(item))
+        .transpose()?;
     Ok(LoadedRow {
         table_row,
         failure_policy,
@@ -479,8 +514,8 @@ pub fn load_release_table_v1(
     let rows = manifest
         .rows
         .iter()
-        .map(|row| load_row(directory, &manifest, row))
+        .map(|Object(row)| load_row(directory, &manifest, row))
         .collect::<Result<Vec<_>, _>>()?;
-    check_table(directory, &manifest.failure_policy, &rows)?;
+    check_table(directory, &manifest.failure_policy.0, &rows)?;
     Ok(rows.into_iter().map(|row| row.tuple).collect())
 }

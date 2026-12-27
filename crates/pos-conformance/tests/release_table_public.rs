@@ -78,11 +78,19 @@ fn scope_key(scope: DeploymentScopeV1) -> String {
     }
 }
 
+/// A throwaway genesis digest, different per scope and from every key.
+const fn genesis(scope: DeploymentScopeV1) -> [u8; 32] {
+    match scope {
+        DeploymentScopeV1::Local => [0x33; 32],
+        DeploymentScopeV1::AirGapped => [0x44; 32],
+    }
+}
+
 fn anchor(scope: DeploymentScopeV1) -> Value {
     json!({
         "policy_id": format!("test-{}", scope_text(scope)),
         "operator_public_key": scope_key(scope),
-        "genesis_tps1_digest": "33".repeat(32),
+        "genesis_tps1_digest": hex_digest(&genesis(scope)),
     })
 }
 
@@ -250,7 +258,7 @@ fn a_valid_table_returns_the_exact_bytes_per_row() -> TestResult {
             hex_digest(&tuple.operator_public_key),
             scope_key(row.scope())
         );
-        assert_eq!(tuple.genesis_tps1_digest, [0x33; 32]);
+        assert_eq!(tuple.genesis_tps1_digest, genesis(row.scope()));
         assert_eq!(tuple.signing_key_id, "deployment-operator");
         assert_eq!(tuple.signing_root_version, 1);
         assert_eq!(tuple.deployment_tuple().epf1, epf1.as_slice());
@@ -591,6 +599,99 @@ fn the_manifest_and_block_refuse_unknown_fields() -> TestResult {
     table.blocks[index]["failure_policy"]["extra"] = json!(1);
     assert!(matches!(refusal(&table)?, Error::DossierFields(_, _)));
     Ok(())
+}
+
+/// What a list at a record position is told.
+const NOT_AN_OBJECT: &str = "expected a JSON object";
+
+#[test]
+fn a_record_given_as_an_unnamed_list_is_refused() -> TestResult {
+    let manifest_edits: [fn(&mut Value); 5] = [
+        |manifest: &mut Value| {
+            *manifest = json!([
+                manifest["source_tree_id"],
+                manifest["local_anchor"],
+                manifest["air_gapped_anchor"],
+                manifest["failure_policy"],
+                manifest["rows"],
+            ]);
+        },
+        |manifest: &mut Value| {
+            let anchor = &mut manifest["local_anchor"];
+            *anchor = json!([
+                anchor["policy_id"],
+                anchor["operator_public_key"],
+                anchor["genesis_tps1_digest"],
+            ]);
+        },
+        |manifest: &mut Value| {
+            let anchor = &mut manifest["air_gapped_anchor"];
+            *anchor = json!([
+                anchor["policy_id"],
+                anchor["operator_public_key"],
+                anchor["genesis_tps1_digest"],
+            ]);
+        },
+        |manifest: &mut Value| {
+            manifest["failure_policy"] = json!([DOCUMENT_NAME, DOCUMENT_PATH, "100644"]);
+        },
+        |manifest: &mut Value| {
+            let row = &mut manifest["rows"][0];
+            *row = json!([
+                row["profile_id"],
+                row["scope"],
+                row["epf1"],
+                row["dossier"],
+                null,
+                null,
+            ]);
+        },
+    ];
+    for edit in manifest_edits {
+        let mut table = Table::new();
+        edit(&mut table.manifest);
+        assert!(matches!(
+            refusal(&table)?,
+            Error::Manifest(message) if message.contains(NOT_AN_OBJECT)
+        ));
+    }
+    let block_edits: [fn(&mut Value); 2] = [
+        |block: &mut Value| {
+            *block = json!([
+                block["profile_id"],
+                block["scope"],
+                block["signing_key_id"],
+                block["signing_root_version"],
+                block["operator_public_key"],
+                block["failure_policy"],
+            ]);
+        },
+        |block: &mut Value| {
+            block["failure_policy"] = json!([DOCUMENT_PATH, BLOB_ID, DOCUMENT_DIGEST]);
+        },
+    ];
+    let index = row_index(Row::DeterministicLocal);
+    for edit in block_edits {
+        let mut table = Table::new();
+        edit(&mut table.blocks[index]);
+        assert!(matches!(
+            refusal(&table)?,
+            Error::DossierFields(name, message)
+                if name == file_name(Row::DeterministicLocal, "md")
+                    && message.contains(NOT_AN_OBJECT)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_repeated_field_of_a_nested_record_is_refused() -> TestResult {
+    let block = dossier_block(Row::LiveLocal).to_string();
+    let repeated = block.replacen('{', r#"{"scope":"local","#, 1);
+    assert_directory_refused(
+        with_first_dossier(dossier_text(&repeated).into_bytes()),
+        |error| matches!(error, Error::DossierFields(name, _) if *name == first_dossier()),
+    )
 }
 
 fn with_first_dossier(bytes: Vec<u8>) -> impl FnOnce(&Path) -> TestResult {

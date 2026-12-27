@@ -151,9 +151,12 @@ pub fn host_verified_execution_profile_bytes_v1(
 mod tests {
     use super::{
         draft_execution_profile_bytes_v1, host_verified_execution_profile_bytes_v1,
-        prohibited_text_material, VerifiedBytes, TOKEN_PREFIXES,
+        prohibited_text_material, VerifiedBytes, COMPILED_RELEASE_TABLE_V1, TOKEN_PREFIXES,
     };
-    use crate::{BundleContractErrorV1, DeploymentScopeV1};
+    use crate::{
+        load_release_table_v1, BundleContractErrorV1, DeploymentScopeV1, ReleaseTableErrorV1,
+    };
+    use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn token(prefix: &[u8], length: usize) -> Vec<u8> {
@@ -239,6 +242,17 @@ mod tests {
         ));
         assert!(!prohibited_text_material(b"-----BEGIN PUBLIC KEY-----"));
         assert!(!prohibited_text_material(b"PRIVATE KEY-----"));
+    }
+
+    /// The build validation script runs this with a release table input.
+    #[test]
+    fn the_compiled_release_table_is_the_build_input() -> Result<(), ReleaseTableErrorV1> {
+        let expected = option_env!("PIGLOROS_RELEASE_TABLE_DIR")
+            .map(|directory| load_release_table_v1(Path::new(directory)))
+            .transpose()?
+            .unwrap_or_default();
+        assert_eq!(COMPILED_RELEASE_TABLE_V1, expected.as_slice());
+        Ok(())
     }
 
     #[test]

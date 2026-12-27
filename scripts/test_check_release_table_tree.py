@@ -74,6 +74,11 @@ class ReleaseTableTree(unittest.TestCase):
             status = checker.main(arguments)
         return status, output.getvalue()
 
+    def use_path(self, path: str) -> None:
+        self.manifest["failure_policy"]["path"] = path
+        for profile_id in checker.DETERMINISTIC:
+            self.write_dossier(profile_id, {**self.item, "path": path})
+
     def assert_rejected(self, reason: str, commit: str = "HEAD") -> None:
         status, output = self.run_check(commit)
         self.assertEqual(status, 1, output)
@@ -105,16 +110,31 @@ class ReleaseTableTree(unittest.TestCase):
         self.assert_rejected("is not the manifest path")
 
     def test_absent_path_is_rejected(self) -> None:
-        self.manifest["failure_policy"]["path"] = "docs/absent.md"
-        for profile_id in checker.DETERMINISTIC:
-            self.write_dossier(profile_id, {**self.item, "path": "docs/absent.md"})
+        self.use_path("docs/absent.md")
         self.assert_rejected("no single entry")
 
     def test_directory_path_is_rejected(self) -> None:
-        self.manifest["failure_policy"]["path"] = "docs"
-        for profile_id in checker.DETERMINISTIC:
-            self.write_dossier(profile_id, {**self.item, "path": "docs"})
+        self.use_path("docs")
         self.assert_rejected("is not a regular file")
+
+    def test_directory_listing_is_not_the_file(self) -> None:
+        # ``docs/`` lists the one file, whose blob ID the dossiers name.
+        self.use_path("docs/")
+        self.assert_rejected("has no file at 'docs/'")
+
+    def test_pathspec_magic_is_a_literal_path(self) -> None:
+        for path in [":(glob)docs/*.md", f":(top){DOCUMENT_PATH}"]:
+            self.use_path(path)
+            self.assert_rejected("no single entry")
+
+    def test_replaced_blob_is_not_the_reviewed_file(self) -> None:
+        replacement = self.input / "replacement"
+        replacement.write_bytes(b"replaced\n")
+        replacement_id = git(self.repo, "hash-object", "-w", str(replacement))
+        git(self.repo, "replace", self.item["git_blob_id"], replacement_id)
+        self.assertEqual(self.run_check()[0], 0)
+        (self.input / DOCUMENT_NAME).write_bytes(b"replaced\n")
+        self.assert_rejected("is not the reviewed tree's file")
 
     def test_executable_file_is_rejected(self) -> None:
         git(self.repo, "update-index", "--chmod=+x", DOCUMENT_PATH)

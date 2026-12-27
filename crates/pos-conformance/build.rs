@@ -2686,7 +2686,7 @@ fn emit_release_table() -> Result<(), Box<dyn Error>> {
 
 fn main() -> Result<(), Box<dyn Error>> {
     // The release table is checked with or without the Draft fixtures. Without them
-    // nothing includes another generated file, and no target needs openat2.
+    // nothing includes a generated file, and no target needs openat2.
     emit_release_table()
         .and_then(|()| std::env::var_os("CARGO_FEATURE_DRAFT_FIXTURES").map_or(Ok(()), |_| build()))
 }

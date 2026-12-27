@@ -28,37 +28,29 @@ cp -- "${blake_inventory}" "${backup_root}/BLAKE3SUMS"
 cp -- "${sha_inventory}" "${backup_root}/SHA256SUMS"
 
 # The release table input, checked while the fixtures are unchanged. A test
-# writes a throwaway valid table, a build embeds exactly its bytes, and editing
-# one input file afterwards fails the next build in the same target directory.
+# writes a throwaway valid table, a second test compares the compiled table with
+# it, and editing one input file afterwards fails the next build.
+compiled_table_test="bundle_contract::tests::the_compiled_release_table_is_the_build_input"
 check_release_table() {
-  PIGLOROS_RELEASE_TABLE_DIR="${release_table}" CARGO_TARGET_DIR="${negative_target}" \
-    cargo check -p pos-conformance --locked >"${log}" 2>&1
+  PIGLOROS_RELEASE_TABLE_DIR="${release_table}" \
+    cargo test --locked -p pos-conformance --lib -- --color never --exact "${compiled_table_test}" \
+    >"${log}" 2>&1
 }
 
 PIGLOROS_TEST_RELEASE_TABLE_OUT="${release_table}" \
   cargo test --locked -p pos-conformance --test release_table_public \
   a_valid_table_returns_the_exact_bytes_per_row
 if ! check_release_table; then
-  echo "pos-conformance build rejected a valid release table" >&2
+  echo "pos-conformance did not compile in a valid release table" >&2
   cat "${log}" >&2
   exit 1
 fi
-embedded_row="$(find "${negative_target}" -path '*/out/release_table_0.epf1' | head -n 1)"
-[[ -n "${embedded_row}" ]] || {
-  echo "pos-conformance build does not embed the release table" >&2
+# A filter that matches no test also succeeds.
+grep -Fq "test ${compiled_table_test} ... ok" "${log}" || {
+  echo "the compiled release table test did not run" >&2
+  cat "${log}" >&2
   exit 1
 }
-row_index=0
-for row in live-local-v1.local live-air-gapped-v1.air-gapped replay-v1.local \
-  replay-v1.air-gapped deterministic-local-v1.local \
-  deterministic-air-gapped-v1.air-gapped; do
-  cmp -- "$(dirname "${embedded_row}")/release_table_${row_index}.epf1" \
-    "${release_table}/${row}.epf1" || {
-    echo "pos-conformance embedded release table bytes differ from the input: ${row}" >&2
-    exit 1
-  }
-  row_index=$((row_index + 1))
-done
 sed -i 's/"signing_root_version":1/"signing_root_version":2/' \
   "${release_table}/live-local-v1.local.md"
 if check_release_table; then
