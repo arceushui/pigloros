@@ -15,6 +15,7 @@
 
 use std::{
     borrow::Cow,
+    cell::Cell,
     collections::{btree_map::Entry, BTreeMap, BTreeSet, HashMap, HashSet},
 };
 
@@ -23,12 +24,12 @@ use pos_conformance::counterfactual::{
     InterventionV1,
 };
 use pos_core::{
-    factual_artifact_digest, factual_event_schema_id, factual_output_content_digest,
+    factual_artifact_digest, factual_event_schema_id, factual_output_content_digest, CoreError,
     CounterfactualDependencyReadPortV1, CounterfactualStoreErrorV1, CounterfactualStorePortV1,
     DependencyNodeCoordinateV1, DependencyNodeRecordV1, DependencyPageCursorV1,
     DependencyPageRequestV1, DependencyPageV1, DependencyReadScopeV1, EntityId, Event, EventId,
     FactualNodeKeyV1, FactualPrefixReadPortV1, ForkGenerationV1, Hash, Kind,
-    RecordedDependencyClassV1, Seq, MAX_DEPENDENCY_PAGE_ROWS_V1,
+    RecordedDependencyClassV1, Seq, TimelineId, MAX_DEPENDENCY_PAGE_ROWS_V1,
 };
 
 use super::carry::next_page;
@@ -81,6 +82,46 @@ pub enum CounterfactualEvidenceErrorV1 {
     /// The read has not finished, or one of its steps failed.
     #[error("counterfactual evidence read is not complete")]
     Incomplete,
+    /// The store refused a chunk read because the Fork's content is erased.
+    #[error("counterfactual Fork content is erased")]
+    Erased,
+}
+
+/// How a refused chunk read is reported: erased, retryable or corrupt.
+///
+/// A store failure carries only its text, so it is not told from damage and
+/// reads as damage, like a payload over the chunk's byte limit.
+const fn read_failure(error: &CoreError) -> CounterfactualEvidenceErrorV1 {
+    let refused = match error {
+        CoreError::ErasureAccessFrozen => return CounterfactualEvidenceErrorV1::Erased,
+        CoreError::StoreBusy
+        | CoreError::ReadTimeTooLarge { .. }
+        | CoreError::ModeBindingStale
+        | CoreError::ErasureContainmentUnavailable
+        | CoreError::ConsentAuthority(_) => CounterfactualStoreErrorV1::StorageFailure,
+        _ => CounterfactualStoreErrorV1::CorruptState,
+    };
+    CounterfactualEvidenceErrorV1::Read(CounterfactualSuffixErrorV1::Store(refused))
+}
+
+/// Read one page of the Fork's Events, keeping why the store refused it.
+fn read_chunk<P: ?Sized + CounterfactualEventReadPortV1>(
+    ports: &P,
+    fork: TimelineId,
+    from: u64,
+    to: u64,
+) -> Result<Vec<Event>, CounterfactualEvidenceErrorV1> {
+    let refused = Cell::new(None);
+    read_event_page(
+        |range| {
+            let page = ports.read_bounded(fork, range, PAGE_BOUNDS);
+            refused.set(page.as_ref().err().map(read_failure));
+            page
+        },
+        from,
+        to,
+    )
+    .map_err(|error| refused.take().unwrap_or_else(|| error.into()))
 }
 
 /// One Intervention, as the change it assigns.
@@ -433,11 +474,7 @@ impl<'a> ForkEvidenceReadV1<'a> {
         let fork = self.generation.fork;
         let from = self.next_seq;
         let to = page_end(from, self.head);
-        let page = read_event_page(
-            |range| ports.read_bounded(fork, range, PAGE_BOUNDS),
-            from,
-            to,
-        )?;
+        let page = read_chunk(ports, fork, from, to)?;
         // A step always moves on, so no read is ever repeated.
         self.next_seq = from.saturating_add(page.len().max(1) as u64);
         for event in page {
@@ -590,9 +627,7 @@ impl<'a> ForkEvidenceReadV1<'a> {
     ) -> Result<PhaseV1, CounterfactualEvidenceErrorV1> {
         let found = ports
             .nodes_by_digest(self.generation.fork, &digests)
-            .or(Err(CounterfactualSuffixErrorV1::Store(
-                CounterfactualStoreErrorV1::StorageFailure,
-            )))?;
+            .map_err(|error| read_failure(&error))?;
         for (digest, bound) in digests.into_iter().zip(found) {
             match bound {
                 Some((node, Some(seq))) => {
@@ -619,11 +654,7 @@ impl<'a> ForkEvidenceReadV1<'a> {
         let from = first.map_or(0, Seq::as_u64);
         let last = pending.events.keys().next_back().copied();
         let last = last.map_or(0, Seq::as_u64);
-        let page = read_event_page(
-            |range| ports.read_bounded(fork, range, PAGE_BOUNDS),
-            from,
-            page_end(from, last),
-        )?;
+        let page = read_chunk(ports, fork, from, page_end(from, last))?;
         // At least the first pending `Seq` is done with, whatever was read.
         let next = Seq::from_u64(from.saturating_add(page.len().max(1) as u64));
         let later = pending.events.split_off(&next);

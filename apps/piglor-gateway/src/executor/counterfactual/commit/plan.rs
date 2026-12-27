@@ -289,7 +289,8 @@ impl MemberPlanner<'_> {
         }
     }
 
-    fn interventions(
+    /// The INT1 Interventions of member `member`.
+    pub(in crate::executor::counterfactual) fn interventions(
         &self,
         member: u8,
         requested: &[InterventionRequestV1],
@@ -306,7 +307,9 @@ impl MemberPlanner<'_> {
         derive_interventions_v1(&self.origin(member), &resolved).map_err(internal)
     }
 
-    fn plan(
+    /// The plan of member `member` over its Interventions; a request or room
+    /// cause is [`CommitErrorV1::Rejected`], a binding one `Internal`.
+    pub(in crate::executor::counterfactual) fn plan(
         &self,
         member: u8,
         interventions: Vec<InterventionV1>,

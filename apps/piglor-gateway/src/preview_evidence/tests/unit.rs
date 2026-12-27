@@ -17,7 +17,7 @@ use super::super::{
         after_reaction, from_entry, knowledge_cursor, reaction_cursor, BoundV1, PinsV1,
         ReactionPositionV1,
     },
-    fork_failure, lending_failure,
+    fork_failure, frontier_failure, lending_failure,
     provenance::{evidence_digest, generations_digest, ForkLineV1},
     read::society_of,
     rebuild_failure,
@@ -28,7 +28,13 @@ use super::lab::{room_input, society_registry, TestResult};
 use crate::{
     counterfactual_routes::CounterfactualErrorV1,
     executor::counterfactual::{
-        commit::InterventionValuesErrorV1, plan_rebuild::ResumeRefusalV1, worker::ClaimEndV1,
+        claim_run::WriteRefusalV1,
+        commit::InterventionValuesErrorV1,
+        plan_rebuild::{
+            evidence_plan::{host_refusal, store_refusal},
+            ResumeRefusalV1,
+        },
+        worker::ClaimEndV1,
     },
 };
 
@@ -66,6 +72,26 @@ fn a_failed_fork_read_names_its_limit_or_stale_generation() {
     assert_eq!(refusal(&read), "unavailable");
     let mismatch = fork_failure(CounterfactualEvidenceErrorV1::Mismatch);
     assert_eq!(refusal(&mismatch), "internal");
+    let erased = fork_failure(CounterfactualEvidenceErrorV1::Erased);
+    assert_eq!(refusal(&erased), "deleted");
+}
+
+#[test]
+fn a_refused_frontier_read_is_erased_stale_damaged_or_retryable() {
+    use CounterfactualStoreErrorV1 as Store;
+    let cases = [
+        (store_refusal(Store::CorruptState), "internal"),
+        (store_refusal(Store::InvalidArtifactReuse), "internal"),
+        (store_refusal(Store::ForkNotFound), "internal"),
+        (store_refusal(Store::MixedForkGeneration), "fork-changed"),
+        (store_refusal(Store::StorageFailure), "unavailable"),
+        (host_refusal(WriteRefusalV1::Erased), "deleted"),
+        (host_refusal(WriteRefusalV1::Stale), "unavailable"),
+        (host_refusal(WriteRefusalV1::Refused), "unavailable"),
+    ];
+    for (refused, expected) in cases {
+        assert_eq!(refusal(&frontier_failure(refused)), expected);
+    }
 }
 
 #[test]

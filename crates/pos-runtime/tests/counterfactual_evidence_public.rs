@@ -1247,6 +1247,9 @@ enum Fault {
     AlteredPayload,
     OutputTurnedIntoCheckpoint,
     FailedEventRead,
+    BusyEventRead,
+    FrozenEventRead,
+    OversizedEventRead,
     HiddenStepNodes,
     HiddenLastOutput,
     FailedNodeRead,
@@ -1299,6 +1302,9 @@ impl<B: Backend> CounterfactualEventReadPortV1 for Faulty<'_, B> {
         let mut events = EventStore::read_bounded(self.store, timeline, range, bounds)?;
         match self.fault {
             Fault::FailedEventRead => return Err(injected()),
+            Fault::BusyEventRead => return Err(CoreError::StoreBusy),
+            Fault::FrozenEventRead => return Err(CoreError::ErasureAccessFrozen),
+            Fault::OversizedEventRead => return Err(CoreError::ReadBytesTooLarge { size: 1 }),
             Fault::EmptyEventRead => events.clear(),
             // Only the read of the prefix Event starts at the root's Event.
             Fault::FailedPrefixEventRead if range.from == Seq::from_u64(1) => {
@@ -1515,10 +1521,17 @@ fn a_disagreement_is_an_error<B: Backend>() -> TestResult {
     let storage = EvidenceError::Read(CounterfactualSuffixErrorV1::Store(
         CounterfactualStoreErrorV1::StorageFailure,
     ));
+    // A store failure carries only text, so it reads as damage.
+    let damaged = EvidenceError::Read(CounterfactualSuffixErrorV1::Store(
+        CounterfactualStoreErrorV1::CorruptState,
+    ));
     let cases = [
         (Fault::AlteredPayload, EvidenceError::Mismatch),
         (Fault::OutputTurnedIntoCheckpoint, EvidenceError::Mismatch),
-        (Fault::FailedEventRead, storage),
+        (Fault::FailedEventRead, damaged),
+        (Fault::BusyEventRead, storage),
+        (Fault::FrozenEventRead, EvidenceError::Erased),
+        (Fault::OversizedEventRead, damaged),
         (
             Fault::EmptyEventRead,
             EvidenceError::Read(CounterfactualSuffixErrorV1::RecoveryMismatch),
@@ -1526,9 +1539,9 @@ fn a_disagreement_is_an_error<B: Backend>() -> TestResult {
         (Fault::HiddenStepNodes, EvidenceError::Mismatch),
         (Fault::HiddenLastOutput, EvidenceError::Mismatch),
         (Fault::FailedNodeRead, storage),
-        (Fault::FailedPrefixRead, storage),
+        (Fault::FailedPrefixRead, damaged),
         (Fault::ForgottenPrefix, EvidenceError::Mismatch),
-        (Fault::FailedPrefixEventRead, storage),
+        (Fault::FailedPrefixEventRead, damaged),
         (Fault::ForeignStepOwner, EvidenceError::Mismatch),
         (Fault::UnnamedStep, EvidenceError::Mismatch),
         (Fault::ForeignSchema, EvidenceError::Mismatch),

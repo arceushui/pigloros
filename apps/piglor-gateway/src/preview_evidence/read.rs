@@ -24,7 +24,7 @@ use ulid::Ulid;
 
 use super::{
     cursor::{after_reaction, from_entry, BoundV1, CursorV1, PinsV1, ReactionPositionV1},
-    fork_failure, lending_failure,
+    fork_failure, frontier_failure, lending_failure,
     provenance::{evidence_digest, generations_digest, ForkLineV1},
     rebuild_failure,
     render::{hex, knowledge_json, page_of, reaction_json, resource_json, FixedV1},
@@ -848,11 +848,12 @@ impl Gateway {
                         generation: fork.generation,
                     };
                     evidence_frontier(host, claim, at)
+                        .map_err(frontier_failure)
                         .and_then(|frontier| {
                             evidence_member_plan(host, claim, fork.ordinal, &frontier, &installed)
+                                .map_err(rebuild_failure)
                         })
                         .map(|plan| plan.map(|plan| (fork, plan)))
-                        .map_err(rebuild_failure)
                 })
                 .collect::<Result<Option<Vec<_>>, _>>()
                 .map(|forks| forks.map(|forks| CheckedV1 { composition, forks }))

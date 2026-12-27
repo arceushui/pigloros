@@ -1,8 +1,15 @@
 //! The pages of one read, and the cursors of a read that no longer holds.
 
 use axum::{http::StatusCode, Router};
-use pos_core::ErasureProtectedOperationV1;
-use rusqlite::Connection;
+use pos_core::{
+    counterfactual_store::test_fixtures::{
+        draft, hash_field, id_field, invalidation_frame, invalidation_middle, uint,
+    },
+    CounterfactualInvalidationCommandV1, CounterfactualInvalidationInputV1,
+    CounterfactualInvalidationOutcomeV1, CounterfactualStoreErrorV1, ForkGenerationV1, Hash,
+    PipelineDraftBatchV1, RecomputationFrontierBytesV1, SuffixInvalidationBytesV1,
+};
+use pos_runtime::CounterfactualHostPortsV1;
 use serde_json::Value;
 
 use super::lab::{
@@ -83,33 +90,66 @@ async fn assert_cursors(app: &Router, uri: &str) -> TestResult {
     Ok(())
 }
 
-/// Change the lab's store as another process would, and let its host take the
-/// change.
-async fn write(lab: &LabV1, statement: &str, parameters: &[&str]) -> TestResult {
-    let store = Connection::open(lab.path()?)?;
-    let changed = store.execute(statement, rusqlite::params_from_iter(parameters))?;
-    assert_eq!(changed, 1, "{statement}");
-    drop(store);
-    // The host reads nothing over a store that another connection changed
-    // until its next protected effect, which takes the new baseline.
-    let parent = lab.parent;
-    on_host(&lab.gateway, move |host| {
-        host.command_sender()
-            .and_then(|mut commands| {
-                let read = ErasureProtectedOperationV1::Read;
-                commands.with_protected_effect_fence(parent, read, &mut |_| {})
-            })
+/// Raise the redaction generation through the store the lab serves.
+pub(super) async fn redact(lab: &LabV1) -> TestResult {
+    on_host(&lab.gateway, |host| {
+        host.raise_redaction_generation_for_test()
             .map_err(|error| format!("{error:?}"))
     })
     .await
 }
 
-/// Raise the redaction generation of the lab's store.
-pub(super) async fn redact(lab: &LabV1) -> TestResult {
-    let statement = "INSERT INTO erasure_redaction_generation (singleton, generation)
-         VALUES (1, 1)
-         ON CONFLICT (singleton) DO UPDATE SET generation = generation + 1";
-    write(lab, statement, &[]).await
+/// Commit the generation after `at` through the store the lab serves, under
+/// the records of `at`.
+fn recommit(ports: &mut dyn CounterfactualHostPortsV1, at: ForkGenerationV1) -> Result<(), String> {
+    let told = |error: CounterfactualStoreErrorV1| format!("{error:?}");
+    let basis = ports.current_counterfactual_basis(at.fork).map_err(told)?;
+    let receipt = ports.committed_generation_receipt(at).map_err(told)?;
+    let digest = receipt.ok_or("no receipt")?.frontier_digest();
+    let bytes = ports.read_generation_artifact(at, digest).map_err(told)?;
+    let bytes = bytes.ok_or("no frontier")?;
+    let frontier = RecomputationFrontierBytesV1::try_from_canonical(bytes).map_err(told)?;
+    let fork = at.fork.inner().to_bytes();
+    let head = basis.fork_logical_head;
+    let tick = 100;
+    let fields = [
+        id_field([1; 16]),
+        hash_field(frontier.plan_digest()),
+        id_field(fork),
+        uint(at.generation),
+        uint(at.generation.saturating_add(1)),
+        hash_field(frontier.digest()),
+        invalidation_middle(),
+        vec![0x83],
+        id_field(fork),
+        uint(head.as_u64()),
+        uint(tick),
+    ]
+    .concat();
+    let invalidation =
+        SuffixInvalidationBytesV1::try_from_canonical(invalidation_frame(&fields, 0))
+            .map_err(told)?;
+    let drafts =
+        PipelineDraftBatchV1::try_new(vec![draft(1)]).map_err(|error| format!("{error:?}"))?;
+    let command = CounterfactualInvalidationCommandV1::try_new(CounterfactualInvalidationInputV1 {
+        fork: at.fork,
+        fork_logical_head: head,
+        trust_epoch: basis.facts.trust_epoch,
+        revocation_epoch: basis.facts.revocation_epoch,
+        erasure_epoch: basis.facts.erasure_epoch,
+        frontier,
+        invalidation,
+        invalid_artifacts: Vec::new(),
+        evictions: Vec::new(),
+        first_tick: tick,
+        first_tick_drafts: drafts,
+        declared_observation_digest: Hash::from_bytes([9; 32]),
+    })
+    .map_err(told)?;
+    match ports.commit_counterfactual_invalidation(&command) {
+        Ok(CounterfactualInvalidationOutcomeV1::Committed(_)) => Ok(()),
+        other => Err(format!("{other:?}")),
+    }
 }
 
 #[tokio::test]
@@ -135,10 +175,20 @@ async fn a_fork_that_has_a_later_generation_is_a_mixed_generation() -> TestResul
     let lab = lab(PlanV1::default()).await?;
     let first = lab.read(&lab.uri()).await?;
     let next = first["next_cursor"].as_str().ok_or("a reaction cursor")?;
-    let fork = fork_timeline(&lab, 1)?.to_string();
-    let statement = "UPDATE counterfactual_forks SET generation = generation + 1
-         WHERE fork_id = ?1";
-    write(&lab, statement, &[&fork]).await?;
+    let at = ForkGenerationV1 {
+        fork: fork_timeline(&lab, 1)?,
+        generation: first["forks"][1]["fork_generation"]
+            .as_u64()
+            .ok_or("the second Fork has a generation")?,
+    };
+    on_host(&lab.gateway, move |host| {
+        host.command_sender()
+            .and_then(|mut commands| {
+                commands.with_counterfactual_store(at.fork, |ports| recommit(ports, at))
+            })
+            .map_err(|error| format!("{error:?}"))?
+    })
+    .await?;
     let stale = refused(StatusCode::CONFLICT, "mixed-fork-generation", false);
     for uri in [format!("{}&cursor={next}", lab.uri()), lab.uri()] {
         assert_eq!(refusal_on(&lab.app, &uri).await?, stale, "{uri}");

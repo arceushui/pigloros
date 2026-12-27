@@ -28,8 +28,10 @@ use crate::{
     counterfactual_routes::CounterfactualErrorV1,
     decision_preview::DecisionPreviewErrorV1,
     executor::counterfactual::{
-        commit::InterventionValuesErrorV1, plan_rebuild::ResumeRefusalV1,
-        read_models::CounterfactualReadErrorV1, worker::ClaimEndV1,
+        commit::InterventionValuesErrorV1,
+        plan_rebuild::{evidence_plan::FrontierRefusalV1, ResumeRefusalV1},
+        read_models::CounterfactualReadErrorV1,
+        worker::ClaimEndV1,
     },
     GatewayError,
 };
@@ -166,6 +168,7 @@ fn lending_failure(error: ErasureHostErrorV1) -> EvidenceErrorV1 {
 fn fork_failure(error: CounterfactualEvidenceErrorV1) -> EvidenceErrorV1 {
     match error {
         CounterfactualEvidenceErrorV1::DeclaredInputLimit => EvidenceErrorV1::ReadLimit,
+        CounterfactualEvidenceErrorV1::Erased => CounterfactualErrorV1::Deleted.into(),
         CounterfactualEvidenceErrorV1::Read(CounterfactualSuffixErrorV1::Store(
             CounterfactualStoreErrorV1::MixedForkGeneration,
         )) => EvidenceErrorV1::ForkChanged,
@@ -173,6 +176,16 @@ fn fork_failure(error: CounterfactualEvidenceErrorV1) -> EvidenceErrorV1 {
             CounterfactualStoreErrorV1::StorageFailure,
         )) => CounterfactualErrorV1::Unavailable.into(),
         _ => CounterfactualErrorV1::Internal.into(),
+    }
+}
+
+/// How a refused read of a generation's frontier is answered.
+fn frontier_failure(refusal: FrontierRefusalV1) -> EvidenceErrorV1 {
+    match refusal {
+        FrontierRefusalV1::Erased => CounterfactualErrorV1::Deleted.into(),
+        FrontierRefusalV1::Changed => EvidenceErrorV1::ForkChanged,
+        FrontierRefusalV1::Corrupt => CounterfactualErrorV1::Internal.into(),
+        FrontierRefusalV1::Unavailable => CounterfactualErrorV1::Unavailable.into(),
     }
 }
 
