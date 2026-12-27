@@ -317,10 +317,7 @@ impl<'a> ForkEvidenceReadV1<'a> {
         self.phase = match std::mem::replace(&mut self.phase, PhaseV1::Failed) {
             PhaseV1::Events => self.read_events(ports)?,
             PhaseV1::Nodes(after) => self.read_nodes(ports, after)?,
-            PhaseV1::Named(pending) if pending.digests.is_empty() => {
-                self.read_named_events(ports, pending)?
-            }
-            PhaseV1::Named(pending) => self.look_up_named(ports, pending)?,
+            PhaseV1::Named(pending) => self.read_named(ports, pending)?,
             PhaseV1::Done => PhaseV1::Done,
             PhaseV1::Failed => return Err(CounterfactualEvidenceErrorV1::Incomplete),
         };
@@ -378,7 +375,8 @@ impl<'a> ForkEvidenceReadV1<'a> {
             from,
             to,
         )?;
-        self.next_seq = from.saturating_add(page.len() as u64);
+        // A step always moves on, so no read is ever repeated.
+        self.next_seq = from.saturating_add(page.len().max(1) as u64);
         for event in page {
             self.absorb_event(event);
         }
@@ -499,17 +497,34 @@ impl<'a> ForkEvidenceReadV1<'a> {
         )
     }
 
-    /// Look up one batch of named digests among the inherited-prefix nodes. A
-    /// node that stands for no Event cannot be shown to be readable, so it is
-    /// withheld.
+    /// Read one batch of what a page still names: the digests first, then the
+    /// Events.
+    fn read_named<P>(
+        &mut self,
+        ports: &P,
+        mut pending: PendingPageV1,
+    ) -> Result<PhaseV1, CounterfactualEvidenceErrorV1>
+    where
+        P: ?Sized + CounterfactualEventReadPortV1 + FactualPrefixReadPortV1,
+    {
+        let digests: Vec<Hash> = std::iter::from_fn(|| pending.digests.pop_first())
+            .take(MAX_DEPENDENCY_PAGE_ROWS_V1)
+            .collect();
+        if digests.is_empty() {
+            self.read_named_events(ports, pending)
+        } else {
+            self.look_up_named(ports, pending, digests)
+        }
+    }
+
+    /// Look up `digests` among the inherited-prefix nodes. A node that stands
+    /// for no Event cannot be shown to be readable, so it is withheld.
     fn look_up_named<P: ?Sized + FactualPrefixReadPortV1>(
         &mut self,
         ports: &P,
         mut pending: PendingPageV1,
+        digests: Vec<Hash>,
     ) -> Result<PhaseV1, CounterfactualEvidenceErrorV1> {
-        let digests: Vec<Hash> = std::iter::from_fn(|| pending.digests.pop_first())
-            .take(MAX_DEPENDENCY_PAGE_ROWS_V1)
-            .collect();
         let found = ports
             .nodes_by_digest(self.generation.fork, &digests)
             .or(Err(CounterfactualSuffixErrorV1::Store(
@@ -546,7 +561,8 @@ impl<'a> ForkEvidenceReadV1<'a> {
             from,
             page_end(from, last),
         )?;
-        let next = Seq::from_u64(from.saturating_add(page.len() as u64));
+        // At least the first pending `Seq` is done with, whatever was read.
+        let next = Seq::from_u64(from.saturating_add(page.len().max(1) as u64));
         let later = pending.events.split_off(&next);
         for event in page {
             if let Some((digest, class)) = pending.events.remove(&event.seq) {

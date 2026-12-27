@@ -946,19 +946,21 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
         let first = self.first_checkpoint(context, &mut progress)?;
         let mut starts = BTreeMap::from([(first_tick, commit_seq.saturating_add(1))]);
         progress.advance(first_tick, first_head, first);
-        let mut next = first_head.saturating_add(1);
+        let mut rest = first_head.saturating_add(1)..=head;
         let mut tick_events = TickEventsV1::default();
-        while next <= head {
+        // Each turn takes a `Seq` and then the rest of its page, so the loop
+        // ends even if a read gave no Events.
+        while let Some(next) = rest.next() {
             let to = head.min(next.saturating_add(PAGE_EVENTS - 1));
             let page = self.read_page(context.fork(), next, to)?;
-            let count = page.len() as u64;
+            let others = page.len().saturating_sub(1);
+            rest.by_ref().take(others).for_each(drop);
             let mut walk = RecoveryWalkV1 {
                 progress: &mut progress,
                 tick_events: &mut tick_events,
                 starts: &mut starts,
             };
             walk.page(context, next, page)?;
-            next = next.saturating_add(count);
         }
         // Every Event after the first Tick belongs to a checkpointed Tick.
         if progress.head != head {
@@ -1408,16 +1410,19 @@ pub(super) fn committed_invalidation<S: ?Sized + CounterfactualStorePortV1>(
 pub(super) fn read_event_page(
     read: impl Fn(SeqRange) -> Result<Vec<Event>, CoreError>,
     from: u64,
-    mut to: u64,
+    to: u64,
 ) -> Result<Vec<Event>, CounterfactualSuffixErrorV1> {
-    loop {
-        match read(page_range(from, to)) {
-            Err(CoreError::ReadBytesTooLarge { .. }) if to > from => {
-                to = from + (to - from) / 2;
+    // Each retry halves the span, so 64 reads reach `from` from any `to`.
+    let span = to.saturating_sub(from);
+    (0..u64::BITS)
+        .find_map(|halvings| {
+            let to = from.saturating_add(span >> halvings);
+            match read(page_range(from, to)) {
+                Err(CoreError::ReadBytesTooLarge { .. }) if to > from => None,
+                read => Some(exact_page(read, from, to)),
             }
-            read => return exact_page(read, from, to),
-        }
-    }
+        })
+        .unwrap_or(Err(STORAGE_FAILURE))
 }
 
 /// Require a read of `from..=to` to have succeeded with exactly its Events.
@@ -1702,6 +1707,43 @@ mod tests {
             origin: None,
             payload_hash: Hash::from_bytes([0; 32]),
         }
+    }
+
+    /// Read `from..=to` where a read of more than `fit` Events is too large;
+    /// return the Events read and the ranges asked for.
+    fn paged(
+        fit: u64,
+        from: u64,
+        to: u64,
+    ) -> (Result<usize, CounterfactualSuffixErrorV1>, Vec<(u64, u64)>) {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let page = read_event_page(
+            |range| {
+                let start = range.from.as_u64();
+                let end = range.to.map_or(0, Seq::as_u64);
+                asked.borrow_mut().push((start, end));
+                let count = end - start + 1;
+                if count > fit {
+                    Err(CoreError::ReadBytesTooLarge { size: 1 })
+                } else {
+                    Ok((0..count).map(|_| event_of(0)).collect())
+                }
+            },
+            from,
+            to,
+        );
+        (page.map(|events| events.len()), asked.into_inner())
+    }
+
+    #[test]
+    fn a_page_too_large_is_halved_until_it_fits() {
+        assert_eq!(paged(2, 3, 10), (Ok(2), vec![(3, 10), (3, 6), (3, 4)]));
+    }
+
+    #[test]
+    fn one_event_too_large_fails_after_one_read_of_it() {
+        let asked = vec![(3, 6), (3, 4), (3, 3)];
+        assert_eq!(paged(0, 3, 6), (Err(STORAGE_FAILURE), asked));
     }
 
     #[test]
