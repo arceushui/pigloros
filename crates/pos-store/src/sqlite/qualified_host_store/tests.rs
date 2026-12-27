@@ -16,7 +16,8 @@ use pos_core::{
     ErasureProtectedEffectIntervalV1, ErasureVerifiedEmptyInventoryQueryV1,
     ErasureVerifiedInventoryQueryV1, EventDraft, EventStore, GatewayModeBindingHostV1,
     GatewayModeBindingPortV1, GatewayModeProfileRefV1, Hash, KeyIdentityV1, KeyRoleV1, Kind,
-    PublicKey, TimelineId, ERASURE_MAX_INVENTORY_REQUESTS,
+    PublicKey, ResidentKeyStoreErrorV1, ResidentPersonErasurePortV1, TimelineId,
+    ERASURE_MAX_INVENTORY_REQUESTS,
 };
 
 use super::{
@@ -451,6 +452,24 @@ fn ending_a_snapshot_that_was_never_begun_waits_on_the_views_own_sleeper() -> Te
     let refused = fixture.while_busy(|| view.end_consent_snapshot(&authority))?;
     assert_eq!(refused, Err(ConsentAuthorityErrorV1::Busy));
     assert_eq!(fixture.slept(), backoff());
+    view.close()?;
+    Ok(())
+}
+
+#[test]
+fn the_person_erasure_port_reaches_the_store_and_a_busy_hold_refuses_it() -> TestResult {
+    let fixture = Fixture::new()?;
+    let (mut view, _) = fixture.view()?;
+    let identity = KeyIdentityV1::new("subject:x", KeyRoleV1::SubjectDataEncryption, 1);
+    assert_eq!(view.resident_person_key(identity), Ok(None));
+    let request = pos_core::ErasureReferenceV1::from_digest([1; 32]);
+    let authorization = Hash::from_bytes([2; 32]);
+    assert_eq!(
+        view.begin_resident_person_erasure(identity, request, authorization),
+        Err(ResidentKeyStoreErrorV1::NotFound)
+    );
+    let refused = fixture.while_busy(|| view.resident_person_key(identity))?;
+    assert_eq!(refused, Err(ResidentKeyStoreErrorV1::Unavailable));
     view.close()?;
     Ok(())
 }

@@ -5,7 +5,7 @@
 
 use pos_core::{
     error::CoreError, AppendDedupScope, ConsentAppendPermit, EntityId, ErasureErrorV1,
-    ErasureProtectedOperationV1, ErasureReferenceV1, Event, EventDraft, EventStore,
+    ErasureProtectedOperationV1, ErasureReferenceV1, Event, EventDraft, EventStore, KeyIdentityV1,
     KeyRegistryStateV1, PreparedErasureCasV1, ResidentEndCauseV1, ResidentKeyStoreErrorV1,
     SeqRange, StoredErasureManifestV1, TimelineId, WallTime,
 };
@@ -15,7 +15,9 @@ use super::{
     consent_commit_failure, finish_immediate_transaction_with, finish_transaction,
     immediate_begin_sql, SqliteSchemaColumn, SqliteSchemaTable, SqliteStore,
 };
-use crate::resident_keys::person::{registry_failure, stored_registry, ResidentRegistryV1};
+use crate::resident_keys::person::{
+    complete_row, ensure_no_row, registry_failure, stored_registry, ResidentRegistryV1,
+};
 use crate::resident_keys::{ResidentHostV1, ResidentRecordsV1};
 
 /// The resident key record table, created and validated exactly.
@@ -250,6 +252,22 @@ impl SqliteStore {
 
     fn resident_reading(&mut self) -> Option<WallTime> {
         self.clock.now().ok()
+    }
+
+    /// Refuses a change of the record alone for a person key that has a row.
+    pub(super) fn ensure_no_resident_person_row(
+        &self,
+        identity: KeyIdentityV1,
+    ) -> Result<(), CoreError> {
+        ensure_no_row(&SqliteResidentRecords(&self.conn), identity)
+    }
+
+    /// Record a person key's row as destroyed in the caller's transaction.
+    pub(super) fn complete_resident_person_row(
+        &self,
+        identity: KeyIdentityV1,
+    ) -> Result<(), ResidentKeyStoreErrorV1> {
+        complete_row(&mut SqliteResidentRecords(&self.conn), identity)
     }
 
     /// Note the freeze time in the transaction that `mutation` runs in.

@@ -214,10 +214,13 @@ fn a_registry_that_differs_from_the_rows_stops_the_start<D: Database>() -> TestR
     let (key_id, epoch) = assign(&mut pending)?;
     assert_eq!(pending.check()?.err(), None);
     let request = KeyDestructionRequestV1::new(identity(epoch)?, material(key_id), STEP);
-    pending
+    let mut behind = pending
         .data
         .port()
-        .begin_key_registry_destruction(request)?;
+        .load_key_registry()?
+        .ok_or("no registry")?;
+    behind.begin_key_destruction(request)?;
+    pending.data.port().save_key_registry(&behind)?;
     assert_eq!(pending.check()?.err(), damaged);
 
     // A record without its row.

@@ -967,3 +967,6 @@ fn a_frozen_erasure_without_its_idempotency_record_is_damage() -> TestResult {
     assert_eq!(facts(&store), Err(ResidentKeyStoreErrorV1::Damaged));
     Ok(())
 }
+
+#[path = "resident_times/person_erasure.rs"]
+mod person_erasure;
