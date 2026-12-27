@@ -307,7 +307,7 @@ fn no_store(mut response: Response) -> std::future::Ready<Response> {
 }
 
 #[cfg(test)]
-const PROTECTED_ROUTES: &[(&str, &str)] = &[
+pub const PROTECTED_ROUTES: &[(&str, &str)] = &[
     ("POST", "/v1/ledger/predictions"),
     ("POST", "/v1/timelines"),
     ("GET", "/v1/timelines/{timeline_id}/events"),
