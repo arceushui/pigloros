@@ -1106,9 +1106,10 @@ fn registered_dependencies(
         })
 }
 
-/// Whether a key that `wanted` names is pending destruction and `active`
-/// has its key command: the key file refused its step, and what needs the
-/// key gone waits.
+/// Whether a key that `wanted` names is pending destruction and a command of
+/// `active` targets it: the key file refused its step, and what needs the
+/// key gone waits. A key target's Key and Backup obligations share its digest,
+/// and its Key obligation stays unresolved while the key is pending.
 fn awaits_key(
     store: &dyn ErasureHostStore,
     command: &ErasureOwnerCommandV1,
@@ -1132,7 +1133,6 @@ fn awaits_key(
                 other_commands(store, command, active).map(|others| {
                     others
                         .iter()
-                        .filter(|other| other.destruction.category == Key)
                         .any(|other| pending.contains(&other.destruction.target.key_digest))
                 })
             }
