@@ -4336,7 +4336,7 @@ mod tests {
         execute_admit_action_command, execute_append_command, prepare_owntracks_ingress,
         ActionCommand, ActionCommandContext, ActionCommandError, AuthorizedActionContext, Command,
         ExecutorState, ExecutorStore, GatewayExecutorStore, OwnTracksRateLimiter,
-        RevokeConsentCommand, WorkerCommandV1,
+        RevokeConsentCommand, UnadmittedActionV1, WorkerCommandV1,
     };
     use crate::authorization::{
         test_authorization_for, GatewayAuthorizationDecision, GatewayAuthorizationRequest,
