@@ -5,7 +5,8 @@ use std::sync::Arc;
 use pos_core::{
     EntityId, Hash, ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyFilePortV1,
     ResidentKeyRemovalErrorV1, ResidentKeyStateV1, ResidentKeyStoreErrorV1,
-    ResidentPersonKeyRemovalV1, ResidentPersonRowErrorV1, ResidentPersonRowKeyV1,
+    ResidentPersonDestructionV1, ResidentPersonKeyRemovalV1, ResidentPersonRowErrorV1,
+    ResidentPersonRowKeyV1,
 };
 use pos_crypto::person_record::{PersonKeyV1, PersonRowV1};
 use pos_crypto::resident::keys::ResidentKeyV1;
@@ -100,5 +101,26 @@ impl ErasureExecutionHostV1 {
                     })
                     .map(drop)
             })
+    }
+
+    /// Make `person`'s test key wait for its destruction.
+    ///
+    /// An erasure's key step does the same. No row under the key is removed.
+    /// The write goes through the host's own connection, so the host's reads
+    /// go on.
+    ///
+    /// # Errors
+    /// Returns the store's refusal.
+    pub fn pend_test_person_key(
+        &mut self,
+        person: EntityId,
+    ) -> Result<(), ResidentKeyStoreErrorV1> {
+        self.store
+            .host_store()
+            .resident_key_store()
+            .begin_resident_person_key_destruction(
+                person.inner().to_bytes(),
+                ResidentPersonDestructionV1::LogEntry(Hash::from_bytes([3; 32])),
+            )
     }
 }

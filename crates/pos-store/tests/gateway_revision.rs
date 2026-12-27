@@ -253,6 +253,7 @@ fn heads_and_requests_are_scoped_to_their_kind_resource_and_principal() {
     let other_principal = [0x3c; 16];
     let option_spec = GatewayRevisionKindV1::OptionSpec;
     for (name, mut store) in stores() {
+        give_keys(store.as_mut(), &[subject]);
         committed(ok(
             store.commit_gateway_revision(draft(1, None, subject, 1, 1))
         ));
@@ -329,6 +330,7 @@ fn another_subjects_revision_reads_as_absent() {
 fn erasure_keeps_only_a_tombstone_and_fences_the_revision() {
     let subject = EntityId::new();
     for (name, mut store) in stores() {
+        give_keys(store.as_mut(), &[subject]);
         let first = committed(ok(
             store.commit_gateway_revision(draft(1, None, subject, 1, 1))
         ));
@@ -1168,17 +1170,18 @@ fn sqlite_a_lost_person_key_leaves_no_row_behind_and_is_all_or_nothing() {
         "CREATE TRIGGER deny_tombstone BEFORE INSERT ON gateway_revision_tombstones
          BEGIN SELECT RAISE(ABORT, 'denied'); END;",
     );
-    assert_eq!(
-        store.record_resident_person_key_lost(lost),
-        Err(ResidentKeyStoreErrorV1::Unavailable)
-    );
+    // A store refuses a change of the key registry once another connection has
+    // written, so a newly opened one records the loss.
+    let refused = open_file(&path).record_resident_person_key_lost(lost);
+    assert_eq!(refused, Err(ResidentKeyStoreErrorV1::Unavailable));
     assert!(files_hold(&path, &content));
     // Neither the key nor the row changed.
     committed(ok(
         store.commit_gateway_revision(draft(2, None, subject, 2, 2))
     ));
     execute(&path, "DROP TRIGGER deny_tombstone");
-    assert_eq!(store.record_resident_person_key_lost(lost), Ok(2));
+    let recorded = open_file(&path).record_resident_person_key_lost(lost);
+    assert_eq!(recorded, Ok(2));
     assert!(!files_hold(&path, &content));
     let kept: i64 = ok(ok(rusqlite::Connection::open(&path)).query_row(
         "SELECT count(*) FROM gateway_revision_requests WHERE request_digest = ?1",
