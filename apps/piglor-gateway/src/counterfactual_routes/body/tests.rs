@@ -195,10 +195,12 @@ fn a_measure_list_outside_the_contract_is_malformed() {
         with(measure("pos_x"), "/entity_id", json!("no")),
         with(measure("pos_x"), "/state_schema_id", json!("")),
         with(measure("pos_x"), "/state_schema_id", json!("World.body")),
+        with(measure("pos_x"), "/state_schema_id", json!("0world.body")),
         with(measure("pos_x"), "/state_schema_id", json!("world body")),
         with(measure("pos_x"), "/state_schema_id", json!("a".repeat(257))),
         measure(""),
         measure("Pos_x"),
+        measure("0pos_x"),
         measure("pos:x"),
         measure(&"a".repeat(129)),
     ];

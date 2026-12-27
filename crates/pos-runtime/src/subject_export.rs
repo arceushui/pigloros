@@ -24,7 +24,11 @@
 //! accepts a record only when the record re-encodes to exactly the same
 //! bytes, so an unknown, missing, extra or out-of-order field, trailing bytes
 //! and any non-canonical encoding are refused (ADR-058, ADR-041 A6). The
-//! normative byte layouts are frozen by `subject_export/export_v1_vectors.json`.
+//! normative byte layouts are frozen by `subject_export/export_v2_vectors.json`.
+//!
+//! The records of an export that can be replayed are in [`replay_records`].
+
+pub mod replay_records;
 
 use std::num::NonZeroU64;
 use std::time::Instant;
@@ -812,20 +816,7 @@ pub fn encode_export_claim_v1(
     results_root: &dyn Fn(EntityId) -> TimelineId,
 ) -> Result<Vec<u8>, SubjectExportErrorV1> {
     let mut out = Vec::new();
-    cbor::array(&mut out, CLAIM_FIELDS);
-    cbor::text(&mut out, CLAIM_MAGIC);
-    cbor::unsigned(&mut out, RECORD_VERSION);
-    cbor::bytes(&mut out, &claim.principal_id);
-    write_export_id(&mut out, claim.actor_entity_id.inner());
-    write_export_include(&mut out, claim.include);
-    write_export_id(&mut out, claim.consent_ref.inner());
-    cbor::bytes(&mut out, &claim.consent_digest);
-    cbor::bytes(&mut out, &claim.mode_profile_digest);
-    cbor::array(&mut out, claim.produced_under_epochs.len());
-    for epoch in &claim.produced_under_epochs {
-        cbor::unsigned(&mut out, epoch.get());
-    }
-    write_export_cut(&mut out, claim);
+    write_export_claim(&mut out, CLAIM_FIELDS, CLAIM_MAGIC, claim);
     export_claim_is_valid(claim, results_root(claim.actor_entity_id))
         .then_some(out)
         .ok_or(SubjectExportErrorV1::Invalid)
@@ -841,7 +832,7 @@ pub fn decode_export_claim_v1(
     results_root: &dyn Fn(EntityId) -> TimelineId,
 ) -> Result<ExportClaimV1, SubjectExportErrorV1> {
     let mut reader = ExportReaderV1::export_over(payload, MAX_EXPORT_CLAIM_BYTES_V1);
-    let claim = read_export_claim(&mut reader);
+    let claim = read_export_claim(&mut reader, CLAIM_FIELDS);
     let encoded = encode_export_claim_v1(&claim, results_root);
     export_accepts(claim, payload, encoded)
 }
@@ -1096,21 +1087,12 @@ pub fn encode_export_manifest_v1(
 ) -> Result<Vec<u8>, SubjectExportErrorV1> {
     let evaluation = evaluate_export_manifest_v1(manifest)?;
     let mut out = Vec::new();
-    cbor::array(&mut out, MANIFEST_FIELDS);
-    cbor::text(&mut out, MANIFEST_MAGIC);
-    cbor::unsigned(&mut out, RECORD_VERSION);
-    write_export_id(&mut out, manifest.export_id.inner());
-    cbor::bytes(&mut out, &manifest.principal_id);
-    write_export_id(&mut out, manifest.actor_entity_id.inner());
-    write_export_include(&mut out, manifest.include);
-    cbor::array(&mut out, manifest.produced_under.len());
-    for mode in &manifest.produced_under {
-        write_export_mode(&mut out, mode);
-    }
+    write_export_manifest_head(&mut out, MANIFEST_FIELDS, MANIFEST_MAGIC, manifest);
     cbor::text(&mut out, MANIFEST_SIGNATURE);
     cbor::unsigned(&mut out, export_claim_code_v1(evaluation.replay_claim));
     cbor::array(&mut out, manifest.members.len());
     for (row, evaluated) in manifest.members.iter().zip(evaluation.members) {
+        cbor::array(&mut out, MANIFEST_ROW_FIELDS);
         write_export_manifest_row(&mut out, row, evaluated);
     }
     Ok(out)
@@ -1650,6 +1632,44 @@ fn write_export_context(out: &mut Vec<u8>, signed: &ExportSignedContextV1) {
     cbor::unsigned(out, signed.wall_time_micros);
 }
 
+/// The array head and fields 0 to 10 of a claim.
+fn write_export_claim(out: &mut Vec<u8>, fields: usize, magic: &str, claim: &ExportClaimV1) {
+    cbor::array(out, fields);
+    cbor::text(out, magic);
+    cbor::unsigned(out, RECORD_VERSION);
+    cbor::bytes(out, &claim.principal_id);
+    write_export_id(out, claim.actor_entity_id.inner());
+    write_export_include(out, claim.include);
+    write_export_id(out, claim.consent_ref.inner());
+    cbor::bytes(out, &claim.consent_digest);
+    cbor::bytes(out, &claim.mode_profile_digest);
+    cbor::array(out, claim.produced_under_epochs.len());
+    for epoch in &claim.produced_under_epochs {
+        cbor::unsigned(out, epoch.get());
+    }
+    write_export_cut(out, claim);
+}
+
+/// The array head and fields 0 to 6 of a manifest.
+fn write_export_manifest_head(
+    out: &mut Vec<u8>,
+    fields: usize,
+    magic: &str,
+    manifest: &ExportManifestV1,
+) {
+    cbor::array(out, fields);
+    cbor::text(out, magic);
+    cbor::unsigned(out, RECORD_VERSION);
+    write_export_id(out, manifest.export_id.inner());
+    cbor::bytes(out, &manifest.principal_id);
+    write_export_id(out, manifest.actor_entity_id.inner());
+    write_export_include(out, manifest.include);
+    cbor::array(out, manifest.produced_under.len());
+    for mode in &manifest.produced_under {
+        write_export_mode(out, mode);
+    }
+}
+
 fn write_export_evaluator_row(out: &mut Vec<u8>, row: ExportEvaluatorRowV1) {
     cbor::array(out, EVALUATOR_ROW_FIELDS);
     cbor::unsigned(
@@ -1673,7 +1693,6 @@ fn write_export_manifest_row(
     row: &ExportManifestRowV1,
     evaluated: ExportMemberEvaluationV1,
 ) {
-    cbor::array(out, MANIFEST_ROW_FIELDS);
     cbor::unsigned(
         out,
         export_class_code_v1(export_source_class_v1(row.source)),
@@ -1706,8 +1725,8 @@ fn export_accepts<T>(
         .ok_or(SubjectExportErrorV1::Corrupt)
 }
 
-fn read_export_claim(reader: &mut ExportReaderV1<'_>) -> ExportClaimV1 {
-    reader.export_count(CLAIM_FIELDS);
+fn read_export_claim(reader: &mut ExportReaderV1<'_>, fields: usize) -> ExportClaimV1 {
+    reader.export_count(fields);
     reader.export_text();
     reader.export_uint();
     ExportClaimV1 {
@@ -1936,8 +1955,9 @@ fn read_export_revision_member(reader: &mut ExportReaderV1<'_>) -> ExportRevisio
     }
 }
 
-fn read_export_manifest(reader: &mut ExportReaderV1<'_>) -> ExportManifestV1 {
-    reader.export_count(MANIFEST_FIELDS);
+/// Fields 0 to 6 of a manifest, without its members.
+fn read_export_manifest_head(reader: &mut ExportReaderV1<'_>, fields: usize) -> ExportManifestV1 {
+    reader.export_count(fields);
     reader.export_text();
     reader.export_uint();
     let export_id = EventId::from_ulid(Ulid::from_bytes(reader.export_fixed()));
@@ -1949,6 +1969,18 @@ fn read_export_manifest(reader: &mut ExportReaderV1<'_>) -> ExportManifestV1 {
         .into_iter()
         .flatten()
         .collect();
+    ExportManifestV1 {
+        export_id,
+        principal_id,
+        actor_entity_id,
+        include,
+        produced_under,
+        members: Vec::new(),
+    }
+}
+
+fn read_export_manifest(reader: &mut ExportReaderV1<'_>) -> ExportManifestV1 {
+    let head = read_export_manifest_head(reader, MANIFEST_FIELDS);
     reader.export_text();
     reader.export_uint();
     let members = reader
@@ -1956,19 +1988,20 @@ fn read_export_manifest(reader: &mut ExportReaderV1<'_>) -> ExportManifestV1 {
         .into_iter()
         .flatten()
         .collect();
-    ExportManifestV1 {
-        export_id,
-        principal_id,
-        actor_entity_id,
-        include,
-        produced_under,
-        members,
-    }
+    ExportManifestV1 { members, ..head }
 }
 
 fn read_export_manifest_row(reader: &mut ExportReaderV1<'_>) -> Option<ExportManifestRowV1> {
     reader.export_count(MANIFEST_ROW_FIELDS);
     let class_code = reader.export_uint();
+    read_export_manifest_row_items(reader, class_code)
+}
+
+/// The nine items of a manifest row after its class code.
+fn read_export_manifest_row_items(
+    reader: &mut ExportReaderV1<'_>,
+    class_code: u64,
+) -> Option<ExportManifestRowV1> {
     let source = read_export_source(reader, class_code);
     reader.export_fixed::<32>();
     reader.export_uint();
@@ -1976,12 +2009,7 @@ fn read_export_manifest_row(reader: &mut ExportReaderV1<'_>) -> Option<ExportMan
     reader.export_uint();
     let digest = reader.export_optional(ExportReaderV1::export_fixed::<32>);
     let byte_size = reader.export_optional(ExportReaderV1::export_uint);
-    reader.export_count(EVALUATOR_ROW_FIELDS);
-    reader.export_uint();
-    reader.export_uint();
-    reader.export_uint();
-    reader.export_uint();
-    let state_code = reader.export_uint();
+    let state_code = read_export_evaluator_row(reader);
     let content = digest
         .zip(byte_size)
         .map(|(digest, byte_size)| ExportMemberContentV1 { digest, byte_size });
@@ -1990,6 +2018,16 @@ fn read_export_manifest_row(reader: &mut ExportReaderV1<'_>) -> Option<ExportMan
         fact,
         content,
     })
+}
+
+/// Read one evaluator row and give its state code.
+fn read_export_evaluator_row(reader: &mut ExportReaderV1<'_>) -> u64 {
+    reader.export_count(EVALUATOR_ROW_FIELDS);
+    reader.export_uint();
+    reader.export_uint();
+    reader.export_uint();
+    reader.export_uint();
+    reader.export_uint()
 }
 
 fn read_export_source(reader: &mut ExportReaderV1<'_>, class_code: u64) -> ExportDataSourceV1 {
