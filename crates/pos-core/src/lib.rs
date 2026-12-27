@@ -74,6 +74,7 @@ pub mod pipeline_evidence;
 pub mod plugin;
 pub mod recipient_key;
 pub mod repro_manifest_root;
+pub mod resident_key_store;
 pub mod retention;
 pub mod staged_install;
 pub mod state;
@@ -345,6 +346,16 @@ pub use repro_manifest_root::{
     ReproManifestRootErrorV1, ReproManifestRootInputV1, ReproManifestRootV1,
     MAX_REPRO_MANIFEST_LABEL_BYTES_V1, MAX_REPRO_MANIFEST_ROOT_BYTES_V1,
 };
+pub use resident_key_store::{
+    ensure_resident_id_v1, ensure_standalone_resident_role_v1, ResidentDestructionReasonV1,
+    ResidentEndCauseV1, ResidentEndedGrantV1, ResidentErasureClassV1, ResidentErasureIdentityV1,
+    ResidentFileNoteV1, ResidentGrantRefV1, ResidentGrantStandingV1, ResidentHolderV1,
+    ResidentKeyAssignmentV1, ResidentKeyRowV1, ResidentKeyStateV1, ResidentKeyStoreErrorV1,
+    ResidentKeyStorePortV1, ResidentLogGrantV1, ResidentLoggedErasureV1, ResidentNotedFileV1,
+    ResidentRecordV1, ResidentRepeatNoteV1, ResidentRepeatV1, ResidentRetentionEndV1,
+    ResidentRoleV1, ResidentStartActionsV1, ResidentStartFactsV1, ResidentStartQueryV1,
+    ResidentStoredErasureV1, ResidentWithdrawnV1,
+};
 pub use world_artifact::{
     WorldArtifactErrorV1, WorldArtifactKeyDependencyV1, WorldArtifactKindV1,
     WorldArtifactLeafInputV1, WorldArtifactLeafV1, MAX_WORLD_ARTIFACT_CHILDREN_V1,
@@ -430,7 +441,7 @@ pub use counterfactual_store::{
     CounterfactualGenerationReceiptV1, CounterfactualGenerationRecordV1,
     CounterfactualInvalidationCommandV1, CounterfactualInvalidationInputV1,
     CounterfactualInvalidationOutcomeV1, CounterfactualStoreErrorV1, CounterfactualStorePortV1,
-    CounterfactualTickOutcomeV1, ForkGenerationV1, InvalidationConflictV1,
+    CounterfactualTickOutcomeV1, ForkGenerationV1, FrontierSuffixBindingV1, InvalidationConflictV1,
     RecomputationFrontierBytesV1, StoredCounterfactualArtifactV1, SuffixInvalidationBytesV1,
     MAX_COUNTERFACTUAL_EVICTIONS_V1, MAX_COUNTERFACTUAL_FRONTIER_BYTES_V1,
     MAX_COUNTERFACTUAL_INVALIDATION_BYTES_V1, MAX_COUNTERFACTUAL_INVALID_ARTIFACTS_V1,

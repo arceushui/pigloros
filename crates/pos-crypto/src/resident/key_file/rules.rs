@@ -2,11 +2,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use pos_core::{ResidentHolderV1, ResidentRoleV1};
+
 use super::{
     codec, ResidentDeletionV1, ResidentHostPartV1, ResidentKeyEntryV1, ResidentLogEntryV1,
     ResidentSharedPartV1, MAX_RESIDENT_KEYS,
 };
-use crate::resident::{ascending, require, ResidentErrorV1, ResidentHolderV1, ResidentRoleV1};
+use crate::resident::{ascending, require, ResidentErrorV1};
 
 pub(super) fn check_shared(shared: &ResidentSharedPartV1) -> Result<(), ResidentErrorV1> {
     check_keys(shared.holder, &shared.keys)?;

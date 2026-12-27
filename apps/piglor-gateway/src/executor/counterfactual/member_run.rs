@@ -4,7 +4,9 @@
 //! shared fence, checks both claimed consents, runs one step and releases the
 //! fence. The run decides only what follows a failure, using the pure answers
 //! of the worker module, and returns the member's result record unwritten. A
-//! member that already committed a generation is resumed at its suffix.
+//! member that already committed a generation is rebuilt without a Fork call
+//! and resumed at its suffix. A failed read of that rebuild or of its receipt
+//! writes nothing.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -15,12 +17,14 @@ use pos_runtime::counterfactual::coordinator::CounterfactualPendingCommitV1;
 use ulid::Ulid;
 
 use super::{
+    plan_rebuild::ResumeRefusalV1,
     records::{FailureV1, ForkProvenanceV1, MemberResultV1},
     run::{FailureAnswerV1, FailureCodeV1, StepFailureV1},
     worker::{
         answer_failure, complete_result, creation_failure, failed_result, first_generation_free,
         incomplete_result, lending_failure, next_step, resolve_lending_failure, stale_pin,
-        AttemptLedgerV1, CommittedGenerationV1, ConsentStopV1, NextStepV1, WorkerFailureV1,
+        AttemptLedgerV1, ClaimEndV1, CommittedGenerationV1, ConsentStopV1, NextStepV1,
+        WorkerFailureV1,
     },
 };
 
@@ -40,6 +44,9 @@ pub enum GuardFailureV1 {
     Lending(ErasureHostErrorV1),
     /// The authority could not be brought current.
     StalePin,
+    /// The host is poisoned or the consent read authority is fenced: nothing
+    /// may be written until an operator restarts the process.
+    Held,
 }
 
 /// Why the pre-Fork check and Fork Timeline creation did not finish.
@@ -51,9 +58,15 @@ pub enum ForkRefusalV1 {
     Check(FailureAnswerV1),
     /// The host refused the Fork Timeline.
     Create(ErasureHostErrorV1),
-    /// The consent read authority is fenced: nothing may be written until an
-    /// operator restarts the process.
-    Held,
+}
+
+/// Why a guarded read step of a resumed member did not finish.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResumeStepRefusalV1 {
+    /// The guard refused the step.
+    Guard(GuardFailureV1),
+    /// A read of the committed member refused it.
+    Read(ResumeRefusalV1),
 }
 
 /// What one guarded read returns.
@@ -109,6 +122,10 @@ pub trait MemberPortsV1: Send {
     /// Check the rebuilt plan and create the Fork Timeline in one guarded step.
     fn fork_step(&mut self) -> impl Future<Output = Result<Ulid, ForkRefusalV1>> + Send;
 
+    /// The member's Fork Timeline once it exists, whether or not the step that
+    /// created it was refused.
+    fn fork_child(&self) -> Option<Ulid>;
+
     /// Whether the host's probe read also fails as unavailable.
     fn host_poisoned(&mut self) -> impl Future<Output = bool> + Send;
 
@@ -147,11 +164,15 @@ pub trait MemberPortsV1: Send {
         pending: CounterfactualPendingCommitV1,
     ) -> impl Future<Output = Result<AdmittedV1, GuardFailureV1>> + Send;
 
+    /// Rebuild the committed member's plan in one guarded step, with no Fork
+    /// Timeline call.
+    fn rebuild_step(&mut self) -> impl Future<Output = Result<(), ResumeStepRefusalV1>> + Send;
+
     /// Rebuild the receipt of the committed generation in one guarded step.
     fn load_receipt(
         &mut self,
         generation: u64,
-    ) -> impl Future<Output = Result<(), GuardFailureV1>> + Send;
+    ) -> impl Future<Output = Result<(), ResumeStepRefusalV1>> + Send;
 
     /// Commit the next bounded batch of Ticks.
     fn suffix_step(
@@ -180,19 +201,29 @@ pub enum MemberOutcomeV1 {
         /// The current member's result record.
         result: MemberResultV1,
     },
-    /// The store's mode binding is stale: write nothing and stop the process.
-    StaleStopped,
-    /// The host is poisoned or the consent read authority is fenced: write
-    /// nothing and stop every member.
-    PoisonedStopped,
+    /// The run has no result, and writes nothing itself.
+    NoResult(NoResultV1),
+}
+
+/// Why a member run has no result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NoResultV1 {
+    /// A read of a committed member kept failing: a later start resumes it.
+    Unread,
+    /// The claim ends with its host terminal marker only.
+    ClaimEnds(ClaimEndV1),
+    /// The store's mode binding is stale: stop the process.
+    Stale,
+    /// The host is poisoned or the consent read authority is fenced: stop
+    /// every member.
+    Poisoned,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Exit {
     End(FailureAnswerV1),
     Consent(ConsentStopV1),
-    Stale,
-    Poisoned,
+    NoResult(NoResultV1),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -211,9 +242,14 @@ enum Decision {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Failure {
     Step(StepFailureV1),
-    Consent(ConsentStopV1),
-    Poisoned,
-    End(FailureAnswerV1),
+    Unread,
+    Exit(Exit),
+}
+
+const POISONED: Failure = Failure::Exit(Exit::NoResult(NoResultV1::Poisoned));
+
+const fn ends(answer: FailureAnswerV1) -> Failure {
+    Failure::Exit(Exit::End(answer))
 }
 
 #[derive(Clone, Copy)]
@@ -257,7 +293,7 @@ const fn confine(step: StepFailureV1, scope: Scope) -> Failure {
     if scope.allows(step) {
         Failure::Step(step)
     } else {
-        Failure::End(INTERNAL)
+        ends(INTERNAL)
     }
 }
 
@@ -283,15 +319,27 @@ fn lending_step(
     )
 }
 
+/// The step failure of a refused lending, or else of a stale pin.
+fn refused_step(
+    failure: GuardFailureV1,
+    pending: Option<CounterfactualPendingCommitV1>,
+) -> StepFailureV1 {
+    match failure {
+        GuardFailureV1::Lending(error) => lending_step(error, pending),
+        _ => stale_pin(),
+    }
+}
+
+/// The step failure of a guarded step, or the end it puts the member to.
 fn guard_step(
     failure: GuardFailureV1,
     pending: Option<CounterfactualPendingCommitV1>,
-) -> Result<StepFailureV1, ConsentStopV1> {
+) -> Result<StepFailureV1, Failure> {
     match failure {
-        GuardFailureV1::Consent(cause) => Err(cause),
+        GuardFailureV1::Consent(cause) => Err(Failure::Exit(Exit::Consent(cause))),
+        GuardFailureV1::Held => Err(POISONED),
         GuardFailureV1::Step(step) => Ok(step),
-        GuardFailureV1::StalePin => Ok(stale_pin()),
-        GuardFailureV1::Lending(error) => Ok(lending_step(error, pending)),
+        refused => Ok(refused_step(refused, pending)),
     }
 }
 
@@ -302,12 +350,29 @@ fn guard_failure(
 ) -> Failure {
     match guard_step(failure, pending) {
         Ok(step) => confine(resolution(step, pending), scope),
-        Err(cause) => Failure::Consent(cause),
+        Err(ended) => ended,
     }
 }
 
 fn plain(failure: GuardFailureV1) -> Failure {
     guard_failure(failure, PLAIN, None)
+}
+
+const fn read_failure(refusal: ResumeRefusalV1) -> Failure {
+    match refusal {
+        ResumeRefusalV1::Member(answer) => ends(answer),
+        ResumeRefusalV1::Claim(end) => Failure::Exit(Exit::NoResult(NoResultV1::ClaimEnds(end))),
+        ResumeRefusalV1::Unread => Failure::Unread,
+        ResumeRefusalV1::Stale => Failure::Step(StepFailureV1::StaleStop),
+        ResumeRefusalV1::Held => POISONED,
+    }
+}
+
+fn resume_step(refusal: ResumeStepRefusalV1) -> Failure {
+    match refusal {
+        ResumeStepRefusalV1::Guard(failure) => plain(failure),
+        ResumeStepRefusalV1::Read(refusal) => read_failure(refusal),
+    }
 }
 
 fn restartable(failure: GuardFailureV1) -> Failure {
@@ -334,6 +399,8 @@ fn checked<S>(read: GuardedReadV1<S>, restarted: bool) -> Result<GuardedReadV1<S
 struct Ctl<'a, B> {
     backoff: &'a mut B,
     ledger: AttemptLedgerV1,
+    /// The repeats of failed resume reads, which the steps do not share.
+    reads: AttemptLedgerV1,
     repeats: u32,
     attempts: u32,
     claim: Ulid,
@@ -356,17 +423,26 @@ impl<B: BackoffV1> Ctl<'_, B> {
             NextStepV1::ResolveAgain(pending) => {
                 self.pause(Decision::Flow(Flow::Resolve(pending))).await
             }
-            NextStepV1::Stop => Decision::Flow(Flow::Exit(Exit::Stale)),
+            NextStepV1::Stop => Decision::Flow(Flow::Exit(Exit::NoResult(NoResultV1::Stale))),
             NextStepV1::End(answer) => Decision::Flow(Flow::Exit(Exit::End(answer))),
+        }
+    }
+
+    /// Repeat a failed read within the bound, then write nothing.
+    async fn read_again(&mut self) -> Decision {
+        let retry = StepFailureV1::Retry { then: INTERNAL };
+        if next_step(retry, &mut self.reads) == NextStepV1::RepeatStep {
+            self.pause(Decision::Again).await
+        } else {
+            Decision::Flow(Flow::Exit(Exit::NoResult(NoResultV1::Unread)))
         }
     }
 
     async fn settle(&mut self, failure: Failure) -> Decision {
         match failure {
             Failure::Step(step) => self.decide(step).await,
-            Failure::Consent(cause) => Decision::Flow(Flow::Exit(Exit::Consent(cause))),
-            Failure::Poisoned => Decision::Flow(Flow::Exit(Exit::Poisoned)),
-            Failure::End(answer) => Decision::Flow(Flow::Exit(Exit::End(answer))),
+            Failure::Unread => self.read_again().await,
+            Failure::Exit(exit) => Decision::Flow(Flow::Exit(exit)),
         }
     }
 
@@ -436,7 +512,7 @@ async fn creation_failure_of<P: MemberPortsV1>(
     let poisoned = error == ErasureHostErrorV1::RecoveryUnavailable && ports.host_poisoned().await;
     match creation_failure(error, || poisoned) {
         WorkerFailureV1::Step(step) => confine(step, PLAIN),
-        WorkerFailureV1::PoisonedStop => Failure::Poisoned,
+        WorkerFailureV1::PoisonedStop => POISONED,
     }
 }
 
@@ -451,9 +527,8 @@ async fn fork_call<P: MemberPortsV1>(ports: &mut P) -> Result<Ulid, Failure> {
 async fn refusal_failure<P: MemberPortsV1>(ports: &mut P, refusal: ForkRefusalV1) -> Failure {
     match refusal {
         ForkRefusalV1::Guard(failure) => plain(failure),
-        ForkRefusalV1::Check(answer) => Failure::End(answer),
+        ForkRefusalV1::Check(answer) => ends(answer),
         ForkRefusalV1::Create(error) => creation_failure_of(ports, error).await,
-        ForkRefusalV1::Held => Failure::Poisoned,
     }
 }
 
@@ -463,21 +538,29 @@ struct Run<'a, P, B> {
 }
 
 /// Run one member's steps and return how it ended.
+///
+/// `child` is the member's Fork Timeline when it already has one, which the
+/// result keeps however early the member ends.
 pub async fn run_member<P: MemberPortsV1, B: BackoffV1>(
     ports: &mut P,
     backoff: &mut B,
     claim: Ulid,
     member: u8,
+    child: Option<Ulid>,
 ) -> MemberOutcomeV1 {
-    Run::new(ports, backoff, claim, member).execute().await
+    let mut run = Run::new(ports, backoff, claim, member);
+    run.ctl.timeline = child;
+    run.execute().await
 }
 
 /// Finish the committed generation of a member without admitting it again.
 ///
 /// The suffix continues from the Events already committed, and a finished
-/// generation commits nothing and seals its result again. A failure or consent
-/// stop leaves the member incomplete. A stale stop and a poisoned stop, such as
-/// a held Fork step, give no result.
+/// generation commits nothing and seals its result again. A consent stop, or a
+/// failed pre-Fork check or step, leaves the member incomplete. A read of the
+/// rebuild or receipt that keeps failing gives no result, and neither does a
+/// lost, erased or corrupt record, which ends the claim. A stale stop and a
+/// poisoned stop give no result.
 pub async fn resume_member<P: MemberPortsV1, B: BackoffV1>(
     ports: &mut P,
     backoff: &mut B,
@@ -498,6 +581,7 @@ impl<'a, P: MemberPortsV1, B: BackoffV1> Run<'a, P, B> {
             ctl: Ctl {
                 backoff,
                 ledger: AttemptLedgerV1::default(),
+                reads: AttemptLedgerV1::default(),
                 repeats: 0,
                 attempts: 0,
                 claim,
@@ -515,10 +599,13 @@ impl<'a, P: MemberPortsV1, B: BackoffV1> Run<'a, P, B> {
     }
 
     async fn finish(&mut self, generation: &CommittedGenerationV1, tick: u64) -> Finished {
-        self.create_fork().await?;
+        repeat(&mut *self.ports, &(), &mut self.ctl, |ports, ()| {
+            boxed(async move { ports.rebuild_step().await.map_err(resume_step) })
+        })
+        .await?;
         let number = generation.fork_generation;
         repeat(&mut *self.ports, &number, &mut self.ctl, |ports, number| {
-            boxed(async move { ports.load_receipt(*number).await.map_err(plain) })
+            boxed(async move { ports.load_receipt(*number).await.map_err(resume_step) })
         })
         .await?;
         self.suffix(generation, tick).await
@@ -551,8 +638,7 @@ impl<'a, P: MemberPortsV1, B: BackoffV1> Run<'a, P, B> {
                 cause,
                 result: self.ctl.failure_result(cause.failure()),
             },
-            Exit::Stale => MemberOutcomeV1::StaleStopped,
-            Exit::Poisoned => MemberOutcomeV1::PoisonedStopped,
+            Exit::NoResult(none) => MemberOutcomeV1::NoResult(none),
         }
     }
 
@@ -563,10 +649,13 @@ impl<'a, P: MemberPortsV1, B: BackoffV1> Run<'a, P, B> {
     }
 
     async fn create_fork(&mut self) -> Result<Ulid, Flow> {
-        let timeline = repeat(&mut *self.ports, &(), &mut self.ctl, |ports, ()| {
+        let created = repeat(&mut *self.ports, &(), &mut self.ctl, |ports, ()| {
             boxed(fork_call(ports))
         })
-        .await?;
+        .await;
+        // A refused step keeps the Fork an earlier part of it created.
+        self.ctl.timeline = self.ports.fork_child().or(self.ctl.timeline);
+        let timeline = created?;
         self.ctl.timeline = Some(timeline);
         Ok(timeline)
     }

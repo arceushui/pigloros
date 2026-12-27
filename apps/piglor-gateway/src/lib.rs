@@ -24,6 +24,11 @@ pub mod consent_read;
 #[cfg(all(test, target_os = "linux"))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod consent_snapshot_tests;
+#[cfg(target_os = "linux")]
+pub mod counterfactual_service;
+#[cfg(not(target_os = "linux"))]
+#[path = "counterfactual_service_closed.rs"]
+pub mod counterfactual_service;
 // Public so its crate-only items satisfy `unreachable_pub` and
 // `clippy::redundant_pub_crate`, as `host_timelines` below.
 pub mod decision_preview;
@@ -254,7 +259,7 @@ mod coverage_tests {
     use pos_runtime::{
         DomainImplementationKindV1, HostCatalogueEntryV1, InstalledPluginFactoryV1,
         InstalledPluginProductV1, OutputAdmissionErrorV1, PluginAvailabilityV1, PluginIsolationV1,
-        PluginPinV1, PluginRegistrationV1, PluginRegistry, RuntimeError,
+        PluginPinV1, PluginRegistrationV1, PluginRegistry, PluginRunInputsV1, RuntimeError,
     };
     use pos_store::memory::MemoryStore;
     use std::path::Path;
@@ -466,10 +471,11 @@ mod coverage_tests {
 
         fn build(
             configuration: &Self,
+            inputs: &PluginRunInputsV1,
         ) -> InstalledPluginProductV1<GatewayActionPlugin, super::GatewayWorldActionApprover>
         {
             configuration.builds.set(configuration.builds.get() + 1);
-            GatewayActionPlugin::build(&configuration.frozen)
+            GatewayActionPlugin::build(&configuration.frozen, inputs)
         }
     }
 
@@ -497,13 +503,15 @@ mod coverage_tests {
 
         fn build(
             _configuration: &Self,
+            inputs: &PluginRunInputsV1,
         ) -> InstalledPluginProductV1<GatewayActionPlugin, ForeignWorldApprover> {
             InstalledPluginProductV1 {
                 plugin: GatewayActionPlugin {
-                    id: PluginId::new(),
+                    id: inputs.plugin_id,
                 },
                 reducer: None,
-                approver: ForeignWorldApprover(super::WorldPlugin::new()),
+                driver: None,
+                approver: Some(ForeignWorldApprover(super::WorldPlugin::new())),
             }
         }
     }
@@ -531,10 +539,12 @@ mod coverage_tests {
 
         fn build(
             _configuration: &Self,
+            inputs: &PluginRunInputsV1,
         ) -> InstalledPluginProductV1<GatewayActionPlugin, super::GatewayWorldActionApprover>
         {
             let product = GatewayActionPlugin::build(
                 &super::FrozenGatewayActionConfiguration::resolve(Vec::new()).test_ok(),
+                inputs,
             );
             InstalledPluginProductV1 {
                 reducer: Some(Box::new(ExtraReducer)),
@@ -552,6 +562,7 @@ mod coverage_tests {
             registry.register_from_host_catalogue_entry(
                 &HostCatalogueEntryV1::<CountedGatewayConfiguration>::gateway(),
                 &configuration,
+                &PluginRunInputsV1::unstepped(),
                 "live-local-v1",
             ),
             Err(RuntimeError::OutputAdmission(
@@ -561,6 +572,56 @@ mod coverage_tests {
         assert_eq!(configuration.builds.get(), 1);
         assert!(registry.is_empty());
         assert_eq!(registry.composition().schemas.len(), schemas_before);
+    }
+
+    struct MissingApproverConfiguration;
+
+    impl InstalledPluginFactoryV1 for MissingApproverConfiguration {
+        type Configuration = Self;
+        type Plugin = GatewayActionPlugin;
+        type Approver = super::GatewayWorldActionApprover;
+
+        fn configuration_details(_configuration: &Self) -> Vec<u8> {
+            Vec::new()
+        }
+
+        fn build(
+            _configuration: &Self,
+            inputs: &PluginRunInputsV1,
+        ) -> InstalledPluginProductV1<GatewayActionPlugin, super::GatewayWorldActionApprover>
+        {
+            let product = GatewayActionPlugin::build(
+                &super::FrozenGatewayActionConfiguration::resolve(Vec::new()).test_ok(),
+                inputs,
+            );
+            InstalledPluginProductV1 {
+                approver: None,
+                ..product
+            }
+        }
+    }
+
+    #[test]
+    fn a_gateway_product_without_its_approver_is_refused() {
+        let entry = HostCatalogueEntryV1::<MissingApproverConfiguration>::gateway();
+        let missing = Err(
+            RuntimeError::from(OutputAdmissionErrorV1::CallbackMismatch { kind: "approver" })
+                .to_string(),
+        );
+        let mut registry = PluginRegistry::new().without_erasure_gate();
+        let registered = registry.register_host_catalogue_fixture(
+            &entry,
+            &MissingApproverConfiguration,
+            &PluginRunInputsV1::unstepped(),
+            "deterministic-local-v1",
+        );
+        assert_eq!(registered.map_err(|error| error.to_string()), missing);
+        assert!(registry.is_empty());
+        let described = entry.scenario_room_catalogue_v1(&MissingApproverConfiguration);
+        assert_eq!(
+            described.map(drop).map_err(|error| error.to_string()),
+            missing
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -581,6 +642,7 @@ mod coverage_tests {
             .register_from_host_catalogue_entry(
                 &HostCatalogueEntryV1::<CountedGatewayConfiguration>::gateway(),
                 &configuration,
+                &PluginRunInputsV1::unstepped(),
                 "live-local-v1",
             )
             .test_ok();
@@ -609,6 +671,7 @@ mod coverage_tests {
             .register_host_catalogue_fixture(
                 &HostCatalogueEntryV1::<CountedGatewayConfiguration>::gateway(),
                 &configuration,
+                &PluginRunInputsV1::unstepped(),
                 "deterministic-local-v1",
             )
             .test_ok();
@@ -649,11 +712,13 @@ mod coverage_tests {
             registry.register_from_host_catalogue_entry(
                 &foreign,
                 &ForeignApproverConfiguration,
+                &PluginRunInputsV1::unstepped(),
                 "live-local-v1",
             ),
             registry.register_host_catalogue_fixture(
                 &foreign,
                 &ForeignApproverConfiguration,
+                &PluginRunInputsV1::unstepped(),
                 "deterministic-local-v1",
             ),
         ] {
@@ -668,6 +733,7 @@ mod coverage_tests {
             registry.register_host_catalogue_fixture(
                 &HostCatalogueEntryV1::<ExtraReducerConfiguration>::gateway(),
                 &ExtraReducerConfiguration,
+                &PluginRunInputsV1::unstepped(),
                 "deterministic-local-v1",
             ),
             Err(RuntimeError::CapabilityMismatch { .. })
@@ -712,6 +778,7 @@ mod coverage_tests {
                 .register_host_catalogue_fixture(
                     &HostCatalogueEntryV1::<GatewayActionPlugin>::gateway(),
                     frozen,
+                    &PluginRunInputsV1::unstepped(),
                     "deterministic-local-v1",
                 )
                 .test_ok();
@@ -1469,6 +1536,8 @@ pub struct Gateway {
     /// Whether receipt maintenance lets action admission proceed (ADR-141
     /// P38).
     action_readiness: simulated_action::ActionAdmissionReadinessV1,
+    /// The counterfactual Timelines, quota and worker wake.
+    counterfactual: counterfactual_service::CounterfactualStateV1,
 }
 
 enum GatewayProtection {
@@ -1560,18 +1629,20 @@ impl pos_runtime::InstalledPluginFactoryV1 for GatewayActionPlugin {
 
     fn build(
         configuration: &FrozenGatewayActionConfiguration,
+        inputs: &pos_runtime::PluginRunInputsV1,
     ) -> pos_runtime::InstalledPluginProductV1<Self, GatewayWorldActionApprover> {
         pos_runtime::InstalledPluginProductV1 {
             plugin: Self {
-                id: PluginId::new(),
+                id: inputs.plugin_id,
             },
             reducer: None,
-            approver: GatewayWorldActionApprover(
+            driver: None,
+            approver: Some(GatewayWorldActionApprover(
                 WorldPlugin::new()
                     .with_allowed_actions(configuration.allowed_action_kinds.clone())
                     .with_catalogue_version(configuration.catalogue_version)
                     .with_bodies(configuration.bodies.clone()),
-            ),
+            )),
         }
     }
 }
@@ -1583,6 +1654,7 @@ fn gateway_action_registry_with(
         &mut PluginRegistry,
         &pos_runtime::HostCatalogueEntryV1<GatewayActionPlugin>,
         &FrozenGatewayActionConfiguration,
+        &pos_runtime::PluginRunInputsV1,
     ) -> Result<(), pos_runtime::RuntimeError>,
 ) -> Result<PluginRegistry, pos_runtime::RuntimeError> {
     let frozen = FrozenGatewayActionConfiguration::resolve(bodies)?;
@@ -1591,6 +1663,7 @@ fn gateway_action_registry_with(
         &mut registry,
         &pos_runtime::HostCatalogueEntryV1::gateway(),
         &frozen,
+        &pos_runtime::PluginRunInputsV1::unstepped(),
     )?;
     if let Some(authority) = authority {
         registry = registry.with_consent_authority(authority);
@@ -1641,8 +1714,8 @@ fn gateway_action_registry_builder(
     authority: Option<ConsentAuthority>,
     registration_profile_id: &str,
 ) -> Result<PluginRegistry, pos_runtime::RuntimeError> {
-    gateway_action_registry_with(bodies, authority, |registry, entry, frozen| {
-        registry.register_from_host_catalogue_entry(entry, frozen, registration_profile_id)
+    gateway_action_registry_with(bodies, authority, |registry, entry, frozen, inputs| {
+        registry.register_from_host_catalogue_entry(entry, frozen, inputs, registration_profile_id)
     })
 }
 
@@ -1666,8 +1739,8 @@ fn fixture_action_registry_for_profile(
     authority: Option<ConsentAuthority>,
     profile_id: &str,
 ) -> Result<PluginRegistry, pos_runtime::RuntimeError> {
-    gateway_action_registry_with(bodies, authority, |registry, entry, frozen| {
-        registry.register_host_catalogue_fixture(entry, frozen, profile_id)
+    gateway_action_registry_with(bodies, authority, |registry, entry, frozen, inputs| {
+        registry.register_host_catalogue_fixture(entry, frozen, inputs, profile_id)
     })
 }
 
@@ -2658,6 +2731,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
         .schedule_startup_consent_cleanup())
     }
@@ -2692,6 +2766,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -2918,6 +2993,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -2965,6 +3041,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -3002,6 +3079,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -3040,6 +3118,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -3077,6 +3156,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
         .schedule_startup_consent_cleanup())
     }
@@ -3114,6 +3194,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -3313,11 +3394,26 @@ impl Gateway {
     }
 
     fn client_timeline(&self, timeline: TimelineId) -> Result<TimelineId, GatewayError> {
-        if self.host_timelines().contains(timeline) {
+        if self.hidden_from_clients(timeline) {
             Err(GatewayError::ResourceUnavailable)
         } else {
             Ok(timeline)
         }
+    }
+
+    /// Whether no client route may name `timeline`.
+    fn hidden_from_clients(&self, timeline: TimelineId) -> bool {
+        #[cfg(target_os = "linux")]
+        let counterfactual = self
+            .counterfactual
+            .hides(timeline, self.authorization.as_deref());
+        // No counterfactual Timeline exists without the executor.
+        #[cfg(not(target_os = "linux"))]
+        let counterfactual = {
+            let counterfactual_service::CounterfactualStateV1 = self.counterfactual;
+            false
+        };
+        counterfactual || self.host_timelines().contains(timeline)
     }
 
     /// Append one Gateway-owned consent revocation at its durable fence.
@@ -4153,6 +4249,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
     }
 
@@ -4174,6 +4271,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
     }
 
@@ -4204,6 +4302,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
     }
 }
@@ -8331,6 +8430,7 @@ mod tests {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         };
         assert!(matches!(
             fail_create.create_timeline("x", None).await,
@@ -8355,6 +8455,7 @@ mod tests {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         };
         assert!(matches!(
             fail_list.create_timeline("x", None).await,
@@ -8405,6 +8506,7 @@ mod tests {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         };
         assert!(matches!(
             missing
@@ -8452,6 +8554,7 @@ mod tests {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
     }
 

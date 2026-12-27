@@ -62,7 +62,9 @@ pub(super) const fn read_refusal(
     }
 }
 
-const fn marker_refusal(error: RequestsErrorV1) -> WriteRefusalV1 {
+/// How a refused command on the host requests Timeline is answered.
+#[must_use]
+pub const fn marker_refusal(error: RequestsErrorV1) -> WriteRefusalV1 {
     match error {
         RequestsErrorV1::Host(error) => refusal_of(error),
         RequestsErrorV1::Read(error) => read_refusal(error),
@@ -113,15 +115,30 @@ fn bound_result(event: &Event, claim: ClaimRefV1<'_>) -> Option<MemberResultV1> 
         .filter(|result| bound && result.claim_event_id == claim.claim_event_id)
 }
 
+/// A stored member result of a claim.
+pub(super) struct StoredResultV1 {
+    /// The decoded record.
+    pub(super) record: MemberResultV1,
+    /// The BLAKE3 digest of the stored Event payload.
+    pub(super) payload_digest: [u8; 32],
+}
+
+fn stored_result(event: &Event, claim: ClaimRefV1<'_>) -> Option<StoredResultV1> {
+    bound_result(event, claim).map(|record| StoredResultV1 {
+        record,
+        payload_digest: *blake3::hash(event.payload.as_slice()).as_bytes(),
+    })
+}
+
 /// Every result of `claim`, or `None` when one of them is corrupt.
 pub(super) fn claim_results(
     events: &[Event],
     claim: ClaimRefV1<'_>,
-) -> Option<Vec<MemberResultV1>> {
+) -> Option<Vec<StoredResultV1>> {
     events
         .iter()
         .filter(|event| belongs(event, claim))
-        .map(|event| bound_result(event, claim))
+        .map(|event| stored_result(event, claim))
         .collect()
 }
 
@@ -190,6 +207,7 @@ pub fn read_member_results(
 ) -> Result<Vec<MemberResultV1>, WriteRefusalV1> {
     root_events(host, root_of(claim))
         .and_then(|events| claim_results(&events, claim).ok_or(WriteRefusalV1::Refused))
+        .map(|results| results.into_iter().map(|stored| stored.record).collect())
 }
 
 fn append_result_event(

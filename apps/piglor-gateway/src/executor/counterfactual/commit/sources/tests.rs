@@ -66,8 +66,12 @@ fn input() -> ScenarioRoomInputV1 {
 /// Commit one room, answering its claim reference and expected values.
 fn create_room(
     host: &mut ErasureExecutionHostV1,
+    participants: Vec<RoomParticipantV1>,
 ) -> (RoomRevisionRefV1, Box<StoredRoomRevisionV1>) {
-    let input = input();
+    let input = ScenarioRoomInputV1 {
+        participants,
+        ..input()
+    };
     let admission = RoomAdmissionV1 {
         catalogue: crate::scenario_room::room_catalogue(),
         governance_record: Some(input.governance_ref),
@@ -124,9 +128,15 @@ impl Sources {
 
     /// The room and parent written through `host`.
     #[must_use]
-    pub fn on(mut host: ErasureExecutionHostV1) -> Self {
+    pub fn on(host: ErasureExecutionHostV1) -> Self {
+        Self::of(host, input().participants)
+    }
+
+    /// [`Self::on`] with a room of `participants`.
+    #[must_use]
+    pub fn of(mut host: ErasureExecutionHostV1, participants: Vec<RoomParticipantV1>) -> Self {
         drop(test_bound_host(&mut host, GatewayModeProfileIdV1::Local));
-        let (room, stored) = create_room(&mut host);
+        let (room, stored) = create_room(&mut host, participants);
         let draft = EventDraft::new(
             EntityId::from_ulid(Ulid::from(0x0e_u128)),
             Kind::new("world.observed"),
@@ -169,6 +179,20 @@ impl Sources {
     }
 }
 
+fn participant_scope(allows_set: bool) -> RoomScopeV1 {
+    let participant = EntityId::from_ulid(Ulid::from(0x52_u128));
+    RoomScopeV1::new([participant.to_string()], allows_set)
+}
+
+#[test]
+fn only_the_set_bit_permits_an_intervention_value() {
+    for (policy, allows_set) in [(0, false), (1, true), (2, false), (3, true)] {
+        let mut given = input();
+        given.intervention_policy = policy;
+        assert_eq!(room_scope(&given), participant_scope(allows_set));
+    }
+}
+
 fn assert_values(mut sources: Sources) {
     let first = sources.chain_hash(1);
     let second = sources.chain_hash(2);
@@ -181,10 +205,12 @@ fn assert_values(mut sources: Sources) {
             descriptor_hash: sources.descriptor_hash,
             scheduler_seed: [4; 32],
             plugin_composition_hash: sources.composition_hash,
+            scope: participant_scope(true),
+            participants: input().participants,
         },
         parent_cut_digest: first,
     };
-    assert_eq!(sources.load(1), Ok(expected));
+    assert_eq!(sources.load(1), Ok(expected.clone()));
     let later = CommitSourcesV1 {
         parent_cut_digest: second,
         ..expected

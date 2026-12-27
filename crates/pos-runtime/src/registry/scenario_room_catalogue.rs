@@ -1,6 +1,8 @@
 use pos_core::Plugin;
 
-use super::catalogue::{first_broken_link, HostCatalogueEntryV1, InstalledPluginFactoryV1};
+use super::catalogue::{
+    first_broken_link, HostCatalogueEntryV1, InstalledPluginFactoryV1, PluginRunInputsV1,
+};
 use super::PluginRegistry;
 use crate::composition::PluginAvailabilityV1;
 use crate::error::RuntimeError;
@@ -38,7 +40,8 @@ impl PluginRegistry {
 
 impl<F: InstalledPluginFactoryV1> HostCatalogueEntryV1<F> {
     /// Build a Scenario Room catalogue from the reviewed factory's Plugin
-    /// product. This checks the Plugin and approver links before reading its
+    /// product. This checks the Plugin link and the approver link, including
+    /// that an approver is present when the entry names one, before reading its
     /// name, version, and capability-set hash. It does not register, admit, or
     /// run the product.
     ///
@@ -51,14 +54,15 @@ impl<F: InstalledPluginFactoryV1> HostCatalogueEntryV1<F> {
         &self,
         frozen_configuration: &F::Configuration,
     ) -> Result<ScenarioRoomCatalogueV1, RuntimeError> {
-        let product = F::build(frozen_configuration);
+        let product = F::build(frozen_configuration, &PluginRunInputsV1::unstepped());
         first_broken_link([
             (
                 self.spec.accepts_plugin(&product.plugin),
                 crate::OutputAdmissionErrorV1::PluginMismatch,
             ),
             (
-                self.spec.accepts_approver::<F::Approver>(),
+                self.spec
+                    .accepts_product_approver(product.approver.as_ref()),
                 crate::OutputAdmissionErrorV1::CallbackMismatch { kind: "approver" },
             ),
         ])
@@ -115,13 +119,48 @@ mod tests {
 
         fn build(
             _configuration: &(),
+            inputs: &PluginRunInputsV1,
         ) -> InstalledPluginProductV1<DescribedPlugin, NoActionApproverV1> {
             InstalledPluginProductV1 {
-                plugin: DescribedPlugin(PluginId::new()),
+                plugin: DescribedPlugin(inputs.plugin_id),
                 reducer: None,
-                approver: NoActionApproverV1,
+                driver: None,
+                approver: None,
             }
         }
+    }
+
+    struct ApprovedFactory;
+
+    impl InstalledPluginFactoryV1 for ApprovedFactory {
+        type Configuration = ();
+        type Plugin = DescribedPlugin;
+        type Approver = NoActionApproverV1;
+
+        fn configuration_details(_configuration: &()) -> Vec<u8> {
+            Vec::new()
+        }
+
+        fn build(
+            _configuration: &(),
+            inputs: &PluginRunInputsV1,
+        ) -> InstalledPluginProductV1<DescribedPlugin, NoActionApproverV1> {
+            InstalledPluginProductV1 {
+                plugin: DescribedPlugin(inputs.plugin_id),
+                reducer: None,
+                driver: None,
+                approver: Some(NoActionApproverV1),
+            }
+        }
+    }
+
+    #[test]
+    fn a_generated_entry_accepts_a_product_with_an_approver() {
+        let entry = HostCatalogueEntryV1::<ApprovedFactory> {
+            spec: crate::output_admission::OutputPolicySourceV1::Generated,
+            factory: std::marker::PhantomData,
+        };
+        assert!(entry.scenario_room_catalogue_v1(&()).is_ok());
     }
 
     /// An entry whose reviewed source accepts its product describes that

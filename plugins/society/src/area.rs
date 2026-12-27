@@ -7,7 +7,9 @@ use pos_core::{
 use pos_runtime::{
     counterfactual::intervention_value::intervention_value_micro_from_cbor_v1,
     driver::{InterventionInputV1, InterventionTargetV1},
-    DeclaredOutputV1, DirectInputRefV1, Driver, ObservationView, RuntimeError, StepOutput,
+    CatalogueDriverV1, DeclaredOutputV1, DirectInputRefV1, Driver, InstalledPluginFactoryV1,
+    InstalledPluginProductV1, NoActionApproverV1, ObservationView, PluginRunInputsV1, RuntimeError,
+    StepOutput, EMPTY_CONFIGURATION_DETAILS_V1,
 };
 
 use crate::{decode_signal, draft_signal_of_type, SocietyDimension, SocietySignal};
@@ -25,7 +27,19 @@ pub const EVENT_TYPE_SIGNAL_AREA_C: &str = "society.signal.area_c";
 pub const AREA_A_INTERVENTION_SCHEMA_ID: u32 = 7001;
 
 /// Field of the Intervention target that area A declares.
-pub const AREA_A_INTERVENTION_FIELD: &str = "signal";
+pub const AREA_A_INTERVENTION_FIELD: &str = "signal_a";
+
+/// Schema ID of the Intervention target that area B declares.
+pub const AREA_B_INTERVENTION_SCHEMA_ID: u32 = 7002;
+
+/// Field of the Intervention target that area B declares.
+pub const AREA_B_INTERVENTION_FIELD: &str = "signal_b";
+
+/// Schema ID of the Intervention target that area C declares.
+pub const AREA_C_INTERVENTION_SCHEMA_ID: u32 = 7003;
+
+/// Field of the Intervention target that area C declares.
+pub const AREA_C_INTERVENTION_FIELD: &str = "signal_c";
 
 /// Factor area B applies to the value of the last area A Event it observes.
 pub const AREA_B_REACTION_VALUE: f64 = 0.5;
@@ -36,7 +50,7 @@ pub const AREA_C_REACTION_VALUE: f64 = 0.75;
 /// One of the three areas of the society scenario.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SocietyArea {
-    /// The area that reacts to an Intervention.
+    /// The area that reacts to no other area.
     A,
     /// The area that reacts to area A.
     B,
@@ -91,6 +105,26 @@ impl SocietyArea {
         }
     }
 
+    /// Schema ID of the Intervention target the area declares.
+    #[must_use]
+    pub const fn intervention_schema_id(self) -> u32 {
+        match self {
+            Self::A => AREA_A_INTERVENTION_SCHEMA_ID,
+            Self::B => AREA_B_INTERVENTION_SCHEMA_ID,
+            Self::C => AREA_C_INTERVENTION_SCHEMA_ID,
+        }
+    }
+
+    /// Field of the Intervention target the area declares.
+    #[must_use]
+    pub const fn intervention_field(self) -> &'static str {
+        match self {
+            Self::A => AREA_A_INTERVENTION_FIELD,
+            Self::B => AREA_B_INTERVENTION_FIELD,
+            Self::C => AREA_C_INTERVENTION_FIELD,
+        }
+    }
+
     /// Area whose Events trigger this area and the factor it applies to their value.
     #[must_use]
     pub const fn reaction(self) -> Option<(Self, f64)> {
@@ -109,6 +143,13 @@ impl SocietyArea {
             .collect()
     }
 }
+
+/// The names of the area Drivers, in registration order.
+pub const SOCIETY_AREA_DRIVER_ORDER_V1: [&str; 3] = [
+    SocietyArea::A.driver_name(),
+    SocietyArea::B.driver_name(),
+    SocietyArea::C.driver_name(),
+];
 
 /// Plugin of one society area, with a Driver and no Reducer.
 pub struct SocietyAreaPlugin {
@@ -146,7 +187,40 @@ impl Plugin for SocietyAreaPlugin {
     }
 }
 
+/// The catalogue factory of the three areas; the configuration names the one.
+impl InstalledPluginFactoryV1 for SocietyAreaPlugin {
+    type Configuration = SocietyArea;
+    type Plugin = Self;
+    type Approver = NoActionApproverV1;
+
+    fn configuration_details(_area: &SocietyArea) -> Vec<u8> {
+        EMPTY_CONFIGURATION_DETAILS_V1.to_vec()
+    }
+
+    fn build(
+        area: &SocietyArea,
+        inputs: &PluginRunInputsV1,
+    ) -> InstalledPluginProductV1<Self, NoActionApproverV1> {
+        InstalledPluginProductV1 {
+            plugin: Self {
+                id: inputs.plugin_id,
+                area: *area,
+            },
+            reducer: None,
+            driver: Some(CatalogueDriverV1::new(SocietyAreaDriver::new(
+                *area,
+                inputs.driver_entity,
+            ))),
+            approver: None,
+        }
+    }
+}
+
 /// Driver of one society area: emits one signal of its area per step.
+///
+/// Once it sees an Intervention on its own target, it emits the last assigned
+/// value instead of reacting to its neighbour, and names the Interventions, not
+/// the neighbour's Events, as its inputs.
 pub struct SocietyAreaDriver {
     area: SocietyArea,
     entity: EntityId,
@@ -213,6 +287,7 @@ fn micro_signal(value_micro: i64) -> f64 {
 
 /// The signal of the last assigned value, naming every Intervention read.
 fn intervention_reaction(
+    area: SocietyArea,
     interventions: &[InterventionInputV1],
 ) -> Result<(f64, Vec<DirectInputRefV1>), RuntimeError> {
     interventions
@@ -221,7 +296,7 @@ fn intervention_reaction(
             intervention_value_micro_from_cbor_v1(input.value())
                 .map(|value_micro| (value_micro, input.root()))
                 .ok_or_else(|| RuntimeError::InvalidPayload {
-                    event_type: EVENT_TYPE_SIGNAL_AREA_A.to_owned(),
+                    event_type: area.event_type().to_owned(),
                     reason: "an Intervention value is not a canonical integer".to_owned(),
                 })
         })
@@ -248,9 +323,12 @@ impl Driver for SocietyAreaDriver {
         _timeline: TimelineId,
         observations: ObservationView<'_>,
     ) -> Result<StepOutput, RuntimeError> {
+        let interventions = observations.interventions();
         let reaction = match self.area.reaction() {
-            Some((trigger, factor)) => Ok(event_reaction(trigger, factor, observations.events())),
-            None => intervention_reaction(observations.interventions()),
+            Some((trigger, factor)) if interventions.is_empty() => {
+                Ok(event_reaction(trigger, factor, observations.events()))
+            }
+            _ => intervention_reaction(self.area, interventions),
         };
         reaction.map(|(value, direct_inputs)| {
             let signal = SocietySignal {
@@ -275,12 +353,9 @@ impl Driver for SocietyAreaDriver {
     }
 
     fn intervention_targets(&self) -> Vec<InterventionTargetV1> {
-        match self.area {
-            SocietyArea::A => vec![InterventionTargetV1 {
-                target_schema_id: AREA_A_INTERVENTION_SCHEMA_ID,
-                target_field: AREA_A_INTERVENTION_FIELD.to_owned(),
-            }],
-            SocietyArea::B | SocietyArea::C => Vec::new(),
-        }
+        vec![InterventionTargetV1 {
+            target_schema_id: self.area.intervention_schema_id(),
+            target_field: self.area.intervention_field().to_owned(),
+        }]
     }
 }

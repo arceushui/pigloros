@@ -4,7 +4,7 @@
 //! Gateway:
 //!
 //! - the four canonical records: `EXQ1`, the claim payload of an
-//!   `export.request.v1` Event ([`ExportClaimV1`]); `EXE1`, the `events`
+//!   `export.request.v1` Event ([`ExportClaimV1`]); `EXE2`, the `events`
 //!   member of one Timeline ([`ExportEventsMemberV1`]); `EXR1`, the member of
 //!   one Preference or `OptionSpec` revision ([`ExportRevisionMemberV1`]); and
 //!   `EXM1`, the unsigned export manifest ([`ExportManifestV1`]);
@@ -32,8 +32,8 @@ use pos_core::{
     ArtifactOptionalityV1, ArtifactRedactionStateV1, ArtifactStateV1, ArtifactTransitionRuleV1,
     CorrelationId, EntityId, ErasureArtifactClassV1, ErasureHostErrorV1, ErasureReferenceV1,
     ErasureReplayClaimV1, Event, EventId, GatewayModeBindingRecordV1, GatewayModeProfileRefV1,
-    GatewayRevisionKeyV1, GatewayRevisionKindV1, GatewayRevisionStateV1, Hash, KeyIdentityV1,
-    KeyRoleV1, Kind, OwnerIdV1, RegisteredArtifactV1, ReplayClaimEvaluatorV1, TimelineId,
+    GatewayRevisionKeyV1, GatewayRevisionKindV1, GatewayRevisionStateV1, KeyIdentityV1, KeyRoleV1,
+    Kind, OwnerIdV1, RegisteredArtifactV1, ReplayClaimEvaluatorV1, TimelineId,
 };
 use ulid::Ulid;
 
@@ -124,10 +124,11 @@ pub const EXPORT_ARTIFACT_STATES_V1: [ArtifactStateV1; 12] = [
     ArtifactStateV1::Invalidated,
 ];
 /// Every store fact a data member can have, in mapping order.
-pub const EXPORT_MEMBER_FACTS_V1: [SubjectExportMemberFactV1; 5] = [
+pub const EXPORT_MEMBER_FACTS_V1: [SubjectExportMemberFactV1; 6] = [
     SubjectExportMemberFactV1::TimelineReadable,
     SubjectExportMemberFactV1::TimelineWithheld,
     SubjectExportMemberFactV1::TimelineFrozen,
+    SubjectExportMemberFactV1::TimelineHidden,
     SubjectExportMemberFactV1::RevisionPresent,
     SubjectExportMemberFactV1::RevisionErased,
 ];
@@ -142,14 +143,14 @@ const CUT_DOMAIN: &[u8] = b"PiglorOS.GatewaySubjectExportCut.v1\0";
 const PROVENANCE_DOMAIN: &[u8] = b"PiglorOS.GatewaySubjectExportProvenance.v1\0";
 const PROVENANCE_ORIGIN: &str = "host-derived";
 const CLAIM_MAGIC: &str = "EXQ1";
-const EVENTS_MAGIC: &str = "EXE1";
+const EVENTS_MAGIC: &str = "EXE2";
 const REVISION_MAGIC: &str = "EXR1";
 const MANIFEST_MAGIC: &str = "EXM1";
 const MANIFEST_SIGNATURE: &str = "unsigned";
 const RECORD_VERSION: u64 = 1;
 const EVENT_SCHEMA_VERSION: u64 = 1;
 const CLAIM_FIELDS: usize = 11;
-const EVENTS_FIELDS: usize = 9;
+const EVENTS_FIELDS: usize = 8;
 const REVISION_FIELDS: usize = 9;
 const MANIFEST_FIELDS: usize = 10;
 const MANIFEST_ROW_FIELDS: usize = 9;
@@ -186,6 +187,19 @@ const REVISION_REGISTRATION: Registration = (
     ArtifactDataClassV1::PrivateSubjectData,
     ArtifactTransitionRuleV1::RetainStructure,
 );
+/// The registration and state input of each [`SubjectExportMemberFactV1`], in
+/// its declaration order.
+const MEMBER_EVALUATOR_INPUTS: [(Registration, ArtifactStateV1); 6] = [
+    (TIMELINE_REGISTRATION, ArtifactStateV1::Retained),
+    (TIMELINE_REGISTRATION, ArtifactStateV1::TransitionApplied),
+    (TIMELINE_REGISTRATION, ArtifactStateV1::Invalidated),
+    (
+        TIMELINE_REGISTRATION,
+        ArtifactStateV1::MissingRequiredOutput,
+    ),
+    (REVISION_REGISTRATION, ArtifactStateV1::Retained),
+    (REVISION_REGISTRATION, ArtifactStateV1::TransitionApplied),
+];
 /// Never answered: a one-row evaluation always succeeds.
 const UNEVALUATED: ExportMemberEvaluationV1 = ExportMemberEvaluationV1 {
     state: ArtifactRedactionStateV1::EvidenceMissing,
@@ -208,7 +222,7 @@ pub enum SubjectExportErrorV1 {
 pub enum SubjectExportClassV1 {
     /// The `EXM1` manifest, member 0 of every export.
     ReproManifest,
-    /// One `EXE1` Timeline member.
+    /// One `EXE2` Timeline member.
     Events,
     /// One `EXR1` revision member.
     Revisions,
@@ -232,6 +246,8 @@ pub enum SubjectExportMemberFactV1 {
     TimelineWithheld,
     /// The Timeline's `Export` fence answers `AccessFrozen`.
     TimelineFrozen,
+    /// The store hides the whole Timeline for geographic evidence.
+    TimelineHidden,
     /// The revision is stored with its content.
     RevisionPresent,
     /// The revision was erased; only its tombstone remains.
@@ -269,7 +285,7 @@ pub struct ExportClaimTimelineV1 {
     pub timeline_id: TimelineId,
     /// Its segment-local head at creation.
     pub local_head: u64,
-    /// Whether it was readable, that is not frozen, at creation.
+    /// Whether it was readable, neither frozen nor hidden, at creation.
     pub available_at_creation: bool,
 }
 
@@ -367,11 +383,13 @@ pub struct ExportForkPointV1 {
     pub parent: TimelineId,
     /// The parent sequence the Fork was cut at.
     pub fork_seq: u64,
-    /// The parent's chain hash at `fork_seq`.
-    pub parent_fork_hash: [u8; 32],
 }
 
-/// The `EXE1` member of one Timeline (ADR-142 P10); its head is its row count.
+/// The `EXE2` member of one Timeline; its head is its row count.
+///
+/// A Fork holds no chain hash of its parent: the hash covers every parent
+/// Event without a secret, so it would let a reader test guesses about a
+/// withheld one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportEventsMemberV1 {
     /// The Timeline.
@@ -519,13 +537,11 @@ pub enum ExportReadErrorV1 {
     DeadlineExceeded,
 }
 
-/// The own-segment Events of one `events` member and its parent hash.
+/// The own-segment Events of one `events` member.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportTimelineReadV1 {
     /// The Events from local sequence 1 to the pinned head, renumbered local.
     pub events: Vec<Event>,
-    /// The parent's chain hash at the Fork point, for a Fork.
-    pub parent_fork_hash: Option<Hash>,
 }
 
 /// The ADR-142 P13 code of a member class.
@@ -562,23 +578,7 @@ pub const fn export_class_name_v1(class: SubjectExportClassV1) -> &'static str {
 /// the fact, and the claim before it is always `Exact`.
 #[must_use]
 pub const fn export_member_state_v1(fact: SubjectExportMemberFactV1) -> ExportEvaluatorRowV1 {
-    let (registration, state) = match fact {
-        SubjectExportMemberFactV1::TimelineReadable => {
-            (TIMELINE_REGISTRATION, ArtifactStateV1::Retained)
-        }
-        SubjectExportMemberFactV1::TimelineWithheld => {
-            (TIMELINE_REGISTRATION, ArtifactStateV1::TransitionApplied)
-        }
-        SubjectExportMemberFactV1::TimelineFrozen => {
-            (TIMELINE_REGISTRATION, ArtifactStateV1::Invalidated)
-        }
-        SubjectExportMemberFactV1::RevisionPresent => {
-            (REVISION_REGISTRATION, ArtifactStateV1::Retained)
-        }
-        SubjectExportMemberFactV1::RevisionErased => {
-            (REVISION_REGISTRATION, ArtifactStateV1::TransitionApplied)
-        }
-    };
+    let (registration, state) = MEMBER_EVALUATOR_INPUTS[fact as usize];
     let (artifact_class, data_class, transition_rule) = registration;
     ExportEvaluatorRowV1 {
         artifact_class,
@@ -786,7 +786,7 @@ pub fn export_event_rows_v1(
     })
 }
 
-/// The `EXE1` bytes of one Timeline member of `actor`'s export (ADR-142 P10).
+/// The `EXE2` bytes of one Timeline member of `actor`'s export.
 ///
 /// # Errors
 /// [`SubjectExportErrorV1::Invalid`] when a kept row is another entity's or
@@ -810,8 +810,6 @@ pub fn encode_export_events_member_v1(
     );
     write_export_optional(&mut out, fork.map(|fork| fork.fork_seq), cbor::unsigned);
     cbor::unsigned(&mut out, cbor::length(member.rows.len()));
-    let hash = fork.map(|fork| fork.parent_fork_hash);
-    write_export_optional(&mut out, hash, |out, hash| cbor::bytes(out, &hash));
     cbor::array(&mut out, member.rows.len());
     for (position, row) in (1..).zip(&member.rows) {
         write_export_row(&mut out, position, row);
@@ -825,7 +823,7 @@ pub fn encode_export_events_member_v1(
         .ok_or(SubjectExportErrorV1::Invalid)
 }
 
-/// Read an `EXE1` member of `actor`'s export back.
+/// Read an `EXE2` member of `actor`'s export back.
 ///
 /// # Errors
 /// [`SubjectExportErrorV1::Corrupt`] for bytes over 8 MiB, an `owner` that
@@ -988,7 +986,7 @@ pub fn decode_export_manifest_v1(
 /// The lifecycle of an export from each member's creation bit and fact (ADR-142 P19).
 ///
 /// It is `Degraded` exactly when a member available at creation is now a
-/// frozen Timeline or an erased revision.
+/// frozen or hidden Timeline or an erased revision.
 #[must_use]
 pub fn export_lifecycle_v1(
     members: &[(bool, SubjectExportMemberFactV1)],
@@ -998,6 +996,7 @@ pub fn export_lifecycle_v1(
             && matches!(
                 fact,
                 SubjectExportMemberFactV1::TimelineFrozen
+                    | SubjectExportMemberFactV1::TimelineHidden
                     | SubjectExportMemberFactV1::RevisionErased
             )
     });
@@ -1034,6 +1033,7 @@ const fn export_fact_is_timeline(fact: SubjectExportMemberFactV1) -> bool {
         SubjectExportMemberFactV1::TimelineReadable
             | SubjectExportMemberFactV1::TimelineWithheld
             | SubjectExportMemberFactV1::TimelineFrozen
+            | SubjectExportMemberFactV1::TimelineHidden
     )
 }
 
@@ -1107,10 +1107,13 @@ fn export_row_is_valid(row: &ExportManifestRowV1, include: ExportIncludeV1) -> b
     } else {
         include.revisions
     };
-    let frozen = matches!(row.fact, SubjectExportMemberFactV1::TimelineFrozen);
+    let without_bytes = matches!(
+        row.fact,
+        SubjectExportMemberFactV1::TimelineFrozen | SubjectExportMemberFactV1::TimelineHidden
+    );
     [
         export_fact_is_timeline(row.fact) == timeline,
-        row.content.is_none() == frozen,
+        row.content.is_none() == without_bytes,
         row.content.is_none_or(|content| {
             usize::try_from(content.byte_size).is_ok_and(|size| size <= MAX_EXPORT_MEMBER_BYTES_V1)
         }),
@@ -1478,17 +1481,13 @@ fn read_export_events_member(
     let parent = reader.export_optional(ExportReaderV1::export_fixed::<16>);
     let fork_seq = reader.export_optional(ExportReaderV1::export_uint);
     reader.export_uint();
-    let parent_fork_hash = reader.export_optional(ExportReaderV1::export_fixed::<32>);
     let rows = reader.export_list(usize::MAX, read_export_row);
-    let fork =
-        parent
-            .zip(fork_seq)
-            .zip(parent_fork_hash)
-            .map(|((parent, fork_seq), parent_fork_hash)| ExportForkPointV1 {
-                parent: TimelineId::from_ulid(Ulid::from_bytes(parent)),
-                fork_seq,
-                parent_fork_hash,
-            });
+    let fork = parent
+        .zip(fork_seq)
+        .map(|(parent, fork_seq)| ExportForkPointV1 {
+            parent: TimelineId::from_ulid(Ulid::from_bytes(parent)),
+            fork_seq,
+        });
     ExportEventsMemberV1 {
         timeline_id,
         actor_owned: owner == Some(actor.inner().to_bytes()),

@@ -112,6 +112,7 @@ mod pipeline_public;
 mod provisional_dependency_public;
 mod repro_manifest_public;
 mod repro_manifest_root_public;
+mod resident_key_store_public;
 mod subject_controlled_predicate;
 mod timeline_envelope_public;
 #[cfg(feature = "authority-trust-root")]

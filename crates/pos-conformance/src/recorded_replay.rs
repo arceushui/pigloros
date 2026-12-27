@@ -64,6 +64,13 @@
 //! scheme documented in [`crate::verification_execution`]; Event payloads are
 //! compared as canonical bytes.
 //!
+//! # One stored result
+//!
+//! [`execute_export_replay_v1`](crate::execute_export_replay_v1) takes the
+//! same steps over the full logical history of an exported Timeline, compares
+//! the published form of the result with one stored value and, when they are
+//! equal, the digest of the history with another. Its host can stop it.
+//!
 //! [`preflight_verification_v1`]: crate::preflight_verification_v1
 
 use crate::{
@@ -71,9 +78,11 @@ use crate::{
     VerificationPreflightCoordinateV1, VerificationPreflightInputV1,
 };
 use pos_core::{
-    CoreError, ErasureArtifactClassV1, ErasureReferenceV1, ReplayClaimEvaluationV1, TimelineExport,
+    CoreError, ErasureArtifactClassV1, ErasureReferenceV1, Event, ReplayClaimEvaluationV1,
+    StateRegistry, TimelineExport, TimelineId,
 };
 use pos_state::ProjectionRegistry;
+use std::collections::HashMap;
 
 use crate::authoritative_comparison::AuthoritativeStreamV1;
 use crate::verification_execution::{
@@ -142,6 +151,41 @@ pub fn execute_recorded_replay_v1(
         expected,
         fixture_digest,
     } = input;
+    let (header, admitted) =
+        admit_recorded_replay(preflight, closure, replay_claim_evaluation, fixture_digest);
+    let rebuilt = admitted.and_then(|(claim, export)| {
+        rebuild_projections(
+            projections,
+            claim,
+            export.timeline.id(),
+            None,
+            &export.events,
+        )
+        .map(|snapshot| (claim, export, snapshot))
+    });
+    rebuilt.map_or_else(
+        |refusal| header.refuse(refusal),
+        |(claim, export, snapshot)| {
+            history_stream(export.timeline.id(), &export.events, &snapshot)
+                .and_then(|actual| header.compare(claim, expected, &actual))
+        },
+    )
+}
+
+/// The result header of one run and, when its closure is admitted, the claim
+/// and the export to fold.
+///
+/// These are the steps before the fold; nothing is read from the export's
+/// Events but their number and their order.
+pub(crate) fn admit_recorded_replay<'a>(
+    preflight: VerificationPreflightInputV1<'_>,
+    closure: RecordedReplayClosureV1<'a>,
+    replay_claim_evaluation: &ReplayClaimEvaluationV1,
+    fixture_digest: Option<[u8; 32]>,
+) -> (
+    ResultHeader,
+    Result<(ReplayClaimV1, &'a TimelineExport), Refusal>,
+) {
     let header = ResultHeader::new(
         &preflight,
         closure
@@ -151,7 +195,7 @@ pub fn execute_recorded_replay_v1(
         fixture_digest,
     );
     let resource_limit = preflight.manifest.resource_limit;
-    let rebuilt = match (closure.timeline_export, closure.licence) {
+    let admitted = match (closure.timeline_export, closure.licence) {
         (Some(export), Some(licence)) if !licence.is_empty() => {
             let closure_digest =
                 recorded_replay_closure_digest_v1(export.artifact_digest.digest(), licence);
@@ -164,28 +208,22 @@ pub fn execute_recorded_replay_v1(
                 })
                 .and_then(|claim| admit_budget(claim, export.export, resource_limit))
                 .and_then(|claim| admit_order(claim, export.export))
-                .and_then(|claim| {
-                    rebuild_projections(
-                        projections,
-                        claim,
-                        export.export.timeline.id(),
-                        &export.export.events,
-                    )
-                    .map(|snapshot| (claim, export.export, snapshot))
-                })
+                .map(|claim| (claim, export.export))
         }
         _ => Err(refuse_incomplete_closure(preflight)),
     };
-    match rebuilt {
-        Ok((claim, export, snapshot)) => authoritative_stream(
-            export.timeline.id().inner().to_bytes(),
-            &export.events,
-            &snapshot,
-            |event| event.id.inner().to_bytes(),
-        )
-        .and_then(|actual| header.compare(claim, expected, &actual)),
-        Err(refusal) => header.refuse(refusal),
-    }
+    (header, admitted)
+}
+
+/// The authoritative stream of one Timeline's recorded history.
+pub(crate) fn history_stream<S: std::hash::BuildHasher>(
+    timeline: TimelineId,
+    events: &[Event],
+    snapshot: &HashMap<String, StateRegistry, S>,
+) -> Result<AuthoritativeStreamV1, CoreError> {
+    authoritative_stream(timeline.inner().to_bytes(), events, snapshot, |event| {
+        event.id.inner().to_bytes()
+    })
 }
 
 fn degrade_claim(
@@ -221,12 +259,13 @@ fn admit_budget(
     }
 }
 
+/// Whether the sequences of `events` are strictly increasing.
+pub(crate) fn in_timeline_order(events: &[Event]) -> bool {
+    events.windows(2).all(|pair| pair[0].seq < pair[1].seq)
+}
+
 fn admit_order(claim: ReplayClaimV1, export: &TimelineExport) -> Result<ReplayClaimV1, Refusal> {
-    if export
-        .events
-        .windows(2)
-        .all(|pair| pair[0].seq < pair[1].seq)
-    {
+    if in_timeline_order(&export.events) {
         Ok(claim)
     } else {
         Err(Refusal {

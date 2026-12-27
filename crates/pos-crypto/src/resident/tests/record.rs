@@ -4,8 +4,9 @@ use crate::resident::record::{
     content_key, info, open_resident_record_v1, seal_resident_record_v1, seal_with_entropy,
     seal_with_salt, ResidentRecordContextV1, MAX_RESIDENT_RECORD_BYTES,
 };
-use crate::resident::{ResidentErrorV1, ResidentRoleV1};
+use crate::resident::ResidentErrorV1;
 use ciborium::Value;
+use pos_core::ResidentRoleV1;
 
 const ONE_KEY_RECORD: &str = "
     8844525352310101487265636f72642d310181501111111111111111111111111111

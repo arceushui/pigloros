@@ -1,4 +1,5 @@
 pub mod claim_consents;
+pub mod claim_ports;
 pub mod claim_records;
 pub mod claim_run;
 pub mod commit;
@@ -7,6 +8,7 @@ pub mod host;
 pub mod host_inputs;
 pub mod member_fork;
 pub mod member_run;
+pub mod member_steps;
 pub mod plan_rebuild;
 pub mod quota;
 pub mod read_models;

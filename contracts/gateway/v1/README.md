@@ -571,6 +571,18 @@ never authorizes another. Every operation is loopback-only. The acting entity is
   `temporarily-unavailable` and `internal-safe-failure`. `retryable` says whether a new request
   with a new key may succeed; a terminal resource is never resumed. Failures after the claim
   are written to the resource and are never HTTP problems.
+- **Generation and provenance.** A `Fork`, an `Ensemble` and an `EnsembleResult` carry
+  `generation` and `provenance` in every state. `generation` is 1 plus the number of the claim's
+  members that have ended, each `complete`, `incomplete` or `failed`: a Fork goes from 1 to 2,
+  and an ensemble of `n` members from 1 to `n + 1`, one step per ended member. It never goes
+  down; after an erasure the read answers `410`. The move from `admitted` to `forking`, a
+  committed Tick, the sealing of the ensemble result and the host terminal marker do not change
+  it, so a client follows progress through `state` and `recomputed_through_tick`. An
+  `EnsembleResult` exists only once every member has ended, so its `generation` is always the
+  member count plus 1. `generation` is not `fork_generation`, the committed generation of one
+  member's Fork Timeline. `provenance` is `{digest, origin}` with `origin` `host-derived`; its
+  digest changes only when a member ends, and an `EnsembleResult` reports the digest of its
+  ensemble.
 - **Claims.** A complete Fork claims its result's `replay_claim`, "deterministic only under the
   named model, artifacts and ExecutionProfile". An `incomplete` Fork's claim is weakened by the
   engine, a `degraded` resource never claims `exact`, and an ensemble's claim is
@@ -722,9 +734,11 @@ to the TRX1 `export_id`.
   `members` page of at most `page_items`, each with `index`, `class`, `ref` (its stable
   identity), `media_type`, `digest` and `byte_size` (both null exactly when `state` is
   `evidence-missing`), `state`, `replay_claim` and `optionality`. A member without evidence is
-  withheld as `/members/<i>/digest` with reason `deleted`, `<i>` being its position in the page,
-  and a page stops before a 65th withheld entry. The export's `replay_claim` is the weakest
-  required member's; `state` is `exported`, or `degraded` once a member available at creation is
+  withheld as `/members/<i>/digest`, `<i>` being its position in the page, and a page stops
+  before a 65th withheld entry. The reason is `deleted`, or `unavailable` for the `events`
+  member of a Timeline the store hides for geographic evidence and does not refuse as frozen,
+  also when that evidence arrives after the export was created. The export's `replay_claim` is
+  the weakest required member's; `state` is `exported`, or `degraded` once a member available at creation is
   `evidence-missing` or `structural-only`. `generation` is the store's redaction generation. An
   unknown export, another subject's and another Principal's answer the same
   `404 not-found-or-unavailable`; a refused decision is `403`, since the decision precedes any
@@ -738,7 +752,9 @@ to the TRX1 `export_id`.
   application/cbor` and the exact bytes; its body is bounded by `export_member_bytes`, not by
   `response_body_bytes`. The `digest` is BLAKE3 of the bytes under the domain
   `PiglorOS.GatewayExportMember.v1` (the manifest under `PiglorOS.GatewayExportManifest.v1`),
-  each followed by a zero byte and the bytes. A member without evidence is `403 deleted`.
+  each followed by a zero byte and the bytes. A member without evidence is `403 deleted`, or
+  `404 not-found-or-unavailable` when its Timeline is hidden for geographic evidence, as the
+  served reads answer that Timeline. A freeze takes precedence and answers `403 deleted`.
 - **Offline evaluation.** The manifest lists every data member with the five published inputs of
   the ADR-060 evaluator and its `ref` as the artifact digest. An offline consumer evaluates
   them and matches each evaluated artifact to its row by `ref`, because the evaluator answers
@@ -787,7 +803,9 @@ receipt or projection, an export page or member body, a Timeline Projection, and
    `availability.state` `partial`, or `unavailable` when nothing is left to show. A `degraded`
    Decision Preview withholds `/recommendation` with reason `deleted` and state `partial`, and
    a Decision Preview whose factual Timeline is erased withholds `/last_action` the same way;
-   an export withholds each member without evidence as `/members/<i>/digest` the same way;
+   an export withholds each erased or frozen member as `/members/<i>/digest` the same way, and
+   the `events` member of a Timeline that is hidden for geographic evidence and not frozen at
+   the same place with reason `unavailable`;
    every other erased resource is wholly refused as in rule 3, so its `availability` withholds
    nothing.
    A Projection page withholds a value the actor may not act on as `unauthorized`, with the

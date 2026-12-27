@@ -22,7 +22,7 @@ A case payload is RFC 8785 JSON with exactly the members `schema`
 optionally `canary` (1 to 64 printable ASCII bytes). An exchange has exactly `router`
 (`loopback` or `spectator`), `method` (`GET` or `POST`), `path`, `expect`, and optionally
 `actor` (`true`), `body` (any JSON value other than null) and `capture` (`"timeline"`,
-`"consent"`, `"room"` or `"erasure"`). An
+`"consent"`, `"room"`, `"erasure"` or `"export"`). An
 optional member that is null is the same as an absent one. A `title` is 1 to 160 printable ASCII
 bytes (space allowed), a `path` 1 to 256 printable ASCII bytes without space, and a sub-case `id`
 is the family prefix, a dot and one or more decimal digits. A payload outside
@@ -65,7 +65,8 @@ of the response of the last earlier sent exchange of the sub-case that sets `cap
 `{room}` in a path is likewise the `id` of the response of the last earlier sent exchange that
 sets `capture` to `room`, and `:revision` is a positive decimal integer without a leading zero.
 The literal `{erasure}` in a path is the `request_id` of the response of the last earlier sent
-exchange that sets `capture` to `erasure`. `:preview` is any non-empty segment; no capture fills
+exchange that sets `capture` to `erasure`, and `{export}` likewise of the last one that sets it to
+`export`. `:preview` is any non-empty segment; no capture fills
 it, since no fixture Gateway admits a Decision Preview before an EPF1 is installed (#305).
 The literal
 `{consent}` in a request body is replaced by the `consent_ref` of the first member of
@@ -97,9 +98,10 @@ in either execution mode, so Local and Air-Gapped executions are the same.
 - `authorized-air-gapped`: the same composition over a store bound to the Air-Gapped execution
   mode `gateway-mode-air-gapped-v1`.
 - `authorized-consented`: the `authorized` composition (#309) whose fixture Local Principal is
-  also granted `consent.revoke` (resource `consent`, action `revoke`) and binds one consent of
-  the fixture actor to itself, purpose `operation`, data category `timeline`, export not
-  permitted, so it governs `timeline.create`. The consent is recorded at sequence 1 of the Principal's consent
+  also granted `consent.revoke` (resource `consent`, action `revoke`) and `export.create`
+  (resource `export`, action `create`) and binds one consent of
+  the fixture actor to itself, purpose `operation`, data categories `timeline` and `export`,
+  export not permitted, so it governs `timeline.create` and `export.create`. The consent is recorded at sequence 1 of the Principal's consent
   Timeline; the consent-bound grant is issued at position 1 of its own authority Timeline, so
   the Principal's Session generation is 3 until the consent is revoked.
 - `authorized-erasure`: the `authorized` composition (#1449) whose fixture Local Principal is
@@ -120,10 +122,11 @@ in either execution mode, so Local and Air-Gapped executions are the same.
   `scenario-room.read` (resource `scenario-room.revisions`, action `read`),
   `decision-preview.create` (resource `decision-preview`, action `create`) and
   `decision-preview.read` (resource `decision-preview.status`, action `read`) (#305) and
-  `world.action.v1.submit` (#306), records the
+  `world.action.v1.submit` (#306), and `export.create`, `export.read` (resource `export.status`,
+  action `read`) and `export.member.read` (resource `export.member`, action `read`), records the
   single-participant governance record `01JC0GATEWAYW90G0VERN00001`, and binds one consent of
-  the fixture actor to itself, purpose `operation`, data category `timeline`, export permitted,
-  so it governs `timeline.create` and a room may name it as its `privacy_export_ref`. Its
+  the fixture actor to itself, purpose `operation`, data categories `timeline` and `export`,
+  export permitted, so it governs `timeline.create` and `export.create` and a room may name it as its `privacy_export_ref`. Its
   Session generation is 3. A fixture room has the persona participant
   `01JC0GATEWAYF1XTVREACT0R00` (the fixture actor) and the society participant
   `01JC0GATEWAYW90S0C1ETY0001`, and requests the reviewed host catalogue plugin
@@ -146,12 +149,12 @@ does not match. The body is
 `{"json": <value>}` when the response bytes are one JSON value, else the string `"non-json"`.
 The value is normalized. First, every text value equal to the consent, room or erasure the
 sub-case has captured so far (including by this exchange) becomes the slot literal
-`"{consent}"`, `"{room}"` or `"{erasure}"`, so a response echoing the captured consent, room
-or erasure is pinned and an echo of any other value stays raw. Then the identities, cursors and messages the documentation does not
+`"{consent}"`, `"{room}"`, `"{erasure}"` or `"{export}"`, so a response echoing the captured
+consent, room, erasure or export is pinned and an echo of any other value stays raw. Then the identities, cursors and messages the documentation does not
 fix are permitted nondeterministic operational fields:
 
-- a member `next_cursor` whose value is `v1.<64 lowercase hex>.<ULID>.<positive integer>`
-  becomes `"<cursor>"`;
+- a member `next_cursor` whose value is `v1.<64 lowercase hex>.<ULID>.<positive integer>` or
+  `e1.<ULID>.<integer>.<positive integer>` becomes `"<cursor>"`;
 - a member `detail` with a text value becomes `"<message>"`;
 - in a member `id`, `consent_ref`, `timeline_id`, `event_id` or `instance` with a text value,
   every `/`-separated segment that is a ULID becomes `<ulid>`, so such a member that is a ULID
@@ -168,7 +171,11 @@ fix are permitted nondeterministic operational fields:
   (it covers the run-local Timeline ID), that of an `urn:pigloros:gateway:v1:schema:erasure` object and
   the `bound_inputs` `trust` of an `urn:pigloros:gateway:v1:schema:admission-receipt` object
   (the ERS1 state digest and the bundle digest cover the store's own erasure identity, drawn
-  per store); every other provenance digest, such as a Session's, stays as it is;
+  per store). In an `urn:pigloros:gateway:v1:schema:export` object the `digest` of its members
+  `repro_manifest` and `provenance`, and the `ref` and `digest` of every item of `members`, are
+  masked the same way, as are the `bound_inputs` `cut` and `consent` of an admission receipt
+  (they cover the run-local export, Timeline and consent IDs); every other provenance digest,
+  such as a Session's, stays as it is;
 - a member `request_id`, `operation_id` or `operation_url` is treated as a member `id`: every
   ULID segment of it becomes `<ulid>`, after a value equal to the captured erasure became
   `"{erasure}"`.
@@ -219,12 +226,19 @@ are 0.
   bound inputs), an exact retry answers the same receipt, the same key for consented shared
   data is the `409` `idempotency-conflict` problem, and the erasure reads back `submitted` with
   generation 0, no obligation, the `exact` claim and the store's `redaction_generation` 0, as
-  no driver committed a client-cache redaction generation (#1449, #1407).
+  no driver committed a client-cache redaction generation (#1449, #1407); on `authorized-rooms`
+  a subject export is admitted with the `202` admission receipt, an exact retry answers the same
+  receipt, and the export reads back `exported` with the `exact` claim and, as the actor owns no
+  Timeline, its manifest of 72 bytes as its one member. No member read is a `200` case: its
+  CBOR body is not JSON.
 - **denied** (`capability-denied`): an action without a host authorizer is the `401`
   `unauthenticated` problem and an action the fixture authority does not grant is the `403`
   `unauthorized` problem, each followed by an empty poll (denial without state change); a route
   whose capability the attempt does not hold is refused; a read on the `authorized` Gateway
-  without the actor header is the `401` `unauthenticated` problem; a Session read without the
+  without the actor header is the `401` `unauthenticated` problem; on `authorized-consented` a subject export request is the
+  `403` `consent-invalid` problem, as its consent permits no export; on `authorized-rooms` a
+  read and a member read of an unknown export are the `404` `not-found-or-unavailable` problem
+  and a member read without the actor header the `401` `unauthenticated` problem; a Session read without the
   actor header on the `authorized` Gateway, and one on the `open` Gateway (which has no
   Principal), is the `401` `unauthenticated` problem; a room whose `privacy_export_ref` names a
   consent the Principal does not hold is the `403` `consent-invalid` problem, one naming its
@@ -260,7 +274,8 @@ are 0.
   decision (#306), for the same reason in place of the missing key.
   On `authorized` a subject export request whose `external_copy_acknowledged` is false is `400`
   `invalid-request`, as are an export ID that is not a ULID and a member index that is not a
-  canonical decimal of 0 to 1023, each before the authority decision.
+  canonical decimal of 0 to 1023, and one of `schema_version` 2 is the `400`
+  `unsupported-version` problem, each before the authority decision.
 - **resource-exhaustion** (`resource-limit`): 64 root Timelines are created and the 65th is the
   `429` `resource-limit-exceeded` problem; on `authorized-erasure-held` another erasure request
   of the subject is the retryable `429` `resource-limit-exceeded` problem.

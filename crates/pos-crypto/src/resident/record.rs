@@ -2,13 +2,14 @@
 //! resident keys.
 
 use hkdf::Hkdf;
+use pos_core::ResidentRoleV1;
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
 use super::keys::ResidentKeyV1;
 use super::{
     ascending, encoded, entropy, expected, length_prefixed, measured, read_id, read_list,
-    read_magic, require, Cbor, Out, ResidentErrorV1, ResidentRoleV1,
+    read_magic, require, role_of, Cbor, Out, ResidentErrorV1,
 };
 use crate::subject_cbor::{aes_gcm_open, aes_gcm_seal};
 
@@ -126,7 +127,7 @@ pub fn open_resident_record_v1(
     let record_type =
         u16::try_from(reader.unsigned()?).map_err(|_| ResidentErrorV1::InvalidField)?;
     let record_id = reader.byte_string(MAX_RESIDENT_RECORD_ID_BYTES)?;
-    let role = ResidentRoleV1::from_code(reader.unsigned()?)?;
+    let role = role_of(reader.unsigned()?)?;
     let ids = read_list(&mut reader, MAX_RESIDENT_RECORD_KEYS, read_id)?;
     let salt = reader.bytes::<32>()?;
     let header_end = reader.offset();
