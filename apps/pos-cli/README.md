@@ -16,9 +16,8 @@ the Gateway, which must be on a loopback address. Open `http://localhost:8081/`;
 at a loopback address is sent on to that name.
 
 A call passes with its method, target, headers and body unchanged apart from the headers of one
-connection, and the answer is streamed back. No call is sent twice. A connection on which nothing
-moves for 65 seconds is closed, so an answer that stalls ends. The server answers for itself only
-when:
+connection, and the answer is streamed back; if no more of it comes for 60 seconds, it is cut
+off. No call is sent twice. The server answers for itself only when:
 
 | Status | Meaning |
 | --- | --- |

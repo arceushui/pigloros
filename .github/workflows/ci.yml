@@ -590,7 +590,7 @@ jobs:
       - name: Name the pinned Chrome
         env:
           CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
-        run: printf 'CHROME_PATH=%s\n' "${CHROME_PATH}" >>"${GITHUB_ENV}"
+        run: test -x "${CHROME_PATH}" && printf 'CHROME_PATH=%s\n' "${CHROME_PATH}" >>"${GITHUB_ENV}"
       - name: cargo nextest partition (all features, ignored included)
         env:
           SHARD: ${{ matrix.shard }}
@@ -1256,7 +1256,7 @@ jobs:
       - name: Name the pinned Chrome
         env:
           CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
-        run: printf 'CHROME_PATH=%s\n' "${CHROME_PATH}" >>"${GITHUB_ENV}"
+        run: test -x "${CHROME_PATH}" && printf 'CHROME_PATH=%s\n' "${CHROME_PATH}" >>"${GITHUB_ENV}"
       # Generate one complete report, then let covgate check the changed
       # production diff before spending time on the repository-wide floor.
       # nextest runs every test executable in parallel instead of one at a
@@ -1883,7 +1883,7 @@ jobs:
         if: matrix.shard == 'remainder-2'
         env:
           CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
-        run: printf 'CHROME_PATH=%s\n' "${CHROME_PATH}" >>"${GITHUB_ENV}"
+        run: test -x "${CHROME_PATH}" && printf 'CHROME_PATH=%s\n' "${CHROME_PATH}" >>"${GITHUB_ENV}"
       - name: Prove unrelated leaks still fail LSan
         env:
           ASAN_OPTIONS: detect_leaks=1:detect_odr_violation=0

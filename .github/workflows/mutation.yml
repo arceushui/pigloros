@@ -122,7 +122,7 @@ jobs:
         if: matrix.part == 'apps'
         env:
           CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
-        run: printf 'CHROME_PATH=%s\n' "${CHROME_PATH}" >>"${GITHUB_ENV}"
+        run: test -x "${CHROME_PATH}" && printf 'CHROME_PATH=%s\n' "${CHROME_PATH}" >>"${GITHUB_ENV}"
       # The stable core suite does not prove nightly-only libtest arguments.
       # Prove them once on the full unmutated workspace, beside the shards; the
       # fan-in rejects every shard result unless every part passes.
@@ -240,7 +240,7 @@ jobs:
         if: steps.browser-test.outputs.runs == 'true'
         env:
           CHROME_PATH: ${{ steps.setup-chrome.outputs.chrome-path }}
-        run: printf 'CHROME_PATH=%s\n' "${CHROME_PATH}" >>"${GITHUB_ENV}"
+        run: test -x "${CHROME_PATH}" && printf 'CHROME_PATH=%s\n' "${CHROME_PATH}" >>"${GITHUB_ENV}"
       # The shared baseline proves the workspace harness. Each worker also
       # proves its own unmutated scratch copy before reporting caught mutants.
       # Each mutant retains the owning-package test selection used on main;

@@ -4,7 +4,6 @@ use std::{
     io::{Read, Write},
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream},
     path::Path,
-    pin::Pin,
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -12,19 +11,16 @@ use std::{
 
 use axum::{
     http::{header, HeaderMap, HeaderValue},
-    serve::Listener as _,
     Router,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 #[cfg(unix)]
 use super::setup::owner_only;
 use super::{
-    client_folder::{read_plain_file, resolve_folder, ClientFolder, Manifest, MANIFEST_NAME},
+    client_folder::{open_below, read_plain_file, ClientFolder, Manifest, MANIFEST_NAME},
     handle_web, proxy,
-    quiet::{Quiet, QuietListener},
     server::{self, CONTENT_SECURITY_POLICY, REFUSED_PAGE},
     setup::{write_setup_files, SetupDocument},
     USAGE,
@@ -200,9 +196,14 @@ fn a_missing_extra_or_changed_file_stops_the_load() -> TestResult {
 #[cfg(unix)]
 #[test]
 fn what_cannot_be_read_stops_the_load() -> TestResult {
-    for (name, restored) in [("app.js", 0o644), ("assets", 0o755)] {
+    // The last folder can be opened but not listed.
+    for (name, mode, restored) in [
+        ("app.js", 0o000, 0o644),
+        ("assets", 0o000, 0o755),
+        ("assets", 0o400, 0o755),
+    ] {
         let (_directory, folder) = client_folder()?;
-        set_mode(&folder.join(name), 0o000)?;
+        set_mode(&folder.join(name), mode)?;
         let error = refusal(&folder);
         set_mode(&folder.join(name), restored)?;
         assert!(error.contains(name), "{name}: {error}");
@@ -247,22 +248,24 @@ fn a_link_stops_the_load() -> TestResult {
     let manifest = directory.path().join(MANIFEST_NAME);
     fs::rename(folder.join(MANIFEST_NAME), &manifest)?;
     symlink(&manifest, folder.join(MANIFEST_NAME))?;
-    assert!(refusal(&folder).contains("manifest.json is a link or lies behind one"));
+    assert!(refusal(&folder).contains("manifest.json: Too many levels of symbolic links"));
 
     let (directory, folder) = client_folder()?;
     let link = directory.path().join("link");
     symlink(&folder, &link)?;
     assert!(refusal(&link).contains("link is not a directory"));
+    // With a slash at its end the system would follow the link.
+    assert!(refusal(&link.join("")).contains("is not a directory"));
+    assert!(ClientFolder::load(&folder.join("")).is_ok());
     Ok(())
 }
 
 #[cfg(unix)]
 #[test]
-fn only_a_plain_file_reached_by_no_link_is_read() -> TestResult {
+fn only_a_plain_file_is_read_and_no_link_is_followed() -> TestResult {
     use std::os::unix::fs::symlink;
 
     let (directory, folder) = client_folder()?;
-    let folder = fs::canonicalize(folder)?;
     let refused = |path: &Path| {
         read_plain_file(path, 100)
             .err()
@@ -271,11 +274,8 @@ fn only_a_plain_file_reached_by_no_link_is_read() -> TestResult {
     };
     let (bytes, _) = read_plain_file(&folder.join("assets/site.css"), 100)?;
     assert_eq!(bytes, STYLE);
-    // A folder swapped for a link after it was listed.
-    symlink(folder.join("assets"), folder.join("swapped"))?;
-    assert!(refused(&folder.join("swapped/site.css")).ends_with("is a link or lies behind one"));
     symlink(folder.join("app.js"), directory.path().join("file-link"))?;
-    assert!(refused(&directory.path().join("file-link")).ends_with("is a link or lies behind one"));
+    assert!(refused(&directory.path().join("file-link")).contains("symbolic links"));
     assert!(refused(&folder.join("assets")).ends_with("is not a plain file"));
     // Opening a FIFO that nothing writes to would wait for ever.
     let fifo = folder.join("fifo");
@@ -284,19 +284,11 @@ fn only_a_plain_file_reached_by_no_link_is_read() -> TestResult {
         .status()?
         .success());
     assert!(refused(&fifo).ends_with("is not a plain file"));
-    Ok(())
-}
-
-#[test]
-fn a_path_is_resolved_up_to_its_last_part() -> TestResult {
-    let here = fs::canonicalize(".")?;
-    assert_eq!(
-        resolve_folder(Path::new("Cargo.toml"))?,
-        here.join("Cargo.toml")
-    );
-    for path in ["/", "..", "absent/setup.toml"] {
-        assert!(resolve_folder(Path::new(path)).is_err(), "{path}");
-    }
+    // A folder swapped for a link after it was listed.
+    symlink(folder.join("assets"), folder.join("swapped"))?;
+    let root = fs::File::open(&folder)?;
+    assert!(open_below(&root, "assets/site.css").is_ok());
+    assert!(open_below(&root, "swapped/site.css").is_err());
     Ok(())
 }
 
@@ -544,18 +536,16 @@ fn a_setup_document_others_can_use_is_refused() -> TestResult {
 #[test]
 fn a_setup_document_belongs_to_its_reader_or_root() {
     for (mode, owner, user, expected) in [
-        (0o100_600, 1000, Some(1000), true),
-        (0o100_600, 0, Some(1000), true),
-        (0o100_600, 0, None, true),
-        (0o100_600, 1001, Some(1000), false),
-        (0o100_600, 1000, None, false),
-        (0o100_644, 1000, Some(1000), false),
-        (0o100_644, 0, Some(0), false),
+        (0o100_600, 1000, 1000, true),
+        (0o100_600, 0, 1000, true),
+        (0o100_600, 1001, 1000, false),
+        (0o100_644, 1000, 1000, false),
+        (0o100_644, 0, 0, false),
     ] {
         assert_eq!(
             owner_only(mode, owner, user),
             expected,
-            "{mode:o} {owner} {user:?}"
+            "{mode:o} {owner} {user}"
         );
     }
 }
@@ -783,10 +773,6 @@ struct Site {
 }
 
 fn site(gateway: SocketAddr, answer_timeout: Duration) -> TestResult<Site> {
-    quiet_site(gateway, answer_timeout, DEADLINE * 2)
-}
-
-fn quiet_site(gateway: SocketAddr, answer_timeout: Duration, quiet: Duration) -> TestResult<Site> {
     let (directory, folder) = client_folder()?;
     let client = ClientFolder::load(&folder)?;
     let runtime = tokio::runtime::Runtime::new()?;
@@ -794,7 +780,7 @@ fn quiet_site(gateway: SocketAddr, answer_timeout: Duration, quiet: Duration) ->
     let port = listeners.port();
     let gateway = proxy::Gateway::new(gateway, answer_timeout);
     let app = server::site_router(Router::new(), port, client, gateway);
-    runtime.spawn(listeners.serve(app, quiet));
+    runtime.spawn(listeners.serve(app));
     Ok(Site {
         port,
         _runtime: runtime,
@@ -1257,9 +1243,10 @@ fn a_second_call_opens_a_new_connection_and_is_sent_once() -> TestResult {
     Ok(())
 }
 
-/// A Gateway that sends `pieces` of a ten byte answer, `pause` apart, and then waits until the
-/// connection is closed.
+/// A Gateway that sends `head`, then `pieces` of the body, `pause` apart, and then waits until
+/// the connection is closed.
 fn slow_gateway(
+    head: &'static str,
     pieces: &'static [&'static str],
     pause: Duration,
 ) -> TestResult<(SocketAddr, thread::JoinHandle<std::io::Result<()>>)> {
@@ -1268,7 +1255,7 @@ fn slow_gateway(
     let gateway = thread::spawn(move || -> std::io::Result<()> {
         let (mut stream, _) = listener.accept()?;
         read_request(&mut stream);
-        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n")?;
+        stream.write_all(head.as_bytes())?;
         for piece in pieces {
             thread::sleep(pause);
             stream.write_all(piece.as_bytes())?;
@@ -1284,10 +1271,11 @@ fn slow_gateway(
 }
 
 #[test]
-fn an_answer_that_keeps_coming_outlasts_the_quiet_limit() -> TestResult {
+fn an_answer_that_keeps_coming_outlasts_the_answer_timeout() -> TestResult {
+    let head = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n";
     let pieces = &["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
-    let (address, gateway) = slow_gateway(pieces, Duration::from_millis(400))?;
-    let site = quiet_site(address, DEADLINE, Duration::from_secs(2))?;
+    let (address, gateway) = slow_gateway(head, pieces, Duration::from_millis(400))?;
+    let site = site(address, Duration::from_secs(2))?;
     let answer = send(site.port, "GET", "/v1/x", &[host(site.port)])?;
     assert_eq!((answer.status, answer.body.as_str()), (200, "abcdefghij"));
     gateway.join().map_err(|_| "the stand-in failed")??;
@@ -1295,70 +1283,19 @@ fn an_answer_that_keeps_coming_outlasts_the_quiet_limit() -> TestResult {
 }
 
 #[test]
-fn a_stalled_answer_ends_after_the_quiet_limit() -> TestResult {
-    let (address, gateway) = slow_gateway(&["first"], Duration::from_millis(100))?;
-    let site = quiet_site(address, DEADLINE, Duration::from_secs(2))?;
+fn a_stalled_answer_ends_as_an_error() -> TestResult {
+    let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let pieces = &["5\r\nfirst\r\n"];
+    let (address, gateway) = slow_gateway(head, pieces, Duration::from_millis(100))?;
+    let site = site(address, Duration::from_secs(2))?;
     let started = Instant::now();
     let answer = send(site.port, "GET", "/v1/x", &[host(site.port)])?;
-    assert_eq!((answer.status, answer.body.as_str()), (200, "first"));
+    // No last chunk: the browser can tell that the answer is cut off.
+    assert_eq!((answer.status, answer.body.as_str()), (200, pieces[0]));
     assert!(started.elapsed() < DEADLINE / 2, "{:?}", started.elapsed());
     // The connection to the Gateway is dropped with it.
     gateway.join().map_err(|_| "the stand-in failed")??;
     Ok(())
-}
-
-/// Both ends of a loopback connection, the near one ending after `limit`.
-async fn quiet_pair(limit: Duration) -> TestResult<(Quiet, tokio::net::TcpStream)> {
-    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let mut listener = QuietListener::new(listener, limit);
-    let far = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
-    let (near, _) = listener.accept().await;
-    Ok((near, far))
-}
-
-#[test]
-fn a_quiet_connection_fails_every_read_write_and_flush() -> TestResult {
-    let runtime = tokio::runtime::Runtime::new()?;
-    runtime.block_on(async {
-        let (mut near, _far) = quiet_pair(Duration::from_secs(1)).await?;
-        let written =
-            std::future::poll_fn(|context| Pin::new(&mut near).poll_write(context, b"x")).await?;
-        assert_eq!(written, 1);
-        std::future::poll_fn(|context| Pin::new(&mut near).poll_flush(context)).await?;
-        // Nothing arrives, so the read ends when the limit does.
-        let mut bytes = [0; 1];
-        let mut buffer = ReadBuf::new(&mut bytes);
-        let read = tokio::time::timeout(
-            DEADLINE,
-            std::future::poll_fn(|context| Pin::new(&mut near).poll_read(context, &mut buffer)),
-        )
-        .await?;
-        let written =
-            std::future::poll_fn(|context| Pin::new(&mut near).poll_write(context, b"x")).await;
-        let flushed = std::future::poll_fn(|context| Pin::new(&mut near).poll_flush(context)).await;
-        for kind in [
-            read.err().map(|error| error.kind()),
-            written.err().map(|error| error.kind()),
-            flushed.err().map(|error| error.kind()),
-        ] {
-            assert_eq!(kind, Some(std::io::ErrorKind::TimedOut));
-        }
-        Ok::<_, Box<dyn Error>>(())
-    })
-}
-
-#[test]
-fn a_quiet_connection_still_closes_its_sending_side() -> TestResult {
-    let runtime = tokio::runtime::Runtime::new()?;
-    runtime.block_on(async {
-        let (mut near, far) = quiet_pair(DEADLINE).await?;
-        std::future::poll_fn(|context| Pin::new(&mut near).poll_shutdown(context)).await?;
-        let mut far = far.into_std()?;
-        far.set_nonblocking(false)?;
-        far.set_read_timeout(Some(DEADLINE))?;
-        assert_eq!(far.read(&mut [0; 1])?, 0);
-        Ok::<_, Box<dyn Error>>(())
-    })
 }
 
 #[test]

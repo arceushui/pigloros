@@ -147,7 +147,7 @@ def pinned_chrome_steps(condition: str) -> list[dict]:
             "name": "Name the pinned Chrome",
             "if": condition,
             "env": CHROME_ENV,
-            "run": "printf 'CHROME_PATH=%s\\n' \"${CHROME_PATH}\" >>\"${GITHUB_ENV}\"",
+            "run": "test -x \"${CHROME_PATH}\" && printf 'CHROME_PATH=%s\\n' \"${CHROME_PATH}\" >>\"${GITHUB_ENV}\"",
         },
     ]
 

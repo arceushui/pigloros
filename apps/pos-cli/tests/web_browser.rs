@@ -191,6 +191,7 @@ fn serve_page(html: &str) -> TestResult<u16> {
 /// installed one.
 fn chrome() -> TestResult<OsString> {
     match std::env::var_os("CHROME_PATH") {
+        Some(path) if path.is_empty() => Err("CHROME_PATH is empty".into()),
         Some(path) => Ok(path),
         None if std::env::var_os("CI").is_some() => {
             Err("CI must name its pinned Chrome in CHROME_PATH".into())

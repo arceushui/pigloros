@@ -2,7 +2,6 @@
 
 pub mod client_folder;
 pub mod proxy;
-pub mod quiet;
 pub mod server;
 pub mod setup;
 #[cfg(test)]
@@ -18,11 +17,8 @@ use client_folder::ClientFolder;
 const USAGE: &str = "Usage: pos web <client-folder> [--port <port>] [--gateway <loopback-address>]\n       pos web check <client-folder> --setup <setup-document>\n       pos web setup-files <client-folder> --out <directory>";
 const DEFAULT_PORT: u16 = 8081;
 const DEFAULT_GATEWAY: &str = "127.0.0.1:8080";
-/// How long a call waits for the Gateway's answer.
+/// How long a call waits for the Gateway's answer, and for each further piece of it.
 const ANSWER_TIMEOUT: Duration = Duration::from_mins(1);
-/// How long a connection may move nothing: longer than the wait for an answer, so that the
-/// `504` still arrives.
-const QUIET_LIMIT: Duration = Duration::from_secs(65);
 
 /// Run `pos web`, `pos web check` or `pos web setup-files`.
 ///
@@ -117,7 +113,7 @@ fn serve(args: &[String]) -> Result<(), Box<dyn Error>> {
                 );
                 let gateway = proxy::Gateway::new(gateway, ANSWER_TIMEOUT);
                 let app = server::site_router(Router::new(), listeners.port(), client, gateway);
-                listeners.serve(app, QUIET_LIMIT).await
+                listeners.serve(app).await
             })
         })
         .map_err(Into::into)

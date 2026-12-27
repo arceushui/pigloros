@@ -3,12 +3,15 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
+    fmt::Display,
     fs,
     io::{self, Read as _},
     path::{Path, PathBuf},
 };
 
 use axum::body::Bytes;
+#[cfg(unix)]
+use rustix::fs::{Mode, OFlags};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const MANIFEST_NAME: &str = "manifest.json";
@@ -17,9 +20,18 @@ const FORMAT_VERSION: u32 = 1;
 const MAX_MANIFEST_BYTES: u64 = 262_144;
 pub(crate) const MAX_FILES: usize = 256;
 pub(crate) const MAX_TOTAL_BYTES: u64 = 33_554_432;
-/// Linux's `O_NONBLOCK` on x86-64 and `AArch64`: a FIFO opens without waiting for a writer.
-#[cfg(target_os = "linux")]
-const OPEN_WITHOUT_WAITING: i32 = 0o4000;
+/// How a folder is opened: it has to be one, and not a link.
+#[cfg(unix)]
+const FOLDER_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+/// How a file is opened: not through a link, and without waiting for a writer of a FIFO.
+#[cfg(unix)]
+const FILE_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::NONBLOCK)
+    .union(OFlags::CLOEXEC);
 /// First path segments that never come from the client folder.
 const RESERVED_SEGMENTS: [&str; 3] = ["v1", "health", "authoring"];
 
@@ -76,20 +88,26 @@ impl ClientFolder {
     /// Refuses a missing, extra, changed or linked file, a manifest that is not valid and a
     /// folder without `index.html`.
     pub(crate) fn load(root: &Path) -> Result<Self, Box<dyn Error>> {
-        let root = fs::symlink_metadata(root)
-            .is_ok_and(|metadata| metadata.is_dir())
-            .then(|| fs::canonicalize(root))
-            .and_then(Result::ok)
-            .ok_or_else(|| format!("{} is not a directory", root.display()))?;
-        let (text, _) = read_plain_file(&root.join(MANIFEST_NAME), MAX_MANIFEST_BYTES)?;
+        // A trailing slash would make the system follow a link given as the folder; the
+        // components drop it.
+        let plain = root.components().collect::<PathBuf>();
+        let folder = open_at(None, &plain, Kind::Folder).map_err(|error| {
+            let root = root.display();
+            format!("{root} is not a directory this server can read: {error}")
+        })?;
+        let (text, _) = read_open(
+            open_below(&folder, MANIFEST_NAME),
+            &MANIFEST_NAME,
+            MAX_MANIFEST_BYTES,
+        )?;
         let manifest: Manifest = serde_json::from_slice(&text)
             .map_err(|error| format!("{MANIFEST_NAME} is not valid: {error}"))?;
         let listed = check_manifest(&manifest)?;
-        refuse_unlisted(&root, "", &listed)?;
+        refuse_unlisted(&folder, "", &listed)?;
         let files = manifest
             .files
             .iter()
-            .map(|file| read_listed(&root, file))
+            .map(|file| read_listed(&folder, file))
             .collect::<Result<_, _>>()?;
         Ok(Self {
             digest: blake3::hash(&text).to_hex().to_string(),
@@ -164,73 +182,127 @@ fn check_manifest(manifest: &Manifest) -> Result<BTreeSet<&str>, Box<dyn Error>>
     Ok(listed)
 }
 
-/// Refuse anything below `directory` that the manifest does not list, links included.
+/// What a name in the client folder is, if it is neither a link nor a special file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Folder,
+    File,
+}
+
+/// Open `name` in `folder`, or from the working directory, unless `name` itself is a link.
+fn open_at(folder: Option<&fs::File>, name: &Path, kind: Kind) -> io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        let flags = if kind == Kind::Folder {
+            FOLDER_FLAGS
+        } else {
+            FILE_FLAGS
+        };
+        let from = folder.map_or(rustix::fs::CWD, rustix::fd::AsFd::as_fd);
+        rustix::fs::openat(from, name, flags, Mode::empty())
+            .map(fs::File::from)
+            .map_err(io::Error::from)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (folder, name, kind);
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Open the file at `path` below `folder`, one part at a time, so that no link is followed.
+pub(crate) fn open_below(folder: &fs::File, path: &str) -> io::Result<fs::File> {
+    match path.split_once('/') {
+        Some((first, rest)) => open_at(Some(folder), Path::new(first), Kind::Folder)
+            .and_then(|next| open_below(&next, rest)),
+        None => open_at(Some(folder), Path::new(path), Kind::File),
+    }
+}
+
+/// The names in `folder`, each with what it is.
+fn entries(folder: &fs::File) -> io::Result<Vec<(String, Option<Kind>)>> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{statat, AtFlags, Dir, FileType};
+
+        Dir::read_from(folder)
+            .and_then(|names| {
+                names
+                    .map(|entry| {
+                        entry.and_then(|entry| {
+                            let name = entry.file_name();
+                            statat(folder, name, AtFlags::SYMLINK_NOFOLLOW).map(|status| {
+                                let kind = match FileType::from_raw_mode(status.st_mode) {
+                                    FileType::Directory => Some(Kind::Folder),
+                                    FileType::RegularFile => Some(Kind::File),
+                                    _ => None,
+                                };
+                                (name.to_string_lossy().into_owned(), kind)
+                            })
+                        })
+                    })
+                    .collect::<rustix::io::Result<Vec<_>>>()
+            })
+            .map_err(io::Error::from)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = folder;
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Refuse anything below `folder` that the manifest does not list, links included.
 fn refuse_unlisted(
-    directory: &Path,
+    folder: &fs::File,
     prefix: &str,
     listed: &BTreeSet<&str>,
 ) -> Result<(), Box<dyn Error>> {
-    let entries = fs::read_dir(directory)
-        .and_then(|entries| {
-            entries
-                .map(|entry| {
-                    entry.and_then(|entry| {
-                        entry
-                            .file_type()
-                            .map(|kind| (entry.file_name(), entry.path(), kind))
-                    })
-                })
-                .collect::<io::Result<Vec<_>>>()
-        })
-        .map_err(|error| format!("{}: {error}", directory.display()))?;
-    for (file_name, path, kind) in entries {
-        let name = format!("{prefix}{}", file_name.to_string_lossy());
-        if kind.is_dir() {
+    let found = entries(folder).map_err(|error| format!("./{prefix}: {error}"))?;
+    for (entry, kind) in found {
+        if matches!(entry.as_str(), "." | "..") {
+            continue;
+        }
+        let name = format!("{prefix}{entry}");
+        if kind == Some(Kind::Folder) {
             let below = format!("{name}/");
             if !listed.iter().any(|path| path.starts_with(&below)) {
                 return Err(format!("the folder {name:?} holds no listed file").into());
             }
-            refuse_unlisted(&path, &below, listed)?;
+            let inner = open_at(Some(folder), Path::new(&entry), Kind::Folder)
+                .map_err(|error| format!("{name}: {error}"))?;
+            refuse_unlisted(&inner, &below, listed)?;
         } else if name != MANIFEST_NAME && !listed.contains(name.as_str()) {
             return Err(format!("{name:?} is not listed in the manifest").into());
-        } else if !kind.is_file() {
+        } else if kind != Some(Kind::File) {
             return Err(format!("{name:?} is a link or a special file").into());
         }
     }
     Ok(())
 }
 
-/// `path` with every folder above its last part resolved, as [`read_plain_file`] takes it.
+/// Read the plain file at `path`, of at most `limit` bytes, with its metadata. A link at
+/// `path` is refused; the folders above it are not checked.
 ///
 /// # Errors
-/// Fails for a path without a last part or in a folder that cannot be resolved.
-pub(crate) fn resolve_folder(path: &Path) -> io::Result<PathBuf> {
-    let here = Path::new(".").join(path);
-    here.parent()
-        .zip(here.file_name())
-        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))
-        .and_then(|(folder, name)| fs::canonicalize(folder).map(|folder| folder.join(name)))
-}
-
-/// Read the plain file at the resolved `path`, of at most `limit` bytes, with its metadata.
-///
-/// Every check is made on the one open file.
-///
-/// # Errors
-/// Refuses a link at `path` or in a folder above it, a special or hard-linked file and a
-/// larger file.
+/// Refuses a link, a special or hard-linked file and a larger file.
 pub(crate) fn read_plain_file(
     path: &Path,
     limit: u64,
 ) -> Result<(Vec<u8>, fs::Metadata), Box<dyn Error>> {
-    let shown = path.display();
+    read_open(open_at(None, path, Kind::File), &path.display(), limit)
+}
+
+/// Read the opened file, checking everything on that one open file.
+fn read_open(
+    opened: io::Result<fs::File>,
+    shown: &dyn Display,
+    limit: u64,
+) -> Result<(Vec<u8>, fs::Metadata), Box<dyn Error>> {
     let failed = |error: io::Error| format!("{shown}: {error}");
-    let (file, metadata) = open_once(path)
+    let (file, metadata) = opened
         .and_then(|file| file.metadata().map(|metadata| (file, metadata)))
         .map_err(failed)?;
-    if !opened_at(&file, path) {
-        return Err(format!("{shown} is a link or lies behind one").into());
-    }
     if !metadata.is_file() {
         return Err(format!("{shown} is not a plain file").into());
     }
@@ -251,31 +323,11 @@ pub(crate) fn read_plain_file(
         .map_err(Into::into)
 }
 
-/// Open `path` for reading without waiting for anything to write to it.
-fn open_once(path: &Path) -> io::Result<fs::File> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(target_os = "linux")]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, OPEN_WITHOUT_WAITING);
-    options.open(path)
-}
-
-/// Whether the open `file` is the one at the resolved `path`, so that no link led to it.
-fn opened_at(file: &fs::File, path: &Path) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        let descriptor = std::os::fd::AsRawFd::as_raw_fd(file);
-        fs::read_link(format!("/proc/self/fd/{descriptor}")).is_ok_and(|opened| opened == path)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = file;
-        fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
-    }
-}
-
-fn read_listed(root: &Path, file: &ListedFile) -> Result<(String, ClientFile), Box<dyn Error>> {
-    let (bytes, _) = read_plain_file(&root.join(&file.path), file.size)?;
+fn read_listed(
+    folder: &fs::File,
+    file: &ListedFile,
+) -> Result<(String, ClientFile), Box<dyn Error>> {
+    let (bytes, _) = read_open(open_below(folder, &file.path), &file.path, file.size)?;
     let complete = u64::try_from(bytes.len()).ok() == Some(file.size);
     if !complete || blake3::hash(&bytes).to_hex().as_str() != file.blake3 {
         return Err(format!("{:?} does not match the manifest", file.path).into());

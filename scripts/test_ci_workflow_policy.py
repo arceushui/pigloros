@@ -3378,7 +3378,7 @@ class CiWorkflowPolicyTests(unittest.TestCase):
                     {
                         "name": "Name the pinned Chrome",
                         "env": {"CHROME_PATH": "${{ steps.setup-chrome.outputs.chrome-path }}"},
-                        "run": "printf 'CHROME_PATH=%s\\n' \"${CHROME_PATH}\" >>\"${GITHUB_ENV}\"",
+                        "run": "test -x \"${CHROME_PATH}\" && printf 'CHROME_PATH=%s\\n' \"${CHROME_PATH}\" >>\"${GITHUB_ENV}\"",
                     },
                 )
                 self.assertLess(named, names.index(test_step))

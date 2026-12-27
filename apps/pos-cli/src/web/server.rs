@@ -1,7 +1,7 @@
 //! The loopback web server: both loopback addresses, the request guard, the security headers,
 //! the client files and the calls passed on to the Gateway.
 
-use std::{future::IntoFuture as _, io, net::Ipv4Addr, net::Ipv6Addr, sync::Arc, time::Duration};
+use std::{future::IntoFuture as _, io, net::Ipv4Addr, net::Ipv6Addr, sync::Arc};
 
 use axum::{
     extract::{Request, State},
@@ -15,7 +15,6 @@ use tokio::net::TcpListener;
 use super::{
     client_folder::{plain_segment, ClientFolder},
     proxy::Gateway,
-    quiet::QuietListener,
 };
 
 pub(crate) const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
@@ -51,14 +50,13 @@ impl Listeners {
         self.port
     }
 
-    /// Serve `app` on both addresses until one of them fails, ending each connection on which
-    /// nothing moves for `quiet`.
+    /// Serve `app` on both addresses until one of them fails.
     ///
     /// # Errors
     /// Returns the failure of a listener.
-    pub(crate) async fn serve(self, app: Router, quiet: Duration) -> io::Result<()> {
-        let ipv4 = axum::serve(QuietListener::new(self.ipv4, quiet), app.clone()).into_future();
-        let ipv6 = axum::serve(QuietListener::new(self.ipv6, quiet), app).into_future();
+    pub(crate) async fn serve(self, app: Router) -> io::Result<()> {
+        let ipv4 = axum::serve(self.ipv4, app.clone()).into_future();
+        let ipv6 = axum::serve(self.ipv6, app).into_future();
         tokio::try_join!(ipv4, ipv6).map(drop)
     }
 }

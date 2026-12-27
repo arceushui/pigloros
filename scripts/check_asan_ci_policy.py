@@ -359,7 +359,7 @@ grep -Fqx "Ubuntu LLVM version 18.1.3" <<<"${symbolizer_version}"
         "name": "Name the pinned Chrome",
         "if": "matrix.shard == 'remainder-2'",
         "env": CHROME_ENV,
-        "run": "printf 'CHROME_PATH=%s\\n' \"${CHROME_PATH}\" >>\"${GITHUB_ENV}\"",
+        "run": "test -x \"${CHROME_PATH}\" && printf 'CHROME_PATH=%s\\n' \"${CHROME_PATH}\" >>\"${GITHUB_ENV}\"",
     },
 ]
 SETUP_STEP_COUNT = len(EXPECTED_SETUP_STEPS)

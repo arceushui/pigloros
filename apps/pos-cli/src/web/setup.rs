@@ -5,7 +5,7 @@ use std::{error::Error, fs, path::Path};
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
-use super::client_folder::{read_plain_file, resolve_folder, ConsentTerms, Manifest};
+use super::client_folder::{read_plain_file, ConsentTerms, Manifest};
 
 /// The Gateway's own limit for a Local Principal document.
 const MAX_SETUP_BYTES: u64 = 16_384;
@@ -29,13 +29,10 @@ impl SetupDocument {
     /// Refuses a missing, linked, oversized or malformed document, and one that others than
     /// its owner can use or that belongs to neither this user nor root.
     pub(crate) fn read(path: &Path) -> Result<Self, Box<dyn Error>> {
-        let shown = path.display();
-        let (bytes, metadata) = resolve_folder(path)
-            .map_err(|error| Box::<dyn Error>::from(format!("{shown}: {error}")))
-            .and_then(|resolved| read_plain_file(&resolved, MAX_SETUP_BYTES))?;
+        let (bytes, metadata) = read_plain_file(path, MAX_SETUP_BYTES)?;
         if !kept_private(&metadata) {
             let refusal = "must be yours or root's, with no permission for anyone else";
-            return Err(format!("{shown} {refusal}").into());
+            return Err(format!("{} {refusal}", path.display()).into());
         }
         let text = String::from_utf8(bytes)?;
         // The parser's message quotes the document, which holds the person's id.
@@ -74,9 +71,9 @@ impl SetupDocument {
 /// Whether a file of `mode` that `owner` owns is closed to everyone else, and `owner` is
 /// `user` or root.
 #[cfg(unix)]
-pub(crate) fn owner_only(mode: u32, owner: u32, user: Option<u32>) -> bool {
+pub(crate) const fn owner_only(mode: u32, owner: u32, user: u32) -> bool {
     // No bit for group or others: the low six bits are zero.
-    mode.is_multiple_of(0o100) && (owner == 0 || user == Some(owner))
+    mode.is_multiple_of(0o100) && (owner == 0 || owner == user)
 }
 
 /// Whether `metadata` is of a file that only its owner, this user or root, can use.
@@ -84,8 +81,7 @@ fn kept_private(metadata: &fs::Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        // Linux gives a process's own directory to its effective user.
-        let user = fs::metadata("/proc/self").ok().map(|own| own.uid());
+        let user = rustix::process::geteuid().as_raw();
         owner_only(metadata.mode(), metadata.uid(), user)
     }
     #[cfg(not(unix))]
