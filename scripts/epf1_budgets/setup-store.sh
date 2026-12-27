@@ -1,25 +1,18 @@
 #!/usr/bin/env bash
-# Prepare the store that the EPF1 budget workloads start from, as root on the release VM of
-# one mode, with the shipped binary at /usr/bin/piglor-gateway and the units of
-# deploy/systemd installed. It runs only existing operator commands and stops at every step
-# that needs a private key or a signature: those are the owner's.
+# The workload's part of preparing a store for the EPF1 budget runs, as root on a release VM.
+# The install, the first start, the trust state store, the erasure bundle and the serve unit
+# follow "Installing on a host" in apps/piglor-gateway/README.md; this script adds the
+# documents the workload lists need and saves the result. It never makes or reads a private
+# key: every such step is the owner's.
 #
-#   setup-store.sh <local|air-gapped> begin
-#   setup-store.sh <local|air-gapped> finish
-#   setup-store.sh <local|air-gapped> save <ELB1S-file> <new-prepared-store-directory>
-#
-# Before `begin`, the owner installs these credentials in /etc/credstore.encrypted (see the
-# Gateway README): pigloros.fork-admission-auth, pigloros.fork-admission-host-signer,
-# pigloros.fork-classifier-profile, pigloros.local-erasure-signer and pigloros.release-trust.
-# A VM without a trust state store also needs the owner-signed genesis TPS1 at
-# /var/lib/pigloros/trust-policy-genesis.tps1 before `finish`.
+#   setup-store.sh principal          after the README's first start, the Gateway stopped
+#   setup-store.sh consent            after the erasure bundle and the resident keys
+#   setup-store.sh save <directory>   after the README's Serve step and a stop
 set -euo pipefail
+umask 077
 
 readonly STORE=/var/lib/pigloros
 readonly CREDSTORE=/etc/credstore.encrypted
-readonly BOOTSTRAP=piglor-gateway-epf1-bootstrap.service
-HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-readonly HERE
 
 die() {
   echo "setup-store.sh: $*" >&2
@@ -28,50 +21,10 @@ die() {
 
 encrypt() { # credential-name plaintext-file
   systemd-creds encrypt --name="$1" --with-key=host+tpm2 "$2" "${CREDSTORE}/$1.cred"
-  chmod 0600 "${CREDSTORE}/$1.cred"
 }
 
-require_credentials() {
-  local name
-  for name in "$@"; do
-    [[ -f ${CREDSTORE}/${name}.cred ]] || die "the owner must install ${CREDSTORE}/${name}.cred"
-  done
-}
-
-# The first `serve` of an empty store binds it to the mode.
-bind_mode() {
-  local -a isolation=() enter=()
-  if [[ ${MODE} == air-gapped ]]; then
-    isolation=(-p PrivateNetwork=yes -p NoNewPrivileges=yes -p CapabilityBoundingSet=
-      -p "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6")
-  fi
-  systemd-run --unit="${BOOTSTRAP}" --collect -p Type=exec -p User=pigloros -p Group=pigloros \
-    -p StateDirectory=pigloros -p StateDirectoryMode=0700 -p UMask=0007 "${isolation[@]}" \
-    /usr/bin/piglor-gateway serve --profile "gateway-mode-${MODE}-v1" 127.0.0.1:8080 \
-    "${STORE}/gateway.db"
-  if [[ ${MODE} == air-gapped ]]; then
-    enter=(nsenter --net --target "$(systemctl show -p MainPID --value "${BOOTSTRAP}")")
-  fi
-  local attempt
-  for attempt in $(seq 30); do
-    if "${enter[@]}" curl -fsS http://127.0.0.1:8080/health >/dev/null; then
-      systemctl stop "${BOOTSTRAP}"
-      return
-    fi
-    sleep 1
-  done
-  systemctl stop "${BOOTSTRAP}"
-  die "the bootstrap serve did not answer /health after ${attempt} attempts"
-}
-
-begin() {
-  require_credentials pigloros.fork-admission-auth pigloros.fork-admission-host-signer \
-    pigloros.fork-classifier-profile pigloros.local-erasure-signer pigloros.release-trust
-  install -d -o pigloros -g pigloros -m 0700 "${STORE}"
-  [[ -z $(find "${STORE}" -mindepth 1 -maxdepth 1 ! -name 'trust-state.db*' \
-    ! -name 'trust-policy-*.tps1' -print -quit) ]] ||
-    die "${STORE} already holds a store: move it away first"
-  bind_mode
+principal() {
+  [[ -f ${STORE}/gateway.db ]] || die "do the README's first start first"
 
   cat >"${SCRATCH}/local-principal.toml" <<'DOCUMENT'
 principal_id = "01JC0GATEWAYQ0CA1PR1NC1PA1"
@@ -111,33 +64,8 @@ export_permitted = true
 fork_permitted = true
 DOCUMENT
   encrypt pigloros.local-principal "${SCRATCH}/local-principal.toml"
+  # Without resident keys this records the root grant and opens the consent Timeline only.
   systemctl start piglor-gateway-local-principal-provision.service
-
-  cat <<'OWNER'
-OWNER STEP: record the consent on the Principal's consent Timeline, signed by the subject
-01JC0GATEWAYF1XTVREACT0R00, with this grant document:
-
-  [consent]
-  subject = "01JC0GATEWAYF1XTVREACT0R00"
-  grantee = "01JC0GATEWAYF1XTVREACT0R00"
-  [[consent.grants]]
-  purpose = "operation"
-  modalities = 0
-  min_geo_resolution = 0
-  fork_permitted = true
-  export_permitted = true
-  retention_days = 0
-  expiry_secs = 0
-
-(`piglor-owner grant-consent` works only on an installed owner store; see the README.)
-Then run: setup-store.sh <mode> finish
-OWNER
-}
-
-finish() {
-  # The second phase commits the consent-bound grants.
-  systemctl start piglor-gateway-local-principal-provision.service
-  systemctl start piglor-gateway-fork-admission-provision.service
 
   cat >"${SCRATCH}/world-bodies.toml" <<'DOCUMENT'
 schema_version = 1
@@ -147,45 +75,42 @@ DOCUMENT
   # Before the erasure identity exists, so the unit needs no trust credentials.
   systemctl start piglor-gateway-world-bodies-provision.service
 
-  if [[ ! -f ${STORE}/trust-state.db ]]; then
-    [[ -f ${STORE}/trust-policy-genesis.tps1 ]] ||
-      die "the owner must sign the genesis TPS1 and copy it to ${STORE}"
-    systemctl start piglor-gateway-trust-state-provision.service
-  fi
-  systemctl start piglor-gateway-local-erasure-provision.service
-  install -d -m 0700 "${WORK}"
-  mv "${STORE}/local-erasure-bundle.elb1" "${WORK}/local-erasure-bundle.elb1"
-
-  cat <<OWNER
-OWNER STEP: sign ${WORK}/local-erasure-bundle.elb1 into an ELB1S with the
-erasure-bundle/ root (sign-conformance-report, fixtures/conformance/trust/README.md).
-Then run: setup-store.sh ${MODE} save <ELB1S-file> <new-prepared-store-directory>
+  cat <<'OWNER'
+OWNER STEPS, in this order:
+1. "Installing on a host", Provision steps 4 (trust state) and 5 (erasure bundle) of the
+   Gateway README. Sign the TPS1 and the ELB1 on your own computer, with the
+   passphrase-encrypted keys of the signing tool those steps name (trust-snapshot,
+   sign-erasure-bundle).
+2. Switch the resident keys on (resident-keys switch-on).
+3. Install the pigloros.gateway-revocation-signer credential.
+Then run: setup-store.sh consent
 OWNER
 }
 
-save() { # signature-file new-directory
-  [[ $# -eq 2 ]] || die "save needs the ELB1S file and a new directory"
-  [[ ! -e $2 ]] || die "$2 exists"
-  encrypt pigloros.local-erasure-bundle "${WORK}/local-erasure-bundle.elb1"
-  encrypt pigloros.local-erasure-bundle-signature "$1"
-  install -d /etc/systemd/system/piglor-gateway.service.d
-  install -m 0644 "${HERE}/drop-ins/${MODE}.conf" /etc/systemd/system/piglor-gateway.service.d/
-  systemctl daemon-reload
-  # An enabled unit stays loaded, so its exit status can be read after a stop.
-  systemctl enable piglor-gateway.service
-  install -d -m 0700 "$2"
-  find "${STORE}" -mindepth 1 -maxdepth 1 ! -name 'trust-state.db*' -exec cp -a -t "$2" {} +
-  echo "Prepared store saved to $2"
+consent() {
+  [[ -f ${CREDSTORE}/pigloros.gateway-revocation-signer.cred ]] ||
+    die "the owner must install pigloros.gateway-revocation-signer.cred first"
+  # The second run records the document's consent grants.
+  systemctl start piglor-gateway-local-principal-provision.service
+  echo "Now do the README's Serve step, check /health, stop the Gateway and run: save <directory>"
 }
 
-[[ $# -ge 2 ]] || die "usage: setup-store.sh <local|air-gapped> <begin|finish|save> ..."
-readonly MODE=$1 STAGE=$2
-shift 2
-[[ ${MODE} == local || ${MODE} == air-gapped ]] || die "unknown mode ${MODE}"
-[[ ${STAGE} == begin || ${STAGE} == finish || ${STAGE} == save ]] || die "unknown stage ${STAGE}"
+save() { # new-directory
+  [[ $# -eq 1 ]] || die "save needs a new directory"
+  [[ ! -e $1 ]] || die "$1 exists"
+  install -d -m 0700 "$1"
+  # The trust state store is provisioned once per build on each VM and never restored.
+  find "${STORE}" -mindepth 1 -maxdepth 1 ! -name 'trust-state.db*' -exec cp -a -t "$1" {} +
+  echo "Prepared store saved to $1"
+}
+
+[[ $# -ge 1 ]] || die "usage: setup-store.sh <principal|consent|save <directory>>"
+readonly STAGE=$1
+shift
+[[ ${STAGE} == principal || ${STAGE} == consent || ${STAGE} == save ]] ||
+  die "unknown stage ${STAGE}"
 [[ ${EUID} -eq 0 ]] || die "run as root"
 ! systemctl is-active --quiet piglor-gateway.service || die "stop piglor-gateway.service first"
-readonly WORK=/root/epf1-budgets-${MODE}
 SCRATCH=$(mktemp -d)
 readonly SCRATCH
 trap 'rm -rf -- "${SCRATCH}"' EXIT

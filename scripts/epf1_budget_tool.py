@@ -29,8 +29,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+# A host installs one of the two shipped serve units, both under this name.
 SERVICE = "piglor-gateway.service"
-SHIPPED_UNIT = ROOT / "deploy/systemd" / SERVICE
+LOCAL_UNIT = ROOT / "deploy/systemd" / SERVICE
+AIR_GAPPED_UNIT = ROOT / "deploy/systemd/air-gapped" / SERVICE
 STORE_DIRECTORY = Path("/var/lib/pigloros")
 # The trust state store is provisioned once per build and never restored.
 TRUST_FILES = frozenset(f"trust-state.db{suffix}" for suffix in ("", "-wal", "-shm", "-journal"))
@@ -248,16 +250,21 @@ def restore(host: Host, prepared: Path) -> None:
         os.chown(target, owner.st_uid, owner.st_gid)
 
 
-def check_unit(host: Host, drop_ins: list[Path]) -> dict:
-    """Require the shipped serve unit with exactly the workload's drop-ins.
+def air_gapped(row: int) -> bool:
+    return row % 2 == 0
+
+
+def check_unit(host: Host, row: int, drop_ins: list[Path]) -> dict:
+    """Require the shipped serve unit of the row's mode with exactly the workload's drop-ins.
 
     Drop-ins of other directories (distribution defaults) are only recorded.
     """
     properties = host.properties("FragmentPath", "DropInPaths")
     installed = [Path(path) for path in properties["DropInPaths"].split()]
     own = sorted(digest(path) for path in installed if path.parent.name == f"{SERVICE}.d")
-    if digest(Path(properties["FragmentPath"])) != digest(SHIPPED_UNIT):
-        raise Refused(f"the installed {SERVICE} is not the shipped unit")
+    shipped = AIR_GAPPED_UNIT if air_gapped(row) else LOCAL_UNIT
+    if digest(Path(properties["FragmentPath"])) != digest(shipped):
+        raise Refused(f"the installed {SERVICE} is not the shipped {shipped.relative_to(ROOT)}")
     if own != sorted(digest(path) for path in drop_ins):
         names = ", ".join(str(path) for path in drop_ins)
         raise Refused(f"the drop-ins of {SERVICE} are not exactly: {names}")
@@ -499,7 +506,7 @@ def measure(host: Host, plan: dict, row: int, prepared: Path, record: dict) -> N
     if record["identity"]["store_sha256"] != tree_digest(prepared):
         raise RunFailed("the restored store differs from the prepared store")
     host.systemctl("start", SERVICE)
-    service = Service(host, namespaced=row % 2 == 0)
+    service = Service(host, namespaced=air_gapped(row))
     record["identity"]["binary_sha256"] = digest(host.proc / str(service.pid) / "exe")
     workload = Workload(plan, row, service)
     service.await_health(workload.timeout, workload.interval)
@@ -535,10 +542,10 @@ def run(
     plan = json.loads(list_path.read_text(encoding="utf-8"))
     if str(row) not in plan["rows"]:
         raise Refused(f"{list_path} holds no row {row}")
-    drop_ins = [list_path.parent / name for name in plan["rows"][str(row)]["drop_ins"]]
+    drop_ins = [ROOT / name for name in plan["rows"][str(row)]["drop_ins"]]
     try:
         check_swap_off(host)
-        identity = check_unit(host, drop_ins)
+        identity = check_unit(host, row, drop_ins)
         check_restore(host, prepared, replace_store)
     except RunFailed as error:
         raise Refused(str(error)) from error

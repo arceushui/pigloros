@@ -125,10 +125,15 @@ class FakeGateway:
         raise AssertionError(f"unexpected read {path}")
 
 
+def drop_in(row: int) -> Path:
+    prefix = "air-gapped-" if row % 2 == 0 else ""
+    return ROOT / f"deploy/systemd/drop-ins/{prefix}local-erasure.conf"
+
+
 class FakeHost(tool.Host):
     """A tool.Host over a temporary directory, with a fake systemd and Gateway."""
 
-    def __init__(self, base: Path, drop_in: str) -> None:
+    def __init__(self, base: Path, row: int) -> None:
         super().__init__(base / "store", base / "proc", base / "cgroup")
         make_store(self.store)
         (self.store / "trust-state.db").write_bytes(b"trust")
@@ -148,9 +153,9 @@ class FakeHost(tool.Host):
         units = base / "units"
         (units / f"{tool.SERVICE}.d").mkdir(parents=True)
         self.unit = units / tool.SERVICE
-        shutil.copyfile(tool.SHIPPED_UNIT, self.unit)
-        self.drop_in = units / f"{tool.SERVICE}.d" / drop_in
-        shutil.copyfile(LISTS / "drop-ins" / drop_in, self.drop_in)
+        shutil.copyfile(tool.AIR_GAPPED_UNIT if row % 2 == 0 else tool.LOCAL_UNIT, self.unit)
+        self.drop_in = units / f"{tool.SERVICE}.d" / "local-erasure.conf"
+        shutil.copyfile(drop_in(row), self.drop_in)
         self.gateway = FakeGateway(self.store)
         self.state = {
             "ActiveState": "inactive",
@@ -201,7 +206,7 @@ class Fixture(unittest.TestCase):
         self.base = Path(os.path.realpath(temporary.name))
 
     def host(self, row: int) -> FakeHost:
-        return FakeHost(self.base, "local.conf" if row % 2 else "air-gapped.conf")
+        return FakeHost(self.base, row)
 
     def run_row(self, host: FakeHost, row: int, list_path: Path | None = None) -> dict:
         list_path = list_path or LISTS / ("live.json" if row <= 2 else "deterministic.json")
@@ -249,8 +254,11 @@ class RunTests(Fixture):
             "swap is on": lambda h: (h.proc / "swaps").write_text("Filename\n/swap file\n"),
             "is active": lambda h: h.state.update(ActiveState="active"),
             "is deactivating": lambda h: h.state.update(ActiveState="deactivating"),
-            "not the shipped unit": lambda h: h.unit.write_text("[Service]\n"),
+            "is not the shipped": lambda h: h.unit.write_text("[Service]\n"),
             "drop-ins": lambda h: h.drop_in.write_text("[Service]\n"),
+            "shipped deploy/systemd/piglor": lambda h: shutil.copyfile(
+                tool.AIR_GAPPED_UNIT, h.unit
+            ),
             "not a plain directory": symlinked,
             "holds no gateway.db": lambda h: (h.prepared / "gateway.db").unlink(),
             "never restored": lambda h: (h.prepared / "trust-state.db").write_bytes(b"x"),
@@ -428,11 +436,11 @@ class ReplayFormatTests(Fixture):
                 "replayed_timeline": "${timeline}",
             },
         ]
-        plan["rows"] = {"3": {"drop_ins": ["drop-ins/local.conf"], "variables": {}}}
+        chosen = str(drop_in(3).relative_to(ROOT))
+        plan["rows"] = {"3": {"drop_ins": [chosen], "variables": {}}}
         directory = self.base / "lists"
-        (directory / "drop-ins").mkdir(parents=True)
+        directory.mkdir()
         shutil.copy(LISTS / "setup-store.sh", directory)
-        shutil.copy(LISTS / "drop-ins/local.conf", directory / "drop-ins")
         (directory / "replay.json").write_text(json.dumps(plan))
         return directory / "replay.json"
 
@@ -455,7 +463,7 @@ class ReplayFormatTests(Fixture):
         for outcome, failure in (("verified-exact", None), ("diverged", "the Replay ended")):
             with self.subTest(outcome):
                 shutil.rmtree(self.base / "host", ignore_errors=True)
-                host = FakeHost(self.base / "host", "local.conf")
+                host = FakeHost(self.base / "host", 3)
                 host.gateway.members = [b"manifest", member]
                 replay = {"state": "complete", "verification_outcome": outcome}
                 original = host.gateway.read
@@ -538,10 +546,19 @@ class ListTests(unittest.TestCase):
             self.assertIn(f'governance_record_id = "{variables["governance"]}"', script)
             self.assertIn(f'bodies = ["{variables["body"]}"]', script)
         subprocess.run(["bash", "-n", str(LISTS / "setup-store.sh")], check=True)
-        for mode in ("local", "air-gapped"):
-            drop_in = (LISTS / f"drop-ins/{mode}.conf").read_text()
-            self.assertIn(f"--profile gateway-mode-{mode}-v1 ", drop_in)
-            self.assertIn("--require-local-erasure", drop_in)
+
+    def test_rows_use_the_shipped_unit_and_drop_in_of_their_mode(self) -> None:
+        for name in ("live", "deterministic"):
+            for row, chosen in json.loads((LISTS / f"{name}.json").read_text())["rows"].items():
+                with self.subTest(list=name, row=row):
+                    mode = "air-gapped" if tool.air_gapped(int(row)) else "local"
+                    unit = tool.AIR_GAPPED_UNIT if mode == "air-gapped" else tool.LOCAL_UNIT
+                    paths = [ROOT / path for path in chosen["drop_ins"]]
+                    self.assertEqual([drop_in(int(row))], paths)
+                    for text in (unit.read_text(), paths[0].read_text()):
+                        self.assertIn(f"--profile gateway-mode-{mode}-v1 ", text)
+                        self.assertNotIn("fork-", text)
+                    self.assertIn("--require-local-erasure", paths[0].read_text())
 
     def test_hard_caps_match_the_source(self) -> None:
         source = (ROOT / "crates/pos-conformance/src/profile_contract.rs").read_text()

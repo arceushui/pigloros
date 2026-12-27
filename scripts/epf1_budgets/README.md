@@ -13,17 +13,35 @@ workload list, the setup script, the unit, the drop-ins and the binary.
 
 For an Air-Gapped row the tool sends every request from inside the service's network namespace.
 
+## Preparing a VM
+
+Install the host as in [Installing on a host](../../apps/piglor-gateway/README.md#installing-on-a-host),
+without the Local Fork socket, and copy the reviewed tree to it. `setup-store.sh` adds only what
+the workloads need on top of those steps:
+
+1. Do the README's install and first start.
+2. `setup-store.sh principal` provisions the Local Principal and the World bodies of the lists.
+3. Do the README's trust state and erasure bundle steps. The owner signs with the
+   passphrase-encrypted keys of the signing tool those steps name.
+4. The owner switches the resident keys on and installs `pigloros.gateway-revocation-signer`.
+5. `setup-store.sh consent` runs `provision-local-principal` again.
+6. Do the README's Serve step, then `systemctl stop piglor-gateway.service`.
+7. `setup-store.sh save <directory>` copies the store, without the trust state store.
+
+**The workloads need recorded consent.** Every list starts by reading a granted consent from the
+Session, and rooms, exports and Forks depend on it. Step 5 needs a `provision-local-principal`
+that records the consent grants in the ordinary store, and step 4 needs the `resident-keys
+switch-on` command. Until the binary has both, no list passes its first step.
+
+Prepare from a new first start: a store that has run a workload holds its writes. The trust state
+store stays, and its README step is skipped when it exists.
+
 ## Before a run
 
 - The VM has no swap, no other service load and the other VM is shut down; nothing else runs on
   the physical host. The tool checks swap; the rest is the operator's to keep.
-- `/usr/bin/piglor-gateway` and the units of `deploy/systemd` are installed.
-- The trust state store is provisioned once per build on each VM. It is never restored.
-- The row's store is prepared with `setup-store.sh` (`begin`, `finish`, `save`), which stops at
-  each step that needs the owner's key. Its `begin` step ends at the consent grant: today only
-  `piglor-owner grant-consent` records one, and it needs an installed owner store.
-- `save` installs the mode's drop-in from `drop-ins/`. The tool requires the shipped serve unit
-  with exactly that drop-in.
+- The installed serve unit is the shipped one of the row's mode, with exactly the erasure drop-in
+  the list names.
 
 ## Runs
 
@@ -47,10 +65,19 @@ python3 scripts/epf1_budget_tool.py summarize --ceilings ceilings.json final/*.j
 Give one set of records at a time: a failed record fails its set. `cpu_fuel` is not measured; its
 ceiling is the hard cap.
 
+## What the lists count
+
+- Both lists start with `GET /v1/session`, for the `consent_ref` the room needs. It is one of the
+  listed requests: it counts in `output_bytes` and, for rows 1 and 2, in `execution_steps`.
+- For the `event_count` ceiling of rows 5 and 6, the largest Timeline claimed is read
+  conservatively: the longest Timeline of the stopped store, inherited Events and the host's own
+  Timelines included.
+
 ## Workload lists
 
 A list names its `setup_script`, `poll_interval_ms`, `timeout_ms` (the limit of each request and
-of each polled step), its `claimed_maxima`, each row's `drop_ins` and `variables`, and `steps`.
+of each polled step), its `claimed_maxima`, each row's `drop_ins` (paths in this repository) and
+`variables`, and `steps`.
 A step has `id`, `method`, `path`, `headers`, `body` and the expected `status`, and may have:
 
 | Key | Meaning |
@@ -64,4 +91,4 @@ A step has `id`, `method`, `path`, `headers`, `body` and the expected `status`, 
 
 `${name}` is replaced by a variable; a string that is only a placeholder keeps the value's type.
 For rows 3 and 4, the Events folded come from the `EXP1` member among the `for_each_index`
-responses, at the Timeline each `replayed_timeline` step names.
+responses. `replayed_timeline` selects the member's entry of each finished Replay.

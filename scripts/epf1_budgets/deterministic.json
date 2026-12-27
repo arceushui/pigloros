@@ -10,7 +10,7 @@
   "rows": {
     "5": {
       "drop_ins": [
-        "drop-ins/local.conf"
+        "deploy/systemd/drop-ins/local-erasure.conf"
       ],
       "variables": {
         "profile": "deterministic-local-v1"
@@ -18,7 +18,7 @@
     },
     "6": {
       "drop_ins": [
-        "drop-ins/air-gapped.conf"
+        "deploy/systemd/drop-ins/air-gapped-local-erasure.conf"
       ],
       "variables": {
         "profile": "deterministic-air-gapped-v1"

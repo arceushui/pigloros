@@ -9,7 +9,7 @@
   "rows": {
     "1": {
       "drop_ins": [
-        "drop-ins/local.conf"
+        "deploy/systemd/drop-ins/local-erasure.conf"
       ],
       "variables": {
         "profile": "live-local-v1"
@@ -17,7 +17,7 @@
     },
     "2": {
       "drop_ins": [
-        "drop-ins/air-gapped.conf"
+        "deploy/systemd/drop-ins/air-gapped-local-erasure.conf"
       ],
       "variables": {
         "profile": "live-air-gapped-v1"
