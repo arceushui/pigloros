@@ -3,11 +3,13 @@
 //! This module holds the parts of a Subject Export that need no store and no
 //! Gateway:
 //!
-//! - the four canonical records: `EXQ1`, the claim payload of an
+//! - the five canonical records: `EXQ1`, the claim payload of an
 //!   `export.request.v1` Event ([`ExportClaimV1`]); `EXE2`, the `events`
 //!   member of one Timeline ([`ExportEventsMemberV1`]); `EXR1`, the member of
-//!   one Preference or `OptionSpec` revision ([`ExportRevisionMemberV1`]); and
-//!   `EXM1`, the unsigned export manifest ([`ExportManifestV1`]);
+//!   one Preference or `OptionSpec` revision ([`ExportRevisionMemberV1`]);
+//!   `EXC1`, the `ensemble` member of the actor's counterfactual results
+//!   root ([`ExportEnsembleMemberV1`]); and `EXM1`, the unsigned export
+//!   manifest ([`ExportManifestV1`]);
 //! - the code tables of ADR-142 P13, including the replay-claim codes that
 //!   `pos-core` keeps private;
 //! - the P17 member-state mapping onto [`ReplayClaimEvaluatorV1`]: one fixed
@@ -65,12 +67,17 @@ pub const MAX_EXPORT_MODE_PROFILES_V1: usize = 64;
 /// The most Events one export read asks the store for at a time.
 pub const EXPORT_READ_CHUNK_EVENTS_V1: usize = 256;
 
-/// The member classes, indexed by their ADR-142 P13 class code.
-pub const EXPORT_CLASSES_V1: [SubjectExportClassV1; 3] = [
+/// The member classes, in ascending class code order.
+pub const EXPORT_CLASSES_V1: [SubjectExportClassV1; 4] = [
     SubjectExportClassV1::ReproManifest,
     SubjectExportClassV1::Events,
     SubjectExportClassV1::Revisions,
+    SubjectExportClassV1::Ensemble,
 ];
+/// The code of each member class, in its declaration order; 3 to 5 are reserved.
+const EXPORT_CLASS_CODES: [u64; 4] = [0, 1, 2, 6];
+/// The name of each member class, in its declaration order.
+const EXPORT_CLASS_NAMES: [&str; 4] = ["repro-manifest", "events", "revisions", "ensemble"];
 /// The member states, indexed by their state code (the redaction rank).
 pub const EXPORT_MEMBER_STATES_V1: [ArtifactRedactionStateV1; 4] = [
     ArtifactRedactionStateV1::None,
@@ -142,10 +149,15 @@ const REQUEST_DOMAIN: &[u8] = b"PiglorOS.GatewaySubjectExportRequest.v1\0";
 const CUT_DOMAIN: &[u8] = b"PiglorOS.GatewaySubjectExportCut.v1\0";
 const PROVENANCE_DOMAIN: &[u8] = b"PiglorOS.GatewaySubjectExportProvenance.v1\0";
 const PROVENANCE_ORIGIN: &str = "host-derived";
+/// The disclosed form of one record Event, `None` for an Event that is not
+/// exported.
+type ExportDiscloseV1<'record> =
+    dyn Fn(&Event) -> Result<Option<Vec<u8>>, SubjectExportErrorV1> + 'record;
 const CLAIM_MAGIC: &str = "EXQ1";
 const EVENTS_MAGIC: &str = "EXE2";
 const REVISION_MAGIC: &str = "EXR1";
 const MANIFEST_MAGIC: &str = "EXM1";
+const ENSEMBLE_MAGIC: &str = "EXC1";
 const MANIFEST_SIGNATURE: &str = "unsigned";
 const RECORD_VERSION: u64 = 1;
 const EVENT_SCHEMA_VERSION: u64 = 1;
@@ -159,6 +171,9 @@ const KEPT_FIELDS: usize = 13;
 const WITHHELD_FIELDS: usize = 3;
 const KEPT_TAG: u64 = 0;
 const WITHHELD_TAG: u64 = 1;
+const DISCLOSED_TAG: u64 = 2;
+const DISCLOSED_FIELDS: usize = 9;
+const NOT_EXPORTED_CODE: u64 = 2;
 const SUBJECT_CONTROLLED_CODE: u64 = 1;
 const OTHER_ENTITY_CODE: u64 = 2;
 const CBOR_UNSIGNED: u8 = 0;
@@ -226,15 +241,20 @@ pub enum SubjectExportClassV1 {
     Events,
     /// One `EXR1` revision member.
     Revisions,
+    /// The `EXC1` member of the actor's counterfactual results root.
+    Ensemble,
 }
 
-/// The data classes a request includes: `events`, `revisions` or both.
+/// The data classes a request includes, at least one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ExportIncludeV1 {
     /// Whether the export includes the subject's Timelines.
     pub events: bool,
     /// Whether the export includes the subject's revisions.
     pub revisions: bool,
+    /// Whether the export includes the subject's counterfactual requests and
+    /// results.
+    pub ensemble: bool,
 }
 
 /// The store fact that decides one data member's state (ADR-142 P17).
@@ -276,6 +296,8 @@ pub enum ExportDataSourceV1 {
     Timeline(TimelineId),
     /// The `revisions` member of one revision.
     Revision(GatewayRevisionKeyV1),
+    /// The `ensemble` member of the actor's counterfactual results root.
+    Ensemble(TimelineId),
 }
 
 /// One pinned Timeline of an `EXQ1` cut.
@@ -400,6 +422,53 @@ pub struct ExportEventsMemberV1 {
     pub fork: Option<ExportForkPointV1>,
     /// One row per local sequence, from 1 to the pinned head.
     pub rows: Vec<ExportEventRowV1>,
+}
+
+/// Why one Event of an `ensemble` member is withheld.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ExportEnsembleWithheldV1 {
+    /// The Event type is subject-controlled (reason 1).
+    SubjectControlledType,
+    /// The Event is no counterfactual record, so it is not exported (reason 2).
+    NotExported,
+}
+
+/// One Event of an `ensemble` member as it is disclosed.
+///
+/// It is a form of the stored Event, not its exact bytes: the record holds no
+/// payload hash, signature or digest over another Event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportDisclosedEventV1 {
+    /// The Event ID.
+    pub event_id: EventId,
+    /// The Event's entity, which need not be the acting subject.
+    pub entity: EntityId,
+    /// The Event type.
+    pub event_type: Kind,
+    /// The disclosed form of the stored record, which the host builds.
+    pub record: Vec<u8>,
+    /// The causing Event, if any.
+    pub causation_id: Option<EventId>,
+    /// The correlation, if any.
+    pub correlation_id: Option<CorrelationId>,
+}
+
+/// One row of an `ensemble` member, in local sequence order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExportEnsembleRowV1 {
+    /// A counterfactual record in its disclosed form.
+    Disclosed(Box<ExportDisclosedEventV1>),
+    /// Any other Event, with only its position and reason.
+    Withheld(ExportEnsembleWithheldV1),
+}
+
+/// The `EXC1` member of the actor's counterfactual results root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportEnsembleMemberV1 {
+    /// The actor's counterfactual results root.
+    pub timeline_id: TimelineId,
+    /// One row per local sequence, from 1 to the pinned head.
+    pub rows: Vec<ExportEnsembleRowV1>,
 }
 
 /// The content of a stored revision.
@@ -546,8 +615,8 @@ pub struct ExportTimelineReadV1 {
 
 /// The ADR-142 P13 code of a member class.
 #[must_use]
-pub fn export_class_code_v1(class: SubjectExportClassV1) -> u64 {
-    export_table_code(&EXPORT_CLASSES_V1, class)
+pub const fn export_class_code_v1(class: SubjectExportClassV1) -> u64 {
+    EXPORT_CLASS_CODES[class as usize]
 }
 
 /// The ADR-142 P13 code of a member state.
@@ -565,10 +634,17 @@ pub fn export_claim_code_v1(claim: ErasureReplayClaimV1) -> u64 {
 /// The name of a member class, as the contract and the owner reference spell it.
 #[must_use]
 pub const fn export_class_name_v1(class: SubjectExportClassV1) -> &'static str {
-    match class {
-        SubjectExportClassV1::ReproManifest => "repro-manifest",
-        SubjectExportClassV1::Events => "events",
-        SubjectExportClassV1::Revisions => "revisions",
+    EXPORT_CLASS_NAMES[class as usize]
+}
+
+/// The class of one data member.
+#[must_use]
+pub const fn export_source_class_v1(source: ExportDataSourceV1) -> SubjectExportClassV1 {
+    match source {
+        ExportDataSourceV1::Revision(_) => SubjectExportClassV1::Revisions,
+        ExportDataSourceV1::Timeline(_) | ExportDataSourceV1::Ensemble(_) => {
+            export_timeline_class(source)
+        }
     }
 }
 
@@ -596,8 +672,8 @@ pub const fn export_member_state_v1(fact: SubjectExportMemberFactV1) -> ExportEv
 /// an offline consumer reaches the same input from the decoded `EXM1` alone.
 #[must_use]
 pub fn export_claim_input_v1(row: &ExportManifestRowV1) -> ArtifactClaimInputV1 {
-    let evaluator = export_member_state_v1(row.fact);
-    let owner = export_owner_ref_v1(export_source_class(row.source));
+    let evaluator = export_row_evaluator(row);
+    let owner = export_owner_ref_v1(export_source_class_v1(row.source));
     ArtifactClaimInputV1 {
         registration: RegisteredArtifactV1::new(
             evaluator.artifact_class,
@@ -619,7 +695,7 @@ pub fn export_member_ref_v1(source: ExportDataSourceV1) -> [u8; 32] {
     let mut source_key = Vec::new();
     write_export_source_key(&mut source_key, source);
     export_ref_of(
-        export_class_code_v1(export_source_class(source)),
+        export_class_code_v1(export_source_class_v1(source)),
         &source_key,
     )
 }
@@ -722,12 +798,19 @@ pub fn subject_export_provenance_digest_v1(input: &ExportProvenanceInputV1<'_>) 
 
 /// The `EXQ1` bytes of a claim (ADR-142 P25).
 ///
+/// `results_root` derives an actor's counterfactual results root. The pinned
+/// Timeline equal to it is the `ensemble` member; every other one is an
+/// `events` member.
+///
 /// # Errors
 /// [`SubjectExportErrorV1::Invalid`] when the claim includes no class, lists
 /// more than 64 or unordered epochs, unordered or duplicate Timelines or
 /// revisions, more than 1,023 data members, or a member of a class it does
 /// not include.
-pub fn encode_export_claim_v1(claim: &ExportClaimV1) -> Result<Vec<u8>, SubjectExportErrorV1> {
+pub fn encode_export_claim_v1(
+    claim: &ExportClaimV1,
+    results_root: &dyn Fn(EntityId) -> TimelineId,
+) -> Result<Vec<u8>, SubjectExportErrorV1> {
     let mut out = Vec::new();
     cbor::array(&mut out, CLAIM_FIELDS);
     cbor::text(&mut out, CLAIM_MAGIC);
@@ -743,7 +826,7 @@ pub fn encode_export_claim_v1(claim: &ExportClaimV1) -> Result<Vec<u8>, SubjectE
         cbor::unsigned(&mut out, epoch.get());
     }
     write_export_cut(&mut out, claim);
-    export_claim_is_valid(claim)
+    export_claim_is_valid(claim, results_root(claim.actor_entity_id))
         .then_some(out)
         .ok_or(SubjectExportErrorV1::Invalid)
 }
@@ -753,10 +836,13 @@ pub fn encode_export_claim_v1(claim: &ExportClaimV1) -> Result<Vec<u8>, SubjectE
 /// # Errors
 /// [`SubjectExportErrorV1::Corrupt`] for a payload over 32 KiB, or one that
 /// does not decode to a valid claim with exactly these bytes.
-pub fn decode_export_claim_v1(payload: &[u8]) -> Result<ExportClaimV1, SubjectExportErrorV1> {
+pub fn decode_export_claim_v1(
+    payload: &[u8],
+    results_root: &dyn Fn(EntityId) -> TimelineId,
+) -> Result<ExportClaimV1, SubjectExportErrorV1> {
     let mut reader = ExportReaderV1::export_over(payload, MAX_EXPORT_CLAIM_BYTES_V1);
     let claim = read_export_claim(&mut reader);
-    let encoded = encode_export_claim_v1(&claim);
+    let encoded = encode_export_claim_v1(&claim, results_root);
     export_accepts(claim, payload, encoded)
 }
 
@@ -779,11 +865,7 @@ pub fn export_event_rows_v1(
         .zip(events)
         .map(|(position, event)| export_event_row(position, event, actor))
         .collect();
-    rows.and_then(|rows| {
-        (cbor::length(rows.len()) == local_head)
-            .then_some(rows)
-            .ok_or(SubjectExportErrorV1::Invalid)
-    })
+    export_rows_to_head(rows, local_head)
 }
 
 /// The `EXE2` bytes of one Timeline member of `actor`'s export.
@@ -836,6 +918,72 @@ pub fn decode_export_events_member_v1(
     let mut reader = ExportReaderV1::export_over(member_bytes, MAX_EXPORT_MEMBER_BYTES_V1);
     let member = read_export_events_member(&mut reader, actor);
     let encoded = encode_export_events_member_v1(&member, actor);
+    export_accepts(member, member_bytes, encoded)
+}
+
+/// The rows of the `ensemble` member from the results root's own Events.
+///
+/// `events` hold local sequences from 1. An Event of a subject-controlled
+/// type is withheld with reason 1. `disclose` answers the disclosed record of
+/// a counterfactual Event, whatever its entity, and `None` for any other
+/// Event, which is withheld with reason 2.
+///
+/// # Errors
+/// The first error of `disclose`, and [`SubjectExportErrorV1::Invalid`] when
+/// the Events are not exactly local sequences 1 to `local_head`.
+pub fn export_ensemble_rows_v1(
+    events: &[Event],
+    local_head: u64,
+    disclose: &ExportDiscloseV1<'_>,
+) -> Result<Vec<ExportEnsembleRowV1>, SubjectExportErrorV1> {
+    let rows: Result<Vec<_>, _> = (1..)
+        .zip(events)
+        .map(|(position, event)| export_ensemble_row(position, event, disclose))
+        .collect();
+    export_rows_to_head(rows, local_head)
+}
+
+/// The `EXC1` bytes of the `ensemble` member of `actor`'s export.
+///
+/// # Errors
+/// [`SubjectExportErrorV1::Invalid`] when a disclosed row is of a
+/// subject-controlled type, or the bytes would pass 8 MiB.
+pub fn encode_export_ensemble_member_v1(
+    member: &ExportEnsembleMemberV1,
+    actor: EntityId,
+) -> Result<Vec<u8>, SubjectExportErrorV1> {
+    let mut out = Vec::new();
+    cbor::array(&mut out, EVENTS_FIELDS);
+    cbor::text(&mut out, ENSEMBLE_MAGIC);
+    cbor::unsigned(&mut out, RECORD_VERSION);
+    write_export_id(&mut out, member.timeline_id.inner());
+    write_export_id(&mut out, actor.inner());
+    out.push(CBOR_NULL);
+    out.push(CBOR_NULL);
+    cbor::unsigned(&mut out, cbor::length(member.rows.len()));
+    cbor::array(&mut out, member.rows.len());
+    for (position, row) in (1..).zip(&member.rows) {
+        write_export_ensemble_row(&mut out, position, row);
+    }
+    let disclosable = member.rows.iter().all(export_ensemble_row_is_disclosable);
+    (disclosable && out.len() <= MAX_EXPORT_MEMBER_BYTES_V1)
+        .then_some(out)
+        .ok_or(SubjectExportErrorV1::Invalid)
+}
+
+/// Read an `EXC1` member of `actor`'s export back.
+///
+/// # Errors
+/// [`SubjectExportErrorV1::Corrupt`] for bytes over 8 MiB, an `owner` that is
+/// not `actor`, or bytes that do not decode to a valid member with exactly
+/// these bytes; a kept row is one of them.
+pub fn decode_export_ensemble_member_v1(
+    member_bytes: &[u8],
+    actor: EntityId,
+) -> Result<ExportEnsembleMemberV1, SubjectExportErrorV1> {
+    let mut reader = ExportReaderV1::export_over(member_bytes, MAX_EXPORT_MEMBER_BYTES_V1);
+    let member = read_export_ensemble_member(&mut reader);
+    let encoded = encode_export_ensemble_member_v1(&member, actor);
     export_accepts(member, member_bytes, encoded)
 }
 
@@ -913,9 +1061,9 @@ pub fn decode_export_revision_member_v1(
 /// # Errors
 /// [`SubjectExportErrorV1::Invalid`] when the manifest includes no class,
 /// lists more than 64 or unordered bindings, more than 1,023 or unordered
-/// data members, a member of a class it does not include, a fact of the other
-/// class, content on a frozen Timeline or no content on any other member, or
-/// a byte size over 8 MiB.
+/// data members, more than one `ensemble` member, a member of a class it does
+/// not include, a fact of the other class, content on a frozen Timeline or no
+/// content on any other member, or a byte size over 8 MiB.
 pub fn evaluate_export_manifest_v1(
     manifest: &ExportManifestV1,
 ) -> Result<ExportEvaluationV1, SubjectExportErrorV1> {
@@ -1020,10 +1168,35 @@ fn export_table_code<T: Copy + PartialEq>(table: &[T], value: T) -> u64 {
         .map_or(u64::MAX, cbor::length)
 }
 
-const fn export_source_class(source: ExportDataSourceV1) -> SubjectExportClassV1 {
+/// The class of a member that is one Timeline.
+const fn export_timeline_class(source: ExportDataSourceV1) -> SubjectExportClassV1 {
+    if matches!(source, ExportDataSourceV1::Ensemble(_)) {
+        SubjectExportClassV1::Ensemble
+    } else {
+        SubjectExportClassV1::Events
+    }
+}
+
+/// Whether `include` requests the class of `source`.
+const fn export_source_is_included(source: ExportDataSourceV1, include: ExportIncludeV1) -> bool {
     match source {
-        ExportDataSourceV1::Timeline(_) => SubjectExportClassV1::Events,
-        ExportDataSourceV1::Revision(_) => SubjectExportClassV1::Revisions,
+        ExportDataSourceV1::Timeline(_) => include.events,
+        ExportDataSourceV1::Revision(_) => include.revisions,
+        ExportDataSourceV1::Ensemble(_) => include.ensemble,
+    }
+}
+
+/// The evaluator row a manifest row publishes: that of its fact, with the
+/// artifact class of the `ensemble` member for that member.
+const fn export_row_evaluator(row: &ExportManifestRowV1) -> ExportEvaluatorRowV1 {
+    let evaluator = export_member_state_v1(row.fact);
+    if matches!(row.source, ExportDataSourceV1::Ensemble(_)) {
+        ExportEvaluatorRowV1 {
+            artifact_class: ErasureArtifactClassV1::ForkOrSnapshot,
+            ..evaluator
+        }
+    } else {
+        evaluator
     }
 }
 
@@ -1037,8 +1210,21 @@ const fn export_fact_is_timeline(fact: SubjectExportMemberFactV1) -> bool {
     )
 }
 
-const fn export_include_is_valid(include: ExportIncludeV1) -> bool {
-    include.events || include.revisions
+fn export_include_is_valid(include: ExportIncludeV1) -> bool {
+    [include.events, include.revisions, include.ensemble].contains(&true)
+}
+
+/// Whether `include` requests the member a claim pins as `timeline`.
+fn export_timeline_is_included(
+    timeline: TimelineId,
+    include: ExportIncludeV1,
+    results_root: TimelineId,
+) -> bool {
+    if timeline == results_root {
+        include.ensemble
+    } else {
+        include.events
+    }
 }
 
 fn export_strictly_ascending<T: Ord>(items: &[T]) -> bool {
@@ -1060,7 +1246,7 @@ fn export_ref_of(class_code: u64, source_key: &[u8]) -> [u8; 32] {
     export_domain_digest(MEMBER_REF_DOMAIN, &input)
 }
 
-fn export_claim_is_valid(claim: &ExportClaimV1) -> bool {
+fn export_claim_is_valid(claim: &ExportClaimV1, results_root: TimelineId) -> bool {
     let include = claim.include;
     let timelines: Vec<TimelineId> = claim.timelines.iter().map(|t| t.timeline_id).collect();
     let revisions: Vec<GatewayRevisionKeyV1> = claim.revisions.iter().map(|r| r.key).collect();
@@ -1071,7 +1257,9 @@ fn export_claim_is_valid(claim: &ExportClaimV1) -> bool {
         export_strictly_ascending(&timelines),
         export_strictly_ascending(&revisions),
         timelines.len() + revisions.len() <= MAX_EXPORT_DATA_MEMBERS_V1,
-        include.events || timelines.is_empty(),
+        timelines
+            .iter()
+            .all(|timeline| export_timeline_is_included(*timeline, include, results_root)),
         include.revisions || revisions.is_empty(),
     ]
     .into_iter()
@@ -1091,6 +1279,7 @@ fn export_manifest_is_valid(manifest: &ExportManifestV1) -> bool {
         export_strictly_ascending(&epochs),
         sources.len() <= MAX_EXPORT_DATA_MEMBERS_V1,
         export_strictly_ascending(&sources),
+        export_ensemble_rows(&sources) <= 1,
         manifest
             .members
             .iter()
@@ -1100,13 +1289,16 @@ fn export_manifest_is_valid(manifest: &ExportManifestV1) -> bool {
     .all(std::convert::identity)
 }
 
+/// The `ensemble` rows among `sources`.
+fn export_ensemble_rows(sources: &[ExportDataSourceV1]) -> usize {
+    sources
+        .iter()
+        .filter(|source| matches!(source, ExportDataSourceV1::Ensemble(_)))
+        .count()
+}
+
 fn export_row_is_valid(row: &ExportManifestRowV1, include: ExportIncludeV1) -> bool {
-    let timeline = matches!(row.source, ExportDataSourceV1::Timeline(_));
-    let included = if timeline {
-        include.events
-    } else {
-        include.revisions
-    };
+    let timeline = !matches!(row.source, ExportDataSourceV1::Revision(_));
     let without_bytes = matches!(
         row.fact,
         SubjectExportMemberFactV1::TimelineFrozen | SubjectExportMemberFactV1::TimelineHidden
@@ -1117,7 +1309,7 @@ fn export_row_is_valid(row: &ExportManifestRowV1, include: ExportIncludeV1) -> b
         row.content.is_none_or(|content| {
             usize::try_from(content.byte_size).is_ok_and(|size| size <= MAX_EXPORT_MEMBER_BYTES_V1)
         }),
-        included,
+        export_source_is_included(row.source, include),
     ]
     .into_iter()
     .all(std::convert::identity)
@@ -1201,6 +1393,109 @@ fn export_row_is_disclosable(row: &ExportEventRowV1, actor: EntityId) -> bool {
     }
 }
 
+/// The rows of a member, when there is exactly one for each sequence to its head.
+fn export_rows_to_head<T>(
+    rows: Result<Vec<T>, SubjectExportErrorV1>,
+    local_head: u64,
+) -> Result<Vec<T>, SubjectExportErrorV1> {
+    rows.and_then(|rows| {
+        (cbor::length(rows.len()) == local_head)
+            .then_some(rows)
+            .ok_or(SubjectExportErrorV1::Invalid)
+    })
+}
+
+fn export_ensemble_row(
+    position: u64,
+    event: &Event,
+    disclose: &ExportDiscloseV1<'_>,
+) -> Result<ExportEnsembleRowV1, SubjectExportErrorV1> {
+    let row = if is_subject_controlled_event_type(&event.event_type) {
+        Ok(ExportEnsembleRowV1::Withheld(
+            ExportEnsembleWithheldV1::SubjectControlledType,
+        ))
+    } else {
+        disclose(event).map(|record| export_disclosed_row(event, record))
+    };
+    row.and_then(|row| {
+        (event.seq.as_u64() == position)
+            .then_some(row)
+            .ok_or(SubjectExportErrorV1::Invalid)
+    })
+}
+
+/// The row of `event`: disclosed with its `record`, withheld without one.
+fn export_disclosed_row(event: &Event, record: Option<Vec<u8>>) -> ExportEnsembleRowV1 {
+    record.map_or(
+        ExportEnsembleRowV1::Withheld(ExportEnsembleWithheldV1::NotExported),
+        |record| {
+            ExportEnsembleRowV1::Disclosed(Box::new(ExportDisclosedEventV1 {
+                event_id: event.id,
+                entity: event.entity,
+                event_type: event.event_type.clone(),
+                record,
+                causation_id: event.causation_id,
+                correlation_id: event.correlation_id,
+            }))
+        },
+    )
+}
+
+fn export_ensemble_row_is_disclosable(row: &ExportEnsembleRowV1) -> bool {
+    match row {
+        ExportEnsembleRowV1::Disclosed(disclosed) => {
+            !is_subject_controlled_event_type(&disclosed.event_type)
+        }
+        ExportEnsembleRowV1::Withheld(_) => true,
+    }
+}
+
+const fn export_ensemble_withheld_code(reason: ExportEnsembleWithheldV1) -> u64 {
+    match reason {
+        ExportEnsembleWithheldV1::SubjectControlledType => SUBJECT_CONTROLLED_CODE,
+        ExportEnsembleWithheldV1::NotExported => NOT_EXPORTED_CODE,
+    }
+}
+
+const fn export_ensemble_withheld_of(code: u64) -> ExportEnsembleWithheldV1 {
+    if code == SUBJECT_CONTROLLED_CODE {
+        ExportEnsembleWithheldV1::SubjectControlledType
+    } else {
+        ExportEnsembleWithheldV1::NotExported
+    }
+}
+
+fn write_export_ensemble_row(out: &mut Vec<u8>, position: u64, row: &ExportEnsembleRowV1) {
+    match row {
+        ExportEnsembleRowV1::Disclosed(disclosed) => {
+            write_export_disclosed_row(out, position, disclosed);
+        }
+        ExportEnsembleRowV1::Withheld(reason) => {
+            cbor::array(out, WITHHELD_FIELDS);
+            cbor::unsigned(out, WITHHELD_TAG);
+            cbor::unsigned(out, position);
+            cbor::unsigned(out, export_ensemble_withheld_code(*reason));
+        }
+    }
+}
+
+fn write_export_disclosed_row(out: &mut Vec<u8>, position: u64, row: &ExportDisclosedEventV1) {
+    cbor::array(out, DISCLOSED_FIELDS);
+    cbor::unsigned(out, DISCLOSED_TAG);
+    write_export_id(out, row.event_id.inner());
+    write_export_id(out, row.entity.inner());
+    cbor::text(out, row.event_type.as_str());
+    cbor::bytes(out, &row.record);
+    cbor::unsigned(out, position);
+    write_export_optional(out, row.causation_id.map(|id| id.inner()), write_export_id);
+    write_export_optional(
+        out,
+        row.correlation_id.map(|id| id.inner()),
+        write_export_id,
+    );
+    cbor::unsigned(out, EVENT_SCHEMA_VERSION);
+}
+
 const fn export_withheld_code(reason: ExportWithheldReasonV1) -> u64 {
     match reason {
         ExportWithheldReasonV1::SubjectControlledType => SUBJECT_CONTROLLED_CODE,
@@ -1220,7 +1515,7 @@ fn export_fact_of(
     source: ExportDataSourceV1,
     state_code: u64,
 ) -> Option<SubjectExportMemberFactV1> {
-    let timeline = matches!(source, ExportDataSourceV1::Timeline(_));
+    let timeline = !matches!(source, ExportDataSourceV1::Revision(_));
     EXPORT_MEMBER_FACTS_V1.into_iter().find(|fact| {
         export_fact_is_timeline(*fact) == timeline
             && export_table_code(
@@ -1249,6 +1544,7 @@ fn write_export_include(out: &mut Vec<u8>, include: ExportIncludeV1) {
     let codes: Vec<u64> = [
         (include.events, SubjectExportClassV1::Events),
         (include.revisions, SubjectExportClassV1::Revisions),
+        (include.ensemble, SubjectExportClassV1::Ensemble),
     ]
     .into_iter()
     .filter(|(included, _)| *included)
@@ -1268,7 +1564,7 @@ fn write_export_revision_key(out: &mut Vec<u8>, key: GatewayRevisionKeyV1) {
 
 fn write_export_source_key(out: &mut Vec<u8>, source: ExportDataSourceV1) {
     match source {
-        ExportDataSourceV1::Timeline(timeline) => {
+        ExportDataSourceV1::Timeline(timeline) | ExportDataSourceV1::Ensemble(timeline) => {
             cbor::array(out, 1);
             write_export_id(out, timeline.inner());
         }
@@ -1378,7 +1674,10 @@ fn write_export_manifest_row(
     evaluated: ExportMemberEvaluationV1,
 ) {
     cbor::array(out, MANIFEST_ROW_FIELDS);
-    cbor::unsigned(out, export_class_code_v1(export_source_class(row.source)));
+    cbor::unsigned(
+        out,
+        export_class_code_v1(export_source_class_v1(row.source)),
+    );
     write_export_source_key(out, row.source);
     cbor::bytes(out, &export_member_ref_v1(row.source));
     cbor::unsigned(out, export_state_code_v1(evaluated.state));
@@ -1393,7 +1692,7 @@ fn write_export_manifest_row(
     write_export_optional(out, row.content, |out, content| {
         cbor::unsigned(out, content.byte_size);
     });
-    write_export_evaluator_row(out, export_member_state_v1(row.fact));
+    write_export_evaluator_row(out, export_row_evaluator(row));
 }
 
 fn export_accepts<T>(
@@ -1443,10 +1742,11 @@ fn read_export_claim_revision(reader: &mut ExportReaderV1<'_>) -> ExportClaimRev
 }
 
 fn read_export_include(reader: &mut ExportReaderV1<'_>) -> ExportIncludeV1 {
-    let codes = reader.export_list(2, ExportReaderV1::export_uint);
+    let codes = reader.export_list(3, ExportReaderV1::export_uint);
     ExportIncludeV1 {
         events: codes.contains(&export_class_code_v1(SubjectExportClassV1::Events)),
         revisions: codes.contains(&export_class_code_v1(SubjectExportClassV1::Revisions)),
+        ensemble: codes.contains(&export_class_code_v1(SubjectExportClassV1::Ensemble)),
     }
 }
 
@@ -1493,6 +1793,52 @@ fn read_export_events_member(
         actor_owned: owner == Some(actor.inner().to_bytes()),
         fork,
         rows,
+    }
+}
+
+fn read_export_ensemble_member(reader: &mut ExportReaderV1<'_>) -> ExportEnsembleMemberV1 {
+    reader.export_count(EVENTS_FIELDS);
+    reader.export_text();
+    reader.export_uint();
+    let timeline_id = TimelineId::from_ulid(Ulid::from_bytes(reader.export_fixed()));
+    reader.export_fixed::<16>();
+    reader.export_null();
+    reader.export_null();
+    reader.export_uint();
+    let rows = reader.export_list(usize::MAX, read_export_ensemble_row);
+    ExportEnsembleMemberV1 { timeline_id, rows }
+}
+
+fn read_export_ensemble_row(reader: &mut ExportReaderV1<'_>) -> ExportEnsembleRowV1 {
+    reader.export_count(DISCLOSED_FIELDS);
+    if reader.export_uint() == DISCLOSED_TAG {
+        ExportEnsembleRowV1::Disclosed(Box::new(read_export_disclosed(reader)))
+    } else {
+        reader.export_uint();
+        ExportEnsembleRowV1::Withheld(export_ensemble_withheld_of(reader.export_uint()))
+    }
+}
+
+fn read_export_disclosed(reader: &mut ExportReaderV1<'_>) -> ExportDisclosedEventV1 {
+    let event_id = EventId::from_ulid(Ulid::from_bytes(reader.export_fixed()));
+    let entity = EntityId::from_ulid(Ulid::from_bytes(reader.export_fixed()));
+    let event_type = Kind::new(reader.export_text());
+    let record = reader.export_bytes().to_vec();
+    reader.export_uint();
+    let causation_id = reader
+        .export_optional(ExportReaderV1::export_fixed::<16>)
+        .map(|id| EventId::from_ulid(Ulid::from_bytes(id)));
+    let correlation_id = reader
+        .export_optional(ExportReaderV1::export_fixed::<16>)
+        .map(|id| CorrelationId::from_ulid(Ulid::from_bytes(id)));
+    reader.export_uint();
+    ExportDisclosedEventV1 {
+        event_id,
+        entity,
+        event_type,
+        record,
+        causation_id,
+        correlation_id,
     }
 }
 
@@ -1648,12 +1994,23 @@ fn read_export_manifest_row(reader: &mut ExportReaderV1<'_>) -> Option<ExportMan
 
 fn read_export_source(reader: &mut ExportReaderV1<'_>, class_code: u64) -> ExportDataSourceV1 {
     reader.export_count(3);
-    if class_code == export_class_code_v1(SubjectExportClassV1::Events) {
-        ExportDataSourceV1::Timeline(TimelineId::from_ulid(Ulid::from_bytes(
-            reader.export_fixed(),
-        )))
-    } else {
+    if class_code == export_class_code_v1(SubjectExportClassV1::Revisions) {
         ExportDataSourceV1::Revision(read_export_revision_key(reader))
+    } else {
+        read_export_timeline_source(reader, class_code)
+    }
+}
+
+/// The source of a row that is one Timeline.
+fn read_export_timeline_source(
+    reader: &mut ExportReaderV1<'_>,
+    class_code: u64,
+) -> ExportDataSourceV1 {
+    let timeline = TimelineId::from_ulid(Ulid::from_bytes(reader.export_fixed()));
+    if class_code == export_class_code_v1(SubjectExportClassV1::Ensemble) {
+        ExportDataSourceV1::Ensemble(timeline)
+    } else {
+        ExportDataSourceV1::Timeline(timeline)
     }
 }
 

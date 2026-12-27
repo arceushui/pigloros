@@ -20,10 +20,11 @@ use pos_crypto::{
     signing::verifying_key_from_public_key,
 };
 use pos_runtime::{
-    decode_export_events_member_v1, decode_export_manifest_v1, decode_export_revision_member_v1,
-    export_claim_entity_v1, subject_export_claim_key_v1, ErasureCoordinatorCompositionV1,
-    ExportWithheldReasonV1, PreviewRevisionRefV1, SubjectExportLifecycleV1,
-    EXPORT_READ_CHUNK_EVENTS_V1, MAX_EXPORT_MEMBER_BYTES_V1,
+    decode_export_ensemble_member_v1, decode_export_events_member_v1, decode_export_manifest_v1,
+    decode_export_revision_member_v1, export_claim_entity_v1, subject_export_claim_key_v1,
+    ErasureCoordinatorCompositionV1, ExportEnsembleWithheldV1, ExportWithheldReasonV1,
+    PreviewRevisionRefV1, SubjectExportLifecycleV1, EXPORT_READ_CHUNK_EVENTS_V1,
+    MAX_EXPORT_MEMBER_BYTES_V1,
 };
 use pos_store::{memory::MemoryStore, sqlite::SqliteStore, StoreConfig};
 use serde::Serialize;
@@ -31,6 +32,10 @@ use ulid::Ulid;
 
 use super::*;
 use crate::{
+    executor::counterfactual::records::{
+        ConditionV1, EnsembleForkRequestV1, EnsembleRequestV1, FailureV1, ForkRequestV1,
+        InterventionRequestV1, MemberStateV1, ParentCutV1, RequestedClaimV1,
+    },
     executor::decision_preview::tests::{erase, raw_revision},
     host_timelines::HostTimelinesV1,
     mode_profile::{
@@ -46,10 +51,12 @@ pub(crate) const PRINCIPAL: [u8; 16] = [9; 16];
 pub(crate) const EVENTS: ExportIncludeV1 = ExportIncludeV1 {
     events: true,
     revisions: false,
+    ensemble: false,
 };
 const BOTH: ExportIncludeV1 = ExportIncludeV1 {
     events: true,
     revisions: true,
+    ensemble: false,
 };
 /// The answer of a binding port that cannot be read.
 const UNAVAILABLE_BINDING: &str = "Store(ErasureContainmentUnavailable)";
@@ -116,7 +123,15 @@ fn export_admission_of(limits: ExportLimitsV1) -> ExportAdmissionV1 {
     ExportAdmissionV1 {
         limits,
         quota: Arc::default(),
+        excluded: export_excluded_of(CounterfactualTimelinesV1::default()),
+    }
+}
+
+/// The served host Timelines and the counterfactual set `set`.
+fn export_excluded_of(set: CounterfactualTimelinesV1) -> ExportExcludedV1 {
+    ExportExcludedV1 {
         host_roots: HostTimelinesV1::new(None).roots(),
+        counterfactual: Arc::new(RwLock::new(set)),
     }
 }
 
@@ -253,7 +268,7 @@ fn claim_of(
 
 /// Write `claim` as a raw `export.request.v1` Event under `key`.
 fn raw_claim(host: &mut ErasureExecutionHostV1, claim: &ExportClaimV1, key: &str) -> EventId {
-    let payload = encode_export_claim_v1(claim)
+    let payload = encode_export_claim_v1(claim, &export_results_root)
         .map_err(|error| error.to_string())
         .must();
     let entity = export_claim_entity_v1(&subject_export_claim_key_v1(
@@ -290,7 +305,7 @@ fn a_fresh_export_appends_one_claim_and_an_exact_retry_returns_it() {
     assert_eq!(stored[0].event_type.as_str(), "export.request.v1");
     assert_eq!(stored[0].entity, export_claim_entity_v1(&fresh.claim_key));
     assert_eq!(
-        decode_export_claim_v1(stored[0].payload.as_slice()),
+        decode_export_claim_v1(stored[0].payload.as_slice(), &export_results_root),
         Ok(admitted.claim.clone())
     );
     assert_eq!(
@@ -881,11 +896,10 @@ fn a_frozen_member_contributes_no_commit_epoch() {
     let mut host = export_host();
     let actor = EntityId::new();
     let root = owned_root(&mut host, actor, 1);
-    let cut = [ExportCutTimelineV1 {
-        id: root,
-        local_head: 1,
-        meta: None,
-    }];
+    let cut = ExportCutV1 {
+        events: vec![export_unavailable_entry(root)],
+        ensemble: None,
+    };
     let limits = ExportLimitsV1::SERVED;
     let budget = export_budget(&limits, Instant::now());
     let frozen = [frozen_export_member(root)];
@@ -1221,7 +1235,7 @@ fn the_per_minute_quota_counts_only_committed_claims() {
             ..ExportLimitsV1::SERVED
         },
         quota: Arc::clone(&served.quota),
-        host_roots: served.host_roots.clone(),
+        excluded: export_excluded_of(CounterfactualTimelinesV1::default()),
     };
     let admission = served;
     let now = Instant::now();
@@ -1320,6 +1334,7 @@ fn an_unbound_store_is_refused() {
 const REVISIONS_ONLY: ExportIncludeV1 = ExportIncludeV1 {
     events: false,
     revisions: true,
+    ensemble: false,
 };
 
 /// The CBOR of `value`.
@@ -2848,11 +2863,27 @@ fn seed_geographic_root<S>(store: &mut S, actor: EntityId) -> TimelineId
 where
     S: EventStore + GatewayModeBindingPortV1 + OwnTracksEnrollmentStore,
 {
+    seed_enrolled_root(store, actor, TimelineMeta::root_owned("r", actor))
+}
+
+/// [`seed_geographic_root`] for the results root of `actor`.
+fn seed_geographic_results_root<S>(store: &mut S, actor: EntityId) -> TimelineId
+where
+    S: EventStore + GatewayModeBindingPortV1 + OwnTracksEnrollmentStore,
+{
+    let meta = TimelineMeta {
+        id: export_results_root(actor),
+        ..TimelineMeta::root_owned("counterfactual-results", actor)
+    };
+    seed_enrolled_root(store, actor, meta)
+}
+
+fn seed_enrolled_root<S>(store: &mut S, actor: EntityId, meta: TimelineMeta) -> TimelineId
+where
+    S: EventStore + GatewayModeBindingPortV1 + OwnTracksEnrollmentStore,
+{
     bind_test_store(store, GatewayModeProfileIdV1::Local).must();
-    let root = store
-        .create_timeline_with_meta(TimelineMeta::root_owned("r", actor))
-        .must()
-        .id();
+    let root = store.create_timeline_with_meta(meta).must().id();
     let fence = GeoLocationAdmissionFenceV1::new(1, GEOGRAPHY_CONSENT, (1, false, 1));
     store
         .pair_owntracks_enrollment(OwnTracksEnrollmentRequestV1::new(
@@ -3202,4 +3233,486 @@ fn exported_signed_rows_of_a_memory_store_verify() {
 fn exported_signed_rows_of_a_sqlite_store_verify() {
     let directory = tempfile::tempdir().must();
     check_exported_signatures(sqlite_export_host(&directory));
+}
+
+const ENSEMBLE_ONLY: ExportIncludeV1 = ExportIncludeV1 {
+    events: false,
+    revisions: false,
+    ensemble: true,
+};
+const EVERY_CLASS: ExportIncludeV1 = ExportIncludeV1 {
+    events: true,
+    revisions: true,
+    ensemble: true,
+};
+
+fn record_interventions() -> Vec<InterventionRequestV1> {
+    vec![InterventionRequestV1 {
+        effective_tick: 5,
+        ordinal: 0,
+        target_entity_id: Ulid::from_bytes([9; 16]),
+        field: "mood".to_owned(),
+        value_micro: 1,
+        rationale: None,
+    }]
+}
+
+fn record_cut() -> ParentCutV1 {
+    ParentCutV1 {
+        timeline_id: Ulid::from_bytes([7; 16]),
+        seq: 2,
+    }
+}
+
+fn fork_record() -> ForkContentV1 {
+    ForkContentV1 {
+        request: ForkRequestV1 {
+            preview_id: Ulid::from_bytes([6; 16]),
+            parent_cut: record_cut(),
+            horizon_ticks: 10,
+            profile_id: "deterministic-local-v1".to_owned(),
+            label: "calm".to_owned(),
+            interventions: record_interventions(),
+        },
+        request_digest: [0x11; 32],
+        plan_digest: [0x22; 32],
+        consent_epoch: 9,
+        consent_decision_digest: [0x33; 32],
+        replay_claim: RequestedClaimV1::StructuralOnly,
+    }
+}
+
+fn ensemble_record() -> EnsembleContentV1 {
+    let member = |label: &str, condition| EnsembleForkRequestV1 {
+        label: label.to_owned(),
+        condition,
+        interventions: record_interventions(),
+    };
+    EnsembleContentV1 {
+        request: EnsembleRequestV1 {
+            preview_id: Ulid::from_bytes([6; 16]),
+            parent_cut: record_cut(),
+            horizon_ticks: 10,
+            profile_id: "deterministic-local-v1".to_owned(),
+            forks: vec![
+                member("base", ConditionV1::Ordinary),
+                member("worst", ConditionV1::Adversarial),
+            ],
+        },
+        request_digest: [0x11; 32],
+        ensemble_plan_digest: [0x44; 32],
+        plan_digests: vec![[0x22; 32], [0x55; 32]],
+        consent_epoch: 9,
+        consent_decision_digest: [0x33; 32],
+        replay_claim: RequestedClaimV1::Exact,
+    }
+}
+
+fn result_record() -> MemberResultV1 {
+    MemberResultV1 {
+        claim_event_id: Ulid::from_bytes([3; 16]),
+        member: 0,
+        state: MemberStateV1::Failed,
+        timeline_id: None,
+        fork_generation: None,
+        committed_through_tick: None,
+        suffix_digest: None,
+        cfr1_digest: None,
+        failure: Some(FailureV1 {
+            code: "revoked".to_owned(),
+            retryable: false,
+        }),
+        fork_provenance: None,
+    }
+}
+
+/// The results root of `actor`, as the store records it.
+fn recorded_results_root(host: &mut ErasureExecutionHostV1, actor: EntityId) -> TimelineId {
+    host.command_sender()
+        .must()
+        .create_owned_root_with_id(export_results_root(actor), "counterfactual-results", actor)
+        .must()
+        .id()
+}
+
+/// Append to `root` the records of a Fork and an Ensemble request and of one
+/// result, each under a claim key entity.
+fn seed_records(host: &mut ErasureExecutionHostV1, root: TimelineId) -> Vec<Event> {
+    let claim_key = EntityId::new();
+    [
+        (CONTENT_EVENT_TYPE, fork_record().to_payload().must()),
+        (CONTENT_EVENT_TYPE, ensemble_record().to_payload().must()),
+        (RESULT_EVENT_TYPE, result_record().to_payload().must()),
+    ]
+    .into_iter()
+    .map(|(kind, payload)| append_export_event(host, root, claim_key, kind, payload))
+    .collect()
+}
+
+/// The disclosed row of the counterfactual record `event` with `record`.
+fn disclosed_row(event: &Event, record: Vec<u8>) -> ExportEnsembleRowV1 {
+    ExportEnsembleRowV1::Disclosed(Box::new(pos_runtime::ExportDisclosedEventV1 {
+        event_id: event.id,
+        entity: event.entity,
+        event_type: event.event_type.clone(),
+        record,
+        causation_id: event.causation_id,
+        correlation_id: event.correlation_id,
+    }))
+}
+
+fn fork_of(host: &mut ErasureExecutionHostV1, parent: TimelineId, name: &str) -> TimelineId {
+    host.command_sender()
+        .must()
+        .fork_timeline(parent, Seq::from_u64(1), name)
+        .must()
+        .id()
+}
+
+/// An admission under `limits` whose counterfactual set holds `forks`.
+fn counterfactual_admission(forks: &[TimelineId], limits: ExportLimitsV1) -> ExportAdmissionV1 {
+    let mut set = CounterfactualTimelinesV1::default();
+    for (member, fork) in (0..).zip(forks) {
+        set.insert_member(Ulid::from_bytes([3; 16]), member, *fork);
+    }
+    ExportAdmissionV1 {
+        excluded: export_excluded_of(set),
+        ..export_admission_of(limits)
+    }
+}
+
+/// The admitted export of `actor` under `key` for `include`.
+fn admitted_export(
+    host: &mut ErasureExecutionHostV1,
+    actor: EntityId,
+    key: &str,
+    include: ExportIncludeV1,
+    admission: &ExportAdmissionV1,
+) -> AdmittedExportV1 {
+    let commit = fresh_export_commit(actor, key, include);
+    export_ok(admit_export(host, &commit, admission)).must()
+}
+
+/// The counterfactual Forks and the results root are no `events` member, so
+/// they do not count against the member bound.
+fn check_events_scope(mut host: ErasureExecutionHostV1) {
+    let actor = EntityId::new();
+    let factual = owned_root(&mut host, actor, 1);
+    let results = recorded_results_root(&mut host, actor);
+    seed_records(&mut host, results);
+    let counterfactual = fork_of(&mut host, factual, "c");
+    append_export_event(&mut host, counterfactual, actor, "note", vec![1]);
+    let kept = fork_of(&mut host, factual, "k");
+    let limits = ExportLimitsV1 {
+        data_members: 2,
+        ..ExportLimitsV1::SERVED
+    };
+    // The set is read inside the commit, so a Fork added after the admission
+    // was built is left out too.
+    let admission = counterfactual_admission(&[], limits);
+    admission
+        .excluded
+        .counterfactual
+        .write()
+        .must()
+        .insert_member(Ulid::from_bytes([3; 16]), 0, counterfactual);
+    let admitted = admitted_export(&mut host, actor, "k-1", EVENTS, &admission);
+    let mut expected = vec![
+        pinned_export_timeline(factual, 1, true),
+        pinned_export_timeline(kept, 0, true),
+    ];
+    expected.sort_by_key(|timeline| timeline.timeline_id);
+    assert_eq!(admitted.claim.timelines, expected);
+}
+
+#[test]
+fn an_events_export_has_no_counterfactual_member_in_memory() {
+    check_events_scope(export_host());
+}
+
+#[test]
+fn an_events_export_has_no_counterfactual_member_in_sqlite() {
+    let directory = tempfile::tempdir().must();
+    check_events_scope(sqlite_export_host(&directory));
+}
+
+/// An `ensemble`-only export holds the one member of the results root, also
+/// when the subject owns more Timelines than the member bound.
+fn check_ensemble_member(mut host: ErasureExecutionHostV1) {
+    let actor = EntityId::new();
+    for _ in 0..3 {
+        owned_root(&mut host, actor, 1);
+    }
+    let results = recorded_results_root(&mut host, actor);
+    let records = seed_records(&mut host, results);
+    append_export_event(&mut host, results, actor, "note", vec![1]);
+    append_export_event(&mut host, results, actor, "retention.marker.v1", vec![2]);
+    let admission = export_admission_of(ExportLimitsV1 {
+        data_members: 1,
+        ..ExportLimitsV1::SERVED
+    });
+    let admitted = admitted_export(&mut host, actor, "k-1", ENSEMBLE_ONLY, &admission);
+    assert_eq!(
+        admitted.claim.timelines,
+        [pinned_export_timeline(results, 5, true)]
+    );
+    assert_eq!(admitted.claim.produced_under_epochs, [NonZeroU64::MIN]);
+    let page = export_ok(read_export_page(&mut host, actor, admitted.export_id, None)).must();
+    assert_eq!(page.member_count, 2);
+    assert_eq!(page.members[1].class, SubjectExportClassV1::Ensemble);
+    assert_eq!(
+        page.members[1].state,
+        ArtifactRedactionStateV1::RedactedViews
+    );
+    assert_eq!(
+        page.replay_claim,
+        ErasureReplayClaimV1::ExactAuthoritativeWithRedactedViews
+    );
+    assert_eq!(
+        page.members[1].member_ref,
+        export_member_ref_v1(ExportDataSourceV1::Ensemble(results))
+    );
+    let bytes = export_ok(member_bytes_of(&mut host, actor, admitted.export_id, 1)).must();
+    let decoded = decode_export_ensemble_member_v1(&bytes, actor)
+        .map_err(|error| error.to_string())
+        .must();
+    assert_eq!(decoded.timeline_id, results);
+    assert_eq!(
+        decoded.rows,
+        [
+            disclosed_row(&records[0], fork_record().disclosed_bytes()),
+            disclosed_row(&records[1], ensemble_record().disclosed_bytes()),
+            disclosed_row(&records[2], result_record().disclosed_bytes()),
+            ExportEnsembleRowV1::Withheld(ExportEnsembleWithheldV1::NotExported),
+            ExportEnsembleRowV1::Withheld(ExportEnsembleWithheldV1::SubjectControlledType),
+        ]
+    );
+    // A later append changes no member, and a later freeze degrades it.
+    append_export_event(&mut host, results, actor, "note", vec![3]);
+    assert_eq!(
+        export_ok(member_bytes_of(&mut host, actor, admitted.export_id, 1)).must(),
+        bytes
+    );
+    assert_eq!(
+        export_ok(read_export_page(&mut host, actor, admitted.export_id, None)).must(),
+        page
+    );
+    host.freeze_timeline_for_test(results);
+    let frozen = export_ok(read_export_page(&mut host, actor, admitted.export_id, None)).must();
+    assert_eq!(
+        frozen.members[1].state,
+        ArtifactRedactionStateV1::EvidenceMissing
+    );
+    assert_eq!(frozen.lifecycle, SubjectExportLifecycleV1::Degraded);
+    assert_eq!(
+        refusal_text(member_bytes_of(&mut host, actor, admitted.export_id, 1)),
+        "MemberDeleted"
+    );
+    // A results root frozen at creation is pinned unavailable.
+    let later = admitted_export(&mut host, actor, "k-2", ENSEMBLE_ONLY, &admission);
+    assert_eq!(
+        later.claim.timelines,
+        [pinned_export_timeline(results, 0, false)]
+    );
+    let read = export_ok(read_export_page(&mut host, actor, later.export_id, None)).must();
+    assert_eq!(
+        read.members[1].state,
+        ArtifactRedactionStateV1::EvidenceMissing
+    );
+    assert_eq!(read.lifecycle, SubjectExportLifecycleV1::Exported);
+}
+
+#[test]
+fn an_ensemble_member_discloses_the_records_in_memory() {
+    check_ensemble_member(export_host());
+}
+
+#[test]
+fn an_ensemble_member_discloses_the_records_in_sqlite() {
+    let directory = tempfile::tempdir().must();
+    check_ensemble_member(sqlite_export_host(&directory));
+}
+
+#[test]
+fn an_ensemble_export_without_a_results_root_holds_only_the_manifest() {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    owned_root(&mut host, actor, 1);
+    let admission = export_admission_of(ExportLimitsV1::SERVED);
+    let admitted = admitted_export(&mut host, actor, "k-1", ENSEMBLE_ONLY, &admission);
+    assert!(admitted.claim.timelines.is_empty());
+    let page = export_ok(read_export_page(&mut host, actor, admitted.export_id, None)).must();
+    assert_eq!(page.member_count, 1);
+    assert_eq!(page.replay_claim, ErasureReplayClaimV1::Exact);
+}
+
+/// The members follow class order, and the claim pins its Timelines in ID
+/// order, so a factual root with the largest ID sorts after the results root.
+#[test]
+fn every_class_is_exported_in_member_order() {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    let factual = host
+        .command_sender()
+        .must()
+        .create_owned_root_with_id(TimelineId::from_ulid(Ulid(u128::MAX)), "t", actor)
+        .must()
+        .id();
+    append_export_event(&mut host, factual, actor, "note", vec![1]);
+    let results = recorded_results_root(&mut host, actor);
+    seed_records(&mut host, results);
+    stored_revision(&mut host, GatewayRevisionKindV1::Preference, actor);
+    for (data_members, key) in [(1, "k-1"), (2, "k-2")] {
+        let admission = export_admission_of(ExportLimitsV1 {
+            data_members,
+            ..ExportLimitsV1::SERVED
+        });
+        assert_eq!(
+            refusal_text(admit_export(
+                &mut host,
+                &fresh_export_commit(actor, key, EVERY_CLASS),
+                &admission
+            )),
+            format!("Gateway(ExportBuildTooLarge {{ maximum: {data_members} }})")
+        );
+    }
+    let admission = export_admission_of(ExportLimitsV1 {
+        data_members: 3,
+        ..ExportLimitsV1::SERVED
+    });
+    let admitted = admitted_export(&mut host, actor, "k-3", EVERY_CLASS, &admission);
+    assert_eq!(
+        admitted.claim.timelines,
+        [
+            pinned_export_timeline(results, 3, true),
+            pinned_export_timeline(factual, 1, true),
+        ]
+    );
+    let page = export_ok(read_export_page(&mut host, actor, admitted.export_id, None)).must();
+    let classes: Vec<_> = page.members.iter().map(|member| member.class).collect();
+    assert_eq!(
+        classes,
+        [
+            SubjectExportClassV1::ReproManifest,
+            SubjectExportClassV1::Events,
+            SubjectExportClassV1::Revisions,
+            SubjectExportClassV1::Ensemble,
+        ]
+    );
+    for member in &page.members[1..] {
+        let index = member.index;
+        let bytes = export_ok(member_bytes_of(&mut host, actor, admitted.export_id, index)).must();
+        let content = member.content.ok_or("a member with bytes").must();
+        assert_eq!(content.digest, export_member_digest_v1(&bytes));
+    }
+}
+
+/// The `ensemble` records count against `export_read_bytes`, which an export
+/// without that class does not spend.
+#[test]
+fn the_ensemble_records_count_against_the_read_bound() {
+    let mut host = export_host();
+    let actor = EntityId::new();
+    owned_root(&mut host, actor, 0);
+    let results = recorded_results_root(&mut host, actor);
+    seed_records(&mut host, results);
+    let admission = export_admission_of(ExportLimitsV1 {
+        read_bytes: 1,
+        ..ExportLimitsV1::SERVED
+    });
+    assert_eq!(
+        refusal_text(admit_export(
+            &mut host,
+            &fresh_export_commit(actor, "k-1", ENSEMBLE_ONLY),
+            &admission
+        )),
+        "Gateway(ExportBuildTooLarge { maximum: 1 })"
+    );
+    admitted_export(&mut host, actor, "k-2", EVENTS, &admission);
+}
+
+#[test]
+fn a_counterfactual_record_that_does_not_decode_is_the_internal_failure_arm() {
+    let mut host = export_host();
+    let admission = export_admission_of(ExportLimitsV1::SERVED);
+    for kind in [CONTENT_EVENT_TYPE, RESULT_EVENT_TYPE] {
+        let actor = EntityId::new();
+        let results = recorded_results_root(&mut host, actor);
+        append_export_event(&mut host, results, actor, kind, vec![0]);
+        assert_eq!(
+            refusal_text(admit_export(
+                &mut host,
+                &fresh_export_commit(actor, "k-1", ENSEMBLE_ONLY),
+                &admission
+            )),
+            "Internal"
+        );
+    }
+}
+
+/// Geographic evidence that reaches the results root hides its member, and a
+/// later export pins it unavailable.
+fn check_hidden_results_root(mut host: ErasureExecutionHostV1, actor: EntityId) {
+    let results = export_results_root(actor);
+    seed_records(&mut host, results);
+    let admission = export_admission_of(ExportLimitsV1::SERVED);
+    let before = admitted_export(&mut host, actor, "k-1", ENSEMBLE_ONLY, &admission);
+    admit_geography(&mut host, results, actor);
+    let after = admitted_export(&mut host, actor, "k-2", ENSEMBLE_ONLY, &admission);
+    assert_eq!(
+        after.claim.timelines,
+        [pinned_export_timeline(results, 0, false)]
+    );
+    for export_id in [before.export_id, after.export_id] {
+        let page = export_ok(read_export_page(&mut host, actor, export_id, None)).must();
+        let member = &page.members[1];
+        assert_eq!((member.hidden, member.content.is_some()), (true, false));
+        assert_eq!(
+            refusal_text(member_bytes_of(&mut host, actor, export_id, 1)),
+            "NotFound"
+        );
+    }
+}
+
+#[test]
+fn geographic_evidence_hides_a_memory_ensemble_member() {
+    let actor = EntityId::new();
+    let mut store = MemoryStore::new();
+    store
+        .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
+        .must();
+    seed_geographic_results_root(&mut store, actor);
+    let host = ErasureExecutionHostV1::recover_memory_gateway_fixture(
+        store,
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    )
+    .must();
+    let host = test_attach_host(host, &test_binding(GatewayModeProfileIdV1::Local, []));
+    check_hidden_results_root(host, actor);
+}
+
+#[test]
+fn geographic_evidence_hides_a_sqlite_ensemble_member() {
+    let directory = tempfile::tempdir().must();
+    let actor = EntityId::new();
+    let path = directory
+        .path()
+        .join("results.db")
+        .to_str()
+        .ok_or("temporary path is not UTF-8")
+        .must()
+        .to_owned();
+    let mut store = SqliteStore::open(&path).must();
+    store
+        .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
+        .must();
+    seed_geographic_results_root(&mut store, actor);
+    drop(store);
+    let host = ErasureExecutionHostV1::open_gateway_verified_empty(
+        StoreConfig::Sqlite { path },
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    )
+    .must();
+    let host = test_attach_host(host, &test_binding(GatewayModeProfileIdV1::Local, []));
+    check_hidden_results_root(host, actor);
 }

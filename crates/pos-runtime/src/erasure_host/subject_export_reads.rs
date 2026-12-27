@@ -77,7 +77,7 @@ impl ErasureReadSenderV1<'_> {
     ///
     /// The scope is every Timeline `owner` owns and every Fork descendant of
     /// one by `fork_point` lineage, whatever its owner, as the ADR-136
-    /// erasure closure selects them, without the host Timelines `host_roots`.
+    /// erasure closure selects them, without the Timelines `excluded` names.
     /// A descendant of another owner is part of the scope because ADR-142 D9
     /// puts it in the export; its row carries that owner and the export
     /// closes the field. The rows are in ascending Timeline order. Each says
@@ -105,7 +105,7 @@ impl ErasureReadSenderV1<'_> {
     pub fn export_subject_timeline_scope(
         &mut self,
         owner: EntityId,
-        host_roots: &[TimelineId],
+        excluded: &[TimelineId],
         maximum: usize,
     ) -> Result<Vec<HostTimelineScopeRowV1>, ErasureHostErrorV1> {
         self.host.ensure_generation(self.generation)?;
@@ -113,7 +113,7 @@ impl ErasureReadSenderV1<'_> {
         self.host
             .store
             .host_store()
-            .list_subject_timeline_scope_for_host(&permit, owner, host_roots, maximum)
+            .list_subject_timeline_scope_for_host(&permit, owner, excluded, maximum)
             .map_store_error()
     }
 

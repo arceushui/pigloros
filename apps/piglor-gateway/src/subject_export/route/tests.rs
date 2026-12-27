@@ -367,6 +367,7 @@ fn a_create_body_is_parsed_by_its_schema() {
         Ok(ExportIncludeV1 {
             events: true,
             revisions: false,
+            ensemble: false,
         })
     );
     assert_eq!(
@@ -374,6 +375,7 @@ fn a_create_body_is_parsed_by_its_schema() {
         Ok(ExportIncludeV1 {
             events: false,
             revisions: true,
+            ensemble: false,
         })
     );
     assert_eq!(
@@ -381,10 +383,28 @@ fn a_create_body_is_parsed_by_its_schema() {
         Ok(ExportIncludeV1 {
             events: true,
             revisions: true,
+            ensemble: false,
+        })
+    );
+    assert_eq!(
+        ok(json!(["ensemble"])),
+        Ok(ExportIncludeV1 {
+            events: false,
+            revisions: false,
+            ensemble: true,
+        })
+    );
+    assert_eq!(
+        ok(json!(["ensemble", "revisions", "events"])),
+        Ok(ExportIncludeV1 {
+            events: true,
+            revisions: true,
+            ensemble: true,
         })
     );
     for include in [
         json!([]),
+        json!(["ensemble", "ensemble"]),
         json!(["events", "events"]),
         json!(["trace"]),
         json!("events"),
@@ -564,9 +584,10 @@ fn the_wire_names_are_the_contract_values() {
             SubjectExportClassV1::ReproManifest,
             SubjectExportClassV1::Events,
             SubjectExportClassV1::Revisions,
+            SubjectExportClassV1::Ensemble,
         ]
-        .map(export_class_name),
-        ["repro-manifest", "events", "revisions"]
+        .map(export_class_name_v1),
+        ["repro-manifest", "events", "revisions", "ensemble"]
     );
     assert_eq!(
         [
@@ -595,6 +616,7 @@ fn the_wire_names_are_the_contract_values() {
         export_include_names(ExportIncludeV1 {
             events: false,
             revisions: true,
+            ensemble: false,
         }),
         ["revisions"]
     );
@@ -602,6 +624,7 @@ fn the_wire_names_are_the_contract_values() {
         export_include_names(ExportIncludeV1 {
             events: true,
             revisions: true,
+            ensemble: false,
         }),
         ["events", "revisions"]
     );
@@ -609,8 +632,17 @@ fn the_wire_names_are_the_contract_values() {
         export_include_names(ExportIncludeV1 {
             events: true,
             revisions: false,
+            ensemble: false,
         }),
         ["events"]
+    );
+    assert_eq!(
+        export_include_names(ExportIncludeV1 {
+            events: true,
+            revisions: false,
+            ensemble: true,
+        }),
+        ["events", "ensemble"]
     );
 }
 
@@ -662,6 +694,7 @@ fn degraded_page() -> SubjectExportPageV1 {
             include: ExportIncludeV1 {
                 events: true,
                 revisions: true,
+                ensemble: false,
             },
             consent_ref: EventId::new(),
             consent_digest: [2; 32],

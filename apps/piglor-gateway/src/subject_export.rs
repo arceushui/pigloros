@@ -1,7 +1,8 @@
 //! The Subject Export admission and reads (ADR-142, Redmine #1402, slice S2).
 //!
 //! A Subject Export is the acting subject's pinned export of its Timelines,
-//! with their Fork descendants, and its revisions. This module is the
+//! with their Fork descendants, its revisions and, when asked for, its
+//! counterfactual requests and results. This module is the
 //! Gateway side of the ADR-142 section 7 admission and the section 8 and 9
 //! reads: the acting Principal and entity of the operation permit, the
 //! consent the `export.create` decision was taken under (P3) and the stored
@@ -38,8 +39,8 @@ use crate::{
     executor::subject_export::{
         build_subject_export_member, commit_subject_export, lookup_subject_export,
         lookup_subject_export_member, read_subject_export_page, AdmittedExportV1,
-        ExportAdmissionV1, ExportCommitV1, ExportLimitsV1, ExportMemberReadV1, ExportPageReadV1,
-        ExportQuotaV1,
+        ExportAdmissionV1, ExportCommitV1, ExportExcludedV1, ExportLimitsV1, ExportMemberReadV1,
+        ExportPageReadV1, ExportQuotaV1,
     },
     Gateway, GatewayAuthorization, GatewayAuthorizationRequest, GatewayError,
     GatewayOperationPermitV1,
@@ -384,7 +385,11 @@ impl Gateway {
         let admission = ExportAdmissionV1 {
             limits: self.subject_exports.limits,
             quota: Arc::clone(&self.subject_exports.quota),
-            host_roots: self.host_timelines().roots(),
+            excluded: ExportExcludedV1 {
+                host_roots: self.host_timelines().roots(),
+                #[cfg(target_os = "linux")]
+                counterfactual: self.counterfactual_timelines(),
+            },
         };
         let admitted = self
             .export_command(move |host| {
