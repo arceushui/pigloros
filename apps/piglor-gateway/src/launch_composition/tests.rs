@@ -690,32 +690,38 @@ async fn every_refusal_of_the_live_row_stops_fresh_actions_and_keeps_retries() -
 
 #[tokio::test]
 async fn a_successor_that_accepts_the_live_row_again_lets_actions_through() -> TestResult {
-    let accepted = Accepted::compose().await?;
-    let gateway = &accepted.gateway;
-    Refusal::Successor(revoke_digest).apply(&accepted.deployment)?;
+    let Accepted {
+        deployment,
+        directory,
+        gateway,
+        room,
+        action: first_action,
+        preview,
+        simulated: first_simulated,
+        ..
+    } = Accepted::compose().await?;
+    Refusal::Successor(revoke_digest).apply(&deployment)?;
     let second = move_of(actor()?, BODY, 2)?;
     assert_eq!(
-        submit(gateway, accepted.room, "a-2", second.clone()).await,
+        submit(&gateway, room, "a-2", second.clone()).await,
         refused_live()
     );
     assert_eq!(
-        simulate(gateway, accepted.preview, "s-2", (2, 1)).await?,
+        simulate(&gateway, preview, "s-2", (2, 1)).await?,
         refused_simulated()
     );
-    accepted.deployment.restore()?;
-    let (action, retried) = submit(gateway, accepted.room, "a-2", second).await?;
-    assert!(!retried && action != accepted.action);
-    let (simulated, retried) = simulate(gateway, accepted.preview, "s-2", (2, 1)).await??;
-    assert!(!retried && simulated != accepted.simulated);
-    accepted.gateway.shutdown().await?;
-    drop(accepted);
+    deployment.restore()?;
+    let (action, retried) = submit(&gateway, room, "a-2", second).await?;
+    assert!(!retried && action != first_action);
+    let (simulated, retried) = simulate(&gateway, preview, "s-2", (2, 1)).await??;
+    assert!(!retried && simulated != first_simulated);
+    gateway.shutdown().await?;
+    drop((gateway, directory));
     Ok(())
 }
 
 #[tokio::test]
 async fn a_restart_over_a_refused_live_row_registers_no_action_route() -> TestResult {
-    let accepted = Accepted::compose().await?;
-    Refusal::Successor(revoke_digest).apply(&accepted.deployment)?;
     let Accepted {
         deployment,
         directory,
@@ -724,7 +730,8 @@ async fn a_restart_over_a_refused_live_row_registers_no_action_route() -> TestRe
         action,
         preview,
         ..
-    } = accepted;
+    } = Accepted::compose().await?;
+    Refusal::Successor(revoke_digest).apply(&deployment)?;
     gateway.shutdown().await?;
     drop(gateway);
     // Without the start option both routes answer the same way.
