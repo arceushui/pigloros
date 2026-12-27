@@ -94,15 +94,26 @@ MODE_PROFILE_DIGESTS = {
 # The operations the fixture Local Principal is granted, sorted: what its Session discloses.
 PRINCIPAL_GRANTS = ["session.read", "timeline.create", "timeline.events.read"]
 # The operations the `authorized-consented` fixture Principal is granted (#309), sorted; its one
-# consent governs `timeline.create`.
-CONSENTED_GRANTS = ["consent.revoke", "session.read", "timeline.create", "timeline.events.read"]
-# The operations the `authorized-rooms` fixture Principal is granted (#303, and the Decision
-# Preview grants of #305), sorted; its one consent, export permitted, governs `timeline.create`,
-# is named as a room's `privacy_export_ref` and may be revoked.
+# consent governs `timeline.create` and `export.create` and permits no export.
+CONSENTED_GRANTS = [
+    "consent.revoke",
+    "export.create",
+    "session.read",
+    "timeline.create",
+    "timeline.events.read",
+]
+# The operations the `authorized-consented` consent governs, gone from its Session once revoked.
+CONSENTED_GOVERNED = ("export.create", "timeline.create")
+# The operations the `authorized-rooms` fixture Principal is granted (#303, the Decision Preview
+# grants of #305 and the export grants), sorted; its one consent, export permitted, governs
+# `timeline.create` and `export.create`, is named as a room's `privacy_export_ref` and may be revoked.
 ROOM_GRANTS = [
     "consent.revoke",
     "decision-preview.create",
     "decision-preview.read",
+    "export.create",
+    "export.member.read",
+    "export.read",
     "scenario-room.create",
     "scenario-room.derive",
     "scenario-room.read",
@@ -248,7 +259,7 @@ class Exchange:
     body: object = None
     has_body: bool = False
     # The slot this exchange's response fills: `timeline` or `room` (its `id`), `consent`
-    # (the `consent_ref` of its first consent) or `erasure` (its `request_id`).
+    # (the `consent_ref` of its first consent), `erasure` or `export` (its `request_id`).
     capture: str | None = None
 
     def payload(self) -> dict:
@@ -817,7 +828,13 @@ def export_request(acknowledged: bool = True) -> dict:
     }
 
 
-def request_export(expect: dict, acknowledged: bool = True, actor: bool = True) -> Exchange:
+def request_export(
+    expect: dict,
+    acknowledged: bool = True,
+    actor: bool = True,
+    version: int = 1,
+    capture: bool = False,
+) -> Exchange:
     """`createExport` as the fixture actor; every request carries the sub-case ID as its
     Idempotency-Key."""
     return Exchange(
@@ -826,13 +843,96 @@ def request_export(expect: dict, acknowledged: bool = True, actor: bool = True) 
         EXPORTS_PATH,
         expect,
         actor=actor,
-        body=export_request(acknowledged),
+        body=export_request(acknowledged) | {"schema_version": version},
         has_body=True,
+        capture="export" if capture else None,
     )
 
 
-def read_export(expect: dict, path: str = f"{EXPORTS_PATH}/{UNKNOWN_EXPORT}") -> Exchange:
-    return Exchange("loopback", "GET", path, expect, actor=True)
+def read_export(
+    expect: dict, path: str = f"{EXPORTS_PATH}/{UNKNOWN_EXPORT}", actor: bool = True
+) -> Exchange:
+    return Exchange("loopback", "GET", path, expect, actor=actor)
+
+
+# The length of the `EXM1` of an `events` export without a data member: its fields are the
+# magic, the version, three 16-byte IDs, one include code, no binding, the signature text, the
+# claim code and no member.
+EMPTY_MANIFEST_BYTES = 72
+
+
+def export_receipt(key: str) -> dict:
+    """The `202` admission receipt of the captured export under the Idempotency-Key `key`; the
+    cut and the consent digests cover run-local IDs, normalized away."""
+    return {
+        "bound_inputs": {
+            "consent": "<hash>",
+            "cut": "<hash>",
+            "mode_profile": MODE_PROFILE_DIGESTS["gateway-mode-local-v1"],
+        },
+        "idempotency_key_digest": golden.blake3(key.encode("ascii")).hex(),
+        "operation_id": "{export}",
+        "operation_url": f"{EXPORTS_PATH}/<ulid>",
+        "request_id": "{export}",
+        "schema_id": "urn:pigloros:gateway:v1:schema:admission-receipt",
+        "state": "admitted",
+    }
+
+
+def empty_export() -> dict:
+    """The `Export` of an actor that owns no Timeline: the manifest is its one member, under the
+    Local binding, with the manifest, provenance and reference digests normalized away."""
+    manifest = {"byte_size": EMPTY_MANIFEST_BYTES, "digest": "<hash>"}
+    return {
+        "availability": {"state": "available", "withheld": []},
+        "execution_profile": {
+            "profile_kind": "epf1",
+            "reason": "not-installed",
+            "state": "unavailable",
+        },
+        "external_copy_disclosure": "copies-outside-pigloros-cannot-be-recalled",
+        "generation": 0,
+        "id": "{export}",
+        "include": ["events"],
+        "member_count": 1,
+        "members": [
+            manifest
+            | {
+                "class": "repro-manifest",
+                "index": 0,
+                "media_type": "application/cbor",
+                "optionality": "required",
+                "ref": "<hash>",
+                "replay_claim": "exact",
+                "state": "none",
+            }
+        ],
+        "mode_profile": {
+            "binding_epoch": 1,
+            "mode": "local",
+            "mode_profile_digest": MODE_PROFILE_DIGESTS["gateway-mode-local-v1"],
+            "mode_profile_id": "gateway-mode-local-v1",
+            "profile_kind": "gateway-mode-v1",
+        },
+        "next_cursor": None,
+        "produced_under_mode_profiles": [],
+        "provenance": {"digest": "<hash>", "origin": "host-derived"},
+        "replay_claim": "exact",
+        "repro_manifest": manifest | {"replay_claim": "exact", "signature": "unsigned"},
+        "schema_id": "urn:pigloros:gateway:v1:schema:export",
+        "state": "exported",
+    }
+
+
+def export_exchanges() -> list[Exchange]:
+    """ADR-142 P43: an export is admitted (`202`), an exact retry answers the same receipt, and
+    the export reads back with its manifest as its one member."""
+    receipt = observed(202, json_body(export_receipt("pos.12")))
+    return [
+        request_export(receipt, capture=True),
+        request_export(receipt),
+        read_export(observed(200, json_body(empty_export())), f"{EXPORTS_PATH}/{{export}}"),
+    ]
 
 
 def admission_receipt(key: str) -> dict:
@@ -1046,6 +1146,12 @@ def positive_subcases() -> list[SubCase]:
                 read_projection(observed(200, json_body(empty_projection_body()))),
             ],
         ),
+        SubCase(
+            "pos.12",
+            "a subject export is admitted, replayed and read back",
+            "authorized-rooms",
+            export_exchanges(),
+        ),
     ]
 
 
@@ -1056,7 +1162,7 @@ def consent_revocation_exchanges() -> list[Exchange]:
     # The capturing Session is observed with the slot it fills, so the consent reads `{consent}`.
     granted = [{"consent_ref": "{consent}", "export_permitted": False, "state": "granted"}]
     revoked = [{"consent_ref": "{consent}", "export_permitted": False, "state": "revoked"}]
-    without_create = [grant for grant in CONSENTED_GRANTS if grant != "timeline.create"]
+    ungoverned = [grant for grant in CONSENTED_GRANTS if grant not in CONSENTED_GOVERNED]
     local = ("gateway-mode-local-v1", "local", "denied")
     return [
         session(
@@ -1067,7 +1173,7 @@ def consent_revocation_exchanges() -> list[Exchange]:
         revoke(observed(201, json_body(consent_revocation_body(2)))),
         revoke(observed(200, json_body(consent_revocation_body(2)))),
         create("pos-7", capture=False, actor=True, expect=routed_problem(403, "revoked", "/v1/timelines")),
-        session(observed(200, json_body(session_body(*local, without_create, 4, revoked)))),
+        session(observed(200, json_body(session_body(*local, ungoverned, 4, revoked)))),
     ]
 
 
@@ -1231,6 +1337,29 @@ def denied_subcases() -> list[SubCase]:
                 read_projection(routed_problem(403, "unauthorized", PROJECTION_PATH)),
             ],
         ),
+        SubCase(
+            "den.19",
+            "an export request under a consent that permits no export is consent-invalid",
+            "authorized-consented",
+            [request_export(problem(403, "consent-invalid", EXPORTS_PATH))],
+        ),
+        SubCase(
+            "den.20",
+            "an unknown export is not found and a member read without the actor is refused",
+            "authorized-rooms",
+            [
+                read_export(problem(404, "not-found-or-unavailable", EXPORT_INSTANCE)),
+                read_export(
+                    problem(404, "not-found-or-unavailable", EXPORT_MEMBER_INSTANCE),
+                    path=f"{EXPORTS_PATH}/{UNKNOWN_EXPORT}/members/0",
+                ),
+                read_export(
+                    problem(401, "unauthenticated", EXPORT_MEMBER_INSTANCE),
+                    path=f"{EXPORTS_PATH}/{UNKNOWN_EXPORT}/members/0",
+                    actor=False,
+                ),
+            ],
+        ),
     ]
 
 
@@ -1317,6 +1446,7 @@ def malformed_subcases() -> list[SubCase]:
                     problem(400, "invalid-request", EXPORT_MEMBER_INSTANCE),
                     path=f"{EXPORTS_PATH}/{UNKNOWN_EXPORT}/members/1024",
                 ),
+                request_export(problem(400, "unsupported-version", EXPORTS_PATH), version=2),
             ],
         ),
         SubCase(
@@ -1650,7 +1780,7 @@ def family_schema(family: str) -> dict:
             "path": {"type": "string", "pattern": "^/[!-~]{0,255}$"},
             "actor": {"const": True},
             "body": {},
-            "capture": {"enum": ["timeline", "consent", "room", "erasure"]},
+            "capture": {"enum": ["timeline", "consent", "room", "erasure", "export"]},
             "expect": {"$ref": "#/$defs/observation"},
         },
     }
@@ -2053,7 +2183,7 @@ def check_routes_and_usage() -> None:
         needed: set[str] = set()
         steps = events = 0
         for sub in SUBCASES[family]():
-            captured = consent_captured = room_captured = erasure_captured = False
+            captured = consent_captured = room_captured = erasure_captured = export_captured = False
             for exchange in sub.exchanges:
                 route = route_of(exchange.path)
                 if route is None:
@@ -2066,6 +2196,9 @@ def check_routes_and_usage() -> None:
                     raise SystemExit(f"{sub.id}: a room is used before it is captured")
                 if "{erasure}" in exchange.path and not erasure_captured:
                     raise SystemExit(f"{sub.id}: an erasure is used before it is captured")
+                if "{export}" in exchange.path and not export_captured:
+                    raise SystemExit(f"{sub.id}: an export is used before it is captured")
+                export_captured = export_captured or exchange.capture == "export"
                 erasure_captured = erasure_captured or exchange.capture == "erasure"
                 captured = captured or exchange.capture == "timeline"
                 room_captured = room_captured or exchange.capture == "room"
