@@ -259,6 +259,15 @@
         403
       ],
       "description": "The loopback listener does not answer to the request's Host, Origin or absolute-form target. The body was not read and nothing was recorded. Address the Gateway by a loopback name, or ask the operator to list the name; a retry alone never succeeds."
+    },
+    {
+      "code": "erasure-repeat-required",
+      "type": "urn:pigloros:gateway:v1:problem:erasure-repeat-required",
+      "title": "Erasure repeat required",
+      "statuses": [
+        503
+      ],
+      "description": "An older database was put back, and an erasure that the host's deletion log names has to run again. Until it has, every route but health and the erasure routes answers this, before the body is read, and nothing is recorded. The subject requests the erasure again; a retry alone never succeeds."
     }
   ]
 }

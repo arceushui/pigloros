@@ -4562,7 +4562,8 @@
               "erasure-scope-too-large",
               "erasure-quota-exhausted",
               "erasure-admissions-closed",
-              "origin-refused"
+              "origin-refused",
+              "erasure-repeat-required"
             ]
           },
           "schema_id": {
@@ -8510,6 +8511,14 @@
       "title": "Origin refused",
       "statuses": [
         403
+      ]
+    },
+    {
+      "code": "erasure-repeat-required",
+      "type": "urn:pigloros:gateway:v1:problem:erasure-repeat-required",
+      "title": "Erasure repeat required",
+      "statuses": [
+        503
       ]
     }
   ]
