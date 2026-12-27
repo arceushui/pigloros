@@ -6,7 +6,8 @@ use std::{error::Error, num::NonZeroU64};
 
 use pos_core::{
     ErasureRecoveryLimitsV1, GatewayModeBindingHostV1, GatewayModeProfileRefV1,
-    GatewayRevisionDraftV1, GatewayRevisionErasureHostV1, GatewayRevisionIdempotencyV1,
+    GatewayRevisionBlindV1, GatewayRevisionDraftV1, GatewayRevisionErasureHostV1,
+    GatewayRevisionIdempotencyV1,
 };
 use pos_runtime::{
     ComputedRecommendationV1, OptionScoreV1, RoomParticipantV1, RoomPluginRefV1, RoomRuleV1,
@@ -223,6 +224,7 @@ fn preference(
         None::<u64>,
         subject.to_string(),
         entries,
+        GatewayRevisionBlindV1::new([7; 32]),
     ))?;
     raw_revision(
         host,
@@ -265,6 +267,7 @@ fn option_spec(
         None::<u64>,
         subject.to_string(),
         entries,
+        GatewayRevisionBlindV1::new([7; 32]),
     ))?;
     raw_revision(
         host,

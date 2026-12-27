@@ -6,8 +6,8 @@ use std::{cell::Cell, fmt::Debug, io::Write};
 
 use pos_core::{
     ErasureContainmentGateV1, ErasureRecoveryLimitsV1, ErasureReferenceV1, ErasureReplayClaimV1,
-    EventStore, GatewayModeBindingHostV1, GatewayModeProfileRefV1, GatewayRevisionKindV1,
-    GatewayRevisionStateV1, GatewayRevisionTombstoneV1, Hash,
+    EventStore, GatewayModeBindingHostV1, GatewayModeProfileRefV1, GatewayRevisionBlindV1,
+    GatewayRevisionKindV1, GatewayRevisionStateV1, GatewayRevisionTombstoneV1, Hash,
 };
 use pos_runtime::{
     decode_export_events_member_v1, decode_export_manifest_v1, decode_export_revision_member_v1,
@@ -1331,6 +1331,7 @@ fn canonical_content(kind: GatewayRevisionKindV1, id: Ulid, subject: EntityId) -
             None::<u64>,
             subject.to_string(),
             vec![("quiet".to_owned(), 500_000_i64)],
+            GatewayRevisionBlindV1::new([7; 32]),
         )),
         GatewayRevisionKindV1::OptionSpec => encoded(&(
             OptionSpecFamily::SCHEMA_ID,
@@ -1346,6 +1347,7 @@ fn canonical_content(kind: GatewayRevisionKindV1, id: Ulid, subject: EntityId) -
                 Some(1_i64),
                 Some((5_i64, -5_i64)),
             )],
+            GatewayRevisionBlindV1::new([7; 32]),
         )),
     }
 }

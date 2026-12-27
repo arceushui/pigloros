@@ -28,6 +28,36 @@ pub const MAX_GATEWAY_REVISION_CONTENT_BYTES: usize = 65_536;
 /// erasure names.
 pub const GATEWAY_REVISION_ERASURE_MAX_V1: usize = 4_096;
 
+/// The random value that ends one revision's canonical content, so that its
+/// digest says nothing about a guessed content.
+///
+/// It encodes as a byte string of 32 bytes.
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+pub struct GatewayRevisionBlindV1(serde_bytes::ByteArray<32>);
+
+impl GatewayRevisionBlindV1 {
+    /// A blind of `bytes`, which the caller draws at random.
+    #[must_use]
+    pub const fn new(bytes: [u8; 32]) -> Self {
+        Self(serde_bytes::ByteArray::new(bytes))
+    }
+
+    /// The bytes of the blind.
+    #[must_use]
+    pub const fn into_array(self) -> [u8; 32] {
+        self.0.into_array()
+    }
+}
+
+/// The debug form shows no byte of the blind.
+impl fmt::Debug for GatewayRevisionBlindV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("GatewayRevisionBlindV1")
+            .finish_non_exhaustive()
+    }
+}
+
 /// Closed failures of the Gateway revision store port.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum GatewayRevisionErrorV1 {
@@ -1016,5 +1046,17 @@ mod tests {
         let replaced = record.with_content(Zeroizing::new(vec![8]));
         assert_eq!(replaced.content(), [8]);
         assert_eq!(replaced.tombstone(), &tombstone);
+    }
+
+    #[test]
+    fn a_blind_encodes_as_32_bytes_and_shows_none_of_them() {
+        let blind = GatewayRevisionBlindV1::new([0xab; 32]);
+        assert_eq!(blind.into_array(), [0xab; 32]);
+        assert_eq!(format!("{blind:?}"), "GatewayRevisionBlindV1 { .. }");
+        let mut encoded = Vec::new();
+        assert!(ciborium::into_writer(&blind, &mut encoded).is_ok());
+        assert_eq!(encoded, [&[0x58, 0x20][..], &[0xab; 32]].concat());
+        let decoded = ciborium::from_reader::<GatewayRevisionBlindV1, _>(encoded.as_slice());
+        assert_eq!(decoded.ok(), Some(blind));
     }
 }

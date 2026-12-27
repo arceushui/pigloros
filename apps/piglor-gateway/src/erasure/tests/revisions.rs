@@ -158,12 +158,26 @@ async fn seed_own(served: &Served, actor: EntityId) -> TestResult<[String; 2]> {
     Ok([preference, option_spec])
 }
 
+/// Give each of `persons` a person key of the test key file, without which
+/// no revision of theirs can be created.
+async fn give_keys(served: &Served, persons: [EntityId; 2]) -> TestResult {
+    crate::decision_preview::tests::on_host(&served.gateway, move |host| {
+        persons.into_iter().try_for_each(|person| {
+            host.assign_test_person_key(person)
+                .map_err(|error| format!("{error:?}"))
+        })
+    })
+    .await?;
+    Ok(())
+}
+
 /// The actor's Preference and `OptionSpec` and the other actor's
 /// Preference, each read back `200`.
 async fn seed_revisions(
     served: &Served,
     (actor, other): (EntityId, EntityId),
 ) -> TestResult<([String; 2], String)> {
+    give_keys(served, [actor, other]).await?;
     let own = seed_own(served, actor).await?;
     let foreign = create(
         served,
@@ -186,10 +200,11 @@ fn serve_actors(
 }
 
 /// The private-subject erasure leaves the class row positive and the
-/// replay claim weakened.
+/// replay claim weakened. It ends in `partial-failure`, as no host answers
+/// for the local backups of the destroyed person key.
 async fn assert_erasure_projection(served: &Served, actor: EntityId) -> TestResult {
     let last = erase_privately(served, actor, "private-subject-data").await?;
-    assert_eq!(last["state"], "complete");
+    assert_eq!(last["state"], "partial-failure");
     assert_eq!(class_counts(&last, "gateway-revision")?, (1, 1));
     assert_eq!(last["replay_claim"], "structural-only");
     Ok(())

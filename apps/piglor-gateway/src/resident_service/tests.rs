@@ -17,13 +17,15 @@ use axum::{
 };
 use piglor_ledger::LedgerView;
 use pos_core::{
-    EntityId, ErasureInventoryPersistencePortV1 as _, ErasureReferenceV1, EventId, Hash,
-    ResidentDestructionReasonV1, ResidentEndCauseV1, ResidentErasureClassV1,
-    ResidentErasureIdentityV1, ResidentFileNoteV1, ResidentHolderV1, ResidentKeyFilePortV1 as _,
-    ResidentKeyRemovalErrorV1, ResidentKeyStateV1, ResidentKeyStorePortV1 as _,
-    ResidentNotedFileV1, ResidentPersonDestructionV1, ResidentPersonKeyRemovalV1, ResidentRoleV1,
+    EntityId, ErasureInventoryPersistencePortV1 as _, ErasureReferenceV1, EventId,
+    GatewayRevisionKeyV1, GatewayRevisionKindV1, Hash, ResidentDestructionReasonV1,
+    ResidentEndCauseV1, ResidentErasureClassV1, ResidentErasureIdentityV1, ResidentFileNoteV1,
+    ResidentHolderV1, ResidentKeyFilePortV1 as _, ResidentKeyRemovalErrorV1, ResidentKeyStateV1,
+    ResidentKeyStorePortV1 as _, ResidentNotedFileV1, ResidentPersonDestructionV1,
+    ResidentPersonKeyRemovalV1, ResidentPersonRowErrorV1, ResidentPersonRowKeyV1, ResidentRoleV1,
     TimelineId, WallTime,
 };
+use pos_crypto::person_record::PersonRowV1;
 use pos_crypto::resident::key_file::{ResidentDeletionV1, ResidentKeyFileV1, ResidentLogEntryV1};
 use pos_crypto::resident::keys::ResidentRecoveryPairV1;
 use pos_resident_keys::{
@@ -134,6 +136,8 @@ impl Host {
             GatewayOperationV1::READ_EVENTS,
             GatewayOperationV1::REQUEST_ERASURE,
             GatewayOperationV1::READ_ERASURE,
+            GatewayOperationV1::CREATE_PREFERENCE,
+            GatewayOperationV1::READ_PREFERENCE,
         ])?;
         {
             let mut host = world.host(&ErasureCoordinatorCompositionV1::closed())?;
@@ -440,6 +444,15 @@ impl Serving {
     async fn receipted(&self, receipt: &Value) -> TestResult {
         eventually!("no first receipt", self.has_receipt(receipt).await?);
         Ok(())
+    }
+
+    /// Create the fixture actor's Preference.
+    async fn create_preference(&self) -> TestResult<(StatusCode, Value)> {
+        let body = json!({
+            "schema_version": 1,
+            "weights": [{"dimension": "quokka", "weight_micro": 5}],
+        });
+        call(&self.app, "POST", "/v1/preferences", Some(body)).await
     }
 
     async fn status_of(&self, uri: &str) -> TestResult<StatusCode> {
@@ -1030,6 +1043,15 @@ async fn a_lost_copy_job_writes_no_copy() -> TestResult {
         Err(ResidentPersonKeyErrorV1::Unavailable)
     );
     assert!(!host.place.path().join("resident-keys.v1.copy").exists());
+    // A create that waits for a key is told to retry.
+    let (status, problem) = serving.create_preference().await?;
+    assert_eq!(
+        (status, problem["code"].as_str()),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("temporarily-unavailable")
+        )
+    );
     serving.stop().await
 }
 
@@ -1493,4 +1515,84 @@ fn a_serve_looks_for_the_keys_where_the_unit_keeps_them() {
     let config: ResidentKeyConfigV1 = key_config(paths.state_directory, Vec::new(), None);
     assert_eq!(config.holder, ResidentHolderV1::Gateway);
     assert!(config.roles.contains(&ResidentRoleV1::PersonData));
+}
+
+/// The stored content of the only revision of `host`'s database.
+fn stored_content(host: &Host) -> TestResult<Vec<u8>> {
+    Ok(
+        rusqlite::Connection::open(&host.world.fixture.path)?.query_row(
+            "SELECT content FROM gateway_revisions",
+            [],
+            |row| row.get(0),
+        )?,
+    )
+}
+
+/// The key file opens only a row of a key that it holds.
+fn assert_rows_of_other_keys_are_refused(
+    keys: &ResidentKeysV1,
+    row: ResidentPersonRowKeyV1,
+    stored: &[u8],
+) {
+    assert_eq!(
+        keys.open_person_row(&row, &[0xff]).err(),
+        Some(ResidentPersonRowErrorV1::Refused)
+    );
+    let unknown = ResidentPersonRowKeyV1 {
+        key_id: [0x5a; 16],
+        ..row
+    };
+    assert_eq!(
+        keys.open_person_row(&unknown, stored).err(),
+        Some(ResidentPersonRowErrorV1::Unavailable)
+    );
+    assert_eq!(
+        keys.seal_person_row(&unknown, b"content").err(),
+        Some(ResidentPersonRowErrorV1::Unavailable)
+    );
+}
+
+/// A served host keeps a revision as a person row under its subject's key,
+/// which the first create assigns. It reads and replays the revision after a
+/// restart, and reads it as deleted once an erasure destroyed the key.
+#[tokio::test]
+async fn a_served_host_keeps_revisions_under_the_person_key() -> TestResult {
+    let host = Host::new()?;
+    let serving = host.serve()?;
+    let mut answer;
+    eventually!("no key was ready", {
+        answer = serving.create_preference().await?;
+        answer.0 != StatusCode::SERVICE_UNAVAILABLE
+    });
+    let (status, created) = answer;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().ok_or("no revision id")?;
+    let uri = format!("/v1/preferences/{id}/revisions/1");
+    let stored = stored_content(&host)?;
+    assert!(!stored.windows(6).any(|window| window == b"quokka"));
+    let row = ResidentPersonRowKeyV1 {
+        key_id: serving.person_key(actor()?).await?,
+        person: actor()?,
+        epoch: PersonRowV1::from_bytes(&stored)?.epoch(),
+        revision: GatewayRevisionKeyV1::new(
+            GatewayRevisionKindV1::Preference,
+            Ulid::from_string(id)?.to_bytes(),
+            NonZeroU64::MIN,
+        ),
+    };
+    serving.stop().await?;
+
+    let serving = host.serve()?;
+    let read = (StatusCode::OK, created.clone());
+    assert_eq!(call(&serving.app, "GET", &uri, None).await?, read);
+    assert_eq!(serving.create_preference().await?, read);
+    assert_rows_of_other_keys_are_refused(serving.keys()?, row, &stored);
+    let receipt = serving.erase("private-subject-data").await?;
+    serving.receipted(&receipt).await?;
+    let (status, problem) = call(&serving.app, "GET", &uri, None).await?;
+    assert_eq!(
+        (status, problem["code"].as_str()),
+        (StatusCode::GONE, Some("deleted"))
+    );
+    serving.stop().await
 }

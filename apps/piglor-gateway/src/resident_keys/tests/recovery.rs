@@ -1,6 +1,10 @@
 //! Restoring, starting again and confirming a database.
 
-use pos_core::ResidentKeyStateV1;
+use pos_core::{
+    GatewayRevisionDraftV1, GatewayRevisionIdempotencyV1, GatewayRevisionKeyV1,
+    GatewayRevisionKindV1, GatewayRevisionPortV1, GatewayRevisionStateV1, ResidentKeyStateV1,
+};
+use pos_crypto::person_record::{PersonKeyV1, PersonRowV1};
 use pos_crypto::resident::copy::seal_resident_copy_v1;
 use pos_crypto::resident::keys::ResidentSigningSeedV1;
 use pos_crypto::resident::text::ResidentReceiptTextV1;
@@ -249,6 +253,31 @@ fn an_old_key_file_is_not_confirmed() -> TestResult {
     Ok(())
 }
 
+/// Commits a revision of `person` as a row under their person key `[4; 16]`.
+fn commit_revision(fixture: &Fixture, person: EntityId) -> TestResult<GatewayRevisionKeyV1> {
+    let kind = GatewayRevisionKindV1::Preference;
+    let revision = GatewayRevisionKeyV1::new(kind, [8; 16], NonZeroU64::MIN);
+    // A store checks what a row names and opens none, so any key serves.
+    let material = ResidentKeyV1::new([4; 16], [1; 32])?;
+    let key = PersonKeyV1 {
+        key: &material,
+        person,
+        epoch: 1,
+    };
+    let row = PersonRowV1::encrypt(key, revision, b"content")?;
+    fixture
+        .store()?
+        .commit_gateway_revision(GatewayRevisionDraftV1::try_new(
+            GatewayRevisionIdempotencyV1::new([1; 16], kind, [2; 32], [3; 32]),
+            [8; 16],
+            None,
+            person,
+            [9; 32],
+            row.as_bytes().to_vec(),
+        )?)?;
+    Ok(revision)
+}
+
 #[test]
 fn starting_again_keeps_the_assigned_keys_and_records_the_lost_ones() -> TestResult {
     let fixture = Fixture::switched_on()?;
@@ -264,6 +293,7 @@ fn starting_again_keeps_the_assigned_keys_and_records_the_lost_ones() -> TestRes
         digest,
         WallTime::from_micros(0),
     )?;
+    let revision = commit_revision(&fixture, person)?;
     fixture.hand_out([7; 16])?;
     let file_id = fixture.file_id()?;
     let before = fs::read(fixture.key_path())?;
@@ -277,7 +307,7 @@ fn starting_again_keeps_the_assigned_keys_and_records_the_lost_ones() -> TestRes
     assert_eq!(
         report,
         format!(
-            "Started again: a new key file under the same file key.\nKey file: id {}, number 1.\nRecorded in the database as gone: 1 keys and 1 person keys.\nPreference and option revisions that no key opens now, which read as gone: 0.\n{AFTER}",
+            "Started again: a new key file under the same file key.\nKey file: id {}, number 1.\nRecorded in the database as gone: 1 keys and 1 person keys.\nPreference and option revisions that no key opens now, which read as gone: 1.\n{AFTER}",
             fixture.file_id()?
         )
     );
@@ -290,6 +320,10 @@ fn starting_again_keeps_the_assigned_keys_and_records_the_lost_ones() -> TestRes
     ] {
         assert_eq!(fixture.row_state(key_id)?, Some(state));
     }
+    assert!(matches!(
+        fixture.store()?.load_gateway_revision(revision)?,
+        Some(GatewayRevisionStateV1::Erased(_))
+    ));
     Ok(())
 }
 

@@ -685,10 +685,11 @@ pub use gateway_mode_binding::{
 pub use gateway_revision::{
     admit_gateway_revision_v1, ensure_gateway_revision_capacity_v1,
     gateway_revision_erasure_keys_v1, gateway_revision_mode_v1, replay_gateway_revision_v1,
-    GatewayRevisionCommitV1, GatewayRevisionDraftV1, GatewayRevisionErasureHostV1,
-    GatewayRevisionErasurePermitV1, GatewayRevisionErrorV1, GatewayRevisionIdempotencyV1,
-    GatewayRevisionKeyV1, GatewayRevisionKindV1, GatewayRevisionPortV1, GatewayRevisionRecordV1,
-    GatewayRevisionStateV1, GatewayRevisionTombstoneV1, ERASED_GATEWAY_REVISION_REQUEST_DIGEST,
+    GatewayRevisionBlindV1, GatewayRevisionCommitV1, GatewayRevisionDraftV1,
+    GatewayRevisionErasureHostV1, GatewayRevisionErasurePermitV1, GatewayRevisionErrorV1,
+    GatewayRevisionIdempotencyV1, GatewayRevisionKeyV1, GatewayRevisionKindV1,
+    GatewayRevisionPortV1, GatewayRevisionRecordV1, GatewayRevisionStateV1,
+    GatewayRevisionTombstoneV1, ERASED_GATEWAY_REVISION_REQUEST_DIGEST,
     GATEWAY_REVISION_ERASURE_MAX_V1, MAX_GATEWAY_REVISION_CONTENT_BYTES,
 };
 pub use geo_access::{is_geographic_event_type, GEOGRAPHIC_CELL_EVENT_TYPE, GEOGRAPHIC_EVENT_TYPE};
