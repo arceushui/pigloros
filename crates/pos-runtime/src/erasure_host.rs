@@ -5667,36 +5667,47 @@ impl ErasureCommandSenderV1<'_> {
 
     /// Prepare minimized `OwnTracks` ingress through the owned Gateway store.
     ///
-    /// # Errors
-    /// Returns a payload-free error when the sender is stale, the store lacks
-    /// the Gateway capability set, or ingress preparation is rejected.
-    pub fn prepare_owntracks_ingress(
-        &mut self,
-        input: OwnTracksIngressInputV1,
-    ) -> Result<PreparedOwnTracksIngressV1, ErasureHostErrorV1> {
-        self.host.ensure_generation(self.generation)?;
-        self.host
-            .store
-            .gateway_store()?
-            .prepare_owntracks_ingress(input)
-            .map_store_error()
-    }
-
-    /// Admit one minimized geographic observation through the owned store.
+    /// The inner error is the store's final refusal of the sender.
     ///
     /// # Errors
     /// Returns a payload-free error when the sender is stale, the store lacks
-    /// the Gateway capability set, or geographic admission is rejected.
+    /// the Gateway capability set, or the store fails.
+    pub fn prepare_owntracks_ingress(
+        &mut self,
+        input: OwnTracksIngressInputV1,
+    ) -> Result<Result<PreparedOwnTracksIngressV1, LocationRefusalV1>, ErasureHostErrorV1> {
+        self.host.ensure_generation(self.generation)?;
+        location_answer(
+            self.host
+                .store
+                .gateway_store()?
+                .prepare_owntracks_ingress(input),
+        )
+    }
+
+    /// Admit one minimized geographic observation inside the erasure fence.
+    ///
+    /// The inner error is the store's final refusal of the observation.
+    ///
+    /// # Errors
+    /// Returns a payload-free error when the sender is stale, the store lacks
+    /// the Gateway capability set, the Timeline is access-frozen or the store
+    /// fails.
     pub fn admit_geo_location(
         &mut self,
         request: GeoLocationAdmissionRequestV1,
-    ) -> Result<GeoLocationAdmissionOutcome, ErasureHostErrorV1> {
+    ) -> Result<Result<GeoLocationAdmissionOutcome, LocationRefusalV1>, ErasureHostErrorV1> {
         self.host.ensure_generation(self.generation)?;
+        let store = self.host.store.gateway_store()?;
         self.host
-            .store
-            .gateway_store()?
-            .admit_geo_location(request)
-            .map_store_error()
+            .gate
+            .with_fence_value(
+                request.timeline(),
+                ErasureProtectedOperationV1::Append,
+                || location_answer(store.admit_geo_location(request)),
+            )
+            .map_err(ErasureHostErrorV1::from)
+            .and_then(std::convert::identity)
     }
 }
 
@@ -6361,6 +6372,29 @@ impl ErasureReadSenderV1<'_> {
         };
         result.map_store_error()
     }
+
+    /// Return the head a location of `subject` would be written after.
+    ///
+    /// The inner error refuses anyone but the Timeline's owner, so only the
+    /// owner learns that it is frozen.
+    ///
+    /// # Errors
+    /// Returns a payload-free error when the sender is stale, the store lacks
+    /// the Gateway capability set, the Timeline is access-frozen or the store
+    /// fails.
+    pub fn location_writer_head(
+        &mut self,
+        timeline: TimelineId,
+        subject: EntityId,
+    ) -> Result<Result<Seq, LocationRefusalV1>, ErasureHostErrorV1> {
+        self.host.ensure_generation(self.generation)?;
+        location_answer(
+            self.host
+                .store
+                .gateway_store()?
+                .location_writer_head(timeline, subject),
+        )
+    }
 }
 
 fn verify_world_replay_with_owner(
@@ -6537,6 +6571,32 @@ trait MapStoreErrorV1<T> {
 impl<T> MapStoreErrorV1<T> for Result<T, CoreError> {
     fn map_store_error(self) -> Result<T, ErasureHostErrorV1> {
         self.map_err(|error| ErasureHostErrorV1::from(&error))
+    }
+}
+
+/// Why the owned store refused a location for good: a retry cannot change it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LocationRefusalV1 {
+    /// No active pairing matches the sender's credential.
+    Unauthenticated,
+    /// The pairing's consent, the recorded person or the Timeline does not
+    /// permit the location.
+    NotPermitted,
+}
+
+/// Keep the store's refusal of a location apart from a failure worth retrying.
+fn location_answer<T>(
+    result: Result<T, CoreError>,
+) -> Result<Result<T, LocationRefusalV1>, ErasureHostErrorV1> {
+    match result {
+        Ok(value) => Ok(Ok(value)),
+        Err(CoreError::GeographicAdmissionAuthenticationFailed) => {
+            Ok(Err(LocationRefusalV1::Unauthenticated))
+        }
+        Err(CoreError::GeographicAdmissionValidationFailed) => {
+            Ok(Err(LocationRefusalV1::NotPermitted))
+        }
+        Err(error) => Err(ErasureHostErrorV1::from(&error)),
     }
 }
 
@@ -15049,6 +15109,11 @@ mod tests {
         );
         assert_eq!(
             host.read_sender()
+                .and_then(|mut reader| reader.location_writer_head(timeline.id(), EntityId::new())),
+            Err(ErasureHostErrorV1::AuthorizationDenied)
+        );
+        assert_eq!(
+            host.read_sender()
                 .and_then(|mut reader| reader.protected_logical_head(timeline.id())),
             Ok(Seq::ZERO)
         );
@@ -15070,16 +15135,44 @@ mod tests {
             .unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))));
         assert_eq!(
             sender.prepare_owntracks_ingress(owntracks_input()),
-            Err(ErasureHostErrorV1::AdapterFailure)
+            Ok(Err(LocationRefusalV1::Unauthenticated))
         );
         assert_eq!(
             sender.admit_geo_location(geo_request(timeline.id())),
-            Err(ErasureHostErrorV1::AdapterFailure)
+            Ok(Err(LocationRefusalV1::NotPermitted))
+        );
+        assert_eq!(
+            host.read_sender()
+                .and_then(|mut reader| reader.location_writer_head(timeline.id(), EntityId::new())),
+            Ok(Err(LocationRefusalV1::NotPermitted))
+        );
+        host.freeze_timeline_for_test(timeline.id());
+        assert_eq!(
+            host.command_sender()
+                .and_then(|mut sender| sender.admit_geo_location(geo_request(timeline.id()))),
+            Err(ErasureHostErrorV1::AccessFrozen)
         );
         assert_eq!(
             host.read_sender()
                 .and_then(|mut reader| reader.protected_logical_head(timeline.id())),
             Ok(Seq::ZERO)
+        );
+    }
+
+    #[test]
+    fn only_a_store_refusal_of_a_location_is_final() {
+        assert_eq!(location_answer(Ok(())), Ok(Ok(())));
+        assert_eq!(
+            location_answer::<()>(Err(CoreError::GeographicAdmissionAuthenticationFailed)),
+            Ok(Err(LocationRefusalV1::Unauthenticated))
+        );
+        assert_eq!(
+            location_answer::<()>(Err(CoreError::GeographicAdmissionValidationFailed)),
+            Ok(Err(LocationRefusalV1::NotPermitted))
+        );
+        assert_eq!(
+            location_answer::<()>(Err(CoreError::Storage("disk".to_owned()))),
+            Err(ErasureHostErrorV1::AdapterFailure)
         );
     }
 

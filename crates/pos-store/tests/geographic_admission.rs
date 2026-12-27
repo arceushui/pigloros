@@ -12,8 +12,8 @@ use pos_core::{
         GeoLocationAdmissionStore,
     },
     AdmissionClock, CanonicalBytes, CoreError, EntityId, ErasureContainmentGateV1, EventStore,
-    OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore, TimelineId, WallTime,
-    APPEND_IDENTITY_RETENTION_MICROS,
+    OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore, Seq, Timeline, TimelineId,
+    TimelineMeta, WallTime, APPEND_IDENTITY_RETENTION_MICROS,
 };
 use pos_store::memory::MemoryStore;
 use pos_store::sqlite::SqliteStore;
@@ -53,6 +53,27 @@ impl<T: std::fmt::Debug, E> TestErrorExt<T, E> for Result<T, E> {
             Err(error) => error,
         }
     }
+}
+
+/// A Timeline owned by `owner`, the only kind that takes their evidence.
+fn owned_timeline<S: EventStore>(store: &mut S, name: &str, owner: EntityId) -> Timeline {
+    store
+        .create_timeline_with_meta(TimelineMeta::root_owned(name, owner))
+        .test_ok()
+}
+
+/// `SQLite` creates an owned Timeline only behind a bound erasure gate.
+fn gated(mut store: SqliteStore) -> SqliteStore {
+    store
+        .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
+        .test_ok();
+    store
+}
+
+/// Writes the owned Timeline through its own handle, so that a handle under
+/// test can stay unbound while another connection changes the file.
+fn owned_timeline_at(path: &str, name: &str, owner: EntityId) -> Timeline {
+    owned_timeline(&mut gated(SqliteStore::open(path).test_ok()), name, owner)
 }
 
 fn request(
@@ -161,8 +182,8 @@ where
         .test_ok()
         .is_empty());
 
-    let timeline = store.create_timeline("geo-admission").test_ok();
     let entity = EntityId::new();
+    let timeline = owned_timeline(store, "geo-admission", entity);
     pair_state(store, timeline.id(), entity, initial_admission_state());
 
     let accepted = store
@@ -268,8 +289,8 @@ fn assert_expired_dedup_allows_one_new_admission<S>(store: &mut S)
 where
     S: EventStore + GeoLocationAdmissionStore + OwnTracksEnrollmentStore,
 {
-    let timeline = store.create_timeline("dedup-expiry").test_ok();
     let entity = EntityId::new();
+    let timeline = owned_timeline(store, "dedup-expiry", entity);
     pair_state(store, timeline.id(), entity, initial_admission_state());
     let first = store
         .admit_geo_location(request(timeline.id(), entity, ([4; 32], [5; 32])))
@@ -286,8 +307,8 @@ fn assert_replaced_fence_rejects_stale_epoch<S>(store: &mut S)
 where
     S: EventStore + GeoLocationAdmissionStore + OwnTracksEnrollmentStore,
 {
-    let timeline = store.create_timeline("re-pair").test_ok();
     let entity = EntityId::new();
+    let timeline = owned_timeline(store, "re-pair", entity);
     pair_state(store, timeline.id(), entity, initial_admission_state());
     let stale = request(timeline.id(), entity, ([4; 32], [5; 32]));
     replace_state(
@@ -358,8 +379,8 @@ where
     for (index, (replacement, dedup)) in
         replacements.into_iter().zip(replacement_dedups).enumerate()
     {
-        let timeline = store.create_timeline("re-consent-field").test_ok();
         let entity = EntityId::new();
+        let timeline = owned_timeline(store, "re-consent-field", entity);
         pair_state(store, timeline.id(), entity, initial);
         let stale =
             request_with_admission_state(timeline.id(), entity, initial, ([4; 32], [5; 32]));
@@ -390,6 +411,145 @@ where
     }
 }
 
+fn pair_at_epoch<S>(store: &mut S, timeline: TimelineId, entity: EntityId, epoch: u64)
+where
+    S: OwnTracksEnrollmentStore,
+{
+    let state = AdmissionState {
+        policy: (1, false, epoch),
+        ..initial_admission_state()
+    };
+    pair_state(store, timeline, entity, state);
+}
+
+/// Another person's Timeline and an ownerless one are refused, keep no Event or
+/// retry record, and stay readable.
+fn assert_only_the_owner_is_admitted<S>(store: &mut S)
+where
+    S: EventStore + GeoLocationAdmissionStore + OwnTracksEnrollmentStore,
+{
+    let person = EntityId::new();
+    let dedup = ([4; 32], [5; 32]);
+    let another = owned_timeline(store, "another-persons-location", EntityId::new());
+    let ownerless = store.create_timeline("ownerless-location").test_ok();
+    // Each new pairing raises the admission epoch by two.
+    for (timeline, epoch) in [(another, 10), (ownerless, 12)] {
+        pair_at_epoch(store, timeline.id(), person, epoch);
+        assert!(matches!(
+            store.admit_geo_location(request_with_epoch(timeline.id(), person, epoch, dedup)),
+            Err(CoreError::GeographicAdmissionValidationFailed)
+        ));
+        assert!(store
+            .read(timeline.id(), pos_core::SeqRange::all())
+            .test_ok()
+            .is_empty());
+        assert_eq!(
+            store.get_timeline(timeline.id()).test_ok(),
+            Some(timeline.clone())
+        );
+        store.revoke_owntracks_enrollment().test_ok();
+    }
+
+    let own = owned_timeline(store, "own-location", person);
+    pair_at_epoch(store, own.id(), person, 14);
+    assert!(store
+        .admit_geo_location(request_with_epoch(own.id(), person, 14, dedup))
+        .test_ok()
+        .is_accepted());
+}
+
+/// A frozen Timeline takes no location, and only its owner learns that it is
+/// frozen.
+fn assert_a_frozen_timeline_takes_no_location<S>(store: &mut S)
+where
+    S: EventStore + GeoLocationAdmissionStore + OwnTracksEnrollmentStore,
+{
+    let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+    store.bind_erasure_gate(Arc::clone(&gate)).test_ok();
+    let person = EntityId::new();
+    let own = owned_timeline(store, "frozen-geo", person);
+    pair_state(store, own.id(), person, initial_admission_state());
+    assert_eq!(
+        store.location_writer_head(own.id(), person).test_ok(),
+        Seq::ZERO
+    );
+
+    gate.freeze_timeline_for_test(own.id());
+    for refusal in [
+        store
+            .admit_geo_location(request(own.id(), person, ([4; 32], [5; 32])))
+            .test_err(),
+        store.location_writer_head(own.id(), person).test_err(),
+    ] {
+        assert!(matches!(refusal, CoreError::ErasureAccessFrozen));
+    }
+    assert!(matches!(
+        store.location_writer_head(own.id(), EntityId::new()),
+        Err(CoreError::GeographicAdmissionValidationFailed)
+    ));
+    assert_eq!(store.protected_logical_head(own.id()).test_ok(), Seq::ZERO);
+}
+
+#[test]
+fn memory_admission_refuses_a_frozen_timeline() {
+    assert_a_frozen_timeline_takes_no_location(&mut MemoryStore::new());
+}
+
+#[test]
+fn sqlite_admission_refuses_a_frozen_timeline() {
+    assert_a_frozen_timeline_takes_no_location(&mut SqliteStore::open_in_memory().test_ok());
+}
+
+/// A store no host has bound keeps the gate that refuses.
+fn assert_the_default_gate_refuses_a_location<S: GeoLocationAdmissionStore>(
+    store: &mut S,
+    timeline: TimelineId,
+    owner: EntityId,
+) {
+    assert!(matches!(
+        store.location_writer_head(timeline, owner).test_err(),
+        CoreError::ErasureContainmentUnavailable
+    ));
+    assert!(matches!(
+        store
+            .admit_geo_location(request(timeline, owner, ([4; 32], [5; 32])))
+            .test_err(),
+        CoreError::ErasureContainmentUnavailable
+    ));
+}
+
+#[test]
+fn memory_admission_refuses_a_store_with_its_default_gate() {
+    let mut store = MemoryStore::new();
+    let owner = EntityId::new();
+    let timeline = owned_timeline(&mut store, "default-gate", owner);
+    assert_the_default_gate_refuses_a_location(&mut store, timeline.id(), owner);
+}
+
+#[test]
+fn sqlite_admission_refuses_a_store_with_its_default_gate() {
+    let database = tempfile::NamedTempFile::new().test_ok();
+    let path = database.path().to_str().test_ok();
+    let owner = EntityId::new();
+    let timeline = owned_timeline_at(path, "default-gate", owner);
+    let mut store = SqliteStore::open(path).test_ok();
+    assert_the_default_gate_refuses_a_location(&mut store, timeline.id(), owner);
+}
+
+#[test]
+fn memory_admission_refuses_anyone_but_the_owner() {
+    let mut store = MemoryStore::default();
+    store
+        .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
+        .test_ok();
+    assert_only_the_owner_is_admitted(&mut store);
+}
+
+#[test]
+fn sqlite_admission_refuses_anyone_but_the_owner() {
+    assert_only_the_owner_is_admitted(&mut gated(SqliteStore::open_in_memory().test_ok()));
+}
+
 #[test]
 fn memory_admission_is_atomic_and_revalidates_before_deduplication() {
     let mut store = MemoryStore::default();
@@ -415,7 +575,8 @@ fn sqlite_rejects_a_missing_fence_before_consulting_the_admission_clock() {
         ":memory:",
         Box::new(CountingFixedClock(Arc::clone(&called))),
     )
-    .test_ok();
+    .test_ok()
+    .with_unbound_open_gate_for_test();
     let timeline = store
         .create_timeline("missing-fence-before-clock")
         .test_ok();
@@ -433,8 +594,8 @@ fn sqlite_rejects_a_withdrawn_request_before_writing_an_event() {
     store
         .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
         .test_ok();
-    let timeline = store.create_timeline("withdrawn-request").test_ok();
     let entity = EntityId::new();
+    let timeline = owned_timeline(&mut store, "withdrawn-request", entity);
     let withdrawn = AdmissionState {
         policy: (1, true, 10),
         ..initial_admission_state()
@@ -479,9 +640,9 @@ fn sqlite_rechecks_a_revoked_fence_before_committing_geographic_admission() {
     setup
         .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
         .test_ok();
-    let timeline = setup.create_timeline("recheck-revoked-fence").test_ok();
-    let original_timeline = timeline.clone();
     let entity = EntityId::new();
+    let timeline = owned_timeline(&mut setup, "recheck-revoked-fence", entity);
+    let original_timeline = timeline.clone();
     let revoked = Arc::new(AtomicBool::new(false));
     pair_state(&mut setup, timeline.id(), entity, initial_admission_state());
     drop(setup);
@@ -546,9 +707,9 @@ fn sqlite_rechecks_a_reconsented_fence_before_committing_geographic_admission() 
     setup
         .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
         .test_ok();
-    let timeline = setup.create_timeline("recheck-reconsented-fence").test_ok();
-    let original_timeline = timeline.clone();
     let entity = EntityId::new();
+    let timeline = owned_timeline(&mut setup, "recheck-reconsented-fence", entity);
+    let original_timeline = timeline.clone();
     let replaced = Arc::new(AtomicBool::new(false));
     pair_state(&mut setup, timeline.id(), entity, initial_admission_state());
     drop(setup);
@@ -604,52 +765,61 @@ fn memory_expired_geographic_dedup_allows_one_new_admission() {
     let mut store = MemoryStore::with_clock(Box::new(SequenceClock::new([
         WallTime::from_micros(1),
         WallTime::from_micros(APPEND_IDENTITY_RETENTION_MICROS.saturating_add(2)),
-    ])));
+    ])))
+    .with_unbound_open_gate_for_test();
     assert_expired_dedup_allows_one_new_admission(&mut store);
 }
 
 #[test]
 fn sqlite_expired_geographic_dedup_allows_one_new_admission() {
-    let mut store = SqliteStore::open_with_clock(
-        ":memory:",
-        Box::new(SequenceClock::new([
-            WallTime::from_micros(1),
-            WallTime::from_micros(APPEND_IDENTITY_RETENTION_MICROS.saturating_add(2)),
-        ])),
-    )
-    .test_ok();
+    let mut store = gated(
+        SqliteStore::open_with_clock(
+            ":memory:",
+            Box::new(SequenceClock::new([
+                WallTime::from_micros(1),
+                WallTime::from_micros(APPEND_IDENTITY_RETENTION_MICROS.saturating_add(2)),
+            ])),
+        )
+        .test_ok(),
+    );
     assert_expired_dedup_allows_one_new_admission(&mut store);
 }
 
 #[test]
 fn memory_replaced_geographic_fence_rejects_stale_epoch() {
-    assert_replaced_fence_rejects_stale_epoch(&mut MemoryStore::default());
+    assert_replaced_fence_rejects_stale_epoch(
+        &mut MemoryStore::default().with_unbound_open_gate_for_test(),
+    );
 }
 
 #[test]
 fn sqlite_replaced_geographic_fence_rejects_stale_epoch() {
-    assert_replaced_fence_rejects_stale_epoch(&mut SqliteStore::open_in_memory().test_ok());
+    assert_replaced_fence_rejects_stale_epoch(&mut gated(SqliteStore::open_in_memory().test_ok()));
 }
 
 #[test]
 fn memory_reconsent_fields_reject_stale_admission() {
-    assert_each_reconsent_field_rejects_stale_admission(&mut MemoryStore::default());
+    assert_each_reconsent_field_rejects_stale_admission(
+        &mut MemoryStore::default().with_unbound_open_gate_for_test(),
+    );
 }
 
 #[test]
 fn sqlite_reconsent_fields_reject_stale_admission() {
-    assert_each_reconsent_field_rejects_stale_admission(
-        &mut SqliteStore::open_in_memory().test_ok(),
-    );
+    assert_each_reconsent_field_rejects_stale_admission(&mut gated(
+        SqliteStore::open_in_memory().test_ok(),
+    ));
 }
 
 #[test]
 fn sqlite_rejects_invalid_or_unreadable_geographic_dedup_records() {
     let database = tempfile::NamedTempFile::new().test_ok();
     let path = database.path().to_str().test_ok();
-    let mut store = SqliteStore::open(path).test_ok();
-    let timeline = store.create_timeline("dedup-corruption").test_ok();
     let entity = EntityId::new();
+    let timeline = owned_timeline_at(path, "dedup-corruption", entity);
+    let mut store = SqliteStore::open(path)
+        .test_ok()
+        .with_unbound_open_gate_for_test();
     let admission = request(timeline.id(), entity, ([4; 32], [5; 32]));
     pair_state(&mut store, timeline.id(), entity, initial_admission_state());
     assert!(store
@@ -692,8 +862,8 @@ fn sqlite_admission_rolls_back_every_artifact_when_link_write_fails() {
     store
         .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
         .test_ok();
-    let timeline = store.create_timeline("rollback-geo-admission").test_ok();
     let entity = EntityId::new();
+    let timeline = owned_timeline(&mut store, "rollback-geo-admission", entity);
     pair_state(&mut store, timeline.id(), entity, initial_admission_state());
     let inspection = rusqlite::Connection::open(path).test_ok();
     inspection
@@ -739,9 +909,11 @@ fn sqlite_admission_rolls_back_every_artifact_when_link_write_fails() {
 fn sqlite_rejects_a_preexisting_unlinked_geographic_marker_before_deduplication() {
     let database = tempfile::NamedTempFile::new().test_ok();
     let path = database.path().to_str().test_ok();
-    let mut store = SqliteStore::open(path).test_ok();
-    let timeline = store.create_timeline("unlinked-geographic-state").test_ok();
     let entity = EntityId::new();
+    let timeline = owned_timeline_at(path, "unlinked-geographic-state", entity);
+    let mut store = SqliteStore::open(path)
+        .test_ok()
+        .with_unbound_open_gate_for_test();
     pair_state(&mut store, timeline.id(), entity, initial_admission_state());
     rusqlite::Connection::open(path)
         .test_ok()
@@ -764,11 +936,11 @@ fn sqlite_rejects_a_preexisting_unlinked_geographic_marker_before_deduplication(
 fn sqlite_rejects_an_orphaned_geographic_snapshot_before_deduplication() {
     let database = tempfile::NamedTempFile::new().test_ok();
     let path = database.path().to_str().test_ok();
-    let mut store = SqliteStore::open(path).test_ok();
-    let timeline = store
-        .create_timeline("orphaned-geographic-snapshot")
-        .test_ok();
     let entity = EntityId::new();
+    let timeline = owned_timeline_at(path, "orphaned-geographic-snapshot", entity);
+    let mut store = SqliteStore::open(path)
+        .test_ok()
+        .with_unbound_open_gate_for_test();
     pair_state(&mut store, timeline.id(), entity, initial_admission_state());
     rusqlite::Connection::open(path)
         .test_ok()
