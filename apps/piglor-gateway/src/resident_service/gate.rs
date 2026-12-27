@@ -61,6 +61,6 @@ async fn refuse_while_repeating(
 }
 
 /// Health and the two erasure routes, on which the erasure is repeated.
-fn open_while_repeating(path: &str) -> bool {
+pub(super) fn open_while_repeating(path: &str) -> bool {
     matches!(path, "/health" | "/v1/me/erasures") || path.starts_with("/v1/me/erasures/")
 }

@@ -17,7 +17,7 @@ use pos_local_erasure_loader::local_principal::local_principal_grant_id;
 use pos_resident_keys::{
     check_start, resident_start_query, ResidentFileStateV1, ResidentKeyConfigV1,
     ResidentKeyErrorV1, ResidentKeyHolder, ResidentPlaceAnswerV1, ResidentRegistryActionV1,
-    ResidentStartPlanV1, ResidentStartRefusalV1,
+    ResidentStartLeftV1, ResidentStartPlanV1, ResidentStartRefusalV1,
 };
 use pos_runtime::ErasureExecutionHostV1;
 use pos_store::sqlite::SqliteStore;
@@ -76,7 +76,7 @@ pub fn prepare_resident_serve(
 }
 
 /// A database that can't be read is left for the host to refuse.
-fn refuse_noted_files(database: Option<&str>) -> Result<(), ResidentServeErrorV1> {
+pub(super) fn refuse_noted_files(database: Option<&str>) -> Result<(), ResidentServeErrorV1> {
     let store = database
         .filter(|path| Path::new(path).is_file())
         .and_then(|path| SqliteStore::open_read_only(path).ok());
@@ -94,7 +94,7 @@ fn refuse_noted_files(database: Option<&str>) -> Result<(), ResidentServeErrorV1
         })
 }
 
-fn key_config(
+pub(super) fn key_config(
     state_directory: PathBuf,
     other_directories: Vec<PathBuf>,
     second_place: Option<PathBuf>,
@@ -121,7 +121,7 @@ pub(super) fn in_host_store<T>(
 }
 
 /// Open the key file, waiting while another process holds its lock.
-fn open_waiting(
+pub(super) fn open_waiting(
     config: impl Fn() -> ResidentKeyConfigV1,
     file_key: &Zeroizing<[u8; 32]>,
     mut tries: u32,
@@ -138,7 +138,7 @@ fn open_waiting(
 }
 
 /// What there is of the key file, with its holder if it can be read.
-fn read_key_file(
+pub(super) fn read_key_file(
     config: impl Fn() -> ResidentKeyConfigV1,
     credential_directory: &Path,
 ) -> Result<(Option<ResidentKeyHolder>, ResidentFileStateV1), ResidentServeErrorV1> {
@@ -165,7 +165,9 @@ fn look(holder: &mut ResidentKeyHolder) -> Result<ResidentPlaceAnswerV1, Residen
 }
 
 /// Refuse a log that ends a permission, which can't be revoked again yet.
-fn refuse_permission_ends(file: &ResidentFileStateV1) -> Result<(), ResidentServeErrorV1> {
+pub(super) fn refuse_permission_ends(
+    file: &ResidentFileStateV1,
+) -> Result<(), ResidentServeErrorV1> {
     let ends = matches!(file, ResidentFileStateV1::Read(facts) if facts
         .log
         .iter()
@@ -176,7 +178,7 @@ fn refuse_permission_ends(file: &ResidentFileStateV1) -> Result<(), ResidentServ
 }
 
 /// Change the row of a person key and its key registry record.
-fn change_person_row(
+pub(super) fn change_person_row(
     rows: &mut dyn ResidentKeyStorePortV1,
     action: &ResidentRegistryActionV1,
 ) -> Result<(), ResidentKeyStoreErrorV1> {
@@ -234,9 +236,7 @@ impl ResidentSourceV1 {
         };
         refuse_permission_ends(&file)?;
         let (running, record) = apply_plan(host, holder, plan, &facts.repeats)?;
-        if let Some(error) = record {
-            announce(&format!("piglor-gateway resident keys: {error}"));
-        }
+        announce(record.map(record_line));
         let keys = Arc::new(ResidentKeysV1::new(running, self.paths, self.bundle_expiry));
         host.bind_resident_key_file(keys.clone());
         keys.write_status(&keys.lock());
@@ -253,13 +253,7 @@ fn apply_plan(
     noted: &[ResidentRepeatV1],
 ) -> Result<(RunningV1, Option<ResidentKeyErrorV1>), ResidentServeErrorV1> {
     let (plan, left) = holder.begin_start(plan, WallTime::now())?;
-    if !left.entries.is_empty() {
-        announce(&format!(
-            "piglor-gateway resident keys: the deletion log is full; {} deletions are not logged and {} keys stay",
-            left.entries.len(),
-            left.keys.len()
-        ));
-    }
+    announce(left_line(&left));
     in_host_store(host, |rows| rows.apply_resident_start(&plan.store))?;
     plan.with_registry
         .iter()
@@ -286,7 +280,24 @@ fn apply_plan(
     Ok((running, done.record))
 }
 
-/// Write one line without a person, key or path to standard error.
-fn announce(line: &str) {
-    drop(writeln!(io::stderr().lock(), "{line}"));
+/// What to say of the deletions that a start couldn't log, if any.
+pub(super) fn left_line(left: &ResidentStartLeftV1) -> Option<String> {
+    (!left.entries.is_empty()).then(|| {
+        format!(
+            "piglor-gateway resident keys: the deletion log is full; {} deletions are not logged and {} keys stay",
+            left.entries.len(),
+            left.keys.len()
+        )
+    })
+}
+
+/// What to say of a record of a restore that couldn't get its name.
+pub(super) fn record_line(error: ResidentKeyErrorV1) -> String {
+    format!("piglor-gateway resident keys: {error}")
+}
+
+/// Write a line without a person, key or path to standard error.
+pub(super) fn announce(line: Option<String>) {
+    line.into_iter()
+        .for_each(|line| drop(writeln!(io::stderr().lock(), "{line}")));
 }

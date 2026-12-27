@@ -62,7 +62,7 @@ pub(crate) async fn keep_resident_keys(
 }
 
 /// What the status says of new erasure requests.
-const fn refusal_of(
+pub(super) const fn refusal_of(
     admission: Result<(), LocalErasureSubmitErrorV1>,
 ) -> Option<ResidentErasureRefusalV1> {
     match admission {

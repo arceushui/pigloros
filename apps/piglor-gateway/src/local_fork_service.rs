@@ -632,6 +632,7 @@ pub mod tests {
             MAX_CLASSIFIER_PROFILE_BYTES,
         },
         local_fork_coordinator::LocalForkDeliveryJournalV1,
+        resident_service::ResidentPathsV1,
     };
     use axum::{
         body::Body,
@@ -930,7 +931,7 @@ pub mod tests {
     pub(crate) fn start_managed_for_test(
         sqlite_path: &str,
         (credential_directory, trust_state): (&Path, &Path),
-        socket: &Path,
+        (socket, resident_paths): (&Path, Option<ResidentPathsV1>),
         limits: pos_core::ErasureRecoveryLimitsV1,
     ) -> io::Result<(Gateway, LocalForkAdmissionListenerV1, LocalErasureStartV1)> {
         let deployment = ManagedLocalForkAdmissionV1 {
@@ -943,8 +944,13 @@ pub mod tests {
             local_erasure_trust_state: Some(trust_state),
             resident_second_place: None,
         };
-        let (LocalForkAdmissionCredentialsV1 { profile, .. }, erasure) =
+        let (LocalForkAdmissionCredentialsV1 { profile, .. }, mut erasure) =
             managed_credentials_and_erasure(&deployment).map_err(io::Error::other)?;
+        // The resident keys of the default paths are the host's own.
+        let held = resident_paths.is_some();
+        if let Some((source, paths)) = erasure.resident.as_mut().zip(resident_paths) {
+            source.paths = paths;
+        }
         let mut host = ErasureExecutionHostV1::open_with_authority(
             StoreConfig::Sqlite {
                 path: sqlite_path.to_owned(),
@@ -955,7 +961,12 @@ pub mod tests {
         .map_err(crate::startup::erasure_host_failure)?;
         let mode = bind_gateway_mode_v1(deployment.profile, deployment.composition, &mut host)
             .map_err(io::Error::other)?;
-        let erasure = erasure.start(&mut host);
+        let mut erasure = erasure.start(&mut host);
+        if held {
+            erasure = erasure
+                .hold_resident_keys(&mut host)
+                .map_err(io::Error::other)?;
+        }
         let (gateway, coordinator) =
             open_with_credentials(host, (current_peer_credentials()?, profile), None, &mode)?;
         let listener = start_listener(coordinator, socket)?;

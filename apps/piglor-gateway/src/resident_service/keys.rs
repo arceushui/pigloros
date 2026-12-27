@@ -92,7 +92,7 @@ impl ResidentKeysV1 {
         None
     }
 
-    fn reserve(&self) -> Option<([u8; 16], Hash)> {
+    pub(super) fn reserve(&self) -> Option<([u8; 16], Hash)> {
         let mut running = self.lock();
         let key_id = running
             .holder
@@ -115,7 +115,7 @@ impl ResidentKeysV1 {
     }
 
     /// A key stays reserved unless the store surely holds no row for it.
-    async fn give_back_unless_stored(&self, store: &StoreExecutor, key_id: [u8; 16]) {
+    pub(super) async fn give_back_unless_stored(&self, store: &StoreExecutor, key_id: [u8; 16]) {
         let row = in_executor(store, move |rows| rows.resident_key(key_id)).await;
         if matches!(row, Some(None)) {
             self.lock().holder.give_back(key_id);

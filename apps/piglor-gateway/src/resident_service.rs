@@ -12,6 +12,9 @@ pub mod gate;
 pub mod keys;
 pub mod start;
 pub mod task;
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -195,6 +198,14 @@ fn deletion_of(
     }
 }
 
+/// What the store is told of a key file that refused to delete a key.
+const fn removal_error(error: ResidentKeyErrorV1) -> ResidentKeyRemovalErrorV1 {
+    match error {
+        ResidentKeyErrorV1::DeletionDoesNotFit => ResidentKeyRemovalErrorV1::DoesNotFit,
+        _ => ResidentKeyRemovalErrorV1::Unavailable,
+    }
+}
+
 impl RunningV1 {
     fn remove(
         &mut self,
@@ -210,7 +221,8 @@ impl RunningV1 {
                 Ok(())
             }
             Err(error) => {
-                let log_full = error == ResidentKeyErrorV1::DeletionDoesNotFit;
+                let why = removal_error(error);
+                let log_full = why == ResidentKeyRemovalErrorV1::DoesNotFit;
                 let refused = RefusedKeyV1 {
                     since: time,
                     log_full,
@@ -219,11 +231,7 @@ impl RunningV1 {
                     .entry(removal.key_id)
                     .or_insert(refused)
                     .log_full = log_full;
-                Err(if log_full {
-                    ResidentKeyRemovalErrorV1::DoesNotFit
-                } else {
-                    ResidentKeyRemovalErrorV1::Unavailable
-                })
+                Err(why)
             }
         }
     }

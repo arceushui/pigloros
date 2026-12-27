@@ -226,7 +226,7 @@ impl Served {
                 credentials.as_path(),
                 world.inputs(&credentials).trust_state,
             ),
-            &socket_of(&world)?,
+            (&socket_of(&world)?, None),
             limits,
         )?;
         Ok(Self::driven(world, (gateway, Some(listener)), started))

@@ -2337,6 +2337,56 @@ mod tests {
     }
 
     #[test]
+    fn the_second_place_option_needs_a_path_local_erasure_and_is_given_once(
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let arguments = |rest: &[&str]| -> Vec<String> {
+            ["--require-local-erasure", "gateway.db"]
+                .iter()
+                .chain(rest)
+                .map(ToString::to_string)
+                .collect()
+        };
+        let named = parse_serve_args(&arguments(&["--resident-second-place", "/mnt/keys"]))?;
+        assert_eq!(
+            named.resident_second_place,
+            Some(PathBuf::from("/mnt/keys"))
+        );
+        assert_eq!(
+            parse_serve_args(&arguments(&[]))?.resident_second_place,
+            None
+        );
+        for (rest, said) in [
+            (
+                &["--resident-second-place"][..],
+                "Resident second place path is required",
+            ),
+            (
+                &[
+                    "--resident-second-place",
+                    "/a",
+                    "--resident-second-place",
+                    "/b",
+                ][..],
+                "Resident second place option may be specified once",
+            ),
+        ] {
+            let refused = parse_serve_args(&arguments(rest)).test_err()?;
+            assert_eq!(refused.to_string(), said);
+        }
+        let without = parse_serve_args(&[
+            "gateway.db".to_owned(),
+            "--resident-second-place".to_owned(),
+            "/a".to_owned(),
+        ])
+        .test_err()?;
+        assert_eq!(
+            without.to_string(),
+            "--resident-second-place requires --require-local-erasure"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn owntracks_argument_parser_rejects_missing_path_and_extra_positionals(
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let missing_path = parse_serve_args(&["--owntracks-owner-key".to_owned()]).test_err()?;
