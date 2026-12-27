@@ -71,7 +71,8 @@ trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDS
 require-sigs = true
 sandbox = true
 accept-flake-config = false
-max-jobs = auto
+# Most builds are one-file downloads, which wait on the network and not the CPU.
+max-jobs = 16
 cores = 0
 EOF
 
