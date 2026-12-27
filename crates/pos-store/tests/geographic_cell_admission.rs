@@ -2,6 +2,7 @@ use ciborium::value::Value;
 use pos_core::{
     clock::AdmissionClock,
     event::Kind,
+    geo_admission::GeoLocationAdmissionStore,
     geo_cell_admission::{
         hash_admission_consent_record_bytes, AdmissionConsentRecordV1, AdmissionEntitlementDraftV1,
         AdmissionSnapshotHash, AdmissionSnapshotId, GeoCellAdmissionFenceV1,
@@ -619,6 +620,40 @@ where
         .admit(request(own.id(), person))
         .test_ok()
         .is_accepted());
+}
+
+fn assert_a_frozen_timeline_takes_no_cell<S>(store: &mut S)
+where
+    S: EventStore + GeographicAdmissionAdmin + GeographicAdmissionStore + GeoLocationAdmissionStore,
+{
+    let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+    store.bind_erasure_gate(Arc::clone(&gate)).test_ok();
+    let person = EntityId::new();
+    let own = owned_timeline(store, "frozen-cell", person);
+    store
+        .install_geo_cell_admission_fence(own.id(), person, admission_fence(own.id(), person, 13))
+        .test_ok();
+
+    gate.freeze_timeline_for_test(own.id());
+    assert!(matches!(
+        store.admit(request(own.id(), person)),
+        Err(pos_core::CoreError::ErasureAccessFrozen)
+    ));
+    assert_eq!(
+        store.protected_logical_head(own.id()).test_ok(),
+        pos_core::Seq::ZERO
+    );
+}
+
+#[test]
+fn memory_geo_cell_admission_refuses_a_frozen_timeline() {
+    assert_a_frozen_timeline_takes_no_cell(&mut MemoryStore::new());
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn sqlite_geo_cell_admission_refuses_a_frozen_timeline() {
+    assert_a_frozen_timeline_takes_no_cell(&mut SqliteStore::open_in_memory().test_ok());
 }
 
 #[test]

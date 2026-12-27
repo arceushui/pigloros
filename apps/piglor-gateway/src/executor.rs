@@ -691,6 +691,17 @@ impl GatewayExecutorStore {
         }
     }
 
+    fn location_writer_head(
+        &mut self,
+        timeline: TimelineId,
+        subject: EntityId,
+    ) -> Result<Seq, CoreError> {
+        match self {
+            Self::GeoLocation(store) => store.location_writer_head(timeline, subject),
+            Self::OwnTracks(store) => store.location_writer_head(timeline, subject),
+        }
+    }
+
     fn admit_geo_location(
         &mut self,
         request: GeoLocationAdmissionRequestV1,
@@ -814,6 +825,23 @@ impl ExecutorStore {
         }
     }
 
+    fn location_writer_head(
+        &mut self,
+        timeline: TimelineId,
+        subject: EntityId,
+    ) -> Result<Seq, CoreError> {
+        match self {
+            Self::Host(host, _) => location_result(
+                host.read_fenced(|sender| sender.location_writer_head(timeline, subject)),
+                consent_read::core_error,
+            ),
+            #[cfg(test)]
+            Self::Generic(store) => store.logical_head(timeline),
+            #[cfg(test)]
+            Self::Gateway(store) => store.location_writer_head(timeline, subject),
+        }
+    }
+
     fn prepare_owntracks_ingress(
         &mut self,
         input: OwnTracksIngressInputV1,
@@ -822,6 +850,7 @@ impl ExecutorStore {
             Self::Host(host, _) => location_result(
                 host.command_sender()
                     .and_then(|mut sender| sender.prepare_owntracks_ingress(input)),
+                host_error_to_core,
             ),
             #[cfg(test)]
             Self::Generic(_) => Err(CoreError::GeographicAdmissionUnavailable),
@@ -838,6 +867,7 @@ impl ExecutorStore {
             Self::Host(host, _) => location_result(
                 host.command_sender()
                     .and_then(|mut sender| sender.admit_geo_location(request)),
+                host_error_to_core,
             ),
             #[cfg(test)]
             Self::Generic(_) => Err(CoreError::GeographicAdmissionUnavailable),
@@ -874,18 +904,20 @@ fn host_error_to_core(error: ErasureHostErrorV1) -> CoreError {
 
 /// The store result of a host location command: a refusal keeps the store's
 /// own error, apart from every host failure.
-fn location_result<T>(
-    answer: Result<Result<T, LocationRefusalV1>, ErasureHostErrorV1>,
+fn location_result<T, E>(
+    answer: Result<Result<T, LocationRefusalV1>, E>,
+    failure: impl FnOnce(E) -> CoreError,
 ) -> Result<T, CoreError> {
-    match answer {
-        Ok(Ok(value)) => Ok(value),
-        Ok(Err(LocationRefusalV1::Unauthenticated)) => {
-            Err(CoreError::GeographicAdmissionAuthenticationFailed)
-        }
-        Ok(Err(LocationRefusalV1::NotPermitted)) => {
-            Err(CoreError::GeographicAdmissionValidationFailed)
-        }
-        Err(error) => Err(host_error_to_core(error)),
+    answer
+        .map_err(failure)
+        .and_then(|answer| answer.map_err(refusal_error))
+}
+
+/// The store's own error for a final refusal.
+const fn refusal_error(refusal: LocationRefusalV1) -> CoreError {
+    match refusal {
+        LocationRefusalV1::Unauthenticated => CoreError::GeographicAdmissionAuthenticationFailed,
+        LocationRefusalV1::NotPermitted => CoreError::GeographicAdmissionValidationFailed,
     }
 }
 
@@ -2030,6 +2062,22 @@ impl StoreExecutor {
         })
     }
 
+    /// The head a location of `subject` would be written after, once the
+    /// store admits them as its writer.
+    pub(crate) async fn location_writer_head(
+        &self,
+        timeline: TimelineId,
+        subject: EntityId,
+    ) -> Result<Seq, StoreExecutorError> {
+        submit!(self, |reply| Command::Action(Box::new(
+            LocationHeadCommand {
+                timeline,
+                subject,
+                reply
+            }
+        )))
+    }
+
     pub(crate) async fn erasure_status(&self) -> Result<ErasureHostStatusV1, StoreExecutorError> {
         submit!(self, |reply| Command::ErasureStatus { reply })
     }
@@ -2664,6 +2712,27 @@ impl WorkerCommandV1 for LoadAuthorityCommand {
             }
         };
         drop(reply.send(Ok(loaded)));
+    }
+
+    fn expire_unrun(self: Box<Self>) {
+        drop(self.reply.send(Err(StoreExecutorError::DeadlineExceeded)));
+    }
+}
+
+struct LocationHeadCommand {
+    timeline: TimelineId,
+    subject: EntityId,
+    reply: oneshot::Sender<Result<Seq, StoreExecutorError>>,
+}
+
+impl WorkerCommandV1 for LocationHeadCommand {
+    fn run_on_worker(self: Box<Self>, state: &mut ExecutorState) {
+        let Self {
+            timeline,
+            subject,
+            reply,
+        } = *self;
+        send_store_result(reply, state.store.location_writer_head(timeline, subject));
     }
 
     fn expire_unrun(self: Box<Self>) {
@@ -7834,15 +7903,39 @@ mod tests {
             ErasureHostErrorV1::AdapterFailure,
         ] {
             assert!(matches!(
-                super::location_result::<()>(Err(failure)),
+                super::location_result::<(), _>(Err(failure), super::host_error_to_core),
                 Err(CoreError::Storage(_))
             ));
         }
         assert!(matches!(
-            super::location_result::<()>(Err(ErasureHostErrorV1::AccessFrozen)),
+            super::location_result::<(), _>(
+                Err(ErasureHostErrorV1::AccessFrozen),
+                super::host_error_to_core
+            ),
             Err(CoreError::ErasureAccessFrozen)
         ));
-        assert!(matches!(super::location_result(Ok(Ok(()))), Ok(())));
+        assert!(matches!(
+            super::location_result(
+                Ok::<_, ErasureHostErrorV1>(Ok(())),
+                super::host_error_to_core
+            ),
+            Ok(())
+        ));
+    }
+
+    #[test]
+    fn an_expired_location_head_answers_the_deadline() {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        Box::new(super::LocationHeadCommand {
+            timeline: TimelineId::new(),
+            subject: EntityId::new(),
+            reply,
+        })
+        .expire_unrun();
+        assert!(matches!(
+            result.blocking_recv(),
+            Ok(Err(super::StoreExecutorError::DeadlineExceeded))
+        ));
     }
 
     async fn owntracks_executor_dispatches_geo_admission_commands_impl(
@@ -7865,7 +7958,20 @@ mod tests {
                 CoreError::GeographicAdmissionAuthenticationFailed
             ))
         ));
-        drop(executor.protected_logical_head(TimelineId::new()).await);
+        let head = executor.protected_logical_head(TimelineId::new()).await;
+        assert!(matches!(
+            head,
+            Err(super::StoreExecutorError::Store(CoreError::Storage(_)))
+        ));
+        let writer = executor
+            .location_writer_head(TimelineId::new(), EntityId::new())
+            .await;
+        assert!(matches!(
+            writer,
+            Err(super::StoreExecutorError::Store(
+                CoreError::GeographicAdmissionValidationFailed
+            ))
+        ));
         let request = GeoLocationAdmissionRequestV1::from_input(GeoLocationAdmissionInputV1::new(
             TimelineId::new(),
             EntityId::new(),
@@ -7875,7 +7981,13 @@ mod tests {
             (0, false, 0),
             ([0; 32], [0; 32]),
         ));
-        drop(executor.admit_geo_location(request).await);
+        let admission = executor.admit_geo_location(request).await;
+        assert!(matches!(
+            admission,
+            Err(super::StoreExecutorError::Store(
+                CoreError::ErasureContainmentUnavailable
+            ))
+        ));
         executor.shutdown().await.test_ok()?;
 
         drop(executor);

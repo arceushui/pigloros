@@ -5139,11 +5139,11 @@ impl GeographicAdmissionConsentResolver for SqliteStore {
     }
 }
 
-impl GeographicAdmissionStore for SqliteStore {
+impl SqliteStore {
     #[allow(clippy::too_many_lines)]
-    fn admit(
+    fn write_geo_cell(
         &mut self,
-        request: ValidatedGeographicAdmissionV1,
+        request: &ValidatedGeographicAdmissionV1,
     ) -> Result<GeographicAdmissionOutcome, CoreError> {
         let Ok(admitted_at) = self.clock.now() else {
             return Ok(GeographicAdmissionOutcome::Unavailable);
@@ -5154,7 +5154,7 @@ impl GeographicAdmissionStore for SqliteStore {
         let Ok(tx) = self.begin_immediate_transaction() else {
             return Ok(GeographicAdmissionOutcome::Unavailable);
         };
-        self.require_geo_cell_write(&tx, &request)?;
+        self.require_geo_cell_write(&tx, request)?;
         tx.execute(
             "DELETE FROM geographic_cell_admission_dedup WHERE expires_at <= ?1",
             params![i64::try_from(admitted_at.as_micros()).unwrap_or(i64::MAX)],
@@ -5165,7 +5165,7 @@ impl GeographicAdmissionStore for SqliteStore {
                 return Ok(GeographicAdmissionOutcome::Conflict);
             }
             let verified =
-                Self::verify_geo_cell_dedup_row(&tx, self.hasher.as_ref(), &row, &request)?;
+                Self::verify_geo_cell_dedup_row(&tx, self.hasher.as_ref(), &row, request)?;
             return if verified {
                 if tx.commit().is_err() {
                     return Ok(GeographicAdmissionOutcome::OutcomeUnknown);
@@ -5192,7 +5192,7 @@ impl GeographicAdmissionStore for SqliteStore {
             .map(|head| Seq::from_u64(u64::try_from(head).unwrap_or(0)).next())?;
         let snapshot_id = AdmissionSnapshotId::new();
         let snapshot =
-            AdmissionEntitlementSnapshotV1::new(snapshot_id.clone(), &request, event_id, event_seq);
+            AdmissionEntitlementSnapshotV1::new(snapshot_id.clone(), request, event_id, event_seq);
         let snapshot_cbor = snapshot.canonical_bytes();
         let snapshot_hash = snapshot.hash();
         let payload = request.payload(snapshot_id.clone(), snapshot_hash).encode();
@@ -5268,7 +5268,7 @@ impl GeographicAdmissionStore for SqliteStore {
             snapshot_id: snapshot_id.clone(),
             snapshot_hash,
         };
-        if !Self::verify_geo_cell_dedup_row(&tx, self.hasher.as_ref(), &row, &request)? {
+        if !Self::verify_geo_cell_dedup_row(&tx, self.hasher.as_ref(), &row, request)? {
             return Ok(GeographicAdmissionOutcome::OutcomeUnknown);
         }
         if tx.commit().is_err() {
@@ -5281,6 +5281,15 @@ impl GeographicAdmissionStore for SqliteStore {
             snapshot_id,
             snapshot_hash,
         })
+    }
+}
+
+impl GeographicAdmissionStore for SqliteStore {
+    fn admit(
+        &mut self,
+        request: ValidatedGeographicAdmissionV1,
+    ) -> Result<GeographicAdmissionOutcome, CoreError> {
+        self.with_geographic_fence(request.timeline(), |store| store.write_geo_cell(&request))
     }
 }
 
@@ -5402,16 +5411,26 @@ impl GeographicReplayVerifier for SqliteStore {
     }
 }
 
-impl GeoLocationAdmissionStore for SqliteStore {
-    fn protected_logical_head(&self, timeline: TimelineId) -> Result<Seq, CoreError> {
-        self.logical_head_unchecked(timeline)
+impl SqliteStore {
+    /// Run a geographic write, or its preflight, inside the append fence of a
+    /// bound erasure gate. A store no host has bound has no gate to enforce.
+    fn with_geographic_fence<T>(
+        &mut self,
+        timeline: TimelineId,
+        mut effect: impl FnMut(&mut Self) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        if self.erasure_gate_bound {
+            self.with_erasure_fence(timeline, ErasureProtectedOperationV1::Append, effect)
+        } else {
+            effect(self)
+        }
     }
 
-    fn admit_geo_location(
+    fn write_geo_location(
         &mut self,
-        request: GeoLocationAdmissionRequestV1,
+        request: &GeoLocationAdmissionRequestV1,
     ) -> Result<GeoLocationAdmissionOutcome, CoreError> {
-        if !self.geographic_fence_permits(&request)? {
+        if !self.geographic_fence_permits(request)? {
             return Err(CoreError::GeographicAdmissionValidationFailed);
         }
         let admitted_at = self.clock.now()?;
@@ -5419,9 +5438,9 @@ impl GeoLocationAdmissionStore for SqliteStore {
         let tx = self
             .begin_immediate_transaction()
             .map_err(|error| CoreError::Storage(error.to_string()))?;
-        self.require_geographic_write(&tx, &request)?;
+        self.require_geographic_write(&tx, request)?;
 
-        if let Some(outcome) = Self::geographic_dedup_outcome(&tx, &request, admitted_at)? {
+        if let Some(outcome) = Self::geographic_dedup_outcome(&tx, request, admitted_at)? {
             return match tx.commit() {
                 Ok(()) => Ok(outcome),
                 Err(_) => Ok(GeoLocationAdmissionOutcome::outcome_unknown()),
@@ -5486,6 +5505,31 @@ impl GeoLocationAdmissionStore for SqliteStore {
             Ok(()) => Ok(GeoLocationAdmissionOutcome::accepted(event.id, event.seq)),
             Err(_) => Ok(GeoLocationAdmissionOutcome::outcome_unknown()),
         }
+    }
+}
+
+impl GeoLocationAdmissionStore for SqliteStore {
+    fn protected_logical_head(&self, timeline: TimelineId) -> Result<Seq, CoreError> {
+        self.logical_head_unchecked(timeline)
+    }
+
+    fn location_writer_head(
+        &mut self,
+        timeline: TimelineId,
+        subject: EntityId,
+    ) -> Result<Seq, CoreError> {
+        self.timeline_owner(timeline)
+            .and_then(|owner| require_subject_owns_timeline(owner, subject))?;
+        self.with_geographic_fence(timeline, |store| store.logical_head_unchecked(timeline))
+    }
+
+    fn admit_geo_location(
+        &mut self,
+        request: GeoLocationAdmissionRequestV1,
+    ) -> Result<GeoLocationAdmissionOutcome, CoreError> {
+        self.with_geographic_fence(request.timeline(), |store| {
+            store.write_geo_location(&request)
+        })
     }
 }
 

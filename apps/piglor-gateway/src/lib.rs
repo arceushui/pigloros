@@ -3219,6 +3219,9 @@ impl Gateway {
 
     /// Admit one geographic request after applying the host consent fence.
     ///
+    /// A location about anyone but the Timeline's owner, then one on a frozen
+    /// Timeline, is refused before consent is read.
+    ///
     /// The host reads the authoritative logical head while holding the same
     /// per-Timeline lock used by grant and revocation writes. The token is
     /// checked against that head and the grant's geographic resolution floor
@@ -3236,7 +3239,7 @@ impl Gateway {
         let consent_timeline_guard = self.lock_consent_timeline(request.timeline()).await;
         let timeline_head = self
             .store
-            .protected_logical_head(request.timeline())
+            .location_writer_head(request.timeline(), request.entity())
             .await?;
         self.consent_authority.validate_on_timeline(
             request.timeline(),
@@ -3268,7 +3271,7 @@ impl Gateway {
         let timeline = request.timeline();
         let entity = request.entity();
         let _consent_timeline_guard = self.lock_consent_timeline(timeline).await;
-        let timeline_head = self.store.protected_logical_head(timeline).await?;
+        let timeline_head = self.store.location_writer_head(timeline, entity).await?;
         self.consent_authority
             .validate_location_subject_on_timeline(timeline, entity, timeline_head.as_u64(), 0)?;
         let admission = self.store.admit_geo_location(request).await?;

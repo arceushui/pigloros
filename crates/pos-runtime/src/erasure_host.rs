@@ -2270,6 +2270,21 @@ impl ErasureExecutionHostV1 {
         Self::recover_with_composition(store, composition, limits)
     }
 
+    /// Recover a prepopulated nonproduction Gateway Memory fixture whose
+    /// erasure inventory is verified empty.
+    ///
+    /// # Errors
+    /// Retains the verified-empty composition's inventory and gate checks.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn recover_memory_gateway_fixture(
+        store: pos_store::memory::MemoryStore,
+    ) -> Result<Self, ErasureHostErrorV1> {
+        Self::recover_verified_empty_gateway_with_limits(
+            Box::new(store),
+            ErasureRecoveryLimitsV1::compiled_maximum(),
+        )
+    }
+
     /// Recover an exclusively owned, prepopulated nonproduction Memory fixture.
     ///
     /// # Errors
@@ -6353,6 +6368,29 @@ impl ErasureReadSenderV1<'_> {
             OwnedErasureStoreV1::Gateway(store) => store.protected_logical_head(timeline),
         };
         result.map_store_error()
+    }
+
+    /// Return the head a location of `subject` would be written after.
+    ///
+    /// The inner error refuses anyone but the Timeline's owner, so only the
+    /// owner learns that it is frozen.
+    ///
+    /// # Errors
+    /// Returns a payload-free error when the sender is stale, the store lacks
+    /// the Gateway capability set, the Timeline is access-frozen or the store
+    /// fails.
+    pub fn location_writer_head(
+        &mut self,
+        timeline: TimelineId,
+        subject: EntityId,
+    ) -> Result<Result<Seq, LocationRefusalV1>, ErasureHostErrorV1> {
+        self.host.ensure_generation(self.generation)?;
+        location_answer(
+            self.host
+                .store
+                .gateway_store()?
+                .location_writer_head(timeline, subject),
+        )
     }
 }
 
@@ -15068,6 +15106,11 @@ mod tests {
         );
         assert_eq!(
             host.read_sender()
+                .and_then(|mut reader| reader.location_writer_head(timeline.id(), EntityId::new())),
+            Err(ErasureHostErrorV1::AuthorizationDenied)
+        );
+        assert_eq!(
+            host.read_sender()
                 .and_then(|mut reader| reader.protected_logical_head(timeline.id())),
             Ok(Seq::ZERO)
         );
@@ -15093,6 +15136,11 @@ mod tests {
         );
         assert_eq!(
             sender.admit_geo_location(geo_request(timeline.id())),
+            Ok(Err(LocationRefusalV1::NotPermitted))
+        );
+        assert_eq!(
+            host.read_sender()
+                .and_then(|mut reader| reader.location_writer_head(timeline.id(), EntityId::new())),
             Ok(Err(LocationRefusalV1::NotPermitted))
         );
         host.freeze_timeline_for_test(timeline.id());

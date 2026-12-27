@@ -12,8 +12,8 @@ use pos_core::{
         GeoLocationAdmissionStore,
     },
     AdmissionClock, CanonicalBytes, CoreError, EntityId, ErasureContainmentGateV1, EventStore,
-    OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore, Timeline, TimelineId, TimelineMeta,
-    WallTime, APPEND_IDENTITY_RETENTION_MICROS,
+    OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore, Seq, Timeline, TimelineId,
+    TimelineMeta, WallTime, APPEND_IDENTITY_RETENTION_MICROS,
 };
 use pos_store::memory::MemoryStore;
 use pos_store::sqlite::SqliteStore;
@@ -456,6 +456,48 @@ where
         .admit_geo_location(request_with_epoch(own.id(), person, 14, dedup))
         .test_ok()
         .is_accepted());
+}
+
+/// A frozen Timeline takes no location, and only its owner learns that it is
+/// frozen.
+fn assert_a_frozen_timeline_takes_no_location<S>(store: &mut S)
+where
+    S: EventStore + GeoLocationAdmissionStore + OwnTracksEnrollmentStore,
+{
+    let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+    store.bind_erasure_gate(Arc::clone(&gate)).test_ok();
+    let person = EntityId::new();
+    let own = owned_timeline(store, "frozen-geo", person);
+    pair_state(store, own.id(), person, initial_admission_state());
+    assert_eq!(
+        store.location_writer_head(own.id(), person).test_ok(),
+        Seq::ZERO
+    );
+
+    gate.freeze_timeline_for_test(own.id());
+    for refusal in [
+        store
+            .admit_geo_location(request(own.id(), person, ([4; 32], [5; 32])))
+            .test_err(),
+        store.location_writer_head(own.id(), person).test_err(),
+    ] {
+        assert!(matches!(refusal, CoreError::ErasureAccessFrozen));
+    }
+    assert!(matches!(
+        store.location_writer_head(own.id(), EntityId::new()),
+        Err(CoreError::GeographicAdmissionValidationFailed)
+    ));
+    assert_eq!(store.protected_logical_head(own.id()).test_ok(), Seq::ZERO);
+}
+
+#[test]
+fn memory_admission_refuses_a_frozen_timeline() {
+    assert_a_frozen_timeline_takes_no_location(&mut MemoryStore::new());
+}
+
+#[test]
+fn sqlite_admission_refuses_a_frozen_timeline() {
+    assert_a_frozen_timeline_takes_no_location(&mut SqliteStore::open_in_memory().test_ok());
 }
 
 #[test]

@@ -32,7 +32,7 @@ use pos_core::{
         GeographicReplayEvidenceV1, GeographicReplayVerifier, ValidatedGeographicAdmissionV1,
     },
     hasher::Hasher,
-    ids::{EventId, TimelineId},
+    ids::{EntityId, EventId, TimelineId},
     inspect_artifact_registration_graph_v1, local_cut_owner_intent_digest_v1,
     owntracks_enrollment::{
         OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStateV1, OwnTracksEnrollmentStatusV1,
@@ -4884,31 +4884,43 @@ impl MemoryStore {
         &self,
         request: &GeoLocationAdmissionRequestV1,
     ) -> Result<(), CoreError> {
-        let owner = self
-            .timelines
-            .get(&request.timeline())
-            .and_then(|state| state.timeline.meta.owner);
+        let owner = self.geographic_owner(request.timeline());
         self.owntracks_enrollment
             .permits_geographic_admission(request)
             .then_some(())
             .ok_or(CoreError::GeographicAdmissionValidationFailed)
             .and_then(|()| require_subject_owns_timeline(owner, request.entity()))
     }
-}
 
-impl GeoLocationAdmissionStore for MemoryStore {
-    fn protected_logical_head(&self, timeline: TimelineId) -> Result<Seq, CoreError> {
-        self.logical_head_unchecked(timeline)
+    /// The subject a Timeline's geographic evidence may be about.
+    fn geographic_owner(&self, timeline: TimelineId) -> Option<EntityId> {
+        self.timelines
+            .get(&timeline)
+            .and_then(|state| state.timeline.meta.owner)
     }
 
-    fn admit_geo_location(
+    /// Run a geographic write, or its preflight, inside the append fence of a
+    /// bound erasure gate. A store no host has bound has no gate to enforce.
+    fn with_geographic_fence<T>(
         &mut self,
-        request: GeoLocationAdmissionRequestV1,
+        timeline: TimelineId,
+        mut effect: impl FnMut(&mut Self) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        if self.erasure_gate_bound {
+            self.with_erasure_fence(timeline, ErasureProtectedOperationV1::Append, effect)
+        } else {
+            effect(self)
+        }
+    }
+
+    fn write_geo_location(
+        &mut self,
+        request: &GeoLocationAdmissionRequestV1,
     ) -> Result<GeoLocationAdmissionOutcome, CoreError> {
         let timeline = request.timeline();
         let entity = request.entity();
         let admitted_at = self.clock.now()?;
-        self.require_location_writer(&request)?;
+        self.require_location_writer(request)?;
 
         if let Some(record) = self
             .geographic_admission_dedup
@@ -4965,6 +4977,30 @@ impl GeoLocationAdmissionStore for MemoryStore {
             },
         );
         Ok(GeoLocationAdmissionOutcome::accepted(event.id, event.seq))
+    }
+}
+
+impl GeoLocationAdmissionStore for MemoryStore {
+    fn protected_logical_head(&self, timeline: TimelineId) -> Result<Seq, CoreError> {
+        self.logical_head_unchecked(timeline)
+    }
+
+    fn location_writer_head(
+        &mut self,
+        timeline: TimelineId,
+        subject: EntityId,
+    ) -> Result<Seq, CoreError> {
+        require_subject_owns_timeline(self.geographic_owner(timeline), subject)?;
+        self.with_geographic_fence(timeline, |store| store.logical_head_unchecked(timeline))
+    }
+
+    fn admit_geo_location(
+        &mut self,
+        request: GeoLocationAdmissionRequestV1,
+    ) -> Result<GeoLocationAdmissionOutcome, CoreError> {
+        self.with_geographic_fence(request.timeline(), |store| {
+            store.write_geo_location(&request)
+        })
     }
 }
 
@@ -5076,11 +5112,11 @@ impl GeographicAdmissionConsentResolver for MemoryStore {
     }
 }
 
-impl GeographicAdmissionStore for MemoryStore {
+impl MemoryStore {
     #[allow(clippy::too_many_lines)]
-    fn admit(
+    fn write_geo_cell(
         &mut self,
-        request: ValidatedGeographicAdmissionV1,
+        request: &ValidatedGeographicAdmissionV1,
     ) -> Result<GeographicAdmissionOutcome, CoreError> {
         let timeline = request.timeline();
         let entity = request.entity();
@@ -5090,7 +5126,7 @@ impl GeographicAdmissionStore for MemoryStore {
         let Some(fence) = self.geographic_cell_fences.get(&(timeline, entity)) else {
             return Err(CoreError::GeographicAdmissionValidationFailed);
         };
-        let existing_state = geo_cell_write_state(&self.timelines, fence, &request)?;
+        let existing_state = geo_cell_write_state(&self.timelines, fence, request)?;
         let consent_record = self.resolve_admission_consent(
             request.fence().draft().consent_record_id(),
             request.fence().draft().consent_revision(),
@@ -5139,7 +5175,7 @@ impl GeographicAdmissionStore for MemoryStore {
             )?;
         let snapshot_id = AdmissionSnapshotId::new();
         let snapshot =
-            AdmissionEntitlementSnapshotV1::new(snapshot_id.clone(), &request, event_id, event_seq);
+            AdmissionEntitlementSnapshotV1::new(snapshot_id.clone(), request, event_id, event_seq);
         let snapshot_cbor = snapshot.canonical_bytes();
         let snapshot_hash = snapshot.hash();
         let observation = request.payload(snapshot_id.clone(), snapshot_hash);
@@ -5212,6 +5248,15 @@ impl GeographicAdmissionStore for MemoryStore {
             snapshot_id,
             snapshot_hash,
         })
+    }
+}
+
+impl GeographicAdmissionStore for MemoryStore {
+    fn admit(
+        &mut self,
+        request: ValidatedGeographicAdmissionV1,
+    ) -> Result<GeographicAdmissionOutcome, CoreError> {
+        self.with_geographic_fence(request.timeline(), |store| store.write_geo_cell(&request))
     }
 }
 

@@ -831,8 +831,11 @@ boundary, and the protected API has no separate credential scheme. A request nam
 acts as in the optional `x-piglor-actor-entity` header, which the Principal's grant must cover; a
 Society Signal's `entity_id` must be that entity. `/health`, `/`, `/ledger`, and `GET /v1/ledger`
 are public. When configured, `POST /v1/bridges/owntracks` uses its paired Basic authentication
-credential instead of the Local Principal. A non-loopback listener exposes only the public
-Prediction Ledger routes. A host without a provisioned Local Principal answers every protected operation
+credential instead of the Local Principal. A missing credential, or one that matches no active
+pairing, is `401 unauthenticated`. A location the pairing or its consent does not permit, or about
+anyone but the Timeline's owner, is `403 unauthorized`; only that owner is told `403 deleted` when
+the Timeline is frozen for erasure. Neither records anything. A non-loopback listener exposes only
+the public Prediction Ledger routes. A host without a provisioned Local Principal answers every protected operation
 `401 unauthenticated` before reading its body, and so does a request without a valid actor. A
 denied createPrediction is `403 unauthorized` or `403 revoked`, like a write while Ledger writes
 are disabled. An authority decision precedes any protected

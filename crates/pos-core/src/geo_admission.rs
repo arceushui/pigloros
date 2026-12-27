@@ -449,6 +449,21 @@ pub trait GeoLocationAdmissionStore {
     /// Returns a bounded storage error when the Timeline head is unavailable.
     fn protected_logical_head(&self, timeline: TimelineId) -> Result<Seq, CoreError>;
 
+    /// Return the logical head a location of `subject` would be written after.
+    ///
+    /// The owner is decided before erasure, so only a Timeline's owner learns
+    /// that it is frozen. Callers ask this before consent, which cannot be
+    /// read on a frozen Timeline.
+    ///
+    /// # Errors
+    /// Refuses anyone but the Timeline's owner, then a Timeline the bound
+    /// erasure gate does not open for appends.
+    fn location_writer_head(
+        &mut self,
+        timeline: TimelineId,
+        subject: EntityId,
+    ) -> Result<Seq, CoreError>;
+
     /// Admit one already-minimized V1 location request atomically.
     ///
     /// # Errors
@@ -691,6 +706,14 @@ mod tests {
 
     impl GeoLocationAdmissionStore for CoreAdmissionProbe {
         fn protected_logical_head(&self, _timeline: TimelineId) -> Result<Seq, CoreError> {
+            Err(CoreError::GeographicAdmissionUnavailable)
+        }
+
+        fn location_writer_head(
+            &mut self,
+            _timeline: TimelineId,
+            _subject: EntityId,
+        ) -> Result<Seq, CoreError> {
             Err(CoreError::GeographicAdmissionUnavailable)
         }
 
