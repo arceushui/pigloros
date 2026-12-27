@@ -459,7 +459,7 @@ fn a_local_deployment_installs_the_rows_of_its_scope() -> TestResult {
     ] {
         assert_eq!(answer(&port, profile_id, now), None, "{profile_id}");
     }
-    let (profile_id, _, _, snapshot) = port
+    let (profile_id, _, _, snapshot, _) = port
         .installed_epf1("replay-v1")
         .ok_or("replay-v1 is not installed")?;
     assert_eq!((profile_id.as_str(), snapshot.epoch), ("replay-v1", 1));
