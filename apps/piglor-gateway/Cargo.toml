@@ -72,6 +72,7 @@ rustix = { version = "1.1.4", default-features = false, features = [
   "process",
   "rand",
   "std",
+  "termios",
 ] }
 
 [dev-dependencies]
@@ -94,6 +95,10 @@ tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 rusqlite = { workspace = true }
 sha2 = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# A pseudo-terminal for the terminal tests.
+rustix = { version = "1.1.4", default-features = false, features = ["pty"] }
 
 [lints]
 workspace = true

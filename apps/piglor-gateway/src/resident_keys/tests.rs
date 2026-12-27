@@ -1,6 +1,8 @@
 //! The commands of a host, their arguments, and what they say.
 
+mod offline;
 mod status_file;
+mod terminal;
 
 use std::fs::{self, File, Permissions};
 use std::num::NonZeroU64;
