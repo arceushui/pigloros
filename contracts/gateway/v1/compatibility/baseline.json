@@ -6070,6 +6070,13 @@
           "digest": {
             "$ref": "urn:pigloros:gateway:v1:schema:digest",
             "description": "BLAKE3 of the ASCII domain tag `PiglorOS.GatewayOptionSpecRevision.v1` followed by a 0x00 byte and the revision's canonical bytes: the RFC 8949 §4.2.1 deterministic CBOR array `[schema_id, schema_version, id, revision, parent_revision, subject_entity_id, options]` (IDs as canonical ULID text, `parent_revision` null for revision 1), where each option is `[key, label, tags, lean_hint_micro, coordinates]` in revision order, with `tags` in byte order, `lean_hint_micro` null when absent and `coordinates` the array `[x_micro, z_micro]` or null. A `revision-ref` names a revision by its `id`, `revision` and this digest."
+          },
+          "blind": {
+            "type": "string",
+            "minLength": 64,
+            "maxLength": 64,
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "32 random bytes of the revision in lower-case hex, the last element of its canonical bytes, so that its `digest` says nothing about a guessed content. Every revision this Gateway makes has it."
           }
         },
         "unevaluatedProperties": false
@@ -6144,6 +6151,13 @@
           "digest": {
             "$ref": "urn:pigloros:gateway:v1:schema:digest",
             "description": "BLAKE3 of the ASCII domain tag `PiglorOS.GatewayPreferenceRevision.v1` followed by a 0x00 byte and the revision's canonical bytes: the RFC 8949 §4.2.1 deterministic CBOR array `[schema_id, schema_version, id, revision, parent_revision, subject_entity_id, weights]` (IDs as canonical ULID text, `parent_revision` null for revision 1), where each weight is `[dimension, weight_micro]`, ordered by `dimension`. A `revision-ref` names a revision by its `id`, `revision` and this digest."
+          },
+          "blind": {
+            "type": "string",
+            "minLength": 64,
+            "maxLength": 64,
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "32 random bytes of the revision in lower-case hex, the last element of its canonical bytes, so that its `digest` says nothing about a guessed content. Every revision this Gateway makes has it."
           }
         },
         "unevaluatedProperties": false
@@ -6349,6 +6363,10 @@
             "minimum": 0,
             "maximum": 9007199254740991,
             "description": "The store's redaction generation (ADR-136 follow-up F2, #1407): how many client-cache redaction generations (ELCG1) the store has committed, across every erasure of every subject. It is store-wide, never decreases, also across a restart, and is 0 before the first. A Gateway serving a Local erasure composition always carries it; a client compares it with the value it last saw and, when it rose, re-reads before it trusts any copy (README, *Client cache*)."
+          },
+          "deletion_final": {
+            "type": "boolean",
+            "description": "Whether the deletion is final: the erasure has its first receipt and its entry in the key file's deletion log is held by a confirmed copy of the key file, or by the key file standing in until the first copy is begun. Only a Gateway with resident keys answers it. An erasure that deleted no key of the person has its entry only after the next start of the Gateway that finds room for it, and reads false until then."
           }
         },
         "unevaluatedProperties": false

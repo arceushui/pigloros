@@ -35,7 +35,7 @@
       "statuses": [
         409
       ],
-      "description": "The request binds an execution or conformance profile this deployment cannot serve."
+      "description": "The request binds an execution or conformance profile this deployment cannot serve, or would store a person's content on a deployment that holds no resident keys to encrypt it."
     },
     {
       "code": "unauthenticated",

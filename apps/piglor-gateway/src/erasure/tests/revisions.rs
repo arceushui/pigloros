@@ -205,6 +205,8 @@ fn serve_actors(
 async fn assert_erasure_projection(served: &Served, actor: EntityId) -> TestResult {
     let last = erase_privately(served, actor, "private-subject-data").await?;
     assert_eq!(last["state"], "partial-failure");
+    // Only a Gateway with resident keys says whether a deletion is final.
+    assert!(last.get("deletion_final").is_none());
     assert_eq!(class_counts(&last, "gateway-revision")?, (1, 1));
     assert_eq!(last["replay_claim"], "structural-only");
     Ok(())

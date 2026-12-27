@@ -49,6 +49,23 @@ impl Gateway {
             .ok_or(ResidentPersonKeyErrorV1::Unavailable)
     }
 
+    /// Whether the erasure of `request` has its receipt and its entry in the
+    /// deletion log is held by a confirmed copy, or by the key file that
+    /// stands in for one. None without resident keys.
+    pub(crate) async fn deletion_final(&self, request: ErasureReferenceV1) -> Option<bool> {
+        self.resident_keys()?;
+        let stored = in_executor(&self.store, move |rows| {
+            rows.resident_stored_erasure(request)
+        })
+        .await;
+        // A store that can't answer leaves the deletion shown as not final.
+        Some(
+            stored
+                .flatten()
+                .is_some_and(|erasure| erasure.receipt && erasure.logged),
+        )
+    }
+
     /// Whether the deletion log has this request's erasure with another class,
     /// which a database older than the log can't know.
     pub(crate) async fn logged_with_another_class(&self, request: &LocalErasureRequestV1) -> bool {

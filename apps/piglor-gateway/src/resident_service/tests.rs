@@ -430,11 +430,16 @@ impl Serving {
         Ok(receipt)
     }
 
-    /// Whether the erasure of `receipt` has its first receipt.
-    async fn has_receipt(&self, receipt: &Value) -> TestResult<bool> {
+    /// The erasure resource of `receipt`.
+    async fn erasure(&self, receipt: &Value) -> TestResult<Value> {
         let id = receipt["request_id"].as_str().ok_or("no request id")?;
         let uri = format!("/v1/me/erasures/{id}");
-        let (_, erasure) = call(&self.app, "GET", &uri, None).await?;
+        Ok(call(&self.app, "GET", &uri, None).await?.1)
+    }
+
+    /// Whether the erasure of `receipt` has its first receipt.
+    async fn has_receipt(&self, receipt: &Value) -> TestResult<bool> {
+        let erasure = self.erasure(receipt).await?;
         Ok(matches!(
             erasure["state"].as_str(),
             Some("complete" | "partial-failure")
@@ -523,7 +528,30 @@ async fn a_served_host_assigns_copies_and_destroys_person_keys() -> TestResult {
         serving.row_state(key_id).await,
         Some(ResidentKeyStateV1::Destroyed)
     );
+    // Final once a confirmed copy holds the log entry.
+    eventually!(
+        "the deletion never became final",
+        serving.erasure(&receipt).await?["deletion_final"] == true
+    );
     assert_ne!(serving.person_key(actor()?).await?, key_id);
+    serving.stop().await
+}
+
+/// An erasure that takes no key out of the key file has no log entry before
+/// the next start, so it isn't shown as final until then.
+#[tokio::test]
+async fn an_erasure_without_a_key_is_final_after_the_next_start() -> TestResult {
+    let host = Host::new()?;
+    let serving = host.serve()?;
+    let receipt = serving.erase("consented-shared-data").await?;
+    serving.receipted(&receipt).await?;
+    assert_eq!(serving.erasure(&receipt).await?["deletion_final"], false);
+    serving.stop().await?;
+    let serving = host.serve()?;
+    eventually!(
+        "the deletion never became final",
+        serving.erasure(&receipt).await?["deletion_final"] == true
+    );
     serving.stop().await
 }
 
@@ -571,6 +599,7 @@ async fn a_refused_key_deletion_stays_pending_until_the_file_is_written() -> Tes
         .status()
         .contains("because the key file can't be written"));
     assert!(!serving.has_receipt(&receipt).await?);
+    assert_eq!(serving.erasure(&receipt).await?["deletion_final"], false);
     assert!(host.holds(key_id)?);
     assert_eq!(
         serving.row_state(key_id).await,
