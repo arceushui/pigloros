@@ -1,5 +1,6 @@
 //! Single-owner execution boundary for erasure-protected store operations.
 
+mod consent_grants;
 mod consent_revocation;
 mod consent_snapshot;
 mod consent_snapshot_sender;
@@ -246,6 +247,7 @@ trait ErasureHostStore:
     + fence_ready::ErasureFenceReadyPortV1
     + consent_snapshot::ConsentSnapshotPortV1
     + consent_revocation::ConsentRevocationJournalPortV1
+    + pos_core::ConsentGrantAppendPortV1
     + qualified_store::QualifiedStorePortV1
     + CounterfactualHostPortsV1
 {
@@ -278,6 +280,7 @@ where
         + fence_ready::ErasureFenceReadyPortV1
         + consent_snapshot::ConsentSnapshotPortV1
         + consent_revocation::ConsentRevocationJournalPortV1
+        + pos_core::ConsentGrantAppendPortV1
         + qualified_store::QualifiedStorePortV1
         + CounterfactualHostPortsV1,
 {
@@ -8336,6 +8339,22 @@ mod tests {
             _lifecycle_code: i64,
         ) -> Result<(), CoreError> {
             Ok(())
+        }
+    }
+
+    impl pos_core::ConsentGrantAppendPortV1 for FaultStoreV1 {
+        fn append_consent_grant(
+            &mut self,
+            grant: &pos_core::ConsentGrantAppendV1<'_>,
+            build: &mut pos_core::ConsentGrantBuildV1<'_>,
+            sign: &mut pos_core::ConsentGrantSignV1<'_>,
+        ) -> Result<Event, CoreError> {
+            pos_core::ConsentGrantAppendPortV1::append_consent_grant(
+                &mut self.inner,
+                grant,
+                build,
+                sign,
+            )
         }
     }
 

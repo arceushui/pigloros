@@ -10,10 +10,7 @@ use pos_runtime::{GatewayRevocationSignerErrorV1, GatewayRevocationSignerV1};
 use thiserror::Error;
 
 use crate::credentials::{CredentialErrorV1, ExactCredentialsV1};
-
-pub const GATEWAY_REVOCATION_SIGNER_CREDENTIAL_NAME: &str = "pigloros.gateway-revocation-signer";
-
-pub const GATEWAY_REVOCATION_SIGNER_SEED_BYTES: usize = 32;
+use crate::{GATEWAY_REVOCATION_SIGNER_CREDENTIAL_NAME, GATEWAY_REVOCATION_SIGNER_SEED_BYTES};
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum GatewayRevocationSignerLoadErrorV1 {
