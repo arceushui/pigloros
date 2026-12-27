@@ -313,6 +313,10 @@ delegate! {
         shared erasure_admissions() -> Result<ErasureAdmissionsStateV1, CoreError>;
         exclusive set_erasure_admissions(state: ErasureAdmissionsStateV1) -> Result<ErasureAdmissionsStateV1, CoreError>;
     }
+    pos_core::ResidentPersonErasurePortV1 => {
+        shared resident_person_key(identity: KeyIdentityV1) -> Result<Option<pos_core::ResidentKeyRowV1>, pos_core::ResidentKeyStoreErrorV1>;
+        exclusive begin_resident_person_erasure(identity: KeyIdentityV1, request: pos_core::ErasureReferenceV1, authorization: Hash) -> Result<pos_core::ResidentPersonErasureStepV1, pos_core::ResidentKeyStoreErrorV1>;
+    }
     pos_core::LocalReplicaResidualPortV1 => {
         exclusive purge_local_replica_residue() -> Result<(), ErasureErrorV1>;
     }

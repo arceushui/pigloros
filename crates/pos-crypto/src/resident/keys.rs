@@ -162,3 +162,43 @@ impl fmt::Debug for ResidentRecoveryKeyV1 {
         formatter.write_str("ResidentRecoveryKeyV1(<redacted>)")
     }
 }
+
+/// A new recovery key pair. The private half is given out once, as its text:
+/// the key itself is wiped before the pair is returned.
+pub struct ResidentRecoveryPairV1 {
+    /// The `pgrecovery` text. Nothing gives it again.
+    pub private_text: Zeroizing<String>,
+    pub public_key: ResidentRecoveryPublicKeyV1,
+}
+
+impl fmt::Debug for ResidentRecoveryPairV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ResidentRecoveryPairV1(<redacted>)")
+    }
+}
+
+impl ResidentRecoveryPairV1 {
+    /// Makes a pair from operating system randomness. Run it on a machine
+    /// that is offline.
+    ///
+    /// # Errors
+    /// Returns [`ResidentErrorV1::EntropyUnavailable`] without randomness.
+    pub fn generate() -> Result<Self, ResidentErrorV1> {
+        Self::generate_with(getrandom::fill)
+    }
+
+    pub(crate) fn generate_with(
+        fill: fn(&mut [u8]) -> Result<(), getrandom::Error>,
+    ) -> Result<Self, ResidentErrorV1> {
+        // Filled where it is wiped, so that no other copy of it is made.
+        let mut bytes = Box::new(Zeroizing::new([0; 32]));
+        fill(bytes.as_mut_slice()).map_err(|_| ResidentErrorV1::EntropyUnavailable)?;
+        bytes[0] &= 0xf8;
+        bytes[31] = (bytes[31] & 0x7f) | 0x40;
+        let key = ResidentRecoveryKeyV1(bytes);
+        Ok(Self {
+            private_text: key.to_text(),
+            public_key: key.public_key(),
+        })
+    }
+}
