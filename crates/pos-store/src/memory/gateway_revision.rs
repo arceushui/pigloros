@@ -69,10 +69,7 @@ impl MemoryGatewayRevisionsV1 {
         if let Some(tombstone) = tombstone {
             self.states
                 .insert(key, GatewayRevisionStateV1::Erased(tombstone));
-            self.requests
-                .values_mut()
-                .filter(|(revision, _)| *revision == key)
-                .for_each(|(_, digest)| *digest = ERASED_GATEWAY_REVISION_REQUEST_DIGEST);
+            clear_request_digest(&mut self.requests, key);
         }
         tombstone
     }
@@ -80,16 +77,19 @@ impl MemoryGatewayRevisionsV1 {
     /// Replace every stored revision of `subject` with its tombstone, and
     /// answer how many there were.
     pub(super) fn erase_subject(&mut self, subject: EntityId) -> usize {
-        let stored = self
-            .states
-            .iter()
-            .filter(|(_, state)| {
-                matches!(state, GatewayRevisionStateV1::Present(record)
-                    if record.tombstone().subject() == subject)
-            })
-            .map(|(key, _)| *key)
-            .collect::<Vec<_>>();
-        stored.into_iter().filter_map(|key| self.erase(key)).count()
+        let mut erased = 0;
+        for (key, state) in &mut self.states {
+            let GatewayRevisionStateV1::Present(record) = state else {
+                continue;
+            };
+            let tombstone = *record.tombstone();
+            if tombstone.subject() == subject {
+                *state = GatewayRevisionStateV1::Erased(tombstone);
+                clear_request_digest(&mut self.requests, *key);
+                erased += 1;
+            }
+        }
+        erased
     }
 
     /// The answer to a retry of a stored request.
@@ -129,6 +129,17 @@ impl MemoryGatewayRevisionsV1 {
     }
 }
 
+/// Clear the request digest that the idempotency record of `key` kept.
+fn clear_request_digest(
+    requests: &mut BTreeMap<RequestIdentityV1, StoredRequestV1>,
+    key: GatewayRevisionKeyV1,
+) {
+    requests
+        .values_mut()
+        .filter(|(revision, _)| *revision == key)
+        .for_each(|(_, digest)| *digest = ERASED_GATEWAY_REVISION_REQUEST_DIGEST);
+}
+
 /// The idempotency identity that `draft` is recorded under.
 const fn identity_of(draft: &GatewayRevisionDraftV1) -> RequestIdentityV1 {
     let request = draft.idempotency();
@@ -142,19 +153,17 @@ impl GatewayRevisionPortV1 for MemoryStore {
     ) -> Result<GatewayRevisionCommitV1, GatewayRevisionErrorV1> {
         let identity = identity_of(&draft);
         let revisions = &mut self.gateway_revisions;
-        match revisions.requests.get(&identity) {
-            Some(stored) => revisions.replay(stored, &draft),
-            None => {
-                let registry = self.key_registry.clone().unwrap_or_default();
-                let parent = draft
-                    .parent_key()
-                    .and_then(|key| revisions.states.get(&key));
-                let sealed = ensure_sealed_revision(&registry, &draft, parent);
-                self.mode_binding
-                    .revision_mode()
-                    .and_then(|mode| revisions.admit(identity, &draft, mode, sealed))
-            }
+        if let Some(stored) = revisions.requests.get(&identity) {
+            return revisions.replay(stored, &draft);
         }
+        let registry = self.key_registry.clone().unwrap_or_default();
+        let parent = draft
+            .parent_key()
+            .and_then(|key| revisions.states.get(&key));
+        let sealed = ensure_sealed_revision(&registry, &draft, parent);
+        self.mode_binding
+            .revision_mode()
+            .and_then(|mode| revisions.admit(identity, &draft, mode, sealed))
     }
 
     fn gateway_revision_of_request(
