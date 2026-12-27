@@ -539,7 +539,8 @@ jobs:
         shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Reclaim unused SDK headroom
+      - &reclaim-sdks-when-short
+        name: Reclaim unused SDK headroom
         if: ${{ runner.environment == 'github-hosted' && runner.os == 'Linux' }}
         run: |
           set -euo pipefail
@@ -1198,8 +1199,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - &reclaim-sdk-headroom
-        name: Reclaim unused SDK headroom
+      - name: Reclaim unused SDK headroom
         if: ${{ runner.environment == 'github-hosted' && runner.os == 'Linux' }}
         run: |
           set -euo pipefail
@@ -1638,7 +1638,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - *reclaim-sdk-headroom
+      - *reclaim-sdks-when-short
       - run: rm -f rust-toolchain.toml
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
@@ -1787,7 +1787,7 @@ jobs:
           - moat-proof
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - *reclaim-sdk-headroom
+      - *reclaim-sdks-when-short
       - run: rm -f rust-toolchain.toml
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
