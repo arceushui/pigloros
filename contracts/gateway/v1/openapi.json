@@ -5170,7 +5170,7 @@
         "tags": [
           "export"
         ],
-        "description": "Admit one Subject Export of the acting subject's own data under the `export.create` grant. The subject is the Local Principal acting as `x-piglor-actor-entity`; its data is the Timelines it owns and the Fork descendants of those Timelines whatever their owner, both without the counterfactual Timelines, and its revisions. The export is pinned at creation: the claim records the Timelines with their heads and the revisions, and every later read rebuilds the members of exactly that cut. The order is: a malformed body, an `external_copy_acknowledged` that is not `true`, an `include` outside `events` and `revisions`, a missing or malformed `Idempotency-Key` and a `schema_version` that is not the integer 1 (`400`: `unsupported-version` for any other number), an oversized body (`413`) and another content type (`415`) before the authority decision; then the decision; then the consent: the decision must be taken on a consent whose grant lists the data category `export` with purpose `operation`, whose subject is the acting entity and which has `export_permitted` (`403 consent-invalid` otherwise, `403 revoked` for a revoked consent), checked before an exact retry is answered; then the claim lookup: the same key with another request is `409 idempotency-conflict`, and an exact retry answers the original `202` receipt bytes without building anything. A fresh request then takes the store-wide build slot (retryable `429` while another export build runs) and builds and evaluates every member in one store command, under the per-minute quota and the store ceiling (`429`), and commits one `export.request.v1` claim on the host-owned `exports` Timeline. The `202` receipt names the export: `request_id` = `operation_id` = the export ID, the claim Event's ID. It never claims that anything was exported: `getExport` reports the state.",
+        "description": "Admit one Subject Export of the acting subject's own data under the `export.create` grant. The subject is the Local Principal acting as `x-piglor-actor-entity`; its data is the Timelines it owns and the Fork descendants of those Timelines whatever their owner, both without the counterfactual Timelines, its revisions and its counterfactual requests and results. `include` names the classes to export: `events` for the Timelines, `revisions` for the revisions and `ensemble` for the counterfactual requests and results. The export is pinned at creation: the claim records the Timelines with their heads, the actor's `counterfactual-results` root among them for `ensemble`, and the revisions, and every later read rebuilds the members of exactly that cut. The order is: a malformed body, an `external_copy_acknowledged` that is not `true`, an `include` outside `events`, `revisions` and `ensemble`, a missing or malformed `Idempotency-Key` and a `schema_version` that is not the integer 1 (`400`: `unsupported-version` for any other number), an oversized body (`413`) and another content type (`415`) before the authority decision; then the decision; then the consent: the decision must be taken on a consent whose grant lists the data category `export` with purpose `operation`, whose subject is the acting entity and which has `export_permitted` (`403 consent-invalid` otherwise, `403 revoked` for a revoked consent), checked before an exact retry is answered; then the claim lookup: the same key with another request is `409 idempotency-conflict`, and an exact retry answers the original `202` receipt bytes without building anything. A fresh request then takes the store-wide build slot (retryable `429` while another export build runs) and builds and evaluates every member in one store command, under the per-minute quota and the store ceiling (`429`), and commits one `export.request.v1` claim on the host-owned `exports` Timeline. The `202` receipt names the export: `request_id` = `operation_id` = the export ID, the claim Event's ID. It never claims that anything was exported: `getExport` reports the state.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -9644,12 +9644,13 @@
           "include": {
             "type": "array",
             "minItems": 1,
-            "maxItems": 2,
+            "maxItems": 3,
             "uniqueItems": true,
             "items": {
               "enum": [
                 "events",
-                "revisions"
+                "revisions",
+                "ensemble"
               ]
             }
           },
@@ -9662,7 +9663,7 @@
       "Export": {
         "$id": "urn:pigloros:gateway:v1:schema:export",
         "type": "object",
-        "description": "A pinned, content-addressed export of the acting subject's own data, paged by `next_cursor`. The members are the manifest (index 0, class `repro-manifest`), the `events` member of each Timeline the subject owns (Fork descendants included, counterfactual Timelines left out; another entity's Events and subject-controlled Event types are withheld rows that keep only their sequence) and the `revisions` members of its revisions. Each member has a `state` and a `replay_claim`; the export's `replay_claim` is the weakest required member's, so an erased Timeline or revision weakens it on a later read and a `degraded` export never claims `exact`. The manifest is unsigned. It lists every data member with the published inputs an offline evaluator needs; the evaluator matches its artifacts to rows by `ref`. The `digest` of a member is the BLAKE3 digest of its bytes under the domain the README states, and a member without evidence has none. An export never discloses a payload byte the served reads would not disclose to the same actor, and never another subject's data. `produced_under_mode_profiles` lists the GMP1 binding epochs of the exported commits; a commit written while the store was unbound, and a revision erased before the export, contribute none. It does not claim that external copies vanished.",
+        "description": "A pinned, content-addressed export of the acting subject's own data, paged by `next_cursor`. The members are the manifest (index 0, class `repro-manifest`), the `events` member of each Timeline the subject owns (Fork descendants included, counterfactual Timelines left out; another entity's Events and subject-controlled Event types are withheld rows that keep only their sequence), the `revisions` members of its revisions and at most one `ensemble` member with its counterfactual requests and results. That member's disclosed rows are forms of the stored records, not their exact bytes, and are kept whatever their entity; an Event of another type is a withheld row. The computed suffixes of counterfactual Forks are never exported. Each member has a `state` and a `replay_claim`; the export's `replay_claim` is the weakest required member's, so an erased Timeline or revision weakens it on a later read and a `degraded` export never claims `exact`. The manifest is unsigned. It lists every data member with the published inputs an offline evaluator needs; the evaluator matches its artifacts to rows by `ref`. The `digest` of a member is the BLAKE3 digest of its bytes under the domain the README states, and a member without evidence has none. An export never discloses a payload byte the served reads would not disclose to the same actor, and never another subject's data. `produced_under_mode_profiles` lists the GMP1 binding epochs of the exported commits; a commit written while the store was unbound, and a revision erased before the export, contribute none. It does not claim that external copies vanished.",
         "allOf": [
           {
             "$ref": "urn:pigloros:gateway:v1:schema:resource-envelope"
@@ -9830,7 +9831,7 @@
                     "calibration",
                     "ensemble"
                   ],
-                  "description": "The served classes are `repro-manifest`, `events` and `revisions`; the others are reserved."
+                  "description": "The served classes are `repro-manifest`, `events`, `revisions` and `ensemble`; the others are reserved."
                 },
                 "ref": {
                   "$ref": "urn:pigloros:gateway:v1:schema:digest",

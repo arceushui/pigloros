@@ -74,6 +74,7 @@ const MALFORMED_BODY: &str = "the body is not a subject export request";
 enum WireClassV1 {
     Events,
     Revisions,
+    Ensemble,
 }
 
 /// The body of `createExport`.
@@ -92,12 +93,12 @@ struct CreateExportBodyV1 {
 fn export_include(classes: &[WireClassV1]) -> Option<ExportIncludeV1> {
     let events = classes.contains(&WireClassV1::Events);
     let revisions = classes.contains(&WireClassV1::Revisions);
-    let distinct = usize::from(events) + usize::from(revisions) == classes.len();
-    (distinct && !classes.is_empty()).then_some(ExportIncludeV1 {
+    let ensemble = classes.contains(&WireClassV1::Ensemble);
+    let named = usize::from(events) + usize::from(revisions) + usize::from(ensemble);
+    (named == classes.len() && !classes.is_empty()).then_some(ExportIncludeV1 {
         events,
         revisions,
-        // The served request grammar does not name this class.
-        ensemble: false,
+        ensemble,
     })
 }
 
