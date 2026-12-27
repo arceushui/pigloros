@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use pos_conformance::ReplayClaimV1;
 use pos_core::counterfactual_store::test_fixtures::{facts, frontier_frame};
@@ -84,6 +84,17 @@ fn inputs(fixture: &Fixture) -> PreForkInputsV1 {
     }
 }
 
+/// Run `call` on `timelines` behind the lock the Fork steps take.
+fn behind_lock<T>(
+    timelines: &mut CounterfactualTimelinesV1,
+    call: impl FnOnce(&RwLock<CounterfactualTimelinesV1>) -> T,
+) -> T {
+    let set = RwLock::new(std::mem::take(timelines));
+    let answer = call(&set);
+    *timelines = must(set.into_inner());
+    answer
+}
+
 fn fork(
     fixture: &mut Fixture,
     timelines: &mut CounterfactualTimelinesV1,
@@ -95,7 +106,10 @@ fn fork(
         entity: fixture.entity,
         record: &fixture.committed.claim,
     };
-    fork_member(&mut fixture.sources.host, timelines, claim, member, inputs)
+    let host = &mut fixture.sources.host;
+    behind_lock(timelines, |set| {
+        fork_member(host, set, claim, member, inputs)
+    })
 }
 
 fn erased(fixture: &mut Fixture, child: Option<TimelineId>) -> bool {
@@ -380,7 +394,10 @@ impl Resumable {
             record: &self.fixture.committed.claim,
         };
         let host = &mut self.fixture.sources.host;
-        resume_fork(host, timelines, claim, 0, self.at, inputs)
+        let at = self.at;
+        behind_lock(timelines, |set| {
+            resume_fork(host, set, claim, 0, at, inputs)
+        })
     }
 
     /// Resume over a set that does not hold the child yet, which it then does.

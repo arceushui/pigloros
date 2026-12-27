@@ -122,6 +122,10 @@ pub trait MemberPortsV1: Send {
     /// Check the rebuilt plan and create the Fork Timeline in one guarded step.
     fn fork_step(&mut self) -> impl Future<Output = Result<Ulid, ForkRefusalV1>> + Send;
 
+    /// The member's Fork Timeline once it exists, whether or not the step that
+    /// created it was refused.
+    fn fork_child(&self) -> Option<Ulid>;
+
     /// Whether the host's probe read also fails as unavailable.
     fn host_poisoned(&mut self) -> impl Future<Output = bool> + Send;
 
@@ -645,10 +649,13 @@ impl<'a, P: MemberPortsV1, B: BackoffV1> Run<'a, P, B> {
     }
 
     async fn create_fork(&mut self) -> Result<Ulid, Flow> {
-        let timeline = repeat(&mut *self.ports, &(), &mut self.ctl, |ports, ()| {
+        let created = repeat(&mut *self.ports, &(), &mut self.ctl, |ports, ()| {
             boxed(fork_call(ports))
         })
-        .await?;
+        .await;
+        // A refused step keeps the Fork an earlier part of it created.
+        self.ctl.timeline = self.ports.fork_child().or(self.ctl.timeline);
+        let timeline = created?;
         self.ctl.timeline = Some(timeline);
         Ok(timeline)
     }
