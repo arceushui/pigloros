@@ -997,11 +997,11 @@ class HostTests(Fixture):
                 self.assertEqual(0, tool.main(["summarize", *files[:5]]))
             chosen.write_text(summary.getvalue())
             self.assertEqual(0, tool.main(["summarize", "--ceilings", str(chosen), *files]))
-            for broken in ("{", "[]", json.dumps({"ceilings": {}})):
+            for broken in ("{", "[]", '{"ceilings": {}}', '{"ceilings": {}, "inputs": []}'):
                 chosen.write_text(broken)
                 self.assertEqual(1, tool.main(["summarize", "--ceilings", str(chosen), *files]))
             self.assertEqual(1, tool.main(["summarize", str(chosen)]))
-        self.assertEqual(4, output.getvalue().count("not a record or ceilings file"))
+        self.assertEqual(5, output.getvalue().count("not a record or ceilings file"))
         self.assertIn("row 1: passed", output.getvalue())
         judged = "judged rows: 1\nMISSING rows, not judged: 2, 3, 4, 5, 6\n"
         self.assertIn(judged, output.getvalue())
