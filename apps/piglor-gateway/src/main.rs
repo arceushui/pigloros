@@ -2358,7 +2358,8 @@ mod tests {
             ["--require-local-erasure", "127.0.0.1:0", "gateway.db"]
                 .iter()
                 .chain(rest)
-                .map(ToString::to_string)
+                .copied()
+                .map(str::to_owned)
                 .collect()
         };
         let named = parse_serve_args(&arguments(&["--resident-second-place", "/mnt/keys"]))?;

@@ -2,6 +2,7 @@
 """Run the shipped resident key script and its units under real systemd.
 
 Usage: check_resident_keys_systemd.py <piglor-gateway> <resident_drill_copy>
+<sign-conformance-report>
 
 It installs the program and creates users, mounts and credentials, so it runs
 only on a throwaway CI runner with passwordless sudo.
@@ -30,6 +31,22 @@ NOTE = "/etc/pigloros/resident-keys.credential"
 PLACE = "/mnt/drill-keys"
 SOURCE = "drill-place"
 UNIT = "piglor-gateway-resident-keys"
+UNITS = "/etc/systemd/system"
+# A public test seed, which no production host admits.
+OPERATOR_SEED = str(ROOT / "fixtures/conformance/trust/operator.seed")
+PASSPHRASE = "drill"
+ERASURE_CREDENTIALS = (
+    "pigloros.local-erasure-bundle",
+    "pigloros.local-erasure-bundle-signature",
+    "pigloros.local-erasure-signer",
+    "pigloros.release-trust",
+)
+LOCAL_PRINCIPAL = """\
+principal_id = "01JC0GATEWAYQ0CA1PR1NC1PA1"
+trust_domain = "local"
+actor_entity_ids = ["01JC0GATEWAYQ0CA1ACT0R0000"]
+operations = ["session.read", "timeline.create"]
+"""
 TYPE_IT = "Type the private recovery key (spaces don't matter): "
 TIMEOUT = 300
 
@@ -125,27 +142,32 @@ def install(gateway: str) -> None:
     root("mount", "-t", "tmpfs", "-o", "mode=0700,uid=pigloros,gid=pigloros", SOURCE, PLACE)
 
 
-def start_gateway() -> None:
+def gateway_command(*run_options: str, erasure: bool) -> list[str]:
     """The Gateway as its unit runs it, with the runtime directory."""
-    root(
+    command = [
         "systemd-run",
         "--unit=piglor-gateway",
         "--collect",
         "--service-type=exec",
+        *run_options,
         "-pUser=pigloros",
         "-pStateDirectory=pigloros",
         "-pStateDirectoryMode=0700",
         "-pRuntimeDirectory=pigloros",
         "-pRuntimeDirectoryMode=0750",
         "-pKillSignal=SIGINT",
-        "--",
-        BINARY,
-        "serve",
-        "--profile",
-        "gateway-mode-local-v1",
-        "127.0.0.1:18480",
-        DATABASE,
-    )
+    ]
+    options = []
+    if erasure:
+        for name in (*ERASURE_CREDENTIALS, "pigloros.resident-keys"):
+            command.append(f"-pLoadCredentialEncrypted={name}:{CREDENTIALS}/{name}.cred")
+        options.append("--require-local-erasure")
+    serve = ["serve", "--profile", "gateway-mode-local-v1", "127.0.0.1:18480", DATABASE]
+    return [*command, "--", BINARY, *serve, *options]
+
+
+def start_gateway(*, erasure: bool) -> None:
+    root(*gateway_command(erasure=erasure))
     probe = "exec 3<>/dev/tcp/127.0.0.1/18480"
     for _ in range(120):
         if subprocess.run(["bash", "-c", probe], capture_output=True).returncode == 0:
@@ -158,14 +180,83 @@ def stop_gateway() -> None:
     root("systemctl", "stop", "piglor-gateway.service")
 
 
-def give_an_erasure_identity() -> None:
-    """What provision-local-erasure writes, without its trust state."""
-    insert = (
-        "import os, sqlite3; store = sqlite3.connect('" + DATABASE + "'); "
-        "store.execute('INSERT INTO erasure_store_identity (singleton, identity) VALUES (1, ?)', "
-        "(os.urandom(32),)); store.commit()"
+def passphrase(_output: str) -> bytes:
+    # The prompt comes before the terminal stops echoing.
+    time.sleep(0.5)
+    return f"{PASSPHRASE}\n".encode()
+
+
+def credential(name: str, source: str) -> None:
+    target = f"{CREDENTIALS}/{name}.cred"
+    root("systemd-creds", "encrypt", f"--name={name}", "--with-key=host", source, target)
+
+
+def set_up_local_erasure(signer_tool: str, work: str) -> None:
+    """Gives the database an erasure identity as an operator does, with the
+    shipped units, and leaves the credentials that serving under it needs.
+    """
+
+    def tool(*arguments: str) -> str:
+        return run(signer_tool, *arguments, capture_output=True, text=True).stdout.split()[-1]
+
+    bundle_key = f"{work}/bundle.pem"
+    code, output = at_terminal(
+        [signer_tool, "generate-key", "--out", bundle_key],
+        [("New passphrase: ", passphrase), ("Repeat the new passphrase: ", passphrase)],
     )
-    root("-u", "pigloros", "python3", "-I", "-c", insert)
+    check(code == 0, "generate-key failed")
+    bundle_root = output.split("public-key ")[1].split()[0]
+    genesis = f"{work}/genesis.tps1"
+    valid_through = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 30 * 86400))
+    genesis_digest = tool(
+        "trust-snapshot",
+        *("--operator-key", OPERATOR_SEED),
+        *("--bundle-root", f"erasure-bundle/local={bundle_root}"),
+        *("--policy-id", "pigloros-local", "--epoch", "1"),
+        *("--valid-through", valid_through, "--out", genesis),
+    )
+    anchor = (
+        'policy_id = "pigloros-local"\n'
+        f'operator_public_key = "{tool("public-key", "--key", OPERATOR_SEED)}"\n'
+        f'genesis_digest = "{genesis_digest}"\n'
+        'deployment_scope = "local"\n'
+    )
+    root("mkdir", "-p", "-m", "0700", CREDENTIALS)
+    for name, content in (
+        ("pigloros.release-trust", anchor.encode()),
+        ("pigloros.local-erasure-signer", os.urandom(32)),
+        ("pigloros.local-principal", LOCAL_PRINCIPAL.encode()),
+    ):
+        source = pathlib.Path(work, name)
+        source.write_bytes(content)
+        credential(name, str(source))
+
+    state_file = f"{STATE}/trust-policy-genesis.tps1"
+    root("install", "-m", "0600", "-o", "pigloros", "-g", "pigloros", genesis, state_file)
+    provisioning = [
+        f"piglor-gateway-{step}-provision.service"
+        for step in ("trust-state", "local-principal", "local-erasure")
+    ]
+    for unit in provisioning:
+        root("install", "-m", "0644", str(ROOT / "deploy/systemd" / unit), f"{UNITS}/{unit}")
+    root("systemctl", "daemon-reload")
+    for unit in provisioning:
+        root("systemctl", "start", unit)
+
+    bundle, signature = f"{work}/bundle.elb1", f"{work}/bundle.elb1s"
+    written = f"{STATE}/local-erasure-bundle.elb1"
+    root("install", "-m", "0600", "-o", str(os.getuid()), written, bundle)
+    code, _ = at_terminal(
+        [
+            signer_tool,
+            "sign-erasure-bundle",
+            *("--bundle", bundle, "--key", bundle_key, "--out", signature),
+        ],
+        [("Passphrase: ", passphrase)],
+    )
+    check(code == 0, "sign-erasure-bundle failed")
+    credential("pigloros.local-erasure-bundle", bundle)
+    credential("pigloros.local-erasure-bundle-signature", signature)
 
 
 def seal_copy(sealer: str) -> None:
@@ -221,8 +312,9 @@ def check_note() -> None:
     check(root("cat", NOTE, capture_output=True, text=True).stdout == "host\n", "wrong note")
 
 
-def switching_on() -> None:
-    start_gateway()
+def switching_on(signer_tool: str, work: str) -> None:
+    # A first serve binds the database, which provisioning needs.
+    start_gateway(erasure=False)
     stop_gateway()
     check("all of /" in keys("show-second-place", DATABASE, "/", code=1), "/ was taken")
     check("can't reach" in keys("show-second-place", DATABASE, "//home", code=1), "/home was taken")
@@ -232,7 +324,7 @@ def switching_on() -> None:
     check("the database has no erasure identity" in refused, "no reason for the refusal")
     check(not any(map(exists, (KEY_FILE, FINAL, NEW, OLD, NOTE))), "a refusal left something")
 
-    give_an_erasure_identity()
+    set_up_local_erasure(signer_tool, work)
     keys("switch-on", DATABASE)
     check(exists(KEY_FILE) and exists(FINAL), "no key file or credential")
     check(not exists(NEW) and not exists(OLD), "a temporary credential is left")
@@ -291,10 +383,22 @@ def one_command_at_a_time() -> None:
 
 
 def while_the_town_runs() -> None:
-    start_gateway()
+    refused = subprocess.run(
+        ["sudo", *gateway_command("--wait", "--pipe", erasure=False)],
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT,
+    )
+    check(refused.returncode != 0, "a serve without Local erasure ran")
+    reason = "serves only with --require-local-erasure"
+    check(reason in refused.stdout + refused.stderr, "no reason for the refused serve")
+
+    start_gateway(erasure=True)
     status = keys("status")
-    check("The key file was read." in status, "status didn't read the key file")
+    running = "The key file is in use. The status that the Gateway wrote at "
+    check(running in status, "status didn't read what the Gateway wrote")
     check("Credential binding: not bound" in status, "status lacks the binding")
+    check("New erasure requests: accepted" in status, "status lacks the erasure state")
     refused = keys("start-again-without-old-file", DATABASE, code=1)
     check("Stop the Gateway first" in refused, "a running Gateway wasn't refused")
     check(not exists(NEW), "a credential was made while the Gateway ran")
@@ -331,6 +435,10 @@ def backing_up(gateway: str, sealer: str, work: str) -> str:
     started = keys("start-again", DATABASE)
     check("a new key file under the same file key." in started, "not started again")
     check(line_after(started, "Checking key: ") == checking_key, "the checking key changed")
+    # The next serve notes the new file in the database. A restore of its copy
+    # without a receipt is refused while the database notes another file last.
+    start_gateway(erasure=True)
+    stop_gateway()
     return private_key
 
 
@@ -445,12 +553,14 @@ def starting_again_without_a_credential(public_file: str) -> None:
 
 
 def main() -> None:
-    gateway, sealer = (str(pathlib.Path(argument).resolve()) for argument in sys.argv[1:3])
+    gateway, sealer, signer_tool = (
+        str(pathlib.Path(argument).resolve()) for argument in sys.argv[1:4]
+    )
     install(gateway)
     with tempfile.TemporaryDirectory() as work:
         private_key = ""
         try:
-            switching_on()
+            switching_on(signer_tool, work)
             stopped_before_step_3()
             one_command_at_a_time()
             while_the_town_runs()
