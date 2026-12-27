@@ -82,7 +82,7 @@ const TICK: Duration = Duration::from_millis(20);
 
 /// Wait until `$met` holds, for at most a minute.
 macro_rules! eventually {
-    ($what:literal, $met:expr) => {{
+    ($what:literal, $met:expr_2021) => {{
         let deadline = Instant::now() + Duration::from_mins(1);
         while !$met {
             if Instant::now() > deadline {

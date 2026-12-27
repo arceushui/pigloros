@@ -592,7 +592,10 @@ fn the_resident_key_notes_and_start_reach_the_store_and_a_busy_hold_refuses() ->
         authority().serving_append_permit()?,
         AppendDedupScope::from_keyed_hash([6; 32]),
     );
-    assert!(matches!(ending, Err(CoreError::Storage(_))));
+    assert!(matches!(
+        ending,
+        Err(CoreError::ErasureContainmentUnavailable)
+    ));
 
     view.apply_resident_start(&ResidentStartActionsV1 {
         holder,
