@@ -119,6 +119,8 @@ pub use authorization::{
     LocalAuthenticationAdapter, PendingAuthorityDenial, RecordedAuthorityDenial,
     MAX_DENIAL_RECORDS_PER_MINUTE, MAX_DENIAL_RECORDS_PER_PRINCIPAL_PER_MINUTE,
 };
+#[cfg(test)]
+pub use http::PROTECTED_ROUTES;
 pub use http::{router, router_for_addr, spectator_router, AppState};
 pub use ledger_config::{LedgerConfig, LedgerGateway, LedgerWriteMode};
 pub use operation::{GatewayOperationPermitV1, OperationAuthority, OperationSpecV1};
