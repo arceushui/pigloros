@@ -54,14 +54,20 @@ mod provider_case_manifest;
 mod provider_conformance;
 mod provider_contract;
 pub mod recorded_replay;
+mod release_table;
 mod report_attestation;
 pub mod run_evidence_archive;
 mod sandbox_provider_contract;
+// Public module reachability keeps the crate-only helpers here compatible with
+// both `unreachable_pub` and Clippy's `redundant_pub_crate` lint.
+#[doc(hidden)]
+pub mod shared_primitives;
 mod trust_policy_snapshot;
 pub mod verification_execution;
 mod verification_preflight;
 mod verification_request;
 include!("wire_syntax.rs");
+include!("bounded_syntax.rs");
 include!("governance_codec.rs");
 #[cfg(feature = "draft-fixtures")]
 include!(concat!(env!("OUT_DIR"), "/draft_authority.rs"));
@@ -79,18 +85,6 @@ include!(concat!(env!("OUT_DIR"), "/draft_authority.rs"));
 pub const DRAFT_TRUST_POLICY_OPERATOR_KEY_V1: [u8; 32] = DRAFT_AUTHORITY_PUBLIC_KEY_BYTES;
 
 pub(crate) const MAX_PROVIDER_ENTRIES: usize = 4096;
-
-pub(crate) fn strictly_ordered<T: Ord>(values: &[T]) -> bool {
-    values.windows(2).all(|pair| pair[0] < pair[1])
-}
-
-pub(crate) fn domain_digest(domain: &[u8], value: &[u8]) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(domain);
-    hasher.update(&[0]);
-    hasher.update(value);
-    *hasher.finalize().as_bytes()
-}
 
 #[cfg(feature = "draft-fixtures")]
 pub use bundle_contract::{
@@ -214,11 +208,11 @@ pub use plugin_trust_bridge::{
 };
 pub use profile_contract::{
     AllowedDivergenceV1, CapabilityPolicyV1, ConformanceContractError, ConformanceProfileV1,
-    DeterministicBudgetV1, EvaluatorHardCapsV1, EvaluatorOutputCapabilityV1, EvaluatorProtocolV1,
-    EvaluatorRequestV1, FixtureContractTransitionV1, FixtureDescriptorV1, FixtureProvenanceV1,
+    EvaluatorHardCapsV1, EvaluatorOutputCapabilityV1, EvaluatorProtocolV1, EvaluatorRequestV1,
+    FixtureContractTransitionV1, FixtureDescriptorV1, FixtureProvenanceV1,
     IndependenceRequirementsV1, NamespacedFailureV1, OperationalSafetyV1, ProfileLifecycleV1,
     SandboxRequirementV1, StrictOracleKindV1, StrictOracleV1, SubjectAdapterKindV1,
-    CONFORMANCE_PROFILE_MAGIC_V1, DETERMINISTIC_BUDGET_HARD_CAPS_V1, EVALUATOR_REQUEST_MAGIC_V1,
+    CONFORMANCE_PROFILE_MAGIC_V1, EVALUATOR_REQUEST_MAGIC_V1,
 };
 pub use provider_adapter_plan::{
     AdapterPlan, HOLD_PER_ATTEMPT_MS, MEMORY_CEILING_BYTES, OUTPUT_CEILING_BYTES, OVERSHOOT,
@@ -237,6 +231,12 @@ pub use provider_contract::{
     ProviderContractErrorV1, ProviderFamilySchemaV1, FIXTURE_PROVIDER_PACKAGE_MAGIC_V1,
     FIXTURE_PROVIDER_REGISTRY_MAGIC_V1, FIXTURE_PROVIDER_REGISTRY_MEMBER_PATH_V1,
     MAX_PROVIDER_ARTIFACT_BYTES_V1,
+};
+pub use release_table::{
+    load_release_table_v1, release_table_epf1_v1, ReleaseTableErrorV1, ReleaseTupleV1,
+    MAX_RELEASE_TABLE_FILE_BYTES_V1, MAX_RELEASE_TABLE_MANIFEST_BYTES_V1, RELEASE_DOSSIER_BLOCK_V1,
+    RELEASE_TABLE_DIR_ENV_V1, RELEASE_TABLE_MANIFEST_V1, RELEASE_TABLE_SIGNING_KEY_ID_V1,
+    RELEASE_TABLE_SIGNING_ROOT_VERSION_V1,
 };
 pub use report_attestation::{
     sign_report_attestation_v1, verify_report_attestation_v1, BoundSubjectV1,
@@ -263,6 +263,11 @@ pub use sandbox_provider_contract::{
     MAX_SANDBOX_PROVIDER_ENTRIES_V1, MAX_SANDBOX_SYSCALL_NAMES_V1, SANDBOX_PAYLOAD_CHUNK_BYTES_V1,
     SANDBOX_RELEASE_TIMEOUT_SECONDS_V1,
 };
+pub use shared_primitives::{
+    decode_hex_digest, DeterministicBudgetV1, ReproducibilityClassV1, UnknownEdgePolicyV1,
+    DETERMINISTIC_BUDGET_HARD_CAPS_V1,
+};
+use shared_primitives::{domain_digest, strictly_ordered};
 pub use trust_policy_snapshot::{
     MinimumArtifactVersionV1, TrustPolicyRootV1, TrustPolicySnapshotAuthenticationErrorV1,
     TrustPolicySnapshotContractErrorV1, TrustPolicySnapshotV1, MAX_TRUST_POLICY_SNAPSHOT_BYTES_V1,
@@ -345,20 +350,6 @@ pub fn schema_id_for_event_type(event_type: &str) -> u32 {
             u32::from_be_bytes(digest.as_bytes()[..4].try_into().unwrap_or([0; 4])).max(1)
         }
     }
-}
-
-/// The reproducibility claim made by a proof artifact.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReproducibilityClassV1 {
-    /// Fold committed history without executing Drivers.
-    RecordedReplay,
-    /// Recompute from the complete frozen input closure.
-    ProfileRecomputation,
-    /// Compare two named profiles against one expected fixture.
-    CrossProfileConformance,
-    /// A live run with no deterministic-future claim.
-    LiveUnverified,
 }
 
 /// The replay claim that survives the available evidence and erasure state.
@@ -1205,13 +1196,6 @@ pub struct InvalidArtifactV1 {
     pub producer: DependencyNodeV1,
     pub prior_generation: u64,
     pub reason: SuffixInvalidationReasonV1,
-}
-
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UnknownEdgePolicyV1 {
-    Reject = 0,
-    FullSuffixFromCut = 1,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -6459,35 +6443,6 @@ pub enum EvidenceError {
 pub fn hex_digest(bytes: &[u8; 32]) -> String {
     let hash = Hash::from_bytes(*bytes);
     hash.to_hex().to_string()
-}
-
-/// Decode a fixed-width hexadecimal 256-bit digest.
-///
-/// Digest fields in the CPF1 and CFB1 wire representations use exactly 64
-/// lowercase hexadecimal characters.
-#[must_use]
-pub fn decode_hex_digest(value: &str) -> Option<[u8; 32]> {
-    let encoded = value.as_bytes();
-    if encoded.len() != 64
-        || !encoded
-            .iter()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return None;
-    }
-    let mut digest = [0_u8; 32];
-    for (index, pair) in encoded.chunks_exact(2).enumerate() {
-        digest[index] = (lowercase_hex_nibble(pair[0]) << 4) | lowercase_hex_nibble(pair[1]);
-    }
-    Some(digest)
-}
-
-const fn lowercase_hex_nibble(byte: u8) -> u8 {
-    if byte.is_ascii_digit() {
-        byte - b'0'
-    } else {
-        byte - b'a' + 10
-    }
 }
 
 #[cfg(test)]
