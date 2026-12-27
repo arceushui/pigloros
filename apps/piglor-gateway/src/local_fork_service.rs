@@ -1881,6 +1881,36 @@ pub mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn an_allowed_registration_composes_over_the_fork_admission_host() -> TestResult {
+        use crate::installed_profiles::tests::{Deployment, Row, LOCAL};
+
+        let deployment = Deployment::provisioned(LOCAL).map_err(|error| error.to_string())?;
+        pos_runtime::install_test_host_execution_profile_v1(
+            "live-local-v1",
+            LOCAL,
+            deployment.bytes(Row::LiveLocal).to_vec(),
+        );
+        let tuples = deployment.tuples(&Row::ALL);
+        let (world, _) = provisioned_world(&[])?;
+        let host = crate::mode_profile::test_attach_host(open_closed_host(&world)?, &test_mode());
+        let install = |gateway: Gateway| {
+            gateway.with_table_profiles(&tuples, &deployment.path(), LOCAL, None)
+        };
+        let (gateway, coordinator) = open_with_credentials(
+            host,
+            current_peer_managed()?,
+            None,
+            &test_mode(),
+            (PositiveRegistrationV1::Allowed, install),
+        )?;
+        assert!(gateway.registration_active());
+        assert!(gateway.world_composed());
+        drop(coordinator);
+        gateway.shutdown().await?;
+        Ok(())
+    }
+
     fn open_closed_host(world: &World) -> TestResult<ErasureExecutionHostV1> {
         Ok(crate::startup::open_recovered_erasure_host(
             pos_store::StoreConfig::Sqlite {

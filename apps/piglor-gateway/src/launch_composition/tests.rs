@@ -327,7 +327,12 @@ async fn a_world_catalogue_never_changes_registration_active() -> TestResult {
     assert!(!release.registration_active());
 
     // A body list past its bound refuses the registration itself.
-    let gate = reopened(&tempfile::tempdir()?)?.containment_gate();
+    let gate = ErasureExecutionHostV1::open_verified_empty(
+        StoreConfig::Memory,
+        pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
+    )
+    .map_err(|error| format!("{error:?}"))?
+    .containment_gate();
     let unresolved = release.clone().with_launch_registration(
         Ok(()),
         std::iter::repeat(EntityId::new()),

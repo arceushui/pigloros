@@ -15,11 +15,11 @@ implementations establish minimized `AuthenticatedPrincipalResultV1` evidence, a
 and revocation state. A host without a provisioned Local Principal answers every protected
 operation `401 unauthenticated`. Scenario Rooms, Preferences, OptionSpecs, Decision Previews,
 consent revocation, and erasure are served. Fresh creation needs an installed execution profile
-with an active live registration; the release composition currently registers no live action
-entry, so it fails closed: a fresh `createDecisionPreview` returns `409 incompatible-profile`,
-while exact retries and reads of existing previews remain available. It installs no World
-catalogue either, so an authorized, well-formed `submitSimulatedAction` returns
-`409 incompatible-profile`. When configured, the loopback router also registers
+with an active live registration, which `serve` attempts only with
+[`--allow-positive-registration`](#positive-registration); the shipped units do not pass it. Without
+it a fresh `createDecisionPreview` and an authorized, well-formed `submitSimulatedAction` return
+`409 incompatible-profile`, while exact retries and reads of existing previews remain available.
+When configured, the loopback router also registers
 the OwnTracks ingress route, which uses its paired enrollment credential instead of the Local
 Principal. The Gateway v1 contract labels each operation as served or draft. The non-loopback
 listener exposes the spectator surface: `GET /`, `/health`, `/ledger` and `/v1/ledger`.
@@ -442,8 +442,8 @@ reads it on every fresh request and needs no restart.
 
 #### Installed execution profiles
 
-At start, `serve` installs the `replay-v1` and `deterministic-*` EPF1 of its mode's deployment scope
-from the release table, against the TPS1 of `/var/lib/pigloros/trust-state.db` under the table's
+At start, `serve` installs the `live-*`, `replay-v1` and `deterministic-*` EPF1 of its mode's
+deployment scope from the release table, against the TPS1 of `/var/lib/pigloros/trust-state.db` under the table's
 anchor for that scope. It opens the store once and writes no successor TPS1; an Air-Gapped
 installation may advance the UTC high-water mark. A build without a
 [release table input](#release-execution-profile-table) has an empty table, installs nothing and
@@ -460,8 +460,34 @@ Each fresh `createDecisionPreview` checks the requested tuple and the scope's li
 read of the current TPS1, without writing to the store. A revocation, an expired TPS1, a clock
 behind the Air-Gapped mark or an unreadable store therefore answers `409 incompatible-profile` from
 the next request on; exact retries never run the check. No Decision Preview is served under
-`replay-v1`, and a `deterministic-*` profile stays `409 incompatible-profile` while no composition
-registers the live Gateway action entry, which none does yet.
+`replay-v1`, and a `live-*` or `deterministic-*` profile stays `409 incompatible-profile` unless
+[positive registration](#positive-registration) is active.
+
+#### Positive registration
+
+`serve --allow-positive-registration` is off by default, and the shipped units keep it off. Without
+it nothing is registered. The operator turns it on for preliminary and measurement runs, turns it
+off again afterwards, and leaves it on only once the release is activated. To turn it on, add the
+option to the `ExecStart` of a drop-in for the serve unit; a host with the
+[Local erasure drop-in](#serving-with-the-local-erasure-authority) adds it to that command.
+
+The option grants nothing by itself. At start, `serve` registers only where the mode's `live-*`
+profile is installed, which needs a release table that holds it and a current TPS1 under the
+table's anchor. It then registers, under that profile:
+
+- the reviewed Gateway action entry, `gateway-world-actions`, which serves `submitAction` and is
+  what a fresh Decision Preview requires; and
+- the World catalogue, which serves `submitSimulatedAction`.
+
+Both are configured with the recorded [world bodies](#world-bodies). A refusal never stops `serve`:
+everything else is served as before, and standard error says whether registration is active and
+whether a World catalogue is composed, with the cause. An Air-Gapped Gateway registers nothing yet,
+because no startup check verifies the bundle closure its live profile needs.
+
+Each fresh Decision Preview still reads the current TPS1, so revoking the live profile stops
+previews without a restart. A simulated action does not read it: after a revocation the World
+catalogue serves actions on already committed previews until the next restart. `--owner-store`
+refuses the option.
 
 #### First provisioning
 

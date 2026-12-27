@@ -1,9 +1,9 @@
 //! The installed execution profiles of one Gateway.
 //!
 //! Composition opens the bound scope's deployment trust state once and installs
-//! in it each tuple of the release table for that scope. Every fresh request then checks its tuple and the scope's live tuple
-//! against one read of the current trust policy, so a successor TPS1 takes
-//! effect without a restart.
+//! in it each tuple of the release table for that scope. Every fresh request
+//! then checks its tuple and the scope's live tuple against one read of the
+//! current trust policy, so a successor TPS1 takes effect without a restart.
 
 use std::{
     io,
