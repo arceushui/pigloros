@@ -1,0 +1,32 @@
+{
+  "format_version": 1,
+  "client_version": "stand-in-1",
+  "gateway_release": "0.1.0",
+  "operations": [
+    "session.read",
+    "scenario-room.create",
+    "scenario-room.read"
+  ],
+  "consents": [
+    {
+      "purpose": "operation",
+      "data_categories": [
+        "scenario-room"
+      ],
+      "export_permitted": false,
+      "fork_permitted": false
+    }
+  ],
+  "files": [
+    {
+      "path": "index.html",
+      "size": 350,
+      "blake3": "6a12fc38bbab7ed8911c07d0b10f20c33d9b96528873772d4e83927177c8933a"
+    },
+    {
+      "path": "app.js",
+      "size": 1806,
+      "blake3": "15099c2510838498aeb7e0843cdb3829cd1171425c665e0840c686915ad766f8"
+    }
+  ]
+}
