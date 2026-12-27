@@ -122,6 +122,19 @@ fn a_location_admission_is_refused_after_a_second_writers_commit() -> TestResult
 }
 
 #[test]
+fn a_location_head_is_refused_after_a_second_writers_commit() -> TestResult {
+    let mut world = World::new()?;
+    let timeline = world.owned_timeline(EntityId::new())?;
+    Connection::open(&world.path)?.execute_batch(UNRELATED_CHANGE)?;
+
+    // Asked about someone else: the stale handle is refused before the owner.
+    assert!(refused(
+        world.store.location_writer_head(timeline, EntityId::new())
+    ));
+    Ok(())
+}
+
+#[test]
 fn a_cell_admission_is_refused_after_a_second_writers_commit() -> TestResult {
     let mut world = World::new()?;
     let entity = EntityId::new();

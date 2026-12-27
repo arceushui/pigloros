@@ -836,7 +836,7 @@ impl ExecutorStore {
                 consent_read::core_error,
             ),
             #[cfg(test)]
-            Self::Generic(store) => store.logical_head(timeline),
+            Self::Generic(_) => Err(CoreError::GeographicAdmissionUnavailable),
             #[cfg(test)]
             Self::Gateway(store) => store.location_writer_head(timeline, subject),
         }
@@ -3760,6 +3760,26 @@ mod read_page_coverage_tests {
             ));
             drop(executor);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_owntracks_test_store_answers_the_protected_head(
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let mut store = MemoryStore::new();
+        store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+        let timeline = store.create_timeline("owntracks-protected-head")?;
+        let executor = StoreExecutor::new_with_owntracks_ingress(
+            store,
+            [0; 32],
+            crate::serving_permit(&ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared)),
+        );
+
+        assert!(matches!(
+            executor.protected_logical_head(timeline.id()).await,
+            Ok(head) if head == Seq::ZERO
+        ));
+        drop(executor);
         Ok(())
     }
 

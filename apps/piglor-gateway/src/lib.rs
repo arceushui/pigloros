@@ -1449,6 +1449,16 @@ mod coverage_tests {
                 pos_core::CoreError::GeographicAdmissionUnavailable
             ))
         ));
+        let head = gateway
+            .store
+            .location_writer_head(pos_core::TimelineId::new(), EntityId::new())
+            .await;
+        assert!(matches!(
+            head,
+            Err(super::executor::StoreExecutorError::Store(
+                pos_core::CoreError::GeographicAdmissionUnavailable
+            ))
+        ));
         drop(gateway);
     }
 }

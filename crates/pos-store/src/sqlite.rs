@@ -5518,6 +5518,9 @@ impl GeoLocationAdmissionStore for SqliteStore {
         timeline: TimelineId,
         subject: EntityId,
     ) -> Result<Seq, CoreError> {
+        // A handle another writer has passed may hold a stale binding, so it
+        // says nothing about the owner.
+        self.validate_erasure_inventory_data_version()?;
         self.timeline_owner(timeline)
             .and_then(|owner| require_subject_owns_timeline(owner, subject))?;
         self.with_geographic_fence(timeline, |store| store.logical_head_unchecked(timeline))
