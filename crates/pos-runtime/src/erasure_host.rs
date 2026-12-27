@@ -15371,6 +15371,22 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stale_sender_learns_nothing_of_admissions() -> LendingResultV1 {
+        let mut host = lending_host(false)?;
+        bind_local(&mut host, RefusingPreparationV1 { subject: None });
+        let mut sender = host.command_sender()?;
+        sender.generation = ErasureReferenceV1::from_digest([9; 32]);
+        assert_eq!(
+            sender.local_erasure_admission(),
+            Err(LocalErasureSubmitErrorV1::Host(
+                ErasureHostErrorV1::StaleGeneration
+            ))
+        );
+        Ok(())
+    }
+
     #[test]
     fn a_host_poisoned_by_a_failing_command_refuses_the_lending() -> LendingResultV1 {
         let store = fault_store(FaultModeV1::BeginProtectedEffect);

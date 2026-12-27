@@ -2896,6 +2896,38 @@ pub mod tests {
         }
     }
 
+    /// A Ledger source that can't be read refuses the serve before the socket
+    /// is bound.
+    #[tokio::test]
+    async fn serve_refuses_a_ledger_source_that_cannot_be_read() -> TestResult {
+        let world = unprovisioned_world()?;
+        let credentials = protected_credential_directory(world.runtime.path())?;
+        protected_credentials(&credentials, [7; 32], [8; 32])?;
+        bind_world(&world)?;
+        provision_local_fork_admission_authority(world.path()?, &credentials)?;
+        install_profile(&credentials, &profile_bytes(&[7])?)?;
+        let ledger = world.runtime.path().join("no-ledger");
+        let refused = serve_managed_local_fork_admission(
+            ManagedLocalForkAdmissionV1 {
+                sqlite_path: world.path()?,
+                credential_directory: &credentials,
+                profile: GatewayModeProfileIdV1::Local,
+                composition: fork_composition(&world.socket),
+                owntracks_owner_key: None,
+                ledger: LedgerConfig::new(Some(ledger), false),
+                local_erasure_trust_state: None,
+                resident_second_place: None,
+            },
+            async {},
+        )
+        .await
+        .err()
+        .ok_or("served without its ledger")?;
+        assert!(refused.is::<piglor_ledger::LedgerError>(), "{refused}");
+        assert!(!world.socket.exists());
+        Ok(())
+    }
+
     /// The managed serve sequence of `main` with `--require-local-erasure`,
     /// on the test world's paths.
     async fn serve_with_local_erasure_for_test(
