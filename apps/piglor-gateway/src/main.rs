@@ -54,8 +54,8 @@ use piglor_gateway::resident_keys::status_file::{RESIDENT_BINDING_NOTE, RESIDENT
 use piglor_gateway::resident_keys::terminal::ResidentTtyV1;
 #[cfg(target_os = "linux")]
 use piglor_gateway::resident_keys::{
-    ResidentCommandErrorV1, ResidentHostV1, ResidentKeyCommandV1, ResidentOutcomeV1,
-    RESIDENT_STATE_DIRECTORY,
+    ResidentCommandErrorV1, ResidentHostCommandV1, ResidentHostV1, ResidentKeyCommandV1,
+    ResidentOutcomeV1, ResidentRestoreCommandV1, RESIDENT_STATE_DIRECTORY,
 };
 #[cfg(target_os = "linux")]
 use piglor_gateway::startup::bind_with_counterfactual_worker;
@@ -357,16 +357,39 @@ fn run_resident_key_command(
     credential_directory: Option<OsString>,
 ) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
     match command {
-        ResidentKeyCommandV1::Host(command) => on_resident_host(
-            command.credential_directory(),
-            credential_directory,
-            |host| command.execute(host, WallTime::now()),
-        ),
+        ResidentKeyCommandV1::Host(command) => {
+            run_resident_host_command(command, credential_directory)
+        }
         ResidentKeyCommandV1::Offline(command) => {
             let mut terminal =
                 ResidentTtyV1::new(std::io::stdin().as_fd(), std::io::stdout().as_fd());
             command.execute(terminal.as_mut())
         }
+    }
+}
+
+/// Gives a command of a host its unit's credential directory and what it runs
+/// with: restoring also needs the terminal.
+#[cfg(target_os = "linux")]
+fn run_resident_host_command(
+    command: &ResidentHostCommandV1,
+    credential_directory: Option<OsString>,
+) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
+    match command {
+        ResidentHostCommandV1::Stopped(command) => on_resident_host(
+            command.credential_directory(),
+            credential_directory,
+            |host| command.execute(host, WallTime::now()),
+        ),
+        ResidentHostCommandV1::Restore(command) => on_resident_host(
+            ResidentRestoreCommandV1::CREDENTIAL_DIRECTORY,
+            credential_directory,
+            |host| {
+                let mut terminal =
+                    ResidentTtyV1::new(std::io::stdin().as_fd(), std::io::stdout().as_fd());
+                command.execute(host, terminal.as_mut(), WallTime::now())
+            },
+        ),
     }
 }
 
@@ -2105,6 +2128,22 @@ mod tests {
         assert_eq!(
             run(&["status"], Some(status)),
             words(ResidentCommandErrorV1::NoCredential)
+        );
+        let restore_unit = ResidentRestoreCommandV1::CREDENTIAL_DIRECTORY;
+        let checking_key = pos_crypto::resident::text::ResidentSignerTextV1 {
+            holder: pos_core::ResidentHolderV1::Gateway,
+            checking_key: pos_crypto::resident::keys::ResidentSigningSeedV1::from_bytes([3; 32])
+                .checking_key(),
+        }
+        .to_text();
+        let restore = ["restore", "/db", "/place", &checking_key, "none"];
+        assert_eq!(
+            run(&restore, Some(status)),
+            words(ResidentCommandErrorV1::WrongUnit)
+        );
+        assert_eq!(
+            run(&restore, Some(restore_unit)),
+            words(ResidentCommandErrorV1::NoNewCredential)
         );
         // Refused for want of a terminal or, run on one, for its path.
         let offline = run(&["make-recovery-key", "/absent/key"], None);

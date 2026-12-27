@@ -16,13 +16,13 @@ use zeroize::Zeroizing;
 
 use super::*;
 use crate::resident_keys::terminal::ResidentTerminalV1;
-use crate::resident_keys::{ResidentKeyCommandV1, ResidentOfflineCommandV1};
+use crate::resident_keys::{ResidentHostCommandV1, ResidentKeyCommandV1, ResidentOfflineCommandV1};
 
 const TYPE_IT: &str = "Type the private recovery key (spaces don't matter): ";
 const PRESS_ENTER: &str = "Press Enter when you have written it down. ";
 
 /// What the operator types at a prompt.
-enum Typed {
+pub(super) enum Typed {
     Line(String),
     /// The private key that was shown, as it was shown.
     Shown,
@@ -31,8 +31,8 @@ enum Typed {
 }
 
 /// A terminal that keeps what it shows and types what a test says.
-struct Script {
-    shown: Vec<String>,
+pub(super) struct Script {
+    pub(super) shown: Vec<String>,
     typed: VecDeque<Typed>,
     broken: bool,
     /// How many texts are shown before the terminal is gone.
@@ -40,7 +40,7 @@ struct Script {
 }
 
 impl Script {
-    fn new(typed: impl IntoIterator<Item = Typed>) -> Self {
+    pub(super) fn new(typed: impl IntoIterator<Item = Typed>) -> Self {
         Self {
             shown: Vec::new(),
             typed: typed.into_iter().collect(),
@@ -364,7 +364,9 @@ fn offline_arguments_are_checked_before_anything_is_touched() -> TestResult {
     );
     assert_eq!(
         parse(&["status"])?,
-        ResidentKeyCommandV1::Host(ResidentStoppedCommandV1::Status)
+        ResidentKeyCommandV1::Host(ResidentHostCommandV1::Stopped(
+            ResidentStoppedCommandV1::Status
+        ))
     );
     Ok(())
 }
@@ -390,7 +392,7 @@ fn an_offline_command_needs_a_terminal() -> TestResult {
             .ok_or("ran without a terminal")?;
         assert_eq!(
             refused.to_string(),
-            "This command needs a terminal for its input and output. Run it in a terminal on the offline machine."
+            "This command needs a terminal for its input and output. Run it at a terminal."
         );
         assert_eq!(refused.exit_code(), 1);
     }

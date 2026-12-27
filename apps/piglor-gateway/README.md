@@ -710,9 +710,16 @@ command fails; the unit's journal holds the reason. Run `umask 077` in this shel
    mv /var/lib/pigloros/local-erasure-bundle.elb1 /root/
    ```
 
-6. **Resident keys.** They are switched on here, once the erasure bundle is installed, with
-   `switch-on`, one of the [resident key commands](#resident-key-commands). No unit for it is
-   shipped yet, so there is nothing to run now.
+6. **Resident keys.** Switch them on, once the erasure bundle is installed, with the shipped
+   script, which runs `switch-on`, one of the [resident key commands](#resident-key-commands):
+
+   ```bash
+   install -m 0755 piglor-gateway-resident-keys.sh /usr/local/sbin/piglor-gateway-resident-keys
+   piglor-gateway-resident-keys switch-on /var/lib/pigloros/gateway.db
+   ```
+
+   [The operator's guide](../../docs/resident-keys-operator-guide.md#switching-keys-on) says what
+   it writes and what to keep. The running Gateway doesn't read the key file yet.
 
 ### Serve
 
@@ -790,7 +797,8 @@ Detach the disk. To take the ELB1 off the host, mount it without `ro`
 ## Resident key commands
 
 `piglor-gateway resident-keys <command>` works on the resident key file
-`/var/lib/pigloros/resident-keys.v1`; run without a command it lists them. Paths are absolute.
+`/var/lib/pigloros/resident-keys.v1`; run without a command it lists them. Paths are absolute. How
+to use them is in [the operator's guide](../../docs/resident-keys-operator-guide.md).
 
 | Command | What it does |
 |---|---|
@@ -801,28 +809,32 @@ Detach the disk. To take the ELB1 off the host, mount it without `ro`
 | `add-second-place <database> <second-place> <source> <mount-point>` | sets up another directory, or a new disk |
 | `enter-check-code <database> <check-code>` | proves the copy |
 | `change-recovery-key <database> <recovery-public-key>` | seals later copies to another key |
+| `confirm-database <database> [<unknown-keys>]` | destroys the handed-out keys that the database doesn't know |
+| `start-again <database> [<unknown-keys>]` | writes a new key file that keeps the assigned keys of the present one |
+| `start-again-without-old-file <database> [<recovery-public-key>] [unreadable]` | writes a new key file under a new file key |
+| `restore <database> <second-place> <checking-key> <receipt\|none> [<kept-out-keys>\|unreadable]` | writes the key file from the copy at the second place |
 | `make-recovery-key <public-key-file>` | on an offline machine: makes a key pair and shows the private key once |
 | `open-copy <copy-file> <checking-key>` | on an offline machine: shows a copy's check code and no key |
 
 A command of a host runs only under its own systemd unit,
 `piglor-gateway-resident-keys-<command>.service`, which gives it the file key as the credential
-`pigloros.resident-keys`; `switch-on` may also find `pigloros.resident-keys.old`. All of them but
-`status` need the Gateway stopped. These units are not installed yet. The offline commands need a
-terminal for their input and output, and read the private recovery key with the echo off.
+`pigloros.resident-keys`; `switch-on`, `restore` and `start-again-without-old-file` take a new one
+and may also find `pigloros.resident-keys.old`. The shipped script
+[piglor-gateway-resident-keys.sh](../../deploy/systemd/piglor-gateway-resident-keys.sh) starts these
+units with `systemd-run`, with the same sandbox for each, and makes and installs the credential. All
+commands but `status` need the Gateway stopped. The offline commands need a terminal for their input
+and output, and read the private recovery key with the echo off, as `restore` does.
 
 `set-up-backup` and `add-second-place` refuse, before anything is written, unless the source and
 mount point that they find are the ones given, so give them what `show-second-place` printed and
-you recognised. All three units need the same sandbox settings, or they may see another mount.
-Under `ReadWritePaths=` a unit may show the directory itself as the mount point, so it is the
-source that identifies the disk.
-The running Gateway doesn't take the second place yet. It will take it from a `serve` option in a
-drop-in of its unit, which also has to name the directory in `ReadWritePaths`.
+you recognised. Under `ReadWritePaths=` a unit may show the directory itself as the mount point, so
+it is the source that identifies the disk. The running Gateway doesn't take the second place or the
+credential yet.
 
-`switch-on` exits with 0 when it is done, with 80 when it refuses without having changed
-anything (the database has no erasure identity or had a key file before, or there is a key file
-already), with 81 when it finished an earlier run that wasn't a switching on, and with 1 for every
-other failure. After 0 or 81 the new credential has to be put in place, and after 80 it is thrown
-away. After 1, and after any other end, such as a panic or a signal, both credentials are kept.
+A command exits with 0 when it is done, with 80 when it refuses without having changed anything,
+with 81 when it finished an earlier, interrupted run and did not do what was asked, and with 1 for
+every other failure. After 0 or 81 the script puts a new credential in place, after 80 it throws it
+away, and after any other end, such as a panic or a signal, it keeps both.
 
 ## Owner store deployment
 

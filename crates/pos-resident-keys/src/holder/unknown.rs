@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use pos_core::ResidentStartFactsV1;
 
+use super::leave::Leave;
 use super::{forget, ResidentKeyHolder, Result};
 use crate::{noted_number, ResidentFileFactsV1, ResidentStartRefusalV1};
 
@@ -12,22 +13,10 @@ impl ResidentKeyHolder {
     /// operator has confirmed, and returns how many there were. They get no
     /// log entry. `store` is what that store knows for a start of this holder.
     ///
-    /// It refuses a damaged store, and one that notes a higher number than the
-    /// file's: the file is older than that store says.
-    ///
     /// # Errors
-    /// Returns [`ResidentKeyErrorV1::Start`](crate::ResidentKeyErrorV1::Start)
-    /// for a damaged store, while the key file is older than it says, or while
-    /// the database is too old to know what to delete,
-    /// [`ResidentKeyErrorV1::Closed`](crate::ResidentKeyErrorV1::Closed) and
-    /// the errors of a write.
+    /// Returns the errors of [`Self::check_destroy_unknown`] and of a write.
     pub fn destroy_unknown(&mut self, store: &ResidentStartFactsV1) -> Result<usize> {
-        self.not_closed()?;
-        if ResidentFileFactsV1::store_damaged(Some(&self.facts()), store) {
-            return Err(ResidentStartRefusalV1::ResidentStoreDamaged.into());
-        }
-        let leave = self.not_older_than(&store.files)?;
-        self.new_enough(store)?;
+        let leave = self.confirmable(store)?;
         let unknown = self.unknown_to(store);
         let mut next = self.content.clone();
         forget(&mut next, &unknown);
@@ -35,6 +24,35 @@ impl ResidentKeyHolder {
             self.copies.due_now();
             unknown.len()
         })
+    }
+
+    /// Counts the keys that [`Self::destroy_unknown`] would destroy.
+    ///
+    /// It makes the same checks and changes nothing. Ask this first, so that
+    /// the operator can agree to the loss.
+    ///
+    /// It refuses a damaged store, and one that notes a higher number than the
+    /// file's: the file is older than that store says.
+    ///
+    /// # Errors
+    /// Returns [`ResidentKeyErrorV1::Start`](crate::ResidentKeyErrorV1::Start)
+    /// for a damaged store, while the key file is older than it says, or while
+    /// the database is too old to know what to delete, and
+    /// [`ResidentKeyErrorV1::Closed`](crate::ResidentKeyErrorV1::Closed).
+    pub fn check_destroy_unknown(&self, store: &ResidentStartFactsV1) -> Result<usize> {
+        self.confirmable(store)
+            .map(|_| self.unknown_to(store).len())
+    }
+
+    /// Fails unless this database may be confirmed against this key file.
+    fn confirmable(&self, store: &ResidentStartFactsV1) -> Result<Leave> {
+        self.not_closed()?;
+        if ResidentFileFactsV1::store_damaged(Some(&self.facts()), store) {
+            return Err(ResidentStartRefusalV1::ResidentStoreDamaged.into());
+        }
+        let leave = self.not_older_than(&store.files)?;
+        self.new_enough(store)?;
+        Ok(leave)
     }
 
     /// Fails while a database has noted no number that reaches the log entries
