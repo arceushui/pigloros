@@ -5,9 +5,9 @@
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
-/// The fixture owner who signs the consents of the setup document, as the Gateway adapter does.
-#[path = "../../pos-gateway-conformance-adapter/src/subject/owner_fixture.rs"]
-pub mod owner_fixture;
+/// The fixture consent grants of the setup document, as the Gateway adapter records them.
+#[path = "../../pos-gateway-conformance-adapter/src/subject/grant_fixture.rs"]
+pub mod grant_fixture;
 
 use std::{
     collections::BTreeSet,
@@ -399,8 +399,8 @@ fn bind(
     )?)
 }
 
-/// Bind a new store to `mode`, admit the setup document and record the consents it names, as
-/// the owner does on a real host.
+/// Bind a new store to `mode`, admit the setup document and record the consents it names, which
+/// a real host does with a second provisioning once resident keys are on.
 fn provision(
     store: &str,
     mode: GatewayModeProfileIdV1,
@@ -423,7 +423,7 @@ fn provision(
         grantee: person,
         grants,
     };
-    owner_fixture::record_owner_grants(store, &draft).ok_or("the consents were not recorded")?;
+    grant_fixture::record_consent_grants(store, &draft).ok_or("the consents were not recorded")?;
     provision_on_host(&mut open_host(store)?, &provision)?;
     Ok(())
 }
