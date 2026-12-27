@@ -36,6 +36,10 @@ struct AdmittedPluginV1 {
     release_digest: String,
 }
 
+/// One catalogue entry as `(plugin_id, version, release_digest)`, validated
+/// when the context is built.
+type PluginEntryV1 = (String, String, [u8; 32]);
+
 /// Inputs collected under the read permit and store snapshot before validation.
 struct AuthoringContextInputV1 {
     principal: PrincipalRefV1,
@@ -44,7 +48,7 @@ struct AuthoringContextInputV1 {
     world_bodies_head: u64,
     mode: GatewaySessionModeV1,
     governance_record_id: Option<EntityId>,
-    admitted_plugins: Vec<AdmittedPluginV1>,
+    admitted_plugins: Vec<PluginEntryV1>,
     world_bodies: Vec<EntityId>,
 }
 
@@ -72,13 +76,19 @@ impl GatewayAuthoringContextV1 {
             ))
         })?;
         let world_bodies = canonical_world_bodies(&input.world_bodies)?;
+        let admitted_plugins = canonical_admitted_plugins(
+            input
+                .admitted_plugins
+                .iter()
+                .map(|(id, version, digest)| (id.as_str(), version.as_str(), *digest)),
+        )?;
         Ok(Self {
             principal: input.principal,
             generation,
             redaction_generation: input.redaction_generation,
             mode: input.mode,
             governance_record_id: input.governance_record_id,
-            admitted_plugins: input.admitted_plugins,
+            admitted_plugins,
             world_bodies,
         })
     }
@@ -250,14 +260,13 @@ fn canonical_admitted_plugins<'a>(
     Ok(plugins)
 }
 
-fn catalogue_plugins(
-    catalogue: &ScenarioRoomCatalogueV1,
-) -> Result<Vec<AdmittedPluginV1>, GatewayError> {
-    canonical_admitted_plugins(
-        catalogue
-            .plugins()
-            .map(|(plugin_id, version, digest)| (plugin_id, version, *digest.as_bytes())),
-    )
+fn catalogue_plugins(catalogue: &ScenarioRoomCatalogueV1) -> Vec<PluginEntryV1> {
+    catalogue
+        .plugins()
+        .map(|(plugin_id, version, digest)| {
+            (plugin_id.to_owned(), version.to_owned(), *digest.as_bytes())
+        })
+        .collect()
 }
 
 fn canonical_world_bodies(bodies: &[EntityId]) -> Result<Vec<String>, GatewayError> {
@@ -293,7 +302,7 @@ impl Gateway {
             .ok_or(GatewayError::AuthorizationUnavailable)?;
         let snapshot = self.store.authoring_context_snapshot().await?;
         let catalogue = crate::scenario_room::room_catalogue();
-        let admitted_plugins = catalogue_plugins(&catalogue)?;
+        let admitted_plugins = catalogue_plugins(&catalogue);
         GatewayAuthoringContextV1::build(AuthoringContextInputV1 {
             principal,
             session_generation,

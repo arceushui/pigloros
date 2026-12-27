@@ -5328,6 +5328,15 @@ mod tests {
     }
 
     #[test]
+    fn expired_authoring_context_snapshot_replies() {
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        assert_expired(
+            Command::Action(Box::new(super::AuthoringContextSnapshotCommand { reply })),
+            receiver,
+        );
+    }
+
+    #[test]
     fn expired_authority_load_replies() {
         let (reply, receiver) = tokio::sync::oneshot::channel();
         assert_expired(

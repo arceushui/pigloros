@@ -45,7 +45,7 @@ fn principal(text: &str) -> TestResult<PrincipalRefV1> {
 #[test]
 fn golden_examples_match_host_serialization() -> TestResult {
     let catalogue = crate::scenario_room::room_catalogue();
-    let admitted = catalogue_plugins(&catalogue)?;
+    let admitted = catalogue_plugins(&catalogue);
 
     let local_example: Value = serde_json::from_str(include_str!(
         "../../../../contracts/gateway/v1/examples/authoring-context-local.json"
@@ -101,6 +101,8 @@ fn strict_semver_core_rejects_leading_zeros_and_invalid_parts() {
         "1000000000.0.0",
         "1.a.0",
         "1.2.3-rc.1",
+        "1",
+        "1.2",
     ] {
         assert_eq!(parse_strict_semver_core(invalid), None, "{invalid}");
     }
@@ -383,5 +385,103 @@ async fn generic_store_snapshot_defaults_to_zero_and_empty() -> TestResult {
     assert!(snapshot.world_bodies.is_empty());
     gateway.shutdown().await?;
     drop(gateway);
+    Ok(())
+}
+
+fn context_input() -> TestResult<AuthoringContextInputV1> {
+    Ok(AuthoringContextInputV1 {
+        principal: principal(PRINCIPAL)?,
+        session_generation: 1,
+        redaction_generation: 0,
+        world_bodies_head: 0,
+        mode: test_binding(GatewayModeProfileIdV1::Local, []).session_mode(),
+        governance_record_id: None,
+        admitted_plugins: Vec::new(),
+        world_bodies: Vec::new(),
+    })
+}
+
+#[test]
+fn build_refuses_out_of_bound_bodies_and_plugins() -> TestResult {
+    assert!(GatewayAuthoringContextV1::build(context_input()?).is_ok());
+
+    let mut too_many_bodies = context_input()?;
+    too_many_bodies.world_bodies = (0..=MAX_WORLD_BODIES)
+        .map(|index| EntityId::from_ulid(Ulid::from_parts(1_700_000_000_000, index as u128)))
+        .collect();
+    assert!(GatewayAuthoringContextV1::build(too_many_bodies).is_err());
+
+    let mut unnamed_plugin = context_input()?;
+    unnamed_plugin.admitted_plugins = vec![(String::new(), "0.1.0".to_owned(), [0; 32])];
+    assert!(GatewayAuthoringContextV1::build(unnamed_plugin).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_gateway_protecting_nothing_has_no_authoring_context() -> TestResult {
+    let gateway = Gateway::new_with_world_bodies(
+        Box::new(pos_store::memory::MemoryStore::new()),
+        std::iter::empty(),
+    );
+    let permit = gateway
+        .authorize_operation(GatewayOperationV1::READ_SESSION, None, None, None)
+        .await?;
+    assert!(matches!(
+        gateway.authoring_context_v1(&permit).await,
+        Err(GatewayError::AuthorizationUnavailable)
+    ));
+    drop(permit);
+    gateway.shutdown().await?;
+    drop(gateway);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unreadable_store_snapshot_refuses_the_context() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = store_path(&directory)?;
+    bind_test_store(
+        &mut SqliteStore::open(&path)?,
+        GatewayModeProfileIdV1::Local,
+    )?;
+    let open_host = || {
+        open_recovered_erasure_host(
+            StoreConfig::Sqlite { path: path.clone() },
+            GatewayHostStoreV1::Standard,
+            &ErasureCoordinatorCompositionV1::closed(),
+        )
+    };
+    let provision = LocalPrincipalProvisionV1::try_new_provisioned(
+        &principal(PRINCIPAL)?,
+        [entity(ACTOR)?],
+        [GatewayOperationV1::READ_SESSION],
+        None,
+        None,
+    )?;
+    provision_on_host(&mut open_host()?, &provision)?;
+
+    let binding = test_binding(GatewayModeProfileIdV1::Local, []);
+    let gateway = local_gateway(test_attach_host(open_host()?, &binding), None, &binding)?;
+    let app = router(AppState {
+        gateway: gateway.clone(),
+        ledger_view: LedgerView::default(),
+        ledger_write: LedgerWriteMode::Disabled,
+    });
+    let permit = gateway
+        .authorize_operation(
+            GatewayOperationV1::READ_SESSION,
+            Some(entity(ACTOR)?),
+            None,
+            None,
+        )
+        .await?;
+    gateway.store.shutdown().await.map_err(GatewayError::from)?;
+    assert!(gateway.authoring_context_v1(&permit).await.is_err());
+    drop(permit);
+    drop(gateway);
+
+    let (status, _, _) = send_get(&app, "/v1/authoring-context", Some(ACTOR), None).await?;
+    assert_ne!(status, StatusCode::OK);
+    drop(app);
     Ok(())
 }

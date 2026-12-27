@@ -148,7 +148,8 @@ impl GatewayAuthorization {
         let consent_chain_head = consented.map_or(0, GatewayConsentedAuthorityV1::head_position);
         let consent_head = consented
             .and_then(GatewayConsentedAuthorityV1::consents)
-            .map_or(0, |consents| consents.head().as_u64());
+            .map_or(Seq::ZERO, GatewayConsentsV1::head)
+            .as_u64();
         let session_generation = authority
             .head_position()
             .as_u64()
