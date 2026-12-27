@@ -205,6 +205,27 @@ impl Host {
         )?)
     }
 
+    /// Write the key file as it is, with the key that `earlier` holds back in
+    /// it and named by no log entry.
+    fn unname(&self, earlier: &ResidentKeyFileV1, key_id: [u8; 16]) -> TestResult {
+        let mut file = self.key_file()?;
+        let entry = earlier
+            .shared
+            .keys
+            .iter()
+            .find(|entry| entry.key.id() == key_id)
+            .ok_or("the earlier file lacks the key")?;
+        file.shared.keys.push(entry.clone());
+        file.host.handed_out.push(key_id);
+        for logged in &mut file.shared.log {
+            if let ResidentDeletionV1::Erasure { key_ids, .. } = &mut logged.deletion {
+                key_ids.retain(|other| *other != key_id);
+            }
+        }
+        fs::write(self.key_file_path(), file.seal(&KEY)?)?;
+        Ok(())
+    }
+
     fn holds(&self, key_id: [u8; 16]) -> TestResult<bool> {
         let file = self.key_file()?;
         Ok(file
@@ -570,6 +591,53 @@ async fn an_older_database_closes_the_routes_until_the_erasure_is_repeated() -> 
     );
     assert!(host.status().contains("Erasures still to be repeated: 0"));
     assert_ne!(serving.person_key(actor()?).await?, key_id);
+    serving.stop().await
+}
+
+/// The log names the erasure but not the person's key, as when the key's
+/// entry didn't fit. While the repeated erasure can't delete the key, the
+/// routes stay closed and the status says why.
+#[tokio::test]
+async fn a_refused_key_keeps_the_routes_closed_after_an_older_database() -> TestResult {
+    let host = Host::new()?;
+    let serving = host.serve()?;
+    let key_id = serving.person_key(actor()?).await?;
+    serving.stop().await?;
+    let backup = host.back_up_database()?;
+    let earlier = host.key_file()?;
+    let serving = host.serve()?;
+    let receipt = serving.erase("private-subject-data").await?;
+    serving.receipted(&receipt).await?;
+    serving.stop().await?;
+    host.put_back(&backup)?;
+    host.unname(&earlier, key_id)?;
+
+    let serving = host.serve()?;
+    assert_eq!(
+        serving.row_state(key_id).await,
+        Some(ResidentKeyStateV1::Active)
+    );
+    fs::set_permissions(host.state.path(), Permissions::from_mode(0o500))?;
+    let again = serving.erase("private-subject-data").await?;
+    eventually!(
+        "the refused key wasn't reported",
+        host.status()
+            .contains("because the key file can't be written")
+    );
+    assert!(host.status().contains("Erasures still to be repeated: 1"));
+    assert!(!serving.has_receipt(&again).await?);
+    assert_eq!(
+        serving.status_of("/v1/ledger").await?,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    fs::set_permissions(host.state.path(), Permissions::from_mode(0o700))?;
+    serving.receipted(&again).await?;
+    eventually!(
+        "the routes stayed closed",
+        serving.status_of("/v1/ledger").await? == StatusCode::OK
+    );
+    assert!(!host.holds(key_id)?);
     serving.stop().await
 }
 
