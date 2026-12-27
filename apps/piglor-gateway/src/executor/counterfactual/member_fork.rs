@@ -1,11 +1,14 @@
 //! The host side of a member's worker steps before its generation.
 //!
 //! [`fork_member`] rebuilds the member's plan, compares the structural
-//! composition and creates the Fork Timeline, all in one store command. Its
-//! caller holds the member guard across that command. The two probes answer
-//! what the run asks about a failed step.
+//! composition and creates the Fork Timeline, all in one store command.
+//! [`resume_fork`] does the same for a member that committed a generation,
+//! whose Fork Timeline exists. The caller holds the member guard across either
+//! command. The two probes answer what the run asks about a failed step.
 
-use pos_core::{ErasureHostErrorV1, ErasureReferenceV1, Seq, TimelineId};
+use std::sync::{PoisonError, RwLock};
+
+use pos_core::{ErasureHostErrorV1, ErasureReferenceV1, ForkGenerationV1, Seq, TimelineId};
 use pos_runtime::{ErasureExecutionHostV1, PluginComposition};
 
 use super::{
@@ -14,7 +17,10 @@ use super::{
     commit::AdmittedInputsV1,
     held_member::check_erasure,
     member_run::ForkRefusalV1,
-    plan_rebuild::{rebuild_member_plan, PlanRebuildErrorV1, RebuiltMemberV1},
+    plan_rebuild::{
+        rebuild_committed_member_plan, rebuild_member_plan, PlanRebuildErrorV1, RebuiltMemberV1,
+        ResumeRefusalV1,
+    },
     records::fork_operation,
     timelines::CounterfactualTimelinesV1,
 };
@@ -61,7 +67,8 @@ fn create_fork(
 /// Check the rebuilt plan of member `member` and create its Fork Timeline.
 ///
 /// A restart gets the same Fork Timeline back, with nothing written again. The
-/// Timeline is added to `timelines` in the same call.
+/// Timeline is added to `timelines` under one write lock with its creation, so
+/// no check sees the Fork without it.
 ///
 /// # Errors
 /// The refusal of the plan rebuild, which answers a structural composition
@@ -69,7 +76,7 @@ fn create_fork(
 /// Timeline. A refused rebuild writes nothing.
 pub fn fork_member(
     host: &mut ErasureExecutionHostV1,
-    timelines: &mut CounterfactualTimelinesV1,
+    timelines: &RwLock<CounterfactualTimelinesV1>,
     claim: ClaimRefV1<'_>,
     member: u8,
     inputs: PreForkInputsV1,
@@ -81,11 +88,47 @@ pub fn fork_member(
     } = inputs;
     let rebuilt = rebuild_member_plan(host, claim, member, admitted, installed == built)
         .map_err(PlanRebuildErrorV1::fork_refusal)?;
+    let mut set = timelines.write().unwrap_or_else(PoisonError::into_inner);
     let timeline_id = create_fork(host, claim, member).map_err(ForkRefusalV1::Create)?;
-    timelines.insert_member(claim.claim_event_id, member, timeline_id);
+    set.insert_member(claim.claim_event_id, member, timeline_id);
+    drop(set);
     Ok(ForkedMemberV1 {
         timeline_id,
         rebuilt,
+    })
+}
+
+/// Rebuild the plan of member `member`, which committed generation `at`, and
+/// add its Fork Timeline to `timelines`.
+///
+/// No Fork Timeline call is made, and the parent is not read.
+///
+/// # Errors
+/// The refusal of [`rebuild_committed_member_plan`]. The Timeline is added
+/// whether or not the rebuild is refused.
+pub fn resume_fork(
+    host: &mut ErasureExecutionHostV1,
+    timelines: &RwLock<CounterfactualTimelinesV1>,
+    claim: ClaimRefV1<'_>,
+    member: u8,
+    at: ForkGenerationV1,
+    inputs: PreForkInputsV1,
+) -> Result<ForkedMemberV1, ResumeRefusalV1> {
+    let PreForkInputsV1 {
+        admitted,
+        installed,
+        built,
+    } = inputs;
+    timelines
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert_member(claim.claim_event_id, member, at.fork);
+    let unchanged = installed == built;
+    rebuild_committed_member_plan(host, claim, member, at, admitted, unchanged).map(|rebuilt| {
+        ForkedMemberV1 {
+            timeline_id: at.fork,
+            rebuilt,
+        }
     })
 }
 
