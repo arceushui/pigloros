@@ -12,7 +12,8 @@ StateDirectory=pigloros
 StateDirectoryMode=0700
 LoadCredentialEncrypted=pigloros.local-erasure-signer:/etc/credstore.encrypted/pigloros.local-erasure-signer.cred
 LoadCredentialEncrypted=pigloros.release-trust:/etc/credstore.encrypted/pigloros.release-trust.cred
-ExecStart=/usr/bin/piglor-gateway provision-local-erasure /var/lib/pigloros/gateway.db --issued-by erasure-bundle/local --signer-owner pigloros.local-erasure-signer --out /var/lib/pigloros/local-erasure-bundle.elb1
+Environment=PIGLOR_ERASURE_ROOT=erasure-bundle/local
+ExecStart=/usr/bin/piglor-gateway provision-local-erasure /var/lib/pigloros/gateway.db --issued-by ${PIGLOR_ERASURE_ROOT} --signer-owner pigloros.local-erasure-signer --out /var/lib/pigloros/local-erasure-bundle.elb1
 NoNewPrivileges=yes
 PrivateMounts=yes
 PrivateNetwork=yes
