@@ -1632,7 +1632,7 @@ class CargoCrapCiPolicyTests(unittest.TestCase):
         self.assert_rejected(lambda workflow: workflow["jobs"]["ci-gate"].update({"if": "${{ success() }}"}))
 
     def test_reports_keep_their_cargo_crap_contract(self) -> None:
-        for name in CHECKER.STANDARD_STAGE_JOBS:
+        for name in CHECKER.FINAL_CHECK_JOBS:
             with self.subTest(job=name):
                 self.assert_rejected(lambda workflow, name=name: workflow["jobs"][name].update(
                     needs=[*workflow["jobs"][name]["needs"], "cargo-crap"]))
