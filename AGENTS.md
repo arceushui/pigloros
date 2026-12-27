@@ -43,7 +43,9 @@ Hosted CI is the evidence for build, test, lint, coverage and mutation results.
 Do not run Cargo locally: push the branch and read the jobs
 (`gh run view <run-id> --log-failed`). Only `cargo generate-lockfile` may run
 locally; the versioned `.githooks/pre-commit` hook runs `cargo fmt --check` and
-Clippy on commit, so keep `core.hooksPath=.githooks` and never skip it.
+Clippy on commit, so keep `core.hooksPath=.githooks`. A commit or merge may
+skip that hook with `--no-verify`, because CI runs the same checks; never skip
+the push hook.
 
 CI enforces the workspace gates: `cargo fmt`, Clippy (pedantic, warnings
 denied), `cargo nextest run --workspace --all-features --locked --run-ignored
@@ -83,11 +85,11 @@ when it can be, and drop a rule once its mistake can no longer happen.
 | --- | --- |
 | No local Cargo except `cargo generate-lockfile` | `scripts/agent_command_guard.py` (Claude Code `PreToolUse` hook in `.claude/settings.json`) denies it; tested by `scripts/test_agent_command_guard.py` in CI |
 | Never hand-edit `Cargo.lock`; new or changed Rust comment lines carry no ADR, Redmine, ticket or PR numbers | `scripts/agent_edit_guard.py` (Claude Code `PreToolUse` hook on `Edit\|Write` in `.claude/settings.json`) denies it; tested by `scripts/test_agent_edit_guard.py` in CI |
-| Never skip git hooks (`--no-verify`, `commit -n`, overriding `core.hooksPath`) without the owner's approval for that commit | Same guard asks the owner |
+| Never skip the push hook (`git push --no-verify`) or override or unset `core.hooksPath` without the owner's approval; a commit or merge may skip the pre-commit hook, because CI runs the same checks | Same guard asks the owner |
 | Never rebase, amend or force-push a pushed branch | Same guard asks the owner |
 | Fetch and merge the latest `origin/main` and updated parent branch before each push | Judgment call — nothing enforces it |
 | Merge only through the Trunk queue | Branch protection and the queue (`docs/merge-queue.md`) |
-| Stale `Cargo.lock` after a merge: restore main's lock first, and run `cargo generate-lockfile` only if the hook still rejects it | `.githooks/pre-commit` rejects a lock Cargo would change for the staged manifests (tested by `scripts/test_pre_commit_lockfile.py` in CI); the restore order is a judgment call |
+| Stale `Cargo.lock` after a merge: restore main's lock first, and run `cargo generate-lockfile` only if the hook still rejects it | `.githooks/pre-commit` and the `pinned-dependencies` job in `ci.yml` reject a lock Cargo would change, both through `scripts/check_staged_lockfiles.sh` (tested by `scripts/test_pre_commit_lockfile.py` in CI); the restore order is a judgment call |
 | Label `ready-to-merge` only with explicit maintainer authorization, a clean independent review, and green CI | Judgment call — nothing enforces it |
 | Root-cause the first failing job before a rerun | Judgment call — nothing enforces it |
 | Report PR verification complete only after required CI is green on the pushed head | Judgment call — no status-reporting gate enforces it |

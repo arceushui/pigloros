@@ -329,7 +329,8 @@ The core checks and their immediate cargo-crap consumer mean:
    Memory vectors, and proves reference evaluator independence and the
    conformance adapter dependency graph.
 4. `clippy` runs all targets with all features and warnings denied and the
-   repository's pedantic policy. It is the all-features type check.
+   repository's pedantic policy. It is the all-features type check. It also
+   lints the separate fuzz workspace.
 5. `coverage` performs one complete `cargo llvm-cov nextest` run. `covgate`
    checks changed production Rust code first from that report, then the same
    report is checked against the full workspace 99% line and 99% region
