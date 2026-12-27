@@ -1,29 +1,16 @@
-use pos_conformance::counterfactual::{
-    plan::FrozenArtifactDescriptorV1, InterventionOperationV1, InterventionV1,
-};
+use pos_conformance::counterfactual::{InterventionOperationV1, InterventionV1};
 use pos_runtime::counterfactual::coordinator::{
-    CounterfactualFrozenArtifactsV1, CounterfactualInterventionAuthorityV1,
-    FrozenArtifactAvailabilityV1, InterventionDecisionV1,
+    CounterfactualInterventionAuthorityV1, InterventionDecisionV1,
 };
+use pos_runtime::counterfactual::request_plan::intervention_value_digest_of_bytes_v1;
 
 use super::authority::{
     decide_intervention, target_is_intervenable, DeclaredTargetsV1, GatewayInterventionAuthorityV1,
     PinnedAuthorityV1, RoomScopeV1,
 };
-use super::frozen::{
-    intervention_value_digest, GatewayFrozenArtifactsV1, INTERVENTION_VALUE_SCHEMA_ID,
-};
+use super::frozen::INTERVENTION_VALUE_SCHEMA_ID;
 
 const VALUE: &[u8] = &[0x1a, 0x00, 0x0f, 0x42, 0x40];
-
-fn descriptor(schema_id: u32, artifact_digest: [u8; 32]) -> FrozenArtifactDescriptorV1 {
-    FrozenArtifactDescriptorV1 {
-        schema_id,
-        artifact_digest,
-        authorization_digest: [2; 32],
-        provenance_digest: [3; 32],
-    }
-}
 
 fn pinned() -> PinnedAuthorityV1 {
     PinnedAuthorityV1 {
@@ -67,7 +54,7 @@ fn decide(intervention: &InterventionV1) -> InterventionDecisionV1 {
 
 #[test]
 fn value_digest_matches_the_known_answer() {
-    let hex: String = intervention_value_digest(VALUE)
+    let hex: String = intervention_value_digest_of_bytes_v1(VALUE)
         .into_iter()
         .flat_map(|byte| [byte >> 4, byte & 15])
         .filter_map(|nibble| char::from_digit(u32::from(nibble), 16))
@@ -81,51 +68,6 @@ fn value_digest_matches_the_known_answer() {
 #[test]
 fn reserved_schema_id_is_fixed() {
     assert_eq!(INTERVENTION_VALUE_SCHEMA_ID, 0x4749_5631);
-}
-
-#[test]
-fn held_value_is_present() {
-    let frozen = GatewayFrozenArtifactsV1::from_values([&[0_u8][..], VALUE]);
-    let held = descriptor(
-        INTERVENTION_VALUE_SCHEMA_ID,
-        intervention_value_digest(VALUE),
-    );
-    assert_eq!(
-        frozen.availability(&held),
-        FrozenArtifactAvailabilityV1::Present
-    );
-}
-
-#[test]
-fn unknown_digest_is_missing() {
-    let frozen = GatewayFrozenArtifactsV1::from_values([VALUE]);
-    assert_eq!(
-        frozen.availability(&descriptor(INTERVENTION_VALUE_SCHEMA_ID, [0xee; 32])),
-        FrozenArtifactAvailabilityV1::Missing
-    );
-}
-
-#[test]
-fn other_schema_is_missing() {
-    let frozen = GatewayFrozenArtifactsV1::from_values([VALUE]);
-    let other = descriptor(1, intervention_value_digest(VALUE));
-    assert_eq!(
-        frozen.availability(&other),
-        FrozenArtifactAvailabilityV1::Missing
-    );
-}
-
-#[test]
-fn empty_claim_holds_nothing() {
-    let frozen = GatewayFrozenArtifactsV1::from_values([]);
-    let held = descriptor(
-        INTERVENTION_VALUE_SCHEMA_ID,
-        intervention_value_digest(VALUE),
-    );
-    assert_eq!(
-        frozen.availability(&held),
-        FrozenArtifactAvailabilityV1::Missing
-    );
 }
 
 #[test]

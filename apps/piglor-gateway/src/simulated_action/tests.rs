@@ -1203,7 +1203,7 @@ async fn an_action_fails_closed_without_an_executor() {
 
 /// The Events of the factual Timeline of `preview_id`, read with the
 /// bounds of one last-action chunk.
-async fn factual_events(gateway: &Gateway, preview_id: EventId) -> Vec<pos_core::Event> {
+pub(super) async fn factual_events(gateway: &Gateway, preview_id: EventId) -> Vec<pos_core::Event> {
     on_host_must(gateway, move |host| {
         host.read_sender()
             .and_then(|mut reads| {
