@@ -391,11 +391,10 @@ impl Gateway {
                 counterfactual: self.counterfactual_timelines(),
             },
         };
-        let admitted = self
-            .export_command(move |host| {
-                commit_subject_export(host, &commit, &admission, Instant::now())
-            })
-            .await;
+        let committing = self.export_command(move |host| {
+            commit_subject_export(host, &commit, &admission, Instant::now())
+        });
+        let admitted = self.telemetry.commit(committing).await;
         drop(slot);
         admitted
     }

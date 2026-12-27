@@ -41,8 +41,8 @@
 //! the spawned task hands its trigger to the Gateway, whose
 //! `requestErasure` route calls it after every `202`. Each wake submits one driver step per store
 //! command until no request has a step due, so every other Gateway command
-//! interleaves between two steps, and reports on standard error how many
-//! requests had a step fail, whenever that count changes.
+//! interleaves between two steps, and logs the driver's state when a wake
+//! starts or stops leaving requests deferred.
 //! A step that purges the local replica runs `VACUUM` inside its one
 //! command and holds every other Gateway command for its duration.
 
@@ -75,6 +75,7 @@ use tokio::{sync::Notify, task::JoinHandle, time::MissedTickBehavior};
 
 use crate::executor::{StoreExecutor, WeakStoreExecutor};
 use crate::local_erasure_provision::{signer_material, LOCAL_ERASURE_SIGNER_CREDENTIAL_NAME};
+use crate::telemetry::{TaskStateV1, TaskV1, TelemetryV1};
 use crate::Gateway;
 
 /// Write one payload-free line to standard error; the stream's lock is
@@ -337,6 +338,7 @@ impl LocalErasureTriggerV1 {
 /// The background driver of a Local composition; inert for a closed one.
 pub struct LocalErasureDriverTaskV1 {
     running: Option<(LocalErasureTriggerV1, JoinHandle<()>)>,
+    telemetry: TelemetryV1,
 }
 
 impl LocalErasureDriverTaskV1 {
@@ -362,11 +364,13 @@ impl LocalErasureDriverTaskV1 {
                     Arc::new(driver),
                     Arc::clone(&wake),
                     every,
+                    gateway.telemetry.clone(),
                 ));
                 let trigger = LocalErasureTriggerV1(wake);
                 gateway.bind_local_erasure_trigger(trigger.clone());
                 (trigger, task)
             }),
+            telemetry: gateway.telemetry.clone(),
         }
     }
 
@@ -376,13 +380,13 @@ impl LocalErasureDriverTaskV1 {
         self.running.as_ref().map(|(trigger, _)| trigger.clone())
     }
 
-    /// Stop the driver before the executor drains, and report on standard
-    /// error whether it had panicked.
+    /// Stop the driver before the executor drains, and log whether it had
+    /// panicked.
     pub async fn stop(self) {
         if let Some((_, task)) = self.running {
             task.abort();
-            let panicked = task.await.is_err_and(|error| error.is_panic());
-            announce!("piglor-gateway local erasure driver stopped (panicked: {panicked})");
+            let ended = task.await;
+            self.telemetry.task_ended(TaskV1::ErasureDriver, &ended);
         }
     }
 }
@@ -395,10 +399,10 @@ async fn drive(
     driver: Arc<LocalErasureDriverV1>,
     wake: Arc<Notify>,
     every: Duration,
+    telemetry: TelemetryV1,
 ) {
     let mut tick = tokio::time::interval(every);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut previous = 0;
     loop {
         // Each arm binds its future's output: the tick's instant, the
         // notification's unit.
@@ -409,19 +413,25 @@ async fn drive(
         let Some(store) = executor.upgrade().filter(StoreExecutor::is_ready) else {
             break;
         };
-        previous = wake_once(&store, &driver, previous).await;
+        log_wake(&telemetry, wake_once(&store, &driver).await);
     }
+}
+
+/// Log the driver's state after a wake that left `deferred` requests; a
+/// change of the state alone is logged.
+fn log_wake(telemetry: &TelemetryV1, deferred: usize) {
+    let state = if deferred == 0 {
+        TaskStateV1::Ok
+    } else {
+        TaskStateV1::Deferred
+    };
+    telemetry.task(TaskV1::ErasureDriver, state, deferred as u64);
 }
 
 /// One wake of the driver: one step per store command until no request has
 /// one due or a command fails. It returns how many distinct requests had a
-/// step fail and deferred to a later wake, and reports that count on
-/// standard error when it differs from the `previous` wake's.
-async fn wake_once(
-    store: &StoreExecutor,
-    driver: &Arc<LocalErasureDriverV1>,
-    previous: usize,
-) -> usize {
+/// step fail and deferred to a later wake.
+async fn wake_once(store: &StoreExecutor, driver: &Arc<LocalErasureDriverV1>) -> usize {
     let mut deferred = BTreeSet::new();
     while let Ok(Ok(advanced)) = store.advance_local_erasure(driver).await {
         deferred.extend(advanced.deferred);
@@ -429,17 +439,7 @@ async fn wake_once(
             break;
         }
     }
-    if let Some(report) = deferred_report(deferred.len(), previous) {
-        announce!("{report}");
-    }
     deferred.len()
-}
-
-/// The payload-free report of a wake that deferred `deferred` requests,
-/// `None` when the previous wake deferred as many.
-fn deferred_report(deferred: usize, previous: usize) -> Option<String> {
-    (deferred != previous)
-        .then(|| format!("piglor-gateway local erasure driver deferred {deferred} requests"))
 }
 
 #[cfg(test)]
