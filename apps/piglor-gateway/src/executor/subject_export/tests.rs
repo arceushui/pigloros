@@ -2894,6 +2894,7 @@ fn admit_geography(host: &mut ErasureExecutionHostV1, root: TimelineId, actor: E
         .command_sender()
         .must()
         .admit_geo_location(request)
+        .must()
         .must();
     assert!(outcome.is_accepted());
 }

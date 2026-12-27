@@ -70,12 +70,13 @@ mod fork_replay_lineage_public;
 mod fork_replay_native_lengths_public;
 mod gateway_mode_binding;
 mod gateway_revision;
-#[cfg(feature = "sqlite")]
+#[cfg(feature = "test-support")]
 mod geographic_admission;
 #[cfg(feature = "sqlite")]
 mod geographic_boundary;
+#[cfg(feature = "test-support")]
 mod geographic_cell_admission;
-#[cfg(feature = "sqlite")]
+#[cfg(feature = "test-support")]
 mod geographic_replay_verifier;
 mod historical_decryption;
 #[cfg(feature = "sqlite")]
