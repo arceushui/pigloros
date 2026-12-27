@@ -16,7 +16,7 @@ use std::{
 use axum::{http::StatusCode, Router};
 use piglor_ledger::LedgerView;
 use pos_core::{
-    ConsentGrantPolicyV1, EntityId, ErasureRecoveryLimitsV1, EventStore,
+    ConsentGrantPolicyV1, EntityId, ErasureContainmentGateV1, ErasureRecoveryLimitsV1, EventStore,
     GeoLocationAdmissionFenceV1, OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore,
     PrincipalRefV1, TimelineMeta,
 };
@@ -781,6 +781,7 @@ async fn owntracks_canaries(telemetry: &TelemetryV1) -> TestResult<Vec<String>> 
     let directory = tempfile::tempdir()?;
     let path = store_path(&directory)?;
     let mut store = SqliteStore::open(&path)?;
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
     let entity = EntityId::new();
     let meta = TimelineMeta::root_owned("canary-owntracks-timeline", entity);
     let timeline = store.create_timeline_with_meta(meta)?.id();
@@ -790,7 +791,9 @@ async fn owntracks_canaries(telemetry: &TelemetryV1) -> TestResult<Vec<String>> 
         GeoLocationAdmissionFenceV1::new(1, ([1; 32], 2, [2; 32]), (1, false, 3)),
         *blake3::keyed_hash(&OWNTRACKS_OWNER_KEY, &material).as_bytes(),
     ))?;
+    drop(store);
     assert_named(&path, "canary-owntracks-timeline")?;
+    let store = SqliteStore::open(&path)?;
     let mut gateway = Gateway::new_with_owntracks_ingress_for_test(store, OWNTRACKS_OWNER_KEY);
     gateway.telemetry = telemetry.clone();
     let _token = gateway.record_grant_for_test(
