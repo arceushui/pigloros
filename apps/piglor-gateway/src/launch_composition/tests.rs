@@ -130,17 +130,16 @@ async fn provisioned() -> TestResult<(tempfile::TempDir, PreviewRequestV1)> {
         (&ReleaseActionCatalogueV1 { registers: false }, &[]),
     )
     .await?;
-    committed_room(served)
-        .await
-        .map(|request| (directory, request))
+    let request = committed_room(&served).await?;
+    drop(served);
+    Ok((directory, request))
 }
 
-/// A preview request over a room committed on `served`, which is then shut
-/// down.
-async fn committed_room(served: Served) -> TestResult<PreviewRequestV1> {
-    let request = seed(&served).await?;
+/// A preview request over a room committed on `served`, whose Gateway is
+/// then shut down.
+async fn committed_room(served: &Served) -> TestResult<PreviewRequestV1> {
+    let request = seed(served).await?;
     served.gateway.shutdown().await?;
-    drop(served);
     Ok(request)
 }
 
@@ -998,8 +997,9 @@ impl Forkable {
         .await?;
         let preview = PreviewRequestV1 {
             profile_id: STRICT.to_owned(),
-            ..committed_room(served).await?
+            ..committed_room(&served).await?
         };
+        drop(served);
         provision_body(&mut reopened(&directory)?)?;
         install_host_epf1(&deployment);
         let release = composed(
