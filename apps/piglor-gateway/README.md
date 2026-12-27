@@ -14,10 +14,12 @@ implementations establish minimized `AuthenticatedPrincipalResultV1` evidence, a
 `GatewayAuthorization` evaluates the pinned Principal, consent, capability, delegation, expiry
 and revocation state. A host without a provisioned Local Principal answers every protected
 operation `401 unauthenticated`. Scenario Rooms, Preferences, OptionSpecs, Decision Previews,
-consent revocation, and erasure are served. The release composition currently has no installed
-EPF1, so a fresh `createDecisionPreview` returns `409 incompatible-profile`; exact retries and
-reads of existing previews remain available. It installs no World catalogue either, so an
-authorized, well-formed `submitSimulatedAction` returns `409 incompatible-profile`. When configured, the loopback router also registers
+consent revocation, and erasure are served. Fresh creation needs an installed execution profile
+with an active live registration; the release composition currently registers no live action
+entry, so it fails closed: a fresh `createDecisionPreview` returns `409 incompatible-profile`,
+while exact retries and reads of existing previews remain available. It installs no World
+catalogue either, so an authorized, well-formed `submitSimulatedAction` returns
+`409 incompatible-profile`. When configured, the loopback router also registers
 the OwnTracks ingress route, which uses its paired enrollment credential instead of the Local
 Principal. The Gateway v1 contract labels each operation as served or draft. The non-loopback
 listener exposes the spectator surface: `GET /`, `/health`, `/ledger` and `/v1/ledger`.
@@ -448,9 +450,11 @@ installation may advance the UTC high-water mark. A build without a
 does not open the store for profiles.
 
 A tuple that fails installation is left uninstalled and named on standard error, and the other
-tuples stay installed. The Draft `replay-v1` test record passes the row rules and is refused here. A trust state that does not open, or a table without one anchor for the
-scope, leaves every tuple uninstalled. Neither stops `serve`. An Air-Gapped tuple also needs the
-bundle closure verified at startup, and no startup check verifies one yet.
+tuples stay installed. The Draft `replay-v1` test record passes the row rules; the build refuses it
+in a release table, and installation refuses it again. A trust state that does not open, or a table
+without one anchor for the scope, leaves every tuple uninstalled. Neither stops `serve`. An
+Air-Gapped tuple also needs the bundle closure verified at startup, and no startup check verifies
+one yet.
 
 Each fresh `createDecisionPreview` checks the requested tuple and the scope's live tuple against one
 read of the current TPS1, without writing to the store. A revocation, an expired TPS1, a clock
@@ -1013,8 +1017,9 @@ fences at the start of a line, and names `pigloros-release-row` nowhere else:
 ````
 
 Only the two deterministic dossiers carry `failure_policy`. The build also applies the table rules
-of the profiles and refuses a budget above its compiled hard cap. It does not read Git, so check the
-tree and blob IDs before a release build:
+of the profiles, refuses a budget above its compiled hard cap, and refuses an EPF1 record that
+equals one of the repository's Draft test profiles. It does not read Git, so check the tree and blob
+IDs before a release build:
 
 ```bash
 python3 scripts/check_release_table_tree.py --input "$PIGLOROS_RELEASE_TABLE_DIR" --commit <reviewed commit>
