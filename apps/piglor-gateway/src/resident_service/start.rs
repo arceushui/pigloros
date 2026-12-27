@@ -350,6 +350,7 @@ pub(super) fn record_line(error: ResidentKeyErrorV1) -> String {
 
 /// Write a line without a person, key or path to standard error.
 pub(super) fn announce(out: &mut dyn Write, line: Option<String>) {
-    line.into_iter()
-        .for_each(|line| drop(writeln!(out, "{line}")));
+    if let Some(line) = line {
+        drop(writeln!(out, "{line}"));
+    }
 }
