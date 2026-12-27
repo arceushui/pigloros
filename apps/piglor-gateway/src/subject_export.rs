@@ -2,14 +2,14 @@
 //!
 //! A Subject Export is the acting subject's pinned export of its Timelines,
 //! with their Fork descendants but without counterfactual Timelines, and its
-//! revisions. This module is the Gateway side of the ADR-142 section 7 admission and the section 8 and 9
-//! reads: the acting Principal and entity of the operation permit, the
-//! consent the `export.create` decision was taken under (P3) and the stored
-//! consent re-check of a member read (P4), both with ADN1 denial evidence,
-//! the store-wide single-flight build slot (`export_builds_in_flight`) and
-//! the typed outcomes. Each store step runs as one command on the store
-//! worker ([`crate::executor::subject_export`]), and the per-minute quota is
-//! checked and counted inside the commit command.
+//! revisions. This module is the Gateway side of the ADR-142 section 7
+//! admission and the section 8 and 9 reads: the acting Principal and entity of
+//! the operation permit, the consent the `export.create` decision was taken
+//! under (P3) and the stored consent re-check of a member read (P4), both with
+//! ADN1 denial evidence, the store-wide single-flight build slot
+//! (`export_builds_in_flight`) and the typed outcomes. Each store step runs as
+//! one command on the store worker ([`crate::executor::subject_export`]), and
+//! the per-minute quota is checked and counted inside the commit command.
 //!
 //! Nothing here names an HTTP type: the routes, the problem mapping and the
 //! rendering are slice S3.
