@@ -260,7 +260,7 @@ impl WorldReplayVerifierV1 for NestedVerifier {
 }
 
 fn world(depth: usize) -> Fallible<World> {
-    let mut world = World::new(Shape::EmptyUnclassified, false)?;
+    let mut world = World::new(Shape::EmptyUnclassified, true)?;
     for level in 2..depth {
         let parent = world.child_at(level - 2)?.id;
         let shape = if level % 2 == 0 {
@@ -590,12 +590,18 @@ fn run_cases(
     Ok(())
 }
 
-fn hide_geographic_member<S>(store: &mut S, timeline: TimelineId, head: u64) -> Fallible<()>
+fn hide_geographic_member<S>(
+    store: &mut S,
+    owner: Option<EntityId>,
+    timeline: TimelineId,
+    head: u64,
+) -> Fallible<()>
 where
     S: EventStore + OwnTracksEnrollmentStore + GeoLocationAdmissionStore,
 {
     assert_eq!(store.protected_logical_head(timeline)?, Seq::from_u64(head));
-    let entity = EntityId::new();
+    // Only the Timeline owner's location is admitted.
+    let entity = owner.ok_or("an owned world")?;
     let consent = ([0x41; 32], 8, [0x42; 32]);
     store.pair_owntracks_enrollment(OwnTracksEnrollmentRequestV1::new(
         timeline,
@@ -666,7 +672,7 @@ fn late_common_root_sqlite(
 ) -> Fallible<()> {
     let mut store = SqliteStore::open(path)?;
     store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
-    hide_geographic_member(&mut store, world.root, 4)?;
+    hide_geographic_member(&mut store, world.owner, world.root, 4)?;
     drop(store);
     let host = ErasureExecutionHostV1::open_with_authority(
         StoreConfig::Sqlite {
@@ -707,7 +713,7 @@ fn imported_nested_and_max_depth_histories_keep_exact_cuts_and_atomic_public_con
             if depth <= 8 {
                 let mut memory = MemoryStore::new();
                 assert_eq!(populate(&mut memory, &world, destroyed)?, required);
-                hide_geographic_member(&mut memory, world.root, 4)?;
+                hide_geographic_member(&mut memory, world.owner, world.root, 4)?;
                 let host = ErasureExecutionHostV1::recover_memory_fixture_with_authority(
                     memory,
                     &composition,

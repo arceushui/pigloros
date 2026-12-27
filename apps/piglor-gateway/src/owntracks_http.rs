@@ -255,7 +255,7 @@ mod tests {
     };
     use pos_core::{
         ConsentGrantPolicyV1, CoreError, EntityId, EventStore, GeoLocationAdmissionFenceV1,
-        OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore, TimelineId,
+        OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore, TimelineId, TimelineMeta,
     };
     use pos_store::{memory::MemoryStore, open_store, StoreConfig};
     use tokio::sync::mpsc;
@@ -358,6 +358,18 @@ mod tests {
 
     fn enrolled_store(
     ) -> Result<(MemoryStore, TimelineId, EntityId), Box<dyn std::error::Error + Send + Sync>> {
+        let entity = EntityId::new();
+        enrolled_store_on(
+            TimelineMeta::root_owned("owntracks-http-test", entity),
+            entity,
+        )
+    }
+
+    /// Pair `entity` on a Timeline made from `meta`, whoever owns it.
+    fn enrolled_store_on(
+        meta: TimelineMeta,
+        entity: EntityId,
+    ) -> Result<(MemoryStore, TimelineId, EntityId), Box<dyn std::error::Error + Send + Sync>> {
         const OWNER_KEY: [u8; 32] = [7; 32];
         let handle = [0; 32];
         let secret = [17; 32];
@@ -366,8 +378,7 @@ mod tests {
         material.extend_from_slice(&handle);
         material.extend_from_slice(&secret);
         let mut store = MemoryStore::new();
-        let timeline = store.create_timeline("owntracks-http-test").test_ok()?;
-        let entity = EntityId::new();
+        let timeline = store.create_timeline_with_meta(meta).test_ok()?;
         store
             .pair_owntracks_enrollment(OwnTracksEnrollmentRequestV1::new(
                 timeline.id(),
@@ -686,8 +697,10 @@ mod tests {
         material.extend_from_slice(&handle);
         material.extend_from_slice(&secret);
         let mut store = pos_store::memory::MemoryStore::new();
-        let timeline = store.create_timeline("owntracks-http").test_ok()?;
         let entity = EntityId::new();
+        let timeline = store
+            .create_timeline_with_meta(TimelineMeta::root_owned("owntracks-http", entity))
+            .test_ok()?;
         store
             .pair_owntracks_enrollment(OwnTracksEnrollmentRequestV1::new(
                 timeline.id(),
@@ -729,6 +742,45 @@ mod tests {
         assert_eq!(notices.recv().await.test_ok()?.event_type, "geo.location");
 
         drop(gateway);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_location_is_forbidden_unless_the_timeline_owner_sends_it() {
+        let result = a_location_is_forbidden_unless_the_timeline_owner_sends_it_impl().await;
+        assert!(
+            result.is_ok(),
+            "a_location_is_forbidden_unless_the_timeline_owner_sends_it failed: {result:?}"
+        );
+    }
+
+    async fn a_location_is_forbidden_unless_the_timeline_owner_sends_it_impl(
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        const OWNER_KEY: [u8; 32] = [7; 32];
+        for meta in [
+            TimelineMeta::root_owned("another-persons", EntityId::new()),
+            TimelineMeta::root("ownerless"),
+        ] {
+            let (store, timeline, person) = enrolled_store_on(meta, EntityId::new())?;
+            let gateway = Gateway::new_with_owntracks_ingress_for_test(store, OWNER_KEY);
+            let _token = gateway.record_grant_for_test(timeline, &consent_grant(person));
+            let mut notices = gateway.subscribe();
+            let response = post_owntracks(
+                gateway.clone(),
+                authenticated_headers("application/json")?,
+                location_body(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert!(notices.try_recv().is_err());
+            let page = gateway
+                .read_events_page(&timeline.to_string(), 0, 10)
+                .await
+                .test_ok()?;
+            drop(gateway);
+            assert!(page.events.is_empty());
+        }
 
         Ok(())
     }
@@ -805,8 +857,10 @@ mod tests {
         material.extend_from_slice(&handle);
         material.extend_from_slice(&secret);
         let mut store = pos_store::memory::MemoryStore::new();
-        let timeline = store.create_timeline("owntracks-rate-http").test_ok()?;
         let entity = EntityId::new();
+        let timeline = store
+            .create_timeline_with_meta(TimelineMeta::root_owned("owntracks-rate-http", entity))
+            .test_ok()?;
         store
             .pair_owntracks_enrollment(OwnTracksEnrollmentRequestV1::new(
                 timeline.id(),

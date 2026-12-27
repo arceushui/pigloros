@@ -13,6 +13,23 @@ use serde::{Deserialize, Serialize};
 /// profiles must introduce a new versioned request before they can vary it.
 pub const GEO_LOCATION_V1_RESOLUTION: u8 = 1;
 
+/// Refuse location evidence unless the recorded subject owns its Timeline.
+///
+/// Storage adapters call this with the owner read inside the write boundary
+/// that commits the evidence.
+///
+/// # Errors
+/// Returns [`CoreError::GeographicAdmissionValidationFailed`], which names no
+/// owner, when the Timeline is unowned or another subject owns it.
+pub fn require_subject_owns_timeline(
+    owner: Option<EntityId>,
+    subject: EntityId,
+) -> Result<(), CoreError> {
+    (owner == Some(subject))
+        .then_some(())
+        .ok_or(CoreError::GeographicAdmissionValidationFailed)
+}
+
 /// Already-minimized gateway input for one V1 geographic admission attempt.
 ///
 /// Its fields are deliberately private: callers can create it, but cannot
@@ -682,6 +699,19 @@ mod tests {
             _request: GeoLocationAdmissionRequestV1,
         ) -> Result<GeoLocationAdmissionOutcome, CoreError> {
             Err(CoreError::GeographicAdmissionUnavailable)
+        }
+    }
+
+    #[test]
+    fn only_the_owner_of_a_timeline_passes_the_subject_check() {
+        let subject = EntityId::new();
+
+        assert!(require_subject_owns_timeline(Some(subject), subject).is_ok());
+        for owner in [None, Some(EntityId::new())] {
+            assert!(matches!(
+                require_subject_owns_timeline(owner, subject),
+                Err(CoreError::GeographicAdmissionValidationFailed)
+            ));
         }
     }
 

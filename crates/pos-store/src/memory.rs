@@ -20,10 +20,10 @@ use pos_core::{
     error::CoreError,
     event::{Event, EventDraft, EventOriginV1, Kind},
     geo_admission::{
-        GeoLocationAdmissionFingerprintV1, GeoLocationAdmissionIntentV1,
-        GeoLocationAdmissionLinkV1, GeoLocationAdmissionOutcome, GeoLocationAdmissionRequestV1,
-        GeoLocationAdmissionSnapshotV1, GeoLocationAdmissionStore, GeoLocationReplayEvidenceV1,
-        GeoLocationReplayVerifier,
+        require_subject_owns_timeline, GeoLocationAdmissionFingerprintV1,
+        GeoLocationAdmissionIntentV1, GeoLocationAdmissionLinkV1, GeoLocationAdmissionOutcome,
+        GeoLocationAdmissionRequestV1, GeoLocationAdmissionSnapshotV1, GeoLocationAdmissionStore,
+        GeoLocationReplayEvidenceV1, GeoLocationReplayVerifier,
     },
     geo_cell_admission::{
         AdmissionConsentRecordV1, AdmissionEntitlementSnapshotV1, AdmissionSnapshotHash,
@@ -4875,6 +4875,11 @@ impl GeoLocationAdmissionStore for MemoryStore {
         if !permits_request(self) {
             return Err(CoreError::GeographicAdmissionValidationFailed);
         }
+        let owner = self
+            .timelines
+            .get(&timeline)
+            .and_then(|state| state.timeline.meta.owner);
+        require_subject_owns_timeline(owner, entity)?;
 
         if let Some(record) = self
             .geographic_admission_dedup
@@ -5066,6 +5071,10 @@ impl GeographicAdmissionStore for MemoryStore {
         if !consent_record.matches_draft(request.fence().draft()) {
             return Err(CoreError::GeographicAdmissionValidationFailed);
         }
+        let Some(existing_state) = self.timelines.get(&timeline) else {
+            return Err(CoreError::TimelineNotFound(timeline));
+        };
+        require_subject_owns_timeline(existing_state.timeline.meta.owner, entity)?;
         let mut staged_dedup = self.geographic_cell_dedup.clone();
         staged_dedup.retain(|_, record| record.expires_at > admitted_at);
         if let Some(record) = staged_dedup
@@ -5087,9 +5096,6 @@ impl GeographicAdmissionStore for MemoryStore {
         }
         let Ok(expires_at) = pos_core::checked_append_identity_expires_at(admitted_at) else {
             return Ok(GeographicAdmissionOutcome::Unavailable);
-        };
-        let Some(existing_state) = self.timelines.get(&timeline) else {
-            return Err(CoreError::TimelineNotFound(timeline));
         };
         let mut staged_state = existing_state.clone();
         let event_id = EventId::new();
@@ -8810,8 +8816,8 @@ mod tests {
     #[test]
     fn origin_overflow_rejects_geographic_admission_without_sidecars() {
         let mut store = new_store();
-        let timeline = store.create_timeline("geo-origin-overflow").test_ok();
         let entity = EntityId::new();
+        let timeline = timeline_owned_by(&mut store, "geo-origin-overflow", entity);
         let request = GeoLocationAdmissionRequestV1::from_input(GeoLocationAdmissionInputV1::new(
             timeline.id(),
             entity,
@@ -8844,8 +8850,8 @@ mod tests {
     #[test]
     fn origin_overflow_rejects_geo_cell_admission_without_sidecars() {
         let mut store = new_store();
-        let timeline = store.create_timeline("geo-cell-origin-overflow").test_ok();
         let entity = EntityId::new();
+        let timeline = timeline_owned_by(&mut store, "geo-cell-origin-overflow", entity);
         let draft = geo_cell_draft(
             timeline.id(),
             entity,
@@ -9311,6 +9317,13 @@ mod tests {
         .test_ok()
     }
 
+    /// Geographic evidence about a person goes only to their own Timeline.
+    fn timeline_owned_by(store: &mut MemoryStore, name: &str, owner: EntityId) -> Timeline {
+        store
+            .create_timeline_with_meta(TimelineMeta::root_owned(name, owner))
+            .test_ok()
+    }
+
     fn pair_geographic_enrollment(
         store: &mut MemoryStore,
         timeline: TimelineId,
@@ -9397,7 +9410,7 @@ mod tests {
         let mut overflow = fixture_store(MemoryStore::with_clock(Box::new(
             pos_core::FixedAdmissionClock(WallTime::from_micros(u64::MAX)),
         )));
-        let timeline = overflow.create_timeline("geo-expiry-overflow").test_ok();
+        let timeline = timeline_owned_by(&mut overflow, "geo-expiry-overflow", entity);
         let request = GeoLocationAdmissionRequestV1::from_input(GeoLocationAdmissionInputV1::new(
             timeline.id(),
             entity,
@@ -9424,10 +9437,8 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     fn geo_cell_duplicate_verifier_rejects_private_corruption() {
         let mut store = new_store();
-        let timeline = store
-            .create_timeline("geo-cell-private-corruption")
-            .test_ok();
         let entity = EntityId::new();
+        let timeline = timeline_owned_by(&mut store, "geo-cell-private-corruption", entity);
         let cell = ValidatedGeoCellV1::from_adr031_bytes(&CanonicalBytes::from_static(
             b"\xa4eindexo8928308280fffff\x66systemeh3-v4\x6aresolution\x09kcell_format\x01",
         ))
@@ -9843,10 +9854,8 @@ mod tests {
     #[test]
     fn geo_cell_expiry_purge_is_atomic_when_later_admission_work_fails() {
         let mut store = new_store();
-        let timeline = store
-            .create_timeline("geo-cell-expiry-purge-atomicity")
-            .test_ok();
         let entity = EntityId::new();
+        let timeline = timeline_owned_by(&mut store, "geo-cell-expiry-purge-atomicity", entity);
         let draft = geo_cell_draft(
             timeline.id(),
             entity,
@@ -9885,7 +9894,13 @@ mod tests {
             .get_mut(&fingerprint)
             .test_ok()
             .expires_at = WallTime::from_micros(0);
-        store.timelines.remove(&timeline.id()).test_ok();
+        store
+            .timelines
+            .get_mut(&timeline.id())
+            .test_ok()
+            .timeline
+            .meta
+            .fork_point = Some((TimelineId::new(), Seq::from_u64(u64::MAX)));
 
         assert!(store.admit(request).is_err());
         assert!(store.geographic_cell_dedup.contains_key(&fingerprint));
@@ -9905,8 +9920,8 @@ mod tests {
         store
             .bind_empty_store_mode(GatewayModeBindingHostV1::new().authorize_bind(profile))
             .test_ok();
-        let cell_timeline = store.create_timeline("bound-geo-cell").test_ok().id();
         let cell_entity = EntityId::new();
+        let cell_timeline = timeline_owned_by(&mut store, "bound-geo-cell", cell_entity).id();
         let draft = geo_cell_draft(
             cell_timeline,
             cell_entity,
@@ -9938,8 +9953,9 @@ mod tests {
         store
             .set_geo_cell_admission_fence(cell_timeline, cell_entity, cell.fence().clone())
             .test_ok();
-        let location_timeline = store.create_timeline("bound-owntracks").test_ok().id();
         let location_entity = EntityId::new();
+        let location_timeline =
+            timeline_owned_by(&mut store, "bound-owntracks", location_entity).id();
         pair_geographic_enrollment(
             &mut store,
             location_timeline,
@@ -10042,8 +10058,8 @@ mod tests {
     #[test]
     fn geographic_admission_keeps_private_sidecars_in_lockstep_with_timeline_lifecycle() {
         let mut store = MemoryStore::default();
-        let timeline = store.create_timeline("protected").test_ok();
         let entity = EntityId::new();
+        let timeline = timeline_owned_by(&mut store, "protected", entity);
         assert_missing_geo_fence_is_rejected(&mut store, timeline.id());
         pair_geographic_enrollment(
             &mut store,
@@ -10084,8 +10100,8 @@ mod tests {
         assert_eq!(store.geographic_admission_snapshots.len(), 1);
         assert_eq!(store.geographic_admission_links.len(), 1);
 
-        let (retained_timeline, retained_entity) =
-            (store.create_timeline("retained").test_ok(), EntityId::new());
+        let retained_entity = EntityId::new();
+        let retained_timeline = timeline_owned_by(&mut store, "retained", retained_entity);
         store.revoke_owntracks_enrollment().test_ok();
         pair_geographic_enrollment(
             &mut store,
@@ -10166,8 +10182,8 @@ mod tests {
 
     fn replay_fixture() -> ReplayFixture {
         let mut store = MemoryStore::default();
-        let timeline = store.create_timeline("replay-verifier").test_ok();
         let entity = EntityId::new();
+        let timeline = timeline_owned_by(&mut store, "replay-verifier", entity);
         pair_geographic_enrollment(
             &mut store,
             timeline.id(),

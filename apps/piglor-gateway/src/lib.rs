@@ -261,6 +261,13 @@ mod coverage_tests {
     use pos_store::memory::MemoryStore;
     use std::path::Path;
 
+    /// Geographic evidence about a person goes only to their own Timeline.
+    fn owned_timeline(store: &mut MemoryStore, name: &str, owner: EntityId) -> pos_core::Timeline {
+        store
+            .create_timeline_with_meta(pos_core::TimelineMeta::root_owned(name, owner))
+            .test_ok()
+    }
+
     struct SameNameForeignPlugin {
         id: PluginId,
     }
@@ -1116,8 +1123,8 @@ mod coverage_tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     async fn privileged_geographic_admission_notifies_only_new_events() {
         let mut store = MemoryStore::default();
-        let timeline = store.create_timeline("geo-gateway").test_ok();
         let entity = EntityId::new();
+        let timeline = owned_timeline(&mut store, "geo-gateway", entity);
         store
             .pair_owntracks_enrollment(OwnTracksEnrollmentRequestV1::new(
                 timeline.id(),
@@ -1175,8 +1182,8 @@ mod coverage_tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     async fn a_quarantined_authority_refuses_geographic_admission() -> Check {
         let mut store = MemoryStore::default();
-        let timeline = store.create_timeline("geo-quarantine").test_ok();
         let entity = EntityId::new();
+        let timeline = owned_timeline(&mut store, "geo-quarantine", entity);
         store
             .pair_owntracks_enrollment(OwnTracksEnrollmentRequestV1::new(
                 timeline.id(),
@@ -1224,8 +1231,8 @@ mod coverage_tests {
         const SECRET: [u8; 32] = [29; 32];
 
         let mut store = MemoryStore::default();
-        let timeline = store.create_timeline("owntracks-quarantine").test_ok();
         let entity = EntityId::new();
+        let timeline = owned_timeline(&mut store, "owntracks-quarantine", entity);
         let mut material = Vec::with_capacity(96);
         material.extend_from_slice(b"pigloros/owntracks/verifier/v1\0");
         material.extend_from_slice(&HANDLE);
@@ -1288,8 +1295,8 @@ mod coverage_tests {
     async fn privileged_geographic_admission_refuses_a_revoked_grant() {
         for revoked in [false, true] {
             let mut store = MemoryStore::default();
-            let timeline = store.create_timeline("geo-revocation-fence").test_ok();
             let entity = EntityId::new();
+            let timeline = owned_timeline(&mut store, "geo-revocation-fence", entity);
             store
                 .pair_owntracks_enrollment(OwnTracksEnrollmentRequestV1::new(
                     timeline.id(),
@@ -1347,8 +1354,8 @@ mod coverage_tests {
         const SECRET: [u8; 32] = [29; 32];
 
         let mut store = MemoryStore::default();
-        let timeline = store.create_timeline("owntracks-rate-limit").test_ok();
         let entity = EntityId::new();
+        let timeline = owned_timeline(&mut store, "owntracks-rate-limit", entity);
         let mut material = Vec::with_capacity(96);
         material.extend_from_slice(b"pigloros/owntracks/verifier/v1\0");
         material.extend_from_slice(&HANDLE);
