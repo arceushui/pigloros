@@ -166,6 +166,22 @@ printf 'CI SDK headroom after (inodes)\\n'
 df -i -- / "${GITHUB_WORKSPACE}" "${RUNNER_TEMP}"
 """,
 }
+# The test shards and the ASan jobs need less space than the runner starts with,
+# so they delete the SDKs only below this; coverage always deletes them.
+SDK_KEEP_FREE_GIB = 70
+SDK_KEEP_FREE_CHECK = f"""ci_sdk_keep_free_bytes=$(({SDK_KEEP_FREE_GIB} * 1024 * 1024 * 1024))
+ci_root_free_bytes="$(df -B1 --output=avail -- / | tail -n 1 | tr -dc '0-9')"
+if (( ci_root_free_bytes >= ci_sdk_keep_free_bytes )); then
+  printf 'CI SDKs kept: %s bytes free on /\\n' "${{ci_root_free_bytes}}"
+  exit 0
+fi
+"""
+EXPECTED_SDK_HEADROOM_WHEN_SHORT_STEP = {
+    **EXPECTED_SDK_HEADROOM_STEP,
+    "run": EXPECTED_SDK_HEADROOM_STEP["run"].replace(
+        "ci_root_device=", SDK_KEEP_FREE_CHECK + "ci_root_device=", 1
+    ),
+}
 EXPECTED_DISK_REPORT_STEP = {
     "name": "Report free disk space",
     "if": "${{ always() && runner.os == 'Linux' }}",
@@ -180,7 +196,7 @@ EXPECTED_BUILD_JOB = {
     "timeout-minutes": 60,
     "steps": [
         {"uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"},
-        EXPECTED_SDK_HEADROOM_STEP,
+        EXPECTED_SDK_HEADROOM_WHEN_SHORT_STEP,
         {"run": "rm -f rust-toolchain.toml"},
         {
             "uses": "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8",
@@ -286,7 +302,7 @@ EXPECTED_STRATEGY = {
 }
 EXPECTED_SETUP_STEPS = [
     {"uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"},
-    EXPECTED_SDK_HEADROOM_STEP,
+    EXPECTED_SDK_HEADROOM_WHEN_SHORT_STEP,
     {"run": "rm -f rust-toolchain.toml"},
     {
         "uses": "dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8",
