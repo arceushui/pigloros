@@ -321,25 +321,26 @@ no route creates an Actuation.
   differs from `payload.actor_entity_id`, or a payload the Gateway refuses (such as an integer
   `params` member or an unknown `action_kind`), is `422 admission-rejected`. The authority
   decision follows (`401`, `403 unauthorized`, `403 revoked`, the denial-record `429` and `503`).
-  After it the Gateway checks that the host has a World composition installed (`409
-  incompatible-profile` if it has not), and that action admission is not latched (see *Purge and
-  readiness* below). The Principal then takes one of four in-flight slots
-  (`simulated_action_concurrent_operations`); a fifth concurrent request, an exact retry
-  included, is a retryable `429` without `Retry-After`. The preview is then looked up: an unknown
-  preview, another Principal's, a preview of another actor and a preview that is not `committed`
-  all answer the same `404 not-found-or-unavailable`. The preview's consent is checked next, and a
-  revoked one is `403 revoked`, also for an exact retry. One store command then answers, in
+  After it action admission must not be latched (see *Purge and readiness* below). The Principal
+  then takes one of four in-flight slots (`simulated_action_concurrent_operations`); a fifth
+  concurrent request, an exact retry included, is a retryable `429` without `Retry-After`. The
+  preview is then looked up: an unknown preview, another Principal's, a preview of another actor
+  and a preview that is not `committed` all answer the same `404 not-found-or-unavailable`. The
+  preview's consent is checked next, and a revoked one is `403 revoked`, also for an exact retry.
+  One store command then answers, in
   order, `403 deleted` for an erased factual Timeline, the exact retry (`200`),
   `409 idempotency-conflict`, `409 append-conflict` for an absent factual Timeline,
   `409 incompatible-profile` for a live profile the current trust policy refuses, the per-minute
   quota and the Timeline ceilings (`429`), the ActionApprover (`422 approval-rejected`) and the
   commit (`201`). A refused live profile leaves no Event, no factual Timeline and no quota count.
   A stale `observed_seq` of a recorded factual Timeline is answered by the commit, so it gets the
-  refusal too.
+  refusal too. On a host without a World composition, the `404` above and any request that finds no
+  receipt, a stale observation included, are `409 incompatible-profile`; the live profile, quota,
+  ceiling, approver and commit steps never run.
 - **The release composition.** The release composition installs a World composition only when it
-  was started with `--allow-positive-registration` over an installed live profile; otherwise every
-  authorized, well-formed request is `409 incompatible-profile` (`retryable: false`). Every answer
-  that precedes that step in the order above is the same either way.
+  was started with `--allow-positive-registration` over an installed live profile; otherwise no
+  fresh action is admitted: an exact retry of an accepted action answers `200`, and a request that
+  finds no preview or no receipt is `409 incompatible-profile` (`retryable: false`).
 - **The factual Timeline.** The factual Timeline of a preview is derived from its `preview_id`
   and owned by the preview's actor. It is created by the first attempt that passes the ceilings,
   before approval and commit, so a first attempt that the approver or a later check refuses
@@ -856,6 +857,10 @@ receipt or projection, an export page or member body, a Timeline Projection, and
    mechanism and only a precedent for rule 3: the Gateway never sends it, and a client must not
    wait for it.
 
+As an exception to rules 2 and 3, a client may keep, for each thing the person made, its kind, id,
+revision, time and mark, also after an erasure; it may also keep the person's own unsettled
+requests, which get no exception after an erasure: it drops them with the copies of rule 3.
+
 ## Problems
 
 Every failure body has `type` (`urn:pigloros:gateway:v1:problem:<code>`), `title`, `status`,
@@ -883,8 +888,11 @@ boundary, and the protected API has no separate credential scheme. A request nam
 acts as in the optional `x-piglor-actor-entity` header, which the Principal's grant must cover; a
 Society Signal's `entity_id` must be that entity. `/health`, `/`, `/ledger`, and `GET /v1/ledger`
 are public. When configured, `POST /v1/bridges/owntracks` uses its paired Basic authentication
-credential instead of the Local Principal. A non-loopback listener exposes only the public
-Prediction Ledger routes. A host without a provisioned Local Principal answers every protected operation
+credential instead of the Local Principal. A missing credential, or one that matches no active
+pairing, is `401 unauthenticated`. A location the pairing or its consent does not permit, or about
+anyone but the Timeline's owner, is `403 unauthorized`; only that owner is told `403 deleted` when
+the Timeline is frozen for erasure. Neither records anything. A non-loopback listener exposes only
+the public Prediction Ledger routes. A host without a provisioned Local Principal answers every protected operation
 `401 unauthenticated` before reading its body, and so does a request without a valid actor. A
 denied createPrediction is `403 unauthorized` or `403 revoked`, like a write while Ledger writes
 are disabled. An authority decision precedes any protected
@@ -979,8 +987,8 @@ window is enforced by the Gateway contract checks in CI.
    catalogue. The release composition registers the live Gateway action
    entry and installs a World composition only when it was started with
    `--allow-positive-registration` over an installed live profile. Otherwise fresh Decision Preview
-   requests return `409 incompatible-profile` in both modes, as does every authorized,
-   well-formed simulated action. A fresh Fork or ensemble request is `409 incompatible-profile`
+   requests return `409 incompatible-profile` in both modes, as does a simulated action that finds
+   no preview or no receipt. A fresh Fork or ensemble request is `409 incompatible-profile`
    either way, because the release composition installs no admission inputs for one. An action is
    admitted under the Gateway's live profile, which its request does not name: on a Gateway that
    registered, a fresh `submitAction` or `submitSimulatedAction` is `409 incompatible-profile` while

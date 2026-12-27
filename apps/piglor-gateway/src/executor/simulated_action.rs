@@ -11,7 +11,9 @@
 //! - `commit_simulated_action` re-runs that lookup, finds an exact retry
 //!   inside the factual Timeline's erasure fence, refuses a fresh attempt
 //!   whose live row is refused, counts it, opens the factual Timeline under
-//!   its two ceilings, and admits the action through the host admission.
+//!   its two ceilings, and admits the action through the host admission;
+//! - `retry_simulated_action` serves a Gateway without a World catalogue: the
+//!   same lookups, then the retained receipt or a refusal.
 //!
 //! The Decision Preview read derives the preview's factual Timeline and its
 //! last action with `preview_actions` (P20). Its backwards scan follows
@@ -227,12 +229,64 @@ fn committed_preview(
     })
 }
 
+/// The store command of a Gateway without a World catalogue: step 10.1 and
+/// the receipt lookup of step 10.2, and nothing after them.
+///
+/// # Errors
+/// [`SimulatedRefusalV1::IncompatibleProfile`] where no receipt is retained,
+/// and the refusals of the preview check and the lookup.
+pub(crate) fn retry_simulated_action(
+    host: &mut ErasureExecutionHostV1,
+    request: &SimulatedRequestV1,
+) -> CommitResult<SimulatedActionOutcomeV1> {
+    checked_preview(host, request)
+        .and_then(|(_, recorded)| {
+            if recorded {
+                retained_action(host, request)
+            } else {
+                Ok(None)
+            }
+        })
+        .and_then(|retained| {
+            retained.ok_or_else(|| {
+                SimulatedCommitErrorV1::Refused(SimulatedRefusalV1::IncompatibleProfile.into())
+            })
+        })
+        .map(|action| {
+            let factual = factual_timeline_id(request.preview_id);
+            SimulatedActionOutcomeV1 {
+                receipt: simulated_receipt(host, factual, action.event()),
+                retried: true,
+            }
+        })
+}
+
 /// Steps 10.1 and 10.2: the preview again, then the factual Timeline and
 /// the receipt lookup inside its erasure fence.
 fn checked_attempt(
     host: &mut ErasureExecutionHostV1,
     request: &SimulatedRequestV1,
 ) -> CommitResult<SimulatedAttemptV1> {
+    checked_preview(host, request).and_then(|(events, recorded)| {
+        let looked_up = if recorded {
+            retained_action(host, request)
+        } else {
+            first_observation(request.attempt)
+        };
+        looked_up.map(|retained| {
+            retained.map_or(SimulatedAttemptV1::Fresh { events, recorded }, |action| {
+                SimulatedAttemptV1::Retained(Box::new(action))
+            })
+        })
+    })
+}
+
+/// Step 10.1: the preview again, then the `decision-previews` Events and
+/// whether the store records the factual Timeline.
+fn checked_preview(
+    host: &mut ErasureExecutionHostV1,
+    request: &SimulatedRequestV1,
+) -> CommitResult<(Vec<Event>, bool)> {
     let actor = request.proposal.actor_entity_id;
     let preview = (request.preview_id, request.principal_id, actor);
     let factual = factual_timeline_id(request.preview_id);
@@ -244,13 +298,6 @@ fn checked_attempt(
         // already proved the caller's own committed preview.
         .and_then(|events| {
             recorded_factual(host, factual, actor).map(|recorded| (events, recorded))
-        })
-        .and_then(|(events, recorded)| {
-            retained_action(host, request, recorded).map(|retained| {
-                retained.map_or(SimulatedAttemptV1::Fresh { events, recorded }, |action| {
-                    SimulatedAttemptV1::Retained(Box::new(action))
-                })
-            })
         })
 }
 
@@ -316,20 +363,14 @@ fn factual_shape(timeline: Option<&Timeline>, actor: EntityId) -> PreviewResult<
         .ok_or(DecisionPreviewErrorV1::Internal)
 }
 
-/// Step 10.2: the retained receipt of an exact retry, looked up inside the
-/// factual Timeline's erasure fence after the decision is re-authorized,
-/// so a retry on a frozen Timeline is refused, never answered.
-///
-/// An absent factual Timeline holds no receipt: its first attempt must
-/// observe sequence 0, else the observation is stale.
+/// Step 10.2 on a recorded factual Timeline: the retained receipt of an
+/// exact retry, looked up inside its erasure fence after the decision is
+/// re-authorized, so a retry on a frozen Timeline is refused, never
+/// answered.
 fn retained_action(
     host: &mut ErasureExecutionHostV1,
     request: &SimulatedRequestV1,
-    recorded: bool,
 ) -> CommitResult<Option<AdmittedAction>> {
-    if !recorded {
-        return first_observation(request.attempt);
-    }
     let timeline = factual_timeline_id(request.preview_id);
     let authorized = &request.authorized;
     let looked_up = (timeline, &request.proposal, request.attempt);
@@ -387,8 +428,8 @@ fn audit_retry(
     authorization.record_audit_synchronously(fenced.audit().with_event_id(event_id));
 }
 
-/// The answer of an absent factual Timeline: a fresh attempt when its
-/// request observed sequence 0, else a stale observation.
+/// The answer of an absent factual Timeline, which holds no receipt: a fresh
+/// attempt when its request observed sequence 0, else a stale observation.
 fn first_observation(attempt: ActionAttemptRequest) -> CommitResult<Option<AdmittedAction>> {
     if attempt.observed_through == Some(Seq::ZERO) {
         Ok(None)

@@ -259,8 +259,8 @@ impl WorldReplayVerifierV1 for NestedVerifier {
     }
 }
 
-fn world(depth: usize) -> Fallible<World> {
-    let mut world = World::new(Shape::EmptyUnclassified, false)?;
+fn world(depth: usize, owned: bool) -> Fallible<World> {
+    let mut world = World::new(Shape::EmptyUnclassified, owned)?;
     for level in 2..depth {
         let parent = world.child_at(level - 2)?.id;
         let shape = if level % 2 == 0 {
@@ -590,12 +590,17 @@ fn run_cases(
     Ok(())
 }
 
-fn hide_geographic_member<S>(store: &mut S, timeline: TimelineId, head: u64) -> Fallible<()>
+fn hide_geographic_member<S>(
+    store: &mut S,
+    owner: Option<EntityId>,
+    timeline: TimelineId,
+    head: u64,
+) -> Fallible<()>
 where
     S: EventStore + OwnTracksEnrollmentStore + GeoLocationAdmissionStore,
 {
     assert_eq!(store.protected_logical_head(timeline)?, Seq::from_u64(head));
-    let entity = EntityId::new();
+    let entity = owner.ok_or("an owned world")?;
     let consent = ([0x41; 32], 8, [0x42; 32]);
     store.pair_owntracks_enrollment(OwnTracksEnrollmentRequestV1::new(
         timeline,
@@ -666,7 +671,7 @@ fn late_common_root_sqlite(
 ) -> Fallible<()> {
     let mut store = SqliteStore::open(path)?;
     store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
-    hide_geographic_member(&mut store, world.root, 4)?;
+    hide_geographic_member(&mut store, world.owner, world.root, 4)?;
     drop(store);
     let host = ErasureExecutionHostV1::open_with_authority(
         StoreConfig::Sqlite {
@@ -687,12 +692,49 @@ fn late_common_root_sqlite(
     Ok(())
 }
 
+/// Only the Timeline owner's location is admitted, so the runs that hide a
+/// member need an owned world.
+fn hidden_common_root_cases(depth: usize, destroyed: bool) -> Fallible<()> {
+    let world = world(depth, true)?;
+    let mut memory = MemoryStore::new();
+    let required = populate(&mut memory, &world, destroyed)?;
+    let verifier = verifier(&world, &required)?;
+    let composition =
+        ErasureCoordinatorCompositionV1::closed().with_world_replay_verifier(verifier.clone());
+    hide_geographic_member(&mut memory, world.owner, world.root, 4)?;
+    let host = ErasureExecutionHostV1::recover_memory_fixture_with_authority(
+        memory,
+        &composition,
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    )?;
+    run_hidden_common_root_cases(host, &world, &verifier)?;
+
+    let uri = format!(
+        "file:pigloros-561-nested-hidden-{}?mode=memory&cache=shared",
+        TimelineId::new(),
+    );
+    let keeper = SqliteStore::open(&uri)?;
+    let mut sqlite = SqliteStore::open(&uri)?;
+    assert_eq!(populate(&mut sqlite, &world, destroyed)?, required);
+    drop(sqlite);
+    late_common_root_sqlite(&uri, false, &world, &verifier, &composition)?;
+    drop(keeper);
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("nested-hidden.sqlite");
+    let path = path.to_str().ok_or("utf-8 path")?;
+    let mut sqlite = SqliteStore::open(path)?;
+    assert_eq!(populate(&mut sqlite, &world, destroyed)?, required);
+    drop(sqlite);
+    late_common_root_sqlite(path, true, &world, &verifier, &composition)
+}
+
 #[test]
 fn imported_nested_and_max_depth_histories_keep_exact_cuts_and_atomic_public_consumers(
 ) -> Fallible<()> {
     for depth in [2, 8, 9] {
         for destroyed in [false, true] {
-            let world = world(depth)?;
+            let world = world(depth, false)?;
             let mut memory = MemoryStore::new();
             let required = populate(&mut memory, &world, destroyed)?;
             let verifier = verifier(&world, &required)?;
@@ -704,17 +746,6 @@ fn imported_nested_and_max_depth_histories_keep_exact_cuts_and_atomic_public_con
                 ErasureRecoveryLimitsV1::compiled_maximum(),
             )?;
             run_cases(host, &world, &verifier)?;
-            if depth <= 8 {
-                let mut memory = MemoryStore::new();
-                assert_eq!(populate(&mut memory, &world, destroyed)?, required);
-                hide_geographic_member(&mut memory, world.root, 4)?;
-                let host = ErasureExecutionHostV1::recover_memory_fixture_with_authority(
-                    memory,
-                    &composition,
-                    ErasureRecoveryLimitsV1::compiled_maximum(),
-                )?;
-                run_hidden_common_root_cases(host, &world, &verifier)?;
-            }
             let uri = format!(
                 "file:pigloros-561-nested-{}?mode=memory&cache=shared",
                 TimelineId::new(),
@@ -729,9 +760,6 @@ fn imported_nested_and_max_depth_histories_keep_exact_cuts_and_atomic_public_con
                 ErasureRecoveryLimitsV1::compiled_maximum(),
             )?;
             run_cases(host, &world, &verifier)?;
-            if depth <= 8 {
-                late_common_root_sqlite(&uri, false, &world, &verifier, &composition)?;
-            }
             drop(keeper);
             let directory = tempfile::tempdir()?;
             let path = directory.path().join("nested-imported.sqlite");
@@ -754,7 +782,7 @@ fn imported_nested_and_max_depth_histories_keep_exact_cuts_and_atomic_public_con
             )?;
             run_cases(host, &world, &verifier)?;
             if depth <= 8 {
-                late_common_root_sqlite(path, true, &world, &verifier, &composition)?;
+                hidden_common_root_cases(depth, destroyed)?;
             }
         }
     }

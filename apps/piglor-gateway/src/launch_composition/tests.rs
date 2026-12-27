@@ -551,6 +551,17 @@ fn count_attempts(gateway: &Gateway, attempts: u32) {
     drop(quota);
 }
 
+/// No attempt past those [`count_attempts`] added is counted.
+fn assert_quota_open(gateway: &Gateway) {
+    let open = gateway
+        .simulated_actions
+        .quota
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .check(PRINCIPAL, Instant::now());
+    assert_eq!(open, Ok(()));
+}
+
 /// A composed Gateway that accepted one action on each route, and holds a
 /// second committed preview without one.
 struct Accepted {
@@ -620,11 +631,6 @@ impl Accepted {
             simulate(gateway, self.preview, "s-1", (2, 1)).await?,
             Err("Gateway(IngressConflict)".to_owned())
         );
-        // A stale observation of an absent factual Timeline is still stale.
-        assert_eq!(
-            simulate(gateway, self.unused_preview, "s-0", (1, 1)).await?,
-            Err("Gateway(ActionObservationStale)".to_owned())
-        );
         Ok(())
     }
 
@@ -632,6 +638,11 @@ impl Accepted {
     /// Event, no factual Timeline and no counted attempt.
     async fn assert_fresh_refused(&self) -> TestResult {
         let Self { gateway, room, .. } = self;
+        // A stale observation of an absent factual Timeline is still stale.
+        assert_eq!(
+            simulate(gateway, self.unused_preview, "s-0", (1, 1)).await?,
+            Err("Gateway(ActionObservationStale)".to_owned())
+        );
         // One attempt is left in the window, so a counted refusal shows.
         count_attempts(gateway, MAX_SIMULATED_ACTIONS_PER_MINUTE - 2);
         let second = move_of(actor()?, BODY, 2)?;
@@ -664,13 +675,110 @@ impl Accepted {
         assert_eq!(events_on(gateway, factual).await?, Some(1));
         let unopened = factual_timeline_id(self.unused_preview);
         assert_eq!(events_on(gateway, unopened).await?, None);
-        let open = gateway
-            .simulated_actions
-            .quota
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .check(PRINCIPAL, Instant::now());
-        assert_eq!(open, Ok(()));
+        assert_quota_open(gateway);
+        Ok(())
+    }
+
+    /// This fixture with its Gateway restarted under `registration`, over a
+    /// live row the trust policy has revoked when `revoked`.
+    async fn restarted(
+        self,
+        revoked: bool,
+        registration: PositiveRegistrationV1,
+    ) -> TestResult<Self> {
+        let Self {
+            deployment,
+            directory,
+            gateway,
+            room,
+            action,
+            preview,
+            simulated,
+            unused_preview,
+        } = self;
+        if revoked {
+            Refusal::Successor(revoke_digest).apply(&deployment)?;
+        }
+        gateway.shutdown().await?;
+        drop(gateway);
+        let gateway = composed(&directory, registration, &deployment, &Row::ALL)?;
+        Ok(Self {
+            deployment,
+            directory,
+            gateway,
+            room,
+            action,
+            preview,
+            simulated,
+            unused_preview,
+        })
+    }
+
+    /// A Gateway that registered nothing admits nothing without a receipt,
+    /// counts no attempt and opens no Timeline.
+    async fn assert_unregistered_refuses(&self) -> TestResult {
+        let Self { gateway, room, .. } = self;
+        let second = move_of(actor()?, BODY, 2)?;
+        let fresh = submit(gateway, *room, "a-2", second).await;
+        assert!(
+            fresh
+                .as_ref()
+                .is_err_and(|error| error.contains("UnknownEventType")),
+            "{fresh:?}"
+        );
+        let keyless = gateway
+            .submit_proposed_action(&room.to_string(), move_of(actor()?, BODY, 1)?)
+            .await;
+        assert!(keyless.is_err(), "{keyless:?}");
+        // A new key, an unknown preview, and an absent factual Timeline
+        // observed as it is or stale.
+        for (preview_id, key, attempt) in [
+            (self.preview, "s-2", (2, 1)),
+            (EventId::new(), "s-3", (1, 0)),
+            (self.unused_preview, "s-4", (1, 0)),
+            (self.unused_preview, "s-5", (1, 1)),
+        ] {
+            assert_eq!(
+                simulate(gateway, preview_id, key, attempt).await?,
+                unadmitted()
+            );
+        }
+        assert_quota_open(gateway);
+        assert_eq!(events_on(gateway, *room).await?, Some(1));
+        let factual = factual_timeline_id(self.preview);
+        assert_eq!(events_on(gateway, factual).await?, Some(1));
+        let unopened = factual_timeline_id(self.unused_preview);
+        assert_eq!(events_on(gateway, unopened).await?, None);
+        Ok(())
+    }
+
+    /// A latched Gateway answers nothing, and neither an erased factual
+    /// Timeline nor a revoked preview consent answers a retry.
+    async fn assert_retries_withheld(&self) -> TestResult {
+        let Self { gateway, .. } = self;
+        gateway.action_readiness.set_ready(false);
+        for (key, attempt) in [("s-1", (1, 0)), ("s-2", (2, 1))] {
+            assert_eq!(
+                simulate(gateway, self.preview, key, attempt).await?,
+                Err("Refused(AdmissionUnready)".to_owned())
+            );
+        }
+        gateway.action_readiness.set_ready(true);
+
+        freeze(gateway, factual_timeline_id(self.preview)).await?;
+        assert_eq!(
+            simulate(gateway, self.preview, "s-1", (1, 0)).await?,
+            Err("Gateway(Store(ErasureAccessFrozen))".to_owned())
+        );
+
+        revoke_consent(gateway).await?;
+        let retry = simulate(gateway, self.preview, "s-1", (1, 0)).await?;
+        assert!(
+            retry
+                .as_ref()
+                .is_err_and(|error| error.starts_with("Gateway(AuthorizationDenied")),
+            "{retry:?}"
+        );
         Ok(())
     }
 }
@@ -757,46 +865,55 @@ async fn a_successor_that_accepts_the_live_row_again_lets_actions_through() -> T
     Ok(())
 }
 
+/// An absent receipt on a Gateway without a World catalogue.
+fn unadmitted() -> Answer {
+    Err("Refused(IncompatibleProfile)".to_owned())
+}
+
+/// Freeze `timeline`, as an erasure of its owner does.
+async fn freeze(gateway: &Gateway, timeline: TimelineId) -> TestResult {
+    on_host(gateway, move |host| {
+        host.freeze_timeline_for_test(timeline);
+        Ok(())
+    })
+    .await
+}
+
+/// Revoke the Principal's consent through the served route.
+async fn revoke_consent(gateway: &Gateway) -> TestResult {
+    let app = app_of(gateway);
+    let (_, session) = send(&app, "GET", "/v1/session", None, None).await?;
+    let body = json!({"consent_ref": session["consents"][0]["consent_ref"]});
+    let route = "/v1/me/consent-revocations";
+    let (status, _) = send(&app, "POST", route, Some("revoke"), Some(&body)).await?;
+    assert_eq!(status, StatusCode::CREATED);
+    Ok(())
+}
+
+/// The two starts that register nothing: one over a refused live row, and one
+/// without the start option over a row that passes.
 #[tokio::test]
-async fn a_restart_over_a_refused_live_row_registers_no_action_route() -> TestResult {
-    let Accepted {
-        deployment,
-        directory,
-        gateway,
-        room,
-        action,
-        preview,
-        ..
-    } = Accepted::compose().await?;
-    Refusal::Successor(revoke_digest).apply(&deployment)?;
-    gateway.shutdown().await?;
-    drop(gateway);
-    // Without the start option both routes answer the same way.
-    for registration in [
-        PositiveRegistrationV1::Allowed,
-        PositiveRegistrationV1::Refused,
+async fn a_restart_that_registers_nothing_answers_only_exact_retries() -> TestResult {
+    for (revoked, registration) in [
+        (true, PositiveRegistrationV1::Allowed),
+        (false, PositiveRegistrationV1::Refused),
     ] {
-        let restarted = composed(&directory, registration, &deployment, &Row::ALL)?;
-        assert!(!restarted.registration_active());
-        let first = move_of(actor()?, BODY, 1)?;
-        assert_eq!(
-            submit(&restarted, room, "a-1", first).await,
-            Ok((action, true))
-        );
-        let second = move_of(actor()?, BODY, 2)?;
-        let fresh = submit(&restarted, room, "a-2", second).await;
-        assert!(
-            fresh
-                .as_ref()
-                .is_err_and(|error| error.contains("UnknownEventType")),
-            "{fresh:?}"
-        );
-        assert_eq!(
-            simulate(&restarted, preview, "s-2", (2, 1)).await?,
-            Err("Refused(IncompatibleProfile)".to_owned())
-        );
-        assert_eq!(events_on(&restarted, room).await?, Some(1));
-        restarted.shutdown().await?;
+        let restarted = Accepted::compose()
+            .await?
+            .restarted(revoked, registration)
+            .await?;
+        assert!(!restarted.gateway.registration_active());
+        assert!(!restarted.gateway.world_composed());
+        // No route holds the live row, so no action request reads the trust
+        // policy.
+        assert!(!restarted.gateway.submit_action_row_refused().await);
+        assert!(!restarted.gateway.simulated_row_refused().await);
+        // One attempt is left in the window, so a counted one shows.
+        count_attempts(&restarted.gateway, MAX_SIMULATED_ACTIONS_PER_MINUTE - 1);
+        restarted.assert_retries_answered().await?;
+        restarted.assert_unregistered_refuses().await?;
+        restarted.assert_retries_withheld().await?;
+        restarted.gateway.shutdown().await?;
         drop(restarted);
     }
     Ok(())

@@ -275,6 +275,13 @@ mod coverage_tests {
     use pos_store::memory::MemoryStore;
     use std::path::Path;
 
+    /// Geographic evidence about a person goes only to their own Timeline.
+    fn owned_timeline(store: &mut MemoryStore, name: &str, owner: EntityId) -> pos_core::Timeline {
+        store
+            .create_timeline_with_meta(pos_core::TimelineMeta::root_owned(name, owner))
+            .test_ok()
+    }
+
     struct SameNameForeignPlugin {
         id: PluginId,
     }
@@ -1130,8 +1137,8 @@ mod coverage_tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     async fn privileged_geographic_admission_notifies_only_new_events() {
         let mut store = MemoryStore::default();
-        let timeline = store.create_timeline("geo-gateway").test_ok();
         let entity = EntityId::new();
+        let timeline = owned_timeline(&mut store, "geo-gateway", entity);
         store
             .pair_owntracks_enrollment(OwnTracksEnrollmentRequestV1::new(
                 timeline.id(),
@@ -1189,8 +1196,8 @@ mod coverage_tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     async fn a_quarantined_authority_refuses_geographic_admission() -> Check {
         let mut store = MemoryStore::default();
-        let timeline = store.create_timeline("geo-quarantine").test_ok();
         let entity = EntityId::new();
+        let timeline = owned_timeline(&mut store, "geo-quarantine", entity);
         store
             .pair_owntracks_enrollment(OwnTracksEnrollmentRequestV1::new(
                 timeline.id(),
@@ -1238,8 +1245,8 @@ mod coverage_tests {
         const SECRET: [u8; 32] = [29; 32];
 
         let mut store = MemoryStore::default();
-        let timeline = store.create_timeline("owntracks-quarantine").test_ok();
         let entity = EntityId::new();
+        let timeline = owned_timeline(&mut store, "owntracks-quarantine", entity);
         let mut material = Vec::with_capacity(96);
         material.extend_from_slice(b"pigloros/owntracks/verifier/v1\0");
         material.extend_from_slice(&HANDLE);
@@ -1302,8 +1309,8 @@ mod coverage_tests {
     async fn privileged_geographic_admission_refuses_a_revoked_grant() {
         for revoked in [false, true] {
             let mut store = MemoryStore::default();
-            let timeline = store.create_timeline("geo-revocation-fence").test_ok();
             let entity = EntityId::new();
+            let timeline = owned_timeline(&mut store, "geo-revocation-fence", entity);
             store
                 .pair_owntracks_enrollment(OwnTracksEnrollmentRequestV1::new(
                     timeline.id(),
@@ -1361,8 +1368,8 @@ mod coverage_tests {
         const SECRET: [u8; 32] = [29; 32];
 
         let mut store = MemoryStore::default();
-        let timeline = store.create_timeline("owntracks-rate-limit").test_ok();
         let entity = EntityId::new();
+        let timeline = owned_timeline(&mut store, "owntracks-rate-limit", entity);
         let mut material = Vec::with_capacity(96);
         material.extend_from_slice(b"pigloros/owntracks/verifier/v1\0");
         material.extend_from_slice(&HANDLE);
@@ -1453,6 +1460,16 @@ mod coverage_tests {
         assert!(matches!(
             result,
             Err(super::GatewayError::Store(
+                pos_core::CoreError::GeographicAdmissionUnavailable
+            ))
+        ));
+        let head = gateway
+            .store
+            .location_writer_head(pos_core::TimelineId::new(), EntityId::new())
+            .await;
+        assert!(matches!(
+            head,
+            Err(super::executor::StoreExecutorError::Store(
                 pos_core::CoreError::GeographicAdmissionUnavailable
             ))
         ));
@@ -3254,6 +3271,9 @@ impl Gateway {
 
     /// Admit one geographic request after applying the host consent fence.
     ///
+    /// A location about anyone but the Timeline's owner, then one on a frozen
+    /// Timeline, is refused before consent is read.
+    ///
     /// The host reads the authoritative logical head while holding the same
     /// per-Timeline lock used by grant and revocation writes. The token is
     /// checked against that head and the grant's geographic resolution floor
@@ -3271,7 +3291,7 @@ impl Gateway {
         let consent_timeline_guard = self.lock_consent_timeline(request.timeline()).await;
         let timeline_head = self
             .store
-            .protected_logical_head(request.timeline())
+            .location_writer_head(request.timeline(), request.entity())
             .await?;
         self.consent_authority.validate_on_timeline(
             request.timeline(),
@@ -3303,7 +3323,7 @@ impl Gateway {
         let timeline = request.timeline();
         let entity = request.entity();
         let _consent_timeline_guard = self.lock_consent_timeline(timeline).await;
-        let timeline_head = self.store.protected_logical_head(timeline).await?;
+        let timeline_head = self.store.location_writer_head(timeline, entity).await?;
         self.consent_authority
             .validate_location_subject_on_timeline(timeline, entity, timeline_head.as_u64(), 0)?;
         let admission = self.store.admit_geo_location(request).await?;

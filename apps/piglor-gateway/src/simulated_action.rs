@@ -36,8 +36,8 @@ use crate::{
     executor::{
         decision_preview::PreviewQuotaV1,
         simulated_action::{
-            commit_simulated_action, lookup_simulated_preview, SimulatedCommitErrorV1,
-            SimulatedCommitV1, SimulatedLimitsV1, SimulatedRequestV1,
+            commit_simulated_action, lookup_simulated_preview, retry_simulated_action,
+            SimulatedCommitErrorV1, SimulatedCommitV1, SimulatedLimitsV1, SimulatedRequestV1,
         },
         ActionAttemptRequest, ActionCommandError, AuthorizedActionContext,
     },
@@ -200,7 +200,7 @@ impl ActionAdmissionReadinessV1 {
 #[derive(Clone)]
 pub(crate) struct SimulatedActionsV1 {
     /// The installed World action registry, or why there is none; without one
-    /// every request is `409 incompatible-profile`.
+    /// no fresh action is admitted and only an exact retry is answered.
     pub(crate) registry: Result<Arc<PluginRegistry>, Arc<WorldCatalogueAbsentV1>>,
     pub(crate) quota: Arc<Mutex<PreviewQuotaV1>>,
     in_flight: InFlightV1,
@@ -310,7 +310,8 @@ pub enum SimulatedActionErrorV1 {
 /// A fixed refusal of a simulated action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SimulatedRefusalV1 {
-    /// No World action catalogue is installed for the bound mode.
+    /// No World action catalogue is installed for the bound mode, and the
+    /// request retries no committed action.
     IncompatibleProfile,
     /// Receipt maintenance holds action admission unready.
     AdmissionUnready,
@@ -334,13 +335,16 @@ impl Gateway {
     ///
     /// The action is decided for `world.action.v1.submit` on its preview's
     /// factual Timeline, and the permit of that decision is held until the
-    /// last store command settles. The catalogue gate and the readiness
-    /// latch come before any lookup; the preview must be the actor's own
-    /// `committed` one, and its consent is re-checked before the commit
-    /// command. That command finds an exact retry inside the factual
-    /// Timeline's erasure fence, counts a fresh attempt, opens the factual
-    /// Timeline under its ceilings, and admits the action through the #319
-    /// host admission.
+    /// last store command settles. The readiness latch comes before any
+    /// lookup; the preview must be the actor's own `committed` one, and its
+    /// consent is re-checked before the commit command. That command finds an
+    /// exact retry inside the factual Timeline's erasure fence, counts a
+    /// fresh attempt, opens the factual Timeline under its ceilings, and
+    /// admits the action through the host admission.
+    ///
+    /// Without a World catalogue the command stops after the lookup: it
+    /// answers an exact retry, and any request that finds no preview or no
+    /// receipt is [`SimulatedRefusalV1::IncompatibleProfile`].
     ///
     /// # Errors
     /// The typed refusals of [`SimulatedActionErrorV1`]; a denial is
@@ -358,10 +362,18 @@ impl Gateway {
         let (authority, registry) = self
             .simulated_action_gated(&authorization, &request)
             .await?;
+        let composed = registry.is_some();
         let outcome = self
             .admit_simulated_action(&authorization, authority, registry, request)
             .await;
-        outcome
+        // Without a catalogue an unknown preview answers as a missing
+        // receipt does.
+        match outcome {
+            Err(SimulatedActionErrorV1::Preview(DecisionPreviewErrorV1::NotFound)) if !composed => {
+                Err(SimulatedRefusalV1::IncompatibleProfile.into())
+            }
+            answered => answered,
+        }
     }
 
     /// Steps 4 to 5a: the action decision, the installed catalogue, then
@@ -370,7 +382,7 @@ impl Gateway {
         &self,
         authorization: &Arc<GatewayAuthorization>,
         request: &SimulatedActionRequestV1,
-    ) -> Result<(SimulatedPermitV1, Arc<PluginRegistry>), SimulatedActionErrorV1> {
+    ) -> Result<(SimulatedPermitV1, Option<Arc<PluginRegistry>>), SimulatedActionErrorV1> {
         let authority = self.simulated_action_permit(authorization, request).await?;
         let registry = self.simulated_action_gate()?;
         Ok((authority, registry))
@@ -409,16 +421,11 @@ impl Gateway {
         }
     }
 
-    /// Steps 5 and 5a: the installed catalogue, then the readiness latch.
-    fn simulated_action_gate(&self) -> Result<Arc<PluginRegistry>, SimulatedActionErrorV1> {
-        let registry = self
-            .simulated_actions
-            .registry
-            .as_ref()
-            .map(Arc::clone)
-            .map_err(|_| SimulatedRefusalV1::IncompatibleProfile)?;
+    /// Steps 5 and 5a: the installed catalogue, if any, then the readiness
+    /// latch.
+    fn simulated_action_gate(&self) -> Result<Option<Arc<PluginRegistry>>, SimulatedActionErrorV1> {
         if self.action_readiness.admission_ready() {
-            Ok(registry)
+            Ok(self.simulated_actions.registry.as_ref().ok().cloned())
         } else {
             Err(SimulatedRefusalV1::AdmissionUnready.into())
         }
@@ -429,7 +436,7 @@ impl Gateway {
         &self,
         authorization: &Arc<GatewayAuthorization>,
         (permit, decision): SimulatedPermitV1,
-        registry: Arc<PluginRegistry>,
+        registry: Option<Arc<PluginRegistry>>,
         request: SimulatedActionRequestV1,
     ) -> Result<SimulatedActionOutcomeV1, SimulatedActionErrorV1> {
         let principal_id = *decision.principal().principal_id();
@@ -446,28 +453,28 @@ impl Gateway {
             .preview_consent(permit, consent_ref)
             .await
             .map_err(SimulatedActionErrorV1::Gateway)?;
-        let live_refused = self.simulated_row_refused().await;
-        let commit = SimulatedCommitV1 {
-            request: SimulatedRequestV1 {
-                preview_id: request.preview_id,
-                principal_id,
-                attempt: ActionAttemptRequest::new(
-                    Some(&request.idempotency_key),
-                    Some(request.observed_seq),
-                ),
-                proposal: request.proposal,
-                authorized: AuthorizedActionContext::new(
-                    Arc::clone(authorization),
-                    decision,
-                    self.bus.clone(),
-                )
-                .with_clock(self.simulated_actions.fence_clock)
-                .with_live_refused(live_refused),
-            },
-            registry,
-            limits: self.simulated_limits(),
+        let attempt = SimulatedRequestV1 {
+            preview_id: request.preview_id,
+            principal_id,
+            attempt: ActionAttemptRequest::new(
+                Some(&request.idempotency_key),
+                Some(request.observed_seq),
+            ),
+            proposal: request.proposal,
+            authorized: AuthorizedActionContext::new(
+                Arc::clone(authorization),
+                decision,
+                self.bus.clone(),
+            )
+            .with_clock(self.simulated_actions.fence_clock),
         };
-        let committed = self.simulated_commit(commit).await;
+        let committed = match registry {
+            Some(registry) => self.simulated_commit(attempt, registry).await,
+            None => {
+                self.simulated_command(move |host| retry_simulated_action(host, &attempt))
+                    .await
+            }
+        };
         // Any denial is recorded after the permit is released.
         drop(permit);
         let answer = self.simulated_answer(authorization, committed).await;
@@ -505,11 +512,20 @@ impl Gateway {
         }
     }
 
-    /// Step 10: the commit command on the store worker.
+    /// Step 10: the commit command on the store worker, under the verdict of
+    /// the route's live row.
     async fn simulated_commit(
         &self,
-        commit: SimulatedCommitV1,
+        mut request: SimulatedRequestV1,
+        registry: Arc<PluginRegistry>,
     ) -> Result<SimulatedActionOutcomeV1, SimulatedCommitErrorV1> {
+        let live_refused = self.simulated_row_refused().await;
+        request.authorized = request.authorized.with_live_refused(live_refused);
+        let commit = SimulatedCommitV1 {
+            request,
+            registry,
+            limits: self.simulated_limits(),
+        };
         let now = Instant::now();
         self.simulated_command(move |host| commit_simulated_action(host, &commit, now))
             .await
