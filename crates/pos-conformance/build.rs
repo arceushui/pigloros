@@ -2614,10 +2614,109 @@ fn build() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
-    // Without the Draft fixtures nothing includes a generated file, and no target needs openat2.
-    std::env::var_os("CARGO_FEATURE_DRAFT_FIXTURES").map_or(Ok(()), |_| build())
+/// The rows of the release table input, or none when the build names no input.
+fn release_tuples(out_dir: &Path) -> Result<Vec<ReleaseTupleV1<'static>>, Box<dyn Error>> {
+    env::var_os(RELEASE_TABLE_DIR_ENV_V1).map_or_else(
+        || Ok(Vec::new()),
+        |directory| {
+            // Cargo reruns a script that names a path which does not exist, so a
+            // changed input file can never leave a stale table embedded.
+            println!(
+                "cargo:rerun-if-changed={}",
+                out_dir.join("release-table-always-rerun").display()
+            );
+            load_release_table_v1(Path::new(&directory))
+                .map_err(|error| format!("release table input rejected: {error}").into())
+        },
+    )
 }
+
+/// Write one row's checked EPF1 bytes and return the row as Rust source.
+fn release_row_source(
+    out_dir: &Path,
+    index: usize,
+    tuple: &ReleaseTupleV1<'_>,
+) -> io::Result<String> {
+    let file = format!("release_table_{index}.epf1");
+    let source = format!(
+        "crate::ReleaseTupleV1 {{ scope: crate::DeploymentScopeV1::{:?}, \
+         profile_id: std::borrow::Cow::Borrowed({:?}), \
+         epf1: std::borrow::Cow::Borrowed(include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{file}\"))), \
+         epf1_digest: {:?}, source_tree_id: {:?}, dossier_digest: {:?}, \
+         anchor_policy_id: std::borrow::Cow::Borrowed({:?}), \
+         operator_public_key: {:?}, genesis_tps1_digest: {:?}, \
+         signing_key_id: {:?}, signing_root_version: {} }},\n",
+        tuple.scope,
+        tuple.profile_id,
+        tuple.epf1_digest,
+        tuple.source_tree_id,
+        tuple.dossier_digest,
+        tuple.anchor_policy_id,
+        tuple.operator_public_key,
+        tuple.genesis_tps1_digest,
+        tuple.signing_key_id,
+        tuple.signing_root_version,
+    );
+    std::fs::write(out_dir.join(file), &tuple.epf1).map(|()| source)
+}
+
+fn write_release_table(out_dir: &Path, tuples: &[ReleaseTupleV1<'_>]) -> io::Result<()> {
+    tuples
+        .iter()
+        .enumerate()
+        .map(|(index, tuple)| release_row_source(out_dir, index, tuple))
+        .collect::<io::Result<String>>()
+        .and_then(|rows| {
+            std::fs::write(
+                out_dir.join("release_table.rs"),
+                format!(
+                    "const COMPILED_RELEASE_TABLE_V1: &[crate::ReleaseTupleV1<'static>] = &[\n{rows}];\n"
+                ),
+            )
+        })
+}
+
+/// Check the release table input and compile in exactly the bytes that passed.
+fn emit_release_table() -> Result<(), Box<dyn Error>> {
+    println!("cargo:rerun-if-env-changed={RELEASE_TABLE_DIR_ENV_V1}");
+    let out_dir = output_directory()?;
+    let tuples = release_tuples(&out_dir)?;
+    write_release_table(&out_dir, &tuples).map_err(Into::into)
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    // The release table is checked with or without the Draft fixtures. Without them
+    // nothing includes a generated file, and no target needs openat2.
+    emit_release_table()
+        .and_then(|()| std::env::var_os("CARGO_FEATURE_DRAFT_FIXTURES").map_or(Ok(()), |_| build()))
+}
+
+// The library's own EPF1 codec and release table rules, so one script reads,
+// checks and embeds the same bytes.
+include!("src/bounded_syntax.rs");
+
+#[path = "src/shared_primitives.rs"]
+pub mod shared_primitives;
+use shared_primitives::{
+    decode_hex_digest, domain_digest, strictly_ordered, ReproducibilityClassV1,
+    UnknownEdgePolicyV1, DETERMINISTIC_BUDGET_HARD_CAPS_V1,
+};
+
+#[path = "src/execution_profile.rs"]
+pub mod execution_profile;
+use execution_profile::{ExecutionProfileContractErrorV1, ExecutionProfileV1};
+
+#[path = "src/execution_profile_rules.rs"]
+pub mod execution_profile_rules;
+use execution_profile_rules::{
+    validate_release_table_v1, DeploymentAnchorV1, DeploymentScopeV1, DeploymentTupleV1,
+    ExecutionProfileRowV1, ExecutionProfileRuleErrorV1, FailurePolicyDossierItemV1,
+    ReleaseFailurePolicyV1, ReviewedTreeFileV1,
+};
+
+#[path = "src/release_table.rs"]
+pub mod release_table;
+use release_table::{load_release_table_v1, ReleaseTupleV1, RELEASE_TABLE_DIR_ENV_V1};
 
 #[path = "src/catalog_auxiliary.rs"]
 pub mod catalog_auxiliary;

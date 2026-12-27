@@ -18,7 +18,7 @@ use piglor_ledger::LedgerView;
 use pos_core::{
     ConsentGrantPolicyV1, EntityId, ErasureRecoveryLimitsV1, EventStore,
     GeoLocationAdmissionFenceV1, OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore,
-    PrincipalRefV1,
+    PrincipalRefV1, TimelineMeta,
 };
 use pos_plugin_geo::{
     CompactLocationMetadata, CompactLocationObservation, SourceTimeBucket, V1SpatialCloaker,
@@ -781,8 +781,9 @@ async fn owntracks_canaries(telemetry: &TelemetryV1) -> TestResult<Vec<String>> 
     let directory = tempfile::tempdir()?;
     let path = store_path(&directory)?;
     let mut store = SqliteStore::open(&path)?;
-    let timeline = store.create_timeline("canary-owntracks-timeline")?.id();
     let entity = EntityId::new();
+    let meta = TimelineMeta::root_owned("canary-owntracks-timeline", entity);
+    let timeline = store.create_timeline_with_meta(meta)?.id();
     store.pair_owntracks_enrollment(OwnTracksEnrollmentRequestV1::new(
         timeline,
         entity,

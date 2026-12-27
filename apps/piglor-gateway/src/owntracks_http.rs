@@ -9,7 +9,7 @@ use axum::{
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
-use pos_core::{CanonicalBytes, CoreError};
+use pos_core::{CanonicalBytes, ConsentError, CoreError};
 use pos_plugin_geo::{
     CompactLocationMetadata, CompactLocationObservation, SourceTimeBucket, V1SpatialCloaker,
     Wgs84Point,
@@ -99,14 +99,36 @@ fn owntracks_response(result: &Result<OwnTracksIngressResult, GatewayError>) -> 
                 "unauthorized",
             ))
         }
-        Ok(OwnTracksIngressResult::Unavailable) | Err(_) => error(
-            ProblemV1::new(
-                ProblemCodeV1::TemporarilyUnavailable,
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-            )
-            .retryable(),
+        Ok(OwnTracksIngressResult::Unavailable) | Err(_) => {
+            error(unserved_problem(result.as_ref().err()))
+        }
+    }
+}
+
+/// The problem of a location that was not served: a consent or erasure refusal
+/// is final, anything else is worth retrying.
+fn unserved_problem(failure: Option<&GatewayError>) -> ProblemV1 {
+    match failure {
+        Some(GatewayError::Consent(
+            ConsentError::NoConsent
+            | ConsentError::Revoked
+            | ConsentError::Expired
+            | ConsentError::ModalityNotGranted
+            | ConsentError::GeoResolutionNotPermitted,
+        )) => ProblemV1::new(
+            ProblemCodeV1::Unauthorized,
+            StatusCode::FORBIDDEN,
+            "forbidden",
         ),
+        Some(GatewayError::Store(CoreError::ErasureAccessFrozen)) => {
+            ProblemV1::new(ProblemCodeV1::Deleted, StatusCode::FORBIDDEN, "deleted")
+        }
+        _ => ProblemV1::new(
+            ProblemCodeV1::TemporarilyUnavailable,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+        )
+        .retryable(),
     }
 }
 
@@ -249,16 +271,23 @@ mod tests {
 
     use super::{basic_credentials, minimize_location, owntracks_response, post_owntracks};
     use crate::telemetry::tests::{assert_commits, commits};
-    use crate::{Gateway, GatewayError, OwnTracksIngressResult};
+    use crate::{
+        problem::{ProblemCodeV1, ProblemV1},
+        Gateway, GatewayError, OwnTracksIngressResult, OwnTracksOwnerKey,
+    };
     use axum::{
         body::{to_bytes, Body},
         http::{header, HeaderMap, HeaderValue, StatusCode},
     };
     use pos_core::{
-        ConsentGrantPolicyV1, CoreError, EntityId, EventStore, GeoLocationAdmissionFenceV1,
-        OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore, TimelineId,
+        geo_admission::{GeoLocationAdmissionInputV1, GeoLocationAdmissionRequestV1},
+        CanonicalBytes, ConsentError, ConsentGrantPolicyV1, CoreError, EntityId,
+        ErasureContainmentGateV1, ErasureRecoveryLimitsV1, EventStore, GeoLocationAdmissionFenceV1,
+        OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore, Seq, TimelineId, TimelineMeta,
     };
-    use pos_store::{memory::MemoryStore, open_store, StoreConfig};
+    use pos_runtime::ErasureExecutionHostV1;
+    use pos_store::{memory::MemoryStore, open_store, sqlite::SqliteStore, StoreConfig};
+    use std::sync::Arc;
     use tokio::sync::mpsc;
 
     #[test]
@@ -359,6 +388,20 @@ mod tests {
 
     fn enrolled_store(
     ) -> Result<(MemoryStore, TimelineId, EntityId), Box<dyn std::error::Error + Send + Sync>> {
+        let entity = EntityId::new();
+        let mut store = MemoryStore::new();
+        let meta = TimelineMeta::root_owned("owntracks-http-test", entity);
+        let timeline = store.create_timeline_with_meta(meta).test_ok()?.id();
+        pair(&mut store, timeline, entity)?;
+        Ok((store, timeline, entity))
+    }
+
+    /// Pair `entity` on `timeline` with the credential of `authenticated_headers`.
+    fn pair(
+        store: &mut impl OwnTracksEnrollmentStore,
+        timeline: TimelineId,
+        entity: EntityId,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         const OWNER_KEY: [u8; 32] = [7; 32];
         let handle = [0; 32];
         let secret = [17; 32];
@@ -366,18 +409,15 @@ mod tests {
         material.extend_from_slice(b"pigloros/owntracks/verifier/v1\0");
         material.extend_from_slice(&handle);
         material.extend_from_slice(&secret);
-        let mut store = MemoryStore::new();
-        let timeline = store.create_timeline("owntracks-http-test").test_ok()?;
-        let entity = EntityId::new();
         store
             .pair_owntracks_enrollment(OwnTracksEnrollmentRequestV1::new(
-                timeline.id(),
+                timeline,
                 entity,
                 GeoLocationAdmissionFenceV1::new(1, ([1; 32], 2, [2; 32]), (1, false, 3)),
                 *blake3::keyed_hash(&OWNER_KEY, &material).as_bytes(),
             ))
             .test_ok()?;
-        Ok((store, timeline.id(), entity))
+        Ok(())
     }
 
     fn consent_grant(subject_id: EntityId) -> ConsentGrantPolicyV1 {
@@ -467,6 +507,26 @@ mod tests {
         assert_eq!(
             owntracks_response(&Ok(OwnTracksIngressResult::Unavailable)).status(),
             StatusCode::SERVICE_UNAVAILABLE
+        );
+        for refusal in [
+            ConsentError::NoConsent,
+            ConsentError::Revoked,
+            ConsentError::Expired,
+            ConsentError::ModalityNotGranted,
+            ConsentError::GeoResolutionNotPermitted,
+        ] {
+            assert_eq!(
+                owntracks_response(&Err(GatewayError::Consent(refusal))).status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        assert_eq!(
+            owntracks_response(&Err(GatewayError::Consent(ConsentError::Quarantined))).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            owntracks_response(&Err(GatewayError::Store(CoreError::ErasureAccessFrozen))).status(),
+            StatusCode::FORBIDDEN
         );
         assert_eq!(
             owntracks_response(&Err(GatewayError::Store(
@@ -687,8 +747,10 @@ mod tests {
         material.extend_from_slice(&handle);
         material.extend_from_slice(&secret);
         let mut store = pos_store::memory::MemoryStore::new();
-        let timeline = store.create_timeline("owntracks-http").test_ok()?;
         let entity = EntityId::new();
+        let timeline = store
+            .create_timeline_with_meta(TimelineMeta::root_owned("owntracks-http", entity))
+            .test_ok()?;
         store
             .pair_owntracks_enrollment(OwnTracksEnrollmentRequestV1::new(
                 timeline.id(),
@@ -732,6 +794,324 @@ mod tests {
         drop(gateway);
 
         Ok(())
+    }
+
+    /// The store behind one production host.
+    #[derive(Clone, Copy, Debug)]
+    enum Backend {
+        Memory,
+        Sqlite,
+    }
+
+    /// What is wrong with one location sent to the production host.
+    #[derive(Clone, Copy)]
+    enum Condition {
+        Sound,
+        WrongCredential,
+        FrozenTimeline,
+        FailingEventWrite,
+    }
+
+    /// What the sender, the Timeline and a subscriber get from one location.
+    #[derive(Debug, Eq, PartialEq)]
+    struct HostAnswer {
+        status: StatusCode,
+        problem: Option<ProblemV1>,
+        head: Seq,
+        notified: bool,
+    }
+
+    /// An answer that carries `problem`, writes nothing and notifies no one.
+    const fn unwritten(problem: ProblemV1) -> HostAnswer {
+        HostAnswer {
+            status: problem.status(),
+            problem: Some(problem),
+            head: Seq::ZERO,
+            notified: false,
+        }
+    }
+
+    fn refused() -> ProblemV1 {
+        ProblemV1::new(
+            ProblemCodeV1::Unauthorized,
+            StatusCode::FORBIDDEN,
+            "forbidden",
+        )
+    }
+
+    #[tokio::test]
+    async fn the_production_host_admits_only_the_consenting_timeline_owner() {
+        for backend in [Backend::Memory, Backend::Sqlite] {
+            let result = the_production_host_admits_only_the_consenting_owner(backend).await;
+            assert!(result.is_ok(), "{backend:?} host failed: {result:?}");
+        }
+    }
+
+    async fn the_production_host_admits_only_the_consenting_owner(
+        backend: Backend,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let person = EntityId::new();
+        let own = || TimelineMeta::root_owned("own", person);
+        let others = || TimelineMeta::root_owned("another-persons", EntityId::new());
+
+        let accepted = host_answer(backend, own(), person, Some(person), Condition::Sound).await?;
+        assert_eq!(
+            accepted,
+            HostAnswer {
+                status: StatusCode::OK,
+                problem: None,
+                head: Seq::from_u64(1),
+                notified: true,
+            }
+        );
+
+        for (meta, consenting, condition) in [
+            (others(), Some(person), Condition::Sound),
+            (
+                TimelineMeta::root("ownerless"),
+                Some(person),
+                Condition::Sound,
+            ),
+            (own(), Some(EntityId::new()), Condition::Sound),
+            (own(), None, Condition::Sound),
+            (others(), None, Condition::FrozenTimeline),
+        ] {
+            let answer = host_answer(backend, meta, person, consenting, condition).await?;
+            assert_eq!(answer, unwritten(refused()));
+        }
+
+        let wrong = host_answer(
+            backend,
+            own(),
+            person,
+            Some(person),
+            Condition::WrongCredential,
+        )
+        .await?;
+        assert_eq!(
+            wrong,
+            unwritten(ProblemV1::new(
+                ProblemCodeV1::Unauthenticated,
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+            ))
+        );
+        let frozen = host_answer(backend, own(), person, None, Condition::FrozenTimeline).await?;
+        assert_eq!(
+            frozen,
+            unwritten(ProblemV1::new(
+                ProblemCodeV1::Deleted,
+                StatusCode::FORBIDDEN,
+                "deleted",
+            ))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_event_write_on_the_production_host_is_retryable() {
+        let person = EntityId::new();
+        let answer = host_answer(
+            Backend::Sqlite,
+            TimelineMeta::root_owned("own", person),
+            person,
+            Some(person),
+            Condition::FailingEventWrite,
+        )
+        .await;
+        assert_eq!(
+            answer.ok(),
+            Some(unwritten(
+                ProblemV1::new(
+                    ProblemCodeV1::TemporarilyUnavailable,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "unavailable",
+                )
+                .retryable()
+            ))
+        );
+    }
+
+    /// A production Gateway whose store holds one Timeline made from `meta`,
+    /// with `person` paired on it.
+    struct PairedHost {
+        gateway: Gateway,
+        timeline: TimelineId,
+        /// Keeps a `SQLite` store's file alive.
+        _directory: tempfile::TempDir,
+    }
+
+    fn paired_host(
+        backend: Backend,
+        meta: TimelineMeta,
+        person: EntityId,
+        condition: Condition,
+    ) -> Result<PairedHost, Box<dyn std::error::Error + Send + Sync>> {
+        let directory = tempfile::tempdir()?;
+        let (host, timeline) = match backend {
+            Backend::Memory => {
+                let mut store = MemoryStore::new().with_unbound_open_gate_for_test();
+                let timeline = store.create_timeline_with_meta(meta).test_ok()?.id();
+                pair(&mut store, timeline, person)?;
+                let host = ErasureExecutionHostV1::recover_memory_gateway_fixture(
+                    store,
+                    ErasureRecoveryLimitsV1::compiled_maximum(),
+                );
+                (host.test_ok()?, timeline)
+            }
+            Backend::Sqlite => sqlite_host(&directory, meta, person, condition)?,
+        };
+        if matches!(condition, Condition::FrozenTimeline) {
+            host.freeze_timeline_for_test(timeline);
+        }
+        let gateway =
+            Gateway::new_with_owntracks_erasure_host(host, &OwnTracksOwnerKey([7; 32]), None)
+                .test_ok()?;
+        Ok(PairedHost {
+            gateway,
+            timeline,
+            _directory: directory,
+        })
+    }
+
+    fn sqlite_host(
+        directory: &tempfile::TempDir,
+        meta: TimelineMeta,
+        person: EntityId,
+        condition: Condition,
+    ) -> Result<(ErasureExecutionHostV1, TimelineId), Box<dyn std::error::Error + Send + Sync>>
+    {
+        let path = directory.path().join("owntracks.db");
+        let path = path.to_str().ok_or("fixture path is not UTF-8")?;
+        let mut store = SqliteStore::open(path).test_ok()?;
+        store
+            .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
+            .test_ok()?;
+        let timeline = store.create_timeline_with_meta(meta).test_ok()?.id();
+        pair(&mut store, timeline, person)?;
+        drop(store);
+        if matches!(condition, Condition::FailingEventWrite) {
+            rusqlite::Connection::open(path)
+                .test_ok()?
+                .execute_batch(
+                    "CREATE TRIGGER deny_event BEFORE INSERT ON events
+                     BEGIN SELECT RAISE(ABORT, 'deny'); END;",
+                )
+                .test_ok()?;
+        }
+        let host = ErasureExecutionHostV1::open_gateway_verified_empty(
+            StoreConfig::Sqlite {
+                path: path.to_owned(),
+            },
+            ErasureRecoveryLimitsV1::compiled_maximum(),
+        )
+        .test_ok()?;
+        Ok((host, timeline))
+    }
+
+    /// The answer of the production host to a location of `person`, while only
+    /// `consenting` has consented on their Timeline.
+    async fn host_answer(
+        backend: Backend,
+        meta: TimelineMeta,
+        person: EntityId,
+        consenting: Option<EntityId>,
+        condition: Condition,
+    ) -> Result<HostAnswer, Box<dyn std::error::Error + Send + Sync>> {
+        let PairedHost {
+            gateway,
+            timeline,
+            _directory,
+        } = paired_host(backend, meta, person, condition)?;
+        if let Some(subject) = consenting {
+            let _token = gateway.record_grant_for_test(timeline, &consent_grant(subject));
+        }
+        let mut notices = gateway.subscribe();
+        let mut headers = authenticated_headers("application/json")?;
+        if matches!(condition, Condition::WrongCredential) {
+            let credential = format!("{}:{}", "0".repeat(64), "2".repeat(64));
+            headers.insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("Basic {}", base64_encode(&credential)))
+                    .test_ok()?,
+            );
+        }
+        let response = post_owntracks(gateway.clone(), headers, location_body()).await;
+        let head = gateway
+            .store
+            .protected_logical_head(timeline)
+            .await
+            .test_ok()?;
+        let notified = notices.try_recv().is_ok();
+        gateway.shutdown().await.test_ok()?;
+        drop(gateway);
+        Ok(HostAnswer {
+            status: response.status(),
+            problem: response.extensions().get::<ProblemV1>().cloned(),
+            head,
+            notified,
+        })
+    }
+
+    #[tokio::test]
+    async fn the_privileged_path_refuses_the_owner_then_the_erasure_before_consent() {
+        for backend in [Backend::Memory, Backend::Sqlite] {
+            let person = EntityId::new();
+            let own = privileged_refusal(backend, person, person).await;
+            assert!(
+                matches!(
+                    own,
+                    Ok(Some(GatewayError::Store(CoreError::ErasureAccessFrozen)))
+                ),
+                "{backend:?} owner: {own:?}"
+            );
+            let others = privileged_refusal(backend, person, EntityId::new()).await;
+            assert!(
+                matches!(
+                    others,
+                    Ok(Some(GatewayError::Store(
+                        CoreError::GeographicAdmissionValidationFailed
+                    )))
+                ),
+                "{backend:?} another person: {others:?}"
+            );
+        }
+    }
+
+    /// How the privileged admission refuses a location of `person` on a frozen
+    /// Timeline of `owner` that holds no grant.
+    async fn privileged_refusal(
+        backend: Backend,
+        person: EntityId,
+        owner: EntityId,
+    ) -> Result<Option<GatewayError>, Box<dyn std::error::Error + Send + Sync>> {
+        let PairedHost {
+            gateway,
+            timeline,
+            _directory,
+        } = paired_host(
+            backend,
+            TimelineMeta::root_owned("frozen", owner),
+            person,
+            Condition::FrozenTimeline,
+        )?;
+        let token = gateway.record_grant_for_test(TimelineId::new(), &consent_grant(person));
+        let request = GeoLocationAdmissionRequestV1::from_input(GeoLocationAdmissionInputV1::new(
+            timeline,
+            person,
+            CanonicalBytes::from_static(b"payload"),
+            1,
+            ([1; 32], 2, [2; 32]),
+            (1, false, 4),
+            ([4; 32], [5; 32]),
+        ));
+        let refusal = gateway
+            .admit_geo_location_with_consent(request, &token, 0)
+            .await
+            .err();
+        gateway.shutdown().await.test_ok()?;
+        drop(gateway);
+        Ok(refusal)
     }
 
     #[tokio::test]
@@ -808,8 +1188,10 @@ mod tests {
         material.extend_from_slice(&handle);
         material.extend_from_slice(&secret);
         let mut store = pos_store::memory::MemoryStore::new();
-        let timeline = store.create_timeline("owntracks-rate-http").test_ok()?;
         let entity = EntityId::new();
+        let timeline = store
+            .create_timeline_with_meta(TimelineMeta::root_owned("owntracks-rate-http", entity))
+            .test_ok()?;
         store
             .pair_owntracks_enrollment(OwnTracksEnrollmentRequestV1::new(
                 timeline.id(),

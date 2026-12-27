@@ -69,12 +69,13 @@ mod fork_replay_lineage_public;
 mod fork_replay_native_lengths_public;
 mod gateway_mode_binding;
 mod gateway_revision;
-#[cfg(feature = "sqlite")]
+#[cfg(feature = "test-support")]
 mod geographic_admission;
 #[cfg(feature = "sqlite")]
 mod geographic_boundary;
+#[cfg(feature = "test-support")]
 mod geographic_cell_admission;
-#[cfg(feature = "sqlite")]
+#[cfg(feature = "test-support")]
 mod geographic_replay_verifier;
 mod historical_decryption;
 #[cfg(feature = "sqlite")]
@@ -96,6 +97,7 @@ mod owner_store_installation_public;
 mod owntracks_enrollment;
 #[cfg(feature = "sqlite")]
 mod owntracks_ingress;
+mod person_key_rows;
 #[cfg(feature = "sqlite")]
 mod pipeline_admission;
 mod plugin_trust_registry_sqlite_evaluation_public;

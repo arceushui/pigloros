@@ -68,7 +68,7 @@ class AsanCiPolicyTests(unittest.TestCase):
 
     def test_archive_producer_reclaims_sdk_headroom_before_build(self) -> None:
         steps = self.workflow["jobs"]["asan-build"]["steps"]
-        self.assertEqual(steps[1], CHECKER.EXPECTED_SDK_HEADROOM_STEP)
+        self.assertEqual(steps[1], CHECKER.EXPECTED_SDK_HEADROOM_WHEN_SHORT_STEP)
 
     def test_sdk_headroom_shell_parses_without_execution(self) -> None:
         result = subprocess.run(
@@ -110,6 +110,21 @@ class AsanCiPolicyTests(unittest.TestCase):
             )
 
         self.assert_headroom_rejected(add_sdk_parent)
+
+    def test_sdk_headroom_rejects_a_changed_free_space_threshold(self) -> None:
+        gib = CHECKER.SDK_KEEP_FREE_GIB
+        for label, old, new in (
+            ("removed", CHECKER.SDK_KEEP_FREE_CHECK, ""),
+            ("raised", f"$(({gib} * ", f"$(({gib + 1} * "),
+            ("lowered", f"$(({gib} * ", f"$(({gib - 1} * "),
+        ):
+            with self.subTest(edit=label):
+                self.assertIn(old, self.headroom_step(self.workflow)["run"])
+
+                def change_threshold(step: dict) -> None:
+                    step["run"] = step["run"].replace(old, new)
+
+                self.assert_headroom_rejected(change_threshold)
 
     def test_rejects_missing_or_changed_disk_report(self) -> None:
         for job_name in ("asan-build", "asan"):
@@ -473,8 +488,8 @@ class AsanCiPolicyTests(unittest.TestCase):
             with self.subTest(check=check):
                 self.assert_rejected(drop_core_condition)
 
-    def test_shards_must_wait_for_the_complete_standard_set(self) -> None:
-        for dropped in ("codeql", "static-launcher", "coverage"):
+    def test_shards_must_wait_for_the_core_set_and_archive_build(self) -> None:
+        for dropped in ("clippy", "asan-build", "coverage"):
             with self.subTest(dropped=dropped):
                 self.assert_rejected(
                     lambda workflow, dropped=dropped: workflow["jobs"]["asan"].update(
@@ -490,7 +505,7 @@ class AsanCiPolicyTests(unittest.TestCase):
         self.assert_rejected(
             lambda workflow: workflow["jobs"]["asan"].update(
                 {"if": workflow["jobs"]["asan"]["if"].replace(
-                    "needs.codeql.result == 'success' && ", "")}
+                    "needs.asan-build.result == 'success' && ", "")}
             )
         )
 
