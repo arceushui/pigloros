@@ -5,7 +5,8 @@
   "timeout_ms": 600000,
   "claimed_maxima": {
     "horizon_ticks": 120,
-    "ensemble_forks": 2
+    "ensemble_forks": 2,
+    "timeline_events": "set from the preliminary runs"
   },
   "rows": {
     "5": {

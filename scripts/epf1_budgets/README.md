@@ -1,8 +1,8 @@
 # EPF1 budget measurement
 
 `scripts/epf1_budget_tool.py` measures the deterministic budgets of the Gateway release rows.
-It needs only Python's standard library, runs as root on the row's release VM, and is not part
-of the release binary. Copy the reviewed tree to the VM: a record names the digests of the
+It needs Python 3.12 or newer and only its standard library, runs as root on the row's release
+VM, and is not part of the release binary. Copy the reviewed tree to the VM: a record names the digests of the
 workload list, the setup script, the unit, the drop-ins and the binary.
 
 | Rows | Workload list | VM |
@@ -26,7 +26,8 @@ the workloads need on top of those steps:
 4. The owner switches the resident keys on and installs `pigloros.gateway-revocation-signer`.
 5. `setup-store.sh consent` runs `provision-local-principal` again.
 6. Do the README's Serve step, then `systemctl stop piglor-gateway.service`.
-7. `setup-store.sh save <directory>` copies the store, without the trust state store.
+7. `setup-store.sh save <directory>` copies the store, without the trust state store. It copies
+   to `<directory>.partial` and renames it, so a failed save leaves no `<directory>`.
 
 **The workloads need recorded consent.** Every list starts by reading a granted consent from the
 Session, and rooms, exports and Forks depend on it. Step 5 needs a `provision-local-principal`
@@ -41,7 +42,7 @@ store stays, and its README step is skipped when it exists.
 - The VM has no swap, no other service load and the other VM is shut down; nothing else runs on
   the physical host. The tool checks swap; the rest is the operator's to keep.
 - The installed serve unit is the shipped one of the row's mode, with exactly the erasure drop-in
-  the list names.
+  the list names, and `systemctl daemon-reload` has run since either file changed.
 
 ## Runs
 
@@ -53,7 +54,8 @@ sudo python3 scripts/epf1_budget_tool.py run --list scripts/epf1_budgets/live.js
 `--replace-store` allows the tool to replace the contents of `/var/lib/pigloros`, except
 `trust-state.db` and its companion files. It refuses while the service runs. Every started run
 writes one record, failed runs included; keep them all. Exit status: 0 passed, 1 failed, 2
-refused (nothing changed).
+refused (nothing changed). A failed record keeps every raw value that could still be read; the
+rest are null. A row 3 to 6 run that counts no `execution_steps` fails.
 
 ## Ceilings and the pass rule
 
@@ -62,8 +64,17 @@ python3 scripts/epf1_budget_tool.py summarize records/*.json >ceilings.json   # 
 python3 scripts/epf1_budget_tool.py summarize --ceilings ceilings.json final/*.json  # 10 per row
 ```
 
-Give one set of records at a time: a failed record fails its set. `cpu_fuel` is not measured; its
-ceiling is the hard cap.
+Give one set of records at a time: a failed record fails its set, and so does a run given twice.
+`cpu_fuel` is not measured; its ceiling is the hard cap.
+
+The ceilings file also holds, per row, the digests of the workload list, setup script, unit and
+drop-ins and the claimed maxima. A final run must have the same ones; its binary and prepared
+store may differ. For rows 5 and 6 it holds `claimed_largest_timeline_events`, the claim that
+`deterministic.json` leaves as "set from the preliminary runs", and a final run whose longest
+Timeline is above the `event_count` ceiling fails.
+
+Judging prints the rows it judged, the rows that are missing and the judged binary's digest. A
+missing row is not judged: rows 3 and 4 stay missing until they have a list.
 
 ## What the lists count
 
@@ -86,7 +97,7 @@ A step has `id`, `method`, `path`, `headers`, `body` and the expected `status`, 
 | `expect` | response values that must match |
 | `until` | poll this request until the value at `pointer` is one of `terminal` |
 | `for_each_index` | send once per index below the named variable, as `${index}` |
-| `ticks` | `fork` or `ensemble`: count the Ticks of the complete members |
+| `ticks` | `fork` or `ensemble`: count the Ticks of the complete members; an ensemble has the claimed `ensemble_forks` |
 | `replayed_timeline` | this is a finished Replay of the named Timeline |
 
 `${name}` is replaced by a variable; a string that is only a placeholder keeps the value's type.

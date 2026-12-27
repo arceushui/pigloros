@@ -97,11 +97,16 @@ consent() {
 
 save() { # new-directory
   [[ $# -eq 1 ]] || die "save needs a new directory"
-  [[ ! -e $1 ]] || die "$1 exists"
-  install -d -m 0700 "$1"
+  local target=${1%/}
+  local partial=${target}.partial
+  [[ ! -e ${target} ]] || die "${target} exists"
+  [[ ! -e ${partial} ]] || die "${partial} is left from a failed save: remove it"
+  install -d -m 0700 "${partial}"
   # The trust state store is provisioned once per build on each VM and never restored.
-  find "${STORE}" -mindepth 1 -maxdepth 1 ! -name 'trust-state.db*' -exec cp -a -t "$1" {} +
-  echo "Prepared store saved to $1"
+  find "${STORE}" -mindepth 1 -maxdepth 1 ! -name 'trust-state.db*' \
+    -exec cp -a -t "${partial}" {} +
+  mv -T "${partial}" "${target}"
+  echo "Prepared store saved to ${target}"
 }
 
 [[ $# -ge 1 ]] || die "usage: setup-store.sh <principal|consent|save <directory>>"

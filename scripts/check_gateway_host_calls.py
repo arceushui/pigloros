@@ -7,11 +7,13 @@ The `host_calls` budget of the Gateway release rows is not counted; it rests on 
   dependencies, optional ones included) holds neither `pos-plugin-supervisor` nor
   `pos-plugin-host`;
 - non-test Gateway code uses nothing from `pos_runtime::community_plugin_host` except `cbor`,
-  and nothing from `pos_store::community`, and neither crate root re-exports from those
-  modules.
+  and nothing from `pos_store::community`;
+- no `pub use` statement in the `lib.rs` of `pos-runtime` or `pos-store` names either module,
+  whether as a path, inside a brace group or under another name.
 
 Stated limits: the graph is read from the manifests of path dependencies, and the source
-rule is textual. It does not follow a re-export made deeper than a crate root.
+rules are textual. They do not follow a re-export made in any other file, a type alias or a
+wrapper item.
 """
 
 from __future__ import annotations
@@ -40,10 +42,8 @@ GROUP = re.compile(r"\s*::\s*\{")
 STORE_PATH = re.compile(r"::\s*community\b|\bcommunity\s*::")
 USE_STATEMENT = re.compile(r"\buse\s[^;]*;")
 STORE_MODULE = re.compile(r"\bcommunity\b")
-ROOT_REEXPORTS = (
-    ("crates/pos-runtime/src/lib.rs", re.compile(r"\bcommunity_plugin_host::")),
-    ("crates/pos-store/src/lib.rs", re.compile(r"\bcommunity::")),
-)
+CRATE_ROOTS = ("crates/pos-runtime/src/lib.rs", "crates/pos-store/src/lib.rs")
+COMMUNITY_MODULE = re.compile(r"\bcommunity(?:_plugin_host)?\b")
 
 
 def _manifest(path: Path) -> dict:
@@ -128,10 +128,10 @@ def source_violations(root: Path) -> list[str]:
     for path, code in codes.items():
         if path not in tests or path in referenced:
             found.extend(_uses(path.relative_to(base).as_posix(), _without_tests(code)))
-    for name, module in ROOT_REEXPORTS:
+    for name in CRATE_ROOTS:
         code = _scan((base / name).read_text(encoding="utf-8"))[1]
-        if any(module.search(statement) for statement in PUBLIC_USE.findall(code)):
-            found.append(f"{name}: re-exports from a community module at the crate root")
+        if any(COMMUNITY_MODULE.search(statement) for statement in PUBLIC_USE.findall(code)):
+            found.append(f"{name}: re-exports a community module at the crate root")
     return sorted(found)
 
 

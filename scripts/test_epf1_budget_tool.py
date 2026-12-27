@@ -13,6 +13,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -58,6 +59,7 @@ class FakeGateway:
         self.members = [b"manifest", b"events-member", b"revisions"]
         self.fork_state = "complete"
         self.member_state = "complete"
+        self.fork_count = 2
 
     def polled(self, path: str, state: str) -> str:
         self.polls[path] = self.polls.get(path, 0) + 1
@@ -115,7 +117,8 @@ class FakeGateway:
         if path.startswith("/v1/forks/"):
             return {"state": self.polled(path, self.fork_state), "horizon_ticks": self.horizon}
         if path.startswith("/v1/ensembles/"):
-            forks = [{"state": "complete"}, {"state": self.member_state}]
+            forks = [{"state": "complete"}] * (self.fork_count - 1)
+            forks.append({"state": self.member_state})
             state = self.polled(path, "complete")
             return {"state": state, "horizon_ticks": self.horizon, "forks": forks}
         if "/members/" in path:
@@ -146,7 +149,7 @@ class FakeHost(tool.Host):
         (self.prepared / "sub/file").write_bytes(b"x" * 10)
         (self.proc / str(PID)).mkdir(parents=True)
         (self.proc / "swaps").write_text("Filename Type Size Used Priority\n")
-        (self.proc / str(PID) / "status").write_text("Name:\tg\nVmHWM:\t    2048 kB\n")
+        self.write_status(1)
         (self.proc / str(PID) / "exe").write_bytes(b"binary")
         (self.cgroups / "system.slice/gw").mkdir(parents=True)
         (self.cgroups / "system.slice/gw/cgroup.procs").write_text(f"{PID}\n")
@@ -166,6 +169,7 @@ class FakeHost(tool.Host):
             "ExecMainCode": "1",
             "ExecMainStatus": "0",
             "FragmentPath": str(self.unit),
+            "NeedDaemonReload": "no",
             "DropInPaths": str(self.drop_in),
         }
         self.calls: list[str] = []
@@ -175,6 +179,13 @@ class FakeHost(tool.Host):
         self.sleep = self.advance
         self.hook = lambda method, path: None
         self.health_failures = 1
+        self.python = (3, 12)
+        self.answered = 0
+        self.has_peak = True
+        self.stop_fails = False
+
+    def write_status(self, peak_kib: int) -> None:
+        (self.proc / str(PID) / "status").write_text(f"Name:\tg\nVmHWM:\t    {peak_kib} kB\n")
 
     def advance(self, seconds: float) -> None:
         self.clock += seconds
@@ -184,9 +195,19 @@ class FakeHost(tool.Host):
         if arguments[0] == "start":
             self.state.update(ActiveState="active", MainPID=str(PID))
         elif arguments[0] == "stop":
+            if self.stop_fails:
+                raise subprocess.CalledProcessError(1, "systemctl stop")
+            if self.state["ActiveState"] == "active":
+                self.shut_down()
             self.state.update(ActiveState="inactive", MainPID="0")
         names = arguments[-1].removeprefix("--property=").split(",")
         return "".join(f"{name}={self.state[name]}\n" for name in names if name in self.state)
+
+    def shut_down(self) -> None:
+        """A stopping Gateway still writes, and its process status goes away."""
+        add_events(self.store / "gateway.db", "shutdown", 2)
+        (self.store / "flushed-at-stop").write_bytes(b"f" * 100_000)
+        (self.proc / str(PID) / "status").unlink(missing_ok=True)
 
     def request(self, namespace_pid, method, path, headers, body, timeout):
         self.namespaces.add(namespace_pid)
@@ -195,6 +216,10 @@ class FakeHost(tool.Host):
                 self.health_failures -= 1
                 raise ConnectionRefusedError
             return 200, b"{}"
+        # The peak rises with every request, so an early read gives a lower value.
+        self.answered += 1
+        if self.has_peak:
+            self.write_status(2000 + self.answered)
         self.hook(method, path)
         return self.gateway.answer(method, path, body)
 
@@ -223,7 +248,7 @@ class RunTests(Fixture):
                 record = self.run_row(host, row)
                 self.assertEqual("passed", record["status"], record["failure"])
                 values = record["values"]
-                self.assertEqual(2048 * 1024, values["memory_bytes"])
+                self.assertEqual((2000 + host.answered) * 1024, values["memory_bytes"])
                 self.assertEqual(sum(map(len, host.gateway.counted)), values["output_bytes"])
                 self.assertEqual(ticks or requests, values["execution_steps"])
                 self.assertEqual(ticks * 100 * 1_000_000, values["simulation_time_ns"])
@@ -235,6 +260,7 @@ class RunTests(Fixture):
                 self.assertEqual(b"wal", (host.store / "trust-state.db-wal").read_bytes())
                 self.assertFalse((host.store / "stale").exists())
                 self.assertEqual(tool.tree_size(host.store), values["storage_bytes"])
+                self.assertEqual(tool.database_counts(host.store)[0] - 5, values["event_count"])
                 written = list((self.base / "records").glob(f"row{row}-*.json"))
                 self.assertEqual(record, json.loads(written[0].read_text()))
 
@@ -264,6 +290,8 @@ class RunTests(Fixture):
             "never restored": lambda h: (h.prepared / "trust-state.db").write_bytes(b"x"),
             "neither a file": lambda h: (h.prepared / "link").symlink_to("/etc/passwd"),
             "answered no": lambda h: h.state.pop("FragmentPath"),
+            "run systemctl daemon-reload": lambda h: h.state.update(NeedDaemonReload="yes"),
+            "Python 3.12 or newer": lambda h: setattr(h, "python", (3, 11)),
         }
         for message, change in cases.items():
             with self.subTest(message):
@@ -311,7 +339,6 @@ class RunTests(Fixture):
         self.assertEqual("failed", record["status"])
         self.assertRegex(record["failure"], message)
         self.assertIsNone(record["values"]["host_calls"])
-        self.assertIsNone(record["values"]["event_count"])
         # Rows 1 and 2 define simulation_time_ns as 0; nothing else may stand for unread.
         measured = {**record["values"], "simulation_time_ns": None}
         self.assertNotIn(0, measured.values())
@@ -329,6 +356,10 @@ class RunTests(Fixture):
         def status(host):
             host.gateway.route = lambda *_: (409, {"code": "incompatible-profile"})
 
+        def no_peak(host):
+            host.has_peak = False
+            (host.proc / str(PID) / "status").write_text("Name:g\n")
+
         restarted = at("/signals", lambda h: h.state.update(MainPID="1"))
         counted = at("/signals", lambda h: h.state.update(NRestarts="1"))
         forked = at(
@@ -344,7 +375,7 @@ class RunTests(Fixture):
             "not only the main process": forked,
             "FileNotFoundError": unread,
             "swap is on": swapped,
-            "VmHWM is missing": lambda h: (h.proc / str(PID) / "status").write_text("Name:g\n"),
+            "VmHWM is missing": no_peak,
             "did not stop cleanly": lambda h: h.state.update(ExecMainStatus="1"),
             "did not stop cleanly.*'ExecMainCode': '0'": lambda h: h.state.update(ExecMainCode="0"),
             "no main process": at_start(MainPID="0"),
@@ -352,6 +383,81 @@ class RunTests(Fixture):
         }.items():
             with self.subTest(message):
                 self.assert_failed(message, change)
+
+    def test_the_service_is_checked_again_after_the_last_response(self) -> None:
+        original = tool.Service.peak_memory
+        for message, change in {
+            "not only the main process": lambda h: (
+                h.cgroups / "system.slice/gw/cgroup.procs"
+            ).write_text(f"{PID}\n99\n"),
+            "NRestarts": lambda h: h.state.update(NRestarts="1"),
+        }.items():
+
+            def peak_memory(service, change=change):
+                peak = original(service)
+                change(service.host)
+                return peak
+
+            with self.subTest(message), mock.patch.object(tool.Service, "peak_memory", peak_memory):
+                self.assert_failed(message, lambda host: None)
+
+    def test_a_failed_run_keeps_every_value_still_readable(self) -> None:
+        def refuse_signals(host):
+            original = host.gateway.route
+
+            def route(method, path, request):
+                if path.endswith("/signals"):
+                    return 409, {"code": "incompatible-profile"}
+                return original(method, path, request)
+
+            host.gateway.route = route
+
+        record = self.assert_failed("status 409", refuse_signals)
+        values = record["values"]
+        host_store = self.base / "store"
+        self.assertEqual(4, values["execution_steps"])
+        self.assertGreater(values["output_bytes"], 0)
+        self.assertGreater(values["memory_bytes"], 2000 * 1024)
+        self.assertEqual(tool.tree_size(host_store), values["storage_bytes"])
+        self.assertEqual(tool.database_counts(host_store)[0] - 5, values["event_count"])
+        self.assertEqual(5, values["largest_timeline_events"])
+
+    def test_a_failed_run_leaves_what_it_cannot_read_null(self) -> None:
+        def no_peak(host):
+            host.has_peak = False
+            (host.proc / str(PID) / "status").write_text("Name:g\n")
+
+        values = self.assert_failed("VmHWM is missing", no_peak)["values"]
+        self.assertIsNone(values["memory_bytes"])
+        self.assertIsNotNone(values["event_count"])
+
+        # A service that did not stop keeps its store closed.
+        shutil.rmtree(self.base)
+        self.base.mkdir()
+        host = self.host(1)
+        host.stop_fails = True
+        record = self.run_row(host, 1)
+        self.assertIn("the service was not stopped", record["failure"])
+        self.assertIsNotNone(record["values"]["memory_bytes"])
+        for name in ("storage_bytes", "event_count", "largest_timeline_events", "host_calls"):
+            self.assertIsNone(record["values"][name], name)
+
+    def test_a_record_is_never_left_half_written(self) -> None:
+        original = json.dump
+        written = []
+
+        def dump(document, out, **options):
+            written.append(document["status"])
+            if len(written) > 1:
+                out.write("{")
+                raise OSError("the disk is full")
+            original(document, out, **options)
+
+        host = self.host(1)
+        with mock.patch.object(json, "dump", dump), self.assertRaisesRegex(OSError, "disk"):
+            self.run_row(host, 1)
+        kept = json.loads(next((self.base / "records").glob("*.json")).read_text())
+        self.assertEqual(("failed", "interrupted"), (kept["status"], kept["failure"]))
 
     def test_incomplete_members_and_endless_polls_fail(self) -> None:
         for message, change in {
@@ -362,6 +468,8 @@ class RunTests(Fixture):
                 h.gateway, "member_state", "failed"
             ),
             "no terminal state": lambda h: setattr(h.gateway, "fork_state", "forking"),
+            "has 1 members, not the claimed 2": lambda h: setattr(h.gateway, "fork_count", 1),
+            "has 3 members, not the claimed 2": lambda h: setattr(h.gateway, "fork_count", 3),
         }.items():
             with self.subTest(message):
                 self.assert_failed(message, change, row=5)
@@ -476,6 +584,15 @@ class ReplayFormatTests(Fixture):
                 else:
                     self.assertEqual("passed", record["status"], record["failure"])
                     self.assertEqual(events, record["values"]["execution_steps"])
+        shutil.rmtree(self.base / "host", ignore_errors=True)
+        host = FakeHost(self.base / "host", 3)
+        replay = {"state": "complete", "verification_outcome": "verified-exact"}
+        original = host.gateway.read
+        host.gateway.read = lambda path: replay if path == "/v1/forks/replay" else original(path)
+        with mock.patch.object(tool, "replay_records", lambda member: {timeline: 0}):
+            record = self.run_row(host, 3, plan)
+        self.assertIn("counted no execution_steps", record["failure"])
+        self.assertIsNone(record["values"]["execution_steps"])
         with self.assertRaisesRegex(tool.RunFailed, "no Timeline"):
             workload = tool.Workload(json.loads(plan.read_text()), 3, mock.Mock())
             step = {"id": "replay", "replayed_timeline": "absent"}
@@ -534,6 +651,7 @@ class ListTests(unittest.TestCase):
         conditions = steps["ensemble"]["body"]["conditions"]
         self.assertEqual(claimed["ensemble_forks"], len(conditions))
         self.assertIn("adversarial", [condition["condition"] for condition in conditions])
+        self.assertEqual("set from the preliminary runs", claimed["timeline_events"])
         appended = [s for s in live["steps"] if s["path"].startswith("/v1/timelines/${timeline}/")]
         writes = [s for s in appended if s["method"] == "POST"]
         self.assertEqual(live["claimed_maxima"]["timeline_events"], len(writes))
@@ -546,6 +664,48 @@ class ListTests(unittest.TestCase):
             self.assertIn(f'governance_record_id = "{variables["governance"]}"', script)
             self.assertIn(f'bodies = ["{variables["body"]}"]', script)
         subprocess.run(["bash", "-n", str(LISTS / "setup-store.sh")], check=True)
+
+    def test_save_leaves_no_half_copied_store(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            (base / "store").mkdir()
+            (base / "store/gateway.db").write_bytes(b"db")
+            (base / "store/trust-state.db").write_bytes(b"trust")
+            script = (LISTS / "setup-store.sh").read_text()
+            # The test runs the script's own save stage on a temporary store, without root.
+            for old, new in (
+                ("readonly STORE=/var/lib/pigloros", f"readonly STORE={base / 'store'}"),
+                ("[[ ${EUID} -eq 0 ]]", "true"),
+            ):
+                self.assertIn(old, script)
+                script = script.replace(old, new)
+            (base / "setup.sh").write_text(script)
+            (base / "bin").mkdir()
+
+            def command(name: str, body: str) -> None:
+                (base / "bin" / name).write_text(f"#!/bin/sh\n{body}\n")
+                (base / "bin" / name).chmod(0o755)
+
+            def save(target: str) -> subprocess.CompletedProcess:
+                path = f"{base / 'bin'}:{os.environ['PATH']}"
+                return subprocess.run(
+                    ["bash", str(base / "setup.sh"), "save", target],
+                    env={**os.environ, "PATH": path},
+                    capture_output=True,
+                    text=True,
+                )
+
+            command("systemctl", "exit 3")
+            command("cp", "exit 1")
+            self.assertNotEqual(0, save(str(base / "prepared")).returncode)
+            self.assertFalse((base / "prepared").exists())
+            self.assertIn("left from a failed save", save(str(base / "prepared")).stderr)
+            (base / "bin/cp").unlink()
+            (base / "prepared.partial").rmdir()
+            done = save(f"{base / 'prepared'}/")
+            self.assertEqual(0, done.returncode, done.stderr)
+            self.assertEqual(["gateway.db"], os.listdir(base / "prepared"))
+            self.assertFalse((base / "prepared.partial").exists())
 
     def test_rows_use_the_shipped_unit_and_drop_in_of_their_mode(self) -> None:
         for name in ("live", "deterministic"):
@@ -597,11 +757,13 @@ def record(row: int, run: int, **values) -> dict:
     }
     return {
         "format": 1,
+        "run_id": f"{row}-{run}",
         "row": row,
         "started_at": f"{run}",
         "status": "passed",
         "failure": None,
         "identity": identity,
+        "claimed_maxima": {"horizon_ticks": 120},
         "values": {**measured, **values},
     }
 
@@ -676,6 +838,53 @@ class SummaryTests(unittest.TestCase):
             with self.subTest(message), self.assertRaisesRegex(tool.RunFailed, message):
                 tool.summarize(records)
 
+    def test_one_run_cannot_be_given_twice(self) -> None:
+        def repeated(**changes):
+            records = runs()
+            records[1] = {**copy.deepcopy(records[0]), **changes}
+            return records
+
+        for what, records in {
+            "the same record": repeated(),
+            "the same run id": repeated(started_at="later"),
+            "the same row and start": repeated(run_id="other"),
+        }.items():
+            with self.subTest(what), self.assertRaisesRegex(tool.RunFailed, "given twice"):
+                tool.summarize(records)
+
+    def test_a_final_set_is_tied_to_the_preliminary_one(self) -> None:
+        chosen = tool.summarize(runs())
+        for key in ("workload_sha256", "setup_script_sha256", "unit_sha256", "drop_in_sha256"):
+            final = runs(10)
+            for item in final:
+                item["identity"][key] = "changed"
+            message = f"{key} is not the preliminary"
+            with self.subTest(key), self.assertRaisesRegex(tool.RunFailed, message):
+                tool.summarize(final, chosen)
+        final = runs(10)
+        for item in final:
+            item["claimed_maxima"] = {"horizon_ticks": 600}
+        with self.assertRaisesRegex(tool.RunFailed, "claimed_maxima is not the preliminary"):
+            tool.summarize(final, chosen)
+        # A final run uses another binary and its own prepared store.
+        final = runs(10)
+        for item in final:
+            item["identity"].update(binary_sha256="final", store_sha256="final")
+        self.assertEqual(chosen, tool.summarize(final, chosen))
+        del chosen["inputs"]["1"]
+        with self.assertRaisesRegex(tool.RunFailed, "no ceilings for row 1"):
+            tool.summarize(final, chosen)
+
+    def test_a_longer_final_timeline_than_the_ceiling_fails(self) -> None:
+        preliminary = runs(largest_timeline_events=500)
+        chosen = tool.summarize(preliminary)
+        self.assertEqual({"5": 500, "6": 500}, chosen["claimed_largest_timeline_events"])
+        final = runs(10, largest_timeline_events=501)
+        with self.assertRaisesRegex(tool.RunFailed, "Timeline of 501 Events is above"):
+            tool.summarize(final, chosen)
+        # Rows 1 and 2 have no such rule.
+        tool.summarize(runs(10, rows=(1, 2), largest_timeline_events=501), chosen)
+
     def test_final_set_is_judged_against_the_ceilings(self) -> None:
         chosen = tool.summarize(runs())
         self.assertEqual(chosen, tool.summarize(runs(10), chosen))
@@ -698,6 +907,9 @@ class SummaryTests(unittest.TestCase):
 
 
 class HostTests(Fixture):
+    def test_the_host_reports_its_python(self) -> None:
+        self.assertEqual(sys.version_info[:2], tool.Host().python)
+
     def test_systemctl_output_is_parsed(self) -> None:
         completed = subprocess.CompletedProcess([], 0, stdout="ActiveState=active\nMainPID=7\n")
         with mock.patch.object(subprocess, "run", return_value=completed) as called:
@@ -777,14 +989,18 @@ class HostTests(Fixture):
             records = [str(path) for path in sorted((self.base / "records").glob("*.json"))]
             self.assertEqual(1, tool.main(["summarize", *records]))
             chosen = self.base / "ceilings.json"
-            preliminary = self.base / "preliminary.json"
-            preliminary.write_text(json.dumps(record(1, 0)))
-            five = [str(preliminary)] * 5
+            files = []
+            for run in range(10):
+                files.append(str(self.base / f"final-{run}.json"))
+                Path(files[-1]).write_text(json.dumps(record(1, run)))
             with contextlib.redirect_stdout(io.StringIO()) as summary:
-                self.assertEqual(0, tool.main(["summarize", *five]))
+                self.assertEqual(0, tool.main(["summarize", *files[:5]]))
             chosen.write_text(summary.getvalue())
-            self.assertEqual(0, tool.main(["summarize", "--ceilings", str(chosen), *five, *five]))
+            self.assertEqual(0, tool.main(["summarize", "--ceilings", str(chosen), *files]))
         self.assertIn("row 1: passed", output.getvalue())
+        judged = "judged rows: 1\nMISSING rows, not judged: 2, 3, 4, 5, 6\n"
+        self.assertIn(judged, output.getvalue())
+        self.assertIn("the judged rows pass; binary_sha256 a\n", output.getvalue())
         self.assertIn("refused: restoring replaces", output.getvalue())
 
 

@@ -82,6 +82,17 @@ USED = {
 }
 
 
+REEXPORTS = (
+    ("pos-runtime", "pub use community_plugin_host::load;\n"),
+    ("pos-runtime", "pub use community_plugin_host as plugins;\n"),
+    ("pos-runtime", "pub use {community_plugin_host, driver::Driver};\n"),
+    ("pos-runtime", "pub use crate::{driver::Driver, community_plugin_host::{load as start}};\n"),
+    ("pos-store", "pub use community::{Owner, Store};\n"),
+    ("pos-store", "pub use community as owners;\n"),
+    ("pos-store", "pub use self::{sqlite::SqliteStore, community};\n"),
+)
+
+
 def run(files: dict[str, str]) -> subprocess.CompletedProcess[str]:
     with tempfile.TemporaryDirectory() as root:
         for name, content in files.items():
@@ -121,16 +132,12 @@ def main() -> None:
         "tests/shim.rs: uses",
         "non-test code pulled in from the test directory",
     )
-    rejects(
-        {**TREE, "crates/pos-runtime/src/lib.rs": "pub use community_plugin_host::load;\n"},
-        "re-exports",
-        "runtime root re-export",
-    )
-    rejects(
-        {**TREE, "crates/pos-store/src/lib.rs": "pub use community::{Owner, Store};\n"},
-        "re-exports",
-        "store root re-export",
-    )
+    for root, code in REEXPORTS:
+        rejects({**TREE, f"crates/{root}/src/lib.rs": code}, "re-exports", code)
+    unrelated = "pub use community_pin::X;\nuse community::Y;\n"
+    for root in ("pos-runtime", "pos-store"):
+        other = run({**TREE, f"crates/{root}/src/lib.rs": unrelated})
+        assert other.returncode == 0, (root, other.stderr)
     subprocess.run([sys.executable, str(CHECKER)], check=True, capture_output=True)
     print("Gateway host-call checker tests passed")
 

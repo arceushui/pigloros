@@ -7,6 +7,7 @@ writes one JSON record. `summarize` takes records: without `--ceilings` it choos
 the ceilings from a preliminary set, with it it judges a final set against them.
 
 A value that cannot be read is recorded as null and fails the run; it is never 0.
+Needs Python 3.12 or newer, on Linux.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -40,6 +42,8 @@ DATABASE = "gateway.db"
 ADDRESS = ("127.0.0.1", 8080)
 CLONE_NEWNET = 0x40000000  # linux/sched.h
 RECORD_FORMAT = 1
+# `os.setns` arrived in 3.12.
+MINIMUM_PYTHON = (3, 12)
 
 BUDGETS = (
     "memory_bytes",
@@ -65,6 +69,8 @@ ROWS = range(1, 7)
 PAIRS = ((3, 4), (5, 6))
 PRELIMINARY_RUNS = 5
 FINAL_RUNS = 10
+# What a final run must share with the preliminary run that chose its ceilings.
+ROW_INPUTS = ("workload_sha256", "setup_script_sha256", "unit_sha256", "drop_in_sha256")
 # The slots that every run of both paired rows must agree on.
 PAIR_EQUAL = ("host_calls", "event_count", "execution_steps", "simulation_time_ns")
 
@@ -89,6 +95,7 @@ class Host:
         self.store = store
         self.proc = proc
         self.cgroups = cgroups
+        self.python = sys.version_info[:2]
         self.sleep = time.sleep
         self.monotonic = time.monotonic
 
@@ -259,7 +266,9 @@ def check_unit(host: Host, row: int, drop_ins: list[Path]) -> dict:
 
     Drop-ins of other directories (distribution defaults) are only recorded.
     """
-    properties = host.properties("FragmentPath", "DropInPaths")
+    properties = host.properties("FragmentPath", "DropInPaths", "NeedDaemonReload")
+    if properties["NeedDaemonReload"] != "no":
+        raise Refused(f"the files of {SERVICE} changed: run systemctl daemon-reload")
     installed = [Path(path) for path in properties["DropInPaths"].split()]
     own = sorted(digest(path) for path in installed if path.parent.name == f"{SERVICE}.d")
     shipped = AIR_GAPPED_UNIT if air_gapped(row) else LOCAL_UNIT
@@ -412,6 +421,7 @@ class Workload:
 
     def __init__(self, plan: dict, row: int, service: Service) -> None:
         self.plan = plan
+        self.row = row
         self.service = service
         self.variables = {**plan.get("variables", {}), **plan["rows"][str(row)]["variables"]}
         self.interval = plan["poll_interval_ms"] / 1000
@@ -464,7 +474,15 @@ class Workload:
             self.read(step, json.loads(data))
         return data
 
+    def check_claimed_forks(self, document: dict) -> None:
+        claimed = self.plan.get("claimed_maxima", {}).get("ensemble_forks")
+        members = len(resolve(document, "/forks"))
+        if members != claimed:
+            raise RunFailed(f"the ensemble has {members} members, not the claimed {claimed}")
+
     def read(self, step: dict, document: dict) -> None:
+        if step.get("ticks") == "ensemble":
+            self.check_claimed_forks(document)
         for pointer, expected in substitute(step.get("expect", {}), self.variables).items():
             actual = resolve(document, pointer)
             if actual != expected:
@@ -482,20 +500,57 @@ class Workload:
                 raise RunFailed(f"{step['id']}: the EXP1 member has no Timeline {timeline}")
             self.folded += self.replay_entries[timeline]
 
-    def values(self, row: int) -> dict[str, int]:
-        """The values the client counts (slots 4, 6 and 7)."""
+    def counts(self, row: int) -> dict[str, int | None]:
+        """Slots 4, 6 and 7 as counted so far; None for what has no count."""
         steps = self.requests if row <= 2 else self.folded if row <= 4 else self.ticks
         nanoseconds = 0
         if row >= 5:
             tick_ms = self.variables.get("tick_duration_ms")
-            if tick_ms is None:
-                raise RunFailed("the workload captured no tick_duration_ms")
-            nanoseconds = self.ticks * tick_ms * 1_000_000
+            nanoseconds = self.ticks * tick_ms * 1_000_000 if self.ticks and tick_ms else None
         return {
-            "output_bytes": self.output_bytes,
-            "execution_steps": steps,
+            "output_bytes": self.output_bytes or None,
+            "execution_steps": steps or None,
             "simulation_time_ns": nanoseconds,
         }
+
+    def values(self, row: int) -> dict[str, int]:
+        """The counts of a finished workload; each of them must exist."""
+        counted = self.counts(row)
+        missing = [name for name, value in counted.items() if value is None]
+        if missing:
+            raise RunFailed(f"the workload counted no {', '.join(missing)}")
+        return counted
+
+
+def read_database(values: dict, store: Path, prepared: Path) -> None:
+    """Read the Event counts of the stopped store into `values`."""
+    after, values["largest_timeline_events"] = database_counts(store)
+    events = after - database_counts(prepared)[0]
+    if events < 0:
+        raise RunFailed("the store lost Events during the run")
+    values["event_count"] = events
+
+
+def read_what_is_left(
+    host: Host, prepared: Path, service: Service | None, workload: Workload | None, values: dict
+) -> None:
+    """After a failure, read every raw value that still can be; the rest stay null."""
+    if service is not None and values["memory_bytes"] is None:
+        with contextlib.suppress(Exception):
+            values["memory_bytes"] = service.peak_memory()
+    if workload is not None:
+        values.update(workload.counts(workload.row))
+    with contextlib.suppress(Exception):
+        host.systemctl("stop", SERVICE)
+    # The store is opened only once the service is stopped.
+    stopped = False
+    with contextlib.suppress(Exception):
+        stopped = host.properties("ActiveState")["ActiveState"] in ("inactive", "failed")
+    if stopped:
+        with contextlib.suppress(Exception):
+            values["storage_bytes"] = tree_size(host.store)
+        with contextlib.suppress(Exception):
+            read_database(values, host.store, prepared)
 
 
 def measure(host: Host, plan: dict, row: int, prepared: Path, record: dict) -> None:
@@ -505,40 +560,46 @@ def measure(host: Host, plan: dict, row: int, prepared: Path, record: dict) -> N
     record["identity"]["store_sha256"] = tree_digest(host.store)
     if record["identity"]["store_sha256"] != tree_digest(prepared):
         raise RunFailed("the restored store differs from the prepared store")
-    host.systemctl("start", SERVICE)
-    service = Service(host, namespaced=air_gapped(row))
-    record["identity"]["binary_sha256"] = digest(host.proc / str(service.pid) / "exe")
-    workload = Workload(plan, row, service)
-    service.await_health(workload.timeout, workload.interval)
-    service.check()
-    workload.run()
-    values.update(workload.values(row))
-    check_swap_off(host)
-    values["memory_bytes"] = service.peak_memory()
-    service.check()
-    stop(host)
-    values["storage_bytes"] = tree_size(host.store)
-    after, values["largest_timeline_events"] = database_counts(host.store)
-    events = after - database_counts(prepared)[0]
-    if events < 0:
-        raise RunFailed("the store lost Events during the run")
-    values["event_count"] = events
+    service = workload = None
+    try:
+        host.systemctl("start", SERVICE)
+        service = Service(host, namespaced=air_gapped(row))
+        record["identity"]["binary_sha256"] = digest(host.proc / str(service.pid) / "exe")
+        workload = Workload(plan, row, service)
+        service.await_health(workload.timeout, workload.interval)
+        service.check()
+        workload.run()
+        values.update(workload.values(row))
+        check_swap_off(host)
+        values["memory_bytes"] = service.peak_memory()
+        service.check()
+        stop(host)
+        values["storage_bytes"] = tree_size(host.store)
+        read_database(values, host.store, prepared)
+    except Exception:
+        read_what_is_left(host, prepared, service, workload, values)
+        raise
     # Every cgroup check passed and no community Plugin host is linked.
     values["host_calls"] = 0
 
 
-def write_record(out, record: dict) -> None:
-    out.seek(0)
-    out.truncate()
-    json.dump(record, out, indent=2)
-    out.write("\n")
-    out.flush()
+def write_record(target: Path, record: dict) -> None:
+    """Replace the record as a whole, so it is never left half written."""
+    partial = target.with_name(f"{target.name}.partial")
+    with partial.open("w", encoding="utf-8") as out:
+        json.dump(record, out, indent=2)
+        out.write("\n")
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(partial, target)
 
 
 def run(
     host: Host, list_path: Path, row: int, prepared: Path, records: Path, replace_store: bool
 ) -> dict:
     """One run. Refusals raise before anything changes; a started run is recorded."""
+    if host.python < MINIMUM_PYTHON:
+        raise Refused("Python 3.12 or newer is needed")
     plan = json.loads(list_path.read_text(encoding="utf-8"))
     if str(row) not in plan["rows"]:
         raise Refused(f"{list_path} holds no row {row}")
@@ -557,6 +618,7 @@ def run(
     started = datetime.now(timezone.utc)
     record = {
         "format": RECORD_FORMAT,
+        "run_id": uuid.uuid4().hex,
         "row": row,
         "started_at": started.isoformat(),
         "status": "failed",
@@ -565,22 +627,21 @@ def run(
         "claimed_maxima": plan.get("claimed_maxima", {}),
         "values": dict.fromkeys((*MEASURED, "largest_timeline_events")),
     }
-    target = records / f"row{row}-{started:%Y%m%dT%H%M%S.%fZ}.json"
-    with target.open("x", encoding="utf-8") as out:
-        # Written before the run too, so a killed tool still leaves a failed record.
-        write_record(out, record)
-        try:
-            measure(host, plan, row, prepared, record)
-            record["status"], record["failure"] = "passed", None
-        except Exception as error:  # every failure of a started run is recorded
-            record["failure"] = f"{type(error).__name__}: {error}"
-        finally:
-            if record["status"] != "passed":
-                try:
-                    host.systemctl("stop", SERVICE)
-                except (OSError, subprocess.CalledProcessError) as error:
-                    record["failure"] += f"; the service was not stopped: {error}"
-            write_record(out, record)
+    target = records / f"row{row}-{started:%Y%m%dT%H%M%S.%fZ}-{record['run_id']}.json"
+    # Written before the run too, so a killed tool still leaves a failed record.
+    write_record(target, record)
+    try:
+        measure(host, plan, row, prepared, record)
+        record["status"], record["failure"] = "passed", None
+    except Exception as error:  # every failure of a started run is recorded
+        record["failure"] = f"{type(error).__name__}: {error}"
+    finally:
+        if record["status"] != "passed":
+            try:
+                host.systemctl("stop", SERVICE)
+            except (OSError, subprocess.CalledProcessError) as error:
+                record["failure"] += f"; the service was not stopped: {error}"
+        write_record(target, record)
     return record
 
 
@@ -609,11 +670,29 @@ def same(records: list[dict], read, what: str) -> list[str]:
     return [f"{what} differs between runs: {sorted(found)}"] if len(found) > 1 else []
 
 
+def run_name(record: dict) -> str:
+    return f"row {record['row']} run of {record['started_at']}"
+
+
+def inputs_of(record: dict) -> dict:
+    """What the preliminary and the final set of a row must share."""
+    identity = record["identity"]
+    return {
+        **{key: identity[key] for key in ROW_INPUTS},
+        "claimed_maxima": record["claimed_maxima"],
+    }
+
+
 def set_problems(records: list[dict], runs: int) -> list[str]:
     """Why a set of records does not pass, apart from its ceilings."""
     problems = []
+    seen = set()
     for record in records:
-        name = f"row {record['row']} run of {record['started_at']}"
+        name = run_name(record)
+        keys = {("run_id", record["run_id"]), (record["row"], record["started_at"])}
+        if seen & keys:
+            problems.append(f"{name}: the same run is given twice")
+        seen |= keys
         if record["format"] != RECORD_FORMAT or record["row"] not in ROWS:
             problems.append(f"{name}: unknown record format or row")
         if record["status"] != "passed":
@@ -631,8 +710,9 @@ def set_problems(records: list[dict], runs: int) -> list[str]:
     for row, group in by_row.items():
         if group and len(group) != runs:
             problems.append(f"row {row} has {len(group)} runs, not {runs}")
-        for key in ("workload_sha256", "unit_sha256", "drop_in_sha256", "store_sha256"):
+        for key in (*ROW_INPUTS, "store_sha256"):
             problems += same(group, lambda r, key=key: r["identity"][key], f"row {row} {key}")
+        problems += same(group, lambda r: r["claimed_maxima"], f"row {row} claimed_maxima")
     for first, second in PAIRS:
         both = by_row[first] + by_row[second]
         if not both:
@@ -656,18 +736,15 @@ def summarize(records: list[dict], ceilings: dict | None = None) -> dict:
         raise RunFailed("\n".join(problems))
     chosen = ceilings
     if ceilings is None:
-        chosen = {"ceilings": {}}
-        for row in sorted({record["row"] for record in records}):
-            group_rows = next((pair for pair in PAIRS if row in pair), (row,))
-            group = [record for record in records if record["row"] in group_rows]
-            chosen["ceilings"][str(row)] = {name: ceiling(name, row, group) for name in BUDGETS}
+        chosen = choose_ceilings(records)
     for first, second in PAIRS:
         pair = [chosen["ceilings"].get(str(row)) for row in (first, second)]
         if None not in pair and pair[0] != pair[1]:
             problems.append(f"rows {first} and {second} must have equal ceilings")
     for row in sorted({record["row"] for record in records}):
         limits = chosen["ceilings"].get(str(row))
-        if limits is None:
+        inputs = chosen["inputs"].get(str(row))
+        if limits is None or inputs is None:
             problems.append(f"no ceilings for row {row}")
             continue
         for name in BUDGETS:
@@ -679,17 +756,47 @@ def summarize(records: list[dict], ceilings: dict | None = None) -> dict:
         if limits["cpu_fuel"] != HARD_CAPS["cpu_fuel"]:
             problems.append(f"row {row} cpu_fuel must be {HARD_CAPS['cpu_fuel']}")
         for record in records:
-            if record["row"] != row:
-                continue
-            problems.extend(
-                f"row {row} run of {record['started_at']}: {name} {record['values'][name]}"
-                f" is above the ceiling {limits[name]}"
-                for name in MEASURED
-                if record["values"][name] > limits[name]
-            )
+            if record["row"] == row:
+                problems += run_problems(record, limits, inputs)
     if problems:
         raise RunFailed("\n".join(problems))
     return chosen
+
+
+def choose_ceilings(records: list[dict]) -> dict:
+    """The ceilings of a preliminary set, with what each row's runs were made of."""
+    chosen = {"ceilings": {}, "inputs": {}, "claimed_largest_timeline_events": {}}
+    for row in sorted({record["row"] for record in records}):
+        group_rows = next((pair for pair in PAIRS if row in pair), (row,))
+        group = [record for record in records if record["row"] in group_rows]
+        chosen["ceilings"][str(row)] = {name: ceiling(name, row, group) for name in BUDGETS}
+        chosen["inputs"][str(row)] = inputs_of(next(r for r in group if r["row"] == row))
+        if row >= 5:
+            longest = max(record["values"]["largest_timeline_events"] for record in group)
+            chosen["claimed_largest_timeline_events"][str(row)] = longest
+    return chosen
+
+
+def run_problems(record: dict, limits: dict, inputs: dict) -> list[str]:
+    """Why one run does not pass against its row's ceilings and inputs."""
+    name = run_name(record)
+    found = [
+        f"{name}: {key} is not the preliminary set's"
+        for key, value in inputs_of(record).items()
+        if value != inputs.get(key)
+    ]
+    found += [
+        f"{name}: {budget} {record['values'][budget]} is above the ceiling {limits[budget]}"
+        for budget in MEASURED
+        if record["values"][budget] > limits[budget]
+    ]
+    longest = record["values"]["largest_timeline_events"]
+    if record["row"] >= 5 and longest > limits["event_count"]:
+        found.append(
+            f"{name}: a Timeline of {longest} Events is above the event_count ceiling"
+            f" {limits['event_count']}"
+        )
+    return found
 
 
 def parse_arguments(arguments: list[str]) -> argparse.Namespace:
@@ -727,8 +834,18 @@ def main(arguments: list[str], host: Host | None = None) -> int:
             )
             print(f"row {record['row']}: {record['status']} {record['failure'] or ''}".rstrip())
             return 0 if record["status"] == "passed" else 1
-        ceilings = load(options.ceilings) if options.ceilings else None
-        print(json.dumps(summarize([load(path) for path in options.records], ceilings), indent=2))
+        records = [load(path) for path in options.records]
+        if options.ceilings is None:
+            print(json.dumps(summarize(records), indent=2))
+            return 0
+        ceilings = load(options.ceilings)
+        judged = sorted({record["row"] for record in records})
+        missing = [str(row) for row in ROWS if row not in judged]
+        print(f"judged rows: {', '.join(map(str, judged))}")
+        if missing:
+            print(f"MISSING rows, not judged: {', '.join(missing)}")
+        summarize(records, ceilings)
+        print(f"the judged rows pass; binary_sha256 {records[0]['identity']['binary_sha256']}")
         return 0
     except Refused as error:
         print(f"refused: {error}", file=sys.stderr)
