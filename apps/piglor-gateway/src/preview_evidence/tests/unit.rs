@@ -61,6 +61,9 @@ fn a_failed_fork_read_names_its_limit_or_stale_generation() {
     let stale = CounterfactualSuffixErrorV1::Store(CounterfactualStoreErrorV1::MixedForkGeneration);
     let changed = fork_failure(CounterfactualEvidenceErrorV1::Read(stale));
     assert_eq!(refusal(&changed), "fork-changed");
+    let failed = CounterfactualSuffixErrorV1::Store(CounterfactualStoreErrorV1::StorageFailure);
+    let read = fork_failure(CounterfactualEvidenceErrorV1::Read(failed));
+    assert_eq!(refusal(&read), "unavailable");
     let mismatch = fork_failure(CounterfactualEvidenceErrorV1::Mismatch);
     assert_eq!(refusal(&mismatch), "internal");
 }

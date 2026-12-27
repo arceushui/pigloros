@@ -244,7 +244,6 @@ async fn extend(lab: &LabV1, fork: TimelineId, size: SizeV1) -> TestResult {
 /// opened on its store.
 async fn long_fork(size: SizeV1) -> TestResult<(String, (tempfile::TempDir, Gateway))> {
     let lab = lab(PlanV1 {
-        run: Some(1),
         horizon: 1,
         assignments: size.assignments,
         ..PlanV1::default()
@@ -292,6 +291,7 @@ async fn a_long_fork_is_read_over_the_route() -> TestResult {
     let knowledge = list(&answer["knowledge"]);
     assert_eq!(knowledge[0]["changes_total"], size.assignments);
     let all = reactions(&app, &uri).await?;
-    assert_eq!(u64::try_from(all.len())?, 3 * size.ticks);
+    // The long Fork's, and those of the other Fork's one Tick.
+    assert_eq!(u64::try_from(all.len())?, 3 * size.ticks + 3);
     Ok(())
 }

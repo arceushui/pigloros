@@ -169,6 +169,9 @@ fn fork_failure(error: CounterfactualEvidenceErrorV1) -> EvidenceErrorV1 {
         CounterfactualEvidenceErrorV1::Read(CounterfactualSuffixErrorV1::Store(
             CounterfactualStoreErrorV1::MixedForkGeneration,
         )) => EvidenceErrorV1::ForkChanged,
+        CounterfactualEvidenceErrorV1::Read(CounterfactualSuffixErrorV1::Store(
+            CounterfactualStoreErrorV1::StorageFailure,
+        )) => CounterfactualErrorV1::Unavailable.into(),
         _ => CounterfactualErrorV1::Internal.into(),
     }
 }

@@ -1,12 +1,13 @@
 //! The pages of one read, and the cursors of a read that no longer holds.
 
 use axum::{http::StatusCode, Router};
+use pos_core::ErasureProtectedOperationV1;
 use rusqlite::Connection;
 use serde_json::Value;
 
 use super::lab::{
-    fork_timeline, knowledge, lab, list, reactions, read_on, refusal_on, refused, PlanV1,
-    TestResult,
+    fork_timeline, knowledge, lab, list, on_host, reactions, read_on, refusal_on, refused, LabV1,
+    PlanV1, TestResult,
 };
 
 #[tokio::test]
@@ -82,22 +83,33 @@ async fn assert_cursors(app: &Router, uri: &str) -> TestResult {
     Ok(())
 }
 
-/// Change the lab's store at `path` as another process would.
-fn write(path: &str, statement: &str, parameters: &[&str]) -> TestResult {
-    let store = Connection::open(path)?;
+/// Change the lab's store as another process would, and let its host take the
+/// change.
+async fn write(lab: &LabV1, statement: &str, parameters: &[&str]) -> TestResult {
+    let store = Connection::open(lab.path()?)?;
     let changed = store.execute(statement, rusqlite::params_from_iter(parameters))?;
     assert_eq!(changed, 1, "{statement}");
-    Ok(())
+    drop(store);
+    // The host reads nothing over a store that another connection changed
+    // until its next protected effect, which takes the new baseline.
+    let parent = lab.parent;
+    on_host(&lab.gateway, move |host| {
+        host.command_sender()
+            .and_then(|mut commands| {
+                let read = ErasureProtectedOperationV1::Read;
+                commands.with_protected_effect_fence(parent, read, &mut |_| {})
+            })
+            .map_err(|error| format!("{error:?}"))
+    })
+    .await
 }
 
-/// Raise the redaction generation of the lab's store at `path`.
-pub(super) fn redact(path: &str) -> TestResult {
-    write(
-        path,
-        "INSERT INTO erasure_redaction_generation (singleton, generation) VALUES (1, 1)
-         ON CONFLICT (singleton) DO UPDATE SET generation = generation + 1",
-        &[],
-    )
+/// Raise the redaction generation of the lab's store.
+pub(super) async fn redact(lab: &LabV1) -> TestResult {
+    let statement = "INSERT INTO erasure_redaction_generation (singleton, generation)
+         VALUES (1, 1)
+         ON CONFLICT (singleton) DO UPDATE SET generation = generation + 1";
+    write(lab, statement, &[]).await
 }
 
 #[tokio::test]
@@ -105,7 +117,7 @@ async fn a_cursor_is_stale_once_the_store_is_redacted() -> TestResult {
     let lab = lab(PlanV1::default()).await?;
     let first = lab.read(&lab.uri()).await?;
     let next = first["next_cursor"].as_str().ok_or("a reaction cursor")?;
-    redact(&lab.path()?)?;
+    redact(&lab).await?;
     assert_eq!(
         refusal_on(&lab.app, &format!("{}&cursor={next}", lab.uri())).await?,
         refused(StatusCode::CONFLICT, "append-conflict", false)
@@ -124,11 +136,9 @@ async fn a_fork_that_has_a_later_generation_is_a_mixed_generation() -> TestResul
     let first = lab.read(&lab.uri()).await?;
     let next = first["next_cursor"].as_str().ok_or("a reaction cursor")?;
     let fork = fork_timeline(&lab, 1)?.to_string();
-    write(
-        &lab.path()?,
-        "UPDATE counterfactual_forks SET generation = generation + 1 WHERE fork_id = ?1",
-        &[&fork],
-    )?;
+    let statement = "UPDATE counterfactual_forks SET generation = generation + 1
+         WHERE fork_id = ?1";
+    write(&lab, statement, &[&fork]).await?;
     let stale = refused(StatusCode::CONFLICT, "mixed-fork-generation", false);
     for uri in [format!("{}&cursor={next}", lab.uri()), lab.uri()] {
         assert_eq!(refusal_on(&lab.app, &uri).await?, stale, "{uri}");

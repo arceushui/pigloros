@@ -411,9 +411,7 @@ async fn a_redaction_between_two_chunks_refuses_the_read() -> TestResult {
     let lab = lab(PlanV1::default()).await?;
     let (gate, app) = gated(&lab);
     let uri = lab.uri();
-    let path = lab.path()?;
-    let redaction = async move { redact(&path) };
-    let read = changed_between_chunks(&gate, refusal_on(&app, &uri), redaction).await?;
+    let read = changed_between_chunks(&gate, refusal_on(&app, &uri), redact(&lab)).await?;
     assert_eq!(
         read,
         refused(StatusCode::CONFLICT, "append-conflict", false)
