@@ -1692,8 +1692,8 @@ fn rebuild_subject_export(
         .ok_or(SubjectExportFailureV1::Internal)
 }
 
-/// Rebuild the pinned Timelines, then the pinned revisions, under one
-/// running total.
+/// Rebuild the pinned Timelines, then the pinned revisions, then the
+/// `ensemble` member, under one running total.
 fn rebuild_export_members(
     host: &mut ErasureExecutionHostV1,
     claim: &ExportClaimV1,
