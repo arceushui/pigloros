@@ -1,0 +1,715 @@
+//! The read of one committed Fork generation for Preview Evidence.
+//!
+//! [`ForkEvidenceReadV1`] reads one bounded page per step, so no single store
+//! command holds the whole Fork: the suffix Events first, then the
+//! generation's dependency nodes, then the inherited-prefix nodes that some
+//! listed input names.
+//!
+//! The output nodes of a Tick are one Event each in draft order, so the n-th
+//! output node of the generation is the n-th non-checkpoint Event of the
+//! suffix. The node digest is recomputed from that Event and must be the
+//! recorded one; any disagreement is [`CounterfactualEvidenceErrorV1::Mismatch`],
+//! never a guess.
+
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet, HashMap};
+
+use pos_conformance::counterfactual::{
+    plan::{CounterfactualPlanContractErrorV1, CounterfactualPlanV1},
+    InterventionV1,
+};
+use pos_core::{
+    factual_artifact_digest, factual_event_schema_id, factual_output_content_digest,
+    CounterfactualDependencyReadPortV1, CounterfactualStoreErrorV1, CounterfactualStorePortV1,
+    DependencyNodeCoordinateV1, DependencyNodeRecordV1, DependencyPageCursorV1,
+    DependencyPageRequestV1, DependencyReadScopeV1, EntityId, Event, EventId, FactualNodeKeyV1,
+    FactualPrefixReadPortV1, ForkGenerationV1, Hash, Kind, RecordedDependencyClassV1, Seq,
+    MAX_DEPENDENCY_PAGE_ROWS_V1,
+};
+
+use super::carry::next_page;
+use super::coordinator::DeliveredInterventionV1;
+use super::declared_observation::declared_observation_digest_v1;
+use super::host_ports::{CounterfactualEventReadPortV1, CounterfactualInterventionValueReadPortV1};
+use super::intervention_value::intervention_value_micro_from_cbor_v1;
+use super::suffix::{
+    committed_draft, committed_invalidation, read_event_page, CounterfactualSuffixErrorV1,
+    PAGE_BOUNDS, PAGE_EVENTS,
+};
+use super::window::publicly_visible;
+use super::COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1;
+use crate::registry::PluginRegistry;
+
+/// The most inputs one reaction lists: the last ones in order.
+pub const MAX_EVIDENCE_REACTION_INPUTS_V1: usize = 16;
+
+/// The most delivered Interventions one knowledge entry lists: the last ones.
+pub const MAX_EVIDENCE_KNOWLEDGE_CHANGES_V1: usize = 8;
+
+/// The most inputs one Fork may declare for its evidence to be read.
+///
+/// It covers a Fork of 1,279 Ticks with 1,024 Interventions on one society
+/// area, about 2.95 million inputs.
+pub const MAX_EVIDENCE_DECLARED_INPUTS_V1: usize = 3_000_000;
+
+/// Why the evidence of one Fork generation could not be read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum CounterfactualEvidenceErrorV1 {
+    /// The CFP1 plan is invalid.
+    #[error("counterfactual plan is invalid")]
+    Plan(#[source] CounterfactualPlanContractErrorV1),
+    /// The generation has no committed receipt.
+    #[error("counterfactual generation has no committed receipt")]
+    NotCommitted,
+    /// The store refused a read, or the generation is not the Fork's current
+    /// one, or it does not belong to the plan.
+    #[error("counterfactual generation could not be read")]
+    Read(#[from] CounterfactualSuffixErrorV1),
+    /// The stored Events and dependency nodes disagree.
+    #[error("counterfactual evidence does not match the committed generation")]
+    Mismatch,
+    /// The Fork declares more inputs than the read limit.
+    #[error("counterfactual Fork declares more inputs than the read limit")]
+    DeclaredInputLimit,
+    /// The host holds no valid value of an Intervention.
+    #[error("counterfactual Intervention value could not be read")]
+    InterventionValue,
+    /// The read has not finished, or one of its steps failed.
+    #[error("counterfactual evidence read is not complete")]
+    Incomplete,
+}
+
+/// One Intervention, as the change it assigns.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EvidenceChangeV1 {
+    /// The Tick from which the assignment is effective.
+    pub effective_tick: u64,
+    /// The ordinal within the effective Tick.
+    pub ordinal: u32,
+    /// The Entity ID of the intervened target.
+    pub entity_id: String,
+    /// The assigned field.
+    pub field: String,
+    /// The assigned value in millionths.
+    pub value_micro: i64,
+}
+
+/// One direct dependency input of a reaction.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum EvidenceInputV1 {
+    /// An earlier reaction of the same Fork.
+    Event {
+        /// The Fork Timeline `Seq` of its Event.
+        seq: Seq,
+    },
+    /// An Intervention of the plan.
+    Intervention {
+        /// What it assigns.
+        change: EvidenceChangeV1,
+        /// The rationale recorded with it.
+        rationale: String,
+    },
+    /// Any other recorded node.
+    Other {
+        /// The dependency class of the node.
+        class: RecordedDependencyClassV1,
+        /// The artifact digest of the node.
+        node_digest: Hash,
+    },
+}
+
+/// One recomputed Event of the Fork with what it was recorded as derived from.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EvidenceReactionV1 {
+    /// The Fork Timeline `Seq` of the Event.
+    pub seq: Seq,
+    /// The Tick that recorded it.
+    pub tick: u64,
+    /// The Event ID.
+    pub event_id: EventId,
+    /// The Entity of the Event.
+    pub entity_id: EntityId,
+    /// The Event type.
+    pub event_type: Kind,
+    /// The artifact digest of its dependency node.
+    pub node_digest: Hash,
+    /// How many inputs the node declares, the Driver's step node excluded.
+    pub inputs_total: usize,
+    /// The last [`MAX_EVIDENCE_REACTION_INPUTS_V1`] inputs: other nodes by
+    /// digest, then Interventions in plan order, then reactions by `Seq`.
+    pub inputs: Vec<EvidenceInputV1>,
+}
+
+/// What one Plugin's Driver could read and write in the Fork.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EvidenceKnowledgeV1 {
+    /// The Plugin name.
+    pub plugin_id: String,
+    /// The Event types the Plugin owns, sorted.
+    pub writes: Vec<Kind>,
+    /// The Event types the Driver subscribes to, sorted.
+    pub reads: Vec<Kind>,
+    /// The first readable Event of the Ticks before the last committed one.
+    pub from_seq: Option<Seq>,
+    /// The last readable Event of the Ticks before the last committed one.
+    pub through_seq: Option<Seq>,
+    /// How many Interventions the Driver was delivered.
+    pub changes_total: usize,
+    /// The last [`MAX_EVIDENCE_KNOWLEDGE_CHANGES_V1`] of them, in plan order.
+    pub changes: Vec<EvidenceChangeV1>,
+}
+
+/// The evidence of one Fork generation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ForkEvidenceV1 {
+    /// Every reaction of the Fork, in `Seq` order.
+    pub reactions: Vec<EvidenceReactionV1>,
+    /// One entry per Plugin Driver in registration order, or `None` when the
+    /// registry or the Plugin composition is not the one the generation ran.
+    pub knowledge: Option<Vec<EvidenceKnowledgeV1>>,
+}
+
+/// What the host holds besides the store.
+#[derive(Clone, Copy)]
+pub struct ForkEvidenceHostV1<'a> {
+    /// The registry of the installed Plugins.
+    pub registry: &'a PluginRegistry,
+    /// The digest of the host's Plugin composition, as at admission.
+    pub plugin_composition_digest: [u8; 32],
+    /// The Intervention values.
+    pub values: &'a dyn CounterfactualInterventionValueReadPortV1,
+}
+
+/// One non-checkpoint Event of the suffix.
+struct EventRowV1 {
+    seq: Seq,
+    tick: u64,
+    event_id: EventId,
+    entity_id: EntityId,
+    event_type: Kind,
+    content: Hash,
+    visible: bool,
+}
+
+/// What a node of the generation or of the prefix is to a later input.
+#[derive(Clone, Copy)]
+enum NodeV1 {
+    Output(Seq),
+    Other(RecordedDependencyClassV1),
+}
+
+/// An input of an output node, ordered as a reaction lists them.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum InputRefV1 {
+    Other(Hash),
+    Change(usize),
+    Event(Seq),
+}
+
+/// One output node matched to its Event.
+struct OutputV1 {
+    digest: Hash,
+    total: usize,
+    kept: Vec<InputRefV1>,
+}
+
+/// What the next step reads.
+enum PhaseV1 {
+    Events,
+    Nodes(Option<DependencyPageCursorV1>),
+    Prefix,
+    Done,
+    Failed,
+}
+
+/// The paged read of one committed Fork generation.
+pub struct ForkEvidenceReadV1<'a> {
+    plan: &'a CounterfactualPlanV1,
+    generation: ForkGenerationV1,
+    first_tick: u64,
+    first_head: Seq,
+    head: u64,
+    declared_observation: Hash,
+    declared_input_limit: usize,
+    declared_inputs: usize,
+    roots: HashMap<Hash, usize>,
+    next_seq: u64,
+    checkpoints: u64,
+    events: Vec<EventRowV1>,
+    nodes: HashMap<Hash, NodeV1>,
+    step_node: Option<DependencyNodeCoordinateV1>,
+    outputs: Vec<OutputV1>,
+    unresolved: BTreeSet<Hash>,
+    phase: PhaseV1,
+}
+
+impl<'a> ForkEvidenceReadV1<'a> {
+    /// Check that `generation` is the Fork's current one and belongs to
+    /// `plan`; no Event or node is read yet.
+    ///
+    /// A generation that declares more than `declared_input_limit` inputs is
+    /// refused by a later step.
+    ///
+    /// # Errors
+    /// Returns `Plan`, `NotCommitted`, or `Read` for a refused store read, a
+    /// generation that is not current, or a plan other than the generation's.
+    pub fn begin<P: ?Sized + CounterfactualStorePortV1>(
+        ports: &P,
+        plan: &'a CounterfactualPlanV1,
+        generation: ForkGenerationV1,
+        declared_input_limit: usize,
+    ) -> Result<Self, CounterfactualEvidenceErrorV1> {
+        plan.validate()
+            .map_err(CounterfactualEvidenceErrorV1::Plan)?;
+        let receipt = ports
+            .committed_generation_receipt(generation)
+            .map_err(CounterfactualSuffixErrorV1::Store)?
+            .ok_or(CounterfactualEvidenceErrorV1::NotCommitted)?;
+        let (basis, invalidation) = committed_invalidation(ports, &receipt, plan.plan_digest)?;
+        let roots = plan
+            .interventions
+            .iter()
+            .enumerate()
+            .filter_map(|(index, intervention)| {
+                let digest = intervention.digest().ok();
+                digest.map(|digest| (Hash::from_bytes(digest), index))
+            })
+            .collect();
+        Ok(Self {
+            plan,
+            generation,
+            first_tick: receipt.first_tick(),
+            first_head: receipt.first_tick_head(),
+            head: basis.fork_logical_head.as_u64(),
+            declared_observation: receipt.declared_observation_digest(),
+            declared_input_limit,
+            declared_inputs: 0,
+            roots,
+            next_seq: invalidation.commit_seq.saturating_add(1),
+            checkpoints: 0,
+            events: Vec::new(),
+            nodes: HashMap::new(),
+            step_node: None,
+            outputs: Vec::new(),
+            unresolved: BTreeSet::new(),
+            phase: PhaseV1::Events,
+        })
+    }
+
+    /// Make one bounded store read; `true` once nothing is left to read.
+    ///
+    /// # Errors
+    /// Returns `Read`, `Mismatch`, or `DeclaredInputLimit`; after any of them
+    /// the reader only returns `Incomplete`.
+    pub fn step<P>(&mut self, ports: &P) -> Result<bool, CounterfactualEvidenceErrorV1>
+    where
+        P: ?Sized
+            + CounterfactualEventReadPortV1
+            + CounterfactualDependencyReadPortV1
+            + FactualPrefixReadPortV1,
+    {
+        self.phase = match std::mem::replace(&mut self.phase, PhaseV1::Failed) {
+            PhaseV1::Events => self.read_events(ports)?,
+            PhaseV1::Nodes(after) => self.read_nodes(ports, after)?,
+            PhaseV1::Prefix => self.read_prefix(ports)?,
+            PhaseV1::Done => PhaseV1::Done,
+            PhaseV1::Failed => return Err(CounterfactualEvidenceErrorV1::Incomplete),
+        };
+        Ok(matches!(self.phase, PhaseV1::Done))
+    }
+
+    /// Assemble the evidence after [`Self::step`] returned `true`.
+    ///
+    /// # Errors
+    /// Returns `Incomplete` before the last step, `InterventionValue` for a
+    /// value the host cannot give, or `Mismatch` for an input that names no
+    /// recorded node.
+    pub fn finish(
+        self,
+        host: &ForkEvidenceHostV1<'_>,
+    ) -> Result<ForkEvidenceV1, CounterfactualEvidenceErrorV1> {
+        if !matches!(self.phase, PhaseV1::Done) {
+            return Err(CounterfactualEvidenceErrorV1::Incomplete);
+        }
+        let mut changes = ChangesV1 {
+            interventions: &self.plan.interventions,
+            values: host.values,
+            decoded: BTreeMap::new(),
+        };
+        let reactions = self
+            .outputs
+            .iter()
+            .zip(&self.events)
+            .map(|(output, event)| self.reaction(output, event, &mut changes))
+            .collect::<Result<_, _>>()?;
+        let knowledge = self
+            .ran_as_admitted(host)
+            .then(|| self.knowledge(host.registry, &mut changes))
+            .transpose()?;
+        Ok(ForkEvidenceV1 {
+            reactions,
+            knowledge,
+        })
+    }
+
+    /// The last Tick the generation committed.
+    const fn last_tick(&self) -> u64 {
+        self.first_tick.saturating_add(self.checkpoints)
+    }
+
+    fn read_events<P: ?Sized + CounterfactualEventReadPortV1>(
+        &mut self,
+        ports: &P,
+    ) -> Result<PhaseV1, CounterfactualEvidenceErrorV1> {
+        let fork = self.generation.fork;
+        let from = self.next_seq;
+        let to = from.saturating_add(PAGE_EVENTS - 1).min(self.head);
+        let page = read_event_page(
+            |range| ports.read_bounded(fork, range, PAGE_BOUNDS),
+            from,
+            to,
+        )?;
+        self.next_seq = from.saturating_add(page.len() as u64);
+        for event in page {
+            self.absorb_event(event);
+        }
+        Ok(if (self.next_seq..=self.head).is_empty() {
+            PhaseV1::Nodes(None)
+        } else {
+            PhaseV1::Events
+        })
+    }
+
+    /// Keep `event`, or count the Tick that its checkpoint ends.
+    fn absorb_event(&mut self, event: Event) {
+        let later = u64::from(event.seq > self.first_head);
+        let tick = self.last_tick().saturating_add(later);
+        if event.event_type.as_str() == COUNTERFACTUAL_CHECKPOINT_EVENT_TYPE_V1 {
+            self.checkpoints = self.checkpoints.saturating_add(1);
+            return;
+        }
+        let visible = publicly_visible(&event);
+        let (seq, event_id) = (event.seq, event.id);
+        let draft = committed_draft(event);
+        let content = factual_output_content_digest(&draft);
+        self.events.push(EventRowV1 {
+            seq,
+            tick,
+            event_id,
+            entity_id: draft.entity,
+            event_type: draft.event_type,
+            content,
+            visible,
+        });
+    }
+
+    fn read_nodes<P: ?Sized + CounterfactualDependencyReadPortV1>(
+        &mut self,
+        ports: &P,
+        after: Option<DependencyPageCursorV1>,
+    ) -> Result<PhaseV1, CounterfactualEvidenceErrorV1> {
+        let scope = DependencyReadScopeV1::ForkGeneration(self.generation);
+        let mut read = |request: &DependencyPageRequestV1| ports.read_dependency_nodes(request);
+        let page = next_page(scope, after, MAX_DEPENDENCY_PAGE_ROWS_V1, &mut read)
+            .map_err(CounterfactualSuffixErrorV1::Store)?;
+        page.items()
+            .iter()
+            .try_for_each(|node| self.absorb_node(node))?;
+        page.next().map_or_else(
+            || self.all_events_matched(),
+            |cursor| Ok(PhaseV1::Nodes(Some(cursor.clone()))),
+        )
+    }
+
+    /// Require an output node for every Event of the committed Ticks.
+    fn all_events_matched(&self) -> Result<PhaseV1, CounterfactualEvidenceErrorV1> {
+        let last_tick = self.last_tick();
+        let unmatched = self.events.get(self.outputs.len());
+        if unmatched.is_none_or(|event| event.tick > last_tick) {
+            Ok(self.after_nodes())
+        } else {
+            Err(CounterfactualEvidenceErrorV1::Mismatch)
+        }
+    }
+
+    fn after_nodes(&self) -> PhaseV1 {
+        if self.unresolved.is_empty() {
+            PhaseV1::Done
+        } else {
+            PhaseV1::Prefix
+        }
+    }
+
+    fn absorb_node(
+        &mut self,
+        node: &DependencyNodeRecordV1,
+    ) -> Result<(), CounterfactualEvidenceErrorV1> {
+        self.declared_inputs = self
+            .declared_inputs
+            .saturating_add(node.input_digests().len());
+        if self.declared_inputs > self.declared_input_limit {
+            return Err(CounterfactualEvidenceErrorV1::DeclaredInputLimit);
+        }
+        let coordinate = node.coordinate();
+        let digest = coordinate.artifact_digest();
+        let driver = coordinate.scheduler_position() != 0;
+        if driver && coordinate.output_ordinal() != 0 {
+            return self.absorb_output(node);
+        }
+        if driver {
+            self.step_node = Some(coordinate.clone());
+        }
+        self.nodes.insert(digest, NodeV1::Other(node.class()));
+        Ok(())
+    }
+
+    /// Match an output node to the next Event and keep its last inputs.
+    fn absorb_output(
+        &mut self,
+        node: &DependencyNodeRecordV1,
+    ) -> Result<(), CounterfactualEvidenceErrorV1> {
+        let coordinate = node.coordinate();
+        let digest = coordinate.artifact_digest();
+        let (seq, matched) = self
+            .events
+            .get(self.outputs.len())
+            .map(|event| (event.seq, self.node_digest_of(coordinate, event)))
+            .ok_or(CounterfactualEvidenceErrorV1::Mismatch)?;
+        let owner = (
+            coordinate.tick(),
+            coordinate.scheduler_position(),
+            coordinate.owner_id(),
+        );
+        let step = self
+            .step_node
+            .as_ref()
+            .filter(|step| (step.tick(), step.scheduler_position(), step.owner_id()) == owner)
+            .map(DependencyNodeCoordinateV1::artifact_digest)
+            .filter(|step| matched == digest && node.input_digests().contains(step))
+            .ok_or(CounterfactualEvidenceErrorV1::Mismatch)?;
+        let mut kept = Vec::new();
+        for input in node.input_digests().iter().filter(|input| **input != step) {
+            keep_last(&mut kept, self.input_ref(*input));
+        }
+        let unknown = kept.iter().filter_map(|input| match input {
+            InputRefV1::Other(digest) => Some(*digest),
+            InputRefV1::Change(_) | InputRefV1::Event(_) => None,
+        });
+        let nodes = &self.nodes;
+        self.unresolved
+            .extend(unknown.filter(|digest| !nodes.contains_key(digest)));
+        self.outputs.push(OutputV1 {
+            digest,
+            total: node.input_digests().len().saturating_sub(1),
+            kept,
+        });
+        self.nodes.insert(digest, NodeV1::Output(seq));
+        Ok(())
+    }
+
+    /// The digest the output node of `event` at `coordinate` must have.
+    fn node_digest_of(&self, coordinate: &DependencyNodeCoordinateV1, event: &EventRowV1) -> Hash {
+        let key = FactualNodeKeyV1 {
+            tick: event.tick,
+            scheduler_position: coordinate.scheduler_position(),
+            owner: coordinate.owner_id(),
+            output_ordinal: coordinate.output_ordinal(),
+            schema_id: factual_event_schema_id(event.event_type.as_str()),
+        };
+        factual_artifact_digest(self.generation.fork, key, event.content)
+    }
+
+    fn input_ref(&self, input: Hash) -> InputRefV1 {
+        self.roots.get(&input).map_or_else(
+            || match self.nodes.get(&input) {
+                Some(NodeV1::Output(seq)) => InputRefV1::Event(*seq),
+                _ => InputRefV1::Other(input),
+            },
+            |index| InputRefV1::Change(*index),
+        )
+    }
+
+    fn read_prefix<P: ?Sized + FactualPrefixReadPortV1>(
+        &mut self,
+        ports: &P,
+    ) -> Result<PhaseV1, CounterfactualEvidenceErrorV1> {
+        let digests: Vec<Hash> = std::iter::from_fn(|| self.unresolved.pop_first())
+            .take(MAX_DEPENDENCY_PAGE_ROWS_V1)
+            .collect();
+        let found = ports
+            .nodes_by_digest(self.generation.fork, &digests)
+            .or(Err(CounterfactualSuffixErrorV1::Store(
+                CounterfactualStoreErrorV1::StorageFailure,
+            )))?;
+        self.nodes.extend(
+            digests
+                .into_iter()
+                .zip(found)
+                .filter_map(|(digest, bound)| {
+                    bound.map(|(node, _)| (digest, NodeV1::Other(node.class())))
+                }),
+        );
+        Ok(self.after_nodes())
+    }
+
+    fn reaction(
+        &self,
+        output: &OutputV1,
+        event: &EventRowV1,
+        changes: &mut ChangesV1<'_>,
+    ) -> Result<EvidenceReactionV1, CounterfactualEvidenceErrorV1> {
+        let inputs = output
+            .kept
+            .iter()
+            .map(|input| self.input(*input, changes))
+            .collect::<Result<_, _>>()?;
+        Ok(EvidenceReactionV1 {
+            seq: event.seq,
+            tick: event.tick,
+            event_id: event.event_id,
+            entity_id: event.entity_id,
+            event_type: event.event_type.clone(),
+            node_digest: output.digest,
+            inputs_total: output.total,
+            inputs,
+        })
+    }
+
+    fn input(
+        &self,
+        input: InputRefV1,
+        changes: &mut ChangesV1<'_>,
+    ) -> Result<EvidenceInputV1, CounterfactualEvidenceErrorV1> {
+        match input {
+            InputRefV1::Event(seq) => Ok(EvidenceInputV1::Event { seq }),
+            InputRefV1::Change(index) => changes.change(index).map(|change| {
+                let rationale = self.plan.interventions[index].rationale.clone();
+                EvidenceInputV1::Intervention { change, rationale }
+            }),
+            InputRefV1::Other(node_digest) => match self.nodes.get(&node_digest) {
+                Some(NodeV1::Other(class)) => Ok(EvidenceInputV1::Other {
+                    class: *class,
+                    node_digest,
+                }),
+                _ => Err(CounterfactualEvidenceErrorV1::Mismatch),
+            },
+        }
+    }
+
+    /// Whether the registry and the Plugin composition are those the
+    /// generation ran with.
+    fn ran_as_admitted(&self, host: &ForkEvidenceHostV1<'_>) -> bool {
+        let observation = declared_observation_digest_v1(
+            &host.registry.declared_intervention_targets(),
+            &host.registry.declared_driver_observations(),
+        );
+        observation == self.declared_observation
+            && host.plugin_composition_digest == self.plan.plugin_composition_digest
+    }
+
+    fn knowledge(
+        &self,
+        registry: &PluginRegistry,
+        changes: &mut ChangesV1<'_>,
+    ) -> Result<Vec<EvidenceKnowledgeV1>, CounterfactualEvidenceErrorV1> {
+        let last_tick = self.last_tick();
+        registry
+            .plugin_drivers_v1()
+            .map(
+                |driver| -> Result<EvidenceKnowledgeV1, CounterfactualEvidenceErrorV1> {
+                    let writes: BTreeSet<&str> = driver.writes.iter().map(Kind::as_str).collect();
+                    let reads: BTreeSet<&str> = driver.reads.iter().map(Kind::as_str).collect();
+                    let mut readable = self
+                        .events
+                        .iter()
+                        .filter(|event| {
+                            event.visible
+                                && event.tick < last_tick
+                                && reads.contains(event.event_type.as_str())
+                        })
+                        .map(|event| event.seq);
+                    let from_seq = readable.next();
+                    let through_seq = readable.next_back().or(from_seq);
+                    let delivered: Vec<usize> = self
+                        .plan
+                        .interventions
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, intervention)| {
+                            intervention.effective_tick <= last_tick
+                                && driver.targets.iter().any(|target| {
+                                    target.matches(
+                                        intervention.target_schema_id,
+                                        &intervention.target_field,
+                                    )
+                                })
+                        })
+                        .map(|(index, _)| index)
+                        .collect();
+                    let first = delivered
+                        .len()
+                        .saturating_sub(MAX_EVIDENCE_KNOWLEDGE_CHANGES_V1);
+                    let last = delivered
+                        .iter()
+                        .skip(first)
+                        .map(|index| changes.change(*index))
+                        .collect::<Result<_, _>>()?;
+                    Ok(EvidenceKnowledgeV1 {
+                        plugin_id: driver.plugin_id.to_owned(),
+                        writes: writes.into_iter().map(Kind::new).collect(),
+                        reads: reads.into_iter().map(Kind::new).collect(),
+                        from_seq,
+                        through_seq,
+                        changes_total: delivered.len(),
+                        changes: last,
+                    })
+                },
+            )
+            .collect()
+    }
+}
+
+/// Keep the last [`MAX_EVIDENCE_REACTION_INPUTS_V1`] of the offered inputs.
+fn keep_last(kept: &mut Vec<InputRefV1>, input: InputRefV1) {
+    let at = kept.binary_search(&input).unwrap_or_else(|at| at);
+    kept.insert(at, input);
+    kept.drain(..kept.len().saturating_sub(MAX_EVIDENCE_REACTION_INPUTS_V1));
+}
+
+/// The plan's Interventions, each decoded once when first listed.
+struct ChangesV1<'a> {
+    interventions: &'a [InterventionV1],
+    values: &'a dyn CounterfactualInterventionValueReadPortV1,
+    decoded: BTreeMap<usize, EvidenceChangeV1>,
+}
+
+impl ChangesV1<'_> {
+    /// The change of the plan's Intervention at `index`.
+    fn change(&mut self, index: usize) -> Result<EvidenceChangeV1, CounterfactualEvidenceErrorV1> {
+        Ok(match self.decoded.entry(index) {
+            Entry::Occupied(entry) => entry.get().clone(),
+            Entry::Vacant(entry) => entry
+                .insert(decode_change(&self.interventions[index], self.values)?)
+                .clone(),
+        })
+    }
+}
+
+fn decode_change(
+    intervention: &InterventionV1,
+    values: &dyn CounterfactualInterventionValueReadPortV1,
+) -> Result<EvidenceChangeV1, CounterfactualEvidenceErrorV1> {
+    values
+        .value_bytes(&intervention.value_digest)
+        .ok()
+        .flatten()
+        .and_then(|bytes| DeliveredInterventionV1::checked(intervention, bytes.into()).ok())
+        .and_then(|delivered| intervention_value_micro_from_cbor_v1(delivered.value()))
+        .map(|value_micro| EvidenceChangeV1 {
+            effective_tick: intervention.effective_tick,
+            ordinal: intervention.ordinal,
+            entity_id: intervention.target_entity_id.clone(),
+            field: intervention.target_field.clone(),
+            value_micro,
+        })
+        .ok_or(CounterfactualEvidenceErrorV1::InterventionValue)
+}

@@ -9,6 +9,9 @@
 //! digest the plan binds. A value set on area B or C later in the run replaces
 //! that area's reaction from then on.
 //!
+//! The evidence read of a Fork cut before any factual Tick is checked here
+//! too, and timed over `SQLite` on the largest such Fork.
+//!
 //! The same sealed plans also run in the Air-Gapped test shape of
 //! `scripts/air-gapped-namespace.sh`: the test binary re-executes itself in a
 //! network namespace and must reach the digests the Local run reached.
@@ -17,12 +20,13 @@
 
 use std::error::Error;
 use std::fs;
+use std::io::Write as _;
 use std::net::{SocketAddr, TcpStream};
 use std::num::{NonZeroU64, NonZeroU8};
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pos_conformance::counterfactual::plan::{
     CounterfactualPlanContractErrorV1, CounterfactualPlanV1, FrozenArtifactDescriptorV1,
@@ -32,19 +36,21 @@ use pos_conformance::counterfactual::result::CounterfactualResultV1;
 use pos_conformance::counterfactual::{InterventionContractErrorV1, InterventionV1};
 use pos_conformance::{
     draft_execution_profile_bytes_v1, draft_trust_policy_snapshot_bytes_v1, ExecutionProfileV1,
-    TrustPolicySnapshotV1,
+    TrustPolicySnapshotV1, UnknownEdgePolicyV1,
 };
 use pos_core::{
-    fork_ancestry, AppendDedupKey, AppendDedupScope, AppendIdentity, ArtifactClaimInputV1,
-    ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactStateV1, ArtifactTransitionRuleV1,
-    AuthorityTrustRootSealV1, CanonicalBytes, CounterfactualDependencyReadPortV1,
-    CounterfactualDependencyRecordingPortV1, CounterfactualFactsV1, CounterfactualStoreErrorV1,
-    CounterfactualStorePortV1, DependencyEdgeRecordV1, DependencyNodeRecordV1,
-    DependencyPageRequestV1, DependencyPageV1, EntityId, ErasureArtifactClassV1,
-    ErasureContainmentGateV1, ErasureReferenceV1, ErasureReplayClaimV1, Event, EventDraft,
-    EventStore, FactualHeadV1, FactualPrefixReadPortV1, ForkGenerationV1, Hash, Kind,
-    PipelineAttemptIdV1, PipelineEvidenceRefV1, PipelineSecurityRevisionsV1, RegisteredArtifactV1,
+    factual_artifact_digest, factual_event_schema_id, factual_output_content_digest, fork_ancestry,
+    AppendDedupKey, AppendDedupScope, AppendIdentity, ArtifactClaimInputV1, ArtifactDataClassV1,
+    ArtifactOptionalityV1, ArtifactStateV1, ArtifactTransitionRuleV1, AuthorityTrustRootSealV1,
+    CanonicalBytes, CounterfactualDependencyReadPortV1, CounterfactualDependencyRecordingPortV1,
+    CounterfactualFactsV1, CounterfactualStoreErrorV1, CounterfactualStorePortV1,
+    DependencyEdgeRecordV1, DependencyNodeRecordV1, DependencyPageRequestV1, DependencyPageV1,
+    DependencyReadScopeV1, EntityId, ErasureArtifactClassV1, ErasureContainmentGateV1,
+    ErasureReferenceV1, ErasureReplayClaimV1, Event, EventDraft, EventStore, FactualHeadV1,
+    FactualNodeKeyV1, FactualPrefixReadPortV1, ForkGenerationV1, Hash, Kind, PipelineAttemptIdV1,
+    PipelineEvidenceRefV1, PipelineSecurityRevisionsV1, RegisteredArtifactV1,
     ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, Seq, SeqRange, TimelineId, TimelineMeta,
+    MAX_DEPENDENCY_PAGE_ROWS_V1,
 };
 use pos_experiment::society_scenario::{
     society_intervention_v1, society_plan_v1, SocietyForkPointV1, SocietyInterventionValuesV1,
@@ -63,6 +69,10 @@ use pos_runtime::counterfactual::coordinator::{
     InterventionDecisionV1,
 };
 use pos_runtime::counterfactual::declared_generation::declare_generation;
+use pos_runtime::counterfactual::evidence::{
+    EvidenceChangeV1, EvidenceInputV1, ForkEvidenceHostV1, ForkEvidenceReadV1, ForkEvidenceV1,
+    MAX_EVIDENCE_DECLARED_INPUTS_V1,
+};
 use pos_runtime::counterfactual::intervention_value::intervention_value_cbor_v1;
 use pos_runtime::counterfactual::registry_stager::RegistryBackedStagerV1;
 use pos_runtime::counterfactual::request_plan::{
@@ -265,6 +275,11 @@ struct History<B> {
 /// A root Timeline holding one input Event.
 fn seeded_store<B: Backend>(gate: &Arc<ErasureContainmentGateV1>) -> TestResult<B> {
     let mut store = B::open(gate)?;
+    seed_root(&mut store)?;
+    Ok(store)
+}
+
+fn seed_root<B: Backend>(store: &mut B) -> TestResult {
     store.create_timeline_with_meta(TimelineMeta {
         id: root_id(),
         ..TimelineMeta::root("factual")
@@ -275,7 +290,7 @@ fn seeded_store<B: Backend>(gate: &Arc<ErasureContainmentGateV1>) -> TestResult<
         CanonicalBytes::from_static(b"input"),
     );
     store.append(root_id(), &[input])?;
-    Ok(store)
+    Ok(())
 }
 
 fn scenario() -> SocietyScenarioV1 {
@@ -1164,4 +1179,394 @@ fn local_and_air_gapped_hosts_reach_identical_digests() -> TestResult {
     std::env::var_os(EXCHANGE).map_or_else(compare_local_with_air_gapped, |exchange| {
         run_air_gapped_child(Path::new(&exchange))
     })
+}
+
+/// The Ticks and assignments of the largest society Fork.
+const WORST_TICKS: u64 = 1_279;
+const WORST_INTERVENTIONS: u16 = 1_024;
+/// The time a Fork's evidence read is budgeted.
+const READ_BUDGET: Duration = Duration::from_secs(5);
+/// Hosted CI runs this unoptimised and instrumented, many times slower than a
+/// release build, so it only catches a read that grew by far more.
+const CI_BUILD_MARGIN: u32 = 24;
+
+/// A Fork cut after the root's input Event, before any factual Tick.
+fn fork_without_ticks<B: Backend>(
+    scenario: &SocietyScenarioV1,
+    gate: Arc<ErasureContainmentGateV1>,
+    mut store: B,
+) -> TestResult<Fork<B>> {
+    seed_root(&mut store)?;
+    let cut = FactualHeadV1 {
+        tick: 0,
+        last_seq: Seq::from_u64(1),
+    };
+    let history = History { store, gate, cut };
+    let (registry, prefix) = restored(&history, scenario)?;
+    let mut fork = Fork {
+        history,
+        registry,
+        prefix,
+    };
+    fork.history.store.create_timeline_with_meta(TimelineMeta {
+        id: fork_id(),
+        ..TimelineMeta::forked_from(root_id(), cut.last_seq, "counterfactual")
+    })?;
+    Ok(fork)
+}
+
+/// A plan of `ticks` Ticks that recomputes the whole suffix from the cut.
+fn full_suffix_plan(
+    cut: FactualHeadV1,
+    ticks: u64,
+    interventions: Vec<InterventionV1>,
+) -> TestResult<CounterfactualPlanV1> {
+    let point = SocietyForkPointV1 {
+        ticks: NonZeroU64::new(ticks).ok_or("no Ticks")?,
+        ..fork_point(cut)?
+    };
+    let mut plan = society_plan_v1(&point, interventions)?;
+    plan.unknown_edge_policy = UnknownEdgePolicyV1::FullSuffixFromCut;
+    plan.plan_digest = plan.digest()?;
+    plan.validate()?;
+    Ok(plan)
+}
+
+/// The evidence of the Fork's generation, with the longest single step.
+fn evidence<B: Backend>(fork: &Fork<B>, host: &Host) -> TestResult<(ForkEvidenceV1, Duration)> {
+    let store = &fork.history.store;
+    let mut read = ForkEvidenceReadV1::begin(
+        store,
+        &host.plan,
+        generation(),
+        MAX_EVIDENCE_DECLARED_INPUTS_V1,
+    )?;
+    let mut longest = Duration::ZERO;
+    loop {
+        let started = Instant::now();
+        let done = read.step(store)?;
+        longest = longest.max(started.elapsed());
+        if done {
+            break;
+        }
+    }
+    let evidence = read.finish(&ForkEvidenceHostV1 {
+        registry: &fork.registry,
+        plugin_composition_digest: SOCIETY_COMPOSITION_DIGEST_V1,
+        values: &host.values,
+    })?;
+    Ok((evidence, longest))
+}
+
+/// The three areas, forked at a cut with no factual Tick: every dependency of
+/// the first Tick is recomputed, and only area A has an input.
+fn the_first_tick_reads_back_its_inputs<B: Backend>() -> TestResult {
+    let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+    let store = B::open(&gate)?;
+    let mut fork = fork_without_ticks::<B>(&scenario(), gate, store)?;
+    let digest = intervention_value_digest_v1(250_000);
+    let assigned = society_intervention_v1(SocietyArea::A, FIRST_ID, 1, digest);
+    let plan = full_suffix_plan(fork.history.cut, 1, vec![assigned])?;
+    let host = host_for(plan)?;
+    let (recomputed, _) = recompute(&mut fork, &host)?;
+    assert_eq!(recomputed.run.failure, None);
+
+    let (read, _) = evidence(&fork, &host)?;
+    let inputs: Vec<_> = read
+        .reactions
+        .iter()
+        .map(|reaction| (reaction.inputs_total, reaction.inputs.clone()))
+        .collect();
+    let change = EvidenceChangeV1 {
+        effective_tick: 1,
+        ordinal: 0,
+        entity_id: "area-a".to_owned(),
+        field: AREA_A_INTERVENTION_FIELD.to_owned(),
+        value_micro: 250_000,
+    };
+    let on_a = EvidenceInputV1::Intervention {
+        change: change.clone(),
+        rationale: "what if".to_owned(),
+    };
+    assert_eq!(
+        inputs,
+        vec![(1, vec![on_a]), (0, Vec::new()), (0, Vec::new())]
+    );
+    let knowledge = read.knowledge.ok_or("no knowledge")?;
+    let changes: Vec<_> = knowledge.into_iter().map(|entry| entry.changes).collect();
+    assert_eq!(changes, vec![vec![change], Vec::new(), Vec::new()]);
+    Ok(())
+}
+
+#[test]
+fn memory_the_first_tick_reads_back_its_inputs() -> TestResult {
+    the_first_tick_reads_back_its_inputs::<MemoryStore>()
+}
+
+#[test]
+fn sqlite_the_first_tick_reads_back_its_inputs() -> TestResult {
+    the_first_tick_reads_back_its_inputs::<SqliteStore>()
+}
+
+/// Every assignment on area A, all from the first Tick.
+fn worst_interventions() -> Vec<InterventionV1> {
+    let digest = intervention_value_digest_v1(250_000);
+    (0..WORST_INTERVENTIONS)
+        .map(|index| {
+            let mut assigned = society_intervention_v1(SocietyArea::A, FIRST_ID, 1, digest);
+            assigned.intervention_id[..2].copy_from_slice(&index.to_be_bytes());
+            assigned.ordinal = u32::from(index);
+            assigned
+        })
+        .collect()
+}
+
+/// One node row of the Fork's generation.
+struct NodeRow<'a> {
+    tick: u64,
+    position: usize,
+    owner: &'a str,
+    ordinal: u32,
+    digest: Hash,
+    inputs: Vec<Hash>,
+}
+
+fn insert_node(
+    insert: &mut rusqlite::Statement<'_>,
+    template: &DependencyNodeRecordV1,
+    mut row: NodeRow<'_>,
+) -> TestResult {
+    row.inputs.sort_unstable();
+    let inputs: Vec<u8> = row
+        .inputs
+        .iter()
+        .flat_map(|digest| *digest.as_bytes())
+        .collect();
+    insert.execute(rusqlite::params![
+        fork_id().to_string(),
+        1_i64,
+        i64::try_from(row.tick)?,
+        i64::try_from(row.position)?,
+        row.owner,
+        i64::from(row.ordinal),
+        i64::from(factual_event_schema_id(row.owner)),
+        row.digest.as_bytes().as_slice(),
+        i64::from(template.class().code()),
+        i64::from(template.origin().code()),
+        inputs,
+        template.provenance_digest().as_bytes().as_slice(),
+    ])?;
+    Ok(())
+}
+
+/// The Events of one later Tick: one signal per area and the checkpoint.
+fn tick_drafts(tick: u64) -> [EventDraft; 4] {
+    let draft = |kind: &str| {
+        EventDraft::new(
+            entity(),
+            Kind::new(kind),
+            CanonicalBytes::from_vec(tick.to_be_bytes().to_vec()),
+        )
+    };
+    [
+        draft(SocietyArea::A.event_type()),
+        draft(SocietyArea::B.event_type()),
+        draft(SocietyArea::C.event_type()),
+        draft("counterfactual.checkpoint"),
+    ]
+}
+
+/// What the synthesized Ticks name: each area's step and outputs so far.
+struct Chain {
+    owners: Vec<String>,
+    steps: Vec<Hash>,
+    outputs: [Vec<Hash>; 3],
+    roots: Vec<Hash>,
+}
+
+impl Chain {
+    /// The step and output rows of the area at `index` in `tick`: A names
+    /// every assignment, B and C every earlier output of their neighbour.
+    fn rows<'a>(&'a self, tick: u64, index: usize, draft: &EventDraft) -> [NodeRow<'a>; 2] {
+        let owner = self.owners[index].as_str();
+        let position = index + 1;
+        let digest = |ordinal, schema: &str| {
+            let key = FactualNodeKeyV1 {
+                tick,
+                scheduler_position: u32::try_from(position).unwrap_or(u32::MAX),
+                owner,
+                output_ordinal: ordinal,
+                schema_id: factual_event_schema_id(schema),
+            };
+            factual_artifact_digest(fork_id(), key, factual_output_content_digest(draft))
+        };
+        let step = digest(0, "step");
+        let mut inputs = index
+            .checked_sub(1)
+            .map_or_else(|| self.roots.clone(), |from| self.outputs[from].clone());
+        inputs.push(step);
+        [
+            NodeRow {
+                tick,
+                position,
+                owner,
+                ordinal: 0,
+                digest: step,
+                inputs: vec![self.steps[index]],
+            },
+            NodeRow {
+                tick,
+                position,
+                owner,
+                ordinal: 1,
+                digest: digest(1, draft.event_type.as_str()),
+                inputs,
+            },
+        ]
+    }
+}
+
+/// Every node the admitted first Tick recorded.
+fn first_tick_nodes(store: &SqliteStore) -> TestResult<Vec<DependencyNodeRecordV1>> {
+    let request = DependencyPageRequestV1::try_new(
+        DependencyReadScopeV1::ForkGeneration(generation()),
+        None,
+        MAX_DEPENDENCY_PAGE_ROWS_V1,
+    )?;
+    let mut page = store.read_dependency_nodes(&request)?;
+    let mut nodes = page.items().to_vec();
+    while let Some(after) = page.next().cloned() {
+        let request = DependencyPageRequestV1::try_new(
+            DependencyReadScopeV1::ForkGeneration(generation()),
+            Some(after),
+            MAX_DEPENDENCY_PAGE_ROWS_V1,
+        )?;
+        page = store.read_dependency_nodes(&request)?;
+        nodes.extend_from_slice(page.items());
+    }
+    Ok(nodes)
+}
+
+/// Record Ticks 2 to [`WORST_TICKS`] as the areas would have, writing the
+/// Events through the store and the node rows into its tables; running 1,279
+/// recomputation Ticks would take far longer than the read it measures.
+fn extend_to_the_worst_case(
+    fork: &mut Fork<SqliteStore>,
+    path: &str,
+    roots: Vec<Hash>,
+) -> TestResult {
+    let mut chain = Chain {
+        owners: vec![String::new(); 3],
+        steps: vec![Hash::zero(); 3],
+        outputs: [Vec::new(), Vec::new(), Vec::new()],
+        roots,
+    };
+    let nodes = first_tick_nodes(&fork.history.store)?;
+    let mut template = None;
+    for node in &nodes {
+        let at = node.coordinate();
+        let Some(index) = usize::try_from(at.scheduler_position())?.checked_sub(1) else {
+            continue;
+        };
+        at.owner_id().clone_into(&mut chain.owners[index]);
+        if at.output_ordinal() == 0 {
+            chain.steps[index] = at.artifact_digest();
+        } else {
+            chain.outputs[index].push(at.artifact_digest());
+            template = Some(node.clone());
+        }
+    }
+    let template = template.ok_or("the first Tick recorded no output")?;
+
+    let drafts: Vec<EventDraft> = (2..=WORST_TICKS).flat_map(tick_drafts).collect();
+    fork.history.store.append(fork_id(), &drafts)?;
+
+    let mut connection = rusqlite::Connection::open(path)?;
+    let transaction = connection.transaction()?;
+    {
+        let mut insert = transaction.prepare(
+            "INSERT INTO counterfactual_dependency_nodes
+             (timeline_id, generation, tick, scheduler_position, owner_id, output_ordinal,
+              schema_id, artifact_digest, class, origin, input_digests, provenance_digest)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        )?;
+        for (tick, drafts) in (2..=WORST_TICKS).zip(drafts.chunks_exact(4)) {
+            // C first, so B's outputs are still those of earlier Ticks, and
+            // likewise B before A.
+            for index in [2, 1, 0] {
+                let [step, output] = chain.rows(tick, index, &drafts[index]);
+                let (step_digest, output_digest) = (step.digest, output.digest);
+                insert_node(&mut insert, &template, step)?;
+                insert_node(&mut insert, &template, output)?;
+                chain.steps[index] = step_digest;
+                chain.outputs[index].push(output_digest);
+            }
+        }
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+/// The `SQLite` file at `path`, bound to an open erasure gate.
+fn open_file(path: &str, gate: &Arc<ErasureContainmentGateV1>) -> TestResult<SqliteStore> {
+    let mut store = SqliteStore::open(path)?;
+    store.bind_erasure_gate(Arc::clone(gate))?;
+    Ok(store)
+}
+
+/// The largest society Fork, built over one admitted first Tick.
+fn worst_case_fork(path: &str) -> TestResult<(Fork<SqliteStore>, Host)> {
+    let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+    let store = open_file(path, &gate)?;
+    let mut fork = fork_without_ticks(&scenario(), gate, store)?;
+    let interventions = worst_interventions();
+    let roots = interventions
+        .iter()
+        .map(|assigned| assigned.digest().map(Hash::from_bytes))
+        .collect::<Result<Vec<_>, _>>()?;
+    let host = host_for(full_suffix_plan(fork.history.cut, 1, interventions)?)?;
+    let (recomputed, _) = recompute(&mut fork, &host)?;
+    assert_eq!(recomputed.run.failure, None);
+    extend_to_the_worst_case(&mut fork, path, roots)?;
+    // The first handle refuses to read after another connection has written.
+    let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
+    fork.history.store = open_file(path, &gate)?;
+    Ok((fork, host))
+}
+
+#[test]
+fn sqlite_reads_the_largest_fork_within_the_budget() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("largest.db");
+    let (fork, host) = worst_case_fork(path.to_str().ok_or("not a text path")?)?;
+
+    let started = Instant::now();
+    let (read, longest) = evidence(&fork, &host)?;
+    let elapsed = started.elapsed();
+    writeln!(
+        std::io::stderr(),
+        "evidence read of the largest Fork: {elapsed:?} in all, {longest:?} in its longest \
+         store step, against a budget of {READ_BUDGET:?} in a release build"
+    )?;
+
+    assert_eq!(read.reactions.len() as u64, 3 * WORST_TICKS);
+    let last: Vec<_> = read.reactions[read.reactions.len() - 3..]
+        .iter()
+        .map(|reaction| (reaction.tick, reaction.inputs_total, reaction.inputs.len()))
+        .collect();
+    assert_eq!(
+        last,
+        vec![
+            (WORST_TICKS, 1_024, 16),
+            (WORST_TICKS, 1_278, 16),
+            (WORST_TICKS, 1_278, 16)
+        ]
+    );
+    let knowledge = read.knowledge.ok_or("no knowledge")?;
+    assert_eq!(knowledge[0].changes_total, 1_024);
+    assert!(
+        elapsed < READ_BUDGET * CI_BUILD_MARGIN,
+        "the read took {elapsed:?}"
+    );
+    Ok(())
 }

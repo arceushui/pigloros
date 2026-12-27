@@ -313,7 +313,7 @@ pub const SUFFIX_STATE_OWNER_V1: &str = "counterfactual.suffix";
 const MAX_SUFFIX_TICK_SPAN: u64 = MAX_COUNTERFACTUAL_RESULT_CHECKPOINTS_V1 as u64 - 1;
 const SUFFIX_STATE_DOMAIN: &[u8] = b"PiglorOS.CounterfactualSuffixState.v1\0";
 /// Events per recovery read: one Tick batch, so a Tick never needs two.
-const PAGE_EVENTS: u64 = MAX_PIPELINE_DRAFTS_PER_BATCH as u64;
+pub(super) const PAGE_EVENTS: u64 = MAX_PIPELINE_DRAFTS_PER_BATCH as u64;
 /// Total payload and Event type bytes of one recovery read: one Tick batch,
 /// whose content bytes already count every payload and Event type, so one
 /// honest Tick always fits one read.
@@ -324,7 +324,7 @@ const PAGE_TOTAL_BYTES: usize = MAX_PIPELINE_DRAFT_BATCH_BYTES;
 /// The payload cap equals the total cap on purpose: one honest draft may
 /// carry nearly all of its batch's bytes, so no single payload needs a
 /// tighter cap than the whole page.
-const PAGE_BOUNDS: EventReadBounds = EventReadBounds::new_with_total_bytes(
+pub(super) const PAGE_BOUNDS: EventReadBounds = EventReadBounds::new_with_total_bytes(
     MAX_PIPELINE_DRAFT_BATCH_BYTES,
     MAX_FORK_EVENT_TYPE_BYTES_V1,
     usize::MAX,
@@ -907,48 +907,16 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
         Ok(None)
     }
 
-    /// [`Self::committed_invalidation`], then the parent cut check of `M`;
+    /// [`committed_invalidation`], then the parent cut check of `M`;
     /// nothing is staged first.
     fn checked_invalidation<M: TickSeamV1<S>>(
         &self,
         request: &CounterfactualSuffixRequestV1<'_>,
     ) -> Result<(CounterfactualBasisV1, SuffixInvalidationV1), CounterfactualSuffixErrorV1> {
-        let committed = self.committed_invalidation(request)?;
+        let committed =
+            committed_invalidation(self.store, &request.receipt, request.plan.plan_digest)?;
         M::check_parent_cut(self.store, request.plan).map_err(|error| parent_cut_error(&error))?;
         Ok(committed)
-    }
-
-    /// Read the persisted basis, prove the receipt's generation is the
-    /// committed one, and read and bind its `SIV1`.
-    fn committed_invalidation(
-        &self,
-        request: &CounterfactualSuffixRequestV1<'_>,
-    ) -> Result<(CounterfactualBasisV1, SuffixInvalidationV1), CounterfactualSuffixErrorV1> {
-        let receipt = request.receipt;
-        let generation = receipt.generation();
-        let basis = self
-            .store
-            .current_counterfactual_basis(generation.fork)
-            .map_err(CounterfactualSuffixErrorV1::Store)?;
-        if basis.generation != generation.generation {
-            return Err(CounterfactualSuffixErrorV1::Store(
-                CounterfactualStoreErrorV1::MixedForkGeneration,
-            ));
-        }
-        let invalidation = self
-            .store
-            .read_generation_artifact(generation, receipt.invalidation_digest())
-            .map_err(CounterfactualSuffixErrorV1::Store)?
-            .and_then(|bytes| SuffixInvalidationV1::from_canonical_cbor(&bytes).ok())
-            .filter(|invalidation| {
-                Hash::from_bytes(invalidation.invalidation_digest) == receipt.invalidation_digest()
-            })
-            .ok_or(CounterfactualSuffixErrorV1::RecoveryMismatch)?;
-        if invalidation.plan_digest == request.plan.plan_digest {
-            Ok((basis, invalidation))
-        } else {
-            Err(CounterfactualSuffixErrorV1::PlanMismatch)
-        }
     }
 
     /// Rebuild the committed suffix from the Fork Events after `commit_seq`
@@ -1024,27 +992,18 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
         )
     }
 
-    /// Read exactly a non-empty prefix of the Fork range `from..=to`.
-    ///
-    /// A read over [`PAGE_TOTAL_BYTES`] is halved until it fits; a single
-    /// Event over it is a failed read.
+    /// [`read_event_page`] of the Fork.
     fn read_page(
         &self,
         fork: TimelineId,
         from: u64,
-        mut to: u64,
+        to: u64,
     ) -> Result<Vec<Event>, CounterfactualSuffixErrorV1> {
-        loop {
-            match self
-                .store
-                .read_bounded(fork, page_range(from, to), PAGE_BOUNDS)
-            {
-                Err(CoreError::ReadBytesTooLarge { .. }) if to > from => {
-                    to = from + (to - from) / 2;
-                }
-                read => return exact_page(read, from, to),
-            }
-        }
+        read_event_page(
+            |range| self.store.read_bounded(fork, range, PAGE_BOUNDS),
+            from,
+            to,
+        )
     }
 
     /// Re-derive the first Tick's `RCP1`, whose committed Events follow
@@ -1411,6 +1370,56 @@ const fn page_range(from: u64, to: u64) -> SeqRange {
     SeqRange::bounded(Seq::from_u64(from), Seq::from_u64(to))
 }
 
+/// Read the persisted basis, prove the receipt's generation is the committed
+/// one, and read and bind its `SIV1` to the plan.
+pub(super) fn committed_invalidation<S: ?Sized + CounterfactualStorePortV1>(
+    store: &S,
+    receipt: &CounterfactualGenerationReceiptV1,
+    plan_digest: [u8; 32],
+) -> Result<(CounterfactualBasisV1, SuffixInvalidationV1), CounterfactualSuffixErrorV1> {
+    let generation = receipt.generation();
+    let basis = store
+        .current_counterfactual_basis(generation.fork)
+        .map_err(CounterfactualSuffixErrorV1::Store)?;
+    if basis.generation != generation.generation {
+        return Err(CounterfactualSuffixErrorV1::Store(
+            CounterfactualStoreErrorV1::MixedForkGeneration,
+        ));
+    }
+    let invalidation = store
+        .read_generation_artifact(generation, receipt.invalidation_digest())
+        .map_err(CounterfactualSuffixErrorV1::Store)?
+        .and_then(|bytes| SuffixInvalidationV1::from_canonical_cbor(&bytes).ok())
+        .filter(|invalidation| {
+            Hash::from_bytes(invalidation.invalidation_digest) == receipt.invalidation_digest()
+        })
+        .ok_or(CounterfactualSuffixErrorV1::RecoveryMismatch)?;
+    if invalidation.plan_digest == plan_digest {
+        Ok((basis, invalidation))
+    } else {
+        Err(CounterfactualSuffixErrorV1::PlanMismatch)
+    }
+}
+
+/// Read exactly a non-empty prefix of the Fork range `from..=to`.
+///
+/// A read over [`PAGE_TOTAL_BYTES`] is halved until it fits; a single Event
+/// over it is a failed read.
+pub(super) fn read_event_page(
+    read: impl Fn(SeqRange) -> Result<Vec<Event>, CoreError>,
+    from: u64,
+    mut to: u64,
+) -> Result<Vec<Event>, CounterfactualSuffixErrorV1> {
+    loop {
+        match read(page_range(from, to)) {
+            Err(CoreError::ReadBytesTooLarge { .. }) if to > from => {
+                to = from + (to - from) / 2;
+            }
+            read => return exact_page(read, from, to),
+        }
+    }
+}
+
 /// Require a read of `from..=to` to have succeeded with exactly its Events.
 fn exact_page(
     read: Result<Vec<Event>, CoreError>,
@@ -1443,7 +1452,7 @@ fn content_draft(draft: &EventDraft) -> EventDraft {
 }
 
 /// The draft content of one committed Event, without its wall time.
-fn committed_draft(event: Event) -> EventDraft {
+pub(super) fn committed_draft(event: Event) -> EventDraft {
     EventDraft {
         entity: event.entity,
         event_type: event.event_type,

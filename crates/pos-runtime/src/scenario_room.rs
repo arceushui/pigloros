@@ -30,6 +30,9 @@ use std::{collections::BTreeSet, num::NonZeroU64};
 use pos_core::{AppendDedupKey, AppendDedupScope, AppendIdentity, EntityId, Hash, Kind};
 use serde::Deserialize;
 
+#[cfg(target_os = "linux")]
+use crate::driver::InterventionTargetV1;
+
 /// The only Scenario Room descriptor schema version (ADR-041 section 1).
 pub const SCENARIO_ROOM_SCHEMA_VERSION_V1: u64 = 1;
 /// The largest `room.revision.v1` payload, in bytes (ADR-041 section 1).
@@ -295,6 +298,45 @@ pub(crate) fn capability_set_hash_v1<'a>(
 
 fn hash_count(hasher: &mut blake3::Hasher, count: usize) {
     hasher.update(&u64::try_from(count).unwrap_or(u64::MAX).to_le_bytes());
+}
+
+/// The most Event types one room Plugin's `may_write` lists.
+pub const MAX_ROOM_PLUGIN_MAY_WRITE_V1: usize = 32;
+
+/// What the installed registry says about a Plugin a room names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoomPluginTrustV1 {
+    /// Registered, and unpinned or available.
+    Admitted,
+    /// Its registration is revoked.
+    Revoked,
+}
+
+/// One Plugin a room names, described against the installed registry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoomPluginEvidenceV1 {
+    /// The Plugin name.
+    pub plugin_id: String,
+    /// The Plugin version.
+    pub version: String,
+    /// `None` unless the installed Plugins still give the room revision's
+    /// composition hash.
+    pub capability_set_hash: Option<Hash>,
+    /// The owned Event types, sorted; `None` as `capability_set_hash`, or for
+    /// more than [`MAX_ROOM_PLUGIN_MAY_WRITE_V1`] types, which are never cut.
+    pub may_write: Option<Vec<String>>,
+    /// `None` for a Plugin that is not installed, or whose registration is
+    /// neither available nor revoked.
+    pub trust_state: Option<RoomPluginTrustV1>,
+}
+
+/// One registered Plugin Driver, with what it can read and write.
+#[cfg(target_os = "linux")]
+pub(crate) struct PluginDriverViewV1<'a> {
+    pub(crate) plugin_id: &'a str,
+    pub(crate) writes: &'a [Kind],
+    pub(crate) reads: &'a [Kind],
+    pub(crate) targets: &'a [InterventionTargetV1],
 }
 
 /// One immutable, admitted Scenario Room revision (ADR-041 section 1).
@@ -745,7 +787,7 @@ const fn is_safe(value: i64) -> bool {
 }
 
 /// The amendment A4 hash of the requested plugins, in their canonical order.
-fn plugin_composition_hash(
+pub(crate) fn plugin_composition_hash(
     plugins: &[RoomPluginRefV1],
     catalogue: &ScenarioRoomCatalogueV1,
 ) -> Result<Hash, ScenarioRoomErrorV1> {
