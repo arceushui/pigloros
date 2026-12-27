@@ -171,6 +171,22 @@ fn one_command_reads_two_peoples_revisions_under_their_own_keys() -> TestResult 
 }
 
 #[test]
+fn the_port_opens_a_revision_for_its_own_subject_only() -> TestResult {
+    let subject = EntityId::new();
+    let mut host = keyed_host(subject)?;
+    commit(&mut host, salted_draft(subject, 1)?)??;
+    let (own, other) = host.command_sender()?.with_gateway_revisions(|port| {
+        (
+            port.load_gateway_revision_of(salted_key(1), subject),
+            port.load_gateway_revision_of(salted_key(1), EntityId::new()),
+        )
+    })?;
+    assert_eq!(content(&own), Some([1; 4].as_slice()));
+    assert_eq!(other, Ok(None));
+    Ok(())
+}
+
+#[test]
 fn a_new_revision_needs_an_active_person_key() -> TestResult {
     let mut host = mode_bound_gateway_host()?;
     let refused = commit(&mut host, salted_draft(EntityId::new(), 1)?)?;
