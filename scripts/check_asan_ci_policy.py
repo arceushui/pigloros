@@ -10,10 +10,10 @@ import sys
 import yaml
 
 from ci_stage_policy import (
+    ASAN_BUILD_IF,
     ASAN_IF,
     ASAN_NEEDS,
-    CORE_STAGE_IF,
-    CORE_STAGE_NEEDS,
+    PREFLIGHT_STAGE_NEEDS,
     ci_gate_requires,
 )
 
@@ -189,9 +189,9 @@ EXPECTED_DISK_REPORT_STEP = {
 }
 EXPECTED_BUILD_JOB = {
     "name": "asan build (nextest archive)",
-    # Starts once the complete core set passes (the core stage pass rule).
-    "needs": CORE_STAGE_NEEDS,
-    "if": CORE_STAGE_IF,
+    # Starts beside the core jobs, once the preflight set passes.
+    "needs": PREFLIGHT_STAGE_NEEDS,
+    "if": ASAN_BUILD_IF,
     "runs-on": "ubuntu-24.04",
     "timeout-minutes": 60,
     "steps": [
@@ -272,8 +272,8 @@ EXPECTED_STEP_ENV = {
     "CARGO_PACKAGES": SCOPED_PACKAGES,
     "ASAN_CONFORMANCE": SCOPED_CONFORMANCE,
 }
-# The shards start once the core set and asan-build pass, whatever the other
-# standard jobs report; ci-gate requires every result.
+# The shards start once asan-build passes, whatever the core and standard jobs
+# report; ci-gate requires every result.
 EXPECTED_SCOPE_JOB = ASAN_NEEDS
 EXPECTED_SCOPE_IF = ASAN_IF
 EXPECTED_JOB_KEYS = {

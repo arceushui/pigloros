@@ -145,9 +145,9 @@ stateDiagram-v2
 Each push to a draft pull request runs scope, Trunk, the policy and conformance
 jobs, `fmt`, `feature-matrix`, `test`, the test shards, `clippy`,
 `static-launcher`, `credential-custody` and `ledger-windows`, within the usual
-change and package scope. Coverage, CodeQL and the two owner lanes skip, and so
-does every job that waits for coverage: the other core and normal checks,
-cargo-crap, mutation and ASan. The QEMU evidence lanes and the fuzz targets skip
+change and package scope. Coverage, CodeQL, `asan-build`,
+mutation and the two owner lanes skip, and so does every job that waits for one
+of them: the normal checks, cargo-crap and the ASan shards. The QEMU evidence lanes and the fuzz targets skip
 too; their contract and policy jobs still run.
 
 The gate and the two reporters run as `draft-gate`, `draft-mutation` and
@@ -234,8 +234,10 @@ cargo-crap baseline only for a commit that has none.
 
 ## Required CI sequence
 
-CI is deliberately staged. A broken pull request receives useful feedback
-before it can occupy the expensive runners. The normal checks, the mutation
+CI is deliberately staged. A draft pull request gets the quick checks without
+the expensive lanes. On a ready one, preflight gates all Cargo-heavy work and
+the core set gates the normal checks; coverage, mutation and the ASan build start
+beside the core jobs to shorten the run. The normal checks, the mutation
 shards and the ASan shards each have their own limit on concurrent runners.
 
 ```mermaid
@@ -243,9 +245,9 @@ flowchart TD
     S["ci_change_scope"] --> P["Fast preflight"]
     P --> C["Core: at most eight runners"]
     C --> R["cargo-crap"]
-    C --> N["Normal checks: at most eight runners, one of them the ASan archive build"]
-    C --> B["ASan archive build"]
-    C --> M["Mutation: up to sixteen shards on at most eight shard runners, plus the baseline"]
+    C --> N["Normal checks: at most seven runners"]
+    P --> B["ASan archive build"]
+    P --> M["Mutation: up to sixteen shards on at most eight shard runners, plus the baseline"]
     B --> A["ASan: seven shards on at most five runners"]
     R --> G["ci-gate"]
     N --> G
@@ -376,7 +378,6 @@ flowchart TD
     CG --> X["Docker"]
     CG --> W["WASM package"]
     CG --> Q["CodeQL (docs-only PRs start it after the scope job)"]
-    CG --> AB["ASan archive build"]
     CG --> CR["cargo-crap"]
     OW["owner-bridge-windows (native LCOV)"] --> CR
     CR --> CI["ci-gate"]
@@ -388,8 +389,6 @@ flowchart TD
     X --> CI
     Q --> CI
     BP --> CI
-    AB --> AS["ASan shards"]
-    AS --> CI
 ```
 
 `modules-structure` and `depgraph` are reporting-only jobs. They run after a
@@ -397,10 +396,11 @@ successful normal stage and `cargo-crap` on `main`, not on pull requests.
 
 ### Mutation and ASan
 
-Mutation begins once the complete core set passes; the ASan shards begin once
-the core set and `asan-build` pass. Neither lane uses the output of any other
-normal check, so another normal check that fails does not stop them, but
-`ci-gate` requires every normal check, mutation and ASan.
+Mutation and `asan-build` start beside the core jobs once preflight passes; the
+ASan shards start once `asan-build` passes. Neither lane uses the output of a
+core or normal check, so a failure there does not stop them, but `ci-gate`
+requires every core and normal check, mutation and ASan. A draft pull request
+skips both lanes.
 Mutation is changed-line scoped. A `mutation-plan` job lists the diff's mutants
 without building, cuts each package's mutants into equal slices and spreads
 them over at most sixteen shards, counting each run's build and baseline as six
@@ -431,7 +431,7 @@ run.
 
 ```mermaid
 flowchart TD
-    G["core pass rule"] --> R{"Mutation-relevant PR?"}
+    G["preflight pass rule"] --> R{"Mutation-relevant PR, not a draft?"}
     R -->|"no"| S["Successful skip"]
     R -->|"yes"| B["Full same-nightly mutation baseline, two parts"]
     R -->|"yes"| C["Deliberately weakened-test canary"]
@@ -446,8 +446,8 @@ flowchart TD
     S --> CI
 ```
 
-ASan tests run beside mutation. Their instrumented build runs on one of the eight
-normal-stage runners: `asan-build` compiles the selected test targets once
+ASan tests run beside mutation. Their instrumented build runs on one runner
+beside the core jobs: `asan-build` compiles the selected test targets once
 with `cargo nextest archive` and uploads three archives: two that split the
 tests outside `pos-conformance` by package, one for each remainder shard, and
 a filtered `pos-conformance` archive. The ASan shards and `ci-gate` both
