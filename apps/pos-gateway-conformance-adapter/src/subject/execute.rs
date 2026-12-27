@@ -36,7 +36,6 @@ use super::erasure_fixture::{hold_subject, local_erasure};
 use super::owner_fixture::record_owner_grants;
 use super::payload::{
     CaptureV2, CompositionV2, ExchangeV2, MethodV2, RouteV2, RouterV2, SubCaseV2, CONSENT_SLOT,
-    ERASURE_SLOT, ROOM_SLOT, TIMELINE_SLOT,
 };
 use super::{ACTOR_ENTITY_ID, GOVERNANCE_RECORD_ID};
 use crate::{cache_control_v1, observation_v1, substitute_captured_v1};
@@ -272,12 +271,12 @@ fn bind_mode(
 ///
 /// `authorized` and `authorized-air-gapped` may create Timelines, read their Events and read
 /// their own Session, and hold no action, signal or network grant. `authorized-consented` may
-/// also revoke a consent, and its one consent, by the fixture actor to itself, governs Timeline
-/// creation. `authorized-rooms` may create Timelines, read its Session, revoke a consent,
-/// create, derive and read Scenario Rooms, create and read Decision Previews, read Projections
-/// and submit simulated actions; it
-/// records the fixture governance record, and its one consent governs Timeline creation and
-/// permits export, so a room may name it as its `privacy_export_ref`. The `authorized-erasure`
+/// also revoke a consent and request an export, and its one consent, by the fixture actor to
+/// itself, governs Timeline and export creation and permits no export. `authorized-rooms` may
+/// create Timelines, read its Session, revoke a consent, create, derive and read Scenario Rooms,
+/// create and read Decision Previews, read Projections, submit simulated actions and request and
+/// read exports; it records the fixture governance record, and its one consent governs Timeline
+/// and export creation and permits export, so a room may name it as its `privacy_export_ref`. The `authorized-erasure`
 /// compositions (#1449) may request and read their own erasures and nothing else.
 fn document(composition: CompositionV2, actor: EntityId) -> FixtureDocument {
     let consent = |export_permitted| LocalConsentDraftV1 {
@@ -285,7 +284,7 @@ fn document(composition: CompositionV2, actor: EntityId) -> FixtureDocument {
         grantee: actor,
         grants: vec![LocalConsentGrantDraftV1 {
             purpose: "operation".to_owned(),
-            data_categories: vec!["timeline".to_owned()],
+            data_categories: vec!["export".to_owned(), "timeline".to_owned()],
             export_permitted,
             fork_permitted: false,
         }],
@@ -336,6 +335,9 @@ fn consented_document(
                 GatewayOperationV1::CREATE_DECISION_PREVIEW,
                 GatewayOperationV1::READ_DECISION_PREVIEW,
                 GatewayOperationV1::SUBMIT_WORLD_ACTION,
+                GatewayOperationV1::CREATE_EXPORT,
+                GatewayOperationV1::READ_EXPORT,
+                GatewayOperationV1::READ_EXPORT_MEMBER,
             ],
             Some(consent(true)),
             entity(GOVERNANCE_RECORD_ID),
@@ -347,6 +349,7 @@ fn consented_document(
                 GatewayOperationV1::READ_EVENTS,
                 GatewayOperationV1::READ_SESSION,
                 GatewayOperationV1::REVOKE_CONSENT,
+                GatewayOperationV1::CREATE_EXPORT,
             ],
             Some(consent(false)),
             None,
@@ -441,15 +444,15 @@ impl Drop for ScratchStore {
 /// The header that carries the idempotency key of every request.
 const IDEMPOTENCY_KEY_HEADER: &str = "idempotency-key";
 
-/// The raw HTTP request of an exchange, with `{timeline}` and `{room}` replaced by the captured
-/// Timeline and room IDs and `{consent}` by the captured consent. Every request carries the sub-case ID as its
+/// The raw HTTP request of an exchange, with each path slot replaced by its captured ID and the
+/// body's `{consent}` by the captured consent. Every request carries the sub-case ID as its
 /// idempotency key; routes without one ignore it.
 fn request(exchange: &ExchangeV2, slots: &Slots, key: &str) -> Request<Body> {
     let body = exchange.body.as_ref().map_or_else(Body::empty, |value| {
         Body::from(
             value
                 .to_string()
-                .replace(CONSENT_SLOT, slots.consent.as_deref().unwrap_or_default()),
+                .replace(CONSENT_SLOT, slots.value(CaptureV2::Consent)),
         )
     });
     let mut request = Request::new(body);
@@ -457,11 +460,11 @@ fn request(exchange: &ExchangeV2, slots: &Slots, key: &str) -> Request<Body> {
         MethodV2::Get => Method::GET,
         MethodV2::Post => Method::POST,
     };
-    let path = exchange
-        .path
-        .replace(TIMELINE_SLOT, slots.timeline.as_deref().unwrap_or_default())
-        .replace(ROOM_SLOT, slots.room.as_deref().unwrap_or_default())
-        .replace(ERASURE_SLOT, slots.erasure.as_deref().unwrap_or_default());
+    let path = CaptureV2::ALL
+        .into_iter()
+        .fold(exchange.path.clone(), |path, capture| {
+            path.replace(capture.slot(), slots.value(capture))
+        });
     *request.uri_mut() = Uri::try_from(path).unwrap_or_default();
     request
         .headers_mut()
@@ -485,46 +488,34 @@ fn request(exchange: &ExchangeV2, slots: &Slots, key: &str) -> Request<Body> {
     request
 }
 
-/// The captured values a sub-case's later exchanges name.
+/// The captured values a sub-case's later exchanges name, at the index of their capture.
 #[derive(Default)]
-struct Slots {
-    timeline: Option<String>,
-    consent: Option<String>,
-    room: Option<String>,
-    erasure: Option<String>,
-}
+struct Slots([Option<String>; CaptureV2::ALL.len()]);
 
 impl Slots {
-    /// The `(slot, value)` pairs of the captured consent and room that later responses echo.
+    /// The captured value of `capture`, or the empty text before it.
+    fn value(&self, capture: CaptureV2) -> &str {
+        self.0[capture as usize].as_deref().unwrap_or_default()
+    }
+
+    /// The `(slot, value)` pairs that later responses echo: every captured value but the
+    /// Timeline ID, which normalization replaces.
     fn captured(&self) -> Vec<(&'static str, &str)> {
-        [
-            (CONSENT_SLOT, self.consent.as_deref()),
-            (ROOM_SLOT, self.room.as_deref()),
-            (ERASURE_SLOT, self.erasure.as_deref()),
-        ]
-        .into_iter()
-        .filter_map(|(slot, value)| value.map(|value| (slot, value)))
-        .collect()
+        CaptureV2::ALL
+            .into_iter()
+            .skip(1)
+            .zip(self.0.iter().skip(1))
+            .filter_map(|(capture, value)| value.as_deref().map(|value| (capture.slot(), value)))
+            .collect()
     }
 
     /// Fill the slot `capture` names from the response `parsed`.
     fn capture(&mut self, capture: Option<CaptureV2>, parsed: Option<&Value>) {
         if let Some(capture) = capture {
-            let (slot, pointer) = self.slot(capture);
-            *slot = parsed
-                .and_then(|value| value.pointer(pointer))
+            self.0[capture as usize] = parsed
+                .and_then(|value| value.pointer(capture.pointer()))
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-        }
-    }
-
-    /// The slot `capture` fills and the JSON pointer of its value in the response.
-    const fn slot(&mut self, capture: CaptureV2) -> (&mut Option<String>, &'static str) {
-        match capture {
-            CaptureV2::Timeline => (&mut self.timeline, "/id"),
-            CaptureV2::Room => (&mut self.room, "/id"),
-            CaptureV2::Erasure => (&mut self.erasure, "/request_id"),
-            CaptureV2::Consent => (&mut self.consent, "/consents/0/consent_ref"),
         }
     }
 }

@@ -176,8 +176,9 @@ pub use execution_profile_rules::{
 };
 pub use export_replay::{
     execute_export_replay_v1, export_manifest_signature_invalid, export_timeline_result_v1,
-    ExportReplayInputV1, ExportResultDisclosureV1, ExportTimelineResultErrorV1,
-    ExportTimelineResultV1, NO_SCENARIO_ROOM_DIGEST_V1, NO_SCHEDULER_DIGEST_V1,
+    ExportReplayErrorV1, ExportReplayInputV1, ExportResultDisclosureV1,
+    ExportTimelineResultErrorV1, ExportTimelineResultV1, NO_SCENARIO_ROOM_DIGEST_V1,
+    NO_SCHEDULER_DIGEST_V1,
 };
 pub use non_interference::{
     execute_non_interference_pair, execute_wave8_non_interference_matrix,
