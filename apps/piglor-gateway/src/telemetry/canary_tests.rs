@@ -1,11 +1,10 @@
 //! No request content reaches a log line or a metric, on the production
-//! composition with its workers and both sinks.
+//! composition with both sinks.
 
-use std::{
-    fmt::Write as _,
-    fs,
-    time::{Duration, Instant},
-};
+#[cfg(target_os = "linux")]
+mod routes;
+
+use std::time::Duration;
 
 use axum::{body::Body, http::Request, http::StatusCode, Router};
 use piglor_ledger::LedgerView;
@@ -16,17 +15,12 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 use ulid::Ulid;
 
-use super::{
-    sinks::{spawn_thread, start},
-    tests::{capture, fixed, series, setup, SharedBuf},
-};
+use super::tests::{capture, fixed, series};
 use crate::{
     decision_preview::tests::on_host,
-    local_erasure_composition::{LocalErasureDriverTaskV1, LocalErasureStartV1},
     local_principal::{local_gateway, provision_local_principal, LocalPrincipalProvisionV1},
     mode_profile::{bind_test_store, test_attach_host, test_binding, GatewayModeProfileIdV1},
     operation::ACTOR_ENTITY_HEADER,
-    receipt_maintenance::{hold_action_admission, spawn_receipt_maintenance},
     router,
     startup::{open_recovered_erasure_host, GatewayHostStoreV1},
     AppState, Gateway, GatewayOperationV1, LedgerWriteMode,
@@ -124,183 +118,6 @@ fn preference(dimension: &str) -> Value {
     let mut body = json!({"schema_version": 1});
     body["weights"] = json!([{"dimension": dimension, "weight_micro": 1}]);
     body
-}
-
-fn option_spec(first: &str, second: &str, label: &str, tag: &str) -> Value {
-    let option = |key: &str| json!({"key": key, "label": label, "tags": [tag]});
-    let mut body = json!({"schema_version": 1});
-    body["options"] = json!([option(first), option(second)]);
-    body
-}
-
-/// The unpadded standard Base64 of `bytes`.
-fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut text = String::new();
-    for chunk in bytes.chunks(3) {
-        let mut word = [0; 4];
-        word[1..=chunk.len()].copy_from_slice(chunk);
-        let value = u32::from_be_bytes(word);
-        for place in 0..=chunk.len() {
-            let sextet = (value >> (18 - 6 * place)) & 63;
-            text.push(char::from(ALPHABET[sextet as usize]));
-        }
-    }
-    text
-}
-
-/// Check that `output` holds `secret` in none of its forms.
-fn assert_absent(output: &str, secret: &[u8]) {
-    let hex = secret.iter().fold(String::new(), |mut hex, byte| {
-        write!(hex, "{byte:02x}").ok();
-        hex
-    });
-    let lower = output.to_ascii_lowercase();
-    let clear = String::from_utf8_lossy(secret).to_ascii_lowercase();
-    assert!(!lower.contains(&clear), "{clear} in {output}");
-    assert!(!lower.contains(&hex), "{hex} in {output}");
-    assert!(!output.contains(&base64(secret)), "{clear} in {output}");
-}
-
-/// The `id` member of a resource answer.
-fn created_id(answer: &str) -> TestResult<String> {
-    let body: Value = serde_json::from_str(answer)?;
-    Ok(body["id"].as_str().ok_or("a created id")?.to_owned())
-}
-
-#[test]
-fn the_base64_of_the_check_matches_the_standard_alphabet() {
-    assert_eq!(base64(b"any carnal pleasure"), "YW55IGNhcm5hbCBwbGVhc3VyZQ");
-}
-
-/// Wait until `log` holds `text`.
-async fn await_text(log: &SharedBuf, text: &str) -> bool {
-    let waiting = Instant::now();
-    while !log.text().contains(text) && waiting.elapsed() < Duration::from_secs(30) {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    log.text().contains(text)
-}
-
-const CANARIES: [&str; 12] = [
-    "canary-timeline-name",
-    "canary-signal-subject",
-    "canary_preference_dimension",
-    "canary-option-label",
-    "canary-option-tag",
-    "canary-idempotency-key",
-    "canary-password",
-    "canary-header",
-    "canary-query",
-    "canary-path",
-    "canary-broken-json",
-    "canary-prediction-title",
-];
-
-/// Write one canary of each stored content kind and read it back; returns
-/// the signals route of the new Timeline and the created identifiers.
-async fn stored_canaries(app: &Router) -> TestResult<(String, [String; 3])> {
-    let [name, subject, dimension, label, tag, key, ..] = CANARIES;
-    let (status, timeline) = post(app, "/v1/timelines", key, &json!({"name": name})).await?;
-    assert_eq!(status, StatusCode::CREATED, "{timeline}");
-    assert!(timeline.contains(name));
-    let timeline = created_id(&timeline)?;
-    let events = format!("/v1/timelines/{timeline}/events");
-    let signals = format!("/v1/timelines/{timeline}/signals");
-    let (status, answer) = post(app, &signals, key, &signal(subject)).await?;
-    assert_eq!(status, StatusCode::CREATED, "{answer}");
-    let (status, stored) = send(app, ("GET", &events), &[], String::new()).await?;
-    assert_eq!(status, StatusCode::OK);
-    assert!(stored.contains(subject), "{stored}");
-    let (status, weights) = post(app, "/v1/preferences", key, &preference(dimension)).await?;
-    assert_eq!(status, StatusCode::CREATED, "{weights}");
-    assert!(weights.contains(dimension));
-    let options = option_spec("coast", "city", label, tag);
-    let (status, spec) = post(app, "/v1/option-specs", label, &options).await?;
-    assert_eq!(status, StatusCode::CREATED, "{spec}");
-    assert!(spec.contains(label) && spec.contains(tag));
-    let ids = [timeline, created_id(&weights)?, created_id(&spec)?];
-    Ok((signals, ids))
-}
-
-/// Requests the Gateway refuses, each carrying canaries.
-async fn refused_canaries(app: &Router) -> TestResult {
-    let [.., label, tag, _, password, header, query, path, broken, title] = CANARIES;
-    let duplicate = option_spec("coast", "coast", label, tag);
-    let (status, _) = post(app, "/v1/option-specs", path, &duplicate).await?;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    let prediction = json!({"title": title, "statement": title});
-    let (status, _) = post(app, "/v1/ledger/predictions", title, &prediction).await?;
-    assert!(status.is_client_error());
-    let truncated = format!("{{\"name\":\"{broken}");
-    let (status, _) = send(app, ("POST", "/v1/timelines"), &[], truncated).await?;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    let secrets = [
-        ("authorization", password),
-        ("cookie", header),
-        ("x-canary", header),
-    ];
-    let uri = format!("/v1/timelines/{path}/events?password={query}");
-    let (status, _) = send(app, ("GET", &uri), &secrets, String::new()).await?;
-    assert!(status.is_client_error());
-    let uri = format!("/v1/{path}?password={query}");
-    let (status, _) = send(app, ("POST", &uri), &secrets, String::new()).await?;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    Ok(())
-}
-
-#[tokio::test]
-async fn no_content_reaches_a_line_or_a_metric() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let gateway = served(&directory, GatewayModeProfileIdV1::Local)?;
-    let log = SharedBuf::default();
-    let file = directory.path().join("metrics");
-    let sinks = start(
-        &gateway.telemetry,
-        setup(Ok(Box::new(log.clone())), &file, (1_024, spawn_thread)),
-    );
-    let held = hold_action_admission(&gateway);
-    let maintenance = spawn_receipt_maintenance(&gateway, held);
-    let driver = LocalErasureDriverTaskV1::spawn(&gateway, LocalErasureStartV1::default());
-    #[cfg(target_os = "linux")]
-    let worker =
-        crate::counterfactual_service::start(&gateway, false, std::sync::Arc::default()).await?;
-    let app = app_of(&gateway);
-    let (signals, created) = stored_canaries(&app).await?;
-    refused_canaries(&app).await?;
-
-    // A store failure, after the workers ran and stopped.
-    assert!(await_text(&log, "receipt maintenance: state=ready").await);
-    #[cfg(target_os = "linux")]
-    worker.stop().await;
-    driver.stop().await;
-    maintenance.stop().await;
-    gateway.shutdown().await?;
-    let [_, subject, ..] = CANARIES;
-    let (status, _) = post(&app, &signals, subject, &signal(subject)).await?;
-    assert!(status.is_client_error() || status.is_server_error());
-    sinks.stop();
-
-    let lines = log.text();
-    let metrics = fs::read_to_string(&file)?;
-    assert!(lines.contains("event=request") && lines.contains("event=task"));
-    assert!(
-        metrics.contains("piglor_commit_seconds_count 4\n"),
-        "{metrics}"
-    );
-    let fixed_ids = [PRINCIPAL.to_owned(), ACTOR.to_owned()];
-    for output in [&lines, &metrics] {
-        for canary in CANARIES {
-            assert_absent(output, canary.as_bytes());
-        }
-        for used in fixed_ids.iter().chain(&created) {
-            assert_absent(output, used.as_bytes());
-        }
-        assert_absent(output, &gateway.telemetry.0.key);
-    }
-    drop(app);
-    drop(gateway);
-    Ok(())
 }
 
 /// The lines and series of one run of `mode` whose every content is

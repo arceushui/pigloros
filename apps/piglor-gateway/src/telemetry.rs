@@ -20,7 +20,7 @@ use std::{
     future::Future,
     sync::{
         atomic::{AtomicU8, Ordering},
-        mpsc::SyncSender,
+        mpsc::{SyncSender, TrySendError},
         Arc, OnceLock,
     },
     time::{Duration, Instant},
@@ -31,12 +31,12 @@ use tokio::task::JoinError;
 use ulid::Ulid;
 
 use self::{
-    metrics::{add, time_bucket, MetricsV1},
+    metrics::{add, add_some, time_bucket, MetricsV1},
     sinks::{EntryV1, LineV1},
 };
 #[cfg(target_os = "linux")]
 use crate::executor::counterfactual::records::MemberStateV1;
-use crate::receipt_maintenance::PassLineV1;
+use crate::receipt_maintenance::{PassPhaseV1, PassReportV1, WorkerStateV1};
 
 pub use sinks::{install_panic_hook, start_sinks, SinksV1};
 
@@ -140,16 +140,19 @@ impl TelemetryV1 {
         self.0.metrics.projection_lag(events);
     }
 
-    /// Count a Fork claim that ended in `state`.
+    /// Count a Fork claim that ended in `state`, if its marker was
+    /// `appended`.
     #[cfg(target_os = "linux")]
-    pub(crate) fn fork_claim(&self, state: MemberStateV1) {
-        add(&self.0.metrics.fork_claims[state as usize]);
+    pub(crate) fn fork_claim(&self, state: MemberStateV1, appended: bool) {
+        let counter = &self.0.metrics.fork_claims[state as usize];
+        add_some(counter, u64::from(appended));
     }
 
-    /// Count a member result of `state`.
+    /// Count a member result of `state` if it was `appended`.
     #[cfg(target_os = "linux")]
-    pub(crate) fn evaluator_result(&self, state: MemberStateV1) {
-        add(&self.0.metrics.evaluator_results[state as usize]);
+    pub(crate) fn evaluator_result(&self, state: MemberStateV1, appended: bool) {
+        let counter = &self.0.metrics.evaluator_results[state as usize];
+        add_some(counter, u64::from(appended));
     }
 
     /// Log the state of `task` when it changes.
@@ -171,15 +174,50 @@ impl TelemetryV1 {
         self.task(task, state, 0);
     }
 
-    /// Log one receipt maintenance pass and any change of its state.
-    pub(crate) fn receipt_pass(&self, pass: PassLineV1) {
-        let state = if pass.failed() {
+    /// Count one receipt maintenance pass and log a change of its outcome.
+    pub(crate) fn receipt_pass(&self, report: &PassReportV1) {
+        self.0.metrics.receipt.pass(report);
+        let state = if report.failure.is_some() {
             TaskStateV1::Failed
         } else {
             TaskStateV1::Ok
         };
-        self.task(TaskV1::ReceiptMaintenance, state, pass.removed());
-        self.send(LineV1::ReceiptPass(pass));
+        self.task(TaskV1::ReceiptMaintenance, state, report.removed as u64);
+    }
+
+    /// Show the receipt maintenance worker as `state` after a pass of
+    /// `phase`.
+    pub(crate) fn receipt_status(&self, phase: PassPhaseV1, state: WorkerStateV1) {
+        self.0.metrics.receipt.phase(phase);
+        self.receipt_state(state);
+    }
+
+    /// Show the receipt maintenance worker as `state`.
+    pub(crate) fn receipt_state(&self, state: WorkerStateV1) {
+        self.0.metrics.receipt.state(state);
+    }
+
+    /// Show that the receipt maintenance no longer releases admission.
+    pub(crate) fn receipt_unready(&self) {
+        self.0.metrics.receipt.ready(false);
+    }
+
+    /// Queue the panic line without waiting, and say whether a log writer
+    /// holds the queue. A line a full queue cannot take is counted.
+    fn queue_panic(&self) -> bool {
+        let queued = self
+            .0
+            .queue
+            .get()
+            .map(|queue| queue.try_send(EntryV1::Line(LineV1::Panic)));
+        match queued {
+            None | Some(Err(TrySendError::Disconnected(_))) => false,
+            Some(Err(TrySendError::Full(_))) => {
+                add(&self.0.metrics.lines_dropped);
+                true
+            }
+            Some(Ok(())) => true,
+        }
     }
 
     /// Queue `line` without waiting; a line the queue cannot take is counted.

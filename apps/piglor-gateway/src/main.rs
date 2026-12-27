@@ -1208,7 +1208,7 @@ async fn serve_gateway(
     maintenance.stop().await;
     let shutdown_result = gateway.shutdown().await;
     drop(gateway);
-    sinks.stop();
+    drop(sinks);
     finish_run(serve_result, shutdown_result)
         .and_then(|()| stale_binding_exit(mode).map_err(Into::into))
 }

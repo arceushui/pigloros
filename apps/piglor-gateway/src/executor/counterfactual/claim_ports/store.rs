@@ -122,11 +122,11 @@ impl ClaimStorePortsV1 for GatewayClaimStoreV1<'_> {
         let ceiling = self.gateway.limits.max_events_per_timeline;
         self.on_claim(move |host, claim| append_member_result(host, claim, &result, ceiling))
             .await
-            .map(|()| {
+            .map(|appended| {
                 self.gateway
                     .counterfactual
                     .member_ended(claim_event_id, member);
-                self.gateway.telemetry.evaluator_result(state);
+                self.gateway.telemetry.evaluator_result(state, appended);
             })
     }
 
@@ -136,9 +136,9 @@ impl ClaimStorePortsV1 for GatewayClaimStoreV1<'_> {
         let ceiling = self.gateway.limits.max_events_per_timeline;
         self.on_host(move |host| append_claim_marker(host, &marker, ceiling))
             .await
-            .map(|()| {
+            .map(|appended| {
                 self.gateway.counterfactual.claim_ended(claim_event_id);
-                self.gateway.telemetry.fork_claim(state);
+                self.gateway.telemetry.fork_claim(state, appended);
             })
     }
 }

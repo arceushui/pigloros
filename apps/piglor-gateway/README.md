@@ -927,10 +927,9 @@ Poll and append responses return:
 
 `serve` writes content-free lines to standard error, one per refused or failed
 request and per successful `POST` (but not a successful OwnTracks one), one when
-a background task changes state, the status line of each receipt maintenance
-pass, and the line `event=panic` for a panic. A line holds only fixed names,
-numbers and a keyed digest of the first identifier in the path, under a key
-drawn at each start.
+a background task changes state, and the line `event=panic` for a panic. A line
+holds only fixed names, numbers and a keyed digest of the first identifier in
+the path, under a key drawn at each start.
 
 ```text
 piglor-gateway v=1 event=request req=17 method=POST route=/v1/preferences status=409 code=incompatible-profile took=le_50ms res=none
@@ -941,6 +940,11 @@ Every 60 seconds and at a clean stop it replaces
 `/run/pigloros/gateway.metrics.v1` (mode 0600) with its counters and histograms
 in Prometheus text. A full or failing sink drops and counts; it never delays a
 request.
+
+The receipt maintenance is shown by the `piglor_receipt_maintenance_*` series:
+the worker's state, the phase and error class of its last pass, the purge calls,
+batches and receipts of every pass, whether more may remain, whether action
+admission is released, and the age of the last good pass in whole minutes.
 
 The Local and Air-Gapped serve units keep these lines in a journal of the
 Gateway's own, which `journald@pigloros.conf` bounds to about a week and 64 MiB.

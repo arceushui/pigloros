@@ -13,7 +13,7 @@ use std::{
 use pos_runtime::ErasureExecutionHostV1;
 
 use super::*;
-use crate::telemetry::tests::capture;
+use crate::telemetry::tests::{capture, fixed, receipt_series};
 
 const MS: Duration = Duration::from_millis(1);
 const BUDGETS: PassBudgetsV1 = PassBudgetsV1::RELEASE;
@@ -293,8 +293,7 @@ async fn a_terminal_failure_ends_the_pass_without_waiting() {
 }
 
 #[test]
-fn the_status_line_names_only_the_enumerated_fields() {
-    let now = Instant::now();
+fn each_status_names_its_state_and_phase() {
     let report = PassReportV1 {
         batches: 2,
         removed: 5,
@@ -303,47 +302,21 @@ fn the_status_line_names_only_the_enumerated_fields() {
         failure: None,
     };
     let status = SupervisorStatusV1::new();
-    assert_eq!(status.phase(), "startup");
-    let next = status.after(&report, now);
-    assert_eq!(next.phase(), "periodic");
-    assert_eq!(
-        next.line(&report, status.phase(), now),
-        "piglor-gateway receipt maintenance: state=ready phase=startup error=none \
-         attempts=3 batches=2 removed=5 more_may_remain=false \
-         last_success_age_secs=0 readiness=ready"
-    );
+    assert_eq!(status.phase(), PassPhaseV1::Startup);
+    assert_eq!(status.state, WorkerStateV1::StartupCatchUp);
+    let next = status.after(&report);
+    assert_eq!(next.phase(), PassPhaseV1::Periodic);
+    assert_eq!(next.state, WorkerStateV1::Ready);
     let failure = PassReportV1 {
         failure: Some(PassFailureV1::LockWait),
         ..report
     };
-    let retrying = next.after(&failure, now + Duration::from_secs(90));
-    assert_eq!(
-        retrying.line(&failure, next.phase(), now + Duration::from_secs(90)),
-        "piglor-gateway receipt maintenance: state=retrying phase=periodic error=lock-wait \
-         attempts=3 batches=2 removed=5 more_may_remain=false \
-         last_success_age_secs=90 readiness=unready"
-    );
-    let unfinished = status.after(&failure, now).line(&failure, "startup", now);
-    assert!(
-        unfinished.contains("state=startup_catch_up"),
-        "{unfinished}"
-    );
-    assert!(
-        unfinished.contains("last_success_age_secs=never"),
-        "{unfinished}"
-    );
-}
-
-#[test]
-fn every_failure_class_has_its_label() {
-    let labels = [
-        PassFailureV1::Jitter,
-        PassFailureV1::LockWait,
-        PassFailureV1::Drain,
-        PassFailureV1::Retry,
-    ]
-    .map(PassFailureV1::label);
-    assert_eq!(labels, ["jitter", "lock-wait", "drain", "retry"]);
+    let retrying = next.after(&failure);
+    assert_eq!(retrying.phase(), PassPhaseV1::Periodic);
+    assert_eq!(retrying.state, WorkerStateV1::Retrying);
+    let unfinished = status.after(&failure);
+    assert_eq!(unfinished.phase(), PassPhaseV1::Startup);
+    assert_eq!(unfinished.state, WorkerStateV1::StartupCatchUp);
 }
 
 /// A Gateway over an empty in-memory host.
@@ -509,20 +482,25 @@ async fn a_second_failed_pass_is_still_the_startup_catch_up() {
 
 #[test]
 fn a_failing_pass_after_a_success_is_periodic_and_retrying() {
-    let now = Instant::now();
     let report = PassReportV1::default();
     let failure = PassReportV1 {
         failure: Some(PassFailureV1::Drain),
         ..report
     };
-    let first = SupervisorStatusV1::new().after(&failure, now);
-    let second = first.after(&failure, now);
-    assert_eq!((first.phase(), second.phase()), ("startup", "startup"));
-    assert_eq!(second.state.state_label(), "startup_catch_up");
-    let ready = second.after(&report, now);
-    let later = ready.after(&failure, now);
-    assert_eq!((ready.phase(), later.phase()), ("periodic", "periodic"));
-    assert_eq!(later.state.state_label(), "retrying");
+    let first = SupervisorStatusV1::new().after(&failure);
+    let second = first.after(&failure);
+    assert_eq!(
+        (first.phase(), second.phase()),
+        (PassPhaseV1::Startup, PassPhaseV1::Startup)
+    );
+    assert_eq!(second.state, WorkerStateV1::StartupCatchUp);
+    let ready = second.after(&report);
+    let later = ready.after(&failure);
+    assert_eq!(
+        (ready.phase(), later.phase()),
+        (PassPhaseV1::Periodic, PassPhaseV1::Periodic)
+    );
+    assert_eq!(later.state, WorkerStateV1::Retrying);
 }
 
 #[test]
@@ -549,21 +527,81 @@ fn a_hold_before_a_claim_latches_and_one_after_it_does_not() {
     );
 }
 
+/// A supervised pass is counted in the metrics and writes no line of its
+/// own; the supervisor that ends afterwards releases admission no more.
 #[tokio::test(start_paused = true)]
-async fn each_pass_logs_its_status_line() {
-    let telemetry = TelemetryV1::default();
+async fn a_supervised_pass_is_counted_and_logs_no_line() {
+    let telemetry = fixed(|_| Duration::from_secs(150));
     let mut lines = capture(&telemetry);
     let readiness = ActionAdmissionReadinessV1::default();
     let port = ScriptedPort::of([done(MS)]);
-    let task = supervised_to(&port, &readiness, 1, telemetry);
+    let task = supervised_to(&port, &readiness, 1, telemetry.clone());
     assert!(task.await.is_ok());
-    let logged = lines.take();
-    let [line] = logged.as_slice() else {
-        std::panic::resume_unwind(Box::new(format!("{logged:?}")));
-    };
-    let start = "piglor-gateway receipt maintenance: state=ready phase=startup error=none";
-    assert!(line.starts_with(start), "{line}");
-    assert!(line.ends_with("readiness=ready\n"), "{line}");
+    assert!(lines.take().is_empty());
+    assert_eq!(
+        receipt_series(&telemetry),
+        [
+            "state{state=\"startup_catch_up\"} 0",
+            "state{state=\"ready\"} 1",
+            "state{state=\"retrying\"} 0",
+            "state{state=\"stopping\"} 0",
+            "state{state=\"stopped\"} 0",
+            "phase{phase=\"startup\"} 1",
+            "phase{phase=\"periodic\"} 0",
+            "error{class=\"jitter\"} 0",
+            "error{class=\"lock-wait\"} 0",
+            "error{class=\"drain\"} 0",
+            "error{class=\"retry\"} 0",
+            "attempts_total 1",
+            "batches_total 1",
+            "removed_rows_total 1",
+            "more_may_remain 0",
+            "ready 0",
+            "last_success_age_seconds 120",
+        ]
+    );
+}
+
+/// The supervisor shows its worker as catching up before its first pass
+/// ends.
+#[tokio::test(start_paused = true)]
+async fn the_worker_is_shown_catching_up_before_its_first_pass_ends() {
+    let telemetry = TelemetryV1::default();
+    let readiness = ActionAdmissionReadinessV1::default();
+    let port = ScriptedPort::of([done(Duration::from_mins(2))]);
+    let task = supervised_to(&port, &readiness, 1, telemetry.clone());
+    sleep(Duration::from_mins(1)).await;
+    let shown = receipt_series(&telemetry);
+    assert_eq!(shown[0], "state{state=\"startup_catch_up\"} 1");
+    assert_eq!(shown[5], "phase{phase=\"startup\"} 1");
+    assert!(task.await.is_ok());
+}
+
+/// Keeps the receipt series of its telemetry as they are when it is dropped.
+struct SeriesOnDrop(TelemetryV1, Arc<Mutex<Vec<String>>>);
+
+impl Drop for SeriesOnDrop {
+    fn drop(&mut self) {
+        if let Ok(mut seen) = self.1.lock() {
+            *seen = receipt_series(&self.0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_worker_is_shown_stopping_while_aborted_and_stopped_after() {
+    let telemetry = TelemetryV1::default();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let guard = SeriesOnDrop(telemetry.clone(), Arc::clone(&seen));
+    let task = tokio::spawn(async move {
+        std::future::pending::<()>().await;
+        drop(guard);
+    });
+    handle(Some(task), telemetry.clone()).stop().await;
+    let during = seen.lock().map(|seen| seen.clone()).unwrap_or_default();
+    assert!(during.contains(&"state{state=\"stopping\"} 1".to_owned()));
+    let after = receipt_series(&telemetry);
+    assert!(after.contains(&"state{state=\"stopped\"} 1".to_owned()));
 }
 
 /// A failed pass changes the task state once, and the next good pass again.

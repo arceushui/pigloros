@@ -469,7 +469,7 @@ async fn serve_started(
     maintenance.stop().await;
     let stop_result = listener.stop().await;
     let shutdown_result = gateway.shutdown().await;
-    sinks.stop();
+    drop(sinks);
     listening_end(serve_result, stop_result, shutdown_result)
         .and_then(|()| stale_binding_exit(mode).map_err(ServeError::from))
 }

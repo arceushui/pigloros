@@ -12,7 +12,7 @@ use ulid::Ulid;
 use super::{
     claim_run::{ClaimInputV1, WriteRefusalV1},
     commit::{read_actor_root, GatewayInterventionValuesV1, InterventionValuesErrorV1},
-    host::{append_terminal_marker, RequestsErrorV1},
+    host::{append_terminal_marker, MarkerAppendV1, RequestsErrorV1},
     records::{ClaimRecordV1, MemberResultV1, TerminalMarkerV1},
     timelines::actor_results_root,
 };
@@ -223,6 +223,7 @@ fn append_result_event(
 /// Append a member's result to the actor root unless the member has one.
 ///
 /// `max_events` is the most Events the actor root may hold after the append.
+/// Answers whether it appended.
 ///
 /// # Errors
 /// The refusal of the read or the append; a corrupt result record of the claim,
@@ -232,12 +233,12 @@ pub fn append_member_result(
     claim: ClaimRefV1<'_>,
     result: &MemberResultV1,
     max_events: u64,
-) -> Result<(), WriteRefusalV1> {
+) -> Result<bool, WriteRefusalV1> {
     read_member_results(host, claim).and_then(|written| {
         if written.iter().any(|other| other.member == result.member) {
-            Ok(())
+            Ok(false)
         } else {
-            append_result_event(host, claim, result, max_events)
+            append_result_event(host, claim, result, max_events).map(|()| true)
         }
     })
 }
@@ -245,6 +246,7 @@ pub fn append_member_result(
 /// Append the claim's terminal marker unless it has one.
 ///
 /// `max_events` is the most Events the host Timeline may hold after the append.
+/// Answers whether it appended.
 ///
 /// # Errors
 /// The refusal of [`append_terminal_marker`]'s failure.
@@ -252,9 +254,9 @@ pub fn append_claim_marker(
     host: &mut ErasureExecutionHostV1,
     marker: &TerminalMarkerV1,
     max_events: u64,
-) -> Result<(), WriteRefusalV1> {
+) -> Result<bool, WriteRefusalV1> {
     append_terminal_marker(host, marker, max_events)
-        .map(drop)
+        .map(|answer| matches!(answer, MarkerAppendV1::Appended(_)))
         .map_err(marker_refusal)
 }
 

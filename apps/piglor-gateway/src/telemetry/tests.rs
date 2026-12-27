@@ -33,6 +33,7 @@ use super::{
 };
 use crate::{
     problem::{ProblemCodeV1, ProblemV1},
+    receipt_maintenance::{PassFailureV1, PassPhaseV1, PassReportV1, WorkerStateV1},
     router, AppState, Gateway, LedgerWriteMode,
 };
 
@@ -79,7 +80,16 @@ pub(crate) fn fixed(elapsed: fn(Instant) -> Duration) -> TelemetryV1 {
 
 /// The series of `telemetry` as written at the Unix epoch.
 pub(crate) fn series(telemetry: &TelemetryV1) -> String {
-    telemetry.0.metrics.render(0)
+    telemetry.0.metrics.render(0, telemetry.0.elapsed)
+}
+
+/// The receipt maintenance series of `telemetry`, without their prefix.
+pub(crate) fn receipt_series(telemetry: &TelemetryV1) -> Vec<String> {
+    series(telemetry)
+        .lines()
+        .filter_map(|line| line.strip_prefix("piglor_receipt_maintenance_"))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The committing writes of `gateway` timed so far.
@@ -392,8 +402,138 @@ fn the_series_start_at_zero_and_have_no_sum() {
     let values = text.lines().filter(|line| !line.starts_with('#'));
     assert!(values.clone().all(|line| line.ends_with(" 0")), "{text}");
     // Three histograms of 9, 9 and 8 lines, 12 labelled counters, three
-    // plain counters and the time of writing.
-    assert_eq!(values.count(), 42);
+    // plain counters, the time of writing and 16 receipt maintenance
+    // samples, without an age.
+    assert_eq!(values.count(), 58);
+}
+
+#[test]
+fn receipt_maintenance_passes_are_shown_in_the_metrics() {
+    let telemetry = fixed(|_| Duration::from_secs(150));
+    telemetry.receipt_status(PassPhaseV1::Startup, WorkerStateV1::StartupCatchUp);
+    let failed = PassReportV1 {
+        batches: 2,
+        removed: 5,
+        more_may_remain: true,
+        attempts: 3,
+        failure: Some(PassFailureV1::LockWait),
+    };
+    telemetry.receipt_pass(&failed);
+    // Without a successful pass there is no age.
+    assert_eq!(
+        receipt_series(&telemetry),
+        [
+            "state{state=\"startup_catch_up\"} 1",
+            "state{state=\"ready\"} 0",
+            "state{state=\"retrying\"} 0",
+            "state{state=\"stopping\"} 0",
+            "state{state=\"stopped\"} 0",
+            "phase{phase=\"startup\"} 1",
+            "phase{phase=\"periodic\"} 0",
+            "error{class=\"jitter\"} 0",
+            "error{class=\"lock-wait\"} 1",
+            "error{class=\"drain\"} 0",
+            "error{class=\"retry\"} 0",
+            "attempts_total 3",
+            "batches_total 2",
+            "removed_rows_total 5",
+            "more_may_remain 1",
+            "ready 0",
+        ]
+    );
+    telemetry.receipt_status(PassPhaseV1::Periodic, WorkerStateV1::Ready);
+    telemetry.receipt_pass(&PassReportV1 {
+        batches: 1,
+        removed: 4,
+        more_may_remain: false,
+        attempts: 1,
+        failure: None,
+    });
+    // 150 seconds are two whole minutes.
+    let succeeded = [
+        "state{state=\"startup_catch_up\"} 0",
+        "state{state=\"ready\"} 1",
+        "state{state=\"retrying\"} 0",
+        "state{state=\"stopping\"} 0",
+        "state{state=\"stopped\"} 0",
+        "phase{phase=\"startup\"} 0",
+        "phase{phase=\"periodic\"} 1",
+        "error{class=\"jitter\"} 0",
+        "error{class=\"lock-wait\"} 0",
+        "error{class=\"drain\"} 0",
+        "error{class=\"retry\"} 0",
+        "attempts_total 4",
+        "batches_total 3",
+        "removed_rows_total 9",
+        "more_may_remain 0",
+        "ready 1",
+        "last_success_age_seconds 120",
+    ];
+    assert_eq!(receipt_series(&telemetry), succeeded);
+    telemetry.receipt_unready();
+    let mut unready = succeeded;
+    unready[15] = "ready 0";
+    assert_eq!(receipt_series(&telemetry), unready);
+}
+
+/// A later failure keeps the age of the last success.
+#[test]
+fn each_worker_state_and_error_class_is_shown_alone() {
+    let telemetry = fixed(|_| Duration::from_secs(59));
+    let succeeded = PassReportV1::default();
+    telemetry.receipt_pass(&succeeded);
+    for (state, name) in [
+        (WorkerStateV1::StartupCatchUp, "startup_catch_up"),
+        (WorkerStateV1::Ready, "ready"),
+        (WorkerStateV1::Retrying, "retrying"),
+        (WorkerStateV1::Stopping, "stopping"),
+        (WorkerStateV1::Stopped, "stopped"),
+    ] {
+        telemetry.receipt_state(state);
+        let shown: Vec<String> = receipt_series(&telemetry)
+            .into_iter()
+            .filter(|line| line.starts_with("state{") && line.ends_with(" 1"))
+            .collect();
+        assert_eq!(shown, [format!("state{{state=\"{name}\"}} 1")]);
+    }
+    for (failure, name) in [
+        (PassFailureV1::Jitter, "jitter"),
+        (PassFailureV1::LockWait, "lock-wait"),
+        (PassFailureV1::Drain, "drain"),
+        (PassFailureV1::Retry, "retry"),
+    ] {
+        telemetry.receipt_pass(&PassReportV1 {
+            failure: Some(failure),
+            ..succeeded
+        });
+        let values = receipt_series(&telemetry);
+        let shown: Vec<&String> = values
+            .iter()
+            .filter(|line| line.starts_with("error{") && line.ends_with(" 1"))
+            .collect();
+        assert_eq!(shown, [&format!("error{{class=\"{name}\"}} 1")]);
+        assert!(values.contains(&"last_success_age_seconds 0".to_owned()));
+    }
+}
+
+/// A closed store does not hide why erasure admissions are closed.
+#[tokio::test]
+async fn closed_erasure_admissions_outrank_a_closed_store() -> TestResult {
+    let telemetry = TelemetryV1::default();
+    let answer = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Some(ProblemCodeV1::ErasureAdmissionsClosed),
+    );
+    let app = answering(
+        shut_if(true, gateway_with(&telemetry)?).await?,
+        "/v1/session",
+        answer,
+    );
+    ask(&app, "GET", "/v1/session").await?;
+    let text = series(&telemetry);
+    assert!(text.contains("piglor_unavailable_total{reason=\"erasures-closed\"} 1\n"));
+    assert!(text.contains("piglor_unavailable_total{reason=\"store-down\"} 0\n"));
+    Ok(())
 }
 
 #[test]
@@ -418,14 +558,17 @@ fn claims_and_member_results_are_counted_by_state() {
         MemberStateV1::Incomplete,
         MemberStateV1::Failed,
     ] {
-        telemetry.fork_claim(state);
+        telemetry.fork_claim(state, true);
+        // A marker that was already stored is not counted again.
+        telemetry.fork_claim(state, false);
     }
     for state in [
         MemberStateV1::Complete,
         MemberStateV1::Complete,
         MemberStateV1::Failed,
     ] {
-        telemetry.evaluator_result(state);
+        telemetry.evaluator_result(state, true);
+        telemetry.evaluator_result(state, false);
     }
     let text = series(&telemetry);
     for (name, state, count) in [
@@ -576,7 +719,7 @@ async fn a_stuck_log_writer_delays_no_request_and_drops_the_overflow() -> TestRe
     assert!(series(&telemetry).contains("piglor_log_lines_dropped_total 7\n"));
     // The stop gives up on the stuck writer and the full queue.
     let stopping = Instant::now();
-    sinks.stop();
+    drop(sinks);
     assert!(stopping.elapsed() < Duration::from_secs(20));
     drop(release);
     Ok(())
@@ -604,7 +747,7 @@ async fn a_failing_sink_changes_no_answer() -> TestResult {
         let sinks = start(&telemetry, setup(log, &missing, (8, spawn)));
         let app = app_of(gateway_with(&telemetry)?);
         assert_eq!(create_timeline(&app).await?, StatusCode::CREATED);
-        sinks.stop();
+        drop(sinks);
         let text = series(&telemetry);
         let failures = format!("piglor_metrics_write_failures_total {write_failures}\n");
         assert!(text.contains(&failures), "{text}");
@@ -647,6 +790,20 @@ fn a_failed_metrics_write_is_counted_logged_once_and_retried() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn a_leftover_new_file_does_not_stop_a_metrics_write() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let file = directory.path().join("gateway.metrics.v1");
+    fs::write(directory.path().join("gateway.metrics.new"), "leftover")?;
+    let telemetry = TelemetryV1::default();
+    write_once(&telemetry, &file);
+    let written = fs::read_to_string(&file)?;
+    assert!(written.starts_with("# TYPE piglor_written_timestamp_seconds gauge\n"));
+    assert!(written.contains("piglor_metrics_write_failures_total 0\n"));
+    assert_eq!(fs::read_dir(directory.path())?.count(), 1);
+    Ok(())
+}
+
 /// Wait for `file` to exist.
 fn await_file(file: &Path) -> bool {
     let waiting = Instant::now();
@@ -657,7 +814,7 @@ fn await_file(file: &Path) -> bool {
 }
 
 #[test]
-fn the_metrics_are_written_each_interval_and_the_queued_lines_at_the_stop() -> TestResult {
+fn the_metrics_are_written_each_interval_and_the_queued_lines_at_the_drop() -> TestResult {
     let directory = tempfile::tempdir()?;
     let file = directory.path().join("metrics");
     let log = SharedBuf::default();
@@ -669,7 +826,7 @@ fn the_metrics_are_written_each_interval_and_the_queued_lines_at_the_stop() -> T
     fs::remove_file(&file)?;
     assert!(await_file(&file));
     telemetry.task(TaskV1::Shutdown, TaskStateV1::Failed, 0);
-    sinks.stop();
+    drop(sinks);
     assert_eq!(
         log.text(),
         "piglor-gateway v=1 event=task task=shutdown state=failed count=0\n"
@@ -689,12 +846,22 @@ async fn a_served_gateway_writes_standard_error_and_the_runtime_file() -> TestRe
         (1_024, Duration::from_mins(1))
     );
     let gateway = Gateway::new(open_store(StoreConfig::Memory)?);
-    start_sinks(&gateway).stop();
+    drop(start_sinks(&gateway));
     Ok(())
 }
 
 /// Set in the child process of the panic test.
 const PANIC_CHILD: &str = "PIGLOR_TELEMETRY_PANIC_CHILD";
+
+/// Run the test `name` of this module again in a child process that sees
+/// [`PANIC_CHILD`].
+fn in_child(name: &str) -> io::Result<std::process::Output> {
+    std::process::Command::new(std::env::current_exe()?)
+        .arg(format!("telemetry::tests::{name}"))
+        .args(["--exact", "--nocapture"])
+        .env(PANIC_CHILD, "1")
+        .output()
+}
 
 #[test]
 fn a_panic_writes_only_the_fixed_line() -> TestResult {
@@ -703,16 +870,90 @@ fn a_panic_writes_only_the_fixed_line() -> TestResult {
         install_panic_hook();
     }
     assert!(!child, "panic-canary");
-    let output = std::process::Command::new(std::env::current_exe()?)
-        .args([
-            "telemetry::tests::a_panic_writes_only_the_fixed_line",
-            "--exact",
-            "--nocapture",
-        ])
-        .env(PANIC_CHILD, "1")
-        .output()?;
+    let output = in_child("a_panic_writes_only_the_fixed_line")?;
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(stderr, "piglor-gateway v=1 event=panic\n");
     Ok(())
+}
+
+/// Panic on a thread while the log writer is stuck in a write; the line
+/// waits in the queue for the writer.
+fn panic_behind_a_stuck_writer() -> TestResult {
+    install_panic_hook();
+    let directory = tempfile::tempdir()?;
+    let (entered, written) = mpsc::channel();
+    let (release, held) = mpsc::channel::<()>();
+    let stuck = Stuck {
+        entered,
+        release: held,
+    };
+    let telemetry = TelemetryV1::default();
+    let file = directory.path().join("metrics");
+    let sinks = start(
+        &telemetry,
+        setup(Ok(Box::new(stuck)), &file, (2, spawn_thread)),
+    );
+    telemetry.task(TaskV1::Shutdown, TaskStateV1::Failed, 0);
+    written.recv_timeout(Duration::from_secs(30))?;
+    let child = std::env::var_os(PANIC_CHILD).is_some();
+    let panicked = std::thread::spawn(move || assert!(!child, "panic-canary")).join();
+    assert!(panicked.is_err());
+    drop(release);
+    drop(sinks);
+    // The one write after the first is the panic line.
+    assert_eq!(written.try_iter().count(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_panic_under_running_sinks_only_queues_its_line() -> TestResult {
+    if std::env::var_os(PANIC_CHILD).is_some() {
+        return panic_behind_a_stuck_writer();
+    }
+    let output = in_child("a_panic_under_running_sinks_only_queues_its_line")?;
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    Ok(())
+}
+
+#[test]
+fn a_panic_that_ends_the_process_still_writes_its_line() -> TestResult {
+    let child = std::env::var_os(PANIC_CHILD).is_some();
+    if child {
+        install_panic_hook();
+        let directory = tempfile::tempdir()?;
+        let file = directory.path().join("metrics");
+        let log = SinkSetupV1::served().log;
+        let _sinks = start(
+            &TelemetryV1::default(),
+            setup(log, &file, (8, spawn_thread)),
+        );
+        // The unwinding drops the sinks, which writes the queued line.
+        assert!(!child, "panic-canary");
+    }
+    let output = in_child("a_panic_that_ends_the_process_still_writes_its_line")?;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr, "piglor-gateway v=1 event=panic\n");
+    Ok(())
+}
+
+#[test]
+fn a_panic_line_is_queued_only_where_a_writer_holds_the_queue() {
+    let telemetry = TelemetryV1::default();
+    assert!(!telemetry.queue_panic());
+    let (queue, entries) = mpsc::sync_channel(1);
+    telemetry.attach(queue);
+    assert!(telemetry.queue_panic());
+    // The full queue takes no second line, which is counted as dropped.
+    assert!(telemetry.queue_panic());
+    let mut lines = Lines {
+        entries,
+        requests: 0,
+    };
+    assert_eq!(lines.take(), ["piglor-gateway v=1 event=panic\n"]);
+    drop(lines);
+    assert!(!telemetry.queue_panic());
+    assert!(series(&telemetry).contains("piglor_log_lines_dropped_total 1\n"));
 }

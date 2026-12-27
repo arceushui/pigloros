@@ -4,13 +4,16 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender},
+    sync::{
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender},
+        OnceLock,
+    },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use super::{layer::RequestLineV1, metrics::add, TaskStateV1, TaskV1, TelemetryV1};
-use crate::{receipt_maintenance::PassLineV1, Gateway};
+use crate::Gateway;
 
 /// The lines that may wait for the log writer.
 const QUEUE_LINES: usize = 1_024;
@@ -21,7 +24,9 @@ const STOP_WAIT: Duration = Duration::from_secs(1);
 /// Where the served Gateway writes its metrics.
 const METRICS_FILE: &str = "/run/pigloros/gateway.metrics.v1";
 /// The whole line a panic writes.
-const PANIC_LINE: &[u8] = b"piglor-gateway v=1 event=panic\n";
+const PANIC_LINE: &str = "piglor-gateway v=1 event=panic\n";
+/// Where the panic hook queues its line, once sinks run.
+static PANIC_SINK: OnceLock<TelemetryV1> = OnceLock::new();
 
 /// Start a thread running `work`.
 pub(super) type SpawnV1 = fn(Box<dyn FnOnce() + Send>) -> io::Result<()>;
@@ -33,7 +38,7 @@ pub(super) enum EntryV1 {
     Stop,
 }
 
-/// One line that is not a panic.
+/// One line.
 pub(super) enum LineV1 {
     Request(RequestLineV1),
     Task {
@@ -41,7 +46,7 @@ pub(super) enum LineV1 {
         state: TaskStateV1,
         count: u64,
     },
-    ReceiptPass(PassLineV1),
+    Panic,
 }
 
 impl LineV1 {
@@ -58,7 +63,7 @@ impl LineV1 {
                 task.name(),
                 state.name(),
             ),
-            Self::ReceiptPass(pass) => format!("{}\n", pass.text()),
+            Self::Panic => PANIC_LINE.to_owned(),
         }
     }
 }
@@ -107,6 +112,9 @@ pub(super) fn spawn_thread(work: Box<dyn FnOnce() + Send>) -> io::Result<()> {
 }
 
 /// The running log writer and metrics writer of one served Gateway.
+///
+/// Dropping it writes the metrics a last time and the queued lines, waiting at
+/// most one second for each, so a panic that ends the process loses neither.
 #[must_use]
 pub struct SinksV1 {
     lines: SyncSender<EntryV1>,
@@ -141,6 +149,7 @@ pub(super) fn start(telemetry: &TelemetryV1, setup: SinkSetupV1) -> SinksV1 {
         }))
         .ok();
     }
+    PANIC_SINK.set(telemetry.clone()).ok();
     let (reader, file, every) = (telemetry.clone(), setup.file, setup.every);
     (setup.spawn)(Box::new(move || {
         write_metrics(&reader, &file, &stop, every);
@@ -156,22 +165,18 @@ pub(super) fn start(telemetry: &TelemetryV1, setup: SinkSetupV1) -> SinksV1 {
     }
 }
 
-impl SinksV1 {
-    /// Write the metrics a last time and the queued lines, waiting at most one
-    /// second for each.
-    pub fn stop(self) {
-        drop(self.metrics_stop);
+impl Drop for SinksV1 {
+    fn drop(&mut self) {
+        // The replaced sender is dropped, which ends the metrics writer.
+        self.metrics_stop = mpsc::channel().0;
         self.metrics_done.recv_timeout(STOP_WAIT).ok();
-        let (lines, done) = (self.lines, self.lines_done);
-        let (flushing, flushed) = mpsc::channel::<()>();
+        let lines = self.lines.clone();
         // Queuing the stop may wait on a full queue, so a thread does it.
         (self.spawn)(Box::new(move || {
             lines.send(EntryV1::Stop).ok();
-            done.recv().ok();
-            drop(flushing);
         }))
         .ok();
-        flushed.recv_timeout(STOP_WAIT).ok();
+        self.lines_done.recv_timeout(STOP_WAIT).ok();
     }
 }
 
@@ -198,7 +203,7 @@ fn write_metrics(telemetry: &TelemetryV1, file: &Path, stop: &Receiver<()>, ever
 pub(super) fn write_once(telemetry: &TelemetryV1, file: &Path) {
     let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH);
     let written_at = since_epoch.unwrap_or_default().as_secs();
-    let text = telemetry.0.metrics.render(written_at);
+    let text = telemetry.0.metrics.render(written_at, telemetry.0.elapsed);
     let state = if replace(file, text.as_bytes()).is_ok() {
         TaskStateV1::Ok
     } else {
@@ -225,8 +230,13 @@ fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 /// Replace the panic report by one fixed line, so no panic message reaches
 /// standard error.
+///
+/// Once sinks run the line is only queued, so a stuck log delays no panicking
+/// thread; before that, and without a log writer, it is written directly.
 pub fn install_panic_hook() {
     std::panic::set_hook(Box::new(|_| {
-        io::stderr().write_all(PANIC_LINE).ok();
+        if !PANIC_SINK.get().is_some_and(TelemetryV1::queue_panic) {
+            io::stderr().write_all(PANIC_LINE.as_bytes()).ok();
+        }
     }));
 }
