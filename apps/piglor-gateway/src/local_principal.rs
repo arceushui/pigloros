@@ -5368,7 +5368,7 @@ mod tests {
             crate::consent_read::verified_history(
                 vec![event],
                 None,
-                crate::consent_read::GrantSignerV1::Gateway,
+                crate::consent_read::GrantSignerV1::Owner,
                 verifier_that_fails,
             )
         };
