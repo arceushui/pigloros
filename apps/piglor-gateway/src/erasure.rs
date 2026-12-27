@@ -21,8 +21,9 @@
 //! response carries `Cache-Control: no-store` (see `http::finish`).
 //!
 //! A Gateway with resident keys also answers `deletion_final`: true once the
-//! erasure has its receipt and its entry in the deletion log is held by a
-//! confirmed copy, or by the key file that stands in for one.
+//! erasure has its receipt, its entry in the deletion log is held by a
+//! confirmed copy, or by the key file that stands in for one, and no entry of
+//! the erasure still waits for a copy.
 //!
 //! Both operations are consent-exempt. A Gateway without a Local erasure
 //! composition answers `requestErasure` `503` and `getErasure` `404` (D9).

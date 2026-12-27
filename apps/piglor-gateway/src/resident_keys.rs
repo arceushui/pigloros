@@ -168,7 +168,7 @@ pub enum ResidentCommandErrorV1 {
     NeedsNewKey,
     #[error("{}", loss_advice(*.0))]
     LossDiffers(ResidentRestoreCheckV1),
-    #[error("The new key file is written, but the database couldn't record the keys that it lacks, so the next start is refused for lost keys. Check the database, then run this command again. If the next start is still refused for lost keys, run start-again, which records them.")]
+    #[error("The new key file is written, but the database couldn't record the keys that it lacks. Don't start the Gateway: check the database, then run start-again, which records them and erases their revisions. After start-again-without-old-file, run that once more first, which puts the new credential in place.")]
     LostNotRecorded,
     #[error("{0}\nNothing was changed.")]
     Refused(Box<Self>),
@@ -359,7 +359,7 @@ impl ResidentOutcomeV1 {
     }
 }
 
-/// A command of a host.
+/// A command of a host that needs no terminal.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ResidentStoppedCommandV1 {
     SwitchOn {
@@ -802,11 +802,18 @@ impl ResidentOfflineCommandV1 {
     }
 }
 
+/// A command of a host.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ResidentHostCommandV1 {
+    Stopped(ResidentStoppedCommandV1),
+    /// Restoring, which also needs a terminal.
+    Restore(ResidentRestoreCommandV1),
+}
+
 /// One parsed command.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ResidentKeyCommandV1 {
-    Stopped(ResidentStoppedCommandV1),
-    Restore(ResidentRestoreCommandV1),
+    Host(ResidentHostCommandV1),
     Offline(ResidentOfflineCommandV1),
 }
 
@@ -832,7 +839,7 @@ impl ResidentKeyCommandV1 {
                         .map_err(|_| ResidentCommandErrorV1::CheckingKeyText)?,
                 }))
             }
-            _ => host_command(arguments, &words),
+            _ => host_command(arguments, &words).map(Self::Host),
         }
     }
 }
@@ -840,12 +847,12 @@ impl ResidentKeyCommandV1 {
 fn host_command(
     arguments: &[String],
     words: &[&str],
-) -> Result<ResidentKeyCommandV1, ResidentCommandErrorV1> {
+) -> Result<ResidentHostCommandV1, ResidentCommandErrorV1> {
     match *words {
         ["restore", ..] => {
-            ResidentRestoreCommandV1::parse(words).map(ResidentKeyCommandV1::Restore)
+            ResidentRestoreCommandV1::parse(words).map(ResidentHostCommandV1::Restore)
         }
-        _ => ResidentStoppedCommandV1::parse(arguments).map(ResidentKeyCommandV1::Stopped),
+        _ => ResidentStoppedCommandV1::parse(arguments).map(ResidentHostCommandV1::Stopped),
     }
 }
 

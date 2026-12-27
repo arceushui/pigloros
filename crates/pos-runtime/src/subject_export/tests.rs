@@ -620,6 +620,7 @@ fn every_member_fact_has_its_fixed_p17_registration() {
             timeline(ArtifactStateV1::Retained),
             timeline(ArtifactStateV1::TransitionApplied),
             timeline(ArtifactStateV1::Invalidated),
+            timeline(ArtifactStateV1::MissingRequiredOutput),
             revision(ArtifactStateV1::Retained),
             revision(ArtifactStateV1::TransitionApplied),
         ]
@@ -1349,11 +1350,16 @@ fn manifest_of(members: &[(bool, SubjectExportMemberFactV1)]) -> ExportManifestV
                 digest: [seed; 32],
                 byte_size: 1,
             };
-            let frozen = *fact == SubjectExportMemberFactV1::TimelineFrozen;
-            row(source, *fact, (!frozen).then_some(content))
+            let without_bytes = matches!(
+                fact,
+                SubjectExportMemberFactV1::TimelineFrozen
+                    | SubjectExportMemberFactV1::TimelineHidden
+            );
+            row(source, *fact, (!without_bytes).then_some(content))
         })
         .collect();
     ExportManifestV1 {
+        include: BOTH,
         members: rows,
         ..empty_manifest()
     }
@@ -1361,10 +1367,7 @@ fn manifest_of(members: &[(bool, SubjectExportMemberFactV1)]) -> ExportManifestV
 
 fn check_lifecycle(members: &mut [(bool, SubjectExportMemberFactV1)]) {
     members.sort_by_key(|(_, fact)| !export_fact_is_timeline(*fact));
-    let manifest = ExportManifestV1 {
-        include: BOTH,
-        ..manifest_of(members)
-    };
+    let manifest = manifest_of(members);
     let evaluation = ok(evaluate_export_manifest_v1(&manifest));
     let weakened = members
         .iter()
@@ -1397,6 +1400,26 @@ fn a_degraded_export_never_claims_exact() {
         }
     }
     assert_eq!(export_lifecycle_v1(&[]), SubjectExportLifecycleV1::Exported);
+}
+
+/// A hidden Timeline and a frozen one evaluate alike, and the manifest still
+/// tells them apart.
+#[test]
+fn a_hidden_member_keeps_its_own_manifest_row() {
+    use SubjectExportMemberFactV1::{TimelineFrozen, TimelineHidden};
+    let hidden = manifest_of(&[(true, TimelineHidden)]);
+    let frozen = manifest_of(&[(true, TimelineFrozen)]);
+    let bytes = ok(encode_export_manifest_v1(&hidden));
+    assert_ne!(bytes, ok(encode_export_manifest_v1(&frozen)));
+    assert_eq!(ok(decode_export_manifest_v1(&bytes)), hidden);
+    assert_eq!(
+        ok(evaluate_export_manifest_v1(&hidden)),
+        ok(evaluate_export_manifest_v1(&frozen))
+    );
+    assert_eq!(
+        export_lifecycle_v1(&[(true, TimelineHidden)]),
+        SubjectExportLifecycleV1::Degraded
+    );
 }
 
 /// An `EXE2` header of an actor-owned root with no head, then `rows_head`.

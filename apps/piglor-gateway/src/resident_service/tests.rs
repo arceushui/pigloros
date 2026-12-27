@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::fs::{self, Permissions};
 use std::io;
 use std::num::NonZeroU64;
-use std::os::unix::fs::PermissionsExt as _;
-use std::path::Path;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -21,10 +21,11 @@ use pos_core::{
     EntityId, ErasureInventoryPersistencePortV1 as _, ErasureReferenceV1, EventId,
     GatewayRevisionKeyV1, GatewayRevisionKindV1, Hash, ResidentDestructionReasonV1,
     ResidentEndCauseV1, ResidentErasureClassV1, ResidentErasureIdentityV1, ResidentFileNoteV1,
-    ResidentHolderV1, ResidentKeyFilePortV1 as _, ResidentKeyRemovalErrorV1, ResidentKeyRowV1,
-    ResidentKeyStateV1, ResidentKeyStorePortV1 as _, ResidentNotedFileV1,
-    ResidentPersonDestructionV1, ResidentPersonKeyRemovalV1, ResidentPersonRowErrorV1,
-    ResidentPersonRowKeyV1, ResidentRoleV1, TimelineId, WallTime,
+    ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyFilePortV1 as _,
+    ResidentKeyRemovalErrorV1, ResidentKeyRowV1, ResidentKeyStateV1, ResidentKeyStoreErrorV1,
+    ResidentKeyStorePortV1, ResidentNotedFileV1, ResidentPersonDestructionV1,
+    ResidentPersonKeyRemovalV1, ResidentPersonRowErrorV1, ResidentPersonRowKeyV1, ResidentRoleV1,
+    TimelineId, WallTime,
 };
 use pos_crypto::person_record::PersonRowV1;
 use pos_crypto::resident::authorization::resident_log_entry_authorization;
@@ -34,11 +35,13 @@ use pos_crypto::resident::key_file::{
 use pos_crypto::resident::keys::ResidentRecoveryPairV1;
 use pos_crypto::resident::text::ResidentSignerTextV1;
 use pos_resident_keys::{
-    ResidentFileFactsV1, ResidentFileStateV1, ResidentKeyConfigV1, ResidentKeyErrorV1,
-    ResidentKeyHolder, ResidentLogFactV1, ResidentRegistryActionV1, ResidentStartLeftV1,
-    ResidentStartRefusalV1,
+    resident_start_query, ResidentFileFactsV1, ResidentFileStateV1, ResidentKeyConfigV1,
+    ResidentKeyErrorV1, ResidentKeyHolder, ResidentLogFactV1, ResidentRegistryActionV1,
+    ResidentStartLeftV1, ResidentStartRefusalV1,
 };
-use pos_runtime::{ErasureCoordinatorCompositionV1, LocalErasureSubmitErrorV1};
+use pos_runtime::{
+    ErasureCoordinatorCompositionV1, ErasureExecutionHostV1, LocalErasureSubmitErrorV1,
+};
 use pos_store::memory::MemoryStore;
 use pos_store::sqlite::SqliteStore;
 use serde_json::{json, Value};
@@ -51,7 +54,7 @@ use zeroize::Zeroizing;
 use super::gate::open_while_repeating;
 use super::start::{
     announce, change_person_row, in_host_store, key_config, left_line, open_waiting, read_key_file,
-    record_line, refuse_permission_ends,
+    record_line, refuse_permission_ends, ResidentSourceV1,
 };
 use super::task::{
     detached, in_executor, keep_resident_keys, number_noted_for, refusal_of, PlaceJobV1,
@@ -79,7 +82,9 @@ use crate::mode_profile::{
 use crate::operation::ACTOR_ENTITY_HEADER;
 use crate::resident_keys::status_file::{ResidentErasureRefusalV1, ResidentRefusedKeysV1};
 use crate::resident_keys::terminal::ResidentTerminalV1;
-use crate::resident_keys::{ResidentHostV1, ResidentKeyCommandV1, ResidentStoppedCommandV1};
+use crate::resident_keys::{
+    ResidentHostCommandV1, ResidentHostV1, ResidentKeyCommandV1, ResidentStoppedCommandV1,
+};
 use crate::{Gateway, LedgerWriteMode};
 
 /// The file key of the test hosts.
@@ -152,6 +157,13 @@ struct Host {
 
 impl Host {
     fn new() -> TestResult<Self> {
+        let host = Self::switched_off()?;
+        host.command(&["switch-on", &host.world.fixture.path])?;
+        Ok(host)
+    }
+
+    /// A host whose resident keys were never switched on.
+    fn switched_off() -> TestResult<Self> {
         let world = erasure_world_granting(&[
             GatewayOperationV1::CREATE_TIMELINE,
             GatewayOperationV1::READ_EVENTS,
@@ -178,7 +190,6 @@ impl Host {
             place: private(Some("/dev/shm"))?,
         };
         credential(host.commands.path(), &KEY)?;
-        host.command(&["switch-on", &host.world.fixture.path])?;
         Ok(host)
     }
 
@@ -257,7 +268,9 @@ impl Host {
         let database = &self.world.fixture.path;
         let place = text(self.place.path())?;
         let words = ["restore", database, &place, &signer, "none"].map(str::to_owned);
-        let ResidentKeyCommandV1::Restore(command) = ResidentKeyCommandV1::parse(&words)? else {
+        let ResidentKeyCommandV1::Host(ResidentHostCommandV1::Restore(command)) =
+            ResidentKeyCommandV1::parse(&words)?
+        else {
             return Err("not a restore".into());
         };
         let paths = self.paths();
@@ -290,6 +303,23 @@ impl Host {
 
     fn status(&self) -> String {
         fs::read_to_string(self.paths().status_file).unwrap_or_default()
+    }
+
+    /// The status that holds `line`, once one does. A running Gateway takes
+    /// the file away while it changes what it says, so the caller checks its
+    /// other lines on this one read.
+    async fn status_with(&self, line: &str) -> TestResult<String> {
+        let deadline = Instant::now() + Duration::from_mins(1);
+        loop {
+            let status = self.status();
+            if status.contains(line) {
+                return Ok(status);
+            }
+            if Instant::now() > deadline {
+                return Err(format!("the status never said: {line}").into());
+            }
+            tokio::time::sleep(TICK).await;
+        }
     }
 
     fn key_file_path(&self) -> std::path::PathBuf {
@@ -397,6 +427,22 @@ impl Host {
         })
     }
 
+    /// A bound host and the source of its resident keys, for a start check
+    /// alone.
+    fn bound_source(&self) -> TestResult<(ErasureExecutionHostV1, ResidentSourceV1)> {
+        let credentials = self.credentials(&[])?;
+        let mut composed = LocalErasureServeV1::for_serve(Some(self.world.inputs(&credentials)))?;
+        let mut source = composed.resident.take().ok_or("no resident keys")?;
+        source.paths = self.paths();
+        Ok((self.world.host(composed.composition())?, source))
+    }
+
+    /// Run the SQL `statements` on the database.
+    fn sql(&self, statements: &str) -> TestResult {
+        rusqlite::Connection::open(&self.world.fixture.path)?.execute_batch(statements)?;
+        Ok(())
+    }
+
     /// Copy the database, as a backup of it does.
     fn back_up_database(&self) -> TestResult<TempDir> {
         let directory = private(None)?;
@@ -420,17 +466,21 @@ impl Host {
     /// An active person key, an older database without the erasure that
     /// then destroys it, and that database put back.
     async fn put_back_before_an_erasure(&self) -> TestResult<([u8; 16], Value)> {
-        // No `?` shares a statement with an await, so no error is held across
-        // one (`future_not_send`).
+        // `actor()?` stands apart from the awaits, so no error of it is held
+        // across one (`future_not_send`).
         let person = actor()?;
-        let serving = self.serve()?;
-        let key_id = serving.person_key(person).await?;
-        serving.stop().await?;
+        let key_id = {
+            let serving = self.serve()?;
+            let key_id = serving.person_key(person).await?;
+            serving.stop().await.map(|()| key_id)
+        }?;
         let backup = self.back_up_database()?;
-        let serving = self.serve()?;
-        let receipt = serving.erase("private-subject-data").await?;
-        serving.receipted(&receipt).await?;
-        serving.stop().await?;
+        let receipt = {
+            let serving = self.serve()?;
+            let receipt = serving.erase("private-subject-data").await?;
+            serving.receipted(&receipt).await?;
+            serving.stop().await.map(|()| receipt)
+        }?;
         self.put_back(&backup)?;
         Ok((key_id, receipt))
     }
@@ -486,24 +536,42 @@ async fn call_under(
     ))
 }
 
+/// How many erasures the store notes to be repeated.
+fn noted_repeats(rows: &mut dyn ResidentKeyStorePortV1) -> Result<usize, ResidentKeyStoreErrorV1> {
+    let query = resident_start_query(
+        ResidentHolderV1::Gateway,
+        &ResidentFileStateV1::Missing,
+        None,
+    );
+    rows.resident_start_facts(&query)
+        .map(|facts| facts.repeats.len())
+}
+
 fn erasure_body(scope: &str) -> Value {
     json!({"scope": scope, "impact_acknowledged": true})
 }
 
 /// A served Gateway with resident keys.
+///
+/// A test serves it in a block of its own and ends the block with `stop`, so
+/// that no lock or permit of the Gateway outlives the served phase.
 struct Serving {
     gateway: Gateway,
     driver: LocalErasureDriverTaskV1,
     app: Router,
 }
 
+fn keys_of(gateway: &Gateway) -> TestResult<&Arc<ResidentKeysV1>> {
+    gateway
+        .local_erasure_wake
+        .get()
+        .and_then(LocalErasureTriggerV1::resident_keys)
+        .ok_or_else(|| "the Gateway holds no resident keys".into())
+}
+
 impl Serving {
     fn keys(&self) -> TestResult<&Arc<ResidentKeysV1>> {
-        self.gateway
-            .local_erasure_wake
-            .get()
-            .and_then(LocalErasureTriggerV1::resident_keys)
-            .ok_or_else(|| "the Gateway holds no resident keys".into())
+        keys_of(&self.gateway)
     }
 
     /// The person's key, once one can be given.
@@ -618,45 +686,42 @@ impl Serving {
 async fn a_served_host_assigns_copies_and_destroys_person_keys() -> TestResult {
     let host = Host::new()?;
     host.back_up()?;
-    let serving = host.serve()?;
-
-    let key_id = serving.person_key(actor()?).await?;
-    assert_eq!(serving.person_key(actor()?).await?, key_id);
-    assert_ne!(serving.person_key(other_actor()?).await?, key_id);
-    assert!(host.holds(key_id)?);
-    assert_eq!(
-        serving.row_state(key_id).await,
-        Some(ResidentKeyStateV1::Active)
-    );
     let copy = host.place.path().join("resident-keys.v1.copy");
-    eventually!("no copy was written", copy.exists());
-    eventually!(
-        "no confirmed number was noted",
-        serving.noted_number().await.is_some()
-    );
-    eventually!(
-        "the status shows no confirmed copy",
-        host.status().contains("Confirmed copy: number")
-    );
-    assert!(host
-        .status()
-        .contains("Keys that an erasure can't delete: none"));
-    assert!(host.status().contains("New erasure requests: accepted"));
+    {
+        let serving = host.serve()?;
 
-    let receipt = serving.erase("private-subject-data").await?;
-    serving.receipted(&receipt).await?;
-    assert!(!host.holds(key_id)?);
-    assert_eq!(
-        serving.row_state(key_id).await,
-        Some(ResidentKeyStateV1::Destroyed)
-    );
-    // Final once a confirmed copy holds the log entry.
-    eventually!(
-        "the deletion never became final",
-        serving.erasure(&receipt).await?["deletion_final"] == true
-    );
-    assert_ne!(serving.person_key(actor()?).await?, key_id);
-    serving.stop().await?;
+        let key_id = serving.person_key(actor()?).await?;
+        assert_eq!(serving.person_key(actor()?).await?, key_id);
+        assert_ne!(serving.person_key(other_actor()?).await?, key_id);
+        assert!(host.holds(key_id)?);
+        assert_eq!(
+            serving.row_state(key_id).await,
+            Some(ResidentKeyStateV1::Active)
+        );
+        eventually!("no copy was written", copy.exists());
+        eventually!(
+            "no confirmed number was noted",
+            serving.noted_number().await.is_some()
+        );
+        let status = host.status_with("Confirmed copy: number").await?;
+        assert!(status.contains("Keys that an erasure can't delete: none"));
+        assert!(status.contains("New erasure requests: accepted"));
+
+        let receipt = serving.erase("private-subject-data").await?;
+        serving.receipted(&receipt).await?;
+        assert!(!host.holds(key_id)?);
+        assert_eq!(
+            serving.row_state(key_id).await,
+            Some(ResidentKeyStateV1::Destroyed)
+        );
+        // Final once a confirmed copy holds the log entry.
+        eventually!(
+            "the deletion never became final",
+            serving.erasure(&receipt).await?["deletion_final"] == true
+        );
+        assert_ne!(serving.person_key(actor()?).await?, key_id);
+        serving.stop().await
+    }?;
     Ok(())
 }
 
@@ -665,17 +730,21 @@ async fn a_served_host_assigns_copies_and_destroys_person_keys() -> TestResult {
 #[tokio::test]
 async fn an_erasure_without_a_key_is_final_after_the_next_start() -> TestResult {
     let host = Host::new()?;
-    let serving = host.serve()?;
-    let receipt = serving.erase("consented-shared-data").await?;
-    serving.receipted(&receipt).await?;
-    assert_eq!(serving.erasure(&receipt).await?["deletion_final"], false);
-    serving.stop().await?;
-    let serving = host.serve()?;
-    eventually!(
-        "the deletion never became final",
-        serving.erasure(&receipt).await?["deletion_final"] == true
-    );
-    serving.stop().await?;
+    let receipt = {
+        let serving = host.serve()?;
+        let receipt = serving.erase("consented-shared-data").await?;
+        serving.receipted(&receipt).await?;
+        assert_eq!(serving.erasure(&receipt).await?["deletion_final"], false);
+        serving.stop().await.map(|()| receipt)
+    }?;
+    {
+        let serving = host.serve()?;
+        eventually!(
+            "the deletion never became final",
+            serving.erasure(&receipt).await?["deletion_final"] == true
+        );
+        serving.stop().await
+    }?;
     Ok(())
 }
 
@@ -697,14 +766,18 @@ fn lose_every_job() -> ResidentPlaceRunnerV1 {
 async fn an_entry_that_waits_for_a_copy_keeps_a_logged_erasure_not_final() -> TestResult {
     let host = Host::new()?;
     host.back_up()?;
-    let serving = host.serve()?;
-    serving.person_key(actor()?).await?;
-    serving.stop().await?;
-    let serving = host.serve_with(lose_every_job())?;
-    let receipt = serving.erase("private-subject-data").await?;
-    serving.receipted(&receipt).await?;
-    assert_eq!(serving.erasure(&receipt).await?["deletion_final"], false);
-    serving.stop().await?;
+    {
+        let serving = host.serve()?;
+        serving.person_key(actor()?).await?;
+        serving.stop().await
+    }?;
+    let receipt = {
+        let serving = host.serve_with(lose_every_job())?;
+        let receipt = serving.erase("private-subject-data").await?;
+        serving.receipted(&receipt).await?;
+        assert_eq!(serving.erasure(&receipt).await?["deletion_final"], false);
+        serving.stop().await.map(|()| receipt)
+    }?;
 
     // A start before the key step had logged the erasure without a key, and a
     // copy holds that entry.
@@ -731,23 +804,27 @@ async fn an_entry_that_waits_for_a_copy_keeps_a_logged_erasure_not_final() -> Te
     file.shared.log.insert(0, keyless);
     fs::write(host.key_file_path(), file.seal(&KEY)?)?;
 
-    let serving = host.serve_with(lose_every_job())?;
-    let stored = in_executor(&serving.gateway.store, move |rows| {
-        rows.resident_stored_erasure(request)
-    })
-    .await
-    .flatten()
-    .ok_or("no stored erasure")?;
-    assert!(stored.receipt && stored.logged);
-    assert_eq!(serving.erasure(&receipt).await?["deletion_final"], false);
-    serving.stop().await?;
+    {
+        let serving = host.serve_with(lose_every_job())?;
+        let stored = in_executor(&serving.gateway.store, move |rows| {
+            rows.resident_stored_erasure(request)
+        })
+        .await
+        .flatten()
+        .ok_or("no stored erasure")?;
+        assert!(stored.receipt && stored.logged);
+        assert_eq!(serving.erasure(&receipt).await?["deletion_final"], false);
+        serving.stop().await
+    }?;
 
-    let serving = host.serve()?;
-    eventually!(
-        "the deletion never became final",
-        serving.erasure(&receipt).await?["deletion_final"] == true
-    );
-    serving.stop().await?;
+    {
+        let serving = host.serve()?;
+        eventually!(
+            "the deletion never became final",
+            serving.erasure(&receipt).await?["deletion_final"] == true
+        );
+        serving.stop().await
+    }?;
     Ok(())
 }
 
@@ -757,29 +834,35 @@ async fn an_entry_that_waits_for_a_copy_keeps_a_logged_erasure_not_final() -> Te
 async fn a_final_deletion_waits_again_after_starting_again() -> TestResult {
     let host = Host::new()?;
     host.back_up()?;
-    let serving = host.serve()?;
-    serving.person_key(actor()?).await?;
-    let receipt = serving.erase("private-subject-data").await?;
-    serving.receipted(&receipt).await?;
-    eventually!(
-        "the deletion never became final",
-        serving.erasure(&receipt).await?["deletion_final"] == true
-    );
-    serving.stop().await?;
+    let receipt = {
+        let serving = host.serve()?;
+        serving.person_key(actor()?).await?;
+        let receipt = serving.erase("private-subject-data").await?;
+        serving.receipted(&receipt).await?;
+        eventually!(
+            "the deletion never became final",
+            serving.erasure(&receipt).await?["deletion_final"] == true
+        );
+        serving.stop().await.map(|()| receipt)
+    }?;
     host.command(&["start-again", &host.world.fixture.path])?;
     // The old key file's copy isn't overwritten, so it is removed.
     fs::remove_file(host.place.path().join("resident-keys.v1.copy"))?;
 
-    let serving = host.serve_with(lose_every_job())?;
-    assert_eq!(serving.erasure(&receipt).await?["deletion_final"], false);
-    serving.stop().await?;
+    {
+        let serving = host.serve_with(lose_every_job())?;
+        assert_eq!(serving.erasure(&receipt).await?["deletion_final"], false);
+        serving.stop().await
+    }?;
 
-    let serving = host.serve()?;
-    eventually!(
-        "the deletion never became final again",
-        serving.erasure(&receipt).await?["deletion_final"] == true
-    );
-    serving.stop().await?;
+    {
+        let serving = host.serve()?;
+        eventually!(
+            "the deletion never became final again",
+            serving.erasure(&receipt).await?["deletion_final"] == true
+        );
+        serving.stop().await
+    }?;
     Ok(())
 }
 
@@ -789,40 +872,48 @@ async fn a_final_deletion_waits_again_after_starting_again() -> TestResult {
 async fn a_restored_copy_keeps_its_deletions_final() -> TestResult {
     let host = Host::new()?;
     let private_key = host.back_up()?;
-    let serving = host.serve()?;
-    serving.person_key(actor()?).await?;
-    let receipt = serving.erase("private-subject-data").await?;
-    serving.receipted(&receipt).await?;
-    eventually!(
-        "the deletion never became final",
-        serving.erasure(&receipt).await?["deletion_final"] == true
-    );
-    eventually!("the copy stayed behind the key file", host.copied()?);
-    serving.stop().await?;
+    let receipt = {
+        let serving = host.serve()?;
+        serving.person_key(actor()?).await?;
+        let receipt = serving.erase("private-subject-data").await?;
+        serving.receipted(&receipt).await?;
+        eventually!(
+            "the deletion never became final",
+            serving.erasure(&receipt).await?["deletion_final"] == true
+        );
+        eventually!("the copy stayed behind the key file", host.copied()?);
+        serving.stop().await.map(|()| receipt)
+    }?;
     host.restore(private_key)?;
 
-    let serving = host.serve_with(lose_every_job())?;
-    assert_eq!(serving.erasure(&receipt).await?["deletion_final"], true);
-    let body = Some(erasure_body("consented-shared-data"));
-    let (status, later) =
-        call_under(&serving.app, "POST", "/v1/me/erasures", body, "erasure-2").await?;
-    assert_eq!(status, StatusCode::ACCEPTED, "{later}");
-    serving.receipted(&later).await?;
-    assert_eq!(serving.erasure(&later).await?["deletion_final"], false);
-    serving.stop().await?;
+    let later = {
+        let serving = host.serve_with(lose_every_job())?;
+        assert_eq!(serving.erasure(&receipt).await?["deletion_final"], true);
+        let body = Some(erasure_body("consented-shared-data"));
+        let (status, later) =
+            call_under(&serving.app, "POST", "/v1/me/erasures", body, "erasure-2").await?;
+        assert_eq!(status, StatusCode::ACCEPTED, "{later}");
+        serving.receipted(&later).await?;
+        assert_eq!(serving.erasure(&later).await?["deletion_final"], false);
+        serving.stop().await.map(|()| later)
+    }?;
 
     // The next start logs it, and no copy holds that entry yet.
-    let serving = host.serve_with(lose_every_job())?;
-    assert_eq!(serving.erasure(&later).await?["deletion_final"], false);
-    assert_eq!(serving.erasure(&receipt).await?["deletion_final"], true);
-    serving.stop().await?;
+    {
+        let serving = host.serve_with(lose_every_job())?;
+        assert_eq!(serving.erasure(&later).await?["deletion_final"], false);
+        assert_eq!(serving.erasure(&receipt).await?["deletion_final"], true);
+        serving.stop().await
+    }?;
 
-    let serving = host.serve()?;
-    eventually!(
-        "the later deletion never became final",
-        serving.erasure(&later).await?["deletion_final"] == true
-    );
-    serving.stop().await?;
+    {
+        let serving = host.serve()?;
+        eventually!(
+            "the later deletion never became final",
+            serving.erasure(&later).await?["deletion_final"] == true
+        );
+        serving.stop().await
+    }?;
     Ok(())
 }
 
@@ -834,16 +925,20 @@ async fn a_restored_copy_keeps_its_deletions_final() -> TestResult {
 async fn starting_again_leaves_a_logged_key_to_the_next_start() -> TestResult {
     let host = Host::new()?;
     let person = actor()?;
-    let serving = host.serve()?;
-    let uri = preference_uri(&serving.created_preference("first").await?)?;
-    let key_id = serving.person_key(person).await?;
-    serving.stop().await?;
+    let (uri, key_id) = {
+        let serving = host.serve()?;
+        let uri = preference_uri(&serving.created_preference("first").await?)?;
+        let key_id = serving.person_key(person).await?;
+        serving.stop().await.map(|()| (uri, key_id))
+    }?;
     let backup = host.back_up_database()?;
-    let serving = host.serve()?;
-    let first = serving.erase("private-subject-data").await?;
-    serving.receipted(&first).await?;
-    let ended = serving.erasure(&first).await?["state"].clone();
-    serving.stop().await?;
+    let (first, ended) = {
+        let serving = host.serve()?;
+        let first = serving.erase("private-subject-data").await?;
+        serving.receipted(&first).await?;
+        let ended = serving.erasure(&first).await?["state"].clone();
+        serving.stop().await.map(|()| (first, ended))
+    }?;
     host.put_back(&backup)?;
 
     let start_again = ["start-again", &host.world.fixture.path];
@@ -865,20 +960,22 @@ async fn starting_again_leaves_a_logged_key_to_the_next_start() -> TestResult {
         .and_then(resident_log_entry_authorization)
         .ok_or("the log has no erasure")?;
 
-    let serving = host.serve()?;
-    assert_eq!(
-        serving.row_state(key_id).await,
-        Some(ResidentKeyStateV1::Destroyed)
-    );
-    let again = serving.erase("private-subject-data").await?;
-    assert_eq!(again["request_id"], first["request_id"]);
-    serving.receipted(&again).await?;
-    assert_eq!(serving.erasure(&again).await?["state"], ended);
-    eventually!(
-        "the routes stayed closed",
-        serving.status_of(&uri).await? == StatusCode::GONE
-    );
-    serving.stop().await?;
+    {
+        let serving = host.serve()?;
+        assert_eq!(
+            serving.row_state(key_id).await,
+            Some(ResidentKeyStateV1::Destroyed)
+        );
+        let again = serving.erase("private-subject-data").await?;
+        assert_eq!(again["request_id"], first["request_id"]);
+        serving.receipted(&again).await?;
+        assert_eq!(serving.erasure(&again).await?["state"], ended);
+        eventually!(
+            "the routes stayed closed",
+            serving.status_of(&uri).await? == StatusCode::GONE
+        );
+        serving.stop().await
+    }?;
     let row = host.row(key_id)?.ok_or("no row")?;
     assert_eq!(
         row.reason,
@@ -894,65 +991,65 @@ async fn starting_again_leaves_a_logged_key_to_the_next_start() -> TestResult {
 #[tokio::test]
 async fn a_refused_key_deletion_stays_pending_until_the_file_is_written() -> TestResult {
     let host = Host::new()?;
-    let serving = host.serve()?;
-    let key_id = serving.person_key(actor()?).await?;
-    let keys = serving.keys()?;
-    let person = actor()?;
-    // A key that the file holds and the log doesn't name can't be removed
-    // without its erasure.
-    let removal = ResidentPersonKeyRemovalV1 {
-        key_id,
-        person,
-        erasure: None,
-    };
-    assert_eq!(
-        keys.remove_person_key(&removal),
-        Err(ResidentKeyRemovalErrorV1::Unavailable)
-    );
-    // The status counts it, as every key that stays.
-    assert!(host
-        .status()
-        .contains("Keys that an erasure can't delete: 1, since"));
-    // Neither the file nor the log has this one.
-    let unknown = ResidentPersonKeyRemovalV1 {
-        key_id: [0x5a; 16],
-        ..removal
-    };
-    assert_eq!(keys.remove_person_key(&unknown), Ok(()));
+    {
+        let serving = host.serve()?;
+        let key_id = serving.person_key(actor()?).await?;
+        let other_key = serving.person_key(other_actor()?).await?;
+        let person = actor()?;
 
-    fs::set_permissions(host.state.path(), Permissions::from_mode(0o500))?;
-    let receipt = serving.erase("private-subject-data").await?;
-    eventually!(
-        "the refused key wasn't reported",
-        host.status()
-            .contains("Keys that an erasure can't delete: 1, since")
-    );
-    assert!(host
-        .status()
-        .contains("because the key file can't be written"));
-    assert!(!serving.has_receipt(&receipt).await?);
-    assert_eq!(serving.erasure(&receipt).await?["deletion_final"], false);
-    assert!(host.holds(key_id)?);
-    assert_eq!(
-        serving.row_state(key_id).await,
-        Some(ResidentKeyStateV1::DestructionPending)
-    );
-    assert_eq!(
-        serving.gateway.resident_person_key(person).await,
-        Err(ResidentPersonKeyErrorV1::Unavailable)
-    );
+        fs::set_permissions(host.state.path(), Permissions::from_mode(0o500))?;
+        let receipt = serving.erase("private-subject-data").await?;
+        let status = host
+            .status_with("Keys that an erasure can't delete: 1, since")
+            .await?;
+        assert!(status.contains("because the key file can't be written"));
+        assert!(!serving.has_receipt(&receipt).await?);
+        assert_eq!(serving.erasure(&receipt).await?["deletion_final"], false);
+        assert!(host.holds(key_id)?);
+        assert_eq!(
+            serving.row_state(key_id).await,
+            Some(ResidentKeyStateV1::DestructionPending)
+        );
+        assert_eq!(
+            serving.gateway.resident_person_key(person).await,
+            Err(ResidentPersonKeyErrorV1::Unavailable)
+        );
 
-    fs::set_permissions(host.state.path(), Permissions::from_mode(0o700))?;
-    serving.receipted(&receipt).await?;
-    assert!(!host.holds(key_id)?);
-    eventually!(
-        "the status kept the refused key",
-        host.status()
-            .contains("Keys that an erasure can't delete: none")
-    );
-    // The log names the key now, so it can be removed once more.
-    assert_eq!(serving.keys()?.remove_person_key(&removal), Ok(()));
-    serving.stop().await?;
+        fs::set_permissions(host.state.path(), Permissions::from_mode(0o700))?;
+        serving.receipted(&receipt).await?;
+        assert!(!host.holds(key_id)?);
+        host.status_with("Keys that an erasure can't delete: none")
+            .await?;
+        // The log names the key now, so it can be removed once more.
+        let removal = ResidentPersonKeyRemovalV1 {
+            key_id,
+            person,
+            erasure: None,
+        };
+        assert_eq!(serving.keys()?.remove_person_key(&removal), Ok(()));
+        // Neither the file nor the log has this one.
+        let unknown = ResidentPersonKeyRemovalV1 {
+            key_id: [0x5a; 16],
+            ..removal
+        };
+        assert_eq!(serving.keys()?.remove_person_key(&unknown), Ok(()));
+        // A key that the file holds and the log doesn't name can't be removed
+        // without its erasure. The status counts it, as every key that stays.
+        let unlogged = ResidentPersonKeyRemovalV1 {
+            key_id: other_key,
+            person: other_actor()?,
+            erasure: None,
+        };
+        assert_eq!(
+            serving.keys()?.remove_person_key(&unlogged),
+            Err(ResidentKeyRemovalErrorV1::Unavailable)
+        );
+        assert!(host
+            .status()
+            .contains("Keys that an erasure can't delete: 1, since"));
+        assert!(host.holds(other_key)?);
+        serving.stop().await
+    }?;
     Ok(())
 }
 
@@ -964,58 +1061,61 @@ async fn an_older_database_closes_the_routes_until_the_erasure_is_repeated() -> 
     let host = Host::new()?;
     let (key_id, first) = host.put_back_before_an_erasure().await?;
 
-    let serving = host.serve()?;
-    // Closed from the first request, before any upkeep has run.
-    assert_eq!(
-        serving.status_of("/v1/ledger").await?,
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-    assert_eq!(
-        serving.row_state(key_id).await,
-        Some(ResidentKeyStateV1::Destroyed)
-    );
-    assert!(host.status().contains("Erasures still to be repeated: 1"));
-    assert!(host
-        .status()
-        .contains("Of those, nobody here can ask for: 0"));
-    let (status, problem) = call(&serving.app, "GET", "/v1/session", None).await?;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(problem["code"], "erasure-repeat-required");
-    assert_eq!(problem["retryable"], false);
-    for uri in ["/v1/ledger", "/nowhere"] {
+    {
+        let serving = host.serve()?;
+        // Closed from the first request, before any upkeep has run.
         assert_eq!(
-            serving.status_of(uri).await?,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "{uri}"
+            serving.status_of("/v1/ledger").await?,
+            StatusCode::SERVICE_UNAVAILABLE
         );
-    }
-    assert_eq!(serving.status_of("/health").await?, StatusCode::OK);
-    let spectator = spectator_router(state_of(&serving.gateway));
-    let (status, _) = call(&spectator, "GET", "/v1/ledger", None).await?;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    drop(spectator);
+        assert_eq!(
+            serving.row_state(key_id).await,
+            Some(ResidentKeyStateV1::Destroyed)
+        );
+        assert!(host.status().contains("Erasures still to be repeated: 1"));
+        assert!(host
+            .status()
+            .contains("Of those, nobody here can ask for: 0"));
+        let (status, problem) = call(&serving.app, "GET", "/v1/session", None).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(problem["code"], "erasure-repeat-required");
+        assert_eq!(problem["retryable"], false);
+        for uri in ["/v1/ledger", "/nowhere"] {
+            assert_eq!(
+                serving.status_of(uri).await?,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{uri}"
+            );
+        }
+        assert_eq!(serving.status_of("/health").await?, StatusCode::OK);
+        let spectator = spectator_router(state_of(&serving.gateway));
+        let (status, _) = call(&spectator, "GET", "/v1/ledger", None).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        drop(spectator);
 
-    // The logged erasure had another class.
-    let (status, problem) = call(
-        &serving.app,
-        "POST",
-        "/v1/me/erasures",
-        Some(erasure_body("consented-shared-data")),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(problem["code"], "idempotency-conflict");
+        // The logged erasure had another class.
+        let (status, problem) = call(
+            &serving.app,
+            "POST",
+            "/v1/me/erasures",
+            Some(erasure_body("consented-shared-data")),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(problem["code"], "idempotency-conflict");
 
-    let again = serving.erase("private-subject-data").await?;
-    assert_eq!(again["request_id"], first["request_id"]);
-    serving.receipted(&again).await?;
-    eventually!(
-        "the routes stayed closed",
-        serving.status_of("/v1/ledger").await? == StatusCode::OK
-    );
-    assert!(host.status().contains("Erasures still to be repeated: 0"));
-    assert_ne!(serving.person_key(actor()?).await?, key_id);
-    serving.stop().await?;
+        let again = serving.erase("private-subject-data").await?;
+        assert_eq!(again["request_id"], first["request_id"]);
+        serving.receipted(&again).await?;
+        eventually!(
+            "the routes stayed closed",
+            serving.status_of("/v1/ledger").await? == StatusCode::OK
+        );
+        // The routes open before the upkeep has written the status of that pass.
+        host.status_with("Erasures still to be repeated: 0").await?;
+        assert_ne!(serving.person_key(actor()?).await?, key_id);
+        serving.stop().await
+    }?;
     Ok(())
 }
 
@@ -1025,10 +1125,12 @@ async fn an_older_database_closes_the_routes_until_the_erasure_is_repeated() -> 
 async fn a_repeat_that_nobody_here_can_ask_for_keeps_the_routes_open() -> TestResult {
     let host = Host::new()?;
     let backup = host.back_up_database()?;
-    let serving = host.serve()?;
-    let receipt = serving.erase("private-subject-data").await?;
-    serving.receipted(&receipt).await?;
-    serving.stop().await?;
+    {
+        let serving = host.serve()?;
+        let receipt = serving.erase("private-subject-data").await?;
+        serving.receipted(&receipt).await?;
+        serving.stop().await
+    }?;
     // The next start logs the erasure, which destroyed no key.
     host.serve()?.stop().await?;
     host.put_back(&backup)?;
@@ -1040,19 +1142,21 @@ async fn a_repeat_that_nobody_here_can_ask_for_keeps_the_routes_open() -> TestRe
     }
     fs::write(host.key_file_path(), file.seal(&KEY)?)?;
 
-    let serving = host.serve()?;
-    assert_eq!(serving.status_of("/v1/ledger").await?, StatusCode::OK);
-    assert!(host.status().contains("Erasures still to be repeated: 1"));
-    assert!(host
-        .status()
-        .contains("Of those, nobody here can ask for: 1"));
-    // Upkeep, which writes the status after it has looked at the notes,
-    // leaves the routes open too.
     let status_file = host.paths().status_file;
-    fs::remove_file(&status_file)?;
-    eventually!("the upkeep didn't run", status_file.exists());
-    assert_eq!(serving.status_of("/v1/ledger").await?, StatusCode::OK);
-    serving.stop().await?;
+    {
+        let serving = host.serve()?;
+        assert_eq!(serving.status_of("/v1/ledger").await?, StatusCode::OK);
+        assert!(host.status().contains("Erasures still to be repeated: 1"));
+        assert!(host
+            .status()
+            .contains("Of those, nobody here can ask for: 1"));
+        // Upkeep, which writes the status after it has looked at the notes,
+        // leaves the routes open too.
+        fs::remove_file(&status_file)?;
+        eventually!("the upkeep didn't run", status_file.exists());
+        assert_eq!(serving.status_of("/v1/ledger").await?, StatusCode::OK);
+        serving.stop().await
+    }?;
     Ok(())
 }
 
@@ -1062,45 +1166,49 @@ async fn a_repeat_that_nobody_here_can_ask_for_keeps_the_routes_open() -> TestRe
 #[tokio::test]
 async fn a_refused_key_keeps_the_routes_closed_after_an_older_database() -> TestResult {
     let host = Host::new()?;
-    let serving = host.serve()?;
-    let key_id = serving.person_key(actor()?).await?;
-    serving.stop().await?;
+    let key_id = {
+        let serving = host.serve()?;
+        let key_id = serving.person_key(actor()?).await?;
+        serving.stop().await.map(|()| key_id)
+    }?;
     let backup = host.back_up_database()?;
     let earlier = host.key_file()?;
-    let serving = host.serve()?;
-    let receipt = serving.erase("private-subject-data").await?;
-    serving.receipted(&receipt).await?;
-    serving.stop().await?;
+    {
+        let serving = host.serve()?;
+        let receipt = serving.erase("private-subject-data").await?;
+        serving.receipted(&receipt).await?;
+        serving.stop().await
+    }?;
     host.put_back(&backup)?;
     host.unname(&earlier, key_id)?;
 
-    let serving = host.serve()?;
-    assert_eq!(
-        serving.row_state(key_id).await,
-        Some(ResidentKeyStateV1::Active)
-    );
-    fs::set_permissions(host.state.path(), Permissions::from_mode(0o500))?;
-    let again = serving.erase("private-subject-data").await?;
-    eventually!(
-        "the refused key wasn't reported",
-        host.status()
-            .contains("because the key file can't be written")
-    );
-    assert!(host.status().contains("Erasures still to be repeated: 1"));
-    assert!(!serving.has_receipt(&again).await?);
-    assert_eq!(
-        serving.status_of("/v1/ledger").await?,
-        StatusCode::SERVICE_UNAVAILABLE
-    );
+    {
+        let serving = host.serve()?;
+        assert_eq!(
+            serving.row_state(key_id).await,
+            Some(ResidentKeyStateV1::Active)
+        );
+        fs::set_permissions(host.state.path(), Permissions::from_mode(0o500))?;
+        let again = serving.erase("private-subject-data").await?;
+        let status = host
+            .status_with("because the key file can't be written")
+            .await?;
+        assert!(status.contains("Erasures still to be repeated: 1"));
+        assert!(!serving.has_receipt(&again).await?);
+        assert_eq!(
+            serving.status_of("/v1/ledger").await?,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
 
-    fs::set_permissions(host.state.path(), Permissions::from_mode(0o700))?;
-    serving.receipted(&again).await?;
-    eventually!(
-        "the routes stayed closed",
-        serving.status_of("/v1/ledger").await? == StatusCode::OK
-    );
-    assert!(!host.holds(key_id)?);
-    serving.stop().await?;
+        fs::set_permissions(host.state.path(), Permissions::from_mode(0o700))?;
+        serving.receipted(&again).await?;
+        eventually!(
+            "the routes stayed closed",
+            serving.status_of("/v1/ledger").await? == StatusCode::OK
+        );
+        assert!(!host.holds(key_id)?);
+        serving.stop().await
+    }?;
     Ok(())
 }
 
@@ -1132,21 +1240,23 @@ async fn the_fork_socket_is_closed_while_an_erasure_has_to_be_repeated() -> Test
         pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
     )?;
     let driver = LocalErasureDriverTaskV1::spawn_every(&gateway, started, TICK);
-    let serving = Serving {
-        app: router(state_of(&gateway)),
-        gateway,
-        driver,
-    };
-    assert_eq!(request(&socket, &bind_payload(5), false)?, rejected(5));
+    {
+        let serving = Serving {
+            app: router(state_of(&gateway)),
+            gateway,
+            driver,
+        };
+        assert_eq!(request(&socket, &bind_payload(5), false)?, rejected(5));
 
-    let again = serving.erase("private-subject-data").await?;
-    serving.receipted(&again).await?;
-    eventually!(
-        "the socket stayed closed",
-        request(&socket, &bind_payload(6), false)?.starts_with(&BIND_OK)
-    );
-    listener.stop().await?;
-    serving.stop().await?;
+        let again = serving.erase("private-subject-data").await?;
+        serving.receipted(&again).await?;
+        eventually!(
+            "the socket stayed closed",
+            request(&socket, &bind_payload(6), false)?.starts_with(&BIND_OK)
+        );
+        listener.stop().await?;
+        serving.stop().await
+    }?;
     Ok(())
 }
 
@@ -1155,40 +1265,41 @@ async fn the_fork_socket_is_closed_while_an_erasure_has_to_be_repeated() -> Test
 #[tokio::test]
 async fn a_held_subject_gets_no_person_key() -> TestResult {
     let host = Host::new()?;
-    let serving = host.serve()?;
-    let keys = serving.keys()?;
-    eventually!("no key was ready", keys.reserve().is_some());
     let Serving {
         gateway,
         driver,
         app,
-    } = serving;
+    } = host.serve()?;
+    let keys = keys_of(&gateway)?;
+    eventually!("no key was ready", keys.reserve().is_some());
     driver.stop().await;
     // Nothing drives the request now, so it stays open.
-    let serving = Serving {
-        driver: LocalErasureDriverTaskV1::spawn(&gateway, LocalErasureStartV1::default()),
-        gateway,
-        app,
-    };
-    let keys = serving.keys()?;
-    let ready = keys.reserve().ok_or("no key was ready")?;
-    keys.give_back_unless_stored(&serving.gateway.store, ready.0)
-        .await;
+    {
+        let serving = Serving {
+            driver: LocalErasureDriverTaskV1::spawn(&gateway, LocalErasureStartV1::default()),
+            gateway,
+            app,
+        };
+        let keys = serving.keys()?;
+        let ready = keys.reserve().ok_or("no key was ready")?;
+        keys.give_back_unless_stored(&serving.gateway.store, ready.0)
+            .await;
 
-    serving.erase("private-subject-data").await?;
-    assert_eq!(
-        serving.gateway.resident_person_key(actor()?).await,
-        Err(ResidentPersonKeyErrorV1::Unavailable)
-    );
-    assert_eq!(keys.reserve(), Some(ready));
-    keys.give_back_unless_stored(&serving.gateway.store, ready.0)
-        .await;
-    // Another subject is free.
-    assert_eq!(
-        serving.gateway.resident_person_key(other_actor()?).await,
-        Ok(ready.0)
-    );
-    serving.stop().await?;
+        serving.erase("private-subject-data").await?;
+        assert_eq!(
+            serving.gateway.resident_person_key(actor()?).await,
+            Err(ResidentPersonKeyErrorV1::Unavailable)
+        );
+        assert_eq!(keys.reserve(), Some(ready));
+        keys.give_back_unless_stored(&serving.gateway.store, ready.0)
+            .await;
+        // Another subject is free.
+        assert_eq!(
+            serving.gateway.resident_person_key(other_actor()?).await,
+            Ok(ready.0)
+        );
+        serving.stop().await
+    }?;
     Ok(())
 }
 
@@ -1198,33 +1309,35 @@ async fn a_held_subject_gets_no_person_key() -> TestResult {
 async fn concurrent_first_creates_share_the_persons_key() -> TestResult {
     for [first, second] in [["once", "once"], ["first", "second"]] {
         let host = Host::new()?;
-        let serving = host.serve()?;
-        // Another person's key shows that keys are ready.
-        serving.person_key(other_actor()?).await?;
-        let (one, two) = tokio::join!(
-            serving.create_preference_under(first),
-            serving.create_preference_under(second)
-        );
-        let (one, two) = (one?, two?);
-        let mut statuses = [one.0, two.0];
-        statuses.sort_unstable();
-        if first == second {
-            assert_eq!(statuses, [StatusCode::OK, StatusCode::CREATED]);
-            assert_eq!(one.1, two.1);
-        } else {
-            assert_eq!(statuses, [StatusCode::CREATED; 2], "{} {}", one.1, two.1);
-            assert_ne!(one.1["id"], two.1["id"]);
-        }
-        // What the second of two assignments does when the first has
-        // committed between its look and its own.
-        let key_id = serving.person_key(actor()?).await?;
-        let person = actor()?;
-        let keys = serving.keys()?;
-        assert_eq!(
-            keys.assign_or_take(&serving.gateway.store, person).await,
-            Some(key_id)
-        );
-        serving.stop().await?;
+        {
+            let serving = host.serve()?;
+            // Another person's key shows that keys are ready.
+            serving.person_key(other_actor()?).await?;
+            let (one, two) = tokio::join!(
+                serving.create_preference_under(first),
+                serving.create_preference_under(second)
+            );
+            let (one, two) = (one?, two?);
+            let mut statuses = [one.0, two.0];
+            statuses.sort_unstable();
+            if first == second {
+                assert_eq!(statuses, [StatusCode::OK, StatusCode::CREATED]);
+                assert_eq!(one.1, two.1);
+            } else {
+                assert_eq!(statuses, [StatusCode::CREATED; 2], "{} {}", one.1, two.1);
+                assert_ne!(one.1["id"], two.1["id"]);
+            }
+            // What the second of two assignments does when the first has
+            // committed between its look and its own.
+            let key_id = serving.person_key(actor()?).await?;
+            let person = actor()?;
+            let keys = serving.keys()?;
+            assert_eq!(
+                keys.assign_or_take(&serving.gateway.store, person).await,
+                Some(key_id)
+            );
+            serving.stop().await
+        }?;
     }
     Ok(())
 }
@@ -1233,33 +1346,35 @@ async fn concurrent_first_creates_share_the_persons_key() -> TestResult {
 #[tokio::test]
 async fn a_reserved_key_is_given_back_only_without_a_row() -> TestResult {
     let host = Host::new()?;
-    let serving = host.serve()?;
-    // Another person's key shows that keys are ready.
-    serving.person_key(other_actor()?).await?;
-    let keys = serving.keys()?;
-    let (key_id, digest) = keys.reserve().ok_or("no key was ready")?;
-    keys.give_back_unless_stored(&serving.gateway.store, key_id)
-        .await;
-    assert_eq!(keys.reserve(), Some((key_id, digest)));
-    // The status goes away before a step on the key file is told.
-    assert_eq!(format!("{keys:?}"), "ResidentKeysV1 { .. }");
-    // The lock keeps the upkeep from writing it again meanwhile.
-    let running = keys.lock();
-    keys.remove_status();
-    assert!(!host.paths().status_file.exists());
-    drop(running);
+    {
+        let serving = host.serve()?;
+        // Another person's key shows that keys are ready.
+        serving.person_key(other_actor()?).await?;
+        let keys = serving.keys()?;
+        let (key_id, digest) = keys.reserve().ok_or("no key was ready")?;
+        keys.give_back_unless_stored(&serving.gateway.store, key_id)
+            .await;
+        assert_eq!(keys.reserve(), Some((key_id, digest)));
+        // The status goes away before a step on the key file is told.
+        assert_eq!(format!("{keys:?}"), "ResidentKeysV1 { .. }");
+        // The lock keeps the upkeep from writing it again meanwhile.
+        let running = keys.lock();
+        keys.remove_status();
+        assert!(!host.paths().status_file.exists());
+        drop(running);
 
-    let person = actor()?;
-    in_executor(&serving.gateway.store, move |rows| {
-        let highest = rows.resident_highest_time()?;
-        rows.assign_resident_person_key(key_id, person, digest, highest)
-    })
-    .await
-    .ok_or("not assigned")?;
-    keys.give_back_unless_stored(&serving.gateway.store, key_id)
-        .await;
-    assert_ne!(keys.reserve().map(|(next, _)| next), Some(key_id));
-    serving.stop().await?;
+        let person = actor()?;
+        in_executor(&serving.gateway.store, move |rows| {
+            let highest = rows.resident_highest_time()?;
+            rows.assign_resident_person_key(key_id, person, digest, highest)
+        })
+        .await
+        .ok_or("not assigned")?;
+        keys.give_back_unless_stored(&serving.gateway.store, key_id)
+            .await;
+        assert_ne!(keys.reserve().map(|(next, _)| next), Some(key_id));
+        serving.stop().await
+    }?;
     Ok(())
 }
 
@@ -1269,17 +1384,16 @@ async fn a_reserved_key_is_given_back_only_without_a_row() -> TestResult {
 #[tokio::test]
 async fn a_start_with_a_full_log_leaves_the_key_pending() -> TestResult {
     let host = Host::new()?;
-    let serving = host.serve()?;
-    let key_id = serving.person_key(actor()?).await?;
-    // The erasure can't delete the key, so no entry names it.
-    fs::set_permissions(host.state.path(), Permissions::from_mode(0o500))?;
-    serving.erase("private-subject-data").await?;
-    eventually!(
-        "the refused key wasn't reported",
-        host.status()
-            .contains("Keys that an erasure can't delete: 1, since")
-    );
-    serving.stop().await?;
+    let key_id = {
+        let serving = host.serve()?;
+        let key_id = serving.person_key(actor()?).await?;
+        // The erasure can't delete the key, so no entry names it.
+        fs::set_permissions(host.state.path(), Permissions::from_mode(0o500))?;
+        serving.erase("private-subject-data").await?;
+        host.status_with("Keys that an erasure can't delete: 1, since")
+            .await?;
+        serving.stop().await.map(|()| key_id)
+    }?;
     fs::set_permissions(host.state.path(), Permissions::from_mode(0o700))?;
     // One entry so large that no other fits beside it, so the start can't log
     // the erasure.
@@ -1291,11 +1405,7 @@ async fn a_start_with_a_full_log_leaves_the_key_pending() -> TestResult {
     })?;
 
     // The start check alone: a serving host tries the key again and again.
-    let credentials = host.credentials(&[])?;
-    let mut composed = LocalErasureServeV1::for_serve(Some(host.world.inputs(&credentials)))?;
-    let mut source = composed.resident.take().ok_or("no resident keys")?;
-    source.paths = host.paths();
-    let mut bound = host.world.host(composed.composition())?;
+    let (mut bound, source) = host.bound_source()?;
     let keys = source.hold(&mut bound)?.ok_or("no resident keys")?;
 
     assert!(!keys.repeating.load(Ordering::Acquire));
@@ -1375,16 +1485,18 @@ fn hang(job: PlaceJobV1) {
 async fn a_start_does_not_wait_for_a_hung_second_place() -> TestResult {
     let host = Host::new()?;
     host.back_up()?;
-    let serving = host.serve_with(ResidentPlaceRunnerV1 {
-        run: hang,
-        start_limit: TICK,
-    })?;
-    let key_id = serving.person_key(actor()?).await?;
-    let receipt = serving.erase("private-subject-data").await?;
-    serving.receipted(&receipt).await?;
-    assert!(!host.holds(key_id)?);
-    assert!(host.status().contains("Copy job: out since"));
-    serving.stop().await?;
+    {
+        let serving = host.serve_with(ResidentPlaceRunnerV1 {
+            run: hang,
+            start_limit: TICK,
+        })?;
+        let key_id = serving.person_key(actor()?).await?;
+        let receipt = serving.erase("private-subject-data").await?;
+        serving.receipted(&receipt).await?;
+        assert!(!host.holds(key_id)?);
+        host.status_with("Copy job: out since").await?;
+        serving.stop().await
+    }?;
     Ok(())
 }
 
@@ -1404,19 +1516,21 @@ async fn a_hung_copy_does_not_keep_the_town_closed() -> TestResult {
     let host = Host::new()?;
     host.back_up()?;
     host.put_back_before_an_erasure().await?;
-    let serving = host.serve_with(ResidentPlaceRunnerV1 {
-        run: hang_after_the_start,
-        start_limit: Duration::from_mins(1),
-    })?;
-    eventually!("no copy was tried", JOBS.load(Ordering::SeqCst) > 1);
-    let again = serving.erase("private-subject-data").await?;
-    serving.receipted(&again).await?;
-    eventually!(
-        "the routes stayed closed",
-        serving.status_of("/v1/ledger").await? == StatusCode::OK
-    );
-    assert!(host.status().contains("Copy job: out since"));
-    serving.stop().await?;
+    {
+        let serving = host.serve_with(ResidentPlaceRunnerV1 {
+            run: hang_after_the_start,
+            start_limit: Duration::from_mins(1),
+        })?;
+        eventually!("no copy was tried", JOBS.load(Ordering::SeqCst) > 1);
+        let again = serving.erase("private-subject-data").await?;
+        serving.receipted(&again).await?;
+        eventually!(
+            "the routes stayed closed",
+            serving.status_of("/v1/ledger").await? == StatusCode::OK
+        );
+        host.status_with("Copy job: out since").await?;
+        serving.stop().await
+    }?;
     Ok(())
 }
 
@@ -1435,31 +1549,33 @@ async fn a_lost_copy_job_writes_no_copy() -> TestResult {
     }
     let host = Host::new()?;
     host.back_up()?;
-    let serving = host.serve_with(ResidentPlaceRunnerV1 {
-        run: lose_the_later_jobs,
-        start_limit: Duration::from_mins(1),
-    })?;
-    let keys = Arc::clone(serving.keys()?);
-    eventually!(
-        "the lost copy wasn't counted as failed",
-        keys.lock().holder.status().next_copy_try > Some(WallTime::now())
-    );
-    // A begun copy holds unconfirmed keys back.
-    assert_eq!(
-        serving.gateway.resident_person_key(actor()?).await,
-        Err(ResidentPersonKeyErrorV1::Unavailable)
-    );
-    assert!(!host.place.path().join("resident-keys.v1.copy").exists());
-    // A create that waits for a key is told to retry.
-    let (status, problem) = serving.create_preference().await?;
-    assert_eq!(
-        (status, problem["code"].as_str()),
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Some("temporarily-unavailable")
-        )
-    );
-    serving.stop().await?;
+    {
+        let serving = host.serve_with(ResidentPlaceRunnerV1 {
+            run: lose_the_later_jobs,
+            start_limit: Duration::from_mins(1),
+        })?;
+        let keys = serving.keys()?;
+        eventually!(
+            "the lost copy wasn't counted as failed",
+            keys.lock().holder.status().next_copy_try > Some(WallTime::now())
+        );
+        // A begun copy holds unconfirmed keys back.
+        assert_eq!(
+            serving.gateway.resident_person_key(actor()?).await,
+            Err(ResidentPersonKeyErrorV1::Unavailable)
+        );
+        assert!(!host.place.path().join("resident-keys.v1.copy").exists());
+        // A create that waits for a key is told to retry.
+        let (status, problem) = serving.create_preference().await?;
+        assert_eq!(
+            (status, problem["code"].as_str()),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("temporarily-unavailable")
+            )
+        );
+        serving.stop().await
+    }?;
     Ok(())
 }
 
@@ -1468,13 +1584,12 @@ async fn a_lost_copy_job_writes_no_copy() -> TestResult {
 #[tokio::test]
 async fn a_store_that_answers_nothing_loses_no_note() -> TestResult {
     let host = Host::new()?;
-    let serving = host.serve()?;
-    let keys = Arc::clone(serving.keys()?);
     let Serving {
         gateway,
         driver,
         app,
-    } = serving;
+    } = host.serve()?;
+    let keys = Arc::clone(keys_of(&gateway)?);
     // Without the upkeep, only this test takes and gives notes.
     driver.stop().await;
     // A store without an erasure host runs no step.
@@ -1503,6 +1618,13 @@ async fn a_store_that_answers_nothing_loses_no_note() -> TestResult {
     assert_eq!(keys.lock().erasures_refused, None);
     drop(app);
     gateway.shutdown().await?;
+    // A store that is shut down gives no person key, and ends the upkeep.
+    assert_eq!(
+        gateway.resident_person_key(actor()?).await,
+        Err(ResidentPersonKeyErrorV1::Unavailable)
+    );
+    let upkeep = keep_resident_keys(Some(keys), gateway.store.downgrade(), TICK);
+    tokio::time::timeout(Duration::from_mins(1), upkeep).await?;
     Ok(())
 }
 
@@ -1517,9 +1639,11 @@ async fn a_start_waits_for_a_held_key_file() -> TestResult {
         std::thread::sleep(Duration::from_millis(500));
         drop(held);
     });
-    let serving = host.serve()?;
-    release.join().map_err(|_| "the holding thread panicked")?;
-    serving.stop().await?;
+    {
+        let serving = host.serve()?;
+        release.join().map_err(|_| "the holding thread panicked")?;
+        serving.stop().await
+    }?;
     Ok(())
 }
 
@@ -1528,13 +1652,12 @@ async fn a_start_waits_for_a_held_key_file() -> TestResult {
 async fn the_status_says_why_erasure_requests_are_refused() -> TestResult {
     let host = Host::new()?;
     crate::erasure_admissions::execute(&["close".to_owned(), host.world.fixture.path.clone()])?;
-    let serving = host.serve()?;
-    eventually!(
-        "the refusal wasn't reported",
-        host.status()
-            .contains("New erasure requests: refused, because the operator closed admissions")
-    );
-    serving.stop().await?;
+    {
+        let serving = host.serve()?;
+        host.status_with("New erasure requests: refused, because the operator closed admissions")
+            .await?;
+        serving.stop().await
+    }?;
     Ok(())
 }
 
@@ -1548,6 +1671,7 @@ async fn a_gateway_without_resident_keys_has_no_person_key() -> TestResult {
         Err(ResidentPersonKeyErrorV1::NoKeyFile)
     );
     keep_resident_keys(None, gateway.store.downgrade(), TICK).await;
+    drop(gateway);
     Ok(())
 }
 
@@ -1584,6 +1708,341 @@ async fn a_foreign_copy_refuses_the_start() -> TestResult {
         ))
     );
     assert_eq!(fs::read(&copy)?, b"another");
+    Ok(())
+}
+
+/// A host whose resident keys were never switched on serves without them.
+#[tokio::test]
+async fn a_host_without_a_key_file_serves_without_resident_keys() -> TestResult {
+    let host = Host::switched_off()?;
+    {
+        let serving = host.serve()?;
+        assert_eq!(
+            serving.gateway.resident_person_key(actor()?).await,
+            Err(ResidentPersonKeyErrorV1::NoKeyFile)
+        );
+        assert!(!host.key_file_path().exists());
+        serving.stop().await
+    }?;
+    Ok(())
+}
+
+/// A key file that the unit has no credential for refuses the start.
+#[test]
+fn a_start_without_the_file_key_is_refused() -> TestResult {
+    let host = Host::new()?;
+    let (mut bound, mut source) = host.bound_source()?;
+    source.credential_directory = host.other.path().to_path_buf();
+    assert_eq!(
+        source.hold(&mut bound).err(),
+        Some(ResidentServeErrorV1::NoCredential)
+    );
+    Ok(())
+}
+
+/// A start whose database step fails is refused. Once the database is mended,
+/// the start goes through.
+#[test]
+fn a_start_whose_database_step_fails_is_refused() -> TestResult {
+    // A note that can't be read, and a database that takes no change.
+    let faults = [
+        (
+            "INSERT INTO resident_records (kind, record_key, record) VALUES (9, x'00', x'ff')",
+            "DELETE FROM resident_records WHERE kind = 9",
+        ),
+        (
+            "CREATE TRIGGER deny BEFORE INSERT ON resident_records
+             BEGIN SELECT RAISE(ABORT, 'denied'); END",
+            "DROP TRIGGER deny",
+        ),
+    ];
+    let host = Host::new()?;
+    for (fault, mended) in faults {
+        let (mut bound, source) = host.bound_source()?;
+        host.sql(fault)?;
+        assert_eq!(
+            source.hold(&mut bound).err(),
+            Some(ResidentServeErrorV1::Store),
+            "{fault}"
+        );
+        host.sql(mended)?;
+    }
+    let (mut bound, source) = host.bound_source()?;
+    assert!(source.hold(&mut bound)?.is_some());
+    Ok(())
+}
+
+/// A start that stops at a person's row is finished by the next one.
+#[tokio::test]
+async fn a_start_that_cant_change_a_persons_row_is_finished_later() -> TestResult {
+    let host = Host::new()?;
+    let (key_id, _) = host.put_back_before_an_erasure().await?;
+    {
+        let (mut bound, source) = host.bound_source()?;
+        // The key rows are the records of kind 0.
+        host.sql(
+            "CREATE TRIGGER deny BEFORE INSERT ON resident_records WHEN NEW.kind = 0
+             BEGIN SELECT RAISE(ABORT, 'denied'); END",
+        )?;
+        assert_eq!(
+            source.hold(&mut bound).err(),
+            Some(ResidentServeErrorV1::Store)
+        );
+        // The database step before it has committed.
+        assert_eq!(in_host_store(&mut bound, noted_repeats)?, 1);
+        host.sql("DROP TRIGGER deny")?;
+    }
+
+    {
+        let serving = host.serve()?;
+        assert_eq!(
+            serving.row_state(key_id).await,
+            Some(ResidentKeyStateV1::Destroyed)
+        );
+        serving.stop().await
+    }?;
+    Ok(())
+}
+
+/// A Gateway that stops between the receipt of a repeat and the end of its
+/// note ends the note at its next start.
+#[tokio::test]
+async fn a_start_ends_the_note_of_a_repeat_that_is_done() -> TestResult {
+    let host = Host::new()?;
+    host.put_back_before_an_erasure().await?;
+    {
+        let serving = host.serve()?;
+        // Without its list the upkeep leaves the note in the store, as a stop
+        // right after the receipt does.
+        serving.keys()?.lock().repeats.clear();
+        let again = serving.erase("private-subject-data").await?;
+        serving.receipted(&again).await?;
+        assert_eq!(
+            in_executor(&serving.gateway.store, noted_repeats).await,
+            Some(1)
+        );
+        serving.stop().await
+    }?;
+    {
+        let (mut bound, source) = host.bound_source()?;
+        // A note that can't be ended refuses the start.
+        host.sql(
+            "CREATE TRIGGER deny BEFORE DELETE ON resident_records WHEN OLD.kind = 9
+             BEGIN SELECT RAISE(ABORT, 'denied'); END",
+        )?;
+        assert_eq!(
+            source.hold(&mut bound).err(),
+            Some(ResidentServeErrorV1::Store)
+        );
+        host.sql("DROP TRIGGER deny")?;
+    }
+
+    {
+        let serving = host.serve()?;
+        assert!(host.status().contains("Erasures still to be repeated: 0"));
+        assert_eq!(
+            in_executor(&serving.gateway.store, noted_repeats).await,
+            Some(0)
+        );
+        assert_eq!(serving.status_of("/v1/ledger").await?, StatusCode::OK);
+        serving.stop().await
+    }?;
+    Ok(())
+}
+
+/// A start that can't write the key file is refused, and changes nothing.
+#[test]
+fn a_start_that_cant_write_the_key_file_is_refused() -> TestResult {
+    static STATE: Mutex<Option<PathBuf>> = Mutex::new(None);
+    // The look runs after the file is opened and before it is written.
+    fn close_the_directory(job: PlaceJobV1) {
+        let state = STATE.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(state) = state {
+            fs::set_permissions(state, Permissions::from_mode(0o500)).ok();
+        }
+        detached(job);
+    }
+    let host = Host::new()?;
+    host.back_up()?;
+    let rows = host.resident_rows()?;
+    let sealed = fs::read(host.key_file_path())?;
+    let (mut bound, mut source) = host.bound_source()?;
+    source.place = ResidentPlaceRunnerV1 {
+        run: close_the_directory,
+        start_limit: Duration::from_mins(1),
+    };
+    *STATE.lock().unwrap_or_else(PoisonError::into_inner) = Some(host.state.path().to_path_buf());
+    let refused = source.hold(&mut bound).err();
+    fs::set_permissions(host.state.path(), Permissions::from_mode(0o700))?;
+    assert_eq!(
+        refused,
+        Some(ResidentServeErrorV1::KeyFile(
+            ResidentKeyErrorV1::NotWritten
+        ))
+    );
+    assert_eq!(fs::read(host.key_file_path())?, sealed);
+    assert_eq!(host.resident_rows()?, rows);
+    Ok(())
+}
+
+/// The step that ends a start comes after the database steps. A start that
+/// can't write it is refused, and the next one ends it.
+#[test]
+fn a_start_that_cant_end_its_key_file_is_refused() -> TestResult {
+    let host = Host::new()?;
+    let (mut bound, source) = host.bound_source()?;
+    let key_file = host.key_file_path();
+    let before = fs::metadata(&key_file)?.ino();
+    // The database step of the start waits for this writer.
+    let writer = rusqlite::Connection::open(&host.world.fixture.path)?;
+    writer.execute_batch("BEGIN IMMEDIATE")?;
+    let state = host.state.path().to_path_buf();
+    let path = key_file.clone();
+    let watcher = std::thread::spawn(move || {
+        // The first file step is done once the file is another one.
+        let deadline = std::time::Instant::now() + Duration::from_mins(1);
+        while fs::metadata(&path).is_ok_and(|file| file.ino() == before)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let closed = fs::set_permissions(state, Permissions::from_mode(0o500));
+        drop(writer);
+        closed
+    });
+    let refused = source.hold(&mut bound).err();
+    watcher
+        .join()
+        .map_err(|_| "the watching thread panicked")??;
+    fs::set_permissions(host.state.path(), Permissions::from_mode(0o700))?;
+    assert_eq!(
+        refused,
+        Some(ResidentServeErrorV1::KeyFile(
+            ResidentKeyErrorV1::NotWritten
+        ))
+    );
+    assert_ne!(fs::metadata(&key_file)?.ino(), before);
+    drop(bound);
+
+    let (mut bound, source) = host.bound_source()?;
+    assert!(source.hold(&mut bound)?.is_some());
+    Ok(())
+}
+
+/// A key whose hand-out can't be written isn't given. Its assignment stays,
+/// and it is given once the key file can be written.
+#[tokio::test]
+async fn a_key_is_given_only_once_its_hand_out_is_written() -> TestResult {
+    let host = Host::new()?;
+    {
+        let serving = host.serve()?;
+        let keys = serving.keys()?;
+        eventually!(
+            "no key was ready",
+            keys.reserve()
+                .map(|(key, _)| keys.lock().holder.give_back(key))
+                .is_some()
+        );
+        let (ready, _) = keys.reserve().ok_or("no key was ready")?;
+        keys.lock().holder.give_back(ready);
+        let person = actor()?;
+
+        fs::set_permissions(host.state.path(), Permissions::from_mode(0o500))?;
+        assert_eq!(
+            serving.gateway.resident_person_key(person).await,
+            Err(ResidentPersonKeyErrorV1::Unavailable)
+        );
+        let row = in_executor(&serving.gateway.store, move |rows| rows.resident_key(ready))
+            .await
+            .flatten()
+            .ok_or("the key has no row")?;
+        assert!(matches!(
+            row.assignment,
+            ResidentKeyAssignmentV1::PersonData { person: of, .. } if of == person
+        ));
+        fs::set_permissions(host.state.path(), Permissions::from_mode(0o700))?;
+        assert_eq!(serving.gateway.resident_person_key(person).await, Ok(ready));
+        serving.stop().await
+    }?;
+    Ok(())
+}
+
+/// A look that is lost writes no copy either, and is tried again after a
+/// pause.
+#[tokio::test]
+async fn a_lost_look_writes_no_copy() -> TestResult {
+    static JOBS: AtomicUsize = AtomicUsize::new(0);
+    // The start's look answers, and every later job is lost.
+    fn lose_the_later_jobs(job: PlaceJobV1) {
+        if JOBS.fetch_add(1, Ordering::SeqCst) == 0 {
+            detached(job);
+        } else {
+            drop(job);
+        }
+    }
+    let host = Host::new()?;
+    host.back_up()?;
+    {
+        let serving = host.serve_with(ResidentPlaceRunnerV1 {
+            run: lose_the_later_jobs,
+            start_limit: Duration::from_mins(1),
+        })?;
+        let keys = serving.keys()?;
+        eventually!(
+            "the lost look wasn't counted as failed",
+            keys.lock().holder.status().next_copy_try > Some(WallTime::now())
+        );
+        assert!(!host.place.path().join("resident-keys.v1.copy").exists());
+        serving.stop().await
+    }?;
+    Ok(())
+}
+
+/// A copy that is in place isn't confirmed while the key file can't note it.
+#[tokio::test]
+async fn a_copy_that_cant_be_noted_is_not_confirmed() -> TestResult {
+    static JOBS: AtomicUsize = AtomicUsize::new(0);
+    static WRITE: Mutex<Option<PlaceJobV1>> = Mutex::new(None);
+    // The two looks answer, and the write waits for the test.
+    fn hold_the_write(job: PlaceJobV1) {
+        if JOBS.fetch_add(1, Ordering::SeqCst) < 2 {
+            detached(job);
+        } else {
+            *WRITE.lock().unwrap_or_else(PoisonError::into_inner) = Some(job);
+        }
+    }
+    let host = Host::new()?;
+    host.back_up()?;
+    {
+        let serving = host.serve_with(ResidentPlaceRunnerV1 {
+            run: hold_the_write,
+            start_limit: Duration::from_mins(1),
+        })?;
+        let keys = serving.keys()?;
+        eventually!(
+            "no copy was begun",
+            WRITE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
+        );
+        let write = WRITE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .ok_or("no write job")?;
+
+        fs::set_permissions(host.state.path(), Permissions::from_mode(0o500))?;
+        write();
+        eventually!(
+            "the copy wasn't counted as failed",
+            keys.lock().holder.status().next_copy_try > Some(WallTime::now())
+        );
+        assert_eq!(keys.lock().holder.status().confirmed_number, None);
+        assert!(host.place.path().join("resident-keys.v1.copy").exists());
+        fs::set_permissions(host.state.path(), Permissions::from_mode(0o700))?;
+        serving.stop().await
+    }?;
     Ok(())
 }
 
@@ -1968,43 +2427,41 @@ fn assert_rows_of_other_keys_are_refused(
 #[tokio::test]
 async fn a_served_host_keeps_revisions_under_the_person_key() -> TestResult {
     let host = Host::new()?;
-    let serving = host.serve()?;
-    let mut answer;
-    eventually!("no key was ready", {
-        answer = serving.create_preference().await?;
-        answer.0 != StatusCode::SERVICE_UNAVAILABLE
-    });
-    let (status, created) = answer;
-    assert_eq!(status, StatusCode::CREATED, "{created}");
-    let id = created["id"].as_str().ok_or("no revision id")?;
-    let uri = format!("/v1/preferences/{id}/revisions/1");
-    let stored = stored_content(&host)?;
-    assert!(!stored.windows(6).any(|window| window == b"quokka"));
-    let row = ResidentPersonRowKeyV1 {
-        key_id: serving.person_key(actor()?).await?,
-        person: actor()?,
-        epoch: PersonRowV1::from_bytes(&stored)?.epoch(),
-        revision: GatewayRevisionKeyV1::new(
-            GatewayRevisionKindV1::Preference,
-            Ulid::from_string(id)?.to_bytes(),
-            NonZeroU64::MIN,
-        ),
-    };
-    serving.stop().await?;
+    let (created, uri, stored, row) = {
+        let serving = host.serve()?;
+        let created = serving.created_preference("erasure-1").await?;
+        let id = created["id"].as_str().ok_or("no revision id")?;
+        let uri = preference_uri(&created)?;
+        let stored = stored_content(&host)?;
+        assert!(!stored.windows(6).any(|window| window == b"quokka"));
+        let row = ResidentPersonRowKeyV1 {
+            key_id: serving.person_key(actor()?).await?,
+            person: actor()?,
+            epoch: PersonRowV1::from_bytes(&stored)?.epoch(),
+            revision: GatewayRevisionKeyV1::new(
+                GatewayRevisionKindV1::Preference,
+                Ulid::from_string(id)?.to_bytes(),
+                NonZeroU64::MIN,
+            ),
+        };
+        serving.stop().await.map(|()| (created, uri, stored, row))
+    }?;
 
-    let serving = host.serve()?;
-    let read = (StatusCode::OK, created.clone());
-    assert_eq!(call(&serving.app, "GET", &uri, None).await?, read);
-    assert_eq!(serving.create_preference().await?, read);
-    assert_rows_of_other_keys_are_refused(serving.keys()?, row, &stored);
-    let receipt = serving.erase("private-subject-data").await?;
-    serving.receipted(&receipt).await?;
-    let (status, problem) = call(&serving.app, "GET", &uri, None).await?;
-    assert_eq!(
-        (status, problem["code"].as_str()),
-        (StatusCode::GONE, Some("deleted"))
-    );
-    serving.stop().await?;
+    {
+        let serving = host.serve()?;
+        let read = (StatusCode::OK, created);
+        assert_eq!(call(&serving.app, "GET", &uri, None).await?, read);
+        assert_eq!(serving.create_preference().await?, read);
+        assert_rows_of_other_keys_are_refused(serving.keys()?, row, &stored);
+        let receipt = serving.erase("private-subject-data").await?;
+        serving.receipted(&receipt).await?;
+        let (status, problem) = call(&serving.app, "GET", &uri, None).await?;
+        assert_eq!(
+            (status, problem["code"].as_str()),
+            (StatusCode::GONE, Some("deleted"))
+        );
+        serving.stop().await
+    }?;
     Ok(())
 }
 
@@ -2031,32 +2488,34 @@ fn preference_uri(created: &Value) -> TestResult<String> {
 #[tokio::test]
 async fn a_pending_key_reads_as_erased_until_the_next_epoch() -> TestResult {
     let host = Host::new()?;
-    let serving = host.serve()?;
-    let uri = preference_uri(&serving.created_preference("first").await?)?;
-    let epoch = PersonRowV1::from_bytes(&stored_content(&host)?)?.epoch();
-    let key_id = serving.person_key(actor()?).await?;
+    {
+        let serving = host.serve()?;
+        let uri = preference_uri(&serving.created_preference("first").await?)?;
+        let epoch = PersonRowV1::from_bytes(&stored_content(&host)?)?.epoch();
+        let key_id = serving.person_key(actor()?).await?;
 
-    fs::set_permissions(host.state.path(), Permissions::from_mode(0o500))?;
-    let receipt = serving.erase("private-subject-data").await?;
-    eventually!(
-        "the key didn't wait for its destruction",
-        serving.row_state(key_id).await == Some(ResidentKeyStateV1::DestructionPending)
-    );
-    assert_eq!(serving.status_of(&uri).await?, StatusCode::GONE);
-    let stranger = read_as(&serving.app, other_actor()?, &uri).await?;
-    assert_eq!(stranger, StatusCode::NOT_FOUND);
-    let (status, problem) = serving.create_preference_under("second").await?;
-    assert_eq!(
-        (status, problem["code"].as_str()),
-        (StatusCode::FORBIDDEN, Some("deleted"))
-    );
+        fs::set_permissions(host.state.path(), Permissions::from_mode(0o500))?;
+        let receipt = serving.erase("private-subject-data").await?;
+        eventually!(
+            "the key didn't wait for its destruction",
+            serving.row_state(key_id).await == Some(ResidentKeyStateV1::DestructionPending)
+        );
+        assert_eq!(serving.status_of(&uri).await?, StatusCode::GONE);
+        let stranger = read_as(&serving.app, other_actor()?, &uri).await?;
+        assert_eq!(stranger, StatusCode::NOT_FOUND);
+        let (status, problem) = serving.create_preference_under("second").await?;
+        assert_eq!(
+            (status, problem["code"].as_str()),
+            (StatusCode::FORBIDDEN, Some("deleted"))
+        );
 
-    fs::set_permissions(host.state.path(), Permissions::from_mode(0o700))?;
-    serving.receipted(&receipt).await?;
-    serving.created_preference("second").await?;
-    let next = PersonRowV1::from_bytes(&stored_content(&host)?)?.epoch();
-    assert_eq!(next, epoch + 1);
-    serving.stop().await?;
+        fs::set_permissions(host.state.path(), Permissions::from_mode(0o700))?;
+        serving.receipted(&receipt).await?;
+        serving.created_preference("second").await?;
+        let next = PersonRowV1::from_bytes(&stored_content(&host)?)?.epoch();
+        assert_eq!(next, epoch + 1);
+        serving.stop().await
+    }?;
     Ok(())
 }
 
@@ -2093,16 +2552,18 @@ fn assert_files_hide(host: &Host, blind: &str) -> TestResult {
 async fn serve_a_revision(blind_file: &Path) -> TestResult {
     let host = Host::new()?;
     host.back_up()?;
-    let serving = host.serve()?;
-    let created = serving.created_preference("first").await?;
-    let blind = created["blind"].as_str().ok_or("no blind")?;
-    let uri = preference_uri(&created)?;
-    assert_eq!(serving.status_of(&uri).await?, StatusCode::OK);
-    assert_files_hide(&host, blind)?;
-    let receipt = serving.erase("private-subject-data").await?;
-    serving.receipted(&receipt).await?;
-    assert_files_hide(&host, blind)?;
-    serving.stop().await?;
+    let blind = {
+        let serving = host.serve()?;
+        let created = serving.created_preference("first").await?;
+        let blind = created["blind"].as_str().ok_or("no blind")?.to_owned();
+        let uri = preference_uri(&created)?;
+        assert_eq!(serving.status_of(&uri).await?, StatusCode::OK);
+        assert_files_hide(&host, &blind)?;
+        let receipt = serving.erase("private-subject-data").await?;
+        serving.receipted(&receipt).await?;
+        assert_files_hide(&host, &blind)?;
+        serving.stop().await.map(|()| blind)
+    }?;
     fs::write(blind_file, blind)?;
     Ok(())
 }

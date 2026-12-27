@@ -577,14 +577,14 @@ fn bound_records(
         &request.preference,
         actor,
     )
-    .and_then(|state| admitted_record(state, actor, &request.preference))?;
+    .and_then(|state| admitted_record(state, &request.preference))?;
     let option_spec = load_revision(
         host,
         GatewayRevisionKindV1::OptionSpec,
         &request.option_spec,
         actor,
     )
-    .and_then(|state| admitted_record(state, actor, &request.option_spec))?;
+    .and_then(|state| admitted_record(state, &request.option_spec))?;
     Ok((consent_ref, preference, option_spec))
 }
 
@@ -640,16 +640,14 @@ fn load_revision(
 }
 
 /// An input at admission (step 9, D7, D9): the stored, unerased revision
-/// of `actor` whose digest is `reference`'s; anything else is `404`.
+/// of the actor, as loaded, whose digest is `reference`'s; else `404`.
 fn admitted_record(
     state: Option<GatewayRevisionStateV1>,
-    actor: EntityId,
     reference: &PreviewRevisionRefV1,
 ) -> PreviewResult<GatewayRevisionRecordV1> {
     match state {
         Some(GatewayRevisionStateV1::Present(record))
-            if record.tombstone().subject() == actor
-                && record.tombstone().digest() == reference.digest =>
+            if record.tombstone().digest() == reference.digest =>
         {
             Ok(record)
         }

@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 
 use super::*;
 use crate::resident_keys::terminal::ResidentTerminalV1;
-use crate::resident_keys::{ResidentKeyCommandV1, ResidentOfflineCommandV1};
+use crate::resident_keys::{ResidentHostCommandV1, ResidentKeyCommandV1, ResidentOfflineCommandV1};
 
 const TYPE_IT: &str = "Type the private recovery key (spaces don't matter): ";
 const PRESS_ENTER: &str = "Press Enter when you have written it down. ";
@@ -364,7 +364,9 @@ fn offline_arguments_are_checked_before_anything_is_touched() -> TestResult {
     );
     assert_eq!(
         parse(&["status"])?,
-        ResidentKeyCommandV1::Stopped(ResidentStoppedCommandV1::Status)
+        ResidentKeyCommandV1::Host(ResidentHostCommandV1::Stopped(
+            ResidentStoppedCommandV1::Status
+        ))
     );
     Ok(())
 }

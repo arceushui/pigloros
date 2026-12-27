@@ -2,6 +2,7 @@ name: plugin-conformance-qemu
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - .github/workflows/plugin-conformance-qemu.yml
       - deploy/nixos/flake.nix
@@ -52,6 +53,7 @@ on:
       - plugins/entities/rule-agent/src/reducer.rs
       - plugins/observations/synthetic/src/lib.rs
       - plugins/observations/synthetic/src/reducer.rs
+      - plugins/society/src/area.rs
       - plugins/society/src/lib.rs
       - plugins/society/src/reducer.rs
       - plugins/world/src/lib.rs
@@ -97,6 +99,10 @@ jobs:
   evidence:
     name: evidence (${{ matrix.architecture }})
     needs: policy
+    # A draft pull request runs only the policy job above.
+    if: >-
+      ${{ !(github.event_name == 'pull_request' && github.event.pull_request.draft &&
+      !startsWith(github.head_ref, 'trunk-merge/')) }}
     strategy:
       fail-fast: false
       matrix:

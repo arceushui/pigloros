@@ -185,7 +185,10 @@ impl ResidentKeysV1 {
     async fn copy(self: Arc<Self>) -> Option<()> {
         let job = self.due_look()?;
         let look = self.away(move || job.run()).await?;
-        let job = self.on_file(move |keys| keys.take_look(&look)).await??;
+        let job = self
+            .on_file(move |keys| keys.take_look(&look))
+            .await
+            .flatten()?;
         let copied = self.away(move || job.run()).await?;
         self.on_file(move |keys| keys.confirm(&copied)).await
     }

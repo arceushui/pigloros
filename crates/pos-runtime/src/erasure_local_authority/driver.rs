@@ -99,7 +99,8 @@ enum PurgeV1 {
     Failed { pause: Duration, until: Instant },
 }
 
-/// The commands of one pass that are held back. Each try of a key step copies
+/// The commands of one pass that are held back, by their obligations: the
+/// owners of one target share a command identity. Each try of a key step copies
 /// and measures a whole key file, so a pass tries a command once.
 type RefusedV1 = BTreeSet<ErasureReferenceV1>;
 
@@ -235,9 +236,7 @@ impl LocalErasureDriverV1 {
                         }
                     })
                     .unwrap_or(LocalErasureStepV1::Idle);
-                if step != LocalErasureStepV1::Idle {
-                    *self.refused() = pass;
-                }
+                self.keep_refused(step, pass);
                 LocalErasureAdvanceV1 { step, deferred }
             })
     }
@@ -296,6 +295,14 @@ impl LocalErasureDriverV1 {
         request: ErasureReferenceV1,
     ) -> Result<LocalErasureStepV1, ErasureHostErrorV1> {
         self.step_in(host, request, &mut RefusedV1::new())
+    }
+
+    /// Keep what a pass holds back while it goes on. A pass that found nothing
+    /// due has ended, and the next one tries everything again.
+    fn keep_refused(&self, step: LocalErasureStepV1, pass: RefusedV1) {
+        if step != LocalErasureStepV1::Idle {
+            *self.refused() = pass;
+        }
     }
 
     /// The held commands of the pass of [`Self::advance`].
@@ -408,14 +415,24 @@ impl LocalErasureDriverV1 {
                         first_result(&commands, |command| run_once(&mut sender, command, pass))
                     })
             })
-            .and_then(|executed| match executed {
-                OutboxV1::Ran(result) => self.acknowledged(host, request, &result),
-                OutboxV1::Empty => self.next_attempt(host, request),
-                OutboxV1::Held => {
-                    self.purge_ahead(host, request);
-                    Err(ErasureHostErrorV1::AdapterFailure)
-                }
-            })
+            .and_then(|executed| self.after_outbox(host, request, &executed))
+    }
+
+    /// The step that follows a try of the request's owner commands.
+    fn after_outbox(
+        &self,
+        host: &mut ErasureExecutionHostV1,
+        request: ErasureReferenceV1,
+        executed: &OutboxV1<ErasureOwnerResultV1>,
+    ) -> Result<LocalErasureStepV1, ErasureHostErrorV1> {
+        match executed {
+            OutboxV1::Ran(result) => self.acknowledged(host, request, result),
+            OutboxV1::Empty => self.next_attempt(host, request),
+            OutboxV1::Held => {
+                self.purge_ahead(host, request);
+                Err(ErasureHostErrorV1::AdapterFailure)
+            }
+        }
     }
 
     /// Purge the database file once for `request`, whose outbox holds only
@@ -509,7 +526,7 @@ fn run_once(
     command: &ErasureOwnerCommandV1,
     pass: &mut RefusedV1,
 ) -> Result<Option<ErasureOwnerResultV1>, ErasureHostErrorV1> {
-    let id = command.destruction.command;
+    let id = command.destruction.obligation;
     if pass.contains(&id) {
         return Ok(None);
     }

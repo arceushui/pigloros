@@ -775,12 +775,8 @@ impl ResidentKeyHolder {
         time: WallTime,
         now: WallTime,
     ) -> Result<Option<ResidentFileNoteV1>> {
-        let leave = self.started()?;
         let keys = named_keys(&deletion).to_vec();
-        let erasure = matches!(deletion, ResidentDeletionV1::Erasure { .. });
-        if !erasure && self.names_person_data(&keys) {
-            return Err(ResidentKeyErrorV1::Refused);
-        }
+        let leave = self.may_destroy(&deletion, &keys)?;
         let mut next = self.content.clone();
         let number = next.shared.number + 1;
         let told = record(&mut next.shared.log, deletion, time, number);
@@ -791,6 +787,18 @@ impl ResidentKeyHolder {
         self.reserved.retain(|id| !keys.contains(id));
         let held = self.first_held().contains_key(&told);
         Ok(held.then(|| self.store_note()))
+    }
+
+    /// Only an erasure names a person's data key.
+    fn may_destroy(&self, deletion: &ResidentDeletionV1, keys: &[[u8; 16]]) -> Result<Leave> {
+        self.started().and_then(|leave| {
+            let erasure = matches!(deletion, ResidentDeletionV1::Erasure { .. });
+            if !erasure && self.names_person_data(keys) {
+                Err(ResidentKeyErrorV1::Refused)
+            } else {
+                Ok(leave)
+            }
+        })
     }
 
     /// Whether one of these keys is in the file as a person's data key, which

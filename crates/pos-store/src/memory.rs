@@ -1588,12 +1588,21 @@ impl MemoryStore {
         Ok(chain)
     }
 
+    /// Whether `timeline` or a Fork ancestor of it holds geographic evidence.
+    /// The walk ends at an absent parent, and its bound ends a cycle.
     fn timeline_contains_geographic_evidence(
         &self,
         timeline: TimelineId,
     ) -> Result<bool, CoreError> {
         self.timeline(timeline)?;
-        Ok(self.geographic_timelines.contains(&timeline))
+        Ok(std::iter::successors(Some(timeline), |member| {
+            self.timelines
+                .get(member)
+                .and_then(|state| state.timeline.meta.fork_point)
+                .map(|(parent, _)| parent)
+        })
+        .take(self.timelines.len())
+        .any(|member| self.geographic_timelines.contains(&member)))
     }
 
     fn ensure_generic_timeline_visibility(&self, timeline: TimelineId) -> Result<(), CoreError> {
@@ -3480,8 +3489,10 @@ impl MemoryStore {
         parent: TimelineId,
         containment: Result<(), pos_core::ForkAdmissionErrorV1>,
     ) -> Result<(), pos_core::ForkAdmissionErrorV1> {
-        let visible =
-            self.timelines.contains_key(&parent) && !self.geographic_timelines.contains(&parent);
+        let visible = matches!(
+            self.timeline_contains_geographic_evidence(parent),
+            Ok(false)
+        );
         if visible {
             containment
         } else {
@@ -6406,7 +6417,7 @@ impl EventStore for MemoryStore {
     fn get_timeline(&self, id: TimelineId) -> Result<Option<Timeline>, CoreError> {
         self.with_erasure_read_fence(id, ErasureProtectedOperationV1::Read, |store| {
             store.timelines.get(&id).map_or(Ok(None), |state| {
-                crate::generic_timeline_is_visible(Ok(store.geographic_timelines.contains(&id)))
+                crate::generic_timeline_is_visible(store.timeline_contains_geographic_evidence(id))
                     .map(|visible| visible.then(|| state.timeline.clone()))
             })
         })
@@ -11225,7 +11236,7 @@ mod tests {
 
     #[test]
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn memory_subject_scope_withholds_only_the_parent_of_a_fork_made_before_evidence() {
+    fn memory_hides_every_fork_of_a_timeline_that_gains_geographic_evidence() {
         let mut store = new_store();
         let owner = EntityId::new();
         let parent = store
@@ -11233,7 +11244,10 @@ mod tests {
             .test_ok()
             .id();
         let child = store.fork(parent, Seq::ZERO, "child").test_ok().id();
+        let grandchild = store.fork(child, Seq::ZERO, "grandchild").test_ok().id();
         store.geographic_timelines.insert(parent);
+        assert!(store.get_timeline(grandchild).test_ok().is_none());
+        assert!(store.list_timelines().test_ok().is_empty());
         let gate = store
             .erasure_gate
             .clone()
@@ -11247,7 +11261,8 @@ mod tests {
             .map(|row| (row.id, row.withheld))
             .collect::<std::collections::BTreeMap<_, _>>();
         assert_eq!(withheld.get(&parent), Some(&true));
-        assert_eq!(withheld.get(&child), Some(&false));
+        assert_eq!(withheld.get(&child), Some(&true));
+        assert_eq!(withheld.get(&grandchild), Some(&true));
     }
 
     #[test]

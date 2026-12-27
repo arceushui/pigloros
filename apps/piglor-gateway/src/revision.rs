@@ -1071,19 +1071,13 @@ async fn create_under<F: GatewayRevisionFamilyV1>(
         .map_or_else(RevisionFailureV1::into_response, committed::<F>)
 }
 
-/// The answer to `actor`'s read of one revision state.
-fn read_answer<F: GatewayRevisionFamilyV1>(
-    state: Option<GatewayRevisionStateV1>,
-    actor: EntityId,
-) -> Response {
+/// The answer to a read of one revision state, as it was loaded for its
+/// reader.
+fn read_answer<F: GatewayRevisionFamilyV1>(state: Option<GatewayRevisionStateV1>) -> Response {
     match state {
-        Some(GatewayRevisionStateV1::Present(record)) if record.tombstone().subject() == actor => {
-            answer::<F>(StatusCode::OK, &record)
-        }
-        Some(GatewayRevisionStateV1::Erased(tombstone)) if tombstone.subject() == actor => {
-            deleted()
-        }
-        _ => not_found(),
+        Some(GatewayRevisionStateV1::Present(record)) => answer::<F>(StatusCode::OK, &record),
+        Some(GatewayRevisionStateV1::Erased(_)) => deleted(),
+        None => not_found(),
     }
 }
 
@@ -1116,9 +1110,7 @@ pub(crate) async fn read<F: GatewayRevisionFamilyV1, O: OperationSpecV1>(
         .gateway_revision(move |port| port.load_gateway_revision_of(key, actor))
         .await;
     drop(permit);
-    settled(loaded).map_or_else(RevisionFailureV1::into_response, |state| {
-        read_answer::<F>(state, actor)
-    })
+    settled(loaded).map_or_else(RevisionFailureV1::into_response, read_answer::<F>)
 }
 
 #[cfg(test)]
