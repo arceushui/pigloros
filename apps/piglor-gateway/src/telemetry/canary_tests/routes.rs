@@ -81,13 +81,14 @@ const OWNTRACKS_OWNER_KEY: [u8; 32] = [0x5B; 32];
 const WRONG_SECRET: [u8; 32] = [0xD9; 32];
 /// The location the accepted `OwnTracks` report carries.
 const LOCATION: [&str; 2] = ["48.8583701", "2.2944813"];
-/// The location the report under the wrong secret carries.
+/// The location the refused reports carry.
 const REFUSED_LOCATION: [&str; 2] = ["51.5007292", "-0.1246254"];
 /// The request lines of the refusals past validation.
-const REFUSALS: [&str; 5] = [
+const REFUSALS: [&str; 6] = [
     "route=/v1/scenario-rooms status=409 code=idempotency-conflict",
     "route=/v1/scenario-rooms/{room_id}/revisions status=409 code=append-conflict",
     "route=/v1/bridges/owntracks status=401 code=unauthenticated",
+    "route=/v1/bridges/owntracks status=403 code=unauthorized",
     "route=/v1/bridges/owntracks status=503 code=temporarily-unavailable",
     "route=/v1/timelines/{timeline_id}/signals status=503 code=temporarily-unavailable",
 ];
@@ -772,8 +773,9 @@ async fn reported(
     Ok(())
 }
 
-/// A location report, accepted and then refused as broken, under a wrong
-/// secret and by a closed store; returns the paired identifiers.
+/// A location report, refused without a consent, accepted, then refused as
+/// broken, under a wrong secret and by a closed store; returns the paired
+/// identifiers.
 async fn owntracks_canaries(telemetry: &TelemetryV1) -> TestResult<Vec<String>> {
     let mut material = b"pigloros/owntracks/verifier/v1\0".to_vec();
     material.extend_from_slice(&OWNTRACKS_HANDLE);
@@ -796,6 +798,17 @@ async fn owntracks_canaries(telemetry: &TelemetryV1) -> TestResult<Vec<String>> 
     let store = SqliteStore::open(&path)?;
     let mut gateway = Gateway::new_with_owntracks_ingress_for_test(store, OWNTRACKS_OWNER_KEY);
     gateway.telemetry = telemetry.clone();
+    let app = router_for_addr(
+        "127.0.0.1:0".parse()?,
+        AppState {
+            gateway: gateway.clone(),
+            ledger_view: LedgerView::default(),
+            ledger_write: LedgerWriteMode::Disabled,
+        },
+        &BTreeSet::new(),
+    );
+    let unconsented = report(REFUSED_LOCATION);
+    reported(&app, OWNTRACKS_SECRET, unconsented, StatusCode::FORBIDDEN).await?;
     let _token = gateway.record_grant_for_test(
         timeline,
         &ConsentGrantPolicyV1 {
@@ -810,15 +823,6 @@ async fn owntracks_canaries(telemetry: &TelemetryV1) -> TestResult<Vec<String>> 
             expiry_secs: 0,
             grant_seq: 1,
         },
-    );
-    let app = router_for_addr(
-        "127.0.0.1:0".parse()?,
-        AppState {
-            gateway: gateway.clone(),
-            ledger_view: LedgerView::default(),
-            ledger_write: LedgerWriteMode::Disabled,
-        },
-        &BTreeSet::new(),
     );
     let before = commits(&gateway);
     reported(&app, OWNTRACKS_SECRET, report(LOCATION), StatusCode::OK).await?;
