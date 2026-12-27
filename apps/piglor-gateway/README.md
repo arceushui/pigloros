@@ -470,6 +470,7 @@ it nothing is registered. The operator turns it on for preliminary and measureme
 off again afterwards, and leaves it on only once the release is activated. To turn it on, add the
 option to the `ExecStart` of a drop-in for the serve unit; a host with the
 [Local erasure drop-in](#serving-with-the-local-erasure-authority) adds it to that command.
+`--owner-store` refuses the option.
 
 The option grants nothing by itself. At start, `serve` registers only where the mode's `live-*`
 profile is installed, which needs a release table that holds it and a current TPS1 under the
@@ -484,10 +485,12 @@ everything else is served as before, and standard error says whether registratio
 whether a World catalogue is composed, with the cause. An Air-Gapped Gateway registers nothing yet,
 because no startup check verifies the bundle closure its live profile needs.
 
-Each fresh Decision Preview still reads the current TPS1, so revoking the live profile stops
-previews without a restart. A simulated action does not read it: after a revocation the World
-catalogue serves actions on already committed previews until the next restart. `--owner-store`
-refuses the option.
+Each fresh Decision Preview still reads the current TPS1, so any refusal of the live row stops
+previews without a restart.
+
+Neither action route reads it. After any refusal of the live row (a revocation, an expired TPS1, an
+unreadable trust state or another), `submitAction` and `submitSimulatedAction` on already committed
+previews keep serving until the next restart.
 
 #### First provisioning
 

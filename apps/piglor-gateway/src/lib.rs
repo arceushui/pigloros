@@ -2878,8 +2878,11 @@ impl Gateway {
     /// The bound execution mode `mode` selects the registration profile and
     /// enters every admission's execution-profile security revision.
     ///
-    /// A refused registration leaves the action registry empty and
-    /// [`Self::registration_active`] false; it does not fail the composition.
+    /// The reviewed Gateway entry registers only where `registration` allows
+    /// it. This composition installs no execution profile, so the host table
+    /// alone then decides. A refused registration leaves the action registry
+    /// empty and [`Self::registration_active`] false; it does not fail the
+    /// composition.
     ///
     /// # Errors
     /// Returns [`CoreError::ModeBindingStale`] when the host's store is not
@@ -2891,6 +2894,7 @@ impl Gateway {
         bodies: impl IntoIterator<Item = EntityId>,
         authorization: GatewayAuthorization,
         mode: &mode_profile::GatewayModeBindingV1,
+        registration: PositiveRegistrationV1,
     ) -> Result<Self, GatewayError> {
         let gate = host.containment_gate();
         let empty_gate = Arc::clone(&gate);
@@ -2898,7 +2902,8 @@ impl Gateway {
             Ok(gateway_empty_action_registry(consent_authority, empty_gate))
         })
         .map(|gateway| {
-            gateway.with_launch_registration(Ok(()), bodies, mode.registration_profile_id(), gate)
+            let permit = registration.permit();
+            gateway.with_launch_registration(permit, bodies, mode.registration_profile_id(), gate)
         })
     }
 
@@ -4891,11 +4896,13 @@ mod tests {
                 [EntityId::new()],
                 crate::authorization::test_sourced_authorization_for(EntityId::new()),
                 &binding,
+                crate::PositiveRegistrationV1::Allowed,
             )
             .test_ok();
             assert!(!gateway.registration_active());
             assert!(gateway.action_registry.composition().plugins.is_empty());
             gateway.shutdown().await.test_ok();
+            drop(gateway);
         }
     }
 
@@ -5056,6 +5063,7 @@ mod tests {
                 [EntityId::new()],
                 authorization,
                 binding,
+                crate::PositiveRegistrationV1::Refused,
             )
         };
         assert!(matches!(
@@ -5125,6 +5133,7 @@ mod tests {
                 std::iter::empty(),
                 crate::authorization::test_authorization_for(EntityId::new()),
                 &binding,
+                crate::PositiveRegistrationV1::Refused,
             ),
             Err(GatewayError::Store(CoreError::Storage(_)))
         ));

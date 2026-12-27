@@ -27,6 +27,16 @@ pub enum PositiveRegistrationV1 {
     Allowed,
 }
 
+impl PositiveRegistrationV1 {
+    /// The refusal this option itself holds, before any other check.
+    pub(crate) const fn permit(self) -> Result<(), RegistrationInactiveV1> {
+        match self {
+            Self::Refused => Err(RegistrationInactiveV1::NotAllowed),
+            Self::Allowed => Ok(()),
+        }
+    }
+}
+
 /// Why registration is not active.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum RegistrationInactiveV1 {
@@ -100,13 +110,12 @@ fn registration_permit(
     installed: Option<&dyn InstalledProfilesV1>,
     profile_id: &str,
 ) -> Result<(), RegistrationInactiveV1> {
-    match registration {
-        PositiveRegistrationV1::Refused => Err(RegistrationInactiveV1::NotAllowed),
-        PositiveRegistrationV1::Allowed => installed
+    registration.permit().and_then(|()| {
+        installed
             .and_then(|profiles| profiles.installed_epf1(profile_id))
             .map(drop)
-            .ok_or_else(|| RegistrationInactiveV1::LiveProfileNotInstalled(profile_id.to_owned())),
-    }
+            .ok_or_else(|| RegistrationInactiveV1::LiveProfileNotInstalled(profile_id.to_owned()))
+    })
 }
 
 impl Gateway {
@@ -208,6 +217,8 @@ impl Gateway {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+// Public so the Fork-admission composition test shares its fixtures.
+#[cfg(target_os = "linux")]
+#[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod tests;
+pub mod tests;

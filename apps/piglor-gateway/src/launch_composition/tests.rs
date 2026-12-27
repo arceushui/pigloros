@@ -3,8 +3,10 @@
 
 use axum::{http::StatusCode, Router};
 use piglor_ledger::LedgerView;
+use pos_core::world_bodies_timeline;
 use pos_runtime::{ErasureCoordinatorCompositionV1, ErasureExecutionHostV1, PreviewRequestV1};
 use pos_store::StoreConfig;
+use serde_json::json;
 
 use super::*;
 use crate::{
@@ -14,16 +16,19 @@ use crate::{
         Change, Deployment, Row, LOCAL,
     },
     local_principal::{local_gateway_over, local_gateway_serving, local_gateway_with_catalogue},
-    mode_profile::{test_attach_host, test_binding, GatewayModeProfileIdV1},
+    mode_profile::{test_attach_host, test_binding, test_bound_host, GatewayModeProfileIdV1},
     router,
-    simulated_action::test_seam::SeamActionCatalogueV1,
+    simulated_action::test_seam::{SeamActionCatalogueV1, UnboundActionCatalogueV1},
     startup::{open_recovered_erasure_host, GatewayHostStoreV1},
-    AppState, LedgerWriteMode,
+    world_bodies::provision_world_bodies_on_host,
+    AppState, LedgerWriteMode, EVENT_TYPE_ACTION,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const LIVE: &str = "live-local-v1";
+
+const BODY: &str = "01JC0GATEWAYW90B0DY0000001";
 
 const REGISTERED: &str = "piglor-gateway: registration is active\n\
     piglor-gateway: the World catalogue is composed\n";
@@ -40,6 +45,41 @@ fn report_of(gateway: &Gateway) -> TestResult<String> {
     let mut log = Vec::new();
     gateway.report_composition(&mut log);
     Ok(String::from_utf8(log)?)
+}
+
+/// Record one world body in the bound store `host` owns.
+pub(crate) fn provision_body(host: &mut ErasureExecutionHostV1) -> io::Result<()> {
+    let document = format!("schema_version = 1\nbodies = [\"{BODY}\"]");
+    provision_world_bodies_on_host(host, &document)
+}
+
+/// Both registries the composition configured approve a move of the body
+/// [`provision_body`] records.
+pub(crate) fn assert_body_accepted(gateway: &Gateway) -> Result<(), String> {
+    let actor = EntityId::new();
+    let payload = json!({
+        "actor_entity_id": actor.to_string(),
+        "body_entity_id": BODY,
+        "action_kind": "impulse",
+        "params": [0.5, 0.25],
+        "action_scope": 0,
+        "catalogue_version": 1,
+        "tick": 1,
+    });
+    let proposal =
+        crate::build_proposed_action(actor, EVENT_TYPE_ACTION, &payload, "world.action.v1.submit")
+            .map_err(|error| format!("{error:?}"))?;
+    let world = gateway
+        .simulated_actions
+        .registry
+        .as_ref()
+        .map_err(ToString::to_string)?;
+    for registry in [&gateway.action_registry, world] {
+        registry
+            .submit_action(world_bodies_timeline(), &proposal)
+            .map_err(|error| format!("{error:?}"))?;
+    }
+    Ok(())
 }
 
 /// The host table holds the live EPF1 of `deployment` on this thread.
@@ -116,9 +156,9 @@ async fn live_preview(
         profile_id: LIVE.to_owned(),
         ..request.clone()
     };
-    Ok(gateway
-        .create_decision_preview(permit(gateway).await?, key, request)
-        .await
+    let permit = permit(gateway).await?;
+    let answered = gateway.create_decision_preview(permit, key, request).await;
+    Ok(answered
         .map(|receipt| receipt.claim.profile_digest)
         .map_err(|error| format!("{error:?}")))
 }
@@ -151,6 +191,7 @@ async fn without_the_start_option_nothing_is_registered() -> TestResult {
         incompatible()
     );
     gateway.shutdown().await?;
+    drop(gateway);
     Ok(())
 }
 
@@ -158,6 +199,7 @@ async fn without_the_start_option_nothing_is_registered() -> TestResult {
 async fn the_option_registers_the_launch_composition_over_an_installed_live_row() -> TestResult {
     let deployment = Deployment::provisioned(LOCAL)?;
     let (directory, request) = provisioned().await?;
+    provision_body(&mut reopened(&directory)?)?;
     install_host_epf1(&deployment);
     let gateway = composed(
         &directory,
@@ -168,6 +210,7 @@ async fn the_option_registers_the_launch_composition_over_an_installed_live_row(
     assert!(gateway.registration_active());
     assert!(gateway.world_composed());
     assert_eq!(report_of(&gateway)?, REGISTERED);
+    assert_body_accepted(&gateway)?;
 
     let rows = gateway.action_registry.plugin_ownership_rows();
     assert_eq!(rows.len(), 1);
@@ -192,6 +235,7 @@ async fn the_option_registers_the_launch_composition_over_an_installed_live_row(
         Ok(deployment.digest(Row::LiveLocal))
     );
     gateway.shutdown().await?;
+    drop(gateway);
     Ok(())
 }
 
@@ -220,6 +264,7 @@ async fn the_option_registers_nothing_without_an_installed_live_row() -> TestRes
             incompatible()
         );
         gateway.shutdown().await?;
+        drop(gateway);
     }
     Ok(())
 }
@@ -252,6 +297,7 @@ async fn a_refused_registration_leaves_the_gateway_serving() -> TestResult {
         incompatible()
     );
     gateway.shutdown().await?;
+    drop(gateway);
     Ok(())
 }
 
@@ -291,6 +337,67 @@ async fn a_successor_trust_policy_stops_live_previews_without_a_restart() -> Tes
         // The composition's result is not read again.
         assert!(gateway.registration_active());
         gateway.shutdown().await?;
+        drop(gateway);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_expired_trust_policy_stops_live_previews_without_a_restart() -> TestResult {
+    // The operator command refuses an expired successor, so the state it
+    // would leave is written directly; a current one proves the write.
+    for (through, expired) in [
+        ("9999-12-31T23:59:59Z", false),
+        ("2000-01-01T00:00:00Z", true),
+    ] {
+        let deployment = Deployment::provisioned(LOCAL)?;
+        let (directory, request) = provisioned().await?;
+        install_host_epf1(&deployment);
+        let gateway = composed(
+            &directory,
+            PositiveRegistrationV1::Allowed,
+            &deployment,
+            &Row::ALL,
+        )?;
+        let digest = deployment.digest(Row::LiveLocal);
+        assert_eq!(live_preview(&gateway, "k-1", &request).await?, Ok(digest));
+        deployment.store_successor_valid_through(through)?;
+        let after = if expired { incompatible() } else { Ok(digest) };
+        assert_eq!(live_preview(&gateway, "k-2", &request).await?, after);
+        gateway.shutdown().await?;
+        drop(gateway);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_library_constructor_registers_only_under_the_start_option() -> TestResult {
+    let deployment = Deployment::provisioned(LOCAL)?;
+    install_host_epf1(&deployment);
+    for (registration, active) in [
+        (PositiveRegistrationV1::Refused, false),
+        (PositiveRegistrationV1::Allowed, true),
+    ] {
+        let mut host = ErasureExecutionHostV1::open_verified_empty(
+            StoreConfig::Memory,
+            pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
+        )
+        .map_err(|error| format!("{error:?}"))?;
+        let binding = test_bound_host(&mut host, GatewayModeProfileIdV1::Local);
+        let gateway = Gateway::new_with_erasure_host_and_authorization(
+            host,
+            [EntityId::new()],
+            crate::authorization::test_sourced_authorization_for(EntityId::new()),
+            &binding,
+            registration,
+        )?;
+        assert_eq!(gateway.registration_active(), active);
+        assert_eq!(
+            gateway.action_registry.composition().plugins.len(),
+            usize::from(active)
+        );
+        gateway.shutdown().await?;
+        drop(gateway);
     }
     Ok(())
 }
@@ -337,7 +444,7 @@ async fn a_world_catalogue_never_changes_registration_active() -> TestResult {
         Ok(()),
         std::iter::repeat(EntityId::new()),
         LIVE,
-        gate,
+        Arc::clone(&gate),
     );
     assert!(!unresolved.registration_active());
     let report = report_of(&unresolved)?;
@@ -347,6 +454,25 @@ async fn a_world_catalogue_never_changes_registration_active() -> TestResult {
     );
     drop(unresolved);
     release.shutdown().await?;
+    drop(release);
+
+    // A catalogue that fails leaves an active registration active.
+    let active = composed(
+        &directory,
+        PositiveRegistrationV1::Allowed,
+        &deployment,
+        &Row::ALL,
+    )?;
+    assert!(active.registration_active());
+    assert!(active.world_composed());
+    let unbound = active
+        .clone()
+        .with_simulated_actions(&UnboundActionCatalogueV1, LIVE, &[], gate);
+    assert!(unbound.registration_active());
+    assert!(!unbound.world_composed());
+    drop(unbound);
+    active.shutdown().await?;
+    drop(active);
     Ok(())
 }
 

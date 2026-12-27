@@ -1893,6 +1893,7 @@ pub mod tests {
         );
         let tuples = deployment.tuples(&Row::ALL);
         let (world, _) = provisioned_world(&[])?;
+        crate::launch_composition::tests::provision_body(&mut open_closed_host(&world)?)?;
         let host = crate::mode_profile::test_attach_host(open_closed_host(&world)?, &test_mode());
         let install = |gateway: Gateway| {
             gateway.with_table_profiles(&tuples, &deployment.path(), LOCAL, None)
@@ -1906,8 +1907,46 @@ pub mod tests {
         )?;
         assert!(gateway.registration_active());
         assert!(gateway.world_composed());
+        crate::launch_composition::tests::assert_body_accepted(&gateway)?;
         drop(coordinator);
         gateway.shutdown().await?;
+        drop(gateway);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_an_allowed_registration_reads_the_recorded_world_bodies() -> TestResult {
+        let (world, _) = provisioned_world(&[])?;
+        crate::world_bodies::tests::append_raw(
+            world.path()?,
+            1,
+            (
+                crate::world_bodies::WORLD_BODIES_EVENT_TYPE_V1,
+                b"no record",
+            ),
+        );
+        let open = |registration| -> TestResult<_> {
+            let host =
+                crate::mode_profile::test_attach_host(open_closed_host(&world)?, &test_mode());
+            Ok(open_with_credentials(
+                host,
+                current_peer_managed()?,
+                None,
+                &test_mode(),
+                (registration, |gateway: Gateway| gateway),
+            ))
+        };
+        let refusal = open(PositiveRegistrationV1::Allowed)?
+            .err()
+            .map(|error| error.to_string());
+        assert_eq!(
+            refusal,
+            Some(crate::world_bodies::WorldBodiesErrorV1::Record.to_string())
+        );
+        let (gateway, coordinator) = open(PositiveRegistrationV1::Refused)??;
+        drop(coordinator);
+        gateway.shutdown().await?;
+        drop(gateway);
         Ok(())
     }
 

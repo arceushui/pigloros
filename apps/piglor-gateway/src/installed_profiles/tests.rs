@@ -246,6 +246,28 @@ impl Deployment {
         Ok(())
     }
 
+    /// Store one signed successor valid through `through`, past the check
+    /// `advance_explicit` makes of it.
+    pub(crate) fn store_successor_valid_through(&self, through: &str) -> TestResult {
+        let mut successor = self.snapshot.clone();
+        successor.epoch = 2;
+        successor.previous_snapshot_digest = Some(self.genesis_digest);
+        through.clone_into(&mut successor.offline_valid_through);
+        let bytes = signed(successor)?;
+        let digest = blake3::hash(&bytes);
+        let connection = rusqlite::Connection::open(self.path())?;
+        connection.execute(
+            "UPDATE deployment_trust_state SET epoch = 2, full_digest = ?1, exact_bytes = ?2",
+            rusqlite::params![digest.as_bytes().as_slice(), bytes],
+        )?;
+        connection.execute(
+            "INSERT INTO deployment_trust_audit(action, epoch, full_digest)
+             VALUES ('operator-successor', 2, ?1)",
+            rusqlite::params![digest.as_bytes().as_slice()],
+        )?;
+        Ok(())
+    }
+
     /// The stored epoch, clock mark and audit length.
     fn state(&self) -> TestResult<(i64, i64, i64)> {
         Ok(rusqlite::Connection::open(self.path())?.query_row(

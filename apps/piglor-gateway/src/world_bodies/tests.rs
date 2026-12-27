@@ -154,7 +154,7 @@ fn open_timeline(path: &str) {
 
 /// Append `count` Events of `event_type` with `payload` to the Timeline,
 /// opening it first.
-fn append_raw(path: &str, count: usize, (event_type, payload): (&str, &[u8])) {
+pub(crate) fn append_raw(path: &str, count: usize, (event_type, payload): (&str, &[u8])) {
     open_timeline(path);
     let timeline = world_bodies_timeline();
     let draft = EventDraft::new(

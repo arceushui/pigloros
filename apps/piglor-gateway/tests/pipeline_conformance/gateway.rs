@@ -10,7 +10,7 @@ use std::sync::Arc;
 use piglor_gateway::{
     Gateway, GatewayAuthenticationAdapter, GatewayAuthenticationError,
     GatewayAuthenticationRequest, GatewayAuthorization, GatewayAuthorizationRequest, GatewayError,
-    HumanActionRequest, LocalAuthenticationAdapter,
+    HumanActionRequest, LocalAuthenticationAdapter, PositiveRegistrationV1,
 };
 use pos_core::{
     AssuranceLevelV1, AuthenticatedPrincipalDraftV1, AuthenticatedPrincipalResultV1,
@@ -225,6 +225,7 @@ async fn composition(composed: Result<Gateway, GatewayError>) -> String {
                 "fails-closed"
             };
             gateway.shutdown().await.test_ok();
+            drop(gateway);
             outcome.to_owned()
         }
         Err(error) => error.to_string(),
@@ -277,6 +278,7 @@ pub fn first_party_has_no_privileged_route() -> Capture {
                         [body],
                         authorization(&pinned, local, true),
                         &mode,
+                        PositiveRegistrationV1::Allowed,
                     )
                 })
                 .await,
