@@ -3377,11 +3377,14 @@ mod tests {
                 .map_err(|error| -> Box<dyn std::error::Error + Send + Sync> { Box::new(error) })
         });
         started_rx.await?;
+        let mut lines = crate::telemetry::tests::capture(&served.gateway.telemetry);
         tokio::time::timeout(
             crate::executor::SHUTDOWN_DEADLINE + Duration::from_secs(10),
             served.gateway.shutdown(),
         )
         .await??;
+        let line = "piglor-gateway v=1 event=task task=shutdown state=failed count=0\n";
+        assert_eq!(lines.take(), [line]);
         hung.abort();
         drop(served);
         Ok(())

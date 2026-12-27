@@ -30,9 +30,9 @@ pub use holder::{
     ResidentCopiedV1, ResidentCopyJobV1, ResidentCopyOutcomeV1, ResidentFinishedRestoreV1,
     ResidentFinishedV1, ResidentKeyConfigV1, ResidentKeyHolder, ResidentLentKeys,
     ResidentLookJobV1, ResidentLookV1, ResidentNewFileV1, ResidentNotOursHoldV1,
-    ResidentPlaceJobV1, ResidentPlaceSetUpV1, ResidentReceiptStateV1, ResidentRestoreCheckV1,
-    ResidentRestoreNoteV1, ResidentRestoreV1, ResidentRestoredV1, ResidentStartDoneV1,
-    ResidentStartedAgainV1, ResidentStatusV1,
+    ResidentPlaceJobV1, ResidentPlaceMountV1, ResidentPlaceSetUpV1, ResidentReceiptStateV1,
+    ResidentRestoreCheckV1, ResidentRestoreNoteV1, ResidentRestoreV1, ResidentRestoredV1,
+    ResidentStartDoneV1, ResidentStartedAgainV1, ResidentStatusV1,
 };
 pub use start::{
     check_start, log_for_new_file, resident_start_query, ResidentFileStateV1,

@@ -9,7 +9,6 @@
 use std::{
     convert::Infallible,
     future::Future,
-    io::{self, Write as _},
     num::NonZeroU64,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -46,6 +45,7 @@ use crate::{
     },
     local_erasure_composition::LocalErasureStartV1,
     mode_profile::{GatewayModeBindingV1, GatewayModeStaleSignalV1},
+    telemetry::{TaskStateV1, TaskV1, TelemetryV1},
     Gateway, GatewayAuthorization,
 };
 
@@ -541,6 +541,27 @@ impl WorkerV1 {
 
 impl PassesV1 for WorkerV1 {
     async fn pass(&mut self) -> PassV1 {
+        let pass = self.claims_pass().await;
+        let state = task_state(pass);
+        self.gateway
+            .telemetry
+            .task(TaskV1::CounterfactualWorker, state, 0);
+        pass
+    }
+}
+
+/// The worker's state after `pass`.
+const fn task_state(pass: PassV1) -> TaskStateV1 {
+    match pass {
+        PassV1::Settled => TaskStateV1::Ok,
+        PassV1::Pending => TaskStateV1::Deferred,
+        PassV1::Stopped => TaskStateV1::Stopped,
+    }
+}
+
+impl WorkerV1 {
+    /// Run every open claim the requests Timeline holds.
+    async fn claims_pass(&mut self) -> PassV1 {
         if !self.gateway.store.is_ready() {
             return PassV1::Stopped;
         }
@@ -564,19 +585,17 @@ impl PassesV1 for WorkerV1 {
 /// The running counterfactual worker.
 pub struct CounterfactualWorkerTaskV1 {
     task: JoinHandle<()>,
+    telemetry: TelemetryV1,
 }
 
 impl CounterfactualWorkerTaskV1 {
-    /// Stop the worker before the executor drains, and report on standard
-    /// error whether it had panicked. A store command already running ends on
-    /// its own.
+    /// Stop the worker before the executor drains, and log whether it had
+    /// panicked. A store command already running ends on its own.
     pub async fn stop(self) {
         self.task.abort();
-        let panicked = self.task.await.is_err_and(|error| error.is_panic());
-        drop(writeln!(
-            io::stderr().lock(),
-            "piglor-gateway counterfactual worker stopped (panicked: {panicked})"
-        ));
+        let ended = self.task.await;
+        self.telemetry
+            .task_ended(TaskV1::CounterfactualWorker, &ended);
     }
 }
 
@@ -615,6 +634,7 @@ pub(crate) async fn start(
     let wake = Arc::clone(&gateway.counterfactual.wake);
     Ok(CounterfactualWorkerTaskV1 {
         task: tokio::spawn(drive(worker, wake)),
+        telemetry: gateway.telemetry.clone(),
     })
 }
 

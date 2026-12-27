@@ -1070,7 +1070,8 @@ jobs:
           test -s "${RUNNER_TEMP}/owner-bridge-windows-cov-ignore.txt"
 
   # Real systemd hands credentials to a unit in shapes no unit test can create,
-  # so the built binary is run under it as a non-root user and as root.
+  # so the built binary is run under it as a non-root user and as root, and the
+  # resident key script runs its units.
   credential-custody:
     name: credential-custody
     needs: *preflight-stage-needs
@@ -1092,6 +1093,13 @@ jobs:
         run: cargo build -p piglor-gateway --locked
       - name: Load credentials through systemd as a non-root user and as root
         run: scripts/check_credential_custody_systemd.sh target/debug/piglor-gateway
+      # The example seals the copy that the running Gateway will write.
+      - name: Build the drill's sealer of key file copies
+        run: cargo build -p pos-resident-keys --locked --example resident_drill_copy
+      - name: Run the resident key script and its units under systemd
+        run: >
+          scripts/check_resident_keys_systemd.py target/debug/piglor-gateway
+          target/debug/examples/resident_drill_copy
       - name: Refuse a release build of the hand-built credential feature
         run: |
           set -euo pipefail
