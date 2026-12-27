@@ -364,7 +364,7 @@ fn offline_arguments_are_checked_before_anything_is_touched() -> TestResult {
     );
     assert_eq!(
         parse(&["status"])?,
-        ResidentKeyCommandV1::Stopped(ResidentStoppedCommandV1::Status)
+        ResidentKeyCommandV1::Host(ResidentStoppedCommandV1::Status)
     );
     Ok(())
 }

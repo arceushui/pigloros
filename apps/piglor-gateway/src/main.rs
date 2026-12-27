@@ -336,18 +336,18 @@ fn run_resident_keys(
     credential_directory: Option<OsString>,
 ) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
     let command = ResidentKeyCommandV1::parse(arguments)?;
-    run_stopped_or_offline_command(&command, credential_directory)
+    run_resident_key_command(&command, credential_directory)
 }
 
 /// A command of a host runs under its own systemd unit, against the fixed
 /// paths; a command of an offline machine runs on the terminal.
 #[cfg(target_os = "linux")]
-fn run_stopped_or_offline_command(
+fn run_resident_key_command(
     command: &ResidentKeyCommandV1,
     credential_directory: Option<OsString>,
 ) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
     match command {
-        ResidentKeyCommandV1::Stopped(command) => {
+        ResidentKeyCommandV1::Host(command) => {
             run_resident_keys_on_host(command, credential_directory)
         }
         ResidentKeyCommandV1::Offline(command) => {

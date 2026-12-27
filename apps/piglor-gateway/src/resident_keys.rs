@@ -408,7 +408,7 @@ impl ResidentOfflineCommandV1 {
 /// One parsed command.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ResidentKeyCommandV1 {
-    Stopped(ResidentStoppedCommandV1),
+    Host(ResidentStoppedCommandV1),
     Offline(ResidentOfflineCommandV1),
 }
 
@@ -434,7 +434,7 @@ impl ResidentKeyCommandV1 {
                         .map_err(|_| ResidentCommandErrorV1::CheckingKeyText)?,
                 }))
             }
-            _ => ResidentStoppedCommandV1::parse(arguments).map(Self::Stopped),
+            _ => ResidentStoppedCommandV1::parse(arguments).map(Self::Host),
         }
     }
 }
