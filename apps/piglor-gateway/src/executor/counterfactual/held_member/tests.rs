@@ -142,15 +142,56 @@ fn frontier_of(cut: [u8; 32]) -> Vec<u8> {
     frontier_frame(&fields, 0)
 }
 
+/// The `RCF1` values a resumed rebuild reads.
+pub struct Admitted {
+    pub plan: [u8; 32],
+    pub cut: [u8; 32],
+    pub suffix_end_tick: u64,
+    pub provenance: [u8; 32],
+}
+
+/// The admission provenance digest of a claim member, built by hand.
+#[must_use]
+pub fn admission_provenance(claim_event_id: Ulid, member: u8) -> [u8; 32] {
+    let material = [claim_event_id.to_bytes().as_slice(), &[member]].concat();
+    let domain = "PiglorOS Gateway CounterfactualAdmissionProvenance v1";
+    blake3::derive_key(domain, &material)
+}
+
+/// The fields of the `RCF1` that binds `admitted`, with empty lists.
+#[must_use]
+pub fn rcf1_fields(admitted: &Admitted) -> Vec<Vec<u8>> {
+    vec![
+        id_field([1; 16]),
+        hash_field(Hash::from_bytes(admitted.plan)),
+        hash_field(Hash::from_bytes(admitted.cut)),
+        hash_field(hash(3)),
+        vec![0x80],
+        vec![0x80],
+        vec![0x80],
+        uint(0),
+        uint(0),
+        uint(0),
+        vec![0x80],
+        uint(admitted.suffix_end_tick),
+        hash_field(hash(8)),
+        hash_field(Hash::from_bytes(admitted.provenance)),
+    ]
+}
+
 /// The invalidation that commits generation 1 of `child`.
 #[must_use]
 pub fn invalidation(child: TimelineId) -> CounterfactualInvalidationCommandV1 {
-    let frontier = must(RecomputationFrontierBytesV1::try_from_canonical(
-        frontier_bytes(),
-    ));
+    invalidation_of(child, frontier_bytes())
+}
+
+/// The first generation of `child` under the `RCF1` frame `bytes`.
+#[must_use]
+pub fn invalidation_of(child: TimelineId, bytes: Vec<u8>) -> CounterfactualInvalidationCommandV1 {
+    let frontier = must(RecomputationFrontierBytesV1::try_from_canonical(bytes));
     let fields = [
         id_field([1; 16]),
-        hash_field(hash(5)),
+        hash_field(frontier.plan_digest()),
         id_field(child.inner().to_bytes()),
         uint(0),
         uint(1),
@@ -282,6 +323,14 @@ fn assert_each_stage(mut fixture: Fixture) {
 #[test]
 fn a_member_is_read_at_each_stage() {
     assert_each_stage(Fixture::new());
+}
+
+#[test]
+fn a_lost_receipt_record_answers_none_and_a_failed_read_does_not() {
+    let lost = kept_receipt(Err(CounterfactualStoreErrorV1::CorruptState));
+    assert_eq!(lost, Ok(None));
+    let failed = CounterfactualStoreErrorV1::StorageFailure;
+    assert_eq!(kept_receipt(Err(failed)), Err(failed));
 }
 
 #[test]

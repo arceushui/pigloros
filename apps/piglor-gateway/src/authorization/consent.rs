@@ -22,7 +22,7 @@ use pos_core::{
     Seq, TimelineId,
 };
 
-use super::{GatewayAuthorizationRequest, GatewayOperationV1};
+use super::{GatewayAuthorization, GatewayAuthorizationRequest, GatewayOperationV1};
 
 /// The revocation of one consent: the `consent.revoked.v1` Event, its fence
 /// and the revocation key the host recorded with it.
@@ -217,6 +217,20 @@ impl GatewayConsentsV1 {
             .map(ConsentGrantRefV1::binding_digest)
     }
 
+    /// The ID of the recorded reference of the consent `consent_ref` names.
+    fn reference_id(&self, consent_ref: EventId) -> Option<Hash> {
+        let granted = self
+            .disclosed
+            .iter()
+            .find(|consent| consent.consent_ref == consent_ref);
+        granted.and_then(|consent| {
+            self.references
+                .iter()
+                .find(|reference| reference.grant_position() == consent.grant_seq)
+                .map(ConsentGrantRefV1::consent_id)
+        })
+    }
+
     /// The recorded consent references whose IDs are in `referenced`.
     fn referenced(&self, referenced: &[Hash]) -> Vec<ConsentGrantRefV1> {
         self.references
@@ -271,6 +285,27 @@ impl GatewayConsentedAuthorityV1 {
         self.consents.as_ref()
     }
 
+    /// The revocation epoch of the chain whose grant references the consent
+    /// `consent_ref` names; `None` when the pin holds no such chain.
+    ///
+    /// The chain is found by that reference, never by its place in the list.
+    fn revocation_epoch_of(&self, consent_ref: EventId) -> Option<u64> {
+        let consents = self.consents.as_ref();
+        let referenced = consents.and_then(|consents| consents.reference_id(consent_ref));
+        referenced.and_then(|consent| {
+            self.views
+                .iter()
+                .find(|view| {
+                    view.authority()
+                        .chain()
+                        .grants()
+                        .last()
+                        .is_some_and(|leaf| leaf.consent_references().contains(&consent))
+                })
+                .map(|view| view.authority().revocation_epoch())
+        })
+    }
+
     /// The summed head positions of the consent-bound chains.
     pub(crate) fn head_position(&self) -> u64 {
         self.views
@@ -323,6 +358,18 @@ impl GatewayConsentedAuthorityV1 {
             request.consent = ConsentEvidenceV1::Resolved { grants: referenced };
         }
         request
+    }
+}
+
+impl GatewayAuthorization {
+    /// The pinned revocation epoch of the chain of the consent `consent_ref`
+    /// names.
+    pub(crate) fn consent_revocation_epoch(&self, consent_ref: EventId) -> Option<u64> {
+        let pinned = self.pinned();
+        pinned
+            .consented
+            .as_ref()
+            .and_then(|consented| consented.revocation_epoch_of(consent_ref))
     }
 }
 
