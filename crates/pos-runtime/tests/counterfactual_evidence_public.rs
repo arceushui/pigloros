@@ -35,6 +35,7 @@ use pos_core::{
     RecordedDependencyClassV1, RecordedNodeOriginV1, RecordedSetCountsV1, RegisteredArtifactV1,
     ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, Seq, SeqRange, TickDependencyRecordV1,
     Timeline, TimelineId, TimelineMeta, FACTUAL_STEP_SCHEMA_ID_V1, MAX_DEPENDENCY_PAGE_ROWS_V1,
+    MAX_PIPELINE_DRAFTS_PER_BATCH,
 };
 use pos_runtime::counterfactual::coordinator::{
     CounterfactualAdmissionErrorV1, CounterfactualAdmissionRequestV1, CounterfactualCoordinatorV1,
@@ -438,35 +439,50 @@ fn sealed_plan(ticks: u64, interventions: Vec<InterventionV1>) -> TestResult<Cou
     Ok(plan)
 }
 
-/// A committed factual Tick of one node that stands for the root's one Event.
-/// Its schema is one `signal` subscribes to, so `signal` may name it.
-fn seeded_tick() -> TestResult<SeededFactualTickV1> {
+/// A committed factual Tick over the root's first `last` Events, with one node
+/// for each `bound` Event. Their schema is one `signal` subscribes to.
+fn recorded_tick(
+    last: u64,
+    bound: &[(u64, RecordedDependencyClassV1, [u8; 32])],
+) -> TestResult<SeededFactualTickV1> {
     let tick = FIRST_TICK - 1;
-    let step = DependencyNodeRecordV1::try_new(
-        DependencyNodeCoordinateV1::try_new(
-            tick,
-            0,
-            "factual".to_owned(),
-            0,
-            factual_event_schema_id(ECHO_TYPE),
-            Hash::from_bytes(PREFIX_NODE),
-        )?,
-        RecordedDependencyClassV1::EndogenousRecomputed,
-        RecordedNodeOriginV1::Committed,
-        Vec::new(),
-        Hash::from_bytes([0x71; 32]),
-    )?;
+    let mut nodes = Vec::new();
+    for (ordinal, (_, class, digest)) in (0..).zip(bound) {
+        nodes.push(DependencyNodeRecordV1::try_new(
+            DependencyNodeCoordinateV1::try_new(
+                tick,
+                0,
+                "factual".to_owned(),
+                ordinal,
+                factual_event_schema_id(ECHO_TYPE),
+                Hash::from_bytes(*digest),
+            )?,
+            *class,
+            RecordedNodeOriginV1::Committed,
+            Vec::new(),
+            Hash::from_bytes([0x71; 32]),
+        )?);
+    }
     Ok(SeededFactualTickV1 {
         record: TickDependencyRecordV1::try_new(
             tick,
             RecordedNodeOriginV1::Committed,
-            vec![step],
+            nodes,
             Vec::new(),
         )?,
         first_seq: Seq::from_u64(1),
-        last_seq: Seq::from_u64(1),
-        event_nodes: vec![(Seq::from_u64(1), Hash::from_bytes(PREFIX_NODE))],
+        last_seq: Seq::from_u64(last),
+        event_nodes: bound
+            .iter()
+            .map(|(seq, _, digest)| (Seq::from_u64(*seq), Hash::from_bytes(*digest)))
+            .collect(),
     })
+}
+
+/// The recorded Tick of one node that stands for the root's one Event.
+fn seeded_tick() -> TestResult<SeededFactualTickV1> {
+    let class = RecordedDependencyClassV1::EndogenousRecomputed;
+    recorded_tick(1, &[(1, class, PREFIX_NODE)])
 }
 
 struct ReadView<'a, B>(&'a B);
@@ -545,22 +561,27 @@ struct World<B> {
 }
 
 /// The root with its recorded Tick, the restored registry, and an empty Fork.
-fn forked<B: Backend>(registry: &mut PluginRegistry) -> TestResult<(B, Vec<Event>)> {
+fn forked<B: Backend>(
+    registry: &mut PluginRegistry,
+    recorded: SeededFactualTickV1,
+) -> TestResult<(B, Vec<Event>)> {
     let mut store = B::open()?;
     store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
     store.create_timeline_with_meta(TimelineMeta {
         id: root_id(),
         ..TimelineMeta::root("factual")
     })?;
-    let input = EventDraft::new(
-        entity(),
-        Kind::new("agent.probe.input"),
-        CanonicalBytes::from_static(b"input"),
-    );
-    store.append(root_id(), &[input])?;
-    store.seed_prefix(&[seeded_tick()?])?;
-    let cut = Seq::from_u64(1);
-    let prefix = store.read(root_id(), SeqRange::bounded(cut, cut))?;
+    let cut = recorded.last_seq;
+    for _ in 0..cut.as_u64() {
+        let input = EventDraft::new(
+            entity(),
+            Kind::new("agent.probe.input"),
+            CanonicalBytes::from_static(b"input"),
+        );
+        store.append(root_id(), &[input])?;
+    }
+    store.seed_prefix(&[recorded])?;
+    let prefix = store.read(root_id(), SeqRange::bounded(Seq::from_u64(1), cut))?;
     registry.restore_driver_state(&[TimelineHistorySegment::new(root_id(), cut)], &prefix)?;
     store.create_timeline_with_meta(TimelineMeta {
         id: fork_id(),
@@ -574,7 +595,7 @@ fn forked<B: Backend>(registry: &mut PluginRegistry) -> TestResult<(B, Vec<Event
 fn recomputed<B: Backend>(signal_outputs: u64, plan: CounterfactualPlanV1) -> TestResult<World<B>> {
     let extra = Arc::default();
     let registry = world_registry(signal_outputs, ECHO_TYPE, &extra)?;
-    recomputed_in(registry, &extra, plan)
+    recomputed_in(registry, &extra, plan, seeded_tick()?)
 }
 
 /// [`recomputed`] with an `echo` whose Events the public may not read.
@@ -582,21 +603,26 @@ fn recomputed_hidden<B: Backend>(plan: CounterfactualPlanV1) -> TestResult<World
     let extra = Arc::default();
     let registry =
         world_registry(2, HIDDEN_TYPE, &extra)?.with_consent_gate(Arc::new(AllowsEveryDraft));
-    recomputed_in(registry, &extra, plan)
+    recomputed_in(registry, &extra, plan, seeded_tick()?)
 }
 
 fn recomputed_in<B: Backend>(
     mut registry: PluginRegistry,
     extra: &Arc<OnceLock<Vec<Hash>>>,
-    plan: CounterfactualPlanV1,
+    mut plan: CounterfactualPlanV1,
+    recorded: SeededFactualTickV1,
 ) -> TestResult<World<B>> {
-    let (mut store, prefix) = forked::<B>(&mut registry)?;
+    let cut = recorded.last_seq;
+    plan.parent_cut_seq = cut.as_u64();
+    plan.plan_digest = plan.digest()?;
+    let bound: Vec<Hash> = recorded.event_nodes.iter().map(|(_, node)| *node).collect();
+    let (mut store, prefix) = forked::<B>(&mut registry, recorded)?;
     let values = Values::of(0..14);
     let mut stager = RegistryBackedStagerV1::new(
         &mut registry,
         fork_id(),
         fork_ancestry(&store, fork_id())?,
-        Seq::from_u64(1),
+        cut,
         prefix,
     );
     let at = (plan.first_tick, plan.parent_cut_seq);
@@ -615,7 +641,7 @@ fn recomputed_in<B: Backend>(
         .ok_or("echo recorded no step node")?
         .artifact_digest();
     extra
-        .set(vec![Hash::from_bytes(PREFIX_NODE), echo_step])
+        .set([bound, vec![echo_step]].concat())
         .map_err(|_| "the extra nodes were set twice")?;
     let declared = declare_generation(&mut stager, &values, &store, &plan, generation(), at)?;
     let derivation =
@@ -1026,6 +1052,48 @@ fn memory_a_prefix_node_is_listed_only_for_a_readable_event() -> TestResult {
 #[test]
 fn sqlite_a_prefix_node_is_listed_only_for_a_readable_event() -> TestResult {
     a_prefix_node_is_listed_only_for_a_readable_event::<SqliteStore>()
+}
+
+/// Named prefix Events are read page by page, past an Event no node stands
+/// for and past a page's end, and `other` inputs are listed by class.
+fn named_prefix_events_are_read_by_page<B: Backend>() -> TestResult {
+    let endogenous = RecordedDependencyClassV1::EndogenousRecomputed;
+    let frozen = RecordedDependencyClassV1::ExogenousFrozen;
+    let far = u64::try_from(MAX_PIPELINE_DRAFTS_PER_BATCH)? + 4;
+    let recorded = recorded_tick(
+        far,
+        &[
+            (1, endogenous, PREFIX_NODE),
+            (3, frozen, [2; 32]),
+            (far, endogenous, [3; 32]),
+        ],
+    )?;
+    let extra = Arc::default();
+    let registry = world_registry(2, ECHO_TYPE, &extra)?;
+    let interventions = vec![intervention(0, FIRST_TICK, 0, "signal")];
+    let plan = sealed_plan(2, interventions)?;
+    let world = recomputed_in::<B>(registry, &extra, plan, recorded)?;
+
+    let evidence = world.evidence()?;
+    let reaction = &evidence.reactions[3];
+    // The three prefix nodes and `echo`'s first step node.
+    let mut inputs = vec![other(frozen)];
+    inputs.extend(vec![other(endogenous); 3]);
+    inputs.extend(change_inputs(&world.plan.interventions, 1));
+    inputs.extend(event_inputs(&[world.suffix()?[2].0]));
+    assert_eq!(reaction.inputs_total, 6);
+    assert_eq!(reaction.inputs, inputs);
+    Ok(())
+}
+
+#[test]
+fn memory_named_prefix_events_are_read_by_page() -> TestResult {
+    named_prefix_events_are_read_by_page::<MemoryStore>()
+}
+
+#[test]
+fn sqlite_named_prefix_events_are_read_by_page() -> TestResult {
+    named_prefix_events_are_read_by_page::<SqliteStore>()
 }
 
 /// An Event appended after the last checkpoint belongs to no committed Tick.
