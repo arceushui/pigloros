@@ -385,7 +385,7 @@ async fn an_export_and_a_governed_operation_work_beside_fork_admission() -> Test
         pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
     )?;
     let driver = LocalErasureDriverTaskV1::spawn_every(&gateway, started, TICK);
-    {
+    let stopped = {
         let serving = Serving {
             app: router(state_of(&gateway)),
             gateway,
@@ -415,7 +415,8 @@ async fn an_export_and_a_governed_operation_work_beside_fork_admission() -> Test
 
         listener.stop().await?;
         serving.stop().await
-    }?;
+    };
+    stopped?;
     Ok(())
 }
 
@@ -440,7 +441,7 @@ async fn without_a_key_file_no_consent_is_recorded() -> TestResult {
         &ErasureCoordinatorCompositionV1::closed(),
     )?;
     let binding = test_binding(GatewayModeProfileIdV1::Local, []);
-    {
+    let stopped = {
         let gateway = local_gateway(test_attach_host(host, &binding), None, &binding)?;
         let app = router(state_of(&gateway));
         let preference = json!({
@@ -469,7 +470,8 @@ async fn without_a_key_file_no_consent_is_recorded() -> TestResult {
         assert_eq!(session["consents"].as_array().map(Vec::len), Some(0));
         drop(app);
         gateway.shutdown().await
-    }?;
+    };
+    stopped?;
 
     assert!(grants(&fixture.path)?.is_empty());
     let revisions: i64 = rusqlite::Connection::open(&fixture.path)?.query_row(
@@ -780,14 +782,15 @@ fn a_run_that_cannot_open_its_inputs_is_refused() -> TestResult {
 async fn a_run_without_a_ready_person_key_records_no_grant() -> TestResult {
     let host = keyed()?;
     host.back_up()?;
-    {
+    let stopped = {
         let serving = host.serve()?;
         eventually!(
             "no copy holds a key",
             host.copied()? && !host.key_file()?.host.held_keys.is_empty()
         );
         stop(&host, serving).await
-    }?;
+    };
+    stopped?;
     let mut file = host.key_file()?;
     file.host.held_keys.clear();
     fs::write(host.key_file_path(), file.seal(&KEY)?)?;
@@ -814,16 +817,18 @@ async fn a_run_waits_for_an_erasure_and_then_uses_the_next_key() -> TestResult {
         .await;
         let receipt = serving.erase("private-subject-data").await?;
         stop(&host, serving).await.map(|()| receipt)
-    }?;
+    };
+    let receipt = receipt?;
     let why = refusal(run(&host)?)?;
     assert!(why.contains("an erasure is running"), "{why}");
     assert!(grants(&host.world.fixture.path)?.is_empty());
 
-    {
+    let stopped = {
         let serving = host.serve()?;
         serving.receipted(&receipt).await?;
         stop(&host, serving).await
-    }?;
+    };
+    stopped?;
     assert_eq!(run(&host)?, Ok(ProvisionOutcomeV1::Done));
     assert_eq!(person_epoch(&host, person)?, Some(2));
     assert_eq!(person_epoch(&host, other_actor()?)?, Some(1));
@@ -841,12 +846,13 @@ async fn a_run_is_refused_while_an_erasure_has_to_be_repeated() -> TestResult {
     assert!(why.contains("has to be repeated"), "{why}");
     assert!(grants(&host.world.fixture.path)?.is_empty());
 
-    {
+    let stopped = {
         let serving = host.serve()?;
         let again = serving.erase("private-subject-data").await?;
         serving.receipted(&again).await?;
         stop(&host, serving).await
-    }?;
+    };
+    stopped?;
     assert_eq!(run(&host)?, Ok(ProvisionOutcomeV1::Done));
     Ok(())
 }
@@ -855,11 +861,12 @@ async fn a_run_is_refused_while_an_erasure_has_to_be_repeated() -> TestResult {
 #[tokio::test]
 async fn a_rejected_erasure_request_lets_the_run_record_the_grants() -> TestResult {
     let host = keyed()?;
-    {
+    let stopped = {
         let serving = undriven(host.serve()?).await;
         serving.erase("private-subject-data").await?;
         stop(&host, serving).await
-    }?;
+    };
+    stopped?;
     let why = refusal(run(&host)?)?;
     assert!(why.contains("an erasure is running"), "{why}");
 
@@ -875,12 +882,13 @@ async fn a_rejected_erasure_request_lets_the_run_record_the_grants() -> TestResu
 async fn a_repeat_that_nobody_here_can_ask_for_lets_the_run_record_the_grants() -> TestResult {
     let host = keyed()?;
     let backup = host.back_up_database()?;
-    {
+    let stopped = {
         let serving = host.serve()?;
         let receipt = serving.erase("private-subject-data").await?;
         serving.receipted(&receipt).await?;
         stop(&host, serving).await
-    }?;
+    };
+    stopped?;
     // The next start logs the erasure.
     stop(&host, host.serve()?).await?;
     host.put_back(&backup)?;
@@ -894,7 +902,7 @@ async fn a_repeat_that_nobody_here_can_ask_for_lets_the_run_record_the_grants() 
 
     assert_eq!(run(&host)?, Ok(ProvisionOutcomeV1::Done));
     assert_eq!(grants(&host.world.fixture.path)?.len(), 2);
-    {
+    let stopped = {
         let serving = host.serve()?;
         eventually!(
             "the status doesn't show the repeat",
@@ -902,6 +910,7 @@ async fn a_repeat_that_nobody_here_can_ask_for_lets_the_run_record_the_grants() 
                 .contains("Of those, nobody here can ask for: 1")
         );
         stop(&host, serving).await
-    }?;
+    };
+    stopped?;
     Ok(())
 }
