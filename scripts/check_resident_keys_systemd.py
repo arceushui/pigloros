@@ -568,7 +568,8 @@ def main() -> None:
             restoring(sealer, private_key)
             starting_again_without_a_credential(f"{work}/recovery.pub")
         finally:
-            # The Gateway writes to a journal namespace of its own.
+            # The shipped serve unit logs to a journal namespace of its own,
+            # which a read of every journal covers too.
             every_journal = "--namespace=*"
             journal = root(
                 "journalctl", "--no-pager", "--boot", every_journal,
