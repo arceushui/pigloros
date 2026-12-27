@@ -46,11 +46,12 @@
 # merge-queue test already passed on the same tree. Such a run keeps coverage,
 # the two owner lanes, cargo-crap (the trusted baseline), CodeQL and ci-gate.
 #
-# A draft pull request runs only the quick checks: coverage, CodeQL and the two
-# owner lanes skip, and every job that waits for coverage skips with them. The
-# gate and the two reporters run under draft-* names, so ci-gate, diff mutation
-# testing and CodeQL (Rust) stay pending on that commit; marking it ready starts
-# the full run. Trunk's trunk-merge/* drafts and every other event run in full.
+# A draft pull request runs only the quick checks: coverage, CodeQL, the ASan
+# build, mutation testing and the two owner lanes skip, and every job that waits
+# for one of them skips too. The gate and the two reporters run under draft-*
+# names, so ci-gate, diff mutation testing and CodeQL (Rust) stay pending on that
+# commit; marking it ready starts the full run. Trunk's trunk-merge/* drafts and
+# every other event run in full.
 
 name: ci
 
@@ -85,15 +86,15 @@ env:
 #
 # Fail fast in bounded stages. Pull-request diff and policy checks run before
 # any Cargo-heavy work. The core jobs then run together; the complete core set
-# releases at most eight heavy standard jobs. The lightweight cargo-crap
+# releases at most seven heavy standard jobs. The lightweight cargo-crap
 # analysis starts as soon as hosted coverage (and the native lane, when in
 # scope) succeeds, so main publishes its trusted baseline without waiting for
-# the other core jobs. Mutation also starts from the core set, and the ASan
-# shards start from it and the ASan archive build: neither uses another
-# standard job's output, so neither waits for one. The native Windows owner
-# lane starts after the ledger Windows runner and runs beside every other
-# stage: only cargo-crap (native LCOV) waits for it. ci-gate requires every
-# one of these results directly.
+# the other core jobs. Mutation and the ASan archive build use no core job's
+# output, so they start with the core jobs, and the ASan shards start from the
+# archive build. The native Windows owner lane starts after the
+# ledger Windows runner and runs beside every other stage: only cargo-crap
+# (native LCOV) waits for it. ci-gate requires every one of these results
+# directly.
 #
 # Each later stage needs the earlier stages' jobs directly and repeats their
 # pass rule as its condition (the *-stage-needs and *-stage-if anchors), so no
@@ -1653,8 +1654,8 @@ jobs:
 
 # ── Platform verification ────────────────────────────────────────────────────
 
-  # ASan compilation took most of each ASan shard's time, so it runs once as a
-  # standard-stage job. Crates compile in parallel while scripts/asan/
+  # ASan compilation took most of each ASan shard's time, so it runs once,
+  # beside the core jobs. Crates compile in parallel while scripts/asan/
   # serial-link.sh admits one link at a time; the build fails unless the
   # wrapper's lock file exists afterwards. Two archives split by package hold
   # the selected test binaries outside pos-conformance, one per remainder
@@ -1662,8 +1663,30 @@ jobs:
   # binaries for their dedicated shards. The shards only execute archived tests.
   asan-build:
     name: asan build (nextest archive)
-    needs: *core-stage-needs
-    if: *core-stage-if
+    needs: *preflight-stage-needs
+    if: >-
+      ${{ !cancelled() && needs.ci_change_scope.result == 'success' &&
+      needs.ci_change_scope.outputs.tested != 'true' &&
+      !(github.event_name == 'pull_request' && github.event.pull_request.draft &&
+      !startsWith(github.head_ref, 'trunk-merge/')) &&
+      needs.conformance-fixtures.result == 'success' &&
+      needs.conformance-non-linux.result == 'success' &&
+      ((github.event_name == 'pull_request' && needs.trunk-pr.result == 'success') ||
+      (github.event_name != 'pull_request' && needs.trunk-pr.result == 'skipped')) &&
+      ((needs.ci_change_scope.outputs.rust == 'true' &&
+      needs.pinned-dependencies.result == 'success' &&
+      needs.source-policies.result == 'success' &&
+      needs.owner-bridge-policies.result == 'success' &&
+      needs.plugin-component-fixtures.result == 'success' &&
+      needs.third-party-notices.result == 'success') ||
+      (needs.ci_change_scope.outputs.rust != 'true' &&
+      needs.pinned-dependencies.result == 'skipped' &&
+      needs.source-policies.result == 'skipped' &&
+      needs.owner-bridge-policies.result == 'skipped' &&
+      needs.plugin-component-fixtures.result == 'skipped' &&
+      needs.third-party-notices.result == 'skipped')) &&
+      (needs.ci_change_scope.outputs.rust == 'true' ||
+      github.event_name != 'pull_request') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -1764,12 +1787,6 @@ jobs:
       - conformance-non-linux
       - plugin-component-fixtures
       - third-party-notices
-      - fmt
-      - feature-matrix
-      - test
-      - test-shards
-      - clippy
-      - coverage
       - asan-build
     # The shards run beside diff mutation testing; ci-gate requires both.
     if: >-
@@ -1790,14 +1807,6 @@ jobs:
       needs.owner-bridge-policies.result == 'skipped' &&
       needs.plugin-component-fixtures.result == 'skipped' &&
       needs.third-party-notices.result == 'skipped')) &&
-      ((needs.ci_change_scope.outputs.rust != 'false' && needs.fmt.result == 'success' &&
-      needs.feature-matrix.result == 'success' && needs.test.result == 'success' &&
-      needs.test-shards.result == 'success' && needs.clippy.result == 'success' &&
-      needs.coverage.result == 'success') ||
-      (needs.ci_change_scope.outputs.rust == 'false' && needs.fmt.result == 'skipped' &&
-      needs.feature-matrix.result == 'skipped' && needs.test.result == 'skipped' &&
-      needs.test-shards.result == 'skipped' && needs.clippy.result == 'skipped' &&
-      needs.coverage.result == 'skipped')) &&
       needs.asan-build.result == 'success' &&
       (needs.ci_change_scope.outputs.rust == 'true' ||
       github.event_name != 'pull_request') }}
@@ -2119,7 +2128,7 @@ jobs:
 
   mutation-checks:
     name: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && !startsWith(github.head_ref, 'trunk-merge/') && 'draft-mutation-lane' || 'diff mutation testing' }}
-    needs: *core-stage-needs
+    needs: *preflight-stage-needs
     if: >-
       ${{ !cancelled() && needs.ci_change_scope.result == 'success' &&
       needs.conformance-fixtures.result == 'success' &&
@@ -2138,14 +2147,8 @@ jobs:
       needs.owner-bridge-policies.result == 'skipped' &&
       needs.plugin-component-fixtures.result == 'skipped' &&
       needs.third-party-notices.result == 'skipped')) &&
-      ((needs.ci_change_scope.outputs.rust != 'false' && needs.fmt.result == 'success' &&
-      needs.feature-matrix.result == 'success' && needs.test.result == 'success' &&
-      needs.test-shards.result == 'success' && needs.clippy.result == 'success' &&
-      needs.coverage.result == 'success') ||
-      (needs.ci_change_scope.outputs.rust == 'false' && needs.fmt.result == 'skipped' &&
-      needs.feature-matrix.result == 'skipped' && needs.test.result == 'skipped' &&
-      needs.test-shards.result == 'skipped' && needs.clippy.result == 'skipped' &&
-      needs.coverage.result == 'skipped')) &&
+      !(github.event_name == 'pull_request' && github.event.pull_request.draft &&
+      !startsWith(github.head_ref, 'trunk-merge/')) &&
       github.event_name == 'pull_request' &&
       needs.ci_change_scope.outputs.rust == 'true' }}
     permissions:
