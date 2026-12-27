@@ -4,17 +4,22 @@ use std::{
     io::{Read, Write},
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream},
     path::Path,
+    pin::Pin,
     sync::{Arc, Mutex},
+    task::{Context, Poll},
     thread,
     time::{Duration, Instant},
 };
 
 use axum::{
-    http::{header, HeaderMap, HeaderValue},
+    body::{to_bytes, Body, Bytes, HttpBody},
+    http::{header, HeaderMap, HeaderValue, Request, StatusCode},
     Router,
 };
+use http_body::Frame;
 use serde_json::{json, Value};
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 #[cfg(unix)]
 use super::setup::owner_only;
@@ -814,10 +819,12 @@ fn exchange_on(mut stream: TcpStream, request: &str) -> TestResult<Answer> {
     let mut bytes = Vec::new();
     // A refusal that leaves a body unread may end in a reset after the answer.
     let read = stream.read_to_end(&mut bytes);
-    let answer = String::from_utf8_lossy(&bytes);
-    let (head, body) = answer
-        .split_once("\r\n\r\n")
-        .ok_or_else(|| format!("no answer: {read:?}"))?;
+    parse_answer(&bytes).map_err(|error| format!("{error}: {read:?}").into())
+}
+
+fn parse_answer(bytes: &[u8]) -> TestResult<Answer> {
+    let answer = String::from_utf8_lossy(bytes);
+    let (head, body) = answer.split_once("\r\n\r\n").ok_or("no answer")?;
     let status = head.split(' ').nth(1).ok_or("no status")?.parse()?;
     Ok(Answer {
         status,
@@ -1214,18 +1221,59 @@ fn an_unreachable_gateway_is_502() -> TestResult {
     assert_own_problem(&answer, 502, "gateway-not-reached")
 }
 
-#[test]
-fn a_call_without_an_answer_is_504_and_is_sent_once() -> TestResult {
-    for (behaviour, answer_timeout) in [
-        (Behaviour::HoldOpen, Duration::from_secs(3)),
-        (Behaviour::Close, DEADLINE),
-    ] {
-        let mock = MockGateway::start(behaviour)?;
-        let site = site(mock.address, answer_timeout)?;
-        let answer = send(site.port, "GET", "/v1/x", &[host(site.port)])?;
-        assert_own_problem(&answer, 504, "gateway-outcome-unknown")?;
-        assert_eq!(mock.requests().len(), 1);
+/// Send `GET /v1/x` to a site in front of `gateway`, served on this test's runtime so that the
+/// test can move its clock. The site waits `DEADLINE` for the Gateway.
+async fn call_on_this_runtime(gateway: SocketAddr) -> TestResult<(tokio::net::TcpStream, TempDir)> {
+    let (directory, folder) = client_folder()?;
+    let client = ClientFolder::load(&folder)?;
+    let listeners = server::Listeners::bind(0).await?;
+    let port = listeners.port();
+    let gateway = proxy::Gateway::new(gateway, DEADLINE);
+    let app = server::site_router(Router::new(), port, client, gateway);
+    tokio::spawn(listeners.serve(app));
+    let mut browser = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+    let host = host(port);
+    let request = format!("GET /v1/x HTTP/1.1\r\n{host}\r\nConnection: close\r\n\r\n");
+    browser.write_all(request.as_bytes()).await?;
+    Ok((browser, directory))
+}
+
+/// Let `DEADLINE` pass at once, then read the answer to its end in real time.
+async fn answer_after_the_deadline(
+    mut browser: tokio::net::TcpStream,
+    mut bytes: Vec<u8>,
+) -> TestResult<Answer> {
+    tokio::time::pause();
+    tokio::time::advance(DEADLINE + Duration::from_secs(1)).await;
+    tokio::time::resume();
+    // A reset says the same as the end.
+    let _read = tokio::time::timeout(DEADLINE / 2, browser.read_to_end(&mut bytes)).await?;
+    parse_answer(&bytes)
+}
+
+#[tokio::test]
+async fn a_call_without_an_answer_is_504_and_is_sent_once() -> TestResult {
+    let mock = MockGateway::start(Behaviour::HoldOpen)?;
+    let (browser, _directory) = call_on_this_runtime(mock.address).await?;
+    // The clock moves only once the Gateway holds the call.
+    let started = Instant::now();
+    while mock.requests().is_empty() {
+        assert!(started.elapsed() < DEADLINE, "the call never arrived");
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    let answer = answer_after_the_deadline(browser, Vec::new()).await?;
+    assert_own_problem(&answer, 504, "gateway-outcome-unknown")?;
+    assert_eq!(mock.requests().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_call_that_the_gateway_closes_is_504_and_is_sent_once() -> TestResult {
+    let mock = MockGateway::start(Behaviour::Close)?;
+    let site = site(mock.address, DEADLINE)?;
+    let answer = send(site.port, "GET", "/v1/x", &[host(site.port)])?;
+    assert_own_problem(&answer, 504, "gateway-outcome-unknown")?;
+    assert_eq!(mock.requests().len(), 1);
     Ok(())
 }
 
@@ -1243,23 +1291,15 @@ fn a_second_call_opens_a_new_connection_and_is_sent_once() -> TestResult {
     Ok(())
 }
 
-/// A Gateway that sends `head`, then `pieces` of the body, `pause` apart, and then waits until
-/// the connection is closed.
-fn slow_gateway(
-    head: &'static str,
-    pieces: &'static [&'static str],
-    pause: Duration,
-) -> TestResult<(SocketAddr, thread::JoinHandle<std::io::Result<()>>)> {
+/// A Gateway that sends the start of a chunked answer at once, and then waits until the
+/// connection is closed.
+fn stalling_gateway() -> TestResult<(SocketAddr, thread::JoinHandle<std::io::Result<()>>)> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let address = listener.local_addr()?;
     let gateway = thread::spawn(move || -> std::io::Result<()> {
         let (mut stream, _) = listener.accept()?;
         read_request(&mut stream);
-        stream.write_all(head.as_bytes())?;
-        for piece in pieces {
-            thread::sleep(pause);
-            stream.write_all(piece.as_bytes())?;
-        }
+        stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nfirst\r\n")?;
         stream.set_read_timeout(Some(DEADLINE))?;
         // A reset says the same as the end: the web server has gone.
         match stream.read(&mut [0; 1]) {
@@ -1270,43 +1310,118 @@ fn slow_gateway(
     Ok((address, gateway))
 }
 
-#[test]
-fn an_answer_that_keeps_coming_outlasts_the_answer_timeout() -> TestResult {
-    let head = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n";
-    let pieces = &["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
-    let (address, gateway) = slow_gateway(head, pieces, Duration::from_millis(400))?;
-    let site = site(address, Duration::from_secs(2))?;
-    let answer = send(site.port, "GET", "/v1/x", &[host(site.port)])?;
-    assert_eq!((answer.status, answer.body.as_str()), (200, "abcdefghij"));
-    gateway.join().map_err(|_| "the stand-in failed")??;
-    Ok(())
-}
-
-#[test]
-fn a_stalled_answer_ends_as_an_error() -> TestResult {
-    let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
-    let pieces = &["5\r\nfirst\r\n"];
-    let (address, gateway) = slow_gateway(head, pieces, Duration::from_millis(100))?;
-    let site = site(address, Duration::from_secs(2))?;
-    let started = Instant::now();
-    let answer = send(site.port, "GET", "/v1/x", &[host(site.port)])?;
+#[tokio::test]
+async fn a_stalled_answer_reaches_the_browser_cut_off() -> TestResult {
+    let (address, gateway) = stalling_gateway()?;
+    let (mut browser, _directory) = call_on_this_runtime(address).await?;
+    let mut bytes = Vec::new();
+    while !bytes.ends_with(b"first\r\n") {
+        let read = tokio::time::timeout(DEADLINE, browser.read_buf(&mut bytes)).await??;
+        assert_ne!(read, 0, "the answer ended early");
+    }
+    let answer = answer_after_the_deadline(browser, bytes).await?;
     // No last chunk: the browser can tell that the answer is cut off.
-    assert_eq!((answer.status, answer.body.as_str()), (200, pieces[0]));
-    assert!(started.elapsed() < DEADLINE / 2, "{:?}", started.elapsed());
-    // The connection to the Gateway is dropped with it.
-    gateway.join().map_err(|_| "the stand-in failed")??;
+    assert_eq!(
+        (answer.status, answer.body.as_str()),
+        (200, "5\r\nfirst\r\n")
+    );
+    // The connection to the Gateway is dropped with it, which needs this runtime to go on.
+    tokio::task::spawn_blocking(move || gateway.join())
+        .await?
+        .map_err(|_| "the stand-in failed")??;
     Ok(())
 }
 
-#[test]
-fn a_body_that_never_arrives_is_not_passed_on() -> TestResult {
-    let mock = MockGateway::start(Behaviour::Reply(HEALTHY))?;
-    let site = site(mock.address, Duration::from_millis(500))?;
-    let headers = [host(site.port), "Content-Length: 5".to_owned()];
-    let answer = send(site.port, "POST", "/v1/x", &headers)?;
-    assert_eq!(answer.status, 400);
-    assert!(answer.body.contains("the request body did not arrive"));
-    assert!(mock.requests().is_empty());
+/// A body of what its channel is sent, ending when the sender is dropped.
+struct Scripted(tokio::sync::mpsc::Receiver<&'static str>);
+
+impl HttpBody for Scripted {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        self.0
+            .poll_recv(context)
+            .map(|piece| piece.map(|piece| Ok(Frame::data(Bytes::from_static(piece.as_bytes())))))
+    }
+}
+
+const SCRIPTED_LIMIT: Duration = Duration::from_secs(2);
+const SCRIPTED_PAUSE: Duration = Duration::from_millis(1500);
+
+/// The answer wrapper over a body that yields `pieces`, `SCRIPTED_PAUSE` apart, and then ends
+/// or, with `stalls`, waits until it is dropped.
+fn wrapped(pieces: &'static [&'static str], stalls: bool) -> proxy::EndWhenStalled {
+    let (sender, receiver) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(async move {
+        for piece in pieces {
+            tokio::time::sleep(SCRIPTED_PAUSE).await;
+            if sender.send(*piece).await.is_err() {
+                return;
+            }
+        }
+        if stalls {
+            sender.closed().await;
+        }
+    });
+    proxy::EndWhenStalled::new(Body::new(Scripted(receiver)), SCRIPTED_LIMIT)
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_keeps_coming_outlasts_the_answer_timeout() -> TestResult {
+    let pieces = &["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
+    let body = Body::new(wrapped(pieces, false));
+    let bytes = tokio::time::timeout(DEADLINE, to_bytes(body, 1024)).await??;
+    assert_eq!(&bytes[..], b"abcdefghij");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_answer_ends_as_an_error() -> TestResult {
+    let mut body = wrapped(&["first"], true);
+    let started = tokio::time::Instant::now();
+    let mut frames = Vec::new();
+    for _ in 0..2 {
+        let next = std::future::poll_fn(|context| Pin::new(&mut body).poll_frame(context));
+        let frame = tokio::time::timeout(DEADLINE, next).await?;
+        frames.push(frame.ok_or("the answer ended")?);
+    }
+    let elapsed = started.elapsed();
+    let mut frames = frames.into_iter();
+    let first = frames.next().ok_or("no frame")??;
+    assert_eq!(first.into_data().ok().as_deref(), Some(b"first".as_slice()));
+    let error = frames.next().ok_or("no frame")?.err().ok_or("more data")?;
+    let error = error.into_inner();
+    let kind = error
+        .downcast_ref::<std::io::Error>()
+        .map(std::io::Error::kind);
+    assert_eq!(kind, Some(std::io::ErrorKind::TimedOut));
+    // The limit starts again with each piece.
+    let due = SCRIPTED_PAUSE + SCRIPTED_LIMIT;
+    assert!(
+        elapsed >= due && elapsed < due + SCRIPTED_PAUSE,
+        "{elapsed:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_body_that_never_arrives_is_not_passed_on() -> TestResult {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    listener.set_nonblocking(true)?;
+    let gateway = proxy::Gateway::new(listener.local_addr()?, DEADLINE);
+    let (_sender, receiver) = tokio::sync::mpsc::channel(1);
+    let request = Request::post("/v1/x").body(Body::new(Scripted(receiver)))?;
+    let response = gateway.forward(request).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), 4096).await?;
+    assert!(String::from_utf8_lossy(&body).contains("the request body did not arrive"));
+    // Nothing was connected to the Gateway.
+    let accepted = listener.accept().err().map(|error| error.kind());
+    assert_eq!(accepted, Some(std::io::ErrorKind::WouldBlock));
     Ok(())
 }
 

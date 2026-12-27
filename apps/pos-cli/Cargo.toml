@@ -40,6 +40,8 @@ serde_json = { workspace = true }
 rustix = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
+# The timeout tests move Tokio's clock.
+tokio = { workspace = true, features = ["io-util", "test-util"] }
 pos-core = { path = "../../crates/pos-core", features = ["test-support"] }
 pos-experiment = { path = "../pos-experiment", features = ["test-support"] }
 tempfile = "3"

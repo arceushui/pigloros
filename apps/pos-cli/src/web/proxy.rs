@@ -101,14 +101,14 @@ impl Gateway {
 
 /// An answer body that fails once no data has come from the Gateway for `limit`. Only the wait
 /// for the Gateway counts, not the time the browser takes to read.
-struct EndWhenStalled {
+pub(crate) struct EndWhenStalled {
     body: Body,
     limit: Duration,
     waiting: Option<Pin<Box<Sleep>>>,
 }
 
 impl EndWhenStalled {
-    const fn new(body: Body, limit: Duration) -> Self {
+    pub(crate) const fn new(body: Body, limit: Duration) -> Self {
         Self {
             body,
             limit,
