@@ -14,7 +14,7 @@ use pos_core::{
     MAX_AUTHORIZATION_DENIALS_PER_READ,
 };
 use pos_runtime::{PreviewRequestV1, RoomParticipantKindV1, RoomParticipantV1};
-use pos_state::projection_withheld_provenance_digest_v1;
+use pos_state::projection_provenance_digest_v1;
 use pos_store::{memory::MemoryStore, sqlite::SqliteStore};
 use serde_json::{json, Value};
 use tokio::sync::Notify;
@@ -41,7 +41,7 @@ use crate::{
     },
     local_principal::LocalConsentGrantDraftV1,
     operation::ACTOR_ENTITY_HEADER,
-    projection::tests::{entity_root_of, observation},
+    projection::tests::{observation, withheld_entries, withheld_root_of},
     simulated_action::NoInstalledActionCatalogueV1,
     GatewayOperationV1,
 };
@@ -1238,14 +1238,8 @@ async fn a_fork_owner_without_the_submit_grant_sees_withheld_values() -> TestRes
     let projection = format!("/v1/timelines/{child}/projection");
     let (status, page) = send(app, "GET", &projection, None, None).await?;
     assert_eq!(status, StatusCode::OK);
-    let entry = |body: EntityId| {
-        json!({
-            "owner": "world",
-            "entity_id": body.to_string(),
-            "state_schema_id": "world.body.v1",
-        })
-    };
-    assert_eq!(page["entries"], json!([entry(bodies[0]), entry(bodies[3])]));
+    let projected = [bodies[0], bodies[3]];
+    assert_eq!(page["entries"], withheld_entries(&projected));
     assert_eq!(
         page["availability"],
         json!({"state": "partial", "withheld": [
@@ -1253,12 +1247,8 @@ async fn a_fork_owner_without_the_submit_grant_sees_withheld_values() -> TestRes
             {"member": "/entries/1/value", "reason": "unauthorized"},
         ]})
     );
-    let digest = projection_withheld_provenance_digest_v1(
-        child,
-        Seq::from_u64(2),
-        "world",
-        &entity_root_of(&[bodies[0], bodies[3]]),
-    );
+    let root = withheld_root_of(&projected);
+    let digest = projection_provenance_digest_v1(child, Seq::from_u64(2), "world", &root);
     let digest = blake3::Hash::from_bytes(*digest.as_bytes()).to_hex();
     assert_eq!(page["provenance"]["digest"], json!(digest.as_str()));
     forking.served.gateway.shutdown().await?;

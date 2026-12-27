@@ -8117,7 +8117,7 @@
       "ProjectionView": {
         "$id": "urn:pigloros:gateway:v1:schema:projection",
         "type": "object",
-        "description": "One page of the Projection of a root Timeline at a Projection Cut. `id` and `timeline_id` are the Timeline and `generation` is 0: Forks and their generations are not served. `at_seq` and `fold_cursor` are the cut, the last committed sequence folded. `entries` are the World bodies of the cut by entity ID, ascending; `state_digest` is the BLAKE3 of the last observation projected for the entity, and `provenance.digest` binds the Timeline, the cut, every entity of the cut and the values the caller may be shown, so it does not depend on the page; `state_digest` is present exactly when `value` is. A page stops early, with a `next_cursor`, before a 65th withheld member (`withheld_members`) and before it would exceed `response_body_bytes`. `mode_profile` is the binding current when the page is computed.",
+        "description": "One page of the Projection of a root Timeline at a Projection Cut. `id` and `timeline_id` are the Timeline and `generation` is 0: Forks and their generations are not served. `at_seq` and `fold_cursor` are the cut, the last committed sequence folded. `entries` are the World bodies of the cut by entity ID, ascending; `state_digest` is the BLAKE3 of the last observation projected for the entity or, when its value is withheld, of the entity ID alone, and `provenance.digest` binds the Timeline, the cut and every entity of the cut with the `state_digest` served for it, so it does not depend on the page. A page stops early, with a `next_cursor`, before a 65th withheld member (`withheld_members`) and before it would exceed `response_body_bytes`. `mode_profile` is the binding current when the page is computed.",
         "allOf": [
           {
             "$ref": "urn:pigloros:gateway:v1:schema:resource-envelope"
@@ -8164,16 +8164,9 @@
               "required": [
                 "owner",
                 "entity_id",
-                "state_schema_id"
+                "state_schema_id",
+                "state_digest"
               ],
-              "dependentRequired": {
-                "value": [
-                  "state_digest"
-                ],
-                "state_digest": [
-                  "value"
-                ]
-              },
               "properties": {
                 "owner": {
                   "$ref": "urn:pigloros:gateway:v1:schema:domain-key"

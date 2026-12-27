@@ -77,7 +77,8 @@
         {
           "owner": "world",
           "entity_id": "01JC0GATEWAYW90B0DY0000001",
-          "state_schema_id": "world.body.v1"
+          "state_schema_id": "world.body.v1",
+          "state_digest": "0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e"
         }
       ],
       "next_cursor": null

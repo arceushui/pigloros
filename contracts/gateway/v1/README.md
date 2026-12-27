@@ -401,9 +401,9 @@ demand, and answers one page of the entities of that cut.
   withheld member and before it would exceed `response_body_bytes`, and its first entry is always
   shown. `next_cursor` is null on the last page; otherwise pass it back as `?cursor=` (with the
   same `at_seq`, if given), which continues the same cut. `state_digest` is the BLAKE3 digest of
-  the last World observation projected for the entity, and `provenance.digest` binds the Timeline,
-  the cut and every entity of the cut, so it equals on every page. A withheld entry has no
-  `state_digest`.
+  the last World observation projected for the entity or, when its value is withheld, of the
+  entity ID alone, and `provenance.digest` binds the Timeline, the cut and every entity of the cut
+  with the `state_digest` served for it, so it equals on every page.
   `generation` is `0`, `execution_profile` is `epf1` `unavailable` (`not-installed`), and
   `mode_profile` is the binding current when the page is computed.
 - **No appender.** Every Timeline the Gateway can write folds to an empty page today, because no

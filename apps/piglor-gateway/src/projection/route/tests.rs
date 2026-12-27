@@ -23,8 +23,8 @@ use crate::{
     operation::ACTOR_ENTITY_HEADER,
     projection::{
         tests::{
-            bodies, entity_root_of, freeze, must, observation_at, root_holding, root_with,
-            served_granting,
+            bodies, freeze, must, observation_at, root_holding, root_with, served_granting,
+            withheld_digest_of, withheld_entries, withheld_root_of,
         },
         ProjectionV1,
     },
@@ -105,16 +105,6 @@ fn entity_ids(page: &Value) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-/// How many entries of `page` carry a `value` or a `state_digest`.
-fn digest_or_value(page: &Value) -> usize {
-    page["entries"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|entry| entry.get("value").is_some() || entry.get("state_digest").is_some())
-        .count()
 }
 
 /// `bodies` as sorted ULID text.
@@ -217,13 +207,12 @@ async fn a_principal_without_the_submit_grant_sees_withheld_values() {
     let bodies = bodies(2);
     let timeline = root_with(&served.gateway, &bodies).await;
     let page = page_of(&served, timeline, "").await;
-    assert_eq!(entity_ids(&page), sorted_text(&bodies));
-    assert_eq!(digest_or_value(&page), 0);
-    let digest = projection_withheld_provenance_digest_v1(
+    assert_eq!(page["entries"], withheld_entries(&bodies));
+    let digest = projection_provenance_digest_v1(
         timeline,
         Seq::from_u64(2),
         PROJECTION_OWNER,
-        &entity_root_of(&bodies),
+        &withheld_root_of(&bodies),
     );
     assert_eq!(page["provenance"]["digest"], hash_hex(&digest));
     let withheld = json!([
@@ -242,7 +231,8 @@ async fn a_principal_without_the_submit_grant_sees_withheld_values() {
 async fn a_page_stops_before_the_sixty_fifth_withheld_member() {
     let directory = must(tempfile::tempdir());
     let served = reading(&directory).await;
-    let timeline = root_with(&served.gateway, &bodies(65)).await;
+    let bodies = bodies(65);
+    let timeline = root_with(&served.gateway, &bodies).await;
     let first = page_of(&served, timeline, "").await;
     assert_eq!(entity_ids(&first).len(), 64);
     assert_eq!(
@@ -252,7 +242,11 @@ async fn a_page_stops_before_the_sixty_fifth_withheld_member() {
     let cursor = first["next_cursor"].as_str().unwrap_or_default();
     let second = page_of(&served, timeline, &format!("?cursor={cursor}")).await;
     assert_eq!(second["provenance"], first["provenance"]);
-    assert_eq!(digest_or_value(&first) + digest_or_value(&second), 0);
+    let entries = [&first, &second]
+        .iter()
+        .flat_map(|page| page["entries"].as_array().cloned().unwrap_or_default())
+        .collect::<Value>();
+    assert_eq!(entries, withheld_entries(&bodies));
     assert_eq!(entity_ids(&second).len(), 1);
     assert_eq!(second["next_cursor"], Value::Null);
     stop(&served).await;
@@ -547,7 +541,7 @@ async fn the_provenance_digest_covers_only_what_is_shown() {
         entries: entries_of(1),
         more_remain: false,
         state_root: Hash::from_bytes([3; 32]),
-        entity_root: Hash::from_bytes([4; 32]),
+        withheld_state_root: Hash::from_bytes([4; 32]),
     };
     let timeline = TimelineId::new();
     let [shown, withheld] = [true, false].map(|values_shown| {
@@ -561,25 +555,20 @@ async fn the_provenance_digest_covers_only_what_is_shown() {
         };
         projection_json(&view, MAX_ENTRY_BYTES)
     });
-    let of_states = projection_provenance_digest_v1(
-        timeline,
-        Seq::from_u64(1),
-        PROJECTION_OWNER,
-        &page.state_root,
-    );
-    assert_eq!(shown["provenance"]["digest"], hash_hex(&of_states));
-    let of_entities = projection_withheld_provenance_digest_v1(
-        timeline,
-        Seq::from_u64(1),
-        PROJECTION_OWNER,
-        &page.entity_root,
-    );
-    assert_eq!(withheld["provenance"]["digest"], hash_hex(&of_entities));
-    assert_eq!(
-        shown["entries"][0]["state_digest"],
-        hash_hex(&page.entries[0].state_digest)
-    );
-    assert_eq!(digest_or_value(&withheld), 0);
+    for (answer, root) in [
+        (&shown, &page.state_root),
+        (&withheld, &page.withheld_state_root),
+    ] {
+        let digest =
+            projection_provenance_digest_v1(timeline, Seq::from_u64(1), PROJECTION_OWNER, root);
+        assert_eq!(answer["provenance"]["digest"], hash_hex(&digest));
+    }
+    let real = hash_hex(&page.entries[0].state_digest);
+    let hidden = hash_hex(&withheld_digest_of(page.entries[0].entity_id));
+    assert_ne!(real, hidden);
+    assert_eq!(shown["entries"][0]["state_digest"], real);
+    assert_eq!(withheld["entries"][0]["state_digest"], hidden);
+    assert_eq!(withheld["entries"][0].get("value"), None);
     stop(&served).await;
     drop(served);
 }
@@ -666,10 +655,13 @@ async fn a_hidden_value_never_changes_a_withheld_answer_on_either_store() {
             shown[1]["entries"][0]["value"]["pos_x"]
         );
         assert_ne!(shown[0]["provenance"], shown[1]["provenance"]);
+        assert_ne!(
+            shown[0]["entries"][0]["state_digest"],
+            shown[1]["entries"][0]["state_digest"]
+        );
         let withheld = whole_json(&first, timeline, false).await;
         assert_eq!(withheld, whole_json(&second, timeline, false).await);
-        assert_eq!(entity_ids(&withheld), sorted_text(&bodies));
-        assert_eq!(digest_or_value(&withheld), 0);
+        assert_eq!(withheld["entries"], withheld_entries(&bodies));
         must(first.shutdown().await);
         must(second.shutdown().await);
         drop((first, second));

@@ -17,7 +17,7 @@ use axum::{
 };
 use pos_core::{EntityId, Hash, Seq, TimelineId};
 use pos_state::{
-    projection_provenance_digest_v1, projection_withheld_provenance_digest_v1, ProjectionEntryV1,
+    projection_provenance_digest_v1, projection_withheld_state_digest_v1, ProjectionEntryV1,
     ProjectionPageLimitV1, MAX_PROJECTION_PAGE_ENTRIES_V1,
 };
 use serde_json::{json, Value};
@@ -210,12 +210,13 @@ fn value_json(entry: &ProjectionEntryV1) -> Value {
         .collect::<BTreeMap<&String, &Value>>())
 }
 
-/// One entry of a page; a withheld entry has no value and no digest of it.
+/// One entry of a page; a withheld entry has no value and a digest of its ID alone.
 fn entry_json(entry: &ProjectionEntryV1, show_value: bool) -> Value {
     let mut member = json!({
         "owner": PROJECTION_OWNER,
         "entity_id": entry.entity_id.to_string(),
         "state_schema_id": PROJECTION_STATE_SCHEMA_ID,
+        "state_digest": hash_hex(&projection_withheld_state_digest_v1(entry.entity_id)),
     });
     if show_value {
         member["state_digest"] = json!(hash_hex(&entry.state_digest));
@@ -279,22 +280,12 @@ fn next_cursor(timeline: TimelineId, at_seq: Seq, last: EntityId) -> String {
     format!("{CURSOR_VERSION}.{timeline}.{}.{last}", at_seq.as_u64())
 }
 
-/// The `provenance.digest` of `view`, over only what its caller is shown.
-fn provenance_digest(view: &ProjectionV1) -> Hash {
+/// The `state_root` over the digests `view` serves.
+const fn served_state_root(view: &ProjectionV1) -> &Hash {
     if view.values_shown {
-        projection_provenance_digest_v1(
-            view.timeline_id,
-            view.at_seq,
-            PROJECTION_OWNER,
-            &view.page.state_root,
-        )
+        &view.page.state_root
     } else {
-        projection_withheld_provenance_digest_v1(
-            view.timeline_id,
-            view.at_seq,
-            PROJECTION_OWNER,
-            &view.page.entity_root,
-        )
+        &view.page.withheld_state_root
     }
 }
 
@@ -303,11 +294,17 @@ fn provenance_digest(view: &ProjectionV1) -> Hash {
 fn projection_json(view: &ProjectionV1, budget: usize) -> Value {
     let shown = shown_page(&view.page.entries, view.values_shown, budget);
     let more = view.page.more_remain || shown.stopped;
+    let digest = projection_provenance_digest_v1(
+        view.timeline_id,
+        view.at_seq,
+        PROJECTION_OWNER,
+        served_state_root(view),
+    );
     json!({
         "schema_id": PROJECTION_SCHEMA_ID,
         "id": view.timeline_id.to_string(),
         "generation": view.generation,
-        "provenance": {"digest": hash_hex(&provenance_digest(view)), "origin": "host-derived"},
+        "provenance": {"digest": hash_hex(&digest), "origin": "host-derived"},
         "mode_profile": view.mode.disclosure(),
         "execution_profile": {
             "profile_kind": "epf1",

@@ -12,9 +12,9 @@ pub const PROJECTION_STATE_DIGEST_DOMAIN_V1: &[u8] = b"PiglorOS.GatewayProjectio
 
 pub const PROJECTION_PROVENANCE_DIGEST_DOMAIN_V1: &[u8] = b"PiglorOS.GatewayProjection.v1";
 
-/// The domain of the `provenance.digest` of a cut whose values are withheld.
-pub const PROJECTION_WITHHELD_PROVENANCE_DIGEST_DOMAIN_V1: &[u8] =
-    b"PiglorOS.GatewayProjectionWithheld.v1";
+/// The domain of the `state_digest` served for a withheld value.
+pub const PROJECTION_WITHHELD_STATE_DIGEST_DOMAIN_V1: &[u8] =
+    b"PiglorOS.GatewayProjectionStateWithheld.v1";
 
 pub const MAX_PROJECTION_PAGE_ENTRIES_V1: usize = 100;
 
@@ -52,6 +52,16 @@ impl ProjectedEventV1 {
     }
 }
 
+/// The `state_digest` served for a withheld value: it covers the entity ID alone.
+#[must_use]
+pub fn projection_withheld_state_digest_v1(entity_id: EntityId) -> Hash {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(PROJECTION_WITHHELD_STATE_DIGEST_DOMAIN_V1);
+    hasher.update(&[0]);
+    hasher.update(&entity_id.inner().to_bytes());
+    Hash::from_bytes(*hasher.finalize().as_bytes())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProjectionEntryV1 {
     pub entity_id: EntityId,
@@ -65,7 +75,7 @@ pub struct ProjectionPageV1 {
     pub entries: Vec<ProjectionEntryV1>,
     pub more_remain: bool,
     pub state_root: Hash,
-    pub entity_root: Hash,
+    pub withheld_state_root: Hash,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,20 +150,21 @@ impl ProjectionFoldV1 {
 
     #[must_use]
     pub fn projection_state_root_v1(&self) -> Hash {
+        self.root_over(|_, last| last.projection_state_digest_v1())
+    }
+
+    /// The `state_root` of a cut whose values are withheld: it covers no value.
+    #[must_use]
+    pub fn projection_withheld_state_root_v1(&self) -> Hash {
+        self.root_over(|entity, _| projection_withheld_state_digest_v1(entity))
+    }
+
+    /// The root over every entity of the cut and the `digest` served for it.
+    fn root_over(&self, digest: impl Fn(EntityId, &ProjectedEventV1) -> Hash) -> Hash {
         let mut hasher = blake3::Hasher::new();
         for (entity, last) in &self.last_projected {
             hasher.update(&entity.inner().to_bytes());
-            hasher.update(last.projection_state_digest_v1().as_bytes());
-        }
-        Hash::from_bytes(*hasher.finalize().as_bytes())
-    }
-
-    /// BLAKE3 of the entity IDs of the cut, in entity order: it covers no value.
-    #[must_use]
-    pub fn projection_entity_root_v1(&self) -> Hash {
-        let mut hasher = blake3::Hasher::new();
-        for entity in self.last_projected.keys() {
-            hasher.update(&entity.inner().to_bytes());
+            hasher.update(digest(*entity, last).as_bytes());
         }
         Hash::from_bytes(*hasher.finalize().as_bytes())
     }
@@ -180,7 +191,7 @@ impl ProjectionFoldV1 {
             entries,
             more_remain: remaining.next().is_some(),
             state_root: self.projection_state_root_v1(),
-            entity_root: self.projection_entity_root_v1(),
+            withheld_state_root: self.projection_withheld_state_root_v1(),
         }
     }
 }
@@ -207,40 +218,6 @@ pub fn projection_provenance_digest_v1(
     owner: &str,
     state_root: &Hash,
 ) -> Hash {
-    provenance_digest(
-        PROJECTION_PROVENANCE_DIGEST_DOMAIN_V1,
-        timeline_id,
-        at_seq,
-        owner,
-        state_root,
-    )
-}
-
-/// The `provenance.digest` of a cut whose values are withheld.
-#[must_use]
-pub fn projection_withheld_provenance_digest_v1(
-    timeline_id: TimelineId,
-    at_seq: Seq,
-    owner: &str,
-    entity_root: &Hash,
-) -> Hash {
-    provenance_digest(
-        PROJECTION_WITHHELD_PROVENANCE_DIGEST_DOMAIN_V1,
-        timeline_id,
-        at_seq,
-        owner,
-        entity_root,
-    )
-}
-
-/// BLAKE3 under `domain` of the provenance of one cut and its `root`.
-fn provenance_digest(
-    domain: &[u8],
-    timeline_id: TimelineId,
-    at_seq: Seq,
-    owner: &str,
-    root: &Hash,
-) -> Hash {
     let mut cbor = Vec::new();
     push_projection_cbor_head(&mut cbor, 4, 5);
     push_projection_cbor_text(&mut cbor, "host-derived");
@@ -248,9 +225,9 @@ fn provenance_digest(
     push_projection_cbor_head(&mut cbor, 0, at_seq.as_u64());
     push_projection_cbor_text(&mut cbor, owner);
     push_projection_cbor_head(&mut cbor, 2, 32);
-    cbor.extend_from_slice(root.as_bytes());
+    cbor.extend_from_slice(state_root.as_bytes());
     let mut hasher = blake3::Hasher::new();
-    hasher.update(domain);
+    hasher.update(PROJECTION_PROVENANCE_DIGEST_DOMAIN_V1);
     hasher.update(&[0]);
     hasher.update(&cbor);
     Hash::from_bytes(*hasher.finalize().as_bytes())

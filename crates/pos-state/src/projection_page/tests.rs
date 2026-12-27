@@ -13,9 +13,11 @@ const GOLDEN_ROOT: &str = "763aa5d488a7d04a7f1108eec752f8ee2ca2cec66653354da9522
 const GOLDEN_PROVENANCE: &str = "b756215f2706ef698adb8ec381bcb4d298b49ffe26bde136ae2e896815248e70";
 const EMPTY_ROOT: &str = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262";
 const EMPTY_PROVENANCE: &str = "dabc3b6b2924f8ba93e25eb8de65db9ce6399760245b55c136ee1b9e5945dfb5";
-const GOLDEN_ENTITY_ROOT: &str = "2dde12ea6da1070d5eb2795b2f72793e8106cd45055acf90de5eb7fe1db06916";
-const GOLDEN_WITHHELD: &str = "4e98446d1d912fd4a6d2e283b767217dca28c818c10cf3dae75c8cf9fd629272";
-const EMPTY_WITHHELD: &str = "ca90113132043c0e4b55984c8b656a9dad54c15ba7b9cc74881b248e5fa12153";
+
+const WITHHELD_DIGEST_A: &str = "6e9eb50eec09181fc4b2dbf317a2a3368138aaa0ba9b7d0e1baa5886220c7844";
+const WITHHELD_ROOT: &str = "2114a5459b796469e9ee4094310dcc208dc915de0f45dd59562e894b014032a4";
+const WITHHELD_PROVENANCE: &str =
+    "606ed80b0ee190856deaa8b54237b7e2f8216e8b4bb09427133460ebf4be38a7";
 
 const ENTITY_A: &str = "01J00000000000000000000001";
 const ENTITY_B: &str = "01J00000000000000000000002";
@@ -269,29 +271,26 @@ fn every_page_and_limit_of_one_cut_has_the_same_roots() {
     ];
     for page in pages {
         assert_eq!(hex(&page.state_root), GOLDEN_ROOT);
-        assert_eq!(hex(&page.entity_root), GOLDEN_ENTITY_ROOT);
+        assert_eq!(hex(&page.withheld_state_root), WITHHELD_ROOT);
     }
 }
 
 #[test]
-fn the_entity_root_and_withheld_digest_cover_no_value() {
-    let timeline = fixed_timeline_id(TIMELINE);
+fn the_withheld_digest_and_root_cover_no_value() {
+    let entity_a = fixed_entity_id(ENTITY_A);
+    let digest = projection_withheld_state_digest_v1(entity_a);
+    assert_eq!(hex(&digest), WITHHELD_DIGEST_A);
     let events = golden_events();
+    assert_ne!(
+        digest,
+        folded_page(&events, 3, None, 1).entries[0].state_digest
+    );
     let mut changed = events.clone();
     changed[2].payload = CanonicalBytes::from_static(b"b-other");
     changed[2].id = fixed_event_id("01J00000000000000000000104");
     let pages = [&events, &changed].map(|events| folded_page(events, 3, None, 100));
     assert_ne!(pages[0].state_root, pages[1].state_root);
-    assert_eq!(pages[0].entity_root, pages[1].entity_root);
-    let digests = pages.map(|page| {
-        projection_withheld_provenance_digest_v1(
-            timeline,
-            Seq::from_u64(3),
-            "world",
-            &page.entity_root,
-        )
-    });
-    assert_eq!(digests[0], digests[1]);
+    assert_eq!(pages[0].withheld_state_root, pages[1].withheld_state_root);
 }
 
 #[test]
@@ -355,7 +354,7 @@ fn events_the_reducer_does_not_project_give_an_empty_cut() {
     let page = folded_page(&events, 1, None, 100);
     assert_eq!((page.entries, page.more_remain), (Vec::new(), false));
     assert_eq!(hex(&page.state_root), EMPTY_ROOT);
-    assert_eq!(hex(&page.entity_root), EMPTY_ROOT);
+    assert_eq!(hex(&page.withheld_state_root), EMPTY_ROOT);
 }
 
 #[test]
@@ -413,21 +412,20 @@ fn the_provenance_digest_matches_its_frozen_vectors() {
 }
 
 #[test]
-fn the_withheld_provenance_digest_matches_its_frozen_vectors() {
+fn the_provenance_digest_of_a_withheld_cut_matches_its_frozen_vectors() {
     let timeline = fixed_timeline_id(TIMELINE);
     let page = folded_page(&golden_events(), 3, None, 1);
-    let digest = projection_withheld_provenance_digest_v1(
+    let digest = projection_provenance_digest_v1(
         timeline,
         Seq::from_u64(3),
         "world",
-        &page.entity_root,
+        &page.withheld_state_root,
     );
-    assert_eq!(hex(&digest), GOLDEN_WITHHELD);
+    assert_eq!(hex(&digest), WITHHELD_PROVENANCE);
     let empty = folded_page(&[], 0, None, 1);
-    assert_eq!(hex(&empty.entity_root), EMPTY_ROOT);
     let empty_digest =
-        projection_withheld_provenance_digest_v1(timeline, Seq::ZERO, "world", &empty.entity_root);
-    assert_eq!(hex(&empty_digest), EMPTY_WITHHELD);
+        projection_provenance_digest_v1(timeline, Seq::ZERO, "world", &empty.withheld_state_root);
+    assert_eq!(hex(&empty_digest), EMPTY_PROVENANCE);
 }
 
 #[test]

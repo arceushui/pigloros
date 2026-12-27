@@ -6976,16 +6976,9 @@
               "required": [
                 "owner",
                 "entity_id",
-                "state_schema_id"
+                "state_schema_id",
+                "state_digest"
               ],
-              "dependentRequired": {
-                "value": [
-                  "state_digest"
-                ],
-                "state_digest": [
-                  "value"
-                ]
-              },
               "properties": {
                 "owner": {
                   "$ref": "urn:pigloros:gateway:v1:schema:domain-key"

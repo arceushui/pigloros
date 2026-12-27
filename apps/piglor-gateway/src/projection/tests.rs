@@ -134,14 +134,37 @@ pub(crate) fn bodies(count: usize) -> Vec<EntityId> {
     (0..count).map(|_| EntityId::new()).collect()
 }
 
-/// The `entity_root` of a cut of `bodies`, computed from their bytes.
-pub(crate) fn entity_root_of(bodies: &[EntityId]) -> pos_core::Hash {
-    let mut ids = bodies
-        .iter()
-        .map(|body| body.inner().to_bytes())
-        .collect::<Vec<_>>();
-    ids.sort_unstable();
-    pos_core::Hash::from_bytes(*blake3::hash(&ids.concat()).as_bytes())
+/// The digest a withheld entry of `body` serves, computed from its bytes.
+pub(crate) fn withheld_digest_of(body: EntityId) -> pos_core::Hash {
+    let mut preimage = b"PiglorOS.GatewayProjectionStateWithheld.v1\0".to_vec();
+    preimage.extend_from_slice(&body.inner().to_bytes());
+    pos_core::Hash::from_bytes(*blake3::hash(&preimage).as_bytes())
+}
+
+/// The `state_root` of a withheld cut of `bodies`, computed from their bytes.
+pub(crate) fn withheld_root_of(bodies: &[EntityId]) -> pos_core::Hash {
+    let mut cut = Vec::new();
+    for body in sorted(bodies.to_vec()) {
+        cut.extend_from_slice(&body.inner().to_bytes());
+        cut.extend_from_slice(withheld_digest_of(body).as_bytes());
+    }
+    pos_core::Hash::from_bytes(*blake3::hash(&cut).as_bytes())
+}
+
+/// The entries of a withheld page of `bodies`.
+pub(crate) fn withheld_entries(bodies: &[EntityId]) -> serde_json::Value {
+    sorted(bodies.to_vec())
+        .into_iter()
+        .map(|body| {
+            let digest = blake3::Hash::from_bytes(*withheld_digest_of(body).as_bytes()).to_hex();
+            serde_json::json!({
+                "owner": "world",
+                "entity_id": body.to_string(),
+                "state_schema_id": "world.body.v1",
+                "state_digest": digest.as_str(),
+            })
+        })
+        .collect()
 }
 
 /// The permit of the fixture actor's Projection read decision.
@@ -258,7 +281,7 @@ async fn an_empty_root_folds_to_an_empty_page() {
     assert!(view.page.entries.is_empty() && !view.page.more_remain);
     let empty = pos_core::Hash::from_bytes(*blake3::hash(b"").as_bytes());
     assert_eq!(view.page.state_root, empty);
-    assert_eq!(view.page.entity_root, empty);
+    assert_eq!(view.page.withheld_state_root, empty);
     assert_eq!(view.timeline_id, timeline);
     stop(&served).await;
     drop(served);
@@ -326,10 +349,13 @@ async fn a_page_continues_after_its_last_entity() {
     request.after = first.page.entries.last().map(|entry| entry.entity_id);
     let second = must(read_page(&served.gateway, request).await);
     let all = [entities_of(&first), entities_of(&second)].concat();
-    assert_eq!(first.page.entity_root, entity_root_of(&bodies));
+    assert_eq!(first.page.withheld_state_root, withheld_root_of(&bodies));
     assert_eq!((all, second.page.more_remain), (sorted(bodies), false));
     assert_eq!(first.page.state_root, second.page.state_root);
-    assert_eq!(first.page.entity_root, second.page.entity_root);
+    assert_eq!(
+        first.page.withheld_state_root,
+        second.page.withheld_state_root
+    );
     stop(&served).await;
     drop(served);
 }
