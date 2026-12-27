@@ -9,9 +9,10 @@ description = "Wave 6 local-first HTTP gateway (ADR-014 / #69; WS follow-up)"
 
 [features]
 # Compiles the ADR-123 §3a store installation command (`store_installation`)
-# for test fixtures. Never enabled in deployable builds
-# (scripts/check_test_support_features.py): no deployable build may install a
-# store that no ungated participant could open (ADR-123 G13).
+# for test fixtures, and the Gateway constructor that checks no trust policy.
+# Never enabled in deployable builds (scripts/check_test_support_features.py):
+# no deployable build may install a store that no ungated participant could
+# open (ADR-123 G13).
 test-support = [
   "pos-store/test-support",
   "pos-runtime/test-support",
@@ -21,6 +22,10 @@ test-support = [
 [[bin]]
 name = "piglor-gateway"
 path = "src/main.rs"
+
+[[test]]
+name = "pipeline_conformance"
+required-features = ["test-support"]
 
 [[test]]
 name = "store_installation_public"

@@ -2873,7 +2873,9 @@ impl Gateway {
         )
     }
 
-    /// Construct an action-capable Gateway over one recovered erasure host.
+    /// Construct an action-capable Gateway over one recovered erasure host,
+    /// for tests only: it installs no execution profile, and neither its
+    /// registration nor any request is checked against the trust policy.
     ///
     /// The host remains the exclusive owner of the [`pos_core::store::EventStore`]; the action
     /// registry receives only the same read-only containment gate used by the
@@ -2884,16 +2886,16 @@ impl Gateway {
     /// enters every admission's execution-profile security revision.
     ///
     /// The reviewed Gateway entry registers only where `registration` allows
-    /// it. This composition installs no execution profile, so the host table
-    /// alone then decides. A refused registration leaves the action registry
-    /// empty and [`Self::registration_active`] false; it does not fail the
-    /// composition.
+    /// it, and the host table alone then decides. A refused registration
+    /// leaves the action registry empty and [`Self::registration_active`]
+    /// false; it does not fail the composition.
     ///
     /// # Errors
     /// Returns [`CoreError::ModeBindingStale`] when the host's store is not
     /// bound to `mode`, [`GatewayError::AuthorizationUnavailable`] when `mode`
     /// refuses `authorization`, or a store error if the recovered host cannot
     /// be bound.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new_with_erasure_host_and_authorization(
         host: ErasureExecutionHostV1,
         bodies: impl IntoIterator<Item = EntityId>,
@@ -2912,6 +2914,7 @@ impl Gateway {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn authorized_with_registry(
         mut host: ErasureExecutionHostV1,
         authorization: GatewayAuthorization,

@@ -162,7 +162,8 @@ fn app_of(gateway: &Gateway) -> Router {
 /// The status of the Session read, which needs no registration.
 async fn session_status(gateway: &Gateway) -> TestResult<StatusCode> {
     let app = app_of(gateway);
-    Ok(send(&app, "GET", "/v1/session", None, None).await?.0)
+    let (status, _) = send(&app, "GET", "/v1/session", None, None).await?;
+    Ok(status)
 }
 
 /// The profile digest of one fresh live Decision Preview, or its refusal.
@@ -175,10 +176,11 @@ async fn live_preview(
         profile_id: LIVE.to_owned(),
         ..request.clone()
     };
-    let permit = permit(gateway).await?;
-    Ok(gateway
-        .create_decision_preview(permit, key, request)
-        .await
+    let answered = {
+        let permit = permit(gateway).await?;
+        gateway.create_decision_preview(permit, key, request).await
+    };
+    Ok(answered
         .map(|receipt| receipt.claim.profile_digest)
         .map_err(|error| format!("{error:?}")))
 }
@@ -430,14 +432,16 @@ async fn submit(
     key: &str,
     proposal: ProposedAction,
 ) -> Answer {
-    gateway
+    let timeline_id = timeline.to_string();
+    let answered = gateway
         .submit_human_action(HumanActionRequest {
-            timeline_id: &timeline.to_string(),
+            timeline_id: &timeline_id,
             proposal,
             idempotency_key: Some(key),
             observed_through: None,
         })
-        .await
+        .await;
+    answered
         .map(|action| (action.event().id, action.duplicate()))
         .map_err(|error| format!("{error:?}"))
 }
@@ -456,9 +460,8 @@ async fn simulate(
         proposal: move_of(actor()?, BODY, tick)?,
         observed_seq,
     };
-    Ok(gateway
-        .submit_simulated_action(request)
-        .await
+    let answered = gateway.submit_simulated_action(request).await;
+    Ok(answered
         .map(|outcome| (outcome.receipt.event_id, outcome.retried))
         .map_err(|error| format!("{error:?}")))
 }
@@ -473,12 +476,12 @@ async fn committed_preview(
         profile_id: LIVE.to_owned(),
         ..request.clone()
     };
-    let permit = permit(gateway).await?;
-    Ok(gateway
-        .create_decision_preview(permit, key, request)
-        .await
-        .map_err(|error| format!("{error:?}"))?
-        .preview_id)
+    let answered = {
+        let permit = permit(gateway).await?;
+        gateway.create_decision_preview(permit, key, request).await
+    };
+    let receipt = answered.map_err(|error| format!("{error:?}"))?;
+    Ok(receipt.preview_id)
 }
 
 /// The Events of `timeline`, or `None` where the store does not record it.

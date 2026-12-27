@@ -489,9 +489,10 @@ Each fresh request under the registration reads the current TPS1, so any refusal
 stops it without a restart: a revocation, an expired TPS1, a dropped signing root or profile
 minimum, a failed Air-Gapped clock check, or a trust state that cannot be read at that moment. A
 fresh Decision Preview, `submitAction` and `submitSimulatedAction` are then
-`409 incompatible-profile`, no approver runs and nothing is recorded. A retry of an action accepted
-earlier still answers its stored result, and reads, exports and `appendSignal` are unchanged. A
-later TPS1 that accepts the row again lets requests through without a restart.
+`409 incompatible-profile`, no approver runs, and there is no Event, no factual Timeline and no
+quota count. A retry of an action accepted earlier still answers its stored result, and reads,
+exports and `appendSignal` are unchanged. A later TPS1 that accepts the row again lets requests
+through without a restart.
 
 A `serve` that starts while the row is refused registers nothing until it is restarted.
 `submitAction` then still answers exact retries and is otherwise `400 unsupported-version`, and

@@ -329,11 +329,11 @@ no route creates an Actuation.
   all answer the same `404 not-found-or-unavailable`. The preview's consent is checked next, and a
   revoked one is `403 revoked`, also for an exact retry. One store command then answers, in
   order, `403 deleted` for an erased factual Timeline, the exact retry (`200`),
-  `409 idempotency-conflict`, `409 append-conflict`, `409 incompatible-profile` for a live
-  profile the current trust policy refuses, the per-minute quota and the Timeline ceilings
-  (`429`), the ActionApprover (`422 approval-rejected`) and the commit (`201`). A refused live
-  profile records nothing: no factual Timeline, no Event and no quota count. A stale
-  `observed_seq` of a recorded factual Timeline is answered by the commit, so it gets the
+  `409 idempotency-conflict`, `409 append-conflict` for an absent factual Timeline,
+  `409 incompatible-profile` for a live profile the current trust policy refuses, the per-minute
+  quota and the Timeline ceilings (`429`), the ActionApprover (`422 approval-rejected`) and the
+  commit (`201`). A refused live profile leaves no Event, no factual Timeline and no quota count.
+  A stale `observed_seq` of a recorded factual Timeline is answered by the commit, so it gets the
   refusal too.
 - **The release composition.** The release composition installs a World composition only when it
   was started with `--allow-positive-registration` over an installed live profile; otherwise every
