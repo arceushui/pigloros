@@ -590,8 +590,9 @@ async fn a_refused_key_deletion_stays_pending_until_the_file_is_written() -> Tes
         serving.keys()?.remove_person_key(&unlogged),
         Err(ResidentKeyRemovalErrorV1::Unavailable)
     );
-    host.status_with("Keys that an erasure can't delete: 1, since")
-        .await?;
+    assert!(host
+        .status()
+        .contains("Keys that an erasure can't delete: 1, since"));
     assert!(host.holds(other_key)?);
     serving.stop().await?;
     Ok(())
