@@ -377,6 +377,66 @@ no route creates an Actuation.
   (`retryable: true`) before attempting anything: a client retries later. Reads and every other
   route stay available.
 
+## Preview evidence (Draft)
+
+`GET /v1/decision-previews/{preview_id}/evidence` (`getPreviewEvidence`) is not served yet. It
+takes `ensemble_id`, `cursor` and `knowledge_cursor`. Without `ensemble_id` it answers the preview
+part only: `forks`, `reactions` and `knowledge` are empty. It needs the grant
+`preview-evidence.read` (resource `decision-preview.evidence`), with `ensemble_id` also
+`ensemble.read`, and only the preview's acting entity may read it. A score or a weight is not part
+of the evidence; it is read from the preview, Preference and OptionSpec routes.
+
+- **Envelope.** `id` is the preview ID and `generation` the preview's. `mode_profile` and
+  `execution_profile` are the ensemble's binding with `ensemble_id`, else the preview's.
+  `provenance.digest` is a domain-tagged hash over the preview's digest and, with `ensemble_id`,
+  the ensemble claim ID and, for every Fork in ordinal order whether included or not, its ordinal,
+  state, `fork_generation` and disclosed result digest, each null written as CBOR null. It covers
+  no digest of a withheld Event. The exact bytes are fixed with the route.
+- **Reactions.** A reaction is an Event that a simulation rule wrote; a signal a client posted is
+  never one. `inputs` holds the last 16 of the `inputs_total` inputs: Fork changes in plan order,
+  then Events by `seq`. So the change a rule took its value from is kept. A Driver's own step is
+  not an input. Declared inputs of that step, when a Driver declares any, arrive later as a
+  separate optional member, so `inputs_total` keeps its meaning. `inputs` say what a rule read;
+  they are not a claim that one thing causes another.
+- **Knowledge.** One entry per area of every included Fork: the Event types it may write and
+  reads, the range `from_seq` to `through_seq` of the Events it was given before the last committed
+  Tick, and the last 8 of its `changes_total` changes, without `rationale`. Only `basis: derived`
+  is sent; `recorded` is held for a later design, with its four members null. It is empty, and
+  listed in `availability` as `unavailable`, when the installed Drivers are not those of the run.
+- **Plugins.** `release_digest` is null for a bundled Plugin. `capability_set_hash` and
+  `may_write` say what a Plugin may write, not which code ran; both are null for every Plugin when
+  the installed composition is not the room revision's. `trust_state` is today's.
+- **Missing states.**
+
+  | State | Answer |
+  |---|---|
+  | Missing, another Principal's or actor's preview, or an ensemble of another preview | the same `404 not-found-or-unavailable` |
+  | No `preview-evidence.read`, or no `ensemble.read` with `ensemble_id` | `403 unauthorized` |
+  | No Event-read grant | `200`; `reactions` and `knowledge` empty and listed once each in `availability` as `unauthorized` |
+  | A consent revoked or invalid: the preview's, with `ensemble_id` also both of the ensemble's | `403 revoked` or `403 consent-invalid` |
+  | Preview not committed, or failed | `409 preview-not-ready`, retryable only while it may still commit |
+  | With `ensemble_id`, the parent Timeline, a Fork Timeline or the request content erased | `410 deleted`, before consent is checked |
+  | A Preference or OptionSpec revision erased, or without `ensemble_id` the factual Timeline | `200` with `replay_claim: unverifiable-artifacts-missing` |
+  | A Fork still running; or every Fork ended and none complete | `409 counterfactual-incomplete`, retryable only while one runs |
+  | Every Fork ended and some complete | `200` with the complete ones; the others have `included: false` |
+  | A Fork with more declared inputs than `evidence_declared_inputs` | `409 resource-limit-exceeded`, not retryable |
+  | The read passes five seconds | `504 temporarily-unavailable`, retryable |
+
+  `reactions` is listed in `availability` as `deleted` only when the factual Timeline is erased;
+  an erased Preference or OptionSpec revision withholds nothing else. `claims.replay_claim` covers
+  every Fork, shown or not. Calibration and uncertainty are `unavailable` until something measures
+  them.
+- **Pages.** `cursor` pages `reactions` by Fork ordinal, then `seq`; a page ends at 1,024
+  reactions, before 1 MiB or at the end of a Fork. `knowledge_cursor` pages `knowledge` by Fork
+  ordinal, `entity_id` and `writes`; a page takes at most 512 entries or 512 KiB, and reactions
+  fill the rest of the 1 MiB. The two move separately, and a list asked for without its cursor
+  starts at its first page. A cursor binds the preview, the ensemble, a hash of every Fork
+  generation and the redaction generation. A changed Fork generation is
+  `409 mixed-fork-generation`, a changed redaction generation `409 append-conflict`, and a cursor
+  of another resource, or sent in the other cursor's parameter, `400 invalid-request`.
+- Evidence is built on every read and stored nowhere. A client does not keep it (see
+  [Client cache](#client-cache)).
+
 ## Projection
 
 `GET /v1/timelines/{timeline_id}/projection` (`getProjection`) is served. It folds the committed

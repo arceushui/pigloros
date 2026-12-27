@@ -4562,7 +4562,8 @@
               "erasure-scope-too-large",
               "erasure-quota-exhausted",
               "erasure-admissions-closed",
-              "origin-refused"
+              "origin-refused",
+              "preview-not-ready"
             ]
           },
           "schema_id": {
@@ -8510,6 +8511,14 @@
       "title": "Origin refused",
       "statuses": [
         403
+      ]
+    },
+    {
+      "code": "preview-not-ready",
+      "type": "urn:pigloros:gateway:v1:problem:preview-not-ready",
+      "title": "Preview not ready",
+      "statuses": [
+        409
       ]
     }
   ]

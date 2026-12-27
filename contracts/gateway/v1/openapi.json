@@ -4536,13 +4536,31 @@
         "tags": [
           "evidence"
         ],
-        "description": "Draft: Read reactions, trace, uncertainty, Calibration Report status, provenance and claim strength. It is not registered by the current Gateway router; its golden examples validate the contract shape only.",
+        "description": "Draft: Read the evidence of one preview: without `ensemble_id` the preview part only, with it also the Forks of that ensemble, their reactions and what each area had been given. It needs `preview-evidence.read`, with `ensemble_id` also `ensemble.read`, and the Event-read grant for reactions and knowledge. It is not registered by the current Gateway router; its golden examples validate the contract shape only.",
         "parameters": [
           {
             "$ref": "#/components/parameters/PreviewId"
           },
           {
+            "name": "ensemble_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Ulid"
+            },
+            "description": "An ensemble of this preview."
+          },
+          {
             "$ref": "#/components/parameters/PageCursor"
+          },
+          {
+            "name": "knowledge_cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/PageCursor"
+            },
+            "description": "Continuation of `knowledge` from `knowledge_next_cursor`."
           }
         ],
         "responses": {
@@ -4562,7 +4580,7 @@
             }
           },
           "400": {
-            "description": "`invalid-request` or `unsupported-version`.",
+            "description": "`invalid-request` or `unsupported-version`; a cursor of another resource, or one sent in the other cursor's parameter, is `invalid-request`.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -4592,7 +4610,7 @@
             }
           },
           "403": {
-            "description": "`origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
+            "description": "`unauthorized` without `preview-evidence.read`, or without `ensemble.read` with `ensemble_id`; `revoked` or `consent-invalid` for the preview's consent and, with `ensemble_id`, both ensemble consents; `origin-refused` for a `Host`, `Origin` or absolute-form target the loopback listener does not answer to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -4607,7 +4625,7 @@
             }
           },
           "404": {
-            "description": "`not-found-or-unavailable`: identical for a missing and a protected resource; it never enumerates.",
+            "description": "`not-found-or-unavailable`: identical for a missing preview, another Principal's or actor's, and an ensemble of another preview; it never enumerates.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -4622,7 +4640,82 @@
             }
           },
           "409": {
-            "description": "`counterfactual-incomplete` or `append-conflict` (stale cursor).",
+            "description": "`preview-not-ready` (retryable until the preview commits, not once it failed), `counterfactual-incomplete` (retryable while a Fork runs, not when every Fork ended and none is complete), `resource-limit-exceeded` (a Fork over the declared-input limit, not retryable), `mixed-fork-generation` (a Fork generation changed under a cursor) or `append-conflict` (the redaction generation changed under a cursor).",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "`deleted`: with `ensemble_id`, the parent factual Timeline, a Fork Timeline or the request content is erased. It is answered before consent is checked.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "`resource-limit-exceeded`: too many concurrent requests; retryable.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "`internal-safe-failure`, also when a recomputed node digest differs from the recorded one.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`temporarily-unavailable`.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/CacheControl"
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "`temporarily-unavailable`: the read passed its five-second budget.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -5829,7 +5922,8 @@
               "erasure-scope-too-large",
               "erasure-quota-exhausted",
               "erasure-admissions-closed",
-              "origin-refused"
+              "origin-refused",
+              "preview-not-ready"
             ]
           },
           "schema_id": {
@@ -9407,7 +9501,7 @@
         "$id": "urn:pigloros:gateway:v1:schema:preview-evidence",
         "x-pigloros-maturity": "draft",
         "type": "object",
-        "description": "Reactions, trace, uncertainty, Calibration Report status, provenance and claim strength of one preview. Evidence classes are separate members and never substitute for one another; Plugin metadata is digest-bound disclosure without Plugin authority.",
+        "description": "Forks, reactions, knowledge, authorization, uncertainty, Calibration Report status, provenance and claim strength of one preview. Evidence classes are separate members and never substitute for one another; no member states a causal claim. `id` is the preview ID and `generation` the preview's. `provenance.digest` is a domain-tagged hash over the preview's digest and, with `ensemble_id`, the ensemble claim ID and then, for every Fork in ordinal order whether included or not, its ordinal, state, `fork_generation` and disclosed result digest, each null as CBOR null; it covers no digest of a withheld Event. `mode_profile` and `execution_profile` are the ensemble's binding with `ensemble_id`, else the preview's.",
         "allOf": [
           {
             "$ref": "urn:pigloros:gateway:v1:schema:resource-envelope"
@@ -9423,9 +9517,12 @@
           "availability",
           "preview_id",
           "ensemble_id",
+          "forks",
           "reactions",
-          "trace",
-          "trace_next_cursor",
+          "next_cursor",
+          "knowledge",
+          "knowledge_next_cursor",
+          "authorization",
           "uncertainty",
           "calibration",
           "claims",
@@ -9449,6 +9546,57 @@
               }
             ]
           },
+          "forks": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "fork_ordinal",
+                "fork_generation",
+                "state",
+                "replay_claim",
+                "included"
+              ],
+              "properties": {
+                "fork_ordinal": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 15
+                },
+                "fork_generation": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "state": {
+                  "allOf": [
+                    {
+                      "$ref": "urn:pigloros:gateway:v1:schema:lifecycle-state"
+                    }
+                  ],
+                  "enum": [
+                    "admitted",
+                    "forking",
+                    "complete",
+                    "incomplete",
+                    "failed",
+                    "degraded"
+                  ]
+                },
+                "replay_claim": {
+                  "$ref": "urn:pigloros:gateway:v1:schema:replay-claim"
+                },
+                "included": {
+                  "type": "boolean"
+                }
+              }
+            }
+          },
           "reactions": {
             "type": "array",
             "maxItems": 1024,
@@ -9462,7 +9610,11 @@
                 "event_id",
                 "entity_id",
                 "kind",
-                "event_schema_id"
+                "event_schema_id",
+                "tick",
+                "node_digest",
+                "inputs_total",
+                "inputs"
               ],
               "properties": {
                 "fork_ordinal": {
@@ -9497,61 +9649,173 @@
                   "type": "string",
                   "minLength": 1,
                   "maxLength": 256
-                }
-              }
-            },
-            "description": "Committed reactions in Timeline Order; `fork_ordinal` is null on the factual Timeline."
-          },
-          "trace": {
-            "type": "array",
-            "maxItems": 1024,
-            "items": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": [
-                "ordinal",
-                "kind",
-                "timeline_id",
-                "seq",
-                "node_digest",
-                "input_digests"
-              ],
-              "properties": {
-                "ordinal": {
-                  "type": "integer",
-                  "minimum": 0,
-                  "maximum": 9007199254740991
                 },
-                "kind": {
-                  "enum": [
-                    "authorization",
-                    "knowledge",
-                    "derivation"
-                  ]
-                },
-                "timeline_id": {
-                  "$ref": "urn:pigloros:gateway:v1:schema:ulid"
-                },
-                "seq": {
-                  "type": "integer",
+                "tick": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
                   "minimum": 1,
                   "maximum": 9007199254740991
                 },
                 "node_digest": {
                   "$ref": "urn:pigloros:gateway:v1:schema:digest"
                 },
-                "input_digests": {
-                  "type": "array",
+                "inputs_total": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0,
+                  "maximum": 9007199254740991,
+                  "description": "Every declared input of the reaction except the Driver's own step node. Declared inputs of that step node, when a Driver declares any, arrive as a separate optional member, so this count keeps its meaning."
+                },
+                "inputs": {
+                  "type": [
+                    "array",
+                    "null"
+                  ],
                   "maxItems": 16,
                   "items": {
-                    "$ref": "urn:pigloros:gateway:v1:schema:digest"
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "kind",
+                          "seq"
+                        ],
+                        "properties": {
+                          "kind": {
+                            "const": "event"
+                          },
+                          "seq": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 9007199254740991
+                          }
+                        }
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "kind",
+                          "effective_tick",
+                          "ordinal",
+                          "entity_id",
+                          "field",
+                          "value_micro",
+                          "rationale"
+                        ],
+                        "properties": {
+                          "kind": {
+                            "const": "intervention"
+                          },
+                          "effective_tick": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 9007199254740991
+                          },
+                          "ordinal": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 1023
+                          },
+                          "entity_id": {
+                            "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+                          },
+                          "field": {
+                            "$ref": "urn:pigloros:gateway:v1:schema:domain-key"
+                          },
+                          "value_micro": {
+                            "type": "integer",
+                            "minimum": -9007199254740991,
+                            "maximum": 9007199254740991
+                          },
+                          "rationale": {
+                            "$ref": "urn:pigloros:gateway:v1:schema:draft-label"
+                          }
+                        }
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "kind",
+                          "class",
+                          "node_digest"
+                        ],
+                        "properties": {
+                          "kind": {
+                            "const": "other"
+                          },
+                          "class": {
+                            "enum": [
+                              "exogenous-frozen",
+                              "intervention-assigned",
+                              "endogenous-recomputed",
+                              "fixed-policy",
+                              "presentation-only"
+                            ]
+                          },
+                          "node_digest": {
+                            "$ref": "urn:pigloros:gateway:v1:schema:digest"
+                          }
+                        }
+                      }
+                    ]
+                  },
+                  "description": "The last 16 inputs in order: Fork changes in plan order, then Events by `seq`. Null, with `inputs_total`, when no inputs are recorded."
+                }
+              },
+              "allOf": [
+                {
+                  "if": {
+                    "properties": {
+                      "fork_ordinal": {
+                        "type": "null"
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "tick": {
+                        "type": "null"
+                      }
+                    }
+                  }
+                },
+                {
+                  "if": {
+                    "properties": {
+                      "inputs_total": {
+                        "type": "null"
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "inputs": {
+                        "type": "null"
+                      }
+                    }
+                  },
+                  "else": {
+                    "properties": {
+                      "inputs": {
+                        "not": {
+                          "type": "null"
+                        }
+                      }
+                    }
                   }
                 }
-              }
+              ]
             },
-            "description": "The structured trace page, ordered by `ordinal`."
+            "description": "Reactions ordered by Fork ordinal, then `seq`; `fork_ordinal` is null on the factual Timeline. A reaction is an Event with a Driver output node."
           },
-          "trace_next_cursor": {
+          "next_cursor": {
             "oneOf": [
               {
                 "$ref": "urn:pigloros:gateway:v1:schema:page-cursor"
@@ -9560,6 +9824,209 @@
                 "type": "null"
               }
             ]
+          },
+          "knowledge": {
+            "type": "array",
+            "maxItems": 512,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "fork_ordinal",
+                "entity_id",
+                "writes",
+                "reads",
+                "from_seq",
+                "through_seq",
+                "changes_total",
+                "changes",
+                "basis"
+              ],
+              "properties": {
+                "fork_ordinal": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 15
+                },
+                "entity_id": {
+                  "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+                },
+                "writes": {
+                  "type": "array",
+                  "maxItems": 32,
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256
+                  },
+                  "minItems": 1,
+                  "uniqueItems": true
+                },
+                "reads": {
+                  "type": "array",
+                  "maxItems": 32,
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256
+                  },
+                  "uniqueItems": true
+                },
+                "from_seq": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 1,
+                  "maximum": 9007199254740991
+                },
+                "through_seq": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 1,
+                  "maximum": 9007199254740991
+                },
+                "changes_total": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "changes": {
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "maxItems": 8,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "effective_tick",
+                      "ordinal",
+                      "entity_id",
+                      "field",
+                      "value_micro"
+                    ],
+                    "properties": {
+                      "effective_tick": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 9007199254740991
+                      },
+                      "ordinal": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 1023
+                      },
+                      "entity_id": {
+                        "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+                      },
+                      "field": {
+                        "$ref": "urn:pigloros:gateway:v1:schema:domain-key"
+                      },
+                      "value_micro": {
+                        "type": "integer",
+                        "minimum": -9007199254740991,
+                        "maximum": 9007199254740991
+                      }
+                    }
+                  }
+                },
+                "basis": {
+                  "enum": [
+                    "derived",
+                    "recorded"
+                  ]
+                }
+              },
+              "allOf": [
+                {
+                  "if": {
+                    "properties": {
+                      "basis": {
+                        "const": "derived"
+                      }
+                    }
+                  },
+                  "then": {
+                    "properties": {
+                      "changes_total": {
+                        "not": {
+                          "type": "null"
+                        }
+                      },
+                      "changes": {
+                        "not": {
+                          "type": "null"
+                        }
+                      }
+                    }
+                  },
+                  "else": {
+                    "properties": {
+                      "from_seq": {
+                        "type": "null"
+                      },
+                      "through_seq": {
+                        "type": "null"
+                      },
+                      "changes_total": {
+                        "type": "null"
+                      },
+                      "changes": {
+                        "type": "null"
+                      }
+                    }
+                  }
+                }
+              ]
+            },
+            "description": "One entry per area of every included Fork, ordered by Fork ordinal, `entity_id`, then `writes`."
+          },
+          "knowledge_next_cursor": {
+            "oneOf": [
+              {
+                "$ref": "urn:pigloros:gateway:v1:schema:page-cursor"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "authorization": {
+            "type": "array",
+            "maxItems": 2,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "subject",
+                "consent_refs"
+              ],
+              "properties": {
+                "subject": {
+                  "enum": [
+                    "preview",
+                    "ensemble",
+                    "fork"
+                  ]
+                },
+                "consent_refs": {
+                  "type": "array",
+                  "maxItems": 2,
+                  "items": {
+                    "$ref": "urn:pigloros:gateway:v1:schema:ulid"
+                  },
+                  "minItems": 1,
+                  "uniqueItems": true
+                }
+              }
+            }
           },
           "uncertainty": {
             "$ref": "urn:pigloros:gateway:v1:schema:uncertainty"
@@ -9572,18 +10039,20 @@
             "additionalProperties": false,
             "required": [
               "replay_claim",
-              "reproducibility_class"
+              "counterfactual_claim"
             ],
             "properties": {
               "replay_claim": {
                 "$ref": "urn:pigloros:gateway:v1:schema:replay-claim"
               },
-              "reproducibility_class": {
-                "enum": [
-                  "recorded-replay",
-                  "profile-recomputation",
-                  "cross-profile-conformance",
-                  "live-unverified"
+              "counterfactual_claim": {
+                "oneOf": [
+                  {
+                    "$ref": "urn:pigloros:gateway:v1:schema:counterfactual-claim"
+                  },
+                  {
+                    "type": "null"
+                  }
                 ]
               }
             }
@@ -9598,7 +10067,9 @@
                 "plugin_id",
                 "version",
                 "release_digest",
-                "trust_state"
+                "trust_state",
+                "capability_set_hash",
+                "may_write"
               ],
               "properties": {
                 "plugin_id": {
@@ -9610,13 +10081,44 @@
                   "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
                 },
                 "release_digest": {
-                  "$ref": "urn:pigloros:gateway:v1:schema:digest"
+                  "oneOf": [
+                    {
+                      "$ref": "urn:pigloros:gateway:v1:schema:digest"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 "trust_state": {
                   "enum": [
                     "admitted",
-                    "revoked"
+                    "revoked",
+                    null
                   ]
+                },
+                "capability_set_hash": {
+                  "oneOf": [
+                    {
+                      "$ref": "urn:pigloros:gateway:v1:schema:digest"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "may_write": {
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "maxItems": 32,
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256
+                  },
+                  "uniqueItems": true
                 }
               }
             }
@@ -11908,21 +12410,7 @@
         ]
       }
     },
-    "trace_items": {
-      "value": 1024,
-      "unit": "items",
-      "scope": "per-phase",
-      "origin": "new",
-      "source": "pos-plugin-host MAX_TRACE_ANNOTATIONS",
-      "surface": "draft",
-      "direction": "response",
-      "enforced_by": {
-        "schema": [
-          "/components/schemas/PreviewEvidence/properties/trace/maxItems"
-        ]
-      }
-    },
-    "trace_inputs": {
+    "evidence_forks": {
       "value": 16,
       "unit": "items",
       "scope": "structural",
@@ -11932,8 +12420,135 @@
       "direction": "response",
       "enforced_by": {
         "schema": [
-          "/components/schemas/PreviewEvidence/properties/trace/items/properties/input_digests/maxItems"
+          "/components/schemas/PreviewEvidence/properties/forks/maxItems"
         ]
+      }
+    },
+    "evidence_inputs": {
+      "value": 16,
+      "unit": "items",
+      "scope": "structural",
+      "origin": "new",
+      "source": "Gateway v1 contract limit",
+      "surface": "draft",
+      "direction": "response",
+      "enforced_by": {
+        "schema": [
+          "/components/schemas/PreviewEvidence/properties/reactions/items/properties/inputs/maxItems"
+        ]
+      }
+    },
+    "evidence_knowledge_items": {
+      "value": 512,
+      "unit": "items",
+      "scope": "per-phase",
+      "origin": "new",
+      "source": "Gateway v1 contract limit",
+      "surface": "draft",
+      "direction": "response",
+      "enforced_by": {
+        "schema": [
+          "/components/schemas/PreviewEvidence/properties/knowledge/maxItems"
+        ]
+      }
+    },
+    "evidence_writes": {
+      "value": 32,
+      "unit": "items",
+      "scope": "structural",
+      "origin": "new",
+      "source": "Gateway v1 contract limit",
+      "surface": "draft",
+      "direction": "response",
+      "enforced_by": {
+        "schema": [
+          "/components/schemas/PreviewEvidence/properties/knowledge/items/properties/writes/maxItems"
+        ]
+      }
+    },
+    "evidence_reads": {
+      "value": 32,
+      "unit": "items",
+      "scope": "structural",
+      "origin": "new",
+      "source": "Gateway v1 contract limit",
+      "surface": "draft",
+      "direction": "response",
+      "enforced_by": {
+        "schema": [
+          "/components/schemas/PreviewEvidence/properties/knowledge/items/properties/reads/maxItems"
+        ]
+      }
+    },
+    "evidence_changes": {
+      "value": 8,
+      "unit": "items",
+      "scope": "structural",
+      "origin": "new",
+      "source": "Gateway v1 contract limit",
+      "surface": "draft",
+      "direction": "response",
+      "enforced_by": {
+        "schema": [
+          "/components/schemas/PreviewEvidence/properties/knowledge/items/properties/changes/maxItems"
+        ]
+      }
+    },
+    "evidence_authorization": {
+      "value": 2,
+      "unit": "items",
+      "scope": "structural",
+      "origin": "new",
+      "source": "Gateway v1 contract limit",
+      "surface": "draft",
+      "direction": "response",
+      "enforced_by": {
+        "schema": [
+          "/components/schemas/PreviewEvidence/properties/authorization/maxItems"
+        ]
+      }
+    },
+    "evidence_consent_refs": {
+      "value": 2,
+      "unit": "items",
+      "scope": "structural",
+      "origin": "new",
+      "source": "Gateway v1 contract limit",
+      "surface": "draft",
+      "direction": "response",
+      "enforced_by": {
+        "schema": [
+          "/components/schemas/PreviewEvidence/properties/authorization/items/properties/consent_refs/maxItems"
+        ]
+      }
+    },
+    "evidence_may_write": {
+      "value": 32,
+      "unit": "items",
+      "scope": "structural",
+      "origin": "new",
+      "source": "Gateway v1 contract limit",
+      "surface": "draft",
+      "direction": "response",
+      "enforced_by": {
+        "schema": [
+          "/components/schemas/PreviewEvidence/properties/plugins/items/properties/may_write/maxItems"
+        ]
+      }
+    },
+    "evidence_declared_inputs": {
+      "value": 3000000,
+      "unit": "items",
+      "scope": "per-phase",
+      "origin": "new",
+      "source": "Gateway v1 evidence read budget: declared inputs of one Fork generation (pos-runtime MAX_EVIDENCE_DECLARED_INPUTS_V1)",
+      "surface": "draft",
+      "direction": "request",
+      "enforced_by": {
+        "runtime": {
+          "code": "resource-limit-exceeded",
+          "status": 409
+        }
       }
     },
     "calibration_limitations": {
