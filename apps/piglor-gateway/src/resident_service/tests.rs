@@ -200,6 +200,23 @@ impl Host {
         fs::read_to_string(self.paths().status_file).unwrap_or_default()
     }
 
+    /// The status that holds `line`, once one does. A running Gateway takes
+    /// the file away while it changes what it says, so the caller checks its
+    /// other lines on this one read.
+    async fn status_with(&self, line: &str) -> TestResult<String> {
+        let deadline = Instant::now() + Duration::from_mins(1);
+        loop {
+            let status = self.status();
+            if status.contains(line) {
+                return Ok(status);
+            }
+            if Instant::now() > deadline {
+                return Err(format!("the status never said: {line}").into());
+            }
+            tokio::time::sleep(TICK).await;
+        }
+    }
+
     fn key_file_path(&self) -> std::path::PathBuf {
         self.state.path().join("resident-keys.v1")
     }
@@ -499,14 +516,9 @@ async fn a_served_host_assigns_copies_and_destroys_person_keys() -> TestResult {
         "no confirmed number was noted",
         serving.noted_number().await.is_some()
     );
-    eventually!(
-        "the status shows no confirmed copy",
-        host.status().contains("Confirmed copy: number")
-    );
-    assert!(host
-        .status()
-        .contains("Keys that an erasure can't delete: none"));
-    assert!(host.status().contains("New erasure requests: accepted"));
+    let status = host.status_with("Confirmed copy: number").await?;
+    assert!(status.contains("Keys that an erasure can't delete: none"));
+    assert!(status.contains("New erasure requests: accepted"));
 
     let receipt = serving.erase("private-subject-data").await?;
     serving.receipted(&receipt).await?;
@@ -534,14 +546,10 @@ async fn a_refused_key_deletion_stays_pending_until_the_file_is_written() -> Tes
 
     fs::set_permissions(host.state.path(), Permissions::from_mode(0o500))?;
     let receipt = serving.erase("private-subject-data").await?;
-    eventually!(
-        "the refused key wasn't reported",
-        host.status()
-            .contains("Keys that an erasure can't delete: 1, since")
-    );
-    assert!(host
-        .status()
-        .contains("because the key file can't be written"));
+    let status = host
+        .status_with("Keys that an erasure can't delete: 1, since")
+        .await?;
+    assert!(status.contains("because the key file can't be written"));
     assert!(!serving.has_receipt(&receipt).await?);
     assert!(host.holds(key_id)?);
     assert_eq!(
@@ -556,11 +564,8 @@ async fn a_refused_key_deletion_stays_pending_until_the_file_is_written() -> Tes
     fs::set_permissions(host.state.path(), Permissions::from_mode(0o700))?;
     serving.receipted(&receipt).await?;
     assert!(!host.holds(key_id)?);
-    eventually!(
-        "the status kept the refused key",
-        host.status()
-            .contains("Keys that an erasure can't delete: none")
-    );
+    host.status_with("Keys that an erasure can't delete: none")
+        .await?;
     // The log names the key now, so it can be removed once more.
     let removal = ResidentPersonKeyRemovalV1 {
         key_id,
@@ -585,9 +590,8 @@ async fn a_refused_key_deletion_stays_pending_until_the_file_is_written() -> Tes
         serving.keys()?.remove_person_key(&unlogged),
         Err(ResidentKeyRemovalErrorV1::Unavailable)
     );
-    assert!(host
-        .status()
-        .contains("Keys that an erasure can't delete: 1, since"));
+    host.status_with("Keys that an erasure can't delete: 1, since")
+        .await?;
     assert!(host.holds(other_key)?);
     serving.stop().await?;
     Ok(())
@@ -651,10 +655,7 @@ async fn an_older_database_closes_the_routes_until_the_erasure_is_repeated() -> 
         serving.status_of("/v1/ledger").await? == StatusCode::OK
     );
     // The routes open before the upkeep has written the status of that pass.
-    eventually!(
-        "the status kept the repeat",
-        host.status().contains("Erasures still to be repeated: 0")
-    );
+    host.status_with("Erasures still to be repeated: 0").await?;
     assert_ne!(serving.person_key(actor()?).await?, key_id);
     serving.stop().await?;
     Ok(())
@@ -722,12 +723,10 @@ async fn a_refused_key_keeps_the_routes_closed_after_an_older_database() -> Test
     );
     fs::set_permissions(host.state.path(), Permissions::from_mode(0o500))?;
     let again = serving.erase("private-subject-data").await?;
-    eventually!(
-        "the refused key wasn't reported",
-        host.status()
-            .contains("because the key file can't be written")
-    );
-    assert!(host.status().contains("Erasures still to be repeated: 1"));
+    let status = host
+        .status_with("because the key file can't be written")
+        .await?;
+    assert!(status.contains("Erasures still to be repeated: 1"));
     assert!(!serving.has_receipt(&again).await?);
     assert_eq!(
         serving.status_of("/v1/ledger").await?,
@@ -878,11 +877,8 @@ async fn a_start_with_a_full_log_leaves_the_key_pending() -> TestResult {
     // The erasure can't delete the key, so no entry names it.
     fs::set_permissions(host.state.path(), Permissions::from_mode(0o500))?;
     serving.erase("private-subject-data").await?;
-    eventually!(
-        "the refused key wasn't reported",
-        host.status()
-            .contains("Keys that an erasure can't delete: 1, since")
-    );
+    host.status_with("Keys that an erasure can't delete: 1, since")
+        .await?;
     serving.stop().await?;
     fs::set_permissions(host.state.path(), Permissions::from_mode(0o700))?;
     // One entry so large that no other fits beside it, so the start can't log
@@ -987,7 +983,7 @@ async fn a_start_does_not_wait_for_a_hung_second_place() -> TestResult {
     let receipt = serving.erase("private-subject-data").await?;
     serving.receipted(&receipt).await?;
     assert!(!host.holds(key_id)?);
-    assert!(host.status().contains("Copy job: out since"));
+    host.status_with("Copy job: out since").await?;
     serving.stop().await?;
     Ok(())
 }
@@ -1019,7 +1015,7 @@ async fn a_hung_copy_does_not_keep_the_town_closed() -> TestResult {
         "the routes stayed closed",
         serving.status_of("/v1/ledger").await? == StatusCode::OK
     );
-    assert!(host.status().contains("Copy job: out since"));
+    host.status_with("Copy job: out since").await?;
     serving.stop().await?;
     Ok(())
 }
@@ -1124,11 +1120,8 @@ async fn the_status_says_why_erasure_requests_are_refused() -> TestResult {
     let host = Host::new()?;
     crate::erasure_admissions::execute(&["close".to_owned(), host.world.fixture.path.clone()])?;
     let serving = host.serve()?;
-    eventually!(
-        "the refusal wasn't reported",
-        host.status()
-            .contains("New erasure requests: refused, because the operator closed admissions")
-    );
+    host.status_with("New erasure requests: refused, because the operator closed admissions")
+        .await?;
     serving.stop().await?;
     Ok(())
 }
