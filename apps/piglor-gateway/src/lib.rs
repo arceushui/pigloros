@@ -100,6 +100,7 @@ pub mod store_installation;
 // Public so its crate-only items satisfy `unreachable_pub` and
 // `clippy::redundant_pub_crate`, as `host_timelines` above.
 pub mod subject_export;
+pub mod telemetry;
 #[cfg(target_os = "linux")]
 pub mod trust_policy_operator;
 pub mod world_bodies;
@@ -1538,6 +1539,8 @@ pub struct Gateway {
     action_readiness: simulated_action::ActionAdmissionReadinessV1,
     /// The counterfactual Timelines, quota and worker wake.
     counterfactual: counterfactual_service::CounterfactualStateV1,
+    /// The counters and the line queue of this Gateway.
+    telemetry: telemetry::TelemetryV1,
 }
 
 enum GatewayProtection {
@@ -2732,6 +2735,7 @@ impl Gateway {
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
         .schedule_startup_consent_cleanup())
     }
@@ -2767,6 +2771,7 @@ impl Gateway {
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -2994,6 +2999,7 @@ impl Gateway {
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -3042,6 +3048,7 @@ impl Gateway {
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -3080,6 +3087,7 @@ impl Gateway {
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -3119,6 +3127,7 @@ impl Gateway {
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -3157,6 +3166,7 @@ impl Gateway {
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
         .schedule_startup_consent_cleanup())
     }
@@ -3195,6 +3205,7 @@ impl Gateway {
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -4297,6 +4308,7 @@ impl Gateway {
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
     }
 
@@ -4319,6 +4331,7 @@ impl Gateway {
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
     }
 
@@ -4350,6 +4363,7 @@ impl Gateway {
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
     }
 }
@@ -8486,6 +8500,7 @@ mod tests {
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         };
         assert!(matches!(
             fail_create.create_timeline("x", None).await,
@@ -8511,6 +8526,7 @@ mod tests {
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         };
         assert!(matches!(
             fail_list.create_timeline("x", None).await,
@@ -8562,6 +8578,7 @@ mod tests {
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         };
         assert!(matches!(
             missing
@@ -8610,6 +8627,7 @@ mod tests {
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
     }
 

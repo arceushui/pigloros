@@ -280,6 +280,11 @@ fn with_fallbacks(routes: Router<AppState>) -> Router<AppState> {
 fn finish(routes: Router<AppState>, state: AppState, max_body_bytes: usize) -> Router {
     routes
         .layer(DefaultBodyLimit::max(max_body_bytes))
+        // Inside the problem layer, so the answer still carries its code.
+        .layer(middleware::from_fn_with_state(
+            state.gateway.clone(),
+            crate::telemetry::layer::observe,
+        ))
         .layer(middleware::from_fn(problem_instance))
         .layer(middleware::map_response(no_store))
         .with_state(state)
@@ -1579,6 +1584,23 @@ mod tests {
                 .test_ok();
             assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {route}");
         }
+    }
+
+    /// The telemetry layer names every route the router serves.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_telemetry_table_names_every_route() {
+        let served = PROTECTED_ROUTES
+            .iter()
+            .map(|(_, route)| *route)
+            .chain(["/", "/ledger", "/health", "/v1/ledger"])
+            .chain(["/v1/bridges/owntracks"])
+            .collect::<BTreeSet<_>>();
+        let named = crate::telemetry::layer::ROUTES
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>();
+        assert_eq!(named, served);
     }
 
     #[test]
@@ -3520,6 +3542,7 @@ osf_link = \"https://osf.io/example\"\n";
                     action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(
                     ),
                     counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+                    telemetry: crate::telemetry::TelemetryV1::default(),
                 },
                 ledger_view: LedgerView::default(),
                 ledger_write: LedgerWriteMode::Disabled,
