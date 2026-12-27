@@ -169,10 +169,11 @@ PLACEHOLDERS = {
     "<message>": "message",
     "<correlation>": "5f" * 16,
     "<hash>": "ab" * 32,
-    # A captured consent, room or erasure echoed by a later response.
+    # A captured consent, room, erasure or export echoed by a later response.
     "{consent}": SAMPLE_ULID,
     "{room}": SAMPLE_ULID,
     "{erasure}": SAMPLE_ULID,
+    "{export}": SAMPLE_ULID,
 }
 
 
@@ -745,6 +746,7 @@ def check_example(
         errors += mode_profile_errors(response["body"], frozen=frozen)
     errors += contract.header_errors(declared, response.get("headers"))
     errors += result_errors(example)
+    errors += generation_errors(example)
     if errors:
         raise ContractError(f"{name}: response invalid: {errors[:3]}")
 
@@ -845,6 +847,26 @@ def result_errors(example: dict) -> list[str]:
     if example["operation_id"] == "getEnsembleResult":
         errors += unsafe_integers(example["response"].get("body"))
     return errors
+
+
+# The member list of each resource that has a `generation`; a Fork is its own member.
+RESOURCE_MEMBER_LISTS = {"getFork": None, "getEnsemble": "forks", "getEnsembleResult": "members"}
+ENDED_STATES = ("complete", "incomplete", "failed")
+
+
+def generation_errors(example: dict) -> list[str]:
+    """`generation` of a Fork, an ensemble and its result is 1 plus its ended members."""
+    operation_id = example["operation_id"]
+    response = example["response"]
+    if operation_id not in RESOURCE_MEMBER_LISTS or response["status"] != 200:
+        return []
+    body = response["body"]
+    name = RESOURCE_MEMBER_LISTS[operation_id]
+    members = [body] if name is None else members_of(body, name)
+    ended = sum(member.get("state") in ENDED_STATES for member in members)
+    if body.get("generation") == ended + 1:
+        return []
+    return [f"generation: {body.get('generation')!r} is not 1 plus the {ended} ended members"]
 
 
 def fork_ordinal_errors(body: object) -> list[str]:
@@ -1596,6 +1618,7 @@ def check_fixtures(
                     .replace("{timeline}", SAMPLE_ULID)
                     .replace("{room}", SAMPLE_ULID)
                     .replace("{erasure}", SAMPLE_ULID)
+                    .replace("{export}", SAMPLE_ULID)
                 )
                 template, operation = contract.operation_for(exchange["method"], concrete)
                 body = restore(expect["body"]["json"])
