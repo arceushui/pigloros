@@ -14,10 +14,10 @@ git checkout-index --prefix="$staged_tree/" -a
 # Running inside the staged tree applies its .cargo config and toolchain file.
 for directory in "$@"; do
     lockfile=${directory}Cargo.lock
-    echo "pre-commit: verify staged $lockfile from ${directory}Cargo.toml"
+    echo "lockfiles: verify staged $lockfile from ${directory}Cargo.toml"
     (cd "$staged_tree/$directory" && cargo update --workspace)
     if ! cmp -s <(git show ":$lockfile") "$staged_tree/$lockfile"; then
-        echo "pre-commit: $lockfile is stale for the staged manifests; Cargo would change it. Update and stage it before committing" >&2
+        echo "lockfiles: $lockfile is stale for the staged manifests; Cargo would change it. Update it and commit it" >&2
         # diff exits 1 on a difference, which must not end the script here.
         diff -u --label "staged $lockfile" --label "expected $lockfile" \
             <(git show ":$lockfile") "$staged_tree/$lockfile" >&2 || true

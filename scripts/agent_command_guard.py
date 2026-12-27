@@ -331,6 +331,8 @@ def check_words(words: list[str], depth: int = 0) -> Verdict:
         elif head in WRAPPERS:
             words = skip_options(words[1:], WRAPPERS[head])
             words = words[POSITIONAL_PREFIX.get(head, 0):]
+            while head == "env" and words and "=" in words[0]:
+                words = words[1:]
         elif head == "rustup" and len(words) > 2 and words[1] == "run":
             words = words[3:]
         else:
@@ -364,9 +366,10 @@ def abbreviates(word: str, options: set[str]) -> bool:
     return len(name) >= 4 and any(option.startswith(name) for option in options)
 
 
-def config_verdict(assignment: str) -> Verdict:
+def config_verdict(assignment: str, literal: bool = True) -> Verdict:
+    """Judge ``key=value``; with ``--config-env`` the value only names a variable."""
     key, _, value = assignment.partition("=")
-    if key.lower() == "core.hookspath":
+    if key.lower() == "core.hookspath" and not (literal and value == ".githooks"):
         return ASK, NO_VERIFY_REASON
     if REBASE_CONFIG.match(key) and value.lower() not in {"false", "0", "no", "off"}:
         return ASK, REWRITE_REASON
@@ -425,10 +428,10 @@ def check_git(args: list[str]) -> Verdict:
             if found := config_verdict(option[2:]):
                 return found
         elif option.startswith("--config-env="):
-            if found := config_verdict(option.split("=", 1)[1]):
+            if found := config_verdict(option.split("=", 1)[1], literal=False):
                 return found
         elif option in {"-c", "--config-env"} and len(args) > 1:
-            if found := config_verdict(args[1]):
+            if found := config_verdict(args[1], literal=option == "-c"):
                 return found
         args = args[2:] if option in GIT_GLOBAL_VALUE_OPTIONS else args[1:]
     if not args:
