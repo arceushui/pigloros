@@ -8,8 +8,9 @@ use pos_core::{CounterfactualStoreErrorV1, ErasureHostErrorV1, ForkGenerationV1}
 use pos_runtime::counterfactual::coordinator::CounterfactualPendingCommitV1;
 
 use super::super::member_run::{
-    AdmittedV1, ForkRefusalV1, GuardFailureV1, GuardedReadV1, SuffixOutcomeV1,
+    AdmittedV1, ForkRefusalV1, GuardFailureV1, GuardedReadV1, ResumeStepRefusalV1, SuffixOutcomeV1,
 };
+use super::super::plan_rebuild::ResumeRefusalV1;
 use super::super::records::{FailureV1, ForkProvenanceV1};
 use super::*;
 
@@ -64,16 +65,18 @@ fn sealed() -> CounterfactualResultV1 {
     }
 }
 
-/// How a member double answers the two steps that decide its run.
+/// How a member double answers the steps that decide its run.
 #[derive(Clone)]
 struct Script {
     fork: Result<Ulid, ForkRefusalV1>,
+    rebuild: Result<(), ResumeStepRefusalV1>,
     suffix: Result<SuffixOutcomeV1, GuardFailureV1>,
 }
 
 fn completes() -> Script {
     Script {
         fork: Ok(timeline()),
+        rebuild: Ok(()),
         suffix: Ok(SuffixOutcomeV1::Completed(sealed())),
     }
 }
@@ -149,7 +152,11 @@ impl MemberPortsV1 for MemberDouble {
         Err(GuardFailureV1::StalePin)
     }
 
-    async fn load_receipt(&mut self, _: u64) -> Result<(), GuardFailureV1> {
+    async fn rebuild_step(&mut self) -> Result<(), ResumeStepRefusalV1> {
+        self.0.rebuild
+    }
+
+    async fn load_receipt(&mut self, _: u64) -> Result<(), ResumeStepRefusalV1> {
         Ok(())
     }
 
@@ -746,6 +753,54 @@ async fn a_stale_poisoned_or_held_member_writes_nothing() {
         stopped(refused_fork(ForkRefusalV1::Guard(GuardFailureV1::Held))).await,
         ClaimOutcomeV1::PoisonedStopped
     );
+}
+
+/// Run a claim whose committed member 0 answers its rebuild with `refusal`.
+async fn resumed_refusal(refusal: ResumeRefusalV1) -> (ClaimOutcomeV1, Store) {
+    let script = Script {
+        rebuild: Err(ResumeStepRefusalV1::Read(refusal)),
+        ..completes()
+    };
+    let mut store = Store {
+        held: BTreeMap::from([(0, committed(3))]),
+        ..scripted([(0, script)])
+    };
+    let (outcome, _) = run(&mut store, 2).await;
+    assert_eq!(store.ran, [0]);
+    assert!(store.results.is_empty());
+    (outcome, store)
+}
+
+#[tokio::test]
+async fn a_resumed_member_that_ends_the_claim_leaves_the_marker_only() {
+    let cases = [
+        (ClaimEndV1::InputDeleted, "input-deleted"),
+        (ClaimEndV1::Corrupt, "internal-safe-failure"),
+    ];
+    for (end, code) in cases {
+        let (outcome, store) = resumed_refusal(ResumeRefusalV1::Claim(end)).await;
+        assert_eq!(outcome, ClaimOutcomeV1::Marked);
+        assert_eq!(store.markers, [marker(MemberStateV1::Failed, Some(code))]);
+    }
+}
+
+#[tokio::test]
+async fn a_resumed_member_that_cannot_be_read_leaves_the_claim_unread() {
+    let (outcome, store) = resumed_refusal(ResumeRefusalV1::Unread).await;
+    assert_eq!(outcome, ClaimOutcomeV1::Unread);
+    assert!(store.markers.is_empty());
+}
+
+#[tokio::test]
+async fn an_uncommitted_member_keeps_its_fork_timeline_when_it_stops_early() {
+    let timeline_id = Ulid::from(HELD);
+    let mut store = Store {
+        held: BTreeMap::from([(0, HeldMemberV1::Uncommitted { timeline_id })]),
+        ..scripted([(0, fails())])
+    };
+    run(&mut store, 1).await;
+    let expected = failed(0, Some(timeline_id), "counterfactual-incomplete");
+    assert_eq!(summaries(&store), [expected]);
 }
 
 fn committed(tick: u64) -> HeldMemberV1 {

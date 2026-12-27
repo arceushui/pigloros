@@ -1,23 +1,37 @@
 use std::sync::Arc;
 
-use pos_core::{Seq, TimelineId};
+use pos_core::{
+    AuthenticatedPrincipalResultV1, AuthorityGranteeV1, AuthorityPersistenceHostV1,
+    AuthorityPersistenceStateV1, AuthorityRegistrySnapshotV1, AuthorityRoleV1,
+    AuthorityTrustRootSealV1, AuthorityViewV1, CapabilityGrantDraftV1, CapabilityGrantV1,
+    CapabilityRevocationDraftV1, CapabilityRevocationV1, CapabilityScopeDraftV1, CapabilityScopeV1,
+    ConsentGrantRefDraftV1, ConsentGrantRefV1, ConsentGrantStatusV1, Hash, PrincipalRefV1, Seq,
+    TimelineId, WallTime,
+};
 use pos_store::memory::MemoryStore;
 use ulid::Ulid;
 
 use super::*;
 use crate::{
     authorization::{
-        test_authorization_for, test_sourced_authorization_for, GatewayConsentRevocationV1,
-        GatewayConsentV1,
+        test_authorization_for, test_sourced_authorization_for, GatewayAuthenticationAdapter,
+        GatewayAuthenticationError, GatewayAuthenticationRequest, GatewayConsentRevocationV1,
+        GatewayConsentV1, GatewayConsentedAuthorityV1, GatewayPinnedAuthorityV1,
     },
-    executor::counterfactual::records::{
-        ConsentRefsV1, CounterfactualKindV1, EventRefV1, ParentCutV1, RoomRevisionRefV1,
+    executor::counterfactual::{
+        commit::sources::tests::must,
+        records::{
+            ConsentRefsV1, CounterfactualKindV1, EventRefV1, ParentCutV1, RoomRevisionRefV1,
+        },
     },
 };
 
 const ACTOR: u128 = 0x52;
 const ROOM: u128 = 21;
 const GRANT: u128 = 22;
+/// The recorded references of the room and grant consents.
+const ROOM_REFERENCE: u8 = 61;
+const GRANT_REFERENCE: u8 = 62;
 
 fn record(room: u128, grant: u128) -> ClaimRecordV1 {
     ClaimRecordV1 {
@@ -55,7 +69,7 @@ fn consent(id: u128, revoked: bool) -> GatewayConsentV1 {
     let granted = GatewayConsentV1::new(
         EventId::from_ulid(Ulid::from(id)),
         EntityId::from_ulid(Ulid::from(ACTOR)),
-        Seq::from_u64(1),
+        Seq::from_u64(u64::try_from(id).unwrap_or_default()),
         false,
         true,
     );
@@ -130,4 +144,196 @@ async fn a_composition_that_cannot_prove_consents_is_refused() {
     assert_eq!(refusal(Some(test_authorization_for(actor))).await, refused);
     let unreadable = test_sourced_authorization_for(actor);
     assert_eq!(refusal(Some(unreadable)).await, refused);
+}
+
+fn hash(value: u8) -> Hash {
+    Hash::from_bytes([value; 32])
+}
+
+fn principal() -> PrincipalRefV1 {
+    must(PrincipalRefV1::try_new([1; 16], "gateway.test"))
+}
+
+/// One grant of the Principal on the authority Timeline `timeline`.
+fn capability(
+    id: u8,
+    timeline: u8,
+    issuance: u64,
+    epoch: u64,
+    consent: Option<u8>,
+) -> CapabilityGrantV1 {
+    let scope = must(CapabilityScopeV1::try_from_draft(CapabilityScopeDraftV1 {
+        resources: vec!["timeline.events".to_owned()],
+        actions: vec!["read".to_owned()],
+        purposes: vec!["read".to_owned()],
+        audiences: vec!["gateway".to_owned()],
+        actor_entity_ids: vec![EntityId::from_ulid(Ulid::from(ACTOR))],
+        subject_ids: Vec::new(),
+        participant_ids: Vec::new(),
+        plugin_id: None,
+        principal_roles: vec![AuthorityRoleV1::Actor],
+        max_uses: 1,
+        budget: 1,
+        environment_constraints: Vec::new(),
+    }));
+    must(CapabilityGrantV1::try_from_draft(CapabilityGrantDraftV1 {
+        grant_id: hash(id),
+        grantor: principal(),
+        grantee: AuthorityGranteeV1::Principal(principal()),
+        trust_domain: "gateway.test".to_owned(),
+        scope,
+        valid_from_position: Seq::from_u64(issuance),
+        valid_until_position: Seq::from_u64(50),
+        parent_grant_id: None,
+        delegation_depth: 0,
+        max_delegation_depth: 0,
+        permitted_delegate_classes: Vec::new(),
+        consent_references: consent.into_iter().map(hash).collect(),
+        policy_revision: hash(4),
+        issuance_timeline: TimelineId::from_ulid(Ulid::from(u128::from(timeline))),
+        issuance_seq: Seq::from_u64(issuance),
+        revocation_epoch: epoch,
+        revocation_fence: None,
+        authority_registry_digest: hash(3),
+    }))
+}
+
+fn registry(grants: &[CapabilityGrantV1]) -> AuthorityRegistrySnapshotV1 {
+    let mut bindings: Vec<Hash> = grants
+        .iter()
+        .map(|grant| must(grant.binding_digest()))
+        .collect();
+    bindings.sort_unstable();
+    must(AuthorityRegistrySnapshotV1::try_new(
+        &AuthorityTrustRootSealV1::for_composition_root(),
+        hash(3),
+        vec![hash(9)],
+        bindings,
+        Vec::new(),
+    ))
+}
+
+/// The chain of one grant `id` that references `consent`, on its own authority
+/// Timeline, whose revocation epoch `epoch` revoked siblings leave behind.
+fn chain(id: u8, consent: Option<u8>, epoch: u8) -> AuthorityViewV1 {
+    let held = capability(id, id, 1, 0, consent);
+    let siblings: Vec<CapabilityGrantV1> = (1..=epoch)
+        .map(|step| {
+            let issuance = 2 * u64::from(step);
+            capability(10 * id + step, id, issuance, u64::from(step) - 1, None)
+        })
+        .collect();
+    let mut grants = siblings.clone();
+    grants.push(held.clone());
+    let attested = registry(&grants);
+    let host = AuthorityPersistenceHostV1::new(&attested);
+    let mut state = AuthorityPersistenceStateV1::new();
+    must(state.issue_grant(must(host.authorize_grant(&held)), held.clone()));
+    for (step, sibling) in (1..=epoch).zip(siblings) {
+        must(state.issue_grant(must(host.authorize_grant(&sibling)), sibling.clone()));
+        let draft = CapabilityRevocationDraftV1 {
+            grant_id: sibling.grant_id(),
+            authority_timeline: sibling.issuance_timeline(),
+            fence_position: Seq::from_u64(2 * u64::from(step) + 1),
+            revocation_epoch: u64::from(step),
+            policy_revision: hash(4),
+            authority_registry_digest: hash(3),
+        };
+        let revocation = must(CapabilityRevocationV1::try_from_draft(draft));
+        let permit = must(host.authorize_revocation(&sibling, &revocation));
+        must(state.revoke_grant(permit, revocation));
+    }
+    must(state.view(held.grant_id()))
+}
+
+/// The recorded reference `id` of the consent granted at `position`.
+fn reference(id: u8, position: u128) -> ConsentGrantRefV1 {
+    let actor = EntityId::from_ulid(Ulid::from(ACTOR));
+    must(ConsentGrantRefV1::try_from_draft(ConsentGrantRefDraftV1 {
+        consent_id: hash(id),
+        subject_id: actor,
+        grantee_id: actor,
+        data_categories: vec!["timeline.events".to_owned()],
+        purposes: vec!["read".to_owned()],
+        audiences: vec!["gateway".to_owned()],
+        action_classes: vec!["read".to_owned()],
+        valid_from: WallTime::from_micros(1),
+        valid_until: WallTime::from_micros(100),
+        withdrawal_retention_policy: "retain-none".to_owned(),
+        policy_revision: hash(4),
+        issuer: principal(),
+        issuer_evidence: hash(5),
+        consent_timeline: TimelineId::from_ulid(Ulid::from(90_u128)),
+        grant_position: Seq::from_u64(must(u64::try_from(position))),
+        status: ConsentGrantStatusV1::Active,
+        revocation_fence: None,
+        authority_registry_digest: hash(3),
+    }))
+}
+
+/// A guard never authenticates.
+struct NoAuthentication;
+
+impl GatewayAuthenticationAdapter for NoAuthentication {
+    fn authenticate(
+        &self,
+        _request: &GatewayAuthenticationRequest,
+    ) -> Result<AuthenticatedPrincipalResultV1, GatewayAuthenticationError> {
+        Err(GatewayAuthenticationError::Unavailable)
+    }
+}
+
+/// The epoch a guard answers on a pin whose consent-bound chains are `chains`
+/// and whose root chain is at revocation epoch 5.
+async fn guarded_epoch(chains: Vec<AuthorityViewV1>) -> Result<u64, GuardFailureV1> {
+    let consents = GatewayConsentsV1::new(
+        TimelineId::from_ulid(Ulid::from(90_u128)),
+        Seq::from_u64(30),
+        EntityId::from_ulid(Ulid::from(ACTOR)),
+        vec![
+            reference(ROOM_REFERENCE, ROOM),
+            reference(GRANT_REFERENCE, GRANT),
+        ],
+        vec![consent(ROOM, false), consent(GRANT, false)],
+    );
+    let timeline = TimelineId::from_ulid(Ulid::from(90_u128));
+    let consented = GatewayConsentedAuthorityV1::new(chains, timeline, Some(consents));
+    let root = chain(9, None, 5);
+    let pinned = GatewayPinnedAuthorityV1::new(root, registry(&[]), Some(consented));
+    let mut gateway = Gateway::new(Box::new(MemoryStore::default()));
+    gateway.authorization = Some(Arc::new(GatewayAuthorization::new_pinned(
+        Arc::new(NoAuthentication),
+        pinned,
+    )));
+    let guard = must(gateway.guard_member_step(&record(ROOM, GRANT)).await);
+    let epoch = guard.revocation_epoch();
+    drop(guard);
+    drop(gateway);
+    epoch
+}
+
+/// The room and grant chains at those revocation epochs, in both list orders.
+fn both_orders(room: u8, grant: u8) -> [Vec<AuthorityViewV1>; 2] {
+    let room = chain(1, Some(ROOM_REFERENCE), room);
+    let grant = chain(2, Some(GRANT_REFERENCE), grant);
+    [vec![room.clone(), grant.clone()], vec![grant, room]]
+}
+
+#[tokio::test]
+async fn the_epoch_is_that_of_the_grant_consents_chain_wherever_it_is_listed() {
+    // The room chain's epoch moves first, then the grant chain's.
+    for (room, grant) in [(2, 3), (4, 3), (4, 1)] {
+        for chains in both_orders(room, grant) {
+            assert_eq!(guarded_epoch(chains).await, Ok(u64::from(grant)));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_pin_without_a_chain_for_the_grant_consent_gives_no_epoch() {
+    let room = chain(1, Some(ROOM_REFERENCE), 2);
+    let unrelated = chain(2, None, 3);
+    for chains in [Vec::new(), vec![room, unrelated]] {
+        assert_eq!(guarded_epoch(chains).await, Err(GuardFailureV1::StalePin));
+    }
 }

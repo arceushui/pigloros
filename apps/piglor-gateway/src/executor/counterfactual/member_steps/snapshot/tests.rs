@@ -271,7 +271,7 @@ fn assert_same_dry_run<S: RecordingStore>(history: &History<S>) {
             .into_iter()
             .map(|target| (target.target_schema_id, target.target_field)),
     );
-    let direct = steps.with_execution(EPOCH, &targets, &[], |execution| {
+    let direct = steps.with_execution(EPOCH, &targets, &history.values, |execution| {
         execution.declare(&history.store, &mut registry, &history.values)
     });
     let snapshot = capture(history);

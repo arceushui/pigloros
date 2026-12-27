@@ -22,6 +22,19 @@ use crate::{
 #[must_use]
 pub struct MemberGuardV1 {
     _fence: SharedFence,
+    revocation_epoch: Option<u64>,
+}
+
+impl MemberGuardV1 {
+    /// The revocation epoch of the claim's grant consent, for a step that reads
+    /// it; it comes from the pin the consents were checked against.
+    ///
+    /// # Errors
+    /// [`GuardFailureV1::StalePin`] when that pin holds no chain for the grant
+    /// consent. Such a step writes nothing.
+    pub fn revocation_epoch(&self) -> Result<u64, GuardFailureV1> {
+        self.revocation_epoch.ok_or(GuardFailureV1::StalePin)
+    }
 }
 
 /// How `consents` stop the claim of `record`, if they do.
@@ -58,17 +71,25 @@ pub(crate) fn current_pin(
 }
 
 impl Gateway {
-    /// The fence, still held, and how the consents read under it stop the claim
-    /// of `record`; `None` when the pin cannot be brought or proven current.
+    /// The guard, its fence still held, and how the consents read under it stop
+    /// the claim of `record`; `None` when the pin cannot be brought or proven
+    /// current.
     async fn fenced_consent_stop(
         &self,
         record: &ClaimRecordV1,
-    ) -> Option<(SharedFence, Option<ConsentStopV1>)> {
+    ) -> Option<(MemberGuardV1, Option<ConsentStopV1>)> {
         let authorization = self.authorization.as_deref()?;
         self.bring_current(authorization).await.ok()?;
         let fence = authorization.commit_fence().await;
         let reread = self.source_record(authorization).await;
-        current_pin(authorization, reread).map(|consents| (fence, stop_of(&consents, record)))
+        current_pin(authorization, reread).map(|consents| {
+            let grant = EventId::from_ulid(record.consent_refs.grant);
+            let guard = MemberGuardV1 {
+                _fence: fence,
+                revocation_epoch: authorization.consent_revocation_epoch(grant),
+            };
+            (guard, stop_of(&consents, record))
+        })
     }
 
     /// Check both consents of a claim and answer how they stop it.
@@ -106,7 +127,7 @@ impl Gateway {
     ) -> Result<MemberGuardV1, GuardFailureV1> {
         let fenced = self.fenced_consent_stop(record).await;
         match fenced {
-            Some((fence, None)) => Ok(MemberGuardV1 { _fence: fence }),
+            Some((guard, None)) => Ok(guard),
             Some((_, Some(cause))) => Err(GuardFailureV1::Consent(cause)),
             None => Err(GuardFailureV1::StalePin),
         }

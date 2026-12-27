@@ -2,11 +2,12 @@
 //!
 //! The member's Fork Timeline comes from its admission receipt. A committed
 //! generation's parent cut digest comes from its stored frontier and the rest
-//! of its provenance from the claim's room revision and parent cut.
+//! of its provenance from the claim's room revision and parent cut. A resumed
+//! member's cut Tick and admission provenance digest come from the frontier too.
 
 use pos_core::{
     CounterfactualStoreErrorV1, ErasureHostErrorV1, ErasureReferenceV1, ForkGenerationV1,
-    RecomputationFrontierBytesV1, TimelineId,
+    FrontierSuffixBindingV1, RecomputationFrontierBytesV1, TimelineId,
 };
 use pos_runtime::{CounterfactualHostPortsV1, ErasureExecutionHostV1};
 use ulid::Ulid;
@@ -27,7 +28,8 @@ pub(super) struct CommittedV1 {
     pub(super) at: ForkGenerationV1,
     pub(super) tick: u64,
     pub(super) plan_digest: [u8; 32],
-    parent_cut_digest: [u8; 32],
+    pub(super) parent_cut_digest: [u8; 32],
+    pub(super) suffix_binding: Option<FrontierSuffixBindingV1>,
 }
 
 /// What the counterfactual store holds of a committed generation.
@@ -57,6 +59,7 @@ fn with_frontier(
                         tick,
                         plan_digest: *frontier.plan_digest().as_bytes(),
                         parent_cut_digest: *frontier.parent_cut_digest().as_bytes(),
+                        suffix_binding: frontier.suffix_binding(),
                     })
                 })
         })
@@ -216,23 +219,33 @@ fn held_child(
         let Some(generation) = generation else {
             return Ok(HeldMemberV1::Uncommitted { timeline_id });
         };
-        let parent = TimelineId::from_ulid(claim.record.parent_cut.timeline_id);
-        check_erasure(host, parent)
-            .and_then(|()| {
-                on_fork(host, child, |ports| {
-                    generation
-                        .and_then(|at| committed_at(ports, at))
-                        .or_else(lost_for_good)
-                })
-            })
-            .and_then(|held| held.map_err(store_refusal))
-            .and_then(|held| match held {
-                ForkHeldV1::Lost => Ok(HeldMemberV1::Lost),
-                ForkHeldV1::Committed(committed) => {
-                    committed_member(host, claim, member, timeline_id, committed)
-                }
-            })
+        committed_record(host, claim, child, generation).and_then(|held| match held {
+            ForkHeldV1::Lost => Ok(HeldMemberV1::Lost),
+            ForkHeldV1::Committed(committed) => {
+                committed_member(host, claim, member, timeline_id, committed)
+            }
+        })
     })
+}
+
+/// What the store holds of the committed `generation` of `child`, checked for
+/// an erased parent before its records are read; an erased Fork is refused too.
+pub(super) fn committed_record(
+    host: &mut ErasureExecutionHostV1,
+    claim: ClaimRefV1<'_>,
+    child: TimelineId,
+    generation: Result<ForkGenerationV1, CounterfactualStoreErrorV1>,
+) -> Result<ForkHeldV1, WriteRefusalV1> {
+    let parent = TimelineId::from_ulid(claim.record.parent_cut.timeline_id);
+    check_erasure(host, parent)
+        .and_then(|()| {
+            on_fork(host, child, |ports| {
+                generation
+                    .and_then(|at| committed_at(ports, at))
+                    .or_else(lost_for_good)
+            })
+        })
+        .and_then(|held| held.map_err(store_refusal))
 }
 
 /// Read what the store holds of member `member` of the claim.
