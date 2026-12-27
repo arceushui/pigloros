@@ -112,10 +112,10 @@ impl LiveRowV1 {
 
 /// Whether `row` refuses a fresh action; a route without one is never refused.
 async fn refused_by(row: Option<LiveRowV1>) -> bool {
-    match row {
-        Some(row) => row.refuses().await,
-        None => false,
-    }
+    let Some(row) = row else {
+        return false;
+    };
+    row.refuses().await
 }
 
 /// One entry of the launch composition: its name and its registration into the
