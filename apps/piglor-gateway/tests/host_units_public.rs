@@ -13,6 +13,7 @@ mod tests {
         include_str!("../../../deploy/systemd/drop-ins/air-gapped-local-erasure.conf");
     const ERASURE_PROVISION: &str =
         include_str!("../../../deploy/systemd/piglor-gateway-local-erasure-provision.service");
+    const JOURNAL: &str = include_str!("../../../deploy/systemd/journald@pigloros.conf");
 
     const LOCAL_SERVE: &str = "ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db";
     const AIR_GAPPED_SERVE: &str = "ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-air-gapped-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db";
@@ -71,11 +72,39 @@ mod tests {
             assert_eq!(starting_with(unit, "ExecStart"), [serve]);
             assert_eq!(
                 starting_with(unit, "ReadWritePaths"),
-                ["ReadWritePaths=/var/lib/pigloros /run/pigloros"]
+                [
+                    "ReadWritePaths=/var/lib/pigloros",
+                    "ReadWritePaths=/run/pigloros"
+                ]
             );
             assert_eq!(starting_with(unit, "LoadCredential"), [RESIDENT_KEYS]);
+            assert_eq!(
+                starting_with(unit, "RuntimeDirectory"),
+                ["RuntimeDirectory=pigloros", "RuntimeDirectoryMode=0750"]
+            );
+            assert_eq!(
+                starting_with(unit, "LogNamespace"),
+                ["LogNamespace=pigloros"]
+            );
             assert!(starting_with(unit, "Sockets").is_empty());
         }
+    }
+
+    #[test]
+    fn the_gateway_journal_keeps_a_line_about_a_week() {
+        let settings = JOURNAL
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            settings,
+            [
+                "[Journal]",
+                "MaxRetentionSec=7day",
+                "MaxFileSec=1day",
+                "SystemMaxUse=64M",
+            ]
+        );
     }
 
     #[test]

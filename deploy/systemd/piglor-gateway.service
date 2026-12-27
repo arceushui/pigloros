@@ -11,6 +11,7 @@ StateDirectory=pigloros
 StateDirectoryMode=0700
 RuntimeDirectory=pigloros
 RuntimeDirectoryMode=0750
+LogNamespace=pigloros
 # A relative path: a host without resident keys has no such file and still starts.
 LoadCredentialEncrypted=pigloros.resident-keys:pigloros.resident-keys.cred
 ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db
@@ -20,7 +21,8 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 PrivateTmp=yes
 ProtectHome=yes
 ProtectSystem=strict
-ReadWritePaths=/var/lib/pigloros /run/pigloros
+ReadWritePaths=/var/lib/pigloros
+ReadWritePaths=/run/pigloros
 
 [Install]
 WantedBy=multi-user.target

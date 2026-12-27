@@ -70,6 +70,14 @@ pub enum MarkerAppendV1 {
     Existing(Event),
 }
 
+impl MarkerAppendV1 {
+    /// Whether the marker was appended now.
+    #[must_use]
+    pub const fn was_appended(&self) -> bool {
+        matches!(self, Self::Appended(_))
+    }
+}
+
 const fn read_bounds() -> EventReadBounds {
     EventReadBounds::new(MAX_RECORD_BYTES, TERMINAL_EVENT_TYPE.len(), 0, usize::MAX)
 }

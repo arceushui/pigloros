@@ -313,7 +313,7 @@ pub const SUFFIX_STATE_OWNER_V1: &str = "counterfactual.suffix";
 const MAX_SUFFIX_TICK_SPAN: u64 = MAX_COUNTERFACTUAL_RESULT_CHECKPOINTS_V1 as u64 - 1;
 const SUFFIX_STATE_DOMAIN: &[u8] = b"PiglorOS.CounterfactualSuffixState.v1\0";
 /// Events per recovery read: one Tick batch, so a Tick never needs two.
-const PAGE_EVENTS: u64 = MAX_PIPELINE_DRAFTS_PER_BATCH as u64;
+pub(super) const PAGE_EVENTS: u64 = MAX_PIPELINE_DRAFTS_PER_BATCH as u64;
 /// Total payload and Event type bytes of one recovery read: one Tick batch,
 /// whose content bytes already count every payload and Event type, so one
 /// honest Tick always fits one read.
@@ -324,7 +324,7 @@ const PAGE_TOTAL_BYTES: usize = MAX_PIPELINE_DRAFT_BATCH_BYTES;
 /// The payload cap equals the total cap on purpose: one honest draft may
 /// carry nearly all of its batch's bytes, so no single payload needs a
 /// tighter cap than the whole page.
-const PAGE_BOUNDS: EventReadBounds = EventReadBounds::new_with_total_bytes(
+pub(super) const PAGE_BOUNDS: EventReadBounds = EventReadBounds::new_with_total_bytes(
     MAX_PIPELINE_DRAFT_BATCH_BYTES,
     MAX_FORK_EVENT_TYPE_BYTES_V1,
     usize::MAX,
@@ -907,48 +907,16 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
         Ok(None)
     }
 
-    /// [`Self::committed_invalidation`], then the parent cut check of `M`;
+    /// [`committed_invalidation`], then the parent cut check of `M`;
     /// nothing is staged first.
     fn checked_invalidation<M: TickSeamV1<S>>(
         &self,
         request: &CounterfactualSuffixRequestV1<'_>,
     ) -> Result<(CounterfactualBasisV1, SuffixInvalidationV1), CounterfactualSuffixErrorV1> {
-        let committed = self.committed_invalidation(request)?;
+        let committed =
+            committed_invalidation(self.store, &request.receipt, request.plan.plan_digest)?;
         M::check_parent_cut(self.store, request.plan).map_err(|error| parent_cut_error(&error))?;
         Ok(committed)
-    }
-
-    /// Read the persisted basis, prove the receipt's generation is the
-    /// committed one, and read and bind its `SIV1`.
-    fn committed_invalidation(
-        &self,
-        request: &CounterfactualSuffixRequestV1<'_>,
-    ) -> Result<(CounterfactualBasisV1, SuffixInvalidationV1), CounterfactualSuffixErrorV1> {
-        let receipt = request.receipt;
-        let generation = receipt.generation();
-        let basis = self
-            .store
-            .current_counterfactual_basis(generation.fork)
-            .map_err(CounterfactualSuffixErrorV1::Store)?;
-        if basis.generation != generation.generation {
-            return Err(CounterfactualSuffixErrorV1::Store(
-                CounterfactualStoreErrorV1::MixedForkGeneration,
-            ));
-        }
-        let invalidation = self
-            .store
-            .read_generation_artifact(generation, receipt.invalidation_digest())
-            .map_err(CounterfactualSuffixErrorV1::Store)?
-            .and_then(|bytes| SuffixInvalidationV1::from_canonical_cbor(&bytes).ok())
-            .filter(|invalidation| {
-                Hash::from_bytes(invalidation.invalidation_digest) == receipt.invalidation_digest()
-            })
-            .ok_or(CounterfactualSuffixErrorV1::RecoveryMismatch)?;
-        if invalidation.plan_digest == request.plan.plan_digest {
-            Ok((basis, invalidation))
-        } else {
-            Err(CounterfactualSuffixErrorV1::PlanMismatch)
-        }
     }
 
     /// Rebuild the committed suffix from the Fork Events after `commit_seq`
@@ -978,19 +946,21 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
         let first = self.first_checkpoint(context, &mut progress)?;
         let mut starts = BTreeMap::from([(first_tick, commit_seq.saturating_add(1))]);
         progress.advance(first_tick, first_head, first);
-        let mut next = first_head.saturating_add(1);
+        let mut rest = first_head.saturating_add(1)..=head;
         let mut tick_events = TickEventsV1::default();
-        while next <= head {
+        // Each turn takes a `Seq` and then the rest of its page, so the loop
+        // ends even if a read gave no Events.
+        while let Some(next) = rest.next() {
             let to = head.min(next.saturating_add(PAGE_EVENTS - 1));
             let page = self.read_page(context.fork(), next, to)?;
-            let count = page.len() as u64;
+            let others = page.len().saturating_sub(1);
+            rest.by_ref().take(others).for_each(drop);
             let mut walk = RecoveryWalkV1 {
                 progress: &mut progress,
                 tick_events: &mut tick_events,
                 starts: &mut starts,
             };
             walk.page(context, next, page)?;
-            next = next.saturating_add(count);
         }
         // Every Event after the first Tick belongs to a checkpointed Tick.
         if progress.head != head {
@@ -1024,27 +994,18 @@ impl<S: ?Sized + CounterfactualEventReadPortV1 + CounterfactualStorePortV1>
         )
     }
 
-    /// Read exactly a non-empty prefix of the Fork range `from..=to`.
-    ///
-    /// A read over [`PAGE_TOTAL_BYTES`] is halved until it fits; a single
-    /// Event over it is a failed read.
+    /// [`read_event_page`] of the Fork.
     fn read_page(
         &self,
         fork: TimelineId,
         from: u64,
-        mut to: u64,
+        to: u64,
     ) -> Result<Vec<Event>, CounterfactualSuffixErrorV1> {
-        loop {
-            match self
-                .store
-                .read_bounded(fork, page_range(from, to), PAGE_BOUNDS)
-            {
-                Err(CoreError::ReadBytesTooLarge { .. }) if to > from => {
-                    to = from + (to - from) / 2;
-                }
-                read => return exact_page(read, from, to),
-            }
-        }
+        read_event_page(
+            |range| self.store.read_bounded(fork, range, PAGE_BOUNDS),
+            from,
+            to,
+        )
     }
 
     /// Re-derive the first Tick's `RCP1`, whose committed Events follow
@@ -1411,6 +1372,59 @@ const fn page_range(from: u64, to: u64) -> SeqRange {
     SeqRange::bounded(Seq::from_u64(from), Seq::from_u64(to))
 }
 
+/// Read the persisted basis, prove the receipt's generation is the committed
+/// one, and read and bind its `SIV1` to the plan.
+pub(super) fn committed_invalidation<S: ?Sized + CounterfactualStorePortV1>(
+    store: &S,
+    receipt: &CounterfactualGenerationReceiptV1,
+    plan_digest: [u8; 32],
+) -> Result<(CounterfactualBasisV1, SuffixInvalidationV1), CounterfactualSuffixErrorV1> {
+    let generation = receipt.generation();
+    let basis = store
+        .current_counterfactual_basis(generation.fork)
+        .map_err(CounterfactualSuffixErrorV1::Store)?;
+    if basis.generation != generation.generation {
+        return Err(CounterfactualSuffixErrorV1::Store(
+            CounterfactualStoreErrorV1::MixedForkGeneration,
+        ));
+    }
+    let invalidation = store
+        .read_generation_artifact(generation, receipt.invalidation_digest())
+        .map_err(CounterfactualSuffixErrorV1::Store)?
+        .and_then(|bytes| SuffixInvalidationV1::from_canonical_cbor(&bytes).ok())
+        .filter(|invalidation| {
+            Hash::from_bytes(invalidation.invalidation_digest) == receipt.invalidation_digest()
+        })
+        .ok_or(CounterfactualSuffixErrorV1::RecoveryMismatch)?;
+    if invalidation.plan_digest == plan_digest {
+        Ok((basis, invalidation))
+    } else {
+        Err(CounterfactualSuffixErrorV1::PlanMismatch)
+    }
+}
+
+/// Read exactly a non-empty prefix of the Fork range `from..=to`.
+///
+/// A read over [`PAGE_TOTAL_BYTES`] is halved until it fits; a single Event
+/// over it is a failed read.
+pub(super) fn read_event_page(
+    read: impl Fn(SeqRange) -> Result<Vec<Event>, CoreError>,
+    from: u64,
+    to: u64,
+) -> Result<Vec<Event>, CounterfactualSuffixErrorV1> {
+    // Each retry halves the span, so 64 reads reach `from` over any span below 2^63.
+    let span = to.saturating_sub(from);
+    (0..u64::BITS)
+        .find_map(|halvings| {
+            let to = from.saturating_add(span >> halvings);
+            match read(page_range(from, to)) {
+                Err(CoreError::ReadBytesTooLarge { .. }) if to > from => None,
+                read => Some(exact_page(read, from, to)),
+            }
+        })
+        .unwrap_or(Err(STORAGE_FAILURE))
+}
+
 /// Require a read of `from..=to` to have succeeded with exactly its Events.
 fn exact_page(
     read: Result<Vec<Event>, CoreError>,
@@ -1443,7 +1457,7 @@ fn content_draft(draft: &EventDraft) -> EventDraft {
 }
 
 /// The draft content of one committed Event, without its wall time.
-fn committed_draft(event: Event) -> EventDraft {
+pub(super) fn committed_draft(event: Event) -> EventDraft {
     EventDraft {
         entity: event.entity,
         event_type: event.event_type,
@@ -1693,6 +1707,43 @@ mod tests {
             origin: None,
             payload_hash: Hash::from_bytes([0; 32]),
         }
+    }
+
+    /// Read `from..=to` where a read of more than `fit` Events is too large;
+    /// return the Events read and the ranges asked for.
+    fn paged(
+        fit: u64,
+        from: u64,
+        to: u64,
+    ) -> (Result<usize, CounterfactualSuffixErrorV1>, Vec<(u64, u64)>) {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let page = read_event_page(
+            |range| {
+                let start = range.from.as_u64();
+                let end = range.to.map_or(0, Seq::as_u64);
+                asked.borrow_mut().push((start, end));
+                let count = end - start + 1;
+                if count > fit {
+                    Err(CoreError::ReadBytesTooLarge { size: 1 })
+                } else {
+                    Ok((0..count).map(|_| event_of(0)).collect())
+                }
+            },
+            from,
+            to,
+        );
+        (page.map(|events| events.len()), asked.into_inner())
+    }
+
+    #[test]
+    fn a_page_too_large_is_halved_until_it_fits() {
+        assert_eq!(paged(2, 3, 10), (Ok(2), vec![(3, 10), (3, 6), (3, 4)]));
+    }
+
+    #[test]
+    fn one_event_too_large_fails_after_one_read_of_it() {
+        let asked = vec![(3, 6), (3, 4), (3, 3)];
+        assert_eq!(paged(0, 3, 6), (Err(STORAGE_FAILURE), asked));
     }
 
     #[test]

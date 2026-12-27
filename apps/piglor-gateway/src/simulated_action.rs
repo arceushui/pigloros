@@ -480,8 +480,9 @@ impl Gateway {
         commit: SimulatedCommitV1,
     ) -> Result<SimulatedActionOutcomeV1, SimulatedCommitErrorV1> {
         let now = Instant::now();
-        self.simulated_command(move |host| commit_simulated_action(host, &commit, now))
-            .await
+        let committing =
+            self.simulated_command(move |host| commit_simulated_action(host, &commit, now));
+        self.telemetry.commit(committing).await
     }
 
     /// Run one simulated-action store operation on the store worker; a

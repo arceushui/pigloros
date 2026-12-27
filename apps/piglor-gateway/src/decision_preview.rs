@@ -400,8 +400,9 @@ impl Gateway {
             max_events: self.limits.max_events_per_timeline,
             quota: Arc::clone(&self.decision_previews.quota),
         };
-        self.preview_command(move |host| commit_preview(host, commit, &limits, Instant::now()))
-            .await
+        let committing =
+            self.preview_command(move |host| commit_preview(host, commit, &limits, Instant::now()));
+        self.telemetry.commit(committing).await
     }
 
     /// `permit` again when the consent `consent_ref` is held and unrevoked;

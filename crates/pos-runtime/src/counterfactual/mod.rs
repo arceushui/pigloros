@@ -17,6 +17,8 @@ pub mod coordinator;
 #[cfg(target_os = "linux")]
 pub mod declared_generation;
 pub mod declared_observation;
+#[cfg(target_os = "linux")]
+pub mod evidence;
 pub mod host_ports;
 pub mod intervention_value;
 #[cfg(target_os = "linux")]

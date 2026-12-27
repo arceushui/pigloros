@@ -261,6 +261,15 @@
       "description": "The loopback listener does not answer to the request's Host, Origin or absolute-form target. The body was not read and nothing was recorded. Address the Gateway by a loopback name, or ask the operator to list the name; a retry alone never succeeds."
     },
     {
+      "code": "preview-not-ready",
+      "type": "urn:pigloros:gateway:v1:problem:preview-not-ready",
+      "title": "Preview not ready",
+      "statuses": [
+        409
+      ],
+      "description": "The preview has not committed, so it has no evidence. `retryable` is true while the preview may still commit and false once it failed."
+    },
+    {
       "code": "erasure-repeat-required",
       "type": "urn:pigloros:gateway:v1:problem:erasure-repeat-required",
       "title": "Erasure repeat required",

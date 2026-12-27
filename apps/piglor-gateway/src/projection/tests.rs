@@ -13,6 +13,7 @@ use crate::{
     decision_preview::tests::{on_host, served_with, Served},
     executor::{decision_preview::tests::actor, StoreExecutorError},
     simulated_action::NoInstalledActionCatalogueV1,
+    telemetry::tests::series,
     GatewayOperationV1,
 };
 
@@ -321,6 +322,21 @@ async fn a_cut_folds_only_its_prefix() {
     assert!(entities_of(&read_cut(&served, timeline, Some(0)).await).is_empty());
     let at_head = read_cut(&served, timeline, Some(3)).await;
     assert_eq!(at_head.page.entries.len(), 3);
+    stop(&served).await;
+    drop(served);
+}
+
+/// A read of a cut behind the head counts how far behind it is.
+#[tokio::test]
+async fn a_cut_behind_the_head_counts_its_lag() {
+    let directory = must(tempfile::tempdir());
+    let served = seeing(&directory).await;
+    let timeline = root_with(&served.gateway, &bodies(12)).await;
+    let view = read_cut(&served, timeline, Some(5)).await;
+    assert_eq!(view.at_seq, Seq::from_u64(5));
+    let text = series(&served.gateway.telemetry);
+    assert!(text.contains("piglor_projection_lag_events_bucket{le=\"1\"} 0\n"));
+    assert!(text.contains("piglor_projection_lag_events_bucket{le=\"10\"} 1\n"));
     stop(&served).await;
     drop(served);
 }
