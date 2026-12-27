@@ -237,11 +237,16 @@ impl Fixture {
         limits: &CommitLimitsV1,
         command: &CommitCommandV1,
     ) -> Result<CommittedClaimV1, CommitErrorV1> {
-        let mut state = CommitStateV1 {
-            quota: &mut self.quota,
-            timelines: &mut self.timelines,
+        let quota = Mutex::new(self.quota.clone());
+        let timelines = RwLock::new(std::mem::take(&mut self.timelines));
+        let state = CommitStateV1 {
+            quota: &quota,
+            timelines: &timelines,
         };
-        commit_request(&mut self.host, inputs, &mut state, limits, command)
+        let answer = commit_request(&mut self.host, inputs, &state, limits, command);
+        self.quota = must(quota.into_inner());
+        self.timelines = must(timelines.into_inner());
+        answer
     }
 
     fn commit(&mut self, command: &CommitCommandV1) -> CommittedClaimV1 {
