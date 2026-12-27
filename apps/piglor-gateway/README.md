@@ -33,6 +33,8 @@ cargo run -p piglor-gateway --locked -- \
   serve --profile gateway-mode-local-v1 127.0.0.1:8080 /tmp/piglor-gw.db
 ```
 
+To run it as a system service, see [Installing on a host](#installing-on-a-host).
+
 ### Host and Origin
 
 The loopback listener answers a request only when its `Host` is `localhost`, `127.0.0.1`, `[::1]`
@@ -75,7 +77,10 @@ composition-verified: they are not installed EPF1 profiles and claim no reproduc
   with IPv6 disabled the IPv6 files count as empty. Run it in a dedicated namespace, for example a
   unit with `PrivateNetwork=yes`, `NoNewPrivileges=yes`, an empty `CapabilityBoundingSet=` and
   `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`; HTTP clients join that namespace
-  (`JoinsNamespaceOf=`). The tests run in the equivalent `scripts/air-gapped-namespace.sh` shape.
+  (`JoinsNamespaceOf=`). The shipped
+  [Air-Gapped unit](../../deploy/systemd/air-gapped/piglor-gateway.service) is such a unit; see
+  [Reaching an Air-Gapped Gateway](#reaching-an-air-gapped-gateway). The tests run in the
+  equivalent `scripts/air-gapped-namespace.sh` shape.
 - **The store records its mode.** The first `serve` of an empty SQLite store binds it to the
   profile. A later `serve` must name the same profile; a populated store that no `serve` bound is
   refused (recreate development stores). Only `migrate-mode` changes the mode, while no other
@@ -348,8 +353,8 @@ An Air-Gapped deployment sets `deployment_scope = "air-gapped"` and also
 `drift_margin_seconds = <seconds>`, the largest clock error it allows.
 
 The command first claims `--out`, an absolute path, as a new file with mode `0600`: an existing
-file is refused before the store is touched, and the claimed file is removed again if a later step
-fails or panics. A run killed outright can leave an empty `--out` behind; it holds no bundle and
+file is refused before the store is touched, and the claimed file is removed again if a step fails
+or panics before the bundle is written and synced. A run killed outright can leave an empty `--out` behind; it holds no bundle and
 is safe to delete before the next run. The installed TPS1 must not be past its
 `offline_valid_through`, `--issued-by` must name a current, unrevoked TPS1 root with the
 `erasure-bundle/` key id prefix, and the TPS1 must not revoke the signer key
@@ -383,8 +388,22 @@ between them. The unit's `Conflicts=piglor-gateway.service` does this; never run
 serving Gateway by other means. The
 command holds the store lock shared, like every offline writer; the unit's
 `Conflicts=piglor-gateway.service` stops `serve` while it updates the key registry. The unit writes
-`/var/lib/pigloros/local-erasure-bundle.elb1` for the root `erasure-bundle/local`: move the file
-away once it is signed, and override `ExecStart` in a drop-in to name another root or epoch.
+`/var/lib/pigloros/local-erasure-bundle.elb1`: move the file away once it is signed. The unit names
+the root `erasure-bundle/local`. To name another root, add a drop-in,
+`piglor-gateway-local-erasure-provision.service.d/erasure-root.conf`:
+
+```ini
+[Service]
+Environment=PIGLOR_ERASURE_ROOT=erasure-bundle/airgap
+```
+
+A `--signer-epoch` or `--rotation` still needs a drop-in that replaces `ExecStart`.
+
+Once the file is synced, the command prints one line to standard output (the unit's journal):
+`signer_key_id erasure-signer/<64 lowercase hex characters>`. `sign-erasure-bundle` shows the same
+label and value before it asks for the passphrase; compare the two. A refused run prints no such
+line. If the line cannot be written, the command fails but the bundle file stays: the store is
+provisioned, and `sign-erasure-bundle` still shows the id.
 
 > **Warning:** the default `--expiry 0` emits a bundle that never expires: it stays valid until a
 > TPS1 revokes its root or signer key. Pass `--expiry <unix-seconds>` for a bundle that lapses on
@@ -445,8 +464,8 @@ also leave a hidden `.trust-state-*` directory in `/var/lib/pigloros`; it is saf
 
 `serve --require-local-erasure` composes the Local erasure authority over the `SQLite` store; it
 needs the store path and runs only under the serve unit, whose credential directory
-`/run/credentials/piglor-gateway.service` then holds exactly four more credentials (beside the
-three Fork-admission credentials when `--require-local-fork-authority` is also given):
+`/run/credentials/piglor-gateway.service` then holds exactly these four credentials (and the three
+Fork-admission credentials when `--require-local-fork-authority` is also given):
 
 | Credential | Content |
 |---|---|
@@ -466,6 +485,21 @@ trust, store or bundle error refuses startup with a payload-free reason; the Gat
 back to the closed erasure authority when the flag is given. Without the flag (and on a Memory
 store, which the flag refuses, or a non-Linux build) the Gateway composes the closed erasure
 authority, which admits no Local erasure and refuses a store that holds erasure requests.
+
+The shipped serve units do not pass the flag. A drop-in adds it with the four credentials: install
+[`local-erasure.conf`](../../deploy/systemd/drop-ins/local-erasure.conf) for the Local unit, or
+[`air-gapped-local-erasure.conf`](../../deploy/systemd/drop-ins/air-gapped-local-erasure.conf) for
+the Air-Gapped unit, as `/etc/systemd/system/piglor-gateway.service.d/local-erasure.conf`. To serve
+[Local Fork admission](#local-fork-admission) too, install both drop-ins and a third one,
+`zz-fork-and-erasure.conf`, because only the last `ExecStart` counts:
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db --require-local-fork-authority --require-local-erasure
+```
+
+On an Air-Gapped host use `gateway-mode-air-gapped-v1` there.
 
 Once the host is recovered, a startup sweep deletes unreferenced erasure evidence objects once and
 logs only its count (`Swept(n)` or `Skipped`); a skipped sweep never fails startup. The erasure
@@ -499,16 +533,14 @@ cannot be read refuses fresh requests as a retryable `503 temporarily-unavailabl
    [First provisioning](#first-provisioning));
 4. `provision-local-erasure`, then sign the emitted ELB1 into ELB1S with the `erasure-bundle/`
    root, offline;
-5. install the four credentials above as encrypted credentials of the serve unit and add
-   `--require-local-erasure` to its `ExecStart` with a drop-in.
+5. install the four credentials above as encrypted credentials of the serve unit and the erasure
+   drop-in.
 
-The provisioning commands keep the closed erasure authority, so they must all run before the first
-erasure request: a store that holds one refuses them. The shipped
-[serve unit](../../deploy/systemd/piglor-gateway.service) does not pass the flag. The deployment
-must provide the trust state store, release trust credential, and four erasure credentials before
-enabling this mode. Without those inputs, a serve that requires the Local erasure authority refuses
-to start. A store that holds erasure requests also refuses the closed composition if the flag is
-removed.
+[Installing on a host](#installing-on-a-host) has the commands. The provisioning commands keep the
+closed erasure authority, so they must all run before the first erasure request: a store that holds
+one refuses them. A serve that requires the Local erasure authority refuses to start without the
+trust state store and the four credentials. A store that holds erasure requests also refuses the
+closed composition if the flag is removed.
 
 ### Separate deterministic experiment host
 
@@ -527,6 +559,225 @@ publishes the container only on the host loopback interface; an intentional
 public Ledger deployment may publish the container port because its
 non-loopback listener is spectator-only.
 
+## Installing on a host
+
+This sets up one Gateway, Local or Air-Gapped, from a new machine. Run the commands as root. The
+host needs systemd 255 or newer on Linux 6.4 or newer, a TPM2 (`systemd-creds has-tpm2`; a virtual
+TPM counts) and `curl`. Build the binary on Linux, on a distribution release no newer than the
+host's:
+
+```bash
+cargo build --locked --release --bin piglor-gateway   # target/release/piglor-gateway
+```
+
+You also need a computer of your own for the signing keys. They never go to the host. On it,
+[build `sign-conformance-report`](../../fixtures/conformance/trust/README.md#production-keys-and-records)
+and make the operator key and the erasure bundle key.
+
+On the host, copy the files and folders inside [`deploy/systemd`](../../deploy/systemd) and the
+`piglor-gateway` binary into one directory, for example `/root/import`, and run every command below
+there. An Air-Gapped host gets them as in
+[Moving files to an Air-Gapped host](#moving-files-to-an-air-gapped-host).
+
+### Install the binary and the units
+
+```bash
+useradd --system --user-group --no-create-home --home-dir /var/lib/pigloros \
+  --shell /usr/sbin/nologin pigloros
+install -o root -g root -m 0755 piglor-gateway /usr/bin/piglor-gateway
+install -d -o root -g root -m 0700 /etc/credstore.encrypted
+install -o root -g root -m 0644 piglor-gateway-*.service /etc/systemd/system/
+```
+
+Then install one serve unit. A host has the Local or the Air-Gapped one, never both, and never the
+[owner store](#owner-store-deployment) set. For a Local host:
+
+```bash
+install -o root -g root -m 0644 piglor-gateway.service /etc/systemd/system/
+```
+
+For an Air-Gapped host:
+
+```bash
+install -o root -g root -m 0644 air-gapped/piglor-gateway.service /etc/systemd/system/
+```
+
+### First start
+
+The first start creates the store and binds it to the unit's [execution mode](#execution-mode). It
+needs no credential. Start it:
+
+```bash
+systemctl daemon-reload
+systemctl start piglor-gateway.service
+```
+
+Wait until `/health` answers. On a Local host:
+
+```bash
+curl --fail --retry 30 --retry-delay 1 --retry-connrefused http://127.0.0.1:8080/health
+```
+
+On an Air-Gapped host only the unit's network namespace reaches it:
+
+```bash
+nsenter --target "$(systemctl show --property=MainPID --value piglor-gateway.service)" --net \
+  curl --fail --retry 30 --retry-delay 1 --retry-connrefused http://127.0.0.1:8080/health
+```
+
+If it does not answer, `journalctl -u piglor-gateway.service` says why. Then stop it:
+
+```bash
+systemctl stop piglor-gateway.service
+```
+
+### Provision
+
+The Gateway stays stopped. Each `systemctl start` below waits for its command and fails when the
+command fails; the unit's journal holds the reason. Run `umask 077` in this shell first.
+
+1. **Local Principal.** Write `local-principal.toml` as in [Local Principal](#local-principal).
+   List every operation you need: a store's Principal cannot be changed later. Without a
+   `[consent]` table one run provisions it. An Air-Gapped document must not hold
+   `gateway.network.v1`.
+
+   ```bash
+   systemd-creds encrypt --name=pigloros.local-principal --with-key=host+tpm2 \
+     local-principal.toml /etc/credstore.encrypted/pigloros.local-principal.cred
+   systemctl start piglor-gateway-local-principal-provision.service
+   ```
+
+2. **Fork authority.** Skip it. It belongs to [Local Fork admission](#local-fork-admission), which
+   this setup does not use.
+
+3. **World bodies** (optional). See [World bodies](#world-bodies). Running it now avoids the extra
+   drop-in it needs after step 5.
+
+4. **Trust state.** On your computer, make the genesis TPS1 as in
+   [Trust snapshots](../../fixtures/conformance/trust/README.md#trust-snapshots), with the root
+   `erasure-bundle/local` (Local) or `erasure-bundle/airgap` (Air-Gapped), and write
+   `release-trust.toml`, the [release anchor](#local-erasure-authority) for that TPS1. Copy both to
+   the host, then, with your TPS1's file name:
+
+   ```bash
+   systemd-creds encrypt --name=pigloros.release-trust --with-key=host+tpm2 \
+     release-trust.toml /etc/credstore.encrypted/pigloros.release-trust.cred
+   install -o root -g pigloros -m 0640 local-e1.tps1 \
+     /var/lib/pigloros/trust-policy-genesis.tps1
+   systemctl start piglor-gateway-trust-state-provision.service
+   ```
+
+5. **Erasure bundle.** Make the signer seed on the host. It goes straight into the encrypted
+   credential, so this is its only copy:
+
+   ```bash
+   head -c 32 /dev/urandom | systemd-creds encrypt --name=pigloros.local-erasure-signer \
+     --with-key=host+tpm2 - /etc/credstore.encrypted/pigloros.local-erasure-signer.cred
+   ```
+
+   An Air-Gapped host names its own root first:
+
+   ```bash
+   mkdir -p /etc/systemd/system/piglor-gateway-local-erasure-provision.service.d
+   printf '[Service]\nEnvironment=PIGLOR_ERASURE_ROOT=erasure-bundle/airgap\n' \
+     > /etc/systemd/system/piglor-gateway-local-erasure-provision.service.d/erasure-root.conf
+   systemctl daemon-reload
+   ```
+
+   Then write the bundle and note the `signer_key_id` line:
+
+   ```bash
+   systemctl start piglor-gateway-local-erasure-provision.service
+   journalctl -u piglor-gateway-local-erasure-provision.service
+   ```
+
+   Copy `/var/lib/pigloros/local-erasure-bundle.elb1` to your computer and
+   [sign it](../../fixtures/conformance/trust/README.md#erasure-bundles) with that host's bundle
+   key. Check that the `signer_key_id` shown is the one you noted. Copy the `.elb1s` back, then:
+
+   ```bash
+   systemd-creds encrypt --name=pigloros.local-erasure-bundle --with-key=host+tpm2 \
+     /var/lib/pigloros/local-erasure-bundle.elb1 \
+     /etc/credstore.encrypted/pigloros.local-erasure-bundle.cred
+   systemd-creds encrypt --name=pigloros.local-erasure-bundle-signature --with-key=host+tpm2 \
+     local-erasure-bundle.elb1s \
+     /etc/credstore.encrypted/pigloros.local-erasure-bundle-signature.cred
+   mv /var/lib/pigloros/local-erasure-bundle.elb1 /root/
+   ```
+
+### Serve
+
+Add the erasure drop-in. On a Local host:
+
+```bash
+mkdir -p /etc/systemd/system/piglor-gateway.service.d
+install -o root -g root -m 0644 drop-ins/local-erasure.conf \
+  /etc/systemd/system/piglor-gateway.service.d/local-erasure.conf
+```
+
+On an Air-Gapped host:
+
+```bash
+mkdir -p /etc/systemd/system/piglor-gateway.service.d
+install -o root -g root -m 0644 drop-ins/air-gapped-local-erasure.conf \
+  /etc/systemd/system/piglor-gateway.service.d/local-erasure.conf
+```
+
+Then start the Gateway and enable it for the next boot:
+
+```bash
+systemctl daemon-reload
+systemctl enable --now piglor-gateway.service
+```
+
+Check `/health` as after the [first start](#first-start). Later changes of the TPS1 are in
+[Trust policy operations](#trust-policy-operations).
+
+### Reaching an Air-Gapped Gateway
+
+The Air-Gapped unit has `PrivateNetwork=yes`: its `127.0.0.1:8080` exists only inside its network
+namespace. An operator enters it with `nsenter`, as above. A client service joins it: give it
+`PrivateNetwork=yes` and `JoinsNamespaceOf=piglor-gateway.service`, and tie it to the Gateway so
+that it never starts in an empty namespace of its own. For example,
+`/etc/systemd/system/pigloros-client.service`:
+
+```ini
+[Unit]
+Description=Example client of the Air-Gapped Piglor Gateway
+BindsTo=piglor-gateway.service
+After=piglor-gateway.service
+JoinsNamespaceOf=piglor-gateway.service
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+PrivateNetwork=yes
+ExecStart=/usr/bin/curl --fail --retry 30 --retry-delay 1 --retry-connrefused http://127.0.0.1:8080/health
+```
+
+After `systemctl daemon-reload`, `systemctl start pigloros-client.service` runs it, and its journal
+holds the answer.
+
+### Moving files to an Air-Gapped host
+
+Use a small virtual disk with a file system both sides read, and carry only public files on it: the
+binary, the files and folders inside `deploy/systemd`, the TPS1, the TOML documents and the ELB1 and ELB1S records. Never carry a
+private key or a seed. On the computer the files come from, copy them to the disk, note their
+SHA-256 values (`sha256sum`, or `Get-FileHash` in PowerShell) and detach the disk. Attach it to the
+host, then:
+
+```bash
+lsblk -f                     # find the disk, for example /dev/sdb1
+mkdir -p /mnt/transfer /root/import
+mount -o ro,nosuid,nodev,noexec /dev/sdb1 /mnt/transfer
+cp -r /mnt/transfer/. /root/import/
+find /root/import -type f -exec sha256sum {} +    # compare with the noted values
+umount /mnt/transfer
+```
+
+Detach the disk. To take the ELB1 off the host, mount it without `ro`
+(`-o nosuid,nodev,noexec`), copy the file, compare the SHA-256 of both copies, unmount and detach.
+
 ## Owner store deployment
 
 A deployment with subject-data encryption runs the Gateway and `piglor-owner` as one OS user, the
@@ -536,8 +787,7 @@ udev rule is shipped.
 
 These units do not work yet. `install-owner-store` and `serve --owner-store` exist only in
 `test-support` builds on Linux; a deployable build prints the usage for `install-owner-store` and
-exits 0. And the credential checks require a directory with mode `0700` owned by the service user,
-which systemd does not create, so a unit that loads a credential is refused.
+exits 0.
 
 The units are in [`deploy/systemd/owner-store`](../../deploy/systemd/owner-store):
 
@@ -774,14 +1024,20 @@ and caps cumulative response bytes at 64 MiB.
 
 ## Local Fork admission
 
-Local Fork admission is a Linux systemd deployment. The managed Gateway starts
-it only with `--require-local-fork-authority`; the fixed socket pathname and
-credential directory are selected by the installed
-[systemd unit](../../deploy/systemd/piglor-gateway.service), never by a shell
-argument. The binary requires `CREDENTIALS_DIRECTORY` to be the exact unit
-directory, so direct invocation fails before it opens the authority database.
+Local Fork admission is an optional Linux systemd deployment: a private Unix
+socket beside HTTP. The shipped serve units do not start it. To add it, install
+the [drop-in](../../deploy/systemd/drop-ins/local-fork-admission.conf) as
+`/etc/systemd/system/piglor-gateway.service.d/local-fork-admission.conf`. It
+loads three credentials, creates the runtime directory and passes
+`--require-local-fork-authority`. It serves the Local profile: on an Air-Gapped
+host, change the profile in its `ExecStart`. To serve the Local erasure
+authority too, see [Serving with the Local erasure authority](#serving-with-the-local-erasure-authority).
+The unit, never a shell argument, selects the fixed socket pathname and
+credential directory. The binary requires `CREDENTIALS_DIRECTORY` to be the
+exact unit directory, so direct invocation fails before it opens the authority
+database. PiglorOS ships no command that creates FACR1, FAHK1 or FCP1.
 
-The managed service has exactly three separate encrypted systemd credentials:
+For Fork admission the managed service has three separate encrypted systemd credentials:
 `pigloros.fork-admission-auth` (FACR1),
 `pigloros.fork-admission-host-signer` (FAHK1), and
 `pigloros.fork-classifier-profile` (FCP1). The
@@ -810,8 +1066,8 @@ environment variables, command-line credential bytes, or one envelope for both
 names. Create and destroy each plaintext separately in a root-only,
 non-swappable staging location; verify its same-name decrypt before activation.
 
-The service runs as `pigloros:pigloros`. Its runtime directory is
-`/run/pigloros` with mode `0750`; its socket is
+The service runs as `pigloros:pigloros`. With the drop-in, its runtime
+directory is `/run/pigloros` with mode `0750`; its socket is
 `/run/pigloros/fork-admission.sock` with mode `0660`. Group access only reaches
 the pathname: `SO_PEERCRED` rejects a UID absent from FACR1 before it reads a
 FAL1 frame. Both units use `PrivateMounts=yes`. The Gateway keeps its
@@ -834,10 +1090,14 @@ destroy the plaintext staging files. An initialized authority store is never
 rebound: if either exact value cannot be restored, it remains unavailable.
 
 Provision only through the installed disabled one-shot unit while the Gateway
-service is stopped, then start the managed service:
+service is stopped, then install the drop-in and start the managed service:
 
 ```bash
 systemctl start piglor-gateway-fork-admission-provision.service
+mkdir -p /etc/systemd/system/piglor-gateway.service.d
+install -o root -g root -m 0644 drop-ins/local-fork-admission.conf \
+  /etc/systemd/system/piglor-gateway.service.d/local-fork-admission.conf
+systemctl daemon-reload
 systemctl enable --now piglor-gateway.service
 ```
 
@@ -907,7 +1167,7 @@ table.
 
 To activate or change FCP1 on an existing database: stop
 `piglor-gateway.service`; back up the exact database file and all three
-ciphertext files together; install the reviewed binary, unit, and new FCP1
+ciphertext files together; install the reviewed binary, unit, drop-in, and new FCP1
 envelope; run `systemctl daemon-reload`; and start the service once. A new
 profile may add rows for new descriptor hashes, but every previously
 registered row must stay byte-identical; changing a table needs a new room
