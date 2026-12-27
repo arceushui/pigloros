@@ -57,6 +57,8 @@ use piglor_gateway::resident_keys::{
     ResidentCommandErrorV1, ResidentHostV1, ResidentKeyCommandV1, ResidentOutcomeV1,
     ResidentRestoreCommandV1, RESIDENT_STATE_DIRECTORY,
 };
+#[cfg(target_os = "linux")]
+use piglor_gateway::startup::bind_with_counterfactual_worker;
 use piglor_gateway::startup::{
     announce_listening, bound_router, open_recovered_erasure_host, shutdown_or_stale,
     stale_binding_exit, stop_after_bind_failure, GatewayHostStoreV1,
@@ -303,7 +305,7 @@ fn resident_keys_command(
 ) -> std::process::ExitCode {
     #[cfg(target_os = "linux")]
     {
-        print_resident_keys(resident_keys_result(arguments, credential_directory)).into()
+        print_resident_keys(run_resident_keys(arguments, credential_directory)).into()
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -329,19 +331,19 @@ fn print_resident_keys(result: Result<ResidentOutcomeV1, ResidentCommandErrorV1>
 
 /// Parses a command and runs it.
 #[cfg(target_os = "linux")]
-fn resident_keys_result(
+fn run_resident_keys(
     arguments: &[String],
     credential_directory: Option<OsString>,
 ) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
-    ResidentKeyCommandV1::parse(arguments)
-        .and_then(|command| run_resident_keys(command, credential_directory))
+    let command = ResidentKeyCommandV1::parse(arguments)?;
+    run_stopped_restore_or_offline_command(&command, credential_directory)
 }
 
 /// A command of a host runs under its own systemd unit, against the fixed
 /// paths; a command of an offline machine runs on the terminal.
 #[cfg(target_os = "linux")]
-fn run_resident_keys(
-    command: ResidentKeyCommandV1,
+fn run_stopped_restore_or_offline_command(
+    command: &ResidentKeyCommandV1,
     credential_directory: Option<OsString>,
 ) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
     match command {
@@ -499,6 +501,7 @@ fn provision_local_erasure_command(
             &request,
             &credential_directory_from(credential_directory, LOCAL_ERASURE_CREDENTIAL_DIRECTORY)?,
             Path::new(DEPLOYMENT_TRUST_STATE_PATH),
+            &mut std::io::stdout(),
         )
         .map_err(Into::into)
     }
@@ -1279,8 +1282,15 @@ async fn serve_gateway(
         ),
         mode,
     );
-    let listener = match tokio::net::TcpListener::bind(addr).await {
-        Ok(listener) => listener,
+    #[cfg(target_os = "linux")]
+    let bound = bind_with_counterfactual_worker(&gateway, &erasure, mode).await;
+    // A build without the counterfactual executor has no worker to start.
+    #[cfg(not(target_os = "linux"))]
+    let bound = tokio::net::TcpListener::bind(addr)
+        .await
+        .map(|listener| (listener, ()));
+    let (listener, worker) = match bound {
+        Ok(started) => started,
         Err(error) => return stop_after_bind_failure(&gateway, error).await,
     };
     // The Local erasure driver and the receipt maintenance run once the
@@ -1291,6 +1301,10 @@ async fn serve_gateway(
     let serve_result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_or_stale(shutdown, mode))
         .await;
+    #[cfg(target_os = "linux")]
+    worker.stop().await;
+    #[cfg(not(target_os = "linux"))]
+    let () = worker;
     driver.stop().await;
     maintenance.stop().await;
     let shutdown_result = gateway.shutdown().await;
@@ -2059,7 +2073,7 @@ mod tests {
             arguments.iter().map(ToString::to_string).collect()
         };
         let run = |command: &[&str], credentials: Option<&str>| {
-            resident_keys_result(&arguments(command), credentials.map(OsString::from))
+            run_resident_keys(&arguments(command), credentials.map(OsString::from))
                 .err()
                 .map(|error| error.to_string())
         };

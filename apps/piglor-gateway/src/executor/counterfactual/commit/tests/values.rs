@@ -1,6 +1,11 @@
+use pos_conformance::counterfactual::plan::FrozenArtifactDescriptorV1;
+use pos_runtime::counterfactual::coordinator::{
+    CounterfactualFrozenArtifactsV1, FrozenArtifactAvailabilityV1,
+};
 use pos_runtime::CounterfactualInterventionValueReadPortV1;
 
 use super::*;
+use crate::executor::counterfactual::host_inputs::frozen::INTERVENTION_VALUE_SCHEMA_ID;
 
 type Change = fn(&mut ClaimRecordV1);
 
@@ -13,6 +18,39 @@ fn digest_of(value: &[u8]) -> [u8; 32] {
     hasher.update(b"PiglorOS.GatewayInterventionValue.v1\0");
     hasher.update(value);
     *hasher.finalize().as_bytes()
+}
+
+fn availability(
+    values: &GatewayInterventionValuesV1,
+    schema_id: u32,
+    artifact_digest: [u8; 32],
+) -> FrozenArtifactAvailabilityV1 {
+    values.availability(&FrozenArtifactDescriptorV1 {
+        schema_id,
+        artifact_digest,
+        authorization_digest: [2; 32],
+        provenance_digest: [3; 32],
+    })
+}
+
+/// Only the value schema and a held digest, both together, are `Present`.
+fn assert_available(values: &GatewayInterventionValuesV1, held: [u8; 32]) {
+    let cases = [
+        (
+            INTERVENTION_VALUE_SCHEMA_ID,
+            held,
+            FrozenArtifactAvailabilityV1::Present,
+        ),
+        (1, held, FrozenArtifactAvailabilityV1::Missing),
+        (
+            INTERVENTION_VALUE_SCHEMA_ID,
+            [0; 32],
+            FrozenArtifactAvailabilityV1::Missing,
+        ),
+    ];
+    for (schema_id, digest, expected) in cases {
+        assert_eq!(availability(values, schema_id, digest), expected);
+    }
 }
 
 fn sqlite() -> (tempfile::TempDir, Fixture) {
@@ -68,6 +106,7 @@ fn assert_resolves(
             must(port.value_bytes(&digest_of(value))),
             Some(value.to_vec())
         );
+        assert_available(&loaded, digest_of(value));
     }
     assert_eq!(must(port.value_bytes(&[0; 32])), None);
 }

@@ -4,6 +4,7 @@ name: fuzz
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - fuzz/**
       - crates/pos-core/**
@@ -59,6 +60,10 @@ jobs:
 
   fuzz:
     needs: fuzz-validation
+    # A draft pull request runs only the validation job above.
+    if: >-
+      ${{ !(github.event_name == 'pull_request' && github.event.pull_request.draft &&
+      !startsWith(github.head_ref, 'trunk-merge/')) }}
     name: ${{ matrix.target }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
