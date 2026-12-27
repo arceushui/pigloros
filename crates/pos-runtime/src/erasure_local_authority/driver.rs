@@ -99,7 +99,8 @@ enum PurgeV1 {
     Failed { pause: Duration, until: Instant },
 }
 
-/// The commands of one pass that are held back. Each try of a key step copies
+/// The commands of one pass that are held back, by their obligations: the
+/// owners of one target share a command identity. Each try of a key step copies
 /// and measures a whole key file, so a pass tries a command once.
 type RefusedV1 = BTreeSet<ErasureReferenceV1>;
 
@@ -509,7 +510,7 @@ fn run_once(
     command: &ErasureOwnerCommandV1,
     pass: &mut RefusedV1,
 ) -> Result<Option<ErasureOwnerResultV1>, ErasureHostErrorV1> {
-    let id = command.destruction.command;
+    let id = command.destruction.obligation;
     if pass.contains(&id) {
         return Ok(None);
     }

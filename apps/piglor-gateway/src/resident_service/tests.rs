@@ -529,29 +529,8 @@ async fn a_refused_key_deletion_stays_pending_until_the_file_is_written() -> Tes
     let host = Host::new()?;
     let serving = host.serve()?;
     let key_id = serving.person_key(actor()?).await?;
-    let keys = serving.keys()?;
+    let other_key = serving.person_key(other_actor()?).await?;
     let person = actor()?;
-    // A key that the file holds and the log doesn't name can't be removed
-    // without its erasure.
-    let removal = ResidentPersonKeyRemovalV1 {
-        key_id,
-        person,
-        erasure: None,
-    };
-    assert_eq!(
-        keys.remove_person_key(&removal),
-        Err(ResidentKeyRemovalErrorV1::Unavailable)
-    );
-    // The status counts it, as every key that stays.
-    assert!(host
-        .status()
-        .contains("Keys that an erasure can't delete: 1, since"));
-    // Neither the file nor the log has this one.
-    let unknown = ResidentPersonKeyRemovalV1 {
-        key_id: [0x5a; 16],
-        ..removal
-    };
-    assert_eq!(keys.remove_person_key(&unknown), Ok(()));
 
     fs::set_permissions(host.state.path(), Permissions::from_mode(0o500))?;
     let receipt = serving.erase("private-subject-data").await?;
@@ -583,7 +562,33 @@ async fn a_refused_key_deletion_stays_pending_until_the_file_is_written() -> Tes
             .contains("Keys that an erasure can't delete: none")
     );
     // The log names the key now, so it can be removed once more.
+    let removal = ResidentPersonKeyRemovalV1 {
+        key_id,
+        person,
+        erasure: None,
+    };
     assert_eq!(serving.keys()?.remove_person_key(&removal), Ok(()));
+    // Neither the file nor the log has this one.
+    let unknown = ResidentPersonKeyRemovalV1 {
+        key_id: [0x5a; 16],
+        ..removal
+    };
+    assert_eq!(serving.keys()?.remove_person_key(&unknown), Ok(()));
+    // A key that the file holds and the log doesn't name can't be removed
+    // without its erasure. The status counts it, as every key that stays.
+    let unlogged = ResidentPersonKeyRemovalV1 {
+        key_id: other_key,
+        person: other_actor()?,
+        erasure: None,
+    };
+    assert_eq!(
+        serving.keys()?.remove_person_key(&unlogged),
+        Err(ResidentKeyRemovalErrorV1::Unavailable)
+    );
+    assert!(host
+        .status()
+        .contains("Keys that an erasure can't delete: 1, since"));
+    assert!(host.holds(other_key)?);
     serving.stop().await?;
     Ok(())
 }
@@ -645,7 +650,11 @@ async fn an_older_database_closes_the_routes_until_the_erasure_is_repeated() -> 
         "the routes stayed closed",
         serving.status_of("/v1/ledger").await? == StatusCode::OK
     );
-    assert!(host.status().contains("Erasures still to be repeated: 0"));
+    // The routes open before the upkeep has written the status of that pass.
+    eventually!(
+        "the status kept the repeat",
+        host.status().contains("Erasures still to be repeated: 0")
+    );
     assert_ne!(serving.person_key(actor()?).await?, key_id);
     serving.stop().await?;
     Ok(())
