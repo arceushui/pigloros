@@ -482,7 +482,7 @@ class AsanCiPolicyTests(unittest.TestCase):
             "needs.ci_change_scope.result == 'success' && ",
             "needs.ci_change_scope.outputs.tested != 'true' && ",
             "github.event.pull_request.draft && ",
-            "!startsWith(github.head_ref, 'trunk-merge/')",
+            " && !startsWith(github.head_ref, 'trunk-merge/')",
         ):
             def drop_condition(workflow: dict, check: str = check) -> None:
                 job = workflow["jobs"]["asan-build"]

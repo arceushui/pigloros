@@ -236,8 +236,8 @@ cargo-crap baseline only for a commit that has none.
 
 CI is deliberately staged. A draft pull request gets the quick checks without
 the expensive lanes. On a ready one, preflight gates all Cargo-heavy work and
-the core set gates the normal checks; coverage, mutation and the ASan build start
-beside the core jobs to shorten the run. The normal checks, the mutation
+the core set gates the normal checks; mutation and the ASan build start beside
+the core jobs to shorten the run. The normal checks, the mutation
 shards and the ASan shards each have their own limit on concurrent runners.
 
 ```mermaid
