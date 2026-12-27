@@ -118,10 +118,10 @@ impl ResidentKeysV1 {
         person: EntityId,
     ) -> Option<[u8; 16]> {
         let active = active_keys(store).await?;
-        match key_of(&active, person) {
-            Some(key_id) => self.hand_out(key_id).await,
-            None => self.assign_or_take(store, person).await,
+        if let Some(key_id) = key_of(&active, person) {
+            return self.hand_out(key_id).await;
         }
+        self.assign_or_take(store, person).await
     }
 
     /// A key assigned to the person now, or else the one that a request

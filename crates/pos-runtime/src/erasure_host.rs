@@ -2306,6 +2306,24 @@ impl ErasureExecutionHostV1 {
             .and_then(|store| Self::recover_with_composition(Box::new(store), composition, limits))
     }
 
+    /// Recover a prepopulated nonproduction Memory fixture with the Gateway
+    /// capability set, so that geographic admission reaches it.
+    ///
+    /// # Errors
+    /// Fails closed unless the fixture's erasure inventory is verified empty.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn recover_memory_gateway_fixture(
+        store: pos_store::memory::MemoryStore,
+        limits: ErasureRecoveryLimitsV1,
+    ) -> Result<Self, ErasureHostErrorV1> {
+        store
+            .detach_fixture_gate_for_host()
+            .map_err(|_| ErasureHostErrorV1::AdapterFailure)
+            .and_then(|store| {
+                Self::recover_verified_empty_gateway_with_limits(Box::new(store), limits)
+            })
+    }
+
     /// Recover a nonproduction `SQLite` fixture with native fault observers.
     ///
     /// # Errors
@@ -6243,6 +6261,20 @@ impl ErasureReadSenderV1<'_> {
         self.host.ensure_generation(self.generation)?;
         pos_core::EventStore::get_timeline(self.host.store.host_store_ref(), timeline)
             .map_store_error()
+    }
+
+    /// Return where `seq` cuts one Timeline's factual Ticks.
+    ///
+    /// # Errors
+    /// Returns only payload-free host errors.
+    pub fn cut_tick_at(
+        &mut self,
+        timeline: TimelineId,
+        seq: Seq,
+    ) -> Result<pos_core::FactualCutV1, ErasureHostErrorV1> {
+        self.host.ensure_generation(self.generation)?;
+        let store = self.host.store.host_store_ref();
+        pos_core::FactualPrefixReadPortV1::cut_tick_at(store, timeline, seq).map_store_error()
     }
 
     /// Load the durable signing registry under the installed inventory
@@ -13245,6 +13277,10 @@ mod tests {
             reader.key_registry(),
             Err(ErasureHostErrorV1::StaleGeneration)
         );
+        assert_eq!(
+            reader.cut_tick_at(root.id(), Seq::ZERO),
+            Err(ErasureHostErrorV1::StaleGeneration)
+        );
     }
 
     fn assert_stale_command_sender(
@@ -15389,6 +15425,22 @@ mod tests {
             assert!(!ran.get());
             assert_eq!(host.status(), ErasureHostStatusV1::Ready);
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stale_sender_learns_nothing_of_admissions() -> LendingResultV1 {
+        let mut host = lending_host(false)?;
+        bind_local(&mut host, RefusingPreparationV1 { subject: None });
+        let mut sender = host.command_sender()?;
+        sender.generation = ErasureReferenceV1::from_digest([9; 32]);
+        assert_eq!(
+            sender.local_erasure_admission(),
+            Err(LocalErasureSubmitErrorV1::Host(
+                ErasureHostErrorV1::StaleGeneration
+            ))
+        );
         Ok(())
     }
 

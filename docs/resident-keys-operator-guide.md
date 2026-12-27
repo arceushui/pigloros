@@ -102,13 +102,16 @@ usable one. Without one it warns: a copy of the disk then holds everything.
 3. `piglor-gateway-resident-keys set-up-backup <database> <recovery-public-key> <second-place>
    <source> <mount-point>`, with the source and mount point as printed. It refuses anything else.
 4. Name the directory to the Gateway, in a drop-in of `piglor-gateway.service`, with its serve
-   option and in `ReadWritePaths`, and start it. It writes the copy there. Then stop it. The drop-in
-   repeats the unit's `ExecStart` and adds the two options:
+   option and in `ReadWritePaths`, and start it. It writes the copy there. Then stop it. Name the
+   drop-in `zz-resident-second-place.conf`, so that its `ExecStart` comes after every other one and
+   counts. It repeats the `ExecStart` that the unit and its drop-ins give, with
+   `--require-local-fork-authority` if the host serves Local Fork admission, and adds the second
+   place:
 
    ```ini
    [Service]
    ExecStart=
-   ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db --require-local-fork-authority --require-local-erasure --resident-second-place /mnt/keys/gateway
+   ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db --require-local-erasure --resident-second-place /mnt/keys/gateway
    ReadWritePaths=/mnt/keys/gateway
    ```
 5. On the offline machine: `piglor-gateway resident-keys open-copy <copy-file> <checking-key>` with

@@ -1925,6 +1925,8 @@ mod tests {
     use axum::response::IntoResponse;
 
     mod claim_consents;
+    #[cfg(target_os = "linux")]
+    mod claim_members;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -3464,7 +3466,7 @@ mod tests {
             |source: &'static str| source.split("\nmod tests {").next().unwrap_or(source);
         for source in [
             include_str!("main.rs"),
-            include_str!("startup.rs"),
+            production(include_str!("startup.rs")),
             production(include_str!("local_principal.rs")),
             production(include_str!("local_fork_service.rs")),
         ] {

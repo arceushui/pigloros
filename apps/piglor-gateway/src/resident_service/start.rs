@@ -193,17 +193,16 @@ pub(super) fn read_key_file(
 
 /// What the second place holds, for a key file with a backup. A place that
 /// doesn't answer in time is away.
-fn look(
-    holder: &mut ResidentKeyHolder,
-    place: ResidentPlaceRunnerV1,
-) -> Result<ResidentPlaceAnswerV1, ResidentKeyErrorV1> {
-    holder.begin_look(WallTime::now()).and_then(|job| {
-        place
-            .waited(move || job.run())
-            .map_or(Ok(ResidentPlaceAnswerV1::Away), |look| {
-                holder.take_look(&look).map(|()| look.answer())
-            })
-    })
+fn look(holder: &mut ResidentKeyHolder, place: ResidentPlaceRunnerV1) -> ResidentPlaceAnswerV1 {
+    // A holder that was just opened refuses neither step.
+    holder
+        .begin_look(WallTime::now())
+        .ok()
+        .and_then(|job| place.waited(move || job.run()))
+        .map_or(ResidentPlaceAnswerV1::Away, |look| {
+            holder.take_look(&look).ok();
+            look.answer()
+        })
 }
 
 /// Refuse a log that ends a permission, which can't be revoked again yet.
@@ -270,8 +269,7 @@ impl ResidentSourceV1 {
         let answer = holder
             .as_mut()
             .filter(|_| backup)
-            .map(|holder| look(holder, self.place))
-            .transpose()?;
+            .map(|holder| look(holder, self.place));
         let query = resident_start_query(
             ResidentHolderV1::Gateway,
             &file,

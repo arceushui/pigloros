@@ -1,5 +1,5 @@
 [Unit]
-Description=Piglor Gateway with private local Fork admission
+Description=Piglor Gateway
 After=network.target
 
 [Service]
@@ -11,11 +11,9 @@ StateDirectory=pigloros
 StateDirectoryMode=0700
 RuntimeDirectory=pigloros
 RuntimeDirectoryMode=0750
-LoadCredentialEncrypted=pigloros.fork-admission-auth:/etc/credstore.encrypted/pigloros.fork-admission-auth.cred
-LoadCredentialEncrypted=pigloros.fork-admission-host-signer:/etc/credstore.encrypted/pigloros.fork-admission-host-signer.cred
-LoadCredentialEncrypted=pigloros.fork-classifier-profile:/etc/credstore.encrypted/pigloros.fork-classifier-profile.cred
+# A relative path: a host without resident keys has no such file and still starts.
 LoadCredentialEncrypted=pigloros.resident-keys:pigloros.resident-keys.cred
-ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db --require-local-fork-authority
+ExecStart=/usr/bin/piglor-gateway serve --profile gateway-mode-local-v1 127.0.0.1:8080 /var/lib/pigloros/gateway.db
 NoNewPrivileges=yes
 PrivateMounts=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

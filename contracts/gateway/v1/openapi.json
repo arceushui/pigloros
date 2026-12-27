@@ -5383,7 +5383,7 @@
         "tags": [
           "export"
         ],
-        "description": "Observe one page of one of the acting subject's own exports under the `export.read` grant. The operation is consent-exempt. A malformed `export_id` or `cursor` is `400` before the authority decision, a cursor of another export is `400` after it. An unknown `export_id` and an export of another Principal or actor answer the same `404`; it never enumerates. The members are rebuilt from the pinned cut on every read: each has a `state` (`none`, `redacted-views`, `structural-only` or `evidence-missing`) and a `replay_claim`, and `replay_claim` of the export is the weakest required member's, so an erasure shows as a weaker state on a later read and a `degraded` export never claims `exact`. A member without evidence has no `digest` and is withheld as `deleted`. Member 0 is the manifest. `cursor` is `e1.<export_id>.<redaction_generation>.<next_index>`; a cursor of an older redaction generation is `409 append-conflict` and a `next_index` at or beyond `member_count` is `400`. The page holds at most `page_items` members and stops before a 65th withheld entry. The body is a managed representation: copies outside PiglorOS cannot be recalled.",
+        "description": "Observe one page of one of the acting subject's own exports under the `export.read` grant. The operation is consent-exempt. A malformed `export_id` or `cursor` is `400` before the authority decision, a cursor of another export is `400` after it. An unknown `export_id` and an export of another Principal or actor answer the same `404`; it never enumerates. The members are rebuilt from the pinned cut on every read: each has a `state` (`none`, `redacted-views`, `structural-only` or `evidence-missing`) and a `replay_claim`, and `replay_claim` of the export is the weakest required member's, so an erasure shows as a weaker state on a later read and a `degraded` export never claims `exact`. A member without evidence has no `digest` and is withheld as `deleted`, or as `unavailable` when its Timeline is hidden for geographic evidence. Member 0 is the manifest. `cursor` is `e1.<export_id>.<redaction_generation>.<next_index>`; a cursor of an older redaction generation is `409 append-conflict` and a `next_index` at or beyond `member_count` is `400`. The page holds at most `page_items` members and stops before a 65th withheld entry. The body is a managed representation: copies outside PiglorOS cannot be recalled.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ExportId"
@@ -5574,7 +5574,7 @@
         "tags": [
           "export"
         ],
-        "description": "Receive the bytes of one member of one of the acting subject's own exports under the `export.member.read` grant. The `200` body is the member's canonical CBOR (`application/cbor`), whose BLAKE3 digest under the domain the README states is the `digest` the current page lists for that index; index 0 is the manifest. A malformed `export_id` or `member_index` is `400` before the authority decision. An unknown export, another caller's export and an index at or beyond `member_count` answer the same `404`. The consent the export was created under is re-checked: a consent the store no longer holds is `403 consent-invalid` and a revoked one `403 revoked`. A member without evidence has no bytes: `403 deleted`. The body is bounded by `export_member_bytes`, not by `response_body_bytes`.",
+        "description": "Receive the bytes of one member of one of the acting subject's own exports under the `export.member.read` grant. The `200` body is the member's canonical CBOR (`application/cbor`), whose BLAKE3 digest under the domain the README states is the `digest` the current page lists for that index; index 0 is the manifest. A malformed `export_id` or `member_index` is `400` before the authority decision. An unknown export, another caller's export and an index at or beyond `member_count` answer the same `404`. The consent the export was created under is re-checked: a consent the store no longer holds is `403 consent-invalid` and a revoked one `403 revoked`. A member without evidence has no bytes: `403 deleted`, or `404 not-found-or-unavailable` when its Timeline is hidden for geographic evidence. The body is bounded by `export_member_bytes`, not by `response_body_bytes`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ExportId"
@@ -5655,7 +5655,7 @@
             }
           },
           "404": {
-            "description": "`not-found-or-unavailable`: an unknown export, another caller's, or an index at or beyond `member_count`; it never enumerates.",
+            "description": "`not-found-or-unavailable`: an unknown export, another caller's, an index at or beyond `member_count`, or a member whose Timeline is hidden for geographic evidence; it never enumerates.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
