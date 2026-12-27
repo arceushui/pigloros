@@ -1,5 +1,6 @@
 //! Ready keys, keys kept out of the copy, assigning, lending and the backup.
 
+use pos_core::{KeyIdentityV1, KeyRoleV1, Kind, Seq};
 use pos_crypto::resident::key_file::{ResidentCopyNoteV1, ResidentLogEntryV1};
 
 use super::*;
@@ -312,6 +313,56 @@ fn a_mark_and_a_deletion_are_written_past_the_size_for_a_new_key() -> TestResult
     holder.mark_handed_out(key_id)?;
     holder.destroy(erasure(1, Vec::new())?, now(), now())?;
     assert_eq!(holder.facts().log.len(), 2);
+    Ok(())
+}
+
+/// The Event that records a consent grant of [`person`].
+fn grant_event() -> TimelineEventEnvelopeInputV1 {
+    TimelineEventEnvelopeInputV1 {
+        identity: KeyIdentityV1::new("gateway", KeyRoleV1::TimelineIntegritySigning, 1),
+        origin_timeline_id: TimelineId::from_ulid(Ulid::from_bytes([1; 16])),
+        event_id: EventId::from_ulid(Ulid::from_bytes([2; 16])),
+        origin_logical_seq: Seq::from_u64(1),
+        entity_id: person(),
+        event_type: Kind::new("consent.granted.v1"),
+        schema_version: 1,
+        wall_time: now(),
+        causation_id: None,
+        correlation_id: None,
+    }
+}
+
+#[test]
+fn one_person_data_key_seals_and_opens_a_consent_purpose() -> TestResult {
+    let state = state()?;
+    let settings = ResidentKeyConfigV1 {
+        roles: vec![ResidentRoleV1::PersonData, ROOM],
+        ..config(&state)
+    };
+    let mut holder = ResidentKeyHolder::create(settings, file_key(), None)?;
+    start(&mut holder)?;
+    let key_id = handed_out(&mut holder, ResidentRoleV1::PersonData)?;
+    let room_key = handed_out(&mut holder, ROOM)?;
+    let event = grant_event();
+    let sealed = holder.with_keys(&[key_id], |keys| {
+        keys.seal_consent_purpose(2, &event, b"header", b"words")
+    })??;
+    assert_eq!((sealed.subject_id(), sealed.epoch()), (person(), 2));
+    assert_eq!(sealed.key_use(), SubjectKeyUseV1::Bootstrap);
+    assert_eq!(sealed.field_tag(), "purpose");
+    let opened = holder.with_keys(&[key_id], |keys| {
+        keys.open_consent_purpose(&sealed, &event, b"header")
+    })??;
+    assert_eq!(opened.as_slice(), b"words");
+    let refused = PersonRecordErrorV1::ContextMismatch { ordinal: 3 };
+    let other_role = holder.with_keys(&[room_key], |keys| {
+        keys.seal_consent_purpose(2, &event, b"header", b"words")
+    })?;
+    assert_eq!(other_role.err(), Some(refused));
+    let other_role = holder.with_keys(&[room_key], |keys| {
+        keys.open_consent_purpose(&sealed, &event, b"header")
+    })?;
+    assert_eq!(other_role.err(), Some(refused));
     Ok(())
 }
 
