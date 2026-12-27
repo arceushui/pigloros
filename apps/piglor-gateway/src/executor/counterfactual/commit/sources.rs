@@ -5,7 +5,9 @@
 
 use pos_core::{ConsentAuthorityErrorV1, EntityId, ErasureHostErrorV1, Seq, TimelineId};
 use pos_runtime::counterfactual::request_plan::PlanBindingsV1;
-use pos_runtime::{ConsentSnapshotReadErrorV1, ErasureExecutionHostV1, ScenarioRoomInputV1};
+use pos_runtime::{
+    ConsentSnapshotReadErrorV1, ErasureExecutionHostV1, RoomParticipantV1, ScenarioRoomInputV1,
+};
 
 use crate::executor::{
     consent_read::FencedReadErrorV1,
@@ -61,6 +63,8 @@ pub struct RoomSourcesV1 {
     pub plugin_composition_hash: [u8; 32],
     /// The scope an Intervention must fall inside.
     pub scope: RoomScopeV1,
+    /// Every participant of the revision with its kind.
+    pub participants: Vec<RoomParticipantV1>,
 }
 
 /// Why the values of a room revision were not read.
@@ -129,6 +133,7 @@ pub fn load_room_sources(
         scheduler_seed: descriptor.input().scheduler_seed,
         plugin_composition_hash: *descriptor.plugin_composition_hash().as_bytes(),
         scope: room_scope(descriptor.input()),
+        participants: descriptor.input().participants.clone(),
     })
 }
 

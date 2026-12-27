@@ -20,7 +20,8 @@ use pos_core::{WorldCoordinateV1, WorldTransformError};
 use pos_runtime::{
     CommittedForkHandoff, Driver, DriverRecoveryEvidence, HostWorldProfileV1,
     InstalledPluginFactoryV1, InstalledPluginProductV1, MeasuredProcessImageV1, ObservationView,
-    RecoveryEvent, RecoveryEventHeader, RuntimeError, StepOutput, WorldInstallationErrorV1,
+    PluginRunInputsV1, RecoveryEvent, RecoveryEventHeader, RuntimeError, StepOutput,
+    WorldInstallationErrorV1,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1041,11 +1042,18 @@ impl InstalledPluginFactoryV1 for WorldPlugin {
         pos_runtime::EMPTY_CONFIGURATION_DETAILS_V1.to_vec()
     }
 
-    fn build(_configuration: &()) -> InstalledPluginProductV1<Self, Self> {
+    fn build(
+        _configuration: &(),
+        inputs: &PluginRunInputsV1,
+    ) -> InstalledPluginProductV1<Self, Self> {
         InstalledPluginProductV1 {
-            plugin: Self::new(),
+            plugin: Self {
+                id: inputs.plugin_id,
+                ..Self::new()
+            },
             reducer: Some(Box::new(WorldReducer)),
-            approver: Self::new(),
+            driver: None,
+            approver: Some(Self::new()),
         }
     }
 }
