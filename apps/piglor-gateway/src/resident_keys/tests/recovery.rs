@@ -8,7 +8,7 @@ use pos_resident_keys::{ResidentRestoreCheckV1, ResidentStartRefusalV1};
 
 use super::offline::{Script, Typed};
 use super::*;
-use crate::resident_keys::{ResidentKeyCommandV1, ResidentRestoreCommandV1};
+use crate::resident_keys::{ResidentHostCommandV1, ResidentKeyCommandV1, ResidentRestoreCommandV1};
 
 /// The new file key of a command that writes the key file under it.
 const NEW: [u8; 32] = [0x5b; 32];
@@ -20,6 +20,9 @@ const AFTER: &str = "After starting the Gateway, note the new receipt and back u
 const NEEDS_NEW_KEY: &str = "The key file is missing or can't be read. The state directory has to belong to the service user with mode 0700, and the key file and its lock file with mode 0600. If they do, or there is no key file, run start-again-without-old-file, which makes a new file key.";
 const NOTHING_TO_AGREE: &str =
     "There is nothing to agree to: run this again without an agreement at the end.";
+const NOT_WRITTEN: &str =
+    "The key file wasn't changed. Check the disk and its free space, then run this again.";
+const LOST_NOT_RECORDED: &str = "The new key file is written, but the database couldn't record the keys that it lacks, so the next start is refused for lost keys. Check the database, then run this command again. If the next start is still refused for lost keys, run start-again, which records them.";
 const UNREADABLE_LOSS: &str = "The key file that is there can't be opened. If it is replaced, any keys of rooms without a backup that are only in it are lost, and their number isn't known. To accept that, run this again with unreadable at the end.";
 
 fn unknown(count: usize) -> String {
@@ -103,6 +106,24 @@ impl Fixture {
             .collect())
     }
 
+    /// Makes the database refuse every change of its rows of keys.
+    fn keep_rows(&self) -> TestResult<rusqlite::Connection> {
+        let other = rusqlite::Connection::open(self.database()?)?;
+        other.execute_batch(
+            "CREATE TRIGGER keep_inserts BEFORE INSERT ON resident_records
+             BEGIN SELECT RAISE(ABORT, 'kept'); END;
+             CREATE TRIGGER keep_updates BEFORE UPDATE ON resident_records
+             BEGIN SELECT RAISE(ABORT, 'kept'); END;",
+        )?;
+        Ok(other)
+    }
+
+    /// Stands where a new content of `name` is written first, so that it
+    /// can't be written.
+    fn block_writes_of(&self, name: &str) -> std::io::Result<()> {
+        fs::create_dir(self.state.path().join(format!("{name}.new")))
+    }
+
     /// What `restore` is given for this host, with no receipt.
     fn restore_words(&self, place: &TempDir, signer: &str) -> TestResult<Vec<String>> {
         Ok([
@@ -121,7 +142,9 @@ impl Fixture {
         words: &[String],
         terminal: Option<&mut Script>,
     ) -> TestResult<Result<ResidentOutcomeV1, ResidentCommandErrorV1>> {
-        let ResidentKeyCommandV1::Restore(command) = ResidentKeyCommandV1::parse(words)? else {
+        let ResidentKeyCommandV1::Host(ResidentHostCommandV1::Restore(command)) =
+            ResidentKeyCommandV1::parse(words)?
+        else {
             return Err("not a restore".into());
         };
         Ok(command.execute(
@@ -328,19 +351,10 @@ fn lost_rows_that_cannot_be_recorded_are_recorded_by_another_run() -> TestResult
     let fixture = Fixture::switched_on()?;
     let database = fixture.database()?;
     fixture.room_row([3; 16])?;
-    let other = rusqlite::Connection::open(&database)?;
-    other.execute_batch(
-        "CREATE TRIGGER keep_inserts BEFORE INSERT ON resident_records
-         BEGIN SELECT RAISE(ABORT, 'kept'); END;
-         CREATE TRIGGER keep_updates BEFORE UPDATE ON resident_records
-         BEGIN SELECT RAISE(ABORT, 'kept'); END;",
-    )?;
+    let other = fixture.keep_rows()?;
     assert_eq!(
         fixture.refused(&["start-again", &database])?,
-        (
-            1,
-            "The new key file is written, but the database couldn't record the keys that it lacks, so the next start is refused for lost keys. Check the database, then run this command again. If the next start is still refused for lost keys, run start-again, which records them.".to_owned()
-        )
+        (1, LOST_NOT_RECORDED.to_owned())
     );
     assert_eq!(
         fixture.row_state([3; 16])?,
@@ -352,6 +366,103 @@ fn lost_rows_that_cannot_be_recorded_are_recorded_by_another_run() -> TestResult
         fixture.row_state([3; 16])?,
         Some(ResidentKeyStateV1::Destroyed)
     );
+    Ok(())
+}
+
+#[test]
+fn lost_rows_of_a_new_file_key_are_recorded_as_the_message_says() -> TestResult {
+    let fixture = Fixture::switched_on()?;
+    let database = fixture.database()?;
+    let command = ["start-again-without-old-file", &database];
+    fixture.room_row([3; 16])?;
+    fs::remove_file(fixture.key_path())?;
+    fixture.new_file_key()?;
+    let other = fixture.keep_rows()?;
+    assert_eq!(
+        fixture.refused(&command)?,
+        (1, LOST_NOT_RECORDED.to_owned())
+    );
+    other.execute_batch("DROP TRIGGER keep_inserts; DROP TRIGGER keep_updates;")?;
+    // Running the command again finishes that run, which records nothing.
+    assert_eq!(fixture.run(&command)?.exit_code, 81);
+    assert_eq!(
+        fixture.row_state([3; 16])?,
+        Some(ResidentKeyStateV1::Active)
+    );
+    // With the new credential in place, starting again records them.
+    fixture.credential(CREDENTIAL, &NEW)?;
+    fs::remove_file(fixture.credentials.path().join(OLD_CREDENTIAL))?;
+    fixture.done(&["start-again", &database])?;
+    assert_eq!(
+        fixture.row_state([3; 16])?,
+        Some(ResidentKeyStateV1::Destroyed)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_recovery_needs_its_credential_and_a_database_that_it_can_use() -> TestResult {
+    let fixture = Fixture::switched_on()?;
+    let database = fixture.database()?;
+    let confirm = ["confirm-database", &database];
+    assert_eq!(
+        fixture.refused(&["confirm-database", "/absent/gateway.db"])?,
+        (1, ResidentCommandErrorV1::NoDatabase.to_string())
+    );
+    fixture.damage_the_noted_files()?;
+    assert_eq!(fixture.refused(&confirm)?, (1, UNUSABLE.to_owned()));
+    fs::remove_file(fixture.credentials.path().join(CREDENTIAL))?;
+    assert_eq!(
+        fixture.refused(&confirm)?,
+        (1, ResidentCommandErrorV1::NoCredential.to_string())
+    );
+    fixture.new_file_key()?;
+    assert_eq!(
+        fixture.refused(&["start-again-without-old-file", &database])?,
+        (80, format!("{UNUSABLE}{UNCHANGED}"))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_unit_with_another_credential_writes_nothing() -> TestResult {
+    let fixture = Fixture::switched_on()?;
+    let database = fixture.database()?;
+    fixture.new_file_key()?;
+    fixture.credential("pigloros.other", &KEY)?;
+    let before = fs::read(fixture.key_path())?;
+    assert_eq!(
+        fixture.refused(&["start-again-without-old-file", &database])?,
+        (1, ResidentCommandErrorV1::CredentialRefused.to_string())
+    );
+    assert_eq!(fs::read(fixture.key_path())?, before);
+    Ok(())
+}
+
+/// What a write left isn't known to be nothing, so the new credential stays.
+#[test]
+fn a_new_key_file_that_cannot_be_written_keeps_both_credentials() -> TestResult {
+    let copied = Copied::new()?;
+    fs::remove_file(copied.fixture.key_path())?;
+    copied
+        .fixture
+        .block_writes_of("resident-keys.v1.restored")?;
+    assert_eq!(
+        copied.refused(&copied.words()?)?,
+        (1, NOT_WRITTEN.to_owned())
+    );
+    assert!(!copied.fixture.key_path().exists());
+
+    let fixture = Fixture::switched_on()?;
+    let database = fixture.database()?;
+    fs::remove_file(fixture.key_path())?;
+    fixture.new_file_key()?;
+    fixture.block_writes_of("resident-keys.v1")?;
+    assert_eq!(
+        fixture.refused(&["start-again-without-old-file", &database])?,
+        (1, NOT_WRITTEN.to_owned())
+    );
+    assert!(!fixture.key_path().exists());
     Ok(())
 }
 
@@ -399,7 +510,7 @@ fn starting_again_without_the_old_file_takes_a_new_recovery_key() -> TestResult 
     let public_key = pair.public_key.to_text();
     let report = fixture.done(&["start-again-without-old-file", &database, &public_key])?;
     let backup = fixture.file_under(&NEW)?.host.backup.ok_or("no backup")?;
-    assert!(backup.recovery_public_key == pair.public_key);
+    assert_eq!(backup.recovery_public_key, pair.public_key);
     let signer = ResidentSignerTextV1 {
         holder: ResidentHolderV1::Gateway,
         checking_key: backup.signing_seed.checking_key(),
@@ -408,6 +519,17 @@ fn starting_again_without_the_old_file_takes_a_new_recovery_key() -> TestResult 
     assert!(report.contains(&format!(
         "\nNew checking key: {signer}\nA copy at the second place isn't overwritten: remove it. Set the place up with add-second-place, start the Gateway, and prove the new copy with open-copy and enter-check-code.\n{AFTER}\n"
     )));
+    // A file that can't be opened is replaced with that backup once agreed.
+    let file = fixture.file_under(&NEW)?;
+    fixture.seal_under(&OTHER, &file)?;
+    fixture.done(&[
+        "start-again-without-old-file",
+        &database,
+        &public_key,
+        "unreadable",
+    ])?;
+    let backup = fixture.file_under(&NEW)?.host.backup.ok_or("no backup")?;
+    assert_eq!(backup.recovery_public_key, pair.public_key);
     Ok(())
 }
 
@@ -853,7 +975,8 @@ fn what_a_restore_is_given_is_checked() -> TestResult {
             },
         ),
     ] {
-        let ResidentKeyCommandV1::Restore(command) = parse(words)? else {
+        let ResidentKeyCommandV1::Host(ResidentHostCommandV1::Restore(command)) = parse(words)?
+        else {
             return Err("not a restore".into());
         };
         assert_eq!(command.database, "/db");
@@ -881,8 +1004,11 @@ fn what_a_restore_is_given_is_checked() -> TestResult {
             &"That isn't a receipt. Give the pgreceipt1 text that the status showed, or none if there is none.".to_owned(),
         ),
         (&["confirm-database", "db"], &usage),
+        (&["confirm-database", "db", "1"], &usage),
         (&["confirm-database", "/db", "many"], &usage),
+        (&["start-again", "db"], &usage),
         (&["start-again", "db", "1"], &usage),
+        (&["start-again", "/db", "many"], &usage),
         (&["start-again-without-old-file", "db"], &usage),
         (
             &["start-again-without-old-file", "/db", "text"],
@@ -893,6 +1019,17 @@ fn what_a_restore_is_given_is_checked() -> TestResult {
         assert_eq!(&refused.to_string(), expected, "{words:?}");
     }
     Ok(())
+}
+
+/// The script drops the new credential after a refusal, so an error that
+/// follows a write must not become one.
+#[test]
+fn an_error_that_follows_a_write_is_not_a_refusal() {
+    let error = ResidentCommandErrorV1::LostNotRecorded.refused();
+    assert_eq!(
+        (error.exit_code(), error.to_string()),
+        (1, LOST_NOT_RECORDED.to_owned())
+    );
 }
 
 #[test]

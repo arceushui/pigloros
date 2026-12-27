@@ -33,11 +33,14 @@ use pos_core::{
 };
 use pos_runtime::counterfactual::coordinator::{
     CounterfactualAdmissionErrorV1, CounterfactualAdmissionRequestV1, CounterfactualCoordinatorV1,
-    CounterfactualForkAppendAuthorityV1, CounterfactualFrontierDerivationV1,
-    CounterfactualFrontierSourceV1, CounterfactualInterventionAuthorityV1,
-    CounterfactualPendingCommitV1, GenericForksOnlyV1, InterventionValueRejectionV1,
+    CounterfactualDeclaringTickStagerV1, CounterfactualForkAppendAuthorityV1,
+    CounterfactualFrontierDerivationV1, CounterfactualFrontierSourceV1,
+    CounterfactualInterventionAuthorityV1, CounterfactualPendingCommitV1,
+    CounterfactualStagedTickV1, CounterfactualTickFailureV1, CounterfactualTickInputsV1,
+    GenericForksOnlyV1, InterventionValueRejectionV1,
 };
 use pos_runtime::counterfactual::declared_generation::declare_generation;
+use pos_runtime::counterfactual::declared_observation::DeclaredObservationV1;
 use pos_runtime::counterfactual::host_ports::{
     fork_ancestry_over, CounterfactualEventReadPortV1, CounterfactualHostPortsV1,
 };
@@ -599,6 +602,29 @@ fn registry_stager<'r, P: CounterfactualEventReadPortV1 + ?Sized>(
     ))
 }
 
+/// A stager that stages no further Tick once its run is abandoned.
+struct AbandonableStagerV1<'r> {
+    stager: RegistryBackedStagerV1<'r>,
+    abandoned: &'r AtomicBool,
+}
+
+impl CounterfactualDeclaringTickStagerV1 for AbandonableStagerV1<'_> {
+    fn stage_tick_with_dependencies(
+        &mut self,
+        inputs: &CounterfactualTickInputsV1<'_>,
+    ) -> Result<CounterfactualStagedTickV1, CounterfactualTickFailureV1> {
+        if self.abandoned.load(Ordering::SeqCst) {
+            Err(CounterfactualTickFailureV1)
+        } else {
+            self.stager.stage_tick_with_dependencies(inputs)
+        }
+    }
+
+    fn declared_observation(&self) -> DeclaredObservationV1 {
+        self.stager.declared_observation()
+    }
+}
+
 /// Resolve an admission whose commit outcome was unknown.
 ///
 /// # Errors
@@ -665,7 +691,8 @@ impl<'a, A: CounterfactualInterventionAuthorityV1> MemberExecutionV1<'a, A> {
     /// It writes nothing. The registry's consent gate decides which drafts
     /// the Drivers may stage, and `values` resolves the bytes of the
     /// Interventions they declare a target for. Load `values` for this command;
-    /// do not keep it across commands.
+    /// do not keep it across commands. No Tick is staged once `abandoned` is
+    /// set, and the call then fails.
     ///
     /// # Errors
     /// Returns the step failure of the first read, staging or derivation that
@@ -681,23 +708,26 @@ impl<'a, A: CounterfactualInterventionAuthorityV1> MemberExecutionV1<'a, A> {
         ports: &P,
         registry: &mut PluginRegistry,
         values: &dyn CounterfactualInterventionValueReadPortV1,
+        abandoned: &AtomicBool,
     ) -> Result<DeclaredGenerationV1, StepFailureV1> {
         first_declared(&candidate_ticks(self.request.plan), |tick| {
-            self.attempt(ports, (registry, values), tick)
+            self.attempt(ports, (registry, values, abandoned), tick)
         })
     }
 
     fn attempt<P: DeclarationReadPortsV1 + ?Sized>(
         &self,
         ports: &P,
-        (registry, values): (
+        (registry, values, abandoned): (
             &mut PluginRegistry,
             &dyn CounterfactualInterventionValueReadPortV1,
+            &AtomicBool,
         ),
         first_tick: u64,
     ) -> Result<Option<DeclaredGenerationV1>, StepFailureV1> {
         let plan = self.request.plan;
-        let mut stager = registry_stager(ports, registry, plan, self.request.fork)?;
+        let stager = registry_stager(ports, registry, plan, self.request.fork)?;
+        let mut stager = AbandonableStagerV1 { stager, abandoned };
         let declared = declare_generation(
             &mut stager,
             values,

@@ -1,6 +1,6 @@
 //! Public-interface tests for the Replay of one exported Timeline against its
-//! stored result: the computation at creation, the published forms, the
-//! comparison and the refusals.
+//! stored result and history digest: the computation at creation, the
+//! published forms, the comparisons, the refusals and the host's stop.
 
 use super::{
     assert_refused, digest, evaluation_exact, projections, result_digest, Fixture, Recording,
@@ -11,15 +11,16 @@ use pos_conformance::verification_execution::{ResultHeader, VerificationExecutio
 use pos_conformance::{
     execute_export_replay_v1, export_manifest_signature_invalid, export_timeline_result_v1,
     ArtifactRevocationStatusV1, DigestSizeV1, DivergenceLocationKindV1, DivergenceMismatchKindV1,
-    ExportReplayInputV1, ExportResultDisclosureV1, ExportTimelineResultErrorV1,
-    ExportTimelineResultV1, ProfileSupportStatusV1, ReplayClaimV1, SafeErrorCodeV1,
-    VerificationOutcomeV1, NO_SCENARIO_ROOM_DIGEST_V1, NO_SCHEDULER_DIGEST_V1,
+    ExportReplayErrorV1, ExportReplayInputV1, ExportResultDisclosureV1,
+    ExportTimelineResultErrorV1, ExportTimelineResultV1, ProfileSupportStatusV1, ReplayClaimV1,
+    SafeErrorCodeV1, VerificationOutcomeV1, NO_SCENARIO_ROOM_DIGEST_V1, NO_SCHEDULER_DIGEST_V1,
 };
 use pos_core::{
-    clock::Seq,
+    clock::{Seq, WallTime},
     store::{EventStore, SeqRange},
-    CanonicalBytes, EntityId, ErasureContainmentGateV1, Event, EventDraft, EventId, Kind, Reducer,
-    State, TimelineExport, TimelineId, TimelineMeta,
+    CanonicalBytes, CorrelationId, EntityId, ErasureContainmentGateV1, Event, EventDraft, EventId,
+    EventOriginV1, Hash, KeyIdentityV1, KeyRoleV1, Kind, OwnerIdV1, Reducer, SchemaVersion,
+    Signature, State, TimelineExport, TimelineId, TimelineMeta,
 };
 use pos_state::ProjectionRegistry;
 use pos_store::memory::MemoryStore;
@@ -178,7 +179,7 @@ fn replay(
     closure: RecordedReplayClosureV1<'_>,
     ancestry: &[TimelineMeta],
     disclosure: ExportResultDisclosureV1<'_>,
-    expected: [u8; 32],
+    (expected, expected_history): ([u8; 32], [u8; 32]),
     projections: &mut ProjectionRegistry,
 ) -> TestResult<VerificationExecutionOutcomeV1> {
     Ok(execute_export_replay_v1(
@@ -189,8 +190,10 @@ fn replay(
             ancestry,
             disclosure,
             expected,
+            expected_history,
         },
         projections,
+        || true,
     )?)
 }
 
@@ -218,6 +221,7 @@ fn a_commitment_is_the_keyed_vector_and_binds_every_input() {
     let result = ExportTimelineResultV1 {
         event_count: 3,
         result_digest: [0x33; 32],
+        history_digest: [0x44; 32],
     };
     let commitment = COMMITTED.publish([0x22; 16], result);
     assert_eq!(
@@ -252,6 +256,12 @@ fn a_commitment_is_the_keyed_vector_and_binds_every_input() {
         COMMITTED.publish([0x22; 16], other_digest),
     ];
     assert!(changed.iter().all(|value| *value != commitment));
+    // The history digest is never published.
+    let other_history = ExportTimelineResultV1 {
+        history_digest: [0x45; 32],
+        ..result
+    };
+    assert_eq!(COMMITTED.publish([0x22; 16], other_history), commitment);
 }
 
 #[test]
@@ -264,13 +274,8 @@ fn the_result_at_creation_is_the_recorded_replay_digest() -> TestResult {
         &recording.export.events,
         || true,
     )?;
-    assert_eq!(
-        result,
-        ExportTimelineResultV1 {
-            event_count: 2,
-            result_digest: result_digest(&recording.expected(2)?),
-        }
-    );
+    assert_eq!(result.event_count, 2);
+    assert_eq!(result.result_digest, result_digest(&recording.expected(2)?));
     Ok(())
 }
 
@@ -293,7 +298,7 @@ fn a_root_and_its_forks_are_verified_exact_in_both_published_forms() -> TestResu
                 closure(history),
                 &history.ancestry,
                 disclosure,
-                expected,
+                (expected, result.history_digest),
                 &mut projections(),
             )?;
             assert_eq!(
@@ -328,7 +333,7 @@ fn an_empty_history_is_verified_exact() -> TestResult {
         closure(&empty),
         &empty.ancestry,
         ExportResultDisclosureV1::Plain,
-        result.result_digest,
+        (result.result_digest, result.history_digest),
         &mut projections(),
     )?;
     assert_eq!(
@@ -353,7 +358,8 @@ fn assert_diverged(
         closure(history),
         &history.ancestry,
         disclosure,
-        expected,
+        // The history differs too; the result is compared first.
+        (expected, [0xdd; 32]),
         projections,
     )?;
     let actual_value = published(disclosure, history, actual);
@@ -453,10 +459,12 @@ fn a_divergence_coordinate_outside_the_report_shape_is_an_error() -> TestResult 
             ancestry: &root.ancestry,
             disclosure: ExportResultDisclosureV1::Plain,
             expected: [0xee; 32],
+            expected_history: [0xdd; 32],
         },
         &mut projections(),
+        || true,
     );
-    assert!(outcome.is_err());
+    assert!(matches!(outcome, Err(ExportReplayErrorV1::Codec(_))));
     Ok(())
 }
 
@@ -535,7 +543,7 @@ fn a_denied_snapshot_has_no_result() -> TestResult {
 #[test]
 fn a_frozen_ancestor_denies_a_fork_at_creation_and_at_replay() -> TestResult {
     let [root, _, nested] = lineage()?;
-    let stored = created(&nested, &mut projections())?.result_digest;
+    let stored = created(&nested, &mut projections())?;
     let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
     let mut registry = ProjectionRegistry::new().with_erasure_gate(gate.clone());
     registry.register(REDUCER, Box::new(super::CountReducer));
@@ -550,7 +558,7 @@ fn a_frozen_ancestor_denies_a_fork_at_creation_and_at_replay() -> TestResult {
         closure(&nested),
         &nested.ancestry,
         ExportResultDisclosureV1::Plain,
-        stored,
+        (stored.result_digest, stored.history_digest),
         &mut registry,
     )?;
     assert_refused(
@@ -568,7 +576,7 @@ fn a_frozen_ancestor_denies_a_fork_at_creation_and_at_replay() -> TestResult {
 #[test]
 fn a_changed_history_is_never_verified_exact() -> TestResult {
     let [root, _, _] = lineage()?;
-    let stored = created(&root, &mut projections())?.result_digest;
+    let stored = created(&root, &mut projections())?;
     let fixture = record(&root, ReplayClaimV1::Exact)?;
     let run = |history: &History| {
         replay(
@@ -576,7 +584,7 @@ fn a_changed_history_is_never_verified_exact() -> TestResult {
             closure(history),
             &history.ancestry,
             ExportResultDisclosureV1::Plain,
-            stored,
+            (stored.result_digest, stored.history_digest),
             &mut projections(),
         )
     };
@@ -595,7 +603,10 @@ fn a_changed_history_is_never_verified_exact() -> TestResult {
             outcome.result.verification_outcome,
             VerificationOutcomeV1::Diverged
         );
-        assert_ne!(outcome.result.authoritative_result_digest, Some(stored));
+        assert_ne!(
+            outcome.result.authoritative_result_digest,
+            Some(stored.result_digest)
+        );
         assert!(outcome.divergence.is_some());
     }
 
@@ -632,7 +643,8 @@ fn a_changed_history_is_never_verified_exact() -> TestResult {
 fn refusals_compare_nothing_and_fold_nothing() -> TestResult {
     let [root, _, _] = lineage()?;
     let entity = root.export.events[0].entity;
-    let stored = created(&root, &mut projections())?.result_digest;
+    let result = created(&root, &mut projections())?;
+    let stored = (result.result_digest, result.history_digest);
     let plain = ExportResultDisclosureV1::Plain;
     let mut untouched = projections();
 
@@ -724,5 +736,302 @@ fn a_missing_manifest_signature_is_invalid_manifest_without_a_coordinate() -> Te
         outcome.result.request_digest,
         fixture.canonical_request_digest
     );
+    Ok(())
+}
+
+/// A root with two Events and a Fork with one more of the same entity and one
+/// of another, their sequences spread out so that one can move and stay in
+/// Timeline Order.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn spread_fork() -> TestResult<History> {
+    let mut store = open_store()?;
+    let entity = EntityId::new();
+    let root = store.create_timeline("export-fields-root")?.id();
+    append(&mut store, root, entity, 1)?;
+    append(&mut store, root, entity, 2)?;
+    let fork = store
+        .fork(root, Seq::from_u64(2), "export-fields-fork")?
+        .id();
+    append(&mut store, fork, entity, 3)?;
+    append(&mut store, fork, EntityId::new(), 4)?;
+    let mut spread = history(&store, fork)?;
+    for (event, seq) in spread.export.events.iter_mut().zip([10, 20, 30, 40]) {
+        event.seq = Seq::from_u64(seq);
+    }
+    Ok(spread)
+}
+
+type Change = fn(&mut Event);
+
+/// One change per item of the history digest that the result also covers.
+fn covered_changes() -> [Change; 5] {
+    [
+        |event| event.id = EventId::new(),
+        |event| event.entity = EntityId::new(),
+        |event| event.event_type = Kind::new("replay.other"),
+        |event| event.payload = CanonicalBytes::from_vec(vec![0x77]),
+        |event| event.seq = Seq::from_u64(event.seq.as_u64() + 1),
+    ]
+}
+
+/// One change per item that only the history digest covers. The schema version
+/// has one legal value, so nothing can change it.
+fn uncovered_changes() -> [Change; 7] {
+    [
+        |event| event.payload_hash = Hash::from_bytes([0x66; 32]),
+        |event| event.causation_id = Some(EventId::new()),
+        |event| event.correlation_id = Some(CorrelationId::new()),
+        |event| event.wall_time = WallTime::from_micros(event.wall_time.as_micros() + 1),
+        |event| event.signature = Some(Signature::from_bytes([0x55; 64])),
+        |event| {
+            event.signature_identity = Some(KeyIdentityV1 {
+                owner_id: OwnerIdV1::from("owner"),
+                role: KeyRoleV1::TimelineIntegritySigning,
+                epoch: 1,
+            });
+        },
+        |event| {
+            event.origin = event.origin.map(|origin| EventOriginV1 {
+                origin_logical_seq: Seq::from_u64(origin.origin_logical_seq.as_u64() + 1),
+                ..origin
+            });
+        },
+    ]
+}
+
+/// Replay `history` with `change` made to its Event at `index`.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn replay_changed(
+    history: &History,
+    stored: ExportTimelineResultV1,
+    index: usize,
+    change: impl Fn(&mut Event),
+) -> TestResult<VerificationExecutionOutcomeV1> {
+    let mut changed = history.clone();
+    change(&mut changed.export.events[index]);
+    assert_ne!(changed.export.events, history.export.events);
+    let fixture = record(history, ReplayClaimV1::ExactAuthoritativeWithRedactedViews)?;
+    let mut registry = projections();
+    let outcome = replay(
+        &fixture,
+        closure(&changed),
+        &changed.ancestry,
+        COMMITTED,
+        (published(COMMITTED, history, stored), stored.history_digest),
+        &mut registry,
+    )?;
+    Ok(outcome)
+}
+
+#[test]
+fn a_change_to_any_field_of_any_event_is_noticed() -> TestResult {
+    let history = spread_fork()?;
+    let stored = created(&history, &mut projections())?;
+    // An inherited Event, one of the Fork's own and one of another entity.
+    for index in [0, 2, 3] {
+        for change in covered_changes() {
+            let outcome = replay_changed(&history, stored, index, change)?;
+            assert_eq!(
+                outcome.result.verification_outcome,
+                VerificationOutcomeV1::Diverged
+            );
+            assert!(outcome.divergence.is_some());
+        }
+        for change in uncovered_changes() {
+            let outcome = replay_changed(&history, stored, index, change)?;
+            assert_refused(
+                &outcome,
+                (
+                    VerificationOutcomeV1::InvalidManifest,
+                    ReplayClaimV1::ExactAuthoritativeWithRedactedViews,
+                    SafeErrorCodeV1::DigestMismatch,
+                ),
+                Some("artifact_closure"),
+            );
+            let bytes = outcome.result.to_canonical_cbor()?;
+            assert!(!contains(&bytes, stored.history_digest));
+            assert!(!contains(&bytes, stored.result_digest));
+        }
+        let both = replay_changed(&history, stored, index, |event| {
+            event.payload = CanonicalBytes::from_vec(vec![0x77]);
+            event.wall_time = WallTime::from_micros(event.wall_time.as_micros() + 1);
+        })?;
+        assert_eq!(
+            both.result.verification_outcome,
+            VerificationOutcomeV1::Diverged
+        );
+    }
+    let out_of_order = replay_changed(&history, stored, 2, |event| {
+        event.seq = Seq::from_u64(20);
+    })?;
+    assert_refused(
+        &out_of_order,
+        (
+            VerificationOutcomeV1::InvalidManifest,
+            ReplayClaimV1::ExactAuthoritativeWithRedactedViews,
+            SafeErrorCodeV1::NonCanonicalOrder,
+        ),
+        Some("artifact_closure"),
+    );
+    Ok(())
+}
+
+/// Two Events with chosen values: the first has every optional item, the
+/// second none.
+fn chosen_events() -> [Event; 2] {
+    let full = Event {
+        id: EventId::new(),
+        entity: EntityId::new(),
+        event_type: Kind::new("replay.tick"),
+        payload: CanonicalBytes::from_vec(vec![7, 8]),
+        wall_time: WallTime::from_micros(0x01_0203_0405),
+        seq: Seq::from_u64(1),
+        causation_id: Some(EventId::new()),
+        correlation_id: Some(CorrelationId::new()),
+        schema_version: SchemaVersion::V1,
+        signature: Some(Signature::from_bytes([5; 64])),
+        signature_identity: Some(KeyIdentityV1 {
+            owner_id: OwnerIdV1::from("owner"),
+            role: KeyRoleV1::TimelineIntegritySigning,
+            epoch: 300,
+        }),
+        origin: Some(EventOriginV1 {
+            origin_timeline_id: TimelineId::new(),
+            origin_logical_seq: Seq::from_u64(24),
+        }),
+        payload_hash: Hash::from_bytes([9; 32]),
+    };
+    let bare = Event {
+        payload: CanonicalBytes::from_vec(Vec::new()),
+        wall_time: WallTime::from_micros(0),
+        seq: Seq::from_u64(2),
+        causation_id: None,
+        correlation_id: None,
+        signature: None,
+        signature_identity: None,
+        origin: None,
+        ..full.clone()
+    };
+    [full, bare]
+}
+
+/// The canonical CBOR of the two chosen Events, written by hand.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn chosen_rows(full: &Event) -> TestResult<Vec<u8>> {
+    let id = |value: [u8; 16]| [vec![0x50], value.to_vec()].concat();
+    let cause = full.causation_id.ok_or("no causation id")?;
+    let correlation = full.correlation_id.ok_or("no correlation id")?;
+    let origin = full.origin.ok_or("no origin")?;
+    let head = [
+        vec![0x8d],
+        id(full.id.inner().to_bytes()),
+        id(full.entity.inner().to_bytes()),
+        vec![0x6b],
+        b"replay.tick".to_vec(),
+    ]
+    .concat();
+    let hash = [vec![0x58, 0x20], vec![9; 32]].concat();
+    Ok([
+        head.clone(),
+        vec![0x42, 7, 8],
+        hash.clone(),
+        vec![0x01],
+        id(cause.inner().to_bytes()),
+        id(correlation.inner().to_bytes()),
+        vec![0x01, 0x1b, 0, 0, 0, 0x01, 0x02, 0x03, 0x04, 0x05],
+        vec![0x58, 0x40],
+        vec![5; 64],
+        vec![0x83, 0x65],
+        b"owner".to_vec(),
+        vec![0x02, 0x19, 0x01, 0x2c, 0x82],
+        id(origin.origin_timeline_id.inner().to_bytes()),
+        vec![0x18, 0x18],
+        head,
+        vec![0x40],
+        hash,
+        vec![0x02, 0xf6, 0xf6, 0x01, 0x00, 0xf6, 0xf6, 0xf6],
+    ]
+    .concat())
+}
+
+#[test]
+fn the_history_digest_is_the_hand_built_vector() -> TestResult {
+    let [mut root, _, _] = lineage()?;
+    let events = chosen_events();
+    let rows = chosen_rows(&events[0])?;
+    root.export.events = events.to_vec();
+    let result = created(&root, &mut projections())?;
+    let vector = digest(
+        b"PiglorOS.GatewayExportHistory.v1",
+        &[&root.id().inner().to_bytes(), &2_u64.to_be_bytes(), &rows],
+    );
+    assert_eq!(result.history_digest, vector);
+    // A Replay of the same history computes the same value.
+    let outcome = replay(
+        &record(&root, ReplayClaimV1::Exact)?,
+        closure(&root),
+        &root.ancestry,
+        ExportResultDisclosureV1::Plain,
+        (result.result_digest, vector),
+        &mut projections(),
+    )?;
+    assert_eq!(
+        outcome.result.verification_outcome,
+        VerificationOutcomeV1::VerifiedExact
+    );
+    Ok(())
+}
+
+#[test]
+fn the_host_can_stop_a_replay_before_each_step() -> TestResult {
+    let [root, _, _] = lineage()?;
+    let entity = root.export.events[0].entity;
+    let stored = created(&root, &mut projections())?;
+    let fixture = record(&root, ReplayClaimV1::Exact)?;
+    let evaluation = evaluation_exact()?;
+    let run = |closure: RecordedReplayClosureV1<'_>,
+               registry: &mut ProjectionRegistry,
+               may_continue: &mut dyn FnMut() -> bool| {
+        execute_export_replay_v1(
+            ExportReplayInputV1 {
+                preflight: fixture.preflight(),
+                closure,
+                replay_claim_evaluation: &evaluation,
+                ancestry: &root.ancestry,
+                disclosure: ExportResultDisclosureV1::Plain,
+                expected: stored.result_digest,
+                expected_history: stored.history_digest,
+            },
+            registry,
+            may_continue,
+        )
+    };
+    for (stop_at, folded) in [(1, None), (2, Some(1)), (3, Some(2)), (4, Some(2))] {
+        let mut registry = projections();
+        let mut asked = 0;
+        let outcome = run(closure(&root), &mut registry, &mut || {
+            asked += 1;
+            asked != stop_at
+        });
+        assert!(matches!(outcome, Err(ExportReplayErrorV1::Stopped)));
+        assert_eq!(asked, stop_at);
+        assert_eq!(
+            registry
+                .state_for(root.id(), &entity)?
+                .and_then(|state| state.fields.get("count").cloned()),
+            folded.map(|count| serde_json::json!(count))
+        );
+    }
+    // A refusal before the fold never asks.
+    let mut asked = 0;
+    let unreadable = RecordedReplayClosureV1 {
+        timeline_export: None,
+        licence: Some(LICENCE),
+    };
+    run(unreadable, &mut projections(), &mut || {
+        asked += 1;
+        false
+    })?;
+    assert_eq!(asked, 0);
     Ok(())
 }

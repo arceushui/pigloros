@@ -10,6 +10,8 @@ use super::*;
 const CLAIM: u128 = 0x41;
 const TIMELINE: u128 = 0x42;
 
+const STALE_PIN: ResumeStepRefusalV1 = ResumeStepRefusalV1::Guard(GuardFailureV1::StalePin);
+
 const UNAVAILABLE: FailureAnswerV1 = FailureAnswerV1::Code {
     code: FailureCodeV1::TemporarilyUnavailable,
     retryable: true,
@@ -197,10 +199,13 @@ struct Double {
     pendings: Vec<CounterfactualPendingCommitV1>,
     suffixes: VecDeque<Result<SuffixOutcomeV1, GuardFailureV1>>,
     verifies: VecDeque<Result<(), GuardFailureV1>>,
-    receipts: VecDeque<Result<(), GuardFailureV1>>,
+    rebuilds: VecDeque<Result<(), ResumeStepRefusalV1>>,
+    receipts: VecDeque<Result<(), ResumeStepRefusalV1>>,
     chain: Option<Chain>,
     poisoned: bool,
     erased: bool,
+    /// The Fork Timeline a step created before it was refused.
+    child: Option<Ulid>,
     calls: Vec<String>,
 }
 
@@ -226,10 +231,12 @@ impl Double {
             pendings: Vec::new(),
             suffixes: queue([Ok(SuffixOutcomeV1::Completed(sealed(Some(9))))]),
             verifies: queue([Ok(())]),
+            rebuilds: queue([Ok(())]),
             receipts: queue([Ok(())]),
             chain: None,
             poisoned: false,
             erased: false,
+            child: None,
             calls: Vec::new(),
         }
     }
@@ -248,6 +255,10 @@ impl MemberPortsV1 for Double {
         self.forks
             .pop_front()
             .unwrap_or(Err(ForkRefusalV1::Check(INCOMPLETE)))
+    }
+
+    fn fork_child(&self) -> Option<Ulid> {
+        self.child
     }
 
     async fn host_poisoned(&mut self) -> bool {
@@ -303,11 +314,14 @@ impl MemberPortsV1 for Double {
             .unwrap_or(Err(GuardFailureV1::StalePin))
     }
 
-    async fn load_receipt(&mut self, generation: u64) -> Result<(), GuardFailureV1> {
+    async fn rebuild_step(&mut self) -> Result<(), ResumeStepRefusalV1> {
+        self.log("rebuild");
+        self.rebuilds.pop_front().unwrap_or(Err(STALE_PIN))
+    }
+
+    async fn load_receipt(&mut self, generation: u64) -> Result<(), ResumeStepRefusalV1> {
         self.log(&format!("receipt:{generation}"));
-        self.receipts
-            .pop_front()
-            .unwrap_or(Err(GuardFailureV1::StalePin))
+        self.receipts.pop_front().unwrap_or(Err(STALE_PIN))
     }
 
     async fn suffix_step(&mut self) -> Result<SuffixOutcomeV1, GuardFailureV1> {
@@ -334,7 +348,7 @@ impl BackoffV1 for Pauses {
 
 async fn run(double: &mut Double) -> (MemberOutcomeV1, Vec<u32>) {
     let mut pauses = Pauses::default();
-    let outcome = run_member(double, &mut pauses, claim(), 2).await;
+    let outcome = run_member(double, &mut pauses, claim(), 2, None).await;
     (outcome, pauses.0)
 }
 
@@ -674,7 +688,7 @@ async fn a_held_suffix_step_writes_nothing_even_after_admission() {
     let mut double = Double::happy();
     double.suffixes = queue([Ok(paused(4)), Err(GuardFailureV1::Held)]);
     let (outcome, pauses) = run(&mut double).await;
-    assert_eq!(outcome, MemberOutcomeV1::PoisonedStopped);
+    assert_eq!(outcome, MemberOutcomeV1::NoResult(NoResultV1::Poisoned));
     assert!(pauses.is_empty());
 }
 
@@ -738,7 +752,7 @@ async fn a_stale_binding_stops_the_process_without_a_result() {
     let mut double = Double::happy();
     double.declares = queue([Err(StepFailureV1::StaleStop)]);
     let (outcome, pauses) = run(&mut double).await;
-    assert_eq!(outcome, MemberOutcomeV1::StaleStopped);
+    assert_eq!(outcome, MemberOutcomeV1::NoResult(NoResultV1::Stale));
     assert!(pauses.is_empty());
     assert_eq!(count(&double, "publish:5"), 0);
 }
@@ -751,7 +765,7 @@ async fn a_poisoned_host_stops_every_member() {
         ErasureHostErrorV1::RecoveryUnavailable,
     ))]);
     let (outcome, pauses) = run(&mut double).await;
-    assert_eq!(outcome, MemberOutcomeV1::PoisonedStopped);
+    assert_eq!(outcome, MemberOutcomeV1::NoResult(NoResultV1::Poisoned));
     assert!(pauses.is_empty());
     assert_eq!(double.calls, ["fork", "poisoned"]);
 }
@@ -761,7 +775,7 @@ async fn a_fenced_authority_stops_with_nothing_written() {
     let mut double = Double::happy();
     double.forks = queue([Err(ForkRefusalV1::Guard(GuardFailureV1::Held))]);
     let (outcome, pauses) = run(&mut double).await;
-    assert_eq!(outcome, MemberOutcomeV1::PoisonedStopped);
+    assert_eq!(outcome, MemberOutcomeV1::NoResult(NoResultV1::Poisoned));
     assert!(pauses.is_empty());
     assert_eq!(double.calls, ["fork"]);
 }
@@ -817,6 +831,27 @@ async fn a_consent_stop_before_the_fork_has_no_timeline() {
             result: failed(None, "revoked", false),
         }
     );
+}
+
+#[tokio::test]
+async fn a_fork_step_refused_after_it_created_the_fork_keeps_the_timeline() {
+    let cause = ConsentStopV1::Revoked;
+    let mut double = Double::happy();
+    double.forks = queue([Err(ForkRefusalV1::Guard(GuardFailureV1::Consent(cause)))]);
+    double.child = Some(timeline());
+    let (outcome, _) = run(&mut double).await;
+    let stopped = MemberOutcomeV1::ConsentStopped {
+        cause,
+        result: failed(Some(timeline()), "revoked", false),
+    };
+    assert_eq!(outcome, stopped);
+
+    let mut double = Double::happy();
+    double.forks = queue([Err(ForkRefusalV1::Check(INCOMPLETE))]);
+    double.child = Some(timeline());
+    let (outcome, _) = run(&mut double).await;
+    let kept = failed(Some(timeline()), "counterfactual-incomplete", false);
+    assert_eq!(outcome, ended(kept));
 }
 
 #[tokio::test]
@@ -997,6 +1032,7 @@ async fn a_restart_or_resolve_reaching_the_conclusion_ends_internal() {
             ctl: Ctl {
                 backoff: &mut pauses,
                 ledger: AttemptLedgerV1::default(),
+                reads: AttemptLedgerV1::default(),
                 repeats: 0,
                 attempts: 0,
                 claim: claim(),
@@ -1113,7 +1149,7 @@ async fn a_paused_suffix_that_advances_by_one_goes_on() {
 fn assert_send<T: Send>(_: &T) {}
 
 fn generic_run_is_send<P: MemberPortsV1, B: BackoffV1>(ports: &mut P, backoff: &mut B) {
-    assert_send(&run_member(ports, backoff, claim(), 2));
+    assert_send(&run_member(ports, backoff, claim(), 2, None));
     let generation = held_generation();
     assert_send(&resume_member(ports, backoff, claim(), 2, &generation, 1));
 }
@@ -1122,7 +1158,7 @@ fn generic_run_is_send<P: MemberPortsV1, B: BackoffV1>(ports: &mut P, backoff: &
 fn the_run_future_is_send_for_any_ports() {
     let mut double = Double::happy();
     let mut pauses = Pauses::default();
-    assert_send(&run_member(&mut double, &mut pauses, claim(), 2));
+    assert_send(&run_member(&mut double, &mut pauses, claim(), 2, None));
     generic_run_is_send(&mut double, &mut pauses);
 }
 
@@ -1176,26 +1212,141 @@ async fn resume(double: &mut Double, tick: u64) -> MemberOutcomeV1 {
 async fn a_resume_goes_from_the_receipt_to_the_suffix_without_admitting() {
     let mut double = Double::happy();
     assert_eq!(resume(&mut double, 4).await, ended(complete()));
-    assert_eq!(double.calls, ["fork", "receipt:1", "suffix", "verify"]);
+    assert_eq!(double.calls, ["rebuild", "receipt:1", "suffix", "verify"]);
 }
 
 #[tokio::test]
 async fn a_resume_that_cannot_rebuild_its_receipt_leaves_the_member_incomplete() {
     let mut double = Double::happy();
     let terminal = StepFailureV1::Terminal(INCOMPLETE);
-    double.receipts = queue([Err(step(terminal))]);
+    double.receipts = queue([Err(ResumeStepRefusalV1::Guard(step(terminal)))]);
     let expected = incomplete(4, None, "counterfactual-incomplete", false);
     assert_eq!(resume(&mut double, 4).await, ended(expected));
-    assert_eq!(double.calls, ["fork", "receipt:1"]);
+    assert_eq!(double.calls, ["rebuild", "receipt:1"]);
 }
 
 #[tokio::test]
-async fn a_resume_whose_fork_check_fails_leaves_the_member_incomplete() {
+async fn a_resume_whose_pre_fork_check_fails_leaves_the_member_incomplete() {
     let mut double = Double::happy();
-    double.forks = queue([Err(ForkRefusalV1::Check(INCOMPLETE))]);
+    let refusal = ResumeRefusalV1::Member(INCOMPLETE);
+    double.rebuilds = queue([Err(ResumeStepRefusalV1::Read(refusal))]);
     let expected = incomplete(4, None, "counterfactual-incomplete", false);
     assert_eq!(resume(&mut double, 4).await, ended(expected));
-    assert_eq!(double.calls, ["fork"]);
+    assert_eq!(double.calls, ["rebuild"]);
+}
+
+/// A resume whose rebuild, or else whose receipt, answers `refusals` in turn
+/// and then succeeds.
+async fn refused_resume<const N: usize>(
+    at_receipt: bool,
+    refusals: [ResumeStepRefusalV1; N],
+) -> (MemberOutcomeV1, Vec<u32>, usize) {
+    let mut double = Double::happy();
+    let answers = refusals.into_iter().map(Err).chain([Ok(())]).collect();
+    let call = if at_receipt {
+        double.receipts = answers;
+        "receipt:1"
+    } else {
+        double.rebuilds = answers;
+        "rebuild"
+    };
+    let mut pauses = Pauses::default();
+    let generation = held_generation();
+    let outcome = resume_member(&mut double, &mut pauses, claim(), 2, &generation, 4).await;
+    assert_eq!(count(&double, "fork"), 0);
+    (outcome, pauses.0, count(&double, call))
+}
+
+const fn read_refusal(refusal: ResumeRefusalV1) -> ResumeStepRefusalV1 {
+    ResumeStepRefusalV1::Read(refusal)
+}
+
+#[tokio::test]
+async fn a_failed_read_of_a_resume_repeats_and_then_writes_nothing() {
+    let unread = read_refusal(ResumeRefusalV1::Unread);
+    for at_receipt in [false, true] {
+        let repeated = refused_resume(at_receipt, [unread]).await;
+        assert_eq!(repeated, (ended(complete()), vec![1], 2));
+        let kept = refused_resume(at_receipt, [unread; 4]).await;
+        let given_up = MemberOutcomeV1::NoResult(NoResultV1::Unread);
+        assert_eq!(kept, (given_up, vec![1, 2, 3], 4));
+    }
+}
+
+#[tokio::test]
+async fn failed_reads_of_a_resume_leave_the_suffix_its_retries() {
+    let mut double = Double::happy();
+    let unread = Err(read_refusal(ResumeRefusalV1::Unread));
+    double.rebuilds = queue([unread, unread, unread, Ok(())]);
+    let completed = SuffixOutcomeV1::Completed(sealed(Some(9)));
+    double.suffixes = queue([Err(step(retry())), Ok(completed)]);
+    assert_eq!(resume(&mut double, 4).await, ended(complete()));
+}
+
+#[tokio::test]
+async fn a_read_of_a_resume_that_cannot_pass_is_not_repeated() {
+    let deleted = ClaimEndV1::InputDeleted;
+    let corrupt = ClaimEndV1::Corrupt;
+    let cases = [
+        (
+            ResumeRefusalV1::Claim(deleted),
+            NoResultV1::ClaimEnds(deleted),
+        ),
+        (
+            ResumeRefusalV1::Claim(corrupt),
+            NoResultV1::ClaimEnds(corrupt),
+        ),
+        (ResumeRefusalV1::Stale, NoResultV1::Stale),
+        (ResumeRefusalV1::Held, NoResultV1::Poisoned),
+    ];
+    for at_receipt in [false, true] {
+        for (refusal, none) in cases {
+            let answered = refused_resume(at_receipt, [read_refusal(refusal)]).await;
+            assert_eq!(answered, (MemberOutcomeV1::NoResult(none), Vec::new(), 1));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_resume_is_still_a_guarded_step() {
+    let cause = ConsentStopV1::Revoked;
+    let consent = ResumeStepRefusalV1::Guard(GuardFailureV1::Consent(cause));
+    for at_receipt in [false, true] {
+        let stopped = MemberOutcomeV1::ConsentStopped {
+            cause,
+            result: incomplete(4, None, "revoked", false),
+        };
+        let answered = refused_resume(at_receipt, [consent]).await;
+        assert_eq!(answered, (stopped, Vec::new(), 1));
+        let expected = incomplete(4, None, "temporarily-unavailable", true);
+        let stale = refused_resume(at_receipt, [STALE_PIN; 4]).await;
+        assert_eq!(stale, (ended(expected), vec![1, 2, 3], 4));
+    }
+}
+
+/// A run over the Fork Timeline the member already has, whose Fork step keeps
+/// answering `failure`.
+async fn restarted_member(failure: ForkRefusalV1) -> MemberOutcomeV1 {
+    let mut double = Double::happy();
+    double.forks = (0..4).map(|_| Err(failure)).collect();
+    let mut pauses = Pauses::default();
+    run_member(&mut double, &mut pauses, claim(), 2, Some(timeline())).await
+}
+
+#[tokio::test]
+async fn a_restarted_member_keeps_its_fork_timeline_on_every_early_stop() {
+    let cause = ConsentStopV1::Revoked;
+    let consent = ForkRefusalV1::Guard(GuardFailureV1::Consent(cause));
+    let stopped = MemberOutcomeV1::ConsentStopped {
+        cause,
+        result: failed(Some(timeline()), "revoked", false),
+    };
+    assert_eq!(restarted_member(consent).await, stopped);
+    let stale = ForkRefusalV1::Guard(GuardFailureV1::StalePin);
+    assert_eq!(restarted_member(stale).await, unavailable_failed());
+    let check = ForkRefusalV1::Check(INCOMPLETE);
+    let kept = failed(Some(timeline()), "counterfactual-incomplete", false);
+    assert_eq!(restarted_member(check).await, ended(kept));
 }
 
 #[tokio::test]
@@ -1210,7 +1361,10 @@ async fn a_resume_must_advance_past_the_held_tick() {
 async fn interrupted() -> Vec<u64> {
     let mut double = Double::happy();
     double.chain = Some(Chain::after_admission(Some(5)));
-    assert_eq!(run(&mut double).await.0, MemberOutcomeV1::StaleStopped);
+    assert_eq!(
+        run(&mut double).await.0,
+        MemberOutcomeV1::NoResult(NoResultV1::Stale)
+    );
     double.chain.map(|chain| chain.ticks).unwrap_or_default()
 }
 
@@ -1227,7 +1381,7 @@ async fn a_resume_after_a_stop_mid_suffix_completes_without_recommitting_ticks()
     assert_eq!(
         double.calls,
         [
-            "fork",
+            "rebuild",
             "receipt:1",
             "suffix",
             "suffix",

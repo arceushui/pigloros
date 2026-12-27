@@ -157,6 +157,12 @@ fn note_marked_file(path: &str) -> TestResult {
     Ok(())
 }
 
+/// [`host`] of a store that has noted a marked key file.
+fn noted_host(path: &str) -> TestResult<(ErasureExecutionHostV1, GatewayModeBindingV1)> {
+    note_marked_file(path)?;
+    host(path)
+}
+
 fn host(path: &str) -> TestResult<(ErasureExecutionHostV1, GatewayModeBindingV1)> {
     let mut host = open_recovered_erasure_host(
         StoreConfig::Sqlite {
@@ -235,8 +241,7 @@ fn marked_store(directory: &std::path::Path) -> TestResult<String> {
 async fn no_answer_or_error_shows_a_resident_record() -> TestResult {
     let directory = tempfile::tempdir()?;
     let path = marked_store(directory.path())?;
-    note_marked_file(&path)?;
-    let (second, mode) = host(&path)?;
+    let (second, mode) = noted_host(&path)?;
     let gateway = local_gateway(second, None, &mode)?;
     let app = router(AppState {
         gateway: gateway.clone(),
@@ -319,6 +324,23 @@ fn ended(
     Ok(status)
 }
 
+/// With a noted key file the Gateway refuses to serve without Local erasure,
+/// which it prints too.
+#[cfg(target_os = "linux")]
+fn refused_once_noted(path: &str) -> TestResult {
+    note_marked_file(path)?;
+    let (mut serving, mut stderr) = serve_binary(path)?;
+    let mut refusal = String::new();
+    while !refusal.contains("listening on") && stderr.read_line(&mut refusal)? != 0 {}
+    assert!(
+        refusal.contains("serves only with --require-local-erasure"),
+        "{refusal}"
+    );
+    let status = ended(&mut serving, &mut stderr, &mut refusal)?;
+    assert!(!status.success(), "{status}: {refusal}");
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn no_printed_line_of_the_served_gateway_shows_a_resident_record() -> TestResult {
@@ -348,17 +370,5 @@ fn no_printed_line_of_the_served_gateway_shows_a_resident_record() -> TestResult
     kill_process(Pid::from_child(&serving.0), Signal::TERM)?;
     let status = ended(&mut serving, &mut stderr, &mut printed)?;
     assert!(status.success(), "{status}: {printed}");
-
-    // With a noted key file the Gateway refuses to serve, which it prints too.
-    note_marked_file(&path)?;
-    let (mut serving, mut stderr) = serve_binary(&path)?;
-    let mut refusal = String::new();
-    while !refusal.contains("listening on") && stderr.read_line(&mut refusal)? != 0 {}
-    assert!(
-        refusal.contains("serves only with --require-local-erasure"),
-        "{refusal}"
-    );
-    let status = ended(&mut serving, &mut stderr, &mut refusal)?;
-    assert!(!status.success(), "{status}: {refusal}");
-    Ok(())
+    refused_once_noted(&path)
 }

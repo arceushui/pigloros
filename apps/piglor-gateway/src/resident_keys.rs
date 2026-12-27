@@ -359,7 +359,7 @@ impl ResidentOutcomeV1 {
     }
 }
 
-/// A command of a host.
+/// A command of a host that needs no terminal.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ResidentStoppedCommandV1 {
     SwitchOn {
@@ -802,11 +802,18 @@ impl ResidentOfflineCommandV1 {
     }
 }
 
+/// A command of a host.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ResidentHostCommandV1 {
+    Stopped(ResidentStoppedCommandV1),
+    /// Restoring, which also needs a terminal.
+    Restore(ResidentRestoreCommandV1),
+}
+
 /// One parsed command.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ResidentKeyCommandV1 {
-    Stopped(ResidentStoppedCommandV1),
-    Restore(ResidentRestoreCommandV1),
+    Host(ResidentHostCommandV1),
     Offline(ResidentOfflineCommandV1),
 }
 
@@ -832,7 +839,7 @@ impl ResidentKeyCommandV1 {
                         .map_err(|_| ResidentCommandErrorV1::CheckingKeyText)?,
                 }))
             }
-            _ => host_command(arguments, &words),
+            _ => host_command(arguments, &words).map(Self::Host),
         }
     }
 }
@@ -840,12 +847,12 @@ impl ResidentKeyCommandV1 {
 fn host_command(
     arguments: &[String],
     words: &[&str],
-) -> Result<ResidentKeyCommandV1, ResidentCommandErrorV1> {
+) -> Result<ResidentHostCommandV1, ResidentCommandErrorV1> {
     match *words {
         ["restore", ..] => {
-            ResidentRestoreCommandV1::parse(words).map(ResidentKeyCommandV1::Restore)
+            ResidentRestoreCommandV1::parse(words).map(ResidentHostCommandV1::Restore)
         }
-        _ => ResidentStoppedCommandV1::parse(arguments).map(ResidentKeyCommandV1::Stopped),
+        _ => ResidentStoppedCommandV1::parse(arguments).map(ResidentHostCommandV1::Stopped),
     }
 }
 

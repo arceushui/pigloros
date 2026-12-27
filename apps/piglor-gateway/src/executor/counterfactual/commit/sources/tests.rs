@@ -66,8 +66,12 @@ fn input() -> ScenarioRoomInputV1 {
 /// Commit one room, answering its claim reference and expected values.
 fn create_room(
     host: &mut ErasureExecutionHostV1,
+    participants: Vec<RoomParticipantV1>,
 ) -> (RoomRevisionRefV1, Box<StoredRoomRevisionV1>) {
-    let input = input();
+    let input = ScenarioRoomInputV1 {
+        participants,
+        ..input()
+    };
     let admission = RoomAdmissionV1 {
         catalogue: crate::scenario_room::room_catalogue(),
         governance_record: Some(input.governance_ref),
@@ -124,9 +128,15 @@ impl Sources {
 
     /// The room and parent written through `host`.
     #[must_use]
-    pub fn on(mut host: ErasureExecutionHostV1) -> Self {
+    pub fn on(host: ErasureExecutionHostV1) -> Self {
+        Self::of(host, input().participants)
+    }
+
+    /// [`Self::on`] with a room of `participants`.
+    #[must_use]
+    pub fn of(mut host: ErasureExecutionHostV1, participants: Vec<RoomParticipantV1>) -> Self {
         drop(test_bound_host(&mut host, GatewayModeProfileIdV1::Local));
-        let (room, stored) = create_room(&mut host);
+        let (room, stored) = create_room(&mut host, participants);
         let draft = EventDraft::new(
             EntityId::from_ulid(Ulid::from(0x0e_u128)),
             Kind::new("world.observed"),
@@ -196,6 +206,7 @@ fn assert_values(mut sources: Sources) {
             scheduler_seed: [4; 32],
             plugin_composition_hash: sources.composition_hash,
             scope: participant_scope(true),
+            participants: input().participants,
         },
         parent_cut_digest: first,
     };

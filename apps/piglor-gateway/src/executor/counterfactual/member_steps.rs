@@ -9,6 +9,7 @@
 pub mod snapshot;
 
 use std::num::NonZeroU64;
+use std::sync::atomic::AtomicBool;
 
 use pos_conformance::counterfactual::result::CounterfactualResultV1;
 use pos_conformance::{ExecutionProfileV1, TrustPolicySnapshotV1};
@@ -20,9 +21,7 @@ use pos_runtime::counterfactual::coordinator::{
     CounterfactualAdmissionRequestV1, CounterfactualForkAppendAuthorityV1,
     CounterfactualHostPreflightV1, CounterfactualPendingCommitV1,
 };
-use pos_runtime::counterfactual::host_ports::{
-    CounterfactualHostPortsV1, CounterfactualInterventionValueReadPortV1,
-};
+use pos_runtime::counterfactual::host_ports::CounterfactualHostPortsV1;
 use pos_runtime::{ErasureExecutionHostV1, PluginRegistry};
 use pos_time::counterfactual::dependency_graph::DependencyGraphBoundsV1;
 
@@ -30,10 +29,7 @@ use self::snapshot::DryRunSnapshotV1;
 use super::{
     claim_records::ClaimRefV1,
     commit::{GatewayInterventionValuesV1, InterventionValuesErrorV1},
-    host_inputs::{
-        authority::{DeclaredTargetsV1, GatewayInterventionAuthorityV1},
-        frozen::GatewayFrozenArtifactsV1,
-    },
+    host_inputs::authority::{DeclaredTargetsV1, GatewayInterventionAuthorityV1},
     member_fork::{host_poisoned, ForkedMemberV1},
     member_run::{AdmittedV1, GuardFailureV1, GuardedReadV1, SuffixOutcomeV1},
     records::worker_identities,
@@ -135,7 +131,7 @@ fn unless_poisoned(host: &mut ErasureExecutionHostV1, answer: GuardFailureV1) ->
 }
 
 /// Run `step` in one lending of the Fork's counterfactual store.
-fn lend<T>(
+pub(super) fn lend<T>(
     host: &mut ErasureExecutionHostV1,
     fork: TimelineId,
     step: impl FnOnce(&mut dyn CounterfactualHostPortsV1) -> Result<T, StepFailureV1>,
@@ -176,27 +172,17 @@ impl MemberStepsV1<'_> {
             .map_err(|error| unless_poisoned(host, value_failure(error)))
     }
 
-    /// The bytes of the plan's Intervention values that `values` holds.
-    fn frozen_values(&self, values: &GatewayInterventionValuesV1) -> Vec<Vec<u8>> {
-        let interventions = &self.forked.rebuilt.plan.interventions;
-        interventions
-            .iter()
-            .filter_map(|item| values.value_bytes(&item.value_digest).ok().flatten())
-            .collect()
-    }
-
     /// Run `step` over the member's execution at `revocation_epoch`.
     fn with_execution<T>(
         &self,
         revocation_epoch: u64,
         targets: &DeclaredTargetsV1,
-        values: &[Vec<u8>],
+        values: &GatewayInterventionValuesV1,
         step: impl FnOnce(&MemberExecutionV1<'_, GatewayInterventionAuthorityV1<'_>>) -> T,
     ) -> T {
         let rebuilt = &self.forked.rebuilt;
         let plan = &rebuilt.plan;
         let identities = worker_identities(self.claim.claim_event_id, self.member);
-        let frozen = GatewayFrozenArtifactsV1::from_values(values.iter().map(Vec::as_slice));
         let authority =
             GatewayInterventionAuthorityV1::new(&rebuilt.authority, &rebuilt.scope, targets);
         let request = CounterfactualAdmissionRequestV1 {
@@ -209,7 +195,7 @@ impl MemberStepsV1<'_> {
                 room_id: &plan.room_id,
                 room_digest: plan.room_digest,
                 plugin_composition_digest: rebuilt.provenance.plugin_composition_hash,
-                frozen_artifacts: &frozen,
+                frozen_artifacts: values,
                 replay_claim: &self.inputs.replay_claim,
             },
             revocation_epoch,
@@ -257,7 +243,8 @@ impl MemberStepsV1<'_> {
         })
     }
 
-    /// Dry-run the first generation over `snapshot`; it reads no host.
+    /// Dry-run the first generation over `snapshot`; it reads no host. No
+    /// Tick is staged once `abandoned` is set.
     ///
     /// # Errors
     /// The step failure of [`MemberExecutionV1::declare`].
@@ -265,6 +252,7 @@ impl MemberStepsV1<'_> {
         &self,
         snapshot: &DryRunSnapshotV1,
         registry: &mut PluginRegistry,
+        abandoned: &AtomicBool,
     ) -> Result<DeclaredGenerationV1, StepFailureV1> {
         let targets = DeclaredTargetsV1::new(
             registry
@@ -272,8 +260,9 @@ impl MemberStepsV1<'_> {
                 .into_iter()
                 .map(|target| (target.target_schema_id, target.target_field)),
         );
-        self.with_execution(snapshot.revocation_epoch(), &targets, &[], |execution| {
-            execution.declare(snapshot, registry, snapshot.values())
+        let values = snapshot.values();
+        self.with_execution(snapshot.revocation_epoch(), &targets, values, |execution| {
+            execution.declare(snapshot, registry, values, abandoned)
         })
     }
 
@@ -292,8 +281,9 @@ impl MemberStepsV1<'_> {
     ) -> Result<(), GuardFailureV1> {
         revocation_unmoved(read_epoch, revocation_epoch).map_err(GuardFailureV1::Step)?;
         let targets = DeclaredTargetsV1::default();
+        let unread = GatewayInterventionValuesV1::default();
         lend(host, self.forked.timeline_id, |ports| {
-            self.with_execution(revocation_epoch, &targets, &[], |execution| {
+            self.with_execution(revocation_epoch, &targets, &unread, |execution| {
                 execution.publish(ports, declared)
             })
         })
@@ -315,7 +305,6 @@ impl MemberStepsV1<'_> {
     ) -> Result<AdmittedMemberV1, GuardFailureV1> {
         revocation_unmoved(read_epoch, revocation_epoch).map_err(GuardFailureV1::Step)?;
         let values = self.values(host)?;
-        let frozen = self.frozen_values(&values);
         let targets = DeclaredTargetsV1::new(
             registry
                 .declared_intervention_targets()
@@ -323,7 +312,7 @@ impl MemberStepsV1<'_> {
                 .map(|target| (target.target_schema_id, target.target_field)),
         );
         lend(host, self.forked.timeline_id, |ports| {
-            self.with_execution(revocation_epoch, &targets, &frozen, |execution| {
+            self.with_execution(revocation_epoch, &targets, &values, |execution| {
                 execution.admit(ports, registry, declared, &values)
             })
         })
@@ -371,7 +360,7 @@ impl MemberStepsV1<'_> {
         let values = self.values(host)?;
         let targets = DeclaredTargetsV1::default();
         lend(host, self.forked.timeline_id, |ports| {
-            self.with_execution(UNREAD_EPOCH, &targets, &[], |execution| {
+            self.with_execution(UNREAD_EPOCH, &targets, &values, |execution| {
                 execution.suffix_step(ports, registry, receipt, tick_budget, &values)
             })
             .and_then(suffix_outcome)
@@ -388,8 +377,9 @@ impl MemberStepsV1<'_> {
         host: &mut ErasureExecutionHostV1,
     ) -> Result<(), GuardFailureV1> {
         let targets = DeclaredTargetsV1::default();
+        let unread = GatewayInterventionValuesV1::default();
         lend(host, self.forked.timeline_id, |ports| {
-            self.with_execution(UNREAD_EPOCH, &targets, &[], |execution| {
+            self.with_execution(UNREAD_EPOCH, &targets, &unread, |execution| {
                 execution.verify_recorded_graph(&*ports)
             })
         })
