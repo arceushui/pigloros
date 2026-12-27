@@ -210,8 +210,10 @@ impl ResidentKeysV1 {
         let now = WallTime::now();
         let mut running = self.lock();
         let next = running.holder.status().next_copy_try;
-        next.filter(|time| *time <= now)
-            .and_then(|_| running.holder.begin_look(now).ok())
+        let due = next.is_some_and(|time| time <= now);
+        let job = due.then(|| running.holder.begin_look(now).ok()).flatten();
+        drop(running);
+        job
     }
 
     fn take_look(&self, look: &ResidentLookV1) -> Option<ResidentCopyJobV1> {
@@ -238,11 +240,11 @@ impl ResidentKeysV1 {
         let notes = std::mem::take(&mut self.lock().notes);
         for note in notes {
             let given = note.clone();
-            let noted = in_executor(store, move |rows| {
+            let recorded = in_executor(store, move |rows| {
                 rows.note_resident_key_file(ResidentHolderV1::Gateway, &given)
             })
             .await;
-            if noted.is_none() {
+            if recorded.is_none() {
                 self.lock().notes.push(note);
             }
         }
