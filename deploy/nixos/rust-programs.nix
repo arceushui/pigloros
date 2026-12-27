@@ -12,6 +12,49 @@
   source,
   cargoLockFile,
 }:
+let
+  # One derivation unpacks every locked crate. Upstream's importCargoLock makes
+  # two derivations per crate, and starting those takes minutes on a CI runner.
+  # Each crate is still fetched by its Cargo.lock checksum.
+  lockPackages = lib.filter (package: package ? source) (fromTOML (builtins.readFile cargoLockFile)).package;
+  crate =
+    package:
+    assert lib.assertMsg (package.source == "registry+https://github.com/rust-lang/crates.io-index")
+      "${package.name}-${package.version} is not from crates.io: ${package.source}";
+    {
+      directory = "${package.name}-${package.version}";
+      inherit (package) checksum;
+      tarball = pkgs.fetchurl {
+        name = "crate-${package.name}-${package.version}.tar.gz";
+        url = "https://static.crates.io/crates/${package.name}/${package.version}/download";
+        sha256 = package.checksum;
+      };
+    };
+  # cargoSetupHook replaces the directory name cargo-vendor-dir with the real path.
+  cargoDeps =
+    pkgs.runCommand "cargo-vendor-dir"
+      {
+        crates = lib.concatMapStrings (
+          package:
+          let
+            c = crate package;
+          in
+          "${c.directory} ${c.checksum} ${c.tarball}\n"
+        ) lockPackages;
+        passAsFile = [ "crates" ];
+      }
+      ''
+        mkdir -p "$out/.cargo"
+        cp "${cargoLockFile}" "$out/Cargo.lock"
+        printf '%s\n' '[source.crates-io]' 'replace-with = "vendored-sources"' "" \
+          '[source.vendored-sources]' 'directory = "cargo-vendor-dir"' >"$out/.cargo/config.toml"
+        while read -r directory checksum tarball <&3; do
+          mkdir "$out/$directory"
+          tar xf "$tarball" -C "$out/$directory" --strip-components=1
+          printf '{"files":{},"package":"%s"}' "$checksum" >"$out/$directory/.cargo-checksum.json"
+        done 3<"$cratesPath"
+      '';
+in
 {
   name,
   rustflags ? null,
@@ -48,7 +91,7 @@ let
         pname = name;
         version = "0";
         src = source;
-        cargoLock.lockFile = cargoLockFile;
+        inherit cargoDeps;
         auditable = false;
         doCheck = false;
         buildPhase = lib.concatMapStrings cargoCommand (lib.attrValues programs);
