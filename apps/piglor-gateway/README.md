@@ -588,7 +588,10 @@ useradd --system --user-group --no-create-home --home-dir /var/lib/pigloros \
 install -o root -g root -m 0755 piglor-gateway /usr/bin/piglor-gateway
 install -d -o root -g root -m 0700 /etc/credstore.encrypted
 install -o root -g root -m 0644 piglor-gateway-*.service /etc/systemd/system/
+install -o root -g root -m 0644 journald@pigloros.conf /etc/systemd/
 ```
+
+The last line bounds the Gateway's own [journal](#logs-and-metrics).
 
 Then install one serve unit. A host has the Local or the Air-Gapped one, never both, and never the
 [owner store](#owner-store-deployment) set. For a Local host:
@@ -626,7 +629,8 @@ nsenter --target "$(systemctl show --property=MainPID --value piglor-gateway.ser
   curl --fail --retry 30 --retry-delay 1 --retry-connrefused http://127.0.0.1:8080/health
 ```
 
-If it does not answer, `journalctl -u piglor-gateway.service` says why. Then stop it:
+If it does not answer, `journalctl --namespace=pigloros -u piglor-gateway.service` says why.
+Then stop it:
 
 ```bash
 systemctl stop piglor-gateway.service
@@ -937,6 +941,13 @@ Every 60 seconds and at a clean stop it replaces
 `/run/pigloros/gateway.metrics.v1` (mode 0600) with its counters and histograms
 in Prometheus text. A full or failing sink drops and counts; it never delays a
 request.
+
+The Local and Air-Gapped serve units keep these lines in a journal of the
+Gateway's own, which `journald@pigloros.conf` bounds to about a week and 64 MiB.
+Read it with `journalctl --namespace=pigloros`, and the metrics, as root, with
+`cat /run/pigloros/gateway.metrics.v1`; the file is gone when the service stops.
+Without `/run/pigloros`, as in the owner store or a start by hand, there is one
+`metrics-file` line and no file.
 
 ## Architecture
 
