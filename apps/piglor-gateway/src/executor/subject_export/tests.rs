@@ -3749,13 +3749,14 @@ fn import_root<S: EventStore>(
 /// Import into `store` a factual root holding the one Event `withheld` and the
 /// results root with the records of a run over it. Every ID is fixed, so two
 /// histories differ only as their withheld Events do. Returns the digests the
-/// records hold, the parent cut digest among them, and their payload hashes.
+/// records hold, the parent cut digest among them, their payload hashes and the
+/// withheld Event's.
 fn import_history<S: EventStore>(
     store: &mut S,
     withheld: (EntityId, &str, Vec<u8>),
 ) -> Vec<[u8; 32]> {
     let factual = TimelineId::from_ulid(Ulid(0x41));
-    import_root(store, (factual, "factual", 0x50), vec![withheld]);
+    let hidden = import_root(store, (factual, "factual", 0x50), vec![withheld]);
     let cut = *store
         .chain_hash_at(factual, Seq::from_u64(1))
         .must()
@@ -3809,7 +3810,12 @@ fn import_history<S: EventStore>(
     );
     [cut, plan, member_plan, ensemble_plan, consent, suffix, cfr1]
         .into_iter()
-        .chain(records.iter().map(|event| *event.payload_hash.as_bytes()))
+        .chain(
+            hidden
+                .iter()
+                .chain(&records)
+                .map(|event| *event.payload_hash.as_bytes()),
+        )
         .collect()
 }
 
