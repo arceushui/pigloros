@@ -236,7 +236,7 @@ impl LocalErasureDriverV1 {
                         }
                     })
                     .unwrap_or(LocalErasureStepV1::Idle);
-                self.keep_refused(step, pass);
+                self.keep_refused(&step, pass);
                 LocalErasureAdvanceV1 { step, deferred }
             })
     }
@@ -299,8 +299,8 @@ impl LocalErasureDriverV1 {
 
     /// Keep what a pass holds back while it goes on. A pass that found nothing
     /// due has ended, and the next one tries everything again.
-    fn keep_refused(&self, step: LocalErasureStepV1, pass: RefusedV1) {
-        if step != LocalErasureStepV1::Idle {
+    fn keep_refused(&self, step: &LocalErasureStepV1, pass: RefusedV1) {
+        if *step != LocalErasureStepV1::Idle {
             *self.refused() = pass;
         }
     }
