@@ -134,6 +134,26 @@ impl World {
         )
     }
 
+    /// The credentials that read the bundle, without a signer.
+    pub(crate) fn trust_credentials(&self) -> [(&'static str, &[u8]); 3] {
+        [
+            (LOCAL_ERASURE_BUNDLE_CREDENTIAL_NAME, self.bundle.as_slice()),
+            (
+                LOCAL_ERASURE_BUNDLE_SIGNATURE_CREDENTIAL_NAME,
+                self.signature.as_slice(),
+            ),
+            (
+                RELEASE_TRUST_CREDENTIAL_NAME,
+                self.deployment.release.as_bytes(),
+            ),
+        ]
+    }
+
+    /// The trust state store of this world's deployment.
+    pub(crate) fn trust_state(&self) -> &Path {
+        &self.deployment.state
+    }
+
     /// The serve inputs over this world's store and trust state.
     pub(crate) fn inputs<'a>(&'a self, credentials: &'a Path) -> LocalErasureServeInputsV1<'a> {
         LocalErasureServeInputsV1 {

@@ -40,7 +40,7 @@ use crate::resident_keys::RESIDENT_STATE_DIRECTORY;
 
 pub(crate) use gate::{close_while_repeating, RepeatGateV1};
 pub use keys::ResidentPersonKeyErrorV1;
-pub(crate) use start::ResidentSourceV1;
+pub(crate) use start::{in_host_store, notes_a_key_file, ResidentSourceV1};
 pub use start::{prepare_resident_serve, ResidentServeErrorV1};
 pub(crate) use task::{keep_resident_keys, ResidentPlaceRunnerV1};
 

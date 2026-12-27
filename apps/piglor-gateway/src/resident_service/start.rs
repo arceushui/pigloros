@@ -107,22 +107,27 @@ pub fn prepare_resident_serve(
     refuse_noted_files(database)
 }
 
-/// A database that can't be read is left for the host to refuse.
 pub(super) fn refuse_noted_files(database: Option<&str>) -> Result<(), ResidentServeErrorV1> {
-    let store = database
-        .filter(|path| Path::new(path).is_file())
-        .and_then(|path| SqliteStore::open_read_only(path).ok());
-    let Some(store) = store else {
-        return Ok(());
-    };
-    store
-        .resident_key_files(ResidentHolderV1::Gateway)
-        .map_err(|_| ResidentServeErrorV1::Store)
-        .and_then(|files| {
-            files
-                .is_empty()
+    database
+        .map_or(Ok(false), notes_a_key_file)
+        .and_then(|noted| {
+            (!noted)
                 .then_some(())
                 .ok_or(ResidentServeErrorV1::ErasureRequired)
+        })
+}
+
+/// Whether the database at `database` notes a key file. A database that can't
+/// be read notes none, and is left for the host to refuse.
+pub(crate) fn notes_a_key_file(database: &str) -> Result<bool, ResidentServeErrorV1> {
+    Some(database)
+        .filter(|path| Path::new(path).is_file())
+        .and_then(|path| SqliteStore::open_read_only(path).ok())
+        .map_or(Ok(false), |store| {
+            store
+                .resident_key_files(ResidentHolderV1::Gateway)
+                .map(|files| !files.is_empty())
+                .map_err(|_| ResidentServeErrorV1::Store)
         })
 }
 
@@ -141,7 +146,7 @@ pub(super) fn key_config(
 }
 
 /// One step on the resident key rows of the host's store.
-pub(super) fn in_host_store<T>(
+pub(crate) fn in_host_store<T>(
     host: &mut ErasureExecutionHostV1,
     mut step: impl FnMut(&mut dyn ResidentKeyStorePortV1) -> Result<T, ResidentKeyStoreErrorV1>,
 ) -> Result<T, ResidentServeErrorV1> {
@@ -168,10 +173,12 @@ pub(super) fn open_waiting(
     open()
 }
 
-/// What there is of the key file, with its holder if it can be read.
+/// What there is of the key file, with its holder if it can be read. A file
+/// that another process holds is tried `tries` more times.
 pub(super) fn read_key_file(
     config: impl Fn() -> ResidentKeyConfigV1,
     credential_directory: &Path,
+    tries: u32,
 ) -> Result<(Option<ResidentKeyHolder>, ResidentFileStateV1), ResidentServeErrorV1> {
     if !config().key_file_there() {
         return Ok((None, ResidentFileStateV1::Missing));
@@ -179,7 +186,7 @@ pub(super) fn read_key_file(
     let file_key = served_file_key(credential_directory)
         .map_err(|_| ResidentServeErrorV1::Credential)?
         .ok_or(ResidentServeErrorV1::NoCredential)?;
-    let opened = open_waiting(&config, &file_key, BUSY_TRIES);
+    let opened = open_waiting(&config, &file_key, tries);
     match opened {
         Ok(holder) => {
             let state = ResidentFileStateV1::Read(holder.facts());
@@ -250,14 +257,44 @@ pub(crate) struct ResidentSourceV1 {
     pub(crate) place: ResidentPlaceRunnerV1,
 }
 
-impl ResidentSourceV1 {
-    /// Run the start check and its plan on the bound host, then give the host
-    /// its key file step. A host without a key file and with none noted has no
-    /// resident keys.
-    pub(crate) fn hold(
+/// A start that the check has passed and whose plan isn't applied yet.
+pub(crate) struct CheckedStartV1 {
+    holder: ResidentKeyHolder,
+    plan: ResidentStartPlanV1,
+    noted: Vec<ResidentRepeatV1>,
+}
+
+impl CheckedStartV1 {
+    /// Apply the plan for a command that doesn't serve: the started key file,
+    /// and whether an erasure that someone here can ask for still has to be
+    /// repeated.
+    pub(crate) fn apply(
         self,
         host: &mut ErasureExecutionHostV1,
-    ) -> Result<Option<Arc<ResidentKeysV1>>, ResidentServeErrorV1> {
+    ) -> Result<(ResidentKeyHolder, bool), ResidentServeErrorV1> {
+        apply_plan(host, self.holder, self.plan, &self.noted).map(|(running, record)| {
+            announce(&mut io::stderr().lock(), record.map(record_line));
+            let awaits_repeat = running.awaits_repeat();
+            (running.holder, awaits_repeat)
+        })
+    }
+}
+
+impl ResidentSourceV1 {
+    /// Whether anything stands under the key file's name.
+    pub(crate) fn key_file_there(&self) -> bool {
+        key_config(self.paths.state_directory.clone(), Vec::new(), None).key_file_there()
+    }
+
+    /// Read the key file, look at its second place and run the start check,
+    /// which writes nothing. A key file that another process holds is tried
+    /// `tries` more times. A host without a key file and with none noted has
+    /// no resident keys.
+    pub(crate) fn checked(
+        &self,
+        host: &mut ErasureExecutionHostV1,
+        tries: u32,
+    ) -> Result<Option<CheckedStartV1>, ResidentServeErrorV1> {
         let config = || {
             key_config(
                 self.paths.state_directory.clone(),
@@ -265,7 +302,7 @@ impl ResidentSourceV1 {
                 self.second_place.clone(),
             )
         };
-        let (mut holder, file) = read_key_file(config, &self.credential_directory)?;
+        let (mut holder, file) = read_key_file(config, &self.credential_directory, tries)?;
         let backup = matches!(&file, ResidentFileStateV1::Read(facts) if facts.backup);
         let answer = holder
             .as_mut()
@@ -284,7 +321,24 @@ impl ResidentSourceV1 {
             return Ok(None);
         };
         refuse_permission_ends(&file)?;
-        let (running, record) = apply_plan(host, holder, plan, &facts.repeats)?;
+        Ok(Some(CheckedStartV1 {
+            holder,
+            plan,
+            noted: facts.repeats,
+        }))
+    }
+
+    /// Run the start check and its plan on the bound host, then give the host
+    /// its key file step. A host without a key file and with none noted has no
+    /// resident keys.
+    pub(crate) fn hold(
+        self,
+        host: &mut ErasureExecutionHostV1,
+    ) -> Result<Option<Arc<ResidentKeysV1>>, ResidentServeErrorV1> {
+        let Some(start) = self.checked(host, BUSY_TRIES)? else {
+            return Ok(None);
+        };
+        let (running, record) = apply_plan(host, start.holder, start.plan, &start.noted)?;
         announce(&mut io::stderr().lock(), record.map(record_line));
         let keys = Arc::new(ResidentKeysV1::new(
             running,

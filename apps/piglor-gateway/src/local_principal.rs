@@ -4,8 +4,8 @@
 //! Loopback reachability is the Local trust boundary, and one host-pinned
 //! Principal acts behind it (D1). An operator provisions that Principal once,
 //! offline, with `piglor-gateway provision-local-principal <sqlite-path>`
-//! under its systemd unit (D4). The unit's one credential,
-//! [`LOCAL_PRINCIPAL_CREDENTIAL_NAME`], is a TOML document naming the
+//! under its systemd unit. Its credential
+//! [`LOCAL_PRINCIPAL_CREDENTIAL_NAME`] is a TOML document naming the
 //! Principal, the entities it may act as and its explicit operation grants,
 //! and optionally the consents some of those operations require (#309):
 //!
@@ -40,14 +40,17 @@
 //! `401 unauthenticated`. A store holds at most one Local Principal; a
 //! different document is refused before anything is written.
 //!
-//! A document with a `[consent]` table provisions in two phases. The first
-//! run records the root grant and opens the Principal's one consent Timeline,
-//! [`local_principal_consent_timeline`]. Between the phases the owner process
-//! records one encrypted `consent.granted.v1` Event per consent on that
-//! Timeline; the Gateway never writes a grant. The second run reads and
-//! verifies those grants, requires them to equal the document's clear fields
-//! in count and order and its purposes by their digests, and commits the
-//! consent-bound grants. Until then the Principal holds only the root grant,
+//! A document with a `[consent]` table needs resident keys for its grants.
+//! The run records the root grant and opens the Principal's one consent
+//! Timeline, [`local_principal_consent_timeline`]. With resident keys on it
+//! also appends one `consent.granted.v1` Event per consent, signed by the
+//! Gateway and with its purpose under the subject's person key, and commits
+//! the consent-bound grants. Without them it says that the consents are still
+//! to be recorded, and the same document is run again once they are on. A run
+//! that stopped is finished by another one: grants already recorded must be
+//! the document's first consents. On an installed owner store the owner
+//! process records the grants between two runs instead. Until the
+//! consent-bound grants are committed the Principal holds only the root grant,
 //! so every operation a consent governs is refused.
 //!
 //! A consent governs the granted operations whose purpose is its `purpose`
@@ -68,8 +71,6 @@
 //! authority at startup, so starting with or without it never rewrites a
 //! recorded authority record.
 
-#[cfg(target_os = "linux")]
-use std::path::Path;
 use std::{io, sync::Arc};
 
 use pos_core::{
@@ -103,7 +104,12 @@ use crate::{
     LocalAuthenticationAdapter, OwnTracksOwnerKey,
 };
 
-/// The one systemd credential `provision-local-principal` reads.
+#[cfg(target_os = "linux")]
+pub(crate) mod consents;
+#[cfg(target_os = "linux")]
+pub use consents::{provision_local_principal_from_credentials, ProvisionOutcomeV1};
+
+/// The systemd credential of the provisioning document.
 pub const LOCAL_PRINCIPAL_CREDENTIAL_NAME: &str = "pigloros.local-principal";
 /// The largest Local Principal credential accepted.
 pub const MAX_LOCAL_PRINCIPAL_CREDENTIAL_BYTES: usize = 16 * 1_024;
@@ -895,60 +901,14 @@ where
     })
 }
 
-/// Provision the Local Principal of the systemd credential in
-/// `credential_directory` into the `SQLite` store at `sqlite_path`; an exact
-/// retry succeeds unchanged.
-///
-/// The directory must hold exactly [`LOCAL_PRINCIPAL_CREDENTIAL_NAME`], with
-/// the custody checks of the Fork-authority credentials.
-///
-/// # Errors
-/// Returns an error when the credential is unavailable or invalid, or when
-/// the store cannot be opened or provisioned.
-#[cfg(target_os = "linux")]
-pub fn provision_local_principal_from_credentials(
-    sqlite_path: &str,
-    credential_directory: &Path,
-) -> io::Result<()> {
-    pos_local_erasure_loader::credentials::read_single_credential(
-        credential_directory,
-        LOCAL_PRINCIPAL_CREDENTIAL_NAME,
-        rustix::process::geteuid().as_raw(),
-        MAX_LOCAL_PRINCIPAL_CREDENTIAL_BYTES,
-    )
-    .map_err(io::Error::other)
-    .and_then(|bytes| {
-        std::str::from_utf8(&bytes)
-            .map_err(io::Error::other)
-            .and_then(|text| LocalPrincipalProvisionV1::from_toml(text).map_err(io::Error::other))
-    })
-    .and_then(|provision| {
-        // An offline writer (ADR-134 §8): under the shared mode lock, attach
-        // the store's binding before writing; it never binds.
-        crate::mode_profile::GatewayModeStoreLockV1::shared(sqlite_path)
-            .map_err(io::Error::other)
-            .and_then(|lock| {
-                let provisioned = crate::startup::open_recovered_erasure_host(
-                    pos_store::StoreConfig::Sqlite {
-                        path: sqlite_path.to_owned(),
-                    },
-                    crate::startup::GatewayHostStoreV1::Standard,
-                    &pos_runtime::ErasureCoordinatorCompositionV1::closed(),
-                )
-                .and_then(|mut host| provision_on_host(&mut host, &provision));
-                drop(lock);
-                provisioned
-            })
-    })
-}
-
 /// Provision `provision` into the store `host` owns, as an offline writer.
 ///
 /// It attaches the offline writer, refuses a Principal its mode does not
 /// allow or a store that holds another Principal, then runs the next phase
 /// of the provisioning (`provision_next_phase`): run it again after
 /// the owner recorded the document's consents to commit the consent-bound
-/// grants.
+/// grants. This is the way of an installed owner store, whose consents the
+/// owner process records.
 ///
 /// Nothing is written before every check passed: the store's recorded root
 /// grant must be this document's.
@@ -958,6 +918,15 @@ pub fn provision_local_principal_from_credentials(
 /// refuses the Principal, it holds another Principal, the owner's grants are
 /// not the document's, or provisioning fails.
 pub fn provision_on_host(
+    host: &mut ErasureExecutionHostV1,
+    provision: &LocalPrincipalProvisionV1,
+) -> io::Result<()> {
+    admit_writer(host, provision).and_then(|()| provision_next_phase(host, provision))
+}
+
+/// Attach the offline writer to `host`'s store, and refuse a Principal that
+/// its mode does not allow or a store that holds another one.
+fn admit_writer(
     host: &mut ErasureExecutionHostV1,
     provision: &LocalPrincipalProvisionV1,
 ) -> io::Result<()> {
@@ -972,7 +941,6 @@ pub fn provision_on_host(
                 .map_err(erasure_host_failure)
                 .and_then(|checked| checked.map_err(io::Error::other))
         })
-        .and_then(|()| provision_next_phase(host, provision))
 }
 
 /// ADR-134 §4 and D6: a store bound to a mode without network refuses a
@@ -3635,19 +3603,19 @@ mod tests {
         let actor = format!("\"{ACTOR}\"");
 
         install(&[0xff, 0xfe])?;
-        assert!(provision_local_principal_from_credentials(path, &credentials).is_err());
+        assert!(provision_local_principal_from_credentials(path, &credentials, None).is_err());
         install(b"principal_id = ")?;
-        assert!(provision_local_principal_from_credentials(path, &credentials).is_err());
+        assert!(provision_local_principal_from_credentials(path, &credentials, None).is_err());
         install(document(&actor, "\"timeline.create\"").as_bytes())?;
         // ADR-134 §8: an offline writer refuses an unbound store and a store
         // `migrate-mode` holds; the first `serve` binds it.
-        assert!(provision_local_principal_from_credentials(path, &credentials).is_err());
+        assert!(provision_local_principal_from_credentials(path, &credentials, None).is_err());
         crate::mode_profile::bind_test_store(
             &mut SqliteStore::open(path)?,
             crate::mode_profile::GatewayModeProfileIdV1::Local,
         )?;
         let migrating = crate::mode_profile::GatewayModeStoreLockV1::exclusive(path)?;
-        assert!(provision_local_principal_from_credentials(path, &credentials).is_err());
+        assert!(provision_local_principal_from_credentials(path, &credentials, None).is_err());
         drop(migrating);
         assert!(load_local_principal(&SqliteStore::open(path)?)?.is_none());
         assert!(provision_local_principal_from_credentials(
@@ -3655,12 +3623,13 @@ mod tests {
                 .path()
                 .to_str()
                 .ok_or("temporary path is not UTF-8")?,
-            &credentials
+            &credentials,
+            None
         )
         .is_err());
-        provision_local_principal_from_credentials(path, &credentials)?;
+        provision_local_principal_from_credentials(path, &credentials, None)?;
         // An exact retry succeeds unchanged.
-        provision_local_principal_from_credentials(path, &credentials)?;
+        provision_local_principal_from_credentials(path, &credentials, None)?;
         assert!(load_local_principal(&SqliteStore::open(path)?)?.is_some());
 
         // The credential bound is 16 KiB, exact: a padded document at the
@@ -3676,9 +3645,9 @@ mod tests {
             Ok(text)
         };
         install(&padded(MAX_LOCAL_PRINCIPAL_CREDENTIAL_BYTES)?)?;
-        provision_local_principal_from_credentials(path, &credentials)?;
+        provision_local_principal_from_credentials(path, &credentials, None)?;
         install(&padded(MAX_LOCAL_PRINCIPAL_CREDENTIAL_BYTES + 1)?)?;
-        assert!(provision_local_principal_from_credentials(path, &credentials).is_err());
+        assert!(provision_local_principal_from_credentials(path, &credentials, None).is_err());
 
         // ADR-134 §4: an Air-Gapped store refuses a Principal network grant
         // at provisioning, and records nothing.
@@ -3690,18 +3659,18 @@ mod tests {
         )?;
         install(document(&actor, "\"session.read\", \"gateway.network.v1\"").as_bytes())?;
         assert!(
-            provision_local_principal_from_credentials(air_gapped, &credentials)
+            provision_local_principal_from_credentials(air_gapped, &credentials, None)
                 .is_err_and(|error| error.to_string().contains("gateway.network.v1"))
         );
         assert!(load_local_principal(&SqliteStore::open(air_gapped)?)?.is_none());
         install(document(&actor, "\"session.read\"").as_bytes())?;
-        provision_local_principal_from_credentials(air_gapped, &credentials)?;
+        provision_local_principal_from_credentials(air_gapped, &credentials, None)?;
         assert!(load_local_principal(&SqliteStore::open(air_gapped)?)?.is_some());
 
         install(document(&actor, "\"timeline.events.read\"").as_bytes())?;
-        assert!(provision_local_principal_from_credentials(path, &credentials).is_err());
+        assert!(provision_local_principal_from_credentials(path, &credentials, None).is_err());
         std::fs::write(credentials.join("extra"), b"")?;
-        assert!(provision_local_principal_from_credentials(path, &credentials).is_err());
+        assert!(provision_local_principal_from_credentials(path, &credentials, None).is_err());
         Ok(())
     }
 
