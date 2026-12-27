@@ -72,7 +72,6 @@
           "kind": "society-signal",
           "event_schema_id": "society.signal.area_a",
           "tick": 1,
-          "node_digest": "0404040404040404040404040404040404040404040404040404040404040404",
           "inputs_total": 1,
           "inputs": [
             {
@@ -95,7 +94,6 @@
           "kind": "society-signal",
           "event_schema_id": "society.signal.area_b",
           "tick": 1,
-          "node_digest": "0505050505050505050505050505050505050505050505050505050505050505",
           "inputs_total": 0,
           "inputs": []
         },
@@ -108,7 +106,6 @@
           "kind": "society-signal",
           "event_schema_id": "society.signal.area_a",
           "tick": 2,
-          "node_digest": "0707070707070707070707070707070707070707070707070707070707070707",
           "inputs_total": 1,
           "inputs": [
             {
@@ -131,7 +128,6 @@
           "kind": "society-signal",
           "event_schema_id": "society.signal.area_b",
           "tick": 2,
-          "node_digest": "0808080808080808080808080808080808080808080808080808080808080808",
           "inputs_total": 1,
           "inputs": [
             {

@@ -394,12 +394,13 @@ of the evidence; it is read from the preview, Preference and OptionSpec routes.
   no digest of a withheld Event. The exact bytes are fixed with the route.
 - **Reactions.** A reaction is an Event that a simulation rule wrote; a signal a client posted is
   never one. An Event the reader may not read is no reaction, and no other reaction names it or
-  counts it. `inputs` holds the last 16 of the `inputs_total` inputs: `other` inputs, then Fork
-  changes in plan order, then Events by `seq`. So the change a rule took its value from is kept. A
+  counts it. An input from before the cut is listed or counted only when it stands for an Event
+  the reader may read. `inputs` holds the last 16 of the `inputs_total` inputs: `other` inputs by
+  class, then Fork changes in plan order, then Events by `seq`. So the change a rule took its value from is kept. A
   Driver's own step is not an input. Declared inputs of that step, when a Driver declares any,
   arrive later as a separate optional member, so `inputs_total` keeps its meaning. `inputs` say
   what a rule read; they are not a claim that one thing causes another. An `other` input carries
-  its dependency class and no digest.
+  its dependency class and no digest, and a reaction carries no node digest.
 - **Knowledge.** One entry per area of every included Fork: the Event types it may write and
   reads, the range `from_seq` to `through_seq` of the Events it was given before the last committed
   Tick, and the last 8 of its `changes_total` changes, without `rationale`. Only `basis: derived`

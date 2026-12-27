@@ -9612,7 +9612,6 @@
                 "kind",
                 "event_schema_id",
                 "tick",
-                "node_digest",
                 "inputs_total",
                 "inputs"
               ],
@@ -9657,9 +9656,6 @@
                   ],
                   "minimum": 1,
                   "maximum": 9007199254740991
-                },
-                "node_digest": {
-                  "$ref": "urn:pigloros:gateway:v1:schema:digest"
                 },
                 "inputs_total": {
                   "type": [
@@ -9762,7 +9758,7 @@
                       }
                     ]
                   },
-                  "description": "The last 16 inputs in order: `other` inputs, then Fork changes in plan order, then Events by `seq`. Null, with `inputs_total`, when no inputs are recorded."
+                  "description": "The last 16 inputs in order: `other` inputs by `class`, then Fork changes in plan order, then Events by `seq`. Null, with `inputs_total`, when no inputs are recorded."
                 }
               },
               "allOf": [
