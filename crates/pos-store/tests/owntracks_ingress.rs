@@ -1,7 +1,7 @@
 use pos_core::{
     CanonicalBytes, EntityId, EventStore, GeoLocationAdmissionFenceV1,
     OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore, OwnTracksIngressInputV1,
-    OwnTracksIngressStore,
+    OwnTracksIngressStore, TimelineMeta,
 };
 use pos_store::{memory::MemoryStore, sqlite::SqliteStore};
 
@@ -165,11 +165,15 @@ fn sqlite_a_stale_or_unattached_handle_ingests_nothing() {
     binder
         .bind_empty_store_mode(GatewayModeBindingHostV1::new().authorize_bind(local(1).test_ok()))
         .test_ok();
-    let timeline = binder.create_timeline("bound-owntracks").test_ok().id();
+    let entity = EntityId::new();
+    let timeline = binder
+        .create_timeline_with_meta(TimelineMeta::root_owned("bound-owntracks", entity))
+        .test_ok()
+        .id();
     binder
         .pair_owntracks_enrollment(OwnTracksEnrollmentRequestV1::new(
             timeline,
-            EntityId::new(),
+            entity,
             GeoLocationAdmissionFenceV1::new(7, ([1; 32], 8, [2; 32]), (1, false, 9)),
             verifier(),
         ))

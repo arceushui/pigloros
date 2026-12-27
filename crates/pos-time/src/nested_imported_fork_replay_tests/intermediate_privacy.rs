@@ -1,7 +1,7 @@
 use super::*;
 
 fn intermediate_privacy_world() -> Fallible<World> {
-    let mut world = World::new(Shape::Mixed, false)?;
+    let mut world = World::new(Shape::Mixed, true)?;
     world.add_child(Shape::Mixed)?;
     for arm in 0..2 {
         let parent = world.child_at(arm)?.id;
@@ -45,7 +45,7 @@ where
             committed.authority_origin_digest,
         )?);
     }
-    hide_geographic_member(store, world.child_at(hidden_arm)?.id, 8)?;
+    hide_geographic_member(store, world.owner, world.child_at(hidden_arm)?.id, 8)?;
     Ok(required)
 }
 

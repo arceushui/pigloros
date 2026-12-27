@@ -36,7 +36,7 @@ use pos_core::{
 };
 use pos_runtime::{
     ErasureExecutionHostV1, ErasureHostStatusV1, ErasureReadSenderV1, HumanActionAdmissionErrorV1,
-    HumanActionReceiptV1, PluginRegistry,
+    HumanActionReceiptV1, LocationRefusalV1, PluginRegistry,
 };
 use pos_store::{
     ForkAdmissionAuthoritySessionV1, ForkDeliveryClaimOutcomeV1, ForkDeliveryClaimV1,
@@ -702,6 +702,17 @@ impl GatewayExecutorStore {
         }
     }
 
+    fn location_writer_head(
+        &mut self,
+        timeline: TimelineId,
+        subject: EntityId,
+    ) -> Result<Seq, CoreError> {
+        match self {
+            Self::GeoLocation(store) => store.location_writer_head(timeline, subject),
+            Self::OwnTracks(store) => store.location_writer_head(timeline, subject),
+        }
+    }
+
     fn admit_geo_location(
         &mut self,
         request: GeoLocationAdmissionRequestV1,
@@ -825,15 +836,33 @@ impl ExecutorStore {
         }
     }
 
+    fn location_writer_head(
+        &mut self,
+        timeline: TimelineId,
+        subject: EntityId,
+    ) -> Result<Seq, CoreError> {
+        match self {
+            Self::Host(host, _) => location_result(
+                host.read_fenced(|sender| sender.location_writer_head(timeline, subject)),
+                consent_read::core_error,
+            ),
+            #[cfg(test)]
+            Self::Generic(_) => Err(CoreError::GeographicAdmissionUnavailable),
+            #[cfg(test)]
+            Self::Gateway(store) => store.location_writer_head(timeline, subject),
+        }
+    }
+
     fn prepare_owntracks_ingress(
         &mut self,
         input: OwnTracksIngressInputV1,
     ) -> Result<PreparedOwnTracksIngressV1, CoreError> {
         match self {
-            Self::Host(host, _) => host
-                .command_sender()
-                .and_then(|mut sender| sender.prepare_owntracks_ingress(input))
-                .map_err(host_error_to_core),
+            Self::Host(host, _) => location_result(
+                host.command_sender()
+                    .and_then(|mut sender| sender.prepare_owntracks_ingress(input)),
+                host_error_to_core,
+            ),
             #[cfg(test)]
             Self::Generic(_) => Err(CoreError::GeographicAdmissionUnavailable),
             #[cfg(test)]
@@ -846,10 +875,11 @@ impl ExecutorStore {
         request: GeoLocationAdmissionRequestV1,
     ) -> Result<GeoLocationAdmissionOutcome, CoreError> {
         match self {
-            Self::Host(host, _) => host
-                .command_sender()
-                .and_then(|mut sender| sender.admit_geo_location(request))
-                .map_err(host_error_to_core),
+            Self::Host(host, _) => location_result(
+                host.command_sender()
+                    .and_then(|mut sender| sender.admit_geo_location(request)),
+                host_error_to_core,
+            ),
             #[cfg(test)]
             Self::Generic(_) => Err(CoreError::GeographicAdmissionUnavailable),
             #[cfg(test)]
@@ -881,6 +911,25 @@ fn host_error_to_core(error: ErasureHostErrorV1) -> CoreError {
         .get(error as usize)
         .copied()
         .unwrap_or(host_containment_unavailable)()
+}
+
+/// The store result of a host location command: a refusal keeps the store's
+/// own error, apart from every host failure.
+fn location_result<T, E>(
+    answer: Result<Result<T, LocationRefusalV1>, E>,
+    failure: impl FnOnce(E) -> CoreError,
+) -> Result<T, CoreError> {
+    answer
+        .map_err(failure)
+        .and_then(|answer| answer.map_err(refusal_error))
+}
+
+/// The store's own error for a final refusal.
+const fn refusal_error(refusal: LocationRefusalV1) -> CoreError {
+    match refusal {
+        LocationRefusalV1::Unauthenticated => CoreError::GeographicAdmissionAuthenticationFailed,
+        LocationRefusalV1::NotPermitted => CoreError::GeographicAdmissionValidationFailed,
+    }
 }
 
 const fn host_containment_unavailable() -> CoreError {
@@ -2028,6 +2077,22 @@ impl StoreExecutor {
         })
     }
 
+    /// The head a location of `subject` would be written after, once the
+    /// store admits them as its writer.
+    pub(crate) async fn location_writer_head(
+        &self,
+        timeline: TimelineId,
+        subject: EntityId,
+    ) -> Result<Seq, StoreExecutorError> {
+        submit!(self, |reply| Command::Action(Box::new(
+            LocationHeadCommand {
+                timeline,
+                subject,
+                reply
+            }
+        )))
+    }
+
     pub(crate) async fn erasure_status(&self) -> Result<ErasureHostStatusV1, StoreExecutorError> {
         submit!(self, |reply| Command::ErasureStatus { reply })
     }
@@ -2662,6 +2727,27 @@ impl WorkerCommandV1 for LoadAuthorityCommand {
             }
         };
         drop(reply.send(Ok(loaded)));
+    }
+
+    fn expire_unrun(self: Box<Self>) {
+        drop(self.reply.send(Err(StoreExecutorError::DeadlineExceeded)));
+    }
+}
+
+struct LocationHeadCommand {
+    timeline: TimelineId,
+    subject: EntityId,
+    reply: oneshot::Sender<Result<Seq, StoreExecutorError>>,
+}
+
+impl WorkerCommandV1 for LocationHeadCommand {
+    fn run_on_worker(self: Box<Self>, state: &mut ExecutorState) {
+        let Self {
+            timeline,
+            subject,
+            reply,
+        } = *self;
+        send_store_result(reply, state.store.location_writer_head(timeline, subject));
     }
 
     fn expire_unrun(self: Box<Self>) {
@@ -3692,6 +3778,26 @@ mod read_page_coverage_tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn the_owntracks_test_store_answers_the_protected_head(
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let mut store = MemoryStore::new();
+        store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+        let timeline = store.create_timeline("owntracks-protected-head")?;
+        let executor = StoreExecutor::new_with_owntracks_ingress(
+            store,
+            [0; 32],
+            crate::serving_permit(&ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared)),
+        );
+
+        assert!(matches!(
+            executor.protected_logical_head(timeline.id()).await,
+            Ok(head) if head == Seq::ZERO
+        ));
+        drop(executor);
+        Ok(())
+    }
+
     #[test]
     fn expired_read_page_reports_deadline() {
         // An expired queued command is a scheduler fault state, so inject it here.
@@ -4234,7 +4340,7 @@ mod tests {
         },
         timeline::Timeline,
         CanonicalBytes, ConsentAuthority, ConsentAuthorityOriginV1, ConsentGate,
-        ConsentGrantPolicyV1, ConsentRevokedV1, CoreError, EntityId, Kind,
+        ConsentGrantPolicyV1, ConsentRevokedV1, CoreError, EntityId, ErasureHostErrorV1, Kind,
         OwnTracksIngressRateKeyV1, ProposedAction, TimelineId,
     };
     use pos_runtime::{ErasureExecutionHostV1, PluginRegistry};
@@ -7848,6 +7954,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_host_failure_is_never_a_location_refusal() {
+        for failure in [
+            ErasureHostErrorV1::AuthorizationDenied,
+            ErasureHostErrorV1::AdapterFailure,
+        ] {
+            assert!(matches!(
+                super::location_result::<(), _>(Err(failure), super::host_error_to_core),
+                Err(CoreError::Storage(_))
+            ));
+        }
+        assert!(matches!(
+            super::location_result::<(), _>(
+                Err(ErasureHostErrorV1::AccessFrozen),
+                super::host_error_to_core
+            ),
+            Err(CoreError::ErasureAccessFrozen)
+        ));
+        assert!(matches!(
+            super::location_result(
+                Ok::<_, ErasureHostErrorV1>(Ok(())),
+                super::host_error_to_core
+            ),
+            Ok(())
+        ));
+    }
+
+    #[test]
+    fn an_expired_location_head_answers_the_deadline() {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        Box::new(super::LocationHeadCommand {
+            timeline: TimelineId::new(),
+            subject: EntityId::new(),
+            reply,
+        })
+        .expire_unrun();
+        assert!(matches!(
+            result.blocking_recv(),
+            Ok(Err(super::StoreExecutorError::DeadlineExceeded))
+        ));
+    }
+
     async fn owntracks_executor_dispatches_geo_admission_commands_impl(
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let host = ErasureExecutionHostV1::open_gateway_verified_empty(
@@ -7864,9 +8012,24 @@ mod tests {
             .await;
         assert!(matches!(
             preparation,
+            Err(super::StoreExecutorError::Store(
+                CoreError::GeographicAdmissionAuthenticationFailed
+            ))
+        ));
+        let head = executor.protected_logical_head(TimelineId::new()).await;
+        assert!(matches!(
+            head,
             Err(super::StoreExecutorError::Store(CoreError::Storage(_)))
         ));
-        drop(executor.protected_logical_head(TimelineId::new()).await);
+        let writer = executor
+            .location_writer_head(TimelineId::new(), EntityId::new())
+            .await;
+        assert!(matches!(
+            writer,
+            Err(super::StoreExecutorError::Store(
+                CoreError::GeographicAdmissionValidationFailed
+            ))
+        ));
         let request = GeoLocationAdmissionRequestV1::from_input(GeoLocationAdmissionInputV1::new(
             TimelineId::new(),
             EntityId::new(),
@@ -7876,7 +8039,13 @@ mod tests {
             (0, false, 0),
             ([0; 32], [0; 32]),
         ));
-        drop(executor.admit_geo_location(request).await);
+        let admission = executor.admit_geo_location(request).await;
+        assert!(matches!(
+            admission,
+            Err(super::StoreExecutorError::Store(
+                CoreError::ErasureContainmentUnavailable
+            ))
+        ));
         executor.shutdown().await.test_ok()?;
 
         drop(executor);
