@@ -1,6 +1,6 @@
 //! The ADR-142 S1 records, digests and member-state mapping.
 //!
-//! Every byte and digest expectation comes from `export_v1_vectors.json`,
+//! Every byte and digest expectation comes from `export_v2_vectors.json`,
 //! which an independent pure-Python encoder (a pure-Python BLAKE3 and a
 //! hand-written deterministic CBOR encoder) produced; the offline-evaluator
 //! test reads the manifest with `ciborium`, not with the decoder under test.
@@ -14,8 +14,10 @@ use serde::Deserialize;
 
 use super::*;
 
+mod replay;
+
 /// The frozen corpus of every ADR-142 record and digest domain (P16).
-const CORPUS: &str = include_str!("export_v1_vectors.json");
+const CORPUS: &str = include_str!("export_v2_vectors.json");
 const PRINCIPAL: [u8; 16] = [0x01; 16];
 const PROFILE: &str = "deterministic-local-v1";
 const KEY: &str = "export-key-0001";
@@ -38,7 +40,7 @@ const CORRUPT: Result<(), SubjectExportErrorV1> = Err(SubjectExportErrorV1::Corr
 type Check = (&'static str, fn(&Record));
 
 /// The corpus checks, in corpus order.
-const CHECKS: [Check; 11] = [
+const CHECKS: [Check; 17] = [
     ("exq1-claim", check_claim),
     ("exe2-root", check_root),
     ("exe2-fork", check_fork),
@@ -50,6 +52,12 @@ const CHECKS: [Check; 11] = [
     ("exq1-ensemble", check_ensemble_claim),
     ("exc1-root", check_ensemble_member),
     ("exm1-ensemble", check_ensemble_manifest),
+    ("exq2-claim", replay::check_claim),
+    ("exv1-seal", replay::check_seal),
+    ("exp1-records", replay::check_records),
+    ("exp1-erased", replay::check_erased_records),
+    ("exm2-members", replay::check_members_manifest),
+    ("exm2-ensemble", replay::check_ensemble_manifest),
 ];
 
 #[derive(Deserialize)]
@@ -91,6 +99,10 @@ struct Digests {
     idempotency_key_digest: String,
     request_digest_ensemble: String,
     owner_ensemble: String,
+    record_digest: String,
+    replay_input: String,
+    manifest_signature_payload: String,
+    manifest_signature: String,
 }
 
 /// One row of the manifest, read with `ciborium` alone.
@@ -628,9 +640,9 @@ fn check_receipt_digests(digests: &Digests) {
 }
 
 #[test]
-fn subject_export_v1_vectors_are_frozen() {
+fn subject_export_v2_vectors_are_frozen() {
     let corpus = corpus();
-    assert_eq!(corpus.identifier, "pigloros.subject-export.v1");
+    assert_eq!(corpus.identifier, "pigloros.subject-export.v2");
     assert_eq!(corpus.idempotency_key, KEY);
     let names: Vec<&str> = corpus
         .records
@@ -646,6 +658,7 @@ fn subject_export_v1_vectors_are_frozen() {
     check_request_digests(&corpus.digests);
     check_ensemble_request_digest(&corpus.digests);
     check_receipt_digests(&corpus.digests);
+    replay::check_replay_digests(&corpus.digests);
 }
 
 /// The ADR-142 P13 class, state and claim codes, as literal pairs.
@@ -832,6 +845,7 @@ fn raw_row(value: &Cbor, digests: &Digests) -> RawRow {
     let fields = cbor_array(value);
     let evaluator = cbor_array(&fields[8]);
     let owner = match cbor_uint(&fields[0]) {
+        0 => &digests.owner_repro_manifest,
         1 => &digests.owner_events,
         2 => &digests.owner_revisions,
         _ => &digests.owner_ensemble,

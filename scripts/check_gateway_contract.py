@@ -875,7 +875,7 @@ def result_errors(example: dict) -> list[str]:
 
 # The member list of each resource that has a `generation`; a Fork is its own member.
 RESOURCE_MEMBER_LISTS = {"getFork": None, "getEnsemble": "forks", "getEnsembleResult": "members"}
-ENDED_STATES = ("complete", "incomplete", "failed")
+ENDED_STATES = ("complete", "incomplete", "failed", "degraded")
 
 
 def generation_errors(example: dict) -> list[str]:

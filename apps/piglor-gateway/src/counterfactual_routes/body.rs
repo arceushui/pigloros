@@ -1,9 +1,9 @@
 //! The `createFork` and `createEnsemble` bodies, read into the stored request.
 //!
-//! A body outside the contract is `400`, a request this Gateway does not run
-//! yet is `422 admission-rejected`, and a request whose canonical form does not
-//! fit one content Event is `413`, all before the authority decision's claim
-//! lookup.
+//! A body outside the contract is `400`, a request whose canonical form does
+//! not fit one content Event is `413`, and after those a request this Gateway
+//! does not run yet is `422 admission-rejected`, all before the authority
+//! decision's claim lookup.
 
 use axum::http::StatusCode;
 use serde::{de::IntoDeserializer as _, Deserialize, Deserializer};
@@ -21,11 +21,14 @@ use crate::{
         },
     },
     problem::{ProblemCodeV1, ProblemV1},
-    revision::canonical_ulid,
+    revision::{canonical_ulid, domain_key},
 };
 
 /// The most measures the contract lets a request name.
 const MAX_MEASURES: usize = 16;
+
+/// The longest `state_schema_id` of a measure.
+const MAX_STATE_SCHEMA_ID_BYTES: usize = 256;
 
 /// The body of `createFork`.
 #[derive(Deserialize)]
@@ -64,11 +67,18 @@ struct ConditionBodyV1 {
     condition: ConditionNameV1,
     interventions: Vec<InterventionBodyV1>,
     #[serde(default, deserialize_with = "present")]
-    replicates: Option<Value>,
+    replicates: Option<u8>,
+    #[serde(default, deserialize_with = "present_name")]
+    reissue_content_mode: Option<ReissueContentModeV1>,
     #[serde(default, deserialize_with = "present")]
-    reissue_content_mode: Option<Value>,
-    #[serde(default, deserialize_with = "present")]
-    min_complete: Option<Value>,
+    min_complete: Option<u8>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ReissueContentModeV1 {
+    Recorded,
+    Fresh,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -116,6 +126,15 @@ where
     T: Deserialize<'de>,
 {
     String::deserialize(deserializer).and_then(|name| T::deserialize(name.into_deserializer()))
+}
+
+/// A name that is there, written as a string.
+fn present_name<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    named(deserializer).map(Some)
 }
 
 fn malformed() -> ProblemV1 {
@@ -172,14 +191,18 @@ fn interventions(body: Vec<InterventionBodyV1>) -> Option<Vec<InterventionReques
 
 impl ConditionBodyV1 {
     /// Whether the condition asks for something no run does yet.
-    fn asks_for_replicates(&self) -> bool {
-        [
-            &self.replicates,
-            &self.reissue_content_mode,
-            &self.min_complete,
-        ]
-        .into_iter()
-        .any(Option::is_some)
+    const fn asks_for_replicates(&self) -> bool {
+        self.replicates.is_some()
+            || self.reissue_content_mode.is_some()
+            || self.min_complete.is_some()
+    }
+
+    /// Whether each member count the condition states is within the contract.
+    fn replication_in_bounds(&self) -> bool {
+        [self.replicates, self.min_complete]
+            .into_iter()
+            .flatten()
+            .all(|count| (1..=MAX_MEMBERS).contains(&count))
     }
 
     fn into_member(self) -> Option<EnsembleForkRequestV1> {
@@ -308,27 +331,82 @@ fn interim_refusal(body: &EnsembleBodyV1) -> Option<ProblemV1> {
         .then(|| not_run_yet("a condition needs an Intervention"))
 }
 
-/// Whether the arrays of an ensemble body are within the contract's counts.
+/// Whether the arrays and the member counts of an ensemble body are within
+/// the contract's bounds.
 fn counted(body: &EnsembleBodyV1) -> bool {
     (1..=usize::from(MAX_MEMBERS)).contains(&body.conditions.len())
         && body.measures.len() <= MAX_MEASURES
+        && body
+            .conditions
+            .iter()
+            .all(ConditionBodyV1::replication_in_bounds)
+}
+
+/// Whether `text` matches `^[a-z][a-z0-9_.:-]*$` in at most 256 bytes.
+fn is_state_schema_id(text: &str) -> bool {
+    text.len() <= MAX_STATE_SCHEMA_ID_BYTES
+        && text.starts_with(|first: char| first.is_ascii_lowercase())
+        && text.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"_.:-".contains(&byte)
+        })
+}
+
+/// Whether `measure` is an object of the three string members of a measure,
+/// naming its entity by ID.
+fn is_measure(measure: &Value) -> bool {
+    let text = |name: &str| measure.get(name).and_then(Value::as_str);
+    measure
+        .as_object()
+        .is_some_and(|members| members.len() == 3)
+        && text("state_schema_id").is_some_and(is_state_schema_id)
+        && text("field").is_some_and(domain_key)
+        && text("entity_id").and_then(canonical_ulid).is_some()
+}
+
+/// Whether the measures of an ensemble body are distinct measures.
+fn listed(body: &EnsembleBodyV1) -> bool {
+    body.measures
+        .iter()
+        .enumerate()
+        .all(|(index, measure)| is_measure(measure) && !body.measures[..index].contains(measure))
+}
+
+/// `request` with a stand-in Intervention in each condition that has none, so
+/// that the rest of it is still checked and bounded before the interim rule
+/// refuses it.
+fn completed(mut request: EnsembleRequestV1) -> EnsembleRequestV1 {
+    let stand_in = InterventionRequestV1 {
+        effective_tick: 0,
+        ordinal: 0,
+        target_entity_id: request.preview_id,
+        field: "none".to_owned(),
+        value_micro: 0,
+        rationale: None,
+    };
+    for fork in &mut request.forks {
+        if fork.interventions.is_empty() {
+            fork.interventions.push(stand_in.clone());
+        }
+    }
+    request
 }
 
 /// The request of a `createEnsemble` body on the preview `preview_id`.
 ///
 /// # Errors
-/// `400` for a body or path outside the contract, `422` for measures,
-/// replicates or a condition without an Intervention, and `413` for a request
-/// too large to store.
+/// `400` for a body or path outside the contract, `413` for a request too
+/// large to store, and then `422` for measures, replicates or a condition
+/// without an Intervention.
 pub(super) fn ensemble_request(
     preview_id: &str,
     body: &Value,
 ) -> Result<CommitRequestV1, ProblemV1> {
-    let body: EnsembleBodyV1 = read(body).filter(counted).ok_or_else(malformed)?;
+    let body: EnsembleBodyV1 = read(body)
+        .filter(counted)
+        .filter(listed)
+        .ok_or_else(malformed)?;
     let preview_id = preview_of(preview_id, &body.profile_id).ok_or_else(malformed)?;
-    if let Some(refusal) = interim_refusal(&body) {
-        return Err(refusal);
-    }
+    let refusal = interim_refusal(&body);
     let forks = body
         .conditions
         .into_iter()
@@ -339,13 +417,14 @@ pub(super) fn ensemble_request(
         .into_cut()
         .zip(forks)
         .ok_or_else(malformed)?;
-    bounded(CommitRequestV1::Ensemble(EnsembleRequestV1 {
+    let request = bounded(CommitRequestV1::Ensemble(completed(EnsembleRequestV1 {
         preview_id,
         parent_cut,
         horizon_ticks: body.horizon_ticks,
         profile_id: body.profile_id,
         forks,
-    }))
+    })))?;
+    refusal.map_or(Ok(request), Err)
 }
 
 #[cfg(test)]

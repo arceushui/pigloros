@@ -2,7 +2,7 @@
   "claim_layer": "gateway-client-conformance",
   "case_id": "gateway-client-conformance-downgrade",
   "family": "downgrade",
-  "input_blake3_digest": "919606cb3b56b3197e889b7962f287b24506c4fffecde5700379582ce8a89494",
+  "input_blake3_digest": "50160dad466691d578da4073cbbd3986786f5e22d26ead03c9d57197435623e5",
   "status": "executed",
   "execution_result": {
     "evidence": "local-relaxation",

@@ -898,7 +898,10 @@ fn a_frozen_member_contributes_no_commit_epoch() {
     let actor = EntityId::new();
     let root = owned_root(&mut host, actor, 1);
     let cut = ExportCutV1 {
-        events: vec![export_unavailable_entry(root)],
+        events: vec![ExportCutTimelineV1 {
+            local_head: 1,
+            ..export_unavailable_entry(root)
+        }],
         ensemble: None,
     };
     let limits = ExportLimitsV1::SERVED;

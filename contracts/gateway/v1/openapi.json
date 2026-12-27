@@ -470,7 +470,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized`. Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
+            "description": "`unauthorized`, `revoked`, `consent-invalid` or `deleted`: the grant `timeline.events.read`, a consent of the caller's own counterfactual Fork, or the Timeline was erased. Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -1220,7 +1220,7 @@
             }
           },
           "429": {
-            "description": "`resource-limit-exceeded`. Permanent and not retryable: the host reached its root-Timeline ceiling (`root_timelines`, shared by every root Timeline: rooms, the request Timeline and ordinary Timelines), or the room reached its Event ceiling (`events_per_timeline`; a room holds a derive's claim and its revision, so at most half as many revisions). Retryable, with `Retry-After`: the denial-record bound or a per-Principal admission or concurrency quota.",
+            "description": "`resource-limit-exceeded`. Permanent and not retryable: the host reached its root-Timeline ceiling (`root_timelines`, shared by every root Timeline: rooms, the request Timelines, ordinary Timelines and `counterfactual-results` Timelines), or the room reached its Event ceiling (`events_per_timeline`; a room holds a derive's claim and its revision, so at most half as many revisions). Retryable, with `Retry-After`: the denial-record bound or a per-Principal admission or concurrency quota.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -1412,7 +1412,7 @@
             }
           },
           "429": {
-            "description": "`resource-limit-exceeded`. Permanent and not retryable: the host reached its root-Timeline ceiling (`root_timelines`, shared by every root Timeline: rooms, the request Timeline and ordinary Timelines), or the room reached its Event ceiling (`events_per_timeline`; a room holds a derive's claim and its revision, so at most half as many revisions). Retryable, with `Retry-After`: the denial-record bound or a per-Principal admission or concurrency quota.",
+            "description": "`resource-limit-exceeded`. Permanent and not retryable: the host reached its root-Timeline ceiling (`root_timelines`, shared by every root Timeline: rooms, the request Timelines, ordinary Timelines and `counterfactual-results` Timelines), or the room reached its Event ceiling (`events_per_timeline`; a room holds a derive's claim and its revision, so at most half as many revisions). Retryable, with `Retry-After`: the denial-record bound or a per-Principal admission or concurrency quota.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -2965,7 +2965,7 @@
         "tags": [
           "projection"
         ],
-        "description": "Observe the Projection of a root Timeline at a Projection Cut: the fold of the committed prefix up to `at_seq`, computed on demand by a fresh World reducer, in entity order, with a resumable cursor. The answers come in this order: `401` on a host without a Local Principal; the request is decoded (`400` for a malformed `timeline_id`, `at_seq`, `limit` or `cursor`, a cursor of another Timeline, or a cursor whose cut differs from `at_seq`); the Principal decision for `timeline.projection.read` (`401`, `403`, `429` once the denial-record bound is reached, `503`); then one `404` for a host Timeline, an unknown Timeline, a Fork and an `at_seq` above the Logical Head; `403 deleted` for an erased Timeline; `409 resource-limit-exceeded` when the prefix exceeds the fold budget (`projection_fold_bytes`), which no retry changes; `504` when the fold exceeds its time budget; then the page. No partial page is ever answered. A World value is shown only when the actor's grant also covers `world.action.v1.submit`; otherwise it is withheld as `unauthorized` in `availability`. Every Timeline the Gateway can write folds to an empty page, because no route appends a World observation.",
+        "description": "Observe the Projection of a root Timeline, or of the caller's own counterfactual Fork, at a Projection Cut: the fold of the committed prefix up to `at_seq`, computed on demand by a fresh World reducer, in entity order, with a resumable cursor. The answers come in this order: `401` on a host without a Local Principal; the request is decoded (`400` for a malformed `timeline_id`, `at_seq`, `limit` or `cursor`, a cursor of another Timeline, or a cursor whose cut differs from `at_seq`); the Principal decision for `timeline.projection.read` (`401`, `403`, `429` once the denial-record bound is reached, `503`); then one `404` for a host Timeline, an unknown Timeline, any Fork except the caller's own counterfactual Fork, and an `at_seq` above the Logical Head; `403 deleted` for an erased Timeline; `403 revoked` or `consent-invalid` for a consent of the caller's own counterfactual Fork that no longer holds; `409 resource-limit-exceeded` when the prefix exceeds the fold budget (`projection_fold_bytes`), which no retry changes; `504` when the fold exceeds its time budget; then the page. No partial page is ever answered. A World value is shown only when the actor's grant also covers `world.action.v1.submit`; otherwise it is withheld as `unauthorized` in `availability`. Every Timeline the Gateway can write folds to an empty page, because no route appends a World observation.",
         "parameters": [
           {
             "$ref": "#/components/parameters/TimelineId"
@@ -3043,7 +3043,7 @@
             }
           },
           "403": {
-            "description": "`unauthorized`, `revoked` or `deleted`: the grant `timeline.projection.read`, or the Timeline was erased. Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
+            "description": "`unauthorized`, `revoked`, `consent-invalid` or `deleted`: the grant `timeline.projection.read`, a consent of the caller's own counterfactual Fork, or the Timeline was erased. Also `origin-refused`: the request's `Host`, `Origin` or absolute-form target is not a name the loopback listener answers to.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -3058,7 +3058,7 @@
             }
           },
           "404": {
-            "description": "`not-found-or-unavailable`: a host Timeline, an unknown Timeline, a Fork, or an `at_seq` above the Logical Head. Every case answers alike.",
+            "description": "`not-found-or-unavailable`: a host Timeline, an unknown Timeline, any Fork except the caller's own counterfactual Fork, or an `at_seq` above the Logical Head. Every case answers alike.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -3162,14 +3162,14 @@
     "/v1/decision-previews/{preview_id}/forks": {
       "post": {
         "operationId": "createFork",
-        "x-pigloros-status": "draft",
+        "x-pigloros-status": "served",
         "x-pigloros-listeners": [
           "loopback"
         ],
         "tags": [
           "fork"
         ],
-        "description": "Draft: Admit one Fork of a committed Decision Preview's factual Timeline under the `fork.create` grant. The request records its claim and answers `202`; a worker creates the Fork Timeline and recomputes the suffix. The order is: a malformed body, a missing or malformed `Idempotency-Key` (`400`), an oversized body (`413`) and another content type (`415`) before the authority decision; then the decision and the Principal's in-flight slot (`429`); then, for a Gateway without a Local erasure composition, `503`; then the claim of the key (`409 idempotency-conflict`, or `410` when its content was erased); an exact retry re-checks both consents and answers `202` with the same bytes; a fresh request passes the profile gate (`409`), the preview, room and parent cut (`404`), the Intervention checks (`422`) and the consent decision (`403`), and is then committed under the quotas (`429`). The preview binds only the Scenario Room revision and the factual Timeline, not the Fork's execution profile. It is not registered by the current Gateway router; its golden examples validate the contract shape only. The receipt's `bound_inputs` are `preview`, the preview's `provenance.digest`, `request`, the digest of the stored request, and `execution_profile`.",
+        "description": "Admit one Fork of a committed Decision Preview's factual Timeline under the `fork.create` grant. The request records its claim and answers `202`; a worker creates the Fork Timeline and recomputes the suffix. The order is: a malformed body, a missing or malformed `Idempotency-Key` (`400`), an oversized body (`413`) and another content type (`415`) before the authority decision; then the decision and the Principal's in-flight slot (`429`); then, for a Gateway without a Local erasure composition, `503`; then the claim of the key (`409 idempotency-conflict`, or `410` when its content was erased); an exact retry re-checks both consents and answers `202` with the same bytes; a fresh request passes the profile gate (`409`), the preview, room and parent cut (`404`), the Intervention checks (`422`) and the consent decision (`403`), and is then committed under the quotas (`429`). The preview binds only the Scenario Room revision and the factual Timeline, not the Fork's execution profile. The receipt's `bound_inputs` are `preview`, the preview's `provenance.digest`, `request`, the digest of the stored request, and `execution_profile`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/PreviewId"
@@ -3349,7 +3349,7 @@
             }
           },
           "429": {
-            "description": "`resource-limit-exceeded`. Retryable without `Retry-After`: the Principal already has `principal_concurrent_operations` counterfactual requests in flight or `principal_running_counterfactuals` members running. Retryable with `Retry-After`: the Principal used its per-minute admissions (`principal_admissions_per_minute`). Permanent and not retryable: the store holds `counterfactual_requests_per_store` requests, the Principal's results root is full (`counterfactual_results_per_actor`), or the store holds its maximum number of root Timelines.",
+            "description": "`resource-limit-exceeded`. Retryable without `Retry-After`: the Principal already has `principal_concurrent_operations` counterfactual requests in flight or `principal_running_counterfactuals` members running. Retryable with `Retry-After`: the Principal used its per-minute admissions (`principal_admissions_per_minute`). Permanent and not retryable: the store holds `counterfactual_requests_per_store` requests, the Principal's results root is full (`counterfactual_results_per_actor`), or the store holds `root_timelines` root Timelines, so the Principal's `counterfactual-results` root Timeline cannot be opened.",
             "headers": {
               "Retry-After": {
                 "schema": {
@@ -3408,14 +3408,14 @@
     "/v1/decision-previews/{preview_id}/ensembles": {
       "post": {
         "operationId": "createEnsemble",
-        "x-pigloros-status": "draft",
+        "x-pigloros-status": "served",
         "x-pigloros-listeners": [
           "loopback"
         ],
         "tags": [
           "ensemble"
         ],
-        "description": "Draft: Admit an ordered ensemble of Forks including an explicitly labelled adversarial condition under the `ensemble.create` grant. Admission follows the order of `createFork`; one `EnsemblePlan` digest binds the ordered Fork plans and conditions, and every Fork shares the parent cut, profile and horizon. A condition that the Gateway cannot run yet (see `CreateEnsembleRequest`) is `422` right after decode, before the authority decision and the claim. It is not registered by the current Gateway router; its golden examples validate the contract shape only. The receipt's `bound_inputs` are `preview`, the preview's `provenance.digest`, `request`, the digest of the stored request, and `execution_profile`.",
+        "description": "Admit an ordered ensemble of Forks including an explicitly labelled adversarial condition under the `ensemble.create` grant. Admission follows the order of `createFork`; one `EnsemblePlan` digest binds the ordered Fork plans and conditions, and every Fork shares the parent cut, profile and horizon. A condition that the Gateway cannot run yet (see `CreateEnsembleRequest`) is `422` right after decode, before the authority decision and the claim. The receipt's `bound_inputs` are `preview`, the preview's `provenance.digest`, `request`, the digest of the stored request, and `execution_profile`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/PreviewId"
@@ -3595,7 +3595,7 @@
             }
           },
           "429": {
-            "description": "`resource-limit-exceeded`. Retryable without `Retry-After`: the Principal already has `principal_concurrent_operations` counterfactual requests in flight or `principal_running_counterfactuals` members running. Retryable with `Retry-After`: the Principal used its per-minute admissions (`principal_admissions_per_minute`). Permanent and not retryable: the store holds `counterfactual_requests_per_store` requests, the Principal's results root is full (`counterfactual_results_per_actor`), or the store holds its maximum number of root Timelines. Also a saturated store executor while the measures are read (retryable).",
+            "description": "`resource-limit-exceeded`. Retryable without `Retry-After`: the Principal already has `principal_concurrent_operations` counterfactual requests in flight or `principal_running_counterfactuals` members running. Retryable with `Retry-After`: the Principal used its per-minute admissions (`principal_admissions_per_minute`). Permanent and not retryable: the store holds `counterfactual_requests_per_store` requests, the Principal's results root is full (`counterfactual_results_per_actor`), or the store holds `root_timelines` root Timelines, so the Principal's `counterfactual-results` root Timeline cannot be opened. Also a saturated store executor while the measures are read (retryable).",
             "headers": {
               "Retry-After": {
                 "schema": {
@@ -3669,14 +3669,14 @@
     "/v1/forks/{fork_id}": {
       "get": {
         "operationId": "getFork",
-        "x-pigloros-status": "draft",
+        "x-pigloros-status": "served",
         "x-pigloros-listeners": [
           "loopback"
         ],
         "tags": [
           "fork"
         ],
-        "description": "Draft: Observe one Fork under the `fork.read` grant. The state is derived on read from the claim, the request content and the result Events. The order is: a malformed ID (`400`), the authority decision, the claim (`404`), erasure (`410`), then both stored consents (`403`). It is not registered by the current Gateway router; its golden examples validate the contract shape only.",
+        "description": "Observe one Fork under the `fork.read` grant. The state is derived on read from the claim, the request content and the result Events. The order is: a malformed ID (`400`), the authority decision, the claim (`404`), erasure (`410`), then both stored consents (`403`).",
         "parameters": [
           {
             "$ref": "#/components/parameters/ForkId"
@@ -3768,7 +3768,7 @@
             }
           },
           "410": {
-            "description": "`deleted`: the subject erased the resource's parent Timeline, a Fork Timeline, the request content or a source export Timeline; answered only to its subject, before the consent check.",
+            "description": "`deleted`: the subject erased the resource's parent Timeline, a Fork Timeline or the request content; answered only to its subject, before the consent check.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -3827,14 +3827,14 @@
     "/v1/ensembles/{ensemble_id}": {
       "get": {
         "operationId": "getEnsemble",
-        "x-pigloros-status": "draft",
+        "x-pigloros-status": "served",
         "x-pigloros-listeners": [
           "loopback"
         ],
         "tags": [
           "ensemble"
         ],
-        "description": "Draft: Observe an ensemble and its generation-isolated Forks under the `ensemble.read` grant, in the read order of `getFork`. It is not registered by the current Gateway router; its golden examples validate the contract shape only.",
+        "description": "Observe an ensemble and its generation-isolated Forks under the `ensemble.read` grant, in the read order of `getFork`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/EnsembleId"
@@ -3926,7 +3926,7 @@
             }
           },
           "410": {
-            "description": "`deleted`: the subject erased the resource's parent Timeline, a Fork Timeline, the request content or a source export Timeline; answered only to its subject, before the consent check.",
+            "description": "`deleted`: the subject erased the resource's parent Timeline, a Fork Timeline or the request content; answered only to its subject, before the consent check.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -3985,14 +3985,14 @@
     "/v1/ensembles/{ensemble_id}/result": {
       "get": {
         "operationId": "getEnsembleResult",
-        "x-pigloros-status": "draft",
+        "x-pigloros-status": "served",
         "x-pigloros-listeners": [
           "loopback"
         ],
         "tags": [
           "ensemble"
         ],
-        "description": "Draft: Read an ensemble's result under the `ensemble.result.read` grant, in the read order of `getFork`: a malformed ID (`400`), the authority decision, the claim (`404`), erasure (`410`), then both stored consents (`403`). An ensemble that has no result yet is `404`. It is not registered by the current Gateway router; its golden examples validate the contract shape only.",
+        "description": "Read an ensemble's result under the `ensemble.result.read` grant, in the read order of `getFork`: a malformed ID (`400`), the authority decision, the claim (`404`), erasure (`410`), then both stored consents (`403`). An ensemble that has no result yet is `404`; nothing produces a result yet, so every ensemble answers `404`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/EnsembleId"
@@ -4084,7 +4084,7 @@
             }
           },
           "410": {
-            "description": "`deleted`: the subject erased the resource's parent Timeline, a Fork Timeline, the request content or a source export Timeline; answered only to its subject, before the consent check.",
+            "description": "`deleted`: the subject erased the resource's parent Timeline, a Fork Timeline or the request content; answered only to its subject, before the consent check.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/CacheControl"
@@ -6476,9 +6476,8 @@
         "pattern": "^[^\\u0000-\\u001f\\u007f]+$",
         "description": "Participant-authored display text without control characters. Its UTF-8 encoding is at most 128 bytes (`x-pigloros-limits.label_bytes`, enforced at admission); `maxLength` is the coarse character bound that follows from it."
       },
-      "DraftLabel": {
-        "$id": "urn:pigloros:gateway:v1:schema:draft-label",
-        "x-pigloros-maturity": "draft",
+      "DisplayLabel": {
+        "$id": "urn:pigloros:gateway:v1:schema:display-label",
         "type": "string",
         "minLength": 1,
         "maxLength": 128,
@@ -8211,7 +8210,7 @@
       "ProjectionView": {
         "$id": "urn:pigloros:gateway:v1:schema:projection",
         "type": "object",
-        "description": "One page of the Projection of a root Timeline at a Projection Cut. `id` and `timeline_id` are the Timeline and `generation` is 0: Forks and their generations are not served. `at_seq` and `fold_cursor` are the cut, the last committed sequence folded. `entries` are the World bodies of the cut by entity ID, ascending; `state_digest` is the BLAKE3 of the last observation projected for the entity or, when its value is withheld, of the entity ID alone, and `provenance.digest` binds the Timeline, the cut and every entity of the cut with the `state_digest` served for it, so it does not depend on the page. A page stops early, with a `next_cursor`, before a 65th withheld member (`withheld_members`) and before it would exceed `response_body_bytes`. `mode_profile` is the binding current when the page is computed.",
+        "description": "One page of the Projection of a root Timeline, or of the caller's own counterfactual Fork, at a Projection Cut. `id` and `timeline_id` are the Timeline. `generation` is 0 for a root Timeline and the committed generation for a counterfactual Fork. `at_seq` and `fold_cursor` are the cut, the last committed sequence folded. `entries` are the World bodies of the cut by entity ID, ascending; `state_digest` is the BLAKE3 of the last observation projected for the entity or, when its value is withheld, of the entity ID alone, and `provenance.digest` binds the Timeline, the cut and every entity of the cut with the `state_digest` served for it, so it does not depend on the page. A page stops early, with a `next_cursor`, before a 65th withheld member (`withheld_members`) and before it would exceed `response_body_bytes`. `mode_profile` is the binding current when the page is computed.",
         "allOf": [
           {
             "$ref": "urn:pigloros:gateway:v1:schema:resource-envelope"
@@ -8297,7 +8296,6 @@
       },
       "Intervention": {
         "$id": "urn:pigloros:gateway:v1:schema:intervention",
-        "x-pigloros-maturity": "draft",
         "type": "object",
         "additionalProperties": false,
         "description": "One ordered Intervention. `ordinal` is contiguous from 0 within its effective Tick, and a request lists its Interventions in `(effective_tick, ordinal)` order. Only `set` exists. `rationale` defaults to `gateway-intervention`. The Gateway derives the identity, the authority and consent fields, the target schema and the value digest; a client never supplies them. An Intervention cannot target consent, capability, trust, erasure, Timeline identity or audit state: such a target is `422 admission-rejected`.",
@@ -8342,7 +8340,7 @@
           "rationale": {
             "allOf": [
               {
-                "$ref": "urn:pigloros:gateway:v1:schema:draft-label"
+                "$ref": "urn:pigloros:gateway:v1:schema:display-label"
               }
             ],
             "description": "Why the Intervention is made. Optional; the Gateway records `gateway-intervention` when it is absent."
@@ -8351,7 +8349,6 @@
       },
       "CounterfactualTier": {
         "$id": "urn:pigloros:gateway:v1:schema:counterfactual-tier",
-        "x-pigloros-maturity": "draft",
         "enum": [
           "strict",
           "recorded"
@@ -8360,7 +8357,6 @@
       },
       "CounterfactualClaim": {
         "$id": "urn:pigloros:gateway:v1:schema:counterfactual-claim",
-        "x-pigloros-maturity": "draft",
         "enum": [
           "profile-recomputation",
           "recorded-counterfactual"
@@ -8369,7 +8365,6 @@
       },
       "PeopleAfterCut": {
         "$id": "urn:pigloros:gateway:v1:schema:people-after-cut",
-        "x-pigloros-maturity": "draft",
         "enum": [
           "absent",
           "held-fixed"
@@ -8378,7 +8373,6 @@
       },
       "EnsembleMeasure": {
         "$id": "urn:pigloros:gateway:v1:schema:ensemble-measure",
-        "x-pigloros-maturity": "draft",
         "type": "object",
         "additionalProperties": false,
         "required": [
@@ -8406,7 +8400,6 @@
       },
       "CreateForkRequest": {
         "$id": "urn:pigloros:gateway:v1:schema:create-fork-request",
-        "x-pigloros-maturity": "draft",
         "type": "object",
         "additionalProperties": false,
         "description": "Forks the preview's factual Timeline at a Tick boundary. The parent is always the preview's factual Timeline; `parent_cut.seq` must lie at or below its Logical Head, at a Tick boundary. `profile_id` fixes the tier, which no request states: the mode's `deterministic-*` profile with an installed EPF1 is the strict tier and, once installed, the mode's recording profile is the recorded tier; `replay-v1`, every `live-*` profile and every other profile are `409 incompatible-profile`. Every Intervention `effective_tick` lies in the Fork's Ticks, and `horizon_ticks` may not exceed the room's `max_ticks`. The canonical request content is at most `counterfactual_request_content_bytes`; a larger request is `413 resource-limit-exceeded`.",
@@ -8445,7 +8438,7 @@
             "$ref": "urn:pigloros:gateway:v1:schema:execution-profile-id"
           },
           "label": {
-            "$ref": "urn:pigloros:gateway:v1:schema:draft-label"
+            "$ref": "urn:pigloros:gateway:v1:schema:display-label"
           },
           "interventions": {
             "type": "array",
@@ -8459,7 +8452,6 @@
       },
       "ForkMember": {
         "$id": "urn:pigloros:gateway:v1:schema:fork-member",
-        "x-pigloros-maturity": "draft",
         "type": "object",
         "description": "The members shared by a Fork and every ensemble Fork, so the two cannot drift. `state` is `admitted` (the claim committed, no Fork Timeline yet), `forking` (the Fork Timeline exists and the run has not finished), `complete` (a Completed result through the horizon), `incomplete` (a generation committed and the run stopped), `failed` (it stopped before any generation committed) or `degraded` (reserved; nothing produces it yet). `timeline_id` and `fork_generation` are null until the Fork Timeline and a generation exist; a stopped member that has a Fork Timeline keeps its `timeline_id`. `recomputed_through_tick` is the committed Tick of the current generation, null before one commits. `failure` is non-null exactly when `state` is `failed` or `incomplete`. `counterfactual_claim` is what this member claims.",
         "required": [
@@ -8473,7 +8465,7 @@
         ],
         "properties": {
           "label": {
-            "$ref": "urn:pigloros:gateway:v1:schema:draft-label"
+            "$ref": "urn:pigloros:gateway:v1:schema:display-label"
           },
           "timeline_id": {
             "oneOf": [
@@ -8660,7 +8652,6 @@
       },
       "CounterfactualFailure": {
         "$id": "urn:pigloros:gateway:v1:schema:counterfactual-failure",
-        "x-pigloros-maturity": "draft",
         "type": "object",
         "additionalProperties": false,
         "description": "The typed terminal failure of a Fork, ensemble member or Replay that stopped after admission. `code` is open within v1: a client handles an unknown code by `retryable`. `retryable` says whether a new request with a new key may succeed; a terminal resource is never resumed.",
@@ -8682,7 +8673,6 @@
       },
       "Fork": {
         "$id": "urn:pigloros:gateway:v1:schema:fork",
-        "x-pigloros-maturity": "draft",
         "type": "object",
         "description": "One generation-isolated Fork of a preview's factual Timeline with complete endogenous suffix recomputation, deterministic only under the named model, artifacts and ExecutionProfile; a `recorded-counterfactual` Fork is instead replayable exactly from its records; not recomputable by another party; deterministic claims do not apply. `tier` is derived from the request's `profile_id`. It composes the shared Fork members. `replay_claim` is the requested claim while `admitted` or `forking`, the result's claim once `complete` or `incomplete` (an `incomplete` Fork's claim is never stronger than `structural-only` when the engine weakened it), and a `degraded` Fork never claims `exact`. `correlation_id` is the bound room's, unchanged. A Fork whose parent Timeline, Fork Timeline or request content the subject erased is `410 deleted`.",
         "allOf": [
@@ -8777,7 +8767,6 @@
       },
       "CreateEnsembleRequest": {
         "$id": "urn:pigloros:gateway:v1:schema:create-ensemble-request",
-        "x-pigloros-maturity": "draft",
         "type": "object",
         "additionalProperties": false,
         "required": [
@@ -8828,7 +8817,7 @@
               ],
               "properties": {
                 "label": {
-                  "$ref": "urn:pigloros:gateway:v1:schema:draft-label"
+                  "$ref": "urn:pigloros:gateway:v1:schema:display-label"
                 },
                 "condition": {
                   "enum": [
@@ -8882,7 +8871,6 @@
       },
       "Ensemble": {
         "$id": "urn:pigloros:gateway:v1:schema:ensemble",
-        "x-pigloros-maturity": "draft",
         "type": "object",
         "description": "An ordered ensemble of generation-isolated Forks with complete endogenous suffix recomputation. Each Fork carries the shared Fork members plus its `ordinal`, `condition`, `condition_index`, `replicate_index` and `control_check`; `condition: adversarial` is a declared adversarial condition, a label with no engine semantics. A `failed` or `incomplete` Fork names its failure. `state` is derived from the Forks: `admitted` when every Fork is `admitted`, `forking` while any Fork runs or some Forks have not started after another began, `complete` when every Fork is `complete`, `failed` when no Fork runs and every Fork is `failed`, `incomplete` when no Fork runs, some Fork is not `complete` and at least one committed a generation, and `degraded`, which is reserved. A `complete` ensemble has only complete Forks. `replay_claim` is `incompatible-profile` if any Fork's claim is, and otherwise the weakest Fork claim; it cannot be stronger than `structural-only` when any Fork is `incomplete`. Fork ordinals are unique and contiguous from 0 in array order; JSON Schema cannot express that, so the contract check enforces it on every example. `tier` is derived from the request's `profile_id`. `counterfactual_claim` is the weakest member claim, `profile-recomputation` being stronger than `recorded-counterfactual`, excluding the `control_check` member. A `recorded-counterfactual` ensemble is replayable exactly from its records; not recomputable by another party; deterministic claims do not apply.",
         "allOf": [
@@ -9730,7 +9718,7 @@
                             "maximum": 9007199254740991
                           },
                           "rationale": {
-                            "$ref": "urn:pigloros:gateway:v1:schema:draft-label"
+                            "$ref": "urn:pigloros:gateway:v1:schema:display-label"
                           }
                         }
                       },
@@ -10642,7 +10630,6 @@
       },
       "EnsembleDistribution": {
         "$id": "urn:pigloros:gateway:v1:schema:ensemble-distribution",
-        "x-pigloros-maturity": "draft",
         "type": "object",
         "additionalProperties": false,
         "required": [
@@ -10668,7 +10655,7 @@
                 "type": "array",
                 "maxItems": 16,
                 "items": {
-                  "$ref": "urn:pigloros:gateway:v1:schema:draft-label"
+                  "$ref": "urn:pigloros:gateway:v1:schema:display-label"
                 },
                 "uniqueItems": true
               },
@@ -10825,7 +10812,6 @@
       },
       "EnsembleResult": {
         "$id": "urn:pigloros:gateway:v1:schema:ensemble-result",
-        "x-pigloros-maturity": "draft",
         "type": "object",
         "description": "The result of an ensemble once its members have ended. `id` is the ensemble resource ID. `control_check` is null without a control condition; `control_check_recorded` says the control's replicate 0 ran in the recorded tier inside a strict ensemble. A member that is not `complete` is listed and excluded from every distribution and paired difference. A condition with fewer complete members than its `min_complete` reports `insufficient-members`. Statistics labelled strict use only strict-claim members; the recorded control's replicate 0 of a strict ensemble contributes its paired difference under the recorded label only. `people_withheld` is non-null exactly when `people_after_cut` is `held-fixed`. All values are integers. `measures_outcome` `failed` reports no per-measure value or statistic. A Principal whose grant no longer covers a World action on the parent Timeline gets the result without `conditions[].measures` and `members[].measures`, each named in `availability` as `unauthorized`.",
         "allOf": [
@@ -11034,7 +11020,7 @@
                         ],
                         "properties": {
                           "slot": {
-                            "$ref": "urn:pigloros:gateway:v1:schema:draft-label"
+                            "$ref": "urn:pigloros:gateway:v1:schema:display-label"
                           },
                           "section": {
                             "oneOf": [
@@ -11089,7 +11075,7 @@
                   "maximum": 15
                 },
                 "label": {
-                  "$ref": "urn:pigloros:gateway:v1:schema:draft-label"
+                  "$ref": "urn:pigloros:gateway:v1:schema:display-label"
                 },
                 "condition": {
                   "enum": [
@@ -11103,7 +11089,7 @@
                 "provider_change": {
                   "oneOf": [
                     {
-                      "$ref": "urn:pigloros:gateway:v1:schema:draft-label"
+                      "$ref": "urn:pigloros:gateway:v1:schema:display-label"
                     },
                     {
                       "type": "null"
@@ -11238,7 +11224,8 @@
                   "enum": [
                     "complete",
                     "incomplete",
-                    "failed"
+                    "failed",
+                    "degraded"
                   ]
                 },
                 "reached_tick": {
@@ -11274,7 +11261,7 @@
                   "type": "array",
                   "maxItems": 16,
                   "items": {
-                    "$ref": "urn:pigloros:gateway:v1:schema:draft-label"
+                    "$ref": "urn:pigloros:gateway:v1:schema:display-label"
                   }
                 },
                 "horizon_bound_ticks": {
@@ -11473,7 +11460,6 @@
       },
       "EnsemblePairedDifferences": {
         "$id": "urn:pigloros:gateway:v1:schema:ensemble-paired-differences",
-        "x-pigloros-maturity": "draft",
         "type": "object",
         "additionalProperties": false,
         "required": [
@@ -11508,7 +11494,7 @@
                     "type": "array",
                     "maxItems": 16,
                     "items": {
-                      "$ref": "urn:pigloros:gateway:v1:schema:draft-label"
+                      "$ref": "urn:pigloros:gateway:v1:schema:display-label"
                     },
                     "uniqueItems": true
                   },
@@ -11516,7 +11502,7 @@
                     "type": "array",
                     "maxItems": 16,
                     "items": {
-                      "$ref": "urn:pigloros:gateway:v1:schema:draft-label"
+                      "$ref": "urn:pigloros:gateway:v1:schema:display-label"
                     },
                     "uniqueItems": true
                   }
@@ -12029,7 +12015,7 @@
       "scope": "per-input",
       "origin": "adr",
       "source": "pos-core MAX_FORK_MANIFEST_INTERVENTIONS_V1",
-      "surface": "draft",
+      "surface": "served",
       "direction": "request",
       "enforced_by": {
         "schema": [
@@ -12044,7 +12030,7 @@
       "scope": "operation-wide",
       "origin": "new",
       "source": "Gateway v1 ensemble limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "both",
       "enforced_by": {
         "schema": [
@@ -12052,7 +12038,9 @@
           "/components/schemas/Ensemble/properties/forks/maxItems",
           "/components/schemas/EnsembleResult/properties/conditions/maxItems",
           "/components/schemas/EnsembleResult/properties/members/maxItems",
-          "/components/schemas/EnsemblePairedDifferences/properties/differences/maxItems"
+          "/components/schemas/EnsemblePairedDifferences/properties/differences/maxItems",
+          "/components/schemas/CreateEnsembleRequest/properties/conditions/items/properties/replicates/maximum",
+          "/components/schemas/CreateEnsembleRequest/properties/conditions/items/properties/min_complete/maximum"
         ]
       }
     },
@@ -12062,7 +12050,7 @@
       "scope": "operation-wide",
       "origin": "adr",
       "source": "ADR-146 ensemble measure limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "both",
       "enforced_by": {
         "schema": [
@@ -12079,7 +12067,7 @@
       "scope": "operation-wide",
       "origin": "new",
       "source": "Gateway v1 ensemble result partition limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "response",
       "enforced_by": {
         "schema": [
@@ -12094,7 +12082,7 @@
       "scope": "structural",
       "origin": "adr",
       "source": "measure-micro-v1 bound, a sixteenth of the JSON-safe integer range",
-      "surface": "draft",
+      "surface": "served",
       "direction": "response",
       "enforced_by": {
         "schema": [
@@ -12115,7 +12103,7 @@
       "scope": "operation-wide",
       "origin": "new",
       "source": "Gateway v1 ensemble result served model limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "response",
       "enforced_by": {
         "schema": [
@@ -12132,7 +12120,7 @@
       "scope": "operation-wide",
       "origin": "new",
       "source": "Gateway v1 ensemble result outcome type limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "response",
       "enforced_by": {
         "schema": [
@@ -12146,7 +12134,7 @@
       "scope": "per-principal",
       "origin": "new",
       "source": "Gateway v1 running counterfactual member limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "request",
       "enforced_by": {
         "runtime": {
@@ -12161,7 +12149,7 @@
       "scope": "operation-wide",
       "origin": "new",
       "source": "Gateway v1 counterfactual request ceiling",
-      "surface": "draft",
+      "surface": "served",
       "direction": "request",
       "enforced_by": {
         "runtime": {
@@ -12176,7 +12164,7 @@
       "scope": "per-principal",
       "origin": "new",
       "source": "Gateway v1 counterfactual results root bound",
-      "surface": "draft",
+      "surface": "served",
       "direction": "request",
       "enforced_by": {
         "runtime": {
@@ -12191,7 +12179,7 @@
       "scope": "per-input",
       "origin": "new",
       "source": "Gateway v1 counterfactual request content limit",
-      "surface": "draft",
+      "surface": "served",
       "direction": "request",
       "enforced_by": {
         "runtime": {
