@@ -8,7 +8,7 @@ use pos_resident_keys::{ResidentRestoreCheckV1, ResidentStartRefusalV1};
 
 use super::offline::{Script, Typed};
 use super::*;
-use crate::resident_keys::{ResidentKeyCommandV1, ResidentRestoreCommandV1};
+use crate::resident_keys::{ResidentHostCommandV1, ResidentKeyCommandV1, ResidentRestoreCommandV1};
 
 /// The new file key of a command that writes the key file under it.
 const NEW: [u8; 32] = [0x5b; 32];
@@ -142,7 +142,9 @@ impl Fixture {
         words: &[String],
         terminal: Option<&mut Script>,
     ) -> TestResult<Result<ResidentOutcomeV1, ResidentCommandErrorV1>> {
-        let ResidentKeyCommandV1::Restore(command) = ResidentKeyCommandV1::parse(words)? else {
+        let ResidentKeyCommandV1::Host(ResidentHostCommandV1::Restore(command)) =
+            ResidentKeyCommandV1::parse(words)?
+        else {
             return Err("not a restore".into());
         };
         Ok(command.execute(
@@ -973,7 +975,8 @@ fn what_a_restore_is_given_is_checked() -> TestResult {
             },
         ),
     ] {
-        let ResidentKeyCommandV1::Restore(command) = parse(words)? else {
+        let ResidentKeyCommandV1::Host(ResidentHostCommandV1::Restore(command)) = parse(words)?
+        else {
             return Err("not a restore".into());
         };
         assert_eq!(command.database, "/db");

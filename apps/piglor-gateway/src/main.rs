@@ -54,8 +54,8 @@ use piglor_gateway::resident_keys::status_file::{RESIDENT_BINDING_NOTE, RESIDENT
 use piglor_gateway::resident_keys::terminal::ResidentTtyV1;
 #[cfg(target_os = "linux")]
 use piglor_gateway::resident_keys::{
-    ResidentCommandErrorV1, ResidentHostV1, ResidentKeyCommandV1, ResidentOutcomeV1,
-    ResidentRestoreCommandV1, RESIDENT_STATE_DIRECTORY,
+    ResidentCommandErrorV1, ResidentHostCommandV1, ResidentHostV1, ResidentKeyCommandV1,
+    ResidentOutcomeV1, ResidentRestoreCommandV1, RESIDENT_STATE_DIRECTORY,
 };
 #[cfg(target_os = "linux")]
 use piglor_gateway::startup::bind_with_counterfactual_worker;
@@ -336,23 +336,42 @@ fn run_resident_keys(
     credential_directory: Option<OsString>,
 ) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
     let command = ResidentKeyCommandV1::parse(arguments)?;
-    run_stopped_restore_or_offline_command(&command, credential_directory)
+    run_resident_key_command(&command, credential_directory)
 }
 
 /// A command of a host runs under its own systemd unit, against the fixed
 /// paths; a command of an offline machine runs on the terminal.
 #[cfg(target_os = "linux")]
-fn run_stopped_restore_or_offline_command(
+fn run_resident_key_command(
     command: &ResidentKeyCommandV1,
     credential_directory: Option<OsString>,
 ) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
     match command {
-        ResidentKeyCommandV1::Stopped(command) => on_resident_host(
+        ResidentKeyCommandV1::Host(command) => {
+            run_resident_host_command(command, credential_directory)
+        }
+        ResidentKeyCommandV1::Offline(command) => {
+            let mut terminal =
+                ResidentTtyV1::new(std::io::stdin().as_fd(), std::io::stdout().as_fd());
+            command.execute(terminal.as_mut())
+        }
+    }
+}
+
+/// Gives a command of a host its unit's credential directory and what it runs
+/// with: restoring also needs the terminal.
+#[cfg(target_os = "linux")]
+fn run_resident_host_command(
+    command: &ResidentHostCommandV1,
+    credential_directory: Option<OsString>,
+) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
+    match command {
+        ResidentHostCommandV1::Stopped(command) => on_resident_host(
             command.credential_directory(),
             credential_directory,
             |host| command.execute(host, WallTime::now()),
         ),
-        ResidentKeyCommandV1::Restore(command) => on_resident_host(
+        ResidentHostCommandV1::Restore(command) => on_resident_host(
             ResidentRestoreCommandV1::CREDENTIAL_DIRECTORY,
             credential_directory,
             |host| {
@@ -361,11 +380,6 @@ fn run_stopped_restore_or_offline_command(
                 command.execute(host, terminal.as_mut(), WallTime::now())
             },
         ),
-        ResidentKeyCommandV1::Offline(command) => {
-            let mut terminal =
-                ResidentTtyV1::new(std::io::stdin().as_fd(), std::io::stdout().as_fd());
-            command.execute(terminal.as_mut())
-        }
     }
 }
 
