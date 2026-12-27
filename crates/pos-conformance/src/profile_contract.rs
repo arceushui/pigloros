@@ -5,9 +5,10 @@
 //! evaluator identity, independence evidence, and lifecycle claim.
 
 use crate::{
-    ArtifactDescriptorV1, ClaimLayerV1, DivergenceMismatchKindV1, ExecutionModeV1, FixtureFamilyV1,
-    FixtureProviderKeyV1, FixtureProviderRegistryBindingV1, ImplementationIdentityV1,
-    RedactionStateV1, ReplayClaimV1, VerificationOutcomeV1,
+    ArtifactDescriptorV1, ClaimLayerV1, DeterministicBudgetV1, DivergenceMismatchKindV1,
+    ExecutionModeV1, FixtureFamilyV1, FixtureProviderKeyV1, FixtureProviderRegistryBindingV1,
+    ImplementationIdentityV1, RedactionStateV1, ReplayClaimV1, VerificationOutcomeV1,
+    DETERMINISTIC_BUDGET_HARD_CAPS_V1,
 };
 use ciborium::value::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -213,34 +214,6 @@ pub struct StrictOracleV1 {
     pub failure: Option<NamespacedFailureV1>,
     pub divergence: Option<AllowedDivergenceV1>,
 }
-
-/// Deterministic resource limits required by every fixture execution.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DeterministicBudgetV1 {
-    pub memory_bytes: u64,
-    pub cpu_fuel: u64,
-    pub host_calls: u64,
-    pub event_count: u64,
-    pub output_bytes: u64,
-    pub storage_bytes: u64,
-    pub execution_steps: u64,
-    pub simulation_time_ns: u64,
-}
-
-/// Compiled evaluator ceilings for every deterministic fixture budget.
-///
-/// Profiles may select lower limits, but no current CPF1 fixture may exceed
-/// these values. The watchdog remains a separate operational limit.
-pub const DETERMINISTIC_BUDGET_HARD_CAPS_V1: DeterministicBudgetV1 = DeterministicBudgetV1 {
-    memory_bytes: 1024 * 1024 * 1024,
-    cpu_fuel: 1_000_000_000,
-    host_calls: 1_000_000,
-    event_count: 1_000_000,
-    output_bytes: 64 * 1024 * 1024,
-    storage_bytes: 1024 * 1024 * 1024,
-    execution_steps: 1_000_000_000,
-    simulation_time_ns: 86_400_000_000_000,
-};
 
 /// Operational watchdog information. It is deliberately distinct from the
 /// deterministic budget: expiry produces a non-executed result, not evidence.

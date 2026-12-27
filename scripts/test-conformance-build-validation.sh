@@ -9,6 +9,7 @@ backup_root="$(mktemp -d)"
 replacement="$(mktemp)"
 log="$(mktemp)"
 negative_target="$(mktemp -d)"
+release_table="$(mktemp -d)"
 auxiliary_source="fixtures/conformance/inputs/artifact-integrity/auxiliary-control.pcw2"
 
 restore_fixture() {
@@ -16,7 +17,7 @@ restore_fixture() {
   cp -- "${backup_root}/provider.json" "${provider}"
   cp -- "${backup_root}/BLAKE3SUMS" "${blake_inventory}"
   cp -- "${backup_root}/SHA256SUMS" "${sha_inventory}"
-  rm -rf -- "${backup_root}" "${negative_target}"
+  rm -rf -- "${backup_root}" "${negative_target}" "${release_table}"
   rm -f -- "${replacement}" "${log}" "${auxiliary_source}"
 }
 trap restore_fixture EXIT
@@ -25,6 +26,43 @@ cp -- "${profile}" "${backup_root}/profile.json"
 cp -- "${provider}" "${backup_root}/provider.json"
 cp -- "${blake_inventory}" "${backup_root}/BLAKE3SUMS"
 cp -- "${sha_inventory}" "${backup_root}/SHA256SUMS"
+
+# The release table input, checked while the fixtures are unchanged. A test
+# writes a throwaway valid table, a second test compares the compiled table with
+# it, and editing one input file afterwards fails the next build.
+compiled_table_test="bundle_contract::tests::the_compiled_release_table_is_the_build_input"
+check_release_table() {
+  PIGLOROS_RELEASE_TABLE_DIR="${release_table}" \
+    cargo test --locked -p pos-conformance --lib -- --color never --exact "${compiled_table_test}" \
+    >"${log}" 2>&1
+}
+
+PIGLOROS_TEST_RELEASE_TABLE_OUT="${release_table}" \
+  cargo test --locked -p pos-conformance --test release_table_public \
+  a_valid_table_returns_the_exact_bytes_per_row
+if ! check_release_table; then
+  echo "pos-conformance did not compile in a valid release table" >&2
+  cat "${log}" >&2
+  exit 1
+fi
+# A filter that matches no test also succeeds.
+grep -Fq "test ${compiled_table_test} ... ok" "${log}" || {
+  echo "the compiled release table test did not run" >&2
+  cat "${log}" >&2
+  exit 1
+}
+sed -i 's/"signing_root_version":1/"signing_root_version":2/' \
+  "${release_table}/live-local-v1.local.md"
+if check_release_table; then
+  echo "pos-conformance build accepted a release table with another signing root version" >&2
+  exit 1
+fi
+grep -Fq "the signing key ID or root version is not allowed" "${log}" || {
+  echo "pos-conformance build rejected the broken release table for the wrong reason" >&2
+  cat "${log}" >&2
+  exit 1
+}
+
 jq '.fixtures[0].claim_layer = "replay-conformance"' "${profile}" >"${replacement}"
 mv -- "${replacement}" "${profile}"
 
@@ -175,4 +213,4 @@ cmp -- "$(dirname "${embedded_catalog}")/aux/0.bin" "${auxiliary_source}" || {
   exit 1
 }
 
-echo "pos-conformance build rejected invalid claim, support-role, downgrade-headroom, and auxiliary inputs"
+echo "pos-conformance build rejected invalid claim, support-role, downgrade-headroom, auxiliary, and release table inputs"
