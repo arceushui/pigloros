@@ -413,6 +413,31 @@ mod tests {
     }
 
     #[test]
+    fn erasing_a_subject_clears_its_request_digests_only() {
+        let mut revisions = MemoryGatewayRevisionsV1::default();
+        let (subject, other) = (EntityId::new(), EntityId::new());
+        for (resource, owner) in [(1, subject), (2, other)] {
+            let admitted = revisions.admit(
+                identity(resource),
+                &draft(resource, resource, owner),
+                binding(),
+                Ok(()),
+            );
+            assert!(admitted.is_ok());
+        }
+        assert_eq!(revisions.erase_subject(subject), 1);
+        assert_eq!(revisions.erase_subject(subject), 0);
+        let kept = |request| {
+            revisions
+                .requests
+                .get(&identity(request))
+                .map(|(_, digest)| *digest)
+        };
+        assert_eq!(kept(1), Some(ERASED_GATEWAY_REVISION_REQUEST_DIGEST));
+        assert_eq!(kept(2), Some([3; 32]));
+    }
+
+    #[test]
     fn erasure_keeps_no_content_derived_bytes() {
         let mut store = MemoryStore::new();
         let mut revisions = MemoryGatewayRevisionsV1::default();
