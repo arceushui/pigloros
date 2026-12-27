@@ -87,6 +87,7 @@ REEXPORTS = (
     ("pos-runtime", "pub use community_plugin_host as plugins;\n"),
     ("pos-runtime", "pub use {community_plugin_host, driver::Driver};\n"),
     ("pos-runtime", "pub use crate::{driver::Driver, community_plugin_host::{load as start}};\n"),
+    ("pos-runtime", "use community_plugin_host as hidden;\npub use hidden as plugins;\n"),
     ("pos-store", "pub use community::{Owner, Store};\n"),
     ("pos-store", "pub use community as owners;\n"),
     ("pos-store", "pub use self::{sqlite::SqliteStore, community};\n"),
@@ -133,8 +134,8 @@ def main() -> None:
         "non-test code pulled in from the test directory",
     )
     for root, code in REEXPORTS:
-        rejects({**TREE, f"crates/{root}/src/lib.rs": code}, "re-exports", code)
-    unrelated = "pub use community_pin::X;\nuse community::Y;\n"
+        rejects({**TREE, f"crates/{root}/src/lib.rs": code}, "crate-root `use`", code)
+    unrelated = "pub use community_pin::X;\n"
     for root in ("pos-runtime", "pos-store"):
         other = run({**TREE, f"crates/{root}/src/lib.rs": unrelated})
         assert other.returncode == 0, (root, other.stderr)

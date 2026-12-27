@@ -820,6 +820,26 @@ def load(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def summarize_files(options: argparse.Namespace) -> int:
+    """Summarize or judge the record files, refusing a file of any other shape."""
+    try:
+        records = [load(path) for path in options.records]
+        if options.ceilings is None:
+            print(json.dumps(summarize(records), indent=2))
+            return 0
+        ceilings = load(options.ceilings)
+        judged = sorted({record["row"] for record in records})
+        missing = [str(row) for row in ROWS if row not in judged]
+        print(f"judged rows: {', '.join(map(str, judged))}")
+        if missing:
+            print(f"MISSING rows, not judged: {', '.join(missing)}")
+        summarize(records, ceilings)
+        print(f"the judged rows pass; binary_sha256 {records[0]['identity']['binary_sha256']}")
+        return 0
+    except (KeyError, TypeError, AttributeError, ValueError) as error:
+        raise RunFailed(f"not a record or ceilings file of this tool: {error!r}") from error
+
+
 def main(arguments: list[str], host: Host | None = None) -> int:
     options = parse_arguments(arguments)
     try:
@@ -834,19 +854,7 @@ def main(arguments: list[str], host: Host | None = None) -> int:
             )
             print(f"row {record['row']}: {record['status']} {record['failure'] or ''}".rstrip())
             return 0 if record["status"] == "passed" else 1
-        records = [load(path) for path in options.records]
-        if options.ceilings is None:
-            print(json.dumps(summarize(records), indent=2))
-            return 0
-        ceilings = load(options.ceilings)
-        judged = sorted({record["row"] for record in records})
-        missing = [str(row) for row in ROWS if row not in judged]
-        print(f"judged rows: {', '.join(map(str, judged))}")
-        if missing:
-            print(f"MISSING rows, not judged: {', '.join(missing)}")
-        summarize(records, ceilings)
-        print(f"the judged rows pass; binary_sha256 {records[0]['identity']['binary_sha256']}")
-        return 0
+        return summarize_files(options)
     except Refused as error:
         print(f"refused: {error}", file=sys.stderr)
         return 2

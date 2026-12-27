@@ -8,8 +8,8 @@ The `host_calls` budget of the Gateway release rows is not counted; it rests on 
   `pos-plugin-host`;
 - non-test Gateway code uses nothing from `pos_runtime::community_plugin_host` except `cbor`,
   and nothing from `pos_store::community`;
-- no `pub use` statement in the `lib.rs` of `pos-runtime` or `pos-store` names either module,
-  whether as a path, inside a brace group or under another name.
+- no `use` statement in the `lib.rs` of `pos-runtime` or `pos-store` names either module, so
+  the crate root cannot export one under another path or name.
 
 Stated limits: the graph is read from the manifests of path dependencies, and the source
 rules are textual. They do not follow a re-export made in any other file, a type alias or a
@@ -32,7 +32,7 @@ from check_authority_trust_root_seal import (
     _test_files,
     _without_tests,
 )
-from check_counterfactual_adapter_seal import PUBLIC_USE, _deployable_tables
+from check_counterfactual_adapter_seal import _deployable_tables
 
 GATEWAY = "apps/piglor-gateway"
 FORBIDDEN_PACKAGES = frozenset({"pos-plugin-supervisor", "pos-plugin-host"})
@@ -130,8 +130,8 @@ def source_violations(root: Path) -> list[str]:
             found.extend(_uses(path.relative_to(base).as_posix(), _without_tests(code)))
     for name in CRATE_ROOTS:
         code = _scan((base / name).read_text(encoding="utf-8"))[1]
-        if any(COMMUNITY_MODULE.search(statement) for statement in PUBLIC_USE.findall(code)):
-            found.append(f"{name}: re-exports a community module at the crate root")
+        if any(COMMUNITY_MODULE.search(statement) for statement in USE_STATEMENT.findall(code)):
+            found.append(f"{name}: names a community module in a crate-root `use`")
     return sorted(found)
 
 
