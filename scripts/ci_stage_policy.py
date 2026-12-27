@@ -102,6 +102,8 @@ STANDARD_JOBS = (
 )
 STANDARD_STAGE_NEEDS = [*CORE_STAGE_NEEDS, "codeql", *STANDARD_JOBS]
 MAIN_REPORT_NEEDS = [*STANDARD_STAGE_NEEDS, "cargo-crap"]
+# The ASan shards run the archive build's output and use no other standard job.
+ASAN_NEEDS = [*CORE_STAGE_NEEDS, "asan-build"]
 
 STAGE_NEEDS = {
     "preflight": PREFLIGHT_STAGE_NEEDS,
@@ -171,9 +173,9 @@ CODEQL_IF = _condition(
     f"({TESTED} || (({CORE_PASSED}) || {RUST_SCOPE} == 'false'))",
 )
 MUTATION_IF = _condition(
-    STANDARD_PASSED, "github.event_name == 'pull_request'", f"{RUST_SCOPE} == 'true'"
+    CORE_PASSED, "github.event_name == 'pull_request'", f"{RUST_SCOPE} == 'true'"
 )
-ASAN_IF = _condition(STANDARD_PASSED, "needs.asan-build.result == 'success'", IN_RUST_SCOPE)
+ASAN_IF = _condition(CORE_PASSED, "needs.asan-build.result == 'success'", IN_RUST_SCOPE)
 # The queue never runs the main reports, so a tested push runs them.
 MAIN_REPORT_IF = _condition(
     "github.event_name != 'pull_request'",
@@ -210,8 +212,8 @@ STAGE_CONSUMERS = {
     "materialize-conformance-bundles": ("core", CORE_STAGE_NEEDS, MATERIALIZE_IF),
     "docker-build": ("core", CORE_STAGE_NEEDS, DOCKER_BUILD_IF),
     "codeql": ("core", CORE_STAGE_NEEDS, CODEQL_IF),
-    "mutation-checks": ("standard", STANDARD_STAGE_NEEDS, MUTATION_IF),
-    "asan": ("standard", STANDARD_STAGE_NEEDS, ASAN_IF),
+    "mutation-checks": ("core", CORE_STAGE_NEEDS, MUTATION_IF),
+    "asan": ("core", ASAN_NEEDS, ASAN_IF),
     "modules-structure": ("standard", MAIN_REPORT_NEEDS, MAIN_REPORT_IF),
     "depgraph": ("standard", MAIN_REPORT_NEEDS, MAIN_REPORT_IF),
 }

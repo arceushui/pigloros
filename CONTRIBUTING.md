@@ -235,22 +235,24 @@ cargo-crap baseline only for a commit that has none.
 ## Required CI sequence
 
 CI is deliberately staged. A broken pull request receives useful feedback
-before it can occupy the expensive runners, and the main staged workflow uses
-no more than eight heavy runners at once.
+before it can occupy the expensive runners. The normal checks, the mutation
+shards and the ASan shards each have their own limit on concurrent runners.
 
 ```mermaid
 flowchart TD
     S["ci_change_scope"] --> P["Fast preflight"]
     P --> C["Core: at most eight runners"]
     C --> R["cargo-crap"]
-    R --> N["Normal checks: at most eight runners"]
-    N --> M["Mutation: up to sixteen shards on at most eight shard runners, plus the baseline"]
-    M --> A["ASan: seven shards"]
-    A --> G["ci-gate"]
+    C --> N["Normal checks: at most eight runners, one of them the ASan archive build"]
+    C --> B["ASan archive build"]
+    C --> M["Mutation: up to sixteen shards on at most eight shard runners, plus the baseline"]
+    B --> A["ASan: seven shards on at most five runners"]
+    R --> G["ci-gate"]
+    N --> G
+    M --> G
+    A --> G
     P -. "failure" .-> X["Stop downstream work"]
     C -. "failure" .-> X
-    N -. "failure" .-> X
-    M -. "failure" .-> X
 ```
 
 ### Stage 1: fast preflight
@@ -379,23 +381,26 @@ flowchart TD
     OW["owner-bridge-windows (native LCOV)"] --> CR
     CR --> CI["ci-gate"]
     W --> BP["browser parity"]
-    D --> G["standard pass rule"]
-    E --> G
-    B --> G
-    P --> G
-    X --> G
-    Q --> G
-    BP --> G
-    AB --> G
+    D --> CI
+    E --> CI
+    B --> CI
+    P --> CI
+    X --> CI
+    Q --> CI
+    BP --> CI
+    AB --> AS["ASan shards"]
+    AS --> CI
 ```
 
 `modules-structure` and `depgraph` are reporting-only jobs. They run after a
 successful normal stage and `cargo-crap` on `main`, not on pull requests.
 
-### Stages 4 and 5: mutation and ASan
+### Mutation and ASan
 
-Mutation and the ASan shards begin once the complete standard set passes (the
-standard pass rule) and run beside each other; `ci-gate` requires both.
+Mutation begins once the complete core set passes; the ASan shards begin once
+the core set and `asan-build` pass. Neither lane uses the output of any other
+normal check, so another normal check that fails does not stop them, but
+`ci-gate` requires every normal check, mutation and ASan.
 Mutation is changed-line scoped. A `mutation-plan` job lists the diff's mutants
 without building, cuts each package's mutants into equal slices and spreads
 them over at most sixteen shards, counting each run's build and baseline as six
@@ -426,7 +431,7 @@ run.
 
 ```mermaid
 flowchart TD
-    G["standard pass rule"] --> R{"Mutation-relevant PR?"}
+    G["core pass rule"] --> R{"Mutation-relevant PR?"}
     R -->|"no"| S["Successful skip"]
     R -->|"yes"| B["Full same-nightly mutation baseline, two parts"]
     R -->|"yes"| C["Deliberately weakened-test canary"]
@@ -445,7 +450,7 @@ ASan tests run beside mutation. Their instrumented build runs on one of the eigh
 normal-stage runners: `asan-build` compiles the selected test targets once
 with `cargo nextest archive` and uploads three archives: two that split the
 tests outside `pos-conformance` by package, one for each remainder shard, and
-a filtered `pos-conformance` archive. The standard pass rule and `ci-gate` both
+a filtered `pos-conformance` archive. The ASan shards and `ci-gate` both
 require it. It compiles crates four at a time while
 `scripts/asan/serial-link.sh` admits one link at a time. Each remainder shard
 downloads its own archive; five conformance shards download the filtered
@@ -467,7 +472,7 @@ nextest, so LeakSanitizer checks each test on its own exit.
 
 ```mermaid
 flowchart LR
-    M["standard set passed"] --> J{"Both succeeded"}
+    M["core set passed"] --> J{"Both succeeded"}
     B["asan-build archive"] --> J
     J --> P1["bundle-public 1/2"]
     J --> P2["bundle-public 2/2"]
