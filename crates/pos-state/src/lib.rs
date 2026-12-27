@@ -52,10 +52,11 @@ pub use candidate::{
     MAX_STAGED_CONSUMERS_V1, MAX_STAGED_ENTITIES_PER_CONSUMER_V1, MAX_STAGED_OUTPUT_BYTES_V1,
 };
 pub use projection_page::{
-    fold_projection_page_v1, projection_provenance_digest_v1, ProjectedEventV1, ProjectionEntryV1,
-    ProjectionFoldErrorV1, ProjectionFoldV1, ProjectionPageLimitV1, ProjectionPageV1,
-    MAX_PROJECTION_PAGE_ENTRIES_V1, PROJECTION_PROVENANCE_DIGEST_DOMAIN_V1,
-    PROJECTION_STATE_DIGEST_DOMAIN_V1,
+    fold_projection_page_v1, projection_provenance_digest_v1, projection_withheld_state_digest_v1,
+    ProjectedEventV1, ProjectionEntryV1, ProjectionFoldErrorV1, ProjectionFoldV1,
+    ProjectionPageLimitV1, ProjectionPageV1, MAX_PROJECTION_PAGE_ENTRIES_V1,
+    PROJECTION_PROVENANCE_DIGEST_DOMAIN_V1, PROJECTION_STATE_DIGEST_DOMAIN_V1,
+    PROJECTION_WITHHELD_STATE_DIGEST_DOMAIN_V1,
 };
 pub use staged::{InstallErrorV1, RevokedSubjectsV1, StagedProjectionV1};
 

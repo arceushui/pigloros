@@ -26,7 +26,9 @@ use axum::{
     Json,
 };
 use pos_core::{ArtifactRedactionStateV1, EventId, GatewayModeBindingRecordV1};
-use pos_runtime::{ExportIncludeV1, SubjectExportClassV1, SubjectExportLifecycleV1};
+use pos_runtime::{
+    export_class_name_v1, ExportIncludeV1, SubjectExportClassV1, SubjectExportLifecycleV1,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -72,6 +74,7 @@ const MALFORMED_BODY: &str = "the body is not a subject export request";
 enum WireClassV1 {
     Events,
     Revisions,
+    Ensemble,
 }
 
 /// The body of `createExport`.
@@ -86,12 +89,17 @@ struct CreateExportBodyV1 {
     external_copy_acknowledged: bool,
 }
 
-/// The included classes of `classes`: one or both, each once.
+/// The included classes of `classes`: at least one, each once.
 fn export_include(classes: &[WireClassV1]) -> Option<ExportIncludeV1> {
     let events = classes.contains(&WireClassV1::Events);
     let revisions = classes.contains(&WireClassV1::Revisions);
-    let distinct = usize::from(events) + usize::from(revisions) == classes.len();
-    (distinct && !classes.is_empty()).then_some(ExportIncludeV1 { events, revisions })
+    let ensemble = classes.contains(&WireClassV1::Ensemble);
+    let named = usize::from(events) + usize::from(revisions) + usize::from(ensemble);
+    (named == classes.len() && !classes.is_empty()).then_some(ExportIncludeV1 {
+        events,
+        revisions,
+        ensemble,
+    })
 }
 
 /// Whether `version` names a `schema_version` other than 1: any JSON number
@@ -158,15 +166,6 @@ fn export_receipt_json(receipt: &SubjectExportReceiptV1) -> Value {
     })
 }
 
-/// The wire name of a member class.
-const fn export_class_name(class: SubjectExportClassV1) -> &'static str {
-    match class {
-        SubjectExportClassV1::ReproManifest => "repro-manifest",
-        SubjectExportClassV1::Events => "events",
-        SubjectExportClassV1::Revisions => "revisions",
-    }
-}
-
 /// The wire name of a member redaction state.
 const fn export_state_name(state: ArtifactRedactionStateV1) -> &'static str {
     match state {
@@ -204,7 +203,7 @@ fn export_produced_entry(record: &GatewayModeBindingRecordV1) -> Option<Value> {
 fn export_member_json(member: &SubjectExportMemberItemV1) -> Value {
     json!({
         "index": member.index,
-        "class": export_class_name(member.class),
+        "class": export_class_name_v1(member.class),
         "ref": export_digest_hex(member.member_ref),
         "media_type": MEMBER_MEDIA_TYPE,
         "digest": member.content.map(|content| export_digest_hex(content.digest)),
@@ -241,11 +240,15 @@ const fn export_withheld_reason(hidden: bool) -> &'static str {
 
 /// The classes the claim includes, by name.
 fn export_include_names(include: ExportIncludeV1) -> Vec<&'static str> {
-    [(include.events, "events"), (include.revisions, "revisions")]
-        .into_iter()
-        .filter(|(included, _)| *included)
-        .map(|(_, name)| name)
-        .collect()
+    [
+        (include.events, SubjectExportClassV1::Events),
+        (include.revisions, SubjectExportClassV1::Revisions),
+        (include.ensemble, SubjectExportClassV1::Ensemble),
+    ]
+    .into_iter()
+    .filter(|(included, _)| *included)
+    .map(|(_, class)| export_class_name_v1(class))
+    .collect()
 }
 
 /// The `e1.` continuation of `cursor` within the export `export_id`.

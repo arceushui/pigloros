@@ -22,6 +22,10 @@
 //!   a member by its index and build it alone, or the whole manifest for
 //!   index 0 (section 9).
 //!
+//! The counterfactual Timelines are no `events` members. When a request
+//! includes `ensemble`, the actor's results root is the last member, an
+//! `EXC1` record that discloses its request and result records.
+//!
 //! A member is never stored: its bytes are recomputed from the immutable
 //! Events up to the pinned head and from the current revision and freeze
 //! state (D6). Every inconsistency the store can show is the closed
@@ -43,16 +47,18 @@ use pos_core::{
     Kind, Seq, Timeline, TimelineId, TimelineMeta,
 };
 use pos_runtime::{
-    decode_export_claim_v1, encode_export_claim_v1, encode_export_events_member_v1,
-    encode_export_manifest_v1, encode_export_revision_member_v1, evaluate_export_manifest_v1,
-    export_claim_entity_v1, export_event_rows_v1, export_lifecycle_v1, export_manifest_digest_v1,
-    export_manifest_ref_v1, export_member_digest_v1, export_member_ref_v1,
+    decode_export_claim_v1, encode_export_claim_v1, encode_export_ensemble_member_v1,
+    encode_export_events_member_v1, encode_export_manifest_v1, encode_export_revision_member_v1,
+    evaluate_export_manifest_v1, export_claim_entity_v1, export_ensemble_rows_v1,
+    export_event_rows_v1, export_lifecycle_v1, export_manifest_digest_v1, export_manifest_ref_v1,
+    export_member_digest_v1, export_member_ref_v1, export_source_class_v1,
     subject_export_provenance_digest_v1, subject_export_request_digest_v1, ErasureExecutionHostV1,
     ErasureReadSenderV1, ExportClaimRevisionV1, ExportClaimTimelineV1, ExportClaimV1,
-    ExportDataSourceV1, ExportEvaluationV1, ExportEventRowV1, ExportEventsMemberV1,
-    ExportForkPointV1, ExportIncludeV1, ExportManifestRowV1, ExportManifestV1,
-    ExportMemberContentV1, ExportProvenanceInputV1, ExportReadBudgetV1, ExportReadErrorV1,
-    ExportRevisionMemberV1, ExportTimelineReadV1, SubjectExportClassV1, SubjectExportMemberFactV1,
+    ExportDataSourceV1, ExportEnsembleMemberV1, ExportEnsembleRowV1, ExportEvaluationV1,
+    ExportEventRowV1, ExportEventsMemberV1, ExportForkPointV1, ExportIncludeV1,
+    ExportManifestRowV1, ExportManifestV1, ExportMemberContentV1, ExportProvenanceInputV1,
+    ExportReadBudgetV1, ExportReadErrorV1, ExportRevisionMemberV1, ExportTimelineReadV1,
+    SubjectExportClassV1, SubjectExportErrorV1, SubjectExportMemberFactV1,
     EXPORT_READ_EVENT_OVERHEAD_V1, MAX_EXPORT_BYTES_V1, MAX_EXPORT_CLAIM_BYTES_V1,
     MAX_EXPORT_DATA_MEMBERS_V1, MAX_EXPORT_MODE_PROFILES_V1, MAX_EXPORT_READ_BYTES_V1,
     SUBJECT_EXPORT_REQUEST_EVENT_TYPE_V1,
@@ -60,6 +66,7 @@ use pos_runtime::{
 use tokio::sync::oneshot;
 
 use crate::{
+    host_timelines::actor_results_root,
     subject_export::{
         SubjectExportCursorV1, SubjectExportFailureV1, SubjectExportMemberItemV1,
         SubjectExportPageV1, SUBJECT_EXPORTS_TIMELINE_NAME,
@@ -68,10 +75,19 @@ use crate::{
 };
 
 use super::consent_read::{core_error, is_frozen, FencedReadErrorV1};
+#[cfg(target_os = "linux")]
+use super::counterfactual::{
+    claim_records::RESULT_EVENT_TYPE,
+    commit::CONTENT_EVENT_TYPE,
+    records::{EnsembleContentV1, ForkContentV1, MemberResultV1},
+    timelines::CounterfactualTimelinesV1,
+};
 use super::{
     await_command_result, host_error_to_core, CommandLifecycle, ExecutorState, ExecutorStore,
     StoreExecutor, StoreExecutorError, WorkerCommandV1,
 };
+#[cfg(target_os = "linux")]
+use std::sync::RwLock;
 
 /// The total bytes one scan of the `exports` Timeline reads (P23): at most
 /// 1,024 claims of at most 32 KiB.
@@ -199,8 +215,40 @@ pub(crate) struct ExportCommitV1 {
 pub(crate) struct ExportAdmissionV1 {
     pub(crate) limits: ExportLimitsV1,
     pub(crate) quota: Arc<Mutex<ExportQuotaV1>>,
-    /// The host Timelines, which no export includes.
+    pub(crate) excluded: ExportExcludedV1,
+}
+
+/// The Timelines that are no `events` member of any export.
+pub(crate) struct ExportExcludedV1 {
+    /// The host Timelines.
     pub(crate) host_roots: Vec<TimelineId>,
+    /// The counterfactual Timelines, read inside the commit command so that
+    /// a Fork created before it is left out.
+    #[cfg(target_os = "linux")]
+    pub(crate) counterfactual: Arc<RwLock<CounterfactualTimelinesV1>>,
+}
+
+impl ExportExcludedV1 {
+    /// The excluded Timelines of one export of `actor`, its results root
+    /// among them: that root is only ever the `ensemble` member.
+    fn export_excluded_timelines(&self, actor: EntityId) -> Vec<TimelineId> {
+        let mut excluded = self.host_roots.clone();
+        excluded.push(export_results_root(actor));
+        // No counterfactual Timeline is created without the executor.
+        #[cfg(target_os = "linux")]
+        excluded.extend(
+            self.counterfactual
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .timelines(),
+        );
+        excluded
+    }
+}
+
+/// The counterfactual results root of `actor`.
+pub(crate) fn export_results_root(actor: EntityId) -> TimelineId {
+    actor_results_root(actor.inner())
 }
 
 /// A committed export: its ID and its claim.
@@ -240,6 +288,32 @@ struct ExportCutTimelineV1 {
     local_head: u64,
     /// The metadata of a readable Timeline; `None` for one pinned unavailable.
     meta: Option<TimelineMeta>,
+}
+
+/// The pinned Timelines of a fresh cut, in member order: the `events` ones,
+/// then the revisions, then the results root of the `ensemble` member.
+struct ExportCutV1 {
+    events: Vec<ExportCutTimelineV1>,
+    ensemble: Option<ExportCutTimelineV1>,
+}
+
+impl ExportCutV1 {
+    /// The number of its Timeline members.
+    fn export_cut_len(&self) -> usize {
+        self.events.len() + usize::from(self.ensemble.is_some())
+    }
+
+    /// Each pinned Timeline with its member among `built`, which holds the
+    /// `events` members first and the `ensemble` member last.
+    fn export_cut_members<'a>(
+        &'a self,
+        built: &'a [BuiltExportMemberV1],
+    ) -> impl Iterator<Item = (&'a ExportCutTimelineV1, &'a BuiltExportMemberV1)> {
+        self.events
+            .iter()
+            .zip(built)
+            .chain(self.ensemble.iter().zip(built.last()))
+    }
 }
 
 /// One stored claim, as a read finds it.
@@ -446,8 +520,13 @@ const fn export_scan_bounds() -> EventReadBounds {
 
 /// Whether the store records the `exports` Timeline.
 fn export_timeline_recorded(host: &mut ErasureExecutionHostV1) -> ExportResult<bool> {
+    export_records(host, subject_exports_timeline())
+}
+
+/// Whether the store records the Timeline `timeline`.
+fn export_records(host: &mut ErasureExecutionHostV1, timeline: TimelineId) -> ExportResult<bool> {
     host.command_sender()
-        .and_then(|mut commands| commands.records_timeline(subject_exports_timeline()))
+        .and_then(|mut commands| commands.records_timeline(timeline))
         .map_err(SubjectExportFailureV1::from)
 }
 
@@ -483,7 +562,7 @@ fn is_export_claim(event: &Event) -> bool {
 /// The `EXQ1` of a claim Event; one that does not decode to its own bytes
 /// is the internal-failure arm.
 fn export_claim_of(event: &Event) -> ExportResult<ExportClaimV1> {
-    decode_export_claim_v1(event.payload.as_slice())
+    decode_export_claim_v1(event.payload.as_slice(), &export_results_root)
         .ok()
         .ok_or(SubjectExportFailureV1::Internal)
 }
@@ -560,7 +639,7 @@ fn build_export_claim(
 ) -> ExportResult<ExportClaimV1> {
     let limits = &admission.limits;
     let mut budget = export_budget(limits, now);
-    let pins = (admission.host_roots.as_slice(), &mut budget);
+    let pins = (&admission.excluded, &mut budget);
     let (cut, revisions) = export_pins(host, commit, pins, limits)?;
     let admitted = build_export_cut(host, commit.actor, (&cut, &revisions), &mut budget, limits)
         .and_then(|built| {
@@ -595,13 +674,94 @@ const fn export_claim_revision(member: &ExportRevisionMemberV1) -> ExportClaimRe
 fn export_pins(
     host: &mut ErasureExecutionHostV1,
     commit: &ExportCommitV1,
-    (host_roots, budget): (&[TimelineId], &mut ExportReadBudgetV1),
+    (excluded, budget): (&ExportExcludedV1, &mut ExportReadBudgetV1),
     limits: &ExportLimitsV1,
-) -> ExportResult<(Vec<ExportCutTimelineV1>, Vec<ExportRevisionMemberV1>)> {
-    export_cut(host, commit, host_roots, limits).and_then(|cut| {
-        export_revision_pins(host, commit, (cut.len(), budget), limits)
+) -> ExportResult<(ExportCutV1, Vec<ExportRevisionMemberV1>)> {
+    export_full_cut(host, commit, excluded, limits).and_then(|cut| {
+        export_revision_pins(host, commit, (cut.export_cut_len(), budget), limits)
             .map(|revisions| (cut, revisions))
     })
+}
+
+/// The `events` cut and the `ensemble` pin of `commit`, together within the
+/// member bound.
+fn export_full_cut(
+    host: &mut ErasureExecutionHostV1,
+    commit: &ExportCommitV1,
+    excluded: &ExportExcludedV1,
+    limits: &ExportLimitsV1,
+) -> ExportResult<ExportCutV1> {
+    let excluded = excluded.export_excluded_timelines(commit.actor);
+    export_cut(host, commit, &excluded, limits)
+        .and_then(|events| {
+            export_ensemble_pin(host, commit).map(|ensemble| ExportCutV1 { events, ensemble })
+        })
+        .and_then(|cut| export_bounded_cut(cut, limits))
+}
+
+/// `cut`, refused when its Timeline members pass the member bound.
+fn export_bounded_cut(cut: ExportCutV1, limits: &ExportLimitsV1) -> ExportResult<ExportCutV1> {
+    if cut.export_cut_len() > limits.data_members {
+        return Err(export_member_bound_failure(limits));
+    }
+    Ok(cut)
+}
+
+/// The admission refusal of more members than `limits.data_members`.
+fn export_member_bound_failure(limits: &ExportLimitsV1) -> SubjectExportFailureV1 {
+    SubjectExportFailureV1::Gateway(GatewayError::ExportBuildTooLarge {
+        maximum: subject_export_bound(limits.data_members),
+    })
+}
+
+/// The results root of `commit`'s actor, when `ensemble` is requested and the
+/// store records it. The scope of the store is not listed for it.
+fn export_ensemble_pin(
+    host: &mut ErasureExecutionHostV1,
+    commit: &ExportCommitV1,
+) -> ExportResult<Option<ExportCutTimelineV1>> {
+    if !commit.include.ensemble {
+        return Ok(None);
+    }
+    let root = export_results_root(commit.actor);
+    export_records(host, root)
+        .and_then(|recorded| recorded.then(|| export_root_entry(host, root)).transpose())
+}
+
+/// The cut entry of the recorded results root: unavailable when the fence
+/// refuses it or the store hides it.
+fn export_root_entry(
+    host: &mut ErasureExecutionHostV1,
+    root: TimelineId,
+) -> ExportResult<ExportCutTimelineV1> {
+    let found = host.read_fenced(|reads| reads.timeline(root));
+    if is_frozen(&found) {
+        return Ok(export_unavailable_entry(root));
+    }
+    found.map_err(SubjectExportFailureV1::from).map(|found| {
+        found.map_or_else(
+            || export_unavailable_entry(root),
+            |timeline| export_available_entry(root, timeline),
+        )
+    })
+}
+
+/// The cut entry of a Timeline that is not read.
+const fn export_unavailable_entry(id: TimelineId) -> ExportCutTimelineV1 {
+    ExportCutTimelineV1 {
+        id,
+        local_head: 0,
+        meta: None,
+    }
+}
+
+/// The cut entry of the readable Timeline `timeline`.
+fn export_available_entry(id: TimelineId, timeline: Timeline) -> ExportCutTimelineV1 {
+    ExportCutTimelineV1 {
+        id,
+        local_head: timeline.head.as_u64(),
+        meta: Some(timeline.meta),
+    }
 }
 
 /// The read totals and deadline of one build that starts at `now`.
@@ -617,14 +777,14 @@ fn export_budget(limits: &ExportLimitsV1, now: Instant) -> ExportReadBudgetV1 {
 fn export_cut(
     host: &mut ErasureExecutionHostV1,
     commit: &ExportCommitV1,
-    host_roots: &[TimelineId],
+    excluded: &[TimelineId],
     limits: &ExportLimitsV1,
 ) -> ExportResult<Vec<ExportCutTimelineV1>> {
     if !commit.include.events {
         return Ok(Vec::new());
     }
     host.read_fenced(|reads| {
-        reads.export_subject_timeline_scope(commit.actor, host_roots, limits.data_members)
+        reads.export_subject_timeline_scope(commit.actor, excluded, limits.data_members)
     })
     .map_err(SubjectExportFailureV1::from)
     .and_then(|rows| export_cut_entries(host, &rows, limits))
@@ -712,11 +872,7 @@ fn export_cut_entries(
     limits: &ExportLimitsV1,
 ) -> ExportResult<Vec<ExportCutTimelineV1>> {
     if rows.len() > limits.data_members {
-        return Err(SubjectExportFailureV1::Gateway(
-            GatewayError::ExportBuildTooLarge {
-                maximum: subject_export_bound(limits.data_members),
-            },
-        ));
+        return Err(export_member_bound_failure(limits));
     }
     rows.iter()
         .map(|row| export_cut_timeline(host, row))
@@ -756,21 +912,55 @@ fn subject_export_bound(count: usize) -> u64 {
 fn build_export_cut(
     host: &mut ErasureExecutionHostV1,
     actor: EntityId,
-    (cut, revisions): (&[ExportCutTimelineV1], &[ExportRevisionMemberV1]),
+    (cut, revisions): (&ExportCutV1, &[ExportRevisionMemberV1]),
     budget: &mut ExportReadBudgetV1,
     limits: &ExportLimitsV1,
 ) -> BuildResult<Vec<BuiltExportMemberV1>> {
     let mut total = 0;
     let members = cut
+        .events
         .iter()
         .map(|timeline| {
             build_cut_member(host, actor, timeline, budget, limits)
                 .and_then(|member| charge_export_member(&mut total, member, budget, limits))
         })
         .collect::<BuildResult<Vec<_>>>();
-    members.and_then(|members| {
-        build_revision_members(members, actor, revisions, (&mut total, &*budget), limits)
-    })
+    members
+        .and_then(|members| {
+            build_revision_members(members, actor, revisions, (&mut total, &*budget), limits)
+        })
+        .and_then(|members| {
+            build_ensemble_member(host, actor, (members, cut), (&mut total, budget), limits)
+        })
+}
+
+/// `members` followed by the `ensemble` member of `cut`, if it pins one,
+/// charged to `total`.
+fn build_ensemble_member(
+    host: &mut ErasureExecutionHostV1,
+    actor: EntityId,
+    (mut members, cut): (Vec<BuiltExportMemberV1>, &ExportCutV1),
+    (total, budget): (&mut usize, &mut ExportReadBudgetV1),
+    limits: &ExportLimitsV1,
+) -> BuildResult<Vec<BuiltExportMemberV1>> {
+    cut.ensemble
+        .iter()
+        .try_for_each(|root| {
+            build_cut_member(host, actor, root, budget, limits)
+                .map(|member| export_as_ensemble(member, root.id))
+                .and_then(|member| charge_export_member(total, member, budget, limits))
+                .map(|member| members.push(member))
+        })
+        .map(|()| members)
+}
+
+/// The member of the results root `root` as the `ensemble` member.
+const fn export_as_ensemble(
+    mut member: BuiltExportMemberV1,
+    root: TimelineId,
+) -> BuiltExportMemberV1 {
+    member.row.source = ExportDataSourceV1::Ensemble(root);
+    member
 }
 
 /// `members` followed by the members of the loaded `revisions`, each charged
@@ -854,7 +1044,7 @@ fn export_member_of_read(
     limits: &ExportLimitsV1,
 ) -> BuildResult<BuiltExportMemberV1> {
     match read {
-        Ok(read) => export_events_member(meta, actor, local_head, &read, limits),
+        Ok(read) => export_read_member(meta, actor, local_head, &read, limits),
         Err(ExportReadErrorV1::Host(ErasureHostErrorV1::AccessFrozen)) => {
             Ok(frozen_export_member(meta.id))
         }
@@ -919,6 +1109,115 @@ const fn unread_export_member(
     }
 }
 
+/// The member of `meta` from the Events `read` found: the results root of
+/// `actor` is its `ensemble` member, any other Timeline an `events` member.
+fn export_read_member(
+    meta: &TimelineMeta,
+    actor: EntityId,
+    local_head: u64,
+    read: &ExportTimelineReadV1,
+    limits: &ExportLimitsV1,
+) -> BuildResult<BuiltExportMemberV1> {
+    if meta.id == export_results_root(actor) {
+        export_ensemble_member(meta.id, actor, local_head, read, limits)
+    } else {
+        export_events_member(meta, actor, local_head, read, limits)
+    }
+}
+
+/// The `ensemble` member of the results root from the Events `read` found.
+fn export_ensemble_member(
+    root: TimelineId,
+    actor: EntityId,
+    local_head: u64,
+    read: &ExportTimelineReadV1,
+    limits: &ExportLimitsV1,
+) -> BuildResult<BuiltExportMemberV1> {
+    export_ensemble_rows_v1(&read.events, local_head, &export_disclosed_record)
+        .ok()
+        .ok_or(ExportBuildErrorV1::Internal)
+        .and_then(|rows| export_ensemble_rows_member(root, actor, rows, limits))
+}
+
+/// The disclosed form of a counterfactual record Event, `None` for an Event
+/// of any other type.
+///
+/// # Errors
+/// [`SubjectExportErrorV1::Corrupt`] for a record that does not decode.
+fn export_disclosed_record(event: &Event) -> Result<Option<Vec<u8>>, SubjectExportErrorV1> {
+    #[cfg(target_os = "linux")]
+    {
+        let payload = event.payload.as_slice();
+        match event.event_type.as_str() {
+            CONTENT_EVENT_TYPE => export_disclosed_content(payload).map(Some),
+            RESULT_EVENT_TYPE => MemberResultV1::from_payload(payload)
+                .map(|result| Some(result.disclosed_bytes()))
+                .map_err(|_| SubjectExportErrorV1::Corrupt),
+            _ => Ok(None),
+        }
+    }
+    // No record is disclosed without the executor's record types.
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = event;
+        Ok(None)
+    }
+}
+
+/// The disclosed form of a Fork or Ensemble request content record.
+#[cfg(target_os = "linux")]
+fn export_disclosed_content(payload: &[u8]) -> Result<Vec<u8>, SubjectExportErrorV1> {
+    ForkContentV1::from_payload(payload)
+        .map(|content| content.disclosed_bytes())
+        .or_else(|_| {
+            EnsembleContentV1::from_payload(payload).map(|content| content.disclosed_bytes())
+        })
+        .map_err(|_| SubjectExportErrorV1::Corrupt)
+}
+
+/// The `ensemble` member holding `rows`.
+///
+/// An encoder refusal is the member's size: `EXC1` refuses only a member over
+/// 8 MiB, because no disclosed row the export computes is subject-controlled.
+fn export_ensemble_rows_member(
+    root: TimelineId,
+    actor: EntityId,
+    rows: Vec<ExportEnsembleRowV1>,
+    limits: &ExportLimitsV1,
+) -> BuildResult<BuiltExportMemberV1> {
+    let withheld = rows
+        .iter()
+        .any(|row| matches!(row, ExportEnsembleRowV1::Withheld(_)));
+    let member = ExportEnsembleMemberV1 {
+        timeline_id: root,
+        rows,
+    };
+    let too_large = export_bytes_too_large(limits);
+    encode_export_ensemble_member_v1(&member, actor)
+        .ok()
+        .ok_or(too_large)
+        .map(|bytes| {
+            let source = ExportDataSourceV1::Ensemble(root);
+            export_built_member(source, export_readable_fact(withheld), bytes, None)
+        })
+}
+
+/// The fact of a readable Timeline member, by whether it withholds a row.
+const fn export_readable_fact(withheld: bool) -> SubjectExportMemberFactV1 {
+    if withheld {
+        SubjectExportMemberFactV1::TimelineWithheld
+    } else {
+        SubjectExportMemberFactV1::TimelineReadable
+    }
+}
+
+/// The build refusal of a member past `export_bytes`.
+fn export_bytes_too_large(limits: &ExportLimitsV1) -> ExportBuildErrorV1 {
+    ExportBuildErrorV1::TooLarge {
+        maximum: subject_export_bound(limits.bytes),
+    }
+}
+
 /// The member of `meta` from the Events `read` found.
 ///
 /// An encoder refusal is the member's size: `EXE2` refuses only a member
@@ -955,14 +1254,8 @@ fn export_rows_member(
         }),
         rows,
     };
-    let fact = if withheld {
-        SubjectExportMemberFactV1::TimelineWithheld
-    } else {
-        SubjectExportMemberFactV1::TimelineReadable
-    };
-    let too_large = ExportBuildErrorV1::TooLarge {
-        maximum: subject_export_bound(limits.bytes),
-    };
+    let fact = export_readable_fact(withheld);
+    let too_large = export_bytes_too_large(limits);
     encode_export_events_member_v1(&member, actor)
         .ok()
         .ok_or(too_large)
@@ -998,15 +1291,14 @@ fn export_built_member(
 /// frozen or hidden member contribute nothing (C20).
 fn export_produced_under_epochs(
     host: &mut ErasureExecutionHostV1,
-    cut: &[ExportCutTimelineV1],
+    cut: &ExportCutV1,
     built: &[BuiltExportMemberV1],
     budget: &ExportReadBudgetV1,
     limits: &ExportLimitsV1,
 ) -> BuildResult<Vec<NonZeroU64>> {
     let mut epochs = BTreeSet::new();
     let binding: &dyn GatewayModeBindingPortV1 = host.gateway_mode_binding();
-    cut.iter()
-        .zip(built)
+    cut.export_cut_members(built)
         .filter(|(_, member)| member.row.content.is_some())
         .try_for_each(|(timeline, _)| {
             export_timeline_epochs(
@@ -1086,17 +1378,68 @@ fn export_binding_digest(binding: &dyn GatewayModeBindingPortV1) -> ExportResult
 /// The `EXQ1` field 9 of a built cut: each Timeline, its head and whether
 /// it was readable at creation (P19).
 fn export_claim_timelines(
-    cut: &[ExportCutTimelineV1],
+    cut: &ExportCutV1,
     built: &[BuiltExportMemberV1],
 ) -> Vec<ExportClaimTimelineV1> {
-    cut.iter()
-        .zip(built)
+    let mut pinned: Vec<ExportClaimTimelineV1> = cut
+        .export_cut_members(built)
         .map(|(timeline, member)| ExportClaimTimelineV1 {
             timeline_id: timeline.id,
             local_head: timeline.local_head,
             available_at_creation: member.row.content.is_some(),
         })
-        .collect()
+        .collect();
+    pinned.sort_by_key(|timeline| timeline.timeline_id);
+    pinned
+}
+
+/// The pinned results root of `claim`, its `ensemble` member.
+fn export_pinned_root(claim: &ExportClaimV1) -> Option<&ExportClaimTimelineV1> {
+    let root = export_results_root(claim.actor_entity_id);
+    claim
+        .timelines
+        .iter()
+        .find(|pinned| pinned.timeline_id == root)
+}
+
+/// The pinned Timelines of the `events` members of `claim`, in member order.
+fn export_pinned_events(claim: &ExportClaimV1) -> impl Iterator<Item = &ExportClaimTimelineV1> {
+    let root = export_results_root(claim.actor_entity_id);
+    claim
+        .timelines
+        .iter()
+        .filter(move |pinned| pinned.timeline_id != root)
+}
+
+/// Whether each data member of `claim` was available at creation, in member
+/// order.
+fn export_availability(claim: &ExportClaimV1) -> impl Iterator<Item = bool> + '_ {
+    export_pinned_events(claim)
+        .map(|pinned| pinned.available_at_creation)
+        .chain(
+            claim
+                .revisions
+                .iter()
+                .map(|pinned| pinned.available_at_creation),
+        )
+        .chain(
+            export_pinned_root(claim)
+                .into_iter()
+                .map(|pinned| pinned.available_at_creation),
+        )
+}
+
+/// The `ensemble` member of the pinned results root, rebuilt as any pinned
+/// Timeline is.
+fn pinned_ensemble_member(
+    host: &mut ErasureExecutionHostV1,
+    actor: EntityId,
+    pinned: &ExportClaimTimelineV1,
+    budget: &mut ExportReadBudgetV1,
+    limits: &ExportLimitsV1,
+) -> BuildResult<BuiltExportMemberV1> {
+    pinned_timeline_member(host, actor, pinned, budget, limits)
+        .map(|member| export_as_ensemble(member, pinned.timeline_id))
 }
 
 /// The build error of a refused fenced read.
@@ -1171,7 +1514,7 @@ fn append_export_claim(
     commit: &ExportCommitV1,
     claim: &ExportClaimV1,
 ) -> ExportResult<Event> {
-    encode_export_claim_v1(claim)
+    encode_export_claim_v1(claim, &export_results_root)
         .ok()
         .ok_or(SubjectExportFailureV1::Internal)
         .and_then(|payload| open_subject_exports_timeline(host, recorded).map(|()| payload))
@@ -1359,9 +1702,7 @@ fn rebuild_export_members(
 ) -> BuildResult<Vec<BuiltExportMemberV1>> {
     let actor = claim.actor_entity_id;
     let mut total = 0;
-    let members = claim
-        .timelines
-        .iter()
+    let members = export_pinned_events(claim)
         .map(|pinned| {
             pinned_timeline_member(host, actor, pinned, budget, limits)
                 .and_then(|member| charge_export_member(&mut total, member, budget, limits))
@@ -1375,9 +1716,32 @@ fn rebuild_export_members(
             .map(|pinned| pinned_revision(port, actor, *pinned, budget, limits))
             .collect::<BuildResult<Vec<_>>>()
     });
-    revisions.and_then(|revisions| {
-        build_revision_members(members, actor, &revisions, (&mut total, &*budget), limits)
-    })
+    revisions
+        .and_then(|revisions| {
+            build_revision_members(members, actor, &revisions, (&mut total, &*budget), limits)
+        })
+        .and_then(|members| {
+            rebuild_ensemble_member(host, claim, members, (&mut total, budget), limits)
+        })
+}
+
+/// `members` followed by the `ensemble` member of `claim`, if it pins one,
+/// charged to `total`.
+fn rebuild_ensemble_member(
+    host: &mut ErasureExecutionHostV1,
+    claim: &ExportClaimV1,
+    mut members: Vec<BuiltExportMemberV1>,
+    (total, budget): (&mut usize, &mut ExportReadBudgetV1),
+    limits: &ExportLimitsV1,
+) -> BuildResult<Vec<BuiltExportMemberV1>> {
+    export_pinned_root(claim)
+        .into_iter()
+        .try_for_each(|pinned| {
+            pinned_ensemble_member(host, claim.actor_entity_id, pinned, budget, limits)
+                .and_then(|member| charge_export_member(total, member, budget, limits))
+                .map(|member| members.push(member))
+        })
+        .map(|()| members)
 }
 
 /// One pinned Timeline, from what the store answers for it now: a freeze
@@ -1552,23 +1916,39 @@ fn export_data_member_bytes(
     let mut total = 0;
     let index = usize::try_from(data_index).unwrap_or(usize::MAX);
     let actor = claim.actor_entity_id;
-    let built = match claim.timelines.get(index) {
-        Some(pinned) => pinned_timeline_member(host, actor, pinned, &mut budget, limits),
-        None => index
-            .checked_sub(claim.timelines.len())
-            .and_then(|index| claim.revisions.get(index))
-            .ok_or(ExportBuildErrorV1::Internal)
-            .and_then(|pinned| {
-                read_revisions(host, |port| {
-                    pinned_revision(port, actor, *pinned, &mut budget, limits)
-                })
-            })
-            .and_then(|member| built_revision_member(actor, &member)),
+    let events: Vec<&ExportClaimTimelineV1> = export_pinned_events(claim).collect();
+    let built = if let Some(pinned) = events.get(index) {
+        pinned_timeline_member(host, actor, pinned, &mut budget, limits)
+    } else {
+        let index = index.saturating_sub(events.len());
+        export_later_member(host, claim, index, &mut budget, limits)
     };
     built
         .and_then(|member| charge_export_member(&mut total, member, &budget, limits))
         .map_err(|error| export_rebuild_failure(error, limits))
         .and_then(export_served_bytes)
+}
+
+/// The member `index` places after the `events` members of `claim`: a
+/// revision, or the `ensemble` member after the last one.
+fn export_later_member(
+    host: &mut ErasureExecutionHostV1,
+    claim: &ExportClaimV1,
+    index: usize,
+    budget: &mut ExportReadBudgetV1,
+    limits: &ExportLimitsV1,
+) -> BuildResult<BuiltExportMemberV1> {
+    let actor = claim.actor_entity_id;
+    match claim.revisions.get(index) {
+        Some(pinned) => read_revisions(host, |port| {
+            pinned_revision(port, actor, *pinned, budget, limits)
+        })
+        .and_then(|member| built_revision_member(actor, &member)),
+        None => export_pinned_root(claim)
+            .filter(|_| index == claim.revisions.len())
+            .ok_or(ExportBuildErrorV1::Internal)
+            .and_then(|pinned| pinned_ensemble_member(host, actor, pinned, budget, limits)),
+    }
 }
 
 /// The bytes of a built member; one without bytes is refused by why.
@@ -1636,14 +2016,6 @@ fn export_claim_binding(
         })
 }
 
-/// The class of a data member.
-const fn export_item_class(source: ExportDataSourceV1) -> SubjectExportClassV1 {
-    match source {
-        ExportDataSourceV1::Timeline(_) => SubjectExportClassV1::Events,
-        ExportDataSourceV1::Revision(_) => SubjectExportClassV1::Revisions,
-    }
-}
-
 /// Every member item of a rebuilt export, in member order (P14, P35).
 fn export_member_items(
     export_id: EventId,
@@ -1662,7 +2034,7 @@ fn export_member_items(
         .zip(rebuilt.members.iter().zip(&rebuilt.evaluation.members))
         .map(|(index, (member, evaluated))| SubjectExportMemberItemV1 {
             index,
-            class: export_item_class(member.row.source),
+            class: export_source_class_v1(member.row.source),
             member_ref: export_member_ref_v1(member.row.source),
             content: member.row.content,
             state: evaluated.state,
@@ -1709,18 +2081,7 @@ fn export_page(
     let member_count = export_member_count(&stored.claim);
     let members = export_page_members(export_member_items(stored.export_id, rebuilt), start);
     let next_index = start + subject_export_bound(members.len());
-    let availability: Vec<(bool, SubjectExportMemberFactV1)> = stored
-        .claim
-        .timelines
-        .iter()
-        .map(|pinned| pinned.available_at_creation)
-        .chain(
-            stored
-                .claim
-                .revisions
-                .iter()
-                .map(|pinned| pinned.available_at_creation),
-        )
+    let availability: Vec<(bool, SubjectExportMemberFactV1)> = export_availability(&stored.claim)
         .zip(rebuilt.members.iter().map(|member| member.row.fact))
         .collect();
     let manifest = export_manifest_content(&rebuilt.manifest_bytes);
