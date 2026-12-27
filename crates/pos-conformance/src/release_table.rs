@@ -367,14 +367,24 @@ fn draft_declaration(profile: &ExecutionProfileV1) -> Value {
     })
 }
 
+#[derive(Deserialize)]
+struct DraftAuthority {
+    execution_profiles: Vec<Value>,
+    replay_execution_profiles: Vec<Value>,
+}
+
+/// Whether the record is a Draft profile, or the declaration cannot be read.
 fn is_draft(profile: &ExecutionProfileV1) -> bool {
-    let authority: Value = serde_json::from_str(DRAFT_AUTHORITY).unwrap_or_default();
     let declaration = draft_declaration(profile);
-    ["execution_profiles", "replay_execution_profiles"]
-        .iter()
-        .filter_map(|list| authority.get(list).and_then(Value::as_array))
-        .flatten()
-        .any(|declared| *declared == declaration)
+    serde_json::from_str::<DraftAuthority>(DRAFT_AUTHORITY)
+        .ok()
+        .is_none_or(|authority| {
+            authority
+                .execution_profiles
+                .iter()
+                .chain(&authority.replay_execution_profiles)
+                .any(|declared| *declared == declaration)
+        })
 }
 
 /// Check one record on its own: not a Draft profile, and no budget above its cap.
