@@ -208,7 +208,7 @@ async fn assert_erasure_projection(served: &Served, actor: EntityId) -> TestResu
     // Only a Gateway with resident keys says whether a deletion is final.
     assert!(last.get("deletion_final").is_none());
     assert_eq!(class_counts(&last, "gateway-revision")?, (1, 1));
-    assert_eq!(last["replay_claim"], "structural-only");
+    assert_eq!(last["replay_claim"], "unverifiable-artifacts-missing");
     Ok(())
 }
 
@@ -265,8 +265,8 @@ async fn assert_after_restart(
 /// actor's own Preference stays readable. The retry of each original
 /// create is `410 deleted` from the subject and `409 idempotency-conflict`
 /// from another actor. The class row is positive, the replay claim is
-/// weakened to `structural-only`, and a restarted Gateway still answers
-/// `410`.
+/// weakened to `unverifiable-artifacts-missing` by the destroyed person key,
+/// and a restarted Gateway still answers `410`.
 async fn a_served_erasure_tombstones_preferences_and_optionspecs_and_the_reads_answer_410(
     mode: ServeMode,
 ) -> TestResult {
@@ -993,7 +993,7 @@ fn assert_no_export_class(projection: &Value) -> TestResult {
 async fn erase_and_reread(served: &Served, actor: EntityId, before: &ExportSnapshot) -> TestResult {
     let last = erase_privately(served, actor, "private-subject-data").await?;
     assert_eq!(last["state"], "partial-failure");
-    assert_eq!(last["replay_claim"], "structural-only");
+    assert_eq!(last["replay_claim"], "unverifiable-artifacts-missing");
     assert_no_export_class(&last)?;
     assert_timeline_member_deleted(served, actor, &before.id).await?;
     let page = export_page(served, actor, &before.id).await?;
