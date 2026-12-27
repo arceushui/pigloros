@@ -273,9 +273,6 @@ mod tests {
         let parent = directory.path();
         let credentials = opened(&made(parent, "alone", &[PRINCIPAL])?)?;
         let absent = parent.join("absent").join("store.db").display().to_string();
-        let path = store_path(parent);
-        drop(SqliteStore::open(&path)?);
-        rusqlite::Connection::open(&path)?.execute("DROP TABLE erasure_store_identity", [])?;
         assert_eq!(
             credentials.composition(&absent).err(),
             Some(LocalErasureLoadErrorV1::StoreUnavailable)

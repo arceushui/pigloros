@@ -104,8 +104,11 @@ use crate::{
     LocalAuthenticationAdapter, OwnTracksOwnerKey,
 };
 
+// Public module reachability keeps the crate-only items of the consent run compatible with both
+// `unreachable_pub` and Clippy's `redundant_pub_crate` lint.
 #[cfg(target_os = "linux")]
-pub(crate) mod consents;
+#[doc(hidden)]
+pub mod consents;
 #[cfg(target_os = "linux")]
 pub use consents::{provision_local_principal_from_credentials, ProvisionOutcomeV1};
 
@@ -1736,9 +1739,7 @@ pub mod owner_seed {
     };
     use pos_store::sqlite::SqliteStore;
 
-    use crate::consent_read::fixtures::{
-        grant_payload_by, signer, Ledger, Signer, GATEWAY_WRITER, OWNER,
-    };
+    use crate::consent_read::fixtures::{grant_payload_by, signer, Ledger, Signer, GATEWAY_WRITER};
 
     pub(crate) type SeedResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -1863,11 +1864,12 @@ pub mod owner_seed {
 
     /// The documented grants as the owner of an installed owner store signs
     /// them.
+    #[cfg(target_os = "linux")]
     pub(crate) fn seed_owner_grants(
         path: &str,
         provision: &LocalPrincipalProvisionV1,
     ) -> io::Result<()> {
-        seed_documented(path, provision, OWNER)
+        seed_documented(path, provision, crate::consent_read::fixtures::OWNER)
     }
 
     /// The documented grants as the Gateway of an ordinary store signs them.

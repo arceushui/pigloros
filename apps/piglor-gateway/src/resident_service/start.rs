@@ -173,12 +173,10 @@ pub(super) fn open_waiting(
     open()
 }
 
-/// What there is of the key file, with its holder if it can be read. A file
-/// that another process holds is tried `tries` more times.
+/// What there is of the key file, with its holder if it can be read.
 pub(super) fn read_key_file(
     config: impl Fn() -> ResidentKeyConfigV1,
     credential_directory: &Path,
-    tries: u32,
 ) -> Result<(Option<ResidentKeyHolder>, ResidentFileStateV1), ResidentServeErrorV1> {
     if !config().key_file_there() {
         return Ok((None, ResidentFileStateV1::Missing));
@@ -186,7 +184,7 @@ pub(super) fn read_key_file(
     let file_key = served_file_key(credential_directory)
         .map_err(|_| ResidentServeErrorV1::Credential)?
         .ok_or(ResidentServeErrorV1::NoCredential)?;
-    let opened = open_waiting(&config, &file_key, tries);
+    let opened = open_waiting(&config, &file_key, BUSY_TRIES);
     match opened {
         Ok(holder) => {
             let state = ResidentFileStateV1::Read(holder.facts());
@@ -287,13 +285,11 @@ impl ResidentSourceV1 {
     }
 
     /// Read the key file, look at its second place and run the start check,
-    /// which writes nothing. A key file that another process holds is tried
-    /// `tries` more times. A host without a key file and with none noted has
+    /// which writes nothing. A host without a key file and with none noted has
     /// no resident keys.
     pub(crate) fn checked(
         &self,
         host: &mut ErasureExecutionHostV1,
-        tries: u32,
     ) -> Result<Option<CheckedStartV1>, ResidentServeErrorV1> {
         let config = || {
             key_config(
@@ -302,7 +298,7 @@ impl ResidentSourceV1 {
                 self.second_place.clone(),
             )
         };
-        let (mut holder, file) = read_key_file(config, &self.credential_directory, tries)?;
+        let (mut holder, file) = read_key_file(config, &self.credential_directory)?;
         let backup = matches!(&file, ResidentFileStateV1::Read(facts) if facts.backup);
         let answer = holder
             .as_mut()
@@ -335,7 +331,7 @@ impl ResidentSourceV1 {
         self,
         host: &mut ErasureExecutionHostV1,
     ) -> Result<Option<Arc<ResidentKeysV1>>, ResidentServeErrorV1> {
-        let Some(start) = self.checked(host, BUSY_TRIES)? else {
+        let Some(start) = self.checked(host)? else {
             return Ok(None);
         };
         let (running, record) = apply_plan(host, start.holder, start.plan, &start.noted)?;

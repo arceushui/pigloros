@@ -13535,6 +13535,18 @@ mod tests {
     }
 
     #[test]
+    fn a_sqlite_host_is_not_the_view_of_an_owner_store() {
+        let limits = ErasureRecoveryLimitsV1::compiled_maximum();
+        let mut host = test_ok(ErasureExecutionHostV1::open_verified_empty(
+            StoreConfig::SqliteInMemory,
+            limits,
+        ));
+        assert!(host
+            .read_sender()
+            .is_ok_and(|sender| !sender.reads_owner_store()));
+    }
+
+    #[test]
     fn read_sender_exposes_generation_bound_events_and_metadata() {
         let limits = ErasureRecoveryLimitsV1::new(4, 4, 4)
             .unwrap_or_else(|error| std::panic::resume_unwind(Box::new(format!("{error:?}"))));

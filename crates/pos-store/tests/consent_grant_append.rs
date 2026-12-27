@@ -194,7 +194,7 @@ fn payload(
     Ok(CanonicalBytes::from_vec(grant.as_bytes().to_vec()))
 }
 
-fn faithful<S>(world: &World<S>) -> Request {
+const fn faithful<S>(world: &World<S>) -> Request {
     Request {
         timeline: world.timeline,
         signer: world.signer,
@@ -312,7 +312,7 @@ fn appends_and_closed_gates<S: Store>(world: &mut World<S>) -> TestResult {
         assert_eq!(event.signature_identity, Some(world.signer));
         assert!(event.signature.is_some());
     }
-    let stored = world.store.read_stream(world.timeline, SeqRange::all())?;
+    let stored = world.store.read(world.timeline, SeqRange::all())?;
     assert_eq!(stored.len(), 2);
 
     let branch = world.store.fork(world.timeline, stored[1].seq, "branch")?;
@@ -397,6 +397,9 @@ fn a_store_that_cannot_be_read_or_written_appends_nothing() -> TestResult {
     for damage in [
         "DROP TABLE key_registry",
         "DROP TABLE resident_records",
+        // A registry entry whose person key has no row.
+        "DELETE FROM resident_records WHERE kind = 0",
+        "DROP TABLE timelines",
         "DROP TABLE events",
         "CREATE TRIGGER refuse BEFORE INSERT ON events \
          BEGIN SELECT RAISE(ABORT, 'refused'); END",

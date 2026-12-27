@@ -1,10 +1,17 @@
 //! `provision-local-principal` on a host with resident keys: the consent
 //! grants of one run, a run that stopped, and every refusal.
 
-use pos_core::{ResidentKeyAssignmentV1, EVENT_TYPE_CONSENT_GRANTED_V1};
+use pos_core::{
+    ErasureContainmentGateV1, ErasureErrorV1, ErasureLifecycleV1, EventStore as _,
+    LocalErasureRejectionV1, ResidentKeyAssignmentV1, SeqRange, TimelineEventEnvelopeV1,
+    EVENT_TYPE_CONSENT_GRANTED_V1,
+};
 use pos_crypto::consent_grant::{
     consent_purpose_plaintext, ConsentGrantPayloadV1, ConsentPurposeCiphertextV1,
 };
+use pos_crypto::person_record::PersonKeyV1;
+use pos_crypto::subject_key::SubjectKeyUseV1;
+use pos_local_erasure_loader::local_principal::local_principal_consent_timeline;
 use pos_local_erasure_loader::{
     LocalErasureTrustSourceV1, GATEWAY_REVOCATION_SIGNER_CREDENTIAL_NAME,
 };
@@ -192,15 +199,47 @@ fn consent_chains(database: &str) -> TestResult<usize> {
     Ok(chains)
 }
 
-/// Every stored grant has its purpose under a person key, and not in clear.
-fn assert_purposes_sealed(database: &str) -> TestResult {
-    for (payload, purpose) in grants(database)?.iter().zip(PURPOSES) {
-        let grant = ConsentGrantPayloadV1::from_bytes(payload)?;
-        assert!(matches!(
-            grant.encrypted_purpose(),
-            ConsentPurposeCiphertextV1::Person(_)
-        ));
-        assert!(!shows(payload, &consent_purpose_plaintext(purpose)?));
+/// Every stored grant's purpose opens to the document's one with the person key
+/// that the host holds, and isn't in clear.
+fn assert_purposes_sealed(host: &Host) -> TestResult {
+    let mut store = host.store()?;
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    let events = store.read(local_principal_consent_timeline(), SeqRange::all())?;
+    assert_eq!(events.len(), PURPOSES.len());
+    let rows = store.resident_keys(ResidentHolderV1::Gateway, ResidentKeyStateV1::Active)?;
+    let file = host.key_file()?;
+    for (event, purpose) in events.iter().zip(PURPOSES) {
+        let grant = ConsentGrantPayloadV1::from_bytes(event.payload.as_slice())?;
+        let ConsentPurposeCiphertextV1::Person(sealed) = grant.encrypted_purpose() else {
+            return Err("a purpose that isn't under a person key".into());
+        };
+        let (person, epoch) = (sealed.subject_id(), sealed.epoch());
+        let assigned = ResidentKeyAssignmentV1::PersonData { person, epoch };
+        let key_id = rows
+            .iter()
+            .find(|row| row.assignment == assigned)
+            .ok_or("no row of the person key")?
+            .key_id;
+        let entry = file
+            .shared
+            .keys
+            .iter()
+            .find(|entry| entry.key.id() == key_id)
+            .ok_or("the key file lacks the person key")?;
+        let opened = sealed.decrypt(
+            PersonKeyV1 {
+                key: &entry.key,
+                person,
+                epoch,
+            },
+            SubjectKeyUseV1::Bootstrap,
+            TimelineEventEnvelopeV1::from_committed_event(event)?.input(),
+            &grant.public_header(),
+            "purpose",
+        )?;
+        let plaintext = consent_purpose_plaintext(purpose)?;
+        assert_eq!(opened.as_slice(), plaintext.as_slice());
+        assert!(!shows(event.payload.as_slice(), &plaintext));
     }
     Ok(())
 }
@@ -230,12 +269,59 @@ fn stopped(host: &Host, table: &str, condition: &str) -> TestResult {
 /// Stop serving, and wait until the key file is free again.
 async fn stop(host: &Host, serving: Serving) -> TestResult {
     serving.stop().await?;
+    freed(host).await
+}
+
+/// Wait until nothing holds the key file.
+async fn freed(host: &Host) -> TestResult {
     let state = host.state.path();
     let config = || key_config(state.to_path_buf(), Vec::new(), None);
     eventually!(
         "the key file stayed held",
         ResidentKeyHolder::open(config(), Zeroizing::new(KEY)).is_ok()
     );
+    Ok(())
+}
+
+/// `serving` with nothing that drives its erasure requests, so that they stay
+/// open.
+async fn undriven(serving: Serving) -> Serving {
+    let Serving {
+        gateway,
+        driver,
+        app,
+    } = serving;
+    driver.stop().await;
+    Serving {
+        driver: LocalErasureDriverTaskV1::spawn(&gateway, LocalErasureStartV1::default()),
+        gateway,
+        app,
+    }
+}
+
+/// Reject the one erasure request that `host` holds, as its driver does one
+/// that no longer verifies.
+fn reject_the_request(host: &Host) -> TestResult {
+    let digest: [u8; 32] = rusqlite::Connection::open(&host.world.fixture.path)?.query_row(
+        "SELECT request_digest FROM erasure_records",
+        [],
+        |row| row.get(0),
+    )?;
+    let request = ErasureReferenceV1::from_digest(digest);
+    let rejection = LocalErasureRejectionV1 {
+        request,
+        error: ErasureErrorV1::Unauthorized,
+    };
+    let provenance = host
+        .store()?
+        .retain_erasure_object(&rejection.to_canonical_cbor()?, 1024)?;
+    let credentials = host.credentials(&[])?;
+    let erasure = LocalErasureServeV1::for_serve(Some(host.world.inputs(&credentials)))?;
+    let mut opened = host.world.host(erasure.composition())?;
+    let state = opened
+        .command_sender()?
+        .reject_erasure_request(request, provenance)?;
+    assert_eq!(state.lifecycle(), ErasureLifecycleV1::Rejected);
     Ok(())
 }
 
@@ -262,7 +348,7 @@ fn one_run_after_switch_on_records_every_consent() -> TestResult {
     assert_eq!(run(&host)?, Ok(ProvisionOutcomeV1::Done));
     assert_eq!(grants(&database)?.len(), 2);
     assert_eq!(consent_chains(&database)?, 2);
-    assert_purposes_sealed(&database)?;
+    assert_purposes_sealed(&host)?;
     assert_eq!(person_epoch(&host, actor()?)?, Some(1));
 
     let rows = written(&database)?;
@@ -299,41 +385,43 @@ async fn an_export_and_a_governed_operation_work_beside_fork_admission() -> Test
         pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
     )?;
     let driver = LocalErasureDriverTaskV1::spawn_every(&gateway, started, TICK);
-    let serving = Serving {
-        app: router(state_of(&gateway)),
-        gateway,
-        driver,
-    };
-    eventually!(
-        "the socket stayed closed",
-        request(&socket, &bind_payload(6), false)?.starts_with(&BIND_OK)
-    );
+    {
+        let serving = Serving {
+            app: router(state_of(&gateway)),
+            gateway,
+            driver,
+        };
+        eventually!(
+            "the socket stayed closed",
+            request(&socket, &bind_payload(6), false)?.starts_with(&BIND_OK)
+        );
 
-    let (_, session) = call(&serving.app, "GET", "/v1/session", None).await?;
-    assert_eq!(session["consents"].as_array().map(Vec::len), Some(2));
-    let body = Some(json!({"name": "governed"}));
-    let (status, _) = call(&serving.app, "POST", "/v1/timelines", body).await?;
-    assert_eq!(status, StatusCode::CREATED);
-    let export = json!({
-        "schema_version": 1,
-        "include": ["events"],
-        "external_copy_acknowledged": true,
-    });
-    let (status, receipt) = call(&serving.app, "POST", "/v1/me/exports", Some(export)).await?;
-    assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
-    let id = receipt["request_id"].as_str().ok_or("no export id")?;
-    let uri = format!("/v1/me/exports/{id}");
-    let (_, page) = call(&serving.app, "GET", &uri, None).await?;
-    assert_eq!(page["state"], "exported", "{page}");
+        let (_, session) = call(&serving.app, "GET", "/v1/session", None).await?;
+        assert_eq!(session["consents"].as_array().map(Vec::len), Some(2));
+        let body = Some(json!({"name": "governed"}));
+        let (status, _) = call(&serving.app, "POST", "/v1/timelines", body).await?;
+        assert_eq!(status, StatusCode::CREATED);
+        let export = json!({
+            "schema_version": 1,
+            "include": ["events"],
+            "external_copy_acknowledged": true,
+        });
+        let (status, receipt) = call(&serving.app, "POST", "/v1/me/exports", Some(export)).await?;
+        assert_eq!(status, StatusCode::ACCEPTED, "{receipt}");
+        let id = receipt["request_id"].as_str().ok_or("no export id")?;
+        let uri = format!("/v1/me/exports/{id}");
+        let (_, page) = call(&serving.app, "GET", &uri, None).await?;
+        assert_eq!(page["state"], "exported", "{page}");
 
-    listener.stop().await?;
-    serving.stop().await?;
+        listener.stop().await?;
+        serving.stop().await
+    }?;
     Ok(())
 }
 
 /// Without a key file no consent grant is recorded and every run says so
 /// again. The Gateway refuses what a consent governs, and the Preference and
-/// OptionSpec creates, and serves the rest.
+/// `OptionSpec` creates, and serves the rest.
 #[tokio::test]
 async fn without_a_key_file_no_consent_is_recorded() -> TestResult {
     let fixture = waiting()?;
@@ -352,37 +440,39 @@ async fn without_a_key_file_no_consent_is_recorded() -> TestResult {
         &ErasureCoordinatorCompositionV1::closed(),
     )?;
     let binding = test_binding(GatewayModeProfileIdV1::Local, []);
-    let gateway = local_gateway(test_attach_host(host, &binding), None, &binding)?;
-    let app = router(state_of(&gateway));
-    let preference = json!({
-        "schema_version": 1,
-        "weights": [{"dimension": "quokka", "weight_micro": 5}],
-    });
-    let options = json!({
-        "schema_version": 1,
-        "options": [
-            {"key": "quokka", "label": "Quokka", "tags": []},
-            {"key": "wombat", "label": "Wombat", "tags": []},
-        ],
-    });
-    for (uri, body) in [
-        ("/v1/preferences", preference),
-        ("/v1/option-specs", options),
-    ] {
-        let (status, problem) = call(&app, "POST", uri, Some(body)).await?;
-        assert_eq!(status, StatusCode::CONFLICT, "{problem}");
-    }
-    let body = Some(json!({"name": "governed"}));
-    let (status, _) = call(&app, "POST", "/v1/timelines", body).await?;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, session) = call(&app, "GET", "/v1/session", None).await?;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(session["consents"].as_array().map(Vec::len), Some(0));
-    drop(app);
-    gateway.shutdown().await?;
+    {
+        let gateway = local_gateway(test_attach_host(host, &binding), None, &binding)?;
+        let app = router(state_of(&gateway));
+        let preference = json!({
+            "schema_version": 1,
+            "weights": [{"dimension": "quokka", "weight_micro": 5}],
+        });
+        let options = json!({
+            "schema_version": 1,
+            "options": [
+                {"key": "quokka", "label": "Quokka", "tags": []},
+                {"key": "wombat", "label": "Wombat", "tags": []},
+            ],
+        });
+        for (uri, body) in [
+            ("/v1/preferences", preference),
+            ("/v1/option-specs", options),
+        ] {
+            let (status, problem) = call(&app, "POST", uri, Some(body)).await?;
+            assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+        }
+        let body = Some(json!({"name": "governed"}));
+        let (status, _) = call(&app, "POST", "/v1/timelines", body).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, session) = call(&app, "GET", "/v1/session", None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(session["consents"].as_array().map(Vec::len), Some(0));
+        drop(app);
+        gateway.shutdown().await
+    }?;
 
     assert!(grants(&fixture.path)?.is_empty());
-    let revisions: u64 = rusqlite::Connection::open(&fixture.path)?.query_row(
+    let revisions: i64 = rusqlite::Connection::open(&fixture.path)?.query_row(
         "SELECT COUNT(*) FROM gateway_revisions",
         [],
         |row| row.get(0),
@@ -481,7 +571,7 @@ fn a_run_that_stopped_is_finished_by_the_next() -> TestResult {
     assert_eq!(commit()?, Ok(ProvisionOutcomeV1::Done));
     assert_eq!(consent_chains(&database)?, 2);
     assert_eq!(grants(&database)?.len(), 2);
-    assert_purposes_sealed(&database)?;
+    assert_purposes_sealed(&host)?;
     Ok(())
 }
 
@@ -561,7 +651,7 @@ fn a_run_without_its_credentials_or_its_key_file_writes_nothing() -> TestResult 
             vec![FILE_KEY],
             "no credential for the Gateway's signing key",
         ),
-        (vec![FILE_KEY, short], "registered signer"),
+        (vec![FILE_KEY, short], "32-byte seed"),
     ] {
         let why = refusal(run_with(&host, &both, &extra)?)?;
         assert!(why.contains(part), "{why}");
@@ -678,7 +768,7 @@ fn a_run_that_cannot_open_its_inputs_is_refused() -> TestResult {
     assert_eq!(written(&database)?, rows);
     // A store that can't say whether it notes a key file.
     rusqlite::Connection::open(&database)?.execute(
-        "INSERT INTO resident_records (kind, record_key, record) VALUES (1, x'00', x'ff')",
+        "UPDATE resident_records SET record = x'ff' WHERE kind = 1 AND record_key = x'00'",
         [],
     )?;
     assert_eq!(run(&host)?, refused(&ResidentServeErrorV1::Store));
@@ -690,12 +780,14 @@ fn a_run_that_cannot_open_its_inputs_is_refused() -> TestResult {
 async fn a_run_without_a_ready_person_key_records_no_grant() -> TestResult {
     let host = keyed()?;
     host.back_up()?;
-    let serving = host.serve()?;
-    eventually!(
-        "no copy holds a key",
-        host.copied()? && !host.key_file()?.host.held_keys.is_empty()
-    );
-    stop(&host, serving).await?;
+    {
+        let serving = host.serve()?;
+        eventually!(
+            "no copy holds a key",
+            host.copied()? && !host.key_file()?.host.held_keys.is_empty()
+        );
+        stop(&host, serving).await
+    }?;
     let mut file = host.key_file()?;
     file.host.held_keys.clear();
     fs::write(host.key_file_path(), file.seal(&KEY)?)?;
@@ -712,30 +804,26 @@ async fn a_run_without_a_ready_person_key_records_no_grant() -> TestResult {
 async fn a_run_waits_for_an_erasure_and_then_uses_the_next_key() -> TestResult {
     let host = keyed()?;
     let person = actor()?;
-    let serving = host.serve()?;
-    serving.person_key(person).await?;
-    serving.person_key(other_actor()?).await?;
-    let Serving {
-        gateway,
-        driver,
-        app,
-    } = serving;
-    driver.stop().await;
-    // Nothing drives the request now, so it stays open.
-    let serving = Serving {
-        driver: LocalErasureDriverTaskV1::spawn(&gateway, LocalErasureStartV1::default()),
-        gateway,
-        app,
-    };
-    let receipt = serving.erase("private-subject-data").await?;
-    stop(&host, serving).await?;
+    let receipt = {
+        let serving = undriven({
+            let serving = host.serve()?;
+            serving.person_key(person).await?;
+            serving.person_key(other_actor()?).await?;
+            serving
+        })
+        .await;
+        let receipt = serving.erase("private-subject-data").await?;
+        stop(&host, serving).await.map(|()| receipt)
+    }?;
     let why = refusal(run(&host)?)?;
     assert!(why.contains("an erasure is running"), "{why}");
     assert!(grants(&host.world.fixture.path)?.is_empty());
 
-    let serving = host.serve()?;
-    serving.receipted(&receipt).await?;
-    stop(&host, serving).await?;
+    {
+        let serving = host.serve()?;
+        serving.receipted(&receipt).await?;
+        stop(&host, serving).await
+    }?;
     assert_eq!(run(&host)?, Ok(ProvisionOutcomeV1::Done));
     assert_eq!(person_epoch(&host, person)?, Some(2));
     assert_eq!(person_epoch(&host, other_actor()?)?, Some(1));
@@ -748,14 +836,72 @@ async fn a_run_waits_for_an_erasure_and_then_uses_the_next_key() -> TestResult {
 async fn a_run_is_refused_while_an_erasure_has_to_be_repeated() -> TestResult {
     let host = keyed()?;
     host.put_back_before_an_erasure().await?;
+    freed(&host).await?;
     let why = refusal(run(&host)?)?;
     assert!(why.contains("has to be repeated"), "{why}");
     assert!(grants(&host.world.fixture.path)?.is_empty());
 
-    let serving = host.serve()?;
-    let again = serving.erase("private-subject-data").await?;
-    serving.receipted(&again).await?;
-    stop(&host, serving).await?;
+    {
+        let serving = host.serve()?;
+        let again = serving.erase("private-subject-data").await?;
+        serving.receipted(&again).await?;
+        stop(&host, serving).await
+    }?;
     assert_eq!(run(&host)?, Ok(ProvisionOutcomeV1::Done));
+    Ok(())
+}
+
+/// A rejected erasure request no longer holds its subject.
+#[tokio::test]
+async fn a_rejected_erasure_request_lets_the_run_record_the_grants() -> TestResult {
+    let host = keyed()?;
+    {
+        let serving = undriven(host.serve()?).await;
+        serving.erase("private-subject-data").await?;
+        stop(&host, serving).await
+    }?;
+    let why = refusal(run(&host)?)?;
+    assert!(why.contains("an erasure is running"), "{why}");
+
+    reject_the_request(&host)?;
+    assert_eq!(run(&host)?, Ok(ProvisionOutcomeV1::Done));
+    assert_eq!(grants(&host.world.fixture.path)?.len(), 2);
+    Ok(())
+}
+
+/// An erasure that has to be repeated, and that nobody here can ask for,
+/// doesn't refuse the run.
+#[tokio::test]
+async fn a_repeat_that_nobody_here_can_ask_for_lets_the_run_record_the_grants() -> TestResult {
+    let host = keyed()?;
+    let backup = host.back_up_database()?;
+    {
+        let serving = host.serve()?;
+        let receipt = serving.erase("private-subject-data").await?;
+        serving.receipted(&receipt).await?;
+        stop(&host, serving).await
+    }?;
+    // The next start logs the erasure.
+    stop(&host, host.serve()?).await?;
+    host.put_back(&backup)?;
+    let mut file = host.key_file()?;
+    for logged in &mut file.shared.log {
+        if let ResidentDeletionV1::Erasure { person, .. } = &mut logged.deletion {
+            *person = EntityId::from_ulid(Ulid::from_bytes([0x5e; 16]));
+        }
+    }
+    fs::write(host.key_file_path(), file.seal(&KEY)?)?;
+
+    assert_eq!(run(&host)?, Ok(ProvisionOutcomeV1::Done));
+    assert_eq!(grants(&host.world.fixture.path)?.len(), 2);
+    {
+        let serving = host.serve()?;
+        eventually!(
+            "the status doesn't show the repeat",
+            host.status()
+                .contains("Of those, nobody here can ask for: 1")
+        );
+        stop(&host, serving).await
+    }?;
     Ok(())
 }

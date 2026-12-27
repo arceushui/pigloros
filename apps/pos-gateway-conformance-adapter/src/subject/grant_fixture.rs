@@ -15,8 +15,8 @@ use piglor_gateway::mode_profile::attach_offline_writer_v1;
 use pos_core::{
     store::EventStore as _, CanonicalBytes, ConsentGrantPolicyV1, CoreError,
     ErasureContainmentGateV1, EventDraft, EventId, KeyIdentityV1, KeyRegistrationV1,
-    KeyRegistryStateV1, KeyRoleV1, Kind, Seq, TimelineEventEnvelopeInputV1,
-    TimelineEventEnvelopeV1, TimelineId, WallTime, EVENT_TYPE_CONSENT_GRANTED_V1,
+    KeyRegistryStateV1, Kind, Seq, TimelineEventEnvelopeInputV1, TimelineEventEnvelopeV1,
+    TimelineId, WallTime, EVENT_TYPE_CONSENT_GRANTED_V1,
 };
 use pos_crypto::consent_grant::{
     consent_policy_public_header, consent_purpose_digest, consent_purpose_plaintext,

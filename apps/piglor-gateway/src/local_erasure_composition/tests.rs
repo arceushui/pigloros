@@ -135,7 +135,7 @@ impl World {
     }
 
     /// The credentials that read the bundle, without a signer.
-    pub(crate) fn trust_credentials(&self) -> [(&'static str, &[u8]); 3] {
+    pub(crate) const fn trust_credentials(&self) -> [(&'static str, &[u8]); 3] {
         [
             (LOCAL_ERASURE_BUNDLE_CREDENTIAL_NAME, self.bundle.as_slice()),
             (

@@ -142,7 +142,7 @@ async fn every_test_store_variant_verifies_a_grant_and_propagates_read_errors() 
 }
 
 #[tokio::test]
-async fn the_erasure_host_verifies_a_grant_of_the_registered_owner() -> TestResult {
+async fn the_erasure_host_verifies_a_grant_of_the_registered_gateway() -> TestResult {
     let read = host_read(GATEWAY_WRITER, |timeline| timeline).await?;
     let Ok(items) = read else {
         return Err("the history read failed".into());
@@ -207,7 +207,7 @@ async fn fenced_host_read(
 }
 
 #[tokio::test]
-async fn a_fenced_catch_up_verifies_a_grant_of_the_registered_owner() -> TestResult {
+async fn a_fenced_catch_up_verifies_a_grant_of_the_registered_gateway() -> TestResult {
     let authority = ConsentAuthority::new(ConsentAuthorityOriginV1::Unshared);
     let permit = authority.serving_append_permit()?;
     let read = fenced_host_read(GATEWAY_WRITER, |timeline| timeline, &authority, permit).await?;

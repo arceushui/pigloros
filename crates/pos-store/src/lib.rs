@@ -85,7 +85,10 @@ pub mod erasure_budget_rows;
 
 pub mod community;
 pub mod composition_fallback_registry;
-mod consent_grant_append;
+// Public module reachability keeps the crate-only items of the consent grant append compatible
+// with both `unreachable_pub` and Clippy's `redundant_pub_crate` lint.
+#[doc(hidden)]
+pub mod consent_grant_append;
 #[cfg(any(test, feature = "test-support"))]
 pub mod consent_seed;
 

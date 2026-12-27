@@ -1654,11 +1654,11 @@ fn the_key_file_is_read_only_with_its_file_key() -> TestResult {
     let config = || key_config(host.state.path().to_path_buf(), Vec::new(), None);
     let units = private(None)?;
     let unreadable = |directory: &Path| -> TestResult<bool> {
-        let (holder, state) = read_key_file(config, directory, 100)?;
+        let (holder, state) = read_key_file(config, directory)?;
         Ok(holder.is_none() && matches!(state, ResidentFileStateV1::Unreadable))
     };
     assert_eq!(
-        read_key_file(config, units.path(), 100).err(),
+        read_key_file(config, units.path()).err(),
         Some(ResidentServeErrorV1::NoCredential)
     );
     credential(units.path(), &[1; 32])?;
@@ -1666,10 +1666,10 @@ fn the_key_file_is_read_only_with_its_file_key() -> TestResult {
     let short = private(None)?;
     credential(short.path(), &[1; 3])?;
     assert_eq!(
-        read_key_file(config, short.path(), 100).err(),
+        read_key_file(config, short.path()).err(),
         Some(ResidentServeErrorV1::Credential)
     );
-    let (holder, state) = read_key_file(config, host.commands.path(), 100)?;
+    let (holder, state) = read_key_file(config, host.commands.path())?;
     assert!(holder.is_some() && matches!(state, ResidentFileStateV1::Read(_)));
     drop(holder);
 
@@ -1680,7 +1680,7 @@ fn the_key_file_is_read_only_with_its_file_key() -> TestResult {
         Some(ResidentKeyErrorV1::Busy)
     );
     assert_eq!(
-        read_key_file(config, host.commands.path(), 100).err(),
+        read_key_file(config, host.commands.path()).err(),
         Some(ResidentServeErrorV1::KeyFile(ResidentKeyErrorV1::Busy))
     );
     let release = std::thread::spawn(move || {
@@ -1691,7 +1691,7 @@ fn the_key_file_is_read_only_with_its_file_key() -> TestResult {
     release.join().map_err(|_| "the holding thread panicked")?;
 
     fs::remove_file(host.key_file_path())?;
-    let (holder, state) = read_key_file(config, host.commands.path(), 100)?;
+    let (holder, state) = read_key_file(config, host.commands.path())?;
     assert!(holder.is_none() && matches!(state, ResidentFileStateV1::Missing));
     Ok(())
 }

@@ -72,6 +72,8 @@ enum ConsentRecordingErrorV1 {
          pigloros.gateway-revocation-signer"
     )]
     NoSigner,
+    #[error("the signing key credential isn't a 32-byte seed")]
+    NotASeed,
     #[error("the signing key credential isn't the seed of the Gateway's registered signer")]
     OtherSigner,
     #[error("the resident key file is in use: stop the Gateway and run this again")]
@@ -151,22 +153,23 @@ pub(crate) fn provision_from(
     let composition = credentials
         .composition(sqlite_path)
         .map_err(io::Error::other)?;
-    let mut host = crate::startup::open_recovered_erasure_host(
+    let seed = credentials
+        .revocation_signer_seed
+        .as_deref()
+        .map(Vec::as_slice);
+    crate::startup::open_recovered_erasure_host(
         pos_store::StoreConfig::Sqlite {
             path: sqlite_path.to_owned(),
         },
         crate::startup::GatewayHostStoreV1::Standard,
         &composition,
-    )?;
-    admit_writer(&mut host, &provision)?;
-    let seed = credentials
-        .revocation_signer_seed
-        .as_deref()
-        .map(Vec::as_slice);
-    match &provision.consent {
-        None => provision_next_phase(&mut host, &provision).map(|()| ProvisionOutcomeV1::Done),
-        Some(plan) => consented(&mut host, &provision, plan, keys, (noted, seed)),
-    }
+    )
+    .and_then(|mut host| {
+        admit_writer(&mut host, &provision).and_then(|()| match &provision.consent {
+            None => provision_next_phase(&mut host, &provision).map(|()| ProvisionOutcomeV1::Done),
+            Some(plan) => consented(&mut host, &provision, plan, keys, (noted, seed)),
+        })
+    })
 }
 
 /// Record the consents of `plan` as far as the store's keys allow, on a store
@@ -187,14 +190,14 @@ fn consented(
     if there && served_credential_name(&keys.credential_directory).is_none() {
         return Err(io::Error::other(ResidentServeErrorV1::NoCredential));
     }
-    let items = recorded_history(host).map_err(io::Error::other)?;
-    let recorded = plan.recorded(&items).map_err(io::Error::other)?;
+    let (items, recorded) = read_recorded(host, plan)?;
     if recorded == plan.expected.len() {
         return commit_consented(host, provision, plan, &items).map(|()| ProvisionOutcomeV1::Done);
     }
     match (there, recorded) {
-        (true, _) => record_grants(host, provision, plan, keys, (seed, recorded))
-            .map(|()| ProvisionOutcomeV1::Done),
+        (true, _) => {
+            record_grants(host, provision, plan, keys, seed).map(|()| ProvisionOutcomeV1::Done)
+        }
         (false, 0) => open_consent_timeline(host)
             .and_then(|()| commit_root(host, provision))
             .map(|()| ProvisionOutcomeV1::ConsentsWaiting),
@@ -202,35 +205,62 @@ fn consented(
     }
 }
 
-/// Append the grants after the `recorded` ones and commit the consent-bound
-/// grants. Everything that can refuse the run is asked before the first write.
+/// The verified consent history, and how many of the consents of `plan` it
+/// records.
+fn read_recorded(
+    host: &mut ErasureExecutionHostV1,
+    plan: &ConsentPlanV1,
+) -> io::Result<(Vec<ConsentHistoryItem>, usize)> {
+    recorded_history(host)
+        .and_then(|items| plan.recorded(&items).map(|recorded| (items, recorded)))
+        .map_err(io::Error::other)
+}
+
+/// Append the grants that aren't recorded yet and commit the consent-bound
+/// grants. A refusal after the start's plan is applied, as for an erasure to
+/// repeat or a missing ready key, keeps what was written for the next run.
 fn record_grants(
     host: &mut ErasureExecutionHostV1,
     provision: &LocalPrincipalProvisionV1,
     plan: &ConsentPlanV1,
     keys: &ResidentSourceV1,
-    (seed, recorded): (Option<&[u8]>, usize),
+    seed: Option<&[u8]>,
 ) -> io::Result<()> {
+    // Also refuses a store without an erasure identity, which the start check
+    // below can't read.
     refuse_running_erasure(host)?;
     let material = signing_material(seed)?;
     key_registry(host)
         .and_then(|registry| registered(&registry, &material).map_err(io::Error::other))?;
     let start = keys
-        .checked(host, 0)
+        .checked(host)
         .and_then(|start| {
             start.ok_or(ResidentServeErrorV1::Refused(
                 ResidentStartRefusalV1::KeyFileLostOrOld,
             ))
         })
         .map_err(refused_start)?;
-    // The start's plan notes the erasures to repeat, so it is applied first.
-    let (mut holder, awaits_repeat) = start.apply(host).map_err(io::Error::other)?;
+    // Another run may have written since this host opened, and its grants must
+    // not be appended again. Under the key file's lock: if the consent Timeline
+    // existed at the open, the host refuses this read. It has to come before
+    // `open_consent_timeline`, whose new snapshot accepts new Events. If the
+    // Timeline didn't exist, this read finds nothing without asking the store,
+    // and `open_consent_timeline` is refused, because the Timelines changed.
+    // The start's plan notes the erasures to repeat, so it is applied before
+    // the first grant.
+    let (recorded, (mut holder, awaits_repeat)) =
+        read_recorded(host, plan).and_then(|(_, recorded)| {
+            start
+                .apply(host)
+                .map(|started| (recorded, started))
+                .map_err(io::Error::other)
+        })?;
     if awaits_repeat {
         return Err(io::Error::other(ConsentRecordingErrorV1::ErasureToRepeat));
     }
-    open_consent_timeline(host)?;
-    commit_root(host, provision)?;
-    let signer = register_signer(host, material)?;
+    let signer = open_consent_timeline(host)
+        .and_then(|()| commit_root(host, provision))
+        .and_then(|()| register_signer(host, material))?;
     plan.expected
         .iter()
         .zip(&plan.governed)
@@ -274,9 +304,7 @@ fn refuse_running_erasure(host: &mut ErasureExecutionHostV1) -> io::Result<()> {
 /// The signing key of the signer credential's seed.
 fn signing_material(seed: Option<&[u8]>) -> io::Result<SigningKeyMaterial> {
     seed.ok_or(ConsentRecordingErrorV1::NoSigner)
-        .and_then(|seed| {
-            <&[u8; 32]>::try_from(seed).map_err(|_| ConsentRecordingErrorV1::OtherSigner)
-        })
+        .and_then(|seed| <&[u8; 32]>::try_from(seed).map_err(|_| ConsentRecordingErrorV1::NotASeed))
         .map(SigningKeyMaterial::from_seed)
         .map_err(io::Error::other)
 }
@@ -350,21 +378,29 @@ fn person_key(
     holder: &mut ResidentKeyHolder,
     person: EntityId,
 ) -> io::Result<([u8; 16], u64)> {
-    if active_person_key(host, person)?.is_none() {
-        assign_ready_key(host, holder, person)?;
-    }
-    let key = active_person_key(host, person)?
-        .ok_or_else(|| io::Error::other(ConsentRecordingErrorV1::NoReadyKey))?;
-    // A key that isn't reserved is marked already.
-    holder
-        .mark_handed_out(key.0)
-        .or_else(|error| {
-            (error == ResidentKeyErrorV1::UnknownKey)
-                .then_some(())
-                .ok_or(error)
+    active_person_key(host, person)
+        .and_then(|found| {
+            found.map_or_else(
+                || {
+                    assign_ready_key(host, holder, person)
+                        .and_then(|()| active_person_key(host, person))
+                },
+                |key| Ok(Some(key)),
+            )
         })
-        .map(|()| key)
-        .map_err(io::Error::other)
+        .and_then(|key| key.ok_or_else(|| io::Error::other(ConsentRecordingErrorV1::NoReadyKey)))
+        .and_then(|key| {
+            // A key that isn't reserved is marked already.
+            holder
+                .mark_handed_out(key.0)
+                .or_else(|error| {
+                    (error == ResidentKeyErrorV1::UnknownKey)
+                        .then_some(())
+                        .ok_or(error)
+                })
+                .map(|()| key)
+                .map_err(io::Error::other)
+        })
 }
 
 /// Assign `person` a ready person key, if one is left.

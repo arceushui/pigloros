@@ -666,7 +666,8 @@ fn second_place_argument<'a>(
 /// What `provision-local-principal` says while consent grants are missing.
 #[cfg(target_os = "linux")]
 const CONSENTS_WAITING: &str = "piglor-gateway: the consent grants are still to be recorded: set \
-     up Local erasure, switch resident keys on, then run this command again with the same document";
+     up Local erasure, switch resident keys on, then run this command again with the same document; \
+     on an owner store the owner process records them instead";
 
 /// Provision the Local Principal and say what is still to be recorded.
 #[cfg(target_os = "linux")]
@@ -676,17 +677,19 @@ fn provision_principal(
     second_place: Option<&Path>,
 ) -> std::io::Result<()> {
     provision_local_principal_from_credentials(sqlite_path, credential_directory, second_place)
-        .and_then(announce_provision)
+        .and_then(|outcome| announce_provision(&mut std::io::stdout().lock(), outcome))
 }
 
 #[cfg(target_os = "linux")]
-fn announce_provision(outcome: ProvisionOutcomeV1) -> std::io::Result<()> {
+fn announce_provision(
+    out: &mut dyn std::io::Write,
+    outcome: ProvisionOutcomeV1,
+) -> std::io::Result<()> {
     match outcome {
         ProvisionOutcomeV1::Done => Ok(()),
-        ProvisionOutcomeV1::ConsentsWaiting => std::io::Write::write_all(
-            &mut std::io::stdout().lock(),
-            format!("{CONSENTS_WAITING}\n").as_bytes(),
-        ),
+        ProvisionOutcomeV1::ConsentsWaiting => {
+            std::io::Write::write_all(out, format!("{CONSENTS_WAITING}\n").as_bytes())
+        }
     }
 }
 
@@ -2051,12 +2054,18 @@ mod tests {
         for refused in [
             &[option][..],
             &[option, "/mnt/keys", option, "/mnt/keys"][..],
+            &["--other", "/mnt/keys"][..],
         ] {
             let refused = run(&with(refused), None).test_err()?;
             assert!(refused.to_string().contains("exactly an SQLite path"));
         }
         let named = run(&with(&[option, "/mnt/keys"]), None).test_err()?;
         assert!(named.to_string().contains("CREDENTIALS_DIRECTORY"));
+        // Only `provision-local-principal` takes the option.
+        let mut world_bodies = with(&[option, "/mnt/keys"]);
+        world_bodies[1] = "provision-world-bodies".to_owned();
+        let world_bodies = run(&world_bodies, None).test_err()?;
+        assert!(world_bodies.to_string().contains("exactly an SQLite path"));
 
         let mut args = command();
         args.push(database.display().to_string());
@@ -2144,8 +2153,11 @@ mod tests {
     #[test]
     fn the_principal_command_says_when_consents_are_still_to_be_recorded(
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        announce_provision(ProvisionOutcomeV1::Done)?;
-        announce_provision(ProvisionOutcomeV1::ConsentsWaiting)?;
+        let mut out = Vec::new();
+        announce_provision(&mut out, ProvisionOutcomeV1::Done)?;
+        assert!(out.is_empty());
+        announce_provision(&mut out, ProvisionOutcomeV1::ConsentsWaiting)?;
+        assert_eq!(out, format!("{CONSENTS_WAITING}\n").into_bytes());
         let directory = tempfile::tempdir().test_ok()?;
         let database = directory.path().join("gateway.db").display().to_string();
         assert!(provision_principal(&database, &directory.path().join("none"), None).is_err());
