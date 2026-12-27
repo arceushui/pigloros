@@ -12,7 +12,7 @@ use std::{
 };
 
 use piglor_ledger::LedgerView;
-use pos_core::ForkAdmissionHostRecordV1;
+use pos_core::{EntityId, ForkAdmissionHostRecordV1};
 use pos_runtime::ErasureExecutionHostV1;
 use pos_store::{
     sqlite::SqliteStore, ForkAdmissionAuthoritySessionV1, ForkEventAuthorityErrorV1,
@@ -341,6 +341,18 @@ async fn serve_local_fork_admission(
     serve_started(started, mode, shutdown, ledger, start.erasure).await
 }
 
+/// The world bodies the launch composition is configured with; only an
+/// allowed registration reads the record.
+fn launch_bodies(
+    host: &mut ErasureExecutionHostV1,
+    registration: PositiveRegistrationV1,
+) -> io::Result<Vec<EntityId>> {
+    match registration {
+        PositiveRegistrationV1::Refused => Ok(Vec::new()),
+        PositiveRegistrationV1::Allowed => recorded_world_bodies(host),
+    }
+}
+
 /// Preflight the FCP1 profile and open the Fork-admission session on the
 /// recovered host's adapter, reconcile the journal there, and move the host
 /// with its Fork-admission slot into the Gateway's `StoreExecutor`.
@@ -356,19 +368,15 @@ fn open_with_credentials(
 ) -> io::Result<(Gateway, LocalForkAdmissionCoordinatorV1)> {
     let (session, issuer, record) = open_profiled_session(&mut host, &credentials, &profile)?;
     let tuples = host.reconcile_fork_delivery_journal(&session);
-    reconcile_startup(
+    let bodies = reconcile_startup(
         &credentials,
         (record, session.identity()),
         tuples,
         |tuple, proof| host.reconcile_fork_delivery_startup(&session, tuple, proof),
     )
-    .map_err(io::Error::other)?;
+    .map_err(io::Error::other)
+    .and_then(|()| launch_bodies(&mut host, registration))?;
     let session_identity = session.identity();
-    // Only an allowed registration reads the recorded world bodies.
-    let bodies = match registration {
-        PositiveRegistrationV1::Refused => Vec::new(),
-        PositiveRegistrationV1::Allowed => recorded_world_bodies(&mut host)?,
-    };
     let gate = host.containment_gate();
     let slot = ForkAdmissionSlotV1::new(
         session,

@@ -606,6 +606,16 @@ struct ServeFlags {
     registration: PositiveRegistrationV1,
 }
 
+impl ServeFlags {
+    /// Whether an option selects a composition the owner store does not
+    /// open: Fork admission, Local erasure or positive registration.
+    const fn selects_other_composition(&self) -> bool {
+        self.require_local_fork_authority
+            || self.require_local_erasure
+            || matches!(self.registration, PositiveRegistrationV1::Allowed)
+    }
+}
+
 /// The boolean `serve` flag `arg` names in `flags`, with the error of its
 /// repetition.
 fn boolean_serve_flag<'a>(
@@ -647,6 +657,25 @@ fn set_serve_flag_once(flag: &mut bool, repeated: &'static str) -> Result<(), Ru
     }
 }
 
+/// Apply the `serve` option `arg`, which takes no value, to `flags`: `None`
+/// when `arg` is no such option, and its error when it is given again.
+fn valueless_serve_option(flags: &mut ServeFlags, arg: &str) -> Option<Result<(), RunError>> {
+    if arg == "--allow-positive-registration" {
+        Some(allow_registration_once(&mut flags.registration))
+    } else {
+        boolean_serve_flag(flags, arg).map(|(flag, repeated)| set_serve_flag_once(flag, repeated))
+    }
+}
+
+/// Allow positive registration, unless its option was already given.
+fn allow_registration_once(registration: &mut PositiveRegistrationV1) -> Result<(), RunError> {
+    if *registration == PositiveRegistrationV1::Allowed {
+        return Err("Positive registration option may be specified once".into());
+    }
+    *registration = PositiveRegistrationV1::Allowed;
+    Ok(())
+}
+
 fn parse_serve_flags(args: &[String]) -> Result<ServeFlags, RunError> {
     let mut flags = ServeFlags {
         positional: Vec::new(),
@@ -667,14 +696,8 @@ fn parse_serve_flags(args: &[String]) -> Result<ServeFlags, RunError> {
             };
             flags.owner_key = Some(PathBuf::from(path));
             index += 2;
-        } else if args[index] == "--allow-positive-registration" {
-            if flags.registration == PositiveRegistrationV1::Allowed {
-                return Err("Positive registration option may be specified once".into());
-            }
-            flags.registration = PositiveRegistrationV1::Allowed;
-            index += 1;
-        } else if let Some((flag, repeated)) = boolean_serve_flag(&mut flags, &args[index]) {
-            set_serve_flag_once(flag, repeated)?;
+        } else if let Some(applied) = valueless_serve_option(&mut flags, &args[index]) {
+            applied?;
             index += 1;
         } else {
             flags.positional.push(args[index].clone());
@@ -707,10 +730,7 @@ fn sqlite_requirement(flags: &ServeFlags) -> Option<&'static str> {
 
 /// Whether `flags` compose another store opening than the owner store.
 const fn other_store_composition(flags: &ServeFlags) -> bool {
-    flags.owner_key.is_some()
-        || flags.require_local_fork_authority
-        || flags.require_local_erasure
-        || matches!(flags.registration, PositiveRegistrationV1::Allowed)
+    flags.owner_key.is_some() || flags.selects_other_composition()
 }
 
 /// The error of `--owner-store` given without an `SQLite` path or together
@@ -1699,6 +1719,30 @@ mod tests {
         assert!(repeated.to_string().contains("once"));
 
         Ok(())
+    }
+
+    #[test]
+    fn the_owner_store_is_refused_with_each_other_composition() {
+        for composition in [
+            &["--owntracks-owner-key", "key"][..],
+            &["--require-local-fork-authority"],
+            &["--require-local-erasure"],
+            &["--allow-positive-registration"],
+        ] {
+            let args: Vec<String> = ["--owner-store"]
+                .iter()
+                .chain(composition)
+                .copied()
+                .map(str::to_owned)
+                .collect();
+            let refused = parse_serve_flags(&args)
+                .ok()
+                .and_then(|flags| owner_store_refusal(&flags, true, true));
+            assert!(
+                refused.is_some_and(|text| text.starts_with("--owner-store cannot be combined")),
+                "{composition:?}"
+            );
+        }
     }
 
     #[test]

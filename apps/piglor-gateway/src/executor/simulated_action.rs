@@ -492,18 +492,26 @@ fn fresh_action(
     context: &ActionCommandContext<'_>,
     fresh: &FreshAttemptV1<'_>,
 ) -> CommitResult<AdmittedAction> {
-    if context.live_refused {
-        return Err(SimulatedCommitErrorV1::Action(
-            ActionCommandError::LiveRowRefused,
-        ));
-    }
-    count_attempt(&commit.limits.quota, commit.request.principal_id, fresh.now)?;
+    require_live_row(context.live_refused).and_then(|()| {
+        count_attempt(&commit.limits.quota, commit.request.principal_id, fresh.now)
+    })?;
     if !fresh.recorded {
         open_factual(host, commit, fresh.events, context.timeline)?;
     }
     admit_host_action(host, context)
         .map(|(action, _)| action)
         .map_err(SimulatedCommitErrorV1::Action)
+}
+
+/// A fresh attempt needs a live row the current trust policy does not refuse.
+const fn require_live_row(refused: bool) -> CommitResult<()> {
+    if refused {
+        Err(SimulatedCommitErrorV1::Action(
+            ActionCommandError::LiveRowRefused,
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 /// Step 10.3: count one fresh attempt of `principal_id` at `now`, unless

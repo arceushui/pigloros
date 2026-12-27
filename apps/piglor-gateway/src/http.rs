@@ -1235,9 +1235,8 @@ const fn request_problem(error: &GatewayError) -> ProblemShape {
         GatewayError::ActionAuthorizationUnavailable | GatewayError::AuthorizationUnavailable => {
             (Code::Unauthenticated, StatusCode::UNAUTHORIZED, false)
         }
-        GatewayError::IngressConflict => (Code::IdempotencyConflict, StatusCode::CONFLICT, false),
-        GatewayError::IncompatibleProfile => {
-            (Code::IncompatibleProfile, StatusCode::CONFLICT, false)
+        GatewayError::IngressConflict | GatewayError::IncompatibleProfile => {
+            conflict_problem(error)
         }
         GatewayError::ActionObservationStale | GatewayError::StaleEventCursor => {
             (Code::AppendConflict, StatusCode::CONFLICT, false)
@@ -1264,6 +1263,17 @@ const fn request_problem(error: &GatewayError) -> ProblemShape {
         ),
         other => bound_problem(other),
     }
+}
+
+/// A request the current state of the Gateway refuses: a key another request
+/// holds, or a live profile the current trust policy refuses.
+const fn conflict_problem(error: &GatewayError) -> ProblemShape {
+    let code = if matches!(error, GatewayError::IncompatibleProfile) {
+        ProblemCodeV1::IncompatibleProfile
+    } else {
+        ProblemCodeV1::IdempotencyConflict
+    };
+    (code, StatusCode::CONFLICT, false)
 }
 
 const fn refusal_problem(error: &GatewayError) -> ProblemShape {
