@@ -243,9 +243,10 @@ flowchart TD
     S["ci_change_scope"] --> P["Fast preflight"]
     P --> C["Core: at most eight runners"]
     C --> R["cargo-crap"]
-    C --> N["Normal checks, with the ASan archive build: at most eight runners"]
+    C --> N["Normal checks: at most eight runners, one of them the ASan archive build"]
+    C --> B["ASan archive build"]
     C --> M["Mutation: up to sixteen shards on at most eight shard runners, plus the baseline"]
-    N --> A["ASan: seven shards on at most five runners, after the archive build only"]
+    B --> A["ASan: seven shards on at most five runners"]
     R --> G["ci-gate"]
     N --> G
     M --> G
@@ -395,10 +396,10 @@ successful normal stage and `cargo-crap` on `main`, not on pull requests.
 
 ### Mutation and ASan
 
-Neither lane uses the output of another normal check, so neither waits for one.
 Mutation begins once the complete core set passes; the ASan shards begin once
-the core set and `asan-build` pass. A failed normal check therefore does not
-stop them, but `ci-gate` requires every normal check, mutation and ASan.
+the core set and `asan-build` pass. Neither lane uses the output of any other
+normal check, so another normal check that fails does not stop them, but
+`ci-gate` requires every normal check, mutation and ASan.
 Mutation is changed-line scoped. A `mutation-plan` job lists the diff's mutants
 without building, cuts each package's mutants into equal slices and spreads
 them over at most sixteen shards, counting each run's build and baseline as six

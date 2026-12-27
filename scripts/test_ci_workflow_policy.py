@@ -1076,7 +1076,7 @@ STANDARD_STAGE_JOBS = frozenset(
         "asan-build",
     }
 )
-# These follow the core set too, but limit their own runners with max-parallel.
+# These follow the core set too, but their shards have their own max-parallel limits.
 SHARDED_JOBS = frozenset({"mutation-checks", "asan"})
 
 
@@ -3822,6 +3822,13 @@ class CiWorkflowPolicyTests(unittest.TestCase):
             "mutation-checks direct dependencies changed": lambda jobs: jobs[
                 "mutation-checks"
             ].update(needs=list(stages.STANDARD_STAGE_NEEDS)),
+            "modules-structure must wait for every standard-stage job": lambda jobs: jobs[
+                "modules-structure"
+            ].update(needs=[*stages.CORE_STAGE_NEEDS, "cargo-crap"]),
+            "depgraph starts although codeql is": lambda jobs: jobs["depgraph"].update(
+                {"if": stages.MAIN_REPORT_IF.replace(
+                    " && needs.codeql.result == 'success'", "")}
+            ),
             "asan direct dependencies changed": lambda jobs: jobs["asan"].update(
                 needs=[*stages.ASAN_NEEDS, "codeql"]
             ),
