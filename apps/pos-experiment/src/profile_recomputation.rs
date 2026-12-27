@@ -557,6 +557,7 @@ fn execute(
                 projections,
                 admitted.replay_claim,
                 run.timeline,
+                None,
                 &run.events,
             )
             .map_err(Halt::Refused)
