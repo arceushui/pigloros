@@ -10,16 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use pos_core::{ErasureReferenceV1, TimelineId};
 use ulid::Ulid;
 
-use super::records::{fork_operation, truncated, ClaimRecordV1, MAX_MEMBERS};
-
-const ACTOR_ROOT_CONTEXT: &str = "pigloros gateway counterfactual results v1";
-
-/// The `counterfactual-results` root Timeline of one actor.
-#[must_use]
-pub fn actor_results_root(actor: Ulid) -> TimelineId {
-    let key = blake3::derive_key(ACTOR_ROOT_CONTEXT, &actor.to_bytes());
-    TimelineId::from_ulid(Ulid::from_bytes(truncated(key)))
-}
+use super::records::{fork_operation, ClaimRecordV1, MAX_MEMBERS};
+pub use crate::host_timelines::actor_results_root;
 
 /// One stored claim as the startup rebuild reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +86,11 @@ impl CounterfactualTimelinesV1 {
         Ok(())
     }
 
+    /// Every Timeline of the set: the results roots, then the Fork Timelines.
+    pub fn timelines(&self) -> impl Iterator<Item = TimelineId> + '_ {
+        self.actor_roots.iter().chain(&self.children).copied()
+    }
+
     /// Add the results root of `actor`.
     pub fn insert_actor(&mut self, actor: Ulid) {
         self.actor_roots.insert(actor_results_root(actor));
@@ -109,6 +106,15 @@ impl CounterfactualTimelinesV1 {
     #[must_use]
     pub fn member(&self, claim_event_id: Ulid, member: u8) -> Option<TimelineId> {
         self.members.get(&(claim_event_id, member)).copied()
+    }
+
+    /// The claim member whose Fork Timeline `child` is.
+    #[must_use]
+    pub fn claim_of(&self, child: TimelineId) -> Option<(Ulid, u8)> {
+        self.members
+            .iter()
+            .find(|(_, member)| **member == child)
+            .map(|(claim_member, _)| *claim_member)
     }
 
     /// Whether `timeline` is a recorded results root or Fork Timeline.
