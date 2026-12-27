@@ -3,10 +3,11 @@
 use axum::{
     body::{to_bytes, Body},
     http::{header, Request, StatusCode},
+    response::IntoResponse,
 };
 use piglor_ledger::LedgerView;
-use pos_core::{EntityId, PrincipalRefV1};
-use pos_runtime::ErasureCoordinatorCompositionV1;
+use pos_core::{world_bodies_timeline, CanonicalBytes, EntityId, EventDraft, Kind, PrincipalRefV1};
+use pos_runtime::{ErasureCoordinatorCompositionV1, ErasureExecutionHostV1};
 use pos_store::{sqlite::SqliteStore, StoreConfig};
 use serde_json::Value;
 use tower::ServiceExt;
@@ -15,11 +16,16 @@ use ulid::Ulid;
 use super::*;
 use crate::{
     local_principal::{local_gateway, provision_on_host, LocalPrincipalProvisionV1},
-    mode_profile::{bind_test_store, test_attach_host, test_binding, GatewayModeProfileIdV1},
+    mode_profile::{
+        bind_test_store, migrate_gateway_mode_v1, test_attach_host, test_binding,
+        GatewayModeProfileIdV1, ModeBindingStaleResponseV1,
+    },
     operation::ACTOR_ENTITY_HEADER,
     router, spectator_router,
     startup::{open_recovered_erasure_host, GatewayHostStoreV1},
-    world_bodies::provision_world_bodies_on_host,
+    world_bodies::{
+        provision_world_bodies_on_host, WORLD_BODIES_EVENT_TYPE_V1, WORLD_BODIES_TIMELINE_NAME,
+    },
     AppState, GatewayOperationV1, LedgerWriteMode,
 };
 
@@ -213,6 +219,7 @@ fn world_bodies_and_generation_enforce_bounds() -> TestResult {
     assert_eq!(checked_generation(MAX_SAFE_JSON_INTEGER, 1, 0, 0), None);
     assert_eq!(checked_generation(MAX_SAFE_JSON_INTEGER, 0, 1, 0), None);
     assert_eq!(checked_generation(MAX_SAFE_JSON_INTEGER, 0, 0, 1), None);
+    assert_eq!(checked_generation(u64::MAX, 1, 0, 0), None);
 
     let overflow = GatewayAuthoringContextV1::build(AuthoringContextInputV1 {
         principal: principal(PRINCIPAL)?,
@@ -266,39 +273,61 @@ async fn send_get(
     Ok((status, cache, body))
 }
 
-#[tokio::test]
-async fn served_route_discloses_context_tracks_generations_and_enforces_auth() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let path = store_path(&directory)?;
-    bind_test_store(
-        &mut SqliteStore::open(&path)?,
-        GatewayModeProfileIdV1::Local,
-    )?;
-    let open_host = || {
-        open_recovered_erasure_host(
-            StoreConfig::Sqlite { path: path.clone() },
-            GatewayHostStoreV1::Standard,
-            &ErasureCoordinatorCompositionV1::closed(),
-        )
-    };
+fn open_sqlite_host(path: &str) -> TestResult<ErasureExecutionHostV1> {
+    Ok(open_recovered_erasure_host(
+        StoreConfig::Sqlite {
+            path: path.to_owned(),
+        },
+        GatewayHostStoreV1::Standard,
+        &ErasureCoordinatorCompositionV1::closed(),
+    )?)
+}
+
+fn provisioned_gateway(
+    path: &str,
+    profile: GatewayModeProfileIdV1,
+    grant: GatewayOperationV1,
+    governance: Option<EntityId>,
+    bodies_doc: Option<&str>,
+) -> TestResult<(Gateway, axum::Router)> {
+    bind_test_store(&mut SqliteStore::open(path)?, profile)?;
     let provision = LocalPrincipalProvisionV1::try_new_provisioned(
         &principal(PRINCIPAL)?,
         [entity(ACTOR)?],
-        [GatewayOperationV1::READ_SESSION],
+        [grant],
         None,
-        Some(entity(GOVERNANCE)?),
+        governance,
     )?;
-    provision_on_host(&mut open_host()?, &provision)?;
-    let body_doc_one = format!("schema_version = 1\nbodies = [\"{BODY_ONE}\"]\n");
-    provision_world_bodies_on_host(&mut open_host()?, &body_doc_one)?;
-
-    let binding = test_binding(GatewayModeProfileIdV1::Local, []);
-    let gateway = local_gateway(test_attach_host(open_host()?, &binding), None, &binding)?;
+    provision_on_host(&mut open_sqlite_host(path)?, &provision)?;
+    if let Some(doc) = bodies_doc {
+        provision_world_bodies_on_host(&mut open_sqlite_host(path)?, doc)?;
+    }
+    let binding = test_binding(profile, []);
+    let gateway = local_gateway(
+        test_attach_host(open_sqlite_host(path)?, &binding),
+        None,
+        &binding,
+    )?;
     let app = router(AppState {
         gateway: gateway.clone(),
         ledger_view: LedgerView::default(),
         ledger_write: LedgerWriteMode::Disabled,
     });
+    Ok((gateway, app))
+}
+
+#[tokio::test]
+async fn served_route_discloses_context_tracks_generations_and_enforces_auth() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = store_path(&directory)?;
+    let body_doc_one = format!("schema_version = 1\nbodies = [\"{BODY_ONE}\"]\n");
+    let (gateway, app) = provisioned_gateway(
+        &path,
+        GatewayModeProfileIdV1::Local,
+        GatewayOperationV1::READ_SESSION,
+        Some(entity(GOVERNANCE)?),
+        Some(&body_doc_one),
+    )?;
 
     let (status, cache, body) = send_get(&app, "/v1/authoring-context", Some(ACTOR), None).await?;
     assert_eq!(status, StatusCode::OK);
@@ -343,7 +372,7 @@ async fn served_route_discloses_context_tracks_generations_and_enforces_auth() -
     // and raising store redaction_generation advances both redaction_generation
     // and generation.
     let body_doc_two = format!("schema_version = 1\nbodies = [\"{BODY_TWO}\", \"{BODY_ONE}\"]\n");
-    provision_world_bodies_on_host(&mut open_host()?, &body_doc_two)?;
+    provision_world_bodies_on_host(&mut open_sqlite_host(&path)?, &body_doc_two)?;
     {
         let connection = rusqlite::Connection::open(&path)?;
         connection.execute(
@@ -353,7 +382,12 @@ async fn served_route_discloses_context_tracks_generations_and_enforces_auth() -
         )?;
     }
 
-    let gateway_two = local_gateway(test_attach_host(open_host()?, &binding), None, &binding)?;
+    let binding = test_binding(GatewayModeProfileIdV1::Local, []);
+    let gateway_two = local_gateway(
+        test_attach_host(open_sqlite_host(&path)?, &binding),
+        None,
+        &binding,
+    )?;
     let app_two = router(AppState {
         gateway: gateway_two.clone(),
         ledger_view: LedgerView::default(),
@@ -376,36 +410,41 @@ async fn served_route_discloses_context_tracks_generations_and_enforces_auth() -
 }
 
 #[tokio::test]
+async fn air_gapped_route_matches_golden_example() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = store_path(&directory)?;
+    let (gateway, app) = provisioned_gateway(
+        &path,
+        GatewayModeProfileIdV1::AirGapped,
+        GatewayOperationV1::READ_SESSION,
+        None,
+        None,
+    )?;
+
+    let (status, cache, body) = send_get(&app, "/v1/authoring-context", Some(ACTOR), None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cache.as_deref(), Some("no-store"));
+    let expected: Value = serde_json::from_str(include_str!(
+        "../../../../contracts/gateway/v1/examples/authoring-context-air-gapped.json"
+    ))?;
+    assert_eq!(body, expected["response"]["body"]);
+    drop(app);
+    gateway.shutdown().await?;
+    drop(gateway);
+    Ok(())
+}
+
+#[tokio::test]
 async fn missing_session_read_grant_is_forbidden() -> TestResult {
     let directory = tempfile::tempdir()?;
     let path = store_path(&directory)?;
-    bind_test_store(
-        &mut SqliteStore::open(&path)?,
+    let (gateway, app) = provisioned_gateway(
+        &path,
         GatewayModeProfileIdV1::Local,
-    )?;
-    let open_host = || {
-        open_recovered_erasure_host(
-            StoreConfig::Sqlite { path: path.clone() },
-            GatewayHostStoreV1::Standard,
-            &ErasureCoordinatorCompositionV1::closed(),
-        )
-    };
-    let provision = LocalPrincipalProvisionV1::try_new_provisioned(
-        &principal(PRINCIPAL)?,
-        [entity(ACTOR)?],
-        [GatewayOperationV1::CREATE_TIMELINE],
+        GatewayOperationV1::CREATE_TIMELINE,
         None,
         None,
     )?;
-    provision_on_host(&mut open_host()?, &provision)?;
-
-    let binding = test_binding(GatewayModeProfileIdV1::Local, []);
-    let gateway = local_gateway(test_attach_host(open_host()?, &binding), None, &binding)?;
-    let app = router(AppState {
-        gateway: gateway.clone(),
-        ledger_view: LedgerView::default(),
-        ledger_write: LedgerWriteMode::Disabled,
-    });
 
     let (status, _, body) = send_get(&app, "/v1/authoring-context", Some(ACTOR), None).await?;
     assert_eq!(status, StatusCode::FORBIDDEN);
@@ -489,36 +528,91 @@ async fn a_gateway_protecting_nothing_has_no_authoring_context() -> TestResult {
 }
 
 #[tokio::test]
+async fn corrupt_world_bodies_and_stale_mode_binding_fail_closed() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = store_path(&directory)?;
+    let body_doc = format!("schema_version = 1\nbodies = [\"{BODY_ONE}\"]\n");
+    let (gateway, app) = provisioned_gateway(
+        &path,
+        GatewayModeProfileIdV1::Local,
+        GatewayOperationV1::READ_SESSION,
+        None,
+        Some(&body_doc),
+    )?;
+
+    // Append a corrupt WBD1 record after startup: authorization still succeeds,
+    // so GET /v1/authoring-context exercises the post-authorization record error
+    // path over HTTP.
+    let binding = test_binding(GatewayModeProfileIdV1::Local, []);
+    let mut writer = test_attach_host(open_sqlite_host(&path)?, &binding);
+    let timeline = world_bodies_timeline();
+    let corrupt_draft = EventDraft::new(
+        EntityId::from_ulid(timeline.inner()),
+        Kind::new(WORLD_BODIES_EVENT_TYPE_V1),
+        CanonicalBytes::from_vec(vec![0xff]),
+    );
+    writer
+        .command_sender()?
+        .open_root_timeline(timeline, WORLD_BODIES_TIMELINE_NAME)?;
+    writer
+        .command_sender()?
+        .append_bounded(timeline, &[corrupt_draft], u64::MAX)?;
+    drop(writer);
+
+    let (corrupt_status, corrupt_cache, corrupt_body) =
+        send_get(&app, "/v1/authoring-context", Some(ACTOR), None).await?;
+    assert_eq!(corrupt_status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(corrupt_cache.as_deref(), Some("no-store"));
+    assert_eq!(corrupt_body["code"], "internal-safe-failure");
+    drop(app);
+
+    // Migrating the store's mode binding makes the live host's fenced snapshot
+    // read fail closed with ModeBindingStale (503 + ModeBindingStaleResponseV1).
+    let permit = gateway
+        .authorize_operation(
+            GatewayOperationV1::READ_SESSION,
+            Some(entity(ACTOR)?),
+            None,
+            None,
+        )
+        .await?;
+    migrate_gateway_mode_v1(
+        &path,
+        GatewayModeProfileIdV1::Local,
+        GatewayModeProfileIdV1::AirGapped,
+    )?;
+    let stale_err = gateway
+        .authoring_context_v1(&permit)
+        .await
+        .err()
+        .ok_or("stale mode binding must fail closed")?;
+    assert!(matches!(
+        stale_err,
+        GatewayError::Store(CoreError::ModeBindingStale)
+    ));
+    let stale_response = stale_err.into_response();
+    assert_eq!(stale_response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(stale_response
+        .extensions()
+        .get::<ModeBindingStaleResponseV1>()
+        .is_some());
+    drop(permit);
+    gateway.shutdown().await?;
+    drop(gateway);
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_unreadable_store_snapshot_refuses_the_context() -> TestResult {
     let directory = tempfile::tempdir()?;
     let path = store_path(&directory)?;
-    bind_test_store(
-        &mut SqliteStore::open(&path)?,
+    let (gateway, app) = provisioned_gateway(
+        &path,
         GatewayModeProfileIdV1::Local,
-    )?;
-    let open_host = || {
-        open_recovered_erasure_host(
-            StoreConfig::Sqlite { path: path.clone() },
-            GatewayHostStoreV1::Standard,
-            &ErasureCoordinatorCompositionV1::closed(),
-        )
-    };
-    let provision = LocalPrincipalProvisionV1::try_new_provisioned(
-        &principal(PRINCIPAL)?,
-        [entity(ACTOR)?],
-        [GatewayOperationV1::READ_SESSION],
+        GatewayOperationV1::READ_SESSION,
         None,
         None,
     )?;
-    provision_on_host(&mut open_host()?, &provision)?;
-
-    let binding = test_binding(GatewayModeProfileIdV1::Local, []);
-    let gateway = local_gateway(test_attach_host(open_host()?, &binding), None, &binding)?;
-    let app = router(AppState {
-        gateway: gateway.clone(),
-        ledger_view: LedgerView::default(),
-        ledger_write: LedgerWriteMode::Disabled,
-    });
     let permit = gateway
         .authorize_operation(
             GatewayOperationV1::READ_SESSION,
@@ -532,9 +626,10 @@ async fn an_unreadable_store_snapshot_refuses_the_context() -> TestResult {
     drop(permit);
     drop(gateway);
 
-    let (status, cache, _) = send_get(&app, "/v1/authoring-context", Some(ACTOR), None).await?;
+    let (status, cache, body) = send_get(&app, "/v1/authoring-context", Some(ACTOR), None).await?;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(cache.as_deref(), Some("no-store"));
+    assert_eq!(body["code"], "temporarily-unavailable");
     drop(app);
     Ok(())
 }

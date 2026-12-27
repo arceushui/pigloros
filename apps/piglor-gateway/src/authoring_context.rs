@@ -204,28 +204,24 @@ fn parse_semver_component(part: &str) -> Option<u32> {
 }
 
 fn parse_strict_semver_core(version: &str) -> Option<SemVerCoreV1> {
-    let mut parts = version.split('.');
-    let major = parse_semver_component(parts.next()?)?;
-    let minor = parse_semver_component(parts.next()?)?;
-    let patch = parse_semver_component(parts.next()?)?;
-    parts.next().is_none().then_some(SemVerCoreV1 {
-        major,
-        minor,
-        patch,
+    let (major, rest) = version.split_once('.')?;
+    let (minor, patch) = rest.split_once('.')?;
+    Some(SemVerCoreV1 {
+        major: parse_semver_component(major)?,
+        minor: parse_semver_component(minor)?,
+        patch: parse_semver_component(patch)?,
     })
 }
 
 /// Sum the four monotonic inputs of `AuthoringContext.generation` and enforce
-/// the I-JSON safe integer bound on both `redaction_generation` and the sum.
+/// the I-JSON safe integer bound on the sum (which also bounds each unsigned
+/// term, including `redaction_generation`).
 fn checked_generation(
     session_generation: u64,
     redaction_generation: u64,
     world_bodies_head: u64,
     catalogue_generation: u64,
 ) -> Option<u64> {
-    if redaction_generation > MAX_SAFE_JSON_INTEGER {
-        return None;
-    }
     session_generation
         .checked_add(redaction_generation)
         .and_then(|total| total.checked_add(world_bodies_head))
@@ -250,6 +246,11 @@ fn is_domain_key(value: &str) -> bool {
 fn canonical_admitted_plugins(
     entries: &[AdmittedPluginEntryV1],
 ) -> Result<Vec<AdmittedPluginV1>, GatewayError> {
+    if entries.len() > MAX_REQUIRED_PLUGINS_V1 {
+        return Err(GatewayError::Store(CoreError::Storage(
+            "admitted plugin count exceeds contract bound".to_owned(),
+        )));
+    }
     let mut plugins = Vec::with_capacity(entries.len());
     for entry in entries {
         if !is_domain_key(&entry.plugin_id) {
@@ -270,11 +271,6 @@ fn canonical_admitted_plugins(
                 .to_hex()
                 .to_string(),
         });
-    }
-    if plugins.len() > MAX_REQUIRED_PLUGINS_V1 {
-        return Err(GatewayError::Store(CoreError::Storage(
-            "admitted plugin count exceeds contract bound".to_owned(),
-        )));
     }
     plugins.sort_by(|left, right| {
         left.plugin_id
@@ -305,16 +301,16 @@ fn catalogue_plugins(catalogue: &ScenarioRoomCatalogueV1) -> Vec<AdmittedPluginE
 }
 
 fn canonical_world_bodies(bodies: &[EntityId]) -> Result<Vec<String>, GatewayError> {
+    if bodies.len() > MAX_WORLD_BODIES {
+        return Err(GatewayError::Store(CoreError::Storage(
+            "world bodies count exceeds contract bound".to_owned(),
+        )));
+    }
     let mut sorted = bodies.iter().map(ToString::to_string).collect::<Vec<_>>();
     sorted.sort_unstable();
     if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
         return Err(GatewayError::Store(CoreError::Storage(
             "world bodies contain duplicate identifiers".to_owned(),
-        )));
-    }
-    if sorted.len() > MAX_WORLD_BODIES {
-        return Err(GatewayError::Store(CoreError::Storage(
-            "world bodies count exceeds contract bound".to_owned(),
         )));
     }
     Ok(sorted)

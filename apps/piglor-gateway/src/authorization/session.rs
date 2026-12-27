@@ -72,9 +72,7 @@ struct GatewaySessionV1 {
 impl GatewaySessionV1 {
     /// The authority generation (D8): authority head plus consent head.
     const fn generation(&self) -> u64 {
-        self.authority_head
-            .as_u64()
-            .saturating_add(self.consent_head.as_u64())
+        session_generation(self.authority_head, self.consent_head)
     }
 
     /// The `Session` resource of the Gateway v1 contract.
@@ -135,6 +133,12 @@ impl GatewaySessionV1 {
     }
 }
 
+const fn session_generation(authority_head: Seq, consent_head: Seq) -> u64 {
+    authority_head
+        .as_u64()
+        .saturating_add(consent_head.as_u64())
+}
+
 fn session_authority_heads(
     authority_head: Seq,
     consented: Option<&GatewayConsentedAuthorityV1>,
@@ -161,15 +165,13 @@ impl GatewayAuthorization {
             pinned.view.authority().head_position(),
             pinned.consented.as_ref(),
         );
-        let session_generation = authority_head
-            .as_u64()
-            .saturating_add(consent_head.as_u64());
-        let governance_record_id = self.governance_record();
+        let generation = session_generation(authority_head, consent_head);
+        let governance_record_id = Self::pinned_governance_record(&pinned);
         self.session_mode
             .clone()
             .map(|mode| AuthoringContextAuthorityV1 {
                 principal: decision.principal().clone(),
-                session_generation,
+                session_generation: generation,
                 mode,
                 governance_record_id,
             })

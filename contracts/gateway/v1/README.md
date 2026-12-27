@@ -76,8 +76,9 @@ Every operation has an `operationId` and an `x-pigloros-status`:
   every other response enumeration except the problem `code`.
 - `mode_profile` is the Gateway execution-mode profile (GMP1) the resource was produced
   under: its ID (`gateway-mode-local-v1` or `gateway-mode-air-gapped-v1`), mode, digest and the
-  store `binding_epoch` recorded in the producing commit's evidence. Only `Session` reports the
-  current binding, with the operator's `network_grants` and the Principal's `network` (`absent`
+  store `binding_epoch` recorded in the producing commit's evidence. `Session` and
+  `AuthoringContext` report the current binding; only `Session` adds the operator's
+  `network_grants` and the Principal's `network` (`absent`
   in Air-Gapped mode; in Local mode `capability-granted` only for a Principal holding
   `gateway.network.v1`, a capability that authorizes no operation in v1, otherwise `denied`). An
   `Export` (`GET /v1/me/exports/{export_id}`) lists every produced-under binding in

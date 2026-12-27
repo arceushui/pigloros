@@ -740,8 +740,9 @@ async fn get_authoring_context(
     authority: OperationAuthority<ReadSessionOperation>,
 ) -> Result<Json<serde_json::Value>, GatewayError> {
     let permit = authority.authorize(&state.gateway, None).await?;
-    let body = state.gateway.authoring_context_v1(&permit).await?;
-    Ok(Json(body))
+    let response = state.gateway.authoring_context_v1(&permit).await.map(Json);
+    drop(permit);
+    response
 }
 
 async fn create_scenario_room(

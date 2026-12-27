@@ -275,8 +275,8 @@ impl ScenarioRoomCatalogueV1 {
         }
     }
 
-    /// Iterate `(plugin_id, version, release_digest)` entries bundled in this
-    /// catalogue.
+    /// Iterate `(plugin_id, version, capability_set_hash)` entries bundled in
+    /// this catalogue.
     pub fn plugins(&self) -> impl Iterator<Item = (&str, &str, Hash)> {
         self.plugins.iter().map(|plugin| {
             (

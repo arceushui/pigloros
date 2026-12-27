@@ -584,8 +584,9 @@ fn mode_profile_fields(
     id: GatewayModeProfileIdV1,
     digest_hex: &str,
     binding_epoch: NonZeroU64,
+    capacity: usize,
 ) -> serde_json::Map<String, serde_json::Value> {
-    let mut fields = serde_json::Map::with_capacity(7);
+    let mut fields = serde_json::Map::with_capacity(capacity);
     fields.insert(
         "profile_kind".to_owned(),
         serde_json::Value::String("gateway-mode-v1".to_owned()),
@@ -613,7 +614,7 @@ impl GatewaySessionModeV1 {
     /// The `SessionModeProfile` of a Principal that does or does not hold
     /// [`GATEWAY_NETWORK_CAPABILITY_V1`].
     pub(crate) fn disclosure(&self, network_capability: bool) -> serde_json::Value {
-        let mut fields = mode_profile_fields(self.id, &self.digest_hex, self.binding_epoch);
+        let mut fields = mode_profile_fields(self.id, &self.digest_hex, self.binding_epoch, 7);
         fields.insert(
             "network_grants".to_owned(),
             serde_json::json!(self.network_grants),
@@ -634,6 +635,7 @@ impl GatewaySessionModeV1 {
             self.id,
             &self.digest_hex,
             self.binding_epoch,
+            5,
         ))
     }
 
@@ -642,7 +644,7 @@ impl GatewaySessionModeV1 {
         self.network_allowed
     }
 
-    /// The disclosed digest and binding epoch the Session provenance binds.
+    /// The disclosed digest and binding epoch a host provenance digest binds.
     pub(crate) const fn provenance_fields(&self) -> (&str, u64) {
         (self.digest_hex.as_str(), self.binding_epoch.get())
     }
@@ -664,6 +666,7 @@ impl GatewayProducedUnderV1 {
             self.id,
             &self.digest_hex,
             self.binding_epoch,
+            5,
         ))
     }
 

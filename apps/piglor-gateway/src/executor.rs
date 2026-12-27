@@ -2717,21 +2717,26 @@ impl WorkerCommandV1 for AuthoringContextSnapshotCommand {
     }
 }
 
-fn sender_redaction_generation(
+fn sender_authoring_context_snapshot(
     reads: &mut ErasureReadSenderV1<'_>,
-) -> Result<u64, ErasureHostErrorV1> {
-    reads.export_redaction_generation()
+) -> Result<(u64, Vec<Event>), ErasureHostErrorV1> {
+    reads.export_redaction_generation().and_then(|generation| {
+        crate::world_bodies::recorded_events_on_sender(reads).map(|events| (generation, events))
+    })
+}
+
+fn world_bodies_record_error(error: crate::world_bodies::WorldBodiesErrorV1) -> StoreExecutorError {
+    StoreExecutorError::Store(CoreError::Storage(error.to_string()))
 }
 
 fn read_host_authoring_context_snapshot(
     host: &mut ErasureExecutionHostV1,
 ) -> Result<AuthoringContextStoreSnapshotV1, StoreExecutorError> {
-    let redaction_generation = host
-        .read_fenced(sender_redaction_generation)
+    let (redaction_generation, events) = host
+        .read_fenced(sender_authoring_context_snapshot)
         .map_err(consent_read::executor_error)?;
     let (world_bodies_head, world_bodies) =
-        crate::world_bodies::recorded_world_bodies_with_head(host)
-            .map_err(|error| StoreExecutorError::Store(CoreError::Storage(error.to_string())))?;
+        crate::world_bodies::latest_bodies_with_head(&events).map_err(world_bodies_record_error)?;
     Ok(AuthoringContextStoreSnapshotV1 {
         redaction_generation,
         world_bodies_head,
