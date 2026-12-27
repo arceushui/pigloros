@@ -307,6 +307,7 @@ pub(crate) async fn supervise<P: ReceiptPurgeV1>(
         let Some(port) = source() else {
             readiness.set_ready(false);
             telemetry.receipt_unready();
+            telemetry.receipt_state(WorkerStateV1::Stopped);
             break;
         };
         let report = run_pass(&port, scheduled_at, budgets).await;

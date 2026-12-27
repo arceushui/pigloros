@@ -4,7 +4,11 @@
 #[cfg(target_os = "linux")]
 mod routes;
 
-use std::time::Duration;
+use std::{
+    fmt::Write as _,
+    sync::{Mutex, PoisonError},
+    time::Duration,
+};
 
 use axum::{body::Body, http::Request, http::StatusCode, Router};
 use piglor_ledger::LedgerView;
@@ -32,6 +36,9 @@ const PRINCIPAL: &str = "01JC0GATEWAYW90PR1NC1PA1A1";
 const ACTOR: &str = "01JC0GATEWAYF1XTVREACT0R00";
 /// A root Timeline whose identifier is the same in every run.
 const TIMELINE: &str = "01JC0GATEWAYW90T1ME11NE001";
+/// Every URI and body sent and every answer received, which between them name
+/// each identifier a request used.
+static TRANSCRIPT: Mutex<String> = Mutex::new(String::new());
 
 fn id(text: &str) -> TestResult<Ulid> {
     Ok(Ulid::from_string(text)?)
@@ -84,6 +91,7 @@ async fn send(
     headers: &[(&str, &str)],
     body: String,
 ) -> TestResult<(StatusCode, String)> {
+    let sent = format!("{uri} {body} ");
     let mut builder = Request::builder()
         .header("host", "localhost")
         .header("content-type", "application/json")
@@ -96,7 +104,11 @@ async fn send(
     let response = app.clone().oneshot(builder.body(Body::from(body))?).await?;
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await?;
-    Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
+    let answer = String::from_utf8_lossy(&bytes).into_owned();
+    let mut transcript = TRANSCRIPT.lock().unwrap_or_else(PoisonError::into_inner);
+    writeln!(transcript, "{sent}{answer}")?;
+    drop(transcript);
+    Ok((status, answer))
 }
 
 /// The answer to a POST of `body` to `uri` under the idempotency key `key`.

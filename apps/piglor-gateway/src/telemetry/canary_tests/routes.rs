@@ -9,7 +9,7 @@ use std::{
     fmt::Write as _,
     fs,
     path::Path,
-    sync::Arc,
+    sync::{Arc, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -20,22 +20,30 @@ use pos_core::{
     GeoLocationAdmissionFenceV1, OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore,
     PrincipalRefV1,
 };
+use pos_plugin_geo::{
+    CompactLocationMetadata, CompactLocationObservation, SourceTimeBucket, V1SpatialCloaker,
+    Wgs84Point,
+};
 use pos_plugin_ledger::TomlLedgerStore;
 use pos_runtime::ErasureExecutionHostV1;
-use pos_store::{memory::MemoryStore, StoreConfig};
+use pos_store::{sqlite::SqliteStore, StoreConfig};
 use serde_json::{json, Value};
+use ulid::Ulid;
 
-use super::{app_of, id, post, preference, send, signal, TestResult, ACTOR, PRINCIPAL};
+use super::{app_of, id, post, preference, send, signal, TestResult, ACTOR, PRINCIPAL, TRANSCRIPT};
 use crate::{
     authorization::test_authorization_for,
     counterfactual_routes::tests::Installed,
     decision_preview::{
         route::tests::body_of,
-        tests::{on_host, seam, seed, served_granting, Served},
+        tests::{on_host, seam, seed, served_granting, store_path, Served, OTHER_ACTOR},
     },
-    executor::counterfactual::{
-        admission::tests::{installed_for, record_factual},
-        records::RoomRevisionRefV1,
+    executor::{
+        counterfactual::{
+            admission::tests::{installed_for, record_factual},
+            records::RoomRevisionRefV1,
+        },
+        decision_preview::tests::PRINCIPAL as PREVIEW_PRINCIPAL,
     },
     gateway_with_erasure_host_and_authorization,
     local_erasure_composition::{
@@ -69,8 +77,20 @@ const PREVIEW_ENSEMBLES: &str = "/v1/decision-previews/{preview_id}/ensembles";
 const OWNTRACKS_HANDLE: [u8; 32] = [0; 32];
 const OWNTRACKS_SECRET: [u8; 32] = [0xC7; 32];
 const OWNTRACKS_OWNER_KEY: [u8; 32] = [0x5B; 32];
-/// The location an `OwnTracks` report carries.
+/// A secret the paired `OwnTracks` device does not hold.
+const WRONG_SECRET: [u8; 32] = [0xD9; 32];
+/// The location the accepted `OwnTracks` report carries.
 const LOCATION: [&str; 2] = ["48.8583701", "2.2944813"];
+/// The location the report under the wrong secret carries.
+const REFUSED_LOCATION: [&str; 2] = ["51.5007292", "-0.1246254"];
+/// The request lines of the refusals past validation.
+const REFUSALS: [&str; 5] = [
+    "route=/v1/scenario-rooms status=409 code=idempotency-conflict",
+    "route=/v1/scenario-rooms/{room_id}/revisions status=409 code=append-conflict",
+    "route=/v1/bridges/owntracks status=401 code=unauthenticated",
+    "route=/v1/bridges/owntracks status=503 code=temporarily-unavailable",
+    "route=/v1/timelines/{timeline_id}/signals status=503 code=temporarily-unavailable",
+];
 
 /// The unpadded standard Base64 of `bytes`.
 fn base64(bytes: &[u8]) -> String {
@@ -126,6 +146,30 @@ async fn accepted(
     assert_eq!(answered, status, "{route}: {answer}");
     assert_commits(gateway, route, before);
     Ok(answer)
+}
+
+/// Check that the store at `path` holds one Timeline named `canary`.
+fn assert_named(path: &str, canary: &str) -> TestResult {
+    let connection = rusqlite::Connection::open(path)?;
+    let named: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM timelines WHERE name = ?1",
+        [canary],
+        |row| row.get(0),
+    )?;
+    assert_eq!(named, 1, "{canary}");
+    Ok(())
+}
+
+/// Check that an Event of the store at `path` holds `canary`.
+fn assert_recorded(path: &str, canary: &str) -> TestResult {
+    let connection = rusqlite::Connection::open(path)?;
+    let recorded: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM events WHERE instr(payload, ?1) > 0",
+        [canary.as_bytes()],
+        |row| row.get(0),
+    )?;
+    assert!(recorded > 0, "{canary}");
+    Ok(())
 }
 
 /// GET `uri` and require the answer to hold `canary`, which was stored.
@@ -250,24 +294,32 @@ async fn stored_canaries(served: (&Gateway, &Router)) -> TestResult<(String, Vec
         StatusCode::CREATED,
     )
     .await?;
-    assert!(weights.contains("canary_preference_dimension"));
+    let weights = member(&weights, "id")?;
+    let read = format!("/v1/preferences/{weights}/revisions/1");
+    assert_stored(app, &read, "canary_preference_dimension").await?;
     let spec = accepted(
         served,
         ("/v1/option-specs", "/v1/option-specs"),
         "canary-option-key",
-        &option_spec("coast", "city"),
+        &option_spec(
+            ["coast", "city"],
+            "canary-option-label",
+            "canary-option-tag",
+        ),
         StatusCode::CREATED,
     )
     .await?;
-    assert!(spec.contains("canary-option-label") && spec.contains("canary-option-tag"));
-    let ids = vec![timeline, member(&weights, "id")?, member(&spec, "id")?];
-    Ok((signals, ids))
+    let spec = member(&spec, "id")?;
+    let read = format!("/v1/option-specs/{spec}/revisions/1");
+    assert_stored(app, &read, "canary-option-label").await?;
+    assert_stored(app, &read, "canary-option-tag").await?;
+    Ok((signals, vec![timeline, weights, spec]))
 }
 
-fn option_spec(first: &str, second: &str) -> Value {
-    let option = |key: &str| json!({"key": key, "label": "canary-option-label", "tags": ["canary-option-tag"]});
+fn option_spec(keys: [&str; 2], label: &str, tag: &str) -> Value {
+    let option = |key: &str| json!({"key": key, "label": label, "tags": [tag]});
     let mut body = json!({"schema_version": 1});
-    body["options"] = json!([option(first), option(second)]);
+    body["options"] = json!(keys.map(option));
     body
 }
 
@@ -299,8 +351,16 @@ async fn prediction_canaries(served: (&Gateway, &Router), ledger: &Path) -> Test
     Ok(())
 }
 
-/// A Scenario Room and its next revision under `consent`; returns its
-/// identifier.
+/// POST `body` to `uri` under `key` and require the `409` problem `code`.
+async fn conflicting(app: &Router, uri: &str, key: &str, body: &Value, code: &str) -> TestResult {
+    let (status, answer) = post(app, uri, key, body).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(member(&answer, "code")?, code, "{answer}");
+    Ok(())
+}
+
+/// A Scenario Room and its next revision under `consent`, and a conflicting
+/// request of each; returns the room's identifier.
 async fn room_canaries(served: (&Gateway, &Router), consent: &str) -> TestResult<String> {
     let example: Value = serde_json::from_str(include_str!(
         "../../../../../contracts/gateway/v1/compatibility/examples/scenario-room-create.json"
@@ -328,6 +388,30 @@ async fn room_canaries(served: (&Gateway, &Router), consent: &str) -> TestResult
         StatusCode::CREATED,
     )
     .await?;
+    let mut reused = create.clone();
+    reused["descriptor"]["initial_conditions"][0]["dimension"] =
+        json!("canary_reused_key_dimension");
+    let uri = "/v1/scenario-rooms";
+    conflicting(
+        served.1,
+        uri,
+        "canary-room-key",
+        &reused,
+        "idempotency-conflict",
+    )
+    .await?;
+    descriptor["initial_conditions"][0]["dimension"] = json!("canary_stale_dimension");
+    let stale = json!({"parent_revision": 1, "descriptor": descriptor});
+    conflicting(
+        served.1,
+        &revisions,
+        "canary-stale-key",
+        &stale,
+        "append-conflict",
+    )
+    .await?;
+    let first = format!("{revisions}/1");
+    assert_stored(served.1, &first, "canary_room_dimension").await?;
     let derived = format!("{revisions}/2");
     assert_stored(served.1, &derived, "canary_derived_dimension").await?;
     Ok(room)
@@ -372,23 +456,32 @@ async fn subject_canaries(served: (&Gateway, &Router), consent: &str) -> TestRes
     ])
 }
 
-/// Requests the Gateway refuses, each carrying canaries.
+/// Requests the Gateway refuses, each carrying its own canaries.
 async fn refused_canaries(app: &Router) -> TestResult {
-    let duplicate = option_spec("coast", "coast");
-    let (status, _) = post(app, "/v1/option-specs", "canary-path", &duplicate).await?;
+    let duplicate = option_spec(
+        ["coast", "coast"],
+        "canary-duplicate-label",
+        "canary-duplicate-tag",
+    );
+    let (status, _) = post(app, "/v1/option-specs", "canary-duplicate-key", &duplicate).await?;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let truncated = "{\"name\":\"canary-broken-json".to_owned();
     let (status, _) = send(app, ("POST", "/v1/timelines"), &[], truncated).await?;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let secrets = [
-        ("authorization", "canary-password"),
-        ("cookie", "canary-cookie"),
-        ("x-canary", "canary-header"),
+        ("authorization", "canary-events-password"),
+        ("cookie", "canary-events-cookie"),
+        ("x-canary", "canary-events-header"),
     ];
-    let uri = "/v1/timelines/canary-path/events?password=canary-query";
+    let uri = "/v1/timelines/canary-events-path/events?password=canary-events-query";
     let (status, _) = send(app, ("GET", uri), &secrets, String::new()).await?;
     assert!(status.is_client_error());
-    let uri = "/v1/canary-path?password=canary-query";
+    let secrets = [
+        ("authorization", "canary-unknown-password"),
+        ("cookie", "canary-unknown-cookie"),
+        ("x-canary", "canary-unknown-header"),
+    ];
+    let uri = "/v1/canary-unknown-path?password=canary-unknown-query";
     let (status, _) = send(app, ("POST", uri), &secrets, String::new()).await?;
     assert_eq!(status, StatusCode::NOT_FOUND);
     Ok(())
@@ -396,8 +489,10 @@ async fn refused_canaries(app: &Router) -> TestResult {
 
 /// A Timeline action, accepted and refused; returns the new Timeline.
 async fn world_canaries(telemetry: &TelemetryV1) -> TestResult<String> {
+    let directory = tempfile::tempdir()?;
+    let path = store_path(&directory)?;
     let host = ErasureExecutionHostV1::open_verified_empty(
-        StoreConfig::Memory,
+        StoreConfig::Sqlite { path: path.clone() },
         ErasureRecoveryLimitsV1::compiled_maximum(),
     )?;
     let mut gateway = gateway_with_erasure_host_and_authorization(
@@ -444,6 +539,7 @@ async fn world_canaries(telemetry: &TelemetryV1) -> TestResult<String> {
     action["payload"]["action_kind"] = json!("canary-action-kind");
     let (status, _) = post(&app, &actions, "canary-refused-key", &action).await?;
     assert!(status.is_client_error());
+    assert_named(&path, "canary-world-timeline")?;
     drop(app);
     drop(gateway);
     Ok(timeline)
@@ -532,6 +628,7 @@ async fn preview_canaries(telemetry: &TelemetryV1) -> TestResult<Vec<String>> {
     let plain = app_of(&served.gateway);
     preview_action((&served.gateway, &plain), acted).await?;
     let claims = fork_canaries(&served, &request, forked).await?;
+    assert_recorded(&store_path(&directory)?, "canary-rationale")?;
     let ids = [previews.clone(), claims, vec![served.consent.to_string()]].concat();
     drop((app, plain));
     drop(seamed);
@@ -539,8 +636,24 @@ async fn preview_canaries(telemetry: &TelemetryV1) -> TestResult<Vec<String>> {
     Ok(ids)
 }
 
-/// A Fork and an Ensemble of the preview `preview_id` of `request`; returns
-/// their claims.
+/// GET `uri` until its claim has ended, which the worker does without a
+/// composition, and require the answer to hold `canary`.
+async fn assert_ended(app: &Router, uri: &str, canary: &str) -> TestResult {
+    let waiting = Instant::now();
+    loop {
+        let (status, answer) = send(app, ("GET", uri), &[], String::new()).await?;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        if member(&answer, "state")? == "failed" {
+            assert!(answer.contains(canary), "{answer}");
+            return Ok(());
+        }
+        assert!(waiting.elapsed() < Duration::from_secs(30), "{answer}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A Fork and an Ensemble of the preview `preview_id` of `request`, which the
+/// counterfactual worker ends; returns their claims and the parent Timeline.
 async fn fork_canaries(
     served: &Served,
     request: &pos_runtime::PreviewRequestV1,
@@ -603,35 +716,71 @@ async fn fork_canaries(
         StatusCode::ACCEPTED,
     )
     .await?;
-    let claims = vec![
-        member(&forked, "request_id")?,
-        member(&grouped, "request_id")?,
-    ];
-    let read = format!("/v1/forks/{}", claims[0]);
-    assert_stored(&app, &read, "canary-fork-label").await?;
+    let forked = member(&forked, "request_id")?;
+    let grouped = member(&grouped, "request_id")?;
+    let worker = crate::counterfactual_service::start(&gateway, false, Arc::default()).await?;
+    let read = format!("/v1/forks/{forked}");
+    assert_ended(&app, &read, "canary-fork-label").await?;
+    let read = format!("/v1/ensembles/{grouped}");
+    assert_ended(&app, &read, "canary-member-label").await?;
+    worker.stop().await;
     drop(app);
     drop(gateway);
-    Ok(claims)
+    Ok(vec![forked, grouped, parent.to_string()])
 }
 
-/// The `Authorization` header of the paired `OwnTracks` device.
-fn owntracks_credential() -> String {
-    let hex = |bytes: [u8; 32]| {
-        bytes.iter().fold(String::new(), |mut hex, byte| {
-            write!(hex, "{byte:02x}").ok();
-            hex
-        })
-    };
-    let credential = format!("{}:{}", hex(OWNTRACKS_HANDLE), hex(OWNTRACKS_SECRET));
-    format!("Basic {}", base64(credential.as_bytes()))
+/// The bytes `bytes` as lower-case hex.
+fn hex(bytes: [u8; 32]) -> String {
+    bytes.iter().fold(String::new(), |mut hex, byte| {
+        write!(hex, "{byte:02x}").ok();
+        hex
+    })
 }
 
-/// A location report, accepted and refused; returns the paired identifiers.
+/// The `user:password` pair of the `OwnTracks` device holding `secret`.
+fn owntracks_pair(secret: [u8; 32]) -> String {
+    format!("{}:{}", hex(OWNTRACKS_HANDLE), hex(secret))
+}
+
+/// The location report for `location`.
+fn report([latitude, longitude]: [&str; 2]) -> String {
+    format!(r#"{{"_type":"location","lat":{latitude},"lon":{longitude},"tst":1}}"#)
+}
+
+/// The stored form of the accepted location.
+fn location_cell() -> TestResult<Vec<u8>> {
+    let point = Wgs84Point::new(48.858_370_1, 2.294_481_3)?;
+    let observation = CompactLocationObservation::new(
+        V1SpatialCloaker::new().cloak(point),
+        CompactLocationMetadata::v1(SourceTimeBucket::new(0)),
+    );
+    Ok(observation.canonical_bytes()?.as_slice().to_vec())
+}
+
+/// POST `report` under `secret` and require `status`.
+async fn reported(
+    app: &Router,
+    secret: [u8; 32],
+    report: String,
+    status: StatusCode,
+) -> TestResult {
+    let token = format!("Basic {}", base64(owntracks_pair(secret).as_bytes()));
+    let headers = [("authorization", token.as_str())];
+    let route = "/v1/bridges/owntracks";
+    let (answered, answer) = send(app, ("POST", route), &headers, report).await?;
+    assert_eq!(answered, status, "{answer}");
+    Ok(())
+}
+
+/// A location report, accepted and then refused as broken, under a wrong
+/// secret and by a closed store; returns the paired identifiers.
 async fn owntracks_canaries(telemetry: &TelemetryV1) -> TestResult<Vec<String>> {
     let mut material = b"pigloros/owntracks/verifier/v1\0".to_vec();
     material.extend_from_slice(&OWNTRACKS_HANDLE);
     material.extend_from_slice(&OWNTRACKS_SECRET);
-    let mut store = MemoryStore::new();
+    let directory = tempfile::tempdir()?;
+    let path = store_path(&directory)?;
+    let mut store = SqliteStore::open(&path)?;
     let timeline = store.create_timeline("canary-owntracks-timeline")?.id();
     let entity = EntityId::new();
     store.pair_owntracks_enrollment(OwnTracksEnrollmentRequestV1::new(
@@ -640,6 +789,7 @@ async fn owntracks_canaries(telemetry: &TelemetryV1) -> TestResult<Vec<String>> 
         GeoLocationAdmissionFenceV1::new(1, ([1; 32], 2, [2; 32]), (1, false, 3)),
         *blake3::keyed_hash(&OWNTRACKS_OWNER_KEY, &material).as_bytes(),
     ))?;
+    assert_named(&path, "canary-owntracks-timeline")?;
     let mut gateway = Gateway::new_with_owntracks_ingress_for_test(store, OWNTRACKS_OWNER_KEY);
     gateway.telemetry = telemetry.clone();
     let _token = gateway.record_grant_for_test(
@@ -666,18 +816,31 @@ async fn owntracks_canaries(telemetry: &TelemetryV1) -> TestResult<Vec<String>> 
         },
         &BTreeSet::new(),
     );
-    let route = "/v1/bridges/owntracks";
-    let credential = owntracks_credential();
-    let headers = [("authorization", credential.as_str())];
-    let [latitude, longitude] = LOCATION;
-    let report = format!(r#"{{"_type":"location","lat":{latitude},"lon":{longitude},"tst":1}}"#);
     let before = commits(&gateway);
-    let (status, answer) = send(&app, ("POST", route), &headers, report).await?;
-    assert_eq!(status, StatusCode::OK, "{answer}");
-    assert_commits(&gateway, route, before);
-    let truncated = format!("{{\"_type\":\"canary-location\",\"lat\":{latitude}");
-    let (status, _) = send(&app, ("POST", route), &headers, truncated).await?;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    reported(&app, OWNTRACKS_SECRET, report(LOCATION), StatusCode::OK).await?;
+    assert_commits(&gateway, "/v1/bridges/owntracks", before);
+    let connection = rusqlite::Connection::open(&path)?;
+    let stored: Vec<u8> = connection.query_row(
+        "SELECT payload FROM events WHERE event_type = 'geo.location'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(stored, location_cell()?);
+    drop(connection);
+    let [latitude, _] = LOCATION;
+    let truncated = format!("{{\"_type\":\"canary-broken-location\",\"lat\":{latitude}");
+    reported(&app, OWNTRACKS_SECRET, truncated, StatusCode::BAD_REQUEST).await?;
+    let refused = report(REFUSED_LOCATION);
+    reported(&app, WRONG_SECRET, refused, StatusCode::UNAUTHORIZED).await?;
+    gateway.shutdown().await?;
+    let closed = report(LOCATION);
+    reported(
+        &app,
+        OWNTRACKS_SECRET,
+        closed,
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await?;
     drop(app);
     drop(gateway);
     Ok(vec![timeline.to_string(), entity.to_string()])
@@ -700,32 +863,60 @@ async fn consent_of(app: &Router) -> TestResult<String> {
     Ok(consent.ok_or("a disclosed consent")?.to_owned())
 }
 
-/// Check that both sinks saw every `POST` route and no canary, identifier or
-/// key.
-fn assert_outputs(outputs: [&str; 2], identifiers: &[String], telemetry: &TelemetryV1) {
+/// Every ULID a request or an answer named.
+fn named_ulids() -> BTreeSet<String> {
+    let transcript = TRANSCRIPT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    transcript
+        .split(|letter: char| !letter.is_ascii_alphanumeric())
+        .filter(|word| word.len() == 26 && Ulid::from_string(word).is_ok())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Check that both sinks saw every `POST` route and refusal and no canary,
+/// identifier or key.
+fn assert_outputs(outputs: [&str; 2], identifiers: &BTreeSet<String>, telemetry: &TelemetryV1) {
     let [lines, metrics] = outputs;
     assert!(lines.contains("event=request") && lines.contains("event=task"));
     for (route, _) in COMMITS_PER_POST {
         let logged = format!("method=POST route={route} status=");
         assert!(lines.contains(&logged), "{route} in {lines}");
     }
-    assert!(
-        metrics.contains("piglor_receipt_maintenance_ready 1\n"),
-        "{metrics}"
-    );
-    let credential = owntracks_credential();
-    let keys: [&[u8]; 4] = [
+    for refusal in REFUSALS {
+        assert!(lines.contains(refusal), "{refusal} in {lines}");
+    }
+    for counted in [
+        "piglor_receipt_maintenance_ready 1\n",
+        "piglor_fork_claims_total{state=\"failed\"} 2\n",
+    ] {
+        assert!(metrics.contains(counted), "{metrics}");
+    }
+    let pairs = [OWNTRACKS_SECRET, WRONG_SECRET].map(owntracks_pair);
+    let tokens = pairs.each_ref().map(|pair| base64(pair.as_bytes()));
+    let keys: [&[u8]; 5] = [
         &telemetry.0.key,
         &SIGNER_SEED,
         &OWNTRACKS_SECRET,
+        &WRONG_SECRET,
         &OWNTRACKS_OWNER_KEY,
     ];
+    let canaries = ["canary", "osf.io"]
+        .into_iter()
+        .chain(LOCATION)
+        .chain(REFUSED_LOCATION)
+        .chain(pairs.iter().chain(&tokens).map(String::as_str));
     for output in outputs {
-        for text in ["canary", "osf.io", &credential].iter().chain(&LOCATION) {
+        for text in canaries.clone() {
             assert_absent(output, text.as_bytes());
         }
         for used in identifiers {
             assert_absent(output, used.as_bytes());
+            if let Ok(ulid) = Ulid::from_string(used) {
+                assert_absent(output, &ulid.to_bytes());
+            }
         }
         for key in keys {
             assert_absent(output, key);
@@ -752,7 +943,6 @@ async fn no_content_reaches_a_line_or_a_metric() -> TestResult {
     } = home(&telemetry)?;
     let held = hold_action_admission(&gateway);
     let maintenance = spawn_receipt_maintenance(&gateway, held);
-    let worker = crate::counterfactual_service::start(&gateway, false, Arc::default()).await?;
     assert!(await_series(&telemetry, "piglor_receipt_maintenance_ready 1\n").await);
     let app = app_with_ledger(&gateway, &ledger);
     let served = (&gateway, &app);
@@ -762,21 +952,35 @@ async fn no_content_reaches_a_line_or_a_metric() -> TestResult {
     identifiers.push(room_canaries(served, &consent).await?);
     identifiers.extend(subject_canaries(served, &consent).await?);
     refused_canaries(&app).await?;
+    assert_named(&world.fixture.path, "canary-timeline-name")?;
     identifiers.push(world_canaries(&telemetry).await?);
     identifiers.extend(preview_canaries(&telemetry).await?);
     identifiers.extend(owntracks_canaries(&telemetry).await?);
-    identifiers.extend([PRINCIPAL, ACTOR, GOVERNANCE, &consent].map(str::to_owned));
+    let mut identifiers: BTreeSet<String> = identifiers.into_iter().collect();
+    let fixed = [
+        PRINCIPAL,
+        ACTOR,
+        OTHER_ACTOR,
+        GOVERNANCE,
+        PREVIEW_BODY,
+        WORLD_BODY,
+        &consent,
+    ];
+    identifiers.extend(fixed.map(str::to_owned));
+    identifiers.insert(Ulid::from_bytes(PREVIEW_PRINCIPAL).to_string());
+    let named = named_ulids();
+    assert!(named.contains(PREVIEW_BODY) && named.contains(WORLD_BODY));
+    identifiers.extend(named);
     // The metrics as they are while the maintenance releases admission.
     let ready = series(&telemetry);
 
-    // A store failure, after the workers ran and stopped.
-    worker.stop().await;
+    // A store failure, after the workers stopped.
     driver.stop().await;
     maintenance.stop().await;
     gateway.shutdown().await?;
     let failed = signal("canary-failed-subject");
     let (status, _) = post(&app, &signals, "canary-failed-key", &failed).await?;
-    assert!(status.is_client_error() || status.is_server_error());
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     drop(sinks);
 
     let written = fs::read_to_string(&file)?;

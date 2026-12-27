@@ -536,16 +536,20 @@ async fn a_supervised_pass_is_counted_and_logs_no_line() {
     let readiness = ActionAdmissionReadinessV1::default();
     let port = ScriptedPort::of([done(MS)]);
     let task = supervised_to(&port, &readiness, 1, telemetry.clone());
+    sleep(Duration::from_mins(1)).await;
+    let passed = receipt_series(&telemetry);
+    assert_eq!(passed[1], "state{state=\"ready\"} 1");
+    assert_eq!(passed[15], "ready 1");
     assert!(task.await.is_ok());
     assert!(lines.take().is_empty());
     assert_eq!(
         receipt_series(&telemetry),
         [
             "state{state=\"startup_catch_up\"} 0",
-            "state{state=\"ready\"} 1",
+            "state{state=\"ready\"} 0",
             "state{state=\"retrying\"} 0",
             "state{state=\"stopping\"} 0",
-            "state{state=\"stopped\"} 0",
+            "state{state=\"stopped\"} 1",
             "phase{phase=\"startup\"} 1",
             "phase{phase=\"periodic\"} 0",
             "error{class=\"jitter\"} 0",

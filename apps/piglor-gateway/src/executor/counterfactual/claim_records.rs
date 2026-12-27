@@ -12,7 +12,7 @@ use ulid::Ulid;
 use super::{
     claim_run::{ClaimInputV1, WriteRefusalV1},
     commit::{read_actor_root, GatewayInterventionValuesV1, InterventionValuesErrorV1},
-    host::{append_terminal_marker, MarkerAppendV1, RequestsErrorV1},
+    host::{append_terminal_marker, RequestsErrorV1},
     records::{ClaimRecordV1, MemberResultV1, TerminalMarkerV1},
     timelines::actor_results_root,
 };
@@ -256,7 +256,7 @@ pub fn append_claim_marker(
     max_events: u64,
 ) -> Result<bool, WriteRefusalV1> {
     append_terminal_marker(host, marker, max_events)
-        .map(|answer| matches!(answer, MarkerAppendV1::Appended(_)))
+        .map(|answer| answer.was_appended())
         .map_err(marker_refusal)
 }
 
