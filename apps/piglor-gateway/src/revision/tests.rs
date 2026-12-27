@@ -1166,6 +1166,15 @@ async fn the_store_keeps_no_revision_content_or_blind_in_the_clear() -> TestResu
             assert!(!holds(&stored, text.as_bytes()), "{text}");
         }
     }
+    // A request digest covers its blind too, so no stored one matches a guess.
+    let connection = rusqlite::Connection::open(store_path(&served.directory)?)?;
+    let distinct: i64 = connection.query_row(
+        "SELECT COUNT(DISTINCT request_digest) FROM gateway_revision_requests",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(distinct, 4);
+    drop(connection);
     finish(served).await
 }
 
