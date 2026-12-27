@@ -9,7 +9,7 @@ use axum::{
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
-use pos_core::{CanonicalBytes, CoreError};
+use pos_core::{CanonicalBytes, ConsentError, CoreError};
 use pos_plugin_geo::{
     CompactLocationMetadata, CompactLocationObservation, SourceTimeBucket, V1SpatialCloaker,
     Wgs84Point,
@@ -85,13 +85,20 @@ fn owntracks_response(result: &Result<OwnTracksIngressResult, GatewayError>) -> 
             (StatusCode::OK, "[]").into_response()
         }
         Ok(OwnTracksIngressResult::Conflict)
-        | Err(GatewayError::Store(CoreError::GeographicAdmissionValidationFailed)) => {
-            error(ProblemV1::new(
-                ProblemCodeV1::Unauthorized,
-                StatusCode::FORBIDDEN,
-                "forbidden",
-            ))
-        }
+        | Err(
+            GatewayError::Store(CoreError::GeographicAdmissionValidationFailed)
+            | GatewayError::Consent(
+                ConsentError::NoConsent
+                | ConsentError::Revoked
+                | ConsentError::Expired
+                | ConsentError::ModalityNotGranted
+                | ConsentError::GeoResolutionNotPermitted,
+            ),
+        ) => error(ProblemV1::new(
+            ProblemCodeV1::Unauthorized,
+            StatusCode::FORBIDDEN,
+            "forbidden",
+        )),
         Err(GatewayError::Store(CoreError::GeographicAdmissionAuthenticationFailed)) => {
             error(ProblemV1::new(
                 ProblemCodeV1::Unauthenticated,
@@ -248,16 +255,22 @@ mod tests {
     }
 
     use super::{basic_credentials, minimize_location, owntracks_response, post_owntracks};
-    use crate::{Gateway, GatewayError, OwnTracksIngressResult};
+    use crate::{
+        problem::{ProblemCodeV1, ProblemV1},
+        Gateway, GatewayError, OwnTracksIngressResult, OwnTracksOwnerKey,
+    };
     use axum::{
         body::{to_bytes, Body},
         http::{header, HeaderMap, HeaderValue, StatusCode},
     };
     use pos_core::{
-        ConsentGrantPolicyV1, CoreError, EntityId, EventStore, GeoLocationAdmissionFenceV1,
-        OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore, TimelineId, TimelineMeta,
+        ConsentError, ConsentGrantPolicyV1, CoreError, EntityId, ErasureContainmentGateV1,
+        ErasureRecoveryLimitsV1, EventStore, GeoLocationAdmissionFenceV1,
+        OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore, Seq, TimelineId, TimelineMeta,
     };
-    use pos_store::{memory::MemoryStore, open_store, StoreConfig};
+    use pos_runtime::ErasureExecutionHostV1;
+    use pos_store::{memory::MemoryStore, open_store, sqlite::SqliteStore, StoreConfig};
+    use std::sync::Arc;
     use tokio::sync::mpsc;
 
     #[test]
@@ -359,17 +372,19 @@ mod tests {
     fn enrolled_store(
     ) -> Result<(MemoryStore, TimelineId, EntityId), Box<dyn std::error::Error + Send + Sync>> {
         let entity = EntityId::new();
-        enrolled_store_on(
-            TimelineMeta::root_owned("owntracks-http-test", entity),
-            entity,
-        )
+        let mut store = MemoryStore::new();
+        let meta = TimelineMeta::root_owned("owntracks-http-test", entity);
+        let timeline = store.create_timeline_with_meta(meta).test_ok()?.id();
+        pair(&mut store, timeline, entity)?;
+        Ok((store, timeline, entity))
     }
 
-    /// Pair `entity` on a Timeline made from `meta`, whoever owns it.
-    fn enrolled_store_on(
-        meta: TimelineMeta,
+    /// Pair `entity` on `timeline` with the credential of `authenticated_headers`.
+    fn pair(
+        store: &mut impl OwnTracksEnrollmentStore,
+        timeline: TimelineId,
         entity: EntityId,
-    ) -> Result<(MemoryStore, TimelineId, EntityId), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         const OWNER_KEY: [u8; 32] = [7; 32];
         let handle = [0; 32];
         let secret = [17; 32];
@@ -377,17 +392,15 @@ mod tests {
         material.extend_from_slice(b"pigloros/owntracks/verifier/v1\0");
         material.extend_from_slice(&handle);
         material.extend_from_slice(&secret);
-        let mut store = MemoryStore::new();
-        let timeline = store.create_timeline_with_meta(meta).test_ok()?;
         store
             .pair_owntracks_enrollment(OwnTracksEnrollmentRequestV1::new(
-                timeline.id(),
+                timeline,
                 entity,
                 GeoLocationAdmissionFenceV1::new(1, ([1; 32], 2, [2; 32]), (1, false, 3)),
                 *blake3::keyed_hash(&OWNER_KEY, &material).as_bytes(),
             ))
             .test_ok()?;
-        Ok((store, timeline.id(), entity))
+        Ok(())
     }
 
     fn consent_grant(subject_id: EntityId) -> ConsentGrantPolicyV1 {
@@ -476,6 +489,22 @@ mod tests {
         );
         assert_eq!(
             owntracks_response(&Ok(OwnTracksIngressResult::Unavailable)).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        for refusal in [
+            ConsentError::NoConsent,
+            ConsentError::Revoked,
+            ConsentError::Expired,
+            ConsentError::ModalityNotGranted,
+            ConsentError::GeoResolutionNotPermitted,
+        ] {
+            assert_eq!(
+                owntracks_response(&Err(GatewayError::Consent(refusal))).status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        assert_eq!(
+            owntracks_response(&Err(GatewayError::Consent(ConsentError::Quarantined))).status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(
@@ -747,42 +776,93 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_location_is_forbidden_unless_the_timeline_owner_sends_it() {
-        let result = a_location_is_forbidden_unless_the_timeline_owner_sends_it_impl().await;
+    async fn the_production_host_admits_only_the_consenting_timeline_owner() {
+        let result = the_production_host_admits_only_the_consenting_timeline_owner_impl().await;
         assert!(
             result.is_ok(),
-            "a_location_is_forbidden_unless_the_timeline_owner_sends_it failed: {result:?}"
+            "the_production_host_admits_only_the_consenting_timeline_owner failed: {result:?}"
         );
     }
 
-    async fn a_location_is_forbidden_unless_the_timeline_owner_sends_it_impl(
+    async fn the_production_host_admits_only_the_consenting_timeline_owner_impl(
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        const OWNER_KEY: [u8; 32] = [7; 32];
-        for meta in [
-            TimelineMeta::root_owned("another-persons", EntityId::new()),
-            TimelineMeta::root("ownerless"),
-        ] {
-            let (store, timeline, person) = enrolled_store_on(meta, EntityId::new())?;
-            let gateway = Gateway::new_with_owntracks_ingress_for_test(store, OWNER_KEY);
-            let _token = gateway.record_grant_for_test(timeline, &consent_grant(person));
-            let mut notices = gateway.subscribe();
-            let response = post_owntracks(
-                gateway.clone(),
-                authenticated_headers("application/json")?,
-                location_body(),
-            )
-            .await;
-            assert_eq!(response.status(), StatusCode::FORBIDDEN);
-            assert!(notices.try_recv().is_err());
-            let page = gateway
-                .read_events_page(&timeline.to_string(), 0, 10)
-                .await
-                .test_ok()?;
-            drop(gateway);
-            assert!(page.events.is_empty());
-        }
+        let person = EntityId::new();
+        let own = || TimelineMeta::root_owned("own", person);
+        let refused = ProblemV1::new(
+            ProblemCodeV1::Unauthorized,
+            StatusCode::FORBIDDEN,
+            "forbidden",
+        );
 
+        let accepted = host_answer(own(), person, person).await?;
+        assert_eq!(accepted, (StatusCode::OK, None, Seq::from_u64(1)));
+
+        for (meta, consenting) in [
+            (
+                TimelineMeta::root_owned("another-persons", EntityId::new()),
+                person,
+            ),
+            (TimelineMeta::root("ownerless"), person),
+            (own(), EntityId::new()),
+        ] {
+            let answer = host_answer(meta, person, consenting).await?;
+            assert_eq!(
+                answer,
+                (StatusCode::FORBIDDEN, Some(refused.clone()), Seq::ZERO)
+            );
+        }
         Ok(())
+    }
+
+    /// The status, problem and Timeline head after the production host serves a
+    /// location of `person`, paired on a Timeline made from `meta`, while only
+    /// `consenting` has consented on it.
+    async fn host_answer(
+        meta: TimelineMeta,
+        person: EntityId,
+        consenting: EntityId,
+    ) -> Result<(StatusCode, Option<ProblemV1>, Seq), Box<dyn std::error::Error + Send + Sync>>
+    {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("owntracks.db");
+        let path = path.to_str().ok_or("fixture path is not UTF-8")?;
+        let mut store = SqliteStore::open(path).test_ok()?;
+        store
+            .bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))
+            .test_ok()?;
+        let timeline = store.create_timeline_with_meta(meta).test_ok()?.id();
+        pair(&mut store, timeline, person)?;
+        drop(store);
+
+        let host = ErasureExecutionHostV1::open_gateway_verified_empty(
+            StoreConfig::Sqlite {
+                path: path.to_owned(),
+            },
+            ErasureRecoveryLimitsV1::compiled_maximum(),
+        )
+        .test_ok()?;
+        let gateway =
+            Gateway::new_with_owntracks_erasure_host(host, &OwnTracksOwnerKey([7; 32]), None)
+                .test_ok()?;
+        let _token = gateway.record_grant_for_test(timeline, &consent_grant(consenting));
+        let response = post_owntracks(
+            gateway.clone(),
+            authenticated_headers("application/json")?,
+            location_body(),
+        )
+        .await;
+        let head = gateway
+            .store
+            .protected_logical_head(timeline)
+            .await
+            .test_ok()?;
+        gateway.shutdown().await.test_ok()?;
+        drop(gateway);
+        Ok((
+            response.status(),
+            response.extensions().get::<ProblemV1>().cloned(),
+            head,
+        ))
     }
 
     #[tokio::test]

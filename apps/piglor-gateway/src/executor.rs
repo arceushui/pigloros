@@ -838,7 +838,7 @@ impl ExecutorStore {
             Self::Host(host, _) => host
                 .command_sender()
                 .and_then(|mut sender| sender.admit_geo_location(request))
-                .map_err(host_error_to_core),
+                .map_err(location_error_to_core),
             #[cfg(test)]
             Self::Generic(_) => Err(CoreError::GeographicAdmissionUnavailable),
             #[cfg(test)]
@@ -870,6 +870,15 @@ fn host_error_to_core(error: ErasureHostErrorV1) -> CoreError {
         .get(error as usize)
         .copied()
         .unwrap_or(host_containment_unavailable)()
+}
+
+/// [`host_error_to_core`] for a location admission, whose denial is the
+/// store's refusal.
+fn location_error_to_core(error: ErasureHostErrorV1) -> CoreError {
+    match error {
+        ErasureHostErrorV1::AuthorizationDenied => CoreError::GeographicAdmissionValidationFailed,
+        other => host_error_to_core(other),
+    }
 }
 
 const fn host_containment_unavailable() -> CoreError {
@@ -4197,7 +4206,7 @@ mod tests {
         },
         timeline::Timeline,
         CanonicalBytes, ConsentAuthority, ConsentAuthorityOriginV1, ConsentGate,
-        ConsentGrantPolicyV1, ConsentRevokedV1, CoreError, EntityId, Kind,
+        ConsentGrantPolicyV1, ConsentRevokedV1, CoreError, EntityId, ErasureHostErrorV1, Kind,
         OwnTracksIngressRateKeyV1, ProposedAction, TimelineId,
     };
     use pos_runtime::{ErasureExecutionHostV1, PluginRegistry};
@@ -7808,6 +7817,18 @@ mod tests {
             result.is_ok(),
             "owntracks_executor_dispatches_geo_admission_commands failed: {result:?}"
         );
+    }
+
+    #[test]
+    fn only_a_denied_location_admission_is_a_refusal() {
+        assert!(matches!(
+            super::location_error_to_core(ErasureHostErrorV1::AuthorizationDenied),
+            CoreError::GeographicAdmissionValidationFailed
+        ));
+        assert!(matches!(
+            super::location_error_to_core(ErasureHostErrorV1::AccessFrozen),
+            CoreError::ErasureAccessFrozen
+        ));
     }
 
     async fn owntracks_executor_dispatches_geo_admission_commands_impl(

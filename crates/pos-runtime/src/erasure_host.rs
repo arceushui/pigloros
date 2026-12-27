@@ -5667,8 +5667,9 @@ impl ErasureCommandSenderV1<'_> {
     /// Admit one minimized geographic observation through the owned store.
     ///
     /// # Errors
-    /// Returns a payload-free error when the sender is stale, the store lacks
-    /// the Gateway capability set, or geographic admission is rejected.
+    /// Returns a payload-free error when the sender is stale or the store
+    /// fails. A refused admission, or a store without the Gateway capability
+    /// set, is [`ErasureHostErrorV1::AuthorizationDenied`].
     pub fn admit_geo_location(
         &mut self,
         request: GeoLocationAdmissionRequestV1,
@@ -5678,7 +5679,7 @@ impl ErasureCommandSenderV1<'_> {
             .store
             .gateway_store()?
             .admit_geo_location(request)
-            .map_store_error()
+            .map_err(|error| location_admission_error(&error))
     }
 }
 
@@ -6519,6 +6520,15 @@ trait MapStoreErrorV1<T> {
 impl<T> MapStoreErrorV1<T> for Result<T, CoreError> {
     fn map_store_error(self) -> Result<T, ErasureHostErrorV1> {
         self.map_err(|error| ErasureHostErrorV1::from(&error))
+    }
+}
+
+/// The host error of a failed location admission: the store's refusal is a
+/// denial, which callers can tell from a failure worth retrying.
+fn location_admission_error(error: &CoreError) -> ErasureHostErrorV1 {
+    match error {
+        CoreError::GeographicAdmissionValidationFailed => ErasureHostErrorV1::AuthorizationDenied,
+        other => ErasureHostErrorV1::from(other),
     }
 }
 
@@ -15056,12 +15066,24 @@ mod tests {
         );
         assert_eq!(
             sender.admit_geo_location(geo_request(timeline.id())),
-            Err(ErasureHostErrorV1::AdapterFailure)
+            Err(ErasureHostErrorV1::AuthorizationDenied)
         );
         assert_eq!(
             host.read_sender()
                 .and_then(|mut reader| reader.protected_logical_head(timeline.id())),
             Ok(Seq::ZERO)
+        );
+    }
+
+    #[test]
+    fn only_a_refused_location_admission_is_a_denial() {
+        assert_eq!(
+            location_admission_error(&CoreError::GeographicAdmissionValidationFailed),
+            ErasureHostErrorV1::AuthorizationDenied
+        );
+        assert_eq!(
+            location_admission_error(&CoreError::StoreBusy),
+            ErasureHostErrorV1::RecoveryUnavailable
         );
     }
 

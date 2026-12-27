@@ -4854,6 +4854,48 @@ impl OwnTracksIngressStore for MemoryStore {
     }
 }
 
+/// The state a cell admission writes: the fence permits the request and its
+/// subject owns the Timeline.
+fn geo_cell_write_state<'state>(
+    timelines: &'state HashMap<TimelineId, TimelineState>,
+    fence: &GeoCellAdmissionFenceV1,
+    request: &ValidatedGeographicAdmissionV1,
+) -> Result<&'state TimelineState, CoreError> {
+    let timeline = request.timeline();
+    fence
+        .permits(request)
+        .then_some(())
+        .ok_or(CoreError::GeographicAdmissionValidationFailed)
+        .and_then(|()| {
+            timelines
+                .get(&timeline)
+                .ok_or(CoreError::TimelineNotFound(timeline))
+        })
+        .and_then(|state| {
+            require_subject_owns_timeline(state.timeline.meta.owner, request.entity())
+                .map(|()| state)
+        })
+}
+
+impl MemoryStore {
+    /// Refuse a location the enrollment does not permit, or about anyone but
+    /// the Timeline's owner.
+    fn require_location_writer(
+        &self,
+        request: &GeoLocationAdmissionRequestV1,
+    ) -> Result<(), CoreError> {
+        let owner = self
+            .timelines
+            .get(&request.timeline())
+            .and_then(|state| state.timeline.meta.owner);
+        self.owntracks_enrollment
+            .permits_geographic_admission(request)
+            .then_some(())
+            .ok_or(CoreError::GeographicAdmissionValidationFailed)
+            .and_then(|()| require_subject_owns_timeline(owner, request.entity()))
+    }
+}
+
 impl GeoLocationAdmissionStore for MemoryStore {
     fn protected_logical_head(&self, timeline: TimelineId) -> Result<Seq, CoreError> {
         self.logical_head_unchecked(timeline)
@@ -4866,20 +4908,7 @@ impl GeoLocationAdmissionStore for MemoryStore {
         let timeline = request.timeline();
         let entity = request.entity();
         let admitted_at = self.clock.now()?;
-        let permits_request = |store: &Self| {
-            store
-                .owntracks_enrollment
-                .permits_geographic_admission(&request)
-        };
-
-        if !permits_request(self) {
-            return Err(CoreError::GeographicAdmissionValidationFailed);
-        }
-        let owner = self
-            .timelines
-            .get(&timeline)
-            .and_then(|state| state.timeline.meta.owner);
-        require_subject_owns_timeline(owner, entity)?;
+        self.require_location_writer(&request)?;
 
         if let Some(record) = self
             .geographic_admission_dedup
@@ -5061,9 +5090,7 @@ impl GeographicAdmissionStore for MemoryStore {
         let Some(fence) = self.geographic_cell_fences.get(&(timeline, entity)) else {
             return Err(CoreError::GeographicAdmissionValidationFailed);
         };
-        if !fence.permits(&request) {
-            return Err(CoreError::GeographicAdmissionValidationFailed);
-        }
+        let existing_state = geo_cell_write_state(&self.timelines, fence, &request)?;
         let consent_record = self.resolve_admission_consent(
             request.fence().draft().consent_record_id(),
             request.fence().draft().consent_revision(),
@@ -5071,10 +5098,6 @@ impl GeographicAdmissionStore for MemoryStore {
         if !consent_record.matches_draft(request.fence().draft()) {
             return Err(CoreError::GeographicAdmissionValidationFailed);
         }
-        let Some(existing_state) = self.timelines.get(&timeline) else {
-            return Err(CoreError::TimelineNotFound(timeline));
-        };
-        require_subject_owns_timeline(existing_state.timeline.meta.owner, entity)?;
         let mut staged_dedup = self.geographic_cell_dedup.clone();
         staged_dedup.retain(|_, record| record.expires_at > admitted_at);
         if let Some(record) = staged_dedup

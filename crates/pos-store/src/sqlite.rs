@@ -4675,10 +4675,12 @@ impl SqliteStore {
         else {
             return Err(CoreError::GeographicAdmissionValidationFailed);
         };
-        if !fence.permits(request) {
-            return Err(CoreError::GeographicAdmissionValidationFailed);
-        }
-        Self::require_subject_owner_in_transaction(tx, request.timeline(), request.entity())?;
+        Self::require_permitted_owner(
+            tx,
+            fence.permits(request),
+            request.timeline(),
+            request.entity(),
+        )?;
         let consent_record = Self::geo_cell_consent_in_transaction(
             tx,
             request.fence().draft().consent_record_id(),
@@ -4690,13 +4692,18 @@ impl SqliteStore {
         self.validate_erasure_inventory_data_version()
     }
 
-    /// Refuse evidence about anyone but the Timeline's owner.
-    fn require_subject_owner_in_transaction(
+    /// Refuse evidence the fence does not permit, or about anyone but the
+    /// Timeline's owner.
+    fn require_permitted_owner(
         tx: &rusqlite::Transaction<'_>,
+        fence_permits: bool,
         timeline: TimelineId,
         subject: EntityId,
     ) -> Result<(), CoreError> {
-        Self::timeline_owner_in_transaction(tx, timeline)
+        fence_permits
+            .then_some(())
+            .ok_or(CoreError::GeographicAdmissionValidationFailed)
+            .and_then(|()| Self::timeline_owner_in_transaction(tx, timeline))
             .and_then(|owner| require_subject_owns_timeline(owner, subject))
     }
 
@@ -4706,10 +4713,9 @@ impl SqliteStore {
         tx: &rusqlite::Transaction<'_>,
         request: &GeoLocationAdmissionRequestV1,
     ) -> Result<(), CoreError> {
-        if !Self::geographic_fence_permits_in_transaction(tx, request)? {
-            return Err(CoreError::GeographicAdmissionValidationFailed);
-        }
-        Self::require_subject_owner_in_transaction(tx, request.timeline(), request.entity())?;
+        Self::geographic_fence_permits_in_transaction(tx, request).and_then(|permits| {
+            Self::require_permitted_owner(tx, permits, request.timeline(), request.entity())
+        })?;
         if !Self::geographic_admission_integrity_is_intact(tx, request.timeline())? {
             return Err(CoreError::GeographicAdmissionValidationFailed);
         }
