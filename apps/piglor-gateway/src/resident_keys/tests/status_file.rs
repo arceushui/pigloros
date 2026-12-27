@@ -196,6 +196,11 @@ fn each_state_has_its_words() -> TestResult {
         line(&bare(), &expired, "New erasure requests")?,
         "New erasure requests: refused, because trust admission expired. Advance the trust policy."
     );
+    Ok(())
+}
+
+#[test]
+fn each_answer_of_a_look_has_its_words() -> TestResult {
     for (answer, words) in [
         (ResidentPlaceAnswerV1::Away, "it can't be used"),
         (
