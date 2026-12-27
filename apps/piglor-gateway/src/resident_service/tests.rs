@@ -2524,13 +2524,17 @@ fn shows(output: &[u8], needle: &[u8]) -> bool {
 
 /// The database, its write-ahead log and the status file hold neither the
 /// Preference's dimension nor its `blind`.
-fn assert_files_hide(host: &Host, blind: &str) -> TestResult {
+async fn assert_files_hide(host: &Host, blind: &str) -> TestResult {
+    // The file is away while the Gateway rewrites it.
+    let status = host
+        .status_with("Keys that an erasure can't delete:")
+        .await?;
     let raw = blake3::Hash::from_hex(blind)?;
     let database = &host.world.fixture.path;
     let written = [
         fs::read(database)?,
         fs::read(format!("{database}-wal")).unwrap_or_default(),
-        host.status().into_bytes(),
+        status.into_bytes(),
     ];
     for bytes in &written {
         for needle in [b"quokka".as_slice(), blind.as_bytes(), raw.as_bytes()] {
@@ -2551,10 +2555,10 @@ async fn serve_a_revision(blind_file: &Path) -> TestResult {
         let blind = created["blind"].as_str().ok_or("no blind")?.to_owned();
         let uri = preference_uri(&created)?;
         assert_eq!(serving.status_of(&uri).await?, StatusCode::OK);
-        assert_files_hide(&host, &blind)?;
+        assert_files_hide(&host, &blind).await?;
         let receipt = serving.erase("private-subject-data").await?;
         serving.receipted(&receipt).await?;
-        assert_files_hide(&host, &blind)?;
+        assert_files_hide(&host, &blind).await?;
         serving.stop().await.map(|()| blind)
     }?;
     fs::write(blind_file, blind)?;
