@@ -150,19 +150,25 @@ pub(crate) fn provision_from(
     let _lock = crate::mode_profile::GatewayModeStoreLockV1::shared(sqlite_path)
         .map_err(io::Error::other)?;
     let noted = notes_a_key_file(sqlite_path).map_err(io::Error::other)?;
-    let composition = credentials
-        .composition(sqlite_path)
-        .map_err(io::Error::other)?;
+    let composition = named(
+        "reading the Local erasure authority",
+        credentials
+            .composition(sqlite_path)
+            .map_err(io::Error::other),
+    )?;
     let seed = credentials
         .revocation_signer_seed
         .as_deref()
         .map(Vec::as_slice);
-    crate::startup::open_recovered_erasure_host(
-        pos_store::StoreConfig::Sqlite {
-            path: sqlite_path.to_owned(),
-        },
-        crate::startup::GatewayHostStoreV1::Standard,
-        &composition,
+    named(
+        "opening the store",
+        crate::startup::open_recovered_erasure_host(
+            pos_store::StoreConfig::Sqlite {
+                path: sqlite_path.to_owned(),
+            },
+            crate::startup::GatewayHostStoreV1::Standard,
+            &composition,
+        ),
     )
     .and_then(|mut host| {
         admit_writer(&mut host, &provision).and_then(|()| match &provision.consent {
@@ -192,17 +198,44 @@ fn consented(
     }
     let (items, recorded) = read_recorded(host, plan)?;
     if recorded == plan.expected.len() {
-        return commit_consented(host, provision, plan, &items).map(|()| ProvisionOutcomeV1::Done);
+        return commit(host, provision, plan, &items).map(|()| ProvisionOutcomeV1::Done);
     }
     match (there, recorded) {
         (true, _) => {
             record_grants(host, provision, plan, keys, seed).map(|()| ProvisionOutcomeV1::Done)
         }
-        (false, 0) => open_consent_timeline(host)
-            .and_then(|()| commit_root(host, provision))
+        (false, 0) => named("opening the consent Timeline", open_consent_timeline(host))
+            .and_then(|()| named("recording the Principal", commit_root(host, provision)))
             .map(|()| ProvisionOutcomeV1::ConsentsWaiting),
         (false, _) => Err(io::Error::other(ConsentRecordingErrorV1::KeysGone)),
     }
+}
+
+/// `result` with the step of the run before its error, since a store failure
+/// says nothing of where it happened.
+fn named<T>(step: &str, result: io::Result<T>) -> io::Result<T> {
+    result.map_err(|error| io::Error::new(error.kind(), format!("{step}: {error}")))
+}
+
+/// The verified consent history.
+fn history(host: &mut ErasureExecutionHostV1) -> io::Result<Vec<ConsentHistoryItem>> {
+    named(
+        "reading the consent history",
+        recorded_history(host).map_err(io::Error::other),
+    )
+}
+
+/// Commit the root grant and the consent-bound grants built from `items`.
+fn commit(
+    host: &mut ErasureExecutionHostV1,
+    provision: &LocalPrincipalProvisionV1,
+    plan: &ConsentPlanV1,
+    items: &[ConsentHistoryItem],
+) -> io::Result<()> {
+    named(
+        "committing the consent grants",
+        commit_consented(host, provision, plan, items),
+    )
 }
 
 /// The verified consent history, and how many of the consents of `plan` it
@@ -211,9 +244,11 @@ fn read_recorded(
     host: &mut ErasureExecutionHostV1,
     plan: &ConsentPlanV1,
 ) -> io::Result<(Vec<ConsentHistoryItem>, usize)> {
-    recorded_history(host)
-        .and_then(|items| plan.recorded(&items).map(|recorded| (items, recorded)))
-        .map_err(io::Error::other)
+    history(host).and_then(|items| {
+        plan.recorded(&items)
+            .map(|recorded| (items, recorded))
+            .map_err(io::Error::other)
+    })
 }
 
 /// Append the grants that aren't recorded yet and commit the consent-bound
@@ -230,7 +265,7 @@ fn record_grants(
     // below can't read.
     refuse_running_erasure(host)?;
     let material = signing_material(seed)?;
-    key_registry(host)
+    named("reading the key registry", key_registry(host))
         .and_then(|registry| registered(&registry, &material).map_err(io::Error::other))?;
     let start = keys
         .checked(host)
@@ -250,17 +285,17 @@ fn record_grants(
     // the first grant.
     let (recorded, (mut holder, awaits_repeat)) =
         read_recorded(host, plan).and_then(|(_, recorded)| {
-            start
-                .apply(host)
-                .map(|started| (recorded, started))
-                .map_err(io::Error::other)
+            named(
+                "applying the start of the resident keys",
+                start.apply(host).map_err(io::Error::other),
+            )
+            .map(|started| (recorded, started))
         })?;
     if awaits_repeat {
         return Err(io::Error::other(ConsentRecordingErrorV1::ErasureToRepeat));
     }
-    let signer = open_consent_timeline(host)
-        .and_then(|()| commit_root(host, provision))
-        .and_then(|()| register_signer(host, material))?;
+    let signer = named("opening the consent Timeline", open_consent_timeline(host))
+        .and_then(|()| named("registering the signer", register_signer(host, material)))?;
     plan.expected
         .iter()
         .zip(&plan.governed)
@@ -271,12 +306,20 @@ fn record_grants(
                 .map(|operation| (expected, operation.purpose()))
         })
         .try_for_each(|(expected, purpose)| {
-            person_key(host, &mut holder, expected.subject)
-                .and_then(|key| append_grant(host, &holder, &signer, key, (expected, purpose)))
+            named(
+                "assigning a person key",
+                person_key(host, &mut holder, expected.subject),
+            )
+            .and_then(|key| {
+                named(
+                    "appending a consent grant",
+                    append_grant(host, &holder, &signer, key, (expected, purpose)),
+                )
+            })
         })?;
-    recorded_history(host)
-        .map_err(io::Error::other)
-        .and_then(|items| commit_consented(host, provision, plan, &items))
+    // This records the root grant too, and it has to be the run's only commit
+    // of grants: a store connection takes the permits of one registry host.
+    history(host).and_then(|items| commit(host, provision, plan, &items))
 }
 
 /// A key file that another process holds is the running Gateway's.
