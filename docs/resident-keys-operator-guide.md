@@ -88,7 +88,10 @@ The script makes the file key as the credential
 `/etc/credstore.encrypted/pigloros.resident-keys.cred`, bound to this host's TPM chip if it has a
 usable one. Without one it warns: a copy of the disk then holds everything.
 
-3. Start the Gateway again.
+3. If the Local Principal document has a `[consent]` table, record the consents now, while the
+   Gateway is stopped, as [Consents](../apps/piglor-gateway/README.md#consents) says. Before the
+   backup is set up this needs no confirmed copy.
+4. Start the Gateway again.
 
 ## Setting up the backup and proving it
 
