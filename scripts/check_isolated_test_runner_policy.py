@@ -57,6 +57,8 @@ NAMESPACE_OWNER_ROOTS = (
     # Added separately, outside the acceptance above: compares one sealed
     # counterfactual plan between a Local and an Air-Gapped host.
     "apps/pos-experiment/tests/counterfactual_society_cascade.rs",
+    # The owner accepted this one on 2026-12-27: the browser test of the web client server.
+    "apps/pos-cli/tests/web_browser.rs",
 )
 NAMESPACE_SUDO = "exec sudo -n -E unshare --net"
 # The two capability shapes: none, or exactly CAP_NET_ADMIN for --hold-network-capability.

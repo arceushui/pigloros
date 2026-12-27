@@ -11,3 +11,5 @@ fixtures/conformance/erasure/requests/*.erq1 binary
 fixtures/conformance/erasure/records/* binary
 fixtures/conformance/trust/*.ctp1 binary
 fixtures/conformance/trust/*.tps1 binary
+# The manifest holds the digest of these exact bytes.
+deploy/web/client/* text eol=lf

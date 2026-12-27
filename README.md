@@ -9,7 +9,8 @@ simulation and plugin runtimes, a local HTTP Gateway, and prediction evaluation.
   Scenario Rooms, Preferences, OptionSpecs, decision previews, consent, erasure, and the
   Prediction Ledger. Protected operations use a provisioned Local Principal. Decision previews
   also require an installed execution profile.
-- `pos-cli` provides command-line access to stores, Timelines, and experiment operations.
+- [`pos-cli`](apps/pos-cli/README.md) provides command-line access to stores, Timelines, and
+  experiment operations, and `pos web`, the loopback server of the web client.
 - [`pos-experiment`](apps/pos-experiment/README.md) runs simulations and provides the replay and
   non-interference conformance subject adapters. Separate `apps/` crates provide the gateway,
   metric, plugin, and sandbox-evidence conformance adapters, the owner CLI (`piglor-owner`),
