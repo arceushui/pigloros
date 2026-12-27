@@ -1,0 +1,30 @@
+[package]
+name = "pos-resident-keys"
+edition.workspace = true
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "One holder's resident key file and sealed copy on disk, and the start check"
+
+# No store adapter, runtime, database, network, async or plugin crate:
+# scripts/check_resident_keys_dependencies.py pins these and the dependants.
+[dependencies]
+pos-core = { path = "../pos-core" }
+pos-crypto = { path = "../pos-crypto" }
+getrandom = { workspace = true }
+thiserror = { workspace = true }
+zeroize = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["process"] }
+
+[dev-dependencies]
+# The integration tests freeze real erasures through the coordinator host.
+pos-runtime = { path = "../pos-runtime", features = ["test-support"] }
+pos-store = { path = "../pos-store", features = ["sqlite", "test-support"] }
+tempfile = { workspace = true }
+ulid = { workspace = true }
+
+[lints]
+workspace = true
