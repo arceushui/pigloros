@@ -1096,6 +1096,51 @@ fn a_lost_person_key_turns_its_persons_rows_into_tombstones() {
     }
 }
 
+#[test]
+fn a_person_keys_rows_become_tombstones_without_its_row_or_record() {
+    let (subject, other) = (EntityId::new(), EntityId::new());
+    for (name, mut store) in stores() {
+        give_keys(store.as_mut(), &[subject, other]);
+        let first = committed(ok(
+            store.commit_gateway_revision(draft(1, None, subject, 1, 1))
+        ));
+        let kept = committed(ok(
+            store.commit_gateway_revision(draft(2, None, other, 3, 3))
+        ));
+        let key_id = subject.inner().to_bytes();
+        let row = ok(store.resident_key(key_id));
+        let registry = ok(store.load_key_registry());
+        assert_eq!(
+            store.tombstone_resident_person_revisions(key_id),
+            Ok(1),
+            "{name}"
+        );
+        assert_eq!(ok(store.resident_key(key_id)), row, "{name}");
+        assert_eq!(ok(store.load_key_registry()), registry, "{name}");
+        assert_eq!(
+            ok(store.load_gateway_revision(key(1, 1))),
+            Some(GatewayRevisionStateV1::Erased(*first.tombstone())),
+            "{name}"
+        );
+        assert_eq!(
+            ok(store.load_gateway_revision(key(2, 1))),
+            Some(GatewayRevisionStateV1::Present(kept)),
+            "{name}"
+        );
+        assert_eq!(
+            store.tombstone_resident_person_revisions(key_id),
+            Ok(0),
+            "{name}"
+        );
+        // An erasure that is repeated later finds the revision erased.
+        assert_eq!(
+            erase(store.as_mut(), key(1, 1)),
+            Ok(Some(*first.tombstone())),
+            "{name}"
+        );
+    }
+}
+
 /// Whether the database file or its write-ahead log holds `bytes`.
 fn files_hold(path: &Path, bytes: &[u8]) -> bool {
     ["", "-wal"].iter().any(|suffix| {
@@ -1141,4 +1186,37 @@ fn sqlite_a_lost_person_key_leaves_no_row_behind_and_is_all_or_nothing() {
         |row| row.get(0),
     ));
     assert_eq!(kept, 2);
+}
+
+#[test]
+fn sqlite_keyless_rows_are_erased_without_content_left_and_all_or_nothing() {
+    let directory = ok(tempdir());
+    let path = directory.path().join("keyless.db");
+    let subject = EntityId::new();
+    let mut store = open_file(&path);
+    bind(&mut store);
+    give_keys(&mut store, &[subject]);
+    let drafted = draft(1, None, subject, 1, 1);
+    let content = drafted.content().to_vec();
+    committed(ok(store.commit_gateway_revision(drafted)));
+    let key_id = subject.inner().to_bytes();
+    execute(
+        &path,
+        "CREATE TRIGGER deny_tombstone BEFORE INSERT ON gateway_revision_tombstones
+         BEGIN SELECT RAISE(ABORT, 'denied'); END;",
+    );
+    assert_eq!(
+        store.tombstone_resident_person_revisions(key_id),
+        Err(ResidentKeyStoreErrorV1::Unavailable)
+    );
+    assert!(files_hold(&path, &content));
+    execute(&path, "DROP TRIGGER deny_tombstone");
+    assert_eq!(store.tombstone_resident_person_revisions(key_id), Ok(1));
+    assert!(!files_hold(&path, &content));
+    let kept: i64 = ok(ok(rusqlite::Connection::open(&path)).query_row(
+        "SELECT count(*) FROM gateway_revision_requests WHERE request_digest = ?1",
+        [ERASED_GATEWAY_REVISION_REQUEST_DIGEST],
+        |row| row.get(0),
+    ));
+    assert_eq!(kept, 1);
 }

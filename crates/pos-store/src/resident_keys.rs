@@ -875,7 +875,7 @@ pub(crate) fn apply_start(
 
 /// Implement the port for a store that has `resident_read`, `resident_write`,
 /// `resident_person_write`, `resident_reading`, `append_resident_ending` and
-/// `lose_resident_person_key`.
+/// `tombstone_person_revisions`.
 macro_rules! resident_key_store_port {
     ($store:ty) => {
         impl pos_core::ResidentKeyStorePortV1 for $store {
@@ -969,7 +969,19 @@ macro_rules! resident_key_store_port {
                 &mut self,
                 key_id: [u8; 16],
             ) -> Result<usize, pos_core::ResidentKeyStoreErrorV1> {
-                self.lose_resident_person_key(key_id)
+                self.tombstone_person_revisions(|records, registry| {
+                    crate::resident_keys::person::record_lost(records, registry, key_id)
+                })
+            }
+
+            fn tombstone_resident_person_revisions(
+                &mut self,
+                key_id: [u8; 16],
+            ) -> Result<usize, pos_core::ResidentKeyStoreErrorV1> {
+                self.tombstone_person_revisions(|records, registry| {
+                    crate::resident_keys::person::keyless_person(records, registry, key_id)
+                        .map(Some)
+                })
             }
 
             fn resident_key(

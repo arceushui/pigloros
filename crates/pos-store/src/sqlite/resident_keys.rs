@@ -16,7 +16,7 @@ use super::{
     immediate_begin_sql, SqliteSchemaColumn, SqliteSchemaTable, SqliteStore,
 };
 use crate::resident_keys::person::{
-    self, complete_row, ensure_no_row, registry_failure, stored_registry, ResidentRegistryV1,
+    complete_row, ensure_no_row, registry_failure, stored_registry, ResidentRegistryV1,
 };
 use crate::resident_keys::{ResidentHostV1, ResidentRecordsV1};
 
@@ -250,11 +250,15 @@ impl SqliteStore {
         })
     }
 
-    /// Record a person key as lost and turn its person's revisions into
-    /// tombstones in one transaction, answering how many.
-    fn lose_resident_person_key(
+    /// Turn every revision of the person that `choose` answers into its
+    /// tombstone in the same transaction, under `secure_delete`, and answer
+    /// how many there were.
+    fn tombstone_person_revisions(
         &mut self,
-        key_id: [u8; 16],
+        choose: impl FnOnce(
+            &mut SqliteResidentRecords<'_>,
+            &mut SqliteResidentRegistry<'_>,
+        ) -> Result<Option<EntityId>, ResidentKeyStoreErrorV1>,
     ) -> Result<usize, ResidentKeyStoreErrorV1> {
         self.erasing_securely(|store| {
             store
@@ -263,7 +267,7 @@ impl SqliteStore {
                 .or(Err(ResidentKeyStoreErrorV1::Unavailable))
                 .and_then(|()| {
                     store.resident_person_write(|records, registry, store| {
-                        person::record_lost(records, registry, key_id).and_then(|person| {
+                        choose(records, registry).and_then(|person| {
                             person.map_or(Ok(0), |person| {
                                 store
                                     .tombstone_subject_revisions(person)

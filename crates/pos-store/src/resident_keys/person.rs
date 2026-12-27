@@ -237,6 +237,23 @@ pub(crate) fn finish_destruction(
     }
 }
 
+/// The person of the person key `key_id`, whose revision rows no key opens. A
+/// destroyed key is refused, as the person's rows may be under a later one.
+pub(crate) fn keyless_person(
+    records: &impl ResidentRecordsV1,
+    registry: &impl ResidentRegistryV1,
+    key_id: [u8; 16],
+) -> Outcome<EntityId> {
+    registry
+        .registry()
+        .and_then(|registry| person_key(records, &registry, key_id))
+        .and_then(|key| {
+            (key.row.state != ResidentKeyStateV1::Destroyed)
+                .then_some(key.person)
+                .ok_or(ResidentKeyStoreErrorV1::BackwardState)
+        })
+}
+
 /// Record a person key as lost, and answer the person whose rows no key
 /// opens now; none for a repeat.
 pub(crate) fn record_lost(

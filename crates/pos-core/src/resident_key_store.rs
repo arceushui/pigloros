@@ -955,6 +955,25 @@ pub trait ResidentKeyStorePortV1 {
         key_id: [u8; 16],
     ) -> Result<usize, ResidentKeyStoreErrorV1>;
 
+    /// Turn the revision rows of a person key's person into tombstones, and
+    /// answer how many there were.
+    ///
+    /// For a key that no key file has any more but that is destroyed later, by
+    /// its own authorization: the key's row and its registry record stay as
+    /// they are. The tombstones are those of
+    /// [`Self::record_resident_person_key_lost`], in one transaction.
+    ///
+    /// # Errors
+    /// Returns [`ResidentKeyStoreErrorV1::NotFound`] without a row,
+    /// [`ResidentKeyStoreErrorV1::NotPersonKey`] for another key,
+    /// [`ResidentKeyStoreErrorV1::Damaged`] if the row and the record differ
+    /// and [`ResidentKeyStoreErrorV1::BackwardState`] for a destroyed key,
+    /// whose person may have rows under a later one.
+    fn tombstone_resident_person_revisions(
+        &mut self,
+        key_id: [u8; 16],
+    ) -> Result<usize, ResidentKeyStoreErrorV1>;
+
     /// The row of one key.
     ///
     /// # Errors

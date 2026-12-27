@@ -231,10 +231,11 @@ After `start-again-without-old-file`, also set the place up again with `add-seco
 Gateway is still stopped.
 
 The command says how many keys it recorded as gone, and how many Preference and OptionSpec revisions
-of the person keys among them it erased. Those read as deleted. The person keys counted are the ones
-that the database didn't record as destroyed and the new key file lacks, also one that an erasure had
-already deleted from the file while an older database still showed it. Revisions of a key that the
-database had recorded as destroyed before aren't counted.
+no key opens that it erased now. Those read as deleted. They include the revisions of a person key
+that an erasure had already deleted from the file while an older database still showed it, or that
+still waited to be destroyed. Such a key isn't recorded as gone: the next start destroys it. If the
+database is older than its erasure, repeat the erasure as after any older database. Revisions of a
+key that the database had recorded as destroyed before aren't counted.
 
 **Then, right away, start the Gateway, note the new receipt and back up the database.** If the next
 start is refused for lost keys, start again once more, which records them.

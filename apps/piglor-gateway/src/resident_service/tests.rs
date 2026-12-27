@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, Permissions};
+use std::io;
 use std::num::NonZeroU64;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
@@ -20,16 +21,18 @@ use pos_core::{
     EntityId, ErasureInventoryPersistencePortV1 as _, ErasureReferenceV1, EventId,
     GatewayRevisionKeyV1, GatewayRevisionKindV1, Hash, ResidentDestructionReasonV1,
     ResidentEndCauseV1, ResidentErasureClassV1, ResidentErasureIdentityV1, ResidentFileNoteV1,
-    ResidentHolderV1, ResidentKeyFilePortV1 as _, ResidentKeyRemovalErrorV1, ResidentKeyStateV1,
-    ResidentKeyStorePortV1 as _, ResidentNotedFileV1, ResidentPersonDestructionV1,
-    ResidentPersonKeyRemovalV1, ResidentPersonRowErrorV1, ResidentPersonRowKeyV1, ResidentRoleV1,
-    TimelineId, WallTime,
+    ResidentHolderV1, ResidentKeyFilePortV1 as _, ResidentKeyRemovalErrorV1, ResidentKeyRowV1,
+    ResidentKeyStateV1, ResidentKeyStorePortV1 as _, ResidentNotedFileV1,
+    ResidentPersonDestructionV1, ResidentPersonKeyRemovalV1, ResidentPersonRowErrorV1,
+    ResidentPersonRowKeyV1, ResidentRoleV1, TimelineId, WallTime,
 };
 use pos_crypto::person_record::PersonRowV1;
+use pos_crypto::resident::authorization::resident_log_entry_authorization;
 use pos_crypto::resident::key_file::{
     ResidentDeletionV1, ResidentFirstHeldV1, ResidentKeyFileV1, ResidentLogEntryV1,
 };
 use pos_crypto::resident::keys::ResidentRecoveryPairV1;
+use pos_crypto::resident::text::ResidentSignerTextV1;
 use pos_resident_keys::{
     ResidentFileFactsV1, ResidentFileStateV1, ResidentKeyConfigV1, ResidentKeyErrorV1,
     ResidentKeyHolder, ResidentLogFactV1, ResidentRegistryActionV1, ResidentStartLeftV1,
@@ -75,7 +78,8 @@ use crate::mode_profile::{
 };
 use crate::operation::ACTOR_ENTITY_HEADER;
 use crate::resident_keys::status_file::{ResidentErasureRefusalV1, ResidentRefusedKeysV1};
-use crate::resident_keys::{ResidentHostV1, ResidentStoppedCommandV1};
+use crate::resident_keys::terminal::ResidentTerminalV1;
+use crate::resident_keys::{ResidentHostV1, ResidentKeyCommandV1, ResidentStoppedCommandV1};
 use crate::{Gateway, LedgerWriteMode};
 
 /// The file key of the test hosts.
@@ -115,6 +119,19 @@ fn credential(directory: &Path, bytes: &[u8]) -> TestResult {
 
 fn text(path: &Path) -> TestResult<String> {
     Ok(path.to_str().ok_or("a path that isn't UTF-8")?.to_owned())
+}
+
+/// A terminal that types the private recovery key.
+struct Typing(String);
+
+impl ResidentTerminalV1 for Typing {
+    fn show(&mut self, _text: &str) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn read_hidden(&mut self, _prompt: &str) -> io::Result<Zeroizing<String>> {
+        Ok(Zeroizing::new(self.0.clone()))
+    }
 }
 
 /// A host with Local erasure, a Timeline of the fixture actor and resident
@@ -158,8 +175,9 @@ impl Host {
         Ok(host)
     }
 
-    /// Set up a backup to the second place.
-    fn back_up(&self) -> TestResult {
+    /// Set up a backup to the second place, and return the private recovery
+    /// key.
+    fn back_up(&self) -> TestResult<String> {
         let table = fs::read_to_string("/proc/self/mountinfo")?;
         let source = table
             .lines()
@@ -168,21 +186,27 @@ impl Host {
             .find(|(before, _)| before.split(' ').nth(4) == Some("/dev/shm"))
             .and_then(|(_, after)| after.split(' ').nth(1))
             .ok_or("no /dev/shm mount")?;
-        let public_key = ResidentRecoveryPairV1::generate()?.public_key.to_text();
+        let pair = ResidentRecoveryPairV1::generate()?;
         self.command(&[
             "set-up-backup",
             &self.world.fixture.path,
-            &public_key,
+            &pair.public_key.to_text(),
             &text(self.place.path())?,
             source,
             "/dev/shm",
-        ])
+        ])?;
+        Ok(pair.private_text.to_string())
     }
 
     fn command(&self, arguments: &[&str]) -> TestResult {
+        self.report(arguments).map(drop)
+    }
+
+    /// Run a stopped command, and return what it reports.
+    fn report(&self, arguments: &[&str]) -> TestResult<String> {
         let arguments: Vec<String> = arguments.iter().map(ToString::to_string).collect();
         let paths = self.paths();
-        ResidentStoppedCommandV1::parse(&arguments)?.execute(
+        let outcome = ResidentStoppedCommandV1::parse(&arguments)?.execute(
             &ResidentHostV1 {
                 credential_directory: self.commands.path(),
                 state_directory: self.state.path(),
@@ -191,7 +215,62 @@ impl Host {
             },
             WallTime::now(),
         )?;
-        Ok(())
+        Ok(outcome.report)
+    }
+
+    /// The database of the stopped host.
+    fn store(&self) -> TestResult<SqliteStore> {
+        let mut store = SqliteStore::open(&self.world.fixture.path)?;
+        attach_offline_writer_v1(&mut store)?;
+        Ok(store)
+    }
+
+    fn row(&self, key_id: [u8; 16]) -> TestResult<Option<ResidentKeyRowV1>> {
+        Ok(self.store()?.resident_key(key_id)?)
+    }
+
+    /// Whether the copy at the second place is of the key file as it is.
+    fn copied(&self) -> TestResult<bool> {
+        let file = self.key_file()?;
+        let confirmed = file.host.confirmed_copy.map(|copy| copy.number);
+        Ok(confirmed == Some(file.shared.number))
+    }
+
+    /// Lose the key file, restore it from the copy at the second place with
+    /// the private recovery key, and drop the keys made ahead of time, which
+    /// the database doesn't know.
+    fn restore(&self, private_key: String) -> TestResult {
+        let backup = self.key_file()?.host.backup.ok_or("no backup")?;
+        let signer = ResidentSignerTextV1 {
+            holder: ResidentHolderV1::Gateway,
+            checking_key: backup.signing_seed.checking_key(),
+        }
+        .to_text();
+        fs::remove_file(self.key_file_path())?;
+        let database = &self.world.fixture.path;
+        let place = text(self.place.path())?;
+        let words = ["restore", database, &place, &signer, "none"].map(str::to_owned);
+        let ResidentKeyCommandV1::Restore(command) = ResidentKeyCommandV1::parse(&words)? else {
+            return Err("not a restore".into());
+        };
+        let paths = self.paths();
+        command.execute(
+            &ResidentHostV1 {
+                credential_directory: self.commands.path(),
+                state_directory: self.state.path(),
+                status_file: &paths.status_file,
+                binding_note: &paths.binding_note,
+            },
+            Some(&mut Typing(private_key)),
+            WallTime::now(),
+        )?;
+        let store = self.store()?;
+        let mut unknown = 0;
+        for entry in &self.key_file()?.shared.keys {
+            unknown += usize::from(store.resident_key(entry.key.id())?.is_none());
+        }
+        drop(store);
+        self.command(&["confirm-database", database, &unknown.to_string()])
     }
 
     fn paths(&self) -> ResidentPathsV1 {
@@ -694,6 +773,110 @@ async fn a_final_deletion_waits_again_after_starting_again() -> TestResult {
         serving.erasure(&receipt).await?["deletion_final"] == true
     );
     serving.stop().await?;
+    Ok(())
+}
+
+/// A restore keeps the deletions of its copy final. A later one isn't final
+/// until a copy of the restored file holds it.
+#[tokio::test]
+async fn a_restored_copy_keeps_its_deletions_final() -> TestResult {
+    let host = Host::new()?;
+    let private_key = host.back_up()?;
+    let serving = host.serve()?;
+    serving.person_key(actor()?).await?;
+    let receipt = serving.erase("private-subject-data").await?;
+    serving.receipted(&receipt).await?;
+    eventually!(
+        "the deletion never became final",
+        serving.erasure(&receipt).await?["deletion_final"] == true
+    );
+    eventually!("the copy stayed behind the key file", host.copied()?);
+    serving.stop().await?;
+    host.restore(private_key)?;
+
+    let serving = host.serve_with(lose_every_job())?;
+    assert_eq!(serving.erasure(&receipt).await?["deletion_final"], true);
+    let body = Some(erasure_body("consented-shared-data"));
+    let (status, later) =
+        call_under(&serving.app, "POST", "/v1/me/erasures", body, "erasure-2").await?;
+    assert_eq!(status, StatusCode::ACCEPTED, "{later}");
+    serving.receipted(&later).await?;
+    assert_eq!(serving.erasure(&later).await?["deletion_final"], false);
+    serving.stop().await?;
+
+    // The next start logs it, and no copy holds that entry yet.
+    let serving = host.serve_with(lose_every_job())?;
+    assert_eq!(serving.erasure(&later).await?["deletion_final"], false);
+    assert_eq!(serving.erasure(&receipt).await?["deletion_final"], true);
+    serving.stop().await?;
+
+    let serving = host.serve()?;
+    eventually!(
+        "the later deletion never became final",
+        serving.erasure(&later).await?["deletion_final"] == true
+    );
+    serving.stop().await?;
+    Ok(())
+}
+
+/// Starting again over an older database leaves the row and record of a key
+/// that the log names to the next start. Its revisions read as deleted at
+/// once, the next start destroys the key under the log entry's digest, and the
+/// repeated erasure ends as the first one did.
+#[tokio::test]
+async fn starting_again_leaves_a_logged_key_to_the_next_start() -> TestResult {
+    let host = Host::new()?;
+    let person = actor()?;
+    let serving = host.serve()?;
+    let uri = preference_uri(&serving.created_preference("first").await?)?;
+    let key_id = serving.person_key(person).await?;
+    serving.stop().await?;
+    let backup = host.back_up_database()?;
+    let serving = host.serve()?;
+    let first = serving.erase("private-subject-data").await?;
+    serving.receipted(&first).await?;
+    let ended = serving.erasure(&first).await?["state"].clone();
+    serving.stop().await?;
+    host.put_back(&backup)?;
+
+    let start_again = ["start-again", &host.world.fixture.path];
+    for erased in [1, 0] {
+        let report = host.report(&start_again)?;
+        let said = format!(
+            "\nRecorded in the database as gone: 0 keys and 0 person keys.\nPreference and option revisions that no key opens, erased now: {erased}.\n"
+        );
+        assert!(report.contains(&said), "{report}");
+        let row = host.row(key_id)?.ok_or("no row")?;
+        assert_eq!(row.state, ResidentKeyStateV1::Active);
+    }
+    let file = host.key_file()?;
+    let digest = file
+        .shared
+        .log
+        .iter()
+        .find(|entry| matches!(entry.deletion, ResidentDeletionV1::Erasure { .. }))
+        .and_then(resident_log_entry_authorization)
+        .ok_or("the log has no erasure")?;
+
+    let serving = host.serve()?;
+    assert_eq!(
+        serving.row_state(key_id).await,
+        Some(ResidentKeyStateV1::Destroyed)
+    );
+    let again = serving.erase("private-subject-data").await?;
+    assert_eq!(again["request_id"], first["request_id"]);
+    serving.receipted(&again).await?;
+    assert_eq!(serving.erasure(&again).await?["state"], ended);
+    eventually!(
+        "the routes stayed closed",
+        serving.status_of(&uri).await? == StatusCode::GONE
+    );
+    serving.stop().await?;
+    let row = host.row(key_id)?.ok_or("no row")?;
+    assert_eq!(
+        row.reason,
+        Some(ResidentDestructionReasonV1::LogEntry(digest))
+    );
     Ok(())
 }
 

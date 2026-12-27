@@ -11,7 +11,7 @@ use pos_core::{
 
 use super::MemoryStore;
 use crate::resident_keys::person::{
-    self, complete_row, ensure_no_row, stored_registry, ResidentRegistryV1,
+    complete_row, ensure_no_row, stored_registry, ResidentRegistryV1,
 };
 use crate::resident_keys::{ResidentHostV1, ResidentRecordsV1};
 
@@ -137,16 +137,17 @@ impl MemoryStore {
         Ok(written)
     }
 
-    /// Record a person key as lost and turn its person's revisions into
-    /// tombstones, answering how many.
-    fn lose_resident_person_key(
+    /// Turn every revision of the person that `choose` answers into its
+    /// tombstone once its records are kept, and answer how many there were.
+    fn tombstone_person_revisions(
         &mut self,
-        key_id: [u8; 16],
+        choose: impl FnOnce(
+            &mut MemoryResidentRecordsV1,
+            &mut MemoryResidentRegistryV1<'_>,
+        ) -> Result<Option<EntityId>, ResidentKeyStoreErrorV1>,
     ) -> Result<usize, ResidentKeyStoreErrorV1> {
-        self.resident_person_write(|records, registry, _| {
-            person::record_lost(records, registry, key_id)
-        })
-        .map(|person| person.map_or(0, |person| self.gateway_revisions.erase_subject(person)))
+        self.resident_person_write(|records, registry, _| choose(records, registry))
+            .map(|person| person.map_or(0, |person| self.gateway_revisions.erase_subject(person)))
     }
 
     fn resident_reading(&mut self) -> Option<WallTime> {
@@ -361,6 +362,10 @@ mod tests {
         );
         assert_eq!(
             store.record_resident_person_key_lost([1; 16]),
+            Err(ResidentKeyStoreErrorV1::Damaged)
+        );
+        assert_eq!(
+            store.tombstone_resident_person_revisions([1; 16]),
             Err(ResidentKeyStoreErrorV1::Damaged)
         );
     }

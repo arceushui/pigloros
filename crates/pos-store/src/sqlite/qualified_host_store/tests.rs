@@ -526,6 +526,10 @@ fn the_resident_person_key_rows_reach_the_store() -> TestResult {
         view.record_resident_person_key_lost([9; 16]),
         Err(ResidentKeyStoreErrorV1::NotFound)
     );
+    assert_eq!(
+        view.tombstone_resident_person_revisions([9; 16]),
+        Err(ResidentKeyStoreErrorV1::NotFound)
+    );
     view.close()?;
     Ok(())
 }

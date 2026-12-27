@@ -323,6 +323,7 @@ delegate! {
         exclusive begin_resident_person_key_destruction(key_id: [u8; 16], destruction: pos_core::ResidentPersonDestructionV1) -> Result<(), pos_core::ResidentKeyStoreErrorV1>;
         exclusive finish_resident_person_key_destruction(key_id: [u8; 16]) -> Result<(), pos_core::ResidentKeyStoreErrorV1>;
         exclusive record_resident_person_key_lost(key_id: [u8; 16]) -> Result<usize, pos_core::ResidentKeyStoreErrorV1>;
+        exclusive tombstone_resident_person_revisions(key_id: [u8; 16]) -> Result<usize, pos_core::ResidentKeyStoreErrorV1>;
         shared resident_key(key_id: [u8; 16]) -> Result<Option<pos_core::ResidentKeyRowV1>, pos_core::ResidentKeyStoreErrorV1>;
         shared resident_keys(holder: pos_core::ResidentHolderV1, state: pos_core::ResidentKeyStateV1) -> Result<Vec<pos_core::ResidentKeyRowV1>, pos_core::ResidentKeyStoreErrorV1>;
         exclusive note_resident_key_file(holder: pos_core::ResidentHolderV1, note: &pos_core::ResidentFileNoteV1) -> Result<(), pos_core::ResidentKeyStoreErrorV1>;

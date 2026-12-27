@@ -1,7 +1,7 @@
 //! Restoring, starting again and confirming a database.
 
 use pos_core::{
-    GatewayRevisionDraftV1, GatewayRevisionIdempotencyV1, GatewayRevisionKeyV1,
+    EventStore as _, GatewayRevisionDraftV1, GatewayRevisionIdempotencyV1, GatewayRevisionKeyV1,
     GatewayRevisionKindV1, GatewayRevisionPortV1, GatewayRevisionStateV1, ResidentErasureClassV1,
     ResidentKeyStateV1, ResidentPersonDestructionV1,
 };
@@ -317,7 +317,7 @@ fn starting_again_keeps_the_assigned_keys_and_records_the_lost_ones() -> TestRes
     assert_eq!(
         report,
         format!(
-            "Started again: a new key file under the same file key.\nKey file: id {}, number 1.\nRecorded in the database as gone: 1 keys and 1 person keys.\nPreference and option revisions of those person keys, erased now: 1.\n{AFTER}",
+            "Started again: a new key file under the same file key.\nKey file: id {}, number 1.\nRecorded in the database as gone: 1 keys and 1 person keys.\nPreference and option revisions that no key opens, erased now: 1.\n{AFTER}",
             fixture.file_id()?
         )
     );
@@ -338,10 +338,11 @@ fn starting_again_keeps_the_assigned_keys_and_records_the_lost_ones() -> TestRes
 }
 
 /// An older database still shows a person key that an erasure of the log has
-/// deleted, and one that waits to be destroyed. Starting again records both,
-/// and turns their revisions into tombstones.
+/// deleted, and one that waits to be destroyed. Starting again leaves their
+/// rows and records to the next start, and turns their revisions into
+/// tombstones, which it counts once.
 #[test]
-fn starting_again_tombstones_the_rows_of_keys_an_older_database_still_shows() -> TestResult {
+fn starting_again_erases_the_revisions_of_keys_an_older_database_still_shows() -> TestResult {
     let fixture = Fixture::switched_on()?;
     let database = fixture.database()?;
     let [logged, pending] = [6, 7].map(|byte| EntityId::from_ulid(Ulid::from_bytes([byte; 16])));
@@ -375,20 +376,36 @@ fn starting_again_tombstones_the_rows_of_keys_an_older_database_still_shows() ->
         },
     });
     fixture.write_file(&file)?;
+    let keys = || -> TestResult<_> {
+        let store = fixture.store()?;
+        let rows = [store.resident_key([4; 16])?, store.resident_key([5; 16])?];
+        let registry = store.load_key_registry()?;
+        Ok((rows, registry))
+    };
+    let before = keys()?;
 
-    let report = fixture.done(&["start-again", &database])?;
-    assert_eq!(
-        report,
-        format!(
-            "Started again: a new key file under the same file key.\nKey file: id {}, number 1.\nRecorded in the database as gone: 0 keys and 2 person keys.\nPreference and option revisions of those person keys, erased now: 2.\n{AFTER}",
-            fixture.file_id()?
-        )
-    );
-    for (key_id, revision) in [[4; 16], [5; 16]].into_iter().zip(revisions) {
+    for erased in [2, 0] {
+        let report = fixture.done(&["start-again", &database])?;
         assert_eq!(
-            fixture.row_state(key_id)?,
-            Some(ResidentKeyStateV1::Destroyed)
+            report,
+            format!(
+                "Started again: a new key file under the same file key.\nKey file: id {}, number 1.\nRecorded in the database as gone: 0 keys and 0 person keys.\nPreference and option revisions that no key opens, erased now: {erased}.\n{AFTER}",
+                fixture.file_id()?
+            )
         );
+        // The first key stays active, and the second keeps waiting under its
+        // authorization.
+        assert_eq!(keys()?, before);
+    }
+    let states = before.0.map(|row| row.map(|row| row.state));
+    assert_eq!(
+        states,
+        [
+            Some(ResidentKeyStateV1::Active),
+            Some(ResidentKeyStateV1::DestructionPending)
+        ]
+    );
+    for revision in revisions {
         assert!(matches!(
             fixture.store()?.load_gateway_revision(revision)?,
             Some(GatewayRevisionStateV1::Erased(_))
@@ -429,7 +446,7 @@ fn starting_again_again_erases_the_revisions_that_an_earlier_run_could_not() -> 
     assert_eq!(
         report,
         format!(
-            "Started again: a new key file under the same file key.\nKey file: id {}, number 1.\nRecorded in the database as gone: 0 keys and 1 person keys.\nPreference and option revisions of those person keys, erased now: 1.\n{AFTER}",
+            "Started again: a new key file under the same file key.\nKey file: id {}, number 1.\nRecorded in the database as gone: 0 keys and 1 person keys.\nPreference and option revisions that no key opens, erased now: 1.\n{AFTER}",
             fixture.file_id()?
         )
     );
@@ -462,7 +479,7 @@ fn starting_again_without_the_old_file_erases_the_revisions() -> TestResult {
     assert_eq!(
         report,
         format!(
-            "Started again: a new key file under the new file key.\nKey file: id {id}, number 1.\nRecorded in the database as gone: 0 keys and 1 person keys.\nPreference and option revisions of those person keys, erased now: 1.\nIt has no backup. Set one up with set-up-backup if you want one.\n{AFTER}\n{SWITCHED_ON_TAIL}"
+            "Started again: a new key file under the new file key.\nKey file: id {id}, number 1.\nRecorded in the database as gone: 0 keys and 1 person keys.\nPreference and option revisions that no key opens, erased now: 1.\nIt has no backup. Set one up with set-up-backup if you want one.\n{AFTER}\n{SWITCHED_ON_TAIL}"
         )
     );
     assert!(matches!(
@@ -481,7 +498,7 @@ fn starting_again_keeps_the_backup() -> TestResult {
     assert_eq!(
         report,
         format!(
-            "Started again: a new key file under the same file key.\nKey file: id {}, number 1.\nRecorded in the database as gone: 0 keys and 0 person keys.\nPreference and option revisions of those person keys, erased now: 0.\nChecking key: {signer}\nThe copy at the second place is of the old key file and isn't overwritten: remove it. No deletion is final until a new copy is confirmed.\n{AFTER}",
+            "Started again: a new key file under the same file key.\nKey file: id {}, number 1.\nRecorded in the database as gone: 0 keys and 0 person keys.\nPreference and option revisions that no key opens, erased now: 0.\nChecking key: {signer}\nThe copy at the second place is of the old key file and isn't overwritten: remove it. No deletion is final until a new copy is confirmed.\n{AFTER}",
             fixture.file_id()?
         )
     );
@@ -547,7 +564,7 @@ fn starting_again_without_the_old_file_writes_one_under_the_new_key() -> TestRes
     assert_eq!(
         report,
         format!(
-            "Started again: a new key file under the new file key.\nKey file: id {id}, number 1.\nRecorded in the database as gone: 1 keys and 0 person keys.\nPreference and option revisions of those person keys, erased now: 0.\nIt has no backup. Set one up with set-up-backup if you want one.\n{AFTER}\n{SWITCHED_ON_TAIL}"
+            "Started again: a new key file under the new file key.\nKey file: id {id}, number 1.\nRecorded in the database as gone: 1 keys and 0 person keys.\nPreference and option revisions that no key opens, erased now: 0.\nIt has no backup. Set one up with set-up-backup if you want one.\n{AFTER}\n{SWITCHED_ON_TAIL}"
         )
     );
     assert!(file.host.backup.is_none());
