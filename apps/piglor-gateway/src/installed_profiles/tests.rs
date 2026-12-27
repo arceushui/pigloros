@@ -674,11 +674,13 @@ async fn a_trust_state_that_does_not_open_leaves_the_gateway_serving() -> TestRe
 /// The receipt of one `createDecisionPreview`, or its refusal.
 async fn outcome(gateway: &Gateway, key: &str, request: PreviewRequestV1) -> TestResult<String> {
     let permit = permit(gateway).await?;
-    let answered = gateway.create_decision_preview(permit, key, request).await;
-    Ok(answered.map_or_else(
-        |error| format!("{error:?}"),
-        |receipt| format!("{receipt:?}"),
-    ))
+    Ok(gateway
+        .create_decision_preview(permit, key, request)
+        .await
+        .map_or_else(
+            |error| format!("{error:?}"),
+            |receipt| format!("{receipt:?}"),
+        ))
 }
 
 /// A port whose live tuple the trust policy refused.
