@@ -179,7 +179,8 @@ pub(super) fn read_key_file(
     let file_key = served_file_key(credential_directory)
         .map_err(|_| ResidentServeErrorV1::Credential)?
         .ok_or(ResidentServeErrorV1::NoCredential)?;
-    match open_waiting(&config, &file_key, BUSY_TRIES) {
+    let opened = open_waiting(&config, &file_key, BUSY_TRIES);
+    match opened {
         Ok(holder) => {
             let state = ResidentFileStateV1::Read(holder.facts());
             Ok((Some(holder), state))
