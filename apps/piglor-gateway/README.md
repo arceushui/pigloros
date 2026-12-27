@@ -710,6 +710,17 @@ command fails; the unit's journal holds the reason. Run `umask 077` in this shel
    mv /var/lib/pigloros/local-erasure-bundle.elb1 /root/
    ```
 
+6. **Resident keys.** Switch them on, once the erasure bundle is installed, with the shipped
+   script, which runs `switch-on`, one of the [resident key commands](#resident-key-commands):
+
+   ```bash
+   install -m 0755 piglor-gateway-resident-keys.sh /usr/local/sbin/piglor-gateway-resident-keys
+   piglor-gateway-resident-keys switch-on /var/lib/pigloros/gateway.db
+   ```
+
+   [The operator's guide](../../docs/resident-keys-operator-guide.md#switching-keys-on) says what
+   it writes and what to keep. The running Gateway doesn't read the key file yet.
+
 ### Serve
 
 Add the erasure drop-in. On a Local host:
@@ -782,6 +793,48 @@ umount /mnt/transfer
 
 Detach the disk. To take the ELB1 off the host, mount it without `ro`
 (`-o nosuid,nodev,noexec`), copy the file, compare the SHA-256 of both copies, unmount and detach.
+
+## Resident key commands
+
+`piglor-gateway resident-keys <command>` works on the resident key file
+`/var/lib/pigloros/resident-keys.v1`; run without a command it lists them. Paths are absolute. How
+to use them is in [the operator's guide](../../docs/resident-keys-operator-guide.md).
+
+| Command | What it does |
+|---|---|
+| `switch-on <database>` | writes the first key file, or finishes an earlier run |
+| `status` | reads the key file, or the running Gateway's status file |
+| `show-second-place <database> <second-place>` | checks a directory without writing and prints the source and mount point found there |
+| `set-up-backup <database> <recovery-public-key> <second-place> <source> <mount-point>` | adds a backup and sets up its second place |
+| `add-second-place <database> <second-place> <source> <mount-point>` | sets up another directory, or a new disk |
+| `enter-check-code <database> <check-code>` | proves the copy |
+| `change-recovery-key <database> <recovery-public-key>` | seals later copies to another key |
+| `confirm-database <database> [<unknown-keys>]` | destroys the handed-out keys that the database doesn't know |
+| `start-again <database> [<unknown-keys>]` | writes a new key file that keeps the assigned keys of the present one |
+| `start-again-without-old-file <database> [<recovery-public-key>] [unreadable]` | writes a new key file under a new file key |
+| `restore <database> <second-place> <checking-key> <receipt\|none> [<kept-out-keys>\|unreadable]` | writes the key file from the copy at the second place |
+| `make-recovery-key <public-key-file>` | on an offline machine: makes a key pair and shows the private key once |
+| `open-copy <copy-file> <checking-key>` | on an offline machine: shows a copy's check code and no key |
+
+A command of a host runs only under its own systemd unit,
+`piglor-gateway-resident-keys-<command>.service`, which gives it the file key as the credential
+`pigloros.resident-keys`; `switch-on`, `restore` and `start-again-without-old-file` take a new one
+and may also find `pigloros.resident-keys.old`. The shipped script
+[piglor-gateway-resident-keys.sh](../../deploy/systemd/piglor-gateway-resident-keys.sh) starts these
+units with `systemd-run`, with the same sandbox for each, and makes and installs the credential. All
+commands but `status` need the Gateway stopped. The offline commands need a terminal for their input
+and output, and read the private recovery key with the echo off, as `restore` does.
+
+`set-up-backup` and `add-second-place` refuse, before anything is written, unless the source and
+mount point that they find are the ones given, so give them what `show-second-place` printed and
+you recognised. Under `ReadWritePaths=` a unit may show the directory itself as the mount point, so
+it is the source that identifies the disk. The running Gateway doesn't take the second place or the
+credential yet.
+
+A command exits with 0 when it is done, with 80 when it refuses without having changed anything,
+with 81 when it finished an earlier, interrupted run and did not do what was asked, and with 1 for
+every other failure. After 0 or 81 the script puts a new credential in place, after 80 it throws it
+away, and after any other end, such as a panic or a signal, it keeps both.
 
 ## Owner store deployment
 
