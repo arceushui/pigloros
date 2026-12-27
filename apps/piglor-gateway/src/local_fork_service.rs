@@ -3018,7 +3018,7 @@ pub mod tests {
         .await
         .err()
         .ok_or("served without its ledger")?;
-        assert!(refused.is::<piglor_ledger::LedgerError>(), "{refused}");
+        assert!(refused.is::<pos_plugin_ledger::LedgerError>(), "{refused}");
         assert!(!world.socket.exists());
         Ok(())
     }
