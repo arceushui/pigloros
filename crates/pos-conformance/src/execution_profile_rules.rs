@@ -4,7 +4,7 @@
 //! functions decide which typed entries each table row carries, derive the
 //! digests a plan binds, and check a whole release table. They install nothing.
 //! The signing key ID and signing root version a dossier names are checked by
-//! the release tooling, not here.
+//! the release table loader, not here.
 
 use crate::{
     decode_hex_digest, domain_digest, strictly_ordered, ExecutionProfileContractErrorV1,
@@ -128,8 +128,8 @@ pub enum ExecutionProfileRuleErrorV1 {
     /// One scope names two trust anchors.
     #[error("one scope has two trust anchors")]
     AnchorMismatch,
-    /// Two scopes name the same trust anchor.
-    #[error("two scopes share one trust anchor")]
+    /// Two scopes name the same operator public key.
+    #[error("two scopes share one operator public key")]
     AnchorShared,
     /// The rows name more than one source identity.
     #[error("table rows have different source identities")]
@@ -146,7 +146,8 @@ fn require(condition: bool, error: ExecutionProfileRuleErrorV1) -> RuleResult {
 }
 
 /// The closed deployment scope of a table row.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum DeploymentScopeV1 {
     /// A Local deployment.
     Local,
@@ -215,7 +216,7 @@ impl ExecutionProfileRowV1 {
         }
     }
 
-    const fn is_deterministic(self) -> bool {
+    pub(super) const fn is_deterministic(self) -> bool {
         matches!(
             self,
             Self::DeterministicLocal | Self::DeterministicAirGapped
@@ -634,7 +635,7 @@ fn check_shared_values(tuples: &[DeploymentTupleV1<'_>]) -> RuleResult {
     .and_then(|()| check_anchors(tuples))
 }
 
-/// One release anchor per scope, and no anchor in two scopes.
+/// One release anchor per scope, and no operator public key in two scopes.
 fn check_anchors(tuples: &[DeploymentTupleV1<'_>]) -> RuleResult {
     require(
         tuples.iter().all(|left| {
@@ -646,9 +647,9 @@ fn check_anchors(tuples: &[DeploymentTupleV1<'_>]) -> RuleResult {
     )?;
     require(
         tuples.iter().all(|left| {
-            tuples
-                .iter()
-                .all(|right| left.scope == right.scope || left.anchor != right.anchor)
+            tuples.iter().all(|right| {
+                left.scope == right.scope || left.anchor.operator_key != right.anchor.operator_key
+            })
         }),
         ExecutionProfileRuleErrorV1::AnchorShared,
     )

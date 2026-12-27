@@ -55,6 +55,7 @@ const SUPPORT_PACKAGE_MANIFEST_PATH: &str = "support/package-manifest.json";
 const NOTICE_PATH: &str = "support/NOTICE";
 const SBOM_PATH: &str = "support/sbom.json";
 include!(concat!(env!("OUT_DIR"), "/bundle_contract_assets.rs"));
+include!(concat!(env!("OUT_DIR"), "/release_table.rs"));
 
 const DRAFT_FIXTURE_AUTHORITY_SIGNING_BYTES: [u8; 32] = [7; 32];
 
@@ -128,19 +129,21 @@ pub fn draft_execution_profile_bytes_v1(
     canonical_execution_profile_bytes_v1(declaration)
 }
 
-/// Reject EPF1 activation until an installed authority member exists.
+/// Return the EPF1 bytes of one row of the release table compiled into this binary.
 ///
-/// A table row is selected by profile ID and deployment scope. The table is
-/// currently empty. Draft authority bytes cannot be promoted to a host-verified
-/// profile by this boundary.
+/// A table row is selected by profile ID and deployment scope. The table is empty
+/// unless the build named a release table input. Draft authority bytes cannot be
+/// promoted to a host-verified profile by this boundary.
 ///
 /// # Errors
-/// Always returns [`BundleContractErrorV1::ProfileInvalid`] until a profile is installed.
-pub const fn host_verified_execution_profile_bytes_v1(
-    _profile_id: &str,
-    _scope: DeploymentScopeV1,
+/// Returns [`BundleContractErrorV1::ProfileInvalid`] when the table has no such row.
+pub fn host_verified_execution_profile_bytes_v1(
+    profile_id: &str,
+    scope: DeploymentScopeV1,
 ) -> Result<Vec<u8>, BundleContractErrorV1> {
-    Err(BundleContractErrorV1::ProfileInvalid)
+    crate::release_table_epf1_v1(COMPILED_RELEASE_TABLE_V1, profile_id, scope)
+        .map(<[u8]>::to_vec)
+        .ok_or(BundleContractErrorV1::ProfileInvalid)
 }
 
 #[cfg(test)]

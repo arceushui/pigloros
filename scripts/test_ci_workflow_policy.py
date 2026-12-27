@@ -328,6 +328,10 @@ PREFLIGHT_POLICY_STEPS = {
             "run": "python scripts/test_pre_commit_lockfile.py",
         },
         {
+            "name": "Test the release table tree check",
+            "run": "python scripts/test_check_release_table_tree.py",
+        },
+        {
             "name": "Test that no workflow lets rustup install on its own",
             "run": "python scripts/test_rustup_auto_install_policy.py",
         },

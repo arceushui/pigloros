@@ -1408,8 +1408,9 @@ thread_local! {
 
 /// Add one EPF1 to the host profile lookup of the calling test thread.
 ///
-/// Test support only: the installed table is empty, so this is the only way a
-/// test reaches production registration with a host profile.
+/// Test support only: a build without a release table input has an empty
+/// installed table, so this is how a test reaches production registration with a
+/// host profile.
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 #[doc(hidden)]
 pub fn install_test_host_execution_profile_v1(
