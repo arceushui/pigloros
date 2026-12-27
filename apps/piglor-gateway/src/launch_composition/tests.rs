@@ -130,8 +130,9 @@ async fn provisioned() -> TestResult<(tempfile::TempDir, PreviewRequestV1)> {
         (&ReleaseActionCatalogueV1 { registers: false }, &[]),
     )
     .await?;
-    let request = committed_room(served).await?;
-    Ok((directory, request))
+    committed_room(served)
+        .await
+        .map(|request| (directory, request))
 }
 
 /// A preview request over a room committed on `served`, which is then shut
