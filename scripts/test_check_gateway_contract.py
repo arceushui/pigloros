@@ -881,6 +881,12 @@ class CheckGatewayContractTest(unittest.TestCase):
             }),
             "never claims exact",
         )
+        self.assert_evidence_refused(
+            lambda body: body["knowledge"].reverse(), "knowledge is not ordered"
+        )
+        self.assert_evidence_refused(
+            lambda body: body["knowledge"][0].update(changes_total=2), "last 8"
+        )
 
     def test_fork_ordinals_are_contiguous_in_examples(self) -> None:
         examples = checker.load_examples()

@@ -923,13 +923,25 @@ def evidence_fork_errors(body: dict) -> list[str]:
     return errors
 
 
+def evidence_knowledge_errors(knowledge: list) -> list[str]:
+    """The order of preview evidence knowledge and the changes each entry lists."""
+    errors = []
+    order = [(entry["fork_ordinal"], entry["entity_id"], entry["writes"]) for entry in knowledge]
+    if order != sorted(order):
+        errors.append("evidence: knowledge is not ordered by Fork ordinal, entity_id, then writes")
+    if any(entry["changes"] is not None
+           and len(entry["changes"]) != min(entry["changes_total"], 8) for entry in knowledge):
+        errors.append("evidence: changes are the last 8 of changes_total")
+    return errors
+
+
 def evidence_errors(example: dict) -> list[str]:
     """What the preview evidence schema cannot state about one 200 answer."""
     response = example["response"]
     if example["operation_id"] != "getPreviewEvidence" or response["status"] != 200:
         return []
     body = response["body"]
-    errors = evidence_fork_errors(body)
+    errors = evidence_fork_errors(body) + evidence_knowledge_errors(body["knowledge"])
     order = [(entry["fork_ordinal"], entry["seq"]) for entry in body["reactions"]
              if entry["fork_ordinal"] is not None]
     if order != sorted(order):

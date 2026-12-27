@@ -9668,7 +9668,7 @@
                   ],
                   "minimum": 0,
                   "maximum": 9007199254740991,
-                  "description": "Every declared input of the reaction except the Driver's own step node. Declared inputs of that step node, when a Driver declares any, arrive as a separate optional member, so this count keeps its meaning."
+                  "description": "Every declared input of the reaction except the Driver's own step node and every Event the reader may not read, which is also not listed as a reaction. Declared inputs of that step node, when a Driver declares any, arrive as a separate optional member, so this count keeps its meaning."
                 },
                 "inputs": {
                   "type": [
@@ -9743,8 +9743,7 @@
                         "additionalProperties": false,
                         "required": [
                           "kind",
-                          "class",
-                          "node_digest"
+                          "class"
                         ],
                         "properties": {
                           "kind": {
@@ -9758,15 +9757,12 @@
                               "fixed-policy",
                               "presentation-only"
                             ]
-                          },
-                          "node_digest": {
-                            "$ref": "urn:pigloros:gateway:v1:schema:digest"
                           }
                         }
                       }
                     ]
                   },
-                  "description": "The last 16 inputs in order: Fork changes in plan order, then Events by `seq`. Null, with `inputs_total`, when no inputs are recorded."
+                  "description": "The last 16 inputs in order: `other` inputs, then Fork changes in plan order, then Events by `seq`. Null, with `inputs_total`, when no inputs are recorded."
                 }
               },
               "allOf": [
