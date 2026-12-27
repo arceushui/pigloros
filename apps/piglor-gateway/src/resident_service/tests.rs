@@ -65,7 +65,7 @@ use super::{
     ResidentPathsV1, ResidentPersonKeyErrorV1, ResidentServeErrorV1,
 };
 use crate::authorization::GatewayOperationV1;
-use crate::http::{router, spectator_router, AppState};
+use crate::http::{router, spectator_router, AppState, PROTECTED_ROUTES};
 use crate::local_erasure_composition::tests::{actor, erasure_world_granting, other_actor, World};
 use crate::local_erasure_composition::{
     LocalErasureDriverTaskV1, LocalErasureServeV1, LocalErasureStartV1, LocalErasureTriggerV1,
@@ -2389,6 +2389,13 @@ fn only_health_and_the_erasure_routes_stay_open() {
     }
     for path in ["/", "/healthz", "/v1/me/erasuresx", "/v1/session"] {
         assert!(!open_while_repeating(path), "{path}");
+    }
+    for (_, path) in PROTECTED_ROUTES {
+        assert_eq!(
+            open_while_repeating(path),
+            path.starts_with("/v1/me/erasures"),
+            "{path}"
+        );
     }
 }
 
