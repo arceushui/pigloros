@@ -351,10 +351,10 @@ deployment_scope = "local"
 ```
 
 An Air-Gapped deployment sets `deployment_scope = "air-gapped"` and also
-`drift_margin_seconds = 86400`, the largest clock error it allows. The Gateway checks
-[installed execution profiles](#installed-execution-profiles) with its constant
-`AIR_GAPPED_DRIFT_MARGIN_SECONDS`, which is 86400; the credential's margin and this constant are the
-same value, and nothing compares them.
+`drift_margin_seconds = 86400`, the largest clock error it allows. The margin is fixed: a
+credential with any other value is invalid. The credential and the check of
+[installed execution profiles](#installed-execution-profiles) use the same constant,
+`AIR_GAPPED_DRIFT_MARGIN_SECONDS`.
 
 The command first claims `--out`, an absolute path, as a new file with mode `0600`: an existing
 file is refused before the store is touched, and the claimed file is removed again if a step fails
@@ -448,7 +448,7 @@ installation may advance the UTC high-water mark. A build without a
 does not open the store for profiles.
 
 A tuple that fails installation is left uninstalled and named on standard error, and the other
-tuples stay installed. A trust state that does not open, or a table without one anchor for the
+tuples stay installed. The Draft `replay-v1` test record passes the row rules and is refused here. A trust state that does not open, or a table without one anchor for the
 scope, leaves every tuple uninstalled. Neither stops `serve`. An Air-Gapped tuple also needs the
 bundle closure verified at startup, and no startup check verifies one yet.
 
@@ -907,7 +907,7 @@ The optional OwnTracks route requires its paired enrollment credential.
 - **Timeline bound:** one Gateway process accepts at most 64 **root** Timelines. Forks, identity-preserving imported children and the host Timelines (the Consent Timeline, the Local Principal's authority Timeline and the Erasure Host Timeline) do not consume root capacity. Quota checks use a bounded scalar store seam that stops at quota + 1 and never lists or clones Timeline metadata.
 - **Owner:** `POST /v1/timelines` records the actor its decision admitted as the owner of the new root, so a Local erasure of that actor selects the root and the Forks that inherit its owner; an unprotected composition creates an unowned root. Scenario Room Timelines stay unowned and are never selected by an erasure.
 - **Subject exports:** `POST /v1/me/exports` admits one export of the acting subject's own data, `GET /v1/me/exports/{export_id}` pages its members and `GET /v1/me/exports/{export_id}/members/{member_index}` answers one member's canonical CBOR (`application/cbor`). `export.create` is governed by a consent that lists the data category `export` with purpose `operation` and `export_permitted`; `export.read` is consent-exempt; `export.member.read` re-checks the consent the export was created under. An export is pinned at creation to the Timelines the subject owns (Fork descendants included) with their heads and, when `include` lists `revisions`, to the subject's Preference and OptionSpec revisions; the claim is one `export.request.v1` Event on the host Timeline `exports`, and every read rebuilds the members of that cut, so an erasure shows as a weaker member state on a later read. Builds share one store-wide slot (a second concurrent build is a retryable `429`), run in one store command under a two-second budget (`504` past it), and are bounded by 8 per minute per Principal, 1,024 per store and the export byte limits. The first export of a store publishes a new inventory generation, so outstanding Event cursors then answer `409` `append-conflict`. A build can hold the store executor long enough that another route's command waits past its executor deadline. An `include` of `revisions` pins every Preference and OptionSpec revision of the subject at creation; an erased revision is a structural-only tombstone member. See `contracts/gateway/v1/README.md`, section *Subject exports*.
-- **Forks and ensembles:** the five routes are registered on Linux, where the counterfactual executor exists. A release composition installs no EPF1, so every fresh create is `409` `incompatible-profile` and claims nothing, and no Ensemble has a result yet. See `contracts/gateway/v1/README.md`, section *Forks, ensembles and Replays*.
+- **Forks and ensembles:** the five routes are registered on Linux, where the counterfactual executor exists. A release composition has no counterfactual admission inputs, so every fresh create is `409` `incompatible-profile` and claims nothing, and no Ensemble has a result yet. See `contracts/gateway/v1/README.md`, section *Forks, ensembles and Replays*.
 - **Host Timelines:** no client route reads, appends to or acts on a host Timeline, and a local Fork admission naming one as its parent is refused exactly as for a parent the store does not hold (`404 not-found-or-unavailable` on HTTP, code 4 on the Fork-admission socket).
 - **Event bound:** each Timeline accepts at most 10,000 **owned** Events. A Fork's inherited parent Events remain readable but do not consume its own ceiling. This bounds incremental storage per Timeline without discouraging Forks.
 - **Errors:** every failure, including malformed JSON bodies, unknown paths and unserved methods (`405`), is an RFC 9457 `application/problem+json` body whose `code` is one of the closed families of `problem-types.json` (see the [contract guide](../../contracts/gateway/v1/README.md#problems)). A path under another API major such as `/v2/...` is `400` `unsupported-version`; any other unrouted path is `404` `not-found-or-unavailable`. `detail` wording is not part of the contract.

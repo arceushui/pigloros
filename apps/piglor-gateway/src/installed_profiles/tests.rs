@@ -13,17 +13,34 @@ use pos_conformance::{
     TrustPolicySnapshotV1, AIR_GAPPED_CLOSURE_PREFIX_V1, CLASSIFICATION_BUNDLE_PREFIX_V1,
     EVALUATOR_IDENTITY_PREFIX_V1, FAILURE_POLICY_PREFIX_V1, UNKNOWN_EDGE_POLICY_PREFIX_V1,
 };
-use pos_core::decision_previews_timeline;
+use pos_core::{decision_previews_timeline, EntityId, TimelineId};
 use pos_runtime::PreviewRequestV1;
+use ulid::Ulid;
 
 use super::*;
 use crate::{
+    counterfactual_routes::{CounterfactualErrorV1, NoAdmissionInputsV1},
     decision_preview::{
         test_seam::{seam_snapshot, SEAM_PROFILE_DIGEST},
-        tests::{on_host, permit, seam, seed, served},
+        tests::{on_host, permit, seed, served, served_granting},
     },
+    executor::{
+        counterfactual::{
+            admission::tests::{ensemble_of, fork_of},
+            records::ConditionV1,
+        },
+        decision_preview::tests::actor,
+    },
+    local_principal::LocalConsentGrantDraftV1,
     mode_profile::test_binding,
+    simulated_action::NoInstalledActionCatalogueV1,
+    GatewayOperationV1,
 };
+
+/// The compiled GMP1 records, which are never EPF1 records.
+mod compiled_gmp1 {
+    include!(concat!(env!("OUT_DIR"), "/gateway_mode_profiles.rs"));
+}
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 type Row = ExecutionProfileRowV1;
@@ -259,22 +276,97 @@ fn at(seconds: u64) -> SystemTime {
 }
 
 #[test]
-fn a_build_without_a_release_input_installs_nothing_and_opens_nothing() -> TestResult {
+fn the_compiled_table_opens_a_store_only_for_a_scope_it_holds() {
     for scope in [LOCAL, AIR_GAPPED] {
         let missing = PathBuf::from("/nonexistent/trust-state.db");
         let (profiles, refused) =
             DeploymentProfilesV1::compose(COMPILED_RELEASE_TABLE_V1, &missing, scope, None);
-        assert!(profiles.is_none() && refused.is_empty());
+        assert!(profiles.is_none());
+        assert_eq!(
+            refused.is_empty(),
+            COMPILED_RELEASE_TABLE_V1
+                .iter()
+                .all(|tuple| tuple.scope != scope)
+        );
     }
+}
+
+#[test]
+fn each_mode_installs_the_scope_of_the_same_name() {
+    assert_eq!(deployment_scope(GatewayModeProfileIdV1::Local), LOCAL);
+    assert_eq!(
+        deployment_scope(GatewayModeProfileIdV1::AirGapped),
+        AIR_GAPPED
+    );
+}
+
+#[test]
+fn no_draft_or_gmp1_bytes_are_installed() -> TestResult {
+    let deployment = Deployment::provisioned(LOCAL)?;
+    let rows = [Row::LiveLocal, Row::ReplayLocal, Row::DeterministicLocal];
+    let constructed = deployment.tuples(&Row::ALL);
     for profile_id in [
         "deterministic-local-v1",
         "deterministic-air-gapped-v1",
         "replay-v1",
     ] {
-        let draft = pos_conformance::draft_execution_profile_bytes_v1(profile_id)?;
-        assert!(COMPILED_RELEASE_TABLE_V1
-            .iter()
-            .all(|tuple| tuple.epf1.as_ref() != draft.as_slice()));
+        let draft = draft_execution_profile_bytes_v1(profile_id)?;
+        assert!(
+            constructed
+                .iter()
+                .chain(COMPILED_RELEASE_TABLE_V1)
+                .all(|tuple| *blake3::hash(&tuple.epf1).as_bytes()
+                    != *blake3::hash(&draft).as_bytes())
+        );
+    }
+    let replay_draft = draft_execution_profile_bytes_v1("replay-v1")?;
+    let deterministic_draft = draft_execution_profile_bytes_v1("deterministic-local-v1")?;
+    // The row rules alone do not tell the Draft `replay-v1` record apart.
+    assert!(check_execution_profile_v1(Row::ReplayLocal, &replay_draft, &TREE).is_ok());
+    let not_an_epf1 = |row: Row, bytes: &[u8]| {
+        check_execution_profile_v1(row, bytes, &TREE)
+            .err()
+            .map(|error| InstallErrorV1::Rules(row.profile_id(), error))
+            .ok_or("the bytes pass the row rules")
+    };
+    let local_gmp1 = compiled_gmp1::GATEWAY_MODE_LOCAL_V1;
+    let air_gapped_gmp1 = compiled_gmp1::GATEWAY_MODE_AIR_GAPPED_V1;
+    for (row, bytes, cause) in [
+        (
+            Row::ReplayLocal,
+            replay_draft.as_slice(),
+            InstallErrorV1::Draft("replay-v1"),
+        ),
+        (
+            Row::DeterministicLocal,
+            deterministic_draft.as_slice(),
+            InstallErrorV1::Rules(
+                "deterministic-local-v1",
+                ExecutionProfileRuleErrorV1::MissingEntry,
+            ),
+        ),
+        (
+            Row::ReplayLocal,
+            local_gmp1,
+            not_an_epf1(Row::ReplayLocal, local_gmp1)?,
+        ),
+        (
+            Row::DeterministicLocal,
+            air_gapped_gmp1,
+            not_an_epf1(Row::DeterministicLocal, air_gapped_gmp1)?,
+        ),
+    ] {
+        let mut tuples = deployment.tuples(&rows);
+        for tuple in &mut tuples {
+            if tuple.profile_id == row.profile_id() {
+                tuple.epf1 = bytes.into();
+            }
+        }
+        let (port, refused) = deployment.compose(&tuples, None);
+        let port = port.ok_or("nothing was composed")?;
+        assert_eq!(refused, texts(&[cause]));
+        assert!(port.installed_epf1(row.profile_id()).is_none());
+        assert_eq!(port.installed.len(), 1);
     }
     Ok(())
 }
@@ -649,41 +741,117 @@ async fn an_installed_profile_serves_no_preview_without_an_active_registration()
     Ok(())
 }
 
+/// A composed port whose composition registered the live entry.
+struct Registered(DeploymentProfilesV1);
+
+impl InstalledProfilesV1 for Registered {
+    fn installed_epf1(&self, profile_id: &str) -> Option<InstalledEpf1V1> {
+        self.0.installed_epf1(profile_id)
+    }
+
+    fn registration_succeeded(&self) -> bool {
+        true
+    }
+}
+
 #[tokio::test]
-async fn a_preview_reads_the_same_whatever_is_installed_afterwards() -> TestResult {
+async fn an_admitted_preview_outlives_the_revocation_of_its_profile() -> TestResult {
     let deployment = Deployment::provisioned(LOCAL)?;
-    let tuples = deployment.tuples(&Row::ALL);
     let directory = tempfile::tempdir()?;
     let served = served(&directory).await?;
     let request = seed(&served).await?;
-    let admitting = seam(&served.gateway);
-    let receipt = admitting
-        .create_decision_preview(permit(&admitting).await?, "k-1", request.clone())
+    let gateway = served
+        .gateway
+        .clone()
+        .with_installed_profiles_for_test(Arc::new(Registered(deployment.installed()?)));
+    // An installed `replay-v1` serves no preview, registered or not.
+    let replay = PreviewRequestV1 {
+        profile_id: "replay-v1".to_owned(),
+        ..request.clone()
+    };
+    assert_eq!(
+        outcome(&gateway, "k-0", replay).await?,
+        "IncompatibleProfile"
+    );
+    let receipt = gateway
+        .create_decision_preview(permit(&gateway).await?, "k-1", request.clone())
         .await
         .map_err(|error| format!("{error:?}"))?;
-    let read = admitting
-        .read_decision_preview(permit(&admitting).await?, receipt.preview_id)
-        .await
-        .map_err(|error| format!("{error:?}"))?;
-    let installed =
-        served
-            .gateway
-            .clone()
-            .with_table_profiles(&tuples, &deployment.path(), LOCAL, None);
     let digest = deployment.digest(Row::DeterministicLocal);
+    assert_eq!(receipt.claim.profile_digest, digest);
+    let read = gateway
+        .read_decision_preview(permit(&gateway).await?, receipt.preview_id)
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+
     deployment.advance(|successor| revoke_digest(successor, digest))?;
-    for gateway in [&served.gateway, &installed] {
-        assert_eq!(
-            outcome(gateway, "k-1", request.clone()).await?,
-            format!("{receipt:?}")
-        );
-        let again = gateway
-            .read_decision_preview(permit(gateway).await?, receipt.preview_id)
-            .await
-            .map_err(|error| format!("{error:?}"))?;
-        assert_eq!(again, read);
+    assert_eq!(
+        outcome(&gateway, "k-1", request.clone()).await?,
+        format!("{receipt:?}")
+    );
+    let again = gateway
+        .read_decision_preview(permit(&gateway).await?, receipt.preview_id)
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(again, read);
+    assert_eq!(
+        outcome(&gateway, "k-2", request).await?,
+        "IncompatibleProfile"
+    );
+    drop(gateway);
+    served.gateway.shutdown().await?;
+    drop(served);
+    Ok(())
+}
+
+#[tokio::test]
+async fn installed_deterministic_rows_compose_no_fork_or_ensemble() -> TestResult {
+    let deployment = Deployment::provisioned(LOCAL)?;
+    let tuples = deployment.tuples(&Row::ALL);
+    let directory = tempfile::tempdir()?;
+    let grant = LocalConsentGrantDraftV1 {
+        purpose: "operation".to_owned(),
+        data_categories: vec!["fork".to_owned(), "ensemble".to_owned()],
+        export_permitted: true,
+        fork_permitted: true,
+    };
+    let operations = [
+        GatewayOperationV1::CREATE_FORK,
+        GatewayOperationV1::CREATE_ENSEMBLE,
+    ];
+    let catalogue = (
+        &NoInstalledActionCatalogueV1 as &dyn crate::simulated_action::InstalledActionCatalogueV1,
+        &[] as &[EntityId],
+    );
+    let served = served_granting(&directory, &operations, catalogue, None, grant).await?;
+    // The release admission inputs, on a host with its erasure composition.
+    let gateway = served
+        .gateway
+        .clone()
+        .with_admission_inputs_for_test(Arc::new(NoAdmissionInputsV1), true)
+        .with_table_profiles(&tuples, &deployment.path(), LOCAL, None);
+    let port = gateway
+        .decision_previews
+        .installed
+        .as_ref()
+        .ok_or("nothing was composed")?;
+    assert!(port.installed_epf1("deterministic-local-v1").is_some());
+    let (preview_id, parent) = (Ulid::from(1_u128), TimelineId::new());
+    let conditions = [ConditionV1::Ordinary, ConditionV1::Adversarial];
+    for (operation, request) in operations.into_iter().zip([
+        fork_of(preview_id, parent),
+        ensemble_of(preview_id, parent, conditions),
+    ]) {
+        let permit = gateway
+            .authorize_operation(operation, Some(actor()?), None, None)
+            .await?;
+        let refused = gateway.create_counterfactual(permit, "k", request).await;
+        assert!(matches!(
+            refused,
+            Err(CounterfactualErrorV1::IncompatibleProfile)
+        ));
     }
-    drop((admitting, installed));
+    drop(gateway);
     served.gateway.shutdown().await?;
     drop(served);
     Ok(())

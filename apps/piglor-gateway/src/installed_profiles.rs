@@ -7,20 +7,23 @@
 //! effect without a restart.
 
 use std::{
-    io::{self, Write as _},
+    io,
     path::Path,
     sync::{Arc, Mutex, PoisonError},
     time::SystemTime,
 };
 
 use pos_conformance::{
-    check_execution_profile_v1, DeploymentScopeV1, DeploymentTupleV1, ExecutionProfileRowV1,
-    ExecutionProfileRuleErrorV1, ReleaseTupleV1, COMPILED_RELEASE_TABLE_V1,
+    check_execution_profile_v1, draft_execution_profile_bytes_v1, DeploymentScopeV1,
+    DeploymentTupleV1, ExecutionProfileRowV1, ExecutionProfileRuleErrorV1, ReleaseTupleV1,
+    COMPILED_RELEASE_TABLE_V1,
 };
-use pos_local_erasure_loader::deployment_trust::DEPLOYMENT_TRUST_STATE_PATH;
+use pos_local_erasure_loader::deployment_trust::{
+    AIR_GAPPED_DRIFT_MARGIN_SECONDS, DEPLOYMENT_TRUST_STATE_PATH,
+};
 use pos_store::trust_policy_registry::{
-    DeploymentClockV1, DeploymentTrustPolicyRegistryV1, GatewayEpf1TrustRequestV1,
-    OperatorReleaseTrustV1, TrustPolicyRegistryErrorV1,
+    CurrentTrustPolicyV1, DeploymentClockV1, DeploymentTrustPolicyRegistryV1, Epf1TrustVerdictV1,
+    GatewayEpf1TrustRequestV1, OperatorReleaseTrustV1, TrustPolicyRegistryErrorV1,
 };
 
 use crate::{
@@ -28,10 +31,6 @@ use crate::{
     mode_profile::{GatewayModeBindingV1, GatewayModeProfileIdV1},
     Gateway,
 };
-
-/// The largest clock error an Air-Gapped deployment allows, in seconds. The
-/// release trust credential carries the same value.
-pub(crate) const AIR_GAPPED_DRIFT_MARGIN_SECONDS: u64 = 86_400;
 
 /// The Air-Gapped bundle closure verified at this startup: its manifest digest
 /// and its member digests.
@@ -49,6 +48,9 @@ pub(crate) enum InstallErrorV1 {
     /// The EPF1 breaks a rule of its row.
     #[error("{0} is not installed: {1}")]
     Rules(&'static str, ExecutionProfileRuleErrorV1),
+    /// The EPF1 is the Draft test record of its profile.
+    #[error("{0} is not installed: it is the Draft test record")]
+    Draft(&'static str),
     /// The Air-Gapped bundle closure is not the one the tuple needs.
     #[error("{0} is not installed: the Air-Gapped bundle closure is not verified for it")]
     Closure(&'static str),
@@ -79,6 +81,14 @@ impl ClaimV1 {
             signing_key_id: &self.signing_key_id,
             signing_root_version: self.signing_root_version,
         }
+    }
+}
+
+/// The deployment scope of the execution mode `mode`.
+const fn deployment_scope(mode: GatewayModeProfileIdV1) -> DeploymentScopeV1 {
+    match mode {
+        GatewayModeProfileIdV1::Local => DeploymentScopeV1::Local,
+        GatewayModeProfileIdV1::AirGapped => DeploymentScopeV1::AirGapped,
     }
 }
 
@@ -126,8 +136,17 @@ fn closure_holds(
         )
 }
 
-/// Install one tuple: the rules of its row, its bundle closure, then every
-/// check of the trust policy `current_tps1`, which is passed unchanged.
+/// Whether `epf1` is the Draft test record of `profile_id`.
+///
+/// The row rules accept the Draft `replay-v1` record, and the trust policy
+/// checks no signature over an EPF1.
+fn is_draft(profile_id: &str, epf1: &[u8]) -> bool {
+    draft_execution_profile_bytes_v1(profile_id).is_ok_and(|draft| draft == epf1)
+}
+
+/// Install one tuple: the rules of its row, no Draft record, its bundle
+/// closure, then every check of the trust policy `current_tps1`, which is
+/// passed unchanged.
 fn install(
     registry: &mut DeploymentTrustPolicyRegistryV1,
     current_tps1: &[u8],
@@ -139,6 +158,11 @@ fn install(
     check_execution_profile_v1(row, &tuple.epf1, &tuple.source_tree_id)
         .map_err(|error| InstallErrorV1::Rules(profile_id, error))
         .and_then(|_| {
+            (!is_draft(profile_id, &tuple.epf1))
+                .then_some(())
+                .ok_or(InstallErrorV1::Draft(profile_id))
+        })
+        .and_then(|()| {
             closure_holds(row, table, closure)
                 .then(|| ClaimV1::of(tuple))
                 .ok_or(InstallErrorV1::Closure(profile_id))
@@ -240,6 +264,19 @@ impl DeploymentProfilesV1 {
         )
     }
 
+    /// Check `requests` against one read of the current trust policy, holding
+    /// the registry only for that read.
+    fn verify(
+        &self,
+        requests: &[GatewayEpf1TrustRequestV1<'_>],
+        now: SystemTime,
+    ) -> Result<(CurrentTrustPolicyV1, Vec<Epf1TrustVerdictV1>), TrustPolicyRegistryErrorV1> {
+        self.registry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .verify_current_epf1s(requests, now)
+    }
+
     /// The installed EPF1 of `profile_id` under the trust policy current at
     /// `now`, with the live tuple's verdict from the same read.
     fn installed_at(&self, profile_id: &str, now: SystemTime) -> Option<InstalledEpf1V1> {
@@ -251,12 +288,7 @@ impl DeploymentProfilesV1 {
             .chain(&self.live)
             .map(ClaimV1::request)
             .collect();
-        let read = self
-            .registry
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .verify_current_epf1s(&requests, now);
-        let (current, verdicts) = read.ok()?;
+        let (current, verdicts) = self.verify(&requests, now).ok()?;
         let mut verdicts = verdicts.into_iter();
         let (raw_digest, _) = verdicts.next().and_then(Result::ok)?;
         let live_passed = matches!(verdicts.next(), Some(Ok(_)));
@@ -291,10 +323,7 @@ impl Gateway {
     /// This Gateway with the release table's profiles of `mode` installed. A
     /// refusal is reported and never fails the composition.
     pub(crate) fn with_release_profiles(self, mode: &GatewayModeBindingV1) -> Self {
-        let scope = match mode.mode_id() {
-            GatewayModeProfileIdV1::Local => DeploymentScopeV1::Local,
-            GatewayModeProfileIdV1::AirGapped => DeploymentScopeV1::AirGapped,
-        };
+        let scope = deployment_scope(mode.mode_id());
         // No startup check verifies an Air-Gapped bundle closure.
         self.with_table_profiles(
             COMPILED_RELEASE_TABLE_V1,
