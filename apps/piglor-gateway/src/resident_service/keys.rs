@@ -5,8 +5,8 @@ use std::sync::Arc;
 use pos_core::fork_authentication::principal_digest_v1;
 use pos_core::{
     local_erasure_id_v1, EntityId, ErasureReferenceV1, ErasureScopeV1, Hash,
-    ResidentErasureClassV1, ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyStateV1,
-    ResidentRoleV1,
+    ResidentErasureClassV1, ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyRowV1,
+    ResidentKeyStateV1, ResidentRoleV1,
 };
 use pos_crypto::resident::key_file::ResidentDeletionV1;
 use pos_resident_keys::ResidentKeyErrorV1;
@@ -49,21 +49,23 @@ impl Gateway {
             .ok_or(ResidentPersonKeyErrorV1::Unavailable)
     }
 
-    /// Whether the erasure of `request` has its receipt and its entry in the
-    /// deletion log is held by a confirmed copy, or by the key file that
-    /// stands in for one. None without resident keys.
+    /// Whether the erasure of `request` has its receipt, has a deletion log
+    /// entry that a confirmed copy, or the key file that stands in for one,
+    /// has held, and has no entry that still waits for that. None without
+    /// resident keys.
     pub(crate) async fn deletion_final(&self, request: ErasureReferenceV1) -> Option<bool> {
-        self.resident_keys()?;
+        let keys = self.resident_keys()?;
         let stored = in_executor(&self.store, move |rows| {
             rows.resident_stored_erasure(request)
         })
         .await;
-        // A store that can't answer leaves the deletion shown as not final.
-        Some(
-            stored
-                .flatten()
-                .is_some_and(|erasure| erasure.receipt && erasure.logged),
-        )
+        // A store or a key file that can't answer leaves the deletion shown as
+        // not final. The store's note stays once it is made, so the log is
+        // asked too.
+        let noted = stored
+            .flatten()
+            .is_some_and(|erasure| erasure.receipt && erasure.logged);
+        Some(noted && keys.no_entry_waits(request).await)
     }
 
     /// Whether the deletion log has this request's erasure with another class,
@@ -82,6 +84,23 @@ impl Gateway {
     }
 }
 
+/// The rows of the Gateway's active keys, none if the store didn't answer.
+async fn active_keys(store: &StoreExecutor) -> Option<Vec<ResidentKeyRowV1>> {
+    in_executor(store, |rows| {
+        rows.resident_keys(ResidentHolderV1::Gateway, ResidentKeyStateV1::Active)
+    })
+    .await
+}
+
+/// The id of the person's key among `rows`.
+fn key_of(rows: &[ResidentKeyRowV1], person: EntityId) -> Option<[u8; 16]> {
+    rows.iter()
+        .find(|row| {
+            matches!(row.assignment, ResidentKeyAssignmentV1::PersonData { person: of, .. } if of == person)
+        })
+        .map(|row| row.key_id)
+}
+
 impl ResidentKeysV1 {
     /// Run `step` on the key file away from the async threads, since a write of
     /// the file or of the status syncs. None if the step didn't finish.
@@ -98,17 +117,28 @@ impl ResidentKeysV1 {
         store: &StoreExecutor,
         person: EntityId,
     ) -> Option<[u8; 16]> {
-        let active = in_executor(store, |rows| {
-            rows.resident_keys(ResidentHolderV1::Gateway, ResidentKeyStateV1::Active)
-        })
-        .await?;
-        let held = active.iter().find(|row| {
-            matches!(row.assignment, ResidentKeyAssignmentV1::PersonData { person: of, .. } if of == person)
-        });
-        if let Some(row) = held {
-            return self.hand_out(row.key_id).await;
+        let active = active_keys(store).await?;
+        match key_of(&active, person) {
+            Some(key_id) => self.hand_out(key_id).await,
+            None => self.assign_or_take(store, person).await,
         }
-        self.assign(store, person).await
+    }
+
+    /// A key assigned to the person now, or else the one that a request
+    /// running beside this one has assigned in the meantime.
+    pub(super) async fn assign_or_take(
+        self: &Arc<Self>,
+        store: &StoreExecutor,
+        person: EntityId,
+    ) -> Option<[u8; 16]> {
+        let assigned = self.assign(store, person).await;
+        if assigned.is_some() {
+            return assigned;
+        }
+        let key_id = active_keys(store)
+            .await
+            .and_then(|active| key_of(&active, person))?;
+        self.hand_out(key_id).await
     }
 
     /// Assign a ready key, and hand it out only once the assignment has
@@ -162,6 +192,24 @@ impl ResidentKeysV1 {
         if matches!(row, Some(None)) {
             self.lock().holder.give_back(key_id);
         }
+    }
+
+    /// Whether the deletion log has no entry of this request's erasure that
+    /// still waits for a confirmed copy.
+    async fn no_entry_waits(self: &Arc<Self>, request: ErasureReferenceV1) -> bool {
+        let waits = self
+            .on_file(move |keys| {
+                keys.lock().holder.facts().log.iter().any(|fact| {
+                    !fact.held
+                        && matches!(
+                            fact.entry.deletion,
+                            ResidentDeletionV1::Erasure { request_digest, .. }
+                                if request_digest == request
+                        )
+                })
+            })
+            .await;
+        waits == Some(false)
     }
 
     async fn logged_otherwise(self: &Arc<Self>, request: &LocalErasureRequestV1) -> bool {

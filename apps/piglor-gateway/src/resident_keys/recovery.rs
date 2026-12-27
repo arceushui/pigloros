@@ -1,6 +1,11 @@
 //! Restoring, starting again and confirming a database.
 
-use pos_core::{ResidentHolderV1, ResidentKeyStorePortV1 as _, ResidentStartFactsV1, WallTime};
+use std::collections::BTreeSet;
+
+use pos_core::{
+    ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyStateV1, ResidentKeyStorePortV1 as _,
+    ResidentStartFactsV1, WallTime,
+};
 use pos_crypto::resident::keys::ResidentRecoveryPublicKeyV1;
 use pos_resident_keys::{
     resident_start_query, ResidentFileStateV1, ResidentFinishedV1, ResidentKeyConfigV1,
@@ -59,28 +64,67 @@ fn with_facts<T>(
     act(&mut holder, &facts, &mut store)
 }
 
-/// Records the rows whose keys a new key file lacks, as lost, and answers how
-/// many revisions no key opens now. A key that the new log names is left to
-/// the next start.
+/// What starting again recorded in the database as gone.
+struct RecordedGoneV1 {
+    keys: usize,
+    person_keys: usize,
+    /// The revisions under those person keys, which are tombstones now.
+    revisions: usize,
+}
+
+/// The person keys that the database doesn't record as destroyed and the new
+/// key file lacks: those lost with the old one, and those that the log names,
+/// which an older database still shows.
+fn gone_person_keys(
+    store: &SqliteStore,
+    holder: &ResidentKeyHolder,
+) -> Result<Vec<[u8; 16]>, ResidentCommandErrorV1> {
+    let facts = holder.facts();
+    let kept: BTreeSet<[u8; 16]> = facts.keys.iter().map(|key| key.key_id).collect();
+    [
+        ResidentKeyStateV1::Active,
+        ResidentKeyStateV1::DestructionPending,
+    ]
+    .into_iter()
+    .map(|state| store.resident_keys(ResidentHolderV1::Gateway, state))
+    .collect::<Result<Vec<_>, _>>()
+    .map(|rows| {
+        rows.into_iter()
+            .flatten()
+            .filter(|row| matches!(row.assignment, ResidentKeyAssignmentV1::PersonData { .. }))
+            .map(|row| row.key_id)
+            .filter(|key_id| !kept.contains(key_id))
+            .collect()
+    })
+    .or(Err(ResidentCommandErrorV1::LostNotRecorded))
+}
+
+/// Records the rows whose keys a new key file lacks, as lost. No key opens
+/// the revisions of a person key among them, so they become tombstones.
 fn record_lost(
     store: &mut SqliteStore,
+    holder: &ResidentKeyHolder,
     started: &ResidentStartedAgainV1,
-) -> Result<usize, ResidentCommandErrorV1> {
-    started
-        .lost
-        .iter()
-        .try_for_each(|key_id| store.record_resident_key_lost(*key_id))
-        .and_then(|()| {
-            started
-                .with_registry
-                .iter()
-                .try_fold(0, |revisions, action| {
+) -> Result<RecordedGoneV1, ResidentCommandErrorV1> {
+    gone_person_keys(store, holder).and_then(|person_keys| {
+        started
+            .lost
+            .iter()
+            .try_for_each(|key_id| store.record_resident_key_lost(*key_id))
+            .and_then(|()| {
+                person_keys.iter().try_fold(0, |revisions, key_id| {
                     store
-                        .record_resident_person_key_lost(action.key_id)
+                        .record_resident_person_key_lost(*key_id)
                         .map(|tombstoned| revisions + tombstoned)
                 })
-        })
-        .or(Err(ResidentCommandErrorV1::LostNotRecorded))
+            })
+            .map(|revisions| RecordedGoneV1 {
+                keys: started.lost.len(),
+                person_keys: person_keys.len(),
+                revisions,
+            })
+            .or(Err(ResidentCommandErrorV1::LostNotRecorded))
+    })
 }
 
 /// Destroys the handed-out keys that a confirmed database doesn't know, no
@@ -112,7 +156,7 @@ pub(super) fn start_again(
 ) -> Result<ResidentOutcomeV1, ResidentCommandErrorV1> {
     with_facts(host, database, |holder, facts, store| {
         let started = holder.start_again(facts, unknown_agreed, now)?;
-        let revisions = record_lost(store, &started)?;
+        let gone = record_lost(store, holder, &started)?;
         let backup = holder.status().checking_key.map_or_else(String::new, |checking_key| {
             format!(
                 "Checking key: {}\nThe copy at the second place is of the old key file and isn't overwritten: remove it. No deletion is final until a new copy is confirmed.\n",
@@ -122,7 +166,7 @@ pub(super) fn start_again(
         Ok(started_report(
             "Started again: a new key file under the same file key.",
             holder,
-            (&started, revisions),
+            &gone,
             &backup,
         ))
     })
@@ -138,16 +182,17 @@ pub(super) fn start_again(
 fn started_report(
     what: &str,
     holder: &ResidentKeyHolder,
-    (started, revisions): (&ResidentStartedAgainV1, usize),
+    gone: &RecordedGoneV1,
     backup: &str,
 ) -> ResidentOutcomeV1 {
     let facts = holder.facts();
     ResidentOutcomeV1::done(format!(
-        "{what}\nKey file: id {}, number {}.\nRecorded in the database as gone: {} keys and {} person keys.\nPreference and option revisions that no key opens now, which read as gone: {revisions}.\n{backup}{AFTER_STARTING_AGAIN}",
+        "{what}\nKey file: id {}, number {}.\nRecorded in the database as gone: {} keys and {} person keys.\nPreference and option revisions of those person keys, erased now: {revisions}.\n{backup}{AFTER_STARTING_AGAIN}",
         file_id_text(facts.file_id),
         facts.number,
-        started.lost.len(),
-        started.with_registry.len(),
+        gone.keys,
+        gone.person_keys,
+        revisions = gone.revisions,
     ))
 }
 
@@ -181,7 +226,7 @@ pub(super) fn start_again_without_old_file(
     };
     let (holder, started) = write_anew(&store, key_file(), &given, replace_unreadable, now)
         .map_err(ResidentCommandErrorV1::refused)?;
-    let revisions = record_lost(&mut store, &started)?;
+    let gone = record_lost(&mut store, &holder, &started)?;
     let backup = holder.status().checking_key.map_or_else(
         || "It has no backup. Set one up with set-up-backup if you want one.\n".to_owned(),
         |checking_key| {
@@ -194,7 +239,7 @@ pub(super) fn start_again_without_old_file(
     let mut outcome = started_report(
         "Started again: a new key file under the new file key.",
         &holder,
-        (&started, revisions),
+        &gone,
         &backup,
     );
     outcome.report.push('\n');

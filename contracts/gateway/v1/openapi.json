@@ -10180,7 +10180,7 @@
           },
           "deletion_final": {
             "type": "boolean",
-            "description": "Whether the deletion is final: the erasure has its first receipt and its entry in the key file's deletion log is held by a confirmed copy of the key file, or by the key file standing in until the first copy is begun. Only a Gateway with resident keys answers it. An erasure that deleted no key of the person has its entry only after the next start of the Gateway that finds room for it, and reads false until then."
+            "description": "Whether the deletion is final: the erasure has its first receipt and is logged in the key file's deletion log, and every entry of it there is held by a confirmed copy of the key file, or by the key file standing in until the first copy is begun. Only a Gateway with resident keys answers it. An erasure that deleted no key of the person has its entry only after the next start of the Gateway that finds room for it, and reads false until then."
           }
         },
         "unevaluatedProperties": false

@@ -571,12 +571,18 @@ fn bound_records(
     request: &PreviewRequestV1,
 ) -> PreviewResult<(EntityId, GatewayRevisionRecordV1, GatewayRevisionRecordV1)> {
     let consent_ref = bound_room(host, actor, &request.scenario_room)?;
-    let preference = load_revision(host, GatewayRevisionKindV1::Preference, &request.preference)
-        .and_then(|state| admitted_record(state, actor, &request.preference))?;
+    let preference = load_revision(
+        host,
+        GatewayRevisionKindV1::Preference,
+        &request.preference,
+        actor,
+    )
+    .and_then(|state| admitted_record(state, actor, &request.preference))?;
     let option_spec = load_revision(
         host,
         GatewayRevisionKindV1::OptionSpec,
         &request.option_spec,
+        actor,
     )
     .and_then(|state| admitted_record(state, actor, &request.option_spec))?;
     Ok((consent_ref, preference, option_spec))
@@ -616,16 +622,18 @@ fn room_error(error: RoomStoreErrorV1) -> DecisionPreviewErrorV1 {
     }
 }
 
-/// The state of the revision `reference` names in the `kind` family.
+/// The state of the revision `reference` names in the `kind` family, if it is
+/// `subject`'s.
 fn load_revision(
     host: &mut ErasureExecutionHostV1,
     kind: GatewayRevisionKindV1,
     reference: &PreviewRevisionRefV1,
+    subject: EntityId,
 ) -> PreviewResult<Option<GatewayRevisionStateV1>> {
     let key = GatewayRevisionKeyV1::new(kind, reference.id.to_bytes(), reference.revision);
     host.command_sender()
         .and_then(|mut commands| {
-            commands.with_gateway_revisions(|port| port.load_gateway_revision(key))
+            commands.with_gateway_revisions(|port| port.load_gateway_revision_of(key, subject))
         })
         .map_err(DecisionPreviewErrorV1::from)
         .and_then(|loaded| loaded.map_err(DecisionPreviewErrorV1::Revisions))
@@ -656,8 +664,9 @@ fn stored_revision(
     host: &mut ErasureExecutionHostV1,
     kind: GatewayRevisionKindV1,
     reference: &PreviewRevisionRefV1,
+    subject: EntityId,
 ) -> PreviewResult<Option<GatewayRevisionRecordV1>> {
-    load_revision(host, kind, reference).and_then(|state| match state {
+    load_revision(host, kind, reference, subject).and_then(|state| match state {
         Some(GatewayRevisionStateV1::Present(record))
             if record.tombstone().digest() == reference.digest =>
         {
@@ -682,11 +691,13 @@ fn stored_inputs(
         host,
         GatewayRevisionKindV1::Preference,
         &claim.request.preference,
+        claim.actor_entity_id,
     )?;
     let option_spec = stored_revision(
         host,
         GatewayRevisionKindV1::OptionSpec,
         &claim.request.option_spec,
+        claim.actor_entity_id,
     )?;
     preference
         .zip(option_spec)

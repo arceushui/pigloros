@@ -354,6 +354,19 @@ impl GatewayRevisionPortV1 for FencedRevisionPortV1<'_, '_> {
             .and_then(|state| state.map(|state| self.opened(state)).transpose())
     }
 
+    fn load_gateway_revision_of(
+        &self,
+        key: GatewayRevisionKeyV1,
+        subject: EntityId,
+    ) -> Result<Option<GatewayRevisionStateV1>, GatewayRevisionErrorV1> {
+        self.sender
+            .host
+            .store
+            .host_store_ref()
+            .load_gateway_revision_of(key, subject)
+            .and_then(|state| state.map(|state| self.opened(state)).transpose())
+    }
+
     fn gateway_revisions_of_subject(
         &self,
         subject: EntityId,

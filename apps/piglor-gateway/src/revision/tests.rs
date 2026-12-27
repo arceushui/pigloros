@@ -87,8 +87,7 @@ fn compose_with(path: &str, keyed: &[&str]) -> TestResult<Gateway> {
     )?;
     let mut host = test_attach_host(host, &binding);
     for subject in keyed {
-        // After a restart the person already has the key.
-        host.assign_test_person_key(entity(subject)?).ok();
+        host.assign_test_person_key(entity(subject)?)?;
     }
     Ok(local_gateway(host, None, &binding)?)
 }
@@ -941,6 +940,111 @@ async fn a_stored_revision_this_gateway_cannot_trust_fails_closed() -> TestResul
         )
     );
     finish(served).await
+}
+
+/// The stored content of the revision of the resource `id`.
+fn content_of(served: &Served, id: [u8; 16]) -> TestResult<Vec<u8>> {
+    let connection = rusqlite::Connection::open(store_path(&served.directory)?)?;
+    Ok(connection.query_row(
+        "SELECT content FROM gateway_revisions WHERE resource_id = ?",
+        [id],
+        |row| row.get(0),
+    )?)
+}
+
+/// Overwrite the stored content of the revision of the resource `id`.
+fn put_content(served: &Served, id: [u8; 16], content: &[u8]) -> TestResult {
+    let connection = rusqlite::Connection::open(store_path(&served.directory)?)?;
+    let changed = connection.execute(
+        "UPDATE gateway_revisions SET content = ?1 WHERE resource_id = ?2",
+        rusqlite::params![content, id],
+    )?;
+    assert_eq!(changed, 1);
+    Ok(())
+}
+
+/// The resource id and read path of a new Preference of [`SUBJECT`] under
+/// `key` that weighs `dimension`.
+async fn created_row(
+    served: &Served,
+    key: &str,
+    dimension: &str,
+) -> TestResult<([u8; 16], String)> {
+    let body = preference(json!([{"dimension": dimension, "weight_micro": 5}]));
+    let (status, created) = post(served, PREFERENCES, SUBJECT, key, &body).await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = Ulid::from_string(created["id"].as_str().ok_or("created id")?)?;
+    Ok((id.to_bytes(), revision_uri(PREFERENCES, &created)))
+}
+
+/// A row's content opens only as the row it was written as: two rows with
+/// their contents swapped, and one with a byte changed, are `500` with none of
+/// the text.
+#[tokio::test]
+async fn swapped_or_altered_row_content_is_never_served() -> TestResult {
+    let served = served(ALL_REVISION_OPERATIONS)?;
+    let dimensions = ["quokka_habitat", "numbat_range", "bilby_burrow"];
+    let (first, first_uri) = created_row(&served, "one", dimensions[0]).await?;
+    let (second, second_uri) = created_row(&served, "two", dimensions[1]).await?;
+    let (third, third_uri) = created_row(&served, "three", dimensions[2]).await?;
+    let first_content = content_of(&served, first)?;
+    put_content(&served, first, &content_of(&served, second)?)?;
+    put_content(&served, second, &first_content)?;
+    let mut altered = content_of(&served, third)?;
+    *altered.last_mut().ok_or("empty content")? ^= 1;
+    put_content(&served, third, &altered)?;
+    for uri in [first_uri, second_uri, third_uri] {
+        let (status, problem) = get(&served, &uri, SUBJECT).await?;
+        assert_eq!(
+            (status, code(&problem)),
+            (StatusCode::INTERNAL_SERVER_ERROR, "internal-safe-failure"),
+            "{uri}"
+        );
+        let shown = problem.to_string();
+        for dimension in dimensions {
+            assert!(!shown.contains(dimension), "{shown}");
+        }
+    }
+    finish(served).await
+}
+
+/// The statuses of reading `uri` as its subject and as another actor.
+async fn statuses(app: &Router, uri: &str) -> TestResult<(StatusCode, StatusCode)> {
+    let (own, _) = send(app, "GET", uri, Some(SUBJECT), None, None).await?;
+    let (other, _) = send(app, "GET", uri, Some(OTHER), None, None).await?;
+    Ok((own, other))
+}
+
+/// Another actor gets `404` for a revision that its subject can't open: a
+/// damaged one, and any one when the Gateway has no key file.
+#[tokio::test]
+async fn another_actor_reads_no_revision_that_cannot_be_opened() -> TestResult {
+    let served = served(ALL_REVISION_OPERATIONS)?;
+    let (_, sound) = created_row(&served, "sound", "nature").await?;
+    let (id, damaged) = created_row(&served, "damaged", "nature").await?;
+    put_content(&served, id, &[0xff])?;
+    assert_eq!(
+        statuses(&served.app, &damaged).await?,
+        (StatusCode::INTERNAL_SERVER_ERROR, StatusCode::NOT_FOUND)
+    );
+
+    // The same store, served without a key file.
+    served.gateway.shutdown().await?;
+    let gateway = compose_with(&store_path(&served.directory)?, &[])?;
+    let app = app_of(&gateway);
+    assert_eq!(
+        statuses(&app, &sound).await?,
+        (StatusCode::SERVICE_UNAVAILABLE, StatusCode::NOT_FOUND)
+    );
+    assert_eq!(
+        statuses(&app, &damaged).await?,
+        (StatusCode::INTERNAL_SERVER_ERROR, StatusCode::NOT_FOUND)
+    );
+    gateway.shutdown().await?;
+    drop(app);
+    drop(gateway);
+    drop(served);
+    Ok(())
 }
 
 /// Copy the first stored revision to 4,094 more resources of its subject.

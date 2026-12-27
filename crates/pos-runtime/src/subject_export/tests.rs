@@ -275,7 +275,7 @@ fn present_revision() -> ExportRevisionMemberV1 {
         subject: actor(),
         present: Some(ExportRevisionContentV1 {
             digest: [0xa5; 32],
-            content: br#"{"w":1}"#.to_vec(),
+            content: Zeroizing::new(br#"{"w":1}"#.to_vec()),
             mode: mode(0x72, 3),
         }),
     }
@@ -1152,7 +1152,7 @@ fn a_revision_member_follows_its_store_state() {
 fn a_revision_member_is_bounded_and_keeps_its_content_fields_together() {
     let mut large = present_revision();
     if let Some(present) = large.present.as_mut() {
-        present.content = vec![0; MAX_EXPORT_MEMBER_BYTES_V1];
+        present.content = Zeroizing::new(vec![0; MAX_EXPORT_MEMBER_BYTES_V1]);
     }
     assert_eq!(
         encode_export_revision_member_v1(&large, actor()).map(|_| ()),

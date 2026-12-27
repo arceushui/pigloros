@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use pos_core::{
-    EntityId, Hash, ResidentKeyFilePortV1, ResidentKeyRemovalErrorV1, ResidentKeyStoreErrorV1,
+    EntityId, Hash, ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyFilePortV1,
+    ResidentKeyRemovalErrorV1, ResidentKeyStateV1, ResidentKeyStoreErrorV1,
     ResidentPersonKeyRemovalV1, ResidentPersonRowErrorV1, ResidentPersonRowKeyV1,
 };
 use pos_crypto::person_record::{PersonKeyV1, PersonRowV1};
@@ -64,15 +65,16 @@ impl ResidentKeyFilePortV1 for DerivedKeyFileV1 {
 }
 
 impl ErasureExecutionHostV1 {
-    /// Bind a key file for tests and assign `person` a person key, unless the
-    /// person has one.
+    /// Bind a key file for tests and see that `person` has an active person
+    /// key, assigning one if they have none.
     ///
     /// The assignment skips the erasure authority, which a store without an
     /// erasure store identity doesn't have.
     ///
     /// # Errors
     /// Returns the store's refusal, such as
-    /// [`ResidentKeyStoreErrorV1::PersonHasKey`] on a second call.
+    /// [`ResidentKeyStoreErrorV1::PersonHasKey`] while an earlier key of the
+    /// person waits to be destroyed.
     pub fn assign_test_person_key(
         &mut self,
         person: EntityId,
@@ -81,8 +83,22 @@ impl ErasureExecutionHostV1 {
         let key_id = person.inner().to_bytes();
         let digest = Hash::from_bytes(*blake3::hash(&key_id).as_bytes());
         let rows = self.store.host_store().resident_key_store();
-        rows.resident_highest_time()
-            .and_then(|highest| rows.assign_resident_person_key(key_id, person, digest, highest))
-            .map(drop)
+        rows.resident_keys(ResidentHolderV1::Gateway, ResidentKeyStateV1::Active)
+            .and_then(|active| {
+                let has_key = active.iter().any(|row| {
+                    matches!(
+                        row.assignment,
+                        ResidentKeyAssignmentV1::PersonData { person: of, .. } if of == person
+                    )
+                });
+                if has_key {
+                    return Ok(());
+                }
+                rows.resident_highest_time()
+                    .and_then(|highest| {
+                        rows.assign_resident_person_key(key_id, person, digest, highest)
+                    })
+                    .map(drop)
+            })
     }
 }

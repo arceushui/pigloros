@@ -1113,7 +1113,7 @@ pub(crate) async fn read<F: GatewayRevisionFamilyV1, O: OperationSpecV1>(
     };
     let loaded = gateway
         .store
-        .gateway_revision(move |port| port.load_gateway_revision(key))
+        .gateway_revision(move |port| port.load_gateway_revision_of(key, actor))
         .await;
     drop(permit);
     settled(loaded).map_or_else(RevisionFailureV1::into_response, |state| {

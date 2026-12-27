@@ -182,6 +182,15 @@ impl GatewayRevisionPortV1 for MemoryStore {
         Ok(self.gateway_revisions.states.get(&key).cloned())
     }
 
+    fn load_gateway_revision_of(
+        &self,
+        key: GatewayRevisionKeyV1,
+        subject: EntityId,
+    ) -> Result<Option<GatewayRevisionStateV1>, GatewayRevisionErrorV1> {
+        self.load_gateway_revision(key)
+            .map(|state| state.filter(|state| state.tombstone().subject() == subject))
+    }
+
     fn gateway_revisions_of_subject(
         &self,
         subject: EntityId,

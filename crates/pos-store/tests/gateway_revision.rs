@@ -291,6 +291,41 @@ fn heads_and_requests_are_scoped_to_their_kind_resource_and_principal() {
 }
 
 #[test]
+fn another_subjects_revision_reads_as_absent() {
+    let (subject, other) = (EntityId::new(), EntityId::new());
+    for (name, mut store) in stores() {
+        give_keys(store.as_mut(), &[subject]);
+        let first = committed(ok(
+            store.commit_gateway_revision(draft(1, None, subject, 1, 1))
+        ));
+        let tombstone = *first.tombstone();
+        assert_eq!(
+            ok(store.load_gateway_revision_of(key(1, 1), subject)),
+            Some(GatewayRevisionStateV1::Present(first)),
+            "{name}"
+        );
+        for (at, reader) in [(key(1, 1), other), (key(2, 1), subject)] {
+            assert_eq!(
+                ok(store.load_gateway_revision_of(at, reader)),
+                None,
+                "{name}"
+            );
+        }
+        ok(erase(store.as_mut(), key(1, 1)));
+        assert_eq!(
+            ok(store.load_gateway_revision_of(key(1, 1), subject)),
+            Some(GatewayRevisionStateV1::Erased(tombstone)),
+            "{name}"
+        );
+        assert_eq!(
+            ok(store.load_gateway_revision_of(key(1, 1), other)),
+            None,
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn erasure_keeps_only_a_tombstone_and_fences_the_revision() {
     let subject = EntityId::new();
     for (name, mut store) in stores() {

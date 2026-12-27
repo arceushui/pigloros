@@ -8793,6 +8793,15 @@ mod tests {
             pos_core::GatewayRevisionPortV1::load_gateway_revision(&self.inner, key)
         }
 
+        fn load_gateway_revision_of(
+            &self,
+            key: pos_core::GatewayRevisionKeyV1,
+            subject: pos_core::EntityId,
+        ) -> Result<Option<pos_core::GatewayRevisionStateV1>, pos_core::GatewayRevisionErrorV1>
+        {
+            pos_core::GatewayRevisionPortV1::load_gateway_revision_of(&self.inner, key, subject)
+        }
+
         fn erase_gateway_revision(
             &mut self,
             permit: pos_core::GatewayRevisionErasurePermitV1,
@@ -11586,8 +11595,7 @@ mod tests {
         subject: EntityId,
     ) -> Result<Result<(), pos_core::GatewayRevisionErrorV1>, Box<dyn std::error::Error>> {
         let draft = revision_draft(subject)?;
-        // Repeated calls find the key that the first one assigned.
-        host.assign_test_person_key(subject).ok();
+        host.assign_test_person_key(subject)?;
         Ok(host
             .command_sender()?
             .with_gateway_revisions(|port| port.commit_gateway_revision(draft).map(drop))?)

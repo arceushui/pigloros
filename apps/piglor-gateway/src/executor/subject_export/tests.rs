@@ -1759,6 +1759,14 @@ impl GatewayRevisionPortV1 for StubRevisionsV1 {
         self.state.clone()
     }
 
+    fn load_gateway_revision_of(
+        &self,
+        _key: GatewayRevisionKeyV1,
+        _subject: EntityId,
+    ) -> Result<Option<GatewayRevisionStateV1>, GatewayRevisionErrorV1> {
+        Err(GatewayRevisionErrorV1::Unavailable)
+    }
+
     fn gateway_revisions_of_subject(
         &self,
         _subject: EntityId,
@@ -2093,7 +2101,7 @@ fn a_pinned_revision_is_rebuilt_from_its_current_state() {
         .must();
     let canonical = canonical_content(GatewayRevisionKindV1::Preference, reference.id, actor);
     assert_eq!(
-        (content.content, content.mode.binding_epoch().get()),
+        (content.content.to_vec(), content.mode.binding_epoch().get()),
         (canonical, 1)
     );
     erase(&mut host, GatewayRevisionKindV1::Preference, &reference).must();

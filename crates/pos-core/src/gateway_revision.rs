@@ -697,6 +697,18 @@ pub trait GatewayRevisionPortV1 {
         key: GatewayRevisionKeyV1,
     ) -> Result<Option<GatewayRevisionStateV1>, GatewayRevisionErrorV1>;
 
+    /// The state of revision `key` if it is `subject`'s. Another subject's
+    /// revision reads as absent, and a port that opens content doesn't open
+    /// it.
+    ///
+    /// # Errors
+    /// Returns a closed invalid-record or unavailable error.
+    fn load_gateway_revision_of(
+        &self,
+        key: GatewayRevisionKeyV1,
+        subject: EntityId,
+    ) -> Result<Option<GatewayRevisionStateV1>, GatewayRevisionErrorV1>;
+
     /// The keys of every revision whose subject is `subject`, erased ones
     /// included, in `(kind code, resource ID, revision)` order, at most
     /// `maximum + 1` of them: a longer answer than `maximum` tells the caller

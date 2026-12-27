@@ -190,9 +190,9 @@ pub(crate) fn raw_revision(
         content,
     )
     .map_err(|error| error.to_string())?;
-    // The port encrypts the content, so the subject needs a person key;
-    // later calls find the one that the first assigned.
-    host.assign_test_person_key(subject).ok();
+    // The port encrypts the content, so the subject needs a person key.
+    host.assign_test_person_key(subject)
+        .map_err(|error| format!("{error:?}"))?;
     host.command_sender()
         .map_err(|error| error.to_string())?
         .with_gateway_revisions(|port| port.commit_gateway_revision(draft))

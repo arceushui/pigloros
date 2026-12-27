@@ -36,6 +36,7 @@ use pos_core::{
     Kind, OwnerIdV1, RegisteredArtifactV1, ReplayClaimEvaluatorV1, TimelineId,
 };
 use ulid::Ulid;
+use zeroize::Zeroizing;
 
 use crate::community_plugin_host::cbor;
 use crate::scenario_room::hex;
@@ -391,8 +392,9 @@ pub struct ExportEventsMemberV1 {
 pub struct ExportRevisionContentV1 {
     /// The revision's content digest.
     pub digest: [u8; 32],
-    /// The stored #304 content.
-    pub content: Vec<u8>,
+    /// The stored content, wiped when dropped. The debug form doesn't
+    /// show it.
+    pub content: Zeroizing<Vec<u8>>,
     /// The binding the revision was committed under.
     pub mode: GatewayModeBindingRecordV1,
 }
@@ -845,7 +847,7 @@ impl From<&GatewayRevisionStateV1> for ExportRevisionMemberV1 {
         let present = match state {
             GatewayRevisionStateV1::Present(record) => Some(ExportRevisionContentV1 {
                 digest: tombstone.digest(),
-                content: record.content().to_vec(),
+                content: Zeroizing::new(record.content().to_vec()),
                 mode: record.mode().clone(),
             }),
             GatewayRevisionStateV1::Erased(_) => None,
@@ -1569,7 +1571,7 @@ fn read_export_revision_member(reader: &mut ExportReaderV1<'_>) -> ExportRevisio
     let key = read_export_revision_key(reader);
     let subject = EntityId::from_ulid(Ulid::from_bytes(reader.export_fixed()));
     let digest = reader.export_optional(ExportReaderV1::export_fixed::<32>);
-    let content = reader.export_optional(|reader| reader.export_bytes().to_vec());
+    let content = reader.export_optional(|reader| Zeroizing::new(reader.export_bytes().to_vec()));
     let mode = reader.export_optional(read_export_mode).flatten();
     ExportRevisionMemberV1 {
         key,

@@ -666,9 +666,11 @@ Each needs its own grant, `erasure.request` (resource `erasure`) or `erasure.rea
   `generation` is the head's ERS1 ordinal times 2^16 plus the acknowledgements committed in the
   active attempt; every attempt closes with a new ERS1 state, so it never decreases. A Gateway
   with resident keys also answers `deletion_final`: `true` only when the erasure has its first
-  receipt and its entry in the key file's deletion log is held by a confirmed copy of the key
-  file, or by the key file standing in until the first copy is begun. An erasure that deleted no
-  key of the person is logged at the next start of the Gateway, and reads `false` until then.
+  receipt and is logged in the key file's deletion log, and every entry of it there is held by a
+  confirmed copy of the key file, or by the key file standing in until the first copy is begun. So
+  it reads `false` again after a start-again, until the new key file has such a copy. An erasure
+  that deleted no key of the person is logged at the next start of the Gateway, and reads `false`
+  until then.
   `acknowledgements` counts the frozen obligations and the positive acknowledgements, in total
   and per acknowledgement class (`classes`, an open pattern string). A Local deployment cannot
   prove that no backup or plaintext Event payload survives, so a Local erasure ends in

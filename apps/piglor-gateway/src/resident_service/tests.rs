@@ -26,7 +26,9 @@ use pos_core::{
     TimelineId, WallTime,
 };
 use pos_crypto::person_record::PersonRowV1;
-use pos_crypto::resident::key_file::{ResidentDeletionV1, ResidentKeyFileV1, ResidentLogEntryV1};
+use pos_crypto::resident::key_file::{
+    ResidentDeletionV1, ResidentFirstHeldV1, ResidentKeyFileV1, ResidentLogEntryV1,
+};
 use pos_crypto::resident::keys::ResidentRecoveryPairV1;
 use pos_resident_keys::{
     ResidentFileFactsV1, ResidentFileStateV1, ResidentKeyConfigV1, ResidentKeyErrorV1,
@@ -363,6 +365,17 @@ async fn call(
     uri: &str,
     body: Option<Value>,
 ) -> TestResult<(StatusCode, Value)> {
+    call_under(app, method, uri, body, "erasure-1").await
+}
+
+/// [`call`], with `key` as the `Idempotency-Key` of a body.
+async fn call_under(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+    key: &str,
+) -> TestResult<(StatusCode, Value)> {
     let mut request = Request::builder()
         .header("host", "localhost")
         .method(method)
@@ -372,7 +385,7 @@ async fn call(
         Some(body) => {
             request = request
                 .header("content-type", "application/json")
-                .header("idempotency-key", "erasure-1");
+                .header("idempotency-key", key);
             Body::from(serde_json::to_vec(&body)?)
         }
         None => Body::empty(),
@@ -456,13 +469,31 @@ impl Serving {
         Ok(())
     }
 
+    /// The fixture actor's Preference under `key`, created once a key is
+    /// ready.
+    async fn created_preference(&self, key: &str) -> TestResult<Value> {
+        let mut answer;
+        eventually!("no key was ready", {
+            answer = self.create_preference_under(key).await?;
+            answer.0 != StatusCode::SERVICE_UNAVAILABLE
+        });
+        let (status, created) = answer;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        Ok(created)
+    }
+
     /// Create the fixture actor's Preference.
     async fn create_preference(&self) -> TestResult<(StatusCode, Value)> {
+        self.create_preference_under("erasure-1").await
+    }
+
+    /// [`Self::create_preference`] under the `Idempotency-Key` `key`.
+    async fn create_preference_under(&self, key: &str) -> TestResult<(StatusCode, Value)> {
         let body = json!({
             "schema_version": 1,
             "weights": [{"dimension": "quokka", "weight_micro": 5}],
         });
-        call(&self.app, "POST", "/v1/preferences", Some(body)).await
+        call_under(&self.app, "POST", "/v1/preferences", Some(body), key).await
     }
 
     async fn status_of(&self, uri: &str) -> TestResult<StatusCode> {
@@ -556,6 +587,110 @@ async fn an_erasure_without_a_key_is_final_after_the_next_start() -> TestResult 
     let serving = host.serve()?;
     eventually!(
         "the deletion never became final",
+        serving.erasure(&receipt).await?["deletion_final"] == true
+    );
+    serving.stop().await?;
+    Ok(())
+}
+
+/// A runner that loses every job, so no copy is written or confirmed.
+fn lose_every_job() -> ResidentPlaceRunnerV1 {
+    fn lose(job: PlaceJobV1) {
+        drop(job);
+    }
+    ResidentPlaceRunnerV1 {
+        run: lose,
+        start_limit: Duration::from_mins(1),
+    }
+}
+
+/// The store notes an erasure as logged from any held entry of it. While
+/// another entry of that erasure, as the one that names the key, still waits
+/// for a copy, the deletion isn't final.
+#[tokio::test]
+async fn an_entry_that_waits_for_a_copy_keeps_a_logged_erasure_not_final() -> TestResult {
+    let host = Host::new()?;
+    host.back_up()?;
+    let serving = host.serve()?;
+    serving.person_key(actor()?).await?;
+    serving.stop().await?;
+    let serving = host.serve_with(lose_every_job())?;
+    let receipt = serving.erase("private-subject-data").await?;
+    serving.receipted(&receipt).await?;
+    assert_eq!(serving.erasure(&receipt).await?["deletion_final"], false);
+    serving.stop().await?;
+
+    // A start before the key step had logged the erasure without a key, and a
+    // copy holds that entry.
+    let mut file = host.key_file()?;
+    let mut keyless = file.shared.log.first().ok_or("no log entry")?.clone();
+    keyless.number = keyless.number.checked_sub(1).ok_or("no earlier number")?;
+    let ResidentDeletionV1::Erasure {
+        key_ids,
+        request_digest,
+        ..
+    } = &mut keyless.deletion
+    else {
+        return Err("not an erasure".into());
+    };
+    key_ids.clear();
+    let request = *request_digest;
+    file.host.first_held.insert(
+        0,
+        ResidentFirstHeldV1 {
+            number: keyless.number,
+            time: WallTime::now(),
+        },
+    );
+    file.shared.log.insert(0, keyless);
+    fs::write(host.key_file_path(), file.seal(&KEY)?)?;
+
+    let serving = host.serve_with(lose_every_job())?;
+    let stored = in_executor(&serving.gateway.store, move |rows| {
+        rows.resident_stored_erasure(request)
+    })
+    .await
+    .flatten()
+    .ok_or("no stored erasure")?;
+    assert!(stored.receipt && stored.logged);
+    assert_eq!(serving.erasure(&receipt).await?["deletion_final"], false);
+    serving.stop().await?;
+
+    let serving = host.serve()?;
+    eventually!(
+        "the deletion never became final",
+        serving.erasure(&receipt).await?["deletion_final"] == true
+    );
+    serving.stop().await?;
+    Ok(())
+}
+
+/// Starting again writes the log anew, so a deletion that was final waits for
+/// the new file's first confirmed copy.
+#[tokio::test]
+async fn a_final_deletion_waits_again_after_starting_again() -> TestResult {
+    let host = Host::new()?;
+    host.back_up()?;
+    let serving = host.serve()?;
+    serving.person_key(actor()?).await?;
+    let receipt = serving.erase("private-subject-data").await?;
+    serving.receipted(&receipt).await?;
+    eventually!(
+        "the deletion never became final",
+        serving.erasure(&receipt).await?["deletion_final"] == true
+    );
+    serving.stop().await?;
+    host.command(&["start-again", &host.world.fixture.path])?;
+    // The old key file's copy isn't overwritten, so it is removed.
+    fs::remove_file(host.place.path().join("resident-keys.v1.copy"))?;
+
+    let serving = host.serve_with(lose_every_job())?;
+    assert_eq!(serving.erasure(&receipt).await?["deletion_final"], false);
+    serving.stop().await?;
+
+    let serving = host.serve()?;
+    eventually!(
+        "the deletion never became final again",
         serving.erasure(&receipt).await?["deletion_final"] == true
     );
     serving.stop().await?;
@@ -864,6 +999,43 @@ async fn a_held_subject_gets_no_person_key() -> TestResult {
         Ok(ready.0)
     );
     serving.stop().await?;
+    Ok(())
+}
+
+/// Two first creates of one person that run at once both get the one key that
+/// is assigned, under one idempotency key or two.
+#[tokio::test]
+async fn concurrent_first_creates_share_the_persons_key() -> TestResult {
+    for [first, second] in [["once", "once"], ["first", "second"]] {
+        let host = Host::new()?;
+        let serving = host.serve()?;
+        // Another person's key shows that keys are ready.
+        serving.person_key(other_actor()?).await?;
+        let (one, two) = tokio::join!(
+            serving.create_preference_under(first),
+            serving.create_preference_under(second)
+        );
+        let (one, two) = (one?, two?);
+        let mut statuses = [one.0, two.0];
+        statuses.sort_unstable();
+        if first == second {
+            assert_eq!(statuses, [StatusCode::OK, StatusCode::CREATED]);
+            assert_eq!(one.1, two.1);
+        } else {
+            assert_eq!(statuses, [StatusCode::CREATED; 2], "{} {}", one.1, two.1);
+            assert_ne!(one.1["id"], two.1["id"]);
+        }
+        // What the second of two assignments does when the first has
+        // committed between its look and its own.
+        let key_id = serving.person_key(actor()?).await?;
+        let person = actor()?;
+        let keys = serving.keys()?;
+        assert_eq!(
+            keys.assign_or_take(&serving.gateway.store, person).await,
+            Some(key_id)
+        );
+        serving.stop().await?;
+    }
     Ok(())
 }
 
@@ -1643,5 +1815,133 @@ async fn a_served_host_keeps_revisions_under_the_person_key() -> TestResult {
         (StatusCode::GONE, Some("deleted"))
     );
     serving.stop().await?;
+    Ok(())
+}
+
+/// The status of reading `uri` as `person`.
+async fn read_as(app: &Router, person: EntityId, uri: &str) -> TestResult<StatusCode> {
+    let request = Request::builder()
+        .header("host", "localhost")
+        .uri(uri)
+        .header(ACTOR_ENTITY_HEADER, person.to_string())
+        .body(Body::empty())?;
+    Ok(app.clone().oneshot(request).await?.status())
+}
+
+/// The read path of the Preference `created`.
+fn preference_uri(created: &Value) -> TestResult<String> {
+    let id = created["id"].as_str().ok_or("no revision id")?;
+    Ok(format!("/v1/preferences/{id}/revisions/1"))
+}
+
+/// While the key file can't be written, the erasure holds its subject and the
+/// person's key waits to be destroyed. Their revision reads as deleted to them
+/// and as absent to another actor, and no revision of theirs is written. After
+/// the erasure a new one is written under the next epoch.
+#[tokio::test]
+async fn a_pending_key_reads_as_erased_until_the_next_epoch() -> TestResult {
+    let host = Host::new()?;
+    let serving = host.serve()?;
+    let uri = preference_uri(&serving.created_preference("first").await?)?;
+    let epoch = PersonRowV1::from_bytes(&stored_content(&host)?)?.epoch();
+    let key_id = serving.person_key(actor()?).await?;
+
+    fs::set_permissions(host.state.path(), Permissions::from_mode(0o500))?;
+    let receipt = serving.erase("private-subject-data").await?;
+    eventually!(
+        "the key didn't wait for its destruction",
+        serving.row_state(key_id).await == Some(ResidentKeyStateV1::DestructionPending)
+    );
+    assert_eq!(serving.status_of(&uri).await?, StatusCode::GONE);
+    let stranger = read_as(&serving.app, other_actor()?, &uri).await?;
+    assert_eq!(stranger, StatusCode::NOT_FOUND);
+    let (status, problem) = serving.create_preference_under("second").await?;
+    assert_eq!(
+        (status, problem["code"].as_str()),
+        (StatusCode::FORBIDDEN, Some("deleted"))
+    );
+
+    fs::set_permissions(host.state.path(), Permissions::from_mode(0o700))?;
+    serving.receipted(&receipt).await?;
+    serving.created_preference("second").await?;
+    let next = PersonRowV1::from_bytes(&stored_content(&host)?)?.epoch();
+    assert_eq!(next, epoch + 1);
+    serving.stop().await?;
+    Ok(())
+}
+
+/// The file that the child of
+/// [`a_served_revision_shows_in_no_file_or_printed_line`] writes the
+/// revision's blind to. It is set only in that child.
+const BLIND_FILE: &str = "PIGLOROS_TEST_BLIND_FILE";
+
+/// Whether `output` holds `needle`.
+fn shows(output: &[u8], needle: &[u8]) -> bool {
+    output.windows(needle.len()).any(|window| window == needle)
+}
+
+/// The database, its write-ahead log and the status file hold neither the
+/// Preference's dimension nor its `blind`.
+fn assert_files_hide(host: &Host, blind: &str) -> TestResult {
+    let raw = blake3::Hash::from_hex(blind)?;
+    let database = &host.world.fixture.path;
+    let written = [
+        fs::read(database)?,
+        fs::read(format!("{database}-wal")).unwrap_or_default(),
+        host.status().into_bytes(),
+    ];
+    for bytes in &written {
+        for needle in [b"quokka".as_slice(), blind.as_bytes(), raw.as_bytes()] {
+            assert!(!shows(bytes, needle));
+        }
+    }
+    Ok(())
+}
+
+/// Serve a host that creates, reads and erases a Preference, check its files,
+/// and write the revision's blind to `blind_file`.
+async fn serve_a_revision(blind_file: &Path) -> TestResult {
+    let host = Host::new()?;
+    host.back_up()?;
+    let serving = host.serve()?;
+    let created = serving.created_preference("first").await?;
+    let blind = created["blind"].as_str().ok_or("no blind")?;
+    let uri = preference_uri(&created)?;
+    assert_eq!(serving.status_of(&uri).await?, StatusCode::OK);
+    assert_files_hide(&host, blind)?;
+    let receipt = serving.erase("private-subject-data").await?;
+    serving.receipted(&receipt).await?;
+    assert_files_hide(&host, blind)?;
+    serving.stop().await?;
+    fs::write(blind_file, blind)?;
+    Ok(())
+}
+
+/// Neither the store's files, the status file nor a printed line of a served
+/// Gateway shows a revision's content or blind. The Gateway serves in a
+/// process of its own, so that what it prints can be read.
+#[tokio::test]
+async fn a_served_revision_shows_in_no_file_or_printed_line() -> TestResult {
+    if let Some(blind_file) = std::env::var_os(BLIND_FILE) {
+        return serve_a_revision(Path::new(&blind_file)).await;
+    }
+    let directory = private(None)?;
+    let blind_file = directory.path().join("blind");
+    let test = "resident_service::tests::a_served_revision_shows_in_no_file_or_printed_line";
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(BLIND_FILE, &blind_file)
+        .output()?;
+    let printed = [output.stdout, output.stderr].concat();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&printed)
+    );
+    // The child ran the scenario, or it wrote no blind.
+    let blind = fs::read_to_string(&blind_file)?;
+    for needle in ["quokka", blind.as_str()] {
+        assert!(!shows(&printed, needle.as_bytes()), "{needle}");
+    }
     Ok(())
 }

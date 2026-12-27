@@ -800,6 +800,15 @@ impl GatewayRevisionPortV1 for SqliteStore {
         settle(read_state(&self.conn, key))
     }
 
+    fn load_gateway_revision_of(
+        &self,
+        key: GatewayRevisionKeyV1,
+        subject: EntityId,
+    ) -> Result<Option<GatewayRevisionStateV1>, GatewayRevisionErrorV1> {
+        self.load_gateway_revision(key)
+            .map(|state| state.filter(|state| state.tombstone().subject() == subject))
+    }
+
     fn gateway_revisions_of_subject(
         &self,
         subject: EntityId,

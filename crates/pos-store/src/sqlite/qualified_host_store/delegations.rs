@@ -359,6 +359,7 @@ delegate! {
         exclusive commit_gateway_revision(draft: GatewayRevisionDraftV1) -> Result<GatewayRevisionCommitV1, GatewayRevisionErrorV1>;
         exclusive gateway_revision_of_request(draft: &GatewayRevisionDraftV1) -> Result<Option<GatewayRevisionStateV1>, GatewayRevisionErrorV1>;
         shared load_gateway_revision(key: GatewayRevisionKeyV1) -> Result<Option<GatewayRevisionStateV1>, GatewayRevisionErrorV1>;
+        shared load_gateway_revision_of(key: GatewayRevisionKeyV1, subject: EntityId) -> Result<Option<GatewayRevisionStateV1>, GatewayRevisionErrorV1>;
         shared gateway_revisions_of_subject(subject: EntityId, maximum: usize) -> Result<Vec<GatewayRevisionKeyV1>, GatewayRevisionErrorV1>;
         exclusive erase_gateway_revision(permit: GatewayRevisionErasurePermitV1) -> Result<Option<GatewayRevisionTombstoneV1>, GatewayRevisionErrorV1>;
         exclusive erase_gateway_revisions(permits: Vec<GatewayRevisionErasurePermitV1>) -> Result<Vec<Option<GatewayRevisionTombstoneV1>>, GatewayRevisionErrorV1>;

@@ -3,7 +3,10 @@
 //! `OptionSpec` revisions, and the reads, the retries and a Decision
 //! Preview answer as the contract states, in every serve mode.
 
-use pos_core::ArtifactRedactionStateV1;
+use pos_core::{
+    ArtifactRedactionStateV1, GatewayRevisionPortV1 as _, GatewayRevisionStateV1, Hash,
+    ResidentKeyStorePortV1 as _, ResidentPersonDestructionV1,
+};
 use pos_runtime::{
     decode_export_manifest_v1, decode_export_revision_member_v1, evaluate_export_manifest_v1,
     export_manifest_digest_v1, ExportEvaluationV1, ExportMemberEvaluationV1,
@@ -14,6 +17,7 @@ use crate::decision_preview::route::tests::body_of;
 use crate::decision_preview::tests::seam;
 use crate::executor::decision_preview::tests::{entity, seeded, ACTOR as PREVIEW_ACTOR};
 use crate::local_principal::{LocalConsentDraftV1, LocalConsentGrantDraftV1};
+use crate::mode_profile::attach_offline_writer_v1;
 
 const PREFERENCES: &str = "/v1/preferences";
 const OPTION_SPECS: &str = "/v1/option-specs";
@@ -445,10 +449,41 @@ async fn computed_preview(served: &Served, subject: EntityId) -> TestResult<Stri
     Ok(uri)
 }
 
+/// Move `person`'s key of the test key file to waiting for its destruction,
+/// as an erasure's key step does. No erasure removes the rows under it here.
+fn pend_person_key(served: &Served, person: EntityId) -> TestResult {
+    let mut store = SqliteStore::open(&served.world.fixture.path)?;
+    attach_offline_writer_v1(&mut store)?;
+    store.begin_resident_person_key_destruction(
+        person.inner().to_bytes(),
+        ResidentPersonDestructionV1::LogEntry(Hash::from_bytes([3; 32])),
+    )?;
+    Ok(())
+}
+
+/// The store still holds `count` revisions of `person`, with their content.
+fn assert_rows_still_stored(served: &Served, person: EntityId, count: usize) -> TestResult {
+    let store = SqliteStore::open(&served.world.fixture.path)?;
+    let keys = store.gateway_revisions_of_subject(person, 8)?;
+    assert_eq!(keys.len(), count);
+    for key in keys {
+        assert!(matches!(
+            store.load_gateway_revision(key)?,
+            Some(GatewayRevisionStateV1::Present(_))
+        ));
+    }
+    Ok(())
+}
+
 /// After the erasure the preview at `uri` reads degraded.
 async fn assert_erased_degraded(served: &Served, subject: EntityId, uri: &str) -> TestResult {
     let last = erase_privately(served, subject, "private-subject-data").await?;
     assert_eq!(class_counts(&last, "gateway-revision")?, (1, 1));
+    assert_preview_degraded(served, subject, uri).await
+}
+
+/// The preview at `uri` reads degraded, as its inputs are deleted.
+async fn assert_preview_degraded(served: &Served, subject: EntityId, uri: &str) -> TestResult {
     let degraded = read_preview(served, subject, uri).await?;
     assert_eq!(degraded["state"], "degraded");
     assert_eq!(degraded["recommendation"], json!({"status": "withheld"}));
@@ -474,6 +509,19 @@ async fn a_decision_preview_bound_to_erased_revisions_reads_degraded() -> TestRe
     let (served, driver, subject) = preview_served()?;
     let uri = computed_preview(&served, subject).await?;
     assert_erased_degraded(&served, subject, &uri).await?;
+    served.stop(driver).await?;
+    Ok(())
+}
+
+/// While the subject's key waits to be destroyed, a preview computed over the
+/// subject's revisions reads `degraded`, though the store still holds them.
+#[tokio::test]
+async fn a_decision_preview_reads_degraded_while_the_person_key_is_pending() -> TestResult {
+    let (served, driver, subject) = preview_served()?;
+    let uri = computed_preview(&served, subject).await?;
+    pend_person_key(&served, subject)?;
+    assert_preview_degraded(&served, subject, &uri).await?;
+    assert_rows_still_stored(&served, subject, 2)?;
     served.stop(driver).await?;
     Ok(())
 }
@@ -618,12 +666,35 @@ async fn fresh_export_after_erasure(served: &Served, actor: EntityId) -> TestRes
 /// and a fresh one lists tombstones.
 async fn erase_and_reexport(served: &Served, actor: EntityId, before: &str) -> TestResult {
     assert_erasure_projection(served, actor).await?;
+    assert_export_erased(served, actor, before).await
+}
+
+/// The export `before` reads degraded and a fresh one lists tombstones.
+async fn assert_export_erased(served: &Served, actor: EntityId, before: &str) -> TestResult {
     let degraded = export_page(served, actor, before).await?;
     assert_revision_export(
         &degraded,
         ("degraded", "structural-only", "structural-only"),
     );
     fresh_export_after_erasure(served, actor).await
+}
+
+/// While the subject's key waits to be destroyed, each revision reads `410`
+/// to the subject and `404` to another actor, an export lists it as erased and
+/// a retry answers as for a deleted one, though the store still holds the
+/// rows.
+#[tokio::test]
+async fn a_revision_under_a_pending_person_key_reads_as_erased() -> TestResult {
+    let (served, driver, pair) = serve_exports(ServeMode::Local)?;
+    let (own, _) = seed_revisions(&served, pair).await?;
+    let before = exported_before_erasure(&served, pair.0).await?;
+    pend_person_key(&served, pair.0)?;
+    assert_deleted_to_subject_only(&served, pair, &own).await?;
+    assert_export_erased(&served, pair.0, &before).await?;
+    assert_original_retries(&served, pair).await?;
+    assert_rows_still_stored(&served, pair.0, 2)?;
+    served.stop(driver).await?;
+    Ok(())
 }
 
 /// Acceptance of the subject export after a served erasure: an export
