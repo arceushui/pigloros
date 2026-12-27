@@ -333,7 +333,9 @@ no route creates an Actuation.
   quota and the Timeline ceilings (`429`), the ActionApprover (`422 approval-rejected`) and the
   commit (`201`). A refused live profile leaves no Event, no factual Timeline and no quota count.
   A stale `observed_seq` of a recorded factual Timeline is answered by the commit, so it gets the
-  refusal too.
+  refusal too. On a host without a World composition, the `404` above and any request that finds no
+  receipt, a stale observation included, are `409 incompatible-profile`; the live profile, quota,
+  ceiling, approver and commit steps never run.
 - **The release composition.** The release composition installs a World composition only when it
   was started with `--allow-positive-registration` over an installed live profile; otherwise no
   fresh action is admitted: an exact retry of an accepted action answers `200`, and a request that
