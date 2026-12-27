@@ -6,8 +6,8 @@
 use pos_core::{
     error::CoreError, AppendDedupScope, ConsentAppendPermit, EntityId, ErasureErrorV1,
     ErasureProtectedOperationV1, ErasureReferenceV1, Event, EventDraft, EventStore,
-    PreparedErasureCasV1, ResidentEndCauseV1, ResidentKeyStoreErrorV1, SeqRange,
-    StoredErasureManifestV1, TimelineId, WallTime,
+    KeyRegistryStateV1, PreparedErasureCasV1, ResidentEndCauseV1, ResidentKeyStoreErrorV1,
+    SeqRange, StoredErasureManifestV1, TimelineId, WallTime,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -15,6 +15,7 @@ use super::{
     consent_commit_failure, finish_immediate_transaction_with, finish_transaction,
     immediate_begin_sql, SqliteSchemaColumn, SqliteSchemaTable, SqliteStore,
 };
+use crate::resident_keys::person::{registry_failure, stored_registry, ResidentRegistryV1};
 use crate::resident_keys::{ResidentHostV1, ResidentRecordsV1};
 
 /// The resident key record table, created and validated exactly.
@@ -144,6 +145,25 @@ fn stored_manifest(
     )
 }
 
+/// The registry on the connection of one port write.
+struct SqliteResidentRegistry<'a>(&'a SqliteStore);
+
+impl ResidentRegistryV1 for SqliteResidentRegistry<'_> {
+    fn registry(&self) -> Result<KeyRegistryStateV1, ResidentKeyStoreErrorV1> {
+        stored_registry(self.0)
+    }
+
+    fn replace_registry(
+        &mut self,
+        next: &KeyRegistryStateV1,
+    ) -> Result<(), ResidentKeyStoreErrorV1> {
+        self.0
+            .validate_erasure_inventory_data_version()
+            .and_then(|()| self.0.save_key_registry_in_transaction(next))
+            .map_err(|error| registry_failure(&error))
+    }
+}
+
 /// End the transaction of a port write.
 fn finish_record_write<T>(
     conn: &Connection,
@@ -211,6 +231,20 @@ impl SqliteStore {
     ) -> Result<T, ResidentKeyStoreErrorV1> {
         durably(self, storage_error, finish_record_write, |store| {
             write(&mut SqliteResidentRecords(&store.conn), store)
+        })
+    }
+
+    /// As [`Self::resident_write`], with the key registry in the transaction.
+    fn resident_person_write<T>(
+        &mut self,
+        write: impl FnOnce(
+            &mut SqliteResidentRecords<'_>,
+            &mut SqliteResidentRegistry<'_>,
+            &Self,
+        ) -> Result<T, ResidentKeyStoreErrorV1>,
+    ) -> Result<T, ResidentKeyStoreErrorV1> {
+        self.resident_write(|records, store| {
+            write(records, &mut SqliteResidentRegistry(store), store)
         })
     }
 

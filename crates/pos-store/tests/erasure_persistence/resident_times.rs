@@ -5,12 +5,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use pos_core::{
     local_erasure_body_digest_v1, local_erasure_id_v1, local_erasure_request_v1, AdmissionClock,
-    EntityId, ErasureRequestInputV1, LocalErasureAuthorizationV1, LocalErasureIdempotencyV1,
+    EntityId, ErasureRequestInputV1, Hash, LocalErasureAuthorizationV1, LocalErasureIdempotencyV1,
     ResidentDestructionReasonV1, ResidentErasureClassV1, ResidentErasureIdentityV1,
     ResidentFileNoteV1, ResidentGrantRefV1, ResidentHolderV1, ResidentKeyAssignmentV1,
     ResidentKeyStateV1, ResidentKeyStoreErrorV1, ResidentKeyStorePortV1, ResidentLoggedErasureV1,
-    ResidentNotedFileV1, ResidentRepeatNoteV1, ResidentRepeatV1, ResidentStartFactsV1,
-    ResidentStartQueryV1, ResidentStoredErasureV1, ResidentWithdrawnV1, WallTime,
+    ResidentNotedFileV1, ResidentPersonDestructionV1, ResidentPersonRecordStateV1,
+    ResidentRepeatNoteV1, ResidentRepeatV1, ResidentStartFactsV1, ResidentStartQueryV1,
+    ResidentStoredErasureV1, ResidentWithdrawnV1, WallTime,
 };
 
 use super::*;
@@ -496,6 +497,48 @@ const fn speech(person: u8) -> ResidentKeyAssignmentV1 {
 
 const fn erasure(local: &Local) -> ResidentDestructionReasonV1 {
     ResidentDestructionReasonV1::Erasure(local.identity.request)
+}
+
+/// A person key is begun for an erasure that covers it, and keeps the first
+/// authorization that it got.
+fn check_a_person_key_keeps_its_authorization<S: Store>(store: S, clock: &SetClock) -> TestResult {
+    let store = Rc::new(RefCell::new(store));
+    let key_id = [0x7a; 16];
+    let material = Hash::from_bytes([1; 32]);
+    store
+        .borrow_mut()
+        .assign_resident_person_key(key_id, entity(0x66), material, micros(0))?;
+    let local = private(0x66, 1)?;
+    clock.set(10);
+    frozen(&store, &local)?;
+    let begin = |step| {
+        let destruction = ResidentPersonDestructionV1::Erasure {
+            request: local.identity.request,
+            authorization: Hash::from_bytes([step; 32]),
+        };
+        store
+            .borrow_mut()
+            .begin_resident_person_key_destruction(key_id, destruction)
+    };
+    assert_eq!(begin(9), Ok(()));
+    assert_eq!(begin(9), Ok(()));
+    assert_eq!(begin(8), Err(ResidentKeyStoreErrorV1::Conflict));
+    let row = store.borrow().resident_key(key_id)?.ok_or("no row")?;
+    assert_eq!(row.state, ResidentKeyStateV1::DestructionPending);
+    assert_eq!(row.reason, Some(erasure(&local)));
+    let records = facts(&store)?.person_records;
+    let states: Vec<_> = records.iter().map(|record| record.state).collect();
+    let first = Hash::from_bytes([9; 32]);
+    assert_eq!(
+        states,
+        [ResidentPersonRecordStateV1::DestructionPending(first)]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_person_key_begun_for_an_erasure_keeps_its_authorization() -> TestResult {
+    on_both!(check_a_person_key_keeps_its_authorization)
 }
 
 fn check_an_erasure_is_a_reason<S: Store>(store: S, _clock: &SetClock) -> TestResult {

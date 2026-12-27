@@ -261,6 +261,7 @@ fn keep_assigned(
             started.with_registry.push(ResidentRegistryActionV1 {
                 key_id: row.key_id,
                 lost: true,
+                log_entry: None,
             });
         } else {
             started.lost.push(row.key_id);

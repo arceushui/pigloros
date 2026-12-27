@@ -212,6 +212,7 @@ fn a_start_keeps_the_keys_of_an_entry_that_does_not_fit() -> TestResult {
         .map(|key_id| ResidentRegistryActionV1 {
             key_id,
             lost: false,
+            log_entry: None,
         })
         .to_vec();
     let (plan, left) = holder.begin_start(plan, now())?;

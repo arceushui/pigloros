@@ -43,8 +43,9 @@ use pos_core::{
     ResidentErasureClassV1, ResidentErasureIdentityV1, ResidentFileNoteV1, ResidentGrantRefV1,
     ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyRowV1, ResidentKeyStateV1,
     ResidentKeyStoreErrorV1, ResidentKeyStorePortV1, ResidentLogGrantV1, ResidentNotedFileV1,
-    ResidentRoleV1, ResidentStartFactsV1, ResidentStartQueryV1, TimelineEventEnvelopeV1,
-    TimelineId, WallTime, EVENT_TYPE_CONSENT_GRANTED_V1, EVENT_TYPE_CONSENT_REVOKED_V1,
+    ResidentPersonDestructionV1, ResidentRoleV1, ResidentStartFactsV1, ResidentStartQueryV1,
+    TimelineEventEnvelopeV1, TimelineId, WallTime, EVENT_TYPE_CONSENT_GRANTED_V1,
+    EVENT_TYPE_CONSENT_REVOKED_V1,
 };
 use pos_crypto::key_roles::{sign_timeline_event_for_registered_role, SigningKeyMaterial};
 use pos_crypto::resident::key_file::{
@@ -54,7 +55,8 @@ use pos_crypto::resident::keys::{ResidentRecoveryKeyV1, ResidentRecoveryPublicKe
 use pos_crypto::signing::generate_keypair;
 use pos_resident_keys::{
     check_start, resident_start_query, ResidentFileStateV1, ResidentKeyConfigV1, ResidentKeyHolder,
-    ResidentLookV1, ResidentPlaceAnswerV1, ResidentStartPlanV1, ResidentStartRefusalV1,
+    ResidentLookV1, ResidentPlaceAnswerV1, ResidentRegistryActionV1, ResidentStartPlanV1,
+    ResidentStartRefusalV1,
 };
 use pos_store::consent_seed::ConsentSeedingStoreV1;
 use pos_store::memory::MemoryStore;
@@ -94,6 +96,7 @@ macro_rules! on_both {
 
 mod copies;
 mod crashes;
+mod person;
 mod reasons;
 mod repeats;
 mod withdrawn;
@@ -604,6 +607,22 @@ impl<D: Database> Data<D> {
         self.store.borrow_mut()
     }
 
+    /// The Gateway's step for one person key row of a start.
+    fn change_registry(&self, action: &ResidentRegistryActionV1) -> TestResult {
+        if action.lost {
+            self.port().record_resident_person_key_lost(action.key_id)?;
+            return Ok(());
+        }
+        if let Some(digest) = action.log_entry {
+            let destruction = ResidentPersonDestructionV1::LogEntry(digest);
+            self.port()
+                .begin_resident_person_key_destruction(action.key_id, destruction)?;
+        }
+        self.port()
+            .finish_resident_person_key_destruction(action.key_id)?;
+        Ok(())
+    }
+
     fn facts(&self) -> TestResult<ResidentStartFactsV1> {
         self.facts_naming(Vec::new())
     }
@@ -1071,6 +1090,9 @@ impl<D: Database> Town<D> {
             return Ok(plan);
         }
         self.data.port().apply_resident_start(&plan.store)?;
+        for action in &plan.with_registry {
+            self.data.change_registry(action)?;
+        }
         if stop == Stop::Rows {
             return Ok(plan);
         }
