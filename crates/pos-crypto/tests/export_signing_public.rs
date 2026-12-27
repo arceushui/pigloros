@@ -1,6 +1,6 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
-use ed25519_dalek::{Signer as _, SigningKey};
+use ed25519_dalek::{Signer as _, SigningKey, Verifier as _, VerifyingKey};
 use pos_core::{
     CanonicalBytes, CoreError, EntityId, EventId, Hash, KeyDestructionRequestV1, KeyIdentityV1,
     KeyRegistrationV1, KeyRegistryErrorV1, KeyRegistryStateV1, KeyRoleV1, Kind, Seq, Signature,
@@ -220,5 +220,26 @@ fn a_destroyed_export_key_signs_nothing_and_its_signatures_still_verify() -> Tes
         Err(KeyRegistryErrorV1::Destroyed)
     );
     assert!(verified(SEED, identity(1), &signature));
+    Ok(())
+}
+
+/// The identity point as key and as `R`, with a zero scalar, satisfies the
+/// plain Ed25519 equation for every message.
+#[test]
+fn a_signature_only_plain_verification_accepts_is_refused() -> TestResult {
+    let mut point = [0; 32];
+    point[0] = 1;
+    let weak_key = VerifyingKey::from_bytes(&point)?;
+    let mut bytes = [0; 64];
+    bytes[..32].copy_from_slice(&point);
+    let mut message = b"pigloros/role-signature/v1".to_vec();
+    message.extend_from_slice(&u32::try_from(OWNER.len())?.to_be_bytes());
+    message.extend_from_slice(OWNER.as_bytes());
+    message.push(11);
+    message.extend_from_slice(&1_u64.to_be_bytes());
+    message.extend_from_slice(payload(1).as_slice());
+    weak_key.verify(&message, &ed25519_dalek::Signature::from_bytes(&bytes))?;
+    let signature = Signature::from_bytes(bytes);
+    assert!(verify_for_role(&weak_key, identity(1), &payload(1), &signature).is_err());
     Ok(())
 }

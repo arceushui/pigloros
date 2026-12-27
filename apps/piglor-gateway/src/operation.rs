@@ -108,6 +108,41 @@ impl OperationSpecV1 for CreateDecisionPreviewOperation {
     const OPERATION: GatewayOperationV1 = GatewayOperationV1::CREATE_DECISION_PREVIEW;
 }
 
+/// `POST /v1/decision-previews/{preview_id}/forks`.
+pub struct CreateForkOperation;
+
+impl OperationSpecV1 for CreateForkOperation {
+    const OPERATION: GatewayOperationV1 = GatewayOperationV1::CREATE_FORK;
+}
+
+/// `GET /v1/forks/{fork_id}`.
+pub struct ReadForkOperation;
+
+impl OperationSpecV1 for ReadForkOperation {
+    const OPERATION: GatewayOperationV1 = GatewayOperationV1::READ_FORK;
+}
+
+/// `POST /v1/decision-previews/{preview_id}/ensembles`.
+pub struct CreateEnsembleOperation;
+
+impl OperationSpecV1 for CreateEnsembleOperation {
+    const OPERATION: GatewayOperationV1 = GatewayOperationV1::CREATE_ENSEMBLE;
+}
+
+/// `GET /v1/ensembles/{ensemble_id}`.
+pub struct ReadEnsembleOperation;
+
+impl OperationSpecV1 for ReadEnsembleOperation {
+    const OPERATION: GatewayOperationV1 = GatewayOperationV1::READ_ENSEMBLE;
+}
+
+/// `GET /v1/ensembles/{ensemble_id}/result`.
+pub struct ReadEnsembleResultOperation;
+
+impl OperationSpecV1 for ReadEnsembleResultOperation {
+    const OPERATION: GatewayOperationV1 = GatewayOperationV1::READ_ENSEMBLE_RESULT;
+}
+
 /// `GET /v1/decision-previews/{preview_id}`.
 pub struct ReadDecisionPreviewOperation;
 
