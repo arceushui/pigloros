@@ -290,9 +290,8 @@ fn assert_catalogues_answer(profile: &str, gate: &Arc<dyn ErasureGate>) {
     assert!(must(release).is_none(), "{profile}");
 }
 
-/// ADR-141 D4 and P11: a release port that may not register installs no
-/// catalogue, and the seam registers the reviewed entry under each mode's live
-/// profile.
+/// A release port that may not register installs no catalogue, and the seam
+/// registers the reviewed entry under each mode's live profile.
 #[test]
 fn the_catalogue_port_answers_per_mode_profile() {
     let host = must(ErasureExecutionHostV1::open_verified_empty(
