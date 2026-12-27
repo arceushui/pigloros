@@ -46,13 +46,16 @@ use crate::{
             },
             claim_ports::{
                 member::{
-                    ForkRegistryPortV1, ForkRegistryV1, MemberInputsPortV1, MemberInputsV1,
-                    MemberRunSetupV1,
+                    ForkRegistryPortV1, ForkRegistryV1, GatewayMemberPortsV1, MemberInputsPortV1,
+                    MemberInputsV1, MemberRunSetupV1,
                 },
                 GatewayClaimRunV1, StoredClaimV1,
             },
             claim_records::{ClaimRefV1, ParentCheckV1},
-            claim_run::{ClaimDispatcherV1, ClaimOutcomeV1, HostWorkV1, ReplayHandlerV1},
+            claim_run::{
+                ClaimDispatcherV1, ClaimInputV1, ClaimOutcomeV1, ClaimRunPortsV1,
+                ClaimStorePortsV1, HeldMemberV1, HostWorkV1, ReplayHandlerV1, WriteRefusalV1,
+            },
             commit::{sources::tests::must, AdmittedInputsV1, CommitRequestV1},
             host::scan_requests,
             member_fork::tests::fork_host,
@@ -61,9 +64,12 @@ use crate::{
             read_models::{locate_claim, CounterfactualReadQueryV1},
             records::{
                 ConditionV1, CounterfactualKindV1, EnsembleForkRequestV1, EnsembleRequestV1,
-                InterventionRequestV1, ParentCutV1, RoomRevisionRefV1,
+                FailureV1, InterventionRequestV1, MemberResultV1, MemberStateV1, ParentCutV1,
+                RoomRevisionRefV1, TerminalMarkerV1,
             },
+            run::FailureCodeV1,
             timelines::CounterfactualTimelinesV1,
+            worker::{failure_code_text, ConsentStopV1},
         },
         decision_preview::tests::{actor, committed_room, entity, seeded, PRINCIPAL},
     },
@@ -80,7 +86,7 @@ use crate::{
 
 pub(super) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-/// The Ticks each Fork runs.
+/// The Ticks each Fork runs unless a lab names another horizon.
 const HORIZON: u16 = 20;
 
 /// Every operation a lab may grant.
@@ -112,6 +118,14 @@ pub(super) struct PlanV1 {
     pub(super) operations: Vec<GatewayOperationV1>,
     /// How many of the two Forks get host inputs; `None` runs neither.
     pub(super) run: Option<u8>,
+    /// The Ticks each Fork runs.
+    pub(super) horizon: u16,
+    /// How many values the first Fork assigns to area A at Tick 1.
+    pub(super) assignments: u16,
+    /// Whether making Forks and making ensembles have a consent each.
+    pub(super) split_consent: bool,
+    /// The member whose result says it stopped after its generation committed.
+    pub(super) cut_short: Option<u8>,
 }
 
 impl Default for PlanV1 {
@@ -120,6 +134,10 @@ impl Default for PlanV1 {
             mode: GatewayModeProfileIdV1::Local,
             operations: OPERATIONS.to_vec(),
             run: Some(2),
+            horizon: HORIZON,
+            assignments: 1,
+            split_consent: false,
+            cut_short: None,
         }
     }
 }
@@ -251,13 +269,26 @@ pub(super) fn app_of(gateway: Gateway) -> Router {
     })
 }
 
-fn provision(operations: &[GatewayOperationV1]) -> TestResult<LocalPrincipalProvisionV1> {
+/// The provisioning of the actor, with one consent for Forks and ensembles,
+/// or with `split` one for each.
+fn provision(
+    operations: &[GatewayOperationV1],
+    split: bool,
+) -> TestResult<LocalPrincipalProvisionV1> {
     let actor = actor()?;
-    let grant = LocalConsentGrantDraftV1 {
+    let grant = |categories: &[&str]| LocalConsentGrantDraftV1 {
         purpose: "operation".to_owned(),
-        data_categories: ["fork", "ensemble"].map(str::to_owned).to_vec(),
+        data_categories: categories
+            .iter()
+            .map(|&category| category.to_owned())
+            .collect(),
         export_permitted: true,
         fork_permitted: true,
+    };
+    let grants = if split {
+        vec![grant(&["fork"]), grant(&["ensemble"])]
+    } else {
+        vec![grant(&["fork", "ensemble"])]
     };
     Ok(LocalPrincipalProvisionV1::try_new_provisioned(
         &PrincipalRefV1::try_new(PRINCIPAL, "local")?,
@@ -266,7 +297,7 @@ fn provision(operations: &[GatewayOperationV1]) -> TestResult<LocalPrincipalProv
         Some(&LocalConsentDraftV1 {
             subject: actor,
             grantee: actor,
-            grants: vec![grant],
+            grants,
         }),
         None,
     )?)
@@ -278,10 +309,11 @@ fn forking_gateway(
     directory: &tempfile::TempDir,
     mode: GatewayModeProfileIdV1,
     operations: &[GatewayOperationV1],
+    split_consent: bool,
 ) -> TestResult<Gateway> {
     let path = store_path(directory)?;
     bind_test_store(&mut SqliteStore::open(&path)?, mode)?;
-    let provisioned = provision(operations)?;
+    let provisioned = provision(operations, split_consent)?;
     let host = || {
         open_recovered_erasure_host(
             StoreConfig::Sqlite { path: path.clone() },
@@ -292,6 +324,11 @@ fn forking_gateway(
     provision_on_host(&mut host()?, &provisioned)?;
     seed_owner_grants(&path, &provisioned)?;
     provision_on_host(&mut host()?, &provisioned)?;
+    open_gateway(path, mode)
+}
+
+/// A Gateway that may run Forks over the provisioned store at `path`.
+fn open_gateway(path: String, mode: GatewayModeProfileIdV1) -> TestResult<Gateway> {
     let binding = test_binding(mode, []);
     let forking = fork_host(StoreConfig::Sqlite { path });
     let catalogue: (&dyn InstalledActionCatalogueV1, &[EntityId]) =
@@ -361,28 +398,32 @@ fn installed_admission(
     installed
 }
 
-/// An ensemble of two Forks that assign area A another value at Tick 1.
+/// An ensemble of two Forks that assign area A another value at Tick 1, the
+/// first of them `assignments` times.
 fn ensemble_request(
     preview_id: Ulid,
     parent: TimelineId,
     society: EntityId,
     profile: &str,
+    (horizon_ticks, assignments): (u16, u16),
 ) -> CommitRequestV1 {
     let forks = [
-        (ConditionV1::Ordinary, 500_000),
-        (ConditionV1::Adversarial, -500_000),
+        (ConditionV1::Ordinary, 500_000, assignments),
+        (ConditionV1::Adversarial, -500_000, 1),
     ]
-    .map(|(condition, value_micro)| EnsembleForkRequestV1 {
+    .map(|(condition, value_micro, count)| EnsembleForkRequestV1 {
         label: "member".to_owned(),
         condition,
-        interventions: vec![InterventionRequestV1 {
-            effective_tick: 1,
-            ordinal: 0,
-            target_entity_id: society.inner(),
-            field: AREA_A_INTERVENTION_FIELD.to_owned(),
-            value_micro,
-            rationale: Some("what if".to_owned()),
-        }],
+        interventions: (0..count)
+            .map(|ordinal| InterventionRequestV1 {
+                effective_tick: 1,
+                ordinal,
+                target_entity_id: society.inner(),
+                field: AREA_A_INTERVENTION_FIELD.to_owned(),
+                value_micro,
+                rationale: Some("what if".to_owned()),
+            })
+            .collect(),
     })
     .to_vec();
     CommitRequestV1::Ensemble(EnsembleRequestV1 {
@@ -391,7 +432,7 @@ fn ensemble_request(
             timeline_id: parent.inner(),
             seq: 2,
         },
-        horizon_ticks: HORIZON,
+        horizon_ticks,
         profile_id: profile.to_owned(),
         forks,
     })
@@ -399,7 +440,7 @@ fn ensemble_request(
 
 /// One lab.
 pub(super) struct LabV1 {
-    _directory: tempfile::TempDir,
+    directory: tempfile::TempDir,
     /// The Gateway with the installed composition and area registry.
     pub(super) gateway: Gateway,
     /// The Gateway that admits previews.
@@ -413,6 +454,15 @@ pub(super) struct LabV1 {
     pub(super) ensemble_id: Ulid,
     pub(super) society: EntityId,
     pub(super) installed: InstalledAdmissionV1,
+    mode: GatewayModeProfileIdV1,
+}
+
+/// `gateway` with the installed composition and area registry it reads with.
+fn read_gateway(gateway: Gateway, installed: &InstalledAdmissionV1, society: EntityId) -> Gateway {
+    let port = Arc::new(Installed(installed.clone()));
+    let mut gateway = gateway.with_admission_inputs_for_test(port, true);
+    gateway.counterfactual.evidence.registry = Some(Arc::new(society_registry(society)));
+    gateway
 }
 
 /// The claim of the ensemble `claim_event_id` as the store holds it.
@@ -444,8 +494,76 @@ async fn stored_claim(gateway: &Gateway, claim_event_id: Ulid) -> TestResult<Sto
     .await
 }
 
+/// The claim's ports, writing the result of member `cut_short` as one that
+/// stopped after its generation committed.
+struct CutShort<'a> {
+    ports: GatewayClaimRunV1<'a>,
+    cut_short: Option<u8>,
+}
+
+/// `result` as it reads when its suffix stopped.
+fn stopped(result: &MemberResultV1) -> MemberResultV1 {
+    MemberResultV1 {
+        state: MemberStateV1::Incomplete,
+        suffix_digest: None,
+        failure: Some(FailureV1 {
+            code: failure_code_text(FailureCodeV1::CounterfactualIncomplete).to_owned(),
+            retryable: false,
+        }),
+        ..result.clone()
+    }
+}
+
+impl ClaimStorePortsV1 for CutShort<'_> {
+    async fn input_state(&mut self) -> Result<ClaimInputV1, WriteRefusalV1> {
+        self.ports.input_state().await
+    }
+
+    async fn written_results(&mut self) -> Result<Vec<MemberResultV1>, WriteRefusalV1> {
+        self.ports.written_results().await
+    }
+
+    async fn consent_stop(&mut self) -> Result<Option<ConsentStopV1>, WriteRefusalV1> {
+        self.ports.consent_stop().await
+    }
+
+    async fn held_member(&mut self, member: u8) -> Result<HeldMemberV1, WriteRefusalV1> {
+        self.ports.held_member(member).await
+    }
+
+    async fn append_result(&mut self, result: &MemberResultV1) -> Result<(), WriteRefusalV1> {
+        let written = if self.cut_short == Some(result.member) {
+            stopped(result)
+        } else {
+            result.clone()
+        };
+        self.ports.append_result(&written).await
+    }
+
+    async fn append_marker(&mut self, marker: &TerminalMarkerV1) -> Result<(), WriteRefusalV1> {
+        let mut written = marker.clone();
+        if self.cut_short.is_some() {
+            written.state = MemberStateV1::Incomplete;
+        }
+        self.ports.append_marker(&written).await
+    }
+}
+
+impl<'a> ClaimRunPortsV1 for CutShort<'a> {
+    type Member = GatewayMemberPortsV1<'a>;
+
+    fn member_ports(&mut self, member: u8) -> Self::Member {
+        self.ports.member_ports(member)
+    }
+}
+
 /// Run both members of the claim, giving the first `members` their inputs.
-async fn run_claim(lab: &LabV1, profile: &'static str, members: u8) -> TestResult {
+async fn run_claim(
+    lab: &LabV1,
+    profile: &'static str,
+    members: u8,
+    cut_short: Option<u8>,
+) -> TestResult {
     let claim = Arc::new(stored_claim(&lab.gateway, lab.ensemble_id).await?);
     let timelines = lab.gateway.counterfactual_timelines();
     let setup = Arc::new(MemberRunSetupV1 {
@@ -458,7 +576,10 @@ async fn run_claim(lab: &LabV1, profile: &'static str, members: u8) -> TestResul
         timelines,
         tick_budget: NonZeroU64::MIN.saturating_add(63),
     });
-    let mut ports = GatewayClaimRunV1::new(&lab.gateway, claim, ParentCheckV1::Skip, setup);
+    let mut ports = CutShort {
+        ports: GatewayClaimRunV1::new(&lab.gateway, claim, ParentCheckV1::Skip, setup),
+        cut_short,
+    };
     let work = HostWorkV1::Counterfactual {
         claim_event_id: lab.ensemble_id,
         members: 2,
@@ -516,9 +637,13 @@ async fn built(plan: PlanV1) -> TestResult<LabV1> {
         mode,
         operations,
         run,
+        horizon,
+        assignments,
+        split_consent,
+        cut_short,
     } = plan;
     let directory = tempfile::tempdir()?;
-    let gateway = forking_gateway(&directory, mode, &operations)?;
+    let gateway = forking_gateway(&directory, mode, &operations, split_consent)?;
     let profile = profile_of(mode);
     let society = EntityId::new();
     let (consent, request) = society_request(&gateway, society, profile).await?;
@@ -537,9 +662,7 @@ async fn built(plan: PlanV1) -> TestResult<LabV1> {
         Ok((parent, installed_admission(host, &room, profile)))
     })
     .await?;
-    let port = Arc::new(Installed(installed.clone()));
-    let mut gateway = gateway.with_admission_inputs_for_test(port, true);
-    gateway.counterfactual.evidence.registry = Some(Arc::new(society_registry(society)));
+    let gateway = read_gateway(seamed.clone(), &installed, society);
     let permit = gateway
         .authorize_operation(
             GatewayOperationV1::CREATE_ENSEMBLE,
@@ -548,14 +671,14 @@ async fn built(plan: PlanV1) -> TestResult<LabV1> {
             None,
         )
         .await?;
-    let ensemble = ensemble_request(preview, parent, society, profile);
+    let ensemble = ensemble_request(preview, parent, society, profile, (horizon, assignments));
     let ensemble_id = gateway
         .create_counterfactual(permit, "ensemble", ensemble)
         .await
         .map_err(|error| format!("{error:?}"))?
         .claim_event_id;
     let lab = LabV1 {
-        _directory: directory,
+        directory,
         app: app_of(gateway.clone()),
         gateway,
         seamed,
@@ -566,9 +689,10 @@ async fn built(plan: PlanV1) -> TestResult<LabV1> {
         ensemble_id,
         society,
         installed,
+        mode,
     };
     if let Some(members) = run {
-        run_claim(&lab, profile, members).await?;
+        run_claim(&lab, profile, members, cut_short).await?;
     }
     Ok(lab)
 }
@@ -589,6 +713,45 @@ impl LabV1 {
         let mut gateway = self.gateway.clone();
         change(&mut gateway);
         app_of(gateway)
+    }
+
+    /// The path of the lab's store.
+    pub(super) fn path(&self) -> TestResult<String> {
+        store_path(&self.directory)
+    }
+
+    /// The store's directory and a Gateway opened on it anew, for reading
+    /// what another connection wrote.
+    pub(super) async fn reopened(self) -> TestResult<(tempfile::TempDir, Gateway)> {
+        let path = self.path()?;
+        let Self {
+            directory,
+            gateway,
+            seamed,
+            app,
+            installed,
+            society,
+            mode,
+            ..
+        } = self;
+        let timelines = gateway.counterfactual_timelines();
+        let timelines = timelines
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        gateway.shutdown().await?;
+        drop((gateway, seamed, app));
+        let profiles = Arc::new(Profiles(profile_of(mode)));
+        let reopened = read_gateway(
+            open_gateway(path, mode)?.with_installed_profiles_for_test(profiles),
+            &installed,
+            society,
+        );
+        *reopened
+            .counterfactual_timelines()
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = timelines;
+        Ok((directory, reopened))
     }
 
     /// The answer of `uri`, which must be `200`.

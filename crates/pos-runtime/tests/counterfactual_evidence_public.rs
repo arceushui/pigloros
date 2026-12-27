@@ -861,6 +861,13 @@ fn assert_reactions<B: Backend>(world: &World<B>, evidence: &ForkEvidenceV1) -> 
     assert!(reactions
         .iter()
         .all(|reaction| reaction.entity_id == entity()));
+    let producers: Vec<Option<&str>> = reactions
+        .iter()
+        .map(|reaction| reaction.producer.as_deref())
+        .collect();
+    let mut tick = vec![Some("probe-signal"); 9];
+    tick.push(Some("probe-echo"));
+    assert_eq!(producers, tick.repeat(3));
 
     let interventions = &world.plan.interventions;
     let seqs: Vec<Seq> = suffix.iter().map(|(seq, _)| *seq).collect();
@@ -1618,7 +1625,16 @@ fn knowledge_is_withheld_unless_the_fork_ran_as_admitted() -> TestResult {
         let evidence = world.stepped(&world.store)?.finish(&host)?;
         assert_eq!(evidence.knowledge, None);
         assert_eq!(evidence.reactions.len(), 30);
+        assert!(evidence.reactions[0].producer.is_some());
     }
+    // A registry without the Drivers names no producer.
+    let empty = PluginRegistry::new();
+    let no_drivers = ForkEvidenceHostV1 {
+        registry: &empty,
+        ..world.host(&world.values)
+    };
+    let evidence = world.stepped(&world.store)?.finish(&no_drivers)?;
+    assert!(evidence.reactions.iter().all(|one| one.producer.is_none()));
     Ok(())
 }
 

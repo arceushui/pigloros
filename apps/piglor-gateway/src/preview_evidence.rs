@@ -51,6 +51,40 @@ pub(crate) struct EvidenceSettingsV1 {
     pub(crate) knowledge_entries: usize,
     /// The bytes of one page of more than one knowledge entry.
     pub(crate) knowledge_bytes: usize,
+    /// Where a test holds a read between two chunks.
+    #[cfg(test)]
+    pub(crate) gate: Option<Arc<ChunkGateV1>>,
+}
+
+/// A read waits at the end of each chunk until the gate is opened.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct ChunkGateV1 {
+    /// One permit for every chunk read.
+    pub(crate) read: tokio::sync::Semaphore,
+    /// The read goes on while this has a permit.
+    pub(crate) open: tokio::sync::Semaphore,
+}
+
+#[cfg(test)]
+impl Default for ChunkGateV1 {
+    fn default() -> Self {
+        Self {
+            read: tokio::sync::Semaphore::new(0),
+            open: tokio::sync::Semaphore::new(0),
+        }
+    }
+}
+
+#[cfg(test)]
+impl EvidenceSettingsV1 {
+    /// Report a read chunk to the gate and wait until it is open.
+    async fn between_chunks(&self) {
+        if let Some(gate) = &self.gate {
+            gate.read.add_permits(1);
+            drop(gate.open.acquire().await);
+        }
+    }
 }
 
 impl Default for EvidenceSettingsV1 {
@@ -63,6 +97,8 @@ impl Default for EvidenceSettingsV1 {
             answer_bytes: 1 << 20,
             knowledge_entries: 512,
             knowledge_bytes: 512 << 10,
+            #[cfg(test)]
+            gate: None,
         }
     }
 }

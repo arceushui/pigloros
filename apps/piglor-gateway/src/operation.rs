@@ -486,6 +486,7 @@ impl GatewayOperationPermitV1 {
 
     /// Whether the permit's actor may also read the Events of `timeline`,
     /// decided as [`Self::covers_world_actions`] decides.
+    #[cfg(target_os = "linux")]
     pub(crate) fn covers_event_reads(
         &self,
         authorization: Option<&GatewayAuthorization>,
@@ -589,6 +590,7 @@ impl Gateway {
     /// # Errors
     /// The recorded [`GatewayError::AuthorizationDenied`] of a denial, after
     /// the permit is released.
+    #[cfg(target_os = "linux")]
     pub(crate) async fn also_authorized(
         &self,
         permit: GatewayOperationPermitV1,

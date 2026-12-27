@@ -401,7 +401,9 @@ of the evidence; it is read from the preview, Preference and OptionSpec routes.
   `[ordinal, state, fork_generation, result digest]`. IDs are ULID text, digests lower-case hex
   text and ordinals and generations unsigned integers.
 - **Reactions.** A reaction is an Event that a simulation rule wrote; a signal a client posted is
-  never one. An Event the reader may not read is no reaction, and no other reaction names it or
+  never one. `kind` is that of the Driver that recorded it, not of the Event type name: a society
+  area's is `society-signal`, another's `agent-reaction`. No agent Driver runs at launch, so a
+  Driver the installed registry no longer names counts as a society area. An Event the reader may not read is no reaction, and no other reaction names it or
   counts it. An input from before the cut is listed or counted only when it stands for an Event the
   reader may read. So a record from before the cut that isn't bound to such an Event (a step,
   snapshot or fold) is left out and not counted, and `inputs_total` can be 0, unlike such a record
@@ -416,7 +418,8 @@ of the evidence; it is read from the preview, Preference and OptionSpec routes.
   reads, the range `from_seq` to `through_seq` of the Events it was given before the last committed
   Tick, and the last 8 of its `changes_total` changes, without `rationale`. Only `basis: derived`
   is sent; `recorded` is held for a later design, with its four members null. It is empty, and
-  listed in `availability` as `unavailable`, when the installed Drivers are not those of the run.
+  listed in `availability` as `unavailable`, when the installed Drivers are not those of the run,
+  or when an entry would name more than 32 Event types: no list is ever cut.
 - **Plugins.** `release_digest` is null for a bundled Plugin. `capability_set_hash` and
   `may_write` say what a Plugin may write, not which code ran; both are null for every Plugin when
   the installed composition is not the room revision's. `trust_state` is today's.
@@ -430,21 +433,21 @@ of the evidence; it is read from the preview, Preference and OptionSpec routes.
   | A consent revoked or invalid: the preview's, with `ensemble_id` also both of the ensemble's | `403 revoked` or `403 consent-invalid` |
   | Preview not committed, or failed | `409 preview-not-ready`, retryable only while it may still commit |
   | With `ensemble_id`, the parent Timeline, a Fork Timeline or the request content erased | `410 deleted`, before consent is checked |
-  | A Preference or OptionSpec revision erased, or without `ensemble_id` the factual Timeline | `200` with `replay_claim: unverifiable-artifacts-missing` |
+  | A Preference or OptionSpec revision erased, or without `ensemble_id` the factual Timeline | `200` with `replay_claim: unverifiable-artifacts-missing`; without `ensemble_id`, `reactions` listed in `availability` as `deleted` |
+  | The installed profile can't check the Forks: another execution profile or trust policy, or an Intervention without a target; without `ensemble_id`, the preview's execution profile is not installed | `200`; `replay_claim: incompatible-profile`, with `ensemble_id` for every Fork too; `execution_profile.state: unavailable`; with `ensemble_id`, `reactions` and `knowledge` empty and `unavailable` |
   | A Fork still running; or every Fork ended and none complete | `409 counterfactual-incomplete`, retryable only while one runs |
   | Every Fork ended and some complete | `200` with the complete ones; the others have `included: false` |
   | A Fork with more declared inputs than `evidence_declared_inputs` | `409 resource-limit-exceeded`, not retryable |
   | The read passes five seconds | `504 temporarily-unavailable`, retryable |
 
-  `reactions` is listed in `availability` as `deleted` only when the factual Timeline is erased;
-  an erased Preference or OptionSpec revision withholds nothing else. `claims.replay_claim` covers
-  every Fork, shown or not. Calibration and uncertainty are `unavailable` until something measures
-  them.
+  A degraded answer never says `exact`. `claims.replay_claim` covers every Fork, shown or not.
+  Calibration and uncertainty are `unavailable` until something measures them.
 - **Pages.** `cursor` pages `reactions` by Fork ordinal, then `seq`; a page ends at 1,024
   reactions, before 1 MiB or at the end of a Fork. `knowledge_cursor` pages `knowledge` by Fork
   ordinal, `entity_id` and `writes`; a page takes at most 512 entries or 512 KiB, and reactions
   fill the rest of the 1 MiB. Each page holds at least one item. The two move separately, and a
-  list asked for without its cursor starts at its first page. A cursor is opaque. A cursor binds the preview, the ensemble, a hash of every Fork
+  list asked for without its cursor starts at its first page. A cursor is opaque; one this server
+  could not have written, or with a number out of range, is `400 invalid-request`. A cursor binds the preview, the ensemble, a hash of every Fork
   generation and the redaction generation. A changed Fork generation is
   `409 mixed-fork-generation`, a changed redaction generation `409 append-conflict`, and a cursor
   of another resource, or sent in the other cursor's parameter, `400 invalid-request`.

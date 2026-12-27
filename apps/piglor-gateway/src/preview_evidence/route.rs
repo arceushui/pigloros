@@ -62,9 +62,9 @@ fn apply_field<'a>(mut query: QueryV1<'a>, field: &'a str) -> Option<QueryV1<'a>
 fn evidence_request(preview_id: &str, raw: Option<&str>) -> Option<EvidenceRequestV1> {
     let preview_id = EventId::from_ulid(canonical_ulid(preview_id)?);
     let query = raw
+        .filter(|raw| !raw.is_empty())
         .into_iter()
         .flat_map(|raw| raw.split('&'))
-        .filter(|field| !field.is_empty())
         .try_fold(QueryV1::default(), apply_field)?;
     let ensemble_id: Option<Ulid> = match query.ensemble_id {
         Some(text) => Some(canonical_ulid(text)?),

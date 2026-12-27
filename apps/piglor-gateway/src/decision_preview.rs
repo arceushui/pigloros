@@ -211,6 +211,16 @@ impl Default for DecisionPreviewsV1 {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl DecisionPreviewsV1 {
+    /// Whether the EPF1 `profile_id` with `digest` is installed now.
+    pub(crate) fn is_installed(&self, profile_id: &str, digest: [u8; 32]) -> bool {
+        self.installed
+            .installed_epf1(profile_id)
+            .is_some_and(|(_, installed)| installed == digest)
+    }
+}
+
 /// One taken in-flight slot of a Principal, released when it is dropped.
 pub(crate) struct InFlightSlotV1 {
     slots: InFlightV1,

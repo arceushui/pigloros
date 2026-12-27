@@ -2,6 +2,9 @@
 //!
 //! A cursor names its preview and ensemble, the Fork generations and the
 //! redaction generation it was made under, and where the next page starts.
+//! Only text this server could have written is a cursor: every field has one
+//! form and its numbers stay within what the resource holds, which also keeps
+//! it within the page cursor's length and characters.
 
 use pos_core::EventId;
 use ulid::Ulid;
@@ -12,6 +15,10 @@ use super::EvidenceErrorV1;
 const REACTIONS: &str = "er1";
 /// The kind field of a knowledge cursor.
 const KNOWLEDGE: &str = "ek1";
+/// The largest integer a number of the resource holds.
+const MAXIMUM_INTEGER: u64 = 9_007_199_254_740_991;
+/// The most Forks of one ensemble.
+const MAXIMUM_FORKS: u8 = 16;
 
 /// The preview and ensemble a cursor belongs to.
 #[derive(Clone, Copy, Debug)]
@@ -64,6 +71,26 @@ pub(super) struct CursorV1<T> {
     pub(super) start: T,
 }
 
+/// The number `text` writes, when it writes it in its one form.
+fn number(text: &str) -> Option<u64> {
+    text.parse()
+        .ok()
+        .filter(|number: &u64| number.to_string() == text)
+}
+
+/// Whether `text` is a digest in lower-case hex.
+fn is_digest(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// `value`, when it counts from one and the resource can hold it.
+fn counted(value: u64) -> Option<u64> {
+    (1..=MAXIMUM_INTEGER).contains(&value).then_some(value)
+}
+
 /// The pins and the numbers after them of the `kind` cursor `text` of `bound`.
 fn parsed(text: &str, kind: &str, bound: BoundV1) -> Option<(PinsV1, Vec<u64>)> {
     let fields: Vec<&str> = text.split('.').collect();
@@ -74,12 +101,12 @@ fn parsed(text: &str, kind: &str, bound: BoundV1) -> Option<(PinsV1, Vec<u64>)> 
         && *preview == bound.preview_id.to_string()
         && *ensemble == bound.ensemble_id.to_string();
     let pins = PinsV1 {
-        forks: (*forks).to_owned(),
-        redaction: redaction.parse().ok()?,
+        forks: is_digest(forks).then(|| (*forks).to_owned())?,
+        redaction: number(redaction).filter(|redaction| *redaction <= MAXIMUM_INTEGER)?,
     };
     let numbers = numbers
         .iter()
-        .map(|number| number.parse().ok())
+        .map(|text| number(text))
         .collect::<Option<Vec<_>>>()?;
     ours.then_some((pins, numbers))
 }
@@ -90,7 +117,10 @@ pub(super) fn reaction_cursor(text: &str, bound: BoundV1) -> Option<CursorV1<Rea
     let [fork, seq] = numbers[..] else {
         return None;
     };
-    let fork = u8::try_from(fork).ok()?;
+    let fork = u8::try_from(fork)
+        .ok()
+        .filter(|fork| *fork < MAXIMUM_FORKS)?;
+    let seq = counted(seq)?;
     Some(CursorV1 {
         pins,
         start: ReactionPositionV1 { fork, seq },
@@ -103,7 +133,7 @@ pub(super) fn knowledge_cursor(text: &str, bound: BoundV1) -> Option<CursorV1<us
     let [start] = numbers[..] else {
         return None;
     };
-    let start = usize::try_from(start).ok()?;
+    let start = usize::try_from(counted(start)?).ok()?;
     Some(CursorV1 { pins, start })
 }
 

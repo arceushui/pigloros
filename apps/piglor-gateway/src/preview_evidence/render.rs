@@ -1,6 +1,7 @@
 //! The JSON of the evidence resource and the sizing of its pages.
 
 use pos_core::{Kind, RecordedDependencyClassV1, TimelineId};
+use pos_plugin_society::SocietyArea;
 use pos_runtime::counterfactual::evidence::{
     EvidenceChangeV1, EvidenceInputV1, EvidenceKnowledgeV1, EvidenceReactionV1,
 };
@@ -9,8 +10,8 @@ use serde_json::{json, Value};
 
 /// The schema of the resource.
 const SCHEMA_ID: &str = "urn:pigloros:gateway:v1:schema:preview-evidence";
-/// The prefix of the Event types a society area writes.
-const SOCIETY_SIGNAL_PREFIX: &str = "society.signal";
+/// The most Event types one knowledge entry names in `writes` or `reads`.
+const MAXIMUM_KINDS: usize = 32;
 /// The class names, in wire code order.
 const CLASS_NAMES: [&str; 5] = [
     "exogenous-frozen",
@@ -79,55 +80,70 @@ fn input_json(input: &EvidenceInputV1) -> Value {
     }
 }
 
+/// The `kind` of a reaction `producer` recorded: a society area's Driver
+/// writes society signals, and another Driver is an agent's. A producer the
+/// installed registry no longer names is a society area, as no agent Driver
+/// runs in a Fork.
+fn kind_name(producer: Option<&str>) -> &'static str {
+    producer
+        .filter(|name| {
+            SocietyArea::all()
+                .iter()
+                .all(|area| area.plugin_name() != *name)
+        })
+        .map_or("society-signal", |_| "agent-reaction")
+}
+
 /// One reaction of the Fork `timeline`, which has the ordinal `fork_ordinal`.
 pub(super) fn reaction_json(
     fork_ordinal: u8,
     timeline: TimelineId,
     reaction: &EvidenceReactionV1,
 ) -> Value {
-    let event_type = reaction.event_type.as_str();
-    let kind = if event_type.starts_with(SOCIETY_SIGNAL_PREFIX) {
-        "society-signal"
-    } else {
-        "agent-reaction"
-    };
     json!({
         "fork_ordinal": fork_ordinal,
         "timeline_id": timeline.to_string(),
         "seq": reaction.seq.as_u64(),
         "event_id": reaction.event_id.to_string(),
         "entity_id": reaction.entity_id.to_string(),
-        "kind": kind,
-        "event_schema_id": event_type,
+        "kind": kind_name(reaction.producer.as_deref()),
+        "event_schema_id": reaction.event_type.as_str(),
         "tick": reaction.tick,
         "inputs_total": reaction.inputs_total,
         "inputs": reaction.inputs.iter().map(input_json).collect::<Vec<_>>(),
     })
 }
 
-/// The knowledge entries of one Fork, ordered by what they write.
+/// The knowledge entries of one Fork, ordered by what they write, or `None`
+/// when one would name more Event types than the resource holds. No list is
+/// ever cut.
 pub(super) fn knowledge_json(
     fork_ordinal: u8,
     entity: &str,
     entries: &mut [EvidenceKnowledgeV1],
-) -> Vec<Value> {
-    entries.sort_by(|left, right| names(&left.writes).cmp(&names(&right.writes)));
-    entries
+) -> Option<Vec<Value>> {
+    let listable = entries
         .iter()
-        .map(|entry| {
-            json!({
-                "fork_ordinal": fork_ordinal,
-                "entity_id": entity,
-                "writes": names(&entry.writes),
-                "reads": names(&entry.reads),
-                "from_seq": entry.from_seq.map(pos_core::Seq::as_u64),
-                "through_seq": entry.through_seq.map(pos_core::Seq::as_u64),
-                "changes_total": entry.changes_total,
-                "changes": entry.changes.iter().map(change_json).collect::<Vec<_>>(),
-                "basis": "derived",
+        .all(|entry| entry.writes.len().max(entry.reads.len()) <= MAXIMUM_KINDS);
+    entries.sort_by(|left, right| names(&left.writes).cmp(&names(&right.writes)));
+    listable.then(|| {
+        entries
+            .iter()
+            .map(|entry| {
+                json!({
+                    "fork_ordinal": fork_ordinal,
+                    "entity_id": entity,
+                    "writes": names(&entry.writes),
+                    "reads": names(&entry.reads),
+                    "from_seq": entry.from_seq.map(pos_core::Seq::as_u64),
+                    "through_seq": entry.through_seq.map(pos_core::Seq::as_u64),
+                    "changes_total": entry.changes_total,
+                    "changes": entry.changes.iter().map(change_json).collect::<Vec<_>>(),
+                    "basis": "derived",
+                })
             })
-        })
-        .collect()
+            .collect()
+    })
 }
 
 const fn trust_name(trust: RoomPluginTrustV1) -> &'static str {

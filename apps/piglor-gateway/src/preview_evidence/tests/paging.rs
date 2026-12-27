@@ -1,10 +1,12 @@
 //! The pages of one read, and the cursors of a read that no longer holds.
 
 use axum::{http::StatusCode, Router};
+use rusqlite::Connection;
 use serde_json::Value;
 
 use super::lab::{
-    knowledge, lab, list, reactions, read_on, refusal_on, refused, PlanV1, TestResult,
+    fork_timeline, knowledge, lab, list, reactions, read_on, refusal_on, refused, PlanV1,
+    TestResult,
 };
 
 #[tokio::test]
@@ -77,5 +79,55 @@ async fn assert_cursors(app: &Router, uri: &str) -> TestResult {
         assert_eq!(refusal_on(app, &stale).await?, conflict("append-conflict"));
     }
     assert_ne!(first["provenance"], Value::Null);
+    Ok(())
+}
+
+/// Change the lab's store at `path` as another process would.
+fn write(path: &str, statement: &str, parameters: &[&str]) -> TestResult {
+    let store = Connection::open(path)?;
+    let changed = store.execute(statement, rusqlite::params_from_iter(parameters))?;
+    assert_eq!(changed, 1, "{statement}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cursor_is_stale_once_the_store_is_redacted() -> TestResult {
+    let lab = lab(PlanV1::default()).await?;
+    let first = lab.read(&lab.uri()).await?;
+    let next = first["next_cursor"].as_str().ok_or("a reaction cursor")?;
+    write(
+        &lab.path()?,
+        "INSERT INTO erasure_redaction_generation (singleton, generation) VALUES (1, 1)
+         ON CONFLICT (singleton) DO UPDATE SET generation = generation + 1",
+        &[],
+    )?;
+    assert_eq!(
+        refusal_on(&lab.app, &format!("{}&cursor={next}", lab.uri())).await?,
+        refused(StatusCode::CONFLICT, "append-conflict", false)
+    );
+    // A read that begins now is pinned to the new generation.
+    lab.read(&lab.uri()).await?;
+    drop(lab);
+    Ok(())
+}
+
+/// The second Fork's nodes are on no first page, so only the check of the
+/// Fork generations sees the change.
+#[tokio::test]
+async fn a_fork_that_has_a_later_generation_is_a_mixed_generation() -> TestResult {
+    let lab = lab(PlanV1::default()).await?;
+    let first = lab.read(&lab.uri()).await?;
+    let next = first["next_cursor"].as_str().ok_or("a reaction cursor")?;
+    let fork = fork_timeline(&lab, 1)?.to_string();
+    write(
+        &lab.path()?,
+        "UPDATE counterfactual_forks SET generation = generation + 1 WHERE fork_id = ?1",
+        &[&fork],
+    )?;
+    let stale = refused(StatusCode::CONFLICT, "mixed-fork-generation", false);
+    for uri in [format!("{}&cursor={next}", lab.uri()), lab.uri()] {
+        assert_eq!(refusal_on(&lab.app, &uri).await?, stale, "{uri}");
+    }
+    drop(lab);
     Ok(())
 }

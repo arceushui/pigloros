@@ -1,16 +1,19 @@
-//! One evidence read: the checks in the order their refusals are answered,
-//! then one bounded store command after another.
+//! One evidence read in three parts: the checks in the order their refusals
+//! are answered, then, with no authority fence held, one store command after
+//! another, then the checks again.
 //!
-//! The permit's fence is held until the answer is built, so no revocation
-//! commits between the consent check and the answer. The Fork generations and
-//! the redaction generation are read again before answering.
+//! The answer is built from what the second checks found, under the permit
+//! they were made under, so no revocation commits between them and the answer.
+//! The Fork generations and the redaction generation must still be those the
+//! reading began under. The whole read has one time budget.
 
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
 
 use pos_core::{EntityId, ErasureHostErrorV1, EventId, ForkGenerationV1, TimelineId};
 use pos_runtime::counterfactual::evidence::{
     CounterfactualEvidenceErrorV1, EvidenceKnowledgeV1, ForkEvidenceHostV1, ForkEvidenceReadV1,
 };
+use pos_runtime::counterfactual::suffix::CounterfactualSuffixErrorV1;
 use pos_runtime::{
     CounterfactualHostPortsV1, ErasureExecutionHostV1, ErasureReadSenderV1, PluginRegistry,
     RoomParticipantKindV1, ScenarioRoomDescriptorV1,
@@ -34,7 +37,7 @@ use crate::{
             admission::InstalledAdmissionV1,
             claim_records::ClaimRefV1,
             commit::{CommitErrorV1, GatewayInterventionValuesV1},
-            plan_rebuild::evidence_plan::evidence_member_plan,
+            plan_rebuild::evidence_plan::{evidence_member_plan, evidence_schema_ids},
             read_models::{
                 ensemble_preview, locate_claim, read_ensemble_evidence, room_error, weakest,
                 CounterfactualReadErrorV1, CounterfactualReadQueryV1, CounterfactualResourceV1,
@@ -111,15 +114,22 @@ impl ForkAtV1 {
     }
 }
 
+/// What one ensemble's Forks are read with, once this server can check them.
+struct CheckedV1 {
+    installed: InstalledAdmissionV1,
+    /// The schema of every Intervention, member by member.
+    schema_ids: Vec<Vec<u32>>,
+}
+
 /// What the reads of one ensemble's Forks share.
 struct ForkRunV1 {
     claim_event_id: Ulid,
     entity: EntityId,
     record: ClaimRecordV1,
-    installed: InstalledAdmissionV1,
+    checked: CheckedV1,
+    values: GatewayInterventionValuesV1,
     registry: Arc<PluginRegistry>,
     settings: EvidenceSettingsV1,
-    started: Instant,
 }
 
 /// The reader of one Fork.
@@ -166,6 +176,42 @@ impl ForksReadV1 {
             ..Self::default()
         }
     }
+
+    /// What a read without an ensemble withholds.
+    fn preview_only(preview: &DecisionPreviewV1) -> Self {
+        Self {
+            withheld: erased(preview)
+                .then_some(("/reactions", "deleted"))
+                .into_iter()
+                .collect(),
+            ..Self::default()
+        }
+    }
+}
+
+/// Whether an input or the factual Timeline of `preview` was erased.
+const fn erased(preview: &DecisionPreviewV1) -> bool {
+    matches!(preview.state, DecisionPreviewStateV1::Degraded { .. })
+        || matches!(preview.actions.last_action, LastSimulatedActionV1::Deleted)
+}
+
+/// The claim this server's installed profile allows.
+const fn server_claim(checkable: bool) -> RequestedClaimV1 {
+    if checkable {
+        RequestedClaimV1::Exact
+    } else {
+        RequestedClaimV1::IncompatibleProfile
+    }
+}
+
+/// Refuse a cursor of `request` that was made under other pins than `pins`.
+fn cursors_still(request: &EvidenceRequestV1, pins: &PinsV1) -> Result<(), EvidenceErrorV1> {
+    let after = request.after.as_ref().map(|cursor| &cursor.pins);
+    let from = request.from.as_ref().map(|cursor| &cursor.pins);
+    after
+        .into_iter()
+        .chain(from)
+        .try_for_each(|made| made.still(pins))
 }
 
 fn lent<T>(
@@ -179,13 +225,28 @@ fn lent<T>(
         .map_err(fork_failure)
 }
 
-/// Whether the read still has time.
-fn in_budget(settings: &EvidenceSettingsV1, started: Instant) -> Result<(), EvidenceErrorV1> {
-    settings
-        .budget
-        .checked_sub(started.elapsed())
-        .map(drop)
-        .ok_or(EvidenceErrorV1::Budget(settings.budget))
+/// Refuse a Fork of `read` that the store holds at another generation than
+/// its result records.
+fn forks_still(
+    host: &mut ErasureExecutionHostV1,
+    read: &EnsembleEvidenceReadV1,
+) -> Result<(), EvidenceErrorV1> {
+    read.view
+        .forks
+        .iter()
+        .filter_map(|fork| fork.member.timeline_id.zip(fork.member.fork_generation))
+        .try_for_each(|(timeline, generation)| {
+            let timeline = TimelineId::from_ulid(timeline);
+            let current = lent(host, timeline, |ports| {
+                ports
+                    .current_fork_generation(timeline)
+                    .map_err(CounterfactualSuffixErrorV1::Store)
+                    .map_err(CounterfactualEvidenceErrorV1::Read)
+            })?;
+            (current.generation == generation)
+                .then_some(())
+                .ok_or(EvidenceErrorV1::ForkChanged)
+        })
 }
 
 /// Refuse a preview that has no committed result.
@@ -235,7 +296,7 @@ fn fork_lines(read: &EnsembleEvidenceReadV1) -> Vec<ForkLineV1> {
 }
 
 /// The `forks` member.
-fn forks_json(read: &EnsembleEvidenceReadV1) -> Vec<Value> {
+fn forks_json(read: &EnsembleEvidenceReadV1, checkable: bool) -> Vec<Value> {
     read.view
         .forks
         .iter()
@@ -245,7 +306,7 @@ fn forks_json(read: &EnsembleEvidenceReadV1) -> Vec<Value> {
                 "fork_ordinal": fork.condition_index,
                 "fork_generation": fork.member.fork_generation,
                 "state": fork.member.state.as_str(),
-                "replay_claim": claim.as_str(),
+                "replay_claim": weakest([*claim, server_claim(checkable)]).as_str(),
                 "included": fork.member.state == LifecycleV1::Complete,
             })
         })
@@ -323,6 +384,8 @@ struct AnswerV1<'a> {
     ensemble: Option<&'a EnsembleEvidenceReadV1>,
     bound: Option<BoundV1>,
     pins: &'a PinsV1,
+    /// Whether this server's installed profile can check what it lists.
+    checkable: bool,
 }
 
 /// The permit of an admitted read, its preview and its ensemble query.
@@ -331,6 +394,15 @@ type AdmittedReadV1 = (
     PreviewReadV1,
     Option<CounterfactualReadQueryV1>,
 );
+
+/// What one round of checks found, with the permit it was made under.
+struct AdmittedV1 {
+    permit: GatewayOperationPermitV1,
+    consent_ref: EntityId,
+    view: DecisionPreviewV1,
+    pins: PinsV1,
+    ensemble: Option<EnsembleEvidenceReadV1>,
+}
 
 impl Gateway {
     /// Read one page of the evidence `request` names under the permit of the
@@ -343,50 +415,126 @@ impl Gateway {
         permit: GatewayOperationPermitV1,
         request: EvidenceRequestV1,
     ) -> Result<Value, EvidenceErrorV1> {
-        let started = Instant::now();
+        let budget = self.counterfactual.evidence.budget;
+        let page = Box::pin(self.evidence_page(permit, &request));
+        tokio::time::timeout(budget, page)
+            .await
+            .unwrap_or(Err(EvidenceErrorV1::Budget(budget)))
+    }
+
+    /// [`Self::preview_evidence`] without its time budget.
+    async fn evidence_page(
+        &self,
+        permit: GatewayOperationPermitV1,
+        request: &EvidenceRequestV1,
+    ) -> Result<Value, EvidenceErrorV1> {
         let settings = self.counterfactual.evidence.clone();
-        let (permit, preview, query) = self.admitted_read(permit, &request).await?;
-        let view = preview.view?;
-        committed(&view.state)?;
-        let (pins, ensemble) = self.pinned(query).await?;
-        ensemble.as_ref().map_or(Ok(()), |read| ended(&read.view))?;
-        let after = request.after.as_ref();
-        after.map_or(Ok(()), |cursor| cursor.pins.still(&pins))?;
-        let from = request.from.as_ref();
-        from.map_or(Ok(()), |cursor| cursor.pins.still(&pins))?;
+        let reader = ReaderV1::of(&permit)?;
+        let AdmittedV1 {
+            permit,
+            view,
+            pins,
+            ensemble,
+            ..
+        } = self.admitted(permit, request).await?;
+        cursors_still(request, &pins)?;
+        let covered = self.covers_forks(&permit, ensemble.as_ref());
+        // Nothing is fenced from here until the checks are made again.
+        drop(permit);
+        let room = self.bound_room(&view).await?;
+        let checked = self.checked_forks(ensemble.as_ref()).await?;
+        let checkable = ensemble.as_ref().map_or_else(
+            || {
+                let claim = &view.claim;
+                let profile = &claim.request.profile_id;
+                self.decision_previews
+                    .is_installed(profile, claim.profile_digest)
+            },
+            |_| checked.is_some(),
+        );
+        let read = match &ensemble {
+            None => Some(ForksReadV1::preview_only(&view)),
+            Some(ensemble) if covered => {
+                let after = request.after.as_ref();
+                let start = after.map(|cursor| cursor.start).unwrap_or_default();
+                let society = society_of(&room);
+                let read = self.forks_read(ensemble, checked, &settings, start, society);
+                Some(read.await?)
+            }
+            Some(_) => None,
+        };
+
+        let operation = GatewayOperationV1::READ_PREVIEW_EVIDENCE;
+        let permit = self
+            .authorize_operation(operation, Some(reader.actor), None, None)
+            .await?;
+        let AdmittedV1 {
+            permit,
+            consent_ref,
+            view,
+            pins: now,
+            ensemble,
+        } = self.admitted(permit, request).await?;
+        pins.still(&now)?;
+        let read = read
+            .filter(|_| self.covers_forks(&permit, ensemble.as_ref()))
+            .unwrap_or_else(|| ForksReadV1::withholding("unauthorized"));
         let answer = AnswerV1 {
             preview: &view,
-            consent_ref: preview.consent_ref,
+            consent_ref,
             ensemble: ensemble.as_ref(),
             bound: request.ensemble_id.map(|ensemble_id| BoundV1 {
                 preview_id: request.preview_id,
                 ensemble_id,
             }),
-            pins: &pins,
+            pins: &now,
+            checkable,
         };
-        let room = self.bound_room(&view).await?;
-        let read = match &ensemble {
-            None => ForksReadV1 {
-                withheld: (view.actions.last_action == LastSimulatedActionV1::Deleted)
-                    .then_some(("/reactions", "deleted"))
-                    .into_iter()
-                    .collect(),
-                ..ForksReadV1::default()
-            },
-            Some(read) => {
-                let start = after.map(|cursor| cursor.start).unwrap_or_default();
-                let society = society_of(&room);
-                self.forks_read(&permit, read, (settings.clone(), started), start, society)
-                    .await?
-            }
-        };
-        drop(permit);
-        let (now, _) = self.pinned(query).await?;
-        pins.still(&now)?;
-        in_budget(&settings, started)?;
-        let start = from.map_or(0, |cursor| cursor.start);
+        let start = request.from.as_ref().map_or(0, |cursor| cursor.start);
         let body = self.repeated_json(&answer, &room);
-        Ok(paged(body, &answer, read, start, &settings))
+        let answered = paged(body, &answer, read, start, &settings);
+        drop(permit);
+        Ok(answered)
+    }
+
+    /// Make every check of `request` under `permit`: grants, ownership,
+    /// erasure and consent, a committed preview and an ensemble that ended.
+    async fn admitted(
+        &self,
+        permit: GatewayOperationPermitV1,
+        request: &EvidenceRequestV1,
+    ) -> Result<AdmittedV1, EvidenceErrorV1> {
+        let (permit, preview, query) = self.admitted_read(permit, request).await?;
+        let view = preview.view?;
+        committed(&view.state)?;
+        let (pins, ensemble) = self.pinned(query).await?;
+        ensemble.as_ref().map_or(Ok(()), |read| ended(&read.view))?;
+        Ok(AdmittedV1 {
+            permit,
+            consent_ref: preview.consent_ref,
+            view,
+            pins,
+            ensemble,
+        })
+    }
+
+    /// Whether the permit's actor may also read the Events of every Fork whose
+    /// reactions the read lists.
+    fn covers_forks(
+        &self,
+        permit: &GatewayOperationPermitV1,
+        ensemble: Option<&EnsembleEvidenceReadV1>,
+    ) -> bool {
+        let authorization = self.authorization.as_deref();
+        ensemble
+            .into_iter()
+            .flat_map(|read| &read.view.forks)
+            .filter(|fork| fork.member.state == LifecycleV1::Complete)
+            .filter_map(|fork| fork.member.timeline_id)
+            .all(|timeline| {
+                let timeline = TimelineId::from_ulid(timeline);
+                permit.covers_event_reads(authorization, timeline)
+            })
     }
 
     /// `permit` once every grant, ownership and consent check of `request`
@@ -492,8 +640,8 @@ impl Gateway {
         .await
     }
 
-    /// The redaction generation and, with an ensemble, its Forks, with the
-    /// pins they give.
+    /// The redaction generation and, with an ensemble, its Forks, each still
+    /// at its recorded generation, with the pins they give.
     async fn pinned(
         &self,
         query: Option<CounterfactualReadQueryV1>,
@@ -509,6 +657,9 @@ impl Gateway {
                     state.read_timelines(|timelines| read_ensemble_evidence(host, timelines, query))
                 })
                 .transpose()?;
+            ensemble
+                .as_ref()
+                .map_or(Ok(()), |read| forks_still(host, read))?;
             let lines = ensemble.as_ref().map(fork_lines).unwrap_or_default();
             let pins = PinsV1 {
                 forks: generations_digest(&lines),
@@ -546,35 +697,68 @@ impl Gateway {
             .unwrap_or_else(|| Arc::clone(&self.action_registry))
     }
 
+    /// What the Forks of `ensemble` are read with, or `None` without an
+    /// ensemble and when the installed profile cannot check them.
+    async fn checked_forks(
+        &self,
+        ensemble: Option<&EnsembleEvidenceReadV1>,
+    ) -> Result<Option<CheckedV1>, EvidenceErrorV1> {
+        let installed = ensemble.and_then(|read| {
+            let profile = &read.view.resource.claim.profile_id;
+            let installed = self.counterfactual.installed(profile);
+            installed.map(|installed| (read, installed))
+        });
+        let Some((read, installed)) = installed else {
+            return Ok(None);
+        };
+        let claim_event_id = read.view.resource.claim_event_id;
+        let entity = read.entity;
+        let record = read.view.resource.claim.clone();
+        self.evidence_command(move |host| {
+            let claim = ClaimRefV1 {
+                claim_event_id,
+                entity,
+                record: &record,
+            };
+            let schema_ids =
+                evidence_schema_ids(host, claim, &installed).map_err(rebuild_failure)?;
+            Ok(schema_ids.map(|schema_ids| CheckedV1 {
+                installed,
+                schema_ids,
+            }))
+        })
+        .await
+    }
+
     /// What the complete Forks of `ensemble` give the page after `start`.
     async fn forks_read(
         &self,
-        permit: &GatewayOperationPermitV1,
         ensemble: &EnsembleEvidenceReadV1,
-        (settings, started): (EvidenceSettingsV1, Instant),
+        checked: Option<CheckedV1>,
+        settings: &EvidenceSettingsV1,
         start: ReactionPositionV1,
         society: Option<EntityId>,
     ) -> Result<ForksReadV1, EvidenceErrorV1> {
-        let forks = included_forks(&ensemble.view)?;
-        let authorization = self.authorization.as_deref();
-        if !forks
-            .iter()
-            .all(|fork| permit.covers_event_reads(authorization, fork.timeline))
-        {
-            return Ok(ForksReadV1::withholding("unauthorized"));
-        }
-        let record = &ensemble.view.resource.claim;
-        let Some(installed) = self.counterfactual.installed(&record.profile_id) else {
+        let Some(checked) = checked else {
             return Ok(ForksReadV1::withholding("unavailable"));
         };
+        let forks = included_forks(&ensemble.view)?;
+        let entity = ensemble.entity;
+        let record = ensemble.view.resource.claim.clone();
+        let of_claim = record.clone();
+        let values = self
+            .evidence_command(move |host| {
+                GatewayInterventionValuesV1::load(host, entity, &of_claim).map_err(values_failure)
+            })
+            .await?;
         let run = Arc::new(ForkRunV1 {
             claim_event_id: ensemble.view.resource.claim_event_id,
-            entity: ensemble.entity,
-            record: record.clone(),
-            installed,
+            entity,
+            record,
+            checked,
+            values,
             registry: self.installed_registry(),
-            settings,
-            started,
+            settings: settings.clone(),
         });
         let read = self.read_forks(&run, forks, start, society).await?;
         Ok(read)
@@ -592,18 +776,14 @@ impl Gateway {
         let mut read = ForksReadV1::default();
         let mut knowledge = Some(Vec::new());
         for fork in forks {
-            let Some(reader) = self.begin_fork(run, fork).await? else {
-                return Ok(ForksReadV1::withholding("unavailable"));
-            };
-            let reader = self.stepped(run, fork.timeline, reader, event_step).await?;
+            let reader = self.begin_fork(run, fork).await?;
+            let reader = self.stepped(fork.timeline, reader, event_step).await?;
             let open = reader
                 .reaction_seqs()
                 .any(|seq| fork.position(seq.as_u64()) > start);
             let entries: Option<Vec<EvidenceKnowledgeV1>> = if open && read.reactions.is_empty() {
-                let reader = self.stepped(run, fork.timeline, reader, node_step).await?;
-                let evidence = self
-                    .finished(run, reader, ForkEvidenceReadV1::finish)
-                    .await?;
+                let reader = self.stepped(fork.timeline, reader, node_step).await?;
+                let evidence = finished(run, reader, ForkEvidenceReadV1::finish)?;
                 read.reactions = evidence
                     .reactions
                     .iter()
@@ -617,10 +797,9 @@ impl Gateway {
                 evidence.knowledge
             } else {
                 read.more |= open;
-                self.finished(run, reader, ForkEvidenceReadV1::finish_knowledge)
-                    .await?
+                finished(run, reader, ForkEvidenceReadV1::finish_knowledge)?
             };
-            let added = society.zip(entries).map(|(entity, mut entries)| {
+            let added = society.zip(entries).and_then(|(entity, mut entries)| {
                 knowledge_json(fork.ordinal, &entity.to_string(), &mut entries)
             });
             knowledge = knowledge.zip(added).map(|(mut all, added)| {
@@ -634,44 +813,44 @@ impl Gateway {
         Ok(read)
     }
 
-    /// The reader of `fork`, or `None` when the installed profile is not the
-    /// one the Fork ran under.
+    /// The reader of `fork`, whose plan is rebuilt from its claim.
     async fn begin_fork(
         &self,
         run: &Arc<ForkRunV1>,
         fork: ForkAtV1,
-    ) -> Result<Option<ReaderStateV1>, EvidenceErrorV1> {
+    ) -> Result<ReaderStateV1, EvidenceErrorV1> {
         let of_run = Arc::clone(run);
-        let reader = self
-            .evidence_command(move |host| {
-                let claim = ClaimRefV1 {
-                    claim_event_id: of_run.claim_event_id,
-                    entity: of_run.entity,
-                    record: &of_run.record,
-                };
-                let at = ForkGenerationV1 {
-                    fork: fork.timeline,
-                    generation: fork.generation,
-                };
-                let plan = evidence_member_plan(host, claim, fork.ordinal, at, &of_run.installed)
-                    .map_err(rebuild_failure)?;
-                let limit = of_run.settings.declared_input_limit;
-                plan.map(|plan| {
-                    lent(host, fork.timeline, |ports| {
-                        ForkEvidenceReadV1::begin_owned(ports, plan, at, limit)
-                    })
-                })
-                .transpose()
+        self.evidence_command(move |host| {
+            let claim = ClaimRefV1 {
+                claim_event_id: of_run.claim_event_id,
+                entity: of_run.entity,
+                record: &of_run.record,
+            };
+            let at = ForkGenerationV1 {
+                fork: fork.timeline,
+                generation: fork.generation,
+            };
+            let checked = &of_run.checked;
+            let plan = evidence_member_plan(
+                host,
+                claim,
+                fork.ordinal,
+                at,
+                &checked.installed,
+                checked.schema_ids.clone(),
+            )
+            .map_err(rebuild_failure)?;
+            let limit = of_run.settings.declared_input_limit;
+            lent(host, fork.timeline, |ports| {
+                ForkEvidenceReadV1::begin_owned(ports, plan, at, limit)
             })
-            .await?;
-        in_budget(&run.settings, run.started)?;
-        Ok(reader)
+        })
+        .await
     }
 
     /// Step `reader` until `step` says it is done, one store command a time.
     async fn stepped(
         &self,
-        run: &ForkRunV1,
         fork: TimelineId,
         mut reader: ReaderStateV1,
         step: StepV1,
@@ -684,67 +863,12 @@ impl Gateway {
                 })
                 .await?;
             reader = next;
-            in_budget(&run.settings, run.started)?;
+            #[cfg(test)]
+            self.counterfactual.evidence.between_chunks().await;
             if done {
                 return Ok(reader);
             }
         }
-    }
-
-    /// Assemble what `finish` gives of a read Fork.
-    async fn finished<T: Send + 'static>(
-        &self,
-        run: &Arc<ForkRunV1>,
-        reader: ReaderStateV1,
-        finish: fn(
-            ReaderStateV1,
-            &ForkEvidenceHostV1<'_>,
-        ) -> Result<T, CounterfactualEvidenceErrorV1>,
-    ) -> Result<T, EvidenceErrorV1> {
-        let of_run = Arc::clone(run);
-        let finished = self
-            .evidence_command(move |host| {
-                let values = GatewayInterventionValuesV1::load(host, of_run.entity, &of_run.record)
-                    .map_err(values_failure)?;
-                let evidence_host = ForkEvidenceHostV1 {
-                    registry: &of_run.registry,
-                    plugin_composition_digest: of_run.installed.bindings.plugin_composition_digest,
-                    values: &values,
-                };
-                finish(reader, &evidence_host).map_err(fork_failure)
-            })
-            .await?;
-        in_budget(&run.settings, run.started)?;
-        Ok(finished)
-    }
-
-    /// The `mode_profile` and `execution_profile` members: the ensemble's
-    /// binding, else the preview's.
-    fn profiles_json(
-        &self,
-        preview: &DecisionPreviewV1,
-        resource: Option<&CounterfactualResourceV1>,
-    ) -> (Value, Value) {
-        let Some(resource) = resource else {
-            let mode = &preview.mode_profile;
-            return (
-                mode_json(mode.profile, mode.digest, mode.binding_epoch.get()),
-                installed_json(
-                    &preview.claim.request.profile_id,
-                    preview.claim.profile_digest,
-                ),
-            );
-        };
-        let mode = &resource.mode_profile;
-        let execution = if self.still_installed(&resource.claim) {
-            installed_json(&resource.claim.profile_id, resource.claim.profile_digest)
-        } else {
-            json!({"profile_kind": "epf1", "state": "unavailable", "reason": "not-installed"})
-        };
-        (
-            mode_json(mode.profile, mode.digest, mode.binding_epoch.get()),
-            execution,
-        )
     }
 
     /// The members of the answer that every page repeats.
@@ -752,7 +876,8 @@ impl Gateway {
         let preview = answer.preview;
         let resource = answer.ensemble.map(|ensemble| &ensemble.view.resource);
         let lines = answer.ensemble.map(fork_lines).unwrap_or_default();
-        let (mode_profile, execution_profile) = self.profiles_json(preview, resource);
+        let checkable = answer.checkable;
+        let (mode_profile, execution_profile) = profiles_json(preview, resource, checkable);
         let ensemble_id = answer.bound.map(|bound| bound.ensemble_id);
         let plugins = self
             .installed_registry()
@@ -767,12 +892,15 @@ impl Gateway {
             mode_profile,
             execution_profile,
             ensemble_id: ensemble_id.map(|id| id.to_string()),
-            forks: answer.ensemble.map(forks_json).unwrap_or_default(),
+            forks: answer
+                .ensemble
+                .map(|ensemble| forks_json(ensemble, checkable))
+                .unwrap_or_default(),
             authorization: authorization_json(
                 answer.consent_ref,
                 resource.map(|resource| &resource.claim),
             ),
-            replay_claim: replay_claim(preview, resource).as_str(),
+            replay_claim: replay_claim(preview, resource, checkable).as_str(),
             counterfactual_claim: answer
                 .ensemble
                 .map(|ensemble| ensemble.view.counterfactual_claim),
@@ -782,19 +910,70 @@ impl Gateway {
 }
 
 /// The `replay_claim`: the ensemble's, weakened when an input or the factual
-/// Timeline of the preview was erased.
+/// Timeline of the preview was erased, or this server cannot check it.
 fn replay_claim(
     preview: &DecisionPreviewV1,
     resource: Option<&CounterfactualResourceV1>,
+    checkable: bool,
 ) -> RequestedClaimV1 {
-    let degraded = matches!(preview.state, DecisionPreviewStateV1::Degraded { .. })
-        || preview.actions.last_action == LastSimulatedActionV1::Deleted;
-    let own = if degraded {
+    let own = if erased(preview) {
         RequestedClaimV1::UnverifiableArtifactsMissing
     } else {
         RequestedClaimV1::Exact
     };
-    weakest(std::iter::once(own).chain(resource.map(|resource| resource.replay_claim)))
+    weakest(
+        [own, server_claim(checkable)]
+            .into_iter()
+            .chain(resource.map(|resource| resource.replay_claim)),
+    )
+}
+
+/// Assemble what `finish` gives of a read Fork, off the store worker.
+fn finished<T>(
+    run: &ForkRunV1,
+    reader: ReaderStateV1,
+    finish: fn(ReaderStateV1, &ForkEvidenceHostV1<'_>) -> Result<T, CounterfactualEvidenceErrorV1>,
+) -> Result<T, EvidenceErrorV1> {
+    let host = ForkEvidenceHostV1 {
+        registry: &run.registry,
+        plugin_composition_digest: run.checked.installed.bindings.plugin_composition_digest,
+        values: &run.values,
+    };
+    finish(reader, &host).map_err(fork_failure)
+}
+
+/// The `mode_profile` and `execution_profile` members: the ensemble's
+/// binding, else the preview's, installed only while this server can check
+/// what it lists.
+fn profiles_json(
+    preview: &DecisionPreviewV1,
+    resource: Option<&CounterfactualResourceV1>,
+    checkable: bool,
+) -> (Value, Value) {
+    let (mode, profile_id, digest) = resource.map_or_else(
+        || {
+            let mode = &preview.mode_profile;
+            (
+                mode_json(mode.profile, mode.digest, mode.binding_epoch.get()),
+                &preview.claim.request.profile_id,
+                preview.claim.profile_digest,
+            )
+        },
+        |resource| {
+            let mode = &resource.mode_profile;
+            (
+                mode_json(mode.profile, mode.digest, mode.binding_epoch.get()),
+                &resource.claim.profile_id,
+                resource.claim.profile_digest,
+            )
+        },
+    );
+    let execution = if checkable {
+        installed_json(profile_id, digest)
+    } else {
+        json!({"profile_kind": "epf1", "state": "unavailable", "reason": "not-installed"})
+    };
+    (mode, execution)
 }
 
 /// `body` with the page's knowledge from entry `start`, then as many reactions

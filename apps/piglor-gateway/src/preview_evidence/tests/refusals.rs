@@ -1,21 +1,32 @@
 //! Each refusal of the route.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use axum::{body::Body, http::Request, http::StatusCode, Router};
-use pos_core::{EventId, GatewayRevisionKindV1, TimelineId};
+use pos_core::{
+    EntityId, ErasureRecoveryLimitsV1, EventId, GatewayRevisionKindV1, PrincipalRefV1, TimelineId,
+};
+use pos_runtime::{ErasureExecutionHostV1, PreviewRevisionRefV1};
+use pos_store::StoreConfig;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 use ulid::Ulid;
 
-use super::lab::{
-    fork_timeline, lab, on_host, read_on, refusal_on, refused, without, LabV1, PlanV1, TestResult,
+use super::{
+    super::ChunkGateV1,
+    lab::{
+        app_of, fork_timeline, lab, list, on_host, read_on, refusal_on, refused, without, LabV1,
+        PlanV1, TestResult,
+    },
 };
 use crate::{
     decision_preview::tests::{permit, send, OTHER_ACTOR},
-    executor::decision_preview::tests::{erase, interrupted},
+    executor::decision_preview::tests::{actor, erase, interrupted, seeded, PRINCIPAL},
+    host_timelines::actor_results_root,
+    local_principal::{local_gateway, provision_on_host, LocalPrincipalProvisionV1},
+    mode_profile::{test_attach_host, test_bound_host, GatewayModeProfileIdV1},
     operation::ACTOR_ENTITY_HEADER,
-    GatewayOperationV1,
+    Gateway, GatewayOperationV1,
 };
 
 /// A lab whose Forks never run.
@@ -58,6 +69,18 @@ async fn a_request_that_names_no_evidence_is_refused() -> TestResult {
         format!("{alone}?knowledge_cursor=x"),
         format!("{uri}&cursor=x"),
         format!("{uri}&knowledge_cursor={reaction_cursor}"),
+        format!("{alone}?&"),
+        format!("{uri}&"),
+        format!("{uri}&&knowledge_cursor=x"),
+        // A Fork ordinal and a `Seq` no ensemble has.
+        format!(
+            "{uri}&cursor=er1.{}.{}.{zeros}.0.16.1",
+            lab.preview_id, lab.ensemble_id
+        ),
+        format!(
+            "{uri}&cursor=er1.{}.{}.{zeros}.0.0.0",
+            lab.preview_id, lab.ensemble_id
+        ),
     ];
     for request in malformed {
         assert_eq!(
@@ -144,6 +167,45 @@ async fn a_preview_without_a_result_is_not_ready() -> TestResult {
         degraded["claims"]["replay_claim"],
         "unverifiable-artifacts-missing"
     );
+    assert_eq!(degraded["availability"]["withheld"], deleted_reactions());
+    drop(lab);
+    Ok(())
+}
+
+/// What an answer without an ensemble withholds once an input is erased.
+fn deleted_reactions() -> Value {
+    json!([{"member": "/reactions", "reason": "deleted"}])
+}
+
+/// Erase the revision `reference` of `kind` on the lab's host.
+async fn erased(
+    lab: &LabV1,
+    kind: GatewayRevisionKindV1,
+    reference: PreviewRevisionRefV1,
+) -> TestResult {
+    on_host(&lab.gateway, move |host| {
+        erase(host, kind, &reference).map_err(|error| error.to_string())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn an_erased_option_spec_weakens_the_claim_with_and_without_an_ensemble() -> TestResult {
+    let lab = lab(PlanV1::default()).await?;
+    let option_spec = lab.request.option_spec.clone();
+    erased(&lab, GatewayRevisionKindV1::OptionSpec, option_spec).await?;
+    let alone = lab.read(&lab.alone()).await?;
+    let forks = lab.read(&lab.uri()).await?;
+    for answer in [&alone, &forks] {
+        assert_eq!(
+            answer["claims"]["replay_claim"],
+            "unverifiable-artifacts-missing"
+        );
+    }
+    assert_eq!(alone["availability"]["withheld"], deleted_reactions());
+    // The Forks' own records are whole, so they are still listed.
+    assert_eq!(forks["availability"]["withheld"], json!([]));
+    assert_eq!(list(&forks["reactions"]).len(), 60);
     drop(lab);
     Ok(())
 }
@@ -180,6 +242,11 @@ async fn without_an_event_read_grant_the_forks_events_are_withheld() -> TestResu
     );
     assert_eq!(answer["reactions"], json!([]));
     assert_eq!(answer["knowledge"], json!([]));
+    // No Fork is read, so a read limit no Fork meets refuses nothing.
+    let narrow = lab.changed(|gateway| {
+        gateway.counterfactual.evidence.declared_input_limit = 1;
+    });
+    read_on(&narrow, &lab.uri()).await?;
     drop(lab);
     Ok(())
 }
@@ -227,6 +294,170 @@ async fn a_read_over_a_limit_is_refused() -> TestResult {
         assert_eq!(retryable, json!(true), "{request}");
     }
     drop(lab);
+    Ok(())
+}
+
+/// Revoke the consent `consent_ref` of the lab's actor.
+async fn revoke(lab: &LabV1, consent_ref: &Value) -> TestResult<StatusCode> {
+    let revocation = json!({"consent_ref": consent_ref});
+    let (status, _) = send(
+        &lab.app,
+        "POST",
+        "/v1/me/consent-revocations",
+        Some("revoke"),
+        Some(&revocation),
+    )
+    .await?;
+    Ok(status)
+}
+
+fn consent_refused(code: &str) -> (StatusCode, Value, Value) {
+    refused(StatusCode::FORBIDDEN, code, false)
+}
+
+#[tokio::test]
+async fn a_consent_the_principal_does_not_hold_is_invalid() -> TestResult {
+    let lab = unrun(super::lab::OPERATIONS.to_vec()).await?;
+    let request = lab.request.clone();
+    let unheld = EntityId::new();
+    let preview = on_host(&lab.gateway, move |host| {
+        interrupted(host, &request, "unheld", unheld, None)
+    })
+    .await?;
+    let uri = format!("/v1/decision-previews/{preview}/evidence");
+    assert_eq!(
+        refusal_on(&lab.app, &uri).await?,
+        consent_refused("consent-invalid")
+    );
+    drop(lab);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_revoked_ensemble_consent_refuses_only_the_ensemble_read() -> TestResult {
+    let lab = lab(PlanV1 {
+        split_consent: true,
+        ..PlanV1::default()
+    })
+    .await?;
+    let answer = lab.read(&lab.uri()).await?;
+    let preview = json!(lab.consent.to_string());
+    let ensemble = list(&answer["authorization"][1]["consent_refs"])
+        .iter()
+        .find(|consent| **consent != preview)
+        .ok_or("the ensemble has a consent of its own")?;
+    assert_eq!(revoke(&lab, ensemble).await?, StatusCode::CREATED);
+    lab.read(&lab.alone()).await?;
+    assert_eq!(
+        refusal_on(&lab.app, &lab.uri()).await?,
+        consent_refused("revoked")
+    );
+    drop(lab);
+    Ok(())
+}
+
+/// Revoke the lab's consent while a read waits after its first chunk at
+/// `gate`, and then let it go on. The revocation commits there only because
+/// the read holds no authority fence.
+async fn revoke_at_chunk(lab: &LabV1, gate: &ChunkGateV1) -> TestResult<StatusCode> {
+    gate.read.acquire().await?.forget();
+    let status = revoke(lab, &json!(lab.consent.to_string())).await;
+    gate.open.add_permits(1);
+    status
+}
+
+#[tokio::test]
+async fn a_consent_revoked_between_two_chunks_refuses_the_read() -> TestResult {
+    let lab = lab(PlanV1::default()).await?;
+    let gate = Arc::new(ChunkGateV1::default());
+    let held = Arc::clone(&gate);
+    let app = lab.changed(|gateway| {
+        gateway.counterfactual.evidence.gate = Some(held);
+        gateway.counterfactual.evidence.budget = Duration::from_mins(1);
+    });
+    let uri = lab.uri();
+    let (read, revoked) = tokio::join!(refusal_on(&app, &uri), revoke_at_chunk(&lab, &gate));
+    assert_eq!(revoked?, StatusCode::CREATED);
+    assert_eq!(read?, consent_refused("revoked"));
+    drop(lab);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_erased_fork_is_gone_even_after_the_consent_is_revoked() -> TestResult {
+    let lab = lab(PlanV1::default()).await?;
+    let consent = json!(lab.consent.to_string());
+    assert_eq!(revoke(&lab, &consent).await?, StatusCode::CREATED);
+    assert_eq!(
+        refusal_on(&lab.app, &lab.uri()).await?,
+        consent_refused("revoked")
+    );
+    freeze(&lab, fork_timeline(&lab, 0)?).await?;
+    assert_eq!(
+        refusal_on(&lab.app, &lab.uri()).await?,
+        refused(StatusCode::GONE, "deleted", false)
+    );
+    drop(lab);
+    Ok(())
+}
+
+#[tokio::test]
+async fn erased_request_content_is_gone_before_any_consent_answer() -> TestResult {
+    let lab = unrun(super::lab::OPERATIONS.to_vec()).await?;
+    let consent = json!(lab.consent.to_string());
+    assert_eq!(revoke(&lab, &consent).await?, StatusCode::CREATED);
+    let root = actor_results_root(actor()?.inner());
+    freeze(&lab, root).await?;
+    assert_eq!(
+        refusal_on(&lab.app, &lab.uri()).await?,
+        refused(StatusCode::GONE, "deleted", false)
+    );
+    drop(lab);
+    Ok(())
+}
+
+/// A Local Gateway over a new in-memory store whose Principal holds no
+/// consent.
+///
+/// A Gateway that holds consents can't be built over one: the owner's grants
+/// are written to the store by its path, and only a file store has one.
+fn memory_gateway() -> TestResult<Gateway> {
+    let mut host = ErasureExecutionHostV1::open_verified_empty(
+        StoreConfig::Memory,
+        ErasureRecoveryLimitsV1::compiled_maximum(),
+    )?;
+    let binding = test_bound_host(&mut host, GatewayModeProfileIdV1::Local);
+    let provisioned = LocalPrincipalProvisionV1::try_new(
+        &PrincipalRefV1::try_new(PRINCIPAL, "local")?,
+        [actor()?],
+        [GatewayOperationV1::READ_PREVIEW_EVIDENCE],
+    )?;
+    provision_on_host(&mut host, &provisioned)?;
+    Ok(local_gateway(
+        test_attach_host(host, &binding),
+        None,
+        &binding,
+    )?)
+}
+
+#[tokio::test]
+async fn over_a_memory_store_the_read_reaches_the_consent_check() -> TestResult {
+    let gateway = memory_gateway()?;
+    let preview = on_host(&gateway, |host| {
+        let consent = EntityId::new();
+        let request = seeded(host, consent)?;
+        interrupted(host, &request, "memory", consent, None)
+    })
+    .await?;
+    let app = app_of(gateway.clone());
+    drop(gateway);
+    let uri = format!("/v1/decision-previews/{preview}/evidence");
+    assert_eq!(
+        refusal_on(&app, &uri).await?,
+        consent_refused("consent-invalid")
+    );
+    let unknown = format!("/v1/decision-previews/{}/evidence", EventId::new());
+    assert_eq!(refusal_on(&app, &unknown).await?, not_found());
     Ok(())
 }
 

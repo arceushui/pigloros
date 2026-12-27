@@ -1,0 +1,268 @@
+//! The evidence of the largest society Fork, over the served route: 1,280
+//! Ticks under 1,024 assignments to area A.
+//!
+//! The Gateway runs the first Tick. The later Ticks are written into the store
+//! as the areas would have recorded them, because running them would take far
+//! longer than the read this measures. With `PIGLOROS_MEASURE_EVIDENCE` set,
+//! the read keeps its served budget and prints how long it took; a budget is
+//! met or missed by a release build, so an unmeasured run lifts it.
+
+use std::{
+    io::Write as _,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use pos_core::{
+    factual_artifact_digest, factual_event_schema_id, factual_output_content_digest,
+    CanonicalBytes, EntityId, ErasureContainmentGateV1, EventDraft, EventStore, FactualNodeKeyV1,
+    Hash, Kind, TimelineId, FACTUAL_STEP_SCHEMA_ID_V1,
+};
+use pos_plugin_society::SocietyArea;
+use pos_store::sqlite::SqliteStore;
+use rusqlite::{Connection, Transaction};
+use serde_json::json;
+
+use super::lab::{app_of, fork_timeline, lab, list, read_on, PlanV1, TestResult};
+use crate::Gateway;
+
+/// The Ticks of the largest Fork.
+const WORST_TICKS: u64 = 1_280;
+/// The assignments to area A of the largest Fork.
+const WORST_ASSIGNMENTS: u16 = 1_024;
+/// Set to hold the read to its served budget and print how long it took.
+const MEASURE: &str = "PIGLOROS_MEASURE_EVIDENCE";
+
+/// The columns every later node row copies from the first Tick's outputs.
+struct Template {
+    generation: i64,
+    class: i64,
+    origin: i64,
+    provenance: Vec<u8>,
+}
+
+/// One area as the written Ticks name it: its owner, its last step node and
+/// every output node so far.
+#[derive(Default)]
+struct Area {
+    owner: String,
+    step: Vec<u8>,
+    outputs: Vec<Vec<u8>>,
+}
+
+/// The nodes the first Tick of `fork` recorded.
+struct Chain {
+    fork: TimelineId,
+    template: Template,
+    areas: [Area; 3],
+    /// The nodes of the assignments, which area A names in every Tick.
+    roots: Vec<Vec<u8>>,
+}
+
+/// The first Tick of `fork` as `store` recorded it. Area A's first output
+/// names every assignment and its own step.
+fn first_tick(store: &Connection, fork: TimelineId) -> TestResult<Chain> {
+    let mut template = None;
+    let mut areas = <[Area; 3]>::default();
+    let mut roots = Vec::new();
+    let mut statement = store.prepare(
+        "SELECT generation, scheduler_position, owner_id, output_ordinal, artifact_digest,
+                class, origin, input_digests, provenance_digest
+         FROM counterfactual_dependency_nodes
+         WHERE timeline_id = ?1 AND tick = 1 AND scheduler_position > 0
+         ORDER BY scheduler_position, output_ordinal",
+    )?;
+    let mut rows = statement.query([fork.to_string()])?;
+    while let Some(row) = rows.next()? {
+        let position: i64 = row.get(1)?;
+        let index = usize::try_from(position - 1)?;
+        let area = areas.get_mut(index).ok_or("a fourth area")?;
+        area.owner = row.get(2)?;
+        let ordinal: i64 = row.get(3)?;
+        let digest: Vec<u8> = row.get(4)?;
+        if ordinal == 0 {
+            area.step = digest;
+            continue;
+        }
+        area.outputs.push(digest);
+        if index == 0 {
+            let inputs: Vec<u8> = row.get(7)?;
+            roots = inputs.chunks_exact(32).map(<[u8]>::to_vec).collect();
+        }
+        template = Some(Template {
+            generation: row.get(0)?,
+            class: row.get(5)?,
+            origin: row.get(6)?,
+            provenance: row.get(8)?,
+        });
+    }
+    roots.retain(|root| *root != areas[0].step);
+    assert_eq!(roots.len(), usize::from(WORST_ASSIGNMENTS));
+    Ok(Chain {
+        fork,
+        template: template.ok_or("the first Tick recorded no output")?,
+        areas,
+        roots,
+    })
+}
+
+/// The Events of one later Tick: one signal per area and the checkpoint.
+fn tick_drafts(society: EntityId, tick: u64) -> [EventDraft; 4] {
+    let draft = |kind: &str| {
+        EventDraft::new(
+            society,
+            Kind::new(kind),
+            CanonicalBytes::from_vec(tick.to_be_bytes().to_vec()),
+        )
+    };
+    [
+        draft(SocietyArea::A.event_type()),
+        draft(SocietyArea::B.event_type()),
+        draft(SocietyArea::C.event_type()),
+        draft("counterfactual.checkpoint"),
+    ]
+}
+
+/// Write one node row of the Fork's generation, which names `inputs`.
+fn insert_node(
+    write: &Transaction<'_>,
+    chain: &Chain,
+    (tick, position, ordinal, schema_id): (u64, usize, u32, u32),
+    digest: Hash,
+    mut inputs: Vec<Vec<u8>>,
+) -> TestResult {
+    inputs.sort_unstable();
+    let template = &chain.template;
+    let mut insert = write.prepare_cached(
+        "INSERT INTO counterfactual_dependency_nodes
+         (timeline_id, generation, tick, scheduler_position, owner_id, output_ordinal,
+          schema_id, artifact_digest, class, origin, input_digests, provenance_digest)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+    )?;
+    insert.execute(rusqlite::params![
+        chain.fork.to_string(),
+        template.generation,
+        i64::try_from(tick)?,
+        i64::try_from(position)?,
+        chain.areas[position - 1].owner,
+        i64::from(ordinal),
+        i64::from(schema_id),
+        digest.as_bytes().as_slice(),
+        template.class,
+        template.origin,
+        inputs.concat(),
+        template.provenance,
+    ])?;
+    Ok(())
+}
+
+/// Write the step and output nodes of the area at `index` in `tick`: A names
+/// every assignment, B and C every earlier output of their neighbour.
+fn write_area(
+    write: &Transaction<'_>,
+    chain: &mut Chain,
+    tick: u64,
+    index: usize,
+    draft: &EventDraft,
+) -> TestResult {
+    let position = index + 1;
+    let fork = chain.fork;
+    let owner = chain.areas[index].owner.clone();
+    let node = |ordinal, schema_id| {
+        let key = FactualNodeKeyV1 {
+            tick,
+            scheduler_position: u32::try_from(position).unwrap_or(u32::MAX),
+            owner: &owner,
+            output_ordinal: ordinal,
+            schema_id,
+        };
+        factual_artifact_digest(fork, key, factual_output_content_digest(draft))
+    };
+    let step = node(0, FACTUAL_STEP_SCHEMA_ID_V1);
+    let schema_id = factual_event_schema_id(draft.event_type.as_str());
+    let output = node(1, schema_id);
+    let mut inputs = index.checked_sub(1).map_or_else(
+        || chain.roots.clone(),
+        |from| chain.areas[from].outputs.clone(),
+    );
+    inputs.push(step.as_bytes().to_vec());
+    let previous = vec![chain.areas[index].step.clone()];
+    let at = (tick, position, 0, FACTUAL_STEP_SCHEMA_ID_V1);
+    insert_node(write, chain, at, step, previous)?;
+    insert_node(write, chain, (tick, position, 1, schema_id), output, inputs)?;
+    let area = &mut chain.areas[index];
+    area.step = step.as_bytes().to_vec();
+    area.outputs.push(output.as_bytes().to_vec());
+    Ok(())
+}
+
+/// Record Ticks 2 to [`WORST_TICKS`] of `fork` in the store at `path`.
+fn extend_to_the_worst_case(path: &str, fork: TimelineId, society: EntityId) -> TestResult {
+    let drafts: Vec<EventDraft> = (2..=WORST_TICKS)
+        .flat_map(|tick| tick_drafts(society, tick))
+        .collect();
+    let mut events = SqliteStore::open(path)?;
+    events.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    events.append(fork, &drafts)?;
+    drop(events);
+
+    let mut store = Connection::open(path)?;
+    let mut chain = first_tick(&store, fork)?;
+    let write = store.transaction()?;
+    for (tick, drafts) in (2..=WORST_TICKS).zip(drafts.chunks_exact(4)) {
+        // C first, so B's outputs are still those of earlier Ticks, and
+        // likewise B before A.
+        for index in [2, 1, 0] {
+            write_area(&write, &mut chain, tick, index, &drafts[index])?;
+        }
+    }
+    write.commit()?;
+    Ok(())
+}
+
+/// The evidence path of a lab whose first Fork is the largest one, and a
+/// Gateway opened on its store.
+async fn largest_fork() -> TestResult<(String, (tempfile::TempDir, Gateway))> {
+    let lab = lab(PlanV1 {
+        run: Some(1),
+        horizon: 1,
+        assignments: WORST_ASSIGNMENTS,
+        ..PlanV1::default()
+    })
+    .await?;
+    let fork = fork_timeline(&lab, 0)?;
+    extend_to_the_worst_case(&lab.path()?, fork, lab.society)?;
+    let uri = lab.uri();
+    Ok((uri, lab.reopened().await?))
+}
+
+#[tokio::test]
+async fn the_largest_fork_is_read_over_the_route() -> TestResult {
+    let (uri, (_directory, mut gateway)) = largest_fork().await?;
+    let measuring = std::env::var_os(MEASURE).is_some();
+    if !measuring {
+        gateway.counterfactual.evidence.budget = Duration::from_mins(2);
+    }
+    let app = app_of(gateway);
+
+    let started = Instant::now();
+    let answer = read_on(&app, &uri).await?;
+    let elapsed = started.elapsed();
+    if measuring {
+        writeln!(
+            std::io::stderr(),
+            "evidence of the largest Fork over the route: {elapsed:?}, within a budget of 5 s"
+        )?;
+    }
+
+    assert_eq!(answer["claims"]["replay_claim"], "exact");
+    assert_eq!(answer["availability"]["withheld"], json!([]));
+    let first = &list(&answer["reactions"])[0];
+    assert_eq!(first["tick"], 1);
+    assert_eq!(first["inputs_total"], WORST_ASSIGNMENTS);
+    assert_eq!(list(&first["inputs"]).len(), 16);
+    assert!(answer["next_cursor"].is_string());
+    let knowledge = list(&answer["knowledge"]);
+    assert_eq!(knowledge[0]["changes_total"], WORST_ASSIGNMENTS);
+    Ok(())
+}

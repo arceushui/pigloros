@@ -1,8 +1,13 @@
 //! The mappings, cursors, digests and page sizes on their own values.
 
-use pos_core::{ConsentAuthorityErrorV1, CounterfactualStoreErrorV1, ErasureHostErrorV1, EventId};
+use pos_core::{
+    ConsentAuthorityErrorV1, CounterfactualStoreErrorV1, EntityId, ErasureHostErrorV1, EventId,
+    Kind, Seq, TimelineId,
+};
+use pos_plugin_society::SocietyArea;
 use pos_runtime::counterfactual::{
-    evidence::CounterfactualEvidenceErrorV1, suffix::CounterfactualSuffixErrorV1,
+    evidence::{CounterfactualEvidenceErrorV1, EvidenceKnowledgeV1, EvidenceReactionV1},
+    suffix::CounterfactualSuffixErrorV1,
 };
 use serde_json::json;
 use ulid::Ulid;
@@ -15,7 +20,7 @@ use super::super::{
     fork_failure, lending_failure,
     provenance::{evidence_digest, generations_digest, ForkLineV1},
     rebuild_failure,
-    render::{hex, page_of},
+    render::{hex, knowledge_json, page_of, reaction_json},
     values_failure, EvidenceErrorV1,
 };
 use crate::{
@@ -109,18 +114,27 @@ fn a_read_is_stale_once_a_pin_changes() {
     assert_eq!(redacted.as_deref(), Some("redacted"));
 }
 
-#[test]
-fn a_cursor_belongs_to_its_kind_preview_and_ensemble() {
-    let bound = BoundV1 {
+fn bound() -> BoundV1 {
+    BoundV1 {
         preview_id: EventId::new(),
         ensemble_id: Ulid::generate(),
-    };
+    }
+}
+
+/// The digest a cursor pins the Fork generations with.
+fn digest() -> String {
+    "a".repeat(64)
+}
+
+#[test]
+fn a_cursor_belongs_to_its_kind_preview_and_ensemble() {
+    let bound = bound();
     let last = ReactionPositionV1 { fork: 1, seq: 7 };
-    let reaction = after_reaction(bound, &pins("a", 3), last);
+    let reaction = after_reaction(bound, &pins(&digest(), 3), last);
     let parsed = reaction_cursor(&reaction, bound);
     let parsed = parsed.map(|cursor| (cursor.pins, cursor.start));
-    assert_eq!(parsed, Some((pins("a", 3), last)));
-    let entry = from_entry(bound, &pins("a", 3), 5);
+    assert_eq!(parsed, Some((pins(&digest(), 3), last)));
+    let entry = from_entry(bound, &pins(&digest(), 3), 5);
     let parsed = knowledge_cursor(&entry, bound).map(|cursor| cursor.start);
     assert_eq!(parsed, Some(5));
 
@@ -136,17 +150,105 @@ fn a_cursor_belongs_to_its_kind_preview_and_ensemble() {
         ..bound
     };
     assert!(knowledge_cursor(&entry, other_ensemble).is_none());
+}
 
-    let head = format!("er1.{}.{}.a", bound.preview_id, bound.ensemble_id);
-    for tail in ["", ".x.1.1", ".3.x.1", ".3.1", ".3.256.1", ".3.1.1.1"] {
-        let text = format!("{head}{tail}");
+/// Each number of a cursor has one form and the bound of what it counts.
+#[test]
+fn a_cursor_out_of_its_bounds_is_not_one() {
+    let bound = bound();
+    let head = format!("er1.{}.{}", bound.preview_id, bound.ensemble_id);
+    let pinned = format!("{head}.{}", digest());
+    let reaction = |tail: &str| reaction_cursor(&format!("{pinned}{tail}"), bound).is_some();
+    for tail in [".3.15.1", ".0.0.9007199254740991", ".9007199254740991.0.1"] {
+        assert!(reaction(tail), "{tail}");
+    }
+    for tail in [
+        "",
+        ".3",
+        ".x.1.1",
+        ".3.x.1",
+        ".3.1",
+        ".3.16.1",
+        ".3.256.1",
+        ".3.1.1.1",
+        ".3.1.0",
+        ".3.1.9007199254740992",
+        ".9007199254740992.1.1",
+        ".03.1.1",
+        ".3.01.1",
+        ".3.1.+1",
+    ] {
+        assert!(!reaction(tail), "{tail}");
+    }
+    let forks = [
+        "a".repeat(63),
+        "a".repeat(65),
+        "A".repeat(64),
+        "g".repeat(64),
+    ];
+    for forks in forks {
+        let text = format!("{head}.{forks}.3.1.1");
         assert!(reaction_cursor(&text, bound).is_none(), "{text}");
     }
-    let head = format!("ek1.{}.{}.a.3", bound.preview_id, bound.ensemble_id);
-    for tail in ["", ".x", ".1.1"] {
-        let text = format!("{head}{tail}");
-        assert!(knowledge_cursor(&text, bound).is_none(), "{text}");
+    let head = format!("ek1.{}.{}", bound.preview_id, bound.ensemble_id);
+    let pinned = format!("{head}.{}.3", digest());
+    let knowledge = |tail: &str| knowledge_cursor(&format!("{pinned}{tail}"), bound).is_some();
+    assert!(knowledge(".1"));
+    assert!(knowledge(".9007199254740991"));
+    for tail in ["", ".x", ".0", ".01", ".9007199254740992", ".1.1"] {
+        assert!(!knowledge(tail), "{tail}");
     }
+}
+
+fn reaction(producer: Option<&str>) -> EvidenceReactionV1 {
+    EvidenceReactionV1 {
+        seq: Seq::from_u64(1),
+        tick: 1,
+        event_id: EventId::new(),
+        entity_id: EntityId::new(),
+        event_type: Kind::new("society.signal.area_a"),
+        producer: producer.map(str::to_owned),
+        inputs_total: 0,
+        inputs: Vec::new(),
+    }
+}
+
+/// The kind follows the recording Driver, whatever the Event type is.
+#[test]
+fn a_reaction_is_a_society_signal_unless_another_driver_recorded_it() {
+    let timeline = TimelineId::from_ulid(Ulid::generate());
+    let kind = |producer| reaction_json(0, timeline, &reaction(producer))["kind"].clone();
+    assert_eq!(kind(Some(SocietyArea::A.plugin_name())), "society-signal");
+    assert_eq!(kind(None), "society-signal");
+    assert_eq!(kind(Some("another-plugin")), "agent-reaction");
+}
+
+fn knowing(writes: usize, reads: usize) -> EvidenceKnowledgeV1 {
+    let kinds = |count: usize| -> Vec<Kind> {
+        (0..count)
+            .map(|index| Kind::new(format!("probe.{index}")))
+            .collect()
+    };
+    EvidenceKnowledgeV1 {
+        plugin_id: "probe".to_owned(),
+        writes: kinds(writes),
+        reads: kinds(reads),
+        from_seq: None,
+        through_seq: None,
+        changes_total: 0,
+        changes: Vec::new(),
+    }
+}
+
+#[test]
+fn knowledge_that_names_more_than_32_event_types_is_not_listed() {
+    let listed = |writes, reads| {
+        let mut entries = [knowing(1, 1), knowing(writes, reads)];
+        knowledge_json(0, "entity", &mut entries).map(|entries| entries.len())
+    };
+    assert_eq!(listed(32, 32), Some(2));
+    assert_eq!(listed(33, 1), None);
+    assert_eq!(listed(1, 33), None);
 }
 
 #[test]
