@@ -85,6 +85,7 @@ pub mod erasure_budget_rows;
 
 pub mod community;
 pub mod composition_fallback_registry;
+mod consent_grant_append;
 #[cfg(any(test, feature = "test-support"))]
 pub mod consent_seed;
 

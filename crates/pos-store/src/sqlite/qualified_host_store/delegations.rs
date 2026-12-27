@@ -393,3 +393,16 @@ delegate! {
         exclusive append_counterfactual_tick_with_dependencies(fork: TimelineId, expected: &CounterfactualBasisV1, drafts: &PipelineDraftBatchV1, record: &TickDependencyRecordV1) -> Result<CounterfactualTickOutcomeV1, CounterfactualStoreErrorV1>;
     }
 }
+
+impl pos_core::ConsentGrantAppendPortV1 for QualifiedHostStoreV1 {
+    fn append_consent_grant(
+        &mut self,
+        _grant: &pos_core::ConsentGrantAppendV1<'_>,
+        _build: &mut pos_core::ConsentGrantBuildV1<'_>,
+        _sign: &mut pos_core::ConsentGrantSignV1<'_>,
+    ) -> Result<Event, CoreError> {
+        Err(CoreError::Storage(
+            "an owner signing store takes no consent grant here".to_owned(),
+        ))
+    }
+}

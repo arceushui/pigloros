@@ -350,6 +350,25 @@ pub(crate) fn row_of(
     })
 }
 
+/// Whether the person key of `person` at `epoch` has an active row and an
+/// active registry record.
+pub(crate) fn has_active_person_key(
+    records: &impl ResidentRecordsV1,
+    registry: &KeyRegistryStateV1,
+    person: EntityId,
+    epoch: u64,
+) -> Outcome<bool> {
+    owner(person).and_then(|owner| {
+        let identity = KeyIdentityV1::new(owner, ROLE, epoch);
+        let registered = matches!(
+            record(registry, identity),
+            Some((ResidentPersonRecordStateV1::Active, _))
+        );
+        row_of(records, identity)
+            .map(|row| registered && row.is_some_and(|row| row.state == ResidentKeyStateV1::Active))
+    })
+}
+
 /// Refuses a change of the record alone for a person key that has a row.
 pub(crate) fn ensure_no_row(
     records: &impl ResidentRecordsV1,

@@ -41,6 +41,7 @@ mod community_quarantine_public;
 mod composition_fallback_registry_memory_public;
 mod composition_fallback_registry_sqlite_public;
 #[cfg(feature = "test-support")]
+mod consent_grant_append;
 mod counterfactual_dependency_memory_prefix_public;
 mod counterfactual_dependency_memory_public;
 #[cfg(feature = "test-support")]

@@ -23,6 +23,7 @@ pub mod community_lifecycle;
 pub mod composition_fallback;
 pub mod consent;
 pub mod consent_authority;
+pub mod consent_grant_append;
 pub mod consent_policy;
 pub mod counterfactual_dependency;
 pub mod counterfactual_store;
@@ -427,6 +428,9 @@ pub use consent::{
 pub use consent_authority::{
     ConsentAuthorityErrorV1, ConsentAuthorityOriginV1, ConsentAuthorityStateV1,
     ConsentLeaseGenerationV1, ConsentPermanentRefusalV1, ConsentQuarantineCauseV1,
+};
+pub use consent_grant_append::{
+    ConsentGrantAppendPortV1, ConsentGrantAppendV1, ConsentGrantBuildV1, ConsentGrantSignV1,
 };
 pub use consent_policy::ConsentGrantPolicyV1;
 pub use counterfactual_dependency::{

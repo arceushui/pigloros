@@ -125,6 +125,7 @@ use crate::{
 #[cfg(target_os = "linux")]
 mod community_artifacts;
 mod composition_fallback_registry;
+mod consent_grant_append;
 mod counterfactual_store;
 #[cfg(target_os = "linux")]
 mod erasure_budget;
