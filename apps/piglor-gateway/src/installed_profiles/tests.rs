@@ -306,7 +306,7 @@ fn answer(
     now: SystemTime,
 ) -> Option<([u8; 32], bool)> {
     port.installed_at(profile_id, now)
-        .map(|(_, digest, live, _)| (digest, live))
+        .map(|(_, digest, live, ..)| (digest, live))
 }
 
 fn at(seconds: u64) -> SystemTime {
@@ -745,8 +745,15 @@ struct LiveRefused;
 
 impl InstalledProfilesV1 for LiveRefused {
     fn installed_epf1(&self, profile_id: &str) -> Option<InstalledEpf1V1> {
-        seam_snapshot()
-            .map(|snapshot| (profile_id.to_owned(), SEAM_PROFILE_DIGEST, false, snapshot))
+        seam_snapshot().map(|snapshot| {
+            (
+                profile_id.to_owned(),
+                SEAM_PROFILE_DIGEST,
+                false,
+                snapshot,
+                None,
+            )
+        })
     }
 }
 

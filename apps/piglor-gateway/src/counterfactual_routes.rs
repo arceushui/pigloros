@@ -10,17 +10,18 @@
 
 use std::{sync::Arc, time::Instant};
 
+use pos_conformance::counterfactual::plan::PlanTrustPolicyRefV1;
 use pos_core::{
-    AuthorityErrorV1, AuthorizationOutcomeV1, ConsentEvidenceV1, CoreError, EntityId,
-    ErasureHostErrorV1, EventId, Seq, TimelineId,
+    factual_classification_bundle_digest, AuthorityErrorV1, AuthorizationOutcomeV1,
+    ConsentEvidenceV1, CoreError, EntityId, ErasureHostErrorV1, EventId, Seq, TimelineId,
 };
-use pos_runtime::ErasureExecutionHostV1;
+use pos_runtime::{counterfactual::request_plan::PlanBindingsV1, ErasureExecutionHostV1};
 use ulid::Ulid;
 
 use crate::{
     authorization::{GatewayAuthorizationDecision, GatewayConsentsV1, PendingAuthorityDenial},
     counterfactual_service::CounterfactualStateV1,
-    decision_preview::DecisionPreviewErrorV1,
+    decision_preview::{DecisionPreviewErrorV1, InstalledEpf1V1},
     executor::counterfactual::{
         admission::{
             admit_request, commit_admitted, preview_digest, AdmissionErrorV1, AdmissionV1,
@@ -47,10 +48,11 @@ mod render;
 // Public so a router outside this module can register the handlers.
 pub mod route;
 
-/// What the host has installed for new counterfactual requests.
+/// What the host composition has installed for new counterfactual requests.
 ///
-/// The release composition installs nothing, so every fresh request is
-/// `409 incompatible-profile`.
+/// It gives what the Plugin composition fixes; the profile gate replaces what
+/// the installed EPF1 fixes. The release composition installs nothing, so
+/// every fresh request is `409 incompatible-profile`.
 pub(crate) trait AdmissionInputsPortV1: Send + Sync {
     /// The installed inputs of the profile `profile_id`, if any.
     fn installed(&self, profile_id: &str) -> Option<InstalledAdmissionV1>;
@@ -63,6 +65,36 @@ impl AdmissionInputsPortV1 for NoAdmissionInputsV1 {
     fn installed(&self, _profile_id: &str) -> Option<InstalledAdmissionV1> {
         None
     }
+}
+
+/// `inputs` with every value the profile gate's one read fixes.
+///
+/// Those are the EPF1's plan values, its raw digest and the trust policy the
+/// read saw. `None` for a row without plan values, which no Fork is served
+/// under, and for a classification bundle other than the Gateway's own.
+fn bound_to_gate(
+    inputs: InstalledAdmissionV1,
+    (_, profile_digest, _, snapshot, values): InstalledEpf1V1,
+) -> Option<InstalledAdmissionV1> {
+    let bundle = *factual_classification_bundle_digest().as_bytes();
+    let values = values.filter(|values| values.classification_bundle_digest == bundle)?;
+    PlanTrustPolicyRefV1::from_trust_policy_snapshot_v1(&snapshot)
+        .ok()
+        .map(|trust_policy| InstalledAdmissionV1 {
+            bindings: PlanBindingsV1 {
+                classification_bundle_digest: values.classification_bundle_digest,
+                unknown_edge_policy: values.unknown_edge_policy,
+                execution_profile: values.execution_profile,
+                trust_policy,
+                scheduler_digest: values.scheduler_digest,
+                numeric_profile_digest: values.numeric_profile_digest,
+                budget_digest: values.budget_digest,
+                failure_policy_digest: values.failure_policy_digest,
+                ..inputs.bindings
+            },
+            profile_digest,
+            ..inputs
+        })
 }
 
 /// Why a counterfactual operation was not answered with its resource.
@@ -389,7 +421,9 @@ impl Gateway {
     /// erasure composition, the claim of the key, then either the exact retry
     /// or the profile gate, the preview and Intervention checks, the consent
     /// decision and the commit. The permit is held until the last store command
-    /// settles.
+    /// settles. The profile gate passes a request only with an active
+    /// registration, a composed World catalogue and an installed EPF1 of the
+    /// mode's deterministic profile; an exact retry never asks it.
     ///
     /// # Errors
     /// The [`CounterfactualErrorV1`] of the first step that fails.
@@ -453,7 +487,7 @@ impl Gateway {
             })
             .await?;
         drop(permit);
-        let installed = self.still_installed(&view.resource.claim);
+        let installed = self.still_installed(&view.resource.claim).await;
         Ok(ForkResourceV1 { view, installed })
     }
 
@@ -479,7 +513,7 @@ impl Gateway {
             })
             .await?;
         drop(permit);
-        let installed = self.still_installed(&view.resource.claim);
+        let installed = self.still_installed(&view.resource.claim).await;
         Ok(EnsembleResourceV1 { view, installed })
     }
 
@@ -619,8 +653,8 @@ impl Gateway {
         request: CommitRequestV1,
     ) -> Result<(GatewayOperationPermitV1, CommittedClaimV1), CounterfactualErrorV1> {
         let installed = self
-            .counterfactual
-            .installed(request.profile_id())
+            .gated_admission(request.profile_id().to_owned())
+            .await
             .ok_or(CounterfactualErrorV1::IncompatibleProfile)?;
         let consents = self
             .authorization
@@ -672,6 +706,19 @@ impl Gateway {
             permit
         };
         Ok((permit, committed))
+    }
+
+    /// What a fresh request of `profile_id` is admitted under, or `None` when
+    /// the profile gate refuses it.
+    ///
+    /// Its trust policy is read once, after the checks that need no read.
+    async fn gated_admission(&self, profile_id: String) -> Option<InstalledAdmissionV1> {
+        let inputs = self
+            .counterfactual
+            .installed(&profile_id)
+            .filter(|_| self.world_composed())?;
+        let gated = self.gated_profile(profile_id).await?;
+        bound_to_gate(inputs, gated)
     }
 
     /// Commit the request on the store worker, under the host's ceilings.
@@ -775,12 +822,10 @@ impl Gateway {
     }
 
     /// Whether the EPF1 the claim committed under is still installed.
-    fn still_installed(&self, claim: &ClaimRecordV1) -> bool {
-        self.counterfactual
-            .installed(&claim.profile_id)
-            .is_some_and(|installed| {
-                installed.bindings.execution_profile.profile_digest == claim.profile_digest
-            })
+    async fn still_installed(&self, claim: &ClaimRecordV1) -> bool {
+        self.installed_profile(claim.profile_id.clone())
+            .await
+            .is_some_and(|(_, digest, ..)| digest == claim.profile_digest)
     }
 
     /// Run one counterfactual store operation on the store worker.

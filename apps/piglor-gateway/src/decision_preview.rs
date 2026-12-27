@@ -177,11 +177,19 @@ pub(crate) type GateSnapshotV1 = pos_conformance::TrustPolicySnapshotV1;
 #[cfg(not(target_os = "linux"))]
 pub(crate) type GateSnapshotV1 = ();
 
+/// The plan values an installed deterministic EPF1 fixes, and `None` for any
+/// other row.
+#[cfg(target_os = "linux")]
+pub(crate) type GatePlanValuesV1 = Option<crate::installed_profiles::ProfilePlanValuesV1>;
+/// Non-Linux builds derive no plan.
+#[cfg(not(target_os = "linux"))]
+pub(crate) type GatePlanValuesV1 = ();
+
 /// One installed EPF1 as one read of the trust policy admits it.
 ///
 /// The profile ID, the raw EPF1 digest, whether the scope's live tuple passed
-/// the same read, and the snapshot of that read.
-pub(crate) type InstalledEpf1V1 = (String, [u8; 32], bool, GateSnapshotV1);
+/// the same read, the snapshot of that read and the EPF1's plan values.
+pub(crate) type InstalledEpf1V1 = (String, [u8; 32], bool, GateSnapshotV1, GatePlanValuesV1);
 
 /// The installed-profile port of ADR-140 P31.
 ///
@@ -362,7 +370,10 @@ impl Gateway {
         (principal_id, actor): ([u8; 16], EntityId),
         request: PreviewRequestV1,
     ) -> Result<AdmittedPreviewV1, DecisionPreviewErrorV1> {
-        let installed = self.gated_profile(request.profile_id.clone()).await;
+        let installed = self
+            .gated_profile(request.profile_id.clone())
+            .await
+            .map(|(installed_id, digest, ..)| (installed_id, digest));
         let gated = request.clone();
         let (consent_ref, profile_digest) = self
             .preview_command(move |host| admit_inputs(host, actor, &gated, installed))
@@ -387,24 +398,24 @@ impl Gateway {
     /// The installed EPF1 of `profile_id` with an active registration.
     ///
     /// The composition registered its launch entries and the live tuple
-    /// passed the same trust policy read. The check runs on a blocking thread,
-    /// outside the store worker.
-    async fn gated_profile(&self, profile_id: String) -> Option<(String, [u8; 32])> {
-        let installed = self
-            .decision_previews
-            .installed
-            .as_ref()
-            .filter(|_| self.registration_active())
-            .cloned()?;
-        tokio::task::spawn_blocking(move || {
-            installed
-                .installed_epf1(&profile_id)
-                .filter(|(_, _, live_passed, _)| *live_passed)
-                .map(|(installed_id, digest, _, _)| (installed_id, digest))
-        })
-        .await
-        .ok()
-        .flatten()
+    /// passed the same trust policy read.
+    pub(crate) async fn gated_profile(&self, profile_id: String) -> Option<InstalledEpf1V1> {
+        if !self.registration_active() {
+            return None;
+        }
+        self.installed_profile(profile_id)
+            .await
+            .filter(|(_, _, live_passed, ..)| *live_passed)
+    }
+
+    /// The installed EPF1 of `profile_id` in one read of the trust policy, on
+    /// a blocking thread outside the store worker.
+    pub(crate) async fn installed_profile(&self, profile_id: String) -> Option<InstalledEpf1V1> {
+        let installed = self.decision_previews.installed.clone()?;
+        tokio::task::spawn_blocking(move || installed.installed_epf1(&profile_id))
+            .await
+            .ok()
+            .flatten()
     }
 
     /// The commit command of step 12, or the finish of step 6.2.
@@ -473,7 +484,7 @@ impl Gateway {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub mod test_seam {
-    use super::{GateSnapshotV1, InstalledEpf1V1, InstalledProfilesV1};
+    use super::{GatePlanValuesV1, GateSnapshotV1, InstalledEpf1V1, InstalledProfilesV1};
 
     /// The Draft trust policy, as the seam's snapshot.
     #[cfg(target_os = "linux")]
@@ -507,6 +518,7 @@ pub mod test_seam {
                         SEAM_PROFILE_DIGEST,
                         true,
                         snapshot,
+                        GatePlanValuesV1::default(),
                     )
                 })
         }

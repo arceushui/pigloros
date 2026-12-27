@@ -933,6 +933,7 @@ fn admitted(
             bindings: installed_bindings([0; 32]),
             room: claim_record().scenario_room,
             mode_profile_digest: [0x4c; 32],
+            profile_digest: [0x44; 32],
             schema_ids: Vec::new(),
         },
         room_consent: entity_of(room),

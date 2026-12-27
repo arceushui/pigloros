@@ -512,7 +512,7 @@ fn claim_record(
         parent_cut: request.parent_cut().clone(),
         horizon_ticks: request.horizon_ticks(),
         profile_id: request.profile_id().to_owned(),
-        profile_digest: inputs.bindings.execution_profile.profile_digest,
+        profile_digest: inputs.profile_digest,
         trust_policy_digest: inputs.bindings.trust_policy.snapshot_digest,
         consent_refs: requester.consent_refs.clone(),
         member_count: request.member_count(),
