@@ -33,7 +33,7 @@ use crate::{
     },
     operation::ACTOR_ENTITY_HEADER,
     router,
-    simulated_action::NoInstalledActionCatalogueV1,
+    simulated_action::ReleaseActionCatalogueV1,
     AppState, GatewayOperationV1, LedgerWriteMode,
 };
 
@@ -439,7 +439,8 @@ async fn sqlite_gateway(directory: &tempfile::TempDir) -> TestResult<Gateway> {
         fork_permitted: true,
     };
     let catalogue = (
-        &NoInstalledActionCatalogueV1 as &dyn crate::simulated_action::InstalledActionCatalogueV1,
+        &ReleaseActionCatalogueV1 { registers: false }
+            as &dyn crate::simulated_action::InstalledActionCatalogueV1,
         &[] as &[pos_core::EntityId],
     );
     let served = served_granting(directory, &OPERATIONS, catalogue, None, grant).await?;
@@ -483,7 +484,12 @@ fn memory_gateway(mode: GatewayModeProfileIdV1) -> TestResult<Gateway> {
         None,
     )?;
     provision_on_host(&mut host, &provision)?;
-    Ok(local_gateway(host, None, &mode)?)
+    Ok(local_gateway(
+        host,
+        None,
+        &mode,
+        crate::PositiveRegistrationV1::Refused,
+    )?)
 }
 
 /// Start `gateway` as `serve` does, with or without a Local erasure

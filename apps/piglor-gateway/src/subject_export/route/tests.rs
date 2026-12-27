@@ -224,7 +224,8 @@ async fn served_over(
     prepare(&path);
     let binding = test_binding(GatewayModeProfileIdV1::Local, []);
     let host = test_attach_host(host(kind).must(), &binding);
-    let gateway = local_gateway(host, None, &binding).must();
+    let gateway =
+        local_gateway(host, None, &binding, crate::PositiveRegistrationV1::Refused).must();
     let app = router(AppState {
         gateway: gateway.clone(),
         ledger_view: LedgerView::default(),

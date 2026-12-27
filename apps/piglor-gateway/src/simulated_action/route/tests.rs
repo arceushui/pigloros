@@ -40,7 +40,7 @@ use crate::{
             acting_must, count_attempts, factual_events, preview_must, revoke_consent, stop_served,
             take_all_slots, ACTING, BODY,
         },
-        LastSimulatedActionV1, NoInstalledActionCatalogueV1, MAX_FACTUAL_TIMELINES_PER_PRINCIPAL,
+        LastSimulatedActionV1, ReleaseActionCatalogueV1, MAX_FACTUAL_TIMELINES_PER_PRINCIPAL,
         MAX_SIMULATED_ACTIONS_IN_FLIGHT, MAX_SIMULATED_ACTIONS_PER_MINUTE,
     },
     GatewayOperationV1,
@@ -278,7 +278,12 @@ fn a_last_action_the_read_cannot_show_is_withheld() {
 #[tokio::test]
 async fn the_release_composition_refuses_a_well_formed_action() {
     let directory = directory();
-    let served = ok(served_with(&directory, &ACTING, (&NoInstalledActionCatalogueV1, &[])).await);
+    let served = ok(served_with(
+        &directory,
+        &ACTING,
+        (&ReleaseActionCatalogueV1 { registers: false }, &[]),
+    )
+    .await);
     let answer = act(&served.app, EventId::new(), "a-1", &body_of(1, 1, 0)).await;
     assert_problem(&answer, 409, "incompatible-profile", "release");
     assert_eq!(answer.body["retryable"], false);
@@ -367,7 +372,12 @@ fn grammar_cases() -> Vec<(&'static str, Value, u16, &'static str)> {
 
 /// A Gateway whose release composition refuses every authorized request.
 async fn release_served(directory: &tempfile::TempDir) -> Served {
-    ok(served_with(directory, &[], (&NoInstalledActionCatalogueV1, &[])).await)
+    ok(served_with(
+        directory,
+        &[],
+        (&ReleaseActionCatalogueV1 { registers: false }, &[]),
+    )
+    .await)
 }
 
 #[tokio::test]

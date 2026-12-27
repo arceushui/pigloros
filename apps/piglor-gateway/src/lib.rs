@@ -56,6 +56,9 @@ pub mod installed_profiles;
 #[cfg(not(target_os = "linux"))]
 #[path = "installed_profiles_closed.rs"]
 pub mod installed_profiles;
+// Public so its crate-only items satisfy `unreachable_pub` and
+// `clippy::redundant_pub_crate`, as `host_timelines` above.
+pub mod launch_composition;
 pub mod ledger_config;
 #[cfg(target_os = "linux")]
 pub mod local_erasure_composition;
@@ -123,6 +126,7 @@ pub use authorization::{
     MAX_DENIAL_RECORDS_PER_MINUTE, MAX_DENIAL_RECORDS_PER_PRINCIPAL_PER_MINUTE,
 };
 pub use http::{router, router_for_addr, spectator_router, AppState};
+pub use launch_composition::PositiveRegistrationV1;
 pub use ledger_config::{LedgerConfig, LedgerGateway, LedgerWriteMode};
 pub use operation::{GatewayOperationPermitV1, OperationAuthority, OperationSpecV1};
 #[cfg(test)]
@@ -1529,6 +1533,8 @@ pub struct Gateway {
     consent_history_locks: Arc<ConsentHistoryLocks>,
     pending_consent_cleanup: Arc<tokio::sync::Mutex<Vec<AppendDedupScope>>>,
     action_registry: Arc<PluginRegistry>,
+    /// Whether the launch composition registered into it, or why not.
+    registration: launch_composition::LaunchRegistrationV1,
     authorization: Option<Arc<GatewayAuthorization>>,
     /// Whether protected operations need [`Self::authorization`] (always set
     /// with it), so a composition without its authorizer fails closed.
@@ -1568,6 +1574,9 @@ const GATEWAY_ALLOWED_ACTION_KINDS: [&str; 2] = ["impulse", "target_velocity"];
 
 const GATEWAY_CATALOGUE_VERSION: u32 = 1;
 
+/// The name of the reviewed Gateway action entry.
+const GATEWAY_ACTION_ENTRY: &str = "gateway-world-actions";
+
 struct GatewayActionPlugin {
     id: PluginId,
 }
@@ -1578,7 +1587,7 @@ impl Plugin for GatewayActionPlugin {
     }
 
     fn name(&self) -> &'static str {
-        "gateway-world-actions"
+        GATEWAY_ACTION_ENTRY
     }
 
     fn capability(&self) -> Capability {
@@ -1845,12 +1854,10 @@ fn bind_action_registry_erasure_gate(
 fn gateway_empty_action_registry(
     authority: ConsentAuthority,
     gate: Arc<dyn ErasureGate>,
-) -> Arc<PluginRegistry> {
-    Arc::new(
-        PluginRegistry::new()
-            .with_consent_authority(authority)
-            .with_erasure_gate(gate),
-    )
+) -> PluginRegistry {
+    PluginRegistry::new()
+        .with_consent_authority(authority)
+        .with_erasure_gate(gate)
 }
 
 #[cfg(test)]
@@ -2738,6 +2745,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
         .schedule_startup_consent_cleanup())
@@ -2773,6 +2781,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
         .schedule_startup_consent_cleanup()
@@ -2850,10 +2859,10 @@ impl Gateway {
             broadcast::channel(EVENT_BUS_CAPACITY).0,
             GatewayLimits::LOCAL_DEFAULT,
             false,
-            Ok(gateway_empty_action_registry(
+            Ok(Arc::new(gateway_empty_action_registry(
                 consent_authority.clone(),
                 gate,
-            )),
+            ))),
             consent_authority,
             protection,
         )
@@ -2869,23 +2878,27 @@ impl Gateway {
     /// The bound execution mode `mode` selects the registration profile and
     /// enters every admission's execution-profile security revision.
     ///
+    /// A refused registration leaves the action registry empty and
+    /// [`Self::registration_active`] false; it does not fail the composition.
+    ///
     /// # Errors
     /// Returns [`CoreError::ModeBindingStale`] when the host's store is not
     /// bound to `mode`, [`GatewayError::AuthorizationUnavailable`] when `mode`
-    /// refuses `authorization`, or a store or action-registry error if the
-    /// recovered host or its declared output policy cannot be bound.
+    /// refuses `authorization`, or a store error if the recovered host cannot
+    /// be bound.
     pub fn new_with_erasure_host_and_authorization(
         host: ErasureExecutionHostV1,
         bodies: impl IntoIterator<Item = EntityId>,
         authorization: GatewayAuthorization,
         mode: &mode_profile::GatewayModeBindingV1,
     ) -> Result<Self, GatewayError> {
+        let gate = host.containment_gate();
+        let empty_gate = Arc::clone(&gate);
         Self::authorized_with_registry(host, authorization, mode, |consent_authority| {
-            gateway_action_registry_builder(
-                bodies,
-                Some(consent_authority),
-                mode.registration_profile_id(),
-            )
+            Ok(gateway_empty_action_registry(consent_authority, empty_gate))
+        })
+        .map(|gateway| {
+            gateway.with_launch_registration(Ok(()), bodies, mode.registration_profile_id(), gate)
         })
     }
 
@@ -2929,10 +2942,10 @@ impl Gateway {
             broadcast::channel(EVENT_BUS_CAPACITY).0,
             GatewayLimits::LOCAL_DEFAULT,
             true,
-            Ok(gateway_empty_action_registry(
+            Ok(Arc::new(gateway_empty_action_registry(
                 consent_authority.clone(),
                 gate,
-            )),
+            ))),
             consent_authority,
             GatewayProtection::Required(authorization.map(Arc::new)),
         )
@@ -2957,10 +2970,10 @@ impl Gateway {
             broadcast::channel(EVENT_BUS_CAPACITY).0,
             GatewayLimits::LOCAL_DEFAULT,
             owntracks_owner_key.is_some(),
-            Ok(gateway_empty_action_registry(
+            Ok(Arc::new(gateway_empty_action_registry(
                 consent_authority.clone(),
                 gate,
-            )),
+            ))),
             consent_authority,
             GatewayProtection::Required(authorization.map(Arc::new)),
         )?;
@@ -3000,6 +3013,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
         .schedule_startup_consent_cleanup()
@@ -3048,6 +3062,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
         .schedule_startup_consent_cleanup()
@@ -3086,6 +3101,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
         .schedule_startup_consent_cleanup()
@@ -3125,6 +3141,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
         .schedule_startup_consent_cleanup()
@@ -3163,6 +3180,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
         .schedule_startup_consent_cleanup())
@@ -3201,6 +3219,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
         .schedule_startup_consent_cleanup()
@@ -4303,6 +4322,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
     }
@@ -4325,6 +4345,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
     }
@@ -4356,6 +4377,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
     }
@@ -4853,7 +4875,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn action_capable_host_gateway_fails_closed_without_installed_epf1() {
+    async fn action_capable_host_gateway_holds_a_refused_registration() {
         for mode in [
             crate::mode_profile::GatewayModeProfileIdV1::Local,
             crate::mode_profile::GatewayModeProfileIdV1::AirGapped,
@@ -4864,15 +4886,16 @@ mod tests {
             )
             .test_ok();
             let binding = crate::mode_profile::test_bound_host(&mut host, mode);
-            assert!(matches!(
-                Gateway::new_with_erasure_host_and_authorization(
-                    host,
-                    [EntityId::new()],
-                    crate::authorization::test_sourced_authorization_for(EntityId::new()),
-                    &binding,
-                ),
-                Err(GatewayError::ActionRegistry(_))
-            ));
+            let gateway = Gateway::new_with_erasure_host_and_authorization(
+                host,
+                [EntityId::new()],
+                crate::authorization::test_sourced_authorization_for(EntityId::new()),
+                &binding,
+            )
+            .test_ok();
+            assert!(!gateway.registration_active());
+            assert!(gateway.action_registry.composition().plugins.is_empty());
+            gateway.shutdown().await.test_ok();
         }
     }
 
@@ -8492,6 +8515,7 @@ mod tests {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         };
         assert!(matches!(
@@ -8517,6 +8541,7 @@ mod tests {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         };
         assert!(matches!(
@@ -8568,6 +8593,7 @@ mod tests {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         };
         assert!(matches!(
@@ -8616,6 +8642,7 @@ mod tests {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
         }
     }

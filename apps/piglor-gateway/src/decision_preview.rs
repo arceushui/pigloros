@@ -194,9 +194,6 @@ pub(crate) trait InstalledProfilesV1: Send + Sync {
     /// It reads the trust state store, so it must not run on the async
     /// runtime.
     fn installed_epf1(&self, profile_id: &str) -> Option<InstalledEpf1V1>;
-
-    /// Whether the composition registered the live Gateway action entry.
-    fn registration_succeeded(&self) -> bool;
 }
 
 /// The in-flight requests of each Principal, one counter per operation.
@@ -389,15 +386,20 @@ impl Gateway {
 
     /// The installed EPF1 of `profile_id` with an active registration.
     ///
-    /// The live tuple passed the same trust policy read and the composition
-    /// registered the live entry. The check runs on a blocking thread, outside
-    /// the store worker.
+    /// The composition registered its launch entries and the live tuple
+    /// passed the same trust policy read. The check runs on a blocking thread,
+    /// outside the store worker.
     async fn gated_profile(&self, profile_id: String) -> Option<(String, [u8; 32])> {
-        let installed = Arc::clone(self.decision_previews.installed.as_ref()?);
+        let installed = self
+            .decision_previews
+            .installed
+            .as_ref()
+            .filter(|_| self.registration_active())
+            .cloned()?;
         tokio::task::spawn_blocking(move || {
             installed
                 .installed_epf1(&profile_id)
-                .filter(|(_, _, live_passed, _)| *live_passed && installed.registration_succeeded())
+                .filter(|(_, _, live_passed, _)| *live_passed)
                 .map(|(installed_id, digest, _, _)| (installed_id, digest))
         })
         .await
@@ -467,7 +469,7 @@ impl Gateway {
 ///
 /// It is never compiled into a release binary and adds no tuple to any
 /// table: it answers one installed EPF1, `deterministic-local-v1` with a
-/// fixture digest, under an active registration.
+/// fixture digest, and a passing live row.
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub mod test_seam {
@@ -507,10 +509,6 @@ pub mod test_seam {
                         snapshot,
                     )
                 })
-        }
-
-        fn registration_succeeded(&self) -> bool {
-            true
         }
     }
 }

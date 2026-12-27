@@ -595,7 +595,10 @@ fn serving(path: &str, catalogue: &Recording) -> io::Result<Gateway> {
         test_attach_host(host(path), &binding),
         None,
         &binding,
-        catalogue,
+        |gateway, bodies, gate| {
+            let profile_id = binding.registration_profile_id();
+            gateway.with_simulated_actions(catalogue, profile_id, bodies, gate)
+        },
     )
 }
 

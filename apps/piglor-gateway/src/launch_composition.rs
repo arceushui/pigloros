@@ -1,0 +1,213 @@
+//! The launch composition and its positive registration.
+//!
+//! A composition registers nothing positive unless the start option of `serve`
+//! allows it and the mode's live profile is installed under the current trust
+//! policy. A refusal never fails the composition: the Gateway holds it,
+//! answers it through [`Gateway::registration_active`] and reports it to the
+//! operator.
+
+use std::{io, sync::Arc};
+
+use pos_core::{EntityId, ErasureGate};
+use pos_runtime::{HostCatalogueEntryV1, PluginRegistry, PluginRunInputsV1, RuntimeError};
+
+use crate::{
+    decision_preview::InstalledProfilesV1, gateway_empty_action_registry,
+    simulated_action::ReleaseActionCatalogueV1, FrozenGatewayActionConfiguration, Gateway,
+    GatewayActionPlugin, GATEWAY_ACTION_ENTRY,
+};
+
+/// Whether a composition may register positive entries, as the start option of
+/// `serve` says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PositiveRegistrationV1 {
+    /// Nothing positive is registered.
+    Refused,
+    /// The launch composition registers where its own checks pass.
+    Allowed,
+}
+
+/// Why registration is not active.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RegistrationInactiveV1 {
+    /// The start option does not allow it.
+    #[error("serve was not started with --allow-positive-registration")]
+    NotAllowed,
+    /// The mode's live profile is not installed under the current trust policy.
+    #[error("the execution profile {0} is not installed")]
+    LiveProfileNotInstalled(String),
+    /// One entry of the launch composition did not register.
+    #[error("{entry} did not register: {error}")]
+    Entry {
+        /// The entry's name.
+        entry: &'static str,
+        /// Why it was refused.
+        error: RuntimeError,
+    },
+}
+
+/// The registration result one Gateway holds. A Gateway whose composition
+/// registered nothing was not allowed to.
+#[derive(Clone)]
+pub(crate) struct LaunchRegistrationV1(Arc<Result<(), RegistrationInactiveV1>>);
+
+impl Default for LaunchRegistrationV1 {
+    fn default() -> Self {
+        Self(Arc::new(Err(RegistrationInactiveV1::NotAllowed)))
+    }
+}
+
+/// One entry of the launch composition: its name and its registration into the
+/// action registry.
+pub(crate) type LaunchEntryV1<'a> = (
+    &'static str,
+    &'a dyn Fn(&mut PluginRegistry) -> Result<(), RuntimeError>,
+);
+
+/// Register `entries` into `registry` in order, stopping at the first refusal.
+///
+/// The action entry comes first: its refusal leaves the registry empty, and the
+/// refusal of a later entry keeps the action entry.
+fn register_launch_entries(
+    registry: &mut PluginRegistry,
+    entries: &[LaunchEntryV1<'_>],
+) -> Result<(), RegistrationInactiveV1> {
+    entries.iter().try_for_each(|(entry, register)| {
+        register(registry).map_err(|error| RegistrationInactiveV1::Entry { entry, error })
+    })
+}
+
+/// Register the reviewed Gateway action entry under `profile_id`, with the
+/// EPF1 the host table holds for it.
+fn register_gateway_action_entry(
+    registry: &mut PluginRegistry,
+    configuration: &FrozenGatewayActionConfiguration,
+    profile_id: &str,
+) -> Result<(), RuntimeError> {
+    registry.register_from_host_catalogue_entry(
+        &HostCatalogueEntryV1::<GatewayActionPlugin>::gateway(),
+        configuration,
+        &PluginRunInputsV1::unstepped(),
+        profile_id,
+    )
+}
+
+/// Whether a composition may register under the live profile `profile_id`:
+/// `registration` allows it and `installed` admits the profile under the
+/// current trust policy.
+fn registration_permit(
+    registration: PositiveRegistrationV1,
+    installed: Option<&dyn InstalledProfilesV1>,
+    profile_id: &str,
+) -> Result<(), RegistrationInactiveV1> {
+    match registration {
+        PositiveRegistrationV1::Refused => Err(RegistrationInactiveV1::NotAllowed),
+        PositiveRegistrationV1::Allowed => installed
+            .and_then(|profiles| profiles.installed_epf1(profile_id))
+            .map(drop)
+            .ok_or_else(|| RegistrationInactiveV1::LiveProfileNotInstalled(profile_id.to_owned())),
+    }
+}
+
+impl Gateway {
+    /// Whether every entry of the launch composition registered when this
+    /// Gateway was composed.
+    ///
+    /// A request is served under it only while the live profile also passes
+    /// that request's own trust policy read.
+    #[must_use]
+    pub fn registration_active(&self) -> bool {
+        self.registration.0.is_ok()
+    }
+
+    /// This Gateway with the launch composition registered as its action
+    /// registry when `permit` allows it, configured with `bodies`.
+    pub(crate) fn with_launch_registration(
+        mut self,
+        permit: Result<(), RegistrationInactiveV1>,
+        bodies: impl IntoIterator<Item = EntityId>,
+        profile_id: &str,
+        gate: Arc<dyn ErasureGate>,
+    ) -> Self {
+        let registered = permit
+            .and_then(|()| {
+                FrozenGatewayActionConfiguration::resolve(bodies).map_err(|error| {
+                    RegistrationInactiveV1::Entry {
+                        entry: GATEWAY_ACTION_ENTRY,
+                        error,
+                    }
+                })
+            })
+            .and_then(|configuration| {
+                let action = |registry: &mut PluginRegistry| {
+                    register_gateway_action_entry(registry, &configuration, profile_id)
+                };
+                let mut registry =
+                    gateway_empty_action_registry(self.consent_authority.clone(), gate);
+                let registered =
+                    register_launch_entries(&mut registry, &[(GATEWAY_ACTION_ENTRY, &action)]);
+                self.action_registry = Arc::new(registry);
+                registered
+            });
+        self.registration = LaunchRegistrationV1(Arc::new(registered));
+        self
+    }
+
+    /// The launch composition of a `serve` Gateway, over the profiles already
+    /// installed on it and the live profile `profile_id`.
+    ///
+    /// Where `registration` allows it and the live profile is installed, the
+    /// World catalogue and the launch entries register, configured with
+    /// `bodies`. Either way the result is reported to standard error.
+    pub(crate) fn with_launch_composition(
+        self,
+        registration: PositiveRegistrationV1,
+        bodies: &[EntityId],
+        profile_id: &str,
+        gate: Arc<dyn ErasureGate>,
+    ) -> Self {
+        let installed = self.decision_previews.installed.as_deref();
+        let permit = registration_permit(registration, installed, profile_id);
+        let catalogue = ReleaseActionCatalogueV1 {
+            registers: permit.is_ok(),
+        };
+        let gateway = self
+            .with_simulated_actions(&catalogue, profile_id, bodies, Arc::clone(&gate))
+            .with_launch_registration(permit, bodies.iter().copied(), profile_id, gate);
+        gateway.report_composition(&mut io::stderr().lock());
+        gateway
+    }
+
+    /// Write whether registration is active and the World catalogue composed,
+    /// with each cause; a failed write changes nothing.
+    fn report_composition(&self, log: &mut dyn io::Write) {
+        let registration = self.registration.0.as_ref().as_ref().map_or_else(
+            |reason| format!("registration is inactive: {reason}"),
+            |()| "registration is active".to_owned(),
+        );
+        let world = self.simulated_actions.registry.as_ref().map_or_else(
+            |reason| format!("no World catalogue is composed: {reason}"),
+            |_| "the World catalogue is composed".to_owned(),
+        );
+        for line in [registration, world] {
+            drop(writeln!(log, "piglor-gateway: {line}"));
+        }
+    }
+
+    /// This Gateway with `active` as its `registration_active` answer.
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    #[must_use]
+    pub(crate) fn with_registration_for_test(mut self, active: bool) -> Self {
+        self.registration = LaunchRegistrationV1(Arc::new(
+            active
+                .then_some(())
+                .ok_or(RegistrationInactiveV1::NotAllowed),
+        ));
+        self
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests;

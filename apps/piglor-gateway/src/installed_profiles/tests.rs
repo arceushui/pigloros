@@ -33,7 +33,7 @@ use crate::{
     },
     local_principal::LocalConsentGrantDraftV1,
     mode_profile::test_binding,
-    simulated_action::NoInstalledActionCatalogueV1,
+    simulated_action::ReleaseActionCatalogueV1,
     GatewayOperationV1,
 };
 
@@ -43,7 +43,7 @@ mod compiled_gmp1 {
 }
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-type Row = ExecutionProfileRowV1;
+pub(crate) type Row = ExecutionProfileRowV1;
 
 const TREE: [u8; 20] = [7; 20];
 const CLOSURE: [u8; 32] = [0xcc; 32];
@@ -51,7 +51,7 @@ const FAILURE_DOCUMENT: [u8; 32] = [0xfd; 32];
 const KEY_ID: &str = "pigloros.fixture.conformance-authority";
 /// `9999-12-31T23:59:59Z`, the expiry of the genesis trust policy.
 const EXPIRY: u64 = 253_402_300_799;
-const LOCAL: DeploymentScopeV1 = DeploymentScopeV1::Local;
+pub(crate) const LOCAL: DeploymentScopeV1 = DeploymentScopeV1::Local;
 const AIR_GAPPED: DeploymentScopeV1 = DeploymentScopeV1::AirGapped;
 
 fn operator() -> SigningKey {
@@ -126,7 +126,7 @@ fn epf1(row: Row) -> TestResult<Vec<u8>> {
 }
 
 /// One deployment: its provisioned trust state store and the EPF1 of each row.
-struct Deployment {
+pub(crate) struct Deployment {
     directory: tempfile::TempDir,
     scope: DeploymentScopeV1,
     snapshot: TrustPolicySnapshotV1,
@@ -137,7 +137,7 @@ struct Deployment {
 }
 
 impl Deployment {
-    fn provisioned(scope: DeploymentScopeV1) -> TestResult<Self> {
+    pub(crate) fn provisioned(scope: DeploymentScopeV1) -> TestResult<Self> {
         let bytes = pos_conformance::draft_trust_policy_snapshot_bytes_v1()?;
         let mut snapshot = TrustPolicySnapshotV1::from_canonical_cbor(&bytes)?;
         "9999-12-31T23:59:59Z".clone_into(&mut snapshot.offline_valid_through);
@@ -163,7 +163,7 @@ impl Deployment {
         Ok(deployment)
     }
 
-    fn path(&self) -> PathBuf {
+    pub(crate) fn path(&self) -> PathBuf {
         self.directory.path().join("trust-state.db")
     }
 
@@ -182,19 +182,19 @@ impl Deployment {
         )
     }
 
-    fn bytes(&self, row: Row) -> &[u8] {
+    pub(crate) fn bytes(&self, row: Row) -> &[u8] {
         self.profiles
             .iter()
             .find(|(known, _)| *known == row)
             .map_or(&[], |(_, bytes)| bytes.as_slice())
     }
 
-    fn digest(&self, row: Row) -> [u8; 32] {
+    pub(crate) fn digest(&self, row: Row) -> [u8; 32] {
         *blake3::hash(self.bytes(row)).as_bytes()
     }
 
     /// The tuples of `rows`, those of the other scope under another anchor.
-    fn tuples(&self, rows: &[Row]) -> Vec<ReleaseTupleV1<'_>> {
+    pub(crate) fn tuples(&self, rows: &[Row]) -> Vec<ReleaseTupleV1<'_>> {
         rows.iter()
             .map(|&row| ReleaseTupleV1 {
                 scope: row.scope(),
@@ -236,7 +236,7 @@ impl Deployment {
     }
 
     /// Install one successor trust policy, as the operator command does.
-    fn advance(&self, change: impl FnOnce(&mut TrustPolicySnapshotV1)) -> TestResult {
+    pub(crate) fn advance(&self, change: impl FnOnce(&mut TrustPolicySnapshotV1)) -> TestResult {
         let mut successor = self.snapshot.clone();
         successor.epoch = 2;
         successor.previous_snapshot_digest = Some(self.genesis_digest);
@@ -366,7 +366,8 @@ fn no_draft_or_gmp1_bytes_are_installed() -> TestResult {
         let port = port.ok_or("nothing was composed")?;
         assert_eq!(refused, texts(&[cause]));
         assert!(port.installed_epf1(row.profile_id()).is_none());
-        assert_eq!(port.installed.len(), 1);
+        // The live row and the untouched one.
+        assert_eq!(port.installed.len(), 2);
     }
     Ok(())
 }
@@ -391,26 +392,32 @@ async fn the_release_composition_installs_no_profile_in_either_mode() -> TestRes
 }
 
 #[test]
-fn a_local_deployment_installs_its_replay_and_deterministic_rows() -> TestResult {
+fn a_local_deployment_installs_the_rows_of_its_scope() -> TestResult {
     let deployment = Deployment::provisioned(LOCAL)?;
     let port = deployment.installed()?;
     let now = SystemTime::now();
-    assert_eq!(
-        answer(&port, "replay-v1", now),
-        Some((deployment.digest(Row::ReplayLocal), true))
-    );
-    assert_eq!(
-        answer(&port, "deterministic-local-v1", now),
-        Some((deployment.digest(Row::DeterministicLocal), true))
-    );
-    for profile_id in ["deterministic-air-gapped-v1", "live-local-v1", "unknown-v1"] {
+    for (profile_id, row) in [
+        ("live-local-v1", Row::LiveLocal),
+        ("replay-v1", Row::ReplayLocal),
+        ("deterministic-local-v1", Row::DeterministicLocal),
+    ] {
+        assert_eq!(
+            answer(&port, profile_id, now),
+            Some((deployment.digest(row), true)),
+            "{profile_id}"
+        );
+    }
+    for profile_id in [
+        "live-air-gapped-v1",
+        "deterministic-air-gapped-v1",
+        "unknown-v1",
+    ] {
         assert_eq!(answer(&port, profile_id, now), None, "{profile_id}");
     }
     let (profile_id, _, _, snapshot) = port
         .installed_epf1("replay-v1")
         .ok_or("replay-v1 is not installed")?;
     assert_eq!((profile_id.as_str(), snapshot.epoch), ("replay-v1", 1));
-    assert!(!port.registration_succeeded());
     Ok(())
 }
 
@@ -426,32 +433,33 @@ fn an_absent_tuple_is_not_installed_and_an_absent_live_tuple_never_passes() -> T
         Some((deployment.digest(Row::ReplayLocal), false))
     );
     assert_eq!(answer(&port, "deterministic-local-v1", now), None);
+    assert_eq!(answer(&port, "live-local-v1", now), None);
     Ok(())
 }
 
-type Change = fn(&mut TrustPolicySnapshotV1, [u8; 32]);
+pub(crate) type Change = fn(&mut TrustPolicySnapshotV1, [u8; 32]);
 
-fn revoke_digest(snapshot: &mut TrustPolicySnapshotV1, digest: [u8; 32]) {
+pub(crate) fn revoke_digest(snapshot: &mut TrustPolicySnapshotV1, digest: [u8; 32]) {
     snapshot.revoked_artifact_digests = vec![digest];
 }
 
-fn revoke_signing_key(snapshot: &mut TrustPolicySnapshotV1, _digest: [u8; 32]) {
+pub(crate) fn revoke_signing_key(snapshot: &mut TrustPolicySnapshotV1, _digest: [u8; 32]) {
     snapshot.revoked_key_ids = vec![KEY_ID.to_owned()];
 }
 
-fn replace_signing_root(snapshot: &mut TrustPolicySnapshotV1, _digest: [u8; 32]) {
+pub(crate) fn replace_signing_root(snapshot: &mut TrustPolicySnapshotV1, _digest: [u8; 32]) {
     for root in &mut snapshot.trust_roots {
         root.root_version = 2;
     }
 }
 
-fn remove_minimum(snapshot: &mut TrustPolicySnapshotV1, _digest: [u8; 32]) {
+pub(crate) fn remove_minimum(snapshot: &mut TrustPolicySnapshotV1, _digest: [u8; 32]) {
     snapshot
         .minimum_versions
         .retain(|minimum| minimum.artifact_kind != "execution-profile");
 }
 
-fn raise_minimum(snapshot: &mut TrustPolicySnapshotV1, _digest: [u8; 32]) {
+pub(crate) fn raise_minimum(snapshot: &mut TrustPolicySnapshotV1, _digest: [u8; 32]) {
     for minimum in &mut snapshot.minimum_versions {
         "2.0.0".clone_into(&mut minimum.semantic_version);
     }
@@ -489,6 +497,7 @@ fn a_revoked_live_tuple_fails_only_the_live_verdict() -> TestResult {
         answer(&port, "replay-v1", SystemTime::now()),
         Some((deployment.digest(Row::ReplayLocal), false))
     );
+    assert_eq!(answer(&port, "live-local-v1", SystemTime::now()), None);
     Ok(())
 }
 
@@ -498,6 +507,8 @@ fn the_deployment_clock_rule_applies_to_every_request_without_a_write() -> TestR
     let port = local.installed()?;
     assert!(answer(&port, "replay-v1", at(EXPIRY)).is_some());
     assert_eq!(answer(&port, "replay-v1", at(EXPIRY + 1)), None);
+    assert!(answer(&port, "live-local-v1", at(EXPIRY)).is_some());
+    assert_eq!(answer(&port, "live-local-v1", at(EXPIRY + 1)), None);
 
     let air_gapped = Deployment::provisioned(AIR_GAPPED)?;
     let port = air_gapped.installed()?;
@@ -518,6 +529,11 @@ fn the_deployment_clock_rule_applies_to_every_request_without_a_write() -> TestR
     );
     // Before the stored UTC high-water mark.
     assert_eq!(answer(&port, "replay-v1", at(1)), None);
+    let live = "live-air-gapped-v1";
+    let last = EXPIRY - AIR_GAPPED_DRIFT_MARGIN_SECONDS;
+    assert!(answer(&port, live, at(last)).is_some());
+    assert_eq!(answer(&port, live, at(last + 1)), None);
+    assert_eq!(answer(&port, live, at(1)), None);
     assert_eq!(air_gapped.state()?, installed);
     Ok(())
 }
@@ -596,6 +612,8 @@ fn air_gapped_rows_need_the_verified_bundle_closure() -> TestResult {
         let port = port.ok_or("nothing was composed")?;
         let now = SystemTime::now();
         assert_eq!(answer(&port, "replay-v1", now).is_some(), replay);
+        // The live row needs the closure exactly as the replay row does.
+        assert_eq!(answer(&port, "live-air-gapped-v1", now).is_some(), replay);
         assert_eq!(
             answer(&port, "deterministic-air-gapped-v1", now).is_some(),
             deterministic
@@ -635,7 +653,7 @@ fn a_successor_committed_during_composition_installs_nothing() -> TestResult {
     let mut log = Vec::new();
     report(&mut log, &refused);
     let log = String::from_utf8(log)?;
-    assert_eq!(log.lines().count(), 2);
+    assert_eq!(log.lines().count(), 3);
     assert!(log.lines().all(|line| line.ends_with("StaleSnapshot")));
     Ok(())
 }
@@ -657,6 +675,7 @@ async fn a_trust_state_that_does_not_open_leaves_the_gateway_serving() -> TestRe
     let gateway = served
         .gateway
         .clone()
+        .with_registration_for_test(true)
         .with_table_profiles(&tuples, &missing, LOCAL, None);
     assert!(gateway.decision_previews.installed.is_none());
     assert_eq!(
@@ -688,10 +707,6 @@ impl InstalledProfilesV1 for LiveRefused {
         seam_snapshot()
             .map(|snapshot| (profile_id.to_owned(), SEAM_PROFILE_DIGEST, false, snapshot))
     }
-
-    fn registration_succeeded(&self) -> bool {
-        true
-    }
 }
 
 #[tokio::test]
@@ -706,7 +721,7 @@ async fn an_installed_profile_serves_no_preview_without_an_active_registration()
             .gateway
             .clone()
             .with_table_profiles(&tuples, &deployment.path(), LOCAL, None);
-    for profile_id in ["deterministic-local-v1", "replay-v1"] {
+    for profile_id in ["deterministic-local-v1", "live-local-v1", "replay-v1"] {
         let port = installed
             .decision_previews
             .installed
@@ -722,7 +737,7 @@ async fn an_installed_profile_serves_no_preview_without_an_active_registration()
             "IncompatibleProfile"
         );
     }
-    let mut live_refused = served.gateway.clone();
+    let mut live_refused = served.gateway.clone().with_registration_for_test(true);
     live_refused.decision_previews.installed = Some(Arc::new(LiveRefused));
     assert_eq!(
         outcome(&live_refused, "k-1", request).await?,
@@ -741,19 +756,6 @@ async fn an_installed_profile_serves_no_preview_without_an_active_registration()
     Ok(())
 }
 
-/// A composed port whose composition registered the live entry.
-struct Registered(DeploymentProfilesV1);
-
-impl InstalledProfilesV1 for Registered {
-    fn installed_epf1(&self, profile_id: &str) -> Option<InstalledEpf1V1> {
-        self.0.installed_epf1(profile_id)
-    }
-
-    fn registration_succeeded(&self) -> bool {
-        true
-    }
-}
-
 #[tokio::test]
 async fn an_admitted_preview_outlives_the_revocation_of_its_profile() -> TestResult {
     let deployment = Deployment::provisioned(LOCAL)?;
@@ -763,7 +765,8 @@ async fn an_admitted_preview_outlives_the_revocation_of_its_profile() -> TestRes
     let gateway = served
         .gateway
         .clone()
-        .with_installed_profiles_for_test(Arc::new(Registered(deployment.installed()?)));
+        .with_installed_profiles_for_test(Arc::new(deployment.installed()?))
+        .with_registration_for_test(true);
     // An installed `replay-v1` serves no preview, registered or not.
     let replay = PreviewRequestV1 {
         profile_id: "replay-v1".to_owned(),
@@ -820,7 +823,8 @@ async fn installed_deterministic_rows_compose_no_fork_or_ensemble() -> TestResul
         GatewayOperationV1::CREATE_ENSEMBLE,
     ];
     let catalogue = (
-        &NoInstalledActionCatalogueV1 as &dyn crate::simulated_action::InstalledActionCatalogueV1,
+        &ReleaseActionCatalogueV1 { registers: false }
+            as &dyn crate::simulated_action::InstalledActionCatalogueV1,
         &[] as &[EntityId],
     );
     let served = served_granting(&directory, &operations, catalogue, None, grant).await?;
@@ -829,6 +833,7 @@ async fn installed_deterministic_rows_compose_no_fork_or_ensemble() -> TestResul
         .gateway
         .clone()
         .with_admission_inputs_for_test(Arc::new(NoAdmissionInputsV1), true)
+        .with_registration_for_test(true)
         .with_table_profiles(&tuples, &deployment.path(), LOCAL, None);
     let port = gateway
         .decision_previews

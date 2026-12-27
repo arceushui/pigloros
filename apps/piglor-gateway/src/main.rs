@@ -58,6 +58,7 @@ use piglor_gateway::startup::{
 use piglor_gateway::trust_policy_operator::TrustPolicyOperatorCommandV1;
 #[cfg(target_os = "linux")]
 use piglor_gateway::world_bodies::provision_world_bodies_from_credentials;
+use piglor_gateway::PositiveRegistrationV1;
 use piglor_gateway::{
     erasure_admissions, owntracks, router_for_addr, AppState, Gateway, LedgerConfig,
     LedgerWriteMode, OwnTracksOwnerKey,
@@ -112,7 +113,7 @@ macro_rules! migrate_mode_synopsis {
     };
 }
 const USAGE_SYNOPSIS: &str = concat!(
-    "Usage: piglor-gateway <owntracks|erasure-admissions|serve --profile <profile> [addr] [sqlite-path] [--network-grant <owntracks|public-read-only>]... [--allowed-host <name>]... [--owntracks-owner-key <path>] [--require-local-fork-authority] [--require-local-erasure]|",
+    "Usage: piglor-gateway <owntracks|erasure-admissions|serve --profile <profile> [addr] [sqlite-path] [--network-grant <owntracks|public-read-only>]... [--allowed-host <name>]... [--owntracks-owner-key <path>] [--require-local-fork-authority] [--require-local-erasure] [--allow-positive-registration]|",
     migrate_mode_synopsis!(),
     "|provision-local-fork-authority <sqlite-path>|provision-local-principal <sqlite-path>|provision-world-bodies <sqlite-path>|provision-local-erasure <sqlite-path> --issued-by <key-id> --signer-owner <owner-id> --out <absolute-path> [--expiry <unix-seconds>] [--signer-epoch <epoch>] [--rotation routine|compromise]|advance-trust-policy <absolute-tps1-path>|provision-trust-state <absolute-tps1-path>|reset-trust-clock|version>"
 );
@@ -580,6 +581,7 @@ struct ServeArgs {
     require_local_fork_authority: bool,
     require_local_erasure: bool,
     owner_store: bool,
+    registration: PositiveRegistrationV1,
 }
 
 impl ServeArgs {
@@ -601,6 +603,7 @@ struct ServeFlags {
     require_local_fork_authority: bool,
     require_local_erasure: bool,
     owner_store: bool,
+    registration: PositiveRegistrationV1,
 }
 
 /// The boolean `serve` flag `arg` names in `flags`, with the error of its
@@ -651,6 +654,7 @@ fn parse_serve_flags(args: &[String]) -> Result<ServeFlags, RunError> {
         require_local_fork_authority: false,
         require_local_erasure: false,
         owner_store: false,
+        registration: PositiveRegistrationV1::Refused,
     };
     let mut index = 0;
     while index < args.len() {
@@ -663,6 +667,12 @@ fn parse_serve_flags(args: &[String]) -> Result<ServeFlags, RunError> {
             };
             flags.owner_key = Some(PathBuf::from(path));
             index += 2;
+        } else if args[index] == "--allow-positive-registration" {
+            if flags.registration == PositiveRegistrationV1::Allowed {
+                return Err("Positive registration option may be specified once".into());
+            }
+            flags.registration = PositiveRegistrationV1::Allowed;
+            index += 1;
         } else if let Some((flag, repeated)) = boolean_serve_flag(&mut flags, &args[index]) {
             set_serve_flag_once(flag, repeated)?;
             index += 1;
@@ -697,7 +707,10 @@ fn sqlite_requirement(flags: &ServeFlags) -> Option<&'static str> {
 
 /// Whether `flags` compose another store opening than the owner store.
 const fn other_store_composition(flags: &ServeFlags) -> bool {
-    flags.owner_key.is_some() || flags.require_local_fork_authority || flags.require_local_erasure
+    flags.owner_key.is_some()
+        || flags.require_local_fork_authority
+        || flags.require_local_erasure
+        || matches!(flags.registration, PositiveRegistrationV1::Allowed)
 }
 
 /// The error of `--owner-store` given without an `SQLite` path or together
@@ -715,7 +728,10 @@ fn owner_store_refusal(
         (!has_sqlite_path, "--owner-store requires an SQLite path"),
         (
             other_store_composition(flags),
-            "--owner-store cannot be combined with OwnTracks ingress, Fork admission or Local erasure",
+            concat!(
+                "--owner-store cannot be combined with OwnTracks ingress, Fork admission, ",
+                "Local erasure or positive registration"
+            ),
         ),
     ]
     .into_iter()
@@ -750,6 +766,7 @@ fn parse_serve_args(args: &[String]) -> Result<ServeArgs, RunError> {
         require_local_fork_authority: flags.require_local_fork_authority,
         require_local_erasure: flags.require_local_erasure,
         owner_store: flags.owner_store,
+        registration: flags.registration,
     })
 }
 
@@ -1101,7 +1118,7 @@ async fn serve_http(
     let (ledger_view, ledger_write) = load_ledger_with_environment(environment)?;
     // D1 on #302: every protected route requires the Local Principal the
     // store records; an unprovisioned store answers them `401`.
-    let gateway = local_gateway(host, owner_key, &mode)?;
+    let gateway = local_gateway(host, owner_key, &mode, request.args.registration)?;
     serve_gateway(
         gateway,
         &mode,
@@ -1140,6 +1157,7 @@ async fn serve_fork_admission(
                 .args
                 .require_local_erasure
                 .then_some(Path::new(DEPLOYMENT_TRUST_STATE_PATH)),
+            registration: request.args.registration,
         },
         shutdown,
     )
@@ -1439,6 +1457,7 @@ mod tests {
             require_local_fork_authority: false,
             require_local_erasure: false,
             owner_store: true,
+            registration: PositiveRegistrationV1::Refused,
         };
         assert_eq!(
             owner_store_refusal(&flags, true, false),
@@ -1679,6 +1698,29 @@ mod tests {
         .test_err()?;
         assert!(repeated.to_string().contains("once"));
 
+        Ok(())
+    }
+
+    #[test]
+    fn positive_registration_is_refused_by_default_and_its_option_is_given_once(
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        const OPTION: &str = "--allow-positive-registration";
+        let parsed = |args: &[&str]| {
+            parse_serve_args(&args.iter().map(ToString::to_string).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            parsed(&["127.0.0.1:0"]).test_ok()?.registration,
+            PositiveRegistrationV1::Refused
+        );
+        let allowed = parsed(&[OPTION, "127.0.0.1:0"]).test_ok()?;
+        assert_eq!(allowed.registration, PositiveRegistrationV1::Allowed);
+        assert_eq!(allowed.sqlite_path, None);
+        assert!(!allowed.uses_credentials());
+        let repeated = parsed(&[OPTION, OPTION]).test_err()?;
+        assert_eq!(
+            repeated.to_string(),
+            "Positive registration option may be specified once"
+        );
         Ok(())
     }
 
@@ -3390,6 +3432,7 @@ fn local_request(
             require_local_fork_authority: false,
             require_local_erasure: false,
             owner_store: false,
+            registration: PositiveRegistrationV1::Refused,
         },
         profile: GatewayModeProfileIdV1::Local,
         network_grants,

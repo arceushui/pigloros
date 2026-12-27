@@ -125,7 +125,10 @@ pub(crate) async fn served(directory: &tempfile::TempDir) -> TestResult<Served> 
     served_with(
         directory,
         &[],
-        (&crate::simulated_action::NoInstalledActionCatalogueV1, &[]),
+        (
+            &crate::simulated_action::ReleaseActionCatalogueV1 { registers: false },
+            &[],
+        ),
     )
     .await
 }
@@ -333,6 +336,7 @@ pub(crate) fn seam(gateway: &Gateway) -> Gateway {
     gateway
         .clone()
         .with_installed_profiles_for_test(Arc::new(SeamInstalledProfilesV1))
+        .with_registration_for_test(true)
 }
 
 #[tokio::test]

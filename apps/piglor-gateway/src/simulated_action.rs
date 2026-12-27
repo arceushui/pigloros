@@ -89,19 +89,45 @@ pub(crate) trait InstalledActionCatalogueV1: Send + Sync {
     ) -> Result<Option<Arc<PluginRegistry>>, pos_runtime::RuntimeError>;
 }
 
-/// The release catalogue port: no World catalogue is installed (#461).
-pub(crate) struct NoInstalledActionCatalogueV1;
+/// The release catalogue port: the reviewed Gateway World entry, registered
+/// with the installed EPF1 of the asked profile.
+pub(crate) struct ReleaseActionCatalogueV1 {
+    /// Whether this composition may register it; `false` answers no catalogue.
+    pub(crate) registers: bool,
+}
 
-impl InstalledActionCatalogueV1 for NoInstalledActionCatalogueV1 {
+impl InstalledActionCatalogueV1 for ReleaseActionCatalogueV1 {
     fn world_action_registry(
         &self,
-        _registration_profile_id: &str,
-        _bodies: &[EntityId],
-        _consent: ConsentAuthority,
-        _gate: Arc<dyn ErasureGate>,
+        registration_profile_id: &str,
+        bodies: &[EntityId],
+        consent: ConsentAuthority,
+        gate: Arc<dyn ErasureGate>,
     ) -> Result<Option<Arc<PluginRegistry>>, pos_runtime::RuntimeError> {
-        Ok(None)
+        self.registers
+            .then(|| {
+                crate::bind_action_registry_erasure_gate(
+                    crate::gateway_action_registry_builder(
+                        bodies.iter().copied(),
+                        Some(consent),
+                        registration_profile_id,
+                    ),
+                    gate,
+                )
+            })
+            .transpose()
     }
+}
+
+/// Why a Gateway has no World registry.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum WorldCatalogueAbsentV1 {
+    /// The catalogue port answered none.
+    #[error("no catalogue is installed")]
+    NotInstalled,
+    /// An installed catalogue refused to bind.
+    #[error("the catalogue did not bind: {0}")]
+    Unbound(pos_runtime::RuntimeError),
 }
 
 /// Whether receipt maintenance lets action admission proceed.
@@ -173,9 +199,9 @@ impl ActionAdmissionReadinessV1 {
 /// The simulated-action state one Gateway holds in memory.
 #[derive(Clone)]
 pub(crate) struct SimulatedActionsV1 {
-    /// The installed World action registry; `None` answers every request
-    /// `409 incompatible-profile` (D4).
-    registry: Option<Arc<PluginRegistry>>,
+    /// The installed World action registry, or why there is none; without one
+    /// every request is `409 incompatible-profile`.
+    pub(crate) registry: Result<Arc<PluginRegistry>, Arc<WorldCatalogueAbsentV1>>,
     quota: Arc<Mutex<PreviewQuotaV1>>,
     in_flight: InFlightV1,
     /// The clock the commit fence re-authorizes at.
@@ -185,7 +211,7 @@ pub(crate) struct SimulatedActionsV1 {
 impl Default for SimulatedActionsV1 {
     fn default() -> Self {
         Self {
-            registry: None,
+            registry: Err(Arc::new(WorldCatalogueAbsentV1::NotInstalled)),
             quota: Arc::new(Mutex::new(PreviewQuotaV1::with_maximum(
                 MAX_SIMULATED_ACTIONS_PER_MINUTE,
             ))),
@@ -388,8 +414,9 @@ impl Gateway {
         let registry = self
             .simulated_actions
             .registry
-            .clone()
-            .ok_or(SimulatedRefusalV1::IncompatibleProfile)?;
+            .as_ref()
+            .map(Arc::clone)
+            .map_err(|_| SimulatedRefusalV1::IncompatibleProfile)?;
         if self.action_readiness.admission_ready() {
             Ok(registry)
         } else {
@@ -541,26 +568,32 @@ impl Gateway {
     /// This Gateway with the World action registry `catalogue` answers for
     /// the bound mode's `registration_profile_id` (ADR-141 §4).
     ///
-    /// It is consulted once, when the Gateway is composed.
-    ///
-    /// # Errors
-    /// [`GatewayError::ActionRegistry`] when an installed catalogue cannot
-    /// be bound, so the composition fails.
+    /// It is consulted once, when the Gateway is composed. A catalogue that
+    /// answers none or cannot be bound never fails the composition.
+    #[must_use]
     pub(crate) fn with_simulated_actions(
         mut self,
         catalogue: &dyn InstalledActionCatalogueV1,
         registration_profile_id: &str,
         bodies: &[EntityId],
         gate: Arc<dyn ErasureGate>,
-    ) -> Result<Self, GatewayError> {
+    ) -> Self {
         let consent = self.consent_authority.clone();
-        catalogue
+        self.simulated_actions.registry = catalogue
             .world_action_registry(registration_profile_id, bodies, consent, gate)
-            .map(|registry| {
-                self.simulated_actions.registry = registry;
-                self
-            })
-            .map_err(GatewayError::ActionRegistry)
+            .map_err(WorldCatalogueAbsentV1::Unbound)
+            .and_then(|registry| registry.ok_or(WorldCatalogueAbsentV1::NotInstalled))
+            .map_err(Arc::new);
+        self
+    }
+
+    /// Whether the World catalogue answered a registry when this Gateway was
+    /// composed.
+    ///
+    /// It never changes [`Self::registration_active`].
+    #[must_use]
+    pub const fn world_composed(&self) -> bool {
+        self.simulated_actions.registry.is_ok()
     }
 
     /// This Gateway with `clock` as the time its commit fence re-authorizes

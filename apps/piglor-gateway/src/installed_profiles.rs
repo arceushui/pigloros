@@ -1,8 +1,7 @@
 //! The installed execution profiles of one Gateway.
 //!
 //! Composition opens the bound scope's deployment trust state once and installs
-//! in it each `replay-v1` and `deterministic-*` tuple of the release table.
-//! Every fresh request then checks its tuple and the scope's live tuple
+//! in it each tuple of the release table for that scope. Every fresh request then checks its tuple and the scope's live tuple
 //! against one read of the current trust policy, so a successor TPS1 takes
 //! effect without a restart.
 
@@ -92,7 +91,7 @@ const fn deployment_scope(mode: GatewayModeProfileIdV1) -> DeploymentScopeV1 {
     }
 }
 
-/// The live row of `scope`, which registration uses.
+/// The live row of `scope`, whose verdict every answer carries.
 const fn live_row(scope: DeploymentScopeV1) -> ExecutionProfileRowV1 {
     match scope {
         DeploymentScopeV1::Local => ExecutionProfileRowV1::LiveLocal,
@@ -249,7 +248,7 @@ impl DeploymentProfilesV1 {
         let live = live_row(scope);
         let (passed, failed): (Vec<_>, Vec<_>) = ExecutionProfileRowV1::ALL
             .into_iter()
-            .filter(|row| row.scope() == scope && *row != live)
+            .filter(|row| row.scope() == scope)
             .filter_map(|row| tuple_of(table, row).map(|tuple| (row, tuple)))
             .map(|(row, tuple)| install(&mut registry, current_tps1, (table, closure), row, tuple))
             .partition(Result::is_ok);
@@ -305,11 +304,6 @@ impl InstalledProfilesV1 for DeploymentProfilesV1 {
     fn installed_epf1(&self, profile_id: &str) -> Option<InstalledEpf1V1> {
         self.installed_at(profile_id, SystemTime::now())
     }
-
-    /// No composition registers the live Gateway action entry.
-    fn registration_succeeded(&self) -> bool {
-        false
-    }
 }
 
 /// Write each refusal to `log`; a failed write changes nothing.
@@ -334,7 +328,7 @@ impl Gateway {
     }
 
     /// This Gateway with the profiles of `scope` installed from `table`.
-    fn with_table_profiles(
+    pub(crate) fn with_table_profiles(
         mut self,
         table: &[ReleaseTupleV1<'_>],
         trust_state: &Path,
@@ -349,6 +343,7 @@ impl Gateway {
     }
 }
 
+// Public so the launch composition tests share its fixtures.
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod tests;
+pub mod tests;

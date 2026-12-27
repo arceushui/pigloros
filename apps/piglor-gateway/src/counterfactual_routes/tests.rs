@@ -42,7 +42,7 @@ use crate::{
     local_principal::LocalConsentGrantDraftV1,
     operation::ACTOR_ENTITY_HEADER,
     projection::tests::{observation, withheld_entries, withheld_root_of},
-    simulated_action::NoInstalledActionCatalogueV1,
+    simulated_action::ReleaseActionCatalogueV1,
     GatewayOperationV1,
 };
 
@@ -96,7 +96,8 @@ async fn forking_granting(
     ];
     extra.extend_from_slice(reads);
     let catalogue = (
-        &NoInstalledActionCatalogueV1 as &dyn crate::simulated_action::InstalledActionCatalogueV1,
+        &ReleaseActionCatalogueV1 { registers: false }
+            as &dyn crate::simulated_action::InstalledActionCatalogueV1,
         &[] as &[EntityId],
     );
     let served = served_granting(directory, &extra, catalogue, None, grant).await?;

@@ -214,14 +214,19 @@ fn world_action(actor: EntityId, body: EntityId) -> ProposedAction {
     ProposedAction::new(Kind::new(ACTION), actor, payload, Kind::new(CAPABILITY))
 }
 
-/// The fail-closed outcome of composing an action-capable Gateway.
-fn composition(composed: Result<Gateway, GatewayError>) -> String {
+/// The outcome of composing an action-capable Gateway: it fails closed when
+/// its action entry does not register.
+async fn composition(composed: Result<Gateway, GatewayError>) -> String {
     match composed {
         Ok(gateway) => {
-            drop(gateway);
-            "composed".to_owned()
+            let outcome = if gateway.registration_active() {
+                "composed"
+            } else {
+                "fails-closed"
+            };
+            gateway.shutdown().await.test_ok();
+            outcome.to_owned()
         }
-        Err(GatewayError::ActionRegistry(_)) => "fails-closed".to_owned(),
         Err(error) => error.to_string(),
     }
 }
@@ -273,7 +278,8 @@ pub fn first_party_has_no_privileged_route() -> Capture {
                         authorization(&pinned, local, true),
                         &mode,
                     )
-                }),
+                })
+                .await,
             );
 
             let gateway = Gateway::unprotected_for_harness(host(unauthorized_store)).test_ok();

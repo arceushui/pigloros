@@ -21,6 +21,7 @@ use pos_store::{
 
 use crate::{
     executor::ForkAdmissionSlotV1,
+    launch_composition::PositiveRegistrationV1,
     local_erasure_composition::{
         LocalErasureDriverTaskV1, LocalErasureServeInputsV1, LocalErasureServeV1,
         LocalErasureStartV1, LOCAL_ERASURE_SERVE_CREDENTIAL_NAMES,
@@ -44,6 +45,7 @@ use crate::{
         open_recovered_erasure_host, shutdown_or_stale, stale_binding_exit,
         stop_after_bind_failure, GatewayHostStoreV1,
     },
+    world_bodies::recorded_world_bodies,
     AppState, Gateway, LedgerConfig, LedgerWriteMode, OwnTracksOwnerKey,
 };
 
@@ -77,6 +79,7 @@ struct LocalForkAdmissionStartV1 {
     host: ErasureExecutionHostV1,
     credentials: LocalForkAdmissionCredentialsV1,
     erasure: LocalErasureStartV1,
+    registration: PositiveRegistrationV1,
 }
 
 /// One managed local Fork-admission deployment of `serve`.
@@ -101,6 +104,8 @@ pub struct ManagedLocalForkAdmissionV1<'a> {
     /// credentials share the validated directory; `None` composes the
     /// closed erasure authority.
     pub local_erasure_trust_state: Option<&'a Path>,
+    /// Whether the launch composition may register.
+    pub registration: PositiveRegistrationV1,
 }
 
 /// Read the managed Fork-admission credentials and select the erasure
@@ -164,6 +169,7 @@ pub async fn serve_managed_local_fork_admission(
             host,
             credentials,
             erasure,
+            registration: deployment.registration,
         },
         &mode,
         deployment.owntracks_owner_key,
@@ -324,11 +330,13 @@ async fn serve_local_fork_admission(
     shutdown: impl Future<Output = ()> + Send + 'static,
     ledger: (LedgerView, LedgerWriteMode),
 ) -> Result<(), ServeError> {
+    let install = |gateway: Gateway| gateway.with_release_profiles(mode);
     let started = open_with_credentials(
         start.host,
         (start.credentials.credentials, start.credentials.profile),
         owntracks_owner_key,
         mode,
+        (start.registration, install),
     )?;
     serve_started(started, mode, shutdown, ledger, start.erasure).await
 }
@@ -344,6 +352,7 @@ fn open_with_credentials(
     ),
     owntracks_owner_key: Option<&OwnTracksOwnerKey>,
     mode: &GatewayModeBindingV1,
+    (registration, install): (PositiveRegistrationV1, impl FnOnce(Gateway) -> Gateway),
 ) -> io::Result<(Gateway, LocalForkAdmissionCoordinatorV1)> {
     let (session, issuer, record) = open_profiled_session(&mut host, &credentials, &profile)?;
     let tuples = host.reconcile_fork_delivery_journal(&session);
@@ -355,6 +364,12 @@ fn open_with_credentials(
     )
     .map_err(io::Error::other)?;
     let session_identity = session.identity();
+    // Only an allowed registration reads the recorded world bodies.
+    let bodies = match registration {
+        PositiveRegistrationV1::Refused => Vec::new(),
+        PositiveRegistrationV1::Allowed => recorded_world_bodies(&mut host)?,
+    };
+    let gate = host.containment_gate();
     let slot = ForkAdmissionSlotV1::new(
         session,
         issuer,
@@ -371,7 +386,8 @@ fn open_with_credentials(
         )
         .map_err(io::Error::other)
     })?;
-    let gateway = gateway.with_release_profiles(mode);
+    let profile_id = mode.registration_profile_id();
+    let gateway = install(gateway).with_launch_composition(registration, &bodies, profile_id, gate);
     let coordinator = LocalForkAdmissionCoordinatorV1::new(
         credentials,
         record,
@@ -572,6 +588,7 @@ pub mod tests {
                 managed,
                 owntracks_owner_key,
                 &mode,
+                (PositiveRegistrationV1::Refused, std::convert::identity),
             )
         })
     }
@@ -928,6 +945,7 @@ pub mod tests {
             owntracks_owner_key: None,
             ledger: LedgerConfig::new(None, false),
             local_erasure_trust_state: Some(trust_state),
+            registration: PositiveRegistrationV1::Refused,
         };
         let (LocalForkAdmissionCredentialsV1 { profile, .. }, erasure) =
             managed_credentials_and_erasure(&deployment).map_err(io::Error::other)?;
@@ -942,8 +960,13 @@ pub mod tests {
         let mode = bind_gateway_mode_v1(deployment.profile, deployment.composition, &mut host)
             .map_err(io::Error::other)?;
         let erasure = erasure.start(&mut host);
-        let (gateway, coordinator) =
-            open_with_credentials(host, (current_peer_credentials()?, profile), None, &mode)?;
+        let (gateway, coordinator) = open_with_credentials(
+            host,
+            (current_peer_credentials()?, profile),
+            None,
+            &mode,
+            (PositiveRegistrationV1::Refused, std::convert::identity),
+        )?;
         let listener = start_listener(coordinator, socket)?;
         Ok((gateway, listener, erasure))
     }
@@ -1911,7 +1934,13 @@ pub mod tests {
         let (world, _) = provisioned_world(&[])?;
         let host = crate::mode_profile::test_attach_host(open_closed_host(&world)?, &test_mode());
         let other = crate::mode_profile::test_binding(GatewayModeProfileIdV1::AirGapped, []);
-        let refused = open_with_credentials(host, current_peer_managed()?, None, &other);
+        let refused = open_with_credentials(
+            host,
+            current_peer_managed()?,
+            None,
+            &other,
+            (PositiveRegistrationV1::Refused, std::convert::identity),
+        );
         assert_eq!(
             refused.err().map(|error| error.to_string()),
             Some(crate::mode_profile::GatewayModeErrorV1::ModeMismatch.to_string())
@@ -2427,6 +2456,7 @@ pub mod tests {
                 owntracks_owner_key: None,
                 ledger: LedgerConfig::new(None, false),
                 local_erasure_trust_state: None,
+                registration: PositiveRegistrationV1::Refused,
             },
             shutdown,
         )
@@ -2552,6 +2582,7 @@ pub mod tests {
             current_peer_managed()?,
             None,
             &mode,
+            (PositiveRegistrationV1::Refused, std::convert::identity),
         )?;
         let path = world.path()?.to_owned();
         let socket = world.socket.clone();
@@ -2956,6 +2987,7 @@ pub mod tests {
                 owntracks_owner_key: None,
                 ledger: LedgerConfig::new(None, false),
                 local_erasure_trust_state: Some(trust_state),
+                registration: PositiveRegistrationV1::Refused,
             },
             async {},
         )

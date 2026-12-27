@@ -159,7 +159,12 @@ mod served {
         provision_on_host(&mut host()?, provision)?;
         let binding = test_binding(GatewayModeProfileIdV1::Local, []);
         let host = host()?;
-        let gateway = local_gateway(test_attach_host(host, &binding), None, &binding)?;
+        let gateway = local_gateway(
+            test_attach_host(host, &binding),
+            None,
+            &binding,
+            crate::PositiveRegistrationV1::Refused,
+        )?;
         let app = router(AppState {
             gateway: gateway.clone(),
             ledger_view: LedgerView::default(),
