@@ -204,8 +204,10 @@ const fn root_refusal(error: OwnerRootErrorV1) -> CliError {
         OwnerRootErrorV1::StoreLockUnavailable => CliError::StoreUnavailable,
         OwnerRootErrorV1::ErasureFenceUnreadable => CliError::ErasureFenceUnreadable,
         OwnerRootErrorV1::InterfaceUnavailable => CliError::InterfaceUnavailable,
-        refused @ (OwnerRootErrorV1::SigningIdentityRefused
-        | OwnerRootErrorV1::StoreVersion(_)) => version_or_identity_refusal(refused),
+        refused
+        @ (OwnerRootErrorV1::SigningIdentityRefused | OwnerRootErrorV1::StoreVersion(_)) => {
+            version_or_identity_refusal(refused)
+        }
     }
 }
 
