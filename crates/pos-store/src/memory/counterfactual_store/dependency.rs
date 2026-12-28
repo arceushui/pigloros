@@ -903,17 +903,11 @@ fn segments_of<'a>(sets: &[VisibleSetV1<'a>]) -> Vec<Segment<'a>> {
         .collect()
 }
 
-/// Open rows in order until the first fault or rejection.
+/// Open the rows in order; a fault comes before a rejection.
 fn opened<R, T>(rows: impl Iterator<Item = R>, open: impl Fn(R) -> Staged<T>) -> Staged<Vec<T>> {
-    let mut found = Vec::new();
-    for row in rows {
-        match open(row) {
-            Ok(Ok(item)) => found.push(item),
-            Ok(Err(rejected)) => return Ok(Err(rejected)),
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(Ok(found))
+    rows.map(open)
+        .collect::<Result<Vec<_>, CoreError>>()
+        .map(|items| items.into_iter().collect())
 }
 
 /// One segment's node rows after the cursor, through `through` and the
@@ -1287,9 +1281,8 @@ impl MemoryStore {
         let forks = &mut self.counterfactual_forks;
         // Infallible by design: the checks before the commit proved the Fork
         // exists, so a missing Fork is deliberately ignored, not an error.
-        let install =
-            |state: &mut CounterfactualForkStateV1| state.record_dependencies(record, sealed);
-        forks.get_mut(&fork).into_iter().for_each(install);
+        let found = forks.get_mut(&fork).into_iter().zip([sealed]);
+        found.for_each(|(state, sealed)| state.record_dependencies(record, sealed));
     }
 
     /// Admit and seal the first record, commit the invalidation with the

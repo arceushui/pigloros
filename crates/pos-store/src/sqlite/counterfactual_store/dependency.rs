@@ -867,6 +867,15 @@ fn decode_edge(
     then_staged(tick, |tick| open_edge(&tick, set, row))
 }
 
+/// An edge row's key: its consumer's, then its sealed source digest.
+fn edge_row_key<'a>(
+    consumer: [PersonKeyColumnV1<'a>; 6],
+    source: &'a [u8],
+) -> [PersonKeyColumnV1<'a>; 7] {
+    let source = PersonKeyColumnV1::Blob(source);
+    std::array::from_fn(|column| consumer.get(column).copied().unwrap_or(source))
+}
+
 /// An edge's source digest is the one its bytes carry; the stored source
 /// column must be that digest sealed.
 fn open_edge(
@@ -877,8 +886,8 @@ fn open_edge(
     // Destructure in the `EdgeRowV1` column order.
     let (tick, position, owner, ordinal, source, schema, sealed, _, place) = row;
     let values = stored_u64(place).and_then(|place| {
-        let [a, b, c, d, e, f] = set.row_key(tick, position, &owner, ordinal);
-        let row_key = [a, b, c, d, e, f, PersonKeyColumnV1::Blob(&source)];
+        let consumer = set.row_key(tick, position, &owner, ordinal);
+        let row_key = edge_row_key(consumer, &source);
         let row = PersonTickRowRefV1 {
             table: PersonTickTableV1::Edges,
             row_key: &row_key,
@@ -1456,8 +1465,8 @@ fn insert_edges(
                     .key
                     .seal_column(column, edge.source_digest().as_bytes())
                     .and_then(|source| {
-                        let [a, b, c, d, e, f] = set.row_key(tick, position, owner, ordinal);
-                        let row_key = [a, b, c, d, e, f, PersonKeyColumnV1::Blob(&source)];
+                        let key_of_consumer = set.row_key(tick, position, owner, ordinal);
+                        let row_key = edge_row_key(key_of_consumer, &source);
                         let row = PersonTickRowRefV1 {
                             table: PersonTickTableV1::Edges,
                             row_key: &row_key,

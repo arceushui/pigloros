@@ -910,7 +910,7 @@ fn open_fork_state(
     fork: TimelineId,
     row: ForkStateRowV1,
 ) -> Staged<ForkStateV1> {
-    let (generation, trust, revocation, erasure, sealed, person, epoch) = row;
+    let (generation, trust, revocation, erasure, stored, person, epoch) = row;
     let id = fork.to_string();
     let row_key = [PersonKeyColumnV1::Text(&id)];
     let record = PersonRecordRefV1 {
@@ -919,7 +919,7 @@ fn open_fork_state(
         row_key: &row_key,
     };
     stored_row_key(sealer, conn, &(person, epoch)).map(|key| {
-        open_values::<2>(&key, &record, &sealed).and_then(|[plan, graph]| {
+        open_values::<2>(&key, &record, &stored).and_then(|[plan, graph]| {
             let numbers = [generation, trust, revocation, erasure];
             decode_fork_state(numbers, plan, graph)
         })
@@ -975,12 +975,12 @@ fn open_artifact_state(
     digest: &[u8],
     row: SealedArtifactRowV1,
 ) -> Staged<(u64, StoredCounterfactualArtifactV1)> {
-    let (generation, quarantined_through, written, sealed, person, epoch) = row;
+    let (generation, quarantined_through, written, stored, person, epoch) = row;
     let id = fork.to_string();
     let bytes: Staged<Option<Vec<u8>>> =
         written
-            .zip(sealed)
-            .map_or(Ok(Ok(None)), |(written, sealed)| {
+            .zip(stored)
+            .map_or(Ok(Ok(None)), |(written, stored)| {
                 let row_key = [
                     PersonKeyColumnV1::Text(&id),
                     PersonKeyColumnV1::Blob(digest),
@@ -992,7 +992,7 @@ fn open_artifact_state(
                     row_key: &row_key,
                 };
                 stored_row_key(sealer, conn, &(person, epoch))
-                    .map(|key| open_values::<1>(&key, &record, &sealed).map(|[bytes]| Some(bytes)))
+                    .map(|key| open_values::<1>(&key, &record, &stored).map(|[bytes]| Some(bytes)))
             });
     then_staged(bytes, |bytes| {
         Ok(decode_artifact_state((
@@ -1036,7 +1036,7 @@ fn open_generation_record(
     generation: i64,
     row: SealedGenerationRowV1,
 ) -> Staged<Option<CounterfactualGenerationRecordV1>> {
-    let (first_tick, head, trust, revocation, erasure, sealed, person, epoch) = row;
+    let (first_tick, head, trust, revocation, erasure, stored, person, epoch) = row;
     let id = at.fork.to_string();
     let row_key = [
         PersonKeyColumnV1::Text(&id),
@@ -1048,7 +1048,7 @@ fn open_generation_record(
         row_key: &row_key,
     };
     stored_row_key(sealer, conn, &(person, epoch)).map(|key| {
-        open_values::<7>(&key, &record, &sealed).and_then(|values| {
+        open_values::<7>(&key, &record, &stored).and_then(|values| {
             let [frontier, _, invalidation, _, plan, graph, observation] = values;
             let columns = (
                 frontier,

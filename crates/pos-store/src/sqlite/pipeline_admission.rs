@@ -652,6 +652,46 @@ fn insert_receipt(
         })
 }
 
+/// Remove one subject-scoped retry identity, whether an append identity or
+/// an admitted-batch receipt, inside the caller's cleanup transaction.
+pub(super) fn delete_scoped_identity(
+    conn: &Connection,
+    scope: AppendDedupScope,
+    key: &[u8],
+) -> Result<(), CoreError> {
+    conn.execute(
+        "DELETE FROM append_identities WHERE scope_key = ?1 AND dedup_key = ?2",
+        params![scope.as_bytes().as_slice(), key],
+    )
+    .and_then(|_| {
+        conn.execute(
+            "DELETE FROM pipeline_admission_receipts WHERE scope_key = ?1 AND dedup_key = ?2",
+            params![scope.as_bytes().as_slice(), key],
+        )
+    })
+    .map(|_| ())
+    .map_err(SqliteStore::into_storage_error)
+}
+
+/// Remove admission rows owned by a Timeline inside its deletion transaction.
+pub(super) fn delete_pipeline_admission_rows(
+    conn: &Connection,
+    timeline: &str,
+) -> Result<(), CoreError> {
+    conn.execute(
+        "DELETE FROM pipeline_admission_receipts WHERE timeline_id = ?1",
+        params![timeline],
+    )
+    .and_then(|_| {
+        conn.execute(
+            "DELETE FROM pipeline_admission_fences WHERE timeline_id = ?1",
+            params![timeline],
+        )
+    })
+    .map(|_| ())
+    .map_err(SqliteStore::into_storage_error)
+}
+
 fn read_retained_receipt(
     conn: &Connection,
     key: AppendDedupKey,
