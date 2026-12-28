@@ -418,7 +418,7 @@ pub struct MemoryStore {
     /// Process-local Gateway mode binding and this instance's attached epoch
     /// (ADR-134 §8).
     mode_binding: gateway_mode_binding::MemoryGatewayModeStateV1,
-    /// Gateway-managed Preference and `OptionSpec` revisions (#304) and the
+    /// Gateway-managed Preference and `OptionSpec` revisions and the
     /// export seals that are erased with them.
     gateway_revisions: gateway_revision::MemoryGatewayRevisionsV1,
     /// The operator's Local erasure admissions record (#1408).

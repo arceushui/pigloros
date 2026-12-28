@@ -42,6 +42,7 @@ mod e2e_determinism;
 pub mod erasure;
 pub mod erasure_admissions;
 pub mod executor;
+pub mod export_signer;
 pub mod gateway_signer;
 // Public so its crate-only items satisfy both `unreachable_pub` and
 // `clippy::redundant_pub_crate`: in a private module `pub(crate)` trips the

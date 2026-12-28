@@ -350,7 +350,7 @@ impl PreparedLocalOwnerEffectV1 {
     ///
     /// The ELO1 `effect_digest` is derived here, never supplied: the new or
     /// existing key tombstone's deletion receipt, or the content address `CA(effect)` of
-    /// the ELAD1, ELCG1, ELGR2, ELNEG1, ELRP1 or ELXW1 record (ADR-136 §4a). A record
+    /// the ELAD1, ELCG1, ELGR2, ELNEG1, ELRP1 or ELXW1 record. A record
     /// effect must carry its own record tag. An ELNEG1 must be canonical and
     /// carry the binding's command, owner reference and closed error code. An
     /// ELXW1 must be canonical, and its fields are kept for the adapter's
