@@ -16,6 +16,7 @@ use pos_core::{
     ConsentEvidenceV1, CoreError, EntityId, ErasureHostErrorV1, EventId, Seq, TimelineId,
 };
 use pos_runtime::{counterfactual::request_plan::PlanBindingsV1, ErasureExecutionHostV1};
+use tokio::task::JoinError;
 use ulid::Ulid;
 
 use crate::{
@@ -690,13 +691,17 @@ impl Gateway {
 
     /// The admission inputs of `profile_id` and the one trust policy read that
     /// admits it, not yet bound to each other.
+    ///
+    /// Without inputs nothing is read. An error is a read that did not finish.
     pub(crate) async fn trusted_admission(
         &self,
         profile_id: String,
-    ) -> Option<(InstalledAdmissionV1, InstalledEpf1V1)> {
-        let inputs = self.counterfactual.installed(&profile_id)?;
+    ) -> Result<Option<(InstalledAdmissionV1, InstalledEpf1V1)>, JoinError> {
+        let Some(inputs) = self.counterfactual.installed(&profile_id) else {
+            return Ok(None);
+        };
         let read = self.trusted_profile(profile_id).await?;
-        Some((inputs, read))
+        Ok(read.map(|read| (inputs, read)))
     }
 
     /// What a fresh request of `profile_id` is admitted under, or `None` when
@@ -708,6 +713,8 @@ impl Gateway {
             .then(|| self.trusted_admission(profile_id))?;
         trusted
             .await
+            .ok()
+            .flatten()
             .filter(|(_, (_, _, live_passed, ..))| *live_passed)
             .and_then(|(inputs, read)| bound_to_gate(inputs, read))
     }

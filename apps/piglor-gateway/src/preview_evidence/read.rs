@@ -20,6 +20,7 @@ use pos_runtime::{
     RoomParticipantKindV1, ScenarioRoomDescriptorV1,
 };
 use serde_json::{json, Value};
+use tokio::task::JoinError;
 use ulid::Ulid;
 
 use super::{
@@ -428,10 +429,14 @@ fn gathered(
 async fn off_runtime<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, EvidenceErrorV1> + Send + 'static,
 ) -> Result<T, EvidenceErrorV1> {
-    let ran = tokio::task::spawn_blocking(work).await;
-    ran.unwrap_or(Err(EvidenceErrorV1::Refused(
-        CounterfactualErrorV1::Unavailable,
-    )))
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(unfinished)?
+}
+
+/// What a read answers when its blocking work did not finish.
+fn unfinished(_: JoinError) -> EvidenceErrorV1 {
+    EvidenceErrorV1::Refused(CounterfactualErrorV1::Unavailable)
 }
 
 /// The room's one society participant, if it has exactly one.
@@ -554,7 +559,7 @@ impl Gateway {
                 let part = self.forks_part(ensemble, covered, request, society, &settings);
                 Box::pin(part).await?
             }
-            None => (self.preview_profile(&view).await, None),
+            None => (self.preview_profile(&view).await?, None),
         };
 
         let operation = GatewayOperationV1::READ_PREVIEW_EVIDENCE;
@@ -602,16 +607,20 @@ impl Gateway {
 
     /// What the installed profiles say of a read without an ensemble, which
     /// lists nothing to check beyond the preview's EPF1.
-    async fn preview_profile(&self, preview: &DecisionPreviewV1) -> ProfileCheckV1 {
+    async fn preview_profile(
+        &self,
+        preview: &DecisionPreviewV1,
+    ) -> Result<ProfileCheckV1, EvidenceErrorV1> {
         let claim = &preview.claim;
-        let installed = self
-            .trusted_profile(claim.request.profile_id.clone())
+        let read = self.trusted_profile(claim.request.profile_id.clone());
+        let installed = read
             .await
+            .map_err(unfinished)?
             .is_some_and(|(_, digest, ..)| digest == claim.profile_digest);
-        ProfileCheckV1 {
+        Ok(ProfileCheckV1 {
             installed,
             checkable: installed,
-        }
+        })
     }
 
     /// What the Forks of `ensemble` give one read: what the installation says
@@ -845,10 +854,12 @@ impl Gateway {
         ensemble: &EnsembleEvidenceReadV1,
     ) -> Result<(ProfileCheckV1, Option<CheckedV1>), EvidenceErrorV1> {
         let claim = &ensemble.view.resource.claim;
-        // The claim's EPF1 is installed while the trust policy admits it.
+        // The claim's EPF1 is installed while the host has admission inputs for
+        // its profile and the trust policy admits it.
         let trusted = self
             .trusted_admission(claim.profile_id.clone())
             .await
+            .map_err(unfinished)?
             .filter(|(_, (_, digest, ..))| *digest == claim.profile_digest);
         let installed = trusted.is_some();
         let checked = match trusted.and_then(|(inputs, read)| bound_to_gate(inputs, read)) {

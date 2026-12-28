@@ -20,12 +20,12 @@ use ulid::Ulid;
 use super::{
     super::provenance::{generations_digest, ForkLineV1},
     lab::{
-        fork_timeline, knowledge, lab, list, profile_of, reactions, read_on, trusted_read, LabV1,
-        PlanV1, Profiles, TestResult,
+        fork_timeline, knowledge, lab, list, profile_of, reactions, read_on, refusal_on, refused,
+        trusted_read, LabV1, PlanV1, Profiles, TestResult,
     },
 };
 use crate::{
-    counterfactual_routes::tests::Installed,
+    counterfactual_routes::tests::{Installed, Panicking},
     decision_preview::{InstalledEpf1V1, InstalledProfilesV1},
     executor::{counterfactual::admission::InstalledAdmissionV1, decision_preview::tests::ACTOR},
     installed_profiles::ProfilePlanValuesV1,
@@ -614,6 +614,27 @@ async fn a_preview_whose_profile_is_not_installed_is_an_incompatible_profile() -
             json!({"profile_kind": "epf1", "state": "unavailable", "reason": "not-installed"})
         );
         assert_eq!(answer["availability"]["withheld"], json!([]));
+    }
+    drop(lab);
+    Ok(())
+}
+
+/// A trust policy read that does not finish says nothing about the EPF1.
+#[tokio::test]
+async fn a_trust_policy_read_that_panics_is_unavailable() -> TestResult {
+    let lab = lab(PlanV1::default()).await?;
+    let app = lab.changed(|gateway| {
+        let profiles = Arc::new(Panicking);
+        *gateway = gateway.clone().with_installed_profiles_for_test(profiles);
+    });
+    let unavailable = refused(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "temporarily-unavailable",
+        true,
+    );
+    for uri in [lab.alone(), lab.uri()] {
+        let answer = refusal_on(&app, &uri).await?;
+        assert_eq!(answer, unavailable, "{uri}");
     }
     drop(lab);
     Ok(())

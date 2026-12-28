@@ -25,6 +25,7 @@ use pos_runtime::{
     ErasureExecutionHostV1, PreviewClaimKeyV1, PreviewClaimV1, PreviewFailureCodeV1,
     PreviewRequestV1, RecommendationV1,
 };
+use tokio::task::JoinError;
 
 use crate::{
     executor::decision_preview::{
@@ -403,18 +404,23 @@ impl Gateway {
         let read = self
             .registration_active()
             .then(|| self.trusted_profile(profile_id))?;
-        read.await.filter(|(_, _, live_passed, ..)| *live_passed)
+        let read = read.await.ok().flatten();
+        read.filter(|(_, _, live_passed, ..)| *live_passed)
     }
 
     /// The installed EPF1 of `profile_id` as one trust policy read admits it.
     ///
-    /// The read runs on a blocking thread, outside the store worker.
-    pub(crate) async fn trusted_profile(&self, profile_id: String) -> Option<InstalledEpf1V1> {
-        let installed = self.decision_previews.installed.clone()?;
-        tokio::task::spawn_blocking(move || installed.installed_epf1(&profile_id))
-            .await
-            .ok()
-            .flatten()
+    /// The read runs on a blocking thread, outside the store worker, and is an
+    /// error when it did not finish.
+    pub(crate) async fn trusted_profile(
+        &self,
+        profile_id: String,
+    ) -> Result<Option<InstalledEpf1V1>, JoinError> {
+        let installed = self.decision_previews.installed.clone();
+        tokio::task::spawn_blocking(move || {
+            installed.and_then(|port| port.installed_epf1(&profile_id))
+        })
+        .await
     }
 
     /// The commit command of step 12, or the finish of step 6.2.
