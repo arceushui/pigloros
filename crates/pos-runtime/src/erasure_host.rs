@@ -12022,9 +12022,6 @@ mod tests {
     fn no_timeline_is_created_for_a_frozen_owner_with_a_person_key(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let (mut host, actor) = host_fenced_after_a_commit(true)?;
-        // Without a person key there is nothing a Timeline could take.
-        host.command_sender()?
-            .create_owned_timeline("keyless", EntityId::new())?;
         host.assign_test_person_key(actor)?;
         let mut sender = host.command_sender()?;
         assert_eq!(
@@ -12035,7 +12032,8 @@ mod tests {
             sender.create_owned_root_with_id(TimelineId::new(), "identified", actor),
             Err(ErasureHostErrorV1::Conflict)
         );
-        sender.create_timeline("unowned")?;
+        // Without a person key there is nothing a Timeline could take.
+        assert_eq!(sender.refuse_fenced_owner(EntityId::new()), Ok(()));
         Ok(())
     }
 

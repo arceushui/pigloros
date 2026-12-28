@@ -846,7 +846,7 @@ fn assert_cache_signal_alone_positive(last: &Value) -> TestResult {
     assert_eq!(classes[1], ("host-record".to_owned(), 0));
     assert_eq!(classes[2].0, "local-replica");
     assert_eq!(classes[3], ("timeline-payload".to_owned(), 0));
-    assert_eq!(classes.len(), 3);
+    assert_eq!(classes.len(), 4);
     Ok(())
 }
 
