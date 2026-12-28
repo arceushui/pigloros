@@ -14,8 +14,6 @@ use crate::subject_ciphertext::nonzero_id;
 /// The most bytes of the values of one row.
 pub const MAX_PERSON_ROW_PLAINTEXT_BYTES: usize = 268_435_456;
 
-/// The most bytes of the array around the ciphertext.
-const ENVELOPE_BYTES: usize = 46;
 const ROW_MAGIC: [u8; 4] = *b"PVL1";
 const ROW_USE: u8 = 4;
 const ROW_DOCUMENT: u8 = 4;
