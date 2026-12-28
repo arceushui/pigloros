@@ -9,8 +9,8 @@ use pos_runtime::ErasureExecutionHostV1;
 use pos_store::sqlite::SqliteStore;
 
 use crate::consent_read::fixtures::{
-    grant_payload, new_ledger, open_frozen_host, policy, signer, FenceRow, Ledger, Signer,
-    TestResult, FROZEN_ROW, OWNER, UNREADABLE_ROW,
+    grant_payload_by, new_ledger, open_frozen_host, policy, signer, FenceRow, Ledger, Signer,
+    TestResult, FROZEN_ROW, GATEWAY_WRITER, UNREADABLE_ROW,
 };
 use crate::{Gateway, GatewayError};
 
@@ -32,14 +32,14 @@ fn temp_store_path() -> TestResult<(tempfile::TempDir, String)> {
 }
 
 fn seeded_ledger(path: &str) -> TestResult<(Ledger<SqliteStore>, Signer)> {
-    let writer = signer(OWNER, 1);
+    let writer = signer(GATEWAY_WRITER, 1);
     let ledger = new_ledger(SqliteStore::open(path)?, &[&writer])?;
     Ok((ledger, writer))
 }
 
 fn append_grant(ledger: &mut Ledger<SqliteStore>, writer: &Signer) -> TestResult<EntityId> {
     let subject = EntityId::new();
-    let payload = grant_payload(policy(subject, EntityId::new(), 1))?;
+    let payload = grant_payload_by(writer, policy(subject, EntityId::new(), 1))?;
     ledger.append(writer, subject, EVENT_TYPE_CONSENT_GRANTED_V1, payload)?;
     Ok(subject)
 }

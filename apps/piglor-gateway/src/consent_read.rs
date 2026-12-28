@@ -1,7 +1,8 @@
 //! The verified read of a consent Timeline's history.
 //!
 //! A grant is trusted only after its Event verifies against the registered
-//! owner signing identity, including its retained historical keys. The
+//! identity that signs the store's grants, including its retained historical
+//! keys, and only with its purpose under that signer's kind of key. The
 //! authority then receives the clear policy alone; the purpose is never read.
 
 use pos_core::{
@@ -9,8 +10,10 @@ use pos_core::{
     Event, KeyIdentityV1, KeyRecordV1, KeyRegistryStateV1, KeyRoleV1, PublicKey,
     EVENT_TYPE_CONSENT_GRANTED_V1,
 };
-use pos_crypto::consent_grant::ConsentGrantPayloadV1;
+use pos_crypto::consent_grant::{ConsentGrantPayloadV1, ConsentPurposeCiphertextV1};
 use pos_store::{TimelineSignedRangeClaimV1, TimelineSignedRangeReportV1};
+
+use crate::gateway_signer::GATEWAY_SIGNER_OWNER_ID;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -20,7 +23,34 @@ pub mod fixtures;
 mod tests;
 
 const OWNER_SIGNING_OWNER_ID: &str = "piglor-owner";
-const OWNER_SIGNING_ROLE: KeyRoleV1 = KeyRoleV1::TimelineIntegritySigning;
+const GRANT_SIGNING_ROLE: KeyRoleV1 = KeyRoleV1::TimelineIntegritySigning;
+
+/// Who signs a store's consent grants, which also fixes the kind of key
+/// their purposes are under.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum GrantSignerV1 {
+    /// An ordinary store: the Gateway, under a person key.
+    Gateway,
+    /// An installed owner store: the owner, under their subject key.
+    Owner,
+}
+
+impl GrantSignerV1 {
+    const fn owner_id(self) -> &'static str {
+        match self {
+            Self::Gateway => GATEWAY_SIGNER_OWNER_ID,
+            Self::Owner => OWNER_SIGNING_OWNER_ID,
+        }
+    }
+
+    const fn admits(self, purpose: &ConsentPurposeCiphertextV1) -> bool {
+        matches!(
+            (self, purpose),
+            (Self::Gateway, ConsentPurposeCiphertextV1::Person(_))
+                | (Self::Owner, ConsentPurposeCiphertextV1::Owner(_))
+        )
+    }
+}
 
 type Anchors = [(KeyIdentityV1, PublicKey)];
 type RangeResult = Result<TimelineSignedRangeReportV1, CoreError>;
@@ -53,24 +83,28 @@ impl ConsentHistoryItem {
 }
 
 /// Classify `events` in Timeline Order and verify every grant of the current
-/// encoding against the owner signing identities of `registry`.
+/// encoding against the identities of `signer` in `registry`.
 ///
 /// # Errors
 /// Returns the verifier's error, or `SignatureVerificationFailed` when the
 /// registry has no matching anchor, a grant does not verify, or an Event of the
-/// grant type does not decode as an encrypted grant.
+/// grant type does not decode as an encrypted grant of `signer`'s purpose
+/// form.
 pub(crate) fn verified_history<V>(
     events: Vec<Event>,
     registry: Option<&KeyRegistryStateV1>,
+    signer: GrantSignerV1,
     mut verify: V,
 ) -> Result<Vec<ConsentHistoryItem>, CoreError>
 where
     V: FnMut(SeqRange, &[Event], &Anchors) -> RangeResult,
 {
-    let anchors = registry.map(owner_anchors).unwrap_or_default();
+    let anchors = registry
+        .map(|registry| signer_anchors(registry, signer))
+        .unwrap_or_default();
     events
         .into_iter()
-        .map(|event| classify(event, &anchors, &mut verify))
+        .map(|event| classify(event, signer, &anchors, &mut verify))
         .collect()
 }
 
@@ -88,10 +122,11 @@ pub(crate) fn history_entries(
 
 fn classify(
     event: Event,
+    signer: GrantSignerV1,
     anchors: &Anchors,
     verify: &mut RangeVerifier<'_>,
 ) -> Result<ConsentHistoryItem, CoreError> {
-    let Some(grant) = grant_of(&event)? else {
+    let Some(grant) = grant_of(&event, signer)? else {
         return Ok(ConsentHistoryItem::Other(event));
     };
     verified_grant(event, &grant, anchors, verify)
@@ -107,14 +142,19 @@ fn verified_grant(
     Ok(ConsentHistoryItem::Grant(event, *grant.policy()))
 }
 
-fn grant_of(event: &Event) -> Result<Option<ConsentGrantPayloadV1>, CoreError> {
+fn grant_of(
+    event: &Event,
+    signer: GrantSignerV1,
+) -> Result<Option<ConsentGrantPayloadV1>, CoreError> {
     if event.event_type.as_str() != EVENT_TYPE_CONSENT_GRANTED_V1 {
         return Ok(None);
     }
     let payload = event.payload.as_slice();
     ConsentGrantPayloadV1::from_bytes(payload)
+        .ok()
+        .filter(|grant| signer.admits(grant.encrypted_purpose()))
         .map(Some)
-        .map_err(|_| CoreError::SignatureVerificationFailed)
+        .ok_or(CoreError::SignatureVerificationFailed)
 }
 
 fn require_verified(
@@ -137,18 +177,24 @@ fn require_verified(
     }
 }
 
-fn owner_anchors(registry: &KeyRegistryStateV1) -> Vec<(KeyIdentityV1, PublicKey)> {
-    registry.key_records().filter_map(owner_anchor).collect()
+fn signer_anchors(
+    registry: &KeyRegistryStateV1,
+    signer: GrantSignerV1,
+) -> Vec<(KeyIdentityV1, PublicKey)> {
+    registry
+        .key_records()
+        .filter_map(|record| signer_anchor(record, signer))
+        .collect()
 }
 
-fn owner_anchor(record: KeyRecordV1) -> Option<(KeyIdentityV1, PublicKey)> {
+fn signer_anchor(record: KeyRecordV1, signer: GrantSignerV1) -> Option<(KeyIdentityV1, PublicKey)> {
     let key = record.public_verification_key?;
     let identity = record.identity;
-    is_owner_signing(identity).then_some((identity, key))
+    is_grant_signing(identity, signer).then_some((identity, key))
 }
 
-fn is_owner_signing(identity: KeyIdentityV1) -> bool {
-    (identity.owner_id.as_str(), identity.role) == (OWNER_SIGNING_OWNER_ID, OWNER_SIGNING_ROLE)
+fn is_grant_signing(identity: KeyIdentityV1, signer: GrantSignerV1) -> bool {
+    (identity.owner_id.as_str(), identity.role) == (signer.owner_id(), GRANT_SIGNING_ROLE)
 }
 
 fn entry_of(item: &ConsentHistoryItem) -> Result<ConsentHistoryEntry<'_>, ConsentCodecError> {

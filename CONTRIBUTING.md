@@ -248,7 +248,7 @@ flowchart TD
     C --> N["Normal checks: at most seven runners"]
     P --> B["ASan archive build"]
     P --> M["Mutation: up to sixteen shards on at most eight shard runners, plus the baseline"]
-    B --> A["ASan: seven shards on at most five runners"]
+    B --> A["ASan: eight shards on at most five runners"]
     R --> G["ci-gate"]
     N --> G
     M --> G
@@ -448,7 +448,7 @@ flowchart TD
 
 ASan tests run beside mutation. Their instrumented build runs on one runner
 beside the core jobs: `asan-build` compiles the selected test targets once
-with `cargo nextest archive` and uploads three archives: two that split the
+with `cargo nextest archive` and uploads four archives: three that split the
 tests outside `pos-conformance` by package, one for each remainder shard, and
 a filtered `pos-conformance` archive. The ASan shards and `ci-gate` both
 require it. It compiles crates four at a time while
@@ -460,10 +460,11 @@ workspace, so `target/` sits at the path compiled into
 
 The previously dominant `bundle_contract_public` target is split through
 nextest's native `slice:1/2` partitioning. The non-conformance workspace
-remainder is split by two complementary package filtersets, while `conformance-remainder` runs
-the conformance library, binaries, and profile/provider targets. Shards select
-their tests with nextest filtersets. The selected packages, features, test
-targets, ignored-test handling, and sanitizer scope are unchanged.
+remainder is split by three package filtersets that do not overlap, while
+`conformance-remainder` runs the conformance library, binaries, and
+profile/provider targets. Shards select their tests with nextest filtersets.
+The selected packages, features, test targets, ignored-test handling, and
+sanitizer scope are unchanged.
 
 Execution isolation is stricter. `bundle-coverage`, `moat-proof`, and the
 conformance library, binary, profile, and provider tests previously ran under
@@ -480,6 +481,7 @@ flowchart LR
     J --> O["moat proof"]
     J --> R1["remainder-1"]
     J --> R2["remainder-2"]
+    J --> R3["remainder-3"]
     J --> CR["conformance-remainder"]
     P1 --> G["ci-gate"]
     P2 --> G
@@ -487,6 +489,7 @@ flowchart LR
     O --> G
     R1 --> G
     R2 --> G
+    R3 --> G
     CR --> G
 ```
 

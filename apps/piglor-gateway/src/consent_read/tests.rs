@@ -1,7 +1,8 @@
 use std::cell::Cell;
 
 use super::fixtures::{
-    grant_payload, new_ledger, policy, signer, signer_with_role, Ledger, Signer, TestResult, OWNER,
+    grant_payload, grant_payload_by, new_ledger, policy, signer, signer_with_role, Ledger, Signer,
+    TestResult, GATEWAY_WRITER, OWNER,
 };
 use super::*;
 use crate::{Gateway, GatewayError};
@@ -43,7 +44,13 @@ fn verified_with(
 ) -> History {
     let calls = Cell::new(0);
     let verify = verifier(&ledger.store, ledger.timeline, &calls);
-    verified_history(events, registry, verify)
+    verified_history(events, registry, GrantSignerV1::Owner, verify)
+}
+
+fn verified_as(ledger: &MemoryLedger, kind: GrantSignerV1, event: Event) -> History {
+    let calls = Cell::new(0);
+    let verify = verifier(&ledger.store, ledger.timeline, &calls);
+    verified_history(vec![event], Some(&ledger.registry), kind, verify)
 }
 
 fn is_rejected(result: &History) -> bool {
@@ -56,7 +63,7 @@ fn append_grant(
     subject: EntityId,
     grant_seq: u64,
 ) -> TestResult<Event> {
-    let payload = grant_payload(policy(subject, EntityId::new(), grant_seq))?;
+    let payload = grant_payload_by(signer, policy(subject, EntityId::new(), grant_seq))?;
     ledger.append(signer, subject, GRANT, payload)
 }
 
@@ -161,7 +168,7 @@ fn only_events_of_the_grant_type_are_verified() -> TestResult {
     let calls = Cell::new(0);
     let verify = verifier(&ledger.store, ledger.timeline, &calls);
     let events = vec![note, retyped, grant];
-    let items = verified_history(events, Some(&ledger.registry), verify)?;
+    let items = verified_history(events, Some(&ledger.registry), GrantSignerV1::Owner, verify)?;
     assert_eq!(calls.get(), 1);
     assert_eq!(grant_flags(&items), [false, false, true]);
     Ok(())
@@ -189,11 +196,41 @@ fn a_verifier_failure_is_returned_for_a_grant() -> TestResult {
     let unavailable = |_: SeqRange, _: &[Event], _: &Anchors| -> RangeResult {
         Err(CoreError::Storage("verifier unavailable".to_owned()))
     };
-    let failed = verified_history(vec![event], Some(&ledger.registry), unavailable);
+    let registry = Some(&ledger.registry);
+    let failed = verified_history(vec![event], registry, GrantSignerV1::Owner, unavailable);
     assert!(matches!(
         failed,
         Err(CoreError::Storage(message)) if message == "verifier unavailable"
     ));
+    Ok(())
+}
+
+/// Each kind of store takes only its own signer's grants, and only with the
+/// purpose under that signer's kind of key.
+#[test]
+fn a_grant_verifies_only_under_its_kind_of_store() -> TestResult {
+    let (owner, gateway) = (signer(OWNER, 1), signer(GATEWAY_WRITER, 1));
+    let mut ledger = memory_ledger(&[&owner, &gateway])?;
+    let subject = EntityId::new();
+    let owners = append_grant(&mut ledger, &owner, subject, 1)?;
+    let gateways = append_grant(&mut ledger, &gateway, subject, 2)?;
+    let owner_form = grant_payload(policy(subject, EntityId::new(), 3))?;
+    let owner_form = ledger.append(&gateway, subject, GRANT, owner_form)?;
+    let person_form = grant_payload_by(&gateway, policy(subject, EntityId::new(), 4))?;
+    let person_form = ledger.append(&owner, subject, GRANT, person_form)?;
+    assert!(verified_as(&ledger, GrantSignerV1::Gateway, gateways.clone()).is_ok());
+    assert!(verified_as(&ledger, GrantSignerV1::Owner, owners.clone()).is_ok());
+    for (kind, refused) in [
+        (GrantSignerV1::Gateway, owners),
+        (GrantSignerV1::Gateway, owner_form),
+        (GrantSignerV1::Owner, gateways),
+        (GrantSignerV1::Owner, person_form),
+    ] {
+        assert!(
+            is_rejected(&verified_as(&ledger, kind, refused)),
+            "{kind:?}"
+        );
+    }
     Ok(())
 }
 
@@ -260,7 +297,7 @@ fn only_owner_signing_identities_of_the_registry_are_anchors() -> TestResult {
         .filter(|record| record.public_verification_key.is_none())
         .count();
     assert_eq!(keyless_records, 1);
-    let anchors = owner_anchors(&registry);
+    let anchors = signer_anchors(&registry, GrantSignerV1::Owner);
     assert_eq!(anchors.len(), 2);
     assert!(anchors.contains(&(first.identity, first.public_key())));
     assert!(anchors.contains(&(second.identity, second.public_key())));
@@ -299,11 +336,11 @@ fn grant_is_active(gateway: &Gateway, timeline: TimelineId, subject: EntityId) -
 }
 
 #[tokio::test]
-async fn the_gateway_restores_an_owner_signed_grant() -> TestResult {
-    let owner = signer(OWNER, 1);
-    let mut ledger = memory_ledger(&[&owner])?;
+async fn the_gateway_restores_a_grant_that_it_signed() -> TestResult {
+    let writer = signer(GATEWAY_WRITER, 1);
+    let mut ledger = memory_ledger(&[&writer])?;
     let subject = EntityId::new();
-    append_grant(&mut ledger, &owner, subject, 1)?;
+    append_grant(&mut ledger, &writer, subject, 1)?;
     let (gateway, timeline, restored) = restore(ledger).await;
     assert!(restored.is_ok());
     assert!(grant_is_active(&gateway, timeline, subject));
@@ -320,41 +357,41 @@ async fn the_gateway_restores_nothing_from_an_unregistered_signer() -> TestResul
     assert!(is_store_rejection(&restored));
     assert!(!grant_is_active(&gateway, timeline, subject));
 
-    let owner = signer(OWNER, 1);
-    let mut registered = memory_ledger(&[&owner])?;
-    append_grant(&mut registered, &owner, subject, 1)?;
+    let writer = signer(GATEWAY_WRITER, 1);
+    let mut registered = memory_ledger(&[&writer])?;
+    append_grant(&mut registered, &writer, subject, 1)?;
     let (gateway, timeline, restored) = restore(registered).await;
     assert!(restored.is_ok());
     assert!(grant_is_active(&gateway, timeline, subject));
     Ok(())
 }
 
-fn owner_ledger() -> TestResult<(Signer, MemoryLedger)> {
-    let owner = signer(OWNER, 1);
-    let ledger = memory_ledger(&[&owner])?;
-    Ok((owner, ledger))
+fn gateway_ledger() -> TestResult<(Signer, MemoryLedger)> {
+    let writer = signer(GATEWAY_WRITER, 1);
+    let ledger = memory_ledger(&[&writer])?;
+    Ok((writer, ledger))
 }
 
 fn append_notes(
     ledger: &mut MemoryLedger,
-    owner: &Signer,
+    writer: &Signer,
     subject: EntityId,
     count: usize,
 ) -> TestResult {
     for _ in 0..count {
-        ledger.append(owner, subject, "world.note.v1", b"first".to_vec())?;
+        ledger.append(writer, subject, "world.note.v1", b"first".to_vec())?;
     }
     Ok(())
 }
 
 fn append_policy_grant(
     ledger: &mut MemoryLedger,
-    owner: &Signer,
+    writer: &Signer,
     event_subject: EntityId,
     policy: ConsentGrantPolicyV1,
 ) -> TestResult {
-    let payload = grant_payload(policy)?;
-    ledger.append(owner, event_subject, GRANT, payload)?;
+    let payload = grant_payload_by(writer, policy)?;
+    ledger.append(writer, event_subject, GRANT, payload)?;
     Ok(())
 }
 
@@ -366,36 +403,36 @@ async fn restore_with_grant(
     grant_seq: u64,
     notes: usize,
 ) -> TestResult<Restored> {
-    let (owner, mut ledger) = owner_ledger()?;
-    append_notes(&mut ledger, &owner, subject, notes)?;
+    let (writer, mut ledger) = gateway_ledger()?;
+    append_notes(&mut ledger, &writer, subject, notes)?;
     let grant = policy(named, EntityId::new(), grant_seq);
-    append_policy_grant(&mut ledger, &owner, subject, grant)?;
+    append_policy_grant(&mut ledger, &writer, subject, grant)?;
     let restored = restore(ledger).await;
     Ok(restored)
 }
 
 fn append_revocation(
     ledger: &mut MemoryLedger,
-    owner: &Signer,
+    writer: &Signer,
     revocation: &ConsentRevokedV1,
 ) -> TestResult {
     let encoded = revocation.encode()?.as_slice().to_vec();
     let subject = revocation.subject_id;
-    ledger.append(owner, subject, EVENT_TYPE_CONSENT_REVOKED_V1, encoded)?;
+    ledger.append(writer, subject, EVENT_TYPE_CONSENT_REVOKED_V1, encoded)?;
     Ok(())
 }
 
 async fn restore_revoked(subject: EntityId, grantee: EntityId) -> TestResult<Restored> {
-    let (owner, mut ledger) = owner_ledger()?;
+    let (writer, mut ledger) = gateway_ledger()?;
     let grant = policy(subject, grantee, 1);
-    append_policy_grant(&mut ledger, &owner, subject, grant)?;
+    append_policy_grant(&mut ledger, &writer, subject, grant)?;
     let revocation = ConsentRevokedV1 {
         subject_id: subject,
         grantee_id: grantee,
         grant_seq: 1,
         fence_seq: 2,
     };
-    append_revocation(&mut ledger, &owner, &revocation)?;
+    append_revocation(&mut ledger, &writer, &revocation)?;
     let restored = restore(ledger).await;
     Ok(restored)
 }
@@ -446,11 +483,11 @@ async fn a_revocation_after_a_verified_grant_fences_it() -> TestResult {
 
 #[tokio::test]
 async fn a_fresh_gateway_reloads_a_durable_grant_before_revoking_it() -> TestResult {
-    let owner = signer(OWNER, 1);
-    let mut ledger = memory_ledger(&[&owner])?;
+    let writer = signer(GATEWAY_WRITER, 1);
+    let mut ledger = memory_ledger(&[&writer])?;
     let (subject, grantee) = (EntityId::new(), EntityId::new());
-    let payload = grant_payload(policy(subject, grantee, 1))?;
-    ledger.append(&owner, subject, GRANT, payload)?;
+    let payload = grant_payload_by(&writer, policy(subject, grantee, 1))?;
+    ledger.append(&writer, subject, GRANT, payload)?;
     let timeline = ledger.timeline.to_string();
     let gateway = Gateway::new(Box::new(ledger.store));
     let revocation = |subject_id| ConsentRevokedV1 {

@@ -15,7 +15,10 @@
 //! protected value. Erasure needs an opaque permit that only the trusted host
 //! composition mints through [`GatewayRevisionErasureHostV1`].
 
-use std::num::NonZeroU64;
+use std::{fmt, num::NonZeroU64};
+
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::{commit_epoch_for_append_v1, EntityId, GatewayModeBindingRecordV1};
 
@@ -25,6 +28,36 @@ pub const MAX_GATEWAY_REVISION_CONTENT_BYTES: usize = 65_536;
 /// Most revision keys, erased ones included, one subject holds and one batch
 /// erasure names.
 pub const GATEWAY_REVISION_ERASURE_MAX_V1: usize = 4_096;
+
+/// The random value that ends one revision's canonical content, so that its
+/// digest says nothing about a guessed content.
+///
+/// It encodes as a byte string of 32 bytes.
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+pub struct GatewayRevisionBlindV1(serde_bytes::ByteArray<32>);
+
+impl GatewayRevisionBlindV1 {
+    /// A blind of `bytes`, which the caller draws at random.
+    #[must_use]
+    pub const fn new(bytes: [u8; 32]) -> Self {
+        Self(serde_bytes::ByteArray::new(bytes))
+    }
+
+    /// The bytes of the blind.
+    #[must_use]
+    pub const fn into_array(self) -> [u8; 32] {
+        self.0.into_array()
+    }
+}
+
+/// The debug form shows no byte of the blind.
+impl fmt::Debug for GatewayRevisionBlindV1 {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("GatewayRevisionBlindV1")
+            .finish_non_exhaustive()
+    }
+}
 
 /// Closed failures of the Gateway revision store port.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -53,6 +86,9 @@ pub enum GatewayRevisionErrorV1 {
     /// revision of it may be committed.
     #[error("gateway revision subject is frozen by an erasure")]
     SubjectFrozen,
+    /// The subject has no active person key to encrypt the content under.
+    #[error("gateway revision subject has no active person key")]
+    PersonKeyNotActive,
     /// The adapter cannot read or commit the revision.
     #[error("gateway revision store is unavailable")]
     Unavailable,
@@ -177,14 +213,14 @@ pub struct GatewayRevisionRecordV1 {
     tombstone: GatewayRevisionTombstoneV1,
     principal_id: [u8; 16],
     mode: GatewayModeBindingRecordV1,
-    content: Vec<u8>,
+    content: Zeroizing<Vec<u8>>,
 }
 
 impl GatewayRevisionRecordV1 {
     /// A stored revision: its tombstone fields, the authoring Principal, the
     /// mode binding it was produced under and its canonical content.
     #[must_use]
-    pub const fn new(
+    pub fn new(
         tombstone: GatewayRevisionTombstoneV1,
         principal_id: [u8; 16],
         mode: GatewayModeBindingRecordV1,
@@ -194,8 +230,14 @@ impl GatewayRevisionRecordV1 {
             tombstone,
             principal_id,
             mode,
-            content,
+            content: Zeroizing::new(content),
         }
+    }
+
+    /// The record with `content` in place of its own.
+    #[must_use]
+    pub fn with_content(self, content: Zeroizing<Vec<u8>>) -> Self {
+        Self { content, ..self }
     }
 
     /// The fields that survive erasure.
@@ -216,7 +258,8 @@ impl GatewayRevisionRecordV1 {
         &self.mode
     }
 
-    /// The Gateway's canonical content bytes.
+    /// The content bytes: the Gateway's canonical bytes as the host port
+    /// opened them, or the `PersonRowV1` that a store keeps.
     #[must_use]
     pub fn content(&self) -> &[u8] {
         &self.content
@@ -305,7 +348,7 @@ pub struct GatewayRevisionDraftV1 {
     parent: Option<NonZeroU64>,
     subject: EntityId,
     digest: [u8; 32],
-    content: Vec<u8>,
+    content: Zeroizing<Vec<u8>>,
 }
 
 impl GatewayRevisionDraftV1 {
@@ -331,9 +374,30 @@ impl GatewayRevisionDraftV1 {
                 parent,
                 subject,
                 digest,
-                content,
+                content: Zeroizing::new(content),
             })
             .ok_or(GatewayRevisionErrorV1::InvalidRecord)
+    }
+
+    /// The draft with `content` in place of its own.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::try_new`].
+    pub fn with_content(self, content: Vec<u8>) -> Result<Self, GatewayRevisionErrorV1> {
+        Self::try_new(
+            self.idempotency,
+            self.resource_id,
+            self.parent,
+            self.subject,
+            self.digest,
+            content,
+        )
+    }
+
+    /// The content bytes to commit.
+    #[must_use]
+    pub fn content(&self) -> &[u8] {
+        &self.content
     }
 
     /// The request's idempotency identity.
@@ -391,7 +455,7 @@ impl GatewayRevisionDraftV1 {
             GatewayRevisionTombstoneV1::new(self.key(), self.subject, self.digest),
             self.idempotency.principal_id,
             mode,
-            self.content.clone(),
+            self.content.to_vec(),
         )
     }
 }
@@ -582,25 +646,47 @@ impl Default for GatewayRevisionErasureHostV1 {
 
 /// Store port for Gateway-managed revisions.
 ///
-/// Every commit and erasure is one durable store transaction.
+/// Every commit and erasure is one durable store transaction. A store keeps
+/// each revision's content as a `PersonRowV1` under its subject's person key.
+/// The host's port encrypts a draft's content on commit and opens a stored
+/// row on read, so a row whose key is not active reads as erased there; a
+/// store itself answers only what its rows hold.
 pub trait GatewayRevisionPortV1 {
     /// Admit `draft` in one transaction with its idempotency record and the
     /// mode binding it is produced under.
     ///
     /// A retry under a recorded idempotency identity is answered by
-    /// [`replay_gateway_revision_v1`]. Otherwise the draft is admitted by
-    /// [`admit_gateway_revision_v1`] under [`gateway_revision_mode_v1`], and
-    /// then by [`ensure_gateway_revision_capacity_v1`] over the keys its
-    /// subject already holds, erased ones included.
+    /// [`replay_gateway_revision_v1`] and writes nothing. Otherwise the
+    /// draft is admitted by [`admit_gateway_revision_v1`] under
+    /// [`gateway_revision_mode_v1`], and then by
+    /// [`ensure_gateway_revision_capacity_v1`] over the keys its subject
+    /// already holds, erased ones included.
+    ///
+    /// A store admits only a `PersonRowV1` of the draft's subject and
+    /// revision whose key the registry holds as active, under the same key as
+    /// a parent it names.
     ///
     /// # Errors
     /// Returns [`GatewayRevisionErrorV1::IdempotencyConflict`], the admission,
-    /// mode-binding and subject-limit errors, or a closed invalid-record or
-    /// unavailable error.
+    /// mode-binding and subject-limit errors,
+    /// [`GatewayRevisionErrorV1::PersonKeyNotActive`], or a closed
+    /// invalid-record or unavailable error.
     fn commit_gateway_revision(
         &mut self,
         draft: GatewayRevisionDraftV1,
     ) -> Result<GatewayRevisionCommitV1, GatewayRevisionErrorV1>;
+
+    /// The state of the revision that an earlier request under the draft's
+    /// idempotency identity committed; `None` without such a request.
+    ///
+    /// # Errors
+    /// Returns a closed invalid-record or unavailable error, and
+    /// [`GatewayRevisionErrorV1::SubjectFrozen`] from the host's port for a
+    /// draft whose subject an erasure holds.
+    fn gateway_revision_of_request(
+        &mut self,
+        draft: &GatewayRevisionDraftV1,
+    ) -> Result<Option<GatewayRevisionStateV1>, GatewayRevisionErrorV1>;
 
     /// Load the state of revision `key`, if it was ever committed.
     ///
@@ -609,6 +695,18 @@ pub trait GatewayRevisionPortV1 {
     fn load_gateway_revision(
         &self,
         key: GatewayRevisionKeyV1,
+    ) -> Result<Option<GatewayRevisionStateV1>, GatewayRevisionErrorV1>;
+
+    /// The state of revision `key` if it is `subject`'s. Another subject's
+    /// revision reads as absent, and a port that opens content doesn't open
+    /// it.
+    ///
+    /// # Errors
+    /// Returns a closed invalid-record or unavailable error.
+    fn load_gateway_revision_of(
+        &self,
+        key: GatewayRevisionKeyV1,
+        subject: EntityId,
     ) -> Result<Option<GatewayRevisionStateV1>, GatewayRevisionErrorV1>;
 
     /// The keys of every revision whose subject is `subject`, erased ones
@@ -927,5 +1025,51 @@ mod tests {
                 .key(),
             key
         );
+    }
+
+    #[test]
+    fn replaced_content_keeps_every_other_field() {
+        let subject = EntityId::new();
+        let original = draft(Some(1), subject);
+        assert_eq!(original.content(), [6]);
+        let replaced = original
+            .clone()
+            .with_content(vec![7, 7])
+            .unwrap_or_else(|error| std::panic::resume_unwind(Box::new(error.to_string())));
+        assert_eq!(replaced.content(), [7, 7]);
+        assert_eq!(
+            (replaced.key(), replaced.subject(), replaced.idempotency()),
+            (original.key(), subject, original.idempotency())
+        );
+        assert_eq!(
+            original.clone().with_content(Vec::new()),
+            Err(GatewayRevisionErrorV1::InvalidRecord)
+        );
+        let record = GatewayRevisionRecordV1::new(
+            GatewayRevisionTombstoneV1::new(original.key(), subject, [5; 32]),
+            [9; 16],
+            GatewayModeBindingRecordV1::new(
+                GatewayModeProfileRefV1::try_new("gateway-mode-local-v1", [7; 32])
+                    .unwrap_or_else(|error| std::panic::resume_unwind(Box::new(error.to_string()))),
+                NonZeroU64::MIN,
+            ),
+            vec![6],
+        );
+        let tombstone = *record.tombstone();
+        let replaced = record.with_content(Zeroizing::new(vec![8]));
+        assert_eq!(replaced.content(), [8]);
+        assert_eq!(replaced.tombstone(), &tombstone);
+    }
+
+    #[test]
+    fn a_blind_encodes_as_32_bytes_and_shows_none_of_them() {
+        let blind = GatewayRevisionBlindV1::new([0xab; 32]);
+        assert_eq!(blind.into_array(), [0xab; 32]);
+        assert_eq!(format!("{blind:?}"), "GatewayRevisionBlindV1 { .. }");
+        let mut encoded = Vec::new();
+        assert!(ciborium::into_writer(&blind, &mut encoded).is_ok());
+        assert_eq!(encoded, [&[0x58, 0x20][..], &[0xab; 32]].concat());
+        let decoded = ciborium::from_reader::<GatewayRevisionBlindV1, _>(encoded.as_slice());
+        assert_eq!(decoded.ok(), Some(blind));
     }
 }

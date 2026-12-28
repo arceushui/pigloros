@@ -18,17 +18,24 @@
 //! A subject holds at most 4,096 revisions, erased ones included; a create
 //! that would pass it is a permanent `429 resource-limit-exceeded`.
 //!
+//! The store keeps a revision's content encrypted under its subject's person
+//! key, which the subject's first create assigns. A create on a Gateway
+//! without resident keys is `409 incompatible-profile`, and a revision whose
+//! key is not active reads as erased.
+//!
 //! The subject is the acting entity of the request, which the Local
 //! Principal's grant must cover; a request never names another subject. A
 //! request names its `schema_version`; any version other than 1 is
 //! `400 unsupported-version`.
 //!
 //! The revision `digest` is BLAKE3 of a family domain tag
-//! (`PiglorOS.GatewayPreferenceRevision.v1\0` or
-//! `PiglorOS.GatewayOptionSpecRevision.v1\0`) followed by the revision's
+//! (`PiglorOS.GatewayPreferenceRevision.v2\0` or
+//! `PiglorOS.GatewayOptionSpecRevision.v2\0`) followed by the revision's
 //! canonical bytes: the RFC 8949 §4.2.1 deterministic CBOR array
-//! `[schema_id, schema_version, id, revision, parent_revision, subject_entity_id, entries]`
-//! (see `ContentV1`). `provenance.digest` is BLAKE3 of
+//! `[schema_id, schema_version, id, revision, parent_revision, subject_entity_id, entries, blind]`
+//! (see `ContentV1`). `blind` is 32 random bytes of the revision, shown as
+//! its member of that name, so that a digest says nothing about a guessed
+//! content. `provenance.digest` is BLAKE3 of
 //! `PiglorOS.GatewayRevisionProvenance.v1\0` followed by the deterministic
 //! CBOR array `[origin, principal_id, subject_entity_id, mode_profile_id,
 //! mode_profile_digest, binding_epoch, digest]` (see `ProvenanceV1`).
@@ -42,11 +49,14 @@ use axum::{
     Json,
 };
 use pos_core::{
-    CoreError, EntityId, GatewayModeBindingRecordV1, GatewayRevisionCommitV1,
-    GatewayRevisionDraftV1, GatewayRevisionErrorV1, GatewayRevisionIdempotencyV1,
-    GatewayRevisionKeyV1, GatewayRevisionKindV1, GatewayRevisionRecordV1, GatewayRevisionStateV1,
+    replay_gateway_revision_v1, CoreError, EntityId, GatewayModeBindingRecordV1,
+    GatewayRevisionBlindV1, GatewayRevisionCommitV1, GatewayRevisionDraftV1,
+    GatewayRevisionErrorV1, GatewayRevisionIdempotencyV1, GatewayRevisionKeyV1,
+    GatewayRevisionKindV1, GatewayRevisionPortV1, GatewayRevisionRecordV1, GatewayRevisionStateV1,
+    ERASED_GATEWAY_REVISION_REQUEST_DIGEST,
 };
 use pos_runtime::{PreferenceWeightV1, PreviewOptionV1};
+use rand::RngExt as _;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use ulid::Ulid;
@@ -58,6 +68,9 @@ use crate::{
     problem::{ProblemCodeV1, ProblemV1},
     Gateway, GatewayError, GatewayOperationPermitV1,
 };
+
+#[cfg(target_os = "linux")]
+use crate::resident_service::ResidentPersonKeyErrorV1;
 
 /// The only request and content schema version of both families.
 const SCHEMA_VERSION: u64 = 1;
@@ -73,7 +86,7 @@ const MAX_TEXT_BYTES: usize = 128;
 /// Domain of the idempotency key digest; the raw key is never stored.
 const KEY_DOMAIN: &[u8] = b"PiglorOS.GatewayRevisionKey.v1\0";
 /// Domain of the canonical request digest an idempotent retry is compared by.
-const REQUEST_DOMAIN: &[u8] = b"PiglorOS.GatewayRevisionRequest.v1\0";
+const REQUEST_DOMAIN: &[u8] = b"PiglorOS.GatewayRevisionRequest.v2\0";
 /// Domain of the provenance digest.
 const PROVENANCE_DOMAIN: &[u8] = b"PiglorOS.GatewayRevisionProvenance.v1\0";
 /// The provenance origin of every revision: the Principal authored it.
@@ -81,7 +94,7 @@ const ORIGIN: &str = "principal-authored";
 
 /// One served revision family: its store kind, schema, digest domain and
 /// canonical entries.
-pub(crate) trait GatewayRevisionFamilyV1 {
+pub(crate) trait GatewayRevisionFamilyV1: 'static {
     /// The request body.
     type Request: DeserializeOwned;
     /// One canonical entry of the content.
@@ -187,15 +200,32 @@ pub(crate) struct OptionV1(String, String, Vec<String>, Option<i64>, Option<(i64
 
 /// The canonical bytes of one revision, as a deterministic CBOR array:
 /// `[schema_id, schema_version, id, revision, parent_revision | null,
-/// subject_entity_id, entries]`. IDs are canonical ULID text.
+/// subject_entity_id, entries, blind]`. IDs are canonical ULID text and the
+/// blind is a byte string.
 #[derive(Serialize, Deserialize)]
-pub(crate) struct ContentV1<E>(String, u64, String, u64, Option<u64>, String, Vec<E>);
+pub(crate) struct ContentV1<E>(
+    String,
+    u64,
+    String,
+    u64,
+    Option<u64>,
+    String,
+    Vec<E>,
+    GatewayRevisionBlindV1,
+);
 
 /// The canonical request an idempotent retry is compared by:
 /// `[schema_id, schema_version, [parent_id, parent_revision] | null,
-/// subject_entity_id, entries]`.
+/// subject_entity_id, entries, blind]`.
 #[derive(Serialize)]
-struct RequestV1<'a, E>(&'a str, u64, Option<(String, u64)>, String, &'a [E]);
+struct RequestV2<'a, E>(
+    &'a str,
+    u64,
+    Option<(String, u64)>,
+    String,
+    &'a [E],
+    GatewayRevisionBlindV1,
+);
 
 /// The provenance record of one revision: `[origin, principal_id,
 /// subject_entity_id, mode_profile_id, mode_profile_digest, binding_epoch,
@@ -274,7 +304,7 @@ impl GatewayRevisionFamilyV1 for PreferenceFamily {
     type Entry = WeightV1;
     const KIND: GatewayRevisionKindV1 = GatewayRevisionKindV1::Preference;
     const SCHEMA_ID: &'static str = "urn:pigloros:gateway:v1:schema:preference-revision";
-    const DIGEST_DOMAIN: &'static [u8] = b"PiglorOS.GatewayPreferenceRevision.v1\0";
+    const DIGEST_DOMAIN: &'static [u8] = b"PiglorOS.GatewayPreferenceRevision.v2\0";
     const MEMBER: &'static str = "weights";
 
     fn admit(request: Self::Request) -> Result<(Vec<WeightV1>, Option<ParentV1>), ProblemV1> {
@@ -327,7 +357,7 @@ impl GatewayRevisionFamilyV1 for OptionSpecFamily {
     type Entry = OptionV1;
     const KIND: GatewayRevisionKindV1 = GatewayRevisionKindV1::OptionSpec;
     const SCHEMA_ID: &'static str = "urn:pigloros:gateway:v1:schema:option-spec-revision";
-    const DIGEST_DOMAIN: &'static [u8] = b"PiglorOS.GatewayOptionSpecRevision.v1\0";
+    const DIGEST_DOMAIN: &'static [u8] = b"PiglorOS.GatewayOptionSpecRevision.v2\0";
     const MEMBER: &'static str = "options";
 
     fn admit(request: Self::Request) -> Result<(Vec<OptionV1>, Option<ParentV1>), ProblemV1> {
@@ -444,13 +474,14 @@ fn entity_text(entity: EntityId) -> String {
     entity.to_string()
 }
 
-/// The canonical content bytes of revision `revision` of `id`.
+/// The canonical content bytes of revision `revision` of `id` under `blind`.
 pub(crate) fn content_bytes<F: GatewayRevisionFamilyV1>(
     id: Ulid,
     revision: NonZeroU64,
     parent: Option<NonZeroU64>,
     subject: EntityId,
-    entries: Vec<F::Entry>,
+    entries: &[F::Entry],
+    blind: GatewayRevisionBlindV1,
 ) -> Vec<u8> {
     cbor(&ContentV1(
         F::SCHEMA_ID.to_owned(),
@@ -459,8 +490,17 @@ pub(crate) fn content_bytes<F: GatewayRevisionFamilyV1>(
         revision.get(),
         parent.map(NonZeroU64::get),
         entity_text(subject),
-        entries,
+        entries.iter().collect(),
+        blind,
     ))
+}
+
+/// The blind that ends stored content; `None` for content that does not
+/// decode.
+fn stored_blind<F: GatewayRevisionFamilyV1>(content: &[u8]) -> Option<GatewayRevisionBlindV1> {
+    ciborium::from_reader::<ContentV1<F::Entry>, _>(content)
+        .ok()
+        .map(|ContentV1(.., blind)| blind)
 }
 
 /// The weights of stored Preference content, as the Match Score reads them.
@@ -472,7 +512,7 @@ pub(crate) fn content_bytes<F: GatewayRevisionFamilyV1>(
 pub(crate) fn preview_weights(content: &[u8]) -> Option<Vec<PreferenceWeightV1>> {
     ciborium::from_reader::<ContentV1<WeightV1>, _>(content)
         .ok()
-        .map(|ContentV1(.., weights)| {
+        .map(|ContentV1(.., weights, _)| {
             weights
                 .into_iter()
                 .map(|WeightV1(dimension, weight_micro)| PreferenceWeightV1 {
@@ -491,7 +531,7 @@ pub(crate) fn preview_weights(content: &[u8]) -> Option<Vec<PreferenceWeightV1>>
 pub(crate) fn preview_options(content: &[u8]) -> Option<Vec<PreviewOptionV1>> {
     ciborium::from_reader::<ContentV1<OptionV1>, _>(content)
         .ok()
-        .map(|ContentV1(.., options)| {
+        .map(|ContentV1(.., options, _)| {
             options
                 .into_iter()
                 .map(|OptionV1(key, _, tags, _, _)| PreviewOptionV1 { key, tags })
@@ -561,7 +601,10 @@ pub(crate) fn render<F: GatewayRevisionFamilyV1>(
         .ok()
         .zip(produced_under(record.mode()))
         .map(
-            |(ContentV1(schema_id, version, id, revision, parent, subject, entries), mode)| {
+            |(
+                ContentV1(schema_id, version, id, revision, parent, subject, entries, blind),
+                mode,
+            )| {
                 let mut body = json!({
                     "schema_id": schema_id,
                     "schema_version": version,
@@ -581,6 +624,7 @@ pub(crate) fn render<F: GatewayRevisionFamilyV1>(
                     "subject_entity_id": subject,
                     "parent_revision": parent,
                     "digest": hex(tombstone.digest()),
+                    "blind": hex(blind.into_array()),
                 });
                 body[F::MEMBER] = F::render(&entries);
                 body
@@ -631,9 +675,9 @@ pub(crate) fn store_failure(error: GatewayRevisionErrorV1) -> Response {
         GatewayRevisionErrorV1::InvalidRecord => {
             ProblemV1::internal(StatusCode::INTERNAL_SERVER_ERROR).into_response()
         }
-        GatewayRevisionErrorV1::SubjectRevisionLimit | GatewayRevisionErrorV1::Unavailable => {
-            capacity_failure(error)
-        }
+        GatewayRevisionErrorV1::SubjectRevisionLimit
+        | GatewayRevisionErrorV1::PersonKeyNotActive
+        | GatewayRevisionErrorV1::Unavailable => capacity_failure(error),
     }
 }
 
@@ -758,67 +802,218 @@ fn fresh_resource_id() -> Ulid {
     EntityId::new().inner()
 }
 
-/// The draft of one admitted request by `actor` for `principal_id`.
-fn draft<F: GatewayRevisionFamilyV1>(
+/// One admitted request, from which a draft is built under any blind.
+struct AdmittedRevisionV1<F: GatewayRevisionFamilyV1> {
     principal_id: [u8; 16],
     actor: EntityId,
-    key: &str,
+    key_digest: [u8; 32],
+    id: Ulid,
+    parent: Option<NonZeroU64>,
     entries: Vec<F::Entry>,
-    parent: Option<ParentV1>,
-) -> Result<GatewayRevisionDraftV1, RevisionFailureV1> {
-    let parent_ref = parent
-        .as_ref()
-        .map(|parent| (parent.id.to_string(), parent.revision.get()));
-    let request_digest = domain_digest(
-        REQUEST_DOMAIN,
-        &cbor(&RequestV1(
-            F::SCHEMA_ID,
-            SCHEMA_VERSION,
-            parent_ref,
-            entity_text(actor),
-            &entries,
-        )),
-    );
-    let id = parent
-        .as_ref()
-        .map_or_else(fresh_resource_id, |parent| parent.id);
-    let parent_revision = parent.map(|parent| parent.revision);
-    let revision = parent_revision.map_or(NonZeroU64::MIN, |parent| parent.saturating_add(1));
-    let content = content_bytes::<F>(id, revision, parent_revision, actor, entries);
-    GatewayRevisionDraftV1::try_new(
-        GatewayRevisionIdempotencyV1::new(
-            principal_id,
-            F::KIND,
-            domain_digest(KEY_DOMAIN, key.as_bytes()),
-            request_digest,
-        ),
-        id.to_bytes(),
-        parent_revision,
-        actor,
-        domain_digest(F::DIGEST_DOMAIN, &content),
-        content,
-    )
-    .map_err(RevisionFailureV1::from)
 }
 
-/// Commit `draft` on its own task, which owns `permit` until the commit
+impl<F: GatewayRevisionFamilyV1> AdmittedRevisionV1<F> {
+    /// The admitted request of `actor` for `principal_id` under `key`.
+    fn new(
+        principal_id: [u8; 16],
+        actor: EntityId,
+        key: &str,
+        (entries, parent): (Vec<F::Entry>, Option<ParentV1>),
+    ) -> Self {
+        Self {
+            principal_id,
+            actor,
+            key_digest: domain_digest(KEY_DOMAIN, key.as_bytes()),
+            id: parent
+                .as_ref()
+                .map_or_else(fresh_resource_id, |parent| parent.id),
+            parent: parent.map(|parent| parent.revision),
+            entries,
+        }
+    }
+
+    /// The draft of the revision whose content ends with `blind`.
+    fn draft(
+        &self,
+        blind: GatewayRevisionBlindV1,
+    ) -> Result<GatewayRevisionDraftV1, GatewayRevisionErrorV1> {
+        let parent_ref = self
+            .parent
+            .map(|parent| (self.id.to_string(), parent.get()));
+        let request_digest = domain_digest(
+            REQUEST_DOMAIN,
+            &cbor(&RequestV2(
+                F::SCHEMA_ID,
+                SCHEMA_VERSION,
+                parent_ref,
+                entity_text(self.actor),
+                &self.entries,
+                blind,
+            )),
+        );
+        let revision = self
+            .parent
+            .map_or(NonZeroU64::MIN, |parent| parent.saturating_add(1));
+        let content = content_bytes::<F>(
+            self.id,
+            revision,
+            self.parent,
+            self.actor,
+            &self.entries,
+            blind,
+        );
+        GatewayRevisionDraftV1::try_new(
+            GatewayRevisionIdempotencyV1::new(
+                self.principal_id,
+                F::KIND,
+                self.key_digest,
+                request_digest,
+            ),
+            self.id.to_bytes(),
+            self.parent,
+            self.actor,
+            domain_digest(F::DIGEST_DOMAIN, &content),
+            content,
+        )
+    }
+}
+
+/// The blind of a new revision.
+fn fresh_blind() -> GatewayRevisionBlindV1 {
+    let mut bytes = [0; 32];
+    rand::rng().fill(&mut bytes);
+    GatewayRevisionBlindV1::new(bytes)
+}
+
+/// The answer to `admitted` if its idempotency identity is recorded, without
+/// writing anything: a retry is compared under the blind of the stored
+/// content.
+fn recorded<F: GatewayRevisionFamilyV1>(
+    port: &mut dyn GatewayRevisionPortV1,
+    admitted: &AdmittedRevisionV1<F>,
+) -> Result<Option<GatewayRevisionCommitV1>, GatewayRevisionErrorV1> {
+    // The lookup reads only the identity and the subject of its draft.
+    admitted
+        .draft(GatewayRevisionBlindV1::new([0; 32]))
+        .and_then(|probe| {
+            port.gateway_revision_of_request(&probe)
+                .map(|state| (probe, state))
+        })
+        .and_then(|(probe, state)| {
+            state
+                .map(|state| match state {
+                    GatewayRevisionStateV1::Present(record) => stored_blind::<F>(record.content())
+                        .ok_or(GatewayRevisionErrorV1::InvalidRecord)
+                        .and_then(|blind| admitted.draft(blind))
+                        .and_then(|draft| port.commit_gateway_revision(draft)),
+                    erased @ GatewayRevisionStateV1::Erased(_) => replay_gateway_revision_v1(
+                        Some(erased),
+                        ERASED_GATEWAY_REVISION_REQUEST_DIGEST,
+                        &probe,
+                    ),
+                })
+                .transpose()
+        })
+}
+
+/// Give `actor` a person key, and answer whether this Gateway holds resident
+/// keys. A Gateway without them has none to give.
+async fn person_key_file(
+    gateway: &Gateway,
+    actor: EntityId,
+) -> Result<bool, GatewayRevisionErrorV1> {
+    #[cfg(target_os = "linux")]
+    {
+        match gateway.resident_person_key(actor).await {
+            Ok(_) => Ok(true),
+            Err(ResidentPersonKeyErrorV1::NoKeyFile) => Ok(false),
+            Err(ResidentPersonKeyErrorV1::Unavailable) => Err(GatewayRevisionErrorV1::Unavailable),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Only Linux holds resident keys.
+        let _ = (gateway, actor);
+        Ok(false)
+    }
+}
+
+/// The answer to a create that no key can encrypt.
+fn no_key_file() -> ProblemV1 {
+    ProblemV1::new(
+        ProblemCodeV1::IncompatibleProfile,
+        StatusCode::CONFLICT,
+        "this Gateway holds no key for personal data",
+    )
+}
+
+/// Commit the new revision of `admitted` under its actor's person key.
+async fn commit_new<F: GatewayRevisionFamilyV1>(
+    gateway: &Gateway,
+    admitted: AdmittedRevisionV1<F>,
+) -> Result<GatewayRevisionCommitV1, RevisionFailureV1> {
+    let key_file = person_key_file(gateway, admitted.actor).await?;
+    let blind = fresh_blind();
+    let committing = gateway.store.gateway_revision(move |port| {
+        // A concurrent request of the same identity may have committed.
+        recorded(port, &admitted).and_then(|answer| {
+            answer.map_or_else(
+                || {
+                    admitted
+                        .draft(blind)
+                        .and_then(|draft| port.commit_gateway_revision(draft))
+                },
+                Ok,
+            )
+        })
+    });
+    let outcome = gateway.telemetry.commit(committing).await;
+    // Without resident keys there is no key to wait for.
+    let unkeyed = (!key_file).then(no_key_file);
+    settled(outcome).map_err(|failure| {
+        unkeyed
+            .filter(|_| {
+                matches!(
+                    failure,
+                    RevisionFailureV1::Store(GatewayRevisionErrorV1::PersonKeyNotActive)
+                )
+            })
+            .map_or(failure, RevisionFailureV1::from)
+    })
+}
+
+/// The answer to a recorded request, or else the commit of its new revision.
+async fn submit<F: GatewayRevisionFamilyV1>(
+    gateway: &Gateway,
+    admitted: AdmittedRevisionV1<F>,
+) -> Result<GatewayRevisionCommitV1, RevisionFailureV1> {
+    let looked_up = gateway
+        .store
+        .gateway_revision(move |port| recorded(port, &admitted).map(|answer| (admitted, answer)))
+        .await;
+    match settled(looked_up)? {
+        (_, Some(commit)) => Ok(commit),
+        (admitted, None) => commit_new(gateway, admitted).await,
+    }
+}
+
+/// [`submit`] on its own task, which owns `permit` until the commit
 /// completes, so a cancelled request never releases the authority fence
 /// early.
-async fn commit_holding(
+async fn submit_holding<F: GatewayRevisionFamilyV1>(
     gateway: Gateway,
     permit: GatewayOperationPermitV1,
-    draft: GatewayRevisionDraftV1,
-) -> Result<Result<GatewayRevisionCommitV1, GatewayRevisionErrorV1>, StoreExecutorError> {
+    admitted: AdmittedRevisionV1<F>,
+) -> Result<GatewayRevisionCommitV1, RevisionFailureV1> {
     tokio::spawn(async move {
-        let committing = gateway
-            .store
-            .gateway_revision(move |port| port.commit_gateway_revision(draft));
-        let outcome = gateway.telemetry.commit(committing).await;
+        let outcome = submit(&gateway, admitted).await;
         drop(permit);
         outcome
     })
     .await
-    .unwrap_or(Err(StoreExecutorError::Unhealthy))
+    .unwrap_or(Err(RevisionFailureV1::Executor(
+        StoreExecutorError::Unhealthy,
+    )))
 }
 
 /// The answer to one committed or replayed request.
@@ -864,29 +1059,22 @@ async fn create_under<F: GatewayRevisionFamilyV1>(
     };
     let admitted = request::<F>(body)
         .and_then(F::admit)
-        .map_err(RevisionFailureV1::from)
-        .and_then(|(entries, parent)| draft::<F>(principal_id, actor, key, entries, parent));
-    let draft = match admitted {
-        Ok(draft) => draft,
-        Err(failure) => return failure.into_response(),
+        .map(|admitted| AdmittedRevisionV1::<F>::new(principal_id, actor, key, admitted));
+    let admitted = match admitted {
+        Ok(admitted) => admitted,
+        Err(problem) => return problem.into_response(),
     };
-    let outcome = commit_holding(gateway.clone(), permit, draft).await;
-    settled(outcome).map_or_else(RevisionFailureV1::into_response, committed::<F>)
+    let settled = submit_holding(gateway.clone(), permit, admitted).await;
+    settled.map_or_else(RevisionFailureV1::into_response, committed::<F>)
 }
 
-/// The answer to `actor`'s read of one revision state.
-fn read_answer<F: GatewayRevisionFamilyV1>(
-    state: Option<GatewayRevisionStateV1>,
-    actor: EntityId,
-) -> Response {
+/// The answer to a read of one revision state, as it was loaded for its
+/// reader.
+fn read_answer<F: GatewayRevisionFamilyV1>(state: Option<GatewayRevisionStateV1>) -> Response {
     match state {
-        Some(GatewayRevisionStateV1::Present(record)) if record.tombstone().subject() == actor => {
-            answer::<F>(StatusCode::OK, &record)
-        }
-        Some(GatewayRevisionStateV1::Erased(tombstone)) if tombstone.subject() == actor => {
-            deleted()
-        }
-        _ => not_found(),
+        Some(GatewayRevisionStateV1::Present(record)) => answer::<F>(StatusCode::OK, &record),
+        Some(GatewayRevisionStateV1::Erased(_)) => deleted(),
+        None => not_found(),
     }
 }
 
@@ -916,12 +1104,10 @@ pub(crate) async fn read<F: GatewayRevisionFamilyV1, O: OperationSpecV1>(
     };
     let loaded = gateway
         .store
-        .gateway_revision(move |port| port.load_gateway_revision(key))
+        .gateway_revision(move |port| port.load_gateway_revision_of(key, actor))
         .await;
     drop(permit);
-    settled(loaded).map_or_else(RevisionFailureV1::into_response, |state| {
-        read_answer::<F>(state, actor)
-    })
+    settled(loaded).map_or_else(RevisionFailureV1::into_response, read_answer::<F>)
 }
 
 #[cfg(test)]

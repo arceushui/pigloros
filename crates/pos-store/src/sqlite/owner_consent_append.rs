@@ -30,7 +30,9 @@ use pos_core::{
     CanonicalBytes, ConsentGrantPolicyV1, EntityId, Event, EventDraft, EventStore,
     KeyRegistryStateV1, Kind, OwnerConsentPermitV1, TimelineEventEnvelopeInputV1,
 };
-use pos_crypto::consent_grant::{ConsentGrantPayloadV1, CONSENT_GRANTED_V1_EVENT_TYPE};
+use pos_crypto::consent_grant::{
+    ConsentGrantPayloadV1, ConsentPurposeCiphertextV1, CONSENT_GRANTED_V1_EVENT_TYPE,
+};
 use pos_crypto::subject_ciphertext::SubjectCiphertextV1;
 use pos_crypto::subject_key::subject_owner_id;
 
@@ -260,7 +262,10 @@ fn payload_matches_grant(
 ) -> bool {
     ConsentGrantPayloadV1::from_bytes(payload.as_slice()).is_ok_and(|grant| {
         policy_matches(grant.policy(), input, (subject, grantee))
-            && purpose_matches(grant.encrypted_purpose(), input, epoch)
+            && matches!(
+                grant.encrypted_purpose(),
+                ConsentPurposeCiphertextV1::Owner(purpose) if purpose_matches(purpose, input, epoch)
+            )
     })
 }
 

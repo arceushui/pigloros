@@ -9964,14 +9964,25 @@ fn commit_revision(
         .with_gateway_revisions(|port| port.commit_gateway_revision(draft).map(drop))?)
 }
 
-/// Whether the actor's revision commits are fenced, and that another actor's
-/// never are. `round` keeps the keys of repeated calls on one host apart.
-fn assert_revision_fence(host: &mut ErasureExecutionHostV1, fenced: bool, round: u8) -> TestResult {
-    let actor_result = if fenced {
-        Err(pos_core::GatewayRevisionErrorV1::SubjectFrozen)
-    } else {
-        Ok(())
-    };
+/// What the commit of an actor answers on a host that fences nothing and
+/// holds no person key of theirs.
+const UNFENCED_WITHOUT_KEY: Result<(), pos_core::GatewayRevisionErrorV1> =
+    Err(pos_core::GatewayRevisionErrorV1::PersonKeyNotActive);
+
+/// That the actor's revision commit answers `actor_result` and that another
+/// actor's is never fenced. `round` keeps the keys of repeated calls on one
+/// host apart.
+fn assert_revision_fence(
+    host: &mut ErasureExecutionHostV1,
+    actor_result: Result<(), pos_core::GatewayRevisionErrorV1>,
+    round: u8,
+) -> TestResult {
+    // Only a commit that succeeds needs the actor's key: a fenced one ends
+    // before it, and some hosts register the actor's subject key without one.
+    if actor_result.is_ok() {
+        host.assign_test_person_key(actor())?;
+    }
+    host.assign_test_person_key(other_actor())?;
     assert_eq!(commit_revision(host, actor(), 2 * round + 1)?, actor_result);
     assert_eq!(commit_revision(host, other_actor(), 2 * round + 2)?, Ok(()));
     Ok(())
@@ -9996,9 +10007,10 @@ fn awaiting_host(attempted: &Attempted) -> TestResult<ErasureExecutionHostV1> {
 #[test]
 fn a_frozen_subject_cannot_commit_a_revision() -> TestResult {
     let attempted = attempted_actor()?;
-    assert_revision_fence(&mut attempted.host()?, true, 0)?;
+    let frozen = Err(pos_core::GatewayRevisionErrorV1::SubjectFrozen);
+    assert_revision_fence(&mut attempted.host()?, frozen, 0)?;
     let mut host = awaiting_host(&attempted)?;
-    assert_revision_fence(&mut host, true, 1)
+    assert_revision_fence(&mut host, frozen, 1)
 }
 
 #[test]
@@ -10006,7 +10018,7 @@ fn the_revision_fence_ends_at_the_receipt() -> TestResult {
     let attempted = attempted_actor()?;
     attempted.completed()?;
     let mut host = attempted.host()?;
-    assert_revision_fence(&mut host, false, 0)
+    assert_revision_fence(&mut host, UNFENCED_WITHOUT_KEY, 0)
 }
 
 #[test]
@@ -10014,7 +10026,7 @@ fn the_revision_fence_ends_at_a_partial_failure_receipt() -> TestResult {
     let attempted = attempted_actor()?;
     attempted.partially_failed()?;
     let mut host = attempted.host()?;
-    assert_revision_fence(&mut host, false, 0)
+    assert_revision_fence(&mut host, UNFENCED_WITHOUT_KEY, 0)
 }
 
 #[test]
@@ -10026,7 +10038,7 @@ fn a_revoked_bundle_request_holds_no_revision_fence() -> TestResult {
     new.issued_by = OTHER_ROOT.to_owned();
     let case = Case::signed(&new, &other_root(), &[signer_key_id.as_str()])?;
     let mut host = attempted.store.host(&case, 4_096)?;
-    assert_revision_fence(&mut host, false, 0)
+    assert_revision_fence(&mut host, UNFENCED_WITHOUT_KEY, 0)
 }
 
 /// Submit the first request of the fixture's host.
@@ -10055,14 +10067,14 @@ fn authorize_request_one(host: &mut ErasureExecutionHostV1, head: u64) -> TestRe
 fn assert_unfenced_until_authorized(adapter: Adapter) -> TestResult {
     let (mut fixture, ()) = Fixture::local(adapter, &GrantShape::standard(), 4_096, |_| Ok(()))?;
     submit_request_one(&mut fixture.host)?;
-    assert_revision_fence(&mut fixture.host, false, 0)?;
+    assert_revision_fence(&mut fixture.host, Ok(()), 0)?;
     authorize_then_assert_unfenced(&mut fixture)
 }
 
 /// Authorize the first request, which still fences nothing.
 fn authorize_then_assert_unfenced(fixture: &mut Fixture) -> TestResult {
     authorize_request_one(&mut fixture.host, fixture.head)?;
-    assert_revision_fence(&mut fixture.host, false, 1)
+    assert_revision_fence(&mut fixture.host, Ok(()), 1)
 }
 
 #[test]

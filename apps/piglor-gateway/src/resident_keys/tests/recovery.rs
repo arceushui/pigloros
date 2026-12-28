@@ -1,6 +1,11 @@
 //! Restoring, starting again and confirming a database.
 
-use pos_core::ResidentKeyStateV1;
+use pos_core::{
+    EventStore as _, GatewayRevisionDraftV1, GatewayRevisionIdempotencyV1, GatewayRevisionKeyV1,
+    GatewayRevisionKindV1, GatewayRevisionPortV1, GatewayRevisionStateV1, ResidentErasureClassV1,
+    ResidentKeyStateV1, ResidentPersonDestructionV1,
+};
+use pos_crypto::person_record::{PersonKeyV1, PersonRowV1};
 use pos_crypto::resident::copy::seal_resident_copy_v1;
 use pos_crypto::resident::keys::ResidentSigningSeedV1;
 use pos_crypto::resident::text::ResidentReceiptTextV1;
@@ -22,7 +27,7 @@ const NOTHING_TO_AGREE: &str =
     "There is nothing to agree to: run this again without an agreement at the end.";
 const NOT_WRITTEN: &str =
     "The key file wasn't changed. Check the disk and its free space, then run this again.";
-const LOST_NOT_RECORDED: &str = "The new key file is written, but the database couldn't record the keys that it lacks, so the next start is refused for lost keys. Check the database, then run this command again. If the next start is still refused for lost keys, run start-again, which records them.";
+const LOST_NOT_RECORDED: &str = "The new key file is written, but the database couldn't record the keys that it lacks. Don't start the Gateway: check the database, then run start-again, which records them and erases their revisions. After start-again-without-old-file, run that once more first, which puts the new credential in place.";
 const UNREADABLE_LOSS: &str = "The key file that is there can't be opened. If it is replaced, any keys of rooms without a backup that are only in it are lost, and their number isn't known. To accept that, run this again with unreadable at the end.";
 
 fn unknown(count: usize) -> String {
@@ -281,6 +286,40 @@ fn an_old_key_file_is_not_confirmed() -> TestResult {
     Ok(())
 }
 
+/// Commits a revision of `person` as a row under their person key `[4; 16]`.
+fn commit_revision(fixture: &Fixture, person: EntityId) -> TestResult<GatewayRevisionKeyV1> {
+    commit_revision_of(fixture, person, 8)
+}
+
+/// [`commit_revision`] of the resource `[resource; 16]`.
+fn commit_revision_of(
+    fixture: &Fixture,
+    person: EntityId,
+    resource: u8,
+) -> TestResult<GatewayRevisionKeyV1> {
+    let kind = GatewayRevisionKindV1::Preference;
+    let revision = GatewayRevisionKeyV1::new(kind, [resource; 16], NonZeroU64::MIN);
+    // A store checks what a row names and opens none, so any key serves.
+    let material = ResidentKeyV1::new([4; 16], [1; 32])?;
+    let key = PersonKeyV1 {
+        key: &material,
+        person,
+        epoch: 1,
+    };
+    let row = PersonRowV1::encrypt(key, revision, b"content")?;
+    fixture
+        .store()?
+        .commit_gateway_revision(GatewayRevisionDraftV1::try_new(
+            GatewayRevisionIdempotencyV1::new([1; 16], kind, [resource; 32], [3; 32]),
+            [resource; 16],
+            None,
+            person,
+            [9; 32],
+            row.as_bytes().to_vec(),
+        )?)?;
+    Ok(revision)
+}
+
 #[test]
 fn starting_again_keeps_the_assigned_keys_and_records_the_lost_ones() -> TestResult {
     let fixture = Fixture::switched_on()?;
@@ -296,6 +335,7 @@ fn starting_again_keeps_the_assigned_keys_and_records_the_lost_ones() -> TestRes
         digest,
         WallTime::from_micros(0),
     )?;
+    let revision = commit_revision(&fixture, person)?;
     fixture.hand_out([7; 16])?;
     let file_id = fixture.file_id()?;
     let before = fs::read(fixture.key_path())?;
@@ -309,7 +349,7 @@ fn starting_again_keeps_the_assigned_keys_and_records_the_lost_ones() -> TestRes
     assert_eq!(
         report,
         format!(
-            "Started again: a new key file under the same file key.\nKey file: id {}, number 1.\nRecorded in the database as gone: 1 keys and 1 person keys.\n{AFTER}",
+            "Started again: a new key file under the same file key.\nKey file: id {}, number 1.\nRecorded in the database as gone: 1 keys and 1 person keys.\nPreference and option revisions that no key opens, erased now: 1.\n{AFTER}",
             fixture.file_id()?
         )
     );
@@ -322,6 +362,162 @@ fn starting_again_keeps_the_assigned_keys_and_records_the_lost_ones() -> TestRes
     ] {
         assert_eq!(fixture.row_state(key_id)?, Some(state));
     }
+    assert!(matches!(
+        fixture.store()?.load_gateway_revision(revision)?,
+        Some(GatewayRevisionStateV1::Erased(_))
+    ));
+    Ok(())
+}
+
+/// An older database still shows a person key that an erasure of the log has
+/// deleted, and one that waits to be destroyed. Starting again leaves their
+/// rows and records to the next start, and turns their revisions into
+/// tombstones, which it counts once.
+#[test]
+fn starting_again_erases_the_revisions_of_keys_an_older_database_still_shows() -> TestResult {
+    let fixture = Fixture::switched_on()?;
+    let database = fixture.database()?;
+    let [logged, pending] = [6, 7].map(|byte| EntityId::from_ulid(Ulid::from_bytes([byte; 16])));
+    for (key_id, person) in [([4; 16], logged), ([5; 16], pending)] {
+        fixture.store()?.assign_resident_person_key(
+            key_id,
+            person,
+            Hash::from_bytes([key_id[0]; 32]),
+            WallTime::from_micros(0),
+        )?;
+    }
+    let revisions = [
+        commit_revision(&fixture, logged)?,
+        commit_revision_of(&fixture, pending, 9)?,
+    ];
+    fixture.store()?.begin_resident_person_key_destruction(
+        [5; 16],
+        ResidentPersonDestructionV1::LogEntry(Hash::from_bytes([3; 32])),
+    )?;
+    let mut file = fixture.file()?;
+    let erasure_id = Ulid::from_bytes([7; 16]);
+    file.shared.log.push(ResidentLogEntryV1 {
+        number: file.shared.number,
+        time: WallTime::from_micros(NOW),
+        deletion: ResidentDeletionV1::Erasure {
+            person: logged,
+            key_ids: vec![[4; 16]],
+            erasure_id,
+            request_digest: pos_core::local_erasure_request_v1(erasure_id)?,
+            class: ResidentErasureClassV1::PrivateSubjectData,
+        },
+    });
+    fixture.write_file(&file)?;
+    let keys = || -> TestResult<_> {
+        let store = fixture.store()?;
+        let rows = [store.resident_key([4; 16])?, store.resident_key([5; 16])?];
+        let registry = store.load_key_registry()?;
+        Ok((rows, registry))
+    };
+    let before = keys()?;
+
+    for erased in [2, 0] {
+        let report = fixture.done(&["start-again", &database])?;
+        assert_eq!(
+            report,
+            format!(
+                "Started again: a new key file under the same file key.\nKey file: id {}, number 1.\nRecorded in the database as gone: 0 keys and 0 person keys.\nPreference and option revisions that no key opens, erased now: {erased}.\n{AFTER}",
+                fixture.file_id()?
+            )
+        );
+        // The first key stays active, and the second keeps waiting under its
+        // authorization.
+        assert_eq!(keys()?, before);
+    }
+    let states = before.0.map(|row| row.map(|row| row.state));
+    assert_eq!(
+        states,
+        [
+            Some(ResidentKeyStateV1::Active),
+            Some(ResidentKeyStateV1::DestructionPending)
+        ]
+    );
+    for revision in revisions {
+        assert!(matches!(
+            fixture.store()?.load_gateway_revision(revision)?,
+            Some(GatewayRevisionStateV1::Erased(_))
+        ));
+    }
+    Ok(())
+}
+
+/// A start-again that stops before it records the lost keys is finished by
+/// another run, which still counts and erases the revisions.
+#[test]
+fn starting_again_again_erases_the_revisions_that_an_earlier_run_could_not() -> TestResult {
+    let fixture = Fixture::switched_on()?;
+    let database = fixture.database()?;
+    let person = EntityId::from_ulid(Ulid::from_bytes([6; 16]));
+    fixture.store()?.assign_resident_person_key(
+        [4; 16],
+        person,
+        Hash::from_bytes([2; 32]),
+        WallTime::from_micros(0),
+    )?;
+    let revision = commit_revision(&fixture, person)?;
+    let other = rusqlite::Connection::open(&database)?;
+    other.execute_batch(
+        "CREATE TRIGGER keep_inserts BEFORE INSERT ON resident_records
+         BEGIN SELECT RAISE(ABORT, 'kept'); END;
+         CREATE TRIGGER keep_updates BEFORE UPDATE ON resident_records
+         BEGIN SELECT RAISE(ABORT, 'kept'); END;",
+    )?;
+    assert_eq!(fixture.refused(&["start-again", &database])?.0, 1);
+    assert!(matches!(
+        fixture.store()?.load_gateway_revision(revision)?,
+        Some(GatewayRevisionStateV1::Present(_))
+    ));
+    other.execute_batch("DROP TRIGGER keep_inserts; DROP TRIGGER keep_updates;")?;
+
+    let report = fixture.done(&["start-again", &database])?;
+    assert_eq!(
+        report,
+        format!(
+            "Started again: a new key file under the same file key.\nKey file: id {}, number 1.\nRecorded in the database as gone: 0 keys and 1 person keys.\nPreference and option revisions that no key opens, erased now: 1.\n{AFTER}",
+            fixture.file_id()?
+        )
+    );
+    assert!(matches!(
+        fixture.store()?.load_gateway_revision(revision)?,
+        Some(GatewayRevisionStateV1::Erased(_))
+    ));
+    Ok(())
+}
+
+/// Starting again without the old key file erases every person's revisions.
+#[test]
+fn starting_again_without_the_old_file_erases_the_revisions() -> TestResult {
+    let fixture = Fixture::switched_on()?;
+    let database = fixture.database()?;
+    let person = EntityId::from_ulid(Ulid::from_bytes([6; 16]));
+    fixture.store()?.assign_resident_person_key(
+        [4; 16],
+        person,
+        Hash::from_bytes([2; 32]),
+        WallTime::from_micros(0),
+    )?;
+    let revision = commit_revision(&fixture, person)?;
+    fs::remove_file(fixture.key_path())?;
+    fixture.new_file_key()?;
+
+    let report = fixture.done(&["start-again-without-old-file", &database])?;
+    let file = fixture.file_under(&NEW)?;
+    let id = format!("{:032x}", u128::from_be_bytes(file.shared.file_id));
+    assert_eq!(
+        report,
+        format!(
+            "Started again: a new key file under the new file key.\nKey file: id {id}, number 1.\nRecorded in the database as gone: 0 keys and 1 person keys.\nPreference and option revisions that no key opens, erased now: 1.\nIt has no backup. Set one up with set-up-backup if you want one.\n{AFTER}\n{SWITCHED_ON_TAIL}"
+        )
+    );
+    assert!(matches!(
+        fixture.store()?.load_gateway_revision(revision)?,
+        Some(GatewayRevisionStateV1::Erased(_))
+    ));
     Ok(())
 }
 
@@ -334,7 +530,7 @@ fn starting_again_keeps_the_backup() -> TestResult {
     assert_eq!(
         report,
         format!(
-            "Started again: a new key file under the same file key.\nKey file: id {}, number 1.\nRecorded in the database as gone: 0 keys and 0 person keys.\nChecking key: {signer}\nThe copy at the second place is of the old key file and isn't overwritten: remove it. No deletion is final until a new copy is confirmed.\n{AFTER}",
+            "Started again: a new key file under the same file key.\nKey file: id {}, number 1.\nRecorded in the database as gone: 0 keys and 0 person keys.\nPreference and option revisions that no key opens, erased now: 0.\nChecking key: {signer}\nThe copy at the second place is of the old key file and isn't overwritten: remove it. No deletion is final until a new copy is confirmed.\n{AFTER}",
             fixture.file_id()?
         )
     );
@@ -488,7 +684,7 @@ fn starting_again_without_the_old_file_writes_one_under_the_new_key() -> TestRes
     assert_eq!(
         report,
         format!(
-            "Started again: a new key file under the new file key.\nKey file: id {id}, number 1.\nRecorded in the database as gone: 1 keys and 0 person keys.\nIt has no backup. Set one up with set-up-backup if you want one.\n{AFTER}\n{SWITCHED_ON_TAIL}"
+            "Started again: a new key file under the new file key.\nKey file: id {id}, number 1.\nRecorded in the database as gone: 1 keys and 0 person keys.\nPreference and option revisions that no key opens, erased now: 0.\nIt has no backup. Set one up with set-up-backup if you want one.\n{AFTER}\n{SWITCHED_ON_TAIL}"
         )
     );
     assert!(file.host.backup.is_none());

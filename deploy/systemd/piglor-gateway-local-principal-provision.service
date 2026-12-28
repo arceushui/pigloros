@@ -11,6 +11,13 @@ UMask=0077
 StateDirectory=pigloros
 StateDirectoryMode=0700
 LoadCredentialEncrypted=pigloros.local-principal:/etc/credstore.encrypted/pigloros.local-principal.cred
+# Loaded by name from the credential store, and skipped while missing: what a
+# document with consents needs once resident keys are on.
+LoadCredentialEncrypted=pigloros.gateway-revocation-signer:pigloros.gateway-revocation-signer.cred
+LoadCredentialEncrypted=pigloros.resident-keys:pigloros.resident-keys.cred
+LoadCredentialEncrypted=pigloros.local-erasure-bundle:pigloros.local-erasure-bundle.cred
+LoadCredentialEncrypted=pigloros.local-erasure-bundle-signature:pigloros.local-erasure-bundle-signature.cred
+LoadCredentialEncrypted=pigloros.release-trust:pigloros.release-trust.cred
 ExecStart=/usr/bin/piglor-gateway provision-local-principal /var/lib/pigloros/gateway.db
 NoNewPrivileges=yes
 PrivateMounts=yes

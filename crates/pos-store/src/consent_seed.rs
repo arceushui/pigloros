@@ -12,22 +12,8 @@ use pos_core::{
     KeyRegistryStateV1, PublicKey, Signature, TimelineEventEnvelopeV1, TimelineId,
 };
 
-use crate::{memory::MemoryStore, sqlite::SqliteStore, AppendScreenV1};
-
-/// The screen of a seeded append: only geographic Events stay refused.
-pub(crate) struct ConsentSeedScreenV1;
-
-impl AppendScreenV1 for ConsentSeedScreenV1 {
-    fn screen(events: &[Event], timeline: TimelineId) -> Result<(), CoreError> {
-        match events
-            .iter()
-            .find(|event| pos_core::is_geographic_event_type(&event.event_type))
-        {
-            Some(_) => Err(CoreError::TimelineNotFound(timeline)),
-            None => Ok(()),
-        }
-    }
-}
+use crate::consent_grant_append::ConsentAppendScreenV1;
+use crate::{memory::MemoryStore, sqlite::SqliteStore};
 
 /// A store that can append a signed consent Event for a test fixture.
 pub trait ConsentSeedingStoreV1: EventStore {
@@ -69,7 +55,7 @@ impl ConsentSeedingStoreV1 for MemoryStore {
             &CanonicalBytes,
         ) -> Result<Signature, CoreError>,
     ) -> Result<Event, CoreError> {
-        self.append_timeline_signed_screened::<ConsentSeedScreenV1>(
+        self.append_timeline_signed_screened::<ConsentAppendScreenV1>(
             timeline,
             expected_registry,
             draft,
@@ -96,7 +82,7 @@ impl ConsentSeedingStoreV1 for SqliteStore {
             &CanonicalBytes,
         ) -> Result<Signature, CoreError>,
     ) -> Result<Event, CoreError> {
-        self.append_timeline_signed_screened::<ConsentSeedScreenV1>(
+        self.append_timeline_signed_screened::<ConsentAppendScreenV1>(
             timeline,
             expected_registry,
             draft,

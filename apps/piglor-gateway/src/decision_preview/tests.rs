@@ -28,7 +28,7 @@ use crate::{
         actor, entity, interrupted, raw_revision, seeded, ACTOR, PRINCIPAL,
     },
     local_principal::{
-        local_gateway_with_catalogue, owner_seed::seed_owner_grants, provision_on_host,
+        local_gateway_with_catalogue, owner_seed::seed_gateway_grants, provision_on_host,
         LocalConsentDraftV1, LocalConsentGrantDraftV1, LocalPrincipalProvisionV1,
     },
     mode_profile::{bind_test_store, test_attach_host, test_binding},
@@ -222,7 +222,7 @@ pub(crate) async fn served_granting(
     };
     let provisioned = provision(extra, grant)?;
     provision_on_host(&mut host()?, &provisioned)?;
-    seed_owner_grants(&path, &provisioned)?;
+    seed_gateway_grants(&path, &provisioned)?;
     provision_on_host(&mut host()?, &provisioned)?;
     composed_on(host()?, catalogue).await
 }
@@ -236,13 +236,16 @@ pub(crate) async fn restarted_on(
         &[EntityId],
     ),
 ) -> TestResult<Served> {
-    let host = open_recovered_erasure_host(
+    let mut host = open_recovered_erasure_host(
         StoreConfig::Sqlite {
             path: store_path(directory)?,
         },
         GatewayHostStoreV1::Standard,
         &ErasureCoordinatorCompositionV1::closed(),
     )?;
+    // The stored revisions are person rows, which a host opens only with a
+    // key file.
+    host.assign_test_person_key(actor()?)?;
     composed_on(host, catalogue).await
 }
 
