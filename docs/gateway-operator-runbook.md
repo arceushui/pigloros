@@ -70,7 +70,7 @@ The reason is in the journal, mostly on a line that starts with `Error:`.
 | `local erasure bundle ...` or `erasure trust anchor was rotated` | [Local erasure authority](../apps/piglor-gateway/README.md#local-erasure-authority) |
 | `authority record is unreadable or conflicts` | [Restore](#restore) |
 | `air-gapped-no-route refused` | The unit was changed. Install the shipped Air-Gapped unit again |
-| `the database is newer than this program`, or `the database was not made by this version of the program` | Nothing was written. Install the program that made the database, or [restore](#restore) a backup that this program made |
+| `the database is newer than this program`, or `the database was not made by this version of the program` | Nothing was written, and this release can't convert the database. Install the program that made it, or [restore](#restore) a backup that this program made |
 
 On a host with [resident keys](resident-keys-operator-guide.md), the key file can stop a start too.
 Nothing is changed then.
@@ -150,6 +150,10 @@ Destroy, with its manifest:
 
 Never upgrade without a backup: it is the only way back.
 
+**This release can't upgrade a database of another store version.** It has no migration. An upgrade
+keeps the data only if both programs use the same store version. If they don't, the new program
+refuses to start and writes nothing, and only a program with the database's store version opens it.
+
 ```bash
 systemctl stop piglor-gateway
 piglor-gateway-database back-up /mnt/backup/gateway
@@ -159,9 +163,9 @@ install -o root -g root -m 0755 piglor-gateway /usr/bin/piglor-gateway
 systemctl start piglor-gateway
 ```
 
-If the start says `the database was not made by this version of the program`, this release can't
-take the database over. Nothing was written: install `/root/previous/piglor-gateway` again and
-start.
+If the start says `the database was not made by this version of the program`, the new program can't
+take the database over. Nothing was written: install `/root/previous/piglor-gateway` again, with the
+old unit files if you changed them, and start.
 
 If the release changes unit files, install them and run `systemctl daemon-reload` before the start.
 Then check health. Write the old digest and the backup's name on the [record sheet](#record-sheet).
