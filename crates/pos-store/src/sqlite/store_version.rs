@@ -434,9 +434,10 @@ mod tests {
             let directory = tempfile::tempdir()?;
             let path = text(&directory.path().join("store.db"))?.to_owned();
             let said = stopped_at(&path, stage)?;
+            // The read-only validations accept these two stops: only the number refuses them.
             assert_eq!(
                 said.contains("not finished"),
-                stage == "user_version=1",
+                ["counterfactual_forks", "user_version=1"].contains(&stage),
                 "{stage}: {said}"
             );
             let (version, objects) = state(&path)?;
