@@ -35,7 +35,7 @@
       "statuses": [
         409
       ],
-      "description": "The request binds an execution or conformance profile this deployment cannot serve."
+      "description": "The request binds an execution or conformance profile this deployment cannot serve, or is an action admitted under the Gateway's live profile, which the request does not name, that the current trust policy refuses."
     },
     {
       "code": "unauthenticated",

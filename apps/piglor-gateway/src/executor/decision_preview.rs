@@ -506,15 +506,14 @@ fn stored_result(event: &Event, preview_id: EventId) -> PreviewResult<StoredResu
         .ok_or(DecisionPreviewErrorV1::Internal)
 }
 
-/// The servable ADR-058 profiles of a bound mode (README rule 3).
+/// The profiles a Decision Preview may name in a bound mode.
+///
+/// It is the servable set of README rule 3 without `replay-v1`, which only
+/// folds committed history.
 fn servable(mode: GatewayModeProfileIdV1, profile_id: &str) -> bool {
-    let family: [&str; 3] = match mode {
-        GatewayModeProfileIdV1::Local => ["replay-v1", "deterministic-local-v1", "live-local-v1"],
-        GatewayModeProfileIdV1::AirGapped => [
-            "replay-v1",
-            "deterministic-air-gapped-v1",
-            "live-air-gapped-v1",
-        ],
+    let family: [&str; 2] = match mode {
+        GatewayModeProfileIdV1::Local => ["deterministic-local-v1", "live-local-v1"],
+        GatewayModeProfileIdV1::AirGapped => ["deterministic-air-gapped-v1", "live-air-gapped-v1"],
     };
     family.contains(&profile_id)
 }

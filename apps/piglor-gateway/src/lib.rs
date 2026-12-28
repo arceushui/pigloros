@@ -49,6 +49,16 @@ mod http;
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod installed_store_refusal_tests;
+// Public so its crate-only items satisfy `unreachable_pub` and
+// `clippy::redundant_pub_crate`, as `host_timelines` above.
+#[cfg(target_os = "linux")]
+pub mod installed_profiles;
+#[cfg(not(target_os = "linux"))]
+#[path = "installed_profiles_closed.rs"]
+pub mod installed_profiles;
+// Public so its crate-only items satisfy `unreachable_pub` and
+// `clippy::redundant_pub_crate`, as `host_timelines` above.
+pub mod launch_composition;
 pub mod ledger_config;
 #[cfg(target_os = "linux")]
 pub mod local_erasure_composition;
@@ -123,6 +133,7 @@ pub use authorization::{
 #[cfg(test)]
 pub use http::PROTECTED_ROUTES;
 pub use http::{router, router_for_addr, spectator_router, AppState};
+pub use launch_composition::PositiveRegistrationV1;
 pub use ledger_config::{LedgerConfig, LedgerGateway, LedgerWriteMode};
 pub use operation::{GatewayOperationPermitV1, OperationAuthority, OperationSpecV1};
 #[cfg(test)]
@@ -1546,6 +1557,8 @@ pub struct Gateway {
     consent_history_locks: Arc<ConsentHistoryLocks>,
     pending_consent_cleanup: Arc<tokio::sync::Mutex<Vec<AppendDedupScope>>>,
     action_registry: Arc<PluginRegistry>,
+    /// Whether the launch composition registered into it, or why not.
+    registration: launch_composition::LaunchRegistrationV1,
     authorization: Option<Arc<GatewayAuthorization>>,
     /// Whether protected operations need [`Self::authorization`] (always set
     /// with it), so a composition without its authorizer fails closed.
@@ -1587,6 +1600,9 @@ const GATEWAY_ALLOWED_ACTION_KINDS: [&str; 2] = ["impulse", "target_velocity"];
 
 const GATEWAY_CATALOGUE_VERSION: u32 = 1;
 
+/// The name of the reviewed Gateway action entry.
+const GATEWAY_ACTION_ENTRY: &str = "gateway-world-actions";
+
 struct GatewayActionPlugin {
     id: PluginId,
 }
@@ -1597,7 +1613,7 @@ impl Plugin for GatewayActionPlugin {
     }
 
     fn name(&self) -> &'static str {
-        "gateway-world-actions"
+        GATEWAY_ACTION_ENTRY
     }
 
     fn capability(&self) -> Capability {
@@ -1864,12 +1880,10 @@ fn bind_action_registry_erasure_gate(
 fn gateway_empty_action_registry(
     authority: ConsentAuthority,
     gate: Arc<dyn ErasureGate>,
-) -> Arc<PluginRegistry> {
-    Arc::new(
-        PluginRegistry::new()
-            .with_consent_authority(authority)
-            .with_erasure_gate(gate),
-    )
+) -> PluginRegistry {
+    PluginRegistry::new()
+        .with_consent_authority(authority)
+        .with_erasure_gate(gate)
 }
 
 #[cfg(test)]
@@ -2024,6 +2038,10 @@ pub enum GatewayError {
     /// current at its admission serialization point.
     #[error("action observation is stale")]
     ActionObservationStale,
+    /// The current trust policy refuses the live execution profile a fresh
+    /// action needs; no approver ran and nothing was committed.
+    #[error("the current trust policy refuses the live execution profile")]
+    IncompatibleProfile,
     /// Requested poll page is outside the Gateway bounds.
     #[error("event poll limit must be between 1 and {maximum}")]
     InvalidPageLimit { maximum: usize },
@@ -2307,9 +2325,17 @@ fn action_command_error(error: executor::ActionCommandError, maximum: u64) -> Ga
         executor::ActionCommandError::Executor(error) => error.into(),
         executor::ActionCommandError::Authorization(error) => map_authorization_error(&error),
         executor::ActionCommandError::Admission(error) => human_admission_failure(error, maximum),
-        #[cfg(test)]
-        executor::ActionCommandError::AdmissionUnavailable => {
-            GatewayError::ActionAuthorizationUnavailable
+        executor::ActionCommandError::Unadmitted(reason) => reason.gateway_error(),
+    }
+}
+
+impl executor::UnadmittedActionV1 {
+    /// The Gateway error that answers the refused command.
+    const fn gateway_error(self) -> GatewayError {
+        match self {
+            Self::LiveRowRefused => GatewayError::IncompatibleProfile,
+            #[cfg(test)]
+            Self::NoAdmissionPort => GatewayError::ActionAuthorizationUnavailable,
         }
     }
 }
@@ -2757,6 +2783,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
             telemetry: crate::telemetry::TelemetryV1::default(),
         }
@@ -2793,6 +2820,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
             telemetry: crate::telemetry::TelemetryV1::default(),
         }
@@ -2871,16 +2899,18 @@ impl Gateway {
             broadcast::channel(EVENT_BUS_CAPACITY).0,
             GatewayLimits::LOCAL_DEFAULT,
             false,
-            Ok(gateway_empty_action_registry(
+            Ok(Arc::new(gateway_empty_action_registry(
                 consent_authority.clone(),
                 gate,
-            )),
+            ))),
             consent_authority,
             protection,
         )
     }
 
-    /// Construct an action-capable Gateway over one recovered erasure host.
+    /// Construct an action-capable Gateway over one recovered erasure host,
+    /// for tests only: it installs no execution profile, and neither its
+    /// registration nor any request is checked against the trust policy.
     ///
     /// The host remains the exclusive owner of the [`pos_core::store::EventStore`]; the action
     /// registry receives only the same read-only containment gate used by the
@@ -2890,26 +2920,36 @@ impl Gateway {
     /// The bound execution mode `mode` selects the registration profile and
     /// enters every admission's execution-profile security revision.
     ///
+    /// The reviewed Gateway entry registers only where `registration` allows
+    /// it, and the host table alone then decides. A refused registration
+    /// leaves the action registry empty and [`Self::registration_active`]
+    /// false; it does not fail the composition.
+    ///
     /// # Errors
     /// Returns [`CoreError::ModeBindingStale`] when the host's store is not
     /// bound to `mode`, [`GatewayError::AuthorizationUnavailable`] when `mode`
-    /// refuses `authorization`, or a store or action-registry error if the
-    /// recovered host or its declared output policy cannot be bound.
+    /// refuses `authorization`, or a store error if the recovered host cannot
+    /// be bound.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new_with_erasure_host_and_authorization(
         host: ErasureExecutionHostV1,
         bodies: impl IntoIterator<Item = EntityId>,
         authorization: GatewayAuthorization,
         mode: &mode_profile::GatewayModeBindingV1,
+        registration: PositiveRegistrationV1,
     ) -> Result<Self, GatewayError> {
+        let gate = host.containment_gate();
+        let empty_gate = Arc::clone(&gate);
         Self::authorized_with_registry(host, authorization, mode, |consent_authority| {
-            gateway_action_registry_builder(
-                bodies,
-                Some(consent_authority),
-                mode.registration_profile_id(),
-            )
+            Ok(gateway_empty_action_registry(consent_authority, empty_gate))
+        })
+        .map(|gateway| {
+            let permit = registration.permit();
+            gateway.with_launch_registration(permit, bodies, mode.registration_profile_id(), gate)
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn authorized_with_registry(
         mut host: ErasureExecutionHostV1,
         authorization: GatewayAuthorization,
@@ -2950,10 +2990,10 @@ impl Gateway {
             broadcast::channel(EVENT_BUS_CAPACITY).0,
             GatewayLimits::LOCAL_DEFAULT,
             true,
-            Ok(gateway_empty_action_registry(
+            Ok(Arc::new(gateway_empty_action_registry(
                 consent_authority.clone(),
                 gate,
-            )),
+            ))),
             consent_authority,
             GatewayProtection::Required(authorization.map(Arc::new)),
         )
@@ -2978,10 +3018,10 @@ impl Gateway {
             broadcast::channel(EVENT_BUS_CAPACITY).0,
             GatewayLimits::LOCAL_DEFAULT,
             owntracks_owner_key.is_some(),
-            Ok(gateway_empty_action_registry(
+            Ok(Arc::new(gateway_empty_action_registry(
                 consent_authority.clone(),
                 gate,
-            )),
+            ))),
             consent_authority,
             GatewayProtection::Required(authorization.map(Arc::new)),
         )?;
@@ -3021,6 +3061,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
             telemetry: crate::telemetry::TelemetryV1::default(),
         }
@@ -3070,6 +3111,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
             telemetry: crate::telemetry::TelemetryV1::default(),
         }
@@ -3109,6 +3151,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
             telemetry: crate::telemetry::TelemetryV1::default(),
         }
@@ -3149,6 +3192,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
             telemetry: crate::telemetry::TelemetryV1::default(),
         }
@@ -3188,6 +3232,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
             telemetry: crate::telemetry::TelemetryV1::default(),
         }
@@ -3227,6 +3272,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
             telemetry: crate::telemetry::TelemetryV1::default(),
         }
@@ -3923,12 +3969,14 @@ impl Gateway {
     /// recovers the retained receipt of an exact retry without approval or
     /// approves the action and commits it through the admitted-batch port.
     /// The approval stays tentative until that commit, and only the committed
-    /// receipt is returned. A rejected action is never retried.
+    /// receipt is returned. A rejected action is never retried. While the
+    /// current trust policy refuses the live profile the action is registered
+    /// under, only an exact retry is answered.
     ///
     /// # Errors
     /// Returns a stable, non-enumerating ID, authorization, domain,
-    /// staleness, idempotency-conflict, budget, or store error. No error
-    /// commits an Event.
+    /// staleness, idempotency-conflict, incompatible-profile, budget, or store
+    /// error. No error commits an Event.
     pub async fn submit_human_action(
         &self,
         request: HumanActionRequest<'_>,
@@ -3983,6 +4031,7 @@ impl Gateway {
         if !self.action_readiness.admission_ready() {
             return Err(executor::ActionCommandError::unavailable());
         }
+        let live_refused = self.submit_action_row_refused().await;
         let admitting = self.store.admit_action(
             timeline,
             Arc::clone(&self.action_registry),
@@ -3991,7 +4040,8 @@ impl Gateway {
                 Arc::clone(authorization),
                 decision,
                 self.bus.clone(),
-            ),
+            )
+            .with_live_refused(live_refused),
             executor::ActionAttemptRequest::new(request.idempotency_key, request.observed_through),
             maximum,
         );
@@ -4322,6 +4372,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
             telemetry: crate::telemetry::TelemetryV1::default(),
         }
@@ -4345,6 +4396,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
             telemetry: crate::telemetry::TelemetryV1::default(),
         }
@@ -4377,6 +4429,7 @@ impl Gateway {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
             telemetry: crate::telemetry::TelemetryV1::default(),
         }
@@ -4875,7 +4928,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn action_capable_host_gateway_fails_closed_without_installed_epf1() {
+    async fn action_capable_host_gateway_holds_a_refused_registration() {
         for mode in [
             crate::mode_profile::GatewayModeProfileIdV1::Local,
             crate::mode_profile::GatewayModeProfileIdV1::AirGapped,
@@ -4886,15 +4939,18 @@ mod tests {
             )
             .test_ok();
             let binding = crate::mode_profile::test_bound_host(&mut host, mode);
-            assert!(matches!(
-                Gateway::new_with_erasure_host_and_authorization(
-                    host,
-                    [EntityId::new()],
-                    crate::authorization::test_sourced_authorization_for(EntityId::new()),
-                    &binding,
-                ),
-                Err(GatewayError::ActionRegistry(_))
-            ));
+            let gateway = Gateway::new_with_erasure_host_and_authorization(
+                host,
+                [EntityId::new()],
+                crate::authorization::test_sourced_authorization_for(EntityId::new()),
+                &binding,
+                crate::PositiveRegistrationV1::Allowed,
+            )
+            .test_ok();
+            assert!(!gateway.registration_active());
+            assert!(gateway.action_registry.composition().plugins.is_empty());
+            gateway.shutdown().await.test_ok();
+            drop(gateway);
         }
     }
 
@@ -5055,6 +5111,7 @@ mod tests {
                 [EntityId::new()],
                 authorization,
                 binding,
+                crate::PositiveRegistrationV1::Refused,
             )
         };
         assert!(matches!(
@@ -5124,6 +5181,7 @@ mod tests {
                 std::iter::empty(),
                 crate::authorization::test_authorization_for(EntityId::new()),
                 &binding,
+                crate::PositiveRegistrationV1::Refused,
             ),
             Err(GatewayError::Store(CoreError::Storage(_)))
         ));
@@ -8514,6 +8572,7 @@ mod tests {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
             telemetry: crate::telemetry::TelemetryV1::default(),
         };
@@ -8540,6 +8599,7 @@ mod tests {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
             telemetry: crate::telemetry::TelemetryV1::default(),
         };
@@ -8592,6 +8652,7 @@ mod tests {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
             telemetry: crate::telemetry::TelemetryV1::default(),
         };
@@ -8641,6 +8702,7 @@ mod tests {
             subject_exports: crate::subject_export::SubjectExportsV1::default(),
             simulated_actions: crate::simulated_action::SimulatedActionsV1::default(),
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
+            registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
             telemetry: crate::telemetry::TelemetryV1::default(),
         }

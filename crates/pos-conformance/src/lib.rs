@@ -94,7 +94,7 @@ pub use bundle_contract::{
     verify_archive_release_filename, verify_release_tree_independently, BundleContractErrorV1,
     BundleExpectedResultV1, BundleManifestV1, BundleMemberDescriptorV1, BundleMemberRoleV1,
     BundleMemberV1, BundleModeV1, ConformanceBundlePairV1, ConformanceBundleV1,
-    CONFORMANCE_BUNDLE_MAGIC_V1, MAX_CONFORMANCE_BUNDLE_BYTES_V1,
+    COMPILED_RELEASE_TABLE_V1, CONFORMANCE_BUNDLE_MAGIC_V1, MAX_CONFORMANCE_BUNDLE_BYTES_V1,
 };
 pub use conformance_conflict::{
     ConformanceConflictSegmentV1, ConformanceConflictV1, CONFORMANCE_CONFLICT_MAGIC_V1,

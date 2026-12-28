@@ -10,6 +10,7 @@ import sys
 import yaml
 
 from ci_stage_policy import (
+    ASAN_BUILD_IF,
     CODEQL_IF,
     CORE_STAGE_IF,
     COVERAGE_IF,
@@ -155,7 +156,8 @@ ANALYZE_COMMAND = (
     '  --output "${{ runner.temp }}/cargo-crap-report.json"\n'
 )
 # Standard-stage jobs start from the complete core set (the core stage pass
-# rule); cargo-crap starts from coverage. None consumes cargo-crap output, so
+# rule), except the ASan build, which starts beside the core jobs; cargo-crap
+# starts from coverage. None consumes cargo-crap output, so
 # the native Windows lane that cargo-crap waits for never delays or hides their
 # findings. ci-gate requires cargo-crap directly.
 STAGED_MAIN_JOBS = {
@@ -165,10 +167,10 @@ STAGED_MAIN_JOBS = {
             "reference-evaluator-release",
             "audit",
             "world-client-wasm",
-            "asan-build",
         ),
         (CORE_STAGE_NEEDS, CORE_STAGE_IF),
     ),
+    "asan-build": (PREFLIGHT_STAGE_NEEDS, ASAN_BUILD_IF),
     "materialize-conformance-bundles": (CORE_STAGE_NEEDS, MATERIALIZE_IF),
     "docker-build": (CORE_STAGE_NEEDS, DOCKER_BUILD_IF),
     "world-client-browser-parity": (

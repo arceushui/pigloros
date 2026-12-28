@@ -170,45 +170,41 @@ pub struct DecisionPreviewV1 {
     pub actions: DecisionPreviewActionsV1,
 }
 
+/// The trust policy snapshot one profile check read.
+#[cfg(target_os = "linux")]
+pub(crate) type GateSnapshotV1 = pos_conformance::TrustPolicySnapshotV1;
+/// Non-Linux builds have no trust policy.
+#[cfg(not(target_os = "linux"))]
+pub(crate) type GateSnapshotV1 = ();
+
+/// One installed EPF1 as one read of the trust policy admits it.
+///
+/// The profile ID, the raw EPF1 digest, whether the scope's live tuple passed
+/// the same read, and the snapshot of that read.
+pub(crate) type InstalledEpf1V1 = (String, [u8; 32], bool, GateSnapshotV1);
+
 /// The installed-profile port of ADR-140 P31.
 ///
-/// It answers the installed EPF1 of one ADR-058 profile ID: that ID and the
-/// raw EPF1 digest. #1364 and #461 own the real implementation over the #446
-/// EPF1 lookup; until then the release composition answers `None`, so every
-/// fresh request is `409 incompatible-profile`.
+/// [`crate::installed_profiles`] implements it over the release table. A
+/// Gateway without one has no installed profile, so every fresh request is
+/// `409 incompatible-profile`.
 pub(crate) trait InstalledProfilesV1: Send + Sync {
-    /// The installed EPF1 of `profile_id`, if any.
-    fn installed_epf1(&self, profile_id: &str) -> Option<(String, [u8; 32])>;
-}
-
-/// The release port: no EPF1 is installed.
-struct NoInstalledProfilesV1;
-
-impl InstalledProfilesV1 for NoInstalledProfilesV1 {
-    fn installed_epf1(&self, _profile_id: &str) -> Option<(String, [u8; 32])> {
-        None
-    }
+    /// The installed EPF1 of `profile_id` under the current trust policy.
+    ///
+    /// It reads the trust state store, so it must not run on the async
+    /// runtime.
+    fn installed_epf1(&self, profile_id: &str) -> Option<InstalledEpf1V1>;
 }
 
 /// The in-flight requests of each Principal, one counter per operation.
 pub(crate) type InFlightV1 = Arc<Mutex<HashMap<[u8; 16], usize>>>;
 
 /// The Decision Preview state one Gateway holds in memory.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) struct DecisionPreviewsV1 {
-    installed: Arc<dyn InstalledProfilesV1>,
+    pub(crate) installed: Option<Arc<dyn InstalledProfilesV1>>,
     quota: Arc<Mutex<PreviewQuotaV1>>,
     in_flight: InFlightV1,
-}
-
-impl Default for DecisionPreviewsV1 {
-    fn default() -> Self {
-        Self {
-            installed: Arc::new(NoInstalledProfilesV1),
-            quota: Arc::default(),
-            in_flight: Arc::default(),
-        }
-    }
 }
 
 /// One taken in-flight slot of a Principal, released when it is dropped.
@@ -366,10 +362,7 @@ impl Gateway {
         (principal_id, actor): ([u8; 16], EntityId),
         request: PreviewRequestV1,
     ) -> Result<AdmittedPreviewV1, DecisionPreviewErrorV1> {
-        let installed = self
-            .decision_previews
-            .installed
-            .installed_epf1(&request.profile_id);
+        let installed = self.gated_profile(request.profile_id.clone()).await;
         let gated = request.clone();
         let (consent_ref, profile_digest) = self
             .preview_command(move |host| admit_inputs(host, actor, &gated, installed))
@@ -389,6 +382,29 @@ impl Gateway {
             .await;
         drop(permit);
         admitted
+    }
+
+    /// The installed EPF1 of `profile_id` with an active registration.
+    ///
+    /// The composition registered its launch entries and the live tuple
+    /// passed the same trust policy read. The check runs on a blocking thread,
+    /// outside the store worker.
+    async fn gated_profile(&self, profile_id: String) -> Option<(String, [u8; 32])> {
+        let installed = self
+            .decision_previews
+            .installed
+            .as_ref()
+            .filter(|_| self.registration_active())
+            .cloned()?;
+        tokio::task::spawn_blocking(move || {
+            installed
+                .installed_epf1(&profile_id)
+                .filter(|(_, _, live_passed, _)| *live_passed)
+                .map(|(installed_id, digest, _, _)| (installed_id, digest))
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// The commit command of step 12, or the finish of step 6.2.
@@ -445,7 +461,7 @@ impl Gateway {
         mut self,
         installed: Arc<dyn InstalledProfilesV1>,
     ) -> Self {
-        self.decision_previews.installed = installed;
+        self.decision_previews.installed = Some(installed);
         self
     }
 }
@@ -454,11 +470,25 @@ impl Gateway {
 ///
 /// It is never compiled into a release binary and adds no tuple to any
 /// table: it answers one installed EPF1, `deterministic-local-v1` with a
-/// fixture digest.
+/// fixture digest, and a passing live row.
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub mod test_seam {
-    use super::InstalledProfilesV1;
+    use super::{GateSnapshotV1, InstalledEpf1V1, InstalledProfilesV1};
+
+    /// The Draft trust policy, as the seam's snapshot.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn seam_snapshot() -> Option<GateSnapshotV1> {
+        pos_conformance::draft_trust_policy_snapshot_bytes_v1()
+            .ok()
+            .and_then(|bytes| GateSnapshotV1::from_canonical_cbor(&bytes).ok())
+    }
+
+    /// Non-Linux builds have no trust policy.
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn seam_snapshot() -> Option<GateSnapshotV1> {
+        Some(())
+    }
 
     /// The one profile the seam reports installed.
     pub(crate) const SEAM_PROFILE_ID: &str = "deterministic-local-v1";
@@ -469,9 +499,17 @@ pub mod test_seam {
     pub(crate) struct SeamInstalledProfilesV1;
 
     impl InstalledProfilesV1 for SeamInstalledProfilesV1 {
-        fn installed_epf1(&self, profile_id: &str) -> Option<(String, [u8; 32])> {
-            (profile_id == SEAM_PROFILE_ID)
-                .then(|| (SEAM_PROFILE_ID.to_owned(), SEAM_PROFILE_DIGEST))
+        fn installed_epf1(&self, profile_id: &str) -> Option<InstalledEpf1V1> {
+            seam_snapshot()
+                .filter(|_| profile_id == SEAM_PROFILE_ID)
+                .map(|snapshot| {
+                    (
+                        SEAM_PROFILE_ID.to_owned(),
+                        SEAM_PROFILE_DIGEST,
+                        true,
+                        snapshot,
+                    )
+                })
         }
     }
 }

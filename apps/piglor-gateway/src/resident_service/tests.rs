@@ -321,7 +321,7 @@ impl Host {
         let binding = test_binding(GatewayModeProfileIdV1::Local, []);
         let mut host = self.world.host(erasure.composition())?;
         let started = erasure.hold_resident_keys(&mut host)?.start(&mut host);
-        let gateway = local_gateway(host, None, &binding)?;
+        let gateway = local_gateway(host, None, &binding, crate::PositiveRegistrationV1::Refused)?;
         let driver = LocalErasureDriverTaskV1::spawn_every(&gateway, started, TICK);
         Ok(Serving {
             app: router(state_of(&gateway)),
