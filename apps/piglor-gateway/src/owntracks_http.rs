@@ -762,21 +762,25 @@ mod tests {
         let gateway = Gateway::new_with_owntracks_ingress_for_test(store, OWNER_KEY);
         let _token = gateway.record_grant_for_test(timeline.id(), &consent_grant(entity));
         let mut notices = gateway.subscribe();
+        let example: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../contracts/gateway/v1/examples/owntracks-accepted.json"
+        ))?;
+        let mut location = example["request"]["body"].clone();
+        location["batt"] = serde_json::json!(90);
         let response = post_owntracks(
             gateway.clone(),
             authenticated_headers("application/json")?,
-            Body::from(
-                &br#"{"_type":"location","lat":37.7749,"lon":-122.4194,"tst":1,"batt":90}"#[..],
-            ),
+            Body::from(location.to_string()),
         )
         .await;
-        assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
-            to_bytes(response.into_body(), 1024)
-                .await
-                .test_ok()?
-                .as_ref(),
-            b"[]"
+            serde_json::json!(response.status().as_u16()),
+            example["response"]["status"]
+        );
+        let accepted = to_bytes(response.into_body(), 1024).await.test_ok()?;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&accepted)?,
+            example["response"]["body"]
         );
         assert_eq!(notices.recv().await.test_ok()?.event_type, "geo.location");
 

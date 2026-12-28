@@ -170,7 +170,9 @@ Every operation has an `operationId` and an `x-pigloros-status`:
 
 One actor previews a decision, submits one action, forks the factual Timeline twice and compares
 the two Forks. Every request goes to the loopback listener and names the acting entity in
-`x-piglor-actor-entity`; every `POST` also carries its own `Idempotency-Key`.
+`x-piglor-actor-entity`, except the action of step 6, which names it as the body's `entity_id`;
+every `POST` also carries its own `Idempotency-Key`. There is no access token (see
+[Problems](#problems)).
 [`examples/`](examples/) holds a golden request and response for each operation.
 
 **What the operator sets up first.** The Local Principal with the actor's entity id and the
@@ -231,9 +233,11 @@ so `createFork` answers `409 incompatible-profile` (see
    the Fork committed (`events-counterfactual-fork` example). Follow `next_from_seq` while
    it is not null.
 9. Repeat steps 7 and 8 with `"value_micro": -750000` and another `label` for the adversarial
-   condition, and compare the two Forks Tick by Tick. `createEnsemble` takes both conditions as
-   one request instead (one of them `adversarial`, `measures` empty); it has no result yet.
-10. To finish: `POST /v1/me/exports`, then `GET` the export and its members; only then
+   condition, and compare the two Forks Tick by Tick: the n-th group of three area Events after
+   the cut is Tick 1 + n of either Fork (see [Society areas](#society-areas)). `createEnsemble`
+   takes both conditions as one request instead (one of them `adversarial`, `measures` empty);
+   it has no result yet.
+10. To finish, which needs nothing from steps 7 to 9: `POST /v1/me/exports`, then `GET` the export and its members; only then
     `POST /v1/me/consent-revocations`, because export members are refused once their consent is
     revoked; then `POST /v1/me/erasures`.
 
@@ -249,6 +253,10 @@ so `createFork` answers `409 incompatible-profile` (see
 | `action_scope` | 0 |
 | `catalogue_version` | 1, the only catalogue the Gateway ships; another is `422 approval-rejected` |
 | `tick` | any unsigned integer, such as 1; the Gateway records it, does not check it and does not number Ticks by it |
+
+**A refused action.** To see one, send step 6 again with a new `Idempotency-Key`, `observed_seq`
+1 and `catalogue_version` 2: `422 approval-rejected`. It commits nothing, so step 7 is unchanged,
+and it counts against `simulated_actions_per_minute`.
 
 ## Consent for each step
 
@@ -1110,7 +1118,19 @@ receipt or projection, an export page or member body, a Timeline Projection, and
 
 As an exception to rules 2 and 3, a client may keep, for each thing the person made, its kind, id,
 revision, time and mark, also after an erasure; it may also keep the person's own unsettled
-requests, which get no exception after an erasure: it drops them with the copies of rule 3.
+requests, which get no exception after an erasure: it drops them with the copies of rule 3. An
+`Erasure` carries no time, so a client cannot tell which of its requests came before it: the drop
+takes every unsettled request it holds when it reads the signal. A dropped request may have
+committed, so repeating the command can do it twice.
+
+The other exception to rules 2 and 3 is a saved export that the person asked for. A client may
+write the export's members to files the person names: each member's exact bytes under its
+`member_index`, member 0 (the manifest) included. It reads the `Export` first and then the
+members, and checks that member 0 hashes to `repro_manifest.digest` (see
+[Subject exports](#subject-exports)); if it does not, an erasure came between, and the client
+starts again. A saved export that misses a member listed with a `digest` is incomplete. A saved
+export is one of the external copies that `external_copy_disclosure` names, and an erasure can't
+recall it.
 
 ## Problems
 
@@ -1126,6 +1146,12 @@ lookup answers `not-found-or-unavailable` and never reveals whether the resource
 erasure admissions, and `erasure-repeat-required` until the erasure that the host has to repeat
 has run (see *Erasure*), so neither is retryable.
 
+Not every registered code is the `code` of an HTTP answer. `artifact-missing`,
+`artifact-untrusted` and `dependency-graph-incomplete` reach a client only as the `failure.code`
+of a Fork or an ensemble member (see the `ensemble-dependency-graph-incomplete` example) or of a
+Draft Replay, and `mixed-fork-generation` belongs to the Draft `getPreviewEvidence`. The
+`erasure-repeat-required` example shows that problem.
+
 Every route of the loopback listener, unrouted paths included, first checks what the request
 addresses. Its `Host` must be `localhost`, `127.0.0.1`, `[::1]` or a name the operator listed with
 `piglor-gateway serve --allowed-host <name>`; the port is not compared, because a container may map
@@ -1136,9 +1162,12 @@ the body is read and before anything is recorded. This stops a web page whose na
 a loopback address, not a program on the same computer. The non-loopback listener checks neither.
 
 Protected loopback routes use the host's Local Principal: loopback reachability is the trust
-boundary, and the protected API has no separate credential scheme. A request names the entity it
-acts as in the optional `x-piglor-actor-entity` header, which the Principal's grant must cover; a
-Society Signal's `entity_id` must be that entity. `/health`, `/`, `/ledger`, and `GET /v1/ledger`
+boundary, and the protected API has no separate credential scheme. There is no access token and no
+login: the Gateway reads no `Authorization` header except the OwnTracks bridge's, so a client asks
+for no token and sends none. A request names the entity it acts as in the optional
+`x-piglor-actor-entity` header, which the Principal's grant must cover; a Society Signal's
+`entity_id` must be that entity. `submitAction` and `submitSimulatedAction` are the exception: they
+act as the body's `entity_id` and do not read the header. `/health`, `/`, `/ledger`, and `GET /v1/ledger`
 are public. When configured, `POST /v1/bridges/owntracks` uses its paired Basic authentication
 credential instead of the Local Principal. A missing credential, or one that matches no active
 pairing, is `401 unauthenticated`. A location the pairing or its consent does not permit, or about
@@ -1189,6 +1218,21 @@ regenerated) within seven days of its commit (`action_idempotency_window`); afte
 request is a fresh attempt, which a required `observed_seq` makes `409 append-conflict`. A
 rejected action is never retried by the Gateway. A `202` answer is an admission receipt: it never claims that an Event committed.
 Only an Event with a Timeline sequence is a commit receipt.
+
+**Retrying a keyed request.** `200`, `201` and `202` settle it. A `4xx` answer to the first send
+of a key means that send committed nothing. A `5xx`, or no answer, leaves it open: send the same
+key and body again. Every keyed operation records the key with its effect, or claims it first and
+lets a retry finish, so the retry returns the first result or finishes the request and never does
+it twice, within the key's lifetime. This holds after a `500` on every keyed operation. A retry
+can also be refused before the key is looked up (`401`, `403`, `404`, `429`, `503`, `504`), and a
+resource erased since the first send answers `403 deleted` or `410 deleted`: none of these shows
+that the first send committed nothing.
+
+**Key lifetime.** The keys of `submitAction` and `submitSimulatedAction` are kept for seven days
+from the commit (`action_idempotency_window`); the other keyed operations keep theirs. After
+seven days the same key and body of `submitAction`, which carries no `observed_seq`, is a new
+submission and can commit a second Event, so a client must not resend it then.
+`submitSimulatedAction` answers `409 append-conflict` then, although the first send committed.
 
 ## Polling and cursors
 

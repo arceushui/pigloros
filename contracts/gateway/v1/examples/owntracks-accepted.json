@@ -1,0 +1,20 @@
+{
+  "name": "owntracks-accepted",
+  "operation_id": "ingestOwnTracksLocation",
+  "request": {
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "_type": "location",
+      "lat": 37.7749,
+      "lon": -122.4194,
+      "tst": 1
+    }
+  },
+  "request_valid": true,
+  "response": {
+    "status": 200,
+    "body": []
+  }
+}
