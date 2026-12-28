@@ -211,6 +211,16 @@ pub(super) fn finish_unless_restored(
     Ok(Earlier { there, run })
 }
 
+/// Reports an earlier run that switching on finished, with the backup warning
+/// if the keys are on after it.
+fn finished_switching_on(run: &ResidentFinishedV1, switched_on: bool) -> ResidentOutcomeV1 {
+    let mut outcome = finished(run, switched_on);
+    if switched_on {
+        outcome.report = format!("{}\n{NO_PROVEN_BACKUP}", outcome.report);
+    }
+    outcome
+}
+
 /// The program's step of switching resident keys on: finishes an earlier run,
 /// or writes the first key file under the new file key.
 pub(super) fn switch_on(
@@ -227,11 +237,7 @@ pub(super) fn switch_on(
         // A starting again may leave a file like a new one, but not a
         // database that assigns no key.
         let switched_on = !facts.assigns && there.as_ref().is_ok_and(is_switched_on);
-        let mut outcome = finished(&run, switched_on);
-        if switched_on {
-            outcome.report = format!("{}\n{NO_PROVEN_BACKUP}", outcome.report);
-        }
-        return Ok(outcome);
+        return Ok(finished_switching_on(&run, switched_on));
     }
     // A file that is there is refused by the writing of a new one instead.
     if facts.noted && no_file {
