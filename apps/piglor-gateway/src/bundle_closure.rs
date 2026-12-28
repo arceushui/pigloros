@@ -44,9 +44,7 @@ fn refused(path: impl Into<String>, reason: &'static str) -> BundleClosureErrorV
 /// Refuses a manifest that breaks a rule, a missing, extra or changed file, a
 /// folder without a listed file, and any link, file with a second hard link or
 /// special file.
-pub fn verify_bundle_closure(
-    root: &Path,
-) -> Result<VerifiedBundleClosureV1, BundleClosureErrorV1> {
+pub fn verify_bundle_closure(root: &Path) -> Result<VerifiedBundleClosureV1, BundleClosureErrorV1> {
     #[cfg(target_os = "linux")]
     {
         walk::verify(root)

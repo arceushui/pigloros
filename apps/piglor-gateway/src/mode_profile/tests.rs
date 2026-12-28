@@ -25,10 +25,7 @@ const AIR_GAPPED_DIGEST_HEX: &str =
 const AIR_GAPPED_2_0_0_DIGEST_HEX: &str =
     "d1513a3395c47d6a9102f75b575daef58123c7d62306c7c0398709db8c0daebb";
 /// The committed Air-Gapped closure of one file.
-const CLOSURE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/tests/data/air_gapped_closure"
-);
+const CLOSURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/air_gapped_closure");
 /// Set only for a test re-executed inside the Air-Gapped test shape.
 const IN_AIR_GAPPED_NAMESPACE: &str = "PIGLOROS_AIR_GAPPED_TEST_NAMESPACE";
 
@@ -753,8 +750,7 @@ fn stale_process_cannot_commit_after_migration() -> TestResult {
     assert_eq!(binding_epoch(&mut reopened)?, 2);
     // The handle keeps the digests that predicate 7 verified, and no path.
     let digest = |name: &str| {
-        std::fs::read(Path::new(CLOSURE).join(name))
-            .map(|bytes| *blake3::hash(&bytes).as_bytes())
+        std::fs::read(Path::new(CLOSURE).join(name)).map(|bytes| *blake3::hash(&bytes).as_bytes())
     };
     assert_eq!(
         migrated.verified_closure(),
