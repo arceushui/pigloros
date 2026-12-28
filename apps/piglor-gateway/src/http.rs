@@ -208,6 +208,7 @@ fn protected_loopback_routes(state: &AppState) -> Router<AppState> {
         )
         .route("/v1/timelines/{timeline_id}/signals", post(post_signal))
         .route("/v1/session", get(get_session))
+        .route("/v1/authoring-context", get(get_authoring_context))
         .route("/v1/scenario-rooms", post(create_scenario_room))
         .route(
             "/v1/scenario-rooms/{room_id}/revisions",
@@ -306,6 +307,7 @@ const PROTECTED_ROUTES: &[(&str, &str)] = &[
     ("GET", "/v1/timelines/{timeline_id}/projection"),
     ("POST", "/v1/timelines/{timeline_id}/signals"),
     ("GET", "/v1/session"),
+    ("GET", "/v1/authoring-context"),
     ("POST", "/v1/scenario-rooms"),
     ("POST", "/v1/scenario-rooms/{room_id}/revisions"),
     ("GET", "/v1/scenario-rooms/{room_id}/revisions/{revision}"),
@@ -774,6 +776,16 @@ async fn get_session(
         .await
         .and_then(|permit| state.gateway.session_v1(&permit))
         .map(Json)
+}
+
+async fn get_authoring_context(
+    State(state): State<AppState>,
+    authority: OperationAuthority<ReadSessionOperation>,
+) -> Result<Json<serde_json::Value>, GatewayError> {
+    let permit = authority.authorize(&state.gateway, None).await?;
+    let response = state.gateway.authoring_context_v1(&permit).await.map(Json);
+    drop(permit);
+    response
 }
 
 async fn create_scenario_room(
