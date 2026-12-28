@@ -12,6 +12,7 @@ use pos_core::{
     ErasureOwnerCommandV1, ErasureReferenceV1, ErasureReplayClaimV1, ErasureRetryAdmissionV1,
     KeyRoleV1, LocalErasureRedactionV1, LocalOwnerEffectV1, TimelineId,
 };
+use pos_store::StoredRowsPageV1;
 
 use super::{
     artifact_record, awaits_key, committed, loaded_registry, negative, request_authorization,
@@ -19,7 +20,7 @@ use super::{
 };
 use crate::erasure_host::{
     map_erasure_error,
-    person_data::{person_key_destroyed, person_keys_destroyed, StoredRowsPageV1},
+    person_data::{person_key_destroyed, person_keys_destroyed},
     ErasureHostStore, LocalOwnerRunV1,
 };
 
