@@ -14,6 +14,7 @@ mod action_admission_tests;
 // `clippy::redundant_pub_crate`, as `host_timelines` below.
 pub mod authoring_context;
 pub mod authorization;
+pub mod bundle_closure;
 #[cfg(all(test, target_os = "linux"))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod consent_frozen_tests;

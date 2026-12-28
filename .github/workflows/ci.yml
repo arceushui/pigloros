@@ -707,7 +707,7 @@ jobs:
         with:
           name: third-party-notices
           path: ${{ runner.temp }}/third-party-notices
-      - name: Assemble the Gateway release bundle
+      - name: Assemble and verify the Gateway release bundle
         run: |
           cargo build --locked --release --bin piglor-gateway
           cargo metadata --format-version 1 --locked \
@@ -723,6 +723,7 @@ jobs:
             --evaluator "${RUNNER_TEMP}/reference-evaluator" \
             "${package}"
           (cd "${package}" && sha256sum --quiet --check SHA256SUMS)
+          "${package}/piglor-gateway" verify-bundle "${package}/closure"
       - name: Upload the Gateway release bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

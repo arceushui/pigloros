@@ -20,6 +20,7 @@ macro_rules! output_stderr {
     }};
 }
 
+use piglor_gateway::bundle_closure::verify_bundle_closure;
 use piglor_gateway::local_erasure_composition::{
     LocalErasureDriverTaskV1, LocalErasureServeInputsV1, LocalErasureServeV1, LocalErasureStartV1,
 };
@@ -133,8 +134,9 @@ macro_rules! migrate_mode_synopsis {
 const USAGE_SYNOPSIS: &str = concat!(
     "Usage: piglor-gateway <owntracks|erasure-admissions|serve --profile <profile> [addr] [sqlite-path] [--network-grant <owntracks|public-read-only>]... [--allowed-host <name>]... [--owntracks-owner-key <path>] [--require-local-fork-authority] [--require-local-erasure] [--allow-positive-registration] [--resident-second-place <directory>]|",
     migrate_mode_synopsis!(),
-    "|provision-local-fork-authority <sqlite-path>|provision-local-principal <sqlite-path> [--resident-second-place <directory>]|provision-world-bodies <sqlite-path>|provision-local-erasure <sqlite-path> --issued-by <key-id> --signer-owner <owner-id> --out <absolute-path> [--expiry <unix-seconds>] [--signer-epoch <epoch>] [--rotation routine|compromise]|advance-trust-policy <absolute-tps1-path>|provision-trust-state <absolute-tps1-path>|reset-trust-clock|resident-keys <command>|version>"
+    "|provision-local-fork-authority <sqlite-path>|provision-local-principal <sqlite-path> [--resident-second-place <directory>]|provision-world-bodies <sqlite-path>|provision-local-erasure <sqlite-path> --issued-by <key-id> --signer-owner <owner-id> --out <absolute-path> [--expiry <unix-seconds>] [--signer-epoch <epoch>] [--rotation routine|compromise]|advance-trust-policy <absolute-tps1-path>|provision-trust-state <absolute-tps1-path>|reset-trust-clock|resident-keys <command>|verify-bundle <folder>|version>"
 );
+const VERIFY_BUNDLE_USAGE: &str = "Usage: piglor-gateway verify-bundle <folder>";
 const MIGRATE_MODE_USAGE: &str = concat!("Usage: piglor-gateway ", migrate_mode_synopsis!());
 
 fn handle_run_error(e: &dyn std::error::Error) {
@@ -174,7 +176,30 @@ fn run_exit_code(result: Result<(), RunError>) -> std::process::ExitCode {
 }
 
 fn run_main(args: &[String]) -> Result<(), RunError> {
-    run_with_args(args)
+    verify_bundle_command(args).unwrap_or_else(|| run_with_args(args))
+}
+
+/// The offline `verify-bundle` command of `args`: the Air-Gapped startup check
+/// of one folder, with no store and no network.
+fn verify_bundle_command(args: &[String]) -> Option<Result<(), RunError>> {
+    args.get(1)
+        .filter(|command| *command == "verify-bundle")
+        .map(|_| verify_bundle(&args[2..]))
+}
+
+/// Check the folder that `args` names and print its closure digest and
+/// `bundle_version`.
+fn verify_bundle(args: &[String]) -> Result<(), RunError> {
+    let [folder] = args else {
+        return Err(VERIFY_BUNDLE_USAGE.into());
+    };
+    let closure = verify_bundle_closure(Path::new(folder))?;
+    let digest = blake3::Hash::from_bytes(closure.manifest_digest).to_hex();
+    output_stdout!(
+        "closure_digest {digest}\nbundle_version {}",
+        closure.bundle_version
+    );
+    Ok(())
 }
 
 fn run_with_args(args: &[String]) -> Result<(), RunError> {
@@ -1750,6 +1775,22 @@ mod owner_store_tests;
 mod tests {
     use super::*;
     use std::ffi::OsString;
+
+    #[test]
+    fn verify_bundle_checks_one_folder_offline() {
+        let run = |args: &[&str]| {
+            let args = args.iter().map(|&arg| arg.to_owned()).collect::<Vec<_>>();
+            run_main(&args).map_err(|error| error.to_string())
+        };
+        let closure = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/air_gapped_closure");
+        assert_eq!(run(&["piglor-gateway", "verify-bundle", closure]), Ok(()));
+        let usage = Err(VERIFY_BUNDLE_USAGE.to_owned());
+        assert_eq!(run(&["piglor-gateway", "verify-bundle"]), usage);
+        assert_eq!(run(&["piglor-gateway", "verify-bundle", "a", "b"]), usage);
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
+        let broken = run(&["piglor-gateway", "verify-bundle", data]);
+        assert!(broken.is_err_and(|error| error.contains("manifest.json")));
+    }
 
     #[test]
     fn a_build_without_the_owner_store_refuses_its_flag_as_an_argument_error() {
