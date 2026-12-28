@@ -8,22 +8,22 @@
 //! does not parse ends the walk as an unparsed hit; an unreadable row refuses
 //! the lookup, since an older segment's value would be stale.
 //!
-//! It reads clear metadata and the SDP1 header only, on the caller's
-//! connection and transaction.
+//! It opens each candidate under the key that its row names and reads the SDP1
+//! header only, on the caller's connection and transaction.
 
 use pos_core::clock::Seq;
-use pos_core::{EntityId, Event, TimelineId};
+use pos_core::{EntityId, Event, Kind, PersonEventHeaderV1, SchemaVersion, TimelineId};
 use pos_crypto::subject_data::{SubjectDataV1, SUBJECT_DATA_EVENT_TYPE};
-use rusqlite::{params, Connection};
+use rusqlite::params;
 
-use super::SqliteStore;
+use super::{parse_event_id, person_key_of_columns, SqliteStore};
 
 /// Every `subject.data.v1` Event of one subject within one Fork segment, newest first.
 ///
 /// `INDEXED BY` makes a missing `idx_events_entity_type` an error, never a
 /// scan. The bound is the segment's logical length: a parent segment ends at
 /// its child's Fork point.
-const CANDIDATES_IN_SEGMENT_SQL: &str = "SELECT seq, payload
+const CANDIDATES_IN_SEGMENT_SQL: &str = "SELECT seq, payload, event_id, key_person, key_epoch
      FROM events INDEXED BY idx_events_entity_type
      WHERE timeline_id = ?1 AND entity_id = ?2 AND event_type = ?3 AND seq <= ?4
      ORDER BY seq DESC";
@@ -48,16 +48,16 @@ pub(super) struct FieldHit {
 /// the Event of a found row cannot be read; the latest value is then unknown
 /// and the caller refuses. A found row never falls through to an older segment.
 pub(super) fn latest_subject_field_event(
-    conn: &Connection,
+    store: &SqliteStore,
     (timeline, subject): (TimelineId, EntityId),
     field_tag: &str,
 ) -> Result<Option<FieldHit>, ()> {
-    SqliteStore::fork_chain_on(conn, timeline)
+    SqliteStore::fork_chain_on(&store.conn, timeline)
         .map_err(drop)
         .and_then(|chain| {
             (0..chain.len()).rev().try_fold(None, |found, index| {
                 found.map_or_else(
-                    || segment_latest(conn, &chain, index, (subject, field_tag)),
+                    || segment_latest(store, &chain, index, (subject, field_tag)),
                     |hit| Ok(Some(hit)),
                 )
             })
@@ -66,30 +66,32 @@ pub(super) fn latest_subject_field_event(
 
 /// The newest hit of the field within one segment, found through the index.
 fn segment_latest(
-    conn: &Connection,
+    store: &SqliteStore,
     chain: &[(TimelineId, Seq)],
     index: usize,
     (subject, field_tag): (EntityId, &str),
 ) -> Result<Option<FieldHit>, ()> {
     let member = chain[index].0;
-    SqliteStore::logical_segment_length_on(conn, chain, index, member)
+    SqliteStore::logical_segment_length_on(&store.conn, chain, index, member)
         .map_err(drop)
-        .and_then(|length| candidate_seq(conn, (member, subject), length, field_tag))
+        .and_then(|length| candidate_seq(store, (member, subject), length, field_tag))
         .and_then(|found| {
             found
-                .map(|(local, parsed)| segment_hit(conn, member, (local, parsed)))
+                .map(|(local, parsed)| segment_hit(store, member, (local, parsed)))
                 .transpose()
         })
 }
 
 /// The local sequence of the newest candidate of the field, if any, and whether it parsed.
 fn candidate_seq(
-    conn: &Connection,
+    store: &SqliteStore,
     (member, subject): (TimelineId, EntityId),
     length: u64,
     field_tag: &str,
 ) -> Result<Option<(Seq, bool)>, ()> {
-    conn.prepare_cached(CANDIDATES_IN_SEGMENT_SQL)
+    store
+        .conn
+        .prepare_cached(CANDIDATES_IN_SEGMENT_SQL)
         .map_err(drop)
         .and_then(|mut statement| {
             let found = statement
@@ -100,7 +102,7 @@ fn candidate_seq(
                         SUBJECT_DATA_EVENT_TYPE,
                         i64::try_from(length).unwrap_or(i64::MAX)
                     ],
-                    candidate_row,
+                    |row| opened_candidate(store, (member, subject), row),
                 )
                 .map_err(drop)
                 .and_then(|mut rows| {
@@ -117,11 +119,12 @@ fn candidate_seq(
 /// store: the lookup refuses instead of walking on to an older segment, whose
 /// value would be a stale latest.
 fn segment_hit(
-    conn: &Connection,
+    store: &SqliteStore,
     member: TimelineId,
     (local, parsed): (Seq, bool),
 ) -> Result<FieldHit, ()> {
-    SqliteStore::read_own_events_on(conn, member, local, Some(local))
+    store
+        .read_own_events(member, local, Some(local))
         .map_err(drop)
         .and_then(|events| {
             events
@@ -130,6 +133,41 @@ fn segment_hit(
                 .map(|event| FieldHit { event, parsed })
                 .ok_or(())
         })
+}
+
+/// A candidate row with its payload opened under the key that the row names.
+fn opened_candidate(
+    store: &SqliteStore,
+    (member, subject): (TimelineId, EntityId),
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(i64, Vec<u8>)> {
+    let (seq, stored) = candidate_row(row)?;
+    let person = row.get::<_, Option<String>>(3)?;
+    let epoch = row.get::<_, Option<i64>>(4)?;
+    if person.is_none() && epoch.is_none() {
+        return Ok((seq, stored));
+    }
+    let event = row.get::<_, String>(2)?;
+    let kind = Kind::new(SUBJECT_DATA_EVENT_TYPE);
+    u64::try_from(seq)
+        .ok()
+        .zip(parse_event_id(&event).ok())
+        .and_then(|(local, event)| {
+            let header = PersonEventHeaderV1 {
+                timeline: member,
+                seq: Seq::from_u64(local),
+                event,
+                entity: subject,
+                event_type: &kind,
+                schema_version: SchemaVersion::V1,
+            };
+            person_key_of_columns(person.as_deref(), epoch)
+                .and_then(|at| store.sealer().sqlite_row_key(&store.conn, at))
+                .and_then(|key| key.open_event(&header, &stored))
+                .ok()
+        })
+        .map(|payload| (seq, payload.to_vec()))
+        .ok_or(rusqlite::Error::InvalidQuery)
 }
 
 fn candidate_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, Vec<u8>)> {

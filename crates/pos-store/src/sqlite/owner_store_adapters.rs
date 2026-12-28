@@ -120,10 +120,13 @@ pub fn add_owned_root_timeline(
     subject: EntityId,
 ) -> Result<TimelineId, CoreError> {
     let timeline = TimelineId::new();
+    let store = binding.store();
+    let epoch = store.sealer().sqlite_new_epoch(&store.conn, subject)?;
     insert_owned_root(
-        &mut binding.store().conn,
+        &mut store.conn,
         &timeline.to_string(),
         &subject.to_string(),
+        i64::try_from(epoch).unwrap_or(i64::MAX),
     )
     .map(|()| timeline)
     .map_err(|_| CoreError::Storage(TIMELINE_WRITE_REFUSED.to_owned()))
@@ -134,6 +137,7 @@ fn insert_owned_root(
     conn: &mut rusqlite::Connection,
     id: &str,
     owner: &str,
+    epoch: i64,
 ) -> rusqlite::Result<()> {
     conn.savepoint().and_then(|savepoint| {
         savepoint
@@ -144,8 +148,9 @@ fn insert_owned_root(
             )
             .and_then(|_| {
                 savepoint.execute(
-                    "INSERT INTO timeline_owners (timeline_id, owner_id) VALUES (?1, ?2)",
-                    [id, owner],
+                    "INSERT INTO timeline_owners (timeline_id, owner_id, key_epoch)
+                     VALUES (?1, ?2, ?3)",
+                    rusqlite::params![id, owner, epoch],
                 )
             })
             .and_then(|_| savepoint.commit())
@@ -190,7 +195,7 @@ pub fn latest_subject_field_event_id(
     subject: EntityId,
     field_tag: &str,
 ) -> Result<Option<EventId>, CoreError> {
-    latest_subject_field_event(&binding.store().conn, (timeline, subject), field_tag)
+    latest_subject_field_event(binding.store(), (timeline, subject), field_tag)
         .ok()
         .and_then(|found| match found {
             None => Some(None),

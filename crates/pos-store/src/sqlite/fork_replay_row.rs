@@ -68,11 +68,17 @@ impl SelectedRowV1<'_> {
             Self::EventOriginProbe(_) => "SELECT probe.* FROM (SELECT 1) AS boundary LEFT JOIN (
                 SELECT typeof(eor1_cbor) = 'blob', length(eor1_cbor)
                 FROM fork_event_origins WHERE event_id = ?1) AS probe ON 1 = 1",
-            Self::EventOriginBlob(_) => "SELECT eor1_cbor FROM fork_event_origins WHERE event_id = ?1",
+            Self::EventOriginBlob(_) => {
+                "SELECT eor1_cbor, NULL, NULL FROM fork_event_origins WHERE event_id = ?1"
+            }
             Self::InterventionProbe(_) => "SELECT probe.* FROM (SELECT 1) AS boundary LEFT JOIN (
-                SELECT typeof(fia1_cbor) = 'blob', length(fia1_cbor)
+                SELECT typeof(coalesce(sealed, fia1_cbor)) = 'blob',
+                    length(coalesce(sealed, fia1_cbor))
                 FROM fork_intervention_admissions WHERE event_id = ?1) AS probe ON 1 = 1",
-            Self::InterventionBlob(_) => "SELECT fia1_cbor FROM fork_intervention_admissions WHERE event_id = ?1",
+            Self::InterventionBlob(_) => {
+                "SELECT coalesce(sealed, fia1_cbor), key_person, key_epoch
+                    FROM fork_intervention_admissions WHERE event_id = ?1"
+            }
             Self::SuffixProbe(_, None) => super::fork_replay_suffix::FIRST_SUFFIX,
             Self::SuffixProbe(_, Some(_)) => super::fork_replay_suffix::AFTER_SUFFIX,
             Self::SuffixFields(_, _) => super::fork_replay_suffix::SUFFIX_FIELDS,

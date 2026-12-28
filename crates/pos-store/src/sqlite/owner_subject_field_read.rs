@@ -204,7 +204,7 @@ fn read_in_transaction(
             | ErasureFenceRefusalV1::Malformed => ReadEndV1::Fenced,
         })
         .and_then(|()| {
-            reader_latest(conn, keys, (timeline_id, subject_id))
+            reader_latest(store, keys, (timeline_id, subject_id))
                 .and_then(|latest| {
                     sqlite_load_key_registry(conn)
                         .map_err(drop)
@@ -224,13 +224,13 @@ fn read_in_transaction(
 /// store holds (the context check comes first). An unparsable candidate is handed
 /// on too: `deliver_latest` answers it with the payload-free `Integrity`.
 fn reader_latest(
-    conn: &rusqlite::Connection,
+    store: &SqliteStore,
     keys: &SubjectKeyringV1,
     (timeline_id, subject_id): (TimelineId, EntityId),
 ) -> Result<Option<Event>, ()> {
     if keys.reads_subject(subject_id) {
         latest_subject_field_event(
-            conn,
+            store,
             (timeline_id, subject_id),
             PERSONA_PREFERENCE_WEIGHTS_FIELD_TAG,
         )

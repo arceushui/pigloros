@@ -832,11 +832,8 @@ fn sqlite_rejects_invalid_or_unreadable_geographic_dedup_records() {
         .test_ok();
     inspection
         .execute(
-            "UPDATE geographic_admission_dedup SET intent = ?1 WHERE fingerprint = ?2",
-            rusqlite::params![
-                vec![1_u8],
-                admission.fingerprint().as_owner_keyed_bytes().as_slice()
-            ],
+            "UPDATE geographic_admission_dedup SET intent = ?1, sealed = NULL",
+            rusqlite::params![vec![1_u8]],
         )
         .test_ok();
     assert!(store

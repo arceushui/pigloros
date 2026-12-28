@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use pos_core::{
     geo_admission::{
         GeoLocationAdmissionFenceV1, GeoLocationAdmissionInputV1, GeoLocationAdmissionRequestV1,
@@ -6,7 +8,11 @@ use pos_core::{
     CanonicalBytes, EntityId, ErasureContainmentGateV1, EventStore, OwnTracksEnrollmentRequestV1,
     OwnTracksEnrollmentStore, Timeline, TimelineMeta,
 };
-use pos_store::sqlite::SqliteStore;
+use pos_store::{
+    person_seal::{PersonKeyAtV1, PersonSealerV1},
+    person_seal_test_support::TestPersonKeyServiceV1,
+    sqlite::SqliteStore,
+};
 
 trait TestValueExt<T> {
     fn test_ok(self) -> T;
@@ -94,7 +100,7 @@ fn assert_replay_verifier_rejects_durable_corruption(
     evidence: GeoLocationReplayEvidenceV1,
     timeline_id: &str,
     event_id: &str,
-    event_hash: pos_core::Hash,
+    stored_hash: pos_core::Hash,
 ) {
     assert_eq!(
         inspection
@@ -114,7 +120,7 @@ fn assert_replay_verifier_rejects_durable_corruption(
         inspection
             .execute(
                 "UPDATE events SET payload_hash = ?1 WHERE timeline_id = ?2 AND event_id = ?3",
-                rusqlite::params![event_hash.as_bytes().as_slice(), timeline_id, event_id],
+                rusqlite::params![stored_hash.as_bytes().as_slice(), timeline_id, event_id],
             )
             .test_ok(),
         1
@@ -162,19 +168,32 @@ fn sqlite_replay_verifier_accepts_only_the_exact_durable_snapshot_link() {
     let timeline_id = timeline.id().to_string();
     let event_id_text = event_id.to_string();
     let inspection = rusqlite::Connection::open(path).test_ok();
-    let (event_hash, snapshot_cbor): (Vec<u8>, Vec<u8>) = inspection
+    // The row holds the hash of the sealed payload, and a reader gets the hash
+    // of the opened one.
+    let (stored_hash, snapshot_cbor, sealed): (Vec<u8>, Vec<u8>, Vec<u8>) = inspection
         .query_row(
-            "SELECT event.payload_hash, snapshot.snapshot_cbor
+            "SELECT event.payload_hash, snapshot.snapshot_cbor, event.sealed
              FROM events AS event
              JOIN geographic_admission_snapshots AS snapshot ON snapshot.event_id = event.event_id
              JOIN geographic_admission_links AS link
                ON link.timeline_id = event.timeline_id AND link.event_id = event.event_id
              WHERE event.timeline_id = ?1 AND event.event_id = ?2",
             [&timeline_id, &event_id_text],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .test_ok();
-    let event_hash = pos_core::Hash::from_bytes(event_hash.try_into().test_ok());
+    let stored_hash = pos_core::Hash::from_bytes(stored_hash.try_into().test_ok());
+    // No generic read shows a geographic Event, so the row record is opened
+    // under the owner's key.
+    let owner_key = PersonKeyAtV1 {
+        person: entity,
+        epoch: 1,
+    };
+    let event_hash = PersonSealerV1::new(Some(Arc::new(TestPersonKeyServiceV1)))
+        .sqlite_row_key(&inspection, Some(owner_key))
+        .and_then(|key| key.open_event_hash(timeline.id(), event_seq, &sealed))
+        .test_ok();
+    assert_ne!(event_hash, stored_hash);
     let snapshot_hash = pos_crypto::chain::hash_payload(&CanonicalBytes::from_vec(snapshot_cbor));
     let evidence = |event_seq, event_payload_hash, expected_snapshot_hash| {
         GeoLocationReplayEvidenceV1::new(
@@ -234,6 +253,6 @@ fn sqlite_replay_verifier_accepts_only_the_exact_durable_snapshot_link() {
         evidence(event_seq, event_hash, snapshot_hash),
         &timeline_id,
         &event_id_text,
-        event_hash,
+        stored_hash,
     );
 }

@@ -133,7 +133,13 @@ impl ResidentHostV1 for SqliteStore {
     }
 
     fn timeline_events(&self, timeline: TimelineId) -> Result<Vec<Event>, CoreError> {
-        Self::read_unchecked_on(&self.conn, timeline, SeqRange::all())
+        Self::read_opened_on(
+            &self.conn,
+            &self.sealer(),
+            self.hasher.as_ref(),
+            timeline,
+            SeqRange::all(),
+        )
     }
 }
 

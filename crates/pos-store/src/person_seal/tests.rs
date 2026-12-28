@@ -1,8 +1,14 @@
-//! The store's side of sealing while nothing is sealed, and its key rows.
+//! The store's side of sealing, its key rows and what its Timelines do with
+//! them.
 
+use pos_core::store::{
+    AppendDedupKey, AppendDedupScope, AppendIdentity, AppendOrDuplicateOutcome, EventReadBounds,
+    SeqRange,
+};
 use pos_core::{
-    EventId, Kind, PersonKeyColumnV1, PersonTickTableV1, ResidentKeyStorePortV1,
-    ResidentPersonDestructionV1, SchemaVersion, ServedPersonKeysPortV1, WallTime,
+    ErasureContainmentGateV1, EventDraft, EventId, EventStore, Kind, PersonKeyColumnV1,
+    PersonKeyRefV1, PersonTickTableV1, ResidentKeyStorePortV1, ResidentPersonDestructionV1,
+    SchemaVersion, ServedPersonKeysPortV1, TimelineMeta, WallTime,
 };
 
 use super::*;
@@ -80,30 +86,87 @@ fn named() -> PersonKeyAtV1 {
 }
 
 #[test]
-fn the_memory_keys_leave_bytes_as_they_are() -> TestResult {
+fn the_memory_keys_leave_bytes_of_an_unowned_timeline_as_they_are() -> TestResult {
     let store = MemoryStore::new();
-    let sealer = PersonSealerV1::new(store.person_keys().cloned());
-    assert!(sealer.service().is_some());
+    let sealer = PersonSealerV1::new(None);
+    assert!(sealer.service().is_none());
     let timeline = sealer.memory_timeline_key(&store, TimelineId::new())?;
     assert_eq!(timeline.at(), None);
-    unchanged_through(&timeline)?;
-    let at = named();
-    assert_eq!(sealer.memory_row_key(&store, Some(at))?.at(), Some(at));
-    Ok(())
+    unchanged_through(&timeline)
 }
 
 #[cfg(feature = "sqlite")]
 #[test]
-fn the_sqlite_keys_name_what_a_row_names() -> TestResult {
-    let conn = Connection::open_in_memory()?;
+fn the_sqlite_keys_leave_bytes_of_an_unowned_timeline_as_they_are() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("clear.db");
+    let text = path.to_str().ok_or("path")?;
+    drop(SqliteStore::open(text)?);
+    let conn = Connection::open(text)?;
     let sealer = PersonSealerV1::new(None);
-    assert!(sealer.service().is_none());
     let timeline = sealer.sqlite_timeline_key(&conn, TimelineId::new())?;
     assert_eq!(timeline.at(), None);
-    unchanged_through(&timeline)?;
+    unchanged_through(&timeline)
+}
+
+#[test]
+fn a_named_key_needs_the_service() -> TestResult {
+    let store = MemoryStore::new();
     let at = named();
-    assert_eq!(sealer.sqlite_row_key(&conn, Some(at))?.at(), Some(at));
+    assert!(matches!(
+        PersonSealerV1::new(None).memory_row_key(&store, Some(at)),
+        Err(CoreError::Storage(text)) if text == "there is no person key service"
+    ));
+    let sealer = PersonSealerV1::new(Some(Arc::new(TestPersonKeyServiceV1)));
+    assert!(sealer.service().is_some());
+    let key = sealer.memory_row_key(&store, Some(at))?;
+    assert_eq!(key.at(), Some(at));
+    let column = PersonColumnV1::Location;
+    let stored = key.seal_column(column, &[6; 32])?;
+    assert_ne!(stored, [6; 32]);
+    assert_eq!(key.open_column(column, &stored)?, Hash::from_bytes([6; 32]));
     Ok(())
+}
+
+#[test]
+fn a_ticks_rows_open_under_the_salt_that_sealed_them() -> TestResult {
+    let sealer = PersonSealerV1::new(Some(Arc::new(TestPersonKeyServiceV1)));
+    let key = sealer.memory_row_key(&MemoryStore::new(), Some(named()))?;
+    let tick = PersonTickRefV1 {
+        timeline: TimelineId::new(),
+        generation: 1,
+        tick: 2,
+    };
+    let row = PersonTickRowRefV1 {
+        table: PersonTickTableV1::Nodes,
+        row_key: &[PersonKeyColumnV1::Integer(1)],
+        position: 0,
+    };
+    let mut writer = key.seal_tick(&tick)?;
+    let salt = writer.salt().ok_or("a sealed record has a salt")?;
+    let stored = writer.seal(&row, VALUES)?;
+    assert_ne!(stored, VALUES);
+    let reader = key.open_tick(&tick, Some(salt.as_slice()))?;
+    assert_eq!(reader.open(&row, &stored)?.as_slice(), VALUES);
+    assert!(reader.open(&row, VALUES).is_err());
+    assert!(key.open_tick(&tick, None).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_key_service_error_keeps_its_meaning() {
+    assert!(matches!(
+        person_seal_error(PersonSealErrorV1::KeyNotActive),
+        CoreError::ErasureAccessFrozen
+    ));
+    assert!(matches!(
+        person_seal_error(PersonSealErrorV1::Unavailable),
+        CoreError::ErasureContainmentUnavailable
+    ));
+    assert!(matches!(
+        person_seal_error(PersonSealErrorV1::Refused),
+        CoreError::Storage(_)
+    ));
 }
 
 /// Give `person` two person keys in turn, the first one destroyed.
@@ -175,5 +238,265 @@ fn a_served_sqlite_store_takes_the_service_or_none() -> TestResult {
     assert!(store.person_keys().is_none());
     store.serve_person_keys(Some(Arc::new(TestPersonKeyServiceV1)))?;
     assert!(store.person_keys().is_some());
+    Ok(())
+}
+
+/// A key service that can't be reached.
+struct UnreachableKeysV1;
+
+impl PersonSealPortV1 for UnreachableKeysV1 {
+    fn person_key(
+        &self,
+        _person: EntityId,
+        _epoch: Option<u64>,
+        _row: Option<&ResidentKeyRowV1>,
+    ) -> Result<PersonKeyRefV1, PersonSealErrorV1> {
+        Err(PersonSealErrorV1::Unavailable)
+    }
+
+    fn lend(
+        &self,
+        _key: &PersonKeyRefV1,
+    ) -> Result<Box<dyn PersonSealSessionV1>, PersonSealErrorV1> {
+        Err(PersonSealErrorV1::Unavailable)
+    }
+}
+
+/// What a store needs for these cases.
+trait SealingStoreV1: EventStore + ResidentKeyStorePortV1 + ServedPersonKeysPortV1 {}
+
+impl<T: EventStore + ResidentKeyStorePortV1 + ServedPersonKeysPortV1> SealingStoreV1 for T {}
+
+fn open_stores() -> Result<Vec<Box<dyn SealingStoreV1>>, CoreError> {
+    let mut stores: Vec<Box<dyn SealingStoreV1>> = vec![Box::new(MemoryStore::new())];
+    #[cfg(feature = "sqlite")]
+    stores.push(Box::new(SqliteStore::open_in_memory()?));
+    for store in &mut stores {
+        store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    }
+    Ok(stores)
+}
+
+fn draft(payload: Vec<u8>) -> EventDraft {
+    EventDraft::new(
+        EntityId::new(),
+        Kind::new("note.kept"),
+        CanonicalBytes::from_vec(payload),
+    )
+}
+
+/// An owned root with one Event.
+fn owned_root(
+    store: &mut dyn SealingStoreV1,
+    person: EntityId,
+) -> Result<(TimelineId, Event), CoreError> {
+    let meta = TimelineMeta::root_owned("owned", person);
+    let timeline = store.create_timeline_with_meta(meta)?.id();
+    let mut appended = store.append(timeline, &[draft(b"secret".to_vec())])?;
+    appended
+        .pop()
+        .map(|event| (timeline, event))
+        .ok_or(CoreError::TimelineNotFound(timeline))
+}
+
+fn payloads(events: &[Event]) -> Vec<&[u8]> {
+    events
+        .iter()
+        .map(|event| event.payload.as_slice())
+        .collect()
+}
+
+#[test]
+fn an_owned_timeline_reads_back_what_was_appended() -> TestResult {
+    for mut store in open_stores()? {
+        let (root, event) = owned_root(store.as_mut(), EntityId::new())?;
+        assert_eq!(event.payload.as_slice(), b"secret");
+        let child = store.fork(root, Seq::from_u64(1), "child")?.id();
+        store.append(child, &[draft(b"later".to_vec())])?;
+        let read = store.read(child, SeqRange::all())?;
+        assert_eq!(payloads(&read), [b"secret".as_slice(), b"later"]);
+        assert_eq!(read[0].payload_hash, event.payload_hash);
+        let own = store.read_own(child, SeqRange::all())?;
+        assert_eq!(payloads(&own), [b"later".as_slice()]);
+        let found = store.read_event_by_id(child, event.id)?;
+        assert_eq!(
+            found.map(|found| found.payload),
+            Some(event.payload.clone())
+        );
+        let bounds = EventReadBounds::new(6, 16, 4, 4);
+        let page = store.read_bounded(child, SeqRange::all(), bounds)?;
+        assert_eq!(payloads(&page), payloads(&read));
+        let tight = EventReadBounds::new(5, 16, 4, 4);
+        assert!(matches!(
+            store.read_bounded(child, SeqRange::all(), tight),
+            Err(CoreError::PayloadTooLarge { size: 6 })
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn the_largest_opened_payload_is_stored_and_no_larger_one() -> TestResult {
+    for mut store in open_stores()? {
+        let (root, _) = owned_root(store.as_mut(), EntityId::new())?;
+        let largest = vec![7; MAX_PERSON_EVENT_PAYLOAD_BYTES];
+        store.append(root, &[draft(largest.clone())])?;
+        let read = store.read(root, SeqRange::all())?;
+        assert_eq!(read[1].payload.as_slice(), largest.as_slice());
+        let over = vec![7; MAX_PERSON_EVENT_PAYLOAD_BYTES + 1];
+        assert!(store.append(root, &[draft(over)]).is_err());
+        assert_eq!(store.read(root, SeqRange::all())?.len(), 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_host_without_a_key_service_stores_nothing_of_a_person() -> TestResult {
+    for mut store in open_stores()? {
+        let (root, _) = owned_root(store.as_mut(), EntityId::new())?;
+        store.serve_person_keys(None)?;
+        let clear = store.create_timeline("clear")?.id();
+        store.append(clear, &[draft(b"open".to_vec())])?;
+        let meta = TimelineMeta::root_owned("second", EntityId::new());
+        for refused in [
+            store.create_timeline_with_meta(meta).map(drop),
+            store.append(root, &[draft(b"more".to_vec())]).map(drop),
+            store.read(root, SeqRange::all()).map(drop),
+        ] {
+            assert!(matches!(
+                refused,
+                Err(CoreError::Storage(text)) if text == "there is no person key service"
+            ));
+        }
+        store.serve_person_keys(Some(Arc::new(UnreachableKeysV1)))?;
+        assert!(matches!(
+            store.read(root, SeqRange::all()),
+            Err(CoreError::ErasureContainmentUnavailable)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_destroyed_key_answers_as_erased_and_leaves_its_root_out() -> TestResult {
+    for mut store in open_stores()? {
+        let person = EntityId::new();
+        let unread = WallTime::from_micros(0);
+        store.assign_resident_person_key([1; 16], person, Hash::from_bytes([1; 32]), unread)?;
+        let (root, event) = owned_root(store.as_mut(), person)?;
+        let child = store.fork(root, Seq::from_u64(1), "child")?.id();
+        let kept = owned_root(store.as_mut(), EntityId::new())?.0;
+        assert_eq!(store.root_timeline_count_bounded(8)?, 2);
+        store.begin_resident_person_key_destruction(
+            [1; 16],
+            ResidentPersonDestructionV1::LogEntry(Hash::from_bytes([9; 32])),
+        )?;
+        store.finish_resident_person_key_destruction([1; 16])?;
+        for refused in [
+            store.read(root, SeqRange::all()).map(drop),
+            store.read_event_by_id(child, event.id).map(drop),
+            store.append(root, &[draft(b"more".to_vec())]).map(drop),
+            store.fork(root, Seq::from_u64(1), "late").map(drop),
+        ] {
+            assert!(matches!(refused, Err(CoreError::ErasureAccessFrozen)));
+        }
+        assert_eq!(store.root_timeline_count_bounded(8)?, 1);
+        assert_eq!(store.read(kept, SeqRange::all())?.len(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn the_memory_chain_covers_the_stored_bytes() -> TestResult {
+    let mut store = MemoryStore::new();
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    let (root, _) = owned_root(&mut store, EntityId::new())?;
+    let child = store.fork(root, Seq::from_u64(1), "child")?.id();
+    store.append(child, &[draft(b"later".to_vec())])?;
+    let stored = store.stored_chain_hashes(child, Seq::from_u64(2))?;
+    assert_eq!(stored.len(), 2);
+    assert_eq!(stored[1], store.chain_hash_at(child, Seq::from_u64(2))?);
+    let opened = store.read(child, SeqRange::all())?;
+    let hasher = store.event_hasher();
+    let folded = hasher.hash_event(
+        &hasher.genesis_hash(),
+        opened[0].id.to_string().as_bytes(),
+        &opened[0].payload,
+    );
+    assert_ne!(folded, stored[0]);
+    assert_eq!(store.stored_chain_hashes(child, Seq::from_u64(1))?.len(), 1);
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn the_sqlite_row_holds_sealed_bytes_and_a_changed_row_is_refused() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("sealed.db");
+    let text = path.to_str().ok_or("path")?;
+    let mut store = SqliteStore::open(text)?;
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    let person = EntityId::new();
+    let (root, event) = owned_root(&mut store, person)?;
+    let conn = Connection::open(text)?;
+    let (payload, sealed, named, epoch) = conn.query_row(
+        "SELECT payload, sealed, key_person, key_epoch FROM events",
+        [],
+        |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        },
+    )?;
+    assert_ne!(payload, b"secret");
+    assert_ne!(sealed, event.payload_hash.as_bytes());
+    assert_eq!((named, epoch), (person.to_string(), 1));
+    conn.execute("UPDATE events SET payload = x'00'", [])?;
+    assert!(store.read(root, SeqRange::all()).is_err());
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn an_exact_retry_answers_the_same_after_a_restart() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("retry.db");
+    let text = path.to_str().ok_or("path")?;
+    let identity = AppendIdentity::new(
+        AppendDedupKey::from_keyed_hash([3; 32]),
+        AppendDedupScope::from_keyed_hash([4; 32]),
+    );
+    let mut first = None;
+    for _ in 0..2 {
+        let mut store = SqliteStore::open(text)?;
+        store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+        let timeline = match first {
+            Some((timeline, _)) => timeline,
+            None => owned_root(&mut store, EntityId::new())?.0,
+        };
+        let mut same = draft(b"once".to_vec());
+        if let Some((_, entity)) = first {
+            same.entity = entity;
+        }
+        let entity = same.entity;
+        let now = WallTime::from_micros(1);
+        let answer = store.append_or_duplicate(timeline, identity, now, same.clone())?;
+        assert_eq!(
+            matches!(answer, AppendOrDuplicateOutcome::Appended(_)),
+            first.is_none()
+        );
+        let retry = store.append_or_duplicate(timeline, identity, now, same)?;
+        assert!(matches!(retry, AppendOrDuplicateOutcome::Duplicate { .. }));
+        let other = EventDraft {
+            entity,
+            ..draft(b"twice".to_vec())
+        };
+        let conflict = store.append_or_duplicate(timeline, identity, now, other)?;
+        assert!(matches!(conflict, AppendOrDuplicateOutcome::Conflict));
+        first = Some((timeline, entity));
+    }
     Ok(())
 }

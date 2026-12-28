@@ -146,6 +146,11 @@ pub mod person_seal_test_support;
 pub mod plugin_trust_registry;
 #[cfg(target_os = "linux")]
 pub mod protected_sqlite_namespace;
+// Public module reachability keeps the crate-only items of the stored-row pages compatible with
+// both `unreachable_pub` and Clippy's `redundant_pub_crate` lint.
+#[doc(hidden)]
+pub mod stored_rows;
+pub use stored_rows::StoredRowsPageV1;
 // Public module reachability keeps the crate-only items of the resident key
 // rules compatible with both visibility lints.
 #[doc(hidden)]

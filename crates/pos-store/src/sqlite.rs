@@ -102,17 +102,20 @@ use pos_core::{
     ManifestOwnerAdmissionOwnerStateV1, ManifestOwnerAdmissionPersistencePortV1,
     ManifestOwnerAdmissionSnapshotV1, ManifestOwnerMemberLeafV1, ManifestOwnerPolicyCopiesV1,
     ManifestOwnerScopeMembersV1, ManifestOwnerTimelineAdmissionV1, ManifestSlotAdmissionReceiptV1,
-    ManifestSlotBindingV1, OwnerConsentPermitV1, OwnerIdV1, PersistedAuthorityV1,
-    PersonEventHeaderV1, PersonSealPortV1, PluginId, PreparedArtifactRegistrationBatchV1,
-    PreparedArtifactRegistrationRecordV1, PreparedErasureCasV1, PreparedErasureForkBatchV1,
-    PreparedErasureRecoveryErrorV1, PreparedManifestOwnerAdmissionV1, PrincipalOwnerBindingInputV1,
-    PrincipalOwnerBindingV1, PublicKey, ReproManifestRootV1, ServedPersonKeysPortV1, Signature,
-    StoredErasureManifestV1, WorldArtifactLeafV1, WorldClosureReadLimitsV1, WorldConsumerSetV1,
-    WorldReplayHandleV1, ERASURE_MAX_RECOVERY_ERRORS, GEOGRAPHIC_EVENT_TYPE,
-    MAX_ADAPTER_TRANSCRIPT_CALLS_V1,
+    ManifestSlotBindingV1, OwnerConsentPermitV1, OwnerIdV1, PersistedAuthorityV1, PersonColumnV1,
+    PersonEventHeaderV1, PersonKeyColumnV1, PersonRecordRefV1, PersonSealPortV1, PluginId,
+    PreparedArtifactRegistrationBatchV1, PreparedArtifactRegistrationRecordV1,
+    PreparedErasureCasV1, PreparedErasureForkBatchV1, PreparedErasureRecoveryErrorV1,
+    PreparedManifestOwnerAdmissionV1, PrincipalOwnerBindingInputV1, PrincipalOwnerBindingV1,
+    PublicKey, ReproManifestRootV1, ServedPersonKeysPortV1, Signature, StoredErasureManifestV1,
+    WorldArtifactLeafV1, WorldClosureReadLimitsV1, WorldConsumerSetV1, WorldReplayHandleV1,
+    ERASURE_MAX_RECOVERY_ERRORS, GEOGRAPHIC_EVENT_TYPE, MAX_ADAPTER_TRANSCRIPT_CALLS_V1,
 };
 
-use crate::person_seal::PersonSealerV1;
+use crate::person_seal::{
+    ensure_opened_bytes_bound, event_header, PersonKeyAtV1, PersonSealerV1, PersonStoreKeyV1,
+    SEALED_PAYLOAD_ROOM,
+};
 
 use crate::fork_admission_authority::{
     admitted_fork_context_containment, admitted_fork_may_have_changed_topology, advance_wall_fence,
@@ -243,6 +246,7 @@ pub mod owner_subject_field_read;
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod owner_subject_seed;
+mod person_tables;
 mod pipeline_admission;
 // The Plugin trust registry needs `pos-conformance`, which builds only on Linux, so non-Linux
 // builds expose no Plugin admission surface.
@@ -256,6 +260,7 @@ mod plugin_trust_registry_schema;
 pub mod qualified_host_store;
 mod registry_durability;
 mod resident_keys;
+mod stored_rows;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub mod subject_append_receipts;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
@@ -405,7 +410,13 @@ pub struct SqliteStore {
     mode_binding_epoch: Option<NonZeroU64>,
     /// The service that holds person keys, none on a host without a key file.
     person_keys: Option<Arc<dyn PersonSealPortV1>>,
+    /// Whether a served host set this store up.
+    serving: ServingV1,
 }
+
+/// Why a served host refuses a signed Event: a signature over clear bytes
+/// could be used to test a guess.
+const SIGNED_ON_OWNED: &str = "a signed Event can't be stored on an owned Timeline";
 
 impl ServedPersonKeysPortV1 for SqliteStore {
     fn serve_person_keys(
@@ -413,9 +424,32 @@ impl ServedPersonKeysPortV1 for SqliteStore {
         service: Option<Arc<dyn PersonSealPortV1>>,
     ) -> Result<(), CoreError> {
         self.set_person_keys(service);
-        Ok(())
+        self.serving = ServingV1::Served;
+        self.conn
+            .authorizer(Some(person_tables::refuse_unused_writes))
+            .map_err(|error| CoreError::Storage(error.to_string()))
     }
 }
+
+/// The owned Timelines among a Timeline and its ancestors.
+/// Whether a served host set a store up with the person-key service.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ServingV1 {
+    Unserved,
+    Served,
+}
+
+const ANY_OWNED_SQL: &str = "SELECT EXISTS(SELECT 1 FROM timeline_owners)";
+
+const OWNED_HISTORY_SQL: &str = "WITH RECURSIVE history(id) AS (
+        VALUES (?1)
+        UNION
+        SELECT timelines.parent_id FROM timelines
+            JOIN history ON timelines.id = history.id
+            WHERE timelines.parent_id IS NOT NULL
+    )
+    SELECT history.id FROM history
+        JOIN timeline_owners ON timeline_owners.timeline_id = history.id";
 
 struct SqliteSchemaColumn {
     name: &'static str,
@@ -1087,7 +1121,7 @@ const FORK_ADMISSION_SCHEMA_TABLES: &[SqliteSchemaTable] = &[
             SqliteSchemaColumn {
                 name: "fia1_cbor",
                 kind: "BLOB",
-                not_null: true,
+                not_null: false,
                 primary_key: false,
             },
             optional_column!("sealed", "BLOB"),
@@ -1127,7 +1161,7 @@ const FORK_ADMISSION_SCHEMA_TABLES: &[SqliteSchemaTable] = &[
             SqliteSchemaColumn {
                 name: "fop1_cbor",
                 kind: "BLOB",
-                not_null: true,
+                not_null: false,
                 primary_key: false,
             },
             optional_column!("sealed", "BLOB"),
@@ -1895,12 +1929,11 @@ impl SqliteStore {
                 )
                 .map_err(|_| ForkEventAuthorityErrorV1::InvalidRequest)
                 .and_then(|provenance| {
-                    persist_classified_append(&self.conn, local_seq, &provenance).map(|()| {
-                        ForkClassifiedAppendReceiptV1 {
+                    persist_classified_append(&self.conn, &self.sealer(), local_seq, &provenance)
+                        .map(|()| ForkClassifiedAppendReceiptV1 {
                             event,
                             operation: provenance.operation,
-                        }
-                    })
+                        })
                 })
             })
     }
@@ -1910,7 +1943,7 @@ impl SqliteStore {
         operation_id: Hash,
         request_digest: Hash,
     ) -> Result<Option<ForkClassifiedAppendReceiptV1>, ForkEventAuthorityErrorV1> {
-        sqlite_fork_append_operation(&self.conn, operation_id)
+        sqlite_fork_append_operation(&self.conn, &self.sealer(), operation_id)
             .map_err(|_| ForkEventAuthorityErrorV1::StorageIndeterminate)
             .and_then(|operation| {
                 operation
@@ -1920,6 +1953,7 @@ impl SqliteStore {
                         }
                         sqlite_validated_classified_event(
                             &self.conn,
+                            &self.sealer(),
                             self.hasher.as_ref(),
                             &operation,
                         )
@@ -1963,7 +1997,8 @@ impl SqliteStore {
         // Only ordinary contexts reach this path; they have no budget or clock.
         let prefix = read_origin_prefix(&self.conn, child_timeline_id)
             .map_err(|_| ForkEventAuthorityErrorV1::CorruptAuthority)?;
-        let rows = sqlite_fork_suffix_rows(&self.conn, child_timeline_id)?;
+        let sealer = self.sealer();
+        let rows = sqlite_fork_suffix_rows(&self.conn, &sealer, child_timeline_id)?;
         // The immutable authority graph is validated once; its error is
         // surfaced only when the child actually has classified Events.
         let graph = sqlite_validated_graph(
@@ -1991,6 +2026,8 @@ impl SqliteStore {
             }
             let (origin, intervention) = sqlite_validate_classified_records_with_context(
                 &self.conn,
+                &sealer,
+                self.hasher.as_ref(),
                 &operation,
                 &graph.table,
                 graph.admission.origin(),
@@ -2080,6 +2117,18 @@ impl SqliteStore {
     #[must_use]
     pub fn person_keys(&self) -> Option<&Arc<dyn PersonSealPortV1>> {
         self.person_keys.as_ref()
+    }
+
+    /// Refuses, on a served host, a signed Event on a Timeline that is sealed.
+    fn refuse_signed_on_owned(&self, timeline: TimelineId, signed: bool) -> Result<(), CoreError> {
+        if !(signed && self.serving == ServingV1::Served) {
+            return Ok(());
+        }
+        Self::person_key_at_on(&self.conn, timeline).and_then(|at| {
+            at.map_or(Ok(()), |_| {
+                Err(CoreError::Storage(SIGNED_ON_OWNED.to_owned()))
+            })
+        })
     }
 
     /// A sealer for one command of this store.
@@ -2189,6 +2238,7 @@ impl SqliteStore {
         let seq = context.seq;
         let event_id = EventId::new();
         let event_id_text = event_id.to_string();
+        let payload_hash = hasher.hash_payload(&draft.payload);
         let header = PersonEventHeaderV1 {
             timeline,
             seq,
@@ -2199,33 +2249,37 @@ impl SqliteStore {
         };
         let stored = sealer
             .sqlite_timeline_key(tx, timeline)
-            .and_then(|key| key.seal_event(&header, draft.payload.as_slice()))
-            .map(CanonicalBytes::from_vec)?;
-        let payload_hash = hasher.hash_payload(&stored);
-        let next_chain_head =
-            hasher.hash_event(&context.chain_head, event_id_text.as_bytes(), &stored);
+            .and_then(|key| key.stored_event(hasher, &header, &draft.payload, payload_hash))?;
+        let next_chain_head = hasher.hash_event(
+            &context.chain_head,
+            event_id_text.as_bytes(),
+            &stored.payload,
+        );
         let wall_time = draft.wall_time.unwrap_or_else(WallTime::now);
         if let Err(error) = tx.execute(
             "INSERT INTO events
              (timeline_id, seq, event_id, entity_id, event_type, payload, wall_time,
               causation_id, correlation_id, schema_version, payload_hash, signature,
-              origin_timeline_id, origin_logical_seq)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+              origin_timeline_id, origin_logical_seq, sealed, key_person, key_epoch)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 timeline.to_string(),
                 i64::try_from(seq.as_u64()).unwrap_or(i64::MAX),
                 event_id_text,
                 draft.entity.to_string(),
                 draft.event_type.as_str(),
-                stored.as_slice(),
+                stored.payload.as_slice(),
                 i64::try_from(wall_time.as_micros()).unwrap_or(i64::MAX),
                 draft.causation_id.map(|id| id.to_string()),
                 draft.correlation_id.map(|id| id.to_string()),
                 i64::from(draft.schema_version.as_u32()),
-                payload_hash.as_bytes().as_slice(),
+                stored.payload_hash.as_bytes().as_slice(),
                 Option::<&[u8]>::None,
                 timeline.to_string(),
                 context.origin_sql_seq,
+                stored.sealed,
+                stored.at.map(|at| at.person.to_string()),
+                stored.at.map(|at| u64_as_i64(at.epoch)),
             ],
         ) {
             return Err(CoreError::Storage(error.to_string()));
@@ -2267,48 +2321,196 @@ impl SqliteStore {
         })
     }
 
+    /// Whether the Event that an append identity retains is the one `draft`
+    /// asks for. SQL can't compare a sealed payload, so it is opened here.
     fn retained_event_matches_draft(
         tx: &Connection,
+        sealer: &PersonSealerV1,
+        hasher: &dyn Hasher,
         event_id: &str,
         timeline: TimelineId,
         draft: &EventDraft,
     ) -> Result<bool, CoreError> {
         let retained = tx.query_row(
             "SELECT CASE
-                WHEN EXISTS (
-                    SELECT 1 FROM events
-                    WHERE event_id = ?1
-                      AND timeline_id = ?2
-                      AND entity_id = ?3
-                      AND event_type = ?4
-                      AND payload = ?5
-                      AND causation_id IS ?6
-                      AND correlation_id IS ?7
-                      AND schema_version = ?8
-                ) THEN 1
-                WHEN EXISTS (SELECT 1 FROM events WHERE event_id = ?1) THEN 0
-                ELSE -1
-             END",
+                WHEN timeline_id = ?2
+                  AND entity_id = ?3
+                  AND event_type = ?4
+                  AND causation_id IS ?5
+                  AND correlation_id IS ?6
+                  AND schema_version = ?7
+                THEN seq
+             END
+             FROM events WHERE event_id = ?1",
             params![
                 event_id,
                 timeline.to_string(),
                 draft.entity.to_string(),
                 draft.event_type.as_str(),
-                draft.payload.as_slice(),
                 draft.causation_id.map(|id| id.to_string()),
                 draft.correlation_id.map(|id| id.to_string()),
                 i64::from(draft.schema_version.as_u32()),
             ],
-            |row| row.get::<_, i64>(0),
+            |row| row.get::<_, Option<i64>>(0),
         );
         match retained {
-            Ok(1) => Ok(true),
-            Ok(0) => Ok(false),
-            Ok(_) => Err(CoreError::Storage(
+            Ok(Some(seq)) => {
+                let seq = Seq::from_u64(u64::try_from(seq).unwrap_or(0));
+                Self::read_own_events_on(tx, timeline, seq, Some(seq))
+                    .and_then(|events| {
+                        Self::open_own_events_on(tx, sealer, hasher, timeline, events)
+                    })
+                    .map(|events| {
+                        events
+                            .first()
+                            .is_some_and(|event| event.payload == draft.payload)
+                    })
+            }
+            Ok(None) => Ok(false),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Err(CoreError::Storage(
                 "append identity points to a missing Event".to_owned(),
             )),
             Err(error) => Err(CoreError::Storage(error.to_string())),
         }
+    }
+
+    /// Whether `timeline` is a host Timeline of this store, which no person key
+    /// seals.
+    fn is_host_timeline_on(conn: &Connection, timeline: TimelineId) -> Result<bool, CoreError> {
+        if pos_core::fixed_host_timelines().contains(&timeline) {
+            return Ok(true);
+        }
+        local_erasure::read_store_identity(conn)
+            .and_then(|identity| {
+                identity
+                    .map(|identity| {
+                        pos_core::local_erasure_host_timeline_v1(
+                            pos_core::ErasureReferenceV1::from_digest(*identity.as_bytes()),
+                        )
+                    })
+                    .transpose()
+            })
+            .map(|host| host == Some(timeline))
+            .map_err(|_| CoreError::Storage("the store identity can't be read".to_owned()))
+    }
+
+    /// The person key that new rows of `timeline` are written under: none for a
+    /// Timeline without an owner and for a host Timeline.
+    pub(crate) fn person_key_at_on(
+        conn: &Connection,
+        timeline: TimelineId,
+    ) -> Result<Option<PersonKeyAtV1>, CoreError> {
+        let noted = conn
+            .query_row(
+                "SELECT owner_id, key_epoch FROM timeline_owners WHERE timeline_id = ?1",
+                params![timeline.to_string()],
+                |row| {
+                    row.get::<_, String>(0)
+                        .and_then(|owner| row.get::<_, Option<i64>>(1).map(|epoch| (owner, epoch)))
+                },
+            )
+            .optional()
+            .map_err(|error| CoreError::Storage(error.to_string()))?;
+        let Some((owner, epoch)) = noted else {
+            return Ok(None);
+        };
+        if Self::is_host_timeline_on(conn, timeline)? {
+            return Ok(None);
+        }
+        parse_entity_id(&owner).and_then(|person| {
+            epoch
+                .and_then(|epoch| u64::try_from(epoch).ok())
+                .map(|epoch| Some(PersonKeyAtV1 { person, epoch }))
+                .ok_or_else(|| CoreError::Storage("an owned Timeline has no key epoch".to_owned()))
+        })
+    }
+
+    /// The person key that the row of one Event names.
+    fn event_row_key_on(
+        conn: &Connection,
+        timeline: TimelineId,
+        seq: Seq,
+    ) -> Result<Option<PersonKeyAtV1>, CoreError> {
+        conn.prepare_cached(
+            "SELECT key_person, key_epoch FROM events WHERE timeline_id = ?1 AND seq = ?2",
+        )
+        .and_then(|mut statement| {
+            statement.query_row(params![timeline.to_string(), seq_as_i64(seq)], |row| {
+                row.get::<_, Option<String>>(0)
+                    .and_then(|person| row.get::<_, Option<i64>>(1).map(|epoch| (person, epoch)))
+            })
+        })
+        .map_err(|error| CoreError::Storage(error.to_string()))
+        .and_then(|columns| person_key_of_columns(columns.0.as_deref(), columns.1))
+    }
+
+    /// Open the stored payload of one Event row, none for bytes that the key of
+    /// the row does not open.
+    fn open_event_row_on(
+        conn: &Connection,
+        sealer: &PersonSealerV1,
+        header: &PersonEventHeaderV1<'_>,
+        stored: &CanonicalBytes,
+    ) -> Result<Option<CanonicalBytes>, CoreError> {
+        Self::event_row_key_on(conn, header.timeline, header.seq)
+            .and_then(|at| sealer.sqlite_row_key(conn, at))
+            .map(|key| {
+                key.open_event(header, stored.as_slice())
+                    .ok()
+                    .map(|opened| CanonicalBytes::from_vec(opened.to_vec()))
+            })
+    }
+
+    /// Open the payloads of one Timeline's own Events, which still carry their
+    /// local sequences and stored bytes, each under the key that its row names.
+    pub(crate) fn open_own_events_on(
+        conn: &Connection,
+        sealer: &PersonSealerV1,
+        hasher: &dyn Hasher,
+        timeline: TimelineId,
+        events: Vec<Event>,
+    ) -> Result<Vec<Event>, CoreError> {
+        let mut staged = EventReadPlaintextStaging(events);
+        Self::open_events_in_place_on(conn, sealer, hasher, (timeline, 0), &mut staged.0)
+            .map(|()| staged.into_events())
+    }
+
+    /// [`Self::open_own_events_on`] for Events that already carry logical
+    /// sequences, `prefix` above their local ones. The caller scrubs them.
+    fn open_events_in_place_on(
+        conn: &Connection,
+        sealer: &PersonSealerV1,
+        hasher: &dyn Hasher,
+        (timeline, prefix): (TimelineId, u64),
+        events: &mut [Event],
+    ) -> Result<(), CoreError> {
+        let mut held = None;
+        for event in events {
+            let logical = event.seq;
+            event.seq = Seq::from_u64(logical.as_u64().saturating_sub(prefix));
+            let at = Self::event_row_key_on(conn, timeline, event.seq)?;
+            let key = match held.take() {
+                Some(key) if PersonStoreKeyV1::at(&key) == at => key,
+                _ => sealer.sqlite_row_key(conn, at)?,
+            };
+            key.open_stored(hasher, timeline, event)?;
+            event.seq = logical;
+            held = Some(key);
+        }
+        Ok(())
+    }
+
+    /// The stitched Events of `timeline`, opened.
+    pub(crate) fn read_opened_on(
+        conn: &Connection,
+        sealer: &PersonSealerV1,
+        hasher: &dyn Hasher,
+        timeline: TimelineId,
+        range: SeqRange,
+    ) -> Result<Vec<Event>, CoreError> {
+        Self::read_stitched_on(conn, timeline, range, |member, events| {
+            Self::open_own_events_on(conn, sealer, hasher, member, events)
+        })
     }
 
     /// Open a `SQLite` WAL store at the given path. Use `":memory:"` for in-memory.
@@ -2442,6 +2644,7 @@ impl SqliteStore {
             destruction_transaction_hook: None,
             mode_binding_epoch: None,
             person_keys: crate::initial_person_keys(),
+            serving: ServingV1::Unserved,
         }
     }
 
@@ -2719,9 +2922,9 @@ impl SqliteStore {
                  PRIMARY KEY (timeline_id, event_id)
              );
              CREATE TABLE IF NOT EXISTS geographic_admission_dedup (
-                 fingerprint BLOB PRIMARY KEY CHECK (length(fingerprint) = 32),
+                 fingerprint BLOB PRIMARY KEY CHECK (length(fingerprint) IN (32, 48)),
                  timeline_id TEXT NOT NULL,
-                 intent BLOB NOT NULL CHECK (length(intent) = 32),
+                 intent BLOB CHECK (length(intent) = 32),
                  event_id TEXT NOT NULL,
                  expires_at INTEGER NOT NULL,
                  sealed BLOB,
@@ -3065,36 +3268,51 @@ impl SqliteStore {
 
     fn geographic_dedup_outcome(
         tx: &rusqlite::Transaction<'_>,
+        sealer: &PersonSealerV1,
         request: &GeoLocationAdmissionRequestV1,
         admitted_at: WallTime,
     ) -> Result<Option<GeoLocationAdmissionOutcome>, CoreError> {
+        // A search seals what it looks for, under the key of its Timeline.
+        let fingerprint = sealer
+            .sqlite_timeline_key(tx, request.timeline())
+            .and_then(|key| {
+                key.seal_column(
+                    PersonColumnV1::Location,
+                    request.fingerprint().as_owner_keyed_bytes(),
+                )
+            })?;
         let existing = tx.query_row(
-            "SELECT intent, event_id, expires_at
+            "SELECT intent, event_id, expires_at, timeline_id, sealed, key_person, key_epoch
              FROM geographic_admission_dedup WHERE fingerprint = ?1",
-            params![request.fingerprint().as_owner_keyed_bytes().as_slice()],
+            params![fingerprint],
             |row| {
-                row.get::<_, Vec<u8>>(0).and_then(|intent| {
-                    row.get::<_, String>(1).and_then(|event_id| {
-                        row.get::<_, i64>(2)
-                            .map(|expires| (intent, event_id, expires))
-                    })
+                Ok(GeoLocationDedupRow {
+                    intent: row.get(0)?,
+                    event_id: row.get(1)?,
+                    expires_at: row.get(2)?,
+                    timeline: row.get(3)?,
+                    sealed: row.get(4)?,
+                    key_person: row.get(5)?,
+                    key_epoch: row.get(6)?,
                 })
             },
         );
         match existing {
-            Ok((intent, event_id, expiry))
-                if u64::try_from(expiry).unwrap_or(0) > admitted_at.as_micros() =>
-            {
-                let intent: [u8; 32] = intent.try_into().map_err(|_| {
-                    CoreError::Storage(
-                        "geographic admission dedup has invalid intent length".to_owned(),
-                    )
-                })?;
+            Ok(row) if u64::try_from(row.expires_at).unwrap_or(0) > admitted_at.as_micros() => {
+                let intent: [u8; 32] =
+                    Self::geographic_dedup_intent(tx, sealer, &fingerprint, &row)?
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| {
+                            CoreError::Storage(
+                                "geographic admission dedup has invalid intent length".to_owned(),
+                            )
+                        })?;
                 let retained =
                     pos_core::geo_admission::GeoLocationAdmissionIntentV1::from_owner_keyed_bytes(
                         intent,
                     );
-                let event_id = parse_event_id(&event_id)?;
+                let event_id = parse_event_id(&row.event_id)?;
                 Ok(Some(GeoLocationAdmissionOutcome::classify_retained_intent(
                     request.intent(),
                     retained,
@@ -3104,7 +3322,7 @@ impl SqliteStore {
             Ok(_) => {
                 tx.execute(
                     "DELETE FROM geographic_admission_dedup WHERE fingerprint = ?1",
-                    params![request.fingerprint().as_owner_keyed_bytes().as_slice()],
+                    params![fingerprint],
                 )
                 .map_err(|error| CoreError::Storage(error.to_string()))?;
                 Ok(None)
@@ -3112,6 +3330,79 @@ impl SqliteStore {
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(error) => Err(CoreError::Storage(error.to_string())),
         }
+    }
+
+    /// The intent that a duplicate row retains, opened if the row is sealed.
+    fn geographic_dedup_intent(
+        conn: &Connection,
+        sealer: &PersonSealerV1,
+        fingerprint: &[u8],
+        row: &GeoLocationDedupRow,
+    ) -> Result<Vec<u8>, CoreError> {
+        let Some(record) = row.sealed.as_deref() else {
+            return Ok(row.intent.clone().unwrap_or_default());
+        };
+        let row_key = [PersonKeyColumnV1::Blob(fingerprint)];
+        person_key_of_columns(row.key_person.as_deref(), row.key_epoch)
+            .and_then(|at| sealer.sqlite_row_key(conn, at))
+            .and_then(|key| {
+                parse_timeline_id(&row.timeline).and_then(|timeline| {
+                    key.open_one(
+                        &PersonRecordRefV1 {
+                            timeline,
+                            table: "geographic_admission_dedup",
+                            row_key: &row_key,
+                        },
+                        record,
+                    )
+                })
+            })
+            .map(|intent| intent.to_vec())
+    }
+
+    /// Remember an admitted location message, so that a repeat of it is found.
+    fn insert_geographic_dedup(
+        conn: &Connection,
+        sealer: &PersonSealerV1,
+        request: &GeoLocationAdmissionRequestV1,
+        event: EventId,
+        expires_at: WallTime,
+    ) -> Result<(), CoreError> {
+        let key = sealer.sqlite_timeline_key(conn, request.timeline())?;
+        let fingerprint = key.seal_column(
+            PersonColumnV1::Location,
+            request.fingerprint().as_owner_keyed_bytes(),
+        )?;
+        let kept = request.intent();
+        let intent = kept.as_owner_keyed_bytes().as_slice();
+        let row_key = [PersonKeyColumnV1::Blob(&fingerprint)];
+        let record = PersonRecordRefV1 {
+            timeline: request.timeline(),
+            table: "geographic_admission_dedup",
+            row_key: &row_key,
+        };
+        let at = key.at();
+        let (clear, stored) = match at {
+            None => (Some(intent), None),
+            Some(_) => (None, Some(key.seal_one(&record, intent)?)),
+        };
+        conn.execute(
+            "INSERT INTO geographic_admission_dedup
+             (fingerprint, timeline_id, intent, event_id, expires_at, sealed, key_person, key_epoch)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                fingerprint,
+                request.timeline().to_string(),
+                clear,
+                event.to_string(),
+                i64::try_from(expires_at.as_micros()).unwrap_or(i64::MAX),
+                stored,
+                at.map(|at| at.person.to_string()),
+                at.map(|at| u64_as_i64(at.epoch)),
+            ],
+        )
+        .map(|_| ())
+        .map_err(|error| CoreError::Storage(error.to_string()))
     }
 
     fn geographic_admission_integrity_is_intact(
@@ -3251,14 +3542,22 @@ impl SqliteStore {
         Ok(Seq::from_u64(u64::try_from(n).unwrap_or(0)))
     }
 
-    /// Read raw events directly from a timeline row (no fork stitching).
+    /// Read events directly from a timeline row (no fork stitching), opened.
     fn read_own_events(
         &self,
         timeline_id: TimelineId,
         from: Seq,
         to: Option<Seq>,
     ) -> Result<Vec<Event>, CoreError> {
-        Self::read_own_events_on(&self.conn, timeline_id, from, to)
+        Self::read_own_events_on(&self.conn, timeline_id, from, to).and_then(|events| {
+            Self::open_own_events_on(
+                &self.conn,
+                &self.sealer(),
+                self.hasher.as_ref(),
+                timeline_id,
+                events,
+            )
+        })
     }
 
     fn read_own_events_on(
@@ -3270,13 +3569,25 @@ impl SqliteStore {
         Self::read_own_events_limited_on(conn, timeline_id, from, to, None, None, u64::MAX)
     }
 
+    /// The stitched Events of `timeline` as they are stored: what a chain hash
+    /// is computed from.
     fn read_unchecked_on(
         conn: &Connection,
         timeline: TimelineId,
         range: SeqRange,
     ) -> Result<Vec<Event>, CoreError> {
+        Self::read_stitched_on(conn, timeline, range, |_, events| Ok(events))
+    }
+
+    /// Stitch the own Events of every Fork segment, each passed through `segment`.
+    fn read_stitched_on(
+        conn: &Connection,
+        timeline: TimelineId,
+        range: SeqRange,
+        segment: impl Fn(TimelineId, Vec<Event>) -> Result<Vec<Event>, CoreError>,
+    ) -> Result<Vec<Event>, CoreError> {
         let chain = Self::fork_chain_on(conn, timeline)?;
-        let mut all = Vec::new();
+        let mut all = EventReadPlaintextStaging::default();
         for (index, &(member, _)) in chain.iter().enumerate() {
             let logical_prefix = chain[index].1.as_u64();
             if let Some((_, logical_fork)) = chain.get(index + 1) {
@@ -3294,17 +3605,23 @@ impl SqliteStore {
                         "Fork point exceeds parent logical Event head for timeline {member}"
                     )));
                 }
-                all.extend(Self::read_own_events_on(
-                    conn,
-                    member,
-                    Seq::ZERO,
-                    Some(Seq::from_u64(local_limit)),
-                )?);
+                all.0.extend(
+                    Self::read_own_events_on(
+                        conn,
+                        member,
+                        Seq::ZERO,
+                        Some(Seq::from_u64(local_limit)),
+                    )
+                    .and_then(|events| segment(member, events))?,
+                );
             } else {
-                all.extend(Self::read_own_events_on(conn, member, Seq::ZERO, None)?);
+                all.0.extend(
+                    Self::read_own_events_on(conn, member, Seq::ZERO, None)
+                        .and_then(|events| segment(member, events))?,
+                );
             }
         }
-        Ok(crate::stitch::renumber_and_filter(all, range))
+        Ok(crate::stitch::renumber_and_filter(all.into_events(), range))
     }
 
     fn read_own_events_limited_on(
@@ -3381,7 +3698,7 @@ impl SqliteStore {
         started: Instant,
     ) -> Result<usize, CoreError> {
         const SQL: &str = "SELECT seq, typeof(payload), length(CAST(payload AS BLOB)),
-                                length(CAST(event_type AS BLOB))
+                                length(CAST(event_type AS BLOB)), key_person IS NOT NULL
                          FROM events
                          WHERE timeline_id = ?1 AND seq >= ?2 AND seq <= ?3
                          ORDER BY seq ASC
@@ -3403,7 +3720,7 @@ impl SqliteStore {
             Ok(rows) => rows,
             Err(error) => return Err(CoreError::Storage(error.to_string())),
         };
-        let mut field_sizes: Vec<(String, i64, i64)> = Vec::new();
+        let mut field_sizes: Vec<(String, i64, i64, bool)> = Vec::new();
         loop {
             #[cfg(test)]
             bounded_read_delay_for_test(3);
@@ -3435,7 +3752,10 @@ impl SqliteStore {
                     let event_type_length: i64 = row
                         .get(3)
                         .map_err(|error| CoreError::Storage(error.to_string()))?;
-                    field_sizes.push((payload_type, payload_length, event_type_length));
+                    let sealed: bool = row
+                        .get(4)
+                        .map_err(|error| CoreError::Storage(error.to_string()))?;
+                    field_sizes.push((payload_type, payload_length, event_type_length, sealed));
                 }
                 Ok(None) => break,
                 Err(error) => {
@@ -3462,12 +3782,14 @@ impl SqliteStore {
     }
 
     fn validate_bounded_event_metadata(
-        field_sizes: &[(String, i64, i64)],
+        field_sizes: &[(String, i64, i64, bool)],
         bounds: EventReadBounds,
         started: Instant,
     ) -> Result<usize, CoreError> {
         let mut total_bytes = 0_usize;
-        for (payload_storage_class, stored_payload_size, stored_event_type_size) in field_sizes {
+        for (payload_storage_class, stored_payload_size, stored_event_type_size, sealed) in
+            field_sizes
+        {
             #[cfg(test)]
             bounded_read_delay_for_test(9);
             let elapsed_micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -3479,11 +3801,18 @@ impl SqliteStore {
                     "event payload has SQLite storage class {payload_storage_class}; BLOB is required for bounded reads"
                 )));
             }
-            let payload_size = sqlite_usize_or_max(*stored_payload_size);
+            let event_type_size = sqlite_usize_or_max(*stored_event_type_size);
+            let stored_size = sqlite_usize_or_max(*stored_payload_size);
+            // SQL bounds the stored bytes with room for the sealing: this is the
+            // least that the opened payload can be. It is counted after opening.
+            let payload_size = if *sealed {
+                stored_size.saturating_sub(SEALED_PAYLOAD_ROOM.saturating_add(event_type_size))
+            } else {
+                stored_size
+            };
             if payload_size > bounds.max_payload_bytes() {
                 return Err(CoreError::PayloadTooLarge { size: payload_size });
             }
-            let event_type_size = sqlite_usize_or_max(*stored_event_type_size);
             if event_type_size > bounds.max_event_type_bytes() {
                 return Err(CoreError::EventMetadataTooLarge {
                     field: "event_type",
@@ -3527,7 +3856,11 @@ impl SqliteStore {
         let from = range.from.as_u64().max(1);
         let to = range.to.map_or(u64::MAX, Seq::as_u64);
         Self::plan_bounded_pages(conn, &chain, from, to, bounds, started)
-            .and_then(|plans| Self::materialize_bounded_pages(conn, &plans, bounds, started))
+            .and_then(|plans| self.materialize_bounded_pages(conn, &plans, bounds, started))
+            .map(EventReadPlaintextStaging)
+            .and_then(|events| {
+                ensure_opened_bytes_bound(&events.0, bounds).map(|()| events.into_events())
+            })
     }
 
     fn plan_bounded_pages(
@@ -3617,14 +3950,17 @@ impl SqliteStore {
     }
 
     fn materialize_bounded_pages(
+        &self,
         conn: &Connection,
         plans: &[BoundedSegmentPage],
         bounds: EventReadBounds,
         started: Instant,
     ) -> Result<Vec<Event>, CoreError> {
-        let mut selected = Vec::new();
+        let mut selected = EventReadPlaintextStaging::default();
         for plan in plans {
-            selected.extend(Self::materialize_bounded_page(conn, plan, bounds, started)?);
+            selected
+                .0
+                .extend(self.materialize_bounded_page(conn, plan, bounds, started)?);
             #[cfg(test)]
             bounded_materialization_delay_for_test();
             ensure_read_time_bound(Some(started), bounds.max_elapsed_micros())?;
@@ -3632,10 +3968,11 @@ impl SqliteStore {
         #[cfg(test)]
         bounded_read_delay_for_test(7);
         ensure_read_time_bound(Some(started), bounds.max_elapsed_micros())?;
-        Ok(selected)
+        Ok(selected.into_events())
     }
 
     fn materialize_bounded_page(
+        &self,
         conn: &Connection,
         plan: &BoundedSegmentPage,
         bounds: EventReadBounds,
@@ -3654,7 +3991,10 @@ impl SqliteStore {
             Some(plan.take),
             Some(started),
             plan.bounds.max_elapsed_micros(),
-        )?;
+        )
+        .and_then(|events| {
+            Self::open_own_events_on(conn, &self.sealer(), self.hasher.as_ref(), plan.id, events)
+        })?;
         for event in &mut events {
             event.seq = Seq::from_u64(plan.logical_offset.saturating_add(event.seq.as_u64()));
         }
@@ -4177,7 +4517,12 @@ impl SqliteStore {
                             if u64::try_from(expires_at).unwrap_or(0) > admitted_at.as_micros() =>
                         {
                             return Self::retained_event_matches_draft(
-                                &self.conn, &event_id, timeline, draft,
+                                &self.conn,
+                                &self.sealer(),
+                                self.hasher.as_ref(),
+                                &event_id,
+                                timeline,
+                                draft,
                             )
                             .and_then(|matches| {
                                 if matches {
@@ -4317,7 +4662,45 @@ impl SqliteStore {
         mut effect: impl FnMut(&mut Self) -> Result<T, CoreError>,
     ) -> Result<T, CoreError> {
         let gate = self.validated_erasure_gate()?;
-        crate::with_validated_erasure_write_fence(&gate, timeline, operation, || effect(self))
+        crate::with_validated_erasure_write_fence(&gate, timeline, operation, || {
+            self.require_history_keys(timeline)
+                .and_then(|()| effect(self))
+        })
+    }
+
+    /// Answers as erased unless the key of `timeline`, and of every owned
+    /// Timeline in its history, is active.
+    pub(crate) fn require_history_keys(&self, timeline: TimelineId) -> Result<(), CoreError> {
+        let sealer = self.sealer();
+        // A store without an owned Timeline has no history to walk.
+        self.conn
+            .query_row(ANY_OWNED_SQL, [], |row| row.get::<_, bool>(0))
+            .and_then(|any| {
+                if any {
+                    self.owned_history(timeline)
+                } else {
+                    Ok(Vec::new())
+                }
+            })
+            .map_err(|error| CoreError::Storage(error.to_string()))
+            .and_then(|owned| {
+                owned.iter().try_for_each(|member| {
+                    parse_timeline_id(member)
+                        .and_then(|member| sealer.sqlite_timeline_key(&self.conn, member))
+                        .map(drop)
+                })
+            })
+    }
+
+    /// The owned Timelines in the history of `timeline`, itself included.
+    fn owned_history(&self, timeline: TimelineId) -> rusqlite::Result<Vec<String>> {
+        self.conn
+            .prepare_cached(OWNED_HISTORY_SQL)
+            .and_then(|mut statement| {
+                statement
+                    .query_map(params![timeline.to_string()], |row| row.get::<_, String>(0))
+                    .and_then(Iterator::collect)
+            })
     }
 
     /// Walk one Timeline's stitched chain and apply each segment's own
@@ -4358,7 +4741,9 @@ impl SqliteStore {
             "erasure fence did not execute the protected operation".to_owned(),
         ));
         let mut run = || {
-            result = effect(self);
+            result = self
+                .require_history_keys(timeline)
+                .and_then(|()| effect(self));
         };
         let fenced = gate.with_fence(timeline, operation, &mut run);
         self.complete_erasure_read_fence(fenced, result)
@@ -4375,10 +4760,15 @@ impl SqliteStore {
             "erasure fence did not execute the protected operation".to_owned(),
         ));
         let mut run = || {
-            result = effect(self);
+            // A Timeline whose key isn't active is left out, as a frozen one is.
+            result = match self.require_history_keys(timeline) {
+                Err(CoreError::ErasureAccessFrozen) => Ok(None),
+                checked => checked.and_then(|()| effect(self)).map(Some),
+            };
         };
         let fenced = gate.with_fence(timeline, operation, &mut run);
         self.complete_erasure_read_filter(fenced, result)
+            .map(Option::flatten)
     }
 
     fn validated_erasure_gate(&self) -> Result<Arc<ErasureContainmentGateV1>, CoreError> {
@@ -4592,9 +4982,13 @@ impl SqliteStore {
                         )
                         .map_err(|error| CoreError::Storage(error.to_string()))?;
                 }
-                if let Some(owner) = owner {
+                // Only the consent Timeline of the host gets an owner here:
+                // elsewhere an owner is set when the Timeline is created.
+                if let Some(owner) =
+                    owner.filter(|_| timeline == pos_core::local_principal_consent_timeline())
+                {
                     if Self::timeline_owner_in_transaction(&self.conn, timeline)?.is_none() {
-                        Self::persist_timeline_owner(&self.conn, timeline, owner)?;
+                        Self::persist_timeline_owner(&self.conn, &self.sealer(), timeline, owner)?;
                     }
                 }
                 Ok(Some(
@@ -4838,7 +5232,7 @@ impl SqliteStore {
 
     fn append_geo_cell_in_transaction(
         tx: &rusqlite::Transaction<'_>,
-        hasher: &dyn Hasher,
+        (hasher, sealer): (&dyn Hasher, &PersonSealerV1),
         mode_binding_epoch: Option<NonZeroU64>,
         timeline: TimelineId,
         entity: EntityId,
@@ -4854,25 +5248,43 @@ impl SqliteStore {
         let seq = context.seq;
         let payload_hash = hasher.hash_payload(&payload);
         let event_id_text = event_id.to_string();
-        let next_chain_head =
-            hasher.hash_event(&context.chain_head, event_id_text.as_bytes(), &payload);
+        let event_type = Kind::new(pos_core::GEOGRAPHIC_CELL_EVENT_TYPE);
+        let header = PersonEventHeaderV1 {
+            timeline,
+            seq,
+            event: event_id,
+            entity,
+            event_type: &event_type,
+            schema_version: SchemaVersion::V1,
+        };
+        let stored = sealer
+            .sqlite_timeline_key(tx, timeline)
+            .and_then(|key| key.stored_event(hasher, &header, &payload, payload_hash))?;
+        let next_chain_head = hasher.hash_event(
+            &context.chain_head,
+            event_id_text.as_bytes(),
+            &stored.payload,
+        );
         tx.execute(
             "INSERT INTO events
              (timeline_id, seq, event_id, entity_id, event_type, payload, wall_time,
               causation_id, correlation_id, schema_version, payload_hash, signature,
-              origin_timeline_id, origin_logical_seq)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, 1, ?8, NULL, ?9, ?10)",
+              origin_timeline_id, origin_logical_seq, sealed, key_person, key_epoch)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, 1, ?8, NULL, ?9, ?10, ?11, ?12, ?13)",
             params![
                 timeline.to_string(),
                 i64::try_from(seq.as_u64()).unwrap_or(i64::MAX),
                 event_id_text,
                 entity.to_string(),
-                pos_core::GEOGRAPHIC_CELL_EVENT_TYPE,
-                payload.as_slice(),
+                event_type.as_str(),
+                stored.payload.as_slice(),
                 i64::try_from(wall_time.as_micros()).unwrap_or(i64::MAX),
-                payload_hash.as_bytes().as_slice(),
+                stored.payload_hash.as_bytes().as_slice(),
                 timeline.to_string(),
                 context.origin_sql_seq,
+                stored.sealed,
+                stored.at.map(|at| at.person.to_string()),
+                stored.at.map(|at| u64_as_i64(at.epoch)),
             ],
         )
         .map_err(|error| CoreError::Storage(error.to_string()))?;
@@ -4895,7 +5307,7 @@ impl SqliteStore {
         .map(|()| Event {
             id: event_id,
             entity,
-            event_type: Kind::new(pos_core::GEOGRAPHIC_CELL_EVENT_TYPE),
+            event_type,
             payload,
             wall_time,
             seq,
@@ -4959,6 +5371,7 @@ impl SqliteStore {
     fn verify_geo_cell_dedup_row(
         tx: &rusqlite::Transaction<'_>,
         hasher: &dyn Hasher,
+        sealer: &PersonSealerV1,
         row: &GeographicCellDedupRow,
         request: &ValidatedGeographicAdmissionV1,
     ) -> Result<bool, CoreError> {
@@ -4993,16 +5406,31 @@ impl SqliteStore {
             Ok(value) => value,
             Err(_) => return Ok(false),
         };
-        let payload = CanonicalBytes::from_vec(payload);
-        let Ok(observation) = GeographicObservationV1::decode(&payload) else {
-            return Ok(false);
-        };
+        let stored = CanonicalBytes::from_vec(payload);
         if parse_entity_id(&entity)? != row.entity
             || u64::try_from(seq).unwrap_or(0) != row.event_seq.as_u64()
             || event_type != pos_core::GEOGRAPHIC_CELL_EVENT_TYPE
             || schema_version != 1
-            || hasher.hash_payload(&payload).as_bytes() != &payload_hash
-            || observation.snapshot_id() != &row.snapshot_id
+            || hasher.hash_payload(&stored).as_bytes() != &payload_hash
+        {
+            return Ok(false);
+        }
+        let event_type = Kind::new(event_type);
+        let header = PersonEventHeaderV1 {
+            timeline: row.timeline,
+            seq: row.event_seq,
+            event: row.event_id,
+            entity: row.entity,
+            event_type: &event_type,
+            schema_version: SchemaVersion::V1,
+        };
+        let Some(payload) = Self::open_event_row_on(tx, sealer, &header, &stored)? else {
+            return Ok(false);
+        };
+        let Ok(observation) = GeographicObservationV1::decode(&payload) else {
+            return Ok(false);
+        };
+        if observation.snapshot_id() != &row.snapshot_id
             || observation.snapshot_hash() != row.snapshot_hash
         {
             return Ok(false);
@@ -5259,8 +5687,13 @@ impl SqliteStore {
             if row.intent.as_slice() != request.intent().as_persistence_bytes().as_slice() {
                 return Ok(GeographicAdmissionOutcome::Conflict);
             }
-            let verified =
-                Self::verify_geo_cell_dedup_row(&tx, self.hasher.as_ref(), &row, request)?;
+            let verified = Self::verify_geo_cell_dedup_row(
+                &tx,
+                self.hasher.as_ref(),
+                &self.sealer(),
+                &row,
+                request,
+            )?;
             return if verified {
                 if tx.commit().is_err() {
                     return Ok(GeographicAdmissionOutcome::OutcomeUnknown);
@@ -5293,7 +5726,7 @@ impl SqliteStore {
         let payload = request.payload(snapshot_id.clone(), snapshot_hash).encode();
         let event = Self::append_geo_cell_in_transaction(
             &tx,
-            self.hasher.as_ref(),
+            (self.hasher.as_ref(), &self.sealer()),
             self.mode_binding_epoch,
             request.timeline(),
             request.entity(),
@@ -5363,7 +5796,13 @@ impl SqliteStore {
             snapshot_id: snapshot_id.clone(),
             snapshot_hash,
         };
-        if !Self::verify_geo_cell_dedup_row(&tx, self.hasher.as_ref(), &row, request)? {
+        if !Self::verify_geo_cell_dedup_row(
+            &tx,
+            self.hasher.as_ref(),
+            &self.sealer(),
+            &row,
+            request,
+        )? {
             return Ok(GeographicAdmissionOutcome::OutcomeUnknown);
         }
         if tx.commit().is_err() {
@@ -5391,8 +5830,7 @@ impl GeographicAdmissionStore for SqliteStore {
 impl GeographicReplayVerifier for SqliteStore {
     #[allow(clippy::too_many_lines)]
     fn verify_geo_cell_event(&self, evidence: GeographicReplayEvidenceV1) -> Result<(), CoreError> {
-        let events = Self::read_own_events_on(
-            &self.conn,
+        let events = self.read_own_events(
             evidence.timeline(),
             evidence.event_seq(),
             Some(evidence.event_seq()),
@@ -5531,7 +5969,8 @@ impl SqliteStore {
             .map_err(|error| CoreError::Storage(error.to_string()))?;
         self.require_geographic_write(&tx, request)?;
 
-        if let Some(outcome) = Self::geographic_dedup_outcome(&tx, request, admitted_at)? {
+        let sealer = self.sealer();
+        if let Some(outcome) = Self::geographic_dedup_outcome(&tx, &sealer, request, admitted_at)? {
             return match tx.commit() {
                 Ok(()) => Ok(outcome),
                 Err(_) => Ok(GeoLocationAdmissionOutcome::outcome_unknown()),
@@ -5580,18 +6019,7 @@ impl SqliteStore {
             params![request.timeline().to_string()],
         )
         .map_err(|error| CoreError::Storage(error.to_string()))?;
-        tx.execute(
-            "INSERT INTO geographic_admission_dedup
-             (fingerprint, timeline_id, intent, event_id, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                request.fingerprint().as_owner_keyed_bytes().as_slice(),
-                request.timeline().to_string(),
-                request.intent().as_owner_keyed_bytes().as_slice(),
-                event.id.to_string(),
-                i64::try_from(expires_at.as_micros()).unwrap_or(i64::MAX),
-            ],
-        )
-        .map_err(|error| CoreError::Storage(error.to_string()))?;
+        Self::insert_geographic_dedup(&tx, &sealer, request, event.id, expires_at)?;
         let commit_result = tx.commit();
         match commit_result {
             Ok(()) => Ok(GeoLocationAdmissionOutcome::accepted(event.id, event.seq)),
@@ -5664,18 +6092,19 @@ impl GeoLocationReplayVerifier for SqliteStore {
                 ))
             },
         );
-        let (event_entity, schema_version, payload, stored_event_hash, snapshot_cbor) = match stored
-        {
-            Ok(value) => value,
-            Err(rusqlite::Error::QueryReturnedNoRows) => {
-                return Err(CoreError::GeographicAdmissionValidationFailed);
-            }
-            Err(error) => return Err(CoreError::Storage(error.to_string())),
-        };
+        let (event_entity, schema_version, stored_payload, stored_event_hash, snapshot_cbor) =
+            match stored {
+                Ok(value) => value,
+                Err(rusqlite::Error::QueryReturnedNoRows) => {
+                    return Err(CoreError::GeographicAdmissionValidationFailed);
+                }
+                Err(error) => return Err(CoreError::Storage(error.to_string())),
+            };
         let Ok(stored_event_hash) = stored_event_hash.try_into() else {
             return Err(CoreError::GeographicAdmissionValidationFailed);
         };
         let stored_event_hash = Hash::from_bytes(stored_event_hash);
+        let stored_payload = CanonicalBytes::from_vec(stored_payload);
         let snapshot_cbor = CanonicalBytes::from_vec(snapshot_cbor);
         let Ok(snapshot) =
             pos_core::geo_admission::GeoLocationAdmissionSnapshotV1::from_deterministic_cbor(
@@ -5694,13 +6123,30 @@ impl GeoLocationReplayVerifier for SqliteStore {
             || snapshot.entity().to_string() != event_entity
             || schema_version != i64::from(pos_core::SchemaVersion::V1.as_u32())
             || canonical_link.snapshot_cbor() != &snapshot_cbor
-            || self.hasher.hash_payload(&CanonicalBytes::from_vec(payload)) != stored_event_hash
-            || stored_event_hash != evidence.event_payload_hash()
+            || self.hasher.hash_payload(&stored_payload) != stored_event_hash
             || self.hasher.hash_payload(&snapshot_cbor) != evidence.snapshot_hash()
         {
             return Err(CoreError::GeographicAdmissionValidationFailed);
         }
-        Ok(())
+        let event_type = Kind::new(GEOGRAPHIC_EVENT_TYPE);
+        let header = PersonEventHeaderV1 {
+            timeline: evidence.timeline(),
+            seq: evidence.event_seq(),
+            event: evidence.event_id(),
+            entity: snapshot.entity(),
+            event_type: &event_type,
+            schema_version: SchemaVersion::V1,
+        };
+        let sealer = self.sealer();
+        let opened = Self::open_event_row_on(&self.conn, &sealer, &header, &stored_payload);
+        opened.and_then(|payload| {
+            payload
+                .filter(|payload| {
+                    self.hasher.hash_payload(payload) == evidence.event_payload_hash()
+                })
+                .map(|_| ())
+                .ok_or(CoreError::GeographicAdmissionValidationFailed)
+        })
     }
 }
 
@@ -5762,14 +6208,26 @@ impl SqliteStore {
         .transpose()
     }
 
-    fn persist_timeline_owner(
+    /// Record the owner of a new Timeline, with the key epoch that its Events
+    /// start under. A host Timeline gets none.
+    pub(crate) fn persist_timeline_owner(
         tx: &Connection,
+        sealer: &PersonSealerV1,
         timeline: TimelineId,
         owner: EntityId,
     ) -> Result<(), CoreError> {
+        let epoch = if Self::is_host_timeline_on(tx, timeline)? {
+            None
+        } else {
+            Some(sealer.sqlite_new_epoch(tx, owner)?)
+        };
         tx.execute(
-            "INSERT INTO timeline_owners (timeline_id, owner_id) VALUES (?1, ?2)",
-            params![timeline.to_string(), owner.to_string()],
+            "INSERT INTO timeline_owners (timeline_id, owner_id, key_epoch) VALUES (?1, ?2, ?3)",
+            params![
+                timeline.to_string(),
+                owner.to_string(),
+                epoch.map(u64_as_i64)
+            ],
         )
         .map(|_| ())
         .map_err(|error| CoreError::Storage(error.to_string()))
@@ -5879,7 +6337,7 @@ impl SqliteStore {
                     )
                     .map_err(|error| CoreError::Storage(error.to_string()))?;
                 if let Some(owner) = child.meta.owner {
-                    Self::persist_timeline_owner(&self.conn, child.id(), owner)?;
+                    Self::persist_timeline_owner(&self.conn, &self.sealer(), child.id(), owner)?;
                 }
                 Ok(child)
             })()
@@ -5889,6 +6347,7 @@ impl SqliteStore {
 
     fn insert_timeline_with_meta_on(
         conn: &Connection,
+        sealer: &PersonSealerV1,
         meta: &TimelineMeta,
         chain_head: Hash,
     ) -> Result<(), CoreError> {
@@ -5908,14 +6367,9 @@ impl SqliteStore {
             ],
         )
         .map_err(|error| CoreError::Storage(error.to_string()))?;
-        if let Some(owner) = meta.owner {
-            conn.execute(
-                "INSERT INTO timeline_owners (timeline_id, owner_id) VALUES (?1, ?2)",
-                params![meta.id.to_string(), owner.to_string()],
-            )
-            .map_err(|error| CoreError::Storage(error.to_string()))?;
-        }
-        Ok(())
+        meta.owner.map_or(Ok(()), |owner| {
+            Self::persist_timeline_owner(conn, sealer, meta.id, owner)
+        })
     }
 
     fn create_timeline_with_meta_for_host_transition_unchecked(
@@ -5929,6 +6383,7 @@ impl SqliteStore {
                 Self::create_timeline_with_meta_in_transaction(
                     &self.conn,
                     self.hasher.as_ref(),
+                    &self.sealer(),
                     meta,
                 )
             });
@@ -5958,6 +6413,7 @@ impl SqliteStore {
     fn create_timeline_with_meta_in_transaction(
         connection: &Connection,
         hasher: &dyn Hasher,
+        sealer: &PersonSealerV1,
         meta: &TimelineMeta,
     ) -> Result<Timeline, CoreError> {
         let chain_head = match meta.fork_point {
@@ -5975,7 +6431,7 @@ impl SqliteStore {
         };
         Self::require_unused_timeline_id(connection, meta.id)?;
         let timeline = Timeline::new(meta.clone());
-        Self::insert_timeline_with_meta_on(connection, meta, chain_head)?;
+        Self::insert_timeline_with_meta_on(connection, sealer, meta, chain_head)?;
         Ok(timeline)
     }
 
@@ -6226,6 +6682,7 @@ impl SqliteStore {
             let owning_timeline = self
                 .get_timeline(timeline)
                 .and_then(|head| head.ok_or(CoreError::TimelineNotFound(timeline)))?;
+            self.refuse_signed_on_owned(timeline, true)?;
             let inherited_prefix = owning_timeline
                 .meta
                 .fork_point
@@ -6338,7 +6795,7 @@ impl SqliteStore {
             None => self.hasher.genesis_hash(),
         };
         Self::require_unused_timeline_id(&self.conn, meta.id)?;
-        Self::insert_timeline_with_meta_on(&self.conn, meta, chain_head)
+        Self::insert_timeline_with_meta_on(&self.conn, &self.sealer(), meta, chain_head)
             .map(|()| Timeline::new(meta.clone()))
     }
 
@@ -6877,7 +7334,16 @@ impl EventStore for SqliteStore {
                     Some(1),
                     None,
                     u64::MAX,
-                )?;
+                )
+                .and_then(|events| {
+                    Self::open_own_events_on(
+                        &store.conn,
+                        &store.sealer(),
+                        store.hasher.as_ref(),
+                        owner,
+                        events,
+                    )
+                })?;
                 events
                     .pop()
                     .map(|event| Self::logical_event(prefix, event))
@@ -7035,7 +7501,15 @@ impl EventStore for SqliteStore {
                 .and_then(|()| {
                     store.authorize_inherited_scopes(timeline, ErasureProtectedOperationV1::Read)
                 })
-                .and_then(|()| Self::read_unchecked_on(&store.conn, timeline, range))
+                .and_then(|()| {
+                    Self::read_opened_on(
+                        &store.conn,
+                        &store.sealer(),
+                        store.hasher.as_ref(),
+                        timeline,
+                        range,
+                    )
+                })
         })
     }
 
@@ -7369,6 +7843,10 @@ impl EventStore for SqliteStore {
             let expected_id = meta.id;
             let result = (|| {
                 store.create_timeline_with_meta(meta)?;
+                store.refuse_signed_on_owned(
+                    expected_id,
+                    events.iter().any(|event| event.signature.is_some()),
+                )?;
                 store.append_committed(expected_id, events)?;
                 #[cfg(test)]
                 if FAIL_IMPORT_VANISH.with(std::cell::Cell::get) {
@@ -7497,11 +7975,18 @@ impl SqliteStore {
         ordered: &[Event],
     ) -> Result<(), CoreError> {
         let mut new_head = head_seq;
+        let key = self.sealer().sqlite_timeline_key(&self.conn, timeline)?;
         for event in ordered {
             let id_str = event.id.to_string();
+            let stored = key.stored_event(
+                self.hasher.as_ref(),
+                &event_header(timeline, event),
+                &event.payload,
+                event.payload_hash,
+            )?;
             prev_hash = self
                 .hasher
-                .hash_event(&prev_hash, id_str.as_bytes(), &event.payload);
+                .hash_event(&prev_hash, id_str.as_bytes(), &stored.payload);
             let sig_bytes = event.signature.as_ref().map(|s| s.as_bytes().as_slice());
             let security = sqlite_event_security_fields(event)?;
             self.conn
@@ -7510,26 +7995,29 @@ impl SqliteStore {
                      (timeline_id, seq, event_id, entity_id, event_type, payload, wall_time,
                       causation_id, correlation_id, schema_version, payload_hash, signature,
                       signature_owner_id, signature_role, signature_epoch,
-                      origin_timeline_id, origin_logical_seq)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                      origin_timeline_id, origin_logical_seq, sealed, key_person, key_epoch)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
                     params![
                         timeline.to_string(),
                         seq_as_i64(event.seq),
                         id_str,
                         event.entity.to_string(),
                         event.event_type.as_str(),
-                        event.payload.as_slice(),
+                        stored.payload.as_slice(),
                         u64_as_i64(event.wall_time.as_micros()),
                         event.causation_id.map(|id| id.to_string()),
                         event.correlation_id.map(|id| id.to_string()),
                         i64::from(event.schema_version.as_u32()),
-                        event.payload_hash.as_bytes().as_slice(),
+                        stored.payload_hash.as_bytes().as_slice(),
                         sig_bytes,
                         security.signature_owner_id,
                         security.signature_role,
                         security.signature_epoch,
                         security.origin_timeline_id,
                         security.origin_logical_seq,
+                        stored.sealed,
+                        stored.at.map(|at| at.person.to_string()),
+                        stored.at.map(|at| u64_as_i64(at.epoch)),
                     ],
                 )
                 .map_err(|e| CoreError::Storage(e.to_string()))?;
@@ -10805,7 +11293,7 @@ impl SqliteStore {
                 // before this fresh transaction.
                 let _outcome = apply_sqlite_erasure_cas(&self.conn, prepared.mutation())?;
             }
-            Self::insert_timeline_with_meta_on(&self.conn, child, chain_head)
+            Self::insert_timeline_with_meta_on(&self.conn, &self.sealer(), child, chain_head)
                 .map_err(|_| ErasureErrorV1::ReceiptCommitFailed)?;
             let recovery = admission.recovery_result()?;
             self.conn
@@ -12735,14 +13223,20 @@ impl ForkEventProvenanceAuthorityPortV1 for SqliteStore {
         }
         self.require_live_fork_event_session(session)?;
         sqlite_validate_classified_permit(&self.conn, self.hasher.as_ref(), permit)?;
-        let Some(operation) = sqlite_fork_append_operation(&self.conn, operation_id)
+        let sealer = self.sealer();
+        let Some(operation) = sqlite_fork_append_operation(&self.conn, &sealer, operation_id)
             .map_err(|_| ForkEventAuthorityErrorV1::StorageIndeterminate)?
         else {
             return Ok(None);
         };
         recover_classified_operation(
             |operation| {
-                sqlite_validated_classified_event(&self.conn, self.hasher.as_ref(), operation)
+                sqlite_validated_classified_event(
+                    &self.conn,
+                    &sealer,
+                    self.hasher.as_ref(),
+                    operation,
+                )
             },
             operation,
             permit,
@@ -13321,7 +13815,12 @@ impl SqliteStore {
                 owner,
                 ..TimelineMeta::forked_from(parent, Seq::from_u64(cut), name)
             };
-            Self::create_timeline_with_meta_in_transaction(&self.conn, self.hasher.as_ref(), &meta)
+            Self::create_timeline_with_meta_in_transaction(
+                &self.conn,
+                self.hasher.as_ref(),
+                &self.sealer(),
+                &meta,
+            )
         })
     }
 
@@ -13472,23 +13971,90 @@ pub(crate) fn sqlite_fork_classifier_registration(
 /// Read and strictly decode one append-operation row by its stable operation ID.
 pub(crate) fn sqlite_fork_append_operation(
     conn: &Connection,
+    sealer: &PersonSealerV1,
     operation_id: Hash,
 ) -> Result<Option<ForkAppendOperationV1>, CoreError> {
     conn.query_row(
-        "SELECT fop1_cbor FROM fork_append_operations WHERE operation_id = ?1",
+        "SELECT coalesce(sealed, fop1_cbor), key_person, key_epoch, child_id
+         FROM fork_append_operations WHERE operation_id = ?1",
         params![operation_id.as_bytes().as_slice()],
-        |row| row.get::<_, Vec<u8>>(0),
+        |row| {
+            Ok(StoredForkRowV1 {
+                record: row.get(0)?,
+                key_person: row.get(1)?,
+                key_epoch: row.get(2)?,
+                child: row.get(3)?,
+            })
+        },
     )
     .optional()
     .map_err(SqliteStore::into_storage_error)
-    .and_then(|bytes| {
-        bytes
-            .map(|bytes| {
+    .and_then(|row| {
+        row.map(|row| {
+            open_fork_operation(conn, sealer, operation_id.as_bytes(), row).and_then(|bytes| {
                 ForkAppendOperationV1::from_canonical_cbor(&bytes)
                     .map_err(|_| CoreError::Storage("invalid persisted FOP1".to_owned()))
             })
-            .transpose()
+        })
+        .transpose()
     })
+}
+
+/// The stored record of one fork table row, with the key that the row names.
+pub(super) struct StoredForkRowV1 {
+    pub(super) record: Vec<u8>,
+    pub(super) key_person: Option<String>,
+    pub(super) key_epoch: Option<i64>,
+    /// The child Timeline of the row, as stored.
+    pub(super) child: String,
+}
+
+/// The record of a fork table row, opened if the row is sealed.
+fn open_fork_record(
+    conn: &Connection,
+    sealer: &PersonSealerV1,
+    table: &str,
+    row_key: PersonKeyColumnV1<'_>,
+    row: StoredForkRowV1,
+) -> Result<Vec<u8>, CoreError> {
+    let at = person_key_of_columns(row.key_person.as_deref(), row.key_epoch)?;
+    if at.is_none() {
+        return Ok(row.record);
+    }
+    let timeline = parse_timeline_id(&row.child)?;
+    sealer.sqlite_row_key(conn, at).and_then(|key| {
+        key.open_one(
+            &PersonRecordRefV1 {
+                timeline,
+                table,
+                row_key: &[row_key],
+            },
+            &row.record,
+        )
+        .map(|record| record.to_vec())
+    })
+}
+
+/// The `FOP1` of a `fork_append_operations` row.
+pub(super) fn open_fork_operation(
+    conn: &Connection,
+    sealer: &PersonSealerV1,
+    operation_id: &[u8],
+    row: StoredForkRowV1,
+) -> Result<Vec<u8>, CoreError> {
+    let row_key = PersonKeyColumnV1::Blob(operation_id);
+    open_fork_record(conn, sealer, "fork_append_operations", row_key, row)
+}
+
+/// The `FIA1` of a `fork_intervention_admissions` row.
+pub(super) fn open_fork_intervention(
+    conn: &Connection,
+    sealer: &PersonSealerV1,
+    event_id: &str,
+    row: StoredForkRowV1,
+) -> Result<Vec<u8>, CoreError> {
+    let row_key = PersonKeyColumnV1::Text(event_id);
+    open_fork_record(conn, sealer, "fork_intervention_admissions", row_key, row)
 }
 
 /// Strictly decode one EOR1 row linked to a committed Event ID.
@@ -13511,22 +14077,34 @@ pub(crate) fn sqlite_event_origin(
 /// Strictly decode the optional FIA1 row linked to a committed Event ID.
 pub(crate) fn sqlite_intervention_admission(
     conn: &Connection,
+    sealer: &PersonSealerV1,
+    child: TimelineId,
     event_id: EventId,
 ) -> Result<Option<ForkInterventionAdmissionV1>, CoreError> {
+    let event_id = event_id.to_string();
     conn.query_row(
-        "SELECT fia1_cbor FROM fork_intervention_admissions WHERE event_id = ?1",
-        params![event_id.to_string()],
-        |row| row.get::<_, Vec<u8>>(0),
+        "SELECT coalesce(sealed, fia1_cbor), key_person, key_epoch
+         FROM fork_intervention_admissions WHERE event_id = ?1",
+        params![event_id],
+        |row| {
+            Ok(StoredForkRowV1 {
+                record: row.get(0)?,
+                key_person: row.get(1)?,
+                key_epoch: row.get(2)?,
+                child: child.to_string(),
+            })
+        },
     )
     .optional()
     .map_err(SqliteStore::into_storage_error)
-    .and_then(|bytes| {
-        bytes
-            .map(|bytes| {
+    .and_then(|row| {
+        row.map(|row| {
+            open_fork_intervention(conn, sealer, &event_id, row).and_then(|bytes| {
                 ForkInterventionAdmissionV1::from_canonical_cbor(&bytes)
                     .map_err(|_| CoreError::Storage("invalid persisted FIA1".to_owned()))
             })
-            .transpose()
+        })
+        .transpose()
     })
 }
 
@@ -13540,6 +14118,7 @@ type SqliteForkSuffixRowV1 = (String, i64, Option<Vec<u8>>);
 /// row whose columns cannot be read.
 fn sqlite_fork_suffix_rows(
     conn: &Connection,
+    sealer: &PersonSealerV1,
     child_timeline_id: TimelineId,
 ) -> Result<Vec<SqliteForkSuffixRowV1>, ForkEventAuthorityErrorV1> {
     let child = child_timeline_id.to_string();
@@ -13561,7 +14140,10 @@ fn sqlite_fork_suffix_rows(
             return Err(ForkEventAuthorityErrorV1::CorruptAuthority);
         }
         conn.prepare(
-            "SELECT events.event_id, events.seq, fork_append_operations.fop1_cbor
+            "SELECT events.event_id, events.seq,
+                coalesce(fork_append_operations.sealed, fork_append_operations.fop1_cbor),
+                fork_append_operations.key_person, fork_append_operations.key_epoch,
+                fork_append_operations.operation_id
              FROM events LEFT JOIN fork_append_operations
                ON fork_append_operations.child_id = events.timeline_id
                AND fork_append_operations.event_id = events.event_id
@@ -13570,16 +14152,40 @@ fn sqlite_fork_suffix_rows(
         .and_then(|mut statement| {
             statement
                 .query_map(params![child], |row| {
-                    row.get::<_, String>(0).and_then(|event_id| {
-                        row.get::<_, i64>(1).and_then(|local_seq| {
-                            row.get::<_, Option<Vec<u8>>>(2)
-                                .map(|fop1| (event_id, local_seq, fop1))
-                        })
-                    })
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Option<Vec<u8>>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<i64>>(4)?,
+                        row.get::<_, Option<Vec<u8>>>(5)?,
+                    ))
                 })
                 .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
         })
         .map_err(|_| ForkEventAuthorityErrorV1::CorruptAuthority)
+        .and_then(|rows| {
+            rows.into_iter()
+                .map(
+                    |(event_id, local_seq, record, key_person, key_epoch, operation)| {
+                        record
+                            .map(|record| {
+                                let row = StoredForkRowV1 {
+                                    record,
+                                    key_person,
+                                    key_epoch,
+                                    child: child.clone(),
+                                };
+                                let operation = operation.unwrap_or_default();
+                                open_fork_operation(conn, sealer, &operation, row)
+                            })
+                            .transpose()
+                            .map(|fop1| (event_id, local_seq, fop1))
+                            .map_err(|_| ForkEventAuthorityErrorV1::CorruptAuthority)
+                    },
+                )
+                .collect()
+        })
     })
 }
 
@@ -14147,6 +14753,8 @@ fn sqlite_local_fork_admission_with_context(
 
 fn sqlite_classified_event(
     conn: &Connection,
+    sealer: &PersonSealerV1,
+    hasher: &dyn Hasher,
     operation: &ForkAppendOperationV1,
 ) -> Result<Event, ForkEventAuthorityErrorV1> {
     let child_timeline_id = operation.input().child_timeline_id;
@@ -14166,6 +14774,9 @@ fn sqlite_classified_event(
                     None,
                     u64::MAX,
                 )
+                .and_then(|events| {
+                    SqliteStore::open_own_events_on(conn, sealer, hasher, child_timeline_id, events)
+                })
                 .ok()
                 .and_then(|mut events| events.pop())
                 .and_then(|event| SqliteStore::logical_event(prefix, event).ok())
@@ -14178,11 +14789,12 @@ fn sqlite_classified_event(
 /// Read the committed Event for one FOP1 and revalidate its full provenance.
 fn sqlite_validated_classified_event(
     conn: &Connection,
+    sealer: &PersonSealerV1,
     hasher: &dyn Hasher,
     operation: &ForkAppendOperationV1,
 ) -> Result<Event, ForkEventAuthorityErrorV1> {
-    sqlite_classified_event(conn, operation).and_then(|event| {
-        sqlite_validate_classified_provenance(conn, hasher, operation).map(|()| event)
+    sqlite_classified_event(conn, sealer, hasher, operation).and_then(|event| {
+        sqlite_validate_classified_provenance(conn, sealer, hasher, operation).map(|()| event)
     })
 }
 
@@ -14203,45 +14815,76 @@ fn sqlite_validate_classified_permit(
 
 fn persist_classified_append(
     conn: &Connection,
+    sealer: &PersonSealerV1,
     local_seq: Seq,
     provenance: &ForkClassifiedProvenanceV1,
 ) -> Result<(), ForkEventAuthorityErrorV1> {
     let operation = provenance.operation.input();
     let event_id = operation.event_id.to_string();
+    let child = operation.child_timeline_id;
+    let key = sealer
+        .sqlite_timeline_key(conn, child)
+        .map_err(|error| ForkEventAuthorityErrorV1::from(&error))?;
+    let at = key.at();
+    let key_person = at.map(|at| at.person.to_string());
+    let key_epoch = at.map(|at| u64_as_i64(at.epoch));
+    // A clear row holds the record in its own column, a sealed row in `sealed`.
+    let columns = |table: &str, row_key: PersonKeyColumnV1<'_>, record: Vec<u8>| match at {
+        None => Ok((Some(record), None)),
+        Some(_) => key
+            .seal_one(
+                &PersonRecordRefV1 {
+                    timeline: child,
+                    table,
+                    row_key: &[row_key],
+                },
+                &record,
+            )
+            .map(|sealed| (None, Some(sealed)))
+            .map_err(|error| ForkEventAuthorityErrorV1::from(&error)),
+    };
     conn.execute(
         "INSERT INTO fork_event_origins (event_id, eor1_cbor)
          VALUES (?1, ?2)",
         params![event_id, provenance.origin.to_canonical_cbor()],
     )
-    .and_then(|_| {
-        provenance
-            .intervention
-            .as_ref()
-            .map_or(Ok(0), |intervention| {
-                conn.execute(
-                    "INSERT INTO fork_intervention_admissions (event_id, fia1_cbor)
-                     VALUES (?1, ?2)",
-                    params![event_id, intervention.to_canonical_cbor()],
-                )
-            })
-    })
-    .map_err(|_| ForkEventAuthorityErrorV1::StorageIndeterminate)
-    .and_then(|_| {
+    .map_err(|_| ForkEventAuthorityErrorV1::StorageIndeterminate)?;
+    if let Some(intervention) = provenance.intervention.as_ref() {
+        let (clear, stored) = columns(
+            "fork_intervention_admissions",
+            PersonKeyColumnV1::Text(&event_id),
+            intervention.to_canonical_cbor(),
+        )?;
         conn.execute(
-            "INSERT INTO fork_append_operations
-             (operation_id, child_id, local_seq, event_id, fop1_cbor)
+            "INSERT INTO fork_intervention_admissions
+             (event_id, fia1_cbor, sealed, key_person, key_epoch)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                operation.operation_id.as_bytes().as_slice(),
-                operation.child_timeline_id.to_string(),
-                seq_as_i64(local_seq),
-                event_id,
-                provenance.operation.to_canonical_cbor(),
-            ],
+            params![event_id, clear, stored, key_person, key_epoch],
         )
-        .map(|_| ())
-        .map_err(|error| fork_event_insert_error(&error))
-    })
+        .map_err(|_| ForkEventAuthorityErrorV1::StorageIndeterminate)?;
+    }
+    let (clear, stored) = columns(
+        "fork_append_operations",
+        PersonKeyColumnV1::Blob(operation.operation_id.as_bytes()),
+        provenance.operation.to_canonical_cbor(),
+    )?;
+    conn.execute(
+        "INSERT INTO fork_append_operations
+         (operation_id, child_id, local_seq, event_id, fop1_cbor, sealed, key_person, key_epoch)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            operation.operation_id.as_bytes().as_slice(),
+            child.to_string(),
+            seq_as_i64(local_seq),
+            event_id,
+            clear,
+            stored,
+            key_person,
+            key_epoch,
+        ],
+    )
+    .map(|_| ())
+    .map_err(|error| fork_event_insert_error(&error))
 }
 
 /// Map an INSERT failure: only a `SQLite` constraint rejection is a `Conflict`.
@@ -14255,6 +14898,7 @@ fn fork_event_insert_error(error: &rusqlite::Error) -> ForkEventAuthorityErrorV1
 
 fn sqlite_validate_classified_provenance(
     conn: &Connection,
+    sealer: &PersonSealerV1,
     hasher: &dyn Hasher,
     operation: &ForkAppendOperationV1,
 ) -> Result<(), ForkEventAuthorityErrorV1> {
@@ -14267,7 +14911,8 @@ fn sqlite_validate_classified_provenance(
         input.classifier_revision_digest,
     )
     .and_then(|(_, table)| {
-        sqlite_validate_classified_records(conn, operation, &table, ValidatedOriginV1::Local)
+        let origin = ValidatedOriginV1::Local;
+        sqlite_validate_classified_records(conn, sealer, hasher, operation, &table, origin)
     })
     .map(|_| ())
 }
@@ -14275,12 +14920,16 @@ fn sqlite_validate_classified_provenance(
 /// Require the committed Event, EOR1, and FIA1 exactly bound by one FOP1.
 fn sqlite_validate_classified_records(
     conn: &Connection,
+    sealer: &PersonSealerV1,
+    hasher: &dyn Hasher,
     operation: &ForkAppendOperationV1,
     table: &ForkClassifierTableV1,
     origin: ValidatedOriginV1,
 ) -> Result<(EventOriginRecordV1, Option<ForkInterventionAdmissionV1>), ForkEventAuthorityErrorV1> {
     sqlite_validate_classified_records_with_context(
         conn,
+        sealer,
+        hasher,
         operation,
         table,
         origin,
@@ -14288,8 +14937,26 @@ fn sqlite_validate_classified_records(
     )
 }
 
+/// The intervention admission of one Event of a child, read in the scope of
+/// `context`.
+fn sqlite_scoped_intervention(
+    conn: &Connection,
+    sealer: &PersonSealerV1,
+    (child, event): (TimelineId, EventId),
+    context: &mut crate::fork_replay::NativeReadContextV1<'_, '_>,
+) -> Result<Option<ForkInterventionAdmissionV1>, ForkEventAuthorityErrorV1> {
+    if context.is_protected() {
+        fork_replay_provenance::intervention_with_context(conn, sealer, child, event, context)
+    } else {
+        sqlite_intervention_admission(conn, sealer, child, event)
+            .map_err(|_| ForkEventAuthorityErrorV1::CorruptAuthority)
+    }
+}
+
 fn sqlite_validate_classified_records_with_context(
     conn: &Connection,
+    sealer: &PersonSealerV1,
+    hasher: &dyn Hasher,
     operation: &ForkAppendOperationV1,
     table: &ForkClassifierTableV1,
     origin: ValidatedOriginV1,
@@ -14300,12 +14967,14 @@ fn sqlite_validate_classified_records_with_context(
     let event = if context.is_protected() {
         fork_replay_event::classified_event_with_context(
             conn,
+            sealer,
+            hasher,
             operation,
             &mut event_carrier,
             context,
         )
     } else {
-        sqlite_classified_event(conn, operation)
+        sqlite_classified_event(conn, sealer, hasher, operation)
             .map(|event| fork_replay_event::ScopedEventV1::new(event_carrier.insert(event)))
     };
     event
@@ -14317,12 +14986,8 @@ fn sqlite_validate_classified_records_with_context(
                     .map_err(|_| ForkEventAuthorityErrorV1::CorruptAuthority)
             };
             record.and_then(|origin| {
-                let intervention = if context.is_protected() {
-                    fork_replay_provenance::intervention_with_context(conn, input.event_id, context)
-                } else {
-                    sqlite_intervention_admission(conn, input.event_id)
-                        .map_err(|_| ForkEventAuthorityErrorV1::CorruptAuthority)
-                };
+                let at = (input.child_timeline_id, input.event_id);
+                let intervention = sqlite_scoped_intervention(conn, sealer, at, context);
                 intervention.map(|intervention| (event, origin, intervention))
             })
         })
@@ -15614,6 +16279,33 @@ fn finalize_sqlite_own_event(
     Ok(event)
 }
 
+/// The person key that the columns `key_person` and `key_epoch` name.
+fn person_key_of_columns(
+    person: Option<&str>,
+    epoch: Option<i64>,
+) -> Result<Option<PersonKeyAtV1>, CoreError> {
+    match (person, epoch.map(u64::try_from)) {
+        (None, None) => Ok(None),
+        (Some(person), Some(Ok(epoch))) => {
+            parse_entity_id(person).map(|person| Some(PersonKeyAtV1 { person, epoch }))
+        }
+        _ => Err(CoreError::Storage(
+            "a row names no whole person key".to_owned(),
+        )),
+    }
+}
+
+/// A retained row of `geographic_admission_dedup`.
+struct GeoLocationDedupRow {
+    intent: Option<Vec<u8>>,
+    event_id: String,
+    expires_at: i64,
+    timeline: String,
+    sealed: Option<Vec<u8>>,
+    key_person: Option<String>,
+    key_epoch: Option<i64>,
+}
+
 /// Owns SQL-read plaintext until the caller explicitly returns it to a public
 /// `EventStore` result. Every fallible exit scrubs the source-owned buffers.
 #[derive(Default)]
@@ -16140,7 +16832,13 @@ mod tests {
         .is_err());
         assert!(sqlite_fork_classifier_registration(&conn, operation_id).is_err());
         assert!(sqlite_event_origin(&conn, event_id).is_err());
-        assert!(sqlite_intervention_admission(&conn, event_id).is_err());
+        assert!(sqlite_intervention_admission(
+            &conn,
+            &PersonSealerV1::new(None),
+            child_id,
+            event_id
+        )
+        .is_err());
 
         conn.execute_batch(
             "CREATE TABLE fork_classifier_sources (
@@ -16149,7 +16847,9 @@ mod tests {
              CREATE TABLE fork_classifier_tables (child_id TEXT, fct1_cbor BLOB);
              CREATE TABLE fork_classifier_registrations (operation_id BLOB, fcr1_cbor BLOB);
              CREATE TABLE fork_event_origins (event_id TEXT, eor1_cbor BLOB);
-             CREATE TABLE fork_intervention_admissions (event_id TEXT, fia1_cbor BLOB);",
+             CREATE TABLE fork_intervention_admissions (
+                 event_id TEXT, fia1_cbor BLOB, sealed BLOB, key_person TEXT, key_epoch INTEGER
+             );",
         )?;
         conn.execute(
             "INSERT INTO fork_classifier_sources VALUES (?1, ?2, ?3)",
@@ -16172,7 +16872,7 @@ mod tests {
             params![event_id.to_string(), vec![0_u8]],
         )?;
         conn.execute(
-            "INSERT INTO fork_intervention_admissions VALUES (?1, ?2)",
+            "INSERT INTO fork_intervention_admissions (event_id, fia1_cbor) VALUES (?1, ?2)",
             params![event_id.to_string(), vec![0_u8]],
         )?;
 
@@ -16185,7 +16885,13 @@ mod tests {
         .is_err());
         assert!(sqlite_fork_classifier_registration(&conn, operation_id).is_err());
         assert!(sqlite_event_origin(&conn, event_id).is_err());
-        assert!(sqlite_intervention_admission(&conn, event_id).is_err());
+        assert!(sqlite_intervention_admission(
+            &conn,
+            &PersonSealerV1::new(None),
+            child_id,
+            event_id
+        )
+        .is_err());
         Ok(())
     }
 
@@ -17894,7 +18600,7 @@ mod tests {
             .is_err());
             assert!(SqliteStore::append_geo_cell_in_transaction(
                 &tx,
-                store.hasher.as_ref(),
+                (store.hasher.as_ref(), &PersonSealerV1::new(None)),
                 None,
                 timeline.id(),
                 EntityId::new(),
@@ -17939,7 +18645,7 @@ mod tests {
             .is_err());
             assert!(SqliteStore::append_geo_cell_in_transaction(
                 &tx,
-                store.hasher.as_ref(),
+                (store.hasher.as_ref(), &PersonSealerV1::new(None)),
                 None,
                 timeline.id(),
                 EntityId::new(),
@@ -18600,6 +19306,7 @@ mod tests {
             SqliteStore::create_timeline_with_meta_in_transaction(
                 &store.conn,
                 store.hasher.as_ref(),
+                &store.sealer(),
                 &meta,
             ),
             Err(CoreError::Storage(_))
@@ -23614,8 +24321,8 @@ mod tests {
         store
             .conn
             .execute(
-                "UPDATE geographic_admission_dedup SET event_id = 'not-a-ulid' WHERE fingerprint = ?1",
-                params![request.fingerprint().as_owner_keyed_bytes().as_slice()],
+                "UPDATE geographic_admission_dedup SET event_id = 'not-a-ulid'",
+                [],
             )
             .test_ok();
         assert!(matches!(
@@ -23636,10 +24343,7 @@ mod tests {
             .is_accepted());
         store
             .conn
-            .execute(
-                "UPDATE geographic_admission_dedup SET expires_at = 0 WHERE fingerprint = ?1",
-                params![request.fingerprint().as_owner_keyed_bytes().as_slice()],
-            )
+            .execute("UPDATE geographic_admission_dedup SET expires_at = 0", [])
             .test_ok();
         store
             .conn
@@ -27456,7 +28160,14 @@ mod coverage_entrypoints {
 
         let mut append_store = tests::new_store();
         ok(append_store.bind_consent_authority(permit));
-        let timeline = ok(append_store.create_timeline("owner-append"));
+        // Only the consent Timeline gets an owner from a consent append.
+        let other = ok(append_store.create_timeline("other"));
+        let timeline = ok(append_store.create_timeline_with_meta(
+            pos_core::timeline::TimelineMeta {
+                id: pos_core::local_principal_consent_timeline(),
+                ..pos_core::timeline::TimelineMeta::root("owner-append")
+            },
+        ));
         let scope = AppendDedupScope::from_keyed_hash([121; 32]);
         let first_revocation = revocation_draft(subject, grantee, 1);
         let committed = ok(append_store.append_unshared_consent_revocation(
@@ -27475,6 +28186,23 @@ mod coverage_entrypoints {
         assert_eq!(
             ok(append_store.pending_append_identity_cleanup()),
             Some(scope)
+        );
+        // A second grant on the consent Timeline is stored.
+        ok(append_store.append_unshared_consent_revocation(
+            timeline.id(),
+            &[revocation_draft(subject, grantee, 2)],
+            permit,
+            scope,
+        ));
+        ok(append_store.append_unshared_consent_revocation(
+            other.id(),
+            &[revocation_draft(subject, grantee, 1)],
+            permit,
+            scope,
+        ));
+        assert_eq!(
+            some(ok(append_store.get_timeline(other.id()))).meta.owner,
+            None
         );
 
         let mut existing_owner = tests::new_store();
@@ -27581,7 +28309,13 @@ mod coverage_entrypoints {
 
         let mut owner_write_error = tests::new_store();
         ok(owner_write_error.bind_consent_authority(permit));
-        let owner_write_timeline = ok(owner_write_error.create_timeline("owner-write-error"));
+        // Only the consent Timeline gets its owner written by a consent append.
+        let owner_write_timeline = ok(owner_write_error.create_timeline_with_meta(
+            pos_core::timeline::TimelineMeta {
+                id: pos_core::local_principal_consent_timeline(),
+                ..pos_core::timeline::TimelineMeta::root("owner-write-error")
+            },
+        ));
         ok(owner_write_error.conn.execute_batch(
             "CREATE TRIGGER deny_timeline_owner BEFORE INSERT ON timeline_owners
              BEGIN SELECT RAISE(ABORT, 'owner write denied'); END",
@@ -28140,7 +28874,7 @@ mod coverage_entrypoints {
         ));
         expect_err(SqliteStore::append_geo_cell_in_transaction(
             &tx,
-            store.hasher.as_ref(),
+            (store.hasher.as_ref(), &PersonSealerV1::new(None)),
             None,
             timeline.id(),
             EntityId::new(),
@@ -28306,12 +29040,15 @@ mod coverage_entrypoints {
     #[test]
     fn retained_identity_query_and_logical_head_overflow_fail_closed() {
         let mut store = tests::new_store();
+        let sealer = store.sealer();
         let tx = ok(store
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate));
         ok(tx.execute_batch("DROP TABLE events"));
         expect_err(SqliteStore::retained_event_matches_draft(
             &tx,
+            &sealer,
+            store.hasher.as_ref(),
             "missing-event",
             TimelineId::new(),
             &tests::make_draft(EntityId::new(), b"payload"),

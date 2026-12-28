@@ -10,33 +10,75 @@ use super::{
     fork_replay_event::origin_prefix_with_context,
     fork_replay_orphans::reject_orphans_with_context,
     fork_replay_row::{selected_field_with_context, SelectedRowV1},
-    ForkEventSuffixV1, SqliteStore,
+    open_fork_operation, ForkEventSuffixV1, SqliteStore, StoredForkRowV1,
 };
 use crate::{
-    fork_event_authority::AuthorityValidatorV1, fork_replay::NativeReadContextV1,
+    fork_event_authority::AuthorityValidatorV1,
+    fork_replay::NativeReadContextV1,
+    person_seal::{PersonSealerV1, SEALED_RECORD_ROOM},
     ForkEventAuthorityErrorV1 as Error,
 };
 
 type Result<T> = std::result::Result<T, Error>;
 
 macro_rules! suffix_probe_sql {
-    ($range:literal) => { concat!("SELECT probe.* FROM (SELECT 1) AS boundary LEFT JOIN (
+    ($range:literal) => {
+        concat!(
+            "SELECT probe.* FROM (SELECT 1) AS boundary LEFT JOIN (
         SELECT events.rowid, typeof(events.seq) = 'integer', events.seq,
             typeof(events.event_id) = 'text', length(CAST(events.event_id AS BLOB)),
-            fork_append_operations.rowid, typeof(fop1_cbor) IN ('null', 'blob'), length(fop1_cbor)
+            fork_append_operations.rowid,
+            typeof(CASE WHEN fork_append_operations.sealed IS NULL THEN fop1_cbor
+                ELSE fork_append_operations.sealed END) IN ('null', 'blob'),
+            length(CASE WHEN fork_append_operations.sealed IS NULL THEN fop1_cbor
+                ELSE fork_append_operations.sealed END)
         FROM events LEFT JOIN fork_append_operations ON
             fork_append_operations.child_id = events.timeline_id
             AND fork_append_operations.event_id = events.event_id
-        WHERE events.timeline_id = ?1", $range,
-        " ORDER BY events.seq LIMIT 1) AS probe ON 1 = 1") };
+        WHERE events.timeline_id = ?1",
+            $range,
+            " ORDER BY events.seq LIMIT 1) AS probe ON 1 = 1"
+        )
+    };
 }
 
 pub(super) const FIRST_SUFFIX: &str = suffix_probe_sql!("");
 pub(super) const AFTER_SUFFIX: &str = suffix_probe_sql!(" AND events.seq > ?2");
-pub(super) const SUFFIX_FIELDS: &str = "SELECT events.event_id, events.seq, fork_append_operations.fop1_cbor
+pub(super) const SUFFIX_FIELDS: &str = "SELECT events.event_id, events.seq,
+        CASE WHEN fork_append_operations.sealed IS NULL THEN fork_append_operations.fop1_cbor
+            ELSE fork_append_operations.sealed END,
+        fork_append_operations.key_person, fork_append_operations.key_epoch,
+        fork_append_operations.operation_id
     FROM events LEFT JOIN fork_append_operations ON fork_append_operations.child_id = events.timeline_id
         AND fork_append_operations.event_id = events.event_id
     WHERE events.timeline_id = ?1 AND events.seq = ?2";
+
+/// The stored `FOP1` of a suffix row that has one, with its operation id.
+fn stored_operation(
+    row: &Row<'_>,
+    child: &str,
+    record: Option<Vec<u8>>,
+) -> std::result::Result<Option<(Vec<u8>, StoredForkRowV1)>, pos_core::ForkAdmissionErrorV1> {
+    record
+        .map(|record| {
+            row.get(3)
+                .and_then(|key_person| {
+                    row.get(4).and_then(|key_epoch| {
+                        row.get::<_, Vec<u8>>(5).map(|operation| {
+                            let stored = StoredForkRowV1 {
+                                record,
+                                key_person,
+                                key_epoch,
+                                child: child.to_owned(),
+                            };
+                            (operation, stored)
+                        })
+                    })
+                })
+                .map_err(|_| pos_core::ForkAdmissionErrorV1::CorruptAuthority)
+        })
+        .transpose()
+}
 
 struct SuffixProbeV1 {
     seq: i64,
@@ -87,6 +129,7 @@ impl SuffixProbeV1 {
                                                 .filter(|length| {
                                                     *length
                                                         <= MAX_FORK_EVENT_APPEND_OPERATION_BYTES_V1
+                                                            + SEALED_RECORD_ROOM
                                                 })
                                                 .ok_or(CorruptAuthority)
                                         })
@@ -108,28 +151,82 @@ impl SuffixProbeV1 {
 
 fn next_row(
     conn: &Connection,
+    sealer: &PersonSealerV1,
     key: &str,
     after: Option<i64>,
     context: &mut NativeReadContextV1<'_, '_>,
 ) -> Result<Option<(i64, super::SqliteForkSuffixRowV1)>> {
-    selected_field_with_context(conn, SelectedRowV1::SuffixProbe(key, after), context, SuffixProbeV1::read)
-        .and_then(|probe| probe.ok_or(pos_core::ForkAdmissionErrorV1::CorruptAuthority))
-        .and_then(|probe| probe.map(|probe| {
-            context.require_bytes(probe.fop_bytes.unwrap_or(0).checked_add(ulid::ULID_LEN))
-                .map_err(|_| pos_core::ForkAdmissionErrorV1::CorruptAuthority)
-                .and_then(|()| selected_field_with_context(conn, SelectedRowV1::SuffixFields(key, probe.seq), context, |row, context| {
-                    let fop_visit = if probe.has_fop { context.suffix_row() } else { Ok(()) };
-                    fop_visit.and_then(|()| context.bytes(ulid::ULID_LEN))
-                        .map_err(|_| pos_core::ForkAdmissionErrorV1::CorruptAuthority)
-                        .and_then(|()| row.get::<_, String>(0).map_err(|_| pos_core::ForkAdmissionErrorV1::CorruptAuthority))
-                        .and_then(|id| row.get::<_, i64>(1).map(|seq| (id, seq)).map_err(|_| pos_core::ForkAdmissionErrorV1::CorruptAuthority))
-                        .and_then(|(id, seq)| context.bytes(probe.fop_bytes.unwrap_or(0)).map_err(|_| pos_core::ForkAdmissionErrorV1::CorruptAuthority)
-                            .and_then(|()| row.get::<_, Option<Vec<u8>>>(2).map(|bytes| (id, seq, bytes)).map_err(|_| pos_core::ForkAdmissionErrorV1::CorruptAuthority)))
-                }))
-                .and_then(|row| row.ok_or(pos_core::ForkAdmissionErrorV1::CorruptAuthority))
-                .map(|row| (probe.seq, row))
-        }).transpose())
-        .map_err(|_| Error::CorruptAuthority)
+    selected_field_with_context(
+        conn,
+        SelectedRowV1::SuffixProbe(key, after),
+        context,
+        SuffixProbeV1::read,
+    )
+    .and_then(|probe| probe.ok_or(pos_core::ForkAdmissionErrorV1::CorruptAuthority))
+    .and_then(|probe| {
+        probe
+            .map(|probe| {
+                context
+                    .require_bytes(probe.fop_bytes.unwrap_or(0).checked_add(ulid::ULID_LEN))
+                    .map_err(|_| pos_core::ForkAdmissionErrorV1::CorruptAuthority)
+                    .and_then(|()| {
+                        selected_field_with_context(
+                            conn,
+                            SelectedRowV1::SuffixFields(key, probe.seq),
+                            context,
+                            |row, context| {
+                                let fop_visit = if probe.has_fop {
+                                    context.suffix_row()
+                                } else {
+                                    Ok(())
+                                };
+                                fop_visit
+                                    .and_then(|()| context.bytes(ulid::ULID_LEN))
+                                    .map_err(|_| pos_core::ForkAdmissionErrorV1::CorruptAuthority)
+                                    .and_then(|()| {
+                                        row.get::<_, String>(0).map_err(|_| {
+                                            pos_core::ForkAdmissionErrorV1::CorruptAuthority
+                                        })
+                                    })
+                                    .and_then(|id| {
+                                        row.get::<_, i64>(1).map(|seq| (id, seq)).map_err(|_| {
+                                            pos_core::ForkAdmissionErrorV1::CorruptAuthority
+                                        })
+                                    })
+                                    .and_then(|(id, seq)| {
+                                        context
+                                            .bytes(probe.fop_bytes.unwrap_or(0))
+                                            .map_err(|_| {
+                                                pos_core::ForkAdmissionErrorV1::CorruptAuthority
+                                            })
+                                            .and_then(|()| {
+                                                row.get::<_, Option<Vec<u8>>>(2).map_err(|_| {
+                                                    pos_core::ForkAdmissionErrorV1::CorruptAuthority
+                                                })
+                                            })
+                                            .and_then(|bytes| {
+                                                stored_operation(row, key, bytes)
+                                                    .map(|operation| (id, seq, operation))
+                                            })
+                                    })
+                            },
+                        )
+                    })
+                    .and_then(|row| row.ok_or(pos_core::ForkAdmissionErrorV1::CorruptAuthority))
+                    .and_then(|(id, seq, operation)| {
+                        operation
+                            .map(|(operation_id, stored)| {
+                                open_fork_operation(conn, sealer, &operation_id, stored)
+                                    .map_err(|_| pos_core::ForkAdmissionErrorV1::CorruptAuthority)
+                            })
+                            .transpose()
+                            .map(|fop1| (id, seq, fop1))
+                    })
+                    .map(|row| (probe.seq, row))
+            })
+            .transpose()
+    })
+    .map_err(|_| Error::CorruptAuthority)
 }
 
 fn retain(
@@ -188,6 +285,7 @@ pub(super) fn read_suffix_with_context(
             );
             let scope = SuffixReadV1 {
                 store,
+                sealer: store.sealer(),
                 child,
                 from,
                 prefix,
@@ -201,7 +299,7 @@ pub(super) fn read_suffix_with_context(
                     let mut after = None;
                     let mut result = Vec::new();
                     loop {
-                        let row = match next_row(&store.conn, &key, after, context) {
+                        let row = match next_row(&store.conn, &scope.sealer, &key, after, context) {
                             Ok(Some((seq, row))) => {
                                 after = Some(seq);
                                 row
@@ -224,6 +322,7 @@ pub(super) fn read_suffix_with_context(
 
 struct SuffixReadV1<'store> {
     store: &'store SqliteStore,
+    sealer: PersonSealerV1,
     child: TimelineId,
     from: u64,
     prefix: u64,
@@ -271,6 +370,8 @@ impl SuffixReadV1<'_> {
                                 }
                                 super::sqlite_validate_classified_records_with_context(
                                     &self.store.conn,
+                                    &self.sealer,
+                                    self.store.hasher.as_ref(),
                                     &operation,
                                     &graph.table,
                                     graph.admission.origin(),
@@ -616,6 +717,7 @@ mod tests {
             let mut budget = ForkReplayReadBudgetV1::new(limits, start, &mut clock)?;
             assert!(next_row(
                 &store.conn,
+                &store.sealer(),
                 &child.to_string(),
                 after,
                 &mut NativeReadContextV1::protected(&mut budget)
@@ -657,6 +759,7 @@ mod tests {
             let key = world.child_at(0)?.id.to_string();
             let expected = next_row(
                 &store.conn,
+                &store.sealer(),
                 &key,
                 None,
                 &mut NativeReadContextV1::ordinary(),
@@ -694,6 +797,7 @@ mod tests {
                 }))?;
             let failed = next_row(
                 &store.conn,
+                &store.sealer(),
                 &key,
                 None,
                 &mut NativeReadContextV1::protected(&mut budget),
@@ -710,6 +814,7 @@ mod tests {
             assert_eq!(
                 next_row(
                     &store.conn,
+                    &store.sealer(),
                     &key,
                     None,
                     &mut NativeReadContextV1::protected(&mut budget),
@@ -769,6 +874,7 @@ mod tests {
                 let key = world.child_at(0)?.id.to_string();
                 let expected = next_row(
                     &store.conn,
+                    &store.sealer(),
                     &key,
                     None,
                     &mut NativeReadContextV1::ordinary(),
@@ -788,6 +894,7 @@ mod tests {
                 let observed = ignore_suffix_probe_function(&mut store.conn, ignored_index)?;
                 let failed = next_row(
                     &store.conn,
+                    &store.sealer(),
                     &key,
                     None,
                     &mut NativeReadContextV1::protected(&mut budget),
@@ -814,6 +921,7 @@ mod tests {
                 assert_eq!(
                     next_row(
                         &store.conn,
+                        &store.sealer(),
                         &key,
                         None,
                         &mut NativeReadContextV1::protected(&mut budget)
@@ -905,6 +1013,7 @@ mod tests {
         let expected = store.read_fork_event_suffix(child, 1)?;
         let (_, row) = next_row(
             &store.conn,
+            &store.sealer(),
             &child.to_string(),
             None,
             &mut NativeReadContextV1::ordinary(),
@@ -914,6 +1023,7 @@ mod tests {
             ForkAppendOperationV1::from_canonical_cbor(row.2.as_deref().ok_or("fixture FOP1")?)?;
         let scope = SuffixReadV1 {
             store: &store,
+            sealer: store.sealer(),
             child,
             from: crate::fae1_fixture::PARENT_CUT + Shape::Mixed.events() + 1,
             prefix: origin_prefix_with_context(

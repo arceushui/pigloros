@@ -493,10 +493,10 @@ impl MemoryStore {
                 context
                     .bytes(event.event_type.as_str().len())
                     .map_err(|_| AuthorityError::CorruptAuthority)?;
-                let committed = Event {
-                    seq: Seq::from_u64(logical_seq),
-                    ..event.clone()
-                };
+                let mut committed = event.clone();
+                self.open_events(child_timeline_id, std::slice::from_mut(&mut committed))
+                    .map_err(|_| AuthorityError::CorruptAuthority)?;
+                committed.seq = Seq::from_u64(logical_seq);
                 let (origin, intervention) = self.validate_classified_records_with_context(
                     operation,
                     &committed,
