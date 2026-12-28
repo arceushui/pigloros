@@ -586,7 +586,7 @@ pub(super) fn fork_segments(
 }
 
 /// Each Event with its `h_seq`, which is its envelope digest (owner
-/// 2026-11-21 (#560), item (b)), and its owner, the deepest segment that
+/// 2026-11-21, item (b)), and its owner, the deepest segment that
 /// starts at or before its sequence.
 fn chain(
     segments: &[(TimelineId, u64)],
