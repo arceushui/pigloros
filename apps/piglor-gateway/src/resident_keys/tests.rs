@@ -33,9 +33,11 @@ use zeroize::Zeroizing;
 use super::status_file::{
     write_resident_status_file, ResidentRunningStatusV1, ResidentTpmBindingV1,
 };
-use super::stopped::finished;
+use super::stopped::{finished, open_database};
 use super::{ResidentCommandErrorV1, ResidentHostV1, ResidentOutcomeV1, ResidentStoppedCommandV1};
-use crate::mode_profile::{attach_offline_writer_v1, bind_test_store, GatewayModeProfileIdV1};
+use crate::mode_profile::{
+    attach_offline_writer_v1, bind_test_store, GatewayModeProfileIdV1, GatewayModeStoreLockV1,
+};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -1266,5 +1268,32 @@ fn every_command_of_a_host_has_its_own_unit() -> TestResult {
             format!("/run/credentials/piglor-gateway-resident-keys-{unit}.service")
         );
     }
+    Ok(())
+}
+
+/// A database that another command holds alone isn't opened: opening this
+/// empty one would write its schema.
+#[test]
+fn a_database_that_is_held_alone_is_not_opened() -> TestResult {
+    let directory = private_directory()?;
+    let path = directory.path().join("gateway.db");
+    fs::write(&path, [])?;
+    let database = path.to_str().ok_or("a path that isn't text")?;
+
+    let held = GatewayModeStoreLockV1::exclusive(database)?;
+    assert_eq!(
+        open_database(database).err().map(|error| error.to_string()),
+        Some(ResidentCommandErrorV1::Database.to_string())
+    );
+    drop(held);
+    assert_eq!(fs::metadata(&path)?.len(), 0);
+    assert!(!directory.path().join("gateway.db-wal").exists());
+
+    // A file that is no database is refused under the lock.
+    fs::write(&path, [b'x'; 4096])?;
+    assert_eq!(
+        open_database(database).err().map(|error| error.to_string()),
+        Some(ResidentCommandErrorV1::Database.to_string())
+    );
     Ok(())
 }

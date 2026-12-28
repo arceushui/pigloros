@@ -79,8 +79,8 @@ use pos_core::{
     AuthorityRegistrySnapshotV1, AuthorityRoleV1, AuthorityTrustRootSealV1, AuthorityViewV1,
     CanonicalBytes, CapabilityGrantDraftV1, CapabilityGrantV1, CapabilityScopeDraftV1,
     CapabilityScopeV1, ConsentGrantPolicyV1, ConsentGrantRefDraftV1, ConsentGrantRefV1,
-    ConsentGrantStatusV1, ConsentRevokedV1, EntityId, EventReadBounds, Hash, PersistedAuthorityV1,
-    PrincipalRefV1, Seq, TimelineId, WallTime, EVENT_TYPE_CONSENT_REVOKED_V1,
+    ConsentGrantStatusV1, ConsentRevokedV1, EntityId, ErasureGate, EventReadBounds, Hash,
+    PersistedAuthorityV1, PrincipalRefV1, Seq, TimelineId, WallTime, EVENT_TYPE_CONSENT_REVOKED_V1,
     MAX_CAPABILITY_CONSENT_REFERENCES, MAX_CONSENT_HISTORY_EVENTS,
 };
 use pos_crypto::consent_grant::{consent_purpose_digest, consent_purpose_plaintext};
@@ -96,6 +96,7 @@ use ulid::Ulid;
 use crate::{
     consent_read::{history_entries, ConsentHistoryItem},
     executor::host_consent_history,
+    launch_composition::PositiveRegistrationV1,
     startup::erasure_host_failure,
     Gateway, GatewayAuthorityRecordV1, GatewayAuthoritySourceV1, GatewayAuthorization,
     GatewayConsentRecordV1, GatewayConsentRevocationV1, GatewayConsentV1,
@@ -1114,24 +1115,44 @@ pub fn load_host_local_principal(
 /// `owntracks_owner_key` is given, and every protected operation requires
 /// the Local Principal recorded in the host's store.
 ///
+/// The release table's profiles of `mode` are installed. Where
+/// `registration` allows it and the mode's live profile is installed, the
+/// launch composition and the World catalogue are registered with the world
+/// bodies the host's store records. A refused registration never fails the
+/// composition.
+///
 /// # Errors
 /// Returns an error when the host's store is not bound to `mode`, the
-/// authority records are unavailable, or the Gateway cannot bind the host.
+/// authority or world-bodies records are unavailable, or the Gateway cannot
+/// bind the host.
 pub fn local_gateway(
     host: ErasureExecutionHostV1,
     owntracks_owner_key: Option<&OwnTracksOwnerKey>,
     mode: &crate::mode_profile::GatewayModeBindingV1,
+    registration: PositiveRegistrationV1,
 ) -> io::Result<Gateway> {
-    local_gateway_serving(
-        host,
-        owntracks_owner_key,
-        mode,
-        &crate::simulated_action::NoInstalledActionCatalogueV1,
-    )
+    let install = |gateway: Gateway| gateway.with_release_profiles(mode);
+    local_gateway_over(host, owntracks_owner_key, mode, (registration, install))
 }
 
-/// [`local_gateway`] with the World action registry `catalogue` answers for
-/// `mode`, configured with the world bodies the host's store records.
+/// [`local_gateway`] with the profiles `install` puts on the Gateway.
+///
+/// # Errors
+/// The errors of [`local_gateway`].
+pub(crate) fn local_gateway_over(
+    host: ErasureExecutionHostV1,
+    owntracks_owner_key: Option<&OwnTracksOwnerKey>,
+    mode: &crate::mode_profile::GatewayModeBindingV1,
+    (registration, install): (PositiveRegistrationV1, impl FnOnce(Gateway) -> Gateway),
+) -> io::Result<Gateway> {
+    local_gateway_serving(host, owntracks_owner_key, mode, |gateway, bodies, gate| {
+        let profile_id = mode.registration_profile_id();
+        install(gateway).with_launch_composition(registration, bodies, profile_id, gate)
+    })
+}
+
+/// The authorized Gateway over `host`, which `compose` completes with the
+/// world bodies the host's store records and the host's containment gate.
 ///
 /// # Errors
 /// The errors of [`local_gateway`], and a recorded world-bodies record that
@@ -1140,21 +1161,24 @@ pub(crate) fn local_gateway_serving(
     mut host: ErasureExecutionHostV1,
     owntracks_owner_key: Option<&OwnTracksOwnerKey>,
     mode: &crate::mode_profile::GatewayModeBindingV1,
-    catalogue: &dyn crate::simulated_action::InstalledActionCatalogueV1,
+    compose: impl FnOnce(Gateway, &[EntityId], Arc<dyn ErasureGate>) -> Gateway,
 ) -> io::Result<Gateway> {
+    let gate = host.containment_gate();
     crate::world_bodies::recorded_world_bodies(&mut host).and_then(|bodies| {
-        local_gateway_with_catalogue(host, owntracks_owner_key, mode, (catalogue, &bodies))
+        authorized_local_gateway(host, owntracks_owner_key, mode)
+            .map(|gateway| compose(gateway, &bodies, gate))
     })
 }
 
-/// [`local_gateway`] with the World action registry `catalogue` answers
-/// for `mode`, configured with `bodies` (ADR-141 §4).
+/// The authorized Gateway with the World action registry `catalogue` answers
+/// for `mode`, configured with `bodies`. No profile is installed and nothing
+/// is registered into its action registry.
 ///
 /// # Errors
-/// The errors of [`local_gateway`], and an installed catalogue that cannot
-/// be bound.
+/// The errors of [`local_gateway`].
+#[cfg(test)]
 pub(crate) fn local_gateway_with_catalogue(
-    mut host: ErasureExecutionHostV1,
+    host: ErasureExecutionHostV1,
     owntracks_owner_key: Option<&OwnTracksOwnerKey>,
     mode: &crate::mode_profile::GatewayModeBindingV1,
     (catalogue, bodies): (
@@ -1163,6 +1187,17 @@ pub(crate) fn local_gateway_with_catalogue(
     ),
 ) -> io::Result<Gateway> {
     let gate = host.containment_gate();
+    authorized_local_gateway(host, owntracks_owner_key, mode).map(|gateway| {
+        gateway.with_simulated_actions(catalogue, mode.registration_profile_id(), bodies, gate)
+    })
+}
+
+/// The Gateway over `host` that serves the Local Principal its store records.
+fn authorized_local_gateway(
+    mut host: ErasureExecutionHostV1,
+    owntracks_owner_key: Option<&OwnTracksOwnerKey>,
+    mode: &crate::mode_profile::GatewayModeBindingV1,
+) -> io::Result<Gateway> {
     load_host_local_principal(&mut host, mode).and_then(|authorization| {
         match (owntracks_owner_key, host) {
             (Some(owner_key), host) => {
@@ -1170,9 +1205,6 @@ pub(crate) fn local_gateway_with_catalogue(
             }
             (None, host) => Gateway::new_with_erasure_host(host, authorization),
         }
-        .and_then(|gateway| {
-            gateway.with_simulated_actions(catalogue, mode.registration_profile_id(), bodies, gate)
-        })
         .map_err(io::Error::other)
     })
 }
@@ -2087,7 +2119,7 @@ mod tests {
         let mut host = crate::mode_profile::test_attach_host(sqlite_host(&path)?, &mode);
         // Without a person key the acting entity can create no revision.
         host.assign_test_person_key(actor()?)?;
-        let gateway = local_gateway(host, None, &mode)?;
+        let gateway = local_gateway(host, None, &mode, crate::PositiveRegistrationV1::Refused)?;
         Ok(Served {
             _directory: directory,
             path,
@@ -2828,6 +2860,7 @@ mod tests {
             crate::mode_profile::test_attach_host(sqlite_host(&path)?, &binding),
             None,
             &binding,
+            crate::PositiveRegistrationV1::Refused,
         )?;
         let answer = send(&app_of(gateway.clone()), "GET", "/v1/session", actor, None).await?;
         gateway.shutdown().await?;
@@ -3456,6 +3489,7 @@ mod tests {
             crate::mode_profile::test_attach_host(sqlite_host(&path)?, &mode),
             None,
             &mode,
+            crate::PositiveRegistrationV1::Refused,
         )
         .err()
         .ok_or("a conflicting record never serves")?;
@@ -3506,6 +3540,7 @@ mod tests {
                     crate::mode_profile::test_attach_host(host, &mode),
                     owner_key.as_ref(),
                     &mode,
+                    crate::PositiveRegistrationV1::Refused,
                 )?;
                 let authorization = gateway
                     .authorization
@@ -3537,6 +3572,7 @@ mod tests {
             crate::mode_profile::test_attach_host(sqlite_host(&path)?, &mode),
             None,
             &mode,
+            crate::PositiveRegistrationV1::Refused,
         )?;
         let app = app_of(gateway.clone());
         let (status, problem) = create(&app, Some(actor()?)).await?;
@@ -3570,6 +3606,7 @@ mod tests {
             crate::mode_profile::test_attach_host(open_host()?, &mode),
             None,
             &mode,
+            crate::PositiveRegistrationV1::Refused,
         )?;
         assert!(gateway.has_authorization());
         gateway.shutdown().await?;
@@ -3582,6 +3619,7 @@ mod tests {
             crate::mode_profile::test_attach_host(open_host()?, &mode),
             None,
             &mode,
+            crate::PositiveRegistrationV1::Refused,
         )?;
         let app = router(AppState {
             gateway: gateway.clone(),
@@ -3751,6 +3789,7 @@ mod tests {
             crate::mode_profile::test_attach_host(sqlite_host(path)?, &mode),
             None,
             &mode,
+            crate::PositiveRegistrationV1::Refused,
         )?;
         Ok((gateway.clone(), app_of(gateway)))
     }
@@ -4047,7 +4086,7 @@ mod tests {
             },
             &mut host,
         )?;
-        let gateway = local_gateway(host, None, &mode)?;
+        let gateway = local_gateway(host, None, &mode, crate::PositiveRegistrationV1::Refused)?;
         let app = app_of(gateway.clone());
         assert_eq!(
             revoke_with(&app, actor, &refs[0], "after-migration").await?,

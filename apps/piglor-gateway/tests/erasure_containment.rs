@@ -550,8 +550,12 @@ async fn specialized_gate_gateway_constructors_bind_and_shutdown(
         },
         &mut owntracks_host,
     )?;
-    let owntracks_gateway =
-        piglor_gateway::local_principal::local_gateway(owntracks_host, Some(&owner_key), &mode)?;
+    let owntracks_gateway = piglor_gateway::local_principal::local_gateway(
+        owntracks_host,
+        Some(&owner_key),
+        &mode,
+        piglor_gateway::PositiveRegistrationV1::Refused,
+    )?;
     owntracks_gateway.shutdown().await?;
     drop(owntracks_gateway);
     Ok(())

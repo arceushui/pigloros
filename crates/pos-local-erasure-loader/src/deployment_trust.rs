@@ -17,6 +17,11 @@ pub const MAX_RELEASE_TRUST_CREDENTIAL_BYTES: usize = 4_096;
 
 pub const DEPLOYMENT_TRUST_STATE_PATH: &str = "/var/lib/pigloros/trust-state.db";
 
+/// The largest clock error an Air-Gapped deployment allows, in seconds.
+///
+/// It is fixed: the release trust credential states it and no other value.
+pub const AIR_GAPPED_DRIFT_MARGIN_SECONDS: u64 = 86_400;
+
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
 pub enum DeploymentTrustErrorV1 {
@@ -50,9 +55,9 @@ impl ReleaseTrustDocumentV1 {
     const fn clock(&self) -> Option<DeploymentClockV1> {
         match (&self.deployment_scope, self.drift_margin_seconds) {
             (ReleaseScopeV1::Local, None) => Some(DeploymentClockV1::Local),
-            (ReleaseScopeV1::AirGapped, Some(drift_margin_seconds)) => {
+            (ReleaseScopeV1::AirGapped, Some(AIR_GAPPED_DRIFT_MARGIN_SECONDS)) => {
                 Some(DeploymentClockV1::AirGapped {
-                    drift_margin_seconds,
+                    drift_margin_seconds: AIR_GAPPED_DRIFT_MARGIN_SECONDS,
                 })
             }
             _ => None,
@@ -64,8 +69,8 @@ impl ReleaseTrustDocumentV1 {
 /// # Errors
 /// Returns [`DeploymentTrustErrorV1::ReleaseTrustInvalid`] for anything but
 /// UTF-8 TOML with exactly the documented fields, each key and digest 64
-/// lowercase hex characters, and a drift margin for the Air-Gapped scope
-/// only.
+/// lowercase hex characters, and, for the Air-Gapped scope only, a drift
+/// margin of [`AIR_GAPPED_DRIFT_MARGIN_SECONDS`].
 pub fn release_trust_from_credential(
     bytes: &[u8],
 ) -> Result<OperatorReleaseTrustV1, DeploymentTrustErrorV1> {
@@ -170,6 +175,11 @@ mod tests {
             })
         );
         assert!(accepted(with_margin));
+        for other in [0, 86_399, 86_401] {
+            assert!(!accepted(format!(
+                "{air_gapped}drift_margin_seconds = {other}\n"
+            )));
+        }
         assert!(!accepted(air_gapped));
         assert!(!accepted(format!("{local}drift_margin_seconds = 86400\n")));
         assert!(!accepted(

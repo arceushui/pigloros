@@ -12,7 +12,7 @@ use super::*;
 use crate::{
     decision_preview::tests::{on_host, served_with, Served},
     executor::{decision_preview::tests::actor, StoreExecutorError},
-    simulated_action::NoInstalledActionCatalogueV1,
+    simulated_action::ReleaseActionCatalogueV1,
     telemetry::tests::series,
     GatewayOperationV1,
 };
@@ -57,7 +57,8 @@ pub(crate) async fn served_granting(
     grants: &[GatewayOperationV1],
 ) -> Served {
     let catalogue = (
-        &NoInstalledActionCatalogueV1 as &dyn crate::simulated_action::InstalledActionCatalogueV1,
+        &ReleaseActionCatalogueV1 { registers: false }
+            as &dyn crate::simulated_action::InstalledActionCatalogueV1,
         &[][..],
     );
     must(served_with(directory, grants, catalogue).await)

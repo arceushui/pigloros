@@ -90,7 +90,12 @@ fn compose_with(path: &str, keyed: &[&str]) -> TestResult<Gateway> {
     for subject in keyed {
         host.assign_test_person_key(entity(subject)?)?;
     }
-    Ok(local_gateway(host, None, &binding)?)
+    Ok(local_gateway(
+        host,
+        None,
+        &binding,
+        crate::PositiveRegistrationV1::Refused,
+    )?)
 }
 
 fn compose(path: &str) -> TestResult<Gateway> {
