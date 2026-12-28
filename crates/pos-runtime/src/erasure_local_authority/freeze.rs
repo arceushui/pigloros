@@ -337,7 +337,8 @@ impl LocalErasureAuthorityV1 {
     }
 
     /// The one `gateway-revision` cell of a private-subject-data request
-    /// whose actor holds at least one Preference or `OptionSpec` revision.
+    /// whose actor holds at least one Preference or `OptionSpec` revision or
+    /// export seal.
     fn revision_cells<S>(
         view: &dyn ErasureAuthorityReadViewV1,
         (actor, subject): (EntityId, S),
@@ -353,7 +354,7 @@ impl LocalErasureAuthorityV1 {
         S: FnOnce() -> Result<ErasureReferenceV1, ErasureErrorV1>,
     {
         let count = if private {
-            view.gateway_revision_count(actor)
+            revisions_and_seals(view, actor)
         } else {
             Ok(0)
         };
@@ -749,6 +750,18 @@ impl LocalErasureAuthorityV1 {
                 .ok_or(ErasureErrorV1::Unauthorized)
             })
     }
+}
+
+/// How many revision keys and export seals `actor` holds, erased ones
+/// included.
+fn revisions_and_seals(
+    view: &dyn ErasureAuthorityReadViewV1,
+    actor: EntityId,
+) -> Result<usize, ErasureViewListErrorV1> {
+    view.gateway_revision_count(actor).and_then(|keys| {
+        view.export_seal_count(actor)
+            .map(|seals| keys.saturating_add(seals))
+    })
 }
 
 /// The Key and Backup cells of each key target: a key's `key-registry` and
@@ -1149,7 +1162,7 @@ mod tests {
         let store = ErasureReferenceV1::from_digest([0x04; 32]);
         let subject = ErasureReferenceV1::from_digest([0x08; 32]);
         let cells = |held: usize, private: bool| {
-            let reads = RevisionReadsV1(held);
+            let reads = RevisionReadsV1(held, 0);
             view_over(&reads)
                 .map_err(ShortfallV1::from)
                 .and_then(|view| {
@@ -1181,12 +1194,48 @@ mod tests {
     }
 
     #[test]
+    fn export_seals_alone_give_the_revision_cell() -> TestResult {
+        use crate::erasure_authority_view::revision_reads::{view_over, RevisionReadsV1};
+        let actor = EntityId::from_ulid(ulid::Ulid::from_bytes([1; 16]));
+        let store = ErasureReferenceV1::from_digest([0x04; 32]);
+        let subject = ErasureReferenceV1::from_digest([0x08; 32]);
+        let cells = |keys: usize, seals: usize| {
+            let reads = RevisionReadsV1(keys, seals);
+            view_over(&reads)
+                .map_err(ShortfallV1::from)
+                .and_then(|view| {
+                    LocalErasureAuthorityV1::revision_cells(
+                        &view,
+                        (actor, || Ok(subject)),
+                        true,
+                        store,
+                        target,
+                    )
+                })
+        };
+        let cell = (
+            target(
+                Export,
+                local_erasure_gateway_revisions_target_v1(store, subject)?,
+                NO_COMPONENT,
+            ),
+            Artifact,
+            "gateway-revision",
+        );
+        for (keys, seals) in [(0, 1), (0, 4_096), (4_096, 4_096), (1, 1)] {
+            assert_eq!(cells(keys, seals), Ok(vec![cell.clone()]), "{keys}+{seals}");
+        }
+        assert_eq!(cells(0, 4_097), Err(ShortfallV1::Refused));
+        Ok(())
+    }
+
+    #[test]
     fn the_subject_is_derived_only_for_a_private_actor_with_revisions() {
         use crate::erasure_authority_view::revision_reads::{view_over, RevisionReadsV1};
         let actor = EntityId::from_ulid(ulid::Ulid::from_bytes([1; 16]));
         let failing = || Err(ErasureErrorV1::Unauthorized);
         let cells = |held: usize, private: bool| {
-            let reads = RevisionReadsV1(held);
+            let reads = RevisionReadsV1(held, 0);
             view_over(&reads)
                 .map_err(ShortfallV1::from)
                 .and_then(|view| {

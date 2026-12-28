@@ -49,7 +49,7 @@ pub const ERASURE_RECORD_TAG_MIN_BYTES_V1: usize = 2;
 /// The longest record tag of a retained object, in bytes.
 pub const ERASURE_RECORD_TAG_MAX_BYTES_V1: usize = 8;
 
-/// The largest ELAD1, ELCG1, ELGR1, ELNEG1, ELRP1 or ELXW1 owner-effect record
+/// The largest ELAD1, ELCG1, ELGR2, ELNEG1, ELRP1 or ELXW1 owner-effect record
 /// (ADR-136 §4a, ADR-138 §5).
 pub const LOCAL_OWNER_EFFECT_MAX_BYTES_V1: usize = 1024;
 
@@ -269,7 +269,7 @@ pub enum LocalOwnerEffectV1 {
     Negative(Vec<u8>),
     /// One canonical ELRP1 local-replica purge, committed after the purge.
     ReplicaPurge(Vec<u8>),
-    /// One canonical ELGR1 revision erasure, committed after the subject's
+    /// One canonical ELGR2 revision erasure, committed after the subject's
     /// Gateway revisions were erased.
     GatewayRevisionErasure(Vec<u8>),
     /// One canonical ELXW1 recipient-export withdrawal (ADR-138 §5),
@@ -350,7 +350,7 @@ impl PreparedLocalOwnerEffectV1 {
     ///
     /// The ELO1 `effect_digest` is derived here, never supplied: the new or
     /// existing key tombstone's deletion receipt, or the content address `CA(effect)` of
-    /// the ELAD1, ELCG1, ELGR1, ELNEG1, ELRP1 or ELXW1 record (ADR-136 §4a). A record
+    /// the ELAD1, ELCG1, ELGR2, ELNEG1, ELRP1 or ELXW1 record (ADR-136 §4a). A record
     /// effect must carry its own record tag. An ELNEG1 must be canonical and
     /// carry the binding's command, owner reference and closed error code. An
     /// ELXW1 must be canonical, and its fields are kept for the adapter's
@@ -487,12 +487,12 @@ const fn effect_tag(effect: &LocalOwnerEffectV1) -> &'static str {
     }
 }
 
-/// The tag of the owner record of an ELAD1, ELCG1, ELGR1 or ELRP1 effect.
+/// The tag of the owner record of an ELAD1, ELCG1, ELGR2 or ELRP1 effect.
 const fn owner_record_tag(effect: &LocalOwnerEffectV1) -> &'static str {
     match effect {
         LocalOwnerEffectV1::ArtifactDisposition(_) => "ELAD1",
         LocalOwnerEffectV1::CacheGeneration(_) => "ELCG1",
-        LocalOwnerEffectV1::GatewayRevisionErasure(_) => "ELGR1",
+        LocalOwnerEffectV1::GatewayRevisionErasure(_) => "ELGR2",
         _ => "ELRP1",
     }
 }
@@ -831,8 +831,8 @@ mod tests {
             ),
             (LocalOwnerEffectV1::Negative(elneg1), "ELNEG1", binding),
             (
-                LocalOwnerEffectV1::GatewayRevisionErasure(record("ELGR1", vec![1])?),
-                "ELGR1",
+                LocalOwnerEffectV1::GatewayRevisionErasure(record("ELGR2", vec![1])?),
+                "ELGR2",
                 positive,
             ),
             (

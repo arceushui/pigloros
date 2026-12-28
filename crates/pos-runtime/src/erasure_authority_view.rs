@@ -144,6 +144,14 @@ pub trait ErasureAuthorityReadViewV1: view_sealed::Sealed {
     /// [`pos_core::GATEWAY_REVISION_ERASURE_MAX_V1`], otherwise a read
     /// failure.
     fn gateway_revision_count(&self, actor: EntityId) -> Result<usize, ErasureViewListErrorV1>;
+
+    /// How many export seals `actor` holds, erased ones included.
+    ///
+    /// # Errors
+    /// [`ErasureViewListErrorV1::OverBound`] above
+    /// [`pos_core::EXPORT_SEALS_PER_SUBJECT_MAX_V1`], otherwise a read
+    /// failure.
+    fn export_seal_count(&self, actor: EntityId) -> Result<usize, ErasureViewListErrorV1>;
 }
 
 /// The most rows one bounded view list returns: the ADR-060 V1
@@ -235,6 +243,10 @@ pub(crate) trait ErasureAuthorityStoreReadsV1 {
         &self,
         actor: EntityId,
     ) -> Result<Vec<pos_core::GatewayRevisionKeyV1>, ErasureViewListErrorV1>;
+
+    /// The export seal IDs `actor` holds, at most one more than
+    /// [`pos_core::EXPORT_SEALS_PER_SUBJECT_MAX_V1`].
+    fn export_seal_ids(&self, actor: EntityId) -> Result<Vec<[u8; 16]>, ErasureViewListErrorV1>;
 }
 
 /// The reads of a view handed out of its host command: none.
@@ -296,6 +308,12 @@ impl ErasureAuthorityStoreReadsV1 for DetachedStoreReadsV1 {
         &self,
         _actor: EntityId,
     ) -> Result<Vec<pos_core::GatewayRevisionKeyV1>, ErasureViewListErrorV1> {
+        Err(ErasureViewListErrorV1::Read(
+            ErasureErrorV1::ProvenanceMissing,
+        ))
+    }
+
+    fn export_seal_ids(&self, _actor: EntityId) -> Result<Vec<[u8; 16]>, ErasureViewListErrorV1> {
         Err(ErasureViewListErrorV1::Read(
             ErasureErrorV1::ProvenanceMissing,
         ))
@@ -477,9 +495,18 @@ impl ErasureAuthorityReadViewV1 for HostAuthorityViewV1<'_> {
                 .ok_or(ErasureViewListErrorV1::OverBound)
         })
     }
+
+    fn export_seal_count(&self, actor: EntityId) -> Result<usize, ErasureViewListErrorV1> {
+        self.reads.export_seal_ids(actor).and_then(|seals| {
+            (seals.len() <= pos_core::EXPORT_SEALS_PER_SUBJECT_MAX_V1)
+                .then_some(seals.len())
+                .ok_or(ErasureViewListErrorV1::OverBound)
+        })
+    }
 }
 
-/// Store reads that hold a fixed number of revision keys for every actor.
+/// Store reads that hold a fixed number of revision keys and export seals for
+/// every actor.
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub mod revision_reads {
@@ -489,8 +516,9 @@ pub mod revision_reads {
         GatewayRevisionKindV1,
     };
 
-    /// Reads that answer `.0` revision keys and nothing else.
-    pub struct RevisionReadsV1(pub usize);
+    /// Reads that answer `.0` revision keys, `.1` export seals and nothing
+    /// else.
+    pub struct RevisionReadsV1(pub usize, pub usize);
 
     impl ErasureAuthorityStoreReadsV1 for RevisionReadsV1 {
         fn retained_object(&self, reference: ErasureReferenceV1) -> Option<Vec<u8>> {
@@ -551,6 +579,13 @@ pub mod revision_reads {
                 })
                 .collect())
         }
+
+        fn export_seal_ids(
+            &self,
+            _actor: EntityId,
+        ) -> Result<Vec<[u8; 16]>, ErasureViewListErrorV1> {
+            Ok(vec![[1; 16]; self.1])
+        }
     }
 
     /// An empty-snapshot view over `reads`.
@@ -585,12 +620,28 @@ mod tests {
     ) -> Result<(), ErasureErrorV1> {
         let actor = EntityId::from_ulid(ulid::Ulid::from_bytes([1; 16]));
         for held in [0, 1, pos_core::GATEWAY_REVISION_ERASURE_MAX_V1] {
-            let reads = RevisionReadsV1(held);
+            let reads = RevisionReadsV1(held, 0);
             assert_eq!(view_over(&reads)?.gateway_revision_count(actor), Ok(held));
         }
-        let reads = RevisionReadsV1(pos_core::GATEWAY_REVISION_ERASURE_MAX_V1 + 1);
+        let reads = RevisionReadsV1(pos_core::GATEWAY_REVISION_ERASURE_MAX_V1 + 1, 0);
         assert_eq!(
             view_over(&reads)?.gateway_revision_count(actor),
+            Err(ErasureViewListErrorV1::OverBound)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_seal_count_is_exact_up_to_the_bound_and_over_bound_above_it(
+    ) -> Result<(), ErasureErrorV1> {
+        let actor = EntityId::from_ulid(ulid::Ulid::from_bytes([1; 16]));
+        for held in [0, 1, pos_core::EXPORT_SEALS_PER_SUBJECT_MAX_V1] {
+            let reads = RevisionReadsV1(0, held);
+            assert_eq!(view_over(&reads)?.export_seal_count(actor), Ok(held));
+        }
+        let reads = RevisionReadsV1(0, pos_core::EXPORT_SEALS_PER_SUBJECT_MAX_V1 + 1);
+        assert_eq!(
+            view_over(&reads)?.export_seal_count(actor),
             Err(ErasureViewListErrorV1::OverBound)
         );
         Ok(())
@@ -600,6 +651,12 @@ mod tests {
     fn a_detached_view_reads_nothing() {
         let actor = EntityId::from_ulid(ulid::Ulid::from_bytes([1; 16]));
         let timeline = TimelineId::from_ulid(ulid::Ulid::from_bytes([2; 16]));
+        assert!(matches!(
+            DETACHED.export_seal_ids(actor),
+            Err(ErasureViewListErrorV1::Read(
+                ErasureErrorV1::ProvenanceMissing
+            ))
+        ));
         assert!(matches!(
             DETACHED.gateway_revision_keys(actor),
             Err(ErasureViewListErrorV1::Read(

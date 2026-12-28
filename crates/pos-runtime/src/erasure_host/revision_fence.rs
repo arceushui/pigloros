@@ -1,23 +1,24 @@
-//! The host's port to Gateway revisions.
+//! The host's port to Gateway revisions and export seals.
 //!
-//! A revision commit of a subject is refused while one of the subject's
-//! erasure requests holds it at or past its access freeze. The fence is
-//! derived from the installed inventory on every commit and stores nothing.
+//! A revision or seal commit of a subject is refused while one of the
+//! subject's erasure requests holds it at or past its access freeze. The fence
+//! is derived from the installed inventory on every commit and stores nothing.
 //!
-//! A store keeps each revision's content encrypted under its subject's person
-//! key. This port encrypts a new revision's content and opens a stored row. A
-//! row whose key is not active reads as erased here and only here: the store
-//! still holds the row, so an erasure deletes it.
+//! A store keeps the content of each revision and seal encrypted under its
+//! subject's person key. This port encrypts new content and opens a stored
+//! row. A row whose key is not active reads as erased here and only here: the
+//! store still holds the row, so an erasure deletes its content.
 
 use std::cell::Cell;
 
 use pos_core::{
-    EntityId, ErasureErrorV1, ErasureLifecycleV1, GatewayRevisionCommitV1, GatewayRevisionDraftV1,
-    GatewayRevisionErasurePermitV1, GatewayRevisionErrorV1, GatewayRevisionKeyV1,
-    GatewayRevisionPortV1, GatewayRevisionRecordV1, GatewayRevisionStateV1,
-    GatewayRevisionTombstoneV1, KeyIdentityV1, KeyRoleV1, OwnerIdV1, ResidentHolderV1,
-    ResidentKeyAssignmentV1, ResidentKeyFilePortV1, ResidentKeyStateV1, ResidentPersonRowErrorV1,
-    ResidentPersonRowKeyV1,
+    EntityId, ErasedSubjectContentV1, ErasureErrorV1, ErasureLifecycleV1, ExportSealDraftV1,
+    ExportSealErasurePermitV1, ExportSealErrorV1, ExportSealPortV1, ExportSealStateV1,
+    GatewayRevisionCommitV1, GatewayRevisionDraftV1, GatewayRevisionErasurePermitV1,
+    GatewayRevisionErrorV1, GatewayRevisionKeyV1, GatewayRevisionPortV1, GatewayRevisionRecordV1,
+    GatewayRevisionStateV1, GatewayRevisionTombstoneV1, KeyIdentityV1, KeyRoleV1, OwnerIdV1,
+    PersonRowKeyV1, ResidentHolderV1, ResidentKeyAssignmentV1, ResidentKeyFilePortV1,
+    ResidentKeyStateV1, ResidentPersonRowErrorV1, ResidentPersonRowKeyV1, MAX_EXPORT_SEAL_BYTES,
 };
 use pos_crypto::person_record::PersonRowV1;
 use pos_crypto::subject_key::subject_owner_id;
@@ -30,7 +31,7 @@ use crate::erasure_authority_view::ErasureAuthorityReadViewV1;
 /// that is not active.
 type LookedUpKeyV1 = ((EntityId, u64), Option<[u8; 16]>);
 
-/// The revision port of one sender.
+/// The revision and export seal port of one sender.
 ///
 /// Every call is the owned store's, with the content encrypted and opened on
 /// the way, and a commit first asks the Local erasure authority whether the
@@ -85,6 +86,10 @@ impl<'sender, 'host> FencedRevisionPortV1<'sender, 'host> {
         self.sender.host.store.host_store()
     }
 
+    fn seals(&mut self) -> &mut dyn ExportSealPortV1 {
+        self.sender.host.store.host_store()
+    }
+
     fn key_file(&self) -> Result<&dyn ResidentKeyFilePortV1, GatewayRevisionErrorV1> {
         self.sender
             .host
@@ -119,25 +124,51 @@ impl<'sender, 'host> FencedRevisionPortV1<'sender, 'host> {
             })
     }
 
+    /// `content` as the row that `named` names, encrypted under `person`'s
+    /// active person key. A host without a key file has no key that it can
+    /// write with.
+    fn sealed_row(
+        &mut self,
+        person: EntityId,
+        named: PersonRowKeyV1,
+        content: &[u8],
+    ) -> Result<Vec<u8>, GatewayRevisionErrorV1> {
+        let (key_id, epoch) = self.writing_key(person)?;
+        let row = ResidentPersonRowKeyV1 {
+            key_id,
+            person,
+            epoch,
+            revision: named,
+        };
+        self.key_file()
+            .or(Err(GatewayRevisionErrorV1::PersonKeyNotActive))?
+            .seal_person_row(&row, content)
+            .map_err(row_failure)
+    }
+
     /// `draft` with its content encrypted under its subject's active person
-    /// key. A host without a key file has no key that it can write with.
+    /// key.
     fn sealed(
         &mut self,
         draft: GatewayRevisionDraftV1,
     ) -> Result<GatewayRevisionDraftV1, GatewayRevisionErrorV1> {
-        let (key_id, epoch) = self.writing_key(draft.subject())?;
-        let row = ResidentPersonRowKeyV1 {
-            key_id,
-            person: draft.subject(),
-            epoch,
-            revision: draft.key().into(),
-        };
-        let sealed = self
-            .key_file()
-            .or(Err(GatewayRevisionErrorV1::PersonKeyNotActive))?
-            .seal_person_row(&row, draft.content())
-            .map_err(row_failure)?;
-        draft.with_content(sealed)
+        self.sealed_row(draft.subject(), draft.key().into(), draft.content())
+            .and_then(|sealed| draft.with_content(sealed))
+    }
+
+    /// `draft` with its content encrypted under its subject's active person
+    /// key, refused when it is too large to be encrypted into a seal row.
+    fn sealed_seal(
+        &mut self,
+        draft: ExportSealDraftV1,
+    ) -> Result<ExportSealDraftV1, ExportSealErrorV1> {
+        if draft.content().len() > MAX_EXPORT_SEAL_BYTES {
+            return Err(ExportSealErrorV1::InvalidRecord);
+        }
+        let named = PersonRowKeyV1::ExportSeal(draft.seal_id());
+        self.sealed_row(draft.subject(), named, draft.content())
+            .map_err(ExportSealErrorV1::from)
+            .and_then(|sealed| draft.with_content(sealed))
     }
 
     /// The key id of `person`'s key of `epoch`, none once it is not active.
@@ -197,33 +228,61 @@ impl<'sender, 'host> FencedRevisionPortV1<'sender, 'host> {
         record: GatewayRevisionRecordV1,
     ) -> Result<GatewayRevisionStateV1, GatewayRevisionErrorV1> {
         let tombstone = *record.tombstone();
-        self.reading_key(&record).and_then(|key| {
-            key.map_or_else(
-                || Ok(GatewayRevisionStateV1::Erased(tombstone)),
-                |key| {
-                    self.key_file()
-                        .and_then(|file| {
-                            file.open_person_row(&key, record.content())
-                                .map_err(row_failure)
-                        })
-                        .map(|content| {
-                            GatewayRevisionStateV1::Present(record.with_content(content))
-                        })
-                },
-            )
+        let named = tombstone.key().into();
+        self.opened_row(tombstone.subject(), named, record.content())
+            .map(|content| {
+                content.map_or_else(
+                    || GatewayRevisionStateV1::Erased(tombstone),
+                    |content| GatewayRevisionStateV1::Present(record.with_content(content)),
+                )
+            })
+    }
+
+    /// The seal of `person` as it reads: its row opened under its key, and
+    /// erased once that key is not active.
+    fn opened_seal(
+        &self,
+        person: EntityId,
+        seal_id: [u8; 16],
+        state: ExportSealStateV1,
+    ) -> Result<ExportSealStateV1, ExportSealErrorV1> {
+        match state {
+            ExportSealStateV1::Present(row) => self
+                .opened_row(person, PersonRowKeyV1::ExportSeal(seal_id), &row)
+                .map(|content| {
+                    content.map_or(ExportSealStateV1::Erased, ExportSealStateV1::Present)
+                })
+                .map_err(ExportSealErrorV1::from),
+            ExportSealStateV1::Erased => Ok(ExportSealStateV1::Erased),
+        }
+    }
+
+    /// The content of the stored row `sealed` that `named` names, none once
+    /// the key of its epoch is not active.
+    fn opened_row(
+        &self,
+        person: EntityId,
+        named: PersonRowKeyV1,
+        sealed: &[u8],
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, GatewayRevisionErrorV1> {
+        self.reading_key(person, named, sealed).and_then(|key| {
+            key.map(|key| {
+                self.key_file()
+                    .and_then(|file| file.open_person_row(&key, sealed).map_err(row_failure))
+            })
+            .transpose()
         })
     }
 
-    /// The key that opens the stored row of `record`, none once that key is
-    /// not active.
+    /// The key that opens the stored row `sealed`, none once that key is not
+    /// active.
     fn reading_key(
         &self,
-        record: &GatewayRevisionRecordV1,
+        person: EntityId,
+        named: PersonRowKeyV1,
+        sealed: &[u8],
     ) -> Result<Option<ResidentPersonRowKeyV1>, GatewayRevisionErrorV1> {
-        let tombstone = record.tombstone();
-        let person = tombstone.subject();
-        let revision = tombstone.key();
-        PersonRowV1::from_bytes(record.content())
+        PersonRowV1::from_bytes(sealed)
             .or(Err(GatewayRevisionErrorV1::InvalidRecord))
             .and_then(|row| {
                 let epoch = row.epoch();
@@ -232,7 +291,7 @@ impl<'sender, 'host> FencedRevisionPortV1<'sender, 'host> {
                         key_id,
                         person,
                         epoch,
-                        revision: revision.into(),
+                        revision: named,
                     })
                 })
             })
@@ -391,5 +450,52 @@ impl GatewayRevisionPortV1 for FencedRevisionPortV1<'_, '_> {
         permits: Vec<GatewayRevisionErasurePermitV1>,
     ) -> Result<Vec<Option<GatewayRevisionTombstoneV1>>, GatewayRevisionErrorV1> {
         self.store().erase_gateway_revisions(permits)
+    }
+}
+
+/// A seal commit is fenced as a revision commit is.
+impl ExportSealPortV1 for FencedRevisionPortV1<'_, '_> {
+    fn commit_export_seal(&mut self, draft: ExportSealDraftV1) -> Result<(), ExportSealErrorV1> {
+        self.refuse_when_fenced(draft.subject())
+            .map_err(ExportSealErrorV1::from)
+            .and_then(|()| self.sealed_seal(draft))
+            .and_then(|draft| self.seals().commit_export_seal(draft))
+    }
+
+    fn load_export_seal_of(
+        &self,
+        seal_id: [u8; 16],
+        subject: EntityId,
+    ) -> Result<Option<ExportSealStateV1>, ExportSealErrorV1> {
+        self.sender
+            .host
+            .store
+            .host_store_ref()
+            .load_export_seal_of(seal_id, subject)
+            .and_then(|state| {
+                state
+                    .map(|state| self.opened_seal(subject, seal_id, state))
+                    .transpose()
+            })
+    }
+
+    fn export_seals_of_subject(
+        &self,
+        subject: EntityId,
+        maximum: usize,
+    ) -> Result<Vec<[u8; 16]>, ExportSealErrorV1> {
+        self.sender
+            .host
+            .store
+            .host_store_ref()
+            .export_seals_of_subject(subject, maximum)
+    }
+
+    fn erase_subject_content(
+        &mut self,
+        revisions: Vec<GatewayRevisionErasurePermitV1>,
+        seals: Vec<ExportSealErasurePermitV1>,
+    ) -> Result<ErasedSubjectContentV1, ExportSealErrorV1> {
+        self.seals().erase_subject_content(revisions, seals)
     }
 }

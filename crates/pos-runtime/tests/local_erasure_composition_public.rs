@@ -3222,6 +3222,16 @@ fn store_revision(store: &LocalStore, subject: EntityId, revision: i64) -> TestR
     Ok(())
 }
 
+/// Store the export seal `number` of `subject` by row, as a Gateway export
+/// leaves it.
+fn store_seal(store: &LocalStore, subject: EntityId, number: u8) -> TestResult {
+    rusqlite::Connection::open(&store.path)?.execute(
+        "INSERT INTO gateway_export_seals (seal_id, subject, content) VALUES (?1, ?2, x'00')",
+        rusqlite::params![[number; 16], subject.inner().to_bytes()],
+    )?;
+    Ok(())
+}
+
 /// The `gateway-revision` cell of the actor's one revision target.
 fn revision_cell() -> TestResult<Cell> {
     let subject = local_erasure_subject_v1(principal_ref()?, actor())?;
@@ -3244,6 +3254,32 @@ fn a_private_freeze_has_one_revision_target_when_the_actor_holds_revisions() -> 
     let owned = OwnedStore::new()?;
     store_revision(&owned.store, actor(), 1)?;
     store_revision(&owned.store, other_actor(), 1)?;
+    let (host, signed) = signed_freeze(
+        &owned.store,
+        1,
+        ErasureScopeV1::PrivateSubjectData,
+        |_| Ok(()),
+        refused_signatures,
+    )?;
+    let mut cells = store_cells()?;
+    cells.push(payload_cell(owned.owned)?);
+    cells.extend(subject_key_cells()?);
+    cells.push(revision_cell()?);
+    assert_committed_freeze(
+        &owned.store,
+        host,
+        request_of(1)?,
+        vec![owned.owned],
+        &cells,
+        &signed,
+    )
+}
+
+#[test]
+fn a_private_freeze_has_the_revision_target_when_the_actor_holds_only_a_seal() -> TestResult {
+    let owned = OwnedStore::new()?;
+    store_seal(&owned.store, actor(), 1)?;
+    store_seal(&owned.store, other_actor(), 2)?;
     let (host, signed) = signed_freeze(
         &owned.store,
         1,
@@ -6491,11 +6527,22 @@ impl Attempted {
                     actor(),
                     4_096,
                 )?;
+                let seals = pos_core::ExportSealPortV1::export_seals_of_subject(
+                    &self.store.sqlite()?,
+                    actor(),
+                    4_096,
+                )?;
                 let record = pos_core::LocalErasureGatewayRevisionsV1 {
                     request: self.request,
                     subject: local_erasure_subject_v1(principal_ref()?, actor())?,
                     key_count: keys.len() as u64,
-                    keys_digest: pos_core::local_erasure_gateway_revision_keys_v1(&keys)?,
+                    keys_digest: (!keys.is_empty())
+                        .then(|| pos_core::local_erasure_gateway_revision_keys_v1(&keys))
+                        .transpose()?,
+                    seal_count: seals.len() as u64,
+                    seals_digest: (!seals.is_empty())
+                        .then(|| pos_core::local_erasure_export_seals_v1(&seals))
+                        .transpose()?,
                 };
                 assert_eq!(elo1.effect_digest, record.reference()?);
                 assert_eq!(self.store.effect(&elo1)?, record.to_canonical_cbor()?);
@@ -6691,6 +6738,92 @@ fn the_gateway_revision_owner_erases_the_subjects_revisions_before_the_cache_sig
     Ok(())
 }
 
+/// The export seals of the fixture actor (two) and another actor (one), with
+/// `revisions` revisions of the fixture actor, and the store frozen for the
+/// actor with the revision cell.
+fn seals_attempted(revisions: i64) -> TestResult<Attempted> {
+    let owned = OwnedStore::new()?;
+    for revision in 1..=revisions {
+        store_revision(&owned.store, actor(), revision)?;
+    }
+    store_seal(&owned.store, actor(), 1)?;
+    store_seal(&owned.store, actor(), 2)?;
+    store_seal(&owned.store, other_actor(), 3)?;
+    executor_attempted(owned, vec![revision_cell()?])
+}
+
+/// How many seals of `subject` still hold content.
+fn seals_with_content(store: &LocalStore, subject: EntityId) -> TestResult<i64> {
+    Ok(rusqlite::Connection::open(&store.path)?.query_row(
+        "SELECT count(*) FROM gateway_export_seals
+         WHERE subject = ?1 AND content IS NOT NULL",
+        [subject.inner().to_bytes()],
+        |row| row.get(0),
+    )?)
+}
+
+#[test]
+fn the_gateway_revision_owner_erases_seals_with_and_without_revisions() -> TestResult {
+    for revisions in [0, 2] {
+        let attempted = seals_attempted(revisions)?;
+        let request = attempted.request;
+        let mut host = attempted.dispatched()?;
+        let command = revision_command(&mut host, request)?;
+        let erased = executor().execute(&command, &mut host).map_err(fail)?;
+        assert_eq!(erased.error(), None);
+        attempted.assert_effect(&erased)?;
+        assert_eq!(seals_with_content(&attempted.store, actor())?, 0);
+        assert_eq!(seals_with_content(&attempted.store, other_actor())?, 1);
+        // A replay derives the same ELGR2 from the rows that stayed.
+        assert_eq!(
+            executor().execute(&command, &mut host).map_err(fail)?,
+            erased
+        );
+        let signer = signer_of(erasure_signer(), 1);
+        let sign = |host: &mut ErasureExecutionHostV1| {
+            signer.sign(
+                host,
+                LocalErasureSigningRequestV1::OwnerResult {
+                    owner_result: erased.owner_result(),
+                },
+            )
+        };
+        assert!(sign(&mut attempted.host()?).is_ok());
+        // One seal holds content again.
+        rusqlite::Connection::open(&attempted.store.path)?.execute(
+            "UPDATE gateway_export_seals SET content = x'00' WHERE seal_id = ?1",
+            [[2_u8; 16]],
+        )?;
+        assert_eq!(
+            sign(&mut attempted.host()?),
+            Err(ErasureHostErrorV1::AuthorizationDenied)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_subject_with_more_seals_than_the_bound_is_a_permanent_negative() -> TestResult {
+    let attempted = seals_attempted(2)?;
+    let request = attempted.request;
+    let mut host = attempted.dispatched()?;
+    let command = revision_command(&mut host, request)?;
+    rusqlite::Connection::open(&attempted.store.path)?.execute(
+        "INSERT INTO gateway_export_seals (seal_id, subject, content)
+         WITH RECURSIVE n(i) AS (SELECT 1000 UNION ALL SELECT i + 1 FROM n WHERE i < 5094)
+         SELECT CAST(printf('%016d', i) AS BLOB), ?1, x'00' FROM n",
+        [actor().inner().to_bytes()],
+    )?;
+    let result = executor().execute(&command, &mut host).map_err(fail)?;
+    assert_eq!(result.error(), Some(ErasureErrorV1::ArtifactDeletionFailed));
+    // Nothing was erased.
+    assert_eq!(seals_with_content(&attempted.store, actor())?, 4_097);
+    assert!(revision_states(&attempted.store, actor())?
+        .iter()
+        .all(|state| matches!(state, pos_core::GatewayRevisionStateV1::Present(_))));
+    Ok(())
+}
+
 #[test]
 fn the_cache_signal_waits_for_the_revision_erasure() -> TestResult {
     let attempted = revisions_attempted()?;
@@ -6742,6 +6875,12 @@ fn a_revision_store_that_cannot_answer_commits_no_owner_result() -> TestResult {
     let request = attempted.request;
     let mut host = attempted.dispatched()?;
     let command = revision_command(&mut host, request)?;
+    rusqlite::Connection::open(&attempted.store.path)?
+        .execute("DROP TABLE gateway_export_seals", [])?;
+    assert_eq!(
+        executor().execute(&command, &mut host),
+        Err(ErasureErrorV1::ProvenanceMissing)
+    );
     rusqlite::Connection::open(&attempted.store.path)?
         .execute("DROP TABLE gateway_revisions", [])?;
     for _ in 0..2 {
@@ -9985,7 +10124,23 @@ fn assert_revision_fence(
     host.assign_test_person_key(other_actor())?;
     assert_eq!(commit_revision(host, actor(), 2 * round + 1)?, actor_result);
     assert_eq!(commit_revision(host, other_actor(), 2 * round + 2)?, Ok(()));
+    let seal_result = actor_result.map_err(pos_core::ExportSealErrorV1::from);
+    assert_eq!(commit_seal(host, actor(), 2 * round + 1)?, seal_result);
+    assert_eq!(commit_seal(host, other_actor(), 2 * round + 2)?, Ok(()));
     Ok(())
+}
+
+/// Commit a seal of `subject` through the host's seal port, under an ID that
+/// `salt` makes distinct.
+fn commit_seal(
+    host: &mut ErasureExecutionHostV1,
+    subject: EntityId,
+    salt: u8,
+) -> TestResult<Result<(), pos_core::ExportSealErrorV1>> {
+    let draft = pos_core::ExportSealDraftV1::try_new([salt; 16], subject, vec![6])?;
+    Ok(host
+        .command_sender()?
+        .with_export_seals(|port| port.commit_export_seal(draft))?)
 }
 
 /// A prepared attempt of the actor's request under the full bundle.

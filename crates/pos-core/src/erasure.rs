@@ -4168,7 +4168,7 @@ pub use local_records::{
     counterfactual_requests_timeline, decision_previews_timeline, fixed_host_timelines,
     local_erasure_body_digest_v1, local_erasure_bundle_signing_message_v1,
     local_erasure_coordinator_v1, local_erasure_executor_version_v1,
-    local_erasure_export_recipient_v1, local_erasure_fork_admission_v1,
+    local_erasure_export_recipient_v1, local_erasure_export_seals_v1, local_erasure_fork_admission_v1,
     local_erasure_fork_scope_v1, local_erasure_gateway_revision_keys_v1,
     local_erasure_gateway_revisions_target_v1, local_erasure_host_timeline_v1, local_erasure_id_v1,
     local_erasure_key_digest_v1, local_erasure_owner_ref_v1,
