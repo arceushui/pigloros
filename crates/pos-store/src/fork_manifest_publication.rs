@@ -336,7 +336,8 @@ impl From<CoreError> for PublicationSourceErrorV1 {
 impl From<ForkEventAuthorityErrorV1> for PublicationSourceErrorV1 {
     fn from(error: ForkEventAuthorityErrorV1) -> Self {
         match error {
-            ForkEventAuthorityErrorV1::StorageIndeterminate => Self::Storage,
+            ForkEventAuthorityErrorV1::StorageIndeterminate
+            | ForkEventAuthorityErrorV1::Unavailable => Self::Storage,
             _ => Self::Invalid,
         }
     }

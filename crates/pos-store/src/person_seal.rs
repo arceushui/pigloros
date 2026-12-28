@@ -126,6 +126,23 @@ impl PersonSealerV1 {
         SqliteStore::person_key_at_on(conn, timeline).and_then(|at| self.sqlite_row_key(conn, at))
     }
 
+    /// The key of a stored row of `timeline` whose key columns name `at`.
+    ///
+    /// # Errors
+    /// Returns [`CoreError`] unless `at` is the key that rows of the Timeline
+    /// are written under, or if that key can't be used.
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn sqlite_stored_key(
+        &self,
+        conn: &Connection,
+        timeline: TimelineId,
+        at: Option<PersonKeyAtV1>,
+    ) -> Result<PersonStoreKeyV1, CoreError> {
+        SqliteStore::person_key_at_on(conn, timeline)
+            .and_then(|noted| ensure_noted_key(noted, at))
+            .and_then(|()| self.sqlite_row_key(conn, at))
+    }
+
     /// The key that a stored row names, none for a row that names none.
     ///
     /// # Errors
@@ -231,6 +248,18 @@ impl PersonSealerV1 {
             })
             .map_err(person_seal_error)
     }
+}
+
+/// Refuse a stored row that doesn't name the key noted for its Timeline,
+/// also one that names none.
+#[cfg(feature = "sqlite")]
+pub(crate) fn ensure_noted_key(
+    noted: Option<PersonKeyAtV1>,
+    at: Option<PersonKeyAtV1>,
+) -> Result<(), CoreError> {
+    (noted == at).then_some(()).ok_or_else(|| {
+        CoreError::Storage("a stored row does not name its Timeline's key".to_owned())
+    })
 }
 
 /// What a caller of a store gets for a key that did not seal or open.

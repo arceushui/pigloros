@@ -2332,11 +2332,13 @@ fn fold_head_of(
         table: FOLD_HEADS_TABLE_NAME,
         row_key: &row_key,
     };
-    let head = read.row_key(&(person, epoch)).and_then(|key| {
-        open_values::<1>(&key, &record, &sealed)
-            .and_then(|[digest]| stored_hash(digest))
-            .map_err(factual_fault)
-    });
+    let head = read
+        .row_key(segment.set.owner, &(person, epoch))
+        .and_then(|key| {
+            open_values::<1>(&key, &record, &sealed)
+                .and_then(|[digest]| stored_hash(digest))
+                .map_err(factual_fault)
+        });
     stored_seq(scanned).and_then(|through| head.map(|found| (through, found)))
 }
 
@@ -2391,7 +2393,7 @@ fn fold_entry(
     let (local, event_type, stored, person, epoch) = row;
     let columns: KeyColumnsV1 = (person, epoch);
     let payload_hash = stored_seq(local).and_then(|at| {
-        read.row_key(&columns)
+        read.row_key(timeline, &columns)
             .and_then(|key| key.open_event_hash(timeline, at, &stored))
     });
     let seq = stored_seq(prefix.saturating_add(local));

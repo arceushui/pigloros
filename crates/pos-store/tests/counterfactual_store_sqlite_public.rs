@@ -1947,6 +1947,89 @@ fn a_recreated_fork_id_resumes_at_the_floor_and_never_decreases() {
     );
 }
 
+/// A Fork of an owned Timeline with the default command committed, or of a
+/// Timeline of nobody.
+fn committed_fixture(owner: Option<EntityId>) -> Fixture {
+    let directory = ok(tempdir());
+    let path = directory.path().join("counterfactual.db");
+    let mut store = open(&path);
+    let mut meta = TimelineMeta::root("factual");
+    meta.owner = owner;
+    let root = ok(store.create_timeline_with_meta(meta)).id();
+    ok(store.append(root, &[draft(1), draft(2)]));
+    let fork = ok(store.fork(root, Seq::from_u64(2), "counterfactual")).id();
+    ok(store.publish_counterfactual_facts(fork, facts()));
+    commit_default(&mut store, fork);
+    Fixture {
+        _directory: directory,
+        path,
+        root,
+        fork,
+    }
+}
+
+/// A row of an owned Fork that names another key, or none, is refused, also
+/// when it holds the clear record of an unowned Fork.
+#[test]
+fn a_row_of_an_owned_fork_that_does_not_name_its_key_is_refused() {
+    let digest = |fork| Spec::new(fork).command().frontier().digest();
+    for (table, trigger) in [
+        (
+            "counterfactual_forks",
+            "counterfactual_forks_generation_monotonic",
+        ),
+        (
+            "counterfactual_generations",
+            "counterfactual_generations_immutable",
+        ),
+        (
+            "counterfactual_artifacts",
+            "counterfactual_artifacts_immutable",
+        ),
+    ] {
+        let clear = committed_fixture(None);
+        let record: Vec<u8> = ok(rusqlite::Connection::open(&clear.path).and_then(|conn| {
+            let select = format!("SELECT sealed FROM {table} LIMIT 1");
+            conn.query_row(&select, [], |row| row.get(0))
+        }));
+        let other = EntityId::new().to_string();
+        for change in [
+            "sealed = ?1, key_person = NULL, key_epoch = NULL".to_owned(),
+            format!("key_person = '{other}'"),
+            "key_epoch = 2".to_owned(),
+        ] {
+            let owned = committed_fixture(Some(EntityId::new()));
+            let fork = owned.fork;
+            let conn = ok(rusqlite::Connection::open(&owned.path));
+            ok(conn.execute_batch(&format!(
+                "PRAGMA ignore_check_constraints = ON; DROP TRIGGER {trigger};"
+            )));
+            let update = format!("UPDATE {table} SET {change}");
+            if change.contains("?1") {
+                ok(conn.execute(&update, [&record]));
+            } else {
+                ok(conn.execute(&update, []));
+            }
+            drop(conn);
+            let reopened = open(&owned.path);
+            let refused = match table {
+                "counterfactual_forks" => reopened.current_counterfactual_basis(fork).map(drop),
+                "counterfactual_generations" => {
+                    reopened.committed_generation_receipt(at(fork, 1)).map(drop)
+                }
+                _ => reopened
+                    .read_generation_artifact(at(fork, 1), digest(fork))
+                    .map(drop),
+            };
+            assert_eq!(
+                refused,
+                Err(StoreError::StorageFailure),
+                "{table}: {change}"
+            );
+        }
+    }
+}
+
 /// Direct deletes that no purge marker authorizes.
 const UNMARKED_DELETES: [&str; 5] = [
     "DELETE FROM counterfactual_forks",

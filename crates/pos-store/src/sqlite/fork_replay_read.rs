@@ -60,9 +60,9 @@ impl SqliteStore {
                 let key = timeline.to_string();
                 let mut next = first - prefix;
                 let end = last - prefix;
-                let sealed = Self::person_key_at_on(&self.conn, *timeline)
-                    .map_err(|_| Error::Read(ReadError::CorruptAuthority))?
-                    .is_some();
+                // Only an unowned or host Timeline is clear. A note that can't
+                // be read is reported when the rows are opened.
+                let sealed = !matches!(Self::person_key_at_on(&self.conn, *timeline), Ok(None));
                 let before = events.len();
                 while next <= end {
                     let (lengths, next_total) = self.probe_replay_event(

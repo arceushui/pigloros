@@ -579,7 +579,7 @@ pub(super) fn classified_event_with_context<'event>(
                         // under the key that the row names.
                         let child = input.child_timeline_id;
                         super::SqliteStore::event_row_key_on(conn, child, event.0.seq)
-                            .and_then(|at| sealer.sqlite_row_key(conn, at))
+                            .and_then(|at| sealer.sqlite_stored_key(conn, child, at))
                             .and_then(|key| key.open_stored(hasher, child, event.0))
                             .map(|()| event)
                             .map_err(|_| Error::CorruptAuthority)

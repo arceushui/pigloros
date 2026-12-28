@@ -105,9 +105,9 @@ use crate::fork_delivery_journal::{
     ForkDeliveryStartupOutcomeV1, ForkDeliveryStateV1, ForkDeliveryTupleV1,
 };
 use crate::fork_event_authority::{
-    classified_event_matches_operation, fork_append_request, permitted_fork_admission,
-    preflight_classifier_sources, recover_classified_operation, AuthorityValidatorV1,
-    ValidatedAdmissionV1, ValidatedOriginV1,
+    classified_event_matches_operation, fork_append_request, history_key_error,
+    permitted_fork_admission, preflight_classifier_sources, recover_classified_operation,
+    AuthorityValidatorV1, ValidatedAdmissionV1, ValidatedOriginV1,
 };
 use crate::fork_manifest_publication::{
     authorize_publication, publication_parent_head, publication_sources,
@@ -3159,6 +3159,10 @@ impl ForkEventProvenanceAuthorityPortV1 for MemoryStore {
         )>,
         ForkEventAuthorityErrorV1,
     > {
+        self.require_history_keys(child_timeline_id)
+            .err()
+            .and_then(|error| history_key_error(&error))
+            .map_or(Ok(()), Err)?;
         self.read_fork_event_suffix_as(
             child_timeline_id,
             from_logical_seq,
@@ -5265,12 +5269,7 @@ impl GeoLocationReplayVerifier for MemoryStore {
         let Some(mut event) = event.cloned() else {
             return validation_failure();
         };
-        if self
-            .open_events(evidence.timeline(), std::slice::from_mut(&mut event))
-            .is_err()
-        {
-            return validation_failure();
-        }
+        self.open_events(evidence.timeline(), std::slice::from_mut(&mut event))?;
         if event.seq != evidence.event_seq()
             || event.event_type.as_str() != GEOGRAPHIC_EVENT_TYPE
             || event.schema_version != pos_core::SchemaVersion::V1
@@ -5590,12 +5589,7 @@ impl GeographicReplayVerifier for MemoryStore {
         else {
             return fail();
         };
-        if self
-            .open_events(evidence.timeline(), std::slice::from_mut(&mut event))
-            .is_err()
-        {
-            return fail();
-        }
+        self.open_events(evidence.timeline(), std::slice::from_mut(&mut event))?;
         if event.seq != evidence.event_seq()
             || event.event_type.as_str() != pos_core::GEOGRAPHIC_CELL_EVENT_TYPE
             || event.schema_version != pos_core::SchemaVersion::V1
@@ -10055,6 +10049,14 @@ mod tests {
         );
         assert!(store.verify_geo_cell_event(evidence.clone()).is_ok());
 
+        // A key that can't be used is reported as that, not as bad evidence.
+        let served = store.person_keys.take();
+        assert!(matches!(
+            store.verify_geo_cell_event(evidence.clone()),
+            Err(CoreError::Storage(text)) if text == "there is no person key service"
+        ));
+        store.person_keys = served;
+
         let consent_key = (
             request.fence().draft().consent_record_id().clone(),
             request.fence().draft().consent_revision(),
@@ -10599,6 +10601,15 @@ mod tests {
                 fixture.evidence(fixture.event_hash, fixture.snapshot_hash)
             )
             .is_ok());
+        // A key that can't be used is reported as that, not as bad evidence.
+        let served = fixture.store.person_keys.take();
+        assert!(matches!(
+            fixture.store.verify_v1_event_snapshot_link(
+                fixture.evidence(fixture.event_hash, fixture.snapshot_hash)
+            ),
+            Err(CoreError::Storage(text)) if text == "there is no person key service"
+        ));
+        fixture.store.person_keys = served;
         assert_replay_validation(fixture.store.verify_v1_event_snapshot_link(
             fixture.evidence(fixture.event_hash, Hash::from_bytes([0; 32])),
         ));

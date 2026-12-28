@@ -918,7 +918,7 @@ fn open_fork_state(
         table: FORKS_TABLE_NAME,
         row_key: &row_key,
     };
-    stored_row_key(sealer, conn, &(person, epoch)).map(|key| {
+    stored_row_key(sealer, conn, fork, &(person, epoch)).map(|key| {
         open_values::<2>(&key, &record, &stored).and_then(|[plan, graph]| {
             let numbers = [generation, trust, revocation, erasure];
             decode_fork_state(numbers, plan, graph)
@@ -991,7 +991,7 @@ fn open_artifact_state(
                     table: ARTIFACTS_TABLE_NAME,
                     row_key: &row_key,
                 };
-                stored_row_key(sealer, conn, &(person, epoch))
+                stored_row_key(sealer, conn, fork, &(person, epoch))
                     .map(|key| open_values::<1>(&key, &record, &stored).map(|[bytes]| Some(bytes)))
             });
     then_staged(bytes, |bytes| {
@@ -1047,7 +1047,7 @@ fn open_generation_record(
         table: GENERATIONS_TABLE_NAME,
         row_key: &row_key,
     };
-    stored_row_key(sealer, conn, &(person, epoch)).map(|key| {
+    stored_row_key(sealer, conn, at.fork, &(person, epoch)).map(|key| {
         open_values::<7>(&key, &record, &stored).and_then(|values| {
             let [frontier, _, invalidation, _, plan, graph, observation] = values;
             let columns = (

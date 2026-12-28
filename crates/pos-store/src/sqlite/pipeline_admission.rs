@@ -238,7 +238,7 @@ impl RetainedPipelineReceiptV1 {
             row_key: &row_key,
         };
         let corrupt = || CoreError::Storage("a retained pipeline receipt is corrupt".to_owned());
-        stored_row_key(sealer, conn, &self.key_columns).and_then(|key| {
+        stored_row_key(sealer, conn, timeline, &self.key_columns).and_then(|key| {
             open_values::<3>(&key, &record, &self.sealed)
                 .ok()
                 .and_then(|[attempt_id, basis_digest, draft_batch_digest]| {
@@ -870,7 +870,8 @@ mod tests {
         PipelineAttemptV1, PipelineDraftBatchV1, PipelineEvidenceRefV1, PipelineIngressV1,
         PipelineObservationAnchorV1, PipelinePreconditionV1, PipelineSecurityRevisionsDraftV1,
         PipelineSecurityRevisionsV1, RecordedDependencyClassV1, RecordedSetCountsV1, SeqRange,
-        TentativePipelineResultV1, PIPELINE_ADMISSION_FENCE_BYTES_V1, PIPELINE_CONTRACT_VERSION_V1,
+        TentativePipelineResultV1, TimelineMeta, PIPELINE_ADMISSION_FENCE_BYTES_V1,
+        PIPELINE_CONTRACT_VERSION_V1,
     };
     use ulid::Ulid;
 
@@ -1180,6 +1181,31 @@ mod tests {
                     "{sealed} {fault:?}"
                 );
             }
+        }
+    }
+
+    /// A retained receipt of an owned Timeline that names another key, or none,
+    /// is refused.
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn a_receipt_that_does_not_name_its_timelines_key_is_refused() {
+        for change in ["key_person = NULL, key_epoch = NULL", "key_epoch = 2"] {
+            let mut store = open_with_gate(":memory:");
+            let meta = TimelineMeta::root_owned("admission-owned", EntityId::new());
+            let timeline = ok(store.create_timeline_with_meta(meta)).id();
+            let basis = basis(timeline, Declares::Plain, &[]);
+            let [fence, _] = fences(&basis);
+            ok(store.set_pipeline_admission_fence(timeline, fence));
+            ok(commit_in_transaction(&store, timeline, &basis, 0));
+            let update = format!("UPDATE pipeline_admission_receipts SET {change}");
+            ok(store.conn.execute(&update, []));
+
+            let now = WallTime::from_micros(2);
+            let attempt = basis.attempt();
+            let key = attempt.idempotency().dedup_key;
+            let looked =
+                store.lookup_visible_pipeline_receipt(timeline, key, attempt.attempt_id(), now);
+            assert!(looked.is_err(), "{change}");
         }
     }
 

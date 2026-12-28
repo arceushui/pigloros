@@ -1,19 +1,29 @@
 //! The store's side of sealing, its key rows and what its Timelines do with
 //! them.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use pos_core::store::{
     AppendDedupKey, AppendDedupScope, AppendIdentity, AppendOrDuplicateOutcome, EventReadBounds,
     SeqRange,
 };
+use pos_core::trusted_clock::{GuardMonotonicSourceV1, ScriptedGuardMonotonicSourceV1};
 use pos_core::{
     CounterfactualFactsV1, CounterfactualStoreErrorV1, CounterfactualStorePortV1,
     ErasureContainmentGateV1, EventDraft, EventId, EventStore, Kind, PersonKeyColumnV1,
     PersonKeyRefV1, PersonTickTableV1, ResidentKeyStorePortV1, ResidentPersonDestructionV1,
     SchemaVersion, ServedPersonKeysPortV1, TimelineMeta, WallTime,
 };
+#[cfg(feature = "sqlite")]
+use pos_core::{ErasureInventoryPersistencePortV1, ErasureProtectedEffectDispositionV1};
 
 use super::*;
 use crate::person_seal_test_support::TestPersonKeyServiceV1;
+use crate::{
+    ForkEventAuthorityErrorV1, ForkEventProvenanceAuthorityPortV1, ForkReplayAuthorityReadErrorV1,
+    ForkReplayAuthorityReadPortV1, ForkReplayLineageReadErrorV1, ForkReplayReadBudgetV1,
+    ForkReplayReadLimitsV1,
+};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -556,4 +566,179 @@ fn an_exact_retry_answers_the_same_after_a_restart() -> TestResult {
         first = Some((timeline, entity));
     }
     Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn an_event_row_that_does_not_name_its_timelines_key_is_refused() -> TestResult {
+    let forged = CanonicalBytes::from_vec(b"forged".to_vec());
+    let other = format!("key_person = '{}'", EntityId::new());
+    for change in [
+        "sealed = NULL, key_person = NULL, key_epoch = NULL",
+        other.as_str(),
+        "key_epoch = 2",
+    ] {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("forged.db");
+        let text = path.to_str().ok_or("path")?;
+        let mut store = SqliteStore::open(text)?;
+        store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+        let (root, event) = owned_root(&mut store, EntityId::new())?;
+        let hash = store.event_hasher().hash_payload(&forged);
+        Connection::open(text)?.execute(
+            &format!("UPDATE events SET payload = ?1, payload_hash = ?2, {change}"),
+            rusqlite::params![forged.as_slice(), hash.as_bytes().as_slice()],
+        )?;
+        for outcome in [
+            store.read(root, SeqRange::all()).map(drop),
+            store.read_event_by_id(root, event.id).map(drop),
+        ] {
+            assert!(
+                matches!(&outcome, Err(CoreError::Storage(message))
+                    if message == "a stored row does not name its Timeline's key"),
+                "{change}: {outcome:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A suffix read says that a history is erased, or can't be read now, and not
+/// that it is corrupt.
+fn a_suffix_read_names_the_key_state<S>(mut store: S) -> TestResult
+where
+    S: SealingStoreV1 + ForkEventProvenanceAuthorityPortV1,
+{
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    let person = EntityId::new();
+    let unread = WallTime::from_micros(0);
+    store.assign_resident_person_key([1; 16], person, Hash::from_bytes([1; 32]), unread)?;
+    let (root, _) = owned_root(&mut store, person)?;
+    store.serve_person_keys(Some(Arc::new(UnreachableKeysV1)))?;
+    assert_eq!(
+        store.read_fork_event_suffix(root, 1).err(),
+        Some(ForkEventAuthorityErrorV1::Unavailable)
+    );
+    store.serve_person_keys(Some(Arc::new(TestPersonKeyServiceV1)))?;
+    store.begin_resident_person_key_destruction(
+        [1; 16],
+        ResidentPersonDestructionV1::LogEntry(Hash::from_bytes([9; 32])),
+    )?;
+    assert_eq!(
+        store.read_fork_event_suffix(root, 1).err(),
+        Some(ForkEventAuthorityErrorV1::Erased)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_memory_suffix_read_names_the_key_state() -> TestResult {
+    a_suffix_read_names_the_key_state(MemoryStore::new())
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn a_sqlite_suffix_read_names_the_key_state() -> TestResult {
+    a_suffix_read_names_the_key_state(SqliteStore::open_in_memory()?)
+}
+
+/// A key service that answers a number of calls and then can't be reached.
+struct FailingKeysV1 {
+    left: AtomicUsize,
+}
+
+impl FailingKeysV1 {
+    fn take(&self) -> Result<(), PersonSealErrorV1> {
+        self.left
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .map(drop)
+            .or(Err(PersonSealErrorV1::Unavailable))
+    }
+}
+
+impl PersonSealPortV1 for FailingKeysV1 {
+    fn person_key(
+        &self,
+        person: EntityId,
+        epoch: Option<u64>,
+        row: Option<&ResidentKeyRowV1>,
+    ) -> Result<PersonKeyRefV1, PersonSealErrorV1> {
+        self.take()
+            .and_then(|()| TestPersonKeyServiceV1.person_key(person, epoch, row))
+    }
+
+    fn lend(
+        &self,
+        key: &PersonKeyRefV1,
+    ) -> Result<Box<dyn PersonSealSessionV1>, PersonSealErrorV1> {
+        self.take().and_then(|()| TestPersonKeyServiceV1.lend(key))
+    }
+}
+
+type ReplayRead = Result<Vec<Event>, ForkReplayLineageReadErrorV1>;
+
+/// The limits, the clock and the bounds of one complete Event read.
+fn complete_read(
+    read: impl FnOnce(EventReadBounds, &mut ForkReplayReadBudgetV1<'_>) -> ReplayRead,
+) -> Result<ReplayRead, Box<dyn std::error::Error>> {
+    let limits = ForkReplayReadLimitsV1::new(8, 128, 512, 16_384, 1_000_000)?;
+    let mut clock = ScriptedGuardMonotonicSourceV1::new([std::time::Duration::ZERO]);
+    let start = clock.mark();
+    let mut budget = ForkReplayReadBudgetV1::new(limits, start, &mut clock)?;
+    let bounds =
+        EventReadBounds::new_with_total_bytes_and_elapsed(128, 128, 8, 4, 1_024, 1_000_000);
+    Ok(read(bounds, &mut budget))
+}
+
+/// The key service can stop answering between any two steps of a complete
+/// Event read. The read then fails as a whole, at the latest when it opens.
+fn replay_reads_fail_when_the_key_service_stops<S: SealingStoreV1>(
+    mut store: S,
+    read: impl Fn(&S, TimelineId) -> Result<ReplayRead, Box<dyn std::error::Error>>,
+) -> TestResult {
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    let (root, _) = owned_root(&mut store, EntityId::new())?;
+    let child = store.fork(root, Seq::from_u64(1), "child")?.id();
+    let mut refused = Vec::new();
+    let mut answered = 0;
+    for calls in 0..64 {
+        let left = AtomicUsize::new(calls);
+        store.serve_person_keys(Some(Arc::new(FailingKeysV1 { left })))?;
+        match read(&store, child)? {
+            Ok(events) => answered = events.len(),
+            Err(error) => refused.push(error),
+        }
+    }
+    assert_eq!(answered, 1);
+    let opening = ForkReplayAuthorityReadErrorV1::CorruptAuthority;
+    assert!(refused.contains(&ForkReplayLineageReadErrorV1::Read(opening)));
+    Ok(())
+}
+
+#[test]
+fn a_memory_replay_read_fails_when_the_key_service_stops() -> TestResult {
+    replay_reads_fail_when_the_key_service_stops(MemoryStore::new(), |store, child| {
+        complete_read(|bounds, budget| {
+            store.read_fork_replay_events(child, SeqRange::all(), bounds, budget)
+        })
+    })
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn a_sqlite_replay_read_fails_when_the_key_service_stops() -> TestResult {
+    let store = SqliteStore::open_in_memory()?;
+    replay_reads_fail_when_the_key_service_stops(store, |store, child| {
+        let interval = store.begin_protected_effect_interval()?;
+        let result = complete_read(|bounds, budget| {
+            store.read_fork_replay_events(child, SeqRange::all(), bounds, budget)
+        });
+        store.finish_protected_effect_interval(
+            interval,
+            ErasureProtectedEffectDispositionV1::Rollback,
+        )?;
+        result
+    })
 }

@@ -194,6 +194,9 @@ mod sqlite {
         let file = FileStoreV1::new(1)?;
         file.other.execute(DEDUP_ROW_SQL, [])?;
         sealed_pages(&[file.page(file.owned)?], 1, file.person);
+        // The store refuses these rows itself, so put them past its checks.
+        file.other
+            .execute_batch("PRAGMA ignore_check_constraints = ON")?;
         for change in [
             "fingerprint = zeroblob(32)",
             "sealed = x'00'",
@@ -214,7 +217,7 @@ mod sqlite {
             assert!(file.page(file.owned)?.clear, "{change}");
         }
         file.other
-            .execute_batch("ALTER TABLE geographic_admission_dedup DROP COLUMN sealed")?;
+            .execute_batch("ALTER TABLE geographic_admission_dedup RENAME COLUMN sealed TO kept")?;
         assert!(file.page(file.owned).is_err());
         Ok(())
     }

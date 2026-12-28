@@ -113,7 +113,7 @@ use pos_core::{
 };
 
 use crate::person_seal::{
-    ensure_opened_bytes_bound, event_header, PersonKeyAtV1, PersonSealerV1, PersonStoreKeyV1,
+    ensure_noted_key, ensure_opened_bytes_bound, event_header, PersonKeyAtV1, PersonSealerV1,
     SEALED_PAYLOAD_ROOM,
 };
 
@@ -134,9 +134,9 @@ use crate::fork_delivery_journal::{
     ForkDeliveryStartupOutcomeV1, ForkDeliveryStateV1, ForkDeliveryTupleV1,
 };
 use crate::fork_event_authority::{
-    classified_event_matches_operation, fork_append_request, permitted_fork_admission,
-    preflight_classifier_sources, recover_classified_operation, AuthorityValidatorV1,
-    ValidatedAdmissionV1, ValidatedOriginV1,
+    classified_event_matches_operation, fork_append_request, history_key_error,
+    permitted_fork_admission, preflight_classifier_sources, recover_classified_operation,
+    AuthorityValidatorV1, ValidatedAdmissionV1, ValidatedOriginV1,
 };
 use crate::fork_manifest_publication::{
     authorize_publication, publication_parent_head, publication_sources,
@@ -431,7 +431,6 @@ impl ServedPersonKeysPortV1 for SqliteStore {
     }
 }
 
-/// The owned Timelines among a Timeline and its ancestors.
 /// Whether a served host set a store up with the person-key service.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ServingV1 {
@@ -441,6 +440,7 @@ enum ServingV1 {
 
 const ANY_OWNED_SQL: &str = "SELECT EXISTS(SELECT 1 FROM timeline_owners)";
 
+/// The owned Timelines among a Timeline and its ancestors.
 const OWNED_HISTORY_SQL: &str = "WITH RECURSIVE history(id) AS (
         VALUES (?1)
         UNION
@@ -1128,7 +1128,11 @@ const FORK_ADMISSION_SCHEMA_TABLES: &[SqliteSchemaTable] = &[
             optional_column!("key_person", "TEXT"),
             optional_column!("key_epoch", "INTEGER"),
         ],
-        constraints: &["UNIQUE (fia1_cbor)"],
+        constraints: &[
+            "UNIQUE (fia1_cbor)",
+            "CHECK ((fia1_cbor IS NULL) <> (sealed IS NULL))",
+            "CHECK ((key_person IS NULL) = (key_epoch IS NULL))",
+        ],
     },
     SqliteSchemaTable {
         name: "fork_append_operations",
@@ -1173,6 +1177,8 @@ const FORK_ADMISSION_SCHEMA_TABLES: &[SqliteSchemaTable] = &[
             "UNIQUE (event_id)",
             "UNIQUE (fop1_cbor)",
             "UNIQUE (child_id, local_seq)",
+            "CHECK ((fop1_cbor IS NULL) <> (sealed IS NULL))",
+            "CHECK ((key_person IS NULL) = (key_epoch IS NULL))",
         ],
     },
     SqliteSchemaTable {
@@ -1985,6 +1991,11 @@ impl SqliteStore {
         validator: AuthorityValidatorV1,
         context: &mut crate::fork_replay::NativeReadContextV1<'_, '_>,
     ) -> Result<ForkEventSuffixV1, ForkEventAuthorityErrorV1> {
+        // A key that is gone or can't be used is not corrupt authority.
+        self.require_history_keys(child_timeline_id)
+            .err()
+            .and_then(|error| history_key_error(&error))
+            .map_or(Ok(()), Err)?;
         if context.is_protected() {
             return fork_replay_suffix::read_suffix_with_context(
                 self,
@@ -2453,7 +2464,7 @@ impl SqliteStore {
         stored: &CanonicalBytes,
     ) -> Result<Option<CanonicalBytes>, CoreError> {
         Self::event_row_key_on(conn, header.timeline, header.seq)
-            .and_then(|at| sealer.sqlite_row_key(conn, at))
+            .and_then(|at| sealer.sqlite_stored_key(conn, header.timeline, at))
             .map(|key| {
                 key.open_event(header, stored.as_slice())
                     .ok()
@@ -2484,15 +2495,15 @@ impl SqliteStore {
         (timeline, prefix): (TimelineId, u64),
         events: &mut [Event],
     ) -> Result<(), CoreError> {
+        let noted = Self::person_key_at_on(conn, timeline)?;
         let mut held = None;
         for event in events {
             let logical = event.seq;
             event.seq = Seq::from_u64(logical.as_u64().saturating_sub(prefix));
-            let at = Self::event_row_key_on(conn, timeline, event.seq)?;
-            let key = match held.take() {
-                Some(key) if PersonStoreKeyV1::at(&key) == at => key,
-                _ => sealer.sqlite_row_key(conn, at)?,
-            };
+            ensure_noted_key(noted, Self::event_row_key_on(conn, timeline, event.seq)?)?;
+            let key = held
+                .take()
+                .map_or_else(|| sealer.sqlite_row_key(conn, noted), Ok)?;
             key.open_stored(hasher, timeline, event)?;
             event.seq = logical;
             held = Some(key);
@@ -2929,7 +2940,9 @@ impl SqliteStore {
                  expires_at INTEGER NOT NULL,
                  sealed BLOB,
                  key_person TEXT,
-                 key_epoch INTEGER
+                 key_epoch INTEGER,
+                 CHECK ((intent IS NULL) <> (sealed IS NULL)),
+                 CHECK ((key_person IS NULL) = (key_epoch IS NULL))
              );
              CREATE INDEX IF NOT EXISTS idx_geographic_admission_dedup_expiry
              ON geographic_admission_dedup(expires_at);
@@ -3339,25 +3352,27 @@ impl SqliteStore {
         fingerprint: &[u8],
         row: &GeoLocationDedupRow,
     ) -> Result<Vec<u8>, CoreError> {
-        let Some(record) = row.sealed.as_deref() else {
-            return Ok(row.intent.clone().unwrap_or_default());
-        };
         let row_key = [PersonKeyColumnV1::Blob(fingerprint)];
-        person_key_of_columns(row.key_person.as_deref(), row.key_epoch)
-            .and_then(|at| sealer.sqlite_row_key(conn, at))
-            .and_then(|key| {
-                parse_timeline_id(&row.timeline).and_then(|timeline| {
-                    key.open_one(
-                        &PersonRecordRefV1 {
-                            timeline,
-                            table: "geographic_admission_dedup",
-                            row_key: &row_key,
-                        },
-                        record,
-                    )
+        parse_timeline_id(&row.timeline).and_then(|timeline| {
+            person_key_of_columns(row.key_person.as_deref(), row.key_epoch)
+                .and_then(|at| sealer.sqlite_stored_key(conn, timeline, at))
+                .and_then(|key| match (row.sealed.as_deref(), key.at()) {
+                    (Some(record), _) => key
+                        .open_one(
+                            &PersonRecordRefV1 {
+                                timeline,
+                                table: "geographic_admission_dedup",
+                                row_key: &row_key,
+                            },
+                            record,
+                        )
+                        .map(|intent| intent.to_vec()),
+                    (None, None) => Ok(row.intent.clone().unwrap_or_default()),
+                    (None, Some(_)) => Err(CoreError::Storage(
+                        "a row under a person key holds its intent in clear".to_owned(),
+                    )),
                 })
-            })
-            .map(|intent| intent.to_vec())
+        })
     }
 
     /// Remember an admitted location message, so that a repeat of it is found.
@@ -14018,21 +14033,20 @@ fn open_fork_record(
     row: StoredForkRowV1,
 ) -> Result<Vec<u8>, CoreError> {
     let at = person_key_of_columns(row.key_person.as_deref(), row.key_epoch)?;
-    if at.is_none() {
-        return Ok(row.record);
-    }
     let timeline = parse_timeline_id(&row.child)?;
-    sealer.sqlite_row_key(conn, at).and_then(|key| {
-        key.open_one(
-            &PersonRecordRefV1 {
-                timeline,
-                table,
-                row_key: &[row_key],
-            },
-            &row.record,
-        )
-        .map(|record| record.to_vec())
-    })
+    sealer
+        .sqlite_stored_key(conn, timeline, at)
+        .and_then(|key| {
+            key.open_one(
+                &PersonRecordRefV1 {
+                    timeline,
+                    table,
+                    row_key: &[row_key],
+                },
+                &row.record,
+            )
+            .map(|record| record.to_vec())
+        })
 }
 
 /// The `FOP1` of a `fork_append_operations` row.
@@ -16849,7 +16863,8 @@ mod tests {
              CREATE TABLE fork_event_origins (event_id TEXT, eor1_cbor BLOB);
              CREATE TABLE fork_intervention_admissions (
                  event_id TEXT, fia1_cbor BLOB, sealed BLOB, key_person TEXT, key_epoch INTEGER
-             );",
+             );
+             CREATE TABLE timeline_owners (timeline_id TEXT, owner_id TEXT, key_epoch INTEGER);",
         )?;
         conn.execute(
             "INSERT INTO fork_classifier_sources VALUES (?1, ?2, ?3)",
@@ -18734,6 +18749,105 @@ mod tests {
 
     pub(super) fn new_store() -> SqliteStore {
         fixture_store(SqliteStore::open_in_memory().test_ok())
+    }
+
+    /// A fork table row or a duplicate row of an owned Timeline that names
+    /// another key, or none, is refused, also when it holds clear bytes.
+    #[test]
+    fn a_retained_row_that_does_not_name_its_timelines_key_is_refused() {
+        let mut store = new_store();
+        let owner = EntityId::new();
+        let timeline = owned_timeline(&mut store, "owned rows", owner).id();
+        let sealer = store.sealer();
+        let dedup = |key_person: Option<String>, key_epoch: Option<i64>| {
+            let row = GeoLocationDedupRow {
+                intent: Some(vec![2; 32]),
+                event_id: String::new(),
+                expires_at: 0,
+                timeline: timeline.to_string(),
+                sealed: None,
+                key_person,
+                key_epoch,
+            };
+            SqliteStore::geographic_dedup_intent(&store.conn, &sealer, &[1; 32], &row)
+        };
+        for (key_person, key_epoch) in [
+            (None, None),
+            (Some(EntityId::new().to_string()), Some(1)),
+            (Some(owner.to_string()), Some(2)),
+        ] {
+            let fork_row = || StoredForkRowV1 {
+                record: b"clear".to_vec(),
+                key_person: key_person.clone(),
+                key_epoch,
+                child: timeline.to_string(),
+            };
+            for outcome in [
+                open_fork_operation(&store.conn, &sealer, &[1; 32], fork_row()),
+                open_fork_intervention(&store.conn, &sealer, "event", fork_row()),
+                dedup(key_person.clone(), key_epoch),
+            ] {
+                assert!(
+                    matches!(&outcome, Err(CoreError::Storage(text))
+                        if text == "a stored row does not name its Timeline's key"),
+                    "{key_person:?} {key_epoch:?} {outcome:?}"
+                );
+            }
+        }
+        // The right key columns don't make a clear intent acceptable.
+        let outcome = dedup(Some(owner.to_string()), Some(1));
+        assert!(
+            matches!(&outcome, Err(CoreError::Storage(text))
+                if text == "a row under a person key holds its intent in clear"),
+            "{outcome:?}"
+        );
+    }
+
+    /// The fork tables and the geographic duplicate rows hold either clear or
+    /// sealed bytes, and name a whole key or none.
+    #[test]
+    fn a_row_holds_one_form_of_its_bytes_and_a_whole_key_or_none() {
+        let store = new_store();
+        store.prepare_fork_admission_authority_schema().test_ok();
+        for (table, columns, values) in [
+            (
+                "fork_append_operations",
+                "operation_id, child_id, local_seq, event_id, fop1_cbor",
+                "zeroblob(32), 'child', 1, 'event'",
+            ),
+            (
+                "fork_intervention_admissions",
+                "event_id, fia1_cbor",
+                "'event'",
+            ),
+            (
+                "geographic_admission_dedup",
+                "fingerprint, timeline_id, event_id, expires_at, intent",
+                "zeroblob(32), 'timeline', 'event', 0",
+            ),
+        ] {
+            for bytes_and_key in [
+                "NULL, NULL, NULL, NULL",
+                "zeroblob(32), x'00', 'person', 1",
+                "zeroblob(32), NULL, 'person', NULL",
+                "zeroblob(32), NULL, NULL, 1",
+            ] {
+                let insert = format!(
+                    "INSERT INTO {table} ({columns}, sealed, key_person, key_epoch)
+                     VALUES ({values}, {bytes_and_key})"
+                );
+                let refused = store.conn.execute(&insert, []);
+                assert!(
+                    refused.is_err_and(|error| error.to_string().contains("CHECK constraint")),
+                    "{insert}"
+                );
+            }
+            let insert = format!(
+                "INSERT INTO {table} ({columns}, sealed, key_person, key_epoch)
+                 VALUES ({values}, zeroblob(32), NULL, NULL, NULL)"
+            );
+            assert_eq!(store.conn.execute(&insert, []), Ok(1), "{insert}");
+        }
     }
 
     /// Geographic evidence about a person goes only to their own Timeline.

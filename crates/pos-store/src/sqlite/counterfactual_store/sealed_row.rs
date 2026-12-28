@@ -51,13 +51,15 @@ fn stored_key_at(columns: &KeyColumnsV1) -> Result<Option<PersonKeyAtV1>, CoreEr
     }
 }
 
-/// The key of a stored row.
+/// The key of a stored row of `timeline`. A row whose columns don't name the
+/// Timeline's key is refused.
 pub(in crate::sqlite) fn stored_row_key(
     sealer: &PersonSealerV1,
     conn: &Connection,
+    timeline: TimelineId,
     columns: &KeyColumnsV1,
 ) -> Result<PersonStoreKeyV1, CoreError> {
-    stored_key_at(columns).and_then(|at| sealer.sqlite_row_key(conn, at))
+    stored_key_at(columns).and_then(|at| sealer.sqlite_stored_key(conn, timeline, at))
 }
 
 /// Seal the values of one row as its record, with a new salt.
@@ -140,7 +142,7 @@ fn cached<K: Clone + Eq + StdHash, V, E>(
 pub(in crate::sqlite) struct SealedReadV1<'a> {
     pub(in crate::sqlite) conn: &'a Connection,
     sealer: PersonSealerV1,
-    row_keys: CacheV1<KeyColumnsV1, PersonStoreKeyV1>,
+    row_keys: CacheV1<(TimelineId, KeyColumnsV1), PersonStoreKeyV1>,
     timeline_keys: CacheV1<TimelineId, PersonStoreKeyV1>,
     ticks: CacheV1<(TimelineId, i64, i64), OpenTickV1>,
 }
@@ -156,13 +158,14 @@ impl<'a> SealedReadV1<'a> {
         }
     }
 
-    /// The key that a stored row's key columns name.
+    /// The key of a stored row of `timeline` with these key columns.
     pub(in crate::sqlite) fn row_key(
         &self,
+        timeline: TimelineId,
         columns: &KeyColumnsV1,
     ) -> Result<Rc<PersonStoreKeyV1>, CoreError> {
-        cached(&self.row_keys, columns, || {
-            stored_row_key(&self.sealer, self.conn, columns)
+        cached(&self.row_keys, &(timeline, columns.clone()), || {
+            stored_row_key(&self.sealer, self.conn, timeline, columns)
         })
     }
 
@@ -225,7 +228,8 @@ impl<'a> SealedReadV1<'a> {
                         generation: tick_generation(generation),
                         tick: u64::try_from(record_tick).unwrap_or_default(),
                     };
-                    stored_row_key(&self.sealer, self.conn, &(person, epoch)).and_then(|key| {
+                    let columns = (person, epoch);
+                    stored_row_key(&self.sealer, self.conn, timeline, &columns).and_then(|key| {
                         key.open_tick(&tick, salt.as_deref())
                             .map(|rows| Ok(OpenTickV1 { key, rows }))
                     })
@@ -244,10 +248,40 @@ pub(in crate::sqlite) fn tick_generation(generation: i64) -> u64 {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use std::sync::Arc;
+
     use pos_core::counterfactual_store::test_fixtures::ok;
-    use pos_core::EntityId;
+    use pos_core::{EntityId, ErasureContainmentGateV1, EventStore, TimelineMeta};
 
     use super::*;
+
+    /// Every read of a counterfactual row takes its key here, so a row of an
+    /// owned Timeline that names another key, or none, is refused.
+    #[test]
+    fn a_row_that_does_not_name_its_timelines_key_is_refused() {
+        let mut store = ok(SqliteStore::open(":memory:"));
+        ok(store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open())));
+        let person = EntityId::new();
+        let meta = TimelineMeta::root_owned("owned", person);
+        let owned = ok(store.create_timeline_with_meta(meta)).id();
+        let read = SealedReadV1::new(&store.conn, store.sealer());
+        let named = (Some(person.to_string()), Some(1));
+        assert!(read.row_key(owned, &named).is_ok());
+        assert!(read.row_key(TimelineId::new(), &(None, None)).is_ok());
+        assert!(read.row_key(TimelineId::new(), &named).is_err());
+        for columns in [
+            (None, None),
+            (Some(EntityId::new().to_string()), Some(1)),
+            (Some(person.to_string()), Some(2)),
+        ] {
+            let refused = read.row_key(owned, &columns).map(drop);
+            assert!(
+                matches!(&refused, Err(CoreError::Storage(text))
+                    if text == "a stored row does not name its Timeline's key"),
+                "{columns:?} {refused:?}"
+            );
+        }
+    }
 
     /// A row's key columns name the key it is written under, and only a whole,
     /// well-formed pair names one.

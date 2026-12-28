@@ -162,7 +162,7 @@ fn opened_candidate(
                 schema_version: SchemaVersion::V1,
             };
             person_key_of_columns(person.as_deref(), epoch)
-                .and_then(|at| store.sealer().sqlite_row_key(&store.conn, at))
+                .and_then(|at| store.sealer().sqlite_stored_key(&store.conn, member, at))
                 .and_then(|key| key.open_event(&header, &stored))
                 .ok()
         })
