@@ -12,10 +12,10 @@
     "body": {
       "schema_id": "urn:pigloros:gateway:v1:schema:authoring-context",
       "id": "01JC0GATEWAYW90PR1NC1PA1A1",
-      "generation": 1,
+      "generation": 2,
       "redaction_generation": 0,
       "provenance": {
-        "digest": "65c87a271c21cd6667e8939a1f31fb92d6ce1d2cc5fdf393e062ee215b85c6b1",
+        "digest": "392c77369bd78ac99aad19f9132066836f86852b3f20397122b722fe9217558b",
         "origin": "host-derived"
       },
       "mode_profile": {
@@ -40,6 +40,21 @@
           "plugin_id": "gateway-world-actions",
           "version": "0.1.0",
           "release_digest": "988699bb5d887cb637e7c64990b000b08d285236b106681756225da87394e403"
+        },
+        {
+          "plugin_id": "society-area-a",
+          "version": "0.1.0",
+          "release_digest": "261860904bc2752794182987a8154c8a78d6915bea1b93fb79938a16c05511af"
+        },
+        {
+          "plugin_id": "society-area-b",
+          "version": "0.1.0",
+          "release_digest": "327302d54c526b9a7ad2c28e6a60ac2ff1860142f17b0ef04c72bd52a5ab0bc1"
+        },
+        {
+          "plugin_id": "society-area-c",
+          "version": "0.1.0",
+          "release_digest": "986b3b6c4979cd5ed2cb1f369b96f3ce9fd8754e033d21aeccf514ac049ef8b8"
         }
       ],
       "world_bodies": []

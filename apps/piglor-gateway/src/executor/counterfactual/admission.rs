@@ -6,6 +6,7 @@
 //! its Timeline or the cut is the one [`AdmissionErrorV1::NotFound`].
 
 use pos_core::{EntityId, ErasureHostErrorV1, EventId, FactualCutV1, Seq, TimelineId};
+use pos_plugin_society::SocietyArea;
 use pos_runtime::counterfactual::request_plan::PlanBindingsV1;
 use pos_runtime::{
     ErasureExecutionHostV1, PreviewRevisionRefV1, RoomParticipantV1, RoomPluginRefV1,
@@ -17,6 +18,7 @@ use super::{
         commit_request, horizon_of, load_commit_sources, pinned_authority, AdmittedInputsV1,
         CommitCommandV1, CommitErrorV1, CommitInputsV1, CommitLimitsV1, CommitRequestV1,
         CommitSourcesErrorV1, CommitSourcesV1, CommitStateV1, CommittedClaimV1, MemberPlanner,
+        RoomSourcesV1,
     },
     host_inputs::authority::{target_is_intervenable, DeclaredTargetsV1, RoomScopeV1},
     records::{ConditionV1, ConsentRefsV1, InterventionRequestV1, ParentCutV1, RoomRevisionRefV1},
@@ -30,6 +32,7 @@ use crate::{
             scan, ClaimedPreviewV1,
         },
     },
+    launch_composition::society_participant,
     mode_profile::GatewayModeProfileIdV1,
     simulated_action::factual_timeline_id,
 };
@@ -336,25 +339,72 @@ struct BoundCutV1 {
     parent_cut_tick: u64,
 }
 
-/// The society area Plugins a room that can be forked names, and their version.
-const SOCIETY_AREAS: [&str; 3] = ["society-area-a", "society-area-b", "society-area-c"];
+/// The version of the society area Plugins a room that can be forked names.
 const AREA_VERSION: &str = "0.1.0";
 
-/// Why a room whose composition is not the installed one is refused: a room
-/// without the three society areas can never be forked.
-fn composition_refusal(plugins: &[RoomPluginRefV1]) -> AdmissionErrorV1 {
-    let named = |area: &str| {
+/// The society participant of a room that names the three society areas and
+/// has exactly one.
+fn room_society(
+    plugins: &[RoomPluginRefV1],
+    participants: &[RoomParticipantV1],
+) -> Result<EntityId, &'static str> {
+    let named = |area: SocietyArea| {
         plugins
             .iter()
-            .any(|plugin| plugin.plugin_id == area && plugin.version == AREA_VERSION)
+            .any(|plugin| plugin.plugin_id == area.plugin_name() && plugin.version == AREA_VERSION)
     };
-    if SOCIETY_AREAS.into_iter().all(named) {
-        AdmissionErrorV1::IncompatibleProfile
-    } else {
-        AdmissionErrorV1::Rejected(
-            "the room does not name the three society areas at 0.1.0".to_owned(),
-        )
+    SocietyArea::all()
+        .into_iter()
+        .all(named)
+        .then_some(())
+        .ok_or("the room does not name the three society areas at 0.1.0")
+        .and_then(|()| {
+            society_participant(participants)
+                .ok_or("the room does not have exactly one society participant")
+        })
+}
+
+/// Refuse a room revision that no Fork can run, and an Intervention that aims
+/// an area field at another participant than the society.
+fn check_room(
+    plugins: &[RoomPluginRefV1],
+    participants: &[RoomParticipantV1],
+    members: &[&[InterventionRequestV1]],
+) -> Result<(), AdmissionErrorV1> {
+    let area_field = |item: &&InterventionRequestV1| {
+        SocietyArea::all()
+            .iter()
+            .any(|area| area.intervention_field() == item.field)
+    };
+    room_society(plugins, participants)
+        .and_then(|society| {
+            members
+                .iter()
+                .copied()
+                .flatten()
+                .filter(area_field)
+                .all(|item| item.target_entity_id == society.inner())
+                .then_some(())
+                .ok_or("an area field targets a participant other than the society")
+        })
+        .map_err(|detail| AdmissionErrorV1::Rejected(detail.to_owned()))
+}
+
+/// Check the shape, the room and the composition, and answer the schemas of
+/// the declared fields.
+fn checked_schemas(
+    admission: &AdmissionV1,
+    request: &CommitRequestV1,
+    room: &RoomSourcesV1,
+) -> Result<Vec<Vec<u32>>, AdmissionErrorV1> {
+    check_shape(request, admission.installed.tick_events)?;
+    let members = member_interventions(request);
+    check_room(&room.plugins, &room.participants, &members)?;
+    let composition = admission.installed.bindings.plugin_composition_digest;
+    if composition != room.plugin_composition_hash {
+        return Err(AdmissionErrorV1::IncompatibleProfile);
     }
+    member_schemas(&members, &admission.installed.targets)
 }
 
 /// Check the composition, the declared fields and every plan, and answer what
@@ -365,12 +415,7 @@ fn bound_inputs(
     sources: &CommitSourcesV1,
     bound: BoundCutV1,
 ) -> Result<AdmittedInputsV1, AdmissionErrorV1> {
-    check_shape(request, admission.installed.tick_events)?;
-    let composition = admission.installed.bindings.plugin_composition_digest;
-    if composition != sources.room.plugin_composition_hash {
-        return Err(composition_refusal(&sources.room.plugins));
-    }
-    let schema_ids = member_schemas(&member_interventions(request), &admission.installed.targets)?;
+    let schema_ids = checked_schemas(admission, request, &sources.room)?;
     let inputs = AdmittedInputsV1 {
         bindings: PlanBindingsV1 {
             parent_cut_tick: bound.parent_cut_tick,
