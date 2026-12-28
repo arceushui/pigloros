@@ -353,8 +353,15 @@ fn parse_pair_target(
 fn enrollment_store(
     sqlite_path: &str,
 ) -> Result<Box<dyn OwnTracksEnrollmentStore>, OwnTracksCommandError> {
-    open_owntracks_enrollment_store(sqlite_path)
-        .map_err(|_| OwnTracksCommandError::EnrollmentStateUnavailable)
+    open_owntracks_enrollment_store(sqlite_path).map_err(enrollment_open_error)
+}
+
+/// A failed enrollment store open: a version refusal keeps its message.
+fn enrollment_open_error(error: pos_core::error::CoreError) -> OwnTracksCommandError {
+    error.into_store_version().map_or(
+        OwnTracksCommandError::EnrollmentStateUnavailable,
+        |refusal| crate::mode_profile::GatewayModeErrorV1::from(refusal).into(),
+    )
 }
 
 /// Open the store of an offline `OwnTracks` writer (ADR-134 §8): under the
@@ -372,8 +379,8 @@ fn bound_enrollment_store(
     OwnTracksCommandError,
 > {
     let lock = crate::mode_profile::GatewayModeStoreLockV1::shared(sqlite_path)?;
-    let mut store = pos_store::sqlite::SqliteStore::open(sqlite_path)
-        .map_err(|_| OwnTracksCommandError::EnrollmentStateUnavailable)?;
+    let mut store =
+        pos_store::sqlite::SqliteStore::open(sqlite_path).map_err(enrollment_open_error)?;
     crate::mode_profile::attach_offline_writer_v1(&mut store)
         .and_then(|mode| {
             if air_gapped_allowed {

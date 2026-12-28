@@ -178,8 +178,9 @@ impl SqliteTrustedClockAuthorityV1 {
     /// it.
     ///
     /// # Errors
-    /// Returns [`CoreError::Storage`] when the file cannot be opened, lacks
-    /// the complete `SqliteStore` ARD1 catalog (`artifact_registrations`,
+    /// Returns [`CoreError::StoreVersion`] for a database of another store
+    /// version, and [`CoreError::Storage`] when the file cannot be opened, is
+    /// not finished, lacks the complete `SqliteStore` ARD1 catalog (`artifact_registrations`,
     /// `artifact_registration_operations` and
     /// `artifact_registration_timelines`), the schema objects cannot be
     /// created, or an existing trusted-clock table or trigger differs from

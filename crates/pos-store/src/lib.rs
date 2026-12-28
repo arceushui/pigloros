@@ -1301,7 +1301,8 @@ pub fn open_store(config: StoreConfig) -> Result<Box<dyn EventStore>, CoreError>
 /// or returns a writable backend.
 ///
 /// # Errors
-/// Returns `CoreError::Storage` if the database cannot be opened or its current
+/// Returns [`CoreError::StoreVersion`] for a database of another store version,
+/// and `CoreError::Storage` if it cannot be opened or its current
 /// schema/invariants are invalid.
 #[cfg(feature = "sqlite")]
 pub fn open_store_read_only(sqlite_path: &str) -> Result<Box<dyn EventStore>, CoreError> {
@@ -1331,8 +1332,9 @@ pub(crate) fn expected_mode_binding(
 ///
 /// # Errors
 ///
-/// Returns [`CoreError::Storage`] when the database cannot be opened or its
-/// enrollment schema cannot be initialized.
+/// Returns [`CoreError::StoreVersion`] for a database of another store version,
+/// and [`CoreError::Storage`] when it cannot be opened or its enrollment schema
+/// cannot be initialized.
 #[cfg(feature = "sqlite")]
 pub fn open_owntracks_enrollment_store(
     sqlite_path: &str,
@@ -1343,7 +1345,8 @@ pub fn open_owntracks_enrollment_store(
 /// Like [`open_store`] but with a custom [`pos_core::Hasher`] for hash-chain computation.
 ///
 /// # Errors
-/// Returns [`CoreError::Storage`] if the backend cannot be initialised.
+/// Returns [`CoreError::StoreVersion`] for a database of another store version,
+/// and [`CoreError::Storage`] if the backend cannot be initialised.
 pub fn open_store_with_hasher(
     config: StoreConfig,
     hasher: Box<dyn pos_core::Hasher>,

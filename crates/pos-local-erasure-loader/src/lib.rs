@@ -141,8 +141,9 @@ impl LocalErasureRecoveryV1 {
     }
 
     /// # Errors
-    /// Returns [`LocalErasureLoadErrorV1::StoreUnavailable`] when the file
-    /// cannot be opened, else the [`Self::for_store`] refusals.
+    /// Returns [`LocalErasureLoadErrorV1::StoreVersion`] for a database of
+    /// another store version, [`LocalErasureLoadErrorV1::StoreUnavailable`]
+    /// when the file cannot be opened, else the [`Self::for_store`] refusals.
     pub fn for_config(
         config: &StoreConfig,
         source: &LocalErasureTrustSourceV1,
@@ -158,8 +159,9 @@ impl LocalErasureRecoveryV1 {
     }
 
     /// # Errors
-    /// Returns [`LocalErasureLoadErrorV1::StoreUnavailable`] when the file
-    /// cannot be opened, else the [`Self::for_store`] refusals.
+    /// Returns [`LocalErasureLoadErrorV1::StoreVersion`] for a database of
+    /// another store version, [`LocalErasureLoadErrorV1::StoreUnavailable`]
+    /// when the file cannot be opened, else the [`Self::for_store`] refusals.
     pub fn for_read_only(
         path: &str,
         source: &LocalErasureTrustSourceV1,

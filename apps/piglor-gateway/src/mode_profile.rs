@@ -1139,7 +1139,7 @@ pub(crate) const fn refuse_air_gapped(
 /// (ADR-134 §8): `serve` and every offline writer hold it shared for their
 /// lifetime; `migrate-mode` holds it exclusive. Neither waits.
 ///
-/// Taking it refuses a database of another store version.
+/// Taking it refuses a database of another store version, and one whose version cannot be read.
 #[derive(Debug)]
 pub struct GatewayModeStoreLockV1 {
     _file: std::fs::File,
@@ -1150,8 +1150,11 @@ impl GatewayModeStoreLockV1 {
     ///
     /// # Errors
     /// Returns [`GatewayModeErrorV1::StoreLockUnavailable`] while
-    /// `migrate-mode` holds it or when the lock file cannot be opened, and
-    /// [`GatewayModeErrorV1::UnsupportedPlatform`] off Linux.
+    /// `migrate-mode` holds it or when the lock file cannot be opened,
+    /// [`GatewayModeErrorV1::UnsupportedPlatform`] off Linux,
+    /// [`GatewayModeErrorV1::StoreVersion`] for a database of another store
+    /// version, and [`GatewayModeErrorV1::Store`] when the version cannot be
+    /// read.
     pub fn shared(sqlite_path: &str) -> Result<Self, GatewayModeErrorV1> {
         Self::acquire(sqlite_path, false)
     }
@@ -1160,8 +1163,8 @@ impl GatewayModeStoreLockV1 {
     ///
     /// # Errors
     /// Returns [`GatewayModeErrorV1::StoreLockUnavailable`] while any
-    /// other holder exists or when the lock file cannot be opened, and
-    /// [`GatewayModeErrorV1::UnsupportedPlatform`] off Linux.
+    /// other holder exists or when the lock file cannot be opened, else the
+    /// other [`Self::shared`] refusals.
     pub fn exclusive(sqlite_path: &str) -> Result<Self, GatewayModeErrorV1> {
         Self::acquire(sqlite_path, true)
     }
@@ -1199,7 +1202,7 @@ impl GatewayModeStoreLockV1 {
             // Commands take this lock before the store, so they report the refusal.
             pos_store::sqlite::SqliteStore::refuse_other_store_version(sqlite_path)
                 .map(|()| lock)
-                .map_err(GatewayModeErrorV1::from)
+                .map_err(GatewayModeErrorV1::from_open)
         })
     }
 }

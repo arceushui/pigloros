@@ -33,6 +33,7 @@ mod tests {
             ][..],
             &["erasure-admissions", "status", path][..],
             &["erasure-admissions", "close", path][..],
+            &["owntracks", "status", path][..],
             &["owntracks", "revoke", path][..],
         ] {
             let output = Command::new(GATEWAY).args(arguments).output()?;

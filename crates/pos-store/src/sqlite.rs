@@ -2245,7 +2245,8 @@ impl SqliteStore {
     /// Open a `SQLite` WAL store at the given path. Use `":memory:"` for in-memory.
     ///
     /// # Errors
-    /// Returns `CoreError::Storage` if the database cannot be opened or schema initialisation fails.
+    /// Returns [`CoreError::StoreVersion`] for a database of another store version, and
+    /// `CoreError::Storage` if it cannot be opened or schema initialisation fails.
     pub fn open(path: &str) -> Result<Self, CoreError> {
         Self::open_with_hasher(path, Box::new(pos_crypto::chain::Blake3Hasher))
     }
@@ -2256,8 +2257,9 @@ impl SqliteStore {
     /// The database must already exist and contain the current schema.
     ///
     /// # Errors
-    /// Returns `CoreError::Storage` if the database cannot be opened, has an
-    /// unsupported encoding/schema, or fails invariant validation.
+    /// Returns [`CoreError::StoreVersion`] for a database of another store version, and
+    /// `CoreError::Storage` if it cannot be opened, is not finished, has an unsupported
+    /// encoding/schema, or fails invariant validation.
     pub fn open_read_only(path: &str) -> Result<Self, CoreError> {
         Self::open_connections(
             path,
@@ -2271,7 +2273,7 @@ impl SqliteStore {
     /// Open a `SQLite` WAL store with a custom hasher.
     ///
     /// # Errors
-    /// Returns `CoreError::Storage` if the database cannot be opened or schema initialisation fails.
+    /// Returns the [`Self::open`] refusals.
     pub fn open_with_hasher(path: &str, hasher: Box<dyn Hasher>) -> Result<Self, CoreError> {
         Self::open_read_write(path, hasher, SqliteStoreOpenOptionsV1::default())
     }
@@ -2280,7 +2282,7 @@ impl SqliteStore {
     /// [`SqliteStoreOpenOptionsV1::default`].
     ///
     /// # Errors
-    /// Returns `CoreError::Storage` if the database cannot be opened or schema initialisation fails.
+    /// Returns the [`Self::open`] refusals.
     pub fn open_with_options(
         path: &str,
         options: SqliteStoreOpenOptionsV1,
@@ -2317,12 +2319,7 @@ impl SqliteStore {
         let writer_reservation_connection =
             Self::open_writer_reservation_connection(path, flags, options);
 
-        Self::configure_busy_timeout(&conn, options.busy_timeout)
-            .map_err(|e| CoreError::Storage(e.to_string()))?;
-
-        Self::require_utf8_encoding(&conn)?;
-        let erasure_inventory_data_version =
-            sqlite_data_version(&conn).map_err(|error| CoreError::Storage(error.to_string()))?;
+        let erasure_inventory_data_version = Self::prepare_connection(&conn, options.busy_timeout)?;
 
         let mut store = Self::with_connection(
             conn,
@@ -2335,6 +2332,16 @@ impl SqliteStore {
             flags.contains(OpenFlags::SQLITE_OPEN_READ_ONLY),
         )?;
         Ok(store)
+    }
+
+    /// Set up a fresh connection and return its data version.
+    fn prepare_connection(conn: &Connection, busy_timeout: Duration) -> Result<i64, CoreError> {
+        Self::configure_busy_timeout(conn, busy_timeout)
+            .map_err(Self::into_storage_error)
+            .and_then(|()| Self::require_utf8_encoding(conn))
+            .and_then(|()| sqlite_data_version(conn).map_err(Self::into_storage_error))
+            // The store version is unread, so a close must not fold a log into the file.
+            .inspect_err(|_| store_version::keep_log(conn))
     }
 
     /// Wrap an opened connection in a store with no schema work done yet.

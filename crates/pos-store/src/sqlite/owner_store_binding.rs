@@ -64,7 +64,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use pos_core::{GatewayModeBindingErrorV1, GatewayModeBindingPortV1, GatewayModeBindingRecordV1};
+use pos_core::{
+    error::CoreError, GatewayModeBindingErrorV1, GatewayModeBindingPortV1,
+    GatewayModeBindingRecordV1,
+};
 use pos_crypto::subject_field_read::SubjectFieldOwnerReadErrorV1;
 use pos_crypto::subject_nonce_ledger::SubjectStoreFileIdV1;
 use rusqlite::limits::Limit;
@@ -249,7 +252,8 @@ impl QualifiedSqliteStoreV1 {
     /// busy setup transaction or a failed schema validation return
     /// `Unavailable`; an identity that differs from the pre-screen key
     /// returns `IdentityMismatch`; an unbound or mismatched mode binding
-    /// returns `ModeBinding`. In those cases the connection, if opened, was
+    /// returns `ModeBinding`; a database of another store version returns
+    /// `StoreVersion`. In those cases the connection, if opened, was
     /// closed under the interlock after a witness recheck and its identity
     /// claim released. A failed native proof, a failed length-limit restore
     /// or an unproved close, also after a mismatch, returns `Quarantined`
@@ -716,12 +720,20 @@ fn validate_and_attach(
         .and_then(|()| binding.store().validate_gateway_consent_lease_schema())
         .and_then(|()| binding.store().validate_subject_append_receipts_schema())
         .and_then(|()| binding.store().validate_subject_key_staging_schema())
-        .map_err(|_| OwnerStoreBindingErrorV1::Unavailable)
+        .map_err(setup_refusal)
         .and_then(|()| {
             attach_owner_mode(binding.store())
                 .map(|_| ())
                 .map_err(OwnerStoreBindingErrorV1::ModeBinding)
         })
+}
+
+/// A failed schema check: a version refusal keeps its message.
+fn setup_refusal(error: CoreError) -> OwnerStoreBindingErrorV1 {
+    error.into_store_version().map_or(
+        OwnerStoreBindingErrorV1::Unavailable,
+        OwnerStoreBindingErrorV1::StoreVersion,
+    )
 }
 
 fn attach_owner_mode(

@@ -300,7 +300,8 @@ const fn report(error: OwnerStoreCompositionErrorV1) -> OwnerRootErrorV1 {
         | OwnerStoreCompositionErrorV1::Store(
             OwnerStoreBindingErrorV1::Unavailable
             | OwnerStoreBindingErrorV1::IdentityMismatch
-            | OwnerStoreBindingErrorV1::Quarantined,
+            | OwnerStoreBindingErrorV1::Quarantined
+            | OwnerStoreBindingErrorV1::StoreVersion(_),
         ) => OwnerRootErrorV1::StoreLockUnavailable,
         OwnerStoreCompositionErrorV1::Store(
             OwnerStoreBindingErrorV1::Admission(_) | OwnerStoreBindingErrorV1::ModeBinding(_),

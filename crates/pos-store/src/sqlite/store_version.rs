@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 
 use pos_core::{error::CoreError, StoreVersionRefusalV1};
-use rusqlite::{config::DbConfig, Connection, OpenFlags};
+use rusqlite::{config::DbConfig, Connection, ErrorCode, OpenFlags};
 
 use super::{open_ordinary_filename, SqliteStore, SQLITE_BUSY_TIMEOUT};
 
@@ -24,19 +24,28 @@ const STORE_STATE_SQL: &str = "SELECT user_version, NOT EXISTS (
         SELECT 1 FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'
     ) FROM pragma_user_version";
 
+/// The version and whether the database holds no object.
+fn read_state(conn: &Connection) -> rusqlite::Result<(i64, bool)> {
+    conn.query_row(STORE_STATE_SQL, [], |row| {
+        row.get(0)
+            .and_then(|found| row.get(1).map(|empty| (found, empty)))
+    })
+}
+
+/// Accept only a read version that is this one's.
+fn judge(conn: &Connection, state: rusqlite::Result<(i64, bool)>) -> Result<(), CoreError> {
+    state
+        .map_err(SqliteStore::into_storage_error)
+        .and_then(|(found, empty)| {
+            refusal(found, empty).map_or(Ok(()), |refusal| Err(CoreError::from(refusal)))
+        })
+        // What was not accepted stays as it is, a log left by a crash included.
+        .inspect_err(|_| keep_log(conn))
+}
+
 /// Refuse a database of another store version; version 0 without any object is new.
 pub(super) fn require_store_version(conn: &Connection) -> Result<(), CoreError> {
-    conn.query_row(STORE_STATE_SQL, [], |row| {
-        row.get::<_, i64>(0)
-            .and_then(|found| row.get::<_, bool>(1).map(|empty| (found, empty)))
-    })
-    .map_err(SqliteStore::into_storage_error)
-    .and_then(|(found, empty)| {
-        refusal(found, empty).map_or(Ok(()), |refusal| {
-            keep_log(conn);
-            Err(CoreError::from(refusal))
-        })
-    })
+    judge(conn, read_state(conn))
 }
 
 fn refusal(found: i64, empty: bool) -> Option<StoreVersionRefusalV1> {
@@ -68,7 +77,7 @@ pub(super) fn require_finished_database(conn: &Connection) -> Result<(), CoreErr
 }
 
 /// A write-ahead log left by a crash stays as it is: closing must not fold it into the file.
-fn keep_log(conn: &Connection) {
+pub(super) fn keep_log(conn: &Connection) {
     if conn
         .path()
         .and_then(|path| std::fs::metadata(format!("{path}-wal")).ok())
@@ -80,29 +89,29 @@ fn keep_log(conn: &Connection) {
 }
 
 impl SqliteStore {
-    /// Refuse the database at `path` when it has another store version, writing nothing.
+    /// Refuse the database at `path` unless it is new or of this store version, writing nothing.
     ///
-    /// A path without a readable database is left to the open that follows.
+    /// What does not open, or is no database, has no version: the open that follows refuses or
+    /// creates it.
     ///
     /// # Errors
-    /// Returns the refusal of a newer database, or of one this version did not make.
-    pub fn refuse_other_store_version(path: &str) -> Result<(), StoreVersionRefusalV1> {
+    /// Returns [`CoreError::StoreVersion`] for another version, else why the version is unread.
+    pub fn refuse_other_store_version(path: &str) -> Result<(), CoreError> {
         open_ordinary_filename(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE.union(OpenFlags::SQLITE_OPEN_URI),
         )
-        .and_then(|conn| {
-            Self::configure_busy_timeout(&conn, SQLITE_BUSY_TIMEOUT)
-                .map_err(Self::into_storage_error)
-                .and_then(|()| require_store_version(&conn))
-        })
-        .map_or_else(
-            |error| match error {
-                CoreError::StoreVersion(refusal) => Err(refusal),
-                _ => Ok(()),
-            },
-            Ok,
-        )
+        .ok()
+        .map_or(Ok(()), |conn| Self::require_readable_version(&conn))
+    }
+
+    fn require_readable_version(conn: &Connection) -> Result<(), CoreError> {
+        Self::configure_busy_timeout(conn, SQLITE_BUSY_TIMEOUT)
+            .map_err(Self::into_storage_error)
+            .and_then(|()| match read_state(conn) {
+                Err(error) if error.sqlite_error_code() == Some(ErrorCode::NotADatabase) => Ok(()),
+                state => judge(conn, state),
+            })
     }
 
     /// Create the first tables and mark the database unfinished, in one transaction.
@@ -216,10 +225,16 @@ mod tests {
         }
     }
 
+    fn precheck(path: &str) -> Option<StoreVersionRefusalV1> {
+        SqliteStore::refuse_other_store_version(path)
+            .err()
+            .and_then(CoreError::into_store_version)
+    }
+
     /// Every way to open `path` refuses with `expected` and changes no file.
     fn assert_refused(directory: &Path, path: &str, expected: StoreVersionRefusalV1) -> TestResult {
         let before = files(directory)?;
-        assert_eq!(SqliteStore::refuse_other_store_version(path), Err(expected));
+        assert_eq!(precheck(path), Some(expected));
         assert_eq!(files(directory)?, before);
         assert_eq!(opened(SqliteStore::open(path)), Some(expected));
         assert_eq!(files(directory)?, before);
@@ -234,12 +249,12 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let path = text(&directory.path().join("store.db"))?.to_owned();
         std::fs::write(&path, [])?;
-        assert_eq!(SqliteStore::refuse_other_store_version(&path), Ok(()));
+        SqliteStore::refuse_other_store_version(&path)?;
         drop(SqliteStore::open(&path)?);
         let (version, objects) = state(&path)?;
         assert_eq!(version, STORE_VERSION);
         assert!(objects > 0);
-        assert_eq!(SqliteStore::refuse_other_store_version(&path), Ok(()));
+        SqliteStore::refuse_other_store_version(&path)?;
         drop(SqliteStore::open(&path)?);
         drop(SqliteStore::open_read_only(&path)?);
         Ok(())
@@ -287,8 +302,8 @@ mod tests {
         )
     }
 
-    #[test]
-    fn a_log_left_by_a_crash_is_not_folded_into_a_refused_database() -> TestResult {
+    /// What a crash leaves of a newer database whose version is only in its log.
+    fn crashed_newer_store() -> TestResult<tempfile::TempDir> {
         let source = tempfile::tempdir()?;
         let original = changed_store(source.path(), "")?;
         let writer = Connection::open(&original)?;
@@ -299,6 +314,12 @@ mod tests {
             std::fs::copy(source.path().join(name), copy.path().join(name))?;
         }
         drop(writer);
+        Ok(copy)
+    }
+
+    #[test]
+    fn a_log_left_by_a_crash_is_not_folded_into_a_refused_database() -> TestResult {
+        let copy = crashed_newer_store()?;
         let path = text(&copy.path().join("store.db"))?.to_owned();
         let before = files(copy.path())?;
         assert!(before
@@ -306,7 +327,7 @@ mod tests {
             .is_some_and(|log| !log.is_empty()));
         let newer = StoreVersionRefusalV1::Newer { found: 2 };
         for refused in [
-            SqliteStore::refuse_other_store_version(&path).err(),
+            precheck(&path),
             opened(SqliteStore::open(&path)),
             opened(SqliteStore::open_read_only(&path)),
         ] {
@@ -318,21 +339,53 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_log_is_not_folded_into_a_database_whose_version_cannot_be_read() -> TestResult {
+        let copy = crashed_newer_store()?;
+        let before = files(copy.path())?;
+        let mut connection = Connection::open(copy.path().join("store.db"))?;
+        // The log is now open, so a close would fold it in.
+        connection.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))?;
+        connection.authorizer(Some(|_: AuthContext<'_>| Authorization::Deny))?;
+        assert!(matches!(
+            require_store_version(&connection),
+            Err(CoreError::Storage(_))
+        ));
+        drop(connection);
+        let after = files(copy.path())?;
+        assert_eq!(after.get("store.db"), before.get("store.db"));
+        assert_eq!(after.get("store.db-wal"), before.get("store.db-wal"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_version_that_cannot_be_read_is_not_reported_as_fine() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = changed_store(directory.path(), "")?;
+        let holder = Connection::open(&path)?;
+        holder.execute_batch("PRAGMA locking_mode = EXCLUSIVE; PRAGMA user_version = 2")?;
+        let error = SqliteStore::refuse_other_store_version(&path)
+            .err()
+            .ok_or("an unread version passed")?;
+        assert!(error.to_string().contains("locked"), "{error}");
+        drop(holder);
+        assert_eq!(
+            precheck(&path),
+            Some(StoreVersionRefusalV1::Newer { found: 2 })
+        );
+        Ok(())
+    }
+
     #[test]
     fn a_path_without_a_readable_database_is_left_to_the_open() -> TestResult {
         let directory = tempfile::tempdir()?;
         let missing = directory.path().join("missing.db");
-        assert_eq!(
-            SqliteStore::refuse_other_store_version(text(&missing)?),
-            Ok(())
-        );
+        SqliteStore::refuse_other_store_version(text(&missing)?)?;
         assert!(!missing.exists());
         let garbage = directory.path().join("garbage.db");
         std::fs::write(&garbage, [7_u8; 4096])?;
-        assert_eq!(
-            SqliteStore::refuse_other_store_version(text(&garbage)?),
-            Ok(())
-        );
+        SqliteStore::refuse_other_store_version(text(&garbage)?)?;
         assert!(matches!(
             SqliteStore::open(text(&garbage)?),
             Err(CoreError::Storage(_))
@@ -447,7 +500,7 @@ mod tests {
                 assert_eq!(version, UNFINISHED, "{stage}");
             }
             assert!(SqliteStore::open_read_only(&path).is_err(), "{stage}");
-            assert_eq!(SqliteStore::refuse_other_store_version(&path), Ok(()));
+            SqliteStore::refuse_other_store_version(&path)?;
             assert_eq!(layout_digest(&path)?, STORE_LAYOUT_DIGEST, "{stage}");
             assert_eq!(state(&path)?.0, STORE_VERSION, "{stage}");
             let mode: String =
@@ -473,36 +526,88 @@ mod tests {
         Ok(())
     }
 
+    /// Creates a new store at `path`, running `other` the first time it reaches `stage`, and
+    /// returns how that first creation ended.
+    #[cfg(target_os = "linux")]
+    fn creating_while(
+        path: &str,
+        stage: &'static str,
+        other: impl FnOnce() + Send + 'static,
+    ) -> TestResult<Result<(), CoreError>> {
+        let mut other = Some(other);
+        let mut connection = Connection::open(path)?;
+        connection.authorizer(Some(move |context: AuthContext<'_>| {
+            if at_stage(&context.action, stage) {
+                if let Some(run) = other.take() {
+                    run();
+                }
+            }
+            Authorization::Allow
+        }))?;
+        let mut store = SqliteStore::with_connection(
+            connection,
+            None,
+            Box::new(pos_crypto::chain::Blake3Hasher),
+            0,
+        );
+        Ok(store.finish_open(true, false))
+    }
+
+    /// Creates a new store while a second open of it runs at `stage`; returns what the
+    /// second one said, after checking that the first one left a whole store.
+    #[cfg(target_os = "linux")]
+    fn second_open_at(stage: &'static str) -> TestResult<Option<String>> {
+        let directory = tempfile::tempdir()?;
+        let path = text(&directory.path().join("store.db"))?.to_owned();
+        let (sender, receiver) = mpsc::channel();
+        let second = path.clone();
+        creating_while(&path, stage, move || {
+            let said = SqliteStore::open(&second)
+                .err()
+                .map(|error| error.to_string());
+            // The test asserts on the answer, so a lost send fails it.
+            drop(sender.send(said));
+        })??;
+        assert_eq!(state(&path)?.0, STORE_VERSION, "{stage}");
+        assert_eq!(layout_digest(&path)?, STORE_LAYOUT_DIGEST, "{stage}");
+        Ok(receiver.try_recv()?)
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
-    fn opening_one_new_database_at_once_never_leaves_half_a_store() -> TestResult {
-        for _ in 0..16 {
-            let directory = tempfile::tempdir()?;
-            let path = text(&directory.path().join("store.db"))?.to_owned();
-            let start = std::sync::Barrier::new(4);
-            let failures = std::thread::scope(|scope| {
-                let openers = (0..4)
-                    .map(|_| {
-                        scope.spawn(|| {
-                            start.wait();
-                            SqliteStore::open(&path)
-                                .err()
-                                .map(|error| error.to_string())
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                openers
-                    .into_iter()
-                    .filter_map(|opener| opener.join().unwrap_or_else(|_| Some("panic".to_owned())))
-                    .collect::<Vec<_>>()
-            });
-            assert!(failures.len() < 4, "{failures:?}");
-            assert!(
-                failures.iter().all(|failure| failure.contains("locked")),
-                "{failures:?}"
-            );
-            assert_eq!(state(&path)?.0, STORE_VERSION);
-            drop(SqliteStore::open(&path)?);
-        }
+    fn a_second_open_during_creation_is_busy_and_the_first_completes() -> TestResult {
+        let said = second_open_at("erasure_records")?.ok_or("the second open succeeded")?;
+        assert!(said.contains("locked"), "{said}");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_second_open_before_the_log_switch_finishes_the_same_store() -> TestResult {
+        assert_eq!(second_open_at("journal_mode=WAL")?, None);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reader_at_the_log_switch_makes_the_open_busy_and_the_next_one_finishes() -> TestResult {
+        let directory = tempfile::tempdir()?;
+        let path = text(&directory.path().join("store.db"))?.to_owned();
+        let reader = Connection::open(&path)?;
+        let (sender, receiver) = mpsc::channel();
+        let first = creating_while(&path, "journal_mode=WAL", move || {
+            let held = reader.execute_batch("BEGIN; SELECT count(*) FROM sqlite_master");
+            // The reader keeps its read lock until the test drops it.
+            drop(sender.send((reader, held.map_err(|error| error.to_string()))));
+        })?;
+        let (reader, held) = receiver.try_recv()?;
+        held?;
+        let error = first.err().ok_or("the log switched under a reader")?;
+        assert!(error.to_string().contains("locked"), "{error}");
+        drop(reader);
+        assert_eq!(state(&path)?.0, UNFINISHED);
+        drop(SqliteStore::open(&path)?);
+        assert_eq!(state(&path)?.0, STORE_VERSION);
         Ok(())
     }
 
