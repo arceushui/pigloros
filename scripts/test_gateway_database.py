@@ -1047,7 +1047,7 @@ class Drill(unittest.TestCase):
         program = self.work / "program"
         program.touch()
         with contextlib.redirect_stderr(io.StringIO()), mock.patch.object(drill, "rehearse") as run:
-            status = drill.main([str(program), str(program)], bare_host=bare_host)
+            status = drill.main([str(program)] * 3, bare_host=bare_host)
         self.assertEqual(status, 1)
         run.assert_not_called()
 

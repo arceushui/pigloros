@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """Rehearse a rollback by restore with two Gateway programs.
 
-    drill_gateway_rollback.py <prior program> <new program> [--work <directory>]
+    drill_gateway_rollback.py <prior program> <new program> <signer tool>
+                              [--work <directory>]
 
 It works on a database of its own, in an empty directory, and prints one JSON
-report. It needs a host that never had a Gateway, systemd 255 and Linux 6.4 or
-newer, and root or passwordless sudo, because the Local Principal is provisioned
-under a transient systemd unit. It backs up and restores with
+report. The database has an erasure identity and resident keys, without which the
+Gateway stores no Preference; the signer tool, ``sign-conformance-report``, signs
+its erasure bundle. It needs a host that never had a Gateway, systemd 255 and
+Linux 6.4 or newer, and root or passwordless sudo, because the programs run under
+transient systemd units. The Gateway keeps its trust state under
+``/var/lib/pigloros`` whatever database it serves: the drill makes that directory
+and removes it. It backs up and restores with
 ``deploy/systemd/piglor-gateway-database.py``. The prior program must be a build
-that puts a store version in its database.
+that puts a store version in its database and has resident keys.
 """
 
 from __future__ import annotations
@@ -33,7 +38,8 @@ ROOT = Path(__file__).resolve().parents[1]
 INSTALL_STATE = (Path("/var/lib/pigloros"), Path("/var/lib/pigloros-owner-store"))
 REAL_STATE = (*INSTALL_STATE, Path("/var/lib/private"))
 PROFILE = "gateway-mode-local-v1"
-PRINCIPAL_UNIT = "piglor-gateway-local-principal-provision"
+SERVE_UNIT = "piglor-gateway"
+BUNDLE_ROOT = "erasure-bundle/local"
 ACTOR = "01JC0GATEWAYQ0CA1ACT0R0000"
 PRINCIPAL = f"""principal_id = "01JC0GATEWAYQ0CA1PR1NC1PA1"
 trust_domain = "local"
@@ -62,6 +68,8 @@ def load_database_tool():
 
 sys.dont_write_bytecode = True
 tool = load_database_tool()
+
+import check_resident_keys_systemd as keys_drill  # noqa: E402
 
 
 class DrillError(Exception):
@@ -109,25 +117,163 @@ def require_throwaway(work: Path) -> None:
         raise DrillError(f"{work} isn't an empty directory")
 
 
-def provision_under_systemd(program: Path, database: Path, document: Path) -> None:
-    """The one-shot command, which accepts only its own unit's credentials."""
-    sudo = [] if os.geteuid() == 0 else ["sudo"]
-    command = [
-        *sudo,
+def as_root(*command: str) -> list[str]:
+    return [*([] if os.geteuid() == 0 else ["sudo"]), *command]
+
+
+def unit_command(
+    unit: str, program: Path, credentials: dict, arguments: tuple, *properties: str
+) -> list[str]:
+    """``program`` as this user under a transient unit that holds ``credentials``."""
+    return as_root(
         "systemd-run",
-        f"--unit={PRINCIPAL_UNIT}",
+        f"--unit={unit}",
         "--collect",
         "--wait",
         "--pipe",
         "--quiet",
         f"--property=User={pwd.getpwuid(os.getuid()).pw_name}",
-        f"--property=LoadCredential=pigloros.local-principal:{document}",
+        *(f"--property={entry}" for entry in properties),
+        *(f"--property=LoadCredential={name}:{path}" for name, path in credentials.items()),
         "--",
         str(program),
-        "provision-local-principal",
-        str(database),
-    ]
-    subprocess.run(command, check=True, stdin=subprocess.DEVNULL, stdout=sys.stderr)
+        *map(str, arguments),
+    )
+
+
+class KeyedHost:
+    """What serving a throwaway database with resident keys takes of this host."""
+
+    def __init__(self, signer: Path, work: Path) -> None:
+        self.signer = signer
+        self.secrets = work / "credentials"
+        self.ready = False
+        self.made_trust_state = False
+
+    def credentials(self, *names: str) -> dict:
+        return {name: self.secrets / name for name in names}
+
+    def run_unit(self, unit: str, program: Path, names: tuple, *arguments: object) -> None:
+        """A command that accepts only its own unit's credentials."""
+        command = unit_command(unit, program, self.credentials(*names), arguments)
+        subprocess.run(command, check=True, stdin=subprocess.DEVNULL, stdout=sys.stderr)
+
+    def sign(self, *arguments: object) -> str:
+        """The last word that the signer tool prints."""
+        command = [str(self.signer), *map(str, arguments)]
+        done = subprocess.run(command, check=True, capture_output=True, text=True)
+        return done.stdout.split()[-1]
+
+    def sign_with_passphrase(self, prompts: tuple, *arguments: object) -> str:
+        command = [str(self.signer), *map(str, arguments)]
+        answers = [(prompt, keys_drill.passphrase) for prompt in prompts]
+        code, output = keys_drill.at_terminal(command, answers)
+        if code != 0:
+            raise DrillError(f"{arguments[0]} failed: {output[-300:]}")
+        return output
+
+    def trust_anchor(self, bundle_key: Path, genesis: Path) -> str:
+        """Makes the bundle key and the genesis trust policy; returns the anchor."""
+        output = self.sign_with_passphrase(
+            ("New passphrase: ", "Repeat the new passphrase: "),
+            "generate-key",
+            "--out",
+            bundle_key,
+        )
+        bundle_root = output.split("public-key ")[1].split()[0]
+        valid_through = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 86400))
+        genesis_digest = self.sign(
+            "trust-snapshot",
+            *("--operator-key", keys_drill.OPERATOR_SEED),
+            *("--bundle-root", f"{BUNDLE_ROOT}={bundle_root}"),
+            *("--policy-id", "pigloros-local", "--epoch", "1"),
+            *("--valid-through", valid_through, "--out", genesis),
+        )
+        operator = self.sign("public-key", "--key", keys_drill.OPERATOR_SEED)
+        return (
+            'policy_id = "pigloros-local"\n'
+            f'operator_public_key = "{operator}"\n'
+            f'genesis_digest = "{genesis_digest}"\n'
+            'deployment_scope = "local"\n'
+        )
+
+    def set_up(self, program: Path, database: Path) -> None:
+        """Gives the database a Principal, an erasure identity and resident keys."""
+        self.secrets.mkdir(mode=0o700)
+        owner = str(os.getuid())
+        directory = str(INSTALL_STATE[0])
+        subprocess.run(as_root("install", "-d", "-m", "0700", "-o", owner, directory), check=True)
+        self.made_trust_state = True
+        bundle_key, genesis = self.secrets / "bundle.pem", self.secrets / "genesis.tps1"
+        for name, content in (
+            ("pigloros.release-trust", self.trust_anchor(bundle_key, genesis).encode()),
+            ("pigloros.local-erasure-signer", os.urandom(32)),
+            ("pigloros.local-principal", PRINCIPAL.encode()),
+            ("pigloros.resident-keys", os.urandom(32)),
+        ):
+            (self.secrets / name).write_bytes(content)
+        bundle = self.secrets / "pigloros.local-erasure-bundle"
+        self.run_unit(
+            "piglor-gateway-trust-state-provision",
+            program,
+            ("pigloros.release-trust",),
+            "provision-trust-state",
+            genesis,
+        )
+        self.run_unit(
+            "piglor-gateway-local-principal-provision",
+            program,
+            ("pigloros.local-principal",),
+            "provision-local-principal",
+            database,
+        )
+        self.run_unit(
+            "piglor-gateway-local-erasure-provision",
+            program,
+            ("pigloros.local-erasure-signer", "pigloros.release-trust"),
+            "provision-local-erasure",
+            database,
+            *("--issued-by", BUNDLE_ROOT, "--signer-owner", "pigloros.local-erasure-signer"),
+            *("--out", bundle),
+        )
+        self.sign_with_passphrase(
+            ("Passphrase: ",),
+            "sign-erasure-bundle",
+            *("--bundle", bundle, "--key", bundle_key),
+            *("--out", self.secrets / "pigloros.local-erasure-bundle-signature"),
+        )
+        self.run_unit(
+            "piglor-gateway-resident-keys-switch-on",
+            program,
+            ("pigloros.resident-keys",),
+            *("resident-keys", "switch-on", database),
+        )
+        self.ready = True
+
+    def serve_command(self, program: Path, port: int, database: Path) -> list[str]:
+        arguments = ("serve", "--profile", PROFILE, f"127.0.0.1:{port}", database)
+        credentials = {}
+        # Only the serve before the set-up, which binds the database, has no keys.
+        if self.ready:
+            arguments += ("--require-local-erasure",)
+            names = (*keys_drill.ERASURE_CREDENTIALS, "pigloros.resident-keys")
+            credentials = self.credentials(*names)
+        runtime = ("RuntimeDirectory=pigloros", "RuntimeDirectoryMode=0750")
+        return unit_command(SERVE_UNIT, program, credentials, arguments, *runtime)
+
+    def stop(self, process: subprocess.Popen) -> None:
+        unit = f"{SERVE_UNIT}.service"
+        # A unit that already ended is gone, and there is nothing to say about that.
+        subprocess.run(as_root("systemctl", "stop", unit), capture_output=True, check=False)
+        try:
+            process.wait(60)
+        except subprocess.TimeoutExpired:
+            subprocess.run(as_root("systemctl", "kill", "--signal=KILL", unit), check=False)
+            process.wait()
+
+    def clean_up(self) -> None:
+        if self.made_trust_state:
+            subprocess.run(as_root("rm", "-rf", str(INSTALL_STATE[0])), check=True)
 
 
 class Client:
@@ -205,29 +351,22 @@ def wait_until_healthy(process: subprocess.Popen, client: Client, log: Path) -> 
 
 
 @contextlib.contextmanager
-def serving(program: Path, database: Path, log: Path) -> Iterator[Client]:
+def serving(program: Path, database: Path, log: Path, host: KeyedHost) -> Iterator[Client]:
     """Serve ``database`` with ``program`` until the block ends."""
     port = free_port()
-    command = [str(program), "serve", "--profile", PROFILE, f"127.0.0.1:{port}", str(database)]
     with log.open("ab") as output:
         process = subprocess.Popen(
-            command,
+            host.serve_command(program, port, database),
             stdin=subprocess.DEVNULL,
             stdout=output,
             stderr=output,
-            env={"PATH": "/usr/bin:/bin"},
         )
         try:
             client = Client(port)
             wait_until_healthy(process, client, log)
             yield client
         finally:
-            process.terminate()
-            try:
-                process.wait(60)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+            host.stop(process)
     if process.returncode != 0:
         raise DrillError(f"{program} exited {process.returncode} when stopped")
 
@@ -251,23 +390,24 @@ def drill_host(database: Path, program: Path):
 class Rehearsal:
     """The steps of one drill; each returns whether it passed and what it saw."""
 
-    def __init__(self, prior: Path, new: Path, work: Path, provision: Callable) -> None:
-        self.prior, self.new, self.work, self.provision = prior, new, work, provision
+    def __init__(self, prior: Path, new: Path, work: Path, host: KeyedHost) -> None:
+        self.prior, self.new, self.work, self.host = prior, new, work, host
         self.database = work / "state/gateway.db"
         self.log = work / "gateway.log"
         self.digests: dict = {}
         self.contract_version = None
-        for directory in ("state", "backups", "upgraded", "upgraded-run"):
+        for directory in ("state", "backups", "upgraded"):
             (work / directory).mkdir(mode=0o700, parents=True)
+
+    def serving(self, program: Path) -> contextlib.AbstractContextManager:
+        return serving(program, self.database, self.log, self.host)
 
     def prior_serves(self) -> tuple[bool, dict]:
         # A first serve binds the database, which provisioning needs.
-        with serving(self.prior, self.database, self.log):
+        with self.serving(self.prior):
             pass
-        document = self.work / "local-principal.toml"
-        document.write_text(PRINCIPAL, encoding="utf-8")
-        self.provision(self.prior, self.database, document)
-        with serving(self.prior, self.database, self.log) as client:
+        self.host.set_up(self.prior, self.database)
+        with self.serving(self.prior) as client:
             self.kept = ["/v1/session", *client.write("before")]
             self.before = client.answers(self.kept)
             session = json.loads(client.request("GET", "/v1/session")[1])
@@ -281,7 +421,7 @@ class Rehearsal:
         return True, {}
 
     def new_serves(self) -> tuple[bool, dict]:
-        with serving(self.new, self.database, self.log) as client:
+        with self.serving(self.new) as client:
             seen = client.answers(self.kept)
             self.added = client.write("after")
             added = client.answers(self.added)
@@ -295,11 +435,11 @@ class Rehearsal:
         # As in the runbook: restore while the new program is still the installed one.
         host = drill_host(self.database, self.new)
         with contextlib.redirect_stdout(sys.stderr):
-            tool.restore(host, self.backup, without_resident_keys=True)
+            tool.restore(host, self.backup, without_resident_keys=False)
         return True, {}
 
     def prior_serves_restored(self) -> tuple[bool, dict]:
-        with serving(self.prior, self.database, self.log) as client:
+        with self.serving(self.prior) as client:
             seen = client.answers(self.kept)
             gone = client.answers(self.added)
             status, body = client.request("GET", "/v2/session")
@@ -313,11 +453,13 @@ class Rehearsal:
 
     def prior_on_upgraded(self) -> str:
         """For information: whether the prior program opens the newer database."""
-        copy = self.work / "upgraded-run/gateway.db"
-        tool.copy_plain(self.upgraded, copy)
+        # In place of the restored one: the key file stays beside it and is never copied.
+        with contextlib.redirect_stdout(sys.stderr):
+            host = drill_host(self.database, self.prior)
+            tool.restore(host, self.upgraded, without_resident_keys=False)
         opened = False
         try:
-            with serving(self.prior, copy, self.log):
+            with self.serving(self.prior):
                 opened = True
         except DrillError as error:
             print(f"the prior program on the upgraded database: {error}", file=sys.stderr)
@@ -325,6 +467,7 @@ class Rehearsal:
 
 
 FAILURES = (
+    AssertionError,  # from the terminal that the signer tool is driven through
     DrillError,
     tool.Refused,
     OSError,
@@ -342,9 +485,9 @@ STEPS = (
 )
 
 
-def rehearse(prior: Path, new: Path, work: Path, provision: Callable) -> dict:
+def rehearse(prior: Path, new: Path, work: Path, host: KeyedHost) -> dict:
     """Run every step; after one that didn't pass, the rest are skipped and nothing is claimed."""
-    rehearsal = Rehearsal(prior, new, work, provision)
+    rehearsal = Rehearsal(prior, new, work, host)
     steps = []
     stopped = False
     for name, action in STEPS:
@@ -377,19 +520,17 @@ def rehearse(prior: Path, new: Path, work: Path, provision: Callable) -> dict:
     }
 
 
-def main(
-    argv: list[str] | None = None,
-    provision: Callable = provision_under_systemd,
-    bare_host: Callable[[], None] = require_bare_host,
-) -> int:
+def main(argv: list[str] | None = None, bare_host: Callable[[], None] = require_bare_host) -> int:
     parser = argparse.ArgumentParser(description="Rehearse a rollback by restore.")
     parser.add_argument("prior", type=Path)
     parser.add_argument("new", type=Path)
+    parser.add_argument("signer", type=Path, help="sign-conformance-report")
     parser.add_argument("--work", type=Path, help="an empty directory; default: a new one")
     arguments = parser.parse_args(argv)
     prior, new = arguments.prior.resolve(), arguments.new.resolve()
+    signer = arguments.signer.resolve()
     try:
-        for program in (prior, new):
+        for program in (prior, new, signer):
             if not program.is_file():
                 raise DrillError(f"there is no program {program}")
         bare_host()
@@ -397,7 +538,11 @@ def main(
             require_throwaway(arguments.work)
         work = arguments.work or Path(tempfile.mkdtemp(prefix="gateway-rollback-drill-"))
         print(f"working in {work.resolve()}", file=sys.stderr)
-        report = rehearse(prior, new, work.resolve(), provision)
+        host = KeyedHost(signer, work.resolve())
+        try:
+            report = rehearse(prior, new, work.resolve(), host)
+        finally:
+            host.clean_up()
     except (DrillError, OSError) as error:
         print(f"refused: {error}", file=sys.stderr)
         return 1

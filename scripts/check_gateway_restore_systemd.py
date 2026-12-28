@@ -136,10 +136,10 @@ def reset_host() -> None:
     said("systemctl", "reset-failed", "piglor-gateway*")
 
 
-def rehearse_rollback(gateway: str) -> None:
+def rehearse_rollback(gateway: str, signer_tool: str) -> None:
     """The rollback drill, with one program as both: a real prior one isn't chosen yet."""
     done = subprocess.run(
-        [str(ROOT / "scripts/drill_gateway_rollback.py"), gateway, gateway],
+        [str(ROOT / "scripts/drill_gateway_rollback.py"), gateway, gateway, signer_tool],
         capture_output=True,
         text=True,
         timeout=TIMEOUT,
@@ -579,7 +579,7 @@ def main() -> None:
     gateway, signer_tool = (str(pathlib.Path(argument).resolve()) for argument in sys.argv[1:3])
     reset_host()
     try:
-        rehearse_rollback(gateway)
+        rehearse_rollback(gateway, signer_tool)
         for mode in SERVE_UNITS:
             reset_host()
             run_mode(mode, gateway, signer_tool)

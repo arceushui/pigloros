@@ -397,10 +397,12 @@ Fork admission has further limits
 The drill runs both programs on a throwaway database. Use a throwaway host **that never had a
 Gateway**: no `piglor-gateway` unit, no `/var/lib/pigloros` and no `/var/lib/pigloros-owner-store`.
 It needs systemd 255 or newer on Linux 6.4 or newer, `sudo` without a password, and a copy of this
-repository.
+repository. It also needs the tool that signs your erasure bundle, `sign-conformance-report`, and
+both programs must have [resident keys](resident-keys-operator-guide.md): without them the Gateway
+stores no Preference.
 
 ```bash
-python3 scripts/drill_gateway_rollback.py <previous program> <new program>
+python3 scripts/drill_gateway_rollback.py <previous program> <new program> <signer tool>
 ```
 
 It prints one JSON report: each step with `pass`, `fail` or `skipped`, the writes that a rollback
