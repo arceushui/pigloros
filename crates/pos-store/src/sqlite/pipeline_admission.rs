@@ -4,8 +4,8 @@
 //!
 //! These tables are unreleased pre-product V1 state (they are not on `main`),
 //! so their shape is replaced rather than migrated. Opening a file whose
-//! `pipeline_admission_receipts` table predates the `scope_key`,
-//! `attempt_id`, and `draft_batch_digest` columns fails closed with a storage
+//! `pipeline_admission_receipts` table predates the `scope_key` and `sealed`
+//! columns fails closed with a storage
 //! error: `CREATE TABLE IF NOT EXISTS` keeps the old table, so a writable
 //! open cannot build the scope index on it and a read-only open fails the
 //! exact column comparison. Both receipt indexes are validated on every
@@ -30,17 +30,22 @@ use pos_core::{
     error::CoreError,
     ids::TimelineId,
     store::{checked_append_identity_expires_at, AppendDedupKey, AppendDedupScope, PurgeOutcome},
-    ErasureProtectedOperationV1, Hash, PipelineAdmissionBasisV1, PipelineAdmissionFencePublisherV1,
-    PipelineAdmissionFenceV1, PipelineAdmissionPortV1, PipelineAttemptIdV1,
-    PipelineContractErrorV1, PipelineOutcomeV1, PipelineReceiptLookupV1,
+    ErasureProtectedOperationV1, Hash, PersonKeyColumnV1, PersonRecordRefV1,
+    PipelineAdmissionBasisV1, PipelineAdmissionFencePublisherV1, PipelineAdmissionFenceV1,
+    PipelineAdmissionPortV1, PipelineAttemptIdV1, PipelineContractErrorV1, PipelineOutcomeV1,
+    PipelineReceiptLookupV1,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 
+use super::counterfactual_store::sealed_row::{
+    key_columns, open_values, seal_values, stored_row_key, KeyColumnsV1,
+};
 use super::{
     begin_immediate_scope, finish_immediate_scope, gateway_mode_binding::commit_epoch_at,
     normalize_schema_sql, read_authority_state, sqlite_schema_ddl, SqliteSchemaColumn,
     SqliteSchemaTable, SqliteStore,
 };
+use crate::person_seal::PersonSealerV1;
 use crate::{
     committed_pipeline_receipt, evaluate_pipeline_admission,
     factual_tick_plan::{FactualInstallV1, PlannedTickV1},
@@ -99,24 +104,6 @@ const PIPELINE_ADMISSION_SCHEMA_TABLES: &[SqliteSchemaTable] = &[
                 primary_key: false,
             },
             SqliteSchemaColumn {
-                name: "attempt_id",
-                kind: "BLOB",
-                not_null: true,
-                primary_key: false,
-            },
-            SqliteSchemaColumn {
-                name: "basis_digest",
-                kind: "BLOB",
-                not_null: true,
-                primary_key: false,
-            },
-            SqliteSchemaColumn {
-                name: "draft_batch_digest",
-                kind: "BLOB",
-                not_null: true,
-                primary_key: false,
-            },
-            SqliteSchemaColumn {
                 name: "first_local_seq",
                 kind: "INTEGER",
                 not_null: true,
@@ -134,16 +121,18 @@ const PIPELINE_ADMISSION_SCHEMA_TABLES: &[SqliteSchemaTable] = &[
                 not_null: true,
                 primary_key: false,
             },
-            optional_column!("sealed", "BLOB"),
+            SqliteSchemaColumn {
+                name: "sealed",
+                kind: "BLOB",
+                not_null: true,
+                primary_key: false,
+            },
             optional_column!("key_person", "TEXT"),
             optional_column!("key_epoch", "INTEGER"),
         ],
         constraints: &[
             "CHECK (length(dedup_key) = 32)",
             "CHECK (length(scope_key) = 32)",
-            "CHECK (length(attempt_id) = 16)",
-            "CHECK (length(basis_digest) = 32)",
-            "CHECK (length(draft_batch_digest) = 32)",
             "CHECK (first_local_seq >= 1)",
             "CHECK (event_count >= 1)",
         ],
@@ -163,15 +152,26 @@ const PIPELINE_ADMISSION_RECEIPT_INDEXES: &[(&str, &str)] = &[
     ),
 ];
 
-/// Retained exact-retry row for one committed admitted batch.
+/// The table that a receipt's sealed column belongs to.
+const RECEIPTS_TABLE_NAME: &str = "pipeline_admission_receipts";
+
+/// Retained exact-retry row for one committed admitted batch. Its attempt and
+/// digests stay sealed until the row is known to be of the asked Timeline.
 struct RetainedPipelineReceiptV1 {
+    dedup_key: AppendDedupKey,
     timeline: String,
-    attempt_id: [u8; 16],
-    basis_digest: Vec<u8>,
-    draft_batch_digest: [u8; 32],
     first_local_seq: u64,
     event_count: usize,
     expires_at: WallTime,
+    sealed: Vec<u8>,
+    key_columns: KeyColumnsV1,
+}
+
+/// The opened values of one retained receipt row.
+struct ReceiptValuesV1 {
+    attempt_id: Vec<u8>,
+    basis_digest: Vec<u8>,
+    draft_batch_digest: Hash,
 }
 
 /// Where an admitted batch lands in its Timeline.
@@ -192,37 +192,66 @@ impl BatchPositionV1 {
     }
 }
 
-/// Raw integer columns of one retained receipt row before range validation.
-type RetainedPipelineReceiptRowV1 = (String, [u8; 16], Vec<u8>, [u8; 32], i64, i64, i64);
+/// The columns of one retained receipt row before range validation: the
+/// Timeline, first local `seq`, Event count, expiry, sealed record, and key
+/// columns.
+type RetainedPipelineReceiptRowV1 = (String, i64, i64, i64, Vec<u8>, Option<String>, Option<i64>);
 
 impl RetainedPipelineReceiptV1 {
     /// Validate a raw row; an out-of-range integer is a storage error rather
     /// than a clamped value.
-    fn try_from_row(row: RetainedPipelineReceiptRowV1) -> Result<Self, CoreError> {
-        let (
-            timeline,
-            attempt_id,
-            basis_digest,
-            draft_batch_digest,
-            first_local_seq,
-            event_count,
-            expires_at,
-        ) = row;
+    fn try_from_row(
+        dedup_key: AppendDedupKey,
+        row: RetainedPipelineReceiptRowV1,
+    ) -> Result<Self, CoreError> {
+        let (timeline, first_local_seq, event_count, expires_at, sealed, person, epoch) = row;
         u64::try_from(first_local_seq)
             .and_then(|first_local_seq| {
                 usize::try_from(event_count).and_then(|event_count| {
                     u64::try_from(expires_at).map(|expires_at| Self {
+                        dedup_key,
                         timeline,
-                        attempt_id,
-                        basis_digest,
-                        draft_batch_digest,
                         first_local_seq,
                         event_count,
                         expires_at: WallTime::from_micros(expires_at),
+                        sealed,
+                        key_columns: (person, epoch),
                     })
                 })
             })
             .map_err(integer_out_of_range)
+    }
+
+    /// Open the row's values under the key it names. `timeline` is the row's
+    /// Timeline.
+    fn open(
+        &self,
+        sealer: &PersonSealerV1,
+        conn: &Connection,
+        timeline: TimelineId,
+    ) -> Result<ReceiptValuesV1, CoreError> {
+        let dedup_key = self.dedup_key.as_bytes();
+        let row_key = [PersonKeyColumnV1::Blob(&dedup_key)];
+        let record = PersonRecordRefV1 {
+            timeline,
+            table: RECEIPTS_TABLE_NAME,
+            row_key: &row_key,
+        };
+        let corrupt = || CoreError::Storage("a retained pipeline receipt is corrupt".to_owned());
+        stored_row_key(sealer, conn, &self.key_columns).and_then(|key| {
+            open_values::<3>(&key, &record, &self.sealed)
+                .ok()
+                .and_then(|[attempt_id, basis_digest, draft_batch_digest]| {
+                    <[u8; 32]>::try_from(draft_batch_digest)
+                        .ok()
+                        .map(|draft_batch_digest| ReceiptValuesV1 {
+                            attempt_id,
+                            basis_digest,
+                            draft_batch_digest: Hash::from_bytes(draft_batch_digest),
+                        })
+                })
+                .ok_or_else(corrupt)
+        })
     }
 }
 
@@ -337,13 +366,20 @@ impl SqliteStore {
         prefix: u64,
         record: &RetainedPipelineReceiptV1,
     ) -> Result<PipelineOutcomeV1, CoreError> {
-        if record.timeline != timeline.to_string()
-            || record.basis_digest.as_slice() != basis.digest().as_bytes()
-        {
+        if record.timeline != timeline.to_string() {
             return Ok(PipelineOutcomeV1::AdmissionConflict);
         }
-        self.retained_pipeline_events(timeline, prefix, record)
-            .and_then(|(events, epoch)| recovered_pipeline_receipt(basis, timeline, &events, epoch))
+        record
+            .open(&self.sealer(), &self.conn, timeline)
+            .and_then(|values| {
+                if values.basis_digest.as_slice() != basis.digest().as_bytes() {
+                    return Ok(PipelineOutcomeV1::AdmissionConflict);
+                }
+                self.retained_pipeline_events(timeline, prefix, record)
+                    .and_then(|(events, epoch)| {
+                        recovered_pipeline_receipt(basis, timeline, &events, epoch)
+                    })
+            })
     }
 
     /// The committed logical Events a retained receipt row names, with the
@@ -408,18 +444,25 @@ impl SqliteStore {
         attempt_id: PipelineAttemptIdV1,
         record: &RetainedPipelineReceiptV1,
     ) -> Result<PipelineReceiptLookupV1, CoreError> {
-        if record.timeline != timeline.to_string() || record.attempt_id != attempt_id.as_bytes() {
+        if record.timeline != timeline.to_string() {
             return Ok(PipelineReceiptLookupV1::Conflict);
         }
-        self.retained_pipeline_events(timeline, prefix, record)
-            .and_then(|(events, epoch)| {
-                retained_pipeline_receipt(
-                    attempt_id,
-                    timeline,
-                    Hash::from_bytes(record.draft_batch_digest),
-                    &events,
-                    epoch,
-                )
+        record
+            .open(&self.sealer(), &self.conn, timeline)
+            .and_then(|values| {
+                if values.attempt_id.as_slice() != attempt_id.as_bytes() {
+                    return Ok(PipelineReceiptLookupV1::Conflict);
+                }
+                self.retained_pipeline_events(timeline, prefix, record)
+                    .and_then(|(events, epoch)| {
+                        retained_pipeline_receipt(
+                            attempt_id,
+                            timeline,
+                            values.draft_batch_digest,
+                            &events,
+                            epoch,
+                        )
+                    })
             })
     }
 
@@ -513,6 +556,7 @@ impl SqliteStore {
                     .and_then(|()| {
                         write_receipt(
                             &self.conn,
+                            &self.sealer(),
                             basis,
                             timeline,
                             position.owned_head.saturating_add(1),
@@ -529,6 +573,7 @@ impl SqliteStore {
 /// receipt for the same idempotency key inside the same transaction.
 fn write_receipt(
     conn: &Connection,
+    sealer: &PersonSealerV1,
     basis: &PipelineAdmissionBasisV1,
     timeline: TimelineId,
     first_local_seq: u64,
@@ -543,36 +588,63 @@ fn write_receipt(
             })
         })
         .map_err(integer_out_of_range)
-        .and_then(|(first_local_seq, event_count, expires_at)| {
+        .and_then(|numbers| insert_receipt(conn, sealer, basis, timeline, numbers))
+}
+
+/// Seal the attempt and digests with a new salt and write the receipt row. A
+/// replaced row takes the new record and the key columns that open it.
+fn insert_receipt(
+    conn: &Connection,
+    sealer: &PersonSealerV1,
+    basis: &PipelineAdmissionBasisV1,
+    timeline: TimelineId,
+    (first_local_seq, event_count, expires_at): (i64, i64, i64),
+) -> Result<(), CoreError> {
+    let dedup_key = basis.attempt().idempotency().dedup_key.as_bytes();
+    let row_key = [PersonKeyColumnV1::Blob(&dedup_key)];
+    let record = PersonRecordRefV1 {
+        timeline,
+        table: RECEIPTS_TABLE_NAME,
+        row_key: &row_key,
+    };
+    let attempt_id = basis.attempt().attempt_id().as_bytes();
+    let basis_digest = basis.digest();
+    let draft_batch_digest = basis.batch().digest();
+    let values: [&[u8]; 3] = [
+        &attempt_id,
+        basis_digest.as_bytes(),
+        draft_batch_digest.as_bytes(),
+    ];
+    sealer
+        .sqlite_timeline_key(conn, timeline)
+        .and_then(|key| {
+            seal_values(&key, &record, &values).map(|sealed| (sealed, key_columns(&key)))
+        })
+        .and_then(|(sealed, (person, epoch))| {
             conn.execute(
                 "INSERT INTO pipeline_admission_receipts
-                 (dedup_key, timeline_id, scope_key, attempt_id, basis_digest,
-                  draft_batch_digest, first_local_seq, event_count, expires_at)
+                 (dedup_key, timeline_id, scope_key, first_local_seq, event_count,
+                  expires_at, sealed, key_person, key_epoch)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(dedup_key) DO UPDATE SET
                      timeline_id = excluded.timeline_id,
                      scope_key = excluded.scope_key,
-                     attempt_id = excluded.attempt_id,
-                     basis_digest = excluded.basis_digest,
-                     draft_batch_digest = excluded.draft_batch_digest,
                      first_local_seq = excluded.first_local_seq,
                      event_count = excluded.event_count,
-                     expires_at = excluded.expires_at",
+                     expires_at = excluded.expires_at,
+                     sealed = excluded.sealed,
+                     key_person = excluded.key_person,
+                     key_epoch = excluded.key_epoch",
                 params![
-                    basis
-                        .attempt()
-                        .idempotency()
-                        .dedup_key
-                        .as_bytes()
-                        .as_slice(),
+                    dedup_key.as_slice(),
                     timeline.to_string(),
                     basis.attempt().idempotency().scope.as_bytes().as_slice(),
-                    basis.attempt().attempt_id().as_bytes().as_slice(),
-                    basis.digest().as_bytes().as_slice(),
-                    basis.batch().digest().as_bytes().as_slice(),
                     first_local_seq,
                     event_count,
                     expires_at,
+                    sealed,
+                    person,
+                    epoch,
                 ],
             )
             .map(|_| ())
@@ -580,84 +652,23 @@ fn write_receipt(
         })
 }
 
-/// Remove one subject-scoped retry identity, whether an append identity or
-/// an admitted-batch receipt, inside the caller's cleanup transaction.
-pub(super) fn delete_scoped_identity(
-    conn: &Connection,
-    scope: AppendDedupScope,
-    key: &[u8],
-) -> Result<(), CoreError> {
-    conn.execute(
-        "DELETE FROM append_identities WHERE scope_key = ?1 AND dedup_key = ?2",
-        params![scope.as_bytes().as_slice(), key],
-    )
-    .and_then(|_| {
-        conn.execute(
-            "DELETE FROM pipeline_admission_receipts WHERE scope_key = ?1 AND dedup_key = ?2",
-            params![scope.as_bytes().as_slice(), key],
-        )
-    })
-    .map(|_| ())
-    .map_err(SqliteStore::into_storage_error)
-}
-
-/// Remove admission rows owned by a Timeline inside its deletion transaction.
-pub(super) fn delete_pipeline_admission_rows(
-    conn: &Connection,
-    timeline: &str,
-) -> Result<(), CoreError> {
-    conn.execute(
-        "DELETE FROM pipeline_admission_receipts WHERE timeline_id = ?1",
-        params![timeline],
-    )
-    .and_then(|_| {
-        conn.execute(
-            "DELETE FROM pipeline_admission_fences WHERE timeline_id = ?1",
-            params![timeline],
-        )
-    })
-    .map(|_| ())
-    .map_err(SqliteStore::into_storage_error)
-}
-
 fn read_retained_receipt(
     conn: &Connection,
     key: AppendDedupKey,
 ) -> Result<Option<RetainedPipelineReceiptV1>, CoreError> {
     conn.query_row(
-        "SELECT timeline_id, attempt_id, basis_digest, draft_batch_digest,
-                first_local_seq, event_count, expires_at
+        "SELECT timeline_id, first_local_seq, event_count, expires_at,
+                sealed, key_person, key_epoch
          FROM pipeline_admission_receipts WHERE dedup_key = ?1",
         params![key.as_bytes().as_slice()],
-        |row| {
-            row.get::<_, String>(0).and_then(|timeline| {
-                row.get::<_, [u8; 16]>(1).and_then(|attempt_id| {
-                    row.get::<_, Vec<u8>>(2).and_then(|basis_digest| {
-                        row.get::<_, [u8; 32]>(3).and_then(|draft_batch_digest| {
-                            row.get::<_, i64>(4).and_then(|first_local_seq| {
-                                row.get::<_, i64>(5).and_then(|event_count| {
-                                    row.get::<_, i64>(6).map(|expires_at| {
-                                        (
-                                            timeline,
-                                            attempt_id,
-                                            basis_digest,
-                                            draft_batch_digest,
-                                            first_local_seq,
-                                            event_count,
-                                            expires_at,
-                                        )
-                                    })
-                                })
-                            })
-                        })
-                    })
-                })
-            })
-        },
+        |row| <RetainedPipelineReceiptRowV1>::try_from(row),
     )
     .optional()
     .map_err(SqliteStore::into_storage_error)
-    .and_then(|row| row.map(RetainedPipelineReceiptV1::try_from_row).transpose())
+    .and_then(|row| {
+        row.map(|row| RetainedPipelineReceiptV1::try_from_row(key, row))
+            .transpose()
+    })
 }
 
 fn read_fence(
@@ -1089,6 +1100,38 @@ mod tests {
             |row| row.get::<_, i64>(0),
         );
         assert_eq!(ok(receipts), 0);
+    }
+
+    /// A retained receipt whose record doesn't open, or doesn't hold a digest,
+    /// is a storage error, not a conflict or a replay.
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn a_retained_receipt_that_does_not_open_is_a_storage_error() {
+        for sealed in ["X'00'", "X'83404040'"] {
+            let mut store = open_with_gate(":memory:");
+            let timeline = ok(store.create_timeline("admission-corrupt")).id();
+            let basis = basis(timeline, Declares::Plain, &[]);
+            let [fence, _] = fences(&basis);
+            ok(store.set_pipeline_admission_fence(timeline, fence));
+            ok(commit_in_transaction(&store, timeline, &basis, 0));
+            let corrupted = format!("UPDATE pipeline_admission_receipts SET sealed = {sealed}");
+            ok(store.conn.execute(&corrupted, []));
+
+            let now = WallTime::from_micros(2);
+            let retried = store.admit_locked_pipeline_batch(timeline, &basis, now);
+            let attempt = basis.attempt();
+            let key = attempt.idempotency().dedup_key;
+            let looked =
+                store.lookup_visible_pipeline_receipt(timeline, key, attempt.attempt_id(), now);
+
+            for fault in [retried.err(), looked.err()] {
+                assert!(
+                    matches!(&fault, Some(CoreError::Storage(text))
+                        if text == "a retained pipeline receipt is corrupt"),
+                    "{sealed} {fault:?}"
+                );
+            }
+        }
     }
 
     /// A failing read of the store while a Tick is planned is an error that
