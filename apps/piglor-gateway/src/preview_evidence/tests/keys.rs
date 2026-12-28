@@ -112,29 +112,29 @@ async fn erased_revisions_withhold_the_preview_and_leave_its_forks_listed() -> T
 
 #[tokio::test]
 async fn a_revision_whose_person_key_is_not_active_reads_as_an_erased_one() -> TestResult {
-    let lab = lab(PlanV1::default()).await?;
+    let keyed = lab(PlanV1::default()).await?;
     let person = actor()?;
-    for answer in both(&lab).await? {
+    for answer in both(&keyed).await? {
         assert_eq!(answer["claims"]["replay_claim"], "exact");
         assert_eq!(answer["availability"]["withheld"], json!([]));
     }
 
-    on_host(&lab.gateway, move |host| {
+    on_host(&keyed.gateway, move |host| {
         host.pend_test_person_key(person)
             .map_err(|error| format!("{error:?}"))
     })
     .await?;
-    let pending = after_the_key(&lab).await?;
+    let pending = after_the_key(&keyed).await?;
 
-    on_host(&lab.gateway, move |host| {
+    on_host(&keyed.gateway, move |host| {
         host.destroy_test_person_key(person)
             .map_err(|error| format!("{error:?}"))
     })
     .await?;
-    let destroyed = after_the_key(&lab).await?;
+    let destroyed = after_the_key(&keyed).await?;
 
-    erase_inputs(&lab).await?;
-    let erased = after_the_key(&lab).await?;
+    erase_inputs(&keyed).await?;
+    let erased = after_the_key(&keyed).await?;
 
     // Neither answer says which state the key is in, or that no input was erased.
     assert_eq!(pending, erased);
@@ -149,7 +149,14 @@ async fn a_revision_whose_person_key_is_not_active_reads_as_an_erased_one() -> T
         json!([{"member": "/reactions", "reason": "deleted"}])
     );
     assert_eq!(forks, refused(StatusCode::GONE, "deleted", false));
-    drop(lab);
+    // The preview alone says what it says of erased inputs under an active key.
+    let active = lab(PlanV1::default()).await?;
+    erase_inputs(&active).await?;
+    let under_active = active.read(&active.alone()).await?;
+    for member in ["claims", "availability", "reactions"] {
+        assert_eq!(alone[member], under_active[member], "{member}");
+    }
+    drop((keyed, active));
     Ok(())
 }
 
