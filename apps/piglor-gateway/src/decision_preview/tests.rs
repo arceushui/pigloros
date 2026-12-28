@@ -203,11 +203,24 @@ pub(crate) async fn served_granting(
     clock: Option<StoreClock>,
     grant: LocalConsentGrantDraftV1,
 ) -> TestResult<Served> {
+    let mode = GatewayModeProfileIdV1::Local;
+    served_in(mode, directory, extra, catalogue, clock, grant).await
+}
+
+/// [`served_granting`] over a store bound to `mode`.
+pub(crate) async fn served_in(
+    mode: GatewayModeProfileIdV1,
+    directory: &tempfile::TempDir,
+    extra: &[GatewayOperationV1],
+    catalogue: (
+        &dyn crate::simulated_action::InstalledActionCatalogueV1,
+        &[EntityId],
+    ),
+    clock: Option<StoreClock>,
+    grant: LocalConsentGrantDraftV1,
+) -> TestResult<Served> {
     let path = store_path(directory)?;
-    bind_test_store(
-        &mut SqliteStore::open(&path)?,
-        GatewayModeProfileIdV1::Local,
-    )?;
+    bind_test_store(&mut SqliteStore::open(&path)?, mode)?;
     let host = || {
         clock.as_ref().map_or_else(
             || {
@@ -224,7 +237,7 @@ pub(crate) async fn served_granting(
     provision_on_host(&mut host()?, &provisioned)?;
     seed_owner_grants(&path, &provisioned)?;
     provision_on_host(&mut host()?, &provisioned)?;
-    composed_on(host()?, catalogue).await
+    composed_on(mode, host()?, catalogue).await
 }
 
 /// The served Gateway of the already provisioned `SQLite` store at
@@ -243,18 +256,19 @@ pub(crate) async fn restarted_on(
         GatewayHostStoreV1::Standard,
         &ErasureCoordinatorCompositionV1::closed(),
     )?;
-    composed_on(host, catalogue).await
+    composed_on(GatewayModeProfileIdV1::Local, host, catalogue).await
 }
 
 /// The served Gateway over the provisioned `host`.
 async fn composed_on(
+    mode: GatewayModeProfileIdV1,
     host: ErasureExecutionHostV1,
     catalogue: (
         &dyn crate::simulated_action::InstalledActionCatalogueV1,
         &[EntityId],
     ),
 ) -> TestResult<Served> {
-    let binding = test_binding(GatewayModeProfileIdV1::Local, []);
+    let binding = test_binding(mode, []);
     let gateway =
         local_gateway_with_catalogue(test_attach_host(host, &binding), None, &binding, catalogue)?;
     let app = router(AppState {

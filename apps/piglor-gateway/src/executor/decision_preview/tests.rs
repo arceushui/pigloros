@@ -32,6 +32,8 @@ pub(crate) const PRINCIPAL: [u8; 16] = [7; 16];
 pub(crate) const ACTOR: &str = "01JC0GATEWAYF1XTVREACT0R00";
 const OTHER: &str = "01JC0GATEWAYQ0CA1ACT0R0000";
 const GOVERNANCE: &str = "01JC0GATEWAYW90G0VERN00001";
+/// The `society` participant of the fixture rooms.
+pub(crate) const SOCIETY: &str = "01JC0GATEWAYW90S0C1ETY0001";
 const CONSENT: &str = "01JC0GATEWAYW90C0NSENT0001";
 /// The `privacy_export_ref` of the golden examples' room revision.
 const GOLDEN_CONSENT: &str = "01JC0GATEWAYW90PR1VACY0001";
@@ -91,8 +93,9 @@ fn limits(max_events: u64) -> PreviewLimitsV1 {
     }
 }
 
-/// A room revision whose only participant is `participant` of `kind`, and
-/// whose `privacy_export_ref` is `consent`.
+/// The launch composition's Plugins with `participant` of `kind` and the
+/// society, as a room that can be forked names them; its `privacy_export_ref`
+/// is `consent`.
 fn room(
     host: &mut ErasureExecutionHostV1,
     participant: EntityId,
@@ -107,18 +110,31 @@ fn room(
         scheduler_seed: [4; 32],
         scheduler_policy: 0,
         intervention_policy: 1,
-        plugins: vec![RoomPluginRefV1 {
-            plugin_id: "gateway-world-actions".to_owned(),
+        plugins: [
+            "gateway-world-actions",
+            "society-area-a",
+            "society-area-b",
+            "society-area-c",
+        ]
+        .map(|plugin_id| RoomPluginRefV1 {
+            plugin_id: plugin_id.to_owned(),
             version: "0.1.0".to_owned(),
-        }],
+        })
+        .into(),
         rules: vec![RoomRuleV1 {
             rule_id: "gateway-world-actions.impulse.scale".to_owned(),
             value_micro: 250_000,
         }],
-        participants: vec![RoomParticipantV1 {
-            entity_id: participant,
-            kind,
-        }],
+        participants: vec![
+            RoomParticipantV1 {
+                entity_id: participant,
+                kind,
+            },
+            RoomParticipantV1 {
+                entity_id: entity(SOCIETY)?,
+                kind: RoomParticipantKindV1::Society,
+            },
+        ],
         initial_conditions: Vec::new(),
         governance_ref: governance,
         privacy_export_ref: consent,

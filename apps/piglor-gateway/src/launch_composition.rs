@@ -11,9 +11,19 @@
 
 use std::{io, sync::Arc};
 
-use pos_core::{EntityId, ErasureGate};
-use pos_runtime::{HostCatalogueEntryV1, PluginRegistry, PluginRunInputsV1, RuntimeError};
+use pos_core::{EntityId, ErasureGate, PluginId};
+use pos_plugin_society::{SocietyArea, SocietyAreaPlugin};
+use pos_runtime::{
+    HostCatalogueEntryV1, PluginComposition, PluginRegistry, PluginRunInputsV1, RuntimeError,
+};
+#[cfg(target_os = "linux")]
+use pos_runtime::{RoomParticipantKindV1, RoomParticipantV1};
 
+#[cfg(target_os = "linux")]
+use crate::executor::counterfactual::{
+    claim_ports::member::{ForkRegistryPortV1, ForkRegistryV1},
+    claim_records::ClaimRefV1,
+};
 use crate::{
     decision_preview::InstalledProfilesV1, gateway_empty_action_registry,
     simulated_action::ReleaseActionCatalogueV1, FrozenGatewayActionConfiguration, Gateway,
@@ -143,14 +153,146 @@ fn register_launch_entries(
 fn register_gateway_action_entry(
     registry: &mut PluginRegistry,
     configuration: &FrozenGatewayActionConfiguration,
+    plugin_id: PluginId,
     profile_id: &str,
 ) -> Result<(), RuntimeError> {
     registry.register_from_host_catalogue_entry(
         &HostCatalogueEntryV1::<GatewayActionPlugin>::gateway(),
         configuration,
-        &PluginRunInputsV1::unstepped(),
+        &PluginRunInputsV1 {
+            plugin_id,
+            ..PluginRunInputsV1::unstepped()
+        },
         profile_id,
     )
+}
+
+/// Register the reviewed entry of `area` under `profile_id`.
+fn register_society_area_entry(
+    registry: &mut PluginRegistry,
+    area: SocietyArea,
+    inputs: &PluginRunInputsV1,
+    profile_id: &str,
+) -> Result<(), RuntimeError> {
+    registry.register_from_host_catalogue_entry(
+        &HostCatalogueEntryV1::<SocietyAreaPlugin>::society_areas(),
+        &area,
+        inputs,
+        profile_id,
+    )
+}
+
+/// The name of the step that composes the area Drivers.
+const DRIVER_COMPOSITION: &str = "society-area-drivers";
+
+/// The Plugin ids the composition root chooses, one per entry.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LaunchPluginIdsV1 {
+    pub(crate) action: PluginId,
+    /// In the order of [`SocietyArea::all`].
+    pub(crate) areas: [PluginId; 3],
+}
+
+impl LaunchPluginIdsV1 {
+    /// A new id for each entry.
+    pub(crate) fn fresh() -> Self {
+        Self {
+            action: PluginId::new(),
+            areas: SocietyArea::all().map(|_| PluginId::new()),
+        }
+    }
+}
+
+/// What every registry of the launch entries is built from.
+pub(crate) struct LaunchCompositionV1 {
+    ids: LaunchPluginIdsV1,
+    configuration: FrozenGatewayActionConfiguration,
+    profile_id: Arc<str>,
+    gate: Arc<dyn ErasureGate>,
+}
+
+impl LaunchCompositionV1 {
+    /// Register every entry into `registry` in list order, the area Drivers
+    /// on `society`, then compose the Drivers as non-participants.
+    fn register_into(
+        &self,
+        registry: &mut PluginRegistry,
+        society: EntityId,
+    ) -> Result<(), RegistrationInactiveV1> {
+        let profile_id: &str = &self.profile_id;
+        let action = |registry: &mut PluginRegistry| {
+            register_gateway_action_entry(
+                registry,
+                &self.configuration,
+                self.ids.action,
+                profile_id,
+            )
+        };
+        let [first, second, third] = self.ids.areas.map(|plugin_id| PluginRunInputsV1 {
+            plugin_id,
+            driver_entity: society,
+        });
+        let area_a = |registry: &mut PluginRegistry| {
+            register_society_area_entry(registry, SocietyArea::A, &first, profile_id)
+        };
+        let area_b = |registry: &mut PluginRegistry| {
+            register_society_area_entry(registry, SocietyArea::B, &second, profile_id)
+        };
+        let area_c = |registry: &mut PluginRegistry| {
+            register_society_area_entry(registry, SocietyArea::C, &third, profile_id)
+        };
+        register_launch_entries(
+            registry,
+            &[
+                (GATEWAY_ACTION_ENTRY, &action),
+                (SocietyArea::A.plugin_name(), &area_a),
+                (SocietyArea::B.plugin_name(), &area_b),
+                (SocietyArea::C.plugin_name(), &area_c),
+                (
+                    DRIVER_COMPOSITION,
+                    &PluginRegistry::compose_non_participant_drivers,
+                ),
+            ],
+        )
+    }
+}
+
+/// The launch composition and the composition of the installed registry it
+/// built, from which each Fork's registry is built and compared.
+pub(crate) type InstalledLaunchV1 = (LaunchCompositionV1, PluginComposition);
+
+/// The one `society` participant of `participants`; `None` when there is none
+/// or more than one.
+#[cfg(target_os = "linux")]
+pub(crate) fn society_participant(participants: &[RoomParticipantV1]) -> Option<EntityId> {
+    let mut societies = participants
+        .iter()
+        .filter(|participant| participant.kind == RoomParticipantKindV1::Society)
+        .map(|participant| participant.entity_id);
+    societies.next().filter(|_| societies.next().is_none())
+}
+
+#[cfg(target_os = "linux")]
+impl ForkRegistryPortV1 for InstalledLaunchV1 {
+    fn fork_registry(
+        &self,
+        _: ClaimRefV1<'_>,
+        participants: &[RoomParticipantV1],
+    ) -> Option<ForkRegistryV1> {
+        let (composition, installed) = self;
+        // An admitted room has one `society` participant. A room that no
+        // longer reads is refused by the Fork step itself.
+        let society = society_participant(participants)
+            .unwrap_or_else(|| PluginRunInputsV1::unstepped().driver_entity);
+        let mut registry = PluginRegistry::new().with_erasure_gate(Arc::clone(&composition.gate));
+        composition
+            .register_into(&mut registry, society)
+            .ok()
+            .map(|()| ForkRegistryV1 {
+                installed: installed.clone(),
+                registry,
+            })
+    }
 }
 
 /// Whether a composition may register under the live profile `profile_id`:
@@ -194,12 +336,27 @@ impl Gateway {
     /// This Gateway with the launch composition registered as its action
     /// registry when `permit` allows it, configured with `bodies`.
     pub(crate) fn with_launch_registration(
-        mut self,
+        self,
         permit: Result<(), RegistrationInactiveV1>,
         bodies: impl IntoIterator<Item = EntityId>,
         profile_id: &str,
         gate: Arc<dyn ErasureGate>,
     ) -> Self {
+        let ids = LaunchPluginIdsV1::fresh();
+        self.composing_launch(permit, ids, bodies, profile_id, gate)
+            .0
+    }
+
+    /// [`Self::with_launch_registration`] under the Plugin ids `ids`, with the
+    /// installed composition when every entry registered.
+    fn composing_launch(
+        mut self,
+        permit: Result<(), RegistrationInactiveV1>,
+        ids: LaunchPluginIdsV1,
+        bodies: impl IntoIterator<Item = EntityId>,
+        profile_id: &str,
+        gate: Arc<dyn ErasureGate>,
+    ) -> (Self, Option<InstalledLaunchV1>) {
         let registered = permit
             .and_then(|()| {
                 FrozenGatewayActionConfiguration::resolve(bodies).map_err(|error| {
@@ -210,18 +367,30 @@ impl Gateway {
                 })
             })
             .and_then(|configuration| {
-                let action = |registry: &mut PluginRegistry| {
-                    register_gateway_action_entry(registry, &configuration, profile_id)
+                let composition = LaunchCompositionV1 {
+                    ids,
+                    configuration,
+                    profile_id: Arc::from(profile_id),
+                    gate,
                 };
-                let mut registry =
-                    gateway_empty_action_registry(self.consent_authority.clone(), gate);
-                let registered =
-                    register_launch_entries(&mut registry, &[(GATEWAY_ACTION_ENTRY, &action)]);
+                let mut registry = gateway_empty_action_registry(
+                    self.consent_authority.clone(),
+                    Arc::clone(&composition.gate),
+                );
+                // The installed registry is never stepped, so its area Drivers
+                // emit on an entity nothing uses.
+                let unused = PluginRunInputsV1::unstepped().driver_entity;
+                let registered = composition.register_into(&mut registry, unused);
+                let installed = registry.composition();
                 self.action_registry = Arc::new(registry);
-                registered
+                registered.map(|()| (composition, installed))
             });
-        self.registration = LaunchRegistrationV1::holding(registered);
-        self
+        let (result, installed) = registered.map_or_else(
+            |refusal| (Err(refusal), None),
+            |installed| (Ok(()), Some(installed)),
+        );
+        self.registration = LaunchRegistrationV1::holding(result);
+        (self, installed)
     }
 
     /// The launch composition of a `serve` Gateway, over the profiles already
@@ -238,14 +407,31 @@ impl Gateway {
         profile_id: &str,
         gate: Arc<dyn ErasureGate>,
     ) -> Self {
+        // The installed composition is dropped: the counterfactual worker gets
+        // no member ports while the erasure-repeat gate does not cover it.
+        let ids = LaunchPluginIdsV1::fresh();
+        self.composing_serve(ids, registration, bodies, profile_id, gate)
+            .0
+    }
+
+    /// [`Self::with_launch_composition`] under the Plugin ids `ids`, with the
+    /// installed composition when every entry registered.
+    pub(crate) fn composing_serve(
+        self,
+        ids: LaunchPluginIdsV1,
+        registration: PositiveRegistrationV1,
+        bodies: &[EntityId],
+        profile_id: &str,
+        gate: Arc<dyn ErasureGate>,
+    ) -> (Self, Option<InstalledLaunchV1>) {
         let installed = self.decision_previews.installed.clone();
         let permit = registration_permit(registration, installed.as_deref(), profile_id);
         let catalogue = ReleaseActionCatalogueV1 {
             registers: permit.is_ok(),
         };
-        let mut gateway = self
+        let (mut gateway, launched) = self
             .with_simulated_actions(&catalogue, profile_id, bodies, Arc::clone(&gate))
-            .with_launch_registration(permit, bodies.iter().copied(), profile_id, gate);
+            .composing_launch(permit, ids, bodies.iter().copied(), profile_id, gate);
         let row = installed.map(|installed| LiveRowV1 {
             installed,
             profile_id: Arc::from(profile_id),
@@ -254,7 +440,7 @@ impl Gateway {
             row.clone().filter(|_| !gateway.action_registry.is_empty());
         gateway.registration.simulated_row = row.filter(|_| gateway.world_composed());
         gateway.report_composition(&mut io::stderr().lock());
-        gateway
+        (gateway, launched)
     }
 
     /// Write whether registration is active and the World catalogue composed,

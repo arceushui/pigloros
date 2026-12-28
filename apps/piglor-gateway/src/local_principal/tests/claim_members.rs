@@ -10,15 +10,16 @@ use std::{
 use pos_conformance::counterfactual::plan::{PlanExecutionProfileRefV1, PlanTrustPolicyRefV1};
 use pos_conformance::{
     draft_execution_profile_bytes_v1, draft_trust_policy_snapshot_bytes_v1, ExecutionProfileV1,
-    ReplayClaimV1, TrustPolicySnapshotV1,
+    ReplayClaimV1, TrustPolicySnapshotV1, UnknownEdgePolicyV1,
 };
 use pos_core::{
     factual_classification_bundle_digest, factual_event_schema_id, ArtifactClaimInputV1,
     ArtifactDataClassV1, ArtifactOptionalityV1, ArtifactStateV1, ArtifactTransitionRuleV1,
     CanonicalBytes, Capability, ErasureArtifactClassV1, ErasureContainmentGateV1,
-    ErasureReferenceV1, ErasureReplayClaimV1, EventDraft, Hash, Plugin, PluginId,
-    RegisteredArtifactV1, ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, TimelineId,
+    ErasureReferenceV1, ErasureReplayClaimV1, EventDraft, EventReadBounds, Hash, Plugin, PluginId,
+    RegisteredArtifactV1, ReplayClaimEvaluationV1, ReplayClaimEvaluatorV1, SeqRange, TimelineId,
 };
+use pos_plugin_society::{decode_signal, SocietyArea};
 use pos_runtime::counterfactual::coordinator::CounterfactualPendingCommitV1;
 use pos_runtime::driver::{DriverRecoveryEvidence, InterventionTargetV1};
 use pos_runtime::{
@@ -37,7 +38,7 @@ use crate::executor::counterfactual::{
     claim_ports::{
         member::{
             ForkRegistryPortV1, ForkRegistryV1, GatewayMemberPortsV1, MemberInputsPortV1,
-            MemberInputsV1, MemberRunSetupV1,
+            MemberInputsV1, MemberRunSetupV1, UninstalledMemberPortsV1,
         },
         GatewayClaimRunV1, StoredClaimV1,
     },
@@ -69,6 +70,9 @@ use crate::executor::counterfactual::{
     timelines::{actor_results_root, CounterfactualTimelinesV1},
     worker::{ClaimEndV1, ConsentStopV1},
 };
+use crate::installed_profiles::tests::{Deployment, Row, LOCAL};
+use crate::launch_composition::LaunchPluginIdsV1;
+use crate::PositiveRegistrationV1;
 
 /// The claim's acting entity, which is also the room's participant.
 const ENTITY: u128 = 0x52;
@@ -173,7 +177,7 @@ impl Driver for TestDriver {
 struct TestRegistries(Arc<Script>);
 
 impl ForkRegistryPortV1 for TestRegistries {
-    fn fork_registry(&self, _: ClaimRefV1<'_>) -> Option<ForkRegistryV1> {
+    fn fork_registry(&self, _: ClaimRefV1<'_>, _: &[RoomParticipantV1]) -> Option<ForkRegistryV1> {
         let gate = Arc::new(ErasureContainmentGateV1::new_test_open());
         let mut registry = PluginRegistry::new().with_erasure_gate(gate);
         let driver: Box<dyn Driver> = Box::new(TestDriver(Arc::clone(&self.0)));
@@ -1066,4 +1070,148 @@ async fn every_guarded_step_checks_that_no_participant_is_a_person() -> TestResu
         drop(member);
     }
     person.close().await
+}
+
+#[tokio::test]
+async fn a_member_with_inputs_and_no_registry_is_not_installed() -> TestResult {
+    let lab = memory_lab()?;
+    let setup = Arc::new(MemberRunSetupV1 {
+        registries: Box::new(UninstalledMemberPortsV1),
+        inputs: Box::new(TestInputs(lab.admitted.clone())),
+        timelines: Arc::clone(&lab.timelines),
+        tick_budget: NonZeroU64::MIN,
+    });
+    let claim = Arc::clone(&lab.claim);
+    let mut ports = GatewayClaimRunV1::new(&lab.gateway, claim, ParentCheckV1::Skip, setup);
+    let mut member = ports.member_ports(0);
+    drop(ports);
+    let not_installed = FailureAnswerV1::Code {
+        code: FailureCodeV1::IncompatibleProfile,
+        retryable: false,
+    };
+    assert_eq!(
+        member.fork_step().await,
+        Err(ForkRefusalV1::Check(not_installed))
+    );
+    drop(member);
+    lab.close().await
+}
+
+/// The `society` participant of the area lab.
+const SOCIETY_ENTITY: u128 = ENTITY + 7;
+
+/// A Fork of three Ticks that sets area A of the society at the first.
+fn area_request() -> CommitRequestV1 {
+    let mut request = request();
+    if let CommitRequestV1::Fork(fork) = &mut request {
+        fork.interventions = vec![InterventionRequestV1 {
+            effective_tick: 1,
+            ordinal: 0,
+            target_entity_id: Ulid::from(SOCIETY_ENTITY),
+            field: SocietyArea::A.intervention_field().to_owned(),
+            value_micro: 250_000,
+            rationale: None,
+        }];
+    }
+    request
+}
+
+fn area_bindings(admitted: &mut AdmittedInputsV1) {
+    real_bindings(admitted);
+    admitted.bindings.unknown_edge_policy = UnknownEdgePolicyV1::FullSuffixFromCut;
+    admitted.schema_ids = vec![vec![SocietyArea::A.intervention_schema_id()]];
+}
+
+/// The release launch composition runs a member on a `Memory` store, which
+/// serves no route that needs a provisioned Principal.
+#[tokio::test]
+async fn the_launch_composition_runs_the_society_areas_over_memory() -> TestResult {
+    let participants = vec![
+        participant(ENTITY, RoomParticipantKindV1::Persona),
+        participant(SOCIETY_ENTITY, RoomParticipantKindV1::Society),
+    ];
+    let sources = Sources::of(fork_host(StoreConfig::Memory), participants);
+    // The consents `pinned_consented` holds.
+    let consent_refs = ConsentRefsV1 {
+        room: Ulid::from(21_u128),
+        grant: Ulid::from(22_u128),
+    };
+    let mut admitted = installed(&sources);
+    area_bindings(&mut admitted);
+    let claim = ReplayClaimV1::Exact;
+    let changes: &[Change] = &[area_bindings];
+    let fixture = Fixture::consenting(sources, area_request(), claim, changes, consent_refs);
+    let Fixture {
+        sources,
+        committed,
+        entity: claim_entity,
+    } = fixture;
+    let gate = sources.host.containment_gate();
+    let mut gateway = Gateway::unprotected_for_harness(sources.host)?;
+    gateway.authorization = Some(Arc::new(pinned_consented()));
+    let deployment = Deployment::provisioned(LOCAL).map_err(|error| error.to_string())?;
+    let live = Row::LiveLocal;
+    pos_runtime::install_test_host_execution_profile_v1(
+        live.profile_id(),
+        LOCAL,
+        deployment.bytes(live).to_vec(),
+    );
+    let tuples = deployment.tuples(&Row::ALL);
+    let (gateway, launched) = gateway
+        .with_table_profiles(&tuples, &deployment.path(), LOCAL, None)
+        .composing_serve(
+            LaunchPluginIdsV1::fresh(),
+            PositiveRegistrationV1::Allowed,
+            &[],
+            live.profile_id(),
+            gate,
+        );
+    let claim = Arc::new(StoredClaimV1 {
+        claim_event_id: committed.claim_event_id,
+        entity: claim_entity,
+        record: committed.claim,
+    });
+    let timelines: Arc<RwLock<CounterfactualTimelinesV1>> = Arc::default();
+    let setup = Arc::new(MemberRunSetupV1 {
+        registries: Box::new(launched.ok_or("the launch composition did not register")?),
+        inputs: Box::new(TestInputs(admitted)),
+        timelines: Arc::clone(&timelines),
+        tick_budget: NonZeroU64::MIN,
+    });
+    let claim_event_id = claim.claim_event_id;
+    let ports = GatewayClaimRunV1::new(&gateway, claim, ParentCheckV1::Skip, setup);
+    let result = assert_marked_complete(ports, claim_event_id).await;
+    let fork = TimelineId::from_ulid(result.timeline_id.ok_or("no Fork")?);
+    let events = gateway
+        .store
+        .run_on_host(move |host| {
+            host.read_fenced(|reads| {
+                let bounds = EventReadBounds::new(1_024, 64, 0, usize::MAX);
+                reads.read_bounded(fork, SeqRange::all(), bounds)
+            })
+        })
+        .await;
+    let values = must(must(events).ok_or("no erasure host"));
+    let read = must(values)
+        .iter()
+        .filter(|event| event.entity == EntityId::from_ulid(Ulid::from(SOCIETY_ENTITY)))
+        .map(|event| {
+            must(decode_signal(event.payload.as_slice()))
+                .value
+                .to_bits()
+        })
+        .collect::<Vec<_>>();
+    let expected = [
+        [0.25, 0.0, 0.0],
+        [0.25, 0.125, 0.0],
+        [0.25, 0.125, 0.093_75],
+    ]
+    .concat()
+    .into_iter()
+    .map(f64::to_bits)
+    .collect::<Vec<_>>();
+    assert_eq!(read, expected);
+    must(gateway.shutdown().await);
+    drop(gateway);
+    Ok(())
 }

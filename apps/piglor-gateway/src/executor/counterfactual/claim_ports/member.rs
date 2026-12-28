@@ -23,7 +23,7 @@ use ulid::Ulid;
 
 use super::StoredClaimV1;
 use crate::executor::counterfactual::{
-    claim_consents::{ClaimRoomV1, MemberGuardV1},
+    claim_consents::{ClaimRoomV1, MemberGuardV1, RoomParticipantsV1},
     claim_records::ClaimRefV1,
     claim_run::WriteRefusalV1,
     commit::AdmittedInputsV1,
@@ -74,8 +74,13 @@ pub struct ForkRegistryV1 {
 
 /// Builds the registry of one Fork run.
 pub trait ForkRegistryPortV1: Send + Sync {
-    /// A new registry for a Fork of `claim`, or `None` when none is installed.
-    fn fork_registry(&self, claim: ClaimRefV1<'_>) -> Option<ForkRegistryV1>;
+    /// A new registry for a Fork of `claim` over the room's `participants`, or
+    /// `None` when none is installed.
+    fn fork_registry(
+        &self,
+        claim: ClaimRefV1<'_>,
+        participants: &[RoomParticipantV1],
+    ) -> Option<ForkRegistryV1>;
 }
 
 /// What the host supplies for one member.
@@ -100,7 +105,7 @@ pub trait MemberInputsPortV1: Send + Sync {
 pub struct UninstalledMemberPortsV1;
 
 impl ForkRegistryPortV1 for UninstalledMemberPortsV1 {
-    fn fork_registry(&self, _: ClaimRefV1<'_>) -> Option<ForkRegistryV1> {
+    fn fork_registry(&self, _: ClaimRefV1<'_>, _: &[RoomParticipantV1]) -> Option<ForkRegistryV1> {
         None
     }
 }
@@ -156,17 +161,21 @@ const fn room_refused(refusal: WriteRefusalV1) -> GuardFailureV1 {
     }
 }
 
-/// The entities a Fork's Drivers may draft about: the acting entity and every
-/// participant that is not a persona.
-fn permitted(
-    actor: EntityId,
-    participants: &[RoomParticipantV1],
-) -> impl Iterator<Item = EntityId> + '_ {
-    let others = participants
+/// The participants a Fork's area Drivers may draft about beside the acting
+/// entity: every one that is not a persona.
+fn non_personas(participants: &[RoomParticipantV1]) -> impl Iterator<Item = EntityId> + '_ {
+    participants
         .iter()
         .filter(|participant| participant.kind != RoomParticipantKindV1::Persona)
-        .map(|participant| participant.entity_id);
-    std::iter::once(actor).chain(others)
+        .map(|participant| participant.entity_id)
+}
+
+/// The participants of a room that read; none of one that did not.
+fn listed(room: &RoomParticipantsV1) -> &[RoomParticipantV1] {
+    match room {
+        RoomParticipantsV1::Listed(participants) => participants,
+        RoomParticipantsV1::Unavailable => &[],
+    }
 }
 
 /// Restore the Drivers over the parent prefix of the Fork.
@@ -204,7 +213,7 @@ fn open_live(
 ) -> Result<LiveMemberV1, GuardFailureV1> {
     let actor = EntityId::from_ulid(record.actor_entity_id);
     let participants = &forked.rebuilt.participants;
-    let gate = Arc::new(ForkConsentGateV1::new(permitted(actor, participants)));
+    let gate = Arc::new(ForkConsentGateV1::new(actor, non_personas(participants)));
     let mut registry = registry.with_consent_gate(Arc::<ForkConsentGateV1>::clone(&gate));
     let fork = forked.timeline_id;
     lend(host, fork, |ports| {
@@ -271,25 +280,27 @@ impl<'a> GatewayMemberPortsV1<'a> {
         }
     }
 
-    /// The registry and inputs a Fork is opened with, when both are installed.
-    fn installed(&self) -> Option<(ForkRegistryV1, MemberInputsV1)> {
+    /// The inputs a Fork is opened with, when installed.
+    fn inputs(&self) -> Option<MemberInputsV1> {
         let claim = self.claim.claim_ref();
-        let inputs = self.setup.inputs.member_inputs(claim, self.member);
-        self.setup.registries.fork_registry(claim).zip(inputs)
+        self.setup.inputs.member_inputs(claim, self.member)
     }
 
     /// Read the room unless the claim has, then take the fence and check.
-    async fn checked_guard(&self) -> Result<MemberGuardV1, GuardFailureV1> {
+    async fn checked_guard(&self) -> Result<(MemberGuardV1, &RoomParticipantsV1), GuardFailureV1> {
         let record = &self.claim.record;
         match self.room.participants(self.gateway, record).await {
-            Ok(room) => self.gateway.guard_member_step(record, room).await,
+            Ok(room) => {
+                let guarded = self.gateway.guard_member_step(record, room).await;
+                guarded.map(|guard| (guard, room))
+            }
             Err(refusal) => Err(room_refused(refusal)),
         }
     }
 
     /// Take the fence of one step; the consent gate follows what its check
     /// read.
-    async fn guard(&self) -> Result<MemberGuardV1, GuardFailureV1> {
+    async fn guard(&self) -> Result<(MemberGuardV1, &RoomParticipantsV1), GuardFailureV1> {
         let guarded = self.checked_guard().await;
         let standing = guarded.is_ok();
         locked(&self.live)
@@ -301,7 +312,8 @@ impl<'a> GatewayMemberPortsV1<'a> {
     /// Open the member's Fork with `create` in one guarded step.
     async fn open<E: Send + 'static>(
         &self,
-        (registry, inputs): (ForkRegistryV1, MemberInputsV1),
+        inputs: MemberInputsV1,
+        absent: E,
         guarded: fn(GuardFailureV1) -> E,
         create: impl FnOnce(
                 &mut ErasureExecutionHostV1,
@@ -313,7 +325,11 @@ impl<'a> GatewayMemberPortsV1<'a> {
             + Send
             + 'static,
     ) -> Result<Ulid, E> {
-        let guard = self.guard().await.map_err(guarded)?;
+        let (guard, room) = self.guard().await.map_err(guarded)?;
+        let registries = &self.setup.registries;
+        let registry = registries
+            .fork_registry(self.claim.claim_ref(), listed(room))
+            .ok_or(absent)?;
         let claim = Arc::clone(&self.claim);
         let setup = Arc::clone(&self.setup);
         let live = Arc::clone(&self.live);
@@ -360,7 +376,7 @@ impl<'a> GatewayMemberPortsV1<'a> {
             + Send
             + 'static,
     ) -> Result<T, GuardFailureV1> {
-        let guard = self.guard().await?;
+        let (guard, _) = self.guard().await?;
         let claim = Arc::clone(&self.claim);
         let live = Arc::clone(&self.live);
         let member = self.member;
@@ -395,10 +411,9 @@ impl MemberPortsV1 for GatewayMemberPortsV1<'_> {
     type Declared = Arc<DeclaredGenerationV1>;
 
     async fn fork_step(&mut self) -> Result<Ulid, ForkRefusalV1> {
-        let installed = self
-            .installed()
-            .ok_or(ForkRefusalV1::Check(NOT_INSTALLED))?;
-        self.open(installed, ForkRefusalV1::Guard, fork_member)
+        let absent = ForkRefusalV1::Check(NOT_INSTALLED);
+        let inputs = self.inputs().ok_or(absent)?;
+        self.open(inputs, absent, ForkRefusalV1::Guard, fork_member)
             .await
     }
 
@@ -508,18 +523,16 @@ impl MemberPortsV1 for GatewayMemberPortsV1<'_> {
     }
 
     async fn rebuild_step(&mut self) -> Result<(), ResumeStepRefusalV1> {
-        let installed =
-            self.installed()
-                .ok_or(ResumeStepRefusalV1::Read(ResumeRefusalV1::Member(
-                    NOT_INSTALLED,
-                )))?;
+        let absent = ResumeStepRefusalV1::Read(ResumeRefusalV1::Member(NOT_INSTALLED));
+        let inputs = self.inputs().ok_or(absent)?;
         let at = self
             .committed
             .ok_or(ResumeStepRefusalV1::Read(ResumeRefusalV1::Member(
                 INTERNAL_ANSWER,
             )))?;
         self.open(
-            installed,
+            inputs,
+            absent,
             ResumeStepRefusalV1::Guard,
             move |host, timelines, claim, member, inputs| {
                 resume_fork(host, timelines, claim, member, at, inputs)

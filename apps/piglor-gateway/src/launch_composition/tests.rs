@@ -54,7 +54,7 @@ const LIVE: &str = "live-local-v1";
 
 const STRICT: &str = "deterministic-local-v1";
 
-const BODY: &str = "01JC0GATEWAYW90B0DY0000001";
+pub(crate) const BODY: &str = "01JC0GATEWAYW90B0DY0000001";
 
 const REGISTERED: &str = "piglor-gateway: registration is active\n\
     piglor-gateway: the World catalogue is composed\n";
@@ -80,7 +80,7 @@ pub(crate) fn provision_body(host: &mut ErasureExecutionHostV1) -> io::Result<()
 }
 
 /// The proposal of `actor` moving `body` at `tick`.
-fn move_of(actor: EntityId, body: &str, tick: u64) -> Result<ProposedAction, String> {
+pub(crate) fn move_of(actor: EntityId, body: &str, tick: u64) -> Result<ProposedAction, String> {
     let payload = json!({
         "actor_entity_id": actor.to_string(),
         "body_entity_id": body,
@@ -272,7 +272,7 @@ async fn the_option_registers_the_launch_composition_over_an_installed_live_row(
     assert_body_accepted(&gateway)?;
 
     let rows = gateway.action_registry.plugin_ownership_rows();
-    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.len(), 4);
     let closure = rows[0].1.as_deref().ok_or("the entry has no closure")?;
     let envelope =
         pos_core::OutputPolicyClosureEnvelopeV1::from_canonical_bytes_unbound_v1(closure)
@@ -943,7 +943,7 @@ async fn the_library_constructor_registers_only_under_the_start_option() -> Test
         assert_eq!(gateway.registration_active(), active);
         assert_eq!(
             gateway.action_registry.composition().plugins.len(),
-            usize::from(active)
+            4 * usize::from(active)
         );
         gateway.shutdown().await?;
         drop(gateway);
@@ -1031,7 +1031,7 @@ fn launch_entries_register_in_order_and_stop_at_the_first_refusal() -> TestResul
     install_host_epf1(&deployment);
     let configuration = FrozenGatewayActionConfiguration::resolve([EntityId::new()])?;
     let action = |registry: &mut PluginRegistry| {
-        register_gateway_action_entry(registry, &configuration, LIVE)
+        register_gateway_action_entry(registry, &configuration, PluginId::new(), LIVE)
     };
     let area = |_: &mut PluginRegistry| -> Result<(), RuntimeError> {
         Err(pos_runtime::OutputAdmissionErrorV1::ArtifactInvalid {
@@ -1102,6 +1102,7 @@ impl Forkable {
             GatewayOperationV1::READ_FORK,
             GatewayOperationV1::CREATE_ENSEMBLE,
             GatewayOperationV1::READ_ENSEMBLE,
+            GatewayOperationV1::SUBMIT_WORLD_ACTION,
         ];
         let directory = tempfile::tempdir()?;
         let served = served_granting(
@@ -1266,5 +1267,85 @@ async fn a_revoked_strict_row_stops_fresh_forks_and_keeps_every_read() -> TestRe
     }
     gateway.shutdown().await?;
     drop((gateway, uninstalled, directory));
+    Ok(())
+}
+
+/// [`composed`] with every row, under the Plugin ids `ids`.
+fn composed_with(
+    directory: &tempfile::TempDir,
+    deployment: &Deployment,
+    ids: LaunchPluginIdsV1,
+) -> TestResult<Gateway> {
+    let binding = test_binding(GatewayModeProfileIdV1::Local, []);
+    let tuples = deployment.tuples(&Row::ALL);
+    Ok(local_gateway_serving(
+        reopened(directory)?,
+        None,
+        &binding,
+        |gateway, bodies, gate| {
+            let profile_id = binding.registration_profile_id();
+            let installed = gateway.with_table_profiles(&tuples, &deployment.path(), LOCAL, None);
+            installed
+                .composing_serve(
+                    ids,
+                    PositiveRegistrationV1::Allowed,
+                    bodies,
+                    profile_id,
+                    gate,
+                )
+                .0
+        },
+    )?)
+}
+
+#[tokio::test]
+async fn an_area_that_does_not_register_stops_forks_and_previews_but_not_actions() -> TestResult {
+    let Forkable {
+        deployment,
+        directory,
+        gateway,
+        preview,
+        fork,
+        ensemble,
+    } = Forkable::compose().await?;
+    gateway.shutdown().await?;
+    drop(gateway);
+    // The second area takes the first one's id, so it cannot register.
+    let mut ids = LaunchPluginIdsV1::fresh();
+    ids.areas[1] = ids.areas[0];
+    let broken = composed_with(&directory, &deployment, ids)?;
+    assert!(!broken.registration_active());
+    let report = report_of(&broken)?;
+    assert!(
+        report.contains("inactive: society-area-b did not register: "),
+        "{report}"
+    );
+    assert_eq!(broken.action_registry.composition().plugins.len(), 2);
+    let room = RoomRevisionRefV1 {
+        room_id: preview.scenario_room.id,
+        revision: preview.scenario_room.revision.get(),
+        provenance_digest: preview.scenario_room.digest,
+    };
+    let inputs = on_host(&broken, move |host| Ok(installed_for(host, &room))).await?;
+    let broken = broken.with_admission_inputs_for_test(Arc::new(Installed(inputs)), true);
+
+    let refused = Err("IncompatibleProfile".to_owned());
+    assert_eq!(Box::pin(forked(&broken, "f-1", &fork)).await?, refused);
+    assert_eq!(Box::pin(forked(&broken, "e-1", &ensemble)).await?, refused);
+    for (key, profile_id) in [("p-strict", STRICT), ("p-live", LIVE)] {
+        assert_eq!(
+            preview_under(&broken, profile_id, key, &preview).await?,
+            incompatible(),
+            "{profile_id}"
+        );
+    }
+    let CommitRequestV1::Fork(request) = &fork else {
+        return Err("not a Fork".into());
+    };
+    let preview_id = EventId::from_ulid(request.preview_id);
+    let admitted = simulate(&broken, preview_id, "action", (1, 2)).await?;
+    assert!(admitted.is_ok(), "{admitted:?}");
+    broken.shutdown().await?;
+    drop((broken, directory));
     Ok(())
 }
