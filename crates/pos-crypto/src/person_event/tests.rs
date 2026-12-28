@@ -20,6 +20,8 @@ use crate::resident::ResidentErrorV1;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type Refusal = PersonRecordErrorV1;
 type ContextEdit = fn(&mut PersonEventContextV1<'static>);
+type HeaderEdit = fn(&mut PersonEventV1);
+type Fill = fn(&mut [u8]) -> Result<(), getrandom::Error>;
 
 const EVENT_RECORD: &str = "
     8d44504556310178287375626a6563743a3031303230333034303530363037303830
@@ -112,14 +114,11 @@ fn wrong_keys<'a>(key: &'a ResidentKeyV1, other: &'a ResidentKeyV1) -> [PersonKe
     ]
 }
 
-fn fixed_salt(buffer: &mut [u8]) -> Result<(), getrandom::Error> {
+const FIXED_SALT: Fill = |buffer| {
     buffer.fill(0x50);
     Ok(())
-}
-
-fn no_entropy(_: &mut [u8]) -> Result<(), getrandom::Error> {
-    Err(getrandom::Error::UNSUPPORTED)
-}
+};
+const NO_ENTROPY: Fill = |_| Err(getrandom::Error::UNSUPPORTED);
 
 /// Every copy of `bytes` with one byte changed.
 fn every_changed_byte(bytes: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
@@ -148,7 +147,7 @@ fn edited(edit: ContextEdit) -> PersonEventContextV1<'static> {
 }
 
 fn sealed_event(key: &ResidentKeyV1) -> Result<PersonEventV1, Refusal> {
-    PersonEventV1::seal_with_entropy(person_key(key), &event(), PAYLOAD, fixed_salt)
+    PersonEventV1::seal_with_entropy(person_key(key), &event(), PAYLOAD, FIXED_SALT)
 }
 
 #[test]
@@ -223,7 +222,7 @@ fn a_header_that_was_rewritten_does_not_authenticate() -> TestResult {
     let sealed = sealed_event(&key)?;
     let refused = Err(Refusal::AuthenticationFailed);
 
-    let rewrites: [(fn(&mut PersonEventV1), ContextEdit); 6] = [
+    let rewrites: [(HeaderEdit, ContextEdit); 6] = [
         (
             |record| record.timeline = id(0x21),
             |context| context.timeline = timeline_of(id(0x21)),
@@ -306,7 +305,7 @@ fn sealing_an_event_refuses_what_no_reader_accepts() -> TestResult {
         Err(Refusal::BoundsExceeded { ordinal: 12 })
     );
     assert_eq!(
-        PersonEventV1::seal_with_entropy(person_key(&key), &event(), PAYLOAD, no_entropy),
+        PersonEventV1::seal_with_entropy(person_key(&key), &event(), PAYLOAD, NO_ENTROPY),
         Err(Refusal::EntropyUnavailable)
     );
     Ok(())
@@ -411,12 +410,15 @@ fn reading_an_event_refuses_each_bad_field() -> TestResult {
     let cases = [
         (0, Value::Bytes(b"PEV2".to_vec()), invalid(0)),
         (1, Value::Integer(2.into()), Refusal::UnsupportedVersion),
+        (1, Value::Null, Refusal::InvalidEncoding { ordinal: 1 }),
         (2, Value::Text("subject:nobody".to_owned()), invalid(2)),
         (3, Value::Integer(0.into()), invalid(3)),
         (3, Value::Null, Refusal::InvalidEncoding { ordinal: 3 }),
         (4, Value::Integer(2.into()), invalid(4)),
+        (4, Value::Null, Refusal::InvalidEncoding { ordinal: 4 }),
         (5, zeros(), invalid(5)),
         (6, Value::Integer(0.into()), invalid(6)),
+        (6, Value::Null, Refusal::InvalidEncoding { ordinal: 6 }),
         (7, zeros(), invalid(7)),
         (8, zeros(), invalid(8)),
         (
@@ -513,7 +515,7 @@ fn the_row_vector_seals_reads_and_opens() -> TestResult {
         person_key(&key),
         &place(&row_key),
         VALUES,
-        fixed_salt,
+        FIXED_SALT,
     )?;
     assert_eq!(sealed.as_bytes(), hex(ROW_RECORD));
     let read = PersonRowRecordV1::from_bytes(&hex(ROW_RECORD))?;
@@ -597,7 +599,7 @@ fn sealing_a_row_refuses_what_no_reader_accepts() -> TestResult {
         Err(Refusal::BoundsExceeded { ordinal: 3 })
     );
     assert_eq!(
-        PersonRowRecordV1::seal_with_entropy(person_key(&key), &own, VALUES, no_entropy),
+        PersonRowRecordV1::seal_with_entropy(person_key(&key), &own, VALUES, NO_ENTROPY),
         Err(Refusal::EntropyUnavailable)
     );
     Ok(())
@@ -740,7 +742,7 @@ fn the_tick_row_vectors_seal_and_open() -> TestResult {
     let row_key = row_key();
     let nodes = PersonTickTableV1::Nodes;
     let edges = PersonTickTableV1::Edges;
-    let mut sealer = PersonTickSealerV1::new_with_entropy(person_key(&key), tick(), fixed_salt)?;
+    let mut sealer = PersonTickSealerV1::new_with_entropy(person_key(&key), tick(), FIXED_SALT)?;
     assert_eq!(sealer.salt(), [0x50; 32]);
     let node = sealer.seal_row(nodes, &row_key, 0, VALUES)?;
     let edge = sealer.seal_row(edges, &row_key, 300, VALUES)?;
@@ -852,7 +854,7 @@ fn a_tick_key_is_refused_for_what_no_reader_accepts() -> TestResult {
         invalid(5)
     );
     assert_eq!(
-        PersonTickSealerV1::new_with_entropy(person_key(&key), tick(), no_entropy).err(),
+        PersonTickSealerV1::new_with_entropy(person_key(&key), tick(), NO_ENTROPY).err(),
         Some(Refusal::EntropyUnavailable)
     );
     Ok(())
