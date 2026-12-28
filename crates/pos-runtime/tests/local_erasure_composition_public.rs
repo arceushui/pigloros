@@ -6557,13 +6557,26 @@ impl Attempted {
                 assert_eq!(elo1.effect_digest, record.reference()?);
                 assert_eq!(self.store.effect(&elo1)?, record.to_canonical_cbor()?);
             }
-            _ => {
+            class => {
+                // A sealed payload is destroyed with its key; any other
+                // artifact keeps its authoritative content, redacted.
+                let (redaction, replay_claim_to) = if class == "timeline-payload" {
+                    (
+                        LocalErasureRedactionV1::Destroyed,
+                        ErasureReplayClaimV1::StructuralOnly,
+                    )
+                } else {
+                    (
+                        LocalErasureRedactionV1::Redacted,
+                        ErasureReplayClaimV1::ExactAuthoritativeWithRedactedViews,
+                    )
+                };
                 let record = LocalErasureArtifactDispositionV1 {
                     request: self.request,
                     artifact_class: destruction.target.artifact_class,
                     artifact_digest: destruction.target.artifact_digest,
-                    redaction: LocalErasureRedactionV1::Redacted,
-                    replay_claim_to: ErasureReplayClaimV1::ExactAuthoritativeWithRedactedViews,
+                    redaction,
+                    replay_claim_to,
                 };
                 assert_eq!(elo1.effect_digest, record.reference()?);
                 assert_eq!(self.store.effect(&elo1)?, record.to_canonical_cbor()?);

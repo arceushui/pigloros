@@ -69,10 +69,10 @@ fn a_root_created_with_its_identity_under_an_active_request_stays_outside_it() -
             create_identified_root(&mut fixture.host, actor()).map(drop),
             Err(ErasureHostErrorV1::Conflict)
         );
-        assert_eq!(
-            fixture.host.read_sender()?.timeline(identified_root())?,
-            None
-        );
+        assert!(!fixture
+            .host
+            .command_sender()?
+            .records_timeline(identified_root())?);
         let created = create_identified_root(&mut fixture.host, other_actor())?;
         assert_eq!(created.meta.owner, Some(other_actor()));
         let scope = frozen_scope_timelines(&mut fixture.host)?;
