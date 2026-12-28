@@ -17,8 +17,8 @@ export function eventRow(event) {
   return { seq: event.seq, type: event.event_type, entity: event.entity };
 }
 
-// The published contract gives no schema for the payload of an area Event, so no value is
-// read from one.
+// Only a Fork commits area Events, and this client runs no Fork yet. Reading their values
+// belongs here, so until then every area has none.
 export function worldFrame(tick, maxTick) {
   return {
     tick,

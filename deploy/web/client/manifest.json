@@ -48,8 +48,8 @@
   "files": [
     {
       "path": "app.js",
-      "size": 13953,
-      "blake3": "58dc004847368f534174084eaaa958050621dfdca18d42d624a721f84b93527c"
+      "size": 14229,
+      "blake3": "29fc52a73212ea8c785f986fc9079b5785cd57ff26747ec5159f1444f672abda"
     },
     {
       "path": "dom.js",
@@ -58,8 +58,8 @@
     },
     {
       "path": "events.js",
-      "size": 762,
-      "blake3": "7a418f63bc812cfed2a6f4ef7b372aff5a5c1a1cbb56ee0b1b8eeccf32241641"
+      "size": 796,
+      "blake3": "e3de1bc981dd75c64ba21d4fa80925587a372fd5c6d18c923c53be6c4f3a9f6b"
     },
     {
       "path": "gateway.js",
@@ -113,8 +113,8 @@
     },
     {
       "path": "views/finish.js",
-      "size": 9797,
-      "blake3": "dc59666aa26fee07a330ff7d6657d687904d01e2fbb1a2ec78ec16570f2a500e"
+      "size": 9855,
+      "blake3": "b87db1582b828fa642a7a728af1d4cb4e029c2f9ac40cb8c94e620fe470763d3"
     },
     {
       "path": "views/inspect.js",
@@ -128,8 +128,8 @@
     },
     {
       "path": "views/stage.js",
-      "size": 11064,
-      "blake3": "b1e7c4a12269468ced1b56f8453428b1365db375b01cb7121b15c8920a85fd53"
+      "size": 11020,
+      "blake3": "fa9db360566cc655f1fdf4e0ed880b38294afe0644a7a26fb4160ae02fe2a463"
     }
   ]
 }

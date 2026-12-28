@@ -114,7 +114,13 @@ async function settled(record, data) {
     submitSimulatedAction: () => things.add("timeline", data.timeline_id),
     createExport: () => things.add("export", data.request_id),
     requestErasure: () => things.add("erasure", data.request_id),
+    // The receipt says the consent is gone, whether or not the Session can be read again.
     revokeConsent: async () => {
+      const revoked = signed.session.consents.find((each) => each.consent_ref === data.consent_ref);
+      if (revoked) {
+        revoked.state = data.state;
+        changed();
+      }
       await readSession();
       changed();
     },

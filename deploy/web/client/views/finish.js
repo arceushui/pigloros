@@ -165,6 +165,8 @@ function consents(ctx) {
                 }
                 const spec = requests.revokeConsent(consent_ref);
                 if (await change(ctx, spec, "Take back a consent", place)) {
+                  asked = null;
+                  fill();
                   done(status, "complete", `Consent ${consent_ref} was taken back.`);
                 }
               },

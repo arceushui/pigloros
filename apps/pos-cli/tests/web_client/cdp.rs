@@ -17,7 +17,7 @@ use super::{chrome, TestResult};
 
 /// What a test does in the page, installed in every document as `window.t`.
 const HELPERS: &str = include_str!("helpers.js");
-const ANSWER_LIMIT: Duration = Duration::from_secs(120);
+const ANSWER_LIMIT: Duration = Duration::from_mins(2);
 const PAUSE: Duration = Duration::from_millis(50);
 const TURNS: u32 = 1200;
 

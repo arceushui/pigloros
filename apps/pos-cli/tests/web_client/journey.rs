@@ -156,6 +156,7 @@ fn take_back_the_export_consent(browser: &mut Browser) -> TestResult {
         "t.click('Take it back', 'Take back this consent')",
         "t.sees('was taken back.')",
         "t.sees('taken back, allows export.')",
+        "t.until(() => !document.querySelector('form[aria-label=\"Take back this consent\"]'), 'a closed form')",
         "t.click('Make the export', 'Export your data')",
         "t.sees('(code: revoked)', 'Export your data')",
     ])
@@ -196,5 +197,11 @@ fn fits(template: &str, path: &str) -> bool {
         && template
             .split('/')
             .zip(path.split('/'))
-            .all(|(part, found)| part == found || (part.starts_with('{') && !found.is_empty()))
+            .all(|(part, found)| {
+                if part.starts_with('{') {
+                    !found.is_empty()
+                } else {
+                    part == found
+                }
+            })
 }

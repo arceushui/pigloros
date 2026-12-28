@@ -61,7 +61,8 @@ The folder in [`deploy/web/client`](../../deploy/web/client) is the web client: 
 and JavaScript modules, with no build step and no outside code. It signs a person in with their
 id, writes Scenario Rooms, Preferences and OptionSpecs, shows a Decision Preview with its factual
 Timeline and a map of the three areas, proposes a simulated action, makes an export, takes back a
-consent and asks for an erasure. Comparing Forks, evidence and Replay are not there yet.
+consent and asks for an erasure. Comparing Forks, evidence and Replay are not there yet, and the
+areas show no value until Forks are compared.
 
 - Only `gateway.js` calls the Gateway, and `viewport/` is the replaceable world stage.
 - The browser keeps the list of what a person made and the requests whose outcome is not

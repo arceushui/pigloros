@@ -474,6 +474,41 @@ fn server_text_stays_text_and_every_state_and_code_has_words() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn a_consent_that_was_taken_back_shows_it_at_once() -> TestResult {
+    let stub = Stub::start()?;
+    set_routes(&stub)?;
+    let (status, mut session) = response("session-local")?;
+    session["consents"] = json!([
+        { "consent_ref": "01JC0GATEWAYW90C0NSENT0001", "state": "granted", "export_permitted": false },
+    ]);
+    // The Session cannot be read again, so only the receipt tells the new state.
+    stub.on(
+        "GET /v1/session",
+        [Reply::Answer(status, session), example("erasure-unserved")?],
+    );
+    stub.on(
+        "POST /v1/me/consent-revocations",
+        [example("consent-revocation-recorded")?],
+    );
+    let mut page = signed_in(&stub)?;
+    let browser = &mut page.browser;
+    browser.run(&[
+        "t.click('Finish')",
+        "t.click('Take back consent 01JC0GATEWAYW90C0NSENT0001')",
+        "t.click('Take it back', 'Take back this consent')",
+        "t.sees('Tick the box first.', 'Take back this consent')",
+        "document.querySelector('form[aria-label=\"Take back this consent\"] input').click()",
+        "t.click('Take it back', 'Take back this consent')",
+        "t.sees('Consent 01JC0GATEWAYW90C0NSENT0001 was taken back.')",
+        "t.sees('Consent 01JC0GATEWAYW90C0NSENT0001: taken back, does not allow export.')",
+    ])?;
+    browser
+        .holds("document.querySelector('form[aria-label=\"Take back this consent\"]') === null")?;
+    browser.assert_clean(&page.url);
+    Ok(())
+}
+
 /// The world stage, given values that no published contract gives yet.
 fn stage_draws_numbers(browser: &mut Browser) -> TestResult {
     browser.run(&["(async () => { \
@@ -495,7 +530,7 @@ fn stage_draws_numbers(browser: &mut Browser) -> TestResult {
         })()"])?;
     browser.holds(
         "window.stage.querySelector('[data-area=a]').getAttribute('aria-label') \
-         === 'Area A, 0.50, simulated'",
+         === 'Area A, +0.50, simulated'",
     )?;
     browser.holds(
         "window.stage.querySelector('[data-area=b]').getAttribute('aria-label') \

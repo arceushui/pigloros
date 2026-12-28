@@ -101,7 +101,7 @@ export function render(root, ctx) {
   const stage = mount(world, {
     onSelectEntity(area) {
       const { label } = AREAS.find((each) => each.id === area);
-      replace(selected, `${label}: no value. The published contract does not yet say how to read one.`);
+      replace(selected, `${label}: no value. Area values come with comparing Forks.`);
     },
     onProposeAction() {
       body.focus();
@@ -289,8 +289,8 @@ export function render(root, ctx) {
       h(
         "p",
         { class: "hint" },
-        "No area shows a number yet: the Gateway's published contract does not say how to read ",
-        "an area's value from a committed Event.",
+        "No area shows a number yet. Area values come with comparing Forks, ",
+        "which this client cannot do yet.",
       ),
       field("Tick", slider),
       h("p", {}, "Tick ", sliderText),
