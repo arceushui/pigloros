@@ -1,5 +1,5 @@
 {
-  "name": "draft-evidence-preview-only",
+  "name": "evidence-preview-only",
   "operation_id": "getPreviewEvidence",
   "request": {
     "path": {

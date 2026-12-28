@@ -1,5 +1,5 @@
 {
-  "name": "draft-evidence-read-limit",
+  "name": "evidence-consent-revoked",
   "operation_id": "getPreviewEvidence",
   "request": {
     "path": {
@@ -12,14 +12,14 @@
   },
   "request_valid": true,
   "response": {
-    "status": 409,
+    "status": 403,
     "body": {
-      "type": "urn:pigloros:gateway:v1:problem:resource-limit-exceeded",
-      "title": "Resource limit exceeded",
-      "status": 409,
-      "detail": "a Fork is over the evidence read limit",
+      "type": "urn:pigloros:gateway:v1:problem:revoked",
+      "title": "Revoked",
+      "status": 403,
+      "detail": "a consent of this evidence was revoked",
       "instance": "/v1/decision-previews/{preview_id}/evidence",
-      "code": "resource-limit-exceeded",
+      "code": "revoked",
       "schema_id": "urn:pigloros:gateway:v1:schema:problem",
       "retryable": false
     }

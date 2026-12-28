@@ -11,7 +11,7 @@ use pos_core::{
 };
 use pos_runtime::{
     ComputedRecommendationV1, OptionScoreV1, RoomParticipantV1, RoomPluginRefV1, RoomRuleV1,
-    ScenarioRoomInputV1,
+    ScenarioRoomCatalogueV1, ScenarioRoomInputV1,
 };
 use pos_store::StoreConfig;
 use serde::Serialize;
@@ -140,9 +140,18 @@ fn room(
         governance_ref: governance,
         privacy_export_ref: consent,
     };
+    committed_room(host, input, crate::scenario_room::room_catalogue())
+}
+
+/// Revision 1 of a new room of `input`, admitted against `catalogue`.
+pub(crate) fn committed_room(
+    host: &mut ErasureExecutionHostV1,
+    input: ScenarioRoomInputV1,
+    catalogue: ScenarioRoomCatalogueV1,
+) -> Result<PreviewRevisionRefV1, String> {
     let admission = RoomAdmissionV1 {
-        catalogue: crate::scenario_room::room_catalogue(),
-        governance_record: Some(governance),
+        catalogue,
+        governance_record: Some(input.governance_ref),
         max_events: 16,
         max_timelines: 16,
         host_timelines: HostTimelinesV1::new(None),
