@@ -13,9 +13,10 @@ use std::{
 };
 
 use pos_conformance::{
-    check_execution_profile_v1, draft_execution_profile_bytes_v1, DeploymentScopeV1,
-    DeploymentTupleV1, ExecutionProfileRowV1, ExecutionProfileRuleErrorV1, ReleaseTupleV1,
-    COMPILED_RELEASE_TABLE_V1,
+    budget_digest_v1, check_execution_profile_v1, counterfactual::plan::PlanExecutionProfileRefV1,
+    draft_execution_profile_bytes_v1, numeric_profile_digest_v1, scheduler_digest_v1,
+    CheckedExecutionProfileV1, DeploymentScopeV1, DeploymentTupleV1, ExecutionProfileRowV1,
+    ExecutionProfileRuleErrorV1, ReleaseTupleV1, UnknownEdgePolicyV1, COMPILED_RELEASE_TABLE_V1,
 };
 use pos_local_erasure_loader::deployment_trust::{
     AIR_GAPPED_DRIFT_MARGIN_SECONDS, DEPLOYMENT_TRUST_STATE_PATH,
@@ -82,6 +83,48 @@ impl ClaimV1 {
         }
     }
 }
+
+/// The plan values of one installed deterministic EPF1, each read or derived
+/// from the record itself.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ProfilePlanValuesV1 {
+    pub(crate) execution_profile: PlanExecutionProfileRefV1,
+    pub(crate) classification_bundle_digest: [u8; 32],
+    pub(crate) unknown_edge_policy: UnknownEdgePolicyV1,
+    pub(crate) scheduler_digest: [u8; 32],
+    pub(crate) numeric_profile_digest: [u8; 32],
+    pub(crate) budget_digest: [u8; 32],
+    pub(crate) failure_policy_digest: [u8; 32],
+}
+
+impl ProfilePlanValuesV1 {
+    /// The values of `checked`; only a deterministic row carries them all.
+    fn of(checked: &CheckedExecutionProfileV1) -> Option<Self> {
+        let profile = &checked.profile;
+        let values = checked.values;
+        let execution_profile = PlanExecutionProfileRefV1::from_execution_profile_v1(profile).ok();
+        execution_profile
+            .zip(values.classification_bundle)
+            .zip(values.unknown_edge_policy.zip(values.failure_policy))
+            .map(
+                |(
+                    (execution_profile, classification_bundle_digest),
+                    (unknown_edge_policy, failure_policy_digest),
+                )| Self {
+                    execution_profile,
+                    classification_bundle_digest,
+                    unknown_edge_policy,
+                    scheduler_digest: scheduler_digest_v1(profile),
+                    numeric_profile_digest: numeric_profile_digest_v1(profile),
+                    budget_digest: budget_digest_v1(profile),
+                    failure_policy_digest,
+                },
+            )
+    }
+}
+
+/// One row installed under the trust policy, with what it fixes.
+type InstalledRowV1 = (ExecutionProfileRowV1, ClaimV1, Option<ProfilePlanValuesV1>);
 
 /// The deployment scope of the execution mode `mode`.
 const fn deployment_scope(mode: GatewayModeProfileIdV1) -> DeploymentScopeV1 {
@@ -152,25 +195,25 @@ fn install(
     (table, closure): (&[ReleaseTupleV1<'_>], Option<VerifiedClosureV1<'_>>),
     row: ExecutionProfileRowV1,
     tuple: &ReleaseTupleV1<'_>,
-) -> Result<(ExecutionProfileRowV1, ClaimV1), InstallErrorV1> {
+) -> Result<InstalledRowV1, InstallErrorV1> {
     let profile_id = row.profile_id();
     check_execution_profile_v1(row, &tuple.epf1, &tuple.source_tree_id)
         .map_err(|error| InstallErrorV1::Rules(profile_id, error))
-        .and_then(|_| {
+        .and_then(|checked| {
             (!is_draft(profile_id, &tuple.epf1))
-                .then_some(())
+                .then(|| ProfilePlanValuesV1::of(&checked))
                 .ok_or(InstallErrorV1::Draft(profile_id))
         })
-        .and_then(|()| {
+        .and_then(|values| {
             closure_holds(row, table, closure)
-                .then(|| ClaimV1::of(tuple))
+                .then(|| (ClaimV1::of(tuple), values))
                 .ok_or(InstallErrorV1::Closure(profile_id))
         })
-        .and_then(|claim| {
+        .and_then(|(claim, values)| {
             registry
                 .with_admitted_epf1(current_tps1, claim.request(), |_| Ok(()))
                 .map_err(|error| InstallErrorV1::Refused(profile_id, error))
-                .map(|()| (row, claim))
+                .map(|()| (row, claim, values))
         })
 }
 
@@ -209,7 +252,7 @@ fn open_trust_state(
 pub(crate) struct DeploymentProfilesV1 {
     registry: Mutex<DeploymentTrustPolicyRegistryV1>,
     /// Only [`install`] makes an entry.
-    installed: Vec<(ExecutionProfileRowV1, ClaimV1)>,
+    installed: Vec<InstalledRowV1>,
     live: Option<ClaimV1>,
 }
 
@@ -279,10 +322,10 @@ impl DeploymentProfilesV1 {
     /// The installed EPF1 of `profile_id` under the trust policy current at
     /// `now`, with the live tuple's verdict from the same read.
     fn installed_at(&self, profile_id: &str, now: SystemTime) -> Option<InstalledEpf1V1> {
-        let (_, claim) = self
+        let (_, claim, values) = self
             .installed
             .iter()
-            .find(|(row, _)| row.profile_id() == profile_id)?;
+            .find(|(row, ..)| row.profile_id() == profile_id)?;
         let requests: Vec<_> = std::iter::once(claim)
             .chain(&self.live)
             .map(ClaimV1::request)
@@ -296,6 +339,7 @@ impl DeploymentProfilesV1 {
             raw_digest,
             live_passed,
             current.snapshot().clone(),
+            values.clone(),
         ))
     }
 }

@@ -111,6 +111,7 @@ fn admitted() -> AdmittedInputsV1 {
             provenance_digest: [0x4b; 32],
         },
         mode_profile_digest: [0x4c; 32],
+        profile_digest: [0x44; 32],
         schema_ids: vec![vec![7], vec![7]],
     }
 }

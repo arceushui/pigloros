@@ -2,11 +2,14 @@
 
 use serde_json::{json, Value};
 
-use super::{CounterfactualReceiptV1, EnsembleResourceV1, ForkResourceV1};
+use super::CounterfactualReceiptV1;
 use crate::{
     decision_preview::route::availability_json,
     executor::counterfactual::{
-        read_models::{CounterfactualResourceV1, EnsembleForkViewV1, ForkMemberViewV1},
+        read_models::{
+            CounterfactualResourceV1, EnsembleForkViewV1, EnsembleViewV1, ForkMemberViewV1,
+            ForkViewV1,
+        },
         records::{CounterfactualKindV1, FailureV1},
     },
 };
@@ -44,22 +47,8 @@ pub(super) fn receipt_json(receipt: &CounterfactualReceiptV1) -> Value {
     })
 }
 
-/// The EPF1 of the claim, or that it is no longer installed.
-fn execution_profile_json(resource: &CounterfactualResourceV1, installed: bool) -> Value {
-    if installed {
-        json!({
-            "profile_kind": "epf1",
-            "state": "installed",
-            "profile_id": resource.claim.profile_id,
-            "profile_digest": hex(resource.claim.profile_digest),
-        })
-    } else {
-        json!({"profile_kind": "epf1", "state": "unavailable", "reason": "not-installed"})
-    }
-}
-
 /// The members a Fork and an Ensemble share.
-fn resource_json(schema_id: &str, resource: &CounterfactualResourceV1, installed: bool) -> Value {
+fn resource_json(schema_id: &str, resource: &CounterfactualResourceV1) -> Value {
     let mode = &resource.mode_profile;
     let cut = &resource.claim.parent_cut;
     json!({
@@ -77,7 +66,12 @@ fn resource_json(schema_id: &str, resource: &CounterfactualResourceV1, installed
             "mode_profile_digest": hex(mode.digest),
             "binding_epoch": mode.binding_epoch.get(),
         },
-        "execution_profile": execution_profile_json(resource, installed),
+        "execution_profile": {
+            "profile_kind": "epf1",
+            "state": "installed",
+            "profile_id": resource.claim.profile_id,
+            "profile_digest": hex(resource.claim.profile_digest),
+        },
         "availability": availability_json(&[]),
         "preview_id": resource.claim.preview_id.to_string(),
         "parent_cut": {"timeline_id": cut.timeline_id.to_string(), "seq": cut.seq},
@@ -117,9 +111,8 @@ fn joined(mut base: Value, added: Value) -> Value {
 }
 
 /// The `Fork` resource.
-pub(super) fn fork_json(fork: &ForkResourceV1) -> Value {
-    let view = &fork.view;
-    let resource = resource_json(FORK_SCHEMA_ID, &view.resource, fork.installed);
+pub(super) fn fork_json(view: &ForkViewV1) -> Value {
+    let resource = resource_json(FORK_SCHEMA_ID, &view.resource);
     let correlation_id = format!("{:032x}", u128::from_be_bytes(view.correlation_id));
     let correlated = joined(resource, json!({"correlation_id": correlation_id}));
     joined(correlated, member_json(&view.member))
@@ -140,8 +133,7 @@ fn ensemble_fork_json((ordinal, fork): (usize, &EnsembleForkViewV1)) -> Value {
 }
 
 /// The `Ensemble` resource.
-pub(super) fn ensemble_json(ensemble: &EnsembleResourceV1) -> Value {
-    let view = &ensemble.view;
+pub(super) fn ensemble_json(view: &EnsembleViewV1) -> Value {
     let forks: Vec<_> = view
         .forks
         .iter()
@@ -149,7 +141,7 @@ pub(super) fn ensemble_json(ensemble: &EnsembleResourceV1) -> Value {
         .map(ensemble_fork_json)
         .collect();
     joined(
-        resource_json(ENSEMBLE_SCHEMA_ID, &view.resource, ensemble.installed),
+        resource_json(ENSEMBLE_SCHEMA_ID, &view.resource),
         json!({
             "state": view.state.as_str(),
             "forks": forks,

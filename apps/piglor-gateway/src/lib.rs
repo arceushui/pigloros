@@ -10,6 +10,9 @@
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod action_admission_tests;
+// Public so its crate-only items satisfy `unreachable_pub` and
+// `clippy::redundant_pub_crate`, as `host_timelines` below.
+pub mod authoring_context;
 pub mod authorization;
 #[cfg(all(test, target_os = "linux"))]
 #[cfg_attr(coverage_nightly, coverage(off))]

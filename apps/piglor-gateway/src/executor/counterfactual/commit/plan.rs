@@ -160,6 +160,8 @@ pub struct AdmittedInputsV1 {
     pub room: RoomRevisionRefV1,
     /// The execution-mode profile digest read inside the commit.
     pub mode_profile_digest: [u8; 32],
+    /// The raw digest of the installed EPF1.
+    pub profile_digest: [u8; 32],
     /// The declared target schema of every Intervention, per member in request order.
     pub schema_ids: Vec<Vec<u32>>,
 }

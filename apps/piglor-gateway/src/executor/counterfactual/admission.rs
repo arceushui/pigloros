@@ -42,8 +42,12 @@ const MAX_TICK_EVENTS: u64 = 1_023;
 pub struct InstalledAdmissionV1 {
     /// The plan bindings the host fixes.
     ///
-    /// The room, parent, requested-member and consent values are replaced.
+    /// The room, parent, requested-member and consent values are replaced, and
+    /// before them the profile gate replaces every value the installed EPF1
+    /// and its trust policy read fix.
     pub bindings: PlanBindingsV1,
+    /// The raw digest of the EPF1, which the claim and its resources report.
+    pub profile_digest: [u8; 32],
     /// Every intervention target a Driver declares, as its schema and field.
     pub targets: Vec<(u32, String)>,
     /// The most Events one Tick of the composition writes.
@@ -374,6 +378,7 @@ fn bound_inputs(
         },
         room: bound.room,
         mode_profile_digest: bound.mode_profile_digest,
+        profile_digest: admission.installed.profile_digest,
         schema_ids,
     };
     check_plans(admission, request, &inputs, &sources.room.scope)?;
