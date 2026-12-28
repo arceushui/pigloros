@@ -2821,7 +2821,10 @@ async fn an_error_answer_holds_no_content() -> TestResult {
         let silent = |problem: &Value| {
             let answer = problem.to_string();
             assert!(
-                !CONTENT.iter().any(|word| answer.contains(word)),
+                !CONTENT
+                    .iter()
+                    .chain(&["Numbat Hollow"])
+                    .any(|word| answer.contains(word)),
                 "{answer}"
             );
         };
