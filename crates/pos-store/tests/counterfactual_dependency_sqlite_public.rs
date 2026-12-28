@@ -63,7 +63,7 @@ const ROOT: RecordedDependencyClassV1 = RecordedDependencyClassV1::InterventionA
 const FIRST_TICK: u64 = 17;
 /// Every column of a node row, in table order.
 const NODE_COLUMNS: &str = "timeline_id, generation, tick, scheduler_position, owner_id,
-    output_ordinal, schema_id, artifact_digest, class, origin, input_digests, provenance_digest";
+    output_ordinal, schema_id, artifact_digest, class, origin, sealed, record_tick, record_position";
 /// Faults that fail one insert of a record.
 const RECORD_FAULTS: [&str; 3] = [
     "BEFORE INSERT ON counterfactual_dependency_records",
@@ -1642,9 +1642,15 @@ fn insert_prefix_run(path: &Path, root: TimelineId, count: u64) {
             "WITH RECURSIVE sequence(value) AS (
                  SELECT 1 UNION ALL SELECT value + 1 FROM sequence WHERE value < {count}
              )
+             INSERT INTO counterfactual_dependency_records
+                 (timeline_id, generation, record_tick, node_count, edge_count, input_count)
+             SELECT '{root}', -1, value, 1, 0, 0 FROM sequence;
+             WITH RECURSIVE sequence(value) AS (
+                 SELECT 1 UNION ALL SELECT value + 1 FROM sequence WHERE value < {count}
+             )
              INSERT INTO counterfactual_dependency_nodes ({NODE_COLUMNS})
-             SELECT '{root}', -1, value, 0, 'o', 0, 7, randomblob(32), 2, 0, X'',
-                    X'{provenance}'
+             SELECT '{root}', -1, value, 0, 'o', 0, 7, randomblob(32), 2, 0,
+                    X'82405820{provenance}', value, 0
              FROM sequence;",
             provenance = hash_hex(99)
         ),
@@ -3019,7 +3025,7 @@ fn f8_paging_resumes_after_a_cursor_inside_an_ancestor_segment() {
 const FOLD_HEADS: &str = "counterfactual_dependency_fold_heads";
 
 /// The columns of a fold-head row that the raw statements give values.
-const FOLD_HEAD_COLUMNS: &str = "(timeline_id, tick, scanned_through, head_artifact_digest)";
+const FOLD_HEAD_COLUMNS: &str = "(timeline_id, tick, scanned_through, sealed)";
 
 /// Fold-head rows of one Timeline.
 fn fold_heads(path: &Path, timeline: TimelineId) -> i64 {
@@ -3030,7 +3036,7 @@ fn fold_heads(path: &Path, timeline: TimelineId) -> i64 {
 /// The `VALUES` tuple of one fold-head row.
 fn fold_head(timeline: TimelineId, tick: u64, scanned: u64, digest: Hash) -> String {
     let head = hex(digest.as_bytes());
-    format!("('{timeline}', {tick}, {scanned}, X'{head}')")
+    format!("('{timeline}', {tick}, {scanned}, X'815820{head}')")
 }
 
 /// Run `sql` on the lineage's file while no store holds it, then reopen it.

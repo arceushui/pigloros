@@ -920,7 +920,7 @@ fn the_compiled_policy_carries_the_owner_constants() -> TestResult {
 }
 
 const OWNER_CLASSIFICATION: &str = "\
-    0,0,0,artifact-store 0,0,0,client-cache-signal 0,0,0,timeline-payload \
+    0,0,0,artifact-store 0,0,0,client-cache-signal 0,0,0,host-record 0,0,0,timeline-payload \
     0,0,1,key-registry 0,0,2,local-replica 0,0,3,local-backup-inventory \
     0,1,0,artifact-store 0,1,0,client-cache-signal 0,1,1,key-registry \
     0,1,2,local-replica 0,1,3,local-backup-inventory \
@@ -939,7 +939,8 @@ const OWNER_CLASSIFICATION: &str = "\
     6,0,0,managed-report 6,0,1,key-registry 6,0,3,local-backup-inventory \
     6,1,0,managed-report 6,1,1,key-registry 6,1,3,local-backup-inventory";
 
-const ACK_CLASSES: [&str; 9] = [
+const ACK_CLASSES: [&str; 10] = [
+    "host-record",
     "artifact-store",
     "client-cache-signal",
     "export-recipient",
@@ -954,8 +955,8 @@ const ACK_CLASSES: [&str; 9] = [
 #[test]
 fn the_classification_is_exactly_the_owner_table() {
     let owner: Vec<&str> = OWNER_CLASSIFICATION.split_whitespace().collect();
-    assert_eq!(owner.len(), 49);
-    assert_eq!(LOCAL_ERASURE_CLASSIFICATION_COUNT_V1, 49);
+    assert_eq!(owner.len(), 50);
+    assert_eq!(LOCAL_ERASURE_CLASSIFICATION_COUNT_V1, 50);
     let rows = compiled_local_erasure_policy_v1().classification;
     assert_eq!(rows.len(), LOCAL_ERASURE_CLASSIFICATION_V1.len());
     // Every combination of the seven artifact classes, five data classes,
@@ -3071,6 +3072,27 @@ fn store_cells() -> TestResult<Vec<Cell>> {
     ])
 }
 
+/// The cells a private-subject-data request takes from the store itself: the
+/// store target's two and the Erasure Host records'.
+fn private_store_cells() -> TestResult<Vec<Cell>> {
+    let mut cells = store_cells()?;
+    cells.push(host_record_cell()?);
+    Ok(cells)
+}
+
+/// The one cell of the Erasure Host's own records.
+fn host_record_cell() -> TestResult<Cell> {
+    let mut input = b"ELHR1".to_vec();
+    input.extend_from_slice(&[0, 0x81, 0x58, 0x20]);
+    input.extend_from_slice(&STORE_IDENTITY);
+    let digest = ErasureReferenceV1::from_digest(*blake3::hash(&input).as_bytes());
+    Ok((
+        local_target(ErasureArtifactClassV1::TimelineReplay, digest, reference(0))?,
+        ErasureInventoryCategoryV1::Artifact,
+        "host-record",
+    ))
+}
+
 /// The ERO1 of every cell, owned by its ELOWN1 owner under the store
 /// identity and naming its target's command identity, in reference order.
 fn expected_obligations(
@@ -3194,7 +3216,7 @@ fn a_signed_private_freeze_commits_the_subject_closure() -> TestResult {
             .map(drop),
         Err(ErasureHostErrorV1::Conflict)
     );
-    let mut cells = store_cells()?;
+    let mut cells = private_store_cells()?;
     cells.push(payload_cell(owned.owned)?);
     cells.push(payload_cell(descendant)?);
     cells.extend(subject_key_cells()?);
@@ -3261,7 +3283,7 @@ fn a_private_freeze_has_one_revision_target_when_the_actor_holds_revisions() -> 
         |_| Ok(()),
         refused_signatures,
     )?;
-    let mut cells = store_cells()?;
+    let mut cells = private_store_cells()?;
     cells.push(payload_cell(owned.owned)?);
     cells.extend(subject_key_cells()?);
     cells.push(revision_cell()?);
@@ -3287,7 +3309,7 @@ fn a_private_freeze_has_the_revision_target_when_the_actor_holds_only_a_seal() -
         |_| Ok(()),
         refused_signatures,
     )?;
-    let mut cells = store_cells()?;
+    let mut cells = private_store_cells()?;
     cells.push(payload_cell(owned.owned)?);
     cells.extend(subject_key_cells()?);
     cells.push(revision_cell()?);
@@ -4115,7 +4137,7 @@ fn ard1_store() -> TestResult<OwnedStore> {
 #[test]
 fn bound_ard1_rows_of_the_private_class_and_their_role_7_keys_are_targets() -> TestResult {
     let owned = ard1_store()?;
-    let mut cells = store_cells()?;
+    let mut cells = private_store_cells()?;
     cells.push(payload_cell(owned.owned)?);
     cells.extend(subject_key_cells()?);
     let ard1 = ard1_cells(
@@ -4355,7 +4377,8 @@ use pos_core::{
 };
 
 /// Every acknowledgement class of the compiled ELP1, with its category code.
-const ALL_CLASSES: [(u64, &str); 9] = [
+const ALL_CLASSES: [(u64, &str); 10] = [
+    (0, "host-record"),
     (0, "artifact-store"),
     (0, "client-cache-signal"),
     (0, "export-recipient"),

@@ -172,7 +172,11 @@ fn assert_partition(
     let mut affected = vec![memory_owned_timeline(), forks.of_owned, seeded.imported.own];
     affected.sort_unstable();
     assert_eq!(scope.scope_timeline_ids(), affected.as_slice());
-    let mut targets = vec![store_target()?, subject_key_cells()?[0].0];
+    let mut targets = vec![
+        store_target()?,
+        host_record_cell()?.0,
+        subject_key_cells()?[0].0,
+    ];
     for timeline in &affected {
         targets.push(payload_cell(*timeline)?.0);
     }

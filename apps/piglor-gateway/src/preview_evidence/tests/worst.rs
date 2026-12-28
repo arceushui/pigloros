@@ -16,6 +16,7 @@ use std::{
 
 use axum::http::StatusCode;
 use pos_core::{
+    counterfactual_dependency::{decode_row_values_v1, encode_row_values_v1},
     factual_artifact_digest, factual_event_schema_id, factual_output_content_digest,
     CanonicalBytes, EntityId, EventDraft, FactualNodeKeyV1, Hash, Kind, TimelineId,
     FACTUAL_STEP_SCHEMA_ID_V1,
@@ -83,7 +84,7 @@ fn first_tick(store: &Connection, fork: TimelineId, size: SizeV1) -> TestResult<
     let mut roots = Vec::new();
     let mut statement = store.prepare(
         "SELECT generation, scheduler_position, owner_id, output_ordinal, artifact_digest,
-                class, origin, input_digests, provenance_digest
+                class, origin, sealed
          FROM counterfactual_dependency_nodes
          WHERE timeline_id = ?1 AND tick = 1 AND scheduler_position > 0
          ORDER BY scheduler_position, output_ordinal",
@@ -101,15 +102,17 @@ fn first_tick(store: &Connection, fork: TimelineId, size: SizeV1) -> TestResult<
             continue;
         }
         area.outputs.push(digest);
+        // The Fork has no owner, so its record holds these values as they are.
+        let sealed: Vec<u8> = row.get(7)?;
+        let [inputs, provenance] = decode_row_values_v1::<2>(&sealed).ok_or("a node record")?;
         if index == 0 {
-            let inputs: Vec<u8> = row.get(7)?;
             roots = inputs.chunks_exact(32).map(<[u8]>::to_vec).collect();
         }
         template = Some(Template {
             generation: row.get(0)?,
             class: row.get(5)?,
             origin: row.get(6)?,
-            provenance: row.get(8)?,
+            provenance,
         });
     }
     roots.retain(|root| *root != areas[0].step);
@@ -152,8 +155,8 @@ fn insert_node(
     let mut insert = write.prepare_cached(
         "INSERT INTO counterfactual_dependency_nodes
          (timeline_id, generation, tick, scheduler_position, owner_id, output_ordinal,
-          schema_id, artifact_digest, class, origin, input_digests, provenance_digest)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+          schema_id, artifact_digest, class, origin, sealed, record_tick, record_position)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
     )?;
     insert.execute(rusqlite::params![
         chain.fork.to_string(),
@@ -166,8 +169,9 @@ fn insert_node(
         digest.as_bytes().as_slice(),
         template.class,
         template.origin,
-        inputs.concat(),
-        template.provenance,
+        encode_row_values_v1(&[&inputs.concat(), &template.provenance]),
+        i64::try_from(tick)?,
+        i64::try_from((position - 1) * 2)? + i64::from(ordinal),
     ])?;
     Ok(())
 }
@@ -230,6 +234,18 @@ async fn extend(lab: &LabV1, fork: TimelineId, size: SizeV1) -> TestResult {
     let mut chain = first_tick(&store, fork, size)?;
     let write = store.transaction()?;
     for (tick, drafts) in (2..=size.ticks).zip(drafts.chunks_exact(4)) {
+        // A node row opens by its Tick's record row, which counts nothing
+        // against the capacity these Ticks are written past.
+        write.execute(
+            "INSERT INTO counterfactual_dependency_records
+             (timeline_id, generation, record_tick, node_count, edge_count, input_count)
+             VALUES (?1, ?2, ?3, 0, 0, 0)",
+            rusqlite::params![
+                fork.to_string(),
+                chain.template.generation,
+                i64::try_from(tick)?
+            ],
+        )?;
         // C first, so B's outputs are still those of earlier Ticks, and
         // likewise B before A.
         for index in [2, 1, 0] {

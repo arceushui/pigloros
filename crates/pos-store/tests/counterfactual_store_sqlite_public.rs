@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use pos_core::counterfactual_dependency::encode_row_values_v1;
 use pos_core::counterfactual_store::test_fixtures::{
     frontier_frame, hash_field, id_field, invalidation_frame, invalidation_middle, uint,
 };
@@ -24,21 +25,51 @@ type StoreError = CounterfactualStoreErrorV1;
 type Outcome = CounterfactualInvalidationOutcomeV1;
 type TickOutcome = CounterfactualTickOutcomeV1;
 
-/// Every column of one `counterfactual_generations` row after its key.
-type StoredGenerationRow = (
-    Vec<u8>,
-    Vec<u8>,
-    Vec<u8>,
-    Vec<u8>,
-    i64,
-    i64,
-    Vec<u8>,
-    Vec<u8>,
-    i64,
-    i64,
-    i64,
-    Vec<u8>,
-);
+/// Every column of one unowned `counterfactual_generations` row between its
+/// key and its key columns.
+type StoredGenerationRow = (i64, i64, i64, i64, i64, Vec<u8>);
+
+/// The record of the generation row `command` commits on an unowned Fork,
+/// whose values are stored as they are, with `plan` and `observation` in the
+/// place of those digests.
+fn generation_record(
+    command: &CounterfactualInvalidationCommandV1,
+    plan: &[u8],
+    observation: &[u8],
+) -> Vec<u8> {
+    encode_row_values_v1(&[
+        command.frontier().digest().as_bytes(),
+        command.frontier().as_bytes(),
+        command.invalidation().digest().as_bytes(),
+        command.invalidation().as_bytes(),
+        plan,
+        hash(3).as_bytes(),
+        observation,
+    ])
+}
+
+/// The record of the generation row `command` commits on an unowned Fork.
+fn committed_record(command: &CounterfactualInvalidationCommandV1) -> Vec<u8> {
+    generation_record(command, hash(5).as_bytes(), hash(9).as_bytes())
+}
+
+/// Overwrite `column` of every row of `table` past its `trigger` and checks.
+fn overwrite(
+    path: &Path,
+    table: &str,
+    trigger: &str,
+    column: &str,
+    value: &rusqlite::types::Value,
+) {
+    let connection = ok(rusqlite::Connection::open(path));
+    ok(connection.execute_batch(&format!(
+        "PRAGMA ignore_check_constraints = ON; DROP TRIGGER {trigger};"
+    )));
+    ok(connection.execute(
+        &format!("UPDATE {table} SET {column} = ?1"),
+        rusqlite::params![value],
+    ));
+}
 
 /// One stale-basis case: how the expectation is altered and the conflict.
 type StaleCase<T> = (fn(&mut T), InvalidationConflictV1);
@@ -296,32 +327,15 @@ fn commit_persists_the_whole_generation_atomically() {
     let stored = ok(
         rusqlite::Connection::open(&fixture.path).and_then(|connection| {
             connection.query_row(
-                "SELECT frontier_digest, frontier_bytes, invalidation_digest, invalidation_bytes,
-                    first_tick, first_tick_head, plan_digest, dependency_graph_digest,
-                    trust_epoch, revocation_epoch, erasure_epoch, declared_observation_digest
+                "SELECT first_tick, first_tick_head,
+                    trust_epoch, revocation_epoch, erasure_epoch, sealed
              FROM counterfactual_generations WHERE fork_id = ?1 AND generation = 1",
                 rusqlite::params![fork.to_string()],
                 |row| <StoredGenerationRow>::try_from(row),
             )
         }),
     );
-    assert_eq!(
-        stored,
-        (
-            command.frontier().digest().as_bytes().to_vec(),
-            command.frontier().as_bytes().to_vec(),
-            command.invalidation().digest().as_bytes().to_vec(),
-            command.invalidation().as_bytes().to_vec(),
-            17,
-            4,
-            hash(5).as_bytes().to_vec(),
-            hash(3).as_bytes().to_vec(),
-            6,
-            7,
-            8,
-            hash(9).as_bytes().to_vec(),
-        )
-    );
+    assert_eq!(stored, (17, 4, 6, 7, 8, committed_record(&command)));
     for (kind, digest) in [(0, hash(10)), (0, hash(11)), (1, hash(12))] {
         assert_eq!(
             quarantined_at_generation_one(&fixture.path, fork, kind, digest),
@@ -569,9 +583,9 @@ fn the_database_never_decreases_a_generation_or_rewrites_recorded_state() {
         "DELETE FROM counterfactual_quarantine",
         "UPDATE counterfactual_quarantine SET artifact_digest = zeroblob(32)",
         "DELETE FROM counterfactual_generations",
-        "UPDATE counterfactual_generations SET frontier_bytes = X'00'",
+        "UPDATE counterfactual_generations SET sealed = X'00'",
         "DELETE FROM counterfactual_artifacts",
-        "UPDATE counterfactual_artifacts SET artifact_bytes = X'00'",
+        "UPDATE counterfactual_artifacts SET sealed = X'00'",
     ] {
         assert!(execute(&fixture.path, rollback).is_err(), "{rollback}");
     }
@@ -1415,21 +1429,24 @@ fn a_repeated_frontier_is_recorded_at_each_generation() {
         Ok(Outcome::Committed(_))
     ));
     assert_eq!(written_rows(&fixture.path, fork), [4, 2, 3, 4]);
-    assert_eq!(
-        scalar(
-            &fixture.path,
-            "SELECT group_concat(generation) = '1,2' FROM (
-                 SELECT generation FROM counterfactual_artifacts
-                 WHERE fork_id = ?1 AND artifact_digest = (
-                     SELECT frontier_digest FROM counterfactual_generations
-                     WHERE fork_id = ?1 AND generation = 2
-                 )
-                 ORDER BY generation
-             )",
-            fork
-        ),
-        1
+    // An unowned Fork stores an artifact digest as it is.
+    let in_both: bool = ok(
+        rusqlite::Connection::open(&fixture.path).and_then(|connection| {
+            connection.query_row(
+                "SELECT group_concat(generation) = '1,2' FROM (
+                     SELECT generation FROM counterfactual_artifacts
+                     WHERE fork_id = ?1 AND artifact_digest = ?2
+                     ORDER BY generation
+                 )",
+                rusqlite::params![
+                    fork.to_string(),
+                    repeated.frontier().digest().as_bytes().as_slice()
+                ],
+                |row| row.get(0),
+            )
+        }),
     );
+    assert!(in_both);
     assert_eq!(
         store.read_generation_artifact(at(fork, 2), first.frontier_digest()),
         Ok(Some(repeated.frontier().as_bytes().to_vec()))
@@ -1445,17 +1462,15 @@ fn replacing_inserts_cannot_rewrite_recorded_state() {
     drop(store);
     for replace in [
         "INSERT OR REPLACE INTO counterfactual_forks
-         SELECT fork_id, 0, plan_digest, dependency_graph_digest,
-                trust_epoch, revocation_epoch, erasure_epoch, sealed, key_person, key_epoch
+         SELECT fork_id, 0, trust_epoch, revocation_epoch, erasure_epoch,
+                sealed, key_person, key_epoch
          FROM counterfactual_forks",
         "REPLACE INTO counterfactual_generations
-         SELECT fork_id, generation, frontier_digest, X'00', invalidation_digest,
-                invalidation_bytes, first_tick, first_tick_head, plan_digest,
-                dependency_graph_digest, trust_epoch, revocation_epoch, erasure_epoch,
-                declared_observation_digest, sealed, key_person, key_epoch
+         SELECT fork_id, generation, first_tick, first_tick_head, trust_epoch,
+                revocation_epoch, erasure_epoch, X'00', key_person, key_epoch
          FROM counterfactual_generations",
         "INSERT OR REPLACE INTO counterfactual_artifacts
-         SELECT fork_id, artifact_digest, generation, X'00', sealed, key_person, key_epoch
+         SELECT fork_id, artifact_digest, generation, X'00', key_person, key_epoch
          FROM counterfactual_artifacts",
         "REPLACE INTO counterfactual_quarantine SELECT * FROM counterfactual_quarantine",
     ] {
@@ -1477,13 +1492,13 @@ fn replacing_inserts_cannot_rewrite_recorded_state() {
     let stored = ok(
         rusqlite::Connection::open(&fixture.path).and_then(|connection| {
             connection.query_row(
-                "SELECT frontier_bytes FROM counterfactual_generations WHERE fork_id = ?1",
+                "SELECT sealed FROM counterfactual_generations WHERE fork_id = ?1",
                 rusqlite::params![fork.to_string()],
                 |row| row.get::<_, Vec<u8>>(0),
             )
         }),
     );
-    assert_eq!(stored, command.frontier().as_bytes().to_vec());
+    assert_eq!(stored, committed_record(&command));
 }
 
 #[test]
@@ -1645,43 +1660,50 @@ fn committed_generation_receipts_are_recoverable_after_reopen() {
 
 #[test]
 fn corrupt_receipts_and_artifact_rows_are_rejected_closed() {
-    for (table, trigger, assignment) in [
-        (
-            "counterfactual_generations",
-            "counterfactual_generations_immutable",
-            "first_tick_head = -1",
-        ),
-        (
-            "counterfactual_generations",
-            "counterfactual_generations_immutable",
-            "plan_digest = X'00'",
-        ),
-        (
-            "counterfactual_generations",
-            "counterfactual_generations_immutable",
-            "declared_observation_digest = X'00'",
-        ),
-        (
-            "counterfactual_artifacts",
-            "counterfactual_artifacts_immutable",
-            "generation = -1",
-        ),
+    for case in [
+        "first_tick_head",
+        "plan_digest",
+        "declared_observation_digest",
+        "generation",
     ] {
         let fixture = fixture();
         let fork = fixture.fork;
         let mut store = open(&fixture.path);
         let receipt = commit_default(&mut store, fork);
         drop(store);
-        ok(execute(
-            &fixture.path,
-            &format!(
-                "PRAGMA ignore_check_constraints = ON;
-                 DROP TRIGGER {trigger};
-                 UPDATE {table} SET {assignment};"
+        let command = Spec::new(fork).command();
+        let negative = rusqlite::types::Value::Integer(-1);
+        let short_plan = generation_record(&command, &[0], hash(9).as_bytes());
+        let short_observation = generation_record(&command, hash(5).as_bytes(), &[0]);
+        let (table, trigger, column, value) = match case {
+            "first_tick_head" => (
+                "counterfactual_generations",
+                "counterfactual_generations_immutable",
+                "first_tick_head",
+                negative,
             ),
-        ));
+            "plan_digest" => (
+                "counterfactual_generations",
+                "counterfactual_generations_immutable",
+                "sealed",
+                short_plan.into(),
+            ),
+            "declared_observation_digest" => (
+                "counterfactual_generations",
+                "counterfactual_generations_immutable",
+                "sealed",
+                short_observation.into(),
+            ),
+            _ => (
+                "counterfactual_artifacts",
+                "counterfactual_artifacts_immutable",
+                "generation",
+                negative,
+            ),
+        };
+        overwrite(&fixture.path, table, trigger, column, &value);
         let reopened = open(&fixture.path);
-        let frontier = Spec::new(fork).command().frontier().as_bytes().to_vec();
+        let frontier = command.frontier().as_bytes().to_vec();
         let (receipt_read, artifact_read) = if table == "counterfactual_artifacts" {
             (Ok(Some(receipt)), Err(StoreError::CorruptState))
         } else {
@@ -1690,12 +1712,12 @@ fn corrupt_receipts_and_artifact_rows_are_rejected_closed() {
         assert_eq!(
             reopened.committed_generation_receipt(at(fork, 1)),
             receipt_read,
-            "{assignment}"
+            "{case}"
         );
         assert_eq!(
             reopened.read_generation_artifact(at(fork, 1), receipt.frontier_digest()),
             artifact_read,
-            "{assignment}"
+            "{case}"
         );
     }
 }
@@ -1743,35 +1765,29 @@ fn a_generations_table_without_the_observation_digest_is_refused() {
 }
 
 #[test]
-fn the_database_refuses_an_observation_digest_of_another_length() {
-    let fixture = fixture();
-    let fork = fixture.fork;
-    let mut store = open(&fixture.path);
-    commit_default(&mut store, fork);
-    drop(store);
-    let insert = |length: u8| {
-        execute(
+fn an_observation_digest_of_another_length_is_refused_on_read() {
+    for length in [31, 32, 33] {
+        let fixture = fixture();
+        let fork = fixture.fork;
+        let mut store = open(&fixture.path);
+        commit_default(&mut store, fork);
+        drop(store);
+        let command = Spec::new(fork).command();
+        let record = generation_record(&command, hash(5).as_bytes(), &vec![9; length]);
+        overwrite(
             &fixture.path,
-            &format!(
-                "INSERT INTO counterfactual_generations
-                 SELECT fork_id, 2, frontier_digest, frontier_bytes, invalidation_digest,
-                        invalidation_bytes, first_tick, first_tick_head, plan_digest,
-                        dependency_graph_digest, trust_epoch, revocation_epoch,
-                        erasure_epoch, zeroblob({length}), sealed, key_person, key_epoch
-                 FROM counterfactual_generations WHERE generation = 1"
-            ),
-        )
-        .err()
-        .map(|error| error.to_string())
-    };
-    for length in [31, 33] {
-        assert!(
-            insert(length).is_some_and(|error| error
-                .contains("CHECK constraint failed: length(declared_observation_digest) = 32")),
-            "{length}"
+            "counterfactual_generations",
+            "counterfactual_generations_immutable",
+            "sealed",
+            &record.into(),
         );
+        let read = open(&fixture.path).committed_generation_receipt(at(fork, 1));
+        if length == 32 {
+            assert!(read.is_ok_and(|receipt| receipt.is_some()));
+        } else {
+            assert_eq!(read, Err(StoreError::CorruptState), "{length}");
+        }
     }
-    assert_eq!(insert(32), None);
 }
 
 #[test]
