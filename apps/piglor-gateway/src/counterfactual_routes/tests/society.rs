@@ -534,7 +534,8 @@ impl Town {
     }
 
     async fn complete(&self, claim: Ulid, sets: &[Set]) -> TestResult<MemberResultV1> {
-        let result = run_claim(self.ports(claim, sets, 8).await?, claim).await?;
+        let ports = self.ports(claim, sets, 8).await?;
+        let result = run_claim(ports, claim).await?;
         assert_eq!(
             result.state,
             MemberStateV1::Complete,
@@ -549,7 +550,7 @@ impl Town {
         let fork = TimelineId::from_ulid(result.timeline_id.ok_or("no Fork")?);
         let events = on_host(&self.gateway, move |host| {
             host.read_fenced(|reads| {
-                let bounds = EventReadBounds::new(1_024, 64, 0, usize::MAX);
+                let bounds = EventReadBounds::new(1_024, 64, 1, usize::MAX);
                 reads.read_bounded(fork, SeqRange::all(), bounds)
             })
             .map_err(|error| format!("{error:?}"))
@@ -707,7 +708,7 @@ async fn stop_mid_suffix(town: &Town, claim: Ulid) -> TestResult {
     must(member.publish(&declared, read.revocation_epoch).await);
     must(member.admit(&declared, read.revocation_epoch).await);
     let paused = SuffixOutcomeV1::Paused {
-        committed_through_tick: 2,
+        committed_through_tick: 3,
     };
     assert_eq!(member.suffix_step().await, Ok(paused));
     drop(member);

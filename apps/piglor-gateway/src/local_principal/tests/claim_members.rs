@@ -1194,7 +1194,7 @@ async fn the_launch_composition_runs_the_society_areas_over_memory() -> TestResu
         .store
         .run_on_host(move |host| {
             host.read_fenced(|reads| {
-                let bounds = EventReadBounds::new(1_024, 64, 0, usize::MAX);
+                let bounds = EventReadBounds::new(1_024, 64, 1, usize::MAX);
                 reads.read_bounded(fork, SeqRange::all(), bounds)
             })
         })
