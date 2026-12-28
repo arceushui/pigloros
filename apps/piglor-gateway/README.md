@@ -14,10 +14,12 @@ implementations establish minimized `AuthenticatedPrincipalResultV1` evidence, a
 `GatewayAuthorization` evaluates the pinned Principal, consent, capability, delegation, expiry
 and revocation state. A host without a provisioned Local Principal answers every protected
 operation `401 unauthenticated`. Scenario Rooms, Preferences, OptionSpecs, Decision Previews,
-consent revocation, and erasure are served. The release composition currently has no installed
-EPF1, so a fresh `createDecisionPreview` returns `409 incompatible-profile`; exact retries and
-reads of existing previews remain available. It installs no World catalogue either, so an
-authorized, well-formed `submitSimulatedAction` returns `409 incompatible-profile`. When configured, the loopback router also registers
+consent revocation, and erasure are served. Fresh creation needs an installed execution profile
+with an active live registration, which `serve` attempts only with
+[`--allow-positive-registration`](#positive-registration); the shipped units do not pass it. Without
+it a fresh `createDecisionPreview` and a `submitSimulatedAction` that finds no preview or no receipt return
+`409 incompatible-profile`, while exact retries and reads of existing previews remain available.
+When configured, the loopback router also registers
 the OwnTracks ingress route, which uses its paired enrollment credential instead of the Local
 Principal. The Gateway v1 contract labels each operation as served or draft. The non-loopback
 listener exposes the spectator surface: `GET /`, `/health`, `/ledger` and `/v1/ledger`.
@@ -351,7 +353,10 @@ deployment_scope = "local"
 ```
 
 An Air-Gapped deployment sets `deployment_scope = "air-gapped"` and also
-`drift_margin_seconds = <seconds>`, the largest clock error it allows.
+`drift_margin_seconds = 86400`, the largest clock error it allows. The margin is fixed: a
+credential with any other value is invalid. The credential and the check of
+[installed execution profiles](#installed-execution-profiles) use the same constant,
+`AIR_GAPPED_DRIFT_MARGIN_SECONDS`.
 
 The command first claims `--out`, an absolute path, as a new file with mode `0600`: an existing
 file is refused before the store is touched, and the claimed file is removed again if a step fails
@@ -432,7 +437,67 @@ credential and leaves an audit record on success:
 > active until you sign and install a TPS1 with a later expiry.
 
 The Local erasure authority reads the TPS1 when `serve` starts, so restart the Gateway after
-installing a successor.
+installing a successor. The profile gate of [installed execution profiles](#installed-execution-profiles)
+reads it on every fresh request and needs no restart.
+
+#### Installed execution profiles
+
+At start, `serve` installs the `live-*`, `replay-v1` and `deterministic-*` EPF1 of its mode's
+deployment scope from the release table, against the TPS1 of `/var/lib/pigloros/trust-state.db` under the table's
+anchor for that scope. It opens the store once and writes no successor TPS1; an Air-Gapped
+installation may advance the UTC high-water mark. A build without a
+[release table input](#release-execution-profile-table) has an empty table, installs nothing and
+does not open the store for profiles.
+
+A tuple that fails installation is left uninstalled and named on standard error, and the other
+tuples stay installed. The Draft `replay-v1` test record passes the row rules; the build refuses it
+in a release table, and installation refuses it again. A trust state that does not open, or a table
+without one anchor for the scope, leaves every tuple uninstalled. Neither stops `serve`. An
+Air-Gapped tuple also needs the bundle closure verified at startup, and no startup check verifies
+one yet.
+
+Each fresh `createDecisionPreview` checks the requested tuple and the scope's live tuple against one
+read of the current TPS1, without writing to the store. A revocation, an expired TPS1, a clock
+behind the Air-Gapped mark or an unreadable store therefore answers `409 incompatible-profile` from
+the next request on; exact retries never run the check. No Decision Preview is served under
+`replay-v1`, and a `live-*` or `deterministic-*` profile stays `409 incompatible-profile` unless
+[positive registration](#positive-registration) is active.
+
+#### Positive registration
+
+`serve --allow-positive-registration` is off by default, and the shipped units keep it off. Without
+it nothing is registered. The operator turns it on for preliminary and measurement runs, turns it
+off again afterwards, and leaves it on only once the release is activated. To turn it on, add the
+option to the `ExecStart` of a drop-in for the serve unit; a host with the
+[Local erasure drop-in](#serving-with-the-local-erasure-authority) adds it to that command.
+`--owner-store` refuses the option.
+
+The option grants nothing by itself. At start, `serve` registers only where the mode's `live-*`
+profile is installed, which needs a release table that holds it and a current TPS1 under the
+table's anchor. It then registers, under that profile:
+
+- the reviewed Gateway action entry, `gateway-world-actions`, which serves `submitAction` and is
+  what a fresh Decision Preview requires; and
+- the World catalogue, which serves `submitSimulatedAction`.
+
+Both are configured with the recorded [world bodies](#world-bodies). A refusal never stops `serve`:
+everything else is served as before, and standard error says whether registration is active and
+whether a World catalogue is composed, with the cause. An Air-Gapped Gateway registers nothing yet,
+because no startup check verifies the bundle closure its live profile needs.
+
+Each fresh request under the registration reads the current TPS1, so any refusal of the live row
+stops it without a restart: a revocation, an expired TPS1, a dropped signing root or profile
+minimum, a failed Air-Gapped clock check, or a trust state that cannot be read at that moment. A
+fresh Decision Preview, `submitAction` and `submitSimulatedAction` are then
+`409 incompatible-profile`, no approver runs, and there is no Event, no factual Timeline and no
+quota count. A retry of an action accepted earlier still answers its stored result, and reads,
+exports and `appendSignal` are unchanged. A later TPS1 that accepts the row again lets requests
+through without a restart.
+
+A `serve` that starts while the row is refused registers nothing until it is restarted.
+`submitAction` then still answers exact retries and is otherwise `400 unsupported-version`, and a
+simulated action that finds no preview or no receipt is `409 incompatible-profile`, while an exact
+retry of an accepted one still answers its stored result.
 
 #### First provisioning
 
@@ -939,7 +1004,7 @@ The optional OwnTracks route requires its paired enrollment credential.
 - **Timeline bound:** one Gateway process accepts at most 64 **root** Timelines. Forks, identity-preserving imported children and the host Timelines (the Consent Timeline, the Local Principal's authority Timeline and the Erasure Host Timeline) do not consume root capacity. Quota checks use a bounded scalar store seam that stops at quota + 1 and never lists or clones Timeline metadata.
 - **Owner:** `POST /v1/timelines` records the actor its decision admitted as the owner of the new root, so a Local erasure of that actor selects the root and the Forks that inherit its owner; an unprotected composition creates an unowned root. Scenario Room Timelines stay unowned and are never selected by an erasure.
 - **Subject exports:** `POST /v1/me/exports` admits one export of the acting subject's own data, `GET /v1/me/exports/{export_id}` pages its members and `GET /v1/me/exports/{export_id}/members/{member_index}` answers one member's canonical CBOR (`application/cbor`). `export.create` is governed by a consent that lists the data category `export` with purpose `operation` and `export_permitted`; `export.read` is consent-exempt; `export.member.read` re-checks the consent the export was created under. An export is pinned at creation to the Timelines the subject owns (Fork descendants included) with their heads and, when `include` lists `revisions`, to the subject's Preference and OptionSpec revisions; the claim is one `export.request.v1` Event on the host Timeline `exports`, and every read rebuilds the members of that cut, so an erasure shows as a weaker member state on a later read. Builds share one store-wide slot (a second concurrent build is a retryable `429`), run in one store command under a two-second budget (`504` past it), and are bounded by 8 per minute per Principal, 1,024 per store and the export byte limits. The first export of a store publishes a new inventory generation, so outstanding Event cursors then answer `409` `append-conflict`. A build can hold the store executor long enough that another route's command waits past its executor deadline. An `include` of `revisions` pins every Preference and OptionSpec revision of the subject at creation; an erased revision is a structural-only tombstone member. See `contracts/gateway/v1/README.md`, section *Subject exports*.
-- **Forks and ensembles:** the five routes are registered on Linux, where the counterfactual executor exists. A release composition installs no EPF1, so every fresh create is `409` `incompatible-profile` and claims nothing, and no Ensemble has a result yet. See `contracts/gateway/v1/README.md`, section *Forks, ensembles and Replays*.
+- **Forks and ensembles:** the five routes are registered on Linux, where the counterfactual executor exists. A release composition has no counterfactual admission inputs, so every fresh create is `409` `incompatible-profile` and claims nothing, and no Ensemble has a result yet. See `contracts/gateway/v1/README.md`, section *Forks, ensembles and Replays*.
 - **Host Timelines:** no client route reads, appends to or acts on a host Timeline, and a local Fork admission naming one as its parent is refused exactly as for a parent the store does not hold (`404 not-found-or-unavailable` on HTTP, code 4 on the Fork-admission socket).
 - **Event bound:** each Timeline accepts at most 10,000 **owned** Events. A Fork's inherited parent Events remain readable but do not consume its own ceiling. This bounds incremental storage per Timeline without discouraging Forks.
 - **Errors:** every failure, including malformed JSON bodies, unknown paths and unserved methods (`405`), is an RFC 9457 `application/problem+json` body whose `code` is one of the closed families of `problem-types.json` (see the [contract guide](../../contracts/gateway/v1/README.md#problems)). A path under another API major such as `/v2/...` is `400` `unsupported-version`; any other unrouted path is `404` `not-found-or-unavailable`. `detail` wording is not part of the contract.
@@ -1012,7 +1077,8 @@ A release build can compile the six EPF1 release rows into the binary. Set
 `PIGLOROS_RELEASE_TABLE_DIR` to an absolute directory outside the source tree. It holds
 `release-table.json`, six EPF1 files, six dossiers and a copy of the failure-policy document.
 Without the variable the table is empty. With it, the build checks the input and stops at the
-first broken rule. Nothing installs or serves a row yet.
+first broken rule. `serve` [installs](#installed-execution-profiles) the `replay-v1` and
+`deterministic-*` rows of its scope; no route serves a resource under them yet.
 
 The manifest refuses unknown fields. All hexadecimal values are lower case.
 
@@ -1074,8 +1140,9 @@ fences at the start of a line, and names `pigloros-release-row` nowhere else:
 ````
 
 Only the two deterministic dossiers carry `failure_policy`. The build also applies the table rules
-of the profiles and refuses a budget above its compiled hard cap. It does not read Git, so check the
-tree and blob IDs before a release build:
+of the profiles, refuses a budget above its compiled hard cap, and refuses an EPF1 record that
+equals one of the repository's Draft test profiles. It does not read Git, so check the tree and blob
+IDs before a release build:
 
 ```bash
 python3 scripts/check_release_table_tree.py --input "$PIGLOROS_RELEASE_TABLE_DIR" --commit <reviewed commit>

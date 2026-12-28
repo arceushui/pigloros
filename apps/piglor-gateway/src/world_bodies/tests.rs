@@ -154,7 +154,7 @@ fn open_timeline(path: &str) {
 
 /// Append `count` Events of `event_type` with `payload` to the Timeline,
 /// opening it first.
-fn append_raw(path: &str, count: usize, (event_type, payload): (&str, &[u8])) {
+pub(crate) fn append_raw(path: &str, count: usize, (event_type, payload): (&str, &[u8])) {
     open_timeline(path);
     let timeline = world_bodies_timeline();
     let draft = EventDraft::new(
@@ -595,7 +595,10 @@ fn serving(path: &str, catalogue: &Recording) -> io::Result<Gateway> {
         test_attach_host(host(path), &binding),
         None,
         &binding,
-        catalogue,
+        |gateway, bodies, gate| {
+            let profile_id = binding.registration_profile_id();
+            gateway.with_simulated_actions(catalogue, profile_id, bodies, gate)
+        },
     )
 }
 
