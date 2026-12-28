@@ -22,6 +22,9 @@ fn only_handed_out_keys_without_a_row_are_destroyed_and_not_logged() -> TestResu
     ]);
     let before = holder.facts();
     assert_eq!(holder.status().next_copy_try, Some(days(1)));
+    // Asking how many changes nothing.
+    assert_eq!(holder.check_destroy_unknown(&store), Ok(2));
+    assert_eq!(ids(&holder.facts()), ids(&before));
     assert_eq!(holder.destroy_unknown(&store), Ok(2));
     let facts = holder.facts();
     let gone = [unknown, outside];
@@ -43,6 +46,10 @@ fn only_handed_out_keys_without_a_row_are_destroyed_and_not_logged() -> TestResu
     holder.phase = Phase::Closed;
     assert_eq!(
         holder.destroy_unknown(&store),
+        Err(ResidentKeyErrorV1::Closed)
+    );
+    assert_eq!(
+        holder.check_destroy_unknown(&store),
         Err(ResidentKeyErrorV1::Closed)
     );
     Ok(())

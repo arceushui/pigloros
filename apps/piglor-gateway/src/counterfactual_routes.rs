@@ -714,12 +714,12 @@ impl Gateway {
             requests_events: self.limits.max_events_per_timeline,
         };
         let state = self.counterfactual.clone();
-        self.counterfactual_command(move |host| {
+        let committing = self.counterfactual_command(move |host| {
             state
                 .commit_with(|ledger| commit_admitted(host, &admission, ledger, &limits, &command))
                 .map_err(CounterfactualErrorV1::from)
-        })
-        .await
+        });
+        self.telemetry.commit(committing).await
     }
 
     /// The claim of `claim_event_id` when the permit's caller may read it, with

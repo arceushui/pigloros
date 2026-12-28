@@ -366,14 +366,7 @@ impl Gateway {
         let outcome = self
             .admit_simulated_action(&authorization, authority, registry, request)
             .await;
-        // Without a catalogue an unknown preview answers as a missing
-        // receipt does.
-        match outcome {
-            Err(SimulatedActionErrorV1::Preview(DecisionPreviewErrorV1::NotFound)) if !composed => {
-                Err(SimulatedRefusalV1::IncompatibleProfile.into())
-            }
-            answered => answered,
-        }
+        catalogue_answer(composed, outcome)
     }
 
     /// Steps 4 to 5a: the action decision, the installed catalogue, then
@@ -468,13 +461,7 @@ impl Gateway {
             )
             .with_clock(self.simulated_actions.fence_clock),
         };
-        let committed = match registry {
-            Some(registry) => self.simulated_commit(attempt, registry).await,
-            None => {
-                self.simulated_command(move |host| retry_simulated_action(host, &attempt))
-                    .await
-            }
-        };
+        let committed = self.simulated_store_command(attempt, registry).await;
         // Any denial is recorded after the permit is released.
         drop(permit);
         let answer = self.simulated_answer(authorization, committed).await;
@@ -512,6 +499,22 @@ impl Gateway {
         }
     }
 
+    /// The one store command of step 10: with a World registry the commit,
+    /// else only the answer of an exact retry.
+    async fn simulated_store_command(
+        &self,
+        attempt: SimulatedRequestV1,
+        registry: Option<Arc<PluginRegistry>>,
+    ) -> Result<SimulatedActionOutcomeV1, SimulatedCommitErrorV1> {
+        match registry {
+            Some(registry) => self.simulated_commit(attempt, registry).await,
+            None => {
+                self.simulated_command(move |host| retry_simulated_action(host, &attempt))
+                    .await
+            }
+        }
+    }
+
     /// Step 10: the commit command on the store worker, under the verdict of
     /// the route's live row.
     async fn simulated_commit(
@@ -527,8 +530,9 @@ impl Gateway {
             limits: self.simulated_limits(),
         };
         let now = Instant::now();
-        self.simulated_command(move |host| commit_simulated_action(host, &commit, now))
-            .await
+        let committing =
+            self.simulated_command(move |host| commit_simulated_action(host, &commit, now));
+        self.telemetry.commit(committing).await
     }
 
     /// Run one simulated-action store operation on the store worker; a
@@ -624,6 +628,20 @@ impl Gateway {
     pub(crate) const fn with_fence_clock_for_test(mut self, clock: fn() -> WallTime) -> Self {
         self.simulated_actions.fence_clock = clock;
         self
+    }
+}
+
+/// The answer of a Gateway that is `composed` with a World catalogue or not:
+/// without one, an unknown preview answers as a missing receipt does.
+fn catalogue_answer(
+    composed: bool,
+    outcome: Result<SimulatedActionOutcomeV1, SimulatedActionErrorV1>,
+) -> Result<SimulatedActionOutcomeV1, SimulatedActionErrorV1> {
+    match outcome {
+        Err(SimulatedActionErrorV1::Preview(DecisionPreviewErrorV1::NotFound)) if !composed => {
+            Err(SimulatedRefusalV1::IncompatibleProfile.into())
+        }
+        answered => answered,
     }
 }
 

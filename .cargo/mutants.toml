@@ -16,6 +16,8 @@ exclude_globs = [
   # The virtual FIDO device example exists only behind `test-support` and runs
   # only in the owner U-tier job.
   "crates/pos-owner-ctap/examples/**",
+  # The example that seals a copy runs only in the systemd drill.
+  "crates/pos-resident-keys/examples/**",
   # The WebView2 shim is `cfg(windows)` only, so this Linux gate cannot build or
   # test it. Its platform-specific checks run in the native Windows job.
   "crates/pos-owner-bridge-windows/src/**",

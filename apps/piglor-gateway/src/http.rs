@@ -280,6 +280,11 @@ fn with_fallbacks(routes: Router<AppState>) -> Router<AppState> {
 fn finish(routes: Router<AppState>, state: AppState, max_body_bytes: usize) -> Router {
     routes
         .layer(DefaultBodyLimit::max(max_body_bytes))
+        // Inside the problem layer, so the answer still carries its code.
+        .layer(middleware::from_fn_with_state(
+            state.gateway.clone(),
+            crate::telemetry::layer::observe,
+        ))
         .layer(middleware::from_fn(problem_instance))
         .layer(middleware::map_response(no_store))
         .with_state(state)
@@ -1235,9 +1240,8 @@ const fn request_problem(error: &GatewayError) -> ProblemShape {
         GatewayError::ActionAuthorizationUnavailable | GatewayError::AuthorizationUnavailable => {
             (Code::Unauthenticated, StatusCode::UNAUTHORIZED, false)
         }
-        GatewayError::IngressConflict => (Code::IdempotencyConflict, StatusCode::CONFLICT, false),
-        GatewayError::IncompatibleProfile => {
-            (Code::IncompatibleProfile, StatusCode::CONFLICT, false)
+        GatewayError::IngressConflict | GatewayError::IncompatibleProfile => {
+            conflict_problem(error)
         }
         GatewayError::ActionObservationStale | GatewayError::StaleEventCursor => {
             (Code::AppendConflict, StatusCode::CONFLICT, false)
@@ -1264,6 +1268,17 @@ const fn request_problem(error: &GatewayError) -> ProblemShape {
         ),
         other => bound_problem(other),
     }
+}
+
+/// A request the current state of the Gateway refuses: a key another request
+/// holds, or a live profile the current trust policy refuses.
+const fn conflict_problem(error: &GatewayError) -> ProblemShape {
+    let code = if matches!(error, GatewayError::IncompatibleProfile) {
+        ProblemCodeV1::IncompatibleProfile
+    } else {
+        ProblemCodeV1::IdempotencyConflict
+    };
+    (code, StatusCode::CONFLICT, false)
 }
 
 const fn refusal_problem(error: &GatewayError) -> ProblemShape {
@@ -1582,6 +1597,98 @@ mod tests {
                 .test_ok();
             assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {route}");
         }
+    }
+
+    /// The telemetry layer names every route the router serves, and the
+    /// commit table has one entry per POST route.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_telemetry_tables_match_the_routes() {
+        let posts = PROTECTED_ROUTES
+            .iter()
+            .filter(|(method, _)| *method == "POST")
+            .map(|(_, route)| *route)
+            .chain(["/v1/bridges/owntracks"])
+            .collect::<BTreeSet<_>>();
+        let timed = crate::telemetry::tests::COMMITS_PER_POST
+            .iter()
+            .map(|(route, _)| *route)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(timed, posts);
+        let served = PROTECTED_ROUTES
+            .iter()
+            .map(|(_, route)| *route)
+            .chain(["/", "/ledger", "/health", "/v1/ledger"])
+            .chain(["/v1/bridges/owntracks"])
+            .collect::<BTreeSet<_>>();
+        let named = crate::telemetry::layer::ROUTES
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>();
+        assert_eq!(named, served);
+    }
+
+    /// The Timeline, Signal and action routes make one committing write; the
+    /// Prediction Ledger has its own store.
+    #[tokio::test]
+    async fn timeline_signal_action_and_prediction_posts_make_their_commits() {
+        use crate::telemetry::tests::{assert_commits, commits};
+
+        let host = ErasureExecutionHostV1::open_verified_empty(
+            StoreConfig::Memory,
+            pos_core::ErasureRecoveryLimitsV1::compiled_maximum(),
+        )
+        .test_ok();
+        let gateway = crate::gateway_with_erasure_host_and_authorization(
+            host,
+            [test_world_body()],
+            crate::authorization::test_authorization_for(test_action_actor()),
+        )
+        .test_ok();
+        let directory = tempfile::tempdir().test_ok();
+        let ledger = pos_plugin_ledger::TomlLedgerStore::new(directory.path().to_path_buf());
+        let app = router(AppState {
+            gateway: gateway.clone(),
+            ledger_view: LedgerView::default(),
+            ledger_write: LedgerWriteMode::Ready(LedgerGateway::new(Box::new(ledger))),
+        });
+        let actor = test_action_actor().to_string();
+        let body = test_world_body().to_string();
+        let before = commits(&gateway);
+        let name = json!({"name": "committed"});
+        let (status, created) =
+            json_request(app.clone(), "POST", "/v1/timelines", Some(name)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_commits(&gateway, "/v1/timelines", before);
+        let id = created["id"].as_str().test_ok();
+        let before = commits(&gateway);
+        let signal = json!({"entity_id": actor, "dimension": "trust", "value": 0.5});
+        let path = format!("/v1/timelines/{id}/signals");
+        let (status, _) = json_request(app.clone(), "POST", &path, Some(signal)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_commits(&gateway, "/v1/timelines/{timeline_id}/signals", before);
+        let before = commits(&gateway);
+        let action = json!({
+            "entity_id": actor,
+            "event_type": "world.action.v1",
+            "capability": "world.action.v1.submit",
+            "payload": world_action_payload(&actor, &body, 1),
+        });
+        let path = format!("/v1/timelines/{id}/actions");
+        let (status, _) = json_request(app.clone(), "POST", &path, Some(action)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_commits(&gateway, "/v1/timelines/{timeline_id}/actions", before);
+        let before = commits(&gateway);
+        let (status, _) = json_request(
+            app,
+            "POST",
+            "/v1/ledger/predictions",
+            Some(sample_prediction_body()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_commits(&gateway, "/v1/ledger/predictions", before);
+        drop(gateway);
     }
 
     #[test]
@@ -3529,6 +3636,7 @@ osf_link = \"https://osf.io/example\"\n";
                     ),
                     registration: crate::launch_composition::LaunchRegistrationV1::default(),
                     counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+                    telemetry: crate::telemetry::TelemetryV1::default(),
                 },
                 ledger_view: LedgerView::default(),
                 ledger_write: LedgerWriteMode::Disabled,

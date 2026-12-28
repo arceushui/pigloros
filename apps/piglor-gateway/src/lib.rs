@@ -99,6 +99,8 @@ pub mod profile_serve;
 pub mod profile_startup;
 pub mod projection;
 pub mod receipt_maintenance;
+#[cfg(target_os = "linux")]
+pub mod resident_keys;
 pub mod revision;
 pub mod scenario_room;
 // Public so its crate-only items satisfy `unreachable_pub` and
@@ -110,6 +112,7 @@ pub mod store_installation;
 // Public so its crate-only items satisfy `unreachable_pub` and
 // `clippy::redundant_pub_crate`, as `host_timelines` above.
 pub mod subject_export;
+pub mod telemetry;
 #[cfg(target_os = "linux")]
 pub mod trust_policy_operator;
 pub mod world_bodies;
@@ -1568,6 +1571,8 @@ pub struct Gateway {
     action_readiness: simulated_action::ActionAdmissionReadinessV1,
     /// The counterfactual Timelines, quota and worker wake.
     counterfactual: counterfactual_service::CounterfactualStateV1,
+    /// The counters and the line queue of this Gateway.
+    telemetry: telemetry::TelemetryV1,
 }
 
 enum GatewayProtection {
@@ -2316,10 +2321,17 @@ fn action_command_error(error: executor::ActionCommandError, maximum: u64) -> Ga
         executor::ActionCommandError::Executor(error) => error.into(),
         executor::ActionCommandError::Authorization(error) => map_authorization_error(&error),
         executor::ActionCommandError::Admission(error) => human_admission_failure(error, maximum),
-        executor::ActionCommandError::LiveRowRefused => GatewayError::IncompatibleProfile,
-        #[cfg(test)]
-        executor::ActionCommandError::AdmissionUnavailable => {
-            GatewayError::ActionAuthorizationUnavailable
+        executor::ActionCommandError::Unadmitted(reason) => reason.gateway_error(),
+    }
+}
+
+impl executor::UnadmittedActionV1 {
+    /// The Gateway error that answers the refused command.
+    const fn gateway_error(self) -> GatewayError {
+        match self {
+            Self::LiveRowRefused => GatewayError::IncompatibleProfile,
+            #[cfg(test)]
+            Self::NoAdmissionPort => GatewayError::ActionAuthorizationUnavailable,
         }
     }
 }
@@ -2769,6 +2781,7 @@ impl Gateway {
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
         .schedule_startup_consent_cleanup())
     }
@@ -2805,6 +2818,7 @@ impl Gateway {
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -3045,6 +3059,7 @@ impl Gateway {
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -3094,6 +3109,7 @@ impl Gateway {
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -3133,6 +3149,7 @@ impl Gateway {
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -3173,6 +3190,7 @@ impl Gateway {
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -3212,6 +3230,7 @@ impl Gateway {
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
         .schedule_startup_consent_cleanup())
     }
@@ -3251,6 +3270,7 @@ impl Gateway {
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
         .schedule_startup_consent_cleanup()
     }
@@ -3326,7 +3346,8 @@ impl Gateway {
         let timeline_head = self.store.location_writer_head(timeline, entity).await?;
         self.consent_authority
             .validate_location_subject_on_timeline(timeline, entity, timeline_head.as_u64(), 0)?;
-        let admission = self.store.admit_geo_location(request).await?;
+        let admitting = self.store.admit_geo_location(request);
+        let admission = self.telemetry.commit(admitting).await?;
         let result = classify_owntracks_admission(&admission)?;
         if matches!(result, OwnTracksIngressResult::Accepted) {
             let (event_id, seq) = accepted_event_coordinates(&admission)?;
@@ -3439,13 +3460,11 @@ impl Gateway {
                 maximum: self.limits.max_timelines,
             });
         }
-        Ok(self
-            .store
-            .create(
-                name.to_owned(),
-                owner.map(operation::AdmittedActorV1::entity_id),
-            )
-            .await?)
+        let created = self.store.create(
+            name.to_owned(),
+            owner.map(operation::AdmittedActorV1::entity_id),
+        );
+        Ok(self.telemetry.commit(created).await?)
     }
 
     pub(crate) fn host_timelines(&self) -> host_timelines::HostTimelinesV1 {
@@ -3576,18 +3595,15 @@ impl Gateway {
             Err(error) => return Err(Self::revocation_reservation_refusal(&error)),
         };
         let scope = ingress_dedup_scope(revocation.subject_id);
-        let event = match self
-            .store
-            .revoke_consent(
-                timeline,
-                (revocation.clone(), key),
-                scope,
-                permit,
-                reservation,
-                self.consent_authority.clone(),
-            )
-            .await
-        {
+        let revoking = self.store.revoke_consent(
+            timeline,
+            (revocation.clone(), key),
+            scope,
+            permit,
+            reservation,
+            self.consent_authority.clone(),
+        );
+        let event = match self.telemetry.commit(revoking).await {
             Ok(event) => event,
             Err(error) => return Err(self.revocation_failure(error)),
         };
@@ -4012,24 +4028,20 @@ impl Gateway {
             return Err(executor::ActionCommandError::unavailable());
         }
         let live_refused = self.submit_action_row_refused().await;
-        self.store
-            .admit_action(
-                timeline,
-                Arc::clone(&self.action_registry),
-                request.proposal,
-                executor::AuthorizedActionContext::new(
-                    Arc::clone(authorization),
-                    decision,
-                    self.bus.clone(),
-                )
-                .with_live_refused(live_refused),
-                executor::ActionAttemptRequest::new(
-                    request.idempotency_key,
-                    request.observed_through,
-                ),
-                maximum,
+        let admitting = self.store.admit_action(
+            timeline,
+            Arc::clone(&self.action_registry),
+            request.proposal,
+            executor::AuthorizedActionContext::new(
+                Arc::clone(authorization),
+                decision,
+                self.bus.clone(),
             )
-            .await
+            .with_live_refused(live_refused),
+            executor::ActionAttemptRequest::new(request.idempotency_key, request.observed_through),
+            maximum,
+        );
+        self.telemetry.commit(admitting).await
     }
 
     async fn admission_outcome(
@@ -4097,12 +4109,12 @@ impl Gateway {
         .await
         .is_err()
         {
-            use std::io::Write as _;
-            drop(writeln!(
-                std::io::stderr().lock(),
-                "piglor-gateway shutdown: admitted operations still running at the shutdown \
-                 deadline were abandoned"
-            ));
+            // Admitted operations still running are abandoned.
+            self.telemetry.task(
+                telemetry::TaskV1::Shutdown,
+                telemetry::TaskStateV1::Failed,
+                0,
+            );
         }
     }
 
@@ -4269,15 +4281,12 @@ impl Gateway {
             });
         }
         let event = {
-            let mut committed = match self
-                .store
-                .append(
-                    timeline,
-                    vec![draft],
-                    Some(self.limits.max_events_per_timeline),
-                )
-                .await
-            {
+            let appending = self.store.append(
+                timeline,
+                vec![draft],
+                Some(self.limits.max_events_per_timeline),
+            );
+            let mut committed = match self.telemetry.commit(appending).await {
                 Ok(committed) => committed,
                 Err(executor::StoreExecutorError::Store(CoreError::Storage(message)))
                     if message == "event limit reached" =>
@@ -4361,6 +4370,7 @@ impl Gateway {
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
     }
 
@@ -4384,6 +4394,7 @@ impl Gateway {
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
     }
 
@@ -4416,6 +4427,7 @@ impl Gateway {
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
     }
 }
@@ -8558,6 +8570,7 @@ mod tests {
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         };
         assert!(matches!(
             fail_create.create_timeline("x", None).await,
@@ -8584,6 +8597,7 @@ mod tests {
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         };
         assert!(matches!(
             fail_list.create_timeline("x", None).await,
@@ -8636,6 +8650,7 @@ mod tests {
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         };
         assert!(matches!(
             missing
@@ -8685,6 +8700,7 @@ mod tests {
             action_readiness: crate::simulated_action::ActionAdmissionReadinessV1::default(),
             registration: crate::launch_composition::LaunchRegistrationV1::default(),
             counterfactual: crate::counterfactual_service::CounterfactualStateV1::default(),
+            telemetry: crate::telemetry::TelemetryV1::default(),
         }
     }
 
