@@ -2,6 +2,7 @@
 //! served route. The mapping functions are tested in [`unit`].
 
 mod failures;
+mod keys;
 mod lab;
 mod paging;
 mod plan;

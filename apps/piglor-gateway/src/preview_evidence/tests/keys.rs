@@ -1,0 +1,143 @@
+//! What the person key of a preview's revisions lets the evidence say.
+
+use std::sync::Arc;
+
+use axum::http::StatusCode;
+use pos_core::{
+    GatewayRevisionKindV1, ResidentKeyFilePortV1, ResidentKeyRemovalErrorV1,
+    ResidentPersonKeyRemovalV1, ResidentPersonRowErrorV1, ResidentPersonRowKeyV1,
+};
+use serde_json::{json, Value};
+use zeroize::Zeroizing;
+
+use super::lab::{lab, list, on_host, refusal_on, refused, LabV1, PlanV1, TestResult};
+use crate::executor::decision_preview::tests::{actor, erase};
+
+/// A key file that can open no row.
+struct UnreadableKeyFile;
+
+impl ResidentKeyFilePortV1 for UnreadableKeyFile {
+    fn remove_person_key(
+        &self,
+        _: &ResidentPersonKeyRemovalV1,
+    ) -> Result<(), ResidentKeyRemovalErrorV1> {
+        Ok(())
+    }
+
+    fn seal_person_row(
+        &self,
+        _: &ResidentPersonRowKeyV1,
+        _: &[u8],
+    ) -> Result<Vec<u8>, ResidentPersonRowErrorV1> {
+        Err(ResidentPersonRowErrorV1::Unavailable)
+    }
+
+    fn open_person_row(
+        &self,
+        _: &ResidentPersonRowKeyV1,
+        _: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, ResidentPersonRowErrorV1> {
+        Err(ResidentPersonRowErrorV1::Unavailable)
+    }
+}
+
+/// The evidence of the preview alone and with its ensemble.
+async fn both(lab: &LabV1) -> TestResult<[Value; 2]> {
+    let alone = lab.read(&lab.alone()).await?;
+    let forks = lab.read(&lab.uri()).await?;
+    Ok([alone, forks])
+}
+
+/// `answers` without their cursors, which also pin what the store has redacted.
+fn without_cursors(answers: [Value; 2]) -> [Value; 2] {
+    answers.map(|mut answer| {
+        answer["next_cursor"] = Value::Null;
+        answer["knowledge_next_cursor"] = Value::Null;
+        answer
+    })
+}
+
+#[tokio::test]
+async fn a_revision_whose_person_key_is_not_active_reads_as_an_erased_one() -> TestResult {
+    let lab = lab(PlanV1::default()).await?;
+    let person = actor()?;
+    for answer in both(&lab).await? {
+        assert_eq!(answer["claims"]["replay_claim"], "exact");
+        assert_eq!(answer["availability"]["withheld"], json!([]));
+    }
+
+    on_host(&lab.gateway, move |host| {
+        host.pend_test_person_key(person)
+            .map_err(|error| format!("{error:?}"))
+    })
+    .await?;
+    let pending = both(&lab).await?;
+
+    on_host(&lab.gateway, move |host| {
+        host.destroy_test_person_key(person)
+            .map_err(|error| format!("{error:?}"))
+    })
+    .await?;
+    let destroyed = both(&lab).await?;
+
+    let inputs = [
+        (
+            GatewayRevisionKindV1::Preference,
+            lab.request.preference.clone(),
+        ),
+        (
+            GatewayRevisionKindV1::OptionSpec,
+            lab.request.option_spec.clone(),
+        ),
+    ];
+    on_host(&lab.gateway, move |host| {
+        inputs.iter().try_for_each(|(kind, reference)| {
+            erase(host, *kind, reference).map_err(|error| error.to_string())
+        })
+    })
+    .await?;
+    let erased = both(&lab).await?;
+
+    // Neither answer says which state the key is in, or that no input was erased.
+    let erased = without_cursors(erased);
+    assert_eq!(without_cursors(pending.clone()), erased);
+    assert_eq!(without_cursors(destroyed), erased);
+    let [alone, forks] = pending;
+    for answer in [&alone, &forks] {
+        assert_eq!(
+            answer["claims"]["replay_claim"],
+            "unverifiable-artifacts-missing"
+        );
+    }
+    assert_eq!(
+        alone["availability"]["withheld"],
+        json!([{"member": "/reactions", "reason": "deleted"}])
+    );
+    // The Forks' own records are whole, so they are still listed.
+    assert_eq!(forks["availability"]["withheld"], json!([]));
+    assert_eq!(list(&forks["reactions"]).len(), 60);
+    drop(lab);
+    Ok(())
+}
+
+/// A key that cannot be read says nothing about erasure.
+#[tokio::test]
+async fn a_revision_whose_person_key_cannot_be_read_is_unavailable() -> TestResult {
+    let lab = lab(PlanV1::default()).await?;
+    on_host(&lab.gateway, |host| {
+        host.bind_resident_key_file(Arc::new(UnreadableKeyFile));
+        Ok(())
+    })
+    .await?;
+    let unavailable = refused(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "temporarily-unavailable",
+        true,
+    );
+    for uri in [lab.alone(), lab.uri()] {
+        let answer = refusal_on(&lab.app, &uri).await?;
+        assert_eq!(answer, unavailable, "{uri}");
+    }
+    drop(lab);
+    Ok(())
+}
