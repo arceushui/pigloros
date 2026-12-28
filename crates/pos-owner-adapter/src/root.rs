@@ -305,12 +305,19 @@ const fn report(error: OwnerStoreCompositionErrorV1) -> OwnerRootErrorV1 {
             | OwnerStoreBindingErrorV1::IdentityMismatch
             | OwnerStoreBindingErrorV1::Quarantined,
         ) => OwnerRootErrorV1::StoreLockUnavailable,
-        OwnerStoreCompositionErrorV1::Store(OwnerStoreBindingErrorV1::StoreVersion(refusal)) => {
-            OwnerRootErrorV1::StoreVersion(refusal)
-        }
         OwnerStoreCompositionErrorV1::Store(
-            OwnerStoreBindingErrorV1::Admission(_) | OwnerStoreBindingErrorV1::ModeBinding(_),
-        ) => OwnerRootErrorV1::InterfaceUnavailable,
+            refused @ (OwnerStoreBindingErrorV1::StoreVersion(_)
+            | OwnerStoreBindingErrorV1::Admission(_)
+            | OwnerStoreBindingErrorV1::ModeBinding(_)),
+        ) => version_or_interface_report(refused),
+    }
+}
+
+/// A refused store version keeps its cause; the rest is an unavailable interface.
+const fn version_or_interface_report(error: OwnerStoreBindingErrorV1) -> OwnerRootErrorV1 {
+    match error {
+        OwnerStoreBindingErrorV1::StoreVersion(refusal) => OwnerRootErrorV1::StoreVersion(refusal),
+        _ => OwnerRootErrorV1::InterfaceUnavailable,
     }
 }
 

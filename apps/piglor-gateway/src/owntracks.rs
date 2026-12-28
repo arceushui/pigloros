@@ -349,36 +349,6 @@ fn parse_pair_target(
     Ok((timeline, entity))
 }
 
-/// [`bound_enrollment_store`] for a command that only reads, which Air-Gapped
-/// allows. A missing database is refused rather than made.
-fn existing_enrollment_store(
-    sqlite_path: &str,
-) -> Result<
-    (
-        crate::mode_profile::GatewayModeStoreLockV1,
-        pos_store::sqlite::SqliteStore,
-    ),
-    OwnTracksCommandError,
-> {
-    // A dangling link has metadata of its own, and the lock refuses it.
-    std::fs::symlink_metadata(sqlite_path)
-        .map_err(|_| {
-            crate::mode_profile::GatewayModeErrorV1::Store(
-                pos_core::GatewayModeBindingErrorV1::Unbound,
-            )
-        })
-        .map_err(OwnTracksCommandError::from)
-        .and_then(|_| bound_enrollment_store(sqlite_path, true))
-}
-
-/// A failed enrollment store open: a version refusal keeps its message.
-fn enrollment_open_error(error: pos_core::error::CoreError) -> OwnTracksCommandError {
-    error.into_store_version().map_or(
-        OwnTracksCommandError::EnrollmentStateUnavailable,
-        |refusal| crate::mode_profile::GatewayModeErrorV1::from(refusal).into(),
-    )
-}
-
 /// Open the store of an offline `OwnTracks` writer (ADR-134 §8): under the
 /// store's shared mode lock, attached to its execution-mode binding. An
 /// unbound store is refused, and so is an Air-Gapped one unless
@@ -497,6 +467,36 @@ fn create_or_load_owner_key_platform(_path: &Path) -> Result<OwnerKey, OwnTracks
 #[cfg(not(unix))]
 fn load_owner_key_platform(_path: &Path) -> Result<OwnerKey, OwnTracksMaterialError> {
     Err(OwnTracksMaterialError::UnsupportedPlatform)
+}
+
+/// [`bound_enrollment_store`] for a command that only reads, which Air-Gapped
+/// allows. A missing database is refused rather than made.
+fn existing_enrollment_store(
+    sqlite_path: &str,
+) -> Result<
+    (
+        crate::mode_profile::GatewayModeStoreLockV1,
+        pos_store::sqlite::SqliteStore,
+    ),
+    OwnTracksCommandError,
+> {
+    // A dangling link has metadata of its own, and the lock refuses it.
+    std::fs::symlink_metadata(sqlite_path)
+        .map_err(|_| {
+            crate::mode_profile::GatewayModeErrorV1::Store(
+                pos_core::GatewayModeBindingErrorV1::Unbound,
+            )
+        })
+        .map_err(OwnTracksCommandError::from)
+        .and_then(|_| bound_enrollment_store(sqlite_path, true))
+}
+
+/// A failed enrollment store open: a version refusal keeps its message.
+fn enrollment_open_error(error: pos_core::error::CoreError) -> OwnTracksCommandError {
+    error.into_store_version().map_or(
+        OwnTracksCommandError::EnrollmentStateUnavailable,
+        |refusal| crate::mode_profile::GatewayModeErrorV1::from(refusal).into(),
+    )
 }
 
 #[cfg(unix)]
