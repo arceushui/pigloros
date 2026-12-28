@@ -1605,6 +1605,9 @@ async fn a_copy_that_cant_be_noted_is_not_confirmed() -> TestResult {
             .unwrap_or_else(PoisonError::into_inner)
             .take()
             .ok_or("no write job")?;
+        // Closing the directory during the write of the first keys would close
+        // the holder.
+        eventually!("no key was made", !host.key_file()?.shared.keys.is_empty());
 
         fs::set_permissions(host.state.path(), Permissions::from_mode(0o500))?;
         write();

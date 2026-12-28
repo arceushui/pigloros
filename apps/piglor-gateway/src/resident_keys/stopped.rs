@@ -50,8 +50,8 @@ pub(super) fn open_database(
     existing_database(database)?;
     GatewayModeStoreLockV1::shared(database)
         .ok()
-        .zip(SqliteStore::open(database).ok())
-        .and_then(|(lock, mut store)| {
+        .and_then(|lock| {
+            let mut store = SqliteStore::open(database).ok()?;
             let attached = attach_offline_writer_v1(&mut store).ok();
             attached.map(|_| (lock, store))
         })
