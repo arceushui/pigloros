@@ -14,6 +14,8 @@ use crate::subject_ciphertext::nonzero_id;
 /// The most bytes of the values of one row.
 pub const MAX_PERSON_ROW_PLAINTEXT_BYTES: usize = 268_435_456;
 
+const MAX_ROW_SEALED_BYTES: usize = MAX_PERSON_ROW_PLAINTEXT_BYTES + TAG_BYTES;
+
 const ROW_MAGIC: [u8; 4] = *b"PVL1";
 const ROW_USE: u8 = 4;
 const ROW_DOCUMENT: u8 = 4;
@@ -127,9 +129,7 @@ impl PersonRowRecordV1 {
     ) -> Result<Self, PersonRecordErrorV1> {
         key.check()?;
         nonzero_id::<PersonRecordErrorV1>(place.timeline.inner().to_bytes(), 5)?;
-        if values.len() > MAX_PERSON_ROW_PLAINTEXT_BYTES {
-            return Err(PersonRecordErrorV1::BoundsExceeded { ordinal: 3 });
-        }
+        check_row_length(values.len())?;
         let person = key.person.inner().to_bytes();
         let associated_data = row_fields(&person, key.epoch, place, salt);
         let mut sealed = Zeroizing::new(Vec::with_capacity(values.len() + TAG_BYTES));
@@ -184,9 +184,7 @@ impl PersonRowRecordV1 {
         reader.at(2);
         let salt = reader.bytes()?;
         reader.at(3);
-        let sealed = reader
-            .byte_string(MAX_PERSON_ROW_PLAINTEXT_BYTES + TAG_BYTES)?
-            .len();
+        let sealed = reader.byte_string(MAX_ROW_SEALED_BYTES)?.len();
         if sealed < TAG_BYTES {
             return Err(PersonRecordErrorV1::InvalidField { ordinal: 3 });
         }
@@ -203,6 +201,13 @@ impl PersonRowRecordV1 {
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
+}
+
+pub(super) const fn check_row_length(length: usize) -> Result<(), PersonRecordErrorV1> {
+    if length > MAX_PERSON_ROW_PLAINTEXT_BYTES {
+        return Err(PersonRecordErrorV1::BoundsExceeded { ordinal: 3 });
+    }
+    Ok(())
 }
 
 /// The array of the nine fields that a row record authenticates.
