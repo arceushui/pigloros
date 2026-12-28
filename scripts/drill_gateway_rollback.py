@@ -291,7 +291,8 @@ class Rehearsal:
         return seen == self.before and all_read(added), {"answers": {**seen, **added}}
 
     def restore(self) -> tuple[bool, dict]:
-        host = drill_host(self.database, self.prior)
+        # As in the runbook: restore while the new program is still the installed one.
+        host = drill_host(self.database, self.new)
         with contextlib.redirect_stdout(sys.stderr):
             tool.restore(host, self.backup, without_resident_keys=True)
         return True, {}

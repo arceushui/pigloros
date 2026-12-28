@@ -592,6 +592,9 @@ def whole_copy(saved: Path) -> dict | None:
 def find_saved(database: Path, present: dict[str, str]) -> Path | None:
     """A whole ``replaced-*`` copy made from exactly what ``present`` digests."""
     for saved in sorted(database.parent.glob("replaced-*.db")):
+        # A marker takes no other name.
+        if not re.fullmatch(REPLACED, saved.name):
+            continue
         manifest = whole_copy(saved)
         if manifest and manifest.get("saved_from") == present:
             return saved
@@ -650,7 +653,6 @@ def put_in_place(host: Host, backup: Path, manifest: dict, database: Path) -> Pa
     present = {}
     if marker is not None:
         sync_directory(directory)
-        print(f"A restore of {marker[2]!r} was interrupted. It is finished now.")
     else:
         present = data_digests(database)
         if present and "" not in present:
@@ -685,6 +687,8 @@ def put_in_place(host: Host, backup: Path, manifest: dict, database: Path) -> Pa
         os.replace(restoring, database)
         host.reached("renamed")
         sync_directory(directory)
+        if marker is not None:
+            print(f"An interrupted restore of {marker[2]!r} is over: {backup} is restored.")
     finally:
         remove(restoring)
         remove(beside(database, MARKER_SUFFIX))

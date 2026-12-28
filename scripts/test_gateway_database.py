@@ -501,10 +501,47 @@ class Restore(Installed):
         self.add_row("latest")
         self.stop_after("marked", backup)
         output = self.passes("restore", other)
-        self.assertIn(f"A restore of '{backup.name}' was interrupted", output)
+        self.assertIn(f"restore of '{backup.name}' is over: {other} is restored", output)
         self.assertEqual(rows(self.database), ["kept", "later"])
         (saved,) = self.state.glob("replaced-*.db")
         self.assertEqual(rows(saved), ["kept", "later", "latest"])
+
+    def test_an_interrupted_restore_is_not_called_over_before_it_is(self) -> None:
+        backup = self.backup_then_more()
+        self.stop_after("marked", backup)
+        # The only rename left is the last one.
+        with failing("replace", 1, disk_full):
+            status, output = self.run_tool("restore", backup)
+        self.assertEqual(status, 1, output)
+        self.assertNotIn("is over", output)
+        self.assertIn("is over", self.passes("restore", backup))
+
+    def test_a_copy_of_another_name_is_not_reused(self) -> None:
+        backup = self.backup_then_more()
+        self.stop_after("saved", backup)
+        (saved,) = self.state.glob("replaced-*.db")
+        renamed = self.state / "replaced-mine.db"
+        saved.rename(renamed)
+        tool.beside(saved, tool.MANIFEST_SUFFIX).rename(
+            tool.beside(renamed, tool.MANIFEST_SUFFIX)
+        )
+        self.stop_after("marked", backup)
+        self.assertNotIn(renamed.name, os.readlink(self.database))
+        self.passes("restore", backup)
+        self.assertEqual(rows(renamed), ["kept", "later"])
+
+    def test_a_rollback_in_the_runbook_order_records_the_newer_program(self) -> None:
+        older = self.binary.read_bytes()
+        backup = self.backup_then_more()
+        # The newer program served since the backup and is installed during the restore.
+        self.binary.write_bytes(b"newer program")
+        newer = tool.sha256(self.binary)
+        self.assertIn("another program", self.passes("restore", backup))
+        (saved,) = self.state.glob("replaced-*.db")
+        manifest = json.loads(tool.beside(saved, tool.MANIFEST_SUFFIX).read_text("utf-8"))
+        self.assertEqual(manifest["gateway_sha256"], newer)
+        self.binary.write_bytes(older)
+        self.assertIn("another program", self.passes("restore", saved))
 
     def test_the_saved_copy_can_be_put_back_after_a_stop(self) -> None:
         backup = self.backup_then_more()

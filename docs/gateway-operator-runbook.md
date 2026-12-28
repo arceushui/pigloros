@@ -99,6 +99,8 @@ piglor-gateway-database back-up /mnt/backup/gateway
 systemctl start piglor-gateway
 ```
 
+**Run no other `piglor-gateway` command while a backup or a restore runs.**
+
 The script refuses while the Gateway or one of its units runs. It writes `gateway-<UTC time>.db`
 and `gateway-<UTC time>.db.manifest.json`. Keep the two together. To check a backup later:
 
@@ -159,6 +161,8 @@ piglor-gateway-database check /mnt/backup/gateway/gateway-<UTC time>.db
 piglor-gateway-database restore /mnt/backup/gateway/gateway-<UTC time>.db
 ```
 
+Here too, run no other `piglor-gateway` command until the restore has ended.
+
 The script first saves the present database as `/var/lib/pigloros/replaced-<UTC time>.db`, with a
 manifest. A `-wal` or `-journal` file with something in it is also kept as it was, as
 `...db.found-wal` or `...db.found-journal`. If the database is damaged, every file of it is saved as
@@ -208,9 +212,11 @@ There is nothing to rebuild by hand: reads are worked out from the Events each t
 While the script changes the files, `gateway.db` is a link that leads nowhere, so that nothing can
 use a half restored database. If the script stops then, for example at a power cut, the link stays:
 
-- the Gateway and its provisioning commands refuse to start with
+- the Gateway and the provisioning commands say
   `store execution-mode lock is unavailable`;
-- resident key commands say that there is no database at that path;
+- `provision-local-erasure` says
+  `store execution-mode binding failed: store is not bound to a gateway execution mode`;
+- resident key commands that take the database say that there is no database at that path;
 - `ls -l /var/lib/pigloros/gateway.db` shows
   `-> restore-interrupted/<saved copy>/<its digest>/<backup>/<its digest>`;
 - `back-up` refuses.
@@ -230,19 +236,27 @@ start the Gateway.
 
 ## Roll back
 
-Rolling back means: put the previous program back **and** restore the backup made before the
-upgrade.
+Rolling back means: restore the backup made before the upgrade **and** put the previous program
+back.
 
 **Never open a database with a program older than the one that last served it.** The database holds
 no version number. An older program may refuse it, or may open it without complaint and read it
 wrongly. That it starts proves nothing.
 
+Restore first, while the newer program is still installed: the saved copy of the present database
+then records the program that served it. Disable the unit, so that a reboot starts nothing:
+
 ```bash
-systemctl stop piglor-gateway
-install -o root -g root -m 0755 /root/previous/piglor-gateway /usr/bin/piglor-gateway
-piglor-gateway-database restore /mnt/backup/gateway/gateway-<UTC time>.db
-systemctl start piglor-gateway
+sha256sum /root/previous/piglor-gateway
+systemctl disable --now piglor-gateway
+piglor-gateway-database restore /mnt/backup/gateway/gateway-<UTC time>.db \
+  && install -o root -g root -m 0755 /root/previous/piglor-gateway /usr/bin/piglor-gateway \
+  && systemctl enable --now piglor-gateway
 ```
+
+The `sha256sum` has to print the old digest on your [record sheet](#record-sheet). If one of the
+last three commands fails, don't start the Gateway, whatever the script printed: fix the cause and
+run all three again. The script notes that another program made the backup, which is expected here.
 
 If the upgrade changed unit files, put the old ones back and run `systemctl daemon-reload` before
 the restore. Then do all the steps under [Restore](#restore): erasures and withdrawals are undone
