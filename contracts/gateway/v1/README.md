@@ -190,7 +190,9 @@ with Forks and export permitted. The operator hands two ids to the person:
 
 **The release composition can't run step 7 yet:** it installs no counterfactual admission inputs,
 so `createFork` answers `409 incompatible-profile` (see
-[Forks, ensembles and Replays](#forks-ensembles-and-replays)).
+[Forks, ensembles and Replays](#forks-ensembles-and-replays)). A client whose `createFork` is
+refused skips steps 7 to 9, still finishes with step 10, and then reports the walkthrough as
+failed.
 
 1. `GET /v1/session`. Read `mode_profile.mode` (`local` or `air-gapped`), `grants` and `consents`.
    The `profile_id` of steps 5 and 7 is `deterministic-local-v1` or

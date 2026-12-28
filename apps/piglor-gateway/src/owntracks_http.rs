@@ -25,7 +25,7 @@ pub(crate) async fn post_owntracks(gateway: Gateway, headers: HeaderMap, body: B
         ));
     };
     if bytes.is_empty() {
-        return (StatusCode::OK, "[]").into_response();
+        return accepted();
     }
     if !is_json(&headers) {
         return error(ProblemV1::new(
@@ -65,6 +65,12 @@ pub(crate) async fn post_owntracks(gateway: Gateway, headers: HeaderMap, body: B
     owntracks_response(&result)
 }
 
+/// The empty JSON list an `OwnTracks` client reads as success.
+fn accepted() -> Response {
+    let json = (header::CONTENT_TYPE, "application/json");
+    (StatusCode::OK, [json], "[]").into_response()
+}
+
 fn owntracks_response(result: &Result<OwnTracksIngressResult, GatewayError>) -> Response {
     match result {
         Ok(OwnTracksIngressResult::RateLimited) => {
@@ -82,7 +88,7 @@ fn owntracks_response(result: &Result<OwnTracksIngressResult, GatewayError>) -> 
             response
         }
         Ok(OwnTracksIngressResult::Accepted | OwnTracksIngressResult::Duplicate) => {
-            (StatusCode::OK, "[]").into_response()
+            accepted()
         }
         Ok(OwnTracksIngressResult::Conflict)
         | Err(GatewayError::Store(CoreError::GeographicAdmissionValidationFailed)) => {
@@ -578,6 +584,7 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
         assert_eq!(
             to_bytes(response.into_body(), 1024)
                 .await
