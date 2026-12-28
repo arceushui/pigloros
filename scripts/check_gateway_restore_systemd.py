@@ -49,12 +49,16 @@ HEALTH = "## Start, stop, is it healthy"
 ERASURE_LINE = "route=/v1/me/erasures status=202"
 ADDRESS = "http://127.0.0.1:8080"
 ACTOR = "01JC0GATEWAYQ0CA1ACT0R0000"
+OTHER_ACTOR = "01JC0GATEWAYQ0CA1ACT0R0001"
+# A name that only the content of a Preference holds.
+SEALED_WORD = "sealed-drill-dimension"
 PRINCIPAL = f"""\
 principal_id = "01JC0GATEWAYQ0CA1PR1NC1PA1"
 trust_domain = "local"
-actor_entity_ids = ["{ACTOR}"]
+actor_entity_ids = ["{ACTOR}", "{OTHER_ACTOR}"]
 operations = ["session.read", "timeline.create", "timeline.events.read", \
-"timeline.signals.append", "erasure.request", "erasure.read"]
+"timeline.signals.append", "erasure.request", "erasure.read", "preference.create", \
+"preference.read"]
 """
 SERVE_UNITS = {
     "local": ("piglor-gateway.service", "drop-ins/local-erasure.conf"),
@@ -188,15 +192,16 @@ def logged(unit: str, expected: str) -> None:
 class Gateway:
     """The installed Gateway, reached as its mode allows."""
 
-    def __init__(self, mode: str) -> None:
+    def __init__(self, mode: str, actor: str = ACTOR) -> None:
         self.mode = mode
+        self.actor = actor
 
     def call(
         self, method: str, path: str, body: dict | None = None, key: str | None = None
     ) -> tuple[int, bytes] | None:
         """The answer's status and body; ``None`` if nothing answers."""
         command = ["curl", "--silent", "--max-time", "30", "--request", method,
-                   "--header", f"x-piglor-actor-entity: {ACTOR}", "--write-out", "\n%{http_code}"]
+                   "--header", f"x-piglor-actor-entity: {self.actor}", "--write-out", "\n%{http_code}"]
         if body is not None:
             command += ["--header", "content-type: application/json", "--data", json.dumps(body)]
         if key is not None:
@@ -239,6 +244,16 @@ class Gateway:
         self.answer(201, "POST", f"/v1/timelines/{made['id']}/signals", signal)
         return f"/v1/timelines/{made['id']}/events"
 
+    def preference(self, key: str) -> str:
+        """A Preference of the actor; returns the path of its first revision."""
+        weights = [{"dimension": SEALED_WORD, "weight_micro": 800000}]
+        body = {"schema_version": 1, "weights": weights}
+        made = self.answer(201, "POST", "/v1/preferences", body, key)
+        return f"/v1/preferences/{made['id']}/revisions/1"
+
+    def deleted(self, path: str) -> None:
+        check(self.answer(410, "GET", path)["code"] == "deleted", f"{path} isn't deleted")
+
     def events(self, path: str) -> bytes:
         found = self.call("GET", path)
         check(found is not None and found[0] == 200, f"{path} isn't readable: {found}")
@@ -261,14 +276,22 @@ class Gateway:
         body = {"scope": "private-subject-data", "impact_acknowledged": True}
         return self.answer(202, "POST", "/v1/me/erasures", body, key)["operation_id"]
 
-    def erase(self, key: str) -> None:
+    def erase(self, key: str) -> str:
         """Asks for the actor's erasure and waits for its first receipt."""
         erasure = f"/v1/me/erasures/{self.request_erasure(key)}"
         for _ in range(120):
             if self.answer(200, "GET", erasure)["state"] in RECEIPTED:
-                return
+                return erasure
             time.sleep(0.5)
         raise AssertionError(f"erasure {key} got no receipt")
+
+    def final(self, erasure: str) -> None:
+        """Waits until the key file holds the erasure."""
+        for _ in range(120):
+            if self.answer(200, "GET", erasure)["deletion_final"] is True:
+                return
+            time.sleep(0.5)
+        raise AssertionError(f"{erasure} never became final")
 
     def repeating(self, events: str) -> None:
         """Every route but health and the erasure routes is closed."""
@@ -562,6 +585,52 @@ def interrupted_restore(gateway: Gateway, events: str, backup: str) -> None:
     gateway.stop()
 
 
+def sealed_preferences(gateway: Gateway) -> None:
+    """A Preference is sealed under its subject's key, which an erasure destroys."""
+    gateway.stop()
+    keys("switch-on", DATABASE)
+    gateway.start()
+    path = gateway.preference("sealed")
+    gateway.events(path)
+    gateway.stop()
+    backup = back_up()
+    content = root("cat", backup, capture_output=True).stdout
+    check(SEALED_WORD.encode() not in content, "the backup holds the content in clear")
+    gateway.start()
+    gateway.final(gateway.erase("sealed"))
+    gateway.deleted(path)
+    gateway.stop()
+    # No start since the erasure: destroying the key already recorded it.
+    database_tool("restore", backup)
+    gateway.start()
+    gateway.repeating(path)
+    check(to_repeat() == "1", "status doesn't count the erasure to repeat")
+    gateway.erase("sealed-again")
+    gateway.opens()
+    gateway.deleted(path)
+
+    # A lost key file: what no new key opens reads as deleted.
+    other = Gateway(gateway.mode, OTHER_ACTOR)
+    kept = other.preference("kept")
+    other.events(kept)
+    gateway.stop()
+    root("rm", KEY_FILE)
+    report = keys("start-again-without-old-file", DATABASE)
+    check("that no key opens, erased now: 1." in report, "the lost revision wasn't counted")
+    gateway.start()
+    other.deleted(kept)
+    gateway.stop()
+
+
+def run_sealed(gateway_binary: str, signer_tool: str) -> None:
+    print("== sealed Preferences ==", flush=True)
+    install(gateway_binary, "local")
+    gateway = Gateway("local")
+    with tempfile.TemporaryDirectory() as work:
+        set_up(gateway, signer_tool, work)
+    sealed_preferences(gateway)
+
+
 def run_mode(mode: str, gateway_binary: str, signer_tool: str) -> None:
     print(f"== {mode} ==", flush=True)
     install(gateway_binary, mode)
@@ -583,6 +652,8 @@ def main() -> None:
         for mode in SERVE_UNITS:
             reset_host()
             run_mode(mode, gateway, signer_tool)
+        reset_host()
+        run_sealed(gateway, signer_tool)
     finally:
         journal = said("journalctl", "--namespace=*", "--no-pager", "--boot",
                        "--unit=piglor-gateway*")
