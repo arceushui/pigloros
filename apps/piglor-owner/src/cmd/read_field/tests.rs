@@ -396,12 +396,37 @@ fn sign_again(
     Ok(())
 }
 
+/// Copy the `SQLite` store at `from`, with its write-ahead log, over `to`.
+fn copy_store(from: &std::path::Path, to: &std::path::Path) -> TestResult {
+    for suffix in ["", "-wal"] {
+        let [source, target] = [from, to].map(|path| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            PathBuf::from(name)
+        });
+        if source.exists() {
+            fs::copy(source, target)?;
+        } else if target.exists() {
+            fs::remove_file(target)?;
+        }
+    }
+    Ok(())
+}
+
 /// Append the stored value again as the field's latest record, with its header
 /// epoch set and its Event signed, so that the Event verifies. It goes through
-/// the store, which seals it as it sealed the first one.
+/// a store, which seals it as it sealed the first one. The store is a copy
+/// written back: an ordinary open of the store itself is refused once a read
+/// has used it.
 fn resign_with_header_epoch(fixture: &Installed, from: u8, to: u8) -> TestResult {
     let signing = owner_signing(fixture)?;
-    let mut store = open_attached(&fixture.store_path())?;
+    let directory = tempfile::tempdir()?;
+    let original = fixture.store_path();
+    let copy = directory
+        .path()
+        .join(original.file_name().ok_or("store name")?);
+    copy_store(&original, &copy)?;
+    let mut store = open_attached(&copy)?;
     let timeline = owned_timeline(&store, fixture.subject)?;
     let mut event = value_event(&store, fixture.subject)?;
     let registry = store.load_key_registry()?.ok_or("registry")?;
@@ -410,7 +435,8 @@ fn resign_with_header_epoch(fixture: &Installed, from: u8, to: u8) -> TestResult
     event.seq = store.get_timeline(timeline)?.ok_or("timeline")?.head.next();
     sign_again(&mut event, &mut registry.clone(), &signing, payload)?;
     store.append_signed_authorized(timeline, &registry, &mut |_, _| Ok(event.clone()))?;
-    Ok(())
+    drop(store);
+    copy_store(&copy, &original)
 }
 
 #[test]

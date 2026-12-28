@@ -11,17 +11,20 @@
 
 use std::{
     io::Write as _,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use axum::http::StatusCode;
 use pos_core::{
-    counterfactual_dependency::{decode_row_values_v1, encode_row_values_v1},
-    factual_artifact_digest, factual_event_schema_id, factual_output_content_digest,
-    CanonicalBytes, EntityId, EventDraft, FactualNodeKeyV1, Hash, Kind, TimelineId,
-    FACTUAL_STEP_SCHEMA_ID_V1,
+    counterfactual_dependency::encode_row_values_v1, factual_artifact_digest,
+    factual_event_schema_id, factual_output_content_digest, store::EventStore, CanonicalBytes,
+    CounterfactualDependencyReadPortV1, DependencyPageRequestV1, DependencyReadScopeV1, EntityId,
+    ErasureContainmentGateV1, EventDraft, FactualNodeKeyV1, ForkGenerationV1, Hash, Kind,
+    TimelineId, FACTUAL_STEP_SCHEMA_ID_V1, MAX_DEPENDENCY_PAGE_ROWS_V1,
 };
 use pos_plugin_society::SocietyArea;
+use pos_store::sqlite::SqliteStore;
 use rusqlite::{Connection, Transaction};
 use serde_json::json;
 
@@ -76,44 +79,63 @@ struct Chain {
     roots: Vec<Vec<u8>>,
 }
 
-/// The first Tick of `fork` as `store` recorded it. Area A's first output
-/// names every assignment and its own step.
-fn first_tick(store: &Connection, fork: TimelineId, size: SizeV1) -> TestResult<Chain> {
+/// The first Tick of `fork` as the store at `path` recorded it. Area A's first
+/// output names every assignment and its own step. The rows are sealed, so
+/// their values are read through the store.
+fn first_tick(path: &str, store: &Connection, fork: TimelineId, size: SizeV1) -> TestResult<Chain> {
+    // The columns that are in clear, from the last output of the first Tick.
+    let (generation, class, origin): (i64, i64, i64) = store.query_row(
+        "SELECT generation, class, origin FROM counterfactual_dependency_nodes
+         WHERE timeline_id = ?1 AND tick = 1 AND scheduler_position > 0 AND output_ordinal > 0
+         ORDER BY scheduler_position DESC, output_ordinal DESC LIMIT 1",
+        [fork.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let mut reader = SqliteStore::open(path)?;
+    reader.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    let scope = DependencyReadScopeV1::ForkGeneration(ForkGenerationV1 {
+        fork,
+        generation: u64::try_from(generation)?,
+    });
     let mut template = None;
     let mut areas = <[Area; 3]>::default();
     let mut roots = Vec::new();
-    let mut statement = store.prepare(
-        "SELECT generation, scheduler_position, owner_id, output_ordinal, artifact_digest,
-                class, origin, sealed
-         FROM counterfactual_dependency_nodes
-         WHERE timeline_id = ?1 AND tick = 1 AND scheduler_position > 0
-         ORDER BY scheduler_position, output_ordinal",
-    )?;
-    let mut rows = statement.query([fork.to_string()])?;
-    while let Some(row) = rows.next()? {
-        let position: i64 = row.get(1)?;
-        let index = usize::try_from(position - 1)?;
-        let area = areas.get_mut(index).ok_or("a fourth area")?;
-        area.owner = row.get(2)?;
-        let ordinal: i64 = row.get(3)?;
-        let digest: Vec<u8> = row.get(4)?;
-        if ordinal == 0 {
-            area.step = digest;
-            continue;
+    let mut after = None;
+    loop {
+        let request = DependencyPageRequestV1::try_new(scope, after, MAX_DEPENDENCY_PAGE_ROWS_V1)?;
+        let page = reader.read_dependency_nodes(&request)?;
+        for node in page.items() {
+            let coordinate = node.coordinate();
+            if coordinate.tick() != 1 || coordinate.scheduler_position() == 0 {
+                continue;
+            }
+            let index = usize::try_from(coordinate.scheduler_position() - 1)?;
+            let area = areas.get_mut(index).ok_or("a fourth area")?;
+            coordinate.owner_id().clone_into(&mut area.owner);
+            let digest = coordinate.artifact_digest().as_bytes().to_vec();
+            if coordinate.output_ordinal() == 0 {
+                area.step = digest;
+                continue;
+            }
+            area.outputs.push(digest);
+            if index == 0 {
+                roots = node
+                    .input_digests()
+                    .iter()
+                    .map(|input| input.as_bytes().to_vec())
+                    .collect();
+            }
+            template = Some(Template {
+                generation,
+                class,
+                origin,
+                provenance: node.provenance_digest().as_bytes().to_vec(),
+            });
         }
-        area.outputs.push(digest);
-        // The Fork has no owner, so its record holds these values as they are.
-        let sealed: Vec<u8> = row.get(7)?;
-        let [inputs, provenance] = decode_row_values_v1::<2>(&sealed).ok_or("a node record")?;
-        if index == 0 {
-            roots = inputs.chunks_exact(32).map(<[u8]>::to_vec).collect();
+        after = page.next().cloned();
+        if after.is_none() {
+            break;
         }
-        template = Some(Template {
-            generation: row.get(0)?,
-            class: row.get(5)?,
-            origin: row.get(6)?,
-            provenance,
-        });
     }
     roots.retain(|root| *root != areas[0].step);
     assert_eq!(roots.len(), usize::from(size.assignments));
@@ -230,12 +252,14 @@ async fn extend(lab: &LabV1, fork: TimelineId, size: SizeV1) -> TestResult {
     })
     .await?;
 
-    let mut store = Connection::open(lab.path()?)?;
-    let mut chain = first_tick(&store, fork, size)?;
+    let path = lab.path()?;
+    let mut store = Connection::open(&path)?;
+    let mut chain = first_tick(&path, &store, fork, size)?;
     let write = store.transaction()?;
     for (tick, drafts) in (2..=size.ticks).zip(drafts.chunks_exact(4)) {
         // A node row opens by its Tick's record row, which counts nothing
-        // against the capacity these Ticks are written past.
+        // against the capacity these Ticks are written past. It names no key,
+        // so the rows of these Ticks hold their values in clear.
         write.execute(
             "INSERT INTO counterfactual_dependency_records
              (timeline_id, generation, record_tick, node_count, edge_count, input_count)

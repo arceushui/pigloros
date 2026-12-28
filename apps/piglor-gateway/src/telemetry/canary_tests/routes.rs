@@ -18,7 +18,7 @@ use piglor_ledger::LedgerView;
 use pos_core::{
     ConsentGrantPolicyV1, EntityId, ErasureContainmentGateV1, ErasureRecoveryLimitsV1, EventStore,
     GeoLocationAdmissionFenceV1, OwnTracksEnrollmentRequestV1, OwnTracksEnrollmentStore,
-    PrincipalRefV1, SeqRange, TimelineMeta,
+    PrincipalRefV1, SeqRange, TimelineId, TimelineMeta,
 };
 use pos_plugin_geo::{
     CompactLocationMetadata, CompactLocationObservation, SourceTimeBucket, V1SpatialCloaker,
@@ -182,6 +182,18 @@ fn assert_recorded(path: &str, canary: &str) -> TestResult {
     }
     assert!(recorded, "{canary}");
     Ok(())
+}
+
+/// The payload of the location Event on `timeline`, opened by a store.
+fn stored_location(path: &str, timeline: TimelineId) -> TestResult<Vec<u8>> {
+    let mut store = SqliteStore::open(path)?;
+    store.bind_erasure_gate(Arc::new(ErasureContainmentGateV1::new_test_open()))?;
+    let events = store.read(timeline, SeqRange::all())?;
+    let location = events
+        .iter()
+        .find(|event| event.event_type.as_str() == "geo.location")
+        .ok_or("no location Event")?;
+    Ok(location.payload.as_slice().to_vec())
 }
 
 /// GET `uri` and require the answer to hold `canary`, which was stored.
@@ -851,14 +863,7 @@ async fn owntracks_canaries(telemetry: &TelemetryV1) -> TestResult<Vec<String>> 
     let before = commits(&gateway);
     reported(&app, OWNTRACKS_SECRET, report(LOCATION), StatusCode::OK).await?;
     assert_commits(&gateway, "/v1/bridges/owntracks", before);
-    let connection = rusqlite::Connection::open(&path)?;
-    let stored: Vec<u8> = connection.query_row(
-        "SELECT payload FROM events WHERE event_type = 'geo.location'",
-        [],
-        |row| row.get(0),
-    )?;
-    assert_eq!(stored, location_cell()?);
-    drop(connection);
+    assert_eq!(stored_location(&path, timeline)?, location_cell()?);
     let [latitude, _] = LOCATION;
     let truncated = format!("{{\"_type\":\"canary-broken-location\",\"lat\":{latitude}");
     reported(&app, OWNTRACKS_SECRET, truncated, StatusCode::BAD_REQUEST).await?;

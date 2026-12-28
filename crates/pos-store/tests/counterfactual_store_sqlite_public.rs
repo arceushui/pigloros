@@ -860,10 +860,20 @@ fn a_geographic_evidence_protected_fork_is_not_found() {
 
 #[test]
 fn corrupt_persisted_state_is_rejected_closed() {
+    // The plan and graph digests are the two values of the Fork's record, in
+    // clear on this unowned Fork.
+    let record = |plan: &[u8], graph: &[u8]| {
+        let bytes = encode_row_values_v1(&[plan, graph]);
+        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        format!("X'{hex}'")
+    };
+    let published = facts();
+    let short_plan = record(&[0], published.dependency_graph_digest.as_bytes());
+    let short_graph = record(published.plan_digest.as_bytes(), &[0]);
     for (column, value) in [
         ("generation", "-1"),
-        ("plan_digest", "X'00'"),
-        ("dependency_graph_digest", "X'00'"),
+        ("sealed", short_plan.as_str()),
+        ("sealed", short_graph.as_str()),
         ("trust_epoch", "-1"),
         ("revocation_epoch", "-1"),
         ("erasure_epoch", "-1"),
@@ -1724,40 +1734,29 @@ fn corrupt_receipts_and_artifact_rows_are_rejected_closed() {
 
 #[test]
 fn a_generations_table_without_the_observation_digest_is_refused() {
+    // The observation digest is inside `sealed`, so a table without that
+    // column can't hold it.
     let fixture = fixture();
     let path_text = fixture.path.to_str().unwrap_or_default();
+    let stored: String = ok(
+        rusqlite::Connection::open(&fixture.path).and_then(|connection| {
+            connection.query_row(
+                "SELECT sql FROM sqlite_master WHERE name = 'counterfactual_generations'",
+                [],
+                |row| row.get(0),
+            )
+        }),
+    );
+    let drifted = stored.replace("sealed BLOB NOT NULL, ", "");
+    assert_ne!(drifted, stored);
     ok(execute(
         &fixture.path,
-        "DROP TABLE counterfactual_generations;
-         CREATE TABLE counterfactual_generations (
-             fork_id TEXT NOT NULL,
-             generation INTEGER NOT NULL,
-             frontier_digest BLOB NOT NULL,
-             frontier_bytes BLOB NOT NULL,
-             invalidation_digest BLOB NOT NULL,
-             invalidation_bytes BLOB NOT NULL,
-             first_tick INTEGER NOT NULL,
-             first_tick_head INTEGER NOT NULL,
-             plan_digest BLOB NOT NULL,
-             dependency_graph_digest BLOB NOT NULL,
-             trust_epoch INTEGER NOT NULL,
-             revocation_epoch INTEGER NOT NULL,
-             erasure_epoch INTEGER NOT NULL,
-             PRIMARY KEY (fork_id, generation),
-             CHECK (generation >= 1),
-             CHECK (length(frontier_digest) = 32),
-             CHECK (length(invalidation_digest) = 32),
-             CHECK (first_tick >= 0),
-             CHECK (first_tick_head >= 1),
-             CHECK (length(plan_digest) = 32),
-             CHECK (length(dependency_graph_digest) = 32),
-             CHECK (trust_epoch >= 0),
-             CHECK (revocation_epoch >= 0),
-             CHECK (erasure_epoch >= 0)
-         );",
+        &format!("DROP TABLE counterfactual_generations; {drifted};"),
     ));
     let expected = pos_core::CoreError::Storage(
-        "SQLite counterfactual_generations table has an incompatible schema".to_owned(),
+        "SQLite counterfactual_generations table has an incompatible schema: columns or key \
+         constraints"
+            .to_owned(),
     )
     .to_string();
     assert_eq!(open_error(SqliteStore::open(path_text)), expected);
